@@ -59,7 +59,7 @@ src/
 tools/                  pty_host (Rust), gen_static_skills, mock_agent, mock-oidc, vault_vectors, ...
 extensions/             claude-code, codex, antigravity provider hooks
 tests/                  package-level Odin suites, ui_*_test.ts, python/shell tests, e2e/
-scripts/                dev-preview, install, release, check-http-boundary.sh, windows/, lib/
+scripts/                dev-preview, install, release, check-http-boundary.sh, check-provider-branches.sh, windows/, lib/
 nix/                    libcurl.nix + libcurl-pin.json, home-manager.nix
 docs/                   architecture, guides, designs, audits (indexed in docs/README.md)
 .agents/skills/         repo-local skills for working on this codebase
@@ -97,7 +97,7 @@ supplies the collection and curl pin automatically, with unique binary output un
 nix build .#ham-hub          # also .#ham-bridge .#ham-ctl .#ham-pty-host .#ham-dev-proxy .#ham-test-agent
 nix run .#hub                # hub wrapper (injects migrations dir); also .#bridge .#pty-host .#ctl
 nix run .#heimdall           # desktop UI;  .#heimdall-browser / .#ham-ui-server for the web client
-nix flake check              # runs checks.http-boundary (scripts/check-http-boundary.sh)
+nix flake check              # runs checks.http-boundary and checks.provider-branches (scripts/check-*.sh)
 ```
 
 Odin tests, one package at a time (there is no single workflow that runs every suite):
@@ -223,7 +223,9 @@ discovered models ([provider_service.odin](src/hub/service/provider/provider_ser
 provider/model choices are validated, never silently substituted. Provider identity and traits live in
 the compiled registry ([provider_descriptor.odin](src/contracts/provider_descriptor.odin)) and ACP
 runtime recipes in [acp_provider.odin](src/contracts/acp_provider.odin); shared code must not compare
-provider names (remaining UI exceptions are listed in the guide's known gaps). Adding a provider: [docs/adding-a-provider.md](docs/adding-a-provider.md). Provider
+provider or transport names: `scripts/check-provider-branches.sh` (also `nix flake check`) enforces it, with
+adapter files in `scripts/provider-branches.allow` and the shrinking list of known leaks in
+`scripts/provider-branches.exceptions`. Adding a provider: [docs/adding-a-provider.md](docs/adding-a-provider.md). Provider
 authentication is part of the device's setup, not a universal API-key store. `extensions/` hooks emit
 `ham.ext.v1` events that the Bridge ingests ([extension_ingest.odin](src/bridge/extension_ingest.odin)); capabilities differ per
 provider, so preserve the native-prompt fallback when a permission hook cannot deliver a decision.

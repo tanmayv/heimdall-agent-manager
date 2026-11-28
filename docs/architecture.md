@@ -244,7 +244,14 @@ The bridge is a flat Odin package (`package main`, [src/bridge](../src/bridge));
   `extension_ingest.odin` reduces `ham.ext.v1` events and publishes only leased, sanitised tool/permission state;
   `extension_permission.odin`, `permission_relay.odin` and `extension_blockers.odin` relay permission requests to the hub as agent blockers.
 - **Providers.** `provider_catalog_cache.odin` (catalog snapshot pushed by the hub), `provider_profiles.odin`/`provider_store.odin`,
+  `provider_descriptor.odin` (the bridge's one resolver per provider fact: binary, `--version`, config dir),
   `provider_model_discovery.odin` (probes run only on `provider_models_discover`).
+- **Agent runtimes.** [runtime_iface.odin](../src/bridge/runtime_iface.odin) (`Agent_Runtime`, `bridge_runtime_owner`,
+  `bridge_runtime_effective_mode`) with two implementations, [runtime_pty.odin](../src/bridge/runtime_pty.odin) and
+  [runtime_acp.odin](../src/bridge/runtime_acp.odin); the ACP runtime lives in `acp_*.odin`, with one
+  `ACP_Protocol_Driver` per wire protocol ([acp_driver_acp.odin](../src/bridge/acp_driver_acp.odin),
+  [acp_codex_driver.odin](../src/bridge/acp_codex_driver.odin)) and host prerequisites in
+  [acp_prerequisites.odin](../src/bridge/acp_prerequisites.odin). See section 5.5.
 - **Auto-update.** [auto_update.odin](../src/bridge/auto_update.odin) (quiet-window updates, forced after `auto_update_max_defer_hours`, under a kernel lock),
   `update_cmd.odin`, `release_fetch.odin`, `bridge_update`/`bridge_uninstall` commands, `recovery_command.odin`.
 - **Filesystem and VCS.** [fs_management.odin](../src/bridge/fs_management.odin) (sandboxed `fs_*` commands confined to a trusted root),
@@ -299,8 +306,13 @@ The bridge is a flat Odin package (`package main`, [src/bridge](../src/bridge));
    `start_agent_v1` receives `start_agent`; older bridges receive `launch_agent`
    for a plain start or `wake_agent` for a lease batch. On the bridge the common
    `bridge_start_agent_apply` passes the complete launch object unchanged to
-   `bridge_runtime_launch_agent` → `bridge_runtime_launch_agent_pty_host`
-   ([hub_runtime_client.odin](../src/bridge/hub_runtime_client.odin)).
+   `bridge_runtime_launch_agent` ([hub_runtime_client.odin](../src/bridge/hub_runtime_client.odin)), which
+   launches the instance's frozen `effective_transport`: `acp_runtime_launch` for ACP, else
+   `bridge_runtime_launch_agent_pty_host` for PTY (an unknown transport fails with `unsupported_runtime_transport`).
+   On the Hub every start goes through one path, `start` in
+   [start_begin.odin](../src/hub/service/agent/start_begin.odin); callers that only need the agent running use
+   `ensure_running` ([lifecycle.odin](../src/hub/service/agent/lifecycle.odin)) with a typed `Start_Reason`
+   (`Unspecified` is refused), and a restart keeps the instance's provider, profile, model and transport.
    Bridge-initiated notice, pipeline and bot wakes first POST to
    `/api/v1/bridge/agent-instances/<id>/start-begin` with a stable reference,
    then pass the returned launch object to the same launcher. The launcher issues
@@ -313,7 +325,7 @@ The bridge is a flat Odin package (`package main`, [src/bridge](../src/bridge));
    [agent_service.odin](../src/hub/service/agent/agent_service.odin); skills and the per-agent `ham-ctl` shim are written into the run dir
    (`bridge_bootstrap_write_skills`, `bridge_bootstrap_write_ham_ctl_wrapper`). The hub's `bootcache` epoch is bumped when content changes.
    Background: [heimdall_memory_system_and_bootstrap.md](reference/heimdall_memory_system_and_bootstrap.md).
-4. The bridge builds a spawn request (`bridge_pty_host_build_spawn` / `…_for_profile` in
+4. For PTY, the bridge builds a spawn request (`bridge_pty_host_build_spawn` / `…_for_profile` in
    [pty_host_runtime.odin](../src/bridge/pty_host_runtime.odin): provider command, profile args, env, permission mode) and
    `bridge_pty_host_spawn` sends it to the `ham-pty-host` daemon, which starts the provider CLI under a PTY
    ([daemon.rs](../tools/pty_host/src/daemon.rs), [host.rs](../tools/pty_host/src/host.rs)).
@@ -413,13 +425,52 @@ before bridges so bridge-initiated wakes can use start-begin.
 - **Resolution at launch:** `validate_launchable` checks an explicit provider/model against the catalog ∩ bridge support, and never silently substitutes.
   For task leases, `resolve_launch_model` / `lease_launch_model` ([placement.odin](../src/hub/service/taskv2/placement.odin)) fill empty
   values from the catalog (rank, then id) intersected with the bridge; fleet rows can pin a model or profile per bridge.
-- Provider identity and traits come from the compiled registry
-  ([provider_descriptor.odin](../src/contracts/provider_descriptor.odin)) and ACP runtimes from
-  [acp_provider.odin](../src/contracts/acp_provider.odin); see [adding-a-provider.md](adding-a-provider.md).
 - Provider profiles (custom args/env per provider): [provider_profiles.odin](../src/hub/service/provider/provider_profiles.odin) and
   [bridge provider_profiles.odin](../src/bridge/provider_profiles.odin); see [provider-profiles.md](provider-profiles.md).
 
-### 5.5 Shell sessions and previews
+### 5.5 Providers, runtimes and the install policy
+
+The full walkthrough, with every field and the reviewer checklist (G1-G12), is
+[adding-a-provider.md](adding-a-provider.md); this is the map.
+
+- **Descriptor and registry.** Provider identity and traits (display name, aliases, default binary, `--version`
+  format, config dir, profile fields, extension kind, model probe, install/auth hints, PTY key data, launch traits
+  such as `pty_no_daemon`) are compiled data in [provider_descriptor.odin](../src/contracts/provider_descriptor.odin),
+  shared by Hub, Bridge and `ham-ctl`. ACP runtimes are `ACP_Provider_Descriptor` entries in
+  [acp_provider.odin](../src/contracts/acp_provider.odin): launch kind `System` (a user-installed CLI) or `Adapter`
+  (a pinned npm package), protocol `ACP` or `Codex_App_Server`. The Hub catalog row (SQLite) owns the PTY recipe,
+  models, `transports`, `default_transport` and an `acp_recipe` that must match the compiled descriptor. The UI gets
+  descriptor facts it needs through provider status rows (`acp_runtime_kind`, `acp_protocol`, `profile_config_dir`,
+  `profile_fields`), never a provider list of its own.
+- **Transport per profile (R3).** `resolve_runtime_transport`
+  ([runtime_transport.odin](../src/hub/service/provider/runtime_transport.odin)) applies instance override > profile
+  setting > catalog `default_transport`; the instance freezes the result, and transport differences are
+  `Runtime_Transport_Capabilities` data ([contracts/runtime_transport.odin](../src/contracts/runtime_transport.odin);
+  UI mirror [runtimeTransport.ts](../src/ui/api/runtimeTransport.ts)).
+- **`Agent_Runtime`.** The bridge drives every agent through one turn-based interface
+  ([runtime_iface.odin](../src/bridge/runtime_iface.odin)): `submit`, `send_now`, `interrupt`, `stop`, `can_steer`,
+  `usage`, `inputs_read`, `release`, `child_exited`, `raw_input`, and the R7 context policy: `context_sources` (the
+  only signals that drive its usage and rollover, one usage source per instance), `compact` (native compaction at a
+  trusted idle; nil means it cannot) and `handoff_request` (asks for the handoff before a rollover; required when
+  `compact` is nil). `bridge_runtime_owner` routes each call to the instance's runtime, and
+  `bridge_runtime_effective_mode` applies the shared policy: notifications queue, steer becomes send now when the
+  runtime cannot steer. Protocol differences under ACP are `ACP_Protocol_Driver` members; provider hook differences
+  are `Hook_Adapter`s keyed by extension kind ([src/ctl/extension/hook.odin](../src/ctl/extension/hook.odin)).
+- **Install and detect policy (R2,
+  [spec](specs/acp-runtime-transport.md#install-and-detect-policy-r2-2026-11-27)).** Heimdall never installs a
+  provider CLI: a System runtime is detected and its `--version` checked against the descriptor minimum
+  (`provider_version_status`: `Missing`, `Ok`, `Outdated`, reported with the detected version and upgrade guidance).
+  Only Adapter runtimes are installed, and only as exact published npm packages verified against a pinned SHA-512
+  (`npm install --ignore-scripts`). Detection is live on every scan, Re-check, install and launch, so a newly
+  installed Node.js or CLI never needs a bridge restart; the Hub also re-detects a stale or not-ready report on its
+  own. A missing Node.js or npm reports the exact install command for the host (`install_command`, from
+  `acp_host_install_command`), and a failed install carries npm's redacted diagnostics.
+- **No provider or transport branching in shared code (G9).** `scripts/check-provider-branches.sh` (also
+  `nix flake check`, `checks.provider-branches`) fails when shared Odin or UI code compares a provider or transport
+  name; adapter files are listed in `scripts/provider-branches.allow`, and the few known leaks, each with its
+  follow-up, in `scripts/provider-branches.exceptions`.
+
+### 5.6 Shell sessions and previews
 
 - **Create.** REST → `shell_session_create` ([shell_session_service.odin](../src/hub/service/shell_session/shell_session_service.odin)) checks entitlements
   (`shell_session_require_shells`), persists the session and sends `shell_start` to the bridge. Kinds are *run* (one-shot, can block in the foreground via the
@@ -469,7 +520,7 @@ before bridges so bridge-initiated wakes can use start-begin.
 | TypeScript unit/UI | [tests/ui_*_test.ts](../tests), `tests/*.test.ts`, [tests/helpers](../tests/helpers) | `npm test` (Node's built-in runner with [vaultEndpointHarness.ts](../tests/helpers/vaultEndpointHarness.ts); the explicit file list is the `test` script in [package.json](../package.json)), `npm run typecheck` (`tsc -b`), `npm run test:task-chain-search`, `npm run test:pane-transport`. |
 | Python and shell | [tests/test_*.py](../tests), `tests/e2e_*.sh`, `tests/*.sh` (installers, release targets, dev proxy, hub HTTP APIs, shell/proxy end-to-end) | `python3 tests/test_<name>.py` or `python3 -m unittest discover -s tests -p 'test_*.py'`; `bash tests/e2e_<name>.sh` (some need a built hub/bridge). |
 | End-to-end (browser / bridge) | [tests/e2e](../tests/e2e) (`bridge_lifecycle_e2e.mjs`, `bridge_real_enroll_e2e.mjs`, `vault_devices_api_e2e.mjs`, browser checks) and `scripts/e2e-*.sh|ps1` | `npm run test:e2e:vault`, `npm run test:e2e:profiles`, `npm run test:e2e:bridge-enroll` (Windows); the bridge lifecycle job in [bridge-lifecycle-e2e.yml](../.github/workflows/bridge-lifecycle-e2e.yml) builds `.#ham-hub`, `.#release-ham-bridge`, `.#release-ham-pty-host` and runs the `.mjs` e2e files with `node --import ./tests/helpers/vaultEndpointHarness.ts`. |
-| Repo checks | `checks.http-boundary` in flake.nix → [scripts/check-http-boundary.sh](../scripts/check-http-boundary.sh) | `nix flake check`, or run the script directly. |
+| Repo checks | `checks.http-boundary` in flake.nix → [scripts/check-http-boundary.sh](../scripts/check-http-boundary.sh); `checks.provider-branches` → [scripts/check-provider-branches.sh](../scripts/check-provider-branches.sh) (G9) | `nix flake check`, or run each script directly (and with `--self-test`). |
 
 CI lives in [.github/workflows](../.github/workflows): `install-sh.yml` and `install-ps1.yml` (installer tests),
 `bridge-lifecycle-e2e.yml`, `release-local-binaries.yml` (cross-platform release builds plus the desktop extension-delivery

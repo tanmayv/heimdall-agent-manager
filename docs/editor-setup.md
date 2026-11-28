@@ -70,7 +70,7 @@ Useful task-runner entries (for example, in Overseer) are:
 - The current Odin package's `check`, `test`, and `build-debug` commands above.
 - `npm run typecheck` and `npm test`, from the checkout root.
 - `npm run dev:preview`, using the existing [preview workflow](dev-preview.md).
-- `bash scripts/check-http-boundary.sh`.
+- `bash scripts/check-http-boundary.sh` and `bash scripts/check-provider-branches.sh`.
 - The Rust test command above, from `tools/pty_host`.
 
 For changes to the helper itself, run `python3 tests/test_dev_odin.py`.

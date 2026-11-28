@@ -18,7 +18,7 @@ example `"kiro"`):
 
 | Piece | Owns | Where |
 | --- | --- | --- |
-| Provider registry, `Provider_Descriptor` | Identity and traits: display name, aliases, telemetry symbol, default binary, `--version` format, config dir, profile fields, bootstrap-read trait, extension kind, model probe, install/auth hints, PTY key data | [`src/contracts/provider_descriptor.odin`](../src/contracts/provider_descriptor.odin) (compiled) |
+| Provider registry, `Provider_Descriptor` | Identity and traits: display name, aliases, telemetry symbol, default binary, `--version` format, config dir, profile fields, bootstrap-read trait, extension kind, model probe, install/auth hints, PTY key data, launch traits (`pty_no_daemon`) | [`src/contracts/provider_descriptor.odin`](../src/contracts/provider_descriptor.odin) (compiled) |
 | ACP recipe, `ACP_Provider_Descriptor` | ACP / app-server runtime: launch kind `System` or `Adapter`, protocol `ACP` or `Codex_App_Server`, package pin or minimum CLI version, argv/env, bootstrap file, permission binding | [`src/contracts/acp_provider.odin`](../src/contracts/acp_provider.odin) (compiled) |
 | Hub catalog row | PTY launch recipe (binary, args, prompt delivery, starter prompt, detection), models, `transports`, `default_transport`, `acp_recipe`, extension descriptor, icon | SQLite `provider_catalog`, `provider_models`, `provider_icons` ([`src/hub/repository/sqlite/migrations/`](../src/hub/repository/sqlite/migrations)) |
 | Context windows | Model id to window size, plus the 200K default | [`src/bridge/context_windows.json`](../src/bridge/context_windows.json), resolved by `bridge_context_window_resolve` ([`context_window.odin`](../src/bridge/context_window.odin)) |
@@ -163,12 +163,13 @@ rules in the right-hand column.
 | `config_field`, `config_dir_env`, `config_dir_default`, `config_dir_derived_env` | The profile field that sets the config dir (`Config_Dir`, `Home_Path` or `None`), the env var the CLI reads, the home-relative default, and env vars derived from it as `{env, subdirectory}` | a config field needs an env var; derived vars need a config field |
 | `config_file` | Primary config file relative to the config dir; `ham-ctl setup` checks it for a read-only managed symlink | relative, no `..` |
 | `history_dir` | Session history dir relative to the config dir, scanned by session-project discovery | relative, no `..` |
-| `profile_env_fields`, `profile_auth_methods`, `profile_launch_args`, `profile_custom_models` | Provider-specific profile fields exported as env, auth choices, and whether profiles accept launch args or custom models | |
+| `profile_env_fields`, `profile_auth_methods`, `profile_launch_args`, `profile_custom_models`, `profile_shadow_home` | Provider-specific profile fields exported as env (each with the UI's `label` and `help`), auth choices, whether profiles accept launch args or custom models, and whether they may set a shadow home (a private overlay of the `Home_Path` dir; Codex). The Hub sends these to the UI as `profile_fields`, so the profile editor needs no provider branch | env field: `field`, `env`, `label` non-empty; a shadow home needs `config_field = Home_Path` |
 | `keeps_bootstrap_read` | "The harness is not known to load its bootstrap file (CLAUDE.md / AGENTS.md) by itself, so the startup prompt keeps an explicit read step" | set it unless you have verified that the CLI loads the file |
 | `extension`, `extension_dir`, `extension_marketplace` | Extension kind, variant directory under the bundle, marketplace name | kind `None` if and only if no dir; no marketplace without a kind |
 | `model_probe` | How the bridge discovers models (`Provider_Model_Probe`) | must agree with the ACP recipe (test `provider_model_probe_agrees_with_acp_recipe`) |
 | `install_hint`, `auth_guidance` | User-facing guidance. Heimdall never runs it (G2). No version number: `provider_min_version` is appended where the hint is shown | non-empty |
 | `pty_delivery` | PTY key data over the defaults | `pty_delivery_spec_valid` |
+| `pty_no_daemon` | PTY launches append `--no-daemon` when `<binary> --help` lists it, so closing the PTY ends the CLI instead of detaching from a shared daemon (Codex) | |
 
 Shared code reads these facts through one resolver each and never compares provider names:
 `bridge_provider_resolve_binary`, `bridge_provider_cli_version_check` (parsing with
@@ -281,7 +282,9 @@ half-applied key sequence.
    `PERMISSION_RELAY_TIMEOUT_MS + PERMISSION_SOCKET_MARGIN_MS` (the shipped files use 330 s).
 5. Handle the new kind wherever host-side install, detect and cleanup switch on it:
    `bridge_extension_cleanup_argvs` and the install path in
-   [`provider_extension_reconcile.odin`](../src/bridge/provider_extension_reconcile.odin),
+   [`provider_extension_reconcile.odin`](../src/bridge/provider_extension_reconcile.odin), the install argv and
+   manifest path (`bridge_provider_extension_build_install_args`, `bridge_provider_extension_read_manifest_version`)
+   in [`provider_extension_install.odin`](../src/bridge/provider_extension_install.odin),
    [`provider_extension_detect.odin`](../src/bridge/provider_extension_detect.odin), and the
    `extension install` command in [`src/ctl/extension_cmds.odin`](../src/ctl/extension_cmds.odin).
 6. Add the catalog `extension` JSON (detect argv, plugin id, `min_version`, `install_hint`,
@@ -413,6 +416,7 @@ scripts/dev-odin.sh test src/hub/repository/sqlite
 scripts/dev-odin.sh test src/bridge -define:ODIN_TEST_THREADS=1 \
   -define:ODIN_TEST_NAMES=main.test_model_discovery_agy_ids_and_output_limits   # one test
 node --test tests/ui_extension_badge_test.ts
+scripts/check-provider-branches.sh               # G9: no provider/transport name branches
 ```
 
 Never build test binaries under `/tmp` (see [AGENTS.md](../AGENTS.md#7-gotchas)). Bridge tests spawn real
@@ -433,7 +437,7 @@ R7 is on `main`. A new provider gets this without extra code:
 - **Reply origin.** Each agent reply records the user messages it answers; `ham-ctl chat send
   --reply-to <id>` overrides it.
 
-Planned: **R8**, a lint that rejects provider-name and transport-name branching in shared code (G9).
+R8 adds the G9 lint, `scripts/check-provider-branches.sh` (see the checklist below).
 
 ## 7. Reviewer checklist (any provider or runtime change)
 
@@ -454,7 +458,12 @@ Planned: **R8**, a lint that rejects provider-name and transport-name branching 
       notifications never interrupt.
 - [ ] **G9 No provider or transport branching in shared code.** Differences are descriptor data or
       adapter/driver methods (`Agent_Runtime`, `ACP_Protocol_Driver`, `Hook_Adapter`,
-      `Runtime_Transport_Capabilities`).
+      `Runtime_Transport_Capabilities`; in the UI, Hub-sent descriptor fields and the transport traits in
+      [`runtimeTransport.ts`](../src/ui/api/runtimeTransport.ts)). `scripts/check-provider-branches.sh` (also
+      `nix flake check`) enforces it: it fails on a provider id, alias, binary or ACP id, or `acp`/`pty`, compared as
+      a string in shared Odin or UI code, reading the names from the registry. A file that exists for one provider
+      or transport (an adapter, driver or descriptor table) goes in `scripts/provider-branches.allow` with a
+      reason; never add to `scripts/provider-branches.exceptions`, which only shrinks.
 - [ ] **G10 Bots are agent instances.** No bot-specific branches in shared agent code (the bot migration is
       planned separately).
 - [ ] **G11 Boy Scout, not scope creep.** Every behaviour change has a test.
@@ -481,7 +490,9 @@ Security (from R6):
   `BRIDGE_EXT_ESTIMATE_MULTIPLIER`. Antigravity reports metrics but no context size, so it is estimated
   too.
 - The Antigravity ask-mode allowlist is `view_file` only until real captures show other read-only tools.
-- Some provider-specific profile fields are still branched by provider name in the UI
-  (`ProviderProfilesSurface.tsx` for Codex and Antigravity, and the Codex app-server label in
-  `ProviderRuntimeControl.tsx`). A new provider with special profile fields needs descriptor data
-  rather than another branch.
+- Hub and Bridge code still branches on the transport name in a few places (launch epochs, activity and
+  readiness ownership, ACP inbox delivery). They are listed, with the capability each needs, in
+  `scripts/provider-branches.exceptions`; the follow-up is one `Runtime_Transport_Capabilities` field per
+  behaviour.
+- The profile editor stores one bridge secret, `api_key`: a second `secret` profile env field needs a new
+  bridge config field (`profile_config_env_field`) as well as descriptor data.
