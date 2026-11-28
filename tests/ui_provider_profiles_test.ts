@@ -599,6 +599,41 @@ test('mounted wizard validates identity, environment never reveals stored secret
     await renderEditor('claude', null);
     assert.equal(q('profile-config-dir-mode'), null, 'older Hub (no profile_config_dir) hides the field');
     assert.equal(q('profile-config-home_path'), null);
+    // G9: the Hub's profile_fields alone decide the provider-specific fields;
+    // the provider id plays no part (a future provider gets the same fields).
+    const renderFields = (provider: string, profileFields: any) =>
+      act(async () =>
+        root.render(
+          React.createElement(ProfileRuntimeEditor, {
+            key: provider + JSON.stringify(profileFields),
+            profile: { ...profile(provider + '_f'), provider, config: {} },
+            ...(profileFields ? { profileFields } : {}),
+            onChange() {},
+          }),
+        ),
+      );
+    await renderFields('future-cli', {
+      env_fields: [
+        { field: 'api_key', env: 'X_KEY', secret: true, label: 'API key', help: 'Stored as a secret on this bridge.' },
+        { field: 'gcp_project', env: 'X_PROJECT', secret: false, label: 'Cloud project', help: 'Project help.' },
+      ],
+      auth_methods: ['oauth', 'api-key'],
+      launch_args: false, custom_models: false, shadow_home: false,
+    });
+    assert.deepEqual([...q('profile-auth-method').options].map((o: any) => o.value), ['', 'oauth', 'api-key']);
+    assert.equal(q('profile-config-api_key').type, 'password');
+    assert.equal(q('profile-config-gcp_project').type, 'text');
+    assert.match(dom.window.document.body.textContent || '', /Cloud project.*Project help\./);
+    assert.equal(q('profile-arg-add'), null, 'no launch args without the descriptor trait');
+    assert.equal(q('profile-custom-models'), null, 'no custom models without the descriptor trait');
+    assert.equal(q('profile-config-shadow_home_path'), null);
+    await renderFields('antigravity', null);
+    assert.equal(q('profile-auth-method'), null, 'older Hub: the generic profile, whatever the provider id');
+    assert.ok(q('profile-arg-add'));
+    assert.ok(q('profile-custom-models'));
+    await renderFields('future-cli', { env_fields: [], auth_methods: [], launch_args: true, custom_models: true, shadow_home: true });
+    assert.ok(q('profile-config-shadow_home_path'), 'shadow home follows the descriptor trait');
+    assert.equal(q('profile-config-api_key'), null);
     const picks: any[] = [];
     await act(async () => {
       root.render(
@@ -754,4 +789,24 @@ test('provider status rows keep open provider ids and normalize profile_config_d
   assert.equal(normalizeProfileConfigDir({ field: 'shadow_home_path', env: 'X' }), null);
   assert.equal(normalizeProfileConfigDir('config_dir'), null);
   assert.deepEqual(normalizeProfileConfigDir({ field: 'config_dir' }), { field: 'config_dir', env: '' });
+});
+
+test('provider status rows normalize profile_fields and acp_protocol', async () => {
+  const { normalizeProviderStatus, normalizeProfileFields, GENERIC_PROFILE_FIELDS } = await import('../src/ui/api/endpoints/bridgeSupport.ts');
+  const status = await normalizeProviderStatus({
+    providers: [
+      { provider: 'agy-like', acp_protocol: 'acp', profile_fields: {
+        env_fields: [{ field: 'api_key', env: 'K', secret: true, label: 'API key', help: 'h' }, { field: '', env: 'bad' }, null],
+        auth_methods: ['oauth', 3], launch_args: false, custom_models: false, shadow_home: false } },
+      { provider: 'app-server', acp_protocol: 'codex_app_server' },
+      { provider: 'old-hub', acp_protocol: 'mystery' },
+    ],
+  });
+  assert.deepEqual(status.providers[0].profile_fields, {
+    env_fields: [{ field: 'api_key', env: 'K', secret: true, label: 'API key', help: 'h' }],
+    auth_methods: ['oauth'], launch_args: false, custom_models: false, shadow_home: false,
+  });
+  assert.deepEqual(status.providers[1].profile_fields, GENERIC_PROFILE_FIELDS, 'older Hub: generic profile');
+  assert.deepEqual(status.providers.map((p: any) => p.acp_protocol), ['acp', 'codex_app_server', null]);
+  assert.equal(normalizeProfileFields({ env_fields: [{ field: 'x' }] }).env_fields[0].label, 'x', 'label falls back to the field');
 });

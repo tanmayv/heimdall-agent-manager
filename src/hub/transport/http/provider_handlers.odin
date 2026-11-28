@@ -162,8 +162,15 @@ write_bridge_provider_view_json :: proc(
 	if d, known := contracts.acp_provider_descriptor(view.catalog.provider); known && view.catalog.acp_recipe_json != "" {
 		strings.write_string(b, "\"system\"" if d.launch == .System else "\"adapter\"")
 	} else do strings.write_string(b, "null")
+	// The runtime's wire protocol (descriptor data), so the UI labels an
+	// app-server runtime without knowing which provider uses one.
+	strings.write_string(b, ",\"acp_protocol\":")
+	if d, known := contracts.acp_provider_descriptor(view.catalog.provider); known && view.catalog.acp_recipe_json != "" {
+		strings.write_byte(b, '"'); strings.write_string(b, contracts.ACP_PROTOCOL_NAMES[d.protocol]); strings.write_byte(b, '"')
+	} else do strings.write_string(b, "null")
 	write_bridge_provider_extension_json(b, view)
 	write_bridge_provider_profile_config_dir_json(b, view.catalog.provider)
+	write_bridge_provider_profile_fields_json(b, view.catalog.provider)
 	strings.write_string(b, ",\"models\":[")
 	for model, i in view.catalog.models {
 		if i > 0 do strings.write_byte(b, ',')
@@ -236,6 +243,33 @@ write_bridge_provider_profile_config_dir_json :: proc(b: ^strings.Builder, provi
 	strings.write_string(b, "{\"field\":\""); strings.write_string(b, field)
 	strings.write_string(b, "\",\"env\":\""); write_handler_json_string(b, d.config_dir_env)
 	strings.write_string(b, "\"}")
+}
+
+// write_bridge_provider_profile_fields_json tells the UI which provider-specific
+// fields a profile of this provider accepts (provider registry, the same
+// descriptor bridge profile validation reads), so the UI renders them from data
+// instead of branching on the provider id (G9).
+write_bridge_provider_profile_fields_json :: proc(b: ^strings.Builder, provider: string) {
+	d := contracts.provider_profile_descriptor(provider)
+	strings.write_string(b, ",\"profile_fields\":{\"env_fields\":[")
+	for f, i in d.profile_env_fields {
+		if i > 0 do strings.write_byte(b, ',')
+		strings.write_string(b, "{\"field\":\""); write_handler_json_string(b, f.field)
+		strings.write_string(b, "\",\"env\":\""); write_handler_json_string(b, f.env)
+		strings.write_string(b, "\",\"secret\":"); strings.write_string(b, "true" if f.secret else "false")
+		strings.write_string(b, ",\"label\":\""); write_handler_json_string(b, f.label)
+		strings.write_string(b, "\",\"help\":\""); write_handler_json_string(b, f.help)
+		strings.write_string(b, "\"}")
+	}
+	strings.write_string(b, "],\"auth_methods\":[")
+	for m, i in d.profile_auth_methods {
+		if i > 0 do strings.write_byte(b, ',')
+		strings.write_byte(b, '"'); write_handler_json_string(b, m); strings.write_byte(b, '"')
+	}
+	strings.write_string(b, "],\"launch_args\":"); strings.write_string(b, "true" if d.profile_launch_args else "false")
+	strings.write_string(b, ",\"custom_models\":"); strings.write_string(b, "true" if d.profile_custom_models else "false")
+	strings.write_string(b, ",\"shadow_home\":"); strings.write_string(b, "true" if d.profile_shadow_home else "false")
+	strings.write_byte(b, '}')
 }
 
 bridge_provider_status_response :: proc(

@@ -143,7 +143,7 @@ export default function ProviderRuntimeControl({ setup, status, profiles, provid
               {/* No resolved value from the Hub: show that, never a guess. */}
               {row.effective_transport === null ? <option value="" disabled>Unknown</option> : null}
               {row.transports.map((transport) => <option key={transport} value={transport}
-                disabled={transport === 'acp' && Boolean(rowReason)} title={transport === 'acp' ? rowReason : undefined}>{transport === 'acp' && provider === 'codex' ? 'ACP (Codex app-server)' : transport.toUpperCase()}</option>)}
+                disabled={transport === 'acp' && Boolean(rowReason)} title={transport === 'acp' ? rowReason : undefined}>{transport === 'acp' && status.acp_protocol === 'codex_app_server' ? 'ACP (Codex app-server)' : transport.toUpperCase()}</option>)}
             </select>
           </label>
           <Button size="sm" variant="secondary" data-debug-id={`providers-runtime-reset-${key}`}

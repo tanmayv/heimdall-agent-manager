@@ -5,8 +5,6 @@
 # in the file: one more fails (a new branch), fewer fails (lower the count, or
 # drop the entry when the follow-up is done).
 
-provider-name|src/ui/components/providers/ProviderProfilesSurface.tsx|3|Codex/Antigravity profile fields; render from Hub-sent descriptor profile fields
-provider-name|src/ui/components/providers/ProviderRuntimeControl.tsx|1|Codex app-server label; label from the ACP descriptor protocol sent by the Hub
 transport-name|src/bridge/agent_reconcile.odin|2|move this transport branch to a Runtime_Transport_Capabilities field (contracts/runtime_transport.odin)
 transport-name|src/bridge/hub_runtime_client.odin|8|move this transport branch to a Runtime_Transport_Capabilities field (contracts/runtime_transport.odin)
 transport-name|src/bridge/provider_catalog_cache.odin|2|move this transport branch to a Runtime_Transport_Capabilities field (contracts/runtime_transport.odin)

@@ -1641,6 +1641,14 @@ test_bridge_provider_row_descriptor_fields :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(unknown, `"installable":false`), unknown)
 	testing.expect(t, strings.contains(unknown, `"profile_config_dir":null`), unknown)
 	for text in ([]string{claude, codex, agy, copilot, kiro, retired, unknown}) do testing.expect(t, text != "", "row is valid JSON")
+
+	// profile_fields: the descriptor's provider-specific profile fields (G9).
+	testing.expect(t, strings.contains(claude, `"profile_fields":{"env_fields":[],"auth_methods":[],"launch_args":true,"custom_models":true,"shadow_home":false}`), claude)
+	testing.expect(t, strings.contains(codex, `"launch_args":true,"custom_models":true,"shadow_home":true}`), codex)
+	testing.expect(t, strings.contains(agy, `"profile_fields":{"env_fields":[{"field":"api_key","env":"GEMINI_API_KEY","secret":true,"label":"API key","help":"Stored as a secret on this bridge."},`), agy)
+	testing.expect(t, strings.contains(agy, `"auth_methods":["oauth-personal","oauth-business","gemini-api-key","agent-platform"],"launch_args":false,"custom_models":false,"shadow_home":false}`), agy)
+	// A catalog-only provider launches over PTY: launch args and custom models apply.
+	testing.expect(t, strings.contains(unknown, `"profile_fields":{"env_fields":[],"auth_methods":[],"launch_args":true,"custom_models":true,"shadow_home":false}`), unknown)
 }
 
 // R2 G5: an inline redetector wired to this fixture's handlers.
@@ -1795,12 +1803,19 @@ r2_provider_status_reports_acp_runtime_kind :: proc(t: ^testing.T) {
 	data, _ := value.(json.Object)["data"].(json.Object)
 	providers, _ := data["providers"].(json.Array)
 	kinds := map[string]string{}
+	protocols := map[string]string{}
 	for item in providers {
 		row := item.(json.Object)
 		name, _ := row["provider"].(json.String)
 		if kind, is_string := row["acp_runtime_kind"].(json.String); is_string do kinds[string(name)] = string(kind)
 		else if _, is_null := row["acp_runtime_kind"].(json.Null); is_null do kinds[string(name)] = "null"
+		if protocol, is_string := row["acp_protocol"].(json.String); is_string do protocols[string(name)] = string(protocol)
+		else if _, is_null := row["acp_protocol"].(json.Null); is_null do protocols[string(name)] = "null"
 	}
+	// G9: the runtime's wire protocol, so the UI labels an app-server runtime from data.
+	testing.expect_value(t, protocols["claude"], "acp")
+	testing.expect_value(t, protocols["codex"], "codex_app_server")
+	testing.expect_value(t, protocols["antigravity"], "null")
 	testing.expect_value(t, kinds["claude"], "adapter")
 	testing.expect_value(t, kinds["copilot"], "system")
 	testing.expect_value(t, kinds["opencode"], "system")

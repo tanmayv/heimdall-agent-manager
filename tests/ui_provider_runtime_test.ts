@@ -515,7 +515,7 @@ test('Codex app-server is an opt-in system runtime with PTY reset and Re-check',
   const oldGet = providerSetupApi.get;
   const calls: unknown[][] = [];
   try {
-    let status = row({ provider: 'codex', profile_id: 'codex', display_name: 'Codex', ...runtime });
+    let status = row({ provider: 'codex', profile_id: 'codex', display_name: 'Codex', acp_protocol: 'codex_app_server', ...runtime });
     const data = setup({ providers: [status] });
     providerSetupApi.installAdapter = async (_setup, provider) => {
       calls.push(['check', provider]);
@@ -528,6 +528,10 @@ test('Codex app-server is an opt-in system runtime with PTY reset and Re-check',
     const select = h.doc.querySelector('select')!;
     assert.equal(select.value, 'pty');
     assert.equal(select.querySelector('option[value="acp"]')?.textContent, 'ACP (Codex app-server)');
+    // The label follows the Hub's descriptor protocol, never the provider id (G9).
+    await h.render(React.createElement(ProviderRuntimeControl, { setup: data, status: { ...status, acp_protocol: 'acp' }, onChange() {} }));
+    assert.equal(h.doc.querySelector('select option[value="acp"]')?.textContent, 'ACP');
+    await h.render(React.createElement(ProviderRuntimeControl, { setup: data, status, onChange() {} }));
     assert.equal((select.querySelector('option[value="acp"]') as HTMLOptionElement).disabled, true);
     assert.equal(h.doc.querySelector('[data-debug-id="providers-acp-install-codex"]')?.textContent, 'Re-check');
     assert.doesNotMatch(h.doc.body.textContent || '', /Node|Install adapter|Install runtime/);

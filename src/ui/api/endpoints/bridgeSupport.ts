@@ -155,6 +155,40 @@ export function normalizeProfileConfigDir(raw: any): ProfileConfigDir | null {
   return { field: raw.field, env: typeof raw.env === 'string' ? raw.env : '' };
 }
 
+/**
+ * Hub-declared provider-specific profile fields (provider registry, the same
+ * descriptor the bridge validates profiles with). The UI renders these instead
+ * of branching on the provider id (G9).
+ */
+export interface ProfileEnvField { field: string; env: string; secret: boolean; label: string; help: string }
+export interface ProfileFields {
+  env_fields: ProfileEnvField[];
+  auth_methods: string[];
+  launch_args: boolean;
+  custom_models: boolean;
+  shadow_home: boolean;
+}
+/** An older Hub sends none: the generic profile (launch args, custom models, no extra fields). */
+export const GENERIC_PROFILE_FIELDS: ProfileFields = { env_fields: [], auth_methods: [], launch_args: true, custom_models: true, shadow_home: false };
+export function normalizeProfileFields(raw: any): ProfileFields {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return GENERIC_PROFILE_FIELDS;
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  return {
+    env_fields: Array.isArray(raw.env_fields)
+      ? raw.env_fields
+        .filter((f: any) => f && typeof f.field === 'string' && f.field)
+        .map((f: any) => ({ field: f.field, env: text(f.env), secret: f.secret === true, label: text(f.label) || f.field, help: text(f.help) }))
+      : [],
+    auth_methods: Array.isArray(raw.auth_methods) ? raw.auth_methods.filter((m: unknown) => typeof m === 'string' && m) : [],
+    launch_args: raw.launch_args !== false,
+    custom_models: raw.custom_models !== false,
+    shadow_home: raw.shadow_home === true,
+  };
+}
+
+/** Wire names of the ACP runtime protocols (contracts ACP_PROTOCOL_NAMES). */
+const ACP_PROTOCOLS: ReadonlySet<unknown> = new Set(['acp', 'codex_app_server']);
+
 export interface ProviderModelStatus { model_id: string; label: string; state: string; resolved_model?: string }
 export interface ProviderStatusRow extends ModelCatalogMetadata, ProviderRuntimeFields {
   profile_id?: string; label?: string; label_enc?: string; accent?: string; profile_state?: string;
@@ -169,8 +203,12 @@ export interface ProviderStatusRow extends ModelCatalogMetadata, ProviderRuntime
   acp_availability: AcpAvailability | null;
   /** Hub descriptor data: the ACP runtime is a user-installed CLI ('system') or an installed adapter. */
   acp_runtime_kind: 'adapter' | 'system' | null;
+  /** Hub descriptor data: the ACP runtime's wire protocol; null without an ACP runtime or from an older Hub. */
+  acp_protocol: 'acp' | 'codex_app_server' | null;
   /** R1: Hub-declared profile config directory (field + env var); null = none or older Hub. */
   profile_config_dir: ProfileConfigDir | null;
+  /** Hub-declared provider-specific profile fields; the generic set from an older Hub. */
+  profile_fields: ProfileFields;
 }
 function normalizeProviderStatusRow(raw: any): ProviderStatusRow {
   return {
@@ -187,7 +225,9 @@ function normalizeProviderStatusRow(raw: any): ProviderStatusRow {
     extension: normalizeProviderExtension(raw?.extension),
     acp_availability: normalizeAcpAvailability(raw?.acp_availability),
     acp_runtime_kind: raw?.acp_runtime_kind === 'system' || raw?.acp_runtime_kind === 'adapter' ? raw.acp_runtime_kind : null,
+    acp_protocol: ACP_PROTOCOLS.has(raw?.acp_protocol) ? raw.acp_protocol : null,
     profile_config_dir: normalizeProfileConfigDir(raw?.profile_config_dir),
+    profile_fields: normalizeProfileFields(raw?.profile_fields),
     models: Array.isArray(raw?.models) ? raw.models.map((model: any) => ({
       ...model,
       model_id: String(model?.model_id || ''), label: String(model?.label || model?.model_id || ''),
