@@ -969,6 +969,21 @@ restart_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
  return inst, ok, err
 }
 
+// Restart an owner's exact confirmed instance snapshot using the normal start
+// reservation, stable command ID and bridge replacement path. The caller's
+// authority check and the runtime reservation commit together before I/O.
+restart_confirmed_settings :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, confirmed: ^domain.Agent_Instance, ref: string, guard_ctx: rawptr, guard: proc(rawptr) -> domain.Domain_Error, factory: ^iface.Unit_Of_Work_Factory) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	if confirmed == nil || ref == "" || len(ref) > START_REF_MAX_BYTES || guard == nil || factory == nil {
+		return {}, false, domain.domain_error(.Validation_Failed, "confirmed restart requires a snapshot, reference and authority")
+	}
+	inst, _, ok, err := start(service, auth, confirmed.agent_instance_id, {
+		if_live=.Relaunch, reason=.User_Restart, expected=confirmed, ref=ref,
+		confirmed_transport=contracts.runtime_transport_or_pty(confirmed.runtime_transport),
+		guard=guard, guard_ctx=guard_ctx, guard_factory=factory,
+	})
+	return inst, ok, err
+}
+
 start_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, guard_ctx:rawptr=nil, guard:proc(ctx:rawptr)->domain.Domain_Error=nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
  inst, _, ok, err := start(service, auth, instance_id, {if_live=.Refuse, reason=reason, guard=guard, guard_ctx=guard_ctx})
  return inst, ok, err

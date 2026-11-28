@@ -73,6 +73,10 @@ admit_canonical_whatsapp_push :: proc(s: ^Bots_Service,batch: []channel.Inbound,
 			if err := bots_disconnect_canonical_owner(s,binding.owner_user_id,provider); err.code!=.None && err.code!=.Not_Found do return {},err
 			continue
 		}
+		if handled, err := handle_whatsapp_restart(s,event); handled {
+			if err.code!=.None do return {},err
+			continue
+		}
 		if handled, err:=handle_mobile_question(s,provider,event); handled {
 			if err.code!=.None do return {},err
 			continue

@@ -701,6 +701,7 @@ MIGRATION_223_EXTENSION_VERSION_SYNC :: #load("migrations/223_extension_version_
 MIGRATION_272_BOT_CHANNEL_CONVERSION_SOURCES :: #load("migrations/272_bot_channel_conversion_sources.sql", string)
 MIGRATION_273_BOT_CHANNEL_QUOTES :: #load("migrations/273_bot_channel_quotes.sql", string)
 MIGRATION_274_BOT_CHANNEL_QUESTIONS :: #load("migrations/274_bot_channel_questions.sql", string)
+MIGRATION_275_BOT_WHATSAPP_RESTART :: #load("migrations/275_bot_whatsapp_restart.sql", string)
 MIGRATION_BOTS_WEB_004_ACTIVATION :: #load("migrations/bots_web_004_activation.sql", string)
 MIGRATION_BOTS_WEB_003_ACTION_REFS :: #load("migrations/bots_web_003_action_refs.sql", string)
 MIGRATION_BOTS_WEB_002_ATTACHMENTS :: #load("migrations/bots_web_002_attachments.sql", string)
@@ -1131,6 +1132,7 @@ migration_order :: [?]string {
 	"272_bot_channel_conversion_sources.sql",
 	"273_bot_channel_quotes.sql",
 	"274_bot_channel_questions.sql",
+	"275_bot_whatsapp_restart.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1812,6 +1814,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "272_bot_channel_conversion_sources.sql" do return strings.clone(MIGRATION_272_BOT_CHANNEL_CONVERSION_SOURCES)
 	if name == "273_bot_channel_quotes.sql" do return strings.clone(MIGRATION_273_BOT_CHANNEL_QUOTES)
 	if name == "274_bot_channel_questions.sql" do return strings.clone(MIGRATION_274_BOT_CHANNEL_QUESTIONS)
+	if name == "275_bot_whatsapp_restart.sql" do return strings.clone(MIGRATION_275_BOT_WHATSAPP_RESTART)
 	if name == "bots_web_004_activation.sql" do return strings.clone(MIGRATION_BOTS_WEB_004_ACTIVATION)
 	if name == "bots_web_003_action_refs.sql" do return strings.clone(MIGRATION_BOTS_WEB_003_ACTION_REFS)
 	if name == "bots_web_002_attachments.sql" do return strings.clone(MIGRATION_BOTS_WEB_002_ATTACHMENTS)
