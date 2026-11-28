@@ -25,6 +25,7 @@ import "core:encoding/json"
 import jsonx "odin_test:lib/jsonx"
 
 Agent_Action_Handlers :: struct {
+	chain_chat_origin: string,
 	auth: ^auth_service.Auth_Service,
  automations: ^Action_Handlers,
  webhooks: ^Event_Webhook_Handlers,
@@ -581,7 +582,7 @@ agent_action_chain_show_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !got do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "chain_show", "viewed the chain")
 	b := strings.builder_make()
-	write_chain_json(&b, chain)
+	write_chain_json(&b, chain, chain_coordinator_chat_url(h.chain_chat_origin, chain.chain_id))
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)
 }
 

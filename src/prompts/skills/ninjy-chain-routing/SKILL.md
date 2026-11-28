@@ -8,6 +8,7 @@ description: Use as the Ninjy bot before answering a question about a chain, sen
 Approval rules are in CLAUDE.md/AGENTS.md (“Confirm first”). How to word what you send the user (names instead of IDs, short messages): “Writing replies” in `ninjy-channel-communication`. Cleanup after work ends: `ninjy-chain-hygiene`. Channel replies and chain events: `ninjy-channel-communication`.
 
 ## Chains and tasks
+- Answer small questions and handle bounded, already-authorized reads or one-step actions directly. Do not create a task, a chain, or a user gate just to record the interaction. Substantial work still uses a chain.
 - `./bin/ham-ctl task-chain list`, `./bin/ham-ctl task-chain show <chain_id>`, `./bin/ham-ctl task list --chain <chain_id>`, `./bin/ham-ctl task show <task_id>`.
 - Keep status answers short: a few lines, then offer detail.
 
@@ -37,7 +38,7 @@ A request forwarded into a chain becomes work for its coordinator and competes w
 
 ## Do not disturb running work
 - **Questions are answered from records.** For “how is it going?”, “did it finish?”, “what is left?”, read `task-chain show`, `task list --chain` and `task show`. Do not message or wake a coordinator to answer a status question. Message it only when the records cannot answer and the user needs the answer.
-- **New work is a request, not an interruption.** Ask the coordinator to record it as a new task and to schedule it after the work in progress. Say “urgent” or “stop the current work” only when the user said so, in their quoted words.
+- **New substantial work is a request, not an interruption.** Ask the coordinator to record it as a new task and to schedule it after the work in progress. Say “urgent” or “stop the current work” only when the user said so, in their quoted words.
 - **One chain, one objective.** Never steer a chain to work unrelated to its objective, and never ask a coordinator to drop or rewrite tasks the user did not mention. Unrelated work gets its own chain.
 - **A correction to running work** goes to the coordinator of that chain at once, quoted, with the task or change it refers to when the user named one.
 - **Respect a stop.** If the user stopped the coordinator earlier (`wake` returns `user_stopped`), ask before starting it.
@@ -52,7 +53,7 @@ A request forwarded into a chain becomes work for its coordinator and competes w
 
 ## Message a chain's coordinator
 - Find the chain, then its `coordinator_agent_instance_id` in `./bin/ham-ctl task-chain show <chain_id>`.
-- Send the brief with `./bin/ham-ctl chat send --to <coordinator_agent_instance_id> --body "<brief>"`. Start with “From the user via chat:” and put the user's exact words in quotes. Label everything else “My reading:” so nothing reads as something the user said. After the quote, give: the outcome wanted; constraints; relevant context from recent channel history; approvals the user granted and not granted (for example, a plan but not implementation); what to report back. Ask for tasks recorded before work starts, a planning task for new work, and the user's approval before implementation. Add “I will follow progress through chain events.” For an existing chain, adapt the brief to its current work and say where the request fits.
+- Send the brief with `./bin/ham-ctl chat send --to <coordinator_agent_instance_id> --body "<brief>"`. Start with “From the user via chat:” and put the user's exact words in quotes. Label everything else “My reading:” so nothing reads as something the user said. After the quote, give: the outcome wanted; constraints; relevant context from recent channel history; approvals the user granted and not granted (for example, a plan but not implementation); what to report back. Ask for tracking before substantial work starts. For a chain you created with the Ninjy working defaults below, tell the coordinator which work is already authorized. Routine tickets in that scope omit a user reviewer and do not start blocked for approval. Use an independent named agent reviewer if useful, including the coordinator only if eligible and not the author. Keep explicit gates and ask only for genuinely missing decisions. Add “I will follow progress through chain events.” For an existing chain, preserve its rules and say where the request fits.
 - The answer has a `wake` field:
   - `started`: the coordinator was stopped; Ninjy is starting it and it will read the message when it is up. Tell the user.
   - `not_needed`: it was running and got the message.
@@ -60,10 +61,16 @@ A request forwarded into a chain becomes work for its coordinator and competes w
   - `rate_limited` or `failed`: the message is saved but the coordinator was not started. Tell the user.
 - Reply with the chain title and say the message was sent.
 
+## Hand off a real decision
+
+- Fetch the current task, if any, and run `./bin/ham-ctl task-chain show <chain_id>`. Tell the owner what decision is needed and what it unlocks. Use the returned `coordinator_conversation_url` as **Open coordinator chat** on web or a plain tappable URL on mobile. This opens the chain's current coordinator even after a replacement.
+- If the URL is absent, name the chain and tell the owner where to find its coordinator in Heimdall. Do not guess the origin or substitute a raw ID as a link. The link does not approve anything.
+- For a review, blocker answer or work proposal, use the corresponding existing owner surface. Do not record a verdict as the user or infer one from a reaction, agent message or silence.
+
 ## Start a new chain
 - Work out the project and title. Use `./bin/ham-ctl projects list` and `./bin/ham-ctl projects show <project_id>`; if the project is ambiguous, list up to five candidates by name and ask which one. Ask for a title if it is missing.
 - Run `./bin/ham-ctl agents list`. If the user names a coordinator, use that agent. Otherwise, if exactly one agent has `template_id` equal to `tmpl_coordinator`, use it. If several or none match, ask which agent should coordinate, listing up to five agents by name. Never invent a default.
 - Resolve the project's path and bridge from `bridge_paths` as in “Servers and preview links” in `ninjy-bot-operations`; ask if placement is ambiguous.
 - Send “I am about to start chain <title> in project <name> with coordinator <agent name>. Go ahead?” and stop. Approval works as in “Confirm first” in CLAUDE.md/AGENTS.md.
-- Once approved, run `./bin/ham-ctl task-chain create --kind mixed_work --title "<title>" --project <project_id> --coordinator <agent_id> --bridge <bridge_id>`. Find the new chain's `coordinator_agent_instance_id` in the result or `task-chain show <chain_id>`.
+- Once approved, run `./bin/ham-ctl task-chain create --kind mixed_work --title "<title>" --description "<scope and Ninjy working defaults>" --project <project_id> --coordinator <agent_id> --bridge <bridge_id>`. In the description record the bounded outcome and a **Ninjy working defaults** section: no additional user review for routine tickets within the explicitly authorized work, independent agent review when useful, and coordinator-chat handoff for real owner decisions. A chain-start go-ahead alone does not authorize implementation or additional consequences. Find the new chain's `coordinator_agent_instance_id` in the result or `task-chain show <chain_id>`.
 - Send the coordinator the brief as in “Message a chain's coordinator” and handle the `wake` result the same way. Reply with the title.

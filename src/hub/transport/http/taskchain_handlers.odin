@@ -21,6 +21,7 @@ import "core:encoding/json"
 import jsonx "odin_test:lib/jsonx"
 
 Taskchain_Handlers :: struct {
+	chain_chat_origin: string, // validated configured UI origin; empty means no absolute link
 	auth: ^auth_service.Auth_Service,
 	taskchains: ^taskchain_service.Taskchain_Service,
 	agents: ^agent_service.Agent_Service,
@@ -129,6 +130,7 @@ json_value_raw :: proc(raw: string) -> json.Value {
 }
 
 Task_Chain_Wire :: struct {
+	coordinator_conversation_url: string `json:"coordinator_conversation_url,omitempty"`,
 	chain_id:                      string     `json:"chain_id"`,
 	title:                         string     `json:"title"`,
 	description:                   string     `json:"description"`,
@@ -357,6 +359,7 @@ Task_Summary_Wire :: struct {
 }
 
 Task_Chain_Detail_Response_Wire :: struct {
+	coordinator_conversation_url: string `json:"coordinator_conversation_url,omitempty"`,
 	chain_id:                      string                      `json:"chain_id"`,
 	title:                         string                      `json:"title"`,
 	description:                   string                      `json:"description"`,
@@ -743,7 +746,9 @@ make_chain_detail_response_wire :: proc(
 		prop_val = json_value_raw(pjson)
 	}
 
+	chat_url := chain_coordinator_chat_url(h.chain_chat_origin, chain.chain_id) if h != nil else ""
 	return Task_Chain_Detail_Response_Wire{
+		coordinator_conversation_url = chat_url,
 		chain_id                      = string(chain.chain_id),
 		title                         = chain.title,
 		description                   = chain.description,
@@ -2458,8 +2463,24 @@ delete_chain_fleet_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success("{\"deleted\":true,\"removed\":true}", req.request_id, auth_ctx_server_time(req))
 }
 
-write_chain_json :: proc(b: ^strings.Builder, c: domain.Task_Chain) {
+// This is a navigation link, not a credential. The UI resolves the current
+// coordinator from the chain, so a replacement doesn't invalidate the link.
+// origin is normalized and validated by the app before wiring the handlers.
+chain_coordinator_chat_url :: proc(origin: string, chain_id: domain.Task_Chain_ID) -> string {
+	id := string(chain_id)
+	if origin == "" || id == "" do return ""
+	for ch in id {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+		     (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+			return ""
+		}
+	}
+	return strings.concatenate({origin, "/#/conversations/chain:", id}, context.temp_allocator)
+}
+
+write_chain_json :: proc(b: ^strings.Builder, c: domain.Task_Chain, coordinator_conversation_url := "") {
 	wire := make_chain_wire(c)
+	wire.coordinator_conversation_url = coordinator_conversation_url
 	data, _ := json.marshal(wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	strings.write_string(b, string(data))
 }
