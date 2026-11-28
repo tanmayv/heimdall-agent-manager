@@ -211,8 +211,13 @@ test_process_tree_prometheus_formatting :: proc(t: ^testing.T) {
 
 @(test)
 test_process_tree_endpoint_matchers :: proc(t: ^testing.T) {
+	// The HTTP response collects live data: no real pty-host (REQ-TF-6).
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	sync.mutex_lock(&process_tree_cache_fixture_mu)
 	defer sync.mutex_unlock(&process_tree_cache_fixture_mu)
+	no_host := pty_host_test_install_no_host()
+	defer pty_host_test_restore_socket(no_host)
 	testing.expect(t, bridge_telemetry_looks_like_processes("GET /api/v1/telemetry/processes HTTP/1.1"), "valid GET matches")
 	testing.expect(t, bridge_telemetry_looks_like_processes("GET /api/v1/telemetry/processes"), "prefix matches")
 	testing.expect(t, bridge_telemetry_looks_like_processes("GET /api/v1/telemetry/processes?format=prom"), "query param matches")

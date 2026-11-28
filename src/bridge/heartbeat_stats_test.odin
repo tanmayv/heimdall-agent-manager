@@ -84,6 +84,11 @@ test_heartbeat_stats_format_shape :: proc(t: ^testing.T) {
 // cpu value must agree with /proc/self/stat (Linux) within ps's 1 s rounding.
 @(test)
 test_heartbeat_stats_collect_live :: proc(t: ^testing.T) {
+	// No real pty-host: collection must not start a daemon (REQ-TF-6).
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	no_host := pty_host_test_install_no_host()
+	defer pty_host_test_restore_socket(no_host)
 	st := heartbeat_stats_collect(context.temp_allocator)
 	if !st.ok {
 		testing.expect(t, true, "ps unavailable on this host; skipping")
@@ -109,6 +114,9 @@ test_heartbeat_stats_toggle_omits_object :: proc(t: ^testing.T) {
 	// The switch is process-global and read by the bridge_log/telemetry tests.
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	// Enabled stats collect live data: no real pty-host (REQ-TF-6).
+	no_host := pty_host_test_install_no_host()
+	defer pty_host_test_restore_socket(no_host)
 	defer bridge_heartbeat_stats_set_enabled(true)
 	bridge_heartbeat_stats_set_enabled(false)
 	testing.expect_value(t, bridge_heartbeat_stats_json(), "")
