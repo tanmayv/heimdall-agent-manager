@@ -607,7 +607,7 @@ test('mounted wizard validates identity, environment never reveals stored secret
           React.createElement(ProfileRuntimeEditor, {
             key: provider + JSON.stringify(profileFields),
             profile: { ...profile(provider + '_f'), provider, config: {} },
-            ...(profileFields ? { profileFields } : {}),
+            ...(profileFields !== undefined ? { profileFields } : {}),
             onChange() {},
           }),
         ),
@@ -627,10 +627,14 @@ test('mounted wizard validates identity, environment never reveals stored secret
     assert.equal(q('profile-arg-add'), null, 'no launch args without the descriptor trait');
     assert.equal(q('profile-custom-models'), null, 'no custom models without the descriptor trait');
     assert.equal(q('profile-config-shadow_home_path'), null);
+    assert.equal(q('profile-fields-older-hub'), null, 'no note when the Hub declared the fields');
     await renderFields('antigravity', null);
     assert.equal(q('profile-auth-method'), null, 'older Hub: the generic profile, whatever the provider id');
     assert.ok(q('profile-arg-add'));
     assert.ok(q('profile-custom-models'));
+    assert.match(q('profile-fields-older-hub').textContent, /This Hub is older than the app; some provider-specific fields are unavailable\./);
+    await renderFields('antigravity', undefined);
+    assert.equal(q('profile-fields-older-hub'), null, 'a caller without Hub data gets the generic fields, no note');
     await renderFields('future-cli', { env_fields: [], auth_methods: [], launch_args: true, custom_models: true, shadow_home: true });
     assert.ok(q('profile-config-shadow_home_path'), 'shadow home follows the descriptor trait');
     assert.equal(q('profile-config-api_key'), null);
@@ -792,7 +796,7 @@ test('provider status rows keep open provider ids and normalize profile_config_d
 });
 
 test('provider status rows normalize profile_fields and acp_protocol', async () => {
-  const { normalizeProviderStatus, normalizeProfileFields, GENERIC_PROFILE_FIELDS } = await import('../src/ui/api/endpoints/bridgeSupport.ts');
+  const { normalizeProviderStatus, normalizeProfileFields } = await import('../src/ui/api/endpoints/bridgeSupport.ts');
   const status = await normalizeProviderStatus({
     providers: [
       { provider: 'agy-like', acp_protocol: 'acp', profile_fields: {
@@ -806,7 +810,7 @@ test('provider status rows normalize profile_fields and acp_protocol', async () 
     env_fields: [{ field: 'api_key', env: 'K', secret: true, label: 'API key', help: 'h' }],
     auth_methods: ['oauth'], launch_args: false, custom_models: false, shadow_home: false,
   });
-  assert.deepEqual(status.providers[1].profile_fields, GENERIC_PROFILE_FIELDS, 'older Hub: generic profile');
+  assert.equal(status.providers[1].profile_fields, null, 'older Hub: no profile_fields');
   assert.deepEqual(status.providers.map((p: any) => p.acp_protocol), ['acp', 'codex_app_server', null]);
-  assert.equal(normalizeProfileFields({ env_fields: [{ field: 'x' }] }).env_fields[0].label, 'x', 'label falls back to the field');
+  assert.equal(normalizeProfileFields({ env_fields: [{ field: 'x' }] })!.env_fields[0].label, 'x', 'label falls back to the field');
 });

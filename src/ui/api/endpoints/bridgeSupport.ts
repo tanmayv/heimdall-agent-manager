@@ -169,10 +169,11 @@ export interface ProfileFields {
   custom_models: boolean;
   shadow_home: boolean;
 }
-/** An older Hub sends none: the generic profile (launch args, custom models, no extra fields). */
+/** The generic profile (launch args, custom models, no extra fields): what the editor shows without Hub data. */
 export const GENERIC_PROFILE_FIELDS: ProfileFields = { env_fields: [], auth_methods: [], launch_args: true, custom_models: true, shadow_home: false };
-export function normalizeProfileFields(raw: any): ProfileFields {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return GENERIC_PROFILE_FIELDS;
+/** null: the Hub sent no profile_fields (it predates them), so provider-specific fields are unknown. */
+export function normalizeProfileFields(raw: any): ProfileFields | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const text = (v: unknown) => (typeof v === 'string' ? v : '');
   return {
     env_fields: Array.isArray(raw.env_fields)
@@ -205,8 +206,8 @@ export interface ProviderStatusRow extends ModelCatalogMetadata, ProviderRuntime
   acp_protocol: AcpProtocol | null;
   /** R1: Hub-declared profile config directory (field + env var); null = none or older Hub. */
   profile_config_dir: ProfileConfigDir | null;
-  /** Hub-declared provider-specific profile fields; the generic set from an older Hub. */
-  profile_fields: ProfileFields;
+  /** Hub-declared provider-specific profile fields; null from a Hub that predates them. */
+  profile_fields: ProfileFields | null;
 }
 function normalizeProviderStatusRow(raw: any): ProviderStatusRow {
   return {

@@ -48,7 +48,7 @@ const newProfile = (provider: string, used: string[]): ProviderProfile => ({
 export function ProfileRuntimeEditor({
   profile,
   configDir = null,
-  profileFields = GENERIC_PROFILE_FIELDS,
+  profileFields: declaredFields,
   onChange,
   disabled = false,
   onValidationChange,
@@ -56,12 +56,17 @@ export function ProfileRuntimeEditor({
   profile: ProviderProfile;
   /** Hub-declared config directory for profile.provider (row.profile_config_dir); null hides it. */
   configDir?: ProfileConfigDir | null;
-  /** Hub-declared provider-specific fields for profile.provider (row.profile_fields). */
-  profileFields?: ProfileFields;
+  /**
+   * Hub-declared provider-specific fields for profile.provider (row.profile_fields).
+   * null: the Hub predates them, so the generic fields show with a note; undefined: generic.
+   */
+  profileFields?: ProfileFields | null;
   onChange: (p: ProviderProfile) => void;
   disabled?: boolean;
   onValidationChange?: (error: string) => void;
 }) {
+  const profileFields = declaredFields || GENERIC_PROFILE_FIELDS;
+  const olderHub = declaredFields === null;
   const ownsConfigDir = configDir?.field === 'config_dir';
   const setsEnv = (rest: string) => (configDir?.env ? `Sets ${configDir.env}. ${rest}` : rest);
   const config = (key: keyof ProviderProfile['config'], value: unknown) =>
@@ -220,6 +225,11 @@ export function ProfileRuntimeEditor({
         {configDir?.field === 'home_path'
           ? row('home_path', 'Home directory', setsEnv('Leave blank to inherit.'))
           : null}
+        {olderHub ? (
+          <p role="note" className="text-xs text-muted" data-debug-id="profile-fields-older-hub">
+            This Hub is older than the app; some provider-specific fields are unavailable.
+          </p>
+        ) : null}
         {profileFields.shadow_home
           ? row(
               'shadow_home_path',
@@ -638,8 +648,10 @@ export default function ProviderProfilesSurface({ bridge, onHeadingChange }: {
   // profile has none of its own yet) carries it.
   const draftConfigDir =
     statuses.find((s) => s.provider === draft?.provider && s.profile_config_dir)?.profile_config_dir ?? null;
-  const draftProfileFields =
-    statuses.find((s) => s.provider === draft?.provider)?.profile_fields ?? GENERIC_PROFILE_FIELDS;
+  // null (a row from a Hub without profile_fields) shows the older-Hub note;
+  // no row at all leaves the generic fields.
+  const draftProfileRow = statuses.find((s) => s.provider === draft?.provider);
+  const draftProfileFields = draftProfileRow ? draftProfileRow.profile_fields : undefined;
   // Single fix for "profile enabled, disabled on this bridge": set the bridge flag only.
   async function enableOnBridge() {
     if (!draft) return;
