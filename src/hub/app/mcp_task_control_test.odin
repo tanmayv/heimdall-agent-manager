@@ -237,6 +237,19 @@ mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bo
 
 // This is a real repository/engine lease match on synthetic machines. The
 // separate acceptance task still must prove execution on actual bridges.
+// app_fixture_process_fact: these fixtures describe process states via their
+// seed rows. Since 64aea49f start/wake/match decisions consume only an
+// independent process observation, so the fixture translates at its boundary
+// (same mapping as http wire_fixture_process_fact).
+app_fixture_process_fact :: proc(inst: domain.Agent_Instance) -> agent.Agent_Liveness {
+	switch inst.runtime_status {
+	case "running", "idle", "busy", "blocked": return {state=.Alive, reason=.pty_child_alive, pid=42, ready=true}
+	case "starting", "launching", "stopping": return {state=.Alive, reason=.pty_child_alive, pid=42}
+	case "terminated": return {reason=.retired}
+	case: return {state=.Exited, reason=.missing_from_pty_roster}
+	}
+}
+
 mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,view:mcp.Access_View,mutations:=false) {
 	now:=mcp_task_test_now(nil)
 	g.repos.agents=sqlite.new_agent_repository(&g.sqlite_agents,&g.db)
@@ -249,6 +262,7 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	sink:=project.Bridge_Command_Sink{send_runtime_command=proc(ctx:rawptr,cmd:project.Runtime_Command)->(bool,domain.Domain_Error){return true,{}}}
 	g.agents=agent.new_agent_service_with_runtime(&g.repos.agents,&g.repos.bridges,&g.repos.projects,&g.repos.content,&g.repos.taskchains,sink,&g.bridge_runtime_registry,&g.clock,&g.ids)
 	g.agents.providers=&g.provider_repo
+	g.agents.fixture_start_fact=app_fixture_process_fact
 	defer project.bridge_runtime_registry_destroy(&g.bridge_runtime_registry)
 	g.task_engine.agent_service=&g.agents
 	g.task_engine.bridge_command_sink=sink

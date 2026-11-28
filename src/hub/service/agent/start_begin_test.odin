@@ -561,6 +561,12 @@ test_start_begin_acp_epoch :: proc(t:^testing.T) {start_test_run(t,start_acp_sce
 test_start_ticket_ownership :: proc(t:^testing.T) {start_test_run(t,start_owned_scenario)}
 
 Start_Race_Job :: struct { h:^Start_Test, bridge:bool, ref:string, opened, already:bool }
+// The loser sees either the winner's live process (already_running) or, when
+// it read the row before the winner's generation committed, the generation
+// fence (start_raced). Same contract as taskv2 test_grant_race_with_manual_start.
+start_race_lost :: proc(err: domain.Domain_Error) -> bool {
+	return err.code==.Conflict && (strings.contains(err.details_json,"start_raced") || strings.contains(err.details_json,"already_running"))
+}
 start_race_job :: proc(job:^Start_Race_Job) {
 	arena:virtual.Arena
 	assert(virtual.arena_init_growing(&arena)==nil)
@@ -570,11 +576,11 @@ start_race_job :: proc(job:^Start_Race_Job) {
 	if job.bridge {
 		_,_,_,ok,err:=start_begin_for_bridge(&job.h.service,"owner","brg","inst",job.ref)
 		job.opened=ok
-		job.already=err.code==.Conflict && strings.contains(err.details_json,"already_running")
+		job.already=start_race_lost(err)
 	} else {
 		_,ok,err:=start_instance(&job.h.service,start_test_auth(),"inst")
 		job.opened=ok
-		job.already=err.code==.Conflict && strings.contains(err.details_json,"already_running")
+		job.already=start_race_lost(err)
 	}
 }
 start_thread_race_scenario :: proc(t:^testing.T,h:^Start_Test) {

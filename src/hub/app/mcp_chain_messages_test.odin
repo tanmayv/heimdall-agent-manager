@@ -61,6 +61,7 @@ mcp_chain_message_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Han
 	defer project.bridge_runtime_registry_destroy(&g.bridge_runtime_registry)
 	sink:=MCP_Runtime_Test_Sink{g=g};defer mcp_runtime_test_sink_destroy(&sink)
 	g.agents.bridge_command_sink={ctx=&sink,send_runtime_command=mcp_runtime_test_send}
+	g.agents.fixture_start_fact=app_fixture_process_fact
 	g.content=content.new_content_service_with_runtime(&g.repos.content,&g.repos.agents,&g.repos.bridges,nil,&g.repos.taskchains,g.agents.bridge_command_sink,&g.clock,&g.ids)
 	g.content.title_nudge_cooldown_seconds=3600
 	// Coordinator idle-stop reset (REQ-CIS-1): only an accepted, delivered user

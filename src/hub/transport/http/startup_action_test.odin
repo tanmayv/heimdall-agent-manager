@@ -32,6 +32,14 @@ startup_launch_and_wake_payloads_carry_generation :: proc(t: ^testing.T) {
 startup_action_concurrent_retries_have_one_note_hook_and_wake :: proc(t: ^testing.T) {
 	f := wire_setup(t, "startup")
 	defer wire_teardown(f)
+	// start-success reports a launched generation; a launch opens run_count 1
+	// (a never-started row is refused as an inactive launch since 64aea49f).
+	launched, found, _ := iface.agent_get_instance(&f.ag_repo, f.instance_id)
+	if !testing.expect(t, found, "instance fixture") do return
+	launched.run_count = 1
+	_, launch_saved, _ := iface.agent_save_instance(&f.ag_repo, launched)
+	domain.agent_instance_destroy(&launched)
+	if !testing.expect(t, launch_saved, "launched generation fixture") do return
 	content_impl: sqlite.Content_Repo_SQLite
 	content_repo := sqlite.new_content_repository(&content_impl, &f.conn)
 	content := content_service.new_content_service(&content_repo, &f.ag_repo, &f.br_repo, nil, nil, &f.clock, &f.ids)
@@ -115,7 +123,8 @@ startup_action_concurrent_retries_have_one_note_hook_and_wake :: proc(t: ^testin
 	rows, _ = iface.content_list_messages(&content_repo, "chat_startup", f.owner, 20, "")
 	testing.expect_value(t, len(rows), 4)
 	// A new stopped epoch has no receipt: a valid credential still cannot revive it.
-	testing.expect(t, sqlite.exec(&f.conn, "UPDATE agent_instances SET launch_epoch='startup_epoch_3', runtime_status='stopped', startup_status='stopped' WHERE agent_instance_id='inst_wire_tb2';"))
+	// The stop is process evidence (a confirmed stop receipt), not a projection.
+	testing.expect(t, sqlite.exec(&f.conn, "UPDATE agent_instances SET launch_epoch='startup_epoch_3', runtime_status='stopped', startup_status='stopped', status_message='pty_stop_confirmed', stopped_at='2026-10-22T10:00:00Z' WHERE agent_instance_id='inst_wire_tb2';"))
 	inst, _, _ = iface.agent_get_instance(&f.ag_repo, f.instance_id)
 	stopped_assertion := agent_service.instance_assertion_token(inst)
 	defer delete(stopped_assertion)

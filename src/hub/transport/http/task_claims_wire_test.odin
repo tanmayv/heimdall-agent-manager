@@ -72,6 +72,7 @@ test_explicit_claim_http_coordinator_actor_and_beneficiary_separate :: proc(t: ^
     engine.uow_factory=&uow
     // Wake grants now use the shared start-ticket service, even for a live target.
     engine.agent_service = &f.ag_svc
+    f.ag_svc.fixture_start_fact = wire_fixture_process_fact
     engine.bridge_command_sink = project_service.Bridge_Command_Sink{send_runtime_command = proc(ctx: rawptr, command: project_service.Runtime_Command) -> (bool, domain.Domain_Error) { return true, {} }}
     f.ah.task_engine = &engine
     chain, _, _ := iface.taskchain_get_chain(&f.tc_repo, f.chain_id)
