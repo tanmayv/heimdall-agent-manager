@@ -30,18 +30,25 @@ const TRAITS: Record<RuntimeTransport, RuntimeTransportTraits> = {
 const NO_TRAITS: RuntimeTransportTraits = { label: '', structuredChat: false, acpRuntime: false };
 
 export const RUNTIME_TRANSPORTS = Object.keys(TRAITS) as RuntimeTransport[];
+/** What an absent (legacy) transport means: PTY, as runtime_transport_or_pty. */
+export const DEFAULT_RUNTIME_TRANSPORT: RuntimeTransport = 'pty';
 
 export function isRuntimeTransport(value: unknown): value is RuntimeTransport {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(TRAITS, value);
 }
 
 /** A known transport, else `fallback` (absent legacy values are PTY). */
-export function runtimeTransportOr(value: unknown, fallback: RuntimeTransport = 'pty'): RuntimeTransport {
+export function runtimeTransportOr(value: unknown, fallback: RuntimeTransport = DEFAULT_RUNTIME_TRANSPORT): RuntimeTransport {
   return isRuntimeTransport(value) ? value : fallback;
 }
 
 export function runtimeTransportTraits(transport: unknown): RuntimeTransportTraits {
   return isRuntimeTransport(transport) ? TRAITS[transport] : NO_TRAITS;
+}
+
+/** Whether any of `transports` runs on an ACP runtime (the provider offers ACP). */
+export function offersAcpRuntime(transports: readonly unknown[]): boolean {
+  return transports.some((t) => runtimeTransportTraits(t).acpRuntime);
 }
 
 export function runtimeTransportLabel(transport: unknown): string {

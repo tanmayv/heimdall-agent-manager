@@ -15,7 +15,10 @@
 #                   (has_prefix, contains, startsWith, includes, ...) or a literal
 #                   array tested with .includes/.indexOf. The names are read from
 #                   the registry itself, so a new provider is covered at once.
-#   transport-name  the literal "acp" or "pty" in a comparison or a `case` label.
+#   transport-name  the literal "acp" or "pty" in the same positions: a
+#                   comparison, a `case` label, a prefix/suffix/contains test
+#                   (slice.contains, has_prefix, startsWith, includes, ...) or a
+#                   literal array tested with .includes/.indexOf.
 #
 # Scope: Odin under src/ (not *_test.odin) and TypeScript under src/ui (not
 # *.test.ts[x]). tests/ is out of scope.
@@ -66,6 +69,8 @@ scan() { # rule names
 			-e "(==|!=)=?[[:space:]]*${Q}(acp|pty)${Q}"
 			-e "${Q}(acp|pty)${Q}[[:space:]]*(==|!=)"
 			-e "(^|[^A-Za-z0-9_])case[[:space:]][^:]*${Q}(acp|pty)${Q}"
+			-e "(has_prefix|has_suffix|contains|contains_any|equal_fold|index|startsWith|endsWith|includes|indexOf|match)\([^)]*${Q}(acp|pty)${Q}"
+			-e "\[[^]]*${Q}(acp|pty)${Q}[^]]*\]\.(includes|indexOf)\("
 		)
 		;;
 	esac
@@ -178,6 +183,12 @@ self_test() {
 		'src/ui/components/zz_planted.tsx|  const known = ['"'"'antigravity'"'"', '"'"'pi'"'"'].includes(provider);'
 		'src/ui/components/zz_planted.ts|  return transport !== '"'"'pty'"'"';'
 		'src/ui/components/zz_planted.ts|    case '"'"'acp'"'"': return 1;'
+		'src/bridge/zz_planted.odin|	if slice.contains([]string{"acp", "pty"}, t) do return'
+		'src/bridge/zz_planted.odin|	if strings.has_prefix(t, "acp") do return'
+		'src/hub/service/zz_planted.odin|	ok := strings.contains(transport, "pty")'
+		'src/ui/components/zz_planted.ts|  const acp = ['"'"'acp'"'"'].includes(t);'
+		'src/ui/components/zz_planted.ts|  if (t.startsWith('"'"'acp'"'"')) return 1;'
+		'src/ui/components/zz_planted.ts|  if (row.transports.includes('"'"'acp'"'"')) return 1;'
 	)
 	local entry rel content
 	for entry in "${cases[@]}"; do
@@ -196,6 +207,7 @@ self_test() {
 		'src/hub/service/zz_clean.odin|	// if provider == "claude" (comment)'
 		'src/hub/service/zz_clean.odin|	if name == "pipeline" do return'
 		'src/hub/service/zz_clean.odin|	if strings.has_prefix(cmd, "pip") do return'
+		'src/bridge/zz_clean.odin|	if strings.has_prefix(info.name, "pty-host-") do return'
 		'src/ui/components/zz_clean.tsx|   * `runtime_transport === '"'"'acp'"'"'` (JSDoc)'
 		'src/bridge/acp_zz_planted.odin|	if inst.runtime_transport == "acp" do return'
 		'src/hub/repository/sqlite/migrations/zz_planted.odin|	if provider == "claude" do return'

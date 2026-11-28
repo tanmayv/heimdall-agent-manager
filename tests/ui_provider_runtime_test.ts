@@ -593,4 +593,8 @@ test('runtime transport vocabulary parses names and exposes traits', async () =>
   assert.equal(t.runtimeTransportOptionLabel('pty', 'codex_app_server'), 'PTY');
   assert.equal(t.isAcpProtocol('codex_app_server'), true);
   assert.equal(t.isAcpProtocol('pty'), false);
+  assert.equal(t.DEFAULT_RUNTIME_TRANSPORT, 'pty');
+  assert.equal(t.offersAcpRuntime(['pty', 'acp']), true);
+  assert.equal(t.offersAcpRuntime(['pty']), false);
+  assert.equal(t.offersAcpRuntime([]), false);
 });

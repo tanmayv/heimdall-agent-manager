@@ -1,5 +1,5 @@
 import type { AcpAvailability } from '../../api/endpoints/bridgeSupport';
-import { isAcpProtocol, isRuntimeTransport, type AcpProtocol, type RuntimeTransport } from '../../api/runtimeTransport';
+import { DEFAULT_RUNTIME_TRANSPORT, isAcpProtocol, isRuntimeTransport, type AcpProtocol, type RuntimeTransport } from '../../api/runtimeTransport';
 
 /** Mirrors the provider transport/status contract; old bridges remain PTY-only. */
 export type { RuntimeTransport } from '../../api/runtimeTransport';
@@ -46,8 +46,8 @@ const textOrNull = (v: unknown) => typeof v === 'string' && v ? v : null;
 export function normalizeProviderRuntime(raw: any): ProviderRuntimeFields {
   const supported: RuntimeTransport[] = Array.isArray(raw?.transports)
     ? [...new Set<RuntimeTransport>(raw.transports.filter(isRuntimeTransport))] : [];
-  const transports: RuntimeTransport[] = supported.length ? supported : ['pty'];
-  const fallback = transports.includes('pty') ? 'pty' : transports[0];
+  const transports: RuntimeTransport[] = supported.length ? supported : [DEFAULT_RUNTIME_TRANSPORT];
+  const fallback = transports.includes(DEFAULT_RUNTIME_TRANSPORT) ? DEFAULT_RUNTIME_TRANSPORT : transports[0];
   const valid = (v: unknown): v is RuntimeTransport => isRuntimeTransport(v) && transports.includes(v);
   const default_transport = valid(raw?.default_transport) ? raw.default_transport : fallback;
   const transport = valid(raw?.transport) ? raw.transport : null;
@@ -56,7 +56,7 @@ export function normalizeProviderRuntime(raw: any): ProviderRuntimeFields {
     transports, default_transport, transport,
     // Shown as resolved by the Hub, never re-derived from transport/default_transport.
     // A row without a transport contract (a Hub that predates ACP) is PTY-only.
-    effective_transport: valid(raw?.effective_transport) ? raw.effective_transport : supported.length ? null : 'pty',
+    effective_transport: valid(raw?.effective_transport) ? raw.effective_transport : supported.length ? null : DEFAULT_RUNTIME_TRANSPORT,
     acp_adapter: adapter && typeof adapter === 'object' && !Array.isArray(adapter) ? {
       installed: adapter.installed === true,
       version: textOrNull(adapter.version), node_version: textOrNull(adapter.node_version),
