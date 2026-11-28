@@ -273,6 +273,78 @@ test_fleet_apply_active_claim_pack_generation_and_ready :: proc(t:^testing.T) {
 	domain.fleet_application_record_destroy(&noop)
 }
 
+Fleet_Changed_Capture :: struct {ids: [dynamic]string}
+
+// User decision 2026-11-28: Fleet Apply updates stopped managed instances too.
+// Their saved runtime changes without a launch, and their next start (user
+// restart or lease wake) uses it. The live instance in the same Apply is still
+// relaunched through the unchanged reconfiguration path (see also
+// test_fleet_apply_active_claim_pack_generation_and_ready).
+@(test)
+test_fleet_apply_updates_stopped_instances_for_their_next_start :: proc(t:^testing.T) {
+	fx,log,ok:=lease_fixture(t,"fleet_stopped");defer lease_fixture_close(fx,log);if !ok do return
+	chain:=seed_live_chain(t,fx,"fleet_stopped");fleet_feature_bridge(fx,"br_1");seed_fleet(fx,chain,"agt_w")
+	coord,_,_:=iface.agent_get_instance(&fx.agents,"inst_coord")
+	_=iface.fleet_scope_set(&fx.bridges,coord,"manual");domain.agent_instance_destroy(&coord)
+	_=iface.fleet_scope_set(&fx.bridges,seed_instance(fx,chain,"stopped_worker","agt_w","br_1","stopped"),"chain")
+	user_stopped:=seed_instance(fx,chain,"stopped_user","agt_r","br_1","stopped")
+	user_stopped.stopped_by=agent.STOPPED_BY_USER
+	user_stopped,_,_=iface.agent_save_instance(&fx.agents,user_stopped)
+	_=iface.fleet_scope_set(&fx.bridges,user_stopped,"chain")
+	_=iface.fleet_scope_set(&fx.bridges,seed_instance(fx,chain,"stopped_manual","agt_r","br_1","stopped"),"manual")
+	_=iface.fleet_scope_set(&fx.bridges,seed_instance(fx,chain,"live_worker","agt_r","br_1","running"),"chain")
+	before:=map[string]domain.Agent_Instance{}
+	defer {for _,&i in before do domain.agent_instance_destroy(&i);delete(before)}
+	for id in ([]string{"stopped_worker","stopped_user","stopped_manual"}) {i,_,_:=iface.agent_get_instance(&fx.agents,id);before[id]=i}
+	p:Fleet_Probe;defer fleet_probe_close(&p);s,sok:=fleet_test_service(t,fx,log,&p);if !sok do return
+	capture:Fleet_Changed_Capture;capture.ids=make([dynamic]string,context.temp_allocator)
+	s.event_ctx=&capture
+	s.on_instance_changed=proc(ctx:rawptr,id:string){c:=(^Fleet_Changed_Capture)(ctx);append(&c.ids,strings.clone(id,context.temp_allocator))}
+	r,accepted,e:=fleet_test_apply(&s,"stopped")
+	if !testing.expectf(t,accepted && e.code==.None,"Fleet Apply: %v %s",e.code,e.message) do return
+	defer domain.fleet_application_record_destroy(&r)
+	if testing.expect_value(t,len(r.application.targets),1) do testing.expect_value(t,r.application.targets[0].agent_instance_id,"live_worker")
+	for cmd in p.commands do testing.expect(t,!strings.contains(cmd.body_json,"stopped_"),"a stopped instance is never launched or stopped by Apply")
+	for id in ([]string{"stopped_worker","stopped_user"}) {
+		i,_,_:=iface.agent_get_instance(&fx.agents,id)
+		defer domain.agent_instance_destroy(&i)
+		b:=before[id]
+		testing.expectf(t,i.provider=="claude" && i.provider_profile=="claude" && i.model=="claude-sonnet-5-5","%s saves the applied runtime: %s/%s/%s",id,i.provider,i.provider_profile,i.model)
+		testing.expectf(t,i.configuration_revision==b.configuration_revision+1 && i.run_count==b.run_count && i.runtime_status=="stopped" && i.stopped_by==b.stopped_by,"%s stays stopped with its stop intent",id)
+	}
+	manual,_,_:=iface.agent_get_instance(&fx.agents,"stopped_manual")
+	testing.expect_value(t,manual.model,"claude-opus-5-5");domain.agent_instance_destroy(&manual)
+	testing.expect(t,len(capture.ids)==2 && slice_contains(capture.ids[:],"stopped_worker") && slice_contains(capture.ids[:],"stopped_user"),"each updated stopped instance is announced after COMMIT")
+	// Next start, user restart: the applied runtime.
+	auth:=contracts.Auth_Context{kind=.Internal_User,user_id="u1"}
+	ticket,te:=agent.start_begin(&log.service,auth,"stopped_user",{reason=.User_Restart,if_live=.Relaunch})
+	if testing.expect_value(t,te.code,domain.Error_Code.None) {
+		testing.expect(t,ticket.instance.provider=="claude" && ticket.instance.model=="claude-sonnet-5-5")
+		command:=agent.start_launch_json(&log.service,ticket)
+		testing.expect(t,strings.contains(command,`"model":"claude-sonnet-5-5"`),command)
+		delete(command)
+		agent.start_cancel(&log.service,&ticket);agent.start_ticket_destroy(&ticket)
+	}
+	// Next start, lease wake: the applied runtime.
+	_=publish_task(t,fx,chain,"stopped_task",brief=`{"goal":"g","acceptance":["a"],"assignee":"agt_w"}`)
+	l,held:=lease_of(fx,"stopped_worker")
+	if testing.expect(t,held,"the stopped worker is woken for its task") {
+		testing.expect(t,l.provider=="claude" && l.provider_profile=="claude" && l.model=="claude-sonnet-5-5","the lease wake launches the applied runtime")
+		woken,_,_:=iface.agent_get_instance(&fx.agents,"stopped_worker")
+		testing.expect(t,woken.model=="claude-sonnet-5-5" && woken.run_count==before["stopped_worker"].run_count+1)
+		domain.agent_instance_destroy(&woken)
+	}
+	// Applying the same settings again changes nothing.
+	again,aok,ae:=fleet.apply(&s,{kind=.Internal_User,user_id="u1"},"br_1",{request_id="stopped_again",expected_revision=1,default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	testing.expect(t,aok && ae.code==.None && len(capture.ids)==2,"no stopped instance differs from the applied runtime")
+	if aok do domain.fleet_application_record_destroy(&again)
+}
+
+slice_contains :: proc(items: []string, want: string) -> bool {
+	for item in items do if item == want do return true
+	return false
+}
+
 @(test)
 test_fleet_apply_override_removal_and_capability_retry :: proc(t:^testing.T) {
 	fx,log,ok:=lease_fixture(t,"fleet_override_retry");defer lease_fixture_close(fx,log);if !ok do return

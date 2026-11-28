@@ -19,3 +19,8 @@ fleet_on_changed :: proc(ctx: rawptr, owner: domain.User_ID, application: domain
 	data, _ := json.marshal(application,allocator=context.temp_allocator)
 	events.publish_resource_changed(&g.event_bus,string(owner),"bridge_fleet_application",application.application_id,application.state,string(data))
 }
+
+// Fleet Apply saved a new runtime on a stopped instance: publish its new row.
+fleet_on_instance_changed :: proc(ctx: rawptr, instance_id: string) {
+	task_engine_on_instance_changed(ctx, instance_id, "config_changed")
+}

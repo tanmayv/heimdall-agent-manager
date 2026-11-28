@@ -52,9 +52,14 @@ review gates retain their existing contracts.
    legacy choices constrain fallback; unavailable explicit values are preserved
    for typed launch validation, never substituted.
 
-The matcher, placement diagnosis/recovery, lease grant, trusted coordinator
-creation, subsequent starts/retries and effective placement displays use this
-policy. Task bridge pin → fleet bridge → chain directory → coordinator bridge
+The matcher, placement diagnosis/recovery, creation of a new managed instance
+(trusted coordinator creation, JIT workers and reviewers) and effective placement
+displays use this policy. An existing instance always launches with its own
+saved provider/profile/model (`agent.launch_selection` in
+`src/hub/service/agent/launch_runtime.odin`; the transport is frozen from it at
+each start): a user start or restart and a lease wake of the same instance
+resolve the same runtime, and a lease grant never rewrites it. Only an instance
+saved without a complete selection resolves the policy at its next start. Task bridge pin → fleet bridge → chain directory → coordinator bridge
 precedence is unchanged. Review placement keeps its existing pin semantics.
 Effective displays report `agent_override`, `bridge_default`, legacy `fleet` or
 `bridge_override`, or `catalog_default` as the source.
@@ -71,7 +76,7 @@ still requires the normal provider/profile/model validation.
 An inline claim promotes eligible task scope without replacing its running
 process. Its lease, context-pack placement (including `provider_profile`) and
 grant history record the actual instance tuple, even when the saved policy
-differs. Shared settings take effect at a subsequent real launch. This preserves
+differs. Shared settings reach the instance through Apply. This preserves
 the coordinator's pull-only behavior for tasks assigned to it and the required
 review gate.
 
@@ -80,8 +85,8 @@ There are **zero new Fleet-settings HTTP/RPC calls on startup or restart**, no
 agent-side settings fetch, no startup-triggered UI refetch and no new cache.
 The Hub passes provider/profile/model through existing launch commands; bootstrap
 traffic and frozen command redelivery remain unchanged. A committed snapshot is
-observed on the next real launch, not by rewriting an already committed launch
-command or restarting an instance during migration.
+observed by new instances and by the instances Apply updates, not by rewriting
+an already committed launch command or restarting an instance during migration.
 
 ## Task-agent scope
 
@@ -184,8 +189,12 @@ revision returns 409 before saving anything. Foreign resources return 404;
 unavailable explicit selections return 422 `fleet_selection_unavailable`.
 
 Only changed, currently running chain agents on the selected bridge become
-targets. Stopped, failed, unreachable, user-stopped and non-task instances are
-excluded. An unchanged actual tuple needs no restart, including a semantic
+targets. Changed stopped chain agents (verified exited or never started,
+including user-stopped ones, which stay stopped) are not targets: Apply saves
+the new provider/profile/model on them in its own transaction, fenced on the
+generation observed stopped and skipping an instance with an active
+reconfiguration, and their next start launches it. Unreachable (unverified) and
+non-task instances are left unchanged. An unchanged actual tuple needs no restart, including a semantic
 no-op. Removing an override compares the running process against the inherited
 default. Target acceptance rechecks settings revision, scope, ownership,
 project, claim identity, configuration revision, launch epoch and stop intent.

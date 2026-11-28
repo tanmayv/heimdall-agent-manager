@@ -100,6 +100,7 @@ test_fleet_preview_revalidates_changed_running_targets :: proc(t: ^testing.T) {
 	defer domain.fleet_application_record_destroy(&r)
 	testing.expect(t, r.application.targets[0].agent_instance_id==next.agent_instance_id && len(p.commands)==1, "Apply independently snapshots current targets; preview does not reserve them")
 	stopped, _, _ := iface.agent_get_instance(&fx.agents, i.agent_instance_id)
-	testing.expect(t, stopped.runtime_status=="stopped" && stopped.run_count==i.run_count && stopped.configuration_revision==i.configuration_revision)
+	testing.expect(t, stopped.runtime_status=="stopped" && stopped.run_count==i.run_count, "a stopped instance is not relaunched")
+	testing.expect(t, stopped.model=="claude-sonnet-5-5" && stopped.configuration_revision==i.configuration_revision+1, "Apply saves the new runtime on the stopped instance")
 	domain.agent_instance_destroy(&stopped)
 }
