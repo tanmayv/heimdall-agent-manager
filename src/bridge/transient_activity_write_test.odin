@@ -96,8 +96,10 @@ test_transient_activity_ingestion_has_zero_outgoing_status_or_hub_saves :: proc(
     testing.expect_value(t, transient_status_drain_to_hub(t, &conn, peer, &reader, &svc, id), 0)
     testing.expect_value(t, fixture.writes, 0)
     // Independent lifecycle changes continue to pass through after native events.
+    // Non-terminal: the Hub saves a terminal report only with pty-host child-exit
+    // evidence (dba0b4e1), which a status frame does not carry.
     sync.mutex_lock(&bridge_runtime_mutex)
-    bridge_runtime_set_status_locked(id, "stopped", "idle", bridge_runtime_now_ms(), true)
+    bridge_runtime_set_status_locked(id, "blocked", "waiting_user", bridge_runtime_now_ms(), true)
     sync.mutex_unlock(&bridge_runtime_mutex)
     testing.expect_value(t, transient_status_drain_to_hub(t, &conn, peer, &reader, &svc, id), 1)
     testing.expect_value(t, fixture.writes, 1)

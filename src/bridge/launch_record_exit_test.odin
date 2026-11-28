@@ -21,7 +21,10 @@ test_acp_lost_status_removes_launch_record :: proc(t: ^testing.T) {
 		testing.expect(t, recorded)
 		acp_runtime_lost_status(id, closed)
 		_, still := bridge_runtime_get_launch(id)
-		testing.expect(t, !still, "ACP lost-status must drop the launch record")
+		// Only a confirmed close proves the agent is gone (1bbd38cb); an
+		// unconfirmed one may leave a live child, so its record stays.
+		if closed do testing.expect(t, !still, "confirmed ACP lost-status must drop the launch record")
+		else do testing.expect(t, still, "unconfirmed ACP close keeps the launch record of a possibly live child")
 	}
 }
 

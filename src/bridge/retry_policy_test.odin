@@ -170,6 +170,11 @@ test_bridge_http_attempt_retriable_by_method :: proc(t: ^testing.T) {
 
 @(test)
 test_bridge_launch_dedupe_idempotency :: proc(t: ^testing.T) {
+	// Isolated registries: wiping the shared ones raced other bridge tests.
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	launches := bridge_runtime_test_isolate_launches()
+	defer bridge_runtime_test_restore_launches(launches)
 	bridge_runtime_init()
 
 	// 1. Command caching deduplication
@@ -215,8 +220,6 @@ test_bridge_launch_dedupe_idempotency :: proc(t: ^testing.T) {
 	}
 	sync.mutex_unlock(&bridge_runtime_mutex)
 	testing.expect(t, count == 1, "exactly one launch record must exist (no duplicate)")
-
-	bridge_runtime_test_reset()
 }
 
 // REQ-ERR-PROTO-B: after a hub restart the reconnect delays double from ~500ms up to
