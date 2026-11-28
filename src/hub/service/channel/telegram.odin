@@ -10,6 +10,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import "core:unicode/utf8"
+import platform "odin_test:hub/platform"
 import httpc "odin_test:lib/httpc"
 
 Telegram_Adapter :: struct {
@@ -122,6 +123,15 @@ inbound_destroy_batch :: proc(batch: []Inbound, allocator := context.allocator) 
 	delete(batch, allocator)
 }
 
+@(private="file")
+telegram_provider_time :: proc(value: json.Value) -> string {
+	date, ok := value.(json.Integer)
+	seconds := i64(date)
+	// Leave invalid dates absent and avoid overflowing time.Time's nanoseconds.
+	if !ok || seconds <= 0 || seconds > max(i64) / i64(time.Second) do return ""
+	return platform.format_rfc3339_utc(time.unix(seconds, 0))
+}
+
 telegram_poll :: proc(ctx: rawptr, cursor: string, cancel: ^bool, allocator := context.allocator) -> (batch: []Inbound, next_cursor: string, err: Channel_Error) {
 	t := (^Telegram_Adapter)(ctx)
 	if cancel != nil && sync.atomic_load(cancel) do return nil, "", {kind = .Aborted, message = "telegram request aborted"}
@@ -186,6 +196,8 @@ telegram_poll :: proc(ctx: rawptr, cursor: string, cancel: ^bool, allocator := c
 			external_user_id = strings.clone(fmt.tprintf("%d", user_id), allocator),
 			chat_is_private = private, sender_display = strings.clone(display, allocator),
 			kind = kind, text = strings.clone(text, allocator), media = media,
+			// Pairing and disconnect keep their existing treatment of time.
+			provider_time = strings.clone(telegram_provider_time(m["date"]), allocator) if kind == .Text || kind == .Media else "",
 		})
 	}
 	if highest >= 0 && highest < max(i64) do next = fmt.tprintf("%d", highest+1)

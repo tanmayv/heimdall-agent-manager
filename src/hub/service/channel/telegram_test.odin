@@ -211,6 +211,51 @@ telegram_test_inject_media :: proc(t: ^testing.T, f: ^Telegram_Test_Fixture, med
 	}{111, 222, {media_type, "AP+A", "Application/PDF; charset=binary", "invoice.pdf", "caption 🌏", declared}})
 }
 
+telegram_test_inject_message :: proc(t: ^testing.T, f: ^Telegram_Test_Fixture, id: i64, date, content: string) -> bool {
+	id_text := fmt.tprintf("%d", id)
+	raw := strings.concatenate({
+		`{"raw_update":{"update_id":`, id_text, `,"message":{"message_id":`, id_text,
+		`,"chat":{"id":111,"type":"private"},"from":{"id":222,"first_name":"Test"},`, date, content, "}}}",
+	}, context.temp_allocator)
+	base, _ := httpc.parse_url(f.base)
+	resp, err := httpc.send({method = .POST, url = base, path = {"_control", "inject"}, body = httpc.raw_body("application/json", transmute([]byte)raw)})
+	defer httpc.response_destroy(&resp)
+	return testing.expectf(t, err == .None && resp.status == 200, "fake Telegram inject status %d error %v: %s for %s", resp.status, err, string(resp.body), raw)
+}
+
+@(test)
+test_telegram_poll_preserves_only_valid_message_dates :: proc(t: ^testing.T) {
+	f: Telegram_Test_Fixture
+	defer telegram_test_stop(&f)
+	if !telegram_test_start(t, &f) do return
+	cases := []struct {date, content, expected: string, kind: Inbound_Kind}{
+		{`"date":1794916801,"edit_date":1794916810,`, `"text":"fresh text"`, "2026-11-17T12:00:01Z", .Text},
+		{`"date":2147483648,`, `"caption":"fresh attachment","document":{"file_id":"file","file_unique_id":"file-unique"}`, "2038-01-19T03:14:08Z", .Media},
+		{"", `"text":"missing date"`, "", .Text},
+		{`"date":null,`, `"text":"null date"`, "", .Text},
+		{`"date":"1794916801",`, `"text":"string date"`, "", .Text},
+		{`"date":1794916801.5,`, `"text":"fractional date"`, "", .Text},
+		{`"date":0,`, `"text":"zero date"`, "", .Text},
+		{`"date":-1,`, `"text":"negative date"`, "", .Text},
+		{`"date":9223372037,`, `"text":"out of range date"`, "", .Text},
+		{`"date":1794916801,`, `"text":"/start test-code"`, "", .Start},
+		{`"date":1794916801,`, `"text":"/disconnect"`, "", .Disconnect},
+	}
+	for c, i in cases {
+		if !telegram_test_inject_message(t, &f, i64(i+1), c.date, c.content) do return
+	}
+	adapter := telegram_adapter(&f.telegram)
+	batch, next, err := adapter.poll(adapter.ctx, "", nil)
+	defer inbound_destroy_batch(batch)
+	defer delete(next)
+	if !testing.expect(t, err.kind == .None && len(batch) == len(cases), err.message) do return
+	for c, i in cases {
+		testing.expect_value(t, batch[i].kind, c.kind)
+		testing.expectf(t, batch[i].provider_time == c.expected, "date fixture %q maps to %q, got %q", c.date, c.expected, batch[i].provider_time)
+	}
+	testing.expect_value(t, next, "12")
+}
+
 @(test)
 test_telegram_poll_media_kinds :: proc(t: ^testing.T) {
 	f: Telegram_Test_Fixture

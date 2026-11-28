@@ -1,6 +1,7 @@
 package bots
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
@@ -161,23 +162,43 @@ test_canonical_telegram_pairing_requires_new_code_and_fences_same_second_updates
 	i := strings.index(link.pairing_url,prefix)
 	if !testing.expect(t,i>=0) do return
 	code := link.pairing_url[i+len(prefix):]
-	pair := channel.Inbound{kind=.Start,text=code,chat_is_private=true,update_key="telegram:1:40",external_chat_id="fake-recipient",
-		external_user_id="fake-sender",provider_time=now}
+	pair := channel.Inbound{kind=.Start,text=code,chat_is_private=true,update_key="telegram:123456:40",external_chat_id="111",
+		external_user_id="222",provider_time=now}
 	remaining, pair_err := bots_telegram_canonical_batch(s,{pair},now)
 	if !testing.expect(t,len(remaining)==0 && pair_err.code==.None,pair_err.message) do return
 	binding, bound, bind_err := iface.binding_get_active_by_owner(&af.repos.bots,"alice","telegram")
 	if !testing.expect(t,bound && bind_err.code==.None && binding.binding_id!="chb_legacy",bind_err.message) do return
 	grant, granted, grant_err := iface.bot_channel_conversion_binding_get(&af.repos.bots,binding.binding_id)
 	testing.expect(t,granted && grant_err.code==.None && grant.pairing_update_key==pair.update_key && grant.activation_generation==a.generation)
-	event := pair
-	event.kind=.Text
-	event.text="old update with the same second"
-	event.update_key="telegram:1:39"
-	ignored, ignored_err := accept_canonical_channel_text(s,&svc,"telegram",event)
-	testing.expect(t,ignored_err.code==.None && ignored.disposition==.Handled && ignored.message_id=="")
-	event.update_key="telegram:1:41"
-	fresh, fresh_err := accept_canonical_channel_text(s,&svc,"telegram",event)
-	testing.expect(t,fresh_err.code==.None && fresh.message_id!="",fresh_err.message)
+	// Use real getUpdates decoding for the initial post-pair delivery and for
+	// queued/invalid updates that must neither reach the vault nor be stored.
+	provider: channel.Telegram_Test_Fixture
+	defer channel.telegram_test_stop(&provider)
+	if !channel.telegram_test_start(t,&provider) do return
+	cases := []struct {id: i64, date, text: string, accepted: bool}{
+		{39,`"date":1794916800,`,"before the pairing update",false},
+		{41,`"date":1794916799,`,"before the pairing second",false},
+		{42,`"date":"1794916801",`,"invalid date",false},
+		{43,"","missing date",false},
+		{44,`"date":1794916800,`,"in the pairing second",true},
+		{45,`"date":1794916801,`,"after the pairing second",true},
+	}
+	for c in cases {
+		if !channel.telegram_test_inject_message(t,&provider,c.id,c.date,fmt.tprintf(`"text":%q`,c.text)) do return
+	}
+	adapter := channel.telegram_adapter(&provider.telegram)
+	batch, next, poll_err := adapter.poll(adapter.ctx,"",nil)
+	defer channel.inbound_destroy_batch(batch)
+	defer delete(next)
+	if !testing.expect(t,poll_err.kind==.None && len(batch)==len(cases),poll_err.message) do return
+	testing.expect_value(t,next,"46")
+	for c,i in cases {
+		exchanges := f.exchanges
+		result, err := accept_canonical_channel_text(s,&svc,"telegram",batch[i])
+		testing.expect(t,err.code==.None && result.disposition==.Handled,err.message)
+		testing.expectf(t,(result.message_id!="")==c.accepted,"canonical acceptance for %q",c.text)
+		if !c.accepted do testing.expect_value(t,f.exchanges,exchanges)
+	}
 	rows, read_err := iface.content_list_messages(&af.repos.content,a.conversation_id,"alice",10,"")
-	testing.expect(t,read_err.code==.None && len(rows)==1)
+	testing.expect(t,read_err.code==.None && len(rows)==2,read_err.message)
 }
