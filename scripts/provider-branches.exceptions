@@ -5,21 +5,7 @@
 # in the file: one more fails (a new branch), fewer fails (lower the count, or
 # drop the entry when the follow-up is done).
 #
-# What is left is Odin transport branching in the Hub and Bridge: launch epochs,
-# activity and readiness ownership, inbox delivery and ACP-only endpoints, each
-# a different capability. Follow-up (one task, task_18ec39b0377b293b): give Runtime_Transport_
-# Capabilities a field per behaviour (contracts/runtime_transport.odin, as
-# send_now already is) and read it at these sites; the UI already decides on
-# traits (src/ui/api/runtimeTransport.ts).
-
-transport-name|src/bridge/agent_reconcile.odin|2|ACP intents skip PTY reconcile; capability: runtime reconciles its own instances (route via bridge_runtime_owner)
-transport-name|src/bridge/hub_runtime_client.odin|7|launch epoch and idle restart, runtime dispatch on launch, ACP-owned activity; capabilities: explicit_launch_epoch, owns_activity, plus a runtime factory table
-transport-name|src/bridge/provider_catalog_cache.odin|2|catalog validation: a transport that needs an ACP recipe; capability: requires_recipe
-transport-name|src/bridge/pty_host_runtime.odin|1|PTY path skips an ACP instance; capability: owns_activity / runtime owner check
-transport-name|src/bridge/startup_readiness.odin|2|ACP session readiness gate; capability: session_ready_gate
-transport-name|src/hub/service/agent/agent_service.odin|3|explicit launch epoch and frozen-transport validation; capabilities: explicit_launch_epoch, requires_recipe
-transport-name|src/hub/service/agent/instance_reconfiguration.odin|2|turn-held inputs and destination readiness for ACP; capabilities: runtime_reads_inbox, requires_recipe
-transport-name|src/hub/service/content/assistant_message.odin|1|assistant segments require a structured runtime; capability: streams_assistant_segments
-transport-name|src/hub/transport/http/agent_action_handlers.odin|2|ACP inbox fetch and unread semantics; capability: runtime_reads_inbox
-transport-name|src/hub/transport/http/provider_extension_handlers.odin|1|extension sync skipped under ACP; capability: uses_provider_hooks
-transport-name|src/hub/transport/http/provider_handlers.odin|1|re-detect when ACP is selected and not ready; capability: requires_recipe (move into resolve_runtime_transport)
+# Empty: transport differences are Runtime_Transport_Capabilities fields
+# (src/contracts/runtime_transport.odin) and Agent_Runtime methods
+# (src/bridge/runtime_iface.odin); the UI decides on traits
+# (src/ui/api/runtimeTransport.ts).

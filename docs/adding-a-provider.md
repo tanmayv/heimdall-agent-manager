@@ -67,9 +67,9 @@ flowchart LR
   `default_transport`. The bridge records the transport for each instance, and `bridge_runtime_owner`
   routes every call to the matching runtime. There is no default transport: an instance with no
   recognised transport gets no input.
-- **`Agent_Runtime`** ([`src/bridge/runtime_iface.odin`](../src/bridge/runtime_iface.odin)): `submit`,
-  `send_now`, `interrupt`, `stop`, `can_steer`, `usage`, plus `inputs_read`, `release`, `child_exited` and
-  `raw_input`, each with a documented reason. It has two implementations,
+- **`Agent_Runtime`** ([`src/bridge/runtime_iface.odin`](../src/bridge/runtime_iface.odin)): `launch`,
+  `submit`, `send_now`, `interrupt`, `stop`, `can_steer`, `usage`, plus `retry_launch`, `inputs_read`,
+  `release`, `child_exited` and `raw_input`, each with a documented reason. It has two implementations,
   [`runtime_acp.odin`](../src/bridge/runtime_acp.odin) and [`runtime_pty.odin`](../src/bridge/runtime_pty.odin).
   `bridge_runtime_effective_mode` applies the shared policy: notifications always queue, and steer turns
   into send now when the runtime cannot steer.
@@ -493,9 +493,5 @@ Security (from R6):
   `BRIDGE_EXT_ESTIMATE_MULTIPLIER`. Antigravity reports metrics but no context size, so it is estimated
   too.
 - The Antigravity ask-mode allowlist is `view_file` only until real captures show other read-only tools.
-- Hub and Bridge code still branches on the transport name in a few places (launch epochs, activity and
-  readiness ownership, ACP inbox delivery). They are listed, with the capability each needs, in
-  `scripts/provider-branches.exceptions`; the follow-up (`task_18ec39b0377b293b`) is one
-  `Runtime_Transport_Capabilities` field per behaviour.
 - The profile editor stores one bridge secret, `api_key`: a second `secret` profile env field needs a new
   bridge config field (`profile_config_env_field`) as well as descriptor data.

@@ -445,11 +445,14 @@ The full walkthrough, with every field and the reviewer checklist (G1-G12), is
 - **Transport per profile (R3).** `resolve_runtime_transport`
   ([runtime_transport.odin](../src/hub/service/provider/runtime_transport.odin)) applies instance override > profile
   setting > catalog `default_transport`; the instance freezes the result, and transport differences are
-  `Runtime_Transport_Capabilities` data ([contracts/runtime_transport.odin](../src/contracts/runtime_transport.odin);
-  UI mirror [runtimeTransport.ts](../src/ui/api/runtimeTransport.ts)).
+  `Runtime_Transport_Capabilities` data, one field per behaviour (`send_now`, `requires_recipe`,
+  `explicit_launch_epoch`, `owns_activity`, `session_ready_gate`, `protocol_startup`, `pipe_hosted`,
+  `delivers_inputs`, `streams_assistant_segments`, `skips_extension_hooks`;
+  [contracts/runtime_transport.odin](../src/contracts/runtime_transport.odin); UI mirror
+  [runtimeTransport.ts](../src/ui/api/runtimeTransport.ts)).
 - **`Agent_Runtime`.** The bridge drives every agent through one turn-based interface
-  ([runtime_iface.odin](../src/bridge/runtime_iface.odin)): `submit`, `send_now`, `interrupt`, `stop`, `can_steer`,
-  `usage`, `inputs_read`, `release`, `child_exited`, `raw_input`, and the R7 context policy: `context_sources` (the
+  ([runtime_iface.odin](../src/bridge/runtime_iface.odin)): `launch`, `retry_launch`, `submit`, `send_now`,
+  `interrupt`, `stop`, `can_steer`, `usage`, `inputs_read`, `release`, `child_exited`, `raw_input`, and the R7 context policy: `context_sources` (the
   only signals that drive its usage and rollover, one usage source per instance), `compact` (native compaction at a
   trusted idle; nil means it cannot) and `handoff_request` (asks for the handoff before a rollover; required when
   `compact` is nil). `bridge_runtime_owner` routes each call to the instance's runtime, and
@@ -467,8 +470,8 @@ The full walkthrough, with every field and the reviewer checklist (G1-G12), is
   `acp_host_install_command`), and a failed install carries npm's redacted diagnostics.
 - **No provider or transport branching in shared code (G9).** `scripts/check-provider-branches.sh` (also
   `nix flake check`, `checks.provider-branches`) fails when shared Odin or UI code compares a provider or transport
-  name; adapter files are listed in `scripts/provider-branches.allow`, and the few known leaks, each with its
-  follow-up, in `scripts/provider-branches.exceptions`.
+  name; adapter files are listed in `scripts/provider-branches.allow`; `scripts/provider-branches.exceptions` (known
+  leaks with exact counts, shrink-only) is empty.
 
 ### 5.6 Shell sessions and previews
 

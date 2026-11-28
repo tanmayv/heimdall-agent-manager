@@ -292,9 +292,16 @@ self_test() {
 	cp "$tmp/zz_allow" "$tmp/$ALLOW_FILE"
 
 	# A known exception's count is exact: one more match fails, and so does a
-	# stale (too high) count.
+	# stale (too high) count. With no real exception left, plant one so the
+	# mechanism stays covered.
 	local first
 	first=$(data_lines "$tmp/$EXCEPTIONS_FILE" | head -n1)
+	if [[ -z $first ]]; then
+		printf '%s\n' '	if t == "pty" do return' >"$tmp/src/zz_known.odin"
+		first='transport-name|src/zz_known.odin|1|self-test known exception'
+		printf '%s\n' "$first" >>"$tmp/$EXCEPTIONS_FILE"
+		check "$tmp" >/dev/null 2>&1 || { echo "self-test: a planted known exception was rejected" >&2; return 1; }
+	fi
 	if [[ -n $first ]]; then
 		local erule efile
 		IFS='|' read -r erule efile _ <<<"$first"
