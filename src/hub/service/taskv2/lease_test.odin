@@ -714,6 +714,8 @@ test_instance_terminal_blocks_until_explicit_retry :: proc(t: ^testing.T) {
 
 // A generic user start/restart: the agent's own start-success recovers the
 // parked task with no second ticket answer; a duplicate signal is a no-op.
+// Since 64aea49f any live process answers the block: the readiness flag is not
+// required (user decision 2026-11-28, T2).
 @(test)
 test_start_success_recovers_matching_agent_block :: proc(t: ^testing.T) {
 	fx, log, ok := lease_fixture(t, "c_ready")
@@ -729,16 +731,16 @@ test_start_success_recovers_matching_agent_block :: proc(t: ^testing.T) {
 	_, _, _ = iface.agent_save_instance(&fx.agents, inst)
 	on_instance_terminal(&fx.svc, "inst_w1")
 	if !testing.expect(t, is_agent_not_running_block(get_task(fx, "task_1").blocked_on_json), "dead holder parks") do return
-	// Not yet ready: a launching instance answers nothing.
+	// A live (still starting) process already answers the block.
 	inst.runtime_status = "starting"
 	_, _, _ = iface.agent_save_instance(&fx.agents, inst)
 	on_start_success(&fx.svc, inst)
-	testing.expect(t, is_agent_not_running_block(get_task(fx, "task_1").blocked_on_json), "no recovery before readiness")
+	_, held := lease_of(fx, "inst_w1")
+	testing.expect(t, held && get_task(fx, "task_1").blocked_on_json == "", "a live process answers and regrants")
+	// Readiness and a duplicate signal are no-ops.
 	inst.runtime_status = "running"
 	_, _, _ = iface.agent_save_instance(&fx.agents, inst)
 	on_start_success(&fx.svc, inst)
-	_, held := lease_of(fx, "inst_w1")
-	testing.expect(t, held && get_task(fx, "task_1").blocked_on_json == "", "readiness answers and regrants")
 	on_start_success(&fx.svc, inst)
 	leases, _ := iface.taskchain_list_leases_by_chain(&fx.repo, chain.chain_id)
 	testing.expect_value(t, len(leases), 1)
