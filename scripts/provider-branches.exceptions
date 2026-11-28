@@ -7,7 +7,7 @@
 #
 # What is left is Odin transport branching in the Hub and Bridge: launch epochs,
 # activity and readiness ownership, inbox delivery and ACP-only endpoints, each
-# a different capability. Follow-up (one task): give Runtime_Transport_
+# a different capability. Follow-up (one task, task_18ec39b0377b293b): give Runtime_Transport_
 # Capabilities a field per behaviour (contracts/runtime_transport.odin, as
 # send_now already is) and read it at these sites; the UI already decides on
 # traits (src/ui/api/runtimeTransport.ts).

@@ -492,7 +492,7 @@ Security (from R6):
 - The Antigravity ask-mode allowlist is `view_file` only until real captures show other read-only tools.
 - Hub and Bridge code still branches on the transport name in a few places (launch epochs, activity and
   readiness ownership, ACP inbox delivery). They are listed, with the capability each needs, in
-  `scripts/provider-branches.exceptions`; the follow-up is one `Runtime_Transport_Capabilities` field per
-  behaviour.
+  `scripts/provider-branches.exceptions`; the follow-up (`task_18ec39b0377b293b`) is one
+  `Runtime_Transport_Capabilities` field per behaviour.
 - The profile editor stores one bridge secret, `api_key`: a second `secret` profile env field needs a new
   bridge config field (`profile_config_env_field`) as well as descriptor data.
