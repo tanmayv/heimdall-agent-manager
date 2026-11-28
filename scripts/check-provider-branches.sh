@@ -23,6 +23,17 @@
 # Scope: Odin under src/ (not *_test.odin) and TypeScript under src/ui (not
 # *.test.ts[x]). tests/ is out of scope.
 #
+# Blind spots (a line-based grep cannot see them; reviewers still apply G9, and
+# --self-test pins each one so a change in coverage is noticed):
+#   - a name behind a named constant: provider == CODEX_PROVIDER;
+#   - a comparison split across lines: provider ==<newline>"codex";
+#   - map, Record or Set lookups: {codex: x}[provider], new Set(['codex']).has(p);
+#   - regex literals: /^claude/.test(provider);
+#   - case-insensitive compares with a differently cased literal:
+#     strings.equal_fold(provider, "Codex"), or toLowerCase() against a cased literal;
+#   - inside a known-exception file, replacing one branch by another keeps the
+#     count, so the swap passes (counts are per file, not per line).
+#
 # Where a match is allowed:
 #   scripts/provider-branches.allow       adapter files: rule|file|reason (a
 #                                         directory ends in /); an entry that
@@ -234,6 +245,29 @@ self_test() {
 		rm -f "$tmp/$rel"
 	done
 
+	# Documented blind spots (header): these pass today. If one starts failing,
+	# coverage improved: move it to the cases above and update the header.
+	local -a blind=(
+		'src/hub/service/zz_blind.odin|	if provider == CODEX_PROVIDER do return'
+		'src/hub/service/zz_blind.odin|	if strings.equal_fold(provider, "Codex") do return'
+		'src/ui/components/zz_blind.ts|  const x = ({ codex: 1 } as any)[provider];'
+		'src/ui/components/zz_blind.ts|  const y = new Set(['"'"'codex'"'"']).has(provider);'
+		'src/ui/components/zz_blind.ts|  const z = /^claude/.test(provider);'
+	)
+	for entry in "${blind[@]}"; do
+		rel=${entry%%|*}
+		content=${entry#*|}
+		printf '%s\n' "$content" >"$tmp/$rel"
+		if ! check "$tmp" >/dev/null 2>&1; then
+			echo "self-test: documented blind spot is now detected (update the header): $content" >&2
+			return 1
+		fi
+		rm -f "$tmp/$rel"
+	done
+	printf '%s\n' '	if provider ==' '		"codex" do return' >"$tmp/src/hub/service/zz_blind.odin"
+	check "$tmp" >/dev/null 2>&1 || { echo "self-test: a multi-line compare is now detected (update the header)" >&2; return 1; }
+	rm -f "$tmp/src/hub/service/zz_blind.odin"
+
 	# Allowlist: an exact file is exempt (another match there passes); a
 	# directory entry ends in / and covers only files under it; an entry that
 	# exempts nothing fails.
@@ -275,6 +309,12 @@ self_test() {
 			return 1
 		fi
 		cp "$tmp/zz_saved" "$tmp/$efile"
+		# Blind spot (header): swapping one branch for another at the same count passes.
+		local lno
+		lno=$(grep -nE '"(acp|pty|codex|claude)"' "$tmp/$efile" | head -n1 | cut -d: -f1)
+		awk -v n="$lno" 'NR == n { print "	if swapped == \"pty\" do return"; next } { print }' "$tmp/zz_saved" >"$tmp/$efile"
+		check "$tmp" >/dev/null 2>&1 || { echo "self-test: a same-count swap in $efile is now detected (update the header)" >&2; return 1; }
+		cp "$tmp/zz_saved" "$tmp/$efile"
 		awk -F'|' -v OFS='|' -v f="$efile" '!done && $2 == f { $3 = $3 + 1; done = 1 } { print }' \
 			"$tmp/$EXCEPTIONS_FILE" >"$tmp/zz_exc" && cp "$tmp/zz_exc" "$tmp/$EXCEPTIONS_FILE"
 		if check "$tmp" >/dev/null 2>&1; then
@@ -282,7 +322,7 @@ self_test() {
 			return 1
 		fi
 	fi
-	echo "check-provider-branches self-test: OK (${#cases[@]} violations detected, ${#clean[@]} clean lines accepted)"
+	echo "check-provider-branches self-test: OK (${#cases[@]} violations detected, ${#clean[@]} clean lines accepted, $((${#blind[@]} + 2)) documented blind spots pinned)"
 }
 
 default_root() { cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd; }
