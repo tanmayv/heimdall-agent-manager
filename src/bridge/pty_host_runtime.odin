@@ -430,11 +430,11 @@ bridge_pty_host_build_spawn :: proc(instance_id, run_dir, provider, model, agent
 	return req, ok
 }
 
-// Args of a launch without a provider profile: for Codex, the overrides that load
-// this bridge's own extension instead of the shared newest release. Claude and
-// the other providers get none.
+// Args of a launch without a provider profile: for the Codex_Plugin extension
+// kind, the overrides that load this bridge's own extension instead of the
+// shared newest release (provider_extension_codex_own.odin). Other kinds get none.
 bridge_pty_host_default_profile_args :: proc(provider: string) -> []string {
-	if bridge_extension_canonical_provider(provider) != "codex" do return nil
+	if bridge_extension_kind(provider) != .Codex_Plugin do return nil
 	return bridge_codex_own_launch_args()
 }
 

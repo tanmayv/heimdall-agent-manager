@@ -5,11 +5,6 @@
 # in the file: one more fails (a new branch), fewer fails (lower the count, or
 # drop the entry when the follow-up is done).
 
-provider-name|src/bridge/provider_extension_bundle.odin|2|bundle directory variants hard-code the claude/claude-code alias; derive them from the descriptor (provider, aliases, extension_dir)
-provider-name|src/bridge/provider_extension_install.odin|5|install argv and manifest path switch on provider names; switch on Provider_Extension_Kind as the reconcile path does
-provider-name|src/bridge/provider_profile_runtime.odin|1|Codex shadow-home overlay keyed by provider name; make it a descriptor trait
-provider-name|src/bridge/provider_store.odin|1|Codex --no-daemon launch flag keyed by provider name; make it a descriptor trait
-provider-name|src/bridge/pty_host_runtime.odin|1|own-extension launch args keyed by "codex"; key them by the Codex_Plugin extension kind
 provider-name|src/ui/components/providers/ProviderProfilesSurface.tsx|3|Codex/Antigravity profile fields; render from Hub-sent descriptor profile fields
 provider-name|src/ui/components/providers/ProviderRuntimeControl.tsx|1|Codex app-server label; label from the ACP descriptor protocol sent by the Hub
 transport-name|src/bridge/agent_reconcile.odin|2|move this transport branch to a Runtime_Transport_Capabilities field (contracts/runtime_transport.odin)

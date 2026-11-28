@@ -2,7 +2,9 @@ package main
 
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
+import contracts "odin_test:contracts"
 import cfg_lib "odin_test:lib/config"
 
 // bridge_get_bundled_extensions_dir resolves the base directory containing bundled extensions.
@@ -69,14 +71,19 @@ expand_home_temp :: proc(path: string, allocator := context.temp_allocator) -> s
 	return path
 }
 
-@(private="file")
+// bridge_provider_directory_variants lists the directory names a provider's
+// bundled extension may live under: the name as given, then (for a registered
+// provider) its canonical id, its aliases and its descriptor extension_dir.
 bridge_provider_directory_variants :: proc(provider: string, allocator := context.allocator) -> []string {
 	variants := make([dynamic]string, allocator)
-	append(&variants, provider)
-	if provider == "claude" {
-		append(&variants, "claude-code")
-	} else if provider == "claude-code" {
-		append(&variants, "claude")
+	add :: proc(variants: ^[dynamic]string, name: string) {
+		if name != "" && !slice.contains(variants[:], name) do append(variants, name)
+	}
+	add(&variants, provider)
+	if d, ok := contracts.provider_descriptor(provider); ok {
+		add(&variants, d.provider)
+		for alias in d.aliases do add(&variants, alias)
+		add(&variants, d.extension_dir)
 	}
 	return variants[:]
 }

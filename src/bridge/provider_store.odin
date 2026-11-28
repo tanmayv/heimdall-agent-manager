@@ -162,7 +162,7 @@ bridge_runtime_agent_argv_for_profile :: proc(profile: Bridge_Provider_Profile, 
 	// explicitly bypasses even an already-running daemon.
 	args: [dynamic]string
 	defer delete(args)
-	if bridge_extension_canonical_provider(profile.name) == "codex" && len(profile.command) > 0 && bridge_codex_no_daemon_supported(profile.command[0]) {
+	if bridge_provider_traits(profile.name).pty_no_daemon && len(profile.command) > 0 && bridge_codex_no_daemon_supported(profile.command[0]) {
 		args = make([dynamic]string, 0, len(rp.extra_args) + 1)
 		append(&args, ..rp.extra_args)
 		append(&args, "--no-daemon")

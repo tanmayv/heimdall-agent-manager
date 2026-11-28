@@ -259,3 +259,17 @@ provider_history_dir_per_provider :: proc(t: ^testing.T) {
 	bad.history_dir = "../escape"
 	testing.expect(t, !provider_descriptor_shape_valid(bad))
 }
+
+// G9: Codex-only launch and profile behaviour is descriptor data, so shared
+// bridge code reads the trait instead of comparing provider names. A shadow
+// home overlays the Home_Path config dir, so it needs that field.
+@(test)
+provider_shadow_home_and_no_daemon_traits :: proc(t: ^testing.T) {
+	for d in provider_descriptors() {
+		testing.expectf(t, d.profile_shadow_home == (d.provider == "codex"), "%s profile_shadow_home", d.provider)
+		testing.expectf(t, d.pty_no_daemon == (d.provider == "codex"), "%s pty_no_daemon", d.provider)
+	}
+	bad, _ := provider_descriptor("claude")
+	bad.profile_shadow_home = true
+	testing.expect(t, !provider_descriptor_shape_valid(bad), "shadow home without a Home_Path config field")
+}

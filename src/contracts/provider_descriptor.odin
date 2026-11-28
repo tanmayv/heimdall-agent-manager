@@ -64,6 +64,9 @@ Provider_Descriptor :: struct {
 	profile_auth_methods:   []string,
 	profile_launch_args:    bool,
 	profile_custom_models:  bool,
+	// Profiles may set a shadow home: a private overlay of the Home_Path config
+	// dir with its own authentication and state (Codex, t3code CodexHomeLayout).
+	profile_shadow_home:    bool,
 	// The harness is not known to load its bootstrap file (CLAUDE.md /
 	// AGENTS.md) by itself, so the startup prompt keeps an explicit read step.
 	keeps_bootstrap_read:   bool,
@@ -75,6 +78,10 @@ Provider_Descriptor :: struct {
 	auth_guidance:          string,
 	// PTY delivery key data over the defaults (pty_delivery.odin, CONTRACT-17).
 	pty_delivery:           Pty_Delivery_Spec,
+	// Closing the PTY must end the CLI's execution, not detach from a shared
+	// daemon: PTY launches append --no-daemon when `<binary> --help` lists it
+	// (provider_codex_daemon.odin probes the resolved executable).
+	pty_no_daemon:          bool,
 }
 
 // Persistent backing storage (as in acp_provider.odin): descriptors returned by
@@ -104,9 +111,11 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		config_file = "config.toml", history_dir = "sessions",
 		profile_launch_args = true, profile_custom_models = true,
 		extension = .Codex_Plugin, extension_dir = "codex", extension_marketplace = "heimdall-codex",
+		profile_shadow_home = true,
 		model_probe = .Codex_App_Server,
 		// Codex's composer takes a typed body only as a bracketed paste.
 		pty_delivery = {paste_mode = "bracketed"},
+		pty_no_daemon = true,
 		install_hint = "install Codex CLI",
 		auth_guidance = "Run codex login on the bridge host using the selected provider profile and its CODEX_HOME, then restart this instance.",
 	},
@@ -315,6 +324,7 @@ provider_descriptor_shape_valid :: proc(d: Provider_Descriptor) -> bool {
 	}
 	if !binary_listed do return false
 	for f in d.profile_env_fields do if f.field == "" || f.env == "" do return false
+	if d.profile_shadow_home && d.config_field != .Home_Path do return false
 	if !pty_delivery_spec_valid(d.pty_delivery) do return false
 	return true
 }
