@@ -462,8 +462,8 @@ R8 adds the G9 lint, `scripts/check-provider-branches.sh` (see the checklist bel
       [`runtimeTransport.ts`](../src/ui/api/runtimeTransport.ts)). `scripts/check-provider-branches.sh` (also
       `nix flake check`) enforces it: it fails on a provider id, alias, binary or ACP id, or `acp`/`pty`, compared as
       a string in shared Odin or UI code, reading the names from the registry. A file that exists for one provider
-      or transport (an adapter, driver or descriptor table) goes in `scripts/provider-branches.allow` with a
-      reason; never add to `scripts/provider-branches.exceptions`, which only shrinks.
+      or transport (an adapter, driver or descriptor table) and must compare its names goes in
+      `scripts/provider-branches.allow` as an exact path with a reason (an entry that exempts nothing fails); never add to `scripts/provider-branches.exceptions`, which only shrinks.
 - [ ] **G10 Bots are agent instances.** No bot-specific branches in shared agent code (the bot migration is
       planned separately).
 - [ ] **G11 Boy Scout, not scope creep.** Every behaviour change has a test.

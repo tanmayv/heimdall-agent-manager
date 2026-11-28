@@ -24,7 +24,9 @@
 # *.test.ts[x]). tests/ is out of scope.
 #
 # Where a match is allowed:
-#   scripts/provider-branches.allow       adapter files: rule|path-prefix|reason
+#   scripts/provider-branches.allow       adapter files: rule|file|reason (a
+#                                         directory ends in /); an entry that
+#                                         exempts no match fails
 #   scripts/provider-branches.exceptions  known leaks still to fix:
 #                                         rule|file|count|follow-up
 #     A known exception pins the exact number of matches in that file. More
@@ -93,12 +95,12 @@ check() {
 		echo "FAIL: no provider names found in src/contracts/provider_descriptor.odin; the lint cannot run" >&2
 		return 1
 	fi
-	local -a allow_rule=() allow_path=() exc_rule=() exc_file=() exc_count=() exc_note=()
+	local -a allow_rule=() allow_path=() allow_used=() exc_rule=() exc_file=() exc_count=() exc_note=()
 	local rule path reason count note
 	while IFS='|' read -r rule path reason; do
 		allow_rule+=("$rule"); allow_path+=("$path")
 		[[ -n $reason ]] || { echo "FAIL: $ALLOW_FILE: $path has no reason" >&2; failures=$((failures + 1)); }
-		compgen -G "$path*" >/dev/null || { echo "FAIL: $ALLOW_FILE: $path matches no file" >&2; failures=$((failures + 1)); }
+		allow_used+=(0)
 	done < <(data_lines "$ALLOW_FILE")
 	while IFS='|' read -r rule path count note; do
 		exc_rule+=("$rule"); exc_file+=("$path"); exc_count+=("$count"); exc_note+=("$note")
@@ -115,7 +117,10 @@ check() {
 			allowed=0
 			for ((i = 0; i < ${#allow_rule[@]}; i++)); do
 				[[ ${allow_rule[$i]} == "$r" || ${allow_rule[$i]} == '*' ]] || continue
-				[[ $file == "${allow_path[$i]}"* ]] && { allowed=1; break; }
+				# An exact file, or every file under a directory written with a trailing /.
+				if [[ $file == "${allow_path[$i]}" || (${allow_path[$i]} == */ && $file == "${allow_path[$i]}"*) ]]; then
+					allowed=1; allow_used[i]=1; break
+				fi
 			done
 			((allowed)) && continue
 			hits+="$line"$'\n'
@@ -146,6 +151,14 @@ check() {
 			echo "$loc:$lno: [$r] ${code:0:160}" >&2
 			failures=$((failures + 1))
 		done <<<"$hits"
+	done
+
+	# Like a stale exception count, an allow entry that no longer exempts a match
+	# fails: the allowlist names exactly the adapter files that need it.
+	for ((i = 0; i < ${#allow_rule[@]}; i++)); do
+		((allow_used[i])) && continue
+		echo "FAIL: $ALLOW_FILE: ${allow_rule[$i]}|${allow_path[$i]} exempts no match; remove it" >&2
+		failures=$((failures + 1))
 	done
 
 	if ((failures > 0)); then
@@ -209,8 +222,6 @@ self_test() {
 		'src/hub/service/zz_clean.odin|	if strings.has_prefix(cmd, "pip") do return'
 		'src/bridge/zz_clean.odin|	if strings.has_prefix(info.name, "pty-host-") do return'
 		'src/ui/components/zz_clean.tsx|   * `runtime_transport === '"'"'acp'"'"'` (JSDoc)'
-		'src/bridge/acp_zz_planted.odin|	if inst.runtime_transport == "acp" do return'
-		'src/hub/repository/sqlite/migrations/zz_planted.odin|	if provider == "claude" do return'
 	)
 	for entry in "${clean[@]}"; do
 		rel=${entry%%|*}
@@ -222,6 +233,29 @@ self_test() {
 		fi
 		rm -f "$tmp/$rel"
 	done
+
+	# Allowlist: an exact file is exempt (another match there passes); a
+	# directory entry ends in / and covers only files under it; an entry that
+	# exempts nothing fails.
+	local allowed_file
+	allowed_file=$(data_lines "$tmp/$ALLOW_FILE" | head -n1 | cut -d'|' -f2)
+	cp "$tmp/$allowed_file" "$tmp/zz_saved"
+	printf '%s\n' '	if x == "acp" do return' >>"$tmp/$allowed_file"
+	check "$tmp" >/dev/null 2>&1 || { echo "self-test: a match in allowlisted $allowed_file was rejected" >&2; return 1; }
+	cp "$tmp/zz_saved" "$tmp/$allowed_file"
+	cp "$tmp/$ALLOW_FILE" "$tmp/zz_allow"
+	printf '%s\n' 'transport-name|src/zz_dir/|self-test adapter directory' >>"$tmp/$ALLOW_FILE"
+	mkdir -p "$tmp/src/zz_dir"
+	printf '%s\n' '	if t == "pty" do return' >"$tmp/src/zz_dir/a.odin"
+	check "$tmp" >/dev/null 2>&1 || { echo "self-test: a directory allow entry did not cover a file under it" >&2; return 1; }
+	printf '%s\n' '	if t == "pty" do return' >"$tmp/src/zz_dir.odin"
+	if check "$tmp" >/dev/null 2>&1; then echo "self-test: a directory allow entry covered a sibling file" >&2; return 1; fi
+	rm -rf "$tmp/src/zz_dir" "$tmp/src/zz_dir.odin"
+	if check "$tmp" >/dev/null 2>&1; then echo "self-test: an allow entry that exempts nothing was accepted" >&2; return 1; fi
+	cp "$tmp/zz_allow" "$tmp/$ALLOW_FILE"
+	printf '%s\n' 'provider-name|src/contracts/provider_descriptor.odin|names providers but compares none' >>"$tmp/$ALLOW_FILE"
+	if check "$tmp" >/dev/null 2>&1; then echo "self-test: a dead provider-name allow entry was accepted" >&2; return 1; fi
+	cp "$tmp/zz_allow" "$tmp/$ALLOW_FILE"
 
 	# A known exception's count is exact: one more match fails, and so does a
 	# stale (too high) count.
