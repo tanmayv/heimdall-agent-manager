@@ -2037,7 +2037,7 @@ list_fleets :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, c
 
 list_chain_fleets :: list_fleets
 
-upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, input: Upsert_Fleet_Input) -> (domain.Task_Chain_Fleet, domain.Domain_Error) {
+upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, input: Upsert_Fleet_Input, runtime_change: ^Fleet_Row_Change = nil) -> (domain.Task_Chain_Fleet, domain.Domain_Error) {
 	input := input
 	trimmed_agent := strings.trim_space(input.agent_id)
 	if trimmed_agent == "" do return domain.Task_Chain_Fleet{}, domain.domain_error(.Validation_Failed, "agent_id is required")
@@ -2128,8 +2128,16 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 
 	saved, save_err := iface.taskchain_upsert_fleet(service.repo, fleet)
 	if save_err.code != .None do return saved, save_err
-	// Editing a row never touches live leases or existing instances. The
-	// engine re-evaluates review gates and ready tasks against the new row.
+	// Editing a row never touches live leases. A runtime change also updates
+	// the agent's existing managed instances after commit, as Fleet Apply does
+	// (upsert_fleet, agent.apply_chain_row_runtime). The engine re-evaluates
+	// review gates and ready tasks against the new row.
+	if runtime_change != nil {
+		runtime_change.owner = string(chain.owner_user_id)
+		runtime_change.changed = existing.provider != saved.provider || existing.model != saved.model ||
+			domain.profile_effective_id(existing.provider, existing.provider_profile) != domain.profile_effective_id(saved.provider, saved.provider_profile) ||
+			existing.bridge_models_json != saved.bridge_models_json
+	}
 	if service.engine != nil {
 		if eerr:=taskv2.fleet_changed(service.engine,chain,trimmed_agent);eerr.code!=.None do return {},eerr
 	}
@@ -2382,9 +2390,39 @@ remove_task_dependency :: proc(service: ^Taskchain_Service, auth: contracts.Auth
 
 upsert_fleet :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, input: Upsert_Fleet_Input) -> (domain.Task_Chain_Fleet, domain.Domain_Error) {
 	v := verb_begin(service)
-	out, err := upsert_fleet_impl(service, auth, input)
+	change: Fleet_Row_Change
+	out, err := upsert_fleet_impl(service, auth, input, &change)
+	if err.code == .None && change.changed && service.agent_service != nil {
+		// Probes and relaunches run after commit, never inside the verb.
+		hook := new(Fleet_Row_Applied)
+		hook^ = {service, strings.clone(string(out.task_chain_id)), strings.clone(out.agent_id), strings.clone(change.owner)}
+		if !v.has || !iface.unit_of_work_after_commit(&v.tx, {ctx = hook, run = fleet_row_applied_run, discard = fleet_row_applied_discard}) {
+			defer fleet_row_applied_discard(hook)
+			if !v.has do fleet_row_applied_apply(hook)
+		}
+	}
 	if cerr := verb_end(&v, err.code == .None); cerr.code != .None do return domain.Task_Chain_Fleet{}, cerr
 	return out, err
+}
+
+// Whether a saved fleet row changed its runtime, and the chain's owner.
+Fleet_Row_Change :: struct {changed: bool, owner: string}
+
+Fleet_Row_Applied :: struct {service: ^Taskchain_Service, chain_id, agent_id, owner: string}
+fleet_row_applied_discard :: proc(ctx: rawptr) {
+	h := (^Fleet_Row_Applied)(ctx)
+	delete(h.chain_id); delete(h.agent_id); delete(h.owner); free(h)
+}
+fleet_row_applied_run :: proc(ctx: rawptr) {
+	defer fleet_row_applied_discard(ctx)
+	fleet_row_applied_apply((^Fleet_Row_Applied)(ctx))
+}
+// A saved fleet-row runtime change reaches the agent's existing managed
+// instances (user decision 2026-11-28, Q1a); stopped ones get their new row
+// published like Fleet Apply's (app fleet_on_instance_changed).
+fleet_row_applied_apply :: proc(h: ^Fleet_Row_Applied) {
+	saved, _ := agent.apply_chain_row_runtime(h.service.agent_service, domain.User_ID(h.owner), h.chain_id, h.agent_id)
+	if e := h.service.engine; e != nil && e.on_instance_changed != nil do for id in saved do e.on_instance_changed(e.on_instance_changed_ctx, id, "config_changed")
 }
 
 delete_fleet :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: domain.Task_Chain_ID, agent_id: string) -> (bool, domain.Domain_Error) {

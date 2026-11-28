@@ -35,8 +35,14 @@ Legacy chain fleet rows remain intact for audit and for bridges which have never
 been configured. On a managed bridge, changing a legacy runtime selection returns
 409 with `fleet_runtime_managed`, directing the caller to Home Fleet. Root runtime
 changes are refused when they could affect a managed bridge; per-bridge changes
-on unconfigured bridges remain valid. Staffing/placement-only updates continue
-to work and preserve existing legacy runtime fields. Fresh rows (created for an
+on unconfigured bridges remain valid. On an unconfigured bridge, saving a row whose
+runtime changed acts as a Fleet Apply for that agent: its existing managed
+instances in the chain whose own runtime differs from what the row now resolves
+to are updated after the row commits (stopped ones get the new selection saved,
+live ready ones are relaunched through an instance reconfiguration; other states
+and instances with a reconfiguration in flight are left alone;
+`agent.apply_chain_row_runtime`). Staffing/placement-only updates continue
+to work, preserve existing legacy runtime fields and change no instance. Fresh rows (created for an
 assignee or reviewer) need no runtime selection. Capacity, pause and required
 review gates retain their existing contracts.
 
@@ -188,8 +194,13 @@ contents returns 409 `fleet_request_conflict`. A new request with a stale expect
 revision returns 409 before saving anything. Foreign resources return 404;
 unavailable explicit selections return 422 `fleet_selection_unavailable`.
 
-Only changed, currently running chain agents on the selected bridge become
-targets. Changed stopped chain agents (verified exited or never started,
+Apply touches only instances whose desired runtime it changes: the agent's
+override or the default the agent uses differs between the settings before the
+Apply and the new snapshot (`fleet_desired_changed`). A runtime picked for one
+managed instance therefore survives a no-op or unrelated Apply; a later change
+for its agent still updates it. Before the first Apply nothing is desired, so
+the first Apply covers every agent. Of those, only changed, currently running
+chain agents on the selected bridge become targets. Changed stopped chain agents (verified exited or never started,
 including user-stopped ones, which stay stopped) are not targets: Apply saves
 the new provider/profile/model on them in its own transaction, fenced on the
 generation observed stopped and skipping an instance with an active

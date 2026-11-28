@@ -48,6 +48,16 @@ fleet_desired_runtime :: proc(snapshot: domain.Fleet_Settings, agent_id: string)
 	return snapshot.default_runtime
 }
 
+// fleet_desired_changed: whether this Apply changes what Fleet wants for the
+// agent (its override or the default it uses), comparing the settings before
+// the Apply with the new snapshot. Apply touches only such instances, so a
+// runtime picked for one managed instance survives an unrelated or no-op
+// Apply (user decision 2026-11-28, Q2a). Before the first Apply nothing is
+// wanted, so every agent changes.
+fleet_desired_changed :: proc(previous, snapshot: domain.Fleet_Settings, agent_id: string) -> bool {
+	return !domain.fleet_runtime_equal(fleet_desired_runtime(previous, agent_id), fleet_desired_runtime(snapshot, agent_id))
+}
+
 // Live: a ready process that Apply relaunches (a target). Stopped: no process,
 // so Apply only saves the new selection, which the next start launches.
 Fleet_Target_Fact :: enum u8 {None, Live, Stopped}
@@ -89,11 +99,12 @@ observe_targets :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string, s
 
 // One classifier for preview and Apply. Results borrow the instance/snapshot
 // strings and have no operation IDs, persistence or lifecycle effects.
-select_targets :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_id: string, snapshot: domain.Fleet_Settings, instances: []domain.Agent_Instance, facts: Fleet_Target_Facts) -> ([]domain.Fleet_Application_Target, domain.Domain_Error) {
+select_targets :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_id: string, previous, snapshot: domain.Fleet_Settings, instances: []domain.Agent_Instance, facts: Fleet_Target_Facts) -> ([]domain.Fleet_Application_Target, domain.Domain_Error) {
 	targets := make([dynamic]domain.Fleet_Application_Target, context.temp_allocator)
 	seen := make(map[string]bool, context.temp_allocator)
 	for inst in instances {
 		if inst.owner_user_id != owner || inst.bridge_id != bridge_id || facts[agent.agent_liveness_key(inst)] != .Live || inst.stopped_by != "" || seen[inst.agent_instance_id] do continue
+		if !fleet_desired_changed(previous, snapshot, inst.agent_id) do continue
 		seen[inst.agent_instance_id] = true
 		included, scope_err := iface.fleet_scope_get(settings.bridges, inst)
 		if scope_err.code != .None do return nil, scope_err
@@ -107,14 +118,15 @@ select_targets :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_i
 }
 
 // select_stopped_updates: the stopped managed instances whose saved runtime
-// differs from the snapshot (verified exited or never started, including
-// user-stopped ones). An instance whose configuration an active
+// differs from the snapshot and whose desired runtime this Apply changed
+// (verified exited or never started, including user-stopped ones). An instance whose configuration an active
 // reconfiguration owns is left to it. Preview and Apply share this
 // classifier; results borrow the instance/snapshot strings.
-select_stopped_updates :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_id: string, snapshot: domain.Fleet_Settings, instances: []domain.Agent_Instance, facts: Fleet_Target_Facts) -> ([]domain.Fleet_Stopped_Update, domain.Domain_Error) {
+select_stopped_updates :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_id: string, previous, snapshot: domain.Fleet_Settings, instances: []domain.Agent_Instance, facts: Fleet_Target_Facts) -> ([]domain.Fleet_Stopped_Update, domain.Domain_Error) {
 	updates := make([dynamic]domain.Fleet_Stopped_Update, context.temp_allocator)
 	for inst in instances {
 		if inst.owner_user_id != owner || inst.bridge_id != bridge_id || facts[agent.agent_liveness_key(inst)] != .Stopped do continue
+		if !fleet_desired_changed(previous, snapshot, inst.agent_id) do continue
 		included, scope_err := iface.fleet_scope_get(settings.bridges, inst)
 		if scope_err.code != .None do return nil, scope_err
 		if !included do continue
@@ -183,9 +195,9 @@ preview :: proc(s: ^Service, auth: contracts.Auth_Context, bridge_id: string, dr
 	instances, ie := iface.agent_list_instances_by_bridge(settings.agents, bridge_id)
 	if ie.code != .None do return {}, ie
 	defer {for &inst in instances do domain.agent_instance_destroy(&inst); delete(instances)}
-	targets, te := select_targets(&settings, owner, bridge_id, snapshot, instances, facts)
+	targets, te := select_targets(&settings, owner, bridge_id, current, snapshot, instances, facts)
 	if te.code != .None do return {}, te
-	stopped, se := select_stopped_updates(&settings, owner, bridge_id, snapshot, instances, facts)
+	stopped, se := select_stopped_updates(&settings, owner, bridge_id, current, snapshot, instances, facts)
 	if se.code != .None do return {}, se
 	return {bridge_id, draft.expected_revision, len(targets), len(stopped)}, {}
 }
@@ -231,16 +243,19 @@ apply :: proc(s: ^Service, auth: contracts.Auth_Context, bridge_id: string, inpu
 		return prior, true, {}
 	}
 	if pe.code != .Not_Found do return {}, false, pe
+	previous, pre := iface.fleet_settings_get(settings.bridges, owner, bridge_id)
+	if pre.code != .None do return {}, false, pre
+	defer domain.fleet_settings_destroy(previous)
 	snapshot, changed, se := fleet.save(&settings, owner, bridge_id, {input.expected_revision, input.default_runtime, input.overrides})
 	if se.code != .None do return {}, false, se
 	defer domain.fleet_settings_destroy(snapshot)
 	instances, ie := iface.agent_list_instances_by_bridge(settings.agents, bridge_id)
 	if ie.code != .None do return {}, false, ie
 	defer {for &inst in instances do domain.agent_instance_destroy(&inst); delete(instances)}
-	targets, te := select_targets(&settings, owner, bridge_id, snapshot, instances, facts)
+	targets, te := select_targets(&settings, owner, bridge_id, previous, snapshot, instances, facts)
 	if te.code != .None do return {}, false, te
 	now := platform.clock_now(s.clock)
-	selected, sse := select_stopped_updates(&settings, owner, bridge_id, snapshot, instances, facts)
+	selected, sse := select_stopped_updates(&settings, owner, bridge_id, previous, snapshot, instances, facts)
 	if sse.code != .None do return {}, false, sse
 	stopped, ue2 := save_stopped_updates(&settings, instances, selected, now)
 	if ue2.code != .None do return {}, false, ue2
