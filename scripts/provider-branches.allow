@@ -1,0 +1,28 @@
+# Adapter files allowed to name providers or transports (scripts/check-provider-branches.sh).
+# Format: rule|path-or-directory-prefix|reason. rule is provider-name, transport-name or *.
+# Only provider/driver/adapter implementations and descriptor data belong here;
+# a leak in shared code is fixed (G9) or, if it cannot be fixed yet, listed in
+# provider-branches.exceptions with its follow-up.
+
+# Descriptor data: the one place each provider fact is written down.
+provider-name|src/contracts/provider_descriptor.odin|provider registry: identity and traits per provider id
+provider-name|src/contracts/acp_provider.odin|ACP runtime recipes, one descriptor per provider
+provider-name|src/contracts/bridge_log.odin|telemetry symbol names, one per provider
+provider-name|src/hub/repository/sqlite/migrations|catalog rows are per-provider data
+# Provider adapters: code that exists for exactly one provider.
+provider-name|src/ctl/extension/claude.odin|Claude Code Hook_Adapter
+provider-name|src/ctl/extension/codex.odin|Codex Hook_Adapter
+provider-name|src/ctl/extension/antigravity.odin|Antigravity Hook_Adapter
+provider-name|src/bridge/acp_codex_driver.odin|Codex app-server ACP_Protocol_Driver
+provider-name|src/bridge/provider_extension_codex_own.odin|host side of the Codex_Plugin extension kind (bridge-owned Codex marketplace)
+provider-name|src/bridge/provider_codex_daemon.odin|Codex --no-daemon capability probe (descriptor trait pty_no_daemon)
+
+# Transport vocabulary: the one place each language spells the transport names.
+transport-name|src/contracts/runtime_transport.odin|transport names, validation and Runtime_Transport_Capabilities table
+# Transport adapters: the runtime implementations and the one transport resolver.
+transport-name|src/bridge/acp_|ACP runtime implementation (acp_*.odin)
+transport-name|src/bridge/runtime_acp.odin|Agent_Runtime implementation for ACP
+transport-name|src/bridge/runtime_pty.odin|Agent_Runtime implementation for PTY
+transport-name|src/hub/service/provider/runtime_transport.odin|resolve_runtime_transport, the one transport resolver (R3), and the selected transport's readiness gate
+transport-name|src/hub/service/content/acp_delivery.odin|Hub half of the ACP runtime's message delivery protocol (docs/acp-send-now.md)
+transport-name|src/hub/transport/http/acp_delivery_handlers.odin|HTTP surface of the ACP delivery protocol
