@@ -1744,7 +1744,8 @@ ctl_agent_call_task :: proc(endpoint, token, method, params_json: string, args: 
 		os.exit(1)
 	}
 	keyring, key_ok := ctl_read_vault_keyring(args, context.temp_allocator)
-	decrypted_json := ctl_decrypt_json_string(response, keyring, key_ok)
+	input := ctl_channel_quote_previews(response, keyring) if method=="agent.chat.read" else response
+	decrypted_json := ctl_decrypt_json_string(input, keyring, key_ok)
 	defer delete(decrypted_json)
 	fmt.println(decrypted_json)
 	if strings.contains(response, `"ok":false`) do os.exit(1)

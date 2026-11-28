@@ -294,6 +294,7 @@ type Message = {
   metadata_json?: string;
   metadataJson?: string;
   channel?: ChatMessage['channel'];
+  channel_quote?: ChatMessage['channelQuote'];
   sending?: boolean;
 };
 
@@ -737,6 +738,7 @@ function normalizeConversationMessages(rows: Message[], agentLabel: string, keyF
           ),
           metadata: parseMessageMetadata(message),
           channel: message.channel,
+          channelQuote: message.channel_quote,
           isLatestMessage: (message as any).is_latest_message === true,
           optionsRevision: (message as any).optionsRevision,
           questionAnswer: (message as any).question_answer,

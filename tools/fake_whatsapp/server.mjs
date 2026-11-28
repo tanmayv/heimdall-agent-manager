@@ -19,7 +19,7 @@ export function createFakeWhatsApp({
     if (!failure) return false;
     failure.count--;
     if (failure.delay_ms) await new Promise(resolve => setTimeout(resolve, failure.delay_ms));
-    if (failure.http_status != null) { error(res, failure.http_status, failure.code ?? 100); return true; }
+    if (failure.http_status != null) { error(res, failure.http_status, failure.code ?? 100, failure.details); return true; }
     return false;
   };
   let next = 1, incoming = 1, mode = 'sync';
@@ -35,10 +35,10 @@ export function createFakeWhatsApp({
     const response = await fetch(webhookUrl, { method: 'POST', headers, body });
     return { status: response.status, body: await response.text() };
   };
-  const error = (res, status, code) => json(res, status, { error: {
+  const error = (res, status, code, details) => json(res, status, { error: {
     message: code === 190 ? 'Invalid OAuth access token.' : code === 131047 ? '(#131047) Re-engagement message' : 'Fake Graph request failed.',
     type: 'OAuthException', code,
-    ...(code === 131047 ? { error_data: { messaging_product: 'whatsapp', details: 'Message failed to send because more than 24 hours have passed since the customer last replied to this number.' } } : {}),
+    ...(details ? { error_data: { messaging_product: 'whatsapp', details } } : code === 131047 ? { error_data: { messaging_product: 'whatsapp', details: 'Message failed to send because more than 24 hours have passed since the customer last replied to this number.' } } : {}),
     fbtrace_id: 'fake',
   } });
   const server = http.createServer(async (req, res) => {
@@ -190,6 +190,7 @@ export function createFakeWhatsApp({
       const id = 'wamid.FAKE' + next++;
       sent.push({ id, to: recipient, type, text: data.text?.body ?? null, template: data.template ?? null,
         reaction: data.reaction?.emoji ?? null, reaction_message_id: data.reaction?.message_id ?? null,
+        ...(Object.hasOwn(data, 'context') ? { context: data.context } : {}),
         ...(isMedia ? { media_id: data[type].id, caption: data[type].caption ?? null, filename: data[type].filename ?? null,
           voice: data[type].voice ?? null, mime: uploaded.mime_type, size: uploaded.bytes.length, sha256: uploaded.sha256 } : {}) });
       json(res, 200, { messaging_product: 'whatsapp', contacts: [{ input: recipient, wa_id: recipient }], messages: [{ id }] });

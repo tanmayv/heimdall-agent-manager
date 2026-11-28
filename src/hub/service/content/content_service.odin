@@ -49,11 +49,16 @@ soloist_template :: proc() -> domain.Template { t, _ := domain.builtin_template(
 empty_template :: proc() -> domain.Template { t, _ := domain.builtin_template(domain.TEMPLATE_EMPTY_ID); return t }
 
 Channel_Display :: struct {provider, status: string}
+Channel_Quote_Display :: struct {present: bool, message_id, body: string}
+Channel_Quote_Hook :: struct {
+	ctx: rawptr,
+	get: proc(ctx: rawptr,m: domain.Chat_Message) -> Channel_Quote_Display,
+}
 Channel_Display_Hook :: struct {
 	ctx: rawptr,
 	get: proc(ctx: rawptr,m: domain.Chat_Message) -> Channel_Display,
 }
-Content_Service :: struct { channel_display: Channel_Display_Hook, reply_proof: Reply_Proof_Hook, messages_read: Messages_Read_Hook, uow_factory: ^iface.Unit_Of_Work_Factory, vault_directory: ^iface.Vault_Directory_Repository, agent_configuration_service: ^agent_service.Agent_Service, content: ^iface.Content_Repository, agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, projects: ^iface.Project_Repository, taskchains: ^iface.Taskchain_Repository, bridge_command_sink: project_service.Bridge_Command_Sink, clock: ^platform.Clock, ids: ^platform.ID_Generator, title_nudge_cooldown_seconds: int, audit_mode: bool, attention: ^contracts.Attention_Notifier, user_activity: User_Activity_Hook }
+Content_Service :: struct { channel_display: Channel_Display_Hook, channel_quote: Channel_Quote_Hook, reply_proof: Reply_Proof_Hook, messages_read: Messages_Read_Hook, uow_factory: ^iface.Unit_Of_Work_Factory, vault_directory: ^iface.Vault_Directory_Repository, agent_configuration_service: ^agent_service.Agent_Service, content: ^iface.Content_Repository, agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, projects: ^iface.Project_Repository, taskchains: ^iface.Taskchain_Repository, bridge_command_sink: project_service.Bridge_Command_Sink, clock: ^platform.Clock, ids: ^platform.ID_Generator, title_nudge_cooldown_seconds: int, audit_mode: bool, attention: ^contracts.Attention_Notifier, user_activity: User_Activity_Hook }
 Memory_Input :: struct { title,description,body,evidence,status,expires_at: string, proposed_by_instance_id,proposed_in_chain_id: string, agent_ids,template_ids,bridge_ids: []string, project_ids: []domain.Project_ID, type: domain.Memory_Type }
 Memory_Update_Input :: struct {
 	title:            string,

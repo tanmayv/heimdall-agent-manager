@@ -28,6 +28,7 @@ import { usePaneLayoutVisible } from '../workbench/paneVisibility';
 import { Icon, Spinner } from '@ui';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
 import WorkingRings from './WorkingRings';
+import { boundChannelQuotePreview } from './channelQuote';
 
 const EMPTY_TIMESTAMP: ChatTimestamp = { label: '', iso: '' };
 const EMPTY_DELIVERY: ChatDeliveryStatus = { glyph: '', label: '', tone: '' };
@@ -205,6 +206,34 @@ export function cubicBezierAt([x1, y1, x2, y2]: [number, number, number, number]
     t = (lo + hi) / 2;
   }
   return by(t);
+}
+
+export function ChannelQuotePreview({ quote }: { quote: NonNullable<ChatMessage['channelQuote']> }) {
+  const key = useSelector(selectActiveVaultKey);
+  const unlocked = useSelector(selectIsVaultUnlocked);
+  const token = quote.status === 'available' ? quote.sealed_body || '' : '';
+  const [preview, setPreview] = useState<{ token: string; key: typeof key; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!unlocked || !key || !token || !isVaultArmored(token)) return;
+    let live = true;
+    void decryptVaultText(token, key).then((text) => {
+      if (!live) return;
+      setPreview({ token, key, text: boundChannelQuotePreview(maskVaultArmored(text)) });
+    }).catch(() => { if (live) setPreview(null); });
+    return () => { live = false; };
+  }, [token, key, unlocked]);
+
+  // Never reuse decrypted text after a different quote or key replaces it.
+  const text = unlocked && token !== '' && preview?.token === token && preview.key === key
+    ? preview.text : '';
+  return (
+    <blockquote className="mb-2 border-l-2 border-subtle pl-2 text-xs text-muted"
+      data-quoted-message-id={quote.status === 'available' ? quote.message_id : undefined}>
+      <div className="font-medium">{quote.status === 'available' ? 'In reply to' : 'Original message unavailable'}</div>
+      {quote.status === 'available' && <div className="line-clamp-2 whitespace-pre-wrap">{text || 'Original message unavailable'}</div>}
+    </blockquote>
+  );
 }
 
 function DefaultMessageBody({ body, reveal }: { body: string; reveal?: StreamRevealOptions }) {
@@ -1143,6 +1172,7 @@ export default function ChatMessageList({
                 <div className={`flex min-w-0 max-w-full ${message.isUser ? 'max-w-[86%] items-end sm:max-w-[78%]' : 'w-full items-start'} flex-col text-sm`}>
                   {renderMessageTop ? renderMessageTop({ message, index, messages }) : null}
                   <div data-chat-body="" className={`min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere] ${message.isUser ? 'rounded-[15px] border border-subtle bg-surface-raised px-[14px] py-[10px] text-primary' : 'w-full text-primary'}`}>
+                    {message.channelQuote && <ChannelQuotePreview quote={message.channelQuote} />}
                     {renderMessageBody ? renderMessageBody({ message, onReply: reply, reveal }) : <DefaultMessageBody body={message.body} reveal={reveal} />}
                     <ChatActionCard message={message} conversationId={conversationKey} onReply={reply} onSendFeedback={onSendActionFeedback} />
                     {questionGroup && !message.isUser ? <MultiQuestionForm

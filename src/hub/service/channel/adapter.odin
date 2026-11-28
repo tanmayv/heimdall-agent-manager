@@ -12,6 +12,7 @@ Channel_Error_Kind :: enum {
 	Template_Unavailable,
 	Media_Too_Large,
 	Media_Unavailable,
+	Quote_Unavailable, // definitely not sent: only the reply context was unusable
 }
 
 Channel_Error :: struct {
@@ -31,6 +32,11 @@ Inbound_Kind :: enum {
 	Media,
 }
 
+Inbound_Quote :: struct {
+	present: bool,
+	message_id: string, // same-chat provider ID only, empty for unusable references
+}
+
 Inbound :: struct {
 	update_key:          string, // globally unique per provider, used for dedupe
 	external_chat_id:    string,
@@ -43,6 +49,7 @@ Inbound :: struct {
 	provider_time:       string, // RFC 3339 UTC of the provider event time; zero value when the provider gives none
 	provider_code:       int, // Delivery_Failed: provider error code; 0 otherwise
 	media:               Inbound_Media, // Media: text carries the caption.
+	quote:               Inbound_Quote,
 }
 
 Identity :: struct {
@@ -63,6 +70,11 @@ Channel_Adapter :: struct {
 	// Pull providers only (nil for push providers). Blocks up to the provider's long-poll window.
 	poll:     proc(ctx: rawptr, cursor: string, cancel: ^bool, allocator := context.allocator) -> (batch: []Inbound, next_cursor: string, err: Channel_Error),
 	send_text: proc(ctx: rawptr, external_chat_id: string, text: string) -> (external_message_id: string, err: Channel_Error),
+	// Canonical egress only. An account ID is needed to attest that a provider
+	// message reference still belongs to this adapter. The account ID is borrowed.
+	// Send once, without adapter-level fallback.
+	quote_account: proc(ctx: rawptr) -> string,
+	send_text_quote: proc(ctx: rawptr, external_chat_id, text, quoted_message_id: string) -> (external_message_id: string, err: Channel_Error),
 	// Optional read reaction; nil means the provider does not support it.
 	react: proc(ctx: rawptr, external_chat_id, external_message_id, emoji: string) -> Channel_Error,
 	identity: proc(ctx: rawptr) -> (Identity, Channel_Error),

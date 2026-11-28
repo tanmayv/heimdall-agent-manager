@@ -1,6 +1,8 @@
 import { containsVaultArmored, isVaultArmored } from '../../utils/vaultContent.ts';
 import type { AcpDelivery } from './acpDelivery.ts';
 
+export type ChannelQuote = { status: 'available' | 'unavailable'; message_id?: string; sealed_body?: string };
+
 export type ChatMessage = {
   key: string;
   messageId: string;
@@ -18,6 +20,7 @@ export type ChatMessage = {
   messageStatus?: string;
   metadata?: any;
   channel?: { provider: string; status: string };
+  channelQuote?: ChannelQuote;
   isLatestMessage?: boolean;
   optionsRevision?: number;
   questionAnswer?: { answer_message_id: string; answered_at: string } | null;

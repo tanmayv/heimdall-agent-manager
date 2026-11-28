@@ -87,7 +87,7 @@ bot_channel_reply_part_claim_sqlite :: proc(ctx: rawptr, id: string, index: int,
 	n := fmt.tprintf("%d",index)
 	count, err := bot_repo_write(conn,`INSERT INTO bot_channel_reply_parts (reply_message_id,part_index,status,window_anchor)
 		SELECT reply_message_id,?,'sending',? FROM bot_channel_reply_outbox WHERE reply_message_id=? AND status IN ('pending','held')
-		ON CONFLICT(reply_message_id,part_index) DO UPDATE SET status='sending',provider_message_id='',window_anchor=excluded.window_anchor
+		ON CONFLICT(reply_message_id,part_index) DO UPDATE SET status='sending',provider_message_id='',provider_account_id='',window_anchor=excluded.window_anchor
 		WHERE bot_channel_reply_parts.status='held' AND bot_channel_reply_parts.window_anchor<excluded.window_anchor;`,{n,window_anchor,id})
 	if err.code!=.None do return "",err
 	if count==1 do return "claimed",{}
@@ -101,12 +101,12 @@ bot_channel_reply_part_claim_sqlite :: proc(ctx: rawptr, id: string, index: int,
 	return "",bot_repo_error(conn)
 }
 
-bot_channel_reply_part_finish_sqlite :: proc(ctx: rawptr, id: string, index: int, status, external_id: string) -> domain.Domain_Error {
+bot_channel_reply_part_finish_sqlite :: proc(ctx: rawptr, id: string, index: int, status, external_id, provider_account: string) -> domain.Domain_Error {
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	_, err := bot_repo_write(bot_repo_conn(ctx),
-		"UPDATE bot_channel_reply_parts SET status=?,provider_message_id=? WHERE reply_message_id=? AND part_index=? AND status='sending';",
-		{status,external_id,id,fmt.tprintf("%d",index)})
+		"UPDATE bot_channel_reply_parts SET status=?,provider_message_id=?,provider_account_id=? WHERE reply_message_id=? AND part_index=? AND status='sending';",
+		{status,external_id,provider_account,id,fmt.tprintf("%d",index)})
 	return err
 }
 

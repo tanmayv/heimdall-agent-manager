@@ -142,7 +142,8 @@ export function createFakeTelegram({token='TEST:FAKE', botUsername='ninjy_test_b
         if (!Number.isSafeInteger(body.chat_id) || typeof body.text!=='string' || Buffer.byteLength(body.text)>4000) {
           reply(res,400,{ok:false,error_code:400,description:'Bad Request'});return;
         }
-        const message={message_id:nextMessage++,chat_id:body.chat_id,text:body.text};
+        const message={message_id:nextMessage++,chat_id:body.chat_id,text:body.text,
+          ...(Object.hasOwn(body,'reply_parameters') ? {reply_parameters:body.reply_parameters} : {})};
         sent.push(message);reply(res,200,{ok:true,result:message});return;
       }
       if (method==='getUpdates') {

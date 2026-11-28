@@ -180,6 +180,45 @@ test_whatsapp_push_parse_text_fixture :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_whatsapp_quotes_signed_context_and_classifies_only_definite_rejection :: proc(t: ^testing.T) {
+	f: WhatsApp_Test_Fixture
+	defer whatsapp_test_stop(&f)
+	if !whatsapp_test_start(t,&f) do return
+	// Open the loopback provider's window and capture only locally signed data.
+	whatsapp_test_control(t,&f,"inject",struct {from: string}{"15551230001"})
+	body := whatsapp_test_envelope(`[{"type":"text","text":{"body":"follow-up"},"from":"15551230001","id":"wamid.Q","timestamp":"1794916801","context":{"id":"wamid.original","from":"15550100001","body":"UNTRUSTED NESTED COPY"}},{"type":"text","text":{"body":"forwarded only"},"from":"15551230001","id":"wamid.F","timestamp":"1794916801","context":{"forwarded":true}}]`)
+	batch, verified := whatsapp_test_parse(&f.whatsapp,body)
+	defer inbound_destroy_batch(batch)
+	if !testing.expect(t,verified==.Accepted && len(batch)==2) do return
+	testing.expect(t,batch[0].quote.present && batch[0].quote.message_id=="wamid.original" && batch[0].text=="follow-up")
+	testing.expect(t,!batch[1].quote.present,"forwarded messages are not quotes")
+	bad, verdict := whatsapp_push_parse(&f.whatsapp,whatsapp_test_signature(body,"wrong"),body)
+	defer inbound_destroy_batch(bad)
+	testing.expect(t,verdict==.Bad_Signature && len(bad)==0)
+	a := whatsapp_adapter(&f.whatsapp)
+	testing.expect_value(t,a.quote_account(a.ctx),"100000000000001")
+	id, err := a.send_text_quote(a.ctx,"15551230001","native reply","wamid.original")
+	defer delete(id)
+	testing.expect(t,id!="" && err.kind==.None)
+	plain, plain_err := a.send_text(a.ctx,"15551230001","ordinary message")
+	defer delete(plain)
+	testing.expect(t,plain_err.kind==.None)
+	messages := whatsapp_array(whatsapp_test_get(t,&f,"sent")["messages"])
+	if testing.expect(t,len(messages)==2) {
+		testing.expect_value(t,whatsapp_string(whatsapp_object(whatsapp_object(messages[0])["context"])["message_id"]),"wamid.original")
+		_, present := whatsapp_object(messages[1])["context"]
+		testing.expect(t,!present)
+	}
+	Failure :: struct {type,details: string, http_status,code,count: int}
+	for details in ([]string{"Invalid value for context.message_id","An invalid parameter was supplied"}) {
+		whatsapp_test_control(t,&f,"fail",Failure{"text",details,400,131009,1})
+		rejected, reject_err := a.send_text_quote(a.ctx,"15551230001","native reply","wamid.original")
+		delete(rejected)
+		testing.expect(t,rejected=="" && reject_err.kind==(.Quote_Unavailable if details=="Invalid value for context.message_id" else .Invalid_Request))
+	}
+}
+
+@(test)
 test_whatsapp_signature_rules :: proc(t: ^testing.T) {
 	w := whatsapp_test_config()
 	body := WHATSAPP_TEST_TEXT_FIXTURE

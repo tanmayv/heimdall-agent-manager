@@ -22,6 +22,7 @@ Telegram_Adapter :: struct {
 telegram_adapter :: proc(t: ^Telegram_Adapter) -> Channel_Adapter {
 	return {ctx = t, provider = "telegram", poll = telegram_poll, send_text = telegram_send_text, react = telegram_react, identity = telegram_identity, pairing_url = telegram_pairing_url,
 		media = {TELEGRAM_MEDIA_FETCH_MAX_BYTES, TELEGRAM_MEDIA_CAPTION_MAX_RUNES, TELEGRAM_MEDIA_SEND_RULES[:]},
+		quote_account = telegram_quote_account, send_text_quote = telegram_send_text_quote,
 		media_fetch = telegram_media_fetch, send_media = telegram_send_media, send_text_within = telegram_send_text_within}
 }
 
@@ -40,6 +41,7 @@ telegram_error :: proc(status: int, transport: httpc.Error, code: int, descripti
 	kind: Channel_Error_Kind
 	switch {
 	case status >= 500: kind = .Transient
+	case status == 400 && description == "Bad Request: message to be replied not found": kind = .Quote_Unavailable
 	case status == 429: kind = .Rate_Limited
 	case status == 401 || status == 404: kind = .Unauthorized
 	case status == 403 || (status == 400 && strings.contains(strings.to_lower(description, context.temp_allocator), "chat not found")): kind = .Chat_Unavailable
@@ -53,6 +55,7 @@ telegram_error :: proc(status: int, transport: httpc.Error, code: int, descripti
 	switch description {
 	case "Bad Request: REACTION_INVALID": message = "Bad Request: REACTION_INVALID"
 	case "Bad Request: REACTION_EMPTY": message = "Bad Request: REACTION_EMPTY"
+	case "Bad Request: message to be replied not found": message = "telegram reply target unavailable"
 	case "Bad Request: message to react not found": message = "Bad Request: message to react not found"
 	case "Bad Request: MESSAGE_NOT_MODIFIED": message = "Bad Request: MESSAGE_NOT_MODIFIED"
 	case "Forbidden: bot was blocked by the user": message = "Forbidden: bot was blocked by the user"
@@ -116,11 +119,25 @@ inbound_destroy_batch :: proc(batch: []Inbound, allocator := context.allocator) 
 		delete(row.external_user_id, allocator); delete(row.sender_display, allocator)
 		delete(row.text, allocator)
 		delete(row.provider_time, allocator)
+		delete(row.quote.message_id, allocator)
 		delete(row.media.file_ref, allocator)
 		delete(row.media.name, allocator)
 		delete(row.media.mime, allocator)
 	}
 	delete(batch, allocator)
+}
+
+@(private="file")
+telegram_inbound_quote :: proc(m: json.Object, chat_id, message_id: i64, allocator: mem.Allocator) -> Inbound_Quote {
+	if _, external := m["external_reply"]; external do return {present = true}
+	value, present := m["reply_to_message"]
+	if !present do return {}
+	original, _ := value.(json.Object)
+	target, _ := original["message_id"].(json.Integer)
+	chat, _ := original["chat"].(json.Object)
+	target_chat, _ := chat["id"].(json.Integer)
+	if target <= 0 || target == message_id || chat_id == 0 || target_chat != chat_id do return {present = true}
+	return {true, strings.clone(fmt.tprintf("%d", target), allocator)}
 }
 
 @(private="file")
@@ -198,6 +215,7 @@ telegram_poll :: proc(ctx: rawptr, cursor: string, cancel: ^bool, allocator := c
 			kind = kind, text = strings.clone(text, allocator), media = media,
 			// Pairing and disconnect keep their existing treatment of time.
 			provider_time = strings.clone(telegram_provider_time(m["date"]), allocator) if kind == .Text || kind == .Media else "",
+			quote = telegram_inbound_quote(m, chat_id, message_id, allocator) if kind == .Text || kind == .Media else {},
 		})
 	}
 	if highest >= 0 && highest < max(i64) do next = fmt.tprintf("%d", highest+1)
@@ -210,13 +228,41 @@ telegram_send_text :: proc(ctx: rawptr, external_chat_id: string, text: string) 
 }
 
 telegram_send_text_within :: proc(ctx: rawptr, external_chat_id, text: string, timeout_ms: int) -> (string, Channel_Error) {
+	return telegram_send_text_impl(ctx, external_chat_id, text, "", timeout_ms)
+}
+
+telegram_quote_account :: proc(ctx: rawptr) -> string {
+	id, err := telegram_identity(ctx)
+	return id.bot_user_id if err.kind == .None else ""
+}
+
+telegram_send_text_quote :: proc(ctx: rawptr, external_chat_id, text, quoted_message_id: string) -> (string, Channel_Error) {
+	return telegram_send_text_impl(ctx, external_chat_id, text, quoted_message_id, 15_000)
+}
+
+@(private="file")
+telegram_send_text_impl :: proc(ctx: rawptr, external_chat_id, text, quoted_message_id: string, timeout_ms: int) -> (string, Channel_Error) {
 	chat_id, valid := strconv.parse_i64(external_chat_id)
 	if !valid || len(text) > 4000 || !utf8.valid_string(text) do return "", {kind = .Invalid_Request, message = "invalid telegram message"}
 	scratch: virtual.Arena
 	if virtual.arena_init_growing(&scratch) != nil do return "", {kind = .Transient, message = "telegram allocation failed"}
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
-	body := httpc.json_body(struct {chat_id: i64, text: string, disable_web_page_preview: bool}{chat_id, text, false}, allocator = context.temp_allocator)
+	Plain_Body :: struct {chat_id: i64, text: string, disable_web_page_preview: bool}
+	payload := Plain_Body{chat_id, text, false}
+	body: httpc.Body
+	if quoted_message_id != "" {
+		target, ok := strconv.parse_i64(quoted_message_id)
+		if !ok || target <= 0 do return "", {kind = .Quote_Unavailable, message = "invalid telegram reply target"}
+		body = httpc.json_body(struct {
+			chat_id: i64,
+			text: string,
+			disable_web_page_preview: bool,
+			reply_parameters: struct {message_id: i64},
+		}{chat_id,text,false,{target}},allocator=context.temp_allocator)
+	} else {
+		body = httpc.json_body(payload,allocator=context.temp_allocator)
+	}
 	resp, err := telegram_request((^Telegram_Adapter)(ctx), "sendMessage", .POST, nil, body, clamp(timeout_ms, 1, MEDIA_PROVIDER_BUDGET_MS))
 	defer httpc.response_destroy(&resp)
 	if err.kind != .None do return "", err

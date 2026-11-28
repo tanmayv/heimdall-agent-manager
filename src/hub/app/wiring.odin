@@ -737,6 +737,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.bots.canonical_content = &graph.content
 	graph.agent_action_handlers.bots = &graph.bots
 	graph.content.channel_display = {ctx=&graph.bots,get=bots_service.channel_message_display}
+	graph.content.channel_quote = {ctx=&graph.bots,get=bots_service.channel_quote_display}
 	graph.content.reply_proof = {ctx=&graph.bots,commit=bots_service.record_canonical_reply_proof}
 	if config.telegram_bot_token != "" {
 		graph.telegram = channel.Telegram_Adapter{token = config.telegram_bot_token, api_base = config.telegram_api_base}

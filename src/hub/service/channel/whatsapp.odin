@@ -57,6 +57,8 @@ whatsapp_adapter :: proc(w: ^WhatsApp_Adapter) -> Channel_Adapter {
 		ctx = w,
 		provider = "whatsapp",
 		send_text = whatsapp_send_text,
+		quote_account = whatsapp_quote_account,
+		send_text_quote = whatsapp_send_text_quote,
 		react = whatsapp_react,
 		identity = whatsapp_identity,
 		pairing_url = whatsapp_pairing_url,
@@ -226,6 +228,7 @@ whatsapp_send_body :: proc(
 	body: json.Object,
 	timeout: int,
 	read := false,
+	quoted := false,
 ) -> (
 	string,
 	Channel_Error,
@@ -239,7 +242,10 @@ whatsapp_send_body :: proc(
 		timeout,
 	)
 	defer httpc.response_destroy(&resp)
-	if err.kind != .None do return "", err
+	if err.kind != .None {
+		if quoted && whatsapp_quote_rejected(resp, err) do return "", {kind = .Quote_Unavailable, http_status = err.http_status, provider_code = err.provider_code, message = "whatsapp reply target unavailable"}
+		return "", err
+	}
 	data: struct {
 		success:  bool,
 		messages: []struct {
@@ -259,7 +265,30 @@ whatsapp_send_text :: proc(ctx: rawptr, external_chat_id: string, text: string) 
 	return whatsapp_send_text_within(ctx, external_chat_id, text, WHATSAPP_SEND_TIMEOUT_MS)
 }
 
+@(private="file")
+whatsapp_quote_rejected :: proc(resp: httpc.Response, err: Channel_Error) -> bool {
+	// 131009 alone is a generic invalid parameter. Require the error to
+	// explicitly identify the quote field and no other send failure.
+	if err.kind != .Invalid_Request || resp.status != 400 || err.provider_code != 131009 do return false
+	envelope: struct {error: struct {error_data: struct {details: string}}}
+	if json.unmarshal(resp.body, &envelope, allocator = context.temp_allocator) != nil do return false
+	return envelope.error.error_data.details == "Invalid value for context.message_id"
+}
+
+whatsapp_quote_account :: proc(ctx: rawptr) -> string {
+	return (^WhatsApp_Adapter)(ctx).phone_number_id
+}
+
+whatsapp_send_text_quote :: proc(ctx: rawptr, external_chat_id, text, quoted_message_id: string) -> (string, Channel_Error) {
+	return whatsapp_send_text_impl(ctx, external_chat_id, text, quoted_message_id, WHATSAPP_SEND_TIMEOUT_MS)
+}
+
 whatsapp_send_text_within :: proc(ctx: rawptr, external_chat_id, text: string, timeout_ms: int) -> (string, Channel_Error) {
+	return whatsapp_send_text_impl(ctx, external_chat_id, text, "", timeout_ms)
+}
+
+@(private="file")
+whatsapp_send_text_impl :: proc(ctx: rawptr, external_chat_id, text, quoted_message_id: string, timeout_ms: int) -> (string, Channel_Error) {
 	if text == "" || len(text) > 4000 || !utf8.valid_string(text) do return "", {kind = .Invalid_Request, message = "invalid whatsapp message"}
 	scratch: virtual.Arena
 	if virtual.arena_init_growing(&scratch) != nil do return "", whatsapp_invalid_response()
@@ -271,7 +300,13 @@ whatsapp_send_text_within :: proc(ctx: rawptr, external_chat_id, text: string, t
 	nested["preview_url"] = false
 	nested["body"] = text
 	body["text"] = nested
-	return whatsapp_send_body((^WhatsApp_Adapter)(ctx), body, clamp(timeout_ms, 1, WHATSAPP_SEND_TIMEOUT_MS))
+	if quoted_message_id != "" {
+		if !whatsapp_quote_id_valid(quoted_message_id) do return "", {kind = .Quote_Unavailable, message = "invalid whatsapp reply target"}
+		reply := make(json.Object, context.temp_allocator)
+		reply["message_id"] = quoted_message_id
+		body["context"] = reply
+	}
+	return whatsapp_send_body((^WhatsApp_Adapter)(ctx), body, clamp(timeout_ms, 1, WHATSAPP_SEND_TIMEOUT_MS), quoted = quoted_message_id != "")
 }
 
 whatsapp_send_reengage :: proc(ctx: rawptr, external_chat_id: string) -> (string, Channel_Error) {
@@ -355,6 +390,15 @@ whatsapp_array :: proc(v: json.Value) -> json.Array {
 whatsapp_string :: proc(v: json.Value) -> string {
 	s, _ := v.(string)
 	return s
+}
+
+@(private="file")
+whatsapp_quote_id_valid :: proc(id: string) -> bool {
+	if id == "" || len(id) > 512 do return false
+	for c in transmute([]byte)id {
+		if c <= ' ' || c >= 0x7f do return false
+	}
+	return true
 }
 
 whatsapp_provider_time :: proc(v: json.Value) -> string {
@@ -451,6 +495,14 @@ whatsapp_push_parse :: proc(
 					if display != "" do break
 				}
 				if display == "" do display = fmt.tprintf("+%s", chat) if whatsapp_digits(chat) else "WhatsApp user"
+				quote: Inbound_Quote
+				if kind == .Text || kind == .Media {
+					if value, present := whatsapp_object(m["context"])["id"]; present {
+						quote.present = true
+						target := whatsapp_string(value)
+						if target != id && whatsapp_quote_id_valid(target) do quote.message_id = strings.clone(target, allocator)
+					}
+				}
 				append(
 					&rows,
 					Inbound {
@@ -463,6 +515,7 @@ whatsapp_push_parse :: proc(
 						kind = kind,
 						media = media,
 						text = strings.clone(text, allocator),
+						quote = quote,
 						provider_time = strings.clone(whatsapp_provider_time(m["timestamp"]), allocator),
 					},
 				)

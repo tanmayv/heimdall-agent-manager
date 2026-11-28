@@ -126,6 +126,9 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 	if origin_err := iface.bot_channel_conversion_origin_insert(&uow.repos.bots,{id,binding.binding_id,event.update_key,event.external_message_id}); origin_err.code != .None {
 		return {.Retry,"",{}},origin_err
 	}
+	if quote_err := record_canonical_quote(&uow.repos.bots,event,provider,binding.binding_id,owner,activation.conversation_id,id); quote_err.code!=.None {
+		return {.Retry,"",{}},quote_err
+	}
 	if updated, update_err := iface.content_set_authenticated_channel_origin(local.content,m.owner_user_id,m.conversation_id,id,provider,binding.binding_id); !updated {
 		return {.Retry,"",{}},update_err
 	}

@@ -60,7 +60,7 @@ Canonical_Reply_Delivery :: struct {
 }
 
 @(private="file")
-admit_canonical_part :: proc(d: ^Canonical_Reply_Delivery, expected: Channel_Vault_Prepared, expected_authority: Channel_Vault_Authority, index: int) -> (string,string,domain.Domain_Error) {
+admit_canonical_part :: proc(d: ^Canonical_Reply_Delivery, expected: Channel_Vault_Prepared, expected_authority: Channel_Vault_Authority, index: int, claim := true) -> (string,string,domain.Domain_Error) {
 	// Pairing, revocation and opt-out all serialize with admission. Never
 	// hold the service mutex or DB transaction over provider I/O.
 	s := d.s
@@ -79,6 +79,7 @@ admit_canonical_part :: proc(d: ^Canonical_Reply_Delivery, expected: Channel_Vau
 		if !window_open do return "held",stamp,{}
 		anchor=stamp
 	}
+	if !claim do return "claimed",anchor,{}
 	part, claim_err := s.repo.channel_reply_part_claim(s.repo.ctx,d.job.reply_message_id,index,anchor)
 	return part,anchor,claim_err
 }
@@ -108,6 +109,18 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 		}
 	}
 	d.status="pending"
+	account, quote_target: string
+	if d.adapter.quote_account!=nil {
+		account=d.adapter.quote_account(d.adapter.ctx)
+		if account!="" && d.adapter.send_text_quote!=nil && channel_event_account(expected.provider,expected.origin_event_id)==account {
+			source, found, source_err := iface.bot_channel_conversion_input_source(s.repo,expected.request.input_message_id)
+			defer domain.bot_channel_origin_destroy(&source)
+			if source_err.code==.None && found && source.binding_id==expected.request.binding_id &&
+			   source.provider_update_key==expected.origin_event_id {
+				quote_target=strings.clone(source.external_message_id,context.temp_allocator)
+			}
+		}
+	}
 	for body, index in parts {
 		state, anchor, err := admit_canonical_part(d,expected,authority,index)
 		if err.code!=.None {
@@ -119,7 +132,7 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 		case "sending":
 			// We do not know whether an earlier process reached the
 			// provider after it durably claimed this part.
-			_ = s.repo.channel_reply_part_finish(s.repo.ctx,d.job.reply_message_id,index,"unknown","")
+			_ = s.repo.channel_reply_part_finish(s.repo.ctx,d.job.reply_message_id,index,"unknown","","")
 			d.status="unknown"
 			return
 		case "held":
@@ -131,24 +144,47 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 		case "claimed":
 		case: return
 		}
-		external_id, result := d.adapter.send_text(d.adapter.ctx,expected.recipient,body)
-		defer delete(external_id)
+		external_id: string
+		result: channel.Channel_Error
 		part_status := "sent"
-		if result.kind!=.None || external_id=="" {
+		stop_status: string
+		if index==0 && quote_target!="" {
+			external_id,result=d.adapter.send_text_quote(d.adapter.ctx,expected.recipient,body,quote_target)
+			if result.kind==.Quote_Unavailable && external_id=="" {
+				// The quoted request definitely was not accepted.
+				// Recheck the original admission without re-claiming this part.
+				recheck, hold_anchor, recheck_err := admit_canonical_part(d,expected,authority,index,claim=false)
+				switch {
+				case recheck_err.code==.None && recheck=="claimed":
+					external_id,result=d.adapter.send_text(d.adapter.ctx,expected.recipient,body)
+				case recheck=="held":
+					part_status,anchor="held",hold_anchor
+				case recheck=="stale" || recheck_err.code==.Forbidden || recheck_err.code==.Not_Found || recheck_err.code==.Conflict:
+					part_status,stop_status="failed","stale"
+				case:
+					part_status="failed"
+				}
+			}
+		} else {
+			external_id,result=d.adapter.send_text(d.adapter.ctx,expected.recipient,body)
+		}
+		defer delete(external_id)
+		if part_status=="sent" && (result.kind!=.None || external_id=="") {
 			#partial switch result.kind {
 			case .Window_Closed:
 				part_status="held" if expected.provider==domain.CHANNEL_PROVIDER_WHATSAPP else "failed"
-			case .Chat_Unavailable,.Invalid_Request,.Unauthorized,.Rate_Limited,.Template_Unavailable,.Media_Too_Large,.Media_Unavailable:
+			case .Chat_Unavailable,.Invalid_Request,.Unauthorized,.Rate_Limited,.Template_Unavailable,.Media_Too_Large,.Media_Unavailable,.Quote_Unavailable:
 				part_status="failed"
 			case: part_status="unknown"
 			}
 		}
-		if record_err := s.repo.channel_reply_part_finish(s.repo.ctx,d.job.reply_message_id,index,part_status,external_id if part_status=="sent" else ""); record_err.code!=.None {
+		if record_err := s.repo.channel_reply_part_finish(s.repo.ctx,d.job.reply_message_id,index,part_status,
+			external_id if part_status=="sent" else "",account if part_status=="sent" else ""); record_err.code!=.None {
 			d.status="unknown"
 			return
 		}
 		if part_status!="sent" {
-			d.status=part_status
+			d.status=stop_status if stop_status!="" else part_status
 			if part_status=="held" do d.hold_anchor=anchor
 			return
 		}

@@ -51,6 +51,9 @@ bot_channel_origin_destroy :: proc(row: ^Bot_Channel_Origin) {
 	row^ = {}
 }
 
+// Owner-scoped projection. Only a live binding can supply an original.
+Bot_Channel_Quote :: struct {target_message_id, sealed_body: string}
+
 Bot_Channel_Reply_Source :: struct {
 	origin: Bot_Channel_Origin,
 	source_proof: string,
