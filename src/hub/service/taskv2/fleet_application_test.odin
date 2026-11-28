@@ -300,10 +300,23 @@ test_fleet_apply_updates_stopped_instances_for_their_next_start :: proc(t:^testi
 	capture:Fleet_Changed_Capture;capture.ids=make([dynamic]string,context.temp_allocator)
 	s.event_ctx=&capture
 	s.on_instance_changed=proc(ctx:rawptr,id:string){c:=(^Fleet_Changed_Capture)(ctx);append(&c.ids,strings.clone(id,context.temp_allocator))}
+	preview,pe:=fleet.preview(&s,{user_id="u1"},"br_1",{default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	testing.expect(t,pe.code==.None && preview.affected_instances==1 && preview.stopped_instances==2,"preview counts the live restart and the two stopped updates")
 	r,accepted,e:=fleet_test_apply(&s,"stopped")
 	if !testing.expectf(t,accepted && e.code==.None,"Fleet Apply: %v %s",e.code,e.message) do return
 	defer domain.fleet_application_record_destroy(&r)
 	if testing.expect_value(t,len(r.application.targets),1) do testing.expect_value(t,r.application.targets[0].agent_instance_id,"live_worker")
+	// The durable application record lists the stopped instances it updated.
+	status,found,_:=fleet.read_application(&s,{user_id="u1"},"br_1",r.application.application_id)
+	if testing.expect(t,found) {
+		defer domain.fleet_application_record_destroy(&status)
+		if testing.expect_value(t,len(status.application.stopped_updates),2) {
+			for u in status.application.stopped_updates {
+				testing.expect(t,u.agent_instance_id=="stopped_worker" || u.agent_instance_id=="stopped_user",u.agent_instance_id)
+				testing.expect(t,u.before.model=="claude-opus-5-5" && u.desired.provider=="claude" && u.desired.provider_profile=="claude" && u.desired.model=="claude-sonnet-5-5")
+			}
+		}
+	}
 	for cmd in p.commands do testing.expect(t,!strings.contains(cmd.body_json,"stopped_"),"a stopped instance is never launched or stopped by Apply")
 	for id in ([]string{"stopped_worker","stopped_user"}) {
 		i,_,_:=iface.agent_get_instance(&fx.agents,id)
@@ -336,7 +349,7 @@ test_fleet_apply_updates_stopped_instances_for_their_next_start :: proc(t:^testi
 	}
 	// Applying the same settings again changes nothing.
 	again,aok,ae:=fleet.apply(&s,{kind=.Internal_User,user_id="u1"},"br_1",{request_id="stopped_again",expected_revision=1,default_runtime={"claude","claude","claude-sonnet-5-5"}})
-	testing.expect(t,aok && ae.code==.None && len(capture.ids)==2,"no stopped instance differs from the applied runtime")
+	testing.expect(t,aok && ae.code==.None && len(capture.ids)==2 && len(again.application.stopped_updates)==0,"no stopped instance differs from the applied runtime")
 	if aok do domain.fleet_application_record_destroy(&again)
 }
 

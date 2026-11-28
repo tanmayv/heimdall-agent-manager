@@ -49,4 +49,12 @@ export interface FleetApplication {
   created_at: string
   updated_at: string
   targets: FleetApplicationTarget[]
+  /** Stopped instances whose saved runtime this Apply updated (null/absent when none or on older records). */
+  stopped_updates?: FleetStoppedUpdate[] | null
+}
+export interface FleetStoppedUpdate {
+  agent_instance_id: string
+  agent_id: string
+  before: FleetRuntime
+  desired: FleetRuntime
 }

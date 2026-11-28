@@ -6,7 +6,9 @@ export interface FleetRuntime { provider: string; provider_profile: string; mode
 export interface FleetAgentOverride { agent_id: string; runtime: FleetRuntime }
 export interface FleetSettings { bridge_id: string; revision: number; default_runtime: FleetRuntime; overrides: FleetAgentOverride[] }
 export interface FleetApplyInput { request_id: string; expected_revision: number; default_runtime: FleetRuntime; overrides: FleetAgentOverride[] }
-export interface FleetPreview { bridge_id: string; expected_revision: number; affected_instances: number }
+/** stopped_instances: stopped managed instances whose saved runtime Apply updates without a restart (absent from older hubs). */
+export interface FleetPreview { bridge_id: string; expected_revision: number; affected_instances: number; stopped_instances?: number }
+export interface FleetStoppedUpdate { agent_instance_id: string; agent_id: string; before: FleetRuntime; desired: FleetRuntime }
 export interface FleetApplicationTarget {
   agent_instance_id: string; agent_id: string; configuration_revision: number; run_count: number;
   launch_epoch: string; project_id: string; lease_id: string; before: FleetRuntime; desired: FleetRuntime;
@@ -17,6 +19,8 @@ export interface FleetApplication {
   application_id: string; bridge_id: string; request_id: string; settings_revision: number; revision: number;
   settings_saved: boolean; cancelled: boolean; state: 'pending' | 'restarting' | 'ready' | 'partial_failure';
   created_at: string; updated_at: string; targets: FleetApplicationTarget[];
+  /** Stopped instances whose saved runtime this Apply updated (null/absent when none or on older records). */
+  stopped_updates?: FleetStoppedUpdate[] | null;
 }
 const path = (bridgeId: string) => `/bridges/${encodeURIComponent(bridgeId)}/fleet`;
 const changed = (bridgeId: string) => [

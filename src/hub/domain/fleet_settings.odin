@@ -10,6 +10,7 @@ Fleet_Settings_Draft :: contracts.Fleet_Settings_Draft
 Fleet_Scope :: enum { Unknown, Chain, Excluded, Manual }
 Fleet_Application :: contracts.Fleet_Application
 Fleet_Application_Target :: contracts.Fleet_Application_Target
+Fleet_Stopped_Update :: contracts.Fleet_Stopped_Update
 Fleet_Apply_Input :: contracts.Fleet_Apply_Input
 
 // The durable envelope keeps the canonical request private; status responses
@@ -30,6 +31,11 @@ fleet_application_destroy :: proc(a: ^Fleet_Application) {
 		fleet_runtime_destroy(t.before); fleet_runtime_destroy(t.desired)
 	}
 	delete(a.targets)
+	for u in a.stopped_updates {
+		delete(u.agent_instance_id); delete(u.agent_id)
+		fleet_runtime_destroy(u.before); fleet_runtime_destroy(u.desired)
+	}
+	delete(a.stopped_updates)
 	a^ = {}
 }
 fleet_application_record_destroy :: proc(r: ^Fleet_Application_Record) {

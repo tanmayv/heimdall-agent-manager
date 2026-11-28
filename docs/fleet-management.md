@@ -267,8 +267,12 @@ their separate data sources.
 
 `POST /bridges/{id}/fleet/preview` accepts the complete
 `Fleet_Settings_Draft` (`expected_revision`, `default_runtime`, `overrides`).
-It returns `{bridge_id, expected_revision, affected_instances}`. Preview and Apply
-share the authoritative target classifier, including scope exclusions, actual
+It returns `{bridge_id, expected_revision, affected_instances, stopped_instances}`:
+running agents Apply would restart, and stopped managed instances whose saved
+runtime Apply would update without a restart. The application record lists the
+latter as `stopped_updates` (`agent_instance_id`, `agent_id`, `before`,
+`desired`). Preview and Apply share the authoritative target and stopped-update
+classifiers, including scope exclusions, actual
 runtime comparison and profile normalization. Preview validates owner, revision
 and selections inside a rolled-back UOW; it saves nothing, creates no durable
 IDs, publishes no events and sends no lifecycle commands. Counts are a
