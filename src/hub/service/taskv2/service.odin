@@ -396,7 +396,8 @@ move_effects :: proc(dst, src: ^Effects) {
 		current := dst.stops[key]
 		for entry in entries {
 			already_present := false
-			for run in dst.runs[key] do if run.agent_instance_id == entry.instance_id { already_present = true; break }
+			dst_runs := dst.runs[key] // absent key: ranging m[key] directly derefs nil
+			for run in dst_runs do if run.agent_instance_id == entry.instance_id { already_present = true; break }
 			for stop in current do if stop.instance_id == entry.instance_id { already_present = true; break }
 			if !already_present do append(&current, entry)
 		}
