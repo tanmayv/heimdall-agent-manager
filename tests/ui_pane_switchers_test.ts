@@ -191,9 +191,12 @@ async function makeStore() {
   const { default: auxPanes } = await import('../src/ui/store/auxPanesSlice.ts');
   const { default: workspaceChrome } = await import('../src/ui/store/workspaceChromeSlice.ts');
   const { default: searchTitle } = await import('../src/ui/store/searchTitleSlice.ts');
+  const { default: deviceVault } = await import('../src/ui/store/deviceVaultSlice.ts');
   return configureStore({
     reducer: {
       searchTitle,
+      // Workspace mounts SecureForms, which reads deviceVault.userId.
+      deviceVault,
       vault: vaultReducer,
       workspaceLayout,
       auxPanes,

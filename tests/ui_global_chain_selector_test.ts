@@ -101,6 +101,7 @@ async function fixture(options: {
   const { default: auxPanes } = await import('../src/ui/store/auxPanesSlice.ts');
   const { default: workspaceChrome } = await import('../src/ui/store/workspaceChromeSlice.ts');
   const { default: searchTitle } = await import('../src/ui/store/searchTitleSlice.ts');
+  const { default: deviceVault } = await import('../src/ui/store/deviceVaultSlice.ts');
   const { setActiveVaultKey } = await import('../src/ui/utils/vaultCrypto.ts');
   const { keyringFromHex } = await import('./helpers/vaultTestKeyring.ts');
   const { deriveTaskChainSearchKey, setActiveTaskChainSearchKey } = await import('../src/ui/utils/taskChainSearchKey.ts');
@@ -113,6 +114,7 @@ async function fixture(options: {
   const store = configureStore({
     reducer: {
       vault, workspaceLayout, auxPanes, workspaceChrome, searchTitle,
+      deviceVault, // Workspace mounts SecureForms, which reads deviceVault.userId.
       chat: (s: any = { session: { daemonUrl: 'http://127.0.0.1:7777', clientToken: 'fixture' } }) => s,
       [heimdallApi.reducerPath]: heimdallApi.reducer,
     },
