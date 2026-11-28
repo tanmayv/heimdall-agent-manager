@@ -33,9 +33,12 @@ Provider_Extension_Kind :: enum u8 { None, Claude_Plugin, Codex_Plugin, Antigrav
 Provider_Config_Field :: enum u8 { None, Config_Dir, Home_Path }
 
 // A provider-specific profile config field exported to the CLI as `env`.
+// label and help are the UI's field name and hint (sent with the Hub's
+// provider status rows as profile_fields).
 Provider_Profile_Env_Field :: struct {
-	field, env: string,
-	secret:     bool,
+	field, env:  string,
+	secret:      bool,
+	label, help: string,
 }
 
 Provider_Descriptor :: struct {
@@ -64,6 +67,9 @@ Provider_Descriptor :: struct {
 	profile_auth_methods:   []string,
 	profile_launch_args:    bool,
 	profile_custom_models:  bool,
+	// Profiles may set a shadow home: a private overlay of the Home_Path config
+	// dir with its own authentication and state (Codex, t3code CodexHomeLayout).
+	profile_shadow_home:    bool,
 	// The harness is not known to load its bootstrap file (CLAUDE.md /
 	// AGENTS.md) by itself, so the startup prompt keeps an explicit read step.
 	keeps_bootstrap_read:   bool,
@@ -75,6 +81,10 @@ Provider_Descriptor :: struct {
 	auth_guidance:          string,
 	// PTY delivery key data over the defaults (pty_delivery.odin, CONTRACT-17).
 	pty_delivery:           Pty_Delivery_Spec,
+	// Closing the PTY must end the CLI's execution, not detach from a shared
+	// daemon: PTY launches append --no-daemon when `<binary> --help` lists it
+	// (provider_codex_daemon.odin probes the resolved executable).
+	pty_no_daemon:          bool,
 }
 
 // Persistent backing storage (as in acp_provider.odin): descriptors returned by
@@ -104,9 +114,11 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		config_file = "config.toml", history_dir = "sessions",
 		profile_launch_args = true, profile_custom_models = true,
 		extension = .Codex_Plugin, extension_dir = "codex", extension_marketplace = "heimdall-codex",
+		profile_shadow_home = true,
 		model_probe = .Codex_App_Server,
 		// Codex's composer takes a typed body only as a bracketed paste.
 		pty_delivery = {paste_mode = "bracketed"},
+		pty_no_daemon = true,
 		install_hint = "install Codex CLI",
 		auth_guidance = "Run codex login on the bridge host using the selected provider profile and its CODEX_HOME, then restart this instance.",
 	},
@@ -132,9 +144,9 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		// Its loading of AGENTS.md could not be confirmed.
 		keeps_bootstrap_read = true,
 		profile_env_fields = {
-			{field = "api_key", env = "GEMINI_API_KEY", secret = true},
-			{field = "gcp_project", env = "GOOGLE_CLOUD_PROJECT"},
-			{field = "gcp_location", env = "GOOGLE_CLOUD_LOCATION"},
+			{field = "api_key", env = "GEMINI_API_KEY", secret = true, label = "API key", help = "Stored as a secret on this bridge."},
+			{field = "gcp_project", env = "GOOGLE_CLOUD_PROJECT", label = "Google Cloud project", help = "Used with agent-platform authentication."},
+			{field = "gcp_location", env = "GOOGLE_CLOUD_LOCATION", label = "Google Cloud location", help = "Used with agent-platform authentication."},
 		},
 		profile_auth_methods = {"oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"},
 		extension = .Antigravity_Plugin, extension_dir = "antigravity",
@@ -204,6 +216,19 @@ provider_descriptor :: proc(name: string) -> (Provider_Descriptor, bool) {
 provider_descriptor_or_generic :: proc(name: string) -> Provider_Descriptor {
 	if d, ok := provider_descriptor(name); ok do return d
 	return Provider_Descriptor{provider = name, display_name = name, log_sym = .other}
+}
+
+// provider_profile_descriptor is the descriptor that decides which fields a
+// provider profile accepts: the registered one, else the generic descriptor of
+// a catalog-only provider, which launches over PTY with its catalog recipe and
+// so accepts launch args and custom models. Bridge validation and the Hub's
+// profile_fields both read it (G7).
+provider_profile_descriptor :: proc(name: string) -> Provider_Descriptor {
+	if d, ok := provider_descriptor(name); ok do return d
+	d := provider_descriptor_or_generic(name)
+	d.profile_launch_args = true
+	d.profile_custom_models = true
+	return d
 }
 
 // provider_for_program maps a process program (path, optionally followed by
@@ -314,7 +339,8 @@ provider_descriptor_shape_valid :: proc(d: Provider_Descriptor) -> bool {
 		if name == d.binary do binary_listed = true
 	}
 	if !binary_listed do return false
-	for f in d.profile_env_fields do if f.field == "" || f.env == "" do return false
+	for f in d.profile_env_fields do if f.field == "" || f.env == "" || f.label == "" do return false
+	if d.profile_shadow_home && d.config_field != .Home_Path do return false
 	if !pty_delivery_spec_valid(d.pty_delivery) do return false
 	return true
 }

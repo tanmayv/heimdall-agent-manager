@@ -84,7 +84,7 @@ relay_assistant_segment :: proc(s: ^Content_Service, auth: contracts.Auth_Contex
     inst, exists, ierr := iface.agent_get_instance(s.agents, instance)
     if !exists do return {}, false, ierr
     if string(inst.owner_user_id) != auth.user_id do return {}, false, domain.domain_error(.Forbidden, "instance owner mismatch")
-    if inst.runtime_transport != "acp" do return {}, false, domain.domain_error(.Conflict, "assistant segments require an ACP instance")
+    if !contracts.runtime_transport_capabilities(inst.runtime_transport).streams_assistant_segments do return {}, false, domain.domain_error(.Conflict, "assistant segments require an ACP instance")
     if !assistant_envelope_valid(s, string(c.owner_user_id), input.body) do return {}, false, domain.domain_error(.Validation_Failed, "assistant body must be sealed for the owner vault at a known epoch")
     relay := Assistant_Segment_Relay{owner_user_id=string(c.owner_user_id)}
     if inst.launch_epoch != input.launch_epoch do return relay, true, {}

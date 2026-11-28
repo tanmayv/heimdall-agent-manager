@@ -1,4 +1,5 @@
 import { buildRuntimePayload, type CreateAgentInstanceArgs } from '../runtimePayload';
+import { runtimeTransportOr } from '../runtimeTransport';
 import * as daemonApi from '../daemonApi';
 import { applyAgentRuntimeEvent, loadKnownAgents, mapAgent, mergeKnownAndLiveAgents, storeKnownAgents, upsertKnownAgentRecord } from '../agentCatalog';
 import { apiErrorText, cookieMutation, cookieJsonFetch, cookieJsonFetchEnvelope, customQueryError } from '../cookieFetch';
@@ -48,7 +49,7 @@ export interface AgentInstance extends AgentInstanceTokenFields {
   [field: string]: any;
 }
 export function normalizeAgentInstance(raw: any): AgentInstance {
-  return { ...raw, runtime_transport: raw?.runtime_transport === 'acp' ? 'acp' : 'pty' };
+  return { ...raw, runtime_transport: runtimeTransportOr(raw?.runtime_transport) };
 }
 
 /**

@@ -18,7 +18,14 @@ runtime_transport_or_pty :: proc(value: string) -> string {
 }
 
 runtime_transport_valid :: proc(value: string) -> bool {
-	return value == "pty" || value == "acp"
+	return runtime_transport_canonical(value) != ""
+}
+
+// runtime_transport_canonical is the static literal of a known transport name
+// ("" when unknown), so callers may keep it without owning a copy.
+runtime_transport_canonical :: proc(value: string) -> string {
+	for e in runtime_transport_table do if e.transport == value do return e.transport
+	return ""
 }
 
 // What an explicit Send now needs from the Hub, per runtime transport. It is
@@ -38,8 +45,38 @@ RUNTIME_SEND_NOW_WIRE := [Runtime_Send_Now]string {
 	.Notice      = "notice",
 }
 
+// One field per behaviour that differs between runtime transports. Shared Hub
+// and Bridge code reads these, never a transport name (G9). Every bool is false
+// for an unknown or unrecorded transport, which keeps the legacy (PTY) path.
 Runtime_Transport_Capabilities :: struct {
 	send_now: Runtime_Send_Now,
+	// Launching needs the provider's catalog ACP recipe (an installed adapter):
+	// the catalog must carry a valid recipe, a frozen launch is validated
+	// against it and the adapter must be ready on the bridge.
+	requires_recipe: bool,
+	// Every launch gets a fresh explicit launch epoch from the Hub. Without one
+	// the bridge identifies a launch by its startup generation (run_count).
+	explicit_launch_epoch: bool,
+	// The runtime protocol owns turn boundaries: hooks and the terminal screen
+	// detector never change the instance's activity.
+	owns_activity: bool,
+	// The agent's own start-success counts only once the runtime session is ready.
+	session_ready_gate: bool,
+	// The runtime confirms startup through its protocol session, so the bridge
+	// never types the start-success fallback prompt.
+	protocol_startup: bool,
+	// The child runs on a ham-pty-host pipe (no terminal) and is reconciled
+	// from the daemon's pipe list, not the terminal roster.
+	pipe_hosted: bool,
+	// The runtime fetches and delivers input bodies itself: the Hub keeps
+	// turn-held inputs, serves the bridge's input fetch and tracks what the
+	// agent itself has read separately from bridge admission.
+	delivers_inputs: bool,
+	// The runtime streams structured assistant segments to the Hub.
+	streams_assistant_segments: bool,
+	// The runtime never reads provider extension hooks, so the Hub does not
+	// sync extensions for it.
+	skips_extension_hooks: bool,
 }
 
 @(private)
@@ -48,7 +85,11 @@ Runtime_Transport_Entry :: struct { transport: string, caps: Runtime_Transport_C
 @(private)
 runtime_transport_table := [?]Runtime_Transport_Entry{
 	{"pty", {send_now = .Notice}},
-	{"acp", {send_now = .Members}},
+	{"acp", {
+		send_now = .Members, requires_recipe = true, explicit_launch_epoch = true, owns_activity = true,
+		session_ready_gate = true, protocol_startup = true, pipe_hosted = true, delivers_inputs = true,
+		streams_assistant_segments = true, skips_extension_hooks = true,
+	}},
 }
 
 // runtime_transport_capabilities: an unknown transport supports nothing.

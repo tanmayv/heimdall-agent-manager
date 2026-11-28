@@ -138,6 +138,11 @@ test_profile_driver_validation :: proc(t: ^testing.T) {
 		config = Provider_Profile_Config{home_path = "/abs/codex"},
 	}
 	testing.expect_value(t, profile_validate(&p), Profile_Error.Config_Invalid)
+	// A shadow home is a descriptor trait (profile_shadow_home): Codex only.
+	p = Provider_Profile{provider = "codex", config = Provider_Profile_Config{home_path = "/abs/codex", shadow_home_path = "/abs/shadow"}}
+	testing.expect_value(t, profile_validate(&p), Profile_Error.None)
+	p = Provider_Profile{provider = "claude", config = Provider_Profile_Config{shadow_home_path = "/abs/shadow"}}
+	testing.expect_value(t, profile_validate(&p), Profile_Error.Config_Invalid)
 	p = Provider_Profile {
 		provider = "codex",
 		config = Provider_Profile_Config{api_key = "key"},

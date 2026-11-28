@@ -590,7 +590,7 @@ extension_apply_report :: proc(
 	defer domain.provider_extension_commands_destroy(commands)
 	ph := extension_frame_handlers(h)
 	for view in views {
-        if view.effective_transport == "acp" do continue
+        if contracts.runtime_transport_capabilities(view.effective_transport).skips_extension_hooks do continue
         if !view.enabled || !extension_install_supported(view) do continue
         reported:=false
         for item in report.providers do if item.provider==view.catalog.provider && domain.profile_effective_id(item.provider,item.profile_id)==view.profile_id do reported=true

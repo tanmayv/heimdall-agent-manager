@@ -15,6 +15,8 @@
  *   today's behaviour.
  */
 
+import { agentNotifiedThrough, coveredByNotice, type AgentNotifiedThrough } from '../../api/agentNotified.ts';
+
 export type AcpDeliveryStatus = 'sent' | 'queued' | 'delivered' | 'read' | 'not_delivered';
 
 export type AcpDelivery = {
@@ -162,6 +164,13 @@ export type SendNowState = {
   launchEpoch: string;
   steeringSupported: boolean | null;
   batch: SendNowBatch | null;
+  /**
+   * How far the agent was pointed at its unread messages (GET send-now
+   * `agent_notified_through_*`, src/ui/api/agentNotified.ts: the newest user message a
+   * typed unread notice or a delivered notice Send now covered). undefined: an older hub
+   * that does not report it. Only meaningful for `sendNow === 'notice'`.
+   */
+  notifiedThrough: AgentNotifiedThrough | undefined;
 };
 
 export function parseSendNowBatch(raw: any): SendNowBatch | null {
@@ -186,6 +195,7 @@ export function parseSendNowState(raw: any): SendNowState {
     launchEpoch: String(raw?.launch_epoch ?? ''),
     steeringSupported: steering === true ? true : steering === false ? false : null,
     batch: parseSendNowBatch(raw?.batch),
+    notifiedThrough: agentNotifiedThrough(raw),
   };
 }
 
@@ -240,6 +250,21 @@ export function trayView<T extends DeliveryRow>(
  */
 export function unreadUserRows<T extends DeliveryRow & { readUnixMs: number }>(rows: readonly T[]): T[] {
   return rows.filter((row) => row.isUser && !row.acpDelivery && !row.sending && row.deliveryFailedUnixMs <= 0 && row.readUnixMs <= 0);
+}
+
+/**
+ * The PTY unread tray's state. `pending`: today's "N not read yet" (an older hub without
+ * the high-water mark, or an agent that is not running, where no turn is in progress);
+ * `waiting`: an unread row is after the last notice in transcript order, so the bridge
+ * waits for the current turn; `notified`: the notice covered every unread row.
+ */
+export type UnreadTrayState = 'pending' | 'waiting' | 'notified';
+
+export function unreadTrayState<T extends { messageId: string; createdUnixMs: number }>(
+  unread: readonly T[], through: AgentNotifiedThrough | undefined, agentRunning: boolean,
+): UnreadTrayState {
+  if (!through || !agentRunning) return 'pending';
+  return unread.every((row) => coveredByNotice(row, through)) ? 'notified' : 'waiting';
 }
 
 /** The phase of the latest memberless Send now: in flight, failed or settled. */

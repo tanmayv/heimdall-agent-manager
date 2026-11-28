@@ -1,0 +1,19 @@
+# Adapter files allowed to name providers or transports (scripts/check-provider-branches.sh).
+# Format: rule|file|reason. rule is provider-name, transport-name or *; a path
+# ending in / covers every file under that directory. Every entry must exempt at
+# least one match today (a dead entry fails), so this is the minimal set: rerun
+# the lint with an empty allowlist to see it.
+# Only provider/driver/adapter implementations and descriptor data belong here;
+# a leak in shared code is fixed (G9) or, if it cannot be fixed yet, listed in
+# provider-branches.exceptions with its follow-up. Provider names need no entry
+# today: descriptor tables and adapters name them without comparing them.
+
+# Transport vocabulary: the one place each language spells the transport names.
+transport-name|src/contracts/runtime_transport.odin|transport names, validation and the Runtime_Transport_Capabilities table
+transport-name|src/ui/api/runtimeTransport.ts|UI mirror of the transport vocabulary and its traits
+# Transport adapters: the ACP runtime and the one transport resolver.
+transport-name|src/bridge/acp_state.odin|ACP runtime journal: only an ACP state record is loaded
+transport-name|src/bridge/acp_reconcile.odin|ACP runtime reconcile: claims the ACP instances it owns
+transport-name|src/hub/service/provider/runtime_transport.odin|resolve_runtime_transport, the one transport resolver (R3), and the selected transport's readiness gate
+transport-name|src/hub/service/content/acp_delivery.odin|Hub half of the ACP runtime's message delivery protocol (docs/acp-send-now.md)
+transport-name|src/hub/transport/http/acp_delivery_handlers.odin|HTTP surface of the ACP delivery protocol

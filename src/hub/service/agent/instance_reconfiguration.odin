@@ -77,7 +77,7 @@ reconfiguration_instance_idle :: proc(service: ^Agent_Service, inst: domain.Agen
 // content package imports this one): an ACP input queued or dispatching behind an
 // active turn of the current launch means the turn has not finished.
 reconfiguration_acp_turn_active :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) -> bool {
-	if inst.runtime_transport != "acp" || service.content == nil || service.content.list_open_input_deliveries == nil do return false
+	if !contracts.runtime_transport_capabilities(inst.runtime_transport).delivers_inputs || service.content == nil || service.content.list_open_input_deliveries == nil do return false
 	context.allocator = context.temp_allocator
 	rows, err := iface.content_list_open_input_deliveries(service.content, "", inst.agent_instance_id)
 	if err.code != .None do return true // unknown: keep waiting, the sweep retries
@@ -830,7 +830,7 @@ reconfiguration_validate_live_destination :: proc(service: ^Agent_Service, op: d
 		if !path_found do return false, path_err
 		if path != op.destination.project_path do return false, domain.domain_error(.Conflict, "destination project path changed after preflight; recovery needs the original validated path")
 	}
-	if op.destination.runtime_transport=="acp" {
+	if contracts.runtime_transport_capabilities(op.destination.runtime_transport).requires_recipe {
 		ps:=provider_service.Provider_Service{repo=service.providers,bridges=service.bridges,redetector=service.acp_redetector}
 		entry,found,err:=iface.provider_catalog_get(service.providers,op.destination.provider)
 		if err.code!=.None do return false,err

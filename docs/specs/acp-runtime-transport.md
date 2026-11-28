@@ -16,7 +16,7 @@ The transport (PTY or ACP) is chosen per provider profile, not per provider (G6)
 
 ## Provider registry (R1, 2026-11-27)
 
-Three sources describe a provider, each owning different facts, linked by the provider id:
+Three sources describe a provider, each owning different facts, linked by the provider id (step-by-step recipe: [adding-a-provider.md](../adding-a-provider.md)):
 
 | Source | Owns | Where |
 | --- | --- | --- |

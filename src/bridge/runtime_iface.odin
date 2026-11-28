@@ -59,12 +59,27 @@ Runtime_Send_Now :: struct {
 	message_ids:            []string,
 }
 
+// A launch_agent command for one runtime. All strings are borrowed for the call.
+Runtime_Launch :: struct {
+	command_id, instance_id, launch_epoch, catalog_etag: string,
+	run_dir, endpoint, provider, model, agent_token:     string,
+	display_name, project_path, permission_mode:         string,
+	provider_profile:                                    string,
+}
+
 // The interface proper is submit / send_now / interrupt / stop / can_steer /
 // usage. The other methods each have a stated need. The durable inbox is not
 // part of it: every runtime admits its queued input to the one bridge inbox
 // (bridge_inbox.odin) and drains it at a trusted idle.
 Agent_Runtime :: struct {
 	transport:    string,
+	// Starts the agent's child for a launch_agent command. A transport with no
+	// runtime here is refused as unsupported_runtime_transport.
+	launch:       proc(req: Runtime_Launch) -> (ok: bool, detail: string, err: Bridge_Error),
+	// Why: a runtime whose session outlives one command (the ACP dispatcher's
+	// pipe) can resume a launch the Hub retried; handled=false starts a fresh
+	// launch. nil: every launch starts fresh.
+	retry_launch: proc(instance, launch_epoch: string, run_count: int, provider, profile: string) -> (handled, ok: bool),
 	submit:       proc(instance: string, input: Runtime_Input, mode: Runtime_Mode) -> bool,
 	// Only Delivered means the agent was asked now; any other outcome keeps
 	// the input queued (contracts.Runtime_Send_Now_Outcome).

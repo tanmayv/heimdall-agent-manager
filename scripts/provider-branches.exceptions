@@ -1,0 +1,11 @@
+# Known provider/transport branches in shared code that are not fixed yet
+# (scripts/check-provider-branches.sh). Keep this list minimal: fix a leak with
+# descriptor data or an adapter/runtime method (G9) instead of adding to it.
+# Format: rule|file|count|follow-up. count is the exact number of matching lines
+# in the file: one more fails (a new branch), fewer fails (lower the count, or
+# drop the entry when the follow-up is done).
+#
+# Empty: transport differences are Runtime_Transport_Capabilities fields
+# (src/contracts/runtime_transport.odin) and Agent_Runtime methods
+# (src/bridge/runtime_iface.odin); the UI decides on traits
+# (src/ui/api/runtimeTransport.ts).

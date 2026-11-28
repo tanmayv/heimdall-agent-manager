@@ -1,6 +1,7 @@
 package domain
 
 import "core:strings"
+import contracts "odin_test:contracts"
 
 Agent_State :: enum {
 	Active,
@@ -59,9 +60,7 @@ agent_instance_permission_mode_normalize :: proc(mode: string) -> string {
 // runtime_transport_override_normalize maps a stored per-instance transport
 // choice to a static literal: "" (follow bridge/catalog), "pty" or "acp".
 runtime_transport_override_normalize :: proc(transport: string) -> string {
-	if transport == "pty" do return "pty"
-	if transport == "acp" do return "acp"
-	return ""
+	return contracts.runtime_transport_canonical(transport)
 }
 
 // effective_permission_mode is the mode a launch uses: the instance override

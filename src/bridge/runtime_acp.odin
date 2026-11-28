@@ -13,6 +13,8 @@ import contracts "odin_test:contracts"
 
 acp_agent_runtime := Agent_Runtime{
 	transport       = "acp",
+	launch          = acp_agent_launch,
+	retry_launch    = acp_runtime_retry_launch,
 	submit          = acp_agent_submit,
 	send_now        = acp_agent_send_now,
 	inputs_read     = acp_agent_inputs_read,
@@ -27,6 +29,10 @@ acp_agent_runtime := Agent_Runtime{
 	// natively and never rolls over (user decision, R7).
 	context_sources = {.Protocol},
 	compact         = acp_agent_compact,
+}
+
+acp_agent_launch :: proc(req: Runtime_Launch) -> (bool, string, Bridge_Error) {
+	return acp_runtime_launch(req.command_id, req.instance_id, req.launch_epoch, req.catalog_etag, req.run_dir, req.endpoint, req.provider, req.model, req.agent_token, req.permission_mode, req.provider_profile)
 }
 
 // A queued user input waits for the next turn; the inbox never steers it.

@@ -432,15 +432,15 @@ bridge_catalog_transport_valid :: proc(provider: Bridge_Catalog_Provider) -> boo
  if len(provider.transports)==0 do return provider.default_transport=="" && provider.acp_recipe.command==""
  if len(provider.transports)>2 || !contracts.runtime_transport_valid(provider.default_transport) do return false
  found:=false
- has_acp:=false
+ requires_recipe:=false
  for name,i in provider.transports {
   if !contracts.runtime_transport_valid(name) do return false
   for previous in provider.transports[:i] do if previous==name do return false
   if name==provider.default_transport do found=true
-  if name=="acp" do has_acp=true
+  if contracts.runtime_transport_capabilities(name).requires_recipe do requires_recipe=true
  }
  if !found do return false
- if has_acp {
+ if requires_recipe {
   encoded,err:=json.marshal(provider.acp_recipe,allocator=context.temp_allocator)
   if err!=nil || !contracts.acp_provider_recipe_valid(provider.provider, string(encoded)) do return false
  }
@@ -462,7 +462,7 @@ bridge_catalog_transport_shape_valid :: proc(raw:string)->bool {
    list,lok:=item.(json.Array)
    if !lok || len(list)<1 || len(list)>2 do return false
    for transport in list {
-    if name,ok:=transport.(json.String); ok && name=="acp" {
+    if name,ok:=transport.(json.String); ok && contracts.runtime_transport_capabilities(string(name)).requires_recipe {
      name, _ := row["provider"].(json.String)
      d, known := contracts.acp_provider_descriptor(string(name))
      if !known || !contracts.acp_recipe_value_valid(row["acp_recipe"]) do return false

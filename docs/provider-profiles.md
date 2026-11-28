@@ -20,15 +20,27 @@ The detail page includes provider detection, model refresh, a temporary provider
 
 ## Runtime fields
 
-| Field | Meaning |
-| --- | --- |
-| Binary | Executable name resolved on the bridge PATH, or executable path on that bridge. |
-| Claude config directory | Sets `CLAUDE_CONFIG_DIR`. |
-| Codex home | Shared/runtime home for `CODEX_HOME`; this is not operating-system HOME. |
-| Codex shadow home | Optional overlay with private authentication/local state and shared allowed runtime entries. |
-| Launch arguments | Literal editor rows, at most 32 arguments of 1 KiB each; no shell expansion. |
-| Custom models | Additional model IDs, separate from observed models. Clearing them does not leave them in discovery history. |
-| Antigravity authentication | Auth method, secret API key, Google Cloud project and location. Custom arguments/models are not supported for this driver. |
+Which fields a provider's profile has is descriptor data in the provider registry
+([`provider_descriptor.odin`](../src/contracts/provider_descriptor.odin); see
+[adding-a-provider.md](adding-a-provider.md#31-every-kind-the-registry-entry)). The bridge validates a
+profile against `contracts.provider_profile_descriptor`, and the Hub sends the same descriptor to the UI
+with every provider status row (`profile_config_dir` and `profile_fields`), so the editor shows exactly the
+fields the bridge accepts and never branches on the provider id. A catalog-only provider (no registry entry)
+gets the generic profile: launch arguments and custom models.
+
+| Field | Shown when (descriptor) | Meaning |
+| --- | --- | --- |
+| Binary | always | Executable name resolved on the bridge PATH, or executable path on that bridge. |
+| Config directory | `config_field = Config_Dir` (Claude, Copilot, Kiro) | Sets the CLI's env var, e.g. `CLAUDE_CONFIG_DIR`, `COPILOT_HOME`, `KIRO_HOME` (plus derived vars such as Kiro's `XDG_DATA_HOME`). |
+| Home directory | `config_field = Home_Path` (Codex) | Shared/runtime home for `CODEX_HOME`; this is not operating-system HOME. |
+| Shadow home | `profile_shadow_home` (Codex) | Optional overlay with private authentication/local state and shared allowed runtime entries. |
+| Authentication | `profile_auth_methods` (Antigravity) | One of the descriptor's auth methods. |
+| Provider fields | `profile_env_fields` (Antigravity: API key, Google Cloud project and location) | Each is exported to the CLI as its env var; a `secret` field (the API key) is stored as a bridge secret. |
+| Launch arguments | `profile_launch_args` (all but Antigravity) | Literal editor rows, at most 32 arguments of 1 KiB each; no shell expansion. |
+| Custom models | `profile_custom_models` (all but Antigravity) | Additional model IDs, separate from observed models. Clearing them does not leave them in discovery history. |
+
+The runtime transport (PTY or ACP) is also chosen per profile, in the provider's **Runtime** selector on the
+same page; see [adding-a-provider.md](adding-a-provider.md#1-how-a-provider-plugs-in) for how the Hub resolves it.
 
 Directory fields accept absolute paths or leading `~`, expanded against the bridge HOME. A missing runtime directory is created as a private leaf only when its parent exists and is writable. Binary paths must resolve to executable files. Runtime paths are not confined to `fs_root`; that root confines project browsing.
 
@@ -40,9 +52,10 @@ Codex shadow and shared homes must not overlap, including through symlink aliase
 
 ## Config directory choices
 
-Claude profiles offer **Inherit**, **Random**, and **Custom** in both the add wizard and editor.
+Profiles of a provider with a `Config_Dir` field (Claude, Copilot, Kiro) offer **Inherit**, **Random**, and
+**Custom** in both the add wizard and editor.
 
-- **Inherit** clears the override and uses the bridge's default Claude configuration.
+- **Inherit** clears the override and uses the bridge's default configuration for that provider.
 - **Random** chooses a unique private directory under the bridge HOME. Saving creates it with private permissions. The displayed path remains stable across mode switches, saves and reopening; the bridge resolves `~`, including USERPROFILE on Windows.
 - **Custom** uses a nonempty path you enter on the bridge.
 

@@ -28,11 +28,7 @@ bridge_provider_descriptor :: proc(name: string) -> contracts.Provider_Descripto
 // A catalog-only provider launches over PTY with its catalog recipe, which
 // accepts profile launch args and custom models.
 bridge_provider_traits :: proc(name: string) -> contracts.Provider_Descriptor {
-	if d, known := contracts.provider_descriptor(name); known do return d
-	d := contracts.provider_descriptor_or_generic(name)
-	d.profile_launch_args = true
-	d.profile_custom_models = true
-	return d
+	return contracts.provider_profile_descriptor(name)
 }
 
 // bridge_provider_environ is env, or the bridge's own environment when nil.

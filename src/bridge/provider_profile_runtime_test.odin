@@ -184,6 +184,23 @@ test_profile_codex_shadow_layout_and_private_auth :: proc(t: ^testing.T) {
 
 // A shadow profile without home_path shares the default Codex home, which
 // honours CODEX_HOME (the config-dir resolver), not a hardcoded ~/.codex.
+// Only a provider with the profile_shadow_home trait prepares an overlay; for
+// any other provider the field is inert and nothing is created.
+@(test)
+test_profile_shadow_home_overlay_follows_descriptor_trait :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows do return
+	st := p1c_test_setup(t); defer p1c_test_teardown(st)
+	shared, shadow := profile_join(st.dir, "shared"), profile_join(st.dir, "shadow")
+	for provider in ([]string{"claude", "copilot", "catalog-only"}) {
+		p := Provider_Profile{provider = provider, config = Provider_Profile_Config{home_path = shared, shadow_home_path = shadow}}
+		testing.expect_value(t, profile_prepare_runtime(&p), Profile_Error.None)
+		testing.expectf(t, !os.exists(shadow), "%s created a shadow home", provider)
+	}
+	p := Provider_Profile{provider = "codex", config = Provider_Profile_Config{home_path = shared, shadow_home_path = shadow}}
+	testing.expect_value(t, profile_prepare_runtime(&p), Profile_Error.None)
+	testing.expect(t, os.is_dir(shadow), "codex prepares its shadow home")
+}
+
 @(test)
 test_profile_codex_shadow_default_shared_home_honours_codex_home :: proc(t: ^testing.T) {
 	when ODIN_OS == .Windows do return

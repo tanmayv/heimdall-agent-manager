@@ -493,3 +493,23 @@ ad_pty_send_now_not_delivered_reports_the_runtime_reason :: proc(t: ^testing.T) 
     r = ad_send_now(&f, "req_held"); outcome, _, attempt = ad_batch_of(r.body)
     testing.expect_value(t, outcome, "delivered"); testing.expect_value(t, attempt, 2)
 }
+
+// delivers_inputs (contracts.Runtime_Transport_Capabilities): a PTY agent reads
+// its own conversation, so it has no runtime input fetch, and bridge admission
+// (legacy read_at) is what its unread view follows.
+@(test)
+ad_pty_has_no_runtime_input_fetch_and_reads_the_legacy_unread_view :: proc(t: ^testing.T) {
+    arena := ad_arena(); defer virtual.arena_destroy(&arena)
+    context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+    f: ACP_Chat_Fixture; ad_open(t, &f); defer mq_http_base_close(f.mq.base)
+    inst, _, _ := iface.agent_get_instance(&f.mq.base.ag_repo, "inst_mq")
+    inst.runtime_transport = "pty"; inst.run_count += 1; _, _, _ = iface.agent_save_instance(&f.mq.base.ag_repo, inst)
+    a := ad_send(t, &f, "a")
+    r := agent_action_chat_fetch_handler(&f.mq.agent_handlers, ad_agent_req(&f, "/api/v1/agent-actions/chat/fetch", `{"agent_instance_id":"inst_mq","params":{"input_source":"bridge_acp","unread_only":true,"receiver_only":true,"oldest_first":true,"limit":100}}`))
+    testing.expect_value(t, r.status, 403)
+    r = agent_action_chat_read_handler(&f.mq.agent_handlers, ad_agent_req(&f, "/api/v1/agent-actions/chat/read", fmt.tprintf(`{{"agent_instance_id":"inst_mq","params":{{"ack_message_ids":["%s"]}}}}`, a)))
+    testing.expect(t, r.status == 200, r.body)
+    r = agent_action_chat_read_handler(&f.mq.agent_handlers, ad_agent_req(&f, "/api/v1/agent-actions/chat/read", `{"agent_instance_id":"inst_mq","params":{"limit":50}}`))
+    testing.expect(t, r.status == 200, r.body)
+    testing.expect(t, !strings.contains(r.body, a), "an admitted message is read for a PTY agent")
+}

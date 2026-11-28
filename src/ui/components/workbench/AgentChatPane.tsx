@@ -54,6 +54,7 @@ import {
   sendNowErrorText,
   sendNowTooltip,
   trayView,
+  unreadTrayState,
   unreadUserRows,
   type SendNowBatch,
 } from '../chat/acpDelivery';
@@ -155,6 +156,7 @@ import {
   type AgentDraftAction,
   type RuntimeTransport,
 } from '../agentSettings/agentSettingsDraft';
+import { runtimeTransportOr, runtimeTransportTraits } from '../../api/runtimeTransport';
 import { projectEditHref } from '../projects/projectModel';
 import { useAgentSettingsPanelState } from '../agentSettings/useAgentSettingsPanelState';
 import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
@@ -1513,14 +1515,18 @@ export function AgentChatPane({
   // Whether and how Send now works is the runtime's declared capability (send-now
   // `send_now`): `members` is the tray above; `notice` (PTY) asks the agent to read its
   // unread messages now.
-  const acpConversation = instance?.runtime_transport === 'acp';
+  const acpConversation = runtimeTransportTraits(instance?.runtime_transport).structuredChat;
   const hasAcpDelivery = useMemo(() => chatMessages.some((m) => m.acpDelivery), [chatMessages]);
   const sendNowQuery = useFetchSendNowStateQuery({ conversationId }, { skip: !conversationId });
   const sendNowKind = sendNowQuery.data?.sendNow ?? '';
-  const agentUnreadCount = useMemo(
-    () => (sendNowKind === 'notice' ? unreadUserRows(chatMessages).length : 0),
-    [chatMessages, sendNowKind],
-  );
+  const notifiedThrough = sendNowQuery.data?.notifiedThrough;
+  const agentRunning = runtimeStateFromStatus(runtimeStatus) === 'live';
+  // Unread rows, and whether the bridge's typed unread notice covered all of them.
+  const { agentUnreadCount, agentUnreadState } = useMemo(() => {
+    if (sendNowKind !== 'notice') return { agentUnreadCount: 0, agentUnreadState: 'pending' as const };
+    const unread = unreadUserRows(chatMessages);
+    return { agentUnreadCount: unread.length, agentUnreadState: unreadTrayState(unread, notifiedThrough, agentRunning) };
+  }, [agentRunning, chatMessages, notifiedThrough, sendNowKind]);
   const [sendNowRequest] = useSendNowMutation();
   const aboveComposerMessages = useMemo(
     () => (acpConversation || hasAcpDelivery ? chatMessages.filter((m) => placementFor(m, acpConversation) !== 'transcript') : []),
@@ -1800,7 +1806,7 @@ export function AgentChatPane({
       effectiveProfile !== instanceProfile ||
       (effectiveModel && effectiveModel !== instanceModel));
   // ---- Agent settings panel draft (T6; rules in agentSettings/agentSettingsDraft.ts).
-  const instanceTransport: RuntimeTransport = instance?.runtime_transport === 'acp' ? 'acp' : 'pty';
+  const instanceTransport: RuntimeTransport = runtimeTransportOr(instance?.runtime_transport);
   const instanceBypass = effectivePermissionMode(instance) === 'yolo';
   const currentConfig: AgentConfig = {
     bridgeId: instanceBridgeId, provider: instanceProvider, providerProfile: instanceProfile,
@@ -2792,7 +2798,7 @@ export function AgentChatPane({
       bridgeLabel={bridgeLabel}
       provider={instanceProvider}
       model={instanceModel}
-      transport={instance?.runtime_transport === 'acp' ? 'acp' : 'pty'}
+      transport={runtimeTransportOr(instance?.runtime_transport)}
       folder={String(instance?.project_path || '')}
       agentLabel={agentInstanceLabel}
       touch={settingsPanel.mode === 'page'}
@@ -3896,6 +3902,7 @@ export function AgentChatPane({
               <div className="mx-auto w-full max-w-4xl">
                 <UnreadSendNow
                   unread={agentUnreadCount}
+                  state={agentUnreadState}
                   phase={noticePhase}
                   error={(localBatch ?? serverBatch)?.error ?? ''}
                   tooltip={sendNowTooltip(null, 'notice')}

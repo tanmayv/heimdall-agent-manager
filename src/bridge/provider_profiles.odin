@@ -307,6 +307,7 @@ profile_validate :: proc(p: ^Provider_Profile) -> Profile_Error {
 	d := bridge_provider_traits(p.provider)
 	if c.config_dir != "" && d.config_field != .Config_Dir do return .Config_Dir_Unsupported
 	if (c.home_path != "" || c.shadow_home_path != "") && d.config_field != .Home_Path do return .Config_Invalid
+	if c.shadow_home_path != "" && !d.profile_shadow_home do return .Config_Invalid
 	for field in ([]string{"api_key", "gcp_project", "gcp_location"}) {
 		value, redacted := profile_config_env_field(c, field)
 		if value^ == "" && (redacted == nil || !redacted^) do continue

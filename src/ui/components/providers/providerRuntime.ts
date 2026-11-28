@@ -1,7 +1,8 @@
 import type { AcpAvailability } from '../../api/endpoints/bridgeSupport';
+import { DEFAULT_RUNTIME_TRANSPORT, isAcpProtocol, isRuntimeTransport, type AcpProtocol, type RuntimeTransport } from '../../api/runtimeTransport';
 
 /** Mirrors the provider transport/status contract; old bridges remain PTY-only. */
-export type RuntimeTransport = 'pty' | 'acp';
+export type { RuntimeTransport } from '../../api/runtimeTransport';
 /** The bridge's report. Display only: the Hub's acp_availability is the verdict. */
 export interface AcpAdapterStatus {
   provider?: string;
@@ -9,7 +10,7 @@ export interface AcpAdapterStatus {
   /** 'system' runtimes are user-installed CLIs the bridge only detects and checks. */
   runtime_kind?: 'adapter' | 'system';
   /** The runtime's wire protocol, from the bridge's descriptor (display only). */
-  protocol?: 'acp' | 'codex_app_server';
+  protocol?: AcpProtocol;
   installed: boolean;
   version: string | null;
   node_version: string | null;
@@ -44,10 +45,10 @@ const adapterStates = new Set(['not_checked', 'missing_node', 'missing_npm', 'mi
 const textOrNull = (v: unknown) => typeof v === 'string' && v ? v : null;
 export function normalizeProviderRuntime(raw: any): ProviderRuntimeFields {
   const supported: RuntimeTransport[] = Array.isArray(raw?.transports)
-    ? [...new Set<RuntimeTransport>(raw.transports.filter((v: unknown) => v === 'pty' || v === 'acp'))] : [];
-  const transports: RuntimeTransport[] = supported.length ? supported : ['pty'];
-  const fallback = transports.includes('pty') ? 'pty' : transports[0];
-  const valid = (v: unknown): v is RuntimeTransport => (v === 'pty' || v === 'acp') && transports.includes(v);
+    ? [...new Set<RuntimeTransport>(raw.transports.filter(isRuntimeTransport))] : [];
+  const transports: RuntimeTransport[] = supported.length ? supported : [DEFAULT_RUNTIME_TRANSPORT];
+  const fallback = transports.includes(DEFAULT_RUNTIME_TRANSPORT) ? DEFAULT_RUNTIME_TRANSPORT : transports[0];
+  const valid = (v: unknown): v is RuntimeTransport => isRuntimeTransport(v) && transports.includes(v);
   const default_transport = valid(raw?.default_transport) ? raw.default_transport : fallback;
   const transport = valid(raw?.transport) ? raw.transport : null;
   const adapter = raw?.acp_adapter;
@@ -55,7 +56,7 @@ export function normalizeProviderRuntime(raw: any): ProviderRuntimeFields {
     transports, default_transport, transport,
     // Shown as resolved by the Hub, never re-derived from transport/default_transport.
     // A row without a transport contract (a Hub that predates ACP) is PTY-only.
-    effective_transport: valid(raw?.effective_transport) ? raw.effective_transport : supported.length ? null : 'pty',
+    effective_transport: valid(raw?.effective_transport) ? raw.effective_transport : supported.length ? null : DEFAULT_RUNTIME_TRANSPORT,
     acp_adapter: adapter && typeof adapter === 'object' && !Array.isArray(adapter) ? {
       installed: adapter.installed === true,
       version: textOrNull(adapter.version), node_version: textOrNull(adapter.node_version),
@@ -64,7 +65,7 @@ export function normalizeProviderRuntime(raw: any): ProviderRuntimeFields {
       ...(typeof adapter.provider === 'string' ? { provider: adapter.provider } : {}),
       ...(typeof adapter.profile === 'string' ? { profile: adapter.profile } : {}),
       ...(adapter.runtime_kind === 'adapter' || adapter.runtime_kind === 'system' ? { runtime_kind: adapter.runtime_kind } : {}),
-      ...(adapter.protocol === 'acp' || adapter.protocol === 'codex_app_server' ? { protocol: adapter.protocol } : {}),
+      ...(isAcpProtocol(adapter.protocol) ? { protocol: adapter.protocol } : {}),
       ...(textOrNull(adapter.install_command) ? { install_command: adapter.install_command } : {}),
       ...(textOrNull(adapter.diagnostic) ? { diagnostic: adapter.diagnostic } : {}),
     } : null,

@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "base:runtime"
+import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
 
 @(private = "file")
@@ -188,9 +189,10 @@ bridge_agent_instance_reconcile_now :: proc() {
 	defer bridge_agent_instance_delete_hub_instances(&hub_instances)
 	intents := bridge_agent_reconcile_acp_intents(body)
 	handled := make(map[string]bool, allocator = context.temp_allocator)
-	has_acp := false
-	for _, intent in intents do if intent.transport == "acp" do has_acp = true
-	if has_acp {
+	// Pipe-hosted runtimes (ACP) are reconciled from the daemon's pipe list.
+	has_pipes := false
+	for _, intent in intents do if contracts.runtime_transport_capabilities(intent.transport).pipe_hosted do has_pipes = true
+	if has_pipes {
 		pipe_frame := pty_host_encode_pipe_request({kind = .List}); defer delete(pipe_frame)
 		pipes, pipes_ok := pty_host_request_deadline(socket, pipe_frame, 2000)
 		defer pty_host_reply_delete(pipes)
@@ -200,7 +202,7 @@ bridge_agent_instance_reconcile_now :: proc() {
 			// An adopted daemon may not implement ListPipes. Do not infer
 			// anything about ACP from that refusal, but still reconcile the
 			// independently verified legacy PTY roster.
-			for id, intent in intents do if intent.transport == "acp" do handled[id] = true
+			for id, intent in intents do if contracts.runtime_transport_capabilities(intent.transport).pipe_hosted do handled[id] = true
 			fmt.eprintln("bridge agent reconcile: ACP inventory unavailable; reconciling PTY only")
 		}
 	}

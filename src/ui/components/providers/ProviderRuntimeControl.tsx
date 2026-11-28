@@ -3,6 +3,7 @@ import { Button, Text } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
 import { providerSetupApi, type BridgeProviderStatus, type ProviderSetupResponse } from './providerSetupApi';
 import { ACP_NOT_CHECKED, acpAdapterSummary, acpDisabledReason, acpInstallTerminal, acpSystemRuntime, latestAcpInstall, type AcpInstallCommand, type RuntimeTransport } from './providerRuntime';
+import { offersAcpRuntime, runtimeTransportOptionLabel, runtimeTransportTraits } from '../../api/runtimeTransport';
 
 export const ACP_INSTALL_WAIT_MS = 150_000;
 
@@ -122,7 +123,8 @@ export default function ProviderRuntimeControl({ setup, status, profiles, provid
   const prerequisite = verdict.reason === 'adapter_missing_node' || verdict.reason === 'adapter_missing_npm';
   const adapterError = status.acp_adapter?.error || '';
   const installCommand = status.acp_adapter?.install_command || '';
-  const installable = providerWide && status.transports.includes('acp') && (verdict.fix === 'install_adapter' || verdict.fix === 'check_now');
+  const offersAcp = offersAcpRuntime(status.transports);
+  const installable = providerWide && offersAcp && (verdict.fix === 'install_adapter' || verdict.fix === 'check_now');
   const failed = command?.status === 'failed' || command?.status === 'cancelled';
   // Descriptor data (Hub) or the bridge report, never the provider id (G9).
   const system = status.acp_runtime_kind === 'system' || acpSystemRuntime(status.acp_adapter);
@@ -143,7 +145,7 @@ export default function ProviderRuntimeControl({ setup, status, profiles, provid
               {/* No resolved value from the Hub: show that, never a guess. */}
               {row.effective_transport === null ? <option value="" disabled>Unknown</option> : null}
               {row.transports.map((transport) => <option key={transport} value={transport}
-                disabled={transport === 'acp' && Boolean(rowReason)} title={transport === 'acp' ? rowReason : undefined}>{transport === 'acp' && provider === 'codex' ? 'ACP (Codex app-server)' : transport.toUpperCase()}</option>)}
+                disabled={runtimeTransportTraits(transport).acpRuntime && Boolean(rowReason)} title={runtimeTransportTraits(transport).acpRuntime ? rowReason : undefined}>{runtimeTransportOptionLabel(transport, status.acp_protocol)}</option>)}
             </select>
           </label>
           <Button size="sm" variant="secondary" data-debug-id={`providers-runtime-reset-${key}`}
@@ -159,13 +161,13 @@ export default function ProviderRuntimeControl({ setup, status, profiles, provid
           title={disabledReason || acpReason || undefined}
           disabled={Boolean(disabledReason) || !setup.acp_runtime_supported || busy || active}
           onClick={() => void install()}>{system || prerequisite ? 'Re-check' : 'Install adapter'}</Button> : null}
-        {providerWide && status.transports.includes('acp') ? <Button size="sm" variant="ghost" data-debug-id={`providers-acp-check-${provider}`}
+        {providerWide && offersAcp ? <Button size="sm" variant="ghost" data-debug-id={`providers-acp-check-${provider}`}
           disabled={busy} onClick={() => void checkStatus()}>Check status</Button> : null}
       </div>
       <Text role="caption" tone="muted">Chosen per {status.display_name} profile on this bridge; the adapter is shared. Applies on the next launch; existing instances keep their runtime unless they override it.</Text>
       {/* The bridge's own error is shown once, in the status block below. */}
-      {reason || (providerWide && status.transports.includes('acp') && acpReason && acpReason !== adapterError) ? <p className="text-xs text-muted">{reason || acpReason}</p> : null}
-      {providerWide && status.transports.includes('acp') ? <div data-debug-id={`providers-acp-status-${provider}`} role="status" className="space-y-1 break-words text-xs text-muted">
+      {reason || (providerWide && offersAcp && acpReason && acpReason !== adapterError) ? <p className="text-xs text-muted">{reason || acpReason}</p> : null}
+      {providerWide && offersAcp ? <div data-debug-id={`providers-acp-status-${provider}`} role="status" className="space-y-1 break-words text-xs text-muted">
         <p>{acpAdapterSummary(status.acp_adapter)}</p>
         {/* The install command appears once: inline when the message ends with it. */}
         {adapterError ? <p className="text-danger">{installCommand && adapterError.endsWith(installCommand)
@@ -176,7 +178,7 @@ export default function ProviderRuntimeControl({ setup, status, profiles, provid
         {command ? <p className={failed ? 'text-danger' : ''}>{system ? 'Check' : 'Installation'}: {command.status}{command.message ? ` · ${command.message}` : ''}</p> : null}
         {active && !timedOut ? <progress aria-label={system ? 'ACP CLI check progress' : 'ACP adapter installation progress'} max={100} value={Math.max(0, Math.min(100, command?.progress_percent || 0))} /> : null}
         {timedOut ? <p role="alert">{system ? 'The CLI check' : 'Installation status'} did not finish within 150 seconds. Use Check status to refresh; the bridge may still be {system ? 'checking' : 'installing'}.</p> : null}
-        {command?.status === 'succeeded' && status.effective_transport !== 'acp' && !system ? <p>Adapter installed. Select ACP to use it on the next launch.</p> : null}
+        {command?.status === 'succeeded' && !runtimeTransportTraits(status.effective_transport).acpRuntime && !system ? <p>Adapter installed. Select ACP to use it on the next launch.</p> : null}
       </div> : null}
       {error ? <p role="alert" className="break-words text-xs text-danger">{error}</p> : null}
     </div>
