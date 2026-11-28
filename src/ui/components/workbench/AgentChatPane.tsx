@@ -155,6 +155,7 @@ import {
   type AgentDraftAction,
   type RuntimeTransport,
 } from '../agentSettings/agentSettingsDraft';
+import { runtimeTransportOr, runtimeTransportTraits } from '../../api/runtimeTransport';
 import { projectEditHref } from '../projects/projectModel';
 import { useAgentSettingsPanelState } from '../agentSettings/useAgentSettingsPanelState';
 import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
@@ -1513,7 +1514,7 @@ export function AgentChatPane({
   // Whether and how Send now works is the runtime's declared capability (send-now
   // `send_now`): `members` is the tray above; `notice` (PTY) asks the agent to read its
   // unread messages now.
-  const acpConversation = instance?.runtime_transport === 'acp';
+  const acpConversation = runtimeTransportTraits(instance?.runtime_transport).structuredChat;
   const hasAcpDelivery = useMemo(() => chatMessages.some((m) => m.acpDelivery), [chatMessages]);
   const sendNowQuery = useFetchSendNowStateQuery({ conversationId }, { skip: !conversationId });
   const sendNowKind = sendNowQuery.data?.sendNow ?? '';
@@ -1800,7 +1801,7 @@ export function AgentChatPane({
       effectiveProfile !== instanceProfile ||
       (effectiveModel && effectiveModel !== instanceModel));
   // ---- Agent settings panel draft (T6; rules in agentSettings/agentSettingsDraft.ts).
-  const instanceTransport: RuntimeTransport = instance?.runtime_transport === 'acp' ? 'acp' : 'pty';
+  const instanceTransport: RuntimeTransport = runtimeTransportOr(instance?.runtime_transport);
   const instanceBypass = effectivePermissionMode(instance) === 'yolo';
   const currentConfig: AgentConfig = {
     bridgeId: instanceBridgeId, provider: instanceProvider, providerProfile: instanceProfile,
@@ -2792,7 +2793,7 @@ export function AgentChatPane({
       bridgeLabel={bridgeLabel}
       provider={instanceProvider}
       model={instanceModel}
-      transport={instance?.runtime_transport === 'acp' ? 'acp' : 'pty'}
+      transport={runtimeTransportOr(instance?.runtime_transport)}
       folder={String(instance?.project_path || '')}
       agentLabel={agentInstanceLabel}
       touch={settingsPanel.mode === 'page'}

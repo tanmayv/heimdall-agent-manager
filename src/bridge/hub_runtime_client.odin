@@ -3598,7 +3598,7 @@ bridge_runtime_accept_activity_update :: proc(inst: ^Bridge_Runtime_Instance, so
 	// thought/tool updates and relay workers can arrive after a result or before
 	// it finishes; their PTY heuristics must not replace the dispatcher's state.
 	// Forced lifecycle transitions still bypass this arbitration above.
-	if inst.runtime_transport == "acp" && source != "acp" do return false
+	if inst.runtime_transport == "acp" && bridge_activity_source_kind(source) != .ACP do return false
 	current_rank := bridge_runtime_activity_source_rank(inst.activity_source)
 	new_rank := bridge_runtime_activity_source_rank(source)
 	if current_rank <= 0 || new_rank >= current_rank do return true
@@ -3621,8 +3621,11 @@ Bridge_Activity_Source :: enum u8 {
 	ACP,             // ACP session/prompt results
 }
 
+// The ACP runtime's activity reports carry this label (acp_*.odin).
+BRIDGE_ACTIVITY_SOURCE_ACP :: "acp"
+
 bridge_activity_source_kind :: proc(source: string) -> Bridge_Activity_Source {
-	if source == "acp" do return .ACP
+	if source == BRIDGE_ACTIVITY_SOURCE_ACP do return .ACP
 	s := strings.to_lower(strings.trim_space(source), context.temp_allocator)
 	if strings.contains(s, "extension") do return .Extension
 	switch s {

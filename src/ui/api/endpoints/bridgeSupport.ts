@@ -1,6 +1,7 @@
 import { normalizeProviderExtension, type ProviderExtensionStatus } from '../../components/extension/extensionBadgeModel';
 import { normalizeModelCatalog, type ModelCatalogMetadata } from '../../components/providers/modelCatalogStatus';
 import { normalizeProviderRuntime, type ProviderRuntimeFields } from '../../components/providers/providerRuntime';
+import { isAcpProtocol, type AcpProtocol } from '../runtimeTransport';
 import * as daemonApi from '../daemonApi';
 import { heimdallApi, heimdallApiDispatch, withSessionQuery } from '../heimdallApi';
 import { profileLabel } from '../../components/providers/providerProfiles';
@@ -186,9 +187,6 @@ export function normalizeProfileFields(raw: any): ProfileFields {
   };
 }
 
-/** Wire names of the ACP runtime protocols (contracts ACP_PROTOCOL_NAMES). */
-const ACP_PROTOCOLS: ReadonlySet<unknown> = new Set(['acp', 'codex_app_server']);
-
 export interface ProviderModelStatus { model_id: string; label: string; state: string; resolved_model?: string }
 export interface ProviderStatusRow extends ModelCatalogMetadata, ProviderRuntimeFields {
   profile_id?: string; label?: string; label_enc?: string; accent?: string; profile_state?: string;
@@ -204,7 +202,7 @@ export interface ProviderStatusRow extends ModelCatalogMetadata, ProviderRuntime
   /** Hub descriptor data: the ACP runtime is a user-installed CLI ('system') or an installed adapter. */
   acp_runtime_kind: 'adapter' | 'system' | null;
   /** Hub descriptor data: the ACP runtime's wire protocol; null without an ACP runtime or from an older Hub. */
-  acp_protocol: 'acp' | 'codex_app_server' | null;
+  acp_protocol: AcpProtocol | null;
   /** R1: Hub-declared profile config directory (field + env var); null = none or older Hub. */
   profile_config_dir: ProfileConfigDir | null;
   /** Hub-declared provider-specific profile fields; the generic set from an older Hub. */
@@ -225,7 +223,7 @@ function normalizeProviderStatusRow(raw: any): ProviderStatusRow {
     extension: normalizeProviderExtension(raw?.extension),
     acp_availability: normalizeAcpAvailability(raw?.acp_availability),
     acp_runtime_kind: raw?.acp_runtime_kind === 'system' || raw?.acp_runtime_kind === 'adapter' ? raw.acp_runtime_kind : null,
-    acp_protocol: ACP_PROTOCOLS.has(raw?.acp_protocol) ? raw.acp_protocol : null,
+    acp_protocol: isAcpProtocol(raw?.acp_protocol) ? raw.acp_protocol : null,
     profile_config_dir: normalizeProfileConfigDir(raw?.profile_config_dir),
     profile_fields: normalizeProfileFields(raw?.profile_fields),
     models: Array.isArray(raw?.models) ? raw.models.map((model: any) => ({

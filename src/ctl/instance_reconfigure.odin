@@ -15,6 +15,7 @@ package main
 import "core:encoding/json"
 import "core:strconv"
 import "core:strings"
+import contracts "odin_test:contracts"
 import os_random "odin_test:lib/os_random"
 import vault "odin_test:lib/vault"
 
@@ -135,7 +136,7 @@ ctl_reconfigure_params :: proc(instance_id: string, current: Ctl_Instance_Config
 		body.permission_mode = mode
 	}
 	if transport := option_value(args, "--transport", ""); transport != "" {
-		if transport != "pty" && transport != "acp" do return "", false, "--transport must be pty or acp"
+		if !contracts.runtime_transport_valid(transport) do return "", false, "--transport must be pty or acp"
 		body.runtime_transport = transport
 	}
 	if apply := option_value(args, "--apply", ""); apply != "" {

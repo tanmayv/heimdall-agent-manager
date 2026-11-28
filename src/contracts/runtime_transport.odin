@@ -18,7 +18,14 @@ runtime_transport_or_pty :: proc(value: string) -> string {
 }
 
 runtime_transport_valid :: proc(value: string) -> bool {
-	return value == "pty" || value == "acp"
+	return runtime_transport_canonical(value) != ""
+}
+
+// runtime_transport_canonical is the static literal of a known transport name
+// ("" when unknown), so callers may keep it without owning a copy.
+runtime_transport_canonical :: proc(value: string) -> string {
+	for e in runtime_transport_table do if e.transport == value do return e.transport
+	return ""
 }
 
 // What an explicit Send now needs from the Hub, per runtime transport. It is

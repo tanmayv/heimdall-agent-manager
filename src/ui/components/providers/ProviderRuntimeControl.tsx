@@ -3,6 +3,7 @@ import { Button, Text } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
 import { providerSetupApi, type BridgeProviderStatus, type ProviderSetupResponse } from './providerSetupApi';
 import { ACP_NOT_CHECKED, acpAdapterSummary, acpDisabledReason, acpInstallTerminal, acpSystemRuntime, latestAcpInstall, type AcpInstallCommand, type RuntimeTransport } from './providerRuntime';
+import { runtimeTransportOptionLabel, runtimeTransportTraits } from '../../api/runtimeTransport';
 
 export const ACP_INSTALL_WAIT_MS = 150_000;
 
@@ -143,7 +144,7 @@ export default function ProviderRuntimeControl({ setup, status, profiles, provid
               {/* No resolved value from the Hub: show that, never a guess. */}
               {row.effective_transport === null ? <option value="" disabled>Unknown</option> : null}
               {row.transports.map((transport) => <option key={transport} value={transport}
-                disabled={transport === 'acp' && Boolean(rowReason)} title={transport === 'acp' ? rowReason : undefined}>{transport === 'acp' && status.acp_protocol === 'codex_app_server' ? 'ACP (Codex app-server)' : transport.toUpperCase()}</option>)}
+                disabled={runtimeTransportTraits(transport).acpRuntime && Boolean(rowReason)} title={runtimeTransportTraits(transport).acpRuntime ? rowReason : undefined}>{runtimeTransportOptionLabel(transport, status.acp_protocol)}</option>)}
             </select>
           </label>
           <Button size="sm" variant="secondary" data-debug-id={`providers-runtime-reset-${key}`}
@@ -176,7 +177,7 @@ export default function ProviderRuntimeControl({ setup, status, profiles, provid
         {command ? <p className={failed ? 'text-danger' : ''}>{system ? 'Check' : 'Installation'}: {command.status}{command.message ? ` · ${command.message}` : ''}</p> : null}
         {active && !timedOut ? <progress aria-label={system ? 'ACP CLI check progress' : 'ACP adapter installation progress'} max={100} value={Math.max(0, Math.min(100, command?.progress_percent || 0))} /> : null}
         {timedOut ? <p role="alert">{system ? 'The CLI check' : 'Installation status'} did not finish within 150 seconds. Use Check status to refresh; the bridge may still be {system ? 'checking' : 'installing'}.</p> : null}
-        {command?.status === 'succeeded' && status.effective_transport !== 'acp' && !system ? <p>Adapter installed. Select ACP to use it on the next launch.</p> : null}
+        {command?.status === 'succeeded' && !runtimeTransportTraits(status.effective_transport).acpRuntime && !system ? <p>Adapter installed. Select ACP to use it on the next launch.</p> : null}
       </div> : null}
       {error ? <p role="alert" className="break-words text-xs text-danger">{error}</p> : null}
     </div>

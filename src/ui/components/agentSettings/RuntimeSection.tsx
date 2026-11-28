@@ -11,6 +11,7 @@
 import React, { useEffect, useState } from 'react';
 import { Button, Icon, IconButton, Menu, StatusPill, Text, type Tone } from '@ui';
 import { agentStopReasonLabel } from '../../utils/agentStatus';
+import { runtimeTransportLabel, type RuntimeTransport } from '../../api/runtimeTransport';
 import { FORCE_STOP_NOTE, ForceStopDialog } from './ForceStopDialog';
 
 export type RuntimePillState = 'running' | 'restarting' | 'stopped';
@@ -110,7 +111,7 @@ export interface RuntimeSectionProps {
   bridgeLabel: string;
   provider: string;
   model: string;
-  transport: 'pty' | 'acp';
+  transport: RuntimeTransport;
   /** Project folder on the current bridge (instance.project_path). */
   folder?: string;
   agentLabel?: string;
@@ -152,7 +153,7 @@ export function RuntimeSection(props: RuntimeSectionProps) {
     { key: 'bridge', text: props.bridgeLabel || 'no bridge', mono: true },
     { key: 'provider', text: providerDisplayName(props.provider), mono: false },
     { key: 'model', text: props.model || '—', mono: true },
-    { key: 'transport', text: props.transport === 'acp' ? 'ACP' : 'PTY', mono: false },
+    { key: 'transport', text: runtimeTransportLabel(props.transport), mono: false },
   ];
 
   return (

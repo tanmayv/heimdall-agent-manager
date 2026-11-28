@@ -1,7 +1,8 @@
 import type { AcpAvailability } from '../../api/endpoints/bridgeSupport';
+import { isAcpProtocol, isRuntimeTransport, type AcpProtocol, type RuntimeTransport } from '../../api/runtimeTransport';
 
 /** Mirrors the provider transport/status contract; old bridges remain PTY-only. */
-export type RuntimeTransport = 'pty' | 'acp';
+export type { RuntimeTransport } from '../../api/runtimeTransport';
 /** The bridge's report. Display only: the Hub's acp_availability is the verdict. */
 export interface AcpAdapterStatus {
   provider?: string;
@@ -9,7 +10,7 @@ export interface AcpAdapterStatus {
   /** 'system' runtimes are user-installed CLIs the bridge only detects and checks. */
   runtime_kind?: 'adapter' | 'system';
   /** The runtime's wire protocol, from the bridge's descriptor (display only). */
-  protocol?: 'acp' | 'codex_app_server';
+  protocol?: AcpProtocol;
   installed: boolean;
   version: string | null;
   node_version: string | null;
@@ -44,10 +45,10 @@ const adapterStates = new Set(['not_checked', 'missing_node', 'missing_npm', 'mi
 const textOrNull = (v: unknown) => typeof v === 'string' && v ? v : null;
 export function normalizeProviderRuntime(raw: any): ProviderRuntimeFields {
   const supported: RuntimeTransport[] = Array.isArray(raw?.transports)
-    ? [...new Set<RuntimeTransport>(raw.transports.filter((v: unknown) => v === 'pty' || v === 'acp'))] : [];
+    ? [...new Set<RuntimeTransport>(raw.transports.filter(isRuntimeTransport))] : [];
   const transports: RuntimeTransport[] = supported.length ? supported : ['pty'];
   const fallback = transports.includes('pty') ? 'pty' : transports[0];
-  const valid = (v: unknown): v is RuntimeTransport => (v === 'pty' || v === 'acp') && transports.includes(v);
+  const valid = (v: unknown): v is RuntimeTransport => isRuntimeTransport(v) && transports.includes(v);
   const default_transport = valid(raw?.default_transport) ? raw.default_transport : fallback;
   const transport = valid(raw?.transport) ? raw.transport : null;
   const adapter = raw?.acp_adapter;
@@ -64,7 +65,7 @@ export function normalizeProviderRuntime(raw: any): ProviderRuntimeFields {
       ...(typeof adapter.provider === 'string' ? { provider: adapter.provider } : {}),
       ...(typeof adapter.profile === 'string' ? { profile: adapter.profile } : {}),
       ...(adapter.runtime_kind === 'adapter' || adapter.runtime_kind === 'system' ? { runtime_kind: adapter.runtime_kind } : {}),
-      ...(adapter.protocol === 'acp' || adapter.protocol === 'codex_app_server' ? { protocol: adapter.protocol } : {}),
+      ...(isAcpProtocol(adapter.protocol) ? { protocol: adapter.protocol } : {}),
       ...(textOrNull(adapter.install_command) ? { install_command: adapter.install_command } : {}),
       ...(textOrNull(adapter.diagnostic) ? { diagnostic: adapter.diagnostic } : {}),
     } : null,

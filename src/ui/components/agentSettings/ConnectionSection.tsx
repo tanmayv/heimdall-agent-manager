@@ -15,6 +15,7 @@ import type { AcpAvailabilityFix } from '../../api/endpoints/bridgeSupport';
 import { AgentPanelSection } from './AgentSettingsPanel';
 import { ACP_PROBLEM_TITLE, type AcpCopy } from './acpAvailabilityCopy';
 import type { RuntimeTransport } from './agentSettingsDraft';
+import { runtimeTransportTraits } from '../../api/runtimeTransport';
 import { radioGroupKeyDown, radioTabStop } from './radioGroup';
 
 export const CONNECTION_CARDS: ReadonlyArray<{ value: RuntimeTransport; name: string; kind: string; description: string }> = [
@@ -43,7 +44,7 @@ export function ConnectionSection({ selected, onSelect, acp, onFix, fixPending =
   const select = (value: string) => {
     if (!disabled && value !== selected) onSelect(value as RuntimeTransport);
   };
-  const showAcp = selected === 'acp';
+  const showAcp = runtimeTransportTraits(selected).acpRuntime;
   const problem = showAcp && acp.kind === 'problem';
 
   // When the user picks ACP and it can't run, bring the alert (the reason and the

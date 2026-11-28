@@ -33,6 +33,7 @@ import type {
 } from '../../api/endpoints/agents';
 import type { LifecycleResult } from '../../hooks/useAgentLifecycle';
 import { draftDiff, type AgentConfig, type DraftChange, type DraftLabels } from './agentSettingsDraft';
+import { runtimeTransportOr } from '../../api/runtimeTransport';
 
 /** The hub keeps waiting indefinitely; after this long the footer offers Restart now. */
 export const STILL_WAITING_AFTER_MS = 30 * 60 * 1000;
@@ -132,7 +133,7 @@ export function configFromDestination(destination: Partial<InstanceConfiguration
     provider: d.provider || current.provider,
     providerProfile: d.provider_profile || d.provider || current.providerProfile,
     model: d.model || current.model,
-    transport: transport === 'acp' || transport === 'pty' ? transport : current.transport,
+    transport: runtimeTransportOr(transport, current.transport),
     bypass: d.permission_mode === 'yolo' ? true : d.permission_mode === 'ask' ? false : current.bypass,
   };
 }

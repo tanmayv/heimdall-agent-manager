@@ -573,3 +573,24 @@ test('T2: provider-status rows carry the Hub ACP availability verdict unchanged,
   assert.deepEqual(status.providers[0].acp_availability, { available: false, reason: 'adapter_missing', fix: 'install_adapter' });
   assert.equal(status.providers[1].acp_availability, null);
 });
+
+// G9: the one UI transport vocabulary. Components decide on traits, never on
+// the transport name; an unknown transport supports nothing.
+test('runtime transport vocabulary parses names and exposes traits', async () => {
+  const t = await import('../src/ui/api/runtimeTransport.ts');
+  assert.deepEqual(t.RUNTIME_TRANSPORTS, ['pty', 'acp']);
+  assert.equal(t.isRuntimeTransport('acp'), true);
+  assert.equal(t.isRuntimeTransport('ACP'), false);
+  assert.equal(t.isRuntimeTransport('toString'), false, 'no prototype keys');
+  assert.equal(t.runtimeTransportOr(undefined), 'pty', 'absent legacy value is PTY');
+  assert.equal(t.runtimeTransportOr('mystery', 'acp'), 'acp');
+  assert.equal(t.runtimeTransportOr('acp'), 'acp');
+  assert.deepEqual(t.runtimeTransportTraits('acp'), { label: 'ACP', structuredChat: true, acpRuntime: true });
+  assert.deepEqual(t.runtimeTransportTraits('pty'), { label: 'PTY', structuredChat: false, acpRuntime: false });
+  assert.deepEqual(t.runtimeTransportTraits('mystery'), { label: '', structuredChat: false, acpRuntime: false });
+  assert.equal(t.runtimeTransportOptionLabel('acp', 'codex_app_server'), 'ACP (Codex app-server)');
+  assert.equal(t.runtimeTransportOptionLabel('acp', 'acp'), 'ACP');
+  assert.equal(t.runtimeTransportOptionLabel('pty', 'codex_app_server'), 'PTY');
+  assert.equal(t.isAcpProtocol('codex_app_server'), true);
+  assert.equal(t.isAcpProtocol('pty'), false);
+});

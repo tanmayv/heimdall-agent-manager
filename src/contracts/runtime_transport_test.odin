@@ -32,3 +32,20 @@ runtime_send_now_outcomes_round_trip_through_their_cause :: proc(t: ^testing.T) 
 	testing.expect(t, !runtime_send_now_outcome_queued(.Not_Running) && !runtime_send_now_outcome_queued(.Failed))
 	testing.expect_value(t, RUNTIME_SEND_NOW_BATCH_ERROR[.Not_Running], "agent_stopped")
 }
+
+// The one spelling of the transport names: shared code parses with these
+// instead of comparing literals (G9). The canonical value is the table's own
+// static literal, so a caller may keep it without owning a copy.
+@(test)
+runtime_transport_canonical_is_the_only_parser :: proc(t: ^testing.T) {
+	for name in ([]string{"pty", "acp"}) {
+		got := runtime_transport_canonical(name)
+		testing.expect_value(t, got, name)
+		testing.expect(t, raw_data(got) == raw_data(runtime_transport_canonical(name)), "static literal")
+		testing.expect(t, runtime_transport_valid(name))
+	}
+	for name in ([]string{"", "PTY", "acp ", "tmux"}) {
+		testing.expect_value(t, runtime_transport_canonical(name), "")
+		testing.expect(t, !runtime_transport_valid(name), name)
+	}
+}

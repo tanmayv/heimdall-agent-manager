@@ -19,6 +19,7 @@ provider-name|src/bridge/provider_codex_daemon.odin|Codex --no-daemon capability
 
 # Transport vocabulary: the one place each language spells the transport names.
 transport-name|src/contracts/runtime_transport.odin|transport names, validation and Runtime_Transport_Capabilities table
+transport-name|src/ui/api/runtimeTransport.ts|UI mirror of the transport vocabulary and its traits
 # Transport adapters: the runtime implementations and the one transport resolver.
 transport-name|src/bridge/acp_|ACP runtime implementation (acp_*.odin)
 transport-name|src/bridge/runtime_acp.odin|Agent_Runtime implementation for ACP
