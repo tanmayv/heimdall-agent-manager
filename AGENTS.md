@@ -80,7 +80,7 @@ docs/                   architecture, guides, designs, audits (indexed in docs/R
 | Shipped skills and workflows | `src/prompts/skills/`, `src/prompts/workflows/` |
 | UI screens, state, API client | `src/ui/components/`, `src/ui/store/`, `src/ui/api/` |
 | Electron shell | `src/ui/electron/` |
-| Provider-native hooks | `extensions/<provider>/`, `src/bridge/extension_ingest.odin` |
+| Provider-native hooks | `extensions/<provider>/`, `src/ctl/extension/` (hook adapters), `src/bridge/extension_ingest.odin` |
 | Build, packaging, checks | `flake.nix`, `nix/`, `package.json`, `scripts/` |
 | Tests | `*_test.odin` beside the code, `tests/` |
 
@@ -220,9 +220,12 @@ operator commands live under `ham-ctl hub` (check `ham-ctl help hub`).
 **Provider catalog and extensions.** The Hub owns the catalog (executable/args, model selection,
 prompt delivery, bootstrap paths) and pushes it to Bridges; Bridges report detection, profiles and
 discovered models ([provider_service.odin](src/hub/service/provider/provider_service.odin)). Explicit
-provider/model choices are validated, never silently substituted. Provider authentication is part of
-the device's setup, not a universal API-key store. `extensions/` hooks emit `ham.ext.v1` events that
-the Bridge ingests ([extension_ingest.odin](src/bridge/extension_ingest.odin)); capabilities differ per
+provider/model choices are validated, never silently substituted. Provider identity and traits live in
+the compiled registry ([provider_descriptor.odin](src/contracts/provider_descriptor.odin)) and ACP
+runtime recipes in [acp_provider.odin](src/contracts/acp_provider.odin); shared code never compares
+provider names. Adding a provider: [docs/adding-a-provider.md](docs/adding-a-provider.md). Provider
+authentication is part of the device's setup, not a universal API-key store. `extensions/` hooks emit
+`ham.ext.v1` events that the Bridge ingests ([extension_ingest.odin](src/bridge/extension_ingest.odin)); capabilities differ per
 provider, so preserve the native-prompt fallback when a permission hook cannot deliver a decision.
 
 ## 6. Conventions
@@ -265,6 +268,8 @@ provider, so preserve the native-prompt fallback when a permission hook cannot d
 
 - [docs/README.md](docs/README.md) (index), [docs/architecture.md](docs/architecture.md),
   [docs/dev-preview.md](docs/dev-preview.md) (live-data preview with instant HMR)
+- [docs/adding-a-provider.md](docs/adding-a-provider.md): adding a coding-agent provider, plus the
+  provider/runtime reviewer checklist (G1-G12)
 - [README.md](README.md), [SELF_HOSTING.md](SELF_HOSTING.md) (operator setup), [DESIGN.md](DESIGN.md),
   [REVIEW_GUIDELINES.md](REVIEW_GUIDELINES.md), [SECURITY.md](SECURITY.md)
 - [.agents/skills](.agents/skills): repo-local skills (git hygiene, contracts-first, testing, review)

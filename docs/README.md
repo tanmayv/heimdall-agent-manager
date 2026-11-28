@@ -71,6 +71,7 @@ Groups:
 - [specs/event-rules-v2.md](specs/event-rules-v2.md): Event rules v2 spec (envelope v2, filter operators, memory and webhook sources, per-target batched delivery); spec for review, not implemented.
 - [bridge-multi-account.md](bridge-multi-account.md): several accounts on one machine, each with its own bridge profile.
 - [bridge-retirement.md](bridge-retirement.md): how the bridge parks Hub traffic on sunset or credential revocation.
+- [adding-a-provider.md](adding-a-provider.md): how to add a coding-agent provider (registry, ACP recipe, catalog migration, PTY key data, hook adapter) and the provider/runtime reviewer checklist.
 - [provider-profiles.md](provider-profiles.md): provider profiles and isolated local homes.
 - [release-targets.md](release-targets.md): release workflow targets and the optional Intel macOS build.
 - [release-signing.md](release-signing.md): the minisign-signed release manifest, the protected signing key, and key rotation.

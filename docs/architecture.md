@@ -51,7 +51,9 @@ forward tool/permission/lifecycle events to the bridge as `ham.ext.v1` events:
 - [extensions/antigravity](../extensions/antigravity) — `hooks.json`, `plugin.json`, [README](../extensions/antigravity/README.md)
 
 The flake copies `extensions/` into the bridge package (`$out/share/heimdall/extensions`). The bridge
-detects, installs and reconciles them on the host (`src/bridge/provider_extension_*.odin`) and ingests
+detects, installs and reconciles them on the host (`src/bridge/provider_extension_*.odin`). Each hook runs
+`ham-ctl extension hook <provider>`, whose adapters in [src/ctl/extension](../src/ctl/extension/hook.odin)
+map the native payload to `ham.ext.v1`; the bridge ingests
 their events ([extension_ingest.odin](../src/bridge/extension_ingest.odin),
 [extension_permission.odin](../src/bridge/extension_permission.odin)).
 
@@ -411,6 +413,9 @@ before bridges so bridge-initiated wakes can use start-begin.
 - **Resolution at launch:** `validate_launchable` checks an explicit provider/model against the catalog ∩ bridge support, and never silently substitutes.
   For task leases, `resolve_launch_model` / `lease_launch_model` ([placement.odin](../src/hub/service/taskv2/placement.odin)) fill empty
   values from the catalog (rank, then id) intersected with the bridge; fleet rows can pin a model or profile per bridge.
+- Provider identity and traits come from the compiled registry
+  ([provider_descriptor.odin](../src/contracts/provider_descriptor.odin)) and ACP runtimes from
+  [acp_provider.odin](../src/contracts/acp_provider.odin); see [adding-a-provider.md](adding-a-provider.md).
 - Provider profiles (custom args/env per provider): [provider_profiles.odin](../src/hub/service/provider/provider_profiles.odin) and
   [bridge provider_profiles.odin](../src/bridge/provider_profiles.odin); see [provider-profiles.md](provider-profiles.md).
 
