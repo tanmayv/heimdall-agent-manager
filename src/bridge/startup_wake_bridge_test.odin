@@ -34,6 +34,8 @@ startup_wake_tracked_launch :: proc(t: ^testing.T, command: string, bot_delivery
 startup_wake_duplicate_preserves_child_and_stale_or_stopped_is_denied :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	launches := bridge_runtime_test_isolate_launches()
+	defer bridge_runtime_test_restore_launches(launches)
 	context.allocator = runtime.heap_allocator()
 	missing_ok, _, _ := startup_wake_tracked_launch(t, `{"agent_instance_id":"   "}`)
 	testing.expect(t, !missing_ok, "whitespace identifier is rejected without leaking its clone")
@@ -160,6 +162,8 @@ startup_wake_duplicate_preserves_child_and_stale_or_stopped_is_denied :: proc(t:
 startup_wake_preserved_old_child_after_bootstrap_failure_is_replaced_on_retry :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	launches := bridge_runtime_test_isolate_launches()
+	defer bridge_runtime_test_restore_launches(launches)
 	context.allocator = runtime.heap_allocator()
 	id := "startup_wake_failed_bootstrap"
 	scratch := fmt.aprintf("/tmp/ham-startup-retry-%d", os.get_pid())
@@ -332,7 +336,11 @@ startup_wake_preserved_old_child_after_bootstrap_failure_is_replaced_on_retry ::
 	defer bootstrap_global_cache = old_cache
 
 	ok, detail, _ = bridge_runtime_launch_agent("retry", command)
-	testing.expect(t, !ok && strings.contains(detail, "spawn failed"), "successful Spawn loses ACK; duplicate Spawn is refused")
+	// A lost Spawned reply is not a failed Spawn: the launcher confirms this
+	// exact launch key with the host (9772767f) and adopts the new child.
+	testing.expectf(t, ok, "successful Spawn whose ACK is lost is confirmed by launch key: %s", detail)
+	confirmed, confirmed_exists := bridge_runtime_instance_snapshot(id)
+	testing.expect(t, confirmed_exists && confirmed.startup.pty_pid == 202 && confirmed.pty_process_alive, "confirmed launch records the replacement PID")
 	thread.join(http_worker)
 	testing.expect(t, http.served, "retry must bootstrap and Spawn instead of no-op on old live child")
 	// Lose the bridge's in-memory projection, reload persisted credentials, and

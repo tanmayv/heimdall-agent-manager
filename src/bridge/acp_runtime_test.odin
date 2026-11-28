@@ -193,8 +193,13 @@ t4_acp_reconcile_stop_fences_owner_without_daemon_child :: proc(t: ^testing.T) {
     defer {
         sync.mutex_lock(&acp_runtime_mu); delete(acp_runtimes); acp_runtimes = previous_runtimes; sync.mutex_unlock(&acp_runtime_mu)
     }
+    // Since dba0b4e1 a missing ListPipes row proves the stop only with OS
+    // evidence: the recorded generation-3 identity names this test process's
+    // pid with a different start time, i.e. that child is gone (pid reused).
+    append(&bridge_local_token_records, Bridge_Local_Agent_Token_Record{agent_instance_id = "inst_t4_stopped_absent", role = .Agent, run_count = 3,
+        process_identity = {pid = i32(os.get_pid()), start = 1, boot = 1}})
     intents := make(map[string]ACP_Hub_Intent, allocator = context.temp_allocator)
-    intents["inst_t4_stopped_absent"] = {status = "stopped", epoch = "t4_epoch", transport = "acp"}
+    intents["inst_t4_stopped_absent"] = {status = "stopped", epoch = "t4_epoch", transport = "acp", run_count = 3}
     handled := acp_runtime_reconcile("", nil, intents, lifecycle_held = true)
     testing.expect(t, handled["inst_t4_stopped_absent"] && !acp_runtime_owned("inst_t4_stopped_absent"))
     snap, present := bridge_runtime_instance_snapshot("inst_t4_stopped_absent")
@@ -285,8 +290,11 @@ t4_acp_token_reissue_fences_old_same_launch :: proc(t: ^testing.T) {
 t4_acp_node_versions_and_intent_epochs :: proc(t: ^testing.T) {
     for v in ([]string{"v22.0.0", "v24.1.2\n"}) do testing.expect(t, acp_adapter_node_compatible(v))
     for v in ([]string{"v20.19.0", "", "not-node", "v22"}) do testing.expect(t, !acp_adapter_node_compatible(v))
-    intents := bridge_agent_reconcile_acp_intents(`[{"agent_instance_id":"inst_a","launch_epoch":"epoch_a","runtime_transport":"acp","runtime_status":"stopped","run_count":7}]`)
+    // Since dba0b4e1 the stop intent comes from a user stop_reason, never from
+    // the stored runtime_status (which is not process evidence).
+    intents := bridge_agent_reconcile_acp_intents(`[{"agent_instance_id":"inst_a","launch_epoch":"epoch_a","runtime_transport":"acp","runtime_status":"running","stop_reason":"user_stopped","run_count":7},{"agent_instance_id":"inst_b","runtime_transport":"acp","runtime_status":"stopped","run_count":2}]`)
     testing.expect(t, intents["inst_a"].epoch == "epoch_a" && intents["inst_a"].run_count == 7 && intents["inst_a"].status == "stopped")
+    testing.expect_value(t, intents["inst_b"].status, "")
     testing.expect(t, !bridge_startup_fallback_due({runtime_transport = "acp"}, 10000))
     testing.expect_value(t, bridge_runtime_activity_source_rank("acp"), 80)
 }

@@ -129,7 +129,11 @@ bridge_bot_test_rollover :: proc(instance: string) -> bool { return bridge_bot_t
 
 // Every fixture restores each seam, even on an early test return, and joins all
 // workers before freeing test state. Serialize tests that replace package seams.
+// bridge_test_config_mutex too: bot workers share the HTTP seam, launch
+// admission and runtime registries with the start-begin fallback, auto-update
+// and launch tests (REQ-TF-4).
 bridge_bot_test_begin :: proc(s: ^Bridge_Bot_Test) {
+	sync.mutex_lock(&bridge_test_config_mutex)
 	sync.mutex_lock(&bridge_bot_test_mutex)
 	bridge_bot_test = s
 	s.now, s.status, s.process_alive = 1000, "running", true
@@ -170,6 +174,7 @@ bridge_bot_test_end :: proc(s: ^Bridge_Bot_Test) {
 	bridge_bot_sleep_proc = bridge_bot_sleep
 	bridge_bot_test = nil
 	sync.mutex_unlock(&bridge_bot_test_mutex)
+	sync.mutex_unlock(&bridge_test_config_mutex)
 }
 bridge_bot_test_frame :: proc(attempt: string = "attempt") -> string {
 	candidates := [?]contracts.Bot_Candidate_Wire{{provider = "p1", provider_profile = "profile1", model = "m1", tier = "preferred"}, {provider = "p2", provider_profile = "profile2", model = "m2", tier = "allowed"}}
