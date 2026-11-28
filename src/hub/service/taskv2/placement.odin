@@ -34,17 +34,6 @@ resolve_launch_model :: proc(agent_service: ^agent.Agent_Service, bridge_id, pro
 	return r.runtime.provider, r.runtime.model
 }
 
-// A provider override deliberately discards the instance's old model. Empty
-// provider/model together retain the catalog-default fleet inheritance rule.
-lease_launch_model :: proc(svc: ^Service, placement: Placement, inst: domain.Agent_Instance) -> (string, string) {
-	provider, model := resolve_launch_model(svc.agent_service, placement.bridge_id, placement.provider, placement.model,placement.provider_profile)
-	if provider == "" { delete(provider); provider = strings.clone(inst.provider) }
-	if model == "" && placement.provider == "" {
-		delete(model); model = strings.clone(inst.model)
-	}
-	return provider, model
-}
-
 fleet_profile_on_bridge :: proc(fleet:domain.Task_Chain_Fleet,bridge_id:string) -> string {
  if fleet.bridge_models_json!="" {
   entries:map[string]domain.Fleet_Bridge_Model

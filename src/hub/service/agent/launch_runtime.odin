@@ -1,0 +1,41 @@
+package agent
+
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
+
+// The one decision of which runtime an agent instance launches with (G7).
+//
+//   - A NEW Fleet-managed instance, created to fill a lease or Fleet slot,
+//     takes the Fleet default at creation time: new_instance_runtime, called
+//     by prepare_instance for fleet_scope "chain".
+//   - From then on the instance's own saved provider, profile and model are
+//     its launch runtime: launch_selection. Every start uses it (user start
+//     and restart, lease wake, bridge, coordinator and event wakes), so a user
+//     restart and a lease wake of the same instance launch the same runtime.
+//   - Fleet Apply is what changes a managed instance's runtime: it relaunches
+//     live instances through an instance reconfiguration and saves the new
+//     selection on stopped ones (fleet_application.apply).
+//
+// The transport is not chosen separately: each start freezes it from the
+// selection and the instance's transport override (freeze_runtime_transport).
+
+// new_instance_runtime: the Fleet default for a new managed instance.
+// `candidate` is the caller's explicit or legacy selection, used where the
+// bridge has no Fleet settings. Caller owns the result (fleet_runtime_destroy).
+new_instance_runtime :: proc(service: ^Agent_Service, owner: domain.User_ID, chain_id, bridge_id, agent_id: string, candidate: domain.Fleet_Runtime) -> (domain.Fleet_Runtime, domain.Domain_Error) {
+	return chain_fleet_runtime(service, owner, chain_id, bridge_id, agent_id, candidate)
+}
+
+// launch_selection: the provider, profile and model an existing instance
+// launches with, which is its own saved selection. Only a managed instance
+// saved without a complete selection (legacy rows) resolves it as a new one
+// would. The saved profile is returned as stored ("" is the provider's
+// default account). Caller owns the result (fleet_runtime_destroy).
+launch_selection :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) -> (domain.Fleet_Runtime, domain.Domain_Error) {
+	own := domain.Fleet_Runtime{inst.provider, inst.provider_profile, inst.model}
+	if inst.provider != "" && inst.model != "" do return domain.fleet_runtime_clone(own), {}
+	managed, scope_err := iface.fleet_scope_get(service.bridges, inst)
+	if scope_err.code != .None do return {}, scope_err
+	if !managed do return domain.fleet_runtime_clone(own), {}
+	return new_instance_runtime(service, inst.owner_user_id, inst.chain_id, inst.bridge_id, inst.agent_id, own)
+}

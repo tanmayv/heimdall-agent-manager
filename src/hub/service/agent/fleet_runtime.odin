@@ -8,8 +8,11 @@ fleet_service :: proc(service: ^Agent_Service) -> fleet_settings.Service {
 	return {bridges = service.bridges, agents = service.agents, providers = service.providers}
 }
 
-// Trusted task launches and already classified starts only. Instance kind stays
-// 'agent'; manual/bot/action/test callers never enter this path.
+// Fleet policy for a chain agent on a bridge. Package-private: callers decide
+// a launch runtime through launch_runtime.odin (new_instance_runtime,
+// launch_selection). Instance kind stays 'agent'; manual/bot/action/test
+// callers never enter this path.
+@(private)
 chain_fleet_runtime :: proc(service: ^Agent_Service, owner: domain.User_ID, chain_id, bridge_id, agent_id: string, legacy: domain.Fleet_Runtime) -> (domain.Fleet_Runtime, domain.Domain_Error) {
 	legacy, le := chain_legacy_runtime(service, owner, chain_id, bridge_id, agent_id, legacy)
 	if le.code != .None do return {}, le

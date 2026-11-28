@@ -106,17 +106,6 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 			return {}, false, domain.domain_error(.Bridge_Busy, "waiting for current process stop confirmation")
 		}
 	}
-	// Retaining a live child also means retaining its actual runtime config.
-	preserve_runtime := req.delivery == domain.LEASE_DELIVERY_INLINE || scope == .Excluded || fact.state == .Alive
-	if preserve_runtime {
-		req.placement.provider, req.placement.provider_profile, req.placement.model = inst.provider, inst.provider_profile, inst.model
-	}
-	if svc.agent_service != nil && !preserve_runtime {
-		runtime, e := agent.chain_fleet_runtime(svc.agent_service, req.chain.owner_user_id, string(req.chain.chain_id), req.placement.bridge_id, inst.agent_id, {req.placement.provider, req.placement.provider_profile, req.placement.model})
-		if e.code != .None do return {}, false, e
-		defer domain.fleet_runtime_destroy(runtime)
-		req.placement.provider, req.placement.provider_profile, req.placement.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
-	}
 	// A candidate selected before a competing start must not overwrite it.
 	latest, exists, latest_err := iface.agent_get_instance(svc.agents, inst.agent_instance_id)
 	if !exists do return {}, false, latest_err
@@ -126,15 +115,19 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 
 	if ownership_cleanup_pending(svc,task) || instance_ownership_stop_pending(svc,inst) do return {},false,domain.domain_error(.Conflict,"previous process stop is pending; reconcile its generation before granting work",)
 	if busy,err:=iface.agent_runtime_busy(svc.agents,inst.agent_instance_id);err.code!=.None {return {},false,err} else if busy {return {},false,domain.domain_error(.Conflict,"instance has a pending runtime action")}
-	// Resolve the actual wake selection once, so lease history, runtime facets
-	// and the bridge command agree even when reusing an older warm instance.
-	provider, model := strings.clone(inst.provider), strings.clone(inst.model)
-	if !preserve_runtime {
-		delete(provider); delete(model)
-		provider, model = lease_launch_model(svc, req.placement, inst)
+	// The holder runs with the instance's own runtime: a live one keeps its
+	// process and a woken one is launched by start_begin, which resolves the
+	// same agent.launch_selection. Lease history, runtime facets and the bridge
+	// command therefore agree, and a lease never rewrites the instance.
+	selection := domain.Fleet_Runtime{strings.clone(inst.provider), strings.clone(inst.provider_profile), strings.clone(inst.model)}
+	if svc.agent_service != nil {
+		domain.fleet_runtime_destroy(selection)
+		e: domain.Domain_Error
+		selection, e = agent.launch_selection(svc.agent_service, inst)
+		if e.code != .None do return {}, false, e
 	}
-	defer delete(provider)
-	defer delete(model)
+	defer domain.fleet_runtime_destroy(selection)
+	provider, model := selection.provider, selection.model
 	if task.kind == .Gate do return {}, false, domain.domain_error(.Conflict, "gates are never granted")
 	// A held task gets no new lease of any kind until released (REQ-TV2-5).
 	if task_is_held(task) do return {}, false, domain.domain_error(.Conflict, "task is held")
@@ -189,7 +182,7 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 		holder_instance_id = inst.agent_instance_id,
 		kind = req.kind,
 		bridge_id = req.placement.bridge_id,
-		provider_profile=domain.profile_effective_id(provider,req.placement.provider_profile),
+		provider_profile = strings.clone(domain.profile_effective_id(provider, selection.provider_profile), context.temp_allocator),
 		provider = strings.clone(provider, context.temp_allocator),
 		model = strings.clone(model, context.temp_allocator),
 		granted_at = now,
@@ -210,13 +203,6 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 	if req.kind == domain.LEASE_KIND_WORK && pre.last_release != .Handoff do attempt_no += 1
 	lease.attempt_no = attempt_no
 
- if req.delivery!=domain.LEASE_DELIVERY_INLINE && (domain.profile_effective_id(inst.provider,inst.provider_profile)!=lease.provider_profile || inst.provider!=provider || inst.model!=model) {
-  updated:=inst
-  updated.provider=provider;updated.provider_profile=lease.provider_profile;updated.model=model
-  stored,changed,e:=iface.agent_save_instance(svc.agents,updated)
-  if !changed do return {},false,e
-  inst=stored
- }
 	// Opening a generation joins the grant transaction; the ticket owns the
 	// reservation until commit dispatch or rollback. Never take the agent mutex.
 	start_ticket: ^agent.Start_Ticket

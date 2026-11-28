@@ -374,8 +374,9 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if bridge.owner_user_id != owner || bridge.owner_user_id != agent.owner_user_id do return domain.Agent_Instance{}, 0, false, domain.domain_error(.Not_Found, "bridge not found")
 	ps:=agent_placement(service)
  if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner)}); !eligible do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
+	// A new managed instance takes the Fleet default (launch_runtime.odin).
 	if input.fleet_scope == "chain" {
-		runtime, e := chain_fleet_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model})
+		runtime, e := new_instance_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model})
 		if e.code != .None do return {}, 0, false, e
 		defer domain.fleet_runtime_destroy(runtime)
 		input.provider, input.provider_profile, input.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
