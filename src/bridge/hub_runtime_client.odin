@@ -2772,7 +2772,11 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	// A duplicate wake must preserve an already-live child and its local token;
 	// delayed commands must never replace a newer launch or undo its stop.
 	idle_restart := false
-	if run_count > 0 && ((launch_epoch == "" && requested_transport != "acp") || bot_delivery) {
+	// The runtime for the requested transport; nil when this bridge has none.
+	runtimes := bridge_agent_runtime_list()
+	requested_runtime := bridge_runtime_lookup(runtimes[:], requested_transport)
+	explicit_epoch := contracts.runtime_transport_capabilities(requested_transport).explicit_launch_epoch
+	if run_count > 0 && ((launch_epoch == "" && !explicit_epoch) || bot_delivery) {
 		current := bridge_agent_instance_run_count(instance_id)
 		if run_count < current do return false, "superseded startup generation", bridge_error(.agent_launch_failed, .denied)
 		if run_count == current {
@@ -2787,7 +2791,7 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 				if assertion == "" do return false, "startup generation was revoked", bridge_error(.agent_launch_failed, .denied)
 				if stopped do return false, "startup generation was stopped", bridge_error(.agent_launch_failed, .denied)
 			}
-			if !idle_restart && launch_epoch == "" && requested_transport != "acp" {
+			if !idle_restart && launch_epoch == "" && !explicit_epoch {
 				socket, daemon_ok := bridge_pty_host_ensure_daemon()
 				if !daemon_ok do return false, "ham-pty-host daemon unavailable", bridge_error(.pty_host_unreachable)
 				confirmed, queried := bridge_startup_confirm_spawned(socket, instance_id, run_count)
@@ -2796,12 +2800,12 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 			}
 		}
 	}
-	if requested_transport == "acp" && !idle_restart {
+	if requested_runtime != nil && requested_runtime.retry_launch != nil && !idle_restart {
 		if run_count > 0 && run_count < bridge_agent_instance_run_count(instance_id) do return false, "superseded startup generation", bridge_error(.agent_launch_failed, .denied)
 		retry_provider := extract_json_string(command_json, "provider", "")
         retry_profile := extract_json_string(command_json, "provider_profile", "")
         defer { delete(retry_provider); delete(retry_profile) }
-        if handled, retry_ok := acp_runtime_retry_launch(instance_id, launch_epoch, run_count, retry_provider, retry_profile); handled {
+        if handled, retry_ok := requested_runtime.retry_launch(instance_id, launch_epoch, run_count, retry_provider, retry_profile); handled {
 			if retry_ok do return true, "", {}
 			return false, "acp_pipe_lost", bridge_error(.agent_launch_failed, .denied)
 		}
@@ -2911,15 +2915,15 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	defer delete(provider_profile)
 	// T6: the chain coordinator is alerted when a context rollover stalls.
 	bridge_rollover_note_launch(instance_id, descriptor.coordinator_id)
-	transport := extract_json_string(command_json, "effective_transport", "pty")
-	defer delete(transport)
-	if transport == "acp" {
-		etag := extract_json_string(command_json, "catalog_etag", "")
-		defer delete(etag)
-		return acp_runtime_launch(command_id, instance_id, launch_epoch, etag, run_dir, endpoint, provider, model, agent_issue.plaintext_token, permission_mode, provider_profile)
-	}
-	if transport != "pty" do return false, "unsupported_runtime_transport", bridge_error(.agent_launch_failed, .unsupported)
-	return bridge_runtime_launch_agent_pty_host(command_id, instance_id, run_dir, endpoint, provider, model, agent_issue.plaintext_token, descriptor.display_name, 0, descriptor.project_path, permission_mode, provider_profile)
+	if requested_runtime == nil || requested_runtime.launch == nil do return false, "unsupported_runtime_transport", bridge_error(.agent_launch_failed, .unsupported)
+	etag := extract_json_string(command_json, "catalog_etag", "")
+	defer delete(etag)
+	return requested_runtime.launch({
+		command_id = command_id, instance_id = instance_id, launch_epoch = launch_epoch, catalog_etag = etag,
+		run_dir = run_dir, endpoint = endpoint, provider = provider, model = model, agent_token = agent_issue.plaintext_token,
+		display_name = descriptor.display_name, project_path = descriptor.project_path, permission_mode = permission_mode,
+		provider_profile = provider_profile,
+	})
 }
 
 bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) -> (ok: bool, detail: string, err: Bridge_Error) {
@@ -3525,7 +3529,7 @@ bridge_runtime_set_status_with_source_locked :: proc(instance_id, runtime_status
 			}
 			bridge_runtime_log_transition(instance_id, old_runtime, runtime_status, source, reason, loc)
 			activity_changed := accept_activity && inst.activity_status != activity_status
-			if inst.runtime_transport == "acp" && (activity_changed || (!accept_activity && activity_status != "" && inst.activity_status != activity_status)) {
+			if contracts.runtime_transport_capabilities(inst.runtime_transport).owns_activity && (activity_changed || (!accept_activity && activity_status != "" && inst.activity_status != activity_status)) {
 				// Only bounded state labels and identity: never prompt/tool payloads.
 				fmt.eprintfln("ACP_ACTIVITY instance=%q source=%q previous=%q requested=%q accepted=%t", instance_id, activity_source, inst.activity_status, activity_status, accept_activity)
 			}
@@ -3594,11 +3598,12 @@ bridge_runtime_next_state_seq :: proc(current: int, now: i64) -> int {
 
 bridge_runtime_accept_activity_update :: proc(inst: ^Bridge_Runtime_Instance, source: string, now: i64) -> bool {
 	if inst == nil do return true
-	// ACP session/prompt results own turn boundaries. Native hooks, delayed
-	// thought/tool updates and relay workers can arrive after a result or before
-	// it finishes; their PTY heuristics must not replace the dispatcher's state.
-	// Forced lifecycle transitions still bypass this arbitration above.
-	if inst.runtime_transport == "acp" && bridge_activity_source_kind(source) != .ACP do return false
+	// A runtime that owns activity (ACP session/prompt results) owns turn
+	// boundaries. Native hooks, delayed thought/tool updates and relay workers
+	// can arrive after a result or before it finishes; their PTY heuristics must
+	// not replace the dispatcher's state. Forced lifecycle transitions still
+	// bypass this arbitration above.
+	if contracts.runtime_transport_capabilities(inst.runtime_transport).owns_activity && bridge_activity_source_kind(source) != .ACP do return false
 	current_rank := bridge_runtime_activity_source_rank(inst.activity_source)
 	new_rank := bridge_runtime_activity_source_rank(source)
 	if current_rank <= 0 || new_rank >= current_rank do return true

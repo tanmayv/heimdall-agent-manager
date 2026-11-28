@@ -22,6 +22,7 @@ package main
 
 import local_socket "odin_test:lib/local_socket"
 import agent_runtime "odin_test:lib/agent_runtime"
+import contracts "odin_test:contracts"
 import "base:runtime"
 import crypto_hash "core:crypto/hash"
 import "core:encoding/hex"
@@ -1030,7 +1031,7 @@ bridge_pty_host_apply_startup_blocked :: proc(instance, reason_code, safe_diagno
 // detector used) so it ranks above a plain liveness ping but below a native agent
 // extension. waiting_user is projected to idle by the hub.
 bridge_pty_host_apply_activity :: proc(instance: string, sample: Bridge_Activity_Sample) {
-	if snap, ok := bridge_runtime_instance_snapshot(instance); ok && snap.runtime_transport == "acp" do return
+	if snap, ok := bridge_runtime_instance_snapshot(instance); ok && contracts.runtime_transport_capabilities(snap.runtime_transport).owns_activity do return
 	if strings.trim_space(instance) == "" do return
 	bridge_runtime_note_agent_activity(instance, bridge_activity_status_string(sample.status), "pane_diff")
 	if sample.status == .Active do bridge_runtime_emit(instance, .Turn_Output)

@@ -494,7 +494,7 @@ bridge_provider_enable_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	input, parse_err := parse_provider_settings_update(req.body,provider)
 	if parse_err.code!=.None do return respond_error(parse_err,req.request_id)
 	if err:=provider_service.update_bridge_provider_settings(h.providers,bridge,provider,platform.clock_now(h.clock),input);err.code!=.None {
-		if err.code == .ACP_Unavailable && input.has_transport && input.transport == "acp" && bridge.status == .Online {
+		if err.code == .ACP_Unavailable && input.has_transport && contracts.runtime_transport_capabilities(input.transport).requires_recipe && bridge.status == .Online {
 			state := json_string(err.details_json, "state", context.temp_allocator)
 			// Selecting ACP re-detects every not-ready state on the bridge (an
 			// install, or a Re-check for user-installed CLIs), so a stale report

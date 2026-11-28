@@ -2714,10 +2714,11 @@ freeze_runtime_transport :: proc(service: ^Agent_Service, inst: ^domain.Agent_In
  return {}
 }
 
-// Ordinary PTY launches retain their legacy epoch behavior. Only an ACP launch
-// (whose resolution already required acp_runtime_v1) gets a new explicit epoch.
+// A transport without explicit launch epochs (PTY) keeps its legacy epoch
+// behavior; one with them (ACP, whose resolution already required
+// acp_runtime_v1) gets a new explicit epoch per launch.
 runtime_launch_epoch :: proc(service: ^Agent_Service, transport: string, legacy_epoch: string = "") -> string {
- if transport == "acp" do return platform.generate_id(service.ids, "launch_")
+ if contracts.runtime_transport_capabilities(transport).explicit_launch_epoch do return platform.generate_id(service.ids, "launch_")
  return legacy_epoch
 }
 
@@ -2734,8 +2735,8 @@ write_launch_transport_json :: proc(b: ^strings.Builder, service: ^Agent_Service
 
 validate_frozen_runtime_transport :: proc(service: ^Agent_Service, inst:domain.Agent_Instance)->domain.Domain_Error {
  transport:=contracts.runtime_transport_or_pty(inst.runtime_transport)
- if transport=="pty" do return {}
- if transport!="acp" do return domain.domain_error(.Invalid_Transport,"unsupported runtime transport")
+ if !contracts.runtime_transport_valid(transport) do return domain.domain_error(.Invalid_Transport,"unsupported runtime transport")
+ if !contracts.runtime_transport_capabilities(transport).requires_recipe do return {}
  if service==nil do return domain.domain_error(.ACP_Unavailable,"ACP launch service is unavailable")
  entry,found,err:=iface.provider_catalog_get(service.providers,inst.provider)
  if err.code!=.None do return err

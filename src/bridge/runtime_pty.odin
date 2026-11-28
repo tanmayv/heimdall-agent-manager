@@ -33,6 +33,7 @@ pty_inbox_target := Bridge_Inbox_Target{transport = "pty", ready = pty_agent_not
 
 pty_agent_runtime := Agent_Runtime{
 	transport       = "pty",
+	launch          = pty_agent_launch,
 	submit          = pty_agent_submit,
 	send_now        = pty_agent_send_now,
 	inputs_read     = pty_agent_inputs_read,
@@ -43,6 +44,10 @@ pty_agent_runtime := Agent_Runtime{
 	// hooks or the screen detector; they cannot compact, so they roll over.
 	context_sources = {.Extension, .Terminal},
 	handoff_request = pty_agent_handoff_request,
+}
+
+pty_agent_launch :: proc(req: Runtime_Launch) -> (bool, string, Bridge_Error) {
+	return bridge_runtime_launch_agent_pty_host(req.command_id, req.instance_id, req.run_dir, req.endpoint, req.provider, req.model, req.agent_token, req.display_name, 0, req.project_path, req.permission_mode, req.provider_profile)
 }
 
 // Seams: tests capture frames and skip real delays.

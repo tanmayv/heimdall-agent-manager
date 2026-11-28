@@ -17,6 +17,26 @@ runtime_transport_capabilities_declare_send_now :: proc(t: ^testing.T) {
 	testing.expect_value(t, RUNTIME_SEND_NOW_WIRE[.Notice], "notice")
 }
 
+// The per-behaviour capabilities that replaced transport compares in shared
+// Hub and Bridge code (G9). Pinned per transport: ACP has every one, PTY none,
+// and an unknown or unrecorded transport none, so it keeps the legacy (PTY)
+// path at each site.
+@(test)
+runtime_transport_capabilities_pin_each_behaviour :: proc(t: ^testing.T) {
+	acp := runtime_transport_capabilities("acp")
+	acp_expected := Runtime_Transport_Capabilities{
+		send_now = .Members, requires_recipe = true, explicit_launch_epoch = true, owns_activity = true,
+		session_ready_gate = true, protocol_startup = true, pipe_hosted = true, delivers_inputs = true,
+		streams_assistant_segments = true, skips_extension_hooks = true,
+	}
+	testing.expect_value(t, acp, acp_expected)
+	testing.expect_value(t, runtime_transport_capabilities("pty"), Runtime_Transport_Capabilities{send_now = .Notice})
+	testing.expect_value(t, runtime_transport_capabilities(""), Runtime_Transport_Capabilities{})
+	testing.expect_value(t, runtime_transport_capabilities("tmux"), Runtime_Transport_Capabilities{})
+	// Absent legacy values are PTY.
+	testing.expect_value(t, runtime_transport_capabilities(runtime_transport_or_pty("")), runtime_transport_capabilities("pty"))
+}
+
 // Every Send now outcome but Delivered has a cause the Hub maps back, and a
 // batch error; Failed is the fallback for an unknown cause.
 @(test)

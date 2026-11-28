@@ -638,7 +638,7 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 	if value, present := obj["input_source"]; present {
 		source, typed := value.(json.String)
 		if !typed || string(source) != contracts.ACP_CHAT_INPUT_SOURCE do return respond_error(domain.domain_error(.Validation_Failed, "unknown chat input source"), req.request_id)
-		if inst.runtime_transport != "acp" || json_string(params, "target_instance_id") != "" do return respond_error(domain.domain_error(.Forbidden, "ACP input fetch requires the authenticated ACP instance's own inbox"), req.request_id)
+		if !contracts.runtime_transport_capabilities(inst.runtime_transport).delivers_inputs || json_string(params, "target_instance_id") != "" do return respond_error(domain.domain_error(.Forbidden, "ACP input fetch requires the authenticated ACP instance's own inbox"), req.request_id)
 		bridge_input = true
 	}
 	if default_mark_read { if response, handled := agent_chat_ack_only(h, req, auth, inst, params); handled do return response }
@@ -671,7 +671,7 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 		// The ACP agent's own read: bridge admission (legacy read_at) must not
 		// hide inputs it has not actually read. The bridge's input drain keeps
 		// the legacy filter so admission never loops.
-		acp_agent_unread=inst.runtime_transport == "acp" && !bridge_input && target_id == "",
+		acp_agent_unread=contracts.runtime_transport_capabilities(inst.runtime_transport).delivers_inputs && !bridge_input && target_id == "",
 	}
 
 	listed, err := content_service.list_agent_inbox_messages(h.content, auth, filter)
