@@ -115,12 +115,15 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 
 	if ownership_cleanup_pending(svc,task) || instance_ownership_stop_pending(svc,inst) do return {},false,domain.domain_error(.Conflict,"previous process stop is pending; reconcile its generation before granting work",)
 	if busy,err:=iface.agent_runtime_busy(svc.agents,inst.agent_instance_id);err.code!=.None {return {},false,err} else if busy {return {},false,domain.domain_error(.Conflict,"instance has a pending runtime action")}
-	// The holder runs with the instance's own runtime: a live one keeps its
-	// process and a woken one is launched by start_begin, which resolves the
-	// same agent.launch_selection. Lease history, runtime facets and the bridge
-	// command therefore agree, and a lease never rewrites the instance.
+	// The holder runs with the instance's own runtime. A live one (inline, or a
+	// wake that keeps its child) records its actual process tuple, even a
+	// legacy row saved without a selection. A woken one is launched by
+	// start_begin, which resolves the same agent.launch_selection. Lease
+	// history, runtime facets and the bridge command therefore agree, and a
+	// lease never rewrites the instance.
 	selection := domain.Fleet_Runtime{strings.clone(inst.provider), strings.clone(inst.provider_profile), strings.clone(inst.model)}
-	if svc.agent_service != nil {
+	launches := req.delivery != domain.LEASE_DELIVERY_INLINE && fact.state != .Alive
+	if svc.agent_service != nil && launches {
 		domain.fleet_runtime_destroy(selection)
 		e: domain.Domain_Error
 		selection, e = agent.launch_selection(svc.agent_service, inst)

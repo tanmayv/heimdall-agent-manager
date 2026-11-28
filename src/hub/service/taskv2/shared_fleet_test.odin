@@ -201,7 +201,7 @@ test_shared_fleet_excluded_claim_preserves_runtime_and_manual_claim_promotes :: 
 		testing.expect(t, granted && ge.code == .None, ge.message)
 		if granted {
 			// An existing instance keeps its own runtime whatever its scope.
-		testing.expect_value(t, lease.model, "claude-opus-5-5")
+			testing.expect_value(t, lease.model, "claude-opus-5-5")
 			current, _, _ := iface.agent_get_instance(&fx.agents, inst.agent_instance_id)
 			included, ce := iface.fleet_scope_get(&fx.bridges, current)
 			testing.expect(t, ce.code == .None && included == (scope == "manual"), "explicit excluded origins keep their eligible claim without Fleet promotion")
@@ -396,4 +396,34 @@ test_shared_fleet_unavailable_policy_preserves_structural_diagnosis :: proc(t: ^
 	p.runtime_error = {}
 	reason, _ = placement_problem(&fx.svc, &ctx, p, resolved, "agt_w")
 	testing.expect_value(t, reason, "")
+}
+
+// An inline claim by a live legacy instance saved without a model records the
+// instance's actual process tuple, never a Fleet resolution, and leaves the
+// row alone: nothing is launched, so nothing is resolved.
+@(test)
+test_fleet_runtime_inline_legacy_instance_records_actual_runtime :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "fleet_rt_inline_legacy")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "fleet_rt_inline_legacy")
+	// Published before the instance exists, so the matcher grants nothing.
+	task := publish_task(t, fx, chain, "inline_legacy_task", brief=`{"goal":"g","acceptance":["a"],"assignee":"agt_w"}`)
+	seed_fleet(fx, chain, "agt_w")
+	inst := seed_instance(fx, chain, "legacy_live", "agt_w", "br_1", "running")
+	inst.model = ""
+	inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
+	testing.expect_value(t, iface.fleet_scope_set(&fx.bridges, inst, "chain").code, domain.Error_Code.None)
+	s := agent.fleet_service(&log.service)
+	snapshot, _, se := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	if !testing.expect_value(t, se.code, domain.Error_Code.None) do return
+	domain.fleet_settings_destroy(snapshot)
+	wake_log_reset(log)
+	result, granted, ge := lease_claim(&fx.svc, inst_auth("legacy_live"), {task_id=task.task_id})
+	if !testing.expectf(t, granted && ge.code == .None && result.status == "granted", "%v %s %s", ge.code, ge.message, result.status) do return
+	testing.expect(t, result.lease.provider == "claude" && result.lease.model == "", "the lease records the live process tuple, not the Fleet default")
+	current, _, _ := iface.agent_get_instance(&fx.agents, "legacy_live")
+	defer domain.agent_instance_destroy(&current)
+	testing.expect(t, current.model == "" && current.run_count == inst.run_count && current.configuration_revision == inst.configuration_revision, "the inline claim never rewrites or relaunches the instance")
+	testing.expect_value(t, len(log.cmds), 0)
 }

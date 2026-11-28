@@ -2128,8 +2128,8 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 
 	saved, save_err := iface.taskchain_upsert_fleet(service.repo, fleet)
 	if save_err.code != .None do return saved, save_err
-	// Editing a row never touches live leases; the next grant uses the new
-	// placement. The engine re-evaluates review gates and ready tasks.
+	// Editing a row never touches live leases or existing instances. The
+	// engine re-evaluates review gates and ready tasks against the new row.
 	if service.engine != nil {
 		if eerr:=taskv2.fleet_changed(service.engine,chain,trimmed_agent);eerr.code!=.None do return {},eerr
 	}
