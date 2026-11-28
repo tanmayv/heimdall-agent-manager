@@ -75,7 +75,7 @@ prepare_canonical_reply :: proc(s: ^Bots_Service, snapshot: domain.Agent_Instanc
 
 record_canonical_reply_proof :: proc(raw: rawptr, repos: ^iface.Repositories, m: domain.Chat_Message, origin: domain.Reply_Origin, proof: content.Reply_Source_Proof) -> domain.Domain_Error {
 	s := (^Bots_Service)(raw)
-	if m.message_type!="text" || proof.input_message_id=="" || len(proof.proof)!=64 || !vault.is_lower_hex(proof.proof) ||
+	if (m.message_type!="text" && m.message_type!="multi_question") || proof.input_message_id=="" || len(proof.proof)!=64 || !vault.is_lower_hex(proof.proof) ||
 	   !strings.has_prefix(m.message_id,"msg_chreply_") || !channelvault.valid_id(m.message_id) {
 		return channel_conversion_denied()
 	}
@@ -88,5 +88,7 @@ record_canonical_reply_proof :: proc(raw: rawptr, repos: ^iface.Repositories, m:
 	if scope.input_message_id=="" || scope.input_message_id!=proof.input_message_id do return bots_detail_error(.Conflict,"channel_reply_origin_changed")
 	if err := iface.bot_channel_conversion_reply_insert(&repos.bots,m.message_id,scope.input_message_id,proof.proof); err.code!=.None do return err
 	if repos.bots.channel_reply_enqueue==nil do return domain.domain_error(.Internal_Error,"channel reply outbox is not configured")
-	return repos.bots.channel_reply_enqueue(repos.bots.ctx,m.message_id,scope.owner_user_id,scope.provider,scope.binding_id)
+	if enqueue_err := repos.bots.channel_reply_enqueue(repos.bots.ctx,m.message_id,scope.owner_user_id,scope.provider,scope.binding_id); enqueue_err.code!=.None do return enqueue_err
+	if m.message_type=="multi_question" do return queue_mobile_question(&repos.bots,m.message_id)
+	return {}
 }

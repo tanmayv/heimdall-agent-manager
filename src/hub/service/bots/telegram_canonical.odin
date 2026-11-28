@@ -34,6 +34,10 @@ bots_telegram_canonical_batch :: proc(s: ^Bots_Service, batch: []channel.Inbound
 			if err.code!=.None do return nil,err
 			if handled do continue
 		}
+		if handled, err:=handle_mobile_question(s,domain.CHANNEL_PROVIDER_TELEGRAM,update); handled {
+			if err.code!=.None do return nil,err
+			continue
+		}
 		disposition, err := accept_canonical_channel_text(s,s.canonical_content,domain.CHANNEL_PROVIDER_TELEGRAM,update)
 		defer delete(disposition.message_id)
 		switch disposition.disposition {

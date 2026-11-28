@@ -14,13 +14,13 @@ channel_message_display :: proc(raw: rawptr, m: domain.Chat_Message) -> content.
 	context.allocator=context.temp_allocator
 	if s==nil || s.canonical_content==nil do return {}
 	if m.direction=="user_to_agent" {
-		if !strings.has_prefix(m.message_id,"msg_channel_") do return {}
+		if !strings.has_prefix(m.message_id,"msg_channel_") && !(m.message_type=="multi_question_answer" && strings.has_prefix(m.message_id,"msg_answer_")) do return {}
 		origin, err := iface.content_message_origin(s.canonical_content.content,m.message_id)
 		if err.code!=.None do return {}
 		provider := channel_display_provider(origin)
 		return {provider,"received"} if provider!="" else {}
 	}
-	if m.direction!="agent_to_user" || m.message_type!="text" do return {}
+	if m.direction!="agent_to_user" || (m.message_type!="text" && m.message_type!="multi_question") do return {}
 	activation, active, err := iface.bot_web_activation_get(s.repo,string(m.owner_user_id))
 	if err.code!=.None || !active || activation.conversation_id!=m.conversation_id || activation.agent_instance_id!=m.sender_agent_instance_id do return {}
 	metadata: struct {reply_origin: domain.Reply_Origin}

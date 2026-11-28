@@ -69,6 +69,7 @@ admit_canonical_part :: proc(d: ^Canonical_Reply_Delivery, expected: Channel_Vau
 	p, err := prepare_channel_bound_open(s,d.job.owner_user_id,d.job.reply_message_id)
 	if err.code!=.None do return "","",err
 	if p!=expected || !canonical_channel_enabled(s,p.provider,d.job.owner_user_id) do return "stale","",{}
+	if p.request.operation=="open_question" && !mobile_question_is_latest(s,p) do return "stale","",{}
 	authority, auth_err := channel_vault_authority(s,d.job.owner_user_id,p.bridge_id)
 	if auth_err.code!=.None do return "","",auth_err
 	if authority!=expected_authority do return "stale","",{}
@@ -91,7 +92,19 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 	d.status="pending"
 	// Existing artifacts remain encrypted. Send an authenticated web link
 	// rather than widening the reply proof into arbitrary artifact decryption.
-	parts := channel_text_chunks(text,context.temp_allocator)
+	question := expected.request.operation=="open_question"
+	presentation: Mobile_Question_Presentation
+	send_body := text
+	if question {
+		presentation,d.status=open_mobile_question_presentation(s,expected,text,d.adapter.send_question!=nil)
+		if d.status!="" do return
+		send_body=presentation.text
+	}
+	defer if question {
+		channelvault.wipe(send_body)
+		for button in presentation.buttons do channelvault.wipe(button.label)
+	}
+	parts := channel_text_chunks(send_body,context.temp_allocator)
 	if s.canonical_content!=nil {
 		row, found, err := iface.content_get_message(s.canonical_content.content,d.job.reply_message_id)
 		if err.code!=.None || !found do return
@@ -121,6 +134,10 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 			}
 		}
 	}
+	if question && (account=="" || channel_event_account(expected.provider,expected.origin_event_id)!=account) {
+		d.status="stale"
+		return
+	}
 	for body, index in parts {
 		state, anchor, err := admit_canonical_part(d,expected,authority,index)
 		if err.code!=.None {
@@ -148,15 +165,16 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 		result: channel.Channel_Error
 		part_status := "sent"
 		stop_status: string
+		buttons := presentation.buttons if index==0 else nil
 		if index==0 && quote_target!="" {
-			external_id,result=d.adapter.send_text_quote(d.adapter.ctx,expected.recipient,body,quote_target)
+			external_id,result=send_canonical_provider_part(d.adapter,expected.recipient,body,quote_target,buttons)
 			if result.kind==.Quote_Unavailable && external_id=="" {
 				// The quoted request definitely was not accepted.
 				// Recheck the original admission without re-claiming this part.
 				recheck, hold_anchor, recheck_err := admit_canonical_part(d,expected,authority,index,claim=false)
 				switch {
 				case recheck_err.code==.None && recheck=="claimed":
-					external_id,result=d.adapter.send_text(d.adapter.ctx,expected.recipient,body)
+					external_id,result=send_canonical_provider_part(d.adapter,expected.recipient,body,"",buttons)
 				case recheck=="held":
 					part_status,anchor="held",hold_anchor
 				case recheck=="stale" || recheck_err.code==.Forbidden || recheck_err.code==.Not_Found || recheck_err.code==.Conflict:
@@ -166,7 +184,7 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 				}
 			}
 		} else {
-			external_id,result=d.adapter.send_text(d.adapter.ctx,expected.recipient,body)
+			external_id,result=send_canonical_provider_part(d.adapter,expected.recipient,body,"",buttons)
 		}
 		defer delete(external_id)
 		if part_status=="sent" && (result.kind!=.None || external_id=="") {
@@ -189,7 +207,21 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 			return
 		}
 	}
+	if question {
+		if mark_err:=s.repo.channel_question_mark_sent(s.repo.ctx,d.job.reply_message_id,max(d.now_ms,bots_now_ms(s))+MOBILE_QUESTION_TTL_MS,
+			len(presentation.buttons)>0); mark_err.code!=.None {
+			d.status="pending"
+			return
+		}
+	}
 	d.status="sent"
+}
+
+@(private="file")
+send_canonical_provider_part :: proc(a: ^channel.Channel_Adapter,chat,body,quote: string,buttons: []channel.Question_Button) -> (string,channel.Channel_Error) {
+	if len(buttons)>0 && a.send_question!=nil do return a.send_question(a.ctx,chat,body,quote,buttons)
+	if quote!="" && a.send_text_quote!=nil do return a.send_text_quote(a.ctx,chat,body,quote)
+	return a.send_text(a.ctx,chat,body)
 }
 
 @(private="file")

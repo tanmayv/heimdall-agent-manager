@@ -11,6 +11,9 @@ BOT_CHANNEL_VAULT_RESULT_FRAME :: "bot_channel_vault_result"
 BOT_CHANNEL_VAULT_MAX_PLAINTEXT :: 16_384
 BOT_CHANNEL_VAULT_MAX_TOKEN :: 24_576
 BOT_CHANNEL_VAULT_MAX_FRAME :: 40_000
+// The extra base64 wrapper must still fit the established sensitive WS lane.
+// Oversized questions remain in the signed-in web form.
+BOT_CHANNEL_QUESTION_MAX_BYTES :: 28_000
 BOT_CHANNEL_VAULT_MAX_AGE_MS :: 5_000
 
 // Body is padded standard base64. Seal accepts UTF-8 and seal_media accepts
@@ -29,6 +32,30 @@ Bot_Channel_Vault_Request :: struct {
 
 bot_channel_vault_seals :: proc(operation: string) -> bool {
 	return operation=="seal" || operation=="seal_media"
+}
+
+bot_channel_vault_request_limit :: proc(operation: string) -> int {
+	if bot_channel_vault_seals(operation) do return BOT_CHANNEL_VAULT_MAX_PLAINTEXT
+	switch operation {
+	case "open": return BOT_CHANNEL_VAULT_MAX_TOKEN
+	case "open_question": return BOT_CHANNEL_QUESTION_MAX_BYTES
+	}
+	return 0
+}
+
+bot_channel_vault_result_limit :: proc(operation: string) -> int {
+	if bot_channel_vault_seals(operation) do return BOT_CHANNEL_VAULT_MAX_TOKEN
+	if operation=="open" do return BOT_CHANNEL_VAULT_MAX_PLAINTEXT
+	if operation=="open_question" do return BOT_CHANNEL_QUESTION_MAX_BYTES
+	return 0
+}
+
+Bot_Channel_Question_Bundle :: struct {body: string, group: Multi_Question_Group}
+
+bot_channel_question_bundle :: proc(body: string, group: Multi_Question_Group) -> string {
+	raw, err := json.marshal(Bot_Channel_Question_Bundle{body,group},allocator=context.temp_allocator)
+	if err!=nil || len(raw)>BOT_CHANNEL_QUESTION_MAX_BYTES do return ""
+	return string(raw)
 }
 
 Bot_Channel_Vault_Result :: struct {

@@ -56,6 +56,7 @@ bots_push_receive :: proc(s: ^Bots_Service, provider, signature, body: string) -
 		defer sync.mutex_unlock(&s.mutex)
 		rows := make([dynamic]domain.Channel_Push_Event, 0, len(batch), context.temp_allocator)
 		for b in legacy {
+			if b.kind==.Question_Choice do continue
 			fence := bots_legacy_push_guard(s, provider, b)
 			if fence.code == .Conflict do continue
 			if fence.code != .None do return .Store_Failed, len(batch), 0

@@ -65,12 +65,16 @@ admit_canonical_whatsapp_push :: proc(s: ^Bots_Service,batch: []channel.Inbound,
 		}
 		state, active, state_err := iface.bot_web_activation_get(s.repo,binding.owner_user_id)
 		if state_err.code!=.None do return {},state_err
-		if !active {append(&legacy,event); continue}
+		if !active {if event.kind!=.Question_Choice do append(&legacy,event); continue}
 		if !state.enabled || !canonical_channel_enabled(s,provider,binding.owner_user_id) do continue
 		entitled, entitlement_err := bots_channel_entitled(s,provider,binding.owner_user_id)
 		if entitlement_err.code!=.None do return {},entitlement_err
 		if !entitled {
 			if err := bots_disconnect_canonical_owner(s,binding.owner_user_id,provider); err.code!=.None && err.code!=.Not_Found do return {},err
+			continue
+		}
+		if handled, err:=handle_mobile_question(s,provider,event); handled {
+			if err.code!=.None do return {},err
 			continue
 		}
 		switch event.kind {
@@ -80,7 +84,7 @@ admit_canonical_whatsapp_push :: proc(s: ^Bots_Service,batch: []channel.Inbound,
 			if result.message_id!="" do inserted += 1
 		case .Disconnect:
 			if _, err := bots_disconnect_canonical_chat(s,provider,event); err.code!=.None do return {},err
-		case .Start,.Unsupported,.Delivery_Failed:
+		case .Start,.Unsupported,.Delivery_Failed,.Question_Choice:
 			// Position- and window-sensitive side effects are not legacy work.
 		}
 	}

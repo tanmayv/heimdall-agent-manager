@@ -59,6 +59,7 @@ whatsapp_adapter :: proc(w: ^WhatsApp_Adapter) -> Channel_Adapter {
 		send_text = whatsapp_send_text,
 		quote_account = whatsapp_quote_account,
 		send_text_quote = whatsapp_send_text_quote,
+		send_question = whatsapp_send_question,
 		react = whatsapp_react,
 		identity = whatsapp_identity,
 		pairing_url = whatsapp_pairing_url,
@@ -449,6 +450,7 @@ whatsapp_push_parse :: proc(
 				kind: Inbound_Kind = .Unsupported
 				text := ""
 				media: Inbound_Media
+				choice: Inbound_Question_Choice
 				switch whatsapp_string(m["type"]) {
 				case "reaction", "system", "edit", "revoke", "group":
 					continue
@@ -467,6 +469,15 @@ whatsapp_push_parse :: proc(
 						media.file_ref = strings.clone(ref, allocator)
 						if typ == "document" do media.name = strings.clone(whatsapp_string(o["filename"]), allocator)
 						media.mime = strings.clone(whatsapp_media_mime(whatsapp_string(o["mime_type"])), allocator)
+					}
+				case "interactive":
+					interactive := whatsapp_object(m["interactive"])
+					if whatsapp_string(interactive["type"])=="button_reply" {
+						kind=.Question_Choice
+						p := whatsapp_string(whatsapp_object(interactive["button_reply"])["id"])
+						target := whatsapp_string(whatsapp_object(m["context"])["id"])
+						if len(p)<=64 do choice.payload=strings.clone(p,allocator)
+						if whatsapp_quote_id_valid(target) do choice.presented_message_id=strings.clone(target,allocator)
 					}
 				case "text":
 					text = whatsapp_string(whatsapp_object(m["text"])["body"])
@@ -516,6 +527,7 @@ whatsapp_push_parse :: proc(
 						media = media,
 						text = strings.clone(text, allocator),
 						quote = quote,
+						choice = choice,
 						provider_time = strings.clone(whatsapp_provider_time(m["timestamp"]), allocator),
 					},
 				)
@@ -674,4 +686,45 @@ whatsapp_send_media :: proc(ctx: rawptr, external_chat_id: string, media: Outbou
 	if (media.kind == .Image || media.kind == .Document) && media.caption != "" do nested["caption"] = media.caption
 	body[typ] = nested
 	return whatsapp_send_body(w, body, remaining)
+}
+
+whatsapp_send_question :: proc(ctx: rawptr,chat,body,quote_id: string,buttons: []Question_Button) -> (string,Channel_Error) {
+	if body=="" || len(body)>1024 || !utf8.valid_string(body) || len(buttons)<1 || len(buttons)>3 {
+		return "",{kind=.Invalid_Request,message="invalid whatsapp question"}
+	}
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch)!=nil do return "",whatsapp_invalid_response()
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator=virtual.arena_allocator(&scratch)
+	payload := whatsapp_address(chat)
+	payload["type"]="interactive"
+	interactive := make(json.Object,context.temp_allocator)
+	interactive["type"]="button"
+	text := make(json.Object,context.temp_allocator)
+	text["text"]=body
+	interactive["body"]=text
+	action := make(json.Object,context.temp_allocator)
+	items := make(json.Array,context.temp_allocator)
+	for button in buttons {
+		if button.label=="" || utf8.rune_count_in_string(button.label)>20 || button.payload=="" || len(button.payload)>64 || !utf8.valid_string(button.label) {
+			return "",{kind=.Invalid_Request,message="invalid whatsapp question button"}
+		}
+		item := make(json.Object,context.temp_allocator)
+		spec := make(json.Object,context.temp_allocator)
+		spec["title"]=button.label
+		spec["id"]=button.payload
+		item["type"]="reply"
+		item["reply"]=spec
+		append(&items,json.Value(item))
+	}
+	action["buttons"]=items
+	interactive["action"]=action
+	payload["interactive"]=interactive
+	if quote_id!="" {
+		if !whatsapp_quote_id_valid(quote_id) do return "",{kind=.Quote_Unavailable,message="invalid whatsapp reply target"}
+		quote := make(json.Object,context.temp_allocator)
+		quote["message_id"]=quote_id
+		payload["context"]=quote
+	}
+	return whatsapp_send_body((^WhatsApp_Adapter)(ctx),payload,WHATSAPP_SEND_TIMEOUT_MS,quoted=quote_id!="")
 }

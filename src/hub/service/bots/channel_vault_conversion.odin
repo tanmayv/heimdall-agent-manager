@@ -98,7 +98,7 @@ convert_channel_text :: proc(s: ^Bots_Service, intent: Conversion_Intent, consum
 	case: return "", bots_detail_error(.Validation_Failed, "channel_vault_invalid_response")
 	}
 	if intent.reply != "" {
-		if len(result.body) == 0 || len(result.body) > contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT || !utf8.valid_string(result.body) do return "", bots_detail_error(.Validation_Failed, "channel_vault_invalid_response")
+		if len(result.body) == 0 || len(result.body) > contracts.bot_channel_vault_result_limit(req.operation) || !utf8.valid_string(result.body) do return "", bots_detail_error(.Validation_Failed, "channel_vault_invalid_response")
 		if consumer.accept_prepared!=nil do consumer.accept_prepared(consumer.ctx,current,now,result.body)
 		else do consumer.accept(consumer.ctx,current.provider,current.recipient,result.body)
 		return "", {}

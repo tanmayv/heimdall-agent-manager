@@ -7,6 +7,8 @@ import "core:sync"
 import "core:testing"
 import contracts "odin_test:contracts"
 import jsonx "odin_test:lib/jsonx"
+import channelvault "odin_test:lib/channelvault"
+import vault "odin_test:lib/vault"
 
 CTL_MQ_GROUP :: `{"version":1,"questions":[{"id":"target","text":"Private target question?","options":[{"id":"stage","label":"Private staging label"}]},{"id":"checks","text":"Private checks question?","selection_mode":"multiple","options":[{"id":"smoke","label":"Private smoke label"}]}]}`
 
@@ -73,4 +75,20 @@ test_chat_multi_question_rejects_invalid_input :: proc(t: ^testing.T) {
 	testing.expect(t, invalid_error != "", "malformed file rejected")
 	_, body_error := ctl_multi_question_send_params("user", "", CTL_MQ_GROUP, nil)
 	testing.expect(t, body_error != "", "body required")
+}
+
+@(test)
+test_chat_mobile_question_proof_keeps_web_metadata_sealed :: proc(t: ^testing.T) {
+	kr:=tkr(TEST_CHAT_VAULT_KEY)
+	params, invalid:=ctl_multi_question_send_params("user","Confidential question",CTL_MQ_GROUP,
+		{"--vault-keyring",tkr_b64(TEST_CHAT_VAULT_KEY),"--actions","crd_1"})
+	if !testing.expect(t,invalid=="",invalid) do return
+	scope:=channelvault.Reply_Scope{vault.keyring_user_id(kr),"inst_case","chat_case","telegram","binding_case",1,"msg_input","msg_reply"}
+	proof, signed:=ctl_mint_mobile_question_proof(scope,params,kr)
+	testing.expect(t,signed && len(proof)==64 && vault.is_lower_hex(proof))
+	testing.expect(t,!strings.contains(params,"Confidential") && !strings.contains(params,"Private") && strings.contains(params,"crd_1"))
+	wrong:=scope
+	wrong.owner_user_id="other_user"
+	_, allowed:=ctl_mint_mobile_question_proof(wrong,params,kr)
+	testing.expect(t,!allowed)
 }

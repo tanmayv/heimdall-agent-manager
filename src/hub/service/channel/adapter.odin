@@ -30,12 +30,16 @@ Inbound_Kind :: enum {
 	Unsupported,
 	Delivery_Failed,
 	Media,
+	Question_Choice,
 }
 
 Inbound_Quote :: struct {
 	present: bool,
 	message_id: string, // same-chat provider ID only, empty for unusable references
 }
+
+Question_Button :: struct {label, payload: string}
+Inbound_Question_Choice :: struct {callback_id, payload, presented_message_id: string}
 
 Inbound :: struct {
 	update_key:          string, // globally unique per provider, used for dedupe
@@ -50,6 +54,7 @@ Inbound :: struct {
 	provider_code:       int, // Delivery_Failed: provider error code; 0 otherwise
 	media:               Inbound_Media, // Media: text carries the caption.
 	quote:               Inbound_Quote,
+	choice:              Inbound_Question_Choice,
 }
 
 Identity :: struct {
@@ -75,6 +80,8 @@ Channel_Adapter :: struct {
 	// Send once, without adapter-level fallback.
 	quote_account: proc(ctx: rawptr) -> string,
 	send_text_quote: proc(ctx: rawptr, external_chat_id, text, quoted_message_id: string) -> (external_message_id: string, err: Channel_Error),
+	send_question: proc(ctx: rawptr,chat,body,quote_id: string,buttons: []Question_Button) -> (string,Channel_Error),
+	answer_question_callback: proc(ctx: rawptr,callback_id,receipt: string) -> Channel_Error,
 	// Optional read reaction; nil means the provider does not support it.
 	react: proc(ctx: rawptr, external_chat_id, external_message_id, emoji: string) -> Channel_Error,
 	identity: proc(ctx: rawptr) -> (Identity, Channel_Error),

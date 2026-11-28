@@ -36,13 +36,13 @@ reply_scope_valid :: proc(s: Reply_Scope) -> bool {
 }
 
 @(private)
-proof_data :: proc(scope: Reply_Scope, token: string) -> ([]byte, bool) {
+proof_data :: proc(scope: Reply_Scope, token: string, purpose := "heimdall-bot-author-reply-v1") -> ([]byte, bool) {
 	record := struct {
 		purpose: string,
 		scope: Reply_Scope,
 		token_sha256: string,
 	}{
-		"heimdall-bot-author-reply-v1",
+		purpose,
 		scope,
 		contracts.bot_channel_vault_sha256_hex(transmute([]byte)token, context.temp_allocator),
 	}
@@ -91,7 +91,7 @@ metadata_valid :: proc(r: contracts.Bot_Channel_Vault_Request) -> bool {
 		return len(r.provider_event_id) > 0 && len(r.provider_event_id) <= 512 &&
 		       utf8.valid_string(r.provider_event_id) && r.reply_message_id == "" && r.source_proof == "" &&
 		       ((r.operation=="seal" && r.input_message_id=="") || valid_id(r.input_message_id))
-	case "open":
+	case "open","open_question":
 		return r.provider_event_id == "" && len(r.source_proof) == 64 &&
 		       reply_scope_valid(reply_scope(r))
 	case:
@@ -116,11 +116,12 @@ convert :: proc(r: contracts.Bot_Channel_Vault_Request, daemon_id: string, now_m
 	if kr == nil || !vault.keyring_validate(kr) do return "", "vault_locked"
 	if vault.keyring_user_id(kr) != r.owner_user_id || kr.vault_id != vid do return "", "owner_mismatch"
 	if kr.current_epoch != r.vault_epoch do return "", "key_unavailable"
-	max_body := contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT if contracts.bot_channel_vault_seals(r.operation) else contracts.BOT_CHANNEL_VAULT_MAX_TOKEN
+	max_body := contracts.bot_channel_vault_request_limit(r.operation)
 	if len(r.body) == 0 || len(r.body) > ((max_body + 2) / 3) * 4 do return "", "invalid_request"
 	decoded, decode_err := base64.decode(r.body, allocator = context.temp_allocator)
 	defer wipe(string(decoded))
-	if decode_err != nil || len(decoded) == 0 do return "", "invalid_request"
+	if decode_err != nil || len(decoded) == 0 || len(decoded)>max_body do return "", "invalid_request"
+	if r.operation=="open_question" do return open_question(r,string(decoded),kr,allocator)
 
 	if contracts.bot_channel_vault_seals(r.operation) {
 		if len(decoded) > contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT || (r.operation=="seal" && !utf8.valid_string(string(decoded))) {

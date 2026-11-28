@@ -60,6 +60,7 @@ bots_inbound_rows :: proc(s: ^Bots_Service, a: ^channel.Channel_Adapter, batch: 
 // invite-only access, so later updates in the same batch stay silent instead of
 // answering with the not-connected copy.
 bots_inbound_side_effect :: proc(s: ^Bots_Service, a: ^channel.Channel_Adapter, update: channel.Inbound, now: string, invite_only_chats: ^map[string]bool = nil) -> domain.Domain_Error {
+	if update.kind==.Question_Choice do return {}
 	if !update.chat_is_private {bots_notice(s, a.provider, update.external_chat_id, COPY_PRIVATE_ONLY); return {}}
 	if update.kind == .Start do return bots_pairing_start(s, a, update, now)
 	binding, found, err := bots_find_binding(s, a.provider, update.external_chat_id, update.external_user_id)

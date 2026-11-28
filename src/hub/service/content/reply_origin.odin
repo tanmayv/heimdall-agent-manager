@@ -141,7 +141,8 @@ reply_origin_record :: proc(repo: ^iface.Content_Repository, c: domain.Chat_Conv
 reply_origin_metadata :: proc(metadata_json: string, origin: domain.Reply_Origin) -> (string, domain.Domain_Error) {
 	obj: json.Object
 	if metadata_json != "" {
-		parsed, perr := json.parse_string(metadata_json, allocator = context.temp_allocator)
+		// Preserve integer wire values such as multi_question.version.
+		parsed, perr := json.parse_string(metadata_json, allocator = context.temp_allocator, parse_integers = true)
 		if perr != nil do return "", domain.domain_error(.Validation_Failed, "message metadata must be a JSON object")
 		existing, is_obj := parsed.(json.Object)
 		if !is_obj do return "", domain.domain_error(.Validation_Failed, "message metadata must be a JSON object")

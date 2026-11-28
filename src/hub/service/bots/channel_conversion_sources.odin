@@ -5,6 +5,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import vault "odin_test:lib/vault"
+import content "odin_test:hub/service/content"
 
 // Complete, replay-comparable authorization snapshot. Strings use request
 // scratch. It is internal, never accepted as caller input or serialized as a
@@ -61,6 +62,13 @@ read_channel_conversion_source :: proc(s: ^Bots_Service, repos: ^iface.Repositor
 		if read_err.code != .None do return {}, read_err
 		if !found do return {}, channel_conversion_denied()
 		reply_token = reply.body
+		if reply.message_type=="multi_question" {
+			group, invalid := content.question_group_from_metadata(reply.metadata_json)
+			if invalid!="" do return {},channel_conversion_denied()
+			reply_token=contracts.bot_channel_question_bundle(reply.body,group)
+			if reply_token=="" do return {},channel_conversion_denied()
+			op="open_question"
+		}
 		origin, origin_found, origin_err := read_canonical_conversion_message(&repos.content,inst,input_id,"user_to_agent")
 		if origin_err.code != .None do return {}, origin_err
 		if !origin_found do return {}, channel_conversion_denied()
@@ -111,8 +119,14 @@ read_canonical_conversion_message :: proc(repo: ^iface.Content_Repository, inst:
 	if err.code != .None && err.code != .Not_Found do return {},false,err
 	if !found || msg.owner_user_id != inst.owner_user_id || msg.conversation_id != inst.conversation_id ||
 	   msg.direction != direction || msg.sender_agent_instance_id != inst.agent_instance_id ||
-	   msg.message_type != "text" || msg.message_status != "complete" ||
-	   len(msg.body) > contracts.BOT_CHANNEL_VAULT_MAX_TOKEN {
+	   msg.message_status != "complete" {
+		return {},false,{}
+	}
+	allowed := msg.message_type=="text" ||
+		(direction=="agent_to_user" && msg.message_type=="multi_question") ||
+		(direction=="user_to_agent" && msg.message_type=="multi_question_answer")
+	if !allowed || (msg.message_type!="multi_question" && len(msg.body)>contracts.BOT_CHANNEL_VAULT_MAX_TOKEN) ||
+	   (msg.message_type=="multi_question" && !contracts.multi_question_valid_text(msg.body,true,65536)) {
 		return {},false,{}
 	}
 	_, _, _, parsed := vault.envelope_header(msg.body)

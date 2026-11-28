@@ -1613,7 +1613,8 @@ ctl_agentmode_chat_send_params :: proc(to: string, body: string, args: []string)
 // destination, save through ordinary chat and let R7 report the web outcome.
 ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, args: []string) -> string {
 	reply_to, invalid := ctl_chat_send_reply_to(to,args)
-	if invalid!="" || to!="user" || is_vault_armored(body) || has_flag(args,"--questions-file") {
+	questions := has_flag(args,"--questions-file")
+	if invalid!="" || to!="user" || (!questions && is_vault_armored(body)) {
 		return ctl_agentmode_chat_send_params(to,body,args)
 	}
 	request := json_object(json_kv("reply_to",reply_to))
@@ -1621,6 +1622,14 @@ ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, ar
 	scope, prepared := ctl_channel_reply_scope(raw)
 	if reachable && prepared {
 		kr := ctl_vault_keyring_for_write(args)
+		if questions {
+			params := ctl_agentmode_chat_send_params(to,body,args)
+			proof, ok := ctl_mint_mobile_question_proof(scope,params,kr)
+			if !ok do return params
+			params=ctl_json_object_add_field(params,json_kv("channel_reply_id",scope.reply_message_id))
+			params=ctl_json_object_add_field(params,json_kv("input_message_id",scope.input_message_id))
+			return ctl_json_object_add_field(params,json_kv("source_proof",proof))
+		}
 		sealed, proof, authored := channelvault.seal_authored(scope,body,kr)
 		if authored {
 			params := ctl_agentmode_chat_send_params(to,sealed,args)
