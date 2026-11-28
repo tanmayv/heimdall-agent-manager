@@ -54,6 +54,7 @@ import {
   sendNowErrorText,
   sendNowTooltip,
   trayView,
+  unreadTrayState,
   unreadUserRows,
   type SendNowBatch,
 } from '../chat/acpDelivery';
@@ -1518,10 +1519,14 @@ export function AgentChatPane({
   const hasAcpDelivery = useMemo(() => chatMessages.some((m) => m.acpDelivery), [chatMessages]);
   const sendNowQuery = useFetchSendNowStateQuery({ conversationId }, { skip: !conversationId });
   const sendNowKind = sendNowQuery.data?.sendNow ?? '';
-  const agentUnreadCount = useMemo(
-    () => (sendNowKind === 'notice' ? unreadUserRows(chatMessages).length : 0),
-    [chatMessages, sendNowKind],
-  );
+  const notifiedThrough = sendNowQuery.data?.notifiedThrough;
+  const agentRunning = runtimeStateFromStatus(runtimeStatus) === 'live';
+  // Unread rows, and whether the bridge's typed unread notice covered all of them.
+  const { agentUnreadCount, agentUnreadState } = useMemo(() => {
+    if (sendNowKind !== 'notice') return { agentUnreadCount: 0, agentUnreadState: 'pending' as const };
+    const unread = unreadUserRows(chatMessages);
+    return { agentUnreadCount: unread.length, agentUnreadState: unreadTrayState(unread, notifiedThrough, agentRunning) };
+  }, [agentRunning, chatMessages, notifiedThrough, sendNowKind]);
   const [sendNowRequest] = useSendNowMutation();
   const aboveComposerMessages = useMemo(
     () => (acpConversation || hasAcpDelivery ? chatMessages.filter((m) => placementFor(m, acpConversation) !== 'transcript') : []),
@@ -3897,6 +3902,7 @@ export function AgentChatPane({
               <div className="mx-auto w-full max-w-4xl">
                 <UnreadSendNow
                   unread={agentUnreadCount}
+                  state={agentUnreadState}
                   phase={noticePhase}
                   error={(localBatch ?? serverBatch)?.error ?? ''}
                   tooltip={sendNowTooltip(null, 'notice')}

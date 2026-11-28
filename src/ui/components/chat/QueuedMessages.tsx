@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Button, Icon } from '@ui';
 import type { ChatMessage } from './types';
-import { sendNowErrorText, type TrayView } from './acpDelivery';
+import { sendNowErrorText, type TrayView, type UnreadTrayState } from './acpDelivery';
 
 /**
  * ACP user messages the agent has not received yet, above the composer and outside the
@@ -181,10 +181,16 @@ export function QueuedMessages({
 /**
  * Send now for a runtime without members (GET send-now `send_now: "notice"`, PTY). The
  * agent reads its own conversation, so unread messages stay in the transcript and this
- * one action asks the agent to read them now (the current turn stops first).
+ * one action asks the agent to read them now (the current turn stops first). `state`
+ * (unreadTrayState): `waiting` while an unread message is after the last typed notice, so
+ * the bridge waits for the current turn and Send now is offered; `notified` once the
+ * notice covered all of them, when the same action is offered as Interrupt (it stops the
+ * turn so the agent reads now); `pending` keeps today's "N not read yet" with Send now
+ * (an older hub, or an agent that is not running).
  */
-export function UnreadSendNow({ unread, phase, error, tooltip, localError, onSendNow, onRetry }: {
+export function UnreadSendNow({ unread, state, phase, error, tooltip, localError, onSendNow, onRetry }: {
   unread: number;
+  state: UnreadTrayState;
   phase: 'idle' | 'pending' | 'failed';
   error: string;
   tooltip: string;
@@ -193,9 +199,13 @@ export function UnreadSendNow({ unread, phase, error, tooltip, localError, onSen
   onRetry: () => void;
 }) {
   if (!unread) return null;
-  const label = `${count(unread)} not read yet`;
+  const allNotified = state === 'notified';
+  const label = allNotified ? 'Agent notified, not read yet'
+    : state === 'waiting' ? 'Waiting for the current turn' : `${count(unread)} not read yet`;
+  const spoken = allNotified ? `Agent notified, ${count(unread)} not read yet`
+    : state === 'waiting' ? `${count(unread)} waiting for the current turn` : label;
   let action: ReactNode;
-  let announcement = `${label}.`;
+  let announcement = `${spoken}.`;
   if (phase === 'pending') {
     announcement = `Asking the agent to read ${count(unread)} now.`;
     action = (
@@ -205,7 +215,7 @@ export function UnreadSendNow({ unread, phase, error, tooltip, localError, onSen
       </Button>
     );
   } else if (phase === 'failed') {
-    announcement = `${sendNowErrorText(error)} ${label}.`;
+    announcement = `${sendNowErrorText(error)} ${spoken}.`;
     action = (
       <Button size="sm" variant="ghost" data-debug-id="conversation-queued-retry"
         aria-label={`Retry asking the agent to read ${count(unread)} now`} title={tooltip}
@@ -213,8 +223,15 @@ export function UnreadSendNow({ unread, phase, error, tooltip, localError, onSen
         Retry
       </Button>
     );
+  } else if (allNotified && !localError) {
+    action = (
+      <Button size="sm" variant="ghost" data-debug-id="conversation-queued-interrupt"
+        aria-label={INTERRUPT_HINT} title={INTERRUPT_HINT} className={`${QUIET_ACTION} text-accent`} onClick={onSendNow}>
+        Interrupt
+      </Button>
+    );
   } else {
-    if (localError) announcement = `${localError} ${label}.`;
+    if (localError) announcement = `${localError} ${spoken}.`;
     action = (
       <Button size="sm" variant="ghost" data-debug-id="conversation-queued-send-now"
         aria-label={`Have the agent read ${unread === 1 ? 'the unread message' : `all ${unread} unread messages`} now`}
@@ -225,14 +242,17 @@ export function UnreadSendNow({ unread, phase, error, tooltip, localError, onSen
   }
   const failed = phase === 'failed' || (phase === 'idle' && Boolean(localError));
   return (
-    <section data-debug-id="conversation-unread" aria-label="Messages the agent has not read yet" className="mb-2">
+    <section data-debug-id="conversation-unread" data-unread-state={state}
+      aria-label="Messages the agent has not read yet" className="mb-2">
       <span data-debug-id="conversation-queued-status" role="status" aria-live="polite" className="sr-only">{announcement}</span>
       <ol className="flex min-w-0 flex-col pl-[6px] pr-1">
         <GroupLabel debugId="conversation-queued-title" tone={failed ? 'danger' : 'faint'}
-          title={phase === 'failed' ? sendNowErrorText(error) : localError || tooltip} action={action}>
+          title={phase === 'failed' ? sendNowErrorText(error) : localError || spoken} action={action}>
           {failed ? <><Icon name="alert" size={12} className="shrink-0" />Not sent yet</> : label}
         </GroupLabel>
       </ol>
     </section>
   );
 }
+
+const INTERRUPT_HINT = "Interrupt the agent's current turn so it reads now";
