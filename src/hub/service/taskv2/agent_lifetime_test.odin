@@ -117,6 +117,8 @@ test_completion_fences_delayed_rollover_before_bridge_stop :: proc(t: ^testing.T
 	testing.expect_value(t,len(log.cmds),commands)
 	// The worker's next task gets a fresh process (REQ-SCHED-25): the recorded
 	// stop intent forbids reusing the completed task's process.
+	// The next generation waits for the bridge's confirmed stop.
+	testing.expect(t,bridge_confirm_stop(fx,"inst_w1"),"stop receipt applies")
 	wake_log_reset(log)
 	_ = publish_task(t,fx,chain,"task_2")
 	new_lease, regranted := lease_of(fx,"inst_w1")
@@ -244,9 +246,10 @@ test_t8_attempts_and_review_rounds_keep_agents_until_done :: proc(t: ^testing.T)
 	testing.expect_value(t, run_count_of(fx, "inst_r1"), r_gen)
 }
 
-// A worker whose task completes is stopped; when the same unit of work grants
-// it the next task, that grant relaunches it fresh instead (REQ-SCHED-25) and
-// no separate stop is sent. Its last task's completion stops it.
+// A worker whose task completes is stopped. Its next task waits for the
+// bridge's confirmed stop of that generation, then relaunches it fresh
+// (REQ-SCHED-25; a stopping generation is never re-granted, 64aea49f). Its
+// last task's completion stops it.
 @(test)
 test_t8_done_task_does_not_stop_holder_of_another_lease :: proc(t: ^testing.T) {
 	fx, log, ok := lease_fixture(t, "t8_other")
@@ -264,9 +267,13 @@ test_t8_done_task_does_not_stop_holder_of_another_lease :: proc(t: ^testing.T) {
 	_, sok, serr := lease_submit(&fx.svc, inst_auth("inst_w1"), Submit_Input{summary = "one"})
 	if !testing.expect(t, sok, fmt.tprintf("submit: %s", serr.message)) do return
 	testing.expect_value(t, get_task(fx, string(first.task_id)).state, domain.Task_State.Done)
+	_, early := lease_of(fx, "inst_w1")
+	testing.expect(t, !early && wake_log_has_stop(log, "inst_w1"), "completion stops the worker before the next grant")
+	wake_log_reset(log)
+	if !confirm_stop_and_rematch(t, fx, "inst_w1") do return
 	second, held := lease_of(fx, "inst_w1")
 	testing.expect(t, held && second.task_id != first.task_id, "the next task is granted to the same instance")
-	testing.expect(t, !wake_log_has_stop(log, "inst_w1"), "the relaunch supersedes the completion stop")
+	testing.expect(t, !wake_log_has_stop(log, "inst_w1"), "the next generation is not stopped again")
 	entry := wake_log_run_entry(log, "inst_w1")
 	testing.expect(t, entry != "" && !strings.contains(entry, `"deliver"`), "the next task gets a fresh process")
 	confirm_holder(fx, "inst_w1")

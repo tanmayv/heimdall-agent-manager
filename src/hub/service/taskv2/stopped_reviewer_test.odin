@@ -84,6 +84,7 @@ legacy_idle_stopped_reviewer :: proc(t: ^testing.T, absence_verified: bool) {
 	confirm_holder(fx, "inst_w1")
 	// Use the real Hub liveness cache and demand-probe path for submit.
 	fx.svc.fixture_process_fact = nil
+	log.service.fixture_start_fact = nil
 	wake_log_reset(log)
 	sub, submitted, submit_err := lease_submit(&fx.svc, inst_auth("inst_w1"), Submit_Input{summary = "ready for review"})
 	if !testing.expect(t, submitted, submit_err.message) do return

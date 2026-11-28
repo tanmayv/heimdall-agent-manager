@@ -98,6 +98,9 @@ run_incremental_scenario :: proc(t: ^testing.T, tag: string, chain_tasks: int) -
 	if !testing.expectf(t, rok, "approve: %s", rerr.message) do return out, false
 	out.approve = snapshot_cost(counter)
 	out.approve_pass = match_last_pass
+	// Completion stopped the worker; its next generation waits for the
+	// bridge's stop receipt, whose scoped rematch grants the dependent.
+	bridge_confirm_stop(fx, "inst_w1")
 	wl, has_work := lease_of(fx, "inst_w1")
 	out.dependent_granted = has_work && wl.task_id == "task_b" && wl.kind == domain.LEASE_KIND_WORK
 	return out, true
@@ -168,6 +171,10 @@ test_incremental_freed_capacity_grants_untouched_task :: proc(t: ^testing.T) {
 	if !testing.expectf(t, rok, "approve: %s", rerr.message) do return
 	testing.expect_value(t, match_last_pass, Match_Pass.Incremental)
 	testing.expect_value(t, get_task(fx, "task_1").state, domain.Task_State.Done)
+	// The freed worker is re-granted once the bridge confirms its stop.
+	testing.expect_value(t, count_events(fx, "task_2", EV_LEASE_GRANTED), 0)
+	if !confirm_stop_and_rematch(t, fx, "inst_w1") do return
+	testing.expect_value(t, match_last_pass, Match_Pass.Incremental)
 	testing.expect_value(t, count_events(fx, "task_2", EV_LEASE_GRANTED), 1)
 	testing.expect_value(t, get_task(fx, "task_2").state, domain.Task_State.In_Progress)
 }
