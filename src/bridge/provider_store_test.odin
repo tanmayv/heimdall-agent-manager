@@ -193,6 +193,21 @@ test_codex_native_launch_bypasses_loaded_daemon_on_restart :: proc(t: ^testing.T
 	bridge_pty_host_untrack_instance_provider("inst_codex_restart")
 }
 
+// The descriptor lookup trims the profile's provider name, as the extension
+// canonicalisation it replaced did.
+@(test)
+test_native_daemon_bypass_trims_the_provider_name :: proc(t: ^testing.T) {
+	testing.expect(t, bridge_codex_no_daemon_supported("codex-test-daemon-trim", proc(_: string) -> Bridge_Codex_Daemon_Probe_Result { return {.Supported, 0, false} }))
+	profile := Bridge_Provider_Profile{
+		name = " codex ", command = {"codex-test-daemon-trim"}, model_flag = "-m", prompt_delivery = "none",
+	}
+	argv := bridge_runtime_agent_argv_for_profile(profile, "model", "token", "inst_codex_trim")
+	defer delete(argv)
+	found := false
+	for arg in argv do if arg == "--no-daemon" do found = true
+	testing.expect(t, found, "a padded provider name keeps the pty_no_daemon trait")
+}
+
 @(test)
 test_native_daemon_bypass_is_codex_only :: proc(t: ^testing.T) {
 	profile := Bridge_Provider_Profile{
