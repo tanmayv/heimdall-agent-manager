@@ -418,15 +418,22 @@ node --test tests/ui_extension_badge_test.ts
 Never build test binaries under `/tmp` (see [AGENTS.md](../AGENTS.md#7-gotchas)). Bridge tests spawn real
 children, so clean them up with the helpers.
 
-## 6. Upcoming (not yet on `main`)
+## 6. Lifecycle and context (R7) and what is next
 
-> **Status: R7 is in progress on separate branches, and R8 is planned. None of the following exists on
-> `main` yet.** Update this section when they land.
+R7 is on `main`. A new provider gets this without extra code:
 
-- **R7:** a single `ensure_running` entry point with a typed stop reason; PTY context rollover restarts a
-  fresh session; ACP compaction (Claude `/compact`, Codex `thread/compact/start`) as a runtime capability;
-  a reply origin on messages, plus `ham-ctl chat send --reply-to`.
-- **R8:** a lint that rejects provider-name and transport-name branching in shared code (G9).
+- **One start and one stop path.** `ensure_running` in
+  [lifecycle.odin](../src/hub/service/agent/lifecycle.odin) takes a typed `Start_Reason`
+  (`Unspecified` is refused). A restart keeps the instance's provider, profile, model and transport.
+- **Context policy is a runtime method.** `Agent_Runtime` in
+  [runtime_iface.odin](../src/bridge/runtime_iface.odin) declares `context_sources`, `compact` and
+  `handoff_request`. A runtime that can compact (ACP: Claude `/compact`, Codex `thread/compact/start`)
+  compacts at idle past `rollover_pct`; one that cannot (PTY) rolls over: it restarts a fresh session and
+  the handoff arrives unread for the new run only. Each instance takes usage from exactly one source.
+- **Reply origin.** Each agent reply records the user messages it answers; `ham-ctl chat send
+  --reply-to <id>` overrides it.
+
+Planned: **R8**, a lint that rejects provider-name and transport-name branching in shared code (G9).
 
 ## 7. Reviewer checklist (any provider or runtime change)
 
