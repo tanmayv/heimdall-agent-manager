@@ -100,45 +100,47 @@ check() {
 		[[ $count =~ ^[1-9][0-9]*$ && -n $note ]] || { echo "FAIL: $EXCEPTIONS_FILE: $path needs a positive count and a follow-up" >&2; failures=$((failures + 1)); }
 	done < <(data_lines "$EXCEPTIONS_FILE")
 
-	local r line file i allowed
+	# Plain indexed arrays and strings only: CI runs this on macOS, whose
+	# /bin/bash is 3.2 (no associative arrays, and an empty "${a[@]}" trips set -u).
+	local r line file i allowed hits known count_now
 	for r in provider-name transport-name; do
-		local -A hits=() lines_of=()
+		hits=""
 		while IFS= read -r line; do
 			file=${line%%:*}
 			allowed=0
-			for i in "${!allow_rule[@]}"; do
+			for ((i = 0; i < ${#allow_rule[@]}; i++)); do
 				[[ ${allow_rule[$i]} == "$r" || ${allow_rule[$i]} == '*' ]] || continue
 				[[ $file == "${allow_path[$i]}"* ]] && { allowed=1; break; }
 			done
 			((allowed)) && continue
-			hits[$file]=$(( ${hits[$file]:-0} + 1 ))
-			lines_of[$file]+="$line"$'\n'
+			hits+="$line"$'\n'
 		done < <(scan "$r" "$names")
-		for i in "${!exc_rule[@]}"; do
+		# known: newline-framed list of exception files whose count matched (or
+		# is stale); their lines are not reported one by one.
+		known=$'\n'
+		for ((i = 0; i < ${#exc_rule[@]}; i++)); do
 			[[ ${exc_rule[$i]} == "$r" ]] || continue
 			file=${exc_file[$i]}
-			count=${hits[$file]:-0}
-			if ((count == exc_count[i])); then
-				unset "hits[$file]"
-			elif ((count < exc_count[i])); then
-				echo "FAIL: $EXCEPTIONS_FILE: $r $file lists ${exc_count[$i]} known match(es) but $count remain; lower the count (or drop the entry)" >&2
+			count_now=$(printf '%s' "$hits" | awk -F: -v f="$file" '$1 == f { n++ } END { print n + 0 }')
+			if ((count_now == exc_count[i])); then
+				known+="$file"$'\n'
+			elif ((count_now < exc_count[i])); then
+				echo "FAIL: $EXCEPTIONS_FILE: $r $file lists ${exc_count[$i]} known match(es) but $count_now remain; lower the count (or drop the entry)" >&2
 				failures=$((failures + 1))
-				unset "hits[$file]"
+				known+="$file"$'\n'
 			else
-				echo "FAIL: $file has $count $r match(es), more than the ${exc_count[$i]} known exception(s) ($EXCEPTIONS_FILE); all are listed:" >&2
+				echo "FAIL: $file has $count_now $r match(es), more than the ${exc_count[$i]} known exception(s) ($EXCEPTIONS_FILE); all are listed:" >&2
 			fi
 		done
-		for file in "${!hits[@]}"; do
-			while IFS= read -r line; do
-				[[ -n $line ]] || continue
-				local loc=${line%%:*} rest=${line#*:}
-				local lno=${rest%%:*} code=${rest#*:}
-				code=${code#"${code%%[![:space:]]*}"}
-				echo "$loc:$lno: [$r] ${code:0:160}" >&2
-				failures=$((failures + 1))
-			done <<<"${lines_of[$file]}"
-		done
-		unset hits lines_of
+		while IFS= read -r line; do
+			[[ -n $line ]] || continue
+			local loc=${line%%:*} rest=${line#*:}
+			case $known in *$'\n'"$loc"$'\n'*) continue ;; esac
+			local lno=${rest%%:*} code=${rest#*:}
+			code=${code#"${code%%[![:space:]]*}"}
+			echo "$loc:$lno: [$r] ${code:0:160}" >&2
+			failures=$((failures + 1))
+		done <<<"$hits"
 	done
 
 	if ((failures > 0)); then
