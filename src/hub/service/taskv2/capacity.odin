@@ -190,6 +190,11 @@ Reuse_Scan :: struct {
 	// the grant (REQ-SCHED-31).
 	unusable:      string,
 	verification_wait: string, // the first unverified instance reserving capacity
+	// stale: the first stopped instance whose own saved runtime cannot be
+	// launched (instance_runtime_problem names it in stale_problem).
+	stale:         domain.Agent_Instance,
+	have_stale:    bool,
+	stale_problem: string,
 	retry_due_ms:  i64,
 }
 
@@ -201,6 +206,20 @@ bridge_reuse_problem :: proc(svc: ^Service, ctx: ^Match_Context, fleet: domain.T
 	if reason, message := placement_problem(svc, ctx, p, true, fleet.agent_id); reason != "" do return message
 	if kind == domain.LEASE_KIND_WORK && p.directory_id != "" && directory_has_work_lease_ctx(ctx, p.directory_id) do return "another work lease is live on its chain directory"
 	return ""
+}
+
+// instance_runtime_problem: why a stopped existing instance cannot be
+// launched with its own saved runtime ("" when it can). An existing instance
+// is never relaunched with the Fleet placement (agent.launch_selection), so
+// its pinned selection, not the placement's, is what to diagnose.
+@(private = "package")
+instance_runtime_problem :: proc(svc: ^Service, inst: domain.Agent_Instance) -> string {
+	if svc.agent_service == nil || svc.agent_service.providers == nil do return ""
+	selection, err := agent.launch_selection_launchable(svc.agent_service, inst)
+	defer domain.fleet_runtime_destroy(selection)
+	if err.code == .None do return ""
+	if selection.provider == "" || selection.model == "" do return fmt.tprintf("instance %s has no launchable runtime: %s", inst.agent_instance_id, err.message)
+	return fmt.tprintf("instance %s is pinned to %s/%s (profile %s), which is no longer available on bridge %s: %s; reconfigure the instance or run Fleet Apply", inst.agent_instance_id, selection.provider, selection.model, domain.profile_effective_id(selection.provider, selection.provider_profile), inst.bridge_id, err.message)
 }
 
 // reuse_scan is the read-only part of instance choice. `u` (may be nil) only
@@ -268,6 +287,15 @@ reuse_scan :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		}
 		// A confirmed stop is required before taking another generation.
 		if live && instance_stopping(ctx, u, inst) do continue
+		// A stopped instance relaunches with its own runtime. A stale pinned
+		// selection is named, and is not replaced by a new instance.
+		if !live {
+			if problem := instance_runtime_problem(svc, inst); problem != "" {
+				if scan.failure == "" do scan.failure = problem
+				if !scan.have_stale do scan.stale, scan.have_stale, scan.stale_problem = inst, true, problem
+				continue
+			}
+		}
 		if prefer != "" && inst.agent_instance_id == prefer { scan.preferred = inst; scan.have_pref = true; scan.preferred_live = live }
 		if live {
 			if better(inst, scan.live, scan.have_live, preferred_bridge) {

@@ -39,3 +39,17 @@ launch_selection :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) -
 	if !managed do return domain.fleet_runtime_clone(own), {}
 	return new_instance_runtime(service, inst.owner_user_id, inst.chain_id, inst.bridge_id, inst.agent_id, own)
 }
+
+// launch_selection_launchable: launch_selection and whether the instance's
+// bridge can launch it now, by the check its start makes
+// (validate_pinned_provider_model). Diagnostics name a stale pinned runtime
+// with it instead of the Fleet placement a new instance would get. Caller
+// owns the selection (fleet_runtime_destroy), also on error.
+launch_selection_launchable :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) -> (domain.Fleet_Runtime, domain.Domain_Error) {
+	selection, err := launch_selection(service, inst)
+	if err.code != .None do return selection, err
+	ps := agent_placement(service)
+	_, ok, launch_err := agent_launchable(&ps, inst.agent_id, inst.bridge_id, selection.provider, selection.model, selection.provider_profile)
+	if !ok do return selection, launch_err
+	return selection, {}
+}
