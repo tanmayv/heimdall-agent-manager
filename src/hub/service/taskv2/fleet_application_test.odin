@@ -562,7 +562,7 @@ test_fleet_apply_touches_only_agents_whose_desired_runtime_changed :: proc(t:^te
 	testing.expect_value(t,apply(t,&s,"first",sonnet,nil),2)
 	// The user picks another model for one stopped managed instance.
 	picked,_,_:=iface.agent_get_instance(&fx.agents,"picked_w")
-	picked.model="claude-fable-5-1";_,_,_=iface.agent_save_instance(&fx.agents,picked);domain.agent_instance_destroy(&picked)
+	delete(picked.model);picked.model=strings.clone("claude-fable-5-1");_,_,_=iface.agent_save_instance(&fx.agents,picked);domain.agent_instance_destroy(&picked)
 	// A no-op Apply and an Apply that changes only agt_r leave the pick alone.
 	testing.expect_value(t,apply(t,&s,"noop",sonnet,nil),0)
 	testing.expect_value(t,model_of(fx,"picked_w"),"claude-fable-5-1")
