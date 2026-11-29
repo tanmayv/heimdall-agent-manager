@@ -1,6 +1,7 @@
 package agent
 
 import "core:fmt"
+import "core:strconv"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -101,21 +102,63 @@ instance_last_error_record :: proc(prev_last_error_json, error_json: string) -> 
 // "stopping" raced past it.
 // When out is non-nil the saved row is handed to the caller (who destroys it)
 // so it can announce the restored status (REQ-2).
+//
+// A run-fenced stop (cmd_task_stop_<run>_<id>, stop_instance_run_fenced_locked)
+// is restored only for the exact run it named. Its "stopping" was written by
+// the Hub before dispatch, so a failure without a named status (for example
+// stale_generation: the Bridge stopped nothing) restores "running", and the
+// stop reason is withdrawn: otherwise the row stays "stopping" and every later
+// delivery and idle retry is fenced. Scheduler task stops never mark a row
+// "stopping", so they are unaffected.
 apply_stop_command_result :: proc(service: ^Agent_Service, bridge_id, command_id, result: string, out: ^domain.Agent_Instance = nil) -> bool {
-	if !strings.has_prefix(command_id, "cmd_stop_") do return false
+	fenced := strings.has_prefix(command_id, TASK_STOP_COMMAND_PREFIX)
+	if !fenced && !strings.has_prefix(command_id, "cmd_stop_") do return false
 	if jsonx.extract_bool(result, "ok", fallback = true, top_level_only = true) do return false
 	at := strings.index(command_id, "_inst_")
 	if at < 0 do return false
 	instance_id := command_id[at + 1:]
+	fenced_run := -1
+	if fenced {
+		run, parsed := strconv.parse_int(command_id[len(TASK_STOP_COMMAND_PREFIX):at], 10)
+		if !parsed || run < 0 do return false
+		fenced_run = run
+	}
 	restored := jsonx.extract_string(result, "runtime_status", "", false, context.temp_allocator)
+	if fenced && restored == "" do restored = "running"
 	// A failed command cannot prove an exit. Preserve "unreachable" as a
 	// connectivity hint for legacy bridges without an in-memory snapshot.
 	if restored == "" || restored == "stopping" || restored == "stopped" || restored == "failed" do return false
 	inst, ok, _ := iface.agent_get_instance(service.agents, instance_id)
 	if !ok do return false
-	if inst.bridge_id != bridge_id || inst.runtime_status != "stopping" {
+	// A fenced restore is only for the Hub's own run-fenced stop: never over a
+	// user stop or a scheduler-owned (task) instance, whose stops it must keep.
+	fenced_foreign := fenced && (inst.run_count != fenced_run || inst.stopped_by != "" || stop_reason_is_user(Stop_Reason(inst.stop_reason)) || inst.current_task_id != "")
+	if inst.bridge_id != bridge_id || inst.runtime_status != "stopping" || fenced_foreign {
 		domain.agent_instance_destroy(&inst)
 		return false
+	}
+	if fenced {
+		run_count, epoch, revision := inst.run_count, strings.clone(inst.launch_epoch, context.temp_allocator), inst.configuration_revision
+		delete(inst.runtime_status)
+		inst.runtime_status = strings.clone(restored)
+		if len(inst.updated_at) > 0 do delete(inst.updated_at)
+		inst.updated_at = strings.clone(platform.clock_now(service.clock))
+		// The saved revision shares inst's strings: free exactly one of them.
+		saved, applied, _ := iface.agent_save_instance_guarded(service.agents, inst, run_count, epoch, revision)
+		if !applied {
+			domain.agent_instance_destroy(&inst)
+			return false
+		}
+		_, _ = iface.agent_set_stop_reason(service.agents, instance_id, "")
+		log_runtime_terminal_transition(saved, "stopping", "apply_stop_command_result", "stop_command_failed_restore")
+		if out != nil {
+			out^ = domain.agent_instance_clone(saved)
+			if len(out.stop_reason) > 0 do delete(out.stop_reason)
+			out.stop_reason = ""
+		}
+		if saved.runtime_transport != inst.runtime_transport do delete(saved.runtime_transport)
+		domain.agent_instance_destroy(&inst)
+		return true
 	}
 	delete(inst.runtime_status)
 	inst.runtime_status = strings.clone(restored)

@@ -111,6 +111,9 @@ test_reconfiguration_commit_requires_stop_and_changes_scope_atomically :: proc(t
 	stopped, accepted, err = iface.instance_reconfiguration_advance(&repo, op, 1)
 	if !testing.expect(t, accepted, err.message) do return
 	domain.instance_reconfiguration_destroy(&stopped)
+	// An earlier Hub idle stop of the source run must not survive the relaunch
+	// (it fenced every later canonical delivery: Ninjy deaf after /restart).
+	_, _ = iface.agent_set_stop_reason(&repo, "inst_move", "idle_ttl")
 	op.phase = .Launching; op.destination_committed = true; op.revision = 3
 	committed: domain.Instance_Reconfiguration
 	committed, accepted, err = iface.instance_reconfiguration_advance(&repo, op, 2)
@@ -127,6 +130,7 @@ test_reconfiguration_commit_requires_stop_and_changes_scope_atomically :: proc(t
 	testing.expect_value(t, inst.configuration_revision, 1)
 	testing.expect_value(t, inst.last_applied_seq, 0)
 	testing.expect_value(t, inst.run_count, 1)
+	testing.expect_value(t, inst.stop_reason, "")
 	content_impl: Content_Repo_SQLite
 	content_repo := new_content_repository(&content_impl, &conn)
 	conversation: domain.Chat_Conversation

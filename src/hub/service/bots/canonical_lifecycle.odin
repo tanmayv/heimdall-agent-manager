@@ -84,7 +84,7 @@ replay_canonical_unread :: proc(s: ^Bots_Service, svc: ^content.Content_Service,
 	inst, live_err := canonical_lifecycle_state(&g)
 	if live_err.code != .None || !content.message_delivery_assignment_matches(inst,snapshot) ||
 	   !agent.runtime_expected_active(inst.runtime_status) || inst.runtime_status=="stopping" || inst.startup_status!="ready" ||
-	   inst.stopped_by!="" || inst.stop_reason!="" {return}
+	   inst.stopped_by!="" {return} // runtime_status above fences a stop of this run; stop_reason is history
 	if idle, _ := agent.reconfiguration_require_idle(s.agents,inst.agent_instance_id); !idle do return
 	if policy := check_web_runtime_policy(s,inst,inst.bridge_id,inst.provider,inst.model,inst.model); policy.code != .None do return
 	if ledger_err := content.reconcile_unread_for_pty(svc,inst); ledger_err.code != .None do return
@@ -117,7 +117,7 @@ canonical_idle_guard :: proc(raw: rawptr) -> domain.Domain_Error {
 	defer domain.agent_instance_destroy(&inst)
 	if !content.message_delivery_assignment_matches(inst,g.expected^) ||
 	   !agent.runtime_expected_active(inst.runtime_status) || inst.runtime_status=="stopping" || inst.activity_status!="idle" ||
-	   inst.startup_status!="ready" || inst.stopped_by!="" || inst.stop_reason!="" {
+	   inst.startup_status!="ready" || inst.stopped_by!="" {
 		return bots_detail_error(.Conflict,"bot_is_not_idle")
 	}
 	s := g.canonical.service
@@ -151,5 +151,5 @@ stop_canonical_when_idle :: proc(s: ^Bots_Service, owner: string, ms: i64) {
 	guard := Canonical_Idle_Guard{g,&inst,ms,s.timers.bot_idle_stop_ms}
 	if canonical_idle_guard(&guard).code != .None do return
 	if gate := bots_gate_error(s.experiments,owner); gate.code != .None do return
-	_, _, _ = agent.stop_instance(s.agents,{kind=.Internal_User,user_id=owner},inst.agent_instance_id,{reason=agent.STOP_IDLE_TTL},&guard,canonical_idle_guard)
+	_, _, _ = agent.stop_instance(s.agents,{kind=.Internal_User,user_id=owner},inst.agent_instance_id,{reason=agent.STOP_IDLE_TTL,run_fenced=true},&guard,canonical_idle_guard)
 }

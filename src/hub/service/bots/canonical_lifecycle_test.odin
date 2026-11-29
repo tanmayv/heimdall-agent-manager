@@ -7,13 +7,14 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import agent "odin_test:hub/service/agent"
 import content "odin_test:hub/service/content"
 import project "odin_test:hub/service/project"
 import jsonx "odin_test:lib/jsonx"
 
 Canonical_Lifecycle_Capture :: struct {
 	launches, notices, stops: int,
-	launch_id, message_id, notice_bridge, notice_epoch, stop_reason: string,
+	launch_id, message_id, notice_bridge, notice_epoch, stop_reason, stop_command_id: string,
 }
 
 canonical_lifecycle_capture :: proc(raw: rawptr, cmd: project.Runtime_Command) -> (bool, domain.Domain_Error) {
@@ -25,6 +26,7 @@ canonical_lifecycle_capture :: proc(raw: rawptr, cmd: project.Runtime_Command) -
 	case "stop_agent":
 		cap.stops += 1
 		cap.stop_reason= strings.clone(jsonx.extract_string(cmd.body_json,"reason",allocator=context.temp_allocator))
+		cap.stop_command_id= strings.clone(cmd.command_id)
 	case "notify_agent_message":
 		cap.notices += 1
 		cap.message_id= strings.clone(jsonx.extract_string(cmd.body_json,"message_id",allocator=context.temp_allocator))
@@ -155,4 +157,130 @@ test_canonical_idle_uses_typed_stop_after_thirty_minutes :: proc(t: ^testing.T) 
 	stop_canonical_when_idle(s,"alice",now+30*60*1000)
 	testing.expect_value(t,cap.stops,1)
 	testing.expect_value(t,cap.stop_reason,"idle_ttl")
+	// Run-fenced: the intent is recorded before dispatch and the Bridge
+	// receipt settles the row, so it never stays "stopping" (Ninjy 05:58).
+	pending, have_pending, _ := iface.agent_get_instance(&f.repos.agents,active.agent_instance_id)
+	if !testing.expect(t,have_pending) do return
+	testing.expect_value(t,pending.runtime_status,"stopping")
+	testing.expect_value(t,pending.stop_reason,"idle_ttl")
+	op := agent.task_stop_command_id(active.agent_instance_id,pending.run_count)
+	testing.expect_value(t,cap.stop_command_id,op)
+	stop_canonical_when_idle(s,"alice",now+31*60*1000)
+	testing.expect_value(t,cap.stops,1) // an in-flight stop is not sent again
+	reply := strings.concatenate({`{"ok":true,"command_id":"`,op,`","payload":{"status":"succeeded","result":{"agent_instance_id":"`,active.agent_instance_id,`","expected_run_count":1,"runtime_status":"stopped"}}}`})
+	stopped, applied := agent.apply_task_stop_receipt(&f.agent,pending.bridge_id,op,reply,pending.owner_user_id)
+	if !testing.expect(t,applied,"the idle stop receipt settles the row") do return
+	testing.expect_value(t,stopped.runtime_status,"stopped")
+	testing.expect_value(t,stopped.stop_reason,"idle_ttl")
+}
+
+// Ninjy regression: a previous run's idle stop reason left on a running, ready
+// runtime (relaunch by reconfiguration) must not make it deaf: new canonical
+// input gets a notice and the readiness replay re-admits unread input.
+@(test)
+test_canonical_stale_stop_reason_does_not_fence_running_runtime :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	_ = virtual.arena_init_growing(&arena)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	f: Activation_Fixture
+	activation_fixture_open(t,&f,true)
+	defer activation_fixture_close(&f)
+	s := &f.pair.service
+	state, activation_err := set_web_activation(s,"alice",true,0)
+	if !testing.expect(t,activation_err.code==.None,activation_err.message) do return
+	cap: Canonical_Lifecycle_Capture
+	sink := project.Bridge_Command_Sink{ctx=&cap,send_runtime_command=canonical_lifecycle_capture}
+	f.agent.bridge_command_sink = sink
+	f.agent.runtime_policy = {ctx=s,check=check_web_runtime_policy}
+	svc := content.Content_Service{content=&f.repos.content,agents=&f.repos.agents,uow_factory=&f.pair.uow,clock=&f.pair.clock,ids=&f.ids,bridge_command_sink=sink}
+	auth := contracts.Auth_Context{kind=.Internal_User,user_id="alice"}
+	query := strings.concatenate({"UPDATE agent_instances SET run_count=7, launch_epoch='launch_run7', runtime_status='running', startup_status='ready', activity_status='idle' WHERE agent_instance_id='",state.agent_instance_id,"';"})
+	if !testing.expect(t,sqlite.exec(&f.pair.conn,query)) do return
+	// Written after the run started, exactly the live state the old
+	// reconfiguration trigger produced.
+	stale := strings.concatenate({"UPDATE agent_instances SET stop_reason='idle_ttl' WHERE agent_instance_id='",state.agent_instance_id,"';"})
+	if !testing.expect(t,sqlite.exec(&f.pair.conn,stale)) do return
+	// The Bridge confirmed this run's process (normal start-success path).
+	running, have_running, _ := iface.agent_get_instance(&f.repos.agents,state.agent_instance_id)
+	if !testing.expect(t,have_running) do return
+	agent.record_confirmed_start_process(&f.agent,running,4242)
+	msg, saved, save_err := content.persist_user_message(&svc,auth,state.conversation_id,{body="fixture input on telegram"},"msg_after_restart")
+	if !testing.expect(t,saved,save_err.message) do return
+	result := deliver_canonical_message(s,&svc,auth,msg,state.generation)
+	testing.expect_value(t,result.state,content.Message_Delivery_State.Accepted)
+	testing.expect_value(t,cap.launches,0)
+	testing.expect_value(t,cap.notices,1)
+	testing.expect_value(t,cap.message_id,msg.message_id)
+	testing.expect_value(t,cap.notice_epoch,"launch_run7")
+	current, found, _ := iface.agent_get_instance(&f.repos.agents,state.agent_instance_id)
+	if !testing.expect(t,found) do return
+	replay_canonical_unread(s,&svc,current)
+	testing.expect_value(t,cap.notices,2)
+	// A stop of THIS run still fences delivery.
+	stopping := strings.concatenate({"UPDATE agent_instances SET runtime_status='stopping' WHERE agent_instance_id='",state.agent_instance_id,"';"})
+	if !testing.expect(t,sqlite.exec(&f.pair.conn,stopping)) do return
+	second, saved2, _ := content.persist_user_message(&svc,auth,state.conversation_id,{body="fixture input while stopping"},"msg_while_stopping")
+	if !testing.expect(t,saved2) do return
+	_ = deliver_canonical_message(s,&svc,auth,second,state.generation)
+	testing.expect_value(t,cap.notices,2)
+}
+
+canonical_lifecycle_refuse :: proc(raw: rawptr, cmd: project.Runtime_Command) -> (bool, domain.Domain_Error) {
+	return false, domain.domain_error(.Bridge_Offline, "fixture bridge offline")
+}
+
+// Review follow-up: a run-fenced idle stop that the Bridge refuses (stale
+// generation, no status named) or that cannot be sent must not leave the bot
+// "stopping" with a stop reason: that would fence delivery like the incident.
+@(test)
+test_canonical_idle_stop_failure_restores_running_bot :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	_ = virtual.arena_init_growing(&arena)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	f: Activation_Fixture
+	activation_fixture_open(t,&f,true)
+	defer activation_fixture_close(&f)
+	s := &f.pair.service
+	active, activation_err := set_web_activation(s,"alice",true,0)
+	if !testing.expect(t,activation_err.code==.None,activation_err.message) do return
+	s.timers = default_bot_timer_config()
+	stamp :: "2026-11-28T10:00:00Z"
+	query := strings.concatenate({"UPDATE agent_instances SET run_count=1, runtime_status='running', startup_status='ready', activity_status='idle', started_at='",stamp,"' WHERE agent_instance_id='",active.agent_instance_id,"';"})
+	if !testing.expect(t,sqlite.exec(&f.pair.conn,query)) do return
+	now := bots_stamp_ms(stamp)
+	// Send failure: the row is restored and no reason is left behind.
+	f.agent.bridge_command_sink = {send_runtime_command=canonical_lifecycle_refuse}
+	stop_canonical_when_idle(s,"alice",now+30*60*1000)
+	row, have, _ := iface.agent_get_instance(&f.repos.agents,active.agent_instance_id)
+	if !testing.expect(t,have) do return
+	testing.expect_value(t,row.runtime_status,"running")
+	testing.expect_value(t,row.stop_reason,"")
+	// Bridge refusal of a sent stop: restored to running for that exact run.
+	cap: Canonical_Lifecycle_Capture
+	f.agent.bridge_command_sink = {ctx=&cap,send_runtime_command=canonical_lifecycle_capture}
+	stop_canonical_when_idle(s,"alice",now+30*60*1000)
+	testing.expect_value(t,cap.stops,1)
+	op := cap.stop_command_id
+	failed := strings.concatenate({`{"ok":false,"command_id":"`,op,`","status":"failed","error":{"code":"stale_generation"}}`})
+	testing.expect(t,!agent.apply_stop_command_result(&f.agent,"another_bridge",op,failed),"another Bridge cannot restore it")
+	stale_op := agent.task_stop_command_id(active.agent_instance_id,0)
+	testing.expect(t,!agent.apply_stop_command_result(&f.agent,row.bridge_id,stale_op,failed),"a different run cannot restore it")
+	restored: domain.Agent_Instance
+	testing.expect(t,agent.apply_stop_command_result(&f.agent,row.bridge_id,op,failed,&restored))
+	testing.expect_value(t,restored.runtime_status,"running")
+	testing.expect_value(t,restored.stop_reason,"")
+	after, _, _ := iface.agent_get_instance(&f.repos.agents,active.agent_instance_id)
+	testing.expect_value(t,after.runtime_status,"running")
+	testing.expect_value(t,after.stop_reason,"")
+	// A user stop that landed meanwhile is never undone by a fenced failure.
+	user := strings.concatenate({"UPDATE agent_instances SET runtime_status='stopping', stopped_by='user', stop_reason='user_requested' WHERE agent_instance_id='",active.agent_instance_id,"';"})
+	if !testing.expect(t,sqlite.exec(&f.pair.conn,user)) do return
+	testing.expect(t,!agent.apply_stop_command_result(&f.agent,row.bridge_id,op,failed),"a user stop is kept")
+	kept, _, _ := iface.agent_get_instance(&f.repos.agents,active.agent_instance_id)
+	testing.expect_value(t,kept.runtime_status,"stopping")
+	testing.expect_value(t,kept.stop_reason,"user_requested")
 }

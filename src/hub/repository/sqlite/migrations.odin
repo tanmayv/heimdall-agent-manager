@@ -821,6 +821,7 @@ MIGRATION_270_EXTENSION_VERSION_SYNC :: #load("migrations/270_extension_version_
 MIGRATION_271_REPLY_ORIGIN :: #load("migrations/271_reply_origin.sql", string)
 
 MIGRATION_276_EXTENSION_VERSION_SYNC :: #load("migrations/276_extension_version_sync_0_5_98.sql", string)
+MIGRATION_277_RUN_SCOPED_STOP_REASON :: #load("migrations/277_run_scoped_stop_reason.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1136,6 +1137,7 @@ migration_order :: [?]string {
 	"274_bot_channel_questions.sql",
 	"275_bot_whatsapp_restart.sql",
 	"276_extension_version_sync_0_5_98.sql",
+	"277_run_scoped_stop_reason.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1742,6 +1744,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "277_run_scoped_stop_reason.sql" do return strings.clone(MIGRATION_277_RUN_SCOPED_STOP_REASON)
 	if name == "276_extension_version_sync_0_5_98.sql" do return strings.clone(MIGRATION_276_EXTENSION_VERSION_SYNC)
 	if name == "271_reply_origin.sql" do return strings.clone(MIGRATION_271_REPLY_ORIGIN)
 	if name == "270_extension_version_sync_0_5_96.sql" do return strings.clone(MIGRATION_270_EXTENSION_VERSION_SYNC)

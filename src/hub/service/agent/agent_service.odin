@@ -195,7 +195,10 @@ Create_Instance_Input :: struct {
 	member_role: string,
 }
 
-Stop_Instance_Input :: struct { reason: Stop_Reason, force: bool }
+// run_fenced: send the run-scoped `cmd_task_stop_<run>_<id>` command whose Bridge
+// receipt apply_task_stop_receipt settles to stopped. Hub-initiated stops that
+// nobody waits on (canonical idle TTL) use it so they never stay "stopping".
+Stop_Instance_Input :: struct { reason: Stop_Reason, force: bool, run_fenced: bool }
 Reconfigure_Instance_Input :: struct { provider_profile, provider, model, agent_id, bridge_id, chain_id, conversation_id, display_name: string, project_id: domain.Project_ID, has_agent_id, has_bridge_id, has_project_id, has_chain_id, has_conversation_id, has_display_name: bool }
 
 new_agent_service :: proc(agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, clock: ^platform.Clock, ids: ^platform.ID_Generator) -> Agent_Service {
@@ -882,6 +885,7 @@ stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, ins
 		service.hooks.on_user_stopped(service.hooks.ctx, inst.agent_instance_id)
 		if fresh, fok, _ := iface.agent_get_instance(service.agents, inst.agent_instance_id); fok do inst = fresh
 	}
+	if input.run_fenced && !input.force do return stop_instance_run_fenced_locked(service, inst, reason)
 	command_id := strings.concatenate({platform.generate_id(service.ids, "cmd_stop_"), "_", inst.agent_instance_id})
 	command := project_service.Runtime_Command{bridge_id = inst.bridge_id, command_id = command_id, body_json = stop_command_json(command_id, inst.agent_instance_id, reason, force = input.force)}
 	if sent, send_err := project_service.bridge_command_send_runtime(service.bridge_command_sink, command); !sent do return domain.Agent_Instance{}, false, send_err
@@ -894,6 +898,65 @@ stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, ins
 	inst.runtime_status = "stopping"
 	inst.updated_at = platform.clock_now(service.clock)
 	return iface.agent_save_instance(service.agents, inst)
+}
+
+// stop_instance_run_fenced_locked records the stop (reason, then stopping) for
+// the current run BEFORE dispatch, so the Bridge receipt, which may arrive at
+// once, finds both and settles the row to stopped (apply_task_stop_receipt); a
+// failed result restores it (apply_stop_command_result). The reason is written
+// first: a relaunch after it clears it (new-run trigger) and fails the guarded
+// save; one before it fails the guarded save, which then withdraws the reason.
+// A failed dispatch restores the row, and only a sent stop cancels a change
+// queued after the turn. Call with reconfiguration_mutex held.
+stop_instance_run_fenced_locked :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, reason: Stop_Reason) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	if recorded, reason_err := iface.agent_set_stop_reason(service.agents, inst.agent_instance_id, string(reason)); !recorded {
+		if reason_err.code == .None do reason_err = domain.domain_error(.Internal_Error, "failed to record stop intent")
+		return {}, false, reason_err
+	}
+	next := inst
+	next.runtime_status = "stopping"
+	next.stop_reason = strings.clone(string(reason))
+	next.updated_at = platform.clock_now(service.clock)
+	saved, applied, save_err := iface.agent_save_instance_guarded(service.agents, next, inst.run_count, inst.launch_epoch, inst.configuration_revision)
+	if !applied {
+		delete(next.stop_reason)
+		// The row changed (possibly a new run): never put an old run's reason back.
+		stop_instance_withdraw_reason(service, inst.agent_instance_id, reason, "")
+		if save_err.code == .None do save_err = domain.domain_error(.Conflict, "instance changed before stop")
+		return {}, false, save_err
+	}
+	saved.stop_reason = next.stop_reason
+	command := task_stop_command(inst.bridge_id, inst.agent_instance_id, reason, inst.run_count)
+	defer delete(command.command_id)
+	defer delete(command.body_json)
+	if sent, send_err := project_service.bridge_command_send_runtime(service.bridge_command_sink, command); !sent {
+		// Restore only the status this call wrote, on a fresh read of the same
+		// run, so a status report that landed meanwhile is kept.
+		if fresh, found, _ := iface.agent_get_instance(service.agents, inst.agent_instance_id); found {
+			if fresh.runtime_status == "stopping" && fresh.run_count == inst.run_count && fresh.launch_epoch == inst.launch_epoch {
+				restore := fresh
+				restore.runtime_status = inst.runtime_status
+				restore.updated_at = platform.clock_now(service.clock)
+				if put_back, restored, _ := iface.agent_save_instance_guarded(service.agents, restore, fresh.run_count, fresh.launch_epoch, fresh.configuration_revision); restored && put_back.runtime_transport != fresh.runtime_transport {
+					delete(put_back.runtime_transport)
+				}
+			}
+			domain.agent_instance_destroy(&fresh)
+		}
+		stop_instance_withdraw_reason(service, inst.agent_instance_id, reason, inst.stop_reason)
+		return {}, false, send_err
+	}
+	reconfiguration_cancel_waiting_locked(service, string(inst.owner_user_id), inst.agent_instance_id)
+	return saved, true, {}
+}
+
+// Withdraw a stop reason this call wrote, only while the row still carries it.
+@(private = "file")
+stop_instance_withdraw_reason :: proc(service: ^Agent_Service, instance_id: string, written: Stop_Reason, previous: string) {
+	current, found, _ := iface.agent_get_instance(service.agents, instance_id)
+	if !found do return
+	defer domain.agent_instance_destroy(&current)
+	if current.stop_reason == string(written) do _, _ = iface.agent_set_stop_reason(service.agents, instance_id, previous)
 }
 
 // An explicit stop is confirmed by the Bridge before publishing stopped or

@@ -743,7 +743,10 @@ notify_agent_message_checked :: proc(s:^Content_Service, c:domain.Chat_Conversat
 	if s==nil || s.agents==nil || s.bridge_command_sink.send_runtime_command==nil do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
 	inst,ok,_:=iface.agent_get_instance(s.agents,c.agent_instance_id)
 	if !ok || inst.bridge_id=="" do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
-	if expected!=nil && (!message_delivery_assignment_matches(inst, expected^) || inst.startup_status!="ready" || inst.stopped_by!="" || inst.stop_reason!="") do return false,domain.domain_error(.Conflict,"message assignment changed")
+	// A stop fences delivery only while it applies to this run (stopping or a
+	// user stop). stop_reason alone is history: it survives until the next run
+	// and must never make a running, ready agent deaf.
+	if expected!=nil && (!message_delivery_assignment_matches(inst, expected^) || inst.startup_status!="ready" || inst.stopped_by!="" || inst.runtime_status=="stopping") do return false,domain.domain_error(.Conflict,"message assignment changed")
 	command_id:=platform.generate_id(s.ids,"cmd_")
 	sndr_dn:=sender_display_name
 	if sndr_dn=="" && sender_instance_id!="" && sender_instance_id!="user" {

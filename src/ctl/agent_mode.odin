@@ -758,6 +758,7 @@ ctl_agentmode_chat_fetch :: proc(endpoint, token, action: string, args: []string
 		receiver_only = false
 		include_outgoing = true
 		include_debug = true
+		mark_read = false // a history view is observation, not consumption
 	}
 	
 	if has_flag(args, "--include-outgoing") do include_outgoing = true

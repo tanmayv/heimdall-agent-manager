@@ -701,6 +701,9 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 	include_outgoing := strings.contains(params, "\"include_outgoing\":true") || strings.contains(params, "\"include_outgoing\": true")
 	include_debug := strings.contains(params, "\"include_debug\":true") || strings.contains(params, "\"include_debug\": true")
 	mark_read := default_mark_read ? (!strings.contains(params, "\"mark_read\":false") && !strings.contains(params, "\"mark_read\": false")) : (strings.contains(params, "\"mark_read\":true") || strings.contains(params, "\"mark_read\": true"))
+	// Reading another agent's conversation is observation, never consumption:
+	// marking its rows read would hide live input from that agent's queue.
+	if effective_instance_id != inst.agent_instance_id do mark_read = false
 
 	filter := content_service.Agent_Inbox_Filter{
 		oldest_first=jsonx.extract_bool(params,"oldest_first",false),
