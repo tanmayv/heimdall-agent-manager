@@ -503,8 +503,19 @@ test_retention_batch_pages_many_settled_cards :: proc(t: ^testing.T) {
 	r.w.check_budget = 0 // production default
 	r.w.max_batches = 1
 	N :: 450
-	for i in 0 ..< N {
-		_ = rt_task_card(t, &r, fmt.tprintf("task_bulk_%03d", i), domain.CARD_STATUS_ACCEPTED, .Completed)
+	// All seed writes commit once. The timed path still uses its own normal
+	// SQLite transaction for each batch.
+	{
+		uow, opened, open_err := iface.unit_of_work_begin(&r.h.factory)
+		if !testing.expect(t, opened, open_err.message) do return
+		committed := false
+		defer if !committed do iface.unit_of_work_rollback(&uow)
+		for i in 0 ..< N {
+			_ = rt_task_card(t, &r, fmt.tprintf("task_bulk_%03d", i), domain.CARD_STATUS_ACCEPTED, .Completed)
+		}
+		committed = true // Commit consumes the UoW even on error.
+		ok, err := iface.unit_of_work_commit(&uow)
+		if !testing.expect(t, ok, err.message) do return
 	}
 	total, batches := 0, 0
 	for _ in 0 ..= N {
