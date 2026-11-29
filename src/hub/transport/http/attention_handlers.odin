@@ -12,7 +12,7 @@ import card_service "odin_test:hub/service/card"
 // time range, and a counts-only read for the always-visible bar. Served by the
 // card service; mounted on Card_Handlers.
 //
-//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|agent_blocker|snoozed
+//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|approval|agent_blocker|snoozed
 //
 // agent_blocker items are live agent blockers (permission prompts / terminal
 // prompts) merged in at read time from the agent service's in-memory map.
@@ -190,14 +190,23 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 			plan_count: int,
 			plan_stale: bool,
 			memory_group: string `json:"memory_group,omitempty"`,
-			question_group: ^contracts.Multi_Question_Group `json:"question_group,omitempty"`,
 			question_options: []contracts.Chat_Question_Option `json:"question_options,omitempty"`,
+			operation_labels: []string `json:"operation_labels,omitempty"`,
 		}{item.type, item.ask.headline, item.sealed_title if light else "", item.ask.gist, item.ask.options, item.ask.recommended, item.ask.links, item.ask.shots,
-		  item.plan_refs, item.plan_count, item.plan_stale, item.memory_group, item.question_group, item.question_options}
+		  item.plan_refs, item.plan_count, item.plan_stale, item.memory_group, item.question_options, item.operation_labels}
 		wire, _ := json.marshal(display, allocator = context.temp_allocator)
 		if len(wire) > 2 {
 			strings.write_byte(b, ',')
 			strings.write_string(b, string(wire[1:len(wire)-1]))
+		}
+		if item.question_group != nil {
+			// Marshal the group value; a non-nil pointer is not supported by
+			// the pinned JSON encoder and would suppress all display fields.
+			group, err := json.marshal(item.question_group^, allocator = context.temp_allocator)
+			if err == nil {
+				strings.write_string(b, `,"question_group":`)
+				strings.write_string(b, string(group))
+			}
 		}
 	}
 	strings.write_byte(b, '}')

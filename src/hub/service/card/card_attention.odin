@@ -77,6 +77,7 @@ Attention_Item :: struct {
 	memory_group: string, // stable across pages; member IDs remain in action_refs
 	question_group: ^contracts.Multi_Question_Group, // sealed labels and text from the chat source
 	question_options: []contracts.Chat_Question_Option,
+	operation_labels: []string,
 }
 
 Attention_Result :: struct {
@@ -112,7 +113,7 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	window, all_time, range_ok := attention_range_duration(range_label)
 	if !range_ok do return {}, domain.domain_error(.Validation_Failed, "since must be one of 6h, 24h, 7d, all")
 	if kind != "" && kind != domain.CARD_KIND_MESSAGE && kind != domain.CARD_KIND_TASK && kind != domain.CARD_KIND_MEMORY && kind != domain.CARD_KIND_APPROVAL && kind != ATTENTION_KIND_AGENT_BLOCKER && kind != ATTENTION_FILTER_SNOOZED {
-		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, agent_blocker or snoozed")
+		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, approval, agent_blocker or snoozed")
 	}
 
 	if filters.limit < 0 || filters.limit > ATTENTION_MAX_PAGE_SIZE || len(filters.chain_id) > 256 || len(filters.instance_id) > 256 {

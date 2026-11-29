@@ -5,6 +5,7 @@ import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
 import card_service "odin_test:hub/service/card"
 
 // Golden wire contract for the attention API, one item per provider. The UI
@@ -127,4 +128,65 @@ test_attention_light_wire_keeps_actions_without_legacy_or_plan_text :: proc(t: ^
 	compat := strings.builder_make(context.temp_allocator)
 	write_attention_item_json(&compat, item)
 	testing.expect(t, strings.contains(strings.to_string(compat), "legacy audit text"), "default response preserves legacy fields")
+}
+
+@(test)
+test_attention_legacy_action_shorthands_keep_display_labels :: proc(t: ^testing.T) {
+	f: MQ_HTTP_Fixture
+	mq_http_open(t, &f, "attention_action_shorthands")
+	defer mq_http_base_close(f.base)
+	card_impl: sqlite.Card_Repo_SQLite
+	repo := sqlite.new_card_repository(&card_impl, &f.base.conn)
+	attention_impl: sqlite.Attention_Repo_SQLite
+	attention := sqlite.new_attention_repository(&attention_impl, &f.base.conn)
+	svc := card_service.new_card_service(cards = &repo, projects = nil, taskchains = nil, content = &f.svc, clock = &f.base.clock, ids = &f.base.ids)
+	card_service.init_attention(&svc, &attention)
+	f.agent_handlers.cards = &svc
+	// Exact unlabelled operation shapes from installed ham-ctl action create.
+	for payload in ([]string{
+		`{"agent_instance_id":"inst_mq","params":{"title":"Approve release notes","operations":[{"op":"memory.approve","memory_id":"mem_release"}]}}`,
+		`{"agent_instance_id":"inst_mq","params":{"title":"Track the follow-up","operations":[{"op":"issue.create","title":"Track the follow-up"}]}}`,
+	}) {
+		req := mq_http_req(f.base, "/api/v1/agent-actions/cards/create", payload)
+		req.headers = {{name = "Authorization", value = strings.concatenate({"Bearer ", f.base.bridge_token}, context.temp_allocator)}}
+		res := agent_action_card_create_handler(&f.agent_handlers, req)
+		if !testing.expectf(t, res.status == 201, "legacy create: %s", res.body) do return
+		testing.expect(t, !strings.contains(res.body, `"label":`), "create does not rewrite operations")
+	}
+	handlers := Card_Handlers{auth = &f.base.auth_svc, cards = &svc, clock = &f.base.clock}
+	req := mq_http_req(f.base, "/api/v1/attention", "")
+	req.method = "GET"
+	req.query = "since=all&kind=approval&view=light"
+	res := attention_handler(&handlers, req)
+	testing.expect_value(t, res.status, 200)
+	testing.expect(t, strings.contains(res.body, `"approval":2`) &&
+		strings.contains(res.body, `"operation_labels":["Approve the memory"]`) &&
+		strings.contains(res.body, `"operation_labels":["Create an issue"]`), "light view includes both proposals with plain labels")
+}
+
+@(test)
+test_attention_grouped_question_light_serializes_sealed_controls :: proc(t: ^testing.T) {
+	f: MQ_HTTP_Fixture
+	mq_http_open(t, &f, "attention_group_wire")
+	defer mq_http_base_close(f.base)
+	card_impl: sqlite.Card_Repo_SQLite
+	repo := sqlite.new_card_repository(&card_impl, &f.base.conn)
+	attention_impl: sqlite.Attention_Repo_SQLite
+	attention := sqlite.new_attention_repository(&attention_impl, &f.base.conn)
+	svc := card_service.new_card_service(cards = &repo, projects = nil, taskchains = nil, content = &f.svc, clock = &f.base.clock, ids = &f.base.ids)
+	card_service.init_attention(&svc, &attention)
+	source := mq_http_source(t, &f)
+	if !testing.expect(t, source.message_id != "", "chat question saved") do return
+	projected, perr := card_service.project_message_card(&svc, source.owner_user_id, source.sender_agent_instance_id)
+	if !testing.expect(t, projected, perr.message) do return
+	handlers := Card_Handlers{auth = &f.base.auth_svc, cards = &svc, clock = &f.base.clock}
+	req := mq_http_req(f.base, "/api/v1/attention", "")
+	req.method = "GET"
+	req.query = "since=all&kind=message&view=light"
+	res := attention_handler(&handlers, req)
+	testing.expect_value(t, res.status, 200)
+	testing.expect(t, strings.contains(res.body, `"type":"answer"`) &&
+		strings.contains(res.body, `"question_group":`) &&
+		strings.contains(res.body, `"id":"stage"`) &&
+		!strings.contains(res.body, "Staging"), "light wire keeps grouped controls and sealed labels")
 }

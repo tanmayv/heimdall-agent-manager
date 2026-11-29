@@ -2,7 +2,7 @@ package card
 
 import "core:encoding/json"
 import "core:fmt"
-import "core:strings"
+import "core:slice"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -28,7 +28,6 @@ project_linked_question :: proc(s: ^Card_Service, task: domain.Task, source: str
 	raw, marshal_err := json.marshal(refs, allocator = context.temp_allocator)
 	if marshal_err != nil do return false, domain.domain_error(.Internal_Error, "failed to encode question reference")
 	card.action_refs_json = string(raw)
-	card.source_marker = strings.concatenate({"question|", source, "|", card.source_marker}, context.temp_allocator)
 	return true, {}
 }
 
@@ -43,14 +42,14 @@ attach_chat_question :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^Att
 	item.ask = contracts.user_ask_fallback("Answer the agent", msg.body)
 	if domain.is_vault_armored(msg.body) {
 		item.sealed_title = msg.body
-		item.ask.gist = []string{"The agent is waiting for your reply."}
+		item.ask.gist[0] = "The agent is waiting for your reply."
 	}
-	item.ask.links = []contracts.User_Ask_Link{{label = "Chat", ref = fmt.tprintf("chat:%s", msg.conversation_id)}}
+	item.ask.links = slice.clone([]contracts.User_Ask_Link{{label = "Chat", ref = fmt.tprintf("chat:%s", msg.conversation_id)}}, context.temp_allocator)
 	if item.card.kind == domain.CARD_KIND_TASK {
-		item.ask.links = []contracts.User_Ask_Link{
+		item.ask.links = slice.clone([]contracts.User_Ask_Link{
 			{label = "Chat", ref = fmt.tprintf("chat:%s", msg.conversation_id)},
 			{label = "Ticket", ref = fmt.tprintf("task:%s", attention_json_field(item.card.action_refs_json, "task_id"))},
-		}
+		}, context.temp_allocator)
 	}
 	if msg.message_type == "multi_question" {
 		w, ok := content.attention_question_group(msg)

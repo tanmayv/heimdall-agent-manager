@@ -298,3 +298,79 @@ test_linked_quick_reply_reuses_sealed_chat_answer :: proc(t: ^testing.T) {
 	row, _, _ := iface.taskchain_get_task(&h.tasks, task.task_id)
 	testing.expect(t, row.blocked_on_json == "", "chat quick reply settles the linked block")
 }
+
+phq_open_link :: proc(t: ^testing.T, h: ^Projector_Harness) -> (domain.Task, domain.Chat_Message, bool) {
+	ph_open(t, h, "linked_question_state", in_memory = true)
+	phq_wire(h)
+	phq_inst(t, h, "inst_q")
+	ph_conversation(t, h, "chat_q", "inst_q")
+	task := phq_task(t, h, "task_q")
+	phq_save_lease(t, h, "lease_q", "inst_q", task.task_id)
+	source := phq_source(t, h, "msg_q", "inst_q", "chat_q")
+	blocked, ok, err := phq_block(h, "inst_q", source.message_id)
+	return blocked, source, testing.expectf(t, ok, "bind exact source: %s", err.message)
+}
+
+@(test)
+test_linked_question_dismissal_survives_fallback_but_not_new_block :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	task, source, ok := phq_open_link(t, &h)
+	defer ph_close(&h)
+	if !ok do return
+	id := attention_task_card_id(task.task_id)
+	old, found := ph_card(t, &h, id)
+	if !testing.expect(t, found, "linked card exists") do return
+	_, discarded, derr := discard_card(&h.svc, ph_auth(), id)
+	if !testing.expect(t, discarded, derr.message) do return
+	raw, _ := json.marshal(phq_submission(), allocator = context.temp_allocator)
+	_, answered, aerr := accept_card(&h.svc, ph_auth(), id, {expected_message_id = source.message_id, question_answer_json = string(raw)})
+	testing.expect(t, !answered && aerr.code == .Question_Stale, "discarded card refuses a chat answer")
+	page, _ := list_attention(&h.svc, ph_auth(), "all", "", true)
+	testing.expect_value(t, len(page.items), 0)
+	ph_message(t, &h, "msg_newer", "chat_q", "inst_q", "agent_to_user", PHQ_NOW, "{}")
+	fallback, _ := ph_card(t, &h, id)
+	testing.expect_value(t, fallback.status, domain.CARD_STATUS_DISCARDED)
+	testing.expect(t, fallback.source_marker == old.source_marker && attention_json_field(fallback.action_refs_json, "message_id") == "", "same block, native controls, same dismissal")
+
+	next := task
+	next.blocked_on_json = `{"kind":"user","reason":"Choose a different target","since_ms":2}`
+	ph_save_task(t, &h, next)
+	reopened, _ := ph_card(t, &h, id)
+	testing.expect(t, reopened.status == domain.CARD_STATUS_PENDING && reopened.source_marker != old.source_marker, "a genuinely new block reopens the card")
+	res, accepted, err := mark_card_accepted(&h.svc, old)
+	testing.expect(t, accepted && err.code == .None && res.status == domain.CARD_STATUS_PENDING && res.source_marker == reopened.source_marker, "late accept of old block leaves replacement pending")
+}
+
+@(test)
+test_linked_question_snooze_survives_fallback :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	task, _, ok := phq_open_link(t, &h)
+	defer ph_close(&h)
+	if !ok do return
+	id := attention_task_card_id(task.task_id)
+	wake :: "2099-11-01T00:00:00Z"
+	_, snoozed, serr := snooze_card(&h.svc, ph_auth(), id, wake)
+	if !testing.expect(t, snoozed, serr.message) do return
+	ph_message(t, &h, "msg_newer", "chat_q", "inst_q", "user_to_agent", PHQ_NOW, "{}")
+	fallback, _ := ph_card(t, &h, id)
+	testing.expect(t, fallback.status == domain.CARD_STATUS_SNOOZED && fallback.snooze_until == wake && attention_json_field(fallback.action_refs_json, "message_id") == "", "same block retains its snooze as controls switch")
+}
+
+@(test)
+test_coordinator_unblock_retires_linked_question :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	task, source, ok := phq_open_link(t, &h)
+	defer ph_close(&h)
+	if !ok do return
+	phq_inst(t, &h, "inst_coord")
+	chain, found, _ := iface.taskchain_get_chain(&h.tasks, task.chain_id)
+	if !testing.expect(t, found, "find the owning chain") do return
+	chain.coordinator_agent_instance_id = "inst_coord"
+	_, saved, serr := iface.taskchain_save_chain(&h.tasks, chain)
+	if !testing.expect(t, saved, serr.message) do return
+	after, cleared, cerr := taskv2.task_answer(&h.engine, task, {kind = taskv2.ACTOR_COORDINATOR, id = "inst_coord"}, "Proceed with staging")
+	if !testing.expect(t, cleared && after.blocked_on_json == "", cerr.message) do return
+	testing.expect(t, !content.message_is_latest_visible(&h.content_svc, source), "the still-latest chat row is no longer eligible")
+	_, inserted, aerr := content.answer_questions(&h.content_svc, ph_auth(), source.conversation_id, source.message_id, phq_submission())
+	testing.expect(t, !inserted && aerr.code == .Question_Stale, "late chat answer conflicts after coordinator unblock")
+}

@@ -150,6 +150,7 @@ export type AttentionMemoryItem = AttentionItemBase & { kind: 'memory'; details:
 export type AttentionBlockerItem = AttentionItemBase & { kind: 'agent_blocker'; details: AttentionBlockerDetails; action_refs: AttentionBlockerRefs };
 export type AttentionApprovalItem = AttentionItemBase & {
   kind: 'approval';
+  operation_labels?: string[];
   details: Record<string, unknown>;
   action_refs: { chain_id?: string; task_id?: string; agent_instance_id?: string };
 };

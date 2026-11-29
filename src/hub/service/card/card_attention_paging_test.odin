@@ -319,3 +319,25 @@ test_attention_light_keeps_sealed_titles_for_cards_and_memory_members :: proc(t:
 		}
 	}
 }
+
+@(test)
+test_attention_approval_snooze_fences_same_second_cursor :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_approval_cursor", in_memory = true)
+	defer ph_close(&h)
+	h.clock = platform.Clock{now = proc(_: rawptr) -> string { return "2026-10-02T00:00:00Z" }}
+	for title in ([]string{"Approve the memory", "Create the issue"}) {
+		_, made, err := create_card(&h.svc, ph_auth(), {title = title, provider = domain.CARD_PROVIDER_CURATOR_LLM})
+		if !testing.expect(t, made, err.message) do return
+	}
+	p1, e1 := list_attention(&h.svc, ph_auth(), "all", "", true, {light = true, limit = 1})
+	if !testing.expect(t, e1.code == .None && len(p1.items) == 1 && p1.next_cursor != "", "first page cuts between approvals") do return
+	seen := p1.items[0].card.card_id
+	_, snoozed, serr := snooze_card(&h.svc, ph_auth(), seen, "2026-10-03T00:00:00Z")
+	if !testing.expect(t, snoozed, serr.message) do return
+	p2, e2 := list_attention(&h.svc, ph_auth(), "all", "", true, {light = true, limit = 2, cursor = p1.next_cursor})
+	if !testing.expect(t, e2.code == .None, e2.message) do return
+	testing.expect(t, p2.restart_required, "changed approval requires a fresh traversal")
+	testing.expect_value(t, p2.counts.snoozed, 1)
+	testing.expect(t, len(p2.items) == 1 && p2.items[0].card.card_id != seen, "seen approval is not emitted again at snoozed rank")
+}

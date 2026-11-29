@@ -179,9 +179,6 @@ create_card_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		ttl_at           = json_string(req.body, "ttl_at"),
 	}
 
-	if domain.card_kind_for_provider(input.provider) == domain.CARD_KIND_APPROVAL && !card_service.validate_action_labels(raw_ops) {
-		return respond_error(domain.domain_error(.Validation_Failed, "each action operation requires a plain label"), req.request_id)
-	}
 	card, saved, err := card_service.create_card(h.cards, auth, input)
 	if !saved do return respond_error(err, req.request_id)
 

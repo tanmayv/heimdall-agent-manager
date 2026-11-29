@@ -41,4 +41,6 @@ retrieve its sealed body and answer metadata with
 
 The attention API lists generic action cards as `kind: "approval"`,
 `type: "approve"` and counts them under `approval`. Accept and reject still
-use the existing card endpoints and operation guards.
+use the existing card endpoints and operation guards. The read model carries
+plain `operation_labels` derived from the operation type when a legacy client
+did not send a display label.
