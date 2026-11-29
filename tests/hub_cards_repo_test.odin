@@ -20,7 +20,7 @@ test_hub_cards_repo_test :: proc(t: ^testing.T) {
 }
 
 main :: proc() {
-	db_path := "/tmp/cards_repo_test.db"
+	db_path := fmt.tprintf("%s/.cache/heimdall-tests/cards_repo_test-%d.db", os.get_env("HOME", context.temp_allocator), os.get_pid())
 	_ = os.remove(db_path)
 	defer _ = os.remove(db_path)
 

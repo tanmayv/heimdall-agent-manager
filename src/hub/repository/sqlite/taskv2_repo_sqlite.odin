@@ -407,7 +407,13 @@ task_attempt_facet_list_by_task_sqlite :: proc(ctx: rawptr, task_id: domain.Task
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(task_id)); bind_text(stmt, 2, string(owner_user_id))
 	out := make([dynamic]domain.Task_Attempt_Facet)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, facet_from_stmt(stmt))
+	// A truncated list would read as "no placement failures" and retire a card.
+	for {
+		step_rc := sqlite3_step(stmt)
+		if step_rc == SQLITE_DONE do break
+		if step_rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "attempt facet list failed")
+		append(&out, facet_from_stmt(stmt))
+	}
 	return out[:], domain.Domain_Error{}
 }
 

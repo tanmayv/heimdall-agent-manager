@@ -36,6 +36,27 @@ Attention_List_Pending_Memory_IDs_Proc :: proc(ctx: rawptr, owner_user_id: domai
 // re-projects each one so a stale card is retired.
 Attention_List_Live_Cards_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, provider: string) -> ([]domain.Card, domain.Domain_Error)
 
+// Settled_Card is the light row the retention policy judges: no text or JSON.
+Settled_Card :: struct {
+	card_id:       domain.Card_ID,
+	owner_user_id: domain.User_ID,
+	provider:      string,
+	kind:          string,
+	status:        string,
+	updated_at:    string,
+	source_marker: string,
+}
+
+// Attention_List_Settled_Cards_Proc lists settled (accepted, rejected,
+// discarded, resolved) cards of every owner with updated_at < cutoff, ordered by
+// (updated_at, card_id), strictly after the cursor, at most limit. Any read
+// error is returned as an error, never as a shorter list.
+Attention_List_Settled_Cards_Proc :: proc(ctx: rawptr, cutoff, after_updated_at, after_id: string, limit: int) -> ([]Settled_Card, domain.Domain_Error)
+
+// Attention_Delete_Settled_Card_Proc deletes card only while it is still settled
+// and its status, updated_at and source_marker are unchanged (compare-and-delete).
+Attention_Delete_Settled_Card_Proc :: proc(ctx: rawptr, card: Settled_Card) -> (deleted: bool, err: domain.Domain_Error)
+
 Attention_List_Owners_Proc :: proc(ctx: rawptr) -> ([]domain.User_ID, domain.Domain_Error)
 
 // ---- attention API reads ----
@@ -96,6 +117,8 @@ Attention_Repository :: struct {
 	list_pending_memory_ids:       Attention_List_Pending_Memory_IDs_Proc,
 	list_live_cards:               Attention_List_Live_Cards_Proc,
 	list_owners:                   Attention_List_Owners_Proc,
+	list_settled_cards:            Attention_List_Settled_Cards_Proc,
+	delete_settled_card:           Attention_Delete_Settled_Card_Proc,
 	list_cards:                    Attention_List_Cards_Proc,
 	list_snoozed_cards:            Attention_List_Snoozed_Cards_Proc,
 	count:                         Attention_Count_Proc,
@@ -145,6 +168,16 @@ attention_list_live_cards :: proc(r: ^Attention_Repository, owner: domain.User_I
 attention_list_owners :: proc(r: ^Attention_Repository) -> ([]domain.User_ID, domain.Domain_Error) {
 	if r == nil || r.list_owners == nil do return nil, attention_not_configured()
 	return r.list_owners(r.ctx)
+}
+
+attention_list_settled_cards :: proc(r: ^Attention_Repository, cutoff, after_updated_at, after_id: string, limit: int) -> ([]Settled_Card, domain.Domain_Error) {
+	if r == nil || r.list_settled_cards == nil do return nil, attention_not_configured()
+	return r.list_settled_cards(r.ctx, cutoff, after_updated_at, after_id, limit)
+}
+
+attention_delete_settled_card :: proc(r: ^Attention_Repository, card: Settled_Card) -> (bool, domain.Domain_Error) {
+	if r == nil || r.delete_settled_card == nil do return false, attention_not_configured()
+	return r.delete_settled_card(r.ctx, card)
 }
 
 attention_list_cards :: proc(r: ^Attention_Repository, owner: domain.User_ID, kind, cutoff, now: string, limit: int) -> ([]domain.Card, domain.Domain_Error) {
