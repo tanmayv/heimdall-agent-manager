@@ -20,7 +20,6 @@ import { recoverCardPlacement } from '../../services/attention/attentionActions'
 
 export type AttentionRange = '6h' | '24h' | '7d' | 'all';
 export type AttentionKind = 'message' | 'task' | 'memory' | 'agent_blocker';
-export const ATTENTION_RANGES: readonly AttentionRange[] = ['6h', '24h', '7d', 'all'];
 
 /** total = message + task + memory + agent_blocker (the bar pill); snoozed is separate and never in total. */
 export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; snoozed: number; agent_blocker: number };
@@ -111,13 +110,29 @@ export type AttentionBlockerDetails = {
   expires_at: string;
 };
 
-export type AttentionTaskRefs = { chain_id: string; task_id: string };
+export type AttentionTaskRefs = { chain_id: string; task_id: string; attempt_no?: number; block_id?: string; agent_instance_id?: string; recovery_path?: string };
 /** chain_id is '' for an instance outside any chain. */
 export type AttentionBlockerRefs = { agent_instance_id: string; chain_id: string; blocker_id: string };
 export type AttentionMemoryRefs = { memory_id: string; agent_instance_id: string; chain_id: string };
 export type AttentionMessageRefs = { conversation_id: string; agent_instance_id: string; message_id: string };
 
+export type AttentionPlanRef = { label: string; task_id: string; attempt_no: number; kind: 'plan' };
+export type AttentionOption = { id: string; label: string; hint?: string };
+export type AttentionLink = { label: string; ref: string };
+
 type AttentionItemBase = {
+  type?: 'approve' | 'answer' | 'allow' | 'fix';
+  headline?: string;
+  sealed_title?: string;
+  gist?: string[];
+  options?: AttentionOption[];
+  links?: AttentionLink[];
+  shots?: string[];
+  plan_refs?: AttentionPlanRef[];
+  plan_count?: number;
+  plan_stale?: boolean;
+  link_task_chains?: Record<string, string>;
+  memory_group?: string;
   card_id: string;
   provider: string;
   reason: string;
@@ -132,7 +147,7 @@ type AttentionItemBase = {
   rationale: string;
   primary_op: string | null;
   operations: Array<{ op: string; label?: string }>;
-  context: { chain_title: string; agent_name: string; project_name: string; scope?: AttentionScope };
+  context: { chain_id?: string; chain_title: string; agent_name: string; project_name: string; scope?: AttentionScope };
 };
 
 export type AttentionTaskItem = AttentionItemBase & { kind: 'task'; details: AttentionTaskDetails; action_refs: AttentionTaskRefs };
@@ -142,7 +157,15 @@ export type AttentionBlockerItem = AttentionItemBase & { kind: 'agent_blocker'; 
 export type AttentionItem = AttentionTaskItem | AttentionMessageItem | AttentionMemoryItem | AttentionBlockerItem;
 
 export type AttentionSummary = { since: AttentionRange; counts: AttentionCounts };
-export type AttentionResult = AttentionSummary & { items: AttentionItem[] };
+export type AttentionResult = AttentionSummary & { items: AttentionItem[]; nextCursor: string; restartRequired: boolean };
+export type AttentionPageArgs = {
+  since: AttentionRange;
+  kind?: AttentionKind | 'snoozed';
+  view?: 'light';
+  chainId?: string;
+  instanceId?: string;
+  cursor?: string;
+};
 
 export const EMPTY_ATTENTION_COUNTS: AttentionCounts = { total: 0, older: 0, message: 0, task: 0, memory: 0, snoozed: 0, agent_blocker: 0 };
 const EMPTY_COUNTS = EMPTY_ATTENTION_COUNTS;
@@ -159,14 +182,50 @@ export function normalizeAttentionItems(raw: any): AttentionItem[] {
   return raw
     .filter((item: any) =>
       item && typeof item.card_id === 'string' && (item.kind === 'task' || item.kind === 'message' || item.kind === 'memory' || item.kind === 'agent_blocker') &&
-      item.details && typeof item.details === 'object' && item.action_refs && typeof item.action_refs === 'object')
-    .map((item: any) => ({ ...item, snoozed: item.snoozed === true, snooze_until: typeof item.snooze_until === 'string' ? item.snooze_until : '' }));
+      item.action_refs && typeof item.action_refs === 'object')
+    .map((item: any) => ({ ...item, context: item.context ?? {}, details: item.details ?? {}, operations: item.operations ?? [], snoozed: item.snoozed === true, snooze_until: typeof item.snooze_until === 'string' ? item.snooze_until : '' }));
 }
 
-function attentionQuery(path: string, range: AttentionRange, kind?: AttentionKind) {
-  const params = new URLSearchParams({ since: range });
+function attentionQuery(path: string, { since, kind, view, chainId, instanceId, cursor }: AttentionPageArgs) {
+  const params = new URLSearchParams({ since });
   if (kind) params.set('kind', kind);
+  if (view) params.set('view', view);
+  if (chainId) params.set('chain_id', chainId);
+  if (instanceId) params.set('agent_instance_id', instanceId);
+  if (cursor) params.set('cursor', cursor);
   return cookieJsonFetch(`${path}?${params.toString()}`);
+}
+
+async function readAttentionPage(args: AttentionPageArgs): Promise<AttentionResult> {
+  const data = await attentionQuery('/attention', args);
+  return {
+    since: args.since,
+    counts: normalizeAttentionCounts(data?.counts),
+    items: normalizeAttentionItems(data?.items),
+    nextCursor: typeof data?.next_cursor === 'string' ? data.next_cursor : '',
+    restartRequired: data?.restart_required === true,
+  };
+}
+
+/** Placement observations stay off the light list and are loaded only on a ticket. */
+async function readTicketPlacement(chainId: string, taskId: string): Promise<AttentionTaskItem | null> {
+  if (!chainId || !taskId) return null;
+  for (let attempt = 0; attempt < 2; ++attempt) {
+    let cursor = '';
+    const visited = new Set<string>();
+    do {
+      const page = await readAttentionPage({ since: 'all', kind: 'task', chainId, cursor });
+      if (page.restartRequired) break;
+      const item = page.items.find((row): row is AttentionTaskItem =>
+        row.kind === 'task' && row.action_refs.task_id === taskId && row.details.attention === 'placement');
+      if (item) return item;
+      cursor = page.nextCursor;
+      if (!cursor) return null;
+      if (visited.has(cursor)) throw new Error('Placement page did not advance');
+      visited.add(cursor);
+    } while (cursor);
+  }
+  throw new Error('Placement changed while loading');
 }
 
 export const attentionApi = heimdallApi.injectEndpoints({
@@ -189,7 +248,7 @@ export const attentionApi = heimdallApi.injectEndpoints({
     getAttentionSummary: build.query<AttentionSummary, { since: AttentionRange }>({
       queryFn: async ({ since }) => {
         try {
-          const data = await attentionQuery('/attention/summary', since);
+          const data = await attentionQuery('/attention/summary', { since });
           return { data: { since: (data?.since || since) as AttentionRange, counts: normalizeAttentionCounts(data?.counts) } };
         } catch (error) {
           return { error: customQueryError(error) as any };
@@ -200,24 +259,21 @@ export const attentionApi = heimdallApi.injectEndpoints({
       // instead), so the cached value must outlive that pause.
       keepUnusedDataFor: 3600,
     }),
-    getAttention: build.query<AttentionResult, { since: AttentionRange; kind?: AttentionKind }>({
-      queryFn: async ({ since, kind }) => {
-        try {
-          const data = await attentionQuery('/attention', since, kind);
-          return {
-            data: {
-              since: (data?.since || since) as AttentionRange,
-              counts: normalizeAttentionCounts(data?.counts),
-              items: normalizeAttentionItems(data?.items),
-            },
-          };
-        } catch (error) {
-          return { error: customQueryError(error) as any };
-        }
+    getAttention: build.query<AttentionResult, AttentionPageArgs>({
+      queryFn: async (args) => {
+        try { return { data: await readAttentionPage(args) }; }
+        catch (error) { return { error: customQueryError(error) as any }; }
       },
       providesTags: [{ type: 'Attention' as const, id: 'ALL' }],
+    }),
+    getTicketPlacement: build.query<AttentionTaskItem | null, { chainId: string; taskId: string }>({
+      queryFn: async ({ chainId, taskId }) => {
+        try { return { data: await readTicketPlacement(chainId, taskId) }; }
+        catch (error) { return { error: customQueryError(error) as any }; }
+      },
+      providesTags: (_result, _error, { taskId }) => [{ type: 'Task', id: taskId }, { type: 'Attention', id: 'ALL' }],
     }),
   }),
 });
 
-export const { useGetAttentionSummaryQuery, useGetAttentionQuery, useRecoverPlacementMutation } = attentionApi;
+export const { useGetAttentionSummaryQuery, useGetAttentionQuery, useGetTicketPlacementQuery, useRecoverPlacementMutation } = attentionApi;

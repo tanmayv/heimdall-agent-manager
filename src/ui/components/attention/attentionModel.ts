@@ -20,7 +20,9 @@ export const DECK_TABS: ReadonlyArray<{ id: DeckTab; label: string }> = [
  * re-snoozing a snoozed one to a new time, brings it back in the Snoozed tab.
  */
 export function hideKey(item: AttentionItem): string {
-  return item.snoozed ? `${item.card_id}#snoozed@${item.snooze_until}` : item.card_id;
+  const guard = item.kind === 'task' ? item.action_refs.block_id || item.action_refs.attempt_no : undefined;
+  const version = guard ? `${item.card_id}#${guard}` : item.card_id;
+  return item.snoozed ? `${version}#snoozed@${item.snooze_until}` : version;
 }
 
 function inTab(item: AttentionItem, tab: DeckTab): boolean {

@@ -285,3 +285,8 @@ user_ask_fallback :: proc(title, summary_or_reason: string) -> User_Ask {
 	lines[0] = gist
 	return {v = USER_ASK_VERSION, headline = headline, gist = lines}
 }
+
+// Audit the same internal-token rule used when accepting a structured ask.
+user_ask_has_internal_reference :: proc(text: string) -> bool {
+	return ask_offending_token(text) != ""
+}

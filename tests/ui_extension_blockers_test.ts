@@ -234,13 +234,15 @@ test('no standalone permission card: only the attention surfaces render blockers
   assert.equal(fs.existsSync(`${root}/src/ui/components/extension/PermissionCards.tsx`), false);
   const pane = read('src/ui/components/workbench/AgentChatPane.tsx');
   assert.doesNotMatch(pane, /PermissionCards|InstancePermissionCards/);
-  const deck = read('src/ui/components/attention/AttentionDeck.tsx');
-  assert.match(deck, /current\.kind === 'agent_blocker'/);
-  assert.match(deck, /decideBlocker\(current, 'allow'\)/);
-  assert.match(deck, /'Open terminal'/);
-  const trayTsx = read('src/ui/components/attention/ActionTray.tsx');
-  assert.match(trayTsx, /kind: 'agent_blocker'/);
-  assert.match(trayTsx, /<ActionBlockerCard/);
+  for (const file of ['AttentionDeck', 'ActionTray']) {
+    assert.match(read(`src/ui/components/attention/${file}.tsx`), /<AttentionList/);
+  }
+  assert.match(read('src/ui/components/attention/AttentionList.tsx'), /<CompactAttentionCard/);
+  const compact = read('src/ui/components/attention/CompactAttentionCard.tsx');
+  assert.match(compact, /item\.kind === 'agent_blocker'/);
+  assert.match(compact, /decide\('allow'\)/);
+  assert.match(compact, /'Open terminal'/);
+  assert.match(compact, /scheduler\.recheckAfter\(hideKey\(item\), BLOCKER_RESOLVE_CONFIRM_MS\)/);
   const card = read('src/ui/components/attention/AgentBlockerCard.tsx');
   assert.match(card, /useResolveAgentBlockerMutation/);
   assert.match(card, /scheduler\.unsettle\(key\)/);

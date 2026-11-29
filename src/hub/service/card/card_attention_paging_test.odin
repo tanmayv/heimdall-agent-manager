@@ -73,6 +73,7 @@ test_attention_combines_chain_instance_and_memory_groups :: proc(t: ^testing.T) 
 	defer delete(r.items)
 	if !testing.expect(t, err.code == .None && len(r.items) == 4, err.message) do return
 	testing.expect_value(t, r.counts.message, 1)
+	for item in r.items do testing.expect_value(t, item.ctx.chain_id, string(PH_CHAIN))
 	testing.expect_value(t, r.counts.task, 1)
 	testing.expect_value(t, r.counts.memory, 2)
 	groups := attention_memory_groups(r.items)

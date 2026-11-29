@@ -48,6 +48,7 @@ ATTENTION_KIND_AGENT_BLOCKER :: agent_service.AGENT_BLOCKER_ATTENTION_KIND
 ATTENTION_MEMORY_WARN_BEFORE_EXPIRY :: 6 * time.Hour
 
 Attention_Item_Context :: struct {
+	chain_id: string, // routing and grouping only; never a display label
 	chain_title:  string, // may be vault ciphertext; the client decrypts
 	agent_name:   string,
 	project_name: string, // reserved; '' in v1
@@ -74,6 +75,7 @@ Attention_Item :: struct {
 	plan_count: int,
 	plan_stale: bool,
 	sealed_title: string, // opaque task or memory title, never plaintext
+	link_task_chains: map[string]string, // owned task-link routes, never display text
 	memory_group: string, // stable across pages; member IDs remain in action_refs
 }
 
@@ -177,7 +179,10 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	items := make([]Attention_Item, min(len(page), limit))
 	for &item, i in items do item = page[i].item
 	attention_attach_context(s, owner, items)
-	for &item in items do attention_attach_display(s, owner, &item, !filters.light)
+	for &item in items {
+		attention_attach_display(s, owner, &item, !filters.light)
+		if filters.light do attention_attach_task_link_routes(s, owner, &item)
+	}
 	result.items = items
 	return result, {}
 }
@@ -289,7 +294,7 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 			details_json = strings.to_string(d),
 			action_refs_json = strings.to_string(r),
 		},
-		reason = ATTENTION_REASON_PERMISSION if is_permission else ATTENTION_REASON_TERMINAL_PROMPT,
+		reason = ATTENTION_REASON_PERMISSION if is_permission else ATTENTION_REASON_TERMINAL_PROMPT if blk.kind == agent_service.AGENT_BLOCKER_KIND_TERMINAL_PROMPT else "startup",
 		// The agent is stalled until someone answers: always top of the deck.
 		urgency = ATTENTION_URGENCY_ERROR,
 	}
@@ -375,21 +380,25 @@ attention_attach_context :: proc(s: ^Card_Service, owner: domain.User_ID, items:
 		refs := item.card.action_refs_json
 		switch item.card.kind {
 		case domain.CARD_KIND_TASK:
-			item.ctx.chain_title = resolved.chain_title[attention_json_field(refs, "chain_id")]
+			item.ctx.chain_id = attention_json_field(refs, "chain_id")
+			item.ctx.chain_title = resolved.chain_title[item.ctx.chain_id]
 			// The assignee's name is snapshotted into details by the projector.
 			item.ctx.agent_name = attention_json_field(item.card.details_json, "assignee_name")
 		case domain.CARD_KIND_MESSAGE:
 			chain_id := resolved.conversation_chain[attention_json_field(refs, "conversation_id")]
+			item.ctx.chain_id = chain_id
 			item.ctx.chain_title = resolved.chain_title[chain_id]
 			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]
 			if item.ctx.agent_name == "" do item.ctx.agent_name = attention_json_field(item.card.details_json, "excerpt")
 		case domain.CARD_KIND_MEMORY:
-			item.ctx.chain_title = resolved.chain_title[attention_json_field(refs, "chain_id")]
+			item.ctx.chain_id = attention_json_field(refs, "chain_id")
+			item.ctx.chain_title = resolved.chain_title[item.ctx.chain_id]
 			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]
 			// The proposer's name is snapshotted too, for a since-deleted instance.
 			if item.ctx.agent_name == "" do item.ctx.agent_name = attention_json_field(item.card.details_json, "proposer_name")
 		case ATTENTION_KIND_AGENT_BLOCKER:
-			item.ctx.chain_title = resolved.chain_title[attention_json_field(refs, "chain_id")]
+			item.ctx.chain_id = attention_json_field(refs, "chain_id")
+			item.ctx.chain_title = resolved.chain_title[item.ctx.chain_id]
 			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]
 		}
 	}

@@ -335,7 +335,7 @@ export function Workspace({ focusMessageId, isMobile = false, leading, leadingWi
     if (!panel) return;
     const taskId = params.get('task') || params.get('taskId');
     // A ticket link resolves to the ticket's own tab, which needs the chain id.
-    if (taskId && !ctx.isResolved) return;
+    if ((taskId || panel === 'terminal') && !ctx.isResolved) return;
     const key = `${routeAgentInstanceId}:${params.toString()}`;
     if (consumedPanelRef.current === key) return;
     consumedPanelRef.current = key;
@@ -343,9 +343,10 @@ export function Workspace({ focusMessageId, isMobile = false, leading, leadingWi
       filePath: params.get('file') || params.get('path'),
       taskId,
       chainId: ctx.chainId,
+      agentInstanceId: ctx.agentInstanceId || routeAgentInstanceId,
     });
     if (content) dispatch(openAuxTab({ treeId: auxTreeId, content, hasChain }));
-  }, [auxTreeId, ctx.chainId, ctx.isResolved, dispatch, hasChain, routeAgentInstanceId]);
+  }, [auxTreeId, ctx.chainId, ctx.agentInstanceId, ctx.isResolved, dispatch, hasChain, routeAgentInstanceId]);
 
   const openAuxFromPane = useCallback(
     (paneAgentId: string, content: AuxContent, title?: string) => {

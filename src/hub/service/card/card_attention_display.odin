@@ -68,12 +68,16 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		item.type = "allow"
 		title = "Allow the agent's request"
 		if item.reason == ATTENTION_REASON_TERMINAL_PROMPT do title = "Open the agent terminal"
+		if item.reason == "startup" do title = "The agent needs help starting"
 		body = c.title
 	}
 	item.ask = contracts.user_ask_fallback(title, body)
 	switch c.kind {
 	case ATTENTION_KIND_AGENT_BLOCKER:
-		if item.reason == ATTENTION_REASON_TERMINAL_PROMPT {
+		if item.reason == "startup" {
+			item.ask.options = []contracts.User_Ask_Option{{id = "open", label = "Open agent"}}
+			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Open its chat to see how to continue."
+		} else if item.reason == ATTENTION_REASON_TERMINAL_PROMPT {
 			item.ask.options = []contracts.User_Ask_Option{{id = "open", label = "Open terminal"}}
 			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "The agent is waiting for terminal input."
 		} else {
@@ -144,7 +148,7 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 		item.type = "fix"
 		body = "The coordinator needs your help to recover this task."
 	}
-	raw := ""
+	raw, legacy_shots_facet := "", ""
 	switch {
 	case task.kind == .Gate && item.type == "approve":
 		body = jsonx.extract_string(task.brief_json, "prompt", body, true, context.temp_allocator)
@@ -180,6 +184,9 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 			item.plan_refs = []Attention_Plan_Ref{{label = "Plan", task_id = task.task_id, attempt_no = task.attempt_no, kind = taskv2.FACET_PLAN}}
 			item.plan_count = 1
 		}
+		if !legacy && raw == "" {
+			if artifacts, ok := taskv2.get_facet(eng, task, task.attempt_no, taskv2.FACET_ARTIFACTS); ok do legacy_shots_facet = artifacts.body_json
+		}
 		if raw == "" || legacy {
 			if handoff, ok := taskv2.get_facet(eng, task, task.attempt_no, taskv2.FACET_HANDOFF); ok {
 				summary := jsonx.extract_string(handoff.body_json, "summary", "", true, context.temp_allocator)
@@ -191,12 +198,14 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 	if raw != "" {
 		if ask, why := contracts.user_ask_parse(raw); why == "" {
 			item.ask = ask
+			item.sealed_title = "" // The authored headline takes precedence over the fallback title.
 			return
 		}
 	}
 	links := item.ask.links
 	item.ask = contracts.user_ask_fallback(title, body)
 	item.ask.links = links
+	if !legacy && item.type == "approve" && task.kind != .Gate do item.ask.shots = attention_legacy_shots(legacy_shots_facet, body)
 	if item.type == "approve" && !item.plan_stale {
 		item.ask.options = []contracts.User_Ask_Option{{id = "approve", label = "Approve"}, {id = "request_changes", label = "Request changes"}}
 	}
@@ -247,4 +256,19 @@ attention_memory_groups :: proc(items: []Attention_Item) -> []Attention_Memory_G
 	}
 	for &group, i in groups do group.members = members[i][:]
 	return groups[:]
+}
+
+
+@(private)
+attention_attach_task_link_routes :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^Attention_Item) {
+	if s.taskchains == nil do return
+	for link in item.ask.links {
+		if !strings.has_prefix(link.ref, "task:") do continue
+		id := link.ref[len("task:"):]
+		if id == attention_json_field(item.card.action_refs_json, "task_id") do continue
+		t, found, err := iface.taskchain_get_task(s.taskchains.repo, domain.Task_ID(id))
+		if err.code != .None || !found || t.owner_user_id != owner do continue
+		if item.link_task_chains == nil do item.link_task_chains = make(map[string]string, context.temp_allocator)
+		item.link_task_chains[id] = string(t.chain_id)
+	}
 }

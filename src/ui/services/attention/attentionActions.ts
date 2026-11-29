@@ -52,16 +52,3 @@ export const cancelTask = (refs: AttentionTaskRefs, keepalive: boolean) =>
 
 export const markConversationRead = (conversationId: string, keepalive: boolean) =>
   send(`/chats/${enc(conversationId)}/read`, 'POST', {}, keepalive);
-
-/**
- * Hands the review to a durable agent: it becomes the task's named reviewer and
- * the user's approval is no longer required. The hub re-gates the task on
- * that edit (stale review leases are replaced, the reviewer is matched), so no
- * separate reconcile is needed; the user's card retires server-side.
- */
-export const assignReviewerAgent = async (refs: AttentionTaskRefs, agent: { agentId: string; displayName: string }, keepalive: boolean) => {
-  await send(`/task-chains/${enc(refs.chain_id)}/tasks/${enc(refs.task_id)}`, 'PATCH', {
-    reviewers: [agent.agentId],
-    requires_user_approval: false,
-  }, keepalive);
-};

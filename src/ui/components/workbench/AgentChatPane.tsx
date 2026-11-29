@@ -181,6 +181,7 @@ import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
 import { appendArtifactLinks } from '../../utils/artifactUpload';
+import { CardName } from '../attention/CompactAttentionCard';
 import { ActionTray, NeedYouPill, useActionTrayItems, useSendTrayMode } from '../attention/ActionTray';
 import {
   INITIAL_TRAY_STATE,
@@ -1175,7 +1176,7 @@ export function AgentChatPane({
   // the agent instance without one) replace the composer with the action tray.
   // Answer / Request changes borrow the composer with their own draft
   // (`trayDraft`), so the persisted chat draft is never touched.
-  const trayItemList = useActionTrayItems(
+  const { items: trayItemList, next: trayNext, paging: trayPaging, pageError: trayPageError } = useActionTrayItems(
     { chainId, agentInstanceId },
     { skip: isAuxSubagent || !agentInstanceId },
   );
@@ -3278,7 +3279,7 @@ export function AgentChatPane({
                   <span className="min-w-0 flex-1 truncate">
                     {TRAY_MODE_COPY[trayMode.kind].banner}{' '}
                     <strong className="font-semibold">
-                      <VaultText value={trayModeItem.title} fallback="this task" />
+                      <CardName value={trayModeItem.sealed_title || trayModeItem.headline} fallback="this ticket" refs={Object.values(trayModeItem.action_refs)} />
                     </strong>
                   </span>
                   <button
@@ -4070,6 +4071,9 @@ export function AgentChatPane({
             >
               <ActionTray
                 items={trayItemList}
+                next={trayNext}
+                paging={trayPaging}
+                pageError={trayPageError}
                 mobile={isMobile}
                 onShowComposer={() => {
                   dispatchTray({ type: 'show_composer' });

@@ -29,15 +29,16 @@ test('review tray shows no verification surface, even for legacy verify records'
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { makeVaultStore } = await import('./helpers/vaultEndpointHarness.ts');
   const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
-  const { ActionTaskCard } = await import('../src/ui/components/attention/ActionTaskCard.tsx');
+  const { CompactAttentionCard } = await import('../src/ui/components/attention/CompactAttentionCard.tsx');
+  const { createActionScheduler } = await import('../src/ui/services/attention/actionScheduler.ts');
   const store = await makeVaultStore();
-  // A card and attempt recorded before removal: skip reason and a verify facet.
-  const item = taskItem('legacy', { skip_verify_reason: 'Runner unavailable.' });
+  const item = taskItem('legacy', { skip_verify_reason: 'Runner unavailable.' }, {
+    type: 'approve', headline: 'Review the endpoint', gist: ['Implemented the endpoint.'],
+  });
   const args = { chainId: 'chain_a', taskId: 'task_legacy', attemptNo: 1 };
-  await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskFacet', { ...args, kind: 'handoff' }, { facet: { summary: 'Implemented the endpoint.', skip_verify_reason: 'Runner unavailable.' } }));
   await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskFacet', { ...args, kind: 'verify' }, { facet: { exit_code: 0, command: 'npm test' } }));
-  const html = renderToStaticMarkup(React.createElement(Provider, { store, children: React.createElement(ActionTaskCard, {
-    item, mobile: true, active: true, now: Date.now(), footer: null,
+  const html = renderToStaticMarkup(React.createElement(Provider, { store, children: React.createElement(CompactAttentionCard, {
+    members: [item], scheduler: createActionScheduler(), now: Date.now(),
   }) }));
   assert.match(html, /Implemented the endpoint\./);
   assert.doesNotMatch(html, /verif/i);
@@ -182,6 +183,7 @@ test('chat tray Start agent stays visible with an inline failure and retry', asy
   const { Provider } = await import('react-redux');
   const { makeVaultStore } = await import('./helpers/vaultEndpointHarness.ts');
   const { ActionTray } = await import('../src/ui/components/attention/ActionTray.tsx');
+  const { createActionScheduler } = await import('../src/ui/services/attention/actionScheduler.ts');
   const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const saved: any = {};
@@ -198,21 +200,21 @@ test('chat tray Start agent stays visible with an inline failure and retry', asy
   const store = await makeVaultStore();
   const root = createRoot(dom.window.document.getElementById('root')!);
   const item = taskItem('start', { attention: 'blocked', badge: 'agent_not_running', block_id: 'b1' }, {
-    primary_op: 'agent.start', operations: [{ op: 'agent.start', label: 'Start agent' }], rationale: 'worker on bridge b is stopped',
+    type: 'fix', headline: 'Start the agent', gist: ['The agent has stopped.'], primary_op: 'agent.start', operations: [{ op: 'agent.start', label: 'Start agent' }], rationale: 'worker on bridge b is stopped',
   });
   const q = (id: string) => dom.window.document.querySelector('[data-debug-id="' + id + '"]') as HTMLElement | null;
   try {
     await act(async () => { root.render(React.createElement(Provider, { store, children: React.createElement(ActionTray, {
-      items: [item], mobile: true, onShowComposer: () => {}, onStartMode: () => { throw new Error('Start must not borrow composer'); },
+      items: [item], scheduler: createActionScheduler(), mobile: true, onShowComposer: () => {}, onStartMode: () => { throw new Error('Start must not borrow composer'); },
     }) })); });
-    assert.ok(q('action-tray-start-agent-crd_start'));
+    assert.ok(q('attention-card-crd_start-start'));
     assert.equal(q('action-tray-answer'), null);
-    assert.match(dom.window.document.body.textContent || '', /worker on bridge b is stopped/);
-    await act(async () => { q('action-tray-start-agent-crd_start')!.click(); });
-    assert.match(q('action-tray-start-agent-error-crd_start')!.textContent || '', /bridge offline/);
-    assert.ok(q('action-tray-card-blocked'));
-    await act(async () => { q('action-tray-start-agent-crd_start')!.click(); });
-    assert.equal(q('action-tray-start-agent-error-crd_start'), null);
+    assert.match(dom.window.document.body.textContent || '', /The agent has stopped/);
+    await act(async () => { q('attention-card-crd_start-start')!.click(); });
+    assert.match(dom.window.document.body.textContent || '', /Could not complete the action/);
+    assert.ok(q('attention-card-crd_start'));
+    await act(async () => { q('attention-card-crd_start-start')!.click(); });
+    assert.equal(q('attention-card-crd_start'), null);
     assert.equal(requests, 2);
   } finally {
     await act(async () => root.unmount());

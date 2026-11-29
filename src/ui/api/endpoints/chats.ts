@@ -40,7 +40,7 @@ function timeLabel(unixMs: number): string {
   return unixMs > 0 ? new Date(unixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
 }
 
-function extractMessageArtifactIds(message: any): string[] | undefined {
+export function extractMessageArtifactIds(message: any): string[] | undefined {
   const seen = new Set<string>();
   const out: string[] = [];
   const push = (value: any) => {
