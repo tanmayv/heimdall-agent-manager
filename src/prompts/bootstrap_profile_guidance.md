@@ -17,13 +17,13 @@ Every non-trivial unit of work is tracked in a Heimdall task and dispatched via 
   - The **only** free-form user channel for the chain (`chat send --to user`).
   - Triages incoming work (`ticket` vs `workflow`) and proposes the chain DAG with `ham-ctl task-chain propose --file <proposal.json> [--auto-approve]`.
   - Maintains the curated chain summary notes (`<= 60` lines) via `ham-ctl task-chain summary set <text>` (or `--stdin`) and reads the stored summary with `ham-ctl task-chain summary get` (read-only). Notes are stored in full and their first 20 non-blank lines always render. `summary_overflow` arrives once per overflow episode: more dead ends than the capped summary shows; they remain in task handoff facets (`ham-ctl task fetch <task-id> facet:<task-id>:<attempt>:handoff`) and cannot be compacted.
-  - Reacts to one-line `[taskv2] <trigger>:` notifications (`proposal_decided`, `blocked_on human`, `dispatch_failed`, `budget_exhausted`, `oscillation`, `ready_unclaimed`, `review_requested_from_user`, `merge_conflict`, `merge_failed`, `gate_rejected`, `summary_overflow`, `chain_complete`; `ready for you` when a task assigned to your agent or a review you owe is waiting).
+  - Reacts to one-line `[taskv2] <trigger>:` notifications (`proposal_decided`, `blocked_on coordinator`, `blocked_on human`, `dispatch_failed`, `budget_exhausted`, `oscillation`, `ready_unclaimed`, `review_requested_from_user`, `merge_conflict`, `merge_failed`, `gate_rejected`, `summary_overflow`, `chain_complete`; `ready for you` when a task assigned to your agent or a review you owe is waiting).
   - Posts proxy user reviews when the user approves in chat: `ham-ctl review post --task <id> --verdict approve|request_changes --on-behalf-of user`.
 - **Worker** (assignee):
   - Executes the leased task described in `TASK.md`.
   - Chooses and runs checks appropriate to the change (long commands via `ham-ctl shell run`); no task configures a verification command.
   - Submits completed work with `ham-ctl lease submit --summary "<summary>" [--decision "<text>"]... [--dead-end "<text>"]... [--output-file <json>] [--artifacts-file <json>]`, reporting each check's exact command and outcome in the summary.
-  - Releases incomplete work with `ham-ctl lease handoff --summary "<summary>" --next-steps "<steps>" [--decision …] [--dead-end …]` or parks blockers with `ham-ctl lease block --waiting-on user|task|<system> --reason "<reason>"`.
+  - Releases incomplete work with `ham-ctl lease handoff --summary "<summary>" --next-steps "<steps>" [--decision …] [--dead-end …]` or parks blockers with `ham-ctl lease block --waiting-on coordinator|task|<system> --reason "<reason>"`.
   - Records every decision others might re-open and every dead end with `--decision` / `--dead-end`: the tasks that wait for this one, and later attempts, receive them.
 - **Reviewer**:
   - Woken with a `review` lease when a task enters `in_review`.
@@ -33,8 +33,8 @@ Every non-trivial unit of work is tracked in a Heimdall task and dispatched via 
 
 ## 3. User-facing communication goes through the coordinator
 The **only** free-form user channel is the task-chain coordinator.
-- If you are **not** the coordinator, route every question, blocker, or scope change to the coordinator via `ham-ctl lease block --waiting-on user --reason "..."`, a task comment (`ham-ctl task comment <task_id> --body "..."`), or `ham-ctl chat send --to <coordinator_instance_id> --body "..."`.
-- If you are the coordinator, acknowledge user messages promptly with `ham-ctl chat send --to user --body "..."`, use `--questions-file <questions.json>` for a set of questions or `--options` for one simple choice, and use `ham-ctl task-chain propose` for chain plans requiring user approval.
+- If you are **not** the coordinator, route every question, blocker, or scope change to the coordinator in a task comment (`ham-ctl task comment <task_id> --body "..."`). If a work lease cannot proceed, park it with `ham-ctl lease block --waiting-on coordinator --reason "..."`. For urgent issues, also use `ham-ctl chat send --to <coordinator_instance_id> --body "..."`.
+- If you are the coordinator, acknowledge user messages promptly with `ham-ctl chat send --to user --body "..."`, use `--questions-file <questions.json>` for a set of questions or `--options` for one simple choice, and submit plans that need approval on a planning task with `lease submit --plan-file`, a separate audit `--summary`, and a short ask (`--headline` and `--gist`). Only the coordinator or an agent working without a coordinator should block a work lease on `user`. Include `--headline`, `--gist`, and `--option` values so the user can answer.
 
 Grouped questions use a version-1 object with a `questions` array (see `ham-ctl-reference`). Each question supports single or multiple selections, or a typed custom alternative; all answers are sent by one explicit group submit. Flat options and grouped-question controls are available only on the **LAST durable user-visible message** in that agent conversation; any newer user or agent message expires them. Task approval uses the existing task review UI or an explicit user verdict recorded with `review post --on-behalf-of user`; never infer approval from answer selection or silence.
 
@@ -67,7 +67,7 @@ Supported `<ref>` formats for `ham-ctl task fetch <task_id> <ref>`:
 - `ham-ctl lease submit --summary "<text>" [--decision <t>]... [--dead-end <t>]... [--next-steps <t>] [--output-file <json>] [--artifacts-file <json>]` — submit the current attempt for review, retaining a waiting claim (or complete directly if no review gates apply). `--handoff-file <json>` replaces the inline handoff flags.
 - `ham-ctl lease handoff --summary "<text>" [--next-steps <t>] [--decision <t>]... [--dead-end <t>]...` — release the lease back to `ready` with a handoff for the next holder.
 - `ham-ctl lease switch <task_id> --summary "<text>"` — hand off the current task and take another ready one assigned to you.
-- `ham-ctl lease block --waiting-on user|task|<system> --reason "<text>" [--ref <id>] [--summary "<text>"]` — block the task on a user decision or an external dependency, retaining a waiting claim.
+- `ham-ctl lease block --waiting-on <kind> --reason "<text>"` — park work on a decision or dependency. See `worker-task-management` for routing and ask flags.
 - `ham-ctl review post [<task_id>] --verdict approve|request_changes [--summary "<reason>"] [--findings-file <json>] [--on-behalf-of user]` — post a review verdict and optional structured findings (`[{"path":"...","line":1,"severity":"blocker","text":"..."}]`).
 - `ham-ctl task fetch <task_id> <ref>` — fetch an event, facet, or file-at-commit reference on demand.
 - `ham-ctl task create --title "<title>" --goal "<goal>" --acceptance "<item>" --assignee <agt_id> [--reviewer <agt_id|user>] [--review-focus <agt_id>=<text>] [--require-user-approval] [--depends-on <id,id>] [--brief-file <json>]` — create a v2 task.

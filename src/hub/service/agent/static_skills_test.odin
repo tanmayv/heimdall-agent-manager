@@ -20,6 +20,34 @@ test_static_skills_ham_ctl_reference_content :: proc(t: ^testing.T) {
 	testing.expect(t, found, "STATIC_SKILLS must contain ham-ctl-reference")
 }
 
+// REQ-ASK: guard what agents actually receive, not just the source docs.
+@(test)
+test_prompts_distinguish_user_asks_from_audit_evidence :: proc(t: ^testing.T) {
+	for template in ([]struct{name, content: string}{
+		{"coordinator", domain.TEMPLATE_MD_COORDINATOR},
+		{"worker", domain.TEMPLATE_MD_WORKER},
+		{"soloist", domain.TEMPLATE_MD_SOLOIST},
+		{"reviewer", domain.TEMPLATE_MD_REVIEWER},
+	}) {
+		for phrase in ([]string{"Good ask:", "Bad ask:", "audit"}) {
+			testing.expectf(t, strings.contains(template.content, phrase), "%s must teach %q", template.name, phrase)
+		}
+	}
+	for flag in ([]string{"--plan-file", "--summary", "--headline", "--gist"}) {
+		testing.expectf(t, strings.contains(BOOTSTRAP_AGENTS_TEMPLATE, flag), "planning bootstrap must teach %s", flag)
+	}
+	testing.expect(t, !strings.contains(BOOTSTRAP_AGENTS_TEMPLATE, "as a task comment"))
+	testing.expect(t, strings.contains(domain.TEMPLATE_MD_WORKER, "lease block --waiting-on coordinator"))
+	testing.expect(t, !strings.contains(domain.TEMPLATE_MD_WORKER, "lease block --waiting-on user"))
+	profile :: #load("../../../prompts/bootstrap_profile_guidance.md", string)
+	testing.expect(t, strings.contains(profile, "lease block --waiting-on coordinator"))
+	testing.expect(t, !strings.contains(profile, "lease block --waiting-on user"))
+	ref, _ := find_static_skill("ham-ctl-reference")
+	for flag in ([]string{"--plan-file", "--headline", "--gist", "--option", "--recommended", "--link", "--shot", "--free-text"}) {
+		testing.expectf(t, strings.contains(ref, flag), "ham-ctl-reference must document %s", flag)
+	}
+}
+
 @(test)
 test_static_skills_heimdall_preview_setup_content :: proc(t: ^testing.T) {
 	found := false

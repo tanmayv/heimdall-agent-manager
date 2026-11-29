@@ -1,6 +1,6 @@
 ---
 name: coordinator-task-management
-description: How a task-chain COORDINATOR runs a chain with ham-ctl — choose tickets or workflow runs, propose and publish tasks with complete briefs (every task names its assignee agent and its reviewer agents), set the fleet, curate the chain summary, react to `[taskv2]` notices (`blocked_on human`, `budget_exhausted`, `oscillation`, `ready_unclaimed`, `review_requested_from_user`, `merge_conflict`, `gate_rejected`, `work_batch_finished`, `workflow_complete`, …), record user verdicts (`review post --on-behalf-of user`), amend or replace tasks, and close the chain. Covers the coordinator as an ordinary assignee and reviewer of its own chain. Load whenever you coordinate a chain.
+description: How a task-chain COORDINATOR runs a chain with ham-ctl — choose tickets or workflow runs, propose and publish tasks with complete briefs (every task names its assignee agent and its reviewer agents), set the fleet, curate the chain summary, react to `[taskv2]` notices (`blocked_on coordinator`, `blocked_on human`, `budget_exhausted`, `oscillation`, `ready_unclaimed`, `review_requested_from_user`, `merge_conflict`, `gate_rejected`, `work_batch_finished`, `workflow_complete`, …), record user verdicts (`review post --on-behalf-of user`), amend or replace tasks, and close the chain. Covers the coordinator as an ordinary assignee and reviewer of its own chain. Load whenever you coordinate a chain.
 ---
 
 # Coordinator task management (Tickets)
@@ -118,7 +118,8 @@ Routine events stay quiet. You get one line, `[taskv2] <trigger>: …`, only whe
 | Trigger | Do this |
 |---|---|
 | `proposal_decided` (approved / rejected) | approved: tasks are dispatching, keep the user posted. Rejected: read the reason, revise, propose again |
-| `blocked_on human` | a worker ran `lease block --waiting-on user`. Read the question (`task show <id>`), ask the user with `chat send --questions-file <questions.json>` (a set) or `--options` (one simple choice). Their answer (given in the task's UI) re-readies the task and appears in the worker's `TASK.md` |
+| `blocked_on coordinator` | Read the task comments and resolve the worker block (see below). |
+| `blocked_on human` | Read the block (`task show <id>`). If there is already an answer card, let the user answer there. Do not repeat the same question in chat. |
 | `budget_exhausted` | read the attempts (`task fetch <id> facet:<id>:<n>:handoff`), then sharpen or split the brief (`task update`) or `workflow retry` |
 | `oscillation` | review rounds keep bouncing: read the open findings (`task show`) and the handoff, make `acceptance` unambiguous |
 | `hold_stale` | a task you (or the user) held has had no live lease for a while. If the hold's reason is resolved, `task release <id>`; otherwise leave it held. Repeats once per interval until released |
@@ -140,12 +141,15 @@ Routine events stay quiet. You get one line, `[taskv2] <trigger>: …`, only whe
 | Stop now; someone continues later | `lease handoff --summary … --next-steps …` |
 | This task must run after another | `task update <id> --depends-on <id>` (or `task depend`) |
 | This task is less urgent | `task update <id> --priority p2` |
-| You need the user's answer or decision | `lease block --waiting-on user --reason "<question>"`, which gives the user an answerable card |
+| You need the user's answer for your own work lease | `lease block --waiting-on user --reason "<audit reason>" --headline "<decision>" --gist "<why it matters>" --option "<id=label>"` (repeat `--option` for each choice). Use `--free-text` only for a genuinely open-ended answer. |
 | Pause dispatch deliberately (re-route to another identity or model, re-plan, wait on an external event) | `task hold <id> --reason "<why and what releases it>"`, then `task release <id>` |
 
 Rules: never hold a task just to postpone it, and never hold when the user's input is needed (the user cannot answer a held task). Release every hold you set as soon as its reason is resolved.
 
+For a worker block (`waiting_on coordinator`), read the reason and task comment, then decide or ask the user yourself if needed. A worker block on the coordinator does not produce a user card. Record the resolution with `task unblock <task-id> --note "<decision>"` so the worker can resume with the answer.
+
 ## 6. Recording the user's verdict
+- Submit a plan for approval on a planning task with `lease submit --plan-file <plan.md> --summary <audit-summary> --headline <decision> --gist <context>`. Good ask: “Approve the staged rollout” plus “A small group gets access first.” Bad ask: “Approve task_123 after c9d6c229.” Keep commands, hashes and test results in the audit summary, not the user ask. Resubmit changed plans for explicit review.
 - Workflow gates with approver `user_or_coordinator`: your own `review post --verdict approve|request_changes` decides.
 - Tasks with `requires_user_approval` and gates with approver `user`: retain the explicit review gate and use the existing task review UI. When the user explicitly decides in chat, record that verdict for them:
   ```bash

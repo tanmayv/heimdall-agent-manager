@@ -293,7 +293,7 @@ protocol_rules_json :: proc() -> string {
 "4. Choose and run checks appropriate to the change; report the commands and their outcomes in your submit summary",
 "5. Submit completed work on a clean working tree: ham-ctl lease submit --summary \"<what exists now>\" --decision \"<choice and why>\" --dead-end \"<what did not work>\" (repeat --decision/--dead-end per item). Submission retains a waiting claim while review is pending. Stay with this task; do not pull unrelated work while waiting.",
 "6. Hand off unfinished work for a fresh context window: ham-ctl lease handoff --summary \"<summary>\" --next-steps \"<steps>\" [--decision ...] [--dead-end ...]",
-"7. Block when waiting on a human or external dependency: ham-ctl lease block --waiting-on user --reason \"<question>\". Your waiting claim retains the task and role; resume when the dependency is resolved.",
+"7. Workers who need a decision use ham-ctl lease block --waiting-on coordinator --reason \"<question>\". Only the coordinator or work without one blocks on user, with --headline, --gist and --option (or --free-text for an open-ended answer). For external dependencies name the system. Reviewers route questions to the coordinator in task comments.",
 "8. Reviewers post verdicts with: ham-ctl review post --verdict approve|request_changes [--findings-file <json>]",
 "9. Fetch omitted or referenced context on demand: ham-ctl task fetch <task_id> <ref>",
 "10. On 409 lease_lost, stop immediately: ownership changed explicitly. A coordinator can assign ready work with lease <task-id> --instance <id>, move ownership with lease transfer, or cancel obsolete work with task cancel. Replacement work waits for the previous running holder to stop.",
