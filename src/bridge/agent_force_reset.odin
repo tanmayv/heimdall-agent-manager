@@ -15,14 +15,15 @@ import ws "odin_test:lib/ws"
 // Hub and the Bridge disagree about. A force reset names no run. It holds the
 // per-instance lifecycle lock, so it cannot interleave with a launch, and it
 // reports success only when the process is proven gone. An unproven reset
-// clears nothing.
+// clears no record. It is not ordered behind queued commands for the agent, which
+// may be stuck; a launch it overtakes is refused by the revoked-run floor.
 
 Bridge_Force_Reset :: struct {
 	ok: bool,
 	outcome: string,       // contracts.FORCE_RESET_* when ok
 	pid: i32,              // the process killed, or the one that blocks the reset
 	local_run_count: int,  // newest run this Bridge has recorded
-	cause, message: string, // failure, when !ok (static strings)
+	cause, message: string, // failure, when !ok (static or temp strings)
 }
 
 // The OS and daemon operations, replaceable in tests.
@@ -36,25 +37,37 @@ Bridge_Force_Reset_Ops :: struct {
 
 BRIDGE_FORCE_RESET_OPS := Bridge_Force_Reset_Ops {
 	roster = bridge_pty_liveness_roster_at,
+	// A daemon that stops answering must not hold the instance's lifecycle lock.
 	kill = proc(socket, id: string) -> bool {
-		client := Pty_Host_Client{socket = socket}
-		result, _ := bridge_pty_host_signal_detailed(&client, id, 9)
-		return result != .Refused
+		frame := pty_host_encode_signal(id, 9)
+		defer delete(frame)
+		reply, ok := pty_host_request_deadline(socket, frame, BRIDGE_FORCE_RESET_DAEMON_MS)
+		defer pty_host_reply_delete(reply)
+		return ok && (reply.kind == .Closed || reply.kind == .Already_Exited)
 	},
-	close = bridge_pty_host_close,
+	close = proc(socket, id: string) -> bool {
+		frame := pty_host_encode_close(id)
+		defer delete(frame)
+		reply, ok := pty_host_request_deadline(socket, frame, BRIDGE_FORCE_RESET_DAEMON_MS)
+		defer pty_host_reply_delete(reply)
+		closed := ok && reply.kind == .Closed
+		if closed do bridge_pty_host_untrack_instance_provider(id)
+		return closed
+	},
 	read = bridge_agent_process_os_read,
 	reap = bridge_agent_process_kill_orphan,
 	scan = bridge_agent_process_find_by_instance,
 }
 
+BRIDGE_FORCE_RESET_DAEMON_MS :: 10_000
 BRIDGE_FORCE_RESET_EXIT_POLLS :: 80
 BRIDGE_FORCE_RESET_EXIT_POLL :: 25 * time.Millisecond
 
-bridge_agent_force_reset :: proc(instance_id: string) -> Bridge_Force_Reset {
-	return bridge_agent_force_reset_with(instance_id, BRIDGE_FORCE_RESET_OPS)
+bridge_agent_force_reset :: proc(instance_id: string, hub_run: int) -> Bridge_Force_Reset {
+	return bridge_agent_force_reset_with(instance_id, hub_run, BRIDGE_FORCE_RESET_OPS)
 }
 
-bridge_agent_force_reset_with :: proc(instance_id: string, ops: Bridge_Force_Reset_Ops) -> Bridge_Force_Reset {
+bridge_agent_force_reset_with :: proc(instance_id: string, hub_run: int, ops: Bridge_Force_Reset_Ops) -> Bridge_Force_Reset {
 	if strings.trim_space(instance_id) == "" do return {cause = "missing_fields", message = "missing agent instance id"}
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
@@ -63,6 +76,7 @@ bridge_agent_force_reset_with :: proc(instance_id: string, ops: Bridge_Force_Res
 	// Fence late wrapper signals and the runtime owner before touching the process.
 	bridge_runtime_mark_stop_intent(instance_id)
 	bridge_runtime_set_status(instance_id, "stopping", "idle")
+	owned := bridge_runtime_owner(instance_id) != nil
 	bridge_runtime_stop(instance_id)
 
 	result := bridge_agent_force_reset_process(instance_id, ops)
@@ -70,14 +84,19 @@ bridge_agent_force_reset_with :: proc(instance_id: string, ops: Bridge_Force_Res
 	if !result.ok {
 		// Nothing was proven: put the projection back and keep every record.
 		runtime_status, activity := "unreachable", "idle"
-		if had_prior && prior_runtime != "" && prior_runtime != "stopping" do runtime_status, activity = prior_runtime, prior_activity
+		// A runtime owner (ACP) that stopped has let go of its input: until the
+		// reconcile pass adopts the child again, "running" would be untrue.
+		still_owned := !owned || bridge_runtime_owner(instance_id) != nil
+		if still_owned && had_prior && prior_runtime != "" && prior_runtime != "stopping" do runtime_status, activity = prior_runtime, prior_activity
 		bridge_runtime_restore_status(instance_id, runtime_status, activity)
 		return result
 	}
 	// The stop intent stays: it keeps a late signal from reviving the row, and
-	// the next launch clears it. The run counts stay too, as the launch fence;
-	// the Hub opens its next run above local_run_count.
+	// the next launch clears it. Every run known so far is revoked, so a launch
+	// still queued here cannot start it; the Hub opens its next run above.
+	result.local_run_count = max(result.local_run_count, hub_run)
 	_ = bridge_agent_token_invalidate_instance(instance_id)
+	bridge_agent_revoke_runs(instance_id, result.local_run_count)
 	bridge_runtime_remove_launch(instance_id)
 	bridge_runtime_release(instance_id)
 	bridge_task_wake_forget(instance_id)
@@ -143,14 +162,16 @@ bridge_agent_force_reset_process :: proc(instance_id: string, ops: Bridge_Force_
 		case .Unknown: // not evidence either way: the scan below decides
 		}
 	}
-	if !current_proven {
+	// Without the daemon's roster a recorded identity proves only its own process,
+	// not that the daemon hosts no other child of this instance.
+	if !current_proven || !roster_complete {
 		found, view, scanned := ops.scan(instance_id)
 		if !scanned {
 			if !roster_complete do return {cause = "pty_host_unreachable", message = "the pty host is unreachable and the agent process cannot be verified"}
 			return {cause = "force_stop_unverified", message = "the agent process cannot be verified on this host"}
 		}
 		// Descendants inherit the instance id, so a match alone is never killed.
-		if found do return {pid = view.identity.pid, cause = "force_stop_unverified", message = "a process that carries this agent's id is still running but is not a recorded agent process"}
+		if found do return {pid = view.identity.pid, cause = "force_stop_unverified", message = fmt.tprintf("process %d still carries this agent's id but is not a recorded agent process; stop it on the host, then retry", view.identity.pid)}
 	}
 	return {ok = true, outcome = contracts.FORCE_RESET_KILLED if killed else contracts.FORCE_RESET_ALREADY_ABSENT, pid = pid}
 }
@@ -193,8 +214,8 @@ bridge_hub_cmd_force_reset_agent :: proc(conn: ^ws.Connection, text: string) {
 	}
 	instance_id := extract_json_string(text, "agent_instance_id", "")
 	defer delete(instance_id)
-	result := bridge_agent_force_reset(instance_id)
-	if result.ok do _ = bridge_ext_token_capture_final(instance_id, result.local_run_count)
+	result := bridge_agent_force_reset(instance_id, extract_json_int(text, "run_count", 0))
+	if result.ok do _ = bridge_ext_token_capture_final(instance_id, bridge_agent_instance_run_count(instance_id))
 	fmt.println("bridge force reset", "instance=", instance_id, "ok=", result.ok, "outcome=", result.outcome, "pid=", result.pid, "cause=", result.cause)
 	final := bridge_force_reset_json(command_id, instance_id, result)
 	defer delete(final)

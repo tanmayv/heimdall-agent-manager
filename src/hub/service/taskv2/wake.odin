@@ -269,11 +269,16 @@ flush_wakes :: proc(svc: ^Service, e: ^Effects) {
 @(private = "file")
 withdraw_undelivered_idle_stop :: proc(svc: ^Service, stop: Lease_Stop) {
 	if stop.reason != STOP_REASON_IDLE_TTL do return
+	// Read and write in one unit of work: another stop may be recording its reason.
+	u, begun, _ := begin_uow(svc)
+	if !begun do return
 	inst, found, _ := iface.agent_get_instance(svc.agents, stop.instance_id)
-	if !found do return
 	defer domain.agent_instance_destroy(&inst)
-	if inst.run_count != stop.run_count || inst.stop_reason != string(stop.reason) || inst.status_message == "pty_stop_confirmed" do return
-	_, _ = iface.agent_set_stop_reason(svc.agents, stop.instance_id, "")
+	withdrawn := false
+	if found && inst.run_count == stop.run_count && inst.stop_reason == string(stop.reason) && inst.status_message != "pty_stop_confirmed" {
+		withdrawn, _ = iface.agent_set_stop_reason(svc.agents, stop.instance_id, "")
+	}
+	_, _ = end_uow(svc, &u, withdrawn)
 }
 
 Wake_Dispatch :: struct { svc: ^Service, chain_id: string }

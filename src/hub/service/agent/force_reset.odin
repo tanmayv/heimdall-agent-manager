@@ -61,7 +61,18 @@ force_restart_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Con
 	stopped, reset, reset_err := force_reset_claimed(service, auth, instance_id, user_stop = false)
 	if !reset do return {}, false, reset_err
 	started, _, ok, err := start(service, auth, instance_id, {if_live = .Relaunch, reason = .User_Restart, expected = &stopped})
-	if !ok do return stopped, false, err
+	if !ok {
+		// A lease or message wake may have opened the new run first. The restart
+		// asked for exactly that run.
+		if fresh, found, _ := iface.agent_get_instance(service.agents, instance_id); found {
+			if fresh.run_count > stopped.run_count && fresh.bridge_id == stopped.bridge_id && runtime_expected_active(fresh.runtime_status) {
+				domain.agent_instance_destroy(&stopped)
+				return fresh, true, {}
+			}
+			domain.agent_instance_destroy(&fresh)
+		}
+		return stopped, false, err
+	}
 	domain.agent_instance_destroy(&stopped)
 	return started, true, {}
 }
@@ -90,7 +101,7 @@ force_reset_claimed :: proc(service: ^Agent_Service, auth: contracts.Auth_Contex
 
 	// Neither the lifecycle lock nor a transaction may be held across the wait:
 	// the websocket reader needs the lock to deliver the reply.
-	body := force_reset_command_json(command_id, instance_id) if supported else stop_command_json(command_id, instance_id, STOP_USER_FORCE, force = true)
+	body := force_reset_command_json(command_id, instance_id, inst.run_count) if supported else stop_command_json(command_id, instance_id, STOP_USER_FORCE, force = true)
 	defer delete(body)
 	reply, got, send_err := project_service.bridge_command_send_runtime_wait(service.bridge_command_sink, {bridge_id = inst.bridge_id, command_id = command_id, body_json = body}, FORCE_RESET_WAIT_MS)
 	defer delete(reply)
@@ -171,11 +182,11 @@ force_reset_supported :: proc(service: ^Agent_Service, bridge_id: string) -> boo
 	return placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1)
 }
 
-force_reset_command_json :: proc(command_id, instance_id: string) -> string {
+force_reset_command_json :: proc(command_id, instance_id: string, run_count: int) -> string {
 	message_id := strings.concatenate({"msg_", command_id}, context.temp_allocator)
 	out, err := json.marshal(contracts.Force_Reset_Agent_Command{
 		type = contracts.FORCE_RESET_AGENT_COMMAND, protocol_version = 1, message_id = message_id, command_id = command_id,
-		payload = {agent_instance_id = instance_id, reason = string(STOP_USER_FORCE)},
+		payload = {agent_instance_id = instance_id, run_count = run_count, reason = string(STOP_USER_FORCE)},
 	})
 	if err != nil do return ""
 	return string(out)

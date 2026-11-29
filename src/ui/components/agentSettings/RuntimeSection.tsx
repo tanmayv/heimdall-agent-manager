@@ -148,7 +148,10 @@ export interface RuntimeSectionProps {
 
 export function RuntimeSection(props: RuntimeSectionProps) {
   const { view, touch = false, actionsDisabled = false, pendingAction = null } = props;
-  const [confirm, setConfirm] = useState<ForceAction | null>(null);
+  // The action outlives the open flag, so a closing dialog keeps its title.
+  const [forceAction, setForceAction] = useState<ForceAction>('stop');
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const ask = (action: ForceAction) => { setForceAction(action); setConfirmOpen(true); };
   const forceDisabled = Boolean(props.forceDisabled || props.bridgeOffline);
   const controlSize = touch ? 'min-h-11' : 'min-h-9';
   const stopped = view.state === 'stopped';
@@ -252,7 +255,7 @@ export function RuntimeSection(props: RuntimeSectionProps) {
             className={controlSize}
             disabled={forceDisabled}
             loading={pendingAction === 'force_restart'}
-            onClick={() => setConfirm('restart')}
+            onClick={() => ask('restart')}
           >
             Force restart
           </Button>
@@ -264,7 +267,7 @@ export function RuntimeSection(props: RuntimeSectionProps) {
               className={controlSize}
               disabled={forceDisabled}
               loading={pendingAction === 'force_stop'}
-              onClick={() => setConfirm('stop')}
+              onClick={() => ask('stop')}
             >
               Force stop
             </Button>
@@ -282,10 +285,10 @@ export function RuntimeSection(props: RuntimeSectionProps) {
         ) : null}
       </div>
       <ForceStopDialog
-        open={confirm !== null}
-        onOpenChange={(open) => { if (!open) setConfirm(null); }}
-        onConfirm={() => (confirm === 'restart' ? props.onForceRestart : props.onForceStop)()}
-        action={confirm ?? 'stop'}
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        onConfirm={() => (forceAction === 'restart' ? props.onForceRestart : props.onForceStop)()}
+        action={forceAction}
         agentLabel={props.agentLabel}
       />
     </section>

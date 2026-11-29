@@ -72,6 +72,7 @@ test_force_stop_needs_no_liveness_and_clears_markers :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(ff.sent), 1)
 		testing.expect_value(t, force_command_type(0), contracts.FORCE_RESET_AGENT_COMMAND)
 		testing.expect(t, !strings.contains(ff.sent[0], "expected_"), "no run or pid fence")
+		testing.expect(t, strings.contains(ff.sent[0], `"run_count":3`), "the Bridge revokes the Hub's run")
 		testing.expect_value(t, row.runtime_status, "stopped")
 		testing.expect_value(t, row.status_message, "pty_stop_confirmed")
 		testing.expect_value(t, row.stop_reason, "user_force_stop")

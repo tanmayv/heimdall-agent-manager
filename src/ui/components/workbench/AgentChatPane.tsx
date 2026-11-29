@@ -1282,7 +1282,8 @@ export function AgentChatPane({
   const [acceptedOperation, setAcceptedOperation] =
     useState<InstanceReconfiguration | null>(null);
   const [reconfigStatus, setReconfigStatus] = useState('');
-  const [forceConfirm, setForceConfirm] = useState<ForceAction | null>(null);
+  const [forceAction, setForceAction] = useState<ForceAction>('stop');
+  const [forceConfirmOpen, setForceConfirmOpen] = useState(false);
   const [isSmallComposer, setIsSmallComposer] = useState(false);
 
   const mentionEntities = useMemo<MentionEntity[]>(() => {
@@ -2691,7 +2692,7 @@ export function AgentChatPane({
     lifecycle.isPending('retry');
   const forceBridgeOffline = instanceBridge?.runtime_connected !== true;
 
-  // Answers once the bridge proved the process gone, so success is final.
+  // Answers once the bridge proved the process gone; a restart has then been launched.
   async function forceRuntime(action: ForceAction) {
     if (forceActionBusy || forceBridgeOffline) return;
     setReconfigStatus(action === 'restart' ? 'Force restarting…' : 'Force stopping…');
@@ -2779,7 +2780,7 @@ export function AgentChatPane({
           data-debug-id="conversation-runtime-force-stop-btn"
           hidden={!forceStopVisible(runtimeStatus, operationBlocksInput)}
           disabled={forceActionBusy || forceBridgeOffline}
-          onClick={() => setForceConfirm('stop')}
+          onClick={() => { setForceAction('stop'); setForceConfirmOpen(true); }}
           className="min-h-11 rounded-xl border border-danger/30 px-3 text-sm text-danger disabled:opacity-40"
         >
           Force stop
@@ -2788,7 +2789,7 @@ export function AgentChatPane({
           type="button"
           data-debug-id="conversation-runtime-force-restart-btn"
           disabled={forceActionBusy || forceBridgeOffline}
-          onClick={() => setForceConfirm('restart')}
+          onClick={() => { setForceAction('restart'); setForceConfirmOpen(true); }}
           className="min-h-11 rounded-xl border border-danger/30 px-3 text-sm text-danger disabled:opacity-40"
         >
           Force restart
@@ -2796,10 +2797,10 @@ export function AgentChatPane({
       </div>
       {forceBridgeOffline ? <p className="w-full text-xs text-muted">{FORCE_OFFLINE_NOTE}</p> : null}
       <ForceStopDialog
-        open={forceConfirm !== null}
-        onOpenChange={(open) => { if (!open) setForceConfirm(null); }}
-        onConfirm={() => void forceRuntime(forceConfirm ?? 'stop')}
-        action={forceConfirm ?? 'stop'}
+        open={forceConfirmOpen}
+        onOpenChange={setForceConfirmOpen}
+        onConfirm={() => void forceRuntime(forceAction)}
+        action={forceAction}
         agentLabel={agentInstanceLabel}
       />
     </div>

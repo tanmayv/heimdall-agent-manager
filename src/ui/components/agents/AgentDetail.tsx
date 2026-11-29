@@ -54,6 +54,8 @@ import PaginatedMemoriesSection from '../shared/PaginatedMemoriesSection';
 import { buildRouteHash } from '../../utils/appLocation';
 import { agentFailureSummary, agentStopReasonLabel } from '../../utils/agentStatus';
 import { AgentFailureNotice } from './AgentFailureNotice';
+import { ForceStopDialog, type ForceAction } from '../agentSettings/ForceStopDialog';
+import { forceStopVisible } from '../agentSettings/RuntimeSection';
 import { ContextMeter, TokenTotalsSummary } from '../extension/TokenUsage';
 import { normalizeTokenTotals, normalizeTokenUsage } from '../extension/tokenUsageModel';
 import {
@@ -560,6 +562,10 @@ export function LiveInstanceDetailPane({
   const lifecycle = useAgentLifecycle({ inline: setLifecycleFeedback });
   const isRestarting = lifecycle.isPending('restart');
   const isStopping = lifecycle.isPending('stop');
+  const isForcing = lifecycle.isPending('force_stop') || lifecycle.isPending('force_restart');
+  const [forceAction, setForceAction] = React.useState<ForceAction>('stop');
+  const [forceConfirmOpen, setForceConfirmOpen] = React.useState(false);
+  const askForce = (action: ForceAction) => { setForceAction(action); setForceConfirmOpen(true); };
   const actionError = lifecycleFeedback?.status === 'failed' ? lifecycleFeedback.message : '';
   const actionSuccess = lifecycleFeedback && lifecycleFeedback.status !== 'failed' ? lifecycleFeedback.message : '';
 
@@ -793,8 +799,22 @@ export function LiveInstanceDetailPane({
               >
                 Stop
               </Button>
+              <Button variant="secondary" tone="danger" data-debug-id="live-instance-force-restart-btn" disabled={isForcing} loading={lifecycle.isPending('force_restart')} onClick={() => askForce('restart')}>
+                Force restart
+              </Button>
+              {forceStopVisible(runtimeStatus) ? (
+                <Button variant="secondary" tone="danger" data-debug-id="live-instance-force-stop-btn" disabled={isForcing} loading={lifecycle.isPending('force_stop')} onClick={() => askForce('stop')}>
+                  Force stop
+                </Button>
+              ) : null}
             </div>
           }
+        />
+        <ForceStopDialog
+          open={forceConfirmOpen}
+          onOpenChange={setForceConfirmOpen}
+          onConfirm={() => void lifecycle.forceReset({ agentId, instanceId, action: forceAction })}
+          action={forceAction}
         />
       </div>
 

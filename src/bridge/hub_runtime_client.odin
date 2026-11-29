@@ -2795,6 +2795,10 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	launch_epoch := extract_json_string(command_json, "launch_epoch", "")
 	run_count, _ := bridge_provider_json_extract_int(command_json, "run_count")
 	defer delete(launch_epoch)
+	// A force stop that overtook this launch already reported the run stopped.
+	if run_count > 0 && run_count <= bridge_agent_revoked_through(instance_id) {
+		return false, "startup generation was force stopped", bridge_error(.agent_launch_failed, .denied)
+	}
 	instance_token := extract_json_string(command_json, "instance_token", "")
 	defer delete(instance_token)
 	requested_transport := extract_json_string(command_json, "effective_transport", "pty")

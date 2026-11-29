@@ -1,6 +1,7 @@
 package main
 
 import "base:runtime"
+import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -95,7 +96,7 @@ force_reset_case :: proc(t: ^testing.T, host: Fake_Host, records: []Bridge_Local
 	}
 	bridge_runtime_set_status(id, "running", "busy")
 	bridge_runtime_record_launch({agent_instance_id = strings.clone(id)})
-	result = bridge_agent_force_reset_with(id, fake_ops())
+	result = bridge_agent_force_reset_with(id, 7, fake_ops())
 	sync.mutex_lock(&bridge_local_token_mutex)
 	for rec in bridge_local_token_records do if rec.invalidated_at_unix_ms == 0 do valid_tokens += 1
 	sync.mutex_unlock(&bridge_local_token_mutex)
@@ -147,6 +148,8 @@ test_force_reset_needs_proof_and_then_clears_every_record :: proc(t: ^testing.T)
 		{"unlisted, scan match is reported not killed", {scan_found = true}, {unrecorded}, {{900, 9, 1}}, false, "", "force_stop_unverified", 1},
 		{"unlisted, host cannot be scanned", {scan_fails = true}, {unrecorded}, {}, false, "", "force_stop_unverified", 0},
 		{"daemon down, recorded process reaped", {daemon_down = true}, {recorded}, {run7}, true, contracts.FORCE_RESET_KILLED, "", 0},
+		{"daemon down, recorded process gone but another child carries the id", {daemon_down = true, scan_found = true}, {recorded}, {{900, 9, 1}}, false, "", "force_stop_unverified", 1},
+		{"daemon down, recorded process gone, host cannot be scanned", {daemon_down = true, scan_fails = true}, {recorded}, {}, false, "", "pty_host_unreachable", 0},
 		{"daemon down, nothing to verify with", {daemon_down = true, scan_fails = true}, {unrecorded}, {}, false, "", "pty_host_unreachable", 0},
 	}
 	for c in cases {
@@ -159,7 +162,7 @@ test_force_reset_needs_proof_and_then_clears_every_record :: proc(t: ^testing.T)
 		} else {
 			testing.expectf(t, valid == len(c.records) && launch_kept && status == "running", "%s: an unproven reset keeps its records: tokens=%d launch=%v status=%s", c.name, valid, launch_kept, status)
 		}
-		newest := 0
+		newest := 7 if c.ok else 0 // proven: the Hub's run 7 is revoked too
 		for rec in c.records do newest = max(newest, rec.run_count)
 		testing.expectf(t, result.local_run_count == newest, "%s: the run fence stays (%d)", c.name, result.local_run_count)
 		delete(status)
@@ -169,7 +172,7 @@ test_force_reset_needs_proof_and_then_clears_every_record :: proc(t: ^testing.T)
 	result, _, status, _ := force_reset_case(t, {}, {recorded}, {})
 	testing.expect(t, result.ok && result.outcome == contracts.FORCE_RESET_ALREADY_ABSENT)
 	delete(status); delete(fake.live)
-	testing.expect(t, !bridge_agent_force_reset_with("", fake_ops()).ok, "an empty id is refused")
+	testing.expect(t, !bridge_agent_force_reset_with("", 7, fake_ops()).ok, "an empty id is refused")
 }
 
 @(test)
@@ -187,4 +190,61 @@ test_force_reset_receipt_is_typed :: proc(t: ^testing.T) {
 	defer delete(failed)
 	testing.expect(t, !jsonx.extract_bool(failed, "ok", true, true))
 	testing.expect_value(t, jsonx.extract_string(failed, "cause", "", false, context.temp_allocator), "force_stop_unverified")
+}
+
+// The reset may overtake a launch of the Hub's current run that is still queued.
+// That launch must not start: the Hub has already recorded the run stopped.
+@(test)
+test_force_reset_revokes_queued_launches_of_known_runs :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	saved_config := bridge_config
+	defer bridge_config = saved_config
+	bridge_config.data_dir = "/tmp/ham-force-reset-floor-test"
+	bridge_config.local_endpoint_run_dir = bridge_config.data_dir
+	sync.mutex_lock(&bridge_local_token_mutex)
+	saved := bridge_local_token_records
+	bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record)
+	append(&bridge_local_token_records, Bridge_Local_Agent_Token_Record{token_hash = "k7", agent_instance_id = "inst_floor", role = .Agent, run_count = 7})
+	sync.mutex_unlock(&bridge_local_token_mutex)
+	defer {
+		sync.mutex_lock(&bridge_local_token_mutex)
+		bridge_local_token_records = saved
+		sync.mutex_unlock(&bridge_local_token_mutex)
+	}
+	for id in ([]string{"inst_floor", "inst_floor_unknown"}) {
+		fake = {id = id}
+		fake.live = make([dynamic]Bridge_Agent_Process_Identity)
+		result := bridge_agent_force_reset_with(id, 8, fake_ops())
+		testing.expectf(t, result.ok && result.local_run_count == 8, "%s: ok=%v run=%d", id, result.ok, result.local_run_count)
+		for epoch in ([]string{"", "launch_queued"}) {
+			for run in ([]int{7, 8}) {
+				body := fmt.aprintf(`{{"agent_instance_id":"%s","run_count":%d,"launch_epoch":"%s","instance_token":"hit_%s","effective_transport":"pty","provider":"future","model":"model"}}`, id, run, epoch, id)
+				ok, detail, _ := bridge_runtime_launch_agent("queued", body)
+				testing.expectf(t, !ok && detail == "startup generation was force stopped", "%s run %d epoch %q: %s", id, run, epoch, detail)
+				delete(body)
+			}
+		}
+		testing.expect_value(t, bridge_agent_revoked_through(id), 8)
+		bridge_agent_revoke_runs(id, 5)
+		testing.expect_value(t, bridge_agent_revoked_through(id), 8)
+		bridge_runtime_clear_stop_intent(id)
+		delete(fake.live)
+	}
+	// The floor survives a Bridge restart and never matches a token.
+	sync.mutex_lock(&bridge_local_token_mutex)
+	bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record)
+	path := bridge_agent_token_store_path()
+	bridge_agent_token_store_load_file(path)
+	sync.mutex_unlock(&bridge_local_token_mutex)
+	delete(path)
+	for id in ([]string{"inst_floor", "inst_floor_unknown"}) do testing.expectf(t, bridge_agent_revoked_through(id) == 8, "%s: floor lost on reload", id)
+	_, valid := bridge_agent_token_verify("revoked:inst_floor_unknown")
+	testing.expect(t, !valid)
+}
+
+@(test)
+test_force_reset_relay_outlasts_the_hub_wait :: proc(t: ^testing.T) {
+	for method in ([]string{"agent.agents.instance_force_stop", "agent.agents.instance_force_restart"}) do testing.expect(t, bridge_agent_relay_stall_ms(method) > 35_000)
 }

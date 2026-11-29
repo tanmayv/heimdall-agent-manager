@@ -18,5 +18,8 @@ Force_Reset_Agent_Command :: struct {
 }
 Force_Reset_Agent_Payload :: struct {
 	agent_instance_id: string `json:"agent_instance_id"`,
+	// Newest run the Hub has opened. Not a fence on what is killed: once the
+	// process is proven gone, a launch of this run or an older one is refused.
+	run_count:         int `json:"run_count"`,
 	reason:            string `json:"reason"`,
 }
