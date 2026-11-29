@@ -201,7 +201,13 @@ user_attention :: proc(svc: ^Service, task: domain.Task) -> (kind: User_Attentio
 
 awaits_user_review :: proc(svc: ^Service, task: domain.Task) -> bool {
 	if svc == nil || task.state != .In_Review do return false
-	reviews, rerr := iface.taskchain_list_reviews_by_task(svc.repo, task.task_id, task.owner_user_id)
+	reviews: []domain.Task_Review
+	rerr: domain.Domain_Error
+	if svc.repo.list_reviews_by_attempt != nil {
+		reviews, rerr = svc.repo.list_reviews_by_attempt(svc.repo.ctx, task.task_id, task.owner_user_id, task.attempt_no)
+	} else {
+		reviews, rerr = iface.taskchain_list_reviews_by_task(svc.repo, task.task_id, task.owner_user_id)
+	}
 	if rerr.code != .None do return false
 	for r in reviews {
 		if r.attempt_no != task.attempt_no do continue

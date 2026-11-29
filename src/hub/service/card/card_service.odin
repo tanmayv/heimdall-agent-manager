@@ -788,6 +788,24 @@ Card_Decision :: struct {
 	// The card row is re-projected server-side when the agent blocks again, so
 	// only the client knows which question the user actually answered.
 	expected_block: string,
+	expected_attempt_no: int,
+	has_expected_attempt: bool,
+}
+
+// Action requests may echo the attempt and block from the displayed card.
+// The persisted row can already be newer even when its own guard passes.
+card_decision_context :: proc(card: domain.Card, decision: Card_Decision) -> domain.Domain_Error {
+	if card.provider != domain.CARD_PROVIDER_TASK_VALIDATION do return {}
+	if decision.has_expected_attempt {
+		attempt, present := jsonx.extract_int_found(card.guard_json, "expected_attempt", true)
+		if !present || int(attempt) != decision.expected_attempt_no {
+			return domain.domain_error(.Conflict, "the task attempt changed; reload the card")
+		}
+	}
+	if decision.expected_block != "" && decision.expected_block != jsonx.extract_string(card.guard_json, "expected_block", "", true, context.temp_allocator) {
+		return domain.domain_error(.Conflict, "the task block changed; reload the card")
+	}
+	return {}
 }
 
 // task_card_op: the op a task card advertises (task.review | task.answer), "" for
@@ -819,6 +837,8 @@ check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Ta
 reject_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, decision := Card_Decision{}) -> (domain.Card, bool, domain.Domain_Error) {
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return domain.Card{}, false, err
+
+	if stale := card_decision_context(card, decision); stale.code != .None do return {}, false, stale
 
 	if card.status != domain.CARD_STATUS_PENDING && card.status != domain.CARD_STATUS_SNOOZED {
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card cannot be rejected in status '%s'", card.status))
@@ -871,6 +891,8 @@ note_card_answered :: proc(s: ^Card_Service, auth: contracts.Auth_Context, actio
 accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, decision := Card_Decision{}) -> (domain.Card, bool, domain.Domain_Error) {
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return domain.Card{}, false, err
+
+	if stale := card_decision_context(card, decision); stale.code != .None do return {}, false, stale
 
 	if card.status != domain.CARD_STATUS_PENDING && card.status != domain.CARD_STATUS_SNOOZED {
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card cannot be accepted in status '%s'", card.status))
@@ -1307,9 +1329,44 @@ notify_written :: proc(s: ^Card_Service, card: domain.Card, ok: bool, err: domai
 	return card, ok, err
 }
 
-snooze_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, snooze_until: string) -> (domain.Card, bool, domain.Domain_Error) {
+snooze_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, snooze_until: string, decision := Card_Decision{}) -> (domain.Card, bool, domain.Domain_Error) {
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return domain.Card{}, false, err
+
+	if card.provider == domain.CARD_PROVIDER_TASK_VALIDATION && s.attention_repo != nil {
+		// Serialize source-guard validation with task writes and do not replace
+		// a concurrent projection or card decision with a stale copy.
+		uow: iface.Unit_Of_Work
+		has_uow := s.uow_factory != nil
+		if has_uow {
+			begun, opened, begin_err := iface.unit_of_work_begin(s.uow_factory)
+			if !opened do return {}, false, begin_err
+			uow = begun
+		}
+		closed := false
+		defer if has_uow && !closed do iface.unit_of_work_rollback(&uow)
+		card, ok, err = get_card(s, auth, id)
+		if !ok do return {}, false, err
+		if stale := card_decision_context(card, decision); stale.code != .None do return {}, false, stale
+		if guard_ok, reason := evaluate_guard(s, card.owner_user_id, card); !guard_ok {
+			return {}, false, domain.domain_error(.Conflict, reason)
+		}
+		if card.status != domain.CARD_STATUS_PENDING && card.status != domain.CARD_STATUS_SNOOZED {
+			return {}, false, domain.domain_error(.Conflict, "card is no longer pending")
+		}
+		expect_status := card.status
+		card.status = domain.CARD_STATUS_SNOOZED
+		card.snooze_until = snooze_until
+		card.updated_at = platform.clock_now(s.clock)
+		changed, change_err := iface.attention_card_compare_and_set(s.attention_repo, card, expect_status, card.source_marker)
+		if change_err.code != .None do return {}, false, change_err
+		if !changed do return {}, false, domain.domain_error(.Conflict, "card changed; reload the card")
+		if has_uow {
+			closed = true
+			if commit_ok, commit_err := iface.unit_of_work_commit(&uow); !commit_ok do return {}, false, commit_err
+		}
+		return notify_written(s, card, true, {})
+	}
 
 	// Re-read immediately before the write so a concurrent projection's
 	// attention fields are not overwritten with the copy read above.

@@ -1,6 +1,10 @@
 package http
 
+import "core:encoding/json"
+import "core:strconv"
 import "core:strings"
+import contracts "odin_test:contracts"
+import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import card_service "odin_test:hub/service/card"
 
@@ -12,6 +16,12 @@ import card_service "odin_test:hub/service/card"
 //
 // agent_blocker items are live agent blockers (permission prompts / terminal
 // prompts) merged in at read time from the agent service's in-memory map.
+// chain_id and agent_instance_id scope both items and counts. limit defaults to
+// 50 (max 100); use next_cursor with the same filters to continue.
+// view=light omits the old display payload but keeps guarded action context.
+// The original unscoped request without view, limit or cursor keeps per-kind
+// limits. If restart_required is true, a fenced change may be missing from
+// the traversal: do not append this as complete, refetch from the first page.
 //   GET /api/v1/attention/summary?since=...
 
 attention_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -27,7 +37,25 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 	auth, ok, resp := require_auth(h.auth, req)
 	if !ok do return resp
 	kind := query_value(req.query, "kind") if with_items else ""
-	result, err := card_service.list_attention(h.cards, auth, query_value(req.query, "since"), kind, with_items)
+	view := query_value(req.query, "view")
+	if view != "" && view != "light" {
+		return respond_error(domain.domain_error(.Validation_Failed, "view must be light"), req.request_id)
+	}
+	filters := card_service.Attention_Filters{
+		chain_id = query_value(req.query, "chain_id"),
+		instance_id = query_value(req.query, "agent_instance_id"),
+		cursor = query_value(req.query, "cursor"),
+		light = view == "light",
+	}
+	if raw := query_value(req.query, "limit"); raw != "" {
+		n, valid := strconv.parse_int(raw)
+		if !valid || n <= 0 || n > card_service.ATTENTION_MAX_PAGE_SIZE {
+			return respond_error(domain.domain_error(.Validation_Failed, "invalid attention page size"), req.request_id)
+		}
+		filters.limit = int(n)
+	}
+	filters.legacy_unpaged = !filters.light && filters.limit == 0 && filters.cursor == "" && filters.chain_id == "" && filters.instance_id == ""
+	result, err := card_service.list_attention(h.cards, auth, query_value(req.query, "since"), kind, with_items, filters)
 	if err.code != .None do return respond_error(err, req.request_id)
 	defer delete(result.items)
 
@@ -40,9 +68,21 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 		strings.write_string(&b, `,"items":[`)
 		for item, i in result.items {
 			if i > 0 do strings.write_byte(&b, ',')
-			write_attention_item_json(&b, item)
+			write_attention_item_json(&b, item, view == "light")
 		}
-		strings.write_byte(&b, ']')
+		strings.write_string(&b, `],"next_cursor":"`)
+		write_handler_json_string(&b, result.next_cursor)
+		strings.write_byte(&b, '"')
+		strings.write_string(&b, `,"restart_required":`)
+		strings.write_string(&b, "true" if result.restart_required else "false")
+		strings.write_string(&b, `,"memory_groups":`)
+		groups := card_service.attention_memory_groups(result.items)
+		if len(groups) == 0 {
+			strings.write_string(&b, "[]")
+		} else {
+			wire, _ := json.marshal(groups, allocator = context.temp_allocator)
+			strings.write_string(&b, string(wire))
+		}
 	}
 	strings.write_byte(&b, '}')
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
@@ -69,7 +109,7 @@ write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Coun
 
 // write_attention_item_json emits only what a card renders and acts on. ids
 // appear only in card_id / action_refs (for actions), never in display fields.
-write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attention_Item) {
+write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attention_Item, light := false) {
 	c := item.card
 	strings.write_string(b, `{"card_id":"`)
 	write_handler_json_string(b, string(c.card_id))
@@ -89,11 +129,15 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 	write_handler_json_string(b, c.snooze_until if item.snoozed else "")
 	strings.write_string(b, `","attention_since":"`)
 	write_handler_json_string(b, c.attention_since)
-	strings.write_string(b, `","title":"`)
-	write_handler_json_string(b, c.title)
-	strings.write_string(b, `","rationale":"`)
-	write_handler_json_string(b, c.rationale)
-	strings.write_string(b, `","primary_op":`)
+	strings.write_byte(b, '"')
+	if !light {
+		strings.write_string(b, `,"title":"`)
+		write_handler_json_string(b, c.title)
+		strings.write_string(b, `","rationale":"`)
+		write_handler_json_string(b, c.rationale)
+		strings.write_byte(b, '"')
+	}
+	strings.write_string(b, `,"primary_op":`)
 	if item.primary_op != "" {
 		strings.write_byte(b, '"')
 		write_handler_json_string(b, item.primary_op)
@@ -101,10 +145,12 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 	} else {
 		strings.write_string(b, "null")
 	}
-	strings.write_string(b, `,"operations":`)
-	strings.write_string(b, c.operations_json if c.operations_json != "" else "[]")
-	strings.write_string(b, `,"details":`)
-	strings.write_string(b, c.details_json if c.details_json != "" else "{}")
+	if !light {
+		strings.write_string(b, `,"operations":`)
+		strings.write_string(b, c.operations_json if c.operations_json != "" else "[]")
+		strings.write_string(b, `,"details":`)
+		strings.write_string(b, c.details_json if c.details_json != "" else "{}")
+	}
 	strings.write_string(b, `,"action_refs":`)
 	strings.write_string(b, c.action_refs_json if c.action_refs_json != "" else "{}")
 	strings.write_string(b, `,"context":{"chain_title":"`)
@@ -126,7 +172,31 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 		write_attention_name_list(b, item.ctx.scope_templates)
 		strings.write_byte(b, '}')
 	}
-	strings.write_string(b, `}}`)
+	strings.write_byte(b, '}')
+	if item.type != "" {
+		// Splice typed, compact fields without wrapping them under legacy details.
+		// Empty lists use arrays as on the legacy side of the response.
+		display := struct {
+			type, headline: string,
+			sealed_title: string `json:"sealed_title,omitempty"`,
+			gist: []string,
+			options: []contracts.User_Ask_Option,
+			recommended: string `json:"recommended,omitempty"`,
+			links: []contracts.User_Ask_Link,
+			shots: []string,
+			plan_refs: []card_service.Attention_Plan_Ref,
+			plan_count: int,
+			plan_stale: bool,
+			memory_group: string `json:"memory_group,omitempty"`,
+		}{item.type, item.ask.headline, item.sealed_title if light else "", item.ask.gist, item.ask.options, item.ask.recommended, item.ask.links, item.ask.shots,
+		  item.plan_refs, item.plan_count, item.plan_stale, item.memory_group}
+		wire, _ := json.marshal(display, allocator = context.temp_allocator)
+		if len(wire) > 2 {
+			strings.write_byte(b, ',')
+			strings.write_string(b, string(wire[1:len(wire)-1]))
+		}
+	}
+	strings.write_byte(b, '}')
 }
 
 write_attention_name_list :: proc(b: ^strings.Builder, names: []string) {

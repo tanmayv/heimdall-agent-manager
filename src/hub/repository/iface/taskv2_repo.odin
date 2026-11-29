@@ -39,9 +39,11 @@ Task_Event_List_By_Chain_Proc :: proc(ctx: rawptr, chain_id: domain.Task_Chain_I
 Task_Event_List_Ownership_Stops_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domain.Task_Event, domain.Domain_Error)
 
 Task_Attempt_Save_Proc :: proc(ctx: rawptr, attempt: domain.Task_Attempt) -> (domain.Task_Attempt, bool, domain.Domain_Error)
+Task_Latest_Attempt_Holder_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID, owner: domain.User_ID) -> (string, domain.Domain_Error)
 Task_Attempt_List_By_Task_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID, owner_user_id: domain.User_ID) -> ([]domain.Task_Attempt, domain.Domain_Error)
 
 Task_Attempt_Facet_Save_Proc :: proc(ctx: rawptr, facet: domain.Task_Attempt_Facet) -> (bool, domain.Domain_Error)
+Task_Attempt_Facet_Get_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID, owner: domain.User_ID, attempt_no: int, kind: string) -> (domain.Task_Attempt_Facet, bool, domain.Domain_Error)
 Task_Attempt_Facet_List_By_Task_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID, owner_user_id: domain.User_ID) -> ([]domain.Task_Attempt_Facet, domain.Domain_Error)
 // The handoff and vcs facets of every task of one chain, in one read (the
 // mechanical chain summary).
@@ -70,6 +72,7 @@ Task_List_Assigned_Ready_Proc :: proc(ctx: rawptr, chain_id: domain.Task_Chain_I
 Task_Dependency_List_By_Task_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID, owner_user_id: domain.User_ID) -> ([]domain.Task_Dependency, domain.Domain_Error)
 
 Task_Review_Save_Proc :: proc(ctx: rawptr, review: domain.Task_Review) -> (domain.Task_Review, bool, domain.Domain_Error)
+Task_Review_List_By_Attempt_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID, owner: domain.User_ID, attempt: int) -> ([]domain.Task_Review, domain.Domain_Error)
 Task_Review_List_By_Task_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID, owner_user_id: domain.User_ID) -> ([]domain.Task_Review, domain.Domain_Error)
 
 Chain_Summary_Get_Proc :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID) -> (domain.Chain_Summary, bool, domain.Domain_Error)

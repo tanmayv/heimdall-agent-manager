@@ -1000,6 +1000,12 @@ materialize_single_stage_in_uow :: proc(
 			json_str(&gate_inner, "approver", st.approver if st.approver != "" else "user_or_coordinator")
 			json_str(&gate_inner, "prompt", prompt_sub)
 			json_raw(&gb, "gate", json_end(&gate_inner))
+			// Only the declared dependency stages are plan sources. An empty
+			// fan-out may wire a transitive scheduling dependency, not a plan.
+			direct_ids := collect_upstream_stage_task_ids(st.depends_on, existing_tasks, nil, context.temp_allocator)
+			pins, pin_err := workflow_gate_plan_pins(svc, direct_ids, chain.chain_id, chain.owner_user_id)
+			if pin_err.code != .None do return false, pin_err
+			json_raw(&gb, "plan_pins", pins)
 			brief_json = json_end(&gb)
 		} else {
 			brief_json = substitute_workflow_placeholders(st.brief_raw, snap, st.key, idx, total_count, item_json, stage_views, true, context.temp_allocator)

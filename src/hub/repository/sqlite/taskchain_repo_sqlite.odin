@@ -25,6 +25,7 @@ new_taskchain_repository :: proc(impl: ^Taskchain_Repo_SQLite, conn: ^Conn) -> i
 		save_task = task_save_sqlite,
 		get_task = task_get_sqlite,
 		list_tasks_by_chain = task_list_by_chain_sqlite,
+		list_placement_candidates_by_chain = taskchain_placement_candidates_sqlite,
 		task_counts_by_chain = task_counts_by_chain_sqlite,
 		save_comment = task_comment_save_sqlite,
 		list_comments_by_task = task_comment_list_by_task_sqlite,
@@ -63,8 +64,10 @@ new_taskchain_repository :: proc(impl: ^Taskchain_Repo_SQLite, conn: ^Conn) -> i
 		list_fold_events_by_chain = task_fold_event_list_by_chain_sqlite,
 		list_ownership_stop_events = task_ownership_stop_event_list_sqlite,
 		save_attempt = task_attempt_save_sqlite,
+		latest_attempt_holder = task_latest_attempt_holder_sqlite,
 		list_attempts_by_task = task_attempt_list_by_task_sqlite,
 		save_facet = task_attempt_facet_save_sqlite,
+		get_facet = task_attempt_facet_get_sqlite,
 		list_facets_by_task = task_attempt_facet_list_by_task_sqlite,
 		list_summary_facets_by_chain = task_attempt_facet_list_summary_by_chain_sqlite,
 		save_lease = task_lease_save_sqlite,
@@ -78,6 +81,7 @@ new_taskchain_repository :: proc(impl: ^Taskchain_Repo_SQLite, conn: ^Conn) -> i
 		list_all_leases = task_lease_list_all_sqlite,
 		delete_lease = task_lease_delete_sqlite,
 		save_review = task_review_save_sqlite,
+		list_reviews_by_attempt = task_review_list_by_attempt_sqlite,
 		list_reviews_by_task = task_review_list_by_task_sqlite,
 		get_chain_summary = chain_summary_get_sqlite,
 		save_chain_summary = chain_summary_save_sqlite,
@@ -223,9 +227,22 @@ task_get_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID) -> (domain.Task, b
 }
 
 task_list_by_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID) -> ([]domain.Task, domain.Domain_Error) {
+	return task_list_for_chain_sqlite(ctx, chain_id, owner_user_id, false)
+}
+
+// Keep the legacy placement form's affected tickets, but read only the
+// actionable ready/review rows through idx_tasks_chain_state.
+taskchain_placement_candidates_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID) -> ([]domain.Task, domain.Domain_Error) {
+	return task_list_for_chain_sqlite(ctx, chain_id, owner_user_id, true)
+}
+
+@(private = "file")
+task_list_for_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID, placement_only: bool) -> ([]domain.Task, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	stmt: sqlite3_stmt = nil
-	query := "SELECT task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no FROM tasks WHERE chain_id = ? AND owner_user_id = ? ORDER BY created_at ASC;"
+	base :: "SELECT task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no FROM tasks WHERE chain_id = ? AND owner_user_id = ?"
+	query := base + " ORDER BY created_at ASC;"
+	if placement_only do query = base + " AND state IN ('ready', 'in_review') AND publish_state = 'published' ORDER BY created_at ASC, task_id ASC;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return nil, domain.domain_error(.Internal_Error, "failed to prepare task list")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(chain_id)); bind_text(stmt, 2, string(owner_user_id))

@@ -27,19 +27,20 @@ new_attention_repository :: proc(impl: ^Attention_Repo_SQLite, conn: ^Conn) -> i
 		list_cards                   = attention_list_cards_sqlite,
 		list_snoozed_cards           = attention_list_snoozed_cards_sqlite,
 		count                        = attention_count_sqlite,
+		read_page                    = attention_read_page_sqlite,
 		resolve_context              = attention_resolve_context_sqlite,
 		resolve_scope_names          = attention_resolve_scope_names_sqlite,
 	}
 }
 
-@(private="file")
+@(private="package")
 attention_repo_open :: proc(ctx: rawptr) -> (^Attention_Repo_SQLite, bool) {
 	impl := (^Attention_Repo_SQLite)(ctx)
 	if impl == nil || impl.conn == nil || impl.conn.db == nil do return nil, false
 	return impl, true
 }
 
-@(private="file")
+@(private="package")
 not_open :: proc() -> domain.Domain_Error {
 	return domain.domain_error(.Internal_Error, "sqlite repository is not open")
 }

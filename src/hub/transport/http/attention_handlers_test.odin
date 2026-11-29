@@ -1,5 +1,6 @@
 package http
 
+import "core:encoding/json"
 import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
@@ -82,4 +83,48 @@ test_attention_item_json_snoozed_golden :: proc(t: ^testing.T) {
 	b := strings.builder_make(context.temp_allocator)
 	write_attention_item_json(&b, item)
 	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_task_task_2","kind":"task","provider":"task_validation","reason":"awaiting_review","urgency":"warn","status":"snoozed","snoozed":true,"snooze_until":"2026-10-02T09:00:00Z","attention_since":"2026-10-01T02:00:00Z","title":"t","rationale":"r","primary_op":null,"operations":[],"details":{},"action_refs":{},"context":{"chain_title":"","agent_name":"","project_name":""}}`)
+}
+
+@(test)
+test_attention_light_wire_keeps_actions_without_legacy_or_plan_text :: proc(t: ^testing.T) {
+	item := card_service.Attention_Item{
+		type = "approve",
+		sealed_title = "vault:v2:0123456789abcdef:e1:AQID",
+		card = {
+			card_id = "crd_task_task_gate", kind = "task", status = "pending",
+			title = "legacy title", details_json = `{"excerpt":{"body":"legacy audit text"}}`,
+			action_refs_json = `{"chain_id":"chain_1","task_id":"task_gate","attempt_no":0}`,
+		},
+		ask = {
+			v = 1, headline = "Approve the rollout", gist = {"Start with volunteers."},
+			links = {{label = "Ticket", ref = "task:task_gate"}},
+		},
+		plan_refs = {{label = "Plan", task_id = "task_source", attempt_no = 2, kind = "plan"}},
+		plan_count = 1,
+	}
+	b := strings.builder_make(context.temp_allocator)
+	write_attention_item_json(&b, item, true)
+	wire := strings.to_string(b)
+	obj, err := json.parse_string(wire, allocator = context.temp_allocator)
+	if !testing.expect(t, err == .None, "valid JSON") do return
+	root := obj.(json.Object)
+	testing.expect_value(t, root["type"].(json.String), json.String("approve"))
+	testing.expect_value(t, root["headline"].(json.String), json.String("Approve the rollout"))
+	testing.expect_value(t, root["sealed_title"].(json.String), json.String(item.sealed_title))
+	refs := root["plan_refs"].(json.Array)
+	if testing.expect_value(t, len(refs), 1) {
+		plan := refs[0].(json.Object)
+		testing.expect_value(t, plan["task_id"].(json.String), json.String("task_source"))
+		testing.expect_value(t, plan["label"].(json.String), json.String("Plan"))
+	}
+	for key in ([?]string{"options", "shots"}) {
+		_, array := root[key].(json.Array)
+		testing.expect(t, array, "empty list is still an array")
+	}
+	testing.expect(t, strings.contains(wire, `"action_refs":{"chain_id":"chain_1","task_id":"task_gate","attempt_no":0}`), "action routing preserved")
+	testing.expect(t, !strings.contains(wire, "legacy") && !strings.contains(wire, `"details"`), "legacy payload omitted")
+
+	compat := strings.builder_make(context.temp_allocator)
+	write_attention_item_json(&compat, item)
+	testing.expect(t, strings.contains(strings.to_string(compat), "legacy audit text"), "default response preserves legacy fields")
 }

@@ -25,17 +25,13 @@ Placement_Recovery_Input :: struct {
 // Read the current attempt only. Consumers must not infer authorization from
 // the snapshot; repair below recollects under the native transaction lock.
 placement_failures :: proc(svc: ^Service, task: domain.Task) -> ([]Placement_Failure, domain.Domain_Error) {
-	facets, err := iface.taskchain_list_facets_by_task(svc.repo, task.task_id, task.owner_user_id)
-	if err.code != .None do return nil, err
-	for f in facets {
-		if f.attempt_no != task.attempt_no || f.kind != FACET_PLACEMENT do continue
-		body: struct {schema_version: int, failures: []Placement_Failure}
-		if json.unmarshal(transmute([]u8)f.body_json, &body, allocator = context.temp_allocator) != nil || body.schema_version != 1 {
-			return nil, domain.domain_error(.Internal_Error, "invalid placement snapshot")
-		}
-		return body.failures, {}
+	f, found, err := read_attempt_facet(svc, task, task.attempt_no, FACET_PLACEMENT)
+	if !found do return nil, err
+	body: struct {schema_version: int, failures: []Placement_Failure}
+	if json.unmarshal(transmute([]u8)f.body_json, &body, allocator = context.temp_allocator) != nil || body.schema_version != 1 {
+		return nil, domain.domain_error(.Internal_Error, "invalid placement snapshot")
 	}
-	return nil, {}
+	return body.failures, {}
 }
 
 recover_placement :: proc(svc: ^Service, auth: contracts.Auth_Context, task_id: domain.Task_ID, input: Placement_Recovery_Input) -> (domain.Task, bool, domain.Domain_Error) {
