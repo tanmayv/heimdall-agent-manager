@@ -55,7 +55,7 @@ carried an action card no longer shows that card once it is deleted.
 | `heimdall_retention_mode{policy}` | 0 off, 1 dry run, 2 delete |
 
 Gauges describe one run. A run that hit its batch cap covers part of the data; its log line
-says `complete=false`. Every run that examined rows or failed writes one
+says `complete=false`. Every enabled run, including a final empty page, writes one
 `ham-hub retention policy=cards …` audit line.
 
 | Kept reason | Meaning |
@@ -72,14 +72,17 @@ Turning deletion on also clears the existing backlog: there is no separate backf
 
 1. Run the release with the default (dry run). Wait for a run that logs `complete=true`.
 2. Check that `errors_total` is 0 and that `would_delete_rows` and `kept_rows` look right.
+   When a scan spans runs, use the audit lines from startup through the first
+   `complete=true` for the totals. The gauges only show the most recent run.
 3. Back up the database and verify the copy. `.backup` is safe while the hub runs:
    ```bash
    sqlite3 /path/to/heimdall.db ".backup '/path/to/heimdall-before-retention.db'"
    sqlite3 /path/to/heimdall-before-retention.db "PRAGMA integrity_check; SELECT status, COUNT(*) FROM cards GROUP BY status;"
    ```
 4. Restart the hub with `--retention cards=delete`.
-5. After the next run, compare `rows_deleted_total` with the dry-run number and confirm that
-   pending and snoozed counts did not drop. Up to 10,000 rows are examined per run.
+5. Compare the increase in `rows_deleted_total` after a full scan with the dry-run
+   total, allowing for intervening activity. Confirm that the cleanup did not
+   remove pending or snoozed cards. Up to 10,000 rows are examined per run.
 
 **To stop:** restart with `--retention cards=off` (or `dry-run`). A batch already committed
 stays deleted.

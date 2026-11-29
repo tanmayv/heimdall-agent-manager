@@ -3,6 +3,7 @@ package card
 import "base:runtime"
 import "core:fmt"
 import "core:mem/virtual"
+import "core:os"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -28,8 +29,10 @@ Rt :: struct {
 }
 
 rt_open :: proc(t: ^testing.T, r: ^Rt, name: string, mode := retention.Mode.Delete) {
-	ph_open(t, &r.h, name)
+	ph_open(t, &r.h, fmt.tprintf("%s-%d", name, os.get_pid()))
 	r.clock = platform.Clock{now = proc(ctx: platform.Clock_Context) -> string { return RT_NOW }}
+	r.h.svc.clock = &r.clock
+	r.h.content_svc.clock = &r.clock
 	r.w = retention.Worker{uow_factory = &r.h.factory, clock = &r.clock, sleep = proc(d: time.Duration) {}, check_budget = time.Minute}
 	retention.register(&r.w, card_retention_policy(&r.h.svc))
 	retention.set_mode(&r.w.policies[0], mode)
@@ -351,9 +354,17 @@ test_retention_batch_and_projection_serialize :: proc(t: ^testing.T) {
 		real: retention.Policy,
 		race: ^Rt_Race,
 		worker: ^thread.Thread,
-		finished_inside: bool,
+		projection_at_gate: sync.Sema,
+		begin_attempted, finished_inside: bool,
 	}
 	hook := Hook{real = r.w.policies[0].policy, race = &race}
+	observed := iface.Unit_Of_Work_Factory{ctx = &hook, begin = proc(ctx: rawptr) -> (iface.Unit_Of_Work, bool, domain.Domain_Error) {
+		k := (^Hook)(ctx)
+		k.begin_attempted = true
+		sync.sema_post(&k.projection_at_gate)
+		return iface.unit_of_work_begin(&k.race.r.h.factory)
+	}}
+	r.h.svc.uow_factory = &observed
 	p := &r.w.policies[0].policy
 	p.ctx = &hook
 	p.list = proc(ctx: rawptr, cutoff, a, b: string, limit: int) -> ([]retention.Candidate, domain.Domain_Error) {
@@ -369,15 +380,19 @@ test_retention_batch_and_projection_serialize :: proc(t: ^testing.T) {
 		n, err := k.real.delete_batch(k.real.ctx, rows)
 		{
 			context.allocator = runtime.heap_allocator()
-			k.worker = thread.create_and_start_with_data(k.race, proc(data: rawptr) {
+			k.worker = thread.create_and_start_with_data(k, proc(data: rawptr) {
 				context.allocator = runtime.heap_allocator()
-				q := (^Rt_Race)(data)
+				observed := (^Hook)(data)
+				q := observed.race
+				// Also signal on exit so a projection that skips begin fails
+				// the assertion instead of hanging the test.
+				defer sync.sema_post(&observed.projection_at_gate)
 				ok, _ := project_task_card(&q.r.h.svc, PH_OWNER, "task_s")
 				sync.atomic_store(&q.projected, ok)
 				sync.atomic_store(&q.done, true)
 			})
 		}
-		time.sleep(50 * time.Millisecond)
+		sync.sema_wait(&k.projection_at_gate)
 		k.finished_inside = sync.atomic_load(&k.race.done)
 		// Lock order: the waiting projection does not hold projector_mutex.
 		if sync.mutex_try_lock(&k.race.r.h.svc.projector_mutex) {
@@ -391,7 +406,7 @@ test_retention_batch_and_projection_serialize :: proc(t: ^testing.T) {
 	thread.join(hook.worker)
 	thread.destroy(hook.worker)
 	testing.expect_value(t, stats.deleted, 1)
-	testing.expect(t, !hook.finished_inside, "projection waits for the batch")
+	testing.expect(t, hook.begin_attempted && !hook.finished_inside, "projection reaches the transaction gate and waits for the batch")
 	testing.expect_value(t, race.errors, 0)
 	testing.expect(t, sync.atomic_load(&race.projected), "projection completes after it")
 	testing.expect(t, !rt_has(&r, cid), "and does not bring the card back")
@@ -475,4 +490,35 @@ test_settled_list_uses_the_partial_index :: proc(t: ^testing.T) {
 	testing.expect_value(t, err.code, domain.Error_Code.Internal_Error)
 	stats := rt_run(&r)
 	testing.expect(t, stats.failed && stats.failed_stage == "list", "retention stops rather than scanning")
+}
+
+// Run real SQLite batches with the production check budget. Report measured
+// time for each run (including BEGIN and COMMIT), but do not assert host speed.
+@(test)
+test_retention_batch_pages_many_settled_cards :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	r: Rt
+	rt_open(t, &r, "ret_batch_page")
+	defer rt_close(&r)
+	r.w.check_budget = 0 // production default
+	r.w.max_batches = 1
+	N :: 450
+	for i in 0 ..< N {
+		_ = rt_task_card(t, &r, fmt.tprintf("task_bulk_%03d", i), domain.CARD_STATUS_ACCEPTED, .Completed)
+	}
+	total, batches := 0, 0
+	for _ in 0 ..= N {
+		started := time.tick_now()
+		stats := rt_run(&r)
+		elapsed := time.tick_since(started)
+		if !testing.expect(t, !stats.failed, stats.failed_stage) do return
+		if !testing.expect(t, stats.batches <= 1 && stats.examined <= 200, "each transaction examines at most 200 rows") do return
+		total += stats.deleted
+		batches += stats.batches
+		if stats.examined > 0 do fmt.printfln("cards retention timing: %d rows in %v", stats.examined, elapsed)
+		if stats.complete do break
+		if !testing.expect(t, stats.deleted > 0, "each non-final batch makes progress") do return
+	}
+	testing.expect_value(t, total, N)
+	testing.expect(t, batches >= 3, "more than 200 rows are paged")
 }

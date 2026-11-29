@@ -385,13 +385,12 @@ kept_for :: proc(stats: Run_Stats, reason: string) -> int {
 	return 0
 }
 
-// log_run is the audit line: one per run that looked at anything or failed.
+// log_run audits every enabled run, including a final empty page.
 @(private = "file")
 log_run :: proc(st: ^Policy_State, stats: Run_Stats) {
 	if stats.failed {
 		fmt.eprintfln("ham-hub WARN retention policy=%s mode=%s failed stage=%s code=%v deleted=%d (the failing batch deleted nothing)", st.policy.name, mode_string(st.mode), stats.failed_stage, stats.failed_code, stats.deleted)
 		return
 	}
-	if stats.examined == 0 do return
 	fmt.eprintfln("ham-hub retention policy=%s mode=%s examined=%d deleted=%d would_delete=%d kept=%d batches=%d complete=%v", st.policy.name, mode_string(st.mode), stats.examined, stats.deleted, stats.would_delete, stats.kept, stats.batches, stats.complete)
 }
