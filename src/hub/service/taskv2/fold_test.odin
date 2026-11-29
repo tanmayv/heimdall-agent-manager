@@ -341,3 +341,38 @@ test_fold_ready_infrastructure_block_preserves_handoff_budget :: proc(t: ^testin
 	testing.expect_value(t, view.counting_attempts, 1)
 	testing.expect_value(t, view.state, domain.Task_State.In_Progress)
 }
+
+// Recovery events (recovery.odin): the overlay, the refund, and a submission
+// whose reviewers are removed afterwards never folds to done through it.
+@(test)
+test_fold_recovery_overlay_refund_and_gate :: proc(t: ^testing.T) {
+	ev :: proc(kind, payload: string) -> domain.Task_Event { return domain.Task_Event{kind = kind, payload_json = payload, ts_ms = 7} }
+	grant :: `{"kind":"work","lease_id":"l1","instance_id":"i1"}`
+	opened :: `{"recovery_task_id":"task_r","cause":"agent_not_running","refund":true,"in_review":false}`
+	events := make([dynamic]domain.Task_Event, context.temp_allocator)
+	append(&events, ev(EV_PUBLISHED, "{}"), ev(EV_LEASE_GRANTED, grant), ev(EV_BLOCKED, `{"waiting_on":{"kind":"agent_not_running","agent_id":"a"}}`), ev(EV_RECOVERY_OPENED, opened))
+	input := Fold_Input{deps_done = true, kind = .Task, reviewers_count = 1, max_attempts = 1}
+	v := fold_task(events[:], input)
+	testing.expect(t, v.state == .Backlog && v.recovering && is_recovery_block(v.blocked_on_json) && v.counting_attempts == 0, "waiting on recovery; the attempt is refunded")
+	append(&events, ev(EV_ANSWERED, "{}"))
+	testing.expect(t, fold_task(events[:], input).recovering, "an answer does not bypass it")
+	append(&events, ev(EV_RECOVERY_RESOLVED, "{}"))
+	v = fold_task(events[:], input)
+	testing.expect(t, v.state == .Ready && v.blocked_on_json == "" && budget_allows_grant(v, 1), "ready with a fresh lease")
+	append(&events, ev(EV_RECOVERY_RESOLVED, "{}"))
+	testing.expect_value(t, fold_task(events[:], input).state, domain.Task_State.Ready)
+	input.deps_done = false
+	testing.expect_value(t, fold_task(events[:], input).state, domain.Task_State.Backlog)
+
+	review := []domain.Task_Event{ev(EV_PUBLISHED, "{}"), ev(EV_LEASE_GRANTED, grant), ev(EV_SUBMITTED, "{}"), ev(EV_RECOVERY_OPENED, `{"recovery_task_id":"task_r","cause":"agent_not_running","in_review":true}`), ev(EV_RECOVERY_RESOLVED, "{}")}
+	none := Fold_Input{deps_done = true, kind = .Task, reviewers_count = 0}
+	testing.expect_value(t, fold_task(review[:3], none).state, domain.Task_State.Done)
+	testing.expect_value(t, fold_task(review[:4], none).state, domain.Task_State.Backlog)
+	testing.expect_value(t, fold_task(review, none).state, domain.Task_State.In_Review)
+
+	escalated := []domain.Task_Event{ev(EV_PUBLISHED, "{}"), ev(EV_RECOVERY_OPENED, opened), ev(EV_RECOVERY_ESCALATED, `{"cause":"unplaceable","reason":"recovery_cancelled"}`)}
+	v = fold_task(escalated, input)
+	testing.expect(t, v.state == .Backlog && !v.recovering && is_recovery_escalated_block(v.blocked_on_json), v.blocked_on_json)
+	reopened := []domain.Task_Event{escalated[0], escalated[1], ev(EV_CANCELLED, "{}"), ev(EV_REOPENED, "{}")}
+	testing.expect(t, !fold_task(reopened, input).recovering, "a reopened ticket starts over")
+}

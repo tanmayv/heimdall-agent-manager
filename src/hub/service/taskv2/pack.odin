@@ -854,12 +854,14 @@ dependencies_pack_json :: proc(svc: ^Service, task: domain.Task) -> string {
 	// The edges of this task only, not every edge of the chain (spec SCHED 10.2).
 	deps, derr := iface.taskchain_list_dependencies_by_task(svc.repo, task.task_id, task.owner_user_id)
 	if derr.code != .None do return "[]"
-    if task.workflow_run_id == "" {
+    {
         edges, err := iface.taskchain_list_work_dependencies_by_dependent(svc.repo, task.chain_id, task.owner_user_id, domain.Work_Item_Ref{kind = domain.WORK_ITEM_TASK, id = string(task.task_id)})
         if err.code == .None {
             combined := make([dynamic]domain.Task_Dependency, context.temp_allocator)
             append(&combined, ..deps)
             for edge in edges {
+                // A stage ticket's only work edge is its recovery task.
+                if task.workflow_run_id != "" && edge.edge_kind != domain.WORK_EDGE_RECOVERY do continue
                 if edge.removed_at == "" && edge.dependent.kind == domain.WORK_ITEM_TASK && edge.dependent.id == string(task.task_id) && edge.prerequisite.kind == domain.WORK_ITEM_TASK {
                     append(&combined, domain.Task_Dependency{task_id = task.task_id, depends_on_task_id = domain.Task_ID(edge.prerequisite.id)})
                 }

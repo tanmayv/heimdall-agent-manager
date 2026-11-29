@@ -468,6 +468,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.taskchains.catalog = graph.repos.event_outbox
 	graph.task_engine = taskv2.new_service(&graph.repos.taskchains, &graph.repos.agents, &graph.repos.bridges, &graph.clock, &graph.ids)
 	graph.task_engine.legacy_event_notices = config.legacy_event_notices
+	graph.task_engine.recovery_tasks = config.recovery_tasks
 	graph.task_engine.coordinator_idle_completed_seconds = config.coordinator_idle_completed_seconds
 	graph.task_engine.coordinator_idle_seconds = config.coordinator_idle_seconds
 	// Hub_Config 0 = disabled; the engine reads 0 as "default", < 0 as disabled.

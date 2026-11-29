@@ -27,8 +27,12 @@ EV_ANSWERED          :: "answered"           // {}
 EV_MERGE_CONFLICT    :: "merge_conflict"     // {branch, workdir, detail}  — done → blocked on a human
 EV_HELD              :: "held"               // {reason, by}  — coordinator/owner hold (REQ-TV2-5): no new lease until released
 EV_HOLD_RELEASED     :: "hold_released"      // {}
+EV_RECOVERY_OPENED    :: "recovery_opened"    // {recovery_task_id, cause, phase, agent_id, refund, in_review, reviewers, user_approval, previous_block?} — the ticket waits for its coordinator recovery task (recovery.odin)
+EV_RECOVERY_RESOLVED  :: "recovery_resolved"  // {recovery_task_id, cause} — recovery done: the old block is cleared
+EV_RECOVERY_ESCALATED :: "recovery_escalated" // {cause, reason, in_review, recovery_task_id?, previous_block?} — parked on the user; no recovery task is open
 // Audit-only kinds (no fold effect):
 EV_CREATED           :: "created"
+EV_RECOVERY_RESTARTED :: "recovery_restarted" // {agent_id, target} — the one automatic restart before a recovery task
 EV_UPDATED           :: "updated"            // {fields:[…]}
 EV_DEP_ADDED         :: "dep_added"          // {depends_on}
 EV_DEP_REMOVED       :: "dep_removed"        // {depends_on}

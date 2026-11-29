@@ -3,6 +3,12 @@ package domain
 WORK_ITEM_TASK :: "task"
 WORK_ITEM_WORKFLOW_RUN :: "workflow_run"
 
+// Edge kinds. An input edge is an ordinary prerequisite whose output is consumed.
+// A recovery edge makes a started ticket wait for its coordinator recovery task;
+// only the hub adds or removes it, and it is never an input.
+WORK_EDGE_INPUT :: "input"
+WORK_EDGE_RECOVERY :: "recovery"
+
 // External dependencies address ordinary tickets or whole runs, never a
 // generated stage task. Internal workflow dependencies remain engine-owned.
 Work_Item_Ref :: struct {
@@ -25,6 +31,7 @@ Work_Dependency :: struct {
 	removed_by_kind: string,
 	removed_by_id:   string,
 	removal_reason:  string,
+	edge_kind:       string, // WORK_EDGE_*; "" reads as input
 }
 
 // A receipt freezes what a consumer actually used at start. Generation means

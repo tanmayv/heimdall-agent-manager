@@ -21,7 +21,8 @@ attention_placement_card_id :: proc(task: domain.Task) -> domain.Card_ID {
 project_placement_card :: proc(s: ^Card_Service, owner: domain.User_ID, task_id: domain.Task_ID, task: domain.Task, found: bool, uow: ^iface.Unit_Of_Work = nil) -> (bool, domain.Domain_Error) {
 	if s.taskchains.engine == nil do return true, {}
 	failures: []taskv2.Placement_Failure
-	if found && task.owner_user_id == owner && !domain.task_state_is_terminal(task.state) {
+	// A recoverable failure is the coordinator's first (taskv2/recovery.odin).
+	if found && task.owner_user_id == owner && !domain.task_state_is_terminal(task.state) && !taskv2.recovery_hides_placement(s.taskchains.engine, task) {
 		err: domain.Domain_Error
 		failures, err = taskv2.placement_failures(s.taskchains.engine, task)
 		if err.code != .None do return false, err

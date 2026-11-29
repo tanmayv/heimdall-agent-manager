@@ -181,6 +181,11 @@ A chain can override the window with a positive `lease_stall_seconds` in its def
 task event recorded by the holder (task comments, heartbeat notes, requirement acknowledgements).
 Submit, handoff and block end the watch.
 
+**Recovery tasks** (`--recovery-tasks true` / `HEIMDALL_RECOVERY_TASKS=true`, default off): a ticket that is
+stuck in review, out of attempts, without a running agent or unplaceable waits for a recovery task of the
+chain coordinator instead of raising a user card. The user is asked only when recovery is not possible,
+fails again or is cancelled.
+
 A stop is deferred while the coordinator is busy, holds a task lease, or has unread user input.
 The instance then shows *Stopped automatically* with the reason.
 

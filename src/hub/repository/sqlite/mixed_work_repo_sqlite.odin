@@ -17,6 +17,7 @@ work_dependency_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Work_Dependency 
 		removed_by_kind = column_text(stmt, 11),
 		removed_by_id = column_text(stmt, 12),
 		removal_reason = column_text(stmt, 13),
+		edge_kind = column_text(stmt, 14),
 		dependent = domain.Work_Item_Ref{kind = column_text(stmt, 3), id = column_text(stmt, 4)},
 		prerequisite = domain.Work_Item_Ref{kind = column_text(stmt, 5), id = column_text(stmt, 6)},
 	}
@@ -27,7 +28,7 @@ insert_work_dependency_sqlite :: proc(ctx: rawptr, record: domain.Work_Dependenc
 	defer tx_repository_leave(guard)
 
 	impl := (^Taskchain_Repo_SQLite)(ctx)
-	stmt, err := mixed_work_prepare(impl, "INSERT INTO work_dependencies (dependency_id, chain_id, owner_user_id, dependent_kind, dependent_id, prerequisite_kind, prerequisite_id, created_by_kind, created_by_id, created_at, removed_at, removed_by_kind, removed_by_id, removal_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);", "work_dependency insert")
+	stmt, err := mixed_work_prepare(impl, "INSERT INTO work_dependencies (dependency_id, chain_id, owner_user_id, dependent_kind, dependent_id, prerequisite_kind, prerequisite_id, created_by_kind, created_by_id, created_at, removed_at, removed_by_kind, removed_by_id, removal_reason, edge_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);", "work_dependency insert")
 	if err.code != .None do return domain.Work_Dependency{}, false, err
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, record.dependency_id)
@@ -44,13 +45,14 @@ insert_work_dependency_sqlite :: proc(ctx: rawptr, record: domain.Work_Dependenc
 	bind_text(stmt, 12, record.removed_by_kind)
 	bind_text(stmt, 13, record.removed_by_id)
 	bind_text(stmt, 14, record.removal_reason)
+	bind_text(stmt, 15, record.edge_kind if record.edge_kind != "" else domain.WORK_EDGE_INPUT)
 	if sqlite3_step(stmt) != SQLITE_DONE do return domain.Work_Dependency{}, false, domain.domain_error(.Conflict, "work_dependency violates the mixed-work contract")
 	return record, true, domain.Domain_Error{}
 }
 
 list_work_dependencies_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID) -> ([]domain.Work_Dependency, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
-	stmt, err := mixed_work_prepare(impl, "SELECT dependency_id, chain_id, owner_user_id, dependent_kind, dependent_id, prerequisite_kind, prerequisite_id, created_by_kind, created_by_id, created_at, removed_at, removed_by_kind, removed_by_id, removal_reason FROM work_dependencies WHERE chain_id = ? AND owner_user_id = ? ORDER BY created_at, dependency_id;", "list_work_dependencies")
+	stmt, err := mixed_work_prepare(impl, "SELECT dependency_id, chain_id, owner_user_id, dependent_kind, dependent_id, prerequisite_kind, prerequisite_id, created_by_kind, created_by_id, created_at, removed_at, removed_by_kind, removed_by_id, removal_reason, edge_kind FROM work_dependencies WHERE chain_id = ? AND owner_user_id = ? ORDER BY created_at, dependency_id;", "list_work_dependencies")
 	if err.code != .None do return nil, err
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(chain_id))
@@ -244,7 +246,7 @@ complete_work_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, 
 // read only these, never every edge of the chain.
 list_work_dependencies_by_dependent_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID, item: domain.Work_Item_Ref) -> ([]domain.Work_Dependency, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
-	stmt, err := mixed_work_prepare(impl, "SELECT dependency_id, chain_id, owner_user_id, dependent_kind, dependent_id, prerequisite_kind, prerequisite_id, created_by_kind, created_by_id, created_at, removed_at, removed_by_kind, removed_by_id, removal_reason FROM work_dependencies WHERE chain_id = ? AND dependent_kind = ? AND dependent_id = ? AND owner_user_id = ? ORDER BY created_at, dependency_id;", "list_work_dependencies_by_dependent")
+	stmt, err := mixed_work_prepare(impl, "SELECT dependency_id, chain_id, owner_user_id, dependent_kind, dependent_id, prerequisite_kind, prerequisite_id, created_by_kind, created_by_id, created_at, removed_at, removed_by_kind, removed_by_id, removal_reason, edge_kind FROM work_dependencies WHERE chain_id = ? AND dependent_kind = ? AND dependent_id = ? AND owner_user_id = ? ORDER BY created_at, dependency_id;", "list_work_dependencies_by_dependent")
 	if err.code != .None do return nil, err
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(chain_id))

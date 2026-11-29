@@ -812,9 +812,10 @@ fold_stage :: proc(svc: ^Service, chain: Workflow_Context, stage_key: string, ta
 		if inst.state == .Cancelled {
 			any_failed = true
 		} else if inst.state == .Backlog && strings.trim_space(inst.blocked_on_json) != "" {
-			if strings.contains(inst.blocked_on_json, `"budget_exhausted"`) || strings.contains(inst.blocked_on_json, `"oscillation"`) {
-				any_failed = true
-			}
+			// With recovery tasks on, these two become a recovery or a user
+			// card (recovery.odin); neither fails the run.
+			reason := jsonx.extract_string(inst.blocked_on_json, "reason", "", true, context.temp_allocator)
+			if !recovery_enabled(svc) && (reason == "budget_exhausted" || reason == "oscillation") do any_failed = true
 		}
 	}
 	outputs := make([dynamic]string, 0, len(instances), allocator)

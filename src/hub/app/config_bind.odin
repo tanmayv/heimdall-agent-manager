@@ -122,6 +122,10 @@ Hub_Config :: struct {
 	// 0 disables; default DEFAULT_LEASE_STALL_SECONDS (20 min). A chain may
 	// override it with defaults_json.lease_stall_seconds.
 	lease_stall_seconds: int,
+	// System problems (stuck in review, out of attempts, agent not running,
+	// unplaceable) become coordinator recovery tasks (taskv2/recovery.odin).
+	// Default off (--recovery-tasks / HEIMDALL_RECOVERY_TASKS).
+	recovery_tasks: bool,
 	// VAPID keypair for Web Push (WP-STORE-2). Both keys are unpadded base64url;
 	// the public key is the uncompressed P-256 point served to clients, the
 	// private key is the 32-byte scalar used to sign VAPID JWTs. The private key
