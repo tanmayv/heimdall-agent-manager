@@ -94,7 +94,8 @@ bridge_agent_force_reset_with :: proc(instance_id: string, hub_run: int, ops: Br
 	// The stop intent stays: it keeps a late signal from reviving the row, and
 	// the next launch clears it. Every run known so far is revoked, so a launch
 	// still queued here cannot start it; the Hub opens its next run above.
-	result.local_run_count = max(result.local_run_count, hub_run)
+	// An earlier floor counts too, or a Hub behind it would open a refused run.
+	result.local_run_count = max(result.local_run_count, hub_run, bridge_agent_revoked_through(instance_id))
 	_ = bridge_agent_token_invalidate_instance(instance_id)
 	bridge_agent_revoke_runs(instance_id, result.local_run_count)
 	bridge_runtime_remove_launch(instance_id)

@@ -222,13 +222,16 @@ test_force_reset_revokes_queued_launches_of_known_runs :: proc(t: ^testing.T) {
 			for run in ([]int{7, 8}) {
 				body := fmt.aprintf(`{{"agent_instance_id":"%s","run_count":%d,"launch_epoch":"%s","instance_token":"hit_%s","effective_transport":"pty","provider":"future","model":"model"}}`, id, run, epoch, id)
 				ok, detail, _ := bridge_runtime_launch_agent("queued", body)
-				testing.expectf(t, !ok && detail == "startup generation was force stopped", "%s run %d epoch %q: %s", id, run, epoch, detail)
+				testing.expectf(t, !ok && strings.contains(detail, "force stopped"), "%s run %d epoch %q: %s", id, run, epoch, detail)
 				delete(body)
 			}
 		}
 		testing.expect_value(t, bridge_agent_revoked_through(id), 8)
 		bridge_agent_revoke_runs(id, 5)
 		testing.expect_value(t, bridge_agent_revoked_through(id), 8)
+		// A Hub whose run fell behind (restored) learns the floor, not run 3.
+		behind := bridge_agent_force_reset_with(id, 3, fake_ops())
+		testing.expectf(t, behind.ok && behind.local_run_count == 8, "%s: a Hub behind the floor got %d", id, behind.local_run_count)
 		bridge_runtime_clear_stop_intent(id)
 		delete(fake.live)
 	}

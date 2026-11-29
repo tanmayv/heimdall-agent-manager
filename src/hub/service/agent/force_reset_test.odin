@@ -201,3 +201,37 @@ test_force_restart_ends_an_open_reconfiguration :: proc(t: ^testing.T) {
 		testing.expect(t, found && op.phase == .Failed && op.failure_code == "recovery_stopped")
 	})
 }
+
+// Only a run someone else opened counts as this restart's run. A launch that
+// could not be sent is a failure, although its row already reads launching.
+@(test)
+test_force_restart_reports_an_unsent_launch_and_accepts_a_raced_start :: proc(t: ^testing.T) {
+	start_test_run(t, proc(t: ^testing.T, h: ^Start_Test) {
+		force_setup(t, h)
+		h.fail_send = true
+		row, ok, err := force_restart_instance(&h.service, start_test_auth(), "inst")
+		testing.expect(t, !ok && err.code == .Bridge_Offline, err.message)
+		testing.expect_value(t, row.run_count, start_test_row(t, h).run_count)
+		h.fail_send = false
+
+		force_setup(t, h)
+		before := start_test_row(t, h).run_count
+		h.service.fixture_before_force_start = proc(service: ^Agent_Service) {
+			service.fixture_before_force_start = nil
+			_, started, start_err := restart_instance(service, start_test_auth(), "inst", .Lease_Wake)
+			testing.expect(ff.t, started, start_err.message)
+		}
+		raced, raced_ok, raced_err := force_restart_instance(&h.service, start_test_auth(), "inst")
+		testing.expect(t, raced_ok, raced_err.message)
+		testing.expect_value(t, raced.run_count, before + 1)
+
+		// A run that is already stopping again is not a restarted agent.
+		force_setup(t, h)
+		h.service.fixture_before_force_start = proc(service: ^Agent_Service) {
+			service.fixture_before_force_start = nil
+			start_test_sql(ff.t, ff.h, "UPDATE agent_instances SET run_count=run_count+1, runtime_status='stopping';")
+		}
+		_, stopping_ok, stopping_err := force_restart_instance(&h.service, start_test_auth(), "inst")
+		testing.expect(t, !stopping_ok && stopping_err.code == .Conflict)
+	})
+}

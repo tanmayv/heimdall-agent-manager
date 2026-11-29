@@ -774,7 +774,7 @@ export function LiveInstanceDetailPane({
           timestamp={startedAt ? `Started ${relativeTime(startedAt)}` : undefined}
           timestampTooltip={startedAt ? absoluteTime(startedAt) : undefined}
           actions={
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="secondary"
                 data-debug-id="live-instance-chat-link"
@@ -787,6 +787,7 @@ export function LiveInstanceDetailPane({
                 variant="secondary"
                 data-debug-id="live-instance-restart-btn"
                 loading={isRestarting}
+                disabled={isForcing}
                 onClick={handleRestart}
               >
                 Restart
@@ -795,6 +796,7 @@ export function LiveInstanceDetailPane({
                 variant="danger"
                 data-debug-id="live-instance-stop-btn"
                 loading={isStopping}
+                disabled={isForcing}
                 onClick={handleStop}
               >
                 Stop

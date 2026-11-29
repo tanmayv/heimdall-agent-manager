@@ -53,25 +53,26 @@ force_stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Contex
 
 // force_restart_instance resets the instance and starts a new run. It is not a
 // user stop: the agent keeps its task claim. When the start fails the process
-// is already gone, so the stopped row is returned with the error and Start
+// is already gone, so the current row is returned with the error and Start
 // remains available.
 force_restart_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
 	if !force_reset_claim(service, instance_id) do return {}, false, domain.domain_error(.Conflict, "a force stop or force restart is already in progress")
 	defer force_reset_release(service, instance_id)
 	stopped, reset, reset_err := force_reset_claimed(service, auth, instance_id, user_stop = false)
 	if !reset do return {}, false, reset_err
+	reset_run := stopped.run_count
+	when ODIN_TEST { if service.fixture_before_force_start != nil do service.fixture_before_force_start(service) }
 	started, _, ok, err := start(service, auth, instance_id, {if_live = .Relaunch, reason = .User_Restart, expected = &stopped})
 	if !ok {
-		// A lease or message wake may have opened the new run first. The restart
-		// asked for exactly that run.
-		if fresh, found, _ := iface.agent_get_instance(service.agents, instance_id); found {
-			if fresh.run_count > stopped.run_count && fresh.bridge_id == stopped.bridge_id && runtime_expected_active(fresh.runtime_status) {
-				domain.agent_instance_destroy(&stopped)
-				return fresh, true, {}
-			}
-			domain.agent_instance_destroy(&fresh)
-		}
-		return stopped, false, err
+		fresh, found, _ := iface.agent_get_instance(service.agents, instance_id)
+		if !found do return stopped, false, err
+		domain.agent_instance_destroy(&stopped)
+		// A lease or message wake may have opened the new run first: the restart
+		// asked for exactly that run. Only start_raced means this call opened none;
+		// a run whose launch could not be sent is a failure.
+		raced := err.code == .Conflict && jsonx.extract_string(err.details_json, "code", "", true, context.temp_allocator) == "start_raced"
+		if raced && fresh.run_count > reset_run && fresh.runtime_status != "stopping" && runtime_expected_active(fresh.runtime_status) do return fresh, true, {}
+		return fresh, false, err
 	}
 	domain.agent_instance_destroy(&stopped)
 	return started, true, {}
