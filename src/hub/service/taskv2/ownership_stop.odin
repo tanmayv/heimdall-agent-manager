@@ -188,7 +188,12 @@ confirm_ownership_stop_result :: proc(svc:^Service,bridge_id,command_id,result_j
     // delivers it immediately; ordinary identity/phase checks still apply.
     // A failed activation rolls back its own savepoint, preserving only
     // the confirmed stop; the coordinator can retry after repair.
-    _,_,_=lease_claim(svc,contracts.Auth_Context{kind=.Internal_User,user_id=string(task.owner_user_id)},Lease_Claim_Input{task_id=task.task_id,instance_id=claim.holder_instance_id})
+    _,granted,_:=lease_claim(svc,contracts.Auth_Context{kind=.Internal_User,user_id=string(task.owner_user_id)},Lease_Claim_Input{task_id=task.task_id,instance_id=claim.holder_instance_id})
+    if !granted {
+     // An attention assignment is one user operation. If its delayed
+     // activation fails, return it rather than keeping a stranded reservation.
+     if _,aerr:=attention_return_for_lease(svc,&u,claim);aerr.code!=.None {_,_=end_uow(svc,&u,false);return false,aerr}
+    }
    }
   }
  }

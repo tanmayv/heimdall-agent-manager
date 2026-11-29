@@ -108,6 +108,10 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 	json_raw(&p, "requirements", requirements_snapshot(c.task.brief_json))
 	json_str(&p, "head", jsonx.extract_string(input.vcs_json, "head", "", true, context.temp_allocator))
 	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted")
+	if rok {
+		rerr = attention_record_submission(svc, &u, c.lease)
+		rok = rerr.code == .None
+	}
 	if rok do rok, rerr = after_chain_change(svc, &u, c.task.chain_id, c.task.owner_user_id, .Lease_Released)
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr
@@ -404,6 +408,12 @@ review_post :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Review_I
 		}
 	}
 
+	if has_target {
+		if aerr := attention_assignment_decision_guard(svc.repo, inst.owner_user_id, target_task.task_id, inst.agent_id); aerr.code != .None {
+			_, _ = end_uow(svc, &u, false)
+			return {}, false, aerr
+		}
+	}
 	if strings.trim_space(input.on_behalf_of) != "" || (has_target && target_task.kind == .Gate) {
 		if tid == "" {
 			_, _ = end_uow(svc, &u, false)
@@ -485,6 +495,10 @@ review_post :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Review_I
 	}
 	task, tok, terr := iface.taskchain_get_task(svc.repo, lease.task_id)
 	if !tok { _, _ = end_uow(svc, &u, false); return {}, false, terr }
+	if aerr := attention_assignment_decision_guard(svc.repo, inst.owner_user_id, task.task_id, inst.agent_id); aerr.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, aerr
+	}
 	if state, rerr := requirements_read(svc.repo, task); rerr.code != .None || (state.revision > 1 && input.lease_id != lease.lease_id) {
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, domain.domain_error(.Conflict, "review must name the current review lease")
@@ -672,6 +686,15 @@ task_answer :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note: str
         _, _ = end_uow(svc, &u, false)
         return {}, false, err
     }
+	if actor.kind == ACTOR_AGENT || actor.kind == ACTOR_COORDINATOR {
+		if inst, found, _ := iface.agent_get_instance(svc.agents, actor.id); found {
+			defer domain.agent_instance_destroy(&inst)
+			if err := attention_assignment_decision_guard(svc.repo, task.owner_user_id, task.task_id, inst.agent_id); err.code != .None {
+				_, _ = end_uow(svc, &u, false)
+				return {}, false, err
+			}
+		}
+	}
 	// Re-read inside the unit of work: a recovery may have opened meanwhile.
 	if is_recovery_block(task.blocked_on_json) {
 		_, _ = end_uow(svc, &u, false)

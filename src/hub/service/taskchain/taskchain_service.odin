@@ -1164,6 +1164,13 @@ update_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 	// REQ-AUTHZ-2: any agent instance of the task's owner may update it.
 	task, ok, err := get_task_for_owner_write(service, auth, task_id)
 	if !ok do return domain.Task{}, false, err
+	if auth.kind == .Instance_Token {
+		inst, present, ierr := iface.agent_get_instance(service.agents, auth.agent_instance_id)
+		if !present do return {}, false, ierr
+		if inst.owner_user_id != task.owner_user_id do return {}, false, domain.domain_error(.Not_Found, "instance not found")
+		defer domain.agent_instance_destroy(&inst)
+		if e := taskv2.attention_assignment_decision_guard(service.repo, task.owner_user_id, task_id, inst.agent_id); e.code != .None do return {}, false, e
+	}
 	if err := require_manual_task(task); err.code != .None do return {}, false, err
 	chain, chain_ok, chain_err := iface.taskchain_get_chain(service.repo, task.chain_id)
 	if !chain_ok do return domain.Task{}, false, chain_err

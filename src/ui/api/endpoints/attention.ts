@@ -23,7 +23,7 @@ export type AttentionKind = 'message' | 'task' | 'memory' | 'agent_blocker';
 export const ATTENTION_RANGES: readonly AttentionRange[] = ['6h', '24h', '7d', 'all'];
 
 /** total = message + task + memory + agent_blocker (the bar pill); snoozed is separate and never in total. */
-export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; snoozed: number; agent_blocker: number };
+export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; snoozed: number; agent_blocker: number; assigned?: number };
 
 export type AttentionExcerpt = { author_name: string; body: string; at: string };
 
@@ -117,7 +117,26 @@ export type AttentionBlockerRefs = { agent_instance_id: string; chain_id: string
 export type AttentionMemoryRefs = { memory_id: string; agent_instance_id: string; chain_id: string };
 export type AttentionMessageRefs = { conversation_id: string; agent_instance_id: string; message_id: string };
 
+/** Assign is recommendation-only, except a Fix card takes over the ticket. */
+export type AttentionAssignInput = {
+  request_id: string;
+  agent_id: string;
+  chain_id?: string;
+  new_instance?: { bridge_id: string; provider?: string; model?: string; provider_profile?: string };
+};
+
+export type AttentionAssignment = {
+  request_id: string;
+  status: 'assigned' | 'returned' | 'taken_back' | 'stopped';
+  agent_name: string;
+  work_task_id: string;
+  /** May be a sealed handoff summary. Use the existing vault display handling. */
+  recommendation?: string;
+  recommended_option_id?: string;
+};
+
 type AttentionItemBase = {
+  assignment?: AttentionAssignment;
   card_id: string;
   provider: string;
   reason: string;
@@ -150,7 +169,7 @@ const EMPTY_COUNTS = EMPTY_ATTENTION_COUNTS;
 export function normalizeAttentionCounts(raw: any): AttentionCounts {
   const n = (v: any) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
   if (!raw || typeof raw !== 'object') return { ...EMPTY_COUNTS };
-  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker) };
+  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker), ...(n(raw.assigned) > 0 ? { assigned: n(raw.assigned) } : {}) };
 }
 
 /** Keeps only well-formed items of the kinds v1 renders. */
@@ -163,7 +182,7 @@ export function normalizeAttentionItems(raw: any): AttentionItem[] {
     .map((item: any) => ({ ...item, snoozed: item.snoozed === true, snooze_until: typeof item.snooze_until === 'string' ? item.snooze_until : '' }));
 }
 
-function attentionQuery(path: string, range: AttentionRange, kind?: AttentionKind) {
+function attentionQuery(path: string, range: AttentionRange, kind?: AttentionKind | 'assigned') {
   const params = new URLSearchParams({ since: range });
   if (kind) params.set('kind', kind);
   return cookieJsonFetch(`${path}?${params.toString()}`);
@@ -200,7 +219,7 @@ export const attentionApi = heimdallApi.injectEndpoints({
       // instead), so the cached value must outlive that pause.
       keepUnusedDataFor: 3600,
     }),
-    getAttention: build.query<AttentionResult, { since: AttentionRange; kind?: AttentionKind }>({
+    getAttention: build.query<AttentionResult, { since: AttentionRange; kind?: AttentionKind | 'assigned' }>({
       queryFn: async ({ since, kind }) => {
         try {
           const data = await attentionQuery('/attention', since, kind);

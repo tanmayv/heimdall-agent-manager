@@ -62,6 +62,7 @@ Attention_Item_Context :: struct {
 }
 
 Attention_Item :: struct {
+	assignment: Attention_Assignment_View,
 	card:       domain.Card,
 	reason:     string,
 	urgency:    string,
@@ -109,8 +110,8 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	range_label := since if since != "" else "24h"
 	window, all_time, range_ok := attention_range_duration(range_label)
 	if !range_ok do return {}, domain.domain_error(.Validation_Failed, "since must be one of 6h, 24h, 7d, all")
-	if kind != "" && kind != domain.CARD_KIND_MESSAGE && kind != domain.CARD_KIND_TASK && kind != domain.CARD_KIND_MEMORY && kind != ATTENTION_KIND_AGENT_BLOCKER && kind != ATTENTION_FILTER_SNOOZED {
-		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, agent_blocker or snoozed")
+	if kind != "" && kind != domain.CARD_KIND_MESSAGE && kind != domain.CARD_KIND_TASK && kind != domain.CARD_KIND_MEMORY && kind != ATTENTION_KIND_AGENT_BLOCKER && kind != ATTENTION_FILTER_SNOOZED && kind != "assigned" {
+		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, agent_blocker, snoozed or assigned")
 	}
 
 	if filters.limit < 0 || filters.limit > ATTENTION_MAX_PAGE_SIZE || len(filters.chain_id) > 256 || len(filters.instance_id) > 256 {
@@ -151,17 +152,22 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 		append(&page, Candidate{item, row.key})
 	}
 	for blk in agent_service.list_owner_blockers(s.agents, string(owner)) {
-		if (filters.chain_id != "" && blk.chain_id != filters.chain_id) || (filters.instance_id != "" && blk.agent_instance_id != filters.instance_id) do continue
-		counts.agent_blocker += 1
-		if with_items && (kind == "" || kind == ATTENTION_KIND_AGENT_BLOCKER) {
-			item := attention_blocker_item(blk)
+		if filters.instance_id != "" && blk.agent_instance_id != filters.instance_id do continue
+		item := attention_blocker_item(blk)
+		a, has_assignment, aerr := attention_lookup_assignment(s, owner, item.card)
+		if aerr.code != .None do return {}, aerr
+		assigned := has_assignment && a.status == "assigned"
+		if filters.chain_id != "" && blk.chain_id != filters.chain_id && !(assigned && string(a.chain_id) == filters.chain_id) do continue
+		if assigned { counts.assigned += 1 } else { counts.agent_blocker += 1 }
+		if with_items && ((assigned && kind == "assigned") || (!assigned && (kind == "" || kind == ATTENTION_KIND_AGENT_BLOCKER))) {
+			if has_assignment do item.assignment = attention_assignment_view(s, a)
 			// Counts report currently live blockers even on continuation pages.
 			// Newly observed blockers belong to the next fresh traversal.
 			if filters.cursor != "" && item.card.attention_since > cursor.now {
 				needs_restart = true
 				continue
 			}
-			key := iface.Attention_Page_Key{0, item.card.attention_since, string(item.card.card_id)}
+			key := iface.Attention_Page_Key{4 if assigned else 0, item.card.attention_since, string(item.card.card_id)}
 			if attention_key_less(cursor.after, key) do append(&page, Candidate{item, key})
 		}
 	}
@@ -177,7 +183,18 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	items := make([]Attention_Item, min(len(page), limit))
 	for &item, i in items do item = page[i].item
 	attention_attach_context(s, owner, items)
-	for &item in items do attention_attach_display(s, owner, &item, !filters.light)
+	for &item in items {
+		attention_attach_display(s, owner, &item, !filters.light)
+		if item.card.kind == ATTENTION_KIND_AGENT_BLOCKER do continue
+		a, available, aerr := attention_lookup_assignment(s, owner, item.card)
+		if aerr.code != .None do return {}, aerr
+		if available {
+			item.assignment = attention_assignment_view(s, a)
+			for option in item.ask.options {
+				if option.id == item.assignment.recommended_option_id do item.ask.recommended = option.id
+			}
+		}
+	}
 	result.items = items
 	return result, {}
 }
@@ -225,7 +242,7 @@ attention_decode_cursor :: proc(value: string) -> (Attention_Cursor, bool) {
 	c: Attention_Cursor
 	if json.unmarshal(raw, &c, allocator = context.temp_allocator) != nil do return {}, false
 	_, time_ok := platform.parse_rfc3339_utc(c.now)
-	if !time_ok || c.v != 1 || c.revision < 0 || c.after.rank < 0 || c.after.rank > 3 || c.after.id == "" || attention_encode_cursor(c) != value do return {}, false
+	if !time_ok || c.v != 1 || c.revision < 0 || c.after.rank < 0 || c.after.rank > 4 || c.after.id == "" || attention_encode_cursor(c) != value do return {}, false
 	return c, true
 }
 

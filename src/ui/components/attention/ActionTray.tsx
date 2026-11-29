@@ -6,7 +6,7 @@ import { heimdallApi } from '../../api/heimdallApi';
 import { useGetAttentionQuery, type AttentionTaskItem } from '../../api/endpoints/attention';
 import { useGetTaskChainFleetsQuery, useListAgentIdentitiesQuery } from '../../api/endpoints';
 import { attentionScheduler, type ActionScheduler } from '../../services/attention/actionScheduler';
-import { acceptCard, assignReviewerAgent, rejectCard, snoozeCard } from '../../services/attention/attentionActions';
+import { acceptCard, assignAttentionCard, rejectCard, snoozeCard } from '../../services/attention/attentionActions';
 import { snoozePresets, toHubTimestamp } from '../../services/attention/snoozePresets';
 import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { ActionTaskCard } from './ActionTaskCard';
@@ -190,7 +190,10 @@ export function ActionTray({
                     type="button"
                     role="menuitem"
                     data-debug-id={`action-tray-delegate-${r.agentId}`}
-                    onClick={() => schedule(item, `Handed to ${r.name}`, (k) => assignReviewerAgent(item.action_refs, { agentId: r.agentId, displayName: r.name }, k))}
+                    onClick={() => {
+                      const requestId = crypto.randomUUID();
+                      schedule(item, `Assigned to ${r.name}`, (k) => assignAttentionCard(item.card_id, { request_id: requestId, agent_id: r.agentId }, k));
+                    }}
                     className="flex min-h-11 w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2 py-1.5 text-left hover:bg-surface-raised"
                   >
                     <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-surface-raised text-muted">

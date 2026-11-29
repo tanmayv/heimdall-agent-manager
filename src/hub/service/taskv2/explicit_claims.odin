@@ -85,7 +85,15 @@ lease_claim_in_uow :: proc(svc:^Service,u:^Uow,auth:contracts.Auth_Context,input
  }
  delivery:=domain.LEASE_DELIVERY_INLINE
  if target!=auth.agent_instance_id do delivery=domain.LEASE_DELIVERY_WAKE
- lease,granted,gerr:=grant_in_uow(svc,u,Grant_Request{chain=chain,task=task,instance=inst,kind=kind,delivery=delivery,placement=Placement{bridge_id=inst.bridge_id,provider=inst.provider,model=inst.model,provider_profile=inst.provider_profile},actor=actor,trigger=.Lease_Next,explicit_identity=true})
+ directory_id: string
+ if rows, aerr := iface.attention_assignment_list(svc.repo, task.owner_user_id, .Work_Task, string(task.task_id)); aerr.code != .None {
+  return {},false,aerr
+ } else if len(rows) > 0 && !task_is_attention_recommendation(task) {
+  dirs, derr := iface.taskchain_list_directories_by_chain(svc.repo, task.chain_id, task.owner_user_id)
+  if derr.code != .None do return {},false,derr
+  directory_id = resolve_directory_for_bridge(dirs, inst.bridge_id)
+ }
+ lease,granted,gerr:=grant_in_uow(svc,u,Grant_Request{chain=chain,task=task,instance=inst,kind=kind,delivery=delivery,placement=Placement{directory_id=directory_id,bridge_id=inst.bridge_id,provider=inst.provider,model=inst.model,provider_profile=inst.provider_profile},actor=actor,trigger=.Lease_Next,explicit_identity=true})
  if !granted do return {},false,gerr
  fresh,_,_:=iface.taskchain_get_task(svc.repo,task.task_id)
  result:=Lease_Claim_Result{status="granted",lease=lease,task=fresh,target_instance_id=target,agent_id=inst.agent_id,role=kind,delivery=delivery}
@@ -123,6 +131,7 @@ lease_transfer_in_uow :: proc(svc:^Service,u:^Uow,auth:contracts.Auth_Context,in
  if task_is_held(task) do return {},false,domain.domain_error(.Conflict,"task is held; release the hold before transfer")
  target,tfound,_:=iface.agent_get_instance(svc.agents,input.instance_id)
  if !tfound || target.owner_user_id!=task.owner_user_id do return {},false,domain.domain_error(.Not_Found,"target instance not found")
+ if ae:=attention_assignment_holder_guard(svc,task,target.agent_instance_id);ae.code!=.None do return {},false,ae
  events,events_err:=iface.taskchain_list_events_by_task(svc.repo,task.task_id,task.owner_user_id)
  if events_err.code!=.None do return {},false,events_err
  prior_request:=false

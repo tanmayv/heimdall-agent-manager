@@ -90,6 +90,9 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 		}
 	}
 	inst := req.instance
+	if req.kind == domain.LEASE_KIND_WORK {
+		if ae := attention_assignment_holder_guard(svc, task, inst.agent_instance_id); ae.code != .None do return {}, false, ae
+	}
 	scope, scope_err := iface.fleet_scope_classify(svc.bridges, inst)
 	if scope_err.code != .None do return {}, false, scope_err
 	if scope != .Excluded {
@@ -646,7 +649,6 @@ on_instance_terminal :: proc(svc: ^Service, instance_id: string, observed: ^doma
 	context.allocator = scratch_begin(&scratch)
 	defer scratch_end(&scratch)
 	retry_instance_ownership_stops(svc, instance_id)
-	if _, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, instance_id); !held do return
 	u, ok, _ := begin_uow(svc)
 	if !ok do return
 	if inst, found, _ := iface.agent_get_instance(svc.agents, instance_id); found {
@@ -663,6 +665,10 @@ on_instance_terminal :: proc(svc: ^Service, instance_id: string, observed: ^doma
 				return
 			}
 		}
+	}
+	if assigned, aerr := attention_return_for_instance(svc, &u, instance_id); assigned || aerr.code != .None {
+		_, _ = end_uow(svc, &u, aerr.code == .None)
+		return
 	}
 	acted := false
 	chain_id := domain.Task_Chain_ID("")
@@ -700,6 +706,10 @@ on_instance_user_stopped :: proc(svc: ^Service, instance_id: string) {
 	defer scratch_end(&scratch)
 	u, ok, _ := begin_uow(svc)
 	if !ok do return
+	if assigned, aerr := attention_return_for_instance(svc, &u, instance_id); assigned || aerr.code != .None {
+		_, _ = end_uow(svc, &u, aerr.code == .None)
+		return
+	}
 	// Read the phase under the UoW lock: submit may have made it waiting.
 	lease, held, err := iface.taskchain_get_lease_by_holder(svc.repo, instance_id)
 	if !held || err.code != .None { _, _ = end_uow(svc, &u, false); return }

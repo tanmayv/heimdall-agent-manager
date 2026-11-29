@@ -2,7 +2,7 @@
 // encryption needed), sent with fetch keepalive when flushing on page exit, which
 // RTK mutations cannot do. Callers invalidate caches after success.
 import { apiUrl, cookieMutation } from '../../api/cookieFetch';
-import type { AttentionTaskRefs, PlacementRecoveryInput } from '../../api/endpoints/attention';
+import type { AttentionAssignInput, AttentionTaskRefs, PlacementRecoveryInput } from '../../api/endpoints/attention';
 import { taskCancelBody } from '../../api/taskCancel';
 
 /** Targeted repair preserves unrelated named/role reviews and user approval. */
@@ -53,15 +53,8 @@ export const cancelTask = (refs: AttentionTaskRefs, keepalive: boolean) =>
 export const markConversationRead = (conversationId: string, keepalive: boolean) =>
   send(`/chats/${enc(conversationId)}/read`, 'POST', {}, keepalive);
 
-/**
- * Hands the review to a durable agent: it becomes the task's named reviewer and
- * the user's approval is no longer required. The hub re-gates the task on
- * that edit (stale review leases are replaced, the reviewer is matched), so no
- * separate reconcile is needed; the user's card retires server-side.
- */
-export const assignReviewerAgent = async (refs: AttentionTaskRefs, agent: { agentId: string; displayName: string }, keepalive: boolean) => {
-  await send(`/task-chains/${enc(refs.chain_id)}/tasks/${enc(refs.task_id)}`, 'PATCH', {
-    reviewers: [agent.agentId],
-    requires_user_approval: false,
-  }, keepalive);
-};
+export const assignAttentionCard = (cardId: string, input: AttentionAssignInput, keepalive = false) =>
+  send(`/attention/${enc(cardId)}/assign`, 'POST', input, keepalive);
+
+export const takeBackAttentionCard = (cardId: string, requestId: string, keepalive = false) =>
+  send(`/attention/${enc(cardId)}/take-back`, 'POST', { request_id: requestId }, keepalive);

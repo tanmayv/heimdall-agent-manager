@@ -27,6 +27,11 @@ agent_not_running_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Leas
 	if err.code != .None do return .Failed
 	if current.phase == domain.LEASE_PHASE_WAITING do return .Gone
 	if unconfirmed_only && (current.confirmed_at != "" || current.delivery != domain.LEASE_DELIVERY_WAKE) do return .Gone
+	if assigned, aerr := attention_return_for_lease(svc, u, lease); aerr.code != .None {
+		return .Failed
+	} else if assigned {
+		return .Expired
+	}
 	// A failed wake of a handoff continuation did not create a new attempt.
 	// Keep the earlier worker's budget charge and resume that same attempt.
 	continuation := false

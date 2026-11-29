@@ -75,6 +75,7 @@ Attention_Counts :: struct {
 	memory:  int,
 	older:   int,
 	snoozed: int,
+	assigned: int,
 	// Live agent blockers (in memory, never stored); the card service fills it.
 	agent_blocker: int,
 }

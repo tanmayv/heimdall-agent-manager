@@ -255,15 +255,18 @@ Jit_Reservation :: struct {
 }
 
 Attention_Effect :: struct {
-	owner:   string,
-	task_id: string,
+	owner, kind, source_id: string,
 }
 
 // effect_attention queues `task` for an attention-card re-projection.
 effect_attention :: proc(u: ^Uow, task: domain.Task) {
-	if u == nil || task.task_id == "" do return
-	for a in u.effects.attention_tasks do if a.task_id == string(task.task_id) do return
-	append(&u.effects.attention_tasks, Attention_Effect{owner = strings.clone(string(task.owner_user_id)), task_id = strings.clone(string(task.task_id))})
+	effect_attention_source(u, string(task.owner_user_id), contracts.ATTENTION_SOURCE_TASK, string(task.task_id))
+}
+
+effect_attention_source :: proc(u: ^Uow, owner, kind, id: string) {
+	if u == nil || id == "" do return
+	for a in u.effects.attention_tasks do if a.kind == kind && a.source_id == id do return
+	append(&u.effects.attention_tasks, Attention_Effect{strings.clone(owner), kind, strings.clone(id)})
 }
 
 Publish_Effect :: struct {
@@ -479,7 +482,7 @@ destroy_effects :: proc(e: ^Effects) {
 	delete(e.merges)
 	for n in e.nudges { delete(n.instance_id); delete(n.bridge_id); delete(n.line) }
 	delete(e.nudges)
-	for a in e.attention_tasks { delete(a.owner); delete(a.task_id) }
+	for a in e.attention_tasks { delete(a.owner); delete(a.source_id) }
 	delete(e.attention_tasks)
 	for k in e.keys do delete(k)
 	delete(e.keys)
@@ -580,7 +583,7 @@ flush_effects :: proc(svc: ^Service, e: ^Effects) {
 		if svc.on_tasks_changed != nil do svc.on_tasks_changed(svc.on_tasks_changed_ctx, c.chain_id, c.owner)
 	}
 	if svc.attention != nil {
-		for a in e.attention_tasks do contracts.attention_notify(svc.attention, a.owner, contracts.ATTENTION_SOURCE_TASK, a.task_id)
+		for a in e.attention_tasks do contracts.attention_notify(svc.attention, a.owner, a.kind, a.source_id)
 	}
 	flush_merges(svc, e)
 	for n in e.nudges {

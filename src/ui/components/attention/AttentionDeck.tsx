@@ -30,7 +30,7 @@ import {
   useSendConversationMessageMutation,
 } from '../../api/endpoints';
 import { attentionScheduler, type ActionScheduler } from '../../services/attention/actionScheduler';
-import { acceptCard, assignReviewerAgent, cancelTask, markConversationRead, rejectCard, snoozeCard } from '../../services/attention/attentionActions';
+import { acceptCard, assignAttentionCard, cancelTask, markConversationRead, rejectCard, snoozeCard } from '../../services/attention/attentionActions';
 import { ATTENTION_RANGE_LABELS } from '../../services/attention/attentionPrefs';
 import { snoozePresets, toHubTimestamp } from '../../services/attention/snoozePresets';
 import { appendArtifactLinks } from '../../utils/artifactUpload';
@@ -699,7 +699,10 @@ export function AttentionDeck({
                     role="menuitem"
                     type="button"
                     data-debug-id="attention-reviewer-option"
-                    onClick={() => schedule(current, `Handed to ${r.name}`, (k) => assignReviewerAgent(current.action_refs, { agentId: r.agentId, displayName: r.name }, k))}
+                    onClick={() => {
+                      const requestId = crypto.randomUUID();
+                      schedule(current, `Assigned to ${r.name}`, (k) => assignAttentionCard(current.card_id, { request_id: requestId, agent_id: r.agentId }, k));
+                    }}
                     className="flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 text-left text-[13px] text-primary hover:bg-surface-raised"
                   >
                     <Icon name="bot" size={14} />

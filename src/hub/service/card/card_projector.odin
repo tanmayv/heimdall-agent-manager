@@ -84,6 +84,11 @@ attention_notifier_proc :: proc(ctx: rawptr, owner_user_id: string, source_kind:
 		ok, err = project_message_card(s, domain.User_ID(owner_user_id), source_id)
 	case contracts.ATTENTION_SOURCE_MEMORY:
 		ok, err = project_memory_card(s, domain.User_ID(owner_user_id), source_id)
+	case contracts.ATTENTION_SOURCE_ASSIGNMENT:
+		c, found, _ := iface.card_get(s.cards, domain.Card_ID(source_id))
+		kind := c.kind if found else ATTENTION_KIND_AGENT_BLOCKER
+		notify_card_changed(s, domain.User_ID(owner_user_id), kind)
+		return
 	case:
 		return
 	}
@@ -599,6 +604,13 @@ apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid:
 				return true, domain.Domain_Error{}
 			}
 			continue // someone inserted it first: re-read and reconcile
+		}
+		// A Fix clears the source block to allow dispatch. Keep its existing
+		// card in Assigned until submission, stop or Take back closes the receipt.
+		if a, open, err := attention_lookup_assignment(s, owner, existing); err.code != .None {
+			return false, err
+		} else if open && a.fix && a.status == "assigned" {
+			return true, {}
 		}
 		next, write := next_attention_card_state(existing, desired, qualifies, now)
 		if !write do return true, domain.Domain_Error{}

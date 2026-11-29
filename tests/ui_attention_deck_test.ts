@@ -552,7 +552,7 @@ test('model: reviewer candidates come from the chain fleet, else the reviewer te
   assert.deepEqual(model.reviewerCandidates([], [{ agent_id: 'agt_w', name: 'worker', template_id: 'tmpl_worker' }]), []);
 });
 
-test('deck: reviewer menu loads the fleet on demand with a loader, then hands the review over', async () => {
+test('deck: reviewer menu loads the fleet on demand with a loader, then asks the agent to recommend', async () => {
   const routes = {
     '/task-chains/chain_secret_id/fleets': [{ agent_id: 'agt_rev' }],
     '/agents': [
@@ -578,12 +578,10 @@ test('deck: reviewer menu loads the fleet on demand with a loader, then hands th
     await act(async () => { options[0].click(); });
     const pending = scheduler.getSnapshot().pending;
     assert.equal(pending.length, 1);
-    assert.equal(pending[0].label, 'Handed to codex-reviewer');
+    assert.equal(pending[0].label, 'Assigned to codex-reviewer');
     await act(async () => { await scheduler.flushAll(true); });
-    const patch = hits.indexOf('PATCH /api/v1/task-chains/chain_secret_id/tasks/task_secret_a');
-    assert.ok(patch >= 0, 'reviewer set on the task');
-    // Task System v2 re-gates the task on the reviewer edit itself (stale review
-    // leases replaced, the new reviewer matched), so there is no separate reconcile.
+    assert.ok(hits.includes('POST /api/v1/attention/crd_task_a/assign'), 'assignment routes to the card');
+    assert.ok(!hits.some((h) => h.startsWith('PATCH /api/v1/task-chains/')), 'the review gate is not patched');
     assert.equal(hits.indexOf('POST /api/v1/task-chains/chain_secret_id/reconcile'), -1, 'no reconcile call');
   }, { routes });
 });

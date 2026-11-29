@@ -38,6 +38,7 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 	if max_attempts <= 0 do max_attempts = domain.TASK_MAX_ATTEMPTS
 	dirs, _ := iface.taskchain_list_directories_by_chain(svc.repo, chain.chain_id, chain.owner_user_id)
 	dir_id := resolve_directory_for_bridge(dirs, lease.bridge_id if lease.bridge_id != "" else inst.bridge_id)
+	if task_is_attention_recommendation(task) do dir_id = ""
 	provider := lease.provider if lease.provider != "" else inst.provider
 	model := lease.model if lease.model != "" else inst.model
 	bridge_id := lease.bridge_id if lease.bridge_id != "" else inst.bridge_id

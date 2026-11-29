@@ -104,6 +104,10 @@ write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Coun
 	strings.write_int(b, c.snoozed)
 	strings.write_string(b, `,"agent_blocker":`)
 	strings.write_int(b, c.agent_blocker)
+	if c.assigned > 0 {
+		strings.write_string(b, `,"assigned":`)
+		strings.write_int(b, c.assigned)
+	}
 	strings.write_byte(b, '}')
 }
 
@@ -195,6 +199,11 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 			strings.write_byte(b, ',')
 			strings.write_string(b, string(wire[1:len(wire)-1]))
 		}
+	}
+	if item.assignment.status != "" {
+		wire, _ := json.marshal(item.assignment, allocator=context.temp_allocator)
+		strings.write_string(b, `,"assignment":`)
+		strings.write_string(b, string(wire))
 	}
 	strings.write_byte(b, '}')
 }
