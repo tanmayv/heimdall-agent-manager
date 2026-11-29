@@ -3,13 +3,13 @@ package sqlite
 import "core:strings"
 import domain "odin_test:hub/domain"
 
-ASSIGNMENT_FIELDS :: "owner_user_id, request_id, request_payload, card_id, source_marker, source_task_id, work_task_id, chain_id, agent_id, instance_id, agent_name, previous_assignee, previous_block, fix, status, attempt_no"
+ASSIGNMENT_FIELDS :: "owner_user_id, request_id, request_payload, card_id, source_marker, source_task_id, work_task_id, chain_id, agent_id, instance_id, agent_name, previous_assignee, previous_block, fix, status, attempt_no, decision_targets_json"
 
 attention_assignment_insert_sqlite :: proc(ctx: rawptr, a: domain.Attention_Assignment) -> domain.Domain_Error {
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	impl := (^Taskchain_Repo_SQLite)(ctx)
-	stmt, err := assignment_prepare(impl, "INSERT INTO attention_assignments (" + ASSIGNMENT_FIELDS + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);", "attention assignment insert")
+	stmt, err := assignment_prepare(impl, "INSERT INTO attention_assignments (" + ASSIGNMENT_FIELDS + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);", "attention assignment insert")
 	if err.code != .None do return err
 	defer sqlite3_finalize(stmt)
 	values := []string{string(a.owner), a.request_id, a.request_payload, string(a.card_id), a.source_marker, string(a.source_task_id), string(a.work_task_id), string(a.chain_id), a.agent_id, a.instance_id, a.agent_name, a.previous_assignee, a.previous_block}
@@ -17,6 +17,7 @@ attention_assignment_insert_sqlite :: proc(ctx: rawptr, a: domain.Attention_Assi
 	sqlite3_bind_int64(stmt, 14, i64(a.fix))
 	bind_text(stmt, 15, a.status)
 	sqlite3_bind_int64(stmt, 16, i64(a.attempt_no))
+	bind_text(stmt, 17, a.decision_targets_json)
 	if sqlite3_step(stmt) != SQLITE_DONE do return domain.domain_error(.Conflict, "attention assignment could not be stored")
 	return {}
 }
@@ -24,7 +25,7 @@ attention_assignment_insert_sqlite :: proc(ctx: rawptr, a: domain.Attention_Assi
 attention_assignment_list_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, key: domain.Attention_Assignment_Key, value: string, open_only: bool) -> ([]domain.Attention_Assignment, domain.Domain_Error) {
 	context.allocator = context.temp_allocator
 	impl := (^Taskchain_Repo_SQLite)(ctx)
-	key_columns := [domain.Attention_Assignment_Key]string{.Request="request_id", .Card="card_id", .Source_Task="source_task_id", .Work_Task="work_task_id", .Instance="instance_id"}
+	key_columns := [domain.Attention_Assignment_Key]string{.Request="request_id", .Card="card_id", .Source_Task="source_task_id", .Work_Task="work_task_id", .Instance="instance_id", .Agent="agent_id"}
 	assert(owner != "" || (key == .Instance && open_only))
 	sql := strings.concatenate({"SELECT ", ASSIGNMENT_FIELDS, " FROM attention_assignments WHERE ", key_columns[key], "=?", " AND owner_user_id=?" if owner != "" else "", " AND status='assigned'" if open_only else "", " ORDER BY rowid DESC", " LIMIT 1" if key == .Card || key == .Request || key == .Work_Task else "", ";"}, context.temp_allocator)
 	stmt, err := assignment_prepare(impl, sql, "attention assignment lookup")
@@ -41,7 +42,7 @@ attention_assignment_list_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, key
 			work_task_id=domain.Task_ID(column_text(stmt, 6)), chain_id=domain.Task_Chain_ID(column_text(stmt, 7)),
 			agent_id=column_text(stmt, 8), instance_id=column_text(stmt, 9), agent_name=column_text(stmt, 10),
 			previous_assignee=column_text(stmt, 11), previous_block=column_text(stmt, 12), fix=sqlite3_column_int64(stmt, 13) != 0,
-			status=column_text(stmt, 14), attempt_no=int(sqlite3_column_int64(stmt, 15)),
+			status=column_text(stmt, 14), attempt_no=int(sqlite3_column_int64(stmt, 15)), decision_targets_json=column_text(stmt,16),
 		})
 	}
 	return out[:], {}

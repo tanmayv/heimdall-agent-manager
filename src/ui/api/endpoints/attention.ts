@@ -127,7 +127,7 @@ export type AttentionAssignInput = {
 
 export type AttentionAssignment = {
   request_id: string;
-  status: 'assigned' | 'returned' | 'taken_back' | 'stopped';
+  status: 'assigned' | 'returned' | 'taken_back' | 'stopped' | 'cancelled';
   agent_name: string;
   work_task_id: string;
   /** May be a sealed handoff summary. Use the existing vault display handling. */

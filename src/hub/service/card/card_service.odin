@@ -774,7 +774,11 @@ update_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 }
 
 discard_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID) -> (domain.Card, bool, domain.Domain_Error) {
-	return update_card_status(s, auth, id, domain.CARD_STATUS_DISCARDED)
+	card, ok, err := get_card(s, auth, id)
+	if !ok do return {}, false, err
+	return card_assignment_mutate(s, auth, card, {}, proc(s: ^Card_Service, auth: contracts.Auth_Context, c: domain.Card, _: Card_Decision) -> (domain.Card, bool, domain.Domain_Error) {
+		return update_card_status(s, auth, c.card_id, domain.CARD_STATUS_DISCARDED)
+	})
 }
 
 // Card_Decision carries the words that go with a decision on a task card: the
@@ -837,7 +841,11 @@ check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Ta
 reject_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, decision := Card_Decision{}) -> (domain.Card, bool, domain.Domain_Error) {
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return domain.Card{}, false, err
+	return card_assignment_mutate(s, auth, card, decision, reject_card_decision)
+}
 
+@(private = "file")
+reject_card_decision :: proc(s: ^Card_Service, auth: contracts.Auth_Context, card: domain.Card, decision: Card_Decision) -> (domain.Card, bool, domain.Domain_Error) {
 	if stale := card_decision_context(card, decision); stale.code != .None do return {}, false, stale
 
 	if card.status != domain.CARD_STATUS_PENDING && card.status != domain.CARD_STATUS_SNOOZED {
@@ -874,7 +882,7 @@ reject_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		}
 	}
 
-	return update_card_status(s, auth, id, domain.CARD_STATUS_REJECTED)
+	return update_card_status(s, auth, card.card_id, domain.CARD_STATUS_REJECTED)
 }
 
 // note_card_answered (after a committed accept / reject / discard by the
@@ -891,6 +899,7 @@ note_card_answered :: proc(s: ^Card_Service, auth: contracts.Auth_Context, actio
 accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, decision := Card_Decision{}) -> (domain.Card, bool, domain.Domain_Error) {
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return domain.Card{}, false, err
+	if denied := card_assignment_guard(s, auth, card); denied.code != .None do return {}, false, denied
 
 	if stale := card_decision_context(card, decision); stale.code != .None do return {}, false, stale
 
@@ -920,7 +929,9 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 
 	trimmed_ops := strings.trim_space(card.operations_json)
 	if trimmed_ops == "" || trimmed_ops == "[]" {
-		return mark_card_accepted(s, card)
+		return card_assignment_mutate(s, auth, card, decision, proc(s: ^Card_Service, _: contracts.Auth_Context, c: domain.Card, _: Card_Decision) -> (domain.Card, bool, domain.Domain_Error) {
+			return mark_card_accepted(s, c)
+		})
 	}
 
 	ops_val, ops_err := json.parse_string(trimmed_ops)
@@ -959,6 +970,11 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		uow = var_uow
 	}
 
+	// The action and its last authority check share the write transaction.
+	if denied := card_assignment_guard(s, auth, card); denied.code != .None {
+		if has_uow do iface.unit_of_work_rollback(&uow)
+		return {}, false, denied
+	}
 	user_auth := contracts.Auth_Context{
 		kind    = .Internal_User,
 		user_id = string(card.owner_user_id),
@@ -1265,6 +1281,16 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		}
 	}
 
+	if has_uow && auth.kind == .Instance_Token {
+		accepted, saved, e := mark_card_accepted(s, card)
+		if !saved {
+			iface.unit_of_work_rollback(&uow)
+			return {}, false, e
+		}
+		if committed, commit_err := iface.unit_of_work_commit(&uow); !committed do return {}, false, commit_err
+		for m in sent_prompts do content_service.notify_message_created(s.message_created, m)
+		return accepted, true, {}
+	}
 	if has_uow {
 		commit_ok, commit_err := iface.unit_of_work_commit(&uow)
 		if !commit_ok do return domain.Card{}, false, commit_err

@@ -88,3 +88,27 @@ test_card_for_superseded_attempt_never_approves_the_new_one :: proc(t: ^testing.
 	reviews, _ := iface.taskchain_list_reviews_by_task(&h.tasks, tid, PH_OWNER)
 	testing.expect_value(t, len(reviews), 0)
 }
+
+@(test)
+test_attention_assignment_review_card_blocks_agent_not_owner :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "assign_card_task_review", in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory = &h.factory
+	h.engine.uow_factory = &h.factory
+	pm_seed_memory_fixtures(t, &h)
+	tid := ctx_review_task(t, &h, "task_assigned_review", 1, 2, "abc")
+	card, ok, err := ph_review_card(&h, tid, "")
+	if !testing.expect(t, ok, err.message) || !assignment_guard_fixture(t, &h, card, tid) do return
+	assignment_assert_card_denied(t, &h, card.card_id)
+	alias, alias_ok, alias_err := create_card(&h.svc, assignment_reviewer_token(), {
+		title="Same decision on a new card",
+		operations_json=`[{"op":"task.review","task_id":"task_assigned_review","attempt_no":1}]`,
+	})
+	if !testing.expect(t, alias_ok, alias_err.message) do return
+	assignment_assert_card_denied(t, &h, alias.card_id)
+	_, accepted, ae := accept_card(&h.svc, ph_auth(), card.card_id)
+	testing.expect(t, accepted, ae.message)
+	task, _, _ := iface.taskchain_get_task(&h.tasks, tid)
+	testing.expect_value(t, task.state, domain.Task_State.Done)
+}

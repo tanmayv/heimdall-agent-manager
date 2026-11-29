@@ -13,8 +13,9 @@ CREATE TABLE IF NOT EXISTS attention_assignments (
     previous_assignee TEXT NOT NULL,
     previous_block TEXT NOT NULL,
     fix INTEGER NOT NULL CHECK (fix IN (0, 1)),
-    status TEXT NOT NULL CHECK (status IN ('assigned', 'returned', 'taken_back', 'stopped')),
+    status TEXT NOT NULL CHECK (status IN ('assigned', 'returned', 'taken_back', 'stopped', 'cancelled')),
     attempt_no INTEGER NOT NULL DEFAULT 0,
+    decision_targets_json TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (owner_user_id, request_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS attention_assignment_open_card
@@ -25,6 +26,8 @@ CREATE INDEX IF NOT EXISTS attention_assignment_card_lookup
     ON attention_assignments(owner_user_id, card_id);
 CREATE INDEX IF NOT EXISTS attention_assignment_source_guard
     ON attention_assignments(owner_user_id, source_task_id) WHERE status = 'assigned';
+CREATE INDEX IF NOT EXISTS attention_assignment_agent_guard
+    ON attention_assignments(owner_user_id, agent_id) WHERE status = 'assigned';
 CREATE INDEX IF NOT EXISTS attention_assignment_instance_stop
     ON attention_assignments(instance_id) WHERE status = 'assigned';
 

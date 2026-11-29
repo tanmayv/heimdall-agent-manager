@@ -18,6 +18,7 @@ Attention_Assignment_Source :: struct {
 	task_id: domain.Task_ID,
 	marker: string,
 	brief: string,
+	targets: []domain.Attention_Assignment_Target,
 	fix, review: bool,
 }
 
@@ -87,24 +88,8 @@ attention_assign_in_uow :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Con
 		found: bool
 		task, found, err = iface.taskchain_get_task(svc.repo, source.task_id)
 		if !found || task.owner_user_id != owner || task.chain_id != chain_id do return {}, domain.domain_error(.Not_Found, "source task not found")
-		if source.review && !source.fix {
-			author := task_author_agent(svc, task)
-			if author == input.agent_id do return {}, domain.domain_error(.Forbidden, "the author cannot review its own work", `{"code":"author_self_review"}`)
-			for pin in gate_plan_pins(task) {
-				upstream, present, _ := iface.taskchain_get_task(svc.repo, pin.task_id)
-				if !present || upstream.owner_user_id != owner do continue
-				attempts, attempt_err := iface.taskchain_list_attempts_by_task(svc.repo, upstream.task_id, owner)
-				if attempt_err.code != .None do return {}, attempt_err
-				for attempt in attempts {
-					if attempt.attempt_no != pin.attempt_no do continue
-					inst, exists, _ := iface.agent_get_instance(svc.agents, attempt.holder_instance_id)
-					if !exists do continue
-					defer domain.agent_instance_destroy(&inst)
-					if inst.agent_id == input.agent_id do return {}, domain.domain_error(.Forbidden, "the author cannot review its own plan", `{"code":"author_self_review"}`)
-				}
-			}
-			if deciding := chain_coordinator_agent_id(svc, chain); deciding == input.agent_id do return {}, domain.domain_error(.Forbidden, "choose an agent who cannot decide this review", `{"code":"deciding_identity"}`)
-			for reviewer in required_reviewers(task, author) do if reviewer == input.agent_id do return {}, domain.domain_error(.Forbidden, "choose an agent who cannot decide this review", `{"code":"deciding_identity"}`)
+		if !source.fix {
+			if err = attention_task_decider_check(svc, chain, task, input.agent_id, source.review); err.code != .None do return {}, err
 		}
 	}
 	if source.fix {
@@ -113,6 +98,20 @@ attention_assign_in_uow :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Con
 		for reviewer in brief_reviewer_agents(task.brief_json, context.temp_allocator) do if reviewer == input.agent_id do return {}, domain.domain_error(.Forbidden, "the replacement assignee is a reviewer of this task", `{"code":"reviewer_is_assignee"}`)
 		machine, err = attention_fix_machine(svc, task)
 		if err.code != .None do return {}, err
+	}
+	if !source.fix {
+		for target in source.targets {
+			if target.kind != "task" || target.id == string(source.task_id) do continue
+			related, found, e := iface.taskchain_get_task(svc.repo, domain.Task_ID(target.id))
+			if !found {
+				if e.code != .Not_Found do return {}, e
+				continue
+			}
+			if related.owner_user_id != owner do continue
+			related_chain, chain_found, chain_err := iface.taskchain_get_chain(svc.repo, related.chain_id)
+			if !chain_found do return {}, chain_err
+			if e = attention_task_decider_check(svc, related_chain, related, input.agent_id, target.review); e.code != .None do return {}, e
+		}
 	}
 	inst, inst_err := attention_select_instance(svc, u, auth, chain, input, machine)
 	if inst_err.code != .None do return {}, inst_err
@@ -140,12 +139,18 @@ attention_assign_in_uow :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Con
 		if err.code != .None do return {}, err
 	}
 	a.work_task_id = task.task_id
+	if len(source.targets) != 0 {
+		buf, write_err := json.marshal(source.targets, allocator=context.temp_allocator)
+		if write_err != nil do return {}, domain.domain_error(.Internal_Error, "could not encode the card decision targets")
+		a.decision_targets_json = string(buf)
+	}
 	if e := svc.repo.assignments.insert(svc.repo.ctx, a); e.code != .None do return {}, e
 	if source.fix {
 		task, err = attention_fix_start(svc, u, task, input.agent_id)
 		if err.code != .None do return {}, err
 	}
 	if err = attention_grant(svc, u, auth, task, inst); err.code != .None do return {}, err
+	if _, err = after_chain_change(svc, u, task.chain_id, task.owner_user_id, .Task_Updated); err.code != .None do return {}, err
 	attention_assignment_notify(svc, u, a)
 	return a, {}
 }
@@ -348,7 +353,7 @@ attention_take_back :: proc(svc: ^Service, auth: contracts.Auth_Context, card_id
 	return row, commit_err
 }
 
-attention_return_in_uow :: proc(svc: ^Service, u: ^Uow, a: ^domain.Attention_Assignment, status: string) -> domain.Domain_Error {
+attention_return_in_uow :: proc(svc: ^Service, u: ^Uow, a: ^domain.Attention_Assignment, status: string, reconcile := true) -> domain.Domain_Error {
 	task, found, err := iface.taskchain_get_task(svc.repo, a.work_task_id)
 	if !found do return err
 	if task.owner_user_id != a.owner do return domain.domain_error(.Not_Found, "assigned ticket not found")
@@ -375,15 +380,19 @@ attention_return_in_uow :: proc(svc: ^Service, u: ^Uow, a: ^domain.Attention_Ass
 		if err.code != .None do return err
 	}
 	attention_assignment_notify(svc, u, a^)
-	return {}
+	if reconcile {
+		match_scope_note_task(task.chain_id, task.task_id)
+		_, err = after_chain_change(svc, u, task.chain_id, task.owner_user_id, .Task_Updated)
+	}
+	return err
 }
 
-attention_return_for_lease :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease) -> (bool, domain.Domain_Error) {
+attention_return_for_lease :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, reconcile := true) -> (bool, domain.Domain_Error) {
 	if lease.kind != domain.LEASE_KIND_WORK do return false, {}
 	rows, err := iface.attention_assignment_list(svc.repo, lease.owner_user_id, .Work_Task, string(lease.task_id))
 	if err.code != .None || len(rows) == 0 || rows[0].instance_id != lease.holder_instance_id do return false, err
 	row := rows[0]
-	return true, attention_return_in_uow(svc, u, &row, "stopped")
+	return true, attention_return_in_uow(svc, u, &row, "stopped", reconcile)
 }
 
 attention_return_for_instance :: proc(svc: ^Service, u: ^Uow, instance_id: string) -> (bool, domain.Domain_Error) {
@@ -409,13 +418,48 @@ attention_record_submission :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_L
 
 attention_assignment_decision_guard :: proc(repo: ^iface.Taskchain_Repository, owner: domain.User_ID, task_id: domain.Task_ID, agent_id: string) -> domain.Domain_Error {
 	if agent_id == "" || task_id == "" do return {}
-	rows, err := iface.attention_assignment_list(repo, owner, .Source_Task, string(task_id))
+	rows, err := iface.attention_assignment_list(repo, owner, .Agent, agent_id)
 	if err.code != .None do return err
+	denied := domain.domain_error(.Forbidden, "the assigned agent may recommend but cannot decide this card", `{"code":"assigned_agent_cannot_decide"}`)
 	for a in rows {
-		if !a.fix && a.agent_id == agent_id {
-			return domain.domain_error(.Forbidden, "the assigned agent may recommend but cannot decide this card", `{"code":"assigned_agent_cannot_decide"}`)
+		if a.fix do continue
+		if a.source_task_id == task_id do return denied
+		for target in attention_assignment_targets(a.decision_targets_json) {
+			if target.kind == "task" && target.id == string(task_id) do return denied
 		}
 	}
+	return {}
+}
+
+attention_assignment_targets :: proc(raw: string) -> []domain.Attention_Assignment_Target {
+	if raw == "" do return nil
+	result: []domain.Attention_Assignment_Target
+	if json.unmarshal(transmute([]u8)raw, &result, allocator=context.temp_allocator) != nil do return nil
+	return result
+}
+
+@(private = "file")
+attention_task_decider_check :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Task, agent_id: string, review: bool) -> domain.Domain_Error {
+	// Task control gives the coordinator standing authority even on an Answer
+	// card. Memory, permission and generic cards have no coordinator proxy.
+	author := task_author_agent(svc, task)
+	if review && author == agent_id do return domain.domain_error(.Forbidden, "the author cannot review its own work", `{"code":"author_self_review"}`)
+	if chain_coordinator_agent_id(svc, chain) == agent_id do return domain.domain_error(.Forbidden, "choose an agent who cannot decide this ticket", `{"code":"deciding_identity"}`)
+	if !review do return {}
+	for pin in gate_plan_pins(task) {
+		upstream, present, _ := iface.taskchain_get_task(svc.repo, pin.task_id)
+		if !present || upstream.owner_user_id != task.owner_user_id do continue
+		attempts, attempt_err := iface.taskchain_list_attempts_by_task(svc.repo, upstream.task_id, task.owner_user_id)
+		if attempt_err.code != .None do return attempt_err
+		for attempt in attempts {
+			if attempt.attempt_no != pin.attempt_no do continue
+			inst, exists, _ := iface.agent_get_instance(svc.agents, attempt.holder_instance_id)
+			if !exists do continue
+			defer domain.agent_instance_destroy(&inst)
+			if inst.agent_id == agent_id do return domain.domain_error(.Forbidden, "the author cannot review its own plan", `{"code":"author_self_review"}`)
+		}
+	}
+	for reviewer in required_reviewers(task, author) do if reviewer == agent_id do return domain.domain_error(.Forbidden, "choose an agent who cannot decide this review", `{"code":"deciding_identity"}`)
 	return {}
 }
 
@@ -447,4 +491,28 @@ attention_assignment_option :: proc(svc: ^Service, a: domain.Attention_Assignmen
 	if !have do return ""
 	ask, why := contracts.user_ask_parse(facet.body_json)
 	return ask.recommended if why == "" else ""
+}
+
+// Central terminal transition: a cancelled recommendation is auxiliary work,
+// not a failed requirement of the user's chain. Its native scope decision and
+// assignment closure commit together, including when the chain is closing.
+attention_task_terminal :: proc(svc: ^Service, u: ^Uow, task: domain.Task) -> domain.Domain_Error {
+	rows, err := iface.attention_assignment_list(svc.repo, task.owner_user_id, .Work_Task, string(task.task_id))
+	if err.code != .None do return err
+	if len(rows) != 0 {
+		a := rows[0]
+		a.status = "cancelled" if task.state == .Cancelled else "returned"
+		if err = svc.repo.assignments.update(svc.repo.ctx, a); err.code != .None do return err
+		attention_assignment_notify(svc, u, a)
+	}
+	if task.state == .Cancelled && task_is_attention_recommendation(task) {
+		_, saved, scope_err := iface.taskchain_append_work_scope_decision(svc.repo, {
+			chain_id=task.chain_id, owner_user_id=task.owner_user_id, item=task_item_ref(task.task_id),
+			action="exclude", reason="Recommendation cancelled; not required for chain completion",
+			actor_kind=ACTOR_HUB, created_at=platform.clock_now(svc.clock),
+		})
+		if !saved do return scope_err
+		effect_publish_chain(u, task.chain_id, task.owner_user_id, "work_scope_changed")
+	}
+	return {}
 }

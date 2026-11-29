@@ -107,11 +107,11 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 	json_int(&p, "requirements_revision", state.revision)
 	json_raw(&p, "requirements", requirements_snapshot(c.task.brief_json))
 	json_str(&p, "head", jsonx.extract_string(input.vcs_json, "head", "", true, context.temp_allocator))
-	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted")
-	if rok {
-		rerr = attention_record_submission(svc, &u, c.lease)
-		rok = rerr.code == .None
+	if rerr := attention_record_submission(svc, &u, c.lease); rerr.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, rerr
 	}
+	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted")
 	if rok do rok, rerr = after_chain_change(svc, &u, c.task.chain_id, c.task.owner_user_id, .Lease_Released)
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr

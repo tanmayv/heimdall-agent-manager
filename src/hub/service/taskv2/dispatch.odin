@@ -27,7 +27,7 @@ agent_not_running_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Leas
 	if err.code != .None do return .Failed
 	if current.phase == domain.LEASE_PHASE_WAITING do return .Gone
 	if unconfirmed_only && (current.confirmed_at != "" || current.delivery != domain.LEASE_DELIVERY_WAKE) do return .Gone
-	if assigned, aerr := attention_return_for_lease(svc, u, lease); aerr.code != .None {
+	if assigned, aerr := attention_return_for_lease(svc, u, lease, reconcile=false); aerr.code != .None {
 		return .Failed
 	} else if assigned {
 		return .Expired

@@ -195,6 +195,12 @@ confirm_ownership_stop_result :: proc(svc:^Service,bridge_id,command_id,result_j
      if _,aerr:=attention_return_for_lease(svc,&u,claim);aerr.code!=.None {_,_=end_uow(svc,&u,false);return false,aerr}
     }
    }
+   rows,aerr:=iface.attention_assignment_list(svc.repo,task.owner_user_id,.Work_Task,string(task.task_id),false)
+   if aerr.code!=.None {_,_=end_uow(svc,&u,false);return false,aerr}
+   if len(claims)==0 && len(rows)>0 && rows[0].fix && (rows[0].status=="taken_back" || rows[0].status=="stopped") {
+    match_scope_note_task(task.chain_id,task.task_id)
+    if rematched,merr:=after_chain_change(svc,&u,task.chain_id,task.owner_user_id,.Task_Updated);!rematched {_,_=end_uow(svc,&u,false);return false,merr}
+   }
   }
  }
  _,commit_err:=end_uow(svc,&u,true)

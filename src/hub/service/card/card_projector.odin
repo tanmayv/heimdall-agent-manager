@@ -610,7 +610,9 @@ apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid:
 		if a, open, err := attention_lookup_assignment(s, owner, existing); err.code != .None {
 			return false, err
 		} else if open && a.fix && a.status == "assigned" {
-			return true, {}
+			work, found, err := iface.taskchain_get_task(s.taskchains.repo, a.work_task_id)
+			if !found && err.code != .Not_Found do return false, err
+			if found && !domain.task_state_is_terminal(work.state) do return true, {}
 		}
 		next, write := next_attention_card_state(existing, desired, qualifies, now)
 		if !write do return true, domain.Domain_Error{}

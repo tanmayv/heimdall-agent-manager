@@ -838,6 +838,9 @@ refold_task :: proc(svc: ^Service, u: ^Uow, task: domain.Task, tasks: []domain.T
 	if saved.state != task.state {
 		metric_task_transition(task.state, saved.state)
 	}
+	if u != nil && saved.state != task.state && domain.task_state_is_terminal(saved.state) {
+		if err := attention_task_terminal(svc, u, saved); err.code != .None do return task, view, false, err
+	}
 	// Merge applicability is fixed at Done, before any later directory change.
 	if saved.state == .Done && task.state != .Done {
 		if serr := record_merge_snapshot(svc, saved); serr.code != .None do return task, view, false, serr
