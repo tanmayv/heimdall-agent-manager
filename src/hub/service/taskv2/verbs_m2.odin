@@ -316,12 +316,14 @@ Block_Input :: struct {
 	waiting_on_json: string, // {kind: human|task|external|…, ref?, reason}
 	summary:         string, // optional progress note stored as the handoff facet
 	user_ask_json:   string, // canonicalized and stored inside waiting_on
+	source_message_id: string, // optional exact agent chat question
 }
 
 lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_Input) -> (domain.Task, bool, domain.Domain_Error) {
 	waiting := strings.trim_space(input.waiting_on_json)
 	if !strings.has_prefix(waiting, "{") || !strings.has_suffix(waiting, "}") do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on {kind, reason} is required")
 	if jsonx.has_key(waiting, "user_ask", true) do return {}, false, domain.domain_error(.Validation_Failed, "provide user_ask next to waiting_on")
+	if jsonx.has_key(waiting, contracts.BLOCK_QUESTION_SOURCE_KEY, true) do return {}, false, domain.domain_error(.Validation_Failed, "provide source_message_id next to waiting_on")
 	ask, ask_err := normalized_user_ask(input.user_ask_json)
 	if ask_err.code != .None do return {}, false, ask_err
 	if jsonx.extract_string(waiting, "kind", "", true, context.temp_allocator) == "" do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on.kind is required")
@@ -336,6 +338,18 @@ lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_In
 	json_str(&p, "lease_id", c.lease.lease_id)
 	json_int(&p, "attempt_no", i64(c.lease.attempt_no))
 	waiting = waiting_with_since(waiting, now_ms(svc.clock))
+	if input.source_message_id != "" {
+		kind := jsonx.extract_string(waiting, "kind", "", true, context.temp_allocator)
+		link_err := bind_block_question(svc, &u, c.task, c.inst, kind, input.source_message_id)
+		if link_err.code != .None {
+			_, _ = end_uow(svc, &u, false)
+			return {}, false, link_err
+		}
+		field := json_begin()
+		json_str(&field, contracts.BLOCK_QUESTION_SOURCE_KEY, input.source_message_id)
+		raw := json_end(&field)
+		waiting = strings.concatenate({waiting[:len(waiting)-1], ",", raw[1:]}, context.temp_allocator)
+	}
 	if ask != "" do waiting = fmt.tprintf(`%s,"user_ask":%s}`, waiting[:len(waiting)-1], ask)
 	json_raw(&p, "waiting_on", waiting)
 	task, rok, rerr := release_in_uow(svc, &u, c.lease, Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}, EV_BLOCKED, json_end(&p), "blocked")
@@ -654,7 +668,13 @@ task_reopen :: proc(svc: ^Service, task_in: domain.Task, actor: Actor) -> (domai
 
 // task_answer: a human clears a blocked_on (block, budget, oscillation) badge.
 task_answer :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note: string) -> (domain.Task, bool, domain.Domain_Error) {
+	return task_answer_impl(svc, task_in, actor, note, "", "", "")
+}
+
+@(private = "package")
+task_answer_impl :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note_in, source_id, answer_id, option_id: string) -> (domain.Task, bool, domain.Domain_Error) {
 	task := task_in
+	note := note_in
 	if guard:=task_control_precondition(svc,task,actor,"answer");guard.code!=.None do return {},false,guard
 	if strings.trim_space(task.blocked_on_json) == "" do return {}, false, domain.domain_error(.Conflict, "task is not blocked")
 	if is_recovery_block(task.blocked_on_json) do return {}, false, domain.domain_error(.Conflict, "task waits for its recovery task; finish or cancel that task", `{"code":"recovery_managed"}`)
@@ -677,9 +697,41 @@ task_answer :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note: str
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, domain.domain_error(.Conflict, "task waits for its recovery task; finish or cancel that task", `{"code":"recovery_managed"}`)
 	}
+	if strings.trim_space(task.blocked_on_json) == "" || task_is_held(task) {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, domain.domain_error(.Conflict, "the task block changed")
+	}
+	if source_id != "" {
+		if !block_matches_question(task, source_id) {
+			_, _ = end_uow(svc, &u, false)
+			return {}, false, retired_linked_question()
+		}
+	} else if actor.kind == ACTOR_USER && block_question_source(task) != "" {
+		fresh, err := linked_block_question_fresh(svc, task)
+		if err.code != .None || fresh {
+			_, _ = end_uow(svc, &u, false)
+			if err.code != .None do return {}, false, err
+			return {}, false, domain.domain_error(.Conflict, "Answer the linked question in chat or on its attention card.")
+		}
+	}
+	if option_id != "" {
+		raw, _ := jsonx.extract_raw_object(task.blocked_on_json, "user_ask", true, context.temp_allocator)
+		ask, why := contracts.user_ask_parse(raw)
+		if why == "" {
+			for option in ask.options {
+				if option.id == option_id do note = option.label
+			}
+		}
+		if note == "" {
+			_, _ = end_uow(svc, &u, false)
+			return {}, false, domain.domain_error(.Validation_Failed, "unknown option on this block")
+		}
+	}
 	escalated := is_recovery_escalated_block(task.blocked_on_json)
 	p := json_begin()
 	if strings.trim_space(note) != "" do json_str(&p, "note", note)
+	if answer_id != "" do json_str(&p, contracts.BLOCK_QUESTION_ANSWER_KEY, answer_id)
+	if option_id != "" do json_str(&p, "option_id", option_id)
 	answered, _, rok, rerr := record_event(svc, &u, task, actor, EV_ANSWERED, json_end(&p))
 	// Reviews posted while an escalated ticket was parked are decided now.
 	if rok && escalated do rok, rerr = recovery_regate_in_uow(svc, &u, answered, actor)

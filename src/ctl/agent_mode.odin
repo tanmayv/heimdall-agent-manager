@@ -2573,7 +2573,7 @@ print_help_lease :: proc() {
 	fmt.println("                             Hand the current task off (summary kept, attempt not")
 	fmt.println("                             counted) and take <task_id> (must be ready) in one step; on 409")
 	fmt.println("                             nothing changed and you still hold the current task.")
-	fmt.println("  block --waiting-on <kind> --reason <text> [--ref <id>] [--summary <s>]")
+	fmt.println("  block --waiting-on <kind> --reason <text> [--ref <id>] [--summary <s>] [--source-message-id <id>]")
 	fmt.println("                             Park the task (kind: user|coordinator|task|…); ownership waits.")
 	fmt.println("                             Workers route decision blocks to coordinator. Only the coordinator")
 	fmt.println("                             or work with no coordinator blocks on user.")

@@ -37,6 +37,7 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		item.ctx.project_name = attention_display_name(item.ctx.project_name, "Project")
 	}
 	c := item.card
+	if attach_chat_question(s, owner, item) do return
 	if (c.kind == domain.CARD_KIND_TASK || c.kind == domain.CARD_KIND_MEMORY) && domain.is_vault_armored(c.title) {
 		item.sealed_title = c.title
 	}
@@ -58,6 +59,10 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		item.type = "answer"
 		title = "Answer the agent"
 		body = c.title
+	case domain.CARD_KIND_APPROVAL:
+		item.type = "approve"
+		if domain.is_vault_armored(title) do item.sealed_title = title
+		title = attention_display_line(title, "Approve the proposed action")
 	case domain.CARD_KIND_MEMORY:
 		item.type = "approve"
 		title = attention_display_line(title, "Approve a memory proposal")
@@ -80,6 +85,9 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 			item.ask.options = []contracts.User_Ask_Option{{id = "allow", label = "Allow"}, {id = "deny", label = "Deny"}}
 			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "The agent is waiting for your permission."
 		}
+	case domain.CARD_KIND_APPROVAL:
+		item.ask.options = []contracts.User_Ask_Option{{id = "approve", label = "Approve"}, {id = "reject", label = "Reject"}}
+		if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Review the proposed action before approving it."
 	case domain.CARD_KIND_MEMORY:
 		item.ask.options = []contracts.User_Ask_Option{{id = "approve", label = "Approve"}, {id = "reject", label = "Reject"}}
 		if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Review the proposed memory before saving it."

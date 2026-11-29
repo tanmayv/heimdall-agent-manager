@@ -91,7 +91,7 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Counts) {
 	// Built piecewise: fmt treats a literal '{' as a format directive.
 	strings.write_string(b, `{"total":`)
-	strings.write_int(b, c.message + c.task + c.memory + c.agent_blocker)
+	strings.write_int(b, c.message + c.task + c.memory + c.approval + c.agent_blocker)
 	strings.write_string(b, `,"older":`)
 	strings.write_int(b, c.older)
 	strings.write_string(b, `,"message":`)
@@ -100,6 +100,8 @@ write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Coun
 	strings.write_int(b, c.task)
 	strings.write_string(b, `,"memory":`)
 	strings.write_int(b, c.memory)
+	strings.write_string(b, `,"approval":`)
+	strings.write_int(b, c.approval)
 	strings.write_string(b, `,"snoozed":`)
 	strings.write_int(b, c.snoozed)
 	strings.write_string(b, `,"agent_blocker":`)
@@ -188,8 +190,10 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 			plan_count: int,
 			plan_stale: bool,
 			memory_group: string `json:"memory_group,omitempty"`,
+			question_group: ^contracts.Multi_Question_Group `json:"question_group,omitempty"`,
+			question_options: []contracts.Chat_Question_Option `json:"question_options,omitempty"`,
 		}{item.type, item.ask.headline, item.sealed_title if light else "", item.ask.gist, item.ask.options, item.ask.recommended, item.ask.links, item.ask.shots,
-		  item.plan_refs, item.plan_count, item.plan_stale, item.memory_group}
+		  item.plan_refs, item.plan_count, item.plan_stale, item.memory_group, item.question_group, item.question_options}
 		wire, _ := json.marshal(display, allocator = context.temp_allocator)
 		if len(wire) > 2 {
 			strings.write_byte(b, ',')

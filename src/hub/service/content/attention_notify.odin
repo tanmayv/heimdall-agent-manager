@@ -6,7 +6,7 @@ import iface "odin_test:hub/repository/iface"
 
 // Attention write-through (attention deck v1). Every chat-message write in this
 // package goes through these helpers, so the card projector hears about each
-// change that can alter an instance's "latest unread message with options"
+// change that can alter an instance's "latest unanswered question"
 // card: a new or updated agent message, the user reading the conversation, or
 // the user replying. The projector re-reads the current state itself, so the
 // notification carries only the owner and the agent instance id.
@@ -30,7 +30,7 @@ update_message :: proc(s: ^Content_Service, owner: domain.User_ID, conversation_
 
 // notify_message_attention reports a message write. Agent messages are keyed by
 // their sender instance; a user reply is keyed by the conversation's instance,
-// because replying answers that instance's pending question.
+// because replying supersedes the previous visible message.
 notify_message_attention :: proc(s: ^Content_Service, m: domain.Chat_Message) {
 	if s == nil || s.attention == nil do return
 	switch m.direction {

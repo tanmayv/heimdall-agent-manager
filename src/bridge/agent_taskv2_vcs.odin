@@ -611,6 +611,8 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		if strings.trim_space(q) != "" do fmt.sbprintf(&ab, "**You asked**: %s\n", q)
 		if strings.trim_space(note) != "" {
 			fmt.sbprintf(&ab, "**%s answered**: %s\n", "The user" if by == "user" else "The hub" if by == "hub" else "Answer", note)
+		} else if ref := jsonx.extract_string(ans, "fetch_ref", "", true, context.temp_allocator); ref == "linked-answer" {
+			fmt.sbprintf(&ab, "The user answered in chat. Fetch the sealed reply with `ham-ctl task fetch %s linked-answer`.\n", task_id)
 		} else {
 			strings.write_string(&ab, "The block was cleared without a note; continue with what you know.\n")
 		}

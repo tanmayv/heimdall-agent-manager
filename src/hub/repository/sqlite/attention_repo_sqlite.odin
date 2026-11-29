@@ -18,6 +18,7 @@ new_attention_repository :: proc(impl: ^Attention_Repo_SQLite, conn: ^Conn) -> i
 		card_compare_and_set         = attention_card_compare_and_set_sqlite,
 		list_validation_task_ids     = attention_list_validation_task_ids_sqlite,
 		latest_actionable_message    = attention_latest_actionable_message_sqlite,
+		linked_question_tasks        = attention_linked_question_tasks_sqlite,
 		list_actionable_instance_ids = attention_list_actionable_instance_ids_sqlite,
 		list_pending_memory_ids      = attention_list_pending_memory_ids_sqlite,
 		list_live_cards              = attention_list_live_cards_sqlite,
@@ -45,20 +46,22 @@ not_open :: proc() -> domain.Domain_Error {
 	return domain.domain_error(.Internal_Error, "sqlite repository is not open")
 }
 
-// An "actionable" message: incoming, unread, carrying a non-empty options array,
-// and not yet answered by a later user message in the same conversation.
+// Probe one newest visible row per conversation, not every historical
+// message. This is the same insertion order as the atomic answer write.
 @(private="file")
-ACTIONABLE_MESSAGE_WHERE :: ` m.direction = 'agent_to_user' AND m.read_at = ''
-	AND m.sender_agent_instance_id != ''
-	AND json_valid(m.metadata_json)
-	AND json_type(m.metadata_json, '$.options') = 'array'
-	AND json_array_length(m.metadata_json, '$.options') > 0
-	AND NOT EXISTS (
-		SELECT 1 FROM chat_messages r
-		WHERE r.conversation_id = m.conversation_id AND r.owner_user_id = m.owner_user_id
-		  AND r.direction = 'user_to_agent' AND COALESCE(r.message_type, 'text') != 'previous_context'
-		  AND r.created_at > m.created_at
-	)`
+ACTIONABLE_MESSAGE_FROM :: ` FROM chat_conversations c JOIN chat_messages m ON m.rowid = (
+	SELECT r.rowid FROM chat_messages r WHERE r.conversation_id = c.conversation_id
+	  AND r.owner_user_id = c.owner_user_id AND r.direction != 'agent_to_agent'
+	ORDER BY r.rowid DESC LIMIT 1)`
+
+@(private="file")
+ACTIONABLE_MESSAGE_WHERE :: ` m.direction = 'agent_to_user'
+	AND m.sender_agent_instance_id = c.agent_instance_id
+	AND (CASE WHEN json_valid(m.metadata_json) THEN
+		(m.message_type = 'multi_question' AND json_type(m.metadata_json, '$.multi_question') = 'object')
+		OR (json_type(m.metadata_json, '$.options') = 'array' AND json_array_length(m.metadata_json, '$.options') > 0)
+		ELSE false END)
+	AND NOT EXISTS (SELECT 1 FROM linked_questions l WHERE l.source_message_id = m.message_id)`
 
 attention_card_insert_if_absent_sqlite :: proc(ctx: rawptr, card: domain.Card) -> (bool, domain.Domain_Error) {
 	guard := tx_repository_enter()
@@ -143,7 +146,7 @@ attention_latest_actionable_message_sqlite :: proc(ctx: rawptr, owner_user_id: d
 	impl, ok := attention_repo_open(ctx)
 	if !ok do return {}, false, 0, not_open()
 	stmt: sqlite3_stmt = nil
-	query := "SELECT " + CHAT_MESSAGE_SELECT_M + " FROM chat_messages m WHERE m.owner_user_id = ? AND m.sender_agent_instance_id = ? AND" + ACTIONABLE_MESSAGE_WHERE + " ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1;"
+	query := "SELECT " + CHAT_MESSAGE_SELECT_M + ACTIONABLE_MESSAGE_FROM + " WHERE c.owner_user_id = ? AND c.agent_instance_id = ? AND" + ACTIONABLE_MESSAGE_WHERE + " ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return {}, false, 0, domain.domain_error(.Internal_Error, "failed to prepare actionable message lookup")
 	}
@@ -167,7 +170,7 @@ attention_latest_actionable_message_sqlite :: proc(ctx: rawptr, owner_user_id: d
 	bind_text(count_stmt, 2, agent_instance_id)
 	unread := 0
 	if sqlite3_step(count_stmt) == SQLITE_ROW do unread = int(sqlite3_column_int64(count_stmt, 0))
-	other := unread - 1
+	other := unread - (1 if msg.read_at == "" else 0)
 	if other < 0 do other = 0
 	return msg, true, other, domain.Domain_Error{}
 }
@@ -176,7 +179,7 @@ attention_list_actionable_instance_ids_sqlite :: proc(ctx: rawptr, owner_user_id
 	impl, ok := attention_repo_open(ctx)
 	if !ok do return nil, not_open()
 	stmt: sqlite3_stmt = nil
-	query := "SELECT DISTINCT m.sender_agent_instance_id FROM chat_messages m WHERE m.owner_user_id = ? AND" + ACTIONABLE_MESSAGE_WHERE + " ORDER BY 1;"
+	query := "SELECT DISTINCT c.agent_instance_id" + ACTIONABLE_MESSAGE_FROM + " WHERE c.owner_user_id = ? AND c.agent_instance_id != '' AND" + ACTIONABLE_MESSAGE_WHERE + " ORDER BY 1;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return nil, domain.domain_error(.Internal_Error, "failed to prepare actionable instance list")
 	}
@@ -319,7 +322,7 @@ attention_list_snoozed_cards_sqlite :: proc(ctx: rawptr, owner_user_id: domain.U
 	impl, ok := attention_repo_open(ctx)
 	if !ok do return nil, not_open()
 	stmt: sqlite3_stmt = nil
-	query := "SELECT " + CARD_COLUMNS + " FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory') AND" + SNOOZED_CARD_WHERE + " ORDER BY snooze_until = '' ASC, snooze_until ASC, card_id ASC LIMIT ?;"
+	query := "SELECT " + CARD_COLUMNS + " FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory', 'approval') AND" + SNOOZED_CARD_WHERE + " AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?2) ORDER BY snooze_until = '' ASC, snooze_until ASC, card_id ASC LIMIT ?;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return nil, domain.domain_error(.Internal_Error, "failed to prepare snoozed attention card list")
 	}
@@ -336,7 +339,7 @@ attention_list_cards_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, 
 	impl, ok := attention_repo_open(ctx)
 	if !ok do return nil, not_open()
 	stmt: sqlite3_stmt = nil
-	query := "SELECT " + CARD_COLUMNS + " FROM cards WHERE owner_user_id = ? AND kind = ? AND attention_since >= ? AND" + LIVE_CARD_WHERE + " ORDER BY attention_since ASC, card_id ASC LIMIT ?;"
+	query := "SELECT " + CARD_COLUMNS + " FROM cards WHERE owner_user_id = ? AND kind = ? AND attention_since >= ? AND" + LIVE_CARD_WHERE + " AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?4) ORDER BY attention_since ASC, card_id ASC LIMIT ?;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return nil, domain.domain_error(.Internal_Error, "failed to prepare attention card list")
 	}
@@ -355,7 +358,7 @@ attention_count_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, cutof
 	impl, ok := attention_repo_open(ctx)
 	if !ok do return {}, not_open()
 	stmt: sqlite3_stmt = nil
-	query := "SELECT kind, SUM(CASE WHEN attention_since >= ? THEN 1 ELSE 0 END), SUM(CASE WHEN attention_since < ? THEN 1 ELSE 0 END) FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory') AND" + LIVE_CARD_WHERE + " GROUP BY kind;"
+	query := "SELECT kind, SUM(CASE WHEN attention_since >= ? THEN 1 ELSE 0 END), SUM(CASE WHEN attention_since < ? THEN 1 ELSE 0 END) FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory', 'approval') AND" + LIVE_CARD_WHERE + " AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?4) GROUP BY kind;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return {}, domain.domain_error(.Internal_Error, "failed to prepare attention count")
 	}
@@ -373,6 +376,7 @@ attention_count_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, cutof
 		case domain.CARD_KIND_MESSAGE: counts.message = in_range
 		case domain.CARD_KIND_TASK:    counts.task = in_range
 		case domain.CARD_KIND_MEMORY:  counts.memory = in_range
+		case domain.CARD_KIND_APPROVAL: counts.approval = in_range
 		}
 	}
 	if err := attention_count_snoozed(impl, owner_user_id, now, &counts); err.code != .None do return {}, err
@@ -382,7 +386,7 @@ attention_count_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, cutof
 @(private="file")
 attention_count_snoozed :: proc(impl: ^Attention_Repo_SQLite, owner_user_id: domain.User_ID, now: string, counts: ^iface.Attention_Counts) -> domain.Domain_Error {
 	stmt: sqlite3_stmt = nil
-	query := "SELECT COUNT(*) FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory') AND" + SNOOZED_CARD_WHERE + ";"
+	query := "SELECT COUNT(*) FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory', 'approval') AND" + SNOOZED_CARD_WHERE + " AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?2);"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return domain.domain_error(.Internal_Error, "failed to prepare snoozed attention count")
 	}

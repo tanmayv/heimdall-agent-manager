@@ -65,6 +65,9 @@ Content_Repository :: struct {
 	// Atomically insert one answer only while source is the last visible row.
 	// A duplicate returns the original row with inserted=false, before freshness.
 	answer_question: proc(ctx: rawptr, source: domain.Chat_Message, answer: domain.Chat_Message) -> (saved: domain.Chat_Message, inserted: bool, err: domain.Domain_Error),
+	// Durable binding survives the block being cleared. Missing is not an error.
+	bind_linked_question: proc(ctx: rawptr, owner: domain.User_ID, source: string, task: domain.Task_ID) -> domain.Domain_Error,
+	linked_question_task: proc(ctx: rawptr, owner: domain.User_ID, source: string) -> (domain.Task_ID, domain.Domain_Error),
 	// Newest durable insertion, independent of chronological history pagination.
 	latest_user_visible_message: proc(ctx: rawptr, conversation_id: string, owner: domain.User_ID) -> (domain.Chat_Message, bool, domain.Domain_Error),
 	save_memory: Content_Save_Memory_Proc,
@@ -156,4 +159,14 @@ content_latest_user_visible_message :: proc(r: ^Content_Repository, cid: string,
 content_set_authenticated_channel_origin :: proc(r: ^Content_Repository, owner: domain.User_ID, conversation_id, message_id, provider, binding_id: string) -> (bool, domain.Domain_Error) {
 	if r==nil || r.set_authenticated_channel_origin==nil do return false,domain.domain_error(.Internal_Error,"channel origin repository is not configured")
 	return r.set_authenticated_channel_origin(r.ctx,owner,conversation_id,message_id,provider,binding_id)
+}
+
+content_bind_linked_question :: proc(r: ^Content_Repository, owner: domain.User_ID, source: string, task: domain.Task_ID) -> domain.Domain_Error {
+	if r == nil || r.bind_linked_question == nil do return domain.domain_error(.Internal_Error, "linked questions are not configured")
+	return r.bind_linked_question(r.ctx, owner, source, task)
+}
+
+content_linked_question_task :: proc(r: ^Content_Repository, owner: domain.User_ID, source: string) -> (domain.Task_ID, domain.Domain_Error) {
+	if r == nil || r.linked_question_task == nil do return "", {}
+	return r.linked_question_task(r.ctx, owner, source)
 }

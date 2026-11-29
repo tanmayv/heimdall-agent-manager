@@ -632,6 +632,9 @@ ctl_v2_lease_block :: proc(endpoint, token: string, args: []string) {
 	defer delete(fields)
 	if v := option_value(args, "--lease", ""); v != "" do append(&fields, json_kv("lease_id", v))
 	append(&fields, json_kv_raw("waiting_on", json_object_from_slice(wo[:])))
+	if source := option_value(args, "--source-message-id", ""); source != "" {
+		append(&fields, json_kv("source_message_id", source))
+	}
 	if ask != "" do append(&fields, json_kv_raw("user_ask", ask))
 	if v := option_value(args, "--summary", ""); v != "" do append(&fields, json_kv("summary", v))
 	ctl_agent_call_task(endpoint, token, "agent.lease.block", json_object_from_slice(fields[:]), args)

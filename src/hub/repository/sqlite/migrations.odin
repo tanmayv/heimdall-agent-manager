@@ -832,6 +832,7 @@ MIGRATION_280_EXTENSION_VERSION_SYNC :: #load("migrations/280_extension_version_
 MIGRATION_281_RECOVERY_DEPENDENCIES :: #load("migrations/281_recovery_dependencies.sql", string)
 
 MIGRATION_282_CARDS_SETTLED_INDEX :: #load("migrations/282_cards_settled_index.sql", string)
+MIGRATION_283_LINKED_QUESTIONS :: #load("migrations/283_linked_questions.sql", string)
 MIGRATION_283_ATTENTION_PAGE_REVISIONS :: #load("migrations/283_attention_page_revisions.sql", string)
 
 migration_order :: [?]string {
@@ -1155,6 +1156,7 @@ migration_order :: [?]string {
 	"280_extension_version_sync_0_5_101.sql",
 	"281_recovery_dependencies.sql",
 	"282_cards_settled_index.sql",
+	"283_linked_questions.sql",
 	"283_attention_page_revisions.sql",
 }
 
@@ -1769,6 +1771,7 @@ run_migrations :: proc(
 migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "281_recovery_dependencies.sql" do return strings.clone(MIGRATION_281_RECOVERY_DEPENDENCIES)
 	if name == "282_cards_settled_index.sql" do return strings.clone(MIGRATION_282_CARDS_SETTLED_INDEX)
+	if name == "283_linked_questions.sql" do return strings.clone(MIGRATION_283_LINKED_QUESTIONS)
 	if name == "283_attention_page_revisions.sql" do return strings.clone(MIGRATION_283_ATTENTION_PAGE_REVISIONS)
 	if name == "280_extension_version_sync_0_5_101.sql" do return strings.clone(MIGRATION_280_EXTENSION_VERSION_SYNC)
 	if name == "279_extension_version_sync_0_5_100.sql" do return strings.clone(MIGRATION_279_EXTENSION_VERSION_SYNC)

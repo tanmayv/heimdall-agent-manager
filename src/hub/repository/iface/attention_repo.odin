@@ -73,6 +73,7 @@ Attention_Counts :: struct {
 	message: int,
 	task:    int,
 	memory:  int,
+	approval: int,
 	older:   int,
 	snoozed: int,
 	// Live agent blockers (in memory, never stored); the card service fills it.
@@ -112,6 +113,7 @@ Attention_Repository :: struct {
 	card_insert_if_absent:         Attention_Card_Insert_Proc,
 	card_compare_and_set:          Attention_Card_CAS_Proc,
 	list_validation_task_ids:      Attention_List_Validation_Task_IDs_Proc,
+	linked_question_tasks: proc(ctx: rawptr, owner: domain.User_ID, instance: string) -> ([]domain.Task_ID, domain.Domain_Error),
 	latest_actionable_message:     Attention_Latest_Actionable_Message_Proc,
 	list_actionable_instance_ids:  Attention_List_Actionable_Instance_IDs_Proc,
 	list_pending_memory_ids:       Attention_List_Pending_Memory_IDs_Proc,
@@ -235,4 +237,9 @@ Attention_Read_Page_Proc :: proc(ctx: rawptr, owner: domain.User_ID, q: Attentio
 attention_read_page :: proc(r: ^Attention_Repository, owner: domain.User_ID, q: Attention_Page_Query) -> ([]Attention_Page_Row, Attention_Counts, i64, bool, domain.Domain_Error) {
 	if r == nil || r.read_page == nil do return nil, {}, 0, false, attention_not_configured()
 	return r.read_page(r.ctx, owner, q)
+}
+
+attention_linked_question_tasks :: proc(r: ^Attention_Repository, owner: domain.User_ID, instance: string) -> ([]domain.Task_ID, domain.Domain_Error) {
+	if r == nil || r.linked_question_tasks == nil do return nil, {}
+	return r.linked_question_tasks(r.ctx, owner, instance)
 }

@@ -167,8 +167,8 @@ placement_card_retention :: proc(s: ^Card_Service, card: ^iface.Settled_Card, ta
 	return {delete_row = true}, {}
 }
 
-// A message stops qualifying by being read or answered; neither is ever undone,
-// so a decided marker (the message id) cannot come back.
+// Read state does not settle a question. Keep its decision while the source
+// remains the latest actionable question.
 message_card_retention :: proc(s: ^Card_Service, card: ^iface.Settled_Card, agent_instance_id: string) -> (retention.Verdict, domain.Domain_Error) {
 	_, found, _, err := iface.attention_latest_actionable_message(s.attention_repo, card.owner_user_id, agent_instance_id)
 	if err.code != .None do return {}, err
