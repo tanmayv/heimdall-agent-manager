@@ -50,7 +50,8 @@ colour, never colour alone: Running/Restarting use the info tint, Stopped is neu
 
 1. **Runtime** (`RuntimeSection.tsx`, `agent-panel-runtime`): status pill
    (`role="status"`), detail line, `<bridge> · Provider · <model> · PTY|ACP`, the folder,
-   Restart / Stop / "…" → Force stop (confirmed by `ForceStopDialog.tsx`), or Start.
+   Restart / Stop, or Start; always-visible Force restart, and Force stop unless the stop is
+   confirmed (both confirmed by `ForceStopDialog.tsx`).
 2. **Runs on** (`BridgeSection.tsx`, `agent-panel-bridge`): radiogroup of owned,
    non-revoked bridges ("N of M connected"); offline bridges and bridges without the
    project's folder (its bridge path, else the project default path) are disabled at 45%.
