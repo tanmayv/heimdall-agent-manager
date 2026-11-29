@@ -79,6 +79,9 @@ Attention_Item :: struct {
 	tool_input_preview_incomplete: bool,
 	link_task_chains: map[string]string, // owned task-link routes, never display text
 	memory_group: string, // stable across pages; member IDs remain in action_refs
+	question_group: ^contracts.Multi_Question_Group, // sealed labels and text from the chat source
+	question_options: []contracts.Chat_Question_Option,
+	operation_labels: []string,
 }
 
 Attention_Result :: struct {
@@ -113,8 +116,8 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	range_label := since if since != "" else "24h"
 	window, all_time, range_ok := attention_range_duration(range_label)
 	if !range_ok do return {}, domain.domain_error(.Validation_Failed, "since must be one of 6h, 24h, 7d, all")
-	if kind != "" && kind != domain.CARD_KIND_MESSAGE && kind != domain.CARD_KIND_TASK && kind != domain.CARD_KIND_MEMORY && kind != ATTENTION_KIND_AGENT_BLOCKER && kind != ATTENTION_FILTER_SNOOZED {
-		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, agent_blocker or snoozed")
+	if kind != "" && kind != domain.CARD_KIND_MESSAGE && kind != domain.CARD_KIND_TASK && kind != domain.CARD_KIND_MEMORY && kind != domain.CARD_KIND_APPROVAL && kind != ATTENTION_KIND_AGENT_BLOCKER && kind != ATTENTION_FILTER_SNOOZED {
+		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, approval, agent_blocker or snoozed")
 	}
 
 	if filters.limit < 0 || filters.limit > ATTENTION_MAX_PAGE_SIZE || len(filters.chain_id) > 256 || len(filters.instance_id) > 256 {
@@ -322,6 +325,10 @@ attention_item_for :: proc(c: domain.Card, now: time.Time) -> Attention_Item {
 	case domain.CARD_KIND_MESSAGE:
 		item.reason = ATTENTION_REASON_QUESTION
 		item.urgency = ATTENTION_URGENCY_WARN if age > ATTENTION_MESSAGE_WARN_AFTER else ATTENTION_URGENCY_INFO
+	case domain.CARD_KIND_APPROVAL:
+		item.reason = ATTENTION_REASON_AWAITING_REVIEW
+		item.urgency = ATTENTION_URGENCY_INFO
+		item.primary_op = attention_first_op(c.operations_json)
 	case domain.CARD_KIND_MEMORY:
 		item.reason = ATTENTION_REASON_MEMORY_PROPOSAL
 		item.urgency = ATTENTION_URGENCY_INFO
@@ -374,7 +381,7 @@ attention_attach_context :: proc(s: ^Card_Service, owner: domain.User_ID, items:
 		case domain.CARD_KIND_MESSAGE:
 			if id := attention_json_field(refs, "conversation_id"); id != "" do append(&conversation_ids, id)
 			if id := attention_json_field(refs, "agent_instance_id"); id != "" do append(&instance_ids, id)
-		case domain.CARD_KIND_MEMORY, ATTENTION_KIND_AGENT_BLOCKER:
+		case domain.CARD_KIND_MEMORY, domain.CARD_KIND_APPROVAL, ATTENTION_KIND_AGENT_BLOCKER:
 			if id := attention_json_field(refs, "chain_id"); id != "" do append(&chain_ids, id)
 			if id := attention_json_field(refs, "agent_instance_id"); id != "" do append(&instance_ids, id)
 		}
@@ -405,7 +412,7 @@ attention_attach_context :: proc(s: ^Card_Service, owner: domain.User_ID, items:
 			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]
 			// The proposer's name is snapshotted too, for a since-deleted instance.
 			if item.ctx.agent_name == "" do item.ctx.agent_name = attention_json_field(item.card.details_json, "proposer_name")
-		case ATTENTION_KIND_AGENT_BLOCKER:
+		case domain.CARD_KIND_APPROVAL, ATTENTION_KIND_AGENT_BLOCKER:
 			item.ctx.chain_id = attention_json_field(refs, "chain_id")
 			item.ctx.chain_title = resolved.chain_title[item.ctx.chain_id]
 			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]

@@ -19,13 +19,11 @@ CARD_PROVIDER_TASK_VALIDATION :: "task_validation"
 CARD_PROVIDER_TASK_PLACEMENT  :: "task_placement"
 CARD_PROVIDER_MEMORY_PROPOSAL :: "memory_proposal"
 CARD_PROVIDER_CURATOR_LLM     :: "curator_llm"
-// CARD_PROVIDER_MESSAGE_OPTIONS: the latest unread agent message that offers
-// reply options, one card per agent instance.
+// CARD_PROVIDER_MESSAGE_OPTIONS: the latest standalone question per agent instance.
 CARD_PROVIDER_MESSAGE_OPTIONS :: "message_options"
 
 // Canonical attention kinds. Every card maps to exactly one kind, so the deck
-// never double counts. The attention deck v1 serves message and task only;
-// memory and approval exist so every stored card still has a kind.
+// never double counts.
 CARD_KIND_MESSAGE  :: "message"
 CARD_KIND_TASK     :: "task"
 CARD_KIND_APPROVAL :: "approval"

@@ -174,7 +174,11 @@ agent_action_lease_block_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	params := verbatim_params(req.body)
 	ask, _, ask_err := lease_ask_metadata_wire(params, false)
 	if ask_err.code != .None do return respond_error(ask_err, req.request_id)
-	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = json_string(params, "summary"), user_ask_json = ask})
+	source := json_string(params, contracts.BLOCK_QUESTION_SOURCE_KEY)
+	if source == "" && json_key_present(params, contracts.BLOCK_QUESTION_SOURCE_KEY) {
+		return respond_error(domain.domain_error(.Validation_Failed, "source_message_id must be a nonempty string"), req.request_id)
+	}
+	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = json_string(params, "summary"), user_ask_json = ask, source_message_id = source})
 	if !bok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_block", fmt.tprintf("blocked %s", task.task_id))
 	data, _ := json.marshal(make_simple_task_wire(task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
@@ -246,7 +250,13 @@ agent_action_task_fetch_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	params := json_object_raw(req.body, "params")
 	task, tok, terr := taskchain_service.get_task_for_read(h.taskchains, auth, domain.Task_ID(json_string(params, "task_id")))
 	if !tok do return respond_error(terr, req.request_id)
-	raw, fok, err := taskv2.task_fetch(h.task_engine, task, json_string(params, "ref"))
+	ref := json_string(params, "ref")
+	if strings.trim_space(ref) == contracts.BLOCK_QUESTION_ANSWER_FETCH {
+		raw, fetched, fetch_err := taskv2.fetch_linked_question_answer(h.task_engine, auth, task)
+		if !fetched do return respond_error(fetch_err, req.request_id)
+		return respond_success(raw, req.request_id, auth_ctx_server_time(req), 200)
+	}
+	raw, fok, err := taskv2.task_fetch(h.task_engine, task, ref)
 	if !fok do return respond_error(err, req.request_id)
 	return respond_success(raw, req.request_id, auth_ctx_server_time(req), 200)
 }

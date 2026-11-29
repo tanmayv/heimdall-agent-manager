@@ -18,7 +18,9 @@ content_answer_question_sqlite :: proc(ctx: rawptr, source, answer: domain.Chat_
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		FROM chat_messages s
 		WHERE s.message_id=? AND s.conversation_id=? AND s.owner_user_id=?
-		  AND s.direction='agent_to_user' AND s.message_type='multi_question' AND s.metadata_json=?
+		  AND s.direction='agent_to_user' AND s.metadata_json=?
+		  AND (s.message_type='multi_question' OR (CASE WHEN json_valid(s.metadata_json)
+		       THEN json_type(s.metadata_json,'$.options')='array' AND json_array_length(s.metadata_json,'$.options')>0 ELSE false END))
 		  AND s.rowid=(SELECT rowid FROM chat_messages WHERE conversation_id=s.conversation_id
 		                 AND owner_user_id=s.owner_user_id AND direction != 'agent_to_agent' ORDER BY rowid DESC LIMIT 1)
 		ON CONFLICT(message_id) DO NOTHING;`

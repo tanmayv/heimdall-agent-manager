@@ -53,9 +53,9 @@ test_review_fix_mark_read_clears_more_than_200 :: proc(t: ^testing.T) {
 	_, read_ok, read_err := content_service.mark_read(&h.content_svc, contracts.Auth_Context{kind = .Session, user_id = string(PH_OWNER)}, "chat_big")
 	testing.expectf(t, read_ok, "mark read: %s", read_err.message)
 	c2, _ := ph_card(t, &h, attention_message_card_id("inst_big"))
-	testing.expect_value(t, c2.status, domain.CARD_STATUS_RESOLVED)
-	_, found, _, _ := iface.attention_latest_actionable_message(&h.attention, PH_OWNER, "inst_big")
-	testing.expect(t, !found, "no unread actionable message remains")
+	testing.expect_value(t, c2.status, domain.CARD_STATUS_PENDING)
+	msg, found, other, _ := iface.attention_latest_actionable_message(&h.attention, PH_OWNER, "inst_big")
+	testing.expect(t, found && msg.read_at != "" && other == 0, "all 205 messages are read while the latest question remains actionable")
 }
 
 ph_fail_get_task :: proc(ctx: rawptr, id: domain.Task_ID) -> (domain.Task, bool, domain.Domain_Error) {

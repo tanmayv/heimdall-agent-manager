@@ -22,7 +22,8 @@ WITH snapshot AS (
 		END AS rank
 	FROM cards
 	WHERE owner_user_id = ?1 AND status IN ('pending', 'snoozed')
-		AND kind IN ('message', 'task', 'memory')
+		AND kind IN ('message', 'task', 'memory', 'approval')
+		AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?2)
 		AND (?4 = '' OR (
 			CASE WHEN kind = 'message' THEN (
 				SELECT c.chain_id FROM chat_conversations c
@@ -40,6 +41,7 @@ WITH snapshot AS (
 	SELECT count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'message'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'task'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'memory'),
+		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'approval'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since < ?3),
 		count(*) FILTER (WHERE rank = 3)
 	FROM scoped
@@ -115,10 +117,11 @@ attention_read_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, q: iface.
 		counts.message = int(sqlite3_column_int64(stmt, 23))
 		counts.task = int(sqlite3_column_int64(stmt, 24))
 		counts.memory = int(sqlite3_column_int64(stmt, 25))
-		counts.older = int(sqlite3_column_int64(stmt, 26))
-		counts.snoozed = int(sqlite3_column_int64(stmt, 27))
-		rev = sqlite3_column_int64(stmt, 28)
-		restart = sqlite3_column_int64(stmt, 29) != 0
+		counts.approval = int(sqlite3_column_int64(stmt, 26))
+		counts.older = int(sqlite3_column_int64(stmt, 27))
+		counts.snoozed = int(sqlite3_column_int64(stmt, 28))
+		rev = sqlite3_column_int64(stmt, 29)
+		restart = sqlite3_column_int64(stmt, 30) != 0
 		if column_text_unowned(stmt, 0) == "" do continue
 		c := card_from_stmt(stmt)
 		append(&out, iface.Attention_Page_Row{

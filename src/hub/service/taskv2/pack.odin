@@ -166,6 +166,9 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 		json_str(&a, "question", answered_question(evs, i, fold_input_for_task(task, true)))
 		json_str(&a, "note", jsonx.extract_string(evs[i].payload_json, "note", "", true, context.temp_allocator))
 		json_str(&a, "by", evs[i].actor_kind)
+		if jsonx.extract_string(evs[i].payload_json, contracts.BLOCK_QUESTION_ANSWER_KEY, "", true, context.temp_allocator) != "" {
+			json_str(&a, "fetch_ref", contracts.BLOCK_QUESTION_ANSWER_FETCH)
+		}
 		json_raw(&o, "answer", json_end(&a))
 		break
 	}

@@ -204,8 +204,7 @@ test_retention_message_memory_and_placement_sources :: proc(t: ^testing.T) {
 	testing.expect_value(t, retention.kept_for(stats, CARD_KEPT_DECISION_LIVE), 1)
 	rt_set(t, &r, pl, domain.CARD_STATUS_RESOLVED, RT_OLD)
 
-	_, read_err := iface.content_mark_messages_read(&h.content, PH_OWNER, []string{"msg_a"}, RT_OLD)
-	testing.expect_value(t, read_err.code, domain.Error_Code.None)
+	ph_message(t, h, "msg_answer_a", "chat_a", "inst_a", "user_to_agent", RT_OLD, "{}")
 	testing.expect(t, sqlite.exec(&h.conn, "UPDATE memories SET status = 'active' WHERE status = 'pending';"), "approve memory")
 	stats = rt_run(&r)
 	testing.expect_value(t, stats.deleted, 3)

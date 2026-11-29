@@ -16,13 +16,15 @@
 // surface: Allow / Deny call POST /agent-instances/{id}/blockers/{id}/resolve.
 import { cookieJsonFetch, customQueryError } from '../cookieFetch';
 import { heimdallApi } from '../heimdallApi';
+import type { QuestionGroup } from '../../components/chat/multiQuestion';
 import { recoverCardPlacement } from '../../services/attention/attentionActions';
 
 export type AttentionRange = '6h' | '24h' | '7d' | 'all';
 export type AttentionKind = 'message' | 'task' | 'memory' | 'agent_blocker';
+export type AttentionWireKind = AttentionKind | 'approval';
 
-/** total = message + task + memory + agent_blocker (the bar pill); snoozed is separate and never in total. */
-export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; snoozed: number; agent_blocker: number };
+/** total = message + task + memory + approval + agent_blocker (the bar pill); snoozed is separate and never in total. */
+export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; approval?: number; snoozed: number; agent_blocker: number };
 
 export type AttentionExcerpt = { author_name: string; body: string; at: string };
 
@@ -110,7 +112,10 @@ export type AttentionBlockerDetails = {
   expires_at: string;
 };
 
-export type AttentionTaskRefs = { chain_id: string; task_id: string; attempt_no?: number; block_id?: string; agent_instance_id?: string; recovery_path?: string };
+export type AttentionTaskRefs = {
+  chain_id: string; task_id: string; attempt_no?: number; block_id?: string; recovery_path?: string;
+  conversation_id?: string; message_id?: string; agent_instance_id?: string;
+};
 /** chain_id is '' for an instance outside any chain. */
 export type AttentionBlockerRefs = { agent_instance_id: string; chain_id: string; blocker_id: string };
 export type AttentionMemoryRefs = { memory_id: string; agent_instance_id: string; chain_id: string };
@@ -148,6 +153,10 @@ type AttentionItemBase = {
   title: string;
   rationale: string;
   primary_op: string | null;
+  /** Existing chat-group payload. Human text is vault-sealed. */
+  question_group?: QuestionGroup;
+  /** Original metadata indexes and labels, with the same vault rules as chat. */
+  question_options?: { id: string; label: string }[];
   operations: Array<{ op: string; label?: string }>;
   context: { chain_id?: string; chain_title: string; agent_name: string; project_name: string; scope?: AttentionScope };
 };
@@ -156,13 +165,21 @@ export type AttentionTaskItem = AttentionItemBase & { kind: 'task'; details: Att
 export type AttentionMessageItem = AttentionItemBase & { kind: 'message'; details: AttentionMessageDetails; action_refs: AttentionMessageRefs };
 export type AttentionMemoryItem = AttentionItemBase & { kind: 'memory'; details: AttentionMemoryDetails; action_refs: AttentionMemoryRefs };
 export type AttentionBlockerItem = AttentionItemBase & { kind: 'agent_blocker'; details: AttentionBlockerDetails; action_refs: AttentionBlockerRefs };
-export type AttentionItem = AttentionTaskItem | AttentionMessageItem | AttentionMemoryItem | AttentionBlockerItem;
+export type AttentionApprovalItem = AttentionItemBase & {
+  kind: 'approval';
+  operation_labels?: string[];
+  details: Record<string, unknown>;
+  action_refs: { chain_id?: string; task_id?: string; agent_instance_id?: string };
+};
+type LegacyAttentionItem = AttentionTaskItem | AttentionMessageItem | AttentionMemoryItem | AttentionBlockerItem;
+export type AttentionItem = LegacyAttentionItem | AttentionApprovalItem;
+export type AttentionWireItem = AttentionItem;
 
 export type AttentionSummary = { since: AttentionRange; counts: AttentionCounts };
 export type AttentionResult = AttentionSummary & { items: AttentionItem[]; nextCursor: string; restartRequired: boolean };
 export type AttentionPageArgs = {
   since: AttentionRange;
-  kind?: AttentionKind | 'snoozed';
+  kind?: AttentionWireKind | 'snoozed';
   view?: 'light';
   chainId?: string;
   instanceId?: string;
@@ -175,15 +192,17 @@ const EMPTY_COUNTS = EMPTY_ATTENTION_COUNTS;
 export function normalizeAttentionCounts(raw: any): AttentionCounts {
   const n = (v: any) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
   if (!raw || typeof raw !== 'object') return { ...EMPTY_COUNTS };
-  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker) };
+  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), ...(raw.approval === undefined ? {} : { approval: n(raw.approval) }), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker) };
 }
 
-/** Keeps only well-formed items of the kinds v1 renders. */
-export function normalizeAttentionItems(raw: any): AttentionItem[] {
+/** Legacy callers omit approval cards until they render the shared card component. */
+export function normalizeAttentionItems(raw: any, includeApprovals: true): AttentionWireItem[];
+export function normalizeAttentionItems(raw: any, includeApprovals?: false): LegacyAttentionItem[];
+export function normalizeAttentionItems(raw: any, includeApprovals = false): AttentionWireItem[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((item: any) =>
-      item && typeof item.card_id === 'string' && (item.kind === 'task' || item.kind === 'message' || item.kind === 'memory' || item.kind === 'agent_blocker') &&
+      item && typeof item.card_id === 'string' && (item.kind === 'task' || item.kind === 'message' || item.kind === 'memory' || (includeApprovals && item.kind === 'approval') || item.kind === 'agent_blocker') &&
       item.action_refs && typeof item.action_refs === 'object')
     .map((item: any) => ({ ...item, context: item.context ?? {}, details: item.details ?? {}, operations: item.operations ?? [], snoozed: item.snoozed === true, snooze_until: typeof item.snooze_until === 'string' ? item.snooze_until : '' }));
 }
@@ -203,7 +222,7 @@ async function readAttentionPage(args: AttentionPageArgs): Promise<AttentionResu
   return {
     since: args.since,
     counts: normalizeAttentionCounts(data?.counts),
-    items: normalizeAttentionItems(data?.items),
+    items: args.view === 'light' ? normalizeAttentionItems(data?.items, true) : normalizeAttentionItems(data?.items),
     nextCursor: typeof data?.next_cursor === 'string' ? data.next_cursor : '',
     restartRequired: data?.restart_required === true,
   };

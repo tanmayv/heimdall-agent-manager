@@ -12,7 +12,7 @@ import card_service "odin_test:hub/service/card"
 // time range, and a counts-only read for the always-visible bar. Served by the
 // card service; mounted on Card_Handlers.
 //
-//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|agent_blocker|snoozed
+//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|approval|agent_blocker|snoozed
 //
 // agent_blocker items are live agent blockers (permission prompts / terminal
 // prompts) merged in at read time from the agent service's in-memory map.
@@ -92,7 +92,7 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Counts) {
 	// Built piecewise: fmt treats a literal '{' as a format directive.
 	strings.write_string(b, `{"total":`)
-	strings.write_int(b, c.message + c.task + c.memory + c.agent_blocker)
+	strings.write_int(b, c.message + c.task + c.memory + c.approval + c.agent_blocker)
 	strings.write_string(b, `,"older":`)
 	strings.write_int(b, c.older)
 	strings.write_string(b, `,"message":`)
@@ -101,6 +101,8 @@ write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Coun
 	strings.write_int(b, c.task)
 	strings.write_string(b, `,"memory":`)
 	strings.write_int(b, c.memory)
+	strings.write_string(b, `,"approval":`)
+	strings.write_int(b, c.approval)
 	strings.write_string(b, `,"snoozed":`)
 	strings.write_int(b, c.snoozed)
 	strings.write_string(b, `,"agent_blocker":`)
@@ -194,13 +196,24 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 			tool_input_preview_incomplete: bool `json:"tool_input_preview_incomplete,omitempty"`,
 			link_task_chains: map[string]string `json:"link_task_chains,omitempty"`,
 			memory_group: string `json:"memory_group,omitempty"`,
+			question_options: []contracts.Chat_Question_Option `json:"question_options,omitempty"`,
+			operation_labels: []string `json:"operation_labels,omitempty"`,
 		}{item.type, item.ask.headline, item.sealed_title if light else "", item.ask.gist, item.ask.options, item.ask.recommended, item.ask.links, item.ask.shots,
 		  item.plan_refs, item.plan_count, item.plan_stale, item.tool_input_preview if light else "",
-		  light && item.tool_input_preview_incomplete, item.link_task_chains, item.memory_group}
+		  light && item.tool_input_preview_incomplete, item.link_task_chains, item.memory_group, item.question_options, item.operation_labels}
 		wire, _ := json.marshal(display, allocator = context.temp_allocator)
 		if len(wire) > 2 {
 			strings.write_byte(b, ',')
 			strings.write_string(b, string(wire[1:len(wire)-1]))
+		}
+		if item.question_group != nil {
+			// Marshal the group value; a non-nil pointer is not supported by
+			// the pinned JSON encoder and would suppress all display fields.
+			group, err := json.marshal(item.question_group^, allocator = context.temp_allocator)
+			if err == nil {
+				strings.write_string(b, `,"question_group":`)
+				strings.write_string(b, string(group))
+			}
 		}
 	}
 	strings.write_byte(b, '}')
