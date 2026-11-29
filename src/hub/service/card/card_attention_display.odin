@@ -2,6 +2,7 @@ package card
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -37,6 +38,7 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		item.ctx.project_name = attention_display_name(item.ctx.project_name, "Project")
 	}
 	c := item.card
+	if attach_chat_question(s, owner, item) do return
 	if (c.kind == domain.CARD_KIND_TASK || c.kind == domain.CARD_KIND_MEMORY) && domain.is_vault_armored(c.title) {
 		item.sealed_title = c.title
 	}
@@ -58,6 +60,11 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		item.type = "answer"
 		title = "Answer the agent"
 		body = c.title
+	case domain.CARD_KIND_APPROVAL:
+		item.type = "approve"
+		if domain.is_vault_armored(title) do item.sealed_title = title
+		title = attention_display_line(title, "Approve the proposed action")
+		item.operation_labels = approval_operation_labels(c.operations_json)
 	case domain.CARD_KIND_MEMORY:
 		item.type = "approve"
 		title = attention_display_line(title, "Approve a memory proposal")
@@ -74,21 +81,24 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 	switch c.kind {
 	case ATTENTION_KIND_AGENT_BLOCKER:
 		if item.reason == ATTENTION_REASON_TERMINAL_PROMPT {
-			item.ask.options = []contracts.User_Ask_Option{{id = "open", label = "Open terminal"}}
+			item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "open", label = "Open terminal"}}, context.temp_allocator)
 			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "The agent is waiting for terminal input."
 		} else {
-			item.ask.options = []contracts.User_Ask_Option{{id = "allow", label = "Allow"}, {id = "deny", label = "Deny"}}
+			item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "allow", label = "Allow"}, {id = "deny", label = "Deny"}}, context.temp_allocator)
 			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "The agent is waiting for your permission."
 		}
+	case domain.CARD_KIND_APPROVAL:
+		item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "approve", label = "Approve"}, {id = "reject", label = "Reject"}}, context.temp_allocator)
+		if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Review the proposed action before approving it."
 	case domain.CARD_KIND_MEMORY:
-		item.ask.options = []contracts.User_Ask_Option{{id = "approve", label = "Approve"}, {id = "reject", label = "Reject"}}
+		item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "approve", label = "Approve"}, {id = "reject", label = "Reject"}}, context.temp_allocator)
 		if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Review the proposed memory before saving it."
 	case domain.CARD_KIND_MESSAGE:
 		if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Open the chat to read the question."
 	}
 	if c.kind == domain.CARD_KIND_MESSAGE {
 		if conv := attention_json_field(c.action_refs_json, "conversation_id"); conv != "" {
-			item.ask.links = []contracts.User_Ask_Link{{label = "Chat", ref = fmt.tprintf("chat:%s", conv)}}
+			item.ask.links = slice.clone([]contracts.User_Ask_Link{{label = "Chat", ref = fmt.tprintf("chat:%s", conv)}}, context.temp_allocator)
 		}
 		labels := attention_json_list(c.details_json, "options")
 		opts := make([dynamic]contracts.User_Ask_Option, 0, min(len(labels), contracts.USER_ASK_OPTIONS_MAX), context.temp_allocator)
@@ -110,7 +120,7 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 	if item.type == "fix" && item.primary_op == "agent.start" do body = "The agent is not running."
 	item.ask = contracts.user_ask_fallback(title, body)
 	if id == "" do return
-	item.ask.links = []contracts.User_Ask_Link{{label = "Ticket", ref = fmt.tprintf("task:%s", id)}}
+	item.ask.links = slice.clone([]contracts.User_Ask_Link{{label = "Ticket", ref = fmt.tprintf("task:%s", id)}}, context.temp_allocator)
 	if s.taskchains == nil || s.taskchains.engine == nil do return
 	eng := s.taskchains.engine
 	task, found, _ := iface.taskchain_get_task(s.taskchains.repo, id)
@@ -177,7 +187,7 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 	case:
 		if ask, ok := taskv2.get_facet(eng, task, task.attempt_no, taskv2.FACET_USER_ASK); ok do raw = ask.body_json
 		if _, ok := taskv2.get_facet(eng, task, task.attempt_no, taskv2.FACET_PLAN); ok {
-			item.plan_refs = []Attention_Plan_Ref{{label = "Plan", task_id = task.task_id, attempt_no = task.attempt_no, kind = taskv2.FACET_PLAN}}
+			item.plan_refs = slice.clone([]Attention_Plan_Ref{{label = "Plan", task_id = task.task_id, attempt_no = task.attempt_no, kind = taskv2.FACET_PLAN}}, context.temp_allocator)
 			item.plan_count = 1
 		}
 		if raw == "" || legacy {
@@ -198,7 +208,7 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 	item.ask = contracts.user_ask_fallback(title, body)
 	item.ask.links = links
 	if item.type == "approve" && !item.plan_stale {
-		item.ask.options = []contracts.User_Ask_Option{{id = "approve", label = "Approve"}, {id = "request_changes", label = "Request changes"}}
+		item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "approve", label = "Approve"}, {id = "request_changes", label = "Request changes"}}, context.temp_allocator)
 	}
 }
 

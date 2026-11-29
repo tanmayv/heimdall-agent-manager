@@ -29,6 +29,7 @@ Service :: struct {
 	// Unset keeps the catalog v1 legacy notices enabled during dual-run.
 	legacy_event_notices: Maybe(bool),
 	repo:                ^iface.Taskchain_Repository,
+	question_content:    ^iface.Content_Repository,
 	agents:              ^iface.Agent_Repository,
 	bridges:             ^iface.Bridge_Repository,
 	clock:               ^platform.Clock,

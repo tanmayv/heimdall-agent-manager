@@ -23,8 +23,7 @@ import jsonx "odin_test:lib/jsonx"
 // keeps two kinds of source-backed card in step with their source, write-through:
 //
 //   task_validation  crd_task_<task_id>         a task awaiting the user's review
-//   message_options  crd_msg_<agent_instance_id> the latest unread agent message
-//                                                with reply options, per instance
+//   message_options  crd_msg_<agent_instance_id> the latest standalone chat question
 //
 // The taskchain and content services report writes through
 // contracts.Attention_Notifier (see init_attention); a periodic reconciliation
@@ -132,7 +131,19 @@ project_attention_in_uow :: proc(s: ^Card_Service, owner: domain.User_ID, id: st
 		defer dbt.timed_unlock(&s.projector_mutex, .Projector, lock_tok)
 		switch kind {
 		case .Task: ok, err = project_task_card_locked(s, owner, domain.Task_ID(id), &uow)
-		case .Message: ok, err = project_message_card_locked(s, owner, id, &uow)
+		case .Message:
+			ok, err = project_message_card_locked(s, owner, id, &uow)
+			if ok {
+				tasks, lookup_err := iface.attention_linked_question_tasks(s.attention_repo, owner, id)
+				if lookup_err.code != .None {
+					ok, err = false, lookup_err
+				} else {
+					for task_id in tasks {
+						ok, err = project_task_card_locked(s, owner, task_id, &uow)
+						if !ok do break
+					}
+				}
+			}
 		case .Memory: ok, err = project_memory_card_locked(s, owner, id, &uow)
 		}
 	}
@@ -199,7 +210,12 @@ project_task_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, task_i
 	if found && task.owner_user_id == owner do kind, badge = task_user_attention(s, task)
 	qualifies := kind != .None
 	desired: domain.Card
-	if qualifies do desired = build_task_card(s, task, kind, badge)
+	if qualifies {
+		desired = build_task_card(s, task, kind, badge)
+		if source := taskv2.block_question_source(task); kind == .Blocked && source != "" {
+			if ok, err := project_linked_question(s, task, source, &desired, uow); !ok do return false, err
+		}
+	}
 	if ok, err := apply_attention_projection(s, owner, attention_task_card_id(task_id), desired, qualifies, uow); !ok do return false, err
 	return project_placement_card(s, owner, task_id, task, found, uow)
 }
@@ -413,7 +429,7 @@ build_message_card :: proc(s: ^Card_Service, msg: domain.Chat_Message, other_unr
 	strings.write_string(&details, `{"excerpt":{"author_name":"`)
 	contracts.write_json_string(&details, attention_instance_name(s, msg.sender_agent_instance_id))
 	strings.write_string(&details, `","body":"`)
-	contracts.write_json_string(&details, msg.body)
+	if msg.message_type != "multi_question" do contracts.write_json_string(&details, msg.body)
 	strings.write_string(&details, `","at":"`)
 	contracts.write_json_string(&details, msg.created_at)
 	strings.write_string(&details, `"},"options":`)
@@ -424,7 +440,7 @@ build_message_card :: proc(s: ^Card_Service, msg: domain.Chat_Message, other_unr
 
 	return domain.Card{
 		owner_user_id    = msg.owner_user_id,
-		title            = msg.body,
+		title            = "Answer the agent" if msg.message_type == "multi_question" else msg.body,
 		rationale        = "Waiting on your reply",
 		scope            = domain.CARD_SCOPE_AGENT,
 		provider         = domain.CARD_PROVIDER_MESSAGE_OPTIONS,

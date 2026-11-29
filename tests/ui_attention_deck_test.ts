@@ -184,6 +184,9 @@ test('prefs: range persists, falls back to 24h on junk or broken storage', () =>
 test('api: counts and items are normalised defensively', () => {
   assert.deepEqual(api.normalizeAttentionCounts({ total: 3, older: -1, message: '2', task: 1.7 }), { total: 3, older: 0, message: 0, task: 1, memory: 0, snoozed: 0, agent_blocker: 0 });
   assert.deepEqual(api.normalizeAttentionCounts(null), { total: 0, older: 0, message: 0, task: 0, memory: 0, snoozed: 0, agent_blocker: 0 });
+  assert.equal(api.normalizeAttentionCounts({ total: 1, approval: 1 }).approval, 1);
+  const approval = { card_id: 'crd_approve', kind: 'approval', details: {}, action_refs: { chain_id: 'chain_1' } };
+  assert.equal(api.normalizeAttentionItems([approval], true)[0]?.kind, 'approval');
   const items = api.normalizeAttentionItems([taskItem('a'), { card_id: 'x', kind: 'shell', details: {}, action_refs: {} }, null, { kind: 'task' }]);
   assert.deepEqual(items.map((i: any) => i.card_id), ['crd_task_a']);
 });

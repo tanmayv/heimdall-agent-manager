@@ -149,3 +149,40 @@ test_attention_assignment_cancel_recommendation_returns_source_and_cancel_fix_re
 		testing.expect(t, read_err.code == .None && len(rows) == 0, "a terminal work item leaves no open receipt")
 	}
 }
+
+@(test)
+test_attention_assignment_approval_revision_fences_existing_cursor :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "assign_approval_cursor", in_memory=true)
+	defer ph_close(&h)
+	make_card :: proc(t: ^testing.T, h: ^Projector_Harness, id: domain.Card_ID) -> domain.Card {
+		c, ok, e := iface.card_create(&h.cards, {
+			card_id=id, owner_user_id=PH_OWNER, kind=domain.CARD_KIND_APPROVAL, title="Approve an action",
+			status=domain.CARD_STATUS_PENDING, operations_json="[]", source_marker="version-1",
+			attention_since="2026-10-16T00:00:00Z", created_at="2026-10-16T00:00:00Z", updated_at="2026-10-16T00:00:00Z",
+		})
+		testing.expect(t, ok, e.message)
+		return c
+	}
+	_ = make_card(t, &h, "crd_a")
+	unseen := make_card(t, &h, "crd_b")
+	first, e := list_attention(&h.svc, ph_auth(), "all", domain.CARD_KIND_APPROVAL, true, {limit=1})
+	defer delete(first.items)
+	if !testing.expect(t, e.code == .None && first.next_cursor != "" && first.counts.approval == 2, e.message) do return
+	if !assignment_guard_fixture(t, &h, unseen) do return
+	stale, se := list_attention(&h.svc, ph_auth(), "all", domain.CARD_KIND_APPROVAL, true, {limit=1, cursor=first.next_cursor})
+	defer delete(stale.items)
+	testing.expect(t, se.code == .None && stale.restart_required && stale.counts.approval == 1 && stale.counts.assigned == 1, "assigning an unseen approval invalidates the regular cursor without double counting")
+	assigned, ae := list_attention(&h.svc, ph_auth(), "all", "assigned", true, {chain_id=string(PH_CHAIN)})
+	defer delete(assigned.items)
+	if !testing.expect(t, ae.code == .None && len(assigned.items) == 1 && assigned.items[0].card.card_id == unseen.card_id, "chainless approval appears in its assignment chain") do return
+	rows, _ := iface.attention_assignment_list(&h.tasks, PH_OWNER, .Card, string(unseen.card_id))
+	if !testing.expect_value(t, len(rows), 1) do return
+	a := rows[0]
+	a.status = "taken_back"
+	e = h.tasks.assignments.update(h.tasks.ctx, a)
+	if !testing.expect(t, e.code == .None, e.message) do return
+	stale_after, sae := list_attention(&h.svc, ph_auth(), "all", domain.CARD_KIND_APPROVAL, true, {limit=1, cursor=first.next_cursor})
+	defer delete(stale_after.items)
+	testing.expect(t, sae.code == .None && stale_after.restart_required && stale_after.counts.approval == 2 && stale_after.counts.assigned == 0, "Take back uses the combined approval revision trigger")
+}

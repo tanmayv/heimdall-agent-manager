@@ -1,8 +1,9 @@
-// Network calls for deferred attention actions. Plain JSON calls (no vault
-// encryption needed), sent with fetch keepalive when flushing on page exit, which
+// Network calls for deferred attention actions. The caller seals any chat
+// answer before sending. Uses fetch keepalive when flushing on page exit, which
 // RTK mutations cannot do. Callers invalidate caches after success.
 import { apiUrl, cookieMutation } from '../../api/cookieFetch';
 import type { AttentionAssignInput, AttentionTaskRefs, PlacementRecoveryInput } from '../../api/endpoints/attention';
+import type { QuestionSubmission } from '../../components/chat/multiQuestion';
 import { taskCancelBody } from '../../api/taskCancel';
 
 /** Targeted repair preserves unrelated named/role reviews and user approval. */
@@ -34,7 +35,7 @@ const enc = encodeURIComponent;
  * (task.review) or, with `{note}`, Answer (task.answer) — checked server-side
  * against the card's guard, so a stale card never acts on a newer attempt.
  */
-export const acceptCard = (cardId: string, keepalive: boolean, body: { note?: string; expected_block?: string } = {}) =>
+export const acceptCard = (cardId: string, keepalive: boolean, body: { note?: string; expected_block?: string; option_id?: string; expected_message_id?: string; question_answer?: QuestionSubmission } = {}) =>
   send(`/cards/${enc(cardId)}/accept`, 'POST', body, keepalive);
 
 /**

@@ -470,6 +470,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// (on_tasks_changed) so the chain auto-completes when its last task is done.
 	graph.repos.taskchains.catalog = graph.repos.event_outbox
 	graph.task_engine = taskv2.new_service(&graph.repos.taskchains, &graph.repos.agents, &graph.repos.bridges, &graph.clock, &graph.ids)
+	graph.task_engine.question_content = &graph.repos.content
+	graph.content.question_tasks = &graph.task_engine
 	graph.task_engine.legacy_event_notices = config.legacy_event_notices
 	graph.task_engine.recovery_tasks = config.recovery_tasks
 	graph.task_engine.coordinator_idle_completed_seconds = config.coordinator_idle_completed_seconds
@@ -785,7 +787,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.providers.redetector = &graph.acp_redetector
 	graph.agents.acp_redetector = &graph.acp_redetector
 	graph.agent_action_handlers.providers = &graph.providers
-	graph.card_handlers = http.Card_Handlers{auth = &graph.auth, cards = &graph.cards, clock = &graph.clock}
+	graph.card_handlers = http.Card_Handlers{auth = &graph.auth, cards = &graph.cards, clock = &graph.clock, content_handlers = &graph.content_handlers}
 	graph.issue_handlers = http.Issue_Handlers{auth = &graph.auth, issues = &graph.issues, clock = &graph.clock}
 	graph.agent_action_handlers.cards = &graph.cards
 	graph.router = http.new_router()

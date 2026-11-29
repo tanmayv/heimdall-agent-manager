@@ -25,3 +25,12 @@ A recommendation task never gets a task worktree or merges code. For Fix cards,
 Assign transfers the original work or its open recovery task. A different
 worker can start only after the old claim's fenced stop. Take back or stop
 restores the previous assignee and block without moving the branch or worktree.
+
+An assigned durable agent cannot accept, reject, or discard its source card,
+including through a different instance or an action card that refers to the
+same task or memory. Native task controls apply the same decision fence. The
+owner's authority and unrelated card operations are unchanged.
+
+An externally cancelled work ticket closes its assignment in the same
+transaction. Cancelling a generated recommendation also excludes it from
+required chain work, so Take back does not prevent chain completion.

@@ -337,11 +337,9 @@ test_projector_message_card_per_instance :: proc(t: ^testing.T) {
 	ph_conversation(t, &h, "chat_b", "inst_b")
 	OPTS :: `{"options":["Yes","No"]}`
 
-	// inst_a: two option messages, then a plain one -> one card, the LATEST
-	// option message, the rest counted.
+	// inst_a: two option messages -> one card for the latest visible row.
 	ph_message(t, &h, "msg_a1", "chat_a", "inst_a", "agent_to_user", "2026-10-01T01:00:00Z", OPTS)
 	ph_message(t, &h, "msg_a2", "chat_a", "inst_a", "agent_to_user", "2026-10-01T01:05:00Z", `{"options":["Keep it","Skip it"]}`)
-	ph_message(t, &h, "msg_a3", "chat_a", "inst_a", "agent_to_user", "2026-10-01T01:10:00Z", "{}")
 	// inst_b: only messages without options -> no card.
 	ph_message(t, &h, "msg_b1", "chat_b", "inst_b", "agent_to_user", "2026-10-01T01:00:00Z", "{}")
 	ph_message(t, &h, "msg_b2", "chat_b", "inst_b", "agent_to_user", "2026-10-01T01:01:00Z", `{"options":[]}`)
@@ -354,17 +352,22 @@ test_projector_message_card_per_instance :: proc(t: ^testing.T) {
 	testing.expect_value(t, a.attention_since, "2026-10-01T01:05:00Z")
 	testing.expect_value(t, a.title, "vault:v2:msg_a2")
 	testing.expect(t, strings.contains(a.details_json, `"options":["Keep it","Skip it"]`), "options of the latest option message")
-	testing.expect(t, strings.contains(a.details_json, `"other_unread":2`), "other unread counted")
+	testing.expect(t, strings.contains(a.details_json, `"other_unread":1`), "other unread counted")
 	testing.expect_value(t, a.action_refs_json, `{"conversation_id":"chat_a","agent_instance_id":"inst_a","message_id":"msg_a2"}`)
 	_, b_ok := ph_card(t, &h, attention_message_card_id("inst_b"))
 	testing.expect(t, !b_ok, "no card without options")
 
-	// A message card cannot be accepted.
+	// An answer without its displayed source cannot take effect.
 	_, acc_ok, acc_err := accept_card(&h.svc, contracts.Auth_Context{kind = .Session, user_id = string(PH_OWNER)}, a.card_id)
 	testing.expect(t, !acc_ok, "message card accept refused")
-	testing.expect_value(t, acc_err.code, domain.Error_Code.Conflict)
+	testing.expect_value(t, acc_err.code, domain.Error_Code.Question_Stale)
 
-	// The user replies -> answered -> resolved.
+	// Even a backdated visible message supersedes the question.
+	ph_message(t, &h, "msg_a3", "chat_a", "inst_a", "agent_to_user", "2026-10-01T00:00:00Z", "{}")
+	superseded, _ := ph_card(t, &h, a.card_id)
+	testing.expect_value(t, superseded.status, domain.CARD_STATUS_RESOLVED)
+
+	// A later user reply cannot resurrect previous questions.
 	ph_message(t, &h, "msg_u1", "chat_a", "inst_a", "user_to_agent", "2026-10-01T01:20:00Z", "{}")
 	a2, _ := ph_card(t, &h, attention_message_card_id("inst_a"))
 	testing.expect_value(t, a2.status, domain.CARD_STATUS_RESOLVED)
@@ -375,11 +378,11 @@ test_projector_message_card_per_instance :: proc(t: ^testing.T) {
 	testing.expect_value(t, a3.status, domain.CARD_STATUS_PENDING)
 	testing.expect_value(t, a3.source_marker, "msg_a4")
 
-	// Reading the conversation retires it.
+	// Reading the conversation leaves the unanswered question visible.
 	_, read_ok, read_err := content_service.mark_read(&h.content_svc, contracts.Auth_Context{kind = .Session, user_id = string(PH_OWNER)}, "chat_a")
 	testing.expectf(t, read_ok, "mark read: %s", read_err.message)
 	a4, _ := ph_card(t, &h, attention_message_card_id("inst_a"))
-	testing.expect_value(t, a4.status, domain.CARD_STATUS_RESOLVED)
+	testing.expect_value(t, a4.status, domain.CARD_STATUS_PENDING)
 }
 
 @(test)

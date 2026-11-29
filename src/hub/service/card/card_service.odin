@@ -427,6 +427,7 @@ create_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, input: Card_
 		guard_json       = guard,
 		snooze_until     = input.snooze_until,
 		ttl_at           = ttl_at,
+		action_refs_json = created_approval_refs(s, auth, owner, input.provider, guard),
 		created_at       = now,
 		updated_at       = now,
 	}
@@ -788,6 +789,9 @@ Card_Decision :: struct {
 	note:          string,
 	summary:       string,
 	findings_json: string,
+	option_id: string,
+	expected_message_id: string,
+	question_answer_json: string,
 	// expected_block: the block the client showed the user (details.block_id).
 	// The card row is re-projected server-side when the agent blocks again, so
 	// only the client knows which question the user actually answered.
@@ -902,16 +906,16 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	if denied := card_assignment_guard(s, auth, card); denied.code != .None do return {}, false, denied
 
 	if stale := card_decision_context(card, decision); stale.code != .None do return {}, false, stale
+	if decision.expected_message_id != "" || decision.question_answer_json != "" || card.provider == domain.CARD_PROVIDER_MESSAGE_OPTIONS {
+		return answer_chat_card(s, auth, card, decision)
+	}
+	if decision.option_id != "" && (card.provider != domain.CARD_PROVIDER_TASK_VALIDATION || task_card_op(card) != "task.answer") {
+		return {}, false, domain.domain_error(.Validation_Failed, "this card does not accept an option")
+	}
 
 	if card.status != domain.CARD_STATUS_PENDING && card.status != domain.CARD_STATUS_SNOOZED {
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card cannot be accepted in status '%s'", card.status))
 	}
-	// A message card is answered (reply / mark read), never accepted: accepting
-	// it would hide the question without the agent ever hearing back.
-	if card.provider == domain.CARD_PROVIDER_MESSAGE_OPTIONS {
-		return domain.Card{}, false, domain.domain_error(.Conflict, "message cards are answered by replying or marking the conversation read")
-	}
-
 	// Defense-in-depth: validate operations before doing any work (also guards rows
 	// created before create-time validation existed).
 	if ops_ok, ops_reason := validate_card_operations(card.operations_json); !ops_ok {
@@ -1027,7 +1031,19 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 				} else if decision.expected_block != "" && decision.expected_block != attention_block_id(task.blocked_on_json) {
 					t_err = domain.domain_error(.Conflict, "the agent has asked something newer; reload the card")
 				} else {
-					_, t_ok, t_err = taskv2.task_answer(s.taskchains.engine, task, taskv2.actor_from_auth(user_auth), decision.note)
+					if decision.option_id != "" {
+						if !contracts.is_user_auth(auth) {
+							t_err = domain.domain_error(.Forbidden, "only the user can answer this question")
+						} else if decision.expected_block == "" {
+							t_err = domain.domain_error(.Conflict, "reload the card before selecting an option")
+						} else if decision.note != "" {
+							t_err = domain.domain_error(.Validation_Failed, "choose an option or provide a note, not both")
+						} else {
+							_, t_ok, t_err = taskv2.task_answer_option(s.taskchains.engine, task, taskv2.actor_from_auth(user_auth), decision.option_id)
+						}
+					} else {
+						_, t_ok, t_err = taskv2.task_answer(s.taskchains.engine, task, taskv2.actor_from_auth(user_auth), decision.note)
+					}
 				}
 			}
 			if !t_ok {
