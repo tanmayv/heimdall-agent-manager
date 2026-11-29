@@ -141,7 +141,8 @@ import InstanceReconfigurationProgress from '../chat/InstanceReconfigurationProg
 import { MessageComposerInput, MessageComposerActions, MessageComposerStatus, useComposerDockInset, useComposerExpanded } from '../chat/MessageComposer';
 import RuntimeConfigurationOptions from '../chat/RuntimeConfigurationOptions';
 import { AgentSettingsPanel } from '../agentSettings/AgentSettingsPanel';
-import { RuntimeSection, providerDisplayName, runtimeSectionView } from '../agentSettings/RuntimeSection';
+import { RuntimeSection, forceStopVisible, providerDisplayName, runtimeSectionView } from '../agentSettings/RuntimeSection';
+import { FORCE_OFFLINE_NOTE, ForceStopDialog, type ForceAction } from '../agentSettings/ForceStopDialog';
 import { BridgeSection } from '../agentSettings/BridgeSection';
 import { ModelSection } from '../agentSettings/ModelSection';
 import { ConnectionSection } from '../agentSettings/ConnectionSection';
@@ -1281,6 +1282,8 @@ export function AgentChatPane({
   const [acceptedOperation, setAcceptedOperation] =
     useState<InstanceReconfiguration | null>(null);
   const [reconfigStatus, setReconfigStatus] = useState('');
+  const [forceAction, setForceAction] = useState<ForceAction>('stop');
+  const [forceConfirmOpen, setForceConfirmOpen] = useState(false);
   const [isSmallComposer, setIsSmallComposer] = useState(false);
 
   const mentionEntities = useMemo<MentionEntity[]>(() => {
@@ -2681,21 +2684,20 @@ export function AgentChatPane({
     }
   }
 
-  async function forceStopRuntime() {
-    if (
-      !agentId ||
-      !agentInstanceId ||
-      (needsStart && !operationBlocksInput) ||
-      lifecycle.isPending('stop') ||
-      lifecycle.isPending('reconfigure') ||
-      lifecycle.isPending('retry')
-    )
-      return;
-    setReconfigStatus('Force stopping…');
-    const result = await lifecycle.stop({
-      agentId, instanceId: agentInstanceId, force: true,
-    });
-    if (result.status === 'accepted') setReconfigStatus('Force stop requested. Waiting for confirmed termination…');
+  const forceActionBusy =
+    !agentInstanceId ||
+    lifecycle.isPending('force_stop') ||
+    lifecycle.isPending('force_restart') ||
+    lifecycle.isPending('reconfigure') ||
+    lifecycle.isPending('retry');
+  const forceBridgeOffline = instanceBridge?.runtime_connected !== true;
+
+  // Answers once the bridge proved the process gone; a restart has then been launched.
+  async function forceRuntime(action: ForceAction) {
+    if (forceActionBusy || forceBridgeOffline) return;
+    setReconfigStatus(action === 'restart' ? 'Force restarting…' : 'Force stopping…');
+    const result = await lifecycle.forceReset({ agentId, instanceId: agentInstanceId, action });
+    if (result.status === 'accepted') setReconfigStatus('');
   }
 
   async function restartRuntime() {
@@ -2776,20 +2778,31 @@ export function AgentChatPane({
         <button
           type="button"
           data-debug-id="conversation-runtime-force-stop-btn"
-          disabled={
-            !agentInstanceId ||
-            (needsStart && !operationBlocksInput) ||
-            lifecycle.isPending('stop') ||
-            lifecycle.isPending('reconfigure') ||
-            lifecycle.isPending('retry') ||
-            instanceBridge?.runtime_connected !== true
-          }
-          onClick={() => void forceStopRuntime()}
+          hidden={!forceStopVisible(runtimeStatus, operationBlocksInput)}
+          disabled={forceActionBusy || forceBridgeOffline}
+          onClick={() => { setForceAction('stop'); setForceConfirmOpen(true); }}
           className="min-h-11 rounded-xl border border-danger/30 px-3 text-sm text-danger disabled:opacity-40"
         >
           Force stop
         </button>
+        <button
+          type="button"
+          data-debug-id="conversation-runtime-force-restart-btn"
+          disabled={forceActionBusy || forceBridgeOffline}
+          onClick={() => { setForceAction('restart'); setForceConfirmOpen(true); }}
+          className="min-h-11 rounded-xl border border-danger/30 px-3 text-sm text-danger disabled:opacity-40"
+        >
+          Force restart
+        </button>
       </div>
+      {forceBridgeOffline ? <p className="w-full text-xs text-muted">{FORCE_OFFLINE_NOTE}</p> : null}
+      <ForceStopDialog
+        open={forceConfirmOpen}
+        onOpenChange={setForceConfirmOpen}
+        onConfirm={() => void forceRuntime(forceAction)}
+        action={forceAction}
+        agentLabel={agentInstanceLabel}
+      />
     </div>
   );
   // Bypass, project and bridge/provider/model pickers: the old modal's body, also the
@@ -2921,16 +2934,13 @@ export function AgentChatPane({
         operationBlocksInput ||
         (needsStart && conversationReadOnly)
       }
-      forceStopDisabled={
-        !agentInstanceId ||
-        (needsStart && !operationBlocksInput) ||
-        lifecycle.isPending('stop') ||
-        lifecycle.isPending('reconfigure') ||
-        lifecycle.isPending('retry') ||
-        instanceBridge?.runtime_connected !== true
-      }
+      showForceStop={forceStopVisible(runtimeStatus, operationBlocksInput)}
+      forceDisabled={forceActionBusy}
+      bridgeOffline={forceBridgeOffline}
       pendingAction={
-        lifecycle.isPending('restart') ? 'restart'
+        lifecycle.isPending('force_restart') ? 'force_restart'
+          : lifecycle.isPending('force_stop') ? 'force_stop'
+          : lifecycle.isPending('restart') ? 'restart'
           : lifecycle.isPending('start') ? 'start'
             : lifecycle.isPending('stop') ? 'stop'
               : null
@@ -2939,7 +2949,8 @@ export function AgentChatPane({
       onStart={() => void toggleRuntime()}
       onStop={() => void toggleRuntime()}
       onRestart={() => void restartRuntime()}
-      onForceStop={() => void forceStopRuntime()}
+      onForceStop={() => void forceRuntime('stop')}
+      onForceRestart={() => void forceRuntime('restart')}
     />
   ) : null;
   // Sections 2-5 (T6): every control edits the draft above; nothing applies on click.
@@ -3330,13 +3341,8 @@ export function AgentChatPane({
                   <button
                     type="button"
                     data-debug-id="conversation-recovery-force-stop-btn"
-                    disabled={
-                      lifecycle.isPending('stop') ||
-                      lifecycle.isPending('reconfigure') ||
-                      lifecycle.isPending('retry') ||
-                      instanceBridge?.runtime_connected !== true
-                    }
-                    onClick={() => void forceStopRuntime()}
+                    disabled={forceActionBusy || forceBridgeOffline}
+                    onClick={() => void forceRuntime('stop')}
                     className="min-h-10 rounded-xl border border-danger/30 px-3 text-sm text-danger disabled:opacity-40"
                   >
                     Force stop

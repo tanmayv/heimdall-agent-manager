@@ -93,6 +93,7 @@ bridge_dispatch_admission_is_bounded_and_reserves_control_path :: proc(t: ^testi
 	testing.expect_value(t, bridge_command_dispatch_admission_scope(.Lifecycle, 0, 0, BRIDGE_DISPATCH_OWNED_BYTES_LIMIT - BRIDGE_DISPATCH_RECOVERY_BYTES_RESERVE, 0, 1), "global")
 	testing.expect_value(t, bridge_command_dispatch_admission_scope(.Lifecycle, 0, 0, BRIDGE_DISPATCH_OWNED_BYTES_LIMIT - BRIDGE_DISPATCH_RECOVERY_BYTES_RESERVE, 0, 1, true), "")
 	testing.expect(t, bridge_command_is_recovery("stop_agent"), "agent stop must retain reserved recovery admission")
+	testing.expect(t, bridge_command_is_recovery("force_reset_agent"), "force reset must retain reserved recovery admission")
 	testing.expect(t, bridge_command_is_recovery("shell_kill"), "shell kill must retain reserved recovery admission")
 	testing.expect(t, !bridge_command_is_recovery("launch_agent"), "new work must not consume recovery reserve")
 }
@@ -312,7 +313,7 @@ HUB_TO_BRIDGE_RUNTIME_FRAME_TYPES := []string{
 	// bridge lifecycle
 	"bridge_unseal", "set_telemetry", "auto_update_config", "bridge_update", "provider_discover", "provider_models_discover", "provider_extension_install",
 	// agents
-	"launch_agent", "launch_provider_test", "stop_agent", "wake_agent",
+	"launch_agent", "launch_provider_test", "stop_agent", "force_reset_agent", "wake_agent",
 	"get_agent_pane", "capture_agent_pane",
 	"notify_agent_message", "notify_title_nudge", "notify_task_nudge", "notify_shell_run", "task_status_changed_notify",
 	// lsp

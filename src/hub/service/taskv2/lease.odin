@@ -7,6 +7,7 @@ import "core:sync"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import agent "odin_test:hub/service/agent"
+import project "odin_test:hub/service/project"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import jsonx "odin_test:lib/jsonx"
@@ -1216,6 +1217,14 @@ bridge_online :: proc(svc: ^Service, bridge_id: string) -> bool {
 	bridge, ok, _ := iface.bridge_get_bridge(svc.bridges, bridge_id)
 	if !ok do return false
 	return bridge.status == .Online
+}
+
+// bridge_connected also needs a live connection: the stored status survives a
+// Hub restart, so until the bridge reconnects it still reads online.
+bridge_connected :: proc(svc: ^Service, bridge_id: string) -> bool {
+	if !bridge_online(svc, bridge_id) do return false
+	if svc.agent_service == nil || svc.agent_service.bridge_runtime_registry == nil do return true
+	return project.bridge_runtime_registry_has_live(svc.agent_service.bridge_runtime_registry, bridge_id)
 }
 
 // PER_LEASE_WORKTREES_ENABLED: several work leases may run in one git

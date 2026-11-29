@@ -1097,6 +1097,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"launch_agent", bridge_hub_cmd_launch_agent},
 	{"launch_provider_test", bridge_hub_cmd_launch_provider_test},
 	{"stop_agent", bridge_hub_cmd_stop_agent},
+	{contracts.FORCE_RESET_AGENT_COMMAND, bridge_hub_cmd_force_reset_agent},
 	{contracts.ACP_SEND_NOW_BATCH_COMMAND, bridge_hub_cmd_acp_send_now_batch_command},
 	{contracts.ACP_INPUTS_READ_COMMAND, bridge_hub_cmd_acp_inputs_read_command},
 	{"notify_agent_message", bridge_hub_cmd_notify_agent_message},
@@ -2794,6 +2795,10 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	launch_epoch := extract_json_string(command_json, "launch_epoch", "")
 	run_count, _ := bridge_provider_json_extract_int(command_json, "run_count")
 	defer delete(launch_epoch)
+	// A force stop that overtook this launch already reported the run stopped.
+	if run_count > 0 && run_count <= bridge_agent_revoked_through(instance_id) {
+		return false, "this run was force stopped on the bridge; use force restart to open a newer run", bridge_error(.agent_launch_failed, .denied)
+	}
 	instance_token := extract_json_string(command_json, "instance_token", "")
 	defer delete(instance_token)
 	requested_transport := extract_json_string(command_json, "effective_transport", "pty")
@@ -3358,9 +3363,17 @@ bridge_runtime_stop_or_restore_unlocked :: proc(instance_id: string, force: bool
 	if had_prior && prior_runtime != "" && prior_runtime != "stopping" {
 		runtime_status, activity = prior_runtime, prior_activity
 	}
-	bridge_runtime_clear_stop_intent(instance_id)
-	bridge_runtime_set_status(instance_id, runtime_status, activity, .stop_unconfirmed_restore)
+	bridge_runtime_restore_status(instance_id, runtime_status, activity)
 	return false, strings.clone(runtime_status)
+}
+
+// Put back the status an unconfirmed stop replaced. The status registry keeps
+// the strings it is given, so it gets its own copies: the caller frees its
+// snapshot.
+bridge_runtime_restore_status :: proc(instance_id, runtime_status, activity: string) {
+	bridge_runtime_clear_stop_intent(instance_id)
+	heap := runtime.heap_allocator()
+	bridge_runtime_set_status(instance_id, strings.clone(runtime_status, heap), strings.clone(activity, heap), .stop_unconfirmed_restore)
 }
 
 // bridge_runtime_status_snapshot returns an instance's current statuses (owned clones).
@@ -4541,6 +4554,7 @@ Bridge_Command_Runtime_Status :: struct {
 	expected_run_count: Maybe(int) `json:"expected_run_count,omitempty"`,
 	expected_process_pid: Maybe(i32) `json:"expected_process_pid,omitempty"`,
 	process_pid: Maybe(i32) `json:"process_pid,omitempty"`,
+	local_run_count: Maybe(int) `json:"local_run_count,omitempty"`,
 }
 
 // Successful stop commands carry the requested generation (-1 for legacy stops).
@@ -4559,6 +4573,20 @@ bridge_stop_confirmed_json :: proc(command_id, instance_id: string, expected_run
 		result.expected_process_pid = expected_pid
 		res.payload.result = result
 	}
+	out, _ := vault.wire_encode(res)
+	return out
+}
+
+bridge_force_reset_json :: proc(command_id, instance_id: string, result: Bridge_Force_Reset) -> string {
+	if !result.ok do return bridge_command_failed_json(command_id, bridge_cause_wire_error(result.cause, result.message), "")
+	res := bridge_command_result_wire(command_id, "succeeded", "stopped")
+	res.ok = true
+	status := Bridge_Command_Runtime_Status{
+		runtime_status = "stopped", outcome = result.outcome, agent_instance_id = instance_id,
+		local_run_count = result.local_run_count,
+	}
+	if result.pid > 0 do status.process_pid = result.pid
+	res.payload.result = status
 	out, _ := vault.wire_encode(res)
 	return out
 }
@@ -4847,7 +4875,7 @@ Bridge_Hello_Wire :: struct {
 // on every hello and on every legacy beat that carries features.
 // heartbeat_metadata_omission tells the hub this Bridge understands the bridge_ready
 // flag of the same name (contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION).
-BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1}
+BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1}
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])

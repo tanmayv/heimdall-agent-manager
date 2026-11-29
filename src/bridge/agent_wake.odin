@@ -194,6 +194,20 @@ bridge_wake_unpark_trigger :: proc(st: ^Bridge_Wake_State, now_ms: i64) -> strin
 	return ""
 }
 
+// Forget a parked or backed-off wake (force reset), and void any attempt in flight.
+bridge_task_wake_forget :: proc(instance_id: string) {
+	bridge_agent_wake_init()
+	sync.mutex_lock(&bridge_wake_mutex)
+	defer sync.mutex_unlock(&bridge_wake_mutex)
+	st, has := &bridge_agent_wake[instance_id]
+	if !has do return
+	bridge_wake_state_free(st)
+	st.parked, st.failures, st.next_at_ms, st.err = false, 0, 0, {}
+	st.generation += 1
+	delete(st.ref, bridge_wake_owned_allocator()); st.ref = ""
+	st.live_row_retry_at_ms, st.live_row_retries = 0, 0
+}
+
 // bridge_task_wake_note_launched resets an instance's wake state after ANY
 // successful launch (hub launch_agent, wake_agent, action scheduler), which is the
 // universal unpark trigger.

@@ -248,6 +248,11 @@ ctl_v2_agents :: proc(endpoint, token: string, tokens, args: []string) {
 		if v := option_value(args, "--model", ""); v != "" do append(&fields, json_kv("model", v))
 		if v := option_value(args, "--chain", ""); v != "" do append(&fields, json_kv("chain_id", v))
 		ctl_agent_call(endpoint, token, "agent.agents.new_instance", json_object_from_slice(fields[:]))
+	case "force-stop", "force-restart":
+		inst := pos(tokens, 1)
+		if inst == "" { print_agent_help([]string{"agents"}); return }
+		method := "agent.agents.instance_force_stop" if verb == "force-stop" else "agent.agents.instance_force_restart"
+		ctl_agent_call_exit(endpoint, token, method, ctl_instance_lifecycle_params(verb, inst, args))
 	case "start", "stop", "restart":
 		inst := pos(tokens, 1)
 		if inst == "" { print_agent_help([]string{"agents"}); return }
@@ -2143,8 +2148,11 @@ print_help_agents :: proc() {
 	fmt.println("  instance reconfigurations <agent-instance-id>        List the instance's reconfiguration operations.")
 	fmt.println("  instance cancel-reconfiguration <agent-instance-id>  Cancel the change queued after the current turn.")
 	fmt.println("  stop    <agent-instance-id> [--reason <t>] [--force]   Stop a running instance.")
-	fmt.println("      --force also stops while a reconfiguration is in progress (recovery; ends that operation).")
+	fmt.println("      --force is the same as force-stop.")
 	fmt.println("  restart <agent-instance-id>          Restart (stop-then-start) an instance.")
+	fmt.println("  force-stop <agent-instance-id>       Kill the process by instance id and clear its runtime state, even when its")
+	fmt.println("      state cannot be confirmed (also ends a reconfiguration in progress). Needs the bridge connected; loses the turn.")
+	fmt.println("  force-restart <agent-instance-id>    force-stop, then start a new run. Keeps the task claim.")
 	fmt.println("")
 	fmt.println("EXAMPLES")
 	fmt.println("  ham-ctl agents list")

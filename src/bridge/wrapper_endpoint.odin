@@ -615,7 +615,7 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 		if !sync.atomic_load(&bridge_hub_runtime_up) do return bridge_local_response_error(request_id, "hub_unreachable", "Hub is unreachable; the request was not sent")
 		body := ""
 		if route.send_body { body = strings.trim_space(route.body if route.body != "" else params); if body == "" do body = "{}" }
-		relay := bridge_local_relay_raw(route.http_method, route.path, route.query, body, rec)
+		relay := bridge_local_relay_raw(route.http_method, route.path, route.query, body, rec, bridge_agent_relay_stall_ms(method))
 		if !relay.ok do return bridge_local_relay_failure(request_id, "Hub relay failed", relay)
 		if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
 		if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
@@ -637,10 +637,15 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 // margin. Every other relayed call keeps the 20 s DEFAULT_STALL_TIMEOUT_MS.
 BRIDGE_EVENTS_LONG_POLL_STALL_MS :: 30_000 + 15_000
 
+// The Hub answers a force stop once the Bridge has proved the exit, and waits up to
+// 35 s for that (agent.FORCE_RESET_WAIT_MS).
+BRIDGE_FORCE_RESET_STALL_MS :: 35_000 + 10_000
+
 // bridge_agent_relay_stall_ms is the stall guard for one relayed agent method:
-// only long-poll methods may legitimately send no bytes for more than 20 s.
+// only long-poll and force-stop methods may legitimately send no bytes for more than 20 s.
 bridge_agent_relay_stall_ms :: proc(method: string) -> int {
 	if method == "agent.events.next" do return BRIDGE_EVENTS_LONG_POLL_STALL_MS
+	if method == "agent.agents.instance_force_stop" || method == "agent.agents.instance_force_restart" do return BRIDGE_FORCE_RESET_STALL_MS
 	return httpc.DEFAULT_STALL_TIMEOUT_MS
 }
 
@@ -684,14 +689,14 @@ bridge_local_relay_agent_envelope_via :: proc(path: []string, method, params: st
 // bridge_local_relay_raw issues a direct REST call with the instance token
 // header, with AC-5 retry. body is the agent's own JSON params, forwarded
 // verbatim for writes ("" = no body).
-bridge_local_relay_raw :: proc(http_method: httpc.Method, path: []string, query: []httpc.Query_Param, body: string, rec: Bridge_Local_Agent_Token_Record) -> Bridge_Local_Relay_Result {
+bridge_local_relay_raw :: proc(http_method: httpc.Method, path: []string, query: []httpc.Query_Param, body: string, rec: Bridge_Local_Agent_Token_Record, stall_ms := httpc.DEFAULT_STALL_TIMEOUT_MS) -> Bridge_Local_Relay_Result {
 	credential := bridge_credential_snapshot()
 	defer delete(credential)
 	headers := [?]httpc.Header{httpc.bearer(credential), {name = "X-Heimdall-Instance-Token", value = rec.instance_token}}
 	req := httpc.Request{
 		method = http_method, url = bridge_hub_url(), path = path, query = query, headers = headers[:],
 		timeout_ms = httpc.LONG_TRANSFER_TIMEOUT_MS, connect_timeout_ms = httpc.DEFAULT_TIMEOUT_MS,
-		stall_timeout_ms = httpc.DEFAULT_STALL_TIMEOUT_MS,
+		stall_timeout_ms = stall_ms,
 	}
 	if body != "" do req.body = httpc.relay_json_body(body)
 	resp, err := bridge_http_request_retry(req)

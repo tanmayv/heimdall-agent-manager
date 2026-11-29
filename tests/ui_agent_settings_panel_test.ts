@@ -373,7 +373,9 @@ function runtimeProps(over: Record<string, unknown> = {}) {
       onStart: () => calls.push('start'),
       onStop: () => calls.push('stop'),
       onRestart: () => calls.push('restart'),
+      showForceStop: true,
       onForceStop: () => calls.push('force'),
+      onForceRestart: () => calls.push('force-restart'),
       ...over,
     } as any,
   };
@@ -412,9 +414,10 @@ test('Runtime card: stopped shows Start only; restarting disables Restart/Stop a
     assert.equal(q(doc, 'agent-panel-runtime-transport')!.textContent, 'ACP');
     assert.equal(q(doc, 'agent-panel-runtime-restart'), null);
     assert.equal(q(doc, 'agent-panel-runtime-stop'), null);
-    assert.ok(q(doc, 'agent-panel-runtime-more'), 'Force stop stays reachable while a stop is unconfirmed');
-    await render(React.createElement(RuntimeSection, { ...stopped.props, forceStopDisabled: true }));
-    assert.equal(q(doc, 'agent-panel-runtime-more'), null, 'no … menu when there is nothing to force stop');
+    assert.ok(q(doc, 'agent-panel-runtime-force-stop'), 'Force stop stays reachable while a stop is unconfirmed');
+    await render(React.createElement(RuntimeSection, { ...stopped.props, showForceStop: false }));
+    assert.equal(q(doc, 'agent-panel-runtime-force-stop'), null, 'nothing left to force stop');
+    assert.ok(q(doc, 'agent-panel-runtime-force-restart'), 'Force restart is always visible');
     await click(q(doc, 'agent-panel-runtime-start'));
     assert.deepEqual(stopped.calls, ['start']);
 
@@ -427,37 +430,50 @@ test('Runtime card: stopped shows Start only; restarting disables Restart/Stop a
   });
 });
 
-test('Force stop sits in the … menu with its note and is confirmed in a dialog', async () => {
+test('Force stop and Force restart are visible without a menu and confirmed in a dialog', async () => {
   await withDom(1440, async ({ doc, render }) => {
     const { RuntimeSection } = await import('../src/ui/components/agentSettings/RuntimeSection.tsx');
     const { props, calls } = runtimeProps();
     await render(React.createElement(RuntimeSection, props));
-    assert.equal(q(doc, 'agent-panel-runtime-force-stop'), null, 'hidden until the menu opens');
-    await click(q(doc, 'agent-panel-runtime-more'));
-    assert.ok(q(doc, 'agent-panel-runtime-force-stop'));
-    let reachedDocument = false;
-    const spy = () => { reachedDocument = true; };
-    doc.addEventListener('keydown', spy, true);
-    await act(async () => { doc.activeElement!.dispatchEvent(new (doc.defaultView as any).KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
-    doc.removeEventListener('keydown', spy, true);
-    assert.equal(q(doc, 'agent-panel-runtime-force-stop'), null, 'Esc closes the menu');
-    assert.equal(reachedDocument, false, 'and does not reach a hosting Drawer');
-    await click(q(doc, 'agent-panel-runtime-more'));
-    const item = q(doc, 'agent-panel-runtime-force-stop')!;
-    assert.match(item.textContent || '', /Force stop/);
-    assert.match(item.textContent || '', /Kills the process now\. The current turn is lost\./);
-    assert.match(item.className, /text-danger/);
-    await click(item);
+    assert.match(q(doc, 'agent-panel-runtime-force-stop')!.className, /text-danger/);
+    await click(q(doc, 'agent-panel-runtime-force-stop'));
     assert.deepEqual(calls, [], 'nothing happens before confirmation');
     const dialog = q(doc, 'agent-panel-force-stop-dialog')!;
     assert.equal(dialog.getAttribute('role'), 'dialog');
+    assert.match(dialog.textContent || '', /Force stop coordinator #41\?/);
+    assert.match(dialog.textContent || '', /Kills the process now\. The current turn is lost\./);
     await click(q(doc, 'agent-panel-force-stop-cancel'));
     assert.equal(q(doc, 'agent-panel-force-stop-dialog'), null);
     assert.deepEqual(calls, []);
-
-    await click(q(doc, 'agent-panel-runtime-more'));
     await click(q(doc, 'agent-panel-runtime-force-stop'));
     await click(q(doc, 'agent-panel-force-stop-confirm'));
     assert.deepEqual(calls, ['force']);
+
+    await click(q(doc, 'agent-panel-runtime-force-restart'));
+    assert.match(q(doc, 'agent-panel-force-stop-dialog')!.textContent || '', /Force restart coordinator #41\?.*starts a new run/);
+    await click(q(doc, 'agent-panel-force-stop-confirm'));
+    assert.deepEqual(calls, ['force', 'force-restart']);
+  });
+});
+
+test('Force actions stay enabled in every stuck state and say why when the bridge is offline', async () => {
+  await withDom(1440, async ({ doc, render }) => {
+    const { RuntimeSection, forceStopVisible, runtimeSectionView } = await import('../src/ui/components/agentSettings/RuntimeSection.tsx');
+    for (const status of ['running', 'starting', 'stopping', 'blocked', 'failed', 'unreachable', 'launching']) {
+      assert.equal(forceStopVisible(status), true, status);
+      const { props } = runtimeProps({ view: runtimeSectionView({ runtimeStatus: status }), showForceStop: forceStopVisible(status), actionsDisabled: true });
+      await render(React.createElement(RuntimeSection, props));
+      for (const id of ['agent-panel-runtime-force-stop', 'agent-panel-runtime-force-restart']) {
+        assert.equal((q(doc, id) as HTMLButtonElement).disabled, false, `${id} while ${status}`);
+      }
+    }
+    assert.equal(forceStopVisible('stopped'), false);
+    assert.equal(forceStopVisible(''), false);
+    assert.equal(forceStopVisible('stopped', true), true, 'a blocking move may still own a process');
+    const { props } = runtimeProps({ bridgeOffline: true });
+    await render(React.createElement(RuntimeSection, props));
+    assert.equal((q(doc, 'agent-panel-runtime-force-stop') as HTMLButtonElement).disabled, true);
+    assert.equal((q(doc, 'agent-panel-runtime-force-restart') as HTMLButtonElement).disabled, true);
+    assert.match(q(doc, 'agent-panel-runtime-force-offline')!.textContent || '', /need the bridge to be connected/);
   });
 });

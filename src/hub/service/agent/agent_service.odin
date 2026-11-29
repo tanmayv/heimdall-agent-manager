@@ -24,6 +24,11 @@ import jsonx "odin_test:lib/jsonx"
 Agent_Service :: struct {
 	entitlements: domain.Entitlement_Lookup,
 	reconfiguration_mutex: sync.Mutex,
+	// Instances with a force stop or force restart in flight (force_reset.odin).
+	force_reset_mutex: sync.Mutex,
+	force_resets: [dynamic]string,
+	// Unit fixture only: runs between a confirmed reset and the new start.
+	fixture_before_force_start: proc(service: ^Agent_Service),
 	liveness_cache: Agent_Liveness_Cache,
 	// Unit fixtures only. The observer is ignored in non-test builds.
 	fixture_start_fact: proc(domain.Agent_Instance) -> Agent_Liveness,

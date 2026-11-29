@@ -46,3 +46,14 @@ bridge_instance_reconfiguration_cancel_routes_to_cancel :: proc(t: ^testing.T) {
 	testing.expect(t, r.kind == .Raw && r.http_method == .POST && r.send_body && r.body == "")
 	testing.expect_value(t, bridge_agent_route_target(r), "/api/v1/agent-instances/inst_a/reconfigurations/cancel")
 }
+
+@(test)
+bridge_instance_force_methods_route_to_their_endpoints :: proc(t: ^testing.T) {
+	for verb in ([][2]string{{"agent.agents.instance_force_stop", "force-stop"}, {"agent.agents.instance_force_restart", "force-restart"}}) {
+		testing.expectf(t, bridge_agent_method_allowed(verb[0]), "%s is dispatchable", verb[0])
+		r := bridge_agent_route(verb[0], `{"instance_id":"inst_a"}`)
+		testing.expect(t, r.kind == .Raw && r.http_method == .POST)
+		testing.expect_value(t, bridge_agent_route_target(r), strings.concatenate({"/api/v1/agent-instances/inst_a/", verb[1]}, context.temp_allocator))
+		testing.expect(t, bridge_agent_route(verb[0], `{}`).kind == .Unknown, "missing instance id is not routed")
+	}
+}
