@@ -684,6 +684,8 @@ notice_still_relevant :: proc(svc: ^Service, n: Coordinator_Notification) -> boo
 		if !task_is_held(task) do return false
 	case "lease_stalled":
 		if !lease_stall_notice_relevant(svc, task) do return false
+	case "blocked_on coordinator":
+		if jsonx.extract_string(task.blocked_on_json, "kind", "", true, context.temp_allocator) != "coordinator" do return false
 	case "agent_not_running", "blocked_on human", "budget_exhausted", "oscillation":
 		if strings.trim_space(task.blocked_on_json) == "" do return false
 	case "review_requested_from_user":
@@ -909,16 +911,19 @@ check_coordinator_attention_on_refold :: proc(svc: ^Service, u: ^Uow, before, af
 	all_tasks := tasks_in
 	// A hold nested under another block is not a change of that block.
 	if after.blocked_on_json != "" && blocked_on_without_hold(after.blocked_on_json) != blocked_on_without_hold(before.blocked_on_json) {
-		if is_agent_not_running_block(after.blocked_on_json) {
+		kind := jsonx.extract_string(after.blocked_on_json, "kind", "", true, context.temp_allocator)
+		reason := jsonx.extract_string(after.blocked_on_json, "reason", "", true, context.temp_allocator)
+		if kind == "coordinator" {
+			effect_notify_task(svc, u, after, "blocked_on coordinator", fmt.tprintf("[taskv2] blocked_on coordinator: task %s is waiting for you. Read its task comments.", after.task_id))
+		} else if is_agent_not_running_block(after.blocked_on_json) {
 			if !block_names_coordinator(svc, after) {
-				reason := jsonx.extract_string(after.blocked_on_json, "reason", "", true, context.temp_allocator)
 				effect_notify_task(svc, u, after, "agent_not_running", fmt.tprintf("[taskv2] agent_not_running: task %s (%s): %s", after.task_id, after.title, reason))
 			}
-		} else if view.budget_exhausted || strings.contains(after.blocked_on_json, `"budget_exhausted"`) {
+		} else if view.budget_exhausted || reason == "budget_exhausted" {
 			effect_notify_task(svc, u, after, "budget_exhausted", fmt.tprintf("[taskv2] budget_exhausted: task %s (%s) exhausted attempt budget (#%d)", after.task_id, after.title, after.attempt_no))
-		} else if view.oscillating || strings.contains(after.blocked_on_json, `"oscillation"`) {
+		} else if view.oscillating || reason == "oscillation" {
 			effect_notify_task(svc, u, after, "oscillation", fmt.tprintf("[taskv2] oscillation: task %s (%s) parked after %d review rounds", after.task_id, after.title, view.review_rounds))
-		} else if strings.contains(after.blocked_on_json, `"human"`) || strings.contains(after.blocked_on_json, `"user"`) {
+		} else if kind == "human" || kind == "user" {
 			// `lease block --waiting-on user` (what TASK.md teaches) and the older
 			// `human` both mean the task waits on the user, as the UI treats them.
 			effect_notify_task(svc, u, after, "blocked_on human", fmt.tprintf("[taskv2] blocked_on human: task %s (%s) is waiting on human input", after.task_id, after.title))

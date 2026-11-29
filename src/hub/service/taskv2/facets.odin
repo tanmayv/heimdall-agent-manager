@@ -18,6 +18,8 @@ FACET_VERIFY    :: "verify" // legacy, read-only history (D2): nothing writes it
 FACET_OUTPUT    :: "output"
 FACET_RUNTIME   :: "runtime"
 FACET_ARTIFACTS :: "artifacts"
+FACET_USER_ASK  :: "user_ask"
+FACET_PLAN      :: "plan"
 
 FACET_WRITER_AGENT  :: "agent"
 FACET_WRITER_BRIDGE :: "bridge"

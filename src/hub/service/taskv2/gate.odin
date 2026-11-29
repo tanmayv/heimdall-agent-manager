@@ -222,7 +222,8 @@ awaits_user_review :: proc(svc: ^Service, task: domain.Task) -> bool {
 blocked_on_user :: proc(task: domain.Task) -> (bool, string) {
 	raw := task.blocked_on_json
 	if len(raw) == 0 || domain.task_state_is_terminal(task.state) do return false, ""
-	if jsonx.extract_string(raw, "kind", "", true, context.temp_allocator) == "task" do return false, ""
+	kind := jsonx.extract_string(raw, "kind", "", true, context.temp_allocator)
+	if kind == "task" || kind == "coordinator" do return false, ""
 	if is_agent_not_running_block(raw) do return true, "agent_not_running"
 	// A hold is an operator pause (coordinator/owner), not a question for the
 	// user, and task_answer refuses a held task: only a nested

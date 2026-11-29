@@ -812,7 +812,7 @@ fold_stage :: proc(svc: ^Service, chain: Workflow_Context, stage_key: string, ta
 		if inst.state == .Cancelled {
 			any_failed = true
 		} else if inst.state == .Backlog && strings.trim_space(inst.blocked_on_json) != "" {
-			if strings.contains(inst.blocked_on_json, `"budget_exhausted"`) || strings.contains(inst.blocked_on_json, `"oscillation"`) {
+			if reason := jsonx.extract_string(inst.blocked_on_json, "reason", "", true, context.temp_allocator); reason == "budget_exhausted" || reason == "oscillation" {
 				any_failed = true
 			}
 		}

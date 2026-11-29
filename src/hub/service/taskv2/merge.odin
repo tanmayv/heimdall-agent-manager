@@ -343,7 +343,7 @@ Merge_Status :: struct {
 task_merge_status :: proc(svc: ^Service, task: domain.Task) -> Merge_Status {
 	st := Merge_Status{state = "none"}
 	if svc == nil || svc.repo == nil || !PER_LEASE_WORKTREES_ENABLED do return st
-	if task.state != .Done && !strings.contains(task.blocked_on_json, `"merge_conflict"`) do return st
+	if task.state != .Done && jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator) != "merge_conflict" do return st
 	evs, eerr := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
 	if eerr.code != .None do return st
 	// The newest merge_snapshot after the Done-making event is the

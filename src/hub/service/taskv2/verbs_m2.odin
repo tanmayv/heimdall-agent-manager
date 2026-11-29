@@ -48,6 +48,8 @@ Submit_Input :: struct {
 	output_json:    string, // optional object: the brief's output contract
 	vcs_json:       string, // bridge .Local enrichment: {head, dirty, files:[…]}
 	artifacts_json: string, // optional object: {items:[{kind,title,uri?,path?,mime?,bytes?,sha256?}]}
+	user_ask_json:  string, // optional v1 contract from the caller
+	plan:           string, // optional sealed Markdown
 }
 
 Submit_Result :: struct {
@@ -55,13 +57,22 @@ Submit_Result :: struct {
 	outcome: string, // in_review | done
 }
 
-// lease_submit (plan §2.5): hard rejects = summary empty · output missing when
-// the brief requires one; everything else is truncated with truncated:true.
+// lease_submit validates the summary, output contract and optional submission
+// payloads before storing attempt facets and releasing the claim.
 // The worker reports the checks it chose in the summary/handoff; the review
-// gate (not a command result) decides the task. Releases the lease and stops
-// the holder.
+// gate (not a command result) decides the task.
 lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_Input) -> (Submit_Result, bool, domain.Domain_Error) {
 	if strings.trim_space(input.summary) == "" do return {}, false, domain.domain_error(.Validation_Failed, "summary is required")
+	input := input
+	ask, ask_err := normalized_user_ask(input.user_ask_json)
+	if ask_err.code != .None do return {}, false, ask_err
+	input.user_ask_json = ask
+	if input.plan != "" {
+		if err := domain.validate_capped_text("plan", input.plan, contracts.USER_ASK_PLAN_MAX_BYTES); err.code != .None do return {}, false, err
+		if !contracts.multi_question_valid_text(input.plan, true, contracts.USER_ASK_PLAN_MAX_BYTES) {
+			return {}, false, domain.domain_error(.Validation_Failed, fmt.tprintf("plan must be sealed with the vault and contain 1 to %d bytes of Markdown", contracts.USER_ASK_PLAN_MAX_BYTES))
+		}
+	}
 	if strings.trim_space(input.artifacts_json) != "" {
 		if _, aok, aerr := validate_artifacts_facet_json(input.artifacts_json); !aok {
 			return {}, false, aerr
@@ -119,7 +130,24 @@ write_submit_facets :: proc(svc: ^Service, u: ^Uow, task: domain.Task, attempt_n
 			if ok, _ := save_facet_verbatim(svc, task, attempt_no, FACET_ARTIFACTS, norm, FACET_WRITER_AGENT, u); !ok do return false
 		}
 	}
+	if input.user_ask_json != "" {
+		if ok, _ := save_facet_verbatim(svc, task, attempt_no, FACET_USER_ASK, input.user_ask_json, FACET_WRITER_AGENT, u); !ok do return false
+	}
+	if input.plan != "" {
+		body := json_begin()
+		json_str(&body, "content", input.plan)
+		if ok, _ := save_facet_verbatim(svc, task, attempt_no, FACET_PLAN, json_end(&body), FACET_WRITER_AGENT, u); !ok do return false
+	}
 	return true
+}
+
+@(private = "file")
+normalized_user_ask :: proc(raw: string) -> (string, domain.Domain_Error) {
+	// Omitted on legacy clients. Do not accept explicit null or malformed asks.
+	if raw == "" do return "", {}
+	ask, why := contracts.user_ask_parse(raw)
+	if why != "" do return "", domain.domain_error(.Validation_Failed, why)
+	return contracts.user_ask_json(ask), {}
 }
 
 // ---- lease.handoff ---------------------------------------------------------------------
@@ -287,11 +315,15 @@ Block_Input :: struct {
 	lease_id:        string,
 	waiting_on_json: string, // {kind: human|task|external|…, ref?, reason}
 	summary:         string, // optional progress note stored as the handoff facet
+	user_ask_json:   string, // canonicalized and stored inside waiting_on
 }
 
 lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_Input) -> (domain.Task, bool, domain.Domain_Error) {
 	waiting := strings.trim_space(input.waiting_on_json)
-	if !strings.has_prefix(waiting, "{") do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on {kind, reason} is required")
+	if !strings.has_prefix(waiting, "{") || !strings.has_suffix(waiting, "}") do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on {kind, reason} is required")
+	if jsonx.has_key(waiting, "user_ask", true) do return {}, false, domain.domain_error(.Validation_Failed, "provide user_ask next to waiting_on")
+	ask, ask_err := normalized_user_ask(input.user_ask_json)
+	if ask_err.code != .None do return {}, false, ask_err
 	if jsonx.extract_string(waiting, "kind", "", true, context.temp_allocator) == "" do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on.kind is required")
 	u, uok, uerr := begin_uow(svc)
 	if !uok do return {}, false, uerr
@@ -303,7 +335,9 @@ lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_In
 	p := json_begin()
 	json_str(&p, "lease_id", c.lease.lease_id)
 	json_int(&p, "attempt_no", i64(c.lease.attempt_no))
-	json_raw(&p, "waiting_on", waiting_with_since(waiting, now_ms(svc.clock)))
+	waiting = waiting_with_since(waiting, now_ms(svc.clock))
+	if ask != "" do waiting = fmt.tprintf(`%s,"user_ask":%s}`, waiting[:len(waiting)-1], ask)
+	json_raw(&p, "waiting_on", waiting)
 	task, rok, rerr := release_in_uow(svc, &u, c.lease, Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}, EV_BLOCKED, json_end(&p), "blocked")
 	if rok do rok, rerr = after_chain_change(svc, &u, c.task.chain_id, c.task.owner_user_id, .Lease_Released)
 	_, cerr := end_uow(svc, &u, rok)

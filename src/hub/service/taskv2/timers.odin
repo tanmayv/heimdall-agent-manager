@@ -255,7 +255,7 @@ arm_task_timers :: proc(svc: ^Service, task: domain.Task) {
 	if task.state == .Ready && task.ready_since != "" {
 		timers_arm(svc, .Ready_Unclaimed, string(task.task_id), to_ms(task.ready_since) + READY_UNCLAIMED_SECONDS * 1000, task.ready_since)
 	}
-	if task.blocked_on_json != "" && strings.contains(task.blocked_on_json, `"human"`) {
+	if jsonx.extract_string(task.blocked_on_json, "kind", "", true, context.temp_allocator) == "human" {
 		timers_arm(svc, .Blocked_Realert, string(task.task_id), now_ms(svc.clock) + BLOCKED_REALERT_SECONDS * 1000, task.blocked_on_json)
 	}
 	if task.state == .Done && task.kind == .Task && task.stage_key == "" {

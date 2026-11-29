@@ -6,9 +6,9 @@ package main
 // the rest of agent mode uses (ctl_agent_local_call). The hub contract is the
 // M2 wire contract:
 //
-//   agent.lease.submit   {lease_id?, summary, handoff?, output?, artifacts?}       (bridge adds vcs)
+//   agent.lease.submit   {lease_id?, summary, handoff?, output?, artifacts?, user_ask?, plan?}       (bridge adds vcs)
 //   agent.lease.handoff  {lease_id?, summary, handoff?}                            (bridge adds vcs)
-//   agent.lease.block    {lease_id?, waiting_on:{kind, ref?, reason}, summary?}
+//   agent.lease.block    {lease_id?, waiting_on:{kind, ref?, reason}, summary?, user_ask?}
 //   agent.review.post    {task_id?, verdict: approve|request_changes, findings?}
 //   agent.task.fetch     {task_id, ref}   ref = "#<event_id>" | "facet:<task>:<attempt>:<kind>"
 //
@@ -500,11 +500,14 @@ ctl_lease_dir_or :: proc(directory_path, fallback: string) -> string {
 // for placement.directory_path; falls back to ham-ctl's own cwd.
 ctl_lease_work_dir :: proc(endpoint, token: string) -> string {
 	cwd := ctl_agent_cwd()
-	resp, ok := ctl_agent_local_call(endpoint, token, "agent.lease.next", json_object(json_kv("cwd", cwd), json_kv_raw("peek", "true")))
-	if !ok do return cwd
-	lease, parsed := ctl_lease_peek_parse(resp)
-	if !parsed do return cwd
+	lease, _ := ctl_peek_current_lease(endpoint, token, cwd)
 	return ctl_lease_dir_or(lease.directory_path, cwd)
+}
+
+ctl_peek_current_lease :: proc(endpoint, token, cwd: string) -> (Ctl_Lease_Peek, bool) {
+	resp, ok := ctl_agent_local_call(endpoint, token, "agent.lease.next", json_object(json_kv("cwd", cwd), json_kv_raw("peek", "true")))
+	if !ok do return {}, false
+	return ctl_lease_peek_parse(resp)
 }
 
 // ctl_v2_lease_next_params: `lease next` params. cwd lets the bridge find the
@@ -537,17 +540,19 @@ ctl_lease_submit_removed_flags :: proc(args: []string) -> []string {
 	return out[:]
 }
 
-ctl_v2_lease_submit_params :: proc(args: []string, handoff_json := "", output_json := "", artifacts_json := "", cwd_override := "") -> (string, bool) {
+ctl_v2_lease_submit_params :: proc(args: []string, handoff_json := "", output_json := "", artifacts_json := "", cwd_override := "", user_ask_json := "", plan := "", peeked_lease_id := "") -> (string, bool) {
 	summary := strings.trim_space(option_value(args, "--summary", ""))
 	if summary == "" do return "", false
 	fields := make([dynamic]string)
 	defer delete(fields)
 	append(&fields, json_kv("summary", summary))
     if revision:=ctl_requirements_revision_flag(args,"--requirements-revision");revision>0 do append(&fields,json_kv_raw("requirements_revision",fmt.tprintf("%d",revision)))
-	if v := option_value(args, "--lease", ""); v != "" do append(&fields, json_kv("lease_id", v))
+	if v := option_value(args, "--lease", peeked_lease_id); v != "" do append(&fields, json_kv("lease_id", v))
 	if handoff_json != "" do append(&fields, json_kv_raw("handoff", handoff_json))
 	if output_json != "" do append(&fields, json_kv_raw("output", output_json))
 	if artifacts_json != "" do append(&fields, json_kv_raw("artifacts", artifacts_json))
+	if user_ask_json != "" do append(&fields, json_kv_raw("user_ask", user_ask_json))
+	if plan != "" do append(&fields, json_kv("plan", plan))
 	if v := option_value(args, "--vcs-base", ""); v != "" do append(&fields, json_kv("vcs_base", v))
 	cwd := cwd_override if cwd_override != "" else ctl_agent_cwd()
 	append(&fields, json_kv("cwd", cwd))
@@ -558,6 +563,12 @@ ctl_v2_lease_submit :: proc(endpoint, token: string, args: []string) {
 	summary := strings.trim_space(option_value(args, "--summary", ""))
 	if summary == "" { fmt.println(`{"ok":false,"message":"lease submit requires --summary <text>"}`); os.exit(1) }
 	ctl_warn_removed("lease submit", ctl_lease_submit_removed_flags(args))
+	ask, why := ctl_lease_user_ask(args, true)
+	if why != "" do ctl_print_error_exit(why)
+	cwd := ctl_agent_cwd()
+	lease, found := ctl_peek_current_lease(endpoint, token, cwd)
+	if why = ctl_lease_submit_ask_error(lease, found, ask); why != "" do ctl_print_error_exit(why)
+	plan := ctl_lease_plan_file(args)
 	h, _ := ctl_handoff_flags(args)
 	o, _ := ctl_read_json_file_flag(args, "--output-file")
 	a, a_ok := ctl_read_json_file_flag(args, "--artifacts-file")
@@ -570,7 +581,7 @@ ctl_v2_lease_submit :: proc(endpoint, token: string, args: []string) {
 			a = raw_a
 		}
 	}
-	params, ok := ctl_v2_lease_submit_params(args, h, o, a, ctl_lease_work_dir(endpoint, token))
+	params, ok := ctl_v2_lease_submit_params(args, h, o, a, ctl_lease_dir_or(lease.directory_path, cwd), ask, plan, lease.lease_id)
 	if !ok { fmt.println(`{"ok":false,"message":"lease submit requires --summary <text>"}`); os.exit(1) }
 	ctl_agent_call_task(endpoint, token, "agent.lease.submit", params, args)
 }
@@ -609,6 +620,9 @@ ctl_v2_lease_block :: proc(endpoint, token: string, args: []string) {
 	kind := strings.trim_space(option_value(args, "--waiting-on", ""))
 	reason := strings.trim_space(option_value(args, "--reason", ""))
 	if kind == "" || reason == "" { fmt.println(`{"ok":false,"message":"lease block requires --waiting-on <kind> and --reason <text> [--ref <id>] [--summary <text>]"}`); os.exit(1) }
+	ask, why := ctl_lease_user_ask(args, false)
+	if why != "" do ctl_print_error_exit(why)
+	if why = ctl_lease_block_ask_error(kind, ask, has_flag(args, "--free-text")); why != "" do ctl_print_error_exit(why)
 	wo := make([dynamic]string)
 	defer delete(wo)
 	append(&wo, json_kv("kind", kind))
@@ -618,6 +632,7 @@ ctl_v2_lease_block :: proc(endpoint, token: string, args: []string) {
 	defer delete(fields)
 	if v := option_value(args, "--lease", ""); v != "" do append(&fields, json_kv("lease_id", v))
 	append(&fields, json_kv_raw("waiting_on", json_object_from_slice(wo[:])))
+	if ask != "" do append(&fields, json_kv_raw("user_ask", ask))
 	if v := option_value(args, "--summary", ""); v != "" do append(&fields, json_kv("summary", v))
 	ctl_agent_call_task(endpoint, token, "agent.lease.block", json_object_from_slice(fields[:]), args)
 }
@@ -938,6 +953,7 @@ Ctl_Lease_Peek :: struct {
 	lease_id:   string,
 	task_id:    string,
 	attempt_no: int,
+	requires_user_approval: bool,
 	// placement.workdir (the task's own git worktree) when the hub names one,
 	// else placement.directory_path.
 	directory_path: string,
@@ -983,6 +999,14 @@ ctl_lease_peek_parse :: proc(response: string) -> (Ctl_Lease_Peek, bool) {
 		}
 	}
 	if has_task {
+		if required, ok := task_obj["requires_user_approval"].(json.Boolean); ok do out.requires_user_approval = bool(required)
+		if brief, ok := task_obj["brief"].(json.Object); ok {
+			if reviewers, typed := brief["reviewers"].(json.Array); typed {
+				for value in reviewers {
+					if reviewer, is_string := value.(json.String); is_string && reviewer == "user" do out.requires_user_approval = true
+				}
+			}
+		}
 		if t, tok := task_obj["task_id"].(json.String); tok && out.task_id == "" do out.task_id = strings.clone(string(t))
 		if out.attempt_no == 0 {
 			if n, nok := task_obj["attempt_no"].(json.Float); nok do out.attempt_no = int(n)
