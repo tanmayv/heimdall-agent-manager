@@ -59,8 +59,19 @@ build_placement_card :: proc(s: ^Card_Service, task: domain.Task, failures: []ta
 		fleet_configuration: bool,
 		affected_task_ids: []string, // ready/review work potentially using the fleet row
 	}
-	chain_tasks, terr := iface.taskchain_list_tasks_by_chain(s.taskchains.repo, task.chain_id, task.owner_user_id)
-	if terr.code != .None do return {}, terr
+	chain_tasks: []domain.Task
+	for failure in failures {
+		if failure.phase == "work" do continue
+		repo := s.taskchains.repo
+		terr: domain.Domain_Error
+		if repo.list_placement_candidates_by_chain != nil {
+			chain_tasks, terr = repo.list_placement_candidates_by_chain(repo.ctx, task.chain_id, task.owner_user_id)
+		} else {
+			chain_tasks, terr = iface.taskchain_list_tasks_by_chain(repo, task.chain_id, task.owner_user_id)
+		}
+		if terr.code != .None do return {}, terr
+		break
+	}
 	targets := make([dynamic]Target, context.temp_allocator)
 	for f in failures {
 		worker := f.phase == "work"

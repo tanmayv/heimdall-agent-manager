@@ -55,10 +55,18 @@ save_facet_verbatim :: proc(svc: ^Service, task: domain.Task, attempt_no: int, k
 }
 
 get_facet :: proc(svc: ^Service, task: domain.Task, attempt_no: int, kind: string) -> (domain.Task_Attempt_Facet, bool) {
+	facet, found, _ := read_attempt_facet(svc, task, attempt_no, kind)
+	return facet, found
+}
+
+// Production reads use the attempt facet primary key. The list fallback
+// keeps repositories without the optional point lookup compatible.
+read_attempt_facet :: proc(svc: ^Service, task: domain.Task, attempt_no: int, kind: string) -> (domain.Task_Attempt_Facet, bool, domain.Domain_Error) {
+	if svc.repo.get_facet != nil do return svc.repo.get_facet(svc.repo.ctx, task.task_id, task.owner_user_id, attempt_no, kind)
 	facets, err := iface.taskchain_list_facets_by_task(svc.repo, task.task_id, task.owner_user_id)
-	if err.code != .None do return {}, false
-	for f in facets do if f.attempt_no == attempt_no && f.kind == kind do return f, true
-	return {}, false
+	if err.code != .None do return {}, false, err
+	for f in facets do if f.attempt_no == attempt_no && f.kind == kind do return f, true, {}
+	return {}, false, {}
 }
 
 is_vault_armored :: proc(s: string) -> bool {

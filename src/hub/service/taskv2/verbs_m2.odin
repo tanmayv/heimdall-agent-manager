@@ -573,6 +573,14 @@ user_review :: proc(svc: ^Service, auth: contracts.Auth_Context, task_id: domain
 	if rerr := requirements_review_guard(svc, task, input); rerr.code != .None {
 		_, _ = end_uow(svc, &u, false); return {}, false, rerr
 	}
+	if task.kind == .Gate && input.verdict == "approve" {
+		current, plan_err := gate_plans_current(svc, task, gate_plan_pins(task))
+		if plan_err.code != .None || !current {
+			_, _ = end_uow(svc, &u, false)
+			if plan_err.code != .None do return {}, false, plan_err
+			return {}, false, domain.domain_error(.Conflict, "The plan changed. Ask for a new gate before approving.", `{"code":"stale_gate_plan"}`)
+		}
+	}
 	chain, cok, cerr := iface.taskchain_get_chain(svc.repo, task.chain_id)
 	if !cok { _, _ = end_uow(svc, &u, false); return {}, false, cerr }
 	findings, _ := findings_json_capped(input.findings_json)

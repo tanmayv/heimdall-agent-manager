@@ -45,9 +45,13 @@ Projector_Harness :: struct {
 PH_OWNER :: domain.User_ID("usr_attention")
 PH_CHAIN :: domain.Task_Chain_ID("chain_att")
 
-ph_open :: proc(t: ^testing.T, h: ^Projector_Harness, name: string) {
-	h.path = fmt.aprintf("%s/.cache/heimdall-tests/%s.db", os.get_env("HOME", context.temp_allocator), name)
-	os.remove(h.path)
+ph_open :: proc(t: ^testing.T, h: ^Projector_Harness, name: string, in_memory := false) {
+	if in_memory {
+		h.path = ":memory:"
+	} else {
+		h.path = fmt.aprintf("%s/.cache/heimdall-tests/%s.db", os.get_env("HOME", context.temp_allocator), name)
+		os.remove(h.path)
+	}
 	conn, ok, err := sqlite.open(h.path)
 	testing.expectf(t, ok, "open db: %s", err.message)
 	h.conn = conn
@@ -81,7 +85,7 @@ ph_open :: proc(t: ^testing.T, h: ^Projector_Harness, name: string) {
 
 ph_close :: proc(h: ^Projector_Harness) {
 	sqlite.close(&h.conn)
-	os.remove(h.path)
+	if h.path != ":memory:" do os.remove(h.path)
 	delete(h.changed_kinds)
 }
 
@@ -106,7 +110,7 @@ PH_BLOCK :: `{"kind":"human","reason":"Which database should I use?"}`
 
 // ph_marker: the v2 source marker of an awaiting ph_task at `updated_at`.
 ph_marker :: proc(updated_at: string) -> string {
-	return fmt.tprintf("v2|backlog|blocked|%s|0|%s", PH_BLOCK, updated_at)
+	return attention_compact_task_marker(fmt.tprintf("v2|backlog|blocked|%s|0|%s", PH_BLOCK, updated_at))
 }
 
 ph_task :: proc(id: string, status: Ph_Status, updated_at: string, reviewers := PH_USER_REVIEWER) -> domain.Task {

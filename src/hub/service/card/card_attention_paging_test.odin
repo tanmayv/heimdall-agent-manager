@@ -1,0 +1,238 @@
+package card
+
+import "core:fmt"
+import "core:strings"
+import "core:testing"
+import domain "odin_test:hub/domain"
+import platform "odin_test:hub/platform"
+import iface "odin_test:hub/repository/iface"
+import taskv2 "odin_test:hub/service/taskv2"
+
+@(test)
+test_attention_cursor_same_second_changes_and_scoped_counts :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_cursor", in_memory = true)
+	defer ph_close(&h)
+	h.clock = platform.Clock{now = proc(_: rawptr) -> string { return "2026-10-02T00:00:00Z" }}
+	born :: "2026-10-01T16:00:00Z"
+	for i in 0 ..< 55 {
+		id := fmt.tprintf("task_page_%02d", i)
+		ph_save_task(t, &h, ph_task(id, .In_Validation, born))
+	}
+	other := ph_task("task_page_other", .In_Validation, born)
+	other.chain_id = "chain_other"
+	_, _, _ = iface.taskchain_save_chain(&h.tasks, {chain_id = other.chain_id, owner_user_id = PH_OWNER, title = "Another chain", status = .Active})
+	ph_save_task(t, &h, other)
+
+	p1, e1 := list_attention(&h.svc, ph_auth(), "all", "", true, {chain_id = string(PH_CHAIN)})
+	defer delete(p1.items)
+	if !testing.expect(t, e1.code == .None && len(p1.items) == 50 && p1.next_cursor != "", e1.message) do return
+	testing.expect_value(t, p1.counts.task, 55)
+	testing.expect_value(t, p1.items[0].card.card_id, attention_task_card_id("task_page_00"))
+	testing.expect_value(t, p1.items[49].card.card_id, attention_task_card_id("task_page_49"))
+
+	// A rank change and an insertion in the same clock second must not make
+	// a seen row reappear or push an unseen, unchanged row out of this scan.
+	_, snoozed, serr := snooze_card(&h.svc, ph_auth(), p1.items[0].card.card_id, "2026-10-03T00:00:00Z")
+	testing.expect(t, snoozed, serr.message)
+	ph_save_task(t, &h, ph_task("task_page_55", .In_Validation, born))
+	p2, e2 := list_attention(&h.svc, ph_auth(), "all", "", true, {chain_id = string(PH_CHAIN), cursor = p1.next_cursor})
+	defer delete(p2.items)
+	if !testing.expect(t, e2.code == .None && len(p2.items) == 5 && p2.next_cursor == "", e2.message) do return
+	testing.expect_value(t, p2.counts.task, 55)
+	testing.expect_value(t, p2.counts.snoozed, 1)
+	for row, i in p2.items do testing.expect_value(t, row.card.card_id, attention_task_card_id(domain.Task_ID(fmt.tprintf("task_page_%02d", 50 + i))))
+
+	_, wrong := list_attention(&h.svc, ph_auth(), "all", "", true, {chain_id = "chain_other", cursor = p1.next_cursor})
+	testing.expect_value(t, wrong.code, domain.Error_Code.Validation_Failed)
+}
+
+@(test)
+test_attention_combines_chain_instance_and_memory_groups :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_groups", in_memory = true)
+	defer ph_close(&h)
+	pm_seed_memory_fixtures(t, &h)
+	first := pm_propose(t, &h, "First decision")
+	second := pm_propose(t, &h, "Second decision")
+	ph_conversation(t, &h, "chat_matching", "inst_prop")
+	ph_message(t, &h, "msg_matching", "chat_matching", "inst_prop", "agent_to_user", ph_ago(0), `{"options":["Yes","No"]}`)
+	ph_conversation(t, &h, "chat_unrelated", "inst_other")
+	ph_message(t, &h, "msg_unrelated", "chat_unrelated", "inst_other", "agent_to_user", ph_ago(0), `{"options":["Yes","No"]}`)
+	task := ph_task("task_instance_scope", .In_Validation, ph_ago(0))
+	task.attempt_no = 1
+	_, _, _ = iface.taskchain_save_task(&h.tasks, task)
+	_, attempt_saved, attempt_err := iface.taskchain_save_attempt(&h.tasks, {
+		task_id = task.task_id, chain_id = PH_CHAIN, owner_user_id = PH_OWNER, attempt_no = 1,
+		holder_instance_id = "inst_prop", started_at = task.updated_at,
+	})
+	if !testing.expect(t, attempt_saved, attempt_err.message) do return
+	ph_save_task(t, &h, task)
+	q := Attention_Filters{chain_id = string(PH_CHAIN), instance_id = "inst_prop"}
+	r, err := list_attention(&h.svc, ph_auth(), "all", "", true, q)
+	defer delete(r.items)
+	if !testing.expect(t, err.code == .None && len(r.items) == 4, err.message) do return
+	testing.expect_value(t, r.counts.message, 1)
+	testing.expect_value(t, r.counts.task, 1)
+	testing.expect_value(t, r.counts.memory, 2)
+	groups := attention_memory_groups(r.items)
+	if !testing.expect(t, len(groups) == 1 && len(groups[0].members) == 2, "matching memories grouped under their chain") do return
+	testing.expect_value(t, groups[0].chain_id, string(PH_CHAIN))
+	ids := make(map[string]bool)
+	for member in groups[0].members do ids[member.memory_id] = true
+	defer delete(ids)
+	testing.expect(t, ids[first.memory_id] && ids[second.memory_id], "group retains each proposal's distinct action ID")
+	q.chain_id = "chain_other"
+	no_rows, _ := list_attention(&h.svc, ph_auth(), "all", "", true, q)
+	defer delete(no_rows.items)
+	testing.expect_value(t, len(no_rows.items), 0)
+	testing.expect_value(t, no_rows.counts.message + no_rows.counts.memory + no_rows.counts.task, 0)
+}
+
+@(test)
+test_attention_task_asks_are_read_from_the_bound_source :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_asks", in_memory = true)
+	defer ph_close(&h)
+	task := ph_task("task_ask", .In_Validation, ph_ago(0))
+	task.blocked_on_json = `{"kind":"human","reason":"Audit inst_hidden /tmp/example git status","user_ask":{"v":1,"headline":"Choose a rollout","gist":["You can try a small group first."],"options":[{"id":"pilot","label":"Pilot rollout"}],"recommended":"pilot","links":[{"label":"Rollout notes","ref":"artifact://art_notes"}],"shots":["art_screen"]}}`
+	ph_save_task(t, &h, task)
+	result, err := list_attention(&h.svc, ph_auth(), "all", "", true, {light = true})
+	defer delete(result.items)
+	if !testing.expect(t, err.code == .None && len(result.items) == 1, err.message) do return
+	card := result.items[0]
+	testing.expect_value(t, card.type, "answer")
+	testing.expect_value(t, card.ask.headline, "Choose a rollout")
+	testing.expect_value(t, card.ask.recommended, "pilot")
+	testing.expect_value(t, len(card.ask.options) + len(card.ask.links) + len(card.ask.shots), 3)
+	stored, found := ph_card(t, &h, card.card.card_id)
+	if !testing.expect(t, found, "backing card exists") do return
+	for row in ([]string{stored.source_marker, stored.details_json}) {
+		testing.expect(t, !strings.contains(row, "Choose a rollout") && !strings.contains(row, "inst_hidden"), "ask and raw reason are not copied into the card")
+	}
+
+	review := ph_task("task_legacy_review", .In_Progress, ph_ago(0))
+	review.title = "Review task_hidden rollout"
+	review.state = .In_Review
+	review.requires_user_approval = true
+	review.attempt_no = 2
+	_, _, _ = iface.taskchain_save_task(&h.tasks, review)
+	_, _ = taskv2.save_facet_verbatim(&h.engine, review, 1, taskv2.FACET_USER_ASK, `{"v":1,"headline":"Old text","gist":["Old gist."]}`, taskv2.FACET_WRITER_AGENT)
+	_, _ = taskv2.save_facet_verbatim(&h.engine, review, 2, taskv2.FACET_HANDOFF, `{"summary":"Rollout is ready. See inst_hidden at /tmp/example and run git status."}`, taskv2.FACET_WRITER_AGENT)
+	_, _ = taskv2.save_facet_verbatim(&h.engine, review, 2, taskv2.FACET_PLAN, `{"content":"private plan body"}`, taskv2.FACET_WRITER_AGENT)
+	ph_save_task(t, &h, review)
+	second, _ := list_attention(&h.svc, ph_auth(), "all", "task", true)
+	defer delete(second.items)
+	if !testing.expect(t, len(second.items) == 2, "both projected task rows") do return
+	item := second.items[1]
+	testing.expect_value(t, item.type, "approve")
+	testing.expect_value(t, item.ask.headline, "Review rollout")
+	testing.expect_value(t, item.ask.gist[0], "Rollout is ready.")
+	if testing.expect(t, item.plan_count == 1 && len(item.plan_refs) == 1, "one plan reference") {
+		testing.expect_value(t, item.plan_refs[0].attempt_no, 2)
+	}
+}
+
+@(test)
+test_attention_gate_prompt_fallback_and_hidden_pin_staleness :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_gate", in_memory = true)
+	defer ph_close(&h)
+	h.engine.uow_factory = &h.factory
+	h.svc.uow_factory = &h.factory
+	uow, opened, open_err := iface.unit_of_work_begin(&h.factory)
+	if !testing.expect(t, opened, open_err.message) do return
+	_, run_saved, run_err := iface.taskchain_insert_workflow_run(&h.tasks, {
+		run_id = "run_att_gate", chain_id = PH_CHAIN, owner_user_id = PH_OWNER,
+		title = "Review the rollout", definition_ref = "gate@1", spec_json = `{"schema":"workflow.v1","name":"gate","stages":[{"key":"approve","kind":"gate","approver":"user"},{"key":"pinned","kind":"gate","approver":"user"}]}`,
+		inputs_json = "{}", current_execution_no = 1, request_id = "gate", request_hash = "hash", created_by_kind = "user", created_by_id = string(PH_OWNER), revision = 1,
+	})
+	if !testing.expect(t, run_saved, run_err.message) {
+		iface.unit_of_work_rollback(&uow)
+		return
+	}
+	_, execution_saved, execution_err := iface.taskchain_insert_workflow_execution(&h.tasks, {
+		run_id = "run_att_gate", execution_no = 1, chain_id = PH_CHAIN, owner_user_id = PH_OWNER,
+		state = domain.WORKFLOW_EXECUTION_RUNNING, resolved_inputs_json = "{}", output_manifest_json = "{}", revision = 1,
+	})
+	if !testing.expect(t, execution_saved, execution_err.message) {
+		iface.unit_of_work_rollback(&uow)
+		return
+	}
+	committed, commit_err := iface.unit_of_work_commit(&uow)
+	if !testing.expect(t, committed, commit_err.message) do return
+	gate := ph_task("task_gate", .In_Progress, ph_ago(0))
+	gate.workflow_run_id, gate.workflow_execution_no, gate.stage_key = "run_att_gate", 1, "approve"
+	gate.kind = .Gate
+	gate.title = "Approve the rollout"
+	gate.brief_json = `{"approver":"user","prompt":"Try a limited rollout first. See c9d6c229."}`
+	gate.state = .In_Review
+	gate.requires_user_approval = true
+	ph_save_task(t, &h, gate)
+	legacy, _ := list_attention(&h.svc, ph_auth(), "all", "task", true)
+	defer delete(legacy.items)
+	if !testing.expect_value(t, len(legacy.items), 1) do return
+	testing.expect_value(t, legacy.items[0].plan_count, 0)
+	testing.expect_value(t, legacy.items[0].ask.gist[0], "Try a limited rollout first.")
+	testing.expect_value(t, legacy.items[0].ask.links[0].label, "Ticket")
+
+	for i in 0..<4 {
+		source := ph_task(fmt.tprintf("task_plan_%d", i), .Completed, ph_ago(0))
+		source.attempt_no = 1
+		ph_save_task(t, &h, source)
+	}
+	// A generated gate's brief is immutable. Insert a distinct post-change
+	// gate rather than editing the legacy gate's definition.
+	gate.task_id, gate.stage_key = "task_gate_with_pins", "pinned"
+	gate.brief_json = `{"approver":"user","prompt":"Try a limited rollout first.","plan_pins":[{"task_id":"task_plan_0","attempt_no":1},{"task_id":"task_plan_1","attempt_no":1},{"task_id":"task_plan_2","attempt_no":1},{"task_id":"task_plan_3","attempt_no":1}]}`
+	ph_save_task(t, &h, gate)
+	current, _ := list_attention(&h.svc, ph_auth(), "all", "task", true)
+	defer delete(current.items)
+	if !testing.expect_value(t, len(current.items), 2) do return
+	testing.expect_value(t, current.items[1].plan_count, 4)
+	testing.expect_value(t, len(current.items[1].plan_refs), 3)
+	testing.expect(t, !current.items[1].plan_stale, "all pinned attempts still current")
+	last := ph_task("task_plan_3", .Completed, ph_ago(0))
+	last.attempt_no = 2
+	ph_save_task(t, &h, last)
+	stale, _ := list_attention(&h.svc, ph_auth(), "all", "task", true)
+	defer delete(stale.items)
+	if !testing.expect_value(t, len(stale.items), 2) do return
+	testing.expect(t, stale.items[1].plan_stale, "even a pin past the display limit invalidates approval")
+	testing.expect(t, strings.contains(stale.items[1].ask.gist[0], "plan changed"), "the card explains why approval is stale")
+	_, success, err := accept_card(&h.svc, ph_auth(), stale.items[1].card.card_id)
+	testing.expect(t, !success && err.code == .Conflict && strings.contains(err.details_json, "stale_gate_plan"), err.message)
+}
+
+@(test)
+test_attention_actions_reject_an_older_displayed_attempt_or_block :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_stale_actions", in_memory = true)
+	defer ph_close(&h)
+	task := ph_task("task_old_question", .In_Validation, ph_ago(0))
+	task.attempt_no = 1
+	ph_save_task(t, &h, task)
+	id := attention_task_card_id(task.task_id)
+	old_block := attention_block_id(task.blocked_on_json)
+
+	task.blocked_on_json = `{"kind":"human","reason":"Which rollout should I start?"}`
+	ph_save_task(t, &h, task)
+	_, snoozed, serr := snooze_card(&h.svc, ph_auth(), id, "2099-11-01T00:00:00Z", {expected_block = old_block})
+	testing.expect(t, !snoozed && serr.code == .Conflict, "a new question cannot be snoozed using the prior question's context")
+	_, accepted, aerr := accept_card(&h.svc, ph_auth(), id, {note = "Use the first database", expected_block = old_block})
+	testing.expect(t, !accepted && aerr.code == .Conflict, "the old answer cannot clear the new question")
+
+	review := ph_task("task_new_review", .In_Progress, ph_ago(0))
+	review.state = .In_Review
+	review.requires_user_approval = true
+	review.attempt_no = 2
+	ph_save_task(t, &h, review)
+	review_id := attention_task_card_id(review.task_id)
+	old := Card_Decision{expected_attempt_no = 1, has_expected_attempt = true, summary = "Review the older submission"}
+	_, rejected, rerr := reject_card(&h.svc, ph_auth(), review_id, old)
+	testing.expect(t, !rejected && rerr.code == .Conflict, "a new submission cannot be rejected using the prior attempt")
+	_, snoozed, serr = snooze_card(&h.svc, ph_auth(), review_id, "2099-11-01T00:00:00Z", old)
+	testing.expect(t, !snoozed && serr.code == .Conflict, "a new submission cannot be snoozed using the prior attempt")
+	still, has, _ := iface.card_get(&h.cards, review_id)
+	testing.expect(t, has && still.status == domain.CARD_STATUS_PENDING, "the new submission's card remains actionable")
+}

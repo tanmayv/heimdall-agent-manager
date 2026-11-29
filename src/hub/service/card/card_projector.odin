@@ -13,6 +13,7 @@ import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import taskchain_service "odin_test:hub/service/taskchain"
+import auth_service "odin_test:hub/service/auth"
 import taskv2 "odin_test:hub/service/taskv2"
 import jsonx "odin_test:lib/jsonx"
 
@@ -322,8 +323,15 @@ build_task_card :: proc(s: ^Card_Service, task: domain.Task, kind: taskv2.User_A
 		// User decision: a task's age is its updated_at.
 		attention_since  = task.updated_at,
 		// A new state, attention kind, block or attempt reactivates the card.
-		source_marker    = fmt.tprintf("v2|%s|%s|%s|%d|%s", state, attention, task.blocked_on_json, task.attempt_no, task.updated_at),
+		source_marker    = attention_compact_task_marker(fmt.tprintf("v2|%s|%s|%s|%d|%s", state, attention, task.blocked_on_json, task.attempt_no, task.updated_at)),
 	}
+}
+
+// Guard and reconciliation markers must not copy blocked_on (which can
+// contain a complete structured ask). Compare old markers by their digest
+// so upgrading neither reopens a decision nor wakes a snooze.
+attention_compact_task_marker :: proc(marker: string) -> string {
+	return fmt.tprintf("v3|%s", auth_service.sha256_hex(marker))
 }
 
 // attention_block_id identifies one block: a hash of the task's blocked_on
@@ -343,80 +351,15 @@ attention_task_holder :: proc(s: ^Card_Service, task: domain.Task) -> string {
 	return taskv2.last_attempt_holder(s.taskchains.engine, task)
 }
 
-// attention_task_excerpt: what the card quotes. A review quotes the agent's
-// submit summary (gate: the plan stage's output summary when the gate has none);
-// a block quotes its reason (the agent's question, conflicting files). Falls
-// back to the latest task comment.
+// Store no submission or plan text on the card. Legacy blocked questions
+// retain their existing excerpt until their rendering path is retired.
 attention_task_excerpt :: proc(s: ^Card_Service, task: domain.Task, kind: taskv2.User_Attention, holder: string) -> (author, body, at: string) {
-	eng := s.taskchains.engine
-	if kind == .Blocked {
-		reason := jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator)
-		if reason == "merge_conflict" {
-			// The block only says merge_conflict; the files and git's message are
-			// on the latest merge_conflict event.
-			reason = "The finished branch did not merge."
-			if evs, eerr := iface.taskchain_list_events_by_task(s.taskchains.repo, task.task_id, task.owner_user_id); eerr.code == .None {
-				for i := len(evs) - 1; i >= 0; i -= 1 {
-					if evs[i].kind != taskv2.EV_MERGE_CONFLICT do continue
-					if files := jsonx.extract_string(evs[i].payload_json, "files", "", true, context.temp_allocator); files != "" {
-						reason = fmt.tprintf("The finished branch did not merge. Conflicting files: %s", files)
-					}
-					break
-				}
-			}
-		}
-		if reason != "" do return attention_instance_name(s, holder), reason, task.updated_at
-	} else if eng != nil && task.kind == .Gate {
-		if body, at, ok := attention_gate_plan_excerpt(s, task); ok do return "Plan", body, at
-	} else if eng != nil {
-		if f, ok := taskv2.get_facet(eng, task, task.attempt_no, taskv2.FACET_HANDOFF); ok {
-			if sum := jsonx.extract_string(f.body_json, "summary", "", true, context.temp_allocator); sum != "" {
-				return attention_instance_name(s, holder), sum, f.written_at
-			}
-		}
-	}
-	comments, comments_err := iface.taskchain_list_recent_comments_by_task(s.taskchains.repo, task.task_id, task.owner_user_id, 1)
-	if comments_err.code == .None && len(comments) > 0 {
-		latest := comments[len(comments) - 1]
-		return attention_instance_name(s, latest.author_agent_instance_id), latest.body, latest.created_at
-	}
-	return "", "", ""
-}
-
-// attention_gate_plan_excerpt: what a plan gate asks the user to approve — the
-// output of the stage just before it (the latest done task of the chain created
-// before the gate with an output facet): a task_list renders as a numbered list
-// of item titles/goals, anything else as its summary.
-attention_gate_plan_excerpt :: proc(s: ^Card_Service, gate: domain.Task) -> (string, string, bool) {
-	eng := s.taskchains.engine
-	tasks, err := iface.taskchain_list_tasks_by_chain(s.taskchains.repo, gate.chain_id, gate.owner_user_id)
-	if err.code != .None do return "", "", false
-	best: domain.Task
-	found := false
-	for t in tasks {
-		if t.kind == .Gate || t.state != .Done || t.created_at > gate.created_at do continue
-		if found && t.updated_at <= best.updated_at do continue
-		if _, ok := taskv2.get_facet(eng, t, t.attempt_no, taskv2.FACET_OUTPUT); !ok do continue
-		best = t
-		found = true
-	}
-	if !found do return "", "", false
-	f, _ := taskv2.get_facet(eng, best, best.attempt_no, taskv2.FACET_OUTPUT)
-	b := strings.builder_make(context.temp_allocator)
-	if items_raw, has := jsonx.extract_raw_array(f.body_json, "tasks", true, context.temp_allocator); has {
-		items := taskv2.jsonx_top_level_array_items(items_raw)
-		fmt.sbprintf(&b, "%d task(s) planned:\n", len(items))
-		for it, i in items {
-			label := jsonx.extract_string(it, "title", "", true, context.temp_allocator)
-			if label == "" do label = jsonx.extract_string(it, "goal", "", true, context.temp_allocator)
-			fmt.sbprintf(&b, "%d. %s\n", i + 1, label)
-		}
-	} else {
-		strings.write_string(&b, jsonx.extract_string(f.body_json, "summary", "", true, context.temp_allocator))
-	}
-	body := strings.trim_space(strings.to_string(b))
-	if body == "" do return "", "", false
-	return body, f.written_at, true
+	if kind != .Blocked do return "", "", ""
+	if jsonx.has_key(task.blocked_on_json, "user_ask", true) do return "", "", ""
+	reason := jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator)
+	if reason == "merge_conflict" do reason = "The finished branch did not merge."
+	if reason == "" do return "", "", ""
+	return attention_instance_name(s, holder), reason, task.updated_at
 }
 
 attention_instance_name :: proc(s: ^Card_Service, agent_instance_id: string) -> string {
@@ -684,7 +627,11 @@ next_attention_card_state :: proc(existing, desired: domain.Card, qualifies: boo
 	n.project_id = existing.project_id
 	n.created_at = existing.created_at
 	n.ttl_at = "" // source-backed: the source decides its lifetime
-	marker_changed := existing.source_marker != desired.source_marker
+	old_marker := existing.source_marker
+	if desired.provider == domain.CARD_PROVIDER_TASK_VALIDATION && strings.has_prefix(old_marker, "v2|") && strings.has_prefix(desired.source_marker, "v3|") {
+		old_marker = attention_compact_task_marker(old_marker)
+	}
+	marker_changed := old_marker != desired.source_marker
 	switch existing.status {
 	case domain.CARD_STATUS_SNOOZED:
 		if marker_changed {

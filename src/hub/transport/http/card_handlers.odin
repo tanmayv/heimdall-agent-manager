@@ -261,11 +261,14 @@ delete_card_handler :: proc(ctx: rawptr, req: Request) -> Response {
 card_decision_from_body :: proc(body: string) -> card_service.Card_Decision {
 	if strings.trim_space(body) == "" do return {}
 	findings, _ := jsonx.extract_raw_array(body, "findings", true, context.temp_allocator)
+	attempt, has_attempt := jsonx.extract_int_found(body, "expected_attempt_no", true)
 	return card_service.Card_Decision{
 		note          = json_string(body, "note"),
 		summary       = json_string(body, "summary"),
 		findings_json = findings,
 		expected_block = json_string(body, "expected_block"),
+		expected_attempt_no = int(attempt),
+		has_expected_attempt = has_attempt,
 	}
 }
 
@@ -290,7 +293,7 @@ card_action_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		card, action_ok, err = card_service.reject_card(h.cards, auth, id, card_decision_from_body(req.body))
 	case "snooze":
 		snooze_until := json_string(req.body, "snooze_until")
-		card, action_ok, err = card_service.snooze_card(h.cards, auth, id, snooze_until)
+		card, action_ok, err = card_service.snooze_card(h.cards, auth, id, snooze_until, card_decision_from_body(req.body))
 	case:
 		return respond_error(domain.domain_error(.Not_Found, "route not found"), req.request_id)
 	}

@@ -843,6 +843,10 @@ puller_fleet_row :: proc(ctx: ^Match_Context, inst: domain.Agent_Instance, coord
 
 // last_attempt_holder: the holder of the highest-numbered attempt row.
 last_attempt_holder :: proc(svc: ^Service, task: domain.Task) -> string {
+	if svc.repo != nil && svc.repo.latest_attempt_holder != nil {
+		holder, _ := svc.repo.latest_attempt_holder(svc.repo.ctx, task.task_id, task.owner_user_id)
+		return holder
+	}
 	attempts, err := iface.taskchain_list_attempts_by_task(svc.repo, task.task_id, task.owner_user_id)
 	if err.code != .None do return ""
 	best := domain.Task_Attempt{attempt_no = -1}

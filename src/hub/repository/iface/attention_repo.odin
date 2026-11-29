@@ -122,6 +122,7 @@ Attention_Repository :: struct {
 	list_cards:                    Attention_List_Cards_Proc,
 	list_snoozed_cards:            Attention_List_Snoozed_Cards_Proc,
 	count:                         Attention_Count_Proc,
+	read_page:                     Attention_Read_Page_Proc,
 	resolve_context:               Attention_Resolve_Context_Proc,
 	resolve_scope_names:           Attention_Resolve_Scope_Names_Proc,
 }
@@ -203,4 +204,33 @@ attention_resolve_scope_names :: proc(r: ^Attention_Repository, owner: domain.Us
 attention_resolve_context :: proc(r: ^Attention_Repository, owner: domain.User_ID, conversation_ids, chain_ids, instance_ids: []string) -> (Attention_Context, domain.Domain_Error) {
 	if r == nil || r.resolve_context == nil do return {}, attention_not_configured()
 	return r.resolve_context(r.ctx, owner, conversation_ids, chain_ids, instance_ids)
+}
+
+// Attention_Page_Query orders the live set by (rank, sort time, card ID).
+// A traversal keeps its original clock so age and snooze do not change order
+// between pages. A per-owner revision fences later writes out of the pages.
+Attention_Page_Key :: struct {
+	rank: int,
+	at: string,
+	id: string,
+}
+
+Attention_Page_Query :: struct {
+	chain_id, instance_id, kind: string,
+	now, cutoff, task_error_before, message_warn_before, memory_warn_before: string,
+	after: Attention_Page_Key,
+	revision: i64, // -1 captures the current owner revision
+	limit: int,
+}
+
+Attention_Page_Row :: struct {
+	card: domain.Card,
+	key: Attention_Page_Key,
+}
+
+Attention_Read_Page_Proc :: proc(ctx: rawptr, owner: domain.User_ID, q: Attention_Page_Query) -> ([]Attention_Page_Row, Attention_Counts, i64, domain.Domain_Error)
+
+attention_read_page :: proc(r: ^Attention_Repository, owner: domain.User_ID, q: Attention_Page_Query) -> ([]Attention_Page_Row, Attention_Counts, i64, domain.Domain_Error) {
+	if r == nil || r.read_page == nil do return nil, {}, 0, attention_not_configured()
+	return r.read_page(r.ctx, owner, q)
 }
