@@ -42,6 +42,7 @@ import user_service "odin_test:hub/service/user"
 import billing_service "odin_test:hub/service/billing"
 import vault_directory_service "odin_test:hub/service/vault_directory"
 import card_service "odin_test:hub/service/card"
+import retention_service "odin_test:hub/service/retention"
 import issue_service "odin_test:hub/service/issue"
 import http "odin_test:hub/transport/http"
 import platform "odin_test:hub/platform"
@@ -163,6 +164,8 @@ App_Graph :: struct {
 	agent_action_handlers: http.Agent_Action_Handlers,
 	action_handlers: http.Action_Handlers,
 	cards: card_service.Card_Service,
+	// Shared retention worker (one policy per data type); started by run().
+	retention: retention_service.Worker,
 	shell_session_repo: iface.Shell_Session_Repository,
 	experiment_repo: iface.Experiment_Repository,
 	agent_write_repo: iface.Agent_Write_Repository,
@@ -713,6 +716,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// message cards in step with their sources (write-through), so wire it into
 	// the services that own those sources.
 	card_service.init_attention(&graph.cards, &graph.repos.attention)
+	graph.retention = retention_service.Worker{uow_factory = &graph.uow_factory, clock = &graph.clock}
+	retention_service.register(&graph.retention, card_service.card_retention_policy(&graph.cards))
+	if retention_ok, retention_err := retention_service.apply_modes(&graph.retention, config.retention_modes); !retention_ok do return false, retention_err
 	taskchain_service.set_attention_notifier(&graph.taskchains, &graph.cards.attention_notifier)
 	// The task engine re-projects the attention card of every task an event touched.
 	graph.task_engine.attention = &graph.cards.attention_notifier

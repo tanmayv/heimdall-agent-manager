@@ -107,6 +107,10 @@ Hub_Config :: struct {
 	// bridge, a lost WS close, or a hub restart with a persisted DB). <=0 falls back
 	// to the default; it never blocks startup.
 	reaper_interval_seconds: int,
+	// Retention modes, "<policy>=off|dry-run|delete[,...]" (--retention /
+	// HEIMDALL_RETENTION). A policy not named here stays in dry run, which deletes
+	// nothing. An unknown policy or mode fails boot. See docs/retention.md.
+	retention_modes: string,
 	// Cooldown (seconds) between activity-gated title-nudges for the same
 	// conversation (REQ-4,5,6). Default 3600 (1h). <=0 falls back to the engine
 	// default DEFAULT_TITLE_NUDGE_COOLDOWN_SECONDS.
@@ -204,6 +208,7 @@ default_config :: proc() -> Hub_Config {
 		vapid_subject = "mailto:12tanmayvijay@gmail.com",
 		public_app_origin = "https://heimdall.mundus.in",
 		metrics_addr = "",
+		retention_modes = "",
 		log_push_url = "",
 		db_telemetry = "",
 		db_slow_ms = -1,
