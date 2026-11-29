@@ -384,3 +384,29 @@ test_err_proto_failed_stop_never_stays_stopping :: proc(t: ^testing.T) {
 	testing.expect_value(t, status2, "running")
 	testing.expect_value(t, activity2, "busy")
 }
+
+// Mundus 2026-11-29 07:44 UTC: a re-admission notice for a launch the bridge no
+// longer runs built its "failed" reply with bridge_command_result_json, whose
+// assertion aborted the bridge. The reply is now a typed failure.
+@(test)
+test_notify_stale_launch_reply_is_typed_failure :: proc(t: ^testing.T) {
+	reply := bridge_notify_stale_launch_reply("cmd_notice_stale")
+	defer delete(reply)
+	testing.expect(t, strings.contains(reply, `"ok":false`), reply)
+	testing.expect(t, strings.contains(reply, `"command_id":"cmd_notice_stale"`), reply)
+	testing.expect(t, strings.contains(reply, `"status":"failed"`), reply)
+	werr, found := contracts.wire_error_parse(reply, context.temp_allocator)
+	testing.expect(t, found, reply)
+	testing.expect_value(t, werr.code, contracts.Error_Code.Conflict)
+	testing.expect_value(t, werr.cause, "stale_launch")
+}
+
+// A Hub restart (strictly newer generation) replaces the bridge's live child;
+// a duplicate or delayed launch (same or older generation) never does.
+@(test)
+test_launch_supersedes_only_a_strictly_older_local_generation :: proc(t: ^testing.T) {
+	testing.expect(t, bridge_launch_supersedes_local_generation(8, 7))
+	testing.expect(t, !bridge_launch_supersedes_local_generation(7, 7))
+	testing.expect(t, !bridge_launch_supersedes_local_generation(6, 7))
+	testing.expect(t, !bridge_launch_supersedes_local_generation(3, 0), "no local record: nothing to replace")
+}

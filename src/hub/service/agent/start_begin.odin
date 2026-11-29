@@ -154,7 +154,7 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	next.runtime_transport_override = configured_override
 	defer delete(next.runtime_transport)
 	if transport_err := validate_frozen_runtime_transport(service, next); transport_err.code != .None do return {}, transport_err
-	next.launch_epoch = runtime_launch_epoch(service, next.runtime_transport, next.launch_epoch)
+	next.launch_epoch = runtime_launch_epoch(service, next.runtime_transport, next.launch_epoch, next.launch_epoch != "" && bridge_supports_pty_launch_supersede(service, next.bridge_id))
 	next.run_count += 1
 	now := platform.clock_now(service.clock)
 	next.started_at = now

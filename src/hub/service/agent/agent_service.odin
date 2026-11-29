@@ -2810,12 +2810,29 @@ freeze_runtime_transport :: proc(service: ^Agent_Service, inst: ^domain.Agent_In
  return {}
 }
 
-// A transport without explicit launch epochs (PTY) keeps its legacy epoch
-// behavior; one with them (ACP, whose resolution already required
-// acp_runtime_v1) gets a new explicit epoch per launch.
-runtime_launch_epoch :: proc(service: ^Agent_Service, transport: string, legacy_epoch: string = "") -> string {
+// runtime_launch_epoch names a new launch. A runtime with explicit epochs (ACP,
+// whose resolution already required acp_runtime_v1) always gets a fresh one. A
+// runtime without them keeps run_count-only identity ("") unless it already
+// carries an epoch from a reconfiguration: reusing that epoch made a restart
+// indistinguishable from the old launch, so the bridge kept the old child and its
+// status readied the new run (Mundus Ninjy, 2026-11-29). Such a run gets a fresh
+// epoch when its bridge replaces older-generation children
+// (pty_launch_supersede_v1); an older bridge keeps the previous behavior, since
+// it would refuse a launch with a new assertion while the old child is listed.
+runtime_launch_epoch :: proc(service: ^Agent_Service, transport: string, legacy_epoch: string = "", bridge_supersedes := false) -> string {
  if contracts.runtime_transport_capabilities(transport).explicit_launch_epoch do return platform.generate_id(service.ids, "launch_")
+ if legacy_epoch != "" && bridge_supersedes do return platform.generate_id(service.ids, "launch_")
  return legacy_epoch
+}
+
+// bridge_supports_pty_launch_supersede reports whether the instance's bridge
+// advertises pty_launch_supersede_v1.
+bridge_supports_pty_launch_supersede :: proc(service: ^Agent_Service, bridge_id: string) -> bool {
+ if service == nil || service.bridges == nil || bridge_id == "" do return false
+ bridge, found, err := iface.bridge_get_bridge(service.bridges, bridge_id)
+ if err.code != .None || !found do return false
+ defer domain.bridge_destroy(&bridge)
+ return placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1)
 }
 
 write_launch_transport_json :: proc(b: ^strings.Builder, service: ^Agent_Service, inst: domain.Agent_Instance) {

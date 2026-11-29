@@ -1339,6 +1339,14 @@ bridge_hub_cmd_acp_inputs_read_command :: proc(conn: ^ws.Connection, text: strin
 	bridge_runtime_delivery_command(conn, contracts.ACP_INPUTS_READ_COMMAND, text)
 }
 
+// bridge_notify_stale_launch_reply answers a re-admission notice that names a
+// launch this bridge is no longer running (a relaunch or bridge restart raced
+// it). It is a typed FAILED result: bridge_command_result_json asserts on
+// "failed", which aborted the whole bridge (Mundus, 2026-11-29 07:44 UTC).
+bridge_notify_stale_launch_reply :: proc(command_id: string) -> string {
+	return bridge_command_failed_json(command_id, contracts.wire_error(.Conflict, "stale_launch", "notice targets a launch this bridge is not running"), "")
+}
+
 bridge_hub_cmd_notify_agent_message :: proc(conn: ^ws.Connection, text: string) {
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
@@ -1351,7 +1359,7 @@ bridge_hub_cmd_notify_agent_message :: proc(conn: ^ws.Connection, text: string) 
 			launch, live := bridge_runtime_get_launch(instance_id)
 			if !live || launch.launch_epoch != expected_epoch {
 				if command_id != "" {
-					reply := bridge_command_result_json(command_id,"failed","")
+					reply := bridge_notify_stale_launch_reply(command_id)
 					defer delete(reply)
 					_ = bridge_hub_send(conn,reply)
 				}
@@ -2761,6 +2769,12 @@ bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, 
 	return strings.to_string(b)
 }
 
+// bridge_launch_supersedes_local_generation: the launch names a newer startup
+// generation than the one this bridge launched (and still records) locally.
+bridge_launch_supersedes_local_generation :: proc(launch_run_count, local_run_count: int) -> bool {
+	return local_run_count > 0 && launch_run_count > local_run_count
+}
+
 // bridge_runtime_launch_agent launches (or confirms) the instance named in a
 // launch_agent command. On failure `err` carries the typed code + class so callers
 // decide retry/park/fail from the class, never from the `detail` text.
@@ -2866,6 +2880,16 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 		registered, alive := false, false
 		for agent in existing.agents do if agent.instance_id == instance_id { registered = true; alive = agent.alive; break }
 		pty_host_reply_delete(existing)
+		// A launch for a strictly newer generation than this bridge's own record is
+		// the Hub's committed replacement (restart). Close the older child (alive or
+		// exited) under the same lifecycle lock as the spawn instead of treating it
+		// as a duplicate of the live launch; a delayed or duplicate command never has
+		// a newer run, and automatic wakes were already refused above for a live one.
+		if registered && bridge_launch_supersedes_local_generation(run_count, bridge_agent_instance_run_count(instance_id)) {
+			if !bridge_pty_host_close(socket, instance_id) do return false, "cannot confirm the previous process exited", bridge_error(.agent_launch_failed, .replaced)
+			bridge_runtime_release(instance_id)
+			registered = false
+		}
 		if registered {
 			assertion := bridge_agent_instance_assertion(instance_id)
 			defer delete(assertion)
@@ -4823,7 +4847,7 @@ Bridge_Hello_Wire :: struct {
 // on every hello and on every legacy beat that carries features.
 // heartbeat_metadata_omission tells the hub this Bridge understands the bridge_ready
 // flag of the same name (contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION).
-BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1}
+BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1}
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])

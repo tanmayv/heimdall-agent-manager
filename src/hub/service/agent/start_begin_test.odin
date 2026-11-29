@@ -988,3 +988,33 @@ test_automatic_start_relaunches_after_complete_roster_absence :: proc(t: ^testin
 		testing.expect_value(t, len(h.commands), 1)
 	})
 }
+
+// Mundus Ninjy 2026-11-29: a PTY instance that inherited a launch epoch from a
+// reconfiguration kept it on every restart, so the bridge treated a restart as a
+// duplicate of the live launch and the old run's status readied the new run.
+// Such a restart now gets a fresh epoch; a legacy PTY (no epoch) keeps "".
+pty_restart_epoch_scenario :: proc(t:^testing.T,h:^Start_Test) {
+	restart :: proc(t:^testing.T,h:^Start_Test, epoch:string) -> (before:domain.Agent_Instance, got:string) {
+		start_test_sql(t,h,fmt.tprintf("UPDATE agent_instances SET runtime_status='stopped', launch_epoch='%s';",epoch))
+		before=start_test_row(t,h)
+		ticket,err:=start_begin(&h.service,start_test_auth(),"inst",{reason=.User_Restart,if_live=.Relaunch})
+		if !testing.expect_value(t,err.code,domain.Error_Code.None) do return
+		testing.expect_value(t,ticket.instance.run_count,before.run_count+1)
+		got=strings.clone(ticket.instance.launch_epoch,context.temp_allocator)
+		testing.expect_value(t,start_test_row(t,h).launch_epoch,got)
+		start_cancel(&h.service,&ticket)
+		start_ticket_destroy(&ticket)
+		return
+	}
+	// A bridge without pty_launch_supersede_v1 keeps the inherited epoch: it
+	// would refuse a new assertion while the old child is listed.
+	_, kept := restart(t,h,"launch_inherited")
+	testing.expect_value(t,kept,"launch_inherited")
+	start_test_sql(t,h,`UPDATE bridges SET capabilities_json='{"features":["pty_launch_supersede_v1"]}';`)
+	_, fresh := restart(t,h,"launch_inherited")
+	testing.expect(t,fresh!="" && fresh!="launch_inherited","inherited epoch is replaced on restart")
+	_, legacy := restart(t,h,"")
+	testing.expect_value(t,legacy,"")
+}
+@(test)
+test_pty_restart_replaces_an_inherited_launch_epoch :: proc(t: ^testing.T) { start_test_run(t, pty_restart_epoch_scenario) }
