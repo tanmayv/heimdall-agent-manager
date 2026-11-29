@@ -71,6 +71,10 @@ Task_View :: struct {
 	cancelled:          bool,
 	// held: a coordinator/owner hold (REQ-TV2-5). hold_json is its blocked_on
 	// object; while a work or review lease is live it carries checkpoint_requested.
+	// recovering: the ticket waits for its coordinator recovery task
+	// (recovery.odin); recovery_json is the {kind: recovery} block shown while so.
+	recovering:         bool,
+	recovery_json:      string,
 	held:               bool,
 	hold_json:          string,
 	// last_event_id is the id of the last event folded (0 for an empty list).
@@ -250,7 +254,31 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 		case EV_HOLD_RELEASED:
 			v.held = false
 			v.hold_json = ""
+		case EV_RECOVERY_OPENED:
+			if v.cancelled do continue
+			undo_retroactive_done(&v, ev.payload_json)
+			v.recovering = true
+			v.recovery_json = recovery_block(ev.payload_json, ev.ts_ms)
+			v.blocked_on_json = ""
+			v.budget_exhausted = false
+			v.oscillating = false
+			// The attempt lost to the revocation does not count (A4).
+			if payload_bool(ev.payload_json, "refund") && current_attempt_counted {
+				v.counting_attempts -= 1
+				current_attempt_counted = false
+			}
+		case EV_RECOVERY_RESOLVED:
+			if !v.recovering do continue
+			clear_recovery(&v)
+		case EV_RECOVERY_ESCALATED:
+			if v.cancelled do continue
+			undo_retroactive_done(&v, ev.payload_json)
+			v.recovering = false
+			v.recovery_json = ""
+			v.blocked_on_json = recovery_escalated_block(v.blocked_on_json, ev.payload_json, ev.ts_ms)
 		case EV_REOPENED:
+			v.recovering = false
+			v.recovery_json = ""
 			v.done = false
 			v.cancelled = false
 			v.in_review = false
@@ -269,15 +297,22 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			v.last_release = .Reopened
 			v.blocked_on_json = human_block("merge_conflict", ev.ts_ms)
 		case EV_ANSWERED:
-			infrastructure := is_agent_not_running_block(v.blocked_on_json)
-			v.blocked_on_json = ""
-			v.budget_exhausted = false
-			v.oscillating = false
-			if !infrastructure do v.review_rounds = 0
+			// While recovering only the recovery task (or its cancellation)
+			// settles the ticket; an answer never bypasses it.
+			if v.recovering do continue
+			escalated := is_recovery_escalated_block(v.blocked_on_json)
+			clear_answered_block(&v)
+			// The user ruled on an escalated ticket: its next attempt may run
+			// even when the budget was spent.
+			if escalated && !v.in_review && v.last_release != .Handoff do v.last_release = .Replaced
 		case:
 			// audit-only kinds
 		}
 	}
+
+	// A recovery is an overlay too: the ticket shows only "waiting on recovery",
+	// whatever else is recorded meanwhile (another reviewer's runtime failure).
+	if v.recovering && !v.done && !v.cancelled do v.blocked_on_json = v.recovery_json
 
 	// A hold is an overlay, applied last so a block answered while held (or a
 	// handoff, which clears nothing) leaves the hold standing: the task parks
@@ -297,6 +332,44 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 	}
 	v.state = derive_state(v, input)
 	return v
+}
+
+// undo_retroactive_done: the hub never records a recovery on a finished ticket,
+// so one that folds to done here got there because its reviewers were removed
+// afterwards (a submission with no reviewers is done). A recovery is not a way
+// round the review: the recorded phase stands.
+@(private = "file")
+undo_retroactive_done :: proc(v: ^Task_View, payload: string) {
+	if !v.done do return
+	v.done = false
+	v.in_review = payload_bool(payload, "in_review")
+}
+
+// clear_answered_block: an answered block resets the badges; a block that was
+// not a mere runtime failure also starts the review rounds over.
+@(private = "file")
+clear_answered_block :: proc(v: ^Task_View) {
+	infrastructure := is_agent_not_running_block(v.blocked_on_json)
+	v.blocked_on_json = ""
+	v.budget_exhausted = false
+	v.oscillating = false
+	if !infrastructure do v.review_rounds = 0
+}
+
+// clear_recovery is the answered reset for a finished recovery. Work continues
+// as a fresh non-counting attempt; a ticket in review keeps its submission, its
+// posted reviews and its rounds.
+@(private = "file")
+clear_recovery :: proc(v: ^Task_View) {
+	rounds := v.review_rounds
+	clear_answered_block(v)
+	v.recovering = false
+	v.recovery_json = ""
+	if v.in_review {
+		v.review_rounds = rounds
+		return
+	}
+	v.last_release = .Replaced
 }
 
 // hold_block is the blocked_on object of a held task. Temp-allocated.
@@ -406,7 +479,7 @@ derive_state :: proc(v: Task_View, input: Fold_Input) -> domain.Task_State {
 	if v.cancelled do return .Cancelled
 	if v.done do return .Done
 	if v.has_work_lease do return .In_Progress
-	if is_agent_not_running_block(v.blocked_on_json) do return .Backlog
+	if v.recovering || is_agent_not_running_block(v.blocked_on_json) || is_recovery_escalated_block(v.blocked_on_json) do return .Backlog
 	if v.in_review do return .In_Review
 	if v.published && input.deps_done && v.blocked_on_json == "" && input.kind == .Task do return .Ready
 	return .Backlog

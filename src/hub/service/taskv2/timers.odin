@@ -55,6 +55,9 @@ Timer_Kind :: enum {
 	// holder shows no activity for a window is nudged once, then reported to
 	// the coordinator. Never expires the lease. One pending timer per lease.
 	Lease_Stalled,              // key = lease_id,    armed = "" (activity is re-read on fire)
+	// Recovery_Check (recovery.odin): a system problem may need its automatic
+	// restart, recovery task or escalation. One pending timer per task.
+	Recovery_Check,             // key = task_id,     armed = "" (the task is re-read on fire)
 }
 
 Timer :: struct {
@@ -114,9 +117,9 @@ timers_arm :: proc(svc: ^Service, kind: Timer_Kind, key: string, due_ms: i64, ar
 		for timer in ts.heap do if timer.kind == kind && timer.key == key && timer.armed == armed && timer.due_ms <= due_ms do return
 	}
 	// Lease_Stalled is armed at grant, confirm, rebuild and by its own fire:
-	// keep exactly one per lease, at the earliest requested due time (a fire
+	// (Recovery_Check: at each block change and by its own fire) keep exactly one per key, at the earliest requested due time (a fire
 	// that finds recent activity re-arms itself for the later window).
-	if kind == .Lease_Stalled {
+	if kind == .Lease_Stalled || kind == .Recovery_Check {
 		for &timer, i in ts.heap do if timer.kind == kind && timer.key == key {
 			if due_ms < timer.due_ms {
 				timer.due_ms = due_ms
@@ -261,6 +264,7 @@ arm_task_timers :: proc(svc: ^Service, task: domain.Task) {
 	if task.state == .Done && task.kind == .Task && task.stage_key == "" {
 		timers_arm(svc, .Dependency_Stalled, string(task.task_id), now_ms(svc.clock) + DEPENDENCY_STALLED_SECONDS * 1000, "done")
 	}
+	arm_recovery_check(svc, task)
 	if hold, held := task_hold_object(task.blocked_on_json); held {
 		since := i64(jsonx.extract_int(hold, "since_ms", 0, true))
 		timers_arm(svc, .Hold_Stale, string(task.task_id), max(since + hold_stale_ms(svc), now_ms(svc.clock)), fmt.tprintf("%d", since))
@@ -381,6 +385,7 @@ fire_timer :: proc(svc: ^Service, t: Timer, now_ms: i64, jump_detected: bool) {
 	case .Coordinator_Idle_Completed, .Coordinator_Idle:
 		idle_stop, has_idle_stop = fire_coordinator_idle(svc, t, now_ms)
 		if has_idle_stop do r = .Acted
+	case .Recovery_Check:   r = fire_recovery_check(svc, &u, t)
 	case .Lease_Stalled:    r = fire_lease_stalled(svc, &u, t, now_ms)
 	}
 	if r == .Failed {
@@ -749,6 +754,7 @@ timer_thread_proc :: proc(t: ^thread.Thread) {
 		drain_instance_terminal_probes(svc)
 		drain_match_probe(svc)
 		drain_coordinator_wakes(svc)
+		drain_recovery_restarts(svc)
 		dbt.scope_end_background()
 		// Per-tick scratch (wake keys, JSON) lives on the temp allocator.
 		free_all(context.temp_allocator)

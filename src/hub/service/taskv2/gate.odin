@@ -195,7 +195,7 @@ user_attention :: proc(svc: ^Service, task: domain.Task) -> (kind: User_Attentio
 	if task.state == .In_Review && awaits_user_review(svc, task) {
 		return .Review, ("gate" if task.kind == .Gate else "review")
 	}
-	if ok, b := blocked_on_user(task); ok do return .Blocked, b
+	if ok, b := blocked_on_user(task); ok && !recovery_hides_block(svc, task) do return .Blocked, b
 	return .None, ""
 }
 
@@ -224,6 +224,8 @@ blocked_on_user :: proc(task: domain.Task) -> (bool, string) {
 	if len(raw) == 0 || domain.task_state_is_terminal(task.state) do return false, ""
 	kind := jsonx.extract_string(raw, "kind", "", true, context.temp_allocator)
 	if kind == "task" || kind == "coordinator" do return false, ""
+	// Waiting on its recovery task: the coordinator has it, not the user (A4).
+	if is_recovery_block(raw) do return false, ""
 	if is_agent_not_running_block(raw) do return true, "agent_not_running"
 	// A hold is an operator pause (coordinator/owner), not a question for the
 	// user, and task_answer refuses a held task: only a nested

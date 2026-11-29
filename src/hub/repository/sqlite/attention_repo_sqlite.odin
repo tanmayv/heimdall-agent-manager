@@ -22,6 +22,8 @@ new_attention_repository :: proc(impl: ^Attention_Repo_SQLite, conn: ^Conn) -> i
 		list_pending_memory_ids      = attention_list_pending_memory_ids_sqlite,
 		list_live_cards              = attention_list_live_cards_sqlite,
 		list_owners                  = attention_list_owners_sqlite,
+		list_settled_cards           = attention_list_settled_cards_sqlite,
+		delete_settled_card          = attention_delete_settled_card_sqlite,
 		list_cards                   = attention_list_cards_sqlite,
 		list_snoozed_cards           = attention_list_snoozed_cards_sqlite,
 		count                        = attention_count_sqlite,
@@ -147,7 +149,11 @@ attention_latest_actionable_message_sqlite :: proc(ctx: rawptr, owner_user_id: d
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(owner_user_id))
 	bind_text(stmt, 2, agent_instance_id)
-	if sqlite3_step(stmt) != SQLITE_ROW do return {}, false, 0, domain.Domain_Error{}
+	// Only DONE means "no actionable message"; the projector and the retention
+	// policy act on that answer, so a failed read must not look like it.
+	step_rc := sqlite3_step(stmt)
+	if step_rc == SQLITE_DONE do return {}, false, 0, domain.Domain_Error{}
+	if step_rc != SQLITE_ROW do return {}, false, 0, domain.domain_error(.Internal_Error, "actionable message lookup failed")
 	msg := message_from_stmt(stmt)
 
 	count_stmt: sqlite3_stmt = nil
@@ -228,6 +234,72 @@ attention_list_owners_sqlite :: proc(ctx: rawptr) -> ([]domain.User_ID, domain.D
 		if owner != "" do append(&out, domain.User_ID(owner))
 	}
 	return out[:], domain.Domain_Error{}
+}
+
+// ---- retention ----
+
+// SETTLED_CARD_WHERE repeats idx_cards_settled's condition word for word:
+// SQLite uses a partial index only when the query states its WHERE clause.
+@(private="file")
+SETTLED_CARD_WHERE :: ` status IN ('accepted', 'rejected', 'discarded', 'resolved')`
+
+// The index is named explicitly so a planner change cannot turn this bounded
+// page into a table scan under the transaction lock: without the index the
+// prepare fails and retention stops.
+ATTENTION_LIST_SETTLED_CARDS_SQL :: "SELECT card_id, owner_user_id, provider, kind, status, updated_at, source_marker FROM cards INDEXED BY idx_cards_settled WHERE" + SETTLED_CARD_WHERE + " AND updated_at < ? AND (updated_at, card_id) > (?, ?) ORDER BY updated_at, card_id LIMIT ?;"
+
+attention_list_settled_cards_sqlite :: proc(ctx: rawptr, cutoff, after_updated_at, after_id: string, limit: int) -> ([]iface.Settled_Card, domain.Domain_Error) {
+	impl, ok := attention_repo_open(ctx)
+	if !ok do return nil, not_open()
+	stmt: sqlite3_stmt = nil
+	query := ATTENTION_LIST_SETTLED_CARDS_SQL
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return nil, domain.domain_error(.Internal_Error, "failed to prepare settled card list")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, cutoff)
+	bind_text(stmt, 2, after_updated_at)
+	bind_text(stmt, 3, after_id)
+	sqlite3_bind_int64(stmt, 4, i64(limit))
+	out := make([dynamic]iface.Settled_Card)
+	for {
+		step_rc := sqlite3_step(stmt)
+		if step_rc == SQLITE_DONE do break
+		if step_rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "settled card list failed")
+		append(&out, iface.Settled_Card{
+			card_id       = domain.Card_ID(column_text(stmt, 0)),
+			owner_user_id = domain.User_ID(column_text(stmt, 1)),
+			provider      = column_text(stmt, 2),
+			kind          = column_text(stmt, 3),
+			status        = column_text(stmt, 4),
+			updated_at    = column_text(stmt, 5),
+			source_marker = column_text(stmt, 6),
+		})
+	}
+	return out[:], domain.Domain_Error{}
+}
+
+attention_delete_settled_card_sqlite :: proc(ctx: rawptr, card: iface.Settled_Card) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+
+	impl, ok := attention_repo_open(ctx)
+	if !ok do return false, not_open()
+	stmt: sqlite3_stmt = nil
+	query := "DELETE FROM cards WHERE card_id = ? AND status = ? AND updated_at = ? AND source_marker = ? AND" + SETTLED_CARD_WHERE + ";"
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return false, domain.domain_error(.Internal_Error, "failed to prepare settled card delete")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(card.card_id))
+	bind_text(stmt, 2, card.status)
+	bind_text(stmt, 3, card.updated_at)
+	bind_text(stmt, 4, card.source_marker)
+	step_rc, row_changes := step_changes(impl.conn.db, stmt)
+	if step_rc != SQLITE_DONE {
+		return false, domain.domain_error(.Internal_Error, "settled card delete failed")
+	}
+	return row_changes > 0, domain.Domain_Error{}
 }
 
 // ---- attention API reads ----

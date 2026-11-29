@@ -214,7 +214,11 @@ task_get_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID) -> (domain.Task, b
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return domain.Task{}, false, domain.domain_error(.Internal_Error, "failed to prepare task lookup")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(task_id))
-	if sqlite3_step(stmt) != SQLITE_ROW do return domain.Task{}, false, domain.domain_error(.Not_Found, "task not found")
+	// Not_Found is a fact callers act on (card projector, retention): only DONE
+	// means it, any other result is a failed read.
+	step_rc := sqlite3_step(stmt)
+	if step_rc == SQLITE_DONE do return domain.Task{}, false, domain.domain_error(.Not_Found, "task not found")
+	if step_rc != SQLITE_ROW do return domain.Task{}, false, domain.domain_error(.Internal_Error, "task lookup failed")
 	return task_from_stmt(stmt), true, domain.Domain_Error{}
 }
 

@@ -212,14 +212,14 @@ on_dispatch_failed :: proc(svc: ^Service, lease_id, detail: string) {
 
 // Explicit recovery of the exact blocked holder, including the pull-only
 // coordinator. Await readiness outside the transaction before clearing the card.
-start_blocked_task_instance :: proc(svc: ^Service, auth: contracts.Auth_Context, task: domain.Task, coord: domain.Agent_Instance) -> (bool, domain.Domain_Error) {
+start_blocked_task_instance :: proc(svc: ^Service, auth: contracts.Auth_Context, task: domain.Task, coord: domain.Agent_Instance, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil) -> (bool, domain.Domain_Error) {
 	started := false
 	start_err: domain.Domain_Error
 	if svc.agent_service == nil {
 		start_err = domain.domain_error(.Internal_Error, "agent launch service is unavailable")
 	} else {
 		row: domain.Agent_Instance
-		row, started, start_err = agent.start_instance_confirmed(svc.agent_service, auth, coord.agent_instance_id, .Coordinator_Dispatch)
+		row, started, start_err = agent.start_instance_confirmed(svc.agent_service, auth, coord.agent_instance_id, .Coordinator_Dispatch, guard_ctx, guard)
 		domain.agent_instance_destroy(&row)
 	}
 	u, ok, err := begin_uow(svc)

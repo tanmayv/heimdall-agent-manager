@@ -829,6 +829,9 @@ MIGRATION_278_EXTENSION_VERSION_SYNC :: #load("migrations/278_extension_version_
 MIGRATION_279_EXTENSION_VERSION_SYNC :: #load("migrations/279_extension_version_sync_0_5_100.sql", string)
 
 MIGRATION_280_EXTENSION_VERSION_SYNC :: #load("migrations/280_extension_version_sync_0_5_101.sql", string)
+MIGRATION_281_RECOVERY_DEPENDENCIES :: #load("migrations/281_recovery_dependencies.sql", string)
+
+MIGRATION_282_CARDS_SETTLED_INDEX :: #load("migrations/282_cards_settled_index.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1149,6 +1152,8 @@ migration_order :: [?]string {
 	"278_extension_version_sync_0_5_99.sql",
 	"279_extension_version_sync_0_5_100.sql",
 	"280_extension_version_sync_0_5_101.sql",
+	"281_recovery_dependencies.sql",
+	"282_cards_settled_index.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1760,6 +1765,8 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "281_recovery_dependencies.sql" do return strings.clone(MIGRATION_281_RECOVERY_DEPENDENCIES)
+	if name == "282_cards_settled_index.sql" do return strings.clone(MIGRATION_282_CARDS_SETTLED_INDEX)
 	if name == "280_extension_version_sync_0_5_101.sql" do return strings.clone(MIGRATION_280_EXTENSION_VERSION_SYNC)
 	if name == "279_extension_version_sync_0_5_100.sql" do return strings.clone(MIGRATION_279_EXTENSION_VERSION_SYNC)
 	if name == "278_extension_version_sync_0_5_99.sql" do return strings.clone(MIGRATION_278_EXTENSION_VERSION_SYNC)

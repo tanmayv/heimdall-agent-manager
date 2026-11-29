@@ -326,6 +326,7 @@ reconcile_task_placement_in_uow :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Cont
 		 }
 		}
 		failures = merged[:]
+		if len(failures) > 0 && recovery_enabled(svc) do timers_arm(svc, .Recovery_Check, string(task.task_id), now_ms(svc.clock) + RECOVERY_GRACE_SECONDS * 1000, "")
 		if len(failures) == 0 && !exists do return true, {}
 		body := placement_snapshot_json(failures)
 		if exists && old.body_json == body do return true, {}

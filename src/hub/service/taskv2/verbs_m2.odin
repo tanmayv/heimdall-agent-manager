@@ -614,6 +614,7 @@ task_reopen :: proc(svc: ^Service, task_in: domain.Task, actor: Actor) -> (domai
 	if guard:=task_control_precondition(svc,task,actor,"reopen");guard.code!=.None do return {},false,guard
 	if task.workflow_run_id != "" do return {}, false, domain.domain_error(.Conflict, "retry the whole workflow run rather than reopening a generated task", `{"code":"workflow_task_managed"}`)
 	if !domain.task_state_is_terminal(task.state) do return {}, false, domain.domain_error(.Conflict, "only a done or cancelled task can be reopened")
+	if task_is_recovery(task) do return {}, false, domain.domain_error(.Conflict, "a recovery task is never reopened", `{"code":"recovery_managed"}`)
 	u, uok, uerr := begin_uow(svc)
 	if !uok do return {}, false, uerr
     task, uok, uerr = iface.taskchain_get_task(svc.repo, task_in.task_id)
@@ -648,6 +649,7 @@ task_answer :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note: str
 	task := task_in
 	if guard:=task_control_precondition(svc,task,actor,"answer");guard.code!=.None do return {},false,guard
 	if strings.trim_space(task.blocked_on_json) == "" do return {}, false, domain.domain_error(.Conflict, "task is not blocked")
+	if is_recovery_block(task.blocked_on_json) do return {}, false, domain.domain_error(.Conflict, "task waits for its recovery task; finish or cancel that task", `{"code":"recovery_managed"}`)
 	if task_is_held(task) do return {}, false, domain.domain_error(.Conflict, "task is held; release it with `task release`")
 	u, uok, uerr := begin_uow(svc)
 	if !uok do return {}, false, uerr
@@ -662,9 +664,17 @@ task_answer :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note: str
         _, _ = end_uow(svc, &u, false)
         return {}, false, err
     }
+	// Re-read inside the unit of work: a recovery may have opened meanwhile.
+	if is_recovery_block(task.blocked_on_json) {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, domain.domain_error(.Conflict, "task waits for its recovery task; finish or cancel that task", `{"code":"recovery_managed"}`)
+	}
+	escalated := is_recovery_escalated_block(task.blocked_on_json)
 	p := json_begin()
 	if strings.trim_space(note) != "" do json_str(&p, "note", note)
-	_, _, rok, rerr := record_event(svc, &u, task, actor, EV_ANSWERED, json_end(&p))
+	answered, _, rok, rerr := record_event(svc, &u, task, actor, EV_ANSWERED, json_end(&p))
+	// Reviews posted while an escalated ticket was parked are decided now.
+	if rok && escalated do rok, rerr = recovery_regate_in_uow(svc, &u, answered, actor)
 	if rok do rok, rerr = after_chain_change(svc, &u, task.chain_id, task.owner_user_id, .Task_Updated)
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr
