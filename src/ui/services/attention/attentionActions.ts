@@ -34,14 +34,14 @@ const enc = encodeURIComponent;
  * (task.review) or, with `{note}`, Answer (task.answer) — checked server-side
  * against the card's guard, so a stale card never acts on a newer attempt.
  */
-export const acceptCard = (cardId: string, keepalive: boolean, body: { note?: string; expected_block?: string } = {}) =>
+export const acceptCard = (cardId: string, keepalive: boolean, body: { note?: string; expected_block?: string; expected_attempt_no?: number } = {}) =>
   send(`/cards/${enc(cardId)}/accept`, 'POST', body, keepalive);
 
 /**
  * Rejects the card's source: a memory proposal is rejected; a task review card
  * becomes Request changes with `{summary}` (a gate re-plans with it).
  */
-export const rejectCard = (cardId: string, keepalive: boolean, body: { summary?: string; findings?: unknown[] } = {}) =>
+export const rejectCard = (cardId: string, keepalive: boolean, body: { summary?: string; findings?: unknown[]; expected_attempt_no?: number } = {}) =>
   send(`/cards/${enc(cardId)}/reject`, 'POST', body, keepalive);
 
 export const snoozeCard = (cardId: string, until: string, keepalive: boolean) =>

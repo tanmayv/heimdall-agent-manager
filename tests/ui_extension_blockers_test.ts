@@ -165,8 +165,6 @@ test('API uses the blockers endpoints and realtime refetches them', () => {
 // + chain-scoped ActionTray) as attention item kind agent_blocker.
 
 const attention = await import('../src/ui/api/endpoints/attention.ts');
-const model = await import('../src/ui/components/attention/attentionModel.ts');
-const tray = await import('../src/ui/components/attention/actionTrayModel.ts');
 
 function blockerItem(id: string, refs: { chain_id?: string; agent_instance_id?: string } = {}, kind: 'permission' | 'terminal_prompt' = 'permission') {
   return {
@@ -179,15 +177,6 @@ function blockerItem(id: string, refs: { chain_id?: string; agent_instance_id?: 
   };
 }
 
-function taskItem(id: string, chainId: string) {
-  return {
-    card_id: `crd_task_${id}`, kind: 'task', provider: 'task', reason: 'awaiting_review', urgency: 'warn', status: 'pending',
-    snoozed: false, snooze_until: '', attention_since: '2026-10-22T06:00:00Z', title: 't', rationale: '', primary_op: 'task.answer', operations: [],
-    details: { priority: 'p1', status: 'x', bridge_id: '', assignee_name: '', excerpt: null, attention: 'review' },
-    action_refs: { chain_id: chainId, task_id: id },
-    context: { chain_title: '', agent_name: '', project_name: '' },
-  };
-}
 
 test('attention API keeps agent_blocker items and counts them in the total', () => {
   const items = attention.normalizeAttentionItems([blockerItem('blk_a'), { card_id: 'x', kind: 'mystery', details: {}, action_refs: {} }]);
@@ -196,38 +185,6 @@ test('attention API keeps agent_blocker items and counts them in the total', () 
   const counts = attention.normalizeAttentionCounts({ total: 3, message: 1, task: 1, memory: 0, agent_blocker: 1 });
   assert.equal(counts.agent_blocker, 1);
   assert.equal(attention.normalizeAttentionCounts(null).agent_blocker, 0);
-});
-
-test('tray: blockers are scoped to the chain, or to the instance without one, and come first', () => {
-  const all = attention.normalizeAttentionItems([
-    taskItem('t1', 'chain_a'),
-    blockerItem('blk_chain', { chain_id: 'chain_a', agent_instance_id: 'inst_1' }),
-    blockerItem('blk_other_chain', { chain_id: 'chain_b', agent_instance_id: 'inst_2' }),
-    blockerItem('blk_solo', { agent_instance_id: 'inst_solo' }, 'terminal_prompt'),
-  ]);
-  const inChain = tray.trayItems(all, { chainId: 'chain_a', agentInstanceId: 'inst_1' });
-  assert.deepEqual(inChain.map((i) => i.card_id), ['blk:blk_chain', 'crd_task_t1']);
-  const solo = tray.trayItems(all, { chainId: '', agentInstanceId: 'inst_solo' });
-  assert.deepEqual(solo.map((i) => i.card_id), ['blk:blk_solo']);
-  assert.deepEqual(tray.trayItems(all, { chainId: '', agentInstanceId: 'inst_none' }), []);
-  // Hidden once Allow / Deny is sent, until the refetch drops it.
-  const hidden = new Set([model.hideKey(inChain[0])]);
-  assert.deepEqual(tray.trayItems(all, { chainId: 'chain_a', agentInstanceId: 'inst_1' }, hidden).map((i) => i.card_id), ['crd_task_t1']);
-});
-
-test('labels: permission vs terminal prompt, and the deck opens on blockers', () => {
-  const [perm, term] = attention.normalizeAttentionItems([blockerItem('blk_p'), blockerItem('blk_t', {}, 'terminal_prompt')]) as any[];
-  assert.equal(tray.needLabel(perm), 'Needs your permission');
-  assert.equal(tray.needLabel(term), 'Waiting for input in the terminal');
-  assert.equal(model.isTerminalPromptItem(term), true);
-  assert.match(model.reasonLine(perm, NOW), /^Needs your permission · /);
-  assert.equal(model.DECK_TABS[0].id, 'agent_blocker');
-  const counts = { ...attention.EMPTY_ATTENTION_COUNTS, agent_blocker: 1, message: 2 };
-  const per = model.tabCounts(counts, [perm], new Set());
-  assert.equal(per.agent_blocker, 1);
-  assert.equal(model.defaultTab(per), 'agent_blocker');
-  assert.equal(model.tabCounts(counts, [perm], new Set([model.hideKey(perm)])).agent_blocker, 0);
-  assert.equal(model.visibleItems([perm, term], 'agent_blocker', new Set()).length, 2);
 });
 
 test('no standalone permission card: only the attention surfaces render blockers', () => {

@@ -20,7 +20,7 @@ function taskItem(id: string, extra: any = {}): any {
     attention_since: '2026-10-16T10:00:00Z', type: 'approve', headline: `Review ${id}`, gist: ['All tests pass.'], title: `Review ${id}`, rationale: 'Waiting on your review', primary_op: 'task.vote',
     operations: [{ op: 'task.vote', label: 'Approve' }],
     details: { priority: 'p1', status: 'in_validation', bridge_id: 'brg_x', assignee_name: 'soloist #3', excerpt: { author_name: 'soloist #3', body: 'All tests pass.', at: '2026-10-16T11:00:00Z' } },
-    action_refs: { chain_id: 'chain_secret_id', task_id: `task_secret_${id}` },
+    action_refs: { chain_id: 'chain_secret_id', task_id: `task_secret_${id}`, attempt_no: 2 },
     context: { chain_title: 'Attention work', agent_name: 'soloist #3', project_name: '' },
     ...extra,
   };
@@ -53,9 +53,9 @@ function jsonResponse(body: any) {
   return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(body), json: async () => body } as any;
 }
 
-type DeckHarness = { dom: any; store: any; scheduler: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; hits: string[]; writes: any[]; reveal: (cardId: string, visible: boolean) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
+type DeckHarness = { dom: any; store: any; scheduler: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; hits: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
 
-async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; page?: (url: URL, items: any[]) => any; tray?: boolean; controlledVisibility?: boolean } = {}) {
+async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; page?: (url: URL, items: any[]) => any; tray?: boolean; controlledVisibility?: boolean; gistOverflow?: boolean } = {}) {
   let items = initialItems;
   // hold() makes /attention responses wait until release(), to observe the deck mid-refetch.
   let gate: Promise<void> | null = null;
@@ -68,7 +68,7 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   const { act } = await import('react');
   const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
   const dom = new JSDOM('<!DOCTYPE html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/', pretendToBeVisual: true });
-  const observed = new Map<string, (visible: boolean) => void>();
+  const observed = new Map<string, (...visible: boolean[]) => void>();
   if (opts.controlledVisibility) {
     (dom.window as any).IntersectionObserver = class {
       key = '';
@@ -76,10 +76,14 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
       constructor(notify: (entries: Array<{ isIntersecting: boolean }>) => void) { this.notify = notify; }
       observe(node: HTMLElement) {
         this.key = node.dataset.debugId || '';
-        observed.set(this.key, (isIntersecting) => this.notify([{ isIntersecting }]));
+        observed.set(this.key, (...visible) => this.notify(visible.map((isIntersecting) => ({ isIntersecting }))));
       }
       disconnect() { observed.delete(this.key); }
     };
+  }
+  if (opts.gistOverflow) {
+    Object.defineProperty(dom.window.HTMLElement.prototype, 'scrollHeight', { get() { return this.parentElement?.id.endsWith('-gist') ? 180 : 0; } });
+    Object.defineProperty(dom.window.HTMLElement.prototype, 'clientHeight', { get() { return this.id.endsWith('-gist') ? 144 : 0; } });
   }
   const saved: any = {};
   for (const k of ['window', 'document', 'HTMLElement', 'Node', 'KeyboardEvent', 'IS_REACT_ACT_ENVIRONMENT']) saved[k] = (globalThis as any)[k];
@@ -108,7 +112,7 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
     if (init.body) writes.push(JSON.parse(init.body));
     if (url.pathname.endsWith('/accept') && (opts.acceptFailures || 0) > 0) {
       opts.acceptFailures! -= 1;
-      return { ok: false, status: 409, text: async () => JSON.stringify({ error: { message: 'Bridge refused: credentials missing' } }) };
+      return { ok: false, status: 409, text: async () => JSON.stringify({ error: { message: 'the task attempt changed; reload the card' } }) };
     }
     if (url.pathname.endsWith('/attention')) {
       if (gate) await gate;
@@ -151,7 +155,7 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
     await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
     await run({
       dom, store, scheduler, act, hits, writes,
-      reveal: (cardId, visible) => observed.get(`attention-card-${cardId}`)?.(visible),
+      reveal: (cardId, ...visible) => observed.get(`attention-card-${cardId}`)?.(...visible),
       setOpen: async (open: boolean) => {
         await act(async () => { render(open); });
         await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
@@ -393,7 +397,7 @@ test('request changes sends a preset without a typed comment', async () => {
     await click(h, 'Request changes');
     await click(h, 'Address the risks');
     assert.ok(h.hits.some((hit) => hit.endsWith('/reject')));
-    assert.deepEqual(h.writes.at(-1), { summary: 'Address the risks' });
+    assert.deepEqual(h.writes.at(-1), { summary: 'Address the risks', expected_attempt_no: 2 });
   });
 });
 
@@ -450,16 +454,23 @@ test('locked screenshots are masked and never launch an artifact request', async
   });
 });
 
-test('expanded tool input uses the agent-scoped snapshot and removes internal IDs', async () => {
-  const item = { card_id: 'blk:permission', kind: 'agent_blocker', type: 'allow', headline: 'Allow this action?', gist: ['Check the tool input if needed.'],
-    reason: 'permission', action_refs: { agent_instance_id: 'inst_test', blocker_id: 'blk_test' }, context: {} };
+test('permission preview does not fetch details and its scoped expansion preserves the command', async () => {
+  const line = '  git reset --hard 1a2b3c4 -- task_runner  dir_name';
+  const item = { card_id: 'blk:permission', kind: 'agent_blocker', type: 'allow',
+    headline: 'Allow this action?', gist: ['Check the tool input if needed.'],
+    reason: 'permission', tool_input_preview: line,
+    tool_input_preview_incomplete: true, action_refs: { agent_instance_id: 'inst_test', blocker_id: 'blk_test' }, context: {} };
   await withDeck([item], async (h) => {
     assert.equal(h.hits.some((hit) => hit.endsWith('/blockers')), false);
+    assert.equal(h.q('pre').textContent, line, 'first line preserves the hash, names and whitespace');
+    assert.match(h.text(), /Preview only/);
     await click(h, 'Show tool input');
     assert.ok(h.hits.some((hit) => hit.endsWith('/agent-instances/inst_test/blockers')));
-    assert.match(h.text(), /Inspect status/);
-    assert.doesNotMatch(h.text(), /inst_private|inst_test|blk_test/);
-  }, { routes: { '/blockers': { blockers: [{ blocker_id: 'blk_test', kind: 'permission', tool_name: 'Bash', input: { command: 'Inspect status\ninst_private' } }] } } });
+    assert.equal(h.q('pre').textContent, line + '\n  cmd --owner=[id]');
+    assert.match(h.text(), /references are masked/);
+    assert.ok(button(h, 'Open agent chat'));
+    assert.doesNotMatch(h.text(), /inst_test|blk_test/);
+  }, { routes: { '/blockers': { blockers: [{ blocker_id: 'blk_test', kind: 'permission', tool_name: 'Bash', input: { command: line + '\n  cmd --owner=inst_test' } }] } } });
 });
 
 test('a superseded message stops offering the old option before the list changes', async () => {
@@ -493,7 +504,7 @@ test('only the visible unlocked card loads thumbnails, which enlarge in an Escap
     assert.equal(h.dom.window.document.querySelectorAll('[role="dialog"]').length, 1);
     assert.equal(h.closed(), 0);
     assert.equal(h.dom.window.document.activeElement, open);
-    await h.act(async () => h.reveal(a.card_id, false));
+    await h.act(async () => h.reveal(a.card_id, true, false));
     assert.equal(h.q('[aria-label="Enlarge screenshot 1"]'), null);
   }, { unlocked: true, controlledVisibility: true, routes: {
     '/artifacts/art_visible': { kind: 'image', content_type: 'image/svg+xml' },
@@ -516,4 +527,61 @@ test('named links route to an owned related ticket, artifact and chat without di
     await click(h, 'Coordination');
     assert.equal(h.dom.window.location.hash, '#/conversations/inst_chat');
   }, { routes: { '/chats': [{ conversation_id: 'chat_named', agent_instance_id: 'inst_chat' }] } });
+});
+
+test('deferred approval echoes the displayed attempt and a stale response restores the card', async () => {
+  await withDeck([taskItem('guard')], async (h) => {
+    await click(h, 'Approve');
+    assert.doesNotMatch(h.text(), /Review guard/);
+    await h.act(async () => { await h.scheduler.flushAll(false); });
+    assert.deepEqual(h.writes.at(-1), { expected_attempt_no: 2 });
+    assert.match(h.text(), /Review guard/);
+    assert.match(h.scheduler.getSnapshot().error, /attempt changed/);
+  }, { acceptFailures: 1 });
+});
+
+test('the Request changes modal keeps the attempt seen before a refetch', async () => {
+  const item = taskItem('version');
+  await withDeck([item], async (h) => {
+    await click(h, 'Request changes');
+    h.serve([{ ...item, headline: 'New attempt is ready', action_refs: { ...item.action_refs, attempt_no: 3 } }]);
+    const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+    await h.act(async () => { h.store.dispatch(heimdallApi.util.invalidateTags([{ type: 'Attention', id: 'ALL' }])); });
+    assert.match(h.text(), /New attempt is ready/);
+    await click(h, 'Clarify the recommendation');
+    assert.deepEqual(h.writes.at(-1), { summary: 'Clarify the recommendation', expected_attempt_no: 2 });
+  });
+});
+
+test('long gist wraps and reveals any clipped rows without losing the third line', async () => {
+  const gist = ['A'.repeat(119) + '.', 'B'.repeat(119) + '.', 'C'.repeat(119) + '.'];
+  await withDeck([taskItem('long', { gist })], async (h) => {
+    const target = button(h, 'Read full gist');
+    assert.equal(target?.getAttribute('aria-expanded'), 'false');
+    await click(h, 'Read full gist');
+    assert.equal(button(h, 'Show less')?.getAttribute('aria-expanded'), 'true');
+    const lines = h.q('#attention-card-crd_task_long-gist').querySelectorAll('p');
+    assert.deepEqual(Array.from(lines).map((node: any) => node.textContent), gist);
+    assert.ok(Array.from(lines).every((node: any) => !node.classList.contains('truncate')));
+  }, { gistOverflow: true });
+});
+
+test('a memory pick leaves the group open and refreshes after a partial batch success', async () => {
+  const a = memoryItem('pick-a', { memory_group: 'chain_secret_id' });
+  const b = memoryItem('pick-b', { memory_group: 'chain_secret_id' });
+  const c = memoryItem('pick-c', { memory_group: 'chain_secret_id' });
+  await withDeck([a, b, c], async (h) => {
+    await click(h, 'Open to pick');
+    await h.act(async () => h.q(`[data-debug-id="attention-memory-approve-${a.card_id}"]`).click());
+    assert.ok(h.q('[data-debug-id="attention-card-crd_mem_mem_secret_pick-b-dialog-memories"]'));
+    assert.ok(!h.q(`[data-debug-id="attention-memory-approve-${a.card_id}"]`));
+    await h.act(async () => h.dom.window.document.activeElement.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+  });
+  await withDeck([a, b], async (h) => {
+    const before = h.hits.filter((hit) => hit.includes('/attention?')).length;
+    await click(h, 'Approve all');
+    assert.ok(h.hits.filter((hit) => hit.includes('/attention?')).length > before);
+    assert.match(h.text(), /Remember pick-a/);
+    assert.doesNotMatch(h.text(), /Remember pick-b/);
+  }, { acceptFailures: 1 });
 });

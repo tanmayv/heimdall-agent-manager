@@ -17,7 +17,6 @@ import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
 import { useArtifactPreview } from '../ArtifactAttachmentPreview';
 import { messageOptionsEligible, visibleMessageOptions } from '../chat/types';
-import { summarizePermissionInput } from '../extension/permissionCardModel';
 import { DecryptedMarkdown, useDecryptedText } from '../vault';
 import { BLOCKER_RESOLVE_CONFIRM_MS } from './AgentBlockerCard';
 import { AttentionComposer, type ComposerSubmit } from './AttentionComposer';
@@ -35,7 +34,7 @@ function useVisible() {
   useEffect(() => {
     if (!node.current) return;
     if (!('IntersectionObserver' in window)) { setVisible(true); return; }
-    const observer = new window.IntersectionObserver(([entry]) => setVisible(Boolean(entry?.isIntersecting)));
+    const observer = new window.IntersectionObserver((entries) => setVisible(Boolean(entries.at(-1)?.isIntersecting)));
     observer.observe(node.current);
     return () => observer.disconnect();
   }, []);
@@ -89,14 +88,71 @@ function Plan({ chainId, plan, onClose }: { chainId: string; plan: AttentionPlan
   );
 }
 
-function BlockerInput({ item }: { item: AttentionBlockerItem }) {
-  const query = useGetAgentBlockersQuery(item.action_refs.agent_instance_id);
-  const blocker = query.currentData?.blockers.find((row) => row.blocker_id === item.action_refs.blocker_id);
-  const raw = blocker ? summarizePermissionInput(blocker.tool_name, blocker.input).text || blocker.summary : '';
-  const refs = Object.values(item.action_refs);
-  const lines = raw.split(/\r?\n/).map((line) => cardText(line, 400, refs)).filter(Boolean);
-  if (!blocker) return <p role="status" className="text-sm text-muted">{query.isFetching ? 'Loading tool input…' : 'Tool input is no longer available.'}</p>;
-  return <p className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface p-2 font-mono text-xs text-primary">{lines.join('\n') || 'No displayable tool input.'}</p>;
+function Gist({ lines, debug }: { lines: string[]; debug: string }) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const [expand, setExpand] = useState(false);
+  const [overflow, setOverflow] = useState(false);
+  useEffect(() => {
+    const box = viewport.current;
+    const body = content.current;
+    if (!box || !body || expand) return;
+    const measure = () => setOverflow(body.scrollHeight > box.clientHeight);
+    measure();
+    if (!window.ResizeObserver) return;
+    const observer = new window.ResizeObserver(measure);
+    observer.observe(box);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, [expand, lines.join('\n')]);
+  return (
+    <div className="text-sm leading-5 text-muted">
+      <div ref={viewport} id={`${debug}-gist`} className={expand ? '' : 'max-h-36 overflow-hidden'}>
+        <div ref={content} className="break-words">{lines.map((line, i) => <p key={i}>{line}</p>)}</div>
+      </div>
+      {overflow || expand ? <Button size="sm" variant="ghost" data-debug-id={`${debug}-gist-toggle`}
+        aria-expanded={expand} aria-controls={`${debug}-gist`} onClick={() => setExpand(!expand)}>{expand ? 'Show less' : 'Read full gist'}</Button> : null}
+    </div>
+  );
+}
+
+function maskToolRefs(text: string, refs: readonly unknown[]): string {
+  return refs.reduce<string>((out, value) =>
+    typeof value === 'string' && value.length >= 5 ? out.replaceAll(value, '[id]') : out, text);
+}
+
+function BlockerInput({ item, expanded, onToggle, onOpen, blocker, loading, debug }: {
+  item: AttentionBlockerItem;
+  expanded: boolean;
+  onToggle: () => void;
+  onOpen: () => void;
+  blocker?: { agent_id: string; input: Record<string, unknown> };
+  loading: boolean;
+  debug: string;
+}) {
+  const refs = [item.card_id, blocker?.agent_id, ...Object.values(item.action_refs)];
+  const preview = maskToolRefs(item.tool_input_preview || '', refs);
+  const input = blocker?.input;
+  let details = '';
+  if (input) {
+    // Keep command whitespace and operands verbatim. Any other arguments remain
+    // available as structured text, rather than being omitted by a summary.
+    const { command, ...rest } = input;
+    const args = Object.keys(rest).length ? JSON.stringify(rest, null, 2) : '';
+    details = maskToolRefs(typeof command === 'string' ? [command, args].filter(Boolean).join('\n\n') : JSON.stringify(input, null, 2), refs);
+  }
+  const incomplete = !preview || item.tool_input_preview_incomplete;
+  return (
+    <div className="space-y-1">
+      {!expanded && preview ? <pre className="whitespace-pre-wrap break-words rounded-lg bg-surface p-2 text-xs text-primary">{preview}</pre> : null}
+      {!expanded && incomplete ? <p className="text-xs text-muted">{preview ? 'Preview only. Expand to see the full tool input.' : 'Expand to see the tool input before allowing.'}</p> : null}
+      <Button size="sm" variant="ghost" aria-expanded={expanded} data-debug-id={`${debug}-tool-input`} onClick={onToggle}>{expanded ? 'Hide tool input' : 'Show tool input'}</Button>
+      {expanded && details.includes('[id]') ? <p className="text-xs text-muted">Hub references are masked here. Open the agent chat to see them.</p> : null}
+      {expanded && blocker ? <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface p-2 text-xs text-primary">{details}</pre> : null}
+      {expanded && !blocker ? <p role="status" className="text-sm text-muted">{loading ? 'Loading tool input…' : 'Tool input is no longer available.'}</p> : null}
+      {(expanded || incomplete || preview.includes('[id]')) ? <Button size="sm" variant="ghost" data-debug-id={`${debug}-tool-open-chat`} onClick={onOpen}>Open agent chat</Button> : null}
+    </div>
+  );
 }
 
 /** The same card, actions and inline image affordances in either surface. */
@@ -112,6 +168,7 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
   const { node, visible } = useVisible();
   const [panel, setPanel] = useState<Panel>(null);
   const [other, setOther] = useState(false);
+  const [changesAttempt, setChangesAttempt] = useState<number>();
   const [menu, setMenu] = useState(false);
   const [plan, setPlan] = useState<AttentionPlanRef | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -124,6 +181,11 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
   const unlocked = useSelector(selectIsVaultUnlocked);
   const dispatch = useDispatch<any>();
   const task = item.kind === 'task' ? item : null;
+  const attempt = task?.action_refs.attempt_no;
+  const reviewAttempt = typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : undefined;
+  const permission = item.kind === 'agent_blocker' && item.reason === 'permission' ? item : null;
+  const blockerQuery = useGetAgentBlockersQuery(permission?.action_refs.agent_instance_id || '', { skip: !permission || !expanded });
+  const blocker = blockerQuery.currentData?.blockers.find((row) => row.blocker_id === permission?.action_refs.blocker_id);
   const message = item.kind === 'message' ? item : null;
   const conversationId = message?.action_refs.conversation_id ?? '';
   // Share the newest canonical page with the chat pane so opening the tray
@@ -147,12 +209,13 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
   const shots = [...new Set([...shotRefs, ...attachments].filter((id): id is string => typeof id === 'string' && /^art_[a-z0-9_-]+$/i.test(id)))].slice(0, 3);
   const kind = item.type ?? (item.kind === 'agent_blocker' ? 'allow' : item.kind === 'message' ? 'answer' : item.kind === 'memory' ? 'approve' : 'fix');
   const links = namedLinks(item);
-  const setDialog = (next: Panel) => { setOther(false); setPanel(next); setError(''); };
-  const invalidate = () => dispatch(heimdallApi.util.invalidateTags([
+  const setDialog = (next: Panel) => { setOther(false); setPanel(next); setError(''); if (next === 'changes') setChangesAttempt(reviewAttempt); };
+  const invalidate = (refreshAttention = false) => dispatch(heimdallApi.util.invalidateTags([
     { type: 'Cards', id: 'LIST' }, { type: 'Task', id: 'LIST' }, { type: 'Chain', id: 'LIST' },
+    ...(refreshAttention ? [{ type: 'Attention' as const, id: 'ALL' }] : []),
   ]));
 
-  const run = async (operation: () => Promise<unknown>, rows: AttentionItem[] = [item]) => {
+  const run = async (operation: () => Promise<unknown>, rows: AttentionItem[] = [item], keepPanel = false) => {
     if (pending.current) return;
     pending.current = true;
     setBusy(true);
@@ -160,8 +223,8 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
     try {
       await operation();
       for (const row of rows) scheduler.settle(hideKey(row));
-      invalidate();
-      setPanel(null);
+      if (rows.length) invalidate();
+      if (!keepPanel) setPanel(null);
       return true;
     } catch {
       setError('Could not complete the action. Try again or open the source.');
@@ -222,8 +285,10 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
   const submit = async ({ text, attachments }: ComposerSubmit) => {
     const body = appendArtifactLinks(text, attachments.map((attachment) => attachment.link)).trim();
     const sent = await run(async () => {
-      if (panel === 'changes') await rejectCard(item.card_id, false, { summary: body });
-      else if (task) await acceptCard(item.card_id, false, { note: body, expected_block: task.action_refs.block_id });
+      if (panel === 'changes') {
+        if (changesAttempt === undefined) throw new Error('Missing review attempt');
+        await rejectCard(item.card_id, false, { summary: body, expected_attempt_no: changesAttempt });
+      } else if (task) await acceptCard(item.card_id, false, { note: body, expected_block: task.action_refs.block_id });
       else if (message && messageActive && conversationOptionsRevision(conversationId) === revision) {
         await reply(message, text || body, attachments.map((attachment) => attachment.id));
       } else throw new Error('Question changed');
@@ -236,18 +301,19 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
       await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision }).unwrap();
     }).then((sent) => { if (sent) scheduler.recheckAfter(hideKey(item), BLOCKER_RESOLVE_CONFIRM_MS); });
   };
-  const batch = async (rows: AttentionItem[], action: (row: AttentionItem) => Promise<void>) => {
+  const batch = async (rows: AttentionItem[], action: (row: AttentionItem) => Promise<void>, keepPanel = false) => {
     // Each member has its own guard. Keep any failed member available to retry.
     await run(async () => {
       const results = await Promise.allSettled(rows.map(async (row) => {
         await action(row);
         scheduler.settle(hideKey(row));
       }));
+      if (results.some((result) => result.status === 'fulfilled')) invalidate(true);
       if (results.some((result) => result.status === 'rejected')) throw new Error('A proposal changed');
-    }, []);
+    }, [], keepPanel);
   };
   const decideMemories = async (rows: AttentionItem[], approve: boolean) => {
-    await batch(rows, (row) => approve ? acceptCard(row.card_id, false) : rejectCard(row.card_id, false));
+    await batch(rows, (row) => approve ? acceptCard(row.card_id, false) : rejectCard(row.card_id, false), panel === 'memories');
   };
 
   return (
@@ -258,7 +324,7 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
           <CardName key={item.sealed_title || item.headline} value={item.sealed_title || item.headline} refs={refs} fallback="Needs your attention" />}
       </h3>
       {grouped ? <p className="line-clamp-3 text-sm text-muted">Save all proposals, or open the group to pick one at a time.</p> :
-        <div className="line-clamp-3 break-words text-sm leading-5 text-muted">{gist.map((line, i) => <p className="truncate" key={i}>{line}</p>)}</div>}
+        <Gist lines={gist} debug={debug} />}
       {item.plan_stale ? <p role="status" className="text-sm text-warning">The plan changed. Ask for a new plan review before approving.</p> : null}
       {visible && shots.length ? <div aria-label="Screenshots" className="flex flex-wrap gap-1.5">{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} />)}</div> : null}
       {links.length > 0 && !grouped ? (
@@ -267,17 +333,13 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
           {(item.plan_count ?? 0) > 1 ? <span className="text-xs text-muted">{item.plan_count} plans{item.plan_count! > 3 ? ' · More in the ticket' : ''}</span> : null}
         </div>
       ) : null}
-      {item.kind === 'agent_blocker' && item.reason === 'permission' ? (
-        <div className="space-y-1">
-          <Button size="sm" variant="ghost" aria-expanded={expanded} data-debug-id={`${debug}-tool-input`} onClick={() => setExpanded(!expanded)}>{expanded ? 'Hide tool input' : 'Show tool input'}</Button>
-          {expanded ? <BlockerInput item={item} /> : null}
-        </div>
-      ) : null}
+      {permission ? <BlockerInput item={permission} expanded={expanded} onToggle={() => setExpanded(!expanded)} onOpen={openSource}
+        blocker={blocker} loading={blockerQuery.isFetching} debug={debug} /> : null}
       <div className="flex flex-wrap items-center gap-2">
         {task && kind === 'approve' ? (
           <>
-            <Button variant="primary" disabled={busy || item.plan_stale} data-debug-id={`${debug}-approve`} onClick={() => schedule('Approved', (k) => acceptCard(item.card_id, k))}>Approve</Button>
-            <Button disabled={busy} data-debug-id={`${debug}-changes`} onClick={() => setDialog('changes')}>Request changes</Button>
+            <Button variant="primary" disabled={busy || item.plan_stale || reviewAttempt === undefined} data-debug-id={`${debug}-approve`} onClick={() => schedule('Approved', (k) => acceptCard(item.card_id, k, { expected_attempt_no: reviewAttempt }))}>Approve</Button>
+            <Button disabled={busy || reviewAttempt === undefined} data-debug-id={`${debug}-changes`} onClick={() => setDialog('changes')}>Request changes</Button>
           </>
         ) : null}
         {task && (kind === 'answer' || (kind === 'fix' && item.primary_op === 'task.answer')) ? (
@@ -301,7 +363,7 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
         ) : null}
         {item.kind === 'agent_blocker' ? item.reason === 'permission' ? (
           <>
-            <Button variant="primary" disabled={busy} data-debug-id={`${debug}-allow`} onClick={() => decide('allow')}>Allow</Button>
+            <Button variant="primary" disabled={busy || !(permission?.tool_input_preview || blocker)} data-debug-id={`${debug}-allow`} onClick={() => decide('allow')}>Allow</Button>
             <Button disabled={busy} data-debug-id={`${debug}-deny`} onClick={() => decide('deny')}>Deny</Button>
           </>
         ) : <Button data-debug-id={`${debug}-terminal`} onClick={openSource}>{item.reason === 'startup' ? 'Open agent' : 'Open terminal'}</Button> : null}
@@ -328,7 +390,7 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
                 ? void batch(members, (row) => snoozeCard(row.card_id, toHubTimestamp(preset.until), false))
                 : schedule(`Snoozed · ${preset.label.toLowerCase()}`, (k) => snoozeCard(item.card_id, toHubTimestamp(preset.until), k))}>{preset.label}</Button>)}</div> : null}
             {panel === 'changes' && !other ? <div className="grid gap-2">{REASONS.map((reason, i) =>
-              <Button key={reason} disabled={busy} data-debug-id={`${debug}-reason-${i}`} onClick={() => void run(() => rejectCard(item.card_id, false, { summary: reason }))}>{reason}</Button>)}
+              <Button key={reason} disabled={busy || changesAttempt === undefined} data-debug-id={`${debug}-reason-${i}`} onClick={() => void run(() => rejectCard(item.card_id, false, { summary: reason, expected_attempt_no: changesAttempt }))}>{reason}</Button>)}
               <Button disabled={busy} data-debug-id={`${debug}-reason-other`} onClick={() => setOther(true)}>Other reason…</Button>
             </div> : null}
             {panel === 'answer' || panel === 'reply' || (panel === 'changes' && other) ?

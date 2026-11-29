@@ -4,7 +4,7 @@ import { Button, Icon } from '@ui';
 import { heimdallApi } from '../../api/heimdallApi';
 import type { AttentionItem, AttentionTaskItem } from '../../api/endpoints/attention';
 import { attentionScheduler, type ActionScheduler } from '../../services/attention/actionScheduler';
-import { acceptCard, rejectCard } from '../../services/attention/attentionActions';
+import { acceptCard } from '../../services/attention/attentionActions';
 import { hideKey } from './attentionModel';
 import { TRAY_MODE_COPY, needYouLabel, type TrayModeKind, type TrayScope } from './actionTrayModel';
 import { AttentionList } from './AttentionList';
@@ -26,8 +26,7 @@ export function useActionTrayItems(scope: TrayScope, { skip = false, scheduler =
 export function useSendTrayMode(scheduler: ActionScheduler = attentionScheduler) {
   const dispatch = useDispatch<any>();
   return useCallback(async (item: AttentionTaskItem, kind: TrayModeKind, text: string): Promise<string> => {
-    if (kind === 'answer') await acceptCard(item.card_id, false, { note: text, expected_block: item.action_refs.block_id });
-    else await rejectCard(item.card_id, false, { summary: text });
+    await acceptCard(item.card_id, false, { note: text, expected_block: item.action_refs.block_id });
     scheduler.settle(hideKey(item));
     dispatch(heimdallApi.util.invalidateTags([
       { type: 'Cards', id: 'LIST' }, { type: 'Task', id: 'LIST' }, { type: 'Chain', id: 'LIST' },

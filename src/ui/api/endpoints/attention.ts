@@ -131,6 +131,8 @@ type AttentionItemBase = {
   plan_refs?: AttentionPlanRef[];
   plan_count?: number;
   plan_stale?: boolean;
+  tool_input_preview?: string;
+  tool_input_preview_incomplete?: boolean;
   link_task_chains?: Record<string, string>;
   memory_group?: string;
   card_id: string;

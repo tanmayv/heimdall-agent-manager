@@ -75,6 +75,8 @@ Attention_Item :: struct {
 	plan_count: int,
 	plan_stale: bool,
 	sealed_title: string, // opaque task or memory title, never plaintext
+	tool_input_preview: string,
+	tool_input_preview_incomplete: bool,
 	link_task_chains: map[string]string, // owned task-link routes, never display text
 	memory_group: string, // stable across pages; member IDs remain in action_refs
 }
@@ -256,7 +258,8 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 		return string(v)
 	}
 	input := "{}"
-	if in_obj, ok := obj["input"].(json.Object); ok {
+	in_obj, has_input := obj["input"].(json.Object)
+	if has_input {
 		if bytes, merr := json.marshal(in_obj, allocator = context.temp_allocator); merr == nil do input = string(bytes)
 	}
 	tool_name, summary, created_at := text(obj, "tool_name"), text(obj, "summary"), text(obj, "created_at")
@@ -279,6 +282,10 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 	strings.write_string(&r, `","blocker_id":"`); contracts.write_json_string(&r, blk.blocker_id)
 	strings.write_string(&r, `"}`)
 
+	preview, preview_incomplete := "", true
+	if is_permission && has_input {
+		preview, preview_incomplete = attention_tool_preview(in_obj, {blk.agent_instance_id, blk.chain_id, blk.blocker_id, text(obj, "agent_id")})
+	}
 	title := summary
 	if title == "" do title = tool_name if is_permission && tool_name != "" else "Waiting for input in the terminal"
 	return Attention_Item{
@@ -294,6 +301,8 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 			details_json = strings.to_string(d),
 			action_refs_json = strings.to_string(r),
 		},
+		tool_input_preview = preview,
+		tool_input_preview_incomplete = is_permission && preview_incomplete,
 		reason = ATTENTION_REASON_PERMISSION if is_permission else ATTENTION_REASON_TERMINAL_PROMPT if blk.kind == agent_service.AGENT_BLOCKER_KIND_TERMINAL_PROMPT else "startup",
 		// The agent is stalled until someone answers: always top of the deck.
 		urgency = ATTENTION_URGENCY_ERROR,

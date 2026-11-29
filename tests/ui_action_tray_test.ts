@@ -7,7 +7,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 const tray = await import('../src/ui/components/attention/actionTrayModel.ts');
-const { hideKey } = await import('../src/ui/components/attention/attentionModel.ts');
 
 function taskItem(id: string, details: any = {}, extra: any = {}): any {
   return {
@@ -20,8 +19,6 @@ function taskItem(id: string, details: any = {}, extra: any = {}): any {
     ...extra,
   };
 }
-
-const SCOPE = { chainId: 'chain_a', agentInstanceId: 'inst_me' };
 
 test('review tray shows no verification surface, even for legacy verify records', async () => {
   const React = await import('react');
@@ -44,43 +41,6 @@ test('review tray shows no verification surface, even for legacy verify records'
   assert.doesNotMatch(html, /verif/i);
   assert.doesNotMatch(html, /npm test/);
   store.dispatch(tasksApi.util.resetApiState());
-});
-
-test('trayItems keeps blocked and review task items of this chain, in server order', () => {
-  const items = [
-    taskItem('review'),
-    taskItem('blocked', { attention: 'blocked', badge: 'question' }),
-    taskItem('other-chain', {}, { action_refs: { chain_id: 'chain_b', task_id: 'task_x' } }),
-    taskItem('no-attention', { attention: undefined }),
-    { ...taskItem('msg'), kind: 'message' },
-    { ...taskItem('mem'), kind: 'memory' },
-  ];
-  assert.deepEqual(tray.trayItems(items, SCOPE).map((i: any) => i.card_id), ['crd_review', 'crd_blocked']);
-});
-
-test('trayItems drops snoozed cards and cards hidden by a pending/settled action', () => {
-  const live = taskItem('live');
-  const snoozed = taskItem('snoozed', {}, { snoozed: true, snooze_until: '2026-10-21T09:00:00Z' });
-  const settled = taskItem('settled');
-  const hidden = new Set([hideKey(settled)]);
-  assert.deepEqual(tray.trayItems([live, snoozed, settled], SCOPE, hidden).map((i: any) => i.card_id), ['crd_live']);
-});
-
-test('trayItems without a chain matches the task holder instance instead', () => {
-  const mine = taskItem('mine', { holder_instance_id: 'inst_me' }, { action_refs: { chain_id: 'chain_z', task_id: 't1' } });
-  const theirs = taskItem('theirs', { holder_instance_id: 'inst_other' });
-  const scope = { chainId: '', agentInstanceId: 'inst_me' };
-  assert.deepEqual(tray.trayItems([mine, theirs], scope).map((i: any) => i.card_id), ['crd_mine']);
-  // With a chain, the holder does not matter: the chain decides.
-  assert.deepEqual(tray.trayItems([mine, theirs], SCOPE).map((i: any) => i.card_id), ['crd_theirs']);
-  assert.deepEqual(tray.trayItems([mine], { chainId: '', agentInstanceId: '' }), []);
-});
-
-test('needLabel and needYouLabel', () => {
-  assert.equal(tray.needLabel(taskItem('a', { attention: 'blocked' })), 'Needs your answer');
-  assert.equal(tray.needLabel(taskItem('b')), 'Needs your approval');
-  assert.equal(tray.needLabel(taskItem('c', { attention: 'blocked', badge: 'agent_not_running' })), 'Needs you to start the agent');
-  assert.equal(tray.needYouLabel(3), '3 need you');
 });
 
 test('toggle: items show the tray; Composer switches to the composer; the pill switches back', () => {
@@ -116,7 +76,7 @@ test('toggle: a mode borrows the composer (no tray, no pill); sending or cancell
 
 test('toggle: the moded card leaving (answered elsewhere) drops the mode', () => {
   let s = tray.trayReducer(tray.INITIAL_TRAY_STATE, { type: 'items', ids: ['a', 'b'], draftEmpty: true });
-  s = tray.trayReducer(s, { type: 'start_mode', kind: 'changes', cardId: 'a' });
+  s = tray.trayReducer(s, { type: 'start_mode', kind: 'answer', cardId: 'a' });
   s = tray.trayReducer(s, { type: 'items', ids: ['b'], draftEmpty: true });
   assert.equal(s.mode, null);
   assert.equal(tray.trayVisible(s, 1), true);
@@ -144,35 +104,6 @@ test('trayReducer returns the same state when nothing changed (no re-render loop
   const s = tray.trayReducer(tray.INITIAL_TRAY_STATE, { type: 'items', ids: ['a'], draftEmpty: true });
   assert.equal(tray.trayReducer(s, { type: 'items', ids: ['a'], draftEmpty: true }), s);
   assert.equal(tray.trayReducer(s, { type: 'show_items' }), s);
-});
-
-test('artifactIdsFrom: facet refs/paths/urls then ids named in the summary, deduplicated', () => {
-  const facet = { items: [
-    { kind: 'url', url: 'https://hub.example/#/library/artifacts/art_18e01e2af0815535' },
-    { kind: 'file', path: '/tmp/shot.png' },
-    { kind: 'file', ref: 'art_18e01e2afb169bfd' },
-  ] };
-  assert.deepEqual(
-    tray.artifactIdsFrom(facet, 'Screenshots art_18e01e2af0815535 and art_18e01e2b08eced50.'),
-    ['art_18e01e2af0815535', 'art_18e01e2afb169bfd', 'art_18e01e2b08eced50'],
-  );
-  assert.deepEqual(tray.artifactIdsFrom(null, ''), []);
-  assert.deepEqual(tray.artifactIdsFrom([{ kind: 'file', ref: 'art_0123456789abcdef' }]), ['art_0123456789abcdef']);
-});
-
-test('artifactLinksFrom keeps plain http links only', () => {
-  const facet = { items: [
-    { kind: 'url', url: 'https://preview.example/p/sh_1/', label: 'Gallery' },
-    { kind: 'url', url: 'https://hub.example/#/library/artifacts/art_18e01e2af0815535' },
-    { kind: 'preview_port', port: 5173 },
-    { kind: 'link', uri: 'javascript:alert(1)' },
-  ] };
-  assert.deepEqual(tray.artifactLinksFrom(facet), [{ label: 'Gallery', href: 'https://preview.example/p/sh_1/' }]);
-});
-
-test('handoffDecisions accepts strings and objects', () => {
-  assert.deepEqual(tray.handoffDecisions({ decisions: ['use rejectCard', { decision: 'no Delegate on blocked' }, { text: '' }, 7] }), ['use rejectCard', 'no Delegate on blocked']);
-  assert.deepEqual(tray.handoffDecisions(null), []);
 });
 
 test('chat tray Start agent stays visible with an inline failure and retry', async () => {

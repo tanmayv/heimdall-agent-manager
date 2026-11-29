@@ -1174,7 +1174,7 @@ export function AgentChatPane({
 
   // REQ-AT-1: task items waiting on the user in this conversation (its chain, or
   // the agent instance without one) replace the composer with the action tray.
-  // Answer / Request changes borrow the composer with their own draft
+  // A ticket answer borrows the composer with its own draft
   // (`trayDraft`), so the persisted chat draft is never touched.
   const { items: trayItemList, next: trayNext, paging: trayPaging, pageError: trayPageError } = useActionTrayItems(
     { chainId, agentInstanceId },
@@ -3275,7 +3275,7 @@ export function AgentChatPane({
                   data-debug-id="conversation-composer-tray-mode"
                   className="mt-4 flex min-w-0 items-center gap-2 rounded-xl bg-warning-soft py-1 pl-2.5 pr-1 text-[13px] text-warning"
                 >
-                  <Icon name={trayMode.kind === 'answer' ? 'chat' : 'pencil'} size={14} className="shrink-0" />
+                  <Icon name="chat" size={14} className="shrink-0" />
                   <span className="min-w-0 flex-1 truncate">
                     {TRAY_MODE_COPY[trayMode.kind].banner}{' '}
                     <strong className="font-semibold">
