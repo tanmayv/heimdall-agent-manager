@@ -828,8 +828,8 @@ MIGRATION_278_EXTENSION_VERSION_SYNC :: #load("migrations/278_extension_version_
 
 MIGRATION_279_EXTENSION_VERSION_SYNC :: #load("migrations/279_extension_version_sync_0_5_100.sql", string)
 
-MIGRATION_281_RECOVERY_DEPENDENCIES :: #load("migrations/281_recovery_dependencies.sql", string)
 MIGRATION_280_EXTENSION_VERSION_SYNC :: #load("migrations/280_extension_version_sync_0_5_101.sql", string)
+MIGRATION_281_RECOVERY_DEPENDENCIES :: #load("migrations/281_recovery_dependencies.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",

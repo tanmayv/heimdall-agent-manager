@@ -1,5 +1,6 @@
 package taskv2
 
+import json "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
@@ -57,6 +58,48 @@ rv_tick :: proc(fx: ^Fixture, seconds: i64) {
 rv_confirm_starts :: proc(log: ^Wake_Log) {
 	log.service.bridge_command_sink.ctx = log
 	log.service.bridge_command_sink.send_runtime_command_wait = fixture_confirm_blocked_start
+}
+
+// One whole JSON object and nothing after it. json.parse_string stops at the
+// end of the first value and jsonx is lenient: neither sees a stray brace.
+@(private = "file")
+rv_strict_object :: proc(raw: string) -> bool {
+	p := json.make_parser(raw, .JSON, true, context.temp_allocator)
+	value, err := json.parse_value(&p)
+	if err != nil || p.curr_token.kind != .EOF do return false
+	_, is_object := value.(json.Object)
+	return is_object
+}
+
+// Every stored body of the ticket is strict JSON: its block, its brief and the
+// recovery events, which embed the block they replace.
+@(private = "file")
+rv_expect_strict :: proc(t: ^testing.T, fx: ^Fixture, task_id: string, loc := #caller_location) {
+	task := get_task(fx, task_id)
+	if task.blocked_on_json != "" do testing.expect(t, rv_strict_object(task.blocked_on_json), task.blocked_on_json, loc = loc)
+	testing.expect(t, rv_strict_object(task.brief_json), task.brief_json, loc = loc)
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, task.task_id, "u1")
+	for ev in evs do testing.expect(t, rv_strict_object(ev.payload_json), fmt.tprintf("%s %s", ev.kind, ev.payload_json), loc = loc)
+}
+
+@(test)
+test_recovery_escalated_block_is_strict_json :: proc(t: ^testing.T) {
+	testing.expect(t, !rv_strict_object(`{"a":1}}`) && !rv_strict_object(`{"a":1`) && rv_strict_object(`{"a":{"b":1}}`), "the check itself")
+	payload :: `{"cause":"agent_not_running","reason":"say \"no\" \\ now"}`
+	current :: `{"kind":"agent_not_running","agent_id":"a","reason":"Agent \"a\" {is} down\n","since_ms":1796000000123}`
+	block := recovery_escalated_block(current, payload, 9)
+	testing.expect(t, rv_strict_object(block) && is_agent_not_running_block(block) && is_recovery_escalated_block(block), block)
+	get :: proc(raw, key: string) -> string { return jsonx.extract_string(raw, key, "", true, context.temp_allocator) }
+	testing.expect_value(t, get(block, RECOVERY_ESCALATED), `say "no" \ now`)
+	testing.expect_value(t, get(block, "reason"), get(current, "reason"))
+	testing.expect_value(t, get(block, "agent_id"), "a")
+	testing.expect(t, strings.contains(block, `"since_ms":1796000000123`), block) // still an integer
+	testing.expect_value(t, recovery_escalated_block(block, payload, 10), block)
+	testing.expect_value(t, recovery_escalated_block(current, payload, 9), block) // same bytes on every fold
+	// A stray brace is not carried on.
+	repaired := recovery_escalated_block(current + "}", payload, 9)
+	testing.expect(t, rv_strict_object(repaired) && is_recovery_escalated_block(repaired), repaired)
+	testing.expect(t, rv_strict_object(recovery_block(`{"recovery_task_id":"t\"1","cause":"oscillation"}`, 9)), "recovery block")
 }
 
 // The recovery task of `task_id` (the prerequisite of its recovery edge).
@@ -154,6 +197,9 @@ test_recovery_oscillation_opens_and_resolves :: proc(t: ^testing.T) {
 	testing.expect(t, task.state == .Backlog && is_recovery_block(task.blocked_on_json), fmt.tprintf("waiting on recovery: %s", task.blocked_on_json))
 	testing.expect_value(t, jsonx.extract_string(task.blocked_on_json, "ref", "", true, context.temp_allocator), string(recovery.task_id))
 	testing.expect_value(t, edge.created_by_kind, ACTOR_HUB)
+	rv_expect_strict(t, fx, "task_1")
+	rv_expect_strict(t, fx, string(recovery.task_id))
+	testing.expect_value(t, len(jsonx.extract_string_array(recovery.brief_json, "inputs", true, context.temp_allocator)), 2)
 	testing.expect_value(t, recovery.state, domain.Task_State.Ready)
 	testing.expect_value(t, brief_assignee(recovery.brief_json), "agt_c")
 	testing.expect(t, strings.contains(recovery.description, "task_1") && strings.contains(recovery.description, "task fetch") && strings.contains(recovery.description, "sharpen or split"), recovery.description)
@@ -220,6 +266,7 @@ test_recovery_second_failure_escalates :: proc(t: ^testing.T) {
 	if !rv_oscillate(t, fx) do return
 	task := get_task(fx, "task_1")
 	testing.expect(t, task.state == .Backlog && is_recovery_escalated_block(task.blocked_on_json), task.blocked_on_json)
+	rv_expect_strict(t, fx, "task_1")
 	testing.expect_value(t, jsonx.extract_string(task.blocked_on_json, "escalation", "", true, context.temp_allocator), "failed_again")
 	testing.expect_value(t, rv_attention(fx, "task_1"), User_Attention.Blocked)
 	testing.expect_value(t, rv_count(fx), 1)
@@ -317,6 +364,7 @@ test_recovery_opens_after_failed_restart :: proc(t: ^testing.T) {
 	task := get_task(fx, "task_1")
 	recovery, _, found := rv_task(fx, "task_1")
 	testing.expect(t, found && is_recovery_block(task.blocked_on_json), task.blocked_on_json)
+	rv_expect_strict(t, fx, "task_1")
 	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 1)
 	testing.expect_value(t, recovery.state, domain.Task_State.Ready)
 	testing.expect_value(t, len(ownership_pending_stops(&fx.svc, task)), 1)
@@ -456,10 +504,43 @@ test_recovery_failed_reviewer_loses_only_its_lease :: proc(t: ^testing.T) {
 // The gate is untouched: a dropped reviewer sends the ticket to the user.
 @(test)
 test_recovery_cannot_skip_a_reviewer :: proc(t: ^testing.T) {
-	fx, log, chain, ok := rv_setup(t, "rv_skip")
+	rv_recover_with_reviewers(t, "rv_skip", RV_BRIEF, `[]`, true)
+}
+
+// Nor can the coordinator make itself the reviewer and approve the ticket.
+@(test)
+test_recovery_coordinator_cannot_replace_a_reviewer :: proc(t: ^testing.T) {
+	rv_recover_with_reviewers(t, "rv_swap", RV_BRIEF, `["agt_c"]`, true)
+}
+
+@(test)
+test_recovery_coordinator_cannot_join_the_reviewers :: proc(t: ^testing.T) {
+	rv_recover_with_reviewers(t, "rv_join", RV_BRIEF, `["agt_r","agt_c"]`, true)
+}
+
+// Another agent may take the failed reviewer's place.
+@(test)
+test_recovery_reviewer_may_be_replaced :: proc(t: ^testing.T) {
+	rv_recover_with_reviewers(t, "rv_replace", RV_BRIEF, `["agt_r2"]`, false)
+}
+
+// A coordinator that was a reviewer before the failure stays one.
+@(test)
+test_recovery_keeps_a_coordinator_reviewer :: proc(t: ^testing.T) {
+	rv_recover_with_reviewers(t, "rv_keep", `{"goal":"g","acceptance":["a"],"assignee":"agt_w","reviewers":["agt_r","agt_c"]}`, `["agt_r2","agt_c"]`, false)
+}
+
+// The reviewer agt_r fails, a recovery opens, the reviewers become `after` and
+// the recovery completes.
+@(private = "file")
+rv_recover_with_reviewers :: proc(t: ^testing.T, tag, brief, after: string, weakened: bool, loc := #caller_location) {
+	fx, log, chain, ok := rv_setup(t, tag)
 	defer lease_fixture_close(fx, log)
 	if !ok do return
-	_ = publish_task(t, fx, chain, "task_1", brief = RV_BRIEF)
+	seed_agent(fx, "agt_r2")
+	seed_fleet(fx, chain, "agt_r2")
+	seed_instance(fx, chain, "inst_r2", "agt_r2", "br_1", "idle")
+	_ = publish_task(t, fx, chain, "task_1", brief = brief)
 	if !rv_submit(t, fx) do return
 	confirm_holder(fx, "inst_r1")
 	rv_kill(fx, "inst_r1")
@@ -467,11 +548,17 @@ test_recovery_cannot_skip_a_reviewer :: proc(t: ^testing.T) {
 	rv_kill(fx, "inst_r1")
 	rv_tick(fx, RECOVERY_GRACE_SECONDS + 5)
 	task := get_task(fx, "task_1")
-	if !testing.expect(t, is_recovery_block(task.blocked_on_json), task.blocked_on_json) do return
-	task.brief_json = `{"goal":"g","acceptance":["a"],"assignee":"agt_w","reviewers":[]}`
+	if !testing.expect(t, is_recovery_block(task.blocked_on_json), task.blocked_on_json, loc = loc) do return
+	task.brief_json = fmt.tprintf(`{{"goal":"g","acceptance":["a"],"assignee":"agt_w","reviewers":%s}}`, after)
 	_, _, _ = iface.taskchain_save_task(&fx.repo, task)
 	if !rv_complete(t, fx, "task_1") do return
 	task = get_task(fx, "task_1")
+	rv_expect_strict(t, fx, "task_1")
+	if !weakened {
+		testing.expect(t, task.state == .In_Review && task.blocked_on_json == "", fmt.tprintf("%v %s", task.state, task.blocked_on_json), loc = loc)
+		testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_ESCALATED), 0, loc)
+		return
+	}
 	testing.expect(t, task.state == .Backlog && is_recovery_escalated_block(task.blocked_on_json), fmt.tprintf("%v %s", task.state, task.blocked_on_json))
 	testing.expect_value(t, jsonx.extract_string(task.blocked_on_json, "escalation", "", true, context.temp_allocator), "review_gate_weakened")
 	testing.expect_value(t, count_events(fx, "task_1", EV_APPROVED), 0)
@@ -511,6 +598,8 @@ test_recovery_coordinator_ticket_escalates_with_start_card :: proc(t: ^testing.T
 	for _ in 0..<2 do rv_tick(fx, RECOVERY_GRACE_SECONDS + 5)
 	task := get_task(fx, "task_1")
 	testing.expect(t, is_agent_not_running_block(task.blocked_on_json) && is_recovery_escalated_block(task.blocked_on_json), task.blocked_on_json)
+	rv_expect_strict(t, fx, "task_1")
+	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "rv_coordtask")
 	kind, badge := user_attention(&fx.svc, task)
 	testing.expect(t, kind == .Blocked && badge == "agent_not_running", "Start agent card")
 	testing.expect_value(t, rv_count(fx), 0)
@@ -535,6 +624,7 @@ test_recovery_task_never_gets_its_own_recovery :: proc(t: ^testing.T) {
 	_, _ = after_chain_change(&fx.svc, &u, chain.chain_id, "u1", .Task_Updated)
 	_, _ = end_uow(&fx.svc, &u, true)
 	for _ in 0..<3 do rv_tick(fx, RECOVERY_GRACE_SECONDS + 5)
+	rv_expect_strict(t, fx, string(recovery.task_id))
 	stuck := get_task(fx, string(recovery.task_id))
 	testing.expect(t, is_recovery_escalated_block(stuck.blocked_on_json), fmt.tprintf("%v %s", stuck.state, stuck.blocked_on_json))
 	testing.expect_value(t, rv_count(fx), 1)

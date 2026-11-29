@@ -1,7 +1,9 @@
 package taskv2
 
 import "base:runtime"
+import json "core:encoding/json"
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -123,8 +125,7 @@ recovery_escalated_block :: proc(current, payload: string, since_ms: i64) -> str
 	reason := jsonx.extract_string(payload, "reason", "", true, context.temp_allocator)
 	if is_agent_not_running_block(current) {
 		if is_recovery_escalated_block(current) do return current
-		body := strings.trim_space(current)
-		return fmt.tprintf(`%s,"%s":"%s"}}`, body[:len(body)-1], RECOVERY_ESCALATED, reason)
+		if marked, ok := json_with_string(current, RECOVERY_ESCALATED, reason); ok do return marked
 	}
 	p := json_begin()
 	json_str(&p, "kind", "human")
@@ -134,6 +135,19 @@ recovery_escalated_block :: proc(current, payload: string, since_ms: i64) -> str
 	if id := jsonx.extract_string(payload, "recovery_task_id", "", true, context.temp_allocator); id != "" do json_str(&p, "recovery_task_id", id)
 	json_int(&p, "since_ms", since_ms)
 	return json_end(&p)
+}
+
+// json_with_string re-marshals a JSON object with one string member set. Keys
+// are sorted: the fold must give the same bytes every time.
+@(private = "file")
+json_with_string :: proc(object, key, value: string) -> (string, bool) {
+	parsed, perr := json.parse_string(object, .JSON, true, context.temp_allocator)
+	if perr != nil do return "", false
+	members, is_object := parsed.(json.Object)
+	if !is_object do return "", false
+	members[key] = json.String(value)
+	out, merr := json.marshal(json.Value(members), {sort_maps_by_key = true}, context.temp_allocator)
+	return string(out), merr == nil
 }
 
 // task_is_recovery: the task was opened by the hub to recover another ticket.
@@ -385,13 +399,22 @@ recovery_open_cause :: proc(svc: ^Service, task: domain.Task) -> string {
 }
 
 // recovery_weakens_gate: the ticket now needs fewer reviewers, or no longer the
-// user, than when its recovery opened. A reviewer may be replaced, not dropped:
-// a recovery cannot be a way round the review, so this goes to the user.
+// user, than when its recovery opened, or the coordinator's agent was made one
+// of its reviewers. A reviewer may be replaced by someone else, not dropped: a
+// recovery cannot be a way round the review, so this goes to the user.
 @(private = "file")
 recovery_weakens_gate :: proc(svc: ^Service, task: domain.Task) -> bool {
 	opened := recovery_open_event(svc, task)
 	if opened == "" do return true
-	if len(brief_reviewer_agents(task.brief_json, context.temp_allocator)) < jsonx.extract_int(opened, "reviewers", 0, true) do return true
+	before := jsonx.extract_string_array(opened, "reviewers", true, context.temp_allocator)
+	now := brief_reviewer_agents(task.brief_json, context.temp_allocator)
+	if len(now) < len(before) do return true
+	// The coordinator may have changed meanwhile: neither may review.
+	coordinators := [2]string{jsonx.extract_string(opened, "coordinator_agent_id", "", true, context.temp_allocator), ""}
+	if chain, found, _ := iface.taskchain_get_chain(svc.repo, task.chain_id); found {
+		if current, has := recovery_coordinator(svc, chain); has do coordinators[1] = current.agent_id
+	}
+	for id in now do if slice.contains(coordinators[:], id) && !slice.contains(before[:], id) do return true
 	needed, _ := jsonx.extract_bool_literal(opened, "user_approval", true)
 	return needed && !task_requires_user(task)
 }
@@ -730,7 +753,8 @@ recovery_open_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, t
 	json_str(&p, "agent_id", problem.agent_id)
 	json_bool(&p, "refund", refund)
 	json_bool(&p, "in_review", view.in_review)
-	json_int(&p, "reviewers", i64(len(brief_reviewer_agents(task.brief_json, context.temp_allocator))))
+	json_str_array(&p, "reviewers", brief_reviewer_agents(task.brief_json, context.temp_allocator)[:])
+	json_str(&p, "coordinator_agent_id", coordinator.agent_id)
 	json_bool(&p, "user_approval", task_requires_user(task))
 	if task.blocked_on_json != "" do json_raw(&p, "previous_block", task.blocked_on_json)
 	if _, _, ok, err := record_event(svc, u, task, hub_actor(), EV_RECOVERY_OPENED, json_end(&p)); !ok do return false, err
@@ -764,22 +788,17 @@ recovery_open_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, t
 @(private = "file")
 recovery_task_create_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, task: domain.Task, problem: Recovery_Problem, coordinator: domain.Agent_Instance) -> (domain.Task, bool, domain.Domain_Error) {
 	now := platform.clock_now(svc.clock)
-	inputs := strings.builder_make(context.temp_allocator)
-	strings.write_byte(&inputs, '[')
+	inputs := make([dynamic]string, context.temp_allocator)
 	findings := recovery_findings_ref(svc, task)
-	if findings != "" do fmt.sbprintf(&inputs, `"%s"`, findings)
-	if _, has := get_facet(svc, task, task.attempt_no, FACET_HANDOFF); has {
-		if findings != "" do strings.write_byte(&inputs, ',')
-		fmt.sbprintf(&inputs, `"facet:%s:%d:%s"`, task.task_id, task.attempt_no, FACET_HANDOFF)
-	}
-	strings.write_byte(&inputs, ']')
+	if findings != "" do append(&inputs, findings)
+	if _, has := get_facet(svc, task, task.attempt_no, FACET_HANDOFF); has do append(&inputs, fmt.tprintf("facet:%s:%d:%s", task.task_id, task.attempt_no, FACET_HANDOFF))
 
 	label := recovery_cause_label(problem.cause)
 	brief := json_begin()
 	json_str(&brief, "goal", fmt.tprintf("Get task %s moving again: %s. It waits for this task and continues when you submit it.", task.task_id, label))
-	json_raw(&brief, "acceptance", `["The cause is fixed, or the user has been asked one short question","The ticket can run again: its agent, machine, brief or split was changed as needed","No reviewer or user approval was dropped"]`)
+	json_str_array(&brief, "acceptance", {"The cause is fixed, or the user has been asked one short question", "The ticket can run again: its agent, machine, brief or split was changed as needed", "No reviewer or user approval was dropped"})
 	json_str(&brief, "assignee", coordinator.agent_id)
-	json_raw(&brief, "inputs", strings.to_string(inputs))
+	json_str_array(&brief, "inputs", inputs[:])
 
 	origin := json_begin()
 	json_str(&origin, "kind", RECOVERY_BLOCK_KIND)
@@ -840,7 +859,7 @@ You can:
 - sharpen or split its brief
 - escalate: block this task on the user with one sentence and two or three options
 
-You cannot approve the ticket for the user or drop a reviewer. Submit this task when the ticket can run; cancelling it asks the user instead.
+You cannot approve the ticket for the user, drop a reviewer or become one. Submit this task when the ticket can run; cancelling it asks the user instead.
 `)
 	return strings.to_string(b)
 }

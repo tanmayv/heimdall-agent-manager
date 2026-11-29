@@ -27,7 +27,7 @@ EV_ANSWERED          :: "answered"           // {}
 EV_MERGE_CONFLICT    :: "merge_conflict"     // {branch, workdir, detail}  — done → blocked on a human
 EV_HELD              :: "held"               // {reason, by}  — coordinator/owner hold (REQ-TV2-5): no new lease until released
 EV_HOLD_RELEASED     :: "hold_released"      // {}
-EV_RECOVERY_OPENED    :: "recovery_opened"    // {recovery_task_id, cause, phase, agent_id, refund, in_review, reviewers, user_approval, previous_block?} — the ticket waits for its coordinator recovery task (recovery.odin)
+EV_RECOVERY_OPENED    :: "recovery_opened"    // {recovery_task_id, cause, phase, agent_id, refund, in_review, reviewers:[agent_id], coordinator_agent_id, user_approval, previous_block?} — the ticket waits for its coordinator recovery task (recovery.odin)
 EV_RECOVERY_RESOLVED  :: "recovery_resolved"  // {recovery_task_id, cause} — recovery done: the old block is cleared
 EV_RECOVERY_ESCALATED :: "recovery_escalated" // {cause, reason, in_review, recovery_task_id?, previous_block?} — parked on the user; no recovery task is open
 // Audit-only kinds (no fold effect):
@@ -172,6 +172,18 @@ json_int :: proc(o: ^Json_Object, key: string, value: i64) {
 json_bool :: proc(o: ^Json_Object, key: string, value: bool) {
 	json_key(o, key)
 	strings.write_string(&o.b, "true" if value else "false")
+}
+
+json_str_array :: proc(o: ^Json_Object, key: string, values: []string) {
+	json_key(o, key)
+	strings.write_byte(&o.b, '[')
+	for value, i in values {
+		if i > 0 do strings.write_byte(&o.b, ',')
+		strings.write_byte(&o.b, '"')
+		contracts.write_json_string(&o.b, value)
+		strings.write_byte(&o.b, '"')
+	}
+	strings.write_byte(&o.b, ']')
 }
 
 // json_raw splices an already-valid JSON value verbatim.
