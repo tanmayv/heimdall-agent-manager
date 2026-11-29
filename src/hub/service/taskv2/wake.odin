@@ -231,6 +231,9 @@ flush_wakes :: proc(svc: ^Service, e: ^Effects) {
    if sent, err := project.bridge_command_send_runtime(svc.bridge_command_sink, command); !sent {
     fmt.eprintfln("agent_stop_dispatch component=hub instance=%q bridge=%q op=%q reason=%q error=%q",
      stop.instance_id, bridge_id, command.command_id, stop.reason, err.message)
+    // Only Bridge_Offline proves the bridge never saw the stop. Any other
+    // failure may have delivered it, and its receipt needs the intent.
+    if err.code == .Bridge_Offline do withdraw_undelivered_idle_stop(svc, stop)
    }
    delete(command.command_id)
    delete(command.body_json)
@@ -257,6 +260,20 @@ flush_wakes :: proc(svc: ^Service, e: ^Effects) {
    if !sent do on_dispatch_failed(svc, wake.entry.lease_id, err.message)
   }
  }
+}
+
+// An idle stop that never reached its bridge must not stay on the row as if it
+// were in flight: the reconnect sweep decides it again from the idle window.
+// Only the same run's reason is withdrawn. Completion, handoff and invalidation
+// reasons stay: they fence a process that lost its work, delivered or not.
+@(private = "file")
+withdraw_undelivered_idle_stop :: proc(svc: ^Service, stop: Lease_Stop) {
+	if stop.reason != STOP_REASON_IDLE_TTL do return
+	inst, found, _ := iface.agent_get_instance(svc.agents, stop.instance_id)
+	if !found do return
+	defer domain.agent_instance_destroy(&inst)
+	if inst.run_count != stop.run_count || inst.stop_reason != string(stop.reason) || inst.status_message == "pty_stop_confirmed" do return
+	_, _ = iface.agent_set_stop_reason(svc.agents, stop.instance_id, "")
 }
 
 Wake_Dispatch :: struct { svc: ^Service, chain_id: string }

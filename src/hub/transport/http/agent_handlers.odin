@@ -330,9 +330,36 @@ stop_agent_instance_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	// the same-owner boundary (an instance token for another owner gets Not_Found).
 	auth_ctx, ok, auth_resp := require_auth_any(h.auth, req)
 	if !ok do return auth_resp
-	inst, stopped, err := agent_service.stop_instance_confirmed(h.agents, auth_ctx, path_part(req.path, 4), agent_service.Stop_Instance_Input{reason = agent_service.stop_reason_parse(json_string(req.body, "reason")), force = json_bool(req.body, "force")})
+	// A forced stop is the same operation as /force-stop, for older clients.
+	if json_bool(req.body, "force") do return force_stop_agent_instance_handler(ctx, req)
+	inst, stopped, err := agent_service.stop_instance_confirmed(h.agents, auth_ctx, path_part(req.path, 4), agent_service.Stop_Instance_Input{reason = agent_service.stop_reason_parse(json_string(req.body, "reason"))})
 	if !stopped do return respond_error(err, req.request_id)
 	publish_instance_changed(h.event_bus, inst, "status_changed")
+	b := strings.builder_make(); write_agent_instance_json(&b, inst)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
+}
+
+// Force stop and force restart end the process by instance id and report only
+// what the Bridge proved (agent/force_reset.odin). Same-owner boundary as Stop.
+force_stop_agent_instance_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Handlers)(ctx)
+	auth_ctx, ok, auth_resp := require_auth_any(h.auth, req)
+	if !ok do return auth_resp
+	inst, stopped, err := agent_service.force_stop_instance(h.agents, auth_ctx, path_part(req.path, 4))
+	if !stopped do return respond_error(err, req.request_id)
+	publish_instance_changed(h.event_bus, inst, "status_changed")
+	b := strings.builder_make(); write_agent_instance_json(&b, inst)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
+}
+
+force_restart_agent_instance_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Handlers)(ctx)
+	auth_ctx, ok, auth_resp := require_auth_any(h.auth, req)
+	if !ok do return auth_resp
+	inst, restarted, err := agent_service.force_restart_instance(h.agents, auth_ctx, path_part(req.path, 4))
+	// A failed start still leaves a confirmed stop to show.
+	if inst.agent_instance_id != "" do publish_instance_changed(h.event_bus, inst, "status_changed")
+	if !restarted do return respond_error(err, req.request_id)
 	b := strings.builder_make(); write_agent_instance_json(&b, inst)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
 }

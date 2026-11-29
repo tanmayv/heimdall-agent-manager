@@ -482,6 +482,10 @@ fire_idle_ttl :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result {
 	// Not running (or `unreachable` behind an offline bridge): nothing to stop
 	// now. idle_since is unchanged, so the reconnect sweep finds the window
 	// over and delivers the stop (spec SCHED 12, bridge offline).
+	// An offline bridge is checked first: after a Hub boot nothing is observed yet,
+	// so the process fact alone reads as "maybe running" and would record a stop
+	// intent that cannot be delivered.
+	if !bridge_connected(svc, inst.bridge_id) do return .Noop
 	fact := match_process_fact(svc, nil, inst, domain.Task_Chain_ID(inst.chain_id))
 	if fact.state == .Exited || fact.reason == .never_started do return .Noop
 	// The grace window ended with no lease (REQ-SCHED-23/26): point reads only.
