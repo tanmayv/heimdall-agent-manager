@@ -37,6 +37,9 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		item.ctx.project_name = attention_display_name(item.ctx.project_name, "Project")
 	}
 	c := item.card
+	if (c.kind == domain.CARD_KIND_TASK || c.kind == domain.CARD_KIND_MEMORY) && domain.is_vault_armored(c.title) {
+		item.sealed_title = c.title
+	}
 	title := c.title
 	body := c.rationale
 	switch c.kind {
@@ -221,6 +224,8 @@ Attention_Memory_Group :: struct {
 Attention_Memory_Member :: struct {
 	card_id: domain.Card_ID,
 	memory_id: string,
+	headline: string,
+	sealed_title: string `json:"sealed_title,omitempty"`,
 }
 
 attention_memory_groups :: proc(items: []Attention_Item) -> []Attention_Memory_Group {
@@ -238,7 +243,7 @@ attention_memory_groups :: proc(items: []Attention_Item) -> []Attention_Memory_G
 			append(&groups, Attention_Memory_Group{chain_id = item.memory_group, chain_title = item.ctx.chain_title})
 			append(&members, make([dynamic]Attention_Memory_Member, context.temp_allocator))
 		}
-		append(&members[i], Attention_Memory_Member{card_id = item.card.card_id, memory_id = id})
+		append(&members[i], Attention_Memory_Member{card_id = item.card.card_id, memory_id = id, headline = item.ask.headline, sealed_title = item.sealed_title})
 	}
 	for &group, i in groups do group.members = members[i][:]
 	return groups[:]

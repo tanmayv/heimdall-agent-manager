@@ -208,7 +208,8 @@ attention_resolve_context :: proc(r: ^Attention_Repository, owner: domain.User_I
 
 // Attention_Page_Query orders the live set by (rank, sort time, card ID).
 // A traversal keeps its original clock so age and snooze do not change order
-// between pages. A per-owner revision fences later writes out of the pages.
+// between pages. A per-owner revision fences later writes out of the pages;
+// the restart result is true if a current eligible row had to be fenced.
 Attention_Page_Key :: struct {
 	rank: int,
 	at: string,
@@ -221,6 +222,7 @@ Attention_Page_Query :: struct {
 	after: Attention_Page_Key,
 	revision: i64, // -1 captures the current owner revision
 	limit: int,
+	legacy_per_kind: int,
 }
 
 Attention_Page_Row :: struct {
@@ -228,9 +230,9 @@ Attention_Page_Row :: struct {
 	key: Attention_Page_Key,
 }
 
-Attention_Read_Page_Proc :: proc(ctx: rawptr, owner: domain.User_ID, q: Attention_Page_Query) -> ([]Attention_Page_Row, Attention_Counts, i64, domain.Domain_Error)
+Attention_Read_Page_Proc :: proc(ctx: rawptr, owner: domain.User_ID, q: Attention_Page_Query) -> ([]Attention_Page_Row, Attention_Counts, i64, bool, domain.Domain_Error)
 
-attention_read_page :: proc(r: ^Attention_Repository, owner: domain.User_ID, q: Attention_Page_Query) -> ([]Attention_Page_Row, Attention_Counts, i64, domain.Domain_Error) {
-	if r == nil || r.read_page == nil do return nil, {}, 0, attention_not_configured()
+attention_read_page :: proc(r: ^Attention_Repository, owner: domain.User_ID, q: Attention_Page_Query) -> ([]Attention_Page_Row, Attention_Counts, i64, bool, domain.Domain_Error) {
+	if r == nil || r.read_page == nil do return nil, {}, 0, false, attention_not_configured()
 	return r.read_page(r.ctx, owner, q)
 }

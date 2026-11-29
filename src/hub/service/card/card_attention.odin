@@ -73,6 +73,7 @@ Attention_Item :: struct {
 	plan_refs:  []Attention_Plan_Ref,
 	plan_count: int,
 	plan_stale: bool,
+	sealed_title: string, // opaque task or memory title, never plaintext
 	memory_group: string, // stable across pages; member IDs remain in action_refs
 }
 
@@ -81,6 +82,7 @@ Attention_Result :: struct {
 	counts: iface.Attention_Counts,
 	items:  []Attention_Item,
 	next_cursor: string,
+	restart_required: bool,
 }
 
 // attention_range_duration parses the deck's time range. ok=false for anything
@@ -131,9 +133,10 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	if !now_ok do return {}, domain.domain_error(.Internal_Error, "clock returned an unparseable time")
 	cutoff := ""
 	if !all_time do cutoff = platform.format_rfc3339_utc(time.time_add(now_t, -window))
-	rows, counts, revision, error := iface.attention_read_page(s.attention_repo, owner, {
+	rows, counts, revision, needs_restart, error := iface.attention_read_page(s.attention_repo, owner, {
 		chain_id = filters.chain_id, instance_id = filters.instance_id, kind = kind,
-		now = cursor.now, cutoff = cutoff, after = cursor.after, revision = cursor.revision, limit = limit + 1 if with_items else 0,
+		now = cursor.now, cutoff = cutoff, after = cursor.after, revision = cursor.revision, limit = limit + 1 if with_items && !filters.legacy_unpaged else 0,
+		legacy_per_kind = ATTENTION_ITEMS_PER_KIND if with_items && filters.legacy_unpaged else 0,
 		task_error_before = platform.format_rfc3339_utc(time.time_add(now_t, -ATTENTION_TASK_ERROR_AFTER)),
 		message_warn_before = platform.format_rfc3339_utc(time.time_add(now_t, -ATTENTION_MESSAGE_WARN_AFTER)),
 		memory_warn_before = platform.format_rfc3339_utc(time.time_add(now_t, ATTENTION_MEMORY_WARN_BEFORE_EXPIRY)),
@@ -154,14 +157,18 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 			item := attention_blocker_item(blk)
 			// Counts report currently live blockers even on continuation pages.
 			// Newly observed blockers belong to the next fresh traversal.
-			if filters.cursor != "" && item.card.attention_since > cursor.now do continue
+			if filters.cursor != "" && item.card.attention_since > cursor.now {
+				needs_restart = true
+				continue
+			}
 			key := iface.Attention_Page_Key{0, item.card.attention_since, string(item.card.card_id)}
 			if attention_key_less(cursor.after, key) do append(&page, Candidate{item, key})
 		}
 	}
-	result := Attention_Result{since = range_label, counts = counts}
+	result := Attention_Result{since = range_label, counts = counts, restart_required = needs_restart}
 	if !with_items do return result, {}
 	slice.sort_by(page[:], proc(a, b: Candidate) -> bool { return attention_key_less(a.key, b.key) })
+	if filters.legacy_unpaged do limit = len(page)
 	if len(page) > limit {
 		cursor.after = page[limit - 1].key
 		cursor.revision = revision
@@ -179,6 +186,7 @@ Attention_Filters :: struct {
 	chain_id, instance_id, cursor: string,
 	limit: int,
 	light: bool,
+	legacy_unpaged: bool, // HTTP compatibility for clients that do not page
 }
 
 Attention_Cursor :: struct {

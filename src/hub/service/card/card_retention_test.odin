@@ -146,9 +146,21 @@ test_retention_keeps_a_decision_whose_marker_could_return :: proc(t: ^testing.T)
 	testing.expect_value(t, c.source_marker, ph_marker(task.updated_at))
 	_, saved, _ := iface.taskchain_save_task(&r.h.tasks, task)
 	testing.expect(t, saved, "rewind the task")
+	legacy_id := rt_task_card(t, &r, "task_marker_legacy", domain.CARD_STATUS_DISCARDED, .In_Progress)
+	current, _ := ph_card(t, &r.h, legacy_id)
+	legacy := current
+	legacy.source_marker = fmt.tprintf("v2|backlog|blocked|%s|0|%s", PH_BLOCK, task.updated_at)
+	upgraded, changed := next_attention_card_state(legacy, current, true, RT_NOW)
+	testing.expect(t, changed && upgraded.status == domain.CARD_STATUS_DISCARDED, "a marker format upgrade must not reopen the user's decision")
+	_, stored, store_err := iface.card_update(&r.h.cards, legacy)
+	if !testing.expect(t, stored, store_err.message) do return
+	task.task_id = "task_marker_legacy"
+	_, saved, _ = iface.taskchain_save_task(&r.h.tasks, task)
+	testing.expect(t, saved, "rewind the legacy task too")
+
 	stats := rt_run(&r)
 	testing.expect_value(t, stats.deleted, 0)
-	testing.expect_value(t, retention.kept_for(stats, CARD_KEPT_DECISION_LIVE), 1)
+	testing.expect_value(t, retention.kept_for(stats, CARD_KEPT_DECISION_LIVE), 2)
 }
 
 @(test)

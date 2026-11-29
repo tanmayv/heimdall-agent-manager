@@ -331,7 +331,10 @@ build_task_card :: proc(s: ^Card_Service, task: domain.Task, kind: taskv2.User_A
 // contain a complete structured ask). Compare old markers by their digest
 // so upgrading neither reopens a decision nor wakes a snooze.
 attention_compact_task_marker :: proc(marker: string) -> string {
-	return fmt.tprintf("v3|%s", auth_service.sha256_hex(marker))
+	// Retention uses the source timestamp to conservatively keep a user
+	// decision when a temporary state change could restore the same card.
+	last := strings.last_index_byte(marker, '|')
+	return fmt.tprintf("v3|%s|%s", auth_service.sha256_hex(marker), marker[last+1:])
 }
 
 // attention_block_id identifies one block: a hash of the task's blocked_on

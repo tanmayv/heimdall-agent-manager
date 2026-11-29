@@ -19,6 +19,9 @@ import card_service "odin_test:hub/service/card"
 // chain_id and agent_instance_id scope both items and counts. limit defaults to
 // 50 (max 100); use next_cursor with the same filters to continue.
 // view=light omits the old display payload but keeps guarded action context.
+// The original unscoped request without view, limit or cursor keeps per-kind
+// limits. If restart_required is true, a fenced change may be missing from
+// the traversal: do not append this as complete, refetch from the first page.
 //   GET /api/v1/attention/summary?since=...
 
 attention_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -51,6 +54,7 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 		}
 		filters.limit = int(n)
 	}
+	filters.legacy_unpaged = !filters.light && filters.limit == 0 && filters.cursor == "" && filters.chain_id == "" && filters.instance_id == ""
 	result, err := card_service.list_attention(h.cards, auth, query_value(req.query, "since"), kind, with_items, filters)
 	if err.code != .None do return respond_error(err, req.request_id)
 	defer delete(result.items)
@@ -69,6 +73,8 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 		strings.write_string(&b, `],"next_cursor":"`)
 		write_handler_json_string(&b, result.next_cursor)
 		strings.write_byte(&b, '"')
+		strings.write_string(&b, `,"restart_required":`)
+		strings.write_string(&b, "true" if result.restart_required else "false")
 		strings.write_string(&b, `,"memory_groups":`)
 		groups := card_service.attention_memory_groups(result.items)
 		if len(groups) == 0 {
@@ -172,6 +178,7 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 		// Empty lists use arrays as on the legacy side of the response.
 		display := struct {
 			type, headline: string,
+			sealed_title: string `json:"sealed_title,omitempty"`,
 			gist: []string,
 			options: []contracts.User_Ask_Option,
 			recommended: string `json:"recommended,omitempty"`,
@@ -181,7 +188,7 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 			plan_count: int,
 			plan_stale: bool,
 			memory_group: string `json:"memory_group,omitempty"`,
-		}{item.type, item.ask.headline, item.ask.gist, item.ask.options, item.ask.recommended, item.ask.links, item.ask.shots,
+		}{item.type, item.ask.headline, item.sealed_title if light else "", item.ask.gist, item.ask.options, item.ask.recommended, item.ask.links, item.ask.shots,
 		  item.plan_refs, item.plan_count, item.plan_stale, item.memory_group}
 		wire, _ := json.marshal(display, allocator = context.temp_allocator)
 		if len(wire) > 2 {

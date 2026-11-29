@@ -236,3 +236,86 @@ test_attention_actions_reject_an_older_displayed_attempt_or_block :: proc(t: ^te
 	still, has, _ := iface.card_get(&h.cards, review_id)
 	testing.expect(t, has && still.status == domain.CARD_STATUS_PENDING, "the new submission's card remains actionable")
 }
+
+@(test)
+test_attention_changed_unseen_row_requires_cursor_restart :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_restart", in_memory = true)
+	defer ph_close(&h)
+	born := ph_ago(0)
+	for i in 0..<53 do ph_save_task(t, &h, ph_task(fmt.tprintf("task_restart_%02d", i), .In_Validation, born))
+	first, first_err := list_attention(&h.svc, ph_auth(), "all", "task", true, {light = true})
+	defer delete(first.items)
+	if !testing.expect(t, first_err.code == .None && len(first.items) == 50 && first.next_cursor != "" && !first.restart_required, "fresh page has a continuation") do return
+	changed := ph_task("task_restart_51", .In_Validation, born)
+	changed.blocked_on_json = `{"kind":"human","reason":"Can we start the new rollout?"}`
+	ph_save_task(t, &h, changed)
+	rest, rest_err := list_attention(&h.svc, ph_auth(), "all", "task", true, {light = true, cursor = first.next_cursor})
+	defer delete(rest.items)
+	testing.expect(t, rest_err.code == .None && rest.next_cursor == "" && rest.restart_required, "a final page with a fenced unseen card must explicitly request restart")
+	testing.expect_value(t, rest.counts.task, 53)
+	testing.expect_value(t, len(rest.items), 2)
+
+	fresh, fresh_err := list_attention(&h.svc, ph_auth(), "all", "task", true, {light = true, limit = 100})
+	defer delete(fresh.items)
+	if !testing.expect(t, fresh_err.code == .None && len(fresh.items) == 53 && !fresh.restart_required, "fresh traversal sees all current rows") do return
+	testing.expect_value(t, fresh.items[51].card.card_id, attention_task_card_id(changed.task_id))
+	testing.expect_value(t, fresh.items[51].ask.gist[0], "Can we start the new rollout?")
+}
+
+@(test)
+test_attention_legacy_totals_do_not_starve_other_card_kinds :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_legacy_buckets", in_memory = true)
+	defer ph_close(&h)
+	born := ph_ago(0)
+	for i in 0..<55 do ph_save_task(t, &h, ph_task(fmt.tprintf("task_legacy_%02d", i), .In_Validation, born))
+	pm_seed_memory_fixtures(t, &h)
+	memory := pm_propose(t, &h, "Approve a reusable note")
+	_, snoozed, _ := snooze_card(&h.svc, ph_auth(), attention_task_card_id("task_legacy_00"), "2099-01-01T00:00:00Z")
+	if !testing.expect(t, snoozed, "snoozed task has a separate legacy bucket") do return
+	legacy, err := list_attention(&h.svc, ph_auth(), "all", "", true, {legacy_unpaged = true})
+	defer delete(legacy.items)
+	if !testing.expect(t, err.code == .None && len(legacy.items) == 52 && legacy.next_cursor == "", "50 live tasks, one memory, and one snoozed task") do return
+	testing.expect_value(t, legacy.counts.task, 54)
+	testing.expect_value(t, legacy.counts.memory, 1)
+	testing.expect_value(t, legacy.counts.snoozed, 1)
+	testing.expect_value(t, legacy.items[50].card.card_id, attention_memory_card_id(memory.memory_id))
+	testing.expect(t, legacy.items[51].snoozed, "snoozed tasks remain visible on the old deck")
+}
+
+@(test)
+test_attention_light_keeps_sealed_titles_for_cards_and_memory_members :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_sealed_titles", in_memory = true)
+	defer ph_close(&h)
+	task_title :: "vault:v2:0123456789abcdef:e1:AQID"
+	mem_title :: "vault:v2:0123456789abcdef:e1:AQIE"
+	task := ph_task("task_sealed", .In_Validation, ph_ago(0))
+	task.title = task_title
+	ph_save_task(t, &h, task)
+	pm_seed_memory_fixtures(t, &h)
+	sealed := pm_propose(t, &h, mem_title)
+	plain := pm_propose(t, &h, "A separate memory")
+	result, err := list_attention(&h.svc, ph_auth(), "all", "", true, {light = true})
+	defer delete(result.items)
+	if !testing.expect(t, err.code == .None && len(result.items) == 3, "all entitled cards are returned") do return
+	for item in result.items {
+		switch item.card.card_id {
+		case attention_task_card_id(task.task_id): testing.expect_value(t, item.sealed_title, task_title)
+		case attention_memory_card_id(sealed.memory_id): testing.expect_value(t, item.sealed_title, mem_title)
+		case attention_memory_card_id(plain.memory_id): testing.expect_value(t, item.sealed_title, "")
+		}
+		testing.expect(t, !strings.contains(item.ask.headline, "vault:"), "ciphertext is for decryption, not headline display")
+	}
+	groups := attention_memory_groups(result.items)
+	if !testing.expect(t, len(groups) == 1 && len(groups[0].members) == 2, "a chain grouping includes both proposals") do return
+	for member in groups[0].members {
+		if member.memory_id == sealed.memory_id {
+			testing.expect_value(t, member.sealed_title, mem_title)
+		} else {
+			testing.expect_value(t, member.headline, "A separate memory")
+			testing.expect_value(t, member.sealed_title, "")
+		}
+	}
+}

@@ -89,6 +89,7 @@ test_attention_item_json_snoozed_golden :: proc(t: ^testing.T) {
 test_attention_light_wire_keeps_actions_without_legacy_or_plan_text :: proc(t: ^testing.T) {
 	item := card_service.Attention_Item{
 		type = "approve",
+		sealed_title = "vault:v2:0123456789abcdef:e1:AQID",
 		card = {
 			card_id = "crd_task_task_gate", kind = "task", status = "pending",
 			title = "legacy title", details_json = `{"excerpt":{"body":"legacy audit text"}}`,
@@ -109,6 +110,7 @@ test_attention_light_wire_keeps_actions_without_legacy_or_plan_text :: proc(t: ^
 	root := obj.(json.Object)
 	testing.expect_value(t, root["type"].(json.String), json.String("approve"))
 	testing.expect_value(t, root["headline"].(json.String), json.String("Approve the rollout"))
+	testing.expect_value(t, root["sealed_title"].(json.String), json.String(item.sealed_title))
 	refs := root["plan_refs"].(json.Array)
 	if testing.expect_value(t, len(refs), 1) {
 		plan := refs[0].(json.Object)

@@ -48,14 +48,30 @@ WITH snapshot AS (
 	FROM scoped
 	WHERE (rank = 3 AND ?9 IN ('', 'snoozed'))
 		OR (rank < 3 AND attention_since >= ?3 AND (?9 = '' OR kind = ?9))
-), page AS (
+), paged AS (
 	SELECT card_id, rank, sort_at FROM keyed
 	WHERE (rank, sort_at, card_id) > (?10, ?11, ?12)
 		AND attention_revision <= (SELECT revision FROM snapshot)
 	ORDER BY rank, sort_at, card_id LIMIT ?13
+), legacy_ranked AS (
+	SELECT card_id, rank, sort_at, row_number() OVER (
+		PARTITION BY CASE WHEN rank = 3 THEN 'snoozed' ELSE kind END
+		ORDER BY sort_at, card_id
+	) AS position
+	FROM keyed WHERE ?15 > 0
+), page AS (
+	SELECT card_id, rank, sort_at FROM paged
+	UNION ALL
+	SELECT card_id, rank, sort_at FROM legacy_ranked WHERE position <= ?15
+), page_status AS MATERIALIZED (
+	-- Compute the flag once per request, not once per returned card.
+	SELECT revision, (?14 >= 0 AND EXISTS (
+		SELECT 1 FROM keyed WHERE attention_revision > snapshot.revision
+	)) AS restart
+	FROM snapshot
 )
-SELECT body.*, totals.*, snapshot.revision
-FROM totals CROSS JOIN snapshot
+SELECT body.*, totals.*, page_status.revision, page_status.restart
+FROM totals CROSS JOIN page_status
 LEFT JOIN (
 	SELECT ` + CARD_COLUMNS + `, page.rank, page.sort_at
 	FROM page JOIN cards USING (card_id)
@@ -63,14 +79,14 @@ LEFT JOIN (
 ORDER BY rank, sort_at, card_id;
 `
 
-attention_read_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, q: iface.Attention_Page_Query) -> ([]iface.Attention_Page_Row, iface.Attention_Counts, i64, domain.Domain_Error) {
+attention_read_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, q: iface.Attention_Page_Query) -> ([]iface.Attention_Page_Row, iface.Attention_Counts, i64, bool, domain.Domain_Error) {
 	context.allocator = context.temp_allocator
 	impl, ok := attention_repo_open(ctx)
-	if !ok do return nil, {}, 0, not_open()
+	if !ok do return nil, {}, 0, false, not_open()
 	stmt: sqlite3_stmt
 	query := ATTENTION_PAGE_SQL
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
-		return nil, {}, 0, domain.domain_error(.Internal_Error, "failed to prepare attention page")
+		return nil, {}, 0, false, domain.domain_error(.Internal_Error, "failed to prepare attention page")
 	}
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(owner))
@@ -87,19 +103,22 @@ attention_read_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, q: iface.
 	bind_text(stmt, 12, q.after.id)
 	sqlite3_bind_int64(stmt, 13, i64(q.limit))
 	sqlite3_bind_int64(stmt, 14, q.revision)
+	sqlite3_bind_int64(stmt, 15, i64(q.legacy_per_kind))
 	out := make([dynamic]iface.Attention_Page_Row, 0, q.limit, context.temp_allocator)
 	counts: iface.Attention_Counts
 	rev: i64
+	restart: bool
 	for {
 		step := sqlite3_step(stmt)
 		if step == SQLITE_DONE do break
-		if step != SQLITE_ROW do return nil, {}, 0, domain.domain_error(.Internal_Error, "attention page query failed")
+		if step != SQLITE_ROW do return nil, {}, 0, false, domain.domain_error(.Internal_Error, "attention page query failed")
 		counts.message = int(sqlite3_column_int64(stmt, 23))
 		counts.task = int(sqlite3_column_int64(stmt, 24))
 		counts.memory = int(sqlite3_column_int64(stmt, 25))
 		counts.older = int(sqlite3_column_int64(stmt, 26))
 		counts.snoozed = int(sqlite3_column_int64(stmt, 27))
 		rev = sqlite3_column_int64(stmt, 28)
+		restart = sqlite3_column_int64(stmt, 29) != 0
 		if column_text_unowned(stmt, 0) == "" do continue
 		c := card_from_stmt(stmt)
 		append(&out, iface.Attention_Page_Row{
@@ -107,5 +126,5 @@ attention_read_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, q: iface.
 			key = {rank = int(sqlite3_column_int64(stmt, 21)), at = column_text(stmt, 22), id = string(c.card_id)},
 		})
 	}
-	return out[:], counts, rev, {}
+	return out[:], counts, rev, restart, {}
 }
