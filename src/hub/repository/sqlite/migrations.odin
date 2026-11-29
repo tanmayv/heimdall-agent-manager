@@ -826,6 +826,8 @@ MIGRATION_277_RUN_SCOPED_STOP_REASON :: #load("migrations/277_run_scoped_stop_re
 
 MIGRATION_278_EXTENSION_VERSION_SYNC :: #load("migrations/278_extension_version_sync_0_5_99.sql", string)
 
+MIGRATION_279_EXTENSION_VERSION_SYNC :: #load("migrations/279_extension_version_sync_0_5_100.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1143,6 +1145,7 @@ migration_order :: [?]string {
 	"276_extension_version_sync_0_5_98.sql",
 	"277_run_scoped_stop_reason.sql",
 	"278_extension_version_sync_0_5_99.sql",
+	"279_extension_version_sync_0_5_100.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1754,6 +1757,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "279_extension_version_sync_0_5_100.sql" do return strings.clone(MIGRATION_279_EXTENSION_VERSION_SYNC)
 	if name == "278_extension_version_sync_0_5_99.sql" do return strings.clone(MIGRATION_278_EXTENSION_VERSION_SYNC)
 	if name == "272_agent_notified_through.sql" do return strings.clone(MIGRATION_272_AGENT_NOTIFIED_THROUGH)
 	if name == "277_run_scoped_stop_reason.sql" do return strings.clone(MIGRATION_277_RUN_SCOPED_STOP_REASON)
