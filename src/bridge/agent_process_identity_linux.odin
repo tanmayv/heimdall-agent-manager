@@ -78,25 +78,41 @@ bridge_agent_process_kill_orphan :: proc(expected: Bridge_Agent_Process_Identity
 // Returns scanned=false when /proc cannot be listed, so callers fail closed.
 bridge_agent_process_find_by_instance :: proc(id: string) -> (found: bool, view: Bridge_Agent_Process_View, scanned: bool) {
 	if id == "" do return false, {}, false
-	dir, open_err := os.open("/proc")
-	if open_err != nil do return false, {}, false
-	defer os.close(dir)
-	entries, read_err := os.read_dir(dir, -1, context.temp_allocator)
-	if read_err != nil do return false, {}, false
+	pids, listed := bridge_agent_process_list(context.temp_allocator)
+	if !listed do return false, {}, false
 	needle := strings.concatenate({"HEIMDALL_AGENT_INSTANCE_ID=", id}, context.temp_allocator)
 	self := i32(os.get_pid())
-	for entry in entries {
-		pid, ok := strconv.parse_i64(entry.name)
-		if !ok || pid <= 0 || i32(pid) == self do continue
+	for pid in pids {
+		if pid == self do continue
 		raw, err := os.read_entire_file(fmt.tprintf("/proc/%d/environ", pid), context.allocator)
 		if err != nil do continue
 		has := bridge_agent_environ_has(string(raw), needle)
 		delete(raw)
 		if !has do continue
-		v := bridge_agent_process_os_read(i32(pid))
+		v := bridge_agent_process_os_read(pid)
 		if v.state == .Alive do return true, v, true
 	}
 	return false, {}, true
+}
+
+// Every pid in /proc. Reads names only: os.read_dir opens each entry and fails the
+// whole listing when any process on the host exits meanwhile.
+bridge_agent_process_list :: proc(allocator := context.allocator) -> (pids: []i32, ok: bool) {
+	fd, open_err := linux.open("/proc", {.DIRECTORY, .CLOEXEC})
+	if open_err != .NONE do return nil, false
+	defer linux.close(fd)
+	out := make([dynamic]i32, allocator)
+	buf: [8192]u8
+	for {
+		n, err := linux.getdents(fd, buf[:])
+		if err == .EINTR do continue
+		if err != .NONE do return nil, false
+		if n == 0 do return out[:], true
+		offset := 0
+		for d in linux.dirent_iterate_buf(buf[:n], &offset) {
+			if pid, number := strconv.parse_i64(linux.dirent_name(d)); number && pid > 0 && pid <= 0x7fff_ffff do append(&out, i32(pid))
+		}
+	}
 }
 
 bridge_agent_environ_has :: proc(environ, entry: string) -> bool {
