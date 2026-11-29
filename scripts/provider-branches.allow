@@ -16,4 +16,3 @@ transport-name|src/bridge/acp_state.odin|ACP runtime journal: only an ACP state 
 transport-name|src/bridge/acp_reconcile.odin|ACP runtime reconcile: claims the ACP instances it owns
 transport-name|src/hub/service/provider/runtime_transport.odin|resolve_runtime_transport, the one transport resolver (R3), and the selected transport's readiness gate
 transport-name|src/hub/service/content/acp_delivery.odin|Hub half of the ACP runtime's message delivery protocol (docs/acp-send-now.md)
-transport-name|src/hub/transport/http/acp_delivery_handlers.odin|HTTP surface of the ACP delivery protocol

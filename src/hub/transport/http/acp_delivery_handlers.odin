@@ -88,6 +88,7 @@ send_now_handler :: proc(ctx: rawptr, req: Request) -> Response {
     h := (^Content_Handlers)(ctx)
     auth, ok, resp := require_auth(h.auth,req)
     if !ok do return resp
+    if err := conversation_control_allowed(h, auth, path_part(req.path, 4)); err.code != .None do return respond_error(err, req.request_id)
     input: struct { request_id, launch_epoch: string, message_ids: []string }
     if len(req.body) > 64*1024 || json.unmarshal_string(req.body,&input,allocator=context.temp_allocator) != nil do return respond_error(domain.domain_error(.Validation_Failed,"invalid send now request"),req.request_id)
     result, sent, err := content.send_now(h.content,auth,path_part(req.path,4),{request_id=input.request_id,launch_epoch=input.launch_epoch,message_ids=input.message_ids})
@@ -137,17 +138,23 @@ get_send_now_handler :: proc(ctx: rawptr, req: Request) -> Response {
     return respond_success(strings.to_string(b),req.request_id,auth_ctx_server_time(req),200)
 }
 
-// Actual agent read evidence. Only the ACP instance's own read of its own
+// Actual agent read evidence. Only the instance's own read of its own
 // conversation counts; the bridge input drain (input_source) never does.
+// A PTY run's read also settles ACP records an earlier ACP run of the same
+// instance left open (ACP -> PTY switch): otherwise that stale ledger keeps the
+// row "Sending" after the agent consumed it. Rows without an ACP record are
+// untouched, and only a runtime that delivers inputs itself has a bridge
+// queue to drop from.
 // Returns the IDs that gained read evidence (temp allocator).
 acp_note_agent_read_rows :: proc(h: ^Agent_Action_Handlers, auth: contracts.Auth_Context, inst: domain.Agent_Instance, rows: []domain.Chat_Message) -> []string {
-    if inst.runtime_transport != "acp" || len(rows) == 0 do return nil
+    if len(rows) == 0 do return nil
+    acp := contracts.runtime_transport_capabilities(inst.runtime_transport).delivers_inputs
     ids := make([dynamic]string, context.temp_allocator)
     for row in rows do if row.direction == "user_to_agent" do append(&ids, row.message_id)
     changed, drop, c, err := content.note_agent_read(h.content,auth,inst.agent_instance_id,ids[:])
-    if err.code != .None { fmt.println("ACP agent read evidence failed",inst.agent_instance_id,err.message); return nil }
-    publish_messages_delivery(h.event_bus,c,changed[:],"")
-    content.acp_send_inputs_read(h.content,c,drop[:])
+    if err.code != .None { fmt.println("agent read evidence failed",inst.agent_instance_id,err.message); return nil }
+    if acp || len(changed) > 0 do publish_messages_delivery(h.event_bus,c,changed[:],"")
+    if acp do content.acp_send_inputs_read(h.content,c,drop[:])
     return changed[:]
 }
 

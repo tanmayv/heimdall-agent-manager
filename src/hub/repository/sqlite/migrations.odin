@@ -698,6 +698,11 @@ MIGRATION_EVENTS_003_SUBSCRIPTIONS :: #load("migrations/events_003_subscriptions
 MIGRATION_EVENTS_002_TOPICS :: #load("migrations/events_002_topics.sql", string)
 
 MIGRATION_223_EXTENSION_VERSION_SYNC :: #load("migrations/223_extension_version_sync_0_5_63.sql", string)
+MIGRATION_272_BOT_CHANNEL_CONVERSION_SOURCES :: #load("migrations/272_bot_channel_conversion_sources.sql", string)
+MIGRATION_273_BOT_CHANNEL_QUOTES :: #load("migrations/273_bot_channel_quotes.sql", string)
+MIGRATION_274_BOT_CHANNEL_QUESTIONS :: #load("migrations/274_bot_channel_questions.sql", string)
+MIGRATION_275_BOT_WHATSAPP_RESTART :: #load("migrations/275_bot_whatsapp_restart.sql", string)
+MIGRATION_BOTS_WEB_004_ACTIVATION :: #load("migrations/bots_web_004_activation.sql", string)
 MIGRATION_BOTS_WEB_003_ACTION_REFS :: #load("migrations/bots_web_003_action_refs.sql", string)
 MIGRATION_BOTS_WEB_002_ATTACHMENTS :: #load("migrations/bots_web_002_attachments.sql", string)
 MIGRATION_BOTS_WEB_001_CHANNEL :: #load("migrations/bots_web_001_channel.sql", string)
@@ -815,6 +820,9 @@ MIGRATION_269_PROFILE_TRANSPORT :: #load("migrations/269_profile_transport.sql",
 MIGRATION_270_EXTENSION_VERSION_SYNC :: #load("migrations/270_extension_version_sync_0_5_96.sql", string)
 MIGRATION_271_REPLY_ORIGIN :: #load("migrations/271_reply_origin.sql", string)
 MIGRATION_272_AGENT_NOTIFIED_THROUGH :: #load("migrations/272_agent_notified_through.sql", string)
+
+MIGRATION_276_EXTENSION_VERSION_SYNC :: #load("migrations/276_extension_version_sync_0_5_98.sql", string)
+MIGRATION_277_RUN_SCOPED_STOP_REASON :: #load("migrations/277_run_scoped_stop_reason.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1125,6 +1133,13 @@ migration_order :: [?]string {
 	"270_extension_version_sync_0_5_96.sql",
 	"271_reply_origin.sql",
 	"272_agent_notified_through.sql",
+	"bots_web_004_activation.sql",
+	"272_bot_channel_conversion_sources.sql",
+	"273_bot_channel_quotes.sql",
+	"274_bot_channel_questions.sql",
+	"275_bot_whatsapp_restart.sql",
+	"276_extension_version_sync_0_5_98.sql",
+	"277_run_scoped_stop_reason.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1149,6 +1164,12 @@ run_migrations :: proc(
 	defer owner_legacy_frozen_view_drop(conn)
 	for name in migration_order {
 		if stop_before != "" && name == stop_before do return true, domain.Domain_Error{}
+		// The invitation generation column is the final DDL statement in this
+		// migration. Recover a restart after schema commit but before its ledger.
+		if name == "272_bot_channel_conversion_sources.sql" && table_column_exists(conn,"channel_pairings","activation_generation") {
+			mark_migration_applied(conn,name)
+			continue
+		}
         // 211 is transactional; repair only a committed schema/ledger gap.
         if name=="211_provider_transport.sql" && table_column_exists(conn,"agent_instances","runtime_transport") && sqlite_object_exists(conn,"acp_assistant_turns") && sqlite_object_exists(conn,"provider_transport_update") {
          mark_migration_applied(conn,name)
@@ -1731,6 +1752,8 @@ run_migrations :: proc(
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "272_agent_notified_through.sql" do return strings.clone(MIGRATION_272_AGENT_NOTIFIED_THROUGH)
+	if name == "277_run_scoped_stop_reason.sql" do return strings.clone(MIGRATION_277_RUN_SCOPED_STOP_REASON)
+	if name == "276_extension_version_sync_0_5_98.sql" do return strings.clone(MIGRATION_276_EXTENSION_VERSION_SYNC)
 	if name == "271_reply_origin.sql" do return strings.clone(MIGRATION_271_REPLY_ORIGIN)
 	if name == "270_extension_version_sync_0_5_96.sql" do return strings.clone(MIGRATION_270_EXTENSION_VERSION_SYNC)
 	if name == "269_profile_transport.sql" do return strings.clone(MIGRATION_269_PROFILE_TRANSPORT)
@@ -1803,6 +1826,11 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "224_copilot_acp_transport.sql" do return strings.clone(MIGRATION_224_COPILOT_ACP_TRANSPORT)
 	if name == "223_extension_version_sync_0_5_63.sql" do return strings.clone(MIGRATION_223_EXTENSION_VERSION_SYNC)
 	if name == "222_extension_version_sync_0_5_62.sql" do return strings.clone(MIGRATION_222_EXTENSION_VERSION_SYNC)
+	if name == "272_bot_channel_conversion_sources.sql" do return strings.clone(MIGRATION_272_BOT_CHANNEL_CONVERSION_SOURCES)
+	if name == "273_bot_channel_quotes.sql" do return strings.clone(MIGRATION_273_BOT_CHANNEL_QUOTES)
+	if name == "274_bot_channel_questions.sql" do return strings.clone(MIGRATION_274_BOT_CHANNEL_QUESTIONS)
+	if name == "275_bot_whatsapp_restart.sql" do return strings.clone(MIGRATION_275_BOT_WHATSAPP_RESTART)
+	if name == "bots_web_004_activation.sql" do return strings.clone(MIGRATION_BOTS_WEB_004_ACTIVATION)
 	if name == "bots_web_003_action_refs.sql" do return strings.clone(MIGRATION_BOTS_WEB_003_ACTION_REFS)
 	if name == "bots_web_002_attachments.sql" do return strings.clone(MIGRATION_BOTS_WEB_002_ATTACHMENTS)
 	if name == "bots_web_001_channel.sql" do return strings.clone(MIGRATION_BOTS_WEB_001_CHANNEL)

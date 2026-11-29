@@ -513,3 +513,38 @@ ad_pty_has_no_runtime_input_fetch_and_reads_the_legacy_unread_view :: proc(t: ^t
     testing.expect(t, r.status == 200, r.body)
     testing.expect(t, !strings.contains(r.body, a), "an admitted message is read for a PTY agent")
 }
+
+// Ninjy regression (ACP -> PTY switch): an ACP record left `sent` by the earlier
+// ACP run is settled by the PTY run's own read, so the row stops rendering
+// "Sending"; no ACP queue drop goes to a PTY runtime. Another agent's read of
+// the conversation is observation only and never marks the target's input read.
+@(test)
+ad_pty_read_settles_stale_acp_ledger_and_cross_agent_read_is_observation :: proc(t: ^testing.T) {
+    arena := ad_arena(); defer virtual.arena_destroy(&arena)
+    context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+    f: ACP_Chat_Fixture; ad_open(t, &f); defer mq_http_base_close(f.mq.base)
+    id := ad_send(t, &f, "sent on acp, consumed on pty")
+    testing.expect_value(t, ad_row(&f, id).state, "sent")
+    inst, _, _ := iface.agent_get_instance(&f.mq.base.ag_repo, "inst_mq")
+    inst.runtime_transport = "pty"; inst.run_count += 1
+    _, switched, serr := iface.agent_save_instance(&f.mq.base.ag_repo, inst); testing.expect(t, switched, serr.message)
+    reader := inst
+    reader.agent_instance_id = "inst_reader"; reader.launch_epoch = ""; reader.conversation_id = ""
+    _, saved, rerr := iface.agent_save_instance(&f.mq.base.ag_repo, reader); testing.expect(t, saved, rerr.message)
+    // Cross-agent default read: rows come back, nothing is consumed.
+    req := mq_http_req(f.mq.base, "/api/v1/agent-actions/chat/read", `{"agent_instance_id":"inst_reader","params":{"target_instance_id":"inst_mq"}}`)
+    req.headers = {{name = "Authorization", value = fmt.tprintf("Bearer %s", f.mq.base.bridge_token)}, {name = "X-Heimdall-Instance-Token", value = "hit_inst_reader"}}
+    r := agent_action_chat_read_handler(&f.mq.agent_handlers, req)
+    testing.expect(t, r.status == 200 && strings.contains(r.body, id), r.body)
+    testing.expect(t, strings.contains(r.body, `"mark_read":false`), r.body)
+    m, _, _ := iface.content_get_message(&f.mq.repo, id)
+    testing.expect_value(t, m.read_at, "")
+    testing.expect_value(t, ad_row(&f, id).agent_read_at, "")
+    // The PTY run's own default read consumes it and settles the old ledger.
+    r = agent_action_chat_read_handler(&f.mq.agent_handlers, ad_agent_req(&f, "/api/v1/agent-actions/chat/read", `{"agent_instance_id":"inst_mq","params":{"limit":50}}`))
+    testing.expect(t, r.status == 200 && strings.contains(r.body, id), r.body)
+    row := ad_row(&f, id)
+    testing.expect(t, row.agent_read_at != "" && row.state == "delivered" && row.mode == "read", "PTY read settles the stale ACP record")
+    testing.expect(t, strings.contains(ad_message_json(&f, id), `"status":"read"`), ad_message_json(&f, id))
+    testing.expect_value(t, ad_count(&f, contracts.ACP_INPUTS_READ_COMMAND), 0)
+}

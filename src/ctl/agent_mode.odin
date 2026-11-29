@@ -13,6 +13,7 @@ import "core:time"
 import "core:unicode/utf8"
 import local_socket "odin_test:lib/local_socket"
 import vault "odin_test:lib/vault"
+import channelvault "odin_test:lib/channelvault"
 import httpc "odin_test:lib/httpc"
 
 // ── agent mode: local Bridge endpoint client (RTE2E-7) ───────────────────────
@@ -569,7 +570,7 @@ ctl_v2_chat :: proc(endpoint, token: string, tokens, args: []string) {
 		if has_flag(args, "--stdin") { data, err := os.read_entire_file("/dev/stdin", context.allocator); if err == nil do body = string(data) }
 		if to == "" || body == "" { print_agent_help([]string{"chat"}); return }
 		// to == "user" or an agent-instance-id; the bridge routes accordingly.
-		params := ctl_agentmode_chat_send_params(to, body, args)
+		params := ctl_agentmode_channel_reply_params(endpoint,token,to,body,args)
 		ctl_agent_call_task(endpoint, token, "agent.chat.send", params, args)
 	case "set-title":
 		// DEPRECATED (REQ-TN-E): renames the agent's OWN bound conversation. Kept so
@@ -757,6 +758,7 @@ ctl_agentmode_chat_fetch :: proc(endpoint, token, action: string, args: []string
 		receiver_only = false
 		include_outgoing = true
 		include_debug = true
+		mark_read = false // a history view is observation, not consumption
 	}
 	
 	if has_flag(args, "--include-outgoing") do include_outgoing = true
@@ -1608,6 +1610,49 @@ ctl_agentmode_chat_send_params :: proc(to: string, body: string, args: []string)
 	return params
 }
 
+// Request no plaintext in the preflight. If we cannot establish a fresh
+// destination, save through ordinary chat and let R7 report the web outcome.
+ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, args: []string) -> string {
+	reply_to, invalid := ctl_chat_send_reply_to(to,args)
+	questions := has_flag(args,"--questions-file")
+	if invalid!="" || to!="user" || (!questions && is_vault_armored(body)) {
+		return ctl_agentmode_chat_send_params(to,body,args)
+	}
+	request := json_object(json_kv("reply_to",reply_to))
+	raw, reachable := ctl_agent_local_call(endpoint,token,"agent.chat.prepare_reply",request)
+	scope, prepared := ctl_channel_reply_scope(raw)
+	if reachable && prepared {
+		kr := ctl_vault_keyring_for_write(args)
+		if questions {
+			params := ctl_agentmode_chat_send_params(to,body,args)
+			proof, ok := ctl_mint_mobile_question_proof(scope,params,kr)
+			if !ok do return params
+			params=ctl_json_object_add_field(params,json_kv("channel_reply_id",scope.reply_message_id))
+			params=ctl_json_object_add_field(params,json_kv("input_message_id",scope.input_message_id))
+			return ctl_json_object_add_field(params,json_kv("source_proof",proof))
+		}
+		sealed, proof, authored := channelvault.seal_authored(scope,body,kr)
+		if authored {
+			params := ctl_agentmode_chat_send_params(to,sealed,args)
+			params=ctl_json_object_add_field(params,json_kv("channel_reply_id",scope.reply_message_id))
+			params=ctl_json_object_add_field(params,json_kv("input_message_id",scope.input_message_id))
+			return ctl_json_object_add_field(params,json_kv("source_proof",proof))
+		}
+	}
+	return ctl_agentmode_chat_send_params(to,body,args)
+}
+
+// The JSONL bridge envelope contains the Hub's API envelope as data.
+ctl_channel_reply_scope :: proc(raw: string) -> (channelvault.Reply_Scope,bool) {
+	reply: struct {
+		ok: bool,
+		data: struct {data: struct {scope: channelvault.Reply_Scope}},
+	}
+	if raw=="" || json.unmarshal_string(raw,&reply,allocator=context.temp_allocator)!=nil || !reply.ok do return {},false
+	scope := reply.data.data.scope
+	return scope,scope.reply_message_id!=""
+}
+
 ctl_agentmode_chat_send_params_body :: proc(to: string, body: string, args: []string) -> string {
 	if has_flag(args, "--questions-file") {
 		file := option_value(args, "--questions-file", "")
@@ -1709,7 +1754,8 @@ ctl_agent_call_task :: proc(endpoint, token, method, params_json: string, args: 
 		os.exit(1)
 	}
 	keyring, key_ok := ctl_read_vault_keyring(args, context.temp_allocator)
-	decrypted_json := ctl_decrypt_json_string(response, keyring, key_ok)
+	input := ctl_channel_quote_previews(response, keyring) if method=="agent.chat.read" else response
+	decrypted_json := ctl_decrypt_json_string(input, keyring, key_ok)
 	defer delete(decrypted_json)
 	fmt.println(decrypted_json)
 	if strings.contains(response, `"ok":false`) do os.exit(1)

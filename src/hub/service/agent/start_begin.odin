@@ -27,6 +27,10 @@ Start_Request :: struct {
 	process_fact: Maybe(Agent_Liveness),
 	guard: proc(ctx: rawptr) -> domain.Domain_Error,
 	guard_ctx: rawptr,
+	guard_factory: ^iface.Unit_Of_Work_Factory,
+	// An explicit current-settings confirmation keeps the effective mode for
+	// this launch without rewriting the instance's configured override.
+	confirmed_transport: string,
 }
 
 Start_Ticket :: struct {
@@ -144,7 +148,10 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	next.runtime_status = "launching"
 	next.startup_status = "starting"
 	next.activity_status = "unknown"
+	configured_override := next.runtime_transport_override
+	if req.confirmed_transport != "" do next.runtime_transport_override = req.confirmed_transport
 	if freeze_err := freeze_runtime_transport(service, &next); freeze_err.code != .None do return {}, freeze_err
+	next.runtime_transport_override = configured_override
 	defer delete(next.runtime_transport)
 	if transport_err := validate_frozen_runtime_transport(service, next); transport_err.code != .None do return {}, transport_err
 	next.launch_epoch = runtime_launch_epoch(service, next.runtime_transport, next.launch_epoch)
@@ -249,9 +256,26 @@ start :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id
 	}
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	defer dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
+	var_tx: iface.Unit_Of_Work
+	transaction := req.guard_factory != nil
+	if transaction {
+		opened: bool
+		var_tx, opened, err = iface.unit_of_work_begin(req.guard_factory)
+		if !opened do return {}, false, false, err
+	}
+	defer if transaction do iface.unit_of_work_rollback(&var_tx)
+	if transaction && var_tx.nested do return {}, false, false, domain.domain_error(.Conflict, "guarded start requires its own transaction")
 	ticket, begin_err := start_begin(service, auth, instance_id, req)
 	if begin_err.code != .None do return {}, false, false, begin_err
 	defer start_ticket_destroy(&ticket)
+	if transaction {
+		transaction = false
+		committed, commit_err := iface.unit_of_work_commit(&var_tx)
+		if !committed {
+			start_cancel(service, &ticket)
+			return {}, false, false, commit_err
+		}
+	}
 	if send_err := start_send(service, &ticket); send_err.code != .None do return {}, false, false, send_err
 	inst = ticket.instance
 	ticket.instance = {}

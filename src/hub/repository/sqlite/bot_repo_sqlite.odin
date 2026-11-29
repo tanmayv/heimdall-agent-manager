@@ -16,6 +16,43 @@ Bot_Repo_SQLite :: struct {
 new_bot_repository :: proc(impl: ^Bot_Repo_SQLite, conn: ^Conn) -> iface.Bot_Repository {
 	impl.conn = conn
 	return iface.Bot_Repository {
+		canonical_whatsapp_receipt_store = canonical_whatsapp_receipt_store_sqlite,
+		canonical_whatsapp_receipt_pending = canonical_whatsapp_receipt_pending_sqlite,
+		canonical_whatsapp_receipt_apply = canonical_whatsapp_receipt_apply_sqlite,
+		canonical_whatsapp_receipt_purge = canonical_whatsapp_receipt_purge_sqlite,
+		channel_queue_feedback = bot_channel_queue_feedback_sqlite,
+		channel_feedback_pending = bot_channel_feedback_pending_sqlite,
+		channel_feedback_claim = bot_channel_feedback_claim_sqlite,
+		canonical_binding_touch = canonical_binding_touch_sqlite,
+		channel_reply_enqueue = bot_channel_reply_enqueue_sqlite,
+		channel_reply_recover = bot_channel_reply_recover_sqlite,
+		channel_reply_pending = bot_channel_reply_pending_sqlite,
+		channel_reply_state = bot_channel_reply_state_sqlite,
+		channel_reply_finish = bot_channel_reply_finish_sqlite,
+		channel_reply_part_claim = bot_channel_reply_part_claim_sqlite,
+		channel_reply_part_finish = bot_channel_reply_part_finish_sqlite,
+		channel_quote_target = bot_channel_quote_target_sqlite,
+		channel_question_insert = bot_channel_question_insert_sqlite,
+		channel_question_lookup = bot_channel_question_lookup_sqlite,
+		channel_question_mark_sent = bot_channel_question_mark_sent_sqlite,
+		restart_claim_event = bot_restart_claim_event_sqlite,
+		restart_menu_save = bot_restart_menu_save_sqlite,
+		restart_menu_get = bot_restart_menu_get_sqlite,
+		restart_menu_sent = bot_restart_menu_sent_sqlite,
+		restart_menu_consume = bot_restart_menu_consume_sqlite,
+		channel_quote_insert = bot_channel_quote_insert_sqlite,
+		channel_quote_get = bot_channel_quote_get_sqlite,
+		pairing_insert_fresh = pairing_insert_fresh_sqlite,
+		binding_activate_fresh = binding_activate_fresh_sqlite,
+		conversion_binding_get = bot_conversion_binding_get_sqlite,
+		conversion_origin_exists = bot_conversion_origin_exists_sqlite,
+		conversion_input_source = bot_conversion_input_source_sqlite,
+		conversion_origin_insert = bot_conversion_origin_insert_sqlite,
+		conversion_reply_insert = bot_conversion_reply_insert_sqlite,
+		conversion_reply_source = bot_conversion_reply_source_sqlite,
+		web_activation_get = bot_web_activation_get_sqlite,
+		web_activation_insert = bot_web_activation_insert_sqlite,
+		web_activation_set_enabled = bot_web_activation_set_enabled_sqlite,
 		action_activity = bot_action_activity_sqlite,
 		web_message_store = web_message_store_sqlite,
 		messages_page = messages_page_sqlite,
@@ -567,6 +604,26 @@ pairing_insert_sqlite :: proc(ctx: rawptr, p: domain.Channel_Pairing) -> domain.
 	return err
 }
 
+// The new invitation and its activation generation are stored in one guarded
+// insert. An existing code cannot acquire fresh authority retroactively.
+pairing_insert_fresh_sqlite :: proc(ctx: rawptr, p: domain.Channel_Pairing, generation: i64) -> domain.Domain_Error {
+	if generation < 1 || p.consumed_at != "" || p.code_hash == "" || p.created_at == "" || p.expires_at <= p.created_at ||
+	   (p.provider != domain.CHANNEL_PROVIDER_TELEGRAM && p.provider != domain.CHANNEL_PROVIDER_WHATSAPP) {
+		return domain.domain_error(.Validation_Failed,"invalid fresh channel invitation")
+	}
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	gen := fmt.tprintf("%d",generation)
+	changes, err := bot_repo_write(bot_repo_conn(ctx),
+		`INSERT INTO channel_pairings (code_hash, owner_user_id, bot_id, provider, created_at, expires_at, activation_generation)
+		  SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (
+		    SELECT 1 FROM bot_web_activations WHERE owner_user_id=? AND bot_id=? AND enabled=1 AND generation=?
+		  );`,{p.code_hash,p.owner_user_id,p.bot_id,p.provider,p.created_at,p.expires_at,gen,p.owner_user_id,p.bot_id,gen})
+	if err.code != .None do return err
+	if changes != 1 do return domain.domain_error(.Conflict,"channel activation generation is inactive")
+	return {}
+}
+
 pairing_get_sqlite :: proc(ctx: rawptr, code_hash: string) -> (domain.Channel_Pairing, bool, domain.Domain_Error) {
 	conn := bot_repo_conn(ctx)
 	rows, err := bot_repo_list_channel_pairing(
@@ -1083,6 +1140,18 @@ binding_activate_sqlite :: proc(
 	had_previous: bool,
 	err: domain.Domain_Error,
 ) {
+	return binding_activate_with_conversion_sqlite(ctx,binding,pairing_code_hash,consumed_at)
+}
+
+binding_activate_fresh_sqlite :: proc(ctx: rawptr, binding: domain.Channel_Binding, code_hash, consumed_at: string, activation_generation, binding_generation: i64,pairing_update_key: string) -> (domain.Channel_Binding,bool,domain.Domain_Error) {
+	if activation_generation < 1 || binding_generation < 1 || binding.state != .Active || binding.binding_id == "" ||
+	   (binding.provider != domain.CHANNEL_PROVIDER_TELEGRAM && binding.provider != domain.CHANNEL_PROVIDER_WHATSAPP) {
+		return {},false,domain.domain_error(.Validation_Failed,"invalid channel conversion generation")
+	}
+	return binding_activate_with_conversion_sqlite(ctx,binding,code_hash,consumed_at,activation_generation,binding_generation,pairing_update_key)
+}
+
+binding_activate_with_conversion_sqlite :: proc(ctx: rawptr, binding: domain.Channel_Binding, pairing_code_hash, consumed_at: string, activation_generation:i64=0,binding_generation:i64=0,pairing_update_key:="") -> (domain.Channel_Binding,bool,domain.Domain_Error) {
 	conn := bot_repo_conn(ctx)
 	if conn == nil || conn.db == nil do return {}, false, bot_repo_error(conn)
 	guard := tx_repository_enter()
@@ -1094,11 +1163,20 @@ binding_activate_sqlite :: proc(
 	committed := false
 	defer if !committed do exec(conn, "ROLLBACK;")
 
+	if activation_generation > 0 {
+		activity, found, err := bot_web_activation_get_sqlite(ctx,binding.owner_user_id)
+		defer domain.bot_web_activation_destroy(&activity)
+		if err.code != .None do return {},false,err
+		if !found || !activity.enabled || activity.bot_id != binding.bot_id || activity.generation != activation_generation {
+			return {},false,domain.domain_error(.Conflict,"channel activation generation is inactive")
+		}
+	}
+
 	// Pairing ownership and expiry are checked atomically with consumption.
 	count, consume_err := bot_repo_write(
 		conn,
-		"UPDATE channel_pairings SET consumed_at = ? WHERE code_hash = ? AND owner_user_id = ? AND bot_id = ? AND provider = ? AND consumed_at = '' AND expires_at > ?;",
-		{consumed_at, pairing_code_hash, binding.owner_user_id, binding.bot_id, binding.provider, consumed_at},
+		"UPDATE channel_pairings SET consumed_at = ? WHERE code_hash = ? AND owner_user_id = ? AND bot_id = ? AND provider = ? AND consumed_at = '' AND expires_at > ? AND activation_generation = ?;",
+		{consumed_at, pairing_code_hash, binding.owner_user_id, binding.bot_id, binding.provider, consumed_at, fmt.tprintf("%d",activation_generation)},
 	)
 	if consume_err.code != .None do return {}, false, consume_err
 	if count != 1 do return {}, false, domain.domain_error(.Conflict, "pairing is unavailable")
@@ -1131,6 +1209,12 @@ binding_activate_sqlite :: proc(
 		},
 	)
 	if insert_err.code != .None do return {}, false, insert_err
+	if activation_generation > 0 {
+		grant_err := bot_conversion_binding_insert_sqlite(ctx,{
+			binding_id=binding.binding_id,activation_generation=activation_generation,binding_generation=binding_generation,pairing_update_key=pairing_update_key,
+		})
+		if grant_err.code != .None do return {}, false, grant_err
+	}
 	if !exec(conn, "COMMIT;") do return {}, false, bot_repo_error(conn)
 	committed = true
 	keep_previous = true
@@ -1242,7 +1326,7 @@ pairing_consume_sqlite :: proc(ctx: rawptr, code_hash, consumed_at: string) -> (
 	defer tx_repository_leave(guard)
 
 	count, err := bot_repo_write(bot_repo_conn(ctx),
-	"UPDATE channel_pairings SET consumed_at = ? WHERE code_hash = ? AND consumed_at = '' AND expires_at > ?;",
+	"UPDATE channel_pairings SET consumed_at = ? WHERE code_hash = ? AND consumed_at = '' AND expires_at > ? AND activation_generation = 0;",
 	{consumed_at, code_hash, consumed_at})
 	return count == 1, err
 }

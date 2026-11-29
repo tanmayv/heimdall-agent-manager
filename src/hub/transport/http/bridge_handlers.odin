@@ -2,6 +2,7 @@ package http
 
 import "base:runtime"
 
+import "core:crypto"
 import "core:crypto/legacy/sha1"
 import base64 "core:encoding/base64"
 import "core:encoding/json"
@@ -2104,6 +2105,7 @@ bridge_ws_runtime_loop :: proc(
 		// Inbound half of the bound: a frame that arrives after the credential ran out
 		// is refused, never dispatched, so nothing slips in between timed checks.
 		if end := bridge_ws_session_check(h, connection, bridge_id, client, &next_revalidate); end != .None {
+			if len(text) > 0 do crypto.zero_explicit(raw_data(text), len(text))
 			delete(text)
 			reason = end
 			return
@@ -2326,6 +2328,22 @@ bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, c
 	return true
 }
 
+// The sensitive lane borrows and scrubs the wire. Keep its JSON body out
+// of the generic parser, which materializes a DOM on the reader heap.
+@(private="file")
+bridge_ws_process_channel_vault_reply :: proc(h: ^Bridge_Handlers, bridge_id: string, generation: int, text: string) {
+	if len(text) > contracts.BOT_CHANNEL_VAULT_MAX_FRAME do return
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch) != nil do return
+	defer virtual.arena_destroy(&scratch)
+	a := virtual.arena_allocator(&scratch)
+	reply: contracts.Bot_Channel_Vault_Result
+	defer if len(reply.body) > 0 do crypto.zero_explicit(raw_data(reply.body), len(reply.body))
+	if json.unmarshal_string(text, &reply, .JSON, a) == nil {
+		_ = bridge_runtime_service.complete_bot_channel_vault(h.bridge_runtime_registry, bridge_id, generation, reply)
+	}
+}
+
 // connection is this reader's own registry connection (nil in unit tests that drive
 // frames without a registered socket).
 bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connection_generation: int, client: net.TCP_Socket, reassemblies: ^[dynamic]Bridge_Chunk_Reassembly, raw_text: string, connection: ^project_service.Bridge_Runtime_Connection = nil) -> bool {
@@ -2333,6 +2351,7 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 	defer runtime.default_temp_allocator_temp_end(temp)
 	text := raw_text
 	if project_service.bridge_runtime_registry_generation(h.bridge_runtime_registry, bridge_id) != connection_generation {
+		if len(text) > 0 do crypto.zero_explicit(raw_data(text), len(text))
 		delete(text)
 		// A newer hello normally delivers connection_replaced while retiring us
 		// (accept_live). This covers the window where we observe the generation flip
@@ -2341,6 +2360,13 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		// could never reach this one. send_farewell is once-only per connection.
 		_ = project_service.bridge_runtime_connection_send_farewell(connection, bridge_connection_replaced_payload())
 		return false
+	}
+	if contracts.bot_channel_vault_frame_is(text, contracts.BOT_CHANNEL_VAULT_RESULT_FRAME) {
+		defer delete(text)
+		defer crypto.zero_explicit(raw_data(text), len(text))
+		metrics.counter_inc(metrics.with(project_service.fleet_metrics.bridge_ws_frames, "rx", project_service.bridge_frame_kind(contracts.BOT_CHANNEL_VAULT_RESULT_FRAME)))
+		bridge_ws_process_channel_vault_reply(h, bridge_id, connection_generation, text)
+		return true
 	}
 	type := json_string(text, "type")
 	// Chunk reassembly. A real chunk frame has kind:"chunk" and NO top-level
@@ -2373,6 +2399,12 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 			}
 			if !complete do return true
 			text = assembled
+			// Vault replies never use the generic chunk transport.
+			if contracts.bot_channel_vault_frame_is(text, contracts.BOT_CHANNEL_VAULT_RESULT_FRAME) {
+				crypto.zero_explicit(raw_data(text), len(text))
+				delete(text)
+				return true
+			}
 			type = json_string(text, "type")
 		} else {
 			delete(kind)
