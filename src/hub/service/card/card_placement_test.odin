@@ -39,11 +39,12 @@ test_placement_card_groups_preserves_attention_and_reconciles :: proc(t: ^testin
 	testing.expect_value(t, aerr.code, domain.Error_Code.None)
 	testing.expect_value(t, result.counts.task, 2)
 	testing.expect_value(t, attention_item_for(card, {}).reason, "placement")
-	// Snooze is stable across identical projection; a changed group wakes it.
-	_, _, _ = update_card(&h.svc, ph_auth(), id, Card_Update_Input{has_status = true, status = domain.CARD_STATUS_SNOOZED, has_snooze_until = true, snooze_until = "2099-01-01T00:00:00Z"})
+	// A deletion is stable across identical projection; a changed group returns.
+	_, deleted, derr := discard_card(&h.svc, ph_auth(), id)
+	testing.expect(t, deleted, derr.message)
 	_, _ = project_task_card(&h.svc, PH_OWNER, task.task_id)
-	snoozed, _, _ := iface.card_get(&h.cards, id)
-	testing.expect_value(t, snoozed.status, domain.CARD_STATUS_SNOOZED)
+	same, _, _ := iface.card_get(&h.cards, id)
+	testing.expect_value(t, same.status, domain.CARD_STATUS_DISCARDED)
 	changed_body, _ := strings.replace_all(body, "fp_b", "fp_new", context.temp_allocator)
 	_, _ = taskv2.save_facet_verbatim(&h.engine, task, task.attempt_no, taskv2.FACET_PLACEMENT, changed_body, taskv2.FACET_WRITER_HUB)
 	_, _ = project_task_card(&h.svc, PH_OWNER, task.task_id)

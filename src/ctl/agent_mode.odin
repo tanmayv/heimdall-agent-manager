@@ -1176,7 +1176,6 @@ ctl_agentmode_action_create_params :: proc(args: []string, tokens: []string = ni
 	if sr := option_value(args, "--source-refs", ""); sr != "" do append(&fields, json_kv_raw("source_refs", sr))
 	if g := option_value(args, "--guard", ""); g != "" do append(&fields, json_kv_raw("guard", g))
 	if s := option_value(args, "--status", ""); s != "" do append(&fields, json_kv("status", s))
-	if su := option_value(args, "--snooze-until", ""); su != "" do append(&fields, json_kv("snooze_until", su))
 	if ttl := option_value(args, "--ttl-at", ""); ttl != "" do append(&fields, json_kv("ttl_at", ttl))
 	return json_object_from_slice(fields[:]), true
 }
@@ -1245,7 +1244,6 @@ ctl_agentmode_cards_create_params :: proc(title: string, args: []string) -> stri
 	if ops := option_value(args, "--operations", ""); ops != "" do append(&fields, json_kv_raw("operations", ops))
 	if g := option_value(args, "--guard", ""); g != "" do append(&fields, json_kv_raw("guard", g))
 	if s := option_value(args, "--status", ""); s != "" do append(&fields, json_kv("status", s))
-	if su := option_value(args, "--snooze-until", ""); su != "" do append(&fields, json_kv("snooze_until", su))
 	if ttl := option_value(args, "--ttl-at", ""); ttl != "" do append(&fields, json_kv("ttl_at", ttl))
 	return json_object_from_slice(fields[:])
 }
@@ -1330,9 +1328,6 @@ render_human_card :: proc(body: string) {
 	project_id := ""
 	if s, ok := card_obj["project_id"].(json.String); ok do project_id = string(s)
 
-	snooze_until := ""
-	if s, ok := card_obj["snooze_until"].(json.String); ok do snooze_until = string(s)
-
 	ttl_at := ""
 	if s, ok := card_obj["ttl_at"].(json.String); ok do ttl_at = string(s)
 
@@ -1349,7 +1344,6 @@ render_human_card :: proc(body: string) {
 		fmt.printfln("Confidence: %.2f", confidence)
 	}
 	if project_id != "" do fmt.printfln("Project:    %s", project_id)
-	if snooze_until != "" do fmt.printfln("Snoozed:    %s", snooze_until)
 	if ttl_at != "" do fmt.printfln("TTL:        %s", ttl_at)
 	if rationale != "" do fmt.printfln("Rationale:  %s", rationale)
 
@@ -2472,10 +2466,10 @@ print_help_cards :: proc() {
 	fmt.println("      [--rationale <t>] [--scope <project|global>] [--provider <p>]")
 	fmt.println("      [--confidence <float>] [--project <id>] [--source-refs <json>]")
 	fmt.println("      [--operations <json>] [--guard <json>]")
-	fmt.println("  discard <card-id>                   Discard a card without executing operations.")
+	fmt.println("  discard <card-id>                   Withdraw an action card you created (no operations run).")
 	fmt.println("  accept  <card-id>                   Accept card and atomically execute all operations.")
 	fmt.println("")
-	fmt.println("  (agent mode has no reject/snooze — those are hub/user mode only.)")
+	fmt.println("  (agent mode has no reject: that is hub/user mode only.)")
 	fmt.println("")
 	fmt.println("OPERATIONS  (a card's operation types; each carries a human `label` shown in the dashboard)")
 	fmt.println("  task.review             Post your review verdict on a task. args: task_id, attempt_no,")

@@ -24,10 +24,11 @@ switch is never ignored.
 
 A card is deleted only when all of these hold, checked in the transaction that deletes it:
 
-1. Its status is accepted, rejected, discarded or resolved. Pending, snoozed and unknown statuses are never deleted.
+1. Its status is accepted, rejected, discarded or resolved. Pending and unknown statuses are never deleted (a row still stored as snoozed is pending).
 2. It settled (`updated_at`) more than 7 days ago. An unreadable time keeps the card.
 3. Its source no longer needs you: the ticket is finished, gone, or asks nothing of you; the message was read or answered; the memory proposal is no longer pending or has expired; the placement attempt is over or has no failures.
 4. For your own decisions, the source cannot produce the same card again. A live ticket that has not changed since you decided, or a placement card on the current attempt, is kept.
+5. It does not remember a [deleted](reference/attention-card-delete.md) request that could be asked again. A ticket card you deleted, or a card of any status that remembers earlier deleted requests, is kept until its ticket is finished, its placement attempt is over, or its agent has no open question. A card remembers at most 32 earlier requests; past that the oldest is forgotten.
 
 An action card created by an agent or the curator has no source, so rules 1 and 2 decide.
 Card types the policy does not recognise are kept. A ticket in review that involves you is
@@ -44,8 +45,11 @@ mode decides: `off` does nothing, `dry-run` only counts, `delete` deletes.
 
 | Source | Removed | Kept |
 |---|---|---|
-| Chain archived | Its ticket, placement and question cards of any status; its settled created action cards | Your decisions that a restored chain would ask again; pending and snoozed created action cards, until their own expiry; memory cards |
+| Chain archived | Its ticket, placement and question cards of any status; its settled created action cards | Your decisions, and cards that remember deleted requests (rule 5), that a restored chain would ask again; pending created action cards, until their own expiry; memory cards |
 | Memory archived | Its proposal card, any status | |
+
+A pending card kept because of rule 5 becomes resolved, so it leaves the lists like a removed
+one. Restoring the chain shows it again only for a request you did not delete.
 
 Archiving is the only way a memory is deleted. Tickets, chains and messages have no delete
 path, so nothing is done for them.
@@ -54,8 +58,9 @@ In `delete` mode a failed check or delete fails the archive: nothing changes and
 again. In `dry-run` a failed count is only logged.
 
 In `delete` mode an archived chain projects no ticket or question cards. Restoring the chain
-projects them again for what still needs you; a card that was snoozed comes back as pending.
-The full check at startup and daily, and the recheck of changed sources every 10 minutes, repair a restore that was interrupted. In `off`
+projects them again for what still needs you.
+The full check at startup and daily, and the recheck of changed sources every 10 minutes,
+repair a restore that was interrupted. In `off`
 and `dry-run` the lists do not change, so an archived chain's cards stay as before.
 
 Turning `delete` on hides the live cards of chains archived earlier but does not delete them.
@@ -108,7 +113,7 @@ Turning deletion on also clears the existing backlog: there is no separate backf
 4. Restart the hub with `--retention cards=delete`.
 5. Compare the increase in `rows_deleted_total` after a full scan with the dry-run
    total, allowing for intervening activity. Confirm that the cleanup did not
-   remove pending or snoozed cards. Up to 10,000 rows are examined per run.
+   remove pending cards. Up to 10,000 rows are examined per run.
 
 **To stop:** restart with `--retention cards=off` (or `dry-run`). A batch already committed
 stays deleted.

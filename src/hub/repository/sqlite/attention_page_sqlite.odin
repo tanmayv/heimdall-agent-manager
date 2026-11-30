@@ -4,19 +4,19 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
 // Select and count the same scoped snapshot in one statement. The live-row
-// index bounds the scan to the owner's pending or snoozed rows. The
+// index bounds the scan to the owner's pending rows (and rows still stored as
+// snoozed, which read as pending). The
 // conversation lookup is by primary key, and only for chain-filtered messages.
 ATTENTION_PAGE_SQL :: `
 WITH snapshot AS (
 	SELECT CASE WHEN ?14 >= 0 THEN ?14 ELSE coalesce(
 		(SELECT revision FROM attention_card_revisions WHERE owner_user_id = ?1), 0) END AS revision
 ), scoped AS MATERIALIZED (
-	SELECT card_id, kind, attention_since, snooze_until, attention_revision,
+	SELECT card_id, kind, attention_since, attention_revision,
 		CASE
 			WHEN EXISTS (SELECT 1 FROM attention_assignments a
 				WHERE a.owner_user_id = cards.owner_user_id AND a.card_id = cards.card_id
 					AND a.status = 'assigned' AND (a.fix = 1 OR a.source_marker = coalesce(nullif(cards.source_marker, ''), cards.attention_since))) THEN 4
-			WHEN status = 'snoozed' AND (snooze_until = '' OR snooze_until > ?2) THEN 3
 			WHEN kind = 'task' AND attention_since < ?6 THEN 0
 			WHEN kind = 'task' OR (kind = 'message' AND attention_since < ?7)
 				OR (kind = 'memory' AND NULLIF(json_extract(
@@ -50,14 +50,12 @@ WITH snapshot AS (
 		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'memory'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'approval'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since < ?3),
-		count(*) FILTER (WHERE rank = 3),
 		count(*) FILTER (WHERE rank = 4)
 	FROM scoped
 ), keyed AS (
-	SELECT *, CASE WHEN rank = 3 THEN coalesce(nullif(snooze_until, ''), '~') ELSE attention_since END AS sort_at
+	SELECT *, attention_since AS sort_at
 	FROM scoped
 	WHERE ((rank = 4 AND ?9 IN ('assigned', '*'))
-		OR (rank = 3 AND ?9 IN ('', 'snoozed', '*'))
 		OR (rank < 3 AND attention_since >= ?3 AND (?9 IN ('', '*') OR kind = ?9)))
 		AND (?16 = '' OR card_id IN (SELECT value FROM json_each(CASE WHEN ?16 = '' THEN '[]' ELSE ?16 END)))
 ), paged AS (
@@ -67,7 +65,7 @@ WITH snapshot AS (
 	ORDER BY rank, sort_at, card_id LIMIT ?13
 ), legacy_ranked AS (
 	SELECT card_id, rank, sort_at, row_number() OVER (
-		PARTITION BY CASE WHEN rank = 3 THEN 'snoozed' WHEN rank = 4 THEN 'assigned' ELSE kind END
+		PARTITION BY CASE WHEN rank = 4 THEN 'assigned' ELSE kind END
 		ORDER BY sort_at, card_id
 	) AS position
 	FROM keyed WHERE ?15 > 0
@@ -132,10 +130,9 @@ attention_read_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, q: iface.
 		counts.memory = int(sqlite3_column_int64(stmt, 25))
 		counts.approval = int(sqlite3_column_int64(stmt, 26))
 		counts.older = int(sqlite3_column_int64(stmt, 27))
-		counts.snoozed = int(sqlite3_column_int64(stmt, 28))
-		counts.assigned = int(sqlite3_column_int64(stmt, 29))
-		rev = sqlite3_column_int64(stmt, 30)
-		restart = sqlite3_column_int64(stmt, 31) != 0
+		counts.assigned = int(sqlite3_column_int64(stmt, 28))
+		rev = sqlite3_column_int64(stmt, 29)
+		restart = sqlite3_column_int64(stmt, 30) != 0
 		if column_text_unowned(stmt, 0) == "" do continue
 		c := card_from_stmt(stmt)
 		append(&out, iface.Attention_Page_Row{

@@ -26,7 +26,7 @@ test_attention_item_json_task_golden :: proc(t: ^testing.T) {
 	}
 	b := strings.builder_make(context.temp_allocator)
 	write_attention_item_json(&b, item)
-	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_task_task_1","kind":"task","provider":"task_validation","reason":"awaiting_review","urgency":"warn","status":"pending","snoozed":false,"snooze_until":"","attention_since":"2026-10-01T02:00:00Z","title":"vault:v2:abc==","rationale":"Waiting on your review","primary_op":"task.vote","operations":[{"op":"task.vote","label":"Approve","args":{"task_id":"task_1","result":"lgtm"}}],"details":{"priority":"p1","status":"in_validation","bridge_id":"brg_1","assignee_name":"soloist #1","excerpt":null},"action_refs":{"chain_id":"chain_1","task_id":"task_1"},"context":{"chain_title":"vault:v2:chain==","agent_name":"soloist #1","project_name":""}}`)
+	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_task_task_1","kind":"task","provider":"task_validation","reason":"awaiting_review","urgency":"warn","status":"pending","snoozed":false,"snooze_until":"","attention_since":"2026-10-01T02:00:00Z","title":"vault:v2:abc==","rationale":"Waiting on your review","primary_op":"task.vote","operations":[{"op":"task.vote","label":"Approve","args":{"task_id":"task_1","result":"lgtm"}}],"details":{"priority":"p1","status":"in_validation","bridge_id":"brg_1","assignee_name":"soloist #1","excerpt":null},"action_refs":{"chain_id":"chain_1","task_id":"task_1"},"context":{"chain_id":"","chain_title":"vault:v2:chain==","agent_name":"soloist #1","project_name":""}}`)
 }
 
 @(test)
@@ -44,14 +44,14 @@ test_attention_item_json_message_golden :: proc(t: ^testing.T) {
 	}
 	b := strings.builder_make(context.temp_allocator)
 	write_attention_item_json(&b, item)
-	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_msg_inst_1","kind":"message","provider":"message_options","reason":"question","urgency":"info","status":"pending","snoozed":false,"snooze_until":"","attention_since":"2026-10-01T01:05:00Z","title":"vault:v2:q==","rationale":"Waiting on your reply","primary_op":null,"operations":[],"details":{"excerpt":{"author_name":"soloist #1","body":"vault:v2:q==","at":"2026-10-01T01:05:00Z"},"options":["Yes","No"],"other_unread":2},"action_refs":{"conversation_id":"chat_1","agent_instance_id":"inst_1","message_id":"msg_1"},"context":{"chain_title":"","agent_name":"soloist #1","project_name":""}}`)
+	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_msg_inst_1","kind":"message","provider":"message_options","reason":"question","urgency":"info","status":"pending","snoozed":false,"snooze_until":"","attention_since":"2026-10-01T01:05:00Z","title":"vault:v2:q==","rationale":"Waiting on your reply","primary_op":null,"operations":[],"details":{"excerpt":{"author_name":"soloist #1","body":"vault:v2:q==","at":"2026-10-01T01:05:00Z"},"options":["Yes","No"],"other_unread":2},"action_refs":{"conversation_id":"chat_1","agent_instance_id":"inst_1","message_id":"msg_1"},"context":{"chain_id":"","chain_title":"","agent_name":"soloist #1","project_name":""}}`)
 }
 
 @(test)
 test_attention_counts_json_golden :: proc(t: ^testing.T) {
 	b := strings.builder_make(context.temp_allocator)
-	write_attention_counts_json(&b, iface.Attention_Counts{message = 1, task = 2, memory = 3, approval = 2, older = 4, snoozed = 5})
-	testing.expect_value(t, strings.to_string(b), `{"total":8,"older":4,"message":1,"task":2,"memory":3,"approval":2,"snoozed":5,"agent_blocker":0}`)
+	write_attention_counts_json(&b, iface.Attention_Counts{message = 1, task = 2, memory = 3, approval = 2, older = 4})
+	testing.expect_value(t, strings.to_string(b), `{"total":8,"older":4,"message":1,"task":2,"memory":3,"approval":2,"snoozed":0,"agent_blocker":0}`)
 }
 
 @(test)
@@ -69,21 +69,21 @@ test_attention_item_json_memory_golden :: proc(t: ^testing.T) {
 	}
 	b := strings.builder_make(context.temp_allocator)
 	write_attention_item_json(&b, item)
-	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_mem_mem_1","kind":"memory","provider":"memory_proposal","reason":"memory_proposal","urgency":"info","status":"pending","snoozed":false,"snooze_until":"","attention_since":"2026-10-01T03:00:00Z","title":"vault:v2:t==","rationale":"Waiting on your approval","primary_op":"memory.approve","operations":[{"op":"memory.approve","label":"Approve","args":{"memory_id":"mem_1"}}],"details":{"type":"fact","title":"vault:v2:t==","description":"","body":"vault:v2:b==","expires_at":"2026-10-02T03:00:00Z","proposer_name":"soloist #21","agent_ids":["agt_1"],"project_ids":[],"bridge_ids":[],"template_ids":[]},"action_refs":{"memory_id":"mem_1","agent_instance_id":"inst_1","chain_id":"chain_1"},"context":{"chain_title":"vault:v2:c==","agent_name":"soloist #21","project_name":"","scope":{"agents":["codex-reviewer"],"projects":["vault:v2:p=="],"bridges":[],"templates":[]}}}`)
+	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_mem_mem_1","kind":"memory","provider":"memory_proposal","reason":"memory_proposal","urgency":"info","status":"pending","snoozed":false,"snooze_until":"","attention_since":"2026-10-01T03:00:00Z","title":"vault:v2:t==","rationale":"Waiting on your approval","primary_op":"memory.approve","operations":[{"op":"memory.approve","label":"Approve","args":{"memory_id":"mem_1"}}],"details":{"type":"fact","title":"vault:v2:t==","description":"","body":"vault:v2:b==","expires_at":"2026-10-02T03:00:00Z","proposer_name":"soloist #21","agent_ids":["agt_1"],"project_ids":[],"bridge_ids":[],"template_ids":[]},"action_refs":{"memory_id":"mem_1","agent_instance_id":"inst_1","chain_id":"chain_1"},"context":{"chain_id":"","chain_title":"vault:v2:c==","agent_name":"soloist #21","project_name":"","scope":{"agents":["codex-reviewer"],"projects":["vault:v2:p=="],"bridges":[],"templates":[]}}}`)
 }
 
 @(test)
-test_attention_item_json_snoozed_golden :: proc(t: ^testing.T) {
+test_attention_item_json_request_key_golden :: proc(t: ^testing.T) {
 	item := card_service.Attention_Item{
 		card = domain.Card{
-			card_id = "crd_task_task_2", kind = "task", provider = "task_validation", status = "snoozed", snooze_until = "2026-10-02T09:00:00Z",
+			card_id = "crd_task_task_2", kind = "task", provider = "task_validation", status = "pending",
 			attention_since = "2026-10-01T02:00:00Z", title = "t", rationale = "r", operations_json = "[]", details_json = "{}", action_refs_json = "{}",
 		},
-		reason = "awaiting_review", urgency = "warn", snoozed = true,
+		reason = "awaiting_review", urgency = "warn", request_key = "abc123",
 	}
 	b := strings.builder_make(context.temp_allocator)
 	write_attention_item_json(&b, item)
-	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_task_task_2","kind":"task","provider":"task_validation","reason":"awaiting_review","urgency":"warn","status":"snoozed","snoozed":true,"snooze_until":"2026-10-02T09:00:00Z","attention_since":"2026-10-01T02:00:00Z","title":"t","rationale":"r","primary_op":null,"operations":[],"details":{},"action_refs":{},"context":{"chain_title":"","agent_name":"","project_name":""}}`)
+	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_task_task_2","kind":"task","provider":"task_validation","reason":"awaiting_review","urgency":"warn","status":"pending","snoozed":false,"snooze_until":"","request_key":"abc123","attention_since":"2026-10-01T02:00:00Z","title":"t","rationale":"r","primary_op":null,"operations":[],"details":{},"action_refs":{},"context":{"chain_id":"","chain_title":"","agent_name":"","project_name":""}}`)
 }
 
 @(test)
@@ -189,4 +189,58 @@ test_attention_grouped_question_light_serializes_sealed_controls :: proc(t: ^tes
 		strings.contains(res.body, `"question_group":`) &&
 		strings.contains(res.body, `"id":"stage"`) &&
 		!strings.contains(res.body, "Staging"), "light wire keeps grouped controls and sealed labels")
+}
+
+@(test)
+test_card_delete_wire_and_snooze_refusal :: proc(t: ^testing.T) {
+	f: MQ_HTTP_Fixture
+	mq_http_open(t, &f, "card_delete_wire")
+	defer mq_http_base_close(f.base)
+	card_impl: sqlite.Card_Repo_SQLite
+	repo := sqlite.new_card_repository(&card_impl, &f.base.conn)
+	attention_impl: sqlite.Attention_Repo_SQLite
+	attention := sqlite.new_attention_repository(&attention_impl, &f.base.conn)
+	svc := card_service.new_card_service(cards = &repo, projects = nil, taskchains = nil, content = &f.svc, clock = &f.base.clock, ids = &f.base.ids)
+	card_service.init_attention(&svc, &attention)
+	f.agent_handlers.cards = &svc
+	source := mq_http_source(t, &f)
+	projected, perr := card_service.project_message_card(&svc, source.owner_user_id, source.sender_agent_instance_id)
+	if !testing.expect(t, projected, perr.message) do return
+	id := card_service.attention_message_card_id(source.sender_agent_instance_id)
+	card, found, _ := iface.card_get(&repo, id)
+	if !testing.expect(t, found, "question card") do return
+	handlers := Card_Handlers{auth = &f.base.auth_svc, cards = &svc, clock = &f.base.clock}
+	act :: proc(h: ^Card_Handlers, f: ^MQ_HTTP_Fixture, id: domain.Card_ID, action, body: string) -> Response {
+		return card_action_handler(h, mq_http_req(f.base, strings.concatenate({"/api/v1/cards/", string(id), "/", action}, context.temp_allocator), body))
+	}
+
+	// An older client gets a clear refusal, and the card stays.
+	res := act(&handlers, &f, id, "snooze", `{"snooze_until":"2099-01-01T00:00:00Z"}`)
+	testing.expect(t, res.status == 400 || res.status == 422, res.body)
+	testing.expect(t, strings.contains(res.body, "snooze was removed"), res.body)
+
+	// An agent cannot delete the question, not even its own.
+	agent_req := mq_http_req(f.base, "/api/v1/agent-actions/cards/discard", strings.concatenate({`{"agent_instance_id":"inst_mq","params":{"card_id":"`, string(id), `"}}`}, context.temp_allocator))
+	agent_req.headers = {{name = "Authorization", value = strings.concatenate({"Bearer ", f.base.bridge_token}, context.temp_allocator)}}
+	res = agent_action_card_discard_handler(&f.agent_handlers, agent_req)
+	testing.expect_value(t, res.status, 403)
+
+	res = act(&handlers, &f, id, "discard", `{"expected_message_id":"msg_other"}`)
+	testing.expect_value(t, res.status, 409)
+	res = act(&handlers, &f, id, "discard", `{"expected_request":"another"}`)
+	testing.expect_value(t, res.status, 409)
+	kept, _, _ := iface.card_get(&repo, id)
+	testing.expect_value(t, kept.status, domain.CARD_STATUS_PENDING)
+
+	// The key a client sends back is the one the light list gave it.
+	list := mq_http_req(f.base, "/api/v1/attention", "")
+	list.method = "GET"
+	list.query = "since=all&kind=message&view=light"
+	listed := attention_handler(&handlers, list)
+	key := card_service.attention_request_key(card)
+	testing.expect(t, strings.contains(listed.body, strings.concatenate({`"request_key":"`, key, `"`}, context.temp_allocator)), listed.body)
+	res = act(&handlers, &f, id, "discard", strings.concatenate({`{"expected_request":"`, key, `","expected_message_id":"`, source.message_id, `"}`}, context.temp_allocator))
+	testing.expect(t, res.status == 200 && strings.contains(res.body, `"status":"discarded"`), res.body)
+	msg, has, _ := iface.content_get_message(f.svc.content, source.message_id)
+	testing.expect(t, has && msg.read_at == source.read_at, "the question itself is untouched")
 }

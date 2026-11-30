@@ -19,7 +19,7 @@ card_activity_capture :: proc(ctx: rawptr, instance_id: string) {
 
 // REQ-CIS-1: the user answering a coordinator's action card (sent with chat
 // send --actions) resets that coordinator's idle stamp; a card no message
-// carried, a snooze, and an agent acting on a card do not.
+// carried, and an agent acting on a card do not.
 @(test)
 test_user_answering_sent_action_card_reports_activity :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -61,10 +61,20 @@ test_user_answering_sent_action_card_reports_activity :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, len(capture.ids), 1) do return
 	testing.expect_value(t, capture.ids[0], "inst_card_coord")
 
-	// Snoozing is not an answer; an agent acting on a card is not a user event.
-	note_card_answered(&svc, user, "snooze", accepted)
+	// Deleting one resets the timer and sends nothing.
+	dropped := make_card(t, &svc, user, "sent, then deleted")
+	carry(t, &content_repo, "msg_card_dropped", fmt.tprintf(`["%s"]`, dropped.card_id), now)
+	testing.expect(t, sqlite.exec(&conn, "CREATE TEMP TRIGGER no_message BEFORE INSERT ON main.chat_messages BEGIN SELECT RAISE(ABORT, 'no message may be sent'); END;"), "guard messages")
+	gone, gok, gerr := discard_card(&svc, user, dropped.card_id)
+	if !testing.expectf(t, gok, "delete: %s", gerr.message) do return
+	note_card_answered(&svc, user, "discard", gone)
+	testing.expect_value(t, len(capture.ids), 2)
+	testing.expect(t, sqlite.exec(&conn, "DROP TRIGGER no_message;"), "guard removed")
+	clear(&capture.ids)
+
+	// An agent acting on a card is not a user event.
 	note_card_answered(&svc, agent, "accept", accepted)
-	testing.expect_value(t, len(capture.ids), 1)
+	testing.expect_value(t, len(capture.ids), 0)
 
 	// A card no message carried (only a near-miss id is carried) has no addressee.
 	orphan := make_card(t, &svc, user, "curator card")
@@ -72,5 +82,5 @@ test_user_answering_sent_action_card_reports_activity :: proc(t: ^testing.T) {
 	discarded, dok, derr := discard_card(&svc, user, orphan.card_id)
 	if !testing.expectf(t, dok, "discard: %s", derr.message) do return
 	note_card_answered(&svc, user, "discard", discarded)
-	testing.expect_value(t, len(capture.ids), 1)
+	testing.expect_value(t, len(capture.ids), 0)
 }

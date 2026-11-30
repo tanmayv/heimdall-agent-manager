@@ -6,6 +6,8 @@ import "core:time"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
+import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
 
 ph_ago :: proc(d: time.Duration) -> string {
 	return platform.format_rfc3339_utc(time.time_add(time.now(), -d))
@@ -97,49 +99,79 @@ test_attention_ranges_counts_and_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, bad_kind.code, domain.Error_Code.Validation_Failed)
 }
 
+// ph_store_snoozed stores a row the way a hub with snooze left it.
+ph_store_snoozed :: proc(t: ^testing.T, h: ^Projector_Harness, id: domain.Card_ID, until: string) {
+	ok := sqlite.exec(&h.conn, fmt.tprintf("UPDATE cards SET status = 'snoozed', snooze_until = '%s' WHERE card_id = '%s'", until, id))
+	testing.expect(t, ok, "store a snoozed row")
+}
+
+// Snooze was removed without a migration: stored rows read as pending everywhere.
 @(test)
-test_attention_snoozed_and_resolved_are_hidden :: proc(t: ^testing.T) {
+test_attention_stored_snoozed_rows_read_as_pending :: proc(t: ^testing.T) {
 	h: Projector_Harness
-	ph_open(t, &h, "att_api_snooze")
+	ph_open(t, &h, "att_stored_snooze", in_memory = true)
 	defer ph_close(&h)
 	ph_seed_attention(t, &h)
+	pm_seed_memory_fixtures(t, &h)
+	mem := pm_propose(t, &h, "Keep this memory")
+	made, created, _ := create_card(&h.svc, ph_auth(), {title = "Approve it", provider = "agent"})
+	testing.expect(t, created, "created card")
+	ids := []domain.Card_ID{attention_task_card_id("task_2h"), "crd_msg_inst_q", attention_memory_card_id(mem.memory_id), made.card_id}
+	for id, i in ids do ph_store_snoozed(t, &h, id, "2099-01-01T00:00:00Z" if i % 2 == 0 else "")
 
-	_, _, _ = snooze_card(&h.svc, ph_auth(), attention_task_card_id("task_2h"), "2099-01-01T00:00:00Z")
-	r, _ := list_attention(&h.svc, ph_auth(), "all", "task", true)
-	testing.expect_value(t, r.counts.task, 2)
-	testing.expect_value(t, r.counts.snoozed, 1)
-	for item in r.items do testing.expect(t, !item.snoozed, "the task filter returns live cards only")
+	r, _ := list_attention(&h.svc, ph_auth(), "all", "", true)
+	defer delete(r.items)
+	testing.expect_value(t, r.counts.task, 3)
+	testing.expect_value(t, r.counts.message, 1)
+	testing.expect_value(t, r.counts.memory, 1)
+	testing.expect_value(t, r.counts.approval, 1)
+	testing.expect_value(t, len(r.items), 6)
+	for item in r.items do testing.expect(t, item.card.status == domain.CARD_STATUS_PENDING && item.card.snooze_until == "", "read as pending")
+	count, _ := iface.attention_count(&h.attention, PH_OWNER, "", "2026-10-02T00:00:00Z")
+	testing.expect_value(t, count.task + count.message + count.memory + count.approval, 6)
+	listed, _ := list_cards(&h.svc, ph_auth(), {status = domain.CARD_STATUS_PENDING})
+	defer delete(listed)
+	testing.expect_value(t, len(listed), 6)
+	old_tab, tab_err := list_attention(&h.svc, ph_auth(), "all", ATTENTION_FILTER_SNOOZED, true)
+	testing.expect(t, tab_err.code == .None && len(old_tab.items) == 0, "an older client's Snoozed tab is empty, not an error")
 
-	// The Snoozed tab: range-independent (even 6h shows it), flagged, after live items.
-	rs, _ := list_attention(&h.svc, ph_auth(), "6h", ATTENTION_FILTER_SNOOZED, true)
-	testing.expect_value(t, rs.counts.snoozed, 1)
-	testing.expect_value(t, len(rs.items), 1)
-	if len(rs.items) == 1 {
-		testing.expect_value(t, string(rs.items[0].card.card_id), "crd_task_task_2h")
-		testing.expect(t, rs.items[0].snoozed, "snoozed item is flagged")
-		testing.expect_value(t, rs.items[0].card.snooze_until, "2099-01-01T00:00:00Z")
-		testing.expect_value(t, rs.items[0].ctx.chain_title, "vault:v2:chain-title")
+	// Reconcile leaves them live without writing a migration.
+	testing.expect_value(t, reconcile_attention(&h.svc).failed, 0)
+	again, _ := ph_card(t, &h, ids[0])
+	testing.expect_value(t, again.status, domain.CARD_STATUS_PENDING)
+
+	// Every write works on them: retire, accept, reject, delete.
+	ph_save_task(t, &h, ph_task("task_2h", .Completed, ph_ago(time.Minute)))
+	gone, _ := ph_card(t, &h, ids[0])
+	testing.expect_value(t, gone.status, domain.CARD_STATUS_RESOLVED)
+	_, deleted, derr := discard_card(&h.svc, ph_auth(), ids[1])
+	testing.expect(t, deleted, derr.message)
+	_, rejected, rerr := reject_card(&h.svc, ph_auth(), ids[2])
+	testing.expect(t, rejected, rerr.message)
+	_, accepted, aerr := accept_card(&h.svc, ph_auth(), ids[3])
+	testing.expect(t, accepted, aerr.message)
+	last, _ := list_attention(&h.svc, ph_auth(), "all", "", true)
+	defer delete(last.items)
+	testing.expect_value(t, len(last.items), 2)
+}
+
+@(test)
+test_snooze_is_refused_everywhere :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_snooze_refused", in_memory = true)
+	defer ph_close(&h)
+	for input in ([]Card_Input{{title = "A", status = domain.CARD_STATUS_SNOOZED}, {title = "A", snooze_until = "2099-01-01T00:00:00Z"}}) {
+		_, ok, err := create_card(&h.svc, ph_auth(), input)
+		testing.expect(t, !ok && err.code == .Validation_Failed && err.message == ERR_SNOOZE_REMOVED, err.message)
 	}
-	rall, _ := list_attention(&h.svc, ph_auth(), "all", "", true)
-	testing.expect_value(t, len(rall.items), 4)
-	if len(rall.items) == 4 do testing.expect(t, rall.items[3].snoozed, "snoozed items come last")
-
-	// Acting on a snoozed card works in place (no wake step): approving it
-	// retires it from the Snoozed tab.
-	_, accepted, _ := accept_card(&h.svc, ph_auth(), attention_task_card_id("task_2h"))
-	testing.expect(t, accepted, "a snoozed card accepts like a pending one")
-	ra2, _ := list_attention(&h.svc, ph_auth(), "all", ATTENTION_FILTER_SNOOZED, true)
-	testing.expect_value(t, ra2.counts.snoozed, 0)
-	testing.expect_value(t, len(ra2.items), 0)
-	// An expired snooze is live again.
-	_, _, _ = snooze_card(&h.svc, ph_auth(), attention_task_card_id("task_30h"), "2000-01-01T00:00:00Z")
-	r2, _ := list_attention(&h.svc, ph_auth(), "all", "task", true)
-	testing.expect_value(t, r2.counts.task, 2)
-	// Resolved (task left validation) disappears.
-	ph_save_task(t, &h, ph_task("task_10d", .Completed, ph_ago(time.Minute)))
-	r3, _ := list_attention(&h.svc, ph_auth(), "all", "task", true)
-	testing.expect_value(t, r3.counts.task, 1)
-	testing.expect_value(t, len(r3.items), 1)
+	made, created, _ := create_card(&h.svc, ph_auth(), {title = "Approve it", provider = "agent"})
+	testing.expect(t, created, "created card")
+	for input in ([]Card_Update_Input{{has_status = true, status = domain.CARD_STATUS_SNOOZED}, {has_snooze_until = true, snooze_until = "2099-01-01T00:00:00Z"}}) {
+		_, ok, err := update_card(&h.svc, ph_auth(), made.card_id, input)
+		testing.expect(t, !ok && err.code == .Validation_Failed && err.message == ERR_SNOOZE_REMOVED, err.message)
+	}
+	same, _ := ph_card(t, &h, made.card_id)
+	testing.expect_value(t, same.status, domain.CARD_STATUS_PENDING)
 }
 
 @(test)
@@ -173,10 +205,6 @@ test_attention_every_card_write_notifies :: proc(t: ^testing.T) {
 	before = count(&h)
 	_, _, _ = update_card(&h.svc, ph_auth(), created.card_id, Card_Update_Input{title = "Renamed", has_title = true})
 	testing.expect(t, count(&h) > before, "update notifies")
-
-	before = count(&h)
-	_, _, _ = snooze_card(&h.svc, ph_auth(), created.card_id, "2099-01-01T00:00:00Z")
-	testing.expect(t, count(&h) > before, "snooze notifies")
 
 	before = count(&h)
 	_, _, _ = discard_card(&h.svc, ph_auth(), created.card_id)

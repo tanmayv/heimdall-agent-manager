@@ -32,7 +32,7 @@ Attention_List_Actionable_Instance_IDs_Proc :: proc(ctx: rawptr, owner_user_id: 
 Attention_List_Pending_Memory_IDs_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]string, domain.Domain_Error)
 
 // Attention_List_Live_Cards_Proc lists an owner's cards of provider that are
-// still live for the deck (pending or snoozed) -- the reconciliation sweep
+// still live for the deck (pending) -- the reconciliation sweep
 // re-projects each one so a stale card is retired.
 Attention_List_Live_Cards_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, provider: string) -> ([]domain.Card, domain.Domain_Error)
 
@@ -45,6 +45,7 @@ Settled_Card :: struct {
 	status:        string,
 	updated_at:    string,
 	source_marker: string,
+	has_discarded_requests: bool, // details remember earlier deleted requests
 }
 
 // Attention_List_Settled_Cards_Proc lists settled (accepted, rejected,
@@ -92,21 +93,17 @@ Attention_List_Owners_Proc :: proc(ctx: rawptr) -> ([]domain.User_ID, domain.Dom
 
 // ---- attention API reads ----
 
-// A card is LIVE for the deck when it is pending, or snoozed with a snooze that
-// has expired as of now. cutoff is the RFC3339 lower bound on attention_since
+// A card is LIVE for the deck when it is pending. cutoff is the RFC3339 lower bound on attention_since
 // ('' = all time).
 
 // Attention_Counts: live cards per kind with attention_since >= cutoff, plus
-// older = live cards (any served kind) older than cutoff, plus snoozed = cards
-// (any served kind) whose snooze is still running -- range-independent, and
-// never part of the deck's total.
+// older = live cards (any served kind) older than cutoff.
 Attention_Counts :: struct {
 	message: int,
 	task:    int,
 	memory:  int,
 	approval: int,
 	older:   int,
-	snoozed: int,
 	assigned: int,
 	// Live agent blockers (in memory, never stored); the card service fills it.
 	agent_blocker: int,
@@ -115,9 +112,6 @@ Attention_Counts :: struct {
 // Attention_List_Cards_Proc lists one kind's live cards in range, oldest first
 // (attention_since ASC, card_id ASC), at most limit.
 Attention_List_Cards_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, kind, cutoff, now: string, limit: int) -> ([]domain.Card, domain.Domain_Error)
-// Attention_List_Snoozed_Cards_Proc lists the served kinds' cards whose snooze is
-// still running as of now (snooze_until '' or > now), soonest to wake first.
-Attention_List_Snoozed_Cards_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, now: string, limit: int) -> ([]domain.Card, domain.Domain_Error)
 Attention_Count_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, cutoff, now: string) -> (Attention_Counts, domain.Domain_Error)
 
 // Attention_Context resolves display context in batch (one query per map),
@@ -160,7 +154,6 @@ Attention_Repository :: struct {
 	delete_card:                   Attention_Delete_Card_Proc,
 	list_chain_instance_ids:       Attention_List_Chain_Instance_IDs_Proc,
 	list_cards:                    Attention_List_Cards_Proc,
-	list_snoozed_cards:            Attention_List_Snoozed_Cards_Proc,
 	count:                         Attention_Count_Proc,
 	read_page:                     Attention_Read_Page_Proc,
 	resolve_context:               Attention_Resolve_Context_Proc,
@@ -256,11 +249,6 @@ attention_list_cards :: proc(r: ^Attention_Repository, owner: domain.User_ID, ki
 	return r.list_cards(r.ctx, owner, kind, cutoff, now, limit)
 }
 
-attention_list_snoozed_cards :: proc(r: ^Attention_Repository, owner: domain.User_ID, now: string, limit: int) -> ([]domain.Card, domain.Domain_Error) {
-	if r == nil || r.list_snoozed_cards == nil do return nil, attention_not_configured()
-	return r.list_snoozed_cards(r.ctx, owner, now, limit)
-}
-
 attention_count :: proc(r: ^Attention_Repository, owner: domain.User_ID, cutoff, now: string) -> (Attention_Counts, domain.Domain_Error) {
 	if r == nil || r.count == nil do return {}, attention_not_configured()
 	return r.count(r.ctx, owner, cutoff, now)
@@ -277,7 +265,7 @@ attention_resolve_context :: proc(r: ^Attention_Repository, owner: domain.User_I
 }
 
 // Attention_Page_Query orders the live set by (rank, sort time, card ID).
-// A traversal keeps its original clock so age and snooze do not change order
+// A traversal keeps its original clock so age does not change order
 // between pages. A per-owner revision fences later writes out of the pages;
 // the restart result is true if a current eligible row had to be fenced.
 Attention_Page_Key :: struct {

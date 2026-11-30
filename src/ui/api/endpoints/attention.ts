@@ -257,8 +257,11 @@ function attentionQuery(path: string, { since, kind, view, chainId, instanceId, 
 }
 
 // The newest change the hub announced. A read that started before the event may
-// answer with older state after it; that answer is read again, so it never
-// replaces what the event already patched in.
+// answer with older state after it, and must not replace what the event already
+// patched in: it is read again. A read that a burst keeps overtaking is bounded,
+// and followed by a full refetch (refetchIfBehind).
+const READ_ATTEMPTS = 4;
+const REFETCH_DELAY_MS = 300;
 let announced: { epoch: string; version: number } | null = null;
 
 export function announceAttentionVersion(epoch: string, version: number): void {
@@ -269,10 +272,21 @@ export function forgetAttentionVersion(): void {
   announced = null;
 }
 
-async function readCurrent<T extends AttentionSummary>(read: () => Promise<T>): Promise<T> {
-  const first = await read();
-  const behind = announced && first.epoch === announced.epoch && first.version !== undefined && first.version < announced.version;
-  return behind ? read() : first;
+function isBehind(data: AttentionSummary): boolean {
+  return Boolean(announced && data.epoch === announced.epoch && data.version !== undefined && data.version < announced.version);
+}
+
+async function readCurrent<T extends AttentionSummary>(read: () => Promise<T>): Promise<{ data: T; meta: { behind: boolean } }> {
+  let data = await read();
+  for (let tries = 1; tries < READ_ATTEMPTS && isBehind(data); tries += 1) data = await read();
+  return { data, meta: { behind: isBehind(data) } };
+}
+
+async function refetchIfBehind(dispatch: any, queryFulfilled: Promise<{ meta: unknown }>): Promise<void> {
+  try {
+    const { meta } = await queryFulfilled;
+    if ((meta as { behind?: boolean } | undefined)?.behind) setTimeout(() => dispatch(heimdallApi.util.invalidateTags([{ type: 'Attention', id: 'ALL' }])), REFETCH_DELAY_MS);
+  } catch { /* the query reports its own error */ }
 }
 
 function readVersion(data: any): Pick<AttentionSummary, 'epoch' | 'version'> {
@@ -336,24 +350,26 @@ export const attentionApi = heimdallApi.injectEndpoints({
     getAttentionSummary: build.query<AttentionSummary, { since: AttentionRange }>({
       queryFn: async ({ since }) => {
         try {
-          return { data: await readCurrent(async () => {
+          return await readCurrent(async () => {
             const data = await attentionQuery('/attention/summary', { since });
             return { since: (data?.since || since) as AttentionRange, counts: normalizeAttentionCounts(data?.counts), ...readVersion(data) };
-          }) };
+          });
         } catch (error) {
           return { error: customQueryError(error) as any };
         }
       },
       providesTags: [{ type: 'Attention' as const, id: 'ALL' }],
+      onQueryStarted: (_args, { dispatch, queryFulfilled }) => refetchIfBehind(dispatch, queryFulfilled),
       // Paused while the deck is open (the deck's counts are upserted here
       // instead), so the cached value must outlive that pause.
       keepUnusedDataFor: 3600,
     }),
     getAttention: build.query<AttentionResult, AttentionPageArgs>({
       queryFn: async (args) => {
-        try { return { data: await (args.cursor ? readAttentionPage(args) : readCurrent(() => readAttentionPage(args))) }; }
+        try { return args.cursor ? { data: await readAttentionPage(args) } : await readCurrent(() => readAttentionPage(args)); }
         catch (error) { return { error: customQueryError(error) as any }; }
       },
+      onQueryStarted: (_args, { dispatch, queryFulfilled }) => refetchIfBehind(dispatch, queryFulfilled),
       // Full-detail lists are refetched, not patched, when their kind changes.
       providesTags: (_result, _error, { view, kind }) => [
         { type: 'Attention' as const, id: 'ALL' },

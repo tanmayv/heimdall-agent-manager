@@ -49,7 +49,8 @@ ph_open :: proc(t: ^testing.T, h: ^Projector_Harness, name: string, in_memory :=
 	if in_memory {
 		h.path = ":memory:"
 	} else {
-		h.path = fmt.aprintf("%s/.cache/heimdall-tests/%s.db", os.get_env("HOME", context.temp_allocator), name)
+		// Other worktrees run the same tests at the same time.
+		h.path = fmt.aprintf("%s/.cache/heimdall-tests/%s-%d.db", os.get_env("HOME", context.temp_allocator), name, os.get_pid())
 		os.remove(h.path)
 	}
 	conn, ok, err := sqlite.open(h.path)
@@ -241,23 +242,16 @@ test_projector_user_decision_precedence :: proc(t: ^testing.T) {
 	c2, _ := ph_card(t, &h, cid)
 	testing.expect_value(t, c2.status, domain.CARD_STATUS_DISCARDED)
 
-	// A changed source (new review round) reactivates.
+	// Rewriting the ticket does not make it a new request ...
 	ph_save_task(t, &h, ph_task("task_p", .In_Validation, "2026-10-01T03:00:00Z"))
 	c3, _ := ph_card(t, &h, cid)
-	testing.expect_value(t, c3.status, domain.CARD_STATUS_PENDING)
-
-	// Snoozed: stays snoozed while the marker is unchanged ...
-	_, snooze_ok, _ := snooze_card(&h.svc, contracts.Auth_Context{kind = .Session, user_id = string(PH_OWNER)}, cid, "2099-01-01T00:00:00Z")
-	testing.expect(t, snooze_ok, "snooze")
-	_, _ = project_task_card(&h.svc, PH_OWNER, "task_p")
+	testing.expect_value(t, c3.status, domain.CARD_STATUS_DISCARDED)
+	// ... a new block does.
+	asked := ph_task("task_p", .In_Validation, "2026-10-01T04:00:00Z")
+	asked.blocked_on_json = `{"kind":"human","reason":"Which region?"}`
+	ph_save_task(t, &h, asked)
 	c4, _ := ph_card(t, &h, cid)
-	testing.expect_value(t, c4.status, domain.CARD_STATUS_SNOOZED)
-	testing.expect_value(t, c4.snooze_until, "2099-01-01T00:00:00Z")
-	// ... and wakes early when it changes.
-	ph_save_task(t, &h, ph_task("task_p", .In_Validation, "2026-10-01T05:00:00Z"))
-	c5, _ := ph_card(t, &h, cid)
-	testing.expect_value(t, c5.status, domain.CARD_STATUS_PENDING)
-	testing.expect_value(t, c5.snooze_until, "")
+	testing.expect_value(t, c4.status, domain.CARD_STATUS_PENDING)
 }
 
 // The accept <-> projector race, in both orders. accept_card executes the vote

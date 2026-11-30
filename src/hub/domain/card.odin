@@ -3,6 +3,8 @@ package domain
 CARD_STATUS_PENDING   :: "pending"
 CARD_STATUS_ACCEPTED  :: "accepted"
 CARD_STATUS_REJECTED  :: "rejected"
+// CARD_STATUS_SNOOZED is only found in stored rows from before snooze was
+// removed; the repository reads it as pending and nothing writes it.
 CARD_STATUS_SNOOZED   :: "snoozed"
 CARD_STATUS_DISCARDED :: "discarded"
 // CARD_STATUS_RESOLVED: retired by the system because its source no longer needs

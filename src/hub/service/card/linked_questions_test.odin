@@ -342,21 +342,6 @@ test_linked_question_dismissal_survives_fallback_but_not_new_block :: proc(t: ^t
 }
 
 @(test)
-test_linked_question_snooze_survives_fallback :: proc(t: ^testing.T) {
-	h: Projector_Harness
-	task, _, ok := phq_open_link(t, &h)
-	defer ph_close(&h)
-	if !ok do return
-	id := attention_task_card_id(task.task_id)
-	wake :: "2099-11-01T00:00:00Z"
-	_, snoozed, serr := snooze_card(&h.svc, ph_auth(), id, wake)
-	if !testing.expect(t, snoozed, serr.message) do return
-	ph_message(t, &h, "msg_newer", "chat_q", "inst_q", "user_to_agent", PHQ_NOW, "{}")
-	fallback, _ := ph_card(t, &h, id)
-	testing.expect(t, fallback.status == domain.CARD_STATUS_SNOOZED && fallback.snooze_until == wake && attention_json_field(fallback.action_refs_json, "message_id") == "", "same block retains its snooze as controls switch")
-}
-
-@(test)
 test_coordinator_unblock_retires_linked_question :: proc(t: ^testing.T) {
 	h: Projector_Harness
 	task, source, ok := phq_open_link(t, &h)

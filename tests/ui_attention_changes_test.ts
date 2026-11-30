@@ -79,9 +79,9 @@ class Hub {
     const head = { since: q.get('since'), counts: this.counts(chain), ...version };
     if (path === '/attention/summary') return head;
     const all = this.scope(chain).filter((c) => !q.get('kind') || c.kind === q.get('kind'));
-    const start = q.get('cursor') ? all.findIndex((c) => c.card_id > q.get('cursor')!) : 0;
+    const start = q.get('cursor') ? all.findIndex((c) => JSON.stringify(this.key(c)) > q.get('cursor')!) : 0;
     const page = all.slice(start, start + this.pageSize);
-    return { ...head, items: page.map((c) => this.row(c)), next_cursor: start + this.pageSize < all.length ? page.at(-1)!.card_id : '', restart_required: false };
+    return { ...head, items: page.map((c) => this.row(c)), next_cursor: start + this.pageSize < all.length ? JSON.stringify(this.key(page.at(-1)!)) : '', restart_required: false };
   }
 }
 
@@ -218,6 +218,107 @@ test('a list read older than an announced change never replaces it', async () =>
   });
 });
 
+test('a card changed after the event but before the read is not lost', async () => {
+  await withHub(async ({ hub, list, bar, send }) => {
+    hub.put({ card_id: 'crd_001', kind: 'task', headline: 'first' });
+    const first = hub.event();
+    send(first);
+    hub.put({ card_id: 'crd_002', kind: 'task', headline: 'second' });
+    await settle();
+    assert.equal(list().version, first.version, 'only what the event proves');
+    assert.equal(bar().version, first.version);
+    send(hub.event());
+    await settle();
+    assert.equal(list().items[2].headline, 'second');
+    assert.equal(list(TRAY).items[2].headline, 'second');
+    assert.equal(hub.hits.filter((h) => h.startsWith('/attention/changes')).length, 2);
+    assert.equal(isFull(hub.hits), 0);
+  });
+});
+
+test('a card settled between the event and the read leaves a partly loaded list', async () => {
+  await withHub(async ({ hub, ids, send }) => {
+    hub.put({ card_id: 'crd_001', kind: 'task' });
+    send(hub.event());
+    hub.drop('crd_002');
+    await settle();
+    send(hub.event());
+    await settle();
+    assert.ok(!ids().includes('crd_002'));
+    assert.equal(isFull(hub.hits), 0);
+  }, ['deck'], tasks(45));
+});
+
+test('a removal between the event and the read costs no full refetch', async () => {
+  await withHub(async ({ hub, ids, send }) => {
+    hub.put({ card_id: 'crd_001', kind: 'task' });
+    send(hub.event());
+    hub.drop('crd_002');
+    await settle();
+    send(hub.event());
+    await settle();
+    assert.deepEqual(ids(), ['crd_000', 'crd_001']);
+    assert.equal(isFull(hub.hits), 0);
+  });
+});
+
+/** Holds full list reads; each step lets out those held now and holds what follows. */
+function holdReads(hub: Hub) {
+  const answer = hub.fetch;
+  let open!: () => void;
+  let held = new Promise<void>((r) => { open = r; });
+  let on = true;
+  (globalThis as any).fetch = async (input: any) => {
+    const wait = on && !String(input?.url ?? input).includes('/attention/changes') ? held : null;
+    const response = await answer(input);
+    if (wait) await wait;
+    return response;
+  };
+  return {
+    step: async () => { const release = open; held = new Promise<void>((r) => { open = r; }); release(); await settle(20); },
+    release: async () => { on = false; open(); await settle(20); },
+  };
+}
+
+test('a read overtaken twice by changes still does not replace them', async () => {
+  await withHub(async ({ hub, store, list, send }) => {
+    const reads = holdReads(hub);
+    store.dispatch(heimdallApi.util.invalidateTags([{ type: 'Attention', id: 'ALL' }]));
+    await settle(10);
+    hub.put({ card_id: 'crd_001', kind: 'task', headline: 'one' });
+    send(hub.event());
+    await settle();
+    await reads.step(); // the first answer is behind: read again, answered now, held
+    hub.put({ card_id: 'crd_001', kind: 'task', headline: 'two' });
+    send(hub.event());
+    await settle();
+    assert.equal(list().items[1].headline, 'two');
+    await reads.step(); // behind again
+    await reads.release();
+    assert.equal(list().items[1].headline, 'two');
+    assert.equal(list().version, hub.version);
+  }, ['deck']);
+});
+
+test('a read overtaken every time ends in a full refetch', async () => {
+  await withHub(async ({ hub, store, list, send }) => {
+    const reads = holdReads(hub);
+    store.dispatch(heimdallApi.util.invalidateTags([{ type: 'Attention', id: 'ALL' }]));
+    await settle(10);
+    for (let i = 1; i <= 4; i += 1) {
+      hub.put({ card_id: 'crd_001', kind: 'task', headline: `v${i}` });
+      send(hub.event());
+      await settle();
+      await reads.step();
+    }
+    await reads.release();
+    await settle();
+    assert.equal(hub.hits.filter((h) => !h.startsWith('/attention/changes')).length, 5, 'four bounded reads, then the refetch');
+    assert.equal(list().items[1].headline, 'v4');
+    assert.equal(list().version, hub.version);
+  }, ['deck']);
+});
+
 test('changes during a read are applied next, in order', async () => {
   await withHub(async ({ hub, list, send }) => {
     let open!: () => void;
@@ -316,10 +417,25 @@ test('loaded continuation pages are patched in place and paging goes on', async 
       assert.equal(hub.hits.length, 1, hub.hits.join('\n'));
       assert.equal(pages.items.length, 39, 'the loaded pages stay');
       assert.equal(pages.items.find((i: any) => i.card_id === 'crd_030').headline, 'On page two');
+      // Changes the patch's revision covers but its event did not name: one card
+      // moves up into the loaded pages, one leaves, one only changes.
+      hub.put({ card_id: 'crd_001', kind: 'task' });
+      send(hub.event());
+      hub.put({ card_id: 'crd_042', kind: 'task', rank: 0 }, { card_id: 'crd_043', kind: 'task', headline: 'late' });
+      hub.drop('crd_002');
+      await wait();
       await act(async () => { await pages.next(); });
       await wait(30);
       assert.match(hub.hits.at(-1)!, new RegExp(`revision=${1000 + hub.version}`), 'the next page continues from the patch');
-      assert.equal(pages.items.length, 44);
+      send(hub.event());
+      await wait();
+      const shown = pages.items.map((i: any) => i.card_id);
+      assert.equal(shown.length, 43);
+      assert.equal(new Set(shown).size, 43);
+      assert.equal(shown[0], 'crd_042');
+      assert.ok(!shown.includes('crd_002'));
+      assert.equal(pages.items.find((i: any) => i.card_id === 'crd_043').headline, 'late');
+      assert.equal(isFull(hub.hits), 1, 'only the continuation page');
       assert.equal(pages.next, undefined);
       await act(async () => root.unmount());
     }, [], tasks(45));
@@ -348,12 +464,11 @@ test('a permission change refetches only the full-detail permission list', async
   });
 });
 
-test('list membership follows the hub: assigned and snoozed cards leave the ordinary tabs', () => {
+test('list membership follows the hub: assigned cards leave the ordinary tabs', () => {
   const base: any = { since: 'all', counts: {}, items: [], nextCursor: '', restartRequired: false, readAt: 0 };
   const item: any = { card_id: 'c', kind: 'task', order: [4, 'a'] };
   const view: any = { counts: {}, ids: new Set(['c']) };
   const shown = (kind: any, rank: number) => patchAttentionList(base, kind, new Set(['c']), [{ ...item, order: [rank, 'a'] }], view).items.length;
   assert.deepEqual([shown('task', 4), shown(undefined, 4), shown('assigned', 4)], [0, 0, 1]);
-  assert.deepEqual([shown('task', 3), shown(undefined, 3), shown('snoozed', 3)], [0, 1, 1]);
   assert.deepEqual([shown('task', 1), shown(undefined, 1), shown('message', 1)], [1, 1, 0]);
 });

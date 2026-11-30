@@ -86,9 +86,13 @@ WHEN NEW.status IS NOT OLD.status OR NEW.revoked_at IS NOT OLD.revoked_at BEGIN
             AND json_array_length(CASE WHEN json_valid(f.body_json) THEN f.body_json ELSE '{}' END, '$.failures') > 0))
       ON CONFLICT DO NOTHING;
 END;
--- Ticket cards carry the agent's name.
+-- Ticket and question cards carry the agent's name.
 CREATE TRIGGER IF NOT EXISTS attention_mark_agent_name AFTER UPDATE ON agent_instances
 WHEN NEW.display_name IS NOT OLD.display_name BEGIN
+    INSERT INTO attention_source_marks
+      SELECT c.owner_user_id, 'agent_message', NEW.agent_instance_id FROM cards c
+      WHERE c.card_id = 'crd_msg_' || NEW.agent_instance_id AND c.owner_user_id = NEW.owner_user_id AND c.status IN ('pending', 'snoozed')
+      ON CONFLICT DO NOTHING;
     INSERT INTO attention_source_marks
       SELECT c.owner_user_id, 'task', substr(c.card_id, length('crd_task_') + 1) FROM cards c
       WHERE c.owner_user_id = NEW.owner_user_id AND c.status IN ('pending', 'snoozed') AND c.provider = 'task_validation'

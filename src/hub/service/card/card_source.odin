@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import domain "odin_test:hub/domain"
+import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import retention "odin_test:hub/service/retention"
 
@@ -19,7 +20,9 @@ import retention "odin_test:hub/service/retention"
 //
 // KEPT. Accepted, rejected and discarded cards of a chain go only when the
 // seven-day rule's source check agrees: otherwise the row is the only record of
-// a decision that a restored chain would ask again. A pending or snoozed created
+// a decision that a restored chain would ask again. A pending or resolved card that
+// remembers earlier deleted requests is kept by the same check, as resolved, so it
+// leaves the lists like a removed one. A pending created
 // action card is kept until its own expiry: nothing could recreate it. A pending
 // memory proposal keeps its card when its chain is archived: the memory, not the
 // chain, is its source. Anything not positively recognised is kept.
@@ -57,6 +60,7 @@ cards_mode :: proc(s: ^Card_Service) -> retention.Mode {
 @(private = "file")
 Source_Cleanup :: struct {
 	doomed: [dynamic]iface.Settled_Card,
+	retire: [dynamic]iface.Settled_Card, // pending, but remembers deleted requests
 	kept:   int,
 }
 
@@ -84,6 +88,7 @@ remove_source_cards :: proc(s: ^Card_Service, owner: domain.User_ID, kind: iface
 	{
 		context.allocator = context.temp_allocator
 		plan.doomed = make([dynamic]iface.Settled_Card)
+		plan.retire = make([dynamic]iface.Settled_Card)
 		switch kind {
 		case .Chain:  err = plan_chain_cleanup(s, owner, domain.Task_Chain_ID(id), &plan)
 		case .Memory: err = plan_memory_cleanup(s, owner, id, &plan)
@@ -99,6 +104,7 @@ remove_source_cards :: proc(s: ^Card_Service, owner: domain.User_ID, kind: iface
 			if !deleted do return domain.domain_error(.Conflict, "a card changed while its source was archived; try again")
 			notify_projection_changed(s, &uow, owner, card.kind, card.card_id)
 		}
+		for card in plan.retire do if retire_err := retire_kept_card(s, card, &uow); retire_err.code != .None do return retire_err
 	}
 	if len(plan.doomed) > 0 || plan.kept > 0 do count_source_cleanup(&uow, mode, len(plan.doomed), plan.kept)
 	finished = true // COMMIT consumes the unit of work even on failure.
@@ -120,8 +126,24 @@ plan_chain_cleanup :: proc(s: ^Card_Service, owner: domain.User_ID, chain_id: do
 			append(&plan.doomed, card)
 		} else {
 			plan.kept += 1
+			if card.status == domain.CARD_STATUS_PENDING && remembers_deleted_request(&card) do append(&plan.retire, card)
 		}
 	}
+	return {}
+}
+
+// retire_kept_card takes a kept card off the lists, as removing it would have.
+// The projector brings it back on restore if its source still needs the user.
+@(private = "file")
+retire_kept_card :: proc(s: ^Card_Service, kept: iface.Settled_Card, uow: ^iface.Unit_Of_Work) -> domain.Domain_Error {
+	card, found, err := iface.card_get(s.cards, kept.card_id)
+	if !found do return err
+	card.status = domain.CARD_STATUS_RESOLVED
+	card.updated_at = platform.clock_now(s.clock)
+	changed, write_err := iface.attention_card_compare_and_set(s.attention_repo, card, kept.status, kept.source_marker)
+	if write_err.code != .None do return write_err
+	if !changed do return domain.domain_error(.Conflict, "a card changed while its source was archived; try again")
+	notify_projection_changed(s, uow, card.owner_user_id, card.kind, card.card_id)
 	return {}
 }
 
@@ -142,8 +164,16 @@ chain_card_removable :: proc(s: ^Card_Service, card: ^iface.Settled_Card, chain_
 	case:
 		return false, {}
 	}
+	live := card.status == domain.CARD_STATUS_PENDING
+	if (live || card.status == domain.CARD_STATUS_RESOLVED) && projected && card.has_discarded_requests {
+		// Removable only if, once retired, the seven-day rule would remove it.
+		retired := card^
+		retired.status = domain.CARD_STATUS_RESOLVED
+		verdict, err := card_retention_may_delete(rawptr(s), retention.Candidate{id = id, settled_at = card.updated_at, data = rawptr(&retired)})
+		return verdict.delete_row, err
+	}
 	switch card.status {
-	case domain.CARD_STATUS_PENDING, domain.CARD_STATUS_SNOOZED:
+	case domain.CARD_STATUS_PENDING:
 		return projected, {}
 	case domain.CARD_STATUS_RESOLVED:
 		return true, {} // retired by the system: carries no decision

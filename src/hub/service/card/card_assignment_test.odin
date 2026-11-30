@@ -72,7 +72,7 @@ assignment_assert_card_denied :: proc(t: ^testing.T, h: ^Projector_Harness, id: 
 	_, rejected, re := reject_card(&h.svc, token, id, {summary="No"})
 	testing.expect(t, !rejected && re.code == .Forbidden && strings.contains(re.details_json, "assigned_agent_cannot_decide"), re.message)
 	_, discarded, de := discard_card(&h.svc, token, id)
-	testing.expect(t, !discarded && de.code == .Forbidden && strings.contains(de.details_json, "assigned_agent_cannot_decide"), de.message)
+	testing.expect(t, !discarded && de.code == .Forbidden, de.message)
 }
 
 @(test)

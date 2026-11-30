@@ -5,6 +5,10 @@
 // without a card list (an older hub, or too many changes), a failed read, or a
 // list that does not add up to its counts afterwards. A reconnect refetches
 // everything (resyncAfterReconnect).
+//
+// A patch brings an entry to the EVENT's version, never the read's. The read names
+// the hub's newest version, but it fetched only the event's cards: a card changed
+// in between has an event of its own still to come, which must find work to do.
 import { cookieJsonFetch } from './cookieFetch';
 import { heimdallApi } from './heimdallApi';
 import {
@@ -116,20 +120,22 @@ function applyChange(change: Change, started: number) {
     const items = normalizeAttentionItems(raw.items, true);
     const views = new Map<string, View>(scopes.map((key, i) => [key, { counts: normalizeAttentionCounts(raw.views[i].counts), ids: new Set<string>(raw.views[i].card_ids) }]));
 
+    // The counts are the read's, so they match the list only if nothing else changed.
+    const exact = raw.version === change.version;
     let consistent = true;
     const readAt = Date.now();
     for (const entry of cachedEntries(getState())) {
-      // Already at least as new (a refetch landed meanwhile).
-      if (entry.data.epoch === change.epoch && entry.data.version! >= raw.version) continue;
+      // Already covers the event (a refetch landed meanwhile): never moved back.
+      if (entry.data.epoch === change.epoch && entry.data.version! >= change.version) continue;
       const view = views.get(scopeKey(scopeOf(entry)));
       if (!view || !continuous(entry.data)) { consistent = false; continue; }
       if (entry.kind === 'summary') {
-        dispatch(attentionApi.util.updateQueryData('getAttentionSummary', entry.args, (old) => ({ ...old, counts: view.counts, version: raw.version })));
+        dispatch(attentionApi.util.updateQueryData('getAttentionSummary', entry.args, (old) => ({ ...old, counts: view.counts, version: change.version })));
         continue;
       }
-      const next = { ...patchAttentionList(entry.data, entry.args.kind, new Set(ids), items, view), version: raw.version, revision: raw.revision, readAt };
+      const next = { ...patchAttentionList(entry.data, entry.args.kind, new Set(ids), items, view), version: change.version, revision: raw.revision, readAt };
       dispatch(attentionApi.util.updateQueryData('getAttention', entry.args, () => next));
-      consistent = consistent && addsUp(next, entry.args.kind);
+      if (exact) consistent = consistent && addsUp(next, entry.args.kind);
     }
     return consistent;
   };
@@ -149,7 +155,6 @@ const itemOrder = (item: AttentionWireItem): AttentionOrder => [item.order?.[0] 
 function inList(kind: AttentionPageArgs['kind'], item: AttentionWireItem): boolean {
   const rank = item.order?.[0] ?? 0;
   if (rank === 4) return kind === 'assigned';
-  if (rank === 3) return kind === undefined || kind === 'snoozed';
   return kind === undefined || kind === item.kind;
 }
 
@@ -168,6 +173,6 @@ export function patchAttentionList(data: AttentionResult, kind: AttentionPageArg
 
 /** A completely loaded list holds exactly the cards its counts cover. */
 function addsUp({ items, counts, nextCursor }: AttentionResult, kind: AttentionPageArgs['kind']): boolean {
-  const expected = kind === undefined ? counts.total + counts.snoozed : counts[kind] ?? 0;
+  const expected = kind === undefined ? counts.total : counts[kind] ?? 0;
   return nextCursor ? items.length <= expected : items.length === expected;
 }

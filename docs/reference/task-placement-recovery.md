@@ -6,8 +6,8 @@ REQ-PLACE-2/3 builds on [placement failure snapshots](task-placement-failures.md
 The Hub projects one `task_placement` provider card with kind `task` and reason
 `placement` per task/attempt: `crd_placement_<task_id>_<attempt_no>`. This ID is
 separate from the existing review/question/Start agent card. Resolved groups
-and old attempts retire independently. Existing discard/snooze semantics apply:
-an unchanged observation stays dismissed or snoozed; a changed group wakes it.
+and old attempts retire independently. [Delete semantics](attention-card-delete.md) apply:
+unchanged failures stay deleted; a changed group returns.
 
 `details.targets` contains each failure verbatim, a typed observation `guard`,
 bridge and identity action names/labels, explicit scope labels, and
@@ -135,7 +135,7 @@ nix develop --command odin build src/hub -collection:odin_test=src -out:$HOME/.c
 
 The new real-SQLite regressions cover grouped independent targets, current
 attempt retirement, missed-notification reconciliation, preserved question and
-Start attention, snooze invalidation, owner/token/path/foreign bridge guards,
+Start attention, deletion invalidation, owner/token/path/foreign bridge guards,
 assignment/fingerprint/configuration races, duplicate recovery, concurrent
 review targets, active leases, targeted named replacement with unrelated live
 reviews/verdicts/user approval, workflow restrictions, workspace/provider/owned

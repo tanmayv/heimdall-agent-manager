@@ -125,7 +125,13 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
   const known = lastCounts.current?.range === range ? lastCounts.current.counts : undefined;
   const counts = known ?? EMPTY_ATTENTION_COUNTS;
   useEffect(() => {
-    if (page.counts && !page.pending && !page.error) dispatch(attentionApi.util.upsertQueryData('getAttentionSummary', { since: range }, { since: range, counts: page.counts, ...page.version }));
+    const { counts: read, version } = page;
+    if (!read || page.pending || page.error) return;
+    dispatch((send: any, getState: any) => {
+      const bar = attentionApi.endpoints.getAttentionSummary.select({ since: range })(getState()).data;
+      if (bar?.version !== undefined && bar.epoch === version?.epoch && bar.version > (version?.version ?? 0)) return;
+      send(attentionApi.util.upsertQueryData('getAttentionSummary', { since: range }, { since: range, counts: read, ...version }));
+    });
   }, [page.counts, page.version?.version, page.pending, page.error, range, dispatch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const { hidden } = useSyncExternalStore(hiddenCards.subscribe, hiddenCards.getSnapshot, hiddenCards.getSnapshot);

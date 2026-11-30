@@ -206,9 +206,11 @@ test_recheck_marks_what_a_card_depends_on :: proc(t: ^testing.T) {
 	task := ph_task("task_t", .In_Validation, "2026-10-01T02:00:00Z")
 	task.blocked_on_json = `{"kind":"agent_not_running","reason":"Agent stopped"}`
 	ph_save_task(t, &h, task)
+	ph_message(t, &h, "msg_t", "chat_t", "inst_t", "agent_to_user", "2026-10-01T02:00:00Z", `{"options":["A"]}`)
 	ph_save_task(t, &h, ph_task("task_done", .Completed, "2026-10-01T02:00:00Z"))
-	testing.expect(t, sqlite.exec(&h.conn, fmt.tprintf(`INSERT INTO bridges (bridge_id, owner_user_id, label, status, created_at, updated_at) VALUES ('brg_t', '%s', 'm', 'online', '', '');
-UPDATE cards SET details_json = json_set(details_json, '$.holder_instance_id', 'inst_prop') WHERE card_id = 'crd_task_task_t';`, PH_OWNER)), "fixtures")
+	testing.expect(t, sqlite.exec(&h.conn, fmt.tprintf(`INSERT INTO agent_instances (agent_instance_id, owner_user_id, agent_id, bridge_id, display_name, runtime_status, kind, chain_id, created_at, updated_at) VALUES ('inst_t', '%s', 'agt_rev', 'brg_x', 'asker', 'running', 'agent', 'chain_att', '', '');
+INSERT INTO bridges (bridge_id, owner_user_id, label, status, created_at, updated_at) VALUES ('brg_t', '%s', 'm', 'online', '', '');
+UPDATE cards SET details_json = json_set(details_json, '$.holder_instance_id', 'inst_prop') WHERE card_id = 'crd_task_task_t';`, PH_OWNER, PH_OWNER)), "fixtures")
 	testing.expect_value(t, len(ac_marks(&h)), 0)
 
 	for c in ([]struct{what, sql, want: string}{
@@ -221,6 +223,7 @@ UPDATE cards SET details_json = json_set(details_json, '$.holder_instance_id', '
 		{"machine heartbeat", "UPDATE bridges SET updated_at = 'x' WHERE bridge_id = 'brg_t';", ""},
 		{"unplaced ticket", "UPDATE task_attempt_facets SET body_json = '{\"failures\":[{}]}' WHERE kind = 'placement'; UPDATE tasks SET blocked_on_json = '' WHERE task_id = 'task_t'; DELETE FROM attention_source_marks; UPDATE bridges SET status = 'online' WHERE bridge_id = 'brg_t';", "task:task_t"},
 		{"agent name", "UPDATE agent_instances SET display_name = 'New name' WHERE agent_instance_id = 'inst_prop';", "task:task_t"},
+		{"asking agent's name", "UPDATE agent_instances SET display_name = 'New name' WHERE agent_instance_id = 'inst_t';", "agent_message:inst_t"},
 		{"unchanged ticket", "UPDATE tasks SET title = title WHERE task_id = 'task_t';", ""},
 		{"agent chatter", "INSERT INTO chat_messages (message_id, conversation_id, owner_user_id, direction, body, created_at) VALUES ('m_a2a', 'chat_t', 'usr_attention', 'agent_to_agent', 'x', '');", ""},
 		{"assignment", "INSERT INTO attention_assignments (owner_user_id, request_id, request_payload, card_id, source_marker, source_task_id, work_task_id, chain_id, agent_id, instance_id, agent_name, previous_assignee, previous_block, fix, status) VALUES ('usr_attention', 'r1', '', 'crd_task_task_t', '', 'task_t', 'w', 'chain_att', 'a', 'i', 'n', '', '', 0, 'assigned');", "task:task_t"},

@@ -3,7 +3,6 @@ package card
 import "base:runtime"
 import "core:fmt"
 import "core:mem/virtual"
-import "core:os"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -29,7 +28,7 @@ Rt :: struct {
 }
 
 rt_open :: proc(t: ^testing.T, r: ^Rt, name: string, mode := retention.Mode.Delete) {
-	ph_open(t, &r.h, fmt.tprintf("%s-%d", name, os.get_pid()))
+	ph_open(t, &r.h, name)
 	r.clock = platform.Clock{now = proc(ctx: platform.Clock_Context) -> string { return RT_NOW }}
 	r.h.svc.clock = &r.clock
 	r.h.content_svc.clock = &r.clock
@@ -84,14 +83,17 @@ test_retention_deletes_only_old_settled_cards_whose_source_is_done :: proc(t: ^t
 	}
 	// Live and unknown statuses are never touched, however old.
 	rt_card(t, &r, "crd_aa01", "curator_llm", domain.CARD_STATUS_PENDING, RT_OLD)
-	rt_card(t, &r, "crd_aa02", "curator_llm", domain.CARD_STATUS_SNOOZED, RT_OLD)
+	rt_card(t, &r, "crd_aa02", "curator_llm", domain.CARD_STATUS_PENDING, RT_OLD)
+	ph_store_snoozed(t, &r.h, "crd_aa02", "2099-01-01T00:00:00Z")
 	rt_card(t, &r, "crd_aa03", "curator_llm", "assigned", RT_OLD)
 	rt_card(t, &r, "crd_aa04", "curator_llm", domain.CARD_STATUS_ACCEPTED, RT_OLD)
 
 	stats := rt_run(&r)
 	testing.expect(t, !stats.failed, stats.failed_stage)
-	// 4 finished + 4 open-but-moved-on tasks + 1 settled action card.
-	testing.expect_value(t, stats.deleted, 9)
+	// 4 finished + 3 open-but-moved-on tasks + 1 settled action card. The card the
+	// user deleted on an open task stays: the task may ask the same again.
+	testing.expect_value(t, stats.deleted, 8)
+	testing.expect(t, rt_has(&r, attention_task_card_id("task_open_discarded")), "deleted card of an open task kept")
 	for status in ([]string{domain.CARD_STATUS_ACCEPTED, domain.CARD_STATUS_REJECTED, domain.CARD_STATUS_DISCARDED, domain.CARD_STATUS_RESOLVED}) {
 		testing.expectf(t, !rt_has(&r, attention_task_card_id(domain.Task_ID(fmt.tprintf("task_%s", status)))), "%s deleted", status)
 		testing.expectf(t, rt_has(&r, attention_task_card_id(domain.Task_ID(fmt.tprintf("task_recent_%s", status)))), "recent %s kept", status)
