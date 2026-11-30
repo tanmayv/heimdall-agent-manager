@@ -77,7 +77,7 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if mcp.resource_tool(name) do return mcp_resource_arguments(name,value)
 	if mcp.runtime_tool(name) do return mcp_runtime_arguments(name,value)
 	if mcp.catalog_tool(name) do return mcp_catalog_arguments(name,value)
-	if name=="tasks.create" || name=="tasks.update" || name=="tasks.control" || name=="chains.configure" do return mcp_task_write_arguments(name,value)
+	if name=="tasks.create" || name=="tasks.update" || name=="tasks.control" || name=="chains.configure" || name=="chains.update" do return mcp_task_write_arguments(name,value)
 	args:mcp.Control_Arguments
 	obj,ok:=value.(json.Object)
 	if value==nil {obj=make(json.Object,context.temp_allocator);ok=true}
@@ -238,7 +238,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	args,args_ok:=mcp_arguments(string(name),params["arguments"])
 	defer {
 		for text in ([]string{args.catalog.name,args.catalog.slug,args.catalog.instructions}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
-		for text in ([]string{args.task_write.title,args.task_write.description,args.task_write.goal,args.task_write.reason}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
+		for text in ([]string{args.task_write.title,args.task_write.description,args.task_write.goal,args.task_write.reason,args.task_write.summary}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 		for text in args.task_write.acceptance do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 	}
 	if !nok || !args_ok {
@@ -269,7 +269,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		return mcp_tool_result(id,result,false)
 	}
 	if mcp.catalog_write(string(name)) do return mcp_catalog_write_call(h,id,raw,view,string(name),args.catalog,handle,started)
-	if string(name)=="tasks.create" || string(name)=="tasks.update" || string(name)=="tasks.control" || string(name)=="chains.configure" do return mcp_task_write_call(h,id,raw,view,string(name),args.task_write,handle,started)
+	if string(name)=="tasks.create" || string(name)=="tasks.update" || string(name)=="tasks.control" || string(name)=="chains.configure" || string(name)=="chains.update" do return mcp_task_write_call(h,id,raw,view,string(name),args.task_write,handle,started)
 	if string(name)=="chains.message" do return mcp_chain_message_call(h,id,raw,view,args,handle,started)
 	if string(name)=="tasks.comment" do return mcp_task_comment_call(h,id,raw,view,args,handle,started)
 	data:mcp.Control_Data

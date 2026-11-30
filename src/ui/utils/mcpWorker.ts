@@ -39,7 +39,7 @@ export function mcpJobScopeAllowed(scope: string, tool: string | undefined, oper
   if (['chains.list', 'chains.get', 'events.wait'].includes(tool)) return operation === 'read';
   if (tool === 'chains.create') return operation === 'seal';
   if (['tasks.list', 'tasks.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:tasks:read');
-  if (['tasks.create', 'tasks.update', 'tasks.control'].includes(tool)) return operation === 'seal_task' && scope.split(' ').includes('mcp:tasks:write');
+  if (['tasks.create', 'tasks.update', 'tasks.control', 'chains.update'].includes(tool)) return operation === 'seal_task' && scope.split(' ').includes('mcp:tasks:write');
   if (tool === 'chains.message') return operation === 'seal_message' && scope.split(' ').includes('mcp:chains:message');
   return tool === 'tasks.comment' && operation === 'seal_comment' && scope.split(' ').includes('mcp:tasks:write');
 }
@@ -59,7 +59,7 @@ export async function verifyMcpWorkerJob(j: McpWorkerJob, identity: DeviceIdenti
   for (const [ep, proof] of chain.epochs) if (proof.seq <= c.directory_version && ep > epoch) epoch = ep;
   if (c.epoch !== epoch || !await verifySignature(signer.sign_alg, signer.sign_public_key, new TextEncoder().encode(mcpConsentDomain(c.v) + j.consent), j.signature)) throw new Error('MCP consent signature does not verify');
 }
-const chainFields = ['chain_id', 'title', 'description', 'status', 'kind', 'project_id', 'work_revision', 'task_count', 'completed_task_count', 'user_validation_count', 'created_at', 'updated_at', 'configuration_revision', 'fleet'];
+const chainFields = ['chain_id', 'title', 'description', 'status', 'kind', 'project_id', 'work_revision', 'task_count', 'completed_task_count', 'user_validation_count', 'created_at', 'updated_at', 'configuration_revision', 'fleet', 'publish_state'];
 const taskFields = ['task_id', 'title', 'description', 'state', 'kind', 'attempt_no', 'requires_user_approval', 'reviews', 'updated_at'];
 const taskDetailFields = [...taskFields, 'chain_id', 'goal', 'acceptance', 'inputs', 'reviewers', 'review_focus', 'assignee_agent_id', 'bridge_id', 'depends_on', 'publish_state', 'priority', 'revision', 'blocked_kind', 'blocked_ref', 'blocked_reason', 'blocked_since', 'blocked_since_ms', 'hold_reason', 'hold_since_ms', 'hold_by', 'checkpoint_requested', 'allowed_actions', 'latest_attempt_no', 'latest_attempt_holder_instance_id', 'latest_attempt_outcome', 'latest_attempt_started_at', 'latest_attempt_ended_at', 'latest_attempt_summary', 'latest_attempt_summary_error', 'requirements_revision', 'requirements_submitted_revision', 'requirements_submitted_head', 'requirements_checkpoint_required', 'requirements_acknowledgements', 'requirements_history', 'requirements_history_truncated'];
 const commentFields = ['comment_id', 'chain_id', 'task_id', 'body', 'created_at', 'author_kind', 'author_user_id', 'author_agent_instance_id', 'delegated_client_id', 'delegated_grant_id', 'body_error', 'body_bytes'];
@@ -121,7 +121,7 @@ export async function transformMcpWorkerJob(job: McpWorkerJob, keyring: VaultKey
         if (!Array.isArray(value) || value.length < 1 || value.length > 20 || value.some(item => typeof item !== 'string' || new TextEncoder().encode(item).length < 1 || new TextEncoder().encode(item).length > 200)) throw new Error('Invalid task acceptance');
         sealed[key] = await Promise.all(value.map(item => encryptVaultText(item, keyring)));
       } else {
-        const limit = ({ title: 500, description: 20000, goal: 2000, reason: 20000 } as Record<string, number>)[key];
+        const limit = ({ title: 500, description: 20000, goal: 2000, reason: 20000, summary: 20000 } as Record<string, number>)[key];
         if (!limit || typeof value !== 'string' || new TextEncoder().encode(value).length > limit) throw new Error('Invalid task text');
         sealed[key] = await encryptVaultText(value, keyring);
       }

@@ -31,6 +31,9 @@ Control_Task_Command :: struct {
 	update:tc.Update_Task_Input,
 	fleet:tc.Upsert_Fleet_Input,
 	caps:tc.Update_Chain_Input, // chains.configure action caps (REQ-SCHED-34)
+	edit:tc.Update_Chain_Input, // chains.update title/description
+	work_revision:i64, // chains.update action complete
+	summary:string,
 	applied_fields:[]string,
 }
 Control_Task_Mutate_Proc :: proc(ctx:rawptr,raw:string,view:Access_View,command:Control_Task_Command)->(result_id,error:string)

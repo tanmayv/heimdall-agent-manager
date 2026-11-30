@@ -25,7 +25,12 @@ mcp_task_error :: proc(err:domain.Domain_Error)->string {
 	#partial switch err.code {
 	case .None:return ""
 	case .Not_Found,.Forbidden:return "not_found"
-	case .Conflict:return "conflict"
+	case .Conflict:
+		// Chain completion refusals name what to refresh or resolve.
+		for code in ([]string{"work_changed","chain_incomplete"}) {
+			if strings.contains(err.details_json,strings.concatenate({`"code":"`,code,`"`},context.temp_allocator)) do return code
+		}
+		return "conflict"
 	case .Bridge_Offline:return "bridge_offline"
 	case .Provider_Unavailable:return "provider_unavailable"
 	case .Validation_Failed,.Unprocessable_Entity:
@@ -216,20 +221,37 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 		case:return "","invalid_arguments"
 		}
 		id=string(chain.chain_id)
+	case "chains.update":
+		revision,valid:=mcp.control_configuration_revision(&service,chain)
+		if !valid do return "","request_failed"
+		if revision!=command.expected_revision do return "","revision_conflict"
+		next:domain.Task_Chain_Status
+		switch command.action {
+		case "":_,ok,operation_err=tc.update_chain(&chains,principal,chain.chain_id,command.edit)
+		case "complete":_,ok,operation_err=tc.complete_chain(&chains,principal,chain.chain_id,command.work_revision,command.summary)
+		case "cancel","archive","reopen":
+			switch command.action {case "cancel":next=.Cancelled;case "archive":next=.Archived;case:next=.Active}
+			// A published chain already in that status repeats no stop or notice.
+			if chain.publish_state==.Published && chain.status==next {ok=true;outcome.changed=false}
+			else {_,ok,operation_err=tc.change_chain_status(&chains,principal,chain.chain_id,next)}
+		case:return "","invalid_arguments"
+		}
+		id=string(chain.chain_id)
 	case:return "","invalid_arguments"
 	}
 	if !ok || operation_err.code!=.None {code:=mcp_task_error(operation_err);if code=="" do code="request_failed";return "",code}
 	outcome.resource_id=id;outcome.chain_id=string(chain_id)
 	outcome.status="completed";if !outcome.changed do outcome.status="noop";if outcome.checkpoint_requested do outcome.status="accepted"
-	if command.tool=="chains.configure" {
+	chain_tool:=command.tool=="chains.configure" || command.tool=="chains.update"
+	if chain_tool {
 		fresh,exists,ferr:=iface.taskchain_get_chain(&g.repos.taskchains,chain_id)
 		if !exists || ferr.code!=.None do return "","request_failed"
 		outcome.revision,ok=mcp.control_configuration_revision(&service,fresh)
-		outcome.state="active";outcome.publish_state="published" if fresh.publish_state==.Published else "draft"
+		outcome.state=mcp.control_chain_status(fresh);outcome.publish_state=mcp.control_publish_state(fresh.publish_state)
 	} else {
 		fresh,exists,ferr:=iface.taskchain_get_task(&g.repos.taskchains,domain.Task_ID(id))
 		if !exists || ferr.code!=.None do return "","request_failed"
-		outcome.task_id=id;outcome.state=domain.task_state_string(fresh.state);outcome.publish_state="published" if fresh.publish_state==.Published else "draft"
+		outcome.task_id=id;outcome.state=domain.task_state_string(fresh.state);outcome.publish_state=mcp.control_publish_state(fresh.publish_state)
 		outcome.blocked=strings.trim_space(fresh.blocked_on_json)!=""
 		outcome.revision,ok=mcp.control_task_revision(&service,fresh)
 	}
@@ -241,6 +263,6 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 	// COMMIT consumes the UOW even on failure (SQLite rolls back and frees it).
 	finished=true
 	if !commit_ok || commit_err.code!=.None do return "","request_failed"
-	if command.tool!="chains.configure" do contracts.attention_notify(g.taskchains.attention,view.owner,contracts.ATTENTION_SOURCE_TASK,id)
+	if !chain_tool do contracts.attention_notify(g.taskchains.attention,view.owner,contracts.ATTENTION_SOURCE_TASK,id)
 	return string(encoded),""
 }

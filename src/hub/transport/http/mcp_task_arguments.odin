@@ -15,6 +15,7 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 	case "tasks.update":allowed=[]string{"chain_id","task_id","request_id","expected_revision","reason","title","description","goal","acceptance","assignee_agent_id","bridge_id","reviewers","depends_on","requires_user_approval","priority"}
 	case "tasks.control":allowed=[]string{"chain_id","task_id","request_id","expected_revision","action","reason"}
 	case "chains.configure":allowed=[]string{"chain_id","request_id","expected_revision","action","agent_id","bridge_id","provider","model","provider_profile","roles","capacity","paused","max_parallel","review_reserve"}
+	case "chains.update":allowed=[]string{"chain_id","request_id","expected_revision","title","description","action","work_revision","summary"}
 	case:return {},false
 	}
 	mask:u64
@@ -27,6 +28,7 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 		case "capacity":n,ok:=v.(json.Integer);if !ok || n<1 || n>8 do return {},false
 		// Ranges between the two caps are validated by the chain service.
 		case "max_parallel","review_reserve":n,ok:=v.(json.Integer);if !ok || n<0 || n>64 do return {},false
+		case "work_revision":n,ok:=v.(json.Integer);if !ok || n<0 do return {},false
 		case "requires_user_approval","paused":if _,ok:=v.(json.Boolean);!ok do return {},false
 		case "acceptance","reviewers","depends_on","roles":
 			items,ok:=v.(json.Array)
@@ -38,9 +40,9 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 		case:
 			s,ok:=v.(json.String);if !ok do return {},false
 			limit:=256
-			switch key {case "title":limit=500;case "goal":limit=2000;case "description","reason":limit=20000}
+			switch key {case "title":limit=500;case "goal":limit=2000;case "description","reason","summary":limit=20000}
 			if len(s)>limit do return {},false
-			if key=="title" || key=="goal" || key=="reason" {if strings.trim_space(string(s))=="" do return {},false}
+			if key=="title" || key=="goal" || key=="reason" || key=="summary" {if strings.trim_space(string(s))=="" do return {},false}
 		}
 	}
 	encoded,err:=json.marshal(obj,allocator=context.temp_allocator)
@@ -50,7 +52,7 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 	if json.unmarshal(encoded,&args,.JSON,context.temp_allocator)!=nil do return {},false
 	accepted:=false
 	defer if !accepted {
-		for text in ([]string{args.title,args.description,args.goal,args.reason}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
+		for text in ([]string{args.title,args.description,args.goal,args.reason,args.summary}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 		for text in args.acceptance do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 	}
 	args.present=mask
@@ -77,6 +79,17 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 		}
 		if args.action=="fleet" && (args.agent_id=="" || args.bridge_id=="" || args.provider=="" || args.model=="") do return {},false
 		if args.action=="publish" && len(obj)!=4 do return {},false
+	}
+	if tool=="chains.update" {
+		// One call either edits the text or changes the status, never both.
+		edits:=mcp.task_argument_present(args,"title") || mcp.task_argument_present(args,"description")
+		finishes:=mcp.task_argument_present(args,"work_revision") || mcp.task_argument_present(args,"summary")
+		switch args.action {
+		case "":if !edits || finishes || mcp.task_argument_present(args,"action") do return {},false
+		case "complete":if edits || args.summary=="" || !mcp.task_argument_present(args,"work_revision") do return {},false
+		case "cancel","archive","reopen":if edits || finishes do return {},false
+		case:return {},false
+		}
 	}
 	accepted=true
 	return {task_write=args},true

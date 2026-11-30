@@ -1,6 +1,7 @@
 #+feature dynamic-literals
 package http
 
+import "core:strings"
 import "core:testing"
 import mcp "odin_test:hub/service/mcp"
 import "core:encoding/json"
@@ -72,6 +73,32 @@ test_mcp_requirement_edit_requires_reason :: proc(t: ^testing.T) {
     obj["reason"]=json.String("   ")
     _,blank:=mcp_task_write_arguments("tasks.update",obj)
     testing.expect(t,!blank)
+}
+
+// chains.update: one call edits the text or changes the status, never both, and
+// completion carries its native work revision and summary.
+@(test)
+test_mcp_chains_update_arguments :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	head:=`{"chain_id":"chain_a","request_id":"r","expected_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
+	for step in ([]struct {tail:string,valid:bool}{
+		{`,"title":"New"}`,true},{`,"description":""}`,true},{`,"action":"cancel"}`,true},{`,"action":"archive"}`,true},{`,"action":"reopen"}`,true},
+		{`,"action":"complete","work_revision":0,"summary":"Done"}`,true},
+		{`}`,false},{`,"title":"  "}`,false},{`,"title":"New","action":"cancel"}`,false},{`,"action":""}`,false},{`,"title":"New","action":""}`,false},
+		{`,"action":"delete"}`,false},{`,"action":"complete","summary":"Done"}`,false},{`,"action":"complete","work_revision":1}`,false},
+		{`,"action":"complete","work_revision":-1,"summary":"Done"}`,false},{`,"action":"complete","work_revision":1,"summary":" "}`,false},
+		{`,"action":"cancel","summary":"Why"}`,false},{`,"title":"New","work_revision":1}`,false},{`,"title":"New","owner_user_id":"u"}`,false},
+	}) {
+		value,err:=json.parse_string(strings.concatenate({head,step.tail}),parse_integers=true)
+		testing.expect(t,err==nil)
+		args,valid:=mcp_arguments("chains.update",value)
+		testing.expectf(t,valid==step.valid,"%s",step.tail)
+		if valid && args.task_write.action=="complete" do testing.expect(t,args.task_write.work_revision==i64(0))
+	}
+	// Receipts stored before these keys existed keep matching: absent, both stay
+	// out of the canonical digest text.
+	plain,_:=json.marshal(mcp.Task_Tool_Arguments{})
+	testing.expect(t,!strings.contains(string(plain),"work_revision") && !strings.contains(string(plain),"summary"))
 }
 
 // chains.configure (SCHED-0c): `paused` is a boolean argument; `roles` still

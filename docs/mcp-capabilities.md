@@ -7,7 +7,7 @@ leases are excluded.
 
 The catalog is filtered by the connection's signed permissions. Task read adds
 `tasks.list` and `tasks.get`; task write adds `tasks.comment`, `tasks.create`,
-`tasks.update`, `tasks.control` and `chains.configure`. Agent read adds
+`tasks.update`, `tasks.control`, `chains.configure` and `chains.update`. Agent read adds
 `agents.list/get`; agent write adds `agents.create/update/archive`. Instance read
 adds `instances.list/get/operations`, `bridges.list` and `providers.list`.
 Instance control adds `instances.create/start/stop/reconfigure`. Memory and project
@@ -484,6 +484,29 @@ business mutation.
 Outer rollback and failed commit also discard queued engine effects and release
 their launch reservations; a nested savepoint release does not transfer cleanup
 responsibility away from the outer transaction.
+
+`chains.update` edits or closes an owned chain. It also takes the chain's
+`configuration_revision`, which hashes the whole stored chain row (title,
+description, status and publish state included) plus its fleet. One call does one
+thing:
+
+- `title` and/or `description`, sealed like other prose; an empty description
+  clears it and is stored empty. Drafts can be edited.
+- `action` `complete`, with the chain's current `work_revision` and a `summary`
+  that is sealed. The native acceptance rules apply: `work_changed` means read
+  again, `chain_incomplete` means an included work item is unresolved.
+- `action` `cancel`, `archive` or `reopen`. Cancel stops leases and cancels open
+  tasks, and a cancelled chain can only be archived. Archive stops leases. Reopen
+  returns a completed or archived chain to active. A draft chain, or any other
+  transition, returns `conflict`; a chain already in that status returns `noop`.
+
+Lease stops, the server reap and the member notice run only after the outer
+commit, so a failed commit or receipt leaves none of them. Sealing in device mode
+needs a browser or bridge that knows `chains.update`; an older one refuses the job
+and the call returns `decryption_unavailable`.
+
+`chains.get` and `chains.list` report `publish_state` (`draft` or `published`),
+since a draft chain's status is `active`. A device older than this field omits it.
 
 To offload work, configure chain staffing with `chains.configure` action `fleet`,
 an owned durable `agent_id` and explicit owned online `bridge_id`. On a bridge

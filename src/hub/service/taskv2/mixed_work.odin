@@ -380,12 +380,33 @@ work_chain_complete :: proc(svc: ^Service, owner: domain.User_ID, actor: Actor, 
 	u, ok, err := begin_uow(svc)
 	if !ok do return {}, false, err
 	chain, complete, cerr := work_chain_complete_in_uow(svc, &u, owner, actor, chain_id, expected_revision, summary)
+	// X applies while the chain is Completed: (re)arm it for the coordinator, once
+	// the outermost transaction (this one may be nested) has committed.
+	armed := false
+	if complete && u.has_tx && coordinator_idle_enabled(svc) {
+		arm := new(Idle_Arm)
+		arm^ = {svc, strings.clone(string(chain.chain_id))}
+		armed = iface.unit_of_work_after_commit(&u.tx, {ctx = arm, run = idle_arm_run, discard = idle_arm_discard})
+		if !armed do idle_arm_discard(arm)
+	}
 	_, commit_err := end_uow(svc, &u, complete)
 	if !complete do return {}, false, cerr
 	if commit_err.code != .None do return {}, false, commit_err
-	// X applies while the chain is Completed: (re)arm it for the coordinator.
-	arm_coordinator_idle_for_chain(svc, chain)
+	if !armed do arm_coordinator_idle_for_chain(svc, chain)
 	return chain, true, domain.Domain_Error{}
+}
+
+// Idle_Arm carries a completed chain to its post-commit idle-timer arm.
+Idle_Arm :: struct {svc: ^Service, chain_id: string}
+idle_arm_discard :: proc(ctx: rawptr) {
+	arm := (^Idle_Arm)(ctx)
+	delete(arm.chain_id); free(arm)
+}
+idle_arm_run :: proc(ctx: rawptr) {
+	defer idle_arm_discard(ctx)
+	arm := (^Idle_Arm)(ctx)
+	chain, found, _ := iface.taskchain_get_chain(arm.svc.repo, domain.Task_Chain_ID(arm.chain_id))
+	if found do arm_coordinator_idle_for_chain(arm.svc, chain)
 }
 
 work_chain_complete_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User_ID, actor: Actor, chain_id: domain.Task_Chain_ID, expected_revision: i64, summary: string) -> (domain.Task_Chain, bool, domain.Domain_Error) {

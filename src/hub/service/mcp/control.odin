@@ -21,10 +21,13 @@ Control_Service :: struct {chains:^tc.Taskchain_Service,agents:^agent.Agent_Serv
 Control_Arguments :: struct {chain_id,title,description,cursor,catalog_cursor,task_id,request_id,body,state,assignee_agent_id,comment_cursor:string,coordinator_agent_id,bridge_id,project_id,provider,provider_profile,model:string,limit,timeout_ms,comment_limit:int,task_write:Task_Tool_Arguments,catalog:Catalog_Arguments,runtime:Runtime_Arguments,fleet:Fleet_Arguments,resource:Resource_Arguments,include_configuration,include_comments:bool}
 Control_Data :: vault.Control_Data
 control_auth :: proc(owner:string)->contracts.Auth_Context {return {kind=.Internal_User,user_id=owner}}
+control_chain_status :: proc(c:domain.Task_Chain)->string {
+	switch c.status {case .Active: case .Completed:return "completed";case .Cancelled:return "cancelled";case .Archived:return "archived"}
+	return "active"
+}
+control_publish_state :: proc(state:domain.Publish_State)->string {return "published" if state==.Published else "draft"}
 control_chain :: proc(c:domain.Task_Chain,project_id:string="")->json.Object {
-	status:="active"
-	switch c.status {case .Active: case .Completed:status="completed";case .Cancelled:status="cancelled";case .Archived:status="archived"}
-	return json.Object{"owner_user_id"=json.String(c.owner_user_id),"chain_id"=json.String(c.chain_id),"title"=json.String(c.title),"description"=json.String(c.description),"status"=json.String(status),"kind"=json.String(c.kind),"project_id"=json.String(project_id),"work_revision"=json.Integer(c.work_revision),"created_at"=json.String(c.created_at),"updated_at"=json.String(c.updated_at)}
+	return json.Object{"owner_user_id"=json.String(c.owner_user_id),"chain_id"=json.String(c.chain_id),"title"=json.String(c.title),"description"=json.String(c.description),"status"=json.String(control_chain_status(c)),"publish_state"=json.String(control_publish_state(c.publish_state)),"kind"=json.String(c.kind),"project_id"=json.String(project_id),"work_revision"=json.Integer(c.work_revision),"created_at"=json.String(c.created_at),"updated_at"=json.String(c.updated_at)}
 }
 // A chain's project is the project of its coordinator instance, the same
 // derivation the HTTP chain list and UI project grouping use. "" = no project.
@@ -141,7 +144,8 @@ control_record_matches :: proc(expected,actual:json.Object,kind:Hosted_Record_Ki
 		} else if !tc.json_values_equal(expected[key],value) do return false
 	}
 	for key in allowed do if _,exists:=expected[key];exists {
-		if _,present:=actual[key];!present do return false
+		// Devices released before chain publish_state drop it; the read still works.
+		if _,present:=actual[key];!present && !(kind==.Chain && key=="publish_state") do return false
 	}
 	return true
 }

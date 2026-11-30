@@ -12,8 +12,8 @@ identity. Native APIs retain their existing approved-device gates.
 
 | Tool | Input | Result |
 | --- | --- | --- |
-| `chains.list` | Optional `limit` 1–100 (default 50), offset `cursor` | Readable owned chains (each with `project_id`, `""` for none), optional next cursor |
-| `chains.get` | `chain_id` | Readable chain (with `project_id`), tasks, current-attempt review verdict metadata and comments |
+| `chains.list` | Optional `limit` 1–100 (default 50), offset `cursor` | Readable owned chains (each with `publish_state` and `project_id`, `""` for none), optional next cursor |
+| `chains.get` | `chain_id` | Readable chain (with `publish_state` and `project_id`), tasks, current-attempt review verdict metadata and comments |
 | `chains.create` | Required `title` (1–500 bytes), `coordinator_agent_id` (`agt_...`), `bridge_id` (`brg_...`); optional `description` (up to 20,000 bytes), `project_id` (`proj_...`), `provider`, `provider_profile`, `model` | Encrypted draft chain and fresh coordinator instance; launches on the selected bridge, in the selected project when given; result echoes `project_id` |
 | `chains.message` | Required `chain_id`, stable `request_id`, nonblank `body` (up to 20,000 UTF-8 bytes) | Accepted user message; coordinator instance, conversation and message IDs; optional delivery warning |
 | `events.wait` | `chain_id`, optional `timeout_ms`, `catalog_cursor`, `limit` | `status`, transient `event`, `refresh_required`, fresh `state` |

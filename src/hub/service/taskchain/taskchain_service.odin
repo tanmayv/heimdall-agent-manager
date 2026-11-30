@@ -286,7 +286,7 @@ engine_actor :: proc(auth: contracts.Auth_Context) -> taskv2.Actor {
 // this call pattern only depends on it.
 //
 // THE TERMINAL SET IS {Completed, Cancelled, Archived} — deliberately the SAME set
-// broadcast_chain_closed uses below and fanout_chain_status_changed uses at
+// broadcast_chain_status_notice follows below and fanout_chain_status_changed uses at
 // subscription.odin:240, rather than a new narrower one. The user asked for "completes";
 // cancelled must reap too, because the hub already tells every member "All task
 // activities halted" on a cancel and a surviving server would make that a lie; archived
@@ -667,15 +667,12 @@ update_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	chain.updated_at = platform.clock_now(service.clock)
 	saved, save_ok, save_err := save_chain_with_catalog(service, chain)
 	if save_ok && status_closed {
-		// REQ-SHELL-9 trigger A. Before the broadcast rather than after, so the servers
-		// are already dying by the time members are told the chain closed.
-		reap_chain_servers_on_close(service, saved, closed_status)
 		// Task System v2: a closed chain reclaims every lease (stop[] the holders,
 		// coordinator exempt); a CANCELLED chain also cancels its open tasks.
 		engine_chain_closed(service, auth, saved, closed_status)
-		broadcast_chain_closed(service, auth, saved, closed_status)
+		chain_status_effects_after_commit(service, auth, saved, closed_status)
 	}
-	if save_ok && status_reopened do broadcast_chain_status_notice(service, auth, saved, .Active)
+	if save_ok && status_reopened do chain_status_effects_after_commit(service, auth, saved, .Active)
 	// A changed cap re-runs the matcher: a raised cap may admit queued grants.
 	// A lowered cap evicts nothing (spec 12); grants stop until counts fall.
 	if save_ok && caps_changed && !status_closed && service.engine != nil do _ = taskv2.fleet_changed(service.engine, saved)
@@ -789,15 +786,12 @@ change_chain_status_impl :: proc(service: ^Taskchain_Service, auth: contracts.Au
 	}
 	saved, save_ok, save_err := save_chain_with_catalog(service, chain)
 	// MEM-6 (#10): on chain close, broadcast a wake to all live members so any
-	// long-running loops/tasks halt.
+	// long-running loops/tasks halt. REQ-SHELL-9 trigger A reaps the servers too.
 	if save_ok && (next == .Completed || next == .Cancelled || next == .Archived) {
-		// REQ-SHELL-9 trigger A — see reap_chain_servers_on_close for why all three
-		// close paths call it and why that is safe.
-		reap_chain_servers_on_close(service, saved, next)
 		engine_chain_closed(service, auth, saved, next)
-		broadcast_chain_closed(service, auth, saved, next)
+		chain_status_effects_after_commit(service, auth, saved, next)
 	}
-	if save_ok && status_reopened do broadcast_chain_status_notice(service, auth, saved, .Active)
+	if save_ok && status_reopened do chain_status_effects_after_commit(service, auth, saved, .Active)
 	if save_ok && next == .Active && service.engine != nil {
 		// Reopening a chain re-evaluates it (nothing restarts by itself; the
 		// matcher grants whatever is ready).
@@ -814,14 +808,10 @@ engine_chain_closed :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Co
 	_ = taskv2.chain_closed(service.engine, chain, engine_actor(auth), next == .Cancelled)
 }
 
-// broadcast_chain_closed wakes every live member of a just-closed chain with a
-// human-readable [Chain Closed] notice. Current chain/lease state is authoritative;
-// the actor (closer) is not woken. MEM-6 spec §4 #10.
-broadcast_chain_closed :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status) {
-	broadcast_chain_status_notice(service, auth, chain, next)
-}
-
-// Close and reopen notices share recipient selection and transport.
+// broadcast_chain_status_notice wakes every live member of a just-closed or
+// reopened chain with a human-readable [Chain Closed]/[Chain Reopened] notice.
+// Current chain/lease state is authoritative; the actor is not woken. MEM-6 spec
+// §4 #10. Call it only after commit (chain_status_effects_after_commit).
 broadcast_chain_status_notice :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status) {
 	if service.bridge_command_sink.send_runtime_command == nil || service.agents == nil do return
 	actor := auth.agent_instance_id if auth.kind == .Instance_Token else ""
@@ -2444,9 +2434,8 @@ complete_chain :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context
 	if service.engine == nil do return {},false,domain.domain_error(.Internal_Error,"task engine unavailable")
 	chain,ok,err := taskv2.work_chain_complete(service.engine,domain.User_ID(auth.user_id),engine_actor(auth),chain_id,revision,summary)
 	if !ok do return {},false,err
-	reap_chain_servers_on_close(service,chain,.Completed)
 	engine_chain_closed(service,auth,chain,.Completed)
-	broadcast_chain_closed(service,auth,chain,.Completed)
+	chain_status_effects_after_commit(service,auth,chain,.Completed)
 	return chain,true,domain.Domain_Error{}
 }
 

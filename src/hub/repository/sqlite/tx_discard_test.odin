@@ -37,3 +37,31 @@ test_uow_hooks_cleanup_on_outer_nested_and_failed_commit :: proc(t:^testing.T) {
 	testing.expect(t,!committed && err.code!=.None)
 	testing.expect(t,probe.discards==3 && probe.runs==1)
 }
+
+// A hook of a released savepoint belongs to its parent: a failed sibling
+// savepoint must not drop it, the parent's own rollback must.
+@(test)
+test_uow_released_hook_survives_sibling_rollback :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	conn,opened,_:=open(":memory:")
+	if !testing.expect(t,opened) do return
+	defer close(&conn)
+	impl:SQLite_Unit_Of_Work_Factory
+	repos:iface.Repositories
+	factory:=new_unit_of_work_factory(&impl,&conn,&repos)
+	probe:Tx_Discard_Probe
+	hook:=iface.After_Commit_Hook{ctx=&probe,run=tx_discard_probe_run,discard=tx_discard_probe_discard}
+	for commit in ([]bool{true,false}) {
+		outer,outer_ok,_:=iface.unit_of_work_begin(&factory)
+		if !testing.expect(t,outer_ok) do return
+		first,first_ok,_:=iface.unit_of_work_begin(&factory)
+		testing.expect(t,first_ok && iface.unit_of_work_after_commit(&first,hook))
+		released,_:=iface.unit_of_work_commit(&first)
+		sibling,sibling_ok,_:=iface.unit_of_work_begin(&factory)
+		testing.expect(t,released && sibling_ok)
+		iface.unit_of_work_rollback(&sibling)
+		testing.expect(t,probe.discards==0)
+		if commit {ok,_:=iface.unit_of_work_commit(&outer);testing.expect(t,ok && probe.runs==1)}
+		else {iface.unit_of_work_rollback(&outer);testing.expect(t,probe.runs==1 && probe.discards==1)}
+	}
+}
