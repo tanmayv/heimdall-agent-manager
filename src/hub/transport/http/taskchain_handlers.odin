@@ -533,6 +533,20 @@ make_task_review_wires :: proc(h: ^Taskchain_Handlers, t: domain.Task) -> []Task
 	return out[:]
 }
 
+// A list row never carries the Markdown body of an ask; the task's own read and
+// the attention body read do.
+task_blocked_on_wire :: proc(raw: string, with_ask_body: bool) -> json.Value {
+	value := json_value_or_null(raw)
+	if with_ask_body do return value
+	block, is_block := value.(json.Object)
+	if !is_block do return value
+	ask, has_ask := block["user_ask"].(json.Object)
+	if !has_ask || "body" not_in ask do return value
+	delete_key(&ask, "body")
+	block["user_ask"] = ask
+	return block
+}
+
 make_task_detail_wire :: proc(h: ^Taskchain_Handlers, auth_ctx: contracts.Auth_Context, t: domain.Task, deps: []domain.Task_Dependency, include_description := true) -> Task_Detail_Wire {
 	is_blocked := false
 	dep_ids := make([dynamic]string, context.temp_allocator)
@@ -576,7 +590,7 @@ make_task_detail_wire :: proc(h: ^Taskchain_Handlers, auth_ctx: contracts.Auth_C
 		attempt_no             = t.attempt_no,
 		bridge_id              = t.bridge_id,
 		brief                  = json_value_or_empty_object(t.brief_json),
-		blocked_on             = json_value_or_null(t.blocked_on_json),
+		blocked_on             = task_blocked_on_wire(t.blocked_on_json, include_description),
 		requires_user_approval = t.requires_user_approval,
 		ready_since            = t.ready_since,
 		stage_key              = t.stage_key,

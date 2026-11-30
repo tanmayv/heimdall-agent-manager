@@ -118,6 +118,12 @@ The tasks after yours see only their `TASK.md`. What you write here is what they
 - A block parks the task in `backlog`. Workers retain a waiting claim and see the answer in `TASK.md` ("Your Block Was Answered"). A coordinator block does not create a user card. Record the blocker in a task comment and alert the coordinator directly if urgent. Use `task` for another task, or name the external system when waiting on one.
 - For a user block, offer concrete, distinct choices. Use `--free-text` only when the answer genuinely needs to be open-ended.
 - Keep `user_ask` separate from the audit `--summary` or block `--reason`. The headline says what decision is needed (up to 90 characters) and one to three short gist lines explain the stakes (up to 120 characters each). Use names, not Hub IDs, hashes, commands, or paths. Never copy sealed chat text into the ask. Good: “Approve the staged rollout” with “A small group gets access first.” Bad: “Approve task_123 at c9d6c229” with “Run the deploy script.” Technical evidence belongs in the audit fields. Keep real references in labeled `--link` values on submit.
+- Use Markdown in the body (`--body-file`) when it makes the decision easier: a short list, a small table, or one small Mermaid diagram for a flow or a before/after. Leave it out when the headline and gist are enough. Never repeat the gist; long detail goes in the plan or a linked artifact. At most 800 characters plus one `mermaid` block of at most 1,000, without Hub IDs, hashes or sealed text. For example:
+  ```markdown
+  | | Pilot | Everyone |
+  |---|---|---|
+  | Undo | Minutes | A day |
+  ```
 - For plan approval, submit the Markdown plan with `--plan-file` and the ask with `--headline` and `--gist`. Review the attached plan, not a plan comment. A changed plan needs a new submission and review. See `ham-ctl-reference` for exact ask flags.
 
 ## 6. Fetch omitted or referenced context

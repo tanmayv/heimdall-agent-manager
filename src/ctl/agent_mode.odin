@@ -2575,6 +2575,11 @@ print_help_lease :: proc() {
 	fmt.println("  Ask flags: --headline <text>, --gist <line> (repeat), --option <id=label> (repeat),")
 	fmt.println("  --recommended <option-id>. For a hint, give --option a JSON object with id, label and hint.")
 	fmt.println("  Do not put Hub IDs or commit hashes in display text.")
+	fmt.println("  --body-file <md>: optional short Markdown body (800 characters), plus at most one")
+	fmt.println("  mermaid diagram (1000 characters). Use Markdown in the body when it makes the decision")
+	fmt.println("  easier: a short list, a small table, or one small Mermaid diagram for a flow or a")
+	fmt.println("  before/after. Leave it out when the headline and gist are enough. Never repeat the gist;")
+	fmt.println("  long detail goes in the plan or a linked artifact.")
 	fmt.println("")
 	fmt.println("  Handoff flags: --decision <text> and --dead-end <text> (repeat for each item) and --next-steps <s>,")
 	fmt.println("  or --handoff-file <json> instead. Decisions and dead ends reach every task that waits for this one")
@@ -2594,6 +2599,7 @@ print_help_lease :: proc() {
 	fmt.println("  ham-ctl lease block --waiting-on coordinator --reason \"Confirm which datasets may be used\"")
 	fmt.println("  ham-ctl lease handoff --summary \"half done\" --next-steps \"wire the CLI flag; add tests\"")
 	fmt.println("  ham-ctl lease switch task_123 --summary \"paused after the parser\" --next-steps \"finish the printer\"")
+	fmt.println("  ham-ctl lease submit --summary \"Compared both rollouts\" --headline \"Approve the staged rollout\" --gist \"A small group gets access first.\" --body-file rollout.md")
 	fmt.println("  ham-ctl lease block --waiting-on user --reason \"need a target\" --headline \"Where should this run?\" --gist \"Choose an environment\" --option stage=Staging --option prod=Production")
 }
 

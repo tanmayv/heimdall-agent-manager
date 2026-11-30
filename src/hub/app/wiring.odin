@@ -1318,6 +1318,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/attention", rawptr(&graph.card_handlers), http.attention_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/attention/summary", rawptr(&graph.card_handlers), http.attention_summary_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/attention/changes", rawptr(&graph.card_handlers), http.attention_changes_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/attention/*/body", rawptr(&graph.card_handlers), http.attention_body_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/attention/*/assign", rawptr(&graph.card_handlers), http.attention_assign_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/attention/*/take-back", rawptr(&graph.card_handlers), http.attention_take_back_handler)
 
