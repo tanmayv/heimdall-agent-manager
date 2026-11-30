@@ -437,9 +437,10 @@ acp_chat_worker :: proc(data:rawptr) {
         mem.free_all(context.temp_allocator)
         if !acp_chat_vault_ready() { time.sleep(100*time.Millisecond);continue }
         if !acp_chat_call(chat,"chat_tick") { time.sleep(100*time.Millisecond);continue }
+        published:=false
         if chat.publication!="" && bridge_runtime_now_ms()>=chat.retry_after {
             if acp_chat_publish(chat)!=.Retry {
-                chat.retry_after=0
+                chat.retry_after=0;published=true
             } else {
                 chat.retry_after=bridge_runtime_now_ms()+1000
             }
@@ -449,7 +450,10 @@ acp_chat_worker :: proc(data:rawptr) {
             ok:=acp_chat_fetch_inputs(chat)
             acp_chat_fetch_finished(chat,ok,bridge_runtime_now_ms())
         }
-        time.sleep(50*time.Millisecond)
+        // G12: the stream is live only if a backlog drains at POST speed. After
+        // a delivered entry the next tick runs at once; the idle sleep applies
+        // when nothing was sent (empty outbox or a retry backoff).
+        if !published do time.sleep(50*time.Millisecond)
     }
 }
 
@@ -491,8 +495,17 @@ acp_chat_work :: proc(r:^ACP_Runtime,argument:string) -> bool {
         id:=acp_event_string(obj,"message_id")
         rev,_:=obj["revision"].(json.Float)
         for entry,i in chat.d.outbox {
-            if entry.message_id!=id || entry.revision!=i64(rev) do continue
-            acp_chat_entry_delete(entry);ordered_remove(&chat.d.outbox,i);break
+            if entry.message_id!=id do continue
+            if entry.revision==i64(rev) { acp_chat_entry_delete(entry);ordered_remove(&chat.d.outbox,i);break }
+            // A newer snapshot replaced it while this one was in flight. Move it
+            // behind the other entries so a snapshot that keeps changing (live
+            // text or thoughts) cannot hold the single publisher indefinitely;
+            // its newest revision goes out on the next pass. Delivery reports
+            // keep their FIFO order: only streamed snapshots move.
+            if entry.kind!=contracts.ACP_OUTBOX_INPUT_STATE && i<len(chat.d.outbox)-1 {
+                ordered_remove(&chat.d.outbox,i);append(&chat.d.outbox,entry)
+            }
+            break
         }
         return acp_rpc_checkpoint(r.client)
     }
