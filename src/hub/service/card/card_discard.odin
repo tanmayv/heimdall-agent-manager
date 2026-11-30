@@ -27,10 +27,11 @@ import jsonx "odin_test:lib/jsonx"
 // The projector keeps a discarded card discarded while its request is unchanged,
 // also after another request used the same card in between (a second question
 // from the same agent): those earlier requests are kept in the row's details.
+// Retention and archive cleanup keep a row that remembers one while its source
+// could ask it again (remembers_deleted_request).
 
-// How many earlier deleted requests a card remembers.
+// How many earlier deleted requests a card remembers; the oldest is forgotten first.
 DISCARDED_REQUESTS_MAX :: 32
-@(private = "file")
 DISCARDED_REQUESTS_FIELD :: "discarded_requests"
 
 ERR_DELETE_OWNER_ONLY :: "only the owner may delete a card"
@@ -46,7 +47,16 @@ discard_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.
 	seen, found, err := get_card(s, auth, id)
 	if !found do return {}, false, err
 	if s.attention_repo == nil do return update_card_status(s, auth, id, domain.CARD_STATUS_DISCARDED)
+	card, ok, discard_err := discard_seen_card(s, auth, seen, decision)
+	// The conflict rolled back the projection that found it, so project again:
+	// a reload must show what the card now asks, not the same stale row. Best
+	// effort; reconcile repairs a failure.
+	if discard_err.code == .Conflict do _, _ = project_card_source(s, seen)
+	return card, ok, discard_err
+}
 
+@(private = "file")
+discard_seen_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, seen: domain.Card, decision: Card_Decision) -> (domain.Card, bool, domain.Domain_Error) {
 	uow: iface.Unit_Of_Work
 	open := false
 	if s.uow_factory != nil {
@@ -57,7 +67,7 @@ discard_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.
 	defer if open do iface.unit_of_work_rollback(&uow)
 
 	if ok, project_err := project_card_source(s, seen); !ok do return {}, false, project_err
-	card, still, read_err := get_card(s, auth, id)
+	card, still, read_err := get_card(s, auth, seen.card_id)
 	if !still do return {}, false, read_err
 	if attention_request_key(card) != attention_request_key(seen) do return {}, false, newer_request()
 	if stale := card_matches_shown(card, decision); stale.code != .None do return {}, false, stale
@@ -220,6 +230,12 @@ carry_discarded :: proc(existing: domain.Card, next: ^domain.Card) -> (handled: 
 		return true
 	}
 	return false
+}
+
+// remembers_deleted_request: the row is the record of a request the user deleted,
+// the one it shows or an earlier one.
+remembers_deleted_request :: proc(card: ^iface.Settled_Card) -> bool {
+	return card.status == domain.CARD_STATUS_DISCARDED || card.has_discarded_requests
 }
 
 @(private = "file")

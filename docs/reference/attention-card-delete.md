@@ -13,7 +13,7 @@ refused. `ham-ctl hub cards discard <card-id>` is the user command.
 
 An agent instance may still withdraw a pending action card it created itself
 (`ham-ctl cards discard`). It can never delete a ticket, question, memory or placement card, or
-a card someone else created.
+a card someone else created, nor change the status or expiry of a card with PATCH (`403`).
 
 The body is optional. A client sends back what it showed, and gets `409` when the card shows
 something newer:
@@ -26,7 +26,8 @@ something newer:
 | `expected_message_id` | The chat question, also one linked to a ticket |
 
 The hub also projects the source again in the same transaction, so a request it had not seen
-yet is a `409` too, with or without these fields. Deleting a deleted card succeeds; a card that
+yet is a `409` too, with or without these fields. The refusal brings the stored card up to date,
+so a reload shows the newer request. Deleting a deleted card succeeds; a card that
 was answered or retired meanwhile is a `409`.
 
 It takes effect at once. Deleting an action card runs none of its operations, sends no message
@@ -49,9 +50,9 @@ Only when its request changes:
 | Placement | The attempt's failures. Other tickets waiting for the same agent do not count |
 
 The row stays, as `discarded`, as the record of this; retention keeps it while its source could
-still ask (see [retention](../retention.md)). A card that showed another request in between, for
+still ask, and so does archive cleanup (see [retention](../retention.md)). A card that showed another request in between, for
 example a second question from the same agent, remembers its last 32 deleted requests in
-`details.discarded_requests` (hashes).
+`details.discarded_requests` (hashes). Past 32 the oldest is forgotten and could be shown again.
 
 ## Snooze
 

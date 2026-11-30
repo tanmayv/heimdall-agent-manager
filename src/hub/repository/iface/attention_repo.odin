@@ -45,6 +45,7 @@ Settled_Card :: struct {
 	status:        string,
 	updated_at:    string,
 	source_marker: string,
+	has_discarded_requests: bool, // details remember earlier deleted requests
 }
 
 // Attention_List_Settled_Cards_Proc lists settled (accepted, rejected,

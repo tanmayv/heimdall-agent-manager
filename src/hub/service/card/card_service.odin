@@ -727,6 +727,10 @@ update_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	if input.status == domain.CARD_STATUS_SNOOZED || input.snooze_until != "" {
 		return {}, false, domain.domain_error(.Validation_Failed, ERR_SNOOZE_REMOVED)
 	}
+	// Both can take a card off the user's lists, which is a delete.
+	if (input.has_status || input.has_ttl_at) && !contracts.is_user_auth(auth) {
+		return {}, false, domain.domain_error(.Forbidden, "only the owner may change a card's status or expiry")
+	}
 	if card.provider == CARD_PROVIDER_TASK_PLACEMENT && (input.has_operations || input.has_guard || input.has_provider || input.has_source_refs) {
 		return {}, false, domain.domain_error(.Conflict, "placement cards are source-backed; use placement recovery")
 	}

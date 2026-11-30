@@ -372,9 +372,10 @@ attention_current_marker :: proc(marker: string) -> string {
 }
 
 // attention_block_id identifies one block: a hash of the task's blocked_on
-// JSON, which carries the block's since_ms, kind and reason.
+// JSON, which carries the block's since_ms, kind and reason. A hold nested in it
+// is not part of the block: holding a ticket asks the user nothing new.
 attention_block_id :: proc(blocked_on_json: string) -> string {
-	return fmt.tprintf("%08x", hash.fnv32a(transmute([]u8)blocked_on_json))
+	return fmt.tprintf("%08x", hash.fnv32a(transmute([]u8)taskv2.blocked_on_without_hold(blocked_on_json)))
 }
 
 // attention_task_holder: the instance that worked the task — the live work

@@ -250,7 +250,7 @@ attention_list_owners_sqlite :: proc(ctx: rawptr) -> ([]domain.User_ID, domain.D
 SETTLED_CARD_WHERE :: ` status IN ('accepted', 'rejected', 'discarded', 'resolved')`
 
 @(private="file")
-SETTLED_CARD_COLUMNS :: "card_id, owner_user_id, provider, kind, status, updated_at, source_marker"
+SETTLED_CARD_COLUMNS :: "card_id, owner_user_id, provider, kind, status, updated_at, source_marker, CASE WHEN json_valid(details_json) THEN COALESCE(json_array_length(details_json, '$.discarded_requests'), 0) > 0 ELSE 0 END"
 
 // The index is named explicitly so a planner change cannot turn this bounded
 // page into a table scan under the transaction lock: without the index the
@@ -291,6 +291,7 @@ settled_card_from_stmt :: proc(stmt: sqlite3_stmt) -> iface.Settled_Card {
 		status        = card_read_status(column_text(stmt, 4)),
 		updated_at    = column_text(stmt, 5),
 		source_marker = column_text(stmt, 6),
+		has_discarded_requests = sqlite3_column_int64(stmt, 7) != 0,
 	}
 }
 

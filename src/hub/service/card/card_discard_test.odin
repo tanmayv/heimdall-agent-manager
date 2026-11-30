@@ -187,9 +187,20 @@ test_delete_refuses_a_newer_request_than_shown :: proc(t: ^testing.T) {
 	_, wrote, _ := iface.taskchain_save_task(&r.h.tasks, missed)
 	testing.expect(t, wrote, "write without notifying the projector")
 	conflict(t, &r, stale, {}, "unprojected newer attempt")
-	missed.state = .Done
-	_, _, _ = iface.taskchain_save_task(&r.h.tasks, missed)
-	conflict(t, &r, stale, {}, "the source no longer asks")
+	// The refusal brought the card up to date: a reload shows the new attempt,
+	// which can be deleted.
+	reloaded, _ := ph_card(t, &r.h, stale)
+	testing.expect(t, strings.contains(reloaded.guard_json, `"expected_attempt":2`), "the card shows the newer attempt")
+	_, deleted, derr := discard_card(&r.h.svc, ph_auth(), stale, {expected_request = attention_request_key(reloaded)})
+	testing.expect(t, deleted, derr.message)
+
+	ended := cd_review(t, &r, "task_ended")
+	over, _, _ := iface.taskchain_get_task(&r.h.tasks, "task_ended")
+	over.state = .Done
+	_, _, _ = iface.taskchain_save_task(&r.h.tasks, over)
+	_, gone, gerr := discard_card(&r.h.svc, ph_auth(), ended)
+	testing.expect(t, !gone && gerr.code == .Conflict, gerr.message)
+	cd_status(t, &r, ended, domain.CARD_STATUS_RESOLVED, "the source no longer asks")
 }
 
 @(test)
@@ -286,8 +297,12 @@ test_only_the_owner_deletes_a_card :: proc(t: ^testing.T) {
 			testing.expectf(t, !ok && (err.code == .Forbidden || err.code == .Not_Found), "%v: %s", auth.kind, err.message)
 			removed, _ := delete_card(&r.h.svc, auth, id)
 			testing.expectf(t, !removed, "%v must not remove the row", auth.kind)
-			_, patched, _ := update_card(&r.h.svc, auth, id, {has_status = true, status = domain.CARD_STATUS_DISCARDED})
-			testing.expectf(t, !patched, "%v must not set the status", auth.kind)
+			for status in ([]string{domain.CARD_STATUS_DISCARDED, domain.CARD_STATUS_REJECTED, domain.CARD_STATUS_RESOLVED, "other"}) {
+				_, patched, _ := update_card(&r.h.svc, auth, id, {has_status = true, status = status})
+				testing.expectf(t, !patched, "%v must not set the status %s", auth.kind, status)
+			}
+			_, expired, _ := update_card(&r.h.svc, auth, id, {has_ttl_at = true, ttl_at = RT_OLD})
+			testing.expectf(t, !expired, "%v must not expire a card", auth.kind)
 		}
 		cd_status(t, &r, id, domain.CARD_STATUS_PENDING, "kept")
 	}
@@ -332,4 +347,130 @@ test_archive_removes_a_stored_snoozed_memory_card :: proc(t: ^testing.T) {
 	_, ok, err := content_service.archive_memory(&r.h.content_svc, ph_auth(), mem.memory_id)
 	testing.expect(t, ok, err.message)
 	testing.expect(t, !rt_has(&r, id), "removed with its memory")
+}
+
+CD_HELD :: `{"kind":"human","reason":"Which database should I use?","hold":{"kind":"hold","reason":"later"}}`
+
+// A hold moves the ticket's updated_at and takes it out of the user's hands; the
+// release gives the same request back.
+@(test)
+test_deleted_ticket_card_survives_a_hold_retention_and_archive :: proc(t: ^testing.T) {
+	r: Rt
+	cd_open(t, &r, "del_hold")
+	defer rt_close(&r)
+	id := cs_blocked(t, &r, "task_blocked")
+	_, ok, err := discard_card(&r.h.svc, ph_auth(), id)
+	testing.expect(t, ok, err.message)
+	held := ph_task("task_blocked", .In_Validation, "2026-10-09T00:00:00Z")
+	held.blocked_on_json = CD_HELD
+	ph_save_task(t, &r.h, held)
+	rt_set(t, &r, id, domain.CARD_STATUS_DISCARDED, RT_OLD)
+	_ = rt_run(&r)
+	cd_status(t, &r, id, domain.CARD_STATUS_DISCARDED, "held: retention keeps it")
+	ph_save_task(t, &r.h, ph_task("task_blocked", .In_Validation, "2026-10-10T00:00:00Z"))
+	testing.expect_value(t, reconcile_attention(&r.h.svc).failed, 0)
+	cd_status(t, &r, id, domain.CARD_STATUS_DISCARDED, "released")
+
+	held.updated_at = "2026-10-11T00:00:00Z"
+	ph_save_task(t, &r.h, held)
+	testing.expect_value(t, cs_status(&r, .Archived), domain.Error_Code.None)
+	cd_status(t, &r, id, domain.CARD_STATUS_DISCARDED, "archived while held")
+	testing.expect_value(t, cs_status(&r, .Active), domain.Error_Code.None)
+	ph_save_task(t, &r.h, ph_task("task_blocked", .In_Validation, "2026-10-12T00:00:00Z"))
+	testing.expect_value(t, reconcile_attention(&r.h.svc).failed, 0)
+	cd_status(t, &r, id, domain.CARD_STATUS_DISCARDED, "restored and released")
+
+	// Once the ticket is finished the row may go.
+	done := ph_task("task_blocked", .Completed, "2026-10-13T00:00:00Z")
+	ph_save_task(t, &r.h, done)
+	rt_set(t, &r, id, domain.CARD_STATUS_DISCARDED, RT_OLD)
+	_ = rt_run(&r)
+	testing.expect(t, !rt_has(&r, id), "a finished ticket's row is removed")
+}
+
+// An agent that is not running keeps the ticket with the user even under a hold.
+@(test)
+test_deleted_agent_not_running_card_survives_a_hold :: proc(t: ^testing.T) {
+	r: Rt
+	cd_open(t, &r, "del_not_running")
+	defer rt_close(&r)
+	save :: proc(t: ^testing.T, r: ^Rt, block, at: string) {
+		task := ph_task("task_down", .In_Validation, at)
+		task.blocked_on_json = block
+		ph_save_task(t, &r.h, task)
+	}
+	BLOCK :: `{"kind":"agent_not_running","reason":"The machine is offline","since_ms":1}`
+	HELD :: `{"kind":"agent_not_running","reason":"The machine is offline","since_ms":1,"hold":{"kind":"hold","reason":"later","checkpoint_requested":true}}`
+	id := attention_task_card_id("task_down")
+	save(t, &r, BLOCK, "2026-10-01T02:00:00Z")
+	cd_status(t, &r, id, domain.CARD_STATUS_PENDING, "shown first")
+	before, _ := ph_card(t, &r.h, id)
+	save(t, &r, HELD, "2026-10-01T03:00:00Z")
+	cd_status(t, &r, id, domain.CARD_STATUS_PENDING, "still shown while held")
+	during, _ := ph_card(t, &r.h, id)
+	testing.expect_value(t, during.guard_json, before.guard_json)
+	_, ok, err := discard_card(&r.h.svc, ph_auth(), id, {expected_request = attention_request_key(before), expected_block = attention_block_id(BLOCK)})
+	testing.expect(t, ok, err.message)
+	save(t, &r, BLOCK, "2026-10-01T04:00:00Z")
+	cd_status(t, &r, id, domain.CARD_STATUS_DISCARDED, "released")
+	save(t, &r, HELD, "2026-10-01T05:00:00Z")
+	cd_status(t, &r, id, domain.CARD_STATUS_DISCARDED, "held again")
+	save(t, &r, `{"kind":"agent_not_running","reason":"The machine is offline","since_ms":2}`, "2026-10-01T06:00:00Z")
+	cd_status(t, &r, id, domain.CARD_STATUS_PENDING, "a new failure")
+}
+
+// A row that shows something else now still remembers what was deleted before.
+@(test)
+test_cleanup_keeps_the_memory_of_deleted_requests :: proc(t: ^testing.T) {
+	r: Rt
+	cd_open(t, &r, "del_memory")
+	defer rt_close(&r)
+	// Question: A (no chain) deleted, B (in the chain) shown on the same row.
+	question := cs_question(t, &r, "question", "")
+	_, ok, err := discard_card(&r.h.svc, ph_auth(), question)
+	testing.expect(t, ok, err.message)
+	ph_conversation(t, &r.h, "chat_second", "inst_question")
+	ph_message(t, &r.h, "msg_second", "chat_second", "inst_question", "agent_to_user", "2026-10-02T00:00:00Z", `{"options":["A","B"]}`)
+	// Ticket: its review deleted, a block on the same attempt shown.
+	ticket := cd_review(t, &r, "task_both", 0)
+	_, ok, err = discard_card(&r.h.svc, ph_auth(), ticket)
+	testing.expect(t, ok, err.message)
+	_ = cs_blocked(t, &r, "task_both")
+	plain := cs_blocked(t, &r, "task_plain")
+	for id in ([]domain.Card_ID{question, ticket, plain}) do cd_status(t, &r, id, domain.CARD_STATUS_PENDING, "shown")
+
+	testing.expect_value(t, cs_status(&r, .Archived), domain.Error_Code.None)
+	for id in ([]domain.Card_ID{question, ticket}) do cd_status(t, &r, id, domain.CARD_STATUS_RESOLVED, "kept, off the lists")
+	testing.expect(t, !rt_has(&r, plain), "a row that remembers nothing goes as before")
+	testing.expect_value(t, cs_total(t, &r), 0)
+	for id in ([]domain.Card_ID{question, ticket}) do rt_set(t, &r, id, domain.CARD_STATUS_RESOLVED, RT_OLD)
+	_ = rt_run(&r)
+	for id in ([]domain.Card_ID{question, ticket}) do cd_status(t, &r, id, domain.CARD_STATUS_RESOLVED, "after retention")
+
+	testing.expect_value(t, cs_status(&r, .Active), domain.Error_Code.None)
+	for id in ([]domain.Card_ID{question, ticket, plain}) do cd_status(t, &r, id, domain.CARD_STATUS_PENDING, "restored")
+	ph_message(t, &r.h, "msg_answer", "chat_second", "inst_question", "user_to_agent", "2026-10-02T01:00:00Z", "{}")
+	_ = cd_review(t, &r, "task_both", 0, "2026-10-14T00:00:00Z")
+	testing.expect_value(t, reconcile_attention(&r.h.svc).failed, 0)
+	cd_status(t, &r, question, domain.CARD_STATUS_DISCARDED, "A is not asked again")
+	cd_status(t, &r, ticket, domain.CARD_STATUS_DISCARDED, "the review is not asked again")
+}
+
+// The memory is bounded: the oldest deleted request is forgotten first.
+@(test)
+test_deleted_request_memory_is_bounded :: proc(t: ^testing.T) {
+	card := domain.Card{provider = domain.CARD_PROVIDER_MESSAGE_OPTIONS, status = domain.CARD_STATUS_DISCARDED, source_marker = "msg_0", details_json = "{}"}
+	for i in 1 ..= DISCARDED_REQUESTS_MAX + 1 {
+		next := domain.Card{provider = card.provider, source_marker = fmt.tprintf("msg_%d", i), details_json = "{}"}
+		testing.expect(t, carry_discarded(card, &next), "a new request")
+		card = next
+		card.status = domain.CARD_STATUS_DISCARDED
+	}
+	testing.expect_value(t, len(attention_json_list(card.details_json, DISCARDED_REQUESTS_FIELD)), DISCARDED_REQUESTS_MAX)
+	oldest := domain.Card{provider = card.provider, source_marker = "msg_0", details_json = "{}"}
+	_ = carry_discarded(card, &oldest)
+	testing.expect_value(t, oldest.status, domain.CARD_STATUS_PENDING)
+	recent := domain.Card{provider = card.provider, source_marker = "msg_2", details_json = "{}"}
+	_ = carry_discarded(card, &recent)
+	testing.expect_value(t, recent.status, domain.CARD_STATUS_DISCARDED)
 }

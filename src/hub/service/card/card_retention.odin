@@ -19,7 +19,9 @@ import taskv2 "odin_test:hub/service/taskv2"
 //     never produce the card with the SAME marker again. A NEW marker is a new
 //     ask, which reactivates the card whether the row exists or not.
 // A system-resolved row carries no decision: the projector revives it or inserts
-// a new one with the same result.
+// a new one with the same result. The exception is a row that remembers deleted
+// requests (card_discard.odin): whatever its status, it stays while its ticket is
+// not finished, its placement attempt is current, or its agent has an open question.
 //
 // Everything not positively recognised is kept, and every failed read is an
 // error, which makes the worker roll the batch back.
@@ -143,6 +145,10 @@ task_card_retention :: proc(s: ^Card_Service, card: ^iface.Settled_Card, task_id
 	if blocked, _ := taskv2.blocked_on_user(task); blocked do return {reason = CARD_KEPT_SOURCE_LIVE}, {}
 	if kind, _ := task_user_attention(s, task); kind != .None do return {reason = CARD_KEPT_SOURCE_LIVE}, {}
 
+	// A deleted request is identified by attempt, attention and block, not by
+	// updated_at: a hold, for instance, moves updated_at and then gives the same
+	// request back.
+	if remembers_deleted_request(card) do return {reason = CARD_KEPT_DECISION_LIVE}, {}
 	// build_task_card ends the marker with the task's updated_at, which only moves
 	// forward: once it has moved, the decided marker cannot come back.
 	if card.status != domain.CARD_STATUS_RESOLVED && strings.has_suffix(card.source_marker, task.updated_at) {
@@ -163,12 +169,14 @@ placement_card_retention :: proc(s: ^Card_Service, card: ^iface.Settled_Card, ta
 	if len(failures) > 0 do return {reason = CARD_KEPT_SOURCE_LIVE}, {}
 	// The marker is the failure content, so the same failure on this attempt
 	// would return with the marker the user already dismissed.
-	if card.status != domain.CARD_STATUS_RESOLVED do return {reason = CARD_KEPT_DECISION_LIVE}, {}
+	if card.status != domain.CARD_STATUS_RESOLVED || remembers_deleted_request(card) do return {reason = CARD_KEPT_DECISION_LIVE}, {}
 	return {delete_row = true}, {}
 }
 
 // Read state does not settle a question. Keep its decision while the source
-// remains the latest actionable question.
+// remains the latest actionable question. An answered, superseded or linked
+// question never becomes actionable again, so this also covers the deleted
+// questions the row remembers.
 message_card_retention :: proc(s: ^Card_Service, card: ^iface.Settled_Card, agent_instance_id: string) -> (retention.Verdict, domain.Domain_Error) {
 	_, found, _, err := iface.attention_latest_actionable_message(s.attention_repo, card.owner_user_id, agent_instance_id)
 	if err.code != .None do return {}, err
