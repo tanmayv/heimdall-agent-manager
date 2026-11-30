@@ -22,6 +22,9 @@ persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:
 	id := request_message_id
 	if id == "" do id = platform.generate_id(s.ids, "msg_")
 	m:=domain.Chat_Message{message_id=id,conversation_id=c.conversation_id,owner_user_id=c.owner_user_id,direction="user_to_agent",sender_agent_id=c.agent_id,sender_agent_instance_id=c.agent_instance_id,body=input.body,artifact_ids_json=artifact_json_or_empty(input.artifact_ids_json),message_type=kind,metadata_json=input.metadata_json,created_at=now}
+	if kind=="text" {
+		if marker:=action_card_outcome_metadata(s,auth,c,input.action_card_id);marker!="" do m.metadata_json=marker
+	}
 	saved,written,werr:=iface.content_save_message(s.content,m)
 	if !written do return {},false,werr
 	c.last_message_preview=input.body;c.last_message_at=now;c.updated_at=now
