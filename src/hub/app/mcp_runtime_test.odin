@@ -1,6 +1,7 @@
 #+feature dynamic-literals
 package app
 
+import "core:fmt"
 import "core:testing"
 import "core:encoding/json"
 import "core:strings"
@@ -15,7 +16,7 @@ import provider "odin_test:hub/service/provider"
 import project "odin_test:hub/service/project"
 import http "odin_test:hub/transport/http"
 
-MCP_Runtime_Test_Sink :: struct {g:^App_Graph,commands:[dynamic]project.Runtime_Command,fail,revoke,inside_transaction:bool,view:mcp.Access_View}
+MCP_Runtime_Test_Sink :: struct {g:^App_Graph,commands:[dynamic]project.Runtime_Command,fail,revoke,confirm_fail,inside_transaction:bool,view:mcp.Access_View}
 MCP_Runtime_Poll_Probe :: struct {g:^App_Graph,original:iface.Agent_Repository,inside_transaction:bool}
 mcp_runtime_poll_probe_get :: proc(ctx:rawptr,id:string)->(domain.Agent_Instance,bool,domain.Domain_Error) {
 	p:=(^MCP_Runtime_Poll_Probe)(ctx)
@@ -54,6 +55,38 @@ mcp_runtime_test_send :: proc(ctx:rawptr,cmd:project.Runtime_Command)->(bool,dom
 	if p.fail do return false,domain.domain_error(.Bridge_Offline,"synthetic ambiguous send failure")
 	return true,{}
 }
+// Manual start and stop wait for the Bridge's confirmation (d4cd43e2). The
+// reply mirrors a Bridge that saw the child report start-success, or exit; with
+// confirm_fail the command is delivered but never confirmed.
+mcp_runtime_test_send_wait :: proc(ctx:rawptr,cmd:project.Runtime_Command,timeout_ms:int)->(string,bool,domain.Domain_Error) {
+	p:=(^MCP_Runtime_Test_Sink)(ctx)
+	if sent,err:=mcp_runtime_test_send(ctx,cmd);!sent do return "",false,err
+	if p.confirm_fail do return "",false,domain.domain_error(.Bridge_Timeout,"synthetic confirmation timeout")
+	body,parse_err:=json.parse_string(cmd.body_json,.JSON,true,context.temp_allocator)
+	frame,is_object:=body.(json.Object)
+	if parse_err!=.None || !is_object do return "",false,domain.domain_error(.Validation_Failed,"unreadable fixture command")
+	payload,_:=frame["payload"].(json.Object)
+	id,_:=payload["agent_instance_id"].(json.String)
+	i,found,read_err:=iface.agent_get_instance(&p.g.repos.agents,string(id))
+	if !found do return "",false,read_err
+	kind,_:=frame["type"].(json.String)
+	status,pid_field:="","";pid:=0
+	switch string(kind) {
+	case "launch_agent":
+		if confirm,_:=frame["confirm_start"].(json.Boolean);!confirm do return "",false,domain.domain_error(.Validation_Failed,"launch did not ask for confirmation")
+		_,ready,err:=agent.mark_instance_start_success(&p.g.agents,{kind=.Instance_Token,user_id=p.view.owner,agent_instance_id=string(id)},i.run_count)
+		if !ready do return "",false,err
+		status,pid_field,pid="running","process_pid",43
+	case "stop_agent":
+		expected,_:=payload["expected_process_pid"].(json.Integer)
+		generation,_:=payload["expected_run_count"].(json.Integer)
+		if int(generation)!=i.run_count do return "",false,domain.domain_error(.Validation_Failed,"unfenced stop")
+		status,pid_field,pid="stopped","expected_process_pid",int(expected)
+	case:
+		return "",false,domain.domain_error(.Validation_Failed,"unexpected fixture command")
+	}
+	return fmt.aprintf(`{{"ok":true,"command_id":"%s","payload":{{"status":"succeeded","result":{{"agent_instance_id":"%s","expected_run_count":%d,"%s":%d,"runtime_status":"%s"}}}}}}`,cmd.command_id,id,i.run_count,pid_field,pid,status),true,{}
+}
 mcp_runtime_test_validate :: proc(ctx:rawptr,cmd:project.Validate_Project_Path_Command)->(project.Project_Path_Validation_Result,bool,domain.Domain_Error) {
 	p:=(^MCP_Runtime_Test_Sink)(ctx)
 	if p.revoke do _=mcp.delegation_revoke(&p.g.mcp_delegation,p.view.owner,p.view.grant)
@@ -78,7 +111,7 @@ mcp_runtime_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,
 	defer project.bridge_runtime_registry_destroy(&g.bridge_runtime_registry)
 	sink:=MCP_Runtime_Test_Sink{g=g,view=view}
 	defer mcp_runtime_test_sink_destroy(&sink)
-	g.agents.bridge_command_sink={ctx=&sink,send_runtime_command=mcp_runtime_test_send,validate_project_path=mcp_runtime_test_validate}
+	g.agents.bridge_command_sink={ctx=&sink,send_runtime_command=mcp_runtime_test_send,send_runtime_command_wait=mcp_runtime_test_send_wait,validate_project_path=mcp_runtime_test_validate}
 	for bridge_id in ([]string{"brg_placement_a","brg_placement_b"}) {
 		b,_,_:=iface.bridge_get_bridge(&g.repos.bridges,bridge_id);b.capabilities_json=`{"features":["instance_reconfiguration_v1"]}`;_,_,_=iface.bridge_save_bridge(&g.repos.bridges,b)
 		_,_,live:=project.bridge_runtime_registry_accept_live(&g.bridge_runtime_registry,bridge_id,false,"",view.owner);testing.expect(t,live)
@@ -121,11 +154,11 @@ mcp_runtime_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,
 	i.runtime_status="stopped";i.startup_status="stopped";_,_,_=iface.agent_save_instance(&g.repos.agents,i)
 	start:=json.Object{"agent_instance_id"=id,"request_id"=json.String("runtime_start"),"expected_revision"=mcp_runtime_test_revision(g,string(id))}
 	result=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.start",start));if result==nil do return
-	testing.expect(t,len(sink.commands)==2 && result["status"].(json.String)=="pending")
+	// The start is confirmed by the Bridge before the call returns.
+	testing.expect(t,len(sink.commands)==2 && result["status"].(json.String)=="completed" && !sink.inside_transaction)
 	testing.expect(t,strings.contains(sink.commands[1].body_json,`"permission_mode":"ask"`))
 	mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.start",start));testing.expect_value(t,len(sink.commands),2)
 	start["request_id"]=json.String("runtime_stale");testing.expect(t,strings.contains(mcp_runtime_heap_call(h,headers,"instances.start",start).body,"revision_conflict"))
-	i,_,_=iface.agent_get_instance(&g.repos.agents,string(id));i.runtime_status="running";i.startup_status="ready";_,_,_=iface.agent_save_instance(&g.repos.agents,i)
 	result=mcp_runtime_poll_transaction_test(t,g,h,headers,string(id));if result==nil do return;testing.expect(t,result["status"].(json.String)=="completed")
 	// Existing placement task holds a real native lease on B: lifecycle cannot
 	// silently drop it or its checkpoint. Callers must explicitly hold work first.
@@ -154,11 +187,21 @@ mcp_runtime_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,
 	testing.expect(t,result["status"].(json.String)=="completed")
 	stop:=json.Object{"agent_instance_id"=id,"request_id"=json.String("runtime_stop"),"expected_revision"=mcp_runtime_test_revision(g,string(id))}
 	result=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.stop",stop));if result==nil do return
-	testing.expect(t,result["status"].(json.String)=="pending" && len(sink.commands)==6)
+	// The stop is confirmed against the observed process before the call returns.
+	testing.expect(t,result["status"].(json.String)=="completed" && len(sink.commands)==6)
 	mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.stop",stop));testing.expect_value(t,len(sink.commands),6)
-	i,_,_=iface.agent_get_instance(&g.repos.agents,string(id));i.runtime_status="stopped";_,_,_=iface.agent_save_instance(&g.repos.agents,i)
+	i,_,_=iface.agent_get_instance(&g.repos.agents,string(id));testing.expect(t,i.runtime_status=="stopped" && i.stopped_by==agent.STOPPED_BY_USER)
 	result=mcp_runtime_test_poll(t,h,headers,"instances.stop","runtime_stop");if result==nil do return;testing.expect(t,result["status"].(json.String)=="completed")
 	encoded,_:=json.marshal(result,allocator=context.temp_allocator);for key in ([]string{"launch_epoch","token","project_path","command_id","failure_message"}) do testing.expect(t,!strings.contains(string(encoded),key))
+	// On a bridge that supersedes launches every start has a new launch epoch;
+	// a confirmed start must still be reported as completed.
+	b,_,_:=iface.bridge_get_bridge(&g.repos.bridges,"brg_placement_b");b.capabilities_json=`{"features":["instance_reconfiguration_v1","pty_launch_supersede_v1"]}`;_,_,_=iface.bridge_save_bridge(&g.repos.bridges,b)
+	stopped_epoch:=i.launch_epoch
+	start["request_id"]=json.String("runtime_restart");start["expected_revision"]=mcp_runtime_test_revision(g,string(id))
+	result=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.start",start));if result==nil do return
+	i,_,_=iface.agent_get_instance(&g.repos.agents,string(id))
+	testing.expect(t,stopped_epoch!="" && i.launch_epoch!=stopped_epoch && i.runtime_status=="running","the start rotated the launch epoch")
+	testing.expectf(t,result["status"].(json.String)=="completed" && len(sink.commands)==7,"restart with a new launch epoch: %v",result)
 	mcp_runtime_failures_test(t,g,h,headers,view,raw,&sink,create)
 	before_revoke:=len(sink.commands)
 	// Native guard runs after a remote project-path preflight. Revoke there;

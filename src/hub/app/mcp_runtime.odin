@@ -129,7 +129,8 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 		if !sent {state.result.status="repair_required";state.result.phase="launch_unconfirmed";state.result.error_code=mcp_task_error(send_err)}
 	case "instances.start":
 		row,accepted,action_err:=agent.start_instance_confirmed(&g.agents,principal,i.agent_instance_id,.User_Start,&guard,mcp_runtime_native_guard)
-		if accepted {state.run_count=row.run_count} else {state.result.status="repair_required";state.result.phase="start_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
+		// A start can rotate the launch epoch; the poll compares with the started generation.
+		if accepted {state.run_count=row.run_count;state.launch_hash=auth.sha256_hex(row.launch_epoch)} else {state.result.status="repair_required";state.result.phase="start_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
 	case "instances.stop":
 		_,accepted,action_err:=agent.stop_instance_confirmed(&g.agents,principal,i.agent_instance_id,{reason=agent.STOP_USER_REQUESTED},&guard,mcp_runtime_native_guard)
 		if !accepted {state.result.status="repair_required";state.result.phase="stop_unconfirmed";state.result.error_code=mcp_task_error(action_err)}

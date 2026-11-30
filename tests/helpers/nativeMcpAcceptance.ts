@@ -54,6 +54,12 @@ export async function nativeMcpHub() {
   // Enrollment has service-install fallbacks. An isolated home and scrubbed
   // service environment prevent it from stopping the caller's real Bridge.
   Object.assign(env, { HOME: testHome, USERPROFILE: testHome, XDG_CONFIG_HOME: path.join(testHome, '.config') });
+  if (process.env.HEIMDALL_E2E_LIVE_RUNTIME !== '1') {
+    // Shadow any installed Codex, so the default run never starts a model.
+    const stub = path.join(root, 'bin'); fs.mkdirSync(stub);
+    fs.writeFileSync(path.join(stub, 'codex'), '#!/bin/sh\ncase "$*" in *--version*) echo "codex-cli 0.130.0";; *) exec sleep 300;; esac\n', { mode: 0o755 });
+    env.PATH = stub + path.delimiter + (env.PATH || '');
+  }
   const children: ChildProcess[] = [];
   const spawnOwned = (bin: string, args: string[], cwd: string, extra = {}, logName = 'child.log') => {
     const fd = fs.openSync(path.join(root, logName), 'w', 0o600);

@@ -128,6 +128,7 @@ mcp_fleet_lifecycle_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_H
 	testing.expect(t,untouched.configuration_revision==other.configuration_revision && untouched.launch_epoch==other.launch_epoch && untouched.model==other.model,"second bridge remains isolated")
 	testing.expect(t,!sink.inside_transaction && len(sink.commands)==4,"only native stop/start/retry/redelivery commands; no Fleet startup settings request")
 }
+mcp_fleet_targets :: proc(a:domain.Fleet_Application,instance_id:string)->bool {for target in a.targets do if target.agent_instance_id==instance_id do return true;return false}
 mcp_fleet_cancel_after_save :: proc(ctx:rawptr)->bool {n:=(^int)(ctx);n^+=1;return n^>=3}
 mcp_fleet_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,view:mcp.Access_View,raw:string) {
 	g.agents.clock=&g.clock;g.agents.ids=&g.ids;g.agents.taskchains=&g.repos.taskchains
@@ -141,7 +142,8 @@ mcp_fleet_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,he
 	b.capabilities_json=`{"features":["instance_reconfiguration_v1","start_agent_v1"]}`;_,_,_=iface.bridge_save_bridge(&g.repos.bridges,b)
 	g.fleet={settings=agent.fleet_service(&g.agents),agents=&g.agents,factory=&g.uow_factory,clock=&g.clock,ids=&g.ids,authority_ctx=g,authority_check=fleet_authority_check}
 	entry,_,_:=iface.provider_catalog_get(&g.provider_repo,"claude")
-	model:="";for candidate in entry.models do if candidate.state=="active" {model=candidate.model_id;break}
+	model,next_model:="","";for candidate in entry.models do if candidate.state=="active" {if model=="" {model=candidate.model_id} else {next_model=candidate.model_id;break}}
+	if !testing.expect(t,next_model!="","the catalog has two active claude models") do return
 	iface.bridge_provider_status_upsert(&g.provider_repo,{bridge_id=b.bridge_id,provider="claude",state="present"})
 	iface.bridge_provider_setting_upsert(&g.provider_repo,{bridge_id=b.bridge_id,provider="claude",enabled=true})
 	i,_,_:=iface.agent_get_instance(&g.repos.agents,"inst_placement_b")
@@ -166,23 +168,28 @@ mcp_fleet_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,he
 	copy,accepted,ce:=fleet.apply(&g.fleet,mcp.control_auth(view.owner),b.bridge_id,{request_id="fleet_mcp",default_runtime={"claude","claude",model}})
 	testing.expect(t,accepted && ce.code==.None && copy.application.application_id==string(app_id) && len(sink.commands)==1)
 	domain.fleet_application_record_destroy(&copy)
+	// A live managed instance that no earlier Apply targets. Apply only touches
+	// instances whose desired runtime it changes (user decision 2026-11-28, Q2a),
+	// so each following draft must change the default runtime to have a target.
+	_,_,_=iface.project_save(&g.repos.projects,{project_id="proj_fleet",owner_user_id=domain.User_ID(view.owner),name="Fixture",slug="fixture",default_path="/workspace",state=.Active})
+	_,_,_=iface.project_save_bridge_path(&g.repos.projects,{project_id="proj_fleet",bridge_id=b.bridge_id,owner_user_id=domain.User_ID(view.owner),path="/workspace"})
+	_,_,_=iface.agent_save_instance(&g.repos.agents,{agent_instance_id="inst_fleet_guarded",owner_user_id=domain.User_ID(view.owner),agent_id=i.agent_id,bridge_id=b.bridge_id,project_id="proj_fleet",project_path="/workspace",provider=i.provider,provider_profile=i.provider_profile,model=i.model,runtime_status="running",startup_status="ready"})
+	fresh,_,_:=iface.agent_get_instance(&g.repos.agents,"inst_fleet_guarded");_=iface.fleet_scope_set(&g.repos.bridges,fresh,"chain")
 	// Cancellation after settings acceptance prevents NEW native target work.
-	cancel_args:=mcp.Fleet_Arguments{bridge_id=b.bridge_id,draft={request_id="fleet_cancel",expected_revision=1,default_runtime={"claude","claude",model}}}
+	cancel_args:=mcp.Fleet_Arguments{bridge_id=b.bridge_id,draft={request_id="fleet_cancel",expected_revision=1,default_runtime={"claude","claude",next_model}}}
 	calls:=0;text,code:=mcp_fleet_call(g,raw,view,"fleet.apply",cancel_args,&calls,mcp_fleet_cancel_after_save)
 	cancelled:domain.Fleet_Application
 	json.unmarshal_string(text,&cancelled,.JSON,context.temp_allocator)
 	testing.expect(t,code=="" && cancelled.settings_saved && cancelled.cancelled && len(sink.commands)==1)
+	testing.expect(t,mcp_fleet_targets(cancelled,"inst_fleet_guarded"),"the cancelled Apply had native work to prevent")
 	// Revoke while the native project preflight is waiting. Its final acceptance
 	// guard must prevent the stop; no raw credential may be persisted for recovery.
-	_,_,_=iface.project_save(&g.repos.projects,{project_id="proj_fleet",owner_user_id=domain.User_ID(view.owner),name="Fixture",slug="fixture",default_path="/workspace",state=.Active})
-	_,_,_=iface.project_save_bridge_path(&g.repos.projects,{project_id="proj_fleet",bridge_id=b.bridge_id,owner_user_id=domain.User_ID(view.owner),path="/workspace"})
-	_,_,_=iface.agent_save_instance(&g.repos.agents,{agent_instance_id="inst_fleet_revoke",owner_user_id=domain.User_ID(view.owner),agent_id=i.agent_id,bridge_id=b.bridge_id,project_id="proj_fleet",project_path="/workspace",provider=i.provider,provider_profile=i.provider_profile,model=i.model,runtime_status="running",startup_status="ready"})
-	fresh,_,_:=iface.agent_get_instance(&g.repos.agents,"inst_fleet_revoke");_=iface.fleet_scope_set(&g.repos.bridges,fresh,"chain")
 	sink.revoke=true
-	revoke_args:=cancel_args;revoke_args.draft.request_id="fleet_revoke"
+	revoke_args:=cancel_args;revoke_args.draft={request_id="fleet_revoke",expected_revision=2,default_runtime={"claude","claude",model}}
 	text,code=mcp_fleet_call(g,raw,view,"fleet.apply",revoke_args,nil,nil)
 	revoked:domain.Fleet_Application;json.unmarshal_string(text,&revoked,.JSON,context.temp_allocator)
 	testing.expect(t,code=="" && revoked.settings_saved && len(sink.commands)==1,"revocation in preflight refuses native acceptance")
+	testing.expect(t,mcp_fleet_targets(revoked,"inst_fleet_guarded"),"the revoked Apply had native work to refuse")
 	stored,found,_:=iface.fleet_application_get(&g.repos.bridges,domain.User_ID(view.owner),b.bridge_id,revoked.application_id)
 	if testing.expect(t,found) {testing.expect(t,stored.authority_json!="" && !strings.contains(stored.authority_json,"mcp1."));domain.fleet_application_record_destroy(&stored)}
 	fleet.reconcile(&g.fleet)

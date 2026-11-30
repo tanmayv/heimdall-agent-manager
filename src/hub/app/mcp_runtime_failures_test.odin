@@ -117,4 +117,21 @@ mcp_runtime_failures_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_
 	testing.expect(t,result["status"].(json.String)=="repair_required" && len(sink.commands)==count+4)
 	id=string(result["agent_instance_id"].(json.String));busy,_=iface.agent_runtime_busy(&g.repos.agents,id);testing.expect(t,busy)
 	result=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.create",a));testing.expect(t,result!=nil && len(sink.commands)==count+4)
+	// A delivered start or stop that the Bridge never confirms is reported for
+	// repair, keeps the instance guarded, and its replay never sends again.
+	for unconfirmed in ([]struct {tool,phase,id,status,startup:string}{
+		{"instances.start","start_unconfirmed","inst_start_unconfirmed","stopped","stopped"},
+		{"instances.stop","stop_unconfirmed","inst_stop_unconfirmed","running","ready"},
+	}) {
+		_,saved,_:=iface.agent_save_instance(&g.repos.agents,{agent_instance_id=unconfirmed.id,owner_user_id=domain.User_ID(view.owner),agent_id="agt_placement",bridge_id="brg_placement_a",kind="agent",chain_id="chain_placement",provider="codex",provider_profile="codex",model=string(a["model"].(json.String)),runtime_status=unconfirmed.status,startup_status=unconfirmed.startup,run_count=1})
+		if !testing.expect(t,saved) do return
+		args:=json.Object{"agent_instance_id"=json.String(unconfirmed.id),"request_id"=json.String(unconfirmed.phase),"expected_revision"=mcp_runtime_test_revision(g,unconfirmed.id)}
+		sent:=len(sink.commands);sink.confirm_fail=true
+		result=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,unconfirmed.tool,args));sink.confirm_fail=false
+		if result==nil do return
+		testing.expectf(t,result["status"].(json.String)=="repair_required" && result["phase"].(json.String)==unconfirmed.phase && len(sink.commands)==sent+1,"%s: %v commands %d",unconfirmed.tool,result,len(sink.commands)-sent)
+		busy,_=iface.agent_runtime_busy(&g.repos.agents,unconfirmed.id);testing.expect(t,busy)
+		result=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,unconfirmed.tool,args))
+		testing.expect(t,result!=nil && result["status"].(json.String)=="repair_required" && len(sink.commands)==sent+1)
+	}
 }
