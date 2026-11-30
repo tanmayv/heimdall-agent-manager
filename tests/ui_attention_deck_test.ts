@@ -53,7 +53,7 @@ function jsonResponse(body: any) {
   return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(body), json: async () => body } as any;
 }
 
-type DeckHarness = { dom: any; store: any; hiddenCards: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; ranges: string[]; hits: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; later: () => void; inits: any[]; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
+type DeckHarness = { dom: any; store: any; hiddenCards: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; ranges: string[]; hits: string[]; /** As requested, before any origin is added. */ urls: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; later: () => void; inits: any[]; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
 
 async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; tray?: boolean; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean; brokenImages?: boolean } = {}) {
   let items = initialItems;
@@ -109,11 +109,13 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   (globalThis as any).CSS ??= { escape: (value: string) => value.replace(/[^\w-]/g, '\\$&') };
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   const hits: string[] = [];
+  const urls: string[] = [];
   const writes: any[] = [];
   const inits: any[] = [];
   const prevFetch = (globalThis as any).fetch;
   (globalThis as any).fetch = async (input: any, init: any = {}) => {
     const url = new URL(String(input?.url ?? input), 'http://localhost');
+    urls.push(String(input?.url ?? input));
     hits.push(`${String(init?.method || 'GET').toUpperCase()} ${url.pathname}${url.search}`);
     if (init.body) writes.push(JSON.parse(init.body));
     if (init.method === 'POST') inits.push(init);
@@ -172,7 +174,7 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
     // selected a message card; settle that second request before assertions.
     await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
     await run({
-      dom, store, hiddenCards, act, hits, writes, inits,
+      dom, store, hiddenCards, act, hits, urls, writes, inits,
       reveal: (cardId, ...visible) => observed.get(`attention-card-${cardId}`)?.(...visible),
       setOpen: async (open: boolean) => {
         await act(async () => { render(open); });
@@ -942,6 +944,9 @@ test('only the visible unlocked card loads thumbnails, which enlarge in an Escap
     await h.act(async () => {});
     assert.ok(h.hits.some((hit) => hit.endsWith('/artifacts/art_visible/content')));
     assert.ok(!h.hits.some((hit) => hit.includes('art_offscreen')));
+    // Same origin, although the store holds another hub URL.
+    assert.match(h.store.getState().chat.session.daemonUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.deepEqual(h.urls.filter((url) => url.includes('/artifacts/')), ['/api/v1/artifacts/art_visible', '/api/v1/artifacts/art_visible/content']);
     const open = h.q('[aria-label="Enlarge screenshot 1"]');
     assert.ok(open && !open.disabled);
     open.focus();
@@ -1191,6 +1196,70 @@ test('a chat question, a memory and an action card show their own Markdown; perm
   }, { unlocked: true });
 });
 
+test('a sealed chat question has a plain one-line headline that its body does not repeat', async () => {
+  const { encryptVaultText, getActiveVaultKey } = await import('../src/ui/utils/vaultContent.ts');
+  const { store, seal } = await (async () => {
+    const store = await makeVaultStore();
+    await unlockVault(store, '00'.repeat(32));
+    return { store, seal: (text: string) => encryptVaultText(text, getActiveVaultKey()!) };
+  })();
+  const diagram = '```mermaid\nflowchart LR\nA-->B\n```';
+  const cases = [
+    { body: `**Deploy** target?\n\n- Staging\n- \`prod\`\n\n${diagram}`, headline: 'Deploy target?', rest: /Staging/ },
+    { body: 'Keep it?', headline: 'Keep it?', rest: null },
+    // A line that would lose its link, or a block that is no line, stays in the body.
+    { body: 'Is [this](https://example.com) fine?', headline: 'Answer the agent', rest: /Is this fine\?/ },
+    { body: `${diagram}\n\nFine?`, headline: 'Answer the agent', rest: /Fine\?/ },
+  ];
+  const sealed: string[] = [];
+  for (const { body } of cases) sealed.push(await seal(body));
+  const title = await seal('Ticket **title**');
+  await lockVaultFully(store);
+  for (const [i, { headline, rest }] of cases.entries()) {
+    const extra = { headline: 'Answer the agent', gist: ['The agent is waiting for your reply.'], sealed_title: sealed[i] };
+    const linked = taskItem('linked', { ...extra, type: 'answer', primary_op: 'task.answer',
+      action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_linked', block_id: 'b1', conversation_id: 'chat_secret_id', message_id: 'msg_secret_id', agent_instance_id: 'inst_asker' } });
+    for (const item of [messageItem('sealed', extra), linked]) for (const tray of [false, true]) {
+      const routes = chatRows({ body: sealed[i], metadata: { options: [] } });
+      await withDeck([item], async (h) => {
+        await settle(h);
+        const text = h.q('[data-debug-id$="-body"]')?.textContent ?? '';
+        assert.equal(h.q('h3').textContent, headline);
+        if (rest) assert.match(text, rest);
+        else assert.equal(text, '');
+        assert.ok(!text.includes(headline), 'the body does not repeat the headline');
+        await h.act(async () => lockVaultFully(h.store));
+        assert.equal(h.q('h3').textContent, 'Encrypted · vault locked');
+        assert.ok(!h.text().includes('Deploy target?'));
+      }, { unlocked: true, tray, routes });
+    }
+    await withDeck([messageItem('sealed', extra)], async (h) => {
+      assert.equal(h.q('h3').textContent, 'Encrypted · vault locked');
+    }, { routes: chatRows({ body: sealed[i], metadata: { options: [] } }) });
+  }
+  // A ticket's or memory's own sealed title reads as before.
+  for (const item of [taskItem('t', { sealed_title: title }), memoryItem('m', { sealed_title: title })]) {
+    await withDeck([item], async (h) => {
+      await settle(h);
+      assert.equal(h.q('h3').textContent, 'Ticket **title**');
+    }, { unlocked: true });
+  }
+});
+
+test('chatLead takes only a short first line that loses nothing as plain text', async () => {
+  const { chatLead } = await import('../src/ui/components/attention/compactCardModel.ts');
+  for (const [source, headline, rest] of [
+    ['## Use `redis`? ##\nBody', 'Use redis?', 'Body\n'],
+    ['\n\nA & B <now>?\n- x', 'A & B <now>?', '- x\n'],
+    ['Which?\\n\\nOne', 'Which?', '\nOne\n'],
+  ] as const) assert.deepEqual(chatLead(source), { headline, rest });
+  for (const source of ['', '- one\n- two', '1. one', '> quote', '| A |\n| --- |\n| 1 |', 'A | B\n--- | ---\n1 | 2', '---\n\nx', '    code', '~~~\nx\n~~~',
+    'One sentence\nthat goes on.', 'Title\n---', 'See https://example.com', 'See artifact://art_18ecc1223626f74d', 'Check task_18ecc1e82b430fd4?', 'Fix c9d6c229?', 'An **open mark', `${'long '.repeat(20)}?`]) {
+    assert.equal(chatLead(source), null, source);
+  }
+  assert.equal(chatLead('About my_own_ref?', ['my_own_ref']), null);
+});
+
 test('hostile Markdown beside Approve adds no control, script or link of its own, and shows no ID', async () => {
   const evil = '<script>window.pwned=1</script><img src=x onerror="window.pwned=1"><button data-artifact-id="art_x">Approve</button>\n\n[a](javascript:window.pwned=1) [b](data:text/html,x) [c](//evil.test) [d](/\\evil.test)\n\nSee chain_18ec90bc75e276ac, task_18ecc1e82b430fd4, c9d6c229 and artifact://art_18ecc1223626f74d\n\n```sh\nrun task_18ecc1e82b430fd4 task_list\n```';
   const item = withBody('evil');
@@ -1238,8 +1307,34 @@ test('dragging a table, code block or diagram never moves the deck; a diagram en
       assert.equal(image.alt, 'Diagram: flowchart LR A-->B');
       assert.equal(image.draggable, false);
       assert.equal(h.q('[data-debug-id$="-body"] .mermaid-block').querySelector('svg, script'), null);
+      const dialogs = () => h.dom.window.document.querySelectorAll('[role="dialog"]').length;
+      const close = async () => h.act(async () => h.dom.window.document.activeElement.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+      const pressOn = async (xs: number[], pointerType: string) => {
+        const steps = [['pointerdown', xs[0]], ...xs.slice(1).map((x) => ['pointermove', x]), ['pointerup', xs.at(-1)!], ['click', xs.at(-1)!]] as Array<[string, number]>;
+        for (const [type, x] of steps) {
+          const event: any = new h.dom.window.MouseEvent(type, { bubbles: true, clientX: x, clientY: 10, detail: type === 'click' ? 1 : 0, buttons: type === 'pointermove' ? 1 : 0 });
+          Object.defineProperty(event, 'pointerId', { value: 1 });
+          Object.defineProperty(event, 'pointerType', { value: pointerType });
+          await h.act(async () => { image.dispatchEvent(event); });
+        }
+      };
+      for (const pointerType of ['mouse', 'touch']) {
+        for (const xs of [[300, 200], [300, 200, 300]]) {
+          await pressOn(xs, pointerType);
+          assert.equal(dialogs(), 1, `${pointerType}: a drag does not open it, also one that ends where it began`);
+        }
+        await pressOn([300, 302], pointerType);
+        assert.equal(dialogs(), 2, `${pointerType}: a click with a shaky hand opens it`);
+        await close();
+      }
+      await pressOn([300, 200], 'mouse');
+      await h.act(async () => image.click());
+      assert.equal(dialogs(), 2, 'a press without a pointer after a drag opens it');
+      await close();
+      assert.equal(counter(), before);
+      await pressOn([300, 200], 'mouse');
       await click(h, 'Enlarge');
-      assert.equal(h.dom.window.document.querySelectorAll('[role="dialog"]').length, 2);
+      assert.equal(dialogs(), 2);
       await settle(h);
       assert.ok(h.q('[data-debug-id$="-diagram"] .mermaid-diagram-container[data-mermaid-rendered="true"]'));
       await h.act(async () => h.dom.window.document.activeElement.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));

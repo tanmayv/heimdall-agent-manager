@@ -28,7 +28,7 @@ import { BLOCKER_RESOLVE_CONFIRM_MS } from './AgentBlockerCard';
 import { AttentionComposer, type AttentionComposerDraft, type ComposerSubmit } from './AttentionComposer';
 import { hideKey, isAssigned, requestHideKey } from './attentionModel';
 import { CardBody, followCardLink } from './CardBody';
-import { cardChainId, cardGist, cardText, linkedSource, linksTo, namedLinks, type CompactLink } from './compactCardModel';
+import { cardChainId, cardGist, cardText, chatLead, linkedSource, linksTo, namedLinks, type CompactLink } from './compactCardModel';
 import { AssignDialog } from './AssignDialog';
 
 /** An assigned card that its list still returns by then is shown again (its agent stopped at once). */
@@ -44,6 +44,9 @@ function questionFormMemory(key: VaultKeyring, messageId: string): QuestionFormM
   forms.set(messageId, memory);
   return memory;
 }
+
+/** Same-origin cookie auth, like the chat pane's attachments (the store's legacy session is not the v1 hub). */
+const ARTIFACT_SESSION = { daemonUrl: '', clientToken: '' };
 
 const REASONS = ['Clarify the recommendation', 'Address the risks', 'Provide more evidence'];
 const chip = 'inline-flex min-h-9 max-w-full items-center gap-1 rounded-full border border-subtle px-3 text-[13px] font-medium text-accent hover:bg-neutral-soft';
@@ -69,12 +72,19 @@ export function CardName({ value, fallback, max = 90, refs }: {
   return <>{cardText(decoded.text, max, refs) || fallback}</>;
 }
 
+/** A sealed chat question: its first line as plain text, else the hub's line. The body under it shows the rest. */
+function ChatHeadline({ sealed, fallback, refs }: { sealed: string; fallback: string; refs: readonly unknown[] }) {
+  const { text, isLocked } = useDecryptedText(sealed);
+  if (isLocked) return <CardName value={sealed} fallback={fallback} />;
+  return <>{chatLead(text, refs)?.headline || fallback}</>;
+}
+
 function Shot({ id, index, debug }: { id: string; index: number; debug: string }) {
   const unlocked = useSelector(selectIsVaultUnlocked);
   const [open, setOpen] = useState(false);
   useEffect(() => { if (!unlocked) setOpen(false); }, [unlocked]);
   // Empty id prevents both metadata and blob requests while locked.
-  const preview = useArtifactPreview({ artifactId: unlocked ? id : '' });
+  const preview = useArtifactPreview({ artifactId: unlocked ? id : '', session: ARTIFACT_SESSION });
   if (unlocked && preview.meta && !preview.isImage) return null;
   const url = unlocked ? preview.contentUrl : '';
   const label = `Screenshot ${index + 1}`;
@@ -667,6 +677,8 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
   const failed = [ask, memory, proposal].find((read) => show && read.isError);
   const body = own || (show ? ask.currentData ?? '' : '');
   const gist = own ? [] : cardGist(item);
+  // The hub seals a chat question's whole message as its title.
+  const sealedChat = item.kind === 'message' || (item.kind === 'task' && item.action_refs.message_id) ? item.sealed_title ?? '' : '';
   const shotRefs: unknown[] = Array.isArray(item.shots) ? item.shots : [];
   const attachments: unknown[] = card.messageActive ? extractMessageArtifactIds(card.source) ?? [] : [];
   const shots = [...new Set([...shotRefs, ...attachments].filter((id): id is string => typeof id === 'string' && /^art_[a-z0-9_-]+$/i.test(id)))].slice(0, 3);
@@ -682,6 +694,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
           </p>
           <h3 data-card-text className="select-text break-words text-[15px] font-semibold leading-[22px] text-primary">
             {grouped ? `${members.length} memory proposals` :
+              sealedChat ? <ChatHeadline key={sealedChat} sealed={sealedChat} refs={refs} fallback={cardText(item.headline, 90, refs) || 'Needs your attention'} /> :
               <CardName key={item.sealed_title || item.headline} value={item.sealed_title || item.headline} refs={refs} fallback="Needs your attention" />}
           </h3>
         </div>
@@ -704,7 +717,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
           With <CardName value={item.assignment.agent_name} fallback="an agent" max={40} refs={refs} />{task && card.kind === 'fix' ? ', who took over this ticket' : ', who will report back'}</p> : null}
         {card.visible && item.assignment?.status === 'returned' ? <Recommendation assignment={item.assignment} unlocked={unlocked} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {failed && !body ? <DetailsFailed debug={debug} retry={failed.refetch} busy={failed.isFetching} /> : null}
-        {body.trim() && !grouped ? <CardBody key={body} source={body} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
+        {body.trim() && !grouped ? <CardBody key={body} source={body} afterLead={Boolean(sealedChat) && body === sealedChat} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {item.plan_stale ? <p role="status" className="text-sm text-warning">The plan changed. Ask for a new plan review before approving.</p> : null}
         {card.visible && shots.length ? <div aria-label="Screenshots" className="flex flex-wrap gap-1.5">{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} />)}</div> : null}
         {links.length > 0 && !grouped ? (

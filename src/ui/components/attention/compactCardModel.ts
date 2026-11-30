@@ -1,4 +1,4 @@
-import { renderInlineMarkdown } from '../markdownRender';
+import { normalizeMarkdownSource, renderInlineMarkdown } from '../markdownRender';
 import type { AttentionItem, AttentionLink, AttentionPlanRef } from '../../api/endpoints/attention';
 
 /** Match the shared REQ-ASK tokens on decrypted names as well as plaintext. */
@@ -27,6 +27,30 @@ export function cardGist(item: AttentionItem): string[] {
     .filter((line) => cardText(line, 120, refs))
     // The hub allows 120 characters; the cut is only for older rows.
     .map((line) => renderInlineMarkdown(Array.from(line.replace(/vault:[^\s]+/g, '')).slice(0, 240).join(''), (text) => withoutIds(text, refs)));
+}
+
+const HEADLINE_MAX = 90;
+/** A line that is a block of its own: list, quote, table, fence, indented code, raw HTML. */
+const BLOCK = /^(?:\s{4}|\t|\s*(?:[-*+]\s|\d+[.)]\s|[>|<]|```|~~~))/;
+const ENTITIES: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };
+
+/**
+ * A chat question whose first line can stand as the card's headline: that line
+ * as plain text, and the message after it. null when the line is no plain
+ * sentence of its own or the headline would lose part of it (a link, an ID, its end).
+ */
+export function chatLead(source: string, refs: readonly unknown[] = []): { headline: string; rest: string } | null {
+  const [line, ...after] = normalizeMarkdownSource(source).replace(/\r\n?/g, '\n').replace(/^(?:[ \t]*\n)+/, '').split('\n');
+  const next = after[0] ?? '';
+  // Text right below is the same paragraph, a rule makes it a heading, and dashes a table.
+  if (BLOCK.test(line) || /^\s*(?:-{2,}|=+|[-*_](?:\s+[-*_]){2,})\s*$/.test(line)) return null;
+  const isHeading = /^#{1,6}\s/.test(line);
+  if (!isHeading && next.trim() && !/^\s{0,3}(?:[-*+]\s|\d+[.)]\s|>|```|~~~|#{1,6}\s)/.test(next)) return null;
+  const html = renderInlineMarkdown(line.replace(/^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/, '$1'));
+  if (/<(?:a|button)\b/.test(html)) return null;
+  const headline = html.replace(/<[^>]+>/g, '').replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => ENTITIES[entity]).replace(/\s+/g, ' ').trim();
+  if (!headline || /[*`~|]|__|\[id\]|\]\(/.test(headline) || cardText(headline, HEADLINE_MAX, refs) !== headline) return null;
+  return { headline, rest: `${after.join('\n')}\n` };
 }
 
 export function cardChainId(item: AttentionItem): string {
