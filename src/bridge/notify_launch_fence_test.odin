@@ -10,22 +10,22 @@ notify_fence_frame :: proc(instance, message, epoch: string) -> string {
 	return fmt.tprintf(`{{"type":"notify_agent_message","agent_instance_id":"%s","message_id":"%s","sender":"user","sender_display_name":"User","expected_launch_epoch":"%s"}}`, instance, message, epoch)
 }
 
-// Adds the instance's launch credentials and returns the records to restore.
-notify_fence_credentials :: proc(id, epoch: string, invalidated: i64 = 0) -> [dynamic]Bridge_Local_Agent_Token_Record {
+// Adds / removes one instance's launch credentials in place: other tests use
+// the record list in parallel.
+notify_fence_credentials :: proc(id, epoch: string, invalidated: i64 = 0) {
 	heap := runtime.heap_allocator()
 	sync.mutex_lock(&bridge_local_token_mutex); defer sync.mutex_unlock(&bridge_local_token_mutex)
-	saved := bridge_local_token_records
-	bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record, heap)
-	for rec in saved do append(&bridge_local_token_records, rec)
+	if bridge_local_token_records.allocator.procedure == nil do bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record, heap)
 	append(&bridge_local_token_records, Bridge_Local_Agent_Token_Record{agent_instance_id = id, token_hash = "notify-fence", instance_token = fmt.aprintf("hit_%s~%s", id, epoch, allocator = heap), role = .Agent, run_count = 11, invalidated_at_unix_ms = invalidated})
-	return saved
 }
 
-notify_fence_restore :: proc(saved: [dynamic]Bridge_Local_Agent_Token_Record) {
+notify_fence_forget :: proc(id: string) {
 	sync.mutex_lock(&bridge_local_token_mutex); defer sync.mutex_unlock(&bridge_local_token_mutex)
-	delete(bridge_local_token_records[len(bridge_local_token_records)-1].instance_token, runtime.heap_allocator())
-	delete(bridge_local_token_records)
-	bridge_local_token_records = saved
+	for rec, i in bridge_local_token_records do if rec.agent_instance_id == id && rec.token_hash == "notify-fence" {
+		delete(rec.instance_token, runtime.heap_allocator())
+		ordered_remove(&bridge_local_token_records, i)
+		return
+	}
 }
 
 // Mundus Ninjy 2026-11-30: a PTY launch records no epoch in the launch
@@ -35,7 +35,7 @@ notify_epoch_fence_admits_the_current_pty_launch :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
 	env := pty_test_begin("notify-fence-pty"); defer pty_test_end(&env)
 	id := "inst_pty_notify_fence"
-	saved := notify_fence_credentials(id, "launch_now"); defer notify_fence_restore(saved)
+	notify_fence_credentials(id, "launch_now"); defer notify_fence_forget(id)
 	pty_test_activity(id, "active", "claude_extension")
 	defer bridge_runtime_set_status(id, "stopped", "idle")
 	heap := runtime.heap_allocator()
@@ -66,7 +66,7 @@ notify_epoch_fence_refuses_stopped_and_unknown_instances :: proc(t: ^testing.T) 
 	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
 	env := pty_test_begin("notify-fence-stopped"); defer pty_test_end(&env)
 	id := "inst_pty_notify_stopped"
-	saved := notify_fence_credentials(id, "launch_now", invalidated = 1); defer notify_fence_restore(saved)
+	notify_fence_credentials(id, "launch_now", invalidated = 1); defer notify_fence_forget(id)
 	pty_test_activity(id, "idle", "claude_extension")
 	defer bridge_runtime_set_status(id, "stopped", "idle")
 	bridge_hub_cmd_notify_agent_message(nil, notify_fence_frame(id, "msg_revoked", "launch_now"))
@@ -79,7 +79,7 @@ notify_epoch_fence_refuses_stopped_and_unknown_instances :: proc(t: ^testing.T) 
 notify_epoch_fence_is_the_same_for_acp :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
 	id := "inst_acp_notify_fence"
-	saved := notify_fence_credentials(id, "launch_acp"); defer notify_fence_restore(saved)
+	notify_fence_credentials(id, "launch_acp"); defer notify_fence_forget(id)
 	bridge_runtime_set_status(id, "running", "idle")
 	defer bridge_runtime_set_status(id, "stopped", "idle")
 	heap := runtime.heap_allocator()
