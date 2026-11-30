@@ -756,7 +756,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
           <ModalBody>
             <ul className="grid gap-3">{members.map((row) => row.kind === 'memory' ?
               <li key={row.card_id} className="flex flex-wrap items-center gap-2 border-b border-subtle pb-2">
-                <span className="min-w-0 flex-1 text-sm"><CardName value={row.sealed_title || row.headline} fallback="Memory proposal" refs={Object.values(row.action_refs)} /></span>
+                <span className="min-w-0 flex-1 text-sm max-sm:basis-full"><CardName value={row.sealed_title || row.headline} fallback="Memory proposal" refs={Object.values(row.action_refs)} /></span>
                 <Button size="sm" variant="primary" data-debug-id={`attention-memory-approve-${row.card_id}`} onClick={() => card.decideMemory(row, true)}>Approve</Button>
                 <Button size="sm" data-debug-id={`attention-memory-reject-${row.card_id}`} onClick={() => card.decideMemory(row, false)}>Reject</Button>
                 <Button size="sm" data-debug-id={`attention-memory-assign-${row.card_id}`} onClick={() => card.openAssign(row)}>Assign</Button>
@@ -777,7 +777,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
 /** One-tap answers, outside the scrolling text so a long message never hides them. Number keys send them in the deck. */
 export function QuickReplies({ card, keys = false, className = '' }: { card: CardController; keys?: boolean; className?: string }) {
   if (!card.choices.length) return null;
-  const chipClass = 'inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-full border px-3 text-left text-[13px]';
+  const chipClass = 'inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-[18px] border px-3 py-1 text-left text-[13px]';
   return (
     <div data-debug-id={`${card.debug}-options`} data-attention-options data-no-drag role="group" aria-label={card.kind === 'fix' ? 'Fixes' : 'Answers'} className={`flex flex-wrap gap-2 ${className}`}>
       {card.choices.map((choice) => (

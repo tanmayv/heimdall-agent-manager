@@ -503,11 +503,11 @@ function DeckCard({ members, hiddenCards, open, panelRef, dockEl, onClose, onNot
               aria-keyshortcuts={action.key.toUpperCase()}
               data-recommended={action.recommended || undefined}
               onClick={action.run}
-              className="relative flex min-h-11 min-w-0 flex-1 flex-col items-center gap-0.5 rounded-[var(--radius-md)] px-1 py-1 text-[11px] leading-tight text-muted hover:bg-surface hover:text-primary disabled:opacity-40"
+              className={`relative flex min-h-11 min-w-0 flex-1 flex-col items-center gap-0.5 rounded-[var(--radius-md)] px-1 py-1 text-[11px] leading-tight text-muted hover:bg-surface hover:text-primary disabled:opacity-40 ${action.recommended ? 'max-sm:ring-1 max-sm:ring-warning' : ''}`}
             >
               <Icon name={action.icon} size={18} />
               <span className={action.tone === 'success' ? 'text-success' : action.tone === 'danger' ? 'text-danger' : undefined}>{action.label}</span>
-              {action.recommended ? <span className="text-[10px] text-warning">Recommended</span> : null}
+              {action.recommended ? <span className="text-[10px] text-warning max-sm:sr-only">Recommended</span> : null}
               <span aria-hidden="true" className="absolute right-1 top-0.5 text-[9px] text-faint max-sm:hidden">{action.key.toUpperCase()}</span>
             </button>
           ))}
