@@ -17,6 +17,7 @@ import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 export const AGENT_OUTPUT_TURNS_PER_CONVERSATION = 12;
 export const AGENT_OUTPUT_SEGMENTS_PER_TURN = 64;
 export const AGENT_OUTPUT_DROPPED_TURNS_PER_CONVERSATION = 32;
+export const AGENT_OUTPUT_REPLIES_PER_CONVERSATION = 64;
 
 export type AgentOutputSegment = {
   messageId: string;
@@ -49,9 +50,12 @@ export type AgentOutputState = {
   byConversation: Record<string, AgentOutputTurn[]>;
   // Turn keys a reply dropped, newest last, so late segments cannot return them.
   droppedByConversation: Record<string, string[]>;
+  // Agent replies already applied, newest last: each clears once, whether its
+  // event or the refetched page (a reply missed while disconnected) comes first.
+  repliesByConversation: Record<string, string[]>;
 };
 
-const initialState: AgentOutputState = { byConversation: {}, droppedByConversation: {} };
+const initialState: AgentOutputState = { byConversation: {}, droppedByConversation: {}, repliesByConversation: {} };
 
 export type AgentOutputSegmentPayload = {
   conversationId: string;
@@ -98,6 +102,37 @@ export function agentOutputSegmentVisible(segment: AgentOutputSegment): boolean 
 
 export function agentOutputTurnVisible(turn: AgentOutputTurn): boolean {
   return turn.segments.some(agentOutputSegmentVisible);
+}
+
+// Records a reply; false when it was already applied.
+function noteReply(state: AgentOutputState, conversationId: string, messageId: string): boolean {
+  const all = state.repliesByConversation || (state.repliesByConversation = {});
+  const seen = all[conversationId] || [];
+  if (seen.includes(messageId)) return false;
+  all[conversationId] = [...seen, messageId].slice(-AGENT_OUTPUT_REPLIES_PER_CONVERSATION);
+  return true;
+}
+
+// Drops finished turns and hides what the live turn streamed so far.
+function clearBeforeReply(state: AgentOutputState, conversationId: string) {
+  const turns = state.byConversation[conversationId];
+  if (!turns) return;
+  const dropped = turns.filter((turn) => turn.finished).map((turn) => turn.turnKey);
+  if (dropped.length) {
+    const byConversation = state.droppedByConversation || (state.droppedByConversation = {});
+    const remembered = [...(byConversation[conversationId] || []), ...dropped];
+    byConversation[conversationId] = remembered.slice(-AGENT_OUTPUT_DROPPED_TURNS_PER_CONVERSATION);
+  }
+  const live = turns.filter((turn) => !turn.finished);
+  for (const turn of live) {
+    for (const segment of turn.segments) {
+      if (segment.kind === 'plan') continue;
+      segment.replyRevision = segment.revision;
+      segment.replyBody = segment.kind === 'thought' ? segment.body : '';
+    }
+  }
+  if (live.length) state.byConversation[conversationId] = live;
+  else delete state.byConversation[conversationId];
 }
 
 const agentOutputSlice = createSlice({
@@ -157,41 +192,49 @@ const agentOutputSlice = createSlice({
     },
     // The agent sent a message: earlier finished turns no longer matter, and
     // the live turn's output so far is hidden.
-    agentReplyReceived(state, action: PayloadAction<{ conversationId: string }>) {
+    agentReplyReceived(state, action: PayloadAction<{ conversationId: string; messageId?: string }>) {
       const conversationId = String(action.payload?.conversationId || '');
-      const turns = state.byConversation[conversationId];
-      if (!turns) return;
-      const dropped = turns.filter((turn) => turn.finished).map((turn) => turn.turnKey);
-      if (dropped.length) {
-        const byConversation = state.droppedByConversation || (state.droppedByConversation = {});
-        const remembered = [...(byConversation[conversationId] || []), ...dropped];
-        byConversation[conversationId] = remembered.slice(-AGENT_OUTPUT_DROPPED_TURNS_PER_CONVERSATION);
-      }
-      const live = turns.filter((turn) => !turn.finished);
-      for (const turn of live) {
-        for (const segment of turn.segments) {
-          if (segment.kind === 'plan') continue;
-          segment.replyRevision = segment.revision;
-          segment.replyBody = segment.kind === 'thought' ? segment.body : '';
-        }
-      }
-      if (live.length) state.byConversation[conversationId] = live;
-      else delete state.byConversation[conversationId];
+      if (action.payload?.messageId && !noteReply(state, conversationId, action.payload.messageId)) return;
+      clearBeforeReply(state, conversationId);
+    },
+    // The newest page was (re)fetched. Its newest reply clears when it is new
+    // here; a conversation's first page is only the baseline.
+    agentRepliesLoaded(state, action: PayloadAction<{ conversationId: string; newestReplyId: string }>) {
+      const conversationId = String(action.payload?.conversationId || '');
+      const messageId = String(action.payload?.newestReplyId || '');
+      if (!conversationId || !messageId) return;
+      const baseline = !state.repliesByConversation?.[conversationId];
+      if (noteReply(state, conversationId, messageId) && !baseline) clearBeforeReply(state, conversationId);
     },
     agentOutputCleared(state, action: PayloadAction<{ conversationId?: string } | undefined>) {
       const conversationId = String(action.payload?.conversationId || '');
       if (conversationId) {
         delete state.byConversation[conversationId];
         if (state.droppedByConversation) delete state.droppedByConversation[conversationId];
+        if (state.repliesByConversation) delete state.repliesByConversation[conversationId];
       } else {
         state.byConversation = {};
         state.droppedByConversation = {};
+        state.repliesByConversation = {};
       }
     },
   },
 });
 
-export const { agentOutputSegmentReceived, agentReplyReceived, agentOutputCleared } = agentOutputSlice.actions;
+// The newest message the agent sent the user on a page, as the Hub lists it:
+// newest first. System and configuration rows are not replies.
+export function newestAgentReplyId(rows: readonly any[]): string {
+  for (const row of rows) {
+    if (String(row?.direction || '') !== 'agent_to_user') continue;
+    const type = String(row?.message_type || row?.messageType || 'text');
+    if (type === 'system' || type === 'configuration_change') continue;
+    const id = String(row?.message_id || row?.messageId || row?.id || '');
+    if (id) return id;
+  }
+  return '';
+}
+
+export const { agentOutputSegmentReceived, agentReplyReceived, agentRepliesLoaded, agentOutputCleared } = agentOutputSlice.actions;
 export default agentOutputSlice.reducer;
 
 const NO_TURNS: AgentOutputTurn[] = [];

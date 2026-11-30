@@ -8,7 +8,7 @@ import { configureStore } from '@reduxjs/toolkit';
 import { JSDOM } from 'jsdom';
 import AgentOutputBlocks from '../src/ui/components/chat/AgentOutputBlocks.tsx';
 import agentOutputReducer, {
-  agentOutputPayloadFromEvent, agentOutputSegmentReceived, agentReplyReceived, selectAgentOutputTurns,
+  agentOutputPayloadFromEvent, agentOutputSegmentReceived, agentRepliesLoaded, agentReplyReceived, newestAgentReplyId, selectAgentOutputTurns,
 } from '../src/ui/store/agentOutputSlice.ts';
 
 // G12: agent output is streamed, not stored. These cover the UI half: the
@@ -212,6 +212,65 @@ test('a turn first seen already finished does not end the live turn', () => with
   assert.match(q(dom, 'conversation-agent-output-live-ham-epoch-2')!.textContent!, /live work continues/);
   await act(async () => root.unmount());
 }));
+
+test('a reply missed while disconnected clears once when the refetched page shows it', () => withDom(async (dom) => {
+  const store = makeStore();
+  const root = await mount(dom, store);
+  const loaded = (messageId: string) => act(async () => { store.dispatch(agentRepliesLoaded({ conversationId: 'chat_g12', newestReplyId: messageId })); });
+  await receive(store, segment(1, 1, 'pending', 'before any page'));
+  await loaded('msg_r1');
+  assert.ok(q(dom, 'conversation-agent-output-live-ham-epoch-1'), 'the first page is only the baseline');
+  await loaded('msg_r1');
+  assert.ok(q(dom, 'conversation-agent-output-live-ham-epoch-1'), 'an unchanged page clears nothing');
+  // The socket was down when msg_r2 was sent; the resync refetch shows it.
+  await loaded('msg_r2');
+  assert.ok(q(dom, 'conversation-agent-output') === null, 'the missed reply clears');
+  await receive(store, segment(1, 1, 'pending', 'after the missed reply', 1));
+  await loaded('msg_r2');
+  // A page fetched before msg_r2 that resolves late, and a late event for it.
+  await loaded('msg_r1');
+  await act(async () => { store.dispatch(agentReplyReceived({ conversationId: 'chat_g12', messageId: 'msg_r2' })); });
+  assert.match(q(dom, 'conversation-agent-output-live-ham-epoch-1')!.textContent!, /after the missed reply/, 'each reply clears once');
+  await act(async () => root.unmount());
+}));
+
+test('a reply seen on the socket is not cleared again by its refetch', () => withDom(async (dom) => {
+  const store = makeStore();
+  const root = await mount(dom, store);
+  await act(async () => { store.dispatch(agentReplyReceived({ conversationId: 'chat_g12', messageId: 'msg_r1' })); });
+  await receive(store, segment(1, 1, 'pending', 'after the reply'));
+  await act(async () => { store.dispatch(agentRepliesLoaded({ conversationId: 'chat_g12', newestReplyId: 'msg_r1' })); });
+  assert.match(q(dom, 'conversation-agent-output-live-ham-epoch-1')!.textContent!, /after the reply/);
+  // Another conversation's page never touches this one.
+  await act(async () => { store.dispatch(agentRepliesLoaded({ conversationId: 'chat_other', newestReplyId: 'msg_x' })); });
+  assert.ok(q(dom, 'conversation-agent-output-live-ham-epoch-1'));
+  await act(async () => root.unmount());
+}));
+
+test('only an agent message to the user clears: agent-to-agent sends do not', async () => {
+  const { installWindowShim, makeVaultStore, installFetchCapture } = await import('./helpers/vaultEndpointHarness.ts');
+  installWindowShim();
+  const store: any = await makeVaultStore({ extraReducers: { agentOutput: agentOutputReducer } });
+  installFetchCapture();
+  const ws = await import('../src/ui/api/wsInvalidation.ts');
+  ws.handleUserWsEvent(store.dispatch, segment(1, 1, 'complete'));
+  ws.handleUserWsEvent(store.dispatch, { type: 'chat_event', event: 'chat_updated', direction: 'agent_to_agent', conversation_id: 'chat_g12',
+    agent_instance_id: 'inst_g12', message_id: 'msg_peer', fetch_required: true, fetch_kind: 'chat_message', fetch_id: 'msg_peer' });
+  assert.equal(selectAgentOutputTurns(store.getState(), 'chat_g12').length, 1);
+  ws.resetQueuedInvalidations();
+});
+
+test('newestAgentReplyId reads a newest-first page and skips user, agent-to-agent and system rows', () => {
+  assert.equal(newestAgentReplyId([
+    { message_id: 'm6', direction: 'agent_to_user', message_type: 'configuration_change' },
+    { message_id: 'm5', direction: 'agent_to_user', message_type: 'system' },
+    { message_id: 'm4', direction: 'agent_to_agent' },
+    { message_id: 'm3', direction: 'user_to_agent' },
+    { message_id: 'm2', direction: 'agent_to_user', message_type: 'multi_question' },
+    { message_id: 'm1', direction: 'agent_to_user', message_type: 'text' },
+  ]), 'm2');
+  assert.equal(newestAgentReplyId([]), '');
+});
 
 test('the real WS funnel routes agent_output to the slice and an agent reply prunes it, with no fetch', async () => {
   const { installWindowShim, makeVaultStore, installFetchCapture } = await import('./helpers/vaultEndpointHarness.ts');
