@@ -15,6 +15,7 @@ import {
   applyReadReceiptToDraft,
   consumeLocalMessageEcho,
   expireConversationOptions,
+  isLocalMessageEcho,
 } from './conversationMessageEvents';
 import { patchMemoryCachesFromWs } from './endpoints/memory';
 import { bridgeSupportApi } from './endpoints/bridgeSupport';
@@ -658,8 +659,10 @@ function handleChatEvent(dispatch: any, payload: any, ctx: WsCtx) {
     return;
   }
   if (conversationId && !message && payload.fetch_required && String(payload.fetch_kind || '') === 'chat_message') {
-    if (!isStatusOnlyEvent && direction !== 'agent_to_agent') expireConversationOptions(conversationId);
     const messageId = String(payload.fetch_id || payload.message_id || '');
+    // The refetch below skips this tab's own message. Expiring the controls again would
+    // leave a question that is still open without them.
+    if (!isStatusOnlyEvent && direction !== 'agent_to_agent' && !isLocalMessageEcho(messageId)) expireConversationOptions(conversationId);
     queueMessageInvalidation(dispatch, conversationId, [{ type: 'Chat', id: conversationId }], messageId);
     if (eventChainId) dispatch(wsChainViewRefreshRequested(`chat_event:${focusedChainId || eventChainId}:${messageId}`));
     return;

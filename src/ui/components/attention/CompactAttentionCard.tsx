@@ -531,7 +531,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
       const target = conversation?.conversation_id || conversation?.conversationId;
       if (!target) throw new Error('its chat is unavailable');
       const body = buildActionFeedback(approve ? 'approved' : 'rejected', item.card_id, await resolveCardTitle(item.sealed_title || item.headline));
-      await sendMessage({ conversationId: target, body, keepalive: true }).unwrap();
+      await sendMessage({ conversationId: target, body, actionCardId: item.card_id, keepalive: true }).unwrap();
     } catch (cause) {
       hiddenCards.fail(key, 'Telling the agent', cause);
     }

@@ -2244,7 +2244,7 @@ export function AgentChatPane({
     }
   }
 
-  async function handleSendReply(text: string) {
+  async function handleSendReply(text: string, actionCardId?: string) {
     if (configurationInputBlocked || writeBlockReason) return;
     const sendBody = text.trim();
     if (!sendBody || !conversationId) return;
@@ -2258,6 +2258,7 @@ export function AgentChatPane({
         conversationId,
         body: sendBody,
         artifactIds: [],
+        ...(actionCardId ? { actionCardId } : {}),
       });
       const sent = sentMessageFromResult(result);
       settlePendingSend(localId, sent);

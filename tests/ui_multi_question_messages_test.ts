@@ -263,6 +263,70 @@ test('real answer endpoint encrypts summary/custom, targets the source, preserve
   });
 });
 
+test('an action card decided in the chat reports its outcome and keeps the question and its draft', async () => {
+  const { handleUserWsEvent, INVALIDATION_COALESCE_MS } = await import('../src/ui/api/wsInvalidation.ts');
+  const { useSelector } = await import('react-redux');
+  await withUI(async (h: any) => {
+    const cid = 'chat_outcome'; const posts: any[] = []; let reads = 0; let asked = true;
+    globalThis.fetch = async (url: any, init: any = {}) => {
+      const path = String(url);
+      if (init.method === 'POST') {
+        posts.push({ path, payload: init.body ? JSON.parse(init.body) : {} });
+        return json({ data: path.endsWith('/messages') ? { message_id: `msg_out_${posts.length}` } : { card_id: 'crd_1', status: 'accepted' } });
+      }
+      if (path.includes('/cards/crd_1')) return json({ data: { card_id: 'crd_1', title: 'Ship it', status: 'pending', operations: [] } });
+      if (path.includes('/messages')) { reads += 1; return json({ data: [{ message_id: 'source', is_latest_message: asked, question_answer: null }], page: {} }); }
+      return json({ data: {} });
+    };
+    const query = chatEndpoints.endpoints.fetchConversationMessages;
+    const subscription = h.store.dispatch(query.initiate({ conversationId: cid }));
+    await subscription;
+    const Chat = () => {
+      const read = (useSelector(query.select({ conversationId: cid }) as any) as any).data.messages[0];
+      return React.createElement(List, {
+        conversationKey: cid, debugPrefix: 'chat', onAnswerQuestions: async () => {}, renderMessageBody: () => null,
+        messages: [row('card', { messageType: 'text', isLatestMessage: false, metadata: { action_ids: ['crd_1'] } }),
+          row('source', { isLatestMessage: read.is_latest_message, optionsRevision: read.optionsRevision })],
+        onReply: (body: string, actionCardId?: string) => { void h.store.dispatch(chatEndpoints.endpoints.sendConversationMessage.initiate({ conversationId: cid, body, actionCardId })); },
+      } as any);
+    };
+    const created = (id: string, direction = 'user_to_agent') => act(async () => {
+      handleUserWsEvent(h.store.dispatch, { type: 'chat_event', event: 'message_created', conversation_id: cid, message_id: id, direction, fetch_required: true, fetch_kind: 'chat_message', fetch_id: id });
+    });
+    const wait = () => act(async () => { await new Promise((r) => setTimeout(r, INVALIDATION_COALESCE_MS + 60)); });
+    await h.render(React.createElement(Chat));
+    await h.click('chat-questions-source-question-target-option-stage');
+    await h.type('chat-questions-source-question-notes-custom', 'Only failures');
+    await h.click('action-card-approve-btn-crd_1');
+    await wait();
+    const sent = posts.find((post) => post.path.endsWith('/messages'));
+    assert.equal(sent.payload.action_card_id, 'crd_1');
+    assert.match(await decryptVaultText(sent.payload.body, h.key), /^\[Action Approved\] Action crd_1/);
+    const kept = (why: string) => {
+      assert.ok(h.q('chat-questions-source-submit'), why);
+      assert.equal(h.q('chat-questions-source-question-target-option-stage').checked, true);
+      assert.equal(h.q('chat-questions-source-question-notes-custom').value, 'Only failures');
+    };
+    kept('the refetch brings the controls back');
+    const before = reads;
+    await created(`msg_out_${posts.length}`);
+    kept("this tab's own echo is not read again, so it must not expire the controls");
+    await wait();
+    assert.equal(reads, before);
+    kept('after the echo');
+    // Another tab or device decided a card: the event expires the controls until the read.
+    await created('msg_elsewhere');
+    assert.equal(h.q('chat-questions-source-submit'), null);
+    await wait();
+    kept('after another tab reported an outcome');
+    asked = false;
+    await created('msg_ordinary', 'agent_to_user');
+    await wait();
+    assert.equal(h.q('chat-questions-source-submit'), null, 'any other newer message still expires it');
+    subscription.unsubscribe();
+  });
+});
+
 test('real endpoint preserves stale codes and newest/older reads keep opaque cursors and race-safe freshness', async () => {
   await withUI(async (h: any) => {
     const cid = 'chat_pages';

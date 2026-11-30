@@ -17,7 +17,7 @@ export interface SingleActionCardProps {
   actionId: string;
   card?: Card | null;
   conversationId?: string;
-  onReply?: (reply: string) => void;
+  onReply?: (reply: string, actionCardId?: string) => void;
   onSendFeedback?: (body: string) => Promise<void> | void;
   className?: string;
 }
@@ -67,9 +67,9 @@ export const SingleActionCard: React.FC<SingleActionCardProps> = ({
     if (onSendFeedback) {
       await onSendFeedback(body);
     } else if (onReply) {
-      onReply(body);
+      onReply(body, actionId);
     } else if (conversationId) {
-      await sendMessageMutation({ conversationId, body });
+      await sendMessageMutation({ conversationId, body, actionCardId: actionId }).unwrap();
     }
   };
 
@@ -182,7 +182,7 @@ export interface ChatActionCardProps {
   actionId?: string;
   card?: Card | null;
   conversationId?: string;
-  onReply?: (reply: string) => void;
+  onReply?: (reply: string, actionCardId?: string) => void;
   onSendFeedback?: (body: string) => Promise<void> | void;
   className?: string;
 }

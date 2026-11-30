@@ -356,7 +356,8 @@ export default function ChatMessageList({
   loadingOlder?: boolean;
   onLoadOlder?: () => void;
   onScroll?: (event: UIEvent<HTMLDivElement>) => void;
-  onReply?: (reply: string) => void;
+  /** `actionCardId`: the reply reports this decided action card. */
+  onReply?: (reply: string, actionCardId?: string) => void;
   onSendActionFeedback?: (body: string) => Promise<void>;
   onAnswerQuestions?: (sourceMessageId: string, submission: QuestionSubmission) => Promise<unknown>;
   renderMessageTop?: (args: { message: ChatMessage; index: number; messages: ChatMessage[] }) => React.ReactNode;

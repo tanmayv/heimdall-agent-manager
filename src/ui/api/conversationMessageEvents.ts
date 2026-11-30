@@ -33,6 +33,12 @@ export function noteLocalMessageSent(messageId: string, now = Date.now()): void 
   localMessageIds.set(messageId, now);
 }
 
+/** Without consuming it: this tab's send already expired the options and refetches them. */
+export function isLocalMessageEcho(messageId: string, now = Date.now()): boolean {
+  const at = localMessageIds.get(messageId);
+  return at !== undefined && now - at <= LOCAL_ECHO_TTL_MS;
+}
+
 // True once per noted id: the first echo is consumed, so a later genuine change to the
 // same message (not produced today) would still refresh.
 export function consumeLocalMessageEcho(messageId: string, now = Date.now()): boolean {

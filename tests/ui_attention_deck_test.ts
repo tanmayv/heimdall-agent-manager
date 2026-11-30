@@ -1092,6 +1092,7 @@ test('Reject and Approve tell the agent that sent the action card; Delete and a 
       assert.deepEqual(posts(h), [`POST /api/v1/cards/crd_approval/${verb}`, 'POST /api/v1/chats/chat_sender/messages']);
       const body = await decryptVaultText(h.writes.at(-1).body, getActiveVaultKey()!);
       assert.ok(body.startsWith(`${tag} Action crd_approval (`), body);
+      assert.equal(h.writes.at(-1).action_card_id, 'crd_approval', 'the hub can check which decision it reports');
     }, { routes, unlocked: true });
   }
   await withDeck([sent()], async (h) => {
@@ -1111,6 +1112,37 @@ test('Reject and Approve tell the agent that sent the action card; Delete and a 
     assert.equal(h.q('[data-attention-card]'), null, 'it was rejected');
     assert.match(h.text(), /Telling the agent failed/);
   }, { routes, unlocked: true, refuse: /\/messages$/ });
+});
+
+test('deciding an action card keeps a half-filled question of the same chat', async () => {
+  const { Simulate } = await import('react-dom/test-utils');
+  const group = { version: 1, questions: [{ id: 'target', text: 'Where?', options: [{ id: 'stage', label: 'Staging' }] }, { id: 'notes', text: 'What to report?', options: [{ id: 'all', label: 'Everything' }] }] };
+  const question = messageItem('g', { question_group: group });
+  const decision = actionCard({ action_refs: { chain_id: 'chain_secret_id', agent_instance_id: 'inst_secret_g' } });
+  const routes = { ...chatRows({ metadata: { multi_question: group } }), '/chats/by-instance/inst_secret_g': { conversation_id: 'chat_secret_id', agent_instance_id: 'inst_secret_g' } };
+  const part = (h: DeckHarness, suffix: string) => h.q(`[data-debug-id="attention-card-${question.card_id}-questions-${suffix}"]`);
+  for (const key of ['a', 'x']) {
+    await withDeck([decision, question], async (h) => {
+      await press(h, 'ArrowRight');
+      await settle(h);
+      await h.act(async () => part(h, 'question-target-option-stage').click());
+      await h.act(async () => part(h, 'question-notes-other').click());
+      await h.act(async () => Simulate.change(part(h, 'question-notes-custom'), { target: { value: 'Failures only' } } as any));
+      await h.act(async () => h.q('[data-debug-id="attention-deck-prev"]').click());
+      await settle(h);
+      await press(h, key);
+      await settle(h);
+      await settle(h);
+      assert.deepEqual(posts(h), [`POST /api/v1/cards/crd_approval/${key === 'a' ? 'accept' : 'reject'}`, 'POST /api/v1/chats/chat_secret_id/messages']);
+      assert.equal(part(h, 'question-target-option-stage').checked, true);
+      assert.equal(part(h, 'question-notes-custom').value, 'Failures only');
+      h.later();
+      await h.act(async () => Simulate.submit(part(h, 'form')));
+      await settle(h);
+      assert.equal(posts(h).at(-1), `POST /api/v1/cards/${question.card_id}/accept`);
+      assert.equal(h.writes.at(-1).expected_message_id, 'msg_secret_id');
+    }, { unlocked: true, routes });
+  }
 });
 
 test('a ticket question linked to a chat message that takes no answer here sends the user to that chat', async () => {
