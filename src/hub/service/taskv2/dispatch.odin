@@ -50,7 +50,8 @@ agent_not_running_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Leas
 		agent_id = inst.agent_id
 		// Only bridge absence: no failure report, error or user stop explains
 		// the loss. The bridge hello then answers this block and rematches.
-		if !confirmed_exit && !bridge_online(svc, inst.bridge_id) && inst.stopped_by == "" && jsonx.extract_string(inst.last_error_json, "message", "", true, context.temp_allocator) == "" {
+		// A stored status that still reads online after a restart is not presence.
+		if !confirmed_exit && !bridge_connected(svc, inst.bridge_id) && inst.stopped_by == "" && jsonx.extract_string(inst.last_error_json, "message", "", true, context.temp_allocator) == "" {
 			cause = "bridge_offline"
 		}
 		if provider == "" do provider = inst.provider

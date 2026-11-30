@@ -1038,7 +1038,8 @@ cancel_task :: proc(svc: ^Service, task: domain.Task, actor: Actor, reason: stri
 // that have no lease row (the migration's in_progress carry-over, or a crash
 // between a lease delete and its event), re-evaluate every in-review gate once
 // when a migration asked for it (boot_regate), then match_chain once per Active
-// chain and re-send any unconfirmed wake whose bridge is online.
+// chain and re-send any unconfirmed wake whose bridge is connected. After a
+// restart no bridge is: on_bridge_hello re-sends each wake when it reconnects.
 boot :: proc(svc: ^Service) {
 	if svc == nil || svc.repo == nil do return
 	init_task_metrics()
@@ -1078,7 +1079,7 @@ boot :: proc(svc: ^Service) {
 	leases, lerr := iface.taskchain_list_all_leases(svc.repo)
 	if lerr.code == .None {
 		for l in leases {
-			if l.phase == domain.LEASE_PHASE_WAITING || l.confirmed_at != "" || l.delivery != domain.LEASE_DELIVERY_WAKE || !bridge_online(svc, l.bridge_id) do continue
+			if l.phase == domain.LEASE_PHASE_WAITING || l.confirmed_at != "" || l.delivery != domain.LEASE_DELIVERY_WAKE || !bridge_connected(svc, l.bridge_id) do continue
 			if task, tok, _ := iface.taskchain_get_task(svc.repo, l.task_id); tok do effect_wake_lease(svc, &u, l, task)
 		}
 	}

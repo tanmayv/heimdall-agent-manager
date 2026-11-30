@@ -1540,19 +1540,24 @@ test_grant_redelivery_reuses_generation :: proc(t:^testing.T) {t25_redelivery_sc
 @(test)
 test_grant_kept_live_redelivery_reuses_nudge :: proc(t:^testing.T) {t25_redelivery_scenario(t,true)}
 
+// Only evidence that the child exited ends its generation. A stored status
+// alone is not evidence (64aea49f): see t25_unproven_redelivery.
 t25_dead_redelivery :: proc(t:^testing.T, kept:bool) {
- for status in ([]string{"failed","unreachable"}) {
+ for status_message in ([]string{"pty_child_exited","pty_stop_confirmed"}) {
   fx,log,ok:=lease_fixture(t,"t25_dead_redelivery")
   if !ok {lease_fixture_close(fx,log);return}
   chain:=seed_live_chain(t,fx,"chain_t25_dead_redelivery")
-  seed_instance(fx,chain,"inst_t25","agt_w","br_1","running" if kept else "stopped")
+  seeded:=seed_instance(fx,chain,"inst_t25","agt_w","br_1","running" if kept else "stopped")
+  seeded.run_count=7;_,_,_=iface.agent_save_instance(&fx.agents,seeded)
   seed_fleet(fx,chain,"agt_w")
   _=publish_task(t,fx,chain,"task_t25")
   lease,held:=lease_of(fx,"inst_t25")
   if !testing.expect(t,held) {lease_fixture_close(fx,log);continue}
   inst,_,_:=iface.agent_get_instance(&fx.agents,"inst_t25")
-  inst.runtime_status=status
+  inst.runtime_status="failed"
+  inst.status_message=status_message;inst.stopped_at=platform.clock_now(&fx.clock)
   _,_,_=iface.agent_save_instance(&fx.agents,inst)
+  testing.expect_value(t,agent.start_process_fact(&log.service,inst).state,agent.Agent_Liveness_State.Exited)
   before:=fmt.tprintf("%#v",inst)
   wake_log_reset(log)
   on_bridge_hello(&fx.svc,"br_1",nil)
@@ -1580,6 +1585,42 @@ t25_dead_redelivery :: proc(t:^testing.T, kept:bool) {
 test_grant_redelivery_after_child_failed :: proc(t:^testing.T) {t25_dead_redelivery(t,false)}
 @(test)
 test_grant_kept_live_redelivery_after_child_failed :: proc(t:^testing.T) {t25_dead_redelivery(t,true)}
+
+// A failed or unreachable row with no exit evidence may be a live child: the
+// wake is re-sent on the same lease and generation and the claim is kept.
+t25_unproven_redelivery :: proc(t:^testing.T, kept:bool) {
+ for status in ([]string{"failed","unreachable"}) {
+  fx,log,ok:=lease_fixture(t,"t25_unproven_redelivery")
+  if !ok {lease_fixture_close(fx,log);return}
+  chain:=seed_live_chain(t,fx,"chain_t25_unproven_redelivery")
+  seeded:=seed_instance(fx,chain,"inst_t25","agt_w","br_1","running" if kept else "stopped")
+  seeded.run_count=7;_,_,_=iface.agent_save_instance(&fx.agents,seeded)
+  seed_fleet(fx,chain,"agt_w")
+  _=publish_task(t,fx,chain,"task_t25")
+  lease,held:=lease_of(fx,"inst_t25")
+  if !testing.expect(t,held) {lease_fixture_close(fx,log);continue}
+  inst,_,_:=iface.agent_get_instance(&fx.agents,"inst_t25")
+  inst.runtime_status=status
+  _,_,_=iface.agent_save_instance(&fx.agents,inst)
+  // Nothing is observed about this child, whatever its row reads.
+  fx.svc.fixture_process_fact=proc(_:domain.Agent_Instance)->agent.Agent_Liveness {return {reason=.not_observed}}
+  wake_log_reset(log)
+  on_bridge_hello(&fx.svc,"br_1",nil)
+  if testing.expect_value(t,len(log.cmds),1) {
+   testing.expect(t,strings.contains(log.cmds[0].body_json,lease.lease_id) && strings.contains(log.cmds[0].body_json,fmt.tprintf(`"run_count":%d`,inst.run_count)),"same lease and generation")
+  }
+  current,still:=lease_of(fx,"inst_t25")
+  testing.expect(t,still && current.lease_id==lease.lease_id && current.phase==domain.LEASE_PHASE_ACTIVE)
+  testing.expect_value(t,get_task(fx,"task_t25").state,domain.Task_State.In_Progress)
+  after,_,_:=iface.agent_get_instance(&fx.agents,"inst_t25")
+  testing.expect_value(t,after.run_count,inst.run_count)
+  lease_fixture_close(fx,log)
+ }
+}
+@(test)
+test_grant_redelivery_without_exit_evidence :: proc(t:^testing.T) {t25_unproven_redelivery(t,false)}
+@(test)
+test_grant_kept_live_redelivery_without_exit_evidence :: proc(t:^testing.T) {t25_unproven_redelivery(t,true)}
 
 @(test)
 test_lease_start_agent_entry :: proc(t:^testing.T) {
@@ -1770,8 +1811,10 @@ test_grant_refusal_survives_nonmatcher_reconcile :: proc(t:^testing.T) {
 @(test)
 test_legacy_unconfirmed_wake_redelivers_without_new_generation :: proc(t:^testing.T) {
  for scenario in 0..<6 {
+  // 0-2 live, 3 exited, 4 unreachable (no exit evidence: may be live), 5 replaced.
   statuses:=[?]string{"launching","starting","running","failed","unreachable","running"}
   status:=statuses[scenario]
+  resent:=scenario!=3 && scenario!=5
   fx,log,ok:=lease_fixture(t,"t25_legacy_wake")
   if !ok {lease_fixture_close(fx,log);return}
   chain:=seed_live_chain(t,fx,"chain_t25_legacy_wake")
@@ -1797,7 +1840,7 @@ test_legacy_unconfirmed_wake_redelivers_without_new_generation :: proc(t:^testin
   wake_log_reset(log)
   on_bridge_hello(&fx.svc,"br_1",nil)
   boot(&fx.svc)
-  if scenario<3 {
+  if resent {
    testing.expect(t,len(log.cmds)>=2,"legacy launch is resent by hello and hub startup")
   } else {
    testing.expect(t,!wake_log_has_run(log,inst.agent_instance_id),"ended or replaced legacy child is not resent")
@@ -1807,7 +1850,7 @@ test_legacy_unconfirmed_wake_redelivers_without_new_generation :: proc(t:^testin
   testing.expect_value(t,fmt.tprintf("%#v",after),fmt.tprintf("%#v",before))
   current,held:=lease_of(fx,inst.agent_instance_id)
   testing.expect(t,held && current.lease_id==lease.lease_id)
-  if scenario<3 {
+  if resent {
    testing.expect_value(t,current.phase,domain.LEASE_PHASE_ACTIVE)
    testing.expect_value(t,get_task(fx,"task_t25").state,domain.Task_State.In_Progress)
   } else {

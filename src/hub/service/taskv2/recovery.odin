@@ -210,7 +210,9 @@ recovery_placement_problem :: proc(svc: ^Service, task: domain.Task) -> Recovery
 recovery_bridge_offline :: proc(svc: ^Service, bridge_id: string) -> bool {
 	if bridge_id == "" || svc.bridges == nil do return false
 	bridge, found, err := iface.bridge_get_bridge(svc.bridges, bridge_id)
-	return found && err.code == .None && bridge.revoked_at == "" && bridge.status == .Offline
+	if !found || err.code != .None || bridge.revoked_at != "" do return false
+	// A stored status that still reads online after a restart is not presence.
+	return bridge.status == .Offline || (bridge.status == .Online && !bridge_connected(svc, bridge_id))
 }
 
 @(private = "file")

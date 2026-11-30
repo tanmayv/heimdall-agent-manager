@@ -30,7 +30,7 @@ Timer_Kind :: enum {
 	Requirements_Notice, // pending revision/read acknowledgements, rebuilt from durable events
 	Lease_TTL,         // key = lease_id,    armed = expires_at
 	Lease_Hard_Cap,    // key = lease_id,    armed = hard_deadline_at
-	Grant_Unconfirmed, // key = lease_id,    armed = granted_at (+ resend count via events)
+	Grant_Unconfirmed, // key = lease_id,    armed = granted_at (+ resend count via events); prefixed GRANT_BRIDGE_AWAY after one window with its bridge away
 	Idle_Grace,        // key = instance_id, armed = lease.last_beat_at
 	Idle_TTL,          // key = instance_id, armed = "" (release time)
 	Ready_Unclaimed,   // key = task_id,     armed = ready_since
@@ -80,6 +80,7 @@ Timer_Service :: struct {
 LEASE_TTL_SECONDS           :: 15 * 60
 LEASE_HARD_CAP_SECONDS      :: 60 * 60
 GRANT_UNCONFIRMED_SECONDS   :: 180
+GRANT_BRIDGE_AWAY           :: "bridge_away:"
 IDLE_GRACE_SECONDS          :: 5 * 60
 IDLE_TTL_DEFAULT_SECONDS    :: 600
 READY_UNCLAIMED_SECONDS     :: 10 * 60
@@ -235,7 +236,9 @@ arm_lease_timers :: proc(svc: ^Service, lease: domain.Task_Lease) {
 		}
 	}
 	if lease.phase != domain.LEASE_PHASE_WAITING && lease.confirmed_at == "" {
-		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, to_ms(lease.granted_at) + GRANT_UNCONFIRMED_SECONDS * 1000, lease.granted_at)
+		// A grant counts from now. So does a Hub boot: its bridges have yet to
+		// reconnect and get the wake again, so time spent down proves nothing.
+		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, now_ms(svc.clock) + GRANT_UNCONFIRMED_SECONDS * 1000, lease.granted_at)
 	}
 	arm_lease_stall(svc, lease)
 }
@@ -437,9 +440,24 @@ fire_grant_unconfirmed :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result 
 	lease, ok, _ := iface.taskchain_get_lease(svc.repo, t.key)
 	if !ok do return .Noop
 	if lease.phase == domain.LEASE_PHASE_WAITING || lease.confirmed_at != "" do return .Noop
-	if lease.granted_at != t.armed do return .Noop
+	was_away := strings.has_prefix(t.armed, GRANT_BRIDGE_AWAY)
+	if lease.granted_at != strings.trim_prefix(t.armed, GRANT_BRIDGE_AWAY) do return .Noop
 	task, tok, _ := iface.taskchain_get_task(svc.repo, lease.task_id)
 	if !tok do return .Noop
+	next := now_ms(svc.clock) + GRANT_UNCONFIRMED_SECONDS * 1000
+	if !bridge_connected(svc, lease.bridge_id) {
+		// Nothing can be delivered and nothing is known about the holder. Give
+		// the bridge one window to reconnect (its hello re-sends the wake), then
+		// park the ticket on the bridge's absence; the reconnect answers that.
+		if was_away do return dispatch_failed_then_match(svc, u, lease, "the wake was not delivered: its bridge is disconnected")
+		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, next, strings.concatenate({GRANT_BRIDGE_AWAY, lease.granted_at}, context.temp_allocator))
+		return .Noop
+	}
+	if was_away {
+		// The reconnect has just re-sent the wake: a full window to confirm it.
+		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, next, lease.granted_at)
+		return .Noop
+	}
 	if !lease_resent(svc, lease) {
 		// Re-send the wake ONCE (the bridge may have dropped the frame), then
 		// give it another window.
@@ -447,12 +465,17 @@ fire_grant_unconfirmed :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result 
 		json_str(&p, "lease_id", lease.lease_id)
 		if _, aok, _ := append_event(svc.repo, svc.clock, task, hub_actor(), EV_LEASE_RESENT, json_end(&p)); !aok do return .Failed
 		effect_wake_lease(svc, u, lease, task)
-		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, now_ms(svc.clock) + GRANT_UNCONFIRMED_SECONDS * 1000, lease.granted_at)
+		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, next, lease.granted_at)
 		return .Acted
 	}
 	// After one delivery retry, missing startup confirmation is a dispatch
 	// failure. Park it with diagnostics instead of burning work attempts.
-	switch dispatch_failed_in_uow(svc, u, lease, "startup was not confirmed after retrying delivery") {
+	return dispatch_failed_then_match(svc, u, lease, "startup was not confirmed after retrying delivery")
+}
+
+@(private = "file")
+dispatch_failed_then_match :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, failure: string) -> Fire_Result {
+	switch dispatch_failed_in_uow(svc, u, lease, failure) {
 	case .Gone: return .Noop
 	case .Failed: return .Failed
 	case .Expired:
