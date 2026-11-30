@@ -479,13 +479,13 @@ test('number keys answer a live question and Mark read keeps its undo', async ()
   });
 });
 
-test('Delete removes only the card, with Undo, for every stored kind and says Declined for an action card', async () => {
+test('Delete removes only the card, with Undo, for every stored kind, and sends no message', async () => {
   const approval = { card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Save the rule', gist: [], urgency: 'info', attention_since: '2026-10-16T11:00:00Z', action_refs: {}, context: {} };
   const placement = taskItem('placement', { type: 'fix', reason: 'placement' });
-  for (const [item, label] of [[taskItem('t'), 'Deleted'], [placement, 'Deleted'], [messageItem('m'), 'Deleted'], [memoryItem('x'), 'Deleted'], [approval, 'Declined']] as const) {
+  for (const item of [taskItem('t'), placement, messageItem('m'), memoryItem('x'), approval]) {
     await withDeck([item], async (h) => {
       await press(h, 'd');
-      assert.equal(h.scheduler.getSnapshot().pending[0].label, label);
+      assert.equal(h.scheduler.getSnapshot().pending[0].label, 'Deleted');
       assert.equal(h.q('[data-attention-card]'), null);
       await h.act(async () => h.scheduler.undo(h.scheduler.getSnapshot().pending[0].id));
       assert.deepEqual(posts(h), []);

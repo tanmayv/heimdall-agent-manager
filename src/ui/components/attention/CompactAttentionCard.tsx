@@ -356,7 +356,7 @@ export function useCardController({ members, scheduler, active, onNavigate, onAd
   };
 
   const remove: CardAction = { id: 'delete', key: 'd', label: 'Delete', icon: 'trash', tone: 'danger', disabled: busy,
-    run: () => schedule(approval ? 'Declined' : 'Deleted', (row, k) => discardCard(row.card_id, k)) };
+    run: () => schedule('Deleted', (row, k) => discardCard(row.card_id, k)) };
   const comment: CardAction = { id: 'comment', key: 'c', label: 'Comment', icon: 'chat', disabled: busy, run: () => togglePanel('comment') };
   const cancel: CardAction = { id: 'cancel-task', key: 'x', label: 'Cancel ticket', icon: 'stop', tone: 'danger', disabled: busy, run: () => openPanel('cancel') };
   const open = (label = 'Open', primary = false): CardAction => ({ id: 'open', key: 'o', label, icon: 'arrow-right', primary, run: openSource });
