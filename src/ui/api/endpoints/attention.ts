@@ -155,6 +155,8 @@ type AttentionItemBase = {
   sealed_title?: string;
   gist?: string[];
   options?: AttentionOption[];
+  /** The option the asking agent, or the agent the card was assigned to, recommends. */
+  recommended?: string;
   /** The options are the hub's fix buttons (retry, start, open, cancel), not an agent's answers. */
   hub_options?: boolean;
   links?: AttentionLink[];

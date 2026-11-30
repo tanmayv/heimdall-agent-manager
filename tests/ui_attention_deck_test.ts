@@ -104,6 +104,9 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   // React's jsdom feature detection can retain the legacy input polyfill.
   (dom.window.HTMLElement.prototype as any).attachEvent = () => {};
   (dom.window.HTMLElement.prototype as any).detachEvent = () => {};
+  (dom.window.HTMLElement.prototype as any).scrollIntoView = () => {};
+  // jsdom has no CSS.escape (the Select list uses it).
+  (globalThis as any).CSS ??= { escape: (value: string) => value.replace(/[^\w-]/g, '\\$&') };
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   const hits: string[] = [];
   const writes: any[] = [];
@@ -368,7 +371,7 @@ test('the deck shows one card at a time in urgency order, with tabs, counts, ran
     memoryItem('a', { memory_group: 'chain_secret_id' }), memoryItem('b', { memory_group: 'chain_secret_id' }),
   ].sort(model.compareUrgency);
   await withDeck(items, async (h) => {
-    assert.deepEqual(Array.from(h.dom.window.document.querySelectorAll('[role="tab"]')).map((node: any) => node.textContent), ['Permissions0', 'Messages0', 'Tickets2', 'Memories2']);
+    assert.deepEqual(Array.from(h.dom.window.document.querySelectorAll('[role="tab"]')).map((node: any) => node.textContent), ['Permissions0', 'Messages0', 'Tickets2', 'Memories2', 'Assigned0']);
     assert.equal(h.q('[role="tab"][aria-selected="true"]').textContent, 'Tickets2', 'opens on the first tab with cards');
     assert.equal(h.q('[data-debug-id="attention-deck-card"]').querySelectorAll('article').length, 1);
     assert.match(h.text(), /Attention work · soloist #3/, 'the card names its chain');
@@ -427,9 +430,8 @@ test('reduced motion turns the deck animations off', async () => {
 test('letter keys run the action bar, once per press, and stay quiet while typing or under a dialog', async () => {
   await withDeck([taskItem('one'), taskItem('two'), taskItem('three')], async (h) => {
     const bar = () => Array.from(h.q('[data-debug-id="attention-deck-dock"]').querySelectorAll('button')).map((node: any) => node.title);
-    assert.deepEqual(bar(), ['Approve (A)', 'Request changes (R)', 'Comment (C)', 'Delete (D)', 'Cancel ticket (X)', 'Open (O)']);
+    assert.deepEqual(bar(), ['Approve (A)', 'Request changes (R)', 'Assign (S)', 'Comment (C)', 'Delete (D)', 'Cancel ticket (X)']);
     await press(h, 'a', { repeat: true });
-    await press(h, 's');
     await press(h, 'd', { metaKey: true });
     assert.deepEqual(posts(h), []);
     await press(h, 'a');
@@ -461,7 +463,7 @@ test('letter keys run the action bar, once per press, and stay quiet while typin
 test('number keys answer a live question and M marks it read', async () => {
   await withDeck([messageItem('m')], async (h) => {
     assert.deepEqual(Array.from(h.q('[data-debug-id="attention-deck-dock"]').querySelectorAll('button')).map((node: any) => node.title),
-      ['Reply (R)', 'Mark read (M)', 'Delete (D)', 'Open (O)']);
+      ['Mark read (M)', 'Assign (S)', 'Delete (D)']);
     await press(h, '9');
     assert.deepEqual(posts(h), []);
     await press(h, '2');
@@ -479,7 +481,7 @@ test('number keys answer a live question and M marks it read', async () => {
 test('a number key sends only a choice that is on screen', async () => {
   const item = messageItem('ids', { details: { excerpt: { author_name: '', body: 'Pick', at: '' }, options: ['task_abc123', 'Yes'], other_unread: 0 } });
   await withDeck([item], async (h) => {
-    assert.deepEqual(Array.from(h.dom.window.document.querySelectorAll('[data-attention-options] button')).map((node: any) => node.textContent), ['2Yes']);
+    assert.deepEqual(Array.from(h.dom.window.document.querySelectorAll('[data-attention-options] button')).map((node: any) => node.textContent), ['2Yes', 'Other…']);
     await press(h, '1');
     await settle(h);
     assert.deepEqual(posts(h), [], 'an option without a readable label is neither shown nor sent');
@@ -527,7 +529,7 @@ test('a fix card shows one sentence and its buttons in deck and tray, and each d
   for (const tray of [false, true]) {
     await withDeck([fix()], async (h) => {
       assert.match(h.text(), /It was recovered once and failed again/);
-      assert.deepEqual(labels(h), ['Try again', 'Open ticket', 'Cancel ticket']);
+      assert.deepEqual(labels(h), ['Try again', 'Cancel ticket', 'Other…'], 'the Ticket link already opens it');
       await h.act(async () => h.q('[data-attention-options] button').click());
       const block = fix().action_refs.block_id;
       assert.deepEqual(h.writes.at(-1), block ? { option_id: 'retry', expected_block: block } : { option_id: 'retry' });
@@ -542,14 +544,14 @@ test('a fix card shows one sentence and its buttons in deck and tray, and each d
     assert.ok(h.q('[data-debug-id$="-cancel-confirm"]'), 'its letter key stays');
   });
   await withDeck([fix()], async (h) => {
-    await press(h, '3');
+    await press(h, '2');
     assert.deepEqual(posts(h), [], 'Cancel ticket asks first');
     await h.act(async () => h.q('[data-debug-id$="-cancel-confirm"]').click());
     assert.equal(posts(h).filter((hit) => hit.endsWith('/cancel')).length, 1);
   });
   await withDeck([fix()], async (h) => {
-    await press(h, '2');
-    assert.deepEqual(posts(h), [], 'Open ticket only navigates');
+    await press(h, 'o');
+    assert.deepEqual(posts(h), [], 'Open only navigates');
     assert.equal(h.closed(), 1);
   });
   await withDeck([fix({ primary_op: 'agent.start', options: [{ id: 'start', label: 'Start agent' }, { id: 'open', label: 'Open ticket' }, { id: 'cancel', label: 'Cancel ticket' }] })], async (h) => {
@@ -565,7 +567,7 @@ test('a fix card shows one sentence and its buttons in deck and tray, and each d
   });
   // Offline machine: no answer exists, so nothing is sent.
   await withDeck([fix({ reason: 'placement', primary_op: null, gist: ['Its machine is offline.'], options: [{ id: 'open', label: 'Open ticket' }, { id: 'cancel', label: 'Cancel ticket' }] })], async (h) => {
-    assert.deepEqual(labels(h), ['Open ticket', 'Cancel ticket']);
+    assert.deepEqual(labels(h), ['Cancel ticket']);
     await press(h, '1');
     assert.deepEqual(posts(h), []);
   });
@@ -923,7 +925,10 @@ test('a superseded message stops offering the old option before the list changes
     const { expireConversationOptions } = await import('../src/ui/api/conversationMessageEvents.ts');
     await h.act(async () => expireConversationOptions('chat_secret_id'));
     assert.equal(button(h, 'Keep it'), undefined);
-    assert.ok(button(h, 'Open chat'));
+    assert.equal(button(h, 'Other…'), undefined);
+    assert.ok(button(h, 'Chat'), 'the link opens the chat');
+    await press(h, 'r');
+    assert.equal(h.dom.window.location.hash, '#/conversations/inst_secret_recent');
     assert.equal(h.hits.filter((hit) => hit.startsWith('POST')).length, 0);
   });
 });
@@ -1036,24 +1041,74 @@ test('a memory pick leaves the group open and refreshes after a partial batch su
   }, { acceptFailures: 1 });
 });
 
-test('an action approval card renders safely with a context link and no dead controls', async () => {
-  const approval = { card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Save crd_approval to memory', gist: ['Keeps the rule for later work.'],
-    operations: [{ op: 'memory.approve', label: 'Approve' }], operation_labels: ['Approve a memory'], status: 'pending', urgency: 'warn', details: { payload: 'raw_payload' },
-    action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_approval' }, context: { chain_id: 'chain_secret_id', chain_title: 'Attention work' } };
+const actionCard = (extra: any = {}) => ({
+  card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Save crd_approval to memory', gist: ['Keeps the rule for later work.'], attention_since: '2026-10-16T11:00:00Z',
+  operations: [{ op: 'memory.approve', label: 'Approve' }], operation_labels: ['Approve a memory', 'Create issue crd_approval'], status: 'pending', urgency: 'warn', details: { payload: 'raw_payload' },
+  action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_approval' }, context: { chain_id: 'chain_secret_id', chain_title: 'Attention work' }, ...extra,
+});
+
+test('an action card names each operation, approves, rejects and keeps its context', async () => {
   for (const tray of [false, true]) {
-    await withDeck([approval], async (h) => {
+    await withDeck([actionCard()], async (h) => {
       assert.match(h.text(), /Save to memory.*Keeps the rule for later work/);
+      assert.deepEqual(Array.from(h.q('[data-debug-id$="-operations"]').querySelectorAll('li')).map((node: any) => node.textContent), ['Approve a memory', 'Create issue']);
       assert.doesNotMatch(h.text(), /raw_payload|memory\.approve|crd_approval|task_secret|chain_secret/);
-      assert.equal(button(h, 'Approve'), undefined);
-      assert.equal(button(h, 'Reject'), undefined);
-      await click(h, 'Open context');
+      if (tray) await menu(h, 'Open context'); else await click(h, 'Open context');
       assert.equal(h.dom.window.location.hash, '#/chains/chain_secret_id/tasks/task_secret_approval');
       assert.deepEqual(posts(h), []);
     }, { tray });
+    // A curator's card has no agent waiting in a chat.
+    for (const [label, verb] of [['Approve', 'accept'], ['Reject', 'reject']] as const) {
+      await withDeck([actionCard()], async (h) => {
+        await click(h, label);
+        await settle(h);
+        assert.deepEqual(posts(h), [`POST /api/v1/cards/crd_approval/${verb}`]);
+        assert.equal(h.q('[data-attention-card]'), null);
+      }, { tray });
+    }
   }
+  await withDeck([actionCard()], async (h) => {
+    await press(h, 'a');
+    await settle(h);
+    assert.ok(h.q('[data-attention-card]'), 'a card whose guard refuses comes back');
+    assert.match(h.q('[data-debug-id$="-failure"]').textContent, /Approve failed: changed/);
+  }, { refuse: /\/accept$/ });
 });
 
-test('a ticket question linked to a live chat message sends the user to that chat instead of a refused task answer', async () => {
+test('Reject and Approve tell the agent that sent the action card; Delete and a refusal do not', async () => {
+  const sent = () => actionCard({ action_refs: { chain_id: 'chain_secret_id', agent_instance_id: 'inst_sender' } });
+  const routes = { '/chats/by-instance/inst_sender': { conversation_id: 'chat_sender', agent_instance_id: 'inst_sender' } };
+  const { decryptVaultText, getActiveVaultKey } = await import('../src/ui/utils/vaultContent.ts');
+  for (const [key, tag, verb] of [['x', '[Action Rejected]', 'reject'], ['a', '[Action Approved]', 'accept']] as const) {
+    await withDeck([sent()], async (h) => {
+      await press(h, key);
+      await settle(h);
+      await settle(h);
+      assert.deepEqual(posts(h), [`POST /api/v1/cards/crd_approval/${verb}`, 'POST /api/v1/chats/chat_sender/messages']);
+      const body = await decryptVaultText(h.writes.at(-1).body, getActiveVaultKey()!);
+      assert.ok(body.startsWith(`${tag} Action crd_approval (`), body);
+    }, { routes, unlocked: true });
+  }
+  await withDeck([sent()], async (h) => {
+    await press(h, 'd');
+    await settle(h);
+    assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_approval/discard']);
+  }, { routes, unlocked: true });
+  await withDeck([sent()], async (h) => {
+    await press(h, 'x');
+    await settle(h);
+    assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_approval/reject'], 'a refused decision is not announced');
+  }, { routes, unlocked: true, refuse: /\/reject$/ });
+  await withDeck([sent()], async (h) => {
+    await press(h, 'x');
+    await settle(h);
+    await settle(h);
+    assert.equal(h.q('[data-attention-card]'), null, 'it was rejected');
+    assert.match(h.text(), /Telling the agent failed/);
+  }, { routes, unlocked: true, refuse: /\/messages$/ });
+});
+
+test('a ticket question linked to a chat message that takes no answer here sends the user to that chat', async () => {
   const linked = taskItem('linked', { type: 'answer', headline: 'Which approach?', primary_op: 'task.answer',
     action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_linked', block_id: 'b1', conversation_id: 'chat_secret_id', message_id: 'msg_secret_id', agent_instance_id: 'inst_asker' } });
   await withDeck([linked], async (h) => {
@@ -1300,4 +1355,399 @@ test('a diagram whose image does not decode shows its source', async () => {
       assert.equal(box.querySelector('pre').textContent, 'flowchart LR\nA["a#1;b"]-->B');
     }, { unlocked: true, brokenImages: true, routes: BODY_ROUTE(item.card_id, '```mermaid\nflowchart LR\nA["a#1;b"]-->B\n```') });
   } finally { diagrams.draw = draw; }
+});
+
+const askTask = (extra: any = {}) => taskItem('ask', {
+  type: 'answer', primary_op: 'task.answer', recommended: 'stage',
+  options: [{ id: 'prod', label: 'Production', hint: 'Everyone sees it' }, { id: 'stage', label: 'Staging' }],
+  action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_ask', block_id: 'b1' }, ...extra,
+});
+
+test('a ticket question is answered by its buttons, the recommended one marked; Other… is the only typed path', async () => {
+  for (const tray of [false, true]) {
+    await withDeck([askTask()], async (h) => {
+      const shown = Array.from(h.q('[data-attention-options]').querySelectorAll('button')) as HTMLElement[];
+      assert.deepEqual(shown.map((node) => node.textContent!.replace(/^\d/, '')), ['ProductionEveryone sees it', 'StagingRecommended', 'Other…']);
+      assert.deepEqual(shown.map((node) => node.dataset.recommended ?? ''), ['', 'true', '']);
+      assert.equal(button(h, 'Answer'), undefined);
+      assert.equal(h.q('textarea'), null);
+      await h.act(async () => shown[1].click());
+      assert.deepEqual(h.writes, [{ option_id: 'stage', expected_block: 'b1' }]);
+    }, { tray });
+  }
+  await withDeck([askTask()], async (h) => {
+    await press(h, '1');
+    assert.deepEqual(h.writes, [{ option_id: 'prod', expected_block: 'b1' }]);
+  });
+  const { Simulate } = await import('react-dom/test-utils');
+  for (const open of [(h: DeckHarness) => click(h, 'Other…'), (h: DeckHarness) => press(h, 'a')]) {
+    await withDeck([askTask()], async (h) => {
+      await open(h);
+      await h.act(async () => Simulate.change(h.q('textarea'), { target: { value: 'The test box' } } as any));
+      await click(h, 'Send answer');
+      assert.deepEqual(h.writes, [{ note: 'The test box', expected_block: 'b1' }]);
+    });
+  }
+});
+
+const chatRows = (extra: any = {}) => ({ '/chats/chat_secret_id/messages': [{ message_id: 'msg_secret_id', body: 'Which approach?', is_latest_message: true, metadata: { options: ['Keep it', 'Skip it'] }, ...extra }] });
+
+test('a chat question with option ids settles through its card, sealed, also when linked to a ticket', async () => {
+  const { decryptVaultText, getActiveVaultKey } = await import('../src/ui/utils/vaultContent.ts');
+  const { Simulate } = await import('react-dom/test-utils');
+  const options = [{ id: '0', label: 'Keep it' }, { id: '1', label: 'Skip it' }];
+  const linked = askTask({ options: [], question_options: options,
+    action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_ask', block_id: 'b1', conversation_id: 'chat_secret_id', message_id: 'msg_secret_id', agent_instance_id: 'inst_asker' } });
+  for (const item of [messageItem('m', { question_options: options }), linked]) {
+    await withDeck([item], async (h) => {
+      await press(h, '2');
+      await settle(h);
+      assert.deepEqual(posts(h), [`POST /api/v1/cards/${item.card_id}/accept`]);
+      const { note, ...answer } = h.writes[0];
+      assert.deepEqual(answer, { expected_message_id: 'msg_secret_id', option_id: '1' });
+      assert.equal(await decryptVaultText(note, getActiveVaultKey()!), 'Skip it');
+    }, { unlocked: true, routes: chatRows() });
+  }
+  await withDeck([linked], async (h) => {
+    await click(h, 'Other…');
+    await h.act(async () => Simulate.change(h.q('textarea'), { target: { value: 'Neither' } } as any));
+    await click(h, 'Send answer');
+    await settle(h);
+    const { note, ...answer } = h.writes[0];
+    assert.deepEqual(answer, { expected_message_id: 'msg_secret_id' });
+    assert.equal(await decryptVaultText(note, getActiveVaultKey()!), 'Neither');
+  }, { unlocked: true, routes: chatRows() });
+  await withDeck([linked], async (h) => {
+    assert.equal(h.q('[data-attention-options]'), null, 'a locked vault offers no linked answer');
+    assert.ok(button(h, 'Open chat to answer'));
+  }, { routes: chatRows() });
+});
+
+test('grouped questions are answered inside the card and keep a half-filled or refused answer', async () => {
+  const { decryptVaultText, getActiveVaultKey } = await import('../src/ui/utils/vaultContent.ts');
+  const { Simulate } = await import('react-dom/test-utils');
+  const group = { version: 1, questions: [
+    { id: 'target', text: 'Where?', options: [{ id: 'stage', label: 'Staging' }, { id: 'prod', label: 'Production' }] },
+    { id: 'notes', text: 'What to report?', options: [{ id: 'all', label: 'Everything' }] },
+  ] };
+  const item = messageItem('g', { question_group: group });
+  const routes = chatRows({ metadata: { multi_question: group } });
+  const part = (h: DeckHarness, suffix: string) => h.q(`[data-debug-id="attention-card-${item.card_id}-questions-${suffix}"]`);
+  const fill = async (h: DeckHarness) => {
+    assert.equal(h.q('textarea'), null, 'typing is behind Other…');
+    await h.act(async () => part(h, 'question-target-option-stage').click());
+    await h.act(async () => part(h, 'question-notes-other').click());
+    await h.act(async () => Simulate.change(part(h, 'question-notes-custom'), { target: { value: 'Failures only' } } as any));
+  };
+  for (const tray of [false, true]) {
+    await withDeck([item], async (h) => {
+      assert.equal(h.q('[data-attention-options]'), null);
+      await fill(h);
+      if (!tray) await swipe(h, [[200, 100], [100, 100]], { on: '[data-debug-id$="-questions-form"]' });
+      assert.deepEqual(posts(h), []);
+      await h.act(async () => Simulate.submit(part(h, 'form')));
+      await settle(h);
+      assert.deepEqual(posts(h), [`POST /api/v1/cards/${item.card_id}/accept`]);
+      const { expected_message_id, question_answer } = h.writes[0];
+      assert.equal(expected_message_id, 'msg_secret_id');
+      assert.deepEqual(question_answer.answers[0], { question_id: 'target', option_ids: ['stage'] });
+      assert.equal(await decryptVaultText(question_answer.answers[1].custom_text, getActiveVaultKey()!), 'Failures only');
+      assert.equal(h.q('[data-attention-card]') && part(h, 'form'), null, 'the card hides once the hub has the answers');
+    }, { tray, unlocked: true, routes });
+  }
+  await withDeck([item, messageItem('other', { headline: 'Other', action_refs: { conversation_id: 'chat_other', agent_instance_id: 'inst_o', message_id: 'msg_o' } })], async (h) => {
+    await fill(h);
+    await h.act(async () => Simulate.submit(part(h, 'form')));
+    await settle(h);
+    assert.match(part(h, 'error').textContent, /draft is preserved/);
+    assert.equal(part(h, 'question-target-option-stage').checked, true);
+    await press(h, 'ArrowRight');
+    await press(h, 'ArrowLeft');
+    await settle(h);
+    assert.equal(part(h, 'question-target-option-stage').checked, true, 'kept while another card was shown');
+    assert.equal(part(h, 'question-notes-custom').value, 'Failures only');
+  }, { unlocked: true, routes, refuse: /\/accept$/ });
+});
+
+const PEOPLE = {
+  '/agents': [
+    { agent_id: 'agt_coord', name: 'coordinator', state: 'active' }, { agent_id: 'agt_worker', name: 'worker', state: 'active' },
+    { agent_id: 'agt_reviewer', name: 'reviewer', state: 'active' }, { agent_id: 'agt_scout', name: 'scout', state: 'active' },
+    { agent_id: 'agt_helper', name: 'helper', state: 'active' }, { agent_id: 'agt_gone', name: 'gone', state: 'archived' },
+  ],
+  '/task-chains/chain_secret_id/fleets': [
+    { agent_id: 'agt_worker', effective: { bridge_id: 'brg_lap', provider: 'claude', provider_profile: 'claude', model: 'opus' } },
+    { agent_id: 'agt_reviewer', effective: { bridge_id: 'brg_lap', provider: 'claude', provider_profile: 'claude', model: 'opus' } },
+    { agent_id: 'agt_scout', effective: { bridge_id: 'brg_lap', provider: 'claude', provider_profile: 'claude', model: 'opus' } },
+    { agent_id: 'agt_helper', paused: true },
+  ],
+  '/task-chains/chain_secret_id': { chain_id: 'chain_secret_id', tasks: [], members: [{ chain_id: 'chain_secret_id', agent_instance_id: 'inst_c', agent_id: 'agt_coord', role: 'coordinator' }] },
+  '/tasks/task_secret_one': { task_id: 'task_secret_one', chain_id: 'chain_secret_id', brief: { assignee: 'agt_worker', reviewers: ['agt_reviewer'] } },
+  '/bridges': [{ bridge_id: 'brg_desk', label: 'desk', status: 'online', runtime_connected: true }, { bridge_id: 'brg_lap', label: 'laptop', status: 'online', runtime_connected: true }],
+  '/bridges/brg_lap/provider-status': { bridge_id: 'brg_lap', providers: [{ provider: 'claude', profile_id: 'claude', display_name: 'Claude', enabled: true, state: 'present', catalog_state: 'active', models: [{ model_id: 'sonnet', state: 'active' }, { model_id: 'opus', state: 'active' }] }] },
+  '/launch-defaults': { bridge_id: 'brg_lap', revision: 1, default_runtime: { provider: 'claude', provider_profile: 'claude', model: 'sonnet' }, overrides: [] },
+};
+const dialog = (h: DeckHarness, suffix: string) => h.q(`[data-debug-id$="-assign-${suffix}"]`);
+
+test('who can take a card: the hub\'s refusals are left out and an agent of the chain is suggested', async () => {
+  const { assignCandidates, newInstanceDefaults } = await import('../src/ui/components/attention/assignModel.ts');
+  const { normalizeFleet } = await import('../src/ui/api/endpoints/taskChains.ts');
+  const who = (item: any) => {
+    const { suggested, inChain, others } = assignCandidates({ item, agents: PEOPLE['/agents'], fleets: PEOPLE['/task-chains/chain_secret_id/fleets'].map(normalizeFleet),
+      coordinatorAgentId: 'agt_coord', assignee: 'agt_worker', reviewers: ['agt_reviewer'] });
+    return [suggested?.name ?? null, inChain.map((a: any) => a.name), others.map((a: any) => a.name)];
+  };
+  assert.deepEqual(who(taskItem('one')), ['scout', ['scout'], []], 'not the coordinator, the author or a reviewer of a review');
+  assert.deepEqual(who(askTask()), ['reviewer', ['reviewer', 'scout', 'worker'], []], 'a question: anyone but the coordinator; never suggest who asks');
+  assert.deepEqual(who(taskItem('fix', { type: 'fix' })), ['scout', ['scout', 'worker'], ['coordinator']]);
+  assert.deepEqual(who(messageItem('m')), ['reviewer', ['reviewer', 'scout', 'worker'], ['coordinator']]);
+  const capabilities: any = [{ provider: 'claude', profile_id: 'claude', models: ['sonnet', 'opus'] }];
+  const defaults = (over: any) => newInstanceDefaults({ agentId: 'agt_scout', bridgeId: 'brg_lap', capabilities, ...over })?.model;
+  const fleet: any = { effective: { bridge_id: 'brg_lap', provider: 'claude', provider_profile: 'claude', model: 'opus' } };
+  const settings: any = { default_runtime: { provider: 'claude', provider_profile: 'claude', model: 'sonnet' }, overrides: [{ agent_id: 'agt_scout', runtime: { provider: 'claude', provider_profile: 'claude', model: 'opus' } }] };
+  assert.equal(defaults({ fleet, settings: { ...settings, overrides: [] } }), 'opus', 'what the chain runs it with');
+  assert.equal(defaults({ settings }), 'opus', 'the machine\'s setting for this agent');
+  assert.equal(defaults({ settings: { ...settings, overrides: [] } }), 'sonnet', 'the machine\'s default');
+  assert.equal(defaults({ settings: { overrides: [], default_runtime: { provider: 'gone', provider_profile: 'gone', model: 'x' } } }), 'sonnet', 'never a model the machine does not offer');
+  assert.equal(newInstanceDefaults({ agentId: 'a', bridgeId: 'b', capabilities: [] }), null);
+});
+
+test('Assign opens on a suggestion, then More, then New instance with machine and model filled in', async () => {
+  for (const tray of [false, true]) {
+    await withDeck([taskItem('one'), taskItem('two')], async (h) => {
+      if (tray) await h.act(async () => h.q('[data-debug-id="attention-card-crd_task_one-assign"]').click()); else await press(h, 's');
+      await settle(h);
+      assert.deepEqual(posts(h), []);
+      assert.equal(dialog(h, 'suggested').textContent, 'Assign to scout');
+      assert.equal(dialog(h, 'agent-agt_reviewer'), null);
+      await h.act(async () => dialog(h, 'suggested').click());
+      await settle(h);
+      assert.deepEqual(posts(h), ['POST /api/v1/attention/crd_task_one/assign']);
+      const { request_id, ...rest } = h.writes[0];
+      assert.ok(request_id);
+      assert.deepEqual(rest, { agent_id: 'agt_scout' });
+      assert.match(h.text(), /Assigned to scout/);
+      assert.equal(dialog(h, 'suggested'), null);
+      assert.equal(h.q('[data-debug-id="attention-card-crd_task_one"]'), null, 'the card left this list');
+    }, { tray, unlocked: true, routes: PEOPLE });
+  }
+  await withDeck([askTask()], async (h) => {
+    await press(h, 's');
+    await settle(h);
+    await h.act(async () => dialog(h, 'more').click());
+    assert.deepEqual(Array.from(dialog(h, 'more-list').querySelectorAll('button')).map((node: any) => node.textContent), ['scout', 'worker']);
+    await h.act(async () => dialog(h, 'new').click());
+    await settle(h);
+    await settle(h);
+    await h.act(async () => dialog(h, 'new-submit').click());
+    await settle(h);
+    assert.deepEqual(h.writes[0].new_instance, { bridge_id: 'brg_lap', provider: 'claude', provider_profile: 'claude', model: 'opus' });
+    assert.equal(h.writes[0].agent_id, 'agt_reviewer');
+  }, { unlocked: true, routes: PEOPLE });
+  await withDeck([taskItem('one')], async (h) => {
+    await press(h, 's');
+    await settle(h);
+    await h.act(async () => dialog(h, 'suggested').click());
+    await settle(h);
+    assert.equal(dialog(h, 'error').textContent, 'changed', 'the hub\'s words without ids; the dialog and the card stay');
+    const first = h.writes[0].request_id;
+    await h.act(async () => dialog(h, 'suggested').click());
+    await settle(h);
+    assert.notEqual(h.writes[1].request_id, first, 'a refused request left nothing to repeat');
+    await press(h, 'a');
+    assert.equal(posts(h).some((hit) => hit.endsWith('/accept')), false, 'the dialog owns the keys');
+    await press(h, 'Escape');
+    assert.equal(h.q('[role="dialog"] [data-debug-id$="-assign-suggested"]'), null);
+    assert.equal(h.closed(), 0);
+  }, { unlocked: true, routes: PEOPLE, refuse: /\/assign$/ });
+});
+
+test('Assign asks for a chain only when the hub needs one', async () => {
+  const refusal = new Response(JSON.stringify({ error: { code: 'validation_failed', message: 'choose a chain for this card', details: { code: 'chain_required' } } }), { status: 422, headers: { 'content-type': 'application/json' } });
+  const item = messageItem('m');
+  const routes: any = { ...PEOPLE, '/assign': refusal, '/task-chains': [{ project_id: '', chains: [{ chain_id: 'chain_a', title: 'Release work', status: 'active' }, { chain_id: 'chain_b', title: 'Old work', status: 'completed' }] }] };
+  await withDeck([item], async (h) => {
+    await press(h, 's');
+    await settle(h);
+    assert.equal(dialog(h, 'chain'), null);
+    await h.act(async () => dialog(h, 'agent-agt_scout').click());
+    await settle(h);
+    assert.match(dialog(h, 'error').textContent, /choose a chain/);
+    assert.ok(dialog(h, 'chain'));
+    assert.equal(dialog(h, 'agent-agt_scout').disabled, true, 'nothing to send until a chain is chosen');
+    delete routes['/assign'];
+    const trigger = dialog(h, 'chain');
+    await h.act(async () => (trigger.querySelector('button') ?? trigger).click());
+    const entry = Array.from(h.dom.window.document.querySelectorAll('[role="option"]')) as HTMLElement[];
+    assert.deepEqual(entry.map((node) => node.textContent!.trim()).filter((label) => /work/.test(label)), ['Release work']);
+    await h.act(async () => entry.find((node) => /Release work/.test(node.textContent!))!.click());
+    await h.act(async () => dialog(h, 'agent-agt_scout').click());
+    await settle(h);
+    assert.equal(h.writes.at(-1).chain_id, 'chain_a');
+    assert.equal(h.q('[data-attention-card]'), null);
+  }, { unlocked: true, routes });
+});
+
+const assignment = (status: string, extra: any = {}) => ({ request_id: 'req_1', status, agent_name: 'scout', work_task_id: 'task_secret_work', ...extra });
+const assignedPage = (items: any[]) => (url: URL) => {
+  const mine = (item: any) => item.assignment?.status === 'assigned';
+  const kind = url.searchParams.get('kind');
+  const open = items.filter((item) => !mine(item));
+  return { counts: { total: open.length, older: 0, message: open.filter((i) => i.kind === 'message').length, task: open.filter((i) => i.kind === 'task').length, memory: 0, approval: 0, agent_blocker: 0, snoozed: 0, assigned: items.filter(mine).length },
+    items: kind === 'assigned' ? items.filter(mine) : open.filter((item) => !kind || item.kind === kind) };
+};
+
+test('the Assigned tab names the agent and offers Take back; the deck never moves there by itself', async () => {
+  const items = [taskItem('mine', { assignment: assignment('assigned') })];
+  await withDeck(items, async (h) => {
+    assert.match(h.text(), /All clear/);
+    assert.equal(h.q('[data-debug-id="attention-deck-tab-assigned"]').textContent, 'Assigned1');
+    assert.equal(h.q('[data-debug-id="attention-deck-tab-snoozed"]'), null);
+    await h.act(async () => h.q('[data-debug-id="attention-deck-tab-assigned"]').click());
+    await settle(h);
+    assert.match(h.q('[data-debug-id$="-assigned"][role="status"]').textContent, /With scout, who will report back/);
+    assert.deepEqual(Array.from(h.q('[data-debug-id="attention-deck-dock"]').querySelectorAll('button')).map((node: any) => node.title), ['Take back (T)']);
+    await press(h, 'a');
+    await press(h, 'd');
+    assert.deepEqual(posts(h), [], 'an assigned card takes no decision');
+    await press(h, 't');
+    await settle(h);
+    assert.deepEqual(posts(h), ['POST /api/v1/attention/crd_task_mine/take-back']);
+    assert.deepEqual(h.writes, [{ request_id: 'req_1' }]);
+    assert.match(h.text(), /Taken back/);
+  }, { page: assignedPage(items) });
+  await withDeck(items, async (h) => {
+    await h.act(async () => h.q('[data-debug-id="attention-deck-tab-assigned"]').click());
+    await settle(h);
+    await press(h, 't');
+    await settle(h);
+    assert.match(h.q('[data-debug-id$="-failure"]').textContent, /Take back failed: changed/);
+  }, { page: assignedPage(items), refuse: /take-back$/ });
+});
+
+test('a returned card shows what its agent recommends, marks it, and is still the user\'s to decide', async () => {
+  const review = taskItem('back', { assignment: assignment('returned', { recommendation: 'Ship it, the **tests** pass.', recommended_option_id: 'approve' }) });
+  for (const tray of [false, true]) {
+    await withDeck([review], async (h) => {
+      const note = h.q('[data-debug-id$="-recommendation"]');
+      assert.match(note.textContent, /scout recommends.*Ship it, the tests pass/);
+      const marked = tray ? button(h, 'Approve · Recommended') : h.q('[data-debug-id="attention-action-approve"][data-recommended="true"]');
+      assert.ok(marked);
+      assert.equal(button(h, 'Take back'), undefined, 'not after it was submitted');
+      if (!tray) await press(h, 'r');
+      assert.deepEqual(posts(h), []);
+    }, { tray, unlocked: true });
+  }
+  await withDeck([askTask({ recommended: 'prod', assignment: assignment('returned', { recommended_option_id: 'stage' }) })], async (h) => {
+    assert.equal(h.dom.window.document.querySelectorAll('[data-attention-options] [data-recommended]').length, 1);
+    assert.match(h.q('[data-attention-options] [data-recommended]').textContent, /Staging/);
+    assert.match(h.text(), /No reason was given/);
+  });
+  const { encryptVaultText } = await import('../src/ui/utils/vaultContent.ts');
+  const { keyringFromHex } = await import('./helpers/vaultTestKeyring.ts');
+  const sealed = await encryptVaultText('Hold it for now.', await keyringFromHex('00'.repeat(32)));
+  const locked = taskItem('sealed', { assignment: assignment('returned', { recommendation: sealed }) });
+  await withDeck([locked], async (h) => {
+    assert.match(h.q('[data-debug-id$="-recommendation"]').textContent, /Encrypted · vault locked/);
+    assert.doesNotMatch(h.text(), /vault:/);
+  });
+  await withDeck([locked], async (h) => {
+    await settle(h);
+    assert.match(h.q('[data-debug-id$="-recommendation"]').textContent, /Hold it for now/);
+  }, { unlocked: true });
+});
+
+test('assigning hides a card under its own key, so an assigned, returned or taken-back card is never hidden by it', () => {
+  const card = taskItem('t');
+  const assigned = { ...card, assignment: assignment('assigned') };
+  const returned = { ...card, assignment: assignment('returned') };
+  assert.equal(new Set([card, assigned, returned].map(model.hideKey)).size, 3);
+  assert.equal(model.requestHideKey(returned), model.hideKey(card));
+  assert.equal(model.tabOf(assigned), 'assigned');
+  assert.equal(model.tabOf(returned), 'task');
+});
+
+test('no button repeats a link shown on the card, and every source stays reachable', async () => {
+  const blocker = (reason: string, extra: any = {}) => ({ card_id: 'blk:x', kind: 'agent_blocker', type: 'allow', headline: 'Allow?', gist: [], reason, tool_input_preview: 'ls', action_refs: { agent_instance_id: 'inst_t', blocker_id: 'blk_t' }, context: {}, ...extra });
+  const full = [1, 2, 3].map((n) => ({ label: `Report ${n}`, ref: `artifact://art_${n}` }));
+  const ticket = '#/chains/chain_secret_id/tasks/';
+  const linkedRefs = { chain_id: 'chain_secret_id', task_id: 'task_secret_ask', block_id: 'b1', conversation_id: 'chat_secret_id', message_id: 'msg_secret_id', agent_instance_id: 'inst_asker' };
+  // Card, the link that shows its source (none: a button must), the button's label, its letter key, where it leads.
+  const cases: Array<[string, any, string | null, string, string, string]> = [
+    ['review', taskItem('r'), 'Ticket', 'Open', 'o', `${ticket}task_secret_r`],
+    ['review without room for its link', taskItem('r', { links: full }), null, 'Open', 'o', `${ticket}task_secret_r`],
+    ['review linking another ticket only', taskItem('r', { links: [...full.slice(0, 2), { label: 'Earlier', ref: 'task:task_other' }] }), null, 'Open', 'o', `${ticket}task_secret_r`],
+    ['plan', taskItem('p', { plan_refs: [{ label: 'Plan', task_id: 'task_up', attempt_no: 1, kind: 'plan' }] }), 'Ticket', 'Open', 'o', `${ticket}task_secret_p`],
+    ['question', askTask(), 'Ticket', 'Open', 'o', `${ticket}task_secret_ask`],
+    ['fix', taskItem('f', { type: 'fix', hub_options: true, options: [{ id: 'retry', label: 'Try again' }, { id: 'open', label: 'Open ticket' }], primary_op: 'task.answer' }), 'Ticket', 'Open ticket', 'o', `${ticket}task_secret_f`],
+    ['fix without room for its link', taskItem('f', { links: full, type: 'fix', hub_options: true, options: [{ id: 'retry', label: 'Try again' }, { id: 'open', label: 'Open ticket' }], primary_op: 'task.answer' }), null, 'Open ticket', 'o', `${ticket}task_secret_f`],
+    ['placement', taskItem('l', { type: 'fix', reason: 'placement', primary_op: null, hub_options: true, options: [{ id: 'open', label: 'Open ticket' }] }), 'Ticket', 'Open ticket', 'o', `${ticket}task_secret_l?placement=1`],
+    ['message', messageItem('m'), 'Chat', 'Open', 'o', '#/conversations/inst_secret_m'],
+    ['message without room for its link', messageItem('m', { links: full }), null, 'Open', 'o', '#/conversations/inst_secret_m'],
+    ['linked question, its chat not shown', taskItem('ask', { type: 'answer', primary_op: 'task.answer', action_refs: linkedRefs }), null, 'Open chat to answer', 'a', '#/conversations/inst_asker'],
+    ['linked question, its chat shown', taskItem('ask', { type: 'answer', primary_op: 'task.answer', action_refs: linkedRefs, links: [{ label: 'Chat', ref: 'chat:chat_secret_id' }] }), 'Chat', 'Open chat to answer', 'a', '#/conversations/inst_asker'],
+    ['memory', memoryItem('x'), null, 'Edit', 'e', '#/memory/mem_secret_x/edit'],
+    ['action card of a ticket', actionCard(), null, 'Open context', 'o', `${ticket}task_secret_approval`],
+    ['action card linking its ticket', actionCard({ links: [{ label: 'Ticket', ref: 'task:task_secret_approval' }] }), 'Ticket', 'Open context', 'o', `${ticket}task_secret_approval`],
+    ['action card of an agent', actionCard({ action_refs: { agent_instance_id: 'inst_sender' } }), null, 'Open context', 'o', '#/conversations/inst_sender'],
+    ['curator card', actionCard({ action_refs: {}, context: {} }), null, 'Open library', 'o', '#/library'],
+    ['permission', blocker('permission'), null, 'Open', 'o', '#/conversations/inst_t'],
+    ['startup', blocker('startup'), null, 'Open agent', 'o', '#/conversations/inst_t'],
+    ['terminal prompt', blocker('terminal_prompt'), null, 'Open terminal', 'o', '#/conversations/inst_t?panel=terminal'],
+    ['terminal prompt with its chat linked', blocker('terminal_prompt', { links: [{ label: 'Chat', ref: 'chat:chat_secret_id' }] }), null, 'Open terminal', 'o', '#/conversations/inst_t?panel=terminal'],
+  ];
+  for (const [name, item, link, label, key, target] of cases) {
+    for (const tray of [false, true]) {
+      await withDeck([item], async (h) => {
+        const controls = async () => {
+          const more = h.q('[aria-label="More actions"]');
+          if (more) await h.act(async () => more.click());
+          return Array.from(h.dom.window.document.querySelectorAll('[aria-label="Card actions"] button, [data-attention-options] button, [role="menuitem"]'))
+            .filter((node: any) => [label, 'Open', 'Open ticket', 'Open chat'].includes(Array.from(node.querySelectorAll('span:not([aria-hidden])')).map((n: any) => n.textContent).join('') || node.textContent.replace(/^\d/, '').trim()));
+        };
+        const shown = (await controls()) as HTMLElement[];
+        const chip = Array.from(h.dom.window.document.querySelectorAll('[aria-label="Related links"] button')).find((node: any) => node.textContent === link) as HTMLElement | undefined;
+        if (link) {
+          assert.deepEqual(shown.map((node) => node.textContent), [], `${name}: no button repeats the link`);
+          assert.ok(chip, name);
+        } else {
+          assert.ok(shown.length, `${name}: a button opens it`);
+        }
+        await h.act(async () => (chip ?? shown[0]).click());
+        assert.equal(h.dom.window.location.hash, target, name);
+        assert.deepEqual(posts(h), [], name);
+      }, { tray });
+    }
+    await withDeck([item], async (h) => {
+      await press(h, key);
+      assert.equal(h.dom.window.location.hash, target, `${name}: its letter key works`);
+    });
+  }
+});
+
+test('Assign is on every card, in the bar and the tray, and only opens its dialog', async () => {
+  const blocker = { card_id: 'blk:x', kind: 'agent_blocker', type: 'allow', headline: 'Allow?', gist: [], reason: 'permission', tool_input_preview: 'ls', action_refs: { agent_instance_id: 'inst_t', blocker_id: 'blk_t' }, context: {} };
+  const placement = taskItem('placement', { type: 'fix', reason: 'placement' });
+  for (const item of [taskItem('t'), askTask(), taskItem('f', { type: 'fix' }), placement, messageItem('m'), memoryItem('x'), actionCard(), blocker, { ...blocker, reason: 'terminal_prompt' }, { ...blocker, reason: 'startup' }]) {
+    await withDeck([item], async (h) => {
+      assert.ok(h.q('[data-debug-id="attention-action-assign"]'));
+      await press(h, 's');
+      await settle(h);
+      assert.ok(h.q('[data-debug-id$="-dialog-assign"]'), item.card_id);
+      assert.deepEqual(posts(h), []);
+    }, { routes: PEOPLE });
+    await withDeck([item], async (h) => {
+      assert.ok(button(h, 'Assign'), item.card_id);
+    }, { tray: true });
+  }
+  const group = [memoryItem('a', { memory_group: 'g' }), memoryItem('b', { memory_group: 'g' })];
+  await withDeck(group, async (h) => {
+    await press(h, 's');
+    await h.act(async () => h.q(`[data-debug-id="attention-memory-assign-${group[1].card_id}"]`).click());
+    await settle(h);
+    await h.act(async () => dialog(h, 'suggested').click());
+    await settle(h);
+    assert.deepEqual(posts(h), [`POST /api/v1/attention/${group[1].card_id}/assign`], 'one proposal of the group');
+    assert.match(h.text(), /Remember a/);
+  }, { routes: PEOPLE });
 });

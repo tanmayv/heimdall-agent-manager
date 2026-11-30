@@ -139,8 +139,8 @@ function TrayCard({ members, active, mobile, hiddenCards, onNotice, onAdvance }:
         <CompactAttentionCard card={card} className="flex-1" nativeSwipe />
         <QuickReplies card={card} />
         <div role="group" aria-label="Card actions" className="flex shrink-0 flex-wrap items-center gap-2">
-          {card.actions.filter((action) => action.primary).map((action, i) => (
-            <Button key={action.id} variant={i === 0 ? 'primary' : 'secondary'} disabled={action.disabled} data-debug-id={`${card.debug}-${action.id}`} onClick={action.run}>{action.label}</Button>
+          {card.actions.filter((action) => action.primary && !action.keyOnly).map((action, i) => (
+            <Button key={action.id} variant={i === 0 && action.id !== 'assign' ? 'primary' : 'secondary'} disabled={action.disabled} data-debug-id={`${card.debug}-${action.id}`} onClick={action.run}>{action.label}{action.recommended ? ' · Recommended' : ''}</Button>
           ))}
         </div>
       </div>

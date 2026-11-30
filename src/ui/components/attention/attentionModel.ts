@@ -3,8 +3,8 @@ import type { AttentionBlockerItem, AttentionCounts, AttentionItem, AttentionWir
 
 type PlacementCandidate = { agentId: string; name: string; source: 'fleet' };
 
-/** The deck's tabs. Action cards sit in Messages, fix cards in Tickets. */
-export type DeckTab = 'agent_blocker' | 'message' | 'task' | 'memory';
+/** The deck's tabs. Action cards sit in Messages, fix cards in Tickets, anything an agent has under Assigned. */
+export type DeckTab = 'agent_blocker' | 'message' | 'task' | 'memory' | 'assigned';
 
 export const DECK_TABS: ReadonlyArray<{ id: DeckTab; label: string }> = [
   // Live agent blockers first: an agent is stalled until someone answers.
@@ -12,25 +12,39 @@ export const DECK_TABS: ReadonlyArray<{ id: DeckTab; label: string }> = [
   { id: 'message', label: 'Messages' },
   { id: 'task', label: 'Tickets' },
   { id: 'memory', label: 'Memories' },
+  { id: 'assigned', label: 'Assigned' },
 ];
+
+/** An agent has the card: it waits for that agent, not for the user. */
+export function isAssigned(item: AttentionItem): boolean {
+  return item.assignment?.status === 'assigned';
+}
 
 /**
  * The key a card is hidden under while an action on it is pending/settled. It
  * names the request the user saw, so a new attempt, question or proposal under
- * the same card is shown again at once.
+ * the same card is shown again at once. Assigning does not settle a request: the
+ * card an agent has, or returned, is a key of its own.
  */
 export function hideKey(item: AttentionItem): string {
+  const key = requestHideKey(item);
+  return item.assignment ? `${key}@${item.assignment.status}:${item.assignment.request_id}` : key;
+}
+
+/** The key of the same request before it was assigned. */
+export function requestHideKey(item: AttentionItem): string {
   const guard = item.kind === 'task' ? item.action_refs.block_id || item.action_refs.attempt_no
     : item.kind === 'message' ? item.action_refs.message_id
     : item.kind === 'agent_blocker' ? undefined : item.attention_since;
   return guard ? `${item.card_id}#${guard}` : item.card_id;
 }
 
-const TAB_KINDS: Record<DeckTab, readonly AttentionWireKind[]> = {
-  agent_blocker: ['agent_blocker'], message: ['message', 'approval'], task: ['task'], memory: ['memory'],
+const TAB_KINDS: Record<DeckTab, readonly (AttentionWireKind | 'assigned')[]> = {
+  agent_blocker: ['agent_blocker'], message: ['message', 'approval'], task: ['task'], memory: ['memory'], assigned: ['assigned'],
 };
 
 export function tabOf(item: AttentionItem): DeckTab {
+  if (isAssigned(item)) return 'assigned';
   return item.kind === 'approval' ? 'message' : item.kind;
 }
 
@@ -44,9 +58,14 @@ export function tabCounts(counts: AttentionCounts, hiddenTabs: readonly DeckTab[
   return result;
 }
 
+/** Tabs whose cards wait for the user: the deck never moves to Assigned by itself. */
+export function tabNeedsUser(tab: DeckTab, counts: Record<DeckTab, number>): boolean {
+  return tab !== 'assigned' && counts[tab] > 0;
+}
+
 /** The tab to open on: the first one with something in it. */
 export function defaultTab(counts: Record<DeckTab, number>): DeckTab {
-  return DECK_TABS.find((t) => counts[t.id] > 0)?.id ?? 'message';
+  return DECK_TABS.find((t) => tabNeedsUser(t.id, counts))?.id ?? 'message';
 }
 
 /** Where the deck goes when the current tab runs out; null = stay. */
@@ -54,7 +73,7 @@ export function nextLiveTab(current: DeckTab, counts: Record<DeckTab, number>): 
   const start = DECK_TABS.findIndex((t) => t.id === current);
   for (let i = 1; i < DECK_TABS.length; i += 1) {
     const { id } = DECK_TABS[(start + i) % DECK_TABS.length];
-    if (counts[id] > 0) return id;
+    if (tabNeedsUser(id, counts)) return id;
   }
   return null;
 }

@@ -3,24 +3,34 @@ import type { VaultKeyring } from '../../utils/vaultKeyring';
 import { apiErrorText } from '../../api/cookieFetch';
 import { buildQuestionSubmission, decryptQuestionGroup, readQuestionDraft, type QuestionDraft, type QuestionGroup, type QuestionSubmission } from './multiQuestion';
 
+/** What a form holds. A caller that may unmount the form keeps this, so a half-filled or refused answer survives. */
+export type QuestionFormMemory = { draft: QuestionDraft; pending: QuestionSubmission | null; retryKey: string };
+
+export const newQuestionFormMemory = (): QuestionFormMemory => ({ draft: {}, pending: null, retryKey: crypto.randomUUID() });
+
 /** One source owns one draft and retry key. The parent keys this by conversation/source. */
-export default function MultiQuestionForm({ group, eligible, answered, vaultKey, debugPrefix, onSubmit }: {
+export default function MultiQuestionForm({ group, eligible, answered, vaultKey, debugPrefix, onSubmit, memory, otherLabel }: {
   group: QuestionGroup;
   eligible: boolean;
   answered?: boolean;
   vaultKey: VaultKeyring | null;
   debugPrefix: string;
   onSubmit: (submission: QuestionSubmission) => Promise<unknown>;
+  memory?: QuestionFormMemory;
+  /** Puts the typed answer behind a button with this label. */
+  otherLabel?: string;
 }) {
   const [resolved, setResolved] = useState<{ source: QuestionGroup; key: VaultKeyring | null; group: QuestionGroup } | null>(null);
-  const [draft, setDraft] = useState<QuestionDraft>({});
+  const [draft, setDraft] = useState<QuestionDraft>(memory?.draft ?? {});
+  const [typing, setTyping] = useState<readonly string[]>([]);
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
   const [stale, setStale] = useState(false);
   const inFlight = useRef(false);
-  const pending = useRef<QuestionSubmission | null>(null);
-  const retryKey = useRef(crypto.randomUUID());
+  const [kept] = useState(() => memory ?? newQuestionFormMemory());
+  const pending = useRef<QuestionSubmission | null>(kept.pending);
+  const retryKey = useRef(kept.retryKey);
   useEffect(() => {
     let current = true;
     decryptQuestionGroup(group, vaultKey).then((value) => {
@@ -35,11 +45,16 @@ export default function MultiQuestionForm({ group, eligible, answered, vaultKey,
   const frozen = sending || Boolean(pending.current);
 
   if (!plain) return <div role="status" data-debug-id={`${debugPrefix}-locked`} className="mt-3 text-sm text-muted">🔒 Unlock Vault to read these questions.</div>;
-  const change = (id: string, value: QuestionDraft[string]) => { setDraft((prev) => ({ ...prev, [id]: value })); setError(''); };
+  const change = (id: string, value: QuestionDraft[string]) => {
+    kept.draft = { ...kept.draft, [id]: value };
+    setDraft(kept.draft);
+    setError('');
+  };
   const submit = async () => {
     if (!interactive || inFlight.current) return;
     try {
       pending.current ||= buildQuestionSubmission(plain, draft, retryKey.current);
+      kept.pending = pending.current;
     } catch (err) { setError(apiErrorText(err)); return; }
     inFlight.current = true;
     setSending(true);
@@ -64,12 +79,15 @@ export default function MultiQuestionForm({ group, eligible, answered, vaultKey,
               onChange={() => change(q.id, { customText: '', optionIds: q.selection_mode === 'multiple' ? (value.optionIds.includes(o.id) ? value.optionIds.filter((id) => id !== o.id) : [...value.optionIds, o.id]) : [o.id] })} />
             <span className="min-w-0 whitespace-pre-wrap break-words">{o.label}</span>
           </label>)}
-          <label className="block space-y-1 text-sm text-muted">
+          {otherLabel && !value.customText && !typing.includes(q.id) ? (
+            <button type="button" data-debug-id={`${debugPrefix}-question-${q.id}-other`} onClick={() => setTyping((ids) => [...ids, q.id])}
+              className="min-h-11 rounded-lg border border-subtle px-3 py-2 text-left text-sm text-muted hover:text-primary">{otherLabel}</button>
+          ) : <label className="block space-y-1 text-sm text-muted">
             <span>Or write a custom answer</span>
             <textarea data-debug-id={`${debugPrefix}-question-${q.id}-custom`} value={value.customText} rows={2} maxLength={8192}
               onChange={(event) => change(q.id, { optionIds: [], customText: event.target.value })}
               className="min-h-11 w-full rounded-lg border border-subtle bg-canvas px-3 py-2 text-primary focus-visible:shadow-focus" />
-          </label>
+          </label>}
         </> : <div className="space-y-1 text-muted">
           <ul className="list-inside list-disc">{q.options.map((o) => <li key={o.id} className="whitespace-pre-wrap">{o.label}</li>)}</ul>
           {value.customText || value.optionIds.length ? <p className="whitespace-pre-wrap text-primary">Your answer: {value.customText || q.options.filter((o) => value.optionIds.includes(o.id)).map((o) => o.label).join(', ')}</p> : null}

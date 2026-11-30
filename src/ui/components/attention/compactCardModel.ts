@@ -33,13 +33,18 @@ export function cardChainId(item: AttentionItem): string {
   return item.context.chain_id || ('chain_id' in item.action_refs ? item.action_refs.chain_id : '') || '';
 }
 
+/** The group a memory shares a card with. One an agent has or returned stands alone, with its recommendation. */
+function memoryGroup(item: AttentionItem): string {
+  return item.kind === 'memory' && item.memory_group && !item.assignment ? cardChainId(item) || item.memory_group : '';
+}
+
 /** One entry per card, in the given order. Memories of one chain share a card; each keeps its own guard. */
 export function groupCards(items: readonly AttentionItem[]): AttentionItem[][] {
   const cards: AttentionItem[][] = [];
   const memories = new Map<string, AttentionItem[]>();
   for (const item of items) {
-    if (item.kind !== 'memory' || !item.memory_group) { cards.push([item]); continue; }
-    const key = cardChainId(item) || item.memory_group;
+    const key = memoryGroup(item);
+    if (!key) { cards.push([item]); continue; }
     const members = memories.get(key);
     if (members) members.push(item);
     else {
@@ -53,8 +58,8 @@ export function groupCards(items: readonly AttentionItem[]): AttentionItem[][] {
 
 /** Stays the same while a group loses members, so the shown card keeps its place. */
 export function cardKey(members: readonly AttentionItem[]): string {
-  const item = members[0];
-  return item.kind === 'memory' && item.memory_group ? `memory:${cardChainId(item) || item.memory_group}` : item.card_id;
+  const group = memoryGroup(members[0]);
+  return group ? `memory:${group}` : members[0].card_id;
 }
 
 export type CompactLink =
@@ -90,4 +95,17 @@ export function namedLinks(item: AttentionItem): CompactLink[] {
     if (links.length >= 3) break;
   }
   return links;
+}
+
+/** Where Open goes, when one of the card's links can go there too. */
+export function linkedSource(item: AttentionItem): string {
+  if (item.kind === 'task') return `task:${item.action_refs.task_id}`;
+  if (item.kind === 'message') return `chat:${item.action_refs.conversation_id}`;
+  if (item.kind === 'approval' && item.action_refs.task_id && cardChainId(item)) return `task:${item.action_refs.task_id}`;
+  return '';
+}
+
+/** The card already shows a link to this target, so no button repeats it. */
+export function linksTo(links: readonly CompactLink[], target: string): boolean {
+  return Boolean(target) && links.some((link) => `${link.kind}:${link.id}` === target);
 }

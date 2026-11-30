@@ -8,7 +8,7 @@ import { ATTENTION_RANGE_LABELS } from '../../services/attention/attentionPrefs'
 import { useAttentionError } from './AttentionErrorToast';
 import { useDialogA11y } from '../ui/composites/useDialogA11y';
 import { CompactAttentionCard, QuickReplies, useCardController } from './CompactAttentionCard';
-import { DECK_TABS, clampIndex, defaultTab, hideKey, mergePagedItems, nextLiveTab, stepIndex, swipeAxis, swipeDelta, tabCounts, tabOf, type DeckTab } from './attentionModel';
+import { DECK_TABS, clampIndex, defaultTab, hideKey, mergePagedItems, nextLiveTab, stepIndex, swipeAxis, swipeDelta, tabCounts, tabNeedsUser, tabOf, type DeckTab } from './attentionModel';
 import { cardKey, groupCards } from './compactCardModel';
 import { useAttentionPages } from './useAttentionPages';
 
@@ -372,7 +372,7 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
               <Icon name="check" size={28} />
               <p className="text-[15px] font-semibold text-primary">All clear</p>
               <p className="text-[12px] text-muted">
-                {DECK_TABS.some((t) => t.id !== tab && perTab[t.id] > 0) ? 'Nothing here. Another tab still has cards.' : 'Nothing in this time range needs you.'}
+                {DECK_TABS.some((t) => t.id !== tab && tabNeedsUser(t.id, perTab)) ? 'Nothing here. Another tab still has cards.' : tab === 'assigned' ? 'No agent has one of your cards in this time range.' : 'Nothing in this time range needs you.'}
               </p>
               {showOlder ? (
                 <button type="button" data-debug-id="attention-deck-show-older" className="text-[12px] text-warning underline" onClick={() => onRangeChange('all')}>
@@ -493,7 +493,7 @@ function DeckCard({ members, hiddenCards, open, panelRef, dockEl, onClose, onNot
       <QuickReplies card={card} keys className="justify-center px-4 pt-3" />
       {dockEl ? createPortal(
         <nav aria-label="Card actions" data-debug-id="attention-deck-dock" data-attention-dock className="mx-4 mb-4 flex justify-around rounded-[var(--radius-lg)] border border-subtle bg-surface-raised px-1 py-1.5">
-          {card.actions.filter((action) => !action.asButton).map((action) => (
+          {card.actions.filter((action) => !action.keyOnly).map((action) => (
             <button
               key={action.id}
               type="button"
@@ -501,11 +501,13 @@ function DeckCard({ members, hiddenCards, open, panelRef, dockEl, onClose, onNot
               data-debug-id={`attention-action-${action.id}`}
               title={`${action.label} (${action.key.toUpperCase()})`}
               aria-keyshortcuts={action.key.toUpperCase()}
+              data-recommended={action.recommended || undefined}
               onClick={action.run}
               className="relative flex min-h-11 min-w-0 flex-1 flex-col items-center gap-0.5 rounded-[var(--radius-md)] px-1 py-1 text-[11px] leading-tight text-muted hover:bg-surface hover:text-primary disabled:opacity-40"
             >
               <Icon name={action.icon} size={18} />
               <span className={action.tone === 'success' ? 'text-success' : action.tone === 'danger' ? 'text-danger' : undefined}>{action.label}</span>
+              {action.recommended ? <span className="text-[10px] text-warning">Recommended</span> : null}
               <span aria-hidden="true" className="absolute right-1 top-0.5 text-[9px] text-faint max-sm:hidden">{action.key.toUpperCase()}</span>
             </button>
           ))}
