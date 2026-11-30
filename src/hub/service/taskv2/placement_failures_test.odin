@@ -346,6 +346,11 @@ test_placement_names_stale_pinned_instance_runtime :: proc(t: ^testing.T) {
 	// The matcher raises the Start agent card naming the pinned runtime.
 	blocked := get_task(fx, string(task.task_id))
 	testing.expect(t, strings.contains(blocked.blocked_on_json, want) && strings.contains(blocked.blocked_on_json, `"model":"claude-retired-1"`) && !strings.contains(blocked.blocked_on_json, "claude-sonnet-5-5"), blocked.blocked_on_json)
+	// The card shows the error alone, without the pinned runtime before it.
+	selection, launch_err := agent.launch_selection_launchable(fx.svc.agent_service, inst)
+	domain.fleet_runtime_destroy(selection)
+	testing.expect(t, launch_err.message != "", "launch error")
+	expect_launch_error(t, fx, blocked, launch_error_line(launch_err.message))
 	// Diagnosis of the ready task (before a card, or after a retry) names it too.
 	ready := blocked
 	ready.state, ready.blocked_on_json = .Ready, ""

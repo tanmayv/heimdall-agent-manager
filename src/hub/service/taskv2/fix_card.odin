@@ -85,9 +85,39 @@ block_launch_error :: proc(raw: string) -> string {
 			error = strings.trim_space(error[:len(error)-len(suffix)])
 			break
 		}
-		return "" if error == NO_LAUNCH_ERROR else launch_error_line(error)
+		return "" if error == NO_LAUNCH_ERROR else launch_error_line(reason_error(error))
 	}
 	return ""
+}
+
+// reason_error drops the instance a reason of an older block starts with (see
+// Launch_Failure); "" when it says nothing more than that instance's status.
+@(private = "file")
+reason_error :: proc(text: string) -> string {
+	LEAD :: "instance inst_"
+	if !strings.has_prefix(text, LEAD) do return text
+	space := strings.index_byte(text[len(LEAD):], ' ')
+	if space < 0 do return text
+	rest := text[len(LEAD)+space+1:]
+	if rest == "was stopped by the user" do return "stopped by the user"
+	if strings.has_prefix(rest, "has no launchable runtime:") do return strings.trim_space(rest[len("has no launchable runtime:"):])
+	if strings.has_prefix(rest, "is pinned to ") {
+		BRIDGE :: "), which is no longer available on bridge "
+		at := strings.index(rest, BRIDGE)
+		if at < 0 do return text
+		rest = rest[at+len(BRIDGE):]
+		colon := strings.index(rest, ":")
+		if colon < 0 do return text
+		return strings.trim_space(strings.trim_suffix(rest[colon+1:], "; reconfigure the instance or run Fleet Apply"))
+	}
+	if rest != "is" && !strings.has_prefix(rest, "is ") do return text
+	rest = strings.trim_space(rest[len("is"):])
+	// One word of status, then the error when there is one.
+	end := 0
+	for end < len(rest) && (rest[end] >= 'a' && rest[end] <= 'z' || rest[end] == '_') do end += 1
+	if end == len(rest) do return ""
+	if rest[end] != ':' do return text
+	return strings.trim_space(rest[end+1:])
 }
 
 // launch_error_line makes an error one line of plain text: no invalid UTF-8, no

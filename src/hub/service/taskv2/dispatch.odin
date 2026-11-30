@@ -105,7 +105,7 @@ is_agent_not_running_block :: proc(raw: string) -> bool {
 	return kind == "agent_not_running" || kind == "dispatch"
 }
 
-block_ready_agent_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agent_id: string, placement_in: Placement, failure: string, cause := "") -> bool {
+block_ready_agent_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agent_id: string, placement_in: Placement, failure: Launch_Failure, cause := "") -> bool {
 	placement := placement_in
 	if instances, err := iface.agent_list_instances_by_chain(svc.agents, task.owner_user_id, string(task.chain_id)); err.code == .None {
 		for inst in instances {
@@ -124,8 +124,8 @@ block_ready_agent_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agen
 	if cause != "" do json_str(&waiting, "cause", cause)
 	json_str(&waiting, "provider", placement.provider)
 	json_str(&waiting, "model", placement.model)
-	json_str(&waiting, "reason", fmt.tprintf("Agent %s (%s/%s) on bridge %s is not running: %s", agent_id, placement.provider, placement.model, placement.bridge_id, failure))
-	json_str(&waiting, "launch_error", launch_error_line(failure))
+	json_str(&waiting, "reason", fmt.tprintf("Agent %s (%s/%s) on bridge %s is not running: %s", agent_id, placement.provider, placement.model, placement.bridge_id, failure.reason))
+	json_str(&waiting, "launch_error", launch_error_line(failure.error))
 	json_int(&waiting, "since_ms", now_ms(svc.clock))
 	p := json_begin()
 	json_raw(&p, "waiting_on", json_end(&waiting))
@@ -248,7 +248,7 @@ start_blocked_task_instance :: proc(svc: ^Service, auth: contracts.Auth_Context,
 	}
 	acted := false
 	if !started {
-		acted = block_ready_agent_in_uow(svc, &u, current, coord.agent_id, Placement{bridge_id = coord.bridge_id, provider = coord.provider, model = coord.model}, start_err.message)
+		acted = block_ready_agent_in_uow(svc, &u, current, coord.agent_id, Placement{bridge_id = coord.bridge_id, provider = coord.provider, model = coord.model}, launch_failure(start_err.message))
 	} else {
 		_, _, acted, err = record_event(svc, &u, current, actor_from_auth(auth), EV_ANSWERED, "{}")
 		match_scope_note_agent(task.chain_id, coord.agent_id)
