@@ -13,6 +13,9 @@ WITH snapshot AS (
 ), scoped AS MATERIALIZED (
 	SELECT card_id, kind, attention_since, snooze_until, attention_revision,
 		CASE
+			WHEN EXISTS (SELECT 1 FROM attention_assignments a
+				WHERE a.owner_user_id = cards.owner_user_id AND a.card_id = cards.card_id
+					AND a.status = 'assigned' AND (a.fix = 1 OR a.source_marker = coalesce(nullif(cards.source_marker, ''), cards.attention_since))) THEN 4
 			WHEN status = 'snoozed' AND (snooze_until = '' OR snooze_until > ?2) THEN 3
 			WHEN kind = 'task' AND attention_since < ?6 THEN 0
 			WHEN kind = 'task' OR (kind = 'message' AND attention_since < ?7)
@@ -32,7 +35,11 @@ WITH snapshot AS (
 			) ELSE json_extract(
 				CASE WHEN json_valid(action_refs_json) THEN action_refs_json ELSE '{}' END, '$.chain_id'
 			) END
-		) = ?4)
+		) = ?4 OR EXISTS (
+			SELECT 1 FROM attention_assignments a WHERE a.owner_user_id = ?1 AND a.card_id = cards.card_id
+				AND a.chain_id = ?4 AND a.status = 'assigned'
+				AND a.source_marker = coalesce(nullif(cards.source_marker, ''), cards.attention_since)
+		))
 		AND (?5 = '' OR coalesce(
 			json_extract(CASE WHEN json_valid(action_refs_json) THEN action_refs_json ELSE '{}' END, '$.agent_instance_id'),
 			json_extract(CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.holder_instance_id')
@@ -43,12 +50,14 @@ WITH snapshot AS (
 		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'memory'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'approval'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since < ?3),
-		count(*) FILTER (WHERE rank = 3)
+		count(*) FILTER (WHERE rank = 3),
+		count(*) FILTER (WHERE rank = 4)
 	FROM scoped
 ), keyed AS (
 	SELECT *, CASE WHEN rank = 3 THEN coalesce(nullif(snooze_until, ''), '~') ELSE attention_since END AS sort_at
 	FROM scoped
-	WHERE (rank = 3 AND ?9 IN ('', 'snoozed'))
+	WHERE (rank = 4 AND ?9 = 'assigned')
+		OR (rank = 3 AND ?9 IN ('', 'snoozed'))
 		OR (rank < 3 AND attention_since >= ?3 AND (?9 = '' OR kind = ?9))
 ), paged AS (
 	SELECT card_id, rank, sort_at FROM keyed
@@ -57,7 +66,7 @@ WITH snapshot AS (
 	ORDER BY rank, sort_at, card_id LIMIT ?13
 ), legacy_ranked AS (
 	SELECT card_id, rank, sort_at, row_number() OVER (
-		PARTITION BY CASE WHEN rank = 3 THEN 'snoozed' ELSE kind END
+		PARTITION BY CASE WHEN rank = 3 THEN 'snoozed' WHEN rank = 4 THEN 'assigned' ELSE kind END
 		ORDER BY sort_at, card_id
 	) AS position
 	FROM keyed WHERE ?15 > 0
@@ -68,7 +77,7 @@ WITH snapshot AS (
 ), page_status AS MATERIALIZED (
 	-- Compute the flag once per request, not once per returned card.
 	SELECT revision, (?14 >= 0 AND EXISTS (
-		SELECT 1 FROM keyed WHERE attention_revision > snapshot.revision
+		SELECT 1 FROM scoped WHERE attention_revision > snapshot.revision
 	)) AS restart
 	FROM snapshot
 )
@@ -120,8 +129,9 @@ attention_read_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, q: iface.
 		counts.approval = int(sqlite3_column_int64(stmt, 26))
 		counts.older = int(sqlite3_column_int64(stmt, 27))
 		counts.snoozed = int(sqlite3_column_int64(stmt, 28))
-		rev = sqlite3_column_int64(stmt, 29)
-		restart = sqlite3_column_int64(stmt, 30) != 0
+		counts.assigned = int(sqlite3_column_int64(stmt, 29))
+		rev = sqlite3_column_int64(stmt, 30)
+		restart = sqlite3_column_int64(stmt, 31) != 0
 		if column_text_unowned(stmt, 0) == "" do continue
 		c := card_from_stmt(stmt)
 		append(&out, iface.Attention_Page_Row{

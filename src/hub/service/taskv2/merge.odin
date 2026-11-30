@@ -41,7 +41,7 @@ Merge_Effect :: struct {
 // effect_merge_worktree queues the merge-back for a task that just became done.
 // No-op unless its work ran on a bridge whose chain directory gets worktrees.
 effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []domain.Task_Event, only_bridge := "") {
-	if u == nil || !PER_LEASE_WORKTREES_ENABLED do return
+	if u == nil || !PER_LEASE_WORKTREES_ENABLED || task_is_attention_recommendation(task) do return
 	if merge_queued(u, task.task_id) do return
 	if !workflow_merge_allowed(svc, task) do return
 	bridge_id := ""
@@ -420,6 +420,7 @@ git_directories_at :: proc(svc: ^Service, task: domain.Task, before_ms: i64 = 0)
 // caller's UoW rolls back and Done never commits without its snapshot.
 record_merge_snapshot :: proc(svc: ^Service, task: domain.Task) -> domain.Domain_Error {
 	if svc == nil || svc.repo == nil || !PER_LEASE_WORKTREES_ENABLED do return domain.Domain_Error{}
+	if task_is_attention_recommendation(task) do return append_merge_snapshot(svc, task, nil, false)
 	dirs, derr := git_directories_at(svc, task)
 	if derr.code != .None do return derr
 	return append_merge_snapshot(svc, task, dirs[:], false)

@@ -24,7 +24,7 @@ export type AttentionKind = 'message' | 'task' | 'memory' | 'agent_blocker';
 export type AttentionWireKind = AttentionKind | 'approval';
 
 /** total = message + task + memory + approval + agent_blocker (the bar pill); snoozed is separate and never in total. */
-export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; approval?: number; snoozed: number; agent_blocker: number };
+export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; approval?: number; snoozed: number; agent_blocker: number; assigned?: number };
 
 export type AttentionExcerpt = { author_name: string; body: string; at: string };
 
@@ -125,7 +125,26 @@ export type AttentionPlanRef = { label: string; task_id: string; attempt_no: num
 export type AttentionOption = { id: string; label: string; hint?: string };
 export type AttentionLink = { label: string; ref: string };
 
+/** Assign is recommendation-only, except a Fix card takes over the ticket. */
+export type AttentionAssignInput = {
+  request_id: string;
+  agent_id: string;
+  chain_id?: string;
+  new_instance?: { bridge_id: string; provider?: string; model?: string; provider_profile?: string };
+};
+
+export type AttentionAssignment = {
+  request_id: string;
+  status: 'assigned' | 'returned' | 'taken_back' | 'stopped' | 'cancelled';
+  agent_name: string;
+  work_task_id: string;
+  /** May be a sealed handoff summary. Use the existing vault display handling. */
+  recommendation?: string;
+  recommended_option_id?: string;
+};
+
 type AttentionItemBase = {
+  assignment?: AttentionAssignment;
   type?: 'approve' | 'answer' | 'allow' | 'fix';
   headline?: string;
   sealed_title?: string;
@@ -179,7 +198,7 @@ export type AttentionSummary = { since: AttentionRange; counts: AttentionCounts 
 export type AttentionResult = AttentionSummary & { items: AttentionItem[]; nextCursor: string; restartRequired: boolean };
 export type AttentionPageArgs = {
   since: AttentionRange;
-  kind?: AttentionWireKind | 'snoozed';
+  kind?: AttentionWireKind | 'snoozed' | 'assigned';
   view?: 'light';
   chainId?: string;
   instanceId?: string;
@@ -192,7 +211,7 @@ const EMPTY_COUNTS = EMPTY_ATTENTION_COUNTS;
 export function normalizeAttentionCounts(raw: any): AttentionCounts {
   const n = (v: any) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
   if (!raw || typeof raw !== 'object') return { ...EMPTY_COUNTS };
-  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), ...(raw.approval === undefined ? {} : { approval: n(raw.approval) }), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker) };
+  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), ...(raw.approval === undefined ? {} : { approval: n(raw.approval) }), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker), ...(raw.assigned === undefined ? {} : { assigned: n(raw.assigned) }) };
 }
 
 /** Legacy callers omit approval cards until they render the shared card component. */

@@ -12,7 +12,7 @@ import card_service "odin_test:hub/service/card"
 // time range, and a counts-only read for the always-visible bar. Served by the
 // card service; mounted on Card_Handlers.
 //
-//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|approval|agent_blocker|snoozed
+//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|approval|agent_blocker|snoozed|assigned
 //
 // agent_blocker items are live agent blockers (permission prompts / terminal
 // prompts) merged in at read time from the agent service's in-memory map.
@@ -107,6 +107,10 @@ write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Coun
 	strings.write_int(b, c.snoozed)
 	strings.write_string(b, `,"agent_blocker":`)
 	strings.write_int(b, c.agent_blocker)
+	if c.assigned > 0 {
+		strings.write_string(b, `,"assigned":`)
+		strings.write_int(b, c.assigned)
+	}
 	strings.write_byte(b, '}')
 }
 
@@ -215,6 +219,11 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 				strings.write_string(b, string(group))
 			}
 		}
+	}
+	if item.assignment.status != "" {
+		wire, _ := json.marshal(item.assignment, allocator=context.temp_allocator)
+		strings.write_string(b, `,"assignment":`)
+		strings.write_string(b, string(wire))
 	}
 	strings.write_byte(b, '}')
 }

@@ -90,6 +90,9 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 		}
 	}
 	inst := req.instance
+	if req.kind == domain.LEASE_KIND_WORK {
+		if ae := attention_assignment_holder_guard(svc, task, inst.agent_instance_id); ae.code != .None do return {}, false, ae
+	}
 	scope, scope_err := iface.fleet_scope_classify(svc.bridges, inst)
 	if scope_err.code != .None do return {}, false, scope_err
 	if scope != .Excluded {
@@ -602,7 +605,11 @@ drain_instance_terminal_probes :: proc(svc: ^Service) {
 	for id in pending {
 		defer delete(id, runtime.heap_allocator())
 		lease, leased, _ := iface.taskchain_get_lease_by_holder(svc.repo, id)
-		if !leased || lease.phase == domain.LEASE_PHASE_WAITING do continue
+		if !leased do continue
+		if lease.phase == domain.LEASE_PHASE_WAITING {
+			rows, err := iface.attention_assignment_list(svc.repo, lease.owner_user_id, .Work_Task, string(lease.task_id))
+			if err.code != .None || len(rows) == 0 || rows[0].instance_id != id do continue
+		}
 		inst, found, err := iface.agent_get_instance(svc.agents, id)
 		if !found || err.code != .None do continue
 		// An exit hint invalidates a recently cached alive observation. A
@@ -646,7 +653,6 @@ on_instance_terminal :: proc(svc: ^Service, instance_id: string, observed: ^doma
 	context.allocator = scratch_begin(&scratch)
 	defer scratch_end(&scratch)
 	retry_instance_ownership_stops(svc, instance_id)
-	if _, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, instance_id); !held do return
 	u, ok, _ := begin_uow(svc)
 	if !ok do return
 	if inst, found, _ := iface.agent_get_instance(svc.agents, instance_id); found {
@@ -664,28 +670,52 @@ on_instance_terminal :: proc(svc: ^Service, instance_id: string, observed: ^doma
 			}
 		}
 	}
-	acted := false
-	chain_id := domain.Task_Chain_ID("")
-	owner := domain.User_ID("")
-	if lease, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, instance_id); held && lease.phase != domain.LEASE_PHASE_WAITING &&
-	   (observed == nil || observed_lease_id == lease.lease_id) {
-		if absence != .not_observed && observed != nil && lease.confirmed_at != "" {
-			current, present, _ := iface.agent_get_instance(svc.agents, instance_id)
-			if !present || !agent.apply_observed_absent_projection(svc.agent_service, current, absence) {
-				_, _ = end_uow(svc, &u, false)
+	lease, held, lerr := iface.taskchain_get_lease_by_holder(svc.repo, instance_id)
+	if (!held && lerr.code != .None && lerr.code != .Not_Found) ||
+	   (observed != nil && held && observed_lease_id != lease.lease_id) {
+		_, _ = end_uow(svc, &u, false)
+		return
+	}
+	// A planned fleet restart of the holder is not a stop: it keeps both its
+	// claim and its assignment (agent_not_running_in_uow applies the same rule).
+	if inst, found, _ := iface.agent_get_instance(svc.agents, instance_id); held && found {
+		if protected, _ := fleet_runtime_operation(svc, inst); protected {
+			_, _ = end_uow(svc, &u, false)
+			return
+		}
+	}
+	if held && absence != .not_observed && observed != nil && lease.confirmed_at != "" {
+		current, present, _ := iface.agent_get_instance(svc.agents, instance_id)
+		if !present || !agent.apply_observed_absent_projection(svc.agent_service, current, absence) {
+			_, _ = end_uow(svc, &u, false)
+			return
+		}
+		effect_instance_changed(&u, instance_id)
+	}
+	assigned, aerr := attention_return_for_instance(svc, &u, instance_id)
+	if aerr.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return
+	}
+	// Returning an assignment may reclaim this lease, but it must not swallow
+	// an unrelated claim or touch a grant made after the terminal observation.
+	if held && lease.phase != domain.LEASE_PHASE_WAITING {
+		current, still_held, _ := iface.taskchain_get_lease_by_holder(svc.repo, instance_id)
+		if still_held && current.lease_id == lease.lease_id {
+			detail := "lease holder is no longer running"
+			if absence == .missing_from_pty_roster do detail = "lease holder is absent from the PTY roster and the verified process is gone"
+			if absence == .orphan_reaped do detail = "lease holder's orphaned process group was reaped"
+			result := agent_not_running_in_uow(svc, &u, lease, detail, confirmed_exit = observed != nil)
+			if result == .Failed { _, _ = end_uow(svc, &u, false); return }
+			if result == .Expired {
+				match_scope_note_instance(lease.chain_id, instance_id)
+				reconciled, _ := after_chain_change(svc, &u, lease.chain_id, lease.owner_user_id, .Instance_Terminal)
+				_, _ = end_uow(svc, &u, reconciled)
 				return
 			}
-			effect_instance_changed(&u, instance_id)
 		}
-		detail := "lease holder is no longer running"
-		if absence == .missing_from_pty_roster do detail = "lease holder is absent from the PTY roster and the verified process is gone"
-		if absence == .orphan_reaped do detail = "lease holder's orphaned process group was reaped"
-		acted = agent_not_running_in_uow(svc, &u, lease, detail, confirmed_exit = observed != nil) == .Expired
-		chain_id, owner = lease.chain_id, lease.owner_user_id
-		match_scope_note_instance(chain_id, instance_id)
 	}
-	if acted do acted, _ = after_chain_change(svc, &u, chain_id, owner, .Instance_Terminal)
-	_, _ = end_uow(svc, &u, acted)
+	_, _ = end_uow(svc, &u, assigned)
 }
 
 // on_instance_user_stopped (F4): a person stopped the holder. Called by the
@@ -700,9 +730,14 @@ on_instance_user_stopped :: proc(svc: ^Service, instance_id: string) {
 	defer scratch_end(&scratch)
 	u, ok, _ := begin_uow(svc)
 	if !ok do return
-	// Read the phase under the UoW lock: submit may have made it waiting.
+	// Capture the current lease before returning any assignment. An unrelated
+	// held lease still follows the normal user-stop path.
 	lease, held, err := iface.taskchain_get_lease_by_holder(svc.repo, instance_id)
-	if !held || err.code != .None { _, _ = end_uow(svc, &u, false); return }
+	if !held && err.code != .None && err.code != .Not_Found { _, _ = end_uow(svc, &u, false); return }
+	assigned, aerr := attention_return_for_instance(svc, &u, instance_id)
+	if aerr.code != .None { _, _ = end_uow(svc, &u, false); return }
+	current, still_held, _ := iface.taskchain_get_lease_by_holder(svc.repo, instance_id)
+	if !held || !still_held || current.lease_id != lease.lease_id { _, _ = end_uow(svc, &u, assigned); return }
 	if lease.phase == domain.LEASE_PHASE_WAITING {
 		task, found, _ := iface.taskchain_get_task(svc.repo, lease.task_id)
 		if !found { _, _ = end_uow(svc, &u, false); return }
@@ -717,9 +752,10 @@ on_instance_user_stopped :: proc(svc: ^Service, instance_id: string) {
 		_, _ = end_uow(svc, &u, deleted)
 		return
 	}
-	acted := expire_lease_in_uow(svc, &u, lease, EXPIRE_USER_STOPPED, Actor{kind = ACTOR_USER}) == .Expired
-	if acted do acted, _ = after_chain_change(svc, &u, lease.chain_id, lease.owner_user_id, .Instance_Terminal)
-	_, _ = end_uow(svc, &u, acted)
+	result := expire_lease_in_uow(svc, &u, lease, EXPIRE_USER_STOPPED, Actor{kind = ACTOR_USER})
+	commit := result == .Expired || (result == .Gone && assigned)
+	if result == .Expired do commit, _ = after_chain_change(svc, &u, lease.chain_id, lease.owner_user_id, .Instance_Terminal)
+	_, _ = end_uow(svc, &u, commit)
 }
 
 // Activity changes never renew or relinquish durable ownership.

@@ -2,7 +2,7 @@
 // answer before sending. Uses fetch keepalive when flushing on page exit, which
 // RTK mutations cannot do. Callers invalidate caches after success.
 import { apiUrl, cookieMutation } from '../../api/cookieFetch';
-import type { AttentionTaskRefs, PlacementRecoveryInput } from '../../api/endpoints/attention';
+import type { AttentionAssignInput, AttentionTaskRefs, PlacementRecoveryInput } from '../../api/endpoints/attention';
 import type { QuestionSubmission } from '../../components/chat/multiQuestion';
 import { taskCancelBody } from '../../api/taskCancel';
 
@@ -56,3 +56,9 @@ export const cancelTask = (refs: AttentionTaskRefs, keepalive: boolean) =>
 
 export const markConversationRead = (conversationId: string, keepalive: boolean) =>
   send(`/chats/${enc(conversationId)}/read`, 'POST', {}, keepalive);
+
+export const assignAttentionCard = (cardId: string, input: AttentionAssignInput, keepalive = false) =>
+  send(`/attention/${enc(cardId)}/assign`, 'POST', input, keepalive);
+
+export const takeBackAttentionCard = (cardId: string, requestId: string, keepalive = false) =>
+  send(`/attention/${enc(cardId)}/take-back`, 'POST', { request_id: requestId }, keepalive);

@@ -88,3 +88,59 @@ test_card_for_superseded_attempt_never_approves_the_new_one :: proc(t: ^testing.
 	reviews, _ := iface.taskchain_list_reviews_by_task(&h.tasks, tid, PH_OWNER)
 	testing.expect_value(t, len(reviews), 0)
 }
+
+@(test)
+test_attention_assignment_review_card_blocks_agent_not_owner :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "assign_card_task_review", in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory = &h.factory
+	h.engine.uow_factory = &h.factory
+	pm_seed_memory_fixtures(t, &h)
+	tid := ctx_review_task(t, &h, "task_assigned_review", 1, 2, "abc")
+	card, ok, err := ph_review_card(&h, tid, "")
+	if !testing.expect(t, ok, err.message) || !assignment_guard_fixture(t, &h, card, tid) do return
+	assignment_assert_card_denied(t, &h, card.card_id)
+	alias, alias_ok, alias_err := create_card(&h.svc, assignment_reviewer_token(), {
+		title="Same decision on a new card",
+		operations_json=`[{"op":"task.review","task_id":"task_assigned_review","attempt_no":1}]`,
+	})
+	if !testing.expect(t, alias_ok, alias_err.message) do return
+	assignment_assert_card_denied(t, &h, alias.card_id)
+	_, accepted, ae := accept_card(&h.svc, ph_auth(), card.card_id)
+	testing.expect(t, accepted, ae.message)
+	task, _, _ := iface.taskchain_get_task(&h.tasks, tid)
+	testing.expect_value(t, task.state, domain.Task_State.Done)
+}
+
+// An instance caller's failed reject runs in a rolled-back transaction, so it
+// neither retires the stale card nor announces a change. The owner's does both.
+@(test)
+test_attention_assignment_rolled_back_reject_is_not_announced :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "assign_card_stale_reject", in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory = &h.factory
+	pm_seed_memory_fixtures(t, &h)
+	_ = ctx_review_task(t, &h, "task_stale_reject", 2, 1, "new999")
+	card, ok, err := iface.card_create(&h.cards, {
+		card_id="crd_stale_reject", owner_user_id=PH_OWNER, title="Review", status=domain.CARD_STATUS_PENDING,
+		provider=domain.CARD_PROVIDER_TASK_VALIDATION, kind=domain.CARD_KIND_TASK,
+		attention_since="2026-10-16T00:00:00Z", created_at="2026-10-16T00:00:00Z", updated_at="2026-10-16T00:00:00Z",
+		operations_json=`[{"op":"task.review","task_id":"task_stale_reject","attempt_no":1}]`,
+		guard_json=`{"task_id":"task_stale_reject","expected_attempt":1}`, details_json="{}", action_refs_json="{}",
+	})
+	if !testing.expect(t, ok, err.message) do return
+	calls := 0
+	h.svc.card_changed = {ctx=&calls, changed=proc(ctx: rawptr, owner, kind: string) { (^int)(ctx)^ += 1 }}
+	_, rejected, re := reject_card(&h.svc, assignment_reviewer_token(), card.card_id, {summary="No"})
+	testing.expect(t, !rejected && re.code == .Conflict, re.message)
+	fresh, _ := ph_card(t, &h, card.card_id)
+	testing.expect_value(t, fresh.status, domain.CARD_STATUS_PENDING)
+	testing.expect_value(t, calls, 0)
+	_, rejected, re = reject_card(&h.svc, ph_auth(), card.card_id, {summary="No"})
+	testing.expect(t, !rejected && re.code == .Conflict, re.message)
+	fresh, _ = ph_card(t, &h, card.card_id)
+	testing.expect_value(t, fresh.status, domain.CARD_STATUS_RESOLVED)
+	testing.expect_value(t, calls, 1)
+}

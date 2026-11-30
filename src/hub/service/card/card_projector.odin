@@ -43,6 +43,8 @@ import jsonx "odin_test:lib/jsonx"
 //     source_marker is unchanged; a CHANGED marker (new source state) reactivates;
 //   - a snoozed card stays snoozed until its marker changes, then wakes early;
 //   - a system-retired (resolved) card comes back.
+// In the cards policy's delete mode, an archived chain's tickets and questions do
+// not qualify (card_source.odin).
 // A source that stops qualifying retires a live (pending/snoozed) card to
 // resolved and leaves a user-decided one alone, so accept can still write
 // accepted over a resolved row it caused itself.
@@ -83,6 +85,11 @@ attention_notifier_proc :: proc(ctx: rawptr, owner_user_id: string, source_kind:
 		ok, err = project_message_card(s, domain.User_ID(owner_user_id), source_id)
 	case contracts.ATTENTION_SOURCE_MEMORY:
 		ok, err = project_memory_card(s, domain.User_ID(owner_user_id), source_id)
+	case contracts.ATTENTION_SOURCE_ASSIGNMENT:
+		c, found, _ := iface.card_get(s.cards, domain.Card_ID(source_id))
+		kind := c.kind if found else ATTENTION_KIND_AGENT_BLOCKER
+		notify_card_changed(s, domain.User_ID(owner_user_id), kind)
+		return
 	case:
 		return
 	}
@@ -204,6 +211,11 @@ project_task_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, task_i
 	badge := ""
 	if found && task.owner_user_id == owner do kind, badge = task_user_attention(s, task)
 	qualifies := kind != .None
+	if qualifies {
+		archived, chain_err := cards_hidden_by_archive(s, owner, task.chain_id)
+		if chain_err.code != .None do return false, chain_err
+		qualifies = !archived
+	}
 	desired: domain.Card
 	if qualifies {
 		desired = build_task_card(s, task, kind, badge)
@@ -400,6 +412,11 @@ project_message_card :: proc(s: ^Card_Service, owner: domain.User_ID, agent_inst
 project_message_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, agent_instance_id: string, uow: ^iface.Unit_Of_Work) -> (bool, domain.Domain_Error) {
 	msg, found, other_unread, err := iface.attention_latest_actionable_message(s.attention_repo, owner, agent_instance_id)
 	if err.code != .None do return false, err
+	if found {
+		archived, chain_err := question_hidden_by_archive(s, msg)
+		if chain_err.code != .None do return false, chain_err
+		found = !archived
+	}
 	desired: domain.Card
 	if found do desired = build_message_card(s, msg, other_unread)
 	return apply_attention_projection(s, owner, attention_message_card_id(agent_instance_id), desired, found, uow)
@@ -615,6 +632,15 @@ apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid:
 				return true, domain.Domain_Error{}
 			}
 			continue // someone inserted it first: re-read and reconcile
+		}
+		// A Fix clears the source block to allow dispatch. Keep its existing
+		// card in Assigned until submission, stop or Take back closes the receipt.
+		if a, open, err := attention_lookup_assignment(s, owner, existing); err.code != .None {
+			return false, err
+		} else if open && a.fix && a.status == "assigned" {
+			work, found, err := iface.taskchain_get_task(s.taskchains.repo, a.work_task_id)
+			if !found && err.code != .Not_Found do return false, err
+			if found && !domain.task_state_is_terminal(work.state) do return true, {}
 		}
 		next, write := next_attention_card_state(existing, desired, qualifies, now)
 		if !write do return true, domain.Domain_Error{}

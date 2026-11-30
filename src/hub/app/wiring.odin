@@ -721,7 +721,10 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	card_service.init_attention(&graph.cards, &graph.repos.attention)
 	graph.retention = retention_service.Worker{uow_factory = &graph.uow_factory, clock = &graph.clock}
 	retention_service.register(&graph.retention, card_service.card_retention_policy(&graph.cards))
+	card_service.init_source_cleanup(&graph.cards, &graph.retention)
 	if retention_ok, retention_err := retention_service.apply_modes(&graph.retention, config.retention_modes); !retention_ok do return false, retention_err
+	graph.taskchains.card_source = card_service.card_source_hook(&graph.cards)
+	graph.content.card_source = card_service.card_source_hook(&graph.cards)
 	taskchain_service.set_attention_notifier(&graph.taskchains, &graph.cards.attention_notifier)
 	// The task engine re-projects the attention card of every task an event touched.
 	graph.task_engine.attention = &graph.cards.attention_notifier
@@ -1314,6 +1317,9 @@ register_routes :: proc(graph: ^App_Graph) {
 	// Cards API
 	http.router_add(&graph.router, "GET", "/api/v1/attention", rawptr(&graph.card_handlers), http.attention_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/attention/summary", rawptr(&graph.card_handlers), http.attention_summary_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/attention/*/assign", rawptr(&graph.card_handlers), http.attention_assign_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/attention/*/take-back", rawptr(&graph.card_handlers), http.attention_take_back_handler)
+
 	http.router_add(&graph.router, "GET", "/api/v1/cards", rawptr(&graph.card_handlers), http.list_cards_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/cards", rawptr(&graph.card_handlers), http.create_card_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/cards/*", rawptr(&graph.card_handlers), http.get_card_handler)

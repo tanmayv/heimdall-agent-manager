@@ -177,6 +177,17 @@ test_attention_gate_prompt_fallback_and_hidden_pin_staleness :: proc(t: ^testing
 	testing.expect_value(t, legacy.items[0].ask.gist[0], "Try a limited rollout first.")
 	testing.expect_value(t, legacy.items[0].ask.links[0].label, "Ticket")
 
+	pm_seed_memory_fixtures(t, &h)
+	if assignment_guard_fixture(t, &h, legacy.items[0].card, gate.task_id) {
+		assignment_assert_card_denied(t, &h, legacy.items[0].card.card_id)
+		rows, _ := iface.attention_assignment_list(&h.tasks, PH_OWNER, .Card, string(legacy.items[0].card.card_id))
+		if testing.expect_value(t, len(rows), 1) {
+			row := rows[0]
+			row.status = "taken_back"
+			testing.expect_value(t, h.tasks.assignments.update(h.tasks.ctx, row).code, domain.Error_Code.None)
+		}
+	}
+
 	for i in 0..<4 {
 		source := ph_task(fmt.tprintf("task_plan_%d", i), .Completed, ph_ago(0))
 		source.attempt_no = 1

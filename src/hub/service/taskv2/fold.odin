@@ -296,6 +296,28 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			v.done = false
 			v.last_release = .Reopened
 			v.blocked_on_json = human_block("merge_conflict", ev.ts_ms)
+		case EV_ATTENTION_FIX_TAKEN:
+			if v.cancelled || v.done do continue
+			// A takeover starts fresh, without spending the budget, but must not
+			// settle the ticket or touch its reviewer/approval contract.
+			v.in_review = false
+			v.blocked_on_json = ""
+			v.oscillating = false
+			v.budget_exhausted = false
+			v.last_release = .Replaced
+		case EV_ATTENTION_FIX_RESTORED:
+			if v.cancelled || v.done do continue
+			v.blocked_on_json, _ = raw_object_field(ev.payload_json, "waiting_on")
+			// A replacement that switched away left a handoff. The original
+			// assignee starts its own attempt, not a continuation of that one.
+			if v.last_release == .Handoff do v.last_release = .Replaced
+			// A waiting reservation can restore the same review attempt. Once a
+			// replacement actually starts, never expose its unsubmitted work to
+			// the earlier attempt's review gate.
+			prior := jsonx.extract_int(ev.payload_json, "previous_attempt", -1, true)
+			v.in_review = prior == v.attempt_no && payload_bool(ev.payload_json, "in_review")
+			v.budget_exhausted = payload_bool(ev.payload_json, "budget_exhausted")
+			v.oscillating = payload_bool(ev.payload_json, "oscillating")
 		case EV_ANSWERED:
 			// While recovering only the recovery task (or its cancellation)
 			// settles the ticket; an answer never bypasses it.
