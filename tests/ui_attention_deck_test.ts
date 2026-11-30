@@ -142,7 +142,7 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   const root = createRoot(dom.window.document.getElementById('root')!);
   function TrayFixture() {
     const page = useActionTrayItems({ chainId: 'chain_secret_id', agentInstanceId: 'inst_other' }, { scheduler });
-    return React.createElement(ActionTray, { ...page, mobile: true, onShowComposer: () => {}, onStartMode: () => {}, scheduler });
+    return React.createElement(ActionTray, { ...page, mobile: true, onCollapse: () => {}, scheduler });
   }
   const render = (open: boolean) => root.render(React.createElement(Provider, { store }, opts.tray ? React.createElement(TrayFixture) : React.createElement(AttentionDeck, {
     open, onClose: () => { closedCount += 1; }, scheduler, nowMs: NOW,
@@ -587,4 +587,29 @@ test('a memory pick leaves the group open and refreshes after a partial batch su
     assert.match(h.text(), /Remember pick-a/);
     assert.doesNotMatch(h.text(), /Remember pick-b/);
   }, { acceptFailures: 1 });
+});
+
+test('an action approval card renders safely with a context link and no dead controls', async () => {
+  const approval = { card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Save crd_approval to memory', gist: ['Keeps the rule for later work.'],
+    operations: [{ op: 'memory.approve', label: 'Approve' }], operation_labels: ['Approve a memory'], status: 'pending', urgency: 'warn', details: { payload: 'raw_payload' },
+    action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_approval' }, context: { chain_id: 'chain_secret_id', chain_title: 'Attention work' } };
+  for (const tray of [false, true]) {
+    await withDeck([approval], async (h) => {
+      assert.match(h.text(), /Save to memory.*Keeps the rule for later work/);
+      assert.doesNotMatch(h.text(), /raw_payload|memory\.approve|crd_approval|task_secret|chain_secret/);
+      assert.equal(h.q('[data-debug-id="attention-card-crd_approval-open-context"]').getAttribute('href'), '#/chains/chain_secret_id/tasks/task_secret_approval');
+      assert.equal(h.q('[data-debug-id="attention-card-crd_approval"]').querySelectorAll('button').length, 0);
+    }, { tray });
+  }
+});
+
+test('a ticket question linked to a live chat message sends the user to that chat instead of a refused task answer', async () => {
+  const linked = taskItem('linked', { type: 'answer', headline: 'Which approach?', primary_op: 'task.answer',
+    action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_linked', block_id: 'b1', conversation_id: 'chat_secret_id', message_id: 'msg_secret_id', agent_instance_id: 'inst_asker' } });
+  await withDeck([linked], async (h) => {
+    assert.equal(button(h, 'Answer'), undefined);
+    await click(h, 'Open chat to answer');
+    assert.equal(h.dom.window.location.hash, '#/conversations/inst_asker');
+    assert.equal(h.hits.some((hit) => hit.startsWith('POST')), false);
+  });
 });

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Button, Icon, Menu, Modal, ModalBody, ModalFooter } from '@ui';
-import type { AttentionBlockerItem, AttentionItem, AttentionMessageItem, AttentionPlanRef, AttentionTaskItem } from '../../api/endpoints/attention';
+import type { AttentionBlockerItem, AttentionItem, AttentionMessageItem, AttentionPlanRef } from '../../api/endpoints/attention';
 import { chatEndpoints, extractMessageArtifactIds, useFetchConversationMessagesQuery, useMarkConversationReadMutation, useSendConversationMessageMutation } from '../../api/endpoints/chats';
 import { useGetAgentBlockersQuery, useResolveAgentBlockerMutation } from '../../api/endpoints/extension';
 import { useFetchTaskFacetQuery } from '../../api/endpoints/tasks';
@@ -22,7 +22,6 @@ import { BLOCKER_RESOLVE_CONFIRM_MS } from './AgentBlockerCard';
 import { AttentionComposer, type ComposerSubmit } from './AttentionComposer';
 import { hideKey } from './attentionModel';
 import { cardChainId, cardGist, cardText, namedLinks, type CompactLink } from './compactCardModel';
-import type { TrayModeKind } from './actionTrayModel';
 
 const REASONS = ['Clarify the recommendation', 'Address the risks', 'Provide more evidence'];
 const chip = 'inline-flex min-h-9 max-w-full items-center gap-1 rounded-full border border-subtle px-3 text-[13px] font-medium text-accent hover:bg-neutral-soft';
@@ -156,11 +155,10 @@ function BlockerInput({ item, expanded, onToggle, onOpen, blocker, loading, debu
 }
 
 /** The same card, actions and inline image affordances in either surface. */
-export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMode, now }: {
+export function CompactAttentionCard({ members, scheduler, onNavigate, now }: {
   members: AttentionItem[];
   scheduler: ActionScheduler;
   onNavigate?: () => void;
-  onStartMode?: (mode: TrayModeKind, item: AttentionTaskItem) => void;
   now: number;
 }) {
   const item = members[0];
@@ -209,6 +207,13 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
   const shots = [...new Set([...shotRefs, ...attachments].filter((id): id is string => typeof id === 'string' && /^art_[a-z0-9_-]+$/i.test(id)))].slice(0, 3);
   const kind = item.type ?? (item.kind === 'agent_blocker' ? 'allow' : item.kind === 'message' ? 'answer' : item.kind === 'memory' ? 'approve' : 'fix');
   const links = namedLinks(item);
+  // While the linked message is live its chat controls are the only answer control.
+  const linkedChat = task?.action_refs.message_id && task.action_refs.agent_instance_id ? task.action_refs : null;
+  const approvalContext = item.kind === 'approval' ? item.action_refs : null;
+  const approvalHref = approvalContext ? buildRouteHash(
+    approvalContext.task_id && chain ? `/chains/${encodeURIComponent(chain)}/tasks/${encodeURIComponent(approvalContext.task_id)}` :
+      approvalContext.agent_instance_id ? `/conversations/${encodeURIComponent(approvalContext.agent_instance_id)}` :
+      chain ? `/chains/${encodeURIComponent(chain)}` : '/library', '') : '';
   const setDialog = (next: Panel) => { setOther(false); setPanel(next); setError(''); if (next === 'changes') setChangesAttempt(reviewAttempt); };
   const invalidate = (refreshAttention = false) => dispatch(heimdallApi.util.invalidateTags([
     { type: 'Cards', id: 'LIST' }, { type: 'Task', id: 'LIST' }, { type: 'Chain', id: 'LIST' },
@@ -257,7 +262,9 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
       if (!targetChain) { setError('This ticket is unavailable.'); return; }
       goto(`/chains/${encodeURIComponent(targetChain)}/tasks/${encodeURIComponent(link.id)}`, item.reason === 'placement' && task?.action_refs.task_id === link.id ? 'placement=1' : '');
     } else if (link.kind === 'chat') {
-      if (message?.action_refs.conversation_id === link.id && message.action_refs.agent_instance_id) { openSource(); return; }
+      const agentInstanceId = message?.action_refs.conversation_id === link.id ? message.action_refs.agent_instance_id :
+        task?.action_refs.conversation_id === link.id ? task.action_refs.agent_instance_id : undefined;
+      if (agentInstanceId) { goto(`/conversations/${encodeURIComponent(agentInstanceId)}`); return; }
       try {
         const { conversation } = await dispatch(chatEndpoints.endpoints.fetchConversation.initiate({ conversationId: link.id }, { subscribe: false })).unwrap();
         const instance = conversation?.agent_instance_id || conversation?.agentInstanceId;
@@ -342,14 +349,15 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
             <Button disabled={busy || reviewAttempt === undefined} data-debug-id={`${debug}-changes`} onClick={() => setDialog('changes')}>Request changes</Button>
           </>
         ) : null}
-        {task && (kind === 'answer' || (kind === 'fix' && item.primary_op === 'task.answer')) ? (
-          <Button variant="primary" disabled={busy} data-debug-id={`${debug}-answer`} onClick={() => onStartMode ? onStartMode('answer', task) : setDialog('answer')}>{kind === 'fix' ? 'Give instructions' : 'Answer'}</Button>
+        {task && !linkedChat && (kind === 'answer' || (kind === 'fix' && item.primary_op === 'task.answer')) ? (
+          <Button variant="primary" disabled={busy} data-debug-id={`${debug}-answer`} onClick={() => setDialog('answer')}>{kind === 'fix' ? 'Give instructions' : 'Answer'}</Button>
         ) : null}
         {task && kind === 'fix' && item.primary_op === 'agent.start' ? (
           <Button variant="primary" disabled={busy} data-debug-id={`${debug}-start`} onClick={() => void run(() => acceptCard(item.card_id, false, { expected_block: task.action_refs.block_id }))}>Start agent</Button>
         ) : null}
         {task && item.reason === 'placement' ? <Button data-debug-id={`${debug}-placement`} onClick={openSource}>Open ticket to repair</Button> : null}
-        {message ? (
+        {linkedChat ? <Button data-debug-id={`${debug}-open-question`} onClick={() => goto(`/conversations/${encodeURIComponent(linkedChat.agent_instance_id!)}`)}>Open chat to answer</Button> : null}
+        {message && item.question_group ? <Button data-debug-id={`${debug}-open-question`} onClick={openSource}>Open chat to answer</Button> : message ? (
           <>
             {messageChoices.map((option, i) => <MessageChoice key={i} option={option} index={i} debug={debug} busy={busy} onChoose={() => choose(option)} />)}
             <Button disabled={busy} data-debug-id={`${debug}-reply`} onClick={() => messageActive ? setDialog('reply') : openSource()}>{messageChoices.length ? 'Other…' : messageActive ? 'Reply' : 'Open chat'}</Button>
@@ -367,7 +375,8 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
             <Button disabled={busy} data-debug-id={`${debug}-deny`} onClick={() => decide('deny')}>Deny</Button>
           </>
         ) : <Button data-debug-id={`${debug}-terminal`} onClick={openSource}>{item.reason === 'startup' ? 'Open agent' : 'Open terminal'}</Button> : null}
-        <div className="ml-auto"><Menu align="end" label="More actions" open={menu} onOpenChange={setMenu} trigger={
+        {approvalContext ? <a href={approvalHref} data-debug-id={`${debug}-open-context`} className={chip} onClick={onNavigate}>Open {approvalHref.endsWith('/library') ? 'library' : 'context'}</a> : null}
+        {!approvalContext ? <div className="ml-auto"><Menu align="end" label="More actions" open={menu} onOpenChange={setMenu} trigger={
           <button type="button" aria-label="More actions" data-debug-id={`${debug}-more`} className="ml-auto grid h-10 w-10 place-items-center rounded-full text-muted hover:bg-neutral-soft">
             <Icon name="more-horizontal" size={19} />
           </button>
@@ -375,7 +384,7 @@ export function CompactAttentionCard({ members, scheduler, onNavigate, onStartMo
           {item.kind !== 'agent_blocker' ? <Menu.Item data-debug-id={`${debug}-snooze`} onClick={() => { setMenu(false); setDialog('snooze'); }}>Snooze…</Menu.Item> : null}
           <Menu.Item data-debug-id={`${debug}-open`} onClick={() => { setMenu(false); if (grouped) setDialog('memories'); else openSource(); }}>Open {task ? 'ticket' : item.kind === 'memory' ? 'memory' : 'chat'}</Menu.Item>
           {task ? <Menu.Item data-debug-id={`${debug}-cancel`} onClick={() => { setMenu(false); setDialog('cancel'); }}>Cancel ticket…</Menu.Item> : null}
-        </Menu></div>
+        </Menu></div> : null}
       </div>
       {error && !panel ? <p role="alert" className="text-sm text-danger">{error}</p> : null}
 

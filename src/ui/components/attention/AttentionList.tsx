@@ -1,18 +1,16 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import { Button } from '@ui';
-import type { AttentionItem, AttentionTaskItem } from '../../api/endpoints/attention';
+import type { AttentionItem } from '../../api/endpoints/attention';
 import type { ActionScheduler } from '../../services/attention/actionScheduler';
 import { CompactAttentionCard, CardName } from './CompactAttentionCard';
 import { hideKey } from './attentionModel';
 import { stackAttention } from './compactCardModel';
-import type { TrayModeKind } from './actionTrayModel';
 
-export function AttentionList({ items, scheduler, now, onNavigate, onStartMode, next, paging, pageError, empty = 'Nothing needs your attention.' }: {
+export function AttentionList({ items, scheduler, now, onNavigate, next, paging, pageError, empty = 'Nothing needs your attention.' }: {
   items: AttentionItem[];
   scheduler: ActionScheduler;
   now: number;
   onNavigate?: () => void;
-  onStartMode?: (mode: TrayModeKind, item: AttentionTaskItem) => void;
   next?: () => void;
   paging?: boolean;
   pageError?: boolean;
@@ -30,7 +28,7 @@ export function AttentionList({ items, scheduler, now, onNavigate, onStartMode, 
           <ul className="space-y-3">
             {stack.cards.map((members) => (
               <li key={members[0].memory_group ? `memory:${members[0].memory_group}` : members[0].card_id}>
-                <CompactAttentionCard members={members} scheduler={scheduler} now={now} onNavigate={onNavigate} onStartMode={onStartMode} />
+                <CompactAttentionCard members={members} scheduler={scheduler} now={now} onNavigate={onNavigate} />
               </li>
             ))}
           </ul>

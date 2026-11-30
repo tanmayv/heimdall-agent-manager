@@ -1,12 +1,9 @@
-// Chat-pane action tray (REQ-AT-1/6/7): which task items a conversation shows,
-// and the tray <-> composer toggle state.
+// Chat-pane action tray: the cards it renders and their in-place actions.
 //
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_action_tray_test.ts
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-
-const tray = await import('../src/ui/components/attention/actionTrayModel.ts');
 
 function taskItem(id: string, details: any = {}, extra: any = {}): any {
   return {
@@ -43,69 +40,6 @@ test('review tray shows no verification surface, even for legacy verify records'
   store.dispatch(tasksApi.util.resetApiState());
 });
 
-test('toggle: items show the tray; Composer switches to the composer; the pill switches back', () => {
-  let s = tray.trayReducer(tray.INITIAL_TRAY_STATE, { type: 'items', ids: ['a', 'b'], draftEmpty: true });
-  assert.equal(tray.trayVisible(s, 2), true);
-  assert.equal(tray.needYouPillVisible(s, 2), false);
-  s = tray.trayReducer(s, { type: 'show_composer' });
-  assert.equal(tray.trayVisible(s, 2), false);
-  assert.equal(tray.needYouPillVisible(s, 2), true);
-  s = tray.trayReducer(s, { type: 'show_items' });
-  assert.equal(tray.trayVisible(s, 2), true);
-});
-
-test('toggle: no items means no tray and no pill, whatever the view', () => {
-  const s = tray.trayReducer(tray.INITIAL_TRAY_STATE, { type: 'items', ids: [], draftEmpty: true });
-  assert.equal(tray.trayVisible(s, 0), false);
-  assert.equal(tray.needYouPillVisible(s, 0), false);
-});
-
-test('toggle: a mode borrows the composer (no tray, no pill); sending or cancelling returns to the items', () => {
-  let s = tray.trayReducer(tray.INITIAL_TRAY_STATE, { type: 'items', ids: ['a', 'b'], draftEmpty: true });
-  s = tray.trayReducer(s, { type: 'start_mode', kind: 'answer', cardId: 'a' });
-  assert.deepEqual(s.mode, { kind: 'answer', cardId: 'a' });
-  assert.equal(tray.trayVisible(s, 2), false);
-  assert.equal(tray.needYouPillVisible(s, 2), false);
-  const sent = tray.trayReducer(s, { type: 'mode_sent' });
-  assert.equal(sent.mode, null);
-  assert.equal(tray.trayVisible(sent, 1), true);
-  const cancelled = tray.trayReducer(s, { type: 'cancel_mode' });
-  assert.equal(cancelled.mode, null);
-  assert.equal(tray.trayVisible(cancelled, 2), true);
-});
-
-test('toggle: the moded card leaving (answered elsewhere) drops the mode', () => {
-  let s = tray.trayReducer(tray.INITIAL_TRAY_STATE, { type: 'items', ids: ['a', 'b'], draftEmpty: true });
-  s = tray.trayReducer(s, { type: 'start_mode', kind: 'answer', cardId: 'a' });
-  s = tray.trayReducer(s, { type: 'items', ids: ['b'], draftEmpty: true });
-  assert.equal(s.mode, null);
-  assert.equal(tray.trayVisible(s, 1), true);
-});
-
-test('toggle: a NEW item takes the dock back unless the user is typing; known items do not', () => {
-  let s = tray.trayReducer(tray.INITIAL_TRAY_STATE, { type: 'items', ids: ['a'], draftEmpty: true });
-  s = tray.trayReducer(s, { type: 'show_composer' });
-  // Same ids again (a refetch): the user's choice stands.
-  s = tray.trayReducer(s, { type: 'items', ids: ['a'], draftEmpty: true });
-  assert.equal(s.view, 'composer');
-  // A new one while typing: the composer stays.
-  const typing = tray.trayReducer(s, { type: 'items', ids: ['a', 'b'], draftEmpty: false });
-  assert.equal(typing.view, 'composer');
-  // The same new one when not typing: the tray.
-  const idle = tray.trayReducer(s, { type: 'items', ids: ['a', 'b'], draftEmpty: true });
-  assert.equal(idle.view, 'items');
-  // A mode is never interrupted by a new item.
-  let m = tray.trayReducer(s, { type: 'start_mode', kind: 'answer', cardId: 'a' });
-  m = tray.trayReducer(m, { type: 'items', ids: ['a', 'c'], draftEmpty: true });
-  assert.deepEqual(m.mode, { kind: 'answer', cardId: 'a' });
-});
-
-test('trayReducer returns the same state when nothing changed (no re-render loop)', () => {
-  const s = tray.trayReducer(tray.INITIAL_TRAY_STATE, { type: 'items', ids: ['a'], draftEmpty: true });
-  assert.equal(tray.trayReducer(s, { type: 'items', ids: ['a'], draftEmpty: true }), s);
-  assert.equal(tray.trayReducer(s, { type: 'show_items' }), s);
-});
-
 test('chat tray Start agent stays visible with an inline failure and retry', async () => {
   const React = await import('react');
   const { act } = React;
@@ -136,7 +70,7 @@ test('chat tray Start agent stays visible with an inline failure and retry', asy
   const q = (id: string) => dom.window.document.querySelector('[data-debug-id="' + id + '"]') as HTMLElement | null;
   try {
     await act(async () => { root.render(React.createElement(Provider, { store, children: React.createElement(ActionTray, {
-      items: [item], scheduler: createActionScheduler(), mobile: true, onShowComposer: () => {}, onStartMode: () => { throw new Error('Start must not borrow composer'); },
+      items: [item], scheduler: createActionScheduler(), mobile: true, onCollapse: () => {},
     }) })); });
     assert.ok(q('attention-card-crd_start-start'));
     assert.equal(q('action-tray-answer'), null);

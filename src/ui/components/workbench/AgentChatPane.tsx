@@ -13,7 +13,7 @@ import React, {
   useEffect,
   useLayoutEffect,
   useMemo,
-  useReducer,
+  useId,
   useRef,
   useState,
 } from 'react';
@@ -180,16 +180,8 @@ import { groupTranscriptMessages, isAgentStartMessage } from '../chat/transcript
 import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
-import { appendArtifactLinks } from '../../utils/artifactUpload';
-import { CardName } from '../attention/CompactAttentionCard';
-import { ActionTray, NeedYouPill, useActionTrayItems, useSendTrayMode } from '../attention/ActionTray';
-import {
-  INITIAL_TRAY_STATE,
-  TRAY_MODE_COPY,
-  needYouPillVisible,
-  trayReducer,
-  trayVisible,
-} from '../attention/actionTrayModel';
+import { ActionTray, NeedYouPill, useActionTrayItems } from '../attention/ActionTray';
+import { useLiveChatQuestion } from '../attention/useLiveChatQuestion';
 
 export const COMPOSER_DRAFT_KEY = 'heimdall:composer:draft';
 
@@ -1172,43 +1164,6 @@ export function AgentChatPane({
     [routeInstanceId, canPersistPlainDraft],
   );
 
-  // REQ-AT-1: task items waiting on the user in this conversation (its chain, or
-  // the agent instance without one) replace the composer with the action tray.
-  // A ticket answer borrows the composer with its own draft
-  // (`trayDraft`), so the persisted chat draft is never touched.
-  const { items: trayItemList, next: trayNext, paging: trayPaging, pageError: trayPageError } = useActionTrayItems(
-    { chainId, agentInstanceId },
-    { skip: isAuxSubagent || !agentInstanceId },
-  );
-  const [trayState, dispatchTray] = useReducer(trayReducer, INITIAL_TRAY_STATE);
-  const [trayDraft, setTrayDraft] = useState('');
-  const quotedTrayDrafts = useRef(new Map<string, string>());
-  useEffect(() => { quotedTrayDrafts.current.clear(); }, [quoteEpoch, quoteVaultKey]);
-  const [trayNotice, setTrayNotice] = useState('');
-  const sendTrayMode = useSendTrayMode();
-  const trayItemIds = useMemo(() => trayItemList.map((item) => item.card_id), [trayItemList]);
-  const trayItemIdsKey = trayItemIds.join('\n');
-  const draftEmpty = !draft.trim() && quotes.length === 0;
-  useEffect(() => {
-    dispatchTray({ type: 'items', ids: trayItemIds, draftEmpty });
-  }, [trayItemIdsKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  const trayMode = trayState.mode;
-  // Only task items borrow the composer (agent blockers act in place).
-  const trayModeFound = trayMode
-    ? trayItemList.find((item) => item.card_id === trayMode.cardId)
-    : undefined;
-  const trayModeItem = trayModeFound?.kind === 'task' ? trayModeFound : undefined;
-  const showTray = trayVisible(trayState, trayItemList.length);
-  useEffect(() => {
-    if (!trayNotice) return;
-    const id = setTimeout(() => setTrayNotice(''), 3500);
-    return () => clearTimeout(id);
-  }, [trayNotice]);
-  // Leaving a mode clears its draft.
-  useEffect(() => {
-    if (!trayMode) setTrayDraft('');
-  }, [trayMode]);
-
   // Context surfaces (files, terminal, ...) open as tabs in the aux dock.
   const openAux = useCallback(
     (content: AuxContent, auxTitle?: string) => {
@@ -1227,9 +1182,6 @@ export function AgentChatPane({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     if (!quoteFocusRevision) return;
-    // Quote explicitly opens normal chat; preserve a borrowed task answer for re-entry.
-    if (trayMode) quotedTrayDrafts.current.set(trayMode.kind + ':' + trayMode.cardId, trayDraft);
-    dispatchTray({ type: 'show_composer' });
     const frame = requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
     return () => cancelAnimationFrame(frame);
   }, [quoteFocusRevision]);
@@ -1262,13 +1214,12 @@ export function AgentChatPane({
   // Mirrors updateFilePickerPending as render state: the native file chooser holds the
   // morphing composer open until it reports a choice or a cancel.
   const [filePickerOpen, setFilePickerOpen] = useState(false);
-  const updateBlockers = useRef({ attachments, trayDraft, quotes, trayModeItem, voiceActive: voice.active });
-  updateBlockers.current = { attachments, trayDraft, quotes, trayModeItem, voiceActive: voice.active };
+  const updateBlockers = useRef({ attachments, quotes, voiceActive: voice.active });
+  updateBlockers.current = { attachments, quotes, voiceActive: voice.active };
   useEffect(() => desktopUpdatePreparation.register({
     blocked: () => sendingRef.current || (!canPersistPlainDraft && Boolean(updateDraftRef.current.trim()))
       || updateFilePickerPending.current || updateBlockers.current.attachments.length > 0
-      || updateBlockers.current.voiceActive || updateBlockers.current.quotes.length > 0 || Boolean(updateBlockers.current.trayModeItem) || Boolean(updateBlockers.current.trayDraft.trim())
-      || [...quotedTrayDrafts.current.values()].some(value => Boolean(value.trim())),
+      || updateBlockers.current.voiceActive || updateBlockers.current.quotes.length > 0,
     flush: () => {
       if (!canPersistPlainDraft) return;
       const latest = textareaRef.current?.value ?? updateDraftRef.current;
@@ -1371,8 +1322,7 @@ export function AgentChatPane({
     });
     observer.observe(el);
     return () => observer.disconnect();
-    // showTray: the composer form unmounts while the action tray has the dock.
-  }, [conversation?.conversation_id, conversation?.conversationId, agentInstanceId, showTray]);
+  }, [conversation?.conversation_id, conversation?.conversationId, agentInstanceId]);
 
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const [headerActionsOpen, setHeaderActionsOpen] = useState(false);
@@ -1638,6 +1588,23 @@ export function AgentChatPane({
     () => groupTranscriptMessages(transcriptSource),
     [transcriptSource],
   );
+
+  const liveAttentionQuestion = useLiveChatQuestion(conversationId, transcriptMessages, quoteVaultUnlocked ? quoteVaultKey : null);
+  const { items: trayItemList, next: trayNext, paging: trayPaging, pageError: trayPageError } = useActionTrayItems(
+    { chainId, agentInstanceId, conversationId, liveQuestionId: liveAttentionQuestion },
+    { skip: isAuxSubagent || !agentInstanceId },
+  );
+  const [sendNotice, setSendNotice] = useState('');
+  useEffect(() => {
+    if (!sendNotice) return;
+    const id = setTimeout(() => setSendNotice(''), 3500);
+    return () => clearTimeout(id);
+  }, [sendNotice]);
+  const attentionRowsId = useId();
+  const [attentionRowsOpen, setAttentionRowsOpen] = useState(false);
+  const showTray = attentionRowsOpen && trayItemList.length > 0;
+  useEffect(() => { setAttentionRowsOpen(false); }, [conversationId]);
+  useEffect(() => { if (!trayItemList.length) setAttentionRowsOpen(false); }, [trayItemList.length]);
 
   // Send now: one batch for the turn-held snapshot. Between the click and the Send now
   // state refetch that follows it, the clicked snapshot (then the POST's own batch) is
@@ -2098,15 +2065,10 @@ export function AgentChatPane({
     runtimeStopping ||
     isStarting;
   configurationInputBlockedRef.current = Boolean(configurationInputBlocked);
-  // A borrowed composer (Answer / Request changes) talks to the hub, not the
-  // agent runtime, so runtime state does not block it.
-  const sendDisabled = normalSendBusy || Boolean(vaultSendBlocked || writeBlockReason) || (trayModeItem
-    ? hasUploadingAttachments || hasFailedAttachments || !trayDraft.trim()
-    : configurationInputBlocked ||
-      hasUploadingAttachments ||
-      hasFailedAttachments ||
-      (quotes.length > 0 && !quoteVaultUnlocked) ||
-      (!draft.trim() && uploadedAttachments.length === 0 && quotes.length === 0));
+  const sendDisabled = normalSendBusy || Boolean(vaultSendBlocked || writeBlockReason) || configurationInputBlocked ||
+    hasUploadingAttachments || hasFailedAttachments ||
+    (quotes.length > 0 && !quoteVaultUnlocked) ||
+    (!draft.trim() && uploadedAttachments.length === 0 && quotes.length === 0);
 
   async function saveRenameTitle() {
     const next = titleDraft.trim();
@@ -2177,29 +2139,6 @@ export function AgentChatPane({
   }
 
 
-  async function submitTrayMode() {
-    if (desktopUpdateFrozen()) return;
-    if (!trayMode || !trayModeItem) return;
-    const text = appendArtifactLinks(
-      trayDraft.trim(),
-      uploadedAttachments.map((a) => `artifact://${a.id}`),
-    ).trim();
-    const item = trayModeItem;
-    const { kind } = trayMode;
-    const typed = trayDraft;
-    setError('');
-    dispatchTray({ type: 'mode_sent' });
-    setAttachments([]);
-    try {
-      setTrayNotice(await sendTrayMode(item, kind, text));
-    } catch (err: any) {
-      // The card is back (unsettled): reopen the mode with what was typed.
-      dispatchTray({ type: 'start_mode', kind, cardId: item.card_id });
-      setTrayDraft(typed);
-      setError(errMsg(err, kind === 'answer' ? 'Answer failed' : 'Request changes failed'));
-    }
-  }
-
   // REQ-PIN-2/3: remember what the transcript held at send time (to spot the WS echo),
   // and on the ack map the server id to the optimistic row's key.
   function trackPendingSend(localId: string) {
@@ -2215,10 +2154,6 @@ export function AgentChatPane({
     event.preventDefault();
     if (desktopUpdateFrozen()) return;
     if (sendDisabled || sendingRef.current) return;
-    if (trayModeItem) {
-      await submitTrayMode();
-      return;
-    }
     const body = draft.trim();
     const attachmentIds = uploadedAttachments.map((a) => a.id);
     const sendBody = quotedMessageBody(body || (attachmentIds.length ? 'Uploaded file' : ''), quotes);
@@ -2259,7 +2194,7 @@ export function AgentChatPane({
       }
       if (writePolicy) {
         const pendingNotice = pendingMessageDeliveryNotice(result);
-        if (pendingNotice) setTrayNotice(pendingNotice);
+        if (pendingNotice) setSendNotice(pendingNotice);
       }
       // The input was cleared at send; adopt a newer draft another pane stored meanwhile.
       const latestDraft = canPersistPlainDraft ? readComposerDraft(submittedRoute) : updateDraftRef.current;
@@ -2726,10 +2661,9 @@ export function AgentChatPane({
   // anything below holds it open (MessageComposer.tsx useComposerExpanded).
   const composerExpansion = useComposerExpanded({
     // Raw value: whitespace-only and restored drafts keep it open.
-    draft: trayModeItem ? trayDraft : draft,
+    draft,
     hasAttachments: attachments.length > 0,
-    hasQuotes: !trayModeItem && quotes.length > 0,
-    borrowed: Boolean(trayModeItem),
+    hasQuotes: quotes.length > 0,
     menuOpen: statusMenuOpen || runtimeMenuOpen || mentionQuery !== null,
     uploadActive: filePickerOpen || hasUploadingAttachments || voice.active,
     // The open settings panel owns Apply (one primary action per decision).
@@ -3059,21 +2993,17 @@ export function AgentChatPane({
 
   function renderComposer() {
     const activeProvider = instanceProvider || provider;
-    const showNeedYouPill = needYouPillVisible(trayState, trayItemList.length);
+    const showNeedYouPill = !showTray && trayItemList.length > 0;
     const composerInput = (
       <MessageComposerInput
         mobile={isMobile}
         morph
         debugId="conversation-composer-input"
         ref={textareaRef}
-        value={trayModeItem ? trayDraft : draft}
-        disabled={normalSendBusy || (trayModeItem ? false : configurationInputBlocked)}
+        value={draft}
+        disabled={normalSendBusy || configurationInputBlocked}
         onChange={(e) => {
           if (desktopUpdateFrozen()) return;
-          if (trayModeItem) {
-            setTrayDraft(e.target.value);
-            return;
-          }
           updateDraft(e.target.value);
           const val = e.target.value;
           const pos = e.target.selectionStart ?? val.length;
@@ -3115,16 +3045,10 @@ export function AgentChatPane({
             e.preventDefault();
             void submit(e as any);
           }
-          if (e.key === 'Escape' && trayModeItem) {
-            e.preventDefault();
-            dispatchTray({ type: 'cancel_mode' });
-          }
         }}
         onPaste={handleComposerPaste}
         placeholder={
-          trayMode && trayModeItem
-            ? TRAY_MODE_COPY[trayMode.kind].placeholder
-            : isMobile
+          isMobile
             ? 'Message the agent…'
             : 'Message the agent… (Cmd/Ctrl+Enter to send)'
         }
@@ -3138,11 +3062,9 @@ export function AgentChatPane({
       model: instanceModel,
       onSettings: openAgentSettings,
       onUpload: openAttachmentPicker,
-      uploadDisabled: normalSendBusy || (trayModeItem ? false : configurationInputBlocked),
+      uploadDisabled: normalSendBusy || configurationInputBlocked,
       onRecord: () => { if (!desktopUpdateFrozen()) void voice.recorder.start(); },
-      // Tray-mode replies need typed text (artifacts ride along as links), so a voice note
-      // alone could not be sent there: the mic is off while a tray item is borrowed.
-      recordDisabled: voice.recorder.phase !== 'idle' || normalSendBusy || Boolean(trayModeItem) || configurationInputBlocked,
+      recordDisabled: voice.recorder.phase !== 'idle' || normalSendBusy || configurationInputBlocked,
       recordActive: voice.recorder.phase !== 'idle',
       sendDisabled,
       paneExpanded: false,
@@ -3240,8 +3162,8 @@ export function AgentChatPane({
               {error}
             </div>
           ) : null}
-          {!trayModeItem ? <ComposerContextChips quotes={quotes} disabled={normalSendBusy}
-            onRemove={id => dispatch(removeComposerQuote({ target: ownTargetId, id }))} /> : null}
+          <ComposerContextChips quotes={quotes} disabled={normalSendBusy}
+            onRemove={id => dispatch(removeComposerQuote({ target: ownTargetId, id }))} />
           <ComposerAttachmentTray attachments={attachments} isMobile={isMobile} disabled={normalSendBusy}
             onRetry={a => void uploadAttachment(a.file, a.localId)}
             onRemove={localId => setAttachments(prev => prev.filter(item => item.localId !== localId))} />
@@ -3266,31 +3188,9 @@ export function AgentChatPane({
                 <div className="absolute -top-4 right-4 z-10">
                   <NeedYouPill
                     count={trayItemList.length}
-                    onClick={() => dispatchTray({ type: 'show_items' })}
+                    controls={attentionRowsId}
+                    onClick={() => setAttentionRowsOpen(true)}
                   />
-                </div>
-              ) : null}
-              {trayMode && trayModeItem ? (
-                <div
-                  data-debug-id="conversation-composer-tray-mode"
-                  className="mt-4 flex min-w-0 items-center gap-2 rounded-xl bg-warning-soft py-1 pl-2.5 pr-1 text-[13px] text-warning"
-                >
-                  <Icon name="chat" size={14} className="shrink-0" />
-                  <span className="min-w-0 flex-1 truncate">
-                    {TRAY_MODE_COPY[trayMode.kind].banner}{' '}
-                    <strong className="font-semibold">
-                      <CardName value={trayModeItem.sealed_title || trayModeItem.headline} fallback="this ticket" refs={Object.values(trayModeItem.action_refs)} />
-                    </strong>
-                  </span>
-                  <button
-                    type="button"
-                    aria-label="Cancel"
-                    data-debug-id="conversation-composer-tray-mode-cancel"
-                    onClick={() => dispatchTray({ type: 'cancel_mode' })}
-                    className="grid h-8 w-8 shrink-0 place-items-center rounded-full hover:bg-surface-raised"
-                  >
-                    <Icon name="close" size={14} />
-                  </button>
                 </div>
               ) : null}
               {replacedCoordinator ? (
@@ -4053,45 +3953,37 @@ export function AgentChatPane({
               </div>
             </div>
           ) : null}
-          {trayNotice ? (
+          {sendNotice ? (
             <div className="pointer-events-none mb-2 flex justify-center px-3">
               <div
                 role="status"
-                data-debug-id="conversation-tray-notice"
+                data-debug-id="conversation-send-notice"
                 className="ui-liquid-glass max-w-full truncate rounded-full px-4 py-1.5 text-[13px] text-primary"
               >
-                {trayNotice}
+                {sendNotice}
               </div>
             </div>
           ) : null}
           {showTray ? (
             <div
               data-debug-id="conversation-action-tray"
-              className={isMobile ? 'w-full px-3 pt-2 ui-float-dock-pad' : 'mx-auto w-full max-w-[calc(56rem+1.5rem)] px-3 pt-2 pb-4'}
+              className="mx-auto w-full max-w-[calc(56rem+1.5rem)] px-3 pb-2"
             >
               <ActionTray
+                id={attentionRowsId}
                 items={trayItemList}
                 next={trayNext}
                 paging={trayPaging}
                 pageError={trayPageError}
                 mobile={isMobile}
-                onShowComposer={() => {
-                  dispatchTray({ type: 'show_composer' });
-                  requestAnimationFrame(() => textareaRef.current?.focus());
-                }}
-                onStartMode={(kind, item) => {
-                  setError('');
-                  const key = kind + ':' + item.card_id;
-                  setTrayDraft(quotedTrayDrafts.current.get(key) || '');
-                  quotedTrayDrafts.current.delete(key);
-                  dispatchTray({ type: 'start_mode', kind, cardId: item.card_id });
+                onCollapse={() => {
+                  setAttentionRowsOpen(false);
                   requestAnimationFrame(() => textareaRef.current?.focus());
                 }}
               />
             </div>
-          ) : (
-            renderComposer()
-          )}
+          ) : null}
+          {renderComposer()}
         </FloatingComposerDock>
       </div>
       </div>

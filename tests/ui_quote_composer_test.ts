@@ -196,11 +196,11 @@ test('whole chat pane routes worker Quote into coordinator draft, retains it on 
       else if (path.endsWith('/agents/live')) data = [];
       else if (path.endsWith('/task-chains/c')) data = { chain_id: 'c', title: 'Test chain', coordinator_agent_instance_id: 'coord', members: [{ agent_instance_id: 'coord', role: 'coordinator' }] };
       else if (path.endsWith('/tasks')) data = [];
-      else if (path.endsWith('/attention')) data = { items: url.searchParams.get('kind') === 'task' ? [{
-        card_id: 'crd_review', kind: 'task', provider: 'task_validation', title: 'Review task', status: 'pending', snoozed: false,
+      else if (path.endsWith('/attention')) data = { counts: { total: 1, task: 1 }, items: [{
+        card_id: 'crd_review', kind: 'task', provider: 'task_validation', type: 'approve', headline: 'Review task', title: 'Review task', status: 'pending', snoozed: false,
         urgency: 'warn', operations: [], action_refs: { chain_id: 'c', task_id: 'task_review' },
         details: { attention: 'review', status: 'in_review', priority: 'p2' }, context: { chain_title: 'Test chain' },
-      }] : [] };
+      }] };
       return { ok, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data }), json: async () => ({ data }) } as any;
     }) as any;
     dom.window.localStorage.setItem('heimdall:composer:draft:coord', 'Keep this coordinator draft');
@@ -216,19 +216,11 @@ test('whole chat pane routes worker Quote into coordinator draft, retains it on 
     await wait(() => Boolean(q('composer-quote-chips')));
     await wait(() => (q('conversation-composer-input') as HTMLTextAreaElement)?.value === 'Keep this coordinator draft');
     await wait(() => !(q('conversation-composer-send-btn') as HTMLButtonElement)?.disabled);
-    assert.ok(q('action-tray-need-you-pill'), 'pending review is present but Quote opens normal composer');
+    assert.ok(q('action-tray-need-you-pill'), 'pending review is present beside the normal composer');
     await act(async () => q('action-tray-need-you-pill').click());
-    await act(async () => q('action-tray-request-changes').click());
-    const { Simulate } = await import('react-dom/test-utils');
-    await act(async () => Simulate.change(q('conversation-composer-input'), { target: { value: 'Keep this task response' } } as any));
-    assert.equal(q('composer-quote-chips'), null, 'task response does not include chat quote chips');
+    assert.ok(q('action-tray'));
     await act(async () => store.dispatch(addComposerQuote({ target: 'chain:c', quote: sample })));
-    assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).value, 'Keep this coordinator draft');
-    await act(async () => q('action-tray-need-you-pill').click());
-    await act(async () => q('action-tray-request-changes').click());
-    assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).value, 'Keep this task response', 'borrowed response survives Quote switching to normal chat');
-    await act(async () => q('conversation-composer-tray-mode-cancel').click());
-    await act(async () => q('action-tray-show-composer').click());
+    assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).value, 'Keep this coordinator draft', 'open attention rows leave the draft and quotes in place');
     await act(async () => q('composer-quote-remove-q1').click());
     assert.equal(posts.length, 0, 'Quote only stages context');
     assert.equal(Object.values(dom.window.localStorage).some(v => String(v).includes('Quote just this selected message text')), false, 'selected text is not persisted');
