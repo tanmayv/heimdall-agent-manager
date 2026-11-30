@@ -192,14 +192,13 @@ test('no standalone permission card: only the attention surfaces render blockers
   const pane = read('src/ui/components/workbench/AgentChatPane.tsx');
   assert.doesNotMatch(pane, /PermissionCards|InstancePermissionCards/);
   for (const file of ['AttentionDeck', 'ActionTray']) {
-    assert.match(read(`src/ui/components/attention/${file}.tsx`), /<AttentionList/);
+    assert.match(read(`src/ui/components/attention/${file}.tsx`), /<CompactAttentionCard/);
   }
-  assert.match(read('src/ui/components/attention/AttentionList.tsx'), /<CompactAttentionCard/);
   const compact = read('src/ui/components/attention/CompactAttentionCard.tsx');
   assert.match(compact, /item\.kind === 'agent_blocker'/);
   assert.match(compact, /decide\('allow'\)/);
   assert.match(compact, /'Open terminal'/);
-  assert.match(compact, /scheduler\.recheckAfter\(hideKey\(item\), BLOCKER_RESOLVE_CONFIRM_MS\)/);
+  assert.match(compact, /scheduler\.recheckAfter\(key, BLOCKER_RESOLVE_CONFIRM_MS\)/);
   const card = read('src/ui/components/attention/AgentBlockerCard.tsx');
   assert.match(card, /useResolveAgentBlockerMutation/);
   assert.match(card, /scheduler\.unsettle\(key\)/);

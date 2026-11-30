@@ -52,7 +52,8 @@ import { StatusBar } from './statusBar/StatusBar';
 import { STATUS_BAR_MODULES } from './statusBar/modules';
 import { countRunningInstances, countShells } from './statusBar/statusBarModel';
 import { AttentionDeck, AttentionUndoToast } from '../attention';
-import { attentionApi, useGetAttentionSummaryQuery } from '../../api/endpoints/attention';
+import { attentionApi, useGetAttentionSummaryQuery, type AttentionRange } from '../../api/endpoints/attention';
+import { readAttentionRange, writeAttentionRange } from '../../services/attention/attentionPrefs';
 import { useGetAccountBillingQuery } from '../../api/endpoints/accountBilling';
 import {
   chromeIconButtonSizeClass,
@@ -1384,12 +1385,17 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
   // this cache, so the pill reads the cache directly (lastAttentionTotal bridges
   // the moment an invalidation drops the unsubscribed entry).
   const [attentionOpen, setAttentionOpen] = useState(false);
-  useGetAttentionSummaryQuery({ since: 'all' }, { skip: attentionOpen });
-  const selectAttentionSummary = useMemo(() => attentionApi.endpoints.getAttentionSummary.select({ since: 'all' }), []);
+  const [attentionRange, setAttentionRangeState] = useState<AttentionRange>(() => readAttentionRange());
+  const setAttentionRange = useCallback((range: AttentionRange) => {
+    setAttentionRangeState(range);
+    writeAttentionRange(range);
+  }, []);
+  useGetAttentionSummaryQuery({ since: attentionRange }, { skip: attentionOpen });
+  const selectAttentionSummary = useMemo(() => attentionApi.endpoints.getAttentionSummary.select({ since: attentionRange }), [attentionRange]);
   const attentionSummaryData = useSelector(selectAttentionSummary).data;
-  const lastAttentionTotal = useRef<number | null>(null);
-  if (attentionSummaryData) lastAttentionTotal.current = attentionSummaryData.counts.total;
-  const attentionTotal = lastAttentionTotal.current;
+  const lastAttentionTotal = useRef<{ range: AttentionRange; total: number } | null>(null);
+  if (attentionSummaryData) lastAttentionTotal.current = { range: attentionRange, total: attentionSummaryData.counts.total };
+  const attentionTotal = lastAttentionTotal.current?.range === attentionRange ? lastAttentionTotal.current.total : null;
   // The ring spins only for what the user has not seen: opening the deck marks
   // the current count seen (and keeps it seen while open); a later rise spins it again.
   const [attentionSeenTotal, setAttentionSeenTotal] = useState(0);
@@ -2167,7 +2173,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
           },
         }}
       />
-      <AttentionDeck open={attentionOpen} onClose={() => setAttentionOpen(false)} />
+      <AttentionDeck open={attentionOpen} onClose={() => setAttentionOpen(false)} range={attentionRange} onRangeChange={setAttentionRange} />
       <AttentionUndoToast />
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onNavigate={handlePaletteNavigate} onAction={handlePaletteAction} actions={paletteActions} actionsEnabled={actionsAccess === 'enabled'} currentPath={path} conversationGroups={conversationTree.map((group) => ({ projectId: group.project.projectId, projectName: group.project.name, conversations: group.conversations.map((c) => ({ conversationId: c.conversationId, agentInstanceId: c.agentInstanceId, title: displayConversationTitle(c), agentName: c.agentName, isCoordinator: c.isCoordinator, runtimeStatus: c.runtimeStatus, activityStatus: c.activityStatus, unreadCount: c.unreadCount })) }))} chainGroups={chainGroups} />

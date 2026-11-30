@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch } from 'react-redux';
-import { attentionApi, useGetAttentionQuery, type AttentionPageArgs, type AttentionResult } from '../../api/endpoints/attention';
+import { attentionApi, useGetAttentionQuery, type AttentionPageArgs, type AttentionRange, type AttentionResult } from '../../api/endpoints/attention';
 
 const NO_PAGES: AttentionResult[] = [];
 
 type Continuation = { first: AttentionResult; stamp: number | undefined; pages: AttentionResult[] };
 
 /** The first page is the live subscription. A fresh page one fences old continuation pages. */
-export function useAttentionPages({ chainId, instanceId, kind }: Pick<AttentionPageArgs, 'chainId' | 'instanceId' | 'kind'>, active: boolean) {
-  const args = { since: 'all', view: 'light', kind, chainId, instanceId } as const;
+export function useAttentionPages({ chainId, instanceId, kind, since = 'all' }: Pick<AttentionPageArgs, 'chainId' | 'instanceId' | 'kind'> & { since?: AttentionRange }, active: boolean) {
+  const args = { since, view: 'light', kind, chainId, instanceId } as const;
   const firstQuery = useGetAttentionQuery(args, { skip: !active, refetchOnMountOrArgChange: true });
   const first = firstQuery.currentData;
   const stamp = firstQuery.fulfilledTimeStamp;
@@ -22,7 +22,7 @@ export function useAttentionPages({ chainId, instanceId, kind }: Pick<AttentionP
     setFailed(false);
     setPaging(false);
     return () => { ++request.current; };
-  }, [first, stamp, active, chainId, instanceId, kind]);
+  }, [first, stamp, active, chainId, instanceId, kind, since]);
 
   const pages = first && continuation?.first === first && continuation.stamp === stamp ? continuation.pages : NO_PAGES;
   const cursor = (pages.at(-1) ?? first)?.nextCursor;
@@ -50,7 +50,7 @@ export function useAttentionPages({ chainId, instanceId, kind }: Pick<AttentionP
   };
   const items = useMemo(() => first ? [...new Map([first, ...pages].flatMap((page) => page.items).map((item) => [item.card_id, item])).values()] : [], [first, pages]);
   return {
-    items, counts: first?.counts, pending: firstQuery.isFetching, error: firstQuery.isError,
+    items, counts: first?.counts, loaded: Boolean(first), fulfilledAt: stamp ?? 0, pending: firstQuery.isFetching, error: firstQuery.isError,
     retry: firstQuery.refetch, next: cursor ? loadMore : undefined, paging, failed,
   };
 }

@@ -48,8 +48,9 @@ export const acceptCard = (cardId: string, keepalive: boolean, body: {
 export const rejectCard = (cardId: string, keepalive: boolean, body: { summary?: string; findings?: unknown[]; expected_attempt_no?: number } = {}) =>
   send(`/cards/${enc(cardId)}/reject`, 'POST', body, keepalive);
 
-export const snoozeCard = (cardId: string, until: string, keepalive: boolean) =>
-  send(`/cards/${enc(cardId)}/snooze`, 'POST', { snooze_until: until }, keepalive);
+/** Removes only the user's card. Its ticket, message or memory is untouched. */
+export const discardCard = (cardId: string, keepalive: boolean) =>
+  send(`/cards/${enc(cardId)}/discard`, 'POST', {}, keepalive);
 
 export const cancelTask = (refs: AttentionTaskRefs, keepalive: boolean) =>
   send(`/task-chains/${enc(refs.chain_id)}/tasks/${enc(refs.task_id)}/cancel`, 'POST', taskCancelBody('Cancelled from the attention deck'), keepalive);

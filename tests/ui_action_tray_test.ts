@@ -23,7 +23,7 @@ test('review tray shows no verification surface, even for legacy verify records'
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { makeVaultStore } = await import('./helpers/vaultEndpointHarness.ts');
   const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
-  const { CompactAttentionCard } = await import('../src/ui/components/attention/CompactAttentionCard.tsx');
+  const { ActionTray } = await import('../src/ui/components/attention/ActionTray.tsx');
   const { createActionScheduler } = await import('../src/ui/services/attention/actionScheduler.ts');
   const store = await makeVaultStore();
   const item = taskItem('legacy', { skip_verify_reason: 'Runner unavailable.' }, {
@@ -31,8 +31,8 @@ test('review tray shows no verification surface, even for legacy verify records'
   });
   const args = { chainId: 'chain_a', taskId: 'task_legacy', attemptNo: 1 };
   await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskFacet', { ...args, kind: 'verify' }, { facet: { exit_code: 0, command: 'npm test' } }));
-  const html = renderToStaticMarkup(React.createElement(Provider, { store, children: React.createElement(CompactAttentionCard, {
-    members: [item], scheduler: createActionScheduler(), now: Date.now(),
+  const html = renderToStaticMarkup(React.createElement(Provider, { store, children: React.createElement(ActionTray, {
+    items: [item], scheduler: createActionScheduler(), mobile: true, onCollapse: () => {},
   }) }));
   assert.match(html, /Implemented the endpoint\./);
   assert.doesNotMatch(html, /verif/i);
@@ -67,10 +67,11 @@ test('chat tray Start agent stays visible with an inline failure and retry', asy
   const item = taskItem('start', { attention: 'blocked', badge: 'agent_not_running', block_id: 'b1' }, {
     type: 'fix', headline: 'Start the agent', gist: ['The agent has stopped.'], primary_op: 'agent.start', operations: [{ op: 'agent.start', label: 'Start agent' }], rationale: 'worker on bridge b is stopped',
   });
+  const scheduler = createActionScheduler();
   const q = (id: string) => dom.window.document.querySelector('[data-debug-id="' + id + '"]') as HTMLElement | null;
   try {
     await act(async () => { root.render(React.createElement(Provider, { store, children: React.createElement(ActionTray, {
-      items: [item], scheduler: createActionScheduler(), mobile: true, onCollapse: () => {},
+      items: [item], scheduler, mobile: true, onCollapse: () => {},
     }) })); });
     assert.ok(q('attention-card-crd_start-start'));
     assert.equal(q('action-tray-answer'), null);
@@ -79,7 +80,7 @@ test('chat tray Start agent stays visible with an inline failure and retry', asy
     assert.match(dom.window.document.body.textContent || '', /Could not complete the action/);
     assert.ok(q('attention-card-crd_start'));
     await act(async () => { q('attention-card-crd_start-start')!.click(); });
-    assert.equal(q('attention-card-crd_start'), null);
+    assert.equal(scheduler.getSnapshot().hidden.size, 1, 'the started card is left out');
     assert.equal(requests, 2);
   } finally {
     await act(async () => root.unmount());

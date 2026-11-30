@@ -1,4 +1,4 @@
-// Attention deck v1 (UI): view model, undo scheduler, snooze presets, prefs,
+// Attention deck (UI): view model, undo scheduler, prefs,
 // API normalisation, and the deck rendered under jsdom with a real store.
 //
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_attention_deck_test.ts
@@ -9,7 +9,7 @@ import React from 'react';
 import { makeVaultStore, unlockVault, lockVaultFully } from './helpers/vaultEndpointHarness.ts';
 
 const { createActionScheduler } = await import('../src/ui/services/attention/actionScheduler.ts');
-const { snoozePresets, toHubTimestamp } = await import('../src/ui/services/attention/snoozePresets.ts');
+const model = await import('../src/ui/components/attention/attentionModel.ts');
 const api = await import('../src/ui/api/endpoints/attention.ts');
 
 const NOW = Date.parse('2026-10-16T12:00:00Z');
@@ -53,9 +53,9 @@ function jsonResponse(body: any) {
   return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(body), json: async () => body } as any;
 }
 
-type DeckHarness = { dom: any; store: any; scheduler: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; hits: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
+type DeckHarness = { dom: any; store: any; scheduler: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; ranges: string[]; hits: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
 
-async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; page?: (url: URL, items: any[]) => any; tray?: boolean; controlledVisibility?: boolean; gistOverflow?: boolean } = {}) {
+async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; page?: (url: URL, items: any[]) => any; tray?: boolean; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean } = {}) {
   let items = initialItems;
   // hold() makes /attention responses wait until release(), to observe the deck mid-refetch.
   let gate: Promise<void> | null = null;
@@ -118,7 +118,10 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
       if (gate) await gate;
       const live = items.filter((i) => !i.snoozed);
       const counts = { total: live.length, older: 1, message: live.filter((i) => i.kind === 'message').length, task: live.filter((i) => i.kind === 'task').length, memory: live.filter((i) => i.kind === 'memory').length, snoozed: items.length - live.length };
-      const page = opts.page?.(url, items) ?? { counts, items: url.searchParams.get('kind') === 'snoozed' ? items.filter((i) => i.snoozed) : items };
+      const kind = url.searchParams.get('kind');
+      (counts as any).agent_blocker = live.filter((i) => i.kind === 'agent_blocker').length;
+      (counts as any).approval = live.filter((i) => i.kind === 'approval').length;
+      const page = opts.page?.(url, items) ?? { counts, items: kind ? live.filter((i) => i.kind === kind) : items };
       return jsonResponse({ data: page });
     }
     for (const [suffix, body] of Object.entries(opts.routes || {})) {
@@ -139,13 +142,14 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   const { ActionTray, useActionTrayItems } = await import('../src/ui/components/attention/ActionTray.tsx');
   const scheduler = createActionScheduler({ delayMs: 60_000 });
   let closedCount = 0;
+  const ranges: string[] = [];
   const root = createRoot(dom.window.document.getElementById('root')!);
   function TrayFixture() {
     const page = useActionTrayItems({ chainId: 'chain_secret_id', agentInstanceId: 'inst_other' }, { scheduler });
     return React.createElement(ActionTray, { ...page, mobile: true, onCollapse: () => {}, scheduler });
   }
   const render = (open: boolean) => root.render(React.createElement(Provider, { store }, opts.tray ? React.createElement(TrayFixture) : React.createElement(AttentionDeck, {
-    open, onClose: () => { closedCount += 1; }, scheduler, nowMs: NOW,
+    open, onClose: () => { closedCount += 1; }, range: opts.range ?? 'all', onRangeChange: (next: string) => { ranges.push(next); }, scheduler,
   })));
   try {
     await act(async () => { render(true); });
@@ -167,7 +171,7 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
       releaseRoutes: () => { routeGate = null; openRouteGate(); },
       text: () => dom.window.document.body.textContent || '',
       q: (sel: string) => dom.window.document.querySelector(sel),
-      closed: () => closedCount,
+      closed: () => closedCount, ranges,
     });
   } finally {
     // Several tests intentionally leave actions pending to inspect the undo
@@ -243,20 +247,6 @@ test('scheduler: holds, hides, undoes, sends, restores on failure, flushes with 
   assert.ok(s.getSnapshot().hidden.has('c6'));
   s.unsettle('c6');
   assert.equal(s.getSnapshot().hidden.has('c6'), false);
-});
-
-test('snooze presets: 1h, tonight (before 19:00 only), tomorrow 9:00, next Monday 9:00', () => {
-  const morning = new Date(2026, 9, 16, 10, 30); // Friday
-  const p = snoozePresets(morning);
-  assert.deepEqual(p.map((x: any) => x.id), ['hour', 'tonight', 'tomorrow', 'next-week']);
-  assert.equal(p[1].until.getHours(), 20);
-  assert.equal(p[2].until.getDate(), 17);
-  assert.equal(p[2].until.getHours(), 9);
-  assert.equal(p[3].until.getDay(), 1, 'next week = Monday');
-  assert.equal(p[3].until.getDate(), 19);
-  assert.deepEqual(snoozePresets(new Date(2026, 9, 16, 21, 0)).map((x: any) => x.id), ['hour', 'tomorrow', 'next-week']);
-  assert.equal(snoozePresets(new Date(2026, 9, 19, 8, 0))[3].until.getDate(), 26, 'on a Monday, next week is a week away');
-  assert.equal(toHubTimestamp(new Date('2026-10-16T12:00:00.123Z')), '2026-10-16T12:00:00Z');
 });
 
 test('api: counts and items are normalised defensively', () => {
@@ -348,26 +338,219 @@ test('status bar: attention pill takes the left slot, rings for unseen items, re
 });
 
 const button = (h: DeckHarness, label: string) =>
-  Array.from(h.dom.window.document.querySelectorAll('button')).find((node: any) => node.textContent.trim() === label) as HTMLButtonElement | undefined;
+  Array.from(h.dom.window.document.querySelectorAll('button')).find((node: any) =>
+    (node.querySelector('[aria-hidden]') ? Array.from(node.childNodes).filter((child: any) => child.getAttribute?.('aria-hidden') !== 'true').map((child: any) => child.textContent).join('') : node.textContent).trim() === label) as HTMLButtonElement | undefined;
+const press = (h: DeckHarness, key: string, init: any = {}) => h.act(async () => {
+  (h.dom.window.document.activeElement || h.dom.window.document.body).dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
+});
+const menu = async (h: DeckHarness, label: string) => {
+  await h.act(async () => h.q('[aria-label="More actions"]').click());
+  const entry = Array.from(h.dom.window.document.querySelectorAll('[role="menuitem"]')).find((node: any) => node.textContent.trim() === label) as HTMLElement | undefined;
+  assert.ok(entry, `Expected menu item: ${label}`);
+  await h.act(async () => entry.click());
+};
+/** A pointer gesture on the shown card; returns after the release. */
+const swipe = async (h: DeckHarness, path: Array<[number, number]>, { pointerType = 'touch', on = '[data-attention-card]', end = 'pointerup' } = {}) => {
+  const target = h.q(on);
+  const fire = (type: string, [x, y]: [number, number]) => h.act(async () => {
+    const event = new h.dom.window.MouseEvent(type, { bubbles: true, clientX: x, clientY: y, button: 0 });
+    Object.defineProperties(event, { pointerId: { value: 7 }, pointerType: { value: pointerType } });
+    target.dispatchEvent(event);
+  });
+  await fire('pointerdown', path[0]);
+  for (const point of path.slice(1)) await fire('pointermove', point);
+  await fire(end, path[path.length - 1]);
+};
+const posts = (h: DeckHarness) => h.hits.filter((hit) => !hit.startsWith('GET'));
 const click = async (h: DeckHarness, label: string) => {
   const target = button(h, label);
   assert.ok(target, `Expected button: ${label}`);
   await h.act(async () => target.click());
 };
 
-test('one light list stacks by chain in urgency order, bounds gist and keeps reference IDs out of text', async () => {
-  const first = taskItem('launch', { headline: 'Review task_secret_launch', gist: ['Pilot first.', 'Rollback ready.', 'No expected downtime.', 'Do not render this fourth line.'] });
-  const second = messageItem('m', { context: { chain_id: 'chain_other', chain_title: 'Unrelated chain' } });
-  const a = memoryItem('a', { memory_group: 'chain_secret_id' });
-  const b = memoryItem('b', { memory_group: 'chain_secret_id' });
-  await withDeck([first, second, a, b], async (h) => {
-    assert.deepEqual(h.hits.find((hit) => hit.includes('/attention?')), 'GET /api/v1/attention?since=all&view=light');
-    assert.ok(h.text().indexOf('Attention work') < h.text().indexOf('Unrelated chain'));
-    assert.match(h.text(), /2 memory proposals/);
+test('the deck shows one card at a time in urgency order, with tabs, counts, range and no IDs', async () => {
+  const items = [
+    taskItem('calm', { urgency: 'info', attention_since: '2026-10-16T08:00:00Z' }),
+    taskItem('launch', { urgency: 'error', headline: 'Review task_secret_launch', gist: ['Pilot first.', 'Rollback ready.', 'No expected downtime.', 'Do not render this fourth line.'] }),
+    memoryItem('a', { memory_group: 'chain_secret_id' }), memoryItem('b', { memory_group: 'chain_secret_id' }),
+  ].sort(model.compareUrgency);
+  await withDeck(items, async (h) => {
+    assert.deepEqual(Array.from(h.dom.window.document.querySelectorAll('[role="tab"]')).map((node: any) => node.textContent), ['Permissions0', 'Messages0', 'Tickets2', 'Memories2']);
+    assert.equal(h.q('[role="tab"][aria-selected="true"]').textContent, 'Tickets2', 'opens on the first tab with cards');
+    assert.equal(h.q('[data-debug-id="attention-deck-card"]').querySelectorAll('article').length, 1);
+    assert.match(h.text(), /Attention work · soloist #3/, 'the card names its chain');
     assert.match(h.text(), /Pilot first.*Rollback ready.*No expected downtime/);
-    assert.doesNotMatch(h.text(), /fourth line|task_secret_launch|chain_secret_id|All time|Permissions/);
-    assert.equal(h.q('[role="tablist"]'), null);
+    assert.doesNotMatch(h.text(), /fourth line|task_secret_launch|chain_secret_id|Snooze|Reviewer|Review calm/);
+    assert.match(h.q('[data-debug-id="attention-deck-counter"]').textContent, /1 \/ 2/);
+    assert.ok(h.hits.filter((hit) => hit.includes('/attention?')).every((hit) => /since=24h&kind=(message|approval|task)&view=light$/.test(hit)), h.hits.join('\n'));
+    await h.act(async () => h.q('[data-debug-id="attention-deck-tab-memory"]').click());
+    await h.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    assert.match(h.text(), /2 memory proposals/);
+    assert.match(h.q('[data-debug-id="attention-deck-counter"]').textContent, /1 \/ 1/);
+    await h.act(async () => h.q('[data-debug-id="attention-deck-range-7d"]').click());
+    await h.act(async () => h.q('[data-debug-id="attention-deck-older"]').click());
+    assert.deepEqual(h.ranges, ['7d', 'all']);
+  }, { range: '24h' });
+});
+
+test('swipe, drag, arrow keys and the pager move between cards and never act', async () => {
+  await withDeck([taskItem('one'), taskItem('two'), taskItem('three')], async (h) => {
+    const shown = () => h.q('[data-debug-id="attention-deck-card"] h3').textContent;
+    assert.equal(shown(), 'Review one');
+    await swipe(h, [[200, 100], [150, 102], [100, 104]]);
+    assert.equal(shown(), 'Review two', 'left swipe: next');
+    await swipe(h, [[100, 100], [160, 98], [210, 98]]);
+    assert.equal(shown(), 'Review one', 'right swipe: previous');
+    await swipe(h, [[100, 100], [104, 160], [10, 170]]);
+    assert.equal(shown(), 'Review one', 'a vertical start stays a scroll');
+    await swipe(h, [[200, 100], [100, 100]], { end: 'pointercancel' });
+    assert.equal(shown(), 'Review one', 'the browser took the gesture');
+    await swipe(h, [[200, 100], [100, 100]], { pointerType: 'mouse', on: '[data-attention-card] [data-card-text]' });
+    assert.equal(shown(), 'Review one', 'a mouse press on text selects it');
+    await swipe(h, [[200, 100], [100, 100]], { pointerType: 'mouse' });
+    assert.equal(shown(), 'Review two', 'a mouse drag on the card moves');
+    await swipe(h, [[200, 100], [100, 100]], { on: '[data-attention-card] button' });
+    assert.equal(shown(), 'Review two', 'a control is not a drag handle');
+    await press(h, 'ArrowRight');
+    assert.equal(shown(), 'Review three');
+    await press(h, 'ArrowRight');
+    assert.equal(shown(), 'Review one', 'wraps');
+    await press(h, 'ArrowLeft');
+    assert.equal(shown(), 'Review three');
+    await h.act(async () => h.q('[data-debug-id="attention-deck-next"]').click());
+    assert.equal(shown(), 'Review one');
+    await h.act(async () => h.q('[data-debug-id="attention-deck-prev"]').click());
+    assert.equal(shown(), 'Review three');
+    assert.equal(h.scheduler.getSnapshot().pending.length, 0);
+    assert.deepEqual(posts(h), []);
   });
+});
+
+test('reduced motion turns the deck animations off', async () => {
+  await withDeck([taskItem('one')], async (h) => {
+    assert.match(h.q('style').textContent, /prefers-reduced-motion: reduce\) \{ \[data-attention-slide\], \[data-attention-sheet\], \[data-attention-backdrop\] \{ animation: none !important/);
+  });
+});
+
+test('letter keys run the action bar, once per press, and stay quiet while typing or under a dialog', async () => {
+  await withDeck([taskItem('one'), taskItem('two'), taskItem('three')], async (h) => {
+    const bar = () => Array.from(h.q('[data-debug-id="attention-deck-dock"]').querySelectorAll('button')).map((node: any) => node.title);
+    assert.deepEqual(bar(), ['Approve (A)', 'Request changes (R)', 'Comment (C)', 'Delete (D)', 'Cancel ticket (X)', 'Open (O)']);
+    await press(h, 'a', { repeat: true });
+    await press(h, 's');
+    await press(h, 'd', { metaKey: true });
+    assert.equal(h.scheduler.getSnapshot().pending.length, 0);
+    await press(h, 'a');
+    assert.deepEqual(h.scheduler.getSnapshot().pending.map((p: any) => p.label), ['Approved']);
+    assert.match(h.text(), /Review two/);
+    await press(h, 'x');
+    assert.match(h.text(), /Cancel ticket\?/);
+    await press(h, 'd');
+    assert.equal(h.scheduler.getSnapshot().pending.length, 1, 'the dialog owns the keys');
+    await press(h, 'Escape');
+    assert.doesNotMatch(h.text(), /Cancel ticket\?/);
+    assert.equal(h.closed(), 0);
+    await press(h, 'c');
+    const input = h.q('textarea');
+    assert.ok(input);
+    await h.act(async () => input.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key: 'd', bubbles: true })));
+    assert.equal(h.scheduler.getSnapshot().pending.length, 1);
+    await press(h, 'Escape');
+    assert.equal(h.q('textarea'), null, 'Escape closes the panel first');
+    assert.equal(h.closed(), 0);
+    await press(h, 'Escape');
+    assert.equal(h.closed(), 1);
+    assert.deepEqual(posts(h), []);
+  });
+});
+
+test('number keys answer a live question and Mark read keeps its undo', async () => {
+  await withDeck([messageItem('m')], async (h) => {
+    assert.deepEqual(Array.from(h.q('[data-debug-id="attention-deck-dock"]').querySelectorAll('button')).map((node: any) => node.title),
+      ['Reply (R)', 'Mark read (M)', 'Delete (D)', 'Open (O)']);
+    await press(h, '9');
+    await press(h, 'm');
+    assert.equal(h.scheduler.getSnapshot().pending[0].label, 'Marked as read');
+    await h.act(async () => h.scheduler.undo(h.scheduler.getSnapshot().pending[0].id));
+    assert.deepEqual(posts(h), []);
+    await press(h, '2');
+    await h.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    assert.ok(posts(h).some((hit) => hit.endsWith('/chats/chat_secret_id/messages')), posts(h).join('\n'));
+  });
+});
+
+test('Delete removes only the card, with Undo, for every stored kind and says Declined for an action card', async () => {
+  const approval = { card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Save the rule', gist: [], urgency: 'info', attention_since: '2026-10-16T11:00:00Z', action_refs: {}, context: {} };
+  const placement = taskItem('placement', { type: 'fix', reason: 'placement' });
+  for (const [item, label] of [[taskItem('t'), 'Deleted'], [placement, 'Deleted'], [messageItem('m'), 'Deleted'], [memoryItem('x'), 'Deleted'], [approval, 'Declined']] as const) {
+    await withDeck([item], async (h) => {
+      await press(h, 'd');
+      assert.equal(h.scheduler.getSnapshot().pending[0].label, label);
+      assert.equal(h.q('[data-attention-card]'), null);
+      await h.act(async () => h.scheduler.undo(h.scheduler.getSnapshot().pending[0].id));
+      assert.deepEqual(posts(h), []);
+      assert.ok(h.q('[data-attention-card]'), 'Undo restores the card');
+      await press(h, 'd');
+      await h.act(async () => { await h.scheduler.flushAll(false); });
+      assert.deepEqual(posts(h), [`POST /api/v1/cards/${item.card_id}/discard`]);
+    });
+  }
+  for (const reason of ['permission', 'terminal_prompt', 'startup']) {
+    const blocker = { card_id: 'blk:x', kind: 'agent_blocker', type: 'allow', headline: 'Allow?', gist: [], reason, tool_input_preview: 'ls', action_refs: { agent_instance_id: 'inst_t', blocker_id: 'blk_t' }, context: {} };
+    await withDeck([blocker], async (h) => {
+      assert.equal(button(h, 'Delete'), undefined);
+      await press(h, 'd');
+      assert.equal(h.scheduler.getSnapshot().pending.length, 0);
+    });
+  }
+});
+
+test('a newer request under a deleted card shows at once', () => {
+  const card = taskItem('t');
+  assert.notEqual(model.hideKey(card), model.hideKey({ ...card, action_refs: { ...card.action_refs, attempt_no: 3 } }));
+  const question = messageItem('m');
+  assert.notEqual(model.hideKey(question), model.hideKey({ ...question, action_refs: { ...question.action_refs, message_id: 'msg_next' } }));
+  const memory = memoryItem('x');
+  assert.notEqual(model.hideKey(memory), model.hideKey({ ...memory, attention_since: '2026-10-17T11:00:00Z' }));
+});
+
+test('Messages merges action cards by urgency without a later page landing before a shown row', () => {
+  const row = (id: string, urgency: string, at: string) => ({ ...messageItem(id), card_id: id, urgency, attention_since: at });
+  const a = row('a', 'warn', '1');
+  const b = row('b', 'info', '2');
+  const c = row('c', 'info', '1');
+  const d = row('d', 'info', '9');
+  assert.deepEqual(model.mergePagedItems([{ items: [a, b], more: false }, { items: [c], more: false }]).map((i: any) => i.card_id), ['a', 'c', 'b']);
+  assert.deepEqual(model.mergePagedItems([{ items: [a, b], more: true }, { items: [c, d], more: false }]).map((i: any) => i.card_id), ['a', 'c', 'b']);
+});
+
+test('a comment posts without settling the card', async () => {
+  await withDeck([taskItem('one')], async (h) => {
+    await press(h, 'c');
+    const { Simulate } = await import('react-dom/test-utils');
+    await h.act(async () => Simulate.change(h.q('textarea'), { target: { value: 'Looks close' } } as any));
+    await click(h, 'Post comment');
+    await h.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    assert.deepEqual(posts(h), ['POST /api/v1/task-chains/chain_secret_id/tasks/task_secret_one/comments']);
+    assert.match(h.text(), /Review one/);
+  });
+});
+
+test('the tray shows one card per page with a pager, beside the same card actions', async () => {
+  await withDeck([taskItem('one'), messageItem('m'), taskItem('two')], async (h) => {
+    assert.match(h.text(), /3 need you/);
+    assert.equal(h.q('[data-debug-id="action-tray-page"]').textContent, '1 / 3');
+    const inert = () => Array.from(h.dom.window.document.querySelectorAll('[data-debug-id$="-page"][class*="snap-start"]')).map((node: any) => node.hasAttribute('inert'));
+    assert.deepEqual(inert(), [false, true, true]);
+    assert.equal(h.hits.some((hit) => hit.includes('/messages')), false, 'a page off screen loads no details');
+    await h.act(async () => h.q('[data-debug-id="action-tray-next"]').click());
+    await h.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    assert.deepEqual(inert(), [true, false, true]);
+    assert.ok(h.hits.some((hit) => hit.includes('/chats/chat_secret_id/messages')));
+    assert.deepEqual(posts(h), []);
+    await menu(h, 'Delete');
+    assert.equal(h.scheduler.getSnapshot().pending[0].label, 'Deleted');
+  }, { tray: true });
 });
 
 test('desk and tray share the guarded plan actions and the tray scopes before paging', async () => {
@@ -406,45 +589,49 @@ test('request changes sends a preset without a typed comment', async () => {
 
 test('Cancel only submits the ticket mutation after confirmation', async () => {
   await withDeck([taskItem('review')], async (h) => {
-    await h.act(async () => h.q('[aria-label="More actions"]').click());
-    await click(h, 'Cancel ticket…');
+    await menu(h, 'Cancel ticket…');
     assert.equal(h.hits.some((hit) => hit.includes('/cancel')), false);
     await click(h, 'Keep ticket');
     assert.equal(h.hits.some((hit) => hit.includes('/cancel')), false);
-    await h.act(async () => h.q('[aria-label="More actions"]').click());
-    await click(h, 'Cancel ticket…');
-    await click(h, 'Cancel ticket');
+    await menu(h, 'Cancel ticket…');
+    await h.act(async () => h.q('[data-debug-id$="-cancel-confirm"]').click());
     assert.equal(h.hits.filter((hit) => hit.includes('/cancel')).length, 1);
   });
 });
 
-test('snoozed view is separately scoped and keeps its decision actions', async () => {
-  await withDeck([taskItem('live'), taskItem('later', { snoozed: true, snooze_until: '2099-11-01T01:00:00Z' })], async (h) => {
-    assert.doesNotMatch(h.text(), /Review later/);
-    await click(h, 'Snoozed (1)');
-    assert.ok(h.hits.some((hit) => hit.includes('kind=snoozed&view=light')));
-    assert.match(h.text(), /Review later/);
-    assert.doesNotMatch(h.text(), /Review live/);
-    await click(h, 'Approve');
-    assert.equal(h.scheduler.getSnapshot().pending.length, 1);
-    await h.act(async () => h.scheduler.undo(h.scheduler.getSnapshot().pending[0].id));
-    assert.match(h.text(), /Review later/);
-  });
-});
-
 test('paging restarts after the revision fence instead of appending stale rows', async () => {
-  const count = { total: 2, task: 2 };
   let head = 0;
   const a = taskItem('first');
   const b = taskItem('second');
   await withDeck([a, b], async (h) => {
-    await click(h, 'Load more');
+    await h.act(async () => { await new Promise((r) => setTimeout(r, 40)); });
     assert.equal(head, 2);
     assert.match(h.text(), /Review second/);
     assert.doesNotMatch(h.text(), /Review first|Do not append/);
-  }, { page: (url) => url.searchParams.has('cursor')
-    ? { counts: count, items: [taskItem('stale', { headline: 'Do not append' })], restart_required: true }
-    : ++head === 1 ? { counts: count, items: [a], next_cursor: 'cursor-a' } : { counts: { total: 1, task: 1 }, items: [b] } });
+  }, { page: (url) => {
+    const counts = { total: 2, task: head < 2 ? 2 : 1 };
+    if (url.searchParams.get('kind') !== 'task') return { counts, items: [] };
+    return url.searchParams.has('cursor')
+      ? { counts, items: [taskItem('stale', { headline: 'Do not append' })], restart_required: true }
+      : ++head === 1 ? { counts, items: [a], next_cursor: 'cursor-a' } : { counts, items: [b] };
+  } });
+});
+
+test('the next page loads as the user nears the end, not before', async () => {
+  const pages = [[taskItem('p1'), taskItem('p2'), taskItem('p3')], [taskItem('p4')]];
+  await withDeck(pages.flat(), async (h) => {
+    const cursors = () => h.hits.filter((hit) => hit.includes('cursor=')).length;
+    assert.equal(cursors(), 0);
+    assert.match(h.q('[data-debug-id="attention-deck-counter"]').textContent, /1 \/ 3\+/);
+    await press(h, 'ArrowRight');
+    await h.act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    assert.equal(cursors(), 1);
+    assert.match(h.q('[data-debug-id="attention-deck-counter"]').textContent, /2 \/ 4$/);
+  }, { page: (url) => {
+    const counts = { total: 4, task: 4 };
+    if (url.searchParams.get('kind') !== 'task') return { counts, items: [] };
+    return url.searchParams.has('cursor') ? { counts, items: pages[1] } : { counts, items: pages[0], next_cursor: 'c1' };
+  } });
 });
 
 test('locked screenshots are masked and never launch an artifact request', async () => {
@@ -566,6 +753,10 @@ test('long gist wraps and reveals any clipped rows without losing the third line
     const lines = h.q('#attention-card-crd_task_long-gist').querySelectorAll('p');
     assert.deepEqual(Array.from(lines).map((node: any) => node.textContent), gist);
     assert.ok(Array.from(lines).every((node: any) => !node.classList.contains('truncate')));
+  }, { gistOverflow: true, tray: true });
+  await withDeck([taskItem('long', { gist })], async (h) => {
+    assert.equal(button(h, 'Read full gist'), undefined, 'the deck scrolls instead of clipping');
+    assert.ok(h.text().includes(gist[2]));
   }, { gistOverflow: true });
 });
 
@@ -583,6 +774,10 @@ test('a memory pick leaves the group open and refreshes after a partial batch su
   await withDeck([a, b], async (h) => {
     const before = h.hits.filter((hit) => hit.includes('/attention?')).length;
     await click(h, 'Approve all');
+    assert.deepEqual(posts(h), [], 'a group decision can be undone');
+    h.serve([a]);
+    await h.act(async () => { await h.scheduler.flushAll(false); });
+    await h.act(async () => { await new Promise((r) => setTimeout(r, 30)); });
     assert.ok(h.hits.filter((hit) => hit.includes('/attention?')).length > before);
     assert.match(h.text(), /Remember pick-a/);
     assert.doesNotMatch(h.text(), /Remember pick-b/);
@@ -597,8 +792,11 @@ test('an action approval card renders safely with a context link and no dead con
     await withDeck([approval], async (h) => {
       assert.match(h.text(), /Save to memory.*Keeps the rule for later work/);
       assert.doesNotMatch(h.text(), /raw_payload|memory\.approve|crd_approval|task_secret|chain_secret/);
-      assert.equal(h.q('[data-debug-id="attention-card-crd_approval-open-context"]').getAttribute('href'), '#/chains/chain_secret_id/tasks/task_secret_approval');
-      assert.equal(h.q('[data-debug-id="attention-card-crd_approval"]').querySelectorAll('button').length, 0);
+      assert.equal(button(h, 'Approve'), undefined);
+      assert.equal(button(h, 'Reject'), undefined);
+      await click(h, 'Open context');
+      assert.equal(h.dom.window.location.hash, '#/chains/chain_secret_id/tasks/task_secret_approval');
+      assert.deepEqual(posts(h), []);
     }, { tray });
   }
 });

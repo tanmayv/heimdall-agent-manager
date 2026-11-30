@@ -1,18 +1,90 @@
 // Cards and the ticket placement section share only their active helpers.
-import type { AttentionBlockerItem, AttentionItem, PlacementTarget, PlacementRecoveryInput } from '../../api/endpoints/attention';
+import type { AttentionBlockerItem, AttentionCounts, AttentionItem, AttentionWireKind, PlacementTarget, PlacementRecoveryInput } from '../../api/endpoints/attention';
 
 type PlacementCandidate = { agentId: string; name: string; source: 'fleet' };
 
+/** The deck's tabs. Action cards sit in Messages, fix cards in Tickets. */
+export type DeckTab = 'agent_blocker' | 'message' | 'task' | 'memory';
+
+export const DECK_TABS: ReadonlyArray<{ id: DeckTab; label: string }> = [
+  // Live agent blockers first: an agent is stalled until someone answers.
+  { id: 'agent_blocker', label: 'Permissions' },
+  { id: 'message', label: 'Messages' },
+  { id: 'task', label: 'Tickets' },
+  { id: 'memory', label: 'Memories' },
+];
+
 /**
  * The key a card is hidden under while an action on it is pending/settled. It
- * names the card's current state, so a settled key is pruned as soon as the
- * server returns the card in any other state -- e.g. snoozing a live card, or
- * re-snoozing a snoozed one to a new time, brings it back in the Snoozed tab.
+ * names the request the user saw, so a new attempt, question or proposal under
+ * the same card is shown again at once.
  */
 export function hideKey(item: AttentionItem): string {
-  const guard = item.kind === 'task' ? item.action_refs.block_id || item.action_refs.attempt_no : undefined;
-  const version = guard ? `${item.card_id}#${guard}` : item.card_id;
-  return item.snoozed ? `${version}#snoozed@${item.snooze_until}` : version;
+  const guard = item.kind === 'task' ? item.action_refs.block_id || item.action_refs.attempt_no
+    : item.kind === 'message' ? item.action_refs.message_id
+    : item.kind === 'agent_blocker' ? undefined : item.attention_since;
+  return guard ? `${item.card_id}#${guard}` : item.card_id;
+}
+
+const TAB_KINDS: Record<DeckTab, readonly AttentionWireKind[]> = {
+  agent_blocker: ['agent_blocker'], message: ['message', 'approval'], task: ['task'], memory: ['memory'],
+};
+
+export function tabOf(item: AttentionItem): DeckTab {
+  return item.kind === 'approval' ? 'message' : item.kind;
+}
+
+/** Per-tab counts: the server's exact counts minus the cards hidden locally (one tab entry per hidden card). */
+export function tabCounts(counts: AttentionCounts, hiddenTabs: readonly DeckTab[]): Record<DeckTab, number> {
+  const result = {} as Record<DeckTab, number>;
+  for (const { id } of DECK_TABS) {
+    const total = TAB_KINDS[id].reduce((sum, kind) => sum + (counts[kind] ?? 0), 0);
+    result[id] = Math.max(0, total - hiddenTabs.filter((tab) => tab === id).length);
+  }
+  return result;
+}
+
+/** The tab to open on: the first one with something in it. */
+export function defaultTab(counts: Record<DeckTab, number>): DeckTab {
+  return DECK_TABS.find((t) => counts[t.id] > 0)?.id ?? 'message';
+}
+
+/** Where the deck goes when the current tab runs out; null = stay. */
+export function nextLiveTab(current: DeckTab, counts: Record<DeckTab, number>): DeckTab | null {
+  const start = DECK_TABS.findIndex((t) => t.id === current);
+  for (let i = 1; i < DECK_TABS.length; i += 1) {
+    const { id } = DECK_TABS[(start + i) % DECK_TABS.length];
+    if (counts[id] > 0) return id;
+  }
+  return null;
+}
+
+const URGENCY_RANK: Record<string, number> = { error: 0, warn: 1, info: 2 };
+
+/** The hub's order: urgency, then oldest first. */
+export function compareUrgency(a: AttentionItem, b: AttentionItem): number {
+  return (URGENCY_RANK[a.urgency] ?? 2) - (URGENCY_RANK[b.urgency] ?? 2) ||
+    (a.attention_since < b.attention_since ? -1 : a.attention_since > b.attention_since ? 1 : 0) ||
+    (a.card_id < b.card_id ? -1 : a.card_id > b.card_id ? 1 : 0);
+}
+
+/**
+ * One order over two separately paged kinds. A row past the last loaded row of a
+ * kind that still has pages waits, so a later page never lands before it.
+ */
+export function mergePagedItems(sources: ReadonlyArray<{ items: readonly AttentionItem[]; more: boolean }>): AttentionItem[] {
+  const limits = sources.filter((s) => s.more && s.items.length).map((s) => s.items[s.items.length - 1]);
+  return sources.flatMap((s) => s.items).sort(compareUrgency)
+    .filter((item) => limits.every((limit) => compareUrgency(item, limit) <= 0));
+}
+
+export function clampIndex(index: number, length: number): number {
+  return length <= 0 ? 0 : Math.min(Math.max(index, 0), length - 1);
+}
+
+/** Wraps around. */
+export function stepIndex(index: number, delta: number, length: number): number {
+  return length <= 0 ? 0 : (((index + delta) % length) + length) % length;
 }
 
 /** Stable across observation refreshes; each failed worker or reviewer agent has its own draft. */
@@ -51,9 +123,37 @@ export function placementRecoveryInput(target: PlacementTarget, action: 'bridge'
   throw new Error('Use the native fleet or coordinator configuration for this target');
 }
 
-/** The short chip for a task card's attention badge. */
+/** A terminal prompt is answered only in the agent terminal (no Allow / Deny). */
 export function isTerminalPromptItem(item: AttentionBlockerItem): boolean {
   return item.details.blocker_kind === 'terminal_prompt';
 }
 
-/** "Needs your permission" (provider prompt) / "Waiting for input in the terminal". */
+/** A drag/swipe this far (px) commits a card change; less snaps back. */
+export const SWIPE_COMMIT_PX = 60;
+/** ...or a quick flick: at least this far, released within FLICK_MS. */
+export const FLICK_PX = 25;
+export const FLICK_MS = 250;
+
+/** Movement (px) before a gesture is classified as a swipe or a scroll. */
+export const SWIPE_SLOP_PX = 10;
+/** A gesture is a swipe only when it is this many times more horizontal than vertical. */
+export const SWIPE_AXIS_RATIO = 2;
+
+/**
+ * Direction lock for a card gesture. Scrolling the card's content wins: the
+ * gesture is a swipe only once it is clearly horizontal; anything else past the
+ * slop is a scroll and the card stays put for the rest of it.
+ */
+export function swipeAxis(dx: number, dy: number): 'pending' | 'x' | 'y' {
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  if (Math.max(ax, ay) < SWIPE_SLOP_PX) return 'pending';
+  return ax >= SWIPE_AXIS_RATIO * ay ? 'x' : 'y';
+}
+
+/** Left swipe = next card, right swipe = previous; navigation only, never an action. */
+export function swipeDelta(dx: number, ms = Infinity): -1 | 0 | 1 {
+  const far = Math.abs(dx) >= SWIPE_COMMIT_PX || (Math.abs(dx) >= FLICK_PX && ms <= FLICK_MS);
+  if (!far) return 0;
+  return dx < 0 ? 1 : -1;
+}

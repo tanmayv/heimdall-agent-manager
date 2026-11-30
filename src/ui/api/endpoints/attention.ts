@@ -22,6 +22,7 @@ import { recoverCardPlacement } from '../../services/attention/attentionActions'
 export type AttentionRange = '6h' | '24h' | '7d' | 'all';
 export type AttentionKind = 'message' | 'task' | 'memory' | 'agent_blocker';
 export type AttentionWireKind = AttentionKind | 'approval';
+export const ATTENTION_RANGES: readonly AttentionRange[] = ['6h', '24h', '7d', 'all'];
 
 /** total = message + task + memory + approval + agent_blocker (the bar pill); snoozed is separate and never in total. */
 export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; approval?: number; snoozed: number; agent_blocker: number; assigned?: number };

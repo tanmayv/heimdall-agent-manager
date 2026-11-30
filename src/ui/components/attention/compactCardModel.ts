@@ -22,31 +22,28 @@ export function cardChainId(item: AttentionItem): string {
   return item.context.chain_id || ('chain_id' in item.action_refs ? item.action_refs.chain_id : '') || '';
 }
 
-export type AttentionCardStack = { key: string; title: string; cards: AttentionItem[][] };
-
-/** The first (most urgent) row sets the stack position. Keep each memory guard. */
-export function stackAttention(items: readonly AttentionItem[]): AttentionCardStack[] {
-  const stacks = new Map<string, AttentionCardStack>();
+/** One entry per card, in the given order. Memories of one chain share a card; each keeps its own guard. */
+export function groupCards(items: readonly AttentionItem[]): AttentionItem[][] {
+  const cards: AttentionItem[][] = [];
   const memories = new Map<string, AttentionItem[]>();
   for (const item of items) {
-    const chainId = cardChainId(item);
-    const key = chainId || 'standalone';
-    let stack = stacks.get(key);
-    if (!stack) {
-      stack = { key, title: item.context.chain_title || (chainId ? 'Task chain' : 'Other attention'), cards: [] };
-      stacks.set(key, stack);
+    if (item.kind !== 'memory' || !item.memory_group) { cards.push([item]); continue; }
+    const key = cardChainId(item) || item.memory_group;
+    const members = memories.get(key);
+    if (members) members.push(item);
+    else {
+      const group = [item];
+      memories.set(key, group);
+      cards.push(group);
     }
-    if (item.kind === 'memory' && item.memory_group) {
-      let members = memories.get(key);
-      if (!members) {
-        members = [];
-        memories.set(key, members);
-        stack.cards.push(members);
-      }
-      members.push(item);
-    } else stack.cards.push([item]);
   }
-  return [...stacks.values()];
+  return cards;
+}
+
+/** Stays the same while a group loses members, so the shown card keeps its place. */
+export function cardKey(members: readonly AttentionItem[]): string {
+  const item = members[0];
+  return item.kind === 'memory' && item.memory_group ? `memory:${cardChainId(item) || item.memory_group}` : item.card_id;
 }
 
 export type CompactLink =

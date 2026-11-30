@@ -1,7 +1,6 @@
 // Deferred, undoable attention actions (attention deck v1).
 //
-// Every one-tap action on a card (approve, discard, snooze, mark read, hand to a
-// reviewer) is HELD for a short window before it is sent, so Undo really undoes
+// Every one-tap action on a card (approve, delete, mark read) is HELD for a short window before it is sent, so Undo really undoes
 // it: nothing has happened on the server yet. The scheduler is app-level (a module
 // singleton the deck and the toast share), not deck state, so closing the deck or
 // navigating does NOT cut the window short.
@@ -21,6 +20,10 @@ export const ATTENTION_UNDO_MS = 4000;
 export type ScheduledAction = {
   /** Card the action resolves; hidden while pending and after success. */
   cardId: string;
+  /** The other members of a group the same action resolves. */
+  alsoHide?: readonly string[];
+  /** After a partial failure: the keys to bring back. Default: all of them. */
+  failedKeys?: () => readonly string[];
   /** Toast text, e.g. "Approved". No ids. */
   label: string;
   /** Sends the action. keepalive=true when flushing on page exit. */
@@ -49,6 +52,10 @@ const realTimers: Timers = {
   now: () => Date.now(),
 };
 
+function actionKeys(action: ScheduledAction): string[] {
+  return [action.cardId, ...(action.alsoHide ?? [])];
+}
+
 export function createActionScheduler(opts: { delayMs?: number; timers?: Timers } = {}) {
   const delayMs = opts.delayMs ?? ATTENTION_UNDO_MS;
   const timers = opts.timers ?? realTimers;
@@ -63,7 +70,7 @@ export function createActionScheduler(opts: { delayMs?: number; timers?: Timers 
 
   const emit = () => {
     const hidden = new Set<string>(settled);
-    for (const p of pending) hidden.add(p.cardId);
+    for (const p of pending) for (const key of actionKeys(p)) hidden.add(key);
     snapshot = { pending, hidden, error };
     for (const l of listeners) l();
   };
@@ -71,13 +78,13 @@ export function createActionScheduler(opts: { delayMs?: number; timers?: Timers 
   const execute = async (action: PendingAction, keepalive: boolean) => {
     pending = pending.filter((p) => p.id !== action.id);
     handles.delete(action.id);
-    settled = new Set(settled).add(action.cardId);
+    settled = new Set([...settled, ...actionKeys(action)]);
     emit();
     try {
       await action.run(keepalive);
     } catch (e: any) {
       const next = new Set(settled);
-      next.delete(action.cardId);
+      for (const key of action.failedKeys?.() ?? actionKeys(action)) next.delete(key);
       settled = next;
       error = `${action.label} failed: ${e?.message || 'request failed'}`;
       emit();
