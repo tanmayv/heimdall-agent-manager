@@ -3,6 +3,7 @@ package card
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
@@ -348,4 +349,100 @@ test_attention_approval_update_fences_same_second_cursor :: proc(t: ^testing.T) 
 	if !testing.expect(t, e2.code == .None, e2.message) do return
 	testing.expect(t, p2.restart_required, "changed approval requires a fresh traversal")
 	testing.expect(t, len(p2.items) == 1 && p2.items[0].card.card_id != seen, "seen approval is not emitted again")
+}
+
+@(test)
+test_attention_escalations_are_fix_cards_with_options :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_fix_cards", in_memory = true)
+	defer ph_close(&h)
+	Case :: struct { id, block, generated, gist, first: string, options: int, hub: bool }
+	cases := []Case{
+		{"task_failed", `{"kind":"human","reason":"recovery_escalated","cause":"oscillation","escalation":"failed_again","recovery_task_id":"task_secret"}`, "", "It was recovered once and failed again: it is stuck in review rounds.", "retry", 3, true},
+		{"task_agent", `{"kind":"agent_not_running","agent_id":"agt_secret","bridge_id":"brg_secret","reason":"Agent agt_secret is not running","recovery_escalated":"coordinator_down"}`, "", "The coordinator is not running, and its agent is not running.", "start", 3, true},
+		{"task_merge", `{"kind":"human","reason":"merge_conflict","since_ms":1}`, "", "Its finished branch has a merge conflict that needs you.", "retry", 3, true},
+		{"task_ask", `{"kind":"human","reason":"Which way?","user_ask":{"v":1,"headline":"Pick a machine","gist":["The ticket needs another machine."],"options":[{"id":"cancel","label":"Use the laptop"},{"id":"wait","label":"Wait"}]}}`, `{"kind":"recovery","task_id":"task_failed"}`, "The ticket needs another machine.", "cancel", 2, false},
+		{"task_plain", `{"kind":"human","reason":"Should it move to the laptop?"}`, `{"kind":"recovery","task_id":"task_failed"}`, "Should it move to the laptop?", "retry", 3, true},
+	}
+	for c in cases {
+		task := ph_task(c.id, .In_Validation, ph_ago(0))
+		task.blocked_on_json = c.block
+		task.generated_by_json = c.generated
+		ph_save_task(t, &h, task)
+	}
+	result, err := list_attention(&h.svc, ph_auth(), "all", "task", true, {light = true})
+	defer delete(result.items)
+	if !testing.expect(t, err.code == .None && len(result.items) == len(cases), err.message) do return
+	for item in result.items {
+		id := attention_json_field(item.card.action_refs_json, "task_id")
+		for c in cases {
+			if c.id != id do continue
+			testing.expect_value(t, item.type, "fix")
+			testing.expect_value(t, item.hub_options, c.hub)
+			if testing.expect(t, len(item.ask.gist) == 1 && len(item.ask.options) == c.options, id) {
+				testing.expect_value(t, item.ask.gist[0], c.gist)
+				testing.expect_value(t, item.ask.options[0].id, c.first)
+			}
+			testing.expect_value(t, contracts.user_ask_validate(item.ask), "")
+			stored, _ := ph_card(t, &h, item.card.card_id)
+			testing.expect(t, !strings.contains(stored.rationale, "_"), stored.rationale)
+		}
+	}
+	// A sealed title stays the headline of a hub escalation.
+	for item in result.items do if item.hub_options do testing.expect(t, item.sealed_title != "", "sealed ticket title")
+}
+
+// With recovery on none of the four problems projects a card while the hub or
+// the coordinator has it; the same ticket escalated does.
+@(test)
+test_projector_recovery_on_hides_system_problems :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_recovery_hidden", in_memory = true)
+	defer ph_close(&h)
+	h.engine.recovery_tasks = true
+	Case :: struct { id, block: string, visible: bool }
+	for c in ([]Case{
+		{"task_stuck", `{"kind":"human","reason":"oscillation","since_ms":1}`, false},
+		{"task_spent", `{"kind":"human","reason":"budget_exhausted","since_ms":1}`, false},
+		{"task_down", `{"kind":"agent_not_running","agent_id":"agt_x","reason":"Agent agt_x is not running","since_ms":1}`, false},
+		{"task_wait", `{"kind":"recovery","ref":"task_r","cause":"oscillation","since_ms":1}`, false},
+		{"task_up", `{"kind":"human","reason":"recovery_escalated","cause":"oscillation","escalation":"failed_again"}`, true},
+		{"task_up2", `{"kind":"agent_not_running","agent_id":"agt_x","reason":"x","recovery_escalated":"coordinator_down"}`, true},
+		{"task_q", PH_BLOCK, true},
+	}) {
+		task := ph_task(c.id, .In_Validation, ph_ago(0))
+		task.blocked_on_json = c.block
+		ph_save_task(t, &h, task)
+		_, found := ph_card(t, &h, attention_task_card_id(task.task_id))
+		testing.expectf(t, found == c.visible, "%s", c.id)
+	}
+	place := ph_task("task_place", .In_Progress, ph_ago(0))
+	place.state = .Ready
+	ph_save_task(t, &h, place)
+	// (No fmt: it reads `}}` as one brace.)
+	snapshot :: proc(reason: string) -> string {
+		return strings.concatenate({`{"schema_version":1,"failures":[{"phase":"work","agent_id":"agt_w","bridge_id":"br_x","reason":"`, reason, `","message":"m","fingerprint":"fp","configuration":"cfg"}]}`}, context.temp_allocator)
+	}
+	_, _ = taskv2.save_facet_verbatim(&h.engine, place, 0, taskv2.FACET_PLACEMENT, snapshot("provider_ineligible"), taskv2.FACET_WRITER_HUB)
+	projected, perr := project_task_card(&h.svc, PH_OWNER, place.task_id)
+	testing.expect(t, projected, perr.message)
+	_, found := ph_card(t, &h, attention_placement_card_id(place))
+	testing.expect(t, !found, "no placement card")
+	// An offline machine: quiet for two minutes, then one sentence and two buttons.
+	_, _ = taskv2.save_facet_verbatim(&h.engine, place, 0, taskv2.FACET_PLACEMENT, snapshot("bridge_offline"), taskv2.FACET_WRITER_HUB)
+	_, _ = project_task_card(&h.svc, PH_OWNER, place.task_id)
+	_, found = ph_card(t, &h, attention_placement_card_id(place))
+	testing.expect(t, !found, "brief outage")
+	saved_old, old_err := iface.taskchain_save_facet(&h.tasks, domain.Task_Attempt_Facet{task_id = place.task_id, chain_id = PH_CHAIN, v = 1, owner_user_id = PH_OWNER, attempt_no = 0, kind = taskv2.FACET_PLACEMENT, body_json = snapshot("bridge_offline"), writer = taskv2.FACET_WRITER_HUB, written_at = "2026-10-01T00:00:00Z"})
+	testing.expect(t, saved_old, old_err.message)
+	_, _ = project_task_card(&h.svc, PH_OWNER, place.task_id)
+	_, found = ph_card(t, &h, attention_placement_card_id(place))
+	if !testing.expect(t, found, "a long outage is never hidden") do return
+	result, _ := list_attention(&h.svc, ph_auth(), "all", "task", true, {light = true})
+	defer delete(result.items)
+	for item in result.items {
+		if item.card.provider != CARD_PROVIDER_TASK_PLACEMENT do continue
+		testing.expect(t, item.type == "fix" && item.hub_options && len(item.ask.options) == 2, "buttons")
+		testing.expect_value(t, item.ask.gist[0], "Its machine is offline.")
+	}
 }

@@ -206,7 +206,7 @@ recovery_placement_problem :: proc(svc: ^Service, task: domain.Task) -> Recovery
 
 // A bridge that exists but is away. A missing or unnamed one is a placement
 // problem, not an outage.
-@(private = "file")
+@(private = "package")
 recovery_bridge_offline :: proc(svc: ^Service, bridge_id: string) -> bool {
 	if bridge_id == "" || svc.bridges == nil do return false
 	bridge, found, err := iface.bridge_get_bridge(svc.bridges, bridge_id)
@@ -245,9 +245,18 @@ recovery_hides_block :: proc(svc: ^Service, task: domain.Task) -> bool {
 recovery_hides_placement :: proc(svc: ^Service, task: domain.Task) -> bool {
 	if !recovery_enabled(svc) || !recovery_eligible(task) do return false
 	if is_recovery_block(task.blocked_on_json) || is_recovery_escalated_block(task.blocked_on_json) do return true
-	if recovery_placement_problem(svc, task).cause == .None do return false
-	_, live := recovery_chain_live(svc, task)
-	return live
+	if _, live := recovery_chain_live(svc, task); !live do return false
+	if recovery_placement_problem(svc, task).cause != .None do return true
+	// Only offline machines are left: a brief outage shows nothing, a longer one
+	// is the user's (it never becomes a recovery task).
+	facet, found := get_facet(svc, task, task.attempt_no, FACET_PLACEMENT)
+	return found && now_ms(svc.clock) < to_ms(facet.written_at) + RECOVERY_GRACE_SECONDS * 1000
+}
+
+// placement_offline: every failure is a machine that is away.
+placement_offline :: proc(svc: ^Service, failures: []Placement_Failure) -> bool {
+	for f in failures do if f.reason != "bridge_offline" && !recovery_bridge_offline(svc, f.bridge_id) do return false
+	return len(failures) > 0
 }
 
 // ---- timers --------------------------------------------------------------------------
@@ -280,9 +289,9 @@ fire_recovery_check :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result {
 		if rok, _ := reconcile_placement_for_task_in_uow(svc, u, chain, task); !rok do return .Failed
 		problem = recovery_placement_problem(svc, task)
 	}
-	if problem.cause == .None do return .Noop
-	// The block's visibility can change with time alone (offline past the grace).
+	// Visibility can change with time alone (a machine offline past the grace).
 	effect_attention(u, task)
+	if problem.cause == .None do return .Acted
 	switch recovery_step(svc, u, chain, task, problem) {
 	case .Failed: return .Failed
 	case .Waiting: return .Acted

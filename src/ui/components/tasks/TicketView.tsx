@@ -9,7 +9,7 @@ import { buildRouteHash } from '../../utils/appLocation';
 import { decryptEmbeddedVaultTokens } from '../../utils/vaultContent';
 import { containsVaultArmored } from '../../utils/vaultCrypto';
 import { VaultText } from '../vault';
-import { TASK_STATE_LABELS, TASK_STATE_TONE, getTaskPeople, normalizeTaskState, taskHold } from './taskV2Types';
+import { TASK_STATE_LABELS, TASK_STATE_TONE, getTaskPeople, normalizeTaskState, recoveryTaskId, taskHold } from './taskV2Types';
 import { TASK_ACTION_LABELS, editLock, getTaskActions, isDraft, recheckToast, type TaskActionId } from './taskActions';
 import { useTaskActions } from './useTaskActions';
 import { TaskComposer } from './TaskComposer';
@@ -483,7 +483,8 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
         </div>
       )}
       <div ref={decisionRef}>
-        <TicketDecisionBlock task={task} chainId={chainId} actions={actions} names={ctx.names} now={now} />
+        <TicketDecisionBlock task={task} chainId={chainId} actions={actions} names={ctx.names} now={now}
+          onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />
       </div>
       <TicketRequirementsCard
         task={task}
@@ -527,7 +528,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
         <div className={`mx-auto flex w-full flex-col gap-5 p-4 sm:p-5 ${wide ? 'max-w-6xl' : ''}`}>
           {masked && <VaultLockedBanner debugId="ticket-view-vault-locked" editing />}
           {header}
-          {!isFinishedTask(task) && <TicketPlacement key={taskId} chainId={chainId} taskId={taskId} />}
+          {!isFinishedTask(task) && !recoveryTaskId(task) && <TicketPlacement key={taskId} chainId={chainId} taskId={taskId} />}
           {wide ? (
             <div className="grid grid-cols-[minmax(0,1fr)_18rem] gap-6">
               {mainColumn}
