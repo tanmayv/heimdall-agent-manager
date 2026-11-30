@@ -102,7 +102,11 @@ rows must immediately invalidate an older row's hint in the UI until refetched.
 Only the **last durable user-visible message** in the conversation can show
 interactive flat options or grouped questions. Any newer user or agent message
 expires the controls; the original content stays readable. Agent-to-agent inbox
-rows do not count as user-visible. Eligibility follows newest durable insertion (SQLite rowid), including equal or
+rows do not count as user-visible. Neither does the outcome of a decided action
+card: a user message whose `action_card_id` the Hub checked (the owner's card,
+accepted, rejected or discarded, sent by this conversation's agent, once per
+card). The Hub stores that as `action_card_outcome` metadata; a client cannot set
+it, and an ID that fails the check leaves an ordinary message. Eligibility follows newest durable insertion (SQLite rowid), including equal or
 out-of-order timestamps; UI-only synthetic rows never count. History display
 retains chronological order (`created_at DESC, message_id DESC`), independently
 of eligibility. Visible history pagination returns an opaque `next_cursor` token
