@@ -515,6 +515,59 @@ test_grant_unconfirmed_resends_once_then_blocks_dispatch :: proc(t: ^testing.T) 
 	}
 }
 
+// Outside a savepoint no move_effects has created the stops key, so the flush
+// sees a run with no stops entry at all.
+@(test)
+test_unconfirmed_redelivery_outside_savepoint_flushes_run_without_stops :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "t_unconf_flat")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_unconf_flat")
+	seed_fleet(fx, chain, "agt_w")
+	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "idle")
+	_ = publish_task(t, fx, chain, "task_1")
+	lease, held := lease_of(fx, "inst_w1")
+	if !testing.expect(t, held && lease.confirmed_at == "", "unconfirmed lease") do return
+	wake_log_reset(log)
+	u, opened, err := begin_uow(&fx.svc)
+	if !testing.expect(t, opened, err.message) do return
+	effect_wake_lease(&fx.svc, &u, lease, get_task(fx, "task_1"))
+	testing.expect_value(t, len(u.effects.runs), 1)
+	testing.expect_value(t, len(u.effects.stops), 0)
+	committed, cerr := end_uow(&fx.svc, &u, true)
+	testing.expect(t, committed, cerr.message)
+	testing.expect_value(t, len(log.cmds), 1)
+	testing.expect(t, wake_log_has_run(log, "inst_w1"), "wake re-sent")
+	testing.expect(t, !wake_log_has_stop(log, "inst_w1"), "no stop sent")
+}
+
+// A savepoint that only queued stops merges into a parent with no runs for that
+// key; a parent restart of the same instance still wins over the stop.
+@(test)
+test_move_effects_merges_stops_without_parent_runs :: proc(t: ^testing.T) {
+	inst := domain.Agent_Instance{agent_instance_id = "inst_w1", bridge_id = "br_1", run_count = 3}
+	key := strings.concatenate({"br_1", "\x00", "chain_1"}, context.temp_allocator)
+	parent, child: Uow
+	defer destroy_effects(&parent.effects)
+	effect_stop(&child, inst, "chain_1", STOP_REASON_IDLE_TTL)
+	move_effects(&parent.effects, &child.effects)
+	stops, has := parent.effects.stops[key]
+	if testing.expect(t, has && len(stops) == 1, "stop merged") {
+		testing.expect_value(t, stops[0].instance_id, "inst_w1")
+		testing.expect_value(t, stops[0].run_count, 3)
+	}
+
+	restarting, stopping: Uow
+	defer destroy_effects(&restarting.effects)
+	run_key := effects_key(&restarting.effects, "br_1", "chain_1")
+	runs := make([dynamic]Lease_Wake)
+	append(&runs, Lease_Wake{agent_instance_id = "inst_w1"})
+	restarting.effects.runs[run_key] = runs
+	effect_stop(&stopping, inst, "chain_1", STOP_REASON_IDLE_TTL)
+	move_effects(&restarting.effects, &stopping.effects)
+	testing.expect_value(t, len(restarting.effects.stops[key]), 0)
+}
+
 @(test)
 test_idle_ttl_stops_stranded_instance :: proc(t: ^testing.T) {
 	fx, log, ok := lease_fixture(t, "t_idle")

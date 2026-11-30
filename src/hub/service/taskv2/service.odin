@@ -404,9 +404,11 @@ move_effects :: proc(dst, src: ^Effects) {
 	}
 	for key, entries in src.stops {
 		current := dst.stops[key]
+		// Ranging over a missing map key reads nil with the pinned compiler.
+		runs, has_runs := dst.runs[key]
 		for entry in entries {
 			already_present := false
-			for run in dst.runs[key] do if run.agent_instance_id == entry.instance_id { already_present = true; break }
+			if has_runs do for run in runs do if run.agent_instance_id == entry.instance_id { already_present = true; break }
 			for stop in current do if stop.instance_id == entry.instance_id { already_present = true; break }
 			if !already_present do append(&current, entry)
 		}
