@@ -10,6 +10,7 @@ import metrics "odin_test:lib/metrics"
 import http "odin_test:hub/transport/http"
 import project_service "odin_test:hub/service/project"
 import push_service "odin_test:hub/service/push"
+import card_service "odin_test:hub/service/card"
 import retention_service "odin_test:hub/service/retention"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import billing_service "odin_test:hub/service/billing"
@@ -46,6 +47,7 @@ init_metrics :: proc() -> ^metrics.Registry {
 	dbt.init(reg) // no-op when HEIMDALL_DB_TELEMETRY=off
 	reaper_metrics_init(reg)
 	retention_service.retention_metrics_init(reg)
+	card_service.attention_quality_metrics_init(reg)
 	db_collectors_init(reg)
 	push_service.push_metrics_init(reg)
 	billing_service.billing_metrics_init(reg)

@@ -67,7 +67,7 @@ test('a hub refusal reaches the user as the hub message', async () => {
 test('the attention deck cancel sends the same contract', async () => {
   const capture = installFetchCapture();
   const { cancelTask } = await import('../src/ui/services/attention/attentionActions.ts');
-  await cancelTask({ chain_id: 'chain_1', task_id: 'task_1' } as any, false);
+  await cancelTask({ chain_id: 'chain_1', task_id: 'task_1' } as any);
   const sent = capture.find((r) => CANCEL_URL.test(r.url));
   assert.equal(sent.method, 'POST');
   assert.ok(sent.body.reason.trim(), 'reason is required by the hub');

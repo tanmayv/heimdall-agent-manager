@@ -16,13 +16,13 @@ import type { QuoteContext } from '../src/ui/utils/quoteContext.ts';
 
 // REQ-MORPH (conversation page): AgentChatPane opts in to the morphing composer. Every open
 // condition the pane owns (focus, raw draft incl. restored whitespace, attachments, the
-// native file chooser, quotes, borrowed tray modes, owned menus, pending reconfiguration,
+// native file chooser, quotes, owned menus, pending reconfiguration,
 // read-only) must hold the card open, and the classic controls/IDs must survive.
 
 const sampleQuote: QuoteContext = { version: 1, id: 'q1', selectedText: 'quoted words', capturedAt: 1,
   source: { kind: 'agent_message', messageId: 'm1', conversationId: 'workerchat', chainId: 'c', agentInstanceId: 'worker', author: 'Worker', createdUnixMs: 1, href: '#/conversations/worker?msg=m1' } };
 
-type Options = { draft?: string; attention?: boolean; recovery?: boolean; aux?: boolean; onOpenAuxTab?: (content: any, title?: string) => void };
+type Options = { draft?: string; attention?: any[]; messages?: any[]; recovery?: boolean; aux?: boolean; onOpenAuxTab?: (content: any, title?: string) => void };
 
 async function fixture(options: Options, run: (ctx: any) => Promise<void>) {
   const dom = new JSDOM('<div id="root"></div><button id="outside">outside</button>', { url: 'http://localhost/#/conversations/worker', pretendToBeVisual: true });
@@ -58,7 +58,7 @@ async function fixture(options: Options, run: (ctx: any) => Promise<void>) {
     const url = new URL(String(input), 'http://localhost'); const path = url.pathname;
     let data: any = {};
     if (path.includes('/chats/by-instance/')) data = { conversation_id: 'workerchat', agent_instance_id: 'worker', agent_id: 'worker-identity', chain_id: 'c', runtime_status: 'running' };
-    else if (path.endsWith('/messages')) data = [];
+    else if (path.endsWith('/messages')) data = options.messages || [];
     else if (path.endsWith('/conversation')) data = { chain_id: 'c', coordinator_agent_instance_id: 'coord', conversation_id: 'coordchat', replaced_coordinator_instance_ids: [] };
     else if (/\/agent-instances\/[^/]+$/.test(path)) data = { agent_instance_id: 'worker', agent_id: 'identity', provider: 'claude', model: 'opus', bridge_id: 'b', runtime_status: 'running' };
     else if (path.endsWith('/reconfigurations')) data = { operations: options.recovery ? [{ operation_id: 'op1', agent_instance_id: 'worker', phase: 'recovery_required', revision: 1,
@@ -68,11 +68,10 @@ async function fixture(options: Options, run: (ctx: any) => Promise<void>) {
     else if (path.endsWith('/agents/live')) data = [];
     else if (path.endsWith('/task-chains/c')) data = { chain_id: 'c', title: 'Test chain', coordinator_agent_instance_id: 'coord', members: [] };
     else if (path.endsWith('/tasks')) data = [];
-    else if (path.endsWith('/attention')) data = { items: options.attention && url.searchParams.get('kind') === 'task' ? [{
-      card_id: 'crd_review', kind: 'task', provider: 'task_validation', title: 'Review task', status: 'pending', snoozed: false,
-      urgency: 'warn', operations: [], action_refs: { chain_id: 'c', task_id: 'task_review' },
-      details: { attention: 'review', status: 'in_review', priority: 'p2' }, context: { chain_title: 'Test chain' },
-    }] : [] };
+    else if (path.endsWith('/attention')) {
+      const items = options.attention || [];
+      data = { items, counts: { total: items.length, task: items.filter((item) => item.kind === 'task').length, message: items.filter((item) => item.kind === 'message').length } };
+    }
     return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data }), json: async () => ({ data }) } as any;
   }) as any;
   if (options.draft !== undefined) dom.window.localStorage.setItem('heimdall:composer:draft:worker', options.draft);
@@ -95,7 +94,7 @@ async function fixture(options: Options, run: (ctx: any) => Promise<void>) {
         projectExplorerAccess: 'disabled', directories: [], members: [], participantIds: null, isResolved: true } as any } as any);
     }
     await act(async () => root.render(React.createElement(Provider, { store, children: React.createElement(ShortcutProvider, { children: content }) })));
-    await wait(() => Boolean(q('conversation-composer-card') || q('action-tray')), 'composer or action tray rendered');
+    await wait(() => Boolean(q('conversation-composer-card')), 'composer rendered');
     await run({ dom, store, q, wait, expanded, focusIn, blurTo, outside: dom.window.document.getElementById('outside')! });
   } finally {
     await act(async () => { root.unmount(); store.dispatch(heimdallApi.util.resetApiState()); await new Promise(r => setTimeout(r, 60)); });
@@ -184,21 +183,51 @@ test('quotes, attachments chooser lifecycle, owned status menu and mention popup
   });
 });
 
-test('borrowed Request changes tray mode holds it open with an empty tray draft and Escape cancels the mode first', async () => {
-  await fixture({ attention: true }, async ({ q, wait, expanded, blurTo, outside, dom }) => {
-    await wait(() => Boolean(q('action-tray-request-changes')) || Boolean(q('action-tray-need-you-pill')), 'action tray');
-    if (!q('action-tray-request-changes')) await act(async () => q('action-tray-need-you-pill').click());
-    await act(async () => q('action-tray-request-changes').click());
-    await wait(() => Boolean(q('conversation-composer-tray-mode')), 'borrowed mode');
-    await blurTo(outside);
-    assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).value, '');
-    assert.equal(expanded(), 'true', 'borrowed tray mode holds it open');
-    q('conversation-composer-input').focus();
-    await act(async () => { q('conversation-composer-input').dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
-    await wait(() => !q('conversation-composer-tray-mode'), 'Escape cancels the borrowed mode');
-    assert.equal(dom.window.document.activeElement, q('conversation-composer-input') ?? dom.window.document.activeElement);
+function reviewCard(id = 'review', extra: any = {}) {
+  return { card_id: `crd_${id}`, kind: 'task', type: 'approve', headline: `Review ${id}`, gist: ['Ready.'], status: 'pending', snoozed: false, urgency: 'warn',
+    action_refs: { chain_id: 'c', task_id: `task_${id}`, attempt_no: 1 }, context: { chain_id: 'c', chain_title: 'Test chain' }, ...extra };
+}
+
+test('attention rows start collapsed beside the composer and opening them keeps the draft', async () => {
+  await fixture({ attention: [reviewCard()], draft: 'half a message' }, async ({ q, wait }) => {
+    await wait(() => Boolean(q('action-tray-need-you-pill')), 'attention pill');
+    assert.ok(q('conversation-composer-input'));
+    assert.equal(q('action-tray'), null, 'a waiting card never takes the dock');
+    assert.match(q('action-tray-need-you-pill').textContent, /1 need you/);
+    await act(async () => q('action-tray-need-you-pill').click());
+    assert.ok(q('action-tray'));
+    assert.ok(q('attention-card-crd_review-approve'));
+    assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).value, 'half a message');
+    await act(async () => q('action-tray-collapse').click());
+    assert.equal(q('action-tray'), null);
+    assert.ok(q('action-tray-need-you-pill'));
   });
 });
+
+const liveQuestion = { message_id: 'msg_live', direction: 'agent_to_user', sender_agent_instance_id: 'worker', body: 'Which approach?', created_unix_ms: 100,
+  is_latest_message: true, metadata: { options: ['Keep it', 'Skip it'] } };
+const questionRefs = { conversation_id: 'workerchat', message_id: 'msg_live', agent_instance_id: 'worker' };
+const questionCards: Record<string, any> = {
+  standalone: { card_id: 'crd_question', kind: 'message', type: 'answer', headline: 'Which approach?', gist: [], status: 'pending', snoozed: false, urgency: 'info',
+    action_refs: questionRefs, context: { chain_id: 'c', chain_title: 'Test chain' } },
+  linked: reviewCard('question', { type: 'answer', headline: 'Which approach?', action_refs: { chain_id: 'c', task_id: 'task_question', block_id: 'b1', ...questionRefs } }),
+};
+for (const [kind, card] of Object.entries(questionCards)) {
+  test(`a ${kind} question card is left out only while its chat controls are live, and the count follows`, async () => {
+    const messages: any[] = [liveQuestion];
+    await fixture({ attention: [card, reviewCard()], messages }, async ({ q, wait }) => {
+      await wait(() => /1 need you/.test(q('action-tray-need-you-pill')?.textContent || ''), 'only the review is counted');
+      await act(async () => q('action-tray-need-you-pill').click());
+      assert.equal(q('attention-card-crd_question'), null);
+      assert.ok(q('attention-card-crd_review'));
+      const { expireConversationOptions } = await import('../src/ui/api/conversationMessageEvents.ts');
+      messages.splice(0, 1, { ...liveQuestion, is_latest_message: false });
+      await act(async () => expireConversationOptions('workerchat'));
+      await wait(() => Boolean(q('attention-card-crd_question')), 'superseded question returns as a row');
+      assert.match(q('action-tray').textContent, /2 need you/);
+    });
+  });
+}
 
 test('pending reconfiguration (recovery, read-only) keeps Reset/Apply and the read-only notice visible at full size while unfocused', async () => {
   await fixture({ recovery: true }, async ({ q, wait, expanded }) => {

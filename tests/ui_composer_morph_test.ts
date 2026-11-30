@@ -250,8 +250,8 @@ test('any draft character holds it open after blur, including whitespace and res
   assert.equal(expandedOf(container), 'false', 'clearing a blurred field collapses');
 });
 
-test('explicit flags (attachments, quotes, borrowed, owned menu/portal, upload, pending, read-only) each hold it open', async () => {
-  const flags: [keyof Inputs, string][] = [['hasAttachments', 'attachments'], ['hasQuotes', 'quotes'], ['borrowed', 'borrowed'], ['menuOpen', 'menu'], ['uploadActive', 'upload'], ['pendingActions', 'pending-actions'], ['readOnly', 'read-only']];
+test('explicit flags (attachments, quotes, owned menu/portal, upload, pending, read-only) each hold it open', async () => {
+  const flags: [keyof Inputs, string][] = [['hasAttachments', 'attachments'], ['hasQuotes', 'quotes'], ['menuOpen', 'menu'], ['uploadActive', 'upload'], ['pendingActions', 'pending-actions'], ['readOnly', 'read-only']];
   for (const [flag, reason] of flags) {
     assert.deepEqual(composerExpansionReasons({ draft: '', [flag]: true }, false), [reason]);
   }

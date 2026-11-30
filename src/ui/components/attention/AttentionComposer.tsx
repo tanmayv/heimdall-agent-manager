@@ -13,6 +13,9 @@ import {
 
 export type ComposerAttachment = { localId: string; name: string; status: 'uploading' | 'uploaded' | 'error'; id: string; link: string; error: string };
 
+/** Typed text kept for a card whose send failed. `panel` is what it was typed into. */
+export type AttentionComposerDraft = { panel: 'changes' | 'answer' | 'reply' | 'comment'; text: string; attachments: readonly ComposerAttachment[] };
+
 export type ComposerSubmit = { text: string; attachments: ComposerAttachment[] };
 
 /**
@@ -31,6 +34,7 @@ export function AttentionComposer({
   onSecondary,
   onCancel,
   debugId,
+  initial,
 }: {
   placeholder: string;
   originKind: string;
@@ -42,13 +46,15 @@ export function AttentionComposer({
   onSecondary?: (value: ComposerSubmit) => Promise<void>;
   onCancel: () => void;
   debugId: string;
+  /** A draft to start from. */
+  initial?: AttentionComposerDraft;
 }) {
-  const [text, setText] = useState('');
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [text, setText] = useState(initial?.text ?? '');
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>(() => (initial?.attachments ?? []).map((a, i) => ({ ...a, localId: `att_${i + 1}` })));
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [createArtifact] = useCreateArtifactMutation();
-  const counter = useRef(0);
+  const counter = useRef(initial?.attachments.length ?? 0);
 
   const upload = async (file: File) => {
     counter.current += 1;
@@ -101,7 +107,8 @@ export function AttentionComposer({
     >
       <textarea
         data-debug-id={`${debugId}-input`}
-        autoFocus
+        // A draft that came back by itself does not take the focus.
+        autoFocus={!initial}
         value={text}
         placeholder={placeholder}
         rows={3}

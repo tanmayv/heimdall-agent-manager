@@ -29,6 +29,7 @@ import { TicketAttemptsCard } from './TicketAttemptsCard';
 import { TicketChangesCard } from './TicketChangesCard';
 import { TicketDetailsCard } from './TicketDetailsCard';
 import { TicketSkeleton } from './TicketCard';
+import { TicketPlacement } from './TicketPlacement';
 
 /** Below this width the side column stacks above the main column (REQ-T3). */
 export const TICKET_TWO_COLUMN_MIN_PX = 900;
@@ -526,6 +527,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
         <div className={`mx-auto flex w-full flex-col gap-5 p-4 sm:p-5 ${wide ? 'max-w-6xl' : ''}`}>
           {masked && <VaultLockedBanner debugId="ticket-view-vault-locked" editing />}
           {header}
+          {!isFinishedTask(task) && <TicketPlacement key={taskId} chainId={chainId} taskId={taskId} />}
           {wide ? (
             <div className="grid grid-cols-[minmax(0,1fr)_18rem] gap-6">
               {mainColumn}

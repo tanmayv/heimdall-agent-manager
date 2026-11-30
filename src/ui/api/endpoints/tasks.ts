@@ -1434,8 +1434,8 @@ export const tasksApi = heimdallApi.injectEndpoints({
       invalidatesTags: (_result, _error, { taskId, chainId }) => preciseTaskTags(taskId, chainId, true),
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    addTaskComment: build.mutation<any, { taskId: string; chainId: string; body: string; agentToken?: string; resolveImmediately?: boolean }>({
-      queryFn: async ({ taskId, chainId, body }, api) => {
+    addTaskComment: build.mutation<any, { taskId: string; chainId: string; body: string; agentToken?: string; resolveImmediately?: boolean; keepalive?: boolean }>({
+      queryFn: async ({ taskId, chainId, body, keepalive }, api) => {
         try {
           const state: any = api.getState();
           const isUnlocked = Boolean(state?.vault?.isUnlocked);
@@ -1446,7 +1446,7 @@ export const tasksApi = heimdallApi.injectEndpoints({
             commentBody = await encryptVaultText(commentBody, activeKey);
           }
 
-          const data = await cookieMutation(`/task-chains/${encodeURIComponent(chainId)}/tasks/${encodeURIComponent(taskId)}/comments`, 'POST', { body: commentBody });
+          const data = await cookieMutation(`/task-chains/${encodeURIComponent(chainId)}/tasks/${encodeURIComponent(taskId)}/comments`, 'POST', { body: commentBody }, { keepalive });
           return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };

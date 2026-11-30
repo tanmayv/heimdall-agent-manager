@@ -374,9 +374,13 @@ export function auxTabTitle(tab: Pick<AuxTab, 'content' | 'title'>): string {
  */
 export function resolveLegacyPanelToAuxContent(
   panel: string | null | undefined,
-  params: { filePath?: string | null; taskId?: string | null; chainId?: string | null } = {},
+  params: { filePath?: string | null; taskId?: string | null; chainId?: string | null; agentInstanceId?: string } = {},
 ): AuxContent | null {
   switch ((panel || '').trim()) {
+    case 'terminal': {
+      const agentInstanceId = clean(params.agentInstanceId);
+      return agentInstanceId ? { type: 'agentPty', agentInstanceId } : null;
+    }
     case 'files':
     case 'rundir':
       return { type: 'files', path: params.filePath || null };

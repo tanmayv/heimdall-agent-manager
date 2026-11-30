@@ -211,14 +211,12 @@ function inertWhen(hidden: boolean): HTMLAttributes<HTMLElement> {
 }
 
 /** What keeps a morphing composer open besides focus. Every flag is explicit so state the
- *  DOM cannot see (portal menus, uploads, borrowed tray modes) still holds it open. */
+ *  DOM cannot see (portal menus, uploads) still holds it open. */
 export type ComposerExpansionInputs = {
   /** The current draft; any character (whitespace, a restored draft) holds it open. */
   draft: string;
   hasAttachments?: boolean;
   hasQuotes?: boolean;
-  /** Another surface borrowed the composer (Answer / Request changes tray mode). */
-  borrowed?: boolean;
   /** A popup the composer owns is open, including portaled menus, sheets and mentions. */
   menuOpen?: boolean;
   /** The file picker or an upload is in flight. */
@@ -229,7 +227,7 @@ export type ComposerExpansionInputs = {
   readOnly?: boolean;
 };
 
-export type ComposerExpansionReason = 'focus' | 'draft' | 'attachments' | 'quotes' | 'borrowed' | 'menu' | 'upload' | 'pending-actions' | 'read-only';
+export type ComposerExpansionReason = 'focus' | 'draft' | 'attachments' | 'quotes' | 'menu' | 'upload' | 'pending-actions' | 'read-only';
 
 export type ComposerExpansion = {
   expanded: boolean;
@@ -255,7 +253,6 @@ export function composerExpansionReasons(inputs: ComposerExpansionInputs, focusW
   if (inputs.draft.length > 0) reasons.push('draft');
   if (inputs.hasAttachments) reasons.push('attachments');
   if (inputs.hasQuotes) reasons.push('quotes');
-  if (inputs.borrowed) reasons.push('borrowed');
   if (inputs.menuOpen) reasons.push('menu');
   if (inputs.uploadActive) reasons.push('upload');
   if (inputs.pendingActions) reasons.push('pending-actions');
@@ -372,7 +369,7 @@ export type MessageComposerMorphShellProps = {
   debugPrefix: string;
   /** Debug ID for the shell root; defaults to `${debugPrefix}-composer-morph`. */
   debugId?: string;
-  /** Always visible, above the context row: attachment/quote trays, borrowed-mode banners. */
+  /** Always visible, above the context row: attachment/quote trays. */
   leading?: ReactNode;
   /** Collapsible context row (bridge, project, runtime status). */
   context?: ReactNode;

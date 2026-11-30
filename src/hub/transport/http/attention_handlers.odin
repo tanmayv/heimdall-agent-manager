@@ -65,6 +65,7 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 	strings.write_string(&b, `","counts":`)
 	write_attention_counts_json(&b, result.counts)
 	if with_items {
+		if filters.light && !result.restart_required do card_service.attention_quality_observe(result.items)
 		strings.write_string(&b, `,"items":[`)
 		for item, i in result.items {
 			if i > 0 do strings.write_byte(&b, ',')
@@ -159,7 +160,9 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 	}
 	strings.write_string(b, `,"action_refs":`)
 	strings.write_string(b, c.action_refs_json if c.action_refs_json != "" else "{}")
-	strings.write_string(b, `,"context":{"chain_title":"`)
+	strings.write_string(b, `,"context":{"chain_id":"`)
+	write_handler_json_string(b, item.ctx.chain_id)
+	strings.write_string(b, `","chain_title":"`)
 	write_handler_json_string(b, item.ctx.chain_title)
 	strings.write_string(b, `","agent_name":"`)
 	write_handler_json_string(b, item.ctx.agent_name)
@@ -193,11 +196,15 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 			plan_refs: []card_service.Attention_Plan_Ref,
 			plan_count: int,
 			plan_stale: bool,
+			tool_input_preview: string `json:"tool_input_preview,omitempty"`,
+			tool_input_preview_incomplete: bool `json:"tool_input_preview_incomplete,omitempty"`,
+			link_task_chains: map[string]string `json:"link_task_chains,omitempty"`,
 			memory_group: string `json:"memory_group,omitempty"`,
 			question_options: []contracts.Chat_Question_Option `json:"question_options,omitempty"`,
 			operation_labels: []string `json:"operation_labels,omitempty"`,
 		}{item.type, item.ask.headline, item.sealed_title if light else "", item.ask.gist, item.ask.options, item.ask.recommended, item.ask.links, item.ask.shots,
-		  item.plan_refs, item.plan_count, item.plan_stale, item.memory_group, item.question_options, item.operation_labels}
+		  item.plan_refs, item.plan_count, item.plan_stale, item.tool_input_preview if light else "",
+		  light && item.tool_input_preview_incomplete, item.link_task_chains, item.memory_group, item.question_options, item.operation_labels}
 		wire, _ := json.marshal(display, allocator = context.temp_allocator)
 		if len(wire) > 2 {
 			strings.write_byte(b, ',')

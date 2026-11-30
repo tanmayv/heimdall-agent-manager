@@ -33,7 +33,7 @@ test('REQ-EXPIRY-UI-3: isMemoryExpired accurately detects past ISO timestamps', 
 });
 
 test('REQ-EXPIRY-UI-3: isCardExpired accurately detects past ISO timestamps', async () => {
-  const { isCardExpired } = await import('../src/ui/components/cards/CardsPanel.tsx');
+  const { isCardExpired } = await import('../src/ui/components/cards/cardExpiry.ts');
 
   // Past timestamp -> true
   assert.equal(isCardExpired({ ttl_at: '2020-01-01T00:00:00.000Z' }), true);
@@ -130,7 +130,7 @@ test('REQ-EXPIRY-UI-3: Expired pending memories are excluded from proposals list
 });
 
 test('REQ-EXPIRY-UI-3: Expired pending action cards are excluded from pending cards list and pendingCount, unexpired remain visible', async () => {
-  const { isCardExpired } = await import('../src/ui/components/cards/CardsPanel.tsx');
+  const { isCardExpired } = await import('../src/ui/components/cards/cardExpiry.ts');
 
   const cards = [
     {
