@@ -328,11 +328,12 @@ build_task_card :: proc(s: ^Card_Service, task: domain.Task, kind: taskv2.User_A
 	rationale := "Waiting on your review"
 	switch {
 	case kind == .Review && task.kind == .Gate: rationale = "Approve the plan to continue"
-	case kind == .Blocked && badge == "merge_conflict": rationale = "Merge conflict needs you"
-	case kind == .Blocked && badge == "budget_exhausted": rationale = "Out of attempts — needs you"
-	case kind == .Blocked && badge == "oscillation": rationale = "Stuck in review rounds — needs you"
-	case kind == .Blocked && badge == "agent_not_running": rationale = jsonx.extract_string(task.blocked_on_json, "reason", "Agent is not running", true, context.temp_allocator)
-	case kind == .Blocked: rationale = "Agent is asking you"
+	case kind == .Blocked:
+		rationale = "Agent is asking you"
+		// A problem of the system, not an agent's question: the fix card's sentence.
+		if s.taskchains != nil && s.taskchains.engine != nil {
+			if fix, is_fix := taskv2.fix_card_for(s.taskchains.engine, task); is_fix do rationale = fix.sentence
+		}
 	}
 
 	return domain.Card{
@@ -389,6 +390,8 @@ attention_task_excerpt :: proc(s: ^Card_Service, task: domain.Task, kind: taskv2
 	if jsonx.has_key(task.blocked_on_json, "user_ask", true) do return "", "", ""
 	reason := jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator)
 	if reason == "merge_conflict" do reason = "The finished branch did not merge."
+	// A code of the hub, not text: the rationale already says it in words.
+	if reason == taskv2.RECOVERY_ESCALATED do reason = ""
 	if reason == "" do return "", "", ""
 	return attention_instance_name(s, holder), reason, task.updated_at
 }

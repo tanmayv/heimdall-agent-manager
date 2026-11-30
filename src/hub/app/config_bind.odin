@@ -128,7 +128,7 @@ Hub_Config :: struct {
 	lease_stall_seconds: int,
 	// System problems (stuck in review, out of attempts, agent not running,
 	// unplaceable) become coordinator recovery tasks (taskv2/recovery.odin).
-	// Default off (--recovery-tasks / HEIMDALL_RECOVERY_TASKS).
+	// Default on; off with --recovery-tasks false / HEIMDALL_RECOVERY_TASKS=false.
 	recovery_tasks: bool,
 	// VAPID keypair for Web Push (WP-STORE-2). Both keys are unpadded base64url;
 	// the public key is the uncompressed P-256 point served to clients, the
@@ -197,6 +197,7 @@ default_config :: proc() -> Hub_Config {
 		migrations_dir = "src/hub/repository/sqlite/migrations",
 		forwarded_for_trusted_cidrs = cidrs,
 		auto_provision_users = true,
+		recovery_tasks = true,
 		ui_origin = "",
 		preview_origin = "",
 		preview_legacy_path = false,

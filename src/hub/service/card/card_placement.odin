@@ -21,7 +21,8 @@ attention_placement_card_id :: proc(task: domain.Task) -> domain.Card_ID {
 project_placement_card :: proc(s: ^Card_Service, owner: domain.User_ID, task_id: domain.Task_ID, task: domain.Task, found: bool, uow: ^iface.Unit_Of_Work = nil) -> (bool, domain.Domain_Error) {
 	if s.taskchains.engine == nil do return true, {}
 	failures: []taskv2.Placement_Failure
-	// A recoverable failure is the coordinator's first (taskv2/recovery.odin).
+	// A recoverable failure is the coordinator's first (taskv2/recovery.odin):
+	// with recovery on, only a machine that stays offline gets here.
 	if found && task.owner_user_id == owner && !domain.task_state_is_terminal(task.state) && !taskv2.recovery_hides_placement(s.taskchains.engine, task) {
 		err: domain.Domain_Error
 		failures, err = taskv2.placement_failures(s.taskchains.engine, task)
@@ -118,7 +119,7 @@ build_placement_card :: proc(s: ^Card_Service, task: domain.Task, failures: []ta
 	}, allocator = context.temp_allocator)
 	return domain.Card{
 		owner_user_id = task.owner_user_id, title = task.title,
-		rationale = "Worker or reviewer placement needs repair",
+		rationale = taskv2.fix_card_placement(taskv2.placement_offline(s.taskchains.engine, failures)).sentence,
 		scope = domain.CARD_SCOPE_TASK, provider = CARD_PROVIDER_TASK_PLACEMENT,
 		kind = domain.CARD_KIND_TASK, confidence = 1,
 		operations_json = "[]", source_refs_json = "[]",

@@ -97,7 +97,7 @@ Service :: struct {
 	// event touched (attention deck), after commit. nil in bare tests.
 	attention:           ^contracts.Attention_Notifier,
 	// recovery_tasks: system problems become coordinator recovery tasks
-	// (recovery.odin). Off by default; open recoveries settle either way.
+	// (recovery.odin). The hub turns it on; open recoveries settle either way.
 	recovery_tasks:      bool,
 	// hold_stale_seconds: how long a held, unleased task waits before (and
 	// between) hold_stale reminders to the coordinator; <= 0 uses

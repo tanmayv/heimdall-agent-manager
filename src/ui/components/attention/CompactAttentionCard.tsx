@@ -153,7 +153,7 @@ function BlockerInput({ item, expanded, onToggle, onOpen, blocker, loading, debu
   );
 }
 
-/** A quick reply as shown. `number` is its place among the message's options, and its key in the deck. */
+/** A quick reply or fix as shown. `number` is its place among the message's options, and its key in the deck. */
 export type CardChoice = { number: number; option: string; label: string };
 const CHOICE_LIMIT = 9;
 
@@ -178,6 +178,8 @@ export type CardAction = {
   tone?: 'success' | 'danger';
   /** Main decisions; the rest are also in the card's more menu. */
   primary?: boolean;
+  /** Already one of the card's buttons: the deck's bar leaves it out, its letter key stays. */
+  asButton?: boolean;
   disabled?: boolean;
   run: () => void;
 };
@@ -224,6 +226,10 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   const attempt = task?.action_refs.attempt_no;
   const reviewAttempt = typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : undefined;
   const shown = { attempt: reviewAttempt, block: task?.action_refs.block_id, message: item.kind === 'message' ? item.action_refs.message_id : undefined };
+  const kind = item.type ?? (item.kind === 'agent_blocker' ? 'allow' : item.kind === 'message' ? 'answer' : item.kind === 'memory' ? 'approve' : 'fix');
+  // While the linked message is live its chat controls are the only answer control.
+  const linkedChat = task?.action_refs.message_id && task.action_refs.agent_instance_id ? task.action_refs : null;
+  const fixTask = kind === 'fix' && !linkedChat ? task : null;
   // What the user was looking at when a panel opened. A refetch may put a newer
   // attempt, question or message under the same card; it must not be answered.
   const [seen, setSeen] = useState(shown);
@@ -239,12 +245,14 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   const source = latest.currentData?.messages?.find((row: any) => row.message_id === message?.action_refs.message_id);
   const messageActive = Boolean(source && messageOptionsEligible({ isLatestMessage: source.is_latest_message, optionsRevision: source.optionsRevision, questionAnswer: source.question_answer }, revision));
   const options: string[] = message && !item.question_group && messageActive ? visibleMessageOptions(source, unlocked && Boolean(getActiveVaultKey())).slice(0, CHOICE_LIMIT) : [];
-  const choices = useChoices(options);
+  const replies = useChoices(options);
+  const fixOptions: CardChoice[] = fixTask ? (item.options ?? []).flatMap(({ id, label }, i) => {
+    const text = cardText(label, 40);
+    return text ? [{ number: i + 1, option: id, label: text }] : [];
+  }) : [];
+  const choices = fixTask ? fixOptions : replies;
   const grouped = item.kind === 'memory' && members.length > 1;
   const chain = cardChainId(item);
-  const kind = item.type ?? (item.kind === 'agent_blocker' ? 'allow' : item.kind === 'message' ? 'answer' : item.kind === 'memory' ? 'approve' : 'fix');
-  // While the linked message is live its chat controls are the only answer control.
-  const linkedChat = task?.action_refs.message_id && task.action_refs.agent_instance_id ? task.action_refs : null;
   const approval = item.kind === 'approval' ? item.action_refs : null;
 
   const openPanel = (next: Panel) => {
@@ -322,7 +330,17 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
     // The reply is already sent. A read-receipt failure must not invite a duplicate send.
     void markRead({ conversationId: row.action_refs.conversation_id, keepalive: true });
   };
-  const choose = ({ option }: CardChoice) => {
+  /** A fix button. The hub's own ids are actions here; an agent's option is its answer. */
+  const chooseFix = (refs: AttentionTaskRefs, { option, label }: CardChoice) => {
+    const expected_block = refs.block_id;
+    if (item.hub_options && option === 'open') openSource();
+    else if (item.hub_options && option === 'cancel') openPanel('cancel');
+    else if (item.hub_options && option === 'start') void send('Start agent', 'Agent started', (row) => acceptCard(row.card_id, { expected_block }));
+    else void send(label, 'Answer sent', (row) => acceptCard(row.card_id, { option_id: option, expected_block }));
+  };
+  const choose = (choice: CardChoice) => {
+    if (fixTask) { chooseFix(fixTask.action_refs, choice); return; }
+    const { option } = choice;
     if (!message || revision !== conversationOptionsRevision(conversationId)) return;
     const key = getActiveVaultKey();
     void send('Reply', 'Reply sent', async () => {
@@ -399,18 +417,21 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
     ] : [open(item.reason === 'startup' ? 'Open agent' : 'Open terminal', true)];
   } else if (task) {
     const canAnswer = !linkedChat && (kind === 'answer' || (kind === 'fix' && item.primary_op === 'task.answer'));
-    actions = item.reason === 'placement' ? [open('Open ticket', true), remove] : [
+    // With buttons shown, the rest stays in the bar's letter keys and the card's menu.
+    const bare = choices.length === 0;
+    actions = item.reason === 'placement' ? [open('Open ticket', bare), remove] : [
       ...(kind === 'approve' ? [
         { id: 'approve', key: 'a', label: 'Approve', icon: 'check', tone: 'success', primary: true, disabled: item.plan_stale || reviewAttempt === undefined,
           run: () => void send('Approve', 'Approved', (row) => acceptCard(row.card_id, { expected_attempt_no: reviewAttempt })) },
         { id: 'changes', key: 'r', label: 'Request changes', icon: 'pencil', primary: true, disabled: reviewAttempt === undefined, run: () => togglePanel('changes') },
       ] satisfies CardAction[] : []),
-      ...(canAnswer ? [{ id: 'answer', key: 'a', label: kind === 'fix' ? 'Give instructions' : 'Answer', icon: 'chat', tone: 'success', primary: true, run: () => togglePanel('answer') } satisfies CardAction] : []),
+      ...(canAnswer ? [{ id: 'answer', key: 'a', label: kind === 'fix' ? 'Give instructions' : 'Answer', icon: 'chat', tone: 'success', primary: bare, run: () => togglePanel('answer') } satisfies CardAction] : []),
       ...(linkedChat ? [{ id: 'open-question', key: 'a', label: 'Open chat to answer', icon: 'chat', tone: 'success', primary: true, run: () => goto(`/conversations/${encodeURIComponent(linkedChat.agent_instance_id!)}`) } satisfies CardAction] : []),
-      ...(kind === 'fix' && item.primary_op === 'agent.start' ? [{ id: 'start', key: 'a', label: 'Start agent', icon: 'play', tone: 'success', primary: true,
+      ...(kind === 'fix' && item.primary_op === 'agent.start' ? [{ id: 'start', key: 'a', label: 'Start agent', icon: 'play', tone: 'success', primary: bare,
         run: () => void send('Start agent', 'Agent started', (row) => acceptCard(row.card_id, { expected_block: task.action_refs.block_id })) } satisfies CardAction] : []),
       comment, remove, cancel, open(),
     ];
+    if (item.hub_options && !bare) actions = actions.map((action) => ({ ...action, asButton: ['start', 'open', 'cancel-task'].includes(action.id) }));
   } else if (item.kind === 'memory') {
     actions = grouped ? [
       { id: 'memory-approve', key: 'a', label: 'Approve all', icon: 'check', tone: 'success', primary: true, run: () => void send('Approve all', 'Memories approved', (row) => acceptCard(row.card_id)) },
@@ -557,7 +578,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
 export function QuickReplies({ card, keys = false, className = '' }: { card: CardController; keys?: boolean; className?: string }) {
   if (!card.choices.length) return null;
   return (
-    <div data-debug-id={`${card.debug}-options`} data-attention-options data-no-drag role="group" aria-label="Quick replies" className={`flex flex-wrap gap-2 ${className}`}>
+    <div data-debug-id={`${card.debug}-options`} data-attention-options data-no-drag role="group" aria-label={card.kind === 'fix' ? 'Fixes' : 'Quick replies'} className={`flex flex-wrap gap-2 ${className}`}>
       {card.choices.map((choice) => (
         <button key={choice.number} type="button" aria-keyshortcuts={keys ? String(choice.number) : undefined} data-debug-id={`${card.debug}-option-${choice.number - 1}`} onClick={() => card.choose(choice)}
           className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-warning-soft px-3 text-[13px] text-warning hover:bg-warning-soft">

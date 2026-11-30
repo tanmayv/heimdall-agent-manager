@@ -487,7 +487,7 @@ function DeckCard({ members, hiddenCards, open, panelRef, dockEl, onClose, onNot
       <QuickReplies card={card} keys className="justify-center px-4 pt-3" />
       {dockEl ? createPortal(
         <nav aria-label="Card actions" data-debug-id="attention-deck-dock" data-attention-dock className="mx-4 mb-4 flex justify-around rounded-[var(--radius-lg)] border border-subtle bg-surface-raised px-1 py-1.5">
-          {card.actions.map((action) => (
+          {card.actions.filter((action) => !action.asButton).map((action) => (
             <button
               key={action.id}
               type="button"

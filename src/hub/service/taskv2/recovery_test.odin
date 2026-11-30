@@ -4,10 +4,12 @@ import json "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import agent "odin_test:hub/service/agent"
+import project "odin_test:hub/service/project"
 import sqlite "odin_test:hub/repository/sqlite"
 import jsonx "odin_test:lib/jsonx"
 
@@ -666,9 +668,13 @@ test_recovery_offline_placement_never_opens :: proc(t: ^testing.T) {
 	set_bridge_status(fx, "br_1", false)
 	task := publish_task(t, fx, chain, "task_1", brief = RV_BRIEF)
 	testing.expect(t, strings.contains(placement_body(fx, "task_1"), "bridge_offline"), "offline placement")
+	testing.expect(t, recovery_hides_placement(&fx.svc, task), "a brief outage shows nothing")
 	for _ in 0..<3 do rv_tick(fx, RECOVERY_GRACE_SECONDS + 5)
 	testing.expect_value(t, rv_count(fx), 0)
-	testing.expect(t, !recovery_hides_placement(&fx.svc, task), "today's placement card")
+	testing.expect(t, !recovery_hides_placement(&fx.svc, task), "past the grace it is the user's")
+	failures, _ := placement_failures(&fx.svc, task)
+	testing.expect(t, placement_offline(&fx.svc, failures), "every failure is the machine")
+	testing.expect_value(t, fix_card_placement(true).sentence, "Its machine is offline.")
 }
 
 // A held ticket is a repair window: nothing opens until it is released.
@@ -845,3 +851,217 @@ test_recovery_ignores_questions :: proc(t: ^testing.T) {
 	testing.expect_value(t, rv_attention(fx, "task_1"), User_Attention.Blocked)
 }
 
+
+// ---- fix cards: one sentence, two or three buttons ------------------------------------
+
+@(test)
+test_fix_card_of_every_escalation :: proc(t: ^testing.T) {
+	svc: Service
+	seen := make(map[string]bool, context.temp_allocator)
+	for reason in ([]string{"failed_again", "recovery_cancelled", "recovery_stuck", "review_gate_weakened", "no_coordinator", "coordinator_holds_ticket", "coordinator_down", "recovery_failed"}) {
+		for cause in ([]string{"oscillation", "budget_exhausted", "agent_not_running", "unplaceable", ""}) {
+			task := domain.Task{blocked_on_json = recovery_escalated_block("", fmt.tprintf(`{{"cause":"%s","reason":"%s","recovery_task_id":"task_abc123"}}`, cause, reason), 9)}
+			card, ok := fix_card_for(&svc, task)
+			testing.expect(t, ok && len(card.options) == 3, reason)
+			ask := contracts.User_Ask{v = 1, headline = "A ticket", gist = {card.sentence}, options = card.options}
+			testing.expect_value(t, contracts.user_ask_validate(ask), "")
+			testing.expect(t, strings.count(card.sentence, ".") == 1 && !strings.contains(card.sentence, "_"), card.sentence)
+			testing.expect_value(t, fix_option_answer(&svc, task, FIX_OPTION_RETRY), card.options[0].label)
+			testing.expect_value(t, fix_option_answer(&svc, task, FIX_OPTION_CANCEL), "")
+			seen[card.sentence] = true
+			// An agent failure keeps its Start action.
+			live := domain.Task{blocked_on_json = recovery_escalated_block(`{"kind":"agent_not_running","agent_id":"a","reason":"Agent agt_x is not running"}`, fmt.tprintf(`{{"cause":"agent_not_running","reason":"%s"}}`, reason), 9)}
+			started, sok := fix_card_for(&svc, live)
+			testing.expect(t, sok && started.options[0].id == FIX_OPTION_START && !strings.contains(started.sentence, "agt_"), started.sentence)
+			testing.expect_value(t, fix_option_answer(&svc, live, FIX_OPTION_RETRY), "")
+		}
+	}
+	testing.expect(t, len(seen) == 7*5 + 1, "each escalation says what happened")
+	conflict, cok := fix_card_for(&svc, domain.Task{blocked_on_json = `{"kind":"human","reason":"merge_conflict","since_ms":1}`})
+	testing.expect(t, cok && len(conflict.options) == 3, "merge conflict")
+	// An agent's own question is not the hub's.
+	_, question := fix_card_for(&svc, domain.Task{blocked_on_json = `{"kind":"human","reason":"Which database?"}`})
+	testing.expect(t, !question, "agent question")
+	asked, aok := fix_card_for(&svc, domain.Task{blocked_on_json = `{"kind":"human","reason":"Which machine?"}`, generated_by_json = `{"kind":"recovery","task_id":"t"}`})
+	testing.expect(t, aok && asked.options[0].label == "Let the coordinator decide", "recovery question")
+}
+
+// The coordinator escalates with one sentence and two or three choices, and a
+// choice answers it. The ticket keeps waiting on its recovery meanwhile.
+@(test)
+test_recovery_task_escalation_needs_choices :: proc(t: ^testing.T) {
+	fx, log, chain, ok := rv_setup(t, "rv_ask")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	_ = publish_task(t, fx, chain, "task_1", brief = RV_BRIEF)
+	if !rv_oscillate(t, fx) do return
+	recovery, _, _ := rv_task(fx, "task_1")
+	_, pulled, perr := lease_next(&fx.svc, inst_auth("inst_coord"), Lease_Next_Input{})
+	if !testing.expect(t, pulled, perr.message) do return
+	block :: proc(fx: ^Fixture, ask: string) -> (bool, domain.Domain_Error) {
+		_, bok, berr := lease_block(&fx.svc, inst_auth("inst_coord"), Block_Input{waiting_on_json = `{"kind":"human","reason":"Which way?"}`, user_ask_json = ask})
+		return bok, berr
+	}
+	for bad in ([]string{
+		`{"v":1,"headline":"Pick","gist":["One."]}`,
+		`{"v":1,"headline":"Pick","gist":["One."],"options":[{"id":"a","label":"A"}]}`,
+		`{"v":1,"headline":"Pick","gist":["One.","Two."],"options":[{"id":"a","label":"A"},{"id":"b","label":"B"}]}`,
+		`{"v":1,"headline":"Pick","gist":["One."],"options":[{"id":"a","label":"A"},{"id":"b","label":"B"},{"id":"c","label":"C"},{"id":"d","label":"D"}]}`,
+	}) {
+		bok, berr := block(fx, bad)
+		testing.expect(t, !bok && strings.contains(berr.details_json, "recovery_ask_shape"), berr.message)
+	}
+	bok, berr := block(fx, `{"v":1,"headline":"Pick a machine","gist":["The ticket needs another machine."],"options":[{"id":"retry","label":"Use the laptop"},{"id":"wait","label":"Wait"}]}`)
+	if !testing.expect(t, bok, berr.message) do return
+	testing.expect_value(t, rv_attention(fx, string(recovery.task_id)), User_Attention.Blocked)
+	testing.expect_value(t, rv_attention(fx, "task_1"), User_Attention.None)
+	// The authored option wins over the hub's option of the same id.
+	_, answered, aerr := task_answer_option(&fx.svc, get_task(fx, string(recovery.task_id)), Actor{kind = ACTOR_USER, id = "u1"}, "retry")
+	testing.expect(t, answered, aerr.message)
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, recovery.task_id, "u1")
+	note := ""
+	for e in evs do if e.kind == EV_ANSWERED do note = jsonx.extract_string(e.payload_json, "note", "", true, context.temp_allocator)
+	testing.expect_value(t, note, "Use the laptop")
+	testing.expect(t, is_recovery_block(get_task(fx, "task_1").blocked_on_json), "still waiting on its recovery")
+}
+
+// Try again on the card is an answer the hub accepts; other hub options are not.
+@(test)
+test_recovery_escalation_retry_option_answers :: proc(t: ^testing.T) {
+	fx, log, chain, ok := rv_setup(t, "rv_retry")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	_ = publish_task(t, fx, chain, "task_1", brief = RV_BRIEF)
+	if !rv_oscillate(t, fx) do return
+	recovery, _, _ := rv_task(fx, "task_1")
+	err := cancel_task(&fx.svc, recovery, Actor{kind = ACTOR_AGENT, id = "inst_coord"}, "cannot fix")
+	testing.expect(t, err.code == .None, err.message)
+	task := get_task(fx, "task_1")
+	kind, badge := user_attention(&fx.svc, task)
+	testing.expect(t, kind == .Blocked && badge == RECOVERY_ESCALATED, badge)
+	_, opened, _ := task_answer_option(&fx.svc, task, Actor{kind = ACTOR_USER, id = "u1"}, FIX_OPTION_OPEN)
+	testing.expect(t, !opened && get_task(fx, "task_1").blocked_on_json != "", "open is not an answer")
+	_, aok, aerr := task_answer_option(&fx.svc, task, Actor{kind = ACTOR_USER, id = "u1"}, FIX_OPTION_RETRY)
+	testing.expect(t, aok, aerr.message)
+	testing.expect_value(t, get_task(fx, "task_1").state, domain.Task_State.Ready)
+	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "rv_retry")
+}
+
+// ---- merge conflicts: the worker first --------------------------------------------------
+
+@(private = "file")
+rv_conflict_reply :: proc(raw: rawptr, command: project.Runtime_Command, timeout_ms: int) -> (string, bool, domain.Domain_Error) {
+	return strings.clone(`{"ok":false,"conflict":true,"files":["a.odin"]}`), true, {}
+}
+
+@(private = "file")
+rv_merged_reply :: proc(raw: rawptr, command: project.Runtime_Command, timeout_ms: int) -> (string, bool, domain.Domain_Error) {
+	return strings.clone(`{"ok":true,"head":"c9"}`), true, {}
+}
+
+@(private = "file")
+rv_merge :: proc(fx: ^Fixture, merged := false) {
+	task := get_task(fx, "task_1")
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, task.task_id, task.owner_user_id)
+	sink := fx.svc.bridge_command_sink
+	defer fx.svc.bridge_command_sink = sink
+	fx.svc.bridge_command_sink = {ctx = fx, send_runtime_command_wait = rv_merged_reply if merged else rv_conflict_reply}
+	run_merge(&fx.svc, Merge_Effect{owner = "u1", task_id = "task_1", bridge_id = "br_1", repo = "/repo", branch = "task/1", workdir = "/work", attempt_no = task.attempt_no, completion_event_id = merge_completion_event_id(evs)})
+}
+
+@(private = "file")
+RV_SOLO_BRIEF :: `{"goal":"g","acceptance":["a"],"assignee":"agt_w","budget":{"max_attempts":1}}`
+
+// The holder's next attempt, whatever instance the matcher keeps it on.
+@(private = "file")
+rv_resubmit :: proc(t: ^testing.T, fx: ^Fixture) -> bool {
+	if task := get_task(fx, "task_1"); task.state == .Ready {
+		// The finished attempt's holder has stopped, as the bridge reports it.
+		rv_set_status(fx, "inst_w1", "stopped")
+		rv_confirm_stops(t, fx, "task_1")
+		u, _, _ := begin_uow(&fx.svc)
+		match_scope_note_full(task.chain_id)
+		_, _ = after_chain_change(&fx.svc, &u, task.chain_id, "u1", .Task_Updated)
+		_, _ = end_uow(&fx.svc, &u, true)
+		rv_set_status(fx, "inst_w1", "running")
+	}
+	_, held := lease_of(fx, "inst_w1")
+	if !testing.expect(t, held, "the worker gets its ticket back") do return false
+	return rv_submit(t, fx) && testing.expect_value(t, get_task(fx, "task_1").state, domain.Task_State.Done)
+}
+
+@(test)
+test_merge_conflict_goes_to_the_worker_first :: proc(t: ^testing.T) {
+	fx, log, chain, ok := rv_setup(t, "rv_merge")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	_ = publish_task(t, fx, chain, "task_1", brief = RV_SOLO_BRIEF)
+	if !rv_submit(t, fx) do return
+	rv_merge(fx)
+	task := get_task(fx, "task_1")
+	testing.expect(t, task.blocked_on_json == "" && (task.state == .Ready || task.state == .In_Progress), fmt.tprintf("%v %s", task.state, task.blocked_on_json))
+	testing.expect_value(t, rv_attention(fx, "task_1"), User_Attention.None)
+	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "rv_merge first")
+	// The spent budget does not refuse the attempt that resolves it.
+	if !rv_resubmit(t, fx) do return
+	rv_merge(fx)
+	task = get_task(fx, "task_1")
+	testing.expect(t, strings.contains(task.blocked_on_json, "merge_conflict"), task.blocked_on_json)
+	kind, badge := user_attention(&fx.svc, task)
+	testing.expect(t, kind == .Blocked && badge == "merge_conflict", "a fix card only when that failed")
+	_, aok, aerr := task_answer_option(&fx.svc, task, Actor{kind = ACTOR_USER, id = "u1"}, FIX_OPTION_RETRY)
+	testing.expect(t, aok, aerr.message)
+	if !rv_resubmit(t, fx) do return
+	rv_merge(fx)
+	testing.expect_value(t, rv_attention(fx, "task_1"), User_Attention.Blocked) // asked again, never hidden
+	// After a successful merge a later conflict is a first one again.
+	_, aok, aerr = task_answer_option(&fx.svc, get_task(fx, "task_1"), Actor{kind = ACTOR_USER, id = "u1"}, FIX_OPTION_RETRY)
+	testing.expect(t, aok, aerr.message)
+	if !rv_resubmit(t, fx) do return
+	rv_merge(fx, merged = true)
+	_, rok, rerr := task_reopen(&fx.svc, get_task(fx, "task_1"), Actor{kind = ACTOR_USER, id = "u1"})
+	testing.expect(t, rok, rerr.message)
+	if !rv_resubmit(t, fx) do return
+	rv_merge(fx)
+	testing.expect_value(t, rv_attention(fx, "task_1"), User_Attention.None)
+	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "rv_merge last")
+}
+
+// Where no new attempt could be granted the first conflict asks the user.
+@(test)
+test_merge_conflict_asks_when_the_worker_cannot_run :: proc(t: ^testing.T) {
+	for variant in ([]string{"off", "archived", "unassigned"}) {
+		fx, log, chain, ok := rv_setup(t, fmt.tprintf("rv_mc_%s", variant))
+		defer lease_fixture_close(fx, log)
+		if !ok do return
+		_ = publish_task(t, fx, chain, "task_1", brief = RV_SOLO_BRIEF)
+		if !rv_submit(t, fx) do return
+		switch variant {
+		case "off": fx.svc.recovery_tasks = false
+		case "archived":
+			c, _, _ := iface.taskchain_get_chain(&fx.repo, chain.chain_id)
+			c.status = .Archived
+			_, saved, serr := iface.taskchain_save_chain(&fx.repo, c)
+			testing.expect(t, saved, serr.message)
+		case "unassigned":
+			task := get_task(fx, "task_1")
+			task.brief_json = `{"goal":"g","acceptance":["a"]}`
+			_, _, _ = iface.taskchain_save_task(&fx.repo, task)
+		}
+		rv_merge(fx)
+		testing.expect(t, strings.contains(get_task(fx, "task_1").blocked_on_json, "merge_conflict"), variant)
+		testing.expect_value(t, rv_attention(fx, "task_1"), User_Attention.Blocked)
+	}
+}
+
+// Conflicts recorded before this change fold as they did.
+@(test)
+test_merge_conflict_fold_keeps_old_events :: proc(t: ^testing.T) {
+	base := []domain.Task_Event{{event_id = 1, kind = EV_PUBLISHED}, {event_id = 2, kind = EV_LEASE_GRANTED, payload_json = `{"kind":"work","lease_id":"l"}`}, {event_id = 3, kind = EV_SUBMITTED, payload_json = `{}`}, {event_id = 4, kind = EV_MERGE_CONFLICT, payload_json = `{"branch":"b"}`}}
+	input := Fold_Input{kind = .Task, deps_done = true, max_attempts = 5}
+	old := fold_task(base, input)
+	testing.expect(t, old.state == .Backlog && strings.contains(old.blocked_on_json, "merge_conflict"), old.blocked_on_json)
+	base[3].payload_json = `{"branch":"b","worker_first":true}`
+	fresh := fold_task(base, input)
+	testing.expect(t, fresh.state == .Ready && fresh.blocked_on_json == "", fresh.blocked_on_json)
+}

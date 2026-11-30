@@ -121,7 +121,6 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 	id := domain.Task_ID(attention_json_field(c.action_refs_json, "task_id"))
 	title := c.title
 	body := c.rationale
-	if item.type == "fix" && item.primary_op == "agent.start" do body = "The agent is not running."
 	item.ask = contracts.user_ask_fallback(title, body)
 	if id == "" do return
 	item.ask.links = slice.clone([]contracts.User_Ask_Link{{label = "Ticket", ref = fmt.tprintf("task:%s", id)}}, context.temp_allocator)
@@ -154,10 +153,13 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 	attempt, has_attempt := jsonx.extract_int_found(c.details_json, "attempt_no", true)
 	if has_attempt && int(attempt) != task.attempt_no do return
 	if block := attention_json_field(c.details_json, "block_id"); block != "" && block != attention_block_id(task.blocked_on_json) do return
-	if taskv2.is_recovery_escalated_block(task.blocked_on_json) && item.type == "answer" {
-		item.type = "fix"
-		body = "The coordinator needs your help to recover this task."
+	// The hub's own problem, or a coordinator's question about a recovery.
+	fix, hub_fix := taskv2.fix_card_for(eng, task)
+	if c.provider == CARD_PROVIDER_TASK_PLACEMENT {
+		failures, ferr := taskv2.placement_failures(eng, task)
+		fix, hub_fix = taskv2.fix_card_placement(ferr.code == .None && taskv2.placement_offline(eng, failures)), true
 	}
+	if item.type == "answer" && hub_fix do item.type = "fix"
 	raw, legacy_shots_facet := "", ""
 	switch {
 	case task.kind == .Gate && item.type == "approve":
@@ -180,7 +182,7 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 			attention_legacy_task_excerpt(item, "Plan", prompt.gist[0], task.updated_at)
 		}
 	case item.type == "answer" || item.type == "fix":
-		if item.type == "answer" || taskv2.is_recovery_escalated_block(task.blocked_on_json) {
+		if item.type == "answer" || hub_fix && c.provider != CARD_PROVIDER_TASK_PLACEMENT {
 			raw, _ = jsonx.extract_raw_object(task.blocked_on_json, "user_ask", true, context.temp_allocator)
 			if item.type == "answer" {
 				reason := jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator)
@@ -209,16 +211,33 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 		if ask, why := contracts.user_ask_parse(raw); why == "" {
 			item.ask = ask
 			item.sealed_title = "" // The authored headline takes precedence over the fallback title.
+			if item.type == "fix" && len(ask.options) == 0 do attention_fix_options(item, fix)
 			return
 		}
 	}
 	links := item.ask.links
 	item.ask = contracts.user_ask_fallback(title, body)
 	item.ask.links = links
+	if item.type == "fix" && hub_fix {
+		if attention_json_field(c.details_json, "badge") == "question" {
+			// The coordinator's own words, when they are readable on a card.
+			fix.sentence = contracts.user_ask_fallback(title, jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator)).gist[0]
+			if fix.sentence == "Open the task for details." do fix.sentence = "The coordinator needs your help to recover a ticket."
+		}
+		item.ask.gist = slice.clone([]string{fix.sentence}, context.temp_allocator)
+		attention_fix_options(item, fix)
+	}
 	if !legacy && item.type == "approve" && task.kind != .Gate do item.ask.shots = attention_legacy_shots(legacy_shots_facet, body)
 	if item.type == "approve" && !item.plan_stale {
 		item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "approve", label = "Approve"}, {id = "request_changes", label = "Request changes"}}, context.temp_allocator)
 	}
+}
+
+// The hub's own buttons, marked so the client runs open, start and cancel
+// itself instead of sending them as an answer.
+attention_fix_options :: proc(item: ^Attention_Item, fix: taskv2.Fix_Card) {
+	item.ask.options = fix.options
+	item.hub_options = len(fix.options) > 0
 }
 
 // Preserve the legacy excerpt on the old wire view without copying handoff

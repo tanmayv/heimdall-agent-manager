@@ -3,18 +3,29 @@ import { Alert, Badge, Button, Text } from '@ui';
 import type { TaskWire } from '../../api/taskWire';
 import { useFetchTaskFacetQuery } from '../../api/endpoints/tasks';
 import { DecryptedMarkdown } from '../vault';
-import { describeHold, taskChangedFiles, taskHold } from './taskV2Types';
+import { blockReasonText, describeHold, recoveryTaskId, taskChangedFiles, taskHold } from './taskV2Types';
 import { awaitingYourReview, blockedOnYou, isSupersededReview, youApproved } from './taskActions';
 import type { TaskActionsApi } from './useTaskActions';
 import { TaskComposer } from './TaskComposer';
 import { TicketAgentAvatar } from './TicketAgentAvatar';
 import type { TaskNames } from './taskNames';
-import { blockReasonText, isRework, ticketAsk } from './ticketModel';
+import { isRework, ticketAsk } from './ticketModel';
 import { TicketCard } from './TicketCard';
+
+/** Why the ticket is being recovered (blocked_on.cause). */
+const RECOVERY_CAUSE: Record<string, string> = {
+  oscillation: 'This ticket is stuck in review rounds.',
+  budget_exhausted: 'This ticket is out of attempts.',
+  agent_not_running: "This ticket's agent is not running.",
+  unplaceable: 'This ticket cannot be placed on a machine.',
+};
 
 /* Decision block (REQ-T3, REQ-T6) ------------------------------------ */
 
-export function TicketDecisionBlock({ task, chainId, actions, names, now }: { task: TaskWire; chainId: string; actions: TaskActionsApi; names: TaskNames; now: number }) {
+export function TicketDecisionBlock({ task, chainId, actions, names, now, onOpenTicket }: {
+  task: TaskWire; chainId: string; actions: TaskActionsApi; names: TaskNames; now: number;
+  onOpenTicket?: (taskId: string) => void;
+}) {
   const ask = ticketAsk(task);
   const hold = taskHold(task);
   const userApproved = youApproved(task);
@@ -34,6 +45,19 @@ export function TicketDecisionBlock({ task, chainId, actions, names, now }: { ta
         <div className="mt-3">
           <Button size="sm" variant="secondary" disabled={actions.busy} data-debug-id="task-hold-release-btn" onClick={() => void actions.release()}>
             Release hold
+          </Button>
+        </div>
+      </TicketCard>
+    );
+  }
+  const recovery = recoveryTaskId(task);
+  if (recovery) {
+    return (
+      <TicketCard title="Waiting on recovery" debugId="ticket-view-recovery">
+        <Text as="p" role="body-sm" tone="muted">{RECOVERY_CAUSE[String(b.cause || '')] || 'This ticket stopped.'} The coordinator is getting it moving again; it continues by itself when that is done.</Text>
+        <div className="mt-3">
+          <Button size="sm" variant="secondary" disabled={!onOpenTicket} data-debug-id="ticket-view-recovery-link" onClick={() => onOpenTicket?.(recovery)}>
+            Open recovery ticket
           </Button>
         </div>
       </TicketCard>
@@ -60,7 +84,10 @@ export function TicketDecisionBlock({ task, chainId, actions, names, now }: { ta
     );
   }
   if (blockedOnYou(task) && !hold) {
-    const question = String(b.question || blockReasonText(b.reason) || b.message || '').trim();
+    const question = String(b.question || blockReasonText(b) || b.message || '').trim();
+    // One tap for the blocks the hub raised itself, as on the attention card.
+    const retry = b.reason === 'merge_conflict' ? 'Let the agent retry' : b.reason !== 'recovery_escalated' ? '' :
+      b.escalation === 'review_gate_weakened' ? 'Accept the change' : 'Try again';
     return (
       <TicketCard title="Your answer" debugId="answer-blocker-block" className="border-warning/40">
         {question ? (
@@ -77,9 +104,16 @@ export function TicketDecisionBlock({ task, chainId, actions, names, now }: { ta
           placeholder="Type your answer. You can paste or attach files."
           disabled={actions.busy}
           renderActions={({ body, canSend, reset }) => (
-            <Button size="sm" variant="primary" disabled={!canSend} onClick={async () => { if (await actions.answer(body)) reset(); }} data-debug-id="answer-send-btn">
-              Send answer
-            </Button>
+            <>
+              {retry && !body.trim() ? (
+                <Button size="sm" variant="secondary" disabled={actions.busy} onClick={() => void actions.answer(retry)} data-debug-id="answer-retry-btn">
+                  {retry}
+                </Button>
+              ) : null}
+              <Button size="sm" variant="primary" disabled={!canSend} onClick={async () => { if (await actions.answer(body)) reset(); }} data-debug-id="answer-send-btn">
+                Send answer
+              </Button>
+            </>
           )}
         />
       </TicketCard>

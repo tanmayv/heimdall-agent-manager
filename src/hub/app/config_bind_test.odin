@@ -69,6 +69,15 @@ test_pairing_hub_origins_canonicalized_and_validated :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_recovery_tasks_default_on_and_can_be_turned_off :: proc(t: ^testing.T) {
+	config := default_config()
+	defer delete(config.forwarded_for_trusted_cidrs)
+	testing.expect(t, config.recovery_tasks, "system problems go to the coordinator by default")
+	off, ok := parse_bool_setting("false")
+	testing.expect(t, ok && !off, "--recovery-tasks false turns it off")
+}
+
+@(test)
 test_preview_legacy_path_defaults_closed_and_notice :: proc(t: ^testing.T) {
 	config := default_config()
 	defer delete(config.forwarded_for_trusted_cidrs)
