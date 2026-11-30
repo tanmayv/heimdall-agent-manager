@@ -19,7 +19,7 @@ import retention "odin_test:hub/service/retention"
 //
 // KEPT. Accepted, rejected and discarded cards of a chain go only when the
 // seven-day rule's source check agrees: otherwise the row is the only record of
-// a decision that a restored chain would ask again. A pending or snoozed created
+// a decision that a restored chain would ask again. A pending created
 // action card is kept until its own expiry: nothing could recreate it. A pending
 // memory proposal keeps its card when its chain is archived: the memory, not the
 // chain, is its source. Anything not positively recognised is kept.
@@ -143,7 +143,7 @@ chain_card_removable :: proc(s: ^Card_Service, card: ^iface.Settled_Card, chain_
 		return false, {}
 	}
 	switch card.status {
-	case domain.CARD_STATUS_PENDING, domain.CARD_STATUS_SNOOZED:
+	case domain.CARD_STATUS_PENDING:
 		return projected, {}
 	case domain.CARD_STATUS_RESOLVED:
 		return true, {} // retired by the system: carries no decision

@@ -1667,26 +1667,12 @@ agent_action_card_show_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)
 }
 
+// Kept for older ham-ctl versions: agents do not delete cards.
 agent_action_card_discard_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Agent_Action_Handlers)(ctx)
-	auth, inst, ok, resp := require_instance_action_auth(h, req)
+	_, _, ok, resp := require_instance_action_auth(h, req)
 	if !ok do return resp
-
-	params := json_object_raw(req.body, "params")
-	card_id := json_string(params, "card_id")
-	if card_id == "" do card_id = json_string(params, "action_id")
-	if card_id == "" do card_id = json_string(params, "card")
-	if card_id == "" do card_id = json_string(params, "id")
-	if card_id == "" do return respond_error(domain.domain_error(.Validation_Failed, "card_id is required"), req.request_id)
-
-	card, discarded, err := card_service.discard_card(h.cards, auth, domain.Card_ID(card_id))
-	if !discarded do return respond_error(err, req.request_id)
-
-	publish_agent_action(h, inst, "card_discard", fmt.tprintf("discarded card \"%s\"", card.title))
-
-	b := strings.builder_make()
-	write_card_json(&b, card)
-	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)
+	return respond_error(domain.domain_error(.Forbidden, card_service.ERR_DELETE_OWNER_ONLY), req.request_id)
 }
 
 agent_action_card_accept_handler :: proc(ctx: rawptr, req: Request) -> Response {

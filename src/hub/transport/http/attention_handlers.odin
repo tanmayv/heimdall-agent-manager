@@ -12,7 +12,7 @@ import card_service "odin_test:hub/service/card"
 // time range, and a counts-only read for the always-visible bar. Served by the
 // card service; mounted on Card_Handlers.
 //
-//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|approval|agent_blocker|snoozed|assigned
+//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|approval|agent_blocker|assigned
 //
 // agent_blocker items are live agent blockers (permission prompts / terminal
 // prompts) merged in at read time from the agent service's in-memory map.
@@ -102,9 +102,8 @@ write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Coun
 	strings.write_int(b, c.memory)
 	strings.write_string(b, `,"approval":`)
 	strings.write_int(b, c.approval)
-	strings.write_string(b, `,"snoozed":`)
-	strings.write_int(b, c.snoozed)
-	strings.write_string(b, `,"agent_blocker":`)
+	// Snooze was removed; older clients still read the fields.
+	strings.write_string(b, `,"snoozed":0,"agent_blocker":`)
 	strings.write_int(b, c.agent_blocker)
 	if c.assigned > 0 {
 		strings.write_string(b, `,"assigned":`)
@@ -129,10 +128,11 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 	write_handler_json_string(b, item.urgency)
 	strings.write_string(b, `","status":"`)
 	write_handler_json_string(b, c.status)
-	strings.write_string(b, `","snoozed":`)
-	strings.write_string(b, "true" if item.snoozed else "false")
-	strings.write_string(b, `,"snooze_until":"`)
-	write_handler_json_string(b, c.snooze_until if item.snoozed else "")
+	strings.write_string(b, `","snoozed":false,"snooze_until":"`)
+	if item.request_key != "" {
+		strings.write_string(b, `","request_key":"`)
+		write_handler_json_string(b, item.request_key)
+	}
 	strings.write_string(b, `","attention_since":"`)
 	write_handler_json_string(b, c.attention_since)
 	strings.write_byte(b, '"')

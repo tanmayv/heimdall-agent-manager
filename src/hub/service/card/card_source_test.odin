@@ -102,7 +102,8 @@ test_chain_archive_removes_cards_of_any_status_and_restore_brings_back_open_ones
 	answered := cs_question(t, &r, "decided_q")
 	rt_set(t, &r, answered, domain.CARD_STATUS_REJECTED, RT_OLD)
 	cs_action(t, &r, "crd_aa01", domain.CARD_STATUS_PENDING)
-	cs_action(t, &r, "crd_aa02", domain.CARD_STATUS_SNOOZED)
+	cs_action(t, &r, "crd_aa02", domain.CARD_STATUS_PENDING)
+	ph_store_snoozed(t, &r.h, "crd_aa02", "2099-01-01T00:00:00Z")
 	cs_action(t, &r, "crd_aa03", domain.CARD_STATUS_ACCEPTED)
 	cs_action(t, &r, "crd_aa04", "assigned") // unknown status
 	pm_seed_memory_fixtures(t, &r.h)

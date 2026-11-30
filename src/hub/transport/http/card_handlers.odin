@@ -270,6 +270,7 @@ card_decision_from_body :: proc(body: string) -> card_service.Card_Decision {
 		findings_json = findings,
 		expected_block = json_string(body, "expected_block"),
 		expected_message_id = json_string(body, "expected_message_id"),
+		expected_request = json_string(body, "expected_request"),
 		option_id = json_string(body, "option_id"),
 		question_answer_json = question_answer,
 		expected_attempt_no = int(attempt),
@@ -313,14 +314,13 @@ card_action_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 	switch action {
 	case "discard":
-		card, action_ok, err = card_service.discard_card(h.cards, auth, id)
+		card, action_ok, err = card_service.discard_card(h.cards, auth, id, decision)
 	case "accept":
 		card, action_ok, err = card_service.accept_card(h.cards, auth, id, decision)
 	case "reject":
 		card, action_ok, err = card_service.reject_card(h.cards, auth, id, card_decision_from_body(req.body))
 	case "snooze":
-		snooze_until := json_string(req.body, "snooze_until")
-		card, action_ok, err = card_service.snooze_card(h.cards, auth, id, snooze_until, card_decision_from_body(req.body))
+		err = domain.domain_error(.Validation_Failed, card_service.ERR_SNOOZE_REMOVED)
 	case:
 		return respond_error(domain.domain_error(.Not_Found, "route not found"), req.request_id)
 	}

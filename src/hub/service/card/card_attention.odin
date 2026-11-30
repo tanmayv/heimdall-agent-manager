@@ -28,8 +28,8 @@ ATTENTION_URGENCY_ERROR :: "error"
 ATTENTION_URGENCY_WARN  :: "warn"
 ATTENTION_URGENCY_INFO  :: "info"
 
-// ATTENTION_FILTER_SNOOZED is the deck's Snoozed tab as a kind filter (not a
-// card kind): cards whose snooze is still running, any served kind.
+// ATTENTION_FILTER_SNOOZED is the removed Snoozed tab. Older clients may still
+// ask for it; it is always empty.
 ATTENTION_FILTER_SNOOZED :: "snoozed"
 
 ATTENTION_REASON_AWAITING_REVIEW :: "awaiting_review"
@@ -67,7 +67,7 @@ Attention_Item :: struct {
 	reason:     string,
 	urgency:    string,
 	primary_op: string, // '' when the card has no one-tap action (messages)
-	snoozed:    bool,   // in the Snoozed tab (snooze still running)
+	request_key: string, // the request shown (card_discard.odin); '' for live blockers
 	ctx:        Attention_Item_Context,
 	type:       string,
 	ask:        contracts.User_Ask,
@@ -102,9 +102,8 @@ attention_range_duration :: proc(since: string) -> (d: time.Duration, all: bool,
 }
 
 // list_attention returns the deck's counts and, when with_items, its items.
-// since defaults to 24h; kind ('' | message | task | snoozed) filters items only
-// -- counts always cover every kind. Live items (in range) come first in
-// urgency order; snoozed items (range-independent) follow, soonest to wake first.
+// since defaults to 24h; kind filters items only -- counts always cover every
+// kind. Items come in urgency order.
 list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: string, kind: string, with_items: bool, filters: Attention_Filters = {}) -> (Attention_Result, domain.Domain_Error) {
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return {}, err
@@ -151,7 +150,7 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	page := make([dynamic]Candidate, 0, len(rows), context.temp_allocator)
 	for row in rows {
 		item := attention_item_for(row.card, now_t)
-		item.snoozed = row.key.rank == 3
+		item.request_key = attention_request_key(row.card)
 		append(&page, Candidate{item, row.key})
 	}
 	for blk in agent_service.list_owner_blockers(s.agents, string(owner)) {

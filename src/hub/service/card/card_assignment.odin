@@ -39,7 +39,7 @@ assignment_source :: proc(ctx: rawptr, auth: contracts.Auth_Context, id: domain.
 			if err.code != .None && err.code != .Not_Found do return {}, err
 			return {}, domain.domain_error(.Not_Found, "card not found")
 		}
-		if c.status != domain.CARD_STATUS_PENDING && c.status != domain.CARD_STATUS_SNOOZED do return {}, domain.domain_error(.Conflict, "the card is no longer open")
+		if c.status != domain.CARD_STATUS_PENDING do return {}, domain.domain_error(.Conflict, "the card is no longer open")
 		if ok, _ := evaluate_guard(s, owner, c); !ok do return {}, domain.domain_error(.Conflict, "the card changed; reload it")
 		if c.provider == domain.CARD_PROVIDER_MESSAGE_OPTIONS {
 			refs := c.action_refs_json
@@ -184,7 +184,7 @@ card_assignment_guard :: proc(s: ^Card_Service, auth: contracts.Auth_Context, c:
 	return {}
 }
 
-// Reject/discard and an empty accept have no existing unit of work. Serialize
+// Reject and an empty accept have no existing unit of work. Serialize
 // their final guard and status write with Assign for instance callers only.
 Card_Assigned_Mutation :: proc(s: ^Card_Service, auth: contracts.Auth_Context, c: domain.Card, decision: Card_Decision) -> (domain.Card, bool, domain.Domain_Error)
 

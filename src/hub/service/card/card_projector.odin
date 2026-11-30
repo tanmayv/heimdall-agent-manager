@@ -35,17 +35,18 @@ import jsonx "odin_test:lib/jsonx"
 // source_marker) it read, retried after a re-read when the row moved. A late or
 // out-of-order notification therefore always writes current state, and a card
 // write that lands concurrently from outside the projector (accept, reject,
-// snooze) is never silently overwritten. A projector UoW takes the shared
+// discard) is never silently overwritten. A projector UoW takes the shared
 // transaction gate BEFORE projector_mutex; notifications run after outer commit.
 //
 // PRECEDENCE, for a source that still qualifies:
-//   - the user's own decision (accepted / rejected / discarded) stands while the
-//     source_marker is unchanged; a CHANGED marker (new source state) reactivates;
-//   - a snoozed card stays snoozed until its marker changes, then wakes early;
+//   - an accepted or rejected card stands while the source_marker is unchanged; a
+//     CHANGED marker (new source state) reactivates;
+//   - a card the user deleted (discarded) returns only with a different request
+//     (card_discard.odin), however often the source row is rewritten;
 //   - a system-retired (resolved) card comes back.
 // In the cards policy's delete mode, an archived chain's tickets and questions do
 // not qualify (card_source.odin).
-// A source that stops qualifying retires a live (pending/snoozed) card to
+// A source that stops qualifying retires a pending card to
 // resolved and leaves a user-decided one alone, so accept can still write
 // accepted over a resolved row it caused itself.
 
@@ -357,12 +358,17 @@ build_task_card :: proc(s: ^Card_Service, task: domain.Task, kind: taskv2.User_A
 
 // Guard and reconciliation markers must not copy blocked_on (which can
 // contain a complete structured ask). Compare old markers by their digest
-// so upgrading neither reopens a decision nor wakes a snooze.
+// so upgrading does not reopen a decision.
 attention_compact_task_marker :: proc(marker: string) -> string {
 	// Retention uses the source timestamp to conservatively keep a user
 	// decision when a temporary state change could restore the same card.
 	last := strings.last_index_byte(marker, '|')
 	return fmt.tprintf("v3|%s|%s", auth_service.sha256_hex(marker), marker[last+1:])
+}
+
+// attention_current_marker brings a stored task marker to the current format.
+attention_current_marker :: proc(marker: string) -> string {
+	return attention_compact_task_marker(marker) if strings.has_prefix(marker, "v2|") else marker
 }
 
 // attention_block_id identifies one block: a hash of the task's blocked_on
@@ -583,8 +589,8 @@ build_memory_card :: proc(s: ^Card_Service, m: domain.Memory) -> domain.Card {
 		action_refs_json = strings.to_string(action_refs),
 		details_json     = strings.to_string(details),
 		attention_since  = m.created_at,
-		// An edit (updated_at) or a new expiry is a new state: it wakes a snooze
-		// and re-opens a dismissed card, like a new review round on a task.
+		// An edit (updated_at) or a new expiry is a new state: it re-opens a
+		// decided card, like a new review round on a task.
 		source_marker    = fmt.tprintf("%s|%s|%s", m.status, m.updated_at, m.expires_at),
 	}
 }
@@ -658,10 +664,9 @@ apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid:
 // write=false means the stored card already reflects the source.
 next_attention_card_state :: proc(existing, desired: domain.Card, qualifies: bool, now: string) -> (domain.Card, bool) {
 	if !qualifies {
-		if existing.status != domain.CARD_STATUS_PENDING && existing.status != domain.CARD_STATUS_SNOOZED do return {}, false
+		if existing.status != domain.CARD_STATUS_PENDING do return {}, false
 		n := existing
 		n.status = domain.CARD_STATUS_RESOLVED
-		n.snooze_until = ""
 		n.updated_at = now
 		return n, true
 	}
@@ -673,24 +678,18 @@ next_attention_card_state :: proc(existing, desired: domain.Card, qualifies: boo
 	n.created_at = existing.created_at
 	n.ttl_at = "" // source-backed: the source decides its lifetime
 	old_marker := existing.source_marker
-	if desired.provider == domain.CARD_PROVIDER_TASK_VALIDATION && strings.has_prefix(old_marker, "v2|") && strings.has_prefix(desired.source_marker, "v3|") {
-		old_marker = attention_compact_task_marker(old_marker)
+	if desired.provider == domain.CARD_PROVIDER_TASK_VALIDATION && strings.has_prefix(desired.source_marker, "v3|") {
+		old_marker = attention_current_marker(old_marker)
 	}
 	marker_changed := old_marker != desired.source_marker
-	switch existing.status {
-	case domain.CARD_STATUS_SNOOZED:
-		if marker_changed {
+	if !carry_discarded(existing, &n) {
+		switch existing.status {
+		case domain.CARD_STATUS_ACCEPTED, domain.CARD_STATUS_REJECTED:
+			n.status = domain.CARD_STATUS_PENDING if marker_changed else existing.status
+		case:
+			// pending stays pending; resolved (or anything unknown) comes back.
 			n.status = domain.CARD_STATUS_PENDING
-			n.snooze_until = ""
-		} else {
-			n.status = domain.CARD_STATUS_SNOOZED
-			n.snooze_until = existing.snooze_until
 		}
-	case domain.CARD_STATUS_ACCEPTED, domain.CARD_STATUS_REJECTED, domain.CARD_STATUS_DISCARDED:
-		n.status = domain.CARD_STATUS_PENDING if marker_changed else existing.status
-	case:
-		// pending stays pending; resolved (or anything unknown) comes back.
-		n.status = domain.CARD_STATUS_PENDING
 	}
 	if !attention_card_differs(existing, n) do return {}, false
 	n.updated_at = now
@@ -698,7 +697,7 @@ next_attention_card_state :: proc(existing, desired: domain.Card, qualifies: boo
 }
 
 attention_card_differs :: proc(a, b: domain.Card) -> bool {
-	return a.status != b.status || a.snooze_until != b.snooze_until || a.ttl_at != b.ttl_at ||
+	return a.status != b.status || a.ttl_at != b.ttl_at ||
 		a.title != b.title || a.rationale != b.rationale || a.scope != b.scope ||
 		a.provider != b.provider || a.kind != b.kind ||
 		a.source_refs_json != b.source_refs_json || a.operations_json != b.operations_json ||

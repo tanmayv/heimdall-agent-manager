@@ -50,8 +50,8 @@ test_attention_item_json_message_golden :: proc(t: ^testing.T) {
 @(test)
 test_attention_counts_json_golden :: proc(t: ^testing.T) {
 	b := strings.builder_make(context.temp_allocator)
-	write_attention_counts_json(&b, iface.Attention_Counts{message = 1, task = 2, memory = 3, approval = 2, older = 4, snoozed = 5})
-	testing.expect_value(t, strings.to_string(b), `{"total":8,"older":4,"message":1,"task":2,"memory":3,"approval":2,"snoozed":5,"agent_blocker":0}`)
+	write_attention_counts_json(&b, iface.Attention_Counts{message = 1, task = 2, memory = 3, approval = 2, older = 4})
+	testing.expect_value(t, strings.to_string(b), `{"total":8,"older":4,"message":1,"task":2,"memory":3,"approval":2,"snoozed":0,"agent_blocker":0}`)
 }
 
 @(test)
@@ -73,17 +73,17 @@ test_attention_item_json_memory_golden :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_attention_item_json_snoozed_golden :: proc(t: ^testing.T) {
+test_attention_item_json_request_key_golden :: proc(t: ^testing.T) {
 	item := card_service.Attention_Item{
 		card = domain.Card{
-			card_id = "crd_task_task_2", kind = "task", provider = "task_validation", status = "snoozed", snooze_until = "2026-10-02T09:00:00Z",
+			card_id = "crd_task_task_2", kind = "task", provider = "task_validation", status = "pending",
 			attention_since = "2026-10-01T02:00:00Z", title = "t", rationale = "r", operations_json = "[]", details_json = "{}", action_refs_json = "{}",
 		},
-		reason = "awaiting_review", urgency = "warn", snoozed = true,
+		reason = "awaiting_review", urgency = "warn", request_key = "abc123",
 	}
 	b := strings.builder_make(context.temp_allocator)
 	write_attention_item_json(&b, item)
-	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_task_task_2","kind":"task","provider":"task_validation","reason":"awaiting_review","urgency":"warn","status":"snoozed","snoozed":true,"snooze_until":"2026-10-02T09:00:00Z","attention_since":"2026-10-01T02:00:00Z","title":"t","rationale":"r","primary_op":null,"operations":[],"details":{},"action_refs":{},"context":{"chain_title":"","agent_name":"","project_name":""}}`)
+	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_task_task_2","kind":"task","provider":"task_validation","reason":"awaiting_review","urgency":"warn","status":"pending","snoozed":false,"snooze_until":"","request_key":"abc123","attention_since":"2026-10-01T02:00:00Z","title":"t","rationale":"r","primary_op":null,"operations":[],"details":{},"action_refs":{},"context":{"chain_title":"","agent_name":"","project_name":""}}`)
 }
 
 @(test)

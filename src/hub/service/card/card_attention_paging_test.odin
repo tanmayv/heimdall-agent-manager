@@ -31,16 +31,15 @@ test_attention_cursor_same_second_changes_and_scoped_counts :: proc(t: ^testing.
 	testing.expect_value(t, p1.items[0].card.card_id, attention_task_card_id("task_page_00"))
 	testing.expect_value(t, p1.items[49].card.card_id, attention_task_card_id("task_page_49"))
 
-	// A rank change and an insertion in the same clock second must not make
+	// A deletion and an insertion in the same clock second must not make
 	// a seen row reappear or push an unseen, unchanged row out of this scan.
-	_, snoozed, serr := snooze_card(&h.svc, ph_auth(), p1.items[0].card.card_id, "2026-10-03T00:00:00Z")
-	testing.expect(t, snoozed, serr.message)
+	_, deleted, derr := discard_card(&h.svc, ph_auth(), p1.items[0].card.card_id)
+	testing.expect(t, deleted, derr.message)
 	ph_save_task(t, &h, ph_task("task_page_55", .In_Validation, born))
 	p2, e2 := list_attention(&h.svc, ph_auth(), "all", "", true, {chain_id = string(PH_CHAIN), cursor = p1.next_cursor})
 	defer delete(p2.items)
 	if !testing.expect(t, e2.code == .None && len(p2.items) == 5 && p2.next_cursor == "", e2.message) do return
 	testing.expect_value(t, p2.counts.task, 55)
-	testing.expect_value(t, p2.counts.snoozed, 1)
 	for row, i in p2.items do testing.expect_value(t, row.card.card_id, attention_task_card_id(domain.Task_ID(fmt.tprintf("task_page_%02d", 50 + i))))
 
 	_, wrong := list_attention(&h.svc, ph_auth(), "all", "", true, {chain_id = "chain_other", cursor = p1.next_cursor})
@@ -228,8 +227,8 @@ test_attention_actions_reject_an_older_displayed_attempt_or_block :: proc(t: ^te
 
 	task.blocked_on_json = `{"kind":"human","reason":"Which rollout should I start?"}`
 	ph_save_task(t, &h, task)
-	_, snoozed, serr := snooze_card(&h.svc, ph_auth(), id, "2099-11-01T00:00:00Z", {expected_block = old_block})
-	testing.expect(t, !snoozed && serr.code == .Conflict, "a new question cannot be snoozed using the prior question's context")
+	_, deleted, derr := discard_card(&h.svc, ph_auth(), id, {expected_block = old_block})
+	testing.expect(t, !deleted && derr.code == .Conflict, "a new question cannot be deleted using the prior question's context")
 	_, accepted, aerr := accept_card(&h.svc, ph_auth(), id, {note = "Use the first database", expected_block = old_block})
 	testing.expect(t, !accepted && aerr.code == .Conflict, "the old answer cannot clear the new question")
 
@@ -242,8 +241,8 @@ test_attention_actions_reject_an_older_displayed_attempt_or_block :: proc(t: ^te
 	old := Card_Decision{expected_attempt_no = 1, has_expected_attempt = true, summary = "Review the older submission"}
 	_, rejected, rerr := reject_card(&h.svc, ph_auth(), review_id, old)
 	testing.expect(t, !rejected && rerr.code == .Conflict, "a new submission cannot be rejected using the prior attempt")
-	_, snoozed, serr = snooze_card(&h.svc, ph_auth(), review_id, "2099-11-01T00:00:00Z", old)
-	testing.expect(t, !snoozed && serr.code == .Conflict, "a new submission cannot be snoozed using the prior attempt")
+	_, deleted, derr = discard_card(&h.svc, ph_auth(), review_id, old)
+	testing.expect(t, !deleted && derr.code == .Conflict, "a new submission cannot be deleted using the prior attempt")
 	still, has, _ := iface.card_get(&h.cards, review_id)
 	testing.expect(t, has && still.status == domain.CARD_STATUS_PENDING, "the new submission's card remains actionable")
 }
@@ -283,16 +282,14 @@ test_attention_legacy_totals_do_not_starve_other_card_kinds :: proc(t: ^testing.
 	for i in 0..<55 do ph_save_task(t, &h, ph_task(fmt.tprintf("task_legacy_%02d", i), .In_Validation, born))
 	pm_seed_memory_fixtures(t, &h)
 	memory := pm_propose(t, &h, "Approve a reusable note")
-	_, snoozed, _ := snooze_card(&h.svc, ph_auth(), attention_task_card_id("task_legacy_00"), "2099-01-01T00:00:00Z")
-	if !testing.expect(t, snoozed, "snoozed task has a separate legacy bucket") do return
+	_, deleted, _ := discard_card(&h.svc, ph_auth(), attention_task_card_id("task_legacy_00"))
+	if !testing.expect(t, deleted, "a deleted task leaves its bucket") do return
 	legacy, err := list_attention(&h.svc, ph_auth(), "all", "", true, {legacy_unpaged = true})
 	defer delete(legacy.items)
-	if !testing.expect(t, err.code == .None && len(legacy.items) == 52 && legacy.next_cursor == "", "50 live tasks, one memory, and one snoozed task") do return
+	if !testing.expect(t, err.code == .None && len(legacy.items) == 51 && legacy.next_cursor == "", "50 live tasks and one memory") do return
 	testing.expect_value(t, legacy.counts.task, 54)
 	testing.expect_value(t, legacy.counts.memory, 1)
-	testing.expect_value(t, legacy.counts.snoozed, 1)
 	testing.expect_value(t, legacy.items[50].card.card_id, attention_memory_card_id(memory.memory_id))
-	testing.expect(t, legacy.items[51].snoozed, "snoozed tasks remain visible on the old deck")
 }
 
 @(test)
@@ -332,7 +329,7 @@ test_attention_light_keeps_sealed_titles_for_cards_and_memory_members :: proc(t:
 }
 
 @(test)
-test_attention_approval_snooze_fences_same_second_cursor :: proc(t: ^testing.T) {
+test_attention_approval_update_fences_same_second_cursor :: proc(t: ^testing.T) {
 	h: Projector_Harness
 	ph_open(t, &h, "att_approval_cursor", in_memory = true)
 	defer ph_close(&h)
@@ -344,11 +341,10 @@ test_attention_approval_snooze_fences_same_second_cursor :: proc(t: ^testing.T) 
 	p1, e1 := list_attention(&h.svc, ph_auth(), "all", "", true, {light = true, limit = 1})
 	if !testing.expect(t, e1.code == .None && len(p1.items) == 1 && p1.next_cursor != "", "first page cuts between approvals") do return
 	seen := p1.items[0].card.card_id
-	_, snoozed, serr := snooze_card(&h.svc, ph_auth(), seen, "2026-10-03T00:00:00Z")
-	if !testing.expect(t, snoozed, serr.message) do return
+	_, updated, uerr := update_card(&h.svc, ph_auth(), seen, {has_rationale = true, rationale = "Changed"})
+	if !testing.expect(t, updated, uerr.message) do return
 	p2, e2 := list_attention(&h.svc, ph_auth(), "all", "", true, {light = true, limit = 2, cursor = p1.next_cursor})
 	if !testing.expect(t, e2.code == .None, e2.message) do return
 	testing.expect(t, p2.restart_required, "changed approval requires a fresh traversal")
-	testing.expect_value(t, p2.counts.snoozed, 1)
-	testing.expect(t, len(p2.items) == 1 && p2.items[0].card.card_id != seen, "seen approval is not emitted again at snoozed rank")
+	testing.expect(t, len(p2.items) == 1 && p2.items[0].card.card_id != seen, "seen approval is not emitted again")
 }

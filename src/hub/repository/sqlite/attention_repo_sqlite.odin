@@ -29,7 +29,6 @@ new_attention_repository :: proc(impl: ^Attention_Repo_SQLite, conn: ^Conn) -> i
 		delete_card                  = attention_delete_card_sqlite,
 		list_chain_instance_ids      = attention_list_chain_instance_ids_sqlite,
 		list_cards                   = attention_list_cards_sqlite,
-		list_snoozed_cards           = attention_list_snoozed_cards_sqlite,
 		count                        = attention_count_sqlite,
 		read_page                    = attention_read_page_sqlite,
 		resolve_context              = attention_resolve_context_sqlite,
@@ -104,7 +103,7 @@ attention_card_compare_and_set_sqlite :: proc(ctx: rawptr, card: domain.Card, ex
 		source_refs_json = ?, status = ?, operations_json = ?, guard_json = ?,
 		snooze_until = ?, ttl_at = ?, updated_at = ?,
 		kind = ?, attention_since = ?, source_marker = ?, details_json = ?, action_refs_json = ?
-		WHERE card_id = ? AND status = ? AND source_marker = ?;`
+		WHERE card_id = ? AND` + CARD_STATUS_MATCHES + `? AND source_marker = ?;`
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return false, domain.domain_error(.Internal_Error, "failed to prepare attention card update")
 	}
@@ -289,7 +288,7 @@ settled_card_from_stmt :: proc(stmt: sqlite3_stmt) -> iface.Settled_Card {
 		owner_user_id = domain.User_ID(column_text(stmt, 1)),
 		provider      = column_text(stmt, 2),
 		kind          = column_text(stmt, 3),
-		status        = column_text(stmt, 4),
+		status        = card_read_status(column_text(stmt, 4)),
 		updated_at    = column_text(stmt, 5),
 		source_marker = column_text(stmt, 6),
 	}
@@ -360,7 +359,7 @@ attention_delete_card_sqlite :: proc(ctx: rawptr, card: iface.Settled_Card) -> (
 	impl, ok := attention_repo_open(ctx)
 	if !ok do return false, not_open()
 	stmt: sqlite3_stmt = nil
-	query := "DELETE FROM cards WHERE card_id = ? AND owner_user_id = ? AND status = ? AND updated_at = ? AND source_marker = ?;"
+	query := "DELETE FROM cards WHERE card_id = ? AND owner_user_id = ? AND" + CARD_STATUS_MATCHES + "? AND updated_at = ? AND source_marker = ?;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return false, domain.domain_error(.Internal_Error, "failed to prepare card delete")
 	}
@@ -400,32 +399,10 @@ attention_list_chain_instance_ids_sqlite :: proc(ctx: rawptr, owner_user_id: dom
 
 // ---- attention API reads ----
 
-// LIVE_CARD_WHERE: pending, or snoozed with a snooze that expired by now (the
-// last bound parameter). Only the kinds the deck serves are ever counted.
+// LIVE_CARD_WHERE: pending, including rows stored as snoozed (card_read_status).
+// Only the kinds the deck serves are ever counted.
 @(private="file")
-LIVE_CARD_WHERE :: ` (status = 'pending' OR (status = 'snoozed' AND snooze_until != '' AND snooze_until <= ?))`
-
-// SNOOZED_CARD_WHERE: a snooze that is still running as of now (the last bound
-// parameter); an open-ended snooze ('') never wakes on its own.
-@(private="file")
-SNOOZED_CARD_WHERE :: ` status = 'snoozed' AND (snooze_until = '' OR snooze_until > ?)`
-
-attention_list_snoozed_cards_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, now: string, limit: int) -> ([]domain.Card, domain.Domain_Error) {
-	impl, ok := attention_repo_open(ctx)
-	if !ok do return nil, not_open()
-	stmt: sqlite3_stmt = nil
-	query := "SELECT " + CARD_COLUMNS + " FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory', 'approval') AND" + SNOOZED_CARD_WHERE + " AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?2) ORDER BY snooze_until = '' ASC, snooze_until ASC, card_id ASC LIMIT ?;"
-	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
-		return nil, domain.domain_error(.Internal_Error, "failed to prepare snoozed attention card list")
-	}
-	defer sqlite3_finalize(stmt)
-	bind_text(stmt, 1, string(owner_user_id))
-	bind_text(stmt, 2, now)
-	sqlite3_bind_int64(stmt, 3, i64(limit))
-	out := make([dynamic]domain.Card)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, card_from_stmt(stmt))
-	return out[:], domain.Domain_Error{}
-}
+LIVE_CARD_WHERE :: ` status IN ('pending', 'snoozed')`
 
 attention_list_cards_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, kind, cutoff, now: string, limit: int) -> ([]domain.Card, domain.Domain_Error) {
 	impl, ok := attention_repo_open(ctx)
@@ -471,22 +448,7 @@ attention_count_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, cutof
 		case domain.CARD_KIND_APPROVAL: counts.approval = in_range
 		}
 	}
-	if err := attention_count_snoozed(impl, owner_user_id, now, &counts); err.code != .None do return {}, err
 	return counts, domain.Domain_Error{}
-}
-
-@(private="file")
-attention_count_snoozed :: proc(impl: ^Attention_Repo_SQLite, owner_user_id: domain.User_ID, now: string, counts: ^iface.Attention_Counts) -> domain.Domain_Error {
-	stmt: sqlite3_stmt = nil
-	query := "SELECT COUNT(*) FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory', 'approval') AND" + SNOOZED_CARD_WHERE + " AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?2);"
-	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
-		return domain.domain_error(.Internal_Error, "failed to prepare snoozed attention count")
-	}
-	defer sqlite3_finalize(stmt)
-	bind_text(stmt, 1, string(owner_user_id))
-	bind_text(stmt, 2, now)
-	if sqlite3_step(stmt) == SQLITE_ROW do counts.snoozed = int(sqlite3_column_int64(stmt, 0))
-	return domain.Domain_Error{}
 }
 
 // attention_lookup_pairs runs "SELECT key, value FROM <from> WHERE owner_user_id

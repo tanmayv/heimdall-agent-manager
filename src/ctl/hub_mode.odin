@@ -446,12 +446,7 @@ Ctl_Card_Create_Body :: struct {
 	operations:   json.Value `json:"operations,omitempty"`,
 	guard:        json.Value `json:"guard,omitempty"`,
 	status:       string     `json:"status,omitempty"`,
-	snooze_until: string     `json:"snooze_until,omitempty"`,
 	ttl_at:       string     `json:"ttl_at,omitempty"`,
-}
-
-Ctl_Snooze_Body :: struct {
-	snooze_until: string `json:"snooze_until"`,
 }
 
 ctl_hub_cards :: proc(hub: Ctl_Hub, tokens, args: []string) {
@@ -489,7 +484,6 @@ ctl_hub_cards :: proc(hub: Ctl_Hub, tokens, args: []string) {
 			provider     = option_value(args, "--provider", ""),
 			project_id   = option_value(args, "--project", option_value(args, "--project-id", "")),
 			status       = option_value(args, "--status", ""),
-			snooze_until = option_value(args, "--snooze-until", ""),
 			ttl_at       = option_value(args, "--ttl-at", ""),
 		}
 		if c := option_value(args, "--confidence", ""); c != "" do body.confidence = ctl_parse_number_flag("--confidence", c)
@@ -499,16 +493,14 @@ ctl_hub_cards :: proc(hub: Ctl_Hub, tokens, args: []string) {
 		ctl_hub_request(hub, {method = .POST, path = ctl_api("cards"), body = httpc.json_body(body)})
 		return
 	}
-	if action == "discard" || action == "accept" || action == "reject" || action == "snooze" {
+	if action == "discard" || action == "accept" || action == "reject" {
 		card_id := pos(tokens, 1)
 		if card_id == "" do card_id = option_value(args, "--card-id", option_value(args, "--card", option_value(args, "--id", "")))
 		if card_id == "" { fmt.printf("usage: ham-ctl hub cards %s <card-id>\n", action); return }
-		body := ctl_empty_object_body()
-		if action == "snooze" do body = httpc.json_body(Ctl_Snooze_Body{snooze_until = option_value(args, "--snooze-until", "")})
-		ctl_hub_request(hub, {method = .POST, path = ctl_api("cards", card_id, action), body = body})
+		ctl_hub_request(hub, {method = .POST, path = ctl_api("cards", card_id, action), body = ctl_empty_object_body()})
 		return
 	}
-	fmt.println("usage: ham-ctl hub cards <list|show|create|discard|accept|reject|snooze> ...")
+	fmt.println("usage: ham-ctl hub cards <list|show|create|discard|accept|reject> ...")
 }
 
 hub_user_mode_url :: proc(args: []string) -> string {
@@ -551,10 +543,10 @@ print_hub_help :: proc(cmd: []string) {
 		fmt.println("  create  --title <title> [--rationale <t>] [--scope <project|global>] [--provider <p>]")
 		fmt.println("          [--confidence <f>] [--project <id>] [--source-refs <json>] [--operations <json>]")
 		fmt.println("          [--guard <json>]   Create a new action card.")
-		fmt.println("  discard <card-id>       Discard a card without executing operations.")
+		fmt.println("  discard <card-id>       Delete your card. Its ticket, message or memory is untouched; it returns")
+		fmt.println("                          only when something new happens. A deleted action card counts as declined.")
 		fmt.println("  accept  <card-id>       Accept card and atomically execute all operations.")
 		fmt.println("  reject  <card-id>       Reject a card (declined; operations not executed).")
-		fmt.println("  snooze  <card-id> --snooze-until <ts>   Hide a card until the given time.")
 		fmt.println("")
 		fmt.println("OPERATIONS  (a card's operation types; each carries a human `label` shown in the dashboard)")
 		fmt.println("  task.review             Post your review verdict on a task. args: task_id, attempt_no,")
@@ -594,7 +586,7 @@ print_hub_help :: proc(cmd: []string) {
 	fmt.println("  projects     List/create/show/update projects")
 	fmt.println("  artifacts    List/create/show/update artifacts")
 	fmt.println("  memories     List/create/show/content/approve/reject/archive memories")
-	fmt.println("  cards        List/show/create/discard/accept/reject/snooze action cards")
+	fmt.println("  cards        List/show/create/discard/accept/reject action cards")
 	fmt.println("  issues       List/show/create/update/comment/vote/unvote issues")
 	fmt.println("examples:")
 	fmt.println("  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... me")

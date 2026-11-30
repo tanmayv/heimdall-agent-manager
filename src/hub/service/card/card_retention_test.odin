@@ -84,7 +84,8 @@ test_retention_deletes_only_old_settled_cards_whose_source_is_done :: proc(t: ^t
 	}
 	// Live and unknown statuses are never touched, however old.
 	rt_card(t, &r, "crd_aa01", "curator_llm", domain.CARD_STATUS_PENDING, RT_OLD)
-	rt_card(t, &r, "crd_aa02", "curator_llm", domain.CARD_STATUS_SNOOZED, RT_OLD)
+	rt_card(t, &r, "crd_aa02", "curator_llm", domain.CARD_STATUS_PENDING, RT_OLD)
+	ph_store_snoozed(t, &r.h, "crd_aa02", "2099-01-01T00:00:00Z")
 	rt_card(t, &r, "crd_aa03", "curator_llm", "assigned", RT_OLD)
 	rt_card(t, &r, "crd_aa04", "curator_llm", domain.CARD_STATUS_ACCEPTED, RT_OLD)
 

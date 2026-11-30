@@ -19,7 +19,7 @@ card_activity_capture :: proc(ctx: rawptr, instance_id: string) {
 
 // REQ-CIS-1: the user answering a coordinator's action card (sent with chat
 // send --actions) resets that coordinator's idle stamp; a card no message
-// carried, a snooze, and an agent acting on a card do not.
+// carried, and an agent acting on a card do not.
 @(test)
 test_user_answering_sent_action_card_reports_activity :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -61,8 +61,7 @@ test_user_answering_sent_action_card_reports_activity :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, len(capture.ids), 1) do return
 	testing.expect_value(t, capture.ids[0], "inst_card_coord")
 
-	// Snoozing is not an answer; an agent acting on a card is not a user event.
-	note_card_answered(&svc, user, "snooze", accepted)
+	// An agent acting on a card is not a user event.
 	note_card_answered(&svc, agent, "accept", accepted)
 	testing.expect_value(t, len(capture.ids), 1)
 
