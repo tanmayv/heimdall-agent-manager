@@ -1631,6 +1631,8 @@ t25_dead_redelivery :: proc(t:^testing.T, kept:bool) {
  for status_message in ([]string{"pty_child_exited","pty_stop_confirmed"}) {
   fx,log,ok:=lease_fixture(t,"t25_dead_redelivery")
   if !ok {lease_fixture_close(fx,log);return}
+  // Real process evidence, not the row-status translation of lease_fixture.
+  log.service.fixture_start_fact=nil
   chain:=seed_live_chain(t,fx,"chain_t25_dead_redelivery")
   seeded:=seed_instance(fx,chain,"inst_t25","agt_w","br_1","running" if kept else "stopped")
   seeded.run_count=7;_,_,_=iface.agent_save_instance(&fx.agents,seeded)
@@ -1677,6 +1679,8 @@ t25_unproven_redelivery :: proc(t:^testing.T, kept:bool) {
  for status in ([]string{"failed","unreachable"}) {
   fx,log,ok:=lease_fixture(t,"t25_unproven_redelivery")
   if !ok {lease_fixture_close(fx,log);return}
+  // Real process evidence, not the row-status translation of lease_fixture.
+  log.service.fixture_start_fact=nil
   chain:=seed_live_chain(t,fx,"chain_t25_unproven_redelivery")
   seeded:=seed_instance(fx,chain,"inst_t25","agt_w","br_1","running" if kept else "stopped")
   seeded.run_count=7;_,_,_=iface.agent_save_instance(&fx.agents,seeded)

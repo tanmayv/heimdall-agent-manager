@@ -40,6 +40,8 @@ restart_hub :: proc(fx: ^Fixture, log: ^Wake_Log) {
 	for &timer in fx.svc.timers.heap do timer_destroy(&timer)
 	clear(&fx.svc.timers.heap)
 	fx.svc.fixture_process_fact = proc(_: domain.Agent_Instance) -> agent.Agent_Liveness { return {reason = .not_observed} }
+	// The agent service reads its real (cold) cache: lease_fixture fakes both.
+	log.service.fixture_start_fact = nil
 	wake_log_reset(log)
 	boot(&fx.svc)
 }
