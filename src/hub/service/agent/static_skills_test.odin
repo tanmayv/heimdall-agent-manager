@@ -392,3 +392,26 @@ test_prompts_do_not_teach_roles_or_solo_mode :: proc(t: ^testing.T) {
 	// (REQ-SCHED-14), so it never holds a waiting claim.
 	testing.expect(t, !strings.contains(strings.to_lower(domain.TEMPLATE_MD_SOLOIST, context.temp_allocator), "waiting claim"), "soloist.md must not teach a waiting claim")
 }
+
+// Plan v7: every prompt that teaches the ask also asks for a short body, or none.
+@(test)
+test_prompts_ask_for_a_short_body :: proc(t: ^testing.T) {
+	profile :: #load("../../../prompts/bootstrap_profile_guidance.md", string)
+	worker_skill, _ := find_static_skill("worker-task-management")
+	coordinator_skill, _ := find_static_skill("coordinator-task-management")
+	reference, _ := find_static_skill("ham-ctl-reference")
+	for prompt in ([]struct{name, content: string}{
+		{"coordinator", domain.TEMPLATE_MD_COORDINATOR}, {"worker", domain.TEMPLATE_MD_WORKER},
+		{"soloist", domain.TEMPLATE_MD_SOLOIST}, {"reviewer", domain.TEMPLATE_MD_REVIEWER},
+		{"worker skill", worker_skill}, {"coordinator skill", coordinator_skill},
+		{"reference", reference}, {"profile guidance", profile},
+	}) {
+		for phrase in ([]string{
+			"--body-file", "when it makes the decision easier: a short list, a small table, or one small Mermaid diagram",
+			"Leave it out when the headline and gist are enough.", "Never repeat the gist; long detail goes in the plan or a linked artifact.",
+		}) {
+			testing.expectf(t, strings.contains(prompt.content, phrase), "%s must say %q", prompt.name, phrase)
+		}
+	}
+	testing.expect(t, strings.contains(BOOTSTRAP_AGENTS_TEMPLATE, "--body-file"))
+}

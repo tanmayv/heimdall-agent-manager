@@ -107,7 +107,7 @@ withdraw_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain
 	})
 }
 
-@(private = "file")
+@(private)
 newer_request :: proc() -> domain.Domain_Error {
 	return domain.domain_error(.Conflict, "the card shows a newer request; reload the card")
 }

@@ -23,6 +23,11 @@ import card_service "odin_test:hub/service/card"
 // limits. If restart_required is true, a fenced change may be missing from
 // the traversal: do not append this as complete, refetch from the first page.
 //   GET /api/v1/attention/summary?since=...
+//
+// A row says has_body when its ask has a Markdown body; the text itself is read
+// for one card, by the owner, for the request on screen:
+//   GET /api/v1/attention/{card_id}/body?request_key=<the row's request_key>
+// 409 when the card now asks something else (a new attempt or block).
 
 attention_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return attention_respond(ctx, req, true)
@@ -30,6 +35,18 @@ attention_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 attention_summary_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return attention_respond(ctx, req, false)
+}
+
+attention_body_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Card_Handlers)(ctx)
+	auth, ok, resp := require_auth(h.auth, req)
+	if !ok do return resp
+	id := attention_assignment_path_card(req.path)
+	key := query_value(req.query, "request_key")
+	body, err := card_service.attention_ask_body(h.cards, auth, id, key)
+	if err.code != .None do return respond_error(err, req.request_id)
+	wire, _ := json.marshal(struct {card_id, request_key, body: string}{string(id), key, body}, allocator = context.temp_allocator)
+	return respond_success(string(wire), req.request_id, auth_ctx_server_time(req))
 }
 
 attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Response {
@@ -203,9 +220,10 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 			question_options: []contracts.Chat_Question_Option `json:"question_options,omitempty"`,
 			operation_labels: []string `json:"operation_labels,omitempty"`,
 			hub_options: bool `json:"hub_options,omitempty"`,
+			has_body: bool `json:"has_body,omitempty"`,
 		}{item.type, item.ask.headline, item.sealed_title if light else "", item.ask.gist, item.ask.options, item.ask.recommended, item.ask.links, item.ask.shots,
 		  item.plan_refs, item.plan_count, item.plan_stale, item.tool_input_preview if light else "",
-		  light && item.tool_input_preview_incomplete, item.link_task_chains, item.memory_group, item.question_options, item.operation_labels, item.hub_options}
+		  light && item.tool_input_preview_incomplete, item.link_task_chains, item.memory_group, item.question_options, item.operation_labels, item.hub_options, item.ask.body != ""}
 		wire, _ := json.marshal(display, allocator = context.temp_allocator)
 		if len(wire) > 2 {
 			strings.write_byte(b, ',')

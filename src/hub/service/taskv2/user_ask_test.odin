@@ -3,6 +3,7 @@ package taskv2
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
@@ -104,4 +105,56 @@ test_user_ask_coordinator_block_is_not_user_attention :: proc(t: ^testing.T) {
 	ids, qerr = iface.attention_list_validation_task_ids(&repo, "u1")
 	if !testing.expect(t, qerr.code == .None && len(ids) == 1, "legacy user block still needs attention") do return
 	testing.expect_value(t, ids[0], legacy.task_id)
+}
+
+// The body is stored with the ask it belongs to: the attempt facet or the block.
+@(test)
+test_user_ask_body_is_validated_and_stored_with_the_ask :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	fx, log, ok := lease_fixture(t, "ask_body")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_ask_body")
+	seed_fleet(fx, chain, "agt_w")
+	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "idle")
+	task := publish_task(t, fx, chain, "task_ask_body", brief = `{"goal":"Approve the plan","acceptance":["Review the work"],"reviewers":["user"]}`)
+	confirm_holder(fx, "inst_w1")
+	auth := inst_auth("inst_w1")
+	ask_json :: proc(body: string) -> string {
+		return contracts.user_ask_json({v = 1, headline = "Choose a rollout", gist = {"A small group first."}, options = {{"a", "Pilot", ""}}, body = body})
+	}
+	one :: "```mermaid\nA-->B\n```"
+	for c in ([]struct{body, why: string}{
+		{strings.repeat("a", 801), "body text is 801"},
+		{strings.concatenate({"```mermaid\n", strings.repeat("a", 1000), "\n```"}), "diagram is"},
+		{one + "\n" + one, "more than one"},
+		{"See inst_w1", "inst_w1"},
+		{"vault:v2:synthetic", "sealed"},
+	}) {
+		_, bad, err := lease_submit(&fx.svc, auth, {summary = "bad", user_ask_json = ask_json(c.body)})
+		testing.expectf(t, !bad && err.code == .Validation_Failed && strings.contains(err.message, c.why), "submit: %s", err.message)
+		_, bad, err = lease_block(&fx.svc, auth, {waiting_on_json = `{"kind":"user","reason":"Choose"}`, user_ask_json = ask_json(c.body)})
+		testing.expectf(t, !bad && err.code == .Validation_Failed && strings.contains(err.message, c.why), "block: %s", err.message)
+	}
+	testing.expect_value(t, count_events(fx, "task_ask_body", EV_SUBMITTED) + count_events(fx, "task_ask_body", EV_BLOCKED), 0)
+
+	body :: "- \"Pilot\" {10%}: `x\\y` 🚀\n\n" + one
+	parked, blocked, berr := lease_block(&fx.svc, auth, {waiting_on_json = `{"kind":"user","reason":"Choose"}`, user_ask_json = ask_json(body)})
+	if !testing.expectf(t, blocked, "block with a body: %s", berr.message) do return
+	raw, _ := jsonx.extract_raw_object(parked.blocked_on_json, "user_ask", true)
+	ask, why := contracts.user_ask_parse(raw)
+	testing.expect_value(t, why, "")
+	testing.expect_value(t, ask.body, body)
+	_, answered, aerr := task_answer_option(&fx.svc, parked, {kind = ACTOR_USER, id = "u1"}, "a")
+	if !testing.expectf(t, answered, "answer: %s", aerr.message) do return
+	confirm_holder(fx, "inst_w1")
+	lease, held := lease_of(fx, "inst_w1")
+	if !testing.expect(t, held) do return
+	_, submitted, serr := lease_submit(&fx.svc, auth, {lease_id = lease.lease_id, summary = "Ready", user_ask_json = ask_json(body)})
+	if !testing.expectf(t, submitted, "submit with a body: %s", serr.message) do return
+	facet, found := get_facet(&fx.svc, task, lease.attempt_no, FACET_USER_ASK)
+	testing.expect(t, found)
+	ask, why = contracts.user_ask_parse(facet.body_json)
+	testing.expect_value(t, why, "")
+	testing.expect_value(t, ask.body, body)
 }

@@ -244,3 +244,68 @@ test_card_delete_wire_and_snooze_refusal :: proc(t: ^testing.T) {
 	msg, has, _ := iface.content_get_message(f.svc.content, source.message_id)
 	testing.expect(t, has && msg.read_at == source.read_at, "the question itself is untouched")
 }
+
+@(test)
+test_attention_rows_say_has_body_without_the_body :: proc(t: ^testing.T) {
+	item := card_service.Attention_Item{
+		type = "approve",
+		card = {card_id = "crd_task_task_body", kind = "task", status = "pending"},
+		ask = {v = 1, headline = "Approve the rollout", gist = {"Ready."}, body = "Private body"},
+	}
+	for light in ([]bool{true, false}) {
+		b := strings.builder_make(context.temp_allocator)
+		write_attention_item_json(&b, item, light)
+		row := strings.to_string(b)
+		testing.expect(t, strings.contains(row, `"has_body":true`) && !strings.contains(row, "Private body"), row)
+	}
+	item.ask.body = ""
+	b := strings.builder_make(context.temp_allocator)
+	write_attention_item_json(&b, item, true)
+	testing.expect(t, strings.contains(strings.to_string(b), `"has_body":false`), "a row without a body says so")
+}
+
+@(test)
+test_task_list_rows_leave_out_the_ask_body :: proc(t: ^testing.T) {
+	raw := `{"kind":"user","reason":"Choose","user_ask":{"v":1,"headline":"Choose","gist":["Ready."],"body":"Private body"}}`
+	render :: proc(raw: string, with_body: bool) -> string {
+		wire, _ := json.marshal(task_blocked_on_wire(raw, with_body), allocator = context.temp_allocator)
+		return string(wire)
+	}
+	row := render(raw, false)
+	testing.expect(t, !strings.contains(row, "Private body") && strings.contains(row, `"headline":"Choose"`) && strings.contains(row, `"reason":"Choose"`), row)
+	testing.expect(t, strings.contains(render(raw, true), "Private body"), "the task's own read keeps it")
+	testing.expect_value(t, render("", false), "null")
+}
+
+@(test)
+test_attention_body_endpoint_access_and_errors :: proc(t: ^testing.T) {
+	f: MQ_HTTP_Fixture
+	mq_http_open(t, &f, "attention_body")
+	defer mq_http_base_close(f.base)
+	card_impl: sqlite.Card_Repo_SQLite
+	repo := sqlite.new_card_repository(&card_impl, &f.base.conn)
+	attention_impl: sqlite.Attention_Repo_SQLite
+	attention := sqlite.new_attention_repository(&attention_impl, &f.base.conn)
+	svc := card_service.new_card_service(cards = &repo, projects = nil, taskchains = nil, content = &f.svc, clock = &f.base.clock, ids = &f.base.ids)
+	card_service.init_attention(&svc, &attention)
+	source := mq_http_source(t, &f)
+	projected, perr := card_service.project_message_card(&svc, source.owner_user_id, source.sender_agent_instance_id)
+	if !testing.expect(t, projected, perr.message) do return
+	id := string(card_service.attention_message_card_id(source.sender_agent_instance_id))
+	card, _, _ := iface.card_get(&repo, domain.Card_ID(id))
+	key := card_service.attention_request_key(card)
+	handlers := Card_Handlers{auth = &f.base.auth_svc, cards = &svc, clock = &f.base.clock}
+	read :: proc(h: ^Card_Handlers, f: ^MQ_HTTP_Fixture, id, query: string, anonymous := false) -> Response {
+		req := mq_http_req(f.base, strings.concatenate({"/api/v1/attention/", id, "/body"}, context.temp_allocator), "")
+		req.method = "GET"
+		req.query = query
+		if anonymous do req.headers = nil
+		return attention_body_handler(h, req)
+	}
+	res := read(&handlers, &f, id, strings.concatenate({"request_key=", key}, context.temp_allocator))
+	testing.expect(t, res.status == 200 && strings.contains(res.body, `"body":""`) && strings.contains(res.body, key), res.body)
+	testing.expect_value(t, read(&handlers, &f, id, "request_key=other").status, 409)
+	testing.expect_value(t, read(&handlers, &f, id, "").status, 400)
+	testing.expect_value(t, read(&handlers, &f, "crd_unknown", "request_key=other").status, 404)
+	testing.expect_value(t, read(&handlers, &f, id, "request_key=other", anonymous = true).status, 401)
+}

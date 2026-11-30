@@ -25,6 +25,7 @@ User_Ask :: struct {
 	recommended: string `json:"recommended,omitempty"`,
 	links: []User_Ask_Link `json:"links,omitempty"`,
 	shots: []string `json:"shots,omitempty"`,
+	body: string `json:"body,omitempty"`, // short Markdown (user_ask_body.odin)
 }
 
 User_Ask_Option :: struct {
@@ -70,8 +71,8 @@ ask_internal_token :: proc(token: string) -> bool {
 	return false
 }
 
-@(private = "file")
-ask_offending_token :: proc(text: string) -> string {
+@(private)
+user_ask_offending_token :: proc(text: string) -> string {
 	start := 0
 	for i := 0; i <= len(text); i += 1 {
 		if i < len(text) && ask_id_byte(text[i]) do continue
@@ -97,7 +98,7 @@ ask_text_error :: proc(field, text: string, max_chars: int) -> string {
 	}
 	// Do not echo vault content in diagnostics or permit it in plaintext asks.
 	if strings.contains(text, "vault:") do return fmt.tprintf("user_ask %s contains a sealed vault token", field)
-	if token := ask_offending_token(text); token != "" {
+	if token := user_ask_offending_token(text); token != "" {
 		return fmt.tprintf("user_ask %s contains a Hub ID or commit hash: %q", field, token)
 	}
 	for r in text do if r < 32 || r == 127 || r == 0x2028 || r == 0x2029 {
@@ -153,6 +154,7 @@ user_ask_validate :: proc(ask: User_Ask) -> string {
 	for shot in ask.shots {
 		if !strings.has_prefix(shot, "art_") || !ask_long_id_valid(shot[4:]) do return fmt.tprintf("user_ask invalid screenshot artifact id %q", shot)
 	}
+	if ask.body != "" do return user_ask_body_error(ask.body)
 	return ""
 }
 
@@ -169,7 +171,7 @@ user_ask_parse :: proc(raw: string) -> (User_Ask, string) {
 		// v is the only number in the schema.
 		if t.kind == .Integer && t.text != "1" do return {}, "user_ask v must be 1"
 	}
-	if !mq_known_fields(o, {"v", "headline", "gist", "options", "recommended", "links", "shots"}) do return {}, "user_ask contains an unknown field"
+	if !mq_known_fields(o, {"v", "headline", "gist", "options", "recommended", "links", "shots", "body"}) do return {}, "user_ask contains an unknown field"
 	v, _ := o["v"].(json.Integer)
 	ask := User_Ask{v = int(v), headline = mq_string(o, "headline")}
 	if x, present := o["recommended"]; present {
@@ -220,6 +222,12 @@ user_ask_parse :: proc(raw: string) -> (User_Ask, string) {
 			ask.shots[i] = string(id)
 		}
 	}
+	if x, present := o["body"]; present {
+		body, body_ok := x.(json.String)
+		if !body_ok do return {}, "user_ask body must be Markdown text"
+		ask.body = user_ask_body_normalize(string(body))
+		if ask.body == "" do return {}, "user_ask body must be nonempty UTF-8 Markdown"
+	}
 	return ask, user_ask_validate(ask)
 }
 
@@ -255,7 +263,7 @@ ask_fallback_line :: proc(raw: string, max_chars: int, first_sentence: bool) -> 
 			}
 			if (token == "make" || token == "cat") && len(strings.to_string(out)) == 0 do command = true
 			if command do break
-			if token != "" && !strings.contains(token, "/") && !strings.contains(token, "\\") && !strings.contains(token, ".") && ask_offending_token(token) == "" {
+			if token != "" && !strings.contains(token, "/") && !strings.contains(token, "\\") && !strings.contains(token, ".") && user_ask_offending_token(token) == "" {
 				if len(strings.to_string(out)) > 0 do strings.write_byte(&out, ' ')
 				strings.write_string(&out, word)
 			}
@@ -288,5 +296,5 @@ user_ask_fallback :: proc(title, summary_or_reason: string) -> User_Ask {
 
 // Audit the same internal-token rule used when accepting a structured ask.
 user_ask_has_internal_reference :: proc(text: string) -> bool {
-	return ask_offending_token(text) != ""
+	return user_ask_offending_token(text) != ""
 }
