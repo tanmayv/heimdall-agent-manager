@@ -33,8 +33,10 @@ returns counts only. A list patched this way continues with
 The client (`src/ui/api/attentionChanges.ts`) patches every cached list and count
 from one read. It refetches fully on reconnect, a version gap, another epoch, an
 event without cards, a failed read, or a fully loaded list that no longer adds up
-to its counts (a card can leave by time alone). A list response older than an
-announced change is read again, not shown. Full-detail reads (the chat's
+to its counts (a card can leave by time alone). A patch records the event's version,
+not the read's newer one: a card changed in between still has its own event to come. A
+list response older than an announced change is read again, up to four times; if a burst
+overtakes every read, the last one is shown and a full refetch follows. Full-detail reads (the chat's
 permission prompts, ticket placement) are refetched when a card of their kind changes.
 
 ## Recheck
@@ -74,23 +76,25 @@ on slow ones. Fetches per change are counted by `tests/ui_attention_changes_test
 
 ### Results, 2026-11-30
 
-Development machine, 12 CPUs, shared with other builds. SQLite in WAL with
-`synchronous = NORMAL` and an 8 MiB cache, as the hub runs it. 200 runs per line;
-wall time includes waiting for a busy machine.
+Development machine, 12 CPUs. SQLite in WAL with `synchronous = NORMAL` and an 8 MiB
+cache, as the hub runs it. 200 runs per line; wall time includes waiting for a busy
+machine. The first column was measured at commit 436236ed. The other two are earlier
+trees, between 485f05f5 and 37f89c49, before later merges changed the card display; they
+are kept because the machine was shared with other builds.
 
-| Measure | Target | Load average about 20 | Load average about 46 |
-|---|---|---|---|
-| List query, wall p95 | 20 ms | 9.5 ms (met) | 57 ms (**missed**) |
-| List query, wall / CPU median | | 6.9 / 6.6 ms | 26.5 / 11.9 ms |
-| Page, asks as agents write them | 50 KB | 16 to 26 KB (met) | same |
-| Page, every ask at its REQ-ASK limits | 50 KB | 41 KB (met) | same |
-| First page: read, display, JSON, wall median | | 7 to 11 ms | 14 to 25 ms |
-| One changed card, one scope | | 1.4 KB, 5.8 ms | 1.4 KB, 8.8 ms |
-| One changed card, two scopes (bar and tray) | | 1.6 KB, 9.8 ms | 1.5 KB, 16 ms |
-| Fetches per change (deck, tray and bar mounted) | 1 | 1 | |
-| Recheck, nothing changed | | 0 sources, 0.5 ms | 0 sources, 0.8 ms |
-| Recheck, 10 changed unnoticed | | 10 sources, 5 ms | 10 sources, 10 ms |
-| Full check | | 1,880 projections, 0.76 s | 1,880 projections, 1.2 s |
+| Measure | Target | 436236ed, load about 5 | Earlier, load about 20 | Earlier, load about 46 |
+|---|---|---|---|---|
+| List query, wall p95 | 20 ms | 4.4 ms (met) | 9.5 ms (met) | 57 ms (**missed**) |
+| List query, wall / CPU median | | 4.2 / 4.2 ms | 6.9 / 6.6 ms | 26.5 / 11.9 ms |
+| Page, asks as agents write them | 50 KB | 18 to 28 KB (met) | 17 to 26 KB (met) | same |
+| Page, every ask at its REQ-ASK limits | 50 KB | 43 KB (met) | 42 KB (met) | same |
+| First page: read, display, JSON, wall median | | 4.5 to 8.6 ms | 7 to 11 ms | 14 to 25 ms |
+| One changed card, one scope | | 1.5 KB, 3.8 ms | 1.4 KB, 5.8 ms | 1.4 KB, 8.8 ms |
+| One changed card, two scopes (bar and tray) | | 1.6 KB, 6.4 ms | 1.6 KB, 9.8 ms | 1.5 KB, 16 ms |
+| Fetches per change (deck, tray and bar mounted) | 1 | 1 | 1 | |
+| Recheck, nothing changed | | 0 sources, 0.3 ms | 0 sources, 0.5 ms | 0 sources, 0.8 ms |
+| Recheck, 10 changed unnoticed | | 10 sources, 3 ms | 10 sources, 5 ms | 10 sources, 10 ms |
+| Full check | | 1,880 projections, 0.6 s | 1,880 projections, 0.76 s | 1,880 projections, 1.2 s |
 
 - With 50 cards a page missed the target: 41 to 64 KB, and 105 KB with every ask at its
   limits. The light list therefore defaults to 20 cards.
