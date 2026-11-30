@@ -1459,14 +1459,92 @@ test('grouped questions are answered inside the card and keep a half-filled or r
     await fill(h);
     await h.act(async () => Simulate.submit(part(h, 'form')));
     await settle(h);
-    assert.match(part(h, 'error').textContent, /draft is preserved/);
+    assert.equal(part(h, 'error').textContent, 'task_secret_gone changed');
+    assert.equal(button(h, 'Retry answers'), undefined);
+    assert.equal(part(h, 'question-notes-custom').matches(':disabled'), false, 'a refused answer can be corrected');
     assert.equal(part(h, 'question-target-option-stage').checked, true);
     await press(h, 'ArrowRight');
     await press(h, 'ArrowLeft');
     await settle(h);
     assert.equal(part(h, 'question-target-option-stage').checked, true, 'kept while another card was shown');
     assert.equal(part(h, 'question-notes-custom').value, 'Failures only');
+    const first = h.writes[0].question_answer.idempotency_key;
+    await h.act(async () => part(h, 'question-target-option-prod').click());
+    await h.act(async () => Simulate.submit(part(h, 'form')));
+    await settle(h);
+    assert.deepEqual(h.writes[1].question_answer.answers[0].option_ids, ['prod']);
+    assert.notEqual(h.writes[1].question_answer.idempotency_key, first);
   }, { unlocked: true, routes, refuse: /\/accept$/ });
+  // The hub may have saved it: only the same answer may be sent again, also after another card was shown.
+  const lost = new Response(JSON.stringify({ error: { message: 'gateway' } }), { status: 502 });
+  await withDeck([item, messageItem('other', { headline: 'Other', action_refs: { conversation_id: 'chat_other', agent_instance_id: 'inst_o', message_id: 'msg_o' } })], async (h) => {
+    await fill(h);
+    await h.act(async () => Simulate.submit(part(h, 'form')));
+    await settle(h);
+    await press(h, 'ArrowRight');
+    await press(h, 'ArrowLeft');
+    await settle(h);
+    assert.equal(part(h, 'question-target-option-stage').matches(':disabled'), true);
+    await h.act(async () => Simulate.submit(part(h, 'form')));
+    await settle(h);
+    assert.equal(h.writes[1].question_answer.idempotency_key, h.writes[0].question_answer.idempotency_key);
+  }, { unlocked: true, routes: { ...routes, '/accept': lost } });
+});
+
+test('typing an answer never reaches the deck\'s keys', async () => {
+  const { Simulate } = await import('react-dom/test-utils');
+  const group = { version: 1, questions: [{ id: 'notes', text: 'What to report?', options: [{ id: 'all', label: 'Everything' }] }] };
+  const item = messageItem('g', { question_group: group });
+  const routes = chatRows({ metadata: { multi_question: group } });
+  const other = messageItem('other', { headline: 'Other', action_refs: { conversation_id: 'chat_other', agent_instance_id: 'inst_o', message_id: 'msg_o' } });
+  const part = (h: DeckHarness, suffix: string) => h.q(`[data-debug-id="attention-card-${item.card_id}-questions-${suffix}"]`);
+  const focused = (h: DeckHarness) => h.dom.window.document.activeElement.dataset.debugId;
+  const field = `attention-card-${item.card_id}-questions-question-notes-custom`;
+  const type = async (h: DeckHarness, value: string) => {
+    for (const key of 'dmsx1') await press(h, key);
+    await h.act(async () => Simulate.change(part(h, 'question-notes-custom'), { target: { value } } as any));
+  };
+  await withDeck([item, other], async (h) => {
+    part(h, 'question-notes-other').focus();
+    await h.act(async () => part(h, 'question-notes-other').click());
+    assert.equal(focused(h), field);
+    await type(h, 'deploy');
+    await type(h, '');
+    assert.equal(focused(h), field, 'emptying it keeps the field');
+    await type(h, 'deploy');
+    // A refreshed card with the same questions keeps the field, its focus and its text.
+    h.serve([{ ...item, question_group: structuredClone(group), attention_since: '2026-10-16T11:31:00Z' }, other]);
+    const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+    await h.act(async () => { h.store.dispatch(heimdallApi.util.invalidateTags([{ type: 'Attention', id: 'ALL' }])); });
+    assert.equal(focused(h), field);
+    await settle(h);
+    assert.equal(focused(h), field);
+    assert.equal(part(h, 'question-notes-custom').value, 'deploy');
+    await h.act(async () => h.q('[data-debug-id="attention-deck-next"]').click());
+    await h.act(async () => h.q('[data-debug-id="attention-deck-prev"]').click());
+    await settle(h);
+    assert.notEqual(focused(h), field, 'coming back takes no focus');
+    part(h, 'question-notes-custom').focus();
+    await type(h, '');
+    assert.equal(focused(h), field, 'a kept answer is edited in place too');
+    await press(h, 'd');
+    assert.deepEqual(posts(h), []);
+    // The message is read again: its fields go and come back, with the focus.
+    const { chatEndpoints } = await import('../src/ui/api/endpoints/chats.ts');
+    const patch = (latest: boolean) => h.act(async () => { h.store.dispatch(chatEndpoints.util.updateQueryData('fetchConversationMessages', { conversationId: 'chat_secret_id' }, (old: any) => { old.messages[0].is_latest_message = latest; })); await new Promise((r) => setTimeout(r, 20)); });
+    part(h, 'question-notes-custom').focus();
+    await patch(false);
+    assert.equal(part(h, 'question-notes-custom') === null, true);
+    await patch(true);
+    assert.equal(focused(h), field);
+    // The question is answered elsewhere mid-word: the field goes, the rest of the word does nothing.
+    const { expireConversationOptions } = await import('../src/ui/api/conversationMessageEvents.ts');
+    await h.act(async () => expireConversationOptions('chat_secret_id'));
+    assert.equal(part(h, 'question-notes-custom') === null, true);
+    for (const key of 'dmsx') await press(h, key);
+    assert.deepEqual(posts(h), []);
+    assert.equal(h.q('[data-debug-id$="-dialog-assign"]') === null, true);
+  }, { unlocked: true, routes });
 });
 
 const PEOPLE = {
@@ -1558,6 +1636,47 @@ test('Assign opens on a suggestion, then More, then New instance with machine an
     assert.equal(posts(h).some((hit) => hit.endsWith('/accept')), false, 'the dialog owns the keys');
     await press(h, 'Escape');
     assert.equal(h.q('[role="dialog"] [data-debug-id$="-assign-suggested"]'), null);
+    assert.equal(h.closed(), 0);
+  }, { unlocked: true, routes: PEOPLE, refuse: /\/assign$/ });
+});
+
+test('focus stays in the Assign dialog, Escape closes only it, and it stays open while sending', async () => {
+  const inside = (h: DeckHarness) => h.q('[data-debug-id$="-dialog-assign"]')?.contains(h.dom.window.document.activeElement);
+  const use = async (h: DeckHarness, suffix: string) => { dialog(h, suffix).focus(); await h.act(async () => dialog(h, suffix).click()); };
+  await withDeck([askTask()], async (h) => {
+    await press(h, 's');
+    await settle(h);
+    await use(h, 'more');
+    assert.equal(inside(h), true, 'More is gone, its list has the focus');
+    await press(h, 'Escape');
+    assert.equal(h.q('[data-debug-id$="-dialog-assign"]') === null, true);
+    assert.equal(h.closed(), 0);
+    await press(h, 's');
+    await settle(h);
+    await use(h, 'new');
+    await settle(h);
+    assert.equal(inside(h), true);
+    await use(h, 'back');
+    assert.equal(inside(h), true);
+    await press(h, 'Escape');
+    assert.equal(h.closed(), 0);
+  }, { unlocked: true, routes: PEOPLE });
+  await withDeck([taskItem('one')], async (h) => {
+    await press(h, 's');
+    await settle(h);
+    h.holdRoutes();
+    await use(h, 'suggested');
+    assert.equal(inside(h), true, 'the pressed button is disabled while sending');
+    assert.equal(h.dom.window.document.activeElement.matches(':disabled'), false);
+    await press(h, 'Escape');
+    assert.equal(dialog(h, 'close').disabled, true);
+    assert.ok(dialog(h, 'suggested'), 'stays open until the hub answered');
+    assert.equal(h.closed(), 0);
+    await h.act(async () => h.releaseRoutes());
+    await settle(h);
+    assert.equal(h.dom.window.document.activeElement.textContent, 'changed', 'the refusal has the focus');
+    await press(h, 'Escape');
+    assert.equal(dialog(h, 'suggested') === null, true);
     assert.equal(h.closed(), 0);
   }, { unlocked: true, routes: PEOPLE, refuse: /\/assign$/ });
 });
@@ -1749,5 +1868,7 @@ test('Assign is on every card, in the bar and the tray, and only opens its dialo
     await settle(h);
     assert.deepEqual(posts(h), [`POST /api/v1/attention/${group[1].card_id}/assign`], 'one proposal of the group');
     assert.match(h.text(), /Remember a/);
+    await press(h, 'Escape');
+    assert.equal(h.closed(), 1, 'no panel is left open behind it');
   }, { routes: PEOPLE });
 });

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Modal, ModalBody, ModalFooter, Select } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
 import type { AttentionAssignInput, AttentionItem } from '../../api/endpoints/attention';
@@ -65,6 +65,17 @@ export function AssignDialog({ item, debug, onAssign, onClose }: {
       setSending(false);
     }
   };
+  // The pressed control may be gone or disabled now: keep focus, and so the keys, inside the dialog.
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const active = document.activeElement;
+    const lost = !active || active === document.body || active.matches(':disabled') || (active === box.current && !sending);
+    if (!box.current || !lost) return;
+    const target = sending ? null
+      : error && !chainNeeded ? box.current.querySelector<HTMLElement>('[data-assign-error]')
+        : box.current.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled)');
+    (target ?? box.current).focus();
+  });
   const row = (agent: AssignCandidate) => (
     <li key={agent.agentId}>
       <Button width="full" disabled={sending || (chainNeeded && !pickedChain)} data-debug-id={`${debug}-assign-agent-${agent.agentId}`} onClick={() => void assign({ agent })}>{agent.name}</Button>
@@ -72,8 +83,8 @@ export function AssignDialog({ item, debug, onAssign, onClose }: {
   );
 
   return (
-    <Modal open title="Assign to an agent" size="md" data-debug-id={`${debug}-dialog-assign`} onOpenChange={(open) => { if (!open) onClose(); }}>
-      <ModalBody className="space-y-3">
+    <Modal open title="Assign to an agent" size="md" data-debug-id={`${debug}-dialog-assign`} onOpenChange={(open) => { if (!open && !sending) onClose(); }}>
+      <ModalBody><div ref={box} tabIndex={-1} className="space-y-3 outline-none">
         <p className="text-sm text-muted">{fix
           ? 'The agent takes over this ticket. You can take it back until it submits.'
           : item.kind === 'agent_blocker' ? 'The agent checks this and reports back. Only you can allow it.'
@@ -98,13 +109,13 @@ export function AssignDialog({ item, debug, onAssign, onClose }: {
               </div>
             ) : null}
           </>}
-        {error ? <p role="alert" data-debug-id={`${debug}-assign-error`} className="text-sm text-danger">{error}</p> : null}
-      </ModalBody>
+        {error ? <p role="alert" tabIndex={-1} data-assign-error data-debug-id={`${debug}-assign-error`} className="text-sm text-danger outline-none">{error}</p> : null}
+      </div></ModalBody>
       <ModalFooter>
-        {view === 'suggested' && suggested ? <Button variant="ghost" data-debug-id={`${debug}-assign-more`} onClick={() => setView('more')}>More</Button> : null}
-        {view === 'new' ? <Button variant="ghost" data-debug-id={`${debug}-assign-back`} onClick={() => setView('suggested')}>Back</Button>
-          : <Button variant="ghost" disabled={loading || Boolean(failed)} data-debug-id={`${debug}-assign-new`} onClick={() => setView('new')}>New instance…</Button>}
-        <Button variant="ghost" data-debug-id={`${debug}-assign-close`} onClick={onClose}>Close</Button>
+        {view === 'suggested' && suggested ? <Button variant="ghost" disabled={sending} data-debug-id={`${debug}-assign-more`} onClick={() => setView('more')}>More</Button> : null}
+        {view === 'new' ? <Button variant="ghost" disabled={sending} data-debug-id={`${debug}-assign-back`} onClick={() => setView('suggested')}>Back</Button>
+          : <Button variant="ghost" disabled={sending || loading || Boolean(failed)} data-debug-id={`${debug}-assign-new`} onClick={() => setView('new')}>New instance…</Button>}
+        <Button variant="ghost" disabled={sending} data-debug-id={`${debug}-assign-close`} onClick={onClose}>Close</Button>
       </ModalFooter>
     </Modal>
   );

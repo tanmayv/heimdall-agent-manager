@@ -61,6 +61,14 @@ function isTyping(target: EventTarget | null): boolean {
   return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
 }
 
+/** A text field can go away mid-word (its question was answered elsewhere); the rest of the word must not act. */
+const TYPING_GUARD_MS = 1000;
+
+function isText(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  return !!el && (el.tagName === 'TEXTAREA' || el.isContentEditable);
+}
+
 /**
  * What needs the user across every chain, one card at a time, actionable in
  * place. Swipe, drag, arrow keys and the pager only move between cards.
@@ -164,7 +172,12 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
     e.preventDefault();
     e.stopPropagation();
   };
-  const safeIndex = clampIndex(index, cards.length);
+  // When the list itself changes, stay on the card that was showing, without a
+  // frame on another one (that would remount it and drop typed text); if it left,
+  // its neighbour takes its place. Navigation does not change the list.
+  const shown = useRef<{ cards: AttentionItem[][]; key?: string } | null>(null);
+  const kept = shown.current?.key && shown.current.cards !== cards ? cards.findIndex((members) => cardKey(members) === shown.current?.key) : -1;
+  const safeIndex = kept >= 0 ? kept : clampIndex(index, cards.length);
   const current = cards[safeIndex];
   const more = sources.filter((s) => s.next);
   const paging = sources.some((s) => s.paging);
@@ -216,15 +229,10 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
     }
   }); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // When the list itself changes, stay on the card that was showing; if it left,
-  // its neighbour takes its place. Navigation does not change the list.
-  const shownKey = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
-    if (!shownKey.current) return;
-    const at = cards.findIndex((members) => cardKey(members) === shownKey.current);
-    if (at >= 0 && at !== safeIndex) setIndex(at);
-  }, [cards]); // eslint-disable-line react-hooks/exhaustive-deps
-  useLayoutEffect(() => { shownKey.current = current ? cardKey(current) : undefined; });
+    shown.current = { cards, key: current ? cardKey(current) : undefined };
+    if (kept >= 0 && kept !== index) setIndex(kept);
+  });
 
   // A focused control leaves with its card: keep focus inside the deck.
   useEffect(() => {
@@ -433,6 +441,7 @@ function DeckCard({ members, hiddenCards, open, panelRef, dockEl, onClose, onNot
 }) {
   const card = useCardController({ members, hiddenCards, active: true, onNavigate: onClose, onAdvance: () => onMove(1), onNotice });
 
+  const typedAt = useRef(-Infinity);
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -450,6 +459,7 @@ function DeckCard({ members, hiddenCards, open, panelRef, dockEl, onClose, onNot
       }
       if ([...document.querySelectorAll('[role="dialog"]')].some((dialog) => dialog !== panelRef.current && !dialog.contains(panelRef.current))) return;
       if (e.key === 'Escape') {
+        typedAt.current = -Infinity;
         if (card.panel) card.openPanel(null);
         else onClose();
         e.preventDefault();
@@ -458,11 +468,14 @@ function DeckCard({ members, hiddenCards, open, panelRef, dockEl, onClose, onNot
         e.stopPropagation();
         return;
       }
-      if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isText(e.target)) typedAt.current = Date.now();
+      if (isTyping(e.target)) return;
       if (e.key === 'ArrowRight') { onMove(1); e.preventDefault(); return; }
       if (e.key === 'ArrowLeft') { onMove(-1); e.preventDefault(); return; }
       // A held key acts once, and a repeated press never reaches the next card.
       if (e.repeat || hiddenCards.guarded()) return;
+      if (Date.now() - typedAt.current < TYPING_GUARD_MS) { typedAt.current = Date.now(); return; }
       const choice = card.choices.find(({ number }) => String(number) === e.key);
       if (choice) { e.preventDefault(); card.choose(choice); return; }
       const hit = card.actions.find((action) => action.key === e.key.toLowerCase());

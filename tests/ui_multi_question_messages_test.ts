@@ -135,6 +135,23 @@ test('rendered pending submit prevents duplicates and a lost-response retry reta
   });
 });
 
+test('a definite refusal lets the answer be corrected and sent as a new request', async () => {
+  await withUI(async (h: any) => {
+    const sent: any[] = [];
+    await h.render(form(h.key, async (payload: any) => {
+      sent.push(payload);
+      if (sent.length === 1) throw { originalStatus: 422, code: 'question_invalid', error: 'Choose another answer.' };
+    }));
+    await fill(h);
+    await h.click('mq-submit');
+    assert.match(h.text(), /Choose another answer/);
+    assert.equal(h.q('mq-question-notes-custom').matches(':disabled'), false);
+    await h.click('mq-submit');
+    assert.equal(sent.length, 2);
+    assert.notEqual(sent[1].idempotency_key, sent[0].idempotency_key);
+  });
+});
+
 test('server stale/answered errors retire controls and retain readable questions and draft', async () => {
   for (const code of ['question_stale', 'question_answered']) await withUI(async (h: any) => {
     await h.render(form(h.key, async () => { throw { code, error: 'This question has expired.' }; }));

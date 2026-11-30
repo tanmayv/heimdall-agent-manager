@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Button, Icon, Menu, Modal, ModalBody, ModalFooter, type IconName } from '@ui';
 import { useGetAttentionBodyQuery, type AttentionBlockerItem, type AttentionAssignInput, type AttentionAssignment, type AttentionItem, type AttentionMessageItem, type AttentionMessageRefs, type AttentionPlanRef, type AttentionTaskRefs } from '../../api/endpoints/attention';
@@ -310,7 +310,9 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   const source = question ? latest.currentData?.messages?.find((row: any) => row.message_id === question.message_id) : undefined;
   const messageActive = Boolean(source && messageOptionsEligible({ isLatestMessage: source.is_latest_message, optionsRevision: source.optionsRevision, questionAnswer: source.question_answer }, revision));
   const vaultKey = unlocked ? getActiveVaultKey() : null;
-  const questionGroup = question && item.question_group ? parseQuestionGroup({ multi_question: item.question_group }) : null;
+  // A refreshed card brings an equal group; the form keeps its fields (and focus) unless the questions changed.
+  const groupKey = question && item.question_group ? JSON.stringify(item.question_group) : '';
+  const questionGroup = useMemo(() => groupKey ? parseQuestionGroup({ multi_question: JSON.parse(groupKey) }) : null, [groupKey]);
   // The hub's options carry the ids it accepts; an older hub's are sent as a chat message.
   const offered: OfferedOption[] = !question || item.question_group || !messageActive ? [] :
     item.question_options?.length ? item.question_options.filter((option) => vaultKey || (message && !isVaultArmored(source.body || '') && !isVaultArmored(option.label)))
@@ -526,12 +528,18 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   };
   const assign = async (row: AttentionItem, input: AttentionAssignInput, agentName: string) => {
     const key = hideKey(row);
-    await assignAttentionCard(row.card_id, input);
+    try {
+      await assignAttentionCard(row.card_id, input);
+    } catch (cause) {
+      if (!showing.current) hiddenCards.fail(key, 'Assign', cause);
+      throw cause;
+    }
     hiddenCards.holdActions();
     hiddenCards.clearFailure(key);
     hiddenCards.settle(key);
     hiddenCards.recheckAfter(key, ASSIGN_CONFIRM_MS);
     setAssigning(null);
+    setPanel(null);
     invalidate(true);
     onNotice?.(`Assigned to ${agentName}`);
   };
