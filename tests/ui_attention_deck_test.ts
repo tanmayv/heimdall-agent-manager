@@ -1153,8 +1153,10 @@ test('hostile Markdown beside Approve adds no control, script or link of its own
 
 test('dragging a table, code block or diagram never moves the deck; a diagram enlarges in its own dialog', async () => {
   const source = '| A |\n| --- |\n| 1 |\n\n```js\nx\n```\n\n```mermaid\nflowchart LR\nA-->B\n```';
-  const inits: any[] = [];
-  (globalThis as any).mermaid = { initialize: (config: any) => { inits.push(config); }, render: async () => ({ svg: '<svg><a xlink:href="https://evil.test"><text onclick="x()">drawn</text></a></svg>', bindFunctions: () => { throw new Error('diagram handlers must not be bound'); } }) };
+  const { diagrams } = await import('../src/ui/components/diagramFrame.ts');
+  const drawn: string[] = [];
+  const draw = diagrams.draw;
+  diagrams.draw = async (code, theme) => { drawn.push(`${theme} ${code}`); return { svg: '<svg onload="x()"><script>1</script></svg>', width: 40, height: 20 }; };
   const a = withBody('drag');
   const b = taskItem('other');
   try {
@@ -1172,11 +1174,13 @@ test('dragging a table, code block or diagram never moves the deck; a diagram en
         }
         assert.equal(counter(), before, sel);
       }
-      assert.equal(inits[0].securityLevel, 'strict');
-      const svg = h.q('[data-debug-id$="-body"] svg text').closest('svg');
-      assert.equal(svg.textContent, 'drawn');
-      assert.equal(svg.querySelector('a').attributes.length, 0);
-      assert.equal(svg.querySelector('[onclick]'), null);
+      assert.deepEqual(drawn, ['dark flowchart LR\nA-->B']);
+      const image = h.q('[data-debug-id$="-body"] .mermaid-diagram-container').children[0];
+      assert.equal(image.tagName, 'IMG', 'the page never holds the SVG itself');
+      assert.match(image.src, /^data:image\/svg\+xml/);
+      assert.equal(image.alt, 'Diagram: flowchart LR A-->B');
+      assert.equal(image.draggable, false);
+      assert.equal(h.q('[data-debug-id$="-body"] .mermaid-block').querySelector('svg, script'), null);
       await click(h, 'Enlarge');
       assert.equal(h.dom.window.document.querySelectorAll('[role="dialog"]').length, 2);
       await settle(h);
@@ -1185,7 +1189,7 @@ test('dragging a table, code block or diagram never moves the deck; a diagram en
       assert.equal(h.dom.window.document.querySelectorAll('[role="dialog"]').length, 1);
       assert.equal(h.closed(), 0);
     }, { unlocked: true, routes: BODY_ROUTE(a.card_id, source) });
-  } finally { delete (globalThis as any).mermaid; }
+  } finally { diagrams.draw = draw; }
 });
 
 test('a patched card with a new request or a new body loads it, and only then', async () => {
@@ -1253,4 +1257,29 @@ test('resource links read as names, and following one leaves the deck, from the 
     '/agent-instances/inst_18eca1144d04840a': { display_name: 'worker #4' },
     '/actions/act_18eca1144d04840b': { id: 'act_18eca1144d04840b', name: 'Deck rule' },
   } });
+});
+
+test('a diagram that cannot be drawn shows its source, and its frame starts only for a shown diagram', async () => {
+  const { diagrams, DiagramSyntaxError } = await import('../src/ui/components/diagramFrame.ts');
+  const draw = diagrams.draw;
+  let calls = 0;
+  let fail: Error = new DiagramSyntaxError('bad');
+  diagrams.draw = async () => { calls += 1; throw fail; };
+  const item = withBody('broken');
+  const source = '```mermaid\nflowchart ?? <b>\n```';
+  try {
+    for (const [error, reason] of [[fail, 'Invalid diagram syntax'], [new Error('timeout'), 'This diagram could not be drawn']] as const) {
+      fail = error;
+      await withDeck([item], async (h) => {
+        assert.equal(calls, 0, 'not for a card that is not shown');
+        await h.act(async () => h.reveal(item.card_id, true));
+        await settle(h);
+        const box = h.q('.mermaid-diagram-container');
+        assert.match(box.textContent, new RegExp(reason));
+        assert.equal(box.querySelector('pre').textContent, 'flowchart ?? <b>');
+      }, { unlocked: true, controlledVisibility: true, routes: BODY_ROUTE(item.card_id, source) });
+      calls = 0;
+    }
+    await withDeck([item], async () => { assert.equal(calls, 0, 'nor while the vault is locked'); }, { routes: BODY_ROUTE(item.card_id, source) });
+  } finally { diagrams.draw = draw; }
 });

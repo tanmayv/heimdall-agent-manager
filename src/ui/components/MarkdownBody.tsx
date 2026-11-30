@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { artifactsApi } from '../api/endpoints/artifacts';
 import { highlightCode, getActiveShikiTheme } from '../utils/codeHighlight';
-import { cleanDiagramSvg, drawableDiagram } from './mermaidSafety';
+import { DiagramSyntaxError, diagramImageUrl, diagrams } from './diagramFrame';
 import { escapeHtml, normalizeMarkdownSource, renderCardMarkdown, renderMarkdown } from './markdownRender';
 import { useStreamReveal, type StreamRevealOptions } from './chat/streamReveal';
 
@@ -16,55 +16,6 @@ export {
   renderMarkdown,
 } from './markdownRender';
 export type { ResourceIdPrefix } from './markdownRender';
-
-export type MermaidRenderer = {
-  initialize: (config: Record<string, any>) => void;
-  render: (id: string, code: string) => Promise<{ svg: string }>;
-};
-
-// Agents write the diagrams, so one may not add controls, links or page styles.
-// `secure` lists what a diagram's own directives cannot change; Mermaid's default
-// list is replaced, not extended, so it is repeated here.
-export const MERMAID_CONFIG = {
-  startOnLoad: false,
-  securityLevel: 'strict',
-  suppressErrorRendering: true,
-  secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'suppressErrorRendering', 'maxEdges',
-    'themeCSS', 'fontFamily', 'altFontFamily', 'dompurifyConfig'],
-  // Label HTML: text marks only. Strict mode alone keeps images, which would load while drawing.
-  dompurifyConfig: { ALLOWED_TAGS: ['br', 'p', 'span', 'b', 'strong', 'i', 'em', 'u', 's', 'sub', 'sup', 'code'], ALLOWED_ATTR: [] as string[] },
-};
-
-let mermaidTheme = '';
-let mermaidPromise: Promise<MermaidRenderer | null> | null = null;
-
-/** The settings are global to Mermaid: apply them before its first diagram and when the appearance changed. */
-function configured(mermaid: MermaidRenderer): MermaidRenderer {
-  const theme = document.documentElement.dataset.appearance === 'light' ? 'default' : 'dark';
-  if (theme !== mermaidTheme) {
-    mermaid.initialize({ ...MERMAID_CONFIG, theme });
-    mermaidTheme = theme;
-  }
-  return mermaid;
-}
-
-export async function getMermaid(): Promise<MermaidRenderer | null> {
-  if (typeof window === 'undefined') return null;
-  const ambient = (globalThis as any).mermaid;
-  if (ambient) return configured(ambient);
-  if (!mermaidPromise) {
-    mermaidPromise = import('mermaid')
-      .then((mod) => (mod.default || mod) as MermaidRenderer)
-      .catch((err) => {
-        console.warn('Failed to load mermaid:', err);
-        // Offline or a new release: the next diagram tries again.
-        mermaidPromise = null;
-        return null;
-      });
-  }
-  const mermaid = await mermaidPromise;
-  return mermaid && configured(mermaid);
-}
 
 export type MarkdownTextSelection = {
   selectedText: string;
@@ -118,38 +69,28 @@ export function readMarkdownSelection(root: HTMLElement): MarkdownTextSelection 
 
 export async function renderMermaidElement(
   container: HTMLElement,
-  idx = 0,
   isCancelled: () => boolean = () => false
 ): Promise<boolean> {
-  const mermaid = await getMermaid();
-  if (isCancelled()) return false;
-  if (!mermaid) {
-    container.setAttribute('data-mermaid-rendered', 'unavailable');
-    return false;
-  }
   const block = container.closest('.mermaid-block') as HTMLElement | null;
   const code = block?.getAttribute('data-mermaid-code') || container.textContent || '';
   if (!code.trim()) return false;
-
-  const uniqueId = `mermaid-svg-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 8)}`;
-  const drawable = drawableDiagram(code);
   try {
-    if (drawable === null) throw new Error('the diagram could load from outside');
-    // The returned bindFunctions attach a diagram's own handlers: never called.
-    const { svg } = await mermaid.render(uniqueId, drawable);
+    const theme = document.documentElement.dataset.appearance === 'light' ? 'default' : 'dark';
+    const { svg, width, height } = await diagrams.draw(code, theme);
     if (isCancelled()) return false;
-    container.replaceChildren(cleanDiagramSvg(svg));
+    const image = document.createElement('img');
+    image.src = diagramImageUrl(svg);
+    image.width = Math.ceil(width);
+    image.height = Math.ceil(height);
+    image.alt = `Diagram: ${code.replace(/\s+/g, ' ').trim().slice(0, 500)}`;
+    image.draggable = false;
+    container.replaceChildren(image);
     container.setAttribute('data-mermaid-rendered', 'true');
     return true;
   } catch (err) {
     if (isCancelled()) return false;
-    console.warn('Mermaid rendering failed:', err);
-    const reason = drawable === null ? 'This diagram could load from outside and is not drawn' : 'Invalid diagram syntax';
+    const reason = err instanceof DiagramSyntaxError ? 'Invalid diagram syntax' : 'This diagram could not be drawn';
     container.setAttribute('data-mermaid-rendered', 'error');
-    const tempEl = document.getElementById(`d${uniqueId}`) || document.getElementById(uniqueId);
-    if (tempEl && tempEl.parentNode) {
-      tempEl.parentNode.removeChild(tempEl);
-    }
     container.innerHTML = `<div class="mb-2 flex items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 py-1 text-xs text-warning" data-debug-id="mermaid-syntax-error-indicator"><span>${reason}</span></div><pre class="font-mono text-[12px] leading-relaxed text-primary overflow-x-auto w-full" data-lang="mermaid"><code>${escapeHtml(code)}</code></pre>`;
     return false;
   }
@@ -206,9 +147,7 @@ export default function MarkdownBody({ source, className, compact, variant, copy
 
     let cancelled = false;
 
-    containers.forEach((container, idx) => {
-      renderMermaidElement(container, idx, () => cancelled);
-    });
+    containers.forEach((container) => { void renderMermaidElement(container, () => cancelled); });
 
     return () => {
       cancelled = true;

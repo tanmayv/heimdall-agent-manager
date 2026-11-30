@@ -139,55 +139,106 @@ test('links to another host are never taken for in-app paths', () => {
   assert.match(md('[x](/library) [y](#/chains/a)'), /href="\/library".*href="#\/chains\/a"/);
 });
 
-test('Mermaid runs strict and a diagram cannot loosen it', async () => {
-  const { MERMAID_CONFIG } = await import('../src/ui/components/MarkdownBody.tsx');
-  assert.equal(MERMAID_CONFIG.securityLevel, 'strict');
-  for (const key of ['secure', 'securityLevel', 'themeCSS', 'dompurifyConfig']) assert.ok(MERMAID_CONFIG.secure.includes(key), key);
-  assert.ok(!MERMAID_CONFIG.dompurifyConfig.ALLOWED_TAGS.some((tag) => ['a', 'img', 'button', 'style'].includes(tag)));
-});
-
-test('a drawn diagram is cleaned of scripts, links, handlers and external loads', async () => {
+/** The frame is a browser's job; this drives the page's side of it with a stand-in document. */
+async function withFrame(run: (h: { dom: any; frames: () => any[]; nonce: (frame: any) => string; hello: (frame: any, data?: any, source?: any) => Promise<any>; make: (opts?: any) => any }) => Promise<void>) {
   const { JSDOM } = await import('jsdom');
-  const { cleanDiagramSvg } = await import('../src/ui/components/mermaidSafety.ts');
-  const dom = new JSDOM('<div></div>');
-  const saved = (globalThis as any).document;
-  (globalThis as any).document = dom.window.document;
+  const { createDiagramFrame } = await import('../src/ui/components/diagramFrame.ts');
+  const dom: any = new JSDOM('<body></body>', { url: 'http://localhost/' });
+  const saved = { window: (globalThis as any).window, document: (globalThis as any).document };
+  Object.assign(globalThis as any, { window: dom.window, document: dom.window.document });
+  const ports: MessagePort[] = [];
+  const made: any[] = [];
+  const tick = () => new Promise((r) => setTimeout(r, 15));
   try {
-    const host = dom.window.document.querySelector('div')!;
-    host.replaceChildren(cleanDiagramSvg(`<svg id="m"><style>#m .node{fill:red}</style><style>body:has(#m) button{display:none}</style><style>@import "https://evil.test/a.css";</style><style>#m{fill:u\\72l(https://evil.test/c)}</style><rect style="fill:u\\72l(https://evil.test/d)"/>
-      <script>1</script><a xlink:href="https://evil.test" href="javascript:1" target="_top"><text>keep</text></a>
-      <image href="https://evil.test/x.png"/><use href="#arrow"/><path marker-end="url(#m_end)" style="fill:url(https://evil.test/f)"/><animate attributeName="href" to="javascript:1"/>
-      <g onclick="x()" tabindex="0" data-artifact-id="art_x" data-id="A"><foreignObject><div><form action="//evil.test"><input><button>Approve</button></form><img src="https://evil.test/i.png" onerror="x()"></div></foreignObject></g></svg>`));
-    const svg = host.querySelector('svg')!;
-    assert.equal(svg.querySelector('script, form, input, button, animate, [onclick], [onerror], [tabindex], [data-artifact-id]'), null);
-    assert.doesNotMatch(host.innerHTML, /evil\.test|javascript:|:has|@import/);
-    assert.equal(svg.querySelector('text')!.textContent, 'keep');
-    assert.equal(svg.querySelector('use')!.getAttribute('href'), '#arrow');
-    assert.equal(svg.querySelector('path')!.getAttribute('marker-end'), 'url(#m_end)');
-    assert.equal(svg.querySelector('g')!.getAttribute('data-id'), 'A');
-    assert.match(svg.querySelector('style')!.textContent!, /fill:red/);
-  } finally { (globalThis as any).document = saved; }
+    await run({
+      dom,
+      frames: () => [...dom.window.document.querySelectorAll('iframe')],
+      nonce: (frame) => frame.srcdoc.match(/'nonce-([0-9a-f]{32})'/)[1],
+      hello: async (frame, data, source = frame.contentWindow) => {
+        let got: any;
+        frame.contentWindow.postMessage = (message: any, _origin: string, transfer: MessagePort[]) => { got = { message, port: transfer[0] }; ports.push(transfer[0]); };
+        dom.window.dispatchEvent(new dom.window.MessageEvent('message', { source, data }));
+        await tick();
+        return got;
+      },
+      make: (opts) => { const frame = createDiagramFrame({ loadMermaid: async () => 'MERMAID', ...opts }); made.push(frame); return frame; },
+    });
+  } finally {
+    for (const frame of made) frame.dispose();
+    for (const port of ports) port.close();
+    Object.assign(globalThis as any, saved);
+  }
+}
+const rejects = (promise: Promise<unknown>) => promise.then(() => 'drawn', (error) => `${error.constructor.name}: ${error.message}`);
+
+test('diagrams draw in a frame that cannot reach the app or the network', async () => {
+  const { MERMAID_CONFIG, diagramFrameDocument, diagramImageUrl } = await import('../src/ui/components/diagramFrame.ts');
+  assert.equal(MERMAID_CONFIG.securityLevel, 'strict');
+  for (const key of ['secure', 'securityLevel', 'dompurifyConfig']) assert.ok(MERMAID_CONFIG.secure!.includes(key), key);
+  const html = diagramFrameDocument('abc');
+  assert.match(html, /content="default-src 'none'; script-src 'nonce-abc'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'"/);
+  assert.doesNotMatch(html, /https?:/);
+  assert.match(diagramImageUrl('<svg>#"</svg>'), /^data:image\/svg\+xml;charset=utf-8,%3Csvg%3E%23%22/);
+  await withFrame(async (h) => {
+    const frame = h.make();
+    assert.equal(h.frames().length, 0, 'nothing before the first diagram');
+    void rejects(frame.draw('a', 'dark'));
+    assert.equal(h.frames()[0].getAttribute('sandbox'), 'allow-scripts');
+  });
 });
 
-test('a diagram that could call an outside address is refused before it is drawn; ordinary text is not', async () => {
-  const { drawableDiagram } = await import('../src/ui/components/mermaidSafety.ts');
-  const flow = (line: string) => `flowchart LR\n${line}\nA --> B`;
-  for (const bad of [
-    flow('A@{ img: "https://evil.test/a.png" }'), flow("A@{ shape: x, 'img' : 'http://e' }"), flow('A@{ label: "}", img: "//e" }'),
-    flow('A@{ "\\x69mg": "http://host/x", label: "a" }'), flow('A@{ "\\u0069mg": "http://host/x" }'), flow('A@{\n "im\\\n g": "http://h" }'),
-    flow('A@{ k: &a img, *a : "http://host/x" }'), flow('A@{ img: |\n ht\n tps://h\n}'),
-    'stateDiagram-v2\nclassDef c background-image:url(http://host/x)\nclass S c', 'block-beta\nA\nstyle A background-image:URL(http://host/x)',
-    flow('style A fill:u\\72l(http://host/x)'), flow('style A fill:\\url(http://host/x)'), flow('style A fill:image-set("http://host/x")'),
-    flow('style A fill:u%%{init: {}}%%rl(x)'), flow('A%%{init: {}}%%@{ shape: x }'),
-    '%%{init: {"themeVariables": {"x": "\\u0075rl(\\u002f/h)"}}}%%\n' + flow('A'), flow('A["\\u0068ttps://h"]'),
-    'sequenceDiagram\nproperties A: {"icon": "https://host/x"}', 'sequenceDiagram\nproperties A: {"\\u0069con": "x"}', flow('%%x\n@import "x"'),
-  ]) assert.equal(drawableDiagram(bad), null, bad);
-  for (const good of [
-    'classDiagram\nclass P {\n img: string\n}', flow('A[img: logo]'), 'sequenceDiagram\nA->>B: img: ready', flow('A["one\\ntwo"]'), flow('A[\\parallel\\]'),
-    '%%{init: {"theme": "dark"}}%%\n' + flow('A'), flow('A@{ shape: rounded, label: "x" }'), 'sequenceDiagram\nA->>B: properties and icon',
-  ]) assert.equal(drawableDiagram(good), good);
-  assert.equal(drawableDiagram(flow('A[https://a.test]'))!.replaceAll('\u200b', ''), flow('A[https://a.test]'), 'an address stays readable');
-  assert.doesNotMatch(drawableDiagram(flow('A[https://a.test //b ht\ttp://c]'))!, /https?:\/|\/\/|\t/, 'but cannot be followed');
+test('the page accepts a diagram only over the port of its own frame, and reuses that frame', async () => {
+  await withFrame(async (h) => {
+    const frame = h.make();
+    const first = frame.draw('one', 'dark');
+    const second = frame.draw('two', 'default');
+    assert.equal(h.frames().length, 1);
+    const el = h.frames()[0];
+    const nonce = h.nonce(el);
+    assert.equal(await h.hello(el, { nonce }, h.dom.window), undefined, 'another window');
+    assert.equal(await h.hello(el, { nonce: 'f'.repeat(32) }), undefined, 'another nonce');
+    const { message, port } = await h.hello(el, { nonce });
+    assert.deepEqual(message, { nonce, mermaid: 'MERMAID' });
+    const asked: any[] = [];
+    port.onmessage = ({ data }: any) => {
+      asked.push(data);
+      port.postMessage({ id: 99, svg: '<svg>forged</svg>', width: 1, height: 1 });
+      port.postMessage({ id: data.id, svg: `<svg>${data.code}</svg>`, width: 10, height: 20 });
+    };
+    port.postMessage({ ready: true });
+    assert.deepEqual(await first, { svg: '<svg>one</svg>', width: 10, height: 20 });
+    assert.deepEqual(await second, { svg: '<svg>two</svg>', width: 10, height: 20 });
+    assert.deepEqual(asked.map(({ code, theme }) => [code, theme]), [['one', 'dark'], ['two', 'default']]);
+    port.onmessage = ({ data }: any) => port.postMessage({ id: data.id, ...(data.code === 'bad' ? { error: 'Parse error' } : { svg: '<svg/>', width: NaN, height: 5 }) });
+    assert.equal(await rejects(frame.draw('bad', 'dark')), 'DiagramSyntaxError: Parse error');
+    assert.equal(await rejects(frame.draw('sizeless', 'dark')), 'DiagramSyntaxError: nothing to show');
+    assert.equal(h.frames().length, 1);
+  });
+});
+
+test('a frame that hangs, navigates or cannot start is dropped, and the next diagram gets a new one', async () => {
+  await withFrame(async (h) => {
+    const frame = h.make({ drawMs: 30, readyMs: 60 });
+    const never = rejects(frame.draw('x', 'dark'));
+    assert.equal(await never, 'Error: the diagram frame did not start');
+    assert.equal(h.frames().length, 0);
+
+    const slow = rejects(frame.draw('x', 'dark'));
+    const { port } = await h.hello(h.frames()[0], { nonce: h.nonce(h.frames()[0]) });
+    port.postMessage({ ready: true });
+    assert.equal(await slow, 'Error: the diagram took too long');
+    assert.equal(h.frames().length, 0);
+
+    const moved = rejects(frame.draw('x', 'dark'));
+    for (let i = 0; i < 2; i += 1) h.frames()[0].dispatchEvent(new h.dom.window.Event('load'));
+    assert.equal(await moved, 'Error: the diagram frame navigated');
+
+    const broken = h.make({ loadMermaid: async () => { throw new Error('offline'); } });
+    const failed = rejects(broken.draw('x', 'dark'));
+    const el = h.frames().at(-1);
+    await h.hello(el, { nonce: h.nonce(el) });
+    assert.equal(await failed, 'Error: Mermaid could not be loaded');
+  });
 });
 
 test('gist lines lose IDs in the text only: a link keeps its address', async () => {
