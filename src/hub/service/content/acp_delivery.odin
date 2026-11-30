@@ -50,10 +50,11 @@ acp_delivery_state_valid :: proc(state: string) -> bool {
 }
 
 acp_delivery_status :: proc(row: domain.ACP_Input_Delivery) -> string {
-    // Sent -> optional Queued -> Delivered -> Read. Read needs agent evidence.
+    // Sent -> optional Queued -> Read. Input sent into a turn (prompt dispatched
+    // or steer accepted) shows Read; agent_read_at stays the agent's own receipt.
     if row.agent_read_at != "" do return "read"
     switch row.state {
-    case "delivered": return "delivered"
+    case "delivered": return "read"
     case "queued", "dispatching": return "queued" if row.hold_reason == "turn_active" else "sent"
     case "discarded": return "not_delivered"
     }

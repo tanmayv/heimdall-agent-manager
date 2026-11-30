@@ -37,8 +37,12 @@ admission never loops. Cross-agent reads (`target_instance_id`) are unchanged.
 Rows that are idle sends, transport offline (`sent`), vault or publication blocked, or
 failed messages are never turn-held.
 
-Status path for the UI: `sent → (queued) → delivered → read`, which `acp_delivery.status`
-exposes. A read can skip any intermediate status.
+Status path for the UI: `sent → (queued) → read`, which `acp_delivery.status` exposes.
+`read` means the input was sent into the agent's current turn (`state=delivered`: prompt
+dispatched or steer accepted) or the agent read it itself. It is derived: it writes no
+`agent_read_at` or `read_at`, so it does not acknowledge a scheduled prompt
+([prompt-delivery-ack.md](prompt-delivery-ack.md)). The Hub no longer sends
+`status: "delivered"`; clients still accept it from older Hubs.
 
 ## API
 
@@ -46,7 +50,7 @@ Message JSON (`GET /chats/{cid}/messages`, the message detail, and agent reads) 
 for ACP user rows only:
 
 ```json
-"acp_delivery": {"status":"sent|queued|delivered|read|not_delivered","state":"...","hold_reason":"turn_active|dispatch_pending|",
+"acp_delivery": {"status":"sent|queued|read|not_delivered","state":"...","hold_reason":"turn_active|dispatch_pending|",
   "tray_eligible":true,"mode":"prompt|steer|read|","launch_epoch":"...","turn_id":"...","batch_id":"...",
   "error":"","delivered_at":"","agent_read_at":"","updated_at":""}
 ```

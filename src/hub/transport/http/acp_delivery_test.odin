@@ -136,7 +136,9 @@ ad_status_path_sent_queued_delivered_read_and_pty_unchanged :: proc(t: ^testing.
     r = ad_report(&f, {launch_epoch = "epoch", report_seq = 2, inputs = {{message_id = id, state = "delivered", mode = "prompt", turn_id = "ham:epoch:7"}}})
     testing.expect(t, r.status == 200, r.body)
     row := ad_row(&f, id)
-    testing.expect(t, row.state == "delivered" && row.mode == "prompt" && row.delivered_at != "" && row.agent_read_at == "", "prompt acceptance is delivery, never read")
+    testing.expect(t, row.state == "delivered" && row.mode == "prompt" && row.delivered_at != "" && row.agent_read_at == "", "prompt acceptance is delivery; the agent's own read stays separate evidence")
+    // Sent into the current turn shows Read (REQ-RD-1), without an agent read receipt.
+    testing.expect(t, strings.contains(ad_message_json(&f, id), `"status":"read","state":"delivered"`), ad_message_json(&f, id))
     msg, _, _ := iface.content_get_message(&f.mq.repo, id)
     testing.expect(t, msg.delivered_at != "", "chat_messages.delivered_at now has a writer")
     // Actual agent read (history mode, own conversation) is read evidence.
@@ -152,6 +154,37 @@ ad_status_path_sent_queued_delivered_read_and_pty_unchanged :: proc(t: ^testing.
     _, found, _ := iface.content_get_input_delivery(&f.mq.repo, pty)
     testing.expect(t, !found)
     testing.expect(t, !strings.contains(ad_message_json(&f, pty), "acp_delivery"))
+}
+
+// REQ-RD-1/2: Read is derived from delivery into a turn (prompt or accepted
+// steer). Input that is not in a turn yet is not Read, and no receipt is written.
+@(test)
+ad_delivered_input_shows_read_and_writes_no_read_receipt :: proc(t: ^testing.T) {
+    arena := ad_arena(); defer virtual.arena_destroy(&arena)
+    context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+    f: ACP_Chat_Fixture; ad_open(t, &f); defer mq_http_base_close(f.mq.base)
+    steered := ad_send(t, &f, "steered")
+    rejected := ad_send(t, &f, "steer rejected")
+    unsent := ad_send(t, &f, "not at the bridge")
+    status :: proc(f: ^ACP_Chat_Fixture, id: string) -> string { return content_service.acp_delivery_status(ad_row(f, id)) }
+    r := ad_queued(&f, 1, steered, rejected); testing.expect(t, r.status == 200, r.body)
+    testing.expect_value(t, status(&f, steered), "queued")
+    r = ad_report(&f, {launch_epoch = "epoch", report_seq = 2, inputs = {{message_id = steered, state = "dispatching", hold_reason = "turn_active"}, {message_id = rejected, state = "dispatching", hold_reason = "turn_active"}}})
+    testing.expect(t, r.status == 200, r.body)
+    testing.expect_value(t, status(&f, steered), "queued")
+    r = ad_report(&f, {launch_epoch = "epoch", report_seq = 3, inputs = {{message_id = steered, state = "delivered", mode = "steer", turn_id = "ham:epoch:1"}, {message_id = rejected, state = "queued", hold_reason = "turn_active"}}})
+    testing.expect(t, r.status == 200, r.body)
+    testing.expect_value(t, status(&f, steered), "read")
+    testing.expect_value(t, status(&f, rejected), "queued")
+    testing.expect_value(t, status(&f, unsent), "sent")
+    discarded := ad_row(&f, rejected)
+    discarded.state = "discarded"
+    testing.expect_value(t, content_service.acp_delivery_status(discarded), "not_delivered")
+    // Derived only: no agent read and no legacy read receipt (the receipt that
+    // acknowledges scheduled prompts).
+    testing.expect_value(t, ad_row(&f, steered).agent_read_at, "")
+    m, _, _ := iface.content_get_message(&f.mq.repo, steered)
+    testing.expect(t, m.read_at == "" && m.delivered_at != "", m.read_at)
 }
 
 @(test)
