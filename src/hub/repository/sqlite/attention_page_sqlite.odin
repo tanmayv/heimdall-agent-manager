@@ -3,9 +3,9 @@ package sqlite
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
-// Select and count the same scoped snapshot in one statement. The existing
-// owner/status/kind index bounds the scan to pending rows (and rows still
-// stored as snoozed, which read as pending). The
+// Select and count the same scoped snapshot in one statement. The live-row
+// index bounds the scan to the owner's pending rows (and rows still stored as
+// snoozed, which read as pending). The
 // conversation lookup is by primary key, and only for chain-filtered messages.
 ATTENTION_PAGE_SQL :: `
 WITH snapshot AS (
@@ -23,7 +23,7 @@ WITH snapshot AS (
 					CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.expires_at'), '') < ?8) THEN 1
 			ELSE 2
 		END AS rank
-	FROM cards
+	FROM cards INDEXED BY idx_cards_live
 	WHERE owner_user_id = ?1 AND status IN ('pending', 'snoozed')
 		AND kind IN ('message', 'task', 'memory', 'approval')
 		AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?2)
@@ -55,8 +55,9 @@ WITH snapshot AS (
 ), keyed AS (
 	SELECT *, attention_since AS sort_at
 	FROM scoped
-	WHERE (rank = 4 AND ?9 = 'assigned')
-		OR (rank < 3 AND attention_since >= ?3 AND (?9 = '' OR kind = ?9))
+	WHERE ((rank = 4 AND ?9 IN ('assigned', '*'))
+		OR (rank < 3 AND attention_since >= ?3 AND (?9 IN ('', '*') OR kind = ?9)))
+		AND (?16 = '' OR card_id IN (SELECT value FROM json_each(CASE WHEN ?16 = '' THEN '[]' ELSE ?16 END)))
 ), paged AS (
 	SELECT card_id, rank, sort_at FROM keyed
 	WHERE (rank, sort_at, card_id) > (?10, ?11, ?12)
@@ -83,7 +84,9 @@ SELECT body.*, totals.*, page_status.revision, page_status.restart
 FROM totals CROSS JOIN page_status
 LEFT JOIN (
 	SELECT ` + CARD_COLUMNS + `, page.rank, page.sort_at
-	FROM page JOIN cards USING (card_id)
+	-- CROSS JOIN keeps this order: each page row finds its card by key. Left to
+	-- the planner, every stored card is scanned, settled ones included.
+	FROM page CROSS JOIN cards USING (card_id)
 ) body ON true
 ORDER BY rank, sort_at, card_id;
 `
@@ -106,13 +109,14 @@ attention_read_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, q: iface.
 	bind_text(stmt, 6, q.task_error_before)
 	bind_text(stmt, 7, q.message_warn_before)
 	bind_text(stmt, 8, q.memory_warn_before)
-	bind_text(stmt, 9, q.kind)
+	bind_text(stmt, 9, q.kind if q.card_ids_json == "" else "*")
 	sqlite3_bind_int64(stmt, 10, i64(q.after.rank))
 	bind_text(stmt, 11, q.after.at)
 	bind_text(stmt, 12, q.after.id)
 	sqlite3_bind_int64(stmt, 13, i64(q.limit))
 	sqlite3_bind_int64(stmt, 14, q.revision)
 	sqlite3_bind_int64(stmt, 15, i64(q.legacy_per_kind))
+	bind_text(stmt, 16, q.card_ids_json)
 	out := make([dynamic]iface.Attention_Page_Row, 0, q.limit, context.temp_allocator)
 	counts: iface.Attention_Counts
 	rev: i64

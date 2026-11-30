@@ -102,7 +102,7 @@ remove_source_cards :: proc(s: ^Card_Service, owner: domain.User_ID, kind: iface
 			// Nothing else can write inside this transaction, so a card that
 			// moved is unexpected: remove nothing rather than part of a chain.
 			if !deleted do return domain.domain_error(.Conflict, "a card changed while its source was archived; try again")
-			notify_projection_changed(s, &uow, owner, card.kind)
+			notify_projection_changed(s, &uow, owner, card.kind, card.card_id)
 		}
 		for card in plan.retire do if retire_err := retire_kept_card(s, card, &uow); retire_err.code != .None do return retire_err
 	}
@@ -143,7 +143,7 @@ retire_kept_card :: proc(s: ^Card_Service, kept: iface.Settled_Card, uow: ^iface
 	changed, write_err := iface.attention_card_compare_and_set(s.attention_repo, card, kept.status, kept.source_marker)
 	if write_err.code != .None do return write_err
 	if !changed do return domain.domain_error(.Conflict, "a card changed while its source was archived; try again")
-	notify_projection_changed(s, uow, card.owner_user_id, card.kind)
+	notify_projection_changed(s, uow, card.owner_user_id, card.kind, card.card_id)
 	return {}
 }
 

@@ -72,6 +72,23 @@ Attention_Delete_Card_Proc :: proc(ctx: rawptr, card: Settled_Card) -> (deleted:
 // conversation in the chain (the keys of its question cards).
 Attention_List_Chain_Instance_IDs_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, chain_id: domain.Task_Chain_ID) -> ([]string, domain.Domain_Error)
 
+// Attention_Source_Mark names a source changed since it was last projected. kind
+// is a contracts.ATTENTION_SOURCE_* value. Marks are written by triggers.
+Attention_Source_Mark :: struct {
+	owner: domain.User_ID,
+	kind:  string,
+	id:    string,
+}
+
+// Attention_List_Marks_Proc pages the marks in (owner, kind, id) order, strictly
+// after the given one ({} = from the start).
+Attention_List_Marks_Proc :: proc(ctx: rawptr, after: Attention_Source_Mark, limit: int) -> ([]Attention_Source_Mark, domain.Domain_Error)
+Attention_Clear_Mark_Proc :: proc(ctx: rawptr, mark: Attention_Source_Mark) -> domain.Domain_Error
+
+// Attention_List_Expired_Memories_Proc lists, as marks, the proposals whose live
+// card has expired: expiry is the one source change that writes nothing.
+Attention_List_Expired_Memories_Proc :: proc(ctx: rawptr, now: string) -> ([]Attention_Source_Mark, domain.Domain_Error)
+
 Attention_List_Owners_Proc :: proc(ctx: rawptr) -> ([]domain.User_ID, domain.Domain_Error)
 
 // ---- attention API reads ----
@@ -128,6 +145,9 @@ Attention_Repository :: struct {
 	list_pending_memory_ids:       Attention_List_Pending_Memory_IDs_Proc,
 	list_live_cards:               Attention_List_Live_Cards_Proc,
 	list_owners:                   Attention_List_Owners_Proc,
+	list_marks:                    Attention_List_Marks_Proc,
+	clear_mark:                    Attention_Clear_Mark_Proc,
+	list_expired_memories:         Attention_List_Expired_Memories_Proc,
 	list_settled_cards:            Attention_List_Settled_Cards_Proc,
 	delete_settled_card:           Attention_Delete_Settled_Card_Proc,
 	list_chain_cards:              Attention_List_Chain_Cards_Proc,
@@ -182,6 +202,21 @@ attention_list_live_cards :: proc(r: ^Attention_Repository, owner: domain.User_I
 attention_list_owners :: proc(r: ^Attention_Repository) -> ([]domain.User_ID, domain.Domain_Error) {
 	if r == nil || r.list_owners == nil do return nil, attention_not_configured()
 	return r.list_owners(r.ctx)
+}
+
+attention_list_marks :: proc(r: ^Attention_Repository, after: Attention_Source_Mark, limit: int) -> ([]Attention_Source_Mark, domain.Domain_Error) {
+	if r == nil || r.list_marks == nil do return nil, attention_not_configured()
+	return r.list_marks(r.ctx, after, limit)
+}
+
+attention_clear_mark :: proc(r: ^Attention_Repository, mark: Attention_Source_Mark) -> domain.Domain_Error {
+	if r == nil || r.clear_mark == nil do return attention_not_configured()
+	return r.clear_mark(r.ctx, mark)
+}
+
+attention_list_expired_memories :: proc(r: ^Attention_Repository, now: string) -> ([]Attention_Source_Mark, domain.Domain_Error) {
+	if r == nil || r.list_expired_memories == nil do return nil, attention_not_configured()
+	return r.list_expired_memories(r.ctx, now)
 }
 
 attention_list_settled_cards :: proc(r: ^Attention_Repository, cutoff, after_updated_at, after_id: string, limit: int) -> ([]Settled_Card, domain.Domain_Error) {
@@ -246,6 +281,9 @@ Attention_Page_Query :: struct {
 	revision: i64, // -1 captures the current owner revision
 	limit: int,
 	legacy_per_kind: int,
+	// When set, rows are only these cards (a JSON array of ids), of every kind
+	// and rank in the scope. Counts still cover the whole scope.
+	card_ids_json: string,
 }
 
 Attention_Page_Row :: struct {

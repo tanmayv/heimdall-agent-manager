@@ -23,6 +23,9 @@ new_attention_repository :: proc(impl: ^Attention_Repo_SQLite, conn: ^Conn) -> i
 		list_pending_memory_ids      = attention_list_pending_memory_ids_sqlite,
 		list_live_cards              = attention_list_live_cards_sqlite,
 		list_owners                  = attention_list_owners_sqlite,
+		list_marks                   = attention_list_marks_sqlite,
+		clear_mark                   = attention_clear_mark_sqlite,
+		list_expired_memories        = attention_list_expired_memories_sqlite,
 		list_settled_cards           = attention_list_settled_cards_sqlite,
 		delete_settled_card          = attention_delete_settled_card_sqlite,
 		list_chain_cards             = attention_list_chain_cards_sqlite,
@@ -207,11 +210,15 @@ attention_list_pending_memory_ids_sqlite :: proc(ctx: rawptr, owner_user_id: dom
 	return out[:], domain.Domain_Error{}
 }
 
+// Both live reads name the partial index, so a planner change cannot turn them
+// into a scan of the settled rows.
+ATTENTION_LIST_LIVE_CARDS_SQL :: "SELECT " + CARD_COLUMNS + " FROM cards INDEXED BY idx_cards_live WHERE owner_user_id = ? AND provider = ? AND status IN ('pending', 'snoozed') ORDER BY card_id;"
+
 attention_list_live_cards_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, provider: string) -> ([]domain.Card, domain.Domain_Error) {
 	impl, ok := attention_repo_open(ctx)
 	if !ok do return nil, not_open()
 	stmt: sqlite3_stmt = nil
-	query := "SELECT " + CARD_COLUMNS + " FROM cards WHERE owner_user_id = ? AND provider = ? AND status IN ('pending', 'snoozed') ORDER BY card_id;"
+	query := ATTENTION_LIST_LIVE_CARDS_SQL
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return nil, domain.domain_error(.Internal_Error, "failed to prepare live card list")
 	}

@@ -19,6 +19,9 @@ import "core:strings"
 // Retain the old constant for legacy callers/tests. The cap is now per page.
 ATTENTION_ITEMS_PER_KIND :: 50
 ATTENTION_MAX_PAGE_SIZE :: 100
+// The light list's default page: 20 cards stay under 50 KB with every ask at its
+// limits (tests/attention_load_test.odin). Clients page on as the user moves.
+ATTENTION_LIGHT_PAGE_SIZE :: 20
 
 // Urgency escalation thresholds (age = now - attention_since).
 ATTENTION_TASK_ERROR_AFTER    :: 24 * time.Hour
@@ -65,6 +68,7 @@ Attention_Item_Context :: struct {
 Attention_Item :: struct {
 	assignment: Attention_Assignment_View,
 	card:       domain.Card,
+	order:      iface.Attention_Page_Key, // position in the list
 	reason:     string,
 	urgency:    string,
 	primary_op: string, // '' when the card has no one-tap action (messages)
@@ -92,6 +96,8 @@ Attention_Result :: struct {
 	items:  []Attention_Item,
 	next_cursor: string,
 	restart_required: bool,
+	epoch: string, // '' when live versions are not wired
+	version: u64,  // the result is at least as new as this announced version
 }
 
 // attention_range_duration parses the deck's time range. ok=false for anything
@@ -113,6 +119,8 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return {}, err
 	if s == nil || s.attention_repo == nil do return {}, domain.domain_error(.Internal_Error, "attention is not configured")
+	// Before any read: a change these reads miss takes a later version.
+	epoch, version := attention_version(s, owner)
 
 	range_label := since if since != "" else "24h"
 	window, all_time, range_ok := attention_range_duration(range_label)
@@ -124,7 +132,8 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	if filters.limit < 0 || filters.limit > ATTENTION_MAX_PAGE_SIZE || len(filters.chain_id) > 256 || len(filters.instance_id) > 256 {
 		return {}, domain.domain_error(.Validation_Failed, "invalid attention filter or page size")
 	}
-	limit := filters.limit if filters.limit > 0 else ATTENTION_ITEMS_PER_KIND
+	limit := filters.limit
+	if limit == 0 do limit = ATTENTION_LIGHT_PAGE_SIZE if filters.light else ATTENTION_ITEMS_PER_KIND
 	now := platform.clock_now(s.clock)
 	cursor := Attention_Cursor{
 		v = 1, owner = string(owner), now = now, since = range_label, kind = kind, chain_id = filters.chain_id, instance_id = filters.instance_id,
@@ -136,66 +145,105 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 			return {}, domain.domain_error(.Validation_Failed, "cursor does not match this attention view")
 		}
 		cursor = prior
+		// The client patched every announced change into its loaded pages, so the
+		// traversal continues from there instead of restarting for those.
+		cursor.revision = max(cursor.revision, filters.revision)
 	}
 	now_t, now_ok := platform.parse_rfc3339_utc(cursor.now)
 	if !now_ok do return {}, domain.domain_error(.Internal_Error, "clock returned an unparseable time")
-	cutoff := ""
-	if !all_time do cutoff = platform.format_rfc3339_utc(time.time_add(now_t, -window))
-	rows, counts, revision, needs_restart, error := iface.attention_read_page(s.attention_repo, owner, {
-		chain_id = filters.chain_id, instance_id = filters.instance_id, kind = kind,
-		now = cursor.now, cutoff = cutoff, after = cursor.after, revision = cursor.revision, limit = limit + 1 if with_items && !filters.legacy_unpaged else 0,
-		legacy_per_kind = ATTENTION_ITEMS_PER_KIND if with_items && filters.legacy_unpaged else 0,
-		task_error_before = platform.format_rfc3339_utc(time.time_add(now_t, -ATTENTION_TASK_ERROR_AFTER)),
-		message_warn_before = platform.format_rfc3339_utc(time.time_add(now_t, -ATTENTION_MESSAGE_WARN_AFTER)),
-		memory_warn_before = platform.format_rfc3339_utc(time.time_add(now_t, ATTENTION_MEMORY_WARN_BEFORE_EXPIRY)),
-	})
+	query := attention_page_query(now_t, window, all_time)
+	query.chain_id, query.instance_id, query.kind = filters.chain_id, filters.instance_id, kind
+	query.after, query.revision = cursor.after, cursor.revision
+	if with_items {
+		query.limit = 0 if filters.legacy_unpaged else limit + 1
+		query.legacy_per_kind = ATTENTION_ITEMS_PER_KIND if filters.legacy_unpaged else 0
+	}
+	rows, counts, revision, needs_restart, error := iface.attention_read_page(s.attention_repo, owner, query)
 	if error.code != .None do return {}, error
 
-	Candidate :: struct { item: Attention_Item, key: iface.Attention_Page_Key }
-	page := make([dynamic]Candidate, 0, len(rows), context.temp_allocator)
-	for row in rows {
-		item := attention_item_for(row.card, now_t)
-		item.request_key = attention_request_key(row.card)
-		append(&page, Candidate{item, row.key})
-	}
-	for blk in agent_service.list_owner_blockers(s.agents, string(owner)) {
-		if filters.instance_id != "" && blk.agent_instance_id != filters.instance_id do continue
-		item := attention_blocker_item(blk)
-		a, has_assignment, aerr := attention_lookup_assignment(s, owner, item.card)
-		if aerr.code != .None do return {}, aerr
-		assigned := has_assignment && a.status == "assigned"
-		if filters.chain_id != "" && blk.chain_id != filters.chain_id && !(assigned && string(a.chain_id) == filters.chain_id) do continue
-		if assigned { counts.assigned += 1 } else { counts.agent_blocker += 1 }
+	page := make([dynamic]Attention_Item, 0, len(rows), context.temp_allocator)
+	for row in rows do append(&page, attention_row_item(row, now_t))
+	blockers, blocker_err := attention_scope_blockers(s, owner, filters.chain_id, filters.instance_id, &counts)
+	if blocker_err.code != .None do return {}, blocker_err
+	for item in blockers {
+		assigned := item.order.rank == 4
 		if with_items && ((assigned && kind == "assigned") || (!assigned && (kind == "" || kind == ATTENTION_KIND_AGENT_BLOCKER))) {
-			if has_assignment do item.assignment = attention_assignment_view(s, a)
 			// Counts report currently live blockers even on continuation pages.
 			// Newly observed blockers belong to the next fresh traversal.
 			if filters.cursor != "" && item.card.attention_since > cursor.now {
-				needs_restart = true
+				if filters.revision == 0 do needs_restart = true
 				continue
 			}
-			key := iface.Attention_Page_Key{4 if assigned else 0, item.card.attention_since, string(item.card.card_id)}
-			if attention_key_less(cursor.after, key) do append(&page, Candidate{item, key})
+			if attention_key_less(cursor.after, item.order) do append(&page, item)
 		}
 	}
-	result := Attention_Result{since = range_label, counts = counts, restart_required = needs_restart}
+	result := Attention_Result{since = range_label, counts = counts, restart_required = needs_restart, epoch = epoch, version = version}
 	if !with_items do return result, {}
-	slice.sort_by(page[:], proc(a, b: Candidate) -> bool { return attention_key_less(a.key, b.key) })
+	slice.sort_by(page[:], proc(a, b: Attention_Item) -> bool { return attention_key_less(a.order, b.order) })
 	if filters.legacy_unpaged do limit = len(page)
 	if len(page) > limit {
-		cursor.after = page[limit - 1].key
+		cursor.after = page[limit - 1].order
 		cursor.revision = revision
 		result.next_cursor = attention_encode_cursor(cursor)
 	}
-	items := make([]Attention_Item, min(len(page), limit))
-	for &item, i in items do item = page[i].item
+	items := slice.clone(page[:min(len(page), limit)])
+	if err := attention_finish_items(s, owner, items, filters.light); err.code != .None do return {}, err
+	result.items = items
+	return result, {}
+}
+
+// attention_version: see Card_Changed_Hook. ('', 0) when not wired.
+attention_version :: proc(s: ^Card_Service, owner: domain.User_ID) -> (string, u64) {
+	if s.card_changed.version == nil do return "", 0
+	return s.card_changed.version(s.card_changed.ctx, string(owner))
+}
+
+// attention_page_query fills the time bounds of a page read at now.
+attention_page_query :: proc(now: time.Time, window: time.Duration, all_time: bool) -> iface.Attention_Page_Query {
+	at :: proc(now: time.Time, d: time.Duration) -> string { return platform.format_rfc3339_utc(time.time_add(now, d)) }
+	return {
+		now = at(now, 0), cutoff = "" if all_time else at(now, -window),
+		task_error_before = at(now, -ATTENTION_TASK_ERROR_AFTER),
+		message_warn_before = at(now, -ATTENTION_MESSAGE_WARN_AFTER),
+		memory_warn_before = at(now, ATTENTION_MEMORY_WARN_BEFORE_EXPIRY),
+		after = {rank = -1}, revision = -1,
+	}
+}
+
+attention_row_item :: proc(row: iface.Attention_Page_Row, now: time.Time) -> Attention_Item {
+	item := attention_item_for(row.card, now)
+	item.order = row.key
+	item.request_key = attention_request_key(row.card)
+	return item
+}
+
+// attention_scope_blockers returns the scope's live blockers, adding them to counts.
+attention_scope_blockers :: proc(s: ^Card_Service, owner: domain.User_ID, chain_id, instance_id: string, counts: ^iface.Attention_Counts) -> ([]Attention_Item, domain.Domain_Error) {
+	out := make([dynamic]Attention_Item, context.temp_allocator)
+	for blk in agent_service.list_owner_blockers(s.agents, string(owner)) {
+		if instance_id != "" && blk.agent_instance_id != instance_id do continue
+		item := attention_blocker_item(blk)
+		a, has_assignment, err := attention_lookup_assignment(s, owner, item.card)
+		if err.code != .None do return nil, err
+		assigned := has_assignment && a.status == "assigned"
+		if chain_id != "" && blk.chain_id != chain_id && !(assigned && string(a.chain_id) == chain_id) do continue
+		if assigned { counts.assigned += 1 } else { counts.agent_blocker += 1 }
+		if has_assignment do item.assignment = attention_assignment_view(s, a)
+		item.order = {4 if assigned else 0, item.card.attention_since, string(item.card.card_id)}
+		append(&out, item)
+	}
+	return out[:], {}
+}
+
+// attention_finish_items attaches what a card shows to the rows of one response.
+attention_finish_items :: proc(s: ^Card_Service, owner: domain.User_ID, items: []Attention_Item, light: bool) -> domain.Domain_Error {
 	attention_attach_context(s, owner, items)
 	for &item in items {
-		attention_attach_display(s, owner, &item, !filters.light)
-		if filters.light do attention_attach_task_link_routes(s, owner, &item)
+		attention_attach_display(s, owner, &item, !light)
+		if light do attention_attach_task_link_routes(s, owner, &item)
 		if item.card.kind == ATTENTION_KIND_AGENT_BLOCKER do continue
 		a, available, aerr := attention_lookup_assignment(s, owner, item.card)
-		if aerr.code != .None do return {}, aerr
+		if aerr.code != .None do return aerr
 		if available {
 			item.assignment = attention_assignment_view(s, a)
 			for option in item.ask.options {
@@ -203,13 +251,13 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 			}
 		}
 	}
-	result.items = items
-	return result, {}
+	return {}
 }
 
 Attention_Filters :: struct {
 	chain_id, instance_id, cursor: string,
 	limit: int,
+	revision: i64, // with cursor: Attention_Changes.revision the client is patched to
 	light: bool,
 	legacy_unpaged: bool, // HTTP compatibility for clients that do not page
 }

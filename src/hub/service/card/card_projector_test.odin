@@ -74,7 +74,7 @@ ph_open :: proc(t: ^testing.T, h: ^Projector_Harness, name: string, in_memory :=
 	h.content_svc.uow_factory = &h.factory
 	h.svc = new_card_service(cards = &h.cards, projects = nil, taskchains = &h.taskchains, content = &h.content_svc, clock = &h.clock, ids = &h.ids)
 	init_attention(&h.svc, &h.attention)
-	h.svc.card_changed = Card_Changed_Hook{ctx = rawptr(h), changed = proc(ctx: rawptr, owner, kind: string) {
+	h.svc.card_changed = Card_Changed_Hook{ctx = rawptr(h), changed = proc(ctx: rawptr, owner, kind, card_id: string) {
 		hh := (^Projector_Harness)(ctx)
 		append(&hh.changed_kinds, strings.clone(kind))
 	}}

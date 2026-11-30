@@ -732,7 +732,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	events.init_attention_debouncer(&graph.attention_events, &graph.event_bus)
 	// Agent blockers change the 'Needs you' deck too (kind agent_blocker).
 	graph.agents.blockers.attention = &graph.attention_events
-	graph.cards.card_changed = card_service.Card_Changed_Hook{ctx = rawptr(&graph.attention_events), changed = attention_card_changed}
+	graph.cards.card_changed = card_service.Card_Changed_Hook{ctx = rawptr(&graph.attention_events), changed = attention_card_changed, version = attention_card_version}
 	graph.cards.message_created = content_service.Message_Created_Hook{ctx = rawptr(graph), created = service_message_created}
 	graph.experiment_handlers = http.Experiment_Rest_Handlers{auth = &graph.auth, repo = &graph.experiment_repo, clock = &graph.clock}
 	graph.lsp_server_config_handlers = http.Lsp_Server_Config_Rest_Handlers{auth = &graph.auth, repo = &graph.lsp_server_config_repo, clock = &graph.clock, ids = &graph.ids}
@@ -1317,6 +1317,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	// Cards API
 	http.router_add(&graph.router, "GET", "/api/v1/attention", rawptr(&graph.card_handlers), http.attention_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/attention/summary", rawptr(&graph.card_handlers), http.attention_summary_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/attention/changes", rawptr(&graph.card_handlers), http.attention_changes_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/attention/*/body", rawptr(&graph.card_handlers), http.attention_body_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/attention/*/assign", rawptr(&graph.card_handlers), http.attention_assign_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/attention/*/take-back", rawptr(&graph.card_handlers), http.attention_take_back_handler)
@@ -1462,8 +1463,12 @@ device_bridge_minter :: proc(graph_ptr: rawptr, req: device_auth_service.Bridge_
 
 // attention_card_changed adapts the card service's change hook to the
 // debounced attention_changed event (one hint per owner per 500ms).
-attention_card_changed :: proc(ctx: rawptr, owner_user_id: string, kind: string) {
-	events.attention_debouncer_note((^events.Attention_Debouncer)(ctx), owner_user_id, kind)
+attention_card_changed :: proc(ctx: rawptr, owner_user_id: string, kind: string, card_id: string) {
+	events.attention_debouncer_note((^events.Attention_Debouncer)(ctx), owner_user_id, kind, card_id)
+}
+
+attention_card_version :: proc(ctx: rawptr, owner_user_id: string) -> (string, u64) {
+	return events.attention_debouncer_version((^events.Attention_Debouncer)(ctx), owner_user_id)
 }
 
 // configure_db_telemetry applies Hub_Config's DB telemetry settings

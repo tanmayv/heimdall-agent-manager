@@ -17,12 +17,17 @@ import card_service "odin_test:hub/service/card"
 // agent_blocker items are live agent blockers (permission prompts / terminal
 // prompts) merged in at read time from the agent service's in-memory map.
 // chain_id and agent_instance_id scope both items and counts. limit defaults to
-// 50 (max 100); use next_cursor with the same filters to continue.
+// 20 in the light view, else 50 (max 100); use next_cursor with the same filters to continue.
 // view=light omits the old display payload but keeps guarded action context.
 // The original unscoped request without view, limit or cursor keeps per-kind
 // limits. If restart_required is true, a fenced change may be missing from
 // the traversal: do not append this as complete, refetch from the first page.
 //   GET /api/v1/attention/summary?since=...
+// Both responses carry the announced version they are at least as new as.
+//   GET /api/v1/attention/changes?card_ids=a,b&scopes=24h~~,all~<chain>~<instance>
+// After an attention_changed event: only the named cards (light), and per scope
+// its counts and which of the cards are in it. No card_ids: counts only. A list
+// patched this way continues with cursor=...&revision=<the response's revision>.
 //
 // A row says has_body when its ask has a Markdown body; the text itself is read
 // for one card, by the owner, for the request on screen:
@@ -64,6 +69,11 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 		cursor = query_value(req.query, "cursor"),
 		light = view == "light",
 	}
+	if raw := query_value(req.query, "revision"); raw != "" {
+		n, valid := strconv.parse_i64(raw)
+		if !valid || n < 0 do return respond_error(domain.domain_error(.Validation_Failed, "invalid attention revision"), req.request_id)
+		filters.revision = n
+	}
 	if raw := query_value(req.query, "limit"); raw != "" {
 		n, valid := strconv.parse_int(raw)
 		if !valid || n <= 0 || n > card_service.ATTENTION_MAX_PAGE_SIZE {
@@ -76,17 +86,22 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 	if err.code != .None do return respond_error(err, req.request_id)
 	defer delete(result.items)
 
+	if with_items && filters.light && !result.restart_required do card_service.attention_quality_observe(result.items)
+	return respond_success(attention_result_json(result, with_items, filters.light), req.request_id, auth_ctx_server_time(req))
+}
+
+attention_result_json :: proc(result: card_service.Attention_Result, with_items, light: bool) -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, `{"since":"`)
 	write_handler_json_string(&b, result.since)
 	strings.write_string(&b, `","counts":`)
 	write_attention_counts_json(&b, result.counts)
+	write_attention_version_json(&b, result.epoch, result.version)
 	if with_items {
-		if filters.light && !result.restart_required do card_service.attention_quality_observe(result.items)
 		strings.write_string(&b, `,"items":[`)
 		for item, i in result.items {
 			if i > 0 do strings.write_byte(&b, ',')
-			write_attention_item_json(&b, item, view == "light")
+			write_attention_item_json(&b, item, light)
 		}
 		strings.write_string(&b, `],"next_cursor":"`)
 		write_handler_json_string(&b, result.next_cursor)
@@ -103,7 +118,53 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 		}
 	}
 	strings.write_byte(&b, '}')
-	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
+	return strings.to_string(b)
+}
+
+attention_changes_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Card_Handlers)(ctx)
+	auth, ok, resp := require_auth(h.auth, req)
+	if !ok do return resp
+	card_ids: []string
+	if raw := query_value(req.query, "card_ids"); raw != "" do card_ids = strings.split(raw, ",", context.temp_allocator)
+	scopes, scopes_ok := card_service.attention_parse_scopes(query_value(req.query, "scopes"))
+	if !scopes_ok do return respond_error(domain.domain_error(.Validation_Failed, "invalid attention scope"), req.request_id)
+	changes, err := card_service.list_attention_changes(h.cards, auth, card_ids, scopes)
+	if err.code != .None do return respond_error(err, req.request_id)
+
+	return respond_success(attention_changes_json(changes), req.request_id, auth_ctx_server_time(req))
+}
+
+attention_changes_json :: proc(changes: card_service.Attention_Changes) -> string {
+	b := strings.builder_make()
+	strings.write_string(&b, `{"items":[`)
+	for item, i in changes.items {
+		if i > 0 do strings.write_byte(&b, ',')
+		write_attention_item_json(&b, item, true)
+	}
+	strings.write_string(&b, `],"views":[`)
+	for view, i in changes.views {
+		if i > 0 do strings.write_byte(&b, ',')
+		strings.write_string(&b, `{"counts":`)
+		write_attention_counts_json(&b, view.counts)
+		strings.write_string(&b, `,"card_ids":`)
+		write_attention_name_list(&b, view.card_ids)
+		strings.write_byte(&b, '}')
+	}
+	strings.write_string(&b, `],"revision":`)
+	strings.write_i64(&b, changes.revision)
+	write_attention_version_json(&b, changes.epoch, changes.version)
+	strings.write_byte(&b, '}')
+	return strings.to_string(b)
+}
+
+// write_attention_version_json appends the version fields to an open object.
+write_attention_version_json :: proc(b: ^strings.Builder, epoch: string, version: u64) {
+	if epoch == "" do return
+	strings.write_string(b, `,"epoch":"`)
+	write_handler_json_string(b, epoch)
+	strings.write_string(b, `","version":`)
+	strings.write_u64(b, version)
 }
 
 write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Counts) {
@@ -160,6 +221,14 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 		strings.write_string(b, `","rationale":"`)
 		write_handler_json_string(b, c.rationale)
 		strings.write_byte(b, '"')
+	}
+	if light {
+		// Where the card sorts, so a client can place a changed one.
+		strings.write_string(b, `,"order":[`)
+		strings.write_int(b, item.order.rank)
+		strings.write_string(b, `,"`)
+		write_handler_json_string(b, item.order.at)
+		strings.write_string(b, `"]`)
 	}
 	strings.write_string(b, `,"primary_op":`)
 	if item.primary_op != "" {
