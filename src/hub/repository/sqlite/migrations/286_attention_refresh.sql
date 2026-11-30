@@ -74,12 +74,16 @@ WHEN NEW.owner_user_id != '' AND (NEW.status IS NOT OLD.status OR NEW.publish_st
       WHERE c.chain_id = NEW.chain_id AND c.owner_user_id = NEW.owner_user_id AND c.agent_instance_id != ''
       ON CONFLICT DO NOTHING;
 END;
--- Whether "agent not running" needs the user depends on the machine being away.
+-- Whether "agent not running" or a placement failure needs the user depends on
+-- the machine being away.
 CREATE TRIGGER IF NOT EXISTS attention_mark_bridge_status AFTER UPDATE ON bridges
 WHEN NEW.status IS NOT OLD.status OR NEW.revoked_at IS NOT OLD.revoked_at BEGIN
     INSERT INTO attention_source_marks
       SELECT t.owner_user_id, 'task', t.task_id FROM tasks t
-      WHERE t.owner_user_id = NEW.owner_user_id AND t.blocked_on_json LIKE '%agent_not_running%' AND t.state NOT IN ('done', 'cancelled')
+      WHERE t.owner_user_id = NEW.owner_user_id AND t.state NOT IN ('done', 'cancelled')
+        AND (t.blocked_on_json LIKE '%agent_not_running%' OR EXISTS (
+          SELECT 1 FROM task_attempt_facets f WHERE f.task_id = t.task_id AND f.attempt_no = t.attempt_no AND f.kind = 'placement'
+            AND json_array_length(CASE WHEN json_valid(f.body_json) THEN f.body_json ELSE '{}' END, '$.failures') > 0))
       ON CONFLICT DO NOTHING;
 END;
 -- Ticket cards carry the agent's name.

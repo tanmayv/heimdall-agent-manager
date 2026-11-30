@@ -219,6 +219,7 @@ UPDATE cards SET details_json = json_set(details_json, '$.holder_instance_id', '
 		{"chain title", "UPDATE task_chains SET title = 'x' WHERE chain_id = 'chain_att';", ""},
 		{"machine away", "UPDATE bridges SET status = 'offline' WHERE bridge_id = 'brg_t';", "task:task_t"},
 		{"machine heartbeat", "UPDATE bridges SET updated_at = 'x' WHERE bridge_id = 'brg_t';", ""},
+		{"unplaced ticket", "UPDATE task_attempt_facets SET body_json = '{\"failures\":[{}]}' WHERE kind = 'placement'; UPDATE tasks SET blocked_on_json = '' WHERE task_id = 'task_t'; DELETE FROM attention_source_marks; UPDATE bridges SET status = 'online' WHERE bridge_id = 'brg_t';", "task:task_t"},
 		{"agent name", "UPDATE agent_instances SET display_name = 'New name' WHERE agent_instance_id = 'inst_prop';", "task:task_t"},
 		{"unchanged ticket", "UPDATE tasks SET title = title WHERE task_id = 'task_t';", ""},
 		{"agent chatter", "INSERT INTO chat_messages (message_id, conversation_id, owner_user_id, direction, body, created_at) VALUES ('m_a2a', 'chat_t', 'usr_attention', 'agent_to_agent', 'x', '');", ""},
