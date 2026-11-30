@@ -308,6 +308,9 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 		case EV_ATTENTION_FIX_RESTORED:
 			if v.cancelled || v.done do continue
 			v.blocked_on_json, _ = raw_object_field(ev.payload_json, "waiting_on")
+			// A replacement that switched away left a handoff. The original
+			// assignee starts its own attempt, not a continuation of that one.
+			if v.last_release == .Handoff do v.last_release = .Replaced
 			// A waiting reservation can restore the same review attempt. Once a
 			// replacement actually starts, never expose its unsubmitted work to
 			// the earlier attempt's review gate.

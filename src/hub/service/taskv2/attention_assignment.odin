@@ -116,6 +116,16 @@ attention_assign_in_uow :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Con
 	inst, inst_err := attention_select_instance(svc, u, auth, chain, input, machine)
 	if inst_err.code != .None do return {}, inst_err
 	defer domain.agent_instance_destroy(&inst)
+	// Explicit identity only admits the first grant. The native matcher needs
+	// a fleet row to resume a blocked or changes-requested attempt. Keep any
+	// existing row, and exempt the coordinator's pull-only durable identity.
+	if chain_coordinator_agent_id(svc, chain) != inst.agent_id {
+		now := platform.clock_now(svc.clock)
+		if e := iface.taskchain_ensure_fleet(svc.repo, {
+			task_chain_id=chain.chain_id, agent_id=inst.agent_id,
+			capacity=1, idle_ttl_seconds=600, created_at=now, updated_at=now,
+		}); e.code != .None do return {}, e
+	}
 	a := domain.Attention_Assignment{
 		owner=owner, request_id=input.request_id, request_payload=payload, card_id=card_id, source_marker=source.marker,
 		source_task_id=source.task_id, chain_id=chain_id, agent_id=input.agent_id, instance_id=inst.agent_instance_id,
@@ -393,6 +403,13 @@ attention_return_for_lease :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Le
 	if err.code != .None || len(rows) == 0 || rows[0].instance_id != lease.holder_instance_id do return false, err
 	row := rows[0]
 	return true, attention_return_in_uow(svc, u, &row, "stopped", reconcile)
+}
+
+attention_handoff_return :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease) -> (domain.Task, bool, domain.Domain_Error) {
+	handled, err := attention_return_for_lease(svc, u, lease)
+	if !handled || err.code != .None do return {}, handled, err
+	task, _, read_err := iface.taskchain_get_task(svc.repo, lease.task_id)
+	return task, true, read_err
 }
 
 attention_return_for_instance :: proc(svc: ^Service, u: ^Uow, instance_id: string) -> (bool, domain.Domain_Error) {

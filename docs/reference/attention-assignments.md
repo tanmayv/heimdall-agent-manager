@@ -34,3 +34,11 @@ owner's authority and unrelated card operations are unchanged.
 An externally cancelled work ticket closes its assignment in the same
 transaction. Cancelling a generated recommendation also excludes it from
 required chain work, so Take back does not prevent chain completion.
+
+Assign adds the agent to the chain fleet (capacity 1) when it has no row, so an
+answered block or requested change is dispatched to it. An existing row is kept
+as it is, and the coordinator's own agent gets none. A failed Assign adds no row.
+
+An assigned agent that stops, or runs `lease handoff` or `lease switch`, returns
+the card with status `stopped`. Handoff stops the process; switch keeps it for
+the task it moved to. A later crash then affects only that task.

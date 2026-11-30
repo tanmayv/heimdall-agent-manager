@@ -827,13 +827,14 @@ task_card_op :: proc(card: domain.Card) -> string {
 
 // check_task_card_guard re-checks a task card against the live task; a stale
 // card is retired to resolved and the caller gets a Conflict.
-check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Task, bool, domain.Domain_Error) {
+check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card, retire_stale := true) -> (domain.Task, bool, domain.Domain_Error) {
 	guard_ok, guard_reason := evaluate_guard(s, card.owner_user_id, card)
 	if !guard_ok || task_card_op(card) == "" {
 		if guard_ok do guard_reason = "this legacy card is no longer supported"
-		now := platform.clock_now(s.clock)
-		_, _ = iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now)
-		notify_card_changed(s, card.owner_user_id, card.kind)
+		if retire_stale {
+			now := platform.clock_now(s.clock)
+			if changed, _ := iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now); changed do notify_card_changed(s, card.owner_user_id, card.kind)
+		}
 		return domain.Task{}, false, domain.domain_error(.Conflict, fmt.tprintf("card precondition changed: %s", guard_reason))
 	}
 	task_id := jsonx.extract_string(card.guard_json, "task_id", "", true, context.temp_allocator)
@@ -867,7 +868,7 @@ reject_card_decision :: proc(s: ^Card_Service, auth: contracts.Auth_Context, car
 		// summary); it runs through the same guard as Accept so a card from an
 		// older attempt cannot request changes on a newer one. A blocked card is
 		// answered (accept) or its task cancelled, never "rejected".
-		task, tok, terr := check_task_card_guard(s, card)
+		task, tok, terr := check_task_card_guard(s, card, retire_stale=auth.kind != .Instance_Token || s.uow_factory == nil)
 		if !tok do return domain.Card{}, false, terr
 		if task_card_op(card) != "task.review" do return domain.Card{}, false, domain.domain_error(.Conflict, "a blocked task is answered or cancelled, not rejected")
 		if strings.trim_space(decision.summary) == "" do return domain.Card{}, false, domain.domain_error(.Validation_Failed, "say what needs to change")

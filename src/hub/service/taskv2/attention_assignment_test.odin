@@ -6,6 +6,8 @@ import "core:testing"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import agent "odin_test:hub/service/agent"
+import project "odin_test:hub/service/project"
 
 assignment_fixture_source :: proc(ctx: rawptr, auth: contracts.Auth_Context, id: domain.Card_ID) -> (Attention_Assignment_Source, domain.Domain_Error) {
 	if auth.user_id != "u1" do return {}, domain.domain_error(.Not_Found, "card not found")
@@ -369,4 +371,303 @@ test_attention_assignment_takes_open_recovery_not_original :: proc(t: ^testing.T
 	fresh := get_task(fx, string(source.task_id))
 	testing.expect_value(t, fresh.blocked_on_json, before.blocked_on_json)
 	testing.expect_value(t, brief_assignee(fresh.brief_json), "agt_w")
+}
+
+assignment_fleet_rows :: proc(fx: ^Fixture, chain: domain.Task_Chain, agent_id: string) -> (rows: int, capacity: int) {
+	fleets, _ := iface.taskchain_list_fleets_by_chain(&fx.repo, chain.chain_id, "u1")
+	for fleet in fleets do if fleet.agent_id == agent_id { rows += 1; capacity = fleet.capacity }
+	return
+}
+
+assignment_status :: proc(fx: ^Fixture, request_id: string) -> string {
+	rows, _ := iface.attention_assignment_list(&fx.repo, "u1", .Request, request_id, false)
+	return rows[0].status if len(rows) == 1 else ""
+}
+
+// Block and answer on the same instance: the native matcher must resume it.
+assignment_block_answer_resumes :: proc(t: ^testing.T, fx: ^Fixture, task_id: domain.Task_ID, instance_id: string) -> bool {
+	_, parked, pe := lease_block(&fx.svc, inst_auth(instance_id), {waiting_on_json=`{"kind":"human","reason":"Which one?"}`})
+	if !testing.expect(t, parked, pe.message) do return false
+	waiting, kept := lease_of(fx, instance_id)
+	if !testing.expect(t, kept && waiting.phase == domain.LEASE_PHASE_WAITING, "the block keeps the claim") do return false
+	_, answered, ae := task_answer(&fx.svc, get_task(fx, string(task_id)), Actor{kind=ACTOR_USER, id="u1"}, "The first one")
+	if !testing.expect(t, answered, ae.message) do return false
+	resumed, held := lease_of(fx, instance_id)
+	if !testing.expect(t, held && resumed.phase == domain.LEASE_PHASE_ACTIVE && resumed.task_id == task_id, "the answer resumes the assigned instance") do return false
+	confirm_holder(fx, instance_id)
+	return true
+}
+
+@(test)
+test_attention_assignment_new_agent_gets_fleet_row_for_rework_and_resume :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "assign_fleet_row")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_fleet_row")
+	seed_agent(fx, "agt_fix")
+	seed_agent(fx, "agt_check")
+	seed_agent(fx, "agt_keep")
+	source := publish_task(t, fx, chain, "task_fleet_row", brief=`{"goal":"Repair","acceptance":["a"],"assignee":"agt_w","requires_user_approval":true}`, bridge_pin="br_1")
+	source.requires_user_approval = true
+	_, _, _ = iface.taskchain_save_task(&fx.repo, source)
+	rows, _ := assignment_fleet_rows(fx, chain, "agt_fix")
+	testing.expect_value(t, rows, 0)
+	placement := contracts.Attention_New_Instance{bridge_id="br_1", provider="claude", model="claude-opus-5-5"}
+	ref := Attention_Assignment_Source{chain_id=chain.chain_id, task_id=source.task_id, fix=true, marker="placement"}
+	a, ae := assign_for_test(fx, &ref, {request_id="fix", agent_id="agt_fix", new_instance=&placement})
+	if !testing.expect(t, ae.code == .None, ae.message) do return
+	rows, _ = assignment_fleet_rows(fx, chain, "agt_fix")
+	testing.expect_value(t, rows, 1)
+	confirm_holder(fx, a.instance_id)
+	if !assignment_block_answer_resumes(t, fx, source.task_id, a.instance_id) do return
+	testing.expect_value(t, assignment_status(fx, "fix"), "assigned")
+	_, submitted, se := lease_submit(&fx.svc, inst_auth(a.instance_id), {summary="Repaired"})
+	if !testing.expect(t, submitted, se.message) do return
+	before := get_task(fx, string(source.task_id))
+	testing.expect_value(t, before.state, domain.Task_State.In_Review)
+	_, posted, re := user_review(&fx.svc, user_auth(), source.task_id, {verdict="request_changes", summary="Not yet"})
+	if !testing.expect(t, posted, re.message) do return
+	rework, held := lease_of(fx, a.instance_id)
+	if !testing.expect(t, held && rework.phase == domain.LEASE_PHASE_ACTIVE && rework.task_id == source.task_id, "requested changes are granted to the new instance") do return
+	testing.expect_value(t, rework.attempt_no, before.attempt_no+1)
+
+	ref = {chain_id=chain.chain_id, marker="question", brief="Recommend an answer."}
+	b, be := assign_for_test(fx, &ref, {request_id="recommend", agent_id="agt_check", new_instance=&placement})
+	if !testing.expect(t, be.code == .None, be.message) do return
+	confirm_holder(fx, b.instance_id)
+	if !assignment_block_answer_resumes(t, fx, b.work_task_id, b.instance_id) do return
+	_, be = attention_take_back(&fx.svc, user_auth(), b.card_id, b.request_id)
+	if !testing.expect(t, be.code == .None, be.message) do return
+
+	// A configured row is untouched, and the coordinator's agent gets none.
+	seed_fleet(fx, chain, "agt_keep", capacity=3)
+	c, ce := assign_for_test(fx, &ref, {request_id="kept", agent_id="agt_keep", new_instance=&placement})
+	if !testing.expect(t, ce.code == .None, ce.message) do return
+	capacity: int
+	rows, capacity = assignment_fleet_rows(fx, chain, "agt_keep")
+	testing.expect(t, rows == 1 && capacity == 3, "the existing row keeps its capacity")
+	_, ce = attention_take_back(&fx.svc, user_auth(), c.card_id, c.request_id)
+	if !testing.expect(t, ce.code == .None, ce.message) do return
+	_, de := assign_for_test(fx, &ref, {request_id="coordinator", agent_id="agt_c", new_instance=&placement})
+	if !testing.expect(t, de.code == .None, de.message) do return
+	rows, _ = assignment_fleet_rows(fx, chain, "agt_c")
+	testing.expect_value(t, rows, 0)
+}
+
+@(test)
+test_attention_assignment_fleet_failure_rolls_back :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "assign_fleet_rollback")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_fleet_rollback")
+	seed_agent(fx, "agt_check")
+	placement := contracts.Attention_New_Instance{bridge_id="br_1", provider="claude", model="claude-opus-5-5"}
+	input := contracts.Attention_Assign_Input{request_id="once", agent_id="agt_check", new_instance=&placement}
+	ref := Attention_Assignment_Source{chain_id=chain.chain_id, marker="question", brief="Recommend an answer."}
+	ensure := fx.repo.ensure_fleet
+	fx.repo.ensure_fleet = proc(_: rawptr, _: domain.Task_Chain_Fleet) -> domain.Domain_Error {
+		return domain.domain_error(.Internal_Error, "injected fleet failure")
+	}
+	_, failed := assign_for_test(fx, &ref, input)
+	fx.repo.ensure_fleet = ensure
+	testing.expect_value(t, failed.message, "injected fleet failure")
+	instances, _ := iface.agent_list_instances_by_chain(&fx.agents, "u1", string(chain.chain_id))
+	testing.expect_value(t, len(instances), 1)
+
+	insert := fx.repo.assignments.insert
+	fx.repo.assignments.insert = proc(_: rawptr, _: domain.Attention_Assignment) -> domain.Domain_Error {
+		return domain.domain_error(.Conflict, "injected failure after the fleet row")
+	}
+	_, failed = assign_for_test(fx, &ref, input)
+	fx.repo.assignments.insert = insert
+	testing.expect_value(t, failed.message, "injected failure after the fleet row")
+	rows, _ := assignment_fleet_rows(fx, chain, "agt_check")
+	testing.expect_value(t, rows, 0)
+	testing.expect_value(t, len(log.cmds), 0)
+}
+
+@(test)
+test_attention_assignment_handoff_returns_card :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "assign_handoff")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_handoff")
+	for mode, i in ([]string{"recommend", "fix", "held", "waiting"}) {
+		agent_id := fmt.tprintf("agt_h_%d", i)
+		instance_id := fmt.tprintf("inst_h_%d", i)
+		seed_agent(fx, agent_id)
+		seed_instance(fx, chain, instance_id, agent_id, "br_1", "running")
+		ref := Attention_Assignment_Source{chain_id=chain.chain_id, marker=mode, brief="Recommend an answer."}
+		if mode != "recommend" {
+			source := publish_task(t, fx, chain, fmt.tprintf("task_h_%d", i), bridge_pin="br_1")
+			ref.task_id, ref.fix = source.task_id, true
+		}
+		a, ae := assign_for_test(fx, &ref, {request_id=mode, agent_id=agent_id})
+		if !testing.expect(t, ae.code == .None, ae.message) do return
+		confirm_holder(fx, instance_id)
+		switch mode {
+		case "held":
+			u, opened, oe := begin_uow(&fx.svc)
+			if !testing.expect(t, opened, oe.message) do return
+			_, _, written, we := record_event(&fx.svc, &u, get_task(fx, string(a.work_task_id)), Actor{kind=ACTOR_USER, id="u1"}, EV_HELD, `{"reason":"pause"}`)
+			_, _ = end_uow(&fx.svc, &u, written)
+			if !testing.expect(t, written, we.message) do return
+		case "waiting":
+			_, parked, pe := lease_block(&fx.svc, inst_auth(instance_id), {waiting_on_json=`{"kind":"human","reason":"Which one?"}`})
+			if !testing.expect(t, parked, pe.message) do return
+		}
+		instances, _ := iface.agent_list_instances_by_chain(&fx.agents, "u1", string(chain.chain_id))
+		count := len(instances)
+		left, handed, he := lease_handoff(&fx.svc, inst_auth(instance_id), {summary="Out of context"})
+		if !testing.expect(t, handed, he.message) do return
+		testing.expect_value(t, left.task_id, a.work_task_id)
+		testing.expect_value(t, assignment_status(fx, mode), "stopped")
+		_, held := lease_of(fx, instance_id)
+		testing.expect(t, !held, mode)
+		after := get_task(fx, string(a.work_task_id))
+		if mode == "recommend" {
+			testing.expect_value(t, after.state, domain.Task_State.Cancelled)
+		} else {
+			testing.expect_value(t, brief_assignee(after.brief_json), "agt_w")
+			testing.expect(t, ownership_cleanup_pending(&fx.svc, after), "the handed-off process stays fenced until it stops")
+			testing.expect_value(t, task_is_held(after), mode == "held")
+		}
+		instances, _ = iface.agent_list_instances_by_chain(&fx.agents, "u1", string(chain.chain_id))
+		testing.expect_value(t, len(instances), count)
+	}
+}
+
+@(test)
+test_attention_assignment_switch_returns_card_and_keeps_other_claim :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "assign_switch")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_switch")
+	for mode, i in ([]string{"crash", "stale", "user"}) {
+		agent_id := fmt.tprintf("agt_s_%d", i)
+		instance_id := fmt.tprintf("inst_s_%d", i)
+		seed_agent(fx, agent_id)
+		seed_instance(fx, chain, instance_id, agent_id, "br_1", "running")
+		source := publish_task(t, fx, chain, fmt.tprintf("task_s_a%d", i), bridge_pin="br_1")
+		ref := Attention_Assignment_Source{chain_id=chain.chain_id, task_id=source.task_id, fix=true, marker=mode}
+		_, ae := assign_for_test(fx, &ref, {request_id=mode, agent_id=agent_id})
+		if !testing.expect(t, ae.code == .None, ae.message) do return
+		confirm_holder(fx, instance_id)
+		first, _ := lease_of(fx, instance_id)
+		other := publish_task(t, fx, chain, fmt.tprintf("task_s_b%d", i), brief=fmt.tprintf(`{{"goal":"Other","assignee":"%s"}}`, agent_id), bridge_pin="br_1")
+		// A refused switch rolls back the returned card with it.
+		_, refused, _ := lease_switch(&fx.svc, inst_auth(instance_id), {task_id="task_missing", summary="Other first"})
+		testing.expect(t, !refused && assignment_status(fx, mode) == "assigned", "a refused switch changes nothing")
+		result, switched, se := lease_switch(&fx.svc, inst_auth(instance_id), {task_id=string(other.task_id), summary="Other first"})
+		if !testing.expect(t, switched, se.message) do return
+		testing.expect_value(t, assignment_status(fx, mode), "stopped")
+		testing.expect_value(t, result.left.task_id, source.task_id)
+		testing.expect_value(t, brief_assignee(get_task(fx, string(source.task_id)).brief_json), "agt_w")
+		evs, _ := iface.taskchain_list_events_by_task(&fx.repo, source.task_id, "u1")
+		testing.expect_value(t, fold_task(evs, {deps_done=true}).last_release, Last_Release.Replaced)
+		b, held := lease_of(fx, instance_id)
+		if !testing.expect(t, held && b.task_id == other.task_id && b.phase == domain.LEASE_PHASE_ACTIVE, "the same process continues on B") do return
+		testing.expect(t, !ownership_cleanup_pending(&fx.svc, get_task(fx, string(source.task_id))), "the switched process is not fenced")
+		confirm_holder(fx, instance_id)
+		if mode == "user" {
+			on_instance_user_stopped(&fx.svc, instance_id)
+			_, held = lease_of(fx, instance_id)
+			testing.expect(t, !held, "the user stop releases B")
+			continue
+		}
+		inst, _, _ := iface.agent_get_instance(&fx.agents, instance_id)
+		inst.runtime_status = "failed"
+		inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
+		on_instance_terminal(&fx.svc, instance_id, &inst, first.lease_id if mode == "stale" else b.lease_id)
+		parked := get_task(fx, string(other.task_id))
+		b, held = lease_of(fx, instance_id)
+		if mode == "stale" {
+			testing.expect(t, held && b.phase == domain.LEASE_PHASE_ACTIVE, "an observation of A cannot park B")
+		} else {
+			testing.expect(t, is_agent_not_running_block(parked.blocked_on_json), "B is parked as agent_not_running")
+		}
+	}
+}
+
+// Defence in depth: even if an assignment outlives its lease, a terminal hook
+// returns that card and still handles the claim the instance actually holds.
+@(test)
+test_attention_assignment_terminal_keeps_unrelated_claim :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "assign_unrelated")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_unrelated")
+	for mode, i in ([]string{"crash", "user"}) {
+		agent_id := fmt.tprintf("agt_u_%d", i)
+		instance_id := fmt.tprintf("inst_u_%d", i)
+		seed_agent(fx, agent_id)
+		seed_instance(fx, chain, instance_id, agent_id, "br_1", "running")
+		source := publish_task(t, fx, chain, fmt.tprintf("task_u_a%d", i), bridge_pin="br_1")
+		ref := Attention_Assignment_Source{chain_id=chain.chain_id, task_id=source.task_id, fix=true, marker=mode}
+		_, ae := assign_for_test(fx, &ref, {request_id=mode, agent_id=agent_id})
+		if !testing.expect(t, ae.code == .None, ae.message) do return
+		confirm_holder(fx, instance_id)
+		other := publish_task(t, fx, chain, fmt.tprintf("task_u_b%d", i), brief=fmt.tprintf(`{{"goal":"Other","assignee":"%s"}}`, agent_id), bridge_pin="br_1")
+		_, switched, se := lease_switch(&fx.svc, inst_auth(instance_id), {task_id=string(other.task_id), summary="Other first"})
+		if !testing.expect(t, switched, se.message) do return
+		confirm_holder(fx, instance_id)
+		rows, _ := iface.attention_assignment_list(&fx.repo, "u1", .Request, mode, false)
+		stale := rows[0]
+		stale.status, stale.request_id = "assigned", fmt.tprintf("%s_stale", mode)
+		e := fx.repo.assignments.insert(fx.repo.ctx, stale)
+		if !testing.expect(t, e.code == .None, e.message) do return
+		b, _ := lease_of(fx, instance_id)
+		if mode == "user" {
+			on_instance_user_stopped(&fx.svc, instance_id)
+			_, held := lease_of(fx, instance_id)
+			testing.expect(t, !held, "the user stop also releases B")
+		} else {
+			inst, _, _ := iface.agent_get_instance(&fx.agents, instance_id)
+			inst.runtime_status = "failed"
+			inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
+			on_instance_terminal(&fx.svc, instance_id, &inst, b.lease_id)
+			testing.expect(t, is_agent_not_running_block(get_task(fx, string(other.task_id)).blocked_on_json), "B is parked as agent_not_running")
+		}
+		testing.expect_value(t, assignment_status(fx, stale.request_id), "stopped")
+	}
+}
+
+// A blocked assigned agent is still the one working on the card: proof that
+// its process exited returns the card, through the same probe queue.
+@(test)
+test_attention_assignment_blocked_agent_exit_returns_card :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "assign_blocked_exit")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_blocked_exit")
+	seed_agent(fx, "agt_check")
+	seed_instance(fx, chain, "inst_check", "agt_check", "br_1", "running")
+	ref := Attention_Assignment_Source{chain_id=chain.chain_id, marker="question", brief="Recommend an answer."}
+	a, ae := assign_for_test(fx, &ref, {request_id="blocked", agent_id="agt_check"})
+	if !testing.expect(t, ae.code == .None, ae.message) do return
+	confirm_holder(fx, "inst_check")
+	_, parked, pe := lease_block(&fx.svc, inst_auth("inst_check"), {waiting_on_json=`{"kind":"human","reason":"Which one?"}`})
+	if !testing.expect(t, parked, pe.message) do return
+	inst, _, _ := iface.agent_get_instance(&fx.agents, "inst_check")
+	if inst.run_count == 0 do inst.run_count = 1
+	inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
+	Probe :: struct { state, epoch: string, run_count: int }
+	probe := Probe{epoch=inst.launch_epoch, run_count=inst.run_count}
+	service := agent.Agent_Service{ids=&fx.ids, agents=&fx.agents, clock=&fx.clock, bridge_command_sink={
+		ctx=&probe,
+		send_runtime_command_wait=proc(ctx: rawptr, command: project.Runtime_Command, _: int) -> (string, bool, domain.Domain_Error) {
+			p := (^Probe)(ctx)
+			return fmt.aprintf(`{{"command_id":"%s","ok":true,"payload":{{"result":{{"agent_instance_id":"inst_check","state":"%s","pid":42,"exit_code":0,"run_count":%d,"launch_epoch":"%s"}}}}}}`, command.command_id, p.state, p.run_count, p.epoch), true, {}
+		},
+	}}
+	fx.svc.agent_service = &service
+	for state in ([]string{"alive", "unknown", "exited"}) {
+		probe.state = state
+		queue_instance_terminal_probe(&fx.svc, "inst_check")
+		drain_instance_terminal_probes(&fx.svc)
+		testing.expect_value(t, assignment_status(fx, "blocked"), "stopped" if state == "exited" else "assigned")
+	}
+	testing.expect_value(t, get_task(fx, string(a.work_task_id)).state, domain.Task_State.Cancelled)
+	_, held := lease_of(fx, "inst_check")
+	testing.expect(t, !held, "the returned claim is released")
 }

@@ -176,6 +176,11 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 	if !iok { _, _ = end_uow(svc, &u, false); return {}, false, ierr }
 	if claim, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, inst.agent_instance_id); held && claim.phase == domain.LEASE_PHASE_WAITING {
 		if input.lease_id != "" && input.lease_id != claim.lease_id { _, _ = end_uow(svc, &u, false); return {}, false, lease_lost_error() }
+		if task, handled, err := attention_handoff_return(svc, &u, claim); handled || err.code != .None {
+			_, cerr := end_uow(svc, &u, err.code == .None)
+			if err.code != .None do return {}, false, err
+			return task, cerr.code == .None, cerr
+		}
 		task, found, err := iface.taskchain_get_task(svc.repo, claim.task_id)
 		if !found { _, _ = end_uow(svc, &u, false); return {}, false, err }
 		if deleted, _ := delete_claim(svc, claim); !deleted { _, _ = end_uow(svc, &u, false); return {}, false, lease_lost_error() }
@@ -207,6 +212,11 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 	}
 	if strings.has_prefix(strings.trim_space(input.vcs_json), "{") {
 		_, _ = save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_VCS, input.vcs_json, FACET_WRITER_BRIDGE, &u)
+	}
+	if task, handled, err := attention_handoff_return(svc, &u, c.lease); handled || err.code != .None {
+		_, cerr := end_uow(svc, &u, err.code == .None)
+		if err.code != .None do return {}, false, err
+		return task, cerr.code == .None, cerr
 	}
 	p := json_begin()
 	json_str(&p, "lease_id", c.lease.lease_id)
@@ -299,6 +309,14 @@ lease_switch :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Switch_
 	// The same process continues inline with the next task: never stopped.
 	left, rok, rerr := release_in_uow(svc, &u, c.lease, Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}, EV_HANDOFF, json_end(&p), "handoff", stop_holder = false)
 	if !rok { _, _ = end_uow(svc, &u, false); return {}, false, rerr }
+	// The switch already relinquished A. Return its card without fencing the
+	// same process, which continues on B only if the whole transaction commits.
+	if returned, err := attention_return_for_lease(svc, &u, c.lease, reconcile=false); err.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, err
+	} else if returned {
+		left, _, _ = iface.taskchain_get_task(svc.repo, c.task.task_id)
+	}
 	// Grant B BEFORE the matcher runs, so a mixed chain cannot wake-grant it to
 	// another worker first.
 	lease, task, granted, gerr := grant_inline_task_for_instance(svc, &u, chain, c.inst, domain.Task_ID(strings.trim_space(input.task_id)), .Lease_Next)
