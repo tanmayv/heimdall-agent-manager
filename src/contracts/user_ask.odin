@@ -77,13 +77,16 @@ user_ask_offending_token :: proc(text: string) -> string {
 	for i := 0; i <= len(text); i += 1 {
 		if i < len(text) && ask_id_byte(text[i]) do continue
 		if i > start {
-			token := strings.trim_left(text[start:i], "-")
+			// Outer underscores are emphasis (_x_ and __x__), not part of an ID.
+			token := strings.trim(text[start:i], "-_")
 			if ask_internal_token(token) do return token
 			// Hyphens can be part of Hub IDs, but also delimit an abbreviated
 			// SHA in prose (for example, "post-c9d6c229").
 			if strings.contains(token, "-") {
 				parts := strings.split(token, "-", context.temp_allocator)
-				for part in parts do if ask_internal_token(part) do return part
+				for part in parts {
+					if inner := strings.trim(part, "_"); ask_internal_token(inner) do return inner
+				}
 			}
 		}
 		start = i + 1

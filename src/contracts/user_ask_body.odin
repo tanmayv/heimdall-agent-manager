@@ -31,7 +31,7 @@ user_ask_body_error :: proc(body: string) -> string {
 	if strings.trim_space(body) == "" || !utf8.valid_string(body) do return "user_ask body must be nonempty UTF-8 Markdown"
 	// Markup can split an ID or a token that the card then shows whole.
 	plain := ask_body_plain(body)
-	for text in ([?]string{body, plain}) {
+	for text in ([?]string{body, plain, ask_body_unmarked(body)}) {
 		if strings.contains(text, "vault:") do return "user_ask body contains a sealed vault token"
 		if token := user_ask_offending_token(text); token != "" {
 			return fmt.tprintf("user_ask body contains a Hub ID or commit hash: %q", token)
@@ -39,7 +39,9 @@ user_ask_body_error :: proc(body: string) -> string {
 	}
 	for r in body {
 		if r == '\n' || r == '\t' do continue
-		if r < 32 || r == 127 || r == 0x2028 || r == 0x2029 || r == 0xfeff {
+		// Bidi overrides and isolates could reorder the text beside Approve.
+		bidi := (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
+		if r < 32 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 || r == 0xfeff || bidi {
 			return fmt.tprintf("user_ask body contains the control character U+%04X", int(r))
 		}
 	}
@@ -155,7 +157,7 @@ ask_mermaid_fence :: proc(line: string) -> (found: bool, indent: int, char: byte
 }
 
 // ask_body_plain drops the markup that can split a word the reader sees whole:
-// escapes, emphasis, code marks, zero-width characters and an encoded underscore.
+// escapes, emphasis, code marks, invisible characters and an encoded underscore.
 @(private = "file")
 ask_body_plain :: proc(body: string) -> string {
 	context.allocator = context.temp_allocator
@@ -164,9 +166,66 @@ ask_body_plain :: proc(body: string) -> string {
 	b := strings.builder_make()
 	for r in text {
 		switch r {
-		case '\\', '*', '~', '`', 0x200b, 0x200c, 0x200d, 0x2060, 0xad:
+		case '\\', '*', '~', '`':
+		case 0xad, 0x34f, 0x61c, 0x115f, 0x1160, 0x180b ..= 0x180f, 0x200b ..= 0x200f, 0x2060 ..= 0x2069, 0xfe00 ..= 0xfe0f, 0xe0000 ..= 0xe0fff:
 		case: strings.write_rune(&b, r)
 		}
 	}
 	return strings.to_string(b)
+}
+
+// ask_body_unmarked also drops link syntax, keeping the label, and underscores
+// that are not inside a word: they can be emphasis marks between two halves of
+// one word. Plain text keeps them, because an ID can end in one half.
+@(private = "file")
+ask_body_unmarked :: proc(body: string) -> string {
+	context.allocator = context.temp_allocator
+	word :: proc(c: byte) -> bool { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+	// Underscores first: the bracket still marks where a label begins.
+	words := strings.builder_make()
+	for i := 0; i < len(body); {
+		end := i
+		for end < len(body) && body[end] == '_' do end += 1
+		if end == i {
+			strings.write_byte(&words, body[i])
+			i += 1
+			continue
+		}
+		if i > 0 && end < len(body) && word(body[i - 1]) && word(body[end]) do strings.write_string(&words, body[i:end])
+		i = end
+	}
+	text := strings.to_string(words)
+	b := strings.builder_make()
+	for i := 0; i < len(text); {
+		// [label](target): only a real link, so diagram labels stay apart.
+		if label, size := ask_body_link(text[i:]); size > 0 {
+			strings.write_string(&b, label)
+			i += size
+			continue
+		}
+		strings.write_byte(&b, text[i])
+		i += 1
+	}
+	return ask_body_plain(strings.to_string(b))
+}
+
+// The link at the start of text, as the renderer matches it; size 0 when none.
+@(private = "file")
+ask_body_link :: proc(text: string) -> (label: string, size: int) {
+	if !strings.has_prefix(text, "[") do return "", 0
+	close := strings.index_any(text, "]\n")
+	if close < 2 || text[close] != ']' do return "", 0
+	rest := text[close + 1:]
+	if !strings.has_prefix(rest, "(") do return "", 0
+	depth := 0
+	for i := 0; i < len(rest); i += 1 {
+		switch rest[i] {
+		case ' ', '\t', '\n': return "", 0
+		case '(': depth += 1
+		case ')':
+			depth -= 1
+			if depth == 0 do return text[1:close], close + 1 + i + 1
+		}
+	}
+	return "", 0
 }

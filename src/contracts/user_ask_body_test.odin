@@ -104,6 +104,22 @@ test_user_ask_body_refuses_internal_text :: proc(t: ^testing.T) {
 		{"See chain_**blue**.", "chain_blue"},
 		{"```mermaid\nA[task#95;blue]\n```", "task_blue"},
 		{"c9d6​c229", "c9d6c229"},
+		{"c9d6‎c229", "c9d6c229"},
+		{"c9d6؜c229", "c9d6c229"},
+		{"Built at _c9d6c229_.", "c9d6c229"},
+		{"Built at __c9d6c229__.", "c9d6c229"},
+		{"See _task_18ecc1e4ce6821a5_ now", "task_18ecc1e4ce6821a5"},
+		{"See __inst_18ecc1e4ce6821a5__ now", "inst_18ecc1e4ce6821a5"},
+		{"See ___agt_worker_one___", "agt_worker_one"},
+		{"At _**c9d6c229**_", "c9d6c229"},
+		{"At _c9d6_**c229**", "c9d6c229"},
+		{"At post-_c9d6c229_", "c9d6c229"},
+		{"c9d6[c229](https://example.com/a_(b))", "c9d6c229"},
+		{"c9d6[_c229_](https://example.com)", "c9d6c229"},
+		{"[c9d6](https://example.com)c229", "c9d6c229"},
+		{"a‮b", "control character U+202E"},
+		{"a⁦b", "control character U+2066"},
+		{"a\u0085b", "control character"},
 		{"vault:v2:synthetic", "sealed vault token"},
 		{"va**ult:v2:synthetic**", "sealed vault token"},
 		{"a\x1bb", "control character"},
@@ -113,4 +129,18 @@ test_user_ask_body_refuses_internal_text :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(why, c.why), "%q: %q", c.body, why)
 	}
 	testing.expect(t, !strings.contains(body_why("vault:v2:synthetic"), "synthetic"), "a sealed token is never echoed")
+}
+
+@(test)
+test_user_ask_body_accepts_ordinary_underscores_links_and_emoji :: proc(t: ^testing.T) {
+	for body in ([]string{
+		"Use _italics_, __bold__ and snake_case_names.", "See [the docs](https://example.com/a_b) for `max_size`.",
+		"```mermaid\nflowchart LR\n  db12[cafe] --> n_1(feed)\n```", "Family 👨‍👩‍👧 ❤️ ok",
+	}) {
+		why := body_why(body)
+		testing.expectf(t, why == "", "%q refused: %s", body, why)
+	}
+	// The same token rule guards the headline and gist.
+	_, why := user_ask_parse(`{"v":1,"headline":"Choose","gist":["Built at _c9d6c229_."]}`)
+	testing.expect(t, strings.contains(why, "c9d6c229"), why)
 }
