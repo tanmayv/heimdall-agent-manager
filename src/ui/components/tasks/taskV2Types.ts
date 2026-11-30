@@ -177,9 +177,9 @@ export function getTaskBadges(task: TaskWire, _chainFleets?: any[], nowMs: numbe
     const onYou = hold ? agentDown : !waitingKind || waitingKind === 'human' || waitingKind === 'user' || agentDown;
     badges.push({
       kind: 'blocked',
-      label: agentDown ? 'Agent not running' : onYou ? 'Blocked on you' : hold ? 'Question paused by hold' : `Blocked: waiting on ${waitingKind.replace(/_/g, ' ')}`,
+      label: agentDown ? 'Agent not running' : waitingKind === 'recovery' ? 'Waiting on recovery' : onYou ? 'Blocked on you' : hold ? 'Question paused by hold' : `Blocked: waiting on ${waitingKind.replace(/_/g, ' ')}`,
       tone: onYou ? 'danger' : 'warn',
-      title: String(task.blocked_on.reason || (onYou ? 'Waiting for your answer' : 'Waiting on another ticket or system')),
+      title: waitingKind === 'recovery' ? 'The coordinator is getting this ticket moving again' : String(blockReasonText(task.blocked_on) || (onYou ? 'Waiting for your answer' : 'Waiting on another ticket or system')),
     });
   }
 
@@ -270,8 +270,9 @@ export function getTaskStatusLines(task: TaskWire, _chainFleets?: any[], nowMs: 
       if (task.blocked_on.kind === 'dispatch' || task.blocked_on.kind === 'agent_not_running') {
         return [`Agent not running — ${task.blocked_on.reason || 'Agent could not start'}`, 'Start the agent from its attention card, or update its fleet settings'];
       }
+      if (recoveryTaskId(task)) return ['Waiting on recovery', 'the coordinator is getting it moving again'];
       return [
-        `Blocked on you — ${task.blocked_on.reason || 'Waiting for human input'}`,
+        `Blocked on you — ${blockReasonText(task.blocked_on) || 'Waiting for human input'}`,
         'Nothing will move until you answer',
       ];
     }
@@ -416,7 +417,8 @@ export function ownershipPhase(lease: Pick<TaskLeaseWire, 'phase'>): 'active' | 
 /** Waiting is a durable responsibility; time passing never releases it. */
 export function ownershipWaitReason(task: TaskWire, lease: TaskLeaseWire): string {
   if (ownershipPhase(lease) !== 'waiting') return '';
-  if (task.blocked_on?.reason) return String(task.blocked_on.reason);
+  if (recoveryTaskId(task)) return 'waiting on recovery';
+  if (task.blocked_on?.reason) return blockReasonText(task.blocked_on);
   if (normalizeTaskState(task.state) === 'in_review') {
     if (lease.kind !== 'review') return 'waiting for review';
     // The Hub returns reviews for the current attempt only.
@@ -468,4 +470,37 @@ export function reviewLeaseHolders(task: TaskWire, _nowMs: number = Date.now()):
  */
 export function workLease(task: TaskWire): TaskLeaseWire | null {
   return (task.leases || []).find((l) => (l?.kind || 'work') === 'work') || null;
+}
+
+/** Why the hub could not recover a ticket (blocked_on.escalation), as a person would say it. */
+const ESCALATION_TEXT: Record<string, string> = {
+  failed_again: 'It was recovered once and failed again.',
+  recovery_cancelled: 'Its recovery was cancelled.',
+  recovery_stuck: 'The coordinator could not finish this recovery.',
+  review_gate_weakened: 'Its recovery changed who must review it.',
+  no_coordinator: 'The chain has no coordinator to recover it.',
+  coordinator_holds_ticket: 'The coordinator cannot recover its own ticket.',
+  coordinator_down: 'The coordinator is not running, so nobody could recover it.',
+};
+
+/** The hub's human-block reasons as a person would say them. */
+const HUB_BLOCK_REASONS: Record<string, string> = {
+  budget_exhausted: 'Every attempt in the budget is spent. Reopen it or raise its budget to try again.',
+  oscillation: 'The work kept going back and forth between attempts, so the hub stopped it.',
+  merge_conflict: 'The work could not be merged back because of a conflict that its agent did not resolve.',
+  blocked: 'The work is blocked and needs you.',
+  recovery_escalated: 'It could not be recovered.',
+};
+
+/** A block's reason for people: known hub reason codes become a sentence. */
+export function blockReasonText(block: unknown): string {
+  const b: any = block && typeof block === 'object' ? block : { reason: block };
+  const reason = String(b.reason || '').trim();
+  return (reason === 'recovery_escalated' && ESCALATION_TEXT[String(b.escalation || '')]) || HUB_BLOCK_REASONS[reason] || reason;
+}
+
+/** The recovery task a ticket waits on (the coordinator has it, not you), or ''. */
+export function recoveryTaskId(task: Pick<TaskWire, 'blocked_on'>): string {
+  const b: any = task.blocked_on;
+  return b?.kind === 'recovery' ? String(b.ref || '') : '';
 }

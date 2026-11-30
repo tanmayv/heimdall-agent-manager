@@ -11,7 +11,6 @@ import { configureStore } from '@reduxjs/toolkit';
 import type { TaskWire } from '../src/ui/api/taskWire.ts';
 import {
   attemptInfo,
-  blockReasonText,
   boardFilterCounts,
   boardGroupFor,
   boardOrder,
@@ -38,6 +37,9 @@ import {
   ticketTabTitle,
   upNextContext,
 } from '../src/ui/components/tasks/ticketModel.ts';
+import { blockReasonText, getTaskBadges, getTaskStatusLines, recoveryTaskId } from '../src/ui/components/tasks/taskV2Types.ts';
+import { blockedOnYou, taskNeedsYou } from '../src/ui/components/tasks/taskActions.ts';
+import { describeTaskEvent } from '../src/ui/components/tasks/taskEvents.ts';
 import { buildTaskNames } from '../src/ui/components/tasks/taskNames.ts';
 import {
   TASKS_TAB_ID,
@@ -541,6 +543,57 @@ test('ticket tab render: toolbar, title, decision block, requirements, details a
   assert.match(html, /data-debug-id="ticket-view-details"/);
   assert.match(html, /data-debug-id="ticket-activity-tab-requirements"/);
   assert.match(html, /data-debug-id="comment-composer"/);
+});
+
+test('ticket tab render: a ticket waiting on recovery says so and links to the recovery ticket', async () => {
+  const { TicketView } = await import('../src/ui/components/tasks/TicketView.tsx');
+  const { TicketDecisionBlock } = await import('../src/ui/components/tasks/TicketDecisionBlock.tsx');
+  const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
+  const task = makeTask({ task_id: 'tsk_waiting', state: 'backlog', blocked_on: { kind: 'recovery', ref: 'tsk_fix', cause: 'oscillation', since_ms: NOW } as any });
+  const seed = async (store: any) => {
+    await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskChainDetail', { chainId: 'chain_1' }, { chain: { chain_id: 'chain_1', tasks: [task, working], members: [] } } as any));
+    await store.dispatch(tasksApi.util.upsertQueryData('fetchChainTaskDetail', { chainId: 'chain_1', taskId: 'tsk_waiting' }, { task } as any));
+  };
+  const html = await renderWith(
+    (React) => React.createElement(TicketView, { chainId: 'chain_1', taskId: 'tsk_waiting', onShowBoard: () => {}, onOpenTicket: () => {}, onSwitchTicket: () => {}, onOpenAgent: () => {} }), seed);
+  assert.match(html, /Waiting on recovery/);
+  assert.match(html, /This ticket is stuck in review rounds\./);
+  assert.match(html, /data-debug-id="ticket-view-recovery-link"/);
+  assert.doesNotMatch(html, /answer-blocker-block|ticket-placement/, 'nothing to answer or repair meanwhile');
+  let opened = '';
+  const find = (node: any): any => !node?.props ? null : node.props['data-debug-id'] === 'ticket-view-recovery-link' ? node
+    : [node.props.children].flat(9).map(find).find(Boolean);
+  await renderWith((React) => React.createElement(function Probe() {
+    const tree = TicketDecisionBlock({ task, chainId: 'chain_1', actions: {} as any, names: buildTaskNames({}), now: NOW, onOpenTicket: (id) => { opened = id; } });
+    find(tree).props.onClick();
+    return null;
+  }), seed);
+  assert.equal(opened, 'tsk_fix');
+
+  assert.equal(recoveryTaskId(task), 'tsk_fix');
+  assert.equal(blockedOnYou(task) || taskNeedsYou(task), false, 'the coordinator has it, not you');
+  assert.ok(getTaskBadges(task).some((b) => b.label === 'Waiting on recovery' && b.tone === 'warn'));
+  assert.equal(getTaskStatusLines(task)[0], 'Waiting on recovery');
+  assert.match(upNextContext(task, new Map(), [], { participant: () => '', instance: () => '', agent: () => '' } as any), /^Waiting on recovery/);
+});
+
+test('an escalated ticket speaks in sentences and offers the same one-tap fix as its card', async () => {
+  const { TicketDecisionBlock } = await import('../src/ui/components/tasks/TicketDecisionBlock.tsx');
+  const render = (blocked_on: any) => renderWith((React) => React.createElement(TicketDecisionBlock, {
+    task: makeTask({ task_id: 'tsk_up', state: 'backlog', blocked_on }), chainId: 'chain_1', actions: { busy: false } as any, names: buildTaskNames({}), now: NOW }));
+  const failed = await render({ kind: 'human', reason: 'recovery_escalated', escalation: 'failed_again' });
+  assert.match(failed, /It was recovered once and failed again\./);
+  assert.match(failed, /data-debug-id="answer-retry-btn"/);
+  assert.match(failed, /Try again/);
+  assert.doesNotMatch(failed, /recovery_escalated|failed_again/);
+  assert.match(await render({ kind: 'human', reason: 'recovery_escalated', escalation: 'review_gate_weakened' }), /Accept the change/);
+  assert.match(await render({ kind: 'human', reason: 'merge_conflict' }), /Let the agent retry/);
+  assert.doesNotMatch(await render({ kind: 'human', reason: 'Which bucket?' }), /answer-retry-btn/);
+  assert.equal(blockReasonText({ reason: 'recovery_escalated', escalation: 'something_new' }), 'It could not be recovered.');
+  const text = (kind: string, payload: any) => describeTaskEvent({ kind, payload, actor_kind: 'hub', actor_id: '' } as any, buildTaskNames({})).text;
+  assert.match(text('merge_conflict', { files: 'a.ts', worker_first: true }), /sent back to its worker$/);
+  assert.match(text('merge_conflict', { files: 'a.ts' }), /waiting on you$/);
+  assert.match(text('recovery_escalated', { reason: 'coordinator_down' }), /^The coordinator is not running/);
 });
 
 test('ticket tab render: a ticket that left the chain says so, with Back to Tickets', async () => {

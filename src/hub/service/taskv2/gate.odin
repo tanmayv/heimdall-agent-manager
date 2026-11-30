@@ -241,7 +241,7 @@ blocked_on_user :: proc(task: domain.Task) -> (bool, string) {
 	reason := jsonx.extract_string(raw, "reason", "", true, context.temp_allocator)
 	switch reason {
 	case "paused_before_v2": return false, ""
-	case "merge_conflict", "budget_exhausted", "oscillation": return true, reason
+	case "merge_conflict", "budget_exhausted", "oscillation", RECOVERY_ESCALATED: return true, reason
 	}
 	return true, "question"
 }

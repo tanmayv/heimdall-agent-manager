@@ -24,7 +24,7 @@ EV_APPROVED          :: "approved"           // {attempt_no}
 EV_CANCELLED         :: "cancelled"          // {reason}
 EV_REOPENED          :: "reopened"           // {}
 EV_ANSWERED          :: "answered"           // {}
-EV_MERGE_CONFLICT    :: "merge_conflict"     // {branch, workdir, detail}  — done → blocked on a human
+EV_MERGE_CONFLICT    :: "merge_conflict"     // {branch, workdir, detail, worker_first?}  — done → back to the worker (worker_first) or blocked on a human
 EV_HELD              :: "held"               // {reason, by}  — coordinator/owner hold (REQ-TV2-5): no new lease until released
 EV_HOLD_RELEASED     :: "hold_released"      // {}
 EV_RECOVERY_OPENED    :: "recovery_opened"    // {recovery_task_id, cause, phase, agent_id, refund, in_review, reviewers:[agent_id], coordinator_agent_id, user_approval, previous_block?} — the ticket waits for its coordinator recovery task (recovery.odin)

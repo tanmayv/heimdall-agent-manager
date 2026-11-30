@@ -87,6 +87,7 @@ Attention_Item :: struct {
 	question_group: ^contracts.Multi_Question_Group, // sealed labels and text from the chat source
 	question_options: []contracts.Chat_Question_Option,
 	operation_labels: []string,
+	hub_options: bool, // ask.options are the hub's fix buttons (taskv2.FIX_OPTION_*)
 }
 
 Attention_Result :: struct {

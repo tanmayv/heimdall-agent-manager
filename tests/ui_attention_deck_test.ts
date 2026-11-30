@@ -516,6 +516,64 @@ test('Delete sends only the discard at once for every stored kind, without a mes
   }
 });
 
+test('a fix card shows one sentence and its buttons in deck and tray, and each does what it says', async () => {
+  const fix = (over: any = {}) => taskItem('fix', {
+    type: 'fix', primary_op: 'task.answer', headline: 'Publish the release', gist: ['It was recovered once and failed again: it is out of attempts.'],
+    hub_options: true, options: [{ id: 'retry', label: 'Try again' }, { id: 'open', label: 'Open ticket' }, { id: 'cancel', label: 'Cancel ticket' }], ...over,
+  });
+  const labels = (h: DeckHarness) => Array.from(h.q('[data-attention-options]').querySelectorAll('button')).map((b: any) => b.textContent.replace(/^\d/, ''));
+  for (const tray of [false, true]) {
+    await withDeck([fix()], async (h) => {
+      assert.match(h.text(), /It was recovered once and failed again/);
+      assert.deepEqual(labels(h), ['Try again', 'Open ticket', 'Cancel ticket']);
+      await h.act(async () => h.q('[data-attention-options] button').click());
+      const block = fix().action_refs.block_id;
+      assert.deepEqual(h.writes.at(-1), block ? { option_id: 'retry', expected_block: block } : { option_id: 'retry' });
+      assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_fix/accept'].map((hit) => hit.replace('crd_fix', fix().card_id)));
+    }, { tray });
+  }
+  await withDeck([fix()], async (h) => {
+    assert.equal(h.q('[data-debug-id="attention-action-cancel-task"]'), null, 'not twice: the bar leaves out what is a button');
+    assert.ok(h.q('[data-debug-id="attention-action-delete"]'));
+    await press(h, 'x');
+    assert.deepEqual(posts(h), []);
+    assert.ok(h.q('[data-debug-id$="-cancel-confirm"]'), 'its letter key stays');
+  });
+  await withDeck([fix()], async (h) => {
+    await press(h, '3');
+    assert.deepEqual(posts(h), [], 'Cancel ticket asks first');
+    await h.act(async () => h.q('[data-debug-id$="-cancel-confirm"]').click());
+    assert.equal(posts(h).filter((hit) => hit.endsWith('/cancel')).length, 1);
+  });
+  await withDeck([fix()], async (h) => {
+    await press(h, '2');
+    assert.deepEqual(posts(h), [], 'Open ticket only navigates');
+    assert.equal(h.closed(), 1);
+  });
+  await withDeck([fix({ primary_op: 'agent.start', options: [{ id: 'start', label: 'Start agent' }, { id: 'open', label: 'Open ticket' }, { id: 'cancel', label: 'Cancel ticket' }] })], async (h) => {
+    await press(h, '1');
+    assert.equal(posts(h).length, 1);
+    assert.equal('option_id' in h.writes.at(-1), false, 'Start runs the card operation, not an answer');
+  });
+  // A coordinator's own option is always its answer, whatever its id is.
+  await withDeck([fix({ hub_options: undefined, options: [{ id: 'cancel', label: 'Use the laptop' }, { id: 'open', label: 'Wait' }] })], async (h) => {
+    await press(h, '1');
+    assert.equal(posts(h).length, 1);
+    assert.equal(h.writes.at(-1).option_id, 'cancel');
+  });
+  // Offline machine: no answer exists, so nothing is sent.
+  await withDeck([fix({ reason: 'placement', primary_op: null, gist: ['Its machine is offline.'], options: [{ id: 'open', label: 'Open ticket' }, { id: 'cancel', label: 'Cancel ticket' }] })], async (h) => {
+    assert.deepEqual(labels(h), ['Open ticket', 'Cancel ticket']);
+    await press(h, '1');
+    assert.deepEqual(posts(h), []);
+  });
+  await withDeck([fix()], async (h) => {
+    await h.act(async () => h.q('[data-attention-options] button').click());
+    assert.ok(h.q('[data-attention-card]'), 'a refused fix comes back');
+    assert.match(h.q('[data-debug-id$="-failure"]').textContent, /Try again failed/);
+  }, { refuse: /accept/ });
+});
+
 test('a second press, a held key and a double tap never act on the next card', async () => {
   const cards = [taskItem('one'), taskItem('two'), taskItem('three')];
   const title = (h: DeckHarness) => h.q('[data-debug-id="attention-deck-card"] h3').textContent;

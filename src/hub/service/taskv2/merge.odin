@@ -20,8 +20,9 @@ import contracts "odin_test:contracts"
 // branch and drop the worktree (`taskv2_merge_worktree`). The outcome lands on
 // the task timeline:
 //   merged          — audit only; the branch is in.
-//   merge_conflict  — fold: Done → blocked on a human (the bridge aborted the
-//                     merge and kept the worktree for the next attempt).
+//   merge_conflict  — fold: Done → back to its worker the first time, then
+//                     blocked on a human (the bridge aborted the merge and kept
+//                     the worktree for the next attempt).
 //   merge_failed    — audit only; the merge never ran (bridge offline, …).
 
 MERGE_COMMAND_TYPE :: "taskv2_merge_worktree"
@@ -253,6 +254,7 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 		_, _ = end_uow(svc, &u, recorded)
 		return
 	}
+	if outcome == .Conflict && merge_conflict_worker_first(svc, task, evs) do json_bool(&p, "worker_first", true)
 	saved, _, rok, _ := record_event(svc, &u, task, hub_actor(), kind, json_end(&p))
 	if rok && outcome != .Merged {
 		line := fmt.tprintf("[taskv2] merge %s: task %s (%s) branch %s did not merge into %s: %s",
@@ -263,6 +265,22 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 		rok, _ = after_chain_change(svc, &u, saved.chain_id, saved.owner_user_id, .Task_Updated)
 	}
 	_, _ = end_uow(svc, &u, rok)
+}
+
+// merge_conflict_worker_first: the conflict goes back to the ticket's worker and
+// raises no card. Only the first conflict since the branch last merged, and only
+// where a new attempt can really be granted; every other one asks the user.
+@(private = "file")
+merge_conflict_worker_first :: proc(svc: ^Service, task: domain.Task, evs: []domain.Task_Event) -> bool {
+	if !recovery_enabled(svc) || task.kind != .Task || brief_assignee(task.brief_json) == "" do return false
+	chain, found, _ := iface.taskchain_get_chain(svc.repo, task.chain_id)
+	if !found || chain.status != .Active || chain.publish_state != .Published do return false
+	if workflow_require_current_task(svc, task).code != .None do return false
+	#reverse for ev in evs {
+		if ev.kind == EV_MERGED do break
+		if ev.kind == EV_MERGE_CONFLICT do return false
+	}
+	return true
 }
 
 // merge_pending: the task's latest completion has no merge outcome yet (the

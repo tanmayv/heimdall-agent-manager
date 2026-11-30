@@ -37,7 +37,7 @@ export type AttentionTaskDetails = {
   /** Tickets: why the task needs the user. */
   attention?: 'review' | 'blocked' | 'placement';
   targets?: PlacementTarget[];
-  /** review | gate | question | agent_not_running | merge_conflict | budget_exhausted | oscillation */
+  /** review | gate | question | agent_not_running | merge_conflict | budget_exhausted | oscillation | recovery_escalated */
   badge?: string;
   state?: string;
   task_kind?: string;
@@ -155,6 +155,8 @@ type AttentionItemBase = {
   sealed_title?: string;
   gist?: string[];
   options?: AttentionOption[];
+  /** The options are the hub's fix buttons (retry, start, open, cancel), not an agent's answers. */
+  hub_options?: boolean;
   links?: AttentionLink[];
   shots?: string[];
   plan_refs?: AttentionPlanRef[];

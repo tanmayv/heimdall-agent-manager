@@ -353,6 +353,10 @@ lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_In
 	if !uok do return {}, false, uerr
 	c, ok, err := work_lease_caller(svc, auth, input.lease_id)
 	if !ok { _, _ = end_uow(svc, &u, false); return {}, false, err }
+	if aerr := recovery_ask_shape(c.task, waiting, ask); aerr.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, aerr
+	}
 	if strings.trim_space(input.summary) != "" {
 		_, _ = save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff_body_json(input.summary, ""), FACET_WRITER_AGENT, &u)
 	}
@@ -763,6 +767,8 @@ task_answer_impl :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note
 				if option.id == option_id do note = option.label
 			}
 		}
+		// The hub's own buttons, when the ask offers none.
+		if why != "" || len(ask.options) == 0 do note = fix_option_answer(svc, task, option_id)
 		if note == "" {
 			_, _ = end_uow(svc, &u, false)
 			return {}, false, domain.domain_error(.Validation_Failed, "unknown option on this block")
