@@ -77,13 +77,15 @@ export async function renderMermaidElement(
   try {
     const theme = document.documentElement.dataset.appearance === 'light' ? 'default' : 'dark';
     const { svg, width, height } = await diagrams.draw(code, theme);
-    if (isCancelled()) return false;
     const image = document.createElement('img');
     image.src = diagramImageUrl(svg);
     image.width = Math.ceil(width);
     image.height = Math.ceil(height);
     image.alt = `Diagram: ${code.replace(/\s+/g, ' ').trim().slice(0, 500)}`;
     image.draggable = false;
+    // An SVG that is not valid XML is a broken image: show the source instead.
+    await image.decode();
+    if (isCancelled()) return false;
     container.replaceChildren(image);
     container.setAttribute('data-mermaid-rendered', 'true');
     return true;

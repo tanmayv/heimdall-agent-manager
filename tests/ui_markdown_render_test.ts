@@ -241,6 +241,32 @@ test('a frame that hangs, navigates or cannot start is dropped, and the next dia
   });
 });
 
+test('queued diagrams do not fail each other: a hung one is dropped and the rest draw in a new frame', async () => {
+  await withFrame(async (h) => {
+    const frame = h.make({ drawMs: 60 });
+    const hung = rejects(frame.draw('hung', 'dark'));
+    const second = frame.draw('second', 'dark');
+    const third = frame.draw('third', 'dark');
+    const serve = async (answer: (data: any, port: any) => void) => {
+      const el = h.frames()[0];
+      const { port } = await h.hello(el, { nonce: h.nonce(el) });
+      const asked: string[] = [];
+      port.onmessage = ({ data }: any) => { asked.push(data.code); answer(data, port); };
+      port.postMessage({ ready: true });
+      return asked;
+    };
+    const asked = await serve(() => {});
+    assert.equal(await hung, 'Error: the diagram took too long');
+    assert.deepEqual(asked, ['hung'], 'nothing else was posted while it drew');
+    // Each answer takes most of the limit: queued time does not count against a diagram.
+    const again = await serve((data, port) => { setTimeout(() => port.postMessage({ id: data.id, svg: `<svg>${data.code}</svg>`, width: 1, height: 1 }), 40); });
+    assert.equal((await second).svg, '<svg>second</svg>');
+    assert.deepEqual(again, ['second'], 'one at a time');
+    assert.equal((await third).svg, '<svg>third</svg>');
+    assert.equal(h.frames().length, 1);
+  });
+});
+
 test('gist lines lose IDs in the text only: a link keeps its address', async () => {
   const { cardGist } = await import('../src/ui/components/attention/compactCardModel.ts');
   const line = (text: string) => cardGist({ kind: 'task', gist: [text], action_refs: { task_id: 'task_secret_x' } } as any)[0];

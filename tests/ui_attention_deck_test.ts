@@ -55,7 +55,7 @@ function jsonResponse(body: any) {
 
 type DeckHarness = { dom: any; store: any; hiddenCards: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; ranges: string[]; hits: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; later: () => void; inits: any[]; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
 
-async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; tray?: boolean; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean } = {}) {
+async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; tray?: boolean; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean; brokenImages?: boolean } = {}) {
   let items = initialItems;
   // hold() makes /attention responses wait until release(), to observe the deck mid-refetch.
   let gate: Promise<void> | null = null;
@@ -85,6 +85,8 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
     Object.defineProperty(dom.window.HTMLElement.prototype, 'scrollHeight', { get() { return this.parentElement?.id.endsWith('-gist') ? 180 : 0; } });
     Object.defineProperty(dom.window.HTMLElement.prototype, 'clientHeight', { get() { return this.id.endsWith('-gist') ? 144 : 0; } });
   }
+  // jsdom draws no images.
+  (dom.window.HTMLImageElement.prototype as any).decode = async () => { if (opts.brokenImages) throw new Error('decode'); };
   const saved: any = {};
   for (const k of ['window', 'document', 'HTMLElement', 'Node', 'KeyboardEvent', 'IS_REACT_ACT_ENVIRONMENT']) saved[k] = (globalThis as any)[k];
   (globalThis as any).window = dom.window;
@@ -1281,5 +1283,21 @@ test('a diagram that cannot be drawn shows its source, and its frame starts only
       calls = 0;
     }
     await withDeck([item], async () => { assert.equal(calls, 0, 'nor while the vault is locked'); }, { routes: BODY_ROUTE(item.card_id, source) });
+  } finally { diagrams.draw = draw; }
+});
+
+test('a diagram whose image does not decode shows its source', async () => {
+  const { diagrams } = await import('../src/ui/components/diagramFrame.ts');
+  const draw = diagrams.draw;
+  diagrams.draw = async () => ({ svg: '<svg>\u0001</svg>', width: 10, height: 10 });
+  const item = withBody('undecodable');
+  try {
+    await withDeck([item], async (h) => {
+      await settle(h);
+      const box = h.q('.mermaid-diagram-container');
+      assert.equal(box.getAttribute('data-mermaid-rendered'), 'error');
+      assert.equal(box.querySelector('img'), null);
+      assert.equal(box.querySelector('pre').textContent, 'flowchart LR\nA["a#1;b"]-->B');
+    }, { unlocked: true, brokenImages: true, routes: BODY_ROUTE(item.card_id, '```mermaid\nflowchart LR\nA["a#1;b"]-->B\n```') });
   } finally { diagrams.draw = draw; }
 });

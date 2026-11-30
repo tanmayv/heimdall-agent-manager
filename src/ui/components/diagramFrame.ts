@@ -65,7 +65,7 @@ export function diagramFrameDocument(nonce: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta http-equiv="x-dns-prefetch-control" content="off"></head><body><script nonce="${nonce}">(${frameMain})(${JSON.stringify(nonce)}, ${JSON.stringify(MERMAID_CONFIG)});</script></body></html>`;
 }
 
-type Pending = { resolve: (drawn: DrawnDiagram) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
+type Job = { id: number; code: string; theme: DiagramTheme; resolve: (drawn: DrawnDiagram) => void; reject: (error: Error) => void };
 
 export function createDiagramFrame({ loadMermaid, readyMs = READY_MS, drawMs = DRAW_MS }: {
   /** Mermaid's script text. */
@@ -76,7 +76,10 @@ export function createDiagramFrame({ loadMermaid, readyMs = READY_MS, drawMs = D
   let opened: Promise<MessagePort> | null = null;
   let close: (reason: string) => void = () => {};
   let lastId = 0;
-  const pending = new Map<number, Pending>();
+  // One diagram at a time: the frame's document and the time limit are never shared.
+  const queue: Job[] = [];
+  let active: Job | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   function open(): Promise<MessagePort> {
     const frame = document.createElement('iframe');
@@ -89,18 +92,19 @@ export function createDiagramFrame({ loadMermaid, readyMs = READY_MS, drawMs = D
     // Laid out and on screen, or the browser may stop drawing it; never seen or hit.
     frame.style.cssText = 'position:fixed;left:0;top:0;width:1200px;height:800px;border:0;opacity:0;pointer-events:none;z-index:-1;visibility:hidden';
     let port: MessagePort | null = null;
+    let started = false;
     const ready = new Promise<MessagePort>((resolve, reject) => {
       const finish = (reason: string) => {
         if (close === finish) { opened = null; close = () => {}; }
-        clearTimeout(timer);
+        clearTimeout(starting);
         window.removeEventListener('message', hello);
         port?.close();
         frame.remove();
         reject(new Error(reason));
-        for (const [id, wait] of pending) { clearTimeout(wait.timer); pending.delete(id); wait.reject(new Error(reason)); }
+        if (started) done((job) => job.reject(new Error(reason)));
       };
       close = finish;
-      const timer = setTimeout(() => finish('the diagram frame did not start'), readyMs);
+      const starting = setTimeout(() => finish('the diagram frame did not start'), readyMs);
       const hello = (event: MessageEvent) => {
         if (event.source !== frame.contentWindow || event.data?.nonce !== nonce) return;
         window.removeEventListener('message', hello);
@@ -109,7 +113,7 @@ export function createDiagramFrame({ loadMermaid, readyMs = READY_MS, drawMs = D
           const channel = new MessageChannel();
           port = channel.port1;
           port.onmessage = ({ data }) => {
-            if (data?.ready === true) { clearTimeout(timer); resolve(port!); return; }
+            if (data?.ready === true) { clearTimeout(starting); started = true; resolve(port!); return; }
             if (data?.failed === true) { finish('Mermaid did not start'); return; }
             settle(data);
           };
@@ -126,29 +130,51 @@ export function createDiagramFrame({ loadMermaid, readyMs = READY_MS, drawMs = D
     return ready;
   }
 
+  /** Ends the diagram in the frame and starts the next. */
+  function done(end: (job: Job) => void): void {
+    const job = active;
+    if (!job) return;
+    active = null;
+    clearTimeout(timer);
+    end(job);
+    void next();
+  }
+
   function settle(data: any): void {
-    const wait = pending.get(data?.id);
-    if (!wait) return;
-    pending.delete(data.id);
-    clearTimeout(wait.timer);
+    if (data?.id !== active?.id) return;
     const side = (value: unknown): value is number => typeof value === 'number' && value > 0 && value <= MAX_SIDE;
-    if (typeof data.svg === 'string' && data.svg.length <= MAX_SVG && side(data.width) && side(data.height)) wait.resolve({ svg: data.svg, width: data.width, height: data.height });
-    else wait.reject(new DiagramSyntaxError(typeof data.error === 'string' ? data.error : 'nothing to show'));
+    const good = typeof data.svg === 'string' && data.svg.length <= MAX_SVG && side(data.width) && side(data.height);
+    done((job) => good ? job.resolve({ svg: data.svg, width: data.width, height: data.height }) :
+      job.reject(new DiagramSyntaxError(typeof data.error === 'string' ? data.error : 'nothing to show')));
+  }
+
+  async function next(): Promise<void> {
+    if (active || !queue.length) return;
+    const job = active = queue.shift()!;
+    try {
+      opened ??= open();
+      const port = await opened;
+      if (active !== job) return;
+      // A diagram that never finishes takes its frame with it; the next one gets a new frame.
+      timer = setTimeout(() => close('the diagram took too long'), drawMs);
+      port.postMessage({ id: job.id, code: job.code, theme: job.theme });
+    } catch (error) {
+      // No frame at all: waiting for another would only delay showing each source.
+      if (active !== job) return;
+      active = null;
+      for (const waiting of [job, ...queue.splice(0)]) waiting.reject(error as Error);
+    }
   }
 
   return {
-    async draw(code: string, theme: DiagramTheme): Promise<DrawnDiagram> {
-      opened ??= open();
-      const port = await opened;
-      return new Promise<DrawnDiagram>((resolve, reject) => {
-        const id = lastId += 1;
-        // A diagram that never finishes takes its frame with it; the next one gets a new frame.
-        const timer = setTimeout(() => close('the diagram took too long'), drawMs);
-        pending.set(id, { resolve, reject, timer });
-        port.postMessage({ id, code, theme });
-      });
+    draw: (code: string, theme: DiagramTheme): Promise<DrawnDiagram> => new Promise((resolve, reject) => {
+      queue.push({ id: lastId += 1, code, theme, resolve, reject });
+      void next();
+    }),
+    dispose: () => {
+      for (const job of queue.splice(0)) job.reject(new Error('closed'));
+      close('closed');
     },
-    dispose: () => close('closed'),
   };
 }
 
