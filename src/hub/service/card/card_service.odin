@@ -17,6 +17,7 @@ import content_service "odin_test:hub/service/content"
 import project_service "odin_test:hub/service/project"
 import agent_service "odin_test:hub/service/agent"
 import issue_service "odin_test:hub/service/issue"
+import retention_service "odin_test:hub/service/retention"
 
 is_valid_json_array :: proc(s: string) -> bool {
 	trimmed := strings.trim_space(s)
@@ -324,6 +325,8 @@ Card_Service :: struct {
 	// Projector UoW must begin before this mutex; effects follow outer commit.
 	projector_mutex:    sync.Mutex,
 	card_changed:       Card_Changed_Hook,
+	// Mode of the cards retention policy (card_source.odin); nil means off.
+	retention:          ^retention_service.Worker,
 	// REQ-2: agent.prompt ops announce their message after the accept commits.
 	message_created:    content_service.Message_Created_Hook,
 }

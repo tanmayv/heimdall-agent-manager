@@ -43,6 +43,8 @@ import jsonx "odin_test:lib/jsonx"
 //     source_marker is unchanged; a CHANGED marker (new source state) reactivates;
 //   - a snoozed card stays snoozed until its marker changes, then wakes early;
 //   - a system-retired (resolved) card comes back.
+// In the cards policy's delete mode, an archived chain's tickets and questions do
+// not qualify (card_source.odin).
 // A source that stops qualifying retires a live (pending/snoozed) card to
 // resolved and leaves a user-decided one alone, so accept can still write
 // accepted over a resolved row it caused itself.
@@ -209,6 +211,11 @@ project_task_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, task_i
 	badge := ""
 	if found && task.owner_user_id == owner do kind, badge = task_user_attention(s, task)
 	qualifies := kind != .None
+	if qualifies {
+		archived, chain_err := cards_hidden_by_archive(s, owner, task.chain_id)
+		if chain_err.code != .None do return false, chain_err
+		qualifies = !archived
+	}
 	desired: domain.Card
 	if qualifies {
 		desired = build_task_card(s, task, kind, badge)
@@ -405,6 +412,11 @@ project_message_card :: proc(s: ^Card_Service, owner: domain.User_ID, agent_inst
 project_message_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, agent_instance_id: string, uow: ^iface.Unit_Of_Work) -> (bool, domain.Domain_Error) {
 	msg, found, other_unread, err := iface.attention_latest_actionable_message(s.attention_repo, owner, agent_instance_id)
 	if err.code != .None do return false, err
+	if found {
+		archived, chain_err := question_hidden_by_archive(s, msg)
+		if chain_err.code != .None do return false, chain_err
+		found = !archived
+	}
 	desired: domain.Card
 	if found do desired = build_message_card(s, msg, other_unread)
 	return apply_attention_projection(s, owner, attention_message_card_id(agent_instance_id), desired, found, uow)

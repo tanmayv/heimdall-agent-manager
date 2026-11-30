@@ -25,6 +25,10 @@ save_memory :: proc(s: ^Content_Service, m: domain.Memory, auth: contracts.Auth_
 	if read_err.code != .None && read_err.code != .Not_Found do return {}, false, read_err
 	saved, ok, save_err := iface.content_save_memory(&uow.repos.content, m)
 	if !ok do return {}, false, save_err
+	// Archiving is a memory's only delete path: its card goes in this transaction.
+	if saved.owner_user_id != "system" && saved.status == "archived" && found && before.status != "archived" {
+		if card_err := iface.card_source_gone(s.card_source, saved.owner_user_id, .Memory, saved.memory_id); card_err.code != .None do return {}, false, card_err
+	}
 	if saved.owner_user_id != "system" && (!found || before.status != saved.status) {
 		data := struct {
 			status, previous_status, memory_type, proposed_by_instance_id, proposed_in_chain_id: string,

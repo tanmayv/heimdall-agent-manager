@@ -6,6 +6,7 @@ import metrics "odin_test:lib/metrics"
 Retention_Metrics :: struct {
 	deleted, errors, runs: ^metrics.Family,
 	would_delete, kept, last_run, mode: ^metrics.Family,
+	source_cleanup: ^metrics.Family,
 }
 
 Policy_Metrics :: struct {
@@ -25,6 +26,7 @@ retention_metrics_init :: proc(reg: ^metrics.Registry) {
 	m.would_delete = metrics.new_gauge(reg, "heimdall_retention_would_delete_rows", "Rows the last dry run would have deleted.", {"policy"})
 	m.kept = metrics.new_gauge(reg, "heimdall_retention_kept_rows", "Rows past retention the last run kept, by reason.", {"policy", "reason"})
 	m.last_run = metrics.new_gauge(reg, "heimdall_retention_last_run_timestamp_seconds", "Unix time of the last retention run, successful or not.", {"policy"})
+	m.source_cleanup = metrics.new_counter(reg, "heimdall_retention_source_cleanup_rows_total", "Rows handled at once because their source went away, by result: deleted, would_delete or kept.", {"policy", "result"})
 	m.mode = metrics.new_gauge(reg, "heimdall_retention_mode", "Policy mode: 0 off, 1 dry run, 2 delete.", {"policy"})
 }
 
@@ -37,6 +39,14 @@ policy_metrics :: proc(name: string) -> Policy_Metrics {
 	metrics.with(m.runs, name, "ok")
 	metrics.with(m.runs, name, "error")
 	return {}
+}
+
+@(private)
+metrics_source_cleanup :: proc(name: string, mode: Mode, rows, kept: int) {
+	m := &retention_metrics
+	if m.source_cleanup == nil || mode == .Off do return
+	metrics.counter_add(metrics.with(m.source_cleanup, name, "deleted" if mode == .Delete else "would_delete"), u64(rows))
+	metrics.counter_add(metrics.with(m.source_cleanup, name, "kept"), u64(kept))
 }
 
 @(private)

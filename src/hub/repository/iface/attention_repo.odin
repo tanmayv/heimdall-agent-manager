@@ -57,6 +57,20 @@ Attention_List_Settled_Cards_Proc :: proc(ctx: rawptr, cutoff, after_updated_at,
 // and its status, updated_at and source_marker are unchanged (compare-and-delete).
 Attention_Delete_Settled_Card_Proc :: proc(ctx: rawptr, card: Settled_Card) -> (deleted: bool, err: domain.Domain_Error)
 
+// Attention_List_Chain_Cards_Proc lists an owner's cards, of any status, that
+// belong to a chain: ticket, placement, question and created action cards. Memory
+// cards are never included: their source is the memory, not the chain. Any read
+// error is returned as an error, never as a shorter list.
+Attention_List_Chain_Cards_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, chain_id: domain.Task_Chain_ID) -> ([]Settled_Card, domain.Domain_Error)
+
+// Attention_Delete_Card_Proc deletes card, whatever its status, only while its
+// owner, status, updated_at and source_marker are unchanged (compare-and-delete).
+Attention_Delete_Card_Proc :: proc(ctx: rawptr, card: Settled_Card) -> (deleted: bool, err: domain.Domain_Error)
+
+// Attention_List_Chain_Instance_IDs_Proc lists the agent instances that have a
+// conversation in the chain (the keys of its question cards).
+Attention_List_Chain_Instance_IDs_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, chain_id: domain.Task_Chain_ID) -> ([]string, domain.Domain_Error)
+
 Attention_List_Owners_Proc :: proc(ctx: rawptr) -> ([]domain.User_ID, domain.Domain_Error)
 
 // ---- attention API reads ----
@@ -122,6 +136,9 @@ Attention_Repository :: struct {
 	list_owners:                   Attention_List_Owners_Proc,
 	list_settled_cards:            Attention_List_Settled_Cards_Proc,
 	delete_settled_card:           Attention_Delete_Settled_Card_Proc,
+	list_chain_cards:              Attention_List_Chain_Cards_Proc,
+	delete_card:                   Attention_Delete_Card_Proc,
+	list_chain_instance_ids:       Attention_List_Chain_Instance_IDs_Proc,
 	list_cards:                    Attention_List_Cards_Proc,
 	list_snoozed_cards:            Attention_List_Snoozed_Cards_Proc,
 	count:                         Attention_Count_Proc,
@@ -182,6 +199,21 @@ attention_list_settled_cards :: proc(r: ^Attention_Repository, cutoff, after_upd
 attention_delete_settled_card :: proc(r: ^Attention_Repository, card: Settled_Card) -> (bool, domain.Domain_Error) {
 	if r == nil || r.delete_settled_card == nil do return false, attention_not_configured()
 	return r.delete_settled_card(r.ctx, card)
+}
+
+attention_list_chain_cards :: proc(r: ^Attention_Repository, owner: domain.User_ID, chain_id: domain.Task_Chain_ID) -> ([]Settled_Card, domain.Domain_Error) {
+	if r == nil || r.list_chain_cards == nil do return nil, attention_not_configured()
+	return r.list_chain_cards(r.ctx, owner, chain_id)
+}
+
+attention_delete_card :: proc(r: ^Attention_Repository, card: Settled_Card) -> (bool, domain.Domain_Error) {
+	if r == nil || r.delete_card == nil do return false, attention_not_configured()
+	return r.delete_card(r.ctx, card)
+}
+
+attention_list_chain_instance_ids :: proc(r: ^Attention_Repository, owner: domain.User_ID, chain_id: domain.Task_Chain_ID) -> ([]string, domain.Domain_Error) {
+	if r == nil || r.list_chain_instance_ids == nil do return nil, attention_not_configured()
+	return r.list_chain_instance_ids(r.ctx, owner, chain_id)
 }
 
 attention_list_cards :: proc(r: ^Attention_Repository, owner: domain.User_ID, kind, cutoff, now: string, limit: int) -> ([]domain.Card, domain.Domain_Error) {

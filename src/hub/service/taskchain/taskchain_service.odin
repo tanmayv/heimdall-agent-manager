@@ -52,6 +52,9 @@ Taskchain_Service :: struct {
 	// attention reports task/comment writes to the card projector (attention
 	// deck). Optional: nil in bare test services; see attention_notify.odin.
 	attention: ^contracts.Attention_Notifier,
+	// card_source removes a chain's cards when it is archived and brings them
+	// back when it is restored. Optional: empty in bare test services.
+	card_source: iface.Card_Source_Hook,
 }
 
 // verb_begin / verb_end wrap a mutating taskchain verb in one unit of work.
@@ -593,6 +596,7 @@ create_chain_impl :: proc(
 
 update_chain :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: domain.Task_Chain_ID, input: Update_Chain_Input) -> (domain.Task_Chain, bool, domain.Domain_Error) {
  v := verb_begin(service)
+ if service.uow_factory != nil && !v.has do return {}, false, domain.domain_error(.Internal_Error, "could not begin chain update transaction")
  out, ok, err := update_chain_impl(service, auth, chain_id, input)
  if cerr := verb_end(&v, ok); cerr.code != .None do return {}, false, cerr
  return out, ok, err
@@ -2346,6 +2350,7 @@ publish_chain :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context,
 
 change_chain_status :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: domain.Task_Chain_ID, next: domain.Task_Chain_Status) -> (domain.Task_Chain, bool, domain.Domain_Error) {
 	v := verb_begin(service)
+	if service.uow_factory != nil && !v.has do return {}, false, domain.domain_error(.Internal_Error, "could not begin chain status transaction")
 	out, ok, err := change_chain_status_impl(service, auth, chain_id, next)
 	if cerr := verb_end(&v, ok); cerr.code != .None do return domain.Task_Chain{}, false, cerr
 	return out, ok, err

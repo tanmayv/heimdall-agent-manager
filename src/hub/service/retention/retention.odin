@@ -175,6 +175,21 @@ apply_modes :: proc(w: ^Worker, spec: string) -> (ok: bool, message: string) {
 	return true, ""
 }
 
+// mode_of is a policy's current mode. A worker that is not wired, or does not
+// know the policy, is Off: it never deletes.
+mode_of :: proc(w: ^Worker, name: string) -> Mode {
+	if w == nil do return .Off
+	for &st in w.policies do if st.policy.name == name do return st.mode
+	return .Off
+}
+
+// record_source_cleanup counts rows removed (or, in a dry run, that would have
+// been removed) because their source went away, outside the worker's own runs.
+record_source_cleanup :: proc(name: string, mode: Mode, rows, kept: int) {
+	metrics_source_cleanup(name, mode, rows, kept)
+	fmt.eprintfln("ham-hub retention policy=%s mode=%s source_gone rows=%d kept=%d", name, mode_string(mode), rows, kept)
+}
+
 // loop is the worker thread body; it never returns.
 loop :: proc(w: ^Worker) {
 	time.sleep(START_DELAY)

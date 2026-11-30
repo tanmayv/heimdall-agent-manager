@@ -721,7 +721,10 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	card_service.init_attention(&graph.cards, &graph.repos.attention)
 	graph.retention = retention_service.Worker{uow_factory = &graph.uow_factory, clock = &graph.clock}
 	retention_service.register(&graph.retention, card_service.card_retention_policy(&graph.cards))
+	card_service.init_source_cleanup(&graph.cards, &graph.retention)
 	if retention_ok, retention_err := retention_service.apply_modes(&graph.retention, config.retention_modes); !retention_ok do return false, retention_err
+	graph.taskchains.card_source = card_service.card_source_hook(&graph.cards)
+	graph.content.card_source = card_service.card_source_hook(&graph.cards)
 	taskchain_service.set_attention_notifier(&graph.taskchains, &graph.cards.attention_notifier)
 	// The task engine re-projects the attention card of every task an event touched.
 	graph.task_engine.attention = &graph.cards.attention_notifier

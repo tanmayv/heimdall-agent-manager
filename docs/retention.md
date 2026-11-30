@@ -36,6 +36,31 @@ kept even after you approve it, until it leaves review.
 Verdicts and answers live in ticket history, so no decision is lost. A chat message that
 carried an action card no longer shows that card once it is deleted.
 
+## Cards whose source goes away
+
+On top of the seven-day rule, cards are removed at once in the transaction that archives
+their source ([`card_source.odin`](../src/hub/service/card/card_source.odin)). The `cards`
+mode decides: `off` does nothing, `dry-run` only counts, `delete` deletes.
+
+| Source | Removed | Kept |
+|---|---|---|
+| Chain archived | Its ticket, placement and question cards of any status; its settled created action cards | Your decisions that a restored chain would ask again; pending and snoozed created action cards, until their own expiry; memory cards |
+| Memory archived | Its proposal card, any status | |
+
+Archiving is the only way a memory is deleted. Tickets, chains and messages have no delete
+path, so nothing is done for them.
+
+In `delete` mode a failed check or delete fails the archive: nothing changes and you can try
+again. In `dry-run` a failed count is only logged.
+
+In `delete` mode an archived chain projects no ticket or question cards. Restoring the chain
+projects them again for what still needs you; a card that was snoozed comes back as pending.
+The reconcile at startup and every 10 minutes repairs a restore that was interrupted. In `off`
+and `dry-run` the lists do not change, so an archived chain's cards stay as before.
+
+Turning `delete` on hides the live cards of chains archived earlier but does not delete them.
+Going back to `off` or `dry-run` shows them, and any removed ones that still need you, again.
+
 ## Load and safety
 
 - At most 200 rows and about 50 ms per transaction, a 250 ms pause between, at most 50 batches per hourly run. The next run continues where it stopped. The first run starts two minutes after boot. The 50 ms is a target: checks stop at 30 ms, and the delete and commit that follow are not interrupted.
@@ -52,6 +77,7 @@ carried an action card no longer shows that card once it is deleted.
 | `heimdall_retention_last_run_timestamp_seconds{policy}` | Last run, successful or not |
 | `heimdall_retention_runs_total{policy,result}` | Runs by outcome |
 | `heimdall_retention_errors_total{policy,stage}` | Failed runs, by stage |
+| `heimdall_retention_source_cleanup_rows_total{policy,result}` | Cards handled because their source was archived: `deleted`, `would_delete`, `kept` |
 | `heimdall_retention_mode{policy}` | 0 off, 1 dry run, 2 delete |
 
 Gauges describe one run. A run that hit its batch cap covers part of the data; its log line

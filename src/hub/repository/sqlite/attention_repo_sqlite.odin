@@ -25,6 +25,9 @@ new_attention_repository :: proc(impl: ^Attention_Repo_SQLite, conn: ^Conn) -> i
 		list_owners                  = attention_list_owners_sqlite,
 		list_settled_cards           = attention_list_settled_cards_sqlite,
 		delete_settled_card          = attention_delete_settled_card_sqlite,
+		list_chain_cards             = attention_list_chain_cards_sqlite,
+		delete_card                  = attention_delete_card_sqlite,
+		list_chain_instance_ids      = attention_list_chain_instance_ids_sqlite,
 		list_cards                   = attention_list_cards_sqlite,
 		list_snoozed_cards           = attention_list_snoozed_cards_sqlite,
 		count                        = attention_count_sqlite,
@@ -247,10 +250,13 @@ attention_list_owners_sqlite :: proc(ctx: rawptr) -> ([]domain.User_ID, domain.D
 @(private="file")
 SETTLED_CARD_WHERE :: ` status IN ('accepted', 'rejected', 'discarded', 'resolved')`
 
+@(private="file")
+SETTLED_CARD_COLUMNS :: "card_id, owner_user_id, provider, kind, status, updated_at, source_marker"
+
 // The index is named explicitly so a planner change cannot turn this bounded
 // page into a table scan under the transaction lock: without the index the
 // prepare fails and retention stops.
-ATTENTION_LIST_SETTLED_CARDS_SQL :: "SELECT card_id, owner_user_id, provider, kind, status, updated_at, source_marker FROM cards INDEXED BY idx_cards_settled WHERE" + SETTLED_CARD_WHERE + " AND updated_at < ? AND (updated_at, card_id) > (?, ?) ORDER BY updated_at, card_id LIMIT ?;"
+ATTENTION_LIST_SETTLED_CARDS_SQL :: "SELECT " + SETTLED_CARD_COLUMNS + " FROM cards INDEXED BY idx_cards_settled WHERE" + SETTLED_CARD_WHERE + " AND updated_at < ? AND (updated_at, card_id) > (?, ?) ORDER BY updated_at, card_id LIMIT ?;"
 
 attention_list_settled_cards_sqlite :: proc(ctx: rawptr, cutoff, after_updated_at, after_id: string, limit: int) -> ([]iface.Settled_Card, domain.Domain_Error) {
 	impl, ok := attention_repo_open(ctx)
@@ -270,17 +276,23 @@ attention_list_settled_cards_sqlite :: proc(ctx: rawptr, cutoff, after_updated_a
 		step_rc := sqlite3_step(stmt)
 		if step_rc == SQLITE_DONE do break
 		if step_rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "settled card list failed")
-		append(&out, iface.Settled_Card{
-			card_id       = domain.Card_ID(column_text(stmt, 0)),
-			owner_user_id = domain.User_ID(column_text(stmt, 1)),
-			provider      = column_text(stmt, 2),
-			kind          = column_text(stmt, 3),
-			status        = column_text(stmt, 4),
-			updated_at    = column_text(stmt, 5),
-			source_marker = column_text(stmt, 6),
-		})
+		append(&out, settled_card_from_stmt(stmt))
 	}
 	return out[:], domain.Domain_Error{}
+}
+
+// settled_card_from_stmt reads SETTLED_CARD_COLUMNS in order.
+@(private="file")
+settled_card_from_stmt :: proc(stmt: sqlite3_stmt) -> iface.Settled_Card {
+	return iface.Settled_Card{
+		card_id       = domain.Card_ID(column_text(stmt, 0)),
+		owner_user_id = domain.User_ID(column_text(stmt, 1)),
+		provider      = column_text(stmt, 2),
+		kind          = column_text(stmt, 3),
+		status        = column_text(stmt, 4),
+		updated_at    = column_text(stmt, 5),
+		source_marker = column_text(stmt, 6),
+	}
 }
 
 attention_delete_settled_card_sqlite :: proc(ctx: rawptr, card: iface.Settled_Card) -> (bool, domain.Domain_Error) {
@@ -304,6 +316,86 @@ attention_delete_settled_card_sqlite :: proc(ctx: rawptr, card: iface.Settled_Ca
 		return false, domain.domain_error(.Internal_Error, "settled card delete failed")
 	}
 	return row_changes > 0, domain.Domain_Error{}
+}
+
+// ---- cards of a source that went away ----
+
+// Ticket cards are matched through the tasks table, so a card written before
+// action_refs existed still belongs to its chain. The others carry their chain
+// (or, for a question, its conversation) in action_refs. The owner index bounds
+// the scan; the JSON is read only for the providers that need it.
+@(private="file")
+CHAIN_CARD_REF :: "json_extract(CASE WHEN json_valid(action_refs_json) THEN action_refs_json ELSE '{}' END, "
+
+attention_list_chain_cards_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, chain_id: domain.Task_Chain_ID) -> ([]iface.Settled_Card, domain.Domain_Error) {
+	impl, ok := attention_repo_open(ctx)
+	if !ok do return nil, not_open()
+	if owner_user_id == "" || chain_id == "" do return nil, domain.domain_error(.Validation_Failed, "owner and chain are required")
+	stmt: sqlite3_stmt = nil
+	query := "SELECT " + SETTLED_CARD_COLUMNS + " FROM cards WHERE owner_user_id = ?1 AND CASE provider" +
+		" WHEN '" + domain.CARD_PROVIDER_TASK_VALIDATION + "' THEN card_id IN (SELECT 'crd_task_' || t.task_id FROM tasks t WHERE t.chain_id = ?2 AND t.owner_user_id = ?1)" +
+		" WHEN '" + domain.CARD_PROVIDER_MESSAGE_OPTIONS + "' THEN EXISTS (SELECT 1 FROM chat_conversations c WHERE c.owner_user_id = ?1 AND c.chain_id = ?2 AND c.conversation_id = " + CHAIN_CARD_REF + "'$.conversation_id'))" +
+		" WHEN '" + domain.CARD_PROVIDER_MEMORY_PROPOSAL + "' THEN 0" +
+		" ELSE " + CHAIN_CARD_REF + "'$.chain_id') = ?2 END ORDER BY card_id;"
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return nil, domain.domain_error(.Internal_Error, "failed to prepare chain card list")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner_user_id))
+	bind_text(stmt, 2, string(chain_id))
+	out := make([dynamic]iface.Settled_Card)
+	for {
+		step_rc := sqlite3_step(stmt)
+		if step_rc == SQLITE_DONE do break
+		if step_rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "chain card list failed")
+		append(&out, settled_card_from_stmt(stmt))
+	}
+	return out[:], domain.Domain_Error{}
+}
+
+attention_delete_card_sqlite :: proc(ctx: rawptr, card: iface.Settled_Card) -> (bool, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+
+	impl, ok := attention_repo_open(ctx)
+	if !ok do return false, not_open()
+	stmt: sqlite3_stmt = nil
+	query := "DELETE FROM cards WHERE card_id = ? AND owner_user_id = ? AND status = ? AND updated_at = ? AND source_marker = ?;"
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return false, domain.domain_error(.Internal_Error, "failed to prepare card delete")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(card.card_id))
+	bind_text(stmt, 2, string(card.owner_user_id))
+	bind_text(stmt, 3, card.status)
+	bind_text(stmt, 4, card.updated_at)
+	bind_text(stmt, 5, card.source_marker)
+	step_rc, row_changes := step_changes(impl.conn.db, stmt)
+	if step_rc != SQLITE_DONE {
+		return false, domain.domain_error(.Internal_Error, "card delete failed")
+	}
+	return row_changes > 0, domain.Domain_Error{}
+}
+
+attention_list_chain_instance_ids_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, chain_id: domain.Task_Chain_ID) -> ([]string, domain.Domain_Error) {
+	impl, ok := attention_repo_open(ctx)
+	if !ok do return nil, not_open()
+	stmt: sqlite3_stmt = nil
+	query := "SELECT DISTINCT agent_instance_id FROM chat_conversations WHERE owner_user_id = ? AND chain_id = ? AND agent_instance_id != '' ORDER BY 1;"
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return nil, domain.domain_error(.Internal_Error, "failed to prepare chain instance list")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner_user_id))
+	bind_text(stmt, 2, string(chain_id))
+	out := make([dynamic]string)
+	for {
+		step_rc := sqlite3_step(stmt)
+		if step_rc == SQLITE_DONE do break
+		if step_rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "chain instance list failed")
+		append(&out, column_text(stmt, 0))
+	}
+	return out[:], domain.Domain_Error{}
 }
 
 // ---- attention API reads ----
