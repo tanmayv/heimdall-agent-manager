@@ -225,7 +225,10 @@ flush_wakes :: proc(svc: ^Service, e: ^Effects) {
    }
    append(&runs, wake.entry)
   }
-  for stop in e.stops[key] {
+  // A key absent from the map must be copied out first: ranging over the index
+  // expression itself dereferences a nil entry (SIGSEGV).
+  stops := e.stops[key]
+  for stop in stops {
    command := agent.task_stop_command(bridge_id, stop.instance_id, stop.reason, stop.run_count)
    if svc.wake_observer != nil do svc.wake_observer(svc.wake_observer_ctx, Wake_Command{bridge_id, chain_id, command.body_json})
    if sent, err := project.bridge_command_send_runtime(svc.bridge_command_sink, command); !sent {
