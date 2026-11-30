@@ -253,7 +253,7 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
     const target = e.target as HTMLElement;
     // Dialogs and menus opened by the card bubble here through React, not the DOM.
     if (!e.currentTarget.contains(target)) return;
-    if (target.closest('button, a, textarea, input, select, [data-no-drag]')) return;
+    if (target.closest('button, a, textarea, input, select, [data-no-drag], .markdown-table, [data-code-block], .mermaid-block')) return;
     if (e.pointerType === 'mouse' && (e.button !== 0 || target.closest('[data-card-text]'))) return;
     drag.current = { x: e.clientX, y: e.clientY, id: e.pointerId, t: e.timeStamp, dx: 0, axis: 'pending' };
   };

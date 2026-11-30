@@ -155,6 +155,10 @@ type AttentionItemBase = {
   hub_options?: boolean;
   links?: AttentionLink[];
   shots?: string[];
+  /** The ask has a Markdown body, read on its own for the shown card (getAttentionBody). */
+  has_body?: boolean;
+  /** What the card asks now: a new attempt or block changes it. */
+  request_key?: string;
   plan_refs?: AttentionPlanRef[];
   plan_count?: number;
   plan_stale?: boolean;
@@ -309,6 +313,17 @@ export const attentionApi = heimdallApi.injectEndpoints({
       },
       providesTags: [{ type: 'Attention' as const, id: 'ALL' }],
     }),
+    /** The Markdown body of one card's ask. Fixed for its request, so nothing invalidates it; a newer request has its own key. */
+    getAttentionBody: build.query<string, { cardId: string; requestKey: string }>({
+      queryFn: async ({ cardId, requestKey }) => {
+        try {
+          const data = await cookieJsonFetch(`/attention/${encodeURIComponent(cardId)}/body?${new URLSearchParams({ request_key: requestKey })}`);
+          return { data: data?.request_key === requestKey && typeof data.body === 'string' ? data.body : '' };
+        } catch (error) {
+          return { error: customQueryError(error) as any };
+        }
+      },
+    }),
     getTicketPlacement: build.query<AttentionTaskItem | null, { chainId: string; taskId: string }>({
       queryFn: async ({ chainId, taskId }) => {
         try { return { data: await readTicketPlacement(chainId, taskId) }; }
@@ -319,4 +334,4 @@ export const attentionApi = heimdallApi.injectEndpoints({
   }),
 });
 
-export const { useGetAttentionSummaryQuery, useGetAttentionQuery, useGetTicketPlacementQuery, useRecoverPlacementMutation } = attentionApi;
+export const { useGetAttentionSummaryQuery, useGetAttentionQuery, useGetAttentionBodyQuery, useGetTicketPlacementQuery, useRecoverPlacementMutation } = attentionApi;

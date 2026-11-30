@@ -148,7 +148,7 @@ function renderInline(text: string): string {
   //    `_` / `*` inside a URL can never become emphasis.
   s = s.replace(ARTIFACT_MARKDOWN_LINK_RE, (_m, label, _link, artifactId) => keep(createArtifactButtonHtml(artifactId, renderEmphasis(label))));
   s = s.replace(ARTIFACT_TOKEN_RE, (_m, prefix, _link, artifactId) => `${prefix}${keep(createArtifactButtonHtml(artifactId))}`);
-  s = s.replace(/\[([^\]\n]+)\]\(((?:https?:\/\/|#|\/)(?:[^\s()]|\([^\s()]*\))+)\)/g, (_m, label: string, url: string) => {
+  s = s.replace(/\[([^\]\n]+)\]\(((?:https?:\/\/|#|\/(?![\/\\]))(?:[^\s()]|\([^\s()]*\))+)\)/g, (_m, label: string, url: string) => {
     const targetRel = /^https?:\/\//i.test(url) ? ' target="_blank" rel="noreferrer"' : '';
     return keep(`<a href="${url}"${targetRel} class="${LINK_CLASS}">${renderEmphasis(label)}</a>`);
   });
@@ -385,4 +385,64 @@ export function renderMarkdown(source: string, copyAll = true): string {
   const escapedSource = escapeHtml(raw);
   const copyBtn = `<div class="mb-1 flex items-center justify-end"><button type="button" data-markdown-copy-all="true" data-debug-id="markdown-copy-all-btn" data-markdown-source="${escapedSource}" title="Copy entire markdown" class="inline-flex h-6 w-6 items-center justify-center rounded-md border border-subtle bg-surface text-muted opacity-60 transition hover:bg-surface-raised hover:text-primary hover:opacity-100"><span aria-hidden="true" class="inline-flex"><svg viewBox=\"0 0 24 24\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"9\" y=\"9\" width=\"11\" height=\"11\" rx=\"2\"></rect><path d=\"M5 15V6a2 2 0 0 1 2-2h8\"></path></svg></span></button></div>`;
   return copyBtn + renderBlocks(source);
+}
+
+/** Inline Markdown only: emphasis, code, links. For one-line texts that stay compact. */
+export function renderInlineMarkdown(source: string): string {
+  return showIdsAsNames(renderInline(source.replace(/\u0000/g, '')));
+}
+
+/** A Hub ID (prefix and long hex) or a commit hash. Snake case words such as `task_list` are not. */
+const OPAQUE_ID_RE = /\b[a-z][a-z0-9_]*_[a-f0-9]{8,}\b|\b(?=[a-f0-9]{7,}\b)(?=[a-f0-9]*[a-f])(?=[a-f0-9]*[0-9])[a-f0-9]+\b/gi;
+const ID_CHAR = '[A-Za-z0-9_-]';
+
+function idMatcher(refs: readonly string[]): RegExp {
+  const known = refs.filter((ref) => ref.length >= 5).map((ref) => `(?<!${ID_CHAR})${ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!${ID_CHAR})`);
+  return known.length ? new RegExp(`${known.join('|')}|${OPAQUE_ID_RE.source}`, 'gi') : OPAQUE_ID_RE;
+}
+
+/**
+ * Rendered HTML for a surface that never shows a raw ID: a resource link reads as
+ * its type and an artifact as "Artifact" until their names load; any other ID or
+ * hash is masked, in code and diagrams too.
+ */
+function showIdsAsNames(html: string, refs: readonly string[] = []): string {
+  const ids = idMatcher(refs);
+  const isId = (text: string) => text.replace(ids, '') !== text;
+  // The resource link being read: its type, or '' when it is not really an ID.
+  let link: string | null = null;
+  let artifactLabel = false;
+  return html.split(/(<[^>]+>)/g).map((token) => {
+    if (token.startsWith('<') && token.endsWith('>')) {
+      const resource = token.match(/^<a [^>]*data-resource-id="([^"]*)" data-resource-type="([^"]*)"/);
+      if (resource) {
+        link = isId(resource[1]) ? resource[2] : '';
+        return link ? token : '';
+      }
+      if (token === '</a>' && link !== null) {
+        const open = link !== '';
+        link = null;
+        return open ? token : '';
+      }
+      artifactLabel = token.includes('data-artifact-label="true"');
+      return token
+        .replace(/ data-code-raw="[^"]*"/, (attr) => attr.replace(ids, '[id]'))
+        // A bracket would change the diagram, and a colour is not a hash.
+        .replace(/ data-mermaid-code="[^"]*"/, (attr) => attr.replace(ids, (id, ...rest) => {
+          const at = rest.find((value) => typeof value === 'number') as number;
+          return attr[at - 1] === '#' ? id : 'ref';
+        }));
+    }
+    if (link) return `<span data-resource-label="true">${link[0].toUpperCase()}${link.slice(1)}</span>`;
+    if (artifactLabel && isId(token)) return 'Artifact';
+    return token.replace(ids, '[id]');
+  }).join('');
+}
+
+const DIAGRAM_HEADER = '<span class="font-mono">mermaid</span>';
+const ENLARGE_BUTTON = '<button type="button" data-diagram-enlarge="true" class="ml-auto mr-2 rounded-md bg-neutral-soft px-2 py-1 text-xs text-primary opacity-80 hover:bg-surface-raised hover:opacity-100">Enlarge</button>';
+
+/** Markdown inside an attention card: no raw IDs (`refs` are the card's own), no copy-all, diagrams can be enlarged. */
+export function renderCardMarkdown(source: string, refs: readonly string[] = []): string {
+  return showIdsAsNames(renderMarkdown(source, false), refs).replaceAll(DIAGRAM_HEADER, DIAGRAM_HEADER + ENLARGE_BUTTON);
 }

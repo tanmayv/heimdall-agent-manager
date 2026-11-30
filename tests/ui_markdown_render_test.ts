@@ -117,3 +117,56 @@ test('HTML in source is escaped', () => {
   assert.doesNotMatch(html, /<script>/);
   assert.match(html, /&lt;script&gt;/);
 });
+
+test('card Markdown names resources, masks other IDs and hashes, and keeps ordinary words', async () => {
+  const { renderCardMarkdown, renderInlineMarkdown } = await import('../src/ui/components/markdownRender.ts');
+  const text = (src: string, refs?: string[]) => renderCardMarkdown(src, refs).replace(/<[^>]+>/g, '');
+  assert.match(text('in chain_18ec90bc75e276ac by inst_18eca1144d04840a'), /in Chain by Conversation/);
+  assert.match(text('artifact://art_18ecc1223626f74d'), /Artifact/);
+  assert.match(text('[The plan](artifact://art_18ecc1223626f74d)'), /The plan/);
+  assert.equal(text('task_18ecc1e82b430fd4 at **c9d6c229**'), '[id] at [id]');
+  assert.equal(text('chain_title, task_list and act_now'), 'chain_title, task_list and act_now');
+  assert.equal(text('the card own_ref_x', ['own_ref_x']), 'the card [id]');
+  const diagram = renderCardMarkdown('```mermaid\nflowchart LR\nA[task_18ecc1e82b430fd4]-->B\nstyle A fill:#1e293bff\n```');
+  assert.match(diagram, /data-mermaid-code="[^"]*A\[ref\]--&gt;B[^"]*#1e293bff/);
+  assert.doesNotMatch(diagram, /18ecc1e82b430fd4/);
+  assert.match(renderCardMarkdown('```sh\nx task_18ecc1e82b430fd4\n```'), /data-code-raw="x \[id\]"/);
+  assert.equal(renderInlineMarkdown('**a** <b>x</b>').replace(/&lt;/g, '<').replace(/&gt;/g, '>'), '<strong>a</strong> <b>x</b>');
+});
+
+test('links to another host are never taken for in-app paths', () => {
+  assert.doesNotMatch(md('[x](//evil.test) [y](/\\evil.test)'), /<a /);
+  assert.match(md('[x](/library) [y](#/chains/a)'), /href="\/library".*href="#\/chains\/a"/);
+});
+
+test('Mermaid runs strict and a diagram cannot loosen it', async () => {
+  const { MERMAID_CONFIG } = await import('../src/ui/components/MarkdownBody.tsx');
+  assert.equal(MERMAID_CONFIG.securityLevel, 'strict');
+  for (const key of ['secure', 'securityLevel', 'themeCSS', 'dompurifyConfig']) assert.ok(MERMAID_CONFIG.secure.includes(key), key);
+  assert.ok(!MERMAID_CONFIG.dompurifyConfig.ALLOWED_TAGS.some((tag) => ['a', 'img', 'button', 'style'].includes(tag)));
+});
+
+test('a drawn diagram is cleaned of scripts, links, handlers and external loads', async () => {
+  const { JSDOM } = await import('jsdom');
+  const { cleanDiagramSvg, EXTERNAL_IMAGE_SHAPE } = await import('../src/ui/components/mermaidSafety.ts');
+  const dom = new JSDOM('<div></div>');
+  const saved = (globalThis as any).document;
+  (globalThis as any).document = dom.window.document;
+  try {
+    const host = dom.window.document.querySelector('div')!;
+    host.replaceChildren(cleanDiagramSvg(`<svg id="m"><style>#m .node{fill:red}</style><style>body:has(#m) button{display:none}</style><style>@import "https://evil.test/a.css";</style>
+      <script>1</script><a xlink:href="https://evil.test" href="javascript:1" target="_top"><text>keep</text></a>
+      <image href="https://evil.test/x.png"/><use href="#arrow"/><path marker-end="url(#m_end)" style="fill:url(https://evil.test/f)"/><animate attributeName="href" to="javascript:1"/>
+      <g onclick="x()" tabindex="0" data-artifact-id="art_x" data-id="A"><foreignObject><div><form action="//evil.test"><input><button>Approve</button></form><img src="https://evil.test/i.png" onerror="x()"></div></foreignObject></g></svg>`));
+    const svg = host.querySelector('svg')!;
+    assert.equal(svg.querySelector('script, form, input, button, animate, [onclick], [onerror], [tabindex], [data-artifact-id]'), null);
+    assert.doesNotMatch(host.innerHTML, /evil\.test|javascript:|:has|@import/);
+    assert.equal(svg.querySelector('text')!.textContent, 'keep');
+    assert.equal(svg.querySelector('use')!.getAttribute('href'), '#arrow');
+    assert.equal(svg.querySelector('path')!.getAttribute('marker-end'), 'url(#m_end)');
+    assert.equal(svg.querySelector('g')!.getAttribute('data-id'), 'A');
+    assert.match(svg.querySelector('style')!.textContent!, /fill:red/);
+  } finally { (globalThis as any).document = saved; }
+  for (const bad of ['A@{ img: "https://evil.test/a.png" }', 'A@{img: //evil.test}', "A@{ shape: x, 'img' : 'http://e' }"]) assert.ok(EXTERNAL_IMAGE_SHAPE.test(bad), bad);
+  for (const good of ['A[img] --> B', 'A@{ img: "data:image/png;base64,AA" }', 'imgs: 3']) assert.ok(!EXTERNAL_IMAGE_SHAPE.test(good), good);
+});

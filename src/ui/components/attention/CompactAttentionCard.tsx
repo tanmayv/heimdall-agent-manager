@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Button, Icon, Menu, Modal, ModalBody, ModalFooter, type IconName } from '@ui';
-import type { AttentionBlockerItem, AttentionItem, AttentionMessageItem, AttentionPlanRef, AttentionTaskRefs } from '../../api/endpoints/attention';
+import { useGetAttentionBodyQuery, type AttentionBlockerItem, type AttentionItem, type AttentionMessageItem, type AttentionPlanRef, type AttentionTaskRefs } from '../../api/endpoints/attention';
 import { chatEndpoints, extractMessageArtifactIds, useFetchConversationMessagesQuery, useMarkConversationReadMutation, useSendConversationMessageMutation } from '../../api/endpoints/chats';
+import { useGetCardQuery } from '../../api/endpoints/cards';
 import { useGetAgentBlockersQuery, useResolveAgentBlockerMutation } from '../../api/endpoints/extension';
+import { useGetMemoryQuery } from '../../api/endpoints/memory';
 import { useAddTaskCommentMutation, useFetchTaskFacetQuery } from '../../api/endpoints/tasks';
 import { heimdallApi } from '../../api/heimdallApi';
 import { conversationOptionsRevision, subscribeConversationOptions } from '../../api/conversationMessageEvents';
@@ -16,10 +18,12 @@ import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
 import { useArtifactPreview } from '../ArtifactAttachmentPreview';
 import { messageOptionsEligible, visibleMessageOptions } from '../chat/types';
+import { renderInlineMarkdown } from '../markdownRender';
 import { DecryptedMarkdown, useDecryptedText } from '../vault';
 import { BLOCKER_RESOLVE_CONFIRM_MS } from './AgentBlockerCard';
 import { AttentionComposer, type AttentionComposerDraft, type ComposerSubmit } from './AttentionComposer';
 import { hideKey } from './attentionModel';
+import { CardBody } from './CardBody';
 import { cardChainId, cardGist, cardText, namedLinks, type CompactLink } from './compactCardModel';
 
 const REASONS = ['Clarify the recommendation', 'Address the risks', 'Provide more evidence'];
@@ -106,10 +110,30 @@ function Gist({ lines, debug, bounded }: { lines: string[]; debug: string; bound
   return (
     <div className="text-sm leading-5 text-muted">
       <div ref={viewport} id={`${debug}-gist`} className={expand || !bounded ? '' : 'max-h-36 overflow-hidden'}>
-        <div ref={content} className="break-words">{lines.map((line, i) => <p key={i}>{line}</p>)}</div>
+        <div ref={content} className="break-words">{lines.map((line, i) => <p key={i} dangerouslySetInnerHTML={{ __html: renderInlineMarkdown(line) }} />)}</div>
       </div>
       {overflow || expand ? <Button size="sm" variant="ghost" data-debug-id={`${debug}-gist-toggle`}
         aria-expanded={expand} aria-controls={`${debug}-gist`} onClick={() => setExpand(!expand)}>{expand ? 'Show less' : 'Read full gist'}</Button> : null}
+    </div>
+  );
+}
+
+/** A proposed memory's own words. */
+function memoryText(memory: any): string {
+  return [memory?.description, memory?.body].filter((part, i, all) => typeof part === 'string' && part.trim() && all.indexOf(part) === i).join('\n\n');
+}
+
+/** One proposal of a group, read before it is approved. */
+function MemoryText({ memoryId, debug, refs }: { memoryId: string; debug: string; refs: readonly unknown[] }) {
+  const unlocked = useSelector(selectIsVaultUnlocked);
+  const [open, setOpen] = useState(false);
+  const result = useGetMemoryQuery({ memoryId }, { skip: !open || !unlocked });
+  const text = unlocked && open ? memoryText(result.currentData) : '';
+  return (
+    <div className="basis-full">
+      <Button size="sm" variant="ghost" aria-expanded={open} disabled={!unlocked} data-debug-id={`${debug}-text`} onClick={() => setOpen(!open)}>{open ? 'Hide text' : 'Show text'}</Button>
+      {text ? <CardBody key={text} source={text} debug={debug} refs={refs} /> :
+        open && unlocked ? <p role="status" className="text-sm text-muted">{result.isFetching ? 'Loading…' : 'This text is unavailable.'}</p> : null}
     </div>
   );
 }
@@ -458,7 +482,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   return {
     item, members, debug, node, visible, kind, grouped, chain, permission, blocker, blockerLoading: blockerQuery.isFetching,
     expanded, setExpanded, messageActive, source, choices, choose, panel, openPanel, other, setOther, seen, draft, menu, setMenu, failures, error,
-    plan, setPlan, actions, openSource, openLink, goto, submit, requestChanges, decideMemory, cancelTicket, task, conversationId,
+    plan, setPlan, actions, onNavigate, openSource, openLink, goto, submit, requestChanges, decideMemory, cancelTicket, task, conversationId,
   };
 }
 
@@ -475,12 +499,17 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
   const failure = members.map((row) => card.failures.get(hideKey(row))?.message).find(Boolean);
   const unlocked = useSelector(selectIsVaultUnlocked);
   const refs = [item.card_id, card.chain, ...Object.values(item.action_refs)];
-  const messageText = useDecryptedText(card.messageActive ? card.source.body : '');
-  const gist = cardGist(item);
-  if (card.messageActive && messageText.isArmored && unlocked && !messageText.isDecrypting && !messageText.isLocked) {
-    const line = cardText(messageText.text.split(/\r?\n/)[0], 120, refs);
-    if (line && !line.startsWith('[Encrypted')) gist.splice(0, 1, line);
-  }
+  // Markdown loads for the card on screen only, and nothing of it while the vault is locked.
+  const show = card.visible && unlocked;
+  const requestKey = item.request_key ?? '';
+  const ask = useGetAttentionBodyQuery({ cardId: item.card_id, requestKey }, { skip: !show || !item.has_body || !requestKey });
+  const memory = useGetMemoryQuery({ memoryId: item.kind === 'memory' ? item.action_refs.memory_id : '' }, { skip: !show || item.kind !== 'memory' || grouped });
+  const proposal = useGetCardQuery({ cardId: item.card_id }, { skip: !show || item.kind !== 'approval' });
+  // The source's own words stand in for the gist line taken from them; an ask's body adds to its gist.
+  const own = !show ? '' : card.messageActive ? card.source.body || '' :
+    item.kind === 'memory' ? memoryText(memory.currentData) : item.kind === 'approval' ? proposal.currentData?.card?.rationale ?? '' : '';
+  const body = own || (show ? ask.currentData ?? '' : '');
+  const gist = own ? [] : cardGist(item);
   const shotRefs: unknown[] = Array.isArray(item.shots) ? item.shots : [];
   const attachments: unknown[] = card.messageActive ? extractMessageArtifactIds(card.source) ?? [] : [];
   const shots = [...new Set([...shotRefs, ...attachments].filter((id): id is string => typeof id === 'string' && /^art_[a-z0-9_-]+$/i.test(id)))].slice(0, 3);
@@ -510,10 +539,11 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
       </header>
       {/* touch-pan-y: vertical scrolling stays here, horizontal gestures go to the deck's pointer swipe. */}
       <div className={`mt-2 min-h-0 flex-1 ${nativeSwipe ? '' : 'touch-pan-y'} space-y-2 overflow-y-auto overscroll-y-contain pr-1`}>
-        <div data-card-text className="select-text">
+        {grouped || gist.length ? <div data-card-text className="select-text">
           {grouped ? <p className="text-sm text-muted">Approve or delete them together, or open the group to pick one at a time.</p> :
             <Gist lines={gist} debug={debug} bounded={nativeSwipe} />}
-        </div>
+        </div> : null}
+        {body.trim() && !grouped ? <CardBody key={body} source={body} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {item.plan_stale ? <p role="status" className="text-sm text-warning">The plan changed. Ask for a new plan review before approving.</p> : null}
         {card.visible && shots.length ? <div aria-label="Screenshots" className="flex flex-wrap gap-1.5">{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} />)}</div> : null}
         {links.length > 0 && !grouped ? (
@@ -565,6 +595,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
                 <Button size="sm" variant="primary" data-debug-id={`attention-memory-approve-${row.card_id}`} onClick={() => card.decideMemory(row, true)}>Approve</Button>
                 <Button size="sm" data-debug-id={`attention-memory-reject-${row.card_id}`} onClick={() => card.decideMemory(row, false)}>Reject</Button>
                 <Button size="sm" variant="ghost" data-debug-id={`attention-memory-open-${row.card_id}`} onClick={() => card.goto(`/memory/${encodeURIComponent(row.action_refs.memory_id)}/edit`)}>Open</Button>
+                <MemoryText memoryId={row.action_refs.memory_id} debug={`attention-memory-${row.card_id}`} refs={[row.card_id, ...Object.values(row.action_refs)]} />
                 {card.failures.has(hideKey(row)) ? <p role="alert" className="basis-full text-sm text-danger">{card.failures.get(hideKey(row))!.message}</p> : null}
               </li> : null)}</ul>
           </ModalBody>

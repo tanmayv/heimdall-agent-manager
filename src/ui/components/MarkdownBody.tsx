@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { artifactsApi } from '../api/endpoints/artifacts';
 import { highlightCode, getActiveShikiTheme } from '../utils/codeHighlight';
-import { escapeHtml, normalizeMarkdownSource, renderMarkdown } from './markdownRender';
+import { EXTERNAL_IMAGE_SHAPE, cleanDiagramSvg } from './mermaidSafety';
+import { escapeHtml, normalizeMarkdownSource, renderCardMarkdown, renderMarkdown } from './markdownRender';
 import { useStreamReveal, type StreamRevealOptions } from './chat/streamReveal';
 
 export {
@@ -18,36 +19,51 @@ export type { ResourceIdPrefix } from './markdownRender';
 
 export type MermaidRenderer = {
   initialize: (config: Record<string, any>) => void;
-  render: (id: string, code: string) => Promise<{ svg: string; bindFunctions?: (element: Element) => void }>;
+  render: (id: string, code: string) => Promise<{ svg: string }>;
 };
 
-let mermaidInitialized = false;
+// Agents write the diagrams, so one may not add controls, links or page styles.
+// `secure` lists what a diagram's own directives cannot change; Mermaid's default
+// list is replaced, not extended, so it is repeated here.
+export const MERMAID_CONFIG = {
+  startOnLoad: false,
+  securityLevel: 'strict',
+  suppressErrorRendering: true,
+  secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'suppressErrorRendering', 'maxEdges',
+    'themeCSS', 'fontFamily', 'altFontFamily', 'dompurifyConfig'],
+  // Label HTML: text marks only. Strict mode alone keeps images, which would load while drawing.
+  dompurifyConfig: { ALLOWED_TAGS: ['br', 'p', 'span', 'b', 'strong', 'i', 'em', 'u', 's', 'sub', 'sup', 'code'], ALLOWED_ATTR: [] as string[] },
+};
+
+let mermaidTheme = '';
 let mermaidPromise: Promise<MermaidRenderer | null> | null = null;
+
+/** The settings are global to Mermaid: apply them before its first diagram and when the appearance changed. */
+function configured(mermaid: MermaidRenderer): MermaidRenderer {
+  const theme = document.documentElement.dataset.appearance === 'light' ? 'default' : 'dark';
+  if (theme !== mermaidTheme) {
+    mermaid.initialize({ ...MERMAID_CONFIG, theme });
+    mermaidTheme = theme;
+  }
+  return mermaid;
+}
 
 export async function getMermaid(): Promise<MermaidRenderer | null> {
   if (typeof window === 'undefined') return null;
   const ambient = (globalThis as any).mermaid;
-  if (ambient) {
-    if (!mermaidInitialized) {
-      ambient.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'loose', suppressErrorRendering: true });
-      mermaidInitialized = true;
-    }
-    return ambient;
-  }
+  if (ambient) return configured(ambient);
   if (!mermaidPromise) {
     mermaidPromise = import('mermaid')
-      .then((mod) => {
-        const m = (mod.default || mod) as any;
-        m.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'loose', suppressErrorRendering: true });
-        mermaidInitialized = true;
-        return m as MermaidRenderer;
-      })
+      .then((mod) => (mod.default || mod) as MermaidRenderer)
       .catch((err) => {
         console.warn('Failed to load mermaid:', err);
+        // Offline or a new release: the next diagram tries again.
+        mermaidPromise = null;
         return null;
       });
   }
-  return mermaidPromise;
+  const mermaid = await mermaidPromise;
+  return mermaid && configured(mermaid);
 }
 
 export type MarkdownTextSelection = {
@@ -66,6 +82,8 @@ export type MarkdownBodyProps = {
   onTextSelectionChange?: (selection: MarkdownTextSelection | null) => void;
   /** Word-by-word reveal of a live reply (chat/streamReveal.ts). Omit to render instantly. */
   reveal?: StreamRevealOptions;
+  /** Inside an attention card: IDs are never shown (these are the card's own). See renderCardMarkdown. */
+  cardRefs?: readonly string[];
 };
 
 function csvEscape(value: string): string {
@@ -115,13 +133,13 @@ export async function renderMermaidElement(
 
   const uniqueId = `mermaid-svg-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 8)}`;
   try {
-    const { svg, bindFunctions } = await mermaid.render(uniqueId, code);
+    // Drawn from outside while Mermaid measures, before anything can be cleaned.
+    if (EXTERNAL_IMAGE_SHAPE.test(code)) throw new Error('external images are not drawn');
+    // The returned bindFunctions attach a diagram's own handlers: never called.
+    const { svg } = await mermaid.render(uniqueId, code);
     if (isCancelled()) return false;
-    container.innerHTML = svg;
+    container.replaceChildren(cleanDiagramSvg(svg));
     container.setAttribute('data-mermaid-rendered', 'true');
-    if (bindFunctions && typeof bindFunctions === 'function') {
-      bindFunctions(container);
-    }
     return true;
   } catch (err) {
     if (isCancelled()) return false;
@@ -136,9 +154,11 @@ export async function renderMermaidElement(
   }
 }
 
-export default function MarkdownBody({ source, className, compact, variant, copyAll = true, 'data-debug-id': dataDebugId, onArtifactClick, onTextSelectionChange, reveal }: MarkdownBodyProps) {
+export default function MarkdownBody({ source, className, compact, variant, copyAll = true, 'data-debug-id': dataDebugId, onArtifactClick, onTextSelectionChange, reveal, cardRefs }: MarkdownBodyProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const html = useMemo(() => renderMarkdown(source || '', copyAll), [source, copyAll]);
+  const refsKey = cardRefs?.join('\n');
+  const html = useMemo(() => refsKey === undefined ? renderMarkdown(source || '', copyAll) : renderCardMarkdown(source || '', refsKey.split('\n')),
+    [source, copyAll, refsKey]);
   useStreamReveal(rootRef, html, reveal);
   // Compact (chat) spacing lives in `.markdown-compact` (styles.css): a `space-y-*`
   // utility out-specifies the heading/paragraph margins and collapses every gap to 4px.

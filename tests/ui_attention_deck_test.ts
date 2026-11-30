@@ -820,6 +820,7 @@ test('desk and tray share the guarded plan actions and the tray scopes before pa
       assert.doesNotMatch(listHit!, /agent_instance_id=/);
       assert.ok(!h.hits.some((hit) => hit.includes('/facets/')));
       await click(h, 'Rollout plan');
+      await settle(h);
       assert.ok(h.hits.some((hit) => hit.endsWith('/tasks/task_upstream/attempts/4/facets/plan')));
       assert.match(h.text(), /Review the pilot rollout/);
       assert.doesNotMatch(h.text(), /task_upstream/);
@@ -1058,4 +1059,130 @@ test('a ticket question linked to a live chat message sends the user to that cha
     assert.equal(h.dom.window.location.hash, '#/conversations/inst_asker');
     assert.equal(h.hits.some((hit) => hit.startsWith('POST')), false);
   });
+});
+
+const BODY_ROUTE = (cardId: string, body: string) => ({ [`/attention/${cardId}/body`]: { card_id: cardId, request_key: 'rk1', body } });
+const withBody = (id: string, extra: any = {}) => taskItem(id, { has_body: true, request_key: 'rk1', ...extra });
+
+test('an ask body renders as Markdown in deck and tray, below a gist with inline Markdown', async () => {
+  const source = '## Plan\n\n- one\n- two\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n> quoted\n\n```js\nlet a = 1;\n```\n\nSee [notes](https://example.com).';
+  const item = withBody('md', { gist: ['Pilot **first** in `eu`, see [why](https://example.com/why) <b>x</b>.'] });
+  for (const tray of [false, true]) {
+    await withDeck([item], async (h) => {
+      await settle(h);
+      const body = h.q('[data-debug-id$="-body"]');
+      for (const tag of ['h2', 'ul li', 'table td', 'blockquote', 'pre code', 'a[href="https://example.com"]']) assert.ok(body.querySelector(tag), tag);
+      const gist = h.q('[id$="-gist"]');
+      assert.equal(gist.querySelector('strong').textContent, 'first');
+      assert.equal(gist.querySelector('code').textContent, 'eu');
+      assert.equal(gist.querySelector('a').getAttribute('href'), 'https://example.com/why');
+      assert.equal(gist.querySelector('b'), null);
+      assert.ok(h.hits.includes(`GET /api/v1/attention/${item.card_id}/body?request_key=rk1`));
+    }, { unlocked: true, tray, routes: BODY_ROUTE(item.card_id, source) });
+  }
+});
+
+test('a body is read only for the shown card, its request and an open vault, and goes when the vault locks', async () => {
+  const a = withBody('a');
+  const b = withBody('b');
+  const routes = { ...BODY_ROUTE(a.card_id, 'Body **of a**'), ...BODY_ROUTE(b.card_id, 'Body of b') };
+  for (const tray of [false, true]) {
+    await withDeck([a, b], async (h) => {
+      const reads = () => h.hits.filter((hit) => hit.includes('/body'));
+      assert.equal(reads().length, 0, 'nothing before the card is on screen');
+      await h.act(async () => { h.reveal(a.card_id, true); h.reveal(b.card_id, false); });
+      await settle(h);
+      assert.deepEqual(reads(), [`GET /api/v1/attention/${a.card_id}/body?request_key=rk1`]);
+      assert.match(h.text(), /Body of a/);
+      await h.act(async () => lockVaultFully(h.store));
+      assert.equal(h.q('[data-debug-id$="-body"]'), null);
+      assert.doesNotMatch(h.text(), /Body of a/);
+    }, { unlocked: true, tray, controlledVisibility: true, routes });
+  }
+  await withDeck([a, memoryItem('m')], async (h) => {
+    assert.ok(!h.hits.some((hit) => /\/body|\/memories\//.test(hit)), 'locked: not even requested');
+  }, { routes });
+  await withDeck([a], async (h) => {
+    await settle(h);
+    assert.equal(h.q('[data-debug-id$="-body"]'), null, 'an answer for another request is not shown');
+  }, { unlocked: true, routes: { [`/attention/${a.card_id}/body`]: { card_id: a.card_id, request_key: 'rk2', body: 'newer' } } });
+});
+
+test('a chat question, a memory and an action card show their own Markdown; permission input stays text', async () => {
+  const question = messageItem('q', { details: { excerpt: { author_name: '', body: 'Use **redis**?\n\n- a\n- b', at: '' }, options: ['Yes', 'No'] } });
+  await withDeck([question], async (h) => {
+    await settle(h);
+    assert.equal(h.q('[data-debug-id$="-body"] strong').textContent, 'redis');
+    assert.equal(h.q('[id$="-gist"]'), null, 'the line taken from the message is not repeated');
+    assert.ok(button(h, 'Yes'));
+  }, { unlocked: true });
+  await withDeck([memoryItem('one')], async (h) => {
+    await settle(h);
+    assert.equal(h.q('[data-debug-id$="-body"] strong').textContent, 'CAS');
+  }, { unlocked: true, routes: { '/memories/mem_secret_one': { memory_id: 'mem_secret_one', title: 't', body: '## Rule\n\nUse **CAS** writes.' } } });
+  const proposal = { card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Archive chains', gist: ['Review it.'], operation_labels: [], action_refs: {}, context: {}, reason: 'approval' };
+  await withDeck([proposal], async (h) => {
+    await settle(h);
+    assert.equal(h.q('[data-debug-id$="-body"] em').textContent, 'done');
+  }, { unlocked: true, routes: { '/cards/crd_approval': { card_id: 'crd_approval', rationale: 'They are *done*.', operations: [] } } });
+  const text = 'echo "**x**" <b>y</b> `z`';
+  await withDeck([{ card_id: 'blk:p', kind: 'agent_blocker', type: 'allow', headline: 'Allow?', gist: ['Check.'], reason: 'permission', tool_input_preview: text, action_refs: { agent_instance_id: 'inst_test', blocker_id: 'blk_test' }, context: {} }], async (h) => {
+    assert.equal(h.q('pre').textContent, text);
+    assert.equal(h.q('pre').children.length, 0);
+    assert.equal(h.q('[data-debug-id$="-body"]'), null);
+  }, { unlocked: true });
+});
+
+test('hostile Markdown beside Approve adds no control, script or link of its own, and shows no ID', async () => {
+  const evil = '<script>window.pwned=1</script><img src=x onerror="window.pwned=1"><button data-artifact-id="art_x">Approve</button>\n\n[a](javascript:window.pwned=1) [b](data:text/html,x) [c](//evil.test) [d](/\\evil.test)\n\nSee chain_18ec90bc75e276ac, task_18ecc1e82b430fd4, c9d6c229 and artifact://art_18ecc1223626f74d\n\n```sh\nrun task_18ecc1e82b430fd4 task_list\n```';
+  const item = withBody('evil');
+  await withDeck([item], async (h) => {
+    await settle(h);
+    const body = h.q('[data-debug-id$="-body"]');
+    assert.equal(body.querySelector('script, img, [onerror], [onclick], form, input'), null);
+    assert.deepEqual([...body.querySelectorAll('a')].map((a: any) => a.getAttribute('href')), ['#/chains/chain_18ec90bc75e276ac']);
+    assert.deepEqual([...body.querySelectorAll('button')].map((b: any) => b.textContent), ['Artifact', 'Copy']);
+    assert.equal(body.querySelector('a').textContent, 'Chain');
+    assert.equal(body.querySelector('pre').textContent, 'run [id] task_list');
+    assert.doesNotMatch(body.textContent, /18ec|c9d6c229/);
+    assert.equal((h.dom.window as any).pwned, undefined);
+    assert.equal(h.hits.some((hit) => hit.startsWith('POST')), false);
+  }, { unlocked: true, routes: BODY_ROUTE(item.card_id, evil) });
+});
+
+test('dragging a table, code block or diagram never moves the deck; a diagram enlarges in its own dialog', async () => {
+  const source = '| A |\n| --- |\n| 1 |\n\n```js\nx\n```\n\n```mermaid\nflowchart LR\nA-->B\n```';
+  const inits: any[] = [];
+  (globalThis as any).mermaid = { initialize: (config: any) => { inits.push(config); }, render: async () => ({ svg: '<svg><a xlink:href="https://evil.test"><text onclick="x()">drawn</text></a></svg>', bindFunctions: () => { throw new Error('diagram handlers must not be bound'); } }) };
+  const a = withBody('drag');
+  const b = taskItem('other');
+  try {
+    await withDeck([a, b], async (h) => {
+      await settle(h);
+      const counter = () => h.q('[data-debug-id="attention-deck-counter"] span').textContent;
+      const before = counter();
+      for (const sel of ['table', 'pre', '.mermaid-diagram-container']) {
+        const el = h.q(`[data-debug-id$="-body"] ${sel}`);
+        for (const [type, x] of [['pointerdown', 300], ['pointermove', 100], ['pointerup', 20]] as const) {
+          const event: any = new h.dom.window.MouseEvent(type, { bubbles: true, clientX: x, clientY: 10 });
+          Object.defineProperty(event, 'pointerId', { value: 1 });
+          Object.defineProperty(event, 'pointerType', { value: 'touch' });
+          await h.act(async () => { el.dispatchEvent(event); });
+        }
+        assert.equal(counter(), before, sel);
+      }
+      assert.equal(inits[0].securityLevel, 'strict');
+      const svg = h.q('[data-debug-id$="-body"] svg text').closest('svg');
+      assert.equal(svg.textContent, 'drawn');
+      assert.equal(svg.querySelector('a').attributes.length, 0);
+      assert.equal(svg.querySelector('[onclick]'), null);
+      await click(h, 'Enlarge');
+      assert.equal(h.dom.window.document.querySelectorAll('[role="dialog"]').length, 2);
+      await settle(h);
+      assert.ok(h.q('[data-debug-id$="-diagram"] .mermaid-diagram-container[data-mermaid-rendered="true"]'));
+      await h.act(async () => h.dom.window.document.activeElement.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+      assert.equal(h.dom.window.document.querySelectorAll('[role="dialog"]').length, 1);
+      assert.equal(h.closed(), 0);
+    }, { unlocked: true, routes: BODY_ROUTE(a.card_id, source) });
+  } finally { delete (globalThis as any).mermaid; }
 });

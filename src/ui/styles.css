@@ -702,6 +702,89 @@ body {
   display: block;
 }
 
+/* A diagram is agent text: whatever CSS it carries stays inside its own box. */
+.mermaid-diagram-container {
+  contain: layout paint;
+}
+
+/* Markdown in an attention card: 20px lines on every screen, about ten of them,
+   until Show more. A wide block scrolls in place and never pans what is behind it. */
+.attention-markdown .markdown.markdown-compact {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
+.attention-markdown .markdown.markdown-compact > * + * {
+  margin-top: 0.5rem;
+}
+
+.attention-markdown .markdown.markdown-compact > h1 { font-size: 1.0625rem; }
+.attention-markdown .markdown.markdown-compact > h2 { font-size: 1rem; }
+.attention-markdown .markdown.markdown-compact > h3 { font-size: 0.9375rem; }
+.attention-markdown .markdown.markdown-compact > :is(h4, h5, h6) { font-size: 0.875rem; }
+
+.attention-markdown-short {
+  max-height: 12.5rem;
+  overflow: hidden;
+  overflow: clip;
+}
+
+.attention-markdown-short:has(.mermaid-block) {
+  max-height: 18rem;
+}
+
+.attention-markdown a[data-resource-id] {
+  font-family: inherit;
+}
+
+.attention-markdown-cut {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.5rem), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.5rem), transparent);
+}
+
+.attention-markdown :is(.markdown-table, [data-code-block], .mermaid-block) {
+  touch-action: pan-y;
+}
+
+.attention-markdown :is(.markdown-table > .overflow-x-auto, [data-code-block] pre, .mermaid-diagram-container) {
+  overscroll-behavior-x: contain;
+}
+
+.attention-markdown .mermaid-diagram-container svg {
+  max-height: 10rem;
+}
+
+.attention-markdown .mermaid-diagram-container[data-mermaid-rendered="true"] {
+  cursor: zoom-in;
+}
+
+.mermaid-block:not(:has([data-mermaid-rendered="true"])) [data-diagram-enlarge],
+.attention-diagram-large [data-diagram-enlarge] {
+  display: none;
+}
+
+.attention-diagram-large .mermaid-diagram-container svg {
+  width: 100%;
+  max-width: none !important;
+  max-height: 68svh;
+}
+
+/* A phone is no wider than the card: draw it larger and scroll. */
+@media (max-width: 767px) {
+  .attention-diagram-large .mermaid-diagram-container {
+    align-items: flex-start;
+    max-height: 68svh;
+    overflow: auto;
+    justify-content: flex-start;
+  }
+
+  .attention-diagram-large .mermaid-diagram-container svg {
+    width: 200%;
+    max-height: none;
+    flex-shrink: 0;
+  }
+}
+
 .markdown-table-wrap {
   max-width: 100%;
   overflow-x: auto;
