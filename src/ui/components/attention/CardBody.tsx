@@ -11,10 +11,12 @@ import { openArtifactPage } from '../../utils/artifactPage';
 import { decryptEmbeddedVaultTokens, isVaultArmored, maskVaultArmored } from '../../utils/vaultContent';
 import MarkdownBody from '../MarkdownBody';
 import { useDecryptedText } from '../vault';
-import { cardText } from './compactCardModel';
+import { cardText, chatLead } from './compactCardModel';
 
 /** Wide content scrolls on its own; dragging it must never reach the tray's pager. */
 const WIDE = '.markdown-table > .overflow-x-auto, [data-code-block] pre, .mermaid-diagram-container';
+/** A press that moved this far is a drag, not a click. */
+const CLICK_SLOP_PX = 8;
 const once = { subscribe: false } as const;
 
 /** The name behind a resource link, '' when there is none to show. */
@@ -43,8 +45,10 @@ export function followCardLink(event: React.MouseEvent, onNavigate?: () => void)
  * An agent's Markdown inside a card: about ten lines, then Show more. Mount it
  * only for the card being looked at and only while the vault is unlocked.
  */
-export function CardBody({ source, debug, refs, onNavigate }: {
+export function CardBody({ source, afterLead = false, debug, refs, onNavigate }: {
   source: string;
+  /** The card's headline already is the text's first line, when chatLead can take it. */
+  afterLead?: boolean;
   debug: string;
   /** IDs the card itself uses. */
   refs: readonly unknown[];
@@ -57,8 +61,10 @@ export function CardBody({ source, debug, refs, onNavigate }: {
   const [expanded, setExpanded] = useState(false);
   const [overflow, setOverflow] = useState(false);
   const [diagram, setDiagram] = useState('');
+  const press = useRef({ x: 0, y: 0, moved: false });
   const { text, isLocked } = useDecryptedText(source);
   const cardRefs = refs.filter((ref): ref is string => typeof ref === 'string' && ref !== '');
+  const lead = afterLead ? chatLead(text, refs) : null;
 
   useEffect(() => {
     const box = viewport.current;
@@ -95,13 +101,20 @@ export function CardBody({ source, debug, refs, onNavigate }: {
     return () => { current = false; };
   }, [text, dispatch]);
 
-  if (isLocked) return null;
+  if (isLocked || (lead && !lead.rest.trim())) return null;
 
+  const onPointerDown = (event: React.PointerEvent) => { press.current = { x: event.clientX, y: event.clientY, moved: false }; };
+  const onPointerMove = (event: React.PointerEvent) => {
+    const { x, y } = press.current;
+    if (event.buttons && Math.max(Math.abs(event.clientX - x), Math.abs(event.clientY - y)) >= CLICK_SLOP_PX) press.current.moved = true;
+  };
   const onClick = (event: React.MouseEvent) => {
     const target = event.target as HTMLElement;
     if (followCardLink(event, onNavigate)) return;
     const drawn = target.closest('.mermaid-diagram-container[data-mermaid-rendered="true"], [data-diagram-enlarge]');
     if (!drawn || window.getSelection?.()?.isCollapsed === false) return;
+    // Dragging a diagram ends in a click too. A key press (detail 0) and the Enlarge button always open it.
+    if (event.detail > 0 && press.current.moved && !target.closest('[data-diagram-enlarge]')) return;
     setDiagram(target.closest('.mermaid-block')?.getAttribute('data-mermaid-code') || '');
   };
   const onFocus = (event: React.FocusEvent) => {
@@ -111,9 +124,9 @@ export function CardBody({ source, debug, refs, onNavigate }: {
 
   return (
     <div data-debug-id={`${debug}-body`}>
-      <div ref={viewport} id={`${debug}-body-text`} data-card-text onClick={onClick} onFocus={onFocus}
+      <div ref={viewport} id={`${debug}-body-text`} data-card-text onPointerDown={onPointerDown} onPointerMove={onPointerMove} onClick={onClick} onFocus={onFocus}
         className={`attention-markdown select-text ${expanded ? '' : 'attention-markdown-short'} ${overflow && !expanded ? 'attention-markdown-cut' : ''}`}>
-        <div ref={content}><MarkdownBody source={text} compact copyAll={false} cardRefs={cardRefs} onArtifactClick={openArtifactPage} /></div>
+        <div ref={content}><MarkdownBody source={lead ? lead.rest : text} compact copyAll={false} cardRefs={cardRefs} onArtifactClick={openArtifactPage} /></div>
       </div>
       {overflow || expanded ? <Button size="sm" variant="ghost" data-debug-id={`${debug}-body-toggle`}
         aria-expanded={expanded} aria-controls={`${debug}-body-text`} onClick={() => setExpanded(!expanded)}>{expanded ? 'Show less' : 'Show more'}</Button> : null}
