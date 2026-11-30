@@ -73,6 +73,23 @@ legacy_runtime :: proc(f: domain.Task_Chain_Fleet, bridge_id: string) -> domain.
 	return {f.provider, domain.profile_effective_id(f.provider, f.provider_profile), f.model}
 }
 
+// Whether saving a fleet row changes the legacy runtime it gives any bridge.
+// Pinning a bridge to what it already resolved to is not a change.
+legacy_runtime_changed :: proc(before, after: domain.Task_Chain_Fleet) -> bool {
+	base :: proc(f: domain.Task_Chain_Fleet) -> domain.Fleet_Runtime {
+		return {f.provider, domain.profile_effective_id(f.provider, f.provider_profile), f.model}
+	}
+	if !domain.fleet_runtime_equal(base(before), base(after)) do return true
+	if before.bridge_models_json == after.bridge_models_json do return false
+	for text in ([]string{before.bridge_models_json, after.bridge_models_json}) {
+		if text == "" do continue
+		entries: map[string]domain.Fleet_Bridge_Model
+		if json.unmarshal_string(text, &entries, allocator = context.temp_allocator) != nil do return true
+		for bridge_id in entries do if !domain.fleet_runtime_equal(legacy_runtime(before, bridge_id), legacy_runtime(after, bridge_id)) do return true
+	}
+	return false
+}
+
 // F2 calls validate + save inside its Apply UOW together with application/target
 // records. This layer performs no lifecycle actions and creates no network calls.
 validate :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string, draft: domain.Fleet_Settings_Draft) -> domain.Domain_Error {
@@ -115,15 +132,21 @@ managed_error :: proc() -> domain.Domain_Error {
 	return domain.domain_error(.Conflict, "Runtime is managed by bridge Fleet settings; edit Home Fleet for this bridge", `{"code":"fleet_runtime_managed"}`)
 }
 
+// A bridge is managed from its first Fleet Apply on.
+bridge_managed :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string) -> (bool, domain.Domain_Error) {
+	snapshot, err := iface.fleet_settings_get(s.bridges, owner, bridge_id)
+	if err.code != .None do return false, err
+	defer domain.fleet_settings_destroy(snapshot)
+	return snapshot.revision > 0, {}
+}
+
 owner_has_managed_bridge :: proc(s: ^Service, owner: domain.User_ID) -> (bool, domain.Domain_Error) {
 	bridges, err := iface.bridge_list_by_owner(s.bridges, owner)
 	if err.code != .None do return false, err
 	defer {for &b in bridges do domain.bridge_destroy(&b); delete(bridges)}
 	for b in bridges {
-		snapshot, e := iface.fleet_settings_get(s.bridges, owner, b.bridge_id)
+		managed, e := bridge_managed(s, owner, b.bridge_id)
 		if e.code != .None do return false, e
-		managed := snapshot.revision > 0
-		domain.fleet_settings_destroy(snapshot)
 		if managed do return true, {}
 	}
 	return false, {}
@@ -136,10 +159,8 @@ guard_legacy_write :: proc(s: ^Service, owner: domain.User_ID, before, after: do
 	if err.code != .None do return err
 	defer {for &b in bridges do domain.bridge_destroy(&b); delete(bridges)}
 	for b in bridges {
-		snapshot, e := iface.fleet_settings_get(s.bridges, owner, b.bridge_id)
+		managed, e := bridge_managed(s, owner, b.bridge_id)
 		if e.code != .None do return e
-		managed := snapshot.revision > 0
-		domain.fleet_settings_destroy(snapshot)
 		if !managed do continue
 		if before.provider != after.provider || before.model != after.model || domain.profile_effective_id(before.provider, before.provider_profile) != domain.profile_effective_id(after.provider, after.provider_profile) do return managed_error()
 		if !domain.fleet_runtime_equal(legacy_runtime(before, b.bridge_id), legacy_runtime(after, b.bridge_id)) do return managed_error()

@@ -96,7 +96,7 @@ test_mcp_resource_native_lifecycle_approval_paging_and_retries :: proc(t:^testin
 	mcp_task_test_fixture(t,#load("../../../tests/fixtures/mcp_resources_v2.json",string),true,false,true)
 }
 
-mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bool=false,resources:bool=false,artifacts:bool=false,messages:bool=false,message_device:bool=false,chain_creation:bool=false,fleet_mode:bool=false,fleet_lifecycle:bool=false,chain_updates:bool=false) {
+mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bool=false,resources:bool=false,artifacts:bool=false,messages:bool=false,message_device:bool=false,chain_creation:bool=false,fleet_mode:bool=false,fleet_lifecycle:bool=false,chain_updates:bool=false,fleet_staffing:bool=false) {
 	context.allocator=context.temp_allocator
 	g:=new(App_Graph,context.temp_allocator)
 	v:MCP_Task_Test_Vector
@@ -196,6 +196,7 @@ mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bo
 	headers:=[]contracts.HTTP_Header{{"Authorization",strings.concatenate({"Bearer ",var_tokens.access_token},context.temp_allocator)},{"Content-Type","application/json"}}
 	if catalog {
 		mcp_task_test_placement(t,g,&h,headers,view)
+		if fleet_staffing {mcp_fleet_staffing_test(t,g,&h,headers,view);return}
 		if fleet_mode {
 			h.fleet=mcp_fleet_call
 			if fleet_lifecycle {mcp_fleet_lifecycle_test(t,g,&h,headers,view)}

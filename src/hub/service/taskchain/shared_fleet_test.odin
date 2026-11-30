@@ -95,3 +95,41 @@ test_fleet_row_runtime_edit_updates_existing_managed_instances :: proc(t: ^testi
 	testing.expect_value(t, err.code, domain.Error_Code.None)
 	model, _ = model_of(&f, "row_managed"); testing.expect_value(t, model, "claude-fable-5-1")
 }
+
+// A row keeps its legacy runtime as audit data after a bridge's first Apply. That
+// data neither blocks staffing writes nor counts as a runtime change, and a
+// bridge without Fleet settings still has its own selection checked.
+@(test)
+test_shared_fleet_audit_runtime_does_not_block_staffing :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Brief_Contract_Fixture
+	if !brief_contract_open(t, &f, "shared_fleet_audit") do return
+	defer brief_contract_close(&f)
+	bi: sqlite.Bridge_Repo_SQLite
+	br := sqlite.new_bridge_repository(&bi, &f.conn)
+	pi: sqlite.Provider_Repo_SQLite
+	providers := sqlite.new_provider_repository(&pi, &f.conn)
+	for id in ([]string{"managed", "plain"}) do _, _, _ = iface.bridge_save_bridge(&br, {bridge_id=id, owner_user_id="owner", created_at="now", updated_at="now"})
+	as := agent.new_agent_service(&f.agents, &br, &f.clock, &f.ids)
+	as.taskchains = &f.repo
+	as.providers = &providers
+	legacy := domain.Task_Chain_Fleet{task_chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, idle_ttl_seconds=600, provider="claude", provider_profile="retired-profile", model="retired", bridge_id="plain", bridge_models_json=`{"managed":{"provider":"claude","model":"retired"}}`, created_at="now", updated_at="now"}
+	_, uerr := iface.taskchain_upsert_fleet(&f.repo, legacy)
+	testing.expect_value(t, uerr.code, domain.Error_Code.None)
+	_, saved, serr := iface.fleet_settings_save(&br, "owner", "managed", {default_runtime={"claude","claude","claude-opus-5-5"}})
+	if !testing.expect(t, saved && serr.code == .None) do return
+	f.svc.agent_service = &as
+	bridge := "managed"
+	change: Fleet_Row_Change
+	row, err := upsert_fleet_impl(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2, bridge_id=&bridge, bridge_models_json=`{"managed":{"provider":"claude","model":"retired","provider_profile":"claude"}}`}, &change)
+	testing.expectf(t, err.code == .None && row.capacity == 2 && row.bridge_id == "managed" && row.provider_profile == "retired-profile", "%s", err.message)
+	testing.expect(t, !change.changed, "the same runtime written differently is not a change")
+	// Changing audit data is still refused; so is an unavailable selection elsewhere.
+	_, err = upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2, bridge_models_json=`{"managed":{"provider":"claude","model":"other"}}`})
+	testing.expect(t, err.code == .Conflict && strings.contains(err.details_json, "fleet_runtime_managed"))
+	_, err = upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2, bridge_models_json=`{"managed":{"provider":"claude","model":"retired"},"plain":{"provider":"claude","model":"retired"}}`})
+	testing.expect(t, err.code != .None)
+	bridge = "plain"
+	_, err = upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2, bridge_id=&bridge})
+	testing.expect(t, err.code != .None, "the row profile would launch on a bridge without Fleet settings")
+}

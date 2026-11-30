@@ -93,6 +93,7 @@ mcp_task_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,vie
 	if tool=="chains.configure" && mcp.task_argument_present(args,"roles") do return mcp_tool_result(id,"fleet_roles_removed",true)
 	profile:=args.provider_profile;if profile=="" do profile=args.provider
 	command.fleet={chain_id=command.chain_id,agent_id=args.agent_id,bridge_id=bridge,provider=args.provider,model=args.model,provider_profile=profile,has_provider_profile=true,capacity=capacity}
+	for key in ([]string{"provider","model","provider_profile"}) do if mcp.task_argument_present(args,key) do command.fleet.has_runtime=true
 	// chains.configure `paused` (REQ-SCHED-2) is saved in the same row write.
 	if mcp.task_argument_present(args,"paused") {paused:=new(bool,context.temp_allocator);paused^=args.paused;command.fleet.paused=paused}
 	command.caps={max_parallel=args.max_parallel,has_max_parallel=mcp.task_argument_present(args,"max_parallel"),review_reserve=args.review_reserve,has_review_reserve=mcp.task_argument_present(args,"review_reserve")}

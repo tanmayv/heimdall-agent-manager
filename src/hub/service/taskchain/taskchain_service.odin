@@ -2055,6 +2055,8 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	defer delete(prior)
 	existing := domain.Task_Chain_Fleet{}
 	for row in prior { if row.agent_id == trimmed_agent { existing = row; break } }
+	// Runtime kept from the stored row because the caller sent none.
+	runtime_preserved := false
 	if service.agent_service != nil {
 		s := agent.fleet_service(service.agent_service)
 		candidate := existing
@@ -2067,6 +2069,7 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 			managed, e := fleet_settings.owner_has_managed_bridge(&s, chain.owner_user_id)
 			if e.code != .None do return {}, e
 			if managed {
+				runtime_preserved = true
 				input.provider, input.provider_profile, input.model = existing.provider, existing.provider_profile, existing.model
 				candidate.provider, candidate.provider_profile, candidate.model = existing.provider, existing.provider_profile, existing.model
 			}
@@ -2084,6 +2087,12 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 			bridge, found, _ := iface.bridge_get_bridge(service.agent_service.bridges, bridge_id)
 			if !found || bridge.owner_user_id != chain.owner_user_id do return {}, domain.domain_error(.Not_Found, "bridge not found")
 			if selection.provider == "" || selection.model == "" do return {}, domain.domain_error(.Validation_Failed, "bridge provider and model are required")
+			// On a managed bridge the entry never launches; guard_legacy_write
+			// already refused any change to it.
+			s := agent.fleet_service(service.agent_service)
+			managed, managed_err := fleet_settings.bridge_managed(&s, chain.owner_user_id, bridge_id)
+			if managed_err.code != .None do return {}, managed_err
+			if managed do continue
 			_, valid, validation_err := agent.validate_provider_model_intersection(service.agent_service, bridge_id, selection.provider, selection.model,selection.provider_profile)
 			if !valid do return {}, validation_err
 		}
@@ -2096,7 +2105,18 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
  profile_id:=input.provider_profile
  if profile_id=="" && !input.has_provider_profile && input.provider==existing.provider do profile_id=existing.provider_profile
  if profile_id!="" && input.provider=="" do return {},domain.domain_error(.Validation_Failed,"profile requires a provider")
- if profile_id!="" && profile_id!=input.provider && bridge_id!="" && service.agent_service!=nil {
+ // A preserved row profile that the target bridge does not launch is not checked
+ // there: a managed bridge uses shared policy, a bridge_models entry its own.
+ profile_unused:=false
+ if runtime_preserved && bridge_id!="" {
+  s:=agent.fleet_service(service.agent_service)
+  managed,managed_err:=fleet_settings.bridge_managed(&s,chain.owner_user_id,bridge_id)
+  if managed_err.code!=.None do return {},managed_err
+  entries:map[string]domain.Fleet_Bridge_Model
+  if bridge_models!="" do _=json.unmarshal_string(bridge_models,&entries,allocator=context.temp_allocator)
+  profile_unused=managed || bridge_id in entries
+ }
+ if profile_id!="" && profile_id!=input.provider && bridge_id!="" && service.agent_service!=nil && !profile_unused {
   if e:=provider_service.validate_profile(service.agent_service.providers,bridge_id,input.provider,profile_id);e.code!=.None do return {},e
  }
 	now := platform.clock_now(service.clock)
@@ -2124,9 +2144,7 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	// review gates and ready tasks against the new row.
 	if runtime_change != nil {
 		runtime_change.owner = string(chain.owner_user_id)
-		runtime_change.changed = existing.provider != saved.provider || existing.model != saved.model ||
-			domain.profile_effective_id(existing.provider, existing.provider_profile) != domain.profile_effective_id(saved.provider, saved.provider_profile) ||
-			existing.bridge_models_json != saved.bridge_models_json
+		runtime_change.changed = fleet_settings.legacy_runtime_changed(existing, saved)
 	}
 	if service.engine != nil {
 		if eerr:=taskv2.fleet_changed(service.engine,chain,trimmed_agent);eerr.code!=.None do return {},eerr

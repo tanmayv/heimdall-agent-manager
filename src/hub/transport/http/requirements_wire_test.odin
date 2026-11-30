@@ -122,4 +122,12 @@ test_mcp_chains_configure_paused_and_roles_arguments :: proc(t: ^testing.T) {
     base["roles"]=json.Array{json.String("worker")}
     roles,rok:=mcp_task_write_arguments("chains.configure",base)
     testing.expect(t,rok && mcp.task_argument_present(roles.task_write,"roles"),"roles parses so the mutation refuses it by name")
+    // The bridge's Fleet settings decide about the runtime, so it parses without;
+    // the agent and bridge stay required.
+    for key in ([]string{"roles","provider","model"}) do delete_key(&base,key)
+    staffing,sok:=mcp_task_write_arguments("chains.configure",base)
+    testing.expect(t,sok && !mcp.task_argument_present(staffing.task_write,"provider"))
+    delete_key(&base,"bridge_id")
+    _,unplaced:=mcp_task_write_arguments("chains.configure",base)
+    testing.expect(t,!unplaced,"bridge_id is required")
 }

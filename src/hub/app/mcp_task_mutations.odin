@@ -10,6 +10,7 @@ import vd "odin_test:hub/service/vault_directory"
 import tc "odin_test:hub/service/taskchain"
 import tv2 "odin_test:hub/service/taskv2"
 import agent "odin_test:hub/service/agent"
+import fleet_settings "odin_test:hub/service/fleet_settings"
 import contracts "odin_test:contracts"
 
 mcp_task_write_check :: proc(g:^App_Graph,raw:string,view:mcp.Access_View,tool:string)->string {
@@ -26,8 +27,9 @@ mcp_task_error :: proc(err:domain.Domain_Error)->string {
 	case .None:return ""
 	case .Not_Found,.Forbidden:return "not_found"
 	case .Conflict:
-		// Chain completion refusals name what to refresh or resolve.
-		for code in ([]string{"work_changed","chain_incomplete"}) {
+		// Chain completion refusals name what to refresh or resolve; a managed
+		// runtime names where it is edited (fleet.apply).
+		for code in ([]string{"work_changed","chain_incomplete","fleet_runtime_managed"}) {
 			if strings.contains(err.details_json,strings.concatenate({`"code":"`,code,`"`},context.temp_allocator)) do return code
 		}
 		return "conflict"
@@ -41,6 +43,83 @@ mcp_task_error :: proc(err:domain.Domain_Error)->string {
 		return "invalid_arguments"
 	case:return "request_failed"
 	}
+}
+
+// The shared runtime of an agent on a bridge with Fleet settings; found=false on
+// a bridge without them. Reads only local settings, inside the caller's write
+// transaction. The caller owns the runtime strings.
+mcp_shared_runtime :: proc(g:^App_Graph,owner:domain.User_ID,agent_id,bridge_id:string)->(runtime:domain.Fleet_Runtime,found:bool,code:string) {
+	if g.taskchains.agent_service==nil do return {},false,"provider_unavailable"
+	s:=agent.fleet_service(g.taskchains.agent_service)
+	resolved,err:=fleet_settings.resolve(&s,owner,bridge_id,agent_id,{},catalog_fallback=false)
+	if err.code!=.None do return {},false,"request_failed"
+	if resolved.revision==0 {domain.fleet_runtime_destroy(resolved.runtime);return {},false,""}
+	return resolved.runtime,true,""
+}
+
+mcp_runtime_launchable :: proc(g:^App_Graph,owner:domain.User_ID,agent_id,bridge_id:string,r:domain.Fleet_Runtime)->bool {
+	_,valid,_:=agent.resolve_provider_model(g.taskchains.agent_service,mcp.control_auth(string(owner)),agent_id,bridge_id,{provider=r.provider,model=r.model,provider_profile=r.provider_profile})
+	return valid
+}
+
+// Action fleet: staff an agent on an explicit bridge. A bridge with Fleet
+// settings takes staffing only and launches its shared runtime; any other bridge
+// needs its own provider and model.
+mcp_configure_fleet :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:contracts.Auth_Context,chain:domain.Task_Chain,input:tc.Upsert_Fleet_Input)->string {
+	owner:=chain.owner_user_id
+	a,exists,aerr:=iface.agent_get(&g.repos.agents,input.agent_id)
+	if !exists || aerr.code!=.None || a.owner_user_id!=owner do return "not_found"
+	if a.state!=.Active do return "agent_archived"
+	if input.bridge_id==nil do return "placement_required"
+	b,bridge_exists,berr:=iface.bridge_get_bridge(&g.repos.bridges,input.bridge_id^)
+	if !bridge_exists || berr.code!=.None || b.owner_user_id!=owner do return "not_found"
+	if b.status!=.Online || b.plan_disabled_at!="" || b.enrollment_pending_until!="" do return "bridge_offline"
+	runtime,managed,code:=mcp_shared_runtime(g,owner,input.agent_id,b.bridge_id)
+	if code!="" do return code
+	defer if managed do domain.fleet_runtime_destroy(runtime)
+	if managed && input.has_runtime do return "fleet_runtime_managed"
+	if !managed {
+		if input.provider=="" || input.model=="" do return "placement_configuration_required"
+		runtime={input.provider,input.provider_profile,input.model}
+	}
+	if !mcp_runtime_launchable(g,owner,input.agent_id,b.bridge_id,runtime) do return "provider_unavailable"
+	settings:=agent.fleet_service(g.taskchains.agent_service)
+	prior,perr:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain.chain_id,owner)
+	if perr.code!=.None do return "request_failed"
+	selections:=make(map[string]domain.Fleet_Bridge_Model,context.temp_allocator)
+	pinned:=false
+	for row in prior do if row.agent_id==input.agent_id {
+		if row.bridge_models_json!="" && json.unmarshal_string(row.bridge_models_json,&selections,.JSON,context.temp_allocator)!=nil do return "request_failed"
+		// The row moves to another bridge: keep the one it leaves selected. A
+		// managed bridge needs no selection of its own.
+		if row.bridge_id!="" && row.bridge_id!=b.bridge_id && row.provider!="" && row.model!="" {
+			if _,present:=selections[row.bridge_id];!present {
+				left_managed,serr:=fleet_settings.bridge_managed(&settings,owner,row.bridge_id)
+				// A bridge that no longer exists leaves no selection to keep.
+				if serr.code==.Not_Found do continue
+				if serr.code!=.None do return "request_failed"
+				if !left_managed {selections[row.bridge_id]={provider=row.provider,model=row.model,provider_profile=row.provider_profile};pinned=true}
+			}
+		}
+	}
+	fleet:=input
+	if !managed {selections[b.bridge_id]={provider=runtime.provider,model=runtime.model,provider_profile=runtime.provider_profile};pinned=true}
+	if pinned {
+		encoded,eerr:=json.marshal(selections,allocator=context.temp_allocator)
+		if eerr!=nil do return "request_failed"
+		fleet.bridge_models_json=string(encoded)
+	}
+	// The row's own runtime reaches every bridge without a selection, so native
+	// refuses to change it once any owned bridge is managed. Send none: native
+	// keeps the stored one and this bridge's selection carries the new runtime.
+	shared,oerr:=fleet_settings.owner_has_managed_bridge(&settings,owner)
+	if oerr.code!=.None do return "request_failed"
+	if shared {
+		fleet.provider="";fleet.model="";fleet.provider_profile=""
+		fleet.has_runtime=false;fleet.has_provider_profile=false
+	}
+	_,err:=tc.upsert_fleet(chains,principal,fleet)
+	return mcp_task_error(err)
 }
 
 // Explicit fleet placement prevents a selected agent/machine from silently
@@ -57,6 +136,15 @@ mcp_task_target :: proc(g:^App_Graph,owner:domain.User_ID,chain:domain.Task_Chai
 	rows,rerr:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain,owner)
 	if rerr.code!=.None do return "request_failed"
 	for row in rows do if row.agent_id==agent_id {
+		// With Fleet settings, staffing on the chain is enough: the shared policy
+		// names the runtime on that bridge.
+		shared,managed,code:=mcp_shared_runtime(g,owner,agent_id,bridge_id)
+		if code!="" do return code
+		if managed {
+			defer domain.fleet_runtime_destroy(shared)
+			if !mcp_runtime_launchable(g,owner,agent_id,bridge_id,shared) do return "provider_unavailable"
+			return ""
+		}
 		explicit:=row.bridge_id==bridge_id
 		if row.bridge_models_json!="" {
 			entries:map[string]domain.Fleet_Bridge_Model
@@ -66,9 +154,7 @@ mcp_task_target :: proc(g:^App_Graph,owner:domain.User_ID,chain:domain.Task_Chai
 		provider,model:=tc.fleet_model_on_bridge(row,bridge_id)
 		profile:=tc.fleet_profile_on_bridge(row,bridge_id)
 		if !explicit || provider=="" || model=="" do return "placement_configuration_required"
-		if g.taskchains.agent_service==nil do return "provider_unavailable"
-		_,valid,_:=agent.resolve_provider_model(g.taskchains.agent_service,mcp.control_auth(string(owner)),agent_id,bridge_id,{provider=provider,model=model,provider_profile=profile})
-		if !valid do return "provider_unavailable"
+		if !mcp_runtime_launchable(g,owner,agent_id,bridge_id,{provider,profile,model}) do return "provider_unavailable"
 		return ""
 	}
 	return "placement_configuration_required"
@@ -190,30 +276,8 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 			for task in tasks do if code:=mcp_task_stored_target(g,task);code!="" do return "",code
 			_,ok,operation_err=tc.publish_chain(&chains,principal,chain.chain_id)
 		case "fleet":
-			prior,perr:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain.chain_id,chain.owner_user_id)
-			if perr.code!=.None do return "","request_failed"
-			selections:=make(map[string]domain.Fleet_Bridge_Model,context.temp_allocator)
-			for row in prior do if row.agent_id==command.fleet.agent_id {
-				if row.bridge_models_json!="" && json.unmarshal_string(row.bridge_models_json,&selections,.JSON,context.temp_allocator)!=nil do return "","request_failed"
-				if row.bridge_id!="" && row.provider!="" && row.model!="" {
-					if _,present:=selections[row.bridge_id];!present do selections[row.bridge_id]={provider=row.provider,model=row.model,provider_profile=row.provider_profile}
-				}
-			}
-			a,exists,aerr:=iface.agent_get(&g.repos.agents,command.fleet.agent_id)
-			if !exists || aerr.code!=.None || a.owner_user_id!=chain.owner_user_id do return "","not_found"
-			if a.state!=.Active do return "","agent_archived"
-			if command.fleet.bridge_id==nil do return "","placement_required"
-			b,bridge_exists,berr:=iface.bridge_get_bridge(&g.repos.bridges,command.fleet.bridge_id^)
-			if !bridge_exists || berr.code!=.None || b.owner_user_id!=chain.owner_user_id do return "","not_found"
-			if b.status!=.Online || b.plan_disabled_at!="" || b.enrollment_pending_until!="" do return "","bridge_offline"
-			if g.taskchains.agent_service==nil do return "","provider_unavailable"
-			_,valid,_:=agent.resolve_provider_model(g.taskchains.agent_service,principal,command.fleet.agent_id,b.bridge_id,{provider=command.fleet.provider,model=command.fleet.model,provider_profile=command.fleet.provider_profile})
-			if !valid do return "","provider_unavailable"
-			selections[b.bridge_id]={provider=command.fleet.provider,model=command.fleet.model,provider_profile=command.fleet.provider_profile}
-			encoded,eerr:=json.marshal(selections,allocator=context.temp_allocator)
-			if eerr!=nil do return "","request_failed"
-			fleet:=command.fleet;fleet.bridge_models_json=string(encoded)
-			_,operation_err=tc.upsert_fleet(&chains,principal,fleet);ok=operation_err.code==.None
+			if code:=mcp_configure_fleet(g,&chains,principal,chain,command.fleet);code!="" do return "",code
+			ok=true
 		case "caps":
 			// Chain cap (REQ-SCHED-34); the service validates the ranges.
 			if !command.caps.has_max_parallel && !command.caps.has_review_reserve do return "","invalid_arguments"

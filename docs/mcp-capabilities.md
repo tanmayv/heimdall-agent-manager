@@ -509,12 +509,24 @@ and the call returns `decryption_unavailable`.
 since a draft chain's status is `active`. A device older than this field omits it.
 
 To offload work, configure chain staffing with `chains.configure` action `fleet`,
-an owned durable `agent_id` and explicit owned online `bridge_id`. On a bridge
-with shared Fleet policy, omit provider/profile/model and `bridge_models` runtime
-fields: runtime changes through this compatibility surface return
-`fleet_runtime_managed`. Set shared runtime with `fleet.apply`; precedence is
-bridge-agent override, bridge default, then legacy chain selection only until
-that bridge's first Apply, then catalog fallback for missing legacy values.
+an owned durable `agent_id` and explicit owned online `bridge_id`. The bridge
+decides about the runtime fields `provider`, `model` and `provider_profile`:
+
+- On a bridge with shared Fleet policy (after its first `fleet.apply`), omit them.
+  Sending any of them returns `fleet_runtime_managed` and changes nothing. The
+  shared runtime must be launchable there, else `provider_unavailable`. A fleet row
+  for the agent is then enough for tasks on that bridge.
+- On any other bridge, `provider` and `model` are required
+  (`placement_configuration_required`) and must be supported
+  (`provider_unavailable`).
+
+An owner can have both kinds. A write for a bridge without shared policy then sets
+only that bridge's own selection; the row's common runtime stays as stored, because
+it would also reach managed bridges. Moving a row to another bridge keeps the
+selection of an unmanaged bridge it leaves. Set shared runtime with `fleet.apply`;
+precedence is bridge-agent override, bridge default, then legacy chain selection
+only until that bridge's first Apply, then catalog fallback for missing legacy
+values.
 Then create the task with matching
 `assignee_agent_id` and `bridge_id`. A draft chain retains draft tasks; publishing
 the chain through action `publish` validates briefs and activates native

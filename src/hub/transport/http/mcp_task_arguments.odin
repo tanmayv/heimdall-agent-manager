@@ -77,7 +77,9 @@ mcp_task_write_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arg
 			if !has_caps do return {},false
 			for key in obj do if key!="chain_id" && key!="request_id" && key!="expected_revision" && key!="action" && key!="max_parallel" && key!="review_reserve" do return {},false
 		}
-		if args.action=="fleet" && (args.agent_id=="" || args.bridge_id=="" || args.provider=="" || args.model=="") do return {},false
+		// Whether provider/model are required or refused depends on the bridge's
+		// Fleet settings, which the mutation reads in its transaction.
+		if args.action=="fleet" && (args.agent_id=="" || args.bridge_id=="") do return {},false
 		if args.action=="publish" && len(obj)!=4 do return {},false
 	}
 	if tool=="chains.update" {
