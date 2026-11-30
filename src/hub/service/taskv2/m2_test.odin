@@ -121,6 +121,9 @@ test_review_gate_strict_and_request_changes_user_approval :: proc(t: ^testing.T)
 	confirm_holder(fx, "inst_w1")
 	_, s2ok, _ := lease_submit(&fx.svc, inst_auth("inst_w1"), Submit_Input{summary = "v2", vcs_json = `{"head":"h2","dirty":false}`})
 	testing.expect(t, s2ok, "submit attempt 2")
+	// r1 was stopped after its attempt-1 approval; the bridge confirms that
+	// stop before r1's next generation takes the re-review.
+	testing.expect_value(t, confirm_pending_stops(fx, chain), 1)
 	_, ra, _ := review_post(&fx.svc, inst_auth("inst_r1"), Review_Input{verdict = "approve"})
 	_, rb, _ := review_post(&fx.svc, inst_auth("inst_r2"), Review_Input{verdict = "approve"})
 	testing.expect(t, ra && rb, "both reviewers approve attempt 2")
@@ -448,6 +451,9 @@ test_m3_r1_r2_r3_end_to_end :: proc(t: ^testing.T) {
 	if merge_ok do merge_ok, merge_err = after_chain_change(&fx.svc, &merge_uow, chain.chain_id, "u1", .Task_Updated)
 	_, _ = end_uow(&fx.svc, &merge_uow, merge_ok)
 	if !testing.expect(t, merge_ok, merge_err.message) do return
+	// t_base's completion stopped the worker; once the bridge confirms that
+	// stop, the worker's next generation takes t_indep.
+	testing.expect_value(t, confirm_pending_stops(fx, chain), 1)
 	art_f, has_art := get_facet(&fx.svc, t_base, 1, FACET_ARTIFACTS)
 	testing.expect(t, has_art && strings.contains(art_f.body_json, `"label":"Report"`) && strings.contains(art_f.body_json, `"preview_port"`), "artifacts facet stored with {kind, ref, label}")
 	rt_after, _ := get_facet(&fx.svc, t_base, 1, FACET_RUNTIME)
@@ -610,6 +616,9 @@ test_pack_full_sections_and_field_safe_cap :: proc(t: ^testing.T) {
 		vcs_json    = `{"head":"111aaaa","dirty":false}`,
 	})
 	testing.expect(t, sok_up, "t_up done")
+	// t_up's completion stopped the worker; the bridge confirms that stop
+	// before the worker's next generation takes task_pf.
+	testing.expect_value(t, confirm_pending_stops(fx, chain), 1)
 	up_evs, _ := iface.taskchain_list_events_by_task(&fx.repo, t_up.task_id, "u1")
 	ev_ref := fmt.tprintf("#%d", up_evs[0].event_id)
 

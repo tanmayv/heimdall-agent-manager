@@ -518,7 +518,7 @@ bridge_pty_host_spawn :: proc(socket: string, req: Pty_Host_Spawn_Request) -> (i
 bridge_pty_host_spawn_detailed :: proc(socket: string, req: Pty_Host_Spawn_Request) -> (pid: i32, ok: bool, err_msg: string) {
 	if !pty_host_spawn_enter() do return 0, false, strings.clone(PTY_HOST_SPAWN_GATE_REFUSAL)
 	defer pty_host_spawn_leave()
-	frame := pty_host_encode_spawn(req)
+	frame := pty_host_encode_spawn(bridge_scope_spawn_request(req))
 	defer delete(frame)
 	for attempt in 1..=PTY_HOST_SPAWN_MAX_ATTEMPTS {
 		reply, rok := pty_host_request(socket, frame)

@@ -13,7 +13,7 @@ import auth_service "odin_test:hub/service/auth"
 // `acp_delivery` on a user_to_agent message of an ACP instance. Omitted for
 // PTY/non-ACP rows, which keep today's read_at semantics. For ACP rows the
 // legacy read_at is bridge admission only; `status` is the authoritative path
-// sent -> queued -> delivered -> read.
+// sent -> queued -> read (sent into a turn, or read by the agent).
 write_acp_delivery_json :: proc(b: ^strings.Builder, m: domain.Chat_Message, svc: ^content.Content_Service) {
     if svc == nil || svc.content == nil || svc.content.get_input_delivery == nil || m.direction != "user_to_agent" do return
     row, found, _ := iface.content_get_input_delivery(svc.content, m.message_id)

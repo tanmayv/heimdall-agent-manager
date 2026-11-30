@@ -456,6 +456,7 @@ in
             Restart     = "on-failure";
             RestartSec  = "5s";
             KillMode    = "process";
+            OOMPolicy   = "continue";
           };
           Install.WantedBy = [ "default.target" ];
         };

@@ -5,7 +5,7 @@ import { formatMessageTimestamp } from '../chat/formatMessageTimestamp';
 import { ComposerAttachmentTray } from '../chat/ComposerAttachmentTray';
 import { useComposerAttachments } from '../chat/useComposerAttachments';
 import { VoiceRecorderPanel, useVoiceMessage } from '../chat/VoiceRecorderPanel';
-import { hasLiveAgentOutput, selectAgentOutputTurns } from '../../store/agentOutputSlice';
+import { agentRepliesLoaded, hasLiveAgentOutput, newestAgentReplyId, selectAgentOutputTurns } from '../../store/agentOutputSlice';
 import AgentOutputBlocks from '../chat/AgentOutputBlocks';
 import React, {
   type FormEvent,
@@ -1545,6 +1545,12 @@ export function AgentChatPane({
 
   // G12: streamed output for this conversation, UI memory only.
   const agentOutputTurns = useSelector((state: any) => selectAgentOutputTurns(state, conversationId));
+  // A reply missed while disconnected shows up only in the refetched newest page.
+  // currentData: never the previous conversation's page.
+  const newestReplyId = newestAgentReplyId(messagesQuery.currentData?.messages || []);
+  useEffect(() => {
+    if (conversationId && newestReplyId) dispatch(agentRepliesLoaded({ conversationId, newestReplyId }));
+  }, [dispatch, conversationId, newestReplyId]);
   const activeVaultKey = useSelector(selectActiveVaultKey);
   const hasLockedVaultMessages = useMemo(
     () =>

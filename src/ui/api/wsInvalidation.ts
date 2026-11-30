@@ -640,7 +640,7 @@ function handleChatEvent(dispatch: any, payload: any, ctx: WsCtx) {
   const isStatusOnlyEvent = !message && (direction === 'read' || direction === 'delivered' || direction === 'delivery_failed' || payload.event === 'messages_read');
 
   // G12: an agent message is its reply; earlier finished streamed turns go.
-  if (conversationId && direction === 'agent_to_user' && !isStatusOnlyEvent) dispatch(agentReplyReceived({ conversationId }));
+  if (conversationId && direction === 'agent_to_user' && !isStatusOnlyEvent) dispatch(agentReplyReceived({ conversationId, messageId: String(payload.message_id || payload.fetch_id || payload.message?.message_id || '') }));
   // ACP delivery evidence (docs/acp-send-now.md): queued/delivered/read and batch state
   // changed. Only the conversation's newest page and its Send now state refetch; no new
   // message exists, so the sidebar, options and chain views stay as they are.

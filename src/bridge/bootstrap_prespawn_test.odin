@@ -102,8 +102,10 @@ bridge_prespawn_env_has_all_heimdall_vars :: proc(t: ^testing.T) {
 	env := bridge_prespawn_env("/tmp/run/inst_abc", "unix:/tmp/bridge.sock", "hlat_tok_1", "inst_abc")
 	defer { for e in env do delete(e); delete(env) }
 
+	// 4 HEIMDALL_* entries, the browser profile and the CDP port (always
+	// present, empty when no stream port is known; added by 8dca4a7d).
 	when ODIN_OS == .Linux {
-		expected := 5
+		expected := 6
 		for name in BRIDGE_BROWSER_SESSION_ENV {
 			value := os.get_env(name, context.temp_allocator)
 			if value == "" {
@@ -115,8 +117,11 @@ bridge_prespawn_env_has_all_heimdall_vars :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, len(env), expected)
 	} else {
-		testing.expect_value(t, len(env), 5)
+		testing.expect_value(t, len(env), 6)
 	}
+	cdp := 0
+	for e in env do if strings.has_prefix(e, fmt.tprintf("%s=", BRIDGE_BROWSER_CDP_PORT_ENV)) do cdp += 1
+	testing.expect_value(t, cdp, 1)
 	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_BRIDGE_ENDPOINT=unix:/tmp/bridge.sock"), "endpoint entry")
 	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_AGENT_TOKEN=hlat_tok_1"), "token entry")
 	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_AGENT_INSTANCE_ID=inst_abc"), "instance entry")

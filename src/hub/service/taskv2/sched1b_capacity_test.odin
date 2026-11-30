@@ -37,6 +37,7 @@ seed_worker :: proc(fx: ^Fixture, chain: domain.Task_Chain, inst, agent_id: stri
 submit :: proc(t: ^testing.T, fx: ^Fixture, inst: string) -> bool {
 	confirm_holder(fx, inst)
 	_, ok, err := lease_submit(&fx.svc, inst_auth(inst), Submit_Input{summary = "s", vcs_json = `{"head":"h","dirty":false}`})
+	if ok do s1b_confirm_stops(fx, inst)
 	return testing.expectf(t, ok, "submit by %s: %s", inst, err.message)
 }
 
@@ -45,7 +46,19 @@ review :: proc(t: ^testing.T, fx: ^Fixture, inst, verdict: string) -> bool {
 	confirm_holder(fx, inst)
 	findings := CHANGES if verdict == "request_changes" else "[]"
 	_, ok, err := review_post(&fx.svc, inst_auth(inst), Review_Input{verdict = verdict, findings_json = findings})
+	if ok do s1b_confirm_stops(fx, inst)
 	return testing.expectf(t, ok, "%s by %s: %s", verdict, inst, err.message)
+}
+
+// s1b_confirm_stops: the bridge promptly confirms every stop the action
+// caused in the actor's chain, so the next generations can be placed.
+@(private = "file")
+s1b_confirm_stops :: proc(fx: ^Fixture, inst: string) {
+	cur, found, _ := iface.agent_get_instance(&fx.agents, inst)
+	if !found do return
+	defer domain.agent_instance_destroy(&cur)
+	chain, cok, _ := iface.taskchain_get_chain(&fx.repo, domain.Task_Chain_ID(cur.chain_id))
+	if cok do confirm_pending_stops(fx, chain)
 }
 
 @(private = "file")
@@ -246,6 +259,15 @@ test_sched1b_rework_allowed_at_work_limit_new_work_refused :: proc(t: ^testing.T
 	testing.expect_value(t, slots_now(fx, chain).work, 2)
 }
 
+// s1b_confirmed_stop: the row as the Hub leaves it after a confirmed
+// generation-fenced stop receipt (apply_task_stop_receipt).
+@(private = "file")
+s1b_confirmed_stop :: proc(inst: domain.Agent_Instance) -> domain.Agent_Instance {
+	out := inst
+	out.runtime_status, out.status_message, out.stopped_at = "stopped", "pty_stop_confirmed", "2026-01-01T00:00:00Z"
+	return out
+}
+
 // Parked review lease (14.4, spec 12 dispatch failure): a review lease parked
 // as waiting occupies no slot; its re-activation is a review grant checked
 // under the cap: refused while full, granted once a slot frees.
@@ -268,9 +290,11 @@ test_sched1b_parked_review_lease_occupies_no_slot :: proc(t: ^testing.T) {
 	append(&ctx.leases, domain.Task_Lease{task_id = "task_2", holder_instance_id = "inst_r", kind = domain.LEASE_KIND_REVIEW, phase = domain.LEASE_PHASE_WAITING})
 	append(&ctx.leases, domain.Task_Lease{task_id = "task_3", holder_instance_id = "inst_coord", kind = domain.LEASE_KIND_WORK, phase = domain.LEASE_PHASE_ACTIVE})
 	for l in ctx.leases do ctx.held[l.holder_instance_id] = true
-	append(&ctx.instances, domain.Agent_Instance{agent_instance_id = "inst_w", agent_id = "agt_w", runtime_status = "running"})
-	append(&ctx.instances, domain.Agent_Instance{agent_instance_id = "inst_r", agent_id = "agt_r", runtime_status = "stopped"})
-	append(&ctx.instances, domain.Agent_Instance{agent_instance_id = "inst_g", agent_id = "agt_g", runtime_status = "running"})
+	// No service, so no process fake: each row carries its own evidence. A
+	// started generation has run_count >= 1; a stopped one has a confirmed stop.
+	append(&ctx.instances, domain.Agent_Instance{agent_instance_id = "inst_w", agent_id = "agt_w", runtime_status = "running", run_count = 1})
+	append(&ctx.instances, s1b_confirmed_stop(domain.Agent_Instance{agent_instance_id = "inst_r", agent_id = "agt_r", run_count = 1}))
+	append(&ctx.instances, domain.Agent_Instance{agent_instance_id = "inst_g", agent_id = "agt_g", runtime_status = "running", run_count = 1})
 	append(&ctx.instances, ctx.coordinator)
 
 	s := chain_slots(nil, &ctx, nil)
@@ -280,17 +304,17 @@ test_sched1b_parked_review_lease_occupies_no_slot :: proc(t: ^testing.T) {
 	task_2 := domain.Task{task_id = "task_2"}
 	refusal := chain_cap_refusal(nil, &ctx, nil, parked, false, domain.LEASE_KIND_REVIEW, task_2)
 	testing.expectf(t, refusal != "", "re-activation refused while the cap is full (W=1, G=1, M=2)")
-	ctx.instances[2].runtime_status = "stopped" // the grace instance stops
+	ctx.instances[2] = s1b_confirmed_stop(ctx.instances[2]) // the grace instance stops
 	refusal = chain_cap_refusal(nil, &ctx, nil, parked, false, domain.LEASE_KIND_REVIEW, task_2)
 	testing.expectf(t, refusal == "", "re-activation granted once a slot frees (got %q)", refusal)
 	// With a grace instance to yield, the review is admitted and the victim
 	// is only chosen here: the caller stops it after its grant succeeds.
-	ctx.instances[2].runtime_status = "running"
+	ctx.instances[2].runtime_status, ctx.instances[2].status_message, ctx.instances[2].stopped_at = "running", "", ""
 	victim: domain.Agent_Instance
 	refusal = chain_cap_refusal(nil, &ctx, nil, parked, false, domain.LEASE_KIND_REVIEW, task_2, &victim)
 	testing.expectf(t, refusal == "" && victim.agent_instance_id == "inst_g", "review admitted by yielding inst_g (got %q, victim %q)", refusal, victim.agent_instance_id)
 	testing.expect_value(t, ctx.instances[2].stop_reason, "")
-	ctx.instances[2].runtime_status = "stopped"
+	ctx.instances[2] = s1b_confirmed_stop(ctx.instances[2])
 	// The coordinator is outside the cap.
 	testing.expect_value(t, chain_cap_refusal(nil, &ctx, nil, ctx.coordinator, false, domain.LEASE_KIND_WORK, domain.Task{task_id = "task_9"}), "")
 	// New work needs W + 1 <= M - r = 1: refused.

@@ -345,6 +345,7 @@ test_sched1a_row09_grace_window_end_stops_reviewer :: proc(t: ^testing.T) {
 	_ = fire_due(&fx.svc, now_ms(&fx.clock))
 	s1a_expect_stopped(t, fx, log, "inst_r1", string(STOP_REASON_IDLE_TTL), "window ended")
 	testing.expect(t, !wake_log_has_stop(log, "inst_w1"), "the reworking worker is not stopped")
+	testing.expect(t, bridge_confirm_stop(fx, "inst_r1"), "the bridge confirms the window-end stop")
 	wake_log_reset(log)
 	if !s1a_submit(t, fx, "inst_w1", "v2") do return
 	review, held := lease_of(fx, "inst_r1")
@@ -726,7 +727,9 @@ test_sched1a_every_lease_free_fleet_instance_has_idle_timer :: proc(t: ^testing.
 	if _, rok := s1a_review(t, fx, "inst_r2", "approve"); !rok do return
 	testing.expect_value(t, get_task(fx, "task_1").state, domain.Task_State.Done)
 	check(t, fx, chain, "done")
-	// A waiting claim relinquished by handoff starts a window too.
+	// A waiting claim relinquished by handoff starts a window too. The
+	// bridge first confirms the stops task_1's completion caused.
+	confirm_pending_stops(fx, chain)
 	_ = publish_task(t, fx, chain, "task_2", brief = BRIEF_NO_REVIEW)
 	confirm_holder(fx, "inst_w1")
 	if _, bok, _ := lease_block(&fx.svc, inst_auth("inst_w1"), Block_Input{waiting_on_json = `{"kind":"human","reason":"?"}`}); !testing.expect(t, bok, "block") do return

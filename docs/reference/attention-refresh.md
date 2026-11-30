@@ -41,7 +41,7 @@ permission prompts, ticket placement) are refetched when a card of their kind ch
 
 ## Recheck
 
-Triggers (migration 286) write a row to `attention_source_marks` in the transaction
+Triggers (migration 288) write a row to `attention_source_marks` in the transaction
 that changes a source. A projection clears the mark in its own transaction, so a
 mark is left exactly when a notification was lost or a projection failed.
 

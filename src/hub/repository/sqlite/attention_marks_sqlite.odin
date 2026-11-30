@@ -3,7 +3,7 @@ package sqlite
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
-// Sources changed since they were last projected (migration 286).
+// Sources changed since they were last projected (migration 288).
 
 ATTENTION_LIST_MARKS_SQL :: "SELECT owner_user_id, source_kind, source_id FROM attention_source_marks WHERE (owner_user_id, source_kind, source_id) > (?, ?, ?) ORDER BY owner_user_id, source_kind, source_id LIMIT ?;"
 

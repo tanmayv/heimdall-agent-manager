@@ -14,7 +14,7 @@ Each ACP user message has one row in `acp_input_deliveries` (migration
 | Evidence | Written by | Meaning |
 | --- | --- | --- |
 | `state` | Bridge reports (monotonic `report_seq`, fenced by `launch_epoch`) | `sent` (persisted by the Hub, not yet admitted by the bridge), `queued`, `dispatching` (a steer is in flight), `delivered` (the prompt was dispatched or the steer accepted), `discarded` (an ambiguous in-flight steer when the runtime ended) |
-| `agent_read_at` | The Hub, on the agent's own `chat read` (never on the bridge input drain) | Actual read. It implies `delivered` (with `mode=read` if no earlier delivery). |
+| `agent_read_at` | The Hub, on the agent's own `chat read` (never on the bridge input drain); for a PTY run, also when it starts and an open record's message already has a recorded agent read | Actual read. It implies `delivered` (with `mode=read` if no earlier delivery). |
 
 The bridge's inbox admission sets the legacy `chat_messages.read_at`, so for ACP rows
 that field means **admission, not read**. `chat_messages.delivered_at` is now written
@@ -37,8 +37,12 @@ admission never loops. Cross-agent reads (`target_instance_id`) are unchanged.
 Rows that are idle sends, transport offline (`sent`), vault or publication blocked, or
 failed messages are never turn-held.
 
-Status path for the UI: `sent → (queued) → delivered → read`, which `acp_delivery.status`
-exposes. A read can skip any intermediate status.
+Status path for the UI: `sent → (queued) → read`, which `acp_delivery.status` exposes.
+`read` means the input was sent into the agent's current turn (`state=delivered`: prompt
+dispatched or steer accepted) or the agent read it itself. It is derived: it writes no
+`agent_read_at` or `read_at`, so it does not acknowledge a scheduled prompt
+([prompt-delivery-ack.md](prompt-delivery-ack.md)). The Hub no longer sends
+`status: "delivered"`; clients still accept it from older Hubs.
 
 ## API
 
@@ -46,7 +50,7 @@ Message JSON (`GET /chats/{cid}/messages`, the message detail, and agent reads) 
 for ACP user rows only:
 
 ```json
-"acp_delivery": {"status":"sent|queued|delivered|read|not_delivered","state":"...","hold_reason":"turn_active|dispatch_pending|",
+"acp_delivery": {"status":"sent|queued|read|not_delivered","state":"...","hold_reason":"turn_active|dispatch_pending|",
   "tray_eligible":true,"mode":"prompt|steer|read|","launch_epoch":"...","turn_id":"...","batch_id":"...",
   "error":"","delivered_at":"","agent_read_at":"","updated_at":""}
 ```

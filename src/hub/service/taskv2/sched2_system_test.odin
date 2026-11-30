@@ -181,6 +181,9 @@ test_sched2_chain_end_to_end_across_assignment_lifecycle_capacity_and_pack :: pr
 			user_approved += 1
 			progressed = true
 		}
+		// The bridge confirms the stops this step caused; the next
+		// generations are placed on those receipts.
+		if confirm_pending_stops(fx, chain) > 0 do progressed = true
 
 		s := s2_slots(fx, chain)
 		testing.expectf(t, s.work + s.review + s.grace <= 3 && s.work <= 2, "step %d: W + R + G <= M and W <= M - r (got %v)", step, s)
@@ -241,8 +244,10 @@ test_sched2_full_assignee_waits_then_reuses_its_instance_fresh :: proc(t: ^testi
 	_, sok, serr := lease_submit(&fx.svc, inst_auth("inst_x"), Submit_Input{summary = "s", vcs_json = GREEN_VCS})
 	if !testing.expectf(t, sok, "submit: %s", serr.message) do return
 	testing.expect_value(t, get_task(fx, "task_a").state, domain.Task_State.Done)
-	// Done ends task_a's process: task_b starts a new one on the same instance
-	// (a relaunch, not a nudge of the old generation).
+	// Done ends task_a's process: once the bridge confirms that stop, task_b
+	// starts a new one on the same instance (a relaunch, not a nudge of the
+	// old generation).
+	if !confirm_stop_and_rematch(t, fx, "inst_x") do return
 	testing.expect(t, wake_log_has_run(wlog, "inst_x"), "X is launched for task_b")
 	next, nheld := lease_of(fx, "inst_x")
 	testing.expect(t, nheld && string(next.task_id) == "task_b" && next.kind == domain.LEASE_KIND_WORK, "X's next task goes to the same instance")

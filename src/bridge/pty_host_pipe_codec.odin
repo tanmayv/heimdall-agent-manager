@@ -252,7 +252,7 @@ pty_host_spawn_pipe :: proc(socket_path: string, req: Pty_Host_Spawn_Request) ->
     if !pty_host_supports_pipes(socket_path) {
         return {kind = .Error, instance = strings.clone(req.instance), message = strings.clone("unsupported_runtime_transport")}, true
     }
-    frame := pty_host_encode_pipe_request({kind = .Spawn, spawn = req})
+    frame := pty_host_encode_pipe_request({kind = .Spawn, spawn = bridge_scope_spawn_request(req)})
     if len(frame) == 0 do return {}, false
     defer delete(frame)
     reply, received := pty_host_request_deadline(socket_path, frame, 5000)

@@ -250,6 +250,7 @@ scale_attach_wake_log :: proc(fx: ^Fixture) -> ^Wake_Log {
 	sink := project.Bridge_Command_Sink{send_runtime_command = proc(ctx: rawptr, cmd: project.Runtime_Command) -> (bool, domain.Domain_Error) { return true, {} }}
 	log.service = agent.new_agent_service_with_runtime(&fx.agents, &fx.bridges, &log.projects, &log.content, &fx.repo, sink, &log.registry, &fx.clock, &fx.ids)
 	log.service.providers = &log.providers
+	log.service.fixture_start_fact = fixture_process_fact
 	fx.svc.agent_service = &log.service
 	fx.svc.bridge_command_sink = sink
 	init_task_metrics()

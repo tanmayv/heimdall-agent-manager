@@ -85,6 +85,9 @@ test_durable_ownership_review_rework_fencing_and_completion :: proc(t: ^testing.
 	confirm_holder(fx, "inst_w1")
 	_, resubmitted, serr := lease_submit(&fx.svc, inst_auth("inst_w1"), Submit_Input{lease_id = second.lease_id, summary = "fixed edge case"})
 	if !testing.expect(t, resubmitted, fmt.tprintf("resubmit: %s", serr.message)) do return
+	// inst_r1 was stopped by its approval; the bridge confirms that stop
+	// before its next generation takes the re-review.
+	confirm_pending_stops(fx, chain)
 	for id in ([]string{"inst_r1", "inst_r2"}) {
 		confirm_holder(fx, id)
 		current, present := lease_of(fx, id)

@@ -27,6 +27,17 @@ pty_host_test_install_socket :: proc(path: string) -> Pty_Host_Test_Swap {
 	return s
 }
 
+// pty_host_test_install_no_host points the daemon socket at a path the test
+// fence refuses (inside the private runtime dir name), so ensure_daemon returns
+// "no host" at once: it never pings, retires or spawns a daemon. Use it for
+// tests that exercise live-collection code (heartbeat stats, process tree),
+// which otherwise started a real ham-pty-host on the default test socket that
+// outlived the suite (REQ-TF-6). Hold bridge_test_config_mutex around the swap.
+pty_host_test_install_no_host :: proc() -> Pty_Host_Test_Swap {
+	path := fmt.tprintf("/tmp/%s/ham-test-no-host-%d.sock", bridge_os_private_dir_name(), os.get_pid())
+	return pty_host_test_install_socket(path)
+}
+
 pty_host_test_restore_socket :: proc(s: Pty_Host_Test_Swap) {
 	sync.mutex_lock(&pty_host_daemon_lock)
 	defer sync.mutex_unlock(&pty_host_daemon_lock)

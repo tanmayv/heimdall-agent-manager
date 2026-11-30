@@ -38,6 +38,8 @@ test_wake_nudge_declines_without_persisted_generation :: proc(t: ^testing.T) {
 test_wake_nudge_live_child_keeps_process_and_refreshes_task_md :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	launches := bridge_runtime_test_isolate_launches()
+	defer bridge_runtime_test_restore_launches(launches)
 	context.allocator = runtime.heap_allocator()
 	id := "t8_wake_nudge_live"
 	was_started := sync.atomic_exchange(&bridge_startup_worker_started, true)

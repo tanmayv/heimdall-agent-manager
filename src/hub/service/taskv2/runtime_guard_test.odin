@@ -19,12 +19,12 @@ test_runtime_intent_prevents_matching_and_direct_lease_grant :: proc(t:^testing.
 	rows,_:=iface.agent_list_instances_by_chain(&fx.agents,"u1",string(chain.chain_id))
 	testing.expect(t,len(rows)==2,"pending instance counts toward capacity; no duplicate JIT session")
 	u,begun,_:=begin_uow(&fx.svc);if !testing.expect(t,begun) do return
-	_,granted,err:=grant_in_uow(&fx.svc,&u,{chain=chain,task=task,instance=inst,kind=domain.LEASE_KIND_WORK,placement={bridge_id="br_1"},actor=hub_actor()})
+	_,granted,err:=grant_in_uow(&fx.svc,&u,{chain=chain,task=task,instance=inst,kind=domain.LEASE_KIND_WORK,delivery=domain.LEASE_DELIVERY_WAKE,placement={bridge_id="br_1"},actor=hub_actor()})
 	end_uow(&fx.svc,&u,false)
 	testing.expect(t,!granted && err.code==.Conflict,"final grant guard protects explicit pulls too")
 	testing.expect(t,sqlite.mcp_runtime_receipt_update(&fx.conn,"u1","runtime_grant","instances.stop","stop_once",`{"result":{"phase":"awaiting_runtime"}}`).code==.None)
 	u,begun,_=begin_uow(&fx.svc);if !testing.expect(t,begun) do return
-	_,granted,err=grant_in_uow(&fx.svc,&u,{chain=chain,task=task,instance=inst,kind=domain.LEASE_KIND_WORK,placement={bridge_id="br_1"},actor=hub_actor()})
+	_,granted,err=grant_in_uow(&fx.svc,&u,{chain=chain,task=task,instance=inst,kind=domain.LEASE_KIND_WORK,delivery=domain.LEASE_DELIVERY_WAKE,placement={bridge_id="br_1"},actor=hub_actor()})
 	end_uow(&fx.svc,&u,granted)
 	testing.expect(t,granted && err.code==.None,"native acceptance releases the temporary intent guard")
 }

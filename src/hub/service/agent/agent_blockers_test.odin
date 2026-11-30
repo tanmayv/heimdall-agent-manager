@@ -129,8 +129,10 @@ test_agent_blockers_scoped_to_the_reporting_bridge :: proc(t: ^testing.T) {
 	testing.expect_value(t, instance_blocker_count(&svc, "inst_me"), 0)
 	testing.expect_value(t, len(svc.blockers.events), 0)
 
-	// A stopped instance has no blockers whatever a late snapshot says.
-	store.insts[0].runtime_status = "stopped"
+	// A stopped instance has no blockers whatever a late snapshot says. The
+	// stop is process evidence (a confirmed stop receipt), not just a status.
+	store.insts[0].runtime_status, store.insts[0].status_message, store.insts[0].stopped_at = "stopped", "pty_stop_confirmed", "2026-01-01T00:00:00Z"
+	store.insts[0].run_count = 1
 	testing.expect(t, apply_bridge_blockers_snapshot(&svc, "brg_1", BLK_SNAPSHOT_ONE))
 	testing.expect_value(t, instance_blocker_count(&svc, "inst_me"), 0)
 }

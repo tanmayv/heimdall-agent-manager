@@ -147,7 +147,7 @@ work_dependency_add_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User_ID
 // recovery_dependency_add_in_uow adds the hub's recovery edge: the ONLY edge
 // that may be added to started work, or to a workflow stage ticket (A4). Every
 // other dependency goes through work_dependency_add_in_uow and its
-// work_already_started guard. Migration 281 enforces the same rule in storage,
+// work_already_started guard. Migration 283 enforces the same rule in storage,
 // including at most one recovery edge per ticket.
 recovery_dependency_add_in_uow :: proc(svc: ^Service, u: ^Uow, task, recovery: domain.Task) -> (domain.Work_Dependency, bool, domain.Domain_Error) {
 	if task.kind != .Task || recovery.kind != .Task || recovery.stage_key != "" || task.task_id == recovery.task_id || task.chain_id != recovery.chain_id || task.owner_user_id != recovery.owner_user_id {

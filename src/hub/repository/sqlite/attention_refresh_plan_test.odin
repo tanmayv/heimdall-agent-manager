@@ -18,12 +18,12 @@ attention_plan :: proc(conn: ^Conn, query: string) -> string {
 	return strings.to_string(b)
 }
 
-// Migration 286: the reads that run on every list, projection and recheck use
+// Migration 288: the reads that run on every list, projection and recheck use
 // the live-row index or the marks' key, never the settled rows.
 @(test)
 test_attention_live_reads_use_the_partial_index :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
-	name :: "286_attention_refresh.sql"
+	name :: "288_attention_refresh.sql"
 	conn, path, opened := tmpl_open_file_prod(t, "attention_refresh_plan")
 	defer tmpl_remove_db(path)
 	if !opened do return

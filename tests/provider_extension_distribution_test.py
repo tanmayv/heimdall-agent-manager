@@ -186,7 +186,9 @@ class DistributionTests(unittest.TestCase):
         body = re.search(r"        run: \|\n(.*?)\n  build:", workflow, re.S)[1]
         prepare = self.root / "prepare.sh"
         prepare.write_text(textwrap.dedent(body))
-        self.run_script(prepare, env={"REQUESTED_VERSION": self.next_version,
+        # The step's env block sets PUBLISHING (true only for tags or
+        # publish_release); a non-publishing branch run sets "false".
+        self.run_script(prepare, env={"REQUESTED_VERSION": self.next_version, "PUBLISHING": "false",
                                     "GITHUB_REF_TYPE": "branch", "GITHUB_REF_NAME": "main",
                                     "GITHUB_OUTPUT": str(self.root / "outputs")})
         self.assertEqual(self.git("status", "--porcelain"), "")

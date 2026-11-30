@@ -172,6 +172,9 @@ test_requirements_review_change_checkpoints_and_invalidates_verdicts :: proc(t: 
 	_, _, _ = requirements_test_ack(fx, "inst_w1", 2)
 	_, s2, serr := lease_submit(&fx.svc, inst_auth("inst_w1"), {lease_id = next.lease_id, summary = "v2", requirements_revision = 2, vcs_json = `{"head":"h2"}`})
 	if !testing.expectf(t, s2, "resubmit: %s", serr.message) do return
+	// Reviewers stopped by their verdict or checkpoint get their next
+	// generation once the bridge confirms those stops.
+	confirm_pending_stops(fx, chain)
 	for id in ([]string{"inst_r1", "inst_r2"}) {
 		_, live := lease_of(fx, id)
 		testing.expect(t, live, "both reviewers owe fresh reviews")

@@ -182,6 +182,8 @@ test_auto_update_resolve_github_fallback :: proc(t: ^testing.T) {
 test_auto_update_quiet_ignores_dead_launch_records :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	launches := bridge_runtime_test_isolate_launches()
+	defer bridge_runtime_test_restore_launches(launches)
 	sync.mutex_lock(&auto_test_mutex)
 	defer sync.mutex_unlock(&auto_test_mutex)
 	dead, live := "inst_t16d_dead", "inst_t16d_live"
@@ -204,6 +206,8 @@ test_auto_update_quiet_ignores_dead_launch_records :: proc(t: ^testing.T) {
 test_auto_update_quiet_admission :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	launches := bridge_runtime_test_isolate_launches()
+	defer bridge_runtime_test_restore_launches(launches)
 	// Tick tests clear bridge_auto_update_reserved_until; keep them out.
 	sync.mutex_lock(&auto_test_mutex)
 	defer sync.mutex_unlock(&auto_test_mutex)
@@ -232,6 +236,8 @@ auto_update_test_empty_host :: proc(socket: string) -> (Pty_Host_Reply, bool) {
 test_auto_update_quiet_preserved_pty_agent :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	launches := bridge_runtime_test_isolate_launches()
+	defer bridge_runtime_test_restore_launches(launches)
 	// Tick tests clear bridge_auto_update_reserved_until; keep them out.
 	sync.mutex_lock(&auto_test_mutex)
 	defer sync.mutex_unlock(&auto_test_mutex)
@@ -261,6 +267,8 @@ test_auto_update_quiet_preserved_pty_agent :: proc(t: ^testing.T) {
 test_auto_update_quiet_ignores_exited_pty_entries :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	launches := bridge_runtime_test_isolate_launches()
+	defer bridge_runtime_test_restore_launches(launches)
 	sync.mutex_lock(&auto_test_mutex)
 	defer sync.mutex_unlock(&auto_test_mutex)
 	defer {

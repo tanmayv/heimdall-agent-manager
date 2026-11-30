@@ -169,6 +169,8 @@ test_idle_ttl_noop_when_release_time_moved :: proc(t: ^testing.T) {
 	inst, _, _ := iface.agent_get_instance(&fx.agents, "inst_w1")
 	testing.expect(t, inst.idle_since != "", "idle_since stamped on release")
 	fixture_advance(fx, 100)
+	// Completion stopped the holder; the bridge confirms before the re-grant.
+	testing.expect(t, bridge_confirm_stop(fx, "inst_w1"), "stop receipt applies")
 	_ = publish_task(t, fx, chain, "task_2") // re-granted at T0+100
 	inst2, _, _ := iface.agent_get_instance(&fx.agents, "inst_w1")
 	testing.expect(t, inst2.idle_since == "", "idle_since cleared on grant")

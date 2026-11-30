@@ -237,6 +237,19 @@ mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bo
 
 // This is a real repository/engine lease match on synthetic machines. The
 // separate acceptance task still must prove execution on actual bridges.
+// app_fixture_process_fact: these fixtures describe process states via their
+// seed rows. Since 64aea49f start/wake/match decisions consume only an
+// independent process observation, so the fixture translates at its boundary
+// (same mapping as http wire_fixture_process_fact).
+app_fixture_process_fact :: proc(inst: domain.Agent_Instance) -> agent.Agent_Liveness {
+	switch inst.runtime_status {
+	case "running", "idle", "busy", "blocked": return {state=.Alive, reason=.pty_child_alive, pid=42, ready=true}
+	case "starting", "launching", "stopping": return {state=.Alive, reason=.pty_child_alive, pid=42}
+	case "terminated": return {reason=.retired}
+	case: return {state=.Exited, reason=.missing_from_pty_roster}
+	}
+}
+
 mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,view:mcp.Access_View,mutations:=false) {
 	now:=mcp_task_test_now(nil)
 	g.repos.agents=sqlite.new_agent_repository(&g.sqlite_agents,&g.db)
@@ -249,6 +262,7 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	sink:=project.Bridge_Command_Sink{send_runtime_command=proc(ctx:rawptr,cmd:project.Runtime_Command)->(bool,domain.Domain_Error){return true,{}}}
 	g.agents=agent.new_agent_service_with_runtime(&g.repos.agents,&g.repos.bridges,&g.repos.projects,&g.repos.content,&g.repos.taskchains,sink,&g.bridge_runtime_registry,&g.clock,&g.ids)
 	g.agents.providers=&g.provider_repo
+	g.agents.fixture_start_fact=app_fixture_process_fact
 	defer project.bridge_runtime_registry_destroy(&g.bridge_runtime_registry)
 	g.task_engine.agent_service=&g.agents
 	g.task_engine.bridge_command_sink=sink
@@ -376,16 +390,19 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	lease_a,leased_a,_:=iface.taskchain_get_lease_by_holder(&g.repos.taskchains,"inst_placement_a")
 	lease_b,leased_b,_:=iface.taskchain_get_lease_by_holder(&g.repos.taskchains,"inst_placement_b")
 	testing.expect(t,leased_a && leased_b && string(lease_a.task_id)==string(second_id) && string(lease_b.task_id)==string(id))
-	testing.expect(t,lease_a.provider=="claude" && lease_a.model==second_model && lease_b.provider=="codex" && lease_b.model==model)
+	// A's child is live, so the grant keeps its actual runtime (codex) rather
+	// than the new fleet row's claude selection (64aea49f preserve_runtime;
+	// user decision 2026-11-28, T2).
+	testing.expect(t,lease_a.provider=="codex" && lease_a.model==model && lease_b.provider=="codex" && lease_b.model==model)
 	testing.expect(t,second["state"].(json.String)=="in_progress" && second["publish_state"].(json.String)=="published")
-	// The unchanged live child is nudged without a generation; changing A's
-	// provider opens exactly one generation through start_begin.
+	// Both live children are nudged without a new generation; A's fleet
+	// provider change does not relaunch a live child.
 	instance_a,found_a,err_a:=iface.agent_get_instance(&g.repos.agents,"inst_placement_a")
 	instance_b,found_b,err_b:=iface.agent_get_instance(&g.repos.agents,"inst_placement_b")
 	defer domain.agent_instance_destroy(&instance_a)
 	defer domain.agent_instance_destroy(&instance_b)
 	testing.expect(t,found_a && found_b && err_a.code==.None && err_b.code==.None)
-	testing.expect(t,instance_a.provider=="claude" && instance_a.model==second_model && instance_a.run_count==1 && instance_a.start_ref==lease_a.lease_id)
+	testing.expect(t,instance_a.provider=="codex" && instance_a.model==model && instance_a.run_count==0 && instance_a.start_ref=="")
 	testing.expect(t,instance_b.provider=="codex" && instance_b.model==model && instance_b.run_count==0 && instance_b.start_ref=="")
 	mcp_task_test_outcomes(t,g,h,headers,view,lease_b.task_id)
 	if mutations do mcp_task_test_mutations(t,g,h,headers,view,model)

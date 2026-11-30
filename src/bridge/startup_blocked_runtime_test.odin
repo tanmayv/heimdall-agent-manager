@@ -76,6 +76,9 @@ startup_blocked_cleared_by_start_success :: proc(t: ^testing.T) {
 startup_blocked_push_does_not_require_periodic_digest :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	// The heartbeat collects live stats by default: no real pty-host (REQ-TF-6).
+	no_host := pty_host_test_install_no_host()
+	defer pty_host_test_restore_socket(no_host)
 	// Readiness diagnostics ship on a status change, not an agent digest.
 	id := "inst_ae5_blocked_heartbeat"
 	bridge_runtime_set_status(id, "blocked", "idle")

@@ -47,8 +47,10 @@ test_review_post_stops_reviewer_that_still_owes :: proc(t: ^testing.T) {
 	r_gen := iface_run_count(fx, "inst_r1")
 	stopped_inst, _, _ := iface.agent_get_instance(&fx.agents, "inst_r1")
 	testing.expect_value(t, stopped_inst.stop_reason, string(STOP_REASON_REVIEW_POSTED))
-	// the bridge returns: the owed review is granted to the same reviewer
+	// the bridge returns and confirms the stop: the owed review is granted
+	// to the same reviewer
 	set_bridge_status(fx, "br_1", true)
+	testing.expect(t, bridge_confirm_stop(fx, "inst_r1"), "stop receipt applies")
 	fixture_advance(fx, REMATCH_DELAYS_SECONDS[2] + 1)
 	_ = fire_due(&fx.svc, now_ms(&fx.clock))
 	next, still := lease_of(fx, "inst_r1")

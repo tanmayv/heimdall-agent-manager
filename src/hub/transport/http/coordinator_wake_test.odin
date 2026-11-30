@@ -54,16 +54,7 @@ coordinator_wake_fixture :: proc(t: ^testing.T, other_owner := false) -> ^Coordi
 	f.ag_svc.bridge_runtime_registry = &c.registry
 	sink := project_service.Bridge_Command_Sink{ctx = c, send_runtime_command = coordinator_wake_test_command}
 	f.ag_svc.bridge_command_sink = sink
-	// Existing delivery tests describe process states via their fixture rows.
-	// The production decision consumes only this independent observation.
-	f.ag_svc.fixture_start_fact = proc(inst: domain.Agent_Instance) -> agent_service.Agent_Liveness {
-		switch inst.runtime_status {
-		case "running", "idle", "busy", "blocked": return {state=.Alive, reason=.pty_child_alive, pid=42, ready=true}
-		case "starting", "launching", "stopping": return {state=.Alive, reason=.pty_child_alive, pid=42}
-		case "terminated": return {reason=.retired}
-		case: return {state=.Exited, reason=.missing_from_pty_roster}
-		}
-	}
+	f.ag_svc.fixture_start_fact = wire_fixture_process_fact
 	c.content.bridge_command_sink = sink
 	testing.expect(t, project_service.bridge_runtime_registry_mark_live(&c.registry, f.bridge_pin, false, ""))
 	testing.expect(t, sqlite.exec(&f.conn, fmt.tprintf("UPDATE bridges SET status='online' WHERE bridge_id='%s';", f.bridge_pin)))
@@ -119,6 +110,19 @@ coordinator_wake_expect :: proc(t: ^testing.T, c: ^Coordinator_Wake_Fixture, exp
 	count := 0
 	for command in c.commands do if strings.contains(command, `"type":"launch_agent"`) do count += 1
 	testing.expect_value(t, count, launches)
+}
+
+// wire_fixture_process_fact: wire fixtures describe process states via their
+// seed rows. Since 64aea49f the production decision consumes only an
+// independent process observation, so the fixture translates at its boundary
+// (taskv2: fixture_process_fact; agent: start_test_open).
+wire_fixture_process_fact :: proc(inst: domain.Agent_Instance) -> agent_service.Agent_Liveness {
+	switch inst.runtime_status {
+	case "running", "idle", "busy", "blocked": return {state=.Alive, reason=.pty_child_alive, pid=42, ready=true}
+	case "starting", "launching", "stopping": return {state=.Alive, reason=.pty_child_alive, pid=42}
+	case "terminated": return {reason=.retired}
+	case: return {state=.Exited, reason=.missing_from_pty_roster}
+	}
 }
 
 @(test)

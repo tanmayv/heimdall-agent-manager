@@ -85,12 +85,40 @@ lease_fixture :: proc(t: ^testing.T, tag: string, stop_before := "") -> (^Fixtur
  sink := project.Bridge_Command_Sink{send_runtime_command=proc(ctx:rawptr, cmd:project.Runtime_Command)->(bool,domain.Domain_Error){return true,{}}}
  log.service = agent.new_agent_service_with_runtime(&fx.agents, &fx.bridges, &log.projects, &log.content, &fx.repo, sink, &log.registry, &fx.clock, &fx.ids)
  log.service.providers = &log.providers
+ // Same seed-row translation as fx.svc (fixture_wire); runtime integration
+ // cases set both fakes to nil.
+ log.service.fixture_start_fact = fixture_process_fact
  fx.svc.agent_service = &log.service
  fx.svc.bridge_command_sink = sink
  fx.svc.wake_observer = wake_log_observe
 	fx.svc.wake_observer_ctx = rawptr(log)
 	init_task_metrics()
 	return fx, log, ok
+}
+
+// Confirming_Bridge answers a confirmed start (`launch_agent` with
+// confirm_start) the way the Bridge does: the child reports start-success,
+// then the command result names the new generation and its pid.
+Confirming_Bridge :: struct {
+	fx: ^Fixture,
+	launches: int,
+}
+
+confirming_bridge_attach :: proc(log: ^Wake_Log, bridge: ^Confirming_Bridge) {
+	log.service.bridge_command_sink.ctx = bridge
+	log.service.bridge_command_sink.send_runtime_command_wait = proc(ctx: rawptr, cmd: project.Runtime_Command, _: int) -> (string, bool, domain.Domain_Error) {
+		b := (^Confirming_Bridge)(ctx)
+		if !jsonx.extract_bool(cmd.body_json, "confirm_start", false, true) do return "", false, domain.domain_error(.Validation_Failed, "unexpected fixture command")
+		id := jsonx.extract_string(cmd.body_json, "agent_instance_id", "", false, context.temp_allocator)
+		row, found, _ := iface.agent_get_instance(&b.fx.agents, id)
+		if !found do return "", false, domain.domain_error(.Not_Found, "unknown instance")
+		defer domain.agent_instance_destroy(&row)
+		ready, ok, err := agent.mark_instance_start_success(b.fx.svc.agent_service, {kind = .Instance_Token, user_id = string(row.owner_user_id), agent_instance_id = id}, row.run_count)
+		defer domain.agent_instance_destroy(&ready)
+		if !ok do return "", false, err
+		b.launches += 1
+		return fmt.aprintf(`{{"ok":true,"command_id":"%s","payload":{{"status":"succeeded","result":{{"agent_instance_id":"%s","expected_run_count":%d,"process_pid":43,"runtime_status":"running"}}}}}}`, cmd.command_id, id, row.run_count), true, {}
+	}
 }
 
 lease_fixture_close :: proc(fx: ^Fixture, log: ^Wake_Log) {
@@ -195,6 +223,48 @@ submit_via_release :: proc(t: ^testing.T, fx: ^Fixture, lease: domain.Task_Lease
 	_, _ = end_uow(&fx.svc, &u, rok)
 }
 
+// Since 64aea49f a generation the lease system is stopping is never
+// re-granted in the same unit of work: the next generation waits for the
+// bridge's exact, generation-fenced stop receipt. These helpers play a bridge
+// that honours the stop, along the production path (bridge_handlers.odin):
+// apply_task_stop_receipt, on_match_process_stopped, then the engine turn
+// drains the scoped Process_Verified match.
+
+// bridge_confirm_stop confirms the stop of the instance's current generation
+// and runs the rematch it queues.
+bridge_confirm_stop :: proc(fx: ^Fixture, inst_id: string) -> bool {
+	cur, found, _ := iface.agent_get_instance(&fx.agents, inst_id)
+	if !found do return false
+	defer domain.agent_instance_destroy(&cur)
+	command := agent.task_stop_command_id(inst_id, cur.run_count)
+	defer delete(command)
+	result := strings.concatenate({`{"ok":true,"command_id":"`, command, `","payload":{"status":"succeeded","result":{"agent_instance_id":"`, inst_id, `","expected_run_count":`, fmt.tprintf("%d", cur.run_count), `,"runtime_status":"stopped"}}}`}, context.temp_allocator)
+	row, applied := agent.apply_task_stop_receipt(fx.svc.agent_service, cur.bridge_id, command, result, cur.owner_user_id)
+	defer domain.agent_instance_destroy(&row)
+	if !applied do return false
+	on_match_process_stopped(&fx.svc, row)
+	for len(fx.svc.pending_match_probes) > 0 do drain_match_probe(&fx.svc)
+	return true
+}
+
+confirm_stop_and_rematch :: proc(t: ^testing.T, fx: ^Fixture, inst_id: string, loc := #caller_location) -> bool {
+	return testing.expectf(t, bridge_confirm_stop(fx, inst_id), "stop receipt for %s applies", inst_id, loc = loc)
+}
+
+// confirm_pending_stops: the bridge confirms every outstanding lease-system
+// stop in the chain (a lease stop intent, no task, not yet confirmed).
+// Returns how many stops it confirmed.
+confirm_pending_stops :: proc(fx: ^Fixture, chain: domain.Task_Chain) -> int {
+	insts, _ := iface.agent_list_instances_by_chain(&fx.agents, chain.owner_user_id, string(chain.chain_id))
+	defer domain.agent_instances_destroy(insts)
+	n := 0
+	for inst in insts {
+		if !lease_stop_reason(inst.stop_reason) || inst.current_task_id != "" || inst.status_message == "pty_stop_confirmed" do continue
+		if bridge_confirm_stop(fx, inst.agent_instance_id) do n += 1
+	}
+	return n
+}
+
 count_events :: proc(fx: ^Fixture, task_id, kind: string) -> int {
 	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, domain.Task_ID(task_id), "u1")
 	n := 0
@@ -284,9 +354,11 @@ test_matcher_grants_idle_worker_and_queues_by_priority :: proc(t: ^testing.T) {
 	testing.expect_value(t, t3.state, domain.Task_State.Ready)
 	testing.expect(t, strings.contains(get_task(fx, "task_1").brief_json, "goal"), "brief kept")
 	// submit task_1 → holder stopped, P0 task_3 granted to the same (now free) instance
-	wake_log_reset(log)
 	submit_via_release(t, fx, lease)
 	testing.expect_value(t, get_task(fx, "task_1").state, domain.Task_State.Done) // no reviewers, no user approval
+	testing.expect(t, wake_log_has_stop(log, "inst_w1"), "completion stops the holder before any re-grant")
+	wake_log_reset(log)
+	confirm_stop_and_rematch(t, fx, "inst_w1")
 	testing.expect_value(t, get_task(fx, "task_3").state, domain.Task_State.In_Progress)
 	testing.expect_value(t, get_task(fx, "task_2").state, domain.Task_State.Ready)
 	l3, held3 := lease_of(fx, "inst_w1")
@@ -404,6 +476,9 @@ test_bridge_pin_and_offline_hold_until_hello :: proc(t: ^testing.T) {
 	// bridge comes online → hello → match
 	set_bridge_status(fx, "br_2", true)
 	on_bridge_hello(&fx.svc, "br_2", []string{"inst_w2"})
+	// The hello sweep stops the orphaned lease-free inst_w2 (no idle_since);
+	// its next generation takes the pinned task once that stop is confirmed.
+	testing.expect(t, bridge_confirm_stop(fx, "inst_w2"), "stop receipt applies")
 	testing.expect_value(t, get_task(fx, "task_pinned").state, domain.Task_State.In_Progress)
 	l2, h2 := lease_of(fx, "inst_w2")
 	testing.expect(t, h2 && l2.bridge_id == "br_2", "granted on hello to the br_2 instance")
@@ -591,7 +666,9 @@ test_idle_ttl_stops_stranded_instance :: proc(t: ^testing.T) {
 	testing.expect(t, wake_log_has_stop(log, "inst_w1"), "idle_ttl stop[] for a stranded live instance")
 	// never the coordinator
 	testing.expect(t, !wake_log_has_stop(log, "inst_coord"), "coordinator exempt")
-	// an instance that picked up a new lease meanwhile is left alone
+	// an instance that picked up a new lease meanwhile is left alone (the
+	// bridge finally confirms the stop, so a new generation can be granted)
+	testing.expect(t, bridge_confirm_stop(fx, "inst_w1"), "stop receipt applies")
 	wake_log_reset(log)
 	_ = publish_task(t, fx, chain, "task_2")
 	_, held2 := lease_of(fx, "inst_w1")
@@ -677,13 +754,21 @@ test_instance_terminal_blocks_until_explicit_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, parked.attempt_no, 1)
 	on_instance_terminal(&fx.svc, "inst_w1")
 	testing.expect_value(t, count_events(fx, "task_1", EV_BLOCKED), 1)
+	// The retained claim's Start is a confirmed relaunch (start_instance_confirmed).
+	bridge := Confirming_Bridge{fx = fx}
+	confirming_bridge_attach(log, &bridge)
+	gen := inst.run_count
 	started, err := start_task_agent(&fx.svc, contracts.Auth_Context{kind = .Session, user_id = "u1"}, parked.task_id)
-	testing.expect(t, started && err.code == .None && wake_log_has_run(log, "inst_w1"), "explicit user retry dispatches warm instance")
+	testing.expectf(t, started && err.code == .None && bridge.launches == 1, "explicit user retry dispatches warm instance (%v %s)", err.code, err.message)
+	relaunched, _, _ := iface.agent_get_instance(&fx.agents, "inst_w1")
+	testing.expect_value(t, relaunched.run_count, gen + 1)
 	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "term")
 }
 
 // A generic user start/restart: the agent's own start-success recovers the
 // parked task with no second ticket answer; a duplicate signal is a no-op.
+// Since 64aea49f any live process answers the block: the readiness flag is not
+// required (user decision 2026-11-28, T2).
 @(test)
 test_start_success_recovers_matching_agent_block :: proc(t: ^testing.T) {
 	fx, log, ok := lease_fixture(t, "c_ready")
@@ -699,16 +784,16 @@ test_start_success_recovers_matching_agent_block :: proc(t: ^testing.T) {
 	_, _, _ = iface.agent_save_instance(&fx.agents, inst)
 	on_instance_terminal(&fx.svc, "inst_w1")
 	if !testing.expect(t, is_agent_not_running_block(get_task(fx, "task_1").blocked_on_json), "dead holder parks") do return
-	// Not yet ready: a launching instance answers nothing.
+	// A live (still starting) process already answers the block.
 	inst.runtime_status = "starting"
 	_, _, _ = iface.agent_save_instance(&fx.agents, inst)
 	on_start_success(&fx.svc, inst)
-	testing.expect(t, is_agent_not_running_block(get_task(fx, "task_1").blocked_on_json), "no recovery before readiness")
+	_, held := lease_of(fx, "inst_w1")
+	testing.expect(t, held && get_task(fx, "task_1").blocked_on_json == "", "a live process answers and regrants")
+	// Readiness and a duplicate signal are no-ops.
 	inst.runtime_status = "running"
 	_, _, _ = iface.agent_save_instance(&fx.agents, inst)
 	on_start_success(&fx.svc, inst)
-	_, held := lease_of(fx, "inst_w1")
-	testing.expect(t, held && get_task(fx, "task_1").blocked_on_json == "", "readiness answers and regrants")
 	on_start_success(&fx.svc, inst)
 	leases, _ := iface.taskchain_list_leases_by_chain(&fx.repo, chain.chain_id)
 	testing.expect_value(t, len(leases), 1)
@@ -851,10 +936,10 @@ test_bridge_blip_under_ttl_keeps_lease :: proc(t: ^testing.T) {
 	testing.expect_value(t, get_task(fx, "task_1").attempt_no, 1)
 	testing.expect(t, !wake_log_has_stop(log, "inst_w1") && !wake_log_has_run(log, "inst_w1"), "holder neither stopped nor restarted")
 	// A REAL death reported while the bridge is Online still expires at once.
+	// A projected status is not evidence; the bridge's generation-bound
+	// roster is (drain_instance_terminal_probes: instance gone, bridge Online).
 	inst, _, _ := iface.agent_get_instance(&fx.agents, "inst_w1")
-	inst.runtime_status = "unreachable" // heartbeat reconcile shape (bridge Online, instance gone)
-	_, _, _ = iface.agent_save_instance(&fx.agents, inst)
-	on_instance_terminal(&fx.svc, "inst_w1")
+	on_instance_terminal(&fx.svc, "inst_w1", &inst, same.lease_id, absence = .missing_from_pty_roster)
 	testing.expect_value(t, count_events(fx, "task_1", EV_BLOCKED), 1)
 	testing.expect(t, is_agent_not_running_block(get_task(fx, "task_1").blocked_on_json), "dead holder blocks when bridge is online")
 }
