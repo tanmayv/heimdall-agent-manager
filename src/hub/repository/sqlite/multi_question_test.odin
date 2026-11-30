@@ -1,5 +1,6 @@
 package sqlite
 
+import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -34,4 +35,25 @@ test_multi_question_answer_survives_reopen :: proc(t: ^testing.T) {
 	testing.expect_value(t, duplicate_err.code, domain.Error_Code.None)
 	rows, _ := iface.content_list_messages(&repo, "chat_mq", "mq_owner", 200, "")
 	testing.expect_value(t, len(rows), 2)
+}
+
+// The rule may skip rows, but it must still find the newest one by index.
+@(test)
+test_question_freshness_uses_the_visible_conversation_index :: proc(t: ^testing.T) {
+	conn, ok := tmpl_clone_migrated(t)
+	if !ok do return
+	defer close(&conn)
+	queries := [?]string{LATEST_VISIBLE_MESSAGE_SQL, ANSWER_QUESTION_SQL, "SELECT m.message_id" + ACTIONABLE_MESSAGE_FROM + " WHERE c.owner_user_id = ?;"}
+	for query in queries {
+		stmt: sqlite3_stmt
+		sql := strings.clone_to_cstring(strings.concatenate({"EXPLAIN QUERY PLAN ", query}, context.temp_allocator), context.temp_allocator)
+		if !testing.expect_value(t, sqlite3_prepare_v2(conn.db, sql, -1, &stmt, nil), SQLITE_OK) do continue
+		plan := make([dynamic]string, context.temp_allocator)
+		for sqlite3_step(stmt) == SQLITE_ROW do append(&plan, strings.clone(column_text_unowned(stmt, 3), context.temp_allocator))
+		sqlite3_finalize(stmt)
+		text := strings.join(plan[:], "; ", context.temp_allocator)
+		testing.expectf(t, strings.contains(text, "idx_chat_visible_conversation (conversation_id=? AND owner_user_id=?)"), "plan: %s", text)
+		testing.expectf(t, !strings.contains(text, "TEMP B-TREE"), "no sort: %s", text)
+		for scan in ([]string{"SCAN chat_messages", "SCAN r", "SCAN m"}) do testing.expectf(t, !strings.contains(text, scan), "no message scan: %s", text)
+	}
 }

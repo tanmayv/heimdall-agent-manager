@@ -53,10 +53,10 @@ not_open :: proc() -> domain.Domain_Error {
 
 // Probe one newest visible row per conversation, not every historical
 // message. This is the same insertion order as the atomic answer write.
-@(private="file")
+@(private="package")
 ACTIONABLE_MESSAGE_FROM :: ` FROM chat_conversations c JOIN chat_messages m ON m.rowid = (
 	SELECT r.rowid FROM chat_messages r WHERE r.conversation_id = c.conversation_id
-	  AND r.owner_user_id = c.owner_user_id AND r.direction != 'agent_to_agent'
+	  AND r.owner_user_id = c.owner_user_id AND` + QUESTION_FRESHNESS_ROW + `
 	ORDER BY r.rowid DESC LIMIT 1)`
 
 @(private="file")

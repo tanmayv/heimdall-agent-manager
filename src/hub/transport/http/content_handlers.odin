@@ -485,7 +485,7 @@ memory_update_input :: proc(body: string) -> (content_service.Memory_Update_Inpu
 	return input, has_any
 }
 chat_input :: proc(body:string)->content_service.Chat_Input{ return content_service.Chat_Input{agent_id=json_string(body,"agent_id"),agent_instance_id=json_string(body,"agent_instance_id"),chain_id=json_string(body,"chain_id"),project_id=domain.Project_ID(json_string(body,"project_id")),title=json_string(body,"title"),initial_body=json_object_string(body,"initial_message","body"),artifact_ids_json=json_array_raw(body,"artifact_ids"),bridge_id=json_string(body,"bridge_id"),provider=json_string(body,"provider"),provider_profile=json_string(body,"provider_profile"),model=json_string(body,"model")} }
-message_input :: proc(body:string)->content_service.Message_Input{ return content_service.Message_Input{body=json_string(body,"body"),artifact_ids_json=json_array_raw(body,"artifact_ids")} }
+message_input :: proc(body:string)->content_service.Message_Input{ return content_service.Message_Input{body=json_string(body,"body"),artifact_ids_json=json_array_raw(body,"artifact_ids"),action_card_id=jsonx.extract_string(body,"action_card_id",top_level_only=true,allocator=context.temp_allocator)} }
 pane_capture_input :: proc(body:string)->content_service.Pane_Capture_Input{ return content_service.Pane_Capture_Input{width=json_body_int(body,"width",80),settle_ms=json_body_int(body,"settle_ms",3000),line_limit=json_body_int(body,"line_limit",120)} }
 artifact_input :: proc(body:string)->content_service.Artifact_Input{
 	content := json_string(body,"content")

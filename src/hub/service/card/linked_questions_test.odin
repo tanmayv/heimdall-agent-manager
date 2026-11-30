@@ -8,6 +8,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import sqlite "odin_test:hub/repository/sqlite"
+import agent "odin_test:hub/service/agent"
 import content "odin_test:hub/service/content"
 import taskv2 "odin_test:hub/service/taskv2"
 import vault "odin_test:lib/vault"
@@ -358,4 +359,75 @@ test_coordinator_unblock_retires_linked_question :: proc(t: ^testing.T) {
 	testing.expect(t, !content.message_is_latest_visible(&h.content_svc, source), "the still-latest chat row is no longer eligible")
 	_, inserted, aerr := content.answer_questions(&h.content_svc, ph_auth(), source.conversation_id, source.message_id, phq_submission())
 	testing.expect(t, !inserted && aerr.code == .Question_Stale, "late chat answer conflicts after coordinator unblock")
+}
+
+// An action card of inst_q that the user decided, with its outcome told in the chat.
+phq_decide_action_card :: proc(t: ^testing.T, h: ^Projector_Harness, approve: bool) -> bool {
+	agents := agent.Agent_Service{agents = &h.agents}
+	h.svc.agents = &agents
+	defer h.svc.agents = nil
+	h.content_svc.cards = &h.cards
+	card, created, err := create_card(&h.svc, phq_auth("inst_q"), {title = "Approve the change", provider = "agent"})
+	if !testing.expectf(t, created, "action card: %s", err.message) do return false
+	decided: bool
+	if approve do _, decided, err = accept_card(&h.svc, ph_auth(), card.card_id)
+	else do _, decided, err = reject_card(&h.svc, ph_auth(), card.card_id)
+	if !testing.expectf(t, decided, "decide: %s", err.message) do return false
+	_, sent, send_err := content.send_message(&h.content_svc, ph_auth(), "chat_q", {body = phq_seal("outcome"), action_card_id = string(card.card_id)})
+	return testing.expectf(t, sent, "outcome: %s", send_err.message)
+}
+
+@(test)
+test_action_card_outcome_keeps_the_deck_question :: proc(t: ^testing.T) {
+	for approve in ([]bool{true, false}) {
+		for grouped in ([]bool{true, false}) {
+			h: Projector_Harness
+			ph_open(t, &h, "outcome_deck", in_memory = true)
+			defer ph_close(&h)
+			phq_wire(&h)
+			phq_inst(t, &h, "inst_q")
+			ph_conversation(t, &h, "chat_q", "inst_q")
+			label := phq_seal("Staging")
+			if grouped {
+				phq_source(t, &h, "msg_q", "inst_q", "chat_q")
+			} else {
+				raw, _ := json.marshal(struct{options: []string}{{label}}, allocator = context.temp_allocator)
+				ph_message(t, &h, "msg_q", "chat_q", "inst_q", "agent_to_user", PHQ_NOW, string(raw))
+			}
+			if !phq_decide_action_card(t, &h, approve) do return
+			card, found := ph_card(t, &h, attention_message_card_id("inst_q"))
+			testing.expect(t, found && card.status == domain.CARD_STATUS_PENDING, "the deck keeps the question")
+			reconcile_attention(&h.svc)
+			card, _ = ph_card(t, &h, attention_message_card_id("inst_q"))
+			testing.expect_value(t, card.status, domain.CARD_STATUS_PENDING)
+			if grouped {
+				raw, _ := json.marshal(phq_submission(), allocator = context.temp_allocator)
+				_, answered, err := accept_card(&h.svc, ph_auth(), card.card_id, {expected_message_id = "msg_q", question_answer_json = string(raw)})
+				testing.expectf(t, answered, "answered in the deck: %s", err.message)
+			} else {
+				_, answered, err := accept_card(&h.svc, ph_auth(), card.card_id, {expected_message_id = "msg_q", option_id = "0", note = label})
+				testing.expectf(t, answered, "answered in the deck: %s", err.message)
+			}
+		}
+	}
+}
+
+@(test)
+test_action_card_outcome_keeps_a_linked_question_which_settles_once :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	task, source, ok := phq_open_link(t, &h)
+	defer ph_close(&h)
+	if !ok || !phq_decide_action_card(t, &h, true) do return
+	card, found := ph_card(t, &h, attention_task_card_id(task.task_id))
+	testing.expect(t, found && card.status == domain.CARD_STATUS_PENDING && attention_json_field(card.action_refs_json, "message_id") == source.message_id, "the ticket card keeps the chat controls")
+	for attempt in 0..<2 {
+		_, inserted, err := content.answer_questions(&h.content_svc, ph_auth(), "chat_q", source.message_id, phq_submission())
+		testing.expectf(t, err.code == .None && inserted == (attempt == 0), "answer %d: %s", attempt, err.message)
+	}
+	row, _, _ := iface.taskchain_get_task(&h.tasks, task.task_id)
+	testing.expect(t, row.blocked_on_json == "", "the answer settles the ticket")
+	events, _ := iface.taskchain_list_events_by_task(&h.tasks, task.task_id, PH_OWNER)
+	answers := 0
+	for event in events do if event.kind == taskv2.EV_ANSWERED do answers += 1
+	testing.expect_value(t, answers, 1)
 }

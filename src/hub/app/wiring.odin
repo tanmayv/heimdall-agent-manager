@@ -480,6 +480,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.task_engine.lease_stall_seconds = config.lease_stall_seconds if config.lease_stall_seconds > 0 else -1
 	graph.task_engine.content = &graph.repos.content
 	graph.content.uow_factory = &graph.uow_factory
+	graph.content.cards = &graph.repos.cards
 	graph.content.vault_directory = &graph.vault_directory_repo
 	graph.task_engine.uow_factory = &graph.uow_factory
 	graph.task_engine.agent_service = &graph.agents

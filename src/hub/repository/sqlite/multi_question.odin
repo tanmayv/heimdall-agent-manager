@@ -1,18 +1,21 @@
 package sqlite
 
-import "core:strings"
 import domain "odin_test:hub/domain"
+
+// The rows that decide whether a question is still the newest message. Columns
+// are unqualified: they belong to the innermost FROM, which must be chat_messages.
+// The first term is the partial index idx_chat_visible_conversation's own. The
+// rest skips the outcome of an action card the hub checked; only hub code writes
+// the metadata of a user message (content/action_card_outcome.odin).
+QUESTION_FRESHNESS_ROW :: ` direction != 'agent_to_agent' AND NOT (direction = 'user_to_agent' AND message_type = 'text'
+	AND CASE WHEN json_valid(metadata_json) THEN json_type(metadata_json, '$.action_card_outcome') IS 'object' ELSE false END)`
+
+LATEST_VISIBLE_MESSAGE_SQL :: "SELECT " + CHAT_MESSAGE_SELECT + " FROM chat_messages WHERE conversation_id=? AND owner_user_id=? AND" + QUESTION_FRESHNESS_ROW + " ORDER BY rowid DESC LIMIT 1;"
 
 // One SQL statement is the freshness check AND insert. The fixed answer primary
 // key gives exactly one durable answer under concurrent submit/retry. No separate
 // transaction on the shared connection, no check-then-write race, no migration.
-content_answer_question_sqlite :: proc(ctx: rawptr, source, answer: domain.Chat_Message) -> (domain.Chat_Message, bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
-	defer tx_repository_leave(guard)
-
-	impl := (^Content_Repo_SQLite)(ctx)
-	stmt: sqlite3_stmt
-	q := `INSERT INTO chat_messages
+ANSWER_QUESTION_SQL :: `INSERT INTO chat_messages
 		(message_id, conversation_id, owner_user_id, direction, sender_agent_id, sender_agent_instance_id,
 		 body, artifact_ids_json, message_type, message_status, metadata_json, created_at, delivered_at, read_at)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
@@ -22,9 +25,16 @@ content_answer_question_sqlite :: proc(ctx: rawptr, source, answer: domain.Chat_
 		  AND (s.message_type='multi_question' OR (CASE WHEN json_valid(s.metadata_json)
 		       THEN json_type(s.metadata_json,'$.options')='array' AND json_array_length(s.metadata_json,'$.options')>0 ELSE false END))
 		  AND s.rowid=(SELECT rowid FROM chat_messages WHERE conversation_id=s.conversation_id
-		                 AND owner_user_id=s.owner_user_id AND direction != 'agent_to_agent' ORDER BY rowid DESC LIMIT 1)
+		                 AND owner_user_id=s.owner_user_id AND` + QUESTION_FRESHNESS_ROW + ` ORDER BY rowid DESC LIMIT 1)
 		ON CONFLICT(message_id) DO NOTHING;`
-	if sqlite3_prepare_v2(impl.conn.db, strings.clone_to_cstring(q, context.temp_allocator), -1, &stmt, nil) != SQLITE_OK do return {}, false, domain.domain_error(.Internal_Error, "failed to prepare question answer")
+
+content_answer_question_sqlite :: proc(ctx: rawptr, source, answer: domain.Chat_Message) -> (domain.Chat_Message, bool, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+
+	impl := (^Content_Repo_SQLite)(ctx)
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(impl.conn.db, ANSWER_QUESTION_SQL, -1, &stmt, nil) != SQLITE_OK do return {}, false, domain.domain_error(.Internal_Error, "failed to prepare question answer")
 	defer sqlite3_finalize(stmt)
 	bind_message(stmt, answer)
 	bind_text(stmt, 15, source.message_id)
@@ -47,8 +57,7 @@ content_answer_question_sqlite :: proc(ctx: rawptr, source, answer: domain.Chat_
 content_latest_user_visible_message_sqlite :: proc(ctx: rawptr, cid: string, owner: domain.User_ID) -> (domain.Chat_Message, bool, domain.Domain_Error) {
 	impl := (^Content_Repo_SQLite)(ctx)
 	stmt: sqlite3_stmt
-	q := strings.concatenate({"SELECT ", CHAT_MESSAGE_SELECT, " FROM chat_messages WHERE conversation_id=? AND owner_user_id=? AND direction != 'agent_to_agent' ORDER BY rowid DESC LIMIT 1;"}, context.temp_allocator)
-	if sqlite3_prepare_v2(impl.conn.db, strings.clone_to_cstring(q, context.temp_allocator), -1, &stmt, nil) != SQLITE_OK do return {}, false, domain.domain_error(.Internal_Error, "failed latest visible message lookup")
+	if sqlite3_prepare_v2(impl.conn.db, LATEST_VISIBLE_MESSAGE_SQL, -1, &stmt, nil) != SQLITE_OK do return {}, false, domain.domain_error(.Internal_Error, "failed latest visible message lookup")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, cid)
 	bind_text(stmt, 2, string(owner))

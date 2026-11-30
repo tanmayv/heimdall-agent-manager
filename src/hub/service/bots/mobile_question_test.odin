@@ -8,6 +8,7 @@ import "core:testing"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
 import channel "odin_test:hub/service/channel"
 import content "odin_test:hub/service/content"
 import platform "odin_test:hub/platform"
@@ -310,4 +311,41 @@ test_mobile_question_oversized_labels_fall_back_without_dropping_options :: proc
 	g.questions[0].options=g.questions[0].options[:3]
 	fallback:=mobile_question_presentation({"Pick one",g},code,"whatsapp","",true)
 	testing.expect(t,len(fallback.buttons)==0,"the WhatsApp label limit applies even when the button count fits")
+}
+
+// The outcome of a decided action card leaves a phone question answerable; an
+// ordinary message still expires it.
+@(test)
+test_mobile_question_survives_an_action_card_outcome :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t,virtual.arena_init_growing(&arena)==nil) do return
+	defer virtual.arena_destroy(&arena)
+	context.allocator=virtual.arena_allocator(&arena)
+	context.temp_allocator=context.allocator
+	f: Mobile_Test
+	if !mobile_test_open(t,&f,"telegram") do return
+	defer activation_fixture_close(&f.vault_fixture.fixture)
+	defer vault.keyring_wipe(&f.vault_fixture.kr)
+	impl: sqlite.Card_Repo_SQLite
+	cards:=sqlite.new_card_repository(&impl,&f.vault_fixture.fixture.pair.conn)
+	f.svc.cards=&cards
+	input:=mobile_test_seed(t,&f)
+	if input=="" do return
+	for marked,i in ([]bool{true,false}) {
+		source:=mobile_test_author(t,&f,input,MOBILE_TEST_SINGLE)
+		if source.message_id=="" do return
+		ledger:=mobile_test_present(t,&f,source)
+		if ledger.code=="" do return
+		card_id:=fmt.tprintf("crd_mobile_%d",i)
+		_,created,card_err:=iface.card_create(&cards,{card_id=domain.Card_ID(card_id),owner_user_id="alice",title="Approve",provider="agent",
+			source_refs_json="[]",operations_json="[]",guard_json="{}",status=domain.CARD_STATUS_ACCEPTED,kind=domain.CARD_KIND_APPROVAL,
+			action_refs_json=strings.concatenate({`{"agent_instance_id":"`,f.instance.agent_instance_id,`"}`}),created_at=f.fake.now,updated_at=f.fake.now})
+		if !testing.expect(t,created,card_err.message) do return
+		body,_:=vault.seal_string("outcome",&f.vault_fixture.kr)
+		_,sent,send_err:=content.persist_user_message(&f.svc,{kind=.Internal_User,user_id="alice"},f.instance.conversation_id,
+			{body=body,artifact_ids_json="[]",action_card_id=card_id if marked else ""})
+		if !testing.expect(t,sent,send_err.message) do return
+		mobile_test_answer(t,&f,mobile_test_event(&f,fmt.tprintf("%d",80+i),fmt.tprintf("/answer %s 1",ledger.code)))
+		testing.expect_value(t,f.fake.receipt,MOBILE_ANSWER_SAVED if marked else MOBILE_ANSWER_STALE)
+	}
 }
