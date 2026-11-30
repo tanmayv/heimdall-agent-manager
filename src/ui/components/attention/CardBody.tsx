@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { useDispatch } from 'react-redux';
 import { Button, Modal, ModalBody } from '@ui';
+import { actionsApi } from '../../api/endpoints/actions';
+import { agentsApi } from '../../api/endpoints/agents';
 import { issuesApi } from '../../api/endpoints/issues';
 import { memoryApi } from '../../api/endpoints/memory';
 import { projectsApi } from '../../api/endpoints/projects';
 import { tasksApi } from '../../api/endpoints/tasks';
 import { openArtifactPage } from '../../utils/artifactPage';
-import { maskVaultArmored } from '../../utils/vaultContent';
+import { decryptEmbeddedVaultTokens, isVaultArmored, maskVaultArmored } from '../../utils/vaultContent';
 import MarkdownBody from '../MarkdownBody';
 import { useDecryptedText } from '../vault';
 import { cardText } from './compactCardModel';
@@ -22,7 +24,19 @@ async function resourceName(dispatch: any, type: string, id: string): Promise<st
   if (type === 'issue') return (await read(issuesApi.endpoints.getIssue.initiate({ issueId: id }, once)))?.title;
   if (type === 'memory') return (await read(memoryApi.endpoints.getMemory.initiate({ memoryId: id }, once)))?.title;
   if (type === 'project') return (await read(projectsApi.endpoints.fetchProject.initiate({ projectId: id }, once)))?.project?.name;
-  return '';
+  if (type === 'agent') return (await read(agentsApi.endpoints.fetchAgentIdentity.initiate({ agentId: id }, once)))?.agent?.name;
+  if (type === 'conversation') {
+    return (await read(agentsApi.endpoints.fetchAgentInstance.initiate({ instanceId: id }, once)))?.instance?.display_name ?? '';
+  }
+  if (type === 'action') return (await read(actionsApi.endpoints.fetchAction.initiate({ id }, once)))?.action?.name ?? '';
+  return ''; // A shell's command is sealed and long: it reads as "Shell".
+}
+
+/** A link inside a card's text was followed: leave the card. True when the click was one. */
+export function followCardLink(event: React.MouseEvent, onNavigate?: () => void): boolean {
+  if (!(event.target as HTMLElement).closest('[data-artifact-id], a[href^="#"], a[href^="/"]')) return false;
+  if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) onNavigate?.();
+  return true;
 }
 
 /**
@@ -71,7 +85,8 @@ export function CardBody({ source, debug, refs, onNavigate }: {
     let current = true;
     for (const link of Array.from(content.current?.querySelectorAll<HTMLElement>('a[data-resource-id]') ?? [])) {
       const { resourceId = '', resourceType = '' } = link.dataset;
-      resourceName(dispatch, resourceType, resourceId).then((value) => {
+      resourceName(dispatch, resourceType, resourceId).then(async (found) => {
+        const value = isVaultArmored(found) ? await decryptEmbeddedVaultTokens(found) : found;
         const name = cardText(maskVaultArmored(String(value || '')), 60, [resourceId]);
         const label = link.querySelector('[data-resource-label]');
         if (current && name && label) label.textContent = name;
@@ -84,10 +99,7 @@ export function CardBody({ source, debug, refs, onNavigate }: {
 
   const onClick = (event: React.MouseEvent) => {
     const target = event.target as HTMLElement;
-    if (target.closest('[data-artifact-id], a[href^="#"], a[href^="/"]')) {
-      if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) onNavigate?.();
-      return;
-    }
+    if (followCardLink(event, onNavigate)) return;
     const drawn = target.closest('.mermaid-diagram-container[data-mermaid-rendered="true"], [data-diagram-enlarge]');
     if (!drawn || window.getSelection?.()?.isCollapsed === false) return;
     setDiagram(target.closest('.mermaid-block')?.getAttribute('data-mermaid-code') || '');

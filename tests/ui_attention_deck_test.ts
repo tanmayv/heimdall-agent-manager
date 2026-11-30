@@ -1187,3 +1187,70 @@ test('dragging a table, code block or diagram never moves the deck; a diagram en
     }, { unlocked: true, routes: BODY_ROUTE(a.card_id, source) });
   } finally { delete (globalThis as any).mermaid; }
 });
+
+test('a patched card with a new request or a new body loads it, and only then', async () => {
+  const before = taskItem('patch', { request_key: 'rk0', order: [1, '2026-10-16T10:00:00Z'] });
+  let rows = [before];
+  const bodies: Record<string, string> = { rk1: 'First body', rk2: 'Second body' };
+  const counts = { total: 1, older: 0, message: 0, task: 1, memory: 0, approval: 0, agent_blocker: 0, snoozed: 0 };
+  const changes: any = { items: rows, views: [{ counts, card_ids: [before.card_id] }], revision: 1, epoch: 'e1', version: 2 };
+  const bodyRoute: any = { card_id: before.card_id, request_key: '', body: '' };
+  await withDeck([before], async (h) => {
+    const reads = () => h.hits.filter((hit) => hit.includes('/body'));
+    const lists = () => h.hits.filter((hit) => hit.includes('/attention?')).length;
+    const patch = async (version: number, key: string) => {
+      rows = [{ ...before, has_body: true, request_key: key }];
+      Object.assign(changes, { items: rows, version });
+      Object.assign(bodyRoute, { request_key: key, body: bodies[key] });
+      const { queueAttentionChange } = await import('../src/ui/api/attentionChanges.ts');
+      await h.act(async () => {
+        queueAttentionChange(h.store.dispatch, { epoch: 'e1', from: version - 1, version, cards: [{ card_id: before.card_id, kind: 'task' }] });
+        await new Promise((r) => setTimeout(r, 400));
+      });
+      await settle(h);
+    };
+    assert.deepEqual(reads(), [], 'no body, no read');
+    const listed = lists();
+    await patch(2, 'rk1');
+    assert.match(h.text(), /First body/, 'has_body became true');
+    await patch(3, 'rk2');
+    assert.match(h.text(), /Second body/);
+    assert.doesNotMatch(h.text(), /First body/);
+    await patch(4, 'rk2');
+    assert.deepEqual(reads().map((hit) => hit.slice(-3)), ['rk1', 'rk2'], 'the same request is not read again');
+    assert.equal(h.hits.filter((hit) => hit.includes('/attention/changes')).length, 3);
+    assert.equal(lists(), listed, 'the list was patched, not refetched');
+  }, { unlocked: true, page: (url) => ({ counts, items: url.searchParams.get('kind') === 'task' ? rows : [], epoch: 'e1', version: 1 }), routes: { '/attention/changes': changes, [`/attention/${before.card_id}/body`]: bodyRoute } });
+});
+
+test('details that did not load say so and can be retried', async () => {
+  const item = withBody('fail');
+  const answers: any = { [`/attention/${item.card_id}/body`]: new Response('{"error":{"message":"newer request"}}', { status: 409, headers: { 'content-type': 'application/json' } }) };
+  await withDeck([item], async (h) => {
+    await settle(h);
+    assert.match(h.text(), /The details did not load/);
+    answers[`/attention/${item.card_id}/body`] = { card_id: item.card_id, request_key: 'rk1', body: 'Now here' };
+    await click(h, 'Retry');
+    await settle(h);
+    assert.match(h.text(), /Now here/);
+    assert.doesNotMatch(h.text(), /did not load/);
+  }, { unlocked: true, routes: answers });
+});
+
+test('resource links read as names, and following one leaves the deck, from the gist too', async () => {
+  const item = withBody('names', { gist: ['Open [the board](#/chains/chain_x).'] });
+  await withDeck([item], async (h) => {
+    await settle(h);
+    await settle(h);
+    assert.deepEqual([...h.q('[data-debug-id$="-body"]').querySelectorAll('a')].map((a: any) => a.textContent), ['Deck worker', 'worker #4', 'Deck rule']);
+    await h.act(async () => h.q('[id$="-gist"] a').click());
+    assert.equal(h.closed(), 1);
+    await h.act(async () => h.q('[data-debug-id$="-body"] a').click());
+    assert.equal(h.closed(), 2);
+  }, { unlocked: true, routes: {
+    ...BODY_ROUTE(item.card_id, 'agt_18d12f2157c26a1f inst_18eca1144d04840a act_18eca1144d04840b'),
+    '/agents/agt_18d12f2157c26a1f': { id: 'agt_18d12f2157c26a1f', name: 'Deck worker' },
+    '/agent-instances/inst_18eca1144d04840a': { display_name: 'worker #4' },
+    '/actions/act_18eca1144d04840b': { id: 'act_18eca1144d04840b', name: 'Deck rule' },
+  } });
+});

@@ -387,9 +387,10 @@ export function renderMarkdown(source: string, copyAll = true): string {
   return copyBtn + renderBlocks(source);
 }
 
-/** Inline Markdown only: emphasis, code, links. For one-line texts that stay compact. */
-export function renderInlineMarkdown(source: string): string {
-  return showIdsAsNames(renderInline(source.replace(/\u0000/g, '')));
+/** Inline Markdown only: emphasis, code, links. For one-line texts; `show` sees the text the reader would, never an address. */
+export function renderInlineMarkdown(source: string, show: (text: string) => string = (text) => text): string {
+  return showIdsAsNames(renderInline(source.replace(/\u0000/g, '')))
+    .split(/(<[^>]+>)/g).map((token) => token.startsWith('<') ? token : show(token)).join('');
 }
 
 /** A Hub ID (prefix and long hex) or a commit hash. Snake case words such as `task_list` are not. */

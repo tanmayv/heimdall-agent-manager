@@ -18,12 +18,11 @@ import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
 import { useArtifactPreview } from '../ArtifactAttachmentPreview';
 import { messageOptionsEligible, visibleMessageOptions } from '../chat/types';
-import { renderInlineMarkdown } from '../markdownRender';
 import { DecryptedMarkdown, useDecryptedText } from '../vault';
 import { BLOCKER_RESOLVE_CONFIRM_MS } from './AgentBlockerCard';
 import { AttentionComposer, type AttentionComposerDraft, type ComposerSubmit } from './AttentionComposer';
 import { hideKey } from './attentionModel';
-import { CardBody } from './CardBody';
+import { CardBody, followCardLink } from './CardBody';
 import { cardChainId, cardGist, cardText, namedLinks, type CompactLink } from './compactCardModel';
 
 const REASONS = ['Clarify the recommendation', 'Address the risks', 'Provide more evidence'];
@@ -90,7 +89,7 @@ function Plan({ chainId, plan, onClose }: { chainId: string; plan: AttentionPlan
 }
 
 /** `bounded` keeps a small surface compact; the deck has room and scrolls instead. */
-function Gist({ lines, debug, bounded }: { lines: string[]; debug: string; bounded: boolean }) {
+function Gist({ lines, debug, bounded, onNavigate }: { lines: string[]; debug: string; bounded: boolean; onNavigate?: () => void }) {
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const [expand, setExpand] = useState(false);
@@ -110,11 +109,24 @@ function Gist({ lines, debug, bounded }: { lines: string[]; debug: string; bound
   return (
     <div className="text-sm leading-5 text-muted">
       <div ref={viewport} id={`${debug}-gist`} className={expand || !bounded ? '' : 'max-h-36 overflow-hidden'}>
-        <div ref={content} className="break-words">{lines.map((line, i) => <p key={i} dangerouslySetInnerHTML={{ __html: renderInlineMarkdown(line) }} />)}</div>
+        <div ref={content} className="break-words" onClick={(event) => {
+          const artifact = (event.target as HTMLElement).closest('[data-artifact-id]')?.getAttribute('data-artifact-id');
+          if (artifact) openArtifactPage(artifact);
+          followCardLink(event, onNavigate);
+        }}>{lines.map((line, i) => <p key={i} dangerouslySetInnerHTML={{ __html: line }} />)}</div>
       </div>
       {overflow || expand ? <Button size="sm" variant="ghost" data-debug-id={`${debug}-gist-toggle`}
         aria-expanded={expand} aria-controls={`${debug}-gist`} onClick={() => setExpand(!expand)}>{expand ? 'Show less' : 'Read full gist'}</Button> : null}
     </div>
+  );
+}
+
+function DetailsFailed({ debug, retry, busy }: { debug: string; retry: () => void; busy: boolean }) {
+  return (
+    <p role="alert" data-debug-id={`${debug}-details-failed`} className="flex flex-wrap items-center gap-2 text-sm text-danger">
+      The details did not load.
+      <Button size="sm" disabled={busy} data-debug-id={`${debug}-details-retry`} onClick={retry}>Retry</Button>
+    </p>
   );
 }
 
@@ -133,7 +145,8 @@ function MemoryText({ memoryId, debug, refs }: { memoryId: string; debug: string
     <div className="basis-full">
       <Button size="sm" variant="ghost" aria-expanded={open} disabled={!unlocked} data-debug-id={`${debug}-text`} onClick={() => setOpen(!open)}>{open ? 'Hide text' : 'Show text'}</Button>
       {text ? <CardBody key={text} source={text} debug={debug} refs={refs} /> :
-        open && unlocked ? <p role="status" className="text-sm text-muted">{result.isFetching ? 'Loading…' : 'This text is unavailable.'}</p> : null}
+        !open || !unlocked ? null : result.isError ? <DetailsFailed debug={debug} retry={result.refetch} busy={result.isFetching} /> :
+          <p role="status" className="text-sm text-muted">{result.isFetching ? 'Loading…' : 'This text is unavailable.'}</p>}
     </div>
   );
 }
@@ -508,6 +521,8 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
   // The source's own words stand in for the gist line taken from them; an ask's body adds to its gist.
   const own = !show ? '' : card.messageActive ? card.source.body || '' :
     item.kind === 'memory' ? memoryText(memory.currentData) : item.kind === 'approval' ? proposal.currentData?.card?.rationale ?? '' : '';
+  // A card without details and one whose details failed must not look the same.
+  const failed = [ask, memory, proposal].find((read) => show && read.isError);
   const body = own || (show ? ask.currentData ?? '' : '');
   const gist = own ? [] : cardGist(item);
   const shotRefs: unknown[] = Array.isArray(item.shots) ? item.shots : [];
@@ -541,8 +556,9 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
       <div className={`mt-2 min-h-0 flex-1 ${nativeSwipe ? '' : 'touch-pan-y'} space-y-2 overflow-y-auto overscroll-y-contain pr-1`}>
         {grouped || gist.length ? <div data-card-text className="select-text">
           {grouped ? <p className="text-sm text-muted">Approve or delete them together, or open the group to pick one at a time.</p> :
-            <Gist lines={gist} debug={debug} bounded={nativeSwipe} />}
+            <Gist lines={gist} debug={debug} bounded={nativeSwipe} onNavigate={card.onNavigate} />}
         </div> : null}
+        {failed && !body ? <DetailsFailed debug={debug} retry={failed.refetch} busy={failed.isFetching} /> : null}
         {body.trim() && !grouped ? <CardBody key={body} source={body} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {item.plan_stale ? <p role="status" className="text-sm text-warning">The plan changed. Ask for a new plan review before approving.</p> : null}
         {card.visible && shots.length ? <div aria-label="Screenshots" className="flex flex-wrap gap-1.5">{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} />)}</div> : null}

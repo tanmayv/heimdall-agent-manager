@@ -148,13 +148,13 @@ test('Mermaid runs strict and a diagram cannot loosen it', async () => {
 
 test('a drawn diagram is cleaned of scripts, links, handlers and external loads', async () => {
   const { JSDOM } = await import('jsdom');
-  const { cleanDiagramSvg, EXTERNAL_IMAGE_SHAPE } = await import('../src/ui/components/mermaidSafety.ts');
+  const { cleanDiagramSvg } = await import('../src/ui/components/mermaidSafety.ts');
   const dom = new JSDOM('<div></div>');
   const saved = (globalThis as any).document;
   (globalThis as any).document = dom.window.document;
   try {
     const host = dom.window.document.querySelector('div')!;
-    host.replaceChildren(cleanDiagramSvg(`<svg id="m"><style>#m .node{fill:red}</style><style>body:has(#m) button{display:none}</style><style>@import "https://evil.test/a.css";</style>
+    host.replaceChildren(cleanDiagramSvg(`<svg id="m"><style>#m .node{fill:red}</style><style>body:has(#m) button{display:none}</style><style>@import "https://evil.test/a.css";</style><style>#m{fill:u\\72l(https://evil.test/c)}</style><rect style="fill:u\\72l(https://evil.test/d)"/>
       <script>1</script><a xlink:href="https://evil.test" href="javascript:1" target="_top"><text>keep</text></a>
       <image href="https://evil.test/x.png"/><use href="#arrow"/><path marker-end="url(#m_end)" style="fill:url(https://evil.test/f)"/><animate attributeName="href" to="javascript:1"/>
       <g onclick="x()" tabindex="0" data-artifact-id="art_x" data-id="A"><foreignObject><div><form action="//evil.test"><input><button>Approve</button></form><img src="https://evil.test/i.png" onerror="x()"></div></foreignObject></g></svg>`));
@@ -167,6 +167,32 @@ test('a drawn diagram is cleaned of scripts, links, handlers and external loads'
     assert.equal(svg.querySelector('g')!.getAttribute('data-id'), 'A');
     assert.match(svg.querySelector('style')!.textContent!, /fill:red/);
   } finally { (globalThis as any).document = saved; }
-  for (const bad of ['A@{ img: "https://evil.test/a.png" }', 'A@{img: //evil.test}', "A@{ shape: x, 'img' : 'http://e' }"]) assert.ok(EXTERNAL_IMAGE_SHAPE.test(bad), bad);
-  for (const good of ['A[img] --> B', 'A@{ img: "data:image/png;base64,AA" }', 'imgs: 3']) assert.ok(!EXTERNAL_IMAGE_SHAPE.test(good), good);
+});
+
+test('a diagram that could call an outside address is refused before it is drawn; ordinary text is not', async () => {
+  const { drawableDiagram } = await import('../src/ui/components/mermaidSafety.ts');
+  const flow = (line: string) => `flowchart LR\n${line}\nA --> B`;
+  for (const bad of [
+    flow('A@{ img: "https://evil.test/a.png" }'), flow("A@{ shape: x, 'img' : 'http://e' }"), flow('A@{ label: "}", img: "//e" }'),
+    flow('A@{ "\\x69mg": "http://host/x", label: "a" }'), flow('A@{ "\\u0069mg": "http://host/x" }'), flow('A@{\n "im\\\n g": "http://h" }'),
+    flow('A@{ k: &a img, *a : "http://host/x" }'), flow('A@{ img: |\n ht\n tps://h\n}'),
+    'stateDiagram-v2\nclassDef c background-image:url(http://host/x)\nclass S c', 'block-beta\nA\nstyle A background-image:URL(http://host/x)',
+    flow('style A fill:u\\72l(http://host/x)'), flow('style A fill:\\url(http://host/x)'), flow('style A fill:image-set("http://host/x")'),
+    flow('style A fill:u%%{init: {}}%%rl(x)'), flow('A%%{init: {}}%%@{ shape: x }'),
+    '%%{init: {"themeVariables": {"x": "\\u0075rl(\\u002f/h)"}}}%%\n' + flow('A'), flow('A["\\u0068ttps://h"]'),
+    'sequenceDiagram\nproperties A: {"icon": "https://host/x"}', 'sequenceDiagram\nproperties A: {"\\u0069con": "x"}', flow('%%x\n@import "x"'),
+  ]) assert.equal(drawableDiagram(bad), null, bad);
+  for (const good of [
+    'classDiagram\nclass P {\n img: string\n}', flow('A[img: logo]'), 'sequenceDiagram\nA->>B: img: ready', flow('A["one\\ntwo"]'), flow('A[\\parallel\\]'),
+    '%%{init: {"theme": "dark"}}%%\n' + flow('A'), flow('A@{ shape: rounded, label: "x" }'), 'sequenceDiagram\nA->>B: properties and icon',
+  ]) assert.equal(drawableDiagram(good), good);
+  assert.equal(drawableDiagram(flow('A[https://a.test]'))!.replaceAll('\u200b', ''), flow('A[https://a.test]'), 'an address stays readable');
+  assert.doesNotMatch(drawableDiagram(flow('A[https://a.test //b ht\ttp://c]'))!, /https?:\/|\/\/|\t/, 'but cannot be followed');
+});
+
+test('gist lines lose IDs in the text only: a link keeps its address', async () => {
+  const { cardGist } = await import('../src/ui/components/attention/compactCardModel.ts');
+  const line = (text: string) => cardGist({ kind: 'task', gist: [text], action_refs: { task_id: 'task_secret_x' } } as any)[0];
+  assert.match(line('[why](https://host/commit/abc1234f)'), /href="https:\/\/host\/commit\/abc1234f"[^>]*>why</);
+  assert.doesNotMatch(line('see task_secret_x at abc1234f').replace(/<[^>]+>/g, ''), /task_secret_x|abc1234f/);
 });

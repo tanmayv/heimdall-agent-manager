@@ -1,21 +1,32 @@
+import { renderInlineMarkdown } from '../markdownRender';
 import type { AttentionItem, AttentionLink, AttentionPlanRef } from '../../api/endpoints/attention';
 
 /** Match the shared REQ-ASK tokens on decrypted names as well as plaintext. */
 const ID = /\b(?:act|agt|art|arun|bda|bdl|bfam|bot|brg|btk|blk|cap|cha|chain|chat|chb|chm|cmd|cmt|crd|dir|evt|fleet|hlat|icmt|inst|iss|launch|lease|lsp|lspcfg|mem|msg|proj|proposal|psub|ptr|sh|snb|sub|task|tmpl|trg|usr|wdep|wfd|winput|wrun)_[a-z0-9_-]+\b/gi;
 const HASH = /\b(?=[a-f0-9]{7,}\b)(?=[a-f0-9]*[a-f])(?=[a-f0-9]*[0-9])[a-f0-9]+\b|\b(?:[a-f0-9]{40}|[a-f0-9]{64}|[a-z][a-z0-9_]*_[a-f0-9]{12,})\b/gi;
+
+/** Text without IDs, hashes and sealed tokens. */
+export function withoutIds(value: string, refs: readonly unknown[] = []): string {
+  const privateRefs = new Set(refs.filter((ref): ref is string => typeof ref === 'string' && ref.length >= 5));
+  return value.replace(/vault:[^\s]+/g, '')
+    .replace(/[a-z0-9_-]+/gi, (word) => privateRefs.has(word) ? '' : word)
+    .replace(ID, '').replace(HASH, '');
+}
+
 export function cardText(value: unknown, max: number, refs: readonly unknown[] = []): string {
   if (typeof value !== 'string') return '';
-  const privateRefs = new Set(refs.filter((ref): ref is string => typeof ref === 'string' && ref.length >= 5));
-  const clean = value.replace(/vault:[^\s]+/g, '')
-    .replace(/[a-z0-9_-]+/gi, (word) => privateRefs.has(word) ? '' : word)
-    .replace(ID, '').replace(HASH, '').replace(/\s+/g, ' ').trim();
+  const clean = withoutIds(value, refs).replace(/\s+/g, ' ').trim();
   const chars = Array.from(clean);
   return chars.length > max ? chars.slice(0, max - 1).join('').trimEnd() + '…' : clean;
 }
 
+/** Gist lines as inline Markdown. Only the text shown loses IDs: a link keeps its address. */
 export function cardGist(item: AttentionItem): string[] {
+  const refs = Object.values(item.action_refs);
   return (Array.isArray(item.gist) ? item.gist : []).slice(0, 3)
-    .map((line) => cardText(line, 120, Object.values(item.action_refs))).filter(Boolean);
+    .filter((line) => cardText(line, 120, refs))
+    // The hub allows 120 characters; the cut is only for older rows.
+    .map((line) => renderInlineMarkdown(Array.from(line.replace(/vault:[^\s]+/g, '')).slice(0, 240).join(''), (text) => withoutIds(text, refs)));
 }
 
 export function cardChainId(item: AttentionItem): string {

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { artifactsApi } from '../api/endpoints/artifacts';
 import { highlightCode, getActiveShikiTheme } from '../utils/codeHighlight';
-import { EXTERNAL_IMAGE_SHAPE, cleanDiagramSvg } from './mermaidSafety';
+import { cleanDiagramSvg, drawableDiagram } from './mermaidSafety';
 import { escapeHtml, normalizeMarkdownSource, renderCardMarkdown, renderMarkdown } from './markdownRender';
 import { useStreamReveal, type StreamRevealOptions } from './chat/streamReveal';
 
@@ -132,11 +132,11 @@ export async function renderMermaidElement(
   if (!code.trim()) return false;
 
   const uniqueId = `mermaid-svg-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 8)}`;
+  const drawable = drawableDiagram(code);
   try {
-    // Drawn from outside while Mermaid measures, before anything can be cleaned.
-    if (EXTERNAL_IMAGE_SHAPE.test(code)) throw new Error('external images are not drawn');
+    if (drawable === null) throw new Error('the diagram could load from outside');
     // The returned bindFunctions attach a diagram's own handlers: never called.
-    const { svg } = await mermaid.render(uniqueId, code);
+    const { svg } = await mermaid.render(uniqueId, drawable);
     if (isCancelled()) return false;
     container.replaceChildren(cleanDiagramSvg(svg));
     container.setAttribute('data-mermaid-rendered', 'true');
@@ -144,12 +144,13 @@ export async function renderMermaidElement(
   } catch (err) {
     if (isCancelled()) return false;
     console.warn('Mermaid rendering failed:', err);
+    const reason = drawable === null ? 'This diagram could load from outside and is not drawn' : 'Invalid diagram syntax';
     container.setAttribute('data-mermaid-rendered', 'error');
     const tempEl = document.getElementById(`d${uniqueId}`) || document.getElementById(uniqueId);
     if (tempEl && tempEl.parentNode) {
       tempEl.parentNode.removeChild(tempEl);
     }
-    container.innerHTML = `<div class="mb-2 flex items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 py-1 text-xs text-warning" data-debug-id="mermaid-syntax-error-indicator"><span>Invalid diagram syntax</span></div><pre class="font-mono text-[12px] leading-relaxed text-primary overflow-x-auto w-full" data-lang="mermaid"><code>${escapeHtml(code)}</code></pre>`;
+    container.innerHTML = `<div class="mb-2 flex items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 py-1 text-xs text-warning" data-debug-id="mermaid-syntax-error-indicator"><span>${reason}</span></div><pre class="font-mono text-[12px] leading-relaxed text-primary overflow-x-auto w-full" data-lang="mermaid"><code>${escapeHtml(code)}</code></pre>`;
     return false;
   }
 }
