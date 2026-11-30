@@ -1348,6 +1348,18 @@ bridge_notify_stale_launch_reply :: proc(command_id: string) -> string {
 	return bridge_command_failed_json(command_id, contracts.wire_error(.Conflict, "stale_launch", "notice targets a launch this bridge is not running"), "")
 }
 
+// bridge_notice_for_current_launch reports whether expected_epoch is the epoch
+// of the launch this bridge runs for the instance. The launch credentials hold
+// it for every transport and survive a bridge restart; the launch registry has
+// no epoch for PTY launches and starts empty.
+bridge_notice_for_current_launch :: proc(instance_id, expected_epoch: string) -> bool {
+	if _, known := bridge_runtime_instance_snapshot(instance_id); !known do return false
+	assertion := bridge_agent_instance_assertion(instance_id) // "" once revoked
+	defer delete(assertion)
+	separator := strings.index(assertion, "~")
+	return separator >= 0 && assertion[separator+1:] == expected_epoch
+}
+
 bridge_hub_cmd_notify_agent_message :: proc(conn: ^ws.Connection, text: string) {
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
@@ -1357,8 +1369,8 @@ bridge_hub_cmd_notify_agent_message :: proc(conn: ^ws.Connection, text: string) 
 		expected_epoch := extract_json_string(text, "expected_launch_epoch", "")
 		defer delete(expected_epoch)
 		if expected_epoch != "" {
-			launch, live := bridge_runtime_get_launch(instance_id)
-			if !live || launch.launch_epoch != expected_epoch {
+			if !bridge_notice_for_current_launch(instance_id, expected_epoch) {
+				fmt.eprintfln("bridge notification refused: stale_launch instance=%q command=%q", instance_id, command_id)
 				if command_id != "" {
 					reply := bridge_notify_stale_launch_reply(command_id)
 					defer delete(reply)

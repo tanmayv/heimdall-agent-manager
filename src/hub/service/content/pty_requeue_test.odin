@@ -74,3 +74,46 @@ test_pty_without_epoch_leaves_the_input_ledger_alone :: proc(t: ^testing.T) {
 	got, _, _ := iface.content_get_input_delivery(&f.repos.content, "msg_queued")
 	testing.expect(t, got.state == "queued" && got.launch_epoch == "epoch_old")
 }
+
+// Mundus Ninjy 2026-11-29: rows an earlier PTY run read before its read settled
+// the ACP ledger stayed "Sending". Only the agent's own recorded read settles
+// one; bridge admission (read_at alone) and inline delivery never do.
+@(test)
+test_pty_settles_open_acp_rows_the_agent_already_read :: proc(t: ^testing.T) {
+	arena := reply_test_arena(); defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+	db, ok := reply_test_open(t); if !ok do return
+	defer sqlite.close(&db)
+	f: Reply_Origin_Test; reply_test_wire(&f, &db)
+	reply_test_seed_conversation(t, &f)
+	inst, saved, _ := iface.agent_save_instance(&f.repos.agents, domain.Agent_Instance{agent_instance_id = REPLY_TEST_INSTANCE, owner_user_id = REPLY_TEST_OWNER, agent_id = "agt_reply", bridge_id = "brg_pty", runtime_transport = "pty", runtime_status = "running", startup_status = "ready", run_count = 2, launch_epoch = "epoch_new", conversation_id = REPLY_TEST_CONVERSATION})
+	testing.expect(t, saved)
+	now := platform.clock_now(&f.clock)
+	Seed :: struct { id, epoch, state: string }
+	for s in ([]Seed{{"msg_read", "", "sent"}, {"msg_read_queued", "epoch_old", "queued"}, {"msg_admitted", "", "sent"}, {"msg_inline", "", "sent"}, {"msg_unread", "", "sent"}, {"msg_held", "epoch_new", "queued"}}) {
+		reply_test_user_message(t, &f, s.id)
+		err := iface.content_save_input_delivery(&f.repos.content, {message_id = s.id, owner_user_id = REPLY_TEST_OWNER, conversation_id = REPLY_TEST_CONVERSATION, agent_instance_id = REPLY_TEST_INSTANCE, launch_epoch = s.epoch, state = s.state, hold_reason = "turn_active" if s.state == "queued" else "", created_at = now, updated_at = now})
+		testing.expect_value(t, err.code, domain.Error_Code.None)
+	}
+	_, mark_err := iface.content_mark_messages_read(&f.repos.content, REPLY_TEST_OWNER, {"msg_read", "msg_read_queued", "msg_admitted", "msg_inline"}, now)
+	testing.expect_value(t, mark_err.code, domain.Error_Code.None)
+	reply_test_consume(t, &f, "msg_read", "msg_read_queued")
+	inline_err := iface.content_record_input_consumption(&f.repos.content, REPLY_TEST_OWNER, REPLY_TEST_CONVERSATION, "msg_inline", domain.INPUT_CONSUMED_DELIVERED, now)
+	testing.expect_value(t, inline_err.code, domain.Error_Code.None)
+
+	for _ in 0 ..< 2 {
+		testing.expect_value(t, reconcile_unread_for_pty(&f.svc, inst).code, domain.Error_Code.None)
+		for id in ([]string{"msg_read", "msg_read_queued"}) {
+			row, _, _ := iface.content_get_input_delivery(&f.repos.content, id)
+			testing.expect(t, row.state == "delivered" && row.mode == "read" && row.agent_read_at != "" && acp_delivery_status(row) == "read", id)
+			m, _, _ := iface.content_get_message(&f.repos.content, id)
+			testing.expect(t, m.read_at != "" && m.delivered_at != "", id)
+		}
+		for id in ([]string{"msg_admitted", "msg_inline", "msg_unread"}) {
+			row, _, _ := iface.content_get_input_delivery(&f.repos.content, id)
+			testing.expect(t, row.state == "sent" && row.agent_read_at == "", id)
+		}
+		held, _, _ := iface.content_get_input_delivery(&f.repos.content, "msg_held")
+		testing.expect(t, held.state == "queued" && held.launch_epoch == "epoch_new" && acp_delivery_turn_held(held))
+	}
+}
