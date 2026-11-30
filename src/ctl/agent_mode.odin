@@ -1098,8 +1098,10 @@ ctl_v2_cards :: proc(endpoint, token: string, tokens, args: []string) {
 		}
 		ctl_agent_call(endpoint, token, "agent.cards.create", ctl_agentmode_cards_create_params(title, args))
 	case "discard":
-		fmt.eprintln("only the user can delete a card")
-		os.exit(1)
+		card_id := pos(tokens, 1)
+		if card_id == "" do card_id = option_value(args, "--card-id", option_value(args, "--card", option_value(args, "--id", "")))
+		if card_id == "" { print_agent_help([]string{"cards"}); return }
+		ctl_agent_call(endpoint, token, "agent.cards.discard", json_object(json_kv("card_id", card_id)))
 	case "accept":
 		card_id := pos(tokens, 1)
 		if card_id == "" do card_id = option_value(args, "--card-id", option_value(args, "--card", option_value(args, "--id", "")))
@@ -1202,8 +1204,10 @@ ctl_v2_action :: proc(endpoint, token: string, tokens, args: []string) {
 		if !r_ok { fmt.println(`{"ok":false,"message":"local Bridge endpoint is not reachable"}`); os.exit(1) }
 		render_human_card(response)
 	case "discard":
-		fmt.eprintln("only the user can delete a card")
-		os.exit(1)
+		card_id := pos(tokens, 1)
+		if card_id == "" do card_id = option_value(args, "--card-id", option_value(args, "--card", option_value(args, "--id", option_value(args, "--action-id", ""))))
+		if card_id == "" { print_agent_help([]string{"action"}); return }
+		ctl_agent_call(endpoint, token, "agent.cards.discard", json_object(json_kv("card_id", card_id)))
 	case "accept":
 		card_id := pos(tokens, 1)
 		if card_id == "" do card_id = option_value(args, "--card-id", option_value(args, "--card", option_value(args, "--id", option_value(args, "--action-id", ""))))
@@ -2056,8 +2060,8 @@ print_help_overview :: proc() {
 	fmt.println("  memory      List, show, read, or propose memories")
 	fmt.println("  artifact    Create / read / download artifacts")
 	fmt.println("  automations Event/cron prompts: create, list, show, update, delete, runs, trigger-types, filter-test")
-	fmt.println("  action      Action cards (create, list, show, accept)")
-	fmt.println("  cards       Curator action cards (list, show, create, accept)")
+	fmt.println("  action      Action cards (create, list, show, accept, discard)")
+	fmt.println("  cards       Curator action cards (list, show, create, discard, accept)")
 	fmt.println("  shell       Manage PTY/shell sessions on the Bridge host (start/kill/signal/restart/list/log/capture)")
 	fmt.println("  issue       Issues, bugs, and blockers (list, show, create, update, comment, vote, unvote)")
 	fmt.println("  projects    Manage projects (list, show, create, update)")
@@ -2462,9 +2466,10 @@ print_help_cards :: proc() {
 	fmt.println("      [--rationale <t>] [--scope <project|global>] [--provider <p>]")
 	fmt.println("      [--confidence <float>] [--project <id>] [--source-refs <json>]")
 	fmt.println("      [--operations <json>] [--guard <json>]")
+	fmt.println("  discard <card-id>                   Withdraw an action card you created (no operations run).")
 	fmt.println("  accept  <card-id>                   Accept card and atomically execute all operations.")
 	fmt.println("")
-	fmt.println("  (agent mode has no reject or discard: those are the user's.)")
+	fmt.println("  (agent mode has no reject: that is hub/user mode only.)")
 	fmt.println("")
 	fmt.println("OPERATIONS  (a card's operation types; each carries a human `label` shown in the dashboard)")
 	fmt.println("  task.review             Post your review verdict on a task. args: task_id, attempt_no,")
@@ -2490,6 +2495,7 @@ print_help_cards :: proc() {
 	fmt.println("  ham-ctl cards create --title \"Run tests\" --operations '[{\"op\":\"task.review\",\"label\":\"Approve task\",\"args\":{\"task_id\":\"task_1\"}}]'")
 	fmt.println("  ham-ctl cards show crd_123")
 	fmt.println("  ham-ctl cards accept crd_123")
+	fmt.println("  ham-ctl cards discard crd_123")
 }
 
 // ---- lease (Task System v2) ------------------------------------------------

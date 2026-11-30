@@ -234,13 +234,19 @@ def main():
     require(req7["method"] == "agent.cards.show", "cards show method must match")
     require(req7["params"].get("card_id") == "crd_abc123", "card_id must match")
 
-    # --- cards discard: only the user deletes cards ------------------------
+    # --- cards discard -----------------------------------------------------
+    mock8 = MockEndpoint()
+    t8 = threading.Thread(target=mock8.serve_once)
+    t8.start()
     proc8 = run_agent([
-        "--bridge-endpoint", "tcp:127.0.0.1:1",
+        "--bridge-endpoint", f"tcp:127.0.0.1:{mock8.port}",
         "--agent-token", "hlat_card", "cards", "discard", "crd_abc123",
     ])
-    require(proc8.returncode == 1, "agent cards discard must fail")
-    require("only the user" in proc8.stderr, "agent cards discard must say why")
+    t8.join(timeout=10)
+    mock8.close()
+    req8 = json.loads(mock8.captured)
+    require(req8["method"] == "agent.cards.discard", "cards discard method must match")
+    require(req8["params"].get("card_id") == "crd_abc123", "card_id must match")
 
     # --- cards accept ------------------------------------------------------
     mock9 = MockEndpoint()

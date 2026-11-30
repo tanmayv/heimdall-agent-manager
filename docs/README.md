@@ -31,6 +31,7 @@ Groups:
 - [retention.md](retention.md): the shared retention worker, the cards policy, its off switch and metrics, and the operator procedure for the first cleanup.
 - [reference/scale-harness.md](reference/scale-harness.md): opt-in task engine load harness (Scale H) and the opt-in lock-wait profile.
 - [reference/task-placement-failures.md](reference/task-placement-failures.md): native placement-failure snapshots stored in `task_attempt_facets` (REQ-PLACE-1).
+- [reference/attention-card-delete.md](reference/attention-card-delete.md): deleting a card, its stale checks, when it returns, and the removal of Snooze.
 - [reference/task-placement-recovery.md](reference/task-placement-recovery.md): the `task_placement` attention cards and recovery APIs built on placement-failure snapshots (REQ-PLACE-2/3).
 - [plans/task-system-v2.md](plans/task-system-v2.md): Task System v2 specification and implementation status; the current task engine.
 - [task-coordinator-controls.md](task-coordinator-controls.md): non-expiring task claims, cancellation and safe ownership transfer.

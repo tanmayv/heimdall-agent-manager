@@ -7,6 +7,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import agent_service "odin_test:hub/service/agent"
 import content_service "odin_test:hub/service/content"
 import retention "odin_test:hub/service/retention"
 import taskv2 "odin_test:hub/service/taskv2"
@@ -264,12 +265,22 @@ test_only_the_owner_deletes_a_card :: proc(t: ^testing.T) {
 	r: Rt
 	cd_open(t, &r, "del_owner")
 	defer rt_close(&r)
+	agents: agent_service.Agent_Service
+	agents.agents = &r.h.agents
+	r.h.svc.agents = &agents
 	agent := contracts.Auth_Context{kind = .Instance_Token, user_id = string(PH_OWNER), agent_instance_id = "inst_prop"}
 	bridge := contracts.Auth_Context{kind = .Bridge_Token, user_id = string(PH_OWNER), bridge_id = "brg_x"}
 	own, created, cerr := create_card(&r.h.svc, agent, {title = "Approve it", provider = "agent"})
 	testing.expect(t, created, cerr.message)
+	other_agent := agent
+	other_agent.agent_instance_id = "inst_other"
+	users, users_ok, _ := create_card(&r.h.svc, ph_auth(), {title = "The user's own", provider = "agent"})
+	testing.expect(t, users_ok, "user card")
+	_, took, terr := discard_card(&r.h.svc, other_agent, own.card_id)
+	testing.expect(t, !took && terr.code == .Forbidden, "another agent's card")
+	cd_status(t, &r, own.card_id, domain.CARD_STATUS_PENDING, "another agent's card")
 	mem := pm_propose(t, &r.h, "Keep this memory")
-	for id in ([]domain.Card_ID{cd_review(t, &r, "task_review"), cs_question(t, &r, "question"), attention_memory_card_id(mem.memory_id), own.card_id}) {
+	for id in ([]domain.Card_ID{cd_review(t, &r, "task_review"), cs_question(t, &r, "question"), attention_memory_card_id(mem.memory_id), cd_place(t, &r, "task_place", "fp"), users.card_id}) {
 		for auth in ([]contracts.Auth_Context{agent, bridge, ph_auth("usr_other")}) {
 			_, ok, err := discard_card(&r.h.svc, auth, id)
 			testing.expectf(t, !ok && (err.code == .Forbidden || err.code == .Not_Found), "%v: %s", auth.kind, err.message)
@@ -280,6 +291,16 @@ test_only_the_owner_deletes_a_card :: proc(t: ^testing.T) {
 		}
 		cd_status(t, &r, id, domain.CARD_STATUS_PENDING, "kept")
 	}
+	// Its own action card it may withdraw, while it is open.
+	_, withdrawn, werr := discard_card(&r.h.svc, agent, own.card_id)
+	testing.expect(t, withdrawn, werr.message)
+	cd_status(t, &r, own.card_id, domain.CARD_STATUS_DISCARDED, "withdrawn")
+	decided, made, _ := create_card(&r.h.svc, agent, {title = "Decided", provider = "agent"})
+	testing.expect(t, made, "second card")
+	_, accepted, aerr := accept_card(&r.h.svc, ph_auth(), decided.card_id)
+	testing.expect(t, accepted, aerr.message)
+	_, late, lerr := discard_card(&r.h.svc, agent, decided.card_id)
+	testing.expect(t, !late && lerr.code == .Conflict, "a decided card keeps its decision")
 	// Removing the row of a projected card would bring the request back.
 	_, hard := delete_card(&r.h.svc, ph_auth(), attention_memory_card_id(mem.memory_id))
 	testing.expect_value(t, hard.code, domain.Error_Code.Conflict)

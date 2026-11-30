@@ -34,13 +34,14 @@ DISCARDED_REQUESTS_MAX :: 32
 DISCARDED_REQUESTS_FIELD :: "discarded_requests"
 
 ERR_DELETE_OWNER_ONLY :: "only the owner may delete a card"
+ERR_WITHDRAW_OWN_ONLY :: "an agent may only withdraw an action card it created"
 ERR_SNOOZE_REMOVED :: "snooze was removed; delete the card instead (it returns only when something new happens)"
 
-// discard_card deletes one of the owner's cards. Agents never delete cards, not
-// even ones they created: a user's delete of an action card is their answer.
-// The source is projected again inside the write transaction, so a request that
+// discard_card deletes one of the owner's cards. An agent may only withdraw an
+// action card it created (withdraw_card). The source is projected again inside the write transaction, so a request that
 // is newer than the one shown is a Conflict. Deleting it twice is not an error.
 discard_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, decision := Card_Decision{}) -> (domain.Card, bool, domain.Domain_Error) {
+	if auth.kind == .Instance_Token do return withdraw_card(s, auth, id)
 	if !contracts.is_user_auth(auth) do return {}, false, domain.domain_error(.Forbidden, ERR_DELETE_OWNER_ONLY)
 	seen, found, err := get_card(s, auth, id)
 	if !found do return {}, false, err
@@ -74,6 +75,26 @@ discard_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.
 		if committed, commit_err := iface.unit_of_work_commit(&uow); !committed do return {}, false, commit_err
 	}
 	return notify_written(s, card, true, {})
+}
+
+// withdraw_card: an agent takes back an open action card it created. action_refs
+// is written by the hub from the creator's token (created_approval_refs).
+@(private = "file")
+withdraw_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID) -> (domain.Card, bool, domain.Domain_Error) {
+	card, found, err := get_card(s, auth, id)
+	if !found do return {}, false, err
+	creator := attention_json_field(card.action_refs_json, "agent_instance_id")
+	created := is_created_action_card({card_id = card.card_id, provider = card.provider, kind = card.kind})
+	if !created || creator == "" || creator != auth.agent_instance_id {
+		return {}, false, domain.domain_error(.Forbidden, ERR_WITHDRAW_OWN_ONLY)
+	}
+	return card_assignment_mutate(s, auth, card, {}, proc(s: ^Card_Service, auth: contracts.Auth_Context, c: domain.Card, _: Card_Decision) -> (domain.Card, bool, domain.Domain_Error) {
+		now, still, read_err := get_card(s, auth, c.card_id)
+		if !still do return {}, false, read_err
+		if now.status == domain.CARD_STATUS_DISCARDED do return now, true, {}
+		if now.status != domain.CARD_STATUS_PENDING do return {}, false, domain.domain_error(.Conflict, "the card is no longer open")
+		return update_card_status(s, auth, c.card_id, domain.CARD_STATUS_DISCARDED)
+	})
 }
 
 @(private = "file")

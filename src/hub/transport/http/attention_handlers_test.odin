@@ -190,3 +190,57 @@ test_attention_grouped_question_light_serializes_sealed_controls :: proc(t: ^tes
 		strings.contains(res.body, `"id":"stage"`) &&
 		!strings.contains(res.body, "Staging"), "light wire keeps grouped controls and sealed labels")
 }
+
+@(test)
+test_card_delete_wire_and_snooze_refusal :: proc(t: ^testing.T) {
+	f: MQ_HTTP_Fixture
+	mq_http_open(t, &f, "card_delete_wire")
+	defer mq_http_base_close(f.base)
+	card_impl: sqlite.Card_Repo_SQLite
+	repo := sqlite.new_card_repository(&card_impl, &f.base.conn)
+	attention_impl: sqlite.Attention_Repo_SQLite
+	attention := sqlite.new_attention_repository(&attention_impl, &f.base.conn)
+	svc := card_service.new_card_service(cards = &repo, projects = nil, taskchains = nil, content = &f.svc, clock = &f.base.clock, ids = &f.base.ids)
+	card_service.init_attention(&svc, &attention)
+	f.agent_handlers.cards = &svc
+	source := mq_http_source(t, &f)
+	projected, perr := card_service.project_message_card(&svc, source.owner_user_id, source.sender_agent_instance_id)
+	if !testing.expect(t, projected, perr.message) do return
+	id := card_service.attention_message_card_id(source.sender_agent_instance_id)
+	card, found, _ := iface.card_get(&repo, id)
+	if !testing.expect(t, found, "question card") do return
+	handlers := Card_Handlers{auth = &f.base.auth_svc, cards = &svc, clock = &f.base.clock}
+	act :: proc(h: ^Card_Handlers, f: ^MQ_HTTP_Fixture, id: domain.Card_ID, action, body: string) -> Response {
+		return card_action_handler(h, mq_http_req(f.base, strings.concatenate({"/api/v1/cards/", string(id), "/", action}, context.temp_allocator), body))
+	}
+
+	// An older client gets a clear refusal, and the card stays.
+	res := act(&handlers, &f, id, "snooze", `{"snooze_until":"2099-01-01T00:00:00Z"}`)
+	testing.expect(t, res.status == 400 || res.status == 422, res.body)
+	testing.expect(t, strings.contains(res.body, "snooze was removed"), res.body)
+
+	// An agent cannot delete the question, not even its own.
+	agent_req := mq_http_req(f.base, "/api/v1/agent-actions/cards/discard", strings.concatenate({`{"agent_instance_id":"inst_mq","params":{"card_id":"`, string(id), `"}}`}, context.temp_allocator))
+	agent_req.headers = {{name = "Authorization", value = strings.concatenate({"Bearer ", f.base.bridge_token}, context.temp_allocator)}}
+	res = agent_action_card_discard_handler(&f.agent_handlers, agent_req)
+	testing.expect_value(t, res.status, 403)
+
+	res = act(&handlers, &f, id, "discard", `{"expected_message_id":"msg_other"}`)
+	testing.expect_value(t, res.status, 409)
+	res = act(&handlers, &f, id, "discard", `{"expected_request":"another"}`)
+	testing.expect_value(t, res.status, 409)
+	kept, _, _ := iface.card_get(&repo, id)
+	testing.expect_value(t, kept.status, domain.CARD_STATUS_PENDING)
+
+	// The key a client sends back is the one the light list gave it.
+	list := mq_http_req(f.base, "/api/v1/attention", "")
+	list.method = "GET"
+	list.query = "since=all&kind=message&view=light"
+	listed := attention_handler(&handlers, list)
+	key := card_service.attention_request_key(card)
+	testing.expect(t, strings.contains(listed.body, strings.concatenate({`"request_key":"`, key, `"`}, context.temp_allocator)), listed.body)
+	res = act(&handlers, &f, id, "discard", strings.concatenate({`{"expected_request":"`, key, `","expected_message_id":"`, source.message_id, `"}`}, context.temp_allocator))
+	testing.expect(t, res.status == 200 && strings.contains(res.body, `"status":"discarded"`), res.body)
+	msg, has, _ := iface.content_get_message(f.svc.content, source.message_id)
+	testing.expect(t, has && msg.read_at == source.read_at, "the question itself is untouched")
+}

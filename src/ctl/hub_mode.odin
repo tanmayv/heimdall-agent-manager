@@ -544,7 +544,7 @@ print_hub_help :: proc(cmd: []string) {
 		fmt.println("          [--confidence <f>] [--project <id>] [--source-refs <json>] [--operations <json>]")
 		fmt.println("          [--guard <json>]   Create a new action card.")
 		fmt.println("  discard <card-id>       Delete your card. Its ticket, message or memory is untouched; it returns")
-		fmt.println("                          only when something new happens. A deleted action card counts as declined.")
+		fmt.println("                          only when something new happens. Deleting an action card sends the agent no message.")
 		fmt.println("  accept  <card-id>       Accept card and atomically execute all operations.")
 		fmt.println("  reject  <card-id>       Reject a card (declined; operations not executed).")
 		fmt.println("")

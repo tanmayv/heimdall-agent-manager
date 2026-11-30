@@ -184,7 +184,7 @@ card_assignment_guard :: proc(s: ^Card_Service, auth: contracts.Auth_Context, c:
 	return {}
 }
 
-// Reject and an empty accept have no existing unit of work. Serialize
+// Reject, withdrawal and an empty accept have no existing unit of work. Serialize
 // their final guard and status write with Assign for instance callers only.
 Card_Assigned_Mutation :: proc(s: ^Card_Service, auth: contracts.Auth_Context, c: domain.Card, decision: Card_Decision) -> (domain.Card, bool, domain.Domain_Error)
 
