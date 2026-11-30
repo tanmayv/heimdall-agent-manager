@@ -114,7 +114,7 @@ render_service_file :: proc(host: Host, l: Layout, in_: Render_Input) -> string 
 		}
 		strings.write_byte(&b, '\n')
 		for e in env do fmt.sbprintf(&b, "Environment=%s\n", systemd_exec_quote(e))
-		strings.write_string(&b, "Restart=on-failure\nRestartSec=5\nKillMode=process\n\n[Install]\nWantedBy=default.target\n")
+		strings.write_string(&b, "Restart=on-failure\nRestartSec=5\nKillMode=process\nOOMPolicy=continue\n\n[Install]\nWantedBy=default.target\n")
 	case .Launchd:
 		sorted := slice.clone(env, context.temp_allocator)
 		sort_strings(sorted)

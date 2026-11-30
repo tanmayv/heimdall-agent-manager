@@ -326,6 +326,7 @@ test_render_service_files :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(unit, `"--port" "49325" "--local-endpoint-port" "49326"`))
 	testing.expect(t, strings.contains(unit, `Environment="HEIMDALL_BRIDGE_SERVICE_NAME=heimdall-bridge-hub-example-com_work.service"`))
 	testing.expect(t, strings.contains(unit, "(profile work)"))
+	testing.expect(t, strings.contains(unit, "\nOOMPolicy=continue\n"))
 	mac := Host{os = .Darwin, home = "/Users/u"}
 	plist := render_service_file(mac, layout_for(mac, name), in_)
 	testing.expect(t, strings.contains(plist, "<key>Label</key>\n\t<string>heimdall-bridge-hub-example-com_work</string>"))

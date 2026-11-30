@@ -197,6 +197,11 @@ heartbeat_stats_collect :: proc(allocator := context.allocator) -> (st: Heartbea
 				if !a.alive || a.pid <= 0 do continue
 				rss, cpu := heartbeat_stats_sum_tree(procs[:], a.pid, allocator)
 				provider := heartbeat_stats_provider_from_program(a.program)
+				// A scoped child's program is systemd-run (pty_host_scope.odin).
+				if provider == "other" {
+					tracked, _ := bridge_pty_host_instance_profile(a.instance_id)
+					provider = contracts.provider_telemetry_name(tracked)
+				}
 				merged := false
 				for &inst in st.instances {
 					if inst.provider == provider { inst.rss_bytes += rss; inst.cpu_seconds += cpu; merged = true; break }
