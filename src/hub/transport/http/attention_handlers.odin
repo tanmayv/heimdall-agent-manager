@@ -288,11 +288,12 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 			memory_group: string `json:"memory_group,omitempty"`,
 			question_options: []contracts.Chat_Question_Option `json:"question_options,omitempty"`,
 			operation_labels: []string `json:"operation_labels,omitempty"`,
+			launch_error: string `json:"launch_error,omitempty"`,
 			hub_options: bool `json:"hub_options,omitempty"`,
 			has_body: bool `json:"has_body,omitempty"`,
 		}{item.type, item.ask.headline, item.sealed_title if light else "", item.ask.gist, item.ask.options, item.ask.recommended, item.ask.links, item.ask.shots,
 		  item.plan_refs, item.plan_count, item.plan_stale, item.tool_input_preview if light else "",
-		  light && item.tool_input_preview_incomplete, item.link_task_chains, item.memory_group, item.question_options, item.operation_labels, item.hub_options, item.ask.body != ""}
+		  light && item.tool_input_preview_incomplete, item.link_task_chains, item.memory_group, item.question_options, item.operation_labels, item.launch_error, item.hub_options, item.ask.body != ""}
 		wire, _ := json.marshal(display, allocator = context.temp_allocator)
 		if len(wire) > 2 {
 			strings.write_byte(b, ',')

@@ -87,6 +87,7 @@ Attention_Item :: struct {
 	question_group: ^contracts.Multi_Question_Group, // sealed labels and text from the chat source
 	question_options: []contracts.Chat_Question_Option,
 	operation_labels: []string,
+	launch_error: string, // plain text under a fix card's sentence: why its agent did not start
 	hub_options: bool, // ask.options are the hub's fix buttons (taskv2.FIX_OPTION_*)
 }
 

@@ -1,6 +1,9 @@
 package taskv2
 
 import "core:fmt"
+import "core:strings"
+import "core:unicode"
+import "core:unicode/utf8"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import jsonx "odin_test:lib/jsonx"
@@ -17,6 +20,7 @@ FIX_OPTION_CANCEL :: "cancel" // the client asks, then cancels the ticket
 
 Fix_Card :: struct {
 	sentence: string,
+	error:    string, // why the agent did not start, shown under the sentence; "" = no line
 	options:  []contracts.User_Ask_Option,
 }
 
@@ -27,41 +31,102 @@ fix_card_for :: proc(svc: ^Service, task: domain.Task) -> (card: Fix_Card, ok: b
 	if raw == "" do return {}, false
 	if is_agent_not_running_block(raw) {
 		bridge := jsonx.extract_string(raw, "bridge_id", "", true, context.temp_allocator)
-		sentence := "Its agent is not running."
+		sentence, error := "Its agent is not running.", block_launch_error(raw)
 		if recovery_bridge_offline(svc, bridge) {
-			sentence = "Its machine is offline."
+			sentence, error = "Its machine is offline.", ""
 		} else if reason := jsonx.extract_string(raw, RECOVERY_ESCALATED, "", true, context.temp_allocator); reason != "" {
-			sentence = escalation_sentence(reason, "agent_not_running")
+			sentence, error = escalation_sentence(reason, "agent_not_running"), ""
 		}
-		return {sentence, fix_options({FIX_OPTION_START, "Start agent", ""})}, true
+		return {sentence, error, fix_options({FIX_OPTION_START, "Start agent", ""})}, true
 	}
 	reason := jsonx.extract_string(raw, "reason", "", true, context.temp_allocator)
 	if jsonx.extract_string(raw, "kind", "", true, context.temp_allocator) == "human" {
 		switch reason {
 		case "merge_conflict":
-			return {"Its finished branch has a merge conflict that needs you.", fix_options({FIX_OPTION_RETRY, "Let the agent retry", ""})}, true
+			return {"Its finished branch has a merge conflict that needs you.", "", fix_options({FIX_OPTION_RETRY, "Let the agent retry", ""})}, true
 		case RECOVERY_ESCALATED:
 			escalation := jsonx.extract_string(raw, "escalation", "", true, context.temp_allocator)
 			cause := jsonx.extract_string(raw, "cause", "", true, context.temp_allocator)
 			label := "Accept the change" if escalation == "review_gate_weakened" else "Try again"
-			return {escalation_sentence(escalation, cause), fix_options({FIX_OPTION_RETRY, label, ""})}, true
+			return {escalation_sentence(escalation, cause), "", fix_options({FIX_OPTION_RETRY, label, ""})}, true
 		// Recovery is off (or the ticket is held): an answer cannot grant a
 		// spent budget, so no button promises that.
-		case "oscillation": return {"It is stuck in review rounds.", nil}, true
-		case "budget_exhausted": return {"It is out of attempts.", nil}, true
+		case "oscillation": return {"It is stuck in review rounds.", "", nil}, true
+		case "budget_exhausted": return {"It is out of attempts.", "", nil}, true
 		}
 	}
 	// The coordinator asked about a recovery without giving choices.
 	if task_is_recovery(task) && task.blocked_on_json != "" {
-		return {"The coordinator needs your help to recover a ticket.", fix_options({FIX_OPTION_RETRY, "Let the coordinator decide", ""})}, true
+		return {"The coordinator needs your help to recover a ticket.", "", fix_options({FIX_OPTION_RETRY, "Let the coordinator decide", ""})}, true
 	}
 	return {}, false
+}
+
+LAUNCH_ERROR_MAX :: 160 // characters, with the ellipsis
+
+// What a block's reason says when no error was recorded.
+NO_LAUNCH_ERROR :: "launch failed before startup confirmation"
+
+// block_launch_error: the error an agent_not_running block carries, without the
+// agent, provider, model and bridge its reason names. Blocks written before the
+// launch_error field have it only at the end of their reason.
+@(private = "file")
+block_launch_error :: proc(raw: string) -> string {
+	if error, found := jsonx.extract_string_found(raw, "launch_error", true, context.temp_allocator); found do return launch_error_line(error)
+	reason := jsonx.extract_string(raw, "reason", "", true, context.temp_allocator)
+	for marker in ([]string{" is not running: ", " failed to start: "}) {
+		at := strings.index(reason, marker)
+		if at < 0 do continue
+		error := strings.trim_space(reason[at+len(marker):])
+		// The reason may end in the instance's runtime status.
+		for status in ([]string{"failed", "stopped", "unreachable", "stopping", "starting", "launching", "running", "unknown"}) {
+			suffix := fmt.tprintf("(%s)", status)
+			if !strings.has_suffix(error, suffix) do continue
+			error = strings.trim_space(error[:len(error)-len(suffix)])
+			break
+		}
+		return "" if error == NO_LAUNCH_ERROR else launch_error_line(error)
+	}
+	return ""
+}
+
+// launch_error_line makes an error one line of plain text: no invalid UTF-8, no
+// control, format or terminal color characters, at most LAUNCH_ERROR_MAX runes.
+launch_error_line :: proc(text: string) -> string {
+	runes := make([dynamic]rune, 0, LAUNCH_ERROR_MAX + 1, context.temp_allocator)
+	space := false
+	for i := 0; i < len(text) && len(runes) <= LAUNCH_ERROR_MAX; {
+		// A terminal sequence (ESC [ ... final byte) goes as a whole.
+		if text[i] == 0x1b && i + 1 < len(text) && text[i+1] == '[' {
+			i += 2
+			for i < len(text) && text[i] >= 0x20 && text[i] < 0x40 do i += 1
+			if i < len(text) && text[i] >= 0x40 && text[i] < 0x7f do i += 1
+			continue
+		}
+		r, size := utf8.decode_rune_in_string(text[i:])
+		i += size
+		if r == utf8.RUNE_ERROR && size <= 1 do continue
+		if unicode.is_space(r) || r == 0x2028 || r == 0x2029 {
+			space = len(runes) > 0
+			continue
+		}
+		// C0 and C1 controls, zero-width and direction marks, byte order mark.
+		if r < 0x20 || r >= 0x7f && r < 0xa0 || r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e || r >= 0x2060 && r <= 0x206f || r == 0xfeff do continue
+		if space do append(&runes, ' ')
+		space = false
+		append(&runes, r)
+	}
+	if len(runes) > LAUNCH_ERROR_MAX {
+		resize(&runes, LAUNCH_ERROR_MAX - 1)
+		append(&runes, '…')
+	}
+	return utf8.runes_to_string(runes[:], context.temp_allocator)
 }
 
 // fix_card_placement: the same for a ticket that cannot be placed. Its answer
 // is a configuration change, so there is nothing to retry here.
 fix_card_placement :: proc(offline: bool) -> Fix_Card {
-	return {"Its machine is offline." if offline else "It cannot start on its machine.", fix_options({})}
+	return {"Its machine is offline." if offline else "It cannot start on its machine.", "", fix_options({})}
 }
 
 // fix_option_answer is the answer recorded when the user picks a hub option of

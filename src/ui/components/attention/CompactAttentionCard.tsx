@@ -664,6 +664,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
   const failure = members.map((row) => card.failures.get(hideKey(row))?.message).find(Boolean);
   const unlocked = useSelector(selectIsVaultUnlocked);
   const refs = [item.card_id, card.chain, ...Object.values(item.action_refs)];
+  const launchError = cardText(item.launch_error, 160, refs);
   // Markdown loads for the card on screen only, and nothing of it while the vault is locked.
   const show = card.visible && unlocked;
   const requestKey = item.request_key ?? '';
@@ -713,6 +714,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
           {grouped ? <p className="text-sm text-muted">Approve or delete them together, or open the group to pick one at a time.</p> :
             <Gist lines={gist} debug={debug} bounded={nativeSwipe} onNavigate={card.onNavigate} />}
         </div> : null}
+        {launchError ? <p data-card-text data-debug-id={`${debug}-launch-error`} className="select-text break-words text-sm leading-5 text-danger">{launchError}</p> : null}
         {item.assignment && assigned ? <p role="status" data-debug-id={`${debug}-assigned`} className="text-sm text-primary">
           With <CardName value={item.assignment.agent_name} fallback="an agent" max={40} refs={refs} />{task && card.kind === 'fix' ? ', who took over this ticket' : ', who will report back'}</p> : null}
         {card.visible && item.assignment?.status === 'returned' ? <Recommendation assignment={item.assignment} unlocked={unlocked} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}

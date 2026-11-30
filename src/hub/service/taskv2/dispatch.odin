@@ -21,7 +21,7 @@ agent_not_running_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Leas
 	if inst,found,_:=iface.agent_get_instance(svc.agents,lease.holder_instance_id);found {
 		if protected,_:=fleet_runtime_operation(svc,inst);protected do return .Gone
 	}
-	detail := failure
+	detail, launch_error := failure, failure
 	current, held, err := iface.taskchain_get_lease(svc.repo, lease.lease_id)
 	if !held do return .Gone if err.code == .None || err.code == .Not_Found else .Failed
 	if err.code != .None do return .Failed
@@ -58,12 +58,13 @@ agent_not_running_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Leas
 		if model == "" && (lease.provider == "" || lease.provider == inst.provider) do model = inst.model
 		if bridge == "" do bridge = inst.bridge_id
 		if message := jsonx.extract_string(inst.last_error_json, "message", "", true, context.temp_allocator); message != "" {
+			launch_error = message
 			detail = fmt.tprintf("%s (%s)", message, inst.runtime_status)
 		} else if inst.runtime_status == "failed" || inst.runtime_status == "stopped" || inst.runtime_status == "unreachable" {
 			detail = fmt.tprintf("%s (%s)", detail, inst.runtime_status)
 		}
 	}
-	if strings.trim_space(detail) == "" do detail = "launch failed before startup confirmation"
+	if strings.trim_space(detail) == "" do detail = NO_LAUNCH_ERROR
 	waiting := json_begin()
 	json_str(&waiting, "kind", "agent_not_running")
 	json_str(&waiting, "agent_id", agent_id)
@@ -72,6 +73,7 @@ agent_not_running_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Leas
 	json_str(&waiting, "provider", provider)
 	json_str(&waiting, "model", model)
 	json_str(&waiting, "reason", fmt.tprintf("Agent %s (%s/%s) on bridge %s is not running: %s", agent_id, provider, model, bridge, detail))
+	json_str(&waiting, "launch_error", launch_error_line(launch_error))
 	json_int(&waiting, "since_ms", now_ms(svc.clock))
 	p := json_begin()
 	json_str(&p, "lease_id", lease.lease_id)
@@ -123,6 +125,7 @@ block_ready_agent_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agen
 	json_str(&waiting, "provider", placement.provider)
 	json_str(&waiting, "model", placement.model)
 	json_str(&waiting, "reason", fmt.tprintf("Agent %s (%s/%s) on bridge %s is not running: %s", agent_id, placement.provider, placement.model, placement.bridge_id, failure))
+	json_str(&waiting, "launch_error", launch_error_line(failure))
 	json_int(&waiting, "since_ms", now_ms(svc.clock))
 	p := json_begin()
 	json_raw(&p, "waiting_on", json_end(&waiting))

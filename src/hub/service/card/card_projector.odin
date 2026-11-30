@@ -342,8 +342,6 @@ build_task_card :: proc(s: ^Card_Service, task: domain.Task, kind: taskv2.User_A
 		contracts.write_json_string(&details, jsonx.extract_string(hold, "reason", "", true, context.temp_allocator))
 		strings.write_string(&details, `"`)
 	}
-	strings.write_string(&details, `}`)
-
 	rationale := "Waiting on your review"
 	switch {
 	case kind == .Review && task.kind == .Gate: rationale = "Approve the plan to continue"
@@ -351,9 +349,17 @@ build_task_card :: proc(s: ^Card_Service, task: domain.Task, kind: taskv2.User_A
 		rationale = "Agent is asking you"
 		// A problem of the system, not an agent's question: the fix card's sentence.
 		if s.taskchains != nil && s.taskchains.engine != nil {
-			if fix, is_fix := taskv2.fix_card_for(s.taskchains.engine, task); is_fix do rationale = fix.sentence
+			if fix, is_fix := taskv2.fix_card_for(s.taskchains.engine, task); is_fix {
+				rationale = fix.sentence
+				if fix.error != "" {
+					strings.write_string(&details, `,"launch_error":"`)
+					contracts.write_json_string(&details, fix.error)
+					strings.write_string(&details, `"`)
+				}
+			}
 		}
 	}
+	strings.write_string(&details, `}`)
 
 	return domain.Card{
 		owner_user_id    = task.owner_user_id,

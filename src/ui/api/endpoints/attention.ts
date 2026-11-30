@@ -159,6 +159,8 @@ type AttentionItemBase = {
   recommended?: string;
   /** The options are the hub's fix buttons (retry, start, open, cancel), not an agent's answers. */
   hub_options?: boolean;
+  /** Why the agent of a fix card did not start: one line of plain text. */
+  launch_error?: string;
   links?: AttentionLink[];
   shots?: string[];
   /** The ask has a Markdown body, read on its own for the shown card (getAttentionBody). */

@@ -223,7 +223,9 @@ attention_task_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: ^A
 			// The coordinator's own words, when they are readable on a card.
 			fix.sentence = contracts.user_ask_fallback(title, jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator)).gist[0]
 			if fix.sentence == "Open the task for details." do fix.sentence = "The coordinator needs your help to recover a ticket."
+			fix.error = ""
 		}
+		item.launch_error = fix.error
 		item.ask.gist = slice.clone([]string{fix.sentence}, context.temp_allocator)
 		attention_fix_options(item, fix)
 	}

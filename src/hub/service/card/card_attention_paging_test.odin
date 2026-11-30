@@ -7,6 +7,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
 import taskv2 "odin_test:hub/service/taskv2"
 
 @(test)
@@ -397,6 +398,46 @@ test_attention_escalations_are_fix_cards_with_options :: proc(t: ^testing.T) {
 	}
 	// A sealed title stays the headline of a hub escalation.
 	for item in result.items do if item.hub_options do testing.expect(t, item.sealed_title != "", "sealed ticket title")
+}
+
+// The light item and the stored details carry the launch error; an offline
+// machine and an escalation do not, and it is never in the sentence.
+@(test)
+test_attention_fix_card_launch_error :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_launch_error", in_memory = true)
+	defer ph_close(&h)
+	bridge_impl: sqlite.Bridge_Repo_SQLite
+	bridges := sqlite.new_bridge_repository(&bridge_impl, &h.conn)
+	h.engine.bridges = &bridges
+	_, _, _ = iface.bridge_save_bridge(&bridges, domain.Bridge{bridge_id = "br_off", owner_user_id = PH_OWNER, status = .Offline})
+	Case :: struct { id, block, gist, error: string }
+	cases := []Case{
+		{"task_new", `{"kind":"agent_not_running","reason":"Agent agt_w (claude/opus) on bridge br_1 is not running: denied (failed)","launch_error":"denied"}`, "Its agent is not running.", "denied"},
+		{"task_old", `{"kind":"agent_not_running","reason":"Agent agt_w (claude/opus) on bridge br_1 is not running: launch refused"}`, "Its agent is not running.", "launch refused"},
+		{"task_none", `{"kind":"agent_not_running","reason":"Agent agt_w (claude/opus) on bridge br_1 is not running: x","launch_error":""}`, "Its agent is not running.", ""},
+		{"task_offline", `{"kind":"agent_not_running","bridge_id":"br_off","reason":"x","launch_error":"denied"}`, "Its machine is offline.", ""},
+		{"task_escalated", `{"kind":"agent_not_running","reason":"x","launch_error":"denied","recovery_escalated":"coordinator_down"}`, "The coordinator is not running, and its agent is not running.", ""},
+	}
+	for c in cases {
+		task := ph_task(c.id, .In_Validation, ph_ago(0))
+		task.blocked_on_json = c.block
+		ph_save_task(t, &h, task)
+	}
+	result, err := list_attention(&h.svc, ph_auth(), "all", "task", true, {light = true})
+	defer delete(result.items)
+	if !testing.expect(t, err.code == .None && len(result.items) == len(cases), err.message) do return
+	for item in result.items {
+		id := attention_json_field(item.card.action_refs_json, "task_id")
+		for c in cases {
+			if c.id != id do continue
+			testing.expect_value(t, item.ask.gist[0], c.gist)
+			testing.expect_value(t, item.launch_error, c.error)
+			stored, _ := ph_card(t, &h, item.card.card_id)
+			testing.expect_value(t, attention_json_field(stored.details_json, "launch_error"), c.error)
+			testing.expect_value(t, stored.rationale, c.gist)
+		}
+	}
 }
 
 // With recovery on none of the four problems projects a card while the hub or

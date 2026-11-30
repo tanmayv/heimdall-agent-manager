@@ -43,6 +43,17 @@ test_agent_not_running_offline_start_failure_retry_and_dead_holder :: proc(t: ^t
 	testing.expect(t, strings.contains(get_task(fx, "task_anr").blocked_on_json, "launch refused"), "synchronous reconnect launch failure remains actionable")
 	task = get_task(fx, "task_anr")
 	testing.expect(t, task.state == .Backlog && strings.contains(task.blocked_on_json, "no credentials"), "failure kept and updated block")
+	card, fix := fix_card_for(&fx.svc, task)
+	testing.expect(t, fix && card.sentence == "Its agent is not running.", card.sentence)
+	testing.expect_value(t, card.error, "launch refused: no credentials")
+	fx.svc.bridge_command_sink = project.Bridge_Command_Sink{send_runtime_command = proc(ctx: rawptr, cmd: project.Runtime_Command) -> (bool, domain.Domain_Error) {
+		return false, domain.domain_error(.Internal_Error, "launch refused: disk full")
+	}}
+	// The agent starts, but the wake after the answer fails again.
+	_, _ = start_task_agent(&fx.svc, auth, task.task_id, task.blocked_on_json)
+	task = get_task(fx, "task_anr")
+	card, _ = fix_card_for(&fx.svc, task)
+	testing.expect_value(t, card.error, "launch refused: disk full")
 	fx.svc.bridge_command_sink = log.service.bridge_command_sink
 	started, err = start_task_agent(&fx.svc, contracts.Auth_Context{kind = .Instance_Token, user_id = "u1"}, task.task_id)
 	testing.expect(t, !started && err.code == .Forbidden, "agents cannot start task agents")

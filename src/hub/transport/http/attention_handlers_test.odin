@@ -265,6 +265,25 @@ test_attention_rows_say_has_body_without_the_body :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_attention_light_wire_carries_the_launch_error :: proc(t: ^testing.T) {
+	item := card_service.Attention_Item{
+		type = "fix",
+		card = {card_id = "crd_task_task_error", kind = "task", status = "pending"},
+		ask = {v = 1, headline = "Publish", gist = {"Its agent is not running."}},
+		launch_error = `exec "claude": denied`,
+		hub_options = true,
+	}
+	b := strings.builder_make(context.temp_allocator)
+	write_attention_item_json(&b, item, true)
+	row := strings.to_string(b)
+	testing.expect(t, strings.contains(row, `"launch_error":"exec \"claude\": denied"`) && strings.contains(row, `"hub_options":true`), row)
+	item.launch_error = ""
+	b = strings.builder_make(context.temp_allocator)
+	write_attention_item_json(&b, item, true)
+	testing.expect(t, !strings.contains(strings.to_string(b), "launch_error"), "no error, no field")
+}
+
+@(test)
 test_task_list_rows_leave_out_the_ask_body :: proc(t: ^testing.T) {
 	raw := `{"kind":"user","reason":"Choose","user_ask":{"v":1,"headline":"Choose","gist":["Ready."],"body":"Private body"}}`
 	render :: proc(raw: string, with_body: bool) -> string {

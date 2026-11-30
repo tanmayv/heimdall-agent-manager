@@ -522,6 +522,27 @@ test('Delete sends only the discard at once for every stored kind, without a mes
   }
 });
 
+test('a fix card shows its launch error as one plain line under the sentence, in deck and tray', async () => {
+  const fix = (over: any = {}) => taskItem('fix', {
+    type: 'fix', primary_op: 'agent.start', headline: 'Publish the release', gist: ['Its agent is not running.'], hub_options: true,
+    options: [{ id: 'start', label: 'Start agent' }, { id: 'cancel', label: 'Cancel ticket' }], ...over,
+  });
+  const line = (h: DeckHarness) => h.q('[data-debug-id$="-launch-error"]');
+  for (const tray of [false, true]) {
+    await withDeck([fix({ launch_error: 'exec <b>claude</b>: **denied**\nby agt_secret_worker' })], async (h) => {
+      assert.equal(line(h).textContent, 'exec <b>claude</b>: **denied** by');
+      assert.ok(line(h).previousElementSibling.textContent.endsWith('Its agent is not running.'), 'right under the sentence');
+    }, { tray });
+    await withDeck([fix()], async (h) => {
+      assert.match(h.text(), /Its agent is not running\./);
+      assert.ok(line(h) === null, 'no error, no line');
+    }, { tray });
+  }
+  await withDeck([fix({ launch_error: 'é'.repeat(200) })], async (h) => {
+    assert.equal(Array.from(line(h).textContent).length, 160);
+  });
+});
+
 test('a fix card shows one sentence and its buttons in deck and tray, and each does what it says', async () => {
   const fix = (over: any = {}) => taskItem('fix', {
     type: 'fix', primary_op: 'task.answer', headline: 'Publish the release', gist: ['It was recovered once and failed again: it is out of attempts.'],

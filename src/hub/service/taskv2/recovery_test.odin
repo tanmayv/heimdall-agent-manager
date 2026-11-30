@@ -886,6 +886,60 @@ test_fix_card_of_every_escalation :: proc(t: ^testing.T) {
 	testing.expect(t, aok && asked.options[0].label == "Let the coordinator decide", "recovery question")
 }
 
+// "Its agent is not running." carries the launch error: from its own field, or
+// from the reason of a block written before that field.
+@(test)
+test_fix_card_launch_error :: proc(t: ^testing.T) {
+	svc: Service
+	error_of :: proc(svc: ^Service, block: string) -> string {
+		card, ok := fix_card_for(svc, domain.Task{blocked_on_json = block})
+		if !ok || card.sentence != "Its agent is not running." do return "wrong card"
+		return card.error
+	}
+	old :: proc(tail: string) -> string {
+		return strings.concatenate({`{"kind":"agent_not_running","agent_id":"agt_w","bridge_id":"br_1","reason":"Agent agt_w (claude/opus) on bridge br_1 is not running: `, tail, `","since_ms":1}`}, context.temp_allocator)
+	}
+	field :: proc(error: string) -> string {
+		p := json_begin()
+		json_str(&p, "kind", "agent_not_running")
+		json_str(&p, "reason", "Agent agt_w (claude/opus) on bridge br_1 is not running: other")
+		json_str(&p, "launch_error", error)
+		return json_end(&p)
+	}
+	Case :: struct { block, want: string }
+	for c in ([]Case{
+		{field("authentication failed"), "authentication failed"},
+		{field(""), ""},
+		{field("a\r\n\tb \x00\x1b[1;31mred\x1b[0m\u2028\u202ec\u200b"), "a b red c"},
+		{field("bad \xff\xfe\xc3 bytes"), "bad bytes"},
+		{old("authentication failed (failed)"), "authentication failed"},
+		{old("x is not running: denied (publickey)"), "x is not running: denied (publickey)"},
+		{old(NO_LAUNCH_ERROR), ""},
+		{old(" (failed)"), ""},
+		{old(""), ""},
+		{`{"kind":"dispatch","reason":"codex/model on bridge failed to start: exit 1"}`, "exit 1"},
+		{`{"kind":"agent_not_running","reason":"Agent agt_x is not running"}`, ""},
+		{`{"kind":"agent_not_running"}`, ""},
+	}) {
+		testing.expect_value(t, error_of(&svc, c.block), c.want)
+	}
+
+	exact := strings.repeat("é", LAUNCH_ERROR_MAX, context.temp_allocator)
+	testing.expect_value(t, error_of(&svc, field(exact)), exact)
+	long := strings.concatenate({exact, "é"}, context.temp_allocator)
+	want := strings.concatenate({strings.repeat("é", LAUNCH_ERROR_MAX - 1, context.temp_allocator), "…"}, context.temp_allocator)
+	testing.expect_value(t, error_of(&svc, field(long)), want)
+	testing.expect_value(t, error_of(&svc, old(long)), want)
+
+	// A hold is not part of the block; an escalation shows its sentence alone.
+	held := strings.concatenate({strings.trim_suffix(field("denied"), "}"), `,"hold":{"reason":"wait"}}`}, context.temp_allocator)
+	testing.expect_value(t, error_of(&svc, held), "denied")
+	for block in ([]string{field("denied"), old("denied")}) {
+		card, ok := fix_card_for(&svc, domain.Task{blocked_on_json = recovery_escalated_block(block, `{"reason":"coordinator_down"}`, 9)})
+		testing.expect(t, ok && card.error == "" && card.sentence == "The coordinator is not running, and its agent is not running.", card.sentence)
+	}
+}
+
 // The coordinator escalates with one sentence and two or three choices, and a
 // choice answers it. The ticket keeps waiting on its recovery meanwhile.
 @(test)
