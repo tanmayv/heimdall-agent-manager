@@ -30,6 +30,9 @@ Attention_Change_View :: struct {
 Attention_Changes :: struct {
 	epoch:   string,
 	version: u64,
+	// Stored revision the read covers. A row changed after it takes a later
+	// version, so a patched client may page on from here (Attention_Filters).
+	revision: i64,
 	items:   []Attention_Item, // each named card that is in some view, once, light
 	views:   []Attention_Change_View, // as the requested scopes
 }
@@ -58,14 +61,15 @@ list_attention_changes :: proc(s: ^Card_Service, auth: contracts.Auth_Context, c
 
 	items := make([dynamic]Attention_Item, context.temp_allocator)
 	views := make([dynamic]Attention_Change_View, 0, len(scopes), context.temp_allocator)
-	for scope in scopes {
+	for scope, i in scopes {
 		window, all_time, range_ok := attention_range_duration(scope.since)
 		if !range_ok || len(scope.chain_id) > 256 || len(scope.instance_id) > 256 do return {}, domain.domain_error(.Validation_Failed, "invalid attention scope")
 		query := attention_page_query(now, window, all_time)
 		query.chain_id, query.instance_id = scope.chain_id, scope.instance_id
 		query.card_ids_json, query.limit = ids_json, len(card_ids)
-		rows, counts, _, _, read_err := iface.attention_read_page(s.attention_repo, owner, query)
+		rows, counts, revision, _, read_err := iface.attention_read_page(s.attention_repo, owner, query)
 		if read_err.code != .None do return {}, read_err
+		if i == 0 do out.revision = revision
 		blockers, blocker_err := attention_scope_blockers(s, owner, scope.chain_id, scope.instance_id, &counts)
 		if blocker_err.code != .None do return {}, blocker_err
 

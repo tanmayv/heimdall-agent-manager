@@ -3,12 +3,11 @@
 //   GET /api/v1/attention/summary?since=   counts only (the always-visible bar)
 //   GET /api/v1/attention?since=&kind=     counts + the cards the deck renders
 //
-// Both carry the 'Attention' tag; the hub's attention_changed WebSocket hint
-// invalidates it (coalesced, wsInvalidation.ts). Nothing polls. Exactly one of
-// the two is subscribed at a time, so a change costs one request: the summary
-// while the deck is closed, the deck's query while it is open (the deck upserts
-// its counts into the summary cache, so the bar stays current and closing the
-// deck needs no fetch). Opening the deck always revalidates.
+// Both carry the 'Attention' tag. The hub's attention_changed WebSocket event
+// names the changed cards, and one small read patches every cached list and count
+// (attentionChanges.ts); a gap invalidates the tag instead. Nothing polls. The
+// deck upserts its counts into the summary cache, so the bar stays current and
+// closing the deck needs no fetch. Opening the deck always revalidates.
 //
 // kind 'agent_blocker' items are LIVE agent blockers (a provider permission
 // prompt, or a prompt detected in the agent terminal) that the hub merges in
@@ -144,7 +143,12 @@ export type AttentionAssignment = {
   recommended_option_id?: string;
 };
 
+/** Where a card sorts: urgency rank, sort time, card id. */
+export type AttentionOrder = [rank: number, at: string, cardId: string];
+
 type AttentionItemBase = {
+  /** Light items: urgency rank and sort time. */
+  order?: [rank: number, at: string];
   assignment?: AttentionAssignment;
   type?: 'approve' | 'answer' | 'allow' | 'fix';
   headline?: string;
@@ -195,8 +199,19 @@ type LegacyAttentionItem = AttentionTaskItem | AttentionMessageItem | AttentionM
 export type AttentionItem = LegacyAttentionItem | AttentionApprovalItem;
 export type AttentionWireItem = AttentionItem;
 
-export type AttentionSummary = { since: AttentionRange; counts: AttentionCounts };
-export type AttentionResult = AttentionSummary & { items: AttentionItem[]; nextCursor: string; restartRequired: boolean };
+/** epoch and version: the announced change this is at least as new as (absent from an older hub). */
+export type AttentionSummary = { since: AttentionRange; counts: AttentionCounts; epoch?: string; version?: number };
+export type AttentionResult = AttentionSummary & {
+  items: AttentionItem[];
+  nextCursor: string;
+  restartRequired: boolean;
+  /** With nextCursor: where the loaded pages end. */
+  after?: AttentionOrder;
+  /** Hub revision the loaded pages were patched to; sent with the next cursor. */
+  revision?: number;
+  /** When the counts were read. */
+  readAt: number;
+};
 export type AttentionPageArgs = {
   since: AttentionRange;
   kind?: AttentionWireKind | 'snoozed' | 'assigned';
@@ -204,6 +219,7 @@ export type AttentionPageArgs = {
   chainId?: string;
   instanceId?: string;
   cursor?: string;
+  revision?: number;
 };
 
 export const EMPTY_ATTENTION_COUNTS: AttentionCounts = { total: 0, older: 0, message: 0, task: 0, memory: 0, snoozed: 0, agent_blocker: 0 };
@@ -227,24 +243,53 @@ export function normalizeAttentionItems(raw: any, includeApprovals = false): Att
     .map((item: any) => ({ ...item, context: item.context ?? {}, details: item.details ?? {}, operations: item.operations ?? [], snoozed: item.snoozed === true, snooze_until: typeof item.snooze_until === 'string' ? item.snooze_until : '' }));
 }
 
-function attentionQuery(path: string, { since, kind, view, chainId, instanceId, cursor }: AttentionPageArgs) {
+function attentionQuery(path: string, { since, kind, view, chainId, instanceId, cursor, revision }: AttentionPageArgs) {
   const params = new URLSearchParams({ since });
   if (kind) params.set('kind', kind);
   if (view) params.set('view', view);
   if (chainId) params.set('chain_id', chainId);
   if (instanceId) params.set('agent_instance_id', instanceId);
   if (cursor) params.set('cursor', cursor);
+  if (cursor && revision) params.set('revision', String(revision));
   return cookieJsonFetch(`${path}?${params.toString()}`);
+}
+
+// The newest change the hub announced. A read that started before the event may
+// answer with older state after it; that answer is read again, so it never
+// replaces what the event already patched in.
+let announced: { epoch: string; version: number } | null = null;
+
+export function announceAttentionVersion(epoch: string, version: number): void {
+  if (announced?.epoch !== epoch || announced.version < version) announced = { epoch, version };
+}
+
+export function forgetAttentionVersion(): void {
+  announced = null;
+}
+
+async function readCurrent<T extends AttentionSummary>(read: () => Promise<T>): Promise<T> {
+  const first = await read();
+  const behind = announced && first.epoch === announced.epoch && first.version !== undefined && first.version < announced.version;
+  return behind ? read() : first;
+}
+
+function readVersion(data: any): Pick<AttentionSummary, 'epoch' | 'version'> {
+  return typeof data?.epoch === 'string' && Number.isSafeInteger(data.version) ? { epoch: data.epoch, version: data.version } : {};
 }
 
 async function readAttentionPage(args: AttentionPageArgs): Promise<AttentionResult> {
   const data = await attentionQuery('/attention', args);
+  const nextCursor = typeof data?.next_cursor === 'string' ? data.next_cursor : '';
+  const last = Array.isArray(data?.items) ? data.items.at(-1) : undefined;
   return {
     since: args.since,
     counts: normalizeAttentionCounts(data?.counts),
+    ...readVersion(data),
     items: args.view === 'light' ? normalizeAttentionItems(data?.items, true) : normalizeAttentionItems(data?.items),
-    nextCursor: typeof data?.next_cursor === 'string' ? data.next_cursor : '',
+    nextCursor,
+    ...(nextCursor && Array.isArray(last?.order) ? { after: [last.order[0], last.order[1], last.card_id] as AttentionOrder } : {}),
     restartRequired: data?.restart_required === true,
+    readAt: Date.now(),
   };
 }
 
@@ -289,8 +334,10 @@ export const attentionApi = heimdallApi.injectEndpoints({
     getAttentionSummary: build.query<AttentionSummary, { since: AttentionRange }>({
       queryFn: async ({ since }) => {
         try {
-          const data = await attentionQuery('/attention/summary', { since });
-          return { data: { since: (data?.since || since) as AttentionRange, counts: normalizeAttentionCounts(data?.counts) } };
+          return { data: await readCurrent(async () => {
+            const data = await attentionQuery('/attention/summary', { since });
+            return { since: (data?.since || since) as AttentionRange, counts: normalizeAttentionCounts(data?.counts), ...readVersion(data) };
+          }) };
         } catch (error) {
           return { error: customQueryError(error) as any };
         }
@@ -302,17 +349,21 @@ export const attentionApi = heimdallApi.injectEndpoints({
     }),
     getAttention: build.query<AttentionResult, AttentionPageArgs>({
       queryFn: async (args) => {
-        try { return { data: await readAttentionPage(args) }; }
+        try { return { data: await (args.cursor ? readAttentionPage(args) : readCurrent(() => readAttentionPage(args))) }; }
         catch (error) { return { error: customQueryError(error) as any }; }
       },
-      providesTags: [{ type: 'Attention' as const, id: 'ALL' }],
+      // Full-detail lists are refetched, not patched, when their kind changes.
+      providesTags: (_result, _error, { view, kind }) => [
+        { type: 'Attention' as const, id: 'ALL' },
+        ...(view === 'light' ? [] : [{ type: 'Attention' as const, id: `DETAIL:${kind ?? 'any'}` }]),
+      ],
     }),
     getTicketPlacement: build.query<AttentionTaskItem | null, { chainId: string; taskId: string }>({
       queryFn: async ({ chainId, taskId }) => {
         try { return { data: await readTicketPlacement(chainId, taskId) }; }
         catch (error) { return { error: customQueryError(error) as any }; }
       },
-      providesTags: (_result, _error, { taskId }) => [{ type: 'Task', id: taskId }, { type: 'Attention', id: 'ALL' }],
+      providesTags: (_result, _error, { taskId }) => [{ type: 'Task', id: taskId }, { type: 'Attention', id: 'ALL' }, { type: 'Attention', id: 'DETAIL:task' }],
     }),
   }),
 });

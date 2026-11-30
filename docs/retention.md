@@ -55,7 +55,7 @@ again. In `dry-run` a failed count is only logged.
 
 In `delete` mode an archived chain projects no ticket or question cards. Restoring the chain
 projects them again for what still needs you; a card that was snoozed comes back as pending.
-The reconcile at startup and every 10 minutes repairs a restore that was interrupted. In `off`
+The full check at startup and daily, and the recheck of changed sources every 10 minutes, repair a restore that was interrupted. In `off`
 and `dry-run` the lists do not change, so an archived chain's cards stay as before.
 
 Turning `delete` on hides the live cards of chains archived earlier but does not delete them.

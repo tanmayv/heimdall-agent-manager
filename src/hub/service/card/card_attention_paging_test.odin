@@ -268,6 +268,13 @@ test_attention_changed_unseen_row_requires_cursor_restart :: proc(t: ^testing.T)
 	testing.expect_value(t, rest.counts.task, 53)
 	testing.expect_value(t, len(rest.items), 2)
 
+	// A client patched to the change (card_attention_changes.odin) pages on.
+	patch, patch_err := list_attention_changes(&h.svc, ph_auth(), {string(attention_task_card_id(changed.task_id))}, {{"all", "", ""}})
+	testing.expect(t, patch_err.code == .None && patch.revision > 0, patch_err.message)
+	patched, patched_err := list_attention(&h.svc, ph_auth(), "all", "task", true, {light = true, limit = 50, cursor = first.next_cursor, revision = patch.revision})
+	defer delete(patched.items)
+	testing.expect(t, patched_err.code == .None && !patched.restart_required && len(patched.items) == 3, "no restart for a change the client already has")
+
 	fresh, fresh_err := list_attention(&h.svc, ph_auth(), "all", "task", true, {light = true, limit = 100})
 	defer delete(fresh.items)
 	if !testing.expect(t, fresh_err.code == .None && len(fresh.items) == 53 && !fresh.restart_required, "fresh traversal sees all current rows") do return

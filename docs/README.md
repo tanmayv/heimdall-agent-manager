@@ -30,6 +30,7 @@ Groups:
 - [reference/db-telemetry.md](reference/db-telemetry.md): hub DB latency and lock-contention telemetry (phase 1): configuration, metrics and call-site attribution.
 - [retention.md](retention.md): the shared retention worker, the cards policy, its off switch and metrics, and the operator procedure for the first cleanup.
 - [reference/scale-harness.md](reference/scale-harness.md): opt-in task engine load harness (Scale H) and the opt-in lock-wait profile.
+- [reference/attention-refresh.md](reference/attention-refresh.md): changed-card events and reads, the changed-only recheck, the live card index and the load test (plan A6).
 - [reference/task-placement-failures.md](reference/task-placement-failures.md): native placement-failure snapshots stored in `task_attempt_facets` (REQ-PLACE-1).
 - [reference/task-placement-recovery.md](reference/task-placement-recovery.md): the `task_placement` attention cards and recovery APIs built on placement-failure snapshots (REQ-PLACE-2/3).
 - [plans/task-system-v2.md](plans/task-system-v2.md): Task System v2 specification and implementation status; the current task engine.

@@ -26,7 +26,8 @@ import card_service "odin_test:hub/service/card"
 // Both responses carry the announced version they are at least as new as.
 //   GET /api/v1/attention/changes?card_ids=a,b&scopes=24h~~,all~<chain>~<instance>
 // After an attention_changed event: only the named cards (light), and per scope
-// its counts and which of the cards are in it. No card_ids: counts only.
+// its counts and which of the cards are in it. No card_ids: counts only. A list
+// patched this way continues with cursor=...&revision=<the response's revision>.
 
 attention_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return attention_respond(ctx, req, true)
@@ -50,6 +51,11 @@ attention_respond :: proc(ctx: rawptr, req: Request, with_items: bool) -> Respon
 		instance_id = query_value(req.query, "agent_instance_id"),
 		cursor = query_value(req.query, "cursor"),
 		light = view == "light",
+	}
+	if raw := query_value(req.query, "revision"); raw != "" {
+		n, valid := strconv.parse_i64(raw)
+		if !valid || n < 0 do return respond_error(domain.domain_error(.Validation_Failed, "invalid attention revision"), req.request_id)
+		filters.revision = n
 	}
 	if raw := query_value(req.query, "limit"); raw != "" {
 		n, valid := strconv.parse_int(raw)
@@ -128,7 +134,8 @@ attention_changes_json :: proc(changes: card_service.Attention_Changes) -> strin
 		write_attention_name_list(&b, view.card_ids)
 		strings.write_byte(&b, '}')
 	}
-	strings.write_byte(&b, ']')
+	strings.write_string(&b, `],"revision":`)
+	strings.write_i64(&b, changes.revision)
 	write_attention_version_json(&b, changes.epoch, changes.version)
 	strings.write_byte(&b, '}')
 	return strings.to_string(b)

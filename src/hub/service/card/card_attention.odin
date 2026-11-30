@@ -145,6 +145,9 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 			return {}, domain.domain_error(.Validation_Failed, "cursor does not match this attention view")
 		}
 		cursor = prior
+		// The client patched every announced change into its loaded pages, so the
+		// traversal continues from there instead of restarting for those.
+		cursor.revision = max(cursor.revision, filters.revision)
 	}
 	now_t, now_ok := platform.parse_rfc3339_utc(cursor.now)
 	if !now_ok do return {}, domain.domain_error(.Internal_Error, "clock returned an unparseable time")
@@ -168,7 +171,7 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 			// Counts report currently live blockers even on continuation pages.
 			// Newly observed blockers belong to the next fresh traversal.
 			if filters.cursor != "" && item.card.attention_since > cursor.now {
-				needs_restart = true
+				if filters.revision == 0 do needs_restart = true
 				continue
 			}
 			if attention_key_less(cursor.after, item.order) do append(&page, item)
@@ -254,6 +257,7 @@ attention_finish_items :: proc(s: ^Card_Service, owner: domain.User_ID, items: [
 Attention_Filters :: struct {
 	chain_id, instance_id, cursor: string,
 	limit: int,
+	revision: i64, // with cursor: Attention_Changes.revision the client is patched to
 	light: bool,
 	legacy_unpaged: bool, // HTTP compatibility for clients that do not page
 }

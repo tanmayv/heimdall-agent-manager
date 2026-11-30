@@ -34,6 +34,7 @@ import { fireNotificationForWsEvent } from '../services/notificationService';
 import { upsertChainTitle, upsertConversationTitle } from '../store/searchTitleSlice';
 import { isVaultArmored, decryptVaultText, getActiveVaultKey } from '../utils/vaultContent';
 import { handleVaultDirectoryEvent } from '../services/deviceVaultEvents';
+import { queueAttentionChange, resetAttentionChanges } from './attentionChanges';
 import { clearDirtyMarks, deferIfHidden } from './paneDeferral';
 import { requestChainTokenUsageRefresh } from './chainTokenUsageRefresh';
 
@@ -489,6 +490,7 @@ export function resetQueuedInvalidations(): void {
 export const paneDeferralResetMiddleware = () => (next: (action: unknown) => unknown) => (action: unknown) => {
   if (heimdallApi.util.resetApiState.match(action as any)) {
     resetQueuedInvalidations();
+    resetAttentionChanges();
     clearDirtyMarks();
   }
   return next(action);
@@ -1276,29 +1278,13 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
 export function resyncAfterReconnect(dispatch: any) {
   // Anything queued is superseded by the full invalidation below.
   resetQueuedInvalidations();
+  resetAttentionChanges();
   dispatch(heimdallApi.util.invalidateTags([...HEIMDALL_TAG_TYPES]));
   // Non-RTK consumers: the paged shells list and the chain view refresh on their own
   // signals, which no tag reaches. The conversation pane re-anchors its older pages
   // when the refetched newest page no longer overlaps them (AgentChatPane).
   dispatch(shellSessionEventReceived({ sessionId: '' }));
   dispatch(wsChainViewRefreshRequested('user_ws_resync'));
-}
-
-// Attention deck: attention_changed is an invalidation hint only ({kinds}, no
-// counts). One user action can still produce a few hints (e.g. a reply sends the
-// message and marks it read, which may straddle the hub's 500ms window), so a
-// burst is coalesced here into ONE invalidation. Only the query on screen has a
-// subscriber -- the bar summary, or the open deck -- so that is one request; RTK
-// defers an invalidation that lands mid-fetch until the fetch settles.
-export const ATTENTION_REFETCH_COALESCE_MS = 300;
-let attentionRefetchTimer: ReturnType<typeof setTimeout> | null = null;
-
-function scheduleAttentionRefetch(dispatch: any) {
-  if (attentionRefetchTimer) return;
-  attentionRefetchTimer = setTimeout(() => {
-    attentionRefetchTimer = null;
-    dispatch(heimdallApi.util.invalidateTags([{ type: 'Attention', id: 'ALL' }]));
-  }, ATTENTION_REFETCH_COALESCE_MS);
 }
 
 // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
@@ -1341,7 +1327,7 @@ export function handleUserWsEvent(dispatch: any, payload: any, ctx: WsCtx = {}) 
       dispatch(attentionEventReceived());
       return;
     case 'attention_changed':
-      scheduleAttentionRefetch(dispatch);
+      queueAttentionChange(dispatch, payload);
       return;
     case 'memory_event':
       handleMemoryEvent(dispatch, payload);

@@ -121,12 +121,12 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
 
   // Counts cover every kind, so the newest page read serves all tabs and the bar.
   const lastCounts = useRef<{ range: AttentionRange; counts: AttentionCounts; at: number } | null>(null);
-  if (page.counts) lastCounts.current = { range, counts: page.counts, at: page.fulfilledAt };
+  if (page.counts) lastCounts.current = { range, counts: page.counts, at: page.countsAt };
   const known = lastCounts.current?.range === range ? lastCounts.current.counts : undefined;
   const counts = known ?? EMPTY_ATTENTION_COUNTS;
   useEffect(() => {
-    if (page.counts && !page.pending && !page.error) dispatch(attentionApi.util.upsertQueryData('getAttentionSummary', { since: range }, { since: range, counts: page.counts }));
-  }, [page.counts, page.pending, page.error, range, dispatch]);
+    if (page.counts && !page.pending && !page.error) dispatch(attentionApi.util.upsertQueryData('getAttentionSummary', { since: range }, { since: range, counts: page.counts, ...page.version }));
+  }, [page.counts, page.version?.version, page.pending, page.error, range, dispatch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const { hidden } = useSyncExternalStore(hiddenCards.subscribe, hiddenCards.getSnapshot, hiddenCards.getSnapshot);
   const items = useMemo(() => {

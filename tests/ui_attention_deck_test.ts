@@ -282,7 +282,8 @@ test('task detail: a legacy verify facet renders as a collapsed, read-only recor
 });
 
 test('ws: a burst of attention_changed hints becomes one invalidation', async () => {
-  const { handleUserWsEvent, ATTENTION_REFETCH_COALESCE_MS } = await import('../src/ui/api/wsInvalidation.ts');
+  const { handleUserWsEvent } = await import('../src/ui/api/wsInvalidation.ts');
+  const { ATTENTION_REFETCH_COALESCE_MS } = await import('../src/ui/api/attentionChanges.ts');
   const actions: any[] = [];
   const dispatch = (a: any) => { if (typeof a !== 'function') actions.push(a); return a; };
   for (let i = 0; i < 4; i += 1) handleUserWsEvent(dispatch, { type: 'attention_changed', kinds: ['task'] });
