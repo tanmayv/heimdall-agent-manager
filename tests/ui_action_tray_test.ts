@@ -24,7 +24,7 @@ test('review tray shows no verification surface, even for legacy verify records'
   const { makeVaultStore } = await import('./helpers/vaultEndpointHarness.ts');
   const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
   const { ActionTray } = await import('../src/ui/components/attention/ActionTray.tsx');
-  const { createActionScheduler } = await import('../src/ui/services/attention/actionScheduler.ts');
+  const { createHiddenCards } = await import('../src/ui/services/attention/hiddenCards.ts');
   const store = await makeVaultStore();
   const item = taskItem('legacy', { skip_verify_reason: 'Runner unavailable.' }, {
     type: 'approve', headline: 'Review the endpoint', gist: ['Implemented the endpoint.'],
@@ -32,7 +32,7 @@ test('review tray shows no verification surface, even for legacy verify records'
   const args = { chainId: 'chain_a', taskId: 'task_legacy', attemptNo: 1 };
   await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskFacet', { ...args, kind: 'verify' }, { facet: { exit_code: 0, command: 'npm test' } }));
   const html = renderToStaticMarkup(React.createElement(Provider, { store, children: React.createElement(ActionTray, {
-    items: [item], scheduler: createActionScheduler(), mobile: true, onCollapse: () => {},
+    items: [item], hiddenCards: createHiddenCards(), mobile: true, onCollapse: () => {},
   }) }));
   assert.match(html, /Implemented the endpoint\./);
   assert.doesNotMatch(html, /verif/i);
@@ -48,7 +48,7 @@ test('chat tray Start agent stays visible with an inline failure and retry', asy
   const { Provider } = await import('react-redux');
   const { makeVaultStore } = await import('./helpers/vaultEndpointHarness.ts');
   const { ActionTray } = await import('../src/ui/components/attention/ActionTray.tsx');
-  const { createActionScheduler } = await import('../src/ui/services/attention/actionScheduler.ts');
+  const { createHiddenCards } = await import('../src/ui/services/attention/hiddenCards.ts');
   const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const saved: any = {};
@@ -60,27 +60,27 @@ test('chat tray Start agent stays visible with an inline failure and retry', asy
     requests += 1;
     return requests === 1
       ? { ok: false, status: 409, text: async () => JSON.stringify({ error: { message: 'Launch refused: bridge offline' } }) }
-      : { ok: true };
+      : { ok: true, text: async () => '' };
   }) as any;
   const store = await makeVaultStore();
   const root = createRoot(dom.window.document.getElementById('root')!);
   const item = taskItem('start', { attention: 'blocked', badge: 'agent_not_running', block_id: 'b1' }, {
     type: 'fix', headline: 'Start the agent', gist: ['The agent has stopped.'], primary_op: 'agent.start', operations: [{ op: 'agent.start', label: 'Start agent' }], rationale: 'worker on bridge b is stopped',
   });
-  const scheduler = createActionScheduler();
+  const hiddenCards = createHiddenCards({ guardMs: 0 });
   const q = (id: string) => dom.window.document.querySelector('[data-debug-id="' + id + '"]') as HTMLElement | null;
   try {
     await act(async () => { root.render(React.createElement(Provider, { store, children: React.createElement(ActionTray, {
-      items: [item], scheduler, mobile: true, onCollapse: () => {},
+      items: [item], hiddenCards, mobile: true, onCollapse: () => {},
     }) })); });
     assert.ok(q('attention-card-crd_start-start'));
     assert.equal(q('action-tray-answer'), null);
     assert.match(dom.window.document.body.textContent || '', /The agent has stopped/);
     await act(async () => { q('attention-card-crd_start-start')!.click(); });
-    assert.match(dom.window.document.body.textContent || '', /Could not complete the action/);
+    assert.match(dom.window.document.body.textContent || '', /Start agent failed: Launch refused: bridge offline/);
     assert.ok(q('attention-card-crd_start'));
     await act(async () => { q('attention-card-crd_start-start')!.click(); });
-    assert.equal(scheduler.getSnapshot().hidden.size, 1, 'the started card is left out');
+    assert.equal(hiddenCards.getSnapshot().hidden.size, 1, 'the started card is left out');
     assert.equal(requests, 2);
   } finally {
     await act(async () => root.unmount());

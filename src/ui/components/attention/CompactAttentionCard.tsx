@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Button, Icon, Menu, Modal, ModalBody, ModalFooter, type IconName } from '@ui';
-import type { AttentionBlockerItem, AttentionItem, AttentionMessageItem, AttentionPlanRef } from '../../api/endpoints/attention';
+import type { AttentionBlockerItem, AttentionItem, AttentionMessageItem, AttentionPlanRef, AttentionTaskRefs } from '../../api/endpoints/attention';
 import { chatEndpoints, extractMessageArtifactIds, useFetchConversationMessagesQuery, useMarkConversationReadMutation, useSendConversationMessageMutation } from '../../api/endpoints/chats';
 import { useGetAgentBlockersQuery, useResolveAgentBlockerMutation } from '../../api/endpoints/extension';
 import { useAddTaskCommentMutation, useFetchTaskFacetQuery } from '../../api/endpoints/tasks';
 import { heimdallApi } from '../../api/heimdallApi';
 import { conversationOptionsRevision, subscribeConversationOptions } from '../../api/conversationMessageEvents';
 import { acceptCard, cancelTask, discardCard, markConversationRead, rejectCard } from '../../services/attention/attentionActions';
-import { type ActionScheduler } from '../../services/attention/actionScheduler';
+import { type HiddenCards } from '../../services/attention/hiddenCards';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { appendArtifactLinks } from '../../utils/artifactUpload';
 import { openArtifactPage } from '../../utils/artifactPage';
@@ -18,7 +18,7 @@ import { useArtifactPreview } from '../ArtifactAttachmentPreview';
 import { messageOptionsEligible, visibleMessageOptions } from '../chat/types';
 import { DecryptedMarkdown, useDecryptedText } from '../vault';
 import { BLOCKER_RESOLVE_CONFIRM_MS } from './AgentBlockerCard';
-import { AttentionComposer, type ComposerSubmit } from './AttentionComposer';
+import { AttentionComposer, type AttentionComposerDraft, type ComposerSubmit } from './AttentionComposer';
 import { hideKey } from './attentionModel';
 import { cardChainId, cardGist, cardText, namedLinks, type CompactLink } from './compactCardModel';
 
@@ -153,6 +153,21 @@ function BlockerInput({ item, expanded, onToggle, onOpen, blocker, loading, debu
   );
 }
 
+/** A quick reply as shown. `number` is its place among the message's options, and its key in the deck. */
+export type CardChoice = { number: number; option: string; label: string };
+const CHOICE_LIMIT = 9;
+
+/** Only a choice with a readable label is offered, so neither a tap nor a key sends an answer that is not on screen. */
+function useChoices(options: readonly string[]): CardChoice[] {
+  // A constant number of hooks, whatever the message offers.
+  const decoded = Array.from({ length: CHOICE_LIMIT }, (_, i) => useDecryptedText(options[i])); // eslint-disable-line react-hooks/rules-of-hooks
+  return options.flatMap((option, i) => {
+    const { text, isLocked, isDecrypting } = decoded[i];
+    const label = isLocked || isDecrypting ? '' : cardText(text, 40);
+    return label ? [{ number: i + 1, option, label }] : [];
+  });
+}
+
 type Panel = 'changes' | 'answer' | 'reply' | 'comment' | 'cancel' | 'memories' | null;
 export type CardAction = {
   id: string;
@@ -171,9 +186,9 @@ export type CardAction = {
  * Everything a card can do, once, for both surfaces: the deck draws the actions
  * as its action bar (with letter keys), the tray as a row.
  */
-export function useCardController({ members, scheduler, active, onNavigate, onAdvance, onNotice }: {
+export function useCardController({ members, hiddenCards, active, onNavigate, onAdvance, onNotice }: {
   members: AttentionItem[];
-  scheduler: ActionScheduler;
+  hiddenCards: HiddenCards;
   /** The card being looked at: only it loads details. */
   active: boolean;
   onNavigate?: () => void;
@@ -185,16 +200,20 @@ export function useCardController({ members, scheduler, active, onNavigate, onAd
   const debug = `attention-card-${item.card_id}`;
   const { node, visible: onScreen } = useVisible();
   const visible = active && onScreen;
-  const [panel, setPanel] = useState<Panel>(null);
-  const [other, setOther] = useState(false);
-  // What the user was looking at when a panel opened. A refetch may put a newer
-  // attempt, question or message under the same card; it must not be answered.
-  const [seen, setSeen] = useState<{ attempt?: number; block?: string; message?: string }>({});
+  const { failures } = useSyncExternalStore(hiddenCards.subscribe, hiddenCards.getSnapshot, hiddenCards.getSnapshot);
+  // A card that came back after a failed send opens on the draft it was sent from.
+  const [draft, setDraft] = useState(() => failures.get(hideKey(item))?.draft);
+  const [panel, setPanel] = useState<Panel>(draft?.panel ?? null);
+  const [other, setOther] = useState(draft?.panel === 'changes');
+  const [menu, setMenu] = useState(false);
   const [plan, setPlan] = useState<AttentionPlanRef | null>(null);
   const [expanded, setExpanded] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const pending = useRef(false);
   const [error, setError] = useState('');
+  const showing = useRef(false);
+  useEffect(() => {
+    showing.current = active;
+    return () => { showing.current = false; };
+  }, [active]);
   const [sendMessage] = useSendConversationMessageMutation();
   const [markRead] = useMarkConversationReadMutation();
   const [addComment] = useAddTaskCommentMutation();
@@ -204,6 +223,10 @@ export function useCardController({ members, scheduler, active, onNavigate, onAd
   const task = item.kind === 'task' ? item : null;
   const attempt = task?.action_refs.attempt_no;
   const reviewAttempt = typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : undefined;
+  const shown = { attempt: reviewAttempt, block: task?.action_refs.block_id, message: item.kind === 'message' ? item.action_refs.message_id : undefined };
+  // What the user was looking at when a panel opened. A refetch may put a newer
+  // attempt, question or message under the same card; it must not be answered.
+  const [seen, setSeen] = useState(shown);
   const permission = item.kind === 'agent_blocker' && item.reason === 'permission' ? item : null;
   const blockerQuery = useGetAgentBlockersQuery(permission?.action_refs.agent_instance_id || '', { skip: !permission || !expanded || !active });
   const blocker = blockerQuery.currentData?.blockers.find((row) => row.blocker_id === permission?.action_refs.blocker_id);
@@ -215,7 +238,8 @@ export function useCardController({ members, scheduler, active, onNavigate, onAd
   const revision = useSyncExternalStore(subscribeConversationOptions, () => conversationOptionsRevision(conversationId), () => 0);
   const source = latest.currentData?.messages?.find((row: any) => row.message_id === message?.action_refs.message_id);
   const messageActive = Boolean(source && messageOptionsEligible({ isLatestMessage: source.is_latest_message, optionsRevision: source.optionsRevision, questionAnswer: source.question_answer }, revision));
-  const options: string[] = message && !item.question_group && messageActive ? visibleMessageOptions(source, unlocked && Boolean(getActiveVaultKey())).slice(0, 9) : [];
+  const options: string[] = message && !item.question_group && messageActive ? visibleMessageOptions(source, unlocked && Boolean(getActiveVaultKey())).slice(0, CHOICE_LIMIT) : [];
+  const choices = useChoices(options);
   const grouped = item.kind === 'memory' && members.length > 1;
   const chain = cardChainId(item);
   const kind = item.type ?? (item.kind === 'agent_blocker' ? 'allow' : item.kind === 'message' ? 'answer' : item.kind === 'memory' ? 'approve' : 'fix');
@@ -226,8 +250,10 @@ export function useCardController({ members, scheduler, active, onNavigate, onAd
   const openPanel = (next: Panel) => {
     setOther(false);
     setError('');
+    setDraft(undefined);
     setPanel(next);
-    setSeen({ attempt: reviewAttempt, block: task?.action_refs.block_id, message: message?.action_refs.message_id });
+    setSeen(shown);
+    for (const row of members) hiddenCards.clearFailure(hideKey(row));
   };
   const togglePanel = (next: Panel) => openPanel(panel === next ? null : next);
   const invalidate = (refreshAttention = false) => dispatch(heimdallApi.util.invalidateTags([
@@ -235,43 +261,26 @@ export function useCardController({ members, scheduler, active, onNavigate, onAd
     ...(refreshAttention ? [{ type: 'Attention' as const, id: 'ALL' }] : []),
   ]));
 
-  const run = async (operation: () => Promise<unknown>, { rows = [item], keepPanel = false, done = '' }: { rows?: AttentionItem[]; keepPanel?: boolean; done?: string } = {}) => {
-    if (pending.current) return false;
-    const keys = rows.map(hideKey);
-    pending.current = true;
-    setBusy(true);
-    setError('');
-    try {
-      await operation();
-      for (const key of keys) scheduler.settle(key);
-      if (keys.length) invalidate();
-      if (!keepPanel) setPanel(null);
-      if (done) onNotice?.(done);
-      return true;
-    } catch {
-      setError('Could not complete the action. Try again or open the source.');
-      return false;
-    } finally {
-      pending.current = false;
-      setBusy(false);
-    }
-  };
-
-  /** One-tap actions: held for the undo window, then sent for every member. */
-  const schedule = (label: string, send: (row: AttentionItem, keepalive: boolean) => Promise<void>) => {
-    const rows = [...members];
+  /**
+   * One action on these rows (default: the whole card). It is sent at once; the
+   * rows hide at once and those the hub refuses come back with the error.
+   */
+  const send = async (label: string, done: string, operation: (row: AttentionItem) => Promise<unknown>,
+    { rows = members, text }: { rows?: AttentionItem[]; text?: AttentionComposerDraft } = {}) => {
+    const sent = [...rows];
     let failed: string[] = [];
-    setPanel(null);
-    scheduler.schedule({
-      cardId: hideKey(rows[0]), alsoHide: rows.slice(1).map(hideKey), label, failedKeys: () => failed,
-      run: async (keepalive) => {
-        const results = await Promise.allSettled(rows.map((row) => send(row, keepalive)));
-        failed = rows.filter((_, i) => results[i].status === 'rejected').map(hideKey);
-        invalidate(rows.length > 1 && failed.length > 0);
+    const ok = await hiddenCards.send({
+      keys: sent.map(hideKey), label, draft: text, failedKeys: () => failed,
+      run: async () => {
+        const results = await Promise.allSettled(sent.map((row) => operation(row)));
+        failed = sent.filter((_, i) => results[i].status === 'rejected').map(hideKey);
+        invalidate(sent.length > 1 && failed.length > 0);
         const rejected = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
         if (rejected) throw rejected.reason;
       },
     });
+    if (ok) onNotice?.(done);
+    return ok;
   };
 
   const goto = (path: string, search = '') => {
@@ -309,87 +318,107 @@ export function useCardController({ members, scheduler, active, onNavigate, onAd
   };
 
   const reply = async (row: AttentionMessageItem, body: string, artifactIds: string[] = []) => {
-    await sendMessage({ conversationId: row.action_refs.conversation_id, body, artifactIds }).unwrap();
+    await sendMessage({ conversationId: row.action_refs.conversation_id, body, artifactIds, keepalive: true }).unwrap();
     // The reply is already sent. A read-receipt failure must not invite a duplicate send.
-    void markRead({ conversationId: row.action_refs.conversation_id });
+    void markRead({ conversationId: row.action_refs.conversation_id, keepalive: true });
   };
-  const choose = (option: string) => {
+  const choose = ({ option }: CardChoice) => {
     if (!message || revision !== conversationOptionsRevision(conversationId)) return;
     const key = getActiveVaultKey();
-    void run(async () => {
+    void send('Reply', 'Reply sent', async () => {
       const body = isVaultArmored(option) && unlocked && key ? await decryptVaultText(option, key) : option;
-      if ((key && key !== getActiveVaultKey()) || isVaultArmored(body) || revision !== conversationOptionsRevision(conversationId)) throw new Error('Question changed');
+      if ((key && key !== getActiveVaultKey()) || isVaultArmored(body) || revision !== conversationOptionsRevision(conversationId)) throw new Error('the question changed');
       await reply(message, body);
-    }, { done: 'Reply sent' });
+    });
   };
-  const requestChanges = (summary: string) => run(async () => {
-    if (seen.attempt === undefined) throw new Error('Missing review attempt');
-    await rejectCard(item.card_id, false, { summary, expected_attempt_no: seen.attempt });
-  }, { done: 'Changes requested' });
+  const requestChanges = (summary: string, text?: AttentionComposerDraft) => {
+    const attempt = seen.attempt;
+    if (attempt === undefined) return Promise.resolve(false);
+    return send('Request changes', 'Changes requested', () => rejectCard(item.card_id, { summary, expected_attempt_no: attempt }), { text });
+  };
+  /** A comment does not settle the request, so the card stays until it is posted. */
+  const postComment = async (refs: AttentionTaskRefs, body: string, text: AttentionComposerDraft) => {
+    const key = hideKey(item);
+    hiddenCards.clearFailure(key);
+    try {
+      await addComment({ chainId: refs.chain_id, taskId: refs.task_id, body, keepalive: true }).unwrap();
+    } catch (cause) {
+      hiddenCards.fail(key, 'Comment', cause, text);
+      return false;
+    }
+    invalidate();
+    onNotice?.('Comment posted');
+    // Only when the user is still on this card: they may have moved on already.
+    setPanel(null);
+    if (showing.current) {
+      hiddenCards.holdActions();
+      onAdvance?.();
+    }
+    return true;
+  };
 
   const submit = async ({ text, attachments }: ComposerSubmit) => {
+    if (panel !== 'changes' && panel !== 'comment' && panel !== 'answer' && panel !== 'reply') return;
     const body = appendArtifactLinks(text, attachments.map((attachment) => attachment.link)).trim();
+    const kept: AttentionComposerDraft = { panel, text, attachments };
     let sent: boolean;
-    if (panel === 'changes') sent = await requestChanges(body);
-    else if (panel === 'comment' && task) {
-      // A comment does not settle the request, so the card stays.
-      sent = await run(async () => { await addComment({ chainId: task.action_refs.chain_id, taskId: task.action_refs.task_id, body }).unwrap(); },
-        { rows: [], done: 'Comment posted' });
-      if (sent) { invalidate(); onAdvance?.(); }
-    } else sent = await run(async () => {
-      if (task) await acceptCard(item.card_id, false, { note: body, expected_block: seen.block });
-      else if (message && messageActive && seen.message === message.action_refs.message_id && conversationOptionsRevision(conversationId) === revision) {
-        await reply(message, text || body, attachments.map((attachment) => attachment.id));
-      } else throw new Error('Question changed');
-    }, { done: task ? 'Answer sent' : 'Reply sent' });
+    if (panel === 'changes') sent = await requestChanges(body, kept);
+    else if (panel === 'comment') sent = Boolean(task) && await postComment(task!.action_refs, body, kept);
+    else if (task) sent = await send('Answer', 'Answer sent', () => acceptCard(item.card_id, { note: body, expected_block: seen.block }), { text: kept });
+    else sent = await send('Reply', 'Reply sent', async () => {
+      if (!message || !messageActive || seen.message !== message.action_refs.message_id || conversationOptionsRevision(conversationId) !== revision) throw new Error('the question changed');
+      await reply(message, text || body, attachments.map((attachment) => attachment.id));
+    }, { text: kept });
     if (!sent) throw new Error('Could not send. Your draft was kept.');
   };
   const decide = (decision: 'allow' | 'deny') => {
     if (item.kind !== 'agent_blocker') return;
     const key = hideKey(item);
-    void run(async () => {
-      await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision }).unwrap();
-    }, { done: decision === 'allow' ? 'Allowed' : 'Denied' }).then((sent) => { if (sent) scheduler.recheckAfter(key, BLOCKER_RESOLVE_CONFIRM_MS); });
+    const { agent_instance_id: instanceId, blocker_id: blockerId } = item.action_refs;
+    void send(decision === 'allow' ? 'Allow' : 'Deny', decision === 'allow' ? 'Allowed' : 'Denied',
+      () => resolve({ instanceId, blockerId, decision, keepalive: true }).unwrap(),
+    ).then((sent) => { if (sent) hiddenCards.recheckAfter(key, BLOCKER_RESOLVE_CONFIRM_MS); });
   };
   const decideMemory = (row: AttentionItem, approve: boolean) => {
-    void run(() => approve ? acceptCard(row.card_id, false) : rejectCard(row.card_id, false), { rows: [row], keepPanel: members.length > 1 });
+    void send(approve ? 'Approve' : 'Reject', approve ? 'Memory approved' : 'Memory rejected', () => approve ? acceptCard(row.card_id) : rejectCard(row.card_id), { rows: [row] });
   };
+  const cancelTicket = () => { if (task) void send('Cancel ticket', 'Ticket cancelled', () => cancelTask(task.action_refs)); };
 
-  const remove: CardAction = { id: 'delete', key: 'd', label: 'Delete', icon: 'trash', tone: 'danger', disabled: busy,
-    run: () => schedule('Deleted', (row, k) => discardCard(row.card_id, k)) };
-  const comment: CardAction = { id: 'comment', key: 'c', label: 'Comment', icon: 'chat', disabled: busy, run: () => togglePanel('comment') };
-  const cancel: CardAction = { id: 'cancel-task', key: 'x', label: 'Cancel ticket', icon: 'stop', tone: 'danger', disabled: busy, run: () => openPanel('cancel') };
+  const remove: CardAction = { id: 'delete', key: 'd', label: 'Delete', icon: 'trash', tone: 'danger',
+    run: () => void send('Delete', 'Deleted', (row) => discardCard(row.card_id)) };
+  const comment: CardAction = { id: 'comment', key: 'c', label: 'Comment', icon: 'chat', run: () => togglePanel('comment') };
+  const cancel: CardAction = { id: 'cancel-task', key: 'x', label: 'Cancel ticket', icon: 'stop', tone: 'danger', run: () => openPanel('cancel') };
   const open = (label = 'Open', primary = false): CardAction => ({ id: 'open', key: 'o', label, icon: 'arrow-right', primary, run: openSource });
 
   let actions: CardAction[];
   if (item.kind === 'agent_blocker') {
     actions = permission ? [
-      { id: 'allow', key: 'a', label: 'Allow', icon: 'check', tone: 'success', primary: true, disabled: busy || !(permission.tool_input_preview || blocker), run: () => decide('allow') },
-      { id: 'deny', key: 'x', label: 'Deny', icon: 'close', tone: 'danger', primary: true, disabled: busy, run: () => decide('deny') },
+      { id: 'allow', key: 'a', label: 'Allow', icon: 'check', tone: 'success', primary: true, disabled: !(permission.tool_input_preview || blocker), run: () => decide('allow') },
+      { id: 'deny', key: 'x', label: 'Deny', icon: 'close', tone: 'danger', primary: true, run: () => decide('deny') },
       open(),
     ] : [open(item.reason === 'startup' ? 'Open agent' : 'Open terminal', true)];
   } else if (task) {
     const canAnswer = !linkedChat && (kind === 'answer' || (kind === 'fix' && item.primary_op === 'task.answer'));
     actions = item.reason === 'placement' ? [open('Open ticket', true), remove] : [
       ...(kind === 'approve' ? [
-        { id: 'approve', key: 'a', label: 'Approve', icon: 'check', tone: 'success', primary: true, disabled: busy || item.plan_stale || reviewAttempt === undefined,
-          run: () => schedule('Approved', (row, k) => acceptCard(row.card_id, k, { expected_attempt_no: reviewAttempt })) },
-        { id: 'changes', key: 'r', label: 'Request changes', icon: 'pencil', primary: true, disabled: busy || reviewAttempt === undefined, run: () => togglePanel('changes') },
+        { id: 'approve', key: 'a', label: 'Approve', icon: 'check', tone: 'success', primary: true, disabled: item.plan_stale || reviewAttempt === undefined,
+          run: () => void send('Approve', 'Approved', (row) => acceptCard(row.card_id, { expected_attempt_no: reviewAttempt })) },
+        { id: 'changes', key: 'r', label: 'Request changes', icon: 'pencil', primary: true, disabled: reviewAttempt === undefined, run: () => togglePanel('changes') },
       ] satisfies CardAction[] : []),
-      ...(canAnswer ? [{ id: 'answer', key: 'a', label: kind === 'fix' ? 'Give instructions' : 'Answer', icon: 'chat', tone: 'success', primary: true, disabled: busy, run: () => togglePanel('answer') } satisfies CardAction] : []),
+      ...(canAnswer ? [{ id: 'answer', key: 'a', label: kind === 'fix' ? 'Give instructions' : 'Answer', icon: 'chat', tone: 'success', primary: true, run: () => togglePanel('answer') } satisfies CardAction] : []),
       ...(linkedChat ? [{ id: 'open-question', key: 'a', label: 'Open chat to answer', icon: 'chat', tone: 'success', primary: true, run: () => goto(`/conversations/${encodeURIComponent(linkedChat.agent_instance_id!)}`) } satisfies CardAction] : []),
-      ...(kind === 'fix' && item.primary_op === 'agent.start' ? [{ id: 'start', key: 'a', label: 'Start agent', icon: 'play', tone: 'success', primary: true, disabled: busy,
-        run: () => void run(() => acceptCard(item.card_id, false, { expected_block: task.action_refs.block_id })) } satisfies CardAction] : []),
+      ...(kind === 'fix' && item.primary_op === 'agent.start' ? [{ id: 'start', key: 'a', label: 'Start agent', icon: 'play', tone: 'success', primary: true,
+        run: () => void send('Start agent', 'Agent started', (row) => acceptCard(row.card_id, { expected_block: task.action_refs.block_id })) } satisfies CardAction] : []),
       comment, remove, cancel, open(),
     ];
   } else if (item.kind === 'memory') {
     actions = grouped ? [
-      { id: 'memory-approve', key: 'a', label: 'Approve all', icon: 'check', tone: 'success', primary: true, disabled: busy, run: () => schedule('Memories approved', (row, k) => acceptCard(row.card_id, k)) },
-      { id: 'memory-pick', key: 'e', label: 'Open to pick', icon: 'pencil', primary: true, disabled: busy, run: () => openPanel('memories') },
+      { id: 'memory-approve', key: 'a', label: 'Approve all', icon: 'check', tone: 'success', primary: true, run: () => void send('Approve all', 'Memories approved', (row) => acceptCard(row.card_id)) },
+      { id: 'memory-pick', key: 'e', label: 'Open to pick', icon: 'pencil', primary: true, run: () => openPanel('memories') },
       remove,
     ] : [
-      { id: 'memory-approve', key: 'a', label: 'Approve', icon: 'check', tone: 'success', primary: true, disabled: busy, run: () => schedule('Memory approved', (row, k) => acceptCard(row.card_id, k)) },
-      { id: 'memory-reject', key: 'x', label: 'Reject', icon: 'close', tone: 'danger', primary: true, disabled: busy, run: () => schedule('Memory rejected', (row, k) => rejectCard(row.card_id, k)) },
+      { id: 'memory-approve', key: 'a', label: 'Approve', icon: 'check', tone: 'success', primary: true, run: () => void send('Approve', 'Memory approved', (row) => acceptCard(row.card_id)) },
+      { id: 'memory-reject', key: 'x', label: 'Reject', icon: 'close', tone: 'danger', primary: true, run: () => void send('Reject', 'Memory rejected', (row) => rejectCard(row.card_id)) },
       remove,
       { id: 'edit', key: 'e', label: 'Edit', icon: 'pencil', run: openSource },
     ];
@@ -397,8 +426,8 @@ export function useCardController({ members, scheduler, active, onNavigate, onAd
     const inChat = Boolean(item.question_group);
     actions = [
       inChat ? { id: 'open-question', key: 'r', label: 'Open chat to answer', icon: 'chat', primary: true, run: openSource } :
-        { id: 'reply', key: 'r', label: messageActive ? 'Reply' : 'Open chat', icon: 'chat', primary: true, disabled: busy, run: () => messageActive ? togglePanel('reply') : openSource() },
-      { id: 'mark-read', key: 'm', label: 'Mark read', icon: 'check', tone: 'success', disabled: busy, run: () => schedule('Marked as read', (_, k) => markConversationRead(conversationId, k)) },
+        { id: 'reply', key: 'r', label: messageActive ? 'Reply' : 'Open chat', icon: 'chat', primary: true, run: () => messageActive ? togglePanel('reply') : openSource() },
+      { id: 'mark-read', key: 'm', label: 'Mark read', icon: 'check', tone: 'success', run: () => void send('Mark read', 'Marked as read', () => markConversationRead(conversationId)) },
       remove, open(),
     ];
   } else {
@@ -407,8 +436,8 @@ export function useCardController({ members, scheduler, active, onNavigate, onAd
 
   return {
     item, members, debug, node, visible, kind, grouped, chain, permission, blocker, blockerLoading: blockerQuery.isFetching,
-    expanded, setExpanded, messageActive, source, options, choose, panel, openPanel, other, setOther, seen, busy, error,
-    plan, setPlan, actions, openSource, openLink, goto, submit, requestChanges, decideMemory, run, task, conversationId,
+    expanded, setExpanded, messageActive, source, choices, choose, panel, openPanel, other, setOther, seen, draft, menu, setMenu, failures, error,
+    plan, setPlan, actions, openSource, openLink, goto, submit, requestChanges, decideMemory, cancelTicket, task, conversationId,
   };
 }
 
@@ -421,8 +450,8 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
   /** The surface scrolls sideways itself (the tray's pages), so the browser must keep horizontal pans. */
   nativeSwipe?: boolean;
 }) {
-  const { item, members, debug, grouped, task, panel, busy, error } = card;
-  const [menu, setMenu] = useState(false);
+  const { item, members, debug, grouped, task, panel, error, menu, setMenu } = card;
+  const failure = members.map((row) => card.failures.get(hideKey(row))?.message).find(Boolean);
   const unlocked = useSelector(selectIsVaultUnlocked);
   const refs = [item.card_id, card.chain, ...Object.values(item.action_refs)];
   const messageText = useDecryptedText(card.messageActive ? card.source.body : '');
@@ -476,10 +505,10 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
           blocker={card.blocker} loading={card.blockerLoading} debug={debug} /> : null}
         {panel === 'changes' && !card.other ? (
           <div role="group" aria-label="Request changes" data-debug-id={`${debug}-changes-panel`} className="grid gap-2 rounded-[var(--radius-md)] border border-subtle bg-surface p-2">
-            {REASONS.map((reason, i) => <Button key={reason} disabled={busy || card.seen.attempt === undefined} data-debug-id={`${debug}-reason-${i}`} onClick={() => void card.requestChanges(reason)}>{reason}</Button>)}
+            {REASONS.map((reason, i) => <Button key={reason} disabled={card.seen.attempt === undefined} data-debug-id={`${debug}-reason-${i}`} onClick={() => void card.requestChanges(reason)}>{reason}</Button>)}
             <div className="flex gap-2">
-              <Button disabled={busy} data-debug-id={`${debug}-reason-other`} onClick={() => card.setOther(true)}>Other reason…</Button>
-              <Button variant="ghost" disabled={busy} data-debug-id={`${debug}-changes-close`} onClick={() => card.openPanel(null)}>Close</Button>
+              <Button data-debug-id={`${debug}-reason-other`} onClick={() => card.setOther(true)}>Other reason…</Button>
+              <Button variant="ghost" data-debug-id={`${debug}-changes-close`} onClick={() => card.openPanel(null)}>Close</Button>
             </div>
           </div>
         ) : null}
@@ -488,35 +517,35 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
             originRef={task ? `${task.action_refs.chain_id}:${task.action_refs.task_id}` : card.conversationId}
             placeholder={panel === 'changes' ? 'What should change?' : panel === 'comment' ? 'Write a comment…' : panel === 'answer' ? 'Your answer…' : 'Your reply…'}
             submitLabel={panel === 'changes' ? 'Send changes' : panel === 'comment' ? 'Post comment' : panel === 'answer' ? 'Send answer' : 'Send reply'}
-            onSubmit={card.submit} onCancel={() => card.openPanel(null)} />
+            initial={card.draft} onSubmit={card.submit} onCancel={() => card.openPanel(null)} />
         ) : null}
-        {error && panel !== 'cancel' && panel !== 'memories' ? <p role="alert" className="text-sm text-danger">{error}</p> : null}
+        {error ? <p role="alert" className="text-sm text-danger">{error}</p> : null}
+        {failure && panel !== 'memories' ? <p role="alert" data-debug-id={`${debug}-failure`} className="text-sm text-danger">{failure}</p> : null}
       </div>
 
       {card.plan && card.chain ? <Plan chainId={card.chain} plan={card.plan} onClose={() => card.setPlan(null)} /> : null}
       {panel === 'cancel' && task ? (
-        <Modal open title="Cancel ticket?" data-debug-id={`${debug}-dialog-cancel`} onOpenChange={(next) => { if (!next && !busy) card.openPanel(null); }}>
+        <Modal open title="Cancel ticket?" data-debug-id={`${debug}-dialog-cancel`} onOpenChange={(next) => { if (!next) card.openPanel(null); }}>
           <ModalBody>
             <p className="text-sm text-muted">This cancels the ticket and ends its current work or review.</p>
-            {error ? <p role="alert" className="mt-2 text-sm text-danger">{error}</p> : null}
           </ModalBody>
           <ModalFooter>
-            <Button disabled={busy} data-debug-id={`${debug}-keep`} onClick={() => card.openPanel(null)}>Keep ticket</Button>
-            <Button variant="danger" disabled={busy} data-debug-id={`${debug}-cancel-confirm`} onClick={() => void card.run(() => cancelTask(task.action_refs, false), { done: 'Ticket cancelled' })}>Cancel ticket</Button>
+            <Button data-debug-id={`${debug}-keep`} onClick={() => card.openPanel(null)}>Keep ticket</Button>
+            <Button variant="danger" data-debug-id={`${debug}-cancel-confirm`} onClick={card.cancelTicket}>Cancel ticket</Button>
           </ModalFooter>
         </Modal>
       ) : null}
       {panel === 'memories' ? (
-        <Modal open title="Memory proposals" data-debug-id={`${debug}-dialog-memories`} onOpenChange={(next) => { if (!next && !busy) card.openPanel(null); }}>
+        <Modal open title="Memory proposals" data-debug-id={`${debug}-dialog-memories`} onOpenChange={(next) => { if (!next) card.openPanel(null); }}>
           <ModalBody>
             <ul className="grid gap-3">{members.map((row) => row.kind === 'memory' ?
               <li key={row.card_id} className="flex flex-wrap items-center gap-2 border-b border-subtle pb-2">
                 <span className="min-w-0 flex-1 text-sm"><CardName value={row.sealed_title || row.headline} fallback="Memory proposal" refs={Object.values(row.action_refs)} /></span>
-                <Button size="sm" disabled={busy} variant="primary" data-debug-id={`attention-memory-approve-${row.card_id}`} onClick={() => card.decideMemory(row, true)}>Approve</Button>
-                <Button size="sm" disabled={busy} data-debug-id={`attention-memory-reject-${row.card_id}`} onClick={() => card.decideMemory(row, false)}>Reject</Button>
+                <Button size="sm" variant="primary" data-debug-id={`attention-memory-approve-${row.card_id}`} onClick={() => card.decideMemory(row, true)}>Approve</Button>
+                <Button size="sm" data-debug-id={`attention-memory-reject-${row.card_id}`} onClick={() => card.decideMemory(row, false)}>Reject</Button>
                 <Button size="sm" variant="ghost" data-debug-id={`attention-memory-open-${row.card_id}`} onClick={() => card.goto(`/memory/${encodeURIComponent(row.action_refs.memory_id)}/edit`)}>Open</Button>
+                {card.failures.has(hideKey(row)) ? <p role="alert" className="basis-full text-sm text-danger">{card.failures.get(hideKey(row))!.message}</p> : null}
               </li> : null)}</ul>
-            {error ? <p role="alert" className="mt-2 text-sm text-danger">{error}</p> : null}
           </ModalBody>
         </Modal>
       ) : null}
@@ -526,22 +555,16 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
 
 /** One-tap answers, outside the scrolling text so a long message never hides them. Number keys send them in the deck. */
 export function QuickReplies({ card, keys = false, className = '' }: { card: CardController; keys?: boolean; className?: string }) {
-  if (!card.options.length) return null;
+  if (!card.choices.length) return null;
   return (
     <div data-debug-id={`${card.debug}-options`} data-attention-options data-no-drag role="group" aria-label="Quick replies" className={`flex flex-wrap gap-2 ${className}`}>
-      {card.options.map((option, i) => <MessageChoice key={i} option={option} index={i} card={card} hint={keys} />)}
+      {card.choices.map((choice) => (
+        <button key={choice.number} type="button" aria-keyshortcuts={keys ? String(choice.number) : undefined} data-debug-id={`${card.debug}-option-${choice.number - 1}`} onClick={() => card.choose(choice)}
+          className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-warning-soft px-3 text-[13px] text-warning hover:bg-warning-soft">
+          {keys ? <kbd aria-hidden="true" className="text-[11px] font-semibold not-italic">{choice.number}</kbd> : null}
+          {choice.label}
+        </button>
+      ))}
     </div>
   );
-}
-
-function MessageChoice({ option, index, card, hint }: { option: string; index: number; card: CardController; hint: boolean }) {
-  const decoded = useDecryptedText(option);
-  const label = decoded.isLocked || decoded.isDecrypting ? '' : cardText(decoded.text, 40);
-  return label ? (
-    <button type="button" disabled={card.busy} aria-keyshortcuts={hint ? String(index + 1) : undefined} data-debug-id={`${card.debug}-option-${index}`} onClick={() => card.choose(option)}
-      className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-warning-soft px-3 text-[13px] text-warning hover:bg-warning-soft">
-      {hint ? <kbd aria-hidden="true" className="text-[11px] font-semibold not-italic">{index + 1}</kbd> : null}
-      {label}
-    </button>
-  ) : null;
 }

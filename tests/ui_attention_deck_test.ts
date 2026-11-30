@@ -1,4 +1,4 @@
-// Attention deck (UI): view model, undo scheduler, prefs,
+// Attention deck (UI): view model, hidden-card store, prefs,
 // API normalisation, and the deck rendered under jsdom with a real store.
 //
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_attention_deck_test.ts
@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { makeVaultStore, unlockVault, lockVaultFully } from './helpers/vaultEndpointHarness.ts';
 
-const { createActionScheduler } = await import('../src/ui/services/attention/actionScheduler.ts');
+const { createHiddenCards, ACTION_GUARD_MS } = await import('../src/ui/services/attention/hiddenCards.ts');
 const model = await import('../src/ui/components/attention/attentionModel.ts');
 const api = await import('../src/ui/api/endpoints/attention.ts');
 
@@ -53,9 +53,9 @@ function jsonResponse(body: any) {
   return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(body), json: async () => body } as any;
 }
 
-type DeckHarness = { dom: any; store: any; scheduler: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; ranges: string[]; hits: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
+type DeckHarness = { dom: any; store: any; hiddenCards: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; ranges: string[]; hits: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; later: () => void; inits: any[]; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
 
-async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; page?: (url: URL, items: any[]) => any; tray?: boolean; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean } = {}) {
+async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; tray?: boolean; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean } = {}) {
   let items = initialItems;
   // hold() makes /attention responses wait until release(), to observe the deck mid-refetch.
   let gate: Promise<void> | null = null;
@@ -105,11 +105,17 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   const hits: string[] = [];
   const writes: any[] = [];
+  const inits: any[] = [];
   const prevFetch = (globalThis as any).fetch;
   (globalThis as any).fetch = async (input: any, init: any = {}) => {
     const url = new URL(String(input?.url ?? input), 'http://localhost');
     hits.push(`${String(init?.method || 'GET').toUpperCase()} ${url.pathname}${url.search}`);
     if (init.body) writes.push(JSON.parse(init.body));
+    if (init.method === 'POST') inits.push(init);
+    if (init.method === 'POST' && opts.refuse?.test(url.pathname)) {
+      if (routeGate) await routeGate;
+      return { ok: false, status: 409, text: async () => JSON.stringify({ error: { message: 'task_secret_gone changed' } }) };
+    }
     if (url.pathname.endsWith('/accept') && (opts.acceptFailures || 0) > 0) {
       opts.acceptFailures! -= 1;
       return { ok: false, status: 409, text: async () => JSON.stringify({ error: { message: 'the task attempt changed; reload the card' } }) };
@@ -140,16 +146,19 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   if (opts.unlocked) await unlockVault(store, '00'.repeat(32));
   const { AttentionDeck } = await import('../src/ui/components/attention/AttentionDeck.tsx');
   const { ActionTray, useActionTrayItems } = await import('../src/ui/components/attention/ActionTray.tsx');
-  const scheduler = createActionScheduler({ delayMs: 60_000 });
+  const { AttentionErrorToast } = await import('../src/ui/components/attention/AttentionErrorToast.tsx');
+  // later() lets the moment after an action pass, in which a repeat is ignored.
+  let skew = 0;
+  const hiddenCards = createHiddenCards({ timers: { setTimeout: (fn, ms) => setTimeout(fn, ms), now: () => Date.now() + skew } });
   let closedCount = 0;
   const ranges: string[] = [];
   const root = createRoot(dom.window.document.getElementById('root')!);
   function TrayFixture() {
-    const page = useActionTrayItems({ chainId: 'chain_secret_id', agentInstanceId: 'inst_other' }, { scheduler });
-    return React.createElement(ActionTray, { ...page, mobile: true, onCollapse: () => {}, scheduler });
+    const page = useActionTrayItems({ chainId: 'chain_secret_id', agentInstanceId: 'inst_other' }, { hiddenCards });
+    return React.createElement(React.Fragment, null, React.createElement(ActionTray, { ...page, mobile: true, onCollapse: () => {}, hiddenCards }), React.createElement(AttentionErrorToast, { hiddenCards }));
   }
   const render = (open: boolean) => root.render(React.createElement(Provider, { store }, opts.tray ? React.createElement(TrayFixture) : React.createElement(AttentionDeck, {
-    open, onClose: () => { closedCount += 1; }, range: opts.range ?? 'all', onRangeChange: (next: string) => { ranges.push(next); }, scheduler,
+    open, onClose: () => { closedCount += 1; }, range: opts.range ?? 'all', onRangeChange: (next: string) => { ranges.push(next); }, hiddenCards,
   })));
   try {
     await act(async () => { render(true); });
@@ -158,12 +167,13 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
     // selected a message card; settle that second request before assertions.
     await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
     await run({
-      dom, store, scheduler, act, hits, writes,
+      dom, store, hiddenCards, act, hits, writes, inits,
       reveal: (cardId, ...visible) => observed.get(`attention-card-${cardId}`)?.(...visible),
       setOpen: async (open: boolean) => {
         await act(async () => { render(open); });
         await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
       },
+      later: () => { skew += ACTION_GUARD_MS; },
       serve: (next: any[]) => { items = next; },
       hold: () => { gate = new Promise<void>((r) => { openGate = r; }); },
       release: () => { gate = null; openGate(); },
@@ -174,9 +184,6 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
       closed: () => closedCount, ranges,
     });
   } finally {
-    // Several tests intentionally leave actions pending to inspect the undo
-    // window. Cancel their timers so they cannot send after this fixture closes.
-    await act(async () => { for (const action of scheduler.getSnapshot().pending) scheduler.undo(action.id); });
     await act(async () => root.unmount());
     store.dispatch(heimdallApi.util.resetApiState());
     if (opts.unlocked) await lockVaultFully(store);
@@ -188,60 +195,41 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   }
 }
 
-function fakeTimers() {
-  let now = 0;
-  let seq = 0;
-  const timers = new Map<number, { at: number; fn: () => void }>();
-  return {
-    timers: {
-      setTimeout: (fn: () => void, ms: number) => { seq += 1; timers.set(seq, { at: now + ms, fn }); return seq; },
-      clearTimeout: (h: unknown) => { timers.delete(h as number); },
-      now: () => now,
-    },
-    async advance(ms: number) {
-      now += ms;
-      for (const [id, t] of [...timers]) if (t.at <= now) { timers.delete(id); t.fn(); }
-      await new Promise((r) => setTimeout(r, 0));
-    },
-  };
-}
-
-test('scheduler: holds, hides, undoes, sends, restores on failure, flushes with keepalive', async () => {
-  const clock = fakeTimers();
-  const s = createActionScheduler({ delayMs: 4000, timers: clock.timers });
-  const calls: Array<{ card: string; keepalive: boolean }> = [];
-  const ok = (card: string) => async (keepalive: boolean) => { calls.push({ card, keepalive }); };
-
-  const undone = s.schedule({ cardId: 'c1', label: 'Approved', run: ok('c1') });
-  assert.ok(s.getSnapshot().hidden.has('c1'), 'hidden optimistically');
-  assert.equal(s.undo(undone), true);
-  assert.equal(s.getSnapshot().hidden.has('c1'), false, 'undo brings it back');
-  await clock.advance(5000);
-  assert.equal(calls.length, 0, 'an undone action is never sent');
-
-  s.schedule({ cardId: 'c2', label: 'Discarded', run: ok('c2') });
-  await clock.advance(3999);
-  assert.equal(calls.length, 0, 'held for the whole window');
-  await clock.advance(1);
-  assert.deepEqual(calls, [{ card: 'c2', keepalive: false }]);
-  assert.ok(s.getSnapshot().hidden.has('c2'), 'stays hidden after success until the server drops it');
+test('hidden cards: an action hides at once, sends once, and a refusal restores it with the error and draft', async () => {
+  let now = 1000;
+  const s = createHiddenCards({ timers: { setTimeout: () => 0, now: () => now } });
+  let finish!: () => void;
+  let calls = 0;
+  const sent = s.send({ keys: ['c1'], label: 'Approve', run: () => { calls += 1; return new Promise<void>((r) => { finish = r; }); } });
+  assert.equal(calls, 1, 'sent in the same turn as the press');
+  assert.ok(s.getSnapshot().hidden.has('c1'));
+  assert.equal(await s.send({ keys: ['c1'], label: 'Approve', run: async () => { calls += 1; } }), false);
+  s.prune([]);
+  assert.ok(s.getSnapshot().hidden.has('c1'), 'a card still sending stays hidden');
+  finish();
+  assert.equal(await sent, true);
+  assert.equal(s.getSnapshot().hidden.get('c1'), 1000, 'stays hidden until the server drops it');
+  assert.equal(await s.send({ keys: ['c1'], label: 'Approve', run: async () => { calls += 1; } }), false);
+  assert.equal(calls, 1);
   s.prune(['other']);
-  assert.equal(s.getSnapshot().hidden.has('c2'), false, 'pruned once the server stops returning it');
-  assert.equal(s.undo(1234), false);
+  assert.equal(s.getSnapshot().hidden.has('c1'), false);
 
-  s.schedule({ cardId: 'c3', label: 'Snoozed', run: async () => { throw new Error('hub said no'); } });
-  await clock.advance(4000);
-  assert.equal(s.getSnapshot().hidden.has('c3'), false, 'failure restores the card');
-  assert.match(s.getSnapshot().error, /Snoozed failed: hub said no/);
+  assert.equal(s.guarded(), true);
+  now += ACTION_GUARD_MS - 1;
+  assert.equal(s.guarded(), true);
+  now += 1;
+  assert.equal(s.guarded(), false);
+
+  const draft = { panel: 'changes' as const, text: 'typed', attachments: [] };
+  assert.equal(await s.send({ keys: ['c2', 'c3'], label: 'Approve all', draft, failedKeys: () => ['c3'], run: async () => { throw new Error('task_0123456789ab said no'); } }), false);
+  assert.deepEqual([...s.getSnapshot().hidden.keys()], ['c2'], 'only what failed comes back');
+  assert.deepEqual(s.getSnapshot().failures.get('c3'), { message: 'Approve all failed: said no', draft });
+  assert.equal(s.getSnapshot().error, 'Approve all failed: said no', 'and no id is shown');
   s.acknowledgeError();
   assert.equal(s.getSnapshot().error, '');
-
-  s.schedule({ cardId: 'c4', label: 'Approved', run: ok('c4') });
-  s.schedule({ cardId: 'c5', label: 'Approved', run: ok('c5') });
-  await s.flushAll(true);
-  assert.deepEqual(calls.slice(-2), [{ card: 'c4', keepalive: true }, { card: 'c5', keepalive: true }], 'page exit flushes with keepalive');
-  await clock.advance(10000);
-  assert.equal(calls.length, 3, 'flushed actions are not sent twice');
+  assert.ok(s.getSnapshot().failures.has('c3'), 'the card keeps its own error');
+  await s.send({ keys: ['c3'], label: 'Approve', run: async () => {} });
+  assert.equal(s.getSnapshot().failures.size, 0, 'a new attempt clears it');
 
   s.settle('c6');
   assert.ok(s.getSnapshot().hidden.has('c6'));
@@ -344,7 +332,8 @@ const press = (h: DeckHarness, key: string, init: any = {}) => h.act(async () =>
   (h.dom.window.document.activeElement || h.dom.window.document.body).dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
 });
 const menu = async (h: DeckHarness, label: string) => {
-  await h.act(async () => h.q('[aria-label="More actions"]').click());
+  const more = Array.from(h.dom.window.document.querySelectorAll('[aria-label="More actions"]')).find((node: any) => !node.closest('[inert]')) as HTMLElement;
+  await h.act(async () => more.click());
   const entry = Array.from(h.dom.window.document.querySelectorAll('[role="menuitem"]')).find((node: any) => node.textContent.trim() === label) as HTMLElement | undefined;
   assert.ok(entry, `Expected menu item: ${label}`);
   await h.act(async () => entry.click());
@@ -361,6 +350,7 @@ const swipe = async (h: DeckHarness, path: Array<[number, number]>, { pointerTyp
   for (const point of path.slice(1)) await fire('pointermove', point);
   await fire(end, path[path.length - 1]);
 };
+const settle = (h: DeckHarness) => h.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
 const posts = (h: DeckHarness) => h.hits.filter((hit) => !hit.startsWith('GET'));
 const click = async (h: DeckHarness, label: string) => {
   const target = button(h, label);
@@ -421,7 +411,6 @@ test('swipe, drag, arrow keys and the pager move between cards and never act', a
     assert.equal(shown(), 'Review one');
     await h.act(async () => h.q('[data-debug-id="attention-deck-prev"]').click());
     assert.equal(shown(), 'Review three');
-    assert.equal(h.scheduler.getSnapshot().pending.length, 0);
     assert.deepEqual(posts(h), []);
   });
 });
@@ -439,14 +428,16 @@ test('letter keys run the action bar, once per press, and stay quiet while typin
     await press(h, 'a', { repeat: true });
     await press(h, 's');
     await press(h, 'd', { metaKey: true });
-    assert.equal(h.scheduler.getSnapshot().pending.length, 0);
+    assert.deepEqual(posts(h), []);
     await press(h, 'a');
-    assert.deepEqual(h.scheduler.getSnapshot().pending.map((p: any) => p.label), ['Approved']);
+    assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_task_one/accept'], 'sent at once');
     assert.match(h.text(), /Review two/);
+    assert.match(h.text(), /Approved/);
+    h.later();
     await press(h, 'x');
     assert.match(h.text(), /Cancel ticket\?/);
     await press(h, 'd');
-    assert.equal(h.scheduler.getSnapshot().pending.length, 1, 'the dialog owns the keys');
+    assert.equal(posts(h).length, 1, 'the dialog owns the keys');
     await press(h, 'Escape');
     assert.doesNotMatch(h.text(), /Cancel ticket\?/);
     assert.equal(h.closed(), 0);
@@ -454,55 +445,254 @@ test('letter keys run the action bar, once per press, and stay quiet while typin
     const input = h.q('textarea');
     assert.ok(input);
     await h.act(async () => input.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key: 'd', bubbles: true })));
-    assert.equal(h.scheduler.getSnapshot().pending.length, 1);
+    assert.equal(posts(h).length, 1);
     await press(h, 'Escape');
     assert.equal(h.q('textarea'), null, 'Escape closes the panel first');
     assert.equal(h.closed(), 0);
     await press(h, 'Escape');
     assert.equal(h.closed(), 1);
-    assert.deepEqual(posts(h), []);
+    assert.equal(posts(h).length, 1);
   });
 });
 
-test('number keys answer a live question and Mark read keeps its undo', async () => {
+test('number keys answer a live question and M marks it read', async () => {
   await withDeck([messageItem('m')], async (h) => {
     assert.deepEqual(Array.from(h.q('[data-debug-id="attention-deck-dock"]').querySelectorAll('button')).map((node: any) => node.title),
       ['Reply (R)', 'Mark read (M)', 'Delete (D)', 'Open (O)']);
     await press(h, '9');
-    await press(h, 'm');
-    assert.equal(h.scheduler.getSnapshot().pending[0].label, 'Marked as read');
-    await h.act(async () => h.scheduler.undo(h.scheduler.getSnapshot().pending[0].id));
     assert.deepEqual(posts(h), []);
     await press(h, '2');
-    await h.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    await settle(h);
     assert.ok(posts(h).some((hit) => hit.endsWith('/chats/chat_secret_id/messages')), posts(h).join('\n'));
+    assert.equal(h.writes[0].body, 'Skip it');
+  });
+  await withDeck([messageItem('m')], async (h) => {
+    await press(h, 'm');
+    assert.deepEqual(posts(h), ['POST /api/v1/chats/chat_secret_id/read']);
+    assert.equal(h.q('[data-attention-card]'), null);
   });
 });
 
-test('Delete removes only the card, with Undo, for every stored kind, and sends no message', async () => {
+test('a number key sends only a choice that is on screen', async () => {
+  const item = messageItem('ids', { details: { excerpt: { author_name: '', body: 'Pick', at: '' }, options: ['task_abc123', 'Yes'], other_unread: 0 } });
+  await withDeck([item], async (h) => {
+    assert.deepEqual(Array.from(h.dom.window.document.querySelectorAll('[data-attention-options] button')).map((node: any) => node.textContent), ['2Yes']);
+    await press(h, '1');
+    await settle(h);
+    assert.deepEqual(posts(h), [], 'an option without a readable label is neither shown nor sent');
+    await press(h, '2');
+    await settle(h);
+    assert.equal(h.writes[0].body, 'Yes', 'the number on the button is the number that sends it');
+  });
+});
+
+test('Delete sends only the discard at once for every stored kind, without a message', async () => {
   const approval = { card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Save the rule', gist: [], urgency: 'info', attention_since: '2026-10-16T11:00:00Z', action_refs: {}, context: {} };
   const placement = taskItem('placement', { type: 'fix', reason: 'placement' });
   for (const item of [taskItem('t'), placement, messageItem('m'), memoryItem('x'), approval]) {
     await withDeck([item], async (h) => {
       await press(h, 'd');
-      assert.equal(h.scheduler.getSnapshot().pending[0].label, 'Deleted');
       assert.equal(h.q('[data-attention-card]'), null);
-      await h.act(async () => h.scheduler.undo(h.scheduler.getSnapshot().pending[0].id));
-      assert.deepEqual(posts(h), []);
-      assert.ok(h.q('[data-attention-card]'), 'Undo restores the card');
-      await press(h, 'd');
-      await h.act(async () => { await h.scheduler.flushAll(false); });
       assert.deepEqual(posts(h), [`POST /api/v1/cards/${item.card_id}/discard`]);
+      assert.equal(h.q('[data-debug-id="attention-deck-notice"]').textContent, 'Deleted');
+      assert.equal(button(h, 'Undo'), undefined);
     });
+    await withDeck([item], async (h) => {
+      await press(h, 'd');
+      assert.ok(h.q('[data-attention-card]'), 'a refused delete brings the card back');
+      assert.match(h.q('[data-debug-id="attention-deck-error-notice"]').textContent, /Delete failed: changed/);
+      assert.doesNotMatch(h.text(), /task_secret_gone/);
+      assert.match(h.q('[data-debug-id$="-failure"]').textContent, /Delete failed/);
+    }, { refuse: /\/discard$/ });
   }
   for (const reason of ['permission', 'terminal_prompt', 'startup']) {
     const blocker = { card_id: 'blk:x', kind: 'agent_blocker', type: 'allow', headline: 'Allow?', gist: [], reason, tool_input_preview: 'ls', action_refs: { agent_instance_id: 'inst_t', blocker_id: 'blk_t' }, context: {} };
     await withDeck([blocker], async (h) => {
       assert.equal(button(h, 'Delete'), undefined);
       await press(h, 'd');
-      assert.equal(h.scheduler.getSnapshot().pending.length, 0);
+      assert.deepEqual(posts(h), []);
     });
   }
+});
+
+test('a second press, a held key and a double tap never act on the next card', async () => {
+  const cards = [taskItem('one'), taskItem('two'), taskItem('three')];
+  const title = (h: DeckHarness) => h.q('[data-debug-id="attention-deck-card"] h3').textContent;
+  await withDeck(cards, async (h) => {
+    await press(h, 'd');
+    await press(h, 'd', { repeat: true });
+    await press(h, 'd');
+    await press(h, 'a');
+    await press(h, 'o');
+    await h.act(async () => h.q('[data-debug-id="attention-action-delete"]').click());
+    await h.act(async () => h.q('[aria-label="More actions"]').click());
+    assert.equal(h.q('[role="menu"]'), null);
+    assert.equal(h.dom.window.location.hash, '');
+    assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_task_one/discard']);
+    assert.equal(title(h), 'Review two');
+    await press(h, 'ArrowRight');
+    assert.equal(title(h), 'Review three', 'moving is never held back');
+    h.later();
+    await press(h, 'd', { repeat: true });
+    assert.equal(posts(h).length, 1, 'a held key stays quiet for as long as it is held');
+    await press(h, 'd');
+    assert.equal(posts(h).at(-1), 'POST /api/v1/cards/crd_task_three/discard', 'a later press is a new decision');
+  });
+  await withDeck(cards, async (h) => {
+    const shownDelete = () => Array.from(h.dom.window.document.querySelectorAll('[data-debug-id$="-approve"]')).find((node: any) => !node.closest('[inert]')) as HTMLElement;
+    await h.act(async () => shownDelete().click());
+    await h.act(async () => shownDelete().click());
+    assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_task_one/accept']);
+    h.later();
+    await h.act(async () => shownDelete().click());
+    assert.equal(posts(h).length, 2);
+  }, { tray: true });
+  const typed = async (h: DeckHarness) => {
+    await press(h, 'c');
+    const { Simulate } = await import('react-dom/test-utils');
+    await h.act(async () => Simulate.change(h.q('textarea'), { target: { value: 'Looks close' } } as any));
+    await click(h, 'Post comment');
+    await settle(h);
+  };
+  await withDeck(cards, async (h) => {
+    await typed(h);
+    assert.equal(title(h), 'Review two');
+    await press(h, 'a');
+    assert.equal(posts(h).length, 1, 'nor after a comment moves on');
+  });
+});
+
+test('every card action is sent so that it survives closing the page', async () => {
+  const each: Array<[any, (h: DeckHarness) => Promise<void>]> = [
+    [taskItem('t'), (h) => press(h, 'a')],
+    [taskItem('t'), (h) => press(h, 'd')],
+    [taskItem('t'), async (h) => { await press(h, 'r'); await click(h, 'Address the risks'); }],
+    [taskItem('t'), async (h) => { await press(h, 'x'); await h.act(async () => h.q('[data-debug-id$="-cancel-confirm"]').click()); }],
+    [messageItem('m'), (h) => press(h, '1')],
+    [messageItem('m'), (h) => press(h, 'm')],
+    [memoryItem('x'), (h) => press(h, 'x')],
+    [{ card_id: 'blk:x', kind: 'agent_blocker', type: 'allow', headline: 'Allow?', gist: [], reason: 'permission', tool_input_preview: 'ls', action_refs: { agent_instance_id: 'inst_t', blocker_id: 'blk_t' }, context: {} }, (h) => press(h, 'a')],
+  ];
+  for (const [item, act] of each) {
+    await withDeck([item], async (h) => {
+      await act(h);
+      await settle(h);
+      assert.ok(h.inits.length > 0);
+      assert.ok(h.inits.every((init) => init.keepalive === true), posts(h).join());
+    });
+  }
+  const { cookieMutation } = await import('../src/ui/api/cookieFetch.ts');
+  const prev = globalThis.fetch;
+  let init: any;
+  globalThis.fetch = (async (_url: any, next: any) => { init = next; return jsonResponse({}); }) as any;
+  try {
+    await cookieMutation('/x', 'POST', { note: 'x'.repeat(70_000) }, { keepalive: true });
+    assert.equal(init.keepalive, undefined, 'browsers refuse a large keepalive body');
+  } finally { globalThis.fetch = prev; }
+});
+
+test('a failure reaches the user after they moved to another card', async () => {
+  const permission = (id: string) => ({ card_id: `blk:${id}`, kind: 'agent_blocker', type: 'allow', headline: `Allow ${id}?`, gist: [], reason: 'permission', tool_input_preview: 'ls', action_refs: { agent_instance_id: 'inst_t', blocker_id: `blk_${id}` }, context: {} });
+  const cases: Array<[any[], string, RegExp, (h: DeckHarness) => Promise<void>]> = [
+    [[messageItem('m'), messageItem('n', { headline: 'Other', action_refs: { conversation_id: 'chat_other', agent_instance_id: 'inst_n', message_id: 'msg_n' } })], 'Reply', /\/messages$/, (h) => press(h, '1')],
+    [[permission('one'), permission('two')], 'Allow', /\/resolve$/, (h) => press(h, 'a')],
+    [[taskItem('one'), taskItem('two')], 'Request changes', /\/reject$/, async (h) => { await press(h, 'r'); await click(h, 'Address the risks'); }],
+  ];
+  for (const [items, label, refuse, act] of cases) {
+    await withDeck(items, async (h) => {
+      const title = () => h.q('[data-debug-id="attention-deck-card"] h3').textContent;
+      const first = title();
+      h.holdRoutes();
+      await act(h);
+      await settle(h);
+      assert.notEqual(title(), first, 'the card is gone while the request is on its way');
+      assert.equal(h.q('[data-debug-id="attention-deck-error-notice"]'), null);
+      await h.act(async () => h.releaseRoutes());
+      await settle(h);
+      assert.notEqual(title(), first, 'the user stays where they are');
+      assert.match(h.q('[data-debug-id="attention-deck-error-notice"]').textContent, new RegExp(`^${label} failed: changed`));
+      assert.match(h.q('[data-debug-id="attention-deck-counter"]').textContent, /\/ 2/, 'the card is back');
+      await press(h, 'ArrowLeft');
+      assert.match(h.q('[data-debug-id$="-failure"]').textContent, new RegExp(`^${label} failed`));
+    }, { refuse });
+  }
+});
+
+test('outside the deck a failure is reported by the app toast, even when the tray emptied', async () => {
+  await withDeck([taskItem('only')], async (h) => {
+    h.holdRoutes();
+    await click(h, 'Approve');
+    assert.equal(h.q('[data-debug-id="action-tray"]'), null);
+    await h.act(async () => h.releaseRoutes());
+    await settle(h);
+    assert.ok(h.q('[data-debug-id="action-tray"]'));
+    assert.match(h.q('[data-debug-id="attention-error-toast"] [role="alert"]').textContent, /^Approve failed: changed/);
+    await click(h, 'Dismiss');
+    assert.equal(h.q('[data-debug-id="attention-error-toast"]'), null);
+  }, { tray: true, refuse: /\/accept$/ });
+});
+
+test('a refused typed answer comes back with its draft', async () => {
+  await withDeck([taskItem('ask', { type: 'answer', primary_op: 'task.answer', action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_ask', block_id: 'b1' } })], async (h) => {
+    await press(h, 'a');
+    const { Simulate } = await import('react-dom/test-utils');
+    await h.act(async () => Simulate.change(h.q('textarea'), { target: { value: 'Second group' } } as any));
+    await click(h, 'Send answer');
+    await settle(h);
+    assert.deepEqual(h.writes, [{ note: 'Second group', expected_block: 'b1' }]);
+    assert.equal(h.q('textarea').value, 'Second group');
+    assert.match(h.text(), /Answer failed/);
+    await press(h, 'Escape');
+    assert.equal(h.q('textarea'), null);
+    assert.equal(h.q('[data-debug-id$="-failure"]'), null, 'closing the draft drops it');
+  }, { refuse: /\/accept$/ });
+});
+
+test('Escape in the More actions menu closes only the menu and returns focus', async () => {
+  await withDeck([taskItem('one')], async (h) => {
+    const trigger = h.q('[aria-label="More actions"]');
+    trigger.focus();
+    await h.act(async () => trigger.click());
+    assert.equal(h.dom.window.document.activeElement.getAttribute('role'), 'menuitem');
+    await press(h, 'd');
+    assert.deepEqual(posts(h), [], 'the menu owns the letter keys');
+    await press(h, 'Escape');
+    assert.equal(h.q('[role="menu"]'), null);
+    assert.equal(h.dom.window.document.activeElement, trigger);
+    assert.equal(h.closed(), 0);
+    await press(h, 'Escape');
+    assert.equal(h.closed(), 1);
+  });
+});
+
+test('the card stays while the deck slides away, and on reopening until the new page arrives', async () => {
+  await withDeck([taskItem('one'), taskItem('two')], async (h) => {
+    await press(h, 'ArrowRight');
+    const reads = () => h.hits.filter((hit) => hit.includes('/attention?')).length;
+    const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+    await h.setOpen(false);
+    assert.equal(h.q('[data-debug-id="attention-deck-card"] h3').textContent, 'Review two');
+    assert.ok(h.q('[data-debug-id="attention-action-approve"]'));
+    assert.match(h.q('[data-debug-id="attention-deck-counter"]').textContent, /2 \/ 2/);
+    assert.equal(h.q('[data-debug-id="attention-deck-loading"]'), null);
+    const before = reads();
+    await h.act(async () => { h.store.dispatch(heimdallApi.util.invalidateTags([{ type: 'Attention', id: 'ALL' }])); });
+    assert.equal(reads(), before, 'a closing deck keeps no subscription');
+    await press(h, 'a');
+    assert.ok(h.q('[data-debug-id="attention-deck"]').hasAttribute('inert'));
+    assert.deepEqual(posts(h), [], 'and does not act');
+    await h.act(async () => { await new Promise((r) => setTimeout(r, 260)); });
+    assert.equal(h.q('[data-debug-id="attention-deck"]'), null);
+    await h.act(async () => { h.store.dispatch(heimdallApi.util.resetApiState()); });
+    h.hold();
+    await h.setOpen(true);
+    assert.equal(h.q('[data-debug-id="attention-deck-card"] h3').textContent, 'Review two', 'kept although its cache is gone');
+    assert.match(h.text(), /Checking/);
+    h.serve([taskItem('three')]);
+    h.release();
+    await settle(h);
+    assert.equal(h.q('[data-debug-id="attention-deck-card"] h3').textContent, 'Review three');
+  });
 });
 
 test('a newer request under a deleted card shows at once', () => {
@@ -549,7 +739,8 @@ test('the tray shows one card per page with a pager, beside the same card action
     assert.ok(h.hits.some((hit) => hit.includes('/chats/chat_secret_id/messages')));
     assert.deepEqual(posts(h), []);
     await menu(h, 'Delete');
-    assert.equal(h.scheduler.getSnapshot().pending[0].label, 'Deleted');
+    assert.match(posts(h).join(), /^POST \/api\/v1\/cards\/crd_msg_inst_m\/discard$/);
+    assert.equal(h.q('[data-debug-id="action-tray-notice"]').textContent, 'Deleted');
   }, { tray: true });
 });
 
@@ -719,14 +910,12 @@ test('named links route to an owned related ticket, artifact and chat without di
   }, { routes: { '/chats': [{ conversation_id: 'chat_named', agent_instance_id: 'inst_chat' }] } });
 });
 
-test('deferred approval echoes the displayed attempt and a stale response restores the card', async () => {
+test('approval echoes the displayed attempt and a stale response restores the card', async () => {
   await withDeck([taskItem('guard')], async (h) => {
     await click(h, 'Approve');
-    assert.doesNotMatch(h.text(), /Review guard/);
-    await h.act(async () => { await h.scheduler.flushAll(false); });
     assert.deepEqual(h.writes.at(-1), { expected_attempt_no: 2 });
     assert.match(h.text(), /Review guard/);
-    assert.match(h.scheduler.getSnapshot().error, /attempt changed/);
+    assert.match(h.q('[data-debug-id="attention-deck-error-notice"]').textContent, /Approve failed: the task attempt changed/);
   }, { acceptFailures: 1 });
 });
 
@@ -737,6 +926,7 @@ test('the Request changes modal keeps the attempt seen before a refetch', async 
     h.serve([{ ...item, headline: 'New attempt is ready', action_refs: { ...item.action_refs, attempt_no: 3 } }]);
     const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
     await h.act(async () => { h.store.dispatch(heimdallApi.util.invalidateTags([{ type: 'Attention', id: 'ALL' }])); });
+    await settle(h);
     assert.match(h.text(), /New attempt is ready/);
     await click(h, 'Clarify the recommendation');
     assert.deepEqual(h.writes.at(-1), { summary: 'Clarify the recommendation', expected_attempt_no: 2 });
@@ -774,12 +964,12 @@ test('a memory pick leaves the group open and refreshes after a partial batch su
   await withDeck([a, b], async (h) => {
     const before = h.hits.filter((hit) => hit.includes('/attention?')).length;
     await click(h, 'Approve all');
-    assert.deepEqual(posts(h), [], 'a group decision can be undone');
+    assert.equal(posts(h).length, 2);
     h.serve([a]);
-    await h.act(async () => { await h.scheduler.flushAll(false); });
     await h.act(async () => { await new Promise((r) => setTimeout(r, 30)); });
     assert.ok(h.hits.filter((hit) => hit.includes('/attention?')).length > before);
     assert.match(h.text(), /Remember pick-a/);
+    assert.match(h.q('[data-debug-id$="-failure"]').textContent, /Approve all failed/);
     assert.doesNotMatch(h.text(), /Remember pick-b/);
   }, { acceptFailures: 1 });
 });

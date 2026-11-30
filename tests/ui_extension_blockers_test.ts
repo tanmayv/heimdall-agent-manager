@@ -25,7 +25,7 @@ import {
   visibleBlockers,
   type AgentBlockersSnapshot,
 } from '../src/ui/components/extension/blockersModel.ts';
-import { createActionScheduler } from '../src/ui/services/attention/actionScheduler.ts';
+import { createHiddenCards } from '../src/ui/services/attention/hiddenCards.ts';
 
 const NOW = Date.parse('2026-10-22T07:00:00Z');
 
@@ -198,11 +198,11 @@ test('no standalone permission card: only the attention surfaces render blockers
   assert.match(compact, /item\.kind === 'agent_blocker'/);
   assert.match(compact, /decide\('allow'\)/);
   assert.match(compact, /'Open terminal'/);
-  assert.match(compact, /scheduler\.recheckAfter\(key, BLOCKER_RESOLVE_CONFIRM_MS\)/);
+  assert.match(compact, /hiddenCards\.recheckAfter\(key, BLOCKER_RESOLVE_CONFIRM_MS\)/);
   const card = read('src/ui/components/attention/AgentBlockerCard.tsx');
   assert.match(card, /useResolveAgentBlockerMutation/);
-  assert.match(card, /scheduler\.unsettle\(key\)/);
-  assert.match(card, /scheduler\.recheckAfter\(key, BLOCKER_RESOLVE_CONFIRM_MS\)/);
+  assert.match(card, /hiddenCards\.unsettle\(key\)/);
+  assert.match(card, /hiddenCards\.recheckAfter\(key, BLOCKER_RESOLVE_CONFIRM_MS\)/);
 });
 
 test('a resolved blocker the hub still lists shows again after the recheck window', () => {
@@ -210,11 +210,10 @@ test('a resolved blocker the hub still lists shows again after the recheck windo
   const due: Array<{ at: number; fn: () => void }> = [];
   const timers = {
     setTimeout: (fn: () => void, ms: number) => { due.push({ at: now + ms, fn }); return due.length; },
-    clearTimeout: () => {},
     now: () => now,
   };
   const advance = (ms: number) => { now += ms; for (const t of due.splice(0)) (t.at <= now ? t.fn() : due.push(t)); };
-  const s = createActionScheduler({ timers });
+  const s = createHiddenCards({ timers });
 
   // Lost decision: the hook re-registered blk:a, so the hub keeps listing it.
   s.settle('blk:a');

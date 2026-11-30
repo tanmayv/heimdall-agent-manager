@@ -416,8 +416,8 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
         { type: 'SidebarConversations' as const, id: 'ALL' },
       ],
     }),
-    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number } }>({
-      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent }, api) => {
+    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number }; keepalive?: boolean }>({
+      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent, keepalive }, api) => {
         if (!conversationId || !body.trim()) return { error: { status: 'CUSTOM_ERROR', error: 'Missing conversation or body' } as any };
         try {
           const state: any = api.getState();
@@ -443,7 +443,7 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
             body: encBody,
             artifact_ids: artifactIds,
             ...(writeIntent ? { idempotency_key: writeIntent.key, activation_generation: writeIntent.generation } : {}),
-          });
+          }, { keepalive });
           expireConversationOptions(conversationId);
           // invalidatesTags below refreshes this tab; skip the hub's echo of the same id.
           noteLocalMessageSent(String(data?.message_id || data?.message?.message_id || data?.data?.message_id || ''));
@@ -485,11 +485,11 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
         { type: 'SidebarConversations' as const, id: 'ALL' },
       ],
     }),
-    markConversationRead: build.mutation<any, { conversationId: string }>({
-      queryFn: async ({ conversationId }) => {
+    markConversationRead: build.mutation<any, { conversationId: string; keepalive?: boolean }>({
+      queryFn: async ({ conversationId, keepalive }) => {
         if (!conversationId) return { data: {} };
         try {
-          const data = await cookieMutation(`/chats/${encodeURIComponent(conversationId)}/read`, 'POST');
+          const data = await cookieMutation(`/chats/${encodeURIComponent(conversationId)}/read`, 'POST', undefined, { keepalive });
           return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };

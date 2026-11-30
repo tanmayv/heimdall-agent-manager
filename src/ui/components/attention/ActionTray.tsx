@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Button, Icon } from '@ui';
 import type { AttentionItem } from '../../api/endpoints/attention';
-import { attentionScheduler, type ActionScheduler } from '../../services/attention/actionScheduler';
+import { hiddenCards as appHiddenCards, type HiddenCards } from '../../services/attention/hiddenCards';
 import { clampIndex, hideKey } from './attentionModel';
 import { CompactAttentionCard, QuickReplies, useCardController } from './CompactAttentionCard';
 import { cardKey, groupCards } from './compactCardModel';
@@ -15,12 +15,12 @@ function isCardForMessage(item: AttentionItem, conversationId: string | undefine
 
 /** Chain scope is resolved by the Hub, before it orders or pages the rows. */
 export function useActionTrayItems(scope: { chainId: string; agentInstanceId: string; conversationId?: string; liveQuestionId?: string },
-  { skip = false, scheduler = attentionScheduler }: { skip?: boolean; scheduler?: ActionScheduler } = {}) {
+  { skip = false, hiddenCards = appHiddenCards }: { skip?: boolean; hiddenCards?: HiddenCards } = {}) {
   const chainId = scope.chainId || undefined;
   const instanceId = chainId ? undefined : scope.agentInstanceId || undefined;
   const active = !skip && Boolean(chainId || instanceId);
   const pages = useAttentionPages({ chainId, instanceId }, active);
-  const { hidden } = useSyncExternalStore(scheduler.subscribe, scheduler.getSnapshot, scheduler.getSnapshot);
+  const { hidden } = useSyncExternalStore(hiddenCards.subscribe, hiddenCards.getSnapshot, hiddenCards.getSnapshot);
   const { conversationId, liveQuestionId } = scope;
   const items = useMemo(() => active ? pages.items.filter((item) =>
     !item.snoozed && !hidden.has(hideKey(item)) &&
@@ -34,7 +34,7 @@ export function useActionTrayItems(scope: { chainId: string; agentInstanceId: st
  * The chat pane's tray: one card per page (swipe, or the pager), beside the
  * composer. The same card and actions as the deck, drawn as a row.
  */
-export function ActionTray({ id, items, mobile, onCollapse, next, paging, pageError, scheduler = attentionScheduler }: {
+export function ActionTray({ id, items, mobile, onCollapse, next, paging, pageError, hiddenCards = appHiddenCards }: {
   id?: string;
   items: AttentionItem[];
   mobile: boolean;
@@ -42,7 +42,7 @@ export function ActionTray({ id, items, mobile, onCollapse, next, paging, pageEr
   next?: () => void;
   paging?: boolean;
   pageError?: boolean;
-  scheduler?: ActionScheduler;
+  hiddenCards?: HiddenCards;
 }) {
   const cards = useMemo(() => groupCards(items), [items]);
   const [page, setPage] = useState(0);
@@ -105,10 +105,11 @@ export function ActionTray({ id, items, mobile, onCollapse, next, paging, pageEr
         ) : null}
         <Button className="ml-auto" data-debug-id="action-tray-collapse" onClick={onCollapse}><Icon name="chevron-down" size={14} />Collapse</Button>
       </header>
-      <div ref={scroller} onScroll={onScroll} data-debug-id="action-tray-cards"
+      {/* The card an action brings up sits under the same finger: a double tap stops here. */}
+      <div ref={scroller} onScroll={onScroll} onClickCapture={(e) => { if (hiddenCards.guarded()) { e.preventDefault(); e.stopPropagation(); } }} data-debug-id="action-tray-cards"
         className="flex min-h-0 flex-1 snap-x snap-mandatory overflow-x-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {cards.map((members, i) => (
-          <TrayCard key={cardKey(members)} members={members} active={i === safePage} mobile={mobile} scheduler={scheduler} onNotice={setNotice} onAdvance={() => go(1)} />
+          <TrayCard key={cardKey(members)} members={members} active={i === safePage} mobile={mobile} hiddenCards={hiddenCards} onNotice={setNotice} onAdvance={() => go(1)} />
         ))}
       </div>
       {notice ? <p role="status" data-debug-id="action-tray-notice" className="pt-1 text-center text-xs text-success">{notice}</p> : null}
@@ -120,15 +121,15 @@ export function ActionTray({ id, items, mobile, onCollapse, next, paging, pageEr
   );
 }
 
-function TrayCard({ members, active, mobile, scheduler, onNotice, onAdvance }: {
+function TrayCard({ members, active, mobile, hiddenCards, onNotice, onAdvance }: {
   members: AttentionItem[];
   active: boolean;
   mobile: boolean;
-  scheduler: ActionScheduler;
+  hiddenCards: HiddenCards;
   onNotice: (text: string) => void;
   onAdvance: () => void;
 }) {
-  const card = useCardController({ members, scheduler, active, onNotice, onAdvance });
+  const card = useCardController({ members, hiddenCards, active, onNotice, onAdvance });
   const page = useRef<HTMLDivElement>(null);
   // Pages off screen take no focus or clicks.
   useLayoutEffect(() => { page.current?.toggleAttribute('inert', !active); });

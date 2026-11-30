@@ -27,14 +27,15 @@ export const extensionApi = heimdallApi.injectEndpoints({
     }),
     resolveAgentBlocker: build.mutation<
       { resolved: boolean; delivered: boolean },
-      { instanceId: string; blockerId: string; decision: BlockerDecision; message?: string }
+      { instanceId: string; blockerId: string; decision: BlockerDecision; message?: string; keepalive?: boolean }
     >({
-      queryFn: async ({ instanceId, blockerId, decision, message }) => {
+      queryFn: async ({ instanceId, blockerId, decision, message, keepalive }) => {
         try {
           const raw = await cookieMutation(
             `${instancePath(instanceId, 'blockers')}/${encodeURIComponent(blockerId)}/resolve`,
             'POST',
             message ? { decision, message } : { decision },
+            { keepalive },
           );
           return { data: { resolved: Boolean(raw?.resolved ?? true), delivered: Boolean(raw?.delivered) } };
         } catch (error) {

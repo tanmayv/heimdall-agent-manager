@@ -115,13 +115,18 @@ export async function cookieJsonFetchEnvelope(path: string, init?: RequestInit):
   return res.json();
 }
 
-export async function cookieMutation(path: string, method: string = 'POST', data?: any): Promise<any> {
+// `keepalive` lets the request outlive the page. Browsers refuse keepalive bodies
+// past a shared 64 KiB, so a larger one is sent as an ordinary request.
+const KEEPALIVE_MAX_CHARS = 16_000;
+export async function cookieMutation(path: string, method: string = 'POST', data?: any, { keepalive = false }: { keepalive?: boolean } = {}): Promise<any> {
   guardDesktopUpdateRequest(method);
+  const body = data ? JSON.stringify(data) : undefined;
   const res = await fetch(apiUrl(path), {
     method,
     headers: { 'Content-Type': 'application/json' },
-    body: data ? JSON.stringify(data) : undefined,
-    credentials: 'include'
+    body,
+    credentials: 'include',
+    ...(keepalive && (body?.length ?? 0) <= KEEPALIVE_MAX_CHARS ? { keepalive: true } : {}),
   });
   if (!res.ok) throw await errorFromResponse(res);
   const text = await res.text();

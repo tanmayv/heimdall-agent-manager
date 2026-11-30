@@ -3,8 +3,9 @@ import { createPortal } from 'react-dom';
 import { useDispatch } from 'react-redux';
 import { Icon } from '@ui';
 import { ATTENTION_RANGES, EMPTY_ATTENTION_COUNTS, attentionApi, type AttentionCounts, type AttentionItem, type AttentionRange } from '../../api/endpoints/attention';
-import { attentionScheduler, type ActionScheduler } from '../../services/attention/actionScheduler';
+import { hiddenCards as appHiddenCards, type HiddenCards } from '../../services/attention/hiddenCards';
 import { ATTENTION_RANGE_LABELS } from '../../services/attention/attentionPrefs';
+import { useAttentionError } from './AttentionErrorToast';
 import { useDialogA11y } from '../ui/composites/useDialogA11y';
 import { CompactAttentionCard, QuickReplies, useCardController } from './CompactAttentionCard';
 import { DECK_TABS, clampIndex, defaultTab, hideKey, mergePagedItems, nextLiveTab, stepIndex, swipeAxis, swipeDelta, tabCounts, tabOf, type DeckTab } from './attentionModel';
@@ -64,17 +65,17 @@ function isTyping(target: EventTarget | null): boolean {
  * What needs the user across every chain, one card at a time, actionable in
  * place. Swipe, drag, arrow keys and the pager only move between cards.
  *
- * One-tap actions go through the app-level undo scheduler (held 4s, undoable,
- * survives closing the deck); replies and comments are sent immediately. Each
- * tab reads its own light pages; only the shown card loads details.
+ * Every action is sent at once and hides its card; a refused one brings the card
+ * back with the error. Each tab reads its own light pages; only the shown card
+ * loads details.
  */
-export function AttentionDeck({ open, onClose, range, onRangeChange, scheduler = attentionScheduler }: {
+export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards = appHiddenCards }: {
   open: boolean;
   onClose: () => void;
   range: AttentionRange;
   onRangeChange: (range: AttentionRange) => void;
   /** Injectable for tests. */
-  scheduler?: ActionScheduler;
+  hiddenCards?: HiddenCards;
 }) {
   const dispatch = useDispatch<any>();
   // Stay mounted through the slide-down after open turns false (skipped under
@@ -116,29 +117,29 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, scheduler =
   const openedAt = useRef(0);
   if (!open) openedAt.current = 0;
   else if (openedAt.current === 0) openedAt.current = Date.now();
-  const fresh = ready && !pending && !failed && sources.every((s) => s.fulfilledAt >= openedAt.current);
+  const fresh = open && ready && !pending && !failed && sources.every((s) => s.fulfilledAt >= openedAt.current);
 
   // Counts cover every kind, so the newest page read serves all tabs and the bar.
-  const lastCounts = useRef<{ range: AttentionRange; counts: AttentionCounts } | null>(null);
-  if (page.counts) lastCounts.current = { range, counts: page.counts };
+  const lastCounts = useRef<{ range: AttentionRange; counts: AttentionCounts; at: number } | null>(null);
+  if (page.counts) lastCounts.current = { range, counts: page.counts, at: page.fulfilledAt };
   const known = lastCounts.current?.range === range ? lastCounts.current.counts : undefined;
   const counts = known ?? EMPTY_ATTENTION_COUNTS;
   useEffect(() => {
     if (page.counts && !page.pending && !page.error) dispatch(attentionApi.util.upsertQueryData('getAttentionSummary', { since: range }, { since: range, counts: page.counts }));
   }, [page.counts, page.pending, page.error, range, dispatch]);
 
-  const { hidden, pending: undoable } = useSyncExternalStore(scheduler.subscribe, scheduler.getSnapshot, scheduler.getSnapshot);
+  const { hidden } = useSyncExternalStore(hiddenCards.subscribe, hiddenCards.getSnapshot, hiddenCards.getSnapshot);
   const items = useMemo(() => {
     const rows = [...page.items, ...(tab === 'message' ? approvals.items : [])];
     return rows.filter((item) => !item.snoozed && tabOf(item) === tab);
   }, [page.items, approvals.items, tab]);
   const seenKeys = useRef(new Map<string, DeckTab>());
   for (const item of items) seenKeys.current.set(hideKey(item), tab);
-  // Loaded cards of this tab; in the other tabs, those the hub still counts because their undo window is open.
+  // Loaded cards of this tab; in the other tabs, those acted on since these counts were read.
   const perTab = tabCounts(counts, [
     ...items.filter((item) => hidden.has(hideKey(item))).map(() => tab),
-    ...undoable.flatMap((action) => [action.cardId, ...(action.alsoHide ?? [])])
-      .map((key) => seenKeys.current.get(key)).filter((at): at is DeckTab => at !== undefined && at !== tab),
+    ...[...hidden].filter(([, at]) => at > (lastCounts.current?.at ?? 0))
+      .map(([key]) => seenKeys.current.get(key)).filter((at): at is DeckTab => at !== undefined && at !== tab),
   ]);
   // The paging callbacks change every render; whether they exist does not.
   const pageMore = Boolean(page.next);
@@ -151,6 +152,12 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, scheduler =
     ]) : live(page.items);
     return groupCards(rows.filter((item) => !hidden.has(hideKey(item))));
   }, [page.items, approvals.items, pageMore, approvalsMore, tab, hidden]);
+  // The card an action brings up sits under the same finger: a double tap stops here.
+  const stopRepeat = (e: React.SyntheticEvent) => {
+    if (!hiddenCards.guarded()) return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
   const safeIndex = clampIndex(index, cards.length);
   const current = cards[safeIndex];
   const more = sources.filter((s) => s.next);
@@ -164,9 +171,10 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, scheduler =
   // Forget settled cards of this tab once the server stops returning them.
   useEffect(() => {
     if (!fresh || more.length) return;
-    const elsewhere = [...scheduler.getSnapshot().hidden].filter((key) => seenKeys.current.get(key) !== tab);
-    scheduler.prune([...items.map(hideKey), ...elsewhere]);
-  }, [fresh, more.length, items, tab, scheduler]);
+    const snapshot = hiddenCards.getSnapshot();
+    const elsewhere = [...snapshot.hidden.keys(), ...snapshot.failures.keys()].filter((key) => seenKeys.current.get(key) !== tab);
+    hiddenCards.prune([...items.map(hideKey), ...elsewhere]);
+  }, [fresh, more.length, items, tab, hiddenCards]);
 
   const selectTab = (next: DeckTab) => {
     setTab(next);
@@ -231,6 +239,8 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, scheduler =
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
     noticeTimer.current = setTimeout(() => setNotice(''), 3500);
   };
+
+  const error = useAttentionError(hiddenCards, open);
 
   if ((!open && !present) || typeof document === 'undefined') return null;
 
@@ -341,9 +351,9 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, scheduler =
           </div>
         </header>
 
-        <div className="relative flex min-h-0 flex-1 flex-col" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}>
+        <div className="relative flex min-h-0 flex-1 flex-col" onClickCapture={stopRepeat} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}>
           {current ? (
-            <DeckCard key={cardKey(current)} members={current} scheduler={scheduler} open={open} panelRef={panelRef} dockEl={dockEl}
+            <DeckCard key={cardKey(current)} members={current} hiddenCards={hiddenCards} open={open} panelRef={panelRef} dockEl={dockEl}
               onClose={onClose} onNotice={say} onMove={go} dragX={dragX} slide={slide} onSlideEnd={() => setSlide(null)} />
           ) : !ready && failed ? (
             <div data-debug-id="attention-deck-error" className="py-10 text-center text-[13px] text-danger">
@@ -386,7 +396,13 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, scheduler =
             <button type="button" data-debug-id="attention-deck-older" onClick={() => onRangeChange('all')} className="hover:text-primary">+{counts.older} older</button>
           ) : null}
         </div>
-        {notice ? <p role="status" data-debug-id="attention-deck-notice" className="px-4 pb-1 text-center text-[12px] text-success">{notice}</p> : null}
+        {error ? (
+          <p data-debug-id="attention-deck-error-notice" className="flex items-center justify-center gap-2 px-4 pb-1 text-center text-[12px] text-danger">
+            <span role="alert">{error}</span>
+            <button type="button" data-debug-id="attention-deck-error-dismiss" className="underline" onClick={() => hiddenCards.acknowledgeError()}>Dismiss</button>
+          </p>
+        ) : null}
+        {notice && !error ? <p role="status" data-debug-id="attention-deck-notice" className="px-4 pb-1 text-center text-[12px] text-success">{notice}</p> : null}
 
         <div ref={setDockEl} data-debug-id="attention-deck-dock-slot" />
       </section>
@@ -396,9 +412,9 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, scheduler =
 }
 
 /** The shown card with its quick replies and action bar. Remounted per card, so no panel outlives its card. */
-function DeckCard({ members, scheduler, open, panelRef, dockEl, onClose, onNotice, onMove, dragX, slide, onSlideEnd }: {
+function DeckCard({ members, hiddenCards, open, panelRef, dockEl, onClose, onNotice, onMove, dragX, slide, onSlideEnd }: {
   members: AttentionItem[];
-  scheduler: ActionScheduler;
+  hiddenCards: HiddenCards;
   open: boolean;
   panelRef: React.RefObject<HTMLElement | null>;
   dockEl: HTMLElement | null;
@@ -409,14 +425,23 @@ function DeckCard({ members, scheduler, open, panelRef, dockEl, onClose, onNotic
   slide: 'left' | 'right' | null;
   onSlideEnd: () => void;
 }) {
-  const card = useCardController({ members, scheduler, active: open, onNavigate: onClose, onAdvance: () => onMove(1), onNotice });
+  const card = useCardController({ members, hiddenCards, active: true, onNavigate: onClose, onAdvance: () => onMove(1), onNotice });
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      // A dialog or menu on top of the deck owns its keys, wherever focus is.
-      if (target?.closest?.('[role="menu"]')) return;
+      // A menu or dialog on top of the deck owns its keys, wherever focus is. The
+      // dialog hook would take the menu's Escape for the deck's, so close it here.
+      if (card.menu) {
+        if (e.key === 'Escape') {
+          card.setMenu(false);
+          panelRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"]')?.focus();
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        return;
+      }
       if ([...document.querySelectorAll('[role="dialog"]')].some((dialog) => dialog !== panelRef.current && !dialog.contains(panelRef.current))) return;
       if (e.key === 'Escape') {
         if (card.panel) card.openPanel(null);
@@ -430,13 +455,10 @@ function DeckCard({ members, scheduler, open, panelRef, dockEl, onClose, onNotic
       if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'ArrowRight') { onMove(1); e.preventDefault(); return; }
       if (e.key === 'ArrowLeft') { onMove(-1); e.preventDefault(); return; }
-      // A held key acts once.
-      if (e.repeat) return;
-      if (/^[1-9]$/.test(e.key) && Number(e.key) <= card.options.length) {
-        e.preventDefault();
-        card.choose(card.options[Number(e.key) - 1]);
-        return;
-      }
+      // A held key acts once, and a repeated press never reaches the next card.
+      if (e.repeat || hiddenCards.guarded()) return;
+      const choice = card.choices.find(({ number }) => String(number) === e.key);
+      if (choice) { e.preventDefault(); card.choose(choice); return; }
       const hit = card.actions.find((action) => action.key === e.key.toLowerCase());
       if (hit && !hit.disabled) { e.preventDefault(); hit.run(); }
     };

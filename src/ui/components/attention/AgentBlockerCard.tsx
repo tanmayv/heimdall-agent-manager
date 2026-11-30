@@ -12,7 +12,7 @@ import { Button, Icon } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
 import type { AttentionBlockerItem } from '../../api/endpoints/attention';
 import { useResolveAgentBlockerMutation } from '../../api/endpoints/extension';
-import { attentionScheduler, type ActionScheduler } from '../../services/attention/actionScheduler';
+import { hiddenCards as appHiddenCards, type HiddenCards } from '../../services/attention/hiddenCards';
 import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { summarizePermissionInput } from '../extension/permissionCardModel';
 import type { BlockerDecision } from '../extension/blockersModel';
@@ -23,19 +23,19 @@ import { AcpAuthInstructions } from '../chat/AcpAuthInstructions';
 export const BLOCKER_RESOLVE_CONFIRM_MS = 15_000;
 
 /** Allow / Deny one blocker: hides it at once, restores it (and returns the error) on failure. */
-export function useResolveBlocker(scheduler: ActionScheduler = attentionScheduler) {
+export function useResolveBlocker(hiddenCards: HiddenCards = appHiddenCards) {
   const [resolve] = useResolveAgentBlockerMutation();
   return useCallback(async (item: AttentionBlockerItem, decision: BlockerDecision): Promise<string> => {
     const key = hideKey(item);
-    scheduler.settle(key);
-    const result: any = await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision });
+    hiddenCards.settle(key);
+    const result: any = await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision, keepalive: true });
     if (result?.error) {
-      scheduler.unsettle(key);
+      hiddenCards.unsettle(key);
       return apiErrorText(result.error, 'Could not send the decision.');
     }
-    scheduler.recheckAfter(key, BLOCKER_RESOLVE_CONFIRM_MS);
+    hiddenCards.recheckAfter(key, BLOCKER_RESOLVE_CONFIRM_MS);
     return '';
-  }, [resolve, scheduler]);
+  }, [resolve, hiddenCards]);
 }
 
 /** The blocked agent's conversation (its terminal tab is one click away there). */
@@ -78,8 +78,8 @@ export function AgentBlockerBody({ item }: { item: AttentionBlockerItem }) {
 }
 
 /** Allow / Deny (permission) or Open terminal (terminal prompt), with the last error. */
-export function AgentBlockerActions({ item, compact = false, scheduler, onDone }: { item: AttentionBlockerItem; compact?: boolean; scheduler?: ActionScheduler; onDone?: (label: string) => void }) {
-  const resolveBlocker = useResolveBlocker(scheduler);
+export function AgentBlockerActions({ item, compact = false, hiddenCards, onDone }: { item: AttentionBlockerItem; compact?: boolean; hiddenCards?: HiddenCards; onDone?: (label: string) => void }) {
+  const resolveBlocker = useResolveBlocker(hiddenCards);
   const [busy, setBusy] = useState<BlockerDecision | null>(null);
   const [error, setError] = useState('');
   const id = item.action_refs.blocker_id;

@@ -4,6 +4,9 @@ import { attentionApi, useGetAttentionQuery, type AttentionPageArgs, type Attent
 
 const NO_PAGES: AttentionResult[] = [];
 
+/** What a list shows while it has no live page: closing, or reopened after its cache expired. */
+type Last = { key: string; first: AttentionResult; pages: AttentionResult[] };
+
 type Continuation = { first: AttentionResult; stamp: number | undefined; pages: AttentionResult[] };
 
 /** The first page is the live subscription. A fresh page one fences old continuation pages. */
@@ -26,6 +29,12 @@ export function useAttentionPages({ chainId, instanceId, kind, since = 'all' }: 
 
   const pages = first && continuation?.first === first && continuation.stamp === stamp ? continuation.pages : NO_PAGES;
   const cursor = (pages.at(-1) ?? first)?.nextCursor;
+  const key = JSON.stringify(args);
+  const last = useRef<Last | null>(null);
+  if (first) last.current = { key, first, pages };
+  const shown = last.current?.key === key ? last.current : null;
+  const shownFirst = shown?.first;
+  const shownPages = shown?.pages ?? NO_PAGES;
   const loadMore = async () => {
     if (!first || !cursor || paging || firstQuery.isFetching) return;
     const revision = ++request.current;
@@ -48,9 +57,9 @@ export function useAttentionPages({ chainId, instanceId, kind, since = 'all' }: 
       if (revision === request.current) setPaging(false);
     }
   };
-  const items = useMemo(() => first ? [...new Map([first, ...pages].flatMap((page) => page.items).map((item) => [item.card_id, item])).values()] : [], [first, pages]);
+  const items = useMemo(() => shownFirst ? [...new Map([shownFirst, ...shownPages].flatMap((page) => page.items).map((item) => [item.card_id, item])).values()] : [], [shownFirst, shownPages]);
   return {
-    items, counts: first?.counts, loaded: Boolean(first), fulfilledAt: stamp ?? 0, pending: firstQuery.isFetching, error: firstQuery.isError,
+    items, counts: first?.counts, loaded: Boolean(shown), fulfilledAt: stamp ?? 0, pending: firstQuery.isFetching, error: firstQuery.isError,
     retry: firstQuery.refetch, next: cursor ? loadMore : undefined, paging, failed,
   };
 }
