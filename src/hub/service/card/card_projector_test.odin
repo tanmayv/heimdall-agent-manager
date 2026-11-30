@@ -49,7 +49,8 @@ ph_open :: proc(t: ^testing.T, h: ^Projector_Harness, name: string, in_memory :=
 	if in_memory {
 		h.path = ":memory:"
 	} else {
-		h.path = fmt.aprintf("%s/.cache/heimdall-tests/%s.db", os.get_env("HOME", context.temp_allocator), name)
+		// Other worktrees run the same tests at the same time.
+		h.path = fmt.aprintf("%s/.cache/heimdall-tests/%s-%d.db", os.get_env("HOME", context.temp_allocator), name, os.get_pid())
 		os.remove(h.path)
 	}
 	conn, ok, err := sqlite.open(h.path)
