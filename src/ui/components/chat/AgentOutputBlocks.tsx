@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useSelector } from 'react-redux';
-import { selectAgentOutputTurns, type AgentOutputSegment, type AgentOutputTurn } from '../../store/agentOutputSlice';
+import {
+  agentOutputSegmentVisible, agentOutputTurnVisible, selectAgentOutputTurns, type AgentOutputSegment, type AgentOutputTurn,
+} from '../../store/agentOutputSlice';
 import { useDecryptedText } from '../vault/VaultText';
 
 // G12: the agent's streamed output, shown under the last message in a muted
@@ -29,10 +31,23 @@ export function parsePlanSteps(text: string): PlanStep[] {
   }
 }
 
+// A thought is one snapshot of the turn's thinking; after an agent reply only
+// the part streamed since then is shown.
+function useSegmentText(segment: AgentOutputSegment | undefined): string {
+  const { text } = useDecryptedText(segment?.body ?? '');
+  const { text: before } = useDecryptedText(segment?.replyBody ?? '');
+  if (!before) return text;
+  // The bridge keeps a bounded tail of the thoughts, so the earlier part may
+  // have lost its head by now: match on its end.
+  const tail = before.slice(-200);
+  const at = text.indexOf(tail);
+  return at < 0 ? text : text.slice(at + tail.length).replace(/^\s+/, '');
+}
+
 const PLAN_MARK: Record<string, string> = { completed: '☑', in_progress: '◐', inProgress: '◐' };
 
 function SegmentText({ segment, debugId }: { segment: AgentOutputSegment; debugId: string }) {
-  const { text } = useDecryptedText(segment.body);
+  const text = useSegmentText(segment);
   if (segment.kind === 'plan') {
     const steps = parsePlanSteps(text);
     if (!steps.length) return null;
@@ -45,13 +60,14 @@ function SegmentText({ segment, debugId }: { segment: AgentOutputSegment; debugI
     );
   }
   if (segment.kind === 'thought') {
+    if (!text) return null;
     return <div data-debug-id={`${debugId}-thought`} className="whitespace-pre-wrap break-words italic text-faint">{text}</div>;
   }
   return <div className="whitespace-pre-wrap break-words">{text}</div>;
 }
 
 function FirstLine({ segment }: { segment: AgentOutputSegment | undefined }) {
-  const { text } = useDecryptedText(segment?.body ?? '');
+  const text = useSegmentText(segment);
   const line = text.split('\n').map((part) => part.trim()).find(Boolean) ?? '';
   return <span className="min-w-0 truncate">{line}</span>;
 }
@@ -60,8 +76,7 @@ function FirstLine({ segment }: { segment: AgentOutputSegment | undefined }) {
 const KIND_ORDER: Record<string, number> = { plan: 0, thought: 1 };
 function orderedSegments(turn: AgentOutputTurn): AgentOutputSegment[] {
   return turn.segments
-    .filter((segment) => segment.body)
-    .slice()
+    .filter(agentOutputSegmentVisible)
     .sort((a, b) => (KIND_ORDER[a.kind] ?? 2) - (KIND_ORDER[b.kind] ?? 2) || a.index - b.index);
 }
 
@@ -112,7 +127,7 @@ function TurnBlock({ turn }: { turn: AgentOutputTurn }) {
 }
 
 export default function AgentOutputBlocks({ conversationId }: { conversationId: string | null | undefined }) {
-  const turns = useSelector((state: any) => selectAgentOutputTurns(state, conversationId));
+  const turns = useSelector((state: any) => selectAgentOutputTurns(state, conversationId)).filter(agentOutputTurnVisible);
   if (!turns.length) return null;
   return (
     <div data-debug-id="conversation-agent-output" className="flex flex-col gap-1.5">
