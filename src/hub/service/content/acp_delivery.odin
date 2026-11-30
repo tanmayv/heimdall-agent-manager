@@ -139,6 +139,36 @@ reconcile_prior_input_epoch :: proc(repo: ^iface.Content_Repository, instance, e
 	return {}
 }
 
+// Settles open ACP rows whose message the agent itself already read (the
+// durable read consumption of reply_origin.odin). A PTY read returns only unread
+// messages, so nothing else would close them. read_at alone is not evidence: for
+// ACP input it is bridge admission.
+settle_read_inputs :: proc(repo: ^iface.Content_Repository, instance, now: string) -> domain.Domain_Error {
+	if !iface.content_reply_origin_supported(repo) do return {}
+	open, err := iface.content_list_open_input_deliveries(repo, "", instance)
+	if err.code != .None || len(open) == 0 do return err
+	read_at := make(map[string]string, allocator = context.temp_allocator)
+	listed := make(map[string]bool, allocator = context.temp_allocator)
+	for row in open {
+		if listed[row.conversation_id] do continue
+		listed[row.conversation_id] = true
+		consumed, list_err := iface.content_list_input_consumptions(repo, domain.User_ID(row.owner_user_id), row.conversation_id, 0)
+		if list_err.code != .None do return list_err
+		for c in consumed do if c.kind == domain.INPUT_CONSUMED_READ do read_at[c.message_id] = c.consumed_at
+	}
+	for row in open {
+		at, was_read := read_at[row.message_id]
+		if !was_read do continue
+		next := row
+		next.state = "delivered"; next.mode = "read"; next.hold_reason = ""; next.error = ""
+		next.agent_read_at = at; next.updated_at = now
+		if next.delivered_at == "" do next.delivered_at = at
+		if flag_err := iface.content_set_message_delivery_flags(repo, row.message_id, next.delivered_at, false); flag_err.code != .None do return flag_err
+		if save_err := iface.content_save_input_delivery(repo, next); save_err.code != .None do return save_err
+	}
+	return {}
+}
+
 // PTY has no input-state report to trigger the old ACP ledger's carryover.
 reconcile_unread_for_pty :: proc(s: ^Content_Service, expected: domain.Agent_Instance) -> domain.Domain_Error {
 	if expected.runtime_transport != "pty" || expected.launch_epoch == "" do return {}
@@ -148,6 +178,8 @@ reconcile_unread_for_pty :: proc(s: ^Content_Service, expected: domain.Agent_Ins
 	inst, found, read_err := iface.agent_get_instance(&uow.repos.agents,expected.agent_instance_id)
 	if read_err.code!=.None do return read_err
 	if !found || !message_delivery_assignment_matches(inst,expected) || inst.startup_status!="ready" do return domain.domain_error(.Conflict,"message assignment changed")
+	// Before the carryover, so it never reopens an input the agent has read.
+	if settle_err := settle_read_inputs(&uow.repos.content,inst.agent_instance_id,platform.clock_now(s.clock)); settle_err.code != .None do return settle_err
 	if fix_err := reconcile_prior_input_epoch(&uow.repos.content,inst.agent_instance_id,inst.launch_epoch,platform.clock_now(s.clock),nil); fix_err.code != .None do return fix_err
 	_, commit_err := iface.unit_of_work_commit(&uow)
 	uow.ctx = nil

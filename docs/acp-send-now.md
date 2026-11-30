@@ -14,7 +14,7 @@ Each ACP user message has one row in `acp_input_deliveries` (migration
 | Evidence | Written by | Meaning |
 | --- | --- | --- |
 | `state` | Bridge reports (monotonic `report_seq`, fenced by `launch_epoch`) | `sent` (persisted by the Hub, not yet admitted by the bridge), `queued`, `dispatching` (a steer is in flight), `delivered` (the prompt was dispatched or the steer accepted), `discarded` (an ambiguous in-flight steer when the runtime ended) |
-| `agent_read_at` | The Hub, on the agent's own `chat read` (never on the bridge input drain) | Actual read. It implies `delivered` (with `mode=read` if no earlier delivery). |
+| `agent_read_at` | The Hub, on the agent's own `chat read` (never on the bridge input drain); for a PTY run, also when it starts and an open record's message already has a recorded agent read | Actual read. It implies `delivered` (with `mode=read` if no earlier delivery). |
 
 The bridge's inbox admission sets the legacy `chat_messages.read_at`, so for ACP rows
 that field means **admission, not read**. `chat_messages.delivered_at` is now written
