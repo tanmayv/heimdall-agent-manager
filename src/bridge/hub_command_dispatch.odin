@@ -267,6 +267,10 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{priority = .Control, queued = false, timeout_ms = 1000, cost_units = 1}, true
 	case "stop_agent":
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Recovery, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = 15_000, cost_units = 4}, true
+	// Not ordered behind other commands for the agent, which may be the ones that
+	// are stuck: its lifecycle lock and revoked-run floor serialize it with launches.
+	case "force_reset_agent":
+		return Bridge_Command_Spec{class = .Lifecycle, priority = .Recovery, key_kind = .None, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4}, true
 	case "lsp_stop":
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Recovery, key_kind = .LSP, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 2}, true
 	case "shell_kill", "shell_signal", "shell_stream_detach":
@@ -308,7 +312,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	case "provider_extension_install":
 		return Bridge_Command_Spec{class = .Background, priority = .Interactive, key_kind = .Provider_Discovery, queued = true, requires_id = true, timeout_ms = 60_000, cost_units = 16}, true
 	case "install_acp_adapter":
-		return Bridge_Command_Spec{class = .Background, priority = .Interactive, key_kind = .Provider_Discovery, queued = true, requires_id = true, timeout_ms = 140_000, cost_units = 16}, true
+		return Bridge_Command_Spec{class = .Background, priority = .Interactive, key_kind = .Provider_Discovery, queued = true, requires_id = true, timeout_ms = contracts.ACP_INSTALL_COMMAND_TIMEOUT_MS, cost_units = 16}, true
 	case "shell_stream_attach":
 		return Bridge_Command_Spec{class = .Background, priority = .Background, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 4, retry_safe = true}, true
 	case "bridge_update":

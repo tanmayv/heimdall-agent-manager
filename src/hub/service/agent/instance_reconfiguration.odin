@@ -77,7 +77,7 @@ reconfiguration_instance_idle :: proc(service: ^Agent_Service, inst: domain.Agen
 // content package imports this one): an ACP input queued or dispatching behind an
 // active turn of the current launch means the turn has not finished.
 reconfiguration_acp_turn_active :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) -> bool {
-	if inst.runtime_transport != "acp" || service.content == nil || service.content.list_open_input_deliveries == nil do return false
+	if !contracts.runtime_transport_capabilities(inst.runtime_transport).delivers_inputs || service.content == nil || service.content.list_open_input_deliveries == nil do return false
 	context.allocator = context.temp_allocator
 	rows, err := iface.content_list_open_input_deliveries(service.content, "", inst.agent_instance_id)
 	if err.code != .None do return true // unknown: keep waiting, the sweep retries
@@ -192,7 +192,7 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	next.provider_profile=domain.profile_effective_id(input.provider,input.provider_profile); next.provider = input.provider; next.model = input.model; next.project_path = ""
 	next.permission_mode = permission_mode
 	next.runtime_transport_override = transport_override
-	_, provider_ok, provider_err := validate_pinned_provider_model(service, auth, next, input.provider, input.model)
+	resolved_provider, provider_ok, provider_err := validate_pinned_provider_model(service, auth, next, input.provider, input.model)
 	if !provider_ok do return {}, false, provider_err
 	if err:=freeze_runtime_transport(service,&next);err.code!=.None do return {},false,err
 	if input.project_id != "" {
@@ -258,6 +258,8 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 		}
 		return existing, true, {}
 	}
+	// The owner can change the placement policy while path preflight is pending.
+	if denied := validate_runtime_policy(service, inst, next.bridge_id, next.provider, input.model, resolved_provider.model); denied.code != .None do return {}, false, denied
 	// Preflight can wait for a bridge reply; recheck connectivity before stopping source.
 	if eligible,reason:=placement.bridge_eligible(&ps,destination_bridge,{owner=string(inst.owner_user_id),features={"instance_reconfiguration_v1"}}); !eligible do return {},false,agent_placement_error(&ps,destination_bridge,reason,"destination bridge disconnected during preflight; reconnect it before Apply","update source and destination bridges before applying configuration changes")
 	// One active operation per instance: a queued one is superseded only by an
@@ -356,7 +358,7 @@ reconfiguration_start_stop :: proc(service: ^Agent_Service, op: domain.Instance_
 reconfiguration_send_stop :: proc(service: ^Agent_Service, stopping: domain.Instance_Reconfiguration) -> (domain.Instance_Reconfiguration, bool, domain.Domain_Error) {
 	stopping := stopping
 	op := stopping
-	command := project_service.Runtime_Command{bridge_id = op.source.bridge_id, command_id = op.stop_command_id, body_json = stop_command_json(op.stop_command_id, op.agent_instance_id, "configuration_change")}
+	command := project_service.Runtime_Command{bridge_id = op.source.bridge_id, command_id = op.stop_command_id, body_json = stop_command_json(op.stop_command_id, op.agent_instance_id, STOP_CONFIGURATION_CHANGE)}
 	if sent, _ := project_service.bridge_command_send_runtime(service.bridge_command_sink, command); !sent {
 		defer domain.instance_reconfiguration_destroy(&stopping)
 		// Close the disconnect race between the live-registry check and command
@@ -662,12 +664,12 @@ reconcile_instance_reconfigurations :: proc(service: ^Agent_Service, bridge_id: 
 			// Idempotent source-only stop is safe to resend after Hub restart: no
 			// destination can launch until the acknowledged phase was persisted.
 			if resend && bridge_id == op.source.bridge_id {
-				_, _ = project_service.bridge_command_send_runtime(service.bridge_command_sink, project_service.Runtime_Command{bridge_id = bridge_id, command_id = op.stop_command_id, body_json = stop_command_json(op.stop_command_id, op.agent_instance_id, "configuration_change")})
+				_, _ = project_service.bridge_command_send_runtime(service.bridge_command_sink, project_service.Runtime_Command{bridge_id = bridge_id, command_id = op.stop_command_id, body_json = stop_command_json(op.stop_command_id, op.agent_instance_id, STOP_CONFIGURATION_CHANGE)})
 			}
 		case .Recovery_Required:
 			if op.failure_code == "force_stopping" {
 				target := op.destination.bridge_id if op.destination_committed else op.source.bridge_id
-				if resend && bridge_id == target { _, _ = project_service.bridge_command_send_runtime(service.bridge_command_sink, project_service.Runtime_Command{bridge_id = target, command_id = op.stop_command_id, body_json = stop_command_json(op.stop_command_id, op.agent_instance_id, "recovery_force_stop", force = true)}) }
+				if resend && bridge_id == target { _, _ = project_service.bridge_command_send_runtime(service.bridge_command_sink, project_service.Runtime_Command{bridge_id = target, command_id = op.stop_command_id, body_json = stop_command_json(op.stop_command_id, op.agent_instance_id, STOP_RECOVERY_FORCE, force = true)}) }
 				continue
 			}
 			if op.destination_committed {
@@ -830,19 +832,21 @@ reconfiguration_validate_live_destination :: proc(service: ^Agent_Service, op: d
 		if !path_found do return false, path_err
 		if path != op.destination.project_path do return false, domain.domain_error(.Conflict, "destination project path changed after preflight; recovery needs the original validated path")
 	}
-	if op.destination.runtime_transport=="acp" {
-		ps:=provider_service.Provider_Service{repo=service.providers,bridges=service.bridges}
+	if contracts.runtime_transport_capabilities(op.destination.runtime_transport).requires_recipe {
+		ps:=provider_service.Provider_Service{repo=service.providers,bridges=service.bridges,redetector=service.acp_redetector}
 		entry,found,err:=iface.provider_catalog_get(service.providers,op.destination.provider)
 		if err.code!=.None do return false,err
 		if !found do return false,domain.domain_error(.ACP_Unavailable,"ACP provider is unavailable")
 		defer domain.provider_catalog_entry_destroy(entry)
-		if e:=provider_service.require_acp_ready(&ps,op.destination.bridge_id,entry);e.code!=.None do return false,e
+		if e:=provider_service.require_acp_ready(&ps,op.destination.bridge_id,entry,op.destination.provider_profile);e.code!=.None do return false,e
 	}
 	inst,inst_ok,inst_err:=iface.agent_get_instance(service.agents,op.agent_instance_id)
  if !inst_ok do return false,inst_err
  defer domain.agent_instance_destroy(&inst)
- _,valid,validation_err:=agent_launchable(&ps,inst.agent_id,op.destination.bridge_id,op.destination.provider,op.destination.model,op.destination.provider_profile)
- return valid,validation_err
+	resolved, valid, validation_err := agent_launchable(&ps,inst.agent_id,op.destination.bridge_id,op.destination.provider,op.destination.model,op.destination.provider_profile)
+	if !valid do return false, validation_err
+	if denied := validate_runtime_policy(service, inst, op.destination.bridge_id, op.destination.provider, op.destination.model, resolved.model); denied.code != .None do return false, denied
+	return true, {}
 }
 
 // Called with the operation mutex held. A force stop targets the current routing
@@ -861,7 +865,7 @@ force_stop_instance_reconfiguration_locked :: proc(service: ^Agent_Service, auth
 	stopping, saved, save_err := reconfiguration_advance(service, next, .Recovery_Required, op.source_stopped, op.destination_committed, "force_stopping", "Force stopping the current runtime. Settings unlock after termination is confirmed.")
 	if !saved { domain.agent_instance_destroy(&inst); return {}, true, save_err }
 	defer domain.instance_reconfiguration_destroy(&stopping)
-	command := project_service.Runtime_Command{bridge_id = inst.bridge_id, command_id = stopping.stop_command_id, body_json = stop_command_json(stopping.stop_command_id, instance_id, "recovery_force_stop", force = true)}
+	command := project_service.Runtime_Command{bridge_id = inst.bridge_id, command_id = stopping.stop_command_id, body_json = stop_command_json(stopping.stop_command_id, instance_id, STOP_RECOVERY_FORCE, force = true)}
 	if sent, send_err := project_service.bridge_command_send_runtime(service.bridge_command_sink, command); !sent { domain.agent_instance_destroy(&inst); return {}, true, send_err }
 	inst.runtime_status = "stopping"; inst.updated_at = platform.clock_now(service.clock)
 	result, ok, persist_err := iface.agent_save_instance(service.agents, inst)

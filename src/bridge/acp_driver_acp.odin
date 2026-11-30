@@ -2,10 +2,10 @@ package main
 
 import "base:runtime"
 import "core:encoding/json"
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
-import agent_runtime "odin_test:lib/agent_runtime"
 import contracts "odin_test:contracts"
 
 ACP_INITIALIZE_PARAMS :: `{"protocolVersion":1,"clientInfo":{"name":"heimdall","version":"`+contracts.APP_VERSION+`"},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}`
@@ -47,25 +47,11 @@ acp_runtime_model_selected :: proc(r: ^ACP_Runtime) -> bool {
 
 acp_driver_acp_ready :: proc(r: ^ACP_Runtime) {
     if !r.d.starter_sent && !acp_runtime_bootstrap_supported(r) { acp_runtime_error(r, "acp_bootstrap_unsupported"); return }
-    r.d.ready = true
-    acp_events_ready(r)
-    acp_runtime_replace(&r.d.phase, "ready")
-    if !acp_rpc_checkpoint(r.client) { acp_runtime_error(r, "acp_state_write_failed"); return }
-    if !acp_runtime_current(r) do return
-    sync.mutex_lock(&bridge_runtime_mutex)
-    for &inst in bridge_runtime_instances do if inst.agent_instance_id == r.instance do inst.acp_session_ready = true
-    sync.mutex_unlock(&bridge_runtime_mutex)
-    bridge_startup_accept(r.rec, bridge_runtime_now_ms())
-    bridge_runtime_mark_start_success(r.instance)
-    if !r.d.starter_sent {
-        r.d.starter_sent = true
-        acp_runtime_prompt(r, {id = "starter", text = agent_runtime.render_acp_starter_prompt(r.d.starter, !r.d.embedded_context)}, bootstrap = true)
-    } else {
-        acp_runtime_drain(r)
-    }
+    // Without embedded context the starter refers to the linked bootstrap file.
+    acp_runtime_session_ready(r, starter_links_bootstrap = !r.d.embedded_context)
 }
 
-acp_driver_acp_prompt :: proc(r: ^ACP_Runtime, input: ACP_Runtime_Input, bootstrap := false) {
+acp_driver_acp_prompt :: proc(r: ^ACP_Runtime, input: Bridge_Inbox_Input, bootstrap := false) {
     r.d.cancelling = false
     acp_runtime_replace(&r.d.phase, "prompt")
     acp_runtime_replace(&r.d.current_input, input.id)
@@ -96,6 +82,17 @@ acp_driver_acp_prompt :: proc(r: ^ACP_Runtime, input: ACP_Runtime_Input, bootstr
     if acp_runtime_request(r, "session/prompt", string(raw)) {
         bridge_runtime_note_agent_activity(r.instance, "active", "acp")
     }
+}
+
+// claude-agent-acp runs slash commands sent as a prompt; /compact compacts
+// the session's context in that turn.
+ACP_CLAUDE_COMPACT_PROMPT :: "/compact"
+
+acp_driver_acp_compact :: proc(r: ^ACP_Runtime) -> bool {
+    if r.session == "" do return false
+    id := fmt.tprintf("%s%d", ACP_COMPACT_INPUT_PREFIX, r.client.state.next_rpc_id)
+    acp_driver_acp_prompt(r, Bridge_Inbox_Input{id = id, text = ACP_CLAUDE_COMPACT_PROMPT})
+    return r.d.phase == "prompt" && r.d.error == ""
 }
 
 acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
@@ -169,10 +166,9 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
         }
         acp_permissions_cancel(r)
         if acp_runtime_events.prompt_finished != nil do acp_runtime_events.prompt_finished(r, r.d.current_input, result.result_json, "")
-        append(&r.d.completed_inputs, strings.clone(r.d.current_input))
-        if len(r.d.completed_inputs) > 256 { delete(r.d.completed_inputs[0]); ordered_remove(&r.d.completed_inputs, 0) }
+        bridge_inbox_remember(r.inbox, r.d.current_input)
         acp_runtime_replace(&r.d.current_input, ""); acp_runtime_replace(&r.d.phase, "ready")
-        bridge_runtime_note_agent_activity(r.instance, "idle", "acp")
+        acp_runtime_turn_idle(r)
         acp_runtime_drain(r)
     }
 }
@@ -218,7 +214,7 @@ acp_driver_acp_steering_result :: proc(data: rawptr, result: ACP_RPC_Result) {
     if outcome == "injected" {
         if input.id!="" && r.d.phase=="prompt" do acp_chat_boundary(r)
         acp_delivery_steer_injected(r, input)
-        acp_inbox_remember(r, input.id); acp_inbox_input_delete(input)
+        bridge_inbox_remember(r.inbox, input.id); bridge_inbox_input_delete(input)
     } else {
         if !result.ok do r.d.steering_supported = false
         // Front reinsertion keeps FIFO; the input is never steered again.
@@ -286,17 +282,13 @@ acp_driver_acp_durable_valid :: proc(d: ^ACP_Runtime_Durable) -> bool {
     case "", "acp_auth_required", "acp_pipe_lost", "acp_pipe_write_failed", "acp_adapter_exited", "acp_rpc_timeout", "acp_rpc_failed", "acp_protocol_error", "acp_state_write_failed", "acp_bootstrap_unsupported", "acp_model_unavailable", "acp_permission_mode_unsupported", "acp_chat_publish_rejected":
     case: return false
     }
-    if len(d.config_json) > ACP_RPC_MAX_LINE || len(d.plan_json)>64*1024 || len(d.starter) > ACP_RPC_MAX_LINE || len(d.current_input) > 1024 || len(d.queue) > 128 || len(d.completed_inputs) > 256 || d.stream_retries < 0 || d.stream_retries > 4 do return false
-    bytes := len(d.steering_input.text)
-    for input in d.queue {
-        if !acp_inbox_input_valid(input) do return false
-        bytes += len(input.text)
-    }
-    if bytes > ACP_INBOX_MAX_BYTES || len(d.queue)+int(d.steering_pending) > 128 || d.steering_pending != (d.steering_input.id != "") ||
-       (d.steering_pending && !acp_inbox_input_valid(d.steering_input)) { return false }
-    if d.batch_first_ms < 0 || d.batch_last_ms < d.batch_first_ms || d.last_notice_turn_ms < 0 do return false
-    for id in d.completed_inputs do if id == "" || len(id) > 1024 do return false
-    if d.report_seq < 0 || !acp_send_now_valid(&d.send_now) do return false
+    if len(d.config_json) > ACP_RPC_MAX_LINE || len(d.plan_json)>64*1024 || len(d.starter) > ACP_RPC_MAX_LINE || len(d.current_input) > 1024 || d.stream_retries < 0 || d.stream_retries > 4 do return false
+    // The queue itself is the inbox's (bridge_inbox_valid); here only the
+    // input in flight and the receipts of the outgoing RPC.
+    if d.steering_pending != (d.steering_input.id != "") || (d.steering_pending && !bridge_inbox_input_valid(d.steering_input)) do return false
+    if len(d.dispatched) > 512 do return false
+    for id in d.dispatched do if id == "" || len(id) > 1024 do return false
+    if d.report_seq < 0 do return false
     return true
 }
 
@@ -310,3 +302,22 @@ acp_driver_acp_permission_result :: proc(method, params, decision: string) -> st
 acp_driver_acp_permission_relay :: proc(method, params, blocker, provider: string, timeout_ms: int) -> Bridge_Ext_Permission_Request {
     return acp_permission_request(params, blocker, provider, timeout_ms)
 }
+
+// ACP `session/update` with sessionUpdate "usage_update" (UsageUpdate in the
+// ACP schema: used = tokens currently in context, size = context window,
+// optional cumulative cost, which the token snapshot does not carry).
+acp_driver_acp_usage :: proc(r: ^ACP_Runtime, method, params: string) -> (usage: contracts.Ext_Usage, ok: bool) {
+    if method != "session/update" do return
+    obj := acp_event_object(params)
+    if acp_event_string(obj, "sessionId") != r.session do return
+    update, _ := obj["update"].(json.Object)
+    if acp_event_string(update, "sessionUpdate") != "usage_update" do return
+    used, used_ok := acp_event_integer(update, "used")
+    if !used_ok || used < 0 do return
+    usage = {context_tokens = used, source = ACP_USAGE_SOURCE}
+    if size, size_ok := acp_event_integer(update, "size"); size_ok && size > 0 {
+        usage.context_window, usage.has_context_window = size, true
+    }
+    return usage, true
+}
+ACP_USAGE_SOURCE :: "acp_usage_update"

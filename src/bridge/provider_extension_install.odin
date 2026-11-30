@@ -63,38 +63,22 @@ bridge_provider_extension_install_send_progress :: proc(conn: ^ws.Connection, co
 	return bridge_hub_send(conn, frame)
 }
 
+// bridge_provider_extension_build_install_args is the install argv for the
+// provider's extension kind (registry data, aliases accepted): marketplace
+// kinds install the published plugin id, the others the bundle directory.
 bridge_provider_extension_build_install_args :: proc(provider, binary_path, extension_path: string, allocator := context.temp_allocator) -> []string {
-	prov := strings.trim_space(provider)
-	if prov == "antigravity" {
-		argv := make([]string, 4, allocator)
-		argv[0] = binary_path
-		argv[1] = "plugin"
-		argv[2] = "install"
-		argv[3] = extension_path
-		return argv
-	}
-	if prov == "claude" || prov == "claude-code" {
-		argv := make([]string, 4, allocator)
-		argv[0] = binary_path
-		argv[1] = "plugin"
-		argv[2] = "install"
-		argv[3] = BRIDGE_CLAUDE_PLUGIN_ID
-		return argv
-	}
-	if prov == "codex" {
-		argv := make([]string, 4, allocator)
-		argv[0] = binary_path
-		argv[1] = "plugin"
-		argv[2] = "add"
-		argv[3] = BRIDGE_CODEX_PLUGIN_ID
-		return argv
-	}
-
 	argv := make([]string, 4, allocator)
 	argv[0] = binary_path
 	argv[1] = "plugin"
 	argv[2] = "install"
 	argv[3] = extension_path
+	#partial switch bridge_extension_kind(provider) {
+	case .Claude_Plugin:
+		argv[3] = BRIDGE_CLAUDE_PLUGIN_ID
+	case .Codex_Plugin:
+		argv[2] = "add"
+		argv[3] = BRIDGE_CODEX_PLUGIN_ID
+	}
 	return argv
 }
 
@@ -124,11 +108,15 @@ bridge_claude_resolve_marketplace_root :: proc(ext_path: string, allocator := co
 }
 
 bridge_provider_extension_read_manifest_version :: proc(ext_path, provider: string, allocator := context.temp_allocator) -> string {
+	// The bundle variant directory and manifest path follow the extension kind.
 	variant := provider
 	manifest := "plugin.json"
-	switch provider {
-	case "claude", "claude-code": variant = "claude-code"; manifest = ".claude-plugin/plugin.json"
-	case "codex": manifest = ".codex-plugin/plugin.json"
+	if d, ok := bridge_extension_descriptor(provider); ok {
+		variant = d.extension_dir
+		#partial switch d.extension {
+		case .Claude_Plugin: manifest = ".claude-plugin/plugin.json"
+		case .Codex_Plugin:  manifest = ".codex-plugin/plugin.json"
+		}
 	}
 	candidates := make([dynamic]string, context.temp_allocator)
 	direct, _ := filepath.join({ext_path, manifest}, context.temp_allocator)

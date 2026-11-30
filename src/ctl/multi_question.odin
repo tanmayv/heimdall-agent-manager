@@ -3,6 +3,8 @@ package main
 import "core:encoding/json"
 import "core:strings"
 import contracts "odin_test:contracts"
+import channelvault "odin_test:lib/channelvault"
+import vault "odin_test:lib/vault"
 
 // Validate the plaintext file BEFORE acquiring keys or sending anything. Only
 // structural IDs/modes stay plaintext; all human text uses the normal vault path.
@@ -38,4 +40,13 @@ ctl_multi_question_send_params :: proc(to, body, raw: string, args: []string) ->
 	encoded, err := json.marshal(request, allocator = context.temp_allocator)
 	if err != nil || len(encoded) > contracts.MULTI_QUESTION_MAX_BYTES do return "", "encrypted question payload exceeds limit"
 	return string(encoded), ""
+}
+
+ctl_mint_mobile_question_proof :: proc(scope: channelvault.Reply_Scope,params: string,kr: ^vault.Vault_Keyring) -> (string,bool) {
+	request: struct {
+		body: string,
+		metadata: struct {multi_question: contracts.Multi_Question_Group},
+	}
+	if json.unmarshal_string(params,&request,allocator=context.temp_allocator)!=nil do return "",false
+	return channelvault.sign_authored_question(scope,request.body,request.metadata.multi_question,kr,context.temp_allocator)
 }

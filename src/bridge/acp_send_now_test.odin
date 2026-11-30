@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
@@ -103,7 +104,7 @@ sn_last_batch :: proc(f: ^T4_Runtime_Test) -> (string, string, i64) {
 sn_queue_ids :: proc(f: ^T4_Runtime_Test) -> string {
     ids := make([dynamic]string, sn_alloc())
     sn_ids_target = &ids
-    sn_do(f, proc(f: ^T4_Runtime_Test) { for q in f.r.d.queue do append(sn_ids_target, strings.clone(q.id, sn_alloc())) })
+    sn_do(f, proc(f: ^T4_Runtime_Test) { for q in f.r.inbox.queue do append(sn_ids_target, strings.clone(q.id, sn_alloc())) })
     return strings.join(ids[:], ",", context.temp_allocator)
 }
 sn_ids_target: ^[dynamic]string
@@ -390,16 +391,57 @@ sn_codex_waits_for_turn_id_instead_of_cancelling :: proc(t: ^testing.T) {
             f.r.driver = &acp_protocol_codex_driver
             f.r.d.steering_supported = true
             acp_runtime_replace(&f.r.d.phase, "prompt")
-            acp_send_now_hold_or_cancel(f.r, {id = "msg_q", kind = ACP_SEND_NOW_KIND})
+            acp_send_now_hold_or_cancel(f.r, {id = "msg_q", kind = BRIDGE_INBOX_SEND_NOW_KIND})
         })
         testing.expect(t, !f.r.d.cancelling)
-        testing.expect_value(t, f.r.d.send_now.state, "waiting")
+        testing.expect_value(t, f.r.inbox.send_now.state, "waiting")
         sn_do(f, proc(f: ^T4_Runtime_Test) {
             // Previously rejected input must not wait for a re-steer: cancel.
             acp_send_now_hold_or_cancel(f.r, {id = "msg_q", kind = "append_next_turn"})
         })
         testing.expect(t, f.r.d.cancelling)
         sn_do(f, proc(f: ^T4_Runtime_Test) { f.r.driver = &acp_protocol_acp_driver; acp_runtime_replace(&f.r.d.phase, "ready"); f.r.d.cancelling = false })
+    })
+}
+
+sn_custom_driver: ACP_Protocol_Driver
+sn_readiness: ACP_Steer_Readiness
+sn_seen: [5]ACP_Steer_Readiness
+sn_test_can_steer :: proc(r: ^ACP_Runtime) -> ACP_Steer_Readiness { return sn_readiness }
+
+// Hold-or-cancel follows the driver's can_steer capability, for any driver.
+@(test)
+sn_hold_or_cancel_follows_driver_can_steer :: proc(t: ^testing.T) {
+    sn_chat_test(t, proc(t: ^testing.T, f: ^T4_Runtime_Test) {
+        sn_custom_driver = acp_protocol_acp_driver
+        sn_custom_driver.can_steer = sn_test_can_steer
+        sn_readiness = .Later
+        sn_do(f, proc(f: ^T4_Runtime_Test) {
+            f.r.driver = &sn_custom_driver
+            f.r.d.steering_supported = true
+            sn_seen[0] = acp_runtime_steer_readiness(f.r, {id = "msg_q", kind = BRIDGE_INBOX_SEND_NOW_KIND})
+            sn_seen[1] = acp_runtime_steer_readiness(f.r, {id = "msg_q", kind = "append_next_turn"})
+            acp_runtime_replace(&f.r.d.phase, "prompt")
+            acp_send_now_hold_or_cancel(f.r, {id = "msg_q", kind = BRIDGE_INBOX_SEND_NOW_KIND})
+        })
+        testing.expect(t, !f.r.d.cancelling)
+        testing.expect_value(t, f.r.inbox.send_now.state, "waiting")
+        sn_readiness = .Never
+        sn_do(f, proc(f: ^T4_Runtime_Test) { acp_send_now_hold_or_cancel(f.r, {id = "msg_q", kind = BRIDGE_INBOX_SEND_NOW_KIND}) })
+        testing.expect(t, f.r.d.cancelling)
+        testing.expect_value(t, sn_count_writes(f, "session/cancel"), 1)
+        sn_do(f, proc(f: ^T4_Runtime_Test) {
+            // Without the capability, a steering session is steerable now.
+            f.r.driver = &acp_protocol_acp_driver
+            sn_seen[2] = acp_runtime_steer_readiness(f.r, {id = "msg_q"})
+            f.r.d.steering_supported = false
+            sn_seen[3] = acp_runtime_steer_readiness(f.r, {id = "msg_q"})
+            acp_runtime_replace(&f.r.d.phase, "ready"); f.r.d.cancelling = false
+        })
+        testing.expect_value(t, sn_seen[0], ACP_Steer_Readiness.Later)
+        testing.expect_value(t, sn_seen[1], ACP_Steer_Readiness.Never)
+        testing.expect_value(t, sn_seen[2], ACP_Steer_Readiness.Now)
+        testing.expect_value(t, sn_seen[3], ACP_Steer_Readiness.Never)
     })
 }
 
@@ -438,11 +480,17 @@ sn_durable_send_now_round_trips_and_validates :: proc(t: ^testing.T) {
         back: ACP_Runtime_Durable
         testing.expect(t, json.unmarshal(raw, &back, allocator = context.temp_allocator) == nil)
         testing.expect(t, acp_driver_acp_durable_valid(&back))
-        testing.expect_value(t, back.send_now.batch_id, "snb_d")
-        testing.expect_value(t, len(back.send_now.members), 1)
         testing.expect(t, back.report_seq > 0)
-        back.send_now.state = "bogus"
-        testing.expect(t, !acp_driver_acp_durable_valid(&back))
+        // The batch selection is inbox state and round-trips with the inbox.
+        inbox_raw, _ := json.marshal(f.r.inbox^, allocator = context.temp_allocator)
+        inbox: Bridge_Inbox
+        testing.expect(t, bridge_inbox_decode(string(inbox_raw), &inbox))
+        defer bridge_inbox_delete(&inbox)
+        testing.expect(t, bridge_inbox_valid(&inbox, contracts.ACP_SEND_NOW_MAX_MEMBERS+128))
+        testing.expect_value(t, inbox.send_now.batch_id, "snb_d")
+        testing.expect_value(t, len(inbox.send_now.members), 1)
+        bridge_inbox_send_now_set_state(&inbox, "bogus")
+        testing.expect(t, !bridge_inbox_valid(&inbox, contracts.ACP_SEND_NOW_MAX_MEMBERS+128))
         // The outbox (with its reports) restores through chat prepare.
         outbox := acp_event_json(f.r.chat.d)
         r := ACP_Runtime{instance = "inst_c4_chat", epoch = "t4_epoch", saved_outbox = outbox}
@@ -450,4 +498,35 @@ sn_durable_send_now_round_trips_and_validates :: proc(t: ^testing.T) {
         acp_chat_destroy(&r)
         _ = fmt.tprintf("")
     })
+}
+
+// S4: the claimed ACP inbox outlives a relaunch (its file is the truth), and
+// a Send now batch still open from the previous launch falls back to
+// ordinary queued inputs.
+@(test)
+acp_inbox_outlives_relaunch_and_an_open_batch_falls_back_to_queued :: proc(t: ^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+    context.allocator = runtime.heap_allocator()
+    env := pty_test_begin("acp-relaunch"); defer pty_test_end(&env)
+    id := "inst_acp_relaunch"
+    first := bridge_inbox_claim(id, acp_agent_runtime.transport)
+    if !testing.expect(t, first != nil) do return
+    for m in ([]string{"msg_a", "msg_b"}) {
+        testing.expect(t, bridge_inbox_admit(first, {id = strings.clone(m), text = strings.clone("body"), lane = .Steer}, 1) == .Added)
+    }
+    bridge_inbox_send_now_begin(first, "snb_old", 1)
+    testing.expect_value(t, bridge_inbox_send_now_freeze(first, {"msg_b"}), 1)
+    bridge_inbox_send_now_set_state(first, "waiting")
+    testing.expect(t, bridge_inbox_save(first))
+    bridge_inbox_release(first) // the old launch's runtime detaches
+    r := ACP_Runtime{inbox = bridge_inbox_claim(id, acp_agent_runtime.transport)}
+    if !testing.expect(t, r.inbox != nil) do return
+    defer bridge_inbox_release(r.inbox)
+    testing.expect_value(t, len(r.inbox.queue), 2)
+    testing.expect(t, acp_send_now_active(&r), "the old batch is still open")
+    acp_runtime_inbox_relaunch(&r)
+    testing.expect(t, !acp_send_now_active(&r))
+    testing.expect_value(t, r.inbox.send_now.state, "failed")
+    for input in r.inbox.queue do testing.expect(t, input.kind != BRIDGE_INBOX_SEND_NOW_KIND, input.id)
+    testing.expect(t, bridge_inbox_index(r.inbox, "msg_a") >= 0 && bridge_inbox_index(r.inbox, "msg_b") >= 0, "both inputs stay queued")
 }

@@ -13,6 +13,7 @@ import "core:time"
 import "core:unicode/utf8"
 import local_socket "odin_test:lib/local_socket"
 import vault "odin_test:lib/vault"
+import channelvault "odin_test:lib/channelvault"
 import httpc "odin_test:lib/httpc"
 
 // ── agent mode: local Bridge endpoint client (RTE2E-7) ───────────────────────
@@ -247,6 +248,11 @@ ctl_v2_agents :: proc(endpoint, token: string, tokens, args: []string) {
 		if v := option_value(args, "--model", ""); v != "" do append(&fields, json_kv("model", v))
 		if v := option_value(args, "--chain", ""); v != "" do append(&fields, json_kv("chain_id", v))
 		ctl_agent_call(endpoint, token, "agent.agents.new_instance", json_object_from_slice(fields[:]))
+	case "force-stop", "force-restart":
+		inst := pos(tokens, 1)
+		if inst == "" { print_agent_help([]string{"agents"}); return }
+		method := "agent.agents.instance_force_stop" if verb == "force-stop" else "agent.agents.instance_force_restart"
+		ctl_agent_call_exit(endpoint, token, method, ctl_instance_lifecycle_params(verb, inst, args))
 	case "start", "stop", "restart":
 		inst := pos(tokens, 1)
 		if inst == "" { print_agent_help([]string{"agents"}); return }
@@ -569,7 +575,7 @@ ctl_v2_chat :: proc(endpoint, token: string, tokens, args: []string) {
 		if has_flag(args, "--stdin") { data, err := os.read_entire_file("/dev/stdin", context.allocator); if err == nil do body = string(data) }
 		if to == "" || body == "" { print_agent_help([]string{"chat"}); return }
 		// to == "user" or an agent-instance-id; the bridge routes accordingly.
-		params := ctl_agentmode_chat_send_params(to, body, args)
+		params := ctl_agentmode_channel_reply_params(endpoint,token,to,body,args)
 		ctl_agent_call_task(endpoint, token, "agent.chat.send", params, args)
 	case "set-title":
 		// DEPRECATED (REQ-TN-E): renames the agent's OWN bound conversation. Kept so
@@ -757,6 +763,7 @@ ctl_agentmode_chat_fetch :: proc(endpoint, token, action: string, args: []string
 		receiver_only = false
 		include_outgoing = true
 		include_debug = true
+		mark_read = false // a history view is observation, not consumption
 	}
 	
 	if has_flag(args, "--include-outgoing") do include_outgoing = true
@@ -1578,7 +1585,80 @@ ctl_agentmode_task_update_params :: proc(tid: string, args: []string) -> string 
 	return json_object_from_slice(fields[:])
 }
 
+// ctl_chat_send_reply_to validates --reply-to <message_id>: the user message a
+// reply answers (overrides the Hub's consumed-input reply origin). Only a reply
+// to the user takes it. Returns ("", "") when absent.
+ctl_chat_send_reply_to :: proc(to: string, args: []string) -> (id: string, invalid: string) {
+	if !has_flag(args, "--reply-to") do return "", ""
+	id = strings.trim_space(option_value(args, "--reply-to", ""))
+	if id == "" || strings.has_prefix(id, "--") do return "", "--reply-to requires a message id"
+	if to != "user" do return "", "--reply-to applies only to --to user"
+	return id, ""
+}
+
+// ctl_json_object_add_field appends one encoded field to a JSON object text.
+ctl_json_object_add_field :: proc(object, field: string) -> string {
+	trimmed := strings.trim_space(object)
+	if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '}' do return object
+	if strings.trim_space(trimmed[1:len(trimmed)-1]) == "" do return strings.concatenate({"{", field, "}"})
+	return strings.concatenate({trimmed[:len(trimmed)-1], ",", field, "}"})
+}
+
 ctl_agentmode_chat_send_params :: proc(to: string, body: string, args: []string) -> string {
+	reply_to, reply_invalid := ctl_chat_send_reply_to(to, args)
+	if reply_invalid != "" {
+		fmt.println(json_object(json_kv_raw("ok", "false"), json_kv("message", reply_invalid)))
+		os.exit(1)
+	}
+	params := ctl_agentmode_chat_send_params_body(to, body, args)
+	if reply_to != "" do params = ctl_json_object_add_field(params, json_kv("reply_to", reply_to))
+	return params
+}
+
+// Request no plaintext in the preflight. If we cannot establish a fresh
+// destination, save through ordinary chat and let R7 report the web outcome.
+ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, args: []string) -> string {
+	reply_to, invalid := ctl_chat_send_reply_to(to,args)
+	questions := has_flag(args,"--questions-file")
+	if invalid!="" || to!="user" || (!questions && is_vault_armored(body)) {
+		return ctl_agentmode_chat_send_params(to,body,args)
+	}
+	request := json_object(json_kv("reply_to",reply_to))
+	raw, reachable := ctl_agent_local_call(endpoint,token,"agent.chat.prepare_reply",request)
+	scope, prepared := ctl_channel_reply_scope(raw)
+	if reachable && prepared {
+		kr := ctl_vault_keyring_for_write(args)
+		if questions {
+			params := ctl_agentmode_chat_send_params(to,body,args)
+			proof, ok := ctl_mint_mobile_question_proof(scope,params,kr)
+			if !ok do return params
+			params=ctl_json_object_add_field(params,json_kv("channel_reply_id",scope.reply_message_id))
+			params=ctl_json_object_add_field(params,json_kv("input_message_id",scope.input_message_id))
+			return ctl_json_object_add_field(params,json_kv("source_proof",proof))
+		}
+		sealed, proof, authored := channelvault.seal_authored(scope,body,kr)
+		if authored {
+			params := ctl_agentmode_chat_send_params(to,sealed,args)
+			params=ctl_json_object_add_field(params,json_kv("channel_reply_id",scope.reply_message_id))
+			params=ctl_json_object_add_field(params,json_kv("input_message_id",scope.input_message_id))
+			return ctl_json_object_add_field(params,json_kv("source_proof",proof))
+		}
+	}
+	return ctl_agentmode_chat_send_params(to,body,args)
+}
+
+// The JSONL bridge envelope contains the Hub's API envelope as data.
+ctl_channel_reply_scope :: proc(raw: string) -> (channelvault.Reply_Scope,bool) {
+	reply: struct {
+		ok: bool,
+		data: struct {data: struct {scope: channelvault.Reply_Scope}},
+	}
+	if raw=="" || json.unmarshal_string(raw,&reply,allocator=context.temp_allocator)!=nil || !reply.ok do return {},false
+	scope := reply.data.data.scope
+	return scope,scope.reply_message_id!=""
+}
+
+ctl_agentmode_chat_send_params_body :: proc(to: string, body: string, args: []string) -> string {
 	if has_flag(args, "--questions-file") {
 		file := option_value(args, "--questions-file", "")
 		if file == "" || strings.has_prefix(file, "--") {
@@ -1679,7 +1759,8 @@ ctl_agent_call_task :: proc(endpoint, token, method, params_json: string, args: 
 		os.exit(1)
 	}
 	keyring, key_ok := ctl_read_vault_keyring(args, context.temp_allocator)
-	decrypted_json := ctl_decrypt_json_string(response, keyring, key_ok)
+	input := ctl_channel_quote_previews(response, keyring) if method=="agent.chat.read" else response
+	decrypted_json := ctl_decrypt_json_string(input, keyring, key_ok)
 	defer delete(decrypted_json)
 	fmt.println(decrypted_json)
 	if strings.contains(response, `"ok":false`) do os.exit(1)
@@ -2067,8 +2148,11 @@ print_help_agents :: proc() {
 	fmt.println("  instance reconfigurations <agent-instance-id>        List the instance's reconfiguration operations.")
 	fmt.println("  instance cancel-reconfiguration <agent-instance-id>  Cancel the change queued after the current turn.")
 	fmt.println("  stop    <agent-instance-id> [--reason <t>] [--force]   Stop a running instance.")
-	fmt.println("      --force also stops while a reconfiguration is in progress (recovery; ends that operation).")
+	fmt.println("      --force is the same as force-stop.")
 	fmt.println("  restart <agent-instance-id>          Restart (stop-then-start) an instance.")
+	fmt.println("  force-stop <agent-instance-id>       Kill the process by instance id and clear its runtime state, even when its")
+	fmt.println("      state cannot be confirmed (also ends a reconfiguration in progress). Needs the bridge connected; loses the turn.")
+	fmt.println("  force-restart <agent-instance-id>    force-stop, then start a new run. Keeps the task claim.")
 	fmt.println("")
 	fmt.println("EXAMPLES")
 	fmt.println("  ham-ctl agents list")
@@ -2290,6 +2374,8 @@ print_help_chat :: proc() {
 	fmt.println("      [--actions <a,b> | --action <act>]")
 	fmt.println("      [--artifact <art-id>]...  Attach existing artifacts (repeatable or comma-separated; e.g. a voice reply).")
 	fmt.println("      [--questions-file <path.json>]  Version 1 grouped questions (user only; cannot combine with flat options).")
+	fmt.println("      [--reply-to <message-id>]  The user message this reply answers (user only). Default: the messages")
+	fmt.println("                                 you consumed since your previous reply.")
 	fmt.println("      Question text and option labels are vault-encrypted; each question also accepts custom text.")
 	fmt.println("      --to is REQUIRED: `user` for the bound user, or an agent-instance-id.")
 	fmt.println("  set-title <title>                                              DEPRECATED: conversation titles are unused;")

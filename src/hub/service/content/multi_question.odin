@@ -51,6 +51,14 @@ question_answer_state :: proc(s: ^Content_Service, source: domain.Chat_Message) 
 }
 
 answer_questions :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid, source_id: string, submission: contracts.Multi_Question_Submission) -> (answer: domain.Chat_Message, inserted: bool, err: domain.Domain_Error) {
+	answer,inserted,err=persist_question_answer(s,auth,cid,source_id,submission)
+	if inserted && err.code==.None do deliver_question_answer(s,auth,answer)
+	return
+}
+
+// Shared by web and bound mobile delivery. A caller holding a unit of work
+// invokes delivery only after commit; a duplicate does not notify twice.
+persist_question_answer :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid, source_id: string, submission: contracts.Multi_Question_Submission) -> (answer: domain.Chat_Message, inserted: bool, err: domain.Domain_Error) {
 	if !contracts.is_user_auth(auth) do return {}, false, domain.domain_error(.Forbidden, "user authentication is required to answer questions")
 	c, found, conv_err := get_conversation(s, auth, cid)
 	if !found do return {}, false, conv_err
@@ -95,6 +103,14 @@ answer_questions :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid,
 	saved, created, save_err := iface.content_answer_question(s.content, source, m)
 	if save_err.code != .None do return {}, false, save_err
 	if !created do return question_retry(saved, c, checked.idempotency_key)
+	return saved,true,{}
+}
+
+deliver_question_answer :: proc(s: ^Content_Service,auth: contracts.Auth_Context,saved: domain.Chat_Message) {
+	cid:=saved.conversation_id
+	c,found,_:=get_conversation(s,auth,cid)
+	if !found do return
+	now:=saved.created_at
 	notify_message_attention(s, saved)
 	c.last_message_preview = saved.body
 	c.last_message_at = now
@@ -103,7 +119,6 @@ answer_questions :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid,
 	notify_agent_message(s, c, "user_to_agent", "user", saved.message_id, "User")
 	record_activity_and_maybe_nudge(s, cid, now)
 	note_user_activity(s, c.agent_instance_id)
-	return saved, true, {}
 }
 
 question_retry :: proc(previous: domain.Chat_Message, c: domain.Chat_Conversation, key: string) -> (domain.Chat_Message, bool, domain.Domain_Error) {

@@ -10,6 +10,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import "core:unicode/utf8"
+import platform "odin_test:hub/platform"
 import httpc "odin_test:lib/httpc"
 
 Telegram_Adapter :: struct {
@@ -21,6 +22,8 @@ Telegram_Adapter :: struct {
 telegram_adapter :: proc(t: ^Telegram_Adapter) -> Channel_Adapter {
 	return {ctx = t, provider = "telegram", poll = telegram_poll, send_text = telegram_send_text, react = telegram_react, identity = telegram_identity, pairing_url = telegram_pairing_url,
 		media = {TELEGRAM_MEDIA_FETCH_MAX_BYTES, TELEGRAM_MEDIA_CAPTION_MAX_RUNES, TELEGRAM_MEDIA_SEND_RULES[:]},
+		quote_account = telegram_quote_account, send_text_quote = telegram_send_text_quote,
+		send_question = telegram_send_question, answer_question_callback = telegram_answer_question_callback,
 		media_fetch = telegram_media_fetch, send_media = telegram_send_media, send_text_within = telegram_send_text_within}
 }
 
@@ -39,6 +42,7 @@ telegram_error :: proc(status: int, transport: httpc.Error, code: int, descripti
 	kind: Channel_Error_Kind
 	switch {
 	case status >= 500: kind = .Transient
+	case status == 400 && description == "Bad Request: message to be replied not found": kind = .Quote_Unavailable
 	case status == 429: kind = .Rate_Limited
 	case status == 401 || status == 404: kind = .Unauthorized
 	case status == 403 || (status == 400 && strings.contains(strings.to_lower(description, context.temp_allocator), "chat not found")): kind = .Chat_Unavailable
@@ -52,6 +56,7 @@ telegram_error :: proc(status: int, transport: httpc.Error, code: int, descripti
 	switch description {
 	case "Bad Request: REACTION_INVALID": message = "Bad Request: REACTION_INVALID"
 	case "Bad Request: REACTION_EMPTY": message = "Bad Request: REACTION_EMPTY"
+	case "Bad Request: message to be replied not found": message = "telegram reply target unavailable"
 	case "Bad Request: message to react not found": message = "Bad Request: message to react not found"
 	case "Bad Request: MESSAGE_NOT_MODIFIED": message = "Bad Request: MESSAGE_NOT_MODIFIED"
 	case "Forbidden: bot was blocked by the user": message = "Forbidden: bot was blocked by the user"
@@ -115,11 +120,35 @@ inbound_destroy_batch :: proc(batch: []Inbound, allocator := context.allocator) 
 		delete(row.external_user_id, allocator); delete(row.sender_display, allocator)
 		delete(row.text, allocator)
 		delete(row.provider_time, allocator)
+		delete(row.quote.message_id, allocator)
+		delete(row.choice.callback_id, allocator); delete(row.choice.payload, allocator); delete(row.choice.presented_message_id, allocator)
 		delete(row.media.file_ref, allocator)
 		delete(row.media.name, allocator)
 		delete(row.media.mime, allocator)
 	}
 	delete(batch, allocator)
+}
+
+@(private="file")
+telegram_inbound_quote :: proc(m: json.Object, chat_id, message_id: i64, allocator: mem.Allocator) -> Inbound_Quote {
+	if _, external := m["external_reply"]; external do return {present = true}
+	value, present := m["reply_to_message"]
+	if !present do return {}
+	original, _ := value.(json.Object)
+	target, _ := original["message_id"].(json.Integer)
+	chat, _ := original["chat"].(json.Object)
+	target_chat, _ := chat["id"].(json.Integer)
+	if target <= 0 || target == message_id || chat_id == 0 || target_chat != chat_id do return {present = true}
+	return {true, strings.clone(fmt.tprintf("%d", target), allocator)}
+}
+
+@(private="file")
+telegram_provider_time :: proc(value: json.Value) -> string {
+	date, ok := value.(json.Integer)
+	seconds := i64(date)
+	// Leave invalid dates absent and avoid overflowing time.Time's nanoseconds.
+	if !ok || seconds <= 0 || seconds > max(i64) / i64(time.Second) do return ""
+	return platform.format_rfc3339_utc(time.unix(seconds, 0))
 }
 
 telegram_poll :: proc(ctx: rawptr, cursor: string, cancel: ^bool, allocator := context.allocator) -> (batch: []Inbound, next_cursor: string, err: Channel_Error) {
@@ -131,7 +160,7 @@ telegram_poll :: proc(ctx: rawptr, cursor: string, cancel: ^bool, allocator := c
 	if virtual.arena_init_growing(&scratch) != nil do return nil, "", {kind = .Transient, message = "telegram allocation failed"}
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
-	query := [3]httpc.Query_Param{{"timeout", "30"}, {"allowed_updates", "[\"message\"]"}, {"offset", cursor}}
+	query := [3]httpc.Query_Param{{"timeout", "30"}, {"allowed_updates", "[\"message\",\"callback_query\"]"}, {"offset", cursor}}
 	qs := query[:] if cursor != "" else query[:2]
 	resp, req_err := telegram_request(t, "getUpdates", .GET, qs, nil, 40_000, cancel)
 	defer httpc.response_destroy(&resp)
@@ -148,6 +177,10 @@ telegram_poll :: proc(ctx: rawptr, cursor: string, cancel: ^bool, allocator := c
 		u, _ := update.(json.Object)
 		update_id, _ := u["update_id"].(json.Integer)
 		highest = max(highest, update_id)
+		if cb, is_callback := u["callback_query"].(json.Object); is_callback {
+			append(&rows,telegram_inbound_question_choice(cb,id.bot_user_id,update_id,allocator))
+			continue
+		}
 		m, has_message := u["message"].(json.Object)
 		if !has_message do continue
 		chat, _ := m["chat"].(json.Object)
@@ -186,6 +219,9 @@ telegram_poll :: proc(ctx: rawptr, cursor: string, cancel: ^bool, allocator := c
 			external_user_id = strings.clone(fmt.tprintf("%d", user_id), allocator),
 			chat_is_private = private, sender_display = strings.clone(display, allocator),
 			kind = kind, text = strings.clone(text, allocator), media = media,
+			// Pairing and disconnect keep their existing treatment of time.
+			provider_time = strings.clone(telegram_provider_time(m["date"]), allocator) if kind == .Text || kind == .Media else "",
+			quote = telegram_inbound_quote(m, chat_id, message_id, allocator) if kind == .Text || kind == .Media else {},
 		})
 	}
 	if highest >= 0 && highest < max(i64) do next = fmt.tprintf("%d", highest+1)
@@ -198,13 +234,41 @@ telegram_send_text :: proc(ctx: rawptr, external_chat_id: string, text: string) 
 }
 
 telegram_send_text_within :: proc(ctx: rawptr, external_chat_id, text: string, timeout_ms: int) -> (string, Channel_Error) {
+	return telegram_send_text_impl(ctx, external_chat_id, text, "", timeout_ms)
+}
+
+telegram_quote_account :: proc(ctx: rawptr) -> string {
+	id, err := telegram_identity(ctx)
+	return id.bot_user_id if err.kind == .None else ""
+}
+
+telegram_send_text_quote :: proc(ctx: rawptr, external_chat_id, text, quoted_message_id: string) -> (string, Channel_Error) {
+	return telegram_send_text_impl(ctx, external_chat_id, text, quoted_message_id, 15_000)
+}
+
+@(private="file")
+telegram_send_text_impl :: proc(ctx: rawptr, external_chat_id, text, quoted_message_id: string, timeout_ms: int) -> (string, Channel_Error) {
 	chat_id, valid := strconv.parse_i64(external_chat_id)
 	if !valid || len(text) > 4000 || !utf8.valid_string(text) do return "", {kind = .Invalid_Request, message = "invalid telegram message"}
 	scratch: virtual.Arena
 	if virtual.arena_init_growing(&scratch) != nil do return "", {kind = .Transient, message = "telegram allocation failed"}
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
-	body := httpc.json_body(struct {chat_id: i64, text: string, disable_web_page_preview: bool}{chat_id, text, false}, allocator = context.temp_allocator)
+	Plain_Body :: struct {chat_id: i64, text: string, disable_web_page_preview: bool}
+	payload := Plain_Body{chat_id, text, false}
+	body: httpc.Body
+	if quoted_message_id != "" {
+		target, ok := strconv.parse_i64(quoted_message_id)
+		if !ok || target <= 0 do return "", {kind = .Quote_Unavailable, message = "invalid telegram reply target"}
+		body = httpc.json_body(struct {
+			chat_id: i64,
+			text: string,
+			disable_web_page_preview: bool,
+			reply_parameters: struct {message_id: i64},
+		}{chat_id,text,false,{target}},allocator=context.temp_allocator)
+	} else {
+		body = httpc.json_body(payload,allocator=context.temp_allocator)
+	}
 	resp, err := telegram_request((^Telegram_Adapter)(ctx), "sendMessage", .POST, nil, body, clamp(timeout_ms, 1, MEDIA_PROVIDER_BUDGET_MS))
 	defer httpc.response_destroy(&resp)
 	if err.kind != .None do return "", err
@@ -359,4 +423,84 @@ telegram_send_media :: proc(ctx: rawptr, external_chat_id: string, media: Outbou
 	data: struct {result: struct {message_id: i64}}
 	if json.unmarshal(resp.body, &data, allocator = context.temp_allocator) != nil do return "", {kind = .Transient, message = "invalid telegram message response"}
 	return strings.clone(fmt.tprintf("%d", data.result.message_id)), {}
+}
+
+telegram_inbound_question_choice :: proc(cb: json.Object, account: string,update_id: i64,allocator: mem.Allocator) -> Inbound {
+	f, _ := cb["from"].(json.Object)
+	m, _ := cb["message"].(json.Object)
+	c, _ := m["chat"].(json.Object)
+	chat, _ := c["id"].(json.Integer)
+	user, _ := f["id"].(json.Integer)
+	target, _ := m["message_id"].(json.Integer)
+	chat_type, _ := c["type"].(string)
+	payload, _ := cb["data"].(string)
+	callback_id, _ := cb["id"].(string)
+	return {
+		kind=.Question_Choice, update_key=strings.clone(fmt.tprintf("telegram:%s:%d",account,update_id),allocator),
+		chat_is_private=chat_type=="private" && chat>0 && user>0,
+		external_chat_id=strings.clone(fmt.tprintf("%d",chat),allocator),
+		external_user_id=strings.clone(fmt.tprintf("%d",user),allocator),
+		choice={
+			strings.clone(callback_id,allocator) if len(callback_id)<=128 else "",
+			strings.clone(payload,allocator) if len(payload)<=64 else "",
+			strings.clone(fmt.tprintf("%d",target),allocator) if target>0 else "",
+		},
+	}
+}
+
+telegram_send_question :: proc(ctx: rawptr,chat,body,quote_id: string,buttons: []Question_Button) -> (string,Channel_Error) {
+	chat_id, valid := strconv.parse_i64(chat)
+	if !valid || len(body)==0 || len(body)>4000 || !utf8.valid_string(body) || len(buttons)<1 || len(buttons)>8 {
+		return "",{kind=.Invalid_Request,message="invalid telegram question"}
+	}
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch)!=nil do return "",{kind=.Transient,message="telegram allocation failed"}
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator=virtual.arena_allocator(&scratch)
+	payload := make(json.Object,context.temp_allocator)
+	payload["chat_id"]=json.Integer(chat_id)
+	payload["text"]=body
+	payload["disable_web_page_preview"]=false
+	markup := make(json.Object,context.temp_allocator)
+	rows := make(json.Array,context.temp_allocator)
+	for button in buttons {
+		if len(button.payload)<1 || len(button.payload)>64 || button.label=="" || !utf8.valid_string(button.label) {
+			return "",{kind=.Invalid_Request,message="invalid telegram question button"}
+		}
+		row := make(json.Array,context.temp_allocator)
+		item := make(json.Object,context.temp_allocator)
+		item["text"]=button.label
+		item["callback_data"]=button.payload
+		append(&row,json.Value(item))
+		append(&rows,json.Value(row))
+	}
+	markup["inline_keyboard"]=rows
+	payload["reply_markup"]=markup
+	if quote_id!="" {
+		target, ok := strconv.parse_i64(quote_id)
+		if !ok || target<=0 do return "",{kind=.Quote_Unavailable,message="invalid telegram reply target"}
+		quote := make(json.Object,context.temp_allocator)
+		quote["message_id"]=json.Integer(target)
+		payload["reply_parameters"]=quote
+	}
+	resp, err := telegram_request((^Telegram_Adapter)(ctx),"sendMessage",.POST,nil,httpc.json_body(payload,allocator=context.temp_allocator),15_000)
+	defer httpc.response_destroy(&resp)
+	if err.kind!=.None do return "",err
+	data: struct {result: struct {message_id: i64}}
+	if json.unmarshal(resp.body,&data,allocator=context.temp_allocator)!=nil || data.result.message_id<=0 {
+		return "",{kind=.Transient,message="invalid telegram question response"}
+	}
+	return strings.clone(fmt.tprintf("%d",data.result.message_id)),{}
+}
+
+telegram_answer_question_callback :: proc(ctx: rawptr,callback_id,receipt: string) -> Channel_Error {
+	if callback_id=="" || len(callback_id)>128 || len(receipt)>160 do return {kind=.Invalid_Request,message="invalid telegram callback acknowledgement"}
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch)!=nil do return {kind=.Transient,message="telegram allocation failed"}
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator=virtual.arena_allocator(&scratch)
+	body := httpc.json_body(struct {callback_query_id, text: string}{callback_id,receipt},allocator=context.temp_allocator)
+	resp, err := telegram_request((^Telegram_Adapter)(ctx),"answerCallbackQuery",.POST,nil,body,1000)
+	defer httpc.response_destroy(&resp)
+	return err
 }

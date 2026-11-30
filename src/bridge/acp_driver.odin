@@ -11,7 +11,7 @@ ACP_Protocol_Driver :: struct {
     // Notification/inbound arguments are borrowed; result callbacks own results.
     notification: proc(r: ^ACP_Runtime, method, params: string),
     inbound: proc(r: ^ACP_Runtime, id, method, params: string) -> bool,
-    prompt: proc(r: ^ACP_Runtime, input: ACP_Runtime_Input, bootstrap: bool),
+    prompt: proc(r: ^ACP_Runtime, input: Bridge_Inbox_Input, bootstrap: bool),
     ready: proc(r: ^ACP_Runtime),
     cancel: proc(r: ^ACP_Runtime) -> bool,
     steer: proc(r: ^ACP_Runtime) -> bool,
@@ -25,19 +25,74 @@ ACP_Protocol_Driver :: struct {
     permission_result: proc(method, params, decision: string) -> string,
     permission_relay: proc(method, params, blocker, provider: string, timeout_ms: int) -> Bridge_Ext_Permission_Request,
     tick: proc(r: ^ACP_Runtime),
-    can_steer: proc(r: ^ACP_Runtime) -> bool,
+    // Whether the running turn accepts a steering input. nil means Now
+    // whenever the session advertised steering support.
+    can_steer: proc(r: ^ACP_Runtime) -> ACP_Steer_Readiness,
+    // Opaque driver-owned durable state (ACP_Runtime_Durable.driver_state).
+    // It persists in the runtime journal JSON under state_key; shared code
+    // extracts that value and passes only it (borrowed) to state_load, which is
+    // not called when the key is absent. Drivers without state leave these nil.
+    state_key: string,
+    state_load: proc(state_json: string) -> (rawptr, bool),
+    state_save: proc(state: rawptr) -> (string, bool),
+    state_delete: proc(state: rawptr),
+    // Appends protocol-specific flags (temp-allocated) to a launch or probe argv.
+    launch_args: proc(argv: ^[dynamic]string),
+    // Converts a protocol notification (borrowed) into a usage snapshot for
+    // this runtime's session; ok=false when it carries none. usage.source is
+    // a constant. Called for every notification before `notification`.
+    usage: proc(r: ^ACP_Runtime, method, params: string) -> (usage: contracts.Ext_Usage, ok: bool),
+    // Starts a native context compaction as a turn of its own on an idle
+    // session (phase "ready"); the turn ends like any other, through the
+    // driver's normal completion. false: nothing was sent. nil: the protocol
+    // cannot compact.
+    compact: proc(r: ^ACP_Runtime) -> bool,
+}
+
+// Input identity of a compaction turn: not a hub message, never reported as
+// a delivery, remembered by the inbox like any finished input.
+ACP_COMPACT_INPUT_PREFIX :: "compact_"
+
+// Later: the turn will accept steering once the protocol has admitted it (e.g.
+// a native turn id is still pending), so a held input waits instead of
+// cancelling. Never: this turn cannot be steered.
+ACP_Steer_Readiness :: enum { Now, Later, Never }
+
+// Steering readiness for the input at the front of the steer lane. Shared by
+// the inbox and Send now: inputs that already failed a steer go next turn.
+acp_runtime_steer_readiness :: proc(r: ^ACP_Runtime, front: Bridge_Inbox_Input) -> ACP_Steer_Readiness {
+    if !r.d.steering_supported || acp_inbox_next_turn_only(front.kind) do return .Never
+    driver := acp_runtime_driver(r)
+    if driver.can_steer == nil do return .Now
+    return driver.can_steer(r)
 }
 
 // RPC policy contains no runtime pointer and can also be used by install probes.
+// The codec fields describe the protocol's wire dialect; the shared JSON-RPC
+// client reads them instead of branching on a protocol name.
 ACP_RPC_Policy :: struct {
     role: proc(method: string) -> ACP_RPC_Role,
     timeout: proc(method: string) -> i64,
     inbound_timeout: proc(method: string) -> i64,
     cancel_timeout: proc(method: string) -> i64,
+    codec: ACP_RPC_Codec,
+}
+ACP_RPC_Codec :: struct {
+    // Outgoing frames carry "jsonrpc":"2.0" and incoming frames must carry it.
+    // Without it the header is omitted and only checked when present.
+    jsonrpc_header: bool,
+    // Request IDs go on the wire as the positive signed-integer counter and only
+    // integer responses correlate. Otherwise the quoted epoch-scoped ID is sent
+    // and string/number response IDs keep their distinction.
+    integer_ids: bool,
+    // A notification with malformed params is dropped instead of failing the
+    // connection.
+    drop_malformed_notifications: bool,
 }
 ACP_RPC_POLICY_ACP :: ACP_RPC_Policy{
     acp_driver_acp_rpc_role, acp_driver_acp_rpc_timeout,
     acp_driver_acp_inbound_timeout, acp_driver_acp_cancel_timeout,
+    {jsonrpc_header = true},
 }
 
 acp_protocol_acp_driver := ACP_Protocol_Driver{
@@ -52,6 +107,8 @@ acp_protocol_acp_driver := ACP_Protocol_Driver{
     permissions_cancel = acp_permissions_cancel,
     permission_result = acp_driver_acp_permission_result,
     permission_relay = acp_driver_acp_permission_relay,
+    usage = acp_driver_acp_usage,
+    compact = acp_driver_acp_compact,
 }
 
 acp_protocol_driver :: proc(protocol: contracts.ACP_Protocol) -> ^ACP_Protocol_Driver {

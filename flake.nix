@@ -23,7 +23,7 @@
           import nixpkgs { inherit system; };
 
       # Keep appVersion in sync with src/contracts/protocol.odin APP_VERSION.
-      appVersion = "0.5.95";
+      appVersion = "0.5.101";
       npmDepsHash = "sha256-6bl8X0ksrbW/l2Yas7Tdxnr/FFgAxA/sX2hzNEWVdYs=";
 
       # Every Odin binary that links src/lib/httpc links the ONE libcurl pinned
@@ -526,6 +526,13 @@
           http-boundary = pkgs.runCommand "check-http-boundary" { nativeBuildInputs = [ pkgs.bash pkgs.gnugrep pkgs.coreutils ]; } ''
             bash ${./scripts/check-http-boundary.sh} ${./.}
             bash ${./scripts/check-http-boundary.sh} --self-test
+            touch $out
+          '';
+          # Shared code must not branch on provider or transport names (G9,
+          # docs/adding-a-provider.md); the self-test plants violations in a copy.
+          provider-branches = pkgs.runCommand "check-provider-branches" { nativeBuildInputs = [ pkgs.bash pkgs.gnugrep pkgs.gnused pkgs.gawk pkgs.coreutils ]; } ''
+            bash ${./scripts/check-provider-branches.sh} ${./.}
+            bash ${./scripts/check-provider-branches.sh} --self-test ${./.}
             touch $out
           '';
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

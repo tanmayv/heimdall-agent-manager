@@ -138,11 +138,17 @@ export function createFakeTelegram({token='TEST:FAKE', botUsername='ninjy_test_b
         reply(res,200,{ok:true,result:{...message,chat:{id:Number(chat)}}});return;
       }
       if (method==='getMe') {reply(res,200,{ok:true,result:{id:123456,username:botUsername}});return;}
+      if (method==='answerCallbackQuery' && req.method==='POST') {
+        if (typeof body.callback_query_id !== 'string') { reply(res,400,{ok:false,error_code:400}); return; }
+        reply(res,200,{ok:true,result:true}); return;
+      }
       if (method==='sendMessage' && req.method==='POST') {
         if (!Number.isSafeInteger(body.chat_id) || typeof body.text!=='string' || Buffer.byteLength(body.text)>4000) {
           reply(res,400,{ok:false,error_code:400,description:'Bad Request'});return;
         }
-        const message={message_id:nextMessage++,chat_id:body.chat_id,text:body.text};
+        const message={message_id:nextMessage++,chat_id:body.chat_id,text:body.text,
+          ...(Object.hasOwn(body,'reply_parameters') ? {reply_parameters:body.reply_parameters} : {}),
+          ...(Object.hasOwn(body,'reply_markup') ? {reply_markup:body.reply_markup} : {})};
         sent.push(message);reply(res,200,{ok:true,result:message});return;
       }
       if (method==='getUpdates') {

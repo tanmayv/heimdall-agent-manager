@@ -126,6 +126,7 @@ Bridge_Runtime_Instance :: struct {
 	runtime_status: string,
 	activity_status: string,
 	activity_source: string,
+	activity_source_kind: Bridge_Activity_Source,
 	activity_updated_unix_ms: i64,
 	last_seen_unix_ms: i64,
 	start_deadline_unix_ms: i64,
@@ -796,6 +797,11 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 				delete(text)
 				continue
 			}
+			if bridge_bot_channel_vault_receive(conn, text) {
+				delete(text)
+				if sync.atomic_load(&bridge_hub_traffic_stopped) do break
+				continue
+			}
 			if hub_command_frame_is_chunk(text) {
 				// A chunk frame is NEVER dispatched as a command. Only a complete
 				// stream is.
@@ -824,6 +830,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		bridge_shell_output_drain_outgoing(conn)
 		bridge_shell_exited_drain_outgoing(conn)
 		bridge_tool_live_drain(conn)
+		bridge_agent_notified_drain(conn)
 		// REQ-SHELL-10: immediately after the exit drain, so the fast path's exits are
 		// on the wire ahead of the snapshot that is meant to be the safety net for
 		// whatever it lost.
@@ -918,7 +925,7 @@ bridge_should_debounce_nudge :: proc(instance_id, task_id: string, origin: strin
 	}
 
 	if !record do return false
-	if len(bridge_recent_nudges) >= BRIDGE_TASK_NOTICE_MAX {
+	if len(bridge_recent_nudges) >= 512 {
 		delete(bridge_recent_nudges[0].key)
 		ordered_remove(&bridge_recent_nudges, 0)
 	}
@@ -1042,6 +1049,8 @@ bridge_hub_park_unrenewable_invalid :: proc(msg: string) {
 	fmt.eprintfln("bridge hub refused the access token (%s) and this bridge cannot renew it; re-enrollment is required", msg)
 }
 
+// bridge_hub_handle_command routes one hub JSON command: session, catalog and
+// provider frames first, then the command table by type.
 bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 	type := extract_json_string(text, "type", "")
 	defer delete(type)
@@ -1049,11 +1058,92 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 	if bridge_provider_catalog_handle_frame(conn, type, text) do return
 	if bridge_provider_handle_discover_frame(conn, type, text) do return
 	if bridge_provider_handle_models_frame(conn, type, text) do return
-	if type == "instance.probe" {
-		bridge_hub_handle_instance_probe(conn, text)
+	if handler := bridge_hub_command_handler(type); handler != nil {
+		handler(conn, text)
 		return
 	}
-	if type == "bridge_heartbeat_ack" {
+	if bridge_session_projects_handle_command(conn, type, text) do return
+	if bridge_fs_handle_command(conn, type, text) do return
+	if bridge_vcs_handle_command(conn, type, text) do return
+	if bridge_taskv2_handle_command(conn, type, text) do return
+	if bridge_lsp_handle_command(conn, type, text) do return
+}
+
+Bridge_Hub_Command_Handler :: proc(conn: ^ws.Connection, text: string)
+Bridge_Hub_Command_Route :: struct { type: string, handler: Bridge_Hub_Command_Handler }
+
+// One row per hub command type (the dispatch table). Unknown types are ignored.
+bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
+	{"instance.probe", bridge_hub_handle_instance_probe},
+	{"bridge_heartbeat_ack", bridge_hub_cmd_bridge_heartbeat_ack},
+	{"event_deliver", bridge_event_deliver_handle},
+	{"bot_deliver", bridge_hub_cmd_bot_deliver},
+	{"bot_delivery_report_ack", bridge_hub_cmd_bot_delivery_report_ack},
+	{"agent_instance_status_ack", bridge_hub_cmd_agent_instance_status_ack},
+	{"protocol_error", bridge_hub_cmd_protocol_error},
+	{"connection_replaced", bridge_hub_cmd_connection_replaced},
+	{"bridge_uninstall", bridge_hub_handle_uninstall_command},
+	{"bridge_update", bridge_hub_handle_update_command},
+	{"auto_update_config", bridge_auto_update_handle_config},
+	{"provider_extension_install", bridge_hub_handle_extension_install_command},
+	{"install_acp_adapter", acp_adapter_handle_install},
+	{"provider_profile_op", bridge_hub_handle_provider_profile_op},
+	{"task_chain_search", bridge_task_chain_search_handle_command},
+	{"context_window_op", bridge_hub_handle_context_window_op},
+	{"mcp_transform", bridge_mcp_transform},
+	{"set_telemetry", bridge_hub_cmd_set_telemetry},
+	{"validate_project_path", bridge_hub_cmd_validate_project_path},
+	{contracts.START_AGENT_FRAME, bridge_hub_handle_start_agent},
+	{"launch_agent", bridge_hub_cmd_launch_agent},
+	{"launch_provider_test", bridge_hub_cmd_launch_provider_test},
+	{"stop_agent", bridge_hub_cmd_stop_agent},
+	{contracts.FORCE_RESET_AGENT_COMMAND, bridge_hub_cmd_force_reset_agent},
+	{contracts.ACP_SEND_NOW_BATCH_COMMAND, bridge_hub_cmd_acp_send_now_batch_command},
+	{contracts.ACP_INPUTS_READ_COMMAND, bridge_hub_cmd_acp_inputs_read_command},
+	{"notify_agent_message", bridge_hub_cmd_notify_agent_message},
+	{"notify_task_nudge", bridge_hub_cmd_notify_task_nudge},
+	{"notify_shell_run", bridge_hub_cmd_notify_shell_run},
+	{"notify_title_nudge", bridge_hub_cmd_notify_title_nudge},
+	{"task_status_changed_notify", bridge_hub_cmd_task_status_changed_notify},
+	{"capture_agent_pane", bridge_hub_handle_pane_capture_command},
+	{"get_agent_pane", bridge_hub_handle_get_agent_pane},
+	{"wake_agent", bridge_hub_handle_wake_agent},
+	{"get_shell_output", bridge_hub_handle_get_shell_output},
+	{"agent_pty_input", bridge_hub_handle_agent_pty_input},
+	{"agent_pty_resize", bridge_hub_handle_agent_pty_resize},
+	{"shell_pty_input", bridge_hub_handle_shell_pty_input},
+	{"shell_pty_resize", bridge_hub_handle_shell_pty_resize},
+	{"shell_stream_attach", bridge_hub_handle_shell_stream_attach},
+	{"shell_stream_detach", bridge_hub_handle_shell_stream_detach},
+	{"tool_stream_batch", bridge_tool_live_handle_batch},
+	{"tool_stream_attach", bridge_tool_live_handle_subscription},
+	{"tool_stream_detach", bridge_tool_live_handle_subscription},
+	{"shell_start", bridge_hub_handle_shell_start},
+	{"shell_background", bridge_hub_cmd_shell_background},
+	{"shell_kill", bridge_hub_cmd_shell_kill},
+	{"shell_signal", bridge_hub_cmd_shell_signal},
+	{"shell_restart", bridge_hub_handle_shell_restart},
+	{"shell_set_port", bridge_hub_handle_shell_set_port},
+	{"shell_list", bridge_hub_handle_shell_list},
+	{"shell_logs", bridge_hub_handle_shell_logs},
+	{"shell_capture", bridge_hub_handle_shell_capture},
+	{"shell_get_pane", bridge_hub_handle_shell_get_pane},
+	{"tunnel_open", bridge_hub_handle_tunnel_open},
+	{"tunnel_data", bridge_hub_cmd_tunnel_data},
+	{"tunnel_close", bridge_hub_cmd_tunnel_close},
+	{"proxy_data", bridge_hub_cmd_proxy_data},
+	{"proxy_close", bridge_hub_cmd_proxy_close},
+	{"bridge_unseal", bridge_hub_cmd_bridge_unseal},
+	{"bridge_enrollment_result", bridge_hub_cmd_bridge_enrollment_result},
+	{"permission_decision", bridge_hub_cmd_permission_decision},
+}
+
+bridge_hub_command_handler :: proc(type: string) -> Bridge_Hub_Command_Handler {
+	for route in bridge_hub_command_table do if route.type == type do return route.handler
+	return nil
+}
+
+bridge_hub_cmd_bridge_heartbeat_ack :: proc(conn: ^ws.Connection, text: string) {
 		// H7 cross-bridge reap: the hub tells us which of the instances we reported
 		// active have actually been relaunched on ANOTHER bridge. We hold a stale old
 		// runtime for each, so invalidate its local tokens: the old ham-wrapper then
@@ -1073,75 +1163,41 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 				bridge_runtime_remove_launch(id)
 			}
 		}
-		return
-	}
-	if type == "event_deliver" {
-		bridge_event_deliver_handle(conn, text)
-		return
-	}
-	if type == "bot_deliver" {
+}
+
+bridge_hub_cmd_bot_deliver :: proc(conn: ^ws.Connection, text: string) {
 		result := bridge_bot_handle_deliver(text)
 		defer delete(result)
 		_ = bridge_hub_send(conn, result)
-		return
-	}
-	if type == "bot_delivery_report_ack" {
+}
+
+bridge_hub_cmd_bot_delivery_report_ack :: proc(conn: ^ws.Connection, text: string) {
 		bridge_bot_handle_report_ack(text)
-		return
-	}
-	if type == "agent_instance_status_ack" {
+}
+
+bridge_hub_cmd_agent_instance_status_ack :: proc(conn: ^ws.Connection, text: string) {
 		// The hub acks every agent status report; the bridge relies on periodic
 		// re-reports rather than acks, so this is deliberately a no-op.
-		return
-	}
-	if type == "protocol_error" {
+}
+
+bridge_hub_cmd_protocol_error :: proc(conn: ^ws.Connection, text: string) {
 		// The hub refused a frame it could not process (REQ-ERR-PROTO-A). Never
 		// answered, so two peers cannot bounce refusals; logged for protocol drift.
 		werr, _ := contracts.wire_error_parse(text, context.temp_allocator)
 		frame_type := extract_json_string(text, "frame_type", "", context.temp_allocator)
 		fmt.println("bridge hub runtime: hub refused frame", frame_type, contracts.error_code_string(werr.code), werr.cause)
-		return
-	}
-	if type == "connection_replaced" {
+}
+
+bridge_hub_cmd_connection_replaced :: proc(conn: ^ws.Connection, text: string) {
 		backoff_s, first := bridge_hub_note_connection_replaced()
 		if !first do return
 		reason := extract_json_string(text, "reason", "unknown")
 		defer delete(reason)
 		fmt.printfln("bridge hub runtime: connection replaced by a newer connection for this bridge id (reason=%s); another bridge process may be running with the same identity — backing off %ds", reason, backoff_s)
 		blog_warn(.hub_connection_replaced, blog_sym(.reason, blog_replaced_reason(reason)), blog_int(.duration_ms, i64(backoff_s) * 1000))
-		return
-	}
-	if type == "bridge_uninstall" {
-		bridge_hub_handle_uninstall_command(conn, text)
-		return
-	}
-	if type == "bridge_update" {
-		bridge_hub_handle_update_command(conn, text)
-		return
-	}
-	if type == "auto_update_config" {
-		bridge_auto_update_handle_config(conn, text)
-		return
-	}
-	if type == "provider_extension_install" {
-		bridge_hub_handle_extension_install_command(conn, text)
-		return
-	}
-	if type == "install_acp_adapter" { acp_adapter_handle_install(conn, text); return }
-	if type == "provider_profile_op" {
-		bridge_hub_handle_provider_profile_op(conn, text)
-		return
-	}
-	if type == "task_chain_search" {
-		bridge_task_chain_search_handle_command(conn, text)
-		return
-	}
-	if type == "context_window_op" {
-		bridge_hub_handle_context_window_op(conn, text)
-		return
-	}
-	if type == "mcp_transform" {bridge_mcp_transform(conn,text);return}
-	if type == "set_telemetry" {
+}
+
+bridge_hub_cmd_set_telemetry :: proc(conn: ^ws.Connection, text: string) {
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
 		enabled_str := extract_json_string(text, "enabled", "")
@@ -1167,19 +1223,15 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
-		return
-	}
-	if type == "validate_project_path" {
+}
+
+bridge_hub_cmd_validate_project_path :: proc(conn: ^ws.Connection, text: string) {
 		result := bridge_project_path_validation_result_json(text, use_cache = false)
 		defer delete(result)
 		_ = bridge_hub_send(conn, result)
-		return
-	}
-	if type == contracts.START_AGENT_FRAME {
-		bridge_hub_handle_start_agent(conn, text)
-		return
-	}
-	if type == "launch_agent" {
+}
+
+bridge_hub_cmd_launch_agent :: proc(conn: ^ws.Connection, text: string) {
 		fmt.println("bridge hub runtime command launch_agent")
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
@@ -1213,9 +1265,9 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 		if !ok do fmt.println("bridge launch_agent failed", detail, bridge_error_string(launch_err))
 		bridge_runtime_cache_command(command_id, final)
 		_ = bridge_start_send_proc(conn, final)
-		return
-	}
-	if type == "launch_provider_test" {
+}
+
+bridge_hub_cmd_launch_provider_test :: proc(conn: ^ws.Connection, text: string) {
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
 		if cached, ok := bridge_runtime_cached_command(command_id); ok { _ = bridge_hub_send(conn, cached); return }
@@ -1233,16 +1285,16 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 		defer delete(final)
 		bridge_runtime_cache_command(command_id, final)
 		_ = bridge_hub_send(conn, final)
-		return
-	}
-	if type == "stop_agent" {
+}
+
+bridge_hub_cmd_stop_agent :: proc(conn: ^ws.Connection, text: string) {
 		fmt.println("bridge hub runtime command stop_agent")
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
 		previous_op := bridge_runtime_transition_op_id
 		bridge_runtime_transition_op_id = command_id
 		defer bridge_runtime_transition_op_id = previous_op
-		if cached, ok := bridge_runtime_cached_command(command_id); ok && !bridge_failed_fenced_stop_retry(type, text, cached) { _ = bridge_hub_send(conn, cached); return }
+		if cached, ok := bridge_runtime_cached_command(command_id); ok && !bridge_failed_fenced_stop_retry("stop_agent", text, cached) { _ = bridge_hub_send(conn, cached); return }
 		accepted := bridge_command_result_json(command_id, "accepted", "")
 		defer delete(accepted)
 		bridge_runtime_cache_command(command_id, accepted)
@@ -1278,17 +1330,43 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 		bridge_runtime_cache_command(command_id, final)
 		_ = bridge_hub_send(conn, final)
 		_ = bridge_hub_send(conn, st_json)
-		return
-	}
-	if type == contracts.ACP_SEND_NOW_BATCH_COMMAND || type == contracts.ACP_INPUTS_READ_COMMAND {
-		bridge_acp_delivery_command(conn, type, text)
-		return
-	}
-	if type == "notify_agent_message" {
+}
+
+bridge_hub_cmd_acp_send_now_batch_command :: proc(conn: ^ws.Connection, text: string) {
+	bridge_runtime_delivery_command(conn, contracts.ACP_SEND_NOW_BATCH_COMMAND, text)
+}
+
+bridge_hub_cmd_acp_inputs_read_command :: proc(conn: ^ws.Connection, text: string) {
+	bridge_runtime_delivery_command(conn, contracts.ACP_INPUTS_READ_COMMAND, text)
+}
+
+// bridge_notify_stale_launch_reply answers a re-admission notice that names a
+// launch this bridge is no longer running (a relaunch or bridge restart raced
+// it). It is a typed FAILED result: bridge_command_result_json asserts on
+// "failed", which aborted the whole bridge (Mundus, 2026-11-29 07:44 UTC).
+bridge_notify_stale_launch_reply :: proc(command_id: string) -> string {
+	return bridge_command_failed_json(command_id, contracts.wire_error(.Conflict, "stale_launch", "notice targets a launch this bridge is not running"), "")
+}
+
+bridge_hub_cmd_notify_agent_message :: proc(conn: ^ws.Connection, text: string) {
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
 		instance_id := extract_json_string(text, "agent_instance_id", "")
 		defer delete(instance_id)
+		// A re-admission from a ready callback belongs to that launch only.
+		expected_epoch := extract_json_string(text, "expected_launch_epoch", "")
+		defer delete(expected_epoch)
+		if expected_epoch != "" {
+			launch, live := bridge_runtime_get_launch(instance_id)
+			if !live || launch.launch_epoch != expected_epoch {
+				if command_id != "" {
+					reply := bridge_notify_stale_launch_reply(command_id)
+					defer delete(reply)
+					_ = bridge_hub_send(conn,reply)
+				}
+				return
+			}
+		}
 		// Deliver the notice directly to the agent via the daemon (host.input+Enter).
 		sender_dn := extract_json_string(text, "sender_display_name", "")
 		defer delete(sender_dn)
@@ -1299,16 +1377,21 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 		sender := sender_dn if sender_dn != "" else sender_id
 		// T6: during a context rollover the notice (which presses ESC) would
 		// interrupt the handoff; queue it until readiness or bounded stall recovery.
-		ok := bridge_rollover_queue_notice(instance_id, sender) || bridge_pty_host_deliver_to_agent(instance_id, "message", sender, "", "")
+		message_id := extract_json_string(text, "message_id", "")
+		defer delete(message_id)
+		notice := bridge_pty_host_message_notice(sender)
+		defer delete(notice)
+		ok := bridge_rollover_queue_notice(instance_id, sender) ||
+			bridge_runtime_submit(instance_id, {kind = .User_Message, id = message_id, text = notice, hub_message = true})
 		if !ok do fmt.println("bridge notification pending/no-agent-subscription", instance_id, command_id)
 		if command_id != "" {
 			res := bridge_command_result_json(command_id, "succeeded" if ok else "accepted", "")
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
-		return
-	}
-	if type == "notify_task_nudge" {
+}
+
+bridge_hub_cmd_notify_task_nudge :: proc(conn: ^ws.Connection, text: string) {
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
 		instance_id := extract_json_string(text, "agent_instance_id", "")
@@ -1328,18 +1411,18 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 		defer delete(task_title)
 		origin := extract_json_string(text, "origin", "")
 		defer delete(origin)
-		interrupt := extract_json_bool(text, "interrupt", false) || origin == "pausing" || origin == "finishing"
+		// The hub's interrupt flag (pausing/finishing) is no longer honoured:
+		// task notices never interrupt a busy agent (CONTRACT-07).
 		notice_task := extract_json_string(text, "notice_task_id", task_id); defer delete(notice_task)
 		expected_state := extract_json_string(text, "expected_state", ""); defer delete(expected_state)
 		line := bridge_pty_host_task_nudge_line(task_id, target_role, human_message, task_title); defer delete(line)
 		ok := false
-		if bridge_should_debounce_nudge(instance_id, notice_task, origin, expected_state, line, interrupt, record = false) {
+		if bridge_should_debounce_nudge(instance_id, notice_task, origin, expected_state, line, record = false) {
 			ok = true
 		} else {
-			now := bridge_runtime_now_ms()
-			ok = bridge_task_notice_enqueue({instance = instance_id, task = notice_task, expected_state = expected_state,
-				origin = origin, text = line, interrupt = interrupt, queued_ms = now, due_ms = now+BRIDGE_TASK_NOTICE_WINDOW_MS})
-			if ok do _ = bridge_should_debounce_nudge(instance_id, notice_task, origin, expected_state, line, interrupt)
+			ok = bridge_task_notice_enqueue(instance_id, {kind = .Notification, id = command_id, text = line, key = notice_task,
+				origin = origin, wake = true, task = notice_task, expected_state = expected_state})
+			if ok do _ = bridge_should_debounce_nudge(instance_id, notice_task, origin, expected_state, line)
 		}
 		if !ok do fmt.println("bridge notify_task_nudge pending/no-agent-subscription", instance_id, command_id)
 		if command_id != "" {
@@ -1347,9 +1430,9 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
-		return
-	}
-	if type == "notify_shell_run" {
+}
+
+bridge_hub_cmd_notify_shell_run :: proc(conn: ^ws.Connection, text: string) {
 		// REQ-SHELL-5 §1 — a BACKGROUND run of this agent's has finished or been killed.
 		//
 		// Delivered over the SAME gated path as notify_title_nudge: push the notice to a
@@ -1374,30 +1457,16 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 		notice := bridge_shell_run_notice(session_id, status, exit_code)
 		defer delete(notice)
 		fmt.println("bridge hub runtime command notify_shell_run", instance_id, session_id, status)
-		if socket, sok := bridge_pty_host_ensure_daemon(); sok || bridge_runtime_is_acp(instance_id) {
-			ok := false
-			if bridge_runtime_is_acp(instance_id) {
-				ok = acp_runtime_deliver(instance_id, notice, command_id, acp_inbox_lane("shell_run"), session_id, "shell_run")
-			} else {
-				ok = bridge_pty_host_deliver_notice(socket, instance_id, notice)
-			}
-			if command_id != "" {
-				res := bridge_command_result_json(command_id, "succeeded" if ok else "accepted", "")
-				defer delete(res)
-				_ = bridge_hub_send(conn, res)
-			}
-			return
-		}
-		ok := bridge_task_status_notify_wake_local(instance_id)
-		if !ok do fmt.println("bridge notify_shell_run pending/no-daemon", instance_id, command_id)
+		ok := bridge_runtime_notify(instance_id, {kind = .Notification, id = command_id, text = notice, key = session_id, origin = "shell_run"})
+		if !ok do fmt.println("bridge notify_shell_run pending/no-runtime", instance_id, command_id)
 		if command_id != "" {
 			res := bridge_command_result_json(command_id, "succeeded" if ok else "accepted", "")
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
-		return
-	}
-	if type == "notify_title_nudge" {
+}
+
+bridge_hub_cmd_notify_title_nudge :: proc(conn: ^ws.Connection, text: string) {
 		// Activity-gated title-nudge (REQ-4,5,6). Delivered over the SAME gated
 		// path as notify_task_nudge: push to a live wrapper, else wake the local
 		// agent so it picks up the nudge on boot. Never a new notifier.
@@ -1409,32 +1478,17 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 		defer delete(message)
 		notice := strings.concatenate({"Nudge: ", message})
 		defer delete(notice)
-		if socket, sok := bridge_pty_host_ensure_daemon(); sok || bridge_runtime_is_acp(instance_id) {
-			ok := false
-			if bridge_runtime_is_acp(instance_id) {
-				plain := bridge_decrypt_embedded_vault_tokens(notice); defer delete(plain)
-				ok = acp_runtime_deliver(instance_id, plain, command_id, acp_inbox_lane("title_nudge"), "title", "title_nudge")
-			} else {
-				ok = bridge_pty_host_deliver_notice(socket, instance_id, notice)
-			}
-			if command_id != "" {
-				res := bridge_command_result_json(command_id, "succeeded" if ok else "accepted", "")
-				defer delete(res)
-				_ = bridge_hub_send(conn, res)
-			}
-			return
-		}
-		// Daemon unavailable: wake the local agent so it picks up the nudge on boot.
-		ok := bridge_task_status_notify_wake_local(instance_id)
-		if !ok do fmt.println("bridge notify_title_nudge pending/no-daemon", instance_id, command_id)
+		// No runtime accepts it here: wake the local agent so it picks up the nudge on boot.
+		ok := bridge_runtime_notify(instance_id, {kind = .Notification, id = command_id, text = notice, key = "title", origin = "title_nudge"})
+		if !ok do fmt.println("bridge notify_title_nudge pending/no-runtime", instance_id, command_id)
 		if command_id != "" {
 			res := bridge_command_result_json(command_id, "succeeded" if ok else "accepted", "")
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
-		return
-	}
-	if type == "task_status_changed_notify" {
+}
+
+bridge_hub_cmd_task_status_changed_notify :: proc(conn: ^ws.Connection, text: string) {
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
 		task_id := extract_json_string(text, "task_id", "")
@@ -1514,15 +1568,8 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 				// lives here. Deliver straight to the local agent via the daemon;
 				// otherwise wake the local agent (coalesced) so it can pick up the work
 				// on boot. Targets not local to this bridge are ignored.
-				pushed := false
-				if bridge_runtime_is_acp(inst) {
-					notice := bridge_pty_host_task_nudge_line(task_id, "participant", human_message); defer delete(notice)
-					plain := bridge_decrypt_embedded_vault_tokens(notice); defer delete(plain)
-					pushed = acp_runtime_deliver(inst, plain, command_id, .Batch, task_id, new_status)
-				} else {
-					pushed = bridge_pty_host_deliver_to_agent(inst, "task_nudge", "", task_id, "participant", human_message)
-				}
-				if pushed {
+				notice := bridge_pty_host_task_nudge_line(task_id, "participant", human_message); defer delete(notice)
+				if bridge_runtime_submit(inst, {kind = .Notification, id = command_id, text = notice, key = task_id, origin = new_status}) {
 					delivered += 1
 					continue
 				}
@@ -1549,65 +1596,14 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
-		return
-	}
-	if type == "capture_agent_pane" {
-		bridge_hub_handle_pane_capture_command(conn, text)
-		return
-	}
-	if type == "get_agent_pane" {
-		bridge_hub_handle_get_agent_pane(conn, text)
-		return
-	}
-	if type == "wake_agent" {
-		bridge_hub_handle_wake_agent(conn, text)
-		return
-	}
-	if type == "get_shell_output" {
-		bridge_hub_handle_get_shell_output(conn, text)
-		return
-	}
-	if type == "agent_pty_input" {
-		bridge_hub_handle_agent_pty_input(conn, text)
-		return
-	}
-	if type == "agent_pty_resize" {
-		bridge_hub_handle_agent_pty_resize(conn, text)
-		return
-	}
-	if type == "shell_pty_input" {
-		bridge_hub_handle_shell_pty_input(conn, text)
-		return
-	}
-	if type == "shell_pty_resize" {
-		bridge_hub_handle_shell_pty_resize(conn, text)
-		return
-	}
-	if type == "shell_stream_attach" {
-		bridge_hub_handle_shell_stream_attach(conn, text)
-		return
-	}
-	if type == "shell_stream_detach" {
-		bridge_hub_handle_shell_stream_detach(conn, text)
-		return
-	}
-	if type == "tool_stream_batch" {
-        bridge_tool_live_handle_batch(conn, text)
-        return
-    }
-    if type == "tool_stream_attach" || type == "tool_stream_detach" {
-		bridge_tool_live_handle_subscription(conn, text)
-		return
-	}
-	if type == "shell_start" {
-		bridge_hub_handle_shell_start(conn, text)
-		return
-	}
-	if type == "shell_background" {
+}
+
+
+bridge_hub_cmd_shell_background :: proc(conn: ^ws.Connection, text: string) {
 		bridge_hub_handle_shell_background(text)
-		return
-	}
-	if type == "shell_kill" {
+}
+
+bridge_hub_cmd_shell_kill :: proc(conn: ^ws.Connection, text: string) {
 		bridge_hub_handle_shell_kill(text)
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
@@ -1617,59 +1613,31 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 			bridge_runtime_cache_command(command_id, final)
 			_ = bridge_hub_send(conn, final)
 		}
-		return
-	}
-	if type == "shell_signal" {
+}
+
+bridge_hub_cmd_shell_signal :: proc(conn: ^ws.Connection, text: string) {
 		bridge_hub_handle_shell_signal(text)
-		return
-	}
-	if type == "shell_restart" {
-		bridge_hub_handle_shell_restart(conn, text)
-		return
-	}
-	if type == "shell_set_port" {
-		bridge_hub_handle_shell_set_port(conn, text)
-		return
-	}
-	if type == "shell_list" {
-		bridge_hub_handle_shell_list(conn, text)
-		return
-	}
-	if type == "shell_logs" {
-		bridge_hub_handle_shell_logs(conn, text)
-		return
-	}
-	if type == "shell_capture" {
-		bridge_hub_handle_shell_capture(conn, text)
-		return
-	}
-	if type == "shell_get_pane" {
-		bridge_hub_handle_shell_get_pane(conn, text)
-		return
-	}
-	if type == "tunnel_open" {
-		bridge_hub_handle_tunnel_open(conn, text)
-		return
-	}
-	if type == "tunnel_data" {
+}
+
+bridge_hub_cmd_tunnel_data :: proc(conn: ^ws.Connection, text: string) {
 		bridge_hub_handle_tunnel_data(text)
-		return
-	}
-	if type == "tunnel_close" {
+}
+
+bridge_hub_cmd_tunnel_close :: proc(conn: ^ws.Connection, text: string) {
 		bridge_hub_handle_tunnel_close(text)
-		return
-	}
-	// REQ-XM-4: hub→bridge frames for streams this bridge ORIGINATED (local_proxy.odin).
-	// Distinct from tunnel_* above, which are streams the hub originated toward us.
-	if type == "proxy_data" {
+}
+
+// REQ-XM-4: hub→bridge frames for streams this bridge ORIGINATED (local_proxy.odin).
+// Distinct from tunnel_* above, which are streams the hub originated toward us.
+bridge_hub_cmd_proxy_data :: proc(conn: ^ws.Connection, text: string) {
 		bridge_hub_handle_proxy_data(text)
-		return
-	}
-	if type == "proxy_close" {
+}
+
+bridge_hub_cmd_proxy_close :: proc(conn: ^ws.Connection, text: string) {
 		bridge_hub_handle_proxy_close(text)
-		return
-	}
-	if type == "bridge_unseal" {
+}
+
+bridge_hub_cmd_bridge_unseal :: proc(conn: ^ws.Connection, text: string) {
 		command_id := bridge_vault_command_id(text)
 		now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
 		ok: bool
@@ -1698,23 +1666,16 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 		// and reporting there would be a no-op the hub would have to filter out.
 		if ok do bridge_hub_send_vault_status(conn)
 		if ok do bridge_task_chain_search_refresh_async()
-		return
-	}
-	if type == "bridge_enrollment_result" {
+}
+
+bridge_hub_cmd_bridge_enrollment_result :: proc(conn: ^ws.Connection, text: string) {
 		// REQ-EA-4: the hub's verdict on an atomic enrollment this process acked.
 		bridge_enroll_atomic_on_result(text)
-		return
-	}
-	if type == "permission_decision" {
+}
+
+bridge_hub_cmd_permission_decision :: proc(conn: ^ws.Connection, text: string) {
 		// REQ-EXT-PERM-1: a user's allow/deny for a pending agent.extension.permission.
 		_ = bridge_ext_permission_handle_decision_frame(text)
-		return
-	}
-	if bridge_session_projects_handle_command(conn, type, text) do return
-	if bridge_fs_handle_command(conn, type, text) do return
-	if bridge_vcs_handle_command(conn, type, text) do return
-	if bridge_taskv2_handle_command(conn, type, text) do return
-	if bridge_lsp_handle_command(conn, type, text) do return
 }
 
 bridge_update_progress_json :: proc(command_id, bridge_id, stage: string, progress_percent: int, message: string) -> string {
@@ -2717,14 +2678,9 @@ bridge_wake_nudge_live_child :: proc(instance_id, task_id, role, lease_id: strin
 	}
 	line := bridge_wake_nudge_line(lease_id, task_id, role)
 	defer delete(line)
-	delivered := false
-	if bridge_runtime_is_acp(instance_id) {
-		now := bridge_runtime_now_ms()
-		delivered = bridge_task_notice_enqueue({instance = instance_id, task = task_id, origin = "lease_wake",
-			text = line, queued_ms = now, due_ms = now})
-	} else {
-		delivered = bridge_pty_host_deliver_line(socket, instance_id, line)
-	}
+	// The instance's durable inbox hands the line to the agent at its next
+	// idle; a lease wake never interrupts a busy agent.
+	delivered := bridge_task_notice_enqueue(instance_id, {kind = .Notification, text = line, key = task_id, origin = "lease_wake", wake = true, task = task_id})
 	if !delivered {
 		fmt.eprintln("bridge wake_agent: nudge delivery failed for live instance", instance_id)
 		return .Delivery_Failed
@@ -2814,6 +2770,12 @@ bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, 
 	return strings.to_string(b)
 }
 
+// bridge_launch_supersedes_local_generation: the launch names a newer startup
+// generation than the one this bridge launched (and still records) locally.
+bridge_launch_supersedes_local_generation :: proc(launch_run_count, local_run_count: int) -> bool {
+	return local_run_count > 0 && launch_run_count > local_run_count
+}
+
 // bridge_runtime_launch_agent launches (or confirms) the instance named in a
 // launch_agent command. On failure `err` carries the typed code + class so callers
 // decide retry/park/fail from the class, never from the `detail` text.
@@ -2833,6 +2795,10 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	launch_epoch := extract_json_string(command_json, "launch_epoch", "")
 	run_count, _ := bridge_provider_json_extract_int(command_json, "run_count")
 	defer delete(launch_epoch)
+	// A force stop that overtook this launch already reported the run stopped.
+	if run_count > 0 && run_count <= bridge_agent_revoked_through(instance_id) {
+		return false, "this run was force stopped on the bridge; use force restart to open a newer run", bridge_error(.agent_launch_failed, .denied)
+	}
 	instance_token := extract_json_string(command_json, "instance_token", "")
 	defer delete(instance_token)
 	requested_transport := extract_json_string(command_json, "effective_transport", "pty")
@@ -2845,7 +2811,11 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	// A duplicate wake must preserve an already-live child and its local token;
 	// delayed commands must never replace a newer launch or undo its stop.
 	idle_restart := false
-	if run_count > 0 && ((launch_epoch == "" && requested_transport != "acp") || bot_delivery) {
+	// The runtime for the requested transport; nil when this bridge has none.
+	runtimes := bridge_agent_runtime_list()
+	requested_runtime := bridge_runtime_lookup(runtimes[:], requested_transport)
+	explicit_epoch := contracts.runtime_transport_capabilities(requested_transport).explicit_launch_epoch
+	if run_count > 0 && ((launch_epoch == "" && !explicit_epoch) || bot_delivery) {
 		current := bridge_agent_instance_run_count(instance_id)
 		if run_count < current do return false, "superseded startup generation", bridge_error(.agent_launch_failed, .denied)
 		if run_count == current {
@@ -2860,7 +2830,7 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 				if assertion == "" do return false, "startup generation was revoked", bridge_error(.agent_launch_failed, .denied)
 				if stopped do return false, "startup generation was stopped", bridge_error(.agent_launch_failed, .denied)
 			}
-			if !idle_restart && launch_epoch == "" && requested_transport != "acp" {
+			if !idle_restart && launch_epoch == "" && !explicit_epoch {
 				socket, daemon_ok := bridge_pty_host_ensure_daemon()
 				if !daemon_ok do return false, "ham-pty-host daemon unavailable", bridge_error(.pty_host_unreachable)
 				confirmed, queried := bridge_startup_confirm_spawned(socket, instance_id, run_count)
@@ -2869,12 +2839,12 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 			}
 		}
 	}
-	if requested_transport == "acp" && !idle_restart {
+	if requested_runtime != nil && requested_runtime.retry_launch != nil && !idle_restart {
 		if run_count > 0 && run_count < bridge_agent_instance_run_count(instance_id) do return false, "superseded startup generation", bridge_error(.agent_launch_failed, .denied)
 		retry_provider := extract_json_string(command_json, "provider", "")
         retry_profile := extract_json_string(command_json, "provider_profile", "")
         defer { delete(retry_provider); delete(retry_profile) }
-        if handled, retry_ok := acp_runtime_retry_launch(instance_id, launch_epoch, run_count, retry_provider, retry_profile); handled {
+        if handled, retry_ok := requested_runtime.retry_launch(instance_id, launch_epoch, run_count, retry_provider, retry_profile); handled {
 			if retry_ok do return true, "", {}
 			return false, "acp_pipe_lost", bridge_error(.agent_launch_failed, .denied)
 		}
@@ -2904,7 +2874,7 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 			if !bridge_pty_host_close(socket, instance_id) {
 				return false, "cannot confirm the previous process exited", bridge_error(.agent_launch_failed, .replaced)
 			}
-			if bridge_runtime_is_acp(instance_id) do acp_runtime_detach(instance_id)
+			bridge_runtime_release(instance_id)
 		}
 	}
 	if launch_epoch != "" {
@@ -2915,6 +2885,16 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 		registered, alive := false, false
 		for agent in existing.agents do if agent.instance_id == instance_id { registered = true; alive = agent.alive; break }
 		pty_host_reply_delete(existing)
+		// A launch for a strictly newer generation than this bridge's own record is
+		// the Hub's committed replacement (restart). Close the older child (alive or
+		// exited) under the same lifecycle lock as the spawn instead of treating it
+		// as a duplicate of the live launch; a delayed or duplicate command never has
+		// a newer run, and automatic wakes were already refused above for a live one.
+		if registered && bridge_launch_supersedes_local_generation(run_count, bridge_agent_instance_run_count(instance_id)) {
+			if !bridge_pty_host_close(socket, instance_id) do return false, "cannot confirm the previous process exited", bridge_error(.agent_launch_failed, .replaced)
+			bridge_runtime_release(instance_id)
+			registered = false
+		}
 		if registered {
 			assertion := bridge_agent_instance_assertion(instance_id)
 			defer delete(assertion)
@@ -2984,15 +2964,15 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	defer delete(provider_profile)
 	// T6: the chain coordinator is alerted when a context rollover stalls.
 	bridge_rollover_note_launch(instance_id, descriptor.coordinator_id)
-	transport := extract_json_string(command_json, "effective_transport", "pty")
-	defer delete(transport)
-	if transport == "acp" {
-		etag := extract_json_string(command_json, "catalog_etag", "")
-		defer delete(etag)
-		return acp_runtime_launch(command_id, instance_id, launch_epoch, etag, run_dir, endpoint, provider, model, agent_issue.plaintext_token, permission_mode, provider_profile)
-	}
-	if transport != "pty" do return false, "unsupported_runtime_transport", bridge_error(.agent_launch_failed, .unsupported)
-	return bridge_runtime_launch_agent_pty_host(command_id, instance_id, run_dir, endpoint, provider, model, agent_issue.plaintext_token, descriptor.display_name, 0, descriptor.project_path, permission_mode, provider_profile)
+	if requested_runtime == nil || requested_runtime.launch == nil do return false, "unsupported_runtime_transport", bridge_error(.agent_launch_failed, .unsupported)
+	etag := extract_json_string(command_json, "catalog_etag", "")
+	defer delete(etag)
+	return requested_runtime.launch({
+		command_id = command_id, instance_id = instance_id, launch_epoch = launch_epoch, catalog_etag = etag,
+		run_dir = run_dir, endpoint = endpoint, provider = provider, model = model, agent_token = agent_issue.plaintext_token,
+		display_name = descriptor.display_name, project_path = descriptor.project_path, permission_mode = permission_mode,
+		provider_profile = provider_profile,
+	})
 }
 
 bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) -> (ok: bool, detail: string, err: Bridge_Error) {
@@ -3033,7 +3013,7 @@ bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) ->
 bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, endpoint, provider, model, agent_token, display_name: string, timeout_seconds: u64, project_path: string = "", permission_mode: string = "", provider_profile: string = "") -> (ok: bool, detail: string, err: Bridge_Error) {
     // A previous ACP child may already be dead while its driver still owns
     // routing. Join that owner before changing transport or spawning a PTY.
-    if bridge_runtime_is_acp(instance_id) do acp_runtime_detach(instance_id)
+    bridge_runtime_release(instance_id)
 	// T2b: the context window is resolved per launch from provider + model
 	// (override > shipped config > default); never detected from the provider.
 	bridge_ext_note_launch(instance_id, provider, model, provider_profile)
@@ -3142,10 +3122,7 @@ bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_
 	// running/starting (see bridge_runtime_note_activity_signal).
 	bridge_runtime_mark_stop_intent(instance_id)
 	bridge_runtime_set_status(instance_id, "stopping", "idle")
-	if bridge_runtime_is_acp(instance_id) {
-		acp_runtime_command(instance_id, "stop")
-		acp_runtime_detach(instance_id)
-	}
+	bridge_runtime_stop(instance_id)
 	// Wrapper-free: the bridge closes the instance on the ham-pty-host daemon
 	// directly (SIGTERM->SIGKILL + unregister). Token invalidation below is still
 	// done for defense-in-depth.
@@ -3386,9 +3363,17 @@ bridge_runtime_stop_or_restore_unlocked :: proc(instance_id: string, force: bool
 	if had_prior && prior_runtime != "" && prior_runtime != "stopping" {
 		runtime_status, activity = prior_runtime, prior_activity
 	}
-	bridge_runtime_clear_stop_intent(instance_id)
-	bridge_runtime_set_status(instance_id, runtime_status, activity, .stop_unconfirmed_restore)
+	bridge_runtime_restore_status(instance_id, runtime_status, activity)
 	return false, strings.clone(runtime_status)
+}
+
+// Put back the status an unconfirmed stop replaced. The status registry keeps
+// the strings it is given, so it gets its own copies: the caller frees its
+// snapshot.
+bridge_runtime_restore_status :: proc(instance_id, runtime_status, activity: string) {
+	bridge_runtime_clear_stop_intent(instance_id)
+	heap := runtime.heap_allocator()
+	bridge_runtime_set_status(instance_id, strings.clone(runtime_status, heap), strings.clone(activity, heap), .stop_unconfirmed_restore)
 }
 
 // bridge_runtime_status_snapshot returns an instance's current statuses (owned clones).
@@ -3601,7 +3586,7 @@ bridge_runtime_set_status_with_source_locked :: proc(instance_id, runtime_status
 			}
 			bridge_runtime_log_transition(instance_id, old_runtime, runtime_status, source, reason, loc)
 			activity_changed := accept_activity && inst.activity_status != activity_status
-			if inst.runtime_transport == "acp" && (activity_changed || (!accept_activity && activity_status != "" && inst.activity_status != activity_status)) {
+			if contracts.runtime_transport_capabilities(inst.runtime_transport).owns_activity && (activity_changed || (!accept_activity && activity_status != "" && inst.activity_status != activity_status)) {
 				// Only bounded state labels and identity: never prompt/tool payloads.
 				fmt.eprintfln("ACP_ACTIVITY instance=%q source=%q previous=%q requested=%q accepted=%t", instance_id, activity_source, inst.activity_status, activity_status, accept_activity)
 			}
@@ -3611,6 +3596,8 @@ bridge_runtime_set_status_with_source_locked :: proc(instance_id, runtime_status
 				inst.runtime_status = runtime_status
 				if runtime_changed do inst.runtime_reason = reason
 				if runtime_changed && reason != .pty_child_exited do inst.process_exit = {}
+				// Turn events for the runtime interface (runtime_iface.odin).
+				if activity_changed do bridge_runtime_emit_activity(instance_id, inst.activity_status, activity_status)
 				if accept_activity do inst.activity_status = activity_status
 			}
 			// Independent lifecycle and screen-derived transitions reach the hub
@@ -3622,6 +3609,7 @@ bridge_runtime_set_status_with_source_locked :: proc(instance_id, runtime_status
             if (runtime_changed || activity_changed) && !strings.contains(activity_source, "extension") do bridge_runtime_enqueue_status_push_locked(instance_id)
 			if accept_activity {
 				inst.activity_source = strings.clone(activity_source)
+				inst.activity_source_kind = bridge_activity_source_kind(activity_source)
 				inst.activity_updated_unix_ms = now
 			}
 			if touch_seen || inst.last_seen_unix_ms == 0 do inst.last_seen_unix_ms = now
@@ -3654,7 +3642,7 @@ bridge_runtime_set_status_with_source_locked :: proc(instance_id, runtime_status
 	// even if direct agent-actions (like repeated start-success) advanced the DB.
 	if runtime_status == "failed" do return // no prior generation to bind to a process exit
 	if bridge_runtime_instances == nil do bridge_runtime_instances = make([dynamic]Bridge_Runtime_Instance)
-	append(&bridge_runtime_instances, Bridge_Runtime_Instance{agent_instance_id = strings.clone(instance_id), state_seq = bridge_runtime_next_state_seq(0, now), runtime_status = strings.clone(runtime_status), runtime_reason = reason, activity_status = strings.clone(activity_status), activity_source = strings.clone(activity_source), activity_updated_unix_ms = now, last_seen_unix_ms = now, start_deadline_unix_ms = deadline, start_success_seen = seen, pty_process_alive = (runtime_status == "running")})
+	append(&bridge_runtime_instances, Bridge_Runtime_Instance{agent_instance_id = strings.clone(instance_id), state_seq = bridge_runtime_next_state_seq(0, now), runtime_status = strings.clone(runtime_status), runtime_reason = reason, activity_status = strings.clone(activity_status), activity_source = strings.clone(activity_source), activity_source_kind = bridge_activity_source_kind(activity_source), activity_updated_unix_ms = now, last_seen_unix_ms = now, start_deadline_unix_ms = deadline, start_success_seen = seen, pty_process_alive = (runtime_status == "running")})
 	bridge_runtime_log_transition(instance_id, "", runtime_status, source, reason, loc)
 	if !strings.contains(activity_source, "extension") do bridge_runtime_enqueue_status_push_locked(instance_id)
 }
@@ -3667,11 +3655,12 @@ bridge_runtime_next_state_seq :: proc(current: int, now: i64) -> int {
 
 bridge_runtime_accept_activity_update :: proc(inst: ^Bridge_Runtime_Instance, source: string, now: i64) -> bool {
 	if inst == nil do return true
-	// ACP session/prompt results own turn boundaries. Native hooks, delayed
-	// thought/tool updates and relay workers can arrive after a result or before
-	// it finishes; their PTY heuristics must not replace the dispatcher's state.
-	// Forced lifecycle transitions still bypass this arbitration above.
-	if inst.runtime_transport == "acp" && source != "acp" do return false
+	// A runtime that owns activity (ACP session/prompt results) owns turn
+	// boundaries. Native hooks, delayed thought/tool updates and relay workers
+	// can arrive after a result or before it finishes; their PTY heuristics must
+	// not replace the dispatcher's state. Forced lifecycle transitions still
+	// bypass this arbitration above.
+	if contracts.runtime_transport_capabilities(inst.runtime_transport).owns_activity && bridge_activity_source_kind(source) != .ACP do return false
 	current_rank := bridge_runtime_activity_source_rank(inst.activity_source)
 	new_rank := bridge_runtime_activity_source_rank(source)
 	if current_rank <= 0 || new_rank >= current_rank do return true
@@ -3681,28 +3670,62 @@ bridge_runtime_accept_activity_update :: proc(inst: ^Bridge_Runtime_Instance, so
 	return now - inst.activity_updated_unix_ms > ttl
 }
 
+// Where an activity report came from. Parsed once from the reporter's source
+// label (bridge_activity_source_kind); ranking and the PTY runtime's trusted
+// idle decide on the kind, never on the label text.
+Bridge_Activity_Source :: enum u8 {
+	Other,
+	Bridge,          // lifecycle defaults set by the bridge itself
+	Wrapper,         // legacy wrapper liveness signal
+	Pane_Diff,       // harness-agnostic screen activity detector
+	Permission_Gate, // waiting on a blocking approval
+	Extension,       // a provider's native hooks (<provider>_extension)
+	ACP,             // ACP session/prompt results
+}
+
+// The ACP runtime's activity reports carry this label (acp_*.odin).
+BRIDGE_ACTIVITY_SOURCE_ACP :: "acp"
+
+bridge_activity_source_kind :: proc(source: string) -> Bridge_Activity_Source {
+	if source == BRIDGE_ACTIVITY_SOURCE_ACP do return .ACP
+	s := strings.to_lower(strings.trim_space(source), context.temp_allocator)
+	if strings.contains(s, "extension") do return .Extension
+	switch s {
+	case "pane_diff": return .Pane_Diff
+	case "permission_gate": return .Permission_Gate
+	case "wrapper": return .Wrapper
+	case "bridge": return .Bridge
+	}
+	return .Other
+}
+
 bridge_runtime_activity_source_rank :: proc(source: string) -> int {
-	if source == "acp" do return 80
-	s := strings.to_lower(strings.trim_space(source))
-	defer delete(s)
-	// NOTE: the pi_extension==100 fast-path was REMOVED with the pi activity
-	// extension (task_18d129291c6a455d). It was the high-priority source that
-	// suppressed a correct pane_diff 'idle' (the stuck 'working · settling' bug).
-	// A native harness extension (e.g. antigravity) still ranks via the generic
-	// contains("extension")=>80 branch below.
-	if strings.contains(s, "extension") do return 80
-	// Harness-agnostic tmux pane-capture detector: now the primary activity source
-	// for every provider.
-	if s == "pane_diff" do return 40
-	// Permission gate (waiting_user while a blocking approval is outstanding, then
-	// active on resolve). Ranked EQUAL to pane_diff on purpose: equal ranks always
-	// accept (new_rank >= current_rank), so the gate's waiting_user shows
-	// immediately AND the next pane_diff cycle can override it right after the gate
-	// resolves — a higher rank would recreate a mini stuck-suppression until TTL.
-	if s == "permission_gate" do return 40
-	if s == "wrapper" do return 10
-	if s == "bridge" do return 5
+	switch bridge_activity_source_kind(source) {
+	case .ACP: return 80
+	// A native harness extension (e.g. antigravity). NOTE: the pi_extension==100
+	// fast-path was REMOVED with the pi activity extension (task_18d129291c6a455d).
+	case .Extension: return 80
+	// Harness-agnostic pane-capture detector: the primary activity source for
+	// every provider.
+	case .Pane_Diff: return 40
+	// Permission gate: ranked EQUAL to pane_diff on purpose, so the gate's
+	// waiting_user shows immediately AND the next pane_diff cycle can override
+	// it right after the gate resolves.
+	case .Permission_Gate: return 40
+	case .Wrapper: return 10
+	case .Bridge: return 5
+	case .Other: return 1
+	}
 	return 1
+}
+
+// bridge_activity_source_trusted_idle: an idle from these kinds means the turn
+// is over. Hooks outrank pane diff in the arbitration, so the arbitrated status
+// is hooks first with pane diff as the fallback. A lifecycle default, a wrapper
+// signal or a pending permission prompt is not a trusted idle (typing into an
+// approval prompt would answer it).
+bridge_activity_source_trusted_idle :: proc(kind: Bridge_Activity_Source) -> bool {
+	return kind == .Extension || kind == .Pane_Diff
 }
 
 // The result is borrowed (canonical literal or request-temp normalized text).
@@ -3752,12 +3775,6 @@ bridge_runtime_instance_snapshot :: proc(instance_id: string) -> (Bridge_Runtime
 // Caller holds bridge_runtime_mutex. This field is always heap-owned.
 bridge_runtime_replace_acp_error :: proc(inst: ^Bridge_Runtime_Instance, value: string) {
     acp_runtime_replace(&inst.acp_error_code, value)
-}
-
-bridge_runtime_is_acp :: proc(instance: string) -> bool {
-    sync.mutex_lock(&bridge_runtime_mutex); defer sync.mutex_unlock(&bridge_runtime_mutex)
-    for inst in bridge_runtime_instances do if inst.agent_instance_id == instance do return inst.runtime_transport == "acp"
-    return false
 }
 
 // bridge_runtime_touch_liveness refreshes an ACTIVE instance's last_seen without
@@ -4537,6 +4554,7 @@ Bridge_Command_Runtime_Status :: struct {
 	expected_run_count: Maybe(int) `json:"expected_run_count,omitempty"`,
 	expected_process_pid: Maybe(i32) `json:"expected_process_pid,omitempty"`,
 	process_pid: Maybe(i32) `json:"process_pid,omitempty"`,
+	local_run_count: Maybe(int) `json:"local_run_count,omitempty"`,
 }
 
 // Successful stop commands carry the requested generation (-1 for legacy stops).
@@ -4555,6 +4573,20 @@ bridge_stop_confirmed_json :: proc(command_id, instance_id: string, expected_run
 		result.expected_process_pid = expected_pid
 		res.payload.result = result
 	}
+	out, _ := vault.wire_encode(res)
+	return out
+}
+
+bridge_force_reset_json :: proc(command_id, instance_id: string, result: Bridge_Force_Reset) -> string {
+	if !result.ok do return bridge_command_failed_json(command_id, bridge_cause_wire_error(result.cause, result.message), "")
+	res := bridge_command_result_wire(command_id, "succeeded", "stopped")
+	res.ok = true
+	status := Bridge_Command_Runtime_Status{
+		runtime_status = "stopped", outcome = result.outcome, agent_instance_id = instance_id,
+		local_run_count = result.local_run_count,
+	}
+	if result.pid > 0 do status.process_pid = result.pid
+	res.payload.result = status
 	out, _ := vault.wire_encode(res)
 	return out
 }
@@ -4843,7 +4875,7 @@ Bridge_Hello_Wire :: struct {
 // on every hello and on every legacy beat that carries features.
 // heartbeat_metadata_omission tells the hub this Bridge understands the bridge_ready
 // flag of the same name (contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION).
-BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2}
+BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1}
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])

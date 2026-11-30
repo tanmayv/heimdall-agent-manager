@@ -112,6 +112,11 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 		if id := bridge_agent_instance_id(params); id != "" {
 			return Bridge_Agent_Route{kind = .Raw, http_method = .POST, path = route_path("api", "v1", "agent-instances", id, "stop"), send_body = true}
 		}
+	case "agent.agents.instance_force_stop", "agent.agents.instance_force_restart":
+		if id := bridge_agent_instance_id(params); id != "" {
+			verb := "force-stop" if method == "agent.agents.instance_force_stop" else "force-restart"
+			return Bridge_Agent_Route{kind = .Raw, http_method = .POST, path = route_path("api", "v1", "agent-instances", id, verb)}
+		}
 	case "agent.agents.instance_get":
 		if id := bridge_agent_instance_id(params); id != "" {
 			return Bridge_Agent_Route{kind = .Raw, http_method = .GET, path = route_path("api", "v1", "agent-instances", id)}
@@ -335,6 +340,8 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 			return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "chat", "send-to-agent")}
 		}
 		return Bridge_Agent_Route{kind = .Bad_Request, message = "chat send requires --to: `user` for the bound user, or an agent-instance-id"}
+	case "agent.chat.prepare_reply":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "chat", "prepare-reply")}
 	case "agent.chat.read":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "chat", "read")}
 	case "agent.chat.assistant_message":
@@ -428,6 +435,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.agents.instance_list", "agent.agents.new_instance",
 	     "agent.agents.instance_start", "agent.agents.instance_restart",
 	     "agent.agents.instance_stop", "agent.agents.instance_get",
+	     "agent.agents.instance_force_stop", "agent.agents.instance_force_restart",
 	     "agent.agents.instance_reconfigure", "agent.agents.instance_reconfigurations",
 	     "agent.agents.instance_reconfiguration_cancel",
 	     // task-chain + task
@@ -449,7 +457,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     // chat + self/misc
 	     "agent.channel.read", "agent.channel.send", "agent.channel.history",
 	     "agent.events.next", "agent.events.ack", "agent.events.watch", "agent.events.unwatch", "agent.events.subscriptions",
-	     "agent.chat.send", "agent.chat.read", "agent.chat.assistant_message", "agent.chat.previous_context",
+	     "agent.chat.send", "agent.chat.prepare_reply", "agent.chat.read", "agent.chat.assistant_message", "agent.chat.previous_context",
 	     "agent.context.get", "agent.conversation.set_title",
 	     "agent.memory.propose", "agent.memory.list", "agent.memory.show", "agent.memory.content",
 	     "agent.search",

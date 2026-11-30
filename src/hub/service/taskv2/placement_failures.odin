@@ -134,6 +134,14 @@ append_placement_failure :: proc(out: ^[dynamic]Placement_Failure, ctx: ^Match_C
 	append(out, f)
 }
 
+// A stopped instance whose own saved runtime is no longer launchable blocks
+// its agent (it is never replaced); name that runtime, not the placement's.
+append_stale_instance_failure :: proc(out: ^[dynamic]Placement_Failure, ctx: ^Match_Context, task: domain.Task, fleet: domain.Task_Chain_Fleet, scan: Reuse_Scan, phase: string) {
+	inst := scan.stale
+	p := Placement{bridge_id = inst.bridge_id, directory_id = resolve_directory_for_bridge(ctx.dirs, inst.bridge_id), provider = inst.provider, model = inst.model, provider_profile = domain.profile_effective_id(inst.provider, inst.provider_profile)}
+	append_placement_failure(out, ctx, task, fleet, p, phase, "instance_runtime_unavailable", scan.stale_problem, "instance")
+}
+
 // Read-only collection: never launches, resets instances, changes requirements,
 // releases leases or appends task business events.
 collect_placement_failures :: proc(svc: ^Service, ctx: ^Match_Context, task: domain.Task) -> ([]Placement_Failure, domain.Domain_Error) {
@@ -167,8 +175,11 @@ collect_placement_failures :: proc(svc: ^Service, ctx: ^Match_Context, task: dom
 			queued := (!fleet_owns_task(ctx, task, f.agent_id) && placement_target_queued(svc, ctx, f, p)) || (p.directory_id != "" && directory_has_work_lease_ctx(ctx, p.directory_id))
 			// An instance on another bridge can take it (REQ-SCHED-31): the
 			// base placement's problems do not stop the task.
-			if !queued do queued = reuse_scan_has_candidate(reuse_scan(svc, nil, ctx, task, f, placement_restriction(task, f, true), p.bridge_id, domain.LEASE_KIND_WORK, ""))
-			if !queued {
+			scan := reuse_scan(svc, nil, ctx, task, f, placement_restriction(task, f, true), p.bridge_id, domain.LEASE_KIND_WORK, "")
+			if !queued do queued = reuse_scan_has_candidate(scan)
+			if !queued && scan.have_stale {
+				append_stale_instance_failure(&out, ctx, task, f, scan, "work")
+			} else if !queued {
 				if reason, message := placement_problem(svc, ctx, p, resolved, f.agent_id); reason != "" {
 					append_placement_failure(&out, ctx, task, f, p, "work", reason, message)
 				}
@@ -186,7 +197,11 @@ collect_placement_failures :: proc(svc: ^Service, ctx: ^Match_Context, task: dom
 			if has_row && f.paused do continue
 			p, resolved := resolve_placement(ctx, task, f, false)
 			if has_row && placement_target_queued(svc, ctx, f, p) do continue
-			if has_row && reuse_scan_has_candidate(reuse_scan(svc, nil, ctx, task, f, placement_restriction(task, f, false), p.bridge_id, domain.LEASE_KIND_REVIEW, "")) do continue
+			if has_row {
+				scan := reuse_scan(svc, nil, ctx, task, f, placement_restriction(task, f, false), p.bridge_id, domain.LEASE_KIND_REVIEW, "")
+				if reuse_scan_has_candidate(scan) do continue
+				if scan.have_stale { append_stale_instance_failure(&out, ctx, task, f, scan, "review"); continue }
+			}
 			reason, message := placement_problem(svc, ctx, p, resolved, f.agent_id)
 			if !has_row { p = {}; reason, message = "reviewer_missing", "the reviewer has no row in the chain fleet" }
 			if reason == "" do continue

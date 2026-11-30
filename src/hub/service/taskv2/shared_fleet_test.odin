@@ -53,12 +53,60 @@ test_shared_fleet_resolution_dispatch_pins_and_legacy_transition :: proc(t: ^tes
 	draft.expected_revision = 1; draft.overrides = nil
 	next, _, ne := fleet.save(&s, "u1", "br_1", draft)
 	testing.expect_value(t, ne.code, domain.Error_Code.None); domain.fleet_settings_destroy(next)
-	seed_instance(fx, chain, "shared_worker", "agt_w", "br_1", "stopped")
-	_ = publish_task(t, fx, chain, "shared_task", brief=`{"goal":"g","assignee":"agt_w"}`)
-	l, held := lease_of(fx, "shared_worker")
+	// No instance exists: the new one created for the slot takes the current
+	// shared settings (an existing instance keeps its own runtime, see
+	// test_fleet_runtime_lease_wake_keeps_own_runtime_like_user_restart).
+	task := publish_task(t, fx, chain, "shared_task", brief=`{"goal":"g","assignee":"agt_w"}`)
+	l, held := work_lease_of_task(fx, task)
 	testing.expect(t, held && l.provider == "claude" && l.model == "claude-sonnet-5-5" && l.provider_profile == "claude", "dispatch history uses current shared settings")
-	inst, _, _ := iface.agent_get_instance(&fx.agents, "shared_worker")
-	testing.expect_value(t, inst.model, "claude-sonnet-5-5")
+	inst, _, _ := iface.agent_get_instance(&fx.agents, l.holder_instance_id)
+	testing.expect(t, inst.agent_id == "agt_w" && inst.provider == "claude" && inst.provider_profile == "claude" && inst.model == "claude-sonnet-5-5", "the new managed instance is created with the Fleet default")
+}
+
+work_lease_of_task :: proc(fx: ^Fixture, task: domain.Task) -> (domain.Task_Lease, bool) {
+	leases, _ := iface.taskchain_list_leases_by_task(&fx.repo, task.task_id)
+	for l in leases do if l.kind == domain.LEASE_KIND_WORK do return l, true
+	return {}, false
+}
+
+// G7 / user decision 2026-11-28: an existing instance always launches with its
+// own runtime. A lease wake of a stopped Fleet-managed instance neither applies
+// nor saves the Fleet default, and resolves what a user restart resolves.
+@(test)
+test_fleet_runtime_lease_wake_keeps_own_runtime_like_user_restart :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "fleet_rt_wake")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "fleet_rt_wake")
+	seed_fleet(fx, chain, "agt_w")
+	inst := seed_instance(fx, chain, "rt_worker", "agt_w", "br_1", "stopped")
+	testing.expect_value(t, iface.fleet_scope_set(&fx.bridges, inst, "chain").code, domain.Error_Code.None)
+	s := agent.fleet_service(&log.service)
+	snapshot, _, se := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	if !testing.expect_value(t, se.code, domain.Error_Code.None) do return
+	domain.fleet_settings_destroy(snapshot)
+	before, _, _ := iface.agent_get_instance(&fx.agents, "rt_worker")
+	defer domain.agent_instance_destroy(&before)
+	wake_log_reset(log)
+	_ = publish_task(t, fx, chain, "rt_task", brief=`{"goal":"g","acceptance":["a"],"assignee":"agt_w"}`)
+	l, held := lease_of(fx, "rt_worker")
+	if !testing.expect(t, held, "the stopped managed instance is woken for the task") do return
+	testing.expect(t, l.provider == "claude" && l.provider_profile == "claude" && l.model == "claude-opus-5-5", "the lease records the instance's own runtime, not the Fleet default")
+	after, _, _ := iface.agent_get_instance(&fx.agents, "rt_worker")
+	defer domain.agent_instance_destroy(&after)
+	testing.expect(t, after.provider == before.provider && after.provider_profile == before.provider_profile && after.model == "claude-opus-5-5", "a lease wake does not overwrite the instance runtime")
+	testing.expect(t, after.configuration_revision == before.configuration_revision && after.run_count == before.run_count + 1, "the wake launched the same configuration")
+	testing.expect(t, wake_log_has_run(log, "rt_worker"), "the instance was launched")
+	for cmd in log.cmds do testing.expect(t, !strings.contains(cmd.body_json, "claude-sonnet-5-5"), "no launch carries the Fleet default")
+	// A user restart of the same instance resolves the same runtime.
+	ticket, te := agent.start_begin(&log.service, {kind=.Internal_User, user_id="u1"}, "rt_worker", {reason=.User_Restart, if_live=.Relaunch})
+	if testing.expect_value(t, te.code, domain.Error_Code.None) {
+		testing.expect(t, ticket.instance.provider == l.provider && domain.profile_effective_id(ticket.instance.provider, ticket.instance.provider_profile) == l.provider_profile && ticket.instance.model == l.model, "user restart and lease wake resolve the same runtime")
+		command := agent.start_launch_json(&log.service, ticket)
+		testing.expect(t, strings.contains(command, `"model":"claude-opus-5-5"`), command)
+		delete(command)
+		agent.start_cancel(&log.service, &ticket); agent.start_ticket_destroy(&ticket)
+	}
 }
 
 @(test)
@@ -124,7 +172,7 @@ test_shared_fleet_new_coordinator_and_manual_start_boundary :: proc(t: ^testing.
 		testing.expect_value(t, inst.model, "claude-sonnet-5-5" if scope == "chain" else "claude-fable-5-1")
 		included, ce := iface.fleet_scope_get(&fx.bridges, inst)
 		testing.expect(t, ce.code == .None && included == (scope == "chain"), "new empty task coordinator is distinguished from a manual conversation")
-		ticket, start_err := agent.start_begin(&log.service, auth, inst.agent_instance_id, {})
+		ticket, start_err := agent.start_begin(&log.service, auth, inst.agent_instance_id, {reason=.User_Start})
 		if testing.expect_value(t, start_err.code, domain.Error_Code.None) {
 			testing.expect_value(t, ticket.instance.model, "claude-sonnet-5-5" if scope == "chain" else "claude-fable-5-1")
 			command := agent.start_launch_json(&log.service, ticket)
@@ -152,7 +200,8 @@ test_shared_fleet_excluded_claim_preserves_runtime_and_manual_claim_promotes :: 
 		lease, granted, ge := t25_grant(t, fx, chain, task, inst)
 		testing.expect(t, granted && ge.code == .None, ge.message)
 		if granted {
-			testing.expect_value(t, lease.model, "claude-opus-5-5" if scope == "excluded" else "claude-sonnet-5-5")
+			// An existing instance keeps its own runtime whatever its scope.
+			testing.expect_value(t, lease.model, "claude-opus-5-5")
 			current, _, _ := iface.agent_get_instance(&fx.agents, inst.agent_instance_id)
 			included, ce := iface.fleet_scope_get(&fx.bridges, current)
 			testing.expect(t, ce.code == .None && included == (scope == "manual"), "explicit excluded origins keep their eligible claim without Fleet promotion")
@@ -196,7 +245,7 @@ shared_fleet_expect_recorded_runtime :: proc(t: ^testing.T, fx: ^Fixture, chain:
 }
 
 @(test)
-test_shared_fleet_inline_and_coordinator_claim_record_actual_runtime_until_launch :: proc(t: ^testing.T) {
+test_shared_fleet_inline_and_coordinator_claim_keep_actual_runtime_across_relaunch :: proc(t: ^testing.T) {
 	for solo in ([]bool{false, true}) {
 		tag := "shared_inline_coord" if solo else "shared_inline_manual"
 		fx, log, ok := lease_fixture(t, tag)
@@ -238,10 +287,12 @@ test_shared_fleet_inline_and_coordinator_claim_record_actual_runtime_until_launc
 			included, ce := iface.fleet_scope_get(&fx.bridges, current)
 			testing.expect(t, ce.code == .None && included, "eligible manual caller promotes transactionally")
 			if solo do testing.expect(t, get_task(fx, string(task.task_id)).requires_user_approval, "the user review listed on the coordinator's task remains required")
-			ticket, te := agent.start_begin(&log.service, {kind=.Internal_User,user_id="u1"}, id, {if_live=.Relaunch})
+			ticket, te := agent.start_begin(&log.service, {kind=.Internal_User,user_id="u1"}, id, {reason=.User_Start, if_live=.Relaunch})
 			testing.expect_value(t, te.code, domain.Error_Code.None)
 			if te.code == .None {
-				testing.expect(t, ticket.instance.provider == desired.provider && ticket.instance.provider_profile == desired.provider_profile && ticket.instance.model == desired.model, "saved policy is observed at the next real launch")
+				// N2: a relaunch keeps the instance's own runtime; only applying
+				// Fleet settings reconfigures it (fleet_application).
+				testing.expect(t, ticket.instance.provider == actual.provider && ticket.instance.provider_profile == actual.provider_profile && ticket.instance.model == actual.model, "a relaunch keeps the instance runtime")
 				agent.start_cancel(&log.service, &ticket); agent.start_ticket_destroy(&ticket)
 			}
 		}
@@ -345,4 +396,34 @@ test_shared_fleet_unavailable_policy_preserves_structural_diagnosis :: proc(t: ^
 	p.runtime_error = {}
 	reason, _ = placement_problem(&fx.svc, &ctx, p, resolved, "agt_w")
 	testing.expect_value(t, reason, "")
+}
+
+// An inline claim by a live legacy instance saved without a model records the
+// instance's actual process tuple, never a Fleet resolution, and leaves the
+// row alone: nothing is launched, so nothing is resolved.
+@(test)
+test_fleet_runtime_inline_legacy_instance_records_actual_runtime :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "fleet_rt_inline_legacy")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "fleet_rt_inline_legacy")
+	// Published before the instance exists, so the matcher grants nothing.
+	task := publish_task(t, fx, chain, "inline_legacy_task", brief=`{"goal":"g","acceptance":["a"],"assignee":"agt_w"}`)
+	seed_fleet(fx, chain, "agt_w")
+	inst := seed_instance(fx, chain, "legacy_live", "agt_w", "br_1", "running")
+	inst.model = ""
+	inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
+	testing.expect_value(t, iface.fleet_scope_set(&fx.bridges, inst, "chain").code, domain.Error_Code.None)
+	s := agent.fleet_service(&log.service)
+	snapshot, _, se := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	if !testing.expect_value(t, se.code, domain.Error_Code.None) do return
+	domain.fleet_settings_destroy(snapshot)
+	wake_log_reset(log)
+	result, granted, ge := lease_claim(&fx.svc, inst_auth("legacy_live"), {task_id=task.task_id})
+	if !testing.expectf(t, granted && ge.code == .None && result.status == "granted", "%v %s %s", ge.code, ge.message, result.status) do return
+	testing.expect(t, result.lease.provider == "claude" && result.lease.model == "", "the lease records the live process tuple, not the Fleet default")
+	current, _, _ := iface.agent_get_instance(&fx.agents, "legacy_live")
+	defer domain.agent_instance_destroy(&current)
+	testing.expect(t, current.model == "" && current.run_count == inst.run_count && current.configuration_revision == inst.configuration_revision, "the inline claim never rewrites or relaunches the instance")
+	testing.expect_value(t, len(log.cmds), 0)
 }

@@ -19,7 +19,7 @@ export function createFakeWhatsApp({
     if (!failure) return false;
     failure.count--;
     if (failure.delay_ms) await new Promise(resolve => setTimeout(resolve, failure.delay_ms));
-    if (failure.http_status != null) { error(res, failure.http_status, failure.code ?? 100); return true; }
+    if (failure.http_status != null) { error(res, failure.http_status, failure.code ?? 100, failure.details); return true; }
     return false;
   };
   let next = 1, incoming = 1, mode = 'sync';
@@ -35,10 +35,10 @@ export function createFakeWhatsApp({
     const response = await fetch(webhookUrl, { method: 'POST', headers, body });
     return { status: response.status, body: await response.text() };
   };
-  const error = (res, status, code) => json(res, status, { error: {
+  const error = (res, status, code, details) => json(res, status, { error: {
     message: code === 190 ? 'Invalid OAuth access token.' : code === 131047 ? '(#131047) Re-engagement message' : 'Fake Graph request failed.',
     type: 'OAuthException', code,
-    ...(code === 131047 ? { error_data: { messaging_product: 'whatsapp', details: 'Message failed to send because more than 24 hours have passed since the customer last replied to this number.' } } : {}),
+    ...(details ? { error_data: { messaging_product: 'whatsapp', details } } : code === 131047 ? { error_data: { messaging_product: 'whatsapp', details: 'Message failed to send because more than 24 hours have passed since the customer last replied to this number.' } } : {}),
     fbtrace_id: 'fake',
   } });
   const server = http.createServer(async (req, res) => {
@@ -179,21 +179,23 @@ export function createFakeWhatsApp({
       }
       if (Boolean(data.to) === Boolean(data.recipient)) return error(res, 400, 100);
       const recipient = data.to?.replace(/^\+/, '') ?? data.recipient;
-      if (!['text', 'reaction', 'template', 'image', 'document', 'audio'].includes(type)) return error(res, 400, 100);
+      if (!['text', 'interactive', 'reaction', 'template', 'image', 'document', 'audio'].includes(type)) return error(res, 400, 100);
       if (type === 'template' && (!approved.has(data.template?.name) || data.template?.language?.code !== 'en')) return error(res, 400, 132001);
       const isMedia = ['image', 'document', 'audio'].includes(type);
       const uploaded = isMedia ? media.get(data[type]?.id) : null;
       if (isMedia && !uploaded?.uploaded) return error(res, 400, 131053);
       const age = Date.now() / 1000 - (windows.get(recipient) ?? -Infinity);
       const windowOpen = !closed.has(recipient) && age >= 0 && age < 86400;
-      if ((type === 'text' || isMedia) && !windowOpen && mode === 'sync') return error(res, 400, 131047);
+      if ((type === 'text' || type === 'interactive' || isMedia) && !windowOpen && mode === 'sync') return error(res, 400, 131047);
       const id = 'wamid.FAKE' + next++;
       sent.push({ id, to: recipient, type, text: data.text?.body ?? null, template: data.template ?? null,
         reaction: data.reaction?.emoji ?? null, reaction_message_id: data.reaction?.message_id ?? null,
+        ...(Object.hasOwn(data, 'context') ? { context: data.context } : {}),
+        ...(type === 'interactive' ? { interactive: data.interactive } : {}),
         ...(isMedia ? { media_id: data[type].id, caption: data[type].caption ?? null, filename: data[type].filename ?? null,
           voice: data[type].voice ?? null, mime: uploaded.mime_type, size: uploaded.bytes.length, sha256: uploaded.sha256 } : {}) });
       json(res, 200, { messaging_product: 'whatsapp', contacts: [{ input: recipient, wa_id: recipient }], messages: [{ id }] });
-      if ((type === 'text' || isMedia) && !windowOpen && mode === 'async' && webhookUrl) {
+      if ((type === 'text' || type === 'interactive' || isMedia) && !windowOpen && mode === 'async' && webhookUrl) {
         const timer = setTimeout(() => {
           timers.delete(timer);
           const body = JSON.stringify(payload({ statuses: [{ id, status: 'failed', timestamp: String(Math.floor(Date.now() / 1000)),

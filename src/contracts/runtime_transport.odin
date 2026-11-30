@@ -18,7 +18,123 @@ runtime_transport_or_pty :: proc(value: string) -> string {
 }
 
 runtime_transport_valid :: proc(value: string) -> bool {
-	return value == "pty" || value == "acp"
+	return runtime_transport_canonical(value) != ""
+}
+
+// runtime_transport_canonical is the static literal of a known transport name
+// ("" when unknown), so callers may keep it without owning a copy.
+runtime_transport_canonical :: proc(value: string) -> string {
+	for e in runtime_transport_table do if e.transport == value do return e.transport
+	return ""
+}
+
+// What an explicit Send now needs from the Hub, per runtime transport. It is
+// a property of the runtime adapter an instance was launched with (its frozen
+// runtime_transport), not of the provider: one provider can run under either
+// transport. Shared Hub and UI code read this, never a transport name.
+//   Members: the runtime delivers message bodies; the Hub freezes the
+//            turn-held messages as the batch members (ACP).
+//   Notice:  the agent reads its own conversation (chat read returns every
+//            unread message), so the Hub sends only a request id and the
+//            bridge types the unread notice (PTY).
+Runtime_Send_Now :: enum u8 { Unsupported, Members, Notice }
+
+RUNTIME_SEND_NOW_WIRE := [Runtime_Send_Now]string {
+	.Unsupported = "",
+	.Members     = "members",
+	.Notice      = "notice",
+}
+
+// One field per behaviour that differs between runtime transports. Shared Hub
+// and Bridge code reads these, never a transport name (G9). Every bool is false
+// for an unknown or unrecorded transport, which keeps the legacy (PTY) path.
+Runtime_Transport_Capabilities :: struct {
+	send_now: Runtime_Send_Now,
+	// Launching needs the provider's catalog ACP recipe (an installed adapter):
+	// the catalog must carry a valid recipe, a frozen launch is validated
+	// against it and the adapter must be ready on the bridge.
+	requires_recipe: bool,
+	// Every launch gets a fresh explicit launch epoch from the Hub. Without one
+	// the bridge identifies a launch by its startup generation (run_count).
+	explicit_launch_epoch: bool,
+	// The runtime protocol owns turn boundaries: hooks and the terminal screen
+	// detector never change the instance's activity.
+	owns_activity: bool,
+	// The agent's own start-success counts only once the runtime session is ready.
+	session_ready_gate: bool,
+	// The runtime confirms startup through its protocol session, so the bridge
+	// never types the start-success fallback prompt.
+	protocol_startup: bool,
+	// The child runs on a ham-pty-host pipe (no terminal) and is reconciled
+	// from the daemon's pipe list, not the terminal roster.
+	pipe_hosted: bool,
+	// The runtime fetches and delivers input bodies itself: the Hub keeps
+	// turn-held inputs, serves the bridge's input fetch and tracks what the
+	// agent itself has read separately from bridge admission.
+	delivers_inputs: bool,
+	// The runtime streams structured assistant segments to the Hub.
+	streams_assistant_segments: bool,
+	// The runtime never reads provider extension hooks, so the Hub does not
+	// sync extensions for it.
+	skips_extension_hooks: bool,
+}
+
+@(private)
+Runtime_Transport_Entry :: struct { transport: string, caps: Runtime_Transport_Capabilities }
+
+@(private)
+runtime_transport_table := [?]Runtime_Transport_Entry{
+	{"pty", {send_now = .Notice}},
+	{"acp", {
+		send_now = .Members, requires_recipe = true, explicit_launch_epoch = true, owns_activity = true,
+		session_ready_gate = true, protocol_startup = true, pipe_hosted = true, delivers_inputs = true,
+		streams_assistant_segments = true, skips_extension_hooks = true,
+	}},
+}
+
+// runtime_transport_capabilities: an unknown transport supports nothing.
+runtime_transport_capabilities :: proc(transport: string) -> Runtime_Transport_Capabilities {
+	for e in runtime_transport_table do if e.transport == transport do return e.caps
+	return {}
+}
+
+// The outcome of an explicit Send now at the agent's runtime. Only Delivered
+// means the agent was asked to read now. Every other outcome keeps the unread
+// notice queued at the bridge; the bridge reports it as the cause of a failed
+// command result, and the Hub records the batch as not delivered with the
+// outcome's batch error (the UI's reason key). A queued outcome is not a
+// failure: the notice goes out at the agent's next trusted idle.
+//   Failed:      the terminal did not take it.
+//   Not_Running: the agent is stopped, dead or not started yet.
+//   Held:        a context rollover is in progress (queued).
+Runtime_Send_Now_Outcome :: enum u8 { Delivered, Failed, Not_Running, Held }
+
+// Failed keeps the bridge's historic generic cause.
+RUNTIME_SEND_NOW_CAUSE := [Runtime_Send_Now_Outcome]string {
+	.Delivered   = "",
+	.Failed      = "acp_runtime_unavailable",
+	.Not_Running = "agent_not_running",
+	.Held        = "runtime_held",
+}
+
+RUNTIME_SEND_NOW_BATCH_ERROR := [Runtime_Send_Now_Outcome]string {
+	.Delivered   = "",
+	.Failed      = "send_failed",
+	.Not_Running = "agent_stopped",
+	.Held        = "held",
+}
+
+// runtime_send_now_outcome_from_cause reads a bridge refusal's cause; an
+// unknown cause is a plain failure.
+runtime_send_now_outcome_from_cause :: proc(cause: string) -> Runtime_Send_Now_Outcome {
+	if cause == "" do return .Failed
+	for c, o in RUNTIME_SEND_NOW_CAUSE do if o != .Delivered && c == cause do return o
+	return .Failed
+}
+
+// runtime_send_now_outcome_queued: the notice waits for the next trusted idle.
+runtime_send_now_outcome_queued :: proc(o: Runtime_Send_Now_Outcome) -> bool {
+	return o == .Held
 }
 
 provider_supports_transport :: proc(raw, transport: string) -> bool {
@@ -107,6 +223,10 @@ bridge_supports_acp_runtime :: proc(raw: string) -> bool {
 	return false
 }
 
+// The bridge's deadline for one install_acp_adapter command (an npm install or
+// a probe Re-check), shared so the Hub never gives up on a live one first.
+ACP_INSTALL_COMMAND_TIMEOUT_MS :: 140_000
+
 // ACP availability is the Hub's single verdict for one bridge + provider pair
 // (GET /api/v1/bridges/{id}/provider-status providers[].acp_availability). The
 // UI renders it and never re-derives the rules. Mirrored in TS as
@@ -118,6 +238,7 @@ ACP_Availability_Reason :: enum u8 {
 	Adapter_Missing,
 	Adapter_Outdated,
 	Adapter_Missing_Node,
+	Adapter_Missing_Npm,
 	Adapter_Error,
 	Installing,
 	Not_Checked,
@@ -137,6 +258,7 @@ ACP_AVAILABILITY_REASON_WIRE := [ACP_Availability_Reason]string {
 	.Adapter_Missing      = "adapter_missing",
 	.Adapter_Outdated     = "adapter_outdated",
 	.Adapter_Missing_Node = "adapter_missing_node",
+	.Adapter_Missing_Npm  = "adapter_missing_npm",
 	.Adapter_Error        = "adapter_error",
 	.Installing           = "installing",
 	.Not_Checked          = "not_checked",
@@ -164,7 +286,7 @@ acp_availability_for :: proc(reason: ACP_Availability_Reason) -> ACP_Availabilit
 		return {reason = reason, fix = .None}
 	case .Unsupported_Bridge:
 		return {reason = reason, fix = .Update_Bridge}
-	case .Adapter_Missing, .Adapter_Outdated, .Adapter_Missing_Node, .Adapter_Error:
+	case .Adapter_Missing, .Adapter_Outdated, .Adapter_Missing_Node, .Adapter_Missing_Npm, .Adapter_Error:
 		return {reason = reason, fix = .Install_Adapter}
 	case .Not_Checked:
 		return {reason = reason, fix = .Check_Now}

@@ -100,12 +100,18 @@ test('create, stop and restart preserve transport intent and asynchronous feedba
       assert.equal(result.data.agent_instance_id, 'inst_a');
     });
     assert.deepEqual(env.calls[0].body, { agent_id: 'agt_a', provider: 'codex', provider_profile: 'work', project_id: '' });
-    await act(async () => { await env.actions().stop({ agentId: 'agt_a', instanceId: 'inst_a', force: true }); });
+    await act(async () => { await env.actions().stop({ agentId: 'agt_a', instanceId: 'inst_a' }); });
     assert.equal(env.button().textContent, 'Stop requested.');
-    assert.deepEqual(env.calls[1].body, { force: true, reason: 'user_force_stop' });
+    assert.deepEqual(env.calls[1].body, { reason: 'user_requested' });
     await act(async () => { await env.actions().restart({ instanceId: 'inst_a' }); });
     assert.match(env.calls[2].url, /\/inst_a\/restart$/);
     assert.equal(env.button().textContent, 'Restart requested.');
+    for (const action of ['stop', 'restart'] as const) {
+      await act(async () => { await env.actions().forceReset({ instanceId: 'inst_a', action }); });
+      const call = env.calls[env.calls.length - 1];
+      assert.match(call.url, new RegExp(`/inst_a/force-${action}$`));
+      assert.equal(env.button().textContent, `Force ${action} requested.`);
+    }
   });
 });
 

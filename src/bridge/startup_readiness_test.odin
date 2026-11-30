@@ -400,3 +400,45 @@ startup_bootstrap_read_kept_only_for_unverified_providers :: proc(t: ^testing.T)
 	testing.expect(t, bridge_provider_keeps_bootstrap_read(" antigravity "), "the id is trimmed")
 	testing.expect(t, !bridge_provider_keeps_bootstrap_read("custom-harness"), "unknown providers do not")
 }
+
+// session_ready_gate (contracts.Runtime_Transport_Capabilities): an ACP agent's
+// own start-success counts only once its runtime session is ready; a PTY
+// agent's counts at once.
+@(test)
+startup_cli_accept_waits_for_a_gated_runtime_session :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	set :: proc(id, transport: string, ready: bool) {
+		sync.mutex_lock(&bridge_runtime_mutex)
+		defer sync.mutex_unlock(&bridge_runtime_mutex)
+		for &inst in bridge_runtime_instances do if inst.agent_instance_id == id { inst.runtime_transport = transport; inst.acp_session_ready = ready }
+	}
+	acp := startup_test_launch("startup_gate_acp", "startup_gate_acp")
+	set("startup_gate_acp", "acp", false)
+	accepted, first := bridge_startup_accept(acp, 1001)
+	testing.expect(t, !accepted && !first, "ACP start-success before the session is ready is refused")
+	set("startup_gate_acp", "acp", true)
+	accepted, first = bridge_startup_accept(acp, 1002)
+	testing.expect(t, accepted && first, "ACP start-success after the session is ready is the first readiness")
+	pty := startup_test_launch("startup_gate_pty", "startup_gate_pty")
+	set("startup_gate_pty", "pty", false)
+	accepted, first = bridge_startup_accept(pty, 1001)
+	testing.expect(t, accepted && first, "PTY start-success needs no runtime session")
+}
+
+// protocol_startup: the bridge types the start-success fallback prompt only
+// for a runtime that does not confirm startup through its protocol (PTY, and
+// an instance with no transport recorded yet).
+@(test)
+startup_fallback_prompt_only_without_protocol_startup :: proc(t: ^testing.T) {
+	inst := Bridge_Runtime_Instance{runtime_status = "starting", pty_process_alive = true}
+	inst.startup.generation = 1
+	inst.startup.armed_at_ms = 1000
+	now := i64(1000 + BRIDGE_START_SUCCESS_PROMPT_AFTER_MS)
+	for transport in ([]string{"pty", ""}) {
+		inst.runtime_transport = transport
+		testing.expectf(t, bridge_startup_fallback_due(inst, now), "fallback due for transport %q", transport)
+	}
+	inst.runtime_transport = "acp"
+	testing.expect(t, !bridge_startup_fallback_due(inst, now), "ACP confirms startup itself")
+}

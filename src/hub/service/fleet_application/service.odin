@@ -24,6 +24,8 @@ Service :: struct {
 	mutex: sync.Mutex,
 	event_ctx: rawptr,
 	on_changed: proc(ctx: rawptr, owner: domain.User_ID, application: domain.Fleet_Application, settings_changed: bool),
+	// After COMMIT, once per stopped instance whose saved runtime Apply changed.
+	on_instance_changed: proc(ctx: rawptr, instance_id: string),
 	// Public grant bindings only. Revalidated on recovery before NEW native work.
 	authority_ctx: rawptr,
 	authority_check: proc(ctx:rawptr,owner:domain.User_ID,binding:string)->domain.Domain_Error,
@@ -46,7 +48,20 @@ fleet_desired_runtime :: proc(snapshot: domain.Fleet_Settings, agent_id: string)
 	return snapshot.default_runtime
 }
 
-Fleet_Target_Facts :: map[[32]byte]bool
+// fleet_desired_changed: whether this Apply changes what Fleet wants for the
+// agent (its override or the default it uses), comparing the settings before
+// the Apply with the new snapshot. Apply touches only such instances, so a
+// runtime picked for one managed instance survives an unrelated or no-op
+// Apply (user decision 2026-11-28, Q2a). Before the first Apply nothing is
+// wanted, so every agent changes.
+fleet_desired_changed :: proc(previous, snapshot: domain.Fleet_Settings, agent_id: string) -> bool {
+	return !domain.fleet_runtime_equal(fleet_desired_runtime(previous, agent_id), fleet_desired_runtime(snapshot, agent_id))
+}
+
+// Live: a ready process that Apply relaunches (a target). Stopped: no process,
+// so Apply only saves the new selection, which the next start launches.
+Fleet_Target_Fact :: enum u8 {None, Live, Stopped}
+Fleet_Target_Facts :: map[[32]byte]Fleet_Target_Fact
 
 // Read candidate generations in a short transaction. Probe outside that
 // transaction, then recheck each fact's identity in preview/Apply's atomic
@@ -69,21 +84,27 @@ observe_targets :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string, s
 	defer { for &inst in instances do domain.agent_instance_destroy(&inst); delete(instances) }
 	facts := make(Fleet_Target_Facts, context.temp_allocator)
 	for inst in instances {
-		if inst.owner_user_id != owner || inst.bridge_id != bridge_id || inst.stopped_by != "" ||
+		if inst.owner_user_id != owner || inst.bridge_id != bridge_id ||
 		   domain.fleet_runtime_equal({inst.provider, inst.provider_profile, inst.model}, fleet_desired_runtime(snapshot, inst.agent_id)) { continue }
 		fact := agent.agent_liveness(s.agents, inst, cache_only = nested)
-		if fact.state == .Alive && fact.ready do facts[agent.agent_liveness_key(inst)] = true
+		if inst.stopped_by == "" && fact.state == .Alive && fact.ready {
+			facts[agent.agent_liveness_key(inst)] = .Live
+		} else if fact.state == .Exited || fact.reason == .never_started {
+			// A user stop stays a stop; the instance still gets the new runtime.
+			facts[agent.agent_liveness_key(inst)] = .Stopped
+		}
 	}
 	return facts, {}
 }
 
 // One classifier for preview and Apply. Results borrow the instance/snapshot
 // strings and have no operation IDs, persistence or lifecycle effects.
-select_targets :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_id: string, snapshot: domain.Fleet_Settings, instances: []domain.Agent_Instance, facts: Fleet_Target_Facts) -> ([]domain.Fleet_Application_Target, domain.Domain_Error) {
+select_targets :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_id: string, previous, snapshot: domain.Fleet_Settings, instances: []domain.Agent_Instance, facts: Fleet_Target_Facts) -> ([]domain.Fleet_Application_Target, domain.Domain_Error) {
 	targets := make([dynamic]domain.Fleet_Application_Target, context.temp_allocator)
 	seen := make(map[string]bool, context.temp_allocator)
 	for inst in instances {
-		if inst.owner_user_id != owner || inst.bridge_id != bridge_id || !facts[agent.agent_liveness_key(inst)] || inst.stopped_by != "" || seen[inst.agent_instance_id] do continue
+		if inst.owner_user_id != owner || inst.bridge_id != bridge_id || facts[agent.agent_liveness_key(inst)] != .Live || inst.stopped_by != "" || seen[inst.agent_instance_id] do continue
+		if !fleet_desired_changed(previous, snapshot, inst.agent_id) do continue
 		seen[inst.agent_instance_id] = true
 		included, scope_err := iface.fleet_scope_get(settings.bridges, inst)
 		if scope_err.code != .None do return nil, scope_err
@@ -94,6 +115,63 @@ select_targets :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_i
 		append(&targets, domain.Fleet_Application_Target{agent_instance_id=inst.agent_instance_id,agent_id=inst.agent_id,configuration_revision=inst.configuration_revision,run_count=inst.run_count,launch_epoch=inst.launch_epoch,project_id=string(inst.project_id),before=actual,desired=desired,state="pending"})
 	}
 	return targets[:], {}
+}
+
+// select_stopped_updates: the stopped managed instances whose saved runtime
+// differs from the snapshot and whose desired runtime this Apply changed
+// (verified exited or never started, including user-stopped ones). An instance whose configuration an active
+// reconfiguration owns is left to it. Preview and Apply share this
+// classifier; results borrow the instance/snapshot strings.
+select_stopped_updates :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_id: string, previous, snapshot: domain.Fleet_Settings, instances: []domain.Agent_Instance, facts: Fleet_Target_Facts) -> ([]domain.Fleet_Stopped_Update, domain.Domain_Error) {
+	updates := make([dynamic]domain.Fleet_Stopped_Update, context.temp_allocator)
+	for inst in instances {
+		if inst.owner_user_id != owner || inst.bridge_id != bridge_id || facts[agent.agent_liveness_key(inst)] != .Stopped do continue
+		if !fleet_desired_changed(previous, snapshot, inst.agent_id) do continue
+		included, scope_err := iface.fleet_scope_get(settings.bridges, inst)
+		if scope_err.code != .None do return nil, scope_err
+		if !included do continue
+		desired := fleet_desired_runtime(snapshot, inst.agent_id)
+		actual := domain.Fleet_Runtime{inst.provider, inst.provider_profile, inst.model}
+		if domain.fleet_runtime_equal(actual, desired) do continue
+		if settings.agents.reconfiguration_list != nil {
+			ops, list_err := iface.instance_reconfiguration_list(settings.agents, "", inst.agent_instance_id, true)
+			busy := len(ops) > 0
+			for &op in ops do domain.instance_reconfiguration_destroy(&op)
+			delete(ops)
+			if list_err.code != .None do return nil, list_err
+			if busy do continue
+		}
+		append(&updates, domain.Fleet_Stopped_Update{agent_instance_id = inst.agent_instance_id, agent_id = inst.agent_id, before = actual, desired = desired})
+	}
+	return updates[:], {}
+}
+
+// save_stopped_updates saves the applied runtime on each selected stopped
+// instance in Apply's transaction, so its next start (user restart or lease
+// wake) launches it (agent.launch_selection). No process runs, so nothing is
+// relaunched and the instance is not a target. Each save is fenced on the
+// generation that was read; an instance that changed since is dropped.
+// Returns the updates that were saved (borrowed, temp allocator).
+save_stopped_updates :: proc(settings: ^fleet.Service, instances: []domain.Agent_Instance, updates: []domain.Fleet_Stopped_Update, now: string) -> ([]domain.Fleet_Stopped_Update, domain.Domain_Error) {
+	saved_updates := make([dynamic]domain.Fleet_Stopped_Update, context.temp_allocator)
+	for u in updates {
+		for inst in instances {
+			if inst.agent_instance_id != u.agent_instance_id do continue
+			next := inst
+			next.provider, next.provider_profile, next.model = u.desired.provider, domain.profile_effective_id(u.desired.provider, u.desired.provider_profile), u.desired.model
+			next.updated_at = now
+			saved, ok, save_err := iface.agent_save_instance_guarded(settings.agents, next, inst.run_count, inst.launch_epoch, inst.configuration_revision)
+			if !ok {
+				if save_err.code != .None do return nil, save_err
+				break // started or changed since it was read; not stopped any more
+			}
+			// The saved row borrows next's strings; only its transport is its own.
+			if saved.runtime_transport != next.runtime_transport do delete(saved.runtime_transport)
+			append(&saved_updates, u)
+			break
+		}
+	}
+	return saved_updates[:], {}
 }
 
 preview :: proc(s: ^Service, auth: contracts.Auth_Context, bridge_id: string, draft: domain.Fleet_Settings_Draft) -> (contracts.Fleet_Preview, domain.Domain_Error) {
@@ -117,9 +195,11 @@ preview :: proc(s: ^Service, auth: contracts.Auth_Context, bridge_id: string, dr
 	instances, ie := iface.agent_list_instances_by_bridge(settings.agents, bridge_id)
 	if ie.code != .None do return {}, ie
 	defer {for &inst in instances do domain.agent_instance_destroy(&inst); delete(instances)}
-	targets, te := select_targets(&settings, owner, bridge_id, snapshot, instances, facts)
+	targets, te := select_targets(&settings, owner, bridge_id, current, snapshot, instances, facts)
 	if te.code != .None do return {}, te
-	return {bridge_id, draft.expected_revision, len(targets)}, {}
+	stopped, se := select_stopped_updates(&settings, owner, bridge_id, current, snapshot, instances, facts)
+	if se.code != .None do return {}, se
+	return {bridge_id, draft.expected_revision, len(targets), len(stopped)}, {}
 }
 
 canonical_request :: proc(input: domain.Fleet_Apply_Input) -> string {
@@ -163,14 +243,22 @@ apply :: proc(s: ^Service, auth: contracts.Auth_Context, bridge_id: string, inpu
 		return prior, true, {}
 	}
 	if pe.code != .Not_Found do return {}, false, pe
+	previous, pre := iface.fleet_settings_get(settings.bridges, owner, bridge_id)
+	if pre.code != .None do return {}, false, pre
+	defer domain.fleet_settings_destroy(previous)
 	snapshot, changed, se := fleet.save(&settings, owner, bridge_id, {input.expected_revision, input.default_runtime, input.overrides})
 	if se.code != .None do return {}, false, se
 	defer domain.fleet_settings_destroy(snapshot)
 	instances, ie := iface.agent_list_instances_by_bridge(settings.agents, bridge_id)
 	if ie.code != .None do return {}, false, ie
 	defer {for &inst in instances do domain.agent_instance_destroy(&inst); delete(instances)}
-	targets, te := select_targets(&settings, owner, bridge_id, snapshot, instances, facts)
+	targets, te := select_targets(&settings, owner, bridge_id, previous, snapshot, instances, facts)
 	if te.code != .None do return {}, false, te
+	now := platform.clock_now(s.clock)
+	selected, sse := select_stopped_updates(&settings, owner, bridge_id, previous, snapshot, instances, facts)
+	if sse.code != .None do return {}, false, sse
+	stopped, ue2 := save_stopped_updates(&settings, instances, selected, now)
+	if ue2.code != .None do return {}, false, ue2
 	// One lease read for the whole snapshot instead of one lookup per target.
 	holders, he := lease_ids_by_holder(s, targets)
 	if he.code != .None do return {}, false, he
@@ -178,12 +266,12 @@ apply :: proc(s: ^Service, auth: contracts.Auth_Context, bridge_id: string, inpu
 		target.lease_id = holders[target.agent_instance_id]
 		target.operation_key = platform.generate_id(s.ids,"fleet_target_")
 	}
-	now := platform.clock_now(s.clock)
-	a := domain.Fleet_Application{application_id=platform.generate_id(s.ids,"fleet_apply_"),bridge_id=bridge_id,request_id=input.request_id,settings_revision=snapshot.revision,revision=1,settings_saved=true,state="pending" if len(targets)>0 else "ready",created_at=now,updated_at=now,targets=targets}
+	a := domain.Fleet_Application{application_id=platform.generate_id(s.ids,"fleet_apply_"),bridge_id=bridge_id,request_id=input.request_id,settings_revision=snapshot.revision,revision=1,settings_saved=true,state="pending" if len(targets)>0 else "ready",created_at=now,updated_at=now,targets=targets,stopped_updates=stopped}
 	record := domain.Fleet_Application_Record{owner_user_id=owner,request_json=canonical,authority_json=authorization.binding,application=a}
 	if saved, e := iface.fleet_application_put(settings.bridges, record, 0); !saved do return {}, false, e
 	hook := new(After_Apply)
-	hook^ = {s,strings.clone(string(owner)),strings.clone(bridge_id),strings.clone(a.application_id),changed,authorization}
+	hook^ = {s,strings.clone(string(owner)),strings.clone(bridge_id),strings.clone(a.application_id),changed,authorization,make([]string,len(stopped))}
+	for u, i in stopped do hook.stopped[i] = strings.clone(u.agent_instance_id)
 	if !iface.unit_of_work_after_commit(&u, {ctx=hook,run=after_apply,discard=discard_apply}) {
 		discard_apply(hook)
 		return {}, false, domain.domain_error(.Internal_Error, "Fleet Apply requires post-commit lifecycle hooks")
@@ -194,9 +282,11 @@ apply :: proc(s: ^Service, auth: contracts.Auth_Context, bridge_id: string, inpu
 	return iface.fleet_application_get(s.settings.bridges, owner, bridge_id, a.application_id)
 }
 
-After_Apply :: struct {s: ^Service, owner, bridge_id, id: string, changed: bool,authorization:Authorization}
+After_Apply :: struct {s: ^Service, owner, bridge_id, id: string, changed: bool,authorization:Authorization, stopped: []string}
 discard_apply :: proc(ctx: rawptr) {
 	h := (^After_Apply)(ctx)
+	for id in h.stopped do delete(id)
+	delete(h.stopped)
 	delete(h.owner); delete(h.bridge_id); delete(h.id); free(h)
 }
 after_apply :: proc(ctx: rawptr) {
@@ -207,6 +297,7 @@ after_apply :: proc(ctx: rawptr) {
 		if h.s.on_changed != nil do h.s.on_changed(h.s.event_ctx, r.owner_user_id, r.application, h.changed)
 		domain.fleet_application_record_destroy(&r)
 	}
+	if h.s.on_instance_changed != nil do for id in h.stopped do h.s.on_instance_changed(h.s.event_ctx, id)
 	reconcile_one(h.s, domain.User_ID(h.owner), h.bridge_id, h.id,authorization=h.authorization)
 }
 

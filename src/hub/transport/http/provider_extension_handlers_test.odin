@@ -940,6 +940,36 @@ test_extension_auto_install_excludes_disabled_absent_error_and_unmeasured :: pro
 }
 
 
+// G6: the extension auto-install skips a profile whose own transport is ACP
+// (the extension drives the PTY CLI), so a PTY profile of a provider whose
+// default profile uses ACP still gets it, and the reverse.
+@(test)
+test_extension_auto_install_skips_acp_profiles_only :: proc(t: ^testing.T) {
+	for acp_profile in ([2]string{"codex", "work"}) {
+		f := extension_test_setup(t, "per-profile-acp")
+		extension_test_status(t, f, "codex", "present", "outdated")
+		perr := provider_service.apply_profiles_report(&f.pr_svc, f.bridge_id, []domain.Bridge_Provider_Profile{{profile_id = "work", provider = "codex", enabled = true, state = "ok"}})
+		testing.expect_value(t, perr.code, domain.Error_Code.None)
+		_, serr := iface.bridge_provider_status_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = "codex", profile_id = "work", binary_path = "/bin/provider", state = "present",
+			extension_state = "outdated", extension_version = "0.1.0", checked_at = "2026-01-01", extension_checked_at = "2026-01-01"})
+		testing.expect_value(t, serr.code, domain.Error_Code.None)
+		testing.expect_value(t, iface.set_provider_transport(&f.pr_repo, f.bridge_id, "codex", "acp", "now", acp_profile).code, domain.Error_Code.None)
+		id := extension_test_update(t, f, "{\"update_extensions\":true}")
+		extension_test_restart(t, f, id)
+		discovery := strings.clone(f.sink_rec.last_cmd.command_id)
+		report := "[{\"provider\":\"codex\",\"profile_id\":\"codex\",\"state\":\"present\",\"extension_state\":\"outdated\",\"extension_version\":\"0.1.0\"},{\"provider\":\"codex\",\"profile_id\":\"work\",\"state\":\"present\",\"extension_state\":\"outdated\",\"extension_version\":\"0.1.0\"}]"
+		extension_test_report(t, f, discovery, report)
+		commands := extension_test_commands(t, f)
+		installs := make([dynamic]string, context.temp_allocator)
+		for command in commands do if command.kind == "install" do append(&installs, domain.profile_effective_id(command.provider, command.profile_id))
+		pty_profile := "work" if acp_profile == "codex" else "codex"
+		testing.expectf(t, len(installs) == 1 && installs[0] == pty_profile, "ACP on %s: installs %v", acp_profile, installs)
+		domain.provider_extension_commands_destroy(commands)
+		delete(id); delete(discovery)
+		extension_test_teardown(f)
+	}
+}
+
 @(test)
 test_extension_update_reconnect_recovers_lost_restart_progress :: proc(t: ^testing.T) {
 	f := extension_test_setup(t, "lost-progress")
@@ -1356,7 +1386,8 @@ test_provider_transport_http_presence_validation_and_atomic_updates :: proc(t:^t
  testing.expect(t,response.status==200,response.body)
  testing.expect(t,strings.contains(response.body,`"transport":"acp"`))
  testing.expect(t,strings.contains(response.body,`"effective_transport":"acp"`))
- // Custom profiles repeat the provider-wide selection and canonical adapter.
+ // G6: a custom profile has its own selection (here none: the catalog
+ // default) and repeats the provider-wide adapter report.
  profile_err:=provider_service.apply_profiles_report(&f.pr_svc,f.bridge_id,[]domain.Bridge_Provider_Profile{{profile_id="work",provider="claude",enabled=true,state="ok"}})
  testing.expect_value(t,profile_err.code,domain.Error_Code.None)
  views,view_err:=provider_service.list_bridge_providers(&f.pr_svc,f.bridge_id)
@@ -1365,8 +1396,8 @@ test_provider_transport_http_presence_validation_and_atomic_updates :: proc(t:^t
  for view in views {
   if view.profile_id!="work" do continue
   custom_found=true
-  testing.expect_value(t,view.transport,"acp")
-  testing.expect_value(t,view.effective_transport,"acp")
+  testing.expect_value(t,view.transport,"")
+  testing.expect_value(t,view.effective_transport,"pty")
   testing.expect_value(t,view.acp_adapter_json,ready)
  }
  testing.expect(t,custom_found)
@@ -1377,13 +1408,39 @@ test_provider_transport_http_presence_validation_and_atomic_updates :: proc(t:^t
  testing.expect(t,response.status==200,response.body)
  transport,_:=iface.get_provider_transport(&f.pr_repo,f.bridge_id,"claude")
  testing.expect_value(t,transport,"acp");delete(transport)
- // All profile rows inherit the canonical override; profile mutation is refused,
- // including null, before making any enabled change.
- for body in ([]string{`{"profile_id":"work","transport":"pty"}`,`{"profile_id":"work","transport":null,"enabled":false}`,`{"profile_id":"work","transport":123}`}) {
-  request.body=body;response=bridge_provider_enable_handler(&f.ph,request)
-  testing.expect(t,response.status==422,response.body)
-  testing.expect(t,strings.contains(response.body,"transport_is_provider_wide"))
+ // A settings save per profile: work selects ACP, then PTY, while the default
+ // profile keeps ACP; the response is the saved profile's row.
+ request.body=`{"profile_id":"work","transport":"acp"}`;response=bridge_provider_enable_handler(&f.ph,request)
+ testing.expect(t,response.status==200,response.body)
+ testing.expect(t,strings.contains(response.body,`"profile_id":"work"`) && strings.contains(response.body,`"transport":"acp"`) && strings.contains(response.body,`"effective_transport":"acp"`),response.body)
+ transport,_=iface.get_provider_transport(&f.pr_repo,f.bridge_id,"claude","work")
+ testing.expect_value(t,transport,"acp");delete(transport)
+ request.body=`{"profile_id":"work","transport":"pty"}`;response=bridge_provider_enable_handler(&f.ph,request)
+ testing.expect(t,response.status==200,response.body)
+ testing.expect(t,strings.contains(response.body,`"effective_transport":"pty"`),response.body)
+ views,view_err=provider_service.list_bridge_providers(&f.pr_svc,f.bridge_id)
+ testing.expect_value(t,view_err.code,domain.Error_Code.None)
+ for view in views do if view.catalog.provider=="claude" {
+  // Two profiles of one provider on one bridge resolve differently.
+  testing.expect_value(t,view.effective_transport,"pty" if view.profile_id=="work" else "acp")
  }
+ provider_service.bridge_provider_views_destroy(views)
+ // null clears the profile's choice together with an enabled change.
+ request.body=`{"profile_id":"work","transport":null,"enabled":false}`;response=bridge_provider_enable_handler(&f.ph,request)
+ testing.expect(t,response.status==200,response.body)
+ testing.expect(t,strings.contains(response.body,`"transport":null`) && strings.contains(response.body,`"enabled":false`),response.body)
+ transport,_=iface.get_provider_transport(&f.pr_repo,f.bridge_id,"claude","work")
+ testing.expect_value(t,transport,"");delete(transport)
+ // A disabled profile may still store its choice; an unknown profile may not.
+ request.body=`{"profile_id":"work","transport":"pty"}`;response=bridge_provider_enable_handler(&f.ph,request)
+ testing.expect(t,response.status==200,response.body)
+ request.body=`{"profile_id":"nope","transport":"pty"}`;response=bridge_provider_enable_handler(&f.ph,request)
+ testing.expect(t,response.status!=200,response.body)
+ transport,_=iface.get_provider_transport(&f.pr_repo,f.bridge_id,"claude","nope")
+ testing.expect_value(t,transport,"");delete(transport)
+ request.body=`{"profile_id":"work","transport":123}`;response=bridge_provider_enable_handler(&f.ph,request)
+ testing.expect(t,response.status==422,response.body)
+ testing.expect(t,strings.contains(response.body,"invalid_transport"),response.body)
  for body in ([]string{`{"transport":1}`,`{"transport":false}`,`{"transport":{}}`,`{"transport":"unknown"}`,`{"transport":""}`}) {
   request.body=body;response=bridge_provider_enable_handler(&f.ph,request)
   testing.expect(t,response.status==422,response.body)
@@ -1584,4 +1641,228 @@ test_bridge_provider_row_descriptor_fields :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(unknown, `"installable":false`), unknown)
 	testing.expect(t, strings.contains(unknown, `"profile_config_dir":null`), unknown)
 	for text in ([]string{claude, codex, agy, copilot, kiro, retired, unknown}) do testing.expect(t, text != "", "row is valid JSON")
+
+	// profile_fields: the descriptor's provider-specific profile fields (G9).
+	testing.expect(t, strings.contains(claude, `"profile_fields":{"env_fields":[],"auth_methods":[],"launch_args":true,"custom_models":true,"shadow_home":false}`), claude)
+	testing.expect(t, strings.contains(codex, `"launch_args":true,"custom_models":true,"shadow_home":true}`), codex)
+	testing.expect(t, strings.contains(agy, `"profile_fields":{"env_fields":[{"field":"api_key","env":"GEMINI_API_KEY","secret":true,"label":"API key","help":"Stored as a secret on this bridge."},`), agy)
+	testing.expect(t, strings.contains(agy, `"auth_methods":["oauth-personal","oauth-business","gemini-api-key","agent-platform"],"launch_args":false,"custom_models":false,"shadow_home":false}`), agy)
+	// A catalog-only provider launches over PTY: launch args and custom models apply.
+	testing.expect(t, strings.contains(unknown, `"profile_fields":{"env_fields":[],"auth_methods":[],"launch_args":true,"custom_models":true,"shadow_home":false}`), unknown)
+}
+
+// R2 G5: an inline redetector wired to this fixture's handlers.
+@(private = "file")
+redetect_test_enable :: proc(t: ^testing.T, f: ^extension_handler_fixture, r: ^provider_service.ACP_Redetector) {
+	provider_service.acp_redetector_init(r, provider_acp_redetect_dispatch, &f.ph)
+	r.inline = true
+	f.pr_svc.redetector = r
+	bridge, _, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
+	defer domain.bridge_destroy(&bridge)
+	delete(bridge.capabilities_json); bridge.capabilities_json = strings.clone(`{"features":["acp_runtime_v1"]}`)
+	_, saved, _ := iface.bridge_save_bridge(&f.br_repo, bridge)
+	testing.expect(t, saved)
+}
+
+@(private = "file")
+redetect_test_adapter :: proc(t: ^testing.T, f: ^extension_handler_fixture, provider: string) -> string {
+	statuses, err := iface.bridge_provider_status_list(&f.pr_repo, f.bridge_id)
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	defer domain.bridge_provider_statuses_destroy(statuses)
+	for s in statuses do if s.provider == provider && s.profile_id == provider do return strings.clone(s.acp_adapter_json, context.temp_allocator)
+	return ""
+}
+
+@(private = "file")
+redetect_test_read :: proc(t: ^testing.T, f: ^extension_handler_fixture) {
+	req := extension_test_request(f, fmt.tprintf("/api/v1/bridges/%s/provider-status", f.bridge_id))
+	req.method = "GET"
+	testing.expect_value(t, bridge_provider_status_handler(&f.ph, req).status, 200)
+}
+
+// A stale status read sends one provider-scoped discover; its report is
+// applied; nothing is persisted; later triggers (after the window, or after a
+// failed send) send again; reports the Hub did not ask for are ignored.
+@(test)
+r2_stale_status_read_redetects_with_provider_scoped_discover :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := extension_test_setup(t, "r2_redetect_read"); defer extension_test_teardown(f)
+	r: provider_service.ACP_Redetector
+	redetect_test_enable(t, f, &r); defer provider_service.acp_redetector_destroy(&r)
+	ready := fmt.tprintf(`{{"installed":true,"state":"ready","version":"0.108.0","checked_at":"2026-11-26T00:00:00Z","adapter_package":"%s","adapter_version":"0.108.0"}}`, contracts.ACP_CLAUDE_DESCRIPTOR.pkg.name)
+	ok, upsert_err := iface.bridge_provider_status_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = "claude", profile_id = "claude", state = "present", acp_adapter_json = ready})
+	testing.expect(t, ok && upsert_err.code == .None)
+	redetect_test_read(t, f)
+	testing.expect_value(t, f.sink_rec.count, 0) // just received: fresh
+	make_stale :: proc(f: ^extension_handler_fixture) { sqlite.exec(&f.conn, "UPDATE bridge_provider_status SET acp_adapter_received_at='2020-01-01T00:00:00Z';") }
+	make_stale(f)
+	redetect_test_read(t, f)
+	if !testing.expect_value(t, f.sink_rec.count, 1) do return
+	id := strings.clone(f.sink_rec.last_cmd.command_id, context.temp_allocator)
+	testing.expect(t, strings.has_prefix(id, ACP_REDETECT_COMMAND_PREFIX), id)
+	testing.expect_value(t, json_string(f.sink_rec.last_cmd.body_json, "type", context.temp_allocator), "provider_discover")
+	testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"providers":["claude"]`), f.sink_rec.last_cmd.body_json)
+	commands := extension_test_commands(t, f)
+	testing.expect_value(t, len(commands), 0) // never persisted
+	domain.provider_extension_commands_destroy(commands)
+	// In flight: no second request even after the window.
+	provider_service.acp_redetector_clear_window(&r)
+	redetect_test_read(t, f)
+	testing.expect_value(t, f.sink_rec.count, 1)
+	// A report the Hub did not ask for (another id) changes nothing.
+	extension_test_report(t, f, "acp_rd_forged", `[{"provider":"claude","state":"present","acp_adapter":{"installed":false,"state":"missing","checked_at":"2026-11-28T00:00:00Z"}}]`)
+	testing.expect(t, strings.contains(redetect_test_adapter(t, f, "claude"), `"state":"ready"`))
+	// The matching report is applied and ends the request.
+	extension_test_report(t, f, id, `[{"provider":"claude","state":"present","acp_adapter":{"installed":false,"state":"missing_node","checked_at":"2026-11-28T00:00:00Z"}},{"provider":"codex","state":"present","acp_adapter":{"installed":false,"state":"missing","checked_at":"2026-11-28T00:00:00Z"}}]`)
+	testing.expect(t, strings.contains(redetect_test_adapter(t, f, "claude"), `"state":"missing_node"`), redetect_test_adapter(t, f, "claude"))
+	testing.expect_value(t, redetect_test_adapter(t, f, "codex"), "") // only the provider asked for
+	redetect_test_read(t, f)
+	testing.expect_value(t, f.sink_rec.count, 1) // the applied report is fresh
+	// After the window a stale report is re-detected again, with a new id.
+	make_stale(f); provider_service.acp_redetector_clear_window(&r)
+	redetect_test_read(t, f)
+	testing.expect_value(t, f.sink_rec.count, 2)
+	testing.expect(t, f.sink_rec.last_cmd.command_id != id)
+	extension_test_report(t, f, f.sink_rec.last_cmd.command_id, `[{"provider":"claude","state":"present","acp_adapter":{"installed":false,"state":"missing_node","checked_at":"2026-11-28T00:01:00Z"}}]`)
+	// A failed send does not block later re-detects.
+	make_stale(f); provider_service.acp_redetector_clear_window(&r)
+	f.sink_rec.fail = true
+	redetect_test_read(t, f)
+	f.sink_rec.fail = false
+	provider_service.acp_redetector_clear_window(&r)
+	redetect_test_read(t, f)
+	testing.expect_value(t, f.sink_rec.count, 3)
+}
+
+// The launch gate re-checks a not-ready System runtime with the tracked
+// install_acp_adapter command; a lost one is failed and replaced.
+@(test)
+r2_launch_gate_rechecks_system_runtime_and_replaces_a_lost_command :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := extension_test_setup(t, "r2_redetect_gate"); defer extension_test_teardown(f)
+	r: provider_service.ACP_Redetector
+	redetect_test_enable(t, f, &r); defer provider_service.acp_redetector_destroy(&r)
+	ok, upsert_err := iface.bridge_provider_status_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = "copilot", profile_id = "copilot", state = "present",
+		acp_adapter_json = `{"installed":true,"state":"error","version":"1.0.120","checked_at":"2026-11-27T00:00:00Z","error":"ACP initialize probe is required for the selected profile; use Re-check"}`})
+	testing.expect(t, ok && upsert_err.code == .None)
+	entry, found, err := iface.provider_catalog_get(&f.pr_repo, "copilot")
+	if !testing.expect(t, found && err.code == .None) do return
+	defer domain.provider_catalog_entry_destroy(entry)
+	testing.expect_value(t, provider_service.require_acp_ready(&f.pr_svc, f.bridge_id, entry, "").code, domain.Error_Code.ACP_Unavailable)
+	if !testing.expect_value(t, f.sink_rec.count, 1) do return
+	testing.expect_value(t, json_string(f.sink_rec.last_cmd.body_json, "type", context.temp_allocator), "install_acp_adapter")
+	first := strings.clone(f.sink_rec.last_cmd.command_id, context.temp_allocator)
+	// Gate retries do not pile up commands.
+	testing.expect_value(t, provider_service.require_acp_ready(&f.pr_svc, f.bridge_id, entry, "").code, domain.Error_Code.ACP_Unavailable)
+	testing.expect_value(t, f.sink_rec.count, 1)
+	// No result within the TTL: the command is failed and a new one sent.
+	provider_service.acp_redetect_pending_set(&r, f.bridge_id, "copilot", first, .Recheck, time.time_add(time.now(), -(provider_service.ACP_REDETECT_INFLIGHT_TTL + time.Second)))
+	provider_service.acp_redetector_clear_window(&r)
+	testing.expect_value(t, provider_service.require_acp_ready(&f.pr_svc, f.bridge_id, entry, "").code, domain.Error_Code.ACP_Unavailable)
+	testing.expect_value(t, f.sink_rec.count, 2)
+	second := strings.clone(f.sink_rec.last_cmd.command_id, context.temp_allocator)
+	testing.expect(t, second != first)
+	testing.expect_value(t, extension_test_state(t, f, first), "failed")
+	// Its terminal result ends the re-detection in flight.
+	result := strings.concatenate({`{"command_id":"`, second, `","status":"succeeded"}`}, context.temp_allocator)
+	testing.expect_value(t, bridge_extension_frame(&f.bh, f.bridge_id, "command_result", result).code, domain.Error_Code.None)
+	testing.expect_value(t, provider_service.acp_redetect_pending_expired(&r, f.bridge_id, "copilot", time.time_add(time.now(), time.Hour)), "")
+}
+
+// A "ready" report bound to another catalog recipe is not ready; selecting
+// ACP re-checks it (provider_handlers enable path).
+@(test)
+r2_enable_acp_rechecks_a_ready_report_for_another_recipe :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := extension_test_setup(t, "r2_enable_mismatch"); defer extension_test_teardown(f)
+	bridge, _, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id); defer domain.bridge_destroy(&bridge)
+	bridge.capabilities_json = strings.clone(`{"features":["acp_runtime_v1"]}`)
+	iface.bridge_save_bridge(&f.br_repo, bridge)
+	iface.bridge_provider_status_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = "claude", profile_id = "claude", state = "present",
+		acp_adapter_json = fmt.tprintf(`{{"installed":true,"state":"ready","version":"0.0.1","checked_at":"2026-11-27T00:00:00Z","adapter_package":"%s","adapter_version":"0.0.1"}}`, contracts.ACP_CLAUDE_DESCRIPTOR.pkg.name)})
+	path := fmt.tprintf("/api/v1/bridges/%s/providers/claude", f.bridge_id)
+	response := bridge_provider_enable_handler(&f.ph, extension_test_request(f, path, `{"transport":"acp"}`))
+	testing.expect(t, response.status == 409 && strings.contains(response.body, "acp_installing"), response.body)
+	testing.expect_value(t, f.sink_rec.count, 1)
+	testing.expect_value(t, json_string(f.sink_rec.last_cmd.body_json, "type", context.temp_allocator), "install_acp_adapter")
+	transport, err := iface.get_provider_transport(&f.pr_repo, f.bridge_id, "claude"); defer delete(transport)
+	testing.expect(t, err.code == .None && transport == "", "the setting is not saved until ready")
+}
+
+// G9: the status row carries the ACP runtime kind from the compiled descriptor.
+@(test)
+r2_provider_status_reports_acp_runtime_kind :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := extension_test_setup(t, "r2_runtime_kind"); defer extension_test_teardown(f)
+	req := extension_test_request(f, fmt.tprintf("/api/v1/bridges/%s/provider-status", f.bridge_id))
+	req.method = "GET"
+	response := bridge_provider_status_handler(&f.ph, req)
+	testing.expect_value(t, response.status, 200)
+	value, err := json.parse_string(response.body)
+	if !testing.expect(t, err == nil) do return
+	data, _ := value.(json.Object)["data"].(json.Object)
+	providers, _ := data["providers"].(json.Array)
+	kinds := map[string]string{}
+	protocols := map[string]string{}
+	for item in providers {
+		row := item.(json.Object)
+		name, _ := row["provider"].(json.String)
+		if kind, is_string := row["acp_runtime_kind"].(json.String); is_string do kinds[string(name)] = string(kind)
+		else if _, is_null := row["acp_runtime_kind"].(json.Null); is_null do kinds[string(name)] = "null"
+		if protocol, is_string := row["acp_protocol"].(json.String); is_string do protocols[string(name)] = string(protocol)
+		else if _, is_null := row["acp_protocol"].(json.Null); is_null do protocols[string(name)] = "null"
+	}
+	// G9: the runtime's wire protocol, so the UI labels an app-server runtime from data.
+	testing.expect_value(t, protocols["claude"], "acp")
+	testing.expect_value(t, protocols["codex"], "codex_app_server")
+	testing.expect_value(t, protocols["antigravity"], "null")
+	testing.expect_value(t, kinds["claude"], "adapter")
+	testing.expect_value(t, kinds["copilot"], "system")
+	testing.expect_value(t, kinds["opencode"], "system")
+	testing.expect_value(t, kinds["antigravity"], "null")
+}
+
+// A gate Re-check that joins the user's own install never fails it as lost.
+@(test)
+r2_launch_gate_joins_a_user_install_without_owning_it :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := extension_test_setup(t, "r2_redetect_join"); defer extension_test_teardown(f)
+	r: provider_service.ACP_Redetector
+	redetect_test_enable(t, f, &r); defer provider_service.acp_redetector_destroy(&r)
+	iface.bridge_provider_status_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = "copilot", profile_id = "copilot", state = "present",
+		acp_adapter_json = `{"installed":false,"state":"missing","checked_at":"2026-11-27T00:00:00Z"}`})
+	path := fmt.tprintf("/api/v1/bridges/%s/providers/copilot/acp-adapter", f.bridge_id)
+	response := bridge_provider_acp_adapter_handler(&f.ph, extension_test_request(f, path, `{"action":"install"}`))
+	if !testing.expect_value(t, response.status, 202) do return
+	user := json_string(response.body, "command_id", context.temp_allocator)
+	entry, _, _ := iface.provider_catalog_get(&f.pr_repo, "copilot"); defer domain.provider_catalog_entry_destroy(entry)
+	testing.expect_value(t, provider_service.require_acp_ready(&f.pr_svc, f.bridge_id, entry, "").code, domain.Error_Code.ACP_Unavailable)
+	testing.expect_value(t, f.sink_rec.count, 1) // joined, not duplicated
+	testing.expect_value(t, provider_service.acp_redetect_pending_expired(&r, f.bridge_id, "copilot", time.time_add(time.now(), time.Hour)), "")
+	testing.expect_value(t, extension_test_state(t, f, user), "dispatched")
+}
+
+// A failed re-detect discover ends its in-flight state at once.
+@(test)
+r2_failed_redetect_discover_result_clears_in_flight :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := extension_test_setup(t, "r2_redetect_failed"); defer extension_test_teardown(f)
+	r: provider_service.ACP_Redetector
+	redetect_test_enable(t, f, &r); defer provider_service.acp_redetector_destroy(&r)
+	iface.bridge_provider_status_upsert(&f.pr_repo, {bridge_id = f.bridge_id, provider = "claude", profile_id = "claude", state = "present",
+		acp_adapter_json = `{"installed":false,"state":"missing_node","checked_at":"2026-11-27T00:00:00Z"}`})
+	sqlite.exec(&f.conn, "UPDATE bridge_provider_status SET acp_adapter_received_at='2020-01-01T00:00:00Z';")
+	redetect_test_read(t, f)
+	if !testing.expect_value(t, f.sink_rec.count, 1) do return
+	id := strings.clone(f.sink_rec.last_cmd.command_id, context.temp_allocator)
+	// Another bridge's failure for this id changes nothing.
+	failed := fmt.tprintf(`{{"command_id":"%s","status":"failed","error":{{"cause":"provider_catalog_not_ready"}}}}`, id)
+	testing.expect_value(t, bridge_extension_frame(&f.bh, "brg_other", "command_result", failed).code, domain.Error_Code.None)
+	provider_service.acp_redetector_clear_window(&r)
+	redetect_test_read(t, f)
+	testing.expect_value(t, f.sink_rec.count, 1) // still in flight
+	testing.expect_value(t, bridge_extension_frame(&f.bh, f.bridge_id, "command_result", failed).code, domain.Error_Code.None)
+	provider_service.acp_redetector_clear_window(&r)
+	redetect_test_read(t, f)
+	testing.expect_value(t, f.sink_rec.count, 2) // re-detected again
 }

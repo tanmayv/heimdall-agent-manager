@@ -107,7 +107,7 @@ test('Live Fleet: stale previews, conflict preservation, duplicate/lost Apply, r
     if (path.endsWith('/launch-defaults')) return response(settings);
     if (path.endsWith('/fleet/preview')) {
       if (holdPreview) return new Promise<Response>((resolve) => previews.push({ body, resolve }));
-      return response({ bridge_id: 'b1', expected_revision: body.expected_revision, affected_instances: 1 });
+      return response({ bridge_id: 'b1', expected_revision: body.expected_revision, affected_instances: 1, stopped_instances: 2 });
     }
     if (path.endsWith('/fleet/apply')) {
       if (applyMode === 'conflict') {
@@ -167,6 +167,7 @@ test('Live Fleet: stale previews, conflict preservation, duplicate/lost Apply, r
     await act(async () => previews[1].resolve(response({ bridge_id: 'b1', expected_revision: 1, affected_instances: 0 })));
     await settle();
     assert.match(get('home-fleet-scope-b1').textContent!, /0 running/);
+    assert.doesNotMatch(get('home-fleet-scope-b1').textContent!, /stopped/, 'an older hub without stopped_instances shows no stopped count');
     await act(async () => previews[0].resolve(response({ bridge_id: 'b1', expected_revision: 1, affected_instances: 99 })));
     await settle();
     assert.doesNotMatch(get('home-fleet-scope-b1').textContent!, /99/);
@@ -186,6 +187,7 @@ test('Live Fleet: stale previews, conflict preservation, duplicate/lost Apply, r
     await click('home-fleet-reset-b1');
     assert.match(get('home-fleet-default-b1-model').textContent!, /m1/);
     await choose('home-fleet-default-b1-model', 'm2');
+    assert.match(get('home-fleet-scope-b1').textContent!, /1 running chain agent would restart now\. 2 stopped instances will be updated\./);
     applyMode = 'lost';
     const before = countCalls('/fleet/apply');
     await act(async () => { get('home-fleet-apply-b1').click(); get('home-fleet-apply-b1').click(); });

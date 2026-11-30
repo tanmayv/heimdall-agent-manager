@@ -97,6 +97,10 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 	}
 	defer contracts.ext_split_events_destroy(raws)
 
+	// One usage source per instance (G7): hooks count only for a runtime
+	// whose context comes from its extension (an ACP child that loads the
+	// user's plugin still runs hooks; its protocol owns usage and context).
+	ext_owns_context := bridge_runtime_context_accepts(instance_id, .Extension)
 	for raw, i in raws {
 		ev, perr := contracts.ext_parse_event(raw)
 		if perr != .None {
@@ -148,18 +152,64 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 		}
 		s.last_event_at_ms = now
 		s.events_accepted += 1
-		token_changed := bridge_ext_token_usage_apply(&s.token_usage, ev, now)
-		if ev.usage_unavailable && s.token_usage.usage_supported && ev.session_id != "" && s.usage_dark_logged_session != ev.session_id {
-			delete(s.usage_dark_logged_session)
-			s.usage_dark_logged_session = strings.clone(ev.session_id)
-			fmt.eprintfln("extension: %s transcript usage unavailable for instance %s session %s; context usage will not be reported (logged once per session)", ev.provider, instance_id, ev.session_id)
-		}
+		token_changed := ext_owns_context && bridge_ext_token_fold_locked(s, instance_id, ev, now)
 		sync.mutex_unlock(&bridge_ext_mutex)
 		// Only the throttled snapshot goes upstream (agent_instance_status.token_usage).
 		if token_changed do bridge_ext_token_enqueue_due(now, instance_id)
 		res.accepted += 1
 	}
 	return
+}
+
+// bridge_ext_token_fold_locked folds one event into the instance's token
+// accumulator. Caller holds bridge_ext_mutex.
+@(private = "file")
+bridge_ext_token_fold_locked :: proc(s: ^Bridge_Ext_Instance_State, instance_id: string, ev: contracts.Ext_Event, now: i64) -> bool {
+	token_changed := bridge_ext_token_usage_apply(&s.token_usage, ev, now)
+	if ev.usage_unavailable && s.token_usage.usage_supported && ev.session_id != "" && s.usage_dark_logged_session != ev.session_id {
+		delete(s.usage_dark_logged_session)
+		s.usage_dark_logged_session = strings.clone(ev.session_id)
+		fmt.eprintfln("extension: %s transcript usage unavailable for instance %s session %s; context usage will not be reported (logged once per session)", ev.provider, instance_id, ev.session_id)
+	}
+	return token_changed
+}
+
+// bridge_ext_usage_observe feeds a provider usage report that did not arrive
+// as a ham.ext.v1 event (an ACP runtime's protocol usage notification) into
+// the same per-instance accumulator and throttled hub push as extension
+// ingest. ev must carry has_usage; it belongs to the main agent. The usage is
+// the protocol's, so it counts only for a runtime whose context comes from its
+// protocol; the context policy then sees it (bridge_context_observe), and an
+// ACP runtime compacts instead of rolling over (context_rollover.odin).
+bridge_ext_usage_observe :: proc(instance_id: string, ev: contracts.Ext_Event, now: i64) {
+	context.allocator = bridge_ext_allocator()
+	if strings.trim_space(instance_id) == "" || !ev.has_usage do return
+	if !bridge_runtime_context_accepts(instance_id, .Protocol) do return
+	defer bridge_context_observe(instance_id, .Protocol, false, now)
+	sync.mutex_lock(&bridge_ext_mutex)
+	s := bridge_ext_state_locked(instance_id)
+	if s == nil { sync.mutex_unlock(&bridge_ext_mutex); return }
+	token_changed := bridge_ext_token_fold_locked(s, instance_id, ev, now)
+	sync.mutex_unlock(&bridge_ext_mutex)
+	if token_changed do bridge_ext_token_enqueue_due(now, instance_id)
+}
+
+// bridge_ext_usage_snapshot is the runtime interface's usage read: the
+// instance's accumulated usage from extension events and ACP protocol usage
+// alike (one accumulator, G7). source is temp-allocated.
+bridge_ext_usage_snapshot :: proc(instance_id: string) -> (usage: contracts.Ext_Usage, ok: bool) {
+	sync.mutex_lock(&bridge_ext_mutex)
+	defer sync.mutex_unlock(&bridge_ext_mutex)
+	for s in bridge_ext_states {
+		if s.agent_instance_id != instance_id do continue
+		u := s.token_usage
+		if u.updated_at_ms == 0 do return {}, false
+		window := bridge_ext_token_usage_window(u)
+		return contracts.Ext_Usage{context_tokens = u.context_tokens, output_tokens_total = u.output_tokens_total,
+			has_output_tokens_total = u.has_output_total, context_window = window, has_context_window = window > 0,
+			source = strings.clone(u.context_source, context.temp_allocator)}, true
+	}
+	return {}, false
 }
 
 bridge_ext_ingest_result_destroy :: proc(res: ^Bridge_Ext_Ingest_Result) {

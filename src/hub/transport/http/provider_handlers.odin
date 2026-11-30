@@ -152,9 +152,25 @@ write_bridge_provider_view_json :: proc(
 	strings.write_string(b, "\",\"models_has_snapshot\":"); strings.write_string(b,"true" if view.models_has_snapshot else "false")
 	write_bridge_provider_transport_json(b, view)
 	strings.write_string(b, ",\"acp_availability\":")
-	contracts.write_acp_availability_json(b, provider_service.classify_acp_availability(view.catalog.provider, view.catalog.acp_recipe_json, bridge_capabilities_json, view.acp_adapter_json))
+	// Per profile: the same verdict the launch gate (require_acp_ready) applies to this profile.
+	availability, _ := provider_service.classify_acp_profile_availability(view.catalog.provider, view.catalog.acp_recipe_json, bridge_capabilities_json, view.acp_adapter_json, view.profile_id, view.profile_acp_adapter_json)
+	contracts.write_acp_availability_json(b, availability)
+	// Descriptor data for display: "system" (user-installed CLI the bridge only
+	// detects) or "adapter" (published package Heimdall installs); null without
+	// an ACP runtime. The UI words its actions from this, never the provider id.
+	strings.write_string(b, ",\"acp_runtime_kind\":")
+	if d, known := contracts.acp_provider_descriptor(view.catalog.provider); known && view.catalog.acp_recipe_json != "" {
+		strings.write_string(b, "\"system\"" if d.launch == .System else "\"adapter\"")
+	} else do strings.write_string(b, "null")
+	// The runtime's wire protocol (descriptor data), so the UI labels an
+	// app-server runtime without knowing which provider uses one.
+	strings.write_string(b, ",\"acp_protocol\":")
+	if d, known := contracts.acp_provider_descriptor(view.catalog.provider); known && view.catalog.acp_recipe_json != "" {
+		strings.write_byte(b, '"'); strings.write_string(b, contracts.ACP_PROTOCOL_NAMES[d.protocol]); strings.write_byte(b, '"')
+	} else do strings.write_string(b, "null")
 	write_bridge_provider_extension_json(b, view)
 	write_bridge_provider_profile_config_dir_json(b, view.catalog.provider)
+	write_bridge_provider_profile_fields_json(b, view.catalog.provider)
 	strings.write_string(b, ",\"models\":[")
 	for model, i in view.catalog.models {
 		if i > 0 do strings.write_byte(b, ',')
@@ -229,6 +245,33 @@ write_bridge_provider_profile_config_dir_json :: proc(b: ^strings.Builder, provi
 	strings.write_string(b, "\"}")
 }
 
+// write_bridge_provider_profile_fields_json tells the UI which provider-specific
+// fields a profile of this provider accepts (provider registry, the same
+// descriptor bridge profile validation reads), so the UI renders them from data
+// instead of branching on the provider id (G9).
+write_bridge_provider_profile_fields_json :: proc(b: ^strings.Builder, provider: string) {
+	d := contracts.provider_profile_descriptor(provider)
+	strings.write_string(b, ",\"profile_fields\":{\"env_fields\":[")
+	for f, i in d.profile_env_fields {
+		if i > 0 do strings.write_byte(b, ',')
+		strings.write_string(b, "{\"field\":\""); write_handler_json_string(b, f.field)
+		strings.write_string(b, "\",\"env\":\""); write_handler_json_string(b, f.env)
+		strings.write_string(b, "\",\"secret\":"); strings.write_string(b, "true" if f.secret else "false")
+		strings.write_string(b, ",\"label\":\""); write_handler_json_string(b, f.label)
+		strings.write_string(b, "\",\"help\":\""); write_handler_json_string(b, f.help)
+		strings.write_string(b, "\"}")
+	}
+	strings.write_string(b, "],\"auth_methods\":[")
+	for m, i in d.profile_auth_methods {
+		if i > 0 do strings.write_byte(b, ',')
+		strings.write_byte(b, '"'); write_handler_json_string(b, m); strings.write_byte(b, '"')
+	}
+	strings.write_string(b, "],\"launch_args\":"); strings.write_string(b, "true" if d.profile_launch_args else "false")
+	strings.write_string(b, ",\"custom_models\":"); strings.write_string(b, "true" if d.profile_custom_models else "false")
+	strings.write_string(b, ",\"shadow_home\":"); strings.write_string(b, "true" if d.profile_shadow_home else "false")
+	strings.write_byte(b, '}')
+}
+
 bridge_provider_status_response :: proc(
 	h: ^Provider_Handlers,
 	bridge_id, request_id, server_time: string,
@@ -245,8 +288,12 @@ bridge_provider_status_response :: proc(
 	strings.write_string(&b, "\",\"acp_runtime_supported\":")
 	strings.write_string(&b, "true" if acp_supported else "false")
 	strings.write_string(&b, ",\"providers\":[")
+	now := time.now()
 	for view, i in views {if i > 0 do strings.write_byte(&b, ',')
-		write_bridge_provider_view_json(&b, view, bridge.capabilities_json if found else "")}
+		write_bridge_provider_view_json(&b, view, bridge.capabilities_json if found else "")
+		// G5: a stale ACP report asks the bridge to re-detect (deduplicated, not awaited).
+		if found && view.profile_id == view.catalog.provider do provider_service.acp_read_redetect(h.providers.redetector, bridge, view.catalog.provider, view.catalog.transports_json, view.catalog.acp_recipe_json, view.acp_adapter_json, view.acp_adapter_received_at, now)
+	}
 	strings.write_string(&b, "],\"extension_commands\":[")
 	if h.providers.repo != nil && h.providers.repo.list_extension_commands != nil {
 		commands, command_err := iface.provider_extension_command_list(h.providers.repo, bridge_id)
@@ -447,9 +494,14 @@ bridge_provider_enable_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	input, parse_err := parse_provider_settings_update(req.body,provider)
 	if parse_err.code!=.None do return respond_error(parse_err,req.request_id)
 	if err:=provider_service.update_bridge_provider_settings(h.providers,bridge,provider,platform.clock_now(h.clock),input);err.code!=.None {
-		if err.code == .ACP_Unavailable && input.has_transport && input.transport == "acp" && bridge.status == .Online {
+		if err.code == .ACP_Unavailable && input.has_transport && contracts.runtime_transport_capabilities(input.transport).requires_recipe && bridge.status == .Online {
 			state := json_string(err.details_json, "state", context.temp_allocator)
-			if state == "missing" || state == "outdated" || state == "not_checked" {
+			// Selecting ACP re-detects every not-ready state on the bridge (an
+			// install, or a Re-check for user-installed CLIs), so a stale report
+			// (e.g. Node.js or the CLI installed since) never needs a restart.
+			switch state {
+			// "ready" here is a report bound to another catalog recipe.
+			case "missing", "outdated", "not_checked", "missing_node", "missing_npm", "error", "ready":
 				id, install_err := provider_acp_install_start(h, bridge.bridge_id, provider)
 				if install_err.code != .None do return respond_error(install_err, req.request_id)
 				defer delete(id)
@@ -701,9 +753,6 @@ parse_provider_settings_update :: proc(body, provider: string) -> (provider_serv
   if !valid do return {},domain.domain_error(.Validation_Failed,"profile_id must be a string")
   input.profile_id=strings.clone(string(profile),context.temp_allocator)
  }
- if _,present:=obj["transport"];present && domain.profile_effective_id(provider,input.profile_id)!=provider {
-  return {},domain.domain_error(.Transport_Is_Provider_Wide,"transport is configured per provider, not per profile")
- }
  if item,present:=obj["enabled"];present {
   enabled,valid:=item.(json.Boolean)
   if !valid do return {},domain.domain_error(.Validation_Failed,"enabled must be a JSON boolean")
@@ -726,8 +775,10 @@ parse_provider_settings_update :: proc(body, provider: string) -> (provider_serv
 write_bridge_provider_transport_json :: proc(b: ^strings.Builder, view: provider_service.Bridge_Provider_View) {
  strings.write_string(b,",\"transport\":")
  if view.transport=="" {strings.write_string(b,"null")} else {strings.write_byte(b,'"');write_handler_json_string(b,view.transport);strings.write_byte(b,'"')}
- strings.write_string(b,",\"effective_transport\":\"");write_handler_json_string(b,contracts.runtime_transport_or_pty(view.effective_transport))
- strings.write_string(b,"\",\"transports\":");strings.write_string(b,view.catalog.transports_json if view.catalog.transports_json!="" else "[\"pty\"]")
+ // The Hub's resolved selection for this profile; null only when it cannot be resolved.
+ strings.write_string(b,",\"effective_transport\":")
+ if view.effective_transport=="" {strings.write_string(b,"null")} else {strings.write_byte(b,'"');write_handler_json_string(b,view.effective_transport);strings.write_byte(b,'"')}
+ strings.write_string(b,",\"transports\":");strings.write_string(b,view.catalog.transports_json if view.catalog.transports_json!="" else "[\"pty\"]")
  strings.write_string(b,",\"default_transport\":\"");write_handler_json_string(b,contracts.runtime_transport_or_pty(view.catalog.default_transport))
  strings.write_string(b,"\",\"acp_adapter\":");strings.write_string(b,view.acp_adapter_json if view.catalog.acp_recipe_json!="" && view.acp_adapter_json!="" else "null")
 }

@@ -99,7 +99,8 @@ test_dispatch_provider_override_empty_model_matches_catalog :: proc(t: ^testing.
 	if !ok do return
 	chain := seed_live_chain(t, fx, "chain_dispatch_model")
 	seed_fleet(fx, chain, "agt_w")
-	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "stopped") // old Claude selection
+	// No instance yet: the fleet row's runtime applies to the new instance. An
+	// existing one keeps its own runtime (launch_runtime.odin).
 	pv_impl := sqlite.Provider_Repo_SQLite{conn = &fx.conn}
 	pv_repo := sqlite.new_provider_repository(&pv_impl, &fx.conn)
 	_, _ = iface.bridge_provider_status_upsert(&pv_repo, domain.Bridge_Provider_Status{bridge_id = "br_1", provider = "codex", state = "present"})
@@ -115,12 +116,15 @@ test_dispatch_provider_override_empty_model_matches_catalog :: proc(t: ^testing.
 	defer delete(provider)
 	defer delete(model)
 	testing.expect(t, provider == "codex" && model != "" && !strings.has_prefix(model, "claude"), "catalog resolves the provider override")
-	_ = publish_task(t, fx, chain, "task_dispatch_model")
-	lease, held := lease_of(fx, "inst_w1")
-	if !testing.expect(t, held, "warm instance leased") do return
+	task := publish_task(t, fx, chain, "task_dispatch_model")
+	lease, held := work_lease_of_task(fx, task)
+	if !testing.expect(t, held, "new instance leased") do return
 	testing.expect_value(t, lease.provider, provider)
 	testing.expect_value(t, lease.model, model)
-	testing.expect(t, len(log.cmds) > 0 && strings.contains(log.cmds[0].body_json, model) && !strings.contains(log.cmds[0].body_json, "claude-opus-5-5"), "wake uses catalog default, never old instance model")
+	inst, _, _ := iface.agent_get_instance(&fx.agents, lease.holder_instance_id)
+	testing.expect(t, inst.provider == provider && inst.model == model, "the new instance is created with the catalog default")
+	domain.agent_instance_destroy(&inst)
+	testing.expect(t, len(log.cmds) > 0 && strings.contains(log.cmds[0].body_json, model) && !strings.contains(log.cmds[0].body_json, "claude-opus-5-5"), "wake uses catalog default")
 	runtime, found := get_facet(&fx.svc, get_task(fx, "task_dispatch_model"), 1, FACET_RUNTIME)
 	testing.expect(t, found && jsonx.extract_string(runtime.body_json, "model", "", true, context.temp_allocator) == model, "runtime facet matches the launched model")
 }
@@ -132,7 +136,6 @@ test_dispatch_discovered_default_and_explicit_selection :: proc(t: ^testing.T) {
 	if !ok do return
 	chain:=seed_live_chain(t,fx,"chain_discovered_default")
 	seed_fleet(fx,chain,"agt_w")
-	seed_instance(fx,chain,"inst_w1","agt_w","br_1","stopped")
 	impl:sqlite.Provider_Repo_SQLite
 	repo:=sqlite.new_provider_repository(&impl,&fx.conn)
 	_,_=iface.bridge_provider_status_upsert(&repo,{bridge_id="br_1",provider="codex",state="present"})
@@ -155,8 +158,8 @@ test_dispatch_discovered_default_and_explicit_selection :: proc(t: ^testing.T) {
 	fleets,_:=iface.taskchain_list_fleets_by_chain(&fx.repo,chain.chain_id,"u1")
 	fleets[0].provider="codex";fleets[0].model=""
 	_,_=iface.taskchain_upsert_fleet(&fx.repo,fleets[0])
-	_=publish_task(t,fx,chain,"task_discovered_default")
-	lease,held:=lease_of(fx,"inst_w1")
+	task:=publish_task(t,fx,chain,"task_discovered_default")
+	lease,held:=work_lease_of_task(fx,task)
 	testing.expect(t,held)
 	testing.expect_value(t,lease.model,"new-discovered-launch-id")
 	testing.expect(t,len(log.cmds)>0 && strings.contains(log.cmds[0].body_json,"new-discovered-launch-id"),"discovered ID reaches launch command unchanged")

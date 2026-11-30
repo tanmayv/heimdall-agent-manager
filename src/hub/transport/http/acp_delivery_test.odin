@@ -15,12 +15,24 @@ import project_service "odin_test:hub/service/project"
 // Hub-side ACP delivery evidence and conversation-level Send now. Uses the real
 // SQLite schema (including acp_delivery_001), unit of work and HTTP handlers.
 
-Ad_Sink :: struct { commands: [dynamic]string, offline: bool, allocator: mem.Allocator }
+Ad_Sink :: struct { commands: [dynamic]string, offline, refuse: bool, cause: string, allocator: mem.Allocator }
 ad_sink_send :: proc(ctx: rawptr, command: project_service.Runtime_Command) -> (bool, domain.Domain_Error) {
     sink := (^Ad_Sink)(ctx)
     if sink.offline do return false, domain.domain_error(.Bridge_Offline, "offline")
     append(&sink.commands, strings.clone(command.body_json, sink.allocator))
     return true, {}
+}
+// A sink that waits for the bridge's command_result (PTY Send now's outcome).
+ad_sink_wait :: proc(ctx: rawptr, command: project_service.Runtime_Command, timeout_ms: int) -> (string, bool, domain.Domain_Error) {
+    sink := (^Ad_Sink)(ctx)
+    if sink.offline do return "", false, domain.domain_error(.Bridge_Offline, "offline")
+    append(&sink.commands, strings.clone(command.body_json, sink.allocator))
+    if sink.refuse {
+        err := domain.domain_error(.Conflict, "the agent runtime did not accept the command")
+        err.cause = sink.cause
+        return "", false, err
+    }
+    return strings.clone(`{"type":"command_result","status":"succeeded"}`), true, {}
 }
 ad_cmd :: proc(f: ^ACP_Chat_Fixture, kind: string, n: int) -> string {
     i := 0
@@ -324,16 +336,23 @@ ad_relaunch_reopens_never_dispatched_and_discards_inflight :: proc(t: ^testing.T
     testing.expect(t, r.status == 200 && strings.contains(r.body, `"steering_supported":true`) && strings.contains(r.body, `"launch_epoch":"epoch2"`), r.body)
 }
 
+// The relayed segment names every user input it answers (one prompt or a
+// steered batch) so the UI can place it causally; nothing is stored.
 @(test)
-ad_assistant_upsert_records_all_batch_input_ids :: proc(t: ^testing.T) {
+ad_assistant_segment_relays_all_batch_input_ids :: proc(t: ^testing.T) {
     arena := ad_arena(); defer virtual.arena_destroy(&arena)
     context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
     f: ACP_Chat_Fixture; ad_open(t, &f); defer mq_http_base_close(f.mq.base)
-    a := ad_send(t, &f, "a"); b := ad_send(t, &f, "b")
-    input := contracts.ACP_Assistant_Message_Input{launch_epoch = "epoch", turn_id = "turn", message_id = "msg_0123456789abcdef", revision = 1, body = acp_chat_seal("answer"), message_status = "pending", input_ids = {a, b}}
-    r := acp_chat_call(&f, input); testing.expect(t, r.status == 201, r.body)
-    row, _, _ := iface.content_get_message(&f.mq.repo, input.message_id)
-    testing.expect(t, strings.contains(row.metadata_json, fmt.tprintf(`"input_ids":["%s","%s"]`, a, b)), row.metadata_json)
+    b: Acp_Chat_Bus; b.slot = -1; defer acp_chat_bus_close(&b)
+    if !acp_chat_bus_open(t, &f, &b) do return
+    a := ad_send(t, &f, "a"); c := ad_send(t, &f, "b")
+    for _ in 0..<2 do _ = acp_chat_bus_frame(&b) // the two sends' own chat events
+    input := contracts.ACP_Assistant_Message_Input{launch_epoch = "epoch", turn_id = "turn", message_id = "msg_0123456789abcdef", revision = 1, body = acp_chat_seal("answer"), message_status = "pending", input_ids = {a, c}}
+    r := acp_chat_call(&f, input); testing.expect(t, r.status == 200, r.body)
+    frame := acp_chat_bus_frame(&b)
+    testing.expect(t, strings.contains(frame, fmt.tprintf(`"input_ids":["%s","%s"]`, a, c)), frame)
+    _, found, _ := iface.content_get_message(&f.mq.repo, input.message_id)
+    testing.expect(t, !found)
     input.revision = 2; input.input_ids = {"bad id"}
     r = acp_chat_call(&f, input); testing.expect_value(t, r.status, 400)
 }
@@ -392,4 +411,140 @@ ad_default_unread_agent_read_after_bridge_admission_is_read_evidence :: proc(t: 
     r = agent_action_chat_read_handler(&f.mq.agent_handlers, ad_agent_req(&f, "/api/v1/agent-actions/chat/read", `{"agent_instance_id":"inst_mq","params":{}}`))
     testing.expect(t, r.status == 200 && !strings.contains(r.body, held), r.body)
     testing.expect_value(t, ad_count(&f,contracts.ACP_INPUTS_READ_COMMAND), 1)
+}
+
+// A runtime without members (PTY): Send now is accepted for it, dispatched
+// with no message ids, its outcome is the bridge's command result, and a
+// repeat of the same request is a no-op.
+@(test)
+ad_pty_send_now_is_memberless_and_idempotent_per_request :: proc(t: ^testing.T) {
+    arena := ad_arena(); defer virtual.arena_destroy(&arena)
+    context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+    f: ACP_Chat_Fixture; ad_open(t, &f); defer mq_http_base_close(f.mq.base)
+    f.mq.svc.bridge_command_sink.send_runtime_command_wait = ad_sink_wait
+    inst, _, _ := iface.agent_get_instance(&f.mq.base.ag_repo, "inst_mq")
+    inst.runtime_transport = "pty"; inst.run_count += 1; _, _, _ = iface.agent_save_instance(&f.mq.base.ag_repo, inst)
+    a := ad_send(t, &f, "a")
+    _, tracked, _ := iface.content_get_input_delivery(&f.mq.repo, a)
+    testing.expect(t, !tracked, "PTY rows keep no delivery record")
+    g := get_send_now_handler(&f.mq.handlers, mq_http_req(f.mq.base, "/api/v1/chats/chat_mq/send-now", ""))
+    testing.expect(t, g.status == 200 && strings.contains(g.body, `"send_now":"notice"`), g.body)
+    r := ad_send_now(&f, "req_p", ids = {a}); testing.expect(t, r.status == 200, r.body)
+    outcome, batch, attempt := ad_batch_of(r.body)
+    testing.expect_value(t, outcome, "delivered"); testing.expect_value(t, attempt, 1)
+    testing.expect_value(t, ad_count(&f, "acp_send_now_batch"), 1)
+    cmd: contracts.ACP_Send_Now_Batch_Command
+    testing.expect(t, json.unmarshal_string(ad_cmd(&f, "acp_send_now_batch", 0), &cmd, allocator = context.temp_allocator) == nil)
+    testing.expect(t, cmd.batch_id == batch && cmd.attempt == 1 && cmd.launch_epoch == "epoch" && len(cmd.message_ids) == 0, "dispatched without members")
+    testing.expect_value(t, cmd.command_id, fmt.tprintf("cmd_sn_%s_a1", batch))
+    got, _, _ := iface.content_get_send_now_batch(&f.mq.repo, batch)
+    testing.expect(t, got.state == "delivered" && got.member_ids_json == "[]", got.state)
+    // A repeat click with the same request is a no-op.
+    r = ad_send_now(&f, "req_p"); outcome, _, _ = ad_batch_of(r.body)
+    testing.expect_value(t, outcome, "delivered")
+    testing.expect_value(t, ad_count(&f, "acp_send_now_batch"), 1)
+    // A refused command is an honest failure; the retry bumps the attempt.
+    f.delivery_sink.refuse = true
+    r = ad_send_now(&f, "req_q"); testing.expect_value(t, r.status, 503)
+    outcome, batch, _ = ad_batch_of(r.body); testing.expect_value(t, outcome, "failed")
+    got, _, _ = iface.content_get_send_now_batch(&f.mq.repo, batch)
+    testing.expect_value(t, got.error, "send_failed")
+    f.delivery_sink.refuse = false
+    r = ad_send_now(&f, "req_q"); outcome, _, attempt = ad_batch_of(r.body)
+    testing.expect_value(t, outcome, "delivered"); testing.expect_value(t, attempt, 2)
+    testing.expect(t, strings.contains(ad_cmd(&f, "acp_send_now_batch", 2), fmt.tprintf("cmd_sn_%s_a2", batch)))
+    // An offline bridge fails honestly; a stale epoch is refused.
+    f.delivery_sink.offline = true
+    r = ad_send_now(&f, "req_o"); testing.expect_value(t, r.status, 503)
+    outcome, batch, _ = ad_batch_of(r.body); testing.expect_value(t, outcome, "failed")
+    got, _, _ = iface.content_get_send_now_batch(&f.mq.repo, batch)
+    testing.expect_value(t, got.error, "bridge_offline")
+    f.delivery_sink.offline = false
+    r = ad_send_now(&f, "req_s", epoch = "old"); testing.expect_value(t, r.status, 409)
+    testing.expect_value(t, ad_count(&f, "acp_send_now_batch"), 3)
+}
+
+// A memberless Send now the runtime did not deliver is never recorded as
+// delivered: a stopped agent fails with agent_stopped, and a held-back one
+// (a context rollover) is reported queued with its reason; the bridge
+// keeps the notice, and a retry once it can type delivers.
+@(test)
+ad_pty_send_now_not_delivered_reports_the_runtime_reason :: proc(t: ^testing.T) {
+    arena := ad_arena(); defer virtual.arena_destroy(&arena)
+    context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+    f: ACP_Chat_Fixture; ad_open(t, &f); defer mq_http_base_close(f.mq.base)
+    f.mq.svc.bridge_command_sink.send_runtime_command_wait = ad_sink_wait
+    inst, _, _ := iface.agent_get_instance(&f.mq.base.ag_repo, "inst_mq")
+    inst.runtime_transport = "pty"; inst.run_count += 1; _, _, _ = iface.agent_save_instance(&f.mq.base.ag_repo, inst)
+    _ = ad_send(t, &f, "a")
+    f.delivery_sink.refuse = true
+    f.delivery_sink.cause = contracts.RUNTIME_SEND_NOW_CAUSE[.Not_Running]
+    r := ad_send_now(&f, "req_dead"); testing.expect_value(t, r.status, 503)
+    outcome, batch, _ := ad_batch_of(r.body); testing.expect_value(t, outcome, "failed")
+    got, _, _ := iface.content_get_send_now_batch(&f.mq.repo, batch)
+    testing.expect(t, got.state == "failed" && got.error == "agent_stopped", got.error)
+    f.delivery_sink.cause = contracts.RUNTIME_SEND_NOW_CAUSE[.Held]
+    r = ad_send_now(&f, "req_held"); testing.expect_value(t, r.status, 202)
+    outcome, batch, _ = ad_batch_of(r.body); testing.expect_value(t, outcome, "queued")
+    got, _, _ = iface.content_get_send_now_batch(&f.mq.repo, batch)
+    testing.expect(t, got.state == "failed" && got.error == "held", got.error)
+    f.delivery_sink.refuse = false; f.delivery_sink.cause = ""
+    attempt: i64
+    r = ad_send_now(&f, "req_held"); outcome, _, attempt = ad_batch_of(r.body)
+    testing.expect_value(t, outcome, "delivered"); testing.expect_value(t, attempt, 2)
+}
+
+// delivers_inputs (contracts.Runtime_Transport_Capabilities): a PTY agent reads
+// its own conversation, so it has no runtime input fetch, and bridge admission
+// (legacy read_at) is what its unread view follows.
+@(test)
+ad_pty_has_no_runtime_input_fetch_and_reads_the_legacy_unread_view :: proc(t: ^testing.T) {
+    arena := ad_arena(); defer virtual.arena_destroy(&arena)
+    context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+    f: ACP_Chat_Fixture; ad_open(t, &f); defer mq_http_base_close(f.mq.base)
+    inst, _, _ := iface.agent_get_instance(&f.mq.base.ag_repo, "inst_mq")
+    inst.runtime_transport = "pty"; inst.run_count += 1; _, _, _ = iface.agent_save_instance(&f.mq.base.ag_repo, inst)
+    a := ad_send(t, &f, "a")
+    r := agent_action_chat_fetch_handler(&f.mq.agent_handlers, ad_agent_req(&f, "/api/v1/agent-actions/chat/fetch", `{"agent_instance_id":"inst_mq","params":{"input_source":"bridge_acp","unread_only":true,"receiver_only":true,"oldest_first":true,"limit":100}}`))
+    testing.expect_value(t, r.status, 403)
+    r = agent_action_chat_read_handler(&f.mq.agent_handlers, ad_agent_req(&f, "/api/v1/agent-actions/chat/read", fmt.tprintf(`{{"agent_instance_id":"inst_mq","params":{{"ack_message_ids":["%s"]}}}}`, a)))
+    testing.expect(t, r.status == 200, r.body)
+    r = agent_action_chat_read_handler(&f.mq.agent_handlers, ad_agent_req(&f, "/api/v1/agent-actions/chat/read", `{"agent_instance_id":"inst_mq","params":{"limit":50}}`))
+    testing.expect(t, r.status == 200, r.body)
+    testing.expect(t, !strings.contains(r.body, a), "an admitted message is read for a PTY agent")
+}
+
+// Ninjy regression (ACP -> PTY switch): an ACP record left `sent` by the earlier
+// ACP run is settled by the PTY run's own read, so the row stops rendering
+// "Sending"; no ACP queue drop goes to a PTY runtime. Another agent's read of
+// the conversation is observation only and never marks the target's input read.
+@(test)
+ad_pty_read_settles_stale_acp_ledger_and_cross_agent_read_is_observation :: proc(t: ^testing.T) {
+    arena := ad_arena(); defer virtual.arena_destroy(&arena)
+    context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+    f: ACP_Chat_Fixture; ad_open(t, &f); defer mq_http_base_close(f.mq.base)
+    id := ad_send(t, &f, "sent on acp, consumed on pty")
+    testing.expect_value(t, ad_row(&f, id).state, "sent")
+    inst, _, _ := iface.agent_get_instance(&f.mq.base.ag_repo, "inst_mq")
+    inst.runtime_transport = "pty"; inst.run_count += 1
+    _, switched, serr := iface.agent_save_instance(&f.mq.base.ag_repo, inst); testing.expect(t, switched, serr.message)
+    reader := inst
+    reader.agent_instance_id = "inst_reader"; reader.launch_epoch = ""; reader.conversation_id = ""
+    _, saved, rerr := iface.agent_save_instance(&f.mq.base.ag_repo, reader); testing.expect(t, saved, rerr.message)
+    // Cross-agent default read: rows come back, nothing is consumed.
+    req := mq_http_req(f.mq.base, "/api/v1/agent-actions/chat/read", `{"agent_instance_id":"inst_reader","params":{"target_instance_id":"inst_mq"}}`)
+    req.headers = {{name = "Authorization", value = fmt.tprintf("Bearer %s", f.mq.base.bridge_token)}, {name = "X-Heimdall-Instance-Token", value = "hit_inst_reader"}}
+    r := agent_action_chat_read_handler(&f.mq.agent_handlers, req)
+    testing.expect(t, r.status == 200 && strings.contains(r.body, id), r.body)
+    testing.expect(t, strings.contains(r.body, `"mark_read":false`), r.body)
+    m, _, _ := iface.content_get_message(&f.mq.repo, id)
+    testing.expect_value(t, m.read_at, "")
+    testing.expect_value(t, ad_row(&f, id).agent_read_at, "")
+    // The PTY run's own default read consumes it and settles the old ledger.
+    r = agent_action_chat_read_handler(&f.mq.agent_handlers, ad_agent_req(&f, "/api/v1/agent-actions/chat/read", `{"agent_instance_id":"inst_mq","params":{"limit":50}}`))
+    testing.expect(t, r.status == 200 && strings.contains(r.body, id), r.body)
+    row := ad_row(&f, id)
+    testing.expect(t, row.agent_read_at != "" && row.state == "delivered" && row.mode == "read", "PTY read settles the stale ACP record")
+    testing.expect(t, strings.contains(ad_message_json(&f, id), `"status":"read"`), ad_message_json(&f, id))
+    testing.expect_value(t, ad_count(&f, contracts.ACP_INPUTS_READ_COMMAND), 0)
 }

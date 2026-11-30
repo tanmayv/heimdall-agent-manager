@@ -55,6 +55,32 @@ Ext_Event_Kind :: enum {
 	Compaction,
 }
 
+// Ext_Capability is one feature a provider extension declares in its hello
+// (payload.capabilities). Adapters declare an Ext_Capabilities set and the hello
+// serializer writes the names in enum order; consumers compare names through
+// ext_capability_name so producer and consumer share one vocabulary.
+Ext_Capability :: enum {
+	Activity,
+	Subagents,
+	Permissions,
+	File_Edits,
+	Session_Id,
+	Usage, // the provider emits usage.context_tokens
+}
+Ext_Capabilities :: bit_set[Ext_Capability]
+
+ext_capability_name :: proc(c: Ext_Capability) -> string {
+	switch c {
+	case .Activity:    return "activity"
+	case .Subagents:   return "subagents"
+	case .Permissions: return "permissions"
+	case .File_Edits:  return "file_edits"
+	case .Session_Id:  return "session_id"
+	case .Usage:       return "usage"
+	}
+	return ""
+}
+
 Ext_Error :: enum {
 	None,
 	Too_Large,
@@ -111,6 +137,14 @@ Ext_Usage :: struct {
 	context_window:          i64,
 	has_context_window:      bool,
 	source:                  string, // owned
+}
+
+// codex_context_tokens is Codex's own "tokens in context window" for one
+// request: its total tokens minus the reasoning output, which Codex does not
+// keep in the window. Shared by every Codex usage reader (PTY rollout
+// transcript and app-server thread/tokenUsage/updated) so they agree.
+codex_context_tokens :: proc(total_tokens, reasoning_output_tokens: i64) -> i64 {
+	return max(total_tokens - max(reasoning_output_tokens, 0), 0)
 }
 
 // ext_est_tokens is the byte→token heuristic shared by producer and consumers.

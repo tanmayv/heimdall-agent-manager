@@ -38,10 +38,9 @@ Content_List_Conversation_Project_Links_Proc :: proc(ctx: rawptr, owner_user_id:
 Content_Conversation_By_Instance_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, agent_instance_id: string) -> (domain.Chat_Conversation, bool, domain.Domain_Error)
 
 Content_Repository :: struct {
+	claim_message_request: proc(ctx: rawptr, message_id: string) -> (bool, domain.Domain_Error),
 	conversation_by_instance: Content_Conversation_By_Instance_Proc,
  action_conversation: proc(ctx:rawptr,owner:domain.User_ID,instance_id:string)->(domain.Chat_Conversation,bool,domain.Domain_Error),
-	get_assistant_turn: Content_Get_Assistant_Turn_Proc,
-	save_assistant_turn: Content_Save_Assistant_Turn_Proc,
 	get_input_delivery: Content_Get_Input_Delivery_Proc,
 	save_input_delivery: Content_Save_Input_Delivery_Proc,
 	list_open_input_deliveries: Content_List_Open_Input_Deliveries_Proc,
@@ -51,6 +50,17 @@ Content_Repository :: struct {
 	get_input_runtime: Content_Get_Input_Runtime_Proc,
 	save_input_runtime: Content_Save_Input_Runtime_Proc,
 	set_message_delivery_flags: Content_Set_Message_Delivery_Flags_Proc,
+	// Reply origin (R7, reply_origin.odin).
+	record_input_consumption: Content_Record_Input_Consumption_Proc,
+	list_input_consumptions: Content_List_Input_Consumptions_Proc,
+	get_reply_watermark: Content_Get_Reply_Watermark_Proc,
+	advance_reply_watermark: Content_Advance_Reply_Watermark_Proc,
+	set_authenticated_channel_origin: proc(ctx: rawptr, owner: domain.User_ID, conversation_id, message_id, provider, binding_id: string) -> (bool, domain.Domain_Error),
+	message_origin: Content_Message_Origin_Proc,
+	conversation_has_channel: Content_Conversation_Has_Channel_Proc,
+	// The unread tray's message high-water mark (agent_notified.odin).
+	note_agent_notified: Content_Note_Agent_Notified_Proc,
+	agent_notified_through: Content_Agent_Notified_Through_Proc,
 	ctx: rawptr,
 	// Atomically insert one answer only while source is the last visible row.
 	// A duplicate returns the original row with inserted=false, before freshness.
@@ -140,4 +150,10 @@ content_list_conversation_project_links :: proc(r: ^Content_Repository, owner: d
 content_latest_user_visible_message :: proc(r: ^Content_Repository, cid: string, owner: domain.User_ID) -> (domain.Chat_Message, bool, domain.Domain_Error) {
 	if r == nil || r.latest_user_visible_message == nil do return {}, false, domain.domain_error(.Internal_Error, "latest visible message repository is not configured")
 	return r.latest_user_visible_message(r.ctx, cid, owner)
+}
+
+// Call only for a verified inbound and its transaction-local binding receipt.
+content_set_authenticated_channel_origin :: proc(r: ^Content_Repository, owner: domain.User_ID, conversation_id, message_id, provider, binding_id: string) -> (bool, domain.Domain_Error) {
+	if r==nil || r.set_authenticated_channel_origin==nil do return false,domain.domain_error(.Internal_Error,"channel origin repository is not configured")
+	return r.set_authenticated_channel_origin(r.ctx,owner,conversation_id,message_id,provider,binding_id)
 }

@@ -51,6 +51,14 @@ export const providerSetupApi = {
     return { ...current, discovery: { state: 'complete', requested_at: requestedAt, completed_at: new Date().toISOString() },
       providers: (Array.isArray(status?.providers) ? status.providers : []).filter((p: any) => !p.profile_id || p.profile_id === p.provider) };
   },
+  /**
+   * Explicit re-detection of one provider on the bridge (binary, version, Node.js,
+   * npm, ACP runtime), then a fresh read. Offline bridges can only be re-read.
+   */
+  async redetect(current: ProviderSetupResponse, provider: string): Promise<ProviderSetupResponse> {
+    if (current.bridge.status === 'online') await discoverBridgeProviders(current.bridge.bridge_id, 'providers', true, [provider]);
+    return providerSetupApi.get(current.bridge.bridge_id, true, true);
+  },
   /** Explicit second stage. Hub derives the present + enabled provider filter. */
   async refreshModels(current: ProviderSetupResponse): Promise<ProviderSetupResponse> {
     const status = await discoverBridgeProviders(current.bridge.bridge_id, 'models');
@@ -61,8 +69,10 @@ export const providerSetupApi = {
     invalidateBridgeProviderStatus(current.bridge.bridge_id);
     return { ...current, providers: current.providers.map((entry) => entry.provider === provider && (entry.profile_id || entry.provider) === (profileId || provider) ? { ...entry, enabled } : entry) };
   },
-  async setTransport(current: ProviderSetupResponse, provider: string, transport: RuntimeTransport | null): Promise<ProviderSetupResponse> {
-    await cookieMutation(`/bridges/${encodeURIComponent(current.bridge.bridge_id)}/providers/${encodeURIComponent(provider)}`, 'PUT', { transport });
+  /** The transport is chosen per profile; no profileId (or the provider id) is the default profile. */
+  async setTransport(current: ProviderSetupResponse, provider: string, transport: RuntimeTransport | null, profileId?: string): Promise<ProviderSetupResponse> {
+    const profile = profileId && profileId !== provider ? { profile_id: profileId } : {};
+    await cookieMutation(`/bridges/${encodeURIComponent(current.bridge.bridge_id)}/providers/${encodeURIComponent(provider)}`, 'PUT', { transport, ...profile });
     invalidateBridgeProviderStatus(current.bridge.bridge_id);
     return providerSetupApi.get(current.bridge.bridge_id, true, true);
   },
@@ -89,9 +99,13 @@ export async function refreshBridgeProviderCatalog(bridgeId: string): Promise<an
   return discoverBridgeProviders(bridgeId, 'models', false);
 }
 
-/** Explicit discovery stage; reads never start probes. */
-export async function discoverBridgeProviders(bridgeId: string, stage: 'providers' | 'models', invalidate = true) {
-  const raw = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/providers/discover`, 'POST', { stage });
+/**
+ * Explicit, awaited discovery stage. A status read never waits on a probe; the
+ * Hub itself asks the bridge to re-detect a stale ACP report in the background
+ * (G5), and the next read shows the result.
+ */
+export async function discoverBridgeProviders(bridgeId: string, stage: 'providers' | 'models', invalidate = true, providers?: string[]) {
+  const raw = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/providers/discover`, 'POST', providers?.length ? { stage, providers } : { stage });
   if (invalidate) invalidateBridgeProviderStatus(bridgeId);
   return normalizeProviderStatus(raw, bridgeId);
 }

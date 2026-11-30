@@ -41,16 +41,17 @@ function PreviewApply({ bridgeId, draft, valid, busy, dirty, replay, onApply }: 
   const preview = usePreviewBridgeFleetQuery({ bridgeId, draft: body }, { skip: !valid || replay });
   // currentData belongs to THIS complete draft; data may be a previous response.
   const count = preview.currentData?.affected_instances;
+  const stopped = preview.currentData?.stopped_instances ?? 0;
   return <div className="home-fleet-apply">
     <Text role="caption" tone="muted" data-debug-id={`home-fleet-scope-${bridgeId}`} aria-live="polite">
       Saves this bridge’s default and overrides for coordinators, workers and reviewers across all chains.
       {' '}{replay ? 'Previous Apply result is unknown. Retry the same request to recover it.'
         : !valid ? 'Choose available providers and models.' : preview.isError ? 'Affected count unavailable. Your draft is kept.'
         : count === undefined || preview.isFetching ? 'Checking affected running chain agents…'
-        : `${count} running chain ${count === 1 ? 'agent' : 'agents'} would restart now. Apply checks again.`}
+        : `${count} running chain ${count === 1 ? 'agent' : 'agents'} would restart now.${stopped > 0 ? ` ${stopped} stopped ${stopped === 1 ? 'instance' : 'instances'} will be updated.` : ''} Apply checks again.`}
     </Text>
     {valid && !replay && <Button size="sm" variant="ghost" disabled={busy || preview.isFetching} data-debug-id={`home-fleet-preview-retry-${bridgeId}`} onClick={() => void preview.refetch()}>{preview.isError ? 'Retry count' : 'Refresh count'}</Button>}
-    <Button size="sm" variant="primary" data-debug-id={`home-fleet-apply-${bridgeId}`} disabled={busy || (!replay && (!valid || preview.isFetching || preview.isError || count === undefined || (!dirty && count === 0)))} onClick={onApply}>{busy ? 'Applying…' : replay ? 'Recover Apply result' : 'Apply'}</Button>
+    <Button size="sm" variant="primary" data-debug-id={`home-fleet-apply-${bridgeId}`} disabled={busy || (!replay && (!valid || preview.isFetching || preview.isError || count === undefined || (!dirty && count === 0 && stopped === 0)))} onClick={onApply}>{busy ? 'Applying…' : replay ? 'Recover Apply result' : 'Apply'}</Button>
   </div>;
 }
 

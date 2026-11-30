@@ -3,15 +3,17 @@
  *
  * A card with the runtime status pill and detail line, the current configuration
  * (`<bridge>` · Provider · `<model>` · PTY|ACP, then the project folder), and the
- * lifecycle actions: Restart / Stop / "…" → Force stop while running, Start when
- * stopped. Force stop is confirmed in ForceStopDialog.
+ * lifecycle actions: Restart / Stop while running, Start when stopped. Force restart
+ * is always visible, Force stop for anything that is not confirmed stopped; both are
+ * confirmed in ForceStopDialog.
  *
  * `runtimeSectionView` is the pure status model (exported for tests).
  */
-import React, { useEffect, useState } from 'react';
-import { Button, Icon, IconButton, Menu, StatusPill, Text, type Tone } from '@ui';
+import React, { useState } from 'react';
+import { Button, Icon, StatusPill, Text, type Tone } from '@ui';
 import { agentStopReasonLabel } from '../../utils/agentStatus';
-import { FORCE_STOP_NOTE, ForceStopDialog } from './ForceStopDialog';
+import { runtimeTransportLabel, type RuntimeTransport } from '../../api/runtimeTransport';
+import { FORCE_OFFLINE_NOTE, ForceStopDialog, type ForceAction } from './ForceStopDialog';
 
 export type RuntimePillState = 'running' | 'restarting' | 'stopped';
 
@@ -40,6 +42,15 @@ export interface RuntimeSectionView {
 
 const WORKING_ACTIVITY = new Set(['active', 'busy', 'working']);
 const STOPPED_STATUSES = new Set(['', 'stopped', 'failed', 'unreachable']);
+
+/**
+ * Only a stop the hub recorded leaves nothing to kill. A failed or unreachable
+ * runtime may still have a process, so Force stop stays available.
+ */
+export function forceStopVisible(runtimeStatus: string, operationBlocksInput = false): boolean {
+  const status = String(runtimeStatus || '').toLowerCase();
+  return operationBlocksInput || (status !== '' && status !== 'stopped');
+}
 
 /** "2h 14m", "14m", "3d 2h", "<1m"; '' for an unknown or future start. */
 export function formatUptime(startedAt: string | undefined, now: number): string {
@@ -110,15 +121,20 @@ export interface RuntimeSectionProps {
   bridgeLabel: string;
   provider: string;
   model: string;
-  transport: 'pty' | 'acp';
+  transport: RuntimeTransport;
   /** Project folder on the current bridge (instance.project_path). */
   folder?: string;
   agentLabel?: string;
   /** Lifecycle buttons are unavailable (another action or a reconfiguration is in flight). */
   actionsDisabled?: boolean;
-  forceStopDisabled?: boolean;
+  /** Force stop is offered (forceStopVisible). Force restart always is. */
+  showForceStop?: boolean;
+  /** A force action (or another change) is in flight. */
+  forceDisabled?: boolean;
+  /** The instance's bridge is not connected: force actions cannot be confirmed. */
+  bridgeOffline?: boolean;
   /** Which action this client is waiting on, for the button spinner. */
-  pendingAction?: 'start' | 'stop' | 'restart' | null;
+  pendingAction?: 'start' | 'stop' | 'restart' | 'force_stop' | 'force_restart' | null;
   /** Inline feedback from the last action (hub error or acknowledgement). */
   statusMessage?: string;
   /** Touch layout: every control at least 44px. */
@@ -127,32 +143,23 @@ export interface RuntimeSectionProps {
   onStop: () => void;
   onRestart: () => void;
   onForceStop: () => void;
+  onForceRestart: () => void;
 }
 
 export function RuntimeSection(props: RuntimeSectionProps) {
   const { view, touch = false, actionsDisabled = false, pendingAction = null } = props;
-  const [menuOpen, setMenuOpen] = useState(false);
+  // The action outlives the open flag, so a closing dialog keeps its title.
+  const [forceAction, setForceAction] = useState<ForceAction>('stop');
   const [confirmOpen, setConfirmOpen] = useState(false);
-  // Inside the drawer/page (a modal @ui Drawer), the Drawer takes Esc in the document
-  // capture phase. While the "…" menu is open, Esc closes only the menu.
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.stopPropagation();
-      event.preventDefault();
-      setMenuOpen(false);
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [menuOpen]);
+  const ask = (action: ForceAction) => { setForceAction(action); setConfirmOpen(true); };
+  const forceDisabled = Boolean(props.forceDisabled || props.bridgeOffline);
   const controlSize = touch ? 'min-h-11' : 'min-h-9';
   const stopped = view.state === 'stopped';
   const configParts = [
     { key: 'bridge', text: props.bridgeLabel || 'no bridge', mono: true },
     { key: 'provider', text: providerDisplayName(props.provider), mono: false },
     { key: 'model', text: props.model || '—', mono: true },
-    { key: 'transport', text: props.transport === 'acp' ? 'ACP' : 'PTY', mono: false },
+    { key: 'transport', text: runtimeTransportLabel(props.transport), mono: false },
   ];
 
   return (
@@ -239,40 +246,38 @@ export function RuntimeSection(props: RuntimeSectionProps) {
               </Button>
             </>
           )}
-          {/* Stopped with nothing left to kill: Start is the only action. */}
-          {stopped && props.forceStopDisabled ? null : (
-          <div className="ml-auto">
-            <Menu
-              align="end"
-              label="More runtime actions"
-              open={menuOpen}
-              onOpenChange={setMenuOpen}
-              className="w-72 max-w-[calc(100vw-2rem)]"
-              trigger={
-                <IconButton
-                  icon="more-horizontal"
-                  label="More runtime actions"
-                  size={touch ? 'md' : 'sm'}
-                  data-debug-id="agent-panel-runtime-more"
-                />
-              }
-            >
-              <Menu.Item
-                danger
-                description={FORCE_STOP_NOTE}
-                data-debug-id="agent-panel-runtime-force-stop"
-                disabled={props.forceStopDisabled}
-                onClick={() => {
-                  setMenuOpen(false);
-                  setConfirmOpen(true);
-                }}
-              >
-                Force stop
-              </Menu.Item>
-            </Menu>
-          </div>
-          )}
         </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2" data-debug-id="agent-panel-runtime-force-actions">
+          <Button
+            variant="secondary"
+            tone="danger"
+            data-debug-id="agent-panel-runtime-force-restart"
+            className={controlSize}
+            disabled={forceDisabled}
+            loading={pendingAction === 'force_restart'}
+            onClick={() => ask('restart')}
+          >
+            Force restart
+          </Button>
+          {props.showForceStop ? (
+            <Button
+              variant="secondary"
+            tone="danger"
+              data-debug-id="agent-panel-runtime-force-stop"
+              className={controlSize}
+              disabled={forceDisabled}
+              loading={pendingAction === 'force_stop'}
+              onClick={() => ask('stop')}
+            >
+              Force stop
+            </Button>
+          ) : null}
+        </div>
+        {props.bridgeOffline ? (
+          <Text role="caption" tone="muted" data-debug-id="agent-panel-runtime-force-offline" className="mt-2">
+            {FORCE_OFFLINE_NOTE}
+          </Text>
+        ) : null}
         {props.statusMessage ? (
           <Text role="caption" tone="muted" data-debug-id="agent-panel-runtime-message" className="mt-2">
             {props.statusMessage}
@@ -282,7 +287,8 @@ export function RuntimeSection(props: RuntimeSectionProps) {
       <ForceStopDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
-        onConfirm={props.onForceStop}
+        onConfirm={() => (forceAction === 'restart' ? props.onForceRestart : props.onForceStop)()}
+        action={forceAction}
         agentLabel={props.agentLabel}
       />
     </section>

@@ -1,6 +1,7 @@
 package taskv2
 
 import agent "odin_test:hub/service/agent"
+import fleet_settings "odin_test:hub/service/fleet_settings"
 import project "odin_test:hub/service/project"
 
 import "core:strings"
@@ -311,4 +312,57 @@ test_placement_snapshot_survives_database_and_engine_reload :: proc(t: ^testing.
 	testing.expect_value(t, placement_count(fx, string(task.task_id)), 0)
 	lease, held := lease_of(fx, "inst_w1")
 	testing.expect(t, held && lease.attempt_no == 1, "native reconnect recovers after reload")
+}
+
+// An existing instance relaunches with its own saved runtime, so when that
+// runtime is no longer launchable the diagnosis names it (not the Fleet
+// placement), the instance is not replaced and no grant is attempted.
+@(test)
+test_placement_names_stale_pinned_instance_runtime :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "place_stale_pin")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_place_stale_pin")
+	seed_fleet(fx, chain, "agt_w")
+	inst := seed_instance(fx, chain, "inst_stale", "agt_w", "br_1", "stopped")
+	inst.model = "claude-retired-1"
+	inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
+	testing.expect_value(t, iface.fleet_scope_set(&fx.bridges, inst, "chain").code, domain.Error_Code.None)
+	// The Fleet placement is launchable and differs from the pinned runtime.
+	s := agent.fleet_service(&log.service)
+	snapshot, _, se := fleet_settings.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	if !testing.expect_value(t, se.code, domain.Error_Code.None) do return
+	domain.fleet_settings_destroy(snapshot)
+	wake_log_reset(log)
+	task := publish_task(t, fx, chain, "task_stale_pin", brief = `{"goal":"g","acceptance":["a"],"assignee":"agt_w"}`)
+	_, held := lease_of(fx, "inst_stale")
+	testing.expect(t, !held && len(log.cmds) == 0, "no grant or launch of an unlaunchable runtime")
+	instances, _ := iface.agent_list_instances_by_bridge(&fx.agents, "br_1")
+	defer {for &i in instances do domain.agent_instance_destroy(&i); delete(instances)}
+	workers := 0
+	for i in instances do if i.agent_id == "agt_w" do workers += 1
+	testing.expect_value(t, workers, 1) // the stale instance is not replaced
+	want := "instance inst_stale is pinned to claude/claude-retired-1 (profile claude)"
+	// The matcher raises the Start agent card naming the pinned runtime.
+	blocked := get_task(fx, string(task.task_id))
+	testing.expect(t, strings.contains(blocked.blocked_on_json, want) && strings.contains(blocked.blocked_on_json, `"model":"claude-retired-1"`) && !strings.contains(blocked.blocked_on_json, "claude-sonnet-5-5"), blocked.blocked_on_json)
+	// Diagnosis of the ready task (before a card, or after a retry) names it too.
+	ready := blocked
+	ready.state, ready.blocked_on_json = .Ready, ""
+	blockers := dispatch_blockers(&fx.svc, chain, ready)
+	testing.expect(t, len(blockers) == 1 && strings.contains(blockers[0], want) && strings.contains(blockers[0], "reconfigure the instance or run Fleet Apply"), fmt.tprint(blockers))
+	ctx, loaded, _ := load_match_context(&fx.svc, chain)
+	if testing.expect(t, loaded) {
+		defer destroy_match_context(&ctx)
+		failures, ferr := collect_placement_failures(&fx.svc, &ctx, ready)
+		testing.expect_value(t, ferr.code, domain.Error_Code.None)
+		if testing.expect_value(t, len(failures), 1) {
+			f := failures[0]
+			testing.expect(t, f.reason == "instance_runtime_unavailable" && f.source == "instance" && f.model == "claude-retired-1" && f.bridge_id == "br_1" && strings.contains(f.message, want), f.message)
+		}
+	}
+	// Reconfiguring the instance to a launchable runtime clears the diagnosis.
+	inst.model = "claude-opus-5-5"
+	inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
+	testing.expect_value(t, instance_runtime_problem(&fx.svc, inst), "")
 }

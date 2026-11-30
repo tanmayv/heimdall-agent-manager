@@ -698,6 +698,11 @@ MIGRATION_EVENTS_003_SUBSCRIPTIONS :: #load("migrations/events_003_subscriptions
 MIGRATION_EVENTS_002_TOPICS :: #load("migrations/events_002_topics.sql", string)
 
 MIGRATION_223_EXTENSION_VERSION_SYNC :: #load("migrations/223_extension_version_sync_0_5_63.sql", string)
+MIGRATION_272_BOT_CHANNEL_CONVERSION_SOURCES :: #load("migrations/272_bot_channel_conversion_sources.sql", string)
+MIGRATION_273_BOT_CHANNEL_QUOTES :: #load("migrations/273_bot_channel_quotes.sql", string)
+MIGRATION_274_BOT_CHANNEL_QUESTIONS :: #load("migrations/274_bot_channel_questions.sql", string)
+MIGRATION_275_BOT_WHATSAPP_RESTART :: #load("migrations/275_bot_whatsapp_restart.sql", string)
+MIGRATION_BOTS_WEB_004_ACTIVATION :: #load("migrations/bots_web_004_activation.sql", string)
 MIGRATION_BOTS_WEB_003_ACTION_REFS :: #load("migrations/bots_web_003_action_refs.sql", string)
 MIGRATION_BOTS_WEB_002_ATTACHMENTS :: #load("migrations/bots_web_002_attachments.sql", string)
 MIGRATION_BOTS_WEB_001_CHANNEL :: #load("migrations/bots_web_001_channel.sql", string)
@@ -809,6 +814,21 @@ MIGRATION_265_EXTENSION_VERSION_SYNC :: #load("migrations/265_extension_version_
 MIGRATION_266_INSTANCE_RUNTIME_TRANSPORT_OVERRIDE :: #load("migrations/266_instance_runtime_transport_override.sql", string)
 
 MIGRATION_267_RECONFIGURATION_WAITING_FOR_IDLE :: #load("migrations/267_reconfiguration_waiting_for_idle.sql", string)
+MIGRATION_268_BRIDGE_PROVIDER_ACP_RECEIVED_AT :: #load("migrations/268_bridge_provider_acp_received_at.sql", string)
+MIGRATION_269_PROFILE_TRANSPORT :: #load("migrations/269_profile_transport.sql", string)
+
+MIGRATION_270_EXTENSION_VERSION_SYNC :: #load("migrations/270_extension_version_sync_0_5_96.sql", string)
+MIGRATION_271_REPLY_ORIGIN :: #load("migrations/271_reply_origin.sql", string)
+MIGRATION_272_AGENT_NOTIFIED_THROUGH :: #load("migrations/272_agent_notified_through.sql", string)
+
+MIGRATION_276_EXTENSION_VERSION_SYNC :: #load("migrations/276_extension_version_sync_0_5_98.sql", string)
+MIGRATION_277_RUN_SCOPED_STOP_REASON :: #load("migrations/277_run_scoped_stop_reason.sql", string)
+
+MIGRATION_278_EXTENSION_VERSION_SYNC :: #load("migrations/278_extension_version_sync_0_5_99.sql", string)
+
+MIGRATION_279_EXTENSION_VERSION_SYNC :: #load("migrations/279_extension_version_sync_0_5_100.sql", string)
+
+MIGRATION_280_EXTENSION_VERSION_SYNC :: #load("migrations/280_extension_version_sync_0_5_101.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1114,6 +1134,21 @@ migration_order :: [?]string {
 	"265_extension_version_sync_0_5_95.sql",
 	"266_instance_runtime_transport_override.sql",
 	"267_reconfiguration_waiting_for_idle.sql",
+	"268_bridge_provider_acp_received_at.sql",
+	"269_profile_transport.sql",
+	"270_extension_version_sync_0_5_96.sql",
+	"271_reply_origin.sql",
+	"272_agent_notified_through.sql",
+	"bots_web_004_activation.sql",
+	"272_bot_channel_conversion_sources.sql",
+	"273_bot_channel_quotes.sql",
+	"274_bot_channel_questions.sql",
+	"275_bot_whatsapp_restart.sql",
+	"276_extension_version_sync_0_5_98.sql",
+	"277_run_scoped_stop_reason.sql",
+	"278_extension_version_sync_0_5_99.sql",
+	"279_extension_version_sync_0_5_100.sql",
+	"280_extension_version_sync_0_5_101.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1138,6 +1173,12 @@ run_migrations :: proc(
 	defer owner_legacy_frozen_view_drop(conn)
 	for name in migration_order {
 		if stop_before != "" && name == stop_before do return true, domain.Domain_Error{}
+		// The invitation generation column is the final DDL statement in this
+		// migration. Recover a restart after schema commit but before its ledger.
+		if name == "272_bot_channel_conversion_sources.sql" && table_column_exists(conn,"channel_pairings","activation_generation") {
+			mark_migration_applied(conn,name)
+			continue
+		}
         // 211 is transactional; repair only a committed schema/ledger gap.
         if name=="211_provider_transport.sql" && table_column_exists(conn,"agent_instances","runtime_transport") && sqlite_object_exists(conn,"acp_assistant_turns") && sqlite_object_exists(conn,"provider_transport_update") {
          mark_migration_applied(conn,name)
@@ -1623,6 +1664,27 @@ run_migrations :: proc(
 			mark_migration_applied(conn, name)
 			continue
 		}
+		// 268 is one atomic ALTER before its ledger row; its column proves completion.
+		if name == "268_bridge_provider_acp_received_at.sql" && table_column_exists(conn, "bridge_provider_status", "acp_adapter_received_at") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		// 269 rebuilds bridge_provider_settings inside its own BEGIN/COMMIT; the
+		// rebuilt table's named per-profile transport CHECK proves completion.
+		if name == "269_profile_transport.sql" && sqlite_table_sql_mentions(conn, "bridge_provider_settings", "profile_transport") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		// 272 runs inside its own BEGIN/COMMIT; its last column proves completion.
+		if name == "272_agent_notified_through.sql" && table_column_exists(conn, "chat_conversations", "agent_notified_message_at") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		// 271 runs inside its own BEGIN/COMMIT; its last table proves completion.
+		if name == "271_reply_origin.sql" && sqlite_object_exists(conn, "chat_reply_watermarks") {
+			mark_migration_applied(conn, name)
+			continue
+		}
 		// 110 commits atomically before its ledger row; its column proves completion.
 		if name == "110_provider_ask_args.sql" && table_column_exists(conn, "provider_catalog", "ask_args") {
 			mark_migration_applied(conn, name)
@@ -1657,7 +1719,7 @@ run_migrations :: proc(
 			)
 		}
 		if !exec(conn, sql) {
-			if name == "actions_007_filter_tree.sql" || name == "actions_001_reset.sql" || name == "169_provider_profiles.sql" || name == "211_provider_transport.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "215_bots_whatsapp.sql" || name == "216_bots_media.sql" || name == "218_acp_adapter_install.sql" || name == "events_006_instance_subscriptions.sql" || name == "events_007_entity_versions.sql" || name == "260_drop_fleet_roles.sql" || name == "263_task_merge_pending.sql" || name == "266_instance_runtime_transport_override.sql" || name == "267_reconfiguration_waiting_for_idle.sql" do _ = exec(conn, "ROLLBACK;")
+			if name == "actions_007_filter_tree.sql" || name == "actions_001_reset.sql" || name == "169_provider_profiles.sql" || name == "211_provider_transport.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "215_bots_whatsapp.sql" || name == "216_bots_media.sql" || name == "218_acp_adapter_install.sql" || name == "events_006_instance_subscriptions.sql" || name == "events_007_entity_versions.sql" || name == "260_drop_fleet_roles.sql" || name == "263_task_merge_pending.sql" || name == "266_instance_runtime_transport_override.sql" || name == "267_reconfiguration_waiting_for_idle.sql" || name == "269_profile_transport.sql" || name == "271_reply_origin.sql" do _ = exec(conn, "ROLLBACK;")
 			delete(sql)
 			return false, domain.domain_error(
 				.Internal_Error,
@@ -1698,6 +1760,16 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "280_extension_version_sync_0_5_101.sql" do return strings.clone(MIGRATION_280_EXTENSION_VERSION_SYNC)
+	if name == "279_extension_version_sync_0_5_100.sql" do return strings.clone(MIGRATION_279_EXTENSION_VERSION_SYNC)
+	if name == "278_extension_version_sync_0_5_99.sql" do return strings.clone(MIGRATION_278_EXTENSION_VERSION_SYNC)
+	if name == "272_agent_notified_through.sql" do return strings.clone(MIGRATION_272_AGENT_NOTIFIED_THROUGH)
+	if name == "277_run_scoped_stop_reason.sql" do return strings.clone(MIGRATION_277_RUN_SCOPED_STOP_REASON)
+	if name == "276_extension_version_sync_0_5_98.sql" do return strings.clone(MIGRATION_276_EXTENSION_VERSION_SYNC)
+	if name == "271_reply_origin.sql" do return strings.clone(MIGRATION_271_REPLY_ORIGIN)
+	if name == "270_extension_version_sync_0_5_96.sql" do return strings.clone(MIGRATION_270_EXTENSION_VERSION_SYNC)
+	if name == "269_profile_transport.sql" do return strings.clone(MIGRATION_269_PROFILE_TRANSPORT)
+	if name == "268_bridge_provider_acp_received_at.sql" do return strings.clone(MIGRATION_268_BRIDGE_PROVIDER_ACP_RECEIVED_AT)
 	if name == "267_reconfiguration_waiting_for_idle.sql" do return strings.clone(MIGRATION_267_RECONFIGURATION_WAITING_FOR_IDLE)
 	if name == "266_instance_runtime_transport_override.sql" do return strings.clone(MIGRATION_266_INSTANCE_RUNTIME_TRANSPORT_OVERRIDE)
 	if name == "265_extension_version_sync_0_5_95.sql" do return strings.clone(MIGRATION_265_EXTENSION_VERSION_SYNC)
@@ -1766,6 +1838,11 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "224_copilot_acp_transport.sql" do return strings.clone(MIGRATION_224_COPILOT_ACP_TRANSPORT)
 	if name == "223_extension_version_sync_0_5_63.sql" do return strings.clone(MIGRATION_223_EXTENSION_VERSION_SYNC)
 	if name == "222_extension_version_sync_0_5_62.sql" do return strings.clone(MIGRATION_222_EXTENSION_VERSION_SYNC)
+	if name == "272_bot_channel_conversion_sources.sql" do return strings.clone(MIGRATION_272_BOT_CHANNEL_CONVERSION_SOURCES)
+	if name == "273_bot_channel_quotes.sql" do return strings.clone(MIGRATION_273_BOT_CHANNEL_QUOTES)
+	if name == "274_bot_channel_questions.sql" do return strings.clone(MIGRATION_274_BOT_CHANNEL_QUESTIONS)
+	if name == "275_bot_whatsapp_restart.sql" do return strings.clone(MIGRATION_275_BOT_WHATSAPP_RESTART)
+	if name == "bots_web_004_activation.sql" do return strings.clone(MIGRATION_BOTS_WEB_004_ACTIVATION)
 	if name == "bots_web_003_action_refs.sql" do return strings.clone(MIGRATION_BOTS_WEB_003_ACTION_REFS)
 	if name == "bots_web_002_attachments.sql" do return strings.clone(MIGRATION_BOTS_WEB_002_ATTACHMENTS)
 	if name == "bots_web_001_channel.sql" do return strings.clone(MIGRATION_BOTS_WEB_001_CHANNEL)

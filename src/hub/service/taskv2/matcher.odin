@@ -441,7 +441,7 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		placement = placement, actor = hub_actor(), trigger = trigger, reuse_note = pick.reuse_note,
 	})
 	if !gok {
-		record_grant_placement_failure(ctx, task, fleet, placement, "work", gerr)
+		record_grant_placement_failure(ctx, task, fleet, placement, inst, "work", gerr)
 		return
 	}
 	append(&ctx.leases, lease)
@@ -514,7 +514,7 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 			placement = placement, actor = hub_actor(), trigger = trigger, reuse_note = pick.reuse_note,
 		})
 		if !gok {
-			record_grant_placement_failure(ctx, task, fleet, placement, "review", gerr)
+			record_grant_placement_failure(ctx, task, fleet, placement, inst, "review", gerr)
 			continue
 		}
 		// The review holds the slot now; only then does the grace instance yield.
@@ -597,6 +597,9 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 			if disposition := agent.failure_disposition_from_process(inst, fact, ctx.now_ms); disposition == .Dead || disposition == .Hold do return {placement = placement, why = instance_failure_reason(inst)}
 			if inst.stopped_by == agent.STOPPED_BY_USER do return {placement = placement, why = "assigned instance was stopped by the user"}
 			if busy, err := iface.agent_runtime_busy(svc.agents, inst.agent_instance_id); busy || err.code != .None do return {placement = placement, why = "assigned instance has a pending runtime action"}
+			if fact.state != .Alive {
+				if problem := instance_runtime_problem(svc, inst); problem != "" do return {placement = placement, why = problem}
+			}
 			if kind == domain.LEASE_KIND_WORK && placement.directory_id != "" && directory_has_work_lease_ctx(ctx, placement.directory_id) do return {placement = placement}
 			return {inst = inst, placement = placement, found = true, counted = instance_slot_counted(svc, ctx, u, inst)}
 		}
@@ -632,7 +635,16 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// checked before an unusable instance's card (as before reuse).
 	if !base_ok do return {placement = base}
 	if reason, _ := placement_problem(svc, ctx, base, true, fleet.agent_id); reason != "" do return {placement = base}
-	if scan.failure != "" do return {placement = base, why = scan.failure}
+	if scan.failure != "" {
+		// A stale pinned instance blocks with its own runtime, not the placement's.
+		if scan.have_stale && scan.failure == scan.stale_problem {
+			stale := base
+			stale.bridge_id, stale.provider, stale.model = scan.stale.bridge_id, scan.stale.provider, scan.stale.model
+			stale.provider_profile = domain.profile_effective_id(scan.stale.provider, scan.stale.provider_profile)
+			return {placement = stale, why = scan.failure}
+		}
+		return {placement = base, why = scan.failure}
+	}
 	if kind == domain.LEASE_KIND_WORK && base.directory_id != "" && directory_has_work_lease_ctx(ctx, base.directory_id) do return {placement = base}
 	return {placement = base, found = true, jit = true, reuse_note = scan.unusable}
 }
@@ -651,16 +663,15 @@ pick_materialize :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, fleet: dom
 @(private = "file")
 jit_prepare :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, fleet: domain.Task_Chain_Fleet, placement: Placement, kind: string) -> (domain.Agent_Instance, bool, string) {
 	if svc.agent_service == nil do return {}, false, "agent launch service is unavailable"
-	provider, model := resolve_launch_model(svc.agent_service, placement.bridge_id, placement.provider, placement.model,placement.provider_profile)
-	defer delete(provider)
-	defer delete(model)
 	project_id := domain.Project_ID("")
 	if ctx.has_coordinator do project_id = ctx.coordinator.project_id
 	auth := contracts.Auth_Context{user_id = string(ctx.chain.owner_user_id), kind = .Internal_User, bridge_id = placement.bridge_id}
+	// fleet_scope "chain": the new instance takes the Fleet default, resolved
+	// once by agent.new_instance_runtime; the placement is its legacy candidate.
 	input := agent.Create_Instance_Input{
 		fleet_scope = "chain",
 		agent_id = fleet.agent_id, bridge_id = placement.bridge_id,
-		provider = provider, model = model,provider_profile=placement.provider_profile,
+		provider = placement.provider, model = placement.model, provider_profile = placement.provider_profile,
 		chain_id = string(ctx.chain.chain_id), project_id = project_id,
 		member_role = "worker",
 	}
@@ -958,17 +969,11 @@ dispatch_blockers :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.
 		append(&out, fmt.tprintf("%s: bridge %s is offline", fleet.agent_id, placement.bridge_id))
 		return out[:]
 	}
-	if svc.agent_service != nil && svc.agent_service.providers != nil {
-		provider, model := resolve_launch_model(svc.agent_service, placement.bridge_id, placement.provider, placement.model,placement.provider_profile)
-		_, valid, err := agent.validate_provider_model_intersection(svc.agent_service, placement.bridge_id, provider, model,placement.provider_profile)
-		delete(provider)
-		delete(model)
-		if !valid {
-			append(&out, fmt.tprintf("%s: %s", fleet.agent_id, err.message))
-			return out[:]
-		}
-	}
+	// An existing instance launches with its own saved runtime
+	// (agent.launch_selection); only a new instance gets the placement's.
 	instance_reason := ""
+	candidate: domain.Agent_Instance
+	candidate_live, has_candidate := false, false
 	for inst in ctx.instances {
 		if inst.agent_id != fleet.agent_id || ctx.held[inst.agent_instance_id] do continue
 		if restrict := placement_restriction(task, fleet, true); restrict != "" && inst.bridge_id != restrict do continue
@@ -983,7 +988,25 @@ dispatch_blockers :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.
 			continue
 		}
 		instance_reason = ""
+		candidate, candidate_live, has_candidate = inst, fact.state == .Alive, true
 		break
+	}
+	if has_candidate {
+		if !candidate_live && bridge_online(svc, candidate.bridge_id) {
+			if problem := instance_runtime_problem(svc, candidate); problem != "" {
+				append(&out, fmt.tprintf("%s: %s", fleet.agent_id, problem))
+				return out[:]
+			}
+		}
+	} else if svc.agent_service != nil && svc.agent_service.providers != nil {
+		provider, model := resolve_launch_model(svc.agent_service, placement.bridge_id, placement.provider, placement.model,placement.provider_profile)
+		_, valid, err := agent.validate_provider_model_intersection(svc.agent_service, placement.bridge_id, provider, model,placement.provider_profile)
+		delete(provider)
+		delete(model)
+		if !valid {
+			append(&out, fmt.tprintf("%s: %s", fleet.agent_id, err.message))
+			return out[:]
+		}
 	}
 	if instance_reason != "" {
 		append(&out, fmt.tprintf("%s: %s", fleet.agent_id, instance_reason))
@@ -1004,7 +1027,12 @@ fleet_owns_task :: proc(ctx: ^Match_Context, task: domain.Task, agent_id: string
 
 // A refused launch is a placement diagnostic, never an infrastructure block.
 // Keep it in this matching pass and persist it with the existing snapshot.
-record_grant_placement_failure :: proc(ctx: ^Match_Context, task: domain.Task, fleet: domain.Task_Chain_Fleet, placement: Placement, phase: string, err: domain.Domain_Error) {
+// The grant launched `inst` with its own runtime, so the failure names that
+// runtime rather than the Fleet placement.
+record_grant_placement_failure :: proc(ctx: ^Match_Context, task: domain.Task, fleet: domain.Task_Chain_Fleet, placement: Placement, inst: domain.Agent_Instance, phase: string, err: domain.Domain_Error) {
+	placement := placement
+	placement.provider, placement.model = inst.provider, inst.model
+	placement.provider_profile = domain.profile_effective_id(inst.provider, inst.provider_profile)
 	failures := make([dynamic]Placement_Failure, context.temp_allocator)
 	reason := jsonx.extract_string(err.details_json, "code", "launch_refused", true, context.temp_allocator)
 	append_placement_failure(&failures, ctx, task, fleet, placement, phase, reason, err.message, "grant")

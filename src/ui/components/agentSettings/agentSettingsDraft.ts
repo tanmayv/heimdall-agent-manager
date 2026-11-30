@@ -18,8 +18,9 @@
  *     `permissionsDetail`: view models for the sections.
  */
 import type { AcpAvailability } from '../../api/endpoints/bridgeSupport';
+import { runtimeTransportLabel, runtimeTransportTraits, type RuntimeTransport } from '../../api/runtimeTransport';
 
-export type RuntimeTransport = 'pty' | 'acp';
+export type { RuntimeTransport } from '../../api/runtimeTransport';
 
 export interface AgentConfig {
   bridgeId: string;
@@ -137,8 +138,8 @@ export const DRAFT_FIELD_LABELS: Record<DraftField, string> = {
   bypass: 'Bypass',
 };
 
-export function transportLabel(transport: RuntimeTransport): 'PTY' | 'ACP' {
-  return transport === 'acp' ? 'ACP' : 'PTY';
+export function transportLabel(transport: RuntimeTransport): string {
+  return runtimeTransportLabel(transport);
 }
 
 /** One entry per changed field, in panel order (bridge, provider, model, connection, bypass). */
@@ -174,7 +175,7 @@ export const ACP_APPLY_BLOCKED_MESSAGE = 'Fix the connection above before applyi
  * the hub would refuse the launch.
  */
 export function applyBlockedReason(draft: AgentConfig, providers: ProviderOption[] | null): ApplyBlockedReason | null {
-  if (draft.transport !== 'acp') return null;
+  if (!runtimeTransportTraits(draft.transport).acpRuntime) return null;
   const option = (providers || []).find((p) => p.id === providerKey(draft));
   if (option?.acp?.available) return null;
   return { code: 'acp_unavailable', message: ACP_APPLY_BLOCKED_MESSAGE };
@@ -317,7 +318,7 @@ export function bridgeRowsView(input: BridgeRowsInput): BridgeRowsView {
 /** Permissions card: the second line under the description, from the DRAFT. */
 export function permissionsDetail(draft: Pick<AgentConfig, 'bypass' | 'transport'>, providerLabel: string): string {
   if (draft.bypass) return 'Turn it off to approve each tool call yourself.';
-  if (draft.transport === 'acp') return 'Approvals appear in the conversation as they happen.';
+  if (runtimeTransportTraits(draft.transport).structuredChat) return 'Approvals appear in the conversation as they happen.';
   return `In PTY, approvals show in the terminal. Install the ${providerLabel} extension to approve from chat.`;
 }
 

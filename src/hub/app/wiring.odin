@@ -178,6 +178,7 @@ App_Graph :: struct {
 	lsp_server_config_handlers: http.Lsp_Server_Config_Rest_Handlers,
 	provider_handlers: http.Provider_Handlers,
 	providers: provider_service.Provider_Service,
+	acp_redetector: provider_service.ACP_Redetector,
 	card_handlers: http.Card_Handlers,
 	issues: issue_service.Issue_Service,
 	issue_handlers: http.Issue_Handlers,
@@ -236,6 +237,12 @@ task_engine_on_instance_changed :: proc(ctx: rawptr, instance_id, change: string
 	else do http.publish_instance_changed(&graph.event_bus, inst, change)
 }
 
+agents_on_instance_ready :: proc(ctx: rawptr, inst: domain.Agent_Instance) {
+	graph := (^App_Graph)(ctx)
+	if graph == nil do return
+	bots_service.replay_canonical_unread(&graph.bots,&graph.content,inst)
+}
+
 // agents_on_reconfiguration_changed publishes the reconfiguration hint and, on
 // the advance that committed the destination (agent_instances bridge/provider/
 // model/configuration_revision rewritten by trigger), the instance hint too.
@@ -243,11 +250,14 @@ agents_on_reconfiguration_changed :: proc(ctx: rawptr, op: domain.Instance_Recon
 	graph := (^App_Graph)(ctx)
 	if graph == nil do return
 	http.publish_reconfiguration_changed(&graph.event_bus, op, change)
-	if !config_committed do return
+	if !config_committed && op.phase != .Ready do return
 	inst, found, _ := iface.agent_get_instance(&graph.repos.agents, op.agent_instance_id)
 	if !found do return
 	defer domain.agent_instance_destroy(&inst)
-	http.publish_instance_changed(&graph.event_bus, inst, "config_changed")
+	if config_committed do http.publish_instance_changed(&graph.event_bus, inst, "config_changed")
+	if op.phase==.Ready && inst.bridge_id==op.destination.bridge_id && inst.launch_epoch==op.launch_epoch {
+		agents_on_instance_ready(ctx,inst)
+	}
 }
 
 // users_on_agent_seeded announces a canonical agent seeded for an owner.
@@ -493,8 +503,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.agents.resource_events = agent_service.Resource_Event_Hooks{
 		ctx                        = rawptr(graph),
 		on_reconfiguration_changed = agents_on_reconfiguration_changed,
+		on_instance_ready = agents_on_instance_ready,
 	}
-	graph.fleet = fleet_application.Service{settings=agent_service.fleet_service(&graph.agents),agents=&graph.agents,factory=&graph.uow_factory,clock=&graph.clock,ids=&graph.ids,event_ctx=graph,on_changed=fleet_on_changed,authority_ctx=graph,authority_check=fleet_authority_check}
+	graph.fleet = fleet_application.Service{settings=agent_service.fleet_service(&graph.agents),agents=&graph.agents,factory=&graph.uow_factory,clock=&graph.clock,ids=&graph.ids,event_ctx=graph,on_changed=fleet_on_changed,on_instance_changed=fleet_on_instance_changed,authority_ctx=graph,authority_check=fleet_authority_check}
 	graph.fleet_handlers = http.Fleet_Handlers{auth=&graph.auth,service=&graph.fleet}
 	graph.search = search_service.new_search_service(&graph.repos.search)
 	graph.push = push_service.new_push_service(&graph.repos.push_subscriptions, &graph.clock, &graph.ids, push_service.Vapid_Config{
@@ -649,14 +660,17 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	}
 	graph.agent_write_handlers = http.Agent_Write_Handlers{auth = &graph.auth, writes = &graph.agent_write_repo}
 	graph.project_handlers = http.Project_Handlers{agent_writes = &graph.agent_write_repo, auth = &graph.auth, projects = &graph.projects}
-	graph.content_handlers = http.Content_Handlers{agent_writes = &graph.agent_write_repo, auth = &graph.auth, agents = &graph.agents, content = &graph.content, event_bus = &graph.event_bus}
-	graph.taskchain_handlers = http.Taskchain_Handlers{auth = &graph.auth, taskchains = &graph.taskchains, agents = &graph.agents, content = &graph.content, projects = &graph.projects, event_bus = &graph.event_bus, task_engine = &graph.task_engine, shell_sessions = &graph.shell_session_service}
+	graph.content_handlers = http.Content_Handlers{write_policy={ctx=&graph.bots, read=http.bot_conversation_write_state, deliver=bots_service.deliver_canonical_message}, agent_writes = &graph.agent_write_repo, auth = &graph.auth, agents = &graph.agents, content = &graph.content, event_bus = &graph.event_bus}
+	// Use the configured web origin only. Never infer a mobile link from a
+	// request's Host or the Bridge's transport address.
+	chain_chat_origin, _, _ := normalize_preview_origin(config.ui_origin, "")
+	graph.taskchain_handlers = http.Taskchain_Handlers{chain_chat_origin = chain_chat_origin, auth = &graph.auth, taskchains = &graph.taskchains, agents = &graph.agents, content = &graph.content, projects = &graph.projects, event_bus = &graph.event_bus, task_engine = &graph.task_engine, shell_sessions = &graph.shell_session_service}
 	graph.search_handlers = http.Search_Handlers{auth = &graph.auth, search = &graph.search}
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
 	graph.device_auth_handlers = http.Device_Auth_Handlers{service = &graph.device_auth, auth = &graph.auth, push = &graph.push, public_app_origin = config.public_app_origin, ui_origin = config.ui_origin, vault = &graph.vault_directory, event_bus = &graph.event_bus, pairing_hub_origins = config.pairing_hub_origin_list, bridges = &graph.bridges}
 	graph.vault_directory_handlers = http.Vault_Directory_Handlers{auth = &graph.auth, vault = &graph.vault_directory, device_auth = &graph.device_auth, bridges = &graph.bridges, event_bus = &graph.event_bus, push = &graph.push, public_app_origin = config.public_app_origin}
-	graph.agent_action_handlers = http.Agent_Action_Handlers{webhooks = &graph.webhook_handlers, automations = &graph.action_handlers, auth = &graph.auth, agents = &graph.agents, bridges = &graph.bridges, content = &graph.content, taskchains = &graph.taskchains, search = &graph.search, event_bus = &graph.event_bus, push = &graph.push, public_app_origin = config.public_app_origin, task_engine = &graph.task_engine}
+	graph.agent_action_handlers = http.Agent_Action_Handlers{chain_chat_origin = chain_chat_origin, webhooks = &graph.webhook_handlers, automations = &graph.action_handlers, auth = &graph.auth, agents = &graph.agents, bridges = &graph.bridges, content = &graph.content, taskchains = &graph.taskchains, search = &graph.search, event_bus = &graph.event_bus, push = &graph.push, public_app_origin = config.public_app_origin, task_engine = &graph.task_engine}
 	graph.actions = actions_service.Service{
   filter_limits=actions_service.filter_limits(config.action_filter_limits),
   snapshot_limits=actions_service.snapshot_limits(config.action_snapshot_limits),
@@ -716,7 +730,15 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.bot_command_sink = bridge_command_sink
 	graph.placement=placement.new_service(&graph.repos.bridges,&graph.repos.agents,&graph.providers,&graph.bridge_runtime_registry,billing_service.entitlement_lookup(&graph.billing))
  graph.placement_handlers={auth=&graph.auth,placement=&graph.placement}
-	graph.bots = bots_service.Bots_Service{placement=&graph.placement,ui_origin = config.ui_origin, repo = &graph.bot_repo, uow_factory = &graph.uow_factory, event_bus = &graph.event_bus, experiments = &graph.experiment_repo, entitlements = billing_service.entitlement_lookup(&graph.billing), agents = &graph.agents, providers = &graph.providers, bridges = &graph.repos.bridges, registry = &graph.bridge_runtime_registry, command_sink = &graph.bot_command_sink, adapter = nil, clock = &graph.clock, ids = &graph.ids, timers = config.bot_timers}
+	graph.bots = bots_service.Bots_Service{channel_vault_directory=&graph.vault_directory_repo, channel_vault_exchange={ctx=&graph.bridge_runtime_registry, run=exchange_channel_vault}, placement=&graph.placement,ui_origin = config.ui_origin, repo = &graph.bot_repo, uow_factory = &graph.uow_factory, event_bus = &graph.event_bus, experiments = &graph.experiment_repo, entitlements = billing_service.entitlement_lookup(&graph.billing), agents = &graph.agents, providers = &graph.providers, bridges = &graph.repos.bridges, registry = &graph.bridge_runtime_registry, command_sink = &graph.bot_command_sink, adapter = nil, clock = &graph.clock, ids = &graph.ids, timers = config.bot_timers}
+	graph.agents.runtime_policy = {ctx=&graph.bots, check=bots_service.check_web_runtime_policy}
+	graph.bots.canonical_telegram = config.canonical_telegram
+	graph.bots.canonical_whatsapp_owner = config.canonical_whatsapp_owner
+	graph.bots.canonical_content = &graph.content
+	graph.agent_action_handlers.bots = &graph.bots
+	graph.content.channel_display = {ctx=&graph.bots,get=bots_service.channel_message_display}
+	graph.content.channel_quote = {ctx=&graph.bots,get=bots_service.channel_quote_display}
+	graph.content.reply_proof = {ctx=&graph.bots,commit=bots_service.record_canonical_reply_proof}
 	if config.telegram_bot_token != "" {
 		graph.telegram = channel.Telegram_Adapter{token = config.telegram_bot_token, api_base = config.telegram_api_base}
 		graph.channel_adapter = channel.telegram_adapter(&graph.telegram)
@@ -751,6 +773,10 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.bot_handlers = http.Bot_Handlers{auth = &graph.auth, bots = &graph.bots, experiments = &graph.experiment_repo, content = &graph.repos.content, cards = &graph.repos.cards}
 	graph.bridges.provider_repo = graph.providers.repo
 	graph.provider_handlers = http.Provider_Handlers{auth = &graph.auth, providers = &graph.providers, bridges = &graph.bridges, bridge_runtime_registry = &graph.bridge_runtime_registry, clock = &graph.clock, ids = &graph.ids, agents = &graph.agents, event_bus = &graph.event_bus}
+	// G5: launch gates and stale status reads ask the bridge to re-detect.
+	provider_service.acp_redetector_init(&graph.acp_redetector, http.provider_acp_redetect_dispatch, &graph.provider_handlers)
+	graph.providers.redetector = &graph.acp_redetector
+	graph.agents.acp_redetector = &graph.acp_redetector
 	graph.agent_action_handlers.providers = &graph.providers
 	graph.card_handlers = http.Card_Handlers{auth = &graph.auth, cards = &graph.cards, clock = &graph.clock}
 	graph.issue_handlers = http.Issue_Handlers{auth = &graph.auth, issues = &graph.issues, clock = &graph.clock}
@@ -780,6 +806,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 }
 
 shutdown_graph :: proc(graph: ^App_Graph) {
+	provider_service.acp_redetector_destroy(&graph.acp_redetector) // the handlers die with the graph
 	eventrelay.stop(&graph.event_relay)
 	eventinbox.stop(&graph.event_inbox_runtime)
 	eventinbox.counters_destroy(&graph.event_inbox)
@@ -953,6 +980,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/start", rawptr(&graph.agent_handlers), http.start_agent_instance_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/restart", rawptr(&graph.agent_handlers), http.restart_agent_instance_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/stop", rawptr(&graph.agent_handlers), http.stop_agent_instance_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/force-stop", rawptr(&graph.agent_handlers), http.force_stop_agent_instance_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/force-restart", rawptr(&graph.agent_handlers), http.force_restart_agent_instance_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/fs", rawptr(&graph.bridge_handlers), http.list_instance_dir_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/fs/file", rawptr(&graph.bridge_handlers), http.read_instance_file_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/me/conversation-launch", rawptr(&graph.user_handlers), http.get_conversation_launch_preferences_handler)
@@ -968,6 +997,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bots/me", rawptr(&graph.bot_handlers), http.bot_me_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bots/me", rawptr(&graph.bot_handlers), http.bot_me_handler)
 	http.router_add(&graph.router, "DELETE", "/api/v1/bots/me", rawptr(&graph.bot_handlers), http.bot_me_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/bots/me/web-conversation", rawptr(&graph.bot_handlers), http.bot_web_activation_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/bots/me/web-conversation", rawptr(&graph.bot_handlers), http.bot_web_activation_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bots/me/placement", rawptr(&graph.bot_handlers), http.bot_placement_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/bots/me/placement", rawptr(&graph.bot_handlers), http.bot_placement_handler)
 	http.router_add(&graph.router,"GET","/api/v1/placement/candidates",rawptr(&graph.placement_handlers),http.placement_candidates_handler)
@@ -1128,6 +1159,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "PATCH", "/api/v1/task-chains/*/tasks/*", rawptr(&graph.taskchain_handlers), http.patch_task_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/tasks/*/comments", rawptr(&graph.taskchain_handlers), http.list_task_comments_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains/*/tasks/*/comments", rawptr(&graph.taskchain_handlers), http.create_task_comment_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/chat/prepare-reply", rawptr(&graph.agent_action_handlers), http.agent_action_chat_prepare_reply_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/chat/send-to-user", rawptr(&graph.agent_action_handlers), http.agent_action_chat_send_to_user_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/chat/send-to-agent", rawptr(&graph.agent_action_handlers), http.agent_action_chat_send_to_agent_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/chat/previous-context", rawptr(&graph.agent_action_handlers), http.agent_action_chat_previous_context_handler)
@@ -1478,7 +1510,7 @@ event_inbox_notice :: proc(
 			&graph.agents,
 			{kind = .Internal_User, user_id = owner},
 			inst.agent_instance_id,
-			{if_live = .Refuse, process_fact = fact, expected = &inst,
+			{if_live = .Refuse, reason = .Event_Wake, process_fact = fact, expected = &inst,
 			 guard_ctx = &guard, guard = event_inbox_wake_guard},
 		)
 		defer domain.agent_instance_destroy(&started_row)
@@ -1559,7 +1591,7 @@ action_agent_create :: proc(ctx:rawptr,owner,agent_id,project_id:string,c:placem
 action_agent_stop :: proc(ctx:rawptr,owner,instance_id:string) {
  graph:=(^App_Graph)(ctx)
  context.allocator=context.temp_allocator
- row,ok,err:=agent_service.stop_instance_confirmed(&graph.agents,{kind=.Internal_User,user_id=owner},instance_id,{reason="action_fresh_per_run"})
+ row,ok,err:=agent_service.stop_instance_confirmed(&graph.agents,{kind=.Internal_User,user_id=owner},instance_id,{reason=agent_service.STOP_ACTION_FRESH_PER_RUN})
  defer domain.agent_instance_destroy(&row)
  if !ok do fmt.eprintf("action stop %s: %s\n",instance_id,err.message)
 }
@@ -1614,4 +1646,9 @@ action_unread_delivery :: proc(ctx:rawptr,uow:^iface.Unit_Of_Work,owner,id:strin
 }
 delivery_messages_read :: proc(ctx:rawptr,uow:^iface.Unit_Of_Work,owner:domain.User_ID,ids:[]string)->domain.Domain_Error {
  return delivery.on_messages_read((^delivery.Service)(ctx),uow,owner,ids)
+}
+
+// Channel text only travels on a live, generation-pinned bridge connection.
+exchange_channel_vault :: proc(ctx: rawptr, generation: int, req: contracts.Bot_Channel_Vault_Request) -> (contracts.Bot_Channel_Vault_Result, bool) {
+	return bridge_runtime_service.exchange_bot_channel_vault((^project_service.Bridge_Runtime_Registry)(ctx), generation, req)
 }

@@ -48,3 +48,50 @@ test_shared_fleet_effective_display_and_staffing_only_write :: proc(t: ^testing.
 		testing.expect(t, ie.code == .None && included == (scope == "manual"))
 	}
 }
+
+// User decision 2026-11-28 (Q1a): on a bridge without Fleet settings, saving a
+// fleet row whose runtime changed acts as a Fleet Apply for that agent. Its
+// existing stopped managed instances get the new runtime saved for their next
+// start; manual instances and other agents are untouched, and a staffing-only
+// edit changes no instance.
+@(test)
+test_fleet_row_runtime_edit_updates_existing_managed_instances :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Brief_Contract_Fixture
+	if !brief_contract_open(t, &f, "fleet_row_apply") do return
+	defer brief_contract_close(&f)
+	bi: sqlite.Bridge_Repo_SQLite
+	br := sqlite.new_bridge_repository(&bi, &f.conn)
+	_, _, _ = iface.bridge_save_bridge(&br, {bridge_id="row_bridge", owner_user_id="owner", created_at="now", updated_at="now"})
+	as := agent.new_agent_service(&f.agents, &br, &f.clock, &f.ids)
+	as.taskchains = &f.repo
+	f.svc.agent_service = &as
+	_, err := upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, provider="claude", model="claude-opus-5-5", has_runtime=true})
+	if !testing.expect_value(t, err.code, domain.Error_Code.None) do return
+	seed :: proc(f: ^Brief_Contract_Fixture, br: ^iface.Bridge_Repository, id, agent_id, scope: string) {
+		inst, _, _ := iface.agent_save_instance(&f.agents, {agent_instance_id=id, owner_user_id="owner", agent_id=agent_id, bridge_id="row_bridge", chain_id=string(f.chain.chain_id), provider="claude", model="claude-opus-5-5", runtime_status="stopped", created_at="now", updated_at="now"})
+		_ = iface.fleet_scope_set(br, inst, scope)
+	}
+	seed(&f, &br, "row_managed", "agt_worker", "chain")
+	seed(&f, &br, "row_manual", "agt_worker", "manual")
+	seed(&f, &br, "row_other_agent", "agt_rev", "chain")
+	before, _, _ := iface.agent_get_instance(&f.agents, "row_managed")
+	_, err = upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, provider="claude", model="claude-sonnet-5-5", has_runtime=true})
+	if !testing.expect_value(t, err.code, domain.Error_Code.None) do return
+	model_of :: proc(f: ^Brief_Contract_Fixture, id: string) -> (string, int) {
+		inst, _, _ := iface.agent_get_instance(&f.agents, id)
+		return inst.model, inst.configuration_revision
+	}
+	model, revision := model_of(&f, "row_managed")
+	testing.expect_value(t, model, "claude-sonnet-5-5")
+	testing.expect_value(t, revision, before.configuration_revision + 1)
+	model, _ = model_of(&f, "row_manual"); testing.expect_value(t, model, "claude-opus-5-5")
+	model, _ = model_of(&f, "row_other_agent"); testing.expect_value(t, model, "claude-opus-5-5")
+	// A runtime picked for the instance survives a staffing-only edit.
+	picked, _, _ := iface.agent_get_instance(&f.agents, "row_managed")
+	picked.model = "claude-fable-5-1"
+	_, _, _ = iface.agent_save_instance(&f.agents, picked)
+	_, err = upsert_fleet(&f.svc, f.owner, {chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=2})
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	model, _ = model_of(&f, "row_managed"); testing.expect_value(t, model, "claude-fable-5-1")
+}

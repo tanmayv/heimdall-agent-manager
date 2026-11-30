@@ -6,30 +6,26 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:time"
+import agent_runtime "odin_test:lib/agent_runtime"
 import contracts "odin_test:contracts"
 
-ACP_Input_Lane :: enum { Steer, Batch, Digest }
-ACP_Runtime_Input :: struct {
-    id, text: string,
-    lane: ACP_Input_Lane,
-    key, kind: string,
-}
 ACP_Runtime_Durable :: struct {
     phase, config_json, plan_json, starter, current_input, error: string,
     starter_sent, ready, stopped, auth_required, replay_only, embedded_context: bool,
-    queue: [dynamic]ACP_Runtime_Input,
-    completed_inputs: [dynamic]string,
     token_reissued: bool,
     exit_pending: bool,
     cancelling: bool,
     stream_retries: int,
     steering_supported, steering_pending: bool,
-    steering_input: ACP_Runtime_Input,
-    batch_first_ms, batch_last_ms, last_notice_turn_ms: i64,
-    codex: ACP_Codex_Durable,
+    steering_input: Bridge_Inbox_Input,
+    // Inputs the outgoing prompt or steer carries. They left the inbox in
+    // memory; this journal write commits that, and restore drops them from an
+    // inbox file written before it (the inbox is saved after the journal).
+    dispatched: [dynamic]string,
+    // Owned by the protocol driver and opaque here; see the driver state procs.
+    driver_state: rawptr `json:"-"`,
     // Delivery evidence sequence for this launch epoch (strictly increasing).
     report_seq: i64,
-    send_now: ACP_Send_Now_Durable,
 }
 
 // T5 attaches telemetry/chat handling here. Hooks execute only on the instance
@@ -56,6 +52,10 @@ ACP_Runtime :: struct {
     saved_tools, saved_outbox: string,
     rec: Bridge_Local_Agent_Token_Record,
     d: ACP_Runtime_Durable,
+    // The instance's durable inbox (bridge_inbox.odin), claimed for the life
+    // of this runtime; only the dispatcher touches it.
+    inbox: ^Bridge_Inbox,
+    inbox_unreadable: bool,
     notice_interval_ms: i64,
     inbox_started: bool, // dispatcher enables ticks only after begin/restore
 }
@@ -109,10 +109,73 @@ acp_runtime_checkpoint :: proc(data: rawptr, state: ^ACP_State) -> bool {
         state.seal_journal = true
         acp_runtime_replace(&state.chat_outbox_json, acp_event_json(r.chat.d))
     }
-    raw, err := json.marshal(r.d)
-    if err != nil do return false
-    delete(state.runtime_json); state.runtime_json = string(raw)
+    raw, ok := acp_runtime_durable_json(r)
+    if !ok do return false
+    delete(state.runtime_json); state.runtime_json = raw
     return true
+}
+
+// The journal holds the outgoing prompt; only now may the inbox file drop
+// the inputs it carries. A crash between the two writes leaves them in the
+// file, and restore removes them again (acp_runtime_inbox_restore).
+acp_runtime_committed :: proc(data: rawptr) -> bool {
+    r := cast(^ACP_Runtime)data
+    if r.inbox_unreadable do return true
+    r.inbox.sealed = r.inbox.sealed || r.chat != nil
+    if !bridge_inbox_save(r.inbox) do return false
+    acp_inbox_dispatched_clear(r)
+    return true
+}
+
+// Shared durable fields plus the driver's opaque state under its key.
+acp_runtime_durable_json :: proc(r: ^ACP_Runtime) -> (string, bool) {
+    raw, err := json.marshal(r.d, allocator = context.temp_allocator)
+    if err != nil do return "", false
+    out := string(raw)
+    driver := acp_runtime_driver(r)
+    if driver != nil && driver.state_save != nil && r.d.driver_state != nil {
+        state, saved := driver.state_save(r.d.driver_state)
+        // A marshalled struct is a non-empty object ending in '}'.
+        if !saved || len(out) < 3 || out[len(out)-1] != '}' do return "", false
+        out = strings.concatenate({out[:len(out)-1], ",", acp_rpc_quote(driver.state_key), ":", state, "}"}, context.temp_allocator)
+    }
+    return strings.clone(out), true
+}
+
+// Inverse of acp_runtime_durable_json. On failure the caller still owns and
+// deletes d (acp_runtime_durable_free_driver_state releases driver state).
+// Shared fields use allocator; driver state is always heap-owned.
+acp_runtime_durable_load :: proc(driver: ^ACP_Protocol_Driver, raw: string, d: ^ACP_Runtime_Durable, allocator := context.allocator) -> bool {
+    if json.unmarshal_string(raw, d, allocator = allocator) != nil do return false
+    d.driver_state = nil
+    if driver == nil || driver.state_load == nil do return true
+    state_json, present, extracted := acp_runtime_durable_driver_json(raw, driver.state_key)
+    if !extracted do return false
+    if !present do return true // no state saved yet; the driver allocates on first use
+    state, ok := driver.state_load(state_json)
+    d.driver_state = state
+    return ok
+}
+
+// The JSON value (temp-allocated) a journal holds under the driver's
+// state_key. present is false when the key is absent or null.
+acp_runtime_durable_driver_json :: proc(raw, key: string) -> (state_json: string, present, ok: bool) {
+    value, err := json.parse_string(raw, .JSON, true, context.temp_allocator)
+    if err != nil do return "", false, false
+    root, is_object := value.(json.Object)
+    if !is_object do return "", false, false
+    sub, found := root[key]
+    if !found do return "", false, true
+    if _, is_null := sub.(json.Null); is_null do return "", false, true
+    // Keys sorted so the extracted text is deterministic.
+    out, merr := json.marshal(sub, {sort_maps_by_key = true}, context.temp_allocator)
+    if merr != nil do return "", false, false
+    return string(out), true, true
+}
+
+acp_runtime_durable_free_driver_state :: proc(driver: ^ACP_Protocol_Driver, d: ^ACP_Runtime_Durable) {
+    if d.driver_state != nil && driver != nil && driver.state_delete != nil do driver.state_delete(d.driver_state)
+    d.driver_state = nil
 }
 
 acp_runtime_close_child :: proc(r: ^ACP_Runtime) -> bool {
@@ -197,7 +260,19 @@ acp_runtime_notification :: proc(data: rawptr, method, params: string) {
     defer { delete(method); delete(params) }
     r := cast(^ACP_Runtime)data
     if !acp_runtime_current(r) || r.d.error != "" do return
-    acp_runtime_driver(r).notification(r, method, params)
+    driver := acp_runtime_driver(r)
+    acp_runtime_usage(r, driver, method, params)
+    driver.notification(r, method, params)
+}
+
+// Every driver's usage report reaches the extension token accumulator (one
+// usage path for PTY and ACP runtimes). Replayed history is not current usage.
+acp_runtime_usage :: proc(r: ^ACP_Runtime, driver: ^ACP_Protocol_Driver, method, params: string) {
+    if driver.usage == nil || r.d.replay_only || r.session == "" do return
+    usage, ok := driver.usage(r, method, params)
+    if !ok do return
+    ev := contracts.Ext_Event{kind = .Notification, provider = r.provider, session_id = r.session, has_usage = true, usage = usage}
+    bridge_ext_usage_observe(r.instance, ev, bridge_runtime_now_ms())
 }
 
 acp_runtime_inbound :: proc(data: rawptr, id, method, params: string) -> bool {
@@ -220,20 +295,15 @@ acp_runtime_restore_completion :: proc(data: rawptr, role: ACP_RPC_Role, id: ACP
     return {acp_runtime_result, data}
 }
 
-ACP_Task_Notice_Input :: struct { text: string, interrupt: bool }
-
-acp_runtime_notice_ready :: proc(r: ^ACP_Runtime, interrupt: bool) -> bool {
-    if !acp_runtime_current(r) || !r.d.ready || r.d.error != "" || r.d.exit_pending do return false
-    if r.chat != nil && (!acp_chat_vault_ready() || acp_chat_bytes(r.chat) > 1536*1024) do return false
-    if r.d.phase == "prompt" do return interrupt
-    return len(r.d.queue) == 0
-}
-
 acp_runtime_work :: proc(data: rawptr, c: ^ACP_RPC_Client, argument: string) -> bool {
     r := cast(^ACP_Runtime)data
     if strings.has_prefix(argument,"chat_") do return acp_chat_work(r,argument)
-    if argument == "task_notices_ready" || argument == "task_notices_interrupt_ready" {
-        return acp_runtime_notice_ready(r, argument == "task_notices_interrupt_ready")
+    if argument == "can_steer" {
+        // Steering capability of the current turn (CONTRACT-15): the session
+        // must support it and the driver must not rule it out.
+        if !acp_runtime_current(r) || !r.d.ready || r.d.error != "" || !r.d.steering_supported do return false
+        driver := acp_runtime_driver(r)
+        return driver.can_steer == nil || driver.can_steer(r) != .Never
     }
     if strings.has_prefix(argument, "send_now_batch:") {
         if !acp_runtime_current(r) || !r.d.ready || r.d.error != "" || r.d.exit_pending do return false
@@ -247,27 +317,6 @@ acp_runtime_work :: proc(data: rawptr, c: ^ACP_RPC_Client, argument: string) -> 
         if json.unmarshal_string(argument[len("inputs_read:"):], &ids, allocator = context.temp_allocator) != nil || len(ids) > 100 do return false
         if acp_delivery_inputs_read(r, ids) && !acp_rpc_checkpoint(r.client) { acp_runtime_error(r, "acp_state_write_failed"); return false }
         return true
-    }
-    if strings.has_prefix(argument, "task_notices:") {
-        // The notice worker did the hub reads without holding ownership locks.
-        // Only cheap local readiness is rechecked here: stdout and permissions
-        // must keep flowing while the hub is slow or unreachable.
-        input: ACP_Task_Notice_Input
-        if json.unmarshal_string(argument[len("task_notices:"):], &input, allocator = context.temp_allocator) != nil || len(input.text) > 128*1024 do return false
-        if !acp_runtime_notice_ready(r, input.interrupt) do return false
-        if input.text == "" do return true
-        if r.d.phase == "prompt" {
-            if input.interrupt && !r.d.cancelling {
-                r.d.cancelling = true
-                acp_runtime_driver(r).permissions_cancel(r)
-                _ = acp_runtime_driver(r).cancel(r)
-            }
-            return false
-        }
-        decrypted := bridge_decrypt_embedded_vault_tokens(input.text); defer delete(decrypted)
-        id := fmt.tprintf("task_notice_%d", time.tick_now()._nsec)
-        acp_runtime_prompt(r, {id = id, text = decrypted})
-        return r.d.error == ""
     }
     switch argument {
     case "begin":
@@ -305,6 +354,12 @@ acp_runtime_work :: proc(data: rawptr, c: ^ACP_RPC_Client, argument: string) -> 
         // Cancel is a notification and the original prompt owns the response.
         acp_runtime_driver(r).cancel(r)
         return acp_rpc_checkpoint(c)
+    case "compact":
+        // Never mid-turn: only an idle, ready session with nothing exiting.
+        if !acp_runtime_current(r) || !r.d.ready || r.d.error != "" || r.d.exit_pending || r.d.stopped || r.d.phase != "ready" || acp_send_now_active(r) do return false
+        driver := acp_runtime_driver(r)
+        if driver.compact == nil || !driver.compact(r) do return false
+        return acp_rpc_checkpoint(c)
     case "interrupt":
         if acp_send_now_active(r) && !r.d.cancelling do acp_send_now_set_state(r, "cancelling")
         if !acp_runtime_current(r) || !r.d.ready || r.d.error != "" do return false
@@ -315,6 +370,13 @@ acp_runtime_work :: proc(data: rawptr, c: ^ACP_RPC_Client, argument: string) -> 
     return acp_inbox_accept(r, c, argument)
 }
 
+// A finished turn is the runtime's trusted idle: report it, and feed the
+// instance's context policy with the runtime's own signal source.
+acp_runtime_turn_idle :: proc(r: ^ACP_Runtime) {
+    bridge_runtime_note_agent_activity(r.instance, "idle", "acp")
+    bridge_context_observe(r.instance, .Protocol, true, bridge_runtime_now_ms())
+}
+
 acp_runtime_command :: proc(instance, argument: string) -> bool {
     sync.mutex_lock(&acp_runtime_mu); defer sync.mutex_unlock(&acp_runtime_mu)
     r := acp_runtimes[instance]; if r == nil do return false
@@ -322,12 +384,12 @@ acp_runtime_command :: proc(instance, argument: string) -> bool {
     acp_rpc_call(r.client, &cmd); return cmd.ok
 }
 
-acp_runtime_deliver :: proc(instance, text: string, input_id := "", lane: ACP_Input_Lane = .Steer, key := "", kind := "") -> bool {
+acp_runtime_deliver :: proc(instance, text: string, input_id := "", lane: Bridge_Inbox_Lane = .Steer, key := "", kind := "", task := "", expected_state := "") -> bool {
     // Hub command/message identities survive retries. Local raw user input uses
     // a distinct prefix so legacy notice migration preserves its priority.
     id := input_id
     if id == "" do id = fmt.tprintf("%s_%d", "input" if lane == .Steer else "notice", time.tick_now()._nsec)
-    raw, _ := json.marshal(ACP_Runtime_Input{id = id, text = text, lane = lane, key = key, kind = kind}); defer delete(raw)
+    raw, _ := json.marshal(Bridge_Inbox_Input{id = id, text = text, lane = lane, key = key, kind = kind, task = task, expected_state = expected_state}); defer delete(raw)
     return acp_runtime_command(instance, string(raw))
 }
 
@@ -346,12 +408,10 @@ acp_runtime_destroy :: proc(r: ^ACP_Runtime) {
     delete(r.saved_tools); delete(r.saved_outbox)
     delete(r.rec.token_hash); delete(r.rec.agent_instance_id); delete(r.rec.instance_token)
     delete(r.d.phase); delete(r.d.config_json); delete(r.d.plan_json); delete(r.d.starter); delete(r.d.current_input); delete(r.d.error)
-    for input in r.d.queue do acp_inbox_input_delete(input)
-    delete(r.d.queue)
-    acp_inbox_input_delete(r.d.steering_input)
-    for id in r.d.completed_inputs do delete(id); delete(r.d.completed_inputs)
-    acp_codex_durable_delete(&r.d.codex)
-    acp_send_now_delete(&r.d.send_now)
+    bridge_inbox_input_delete(r.d.steering_input)
+    for id in r.d.dispatched do delete(id); delete(r.d.dispatched)
+    acp_runtime_durable_free_driver_state(acp_runtime_driver(r), &r.d)
+    bridge_inbox_release(r.inbox)
     free(r)
 }
 
@@ -375,6 +435,12 @@ acp_runtime_new :: proc(instance, epoch, run_dir, provider, profile, etag, model
     r.model = strings.clone(model); r.mode = strings.clone(mode); r.rec = bridge_startup_clone_rec(rec)
     base := bridge_shell_data_dir(); defer delete(base)
     r.state_path, _ = acp_state_path(base, instance, epoch)
+    r.inbox = bridge_inbox_claim(instance, acp_agent_runtime.transport)
+    if r.inbox == nil {
+        // An unreadable inbox file is kept untouched; launch and restore refuse.
+        r.inbox = new(Bridge_Inbox)
+        r.inbox_unreadable = true
+    }
     return r
 }
 
@@ -384,8 +450,8 @@ acp_runtime_connect :: proc(r: ^ACP_Runtime, socket: string, after_seq: u64, che
     if !acp_chat_prepare(r) do return false
     io, ok := acp_pipe_io_open(socket, r.instance, r.generation, r.epoch, r.state_path, after_seq)
     if !ok do return false
-    r.client, ok = acp_rpc_open(io, {data = r, checkpoint = acp_runtime_checkpoint, notification = acp_runtime_notification,
-        inbound_request = acp_runtime_inbound, inbound_timeout = acp_runtime_inbound_timeout, fault = acp_runtime_fault, restore_completion = acp_runtime_restore_completion, can_process = acp_chat_can_process, tick = acp_inbox_tick}, r.descriptor.protocol, acp_runtime_driver(r).rpc)
+    r.client, ok = acp_rpc_open(io, {data = r, checkpoint = acp_runtime_checkpoint, committed = acp_runtime_committed, notification = acp_runtime_notification,
+        inbound_request = acp_runtime_inbound, inbound_timeout = acp_runtime_inbound_timeout, fault = acp_runtime_fault, restore_completion = acp_runtime_restore_completion, can_process = acp_chat_can_process, tick = acp_inbox_tick}, acp_runtime_driver(r).rpc)
     if !ok { io.close(io.data); io.destroy(io.data); return false }
     if checkpoint != "" {
         if !acp_rpc_restore(r.client, checkpoint) do return false
@@ -399,7 +465,7 @@ acp_runtime_connect :: proc(r: ^ACP_Runtime, socket: string, after_seq: u64, che
 }
 
 // Both install probes and managed launches use the provider profile's resolved
-// Claude executable. The adapter's bundled SDK binary cannot run on every host.
+// provider executable. An adapter's bundled SDK binary cannot run on every host.
 acp_profile_child_env :: proc(pp: ^Provider_Profile) -> ([]string, bool) {
     context.allocator = context.temp_allocator
     env, ok := profile_child_env(pp); if !ok do return nil, false
@@ -408,10 +474,18 @@ acp_profile_child_env :: proc(pp: ^Provider_Profile) -> ([]string, bool) {
     resolved, found := bridge_provider_resolve_binary(bridge_provider_descriptor(d.provider), pp, env)
     if !found do return nil, false
     defer delete(resolved)
-    plan := Profile_Env_Plan{}
+    return acp_descriptor_child_env(env, d, resolved), true
+}
+
+// The one ACP child environment: a profile child env plus the descriptor's
+// fixed pairs and, for an adapter, the resolved provider CLI under
+// executable_env. Managed launches, install probes and ACP model discovery all
+// build it here (temp-allocated).
+acp_descriptor_child_env :: proc(env: []string, d: contracts.ACP_Provider_Descriptor, binary: string) -> []string {
+    plan := Profile_Env_Plan{set = make([dynamic][2]string, context.temp_allocator)}
     for pair in d.env do append(&plan.set, pair)
-    if d.executable_env != "" do append(&plan.set, [2]string{d.executable_env, resolved})
-    return profile_apply_env_plan(env, plan), true
+    if d.executable_env != "" && binary != "" do append(&plan.set, [2]string{d.executable_env, binary})
+    return profile_apply_env_plan(env, plan)
 }
 
 acp_runtime_build_spawn :: proc(r: ^ACP_Runtime, endpoint, token: string, pp: ^Provider_Profile) -> (Pty_Host_Spawn_Request, bool) {
@@ -433,13 +507,22 @@ acp_runtime_build_spawn :: proc(r: ^ACP_Runtime, endpoint, token: string, pp: ^P
     d, known := contracts.acp_provider_descriptor(pp.provider)
     if !known do return {}, false
     resolved := ""
-    if d.launch == .Native || d.launch == .System {
+    if d.launch == .System {
         resolved, _ = bridge_provider_resolve_binary(bridge_provider_descriptor(d.provider), pp, full)
     }
     argv, built := acp_provider_launch_argv(d, root, resolved)
     if !built do return {}, false
     return {mode = .Pipe, instance = r.instance, argv = argv, env = pairs, cwd = r.run_dir, has_cwd = true,
         meta_json = string(meta), has_meta = true}, true
+}
+
+// acp_runtime_inbox_relaunch: the inbox outlives launches. A Send now batch
+// of the replaced launch is over: its members go back to ordinary queued
+// inputs.
+acp_runtime_inbox_relaunch :: proc(r: ^ACP_Runtime) {
+    if !acp_send_now_active(r) do return
+    bridge_inbox_send_now_set_state(r.inbox, "failed")
+    for &input in r.inbox.queue do if input.kind == BRIDGE_INBOX_SEND_NOW_KIND do acp_runtime_replace(&input.kind, "")
 }
 
 acp_runtime_launch :: proc(command, instance, epoch, etag, run_dir, endpoint, provider, model, token, permission_mode, profile: string) -> (bool, string, Bridge_Error) {
@@ -464,7 +547,8 @@ acp_runtime_launch :: proc(command, instance, epoch, etag, run_dir, endpoint, pr
     r := acp_runtime_new(instance, epoch, run_dir, provider, pp.profile_id, etag, model, mode, rec)
     acp_provider_binding_delete(&r.binding); r.binding = acp_provider_binding_copy(binding)
     r.d.phase = strings.clone("initialize"); r.d.starter = strings.clone(catalog.starter_prompt)
-    if r.state_path == "" { acp_runtime_destroy(r); return false, "acp_state_write_failed", bridge_error(.agent_launch_failed) }
+    if r.state_path == "" || r.inbox_unreadable { acp_runtime_destroy(r); return false, "acp_state_write_failed", bridge_error(.agent_launch_failed) }
+    acp_runtime_inbox_relaunch(r)
     initial := ACP_State{schema_version = 1, instance = strings.clone(instance), launch_epoch = strings.clone(epoch), effective_transport = strings.clone("acp"), next_rpc_id = 1, next_delivery_id = 1}
     acp_runtime_checkpoint(r, &initial)
     written := acp_state_write(r.state_path, &initial); acp_state_delete(&initial)
@@ -502,11 +586,32 @@ acp_runtime_launch :: proc(command, instance, epoch, etag, run_dir, endpoint, pr
     return true, "", {}
 }
 
+// Shared by every driver once its session accepts input: persist, publish
+// readiness, then send the one-time starter prompt or drain queued input.
+acp_runtime_session_ready :: proc(r: ^ACP_Runtime, starter_links_bootstrap: bool) {
+    r.d.ready = true
+    acp_events_ready(r)
+    acp_runtime_replace(&r.d.phase, "ready")
+    if !acp_rpc_checkpoint(r.client) { acp_runtime_error(r, "acp_state_write_failed"); return }
+    if !acp_runtime_current(r) do return
+    sync.mutex_lock(&bridge_runtime_mutex)
+    for &inst in bridge_runtime_instances do if inst.agent_instance_id == r.instance do inst.acp_session_ready = true
+    sync.mutex_unlock(&bridge_runtime_mutex)
+    bridge_startup_accept(r.rec, bridge_runtime_now_ms())
+    bridge_runtime_mark_start_success(r.instance)
+    if !r.d.starter_sent {
+        r.d.starter_sent = true
+        acp_runtime_prompt(r, {id = "starter", text = agent_runtime.render_acp_starter_prompt(r.d.starter, starter_links_bootstrap)}, bootstrap = true)
+    } else {
+        acp_runtime_drain(r)
+    }
+}
+
 // Result/steering callbacks transfer their heap-owned result to the driver.
 acp_runtime_result :: proc(data: rawptr, result: ACP_RPC_Result) {
     acp_runtime_driver(cast(^ACP_Runtime)data).result(data, result)
 }
-acp_runtime_prompt :: proc(r: ^ACP_Runtime, input: ACP_Runtime_Input, bootstrap := false) {
+acp_runtime_prompt :: proc(r: ^ACP_Runtime, input: Bridge_Inbox_Input, bootstrap := false) {
     acp_runtime_driver(r).prompt(r, input, bootstrap)
 }
 acp_runtime_ready :: proc(r: ^ACP_Runtime) {

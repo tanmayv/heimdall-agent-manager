@@ -15,6 +15,8 @@
  *   today's behaviour.
  */
 
+import { agentNotifiedThrough, coveredByNotice, type AgentNotifiedThrough } from '../../api/agentNotified.ts';
+
 export type AcpDeliveryStatus = 'sent' | 'queued' | 'delivered' | 'read' | 'not_delivered';
 
 export type AcpDelivery = {
@@ -147,12 +149,28 @@ export type SendNowBatch = {
   messageIds: string[];
 };
 
+/**
+ * What Send now takes for this conversation's runtime (GET send-now `send_now`, declared
+ * by the Hub per runtime): `members` sends the turn-held tray snapshot (ACP); `notice`
+ * sends no members and the agent is asked to read its unread messages now (PTY); `''`
+ * means no Send now.
+ */
+export type SendNowKind = 'members' | 'notice' | '';
+
 export type SendNowState = {
   conversationId: string;
   runtimeTransport: string;
+  sendNow: SendNowKind;
   launchEpoch: string;
   steeringSupported: boolean | null;
   batch: SendNowBatch | null;
+  /**
+   * How far the agent was pointed at its unread messages (GET send-now
+   * `agent_notified_through_*`, src/ui/api/agentNotified.ts: the newest user message a
+   * typed unread notice or a delivered notice Send now covered). undefined: an older hub
+   * that does not report it. Only meaningful for `sendNow === 'notice'`.
+   */
+  notifiedThrough: AgentNotifiedThrough | undefined;
 };
 
 export function parseSendNowBatch(raw: any): SendNowBatch | null {
@@ -173,9 +191,11 @@ export function parseSendNowState(raw: any): SendNowState {
   return {
     conversationId: String(raw?.conversation_id ?? ''),
     runtimeTransport: String(raw?.runtime_transport ?? ''),
+    sendNow: raw?.send_now === 'members' || raw?.send_now === 'notice' ? raw.send_now : '',
     launchEpoch: String(raw?.launch_epoch ?? ''),
     steeringSupported: steering === true ? true : steering === false ? false : null,
     batch: parseSendNowBatch(raw?.batch),
+    notifiedThrough: agentNotifiedThrough(raw),
   };
 }
 
@@ -223,6 +243,37 @@ export function trayView<T extends DeliveryRow>(
   };
 }
 
+/**
+ * User rows the agent has not read yet in a `notice` conversation (PTY): saved, not
+ * failed, no read evidence. They stay in the transcript; Send now only asks the agent to
+ * read them now.
+ */
+export function unreadUserRows<T extends DeliveryRow & { readUnixMs: number }>(rows: readonly T[]): T[] {
+  return rows.filter((row) => row.isUser && !row.acpDelivery && !row.sending && row.deliveryFailedUnixMs <= 0 && row.readUnixMs <= 0);
+}
+
+/**
+ * The PTY unread tray's state. `pending`: today's "N not read yet" (an older hub without
+ * the high-water mark, or an agent that is not running, where no turn is in progress);
+ * `waiting`: an unread row is after the last notice in transcript order, so the bridge
+ * waits for the current turn; `notified`: the notice covered every unread row.
+ */
+export type UnreadTrayState = 'pending' | 'waiting' | 'notified';
+
+export function unreadTrayState<T extends { messageId: string; createdUnixMs: number }>(
+  unread: readonly T[], through: AgentNotifiedThrough | undefined, agentRunning: boolean,
+): UnreadTrayState {
+  if (!through || !agentRunning) return 'pending';
+  return unread.every((row) => coveredByNotice(row, through)) ? 'notified' : 'waiting';
+}
+
+/** The phase of the latest memberless Send now: in flight, failed or settled. */
+export function noticeSendNowPhase(batch: SendNowBatch | null): 'idle' | 'pending' | 'failed' {
+  if (!batch) return 'idle';
+  if (BATCH_IN_FLIGHT.has(batch.state)) return 'pending';
+  return batch.state === 'failed' ? 'failed' : 'idle';
+}
+
 export function sendNowErrorText(error: string): string {
   switch (error) {
     case 'cancel_timeout': return "Couldn't stop the current turn in time. Still waiting.";
@@ -230,12 +281,16 @@ export function sendNowErrorText(error: string): string {
     case 'agent_stopped': return 'The agent stopped. Still waiting.';
     case 'bridge_offline': return "The agent's bridge is offline. Still waiting.";
     case 'bridge_no_response': return "The agent's bridge did not respond. Still waiting.";
+    case 'send_failed': return "The agent's terminal did not take it. Still waiting.";
+    // Not delivered now; the bridge keeps the notice for the agent's next idle.
+    case 'held': return 'The agent is restarting. It reads your messages when it is back.';
     case 'stale_epoch': return 'The agent restarted. Still waiting.';
     default: return "Couldn't send now. Still waiting.";
   }
 }
 
-export function sendNowTooltip(steeringSupported: boolean | null): string {
+export function sendNowTooltip(steeringSupported: boolean | null, kind: SendNowKind = 'members'): string {
+  if (kind === 'notice') return 'Stop the current turn and have the agent read its messages now';
   if (steeringSupported === true) return 'Add them to the current turn now';
   if (steeringSupported === false) return 'Stop the current turn and send them now';
   return 'Send them now: added to the current turn, or the current turn stops first';

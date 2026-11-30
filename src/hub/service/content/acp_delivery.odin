@@ -36,7 +36,9 @@ Send_Now_Request :: struct {
 Send_Now_Excluded :: struct { message_id, reason: string }
 
 Send_Now_Result :: struct {
-    outcome: string, // accepted | duplicate | empty | delivered | failed
+    // accepted | duplicate | empty | delivered | failed | queued (a memberless
+    // Send now the runtime held back: not delivered, the notice waits for idle)
+    outcome: string,
     batch: domain.ACP_Send_Now_Batch,
     conversation: domain.Chat_Conversation,
     changed_ids: [dynamic]string,
@@ -114,6 +116,44 @@ acp_delivery_report_valid :: proc(report: contracts.ACP_Input_State_Report) -> b
     return true
 }
 
+// Re-open only inputs known not to have been dispatched. Use the same rule
+// whether the destination reports ACP state or switches to PTY after a move.
+reconcile_prior_input_epoch :: proc(repo: ^iface.Content_Repository, instance, epoch, now: string, result: ^Delivery_Apply_Result) -> domain.Domain_Error {
+	open, err := iface.content_list_open_input_deliveries(repo, "", instance)
+	if err.code != .None do return err
+	for row in open {
+		if row.launch_epoch == "" || row.launch_epoch == epoch do continue
+		next := row
+		next.updated_at = now; next.batch_id = ""; next.report_seq = 0
+		if row.state == "queued" {
+			next.state = "sent"; next.launch_epoch = ""; next.hold_reason = ""; next.error = ""
+			if flag_err := iface.content_set_message_delivery_flags(repo, row.message_id, "", true); flag_err.code != .None do return flag_err
+			if result != nil do append(&result.requeued_ids, row.message_id)
+		} else {
+			// Ambiguous in-flight input must not be delivered a second time.
+			next.state = "discarded"; next.error = "agent_restarted"
+		}
+		if save_err := iface.content_save_input_delivery(repo, next); save_err.code != .None do return save_err
+		if result != nil do append(&result.changed_ids, row.message_id)
+	}
+	return {}
+}
+
+// PTY has no input-state report to trigger the old ACP ledger's carryover.
+reconcile_unread_for_pty :: proc(s: ^Content_Service, expected: domain.Agent_Instance) -> domain.Domain_Error {
+	if expected.runtime_transport != "pty" || expected.launch_epoch == "" do return {}
+	uow, begun, err := iface.unit_of_work_begin(s.uow_factory)
+	if !begun do return err
+	defer if uow.ctx != nil do iface.unit_of_work_rollback(&uow)
+	inst, found, read_err := iface.agent_get_instance(&uow.repos.agents,expected.agent_instance_id)
+	if read_err.code!=.None do return read_err
+	if !found || !message_delivery_assignment_matches(inst,expected) || inst.startup_status!="ready" do return domain.domain_error(.Conflict,"message assignment changed")
+	if fix_err := reconcile_prior_input_epoch(&uow.repos.content,inst.agent_instance_id,inst.launch_epoch,platform.clock_now(s.clock),nil); fix_err.code != .None do return fix_err
+	_, commit_err := iface.unit_of_work_commit(&uow)
+	uow.ctx = nil
+	return commit_err
+}
+
 // Applies one bridge report atomically. A report from an epoch other than the
 // instance's current one only touches rows still bound to that epoch. The first
 // report of a new epoch reopens never-dispatched inputs of older epochs (they
@@ -143,24 +183,7 @@ apply_input_state_report :: proc(s: ^Content_Service, auth: contracts.Auth_Conte
         rt, have_rt, rerr := iface.content_get_input_runtime(local.content, instance)
         if rerr.code != .None do return result, false, rerr
         if !have_rt || rt.launch_epoch != report.launch_epoch {
-            open, lerr := iface.content_list_open_input_deliveries(local.content, "", instance)
-            if lerr.code != .None do return result, false, lerr
-            for row in open {
-                if row.launch_epoch == "" || row.launch_epoch == report.launch_epoch do continue
-                next := row
-                next.updated_at = now; next.batch_id = ""; next.report_seq = 0
-                if row.state == "queued" {
-                    // Never dispatched: safe to admit again in the new runtime.
-                    next.state = "sent"; next.launch_epoch = ""; next.hold_reason = ""; next.error = ""
-                    if err := iface.content_set_message_delivery_flags(local.content, row.message_id, "", true); err.code != .None do return result, false, err
-                    append(&result.requeued_ids, row.message_id)
-                } else {
-                    // A steer in flight when the runtime ended is ambiguous; never replay it.
-                    next.state = "discarded"; next.error = "agent_restarted"
-                }
-                if err := iface.content_save_input_delivery(local.content, next); err.code != .None do return result, false, err
-                append(&result.changed_ids, row.message_id)
-            }
+            if prev_err := reconcile_prior_input_epoch(local.content,instance,report.launch_epoch,now,&result); prev_err.code != .None do return result, false, prev_err
             batch, have_batch, berr := iface.content_latest_send_now_batch(local.content, c.conversation_id)
             if berr.code != .None do return result, false, berr
             if have_batch && batch.launch_epoch != report.launch_epoch && acp_batch_open(batch.state) {
@@ -195,6 +218,8 @@ apply_input_state_report :: proc(s: ^Content_Service, auth: contracts.Auth_Conte
             next.mode = e.mode; next.turn_id = e.turn_id
             if next.delivered_at == "" do next.delivered_at = now
             if err := iface.content_set_message_delivery_flags(local.content, row.message_id, next.delivered_at, false); err.code != .None do return result, false, err
+            // Inline delivery is consumption for the reply origin (R7).
+            if err := iface.content_record_input_consumption(local.content, c.owner_user_id, c.conversation_id, row.message_id, domain.INPUT_CONSUMED_DELIVERED, now); err.code != .None do return result, false, err
         } else if row.hold_reason != "turn_active" {
             // turn_active is sticky until delivery: a row never flickers out of the tray.
             next.hold_reason = e.hold_reason
@@ -328,8 +353,16 @@ send_now :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid: string,
     if local.agents == nil do return result, false, domain.domain_error(.Internal_Error, "agent repository is not configured")
     inst, exists, ierr := iface.agent_get_instance(local.agents, c.agent_instance_id)
     if !exists || inst.owner_user_id != c.owner_user_id do return result, false, ierr if ierr.code != .None else domain.domain_error(.Not_Found, "agent instance not found")
-    if inst.runtime_transport != "acp" do return result, false, domain.domain_error(.Conflict, "send now requires an ACP agent")
+    send_now_kind := contracts.runtime_transport_capabilities(inst.runtime_transport).send_now
+    if send_now_kind == .Unsupported do return result, false, domain.domain_error(.Conflict, "send now is not available for this agent's runtime")
     if req.launch_epoch != inst.launch_epoch do return result, false, domain.domain_error(.Conflict, "stale launch epoch")
+    if send_now_kind == .Notice {
+        notice, recorded, nerr := send_now_notice_record(&local, &uow, c, inst, req)
+        if !recorded do return notice, false, nerr
+        committed = true
+        if notice.outcome != "accepted" do return notice, true, {}
+        return send_now_notice_dispatch(s, inst, notice), true, {}
+    }
     now := platform.clock_now(s.clock)
     batch, have, berr := iface.content_find_send_now_batch(local.content, c.conversation_id, req.request_id)
     if berr.code != .None do return result, false, berr
@@ -425,6 +458,105 @@ send_now :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid: string,
     if applied do result.batch = updated
     if !delivered { result.outcome = "failed"; if !applied { result.batch.state = "failed"; result.batch.error = "bridge_offline" } }
     return result, true, {}
+}
+
+// Send now for a runtime without members (contracts.Runtime_Send_Now.Notice):
+// the agent reads its own conversation, so the request carries no message ids
+// and the bridge types one unread notice. The request is recorded as a batch
+// row without members, so a repeat click with the same request_id is
+// idempotent and a click while one is in flight never sends a second command.
+// Commits the unit of work on success; outcome "accepted" means dispatch next.
+send_now_notice_record :: proc(local: ^Content_Service, uow: ^iface.Unit_Of_Work, c: domain.Chat_Conversation, inst: domain.Agent_Instance, req: Send_Now_Request) -> (Send_Now_Result, bool, domain.Domain_Error) {
+    result: Send_Now_Result
+    result.changed_ids = make([dynamic]string, context.temp_allocator)
+    result.conversation = c
+    now := platform.clock_now(local.clock)
+    batch, have, berr := iface.content_find_send_now_batch(local.content, c.conversation_id, req.request_id)
+    if berr.code != .None do return result, false, berr
+    if have {
+        if batch.launch_epoch != inst.launch_epoch && acp_batch_open(batch.state) { batch.state = "failed"; batch.error = "agent_restarted" }
+        if acp_batch_stalled(batch, now) { batch.state = "failed"; batch.error = "bridge_no_response" }
+        switch batch.state {
+        case "pending", "sent", "dispatching":
+            result.outcome = "duplicate"; result.batch = batch
+            ok, err := iface.unit_of_work_commit(uow)
+            return result, ok, err
+        case "delivered", "empty":
+            result.outcome = batch.state; result.batch = batch
+            ok, err := iface.unit_of_work_commit(uow)
+            return result, ok, err
+        }
+        if batch.launch_epoch != inst.launch_epoch do return result, false, domain.domain_error(.Conflict, "stale launch epoch")
+        batch.attempt += 1; batch.error = ""; batch.state = "pending"; batch.updated_at = now
+    } else {
+        latest, have_latest, lerr := iface.content_latest_send_now_batch(local.content, c.conversation_id)
+        if lerr.code != .None do return result, false, lerr
+        if have_latest && latest.launch_epoch == inst.launch_epoch && acp_batch_open(latest.state) && !acp_batch_stalled(latest, now) {
+            result.outcome = "duplicate"; result.batch = latest
+            ok, err := iface.unit_of_work_commit(uow)
+            return result, ok, err
+        }
+        batch = {batch_id=platform.generate_id(local.ids, "snb_"), owner_user_id=string(c.owner_user_id), conversation_id=c.conversation_id,
+            agent_instance_id=c.agent_instance_id, launch_epoch=inst.launch_epoch, request_id=req.request_id, attempt=1,
+            state="pending", member_ids_json="[]", excluded_json="[]", created_at=now, updated_at=now}
+    }
+    if err := iface.content_save_send_now_batch(local.content, batch); err.code != .None do return result, false, err
+    ok, err := iface.unit_of_work_commit(uow)
+    if !ok do return result, false, err
+    result.batch = batch; result.outcome = "accepted"
+    return result, true, {}
+}
+
+// The bridge's command result is the outcome: delivered once the runtime has
+// typed the notice; otherwise the stored batch is failed with the refusal's
+// reason (send_now_notice_refusal), never delivered. A sink that cannot wait for results
+// leaves the request sent (a stall makes it retryable).
+SEND_NOW_NOTICE_REPLY_TIMEOUT_MS :: 15_000
+
+send_now_notice_dispatch :: proc(s: ^Content_Service, inst: domain.Agent_Instance, accepted: Send_Now_Result) -> Send_Now_Result {
+    result := accepted
+    batch := accepted.batch
+    command := contracts.ACP_Send_Now_Batch_Command{type=contracts.ACP_SEND_NOW_BATCH_COMMAND, command_id=acp_send_now_command_id(batch), bridge_id=inst.bridge_id,
+        agent_instance_id=batch.agent_instance_id, launch_epoch=batch.launch_epoch, batch_id=batch.batch_id, attempt=batch.attempt}
+    raw, _ := json.marshal(command, allocator=context.temp_allocator)
+    runtime_command := project_service.Runtime_Command{bridge_id=inst.bridge_id, command_id=command.command_id, body_json=string(raw)}
+    next, error := "failed", "bridge_offline"
+    queued := false
+    if inst.bridge_id != "" && s.bridge_command_sink.send_runtime_command_wait != nil {
+        reply, replied, werr := project_service.bridge_command_send_runtime_wait(s.bridge_command_sink, runtime_command, SEND_NOW_NOTICE_REPLY_TIMEOUT_MS)
+        if replied {
+            defer delete(reply)
+            if typed, rerr := project_service.bridge_reply_refusal(reply, inst.bridge_id); typed { next, error = "delivered", "" } else { error, queued = send_now_notice_refusal(rerr.cause) }
+        } else {
+            // A failed command_result arrives as a typed refusal.
+            #partial switch werr.code {
+            case .Bridge_Offline:
+            case .Bridge_Timeout: error = "bridge_no_response"
+            case: error, queued = send_now_notice_refusal(werr.cause)
+            }
+        }
+    } else if inst.bridge_id != "" && s.bridge_command_sink.send_runtime_command != nil {
+        if sent, _ := project_service.bridge_command_send_runtime(s.bridge_command_sink, runtime_command); sent { next, error = "sent", "" }
+    }
+    updated, applied := acp_batch_advance_local(s, batch.batch_id, batch.attempt, "pending", next, error)
+    // A delivered notice Send now pointed the agent at its unread messages.
+    if next == "delivered" do _ = note_agent_notified_latest(s, domain.User_ID(batch.owner_user_id), batch.conversation_id)
+    result.batch = updated if applied else batch
+    if !applied { result.batch.state = next; result.batch.error = error }
+    switch next {
+    case "delivered": result.outcome = "delivered"
+    case "failed": result.outcome = "queued" if queued else "failed"
+    }
+    return result
+}
+
+// send_now_notice_refusal maps the bridge's refusal cause to the batch error
+// (contracts.Runtime_Send_Now_Outcome). The batch is never delivered then; a
+// queued outcome (held) is not a failure for the
+// user: the bridge keeps the notice and types it at the next trusted idle.
+send_now_notice_refusal :: proc(cause: string) -> (error: string, queued: bool) {
+    outcome := contracts.runtime_send_now_outcome_from_cause(cause)
+    return contracts.RUNTIME_SEND_NOW_BATCH_ERROR[outcome], contracts.runtime_send_now_outcome_queued(outcome)
 }
 
 // Compare-and-set on (attempt, state) so a racing bridge report wins.

@@ -8,7 +8,7 @@ import platform "odin_test:hub/platform"
 
 // Persistence only: callers with a UOW commit the message, conversation preview
 // and their receipt together before invoking deliver_user_message.
-persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,input:Message_Input)->(domain.Chat_Message,bool,domain.Domain_Error) {
+persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,input:Message_Input, request_message_id := "")->(domain.Chat_Message,bool,domain.Domain_Error) {
 	c,ok,err:=get_conversation(s,auth,cid)
 	if !ok do return {},false,err
 	if s.agent_configuration_service!=nil {
@@ -19,7 +19,9 @@ persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:
 	if valid,e:=validate_initial_message_for_owner(s,c.owner_user_id,input);!valid do return {},false,e
 	now:=platform.clock_now(s.clock)
 	kind:=input.message_type;if kind=="" do kind="text"
-	m:=domain.Chat_Message{message_id=platform.generate_id(s.ids,"msg_"),conversation_id=c.conversation_id,owner_user_id=c.owner_user_id,direction="user_to_agent",sender_agent_id=c.agent_id,sender_agent_instance_id=c.agent_instance_id,body=input.body,artifact_ids_json=artifact_json_or_empty(input.artifact_ids_json),message_type=kind,metadata_json=input.metadata_json,created_at=now}
+	id := request_message_id
+	if id == "" do id = platform.generate_id(s.ids, "msg_")
+	m:=domain.Chat_Message{message_id=id,conversation_id=c.conversation_id,owner_user_id=c.owner_user_id,direction="user_to_agent",sender_agent_id=c.agent_id,sender_agent_instance_id=c.agent_instance_id,body=input.body,artifact_ids_json=artifact_json_or_empty(input.artifact_ids_json),message_type=kind,metadata_json=input.metadata_json,created_at=now}
 	saved,written,werr:=iface.content_save_message(s.content,m)
 	if !written do return {},false,werr
 	c.last_message_preview=input.body;c.last_message_at=now;c.updated_at=now
@@ -29,14 +31,43 @@ persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:
 }
 
 // Shared normal user-message effects, always invoked after durable persistence.
-deliver_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,m:domain.Chat_Message)->(bool,domain.Domain_Error) {
+// The delivery result of a user message (D5). Accepted: the running agent's
+// bridge was sent the notice. Pending: the message is stored and unread but
+// the agent is not running (or still starting), or its bridge could not be
+// reached; reason says which. A message to a stopped or dead agent is never
+// Accepted. No agent bound: nothing to deliver (Accepted).
+Message_Delivery_State :: enum u8 { Accepted, Pending }
+Message_Delivery :: struct { state: Message_Delivery_State, reason: string }
+
+MESSAGE_DELIVERY_STATE_WIRE := [Message_Delivery_State]string{.Accepted = contracts.MESSAGE_DELIVERY_ACCEPTED, .Pending = contracts.MESSAGE_DELIVERY_PENDING}
+
+message_delivery_state_wire :: proc(state: Message_Delivery_State) -> string { return MESSAGE_DELIVERY_STATE_WIRE[state] }
+
+// message_delivery_for: the result for an agent row read after the notice
+// was (or was not) sent. A row in no running state, or one still launching
+// (the notice waits in the bridge inbox for its readiness), is pending.
+message_delivery_for :: proc(inst: domain.Agent_Instance, found, notified: bool, notify_err: domain.Domain_Error) -> Message_Delivery {
+	if !found do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_AGENT_NOT_FOUND}
+	if !agent.runtime_expected_active(inst.runtime_status) || inst.runtime_status == "stopping" do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_AGENT_NOT_RUNNING}
+	if !notified do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_BRIDGE_OFFLINE if notify_err.code == .Bridge_Offline else contracts.MESSAGE_DELIVERY_REASON_DELIVERY_UNAVAILABLE}
+	if inst.runtime_status == "launching" || inst.runtime_status == "starting" do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_AGENT_STARTING}
+	return {.Accepted, ""}
+}
+
+deliver_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,m:domain.Chat_Message, pending: Maybe(Message_Delivery) = nil, expected: ^domain.Agent_Instance = nil)->(Message_Delivery,domain.Domain_Error) {
 	c,ok,err:=get_conversation(s,auth,cid)
-	if !ok do return false,err
+	if !ok do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_CONVERSATION_UNAVAILABLE},err
 	notify_message_attention(s,m)
-	notified,nerr:=notify_agent_message_checked(s,c,"user_to_agent","user",m.message_id,"User")
+	notified: bool
+	nerr: domain.Domain_Error
+	if pending==nil do notified,nerr=notify_agent_message_checked(s,c,"user_to_agent","user",m.message_id,"User",expected)
 	record_activity_and_maybe_nudge(s,cid,m.created_at)
 	note_user_activity(s,c.agent_instance_id)
-	return notified,nerr
+	if waiting, has_wait := pending.?; has_wait do return waiting, {}
+	if c.agent_instance_id=="" do return {.Accepted, ""},{}
+	inst,found:=domain.Agent_Instance{},false
+	if s.agents!=nil do inst,found,_=iface.agent_get_instance(s.agents,c.agent_instance_id)
+	return message_delivery_for(inst,found,notified,nerr),nerr
 }
 
 // User_Activity_Hook reports a USER event addressed to an agent instance

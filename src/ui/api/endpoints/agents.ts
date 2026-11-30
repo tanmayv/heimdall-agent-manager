@@ -1,4 +1,5 @@
 import { buildRuntimePayload, type CreateAgentInstanceArgs } from '../runtimePayload';
+import { runtimeTransportOr } from '../runtimeTransport';
 import * as daemonApi from '../daemonApi';
 import { applyAgentRuntimeEvent, loadKnownAgents, mapAgent, mergeKnownAndLiveAgents, storeKnownAgents, upsertKnownAgentRecord } from '../agentCatalog';
 import { apiErrorText, cookieMutation, cookieJsonFetch, cookieJsonFetchEnvelope, customQueryError } from '../cookieFetch';
@@ -48,7 +49,7 @@ export interface AgentInstance extends AgentInstanceTokenFields {
   [field: string]: any;
 }
 export function normalizeAgentInstance(raw: any): AgentInstance {
-  return { ...raw, runtime_transport: raw?.runtime_transport === 'acp' ? 'acp' : 'pty' };
+  return { ...raw, runtime_transport: runtimeTransportOr(raw?.runtime_transport) };
 }
 
 /**
@@ -541,10 +542,22 @@ export const agentsApi = heimdallApi.injectEndpoints({
       ],
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    stopAgentInstance: build.mutation<any, { agentId: string; instanceId: string; chainId?: string; force?: boolean }>({
-      queryFn: async ({ instanceId, force = false }) => {
+    stopAgentInstance: build.mutation<any, { agentId: string; instanceId: string; chainId?: string }>({
+      queryFn: async ({ instanceId }) => {
         try {
-          const data = await cookieMutation(`/agent-instances/${encodeURIComponent(instanceId)}/stop`, 'POST', { force, reason: force ? 'user_force_stop' : 'user_requested' });
+          const data = await cookieMutation(`/agent-instances/${encodeURIComponent(instanceId)}/stop`, 'POST', { reason: 'user_requested' });
+          return { data };
+        } catch (error: any) {
+          return { error: customQueryError(error) as any };
+        }
+      },
+      onQueryStarted: refreshLifecycleCaches,
+    }),
+    // Kills the process by instance id and answers only once the bridge proved it gone.
+    forceResetAgentInstance: build.mutation<unknown, { agentId?: string; instanceId: string; chainId?: string; action: 'stop' | 'restart' }>({
+      queryFn: async ({ instanceId, action }) => {
+        try {
+          const data = await cookieMutation(`/agent-instances/${encodeURIComponent(instanceId)}/force-${action}`, 'POST', {});
           return { data };
         } catch (error: any) {
           return { error: customQueryError(error) as any };
@@ -834,6 +847,7 @@ export const {
   useFetchAgentInstanceQuery,
   useCreateAgentInstanceMutation,
   useStopAgentInstanceMutation,
+  useForceResetAgentInstanceMutation,
   useRestartAgentInstanceMutation,
   useStartAgentInstanceMutation,
   useGetAgentPaneQuery,

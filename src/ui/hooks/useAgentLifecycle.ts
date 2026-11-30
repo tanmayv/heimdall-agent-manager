@@ -1,12 +1,12 @@
 import { useCallback, useRef, useState } from 'react';
 import {
   useCreateAgentInstanceMutation, useStartInstanceMutation,
-  useStopAgentInstanceMutation, useRestartAgentInstanceMutation,
+  useStopAgentInstanceMutation, useRestartAgentInstanceMutation, useForceResetAgentInstanceMutation,
   useApplyInstanceConfigurationMutation, useRetryInstanceConfigurationMutation,
   isAlreadyRunningError, lifecycleErrorMessage,
 } from '../api/endpoints/agents';
 
-export type LifecycleAction = 'create' | 'start' | 'stop' | 'restart' | 'reconfigure' | 'retry';
+export type LifecycleAction = 'create' | 'start' | 'stop' | 'restart' | 'force_stop' | 'force_restart' | 'reconfigure' | 'retry';
 export type LifecycleResult<T = unknown> =
   | { status: 'accepted'; data: T; message: string }
   | { status: 'already-running'; message: string }
@@ -14,6 +14,7 @@ export type LifecycleResult<T = unknown> =
 
 const labels: Record<LifecycleAction, string> = {
   create: 'Launch', start: 'Start', stop: 'Stop', restart: 'Restart',
+  force_stop: 'Force stop', force_restart: 'Force restart',
   reconfigure: 'Configuration change', retry: 'Recovery retry',
 };
 
@@ -44,6 +45,7 @@ export function useAgentLifecycle(presentation: LifecyclePresentation = {}) {
   const [startMutation] = useStartInstanceMutation();
   const [stopMutation] = useStopAgentInstanceMutation();
   const [restartMutation] = useRestartAgentInstanceMutation();
+  const [forceResetMutation] = useForceResetAgentInstanceMutation();
   const [reconfigureMutation] = useApplyInstanceConfigurationMutation();
   const [retryMutation] = useRetryInstanceConfigurationMutation();
   const [pending, setPending] = useState<Record<string, LifecycleAction>>({});
@@ -74,9 +76,10 @@ export function useAgentLifecycle(presentation: LifecyclePresentation = {}) {
   const start = useCallback((args: Parameters<typeof startMutation>[0]) => run('start', typeof args === 'string' ? args : args.instanceId, () => startMutation(args).unwrap()), [run, startMutation]);
   const stop = useCallback((args: Parameters<typeof stopMutation>[0]) => run('stop', args.instanceId, () => stopMutation(args).unwrap()), [run, stopMutation]);
   const restart = useCallback((args: Parameters<typeof restartMutation>[0]) => run('restart', args.instanceId, () => restartMutation(args).unwrap()), [run, restartMutation]);
+  const forceReset = useCallback((args: Parameters<typeof forceResetMutation>[0]) => run(args.action === 'restart' ? 'force_restart' : 'force_stop', args.instanceId, () => forceResetMutation(args).unwrap()), [run, forceResetMutation]);
   // Revision and idempotency identity belong to the caller's durable intent; forward unchanged.
   const reconfigure = useCallback((args: Parameters<typeof reconfigureMutation>[0]) => run('reconfigure', args.instanceId, () => reconfigureMutation(args).unwrap()), [run, reconfigureMutation]);
   const retry = useCallback((args: Parameters<typeof retryMutation>[0]) => run('retry', args.instanceId, () => retryMutation(args).unwrap()), [run, retryMutation]);
   const isPending = (action?: LifecycleAction, instanceId?: string) => Object.entries(pending).some(([key, value]) => (!action || value === action) && (!instanceId || key === `${value}:${instanceId}`));
-  return { create, start, stop, restart, reconfigure, retry, isPending, pending, result, clearResult: () => setResult(null) };
+  return { create, start, stop, restart, forceReset, reconfigure, retry, isPending, pending, result, clearResult: () => setResult(null) };
 }

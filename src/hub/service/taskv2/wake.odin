@@ -151,11 +151,11 @@ effect_wake_lease :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, task
  remove_stop(u, key, entry.agent_instance_id)
 }
 
-Lease_Stop :: struct { instance_id, reason: string, run_count: int }
+Lease_Stop :: struct { instance_id: string, reason: agent.Stop_Reason, run_count: int }
 
 // effect_stop queues a stop for this exact instance generation.
 // Callers exclude coordinators before recording a stop intent.
-effect_stop :: proc(u: ^Uow, inst: domain.Agent_Instance, chain_id, reason: string) {
+effect_stop :: proc(u: ^Uow, inst: domain.Agent_Instance, chain_id: string, reason: agent.Stop_Reason) {
 	bridge_id, instance_id := inst.bridge_id, inst.agent_instance_id
 	if u == nil || bridge_id == "" || instance_id == "" do return
 	key := effects_key(&u.effects, bridge_id, chain_id)
@@ -225,8 +225,8 @@ flush_wakes :: proc(svc: ^Service, e: ^Effects) {
    }
    append(&runs, wake.entry)
   }
-  // Copy the value out: `for x in m[key]` dereferences a nil value pointer
-  // when key is absent (a hello resend can queue runs with no stops).
+  // A key absent from the map must be copied out first: ranging over the index
+  // expression itself dereferences a nil entry (SIGSEGV).
   stops := e.stops[key]
   for stop in stops {
    command := agent.task_stop_command(bridge_id, stop.instance_id, stop.reason, stop.run_count)
@@ -234,6 +234,9 @@ flush_wakes :: proc(svc: ^Service, e: ^Effects) {
    if sent, err := project.bridge_command_send_runtime(svc.bridge_command_sink, command); !sent {
     fmt.eprintfln("agent_stop_dispatch component=hub instance=%q bridge=%q op=%q reason=%q error=%q",
      stop.instance_id, bridge_id, command.command_id, stop.reason, err.message)
+    // Only Bridge_Offline proves the bridge never saw the stop. Any other
+    // failure may have delivered it, and its receipt needs the intent.
+    if err.code == .Bridge_Offline do withdraw_undelivered_idle_stop(svc, stop)
    }
    delete(command.command_id)
    delete(command.body_json)
@@ -260,6 +263,25 @@ flush_wakes :: proc(svc: ^Service, e: ^Effects) {
    if !sent do on_dispatch_failed(svc, wake.entry.lease_id, err.message)
   }
  }
+}
+
+// An idle stop that never reached its bridge must not stay on the row as if it
+// were in flight: the reconnect sweep decides it again from the idle window.
+// Only the same run's reason is withdrawn. Completion, handoff and invalidation
+// reasons stay: they fence a process that lost its work, delivered or not.
+@(private = "file")
+withdraw_undelivered_idle_stop :: proc(svc: ^Service, stop: Lease_Stop) {
+	if stop.reason != STOP_REASON_IDLE_TTL do return
+	// Read and write in one unit of work: another stop may be recording its reason.
+	u, begun, _ := begin_uow(svc)
+	if !begun do return
+	inst, found, _ := iface.agent_get_instance(svc.agents, stop.instance_id)
+	defer domain.agent_instance_destroy(&inst)
+	withdrawn := false
+	if found && inst.run_count == stop.run_count && inst.stop_reason == string(stop.reason) && inst.status_message != "pty_stop_confirmed" {
+		withdrawn, _ = iface.agent_set_stop_reason(svc.agents, stop.instance_id, "")
+	}
+	_, _ = end_uow(svc, &u, withdrawn)
 }
 
 Wake_Dispatch :: struct { svc: ^Service, chain_id: string }

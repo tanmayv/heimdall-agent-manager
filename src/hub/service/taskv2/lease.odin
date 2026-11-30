@@ -7,6 +7,7 @@ import "core:sync"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import agent "odin_test:hub/service/agent"
+import project "odin_test:hub/service/project"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import jsonx "odin_test:lib/jsonx"
@@ -106,17 +107,6 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 			return {}, false, domain.domain_error(.Bridge_Busy, "waiting for current process stop confirmation")
 		}
 	}
-	// Retaining a live child also means retaining its actual runtime config.
-	preserve_runtime := req.delivery == domain.LEASE_DELIVERY_INLINE || scope == .Excluded || fact.state == .Alive
-	if preserve_runtime {
-		req.placement.provider, req.placement.provider_profile, req.placement.model = inst.provider, inst.provider_profile, inst.model
-	}
-	if svc.agent_service != nil && !preserve_runtime {
-		runtime, e := agent.chain_fleet_runtime(svc.agent_service, req.chain.owner_user_id, string(req.chain.chain_id), req.placement.bridge_id, inst.agent_id, {req.placement.provider, req.placement.provider_profile, req.placement.model})
-		if e.code != .None do return {}, false, e
-		defer domain.fleet_runtime_destroy(runtime)
-		req.placement.provider, req.placement.provider_profile, req.placement.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
-	}
 	// A candidate selected before a competing start must not overwrite it.
 	latest, exists, latest_err := iface.agent_get_instance(svc.agents, inst.agent_instance_id)
 	if !exists do return {}, false, latest_err
@@ -126,15 +116,22 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 
 	if ownership_cleanup_pending(svc,task) || instance_ownership_stop_pending(svc,inst) do return {},false,domain.domain_error(.Conflict,"previous process stop is pending; reconcile its generation before granting work",)
 	if busy,err:=iface.agent_runtime_busy(svc.agents,inst.agent_instance_id);err.code!=.None {return {},false,err} else if busy {return {},false,domain.domain_error(.Conflict,"instance has a pending runtime action")}
-	// Resolve the actual wake selection once, so lease history, runtime facets
-	// and the bridge command agree even when reusing an older warm instance.
-	provider, model := strings.clone(inst.provider), strings.clone(inst.model)
-	if !preserve_runtime {
-		delete(provider); delete(model)
-		provider, model = lease_launch_model(svc, req.placement, inst)
+	// The holder runs with the instance's own runtime. A live one (inline, or a
+	// wake that keeps its child) records its actual process tuple, even a
+	// legacy row saved without a selection. A woken one is launched by
+	// start_begin, which resolves the same agent.launch_selection. Lease
+	// history, runtime facets and the bridge command therefore agree, and a
+	// lease never rewrites the instance.
+	selection := domain.Fleet_Runtime{strings.clone(inst.provider), strings.clone(inst.provider_profile), strings.clone(inst.model)}
+	launches := req.delivery != domain.LEASE_DELIVERY_INLINE && fact.state != .Alive
+	if svc.agent_service != nil && launches {
+		domain.fleet_runtime_destroy(selection)
+		e: domain.Domain_Error
+		selection, e = agent.launch_selection(svc.agent_service, inst)
+		if e.code != .None do return {}, false, e
 	}
-	defer delete(provider)
-	defer delete(model)
+	defer domain.fleet_runtime_destroy(selection)
+	provider, model := selection.provider, selection.model
 	if task.kind == .Gate do return {}, false, domain.domain_error(.Conflict, "gates are never granted")
 	// A held task gets no new lease of any kind until released (REQ-TV2-5).
 	if task_is_held(task) do return {}, false, domain.domain_error(.Conflict, "task is held")
@@ -189,7 +186,7 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 		holder_instance_id = inst.agent_instance_id,
 		kind = req.kind,
 		bridge_id = req.placement.bridge_id,
-		provider_profile=domain.profile_effective_id(provider,req.placement.provider_profile),
+		provider_profile = strings.clone(domain.profile_effective_id(provider, selection.provider_profile), context.temp_allocator),
 		provider = strings.clone(provider, context.temp_allocator),
 		model = strings.clone(model, context.temp_allocator),
 		granted_at = now,
@@ -210,13 +207,6 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 	if req.kind == domain.LEASE_KIND_WORK && pre.last_release != .Handoff do attempt_no += 1
 	lease.attempt_no = attempt_no
 
- if req.delivery!=domain.LEASE_DELIVERY_INLINE && (domain.profile_effective_id(inst.provider,inst.provider_profile)!=lease.provider_profile || inst.provider!=provider || inst.model!=model) {
-  updated:=inst
-  updated.provider=provider;updated.provider_profile=lease.provider_profile;updated.model=model
-  stored,changed,e:=iface.agent_save_instance(svc.agents,updated)
-  if !changed do return {},false,e
-  inst=stored
- }
 	// Opening a generation joins the grant transaction; the ticket owns the
 	// reservation until commit dispatch or rollback. Never take the agent mutex.
 	start_ticket: ^agent.Start_Ticket
@@ -232,7 +222,7 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 			return {}, false, domain.domain_error(.Conflict, "instance changed before process verification")
 		}
 		domain.agent_instance_destroy(&current)
-		ticket, start_err := agent.start_begin(svc.agent_service, contracts.Auth_Context{user_id=string(task.owner_user_id), kind=.Internal_User}, inst.agent_instance_id, {ref=lease.lease_id, if_live=policy, expected=&inst, process_fact=fact})
+		ticket, start_err := agent.start_begin(svc.agent_service, contracts.Auth_Context{user_id=string(task.owner_user_id), kind=.Internal_User}, inst.agent_instance_id, {ref=lease.lease_id, if_live=policy, reason=.Lease_Wake, expected=&inst, process_fact=fact})
 		if start_err.code != .None do return {}, false, start_err
 		start_ticket = new(agent.Start_Ticket)
 		start_ticket^ = ticket
@@ -374,13 +364,14 @@ expiry_stops_holder :: proc(reason: string) -> bool {
 
 // Stop intents the lease system records (agent_instances.stop_reason). A new
 // grant to the instance supersedes them; a user stop is never one of them.
-STOP_REASON_TASK_COMPLETED :: "task_completed"
-STOP_REASON_REVIEW_POSTED :: "review_posted"
-STOP_REASON_IDLE_TTL :: "idle_ttl"
-STOP_REASON_HANDOFF :: "lease_handoff"
-STOP_REASON_INVALIDATED :: "lease_invalidated"
+STOP_REASON_TASK_COMPLETED :: agent.STOP_TASK_COMPLETED
+STOP_REASON_REVIEW_POSTED :: agent.STOP_REVIEW_POSTED
+STOP_REASON_IDLE_TTL :: agent.STOP_IDLE_TTL
+STOP_REASON_HANDOFF :: agent.STOP_LEASE_HANDOFF
+STOP_REASON_INVALIDATED :: agent.STOP_LEASE_INVALIDATED
 
-lease_stop_reason :: proc(reason: string) -> bool {
+lease_stop_reason :: proc(stored: string) -> bool {
+	reason := agent.Stop_Reason(stored)
 	return reason == STOP_REASON_TASK_COMPLETED || reason == STOP_REASON_REVIEW_POSTED || reason == STOP_REASON_IDLE_TTL || reason == STOP_REASON_CAPACITY_YIELD || reason == STOP_REASON_HANDOFF || reason == STOP_REASON_INVALIDATED
 }
 
@@ -390,12 +381,12 @@ lease_stop_reason :: proc(reason: string) -> bool {
 // the LIFE-6 fence). An instance that is not running needs no stop, unless
 // `reported_live`: its bridge has just reported it active, which outranks the
 // stored status (still `unreachable` from the disconnect during on_bridge_hello).
-stop_instance_in_uow :: proc(svc: ^Service, u: ^Uow, inst: domain.Agent_Instance, chain_id: string, reason: string, reported_live := false) -> (bool, domain.Domain_Error) {
+stop_instance_in_uow :: proc(svc: ^Service, u: ^Uow, inst: domain.Agent_Instance, chain_id: string, reason: agent.Stop_Reason, reported_live := false) -> (bool, domain.Domain_Error) {
 	if !reported_live {
 		fact := match_process_fact(svc, nil, inst, domain.Task_Chain_ID(chain_id))
 		if fact.state == .Exited || fact.reason == .never_started do return true, {}
 	}
-	if recorded, err := iface.agent_set_stop_reason(svc.agents, inst.agent_instance_id, reason); !recorded {
+	if recorded, err := iface.agent_set_stop_reason(svc.agents, inst.agent_instance_id, string(reason)); !recorded {
 		if err.code == .None do return false, domain.domain_error(.Internal_Error, "failed to record stop intent")
 		return false, err
 	}
@@ -1226,6 +1217,14 @@ bridge_online :: proc(svc: ^Service, bridge_id: string) -> bool {
 	bridge, ok, _ := iface.bridge_get_bridge(svc.bridges, bridge_id)
 	if !ok do return false
 	return bridge.status == .Online
+}
+
+// bridge_connected also needs a live connection: the stored status survives a
+// Hub restart, so until the bridge reconnects it still reads online.
+bridge_connected :: proc(svc: ^Service, bridge_id: string) -> bool {
+	if !bridge_online(svc, bridge_id) do return false
+	if svc.agent_service == nil || svc.agent_service.bridge_runtime_registry == nil do return true
+	return project.bridge_runtime_registry_has_live(svc.agent_service.bridge_runtime_registry, bridge_id)
 }
 
 // PER_LEASE_WORKTREES_ENABLED: several work leases may run in one git

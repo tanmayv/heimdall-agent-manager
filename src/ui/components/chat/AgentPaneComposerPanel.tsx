@@ -24,6 +24,7 @@ import { usePaneVisible } from '../workbench/paneVisibility';
 import { useListBridgeProvidersQuery, selectBridgeProvider } from '../../api/endpoints/bridgeSupport';
 import { useGetAgentBlockersQuery } from '../../api/endpoints/extension';
 import { acpAdapterSummary, type RuntimeTransport } from '../providers/providerRuntime';
+import { runtimeTransportTraits } from '../../api/runtimeTransport';
 import { AcpAuthInstructions } from './AcpAuthInstructions';
 import { AcpPermissionBlockers } from './AcpPermissionBlockers';
 import { apiErrorText } from '../../api/cookieFetch';
@@ -73,7 +74,7 @@ export function AgentPaneComposerPanel(props: AgentPaneComposerPanelProps) {
   const transport = props.runtimeTransport || instance?.runtime_transport;
   // A caller without a snapshot must wait: defaulting here could attach to an ACP child.
   if (props.agentInstanceId && !transport && !instance) return <div role="status">{query.isError ? 'Could not load runtime status.' : 'Loading runtime status…'}</div>;
-  if (transport === 'acp') return <StructuredAgentPane {...props} instance={instance} />;
+  if (runtimeTransportTraits(transport).structuredChat) return <StructuredAgentPane {...props} instance={instance} />;
   return <PtyAgentPane {...props} />;
 }
 

@@ -48,7 +48,17 @@ reviewer_template :: proc() -> domain.Template { t, _ := domain.builtin_template
 soloist_template :: proc() -> domain.Template { t, _ := domain.builtin_template(domain.TEMPLATE_SOLOIST_ID); return t }
 empty_template :: proc() -> domain.Template { t, _ := domain.builtin_template(domain.TEMPLATE_EMPTY_ID); return t }
 
-Content_Service :: struct { messages_read: Messages_Read_Hook, uow_factory: ^iface.Unit_Of_Work_Factory, vault_directory: ^iface.Vault_Directory_Repository, agent_configuration_service: ^agent_service.Agent_Service, content: ^iface.Content_Repository, agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, projects: ^iface.Project_Repository, taskchains: ^iface.Taskchain_Repository, bridge_command_sink: project_service.Bridge_Command_Sink, clock: ^platform.Clock, ids: ^platform.ID_Generator, title_nudge_cooldown_seconds: int, audit_mode: bool, attention: ^contracts.Attention_Notifier, user_activity: User_Activity_Hook }
+Channel_Display :: struct {provider, status: string}
+Channel_Quote_Display :: struct {present: bool, message_id, body: string}
+Channel_Quote_Hook :: struct {
+	ctx: rawptr,
+	get: proc(ctx: rawptr,m: domain.Chat_Message) -> Channel_Quote_Display,
+}
+Channel_Display_Hook :: struct {
+	ctx: rawptr,
+	get: proc(ctx: rawptr,m: domain.Chat_Message) -> Channel_Display,
+}
+Content_Service :: struct { channel_display: Channel_Display_Hook, channel_quote: Channel_Quote_Hook, reply_proof: Reply_Proof_Hook, messages_read: Messages_Read_Hook, uow_factory: ^iface.Unit_Of_Work_Factory, vault_directory: ^iface.Vault_Directory_Repository, agent_configuration_service: ^agent_service.Agent_Service, content: ^iface.Content_Repository, agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, projects: ^iface.Project_Repository, taskchains: ^iface.Taskchain_Repository, bridge_command_sink: project_service.Bridge_Command_Sink, clock: ^platform.Clock, ids: ^platform.ID_Generator, title_nudge_cooldown_seconds: int, audit_mode: bool, attention: ^contracts.Attention_Notifier, user_activity: User_Activity_Hook }
 Memory_Input :: struct { title,description,body,evidence,status,expires_at: string, proposed_by_instance_id,proposed_in_chain_id: string, agent_ids,template_ids,bridge_ids: []string, project_ids: []domain.Project_ID, type: domain.Memory_Type }
 Memory_Update_Input :: struct {
 	title:            string,
@@ -84,7 +94,8 @@ Memory_Filter :: struct {
 	template_id: string,
 }
 Chat_Input :: struct { agent_id,agent_instance_id,chain_id,title,initial_body,artifact_ids_json,bridge_id,provider,provider_profile,model: string, project_id: domain.Project_ID }
-Message_Input :: struct { body,artifact_ids_json,message_type,metadata_json: string }
+// reply_to_message_id: an agent reply's explicit answered input (chat send --reply-to).
+Message_Input :: struct { body,artifact_ids_json,message_type,metadata_json,reply_to_message_id: string }
 Pane_Capture_Input :: struct { width, settle_ms, line_limit: int }
 Pane_Capture_Result_Input :: struct { command_id,pane_capture_request_id,conversation_id,message_id,agent_instance_id,output,error_code,message: string, ok,truncated: bool, width,line_count: int }
 // acp_agent_unread: the ACP agent's own read; unread also covers bridge-admitted
@@ -270,16 +281,22 @@ mark_messages_read_at :: proc(s:^Content_Service, owner:domain.User_ID, ids:[]st
  return n,{}
 }
 send_message :: proc(s:^Content_Service, auth:contracts.Auth_Context,cid:string,input:Message_Input)->(domain.Chat_Message,bool,domain.Domain_Error) {
- m,ok,err:=persist_user_message(s,auth,cid,input)
- if !ok do return {},false,err
- _,_=deliver_user_message(s,auth,cid,m)
- return m,true,{}
+ m,_,ok,err:=send_message_delivered(s,auth,cid,input)
+ return m,ok,err
 }
-send_agent_message :: proc(s:^Content_Service, auth:contracts.Auth_Context, instance_id:string, input:Message_Input)->(domain.Chat_Message,bool,domain.Domain_Error){
-	return send_agent_message_with_id(s, auth, instance_id, input, platform.generate_id(s.ids, "msg_"))
+// send_message_delivered stores a user message and reports its delivery
+// result (D5): a stored message to an agent that is not running is pending.
+send_message_delivered :: proc(s:^Content_Service, auth:contracts.Auth_Context,cid:string,input:Message_Input)->(domain.Chat_Message,Message_Delivery,bool,domain.Domain_Error) {
+ m,ok,err:=persist_user_message(s,auth,cid,input)
+ if !ok do return {},{},false,err
+ delivery,_:=deliver_user_message(s,auth,cid,m)
+ return m,delivery,true,{}
+}
+send_agent_message :: proc(s:^Content_Service, auth:contracts.Auth_Context, instance_id:string, input:Message_Input, expected:^domain.Agent_Instance=nil)->(domain.Chat_Message,bool,domain.Domain_Error){
+	return send_agent_message_with_id(s, auth, instance_id, input, platform.generate_id(s.ids, "msg_"), expected)
 }
 
-send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Context, instance_id: string, input: Message_Input, message_id: string) -> (domain.Chat_Message, bool, domain.Domain_Error) {
+send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Context, instance_id: string, input: Message_Input, message_id: string, expected: ^domain.Agent_Instance = nil, proof: Reply_Source_Proof = {}) -> (domain.Chat_Message, bool, domain.Domain_Error) {
 	if auth.kind != .Instance_Token || auth.agent_instance_id == "" || auth.agent_instance_id != instance_id do return {}, false, domain.domain_error(.Forbidden, "instance token is required")
 	c, ok, err := get_conversation_by_instance(s, auth, instance_id)
 	if !ok do return {}, false, err
@@ -287,7 +304,7 @@ send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Con
 	now := platform.clock_now(s.clock)
 	m_type := input.message_type if input.message_type != "" else "text"
 	m := domain.Chat_Message{message_id = message_id, conversation_id = c.conversation_id, owner_user_id = c.owner_user_id, direction = "agent_to_user", sender_agent_id = c.agent_id, sender_agent_instance_id = c.agent_instance_id, body = input.body, artifact_ids_json = artifact_json_or_empty(input.artifact_ids_json), message_type = m_type, metadata_json = input.metadata_json, created_at = now}
-	saved, save_ok, save_err := save_message(s, m)
+	saved, save_ok, save_err := save_agent_reply(s, c, m, input.reply_to_message_id, now, expected, proof)
 	if !save_ok do return {}, false, save_err
 	c.last_message_preview = input.body
 	c.last_message_at = now
@@ -498,7 +515,7 @@ get_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)-
 update_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string,input:Template_Input)->(domain.Template,bool,domain.Domain_Error){
 	owner,ok,err:=ownership.owner_from_auth(auth); if !ok do return {},false,err;
 	switch id {
-	case domain.TEMPLATE_BOT_ID, domain.TEMPLATE_EMPTY_ID, domain.TEMPLATE_COORDINATOR_ID, domain.TEMPLATE_WORKER_ID, domain.TEMPLATE_REVIEWER_ID, domain.TEMPLATE_SOLOIST_ID, domain.TEMPLATE_CURATOR_ID:
+	case domain.TEMPLATE_BOT_WEB_ID, domain.TEMPLATE_BOT_ID, domain.TEMPLATE_EMPTY_ID, domain.TEMPLATE_COORDINATOR_ID, domain.TEMPLATE_WORKER_ID, domain.TEMPLATE_REVIEWER_ID, domain.TEMPLATE_SOLOIST_ID, domain.TEMPLATE_CURATOR_ID:
 		return {}, false, domain.domain_error(.Validation_Failed, "built-in templates cannot be edited")
 	}
 	t,ok2,err2:=iface.content_get_template(s.content,id); if !ok2 do return {},false,err2;
@@ -523,7 +540,7 @@ update_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:strin
 delete_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(bool,domain.Domain_Error){
 	owner,ok,err:=ownership.owner_from_auth(auth); if !ok do return false,err;
 	switch id {
-	case domain.TEMPLATE_BOT_ID, domain.TEMPLATE_EMPTY_ID, domain.TEMPLATE_COORDINATOR_ID, domain.TEMPLATE_WORKER_ID, domain.TEMPLATE_REVIEWER_ID, domain.TEMPLATE_SOLOIST_ID, domain.TEMPLATE_CURATOR_ID:
+	case domain.TEMPLATE_BOT_WEB_ID, domain.TEMPLATE_BOT_ID, domain.TEMPLATE_EMPTY_ID, domain.TEMPLATE_COORDINATOR_ID, domain.TEMPLATE_WORKER_ID, domain.TEMPLATE_REVIEWER_ID, domain.TEMPLATE_SOLOIST_ID, domain.TEMPLATE_CURATOR_ID:
 		return false, domain.domain_error(.Validation_Failed, "built-in templates cannot be deleted")
 	}
 	t,ok2,err2:=iface.content_get_template(s.content,id); if !ok2 do return false,err2;
@@ -538,7 +555,7 @@ list_templates :: proc(s:^Content_Service, auth:contracts.Auth_Context)->([]doma
 	defer delete(rows)
 	out := make([dynamic]domain.Template)
 	for row in rows {
-		if row.template_id == domain.TEMPLATE_BOT_ID {
+		if row.template_id == domain.TEMPLATE_BOT_ID || row.template_id == domain.TEMPLATE_BOT_WEB_ID {
 			delete(row.template_id); delete(string(row.owner_user_id)); delete(row.name); delete(row.description); delete(row.persona); delete(row.instructions); delete(row.created_at); delete(row.updated_at)
 			continue
 		}
@@ -582,7 +599,7 @@ project_owned :: proc(s:^Content_Service, owner:domain.User_ID, project_id:domai
 template_available :: proc(s:^Content_Service, owner:domain.User_ID, template_id:string)->bool{
 	if s.content==nil || template_id=="" do return false;
 	switch template_id {
-	case domain.TEMPLATE_BOT_ID, domain.TEMPLATE_EMPTY_ID, domain.TEMPLATE_COORDINATOR_ID, domain.TEMPLATE_WORKER_ID, domain.TEMPLATE_REVIEWER_ID, domain.TEMPLATE_SOLOIST_ID, domain.TEMPLATE_CURATOR_ID:
+	case domain.TEMPLATE_BOT_WEB_ID, domain.TEMPLATE_BOT_ID, domain.TEMPLATE_EMPTY_ID, domain.TEMPLATE_COORDINATOR_ID, domain.TEMPLATE_WORKER_ID, domain.TEMPLATE_REVIEWER_ID, domain.TEMPLATE_SOLOIST_ID, domain.TEMPLATE_CURATOR_ID:
 		return true
 	}
 	t,ok,_:=iface.content_get_template(s.content,template_id);
@@ -716,7 +733,38 @@ pane_capture_json_int :: proc(body,key:string,fallback:int)->int{
 notify_agent_message :: proc(s:^Content_Service,c:domain.Chat_Conversation,direction,sender_instance_id,message_id:string,sender_display_name:string="") {
  _,_=notify_agent_message_checked(s,c,direction,sender_instance_id,message_id,sender_display_name)
 }
-notify_agent_message_checked :: proc(s:^Content_Service, c:domain.Chat_Conversation, direction,sender_instance_id,message_id:string, sender_display_name:string="")->(bool,domain.Domain_Error){ if s==nil || s.agents==nil || s.bridge_command_sink.send_runtime_command==nil do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable"); inst,ok,_:=iface.agent_get_instance(s.agents,c.agent_instance_id); if !ok || inst.bridge_id=="" do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable"); command_id:=platform.generate_id(s.ids,"cmd_"); sndr_dn:=sender_display_name; if sndr_dn=="" && sender_instance_id!="" && sender_instance_id!="user" { if sndr,sndr_ok,_:=iface.agent_get_instance(s.agents,sender_instance_id); sndr_ok do sndr_dn=sndr.display_name }; if sndr_dn=="" && sender_instance_id=="user" do sndr_dn="User"; b:=strings.builder_make(); strings.write_string(&b,"{\"type\":\"notify_agent_message\",\"command_id\":\""); content_json_write(&b,command_id); strings.write_string(&b,"\",\"bridge_id\":\""); content_json_write(&b,inst.bridge_id); strings.write_string(&b,"\",\"agent_instance_id\":\""); content_json_write(&b,c.agent_instance_id); strings.write_string(&b,"\",\"conversation_id\":\""); content_json_write(&b,c.conversation_id); strings.write_string(&b,"\",\"message_id\":\""); content_json_write(&b,message_id); strings.write_string(&b,"\",\"direction\":\""); content_json_write(&b,direction); strings.write_string(&b,"\",\"sender\":\""); content_json_write(&b,sender_instance_id); strings.write_string(&b,"\",\"sender_agent_instance_id\":\""); content_json_write(&b,sender_instance_id); if sndr_dn!="" { strings.write_string(&b,"\",\"sender_display_name\":\""); content_json_write(&b,sndr_dn) }; strings.write_string(&b,"\",\"unread_count\":"); strings.write_string(&b,fmt.tprintf("%d",c.unread_count)); strings.write_string(&b,"}"); return project_service.bridge_command_send_runtime(s.bridge_command_sink,project_service.Runtime_Command{bridge_id=inst.bridge_id,command_id=command_id,body_json=strings.to_string(b)}) }
+// Compare durable assignment identity, not mutable activity or last-seen data.
+message_delivery_assignment_matches :: proc(a,b: domain.Agent_Instance) -> bool {
+	return a.agent_instance_id==b.agent_instance_id && a.owner_user_id==b.owner_user_id && a.conversation_id==b.conversation_id &&
+		a.bridge_id==b.bridge_id && a.launch_epoch==b.launch_epoch && a.run_count==b.run_count && a.configuration_revision==b.configuration_revision
+}
+
+notify_agent_message_checked :: proc(s:^Content_Service, c:domain.Chat_Conversation, direction,sender_instance_id,message_id:string, sender_display_name:string="", expected:^domain.Agent_Instance=nil)->(bool,domain.Domain_Error) {
+	if s==nil || s.agents==nil || s.bridge_command_sink.send_runtime_command==nil do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
+	inst,ok,_:=iface.agent_get_instance(s.agents,c.agent_instance_id)
+	if !ok || inst.bridge_id=="" do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
+	// A stop fences delivery only while it applies to this run (stopping or a
+	// user stop). stop_reason alone is history: it survives until the next run
+	// and must never make a running, ready agent deaf.
+	if expected!=nil && (!message_delivery_assignment_matches(inst, expected^) || inst.startup_status!="ready" || inst.stopped_by!="" || inst.runtime_status=="stopping") do return false,domain.domain_error(.Conflict,"message assignment changed")
+	command_id:=platform.generate_id(s.ids,"cmd_")
+	sndr_dn:=sender_display_name
+	if sndr_dn=="" && sender_instance_id!="" && sender_instance_id!="user" {
+		if sndr,sndr_ok,_:=iface.agent_get_instance(s.agents,sender_instance_id); sndr_ok do sndr_dn=sndr.display_name
+	}
+	if sndr_dn=="" && sender_instance_id=="user" do sndr_dn="User"
+	frame := struct {
+		type, command_id, bridge_id, agent_instance_id, conversation_id, message_id, direction, sender, sender_agent_instance_id: string,
+		sender_display_name: string `json:"sender_display_name,omitempty"`,
+		expected_launch_epoch: string `json:"expected_launch_epoch,omitempty"`,
+		unread_count: int,
+	}{"notify_agent_message",command_id,inst.bridge_id,c.agent_instance_id,c.conversation_id,message_id,direction,
+		sender_instance_id,sender_instance_id,sndr_dn,inst.launch_epoch if expected!=nil else "",c.unread_count}
+	body, encode_err := json.marshal(frame,allocator=context.temp_allocator)
+	if encode_err != nil do return false,domain.domain_error(.Internal_Error,"could not encode message notice")
+	return project_service.bridge_command_send_runtime(s.bridge_command_sink,project_service.Runtime_Command{bridge_id=inst.bridge_id,command_id=command_id,body_json=string(body)})
+}
+
 content_json_write :: proc(b:^strings.Builder, v:string){ contracts.write_json_string(b,v) }
 
 // Indexed lookup for action adapters; legacy conversation paging is unchanged.

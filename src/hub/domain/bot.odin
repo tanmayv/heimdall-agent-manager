@@ -18,6 +18,58 @@ Bot :: struct {
 	created_at, updated_at:                                           string,
 }
 
+// The canonical web identity is pinned after the first opt-in.
+Bot_Web_Activation :: struct {
+	owner_user_id, bot_id, agent_instance_id, conversation_id: string,
+	enabled: bool,
+	generation: i64,
+}
+
+bot_web_activation_destroy :: proc(row: ^Bot_Web_Activation) {
+	delete(row.owner_user_id)
+	delete(row.bot_id)
+	delete(row.agent_instance_id)
+	delete(row.conversation_id)
+	row^ = {}
+}
+
+// Payload-free evidence. Only canonical pairing, input persistence and the
+// trusted turn router can write these records, respectively.
+Bot_Channel_Fresh_Binding :: struct {
+	binding_id: string,
+	activation_generation, binding_generation: i64,
+	pairing_update_key: string,
+}
+Bot_Channel_Origin :: struct {
+	inbound_message_id, binding_id, provider_update_key, external_message_id: string,
+}
+bot_channel_origin_destroy :: proc(row: ^Bot_Channel_Origin) {
+	delete(row.inbound_message_id)
+	delete(row.binding_id)
+	delete(row.provider_update_key)
+	delete(row.external_message_id)
+	row^ = {}
+}
+
+// Owner-scoped projection. Only a live binding can supply an original.
+Bot_Channel_Quote :: struct {target_message_id, sealed_body: string}
+
+Bot_Channel_Question :: struct {
+	message_id, code, owner, provider, binding_id, account, native_message_id: string,
+	expires_at_ms: i64,
+	native: bool,
+}
+
+Bot_Channel_Reply_Source :: struct {
+	origin: Bot_Channel_Origin,
+	source_proof: string,
+}
+bot_channel_reply_source_destroy :: proc(row: ^Bot_Channel_Reply_Source) {
+	bot_channel_origin_destroy(&row.origin)
+	delete(row.source_proof)
+	row^ = {}
+}
+
 Bot_Placement_Tier :: enum {
 	Preferred,
 	Allowed,
@@ -534,4 +586,13 @@ channel_attachment_destroy :: proc(a: ^Channel_Attachment) {
 	if len(a.created_at) > 0 do delete(a.created_at)
 	if len(a.updated_at) > 0 do delete(a.updated_at)
 	a^ = {}
+}
+
+Bot_Channel_Reply_Job :: struct {reply_message_id,owner_user_id,provider,binding_id,hold_anchor: string}
+
+Bot_Channel_Feedback :: struct {input_id,binding_id,owner,chat_id,external_message_id,reaction: string}
+
+Bot_Channel_Provider_Receipt :: struct {
+	event_id,external_id,reply_message_id,window_anchor,owner_user_id,binding_id: string,
+	part_index,provider_code: int,
 }

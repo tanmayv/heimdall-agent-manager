@@ -24,15 +24,26 @@ import jsonx "odin_test:lib/jsonx"
 Agent_Service :: struct {
 	entitlements: domain.Entitlement_Lookup,
 	reconfiguration_mutex: sync.Mutex,
+	// Instances with a force stop or force restart in flight (force_reset.odin).
+	force_reset_mutex: sync.Mutex,
+	force_resets: [dynamic]string,
+	// Unit fixture only: runs between a confirmed reset and the new start.
+	fixture_before_force_start: proc(service: ^Agent_Service),
 	liveness_cache: Agent_Liveness_Cache,
 	// Unit fixtures only. The observer is ignored in non-test builds.
 	fixture_start_fact: proc(domain.Agent_Instance) -> Agent_Liveness,
+	// Unit fixtures only: receives each "agent lifecycle: start" log line.
+	fixture_start_log: proc(ctx: rawptr, line: string),
+	fixture_start_log_ctx: rawptr,
 	agents: ^iface.Agent_Repository,
 	bridges: ^iface.Bridge_Repository,
 	projects: ^iface.Project_Repository,
 	content: ^iface.Content_Repository,
 	taskchains: ^iface.Taskchain_Repository,
 	providers: ^iface.Provider_Repository,
+	// Shared with the provider service: launch gates ask the bridge to
+	// re-detect a non-ready ACP report (G5). nil disables it.
+	acp_redetector: ^provider_service.ACP_Redetector,
 	bridge_runtime_registry: ^project_service.Bridge_Runtime_Registry,
 	bridge_command_sink: project_service.Bridge_Command_Sink,
 	clock: ^platform.Clock,
@@ -44,11 +55,23 @@ Agent_Service :: struct {
 	// resource_events: after-write change hints for the owner's UI (REQ-2). Set
 	// by wiring to the user event bus; every field is nil-safe.
 	resource_events: Resource_Event_Hooks,
+	// Optional role-specific restriction, after normal destination validation.
+	runtime_policy: Runtime_Policy_Hook,
 	// event_bus: realtime UI frames (agent_blockers_changed, ...); optional.
 	event_bus: ^events.User_Event_Bus,
 	// blockers: in-memory agent blockers fed by bridge snapshots (agent_blockers.odin).
 	blockers: Agent_Blocker_Store,
 	tool_live: Tool_Live_Store,
+}
+
+Runtime_Policy_Hook :: struct {
+	ctx: rawptr,
+	check: proc(ctx: rawptr, inst: domain.Agent_Instance, bridge_id, provider, requested_model, resolved_model: string) -> domain.Domain_Error,
+}
+
+validate_runtime_policy :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, bridge_id, provider, requested_model, resolved_model: string) -> domain.Domain_Error {
+	if service.runtime_policy.check == nil do return {}
+	return service.runtime_policy.check(service.runtime_policy.ctx, inst, bridge_id, provider, requested_model, resolved_model)
 }
 
 // Resource_Event_Hooks are invoked only after the write they describe returned
@@ -59,6 +82,7 @@ Agent_Service :: struct {
 Resource_Event_Hooks :: struct {
 	ctx:                        rawptr,
 	on_reconfiguration_changed: proc(ctx: rawptr, op: domain.Instance_Reconfiguration, change: string, config_committed: bool),
+	on_instance_ready: proc(ctx: rawptr, inst: domain.Agent_Instance),
 }
 
 Lifecycle_Hooks :: struct {
@@ -176,7 +200,10 @@ Create_Instance_Input :: struct {
 	member_role: string,
 }
 
-Stop_Instance_Input :: struct { reason: string, force: bool }
+// run_fenced: send the run-scoped `cmd_task_stop_<run>_<id>` command whose Bridge
+// receipt apply_task_stop_receipt settles to stopped. Hub-initiated stops that
+// nobody waits on (canonical idle TTL) use it so they never stay "stopping".
+Stop_Instance_Input :: struct { reason: Stop_Reason, force: bool, run_fenced: bool }
 Reconfigure_Instance_Input :: struct { provider_profile, provider, model, agent_id, bridge_id, chain_id, conversation_id, display_name: string, project_id: domain.Project_ID, has_agent_id, has_bridge_id, has_project_id, has_chain_id, has_conversation_id, has_display_name: bool }
 
 new_agent_service :: proc(agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, clock: ^platform.Clock, ids: ^platform.ID_Generator) -> Agent_Service {
@@ -249,7 +276,7 @@ update_agent :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, agen
 agent_template_available :: proc(service: ^Agent_Service, owner: domain.User_ID, template_id: string) -> bool {
 	if template_id == "" do return false
 	switch template_id {
-	case domain.TEMPLATE_BOT_ID, domain.TEMPLATE_EMPTY_ID, domain.TEMPLATE_COORDINATOR_ID, domain.TEMPLATE_WORKER_ID, domain.TEMPLATE_REVIEWER_ID, domain.TEMPLATE_SOLOIST_ID, domain.TEMPLATE_CURATOR_ID:
+	case domain.TEMPLATE_BOT_WEB_ID, domain.TEMPLATE_BOT_ID, domain.TEMPLATE_EMPTY_ID, domain.TEMPLATE_COORDINATOR_ID, domain.TEMPLATE_WORKER_ID, domain.TEMPLATE_REVIEWER_ID, domain.TEMPLATE_SOLOIST_ID, domain.TEMPLATE_CURATOR_ID:
 		return true
 	}
 	if service.content == nil do return false
@@ -345,7 +372,7 @@ create_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, i
  inst, created, err := create_instance_stopped(service, auth, input)
  if !created do return {}, false, err
  defer domain.agent_instance_destroy(&inst)
- return start_instance(service, auth, inst.agent_instance_id)
+ return start_instance(service, auth, inst.agent_instance_id, .Instance_Create)
 }
 
 // prepare_instance validates and creates a stopped instance, conversation and
@@ -368,15 +395,16 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if bridge.owner_user_id != owner || bridge.owner_user_id != agent.owner_user_id do return domain.Agent_Instance{}, 0, false, domain.domain_error(.Not_Found, "bridge not found")
 	ps:=agent_placement(service)
  if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner)}); !eligible do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
+	// A new managed instance takes the Fleet default (launch_runtime.odin).
 	if input.fleet_scope == "chain" {
-		runtime, e := chain_fleet_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model})
+		runtime, e := new_instance_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model})
 		if e.code != .None do return {}, 0, false, e
 		defer domain.fleet_runtime_destroy(runtime)
 		input.provider, input.provider_profile, input.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
 	}
 	resolved, resolved_ok, resolved_err := resolve_provider_model(service, auth, agent.agent_id, bridge.bridge_id, Run_Request{provider = input.provider, model = input.model,provider_profile=input.provider_profile})
 	if !resolved_ok do return domain.Agent_Instance{}, 0, false, resolved_err
-	transport, transport_err := resolve_launch_transport(service,bridge.bridge_id,resolved.provider)
+	transport, transport_err := resolve_launch_transport(service,bridge.bridge_id,resolved.provider,input.provider_profile)
 	if transport_err.code!=.None do return {},0,false,transport_err
 	// Mint one per-agent global counter for this run and derive the default title
 	// "<agent-name> #<n>". The same default title is used for the (new) chain and
@@ -454,7 +482,7 @@ create_provider_test_instance :: proc(service: ^Agent_Service, auth: contracts.A
  if model_err.code!=.None do return {},false,model_err
 	now := platform.clock_now(service.clock)
 	instance_id := platform.generate_id(service.ids, "provider-test-")
-	transport,transport_err:=resolve_launch_transport(service,bridge_id,provider)
+	transport,transport_err:=resolve_launch_transport(service,bridge_id,provider,provider_profile)
 	if transport_err.code!=.None do return {},false,transport_err
 	inst := domain.Agent_Instance{runtime_transport=transport,launch_epoch=runtime_launch_epoch(service,transport),agent_instance_id=instance_id,owner_user_id=owner,bridge_id=bridge_id,display_name="Provider test",provider=provider,provider_profile=domain.profile_effective_id(provider,provider_profile),model=resolved.model,kind="provider_test",runtime_status="launching",startup_status="starting",activity_status="unknown",run_count=1,created_at=now,updated_at=now,started_at=now,last_seen_at=now}
 	saved, saved_ok, save_err := iface.agent_save_instance(service.agents, inst)
@@ -577,6 +605,7 @@ mark_instance_start_success :: proc(service: ^Agent_Service, auth: contracts.Aut
 	saved, ok, err := mark_instance_start_success_locked(service, auth, expected_run_count)
 	sync.unlock(&service.reconfiguration_mutex)
 	if ok && service.hooks.on_start_success != nil do service.hooks.on_start_success(service.hooks.ctx, saved)
+	if ok && service.resource_events.on_instance_ready != nil do service.resource_events.on_instance_ready(service.resource_events.ctx, saved)
 	return saved, ok, err
 }
 
@@ -848,20 +877,21 @@ stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, ins
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return domain.Agent_Instance{}, false, err
 	if !project_service.bridge_runtime_registry_has_live(service.bridge_runtime_registry, inst.bridge_id) do return domain.Agent_Instance{}, false, domain.domain_error(.Bridge_Offline, "bridge is offline")
-	reason := input.reason; if reason == "" do reason = "user_requested"
+	reason := input.reason; if reason == "" do reason = STOP_USER_REQUESTED
 	// F4: a user stop sticks. Persist it first (the matcher reads stopped_by),
 	// then let the engine release the lease and re-plan, then send the stop.
-	if strings.has_prefix(reason, "user") && inst.stopped_by != STOPPED_BY_USER {
+	if stop_reason_is_user(reason) && inst.stopped_by != STOPPED_BY_USER {
 		inst.stopped_by = STOPPED_BY_USER
 		inst.updated_at = platform.clock_now(service.clock)
 		saved, sok, serr := iface.agent_save_instance(service.agents, inst)
 		if !sok do return domain.Agent_Instance{}, false, serr
 		inst = saved
 	}
-	if strings.has_prefix(reason, "user") && service.hooks.on_user_stopped != nil {
+	if stop_reason_is_user(reason) && service.hooks.on_user_stopped != nil {
 		service.hooks.on_user_stopped(service.hooks.ctx, inst.agent_instance_id)
 		if fresh, fok, _ := iface.agent_get_instance(service.agents, inst.agent_instance_id); fok do inst = fresh
 	}
+	if input.run_fenced && !input.force do return stop_instance_run_fenced_locked(service, inst, reason)
 	command_id := strings.concatenate({platform.generate_id(service.ids, "cmd_stop_"), "_", inst.agent_instance_id})
 	command := project_service.Runtime_Command{bridge_id = inst.bridge_id, command_id = command_id, body_json = stop_command_json(command_id, inst.agent_instance_id, reason, force = input.force)}
 	if sent, send_err := project_service.bridge_command_send_runtime(service.bridge_command_sink, command); !sent do return domain.Agent_Instance{}, false, send_err
@@ -870,10 +900,69 @@ stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, ins
 	reconfiguration_cancel_waiting_locked(service, string(inst.owner_user_id), inst.agent_instance_id)
 	// Record why the Hub stopped it (UI label, instance events). Saves never
 	// write the column; the next run clears it.
-	if recorded, _ := iface.agent_set_stop_reason(service.agents, inst.agent_instance_id, reason); recorded do inst.stop_reason = strings.clone(reason)
+	if recorded, _ := iface.agent_set_stop_reason(service.agents, inst.agent_instance_id, string(reason)); recorded do inst.stop_reason = strings.clone(string(reason))
 	inst.runtime_status = "stopping"
 	inst.updated_at = platform.clock_now(service.clock)
 	return iface.agent_save_instance(service.agents, inst)
+}
+
+// stop_instance_run_fenced_locked records the stop (reason, then stopping) for
+// the current run BEFORE dispatch, so the Bridge receipt, which may arrive at
+// once, finds both and settles the row to stopped (apply_task_stop_receipt); a
+// failed result restores it (apply_stop_command_result). The reason is written
+// first: a relaunch after it clears it (new-run trigger) and fails the guarded
+// save; one before it fails the guarded save, which then withdraws the reason.
+// A failed dispatch restores the row, and only a sent stop cancels a change
+// queued after the turn. Call with reconfiguration_mutex held.
+stop_instance_run_fenced_locked :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, reason: Stop_Reason) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	if recorded, reason_err := iface.agent_set_stop_reason(service.agents, inst.agent_instance_id, string(reason)); !recorded {
+		if reason_err.code == .None do reason_err = domain.domain_error(.Internal_Error, "failed to record stop intent")
+		return {}, false, reason_err
+	}
+	next := inst
+	next.runtime_status = "stopping"
+	next.stop_reason = strings.clone(string(reason))
+	next.updated_at = platform.clock_now(service.clock)
+	saved, applied, save_err := iface.agent_save_instance_guarded(service.agents, next, inst.run_count, inst.launch_epoch, inst.configuration_revision)
+	if !applied {
+		delete(next.stop_reason)
+		// The row changed (possibly a new run): never put an old run's reason back.
+		stop_instance_withdraw_reason(service, inst.agent_instance_id, reason, "")
+		if save_err.code == .None do save_err = domain.domain_error(.Conflict, "instance changed before stop")
+		return {}, false, save_err
+	}
+	saved.stop_reason = next.stop_reason
+	command := task_stop_command(inst.bridge_id, inst.agent_instance_id, reason, inst.run_count)
+	defer delete(command.command_id)
+	defer delete(command.body_json)
+	if sent, send_err := project_service.bridge_command_send_runtime(service.bridge_command_sink, command); !sent {
+		// Restore only the status this call wrote, on a fresh read of the same
+		// run, so a status report that landed meanwhile is kept.
+		if fresh, found, _ := iface.agent_get_instance(service.agents, inst.agent_instance_id); found {
+			if fresh.runtime_status == "stopping" && fresh.run_count == inst.run_count && fresh.launch_epoch == inst.launch_epoch {
+				restore := fresh
+				restore.runtime_status = inst.runtime_status
+				restore.updated_at = platform.clock_now(service.clock)
+				if put_back, restored, _ := iface.agent_save_instance_guarded(service.agents, restore, fresh.run_count, fresh.launch_epoch, fresh.configuration_revision); restored && put_back.runtime_transport != fresh.runtime_transport {
+					delete(put_back.runtime_transport)
+				}
+			}
+			domain.agent_instance_destroy(&fresh)
+		}
+		stop_instance_withdraw_reason(service, inst.agent_instance_id, reason, inst.stop_reason)
+		return {}, false, send_err
+	}
+	reconfiguration_cancel_waiting_locked(service, string(inst.owner_user_id), inst.agent_instance_id)
+	return saved, true, {}
+}
+
+// Withdraw a stop reason this call wrote, only while the row still carries it.
+@(private = "file")
+stop_instance_withdraw_reason :: proc(service: ^Agent_Service, instance_id: string, written: Stop_Reason, previous: string) {
+	current, found, _ := iface.agent_get_instance(service.agents, instance_id)
+	if !found do return
+	defer domain.agent_instance_destroy(&current)
+	if current.stop_reason == string(written) do _, _ = iface.agent_set_stop_reason(service.agents, instance_id, previous)
 }
 
 // An explicit stop is confirmed by the Bridge before publishing stopped or
@@ -894,7 +983,7 @@ stop_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Co
 	dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	held = false
 	reason := input.reason
-	if reason == "" do reason = "user_requested"
+	if reason == "" do reason = STOP_USER_REQUESTED
 	fact := agent_liveness(service, inst, force_probe = true)
 	op := ""
 	defer delete(op)
@@ -922,7 +1011,7 @@ stop_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Co
 	next.status_message = "pty_stop_confirmed"
 	next.updated_at = platform.clock_now(service.clock)
 	next.stopped_at = next.updated_at
-	user_stop := strings.has_prefix(reason, "user")
+	user_stop := stop_reason_is_user(reason)
 	if user_stop do next.stopped_by = STOPPED_BY_USER
 	saved, applied, save_err := iface.agent_save_instance_guarded(service.agents, next, inst.run_count, inst.launch_epoch, inst.configuration_revision)
 	if !applied {
@@ -932,22 +1021,40 @@ stop_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Co
 	log_runtime_terminal_transition(saved, fresh.runtime_status, "stop_instance_confirmed", "pty_stop_confirmed", op)
 	generation := project_service.bridge_runtime_registry_generation(service.bridge_runtime_registry, saved.bridge_id)
 	project_service.bridge_runtime_instance_retire(service.bridge_runtime_registry, saved.bridge_id, generation, instance_id, "stopped", "pty_stop_confirmed", op)
-	if recorded, _ := iface.agent_set_stop_reason(service.agents, instance_id, reason); recorded do saved.stop_reason = reason
+	if recorded, _ := iface.agent_set_stop_reason(service.agents, instance_id, string(reason)); recorded do saved.stop_reason = string(reason)
 	if user_stop && service.hooks.on_user_stopped != nil do service.hooks.on_user_stopped(service.hooks.ctx, instance_id)
 	defer if saved.runtime_transport != fresh.runtime_transport do delete(saved.runtime_transport)
 	return domain.agent_instance_clone(saved), true, {}
 }
 
-restart_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: contracts.Restart_Instance_Input = {expected_run_count=-1}) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
- req := Start_Request{if_live=.Relaunch, require_live=input.expected_run_count >= 0 || auth.kind == .Instance_Token && auth.agent_instance_id == instance_id}
+// restart_instance replaces the child (or starts a stopped one) with the
+// instance's own runtime. Self-restarts (context rollover) name the generation
+// they replace and require it to be live.
+restart_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, input: contracts.Restart_Instance_Input = {expected_run_count=-1}) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+ req := Start_Request{if_live=.Relaunch, reason=reason, require_live=input.expected_run_count >= 0 || auth.kind == .Instance_Token && auth.agent_instance_id == instance_id}
  expected_run_count := input.expected_run_count
  if expected_run_count >= 0 do req.expected_run_count = &expected_run_count
  inst, _, ok, err := start(service, auth, instance_id, req)
  return inst, ok, err
 }
 
-start_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, guard_ctx:rawptr=nil, guard:proc(ctx:rawptr)->domain.Domain_Error=nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
- inst, _, ok, err := start(service, auth, instance_id, {if_live=.Refuse, guard=guard, guard_ctx=guard_ctx})
+// Restart an owner's exact confirmed instance snapshot using the normal start
+// reservation, stable command ID and bridge replacement path. The caller's
+// authority check and the runtime reservation commit together before I/O.
+restart_confirmed_settings :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, confirmed: ^domain.Agent_Instance, ref: string, guard_ctx: rawptr, guard: proc(rawptr) -> domain.Domain_Error, factory: ^iface.Unit_Of_Work_Factory) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	if confirmed == nil || ref == "" || len(ref) > START_REF_MAX_BYTES || guard == nil || factory == nil {
+		return {}, false, domain.domain_error(.Validation_Failed, "confirmed restart requires a snapshot, reference and authority")
+	}
+	inst, _, ok, err := start(service, auth, confirmed.agent_instance_id, {
+		if_live=.Relaunch, reason=.User_Restart, expected=confirmed, ref=ref,
+		confirmed_transport=contracts.runtime_transport_or_pty(confirmed.runtime_transport),
+		guard=guard, guard_ctx=guard_ctx, guard_factory=factory,
+	})
+	return inst, ok, err
+}
+
+start_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, guard_ctx:rawptr=nil, guard:proc(ctx:rawptr)->domain.Domain_Error=nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+ inst, _, ok, err := start(service, auth, instance_id, {if_live=.Refuse, reason=reason, guard=guard, guard_ctx=guard_ctx})
  return inst, ok, err
 }
 
@@ -1163,7 +1270,7 @@ reconfigure_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Conte
 	inst.model = resolved.model
 	if input.has_display_name do inst.display_name = input.display_name
 	if fact.state == .Alive {
-  ticket, begin_err := start_begin(service, auth, instance_id, {if_live=.Relaunch, provider=resolved.provider, model=resolved.model, profile=inst.provider_profile, expected=&inst})
+  ticket, begin_err := start_begin(service, auth, instance_id, {if_live=.Relaunch, reason=.Reconfiguration, provider=resolved.provider, model=resolved.model, profile=inst.provider_profile, expected=&inst})
   if begin_err.code != .None do return {}, false, begin_err
   defer start_ticket_destroy(&ticket)
   if input.has_display_name {
@@ -1188,9 +1295,9 @@ reconfigure_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Conte
 	return iface.agent_save_instance(service.agents, inst)
 }
 
-relaunch_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, inst: domain.Agent_Instance, provider, model: string, provider_profile:string = "") -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+relaunch_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, inst: domain.Agent_Instance, reason: Start_Reason, provider, model: string, provider_profile:string = "") -> (domain.Agent_Instance, bool, domain.Domain_Error) {
  expected := inst
- next, _, ok, err := start(service, auth, inst.agent_instance_id, {if_live=.Relaunch, provider=provider, model=model, profile=provider_profile, expected=&expected})
+ next, _, ok, err := start(service, auth, inst.agent_instance_id, {if_live=.Relaunch, reason=reason, provider=provider, model=model, profile=provider_profile, expected=&expected})
  return next, ok, err
 }
 
@@ -1683,7 +1790,10 @@ validate_pinned_provider_model :: proc(service: ^Agent_Service, auth: contracts.
 	resolved_provider := provider if strings.trim_space(provider) != "" else inst.provider
 	resolved_model := model if strings.trim_space(model) != "" else inst.model
 	ps:=agent_placement(service)
- return agent_launchable(&ps,inst.agent_id,inst.bridge_id,resolved_provider,resolved_model,inst.provider_profile if resolved_provider==inst.provider else "")
+	resolved, eligible, launch_err := agent_launchable(&ps,inst.agent_id,inst.bridge_id,resolved_provider,resolved_model,inst.provider_profile if resolved_provider==inst.provider else "")
+	if !eligible do return {}, false, launch_err
+	if denied := validate_runtime_policy(service, inst, inst.bridge_id, resolved_provider, resolved_model, resolved.model); denied.code != .None do return {}, false, denied
+	return resolved, true, {}
 }
 
 // Transitional wrapper: T4 redirects task consumers and deletes this.
@@ -1836,12 +1946,13 @@ launch_command_json_full :: proc(service: ^Agent_Service, command_id: string, in
 	return strings.to_string(b)
 }
 
-stop_command_json :: proc(command_id, instance_id, reason: string, force: bool = false, expected_pid: int = 0, expected_run_count := -1) -> string {
+// The one stop command builder: every agent stop the Hub sends is built here.
+stop_command_json :: proc(command_id, instance_id: string, reason: Stop_Reason, force: bool = false, expected_pid: int = 0, expected_run_count := -1) -> string {
 	b := strings.builder_make()
-	strings.write_string(&b, "{\"type\":\"stop_agent\",\"protocol_version\":1,\"message_id\":\""); write_service_json_string(&b, strings.concatenate({"msg_", command_id}))
+	strings.write_string(&b, "{\"type\":\"stop_agent\",\"protocol_version\":1,\"message_id\":\"msg_"); write_service_json_string(&b, command_id)
 	strings.write_string(&b, "\",\"command_id\":\""); write_service_json_string(&b, command_id)
 	strings.write_string(&b, "\",\"payload\":{\"agent_instance_id\":\""); write_service_json_string(&b, instance_id)
-	strings.write_string(&b, "\",\"reason\":\""); write_service_json_string(&b, reason)
+	strings.write_string(&b, "\",\"reason\":\""); write_service_json_string(&b, string(reason))
 	strings.write_string(&b, "\",\"grace_seconds\":"); strings.write_string(&b, "0" if force else "10")
 	strings.write_string(&b, ",\"force\":"); strings.write_string(&b, "true" if force else "false")
 	if expected_pid > 0 do strings.write_string(&b, fmt.tprintf(",\"expected_process_pid\":%d", expected_pid))
@@ -2687,27 +2798,46 @@ bootstrap_memory_applies_agent :: proc(m: domain.Memory, agent: domain.Agent, ow
 }
 
 
-resolve_launch_transport :: proc(service: ^Agent_Service, bridge_id, provider: string, instance_override: string = "") -> (string,domain.Domain_Error) {
- svc:=provider_service.Provider_Service{repo=service.providers,bridges=service.bridges}
- return provider_service.resolve_runtime_transport(&svc,bridge_id,provider,instance_override)
+// resolve_launch_transport calls the Hub's one transport resolver,
+// provider_service.resolve_runtime_transport, with this service's repositories:
+// the instance override wins over the profile's setting on the bridge, which
+// wins over the catalog default; ACP must be ready for that profile.
+resolve_launch_transport :: proc(service: ^Agent_Service, bridge_id, provider, provider_profile: string, instance_override: string = "") -> (string,domain.Domain_Error) {
+ svc:=provider_service.Provider_Service{repo=service.providers,bridges=service.bridges,redetector=service.acp_redetector}
+ return provider_service.resolve_runtime_transport(&svc,bridge_id,provider,provider_profile,instance_override)
 }
 
 // Only new launches call this helper. Re-delivery serializers use the snapshot.
-// Precedence: the instance's explicit runtime_transport_override (set by
-// reconfiguration) wins over the bridge-wide provider setting, which wins over
-// the catalog default; see provider_service.resolve_runtime_transport.
 freeze_runtime_transport :: proc(service: ^Agent_Service, inst: ^domain.Agent_Instance) -> domain.Domain_Error {
- transport,err:=resolve_launch_transport(service,inst.bridge_id,inst.provider,domain.runtime_transport_override_normalize(inst.runtime_transport_override))
+ transport,err:=resolve_launch_transport(service,inst.bridge_id,inst.provider,inst.provider_profile,domain.runtime_transport_override_normalize(inst.runtime_transport_override))
  if err.code!=.None do return err
  inst.runtime_transport=transport
  return {}
 }
 
-// Ordinary PTY launches retain their legacy epoch behavior. Only an ACP launch
-// (whose resolution already required acp_runtime_v1) gets a new explicit epoch.
-runtime_launch_epoch :: proc(service: ^Agent_Service, transport: string, legacy_epoch: string = "") -> string {
- if transport == "acp" do return platform.generate_id(service.ids, "launch_")
+// runtime_launch_epoch names a new launch. A runtime with explicit epochs (ACP,
+// whose resolution already required acp_runtime_v1) always gets a fresh one. A
+// runtime without them keeps run_count-only identity ("") unless it already
+// carries an epoch from a reconfiguration: reusing that epoch made a restart
+// indistinguishable from the old launch, so the bridge kept the old child and its
+// status readied the new run (Mundus Ninjy, 2026-11-29). Such a run gets a fresh
+// epoch when its bridge replaces older-generation children
+// (pty_launch_supersede_v1); an older bridge keeps the previous behavior, since
+// it would refuse a launch with a new assertion while the old child is listed.
+runtime_launch_epoch :: proc(service: ^Agent_Service, transport: string, legacy_epoch: string = "", bridge_supersedes := false) -> string {
+ if contracts.runtime_transport_capabilities(transport).explicit_launch_epoch do return platform.generate_id(service.ids, "launch_")
+ if legacy_epoch != "" && bridge_supersedes do return platform.generate_id(service.ids, "launch_")
  return legacy_epoch
+}
+
+// bridge_supports_pty_launch_supersede reports whether the instance's bridge
+// advertises pty_launch_supersede_v1.
+bridge_supports_pty_launch_supersede :: proc(service: ^Agent_Service, bridge_id: string) -> bool {
+ if service == nil || service.bridges == nil || bridge_id == "" do return false
+ bridge, found, err := iface.bridge_get_bridge(service.bridges, bridge_id)
+ if err.code != .None || !found do return false
+ defer domain.bridge_destroy(&bridge)
+ return placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1)
 }
 
 write_launch_transport_json :: proc(b: ^strings.Builder, service: ^Agent_Service, inst: domain.Agent_Instance) {
@@ -2723,18 +2853,16 @@ write_launch_transport_json :: proc(b: ^strings.Builder, service: ^Agent_Service
 
 validate_frozen_runtime_transport :: proc(service: ^Agent_Service, inst:domain.Agent_Instance)->domain.Domain_Error {
  transport:=contracts.runtime_transport_or_pty(inst.runtime_transport)
- if transport=="pty" do return {}
- if transport!="acp" do return domain.domain_error(.Invalid_Transport,"unsupported runtime transport")
+ if !contracts.runtime_transport_valid(transport) do return domain.domain_error(.Invalid_Transport,"unsupported runtime transport")
+ if !contracts.runtime_transport_capabilities(transport).requires_recipe do return {}
  if service==nil do return domain.domain_error(.ACP_Unavailable,"ACP launch service is unavailable")
  entry,found,err:=iface.provider_catalog_get(service.providers,inst.provider)
  if err.code!=.None do return err
  if !found do return domain.domain_error(.ACP_Unavailable,"ACP provider is unavailable")
  defer domain.provider_catalog_entry_destroy(entry)
- value,validation_err:=provider_service.provider_transport_from_entry(entry,transport)
- delete(value)
- if validation_err.code!=.None do return validation_err
- svc:=provider_service.Provider_Service{repo=service.providers,bridges=service.bridges}
- return provider_service.require_acp_ready(&svc,inst.bridge_id,entry)
+ if validation_err:=provider_service.runtime_transport_validate(entry,transport);validation_err.code!=.None do return validation_err
+ svc:=provider_service.Provider_Service{repo=service.providers,bridges=service.bridges,redetector=service.acp_redetector}
+ return provider_service.require_acp_ready(&svc,inst.bridge_id,entry,inst.provider_profile)
 }
 
 

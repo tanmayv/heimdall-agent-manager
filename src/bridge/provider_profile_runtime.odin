@@ -114,11 +114,12 @@ profile_codex_shared_link :: proc(shared, shadow, name: string) -> bool {
 	return os.symlink(target, link) == nil
 }
 
-// Codex auth overlay follows t3code CodexHomeLayout: private auth never links;
-// shared runtime dirs/files link into home_path, shadow-local files stay local.
+// The shadow-home overlay (descriptor trait profile_shadow_home; Codex) follows
+// t3code CodexHomeLayout: private auth never links; shared runtime dirs/files
+// link into home_path, shadow-local files stay local.
 profile_prepare_runtime :: proc(p: ^Provider_Profile) -> Profile_Error {
 	context.allocator = context.temp_allocator
-	if p.provider != "codex" || p.config.shadow_home_path == "" do return .None
+	if !bridge_provider_traits(p.provider).profile_shadow_home || p.config.shadow_home_path == "" do return .None
 	shared := p.config.home_path
 	// No profile home: the default Codex home ($CODEX_HOME, else ~/.codex).
 	if shared == "" do shared = bridge_codex_default_home()

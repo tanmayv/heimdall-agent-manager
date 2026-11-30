@@ -201,13 +201,13 @@ provider_keeps_bootstrap_read_trait :: proc(t: ^testing.T) {
 }
 
 // The registry's ACP model probe and the ACP recipe's opt-in never disagree:
-// a provider probes models over ACP exactly when its ACP recipe is a
-// system-launched ACP session that opts in to metadata-only discovery.
+// a provider probes models over ACP exactly when its ACP recipe is an ACP
+// session (system CLI or adapter) that opts in to metadata-only discovery.
 @(test)
 provider_model_probe_agrees_with_acp_recipe :: proc(t: ^testing.T) {
 	for d in provider_descriptors() {
 		acp, found := acp_provider_descriptor(d.provider)
-		recipe_discovers := found && acp.discover_models_via_acp && acp.protocol == .ACP && acp.launch == .System
+		recipe_discovers := found && acp.discover_models_via_acp && acp.protocol == .ACP
 		testing.expectf(t, (d.model_probe == .ACP) == recipe_discovers, "%s: model_probe %v, ACP recipe discovers %v", d.provider, d.model_probe, recipe_discovers)
 	}
 	for acp in acp_provider_descriptors {
@@ -229,7 +229,7 @@ provider_min_version_and_status :: proc(t: ^testing.T) {
 	testing.expect_value(t, provider_min_version(kiro), "3.5.0")
 	testing.expect_value(t, provider_min_version(opencode), "1.19.6")
 	testing.expect_value(t, provider_min_version(codex), "0.162.0")
-	testing.expect_value(t, provider_min_version(copilot), "") // pinned Native runtime
+	testing.expect_value(t, provider_min_version(copilot), "1.0.114") // user-installed minimum
 	testing.expect_value(t, provider_min_version(pi), "")      // no ACP runtime
 	testing.expect_value(t, provider_version_status(kiro, "3.5.0"), Provider_Version_Status.Ok)
 	testing.expect_value(t, provider_version_status(kiro, "3.10.0"), Provider_Version_Status.Ok)
@@ -258,4 +258,18 @@ provider_history_dir_per_provider :: proc(t: ^testing.T) {
 	bad, _ := provider_descriptor("codex")
 	bad.history_dir = "../escape"
 	testing.expect(t, !provider_descriptor_shape_valid(bad))
+}
+
+// G9: Codex-only launch and profile behaviour is descriptor data, so shared
+// bridge code reads the trait instead of comparing provider names. A shadow
+// home overlays the Home_Path config dir, so it needs that field.
+@(test)
+provider_shadow_home_and_no_daemon_traits :: proc(t: ^testing.T) {
+	for d in provider_descriptors() {
+		testing.expectf(t, d.profile_shadow_home == (d.provider == "codex"), "%s profile_shadow_home", d.provider)
+		testing.expectf(t, d.pty_no_daemon == (d.provider == "codex"), "%s pty_no_daemon", d.provider)
+	}
+	bad, _ := provider_descriptor("claude")
+	bad.profile_shadow_home = true
+	testing.expect(t, !provider_descriptor_shape_valid(bad), "shadow home without a Home_Path config field")
 }

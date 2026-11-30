@@ -24,6 +24,7 @@ Bridge_Local_Agent_Token_Record :: struct {
 	invalidated_at_unix_ms: i64,
 	bot_idle_stopped: bool,
 	process_identity: Bridge_Agent_Process_Identity,
+	revoked_through: int, // runs up to this one were force stopped; never launch them
 }
 
 Bridge_Local_Token_Issue_Result :: struct {
@@ -244,6 +245,7 @@ bridge_agent_token_store_load_file :: proc(path: string) {
 			rotated_at_unix_ms = bridge_agent_token_json_i64(trimmed, "rotated_at_unix_ms", 0),
 			invalidated_at_unix_ms = bridge_agent_token_json_i64(trimmed, "invalidated_at_unix_ms", 0),
 			bot_idle_stopped = extract_json_bool(trimmed, "bot_idle_stopped", false),
+			revoked_through = int(bridge_agent_token_json_i64(trimmed, "revoked_through", 0)),
 			process_identity = {
 				pid = i32(bridge_agent_token_json_i64(trimmed, "process_pid", 0)),
 				start = bridge_agent_token_json_i64(trimmed, "process_start", 0),
@@ -276,6 +278,7 @@ bridge_agent_token_store_save_locked :: proc() {
 			strings.write_string(&b, fmt.tprintf(",\"process_pid\":%d,\"process_start\":%d,\"process_boot\":%d",
 				rec.process_identity.pid, rec.process_identity.start, rec.process_identity.boot))
 		}
+		if rec.revoked_through > 0 do strings.write_string(&b, fmt.tprintf(",\"revoked_through\":%d", rec.revoked_through))
 		if rec.bot_idle_stopped do strings.write_string(&b, ",\"bot_idle_stopped\":true")
 		strings.write_string(&b, "}\n")
 	}
@@ -426,4 +429,33 @@ bridge_agent_previous_process :: proc(id: string, run_count: int) -> Bridge_Agen
 		if rec.agent_instance_id == id && rec.role == .Agent && rec.run_count == run_count && rec.process_identity.pid > 0 do return rec.process_identity
 	}
 	return {}
+}
+
+// bridge_agent_revoke_runs refuses every later launch of the instance's runs up
+// to and including `through`. It is persisted, so a Bridge restart keeps it.
+bridge_agent_revoke_runs :: proc(id: string, through: int) {
+	if id == "" || through <= 0 do return
+	sync.mutex_lock(&bridge_local_token_mutex)
+	defer sync.mutex_unlock(&bridge_local_token_mutex)
+	for i := len(bridge_local_token_records) - 1; i >= 0; i -= 1 {
+		rec := &bridge_local_token_records[i]
+		if rec.agent_instance_id != id do continue
+		rec.revoked_through = max(rec.revoked_through, through)
+		bridge_agent_token_store_save_locked()
+		return
+	}
+	// No launch was ever recorded here: keep the floor on a revoked record. Its
+	// hash cannot match any token.
+	append(&bridge_local_token_records, Bridge_Local_Agent_Token_Record{
+		token_hash = strings.concatenate({"revoked:", id}), agent_instance_id = strings.clone(id), instance_token = strings.clone(""),
+		run_count = through, role = .Agent, invalidated_at_unix_ms = bridge_local_now_unix_ms(), revoked_through = through,
+	})
+	bridge_agent_token_store_save_locked()
+}
+
+bridge_agent_revoked_through :: proc(id: string) -> (through: int) {
+	sync.mutex_lock(&bridge_local_token_mutex)
+	defer sync.mutex_unlock(&bridge_local_token_mutex)
+	for rec in bridge_local_token_records do if rec.agent_instance_id == id do through = max(through, rec.revoked_through)
+	return
 }

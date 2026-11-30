@@ -114,3 +114,25 @@ bridge_stale_stop_waits_for_launch_and_preserves_replacement :: proc(t:^testing.
     testing.expect(t, recovered && !recovery_stale, "verified daemon absence clears the old holder fence")
     testing.expect_value(t, bridge_agent_instance_run_count(id), 2)
 }
+
+// A failed stop puts the prior status back. The registry keeps the strings it
+// is given, so the restored status must outlive the stop's own snapshot.
+@(test)
+bridge_failed_stop_restores_an_owned_status :: proc(t: ^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex)
+    defer sync.mutex_unlock(&bridge_test_config_mutex)
+    id := "inst_failed_stop_restore"
+    bridge_runtime_set_status(id, "running", "busy")
+    ok, restored := bridge_runtime_stop_or_restore_unlocked(id, true, proc(id: string, force: bool) -> bool {
+        bridge_runtime_set_status(id, "stopping", "idle")
+        return false
+    })
+    defer delete(restored)
+    testing.expect(t, !ok)
+    testing.expect_value(t, restored, "running")
+    runtime_status, activity, found := bridge_runtime_status_snapshot(id)
+    defer { delete(runtime_status); delete(activity) }
+    testing.expect(t, found)
+    testing.expect_value(t, runtime_status, "running")
+    testing.expect_value(t, activity, "busy")
+}

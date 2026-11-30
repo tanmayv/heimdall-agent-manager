@@ -18,6 +18,7 @@ Start_If_Live :: enum { Refuse, Relaunch, Keep }
 
 Start_Request :: struct {
 	if_live: Start_If_Live,
+	reason: Start_Reason,
 	ref: string,
 	provider, model, profile: string,
 	expected: ^domain.Agent_Instance,
@@ -26,6 +27,10 @@ Start_Request :: struct {
 	process_fact: Maybe(Agent_Liveness),
 	guard: proc(ctx: rawptr) -> domain.Domain_Error,
 	guard_ctx: rawptr,
+	guard_factory: ^iface.Unit_Of_Work_Factory,
+	// An explicit current-settings confirmation keeps the effective mode for
+	// this launch without rewriting the instance's configured override.
+	confirmed_transport: string,
 }
 
 Start_Ticket :: struct {
@@ -54,6 +59,7 @@ start_process_fact :: proc(service: ^Agent_Service, inst: domain.Agent_Instance)
 // No mutex and no network: this joins a transaction already open on this thread.
 start_begin :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, req: Start_Request, allocator := context.allocator) -> (t: Start_Ticket, err: domain.Domain_Error) {
 	// Guards run in the caller's context and their errors are returned unchanged.
+	if req.reason == .Unspecified do return {}, domain.domain_error(.Internal_Error, "agent start without a lifecycle reason")
 	if req.guard != nil {
 		if guard_err := req.guard(req.guard_ctx); guard_err.code != .None do return {}, guard_err
 	}
@@ -121,14 +127,14 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	}
 	if req.model != "" do next.model = req.model
 	if req.profile != "" do next.provider_profile = req.profile
-	managed, scope_err := iface.fleet_scope_get(service.bridges, inst)
-	if scope_err.code != .None do return {}, scope_err
-	if managed {
-		runtime, e := chain_fleet_runtime(service, inst.owner_user_id, inst.chain_id, inst.bridge_id, inst.agent_id, {next.provider, next.provider_profile, next.model})
-		if e.code != .None do return {}, e
-		defer domain.fleet_runtime_destroy(runtime)
-		next.provider, next.provider_profile, next.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
-	}
+	// A start launches the instance's own runtime (N2, launch_runtime.odin):
+	// the Fleet default is applied when a managed instance is created, and
+	// Fleet Apply changes a managed instance (relaunching a live one, saving
+	// the selection of a stopped one), never a start.
+	runtime, runtime_err := launch_selection(service, next)
+	if runtime_err.code != .None do return {}, runtime_err
+	defer domain.fleet_runtime_destroy(runtime)
+	next.provider, next.provider_profile, next.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
 	_, valid, validation_err := validate_pinned_provider_model(service, auth, next, next.provider, next.model)
 	if !valid do return {}, validation_err
 	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
@@ -142,10 +148,13 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	next.runtime_status = "launching"
 	next.startup_status = "starting"
 	next.activity_status = "unknown"
+	configured_override := next.runtime_transport_override
+	if req.confirmed_transport != "" do next.runtime_transport_override = req.confirmed_transport
 	if freeze_err := freeze_runtime_transport(service, &next); freeze_err.code != .None do return {}, freeze_err
+	next.runtime_transport_override = configured_override
 	defer delete(next.runtime_transport)
 	if transport_err := validate_frozen_runtime_transport(service, next); transport_err.code != .None do return {}, transport_err
-	next.launch_epoch = runtime_launch_epoch(service, next.runtime_transport, next.launch_epoch)
+	next.launch_epoch = runtime_launch_epoch(service, next.runtime_transport, next.launch_epoch, next.launch_epoch != "" && bridge_supports_pty_launch_supersede(service, next.bridge_id))
 	next.run_count += 1
 	now := platform.clock_now(service.clock)
 	next.started_at = now
@@ -161,6 +170,7 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 		if save_err.code != .None do return {}, save_err
 		return {}, domain.domain_error(.Conflict, "instance changed before start", `{"code":"start_raced"}`)
 	}
+	lifecycle_log_start(service, saved, req.reason)
 	t = start_ticket_for_row(service, saved, req.ref, false, false)
 	t.reservation = generation
 	t.reserved = true
@@ -246,9 +256,26 @@ start :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id
 	}
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	defer dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
+	var_tx: iface.Unit_Of_Work
+	transaction := req.guard_factory != nil
+	if transaction {
+		opened: bool
+		var_tx, opened, err = iface.unit_of_work_begin(req.guard_factory)
+		if !opened do return {}, false, false, err
+	}
+	defer if transaction do iface.unit_of_work_rollback(&var_tx)
+	if transaction && var_tx.nested do return {}, false, false, domain.domain_error(.Conflict, "guarded start requires its own transaction")
 	ticket, begin_err := start_begin(service, auth, instance_id, req)
 	if begin_err.code != .None do return {}, false, false, begin_err
 	defer start_ticket_destroy(&ticket)
+	if transaction {
+		transaction = false
+		committed, commit_err := iface.unit_of_work_commit(&var_tx)
+		if !committed {
+			start_cancel(service, &ticket)
+			return {}, false, false, commit_err
+		}
+	}
 	if send_err := start_send(service, &ticket); send_err.code != .None do return {}, false, false, send_err
 	inst = ticket.instance
 	ticket.instance = {}
@@ -258,9 +285,9 @@ start :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id
 // Manual start is a relaunch when a child already exists. The Bridge holds
 // its per-instance lock across closing the old child and spawning the new
 // one. Release the Hub lifecycle lock before waiting: start-success needs it.
-start_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+start_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
-	ticket, begin_err := start_begin(service, auth, instance_id, {if_live = .Relaunch, guard = guard, guard_ctx = guard_ctx})
+	ticket, begin_err := start_begin(service, auth, instance_id, {if_live = .Relaunch, reason = reason, guard = guard, guard_ctx = guard_ctx})
 	dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	if begin_err.code != .None do return {}, false, begin_err
 	defer start_ticket_destroy(&ticket)
@@ -329,7 +356,7 @@ start_begin_for_bridge :: proc(service: ^Agent_Service, owner: domain.User_ID, b
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	defer dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	auth := contracts.Auth_Context{kind=.Session, user_id=string(owner)}
-	ticket, begin_err := start_begin(service, auth, instance_id, {if_live=.Refuse, ref=ref, process_fact=fact, expected=&inst})
+	ticket, begin_err := start_begin(service, auth, instance_id, {if_live=.Refuse, reason=.Bridge_Wake, ref=ref, process_fact=fact, expected=&inst})
 	if begin_err.code != .None do return "", 0, false, false, begin_err
 	defer start_ticket_destroy(&ticket)
 	return start_launch_json(service, ticket), ticket.instance.run_count, ticket.reused, true, {}

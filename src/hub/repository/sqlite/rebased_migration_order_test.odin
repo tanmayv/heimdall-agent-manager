@@ -115,6 +115,12 @@ test_rebased_migration_numbers_after_102_are_unique :: proc(t: ^testing.T) {
 	for name, i in expected do testing.expect_value(t, tail[i], name)
 	prev, events_prev := 0, 0
 	for name in order {
+		// Preserve the approved web-cutover migration's existing ledger identity.
+		if name == "bots_web_004_activation.sql" do continue
+		// The shared-chat line deployed 272_bot_channel_conversion_sources on
+		// Mundus while main deployed 272_agent_notified_through elsewhere. The
+		// ledger is keyed by name, so both keep their applied identity.
+		if name == "272_bot_channel_conversion_sources.sql" do continue
 		if name == "pipeline_001_deliveries.sql" || name == "pipeline_002_read_ack.sql" || name == "acp_delivery_001_input_deliveries.sql" do continue
 		if name == "webhooks_002_dedupe_header.sql" || name == "webhooks_001.sql" || name == "actions_011_prompt_expiry.sql" || name == "events_009_incremental_inbox.sql" || name == "actions_010_agent_automation_audit.sql" || name == "actions_007_filter_tree.sql" || name == "events_008_state_heads.sql" || name == "actions_009_batch_history.sql" || name == "actions_008_target_batches.sql" || name == "events_007_entity_versions.sql" || name == "actions_006_template_vars.sql" || name == "actions_001_reset.sql" || name == "actions_002_lookup_indexes.sql" || name == "actions_003_history_performance.sql" || name == "actions_004_bot_activity.sql" || name == "actions_005_settle.sql" || name == "agents_001_start_ref.sql" || name == "native_001_oidc_identities.sql" || name == "whatsapp_001_invite_only.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "bots_web_003_action_refs.sql" || name == "coordinator_idle_001_user_activity.sql" || name == "coordinator_idle_002_stop_reason.sql" do continue
 		if strings.has_prefix(name, "events_") {
@@ -320,6 +326,7 @@ test_release_0_5_64_upgrades_whatsapp_and_copilot :: proc(t: ^testing.T) {
 test_release_0_5_95_upgrades_settings_panel :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	release_sync :: "265_extension_version_sync_0_5_95.sql"
+	release_0_5_95_etag :: "sha256:5ec6adced045a67a1c43fa7be485019888a91f064b9e230c1a4527b51de957a7"
 	transport_override :: "266_instance_runtime_transport_override.sql"
 	waiting_for_idle :: "267_reconfiguration_waiting_for_idle.sql"
 
@@ -351,7 +358,12 @@ test_release_0_5_95_upgrades_settings_panel :: proc(t: ^testing.T) {
 		testing.expect(t, migration_applied(&conn, waiting_for_idle))
 		testing.expect(t, sqlite_table_sql_mentions(&conn, "instance_reconfigurations", "waiting_for_idle"))
 		testing.expect(t, sqlite_trigger_mentions(&conn, "instance_reconfiguration_commit", "runtime_transport_override"))
-		testing.expect_value(t, rmo_text(&conn, "SELECT catalog_etag FROM provider_catalog_meta;"), "release-upgrade-fixture")
+		// 265 is never replayed: its etag never comes back. A later release
+		// sync (a newer bump-version migration) may legitimately replace the
+		// fixture etag, so only the 0.5.95 value is ruled out.
+		etag := rmo_text(&conn, "SELECT catalog_etag FROM provider_catalog_meta;")
+		testing.expect(t, etag != release_0_5_95_etag, "265 release sync was replayed")
+		testing.expect(t, etag != "", "catalog etag missing")
 		testing.expect_value(t, rmo_text(&conn, "PRAGMA integrity_check;"), "ok")
 	}
 }

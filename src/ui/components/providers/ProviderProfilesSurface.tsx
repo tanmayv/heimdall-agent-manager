@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ProviderSettingsHeading } from '../settings/ProvidersPanel';
 import { useDispatch, useSelector } from 'react-redux';
 import { Badge, Button, Panel, Spinner, StatusPill, Text } from '@ui';
@@ -7,7 +7,7 @@ import { apiErrorText, cookieMutation } from '../../api/cookieFetch';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { encryptVaultText } from '../../utils/vaultCrypto';
 import { providerSetupApi, type BridgeProviderStatus, type ProviderSetupResponse } from './providerSetupApi';
-import type { ProfileConfigDir } from '../../api/endpoints/bridgeSupport';
+import { GENERIC_PROFILE_FIELDS, type ProfileConfigDir, type ProfileFields } from '../../api/endpoints/bridgeSupport';
 import ProviderRuntimeControl from './ProviderRuntimeControl';
 import {
   configDirectoryMode,
@@ -48,6 +48,7 @@ const newProfile = (provider: string, used: string[]): ProviderProfile => ({
 export function ProfileRuntimeEditor({
   profile,
   configDir = null,
+  profileFields: declaredFields,
   onChange,
   disabled = false,
   onValidationChange,
@@ -55,10 +56,17 @@ export function ProfileRuntimeEditor({
   profile: ProviderProfile;
   /** Hub-declared config directory for profile.provider (row.profile_config_dir); null hides it. */
   configDir?: ProfileConfigDir | null;
+  /**
+   * Hub-declared provider-specific fields for profile.provider (row.profile_fields).
+   * null: the Hub predates them, so the generic fields show with a note; undefined: generic.
+   */
+  profileFields?: ProfileFields | null;
   onChange: (p: ProviderProfile) => void;
   disabled?: boolean;
   onValidationChange?: (error: string) => void;
 }) {
+  const profileFields = declaredFields || GENERIC_PROFILE_FIELDS;
+  const olderHub = declaredFields === null;
   const ownsConfigDir = configDir?.field === 'config_dir';
   const setsEnv = (rest: string) => (configDir?.env ? `Sets ${configDir.env}. ${rest}` : rest);
   const config = (key: keyof ProviderProfile['config'], value: unknown) =>
@@ -67,6 +75,8 @@ export function ProfileRuntimeEditor({
     key: keyof ProviderProfile['config'],
     label: string,
     help: string,
+    // A secret field is the profile's one bridge-stored secret, api_key
+    // (profile_config_env_field on the bridge).
     secret = false,
   ) => (
     <label className="block space-y-1">
@@ -215,40 +225,40 @@ export function ProfileRuntimeEditor({
         {configDir?.field === 'home_path'
           ? row('home_path', 'Home directory', setsEnv('Leave blank to inherit.'))
           : null}
-        {profile.provider === 'codex'
+        {olderHub ? (
+          <p role="note" className="text-xs text-muted" data-debug-id="profile-fields-older-hub">
+            This Hub is older than the app; some provider-specific fields are unavailable.
+          </p>
+        ) : null}
+        {profileFields.shadow_home
           ? row(
               'shadow_home_path',
               'Shadow home',
-              'Optional private Codex overlay with its own authentication and state.',
+              'Optional private overlay with its own authentication and state.',
             )
           : null}
-        {profile.provider === 'antigravity' ? (
-          <>
-            <label className="block text-sm">
-              Authentication
-              <select
-                className={runtimeFieldClass}
-                data-debug-id="profile-auth-method"
-                value={profile.config.auth_method || ''}
-                onChange={(e) => config('auth_method', e.target.value)}
-              >
-                <option value="">Default</option>
-                {['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform'].map(
-                  (m) => (
-                    <option key={m}>{m}</option>
-                  ),
-                )}
-              </select>
-            </label>
-            {row('api_key', 'API key', 'Stored as a secret on this bridge.', true)}
-            {row('gcp_project', 'Google Cloud project', 'Used with agent-platform authentication.')}
-            {row(
-              'gcp_location',
-              'Google Cloud location',
-              'Used with agent-platform authentication.',
-            )}
-          </>
-        ) : (
+        {profileFields.auth_methods.length ? (
+          <label className="block text-sm">
+            Authentication
+            <select
+              className={runtimeFieldClass}
+              data-debug-id="profile-auth-method"
+              value={profile.config.auth_method || ''}
+              onChange={(e) => config('auth_method', e.target.value)}
+            >
+              <option value="">Default</option>
+              {profileFields.auth_methods.map((m) => (
+                <option key={m}>{m}</option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        {profileFields.env_fields.map((f) => (
+          <Fragment key={f.field}>
+            {row(f.field as keyof ProviderProfile['config'], f.label, f.help, f.secret)}
+          </Fragment>
+        ))}
+        {profileFields.launch_args ? (
           <section className="space-y-2">
             <h4 className="text-sm font-medium">Launch arguments</h4>
             <p className="text-xs text-muted">
@@ -283,7 +293,7 @@ export function ProfileRuntimeEditor({
               Add argument
             </button>
           </section>
-        )}
+        ) : null}
       </section>
       <section className="space-y-3">
         <Text as="h2" role="heading">Environment</Text>
@@ -370,7 +380,7 @@ export function ProfileRuntimeEditor({
           stored secret; use Clear to erase it.
         </p>
       </section>
-      {profile.provider !== 'antigravity' ? (
+      {profileFields.custom_models ? (
         <section className="space-y-2">
           <Text as="h2" role="heading">Models</Text>
           <label className="block text-sm">
@@ -638,6 +648,10 @@ export default function ProviderProfilesSurface({ bridge, onHeadingChange }: {
   // profile has none of its own yet) carries it.
   const draftConfigDir =
     statuses.find((s) => s.provider === draft?.provider && s.profile_config_dir)?.profile_config_dir ?? null;
+  // null (a row from a Hub without profile_fields) shows the older-Hub note;
+  // no row at all leaves the generic fields.
+  const draftProfileRow = statuses.find((s) => s.provider === draft?.provider);
+  const draftProfileFields = draftProfileRow ? draftProfileRow.profile_fields : undefined;
   // Single fix for "profile enabled, disabled on this bridge": set the bridge flag only.
   async function enableOnBridge() {
     if (!draft) return;
@@ -725,11 +739,15 @@ export default function ProviderProfilesSurface({ bridge, onHeadingChange }: {
       {!loaded ? <Spinner size="sm" /> : null}
       {providerSetup ? <div className="min-w-0 space-y-3" data-debug-id="providers-runtime-settings">
         {(editing && draft ? drivers.filter((driver) => driver === draft.provider) : editing ? [] : drivers).map((driver) => {
-          const status = statuses.find((s) => s.provider === driver && (s.profile_id || s.provider) === driver)
-            || statuses.find((s) => s.provider === driver);
+          // The provider-wide adapter block comes from the default-profile row only.
+          const defaultRow = statuses.find((s) => s.provider === driver && (s.profile_id || s.provider) === driver);
+          // One runtime selector per profile (G6); while editing, just the edited profile's.
+          const rows = statuses.filter((s) => s.provider === driver
+            && (!editing || !draft || (s.profile_id || s.provider) === draft.profile_id));
+          const status = defaultRow || rows[0];
           return status ? <section key={driver} className="min-w-0 space-y-2">
             <Text as="h2" role="heading">{status.display_name}</Text>
-            <ProviderRuntimeControl setup={providerSetup} status={status}
+            <ProviderRuntimeControl setup={providerSetup} status={status} profiles={rows} providerWide={Boolean(defaultRow)}
               disabledReason={!editable ? 'Connect and unseal this bridge, and unlock this device, to change its runtime.' : busy ? 'Finish the profile operation first.' : ''}
               onChange={runtimeChanged} />
           </section> : null;
@@ -905,6 +923,7 @@ export default function ProviderProfilesSurface({ bridge, onHeadingChange }: {
                     key={draft.profile_id}
                     profile={draft}
                     configDir={draftConfigDir}
+                    profileFields={draftProfileFields}
                     onChange={setDraft}
                     onValidationChange={setRuntimeError}
                     disabled={busy}

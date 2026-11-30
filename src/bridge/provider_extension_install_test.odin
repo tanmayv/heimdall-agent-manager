@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -87,6 +88,41 @@ test_provider_extension_build_install_args :: proc(t: ^testing.T) {
 		testing.expect_value(t, codex_args[2], "add")
 		testing.expect_value(t, codex_args[3], "heimdall@heimdall-codex")
 	}
+
+	// 4. The argv follows the descriptor's extension kind (G9): an alias gets
+	// its provider's argv, an unknown provider the bundle-directory install.
+	alias_args := bridge_provider_extension_build_install_args(" claude-code ", "/bin/claude", "/x", context.temp_allocator)
+	testing.expect_value(t, alias_args[3], "heimdall@heimdall")
+	other_args := bridge_provider_extension_build_install_args("future-cli", "/bin/f", "/path/to/extensions/future-cli", context.temp_allocator)
+	testing.expect_value(t, other_args[2], "install")
+	testing.expect_value(t, other_args[3], "/path/to/extensions/future-cli")
+}
+
+// The bundle directory variants and manifest path come from the descriptor
+// (canonical id, aliases, extension_dir), never from a provider-name list.
+@(test)
+test_provider_extension_variants_and_manifest_follow_descriptor :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+	testing.expect(t, slice.equal(bridge_provider_directory_variants("claude"), []string{"claude", "claude-code"}))
+	testing.expect(t, slice.equal(bridge_provider_directory_variants("claude-code"), []string{"claude-code", "claude"}))
+	testing.expect(t, slice.equal(bridge_provider_directory_variants("codex"), []string{"codex"}))
+	testing.expect(t, slice.equal(bridge_provider_directory_variants("future-cli"), []string{"future-cli"}))
+
+	root := strings.concatenate({os.get_env("HOME", context.temp_allocator), "/.cache/heimdall-tests/r8-manifest-", fmt.tprintf("%d", os.get_pid())})
+	defer os.remove_all(root)
+	write :: proc(path, body: string) {
+		_ = os.make_directory_all(filepath.dir(path))
+		_ = os.write_entire_file(path, transmute([]u8)body)
+	}
+	write(strings.concatenate({root, "/claude-code/.claude-plugin/plugin.json"}), `{"version":"1.2.3"}`)
+	write(strings.concatenate({root, "/codex/.codex-plugin/plugin.json"}), `{"version":"4.5.6"}`)
+	write(strings.concatenate({root, "/antigravity/plugin.json"}), `{"version":"7.8.9"}`)
+	testing.expect_value(t, bridge_provider_extension_read_manifest_version(root, "claude"), "1.2.3")
+	testing.expect_value(t, bridge_provider_extension_read_manifest_version(root, "claude-code"), "1.2.3")
+	testing.expect_value(t, bridge_provider_extension_read_manifest_version(root, "codex"), "4.5.6")
+	testing.expect_value(t, bridge_provider_extension_read_manifest_version(root, "antigravity"), "7.8.9")
+	testing.expect_value(t, bridge_provider_extension_read_manifest_version(root, "kiro"), "")
 }
 
 test_install_mu: sync.Mutex

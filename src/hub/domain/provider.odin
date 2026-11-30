@@ -44,6 +44,9 @@ Provider_Icon :: struct {
 
 Bridge_Provider_Status :: struct {
 	acp_adapter_json: string,
+	// When the Hub stored acp_adapter_json, on the Hub's clock (RFC 3339 UTC);
+	// set by the repository on upsert, "" for rows received before it existed.
+	acp_adapter_received_at: string,
 	profile_id: string,
 	bridge_id: string,
 	provider: string,
@@ -60,6 +63,10 @@ Bridge_Provider_Status :: struct {
 
 Bridge_Provider_Setting :: struct {
 	transport: string,
+	// enabled_implicit: the row stores no explicit enable choice (SQL NULL, e.g. a
+	// row that only holds a transport); enabled is then derived from detection
+	// and the profile, exactly as with no row. The zero value is explicit.
+	enabled_implicit: bool,
 	profile_id: string,
 	bridge_id: string,
 	provider: string,
@@ -110,7 +117,7 @@ provider_icon_destroy :: proc(icon: Provider_Icon) {
 }
 
 bridge_provider_status_destroy :: proc(value: Bridge_Provider_Status) {
-	delete(value.acp_adapter_json)
+	delete(value.acp_adapter_json); delete(value.acp_adapter_received_at)
 	delete(value.profile_id); delete(value.bridge_id); delete(value.provider); delete(value.binary_path)
 	delete(value.version_text); delete(value.state); delete(value.checked_at)
 	delete(value.extension_state); delete(value.extension_version); delete(value.extension_checked_at)

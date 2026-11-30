@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
+import "core:time"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
@@ -100,32 +101,123 @@ bridge_provider_acp_adapter_handler :: proc(ctx: rawptr, req: Request) -> Respon
 }
 
 provider_acp_install_start :: proc(h: ^Provider_Handlers, bridge_id, provider: string) -> (string, domain.Domain_Error) {
+    id, _, err := provider_acp_install_start_tracked(h, bridge_id, provider)
+    return id, err
+}
+
+// created is false when an install already in flight was reused.
+provider_acp_install_start_tracked :: proc(h: ^Provider_Handlers, bridge_id, provider: string) -> (string, bool, domain.Domain_Error) {
     entry, found, err := iface.provider_catalog_get(h.providers.repo, provider)
-    if err.code != .None do return "", err
-    if !found do return "", domain.domain_error(.Unprocessable_Entity, "provider does not support ACP")
+    if err.code != .None do return "", false, err
+    if !found do return "", false, domain.domain_error(.Unprocessable_Entity, "provider does not support ACP")
     defer domain.provider_catalog_entry_destroy(entry)
-    if entry.state != "active" || !contracts.provider_supports_transport(entry.transports_json, "acp") || !contracts.acp_provider_recipe_valid(entry.provider, entry.acp_recipe_json) do return "", domain.domain_error(.Unprocessable_Entity, "provider does not support ACP")
+    if entry.state != "active" || !contracts.provider_supports_transport(entry.transports_json, "acp") || !contracts.acp_provider_recipe_valid(entry.provider, entry.acp_recipe_json) do return "", false, domain.domain_error(.Unprocessable_Entity, "provider does not support ACP")
     descriptor, _ := contracts.acp_provider_descriptor(provider)
     sync.mutex_lock(&h.providers.extension_mutex); defer sync.mutex_unlock(&h.providers.extension_mutex)
     commands, list_err := iface.provider_extension_command_list(h.providers.repo, bridge_id)
-    if list_err.code != .None do return "", list_err
+    if list_err.code != .None do return "", false, list_err
     defer domain.provider_extension_commands_destroy(commands)
     for c in commands {
-        if c.kind == "install_acp_adapter" && c.provider == provider && c.target_version == descriptor.pkg.version && !extension_command_terminal(c.state) do return strings.clone(c.command_id), {}
+        if c.kind == "install_acp_adapter" && c.provider == provider && c.target_version == descriptor.pkg.version && !extension_command_terminal(c.state) do return strings.clone(c.command_id), false, {}
     }
     id := strings.clone(platform.generate_id(h.ids, "cmd_ext_"))
     command := domain.Provider_Extension_Command{command_id = id, bridge_id = bridge_id, provider = provider, profile_id = provider, kind = "install_acp_adapter", state = "queued", target_version = descriptor.pkg.version}
     created, create_err := iface.provider_extension_command_create(h.providers.repo, command)
-    if !created { delete(id); return "", create_err }
+    if !created { delete(id); return "", false, create_err }
     sent, send_err := extension_command_dispatch(h, command)
     if !sent {
         command.state = "failed"; command.message = send_err.message
         iface.provider_extension_command_save(h.providers.repo, command)
-        delete(id); return "", send_err
+        delete(id); return "", false, send_err
     }
     command.state = "dispatched"
-    if save_err := iface.provider_extension_command_save(h.providers.repo, command); save_err.code != .None { delete(id); return "", save_err }
-    return id, {}
+    if save_err := iface.provider_extension_command_save(h.providers.repo, command); save_err.code != .None { delete(id); return "", false, save_err }
+    return id, true, {}
+}
+
+// G5 re-detection (provider_service acp_redetect.odin). This runs on the
+// redetector's worker thread (joined at graph shutdown), so the gate or status
+// read that asked never waits. A Discover is a provider-scoped provider_discover
+// whose id ("acp_rd_" prefix) is never persisted: the redetector remembers it
+// until its report arrives (bridge_extension_frame) or ACP_REDETECT_INFLIGHT_TTL
+// passes. A Recheck is the ordinary install_acp_adapter command; if one this
+// re-detect created got no result within the TTL (above the bridge's own
+// deadline) it is failed and a new one is sent. A user's install it joined is
+// never failed.
+ACP_REDETECT_COMMAND_PREFIX :: "acp_rd_"
+
+provider_acp_redetect_dispatch :: proc(ctx: rawptr, bridge_id, provider: string, kind: provider_service.ACP_Redetect_Kind) {
+	h := (^Provider_Handlers)(ctx)
+	r := h.providers.redetector
+	now := time.now()
+	if kind == .Recheck {
+		lost := provider_service.acp_redetect_pending_expired(r, bridge_id, provider, now)
+		// In flight from now: concurrent gates see it before the command exists.
+		provider_service.acp_redetect_pending_set(r, bridge_id, provider, "", .Recheck, now, owned = false)
+		id, created, err := provider_acp_install_start_tracked(h, bridge_id, provider)
+		if err.code == .None && lost != "" && id == lost {
+			provider_acp_command_fail(h, bridge_id, id, "no result from the bridge within the re-detect deadline")
+			delete(id)
+			id, created, err = provider_acp_install_start_tracked(h, bridge_id, provider)
+		}
+		defer delete(id)
+		if err.code != .None {
+			provider_service.acp_redetect_pending_clear(r, bridge_id, provider)
+			fmt.eprintfln("acp re-detect: recheck %s on %s not sent: %s", provider, bridge_id, err.message)
+			return
+		}
+		// Only a command this re-detect created may later be failed as lost.
+		provider_service.acp_redetect_pending_set(r, bridge_id, provider, id, .Recheck, now, owned = created)
+		return
+	}
+	id := fmt.tprintf("%s%s", ACP_REDETECT_COMMAND_PREFIX, platform.generate_id(h.ids, ""))
+	provider_service.acp_redetect_pending_set(r, bridge_id, provider, id, .Discover, now)
+	payload := provider_discover_command_json(id, {provider}, provider)
+	defer delete(payload)
+	sent, send_err := project_service.bridge_command_send_runtime(h.bridges.bridge_command_sink, {bridge_id = bridge_id, command_id = id, body_json = payload})
+	if !sent {
+		provider_service.acp_redetect_pending_clear(r, bridge_id, provider)
+		fmt.eprintfln("acp re-detect: discover %s on %s not sent: %s", provider, bridge_id, send_err.message)
+	}
+}
+
+// provider_acp_command_fail marks one tracked command failed (a lost Re-check).
+provider_acp_command_fail :: proc(h: ^Provider_Handlers, bridge_id, command_id, message: string) {
+	sync.mutex_lock(&h.providers.extension_mutex); defer sync.mutex_unlock(&h.providers.extension_mutex)
+	commands, err := iface.provider_extension_command_list(h.providers.repo, bridge_id)
+	if err.code != .None do return
+	defer domain.provider_extension_commands_destroy(commands)
+	for &command in commands {
+		if command.command_id != command_id || extension_command_terminal(command.state) do continue
+		extension_command_set_state(&command, "failed", message, command.progress)
+		iface.provider_extension_command_save(h.providers.repo, command)
+	}
+}
+
+// provider_acp_redetect_report applies the report of a Discover this Hub sent
+// to this bridge; anything else with the prefix is ignored.
+provider_acp_redetect_report :: proc(h: ^Bridge_Handlers, bridge_id, command_id, text: string) -> domain.Domain_Error {
+	provider, ours := provider_service.acp_redetect_pending_take(h.providers.redetector, bridge_id, command_id)
+	if !ours do return {}
+	report: Provider_Discovery_Report_Wire
+	if json.unmarshal_string(text, &report, json.DEFAULT_SPECIFICATION, context.temp_allocator) != nil || report.request_id != command_id do return domain.domain_error(.Validation_Failed, "invalid re-detect report")
+	statuses := make([dynamic]domain.Bridge_Provider_Status, context.temp_allocator)
+	for item in report.providers {
+		if item.provider != provider do continue // only what was asked for
+		append(&statuses, domain.Bridge_Provider_Status{
+			bridge_id = bridge_id, provider = item.provider, profile_id = item.profile_id,
+			binary_path = item.binary_path, version_text = item.version_text, state = item.state, checked_at = item.checked_at,
+			extension_state = item.extension_state, extension_version = item.extension_version, extension_checked_at = item.extension_checked_at,
+			acp_adapter_json = provider_acp_adapter_wire_json(item.acp_adapter),
+		})
+	}
+	if err := provider_service.apply_discovery_report(h.providers, bridge_id, statuses[:]); err.code != .None do return err
+	bridge, found, _ := iface.bridge_get_bridge(h.bridges.repo, bridge_id)
+	if found {
+		defer domain.bridge_destroy(&bridge)
+		publish_bridge_provider_status_changed(h.event_bus, string(bridge.owner_user_id), bridge_id, provider)
+	}
+	return {}
 }
 
 // The caller holds extension_mutex; no synchronous command wait on the WS reader.
@@ -139,6 +231,7 @@ extension_command_dispatch :: proc(
 	payload := ""
 	if command.kind == "discovery" {
 		payload = provider_discover_command_json(command.command_id, nil,command.profile_id)
+
 	} else if command.kind == "install_acp_adapter" {
 		entry, found, err := iface.provider_catalog_get(h.providers.repo, command.provider)
 		if err.code != .None do return false, err
@@ -379,6 +472,16 @@ bridge_extension_frame :: proc(
 	if command_id == "" && frame_type == "provider_discovery_report" {
 		command_id = json_string(text, "request_id")
 	}
+	if frame_type == "provider_discovery_report" && strings.has_prefix(command_id, ACP_REDETECT_COMMAND_PREFIX) {
+		return provider_acp_redetect_report(h, bridge_id, command_id, text)
+	}
+	// A re-detect discover the bridge failed or cancelled (e.g. its catalog was
+	// not ready) ends now, rather than suppressing re-detects until the TTL.
+	if frame_type == "command_result" && strings.has_prefix(command_id, ACP_REDETECT_COMMAND_PREFIX) {
+		status := json_string(text, "status", context.temp_allocator)
+		if status == "failed" || status == "cancelled" do provider_service.acp_redetect_pending_take(h.providers.redetector, bridge_id, command_id)
+		return {}
+	}
 	if !strings.has_prefix(command_id, "cmd_ext_") && !strings.has_prefix(command_id, "cmd_upd_") do return {}
 	sync.mutex_lock(&h.providers.extension_mutex)
 	defer sync.mutex_unlock(&h.providers.extension_mutex)
@@ -418,6 +521,8 @@ bridge_extension_frame :: proc(
 			)
 		}
 		if save_err := iface.provider_extension_command_save(h.providers.repo, command); save_err.code != .None do return save_err
+		// A finished Re-check ends the re-detection in flight for its provider.
+		if command.kind == "install_acp_adapter" && extension_command_terminal(command.state) do provider_service.acp_redetect_pending_clear(h.providers.redetector, bridge_id, command.provider)
 		if extension_action_kind(command.kind) {
 			bridge, found, _ := iface.bridge_get_bridge(h.bridges.repo, bridge_id)
 			if found {
@@ -485,7 +590,7 @@ extension_apply_report :: proc(
 	defer domain.provider_extension_commands_destroy(commands)
 	ph := extension_frame_handlers(h)
 	for view in views {
-        if view.effective_transport == "acp" do continue
+        if contracts.runtime_transport_capabilities(view.effective_transport).skips_extension_hooks do continue
         if !view.enabled || !extension_install_supported(view) do continue
         reported:=false
         for item in report.providers do if item.provider==view.catalog.provider && domain.profile_effective_id(item.provider,item.profile_id)==view.profile_id do reported=true
