@@ -1198,11 +1198,12 @@ test('a chat question, a memory and an action card show their own Markdown; perm
 
 test('a sealed chat question has a plain one-line headline that its body does not repeat', async () => {
   const { encryptVaultText, getActiveVaultKey } = await import('../src/ui/utils/vaultContent.ts');
-  const { store, seal } = await (async () => {
-    const store = await makeVaultStore();
-    await unlockVault(store, '00'.repeat(32));
-    return { store, seal: (text: string) => encryptVaultText(text, getActiveVaultKey()!) };
-  })();
+  const { diagrams } = await import('../src/ui/components/diagramFrame.ts');
+  const draw = diagrams.draw;
+  diagrams.draw = async () => ({ svg: '<svg/>', width: 40, height: 20 });
+  const store = await makeVaultStore();
+  await unlockVault(store, '00'.repeat(32));
+  const seal = (text: string) => encryptVaultText(text, getActiveVaultKey()!);
   const diagram = '```mermaid\nflowchart LR\nA-->B\n```';
   const cases = [
     { body: `**Deploy** target?\n\n- Staging\n- \`prod\`\n\n${diagram}`, headline: 'Deploy target?', rest: /Staging/ },
@@ -1215,35 +1216,37 @@ test('a sealed chat question has a plain one-line headline that its body does no
   for (const { body } of cases) sealed.push(await seal(body));
   const title = await seal('Ticket **title**');
   await lockVaultFully(store);
-  for (const [i, { headline, rest }] of cases.entries()) {
-    const extra = { headline: 'Answer the agent', gist: ['The agent is waiting for your reply.'], sealed_title: sealed[i] };
-    const linked = taskItem('linked', { ...extra, type: 'answer', primary_op: 'task.answer',
-      action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_linked', block_id: 'b1', conversation_id: 'chat_secret_id', message_id: 'msg_secret_id', agent_instance_id: 'inst_asker' } });
-    for (const item of [messageItem('sealed', extra), linked]) for (const tray of [false, true]) {
-      const routes = chatRows({ body: sealed[i], metadata: { options: [] } });
+  try {
+    for (const [i, { headline, rest }] of cases.entries()) {
+      const extra = { headline: 'Answer the agent', gist: ['The agent is waiting for your reply.'], sealed_title: sealed[i] };
+      const linked = taskItem('linked', { ...extra, type: 'answer', primary_op: 'task.answer',
+        action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_linked', block_id: 'b1', conversation_id: 'chat_secret_id', message_id: 'msg_secret_id', agent_instance_id: 'inst_asker' } });
+      for (const item of [messageItem('sealed', extra), linked]) for (const tray of [false, true]) {
+        const routes = chatRows({ body: sealed[i], metadata: { options: [] } });
+        await withDeck([item], async (h) => {
+          await settle(h);
+          const text = h.q('[data-debug-id$="-body"]')?.textContent ?? '';
+          assert.equal(h.q('h3').textContent, headline);
+          if (rest) assert.match(text, rest);
+          else assert.equal(text, '');
+          assert.ok(!text.includes(headline), 'the body does not repeat the headline');
+          await h.act(async () => lockVaultFully(h.store));
+          assert.equal(h.q('h3').textContent, 'Encrypted · vault locked');
+          assert.ok(!h.text().includes('Deploy target?'));
+        }, { unlocked: true, tray, routes });
+      }
+      await withDeck([messageItem('sealed', extra)], async (h) => {
+        assert.equal(h.q('h3').textContent, 'Encrypted · vault locked');
+      }, { routes: chatRows({ body: sealed[i], metadata: { options: [] } }) });
+    }
+    // A ticket's or memory's own sealed title reads as before.
+    for (const item of [taskItem('t', { sealed_title: title }), memoryItem('m', { sealed_title: title })]) {
       await withDeck([item], async (h) => {
         await settle(h);
-        const text = h.q('[data-debug-id$="-body"]')?.textContent ?? '';
-        assert.equal(h.q('h3').textContent, headline);
-        if (rest) assert.match(text, rest);
-        else assert.equal(text, '');
-        assert.ok(!text.includes(headline), 'the body does not repeat the headline');
-        await h.act(async () => lockVaultFully(h.store));
-        assert.equal(h.q('h3').textContent, 'Encrypted · vault locked');
-        assert.ok(!h.text().includes('Deploy target?'));
-      }, { unlocked: true, tray, routes });
+        assert.equal(h.q('h3').textContent, 'Ticket **title**');
+      }, { unlocked: true });
     }
-    await withDeck([messageItem('sealed', extra)], async (h) => {
-      assert.equal(h.q('h3').textContent, 'Encrypted · vault locked');
-    }, { routes: chatRows({ body: sealed[i], metadata: { options: [] } }) });
-  }
-  // A ticket's or memory's own sealed title reads as before.
-  for (const item of [taskItem('t', { sealed_title: title }), memoryItem('m', { sealed_title: title })]) {
-    await withDeck([item], async (h) => {
-      await settle(h);
-      assert.equal(h.q('h3').textContent, 'Ticket **title**');
-    }, { unlocked: true });
-  }
+  } finally { diagrams.draw = draw; }
 });
 
 test('chatLead takes only a short first line that loses nothing as plain text', async () => {
