@@ -79,7 +79,7 @@ requirements_record :: proc(repo: ^iface.Taskchain_Repository, clock: ^platform.
 	}
 	if !requirements_differ(before.brief_json, after_brief) do return {}
 	if before.state == .Done || before.state == .Cancelled {
-		return domain.domain_error(.Conflict, "reopen the task before changing requirements")
+		return domain.domain_error(.Conflict, "reopen the task before changing requirements", `{"code":"task_terminal"}`)
 	}
 	payload := json_begin()
 	json_int(&payload, "revision", state.revision + 1)

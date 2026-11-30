@@ -44,7 +44,12 @@ insert_work_dependency_sqlite :: proc(ctx: rawptr, record: domain.Work_Dependenc
 	bind_text(stmt, 12, record.removed_by_kind)
 	bind_text(stmt, 13, record.removed_by_id)
 	bind_text(stmt, 14, record.removal_reason)
-	if sqlite3_step(stmt) != SQLITE_DONE do return domain.Work_Dependency{}, false, domain.domain_error(.Conflict, "work_dependency violates the mixed-work contract")
+	if sqlite3_step(stmt) != SQLITE_DONE {
+		// The cycle trigger (migration 098) is the one refusal a caller can fix by
+		// naming other tasks, so it keeps its own code.
+		details := `{"code":"dependency_cycle"}` if string(sqlite3_errmsg(impl.conn.db)) == "mixed-work dependency cycle" else ""
+		return domain.Work_Dependency{}, false, domain.domain_error(.Conflict, "work_dependency violates the mixed-work contract", details)
+	}
 	return record, true, domain.Domain_Error{}
 }
 

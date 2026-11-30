@@ -138,7 +138,7 @@ mcp_chain_update_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Hand
 
 	// A draft has no status; other owners and missing chains look the same.
 	for action in ([]string{"cancel","archive","reopen"}) {
-		testing.expectf(t,strings.contains(mcp_chain_update_call(&f,mcp_chain_update_args(&f,"chain_edit",strings.concatenate({"draft_",action}),action)).body,"conflict"),"draft %s",action)
+		testing.expectf(t,strings.contains(mcp_chain_update_call(&f,mcp_chain_update_args(&f,"chain_edit",strings.concatenate({"draft_",action}),action)).body,"conflict: chain_draft"),"draft %s",action)
 	}
 	_,_,_=iface.user_save(&g.repos.users,{user_id="foreign_chain_owner",name="Foreign",status=.Active})
 	_,_,_=iface.taskchain_save_chain(&g.repos.taskchains,{chain_id="chain_update_foreign",owner_user_id="foreign_chain_owner",title="Foreign",kind="mixed_work",publish_state=.Published,status=.Active})
@@ -213,10 +213,10 @@ mcp_chain_update_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Hand
 	current,_,_:=iface.taskchain_get_chain(&g.repos.taskchains,domain.Task_Chain_ID(unfinished));early["work_revision"]=json.Integer(current.work_revision)
 	testing.expect(t,strings.contains(mcp_chain_update_call(&f,early).body,"chain_incomplete"))
 	for step in ([]struct {id,request,action,expect:string}{
-		{"chain_close_cancel","reopen_cancelled","reopen","conflict"},
-		{"chain_close_complete","cancel_completed","cancel","conflict"},
+		{"chain_close_cancel","reopen_cancelled","reopen","conflict: invalid_transition"},
+		{"chain_close_complete","cancel_completed","cancel","conflict: invalid_transition"},
 		{"chain_close_complete","reopen_completed","reopen","active"},
-		{"chain_close_archive","cancel_archived","cancel","conflict"},
+		{"chain_close_archive","cancel_archived","cancel","conflict: invalid_transition"},
 		{"chain_close_archive","reopen_archived","reopen","active"},
 		{"chain_close_cancel","archive_cancelled","archive","archived"},
 	}) {

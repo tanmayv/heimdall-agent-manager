@@ -636,7 +636,7 @@ update_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
          if err := taskv2.work_require_chain_merges_settled(service.engine, chain); err.code != .None do return {}, false, err
         }
 		if st != chain.status {
-			if !valid_chain_transition(chain.status, st) do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "invalid chain status transition")
+			if !valid_chain_transition(chain.status, st) do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "invalid chain status transition", `{"code":"invalid_transition"}`)
 			status_reopened = st == .Active
 			chain.status = st
 			if st == .Completed || st == .Cancelled {
@@ -728,7 +728,7 @@ set_own_chain_description :: proc(service: ^Taskchain_Service, auth: contracts.A
 publish_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: domain.Task_Chain_ID) -> (domain.Task_Chain, bool, domain.Domain_Error) {
 	chain, ok, err := get_chain_for_owner_write(service, auth, chain_id)
 	if !ok do return domain.Task_Chain{}, false, err
-	if chain.publish_state != .Draft do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "chain is already published")
+	if chain.publish_state != .Draft do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "chain is already published", `{"code":"already_published"}`)
 	// Atomic: every task's brief must be publishable, or nothing is published.
 	if drafts, derr := iface.taskchain_list_tasks_by_chain(service.repo, chain_id, chain.owner_user_id); derr.code == .None {
 		problems := make(map[string][]string, context.temp_allocator)
@@ -770,11 +770,11 @@ change_chain_status_impl :: proc(service: ^Taskchain_Service, auth: contracts.Au
 	// isolation stays (cross-owner is refused by require_owner).
 	chain, ok, err := get_chain_for_owner_write(service, auth, chain_id)
 	if !ok do return domain.Task_Chain{}, false, err
-	if chain.publish_state != .Published do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "draft chain has no execution status")
+	if chain.publish_state != .Published do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "draft chain has no execution status", `{"code":"chain_draft"}`)
  if next == .Cancelled && service.engine != nil {
   if err := taskv2.work_require_chain_merges_settled(service.engine, chain); err.code != .None do return {}, false, err
  }
-	if !valid_chain_transition(chain.status, next) do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "invalid chain status transition")
+	if !valid_chain_transition(chain.status, next) do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "invalid chain status transition", `{"code":"invalid_transition"}`)
 	status_reopened := next == .Active && chain.status != .Active
 	now := platform.clock_now(service.clock)
 	chain.status = next
@@ -1038,7 +1038,7 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 	// get_chain_for_read (require_owner); a same-owner non-member is Forbidden.
 	chain, ok, err := get_chain_for_read(service, auth, input.chain_id)
 	if !ok do return domain.Task{}, false, err
-	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active")
+	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active", `{"code":"chain_inactive"}`)
 	// Task System v2: only the chain COORDINATOR (or the owner) shapes the
 	// ticket board; workers work their lease. (Ticket chains only — M3b.)
 	if auth.kind == .Instance_Token && !is_chain_coordinator(service, chain, auth.agent_instance_id) {
@@ -1490,7 +1490,7 @@ comment_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	if strings.trim_space(input.body) == "" do return domain.Task_Comment{}, nil, false, domain.domain_error(.Validation_Failed, "comment body is required")
 	task, ok, err := get_task(service, auth, input.task_id)
 	if !ok do return domain.Task_Comment{}, nil, false, err
-	if task.publish_state != .Published do return domain.Task_Comment{}, nil, false, domain.domain_error(.Conflict, "draft task cannot be commented on")
+	if task.publish_state != .Published do return domain.Task_Comment{}, nil, false, domain.domain_error(.Conflict, "draft task cannot be commented on", `{"code":"task_draft"}`)
 	if auth.kind == .Instance_Token && auth.agent_instance_id == "" do return domain.Task_Comment{}, nil, false, domain.domain_error(.Forbidden, "instance token is required")
 	now := platform.clock_now(service.clock)
 	comment := domain.Task_Comment{comment_id = platform.generate_id(service.ids, "cmt_"), task_id = task.task_id, chain_id = task.chain_id, owner_user_id = task.owner_user_id, author_agent_instance_id = auth.agent_instance_id, body = input.body, created_at = now, updated_at = now}

@@ -414,7 +414,10 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	testing.expect(t,instance_a.provider=="codex" && instance_a.model==model && instance_a.run_count==0 && instance_a.start_ref=="")
 	testing.expect(t,instance_b.provider=="codex" && instance_b.model==model && instance_b.run_count==0 && instance_b.start_ref=="")
 	mcp_task_test_outcomes(t,g,h,headers,view,lease_b.task_id)
-	if mutations do mcp_task_test_mutations(t,g,h,headers,view,model)
+	if mutations {
+		mcp_task_test_mutations(t,g,h,headers,view,model)
+		mcp_task_test_reasons(t,g,h,headers,view,model,lease_b.task_id)
+	}
 }
 
 // Needs mcp_task_test_placement's agent (agt_placement), online bridge

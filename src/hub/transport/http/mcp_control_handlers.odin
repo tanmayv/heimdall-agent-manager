@@ -79,19 +79,33 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if mcp.catalog_tool(name) do return mcp_catalog_arguments(name,value)
 	if name=="tasks.create" || name=="tasks.update" || name=="tasks.control" || name=="chains.configure" || name=="chains.update" do return mcp_task_write_arguments(name,value)
 	args:mcp.Control_Arguments
-	obj,ok:=value.(json.Object)
-	if value==nil {obj=make(json.Object,context.temp_allocator);ok=true}
-	if !ok do return {},false
+	allowed,required:[]string
+	switch name {
+	case "chains.list":allowed=[]string{"cursor","limit"}
+	case "chains.get":allowed=[]string{"chain_id"};required=allowed
+	case "chains.create":
+		allowed=[]string{"title","description","coordinator_agent_id","bridge_id","project_id","provider","provider_profile","model"}
+		required=[]string{"title","coordinator_agent_id","bridge_id"}
+	case "events.wait":allowed=[]string{"chain_id","timeout_ms","catalog_cursor","limit"};required=[]string{"chain_id"}
+	case "tasks.list":allowed=[]string{"chain_id","limit","cursor","state","assignee_agent_id"};required=[]string{"chain_id"}
+	case "tasks.get":allowed=[]string{"chain_id","task_id","include_comments","comment_limit","comment_cursor"};required=[]string{"chain_id","task_id"}
+	case "tasks.comment":allowed=[]string{"chain_id","task_id","request_id","body"};required=allowed
+	case:return {refusal="unknown_tool"},false
+	}
+	obj,ok:=mcp_arguments_object(value)
+	if !ok do return mcp_not_object()
 	for key,v in obj {
+		known:=false;for k in allowed do if key==k do known=true
+		if !known do return mcp_extra_field(key)
 		switch key {
 		case "chain_id":
-			s,typed:=v.(json.String);if !typed || (name!="chains.get" && name!="events.wait" && name!="tasks.list" && name!="tasks.get" && name!="tasks.comment") || !mcp.control_id_ok(string(s)) do return {},false
+			s,typed:=v.(json.String);if !typed || !mcp.control_id_ok(string(s)) do return mcp_bad_field(key)
 			args.chain_id=string(s)
 		case "title":
-			s,typed:=v.(json.String);if !typed || name!="chains.create" || len(s)<1 || len(s)>500 || strings.trim_space(string(s))=="" do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)<1 || len(s)>500 || strings.trim_space(string(s))=="" do return mcp_bad_field(key)
 			args.title=string(s)
 		case "coordinator_agent_id","bridge_id","provider","provider_profile","model":
-			s,typed:=v.(json.String);if !typed || name!="chains.create" || len(s)>256 || strings.trim_space(string(s))!=string(s) do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)>256 || strings.trim_space(string(s))!=string(s) do return mcp_bad_field(key)
 			switch key {
 			case "coordinator_agent_id":args.coordinator_agent_id=string(s)
 			case "bridge_id":args.bridge_id=string(s)
@@ -100,61 +114,59 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 			case "model":args.model=string(s)
 			}
 		case "project_id":
-			s,typed:=v.(json.String);if !typed || name!="chains.create" || len(s)<=5 || len(s)>256 || !strings.has_prefix(string(s),"proj_") || !vault.valid_id_value(string(s)) do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)<=5 || len(s)>256 || !strings.has_prefix(string(s),"proj_") || !vault.valid_id_value(string(s)) do return mcp_bad_field(key)
 			args.project_id=string(s)
 		case "task_id":
-			s,typed:=v.(json.String);if !typed || (name!="tasks.comment" && name!="tasks.get") || len(s)<=5 || len(s)>256 || !strings.has_prefix(string(s),"task_") || !vault.valid_id_value(string(s)) do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)<=5 || len(s)>256 || !strings.has_prefix(string(s),"task_") || !vault.valid_id_value(string(s)) do return mcp_bad_field(key)
 			args.task_id=string(s)
 		case "request_id":
-			s,typed:=v.(json.String);if !typed || name!="tasks.comment" || len(s)<1 || len(s)>256 || !vault.valid_id_value(string(s)) do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)<1 || len(s)>256 || !vault.valid_id_value(string(s)) do return mcp_bad_field(key)
 			args.request_id=string(s)
 		case "body":
-			s,typed:=v.(json.String);if !typed || name!="tasks.comment" || len(s)<1 || len(s)>20000 || strings.trim_space(string(s))=="" do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)<1 || len(s)>20000 || strings.trim_space(string(s))=="" do return mcp_bad_field(key)
 			args.body=string(s)
 		case "description":
-			s,typed:=v.(json.String);if !typed || name!="chains.create" || len(s)>20000 do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)>20000 do return mcp_bad_field(key)
 			args.description=string(s)
 		case "catalog_cursor":
-			s,typed:=v.(json.String); if !typed || name!="events.wait" do return {},false
-			if _,valid:=eventinbox.catalog_cursor_parse(string(s)); !valid do return {},false
+			s,typed:=v.(json.String); if !typed do return mcp_bad_field(key)
+			if _,valid:=eventinbox.catalog_cursor_parse(string(s)); !valid do return mcp_bad_field(key)
 			args.catalog_cursor=string(s)
 		case "cursor":
-			s,typed:=v.(json.String);if !typed || (name!="chains.list" && name!="tasks.list") || len(s)>2048 || name=="chains.list" && len(s)>20 do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)>2048 || name=="chains.list" && len(s)>20 do return mcp_bad_field(key)
 			args.cursor=string(s)
 		case "state":
-			s,typed:=v.(json.String);if !typed || name!="tasks.list" do return {},false
-			state,valid:=domain.task_state_from_string(string(s));if !valid || domain.task_state_string(state)!=string(s) do return {},false
+			s,typed:=v.(json.String);if !typed do return mcp_bad_field(key)
+			state,valid:=domain.task_state_from_string(string(s));if !valid || domain.task_state_string(state)!=string(s) do return mcp_bad_field(key)
 			args.state=string(s)
 		case "assignee_agent_id":
-			s,typed:=v.(json.String);if !typed || name!="tasks.list" || len(s)<5 || len(s)>256 || !strings.has_prefix(string(s),"agt_") || !vault.valid_id_value(string(s)) do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)<5 || len(s)>256 || !strings.has_prefix(string(s),"agt_") || !vault.valid_id_value(string(s)) do return mcp_bad_field(key)
 			args.assignee_agent_id=string(s)
 		case "include_comments":
-			b,typed:=v.(json.Boolean);if !typed || name!="tasks.get" do return {},false
+			b,typed:=v.(json.Boolean);if !typed do return mcp_bad_field(key)
 			args.include_comments=bool(b)
 		case "comment_limit":
-			n,typed:=v.(json.Integer);if !typed || name!="tasks.get" || n<1 || n>100 do return {},false
+			n,typed:=v.(json.Integer);if !typed || n<1 || n>100 do return mcp_bad_field(key)
 			args.comment_limit=int(n)
 		case "comment_cursor":
-			s,typed:=v.(json.String);if !typed || name!="tasks.get" || len(s)>2048 do return {},false
+			s,typed:=v.(json.String);if !typed || len(s)>2048 do return mcp_bad_field(key)
 			args.comment_cursor=string(s)
 		case "limit":
-			n,typed:=v.(json.Integer);if !typed || (name!="chains.list" && name!="tasks.list" && name!="events.wait") || n<1 || n>200 || name!="events.wait" && n>100 do return {},false
+			n,typed:=v.(json.Integer);if !typed || n<1 || n>200 || name!="events.wait" && n>100 do return mcp_bad_field(key)
 			args.limit=int(n)
 		case "timeout_ms":
-			n,typed:=v.(json.Integer);if !typed || name!="events.wait" || n<1 || n>25000 do return {},false
+			n,typed:=v.(json.Integer);if !typed || n<1 || n>25000 do return mcp_bad_field(key)
 			args.timeout_ms=int(n)
-		case:return {},false
 		}
 	}
-	switch name {
-	case "tasks.get":return args,args.chain_id!="" && args.task_id!="" && (args.include_comments || args.comment_cursor=="" && args.comment_limit==0)
-	case "tasks.list":return args,args.chain_id!=""
-	case "tasks.comment":return args,args.chain_id!="" && args.task_id!="" && args.request_id!="" && args.body!=""
-	case "chains.get","events.wait":return args,args.chain_id!=""
-	case "chains.create":return args,args.title!="" && mcp.control_coordinator_arguments_ok(args)
-	case "chains.list":return args,true
+	if field,missing:=mcp_missing_field(obj,..required);missing do return mcp_need_field(obj,field)
+	if name=="tasks.get" && !args.include_comments {
+		if args.comment_cursor!="" do return mcp_extra_field("comment_cursor")
+		if args.comment_limit!=0 do return mcp_extra_field("comment_limit")
 	}
-	return {},false
+	if name=="chains.create" && !mcp.control_coordinator_id_ok(args.coordinator_agent_id) do return mcp_bad_field("coordinator_agent_id")
+	if name=="chains.create" && !mcp.control_bridge_id_ok(args.bridge_id) do return mcp_bad_field("bridge_id")
+	return args,true
 }
 mcp_tool_result :: proc(id:json.Value,text:string,is_error:bool)->Response {
 	resp:=mcp_json(struct {jsonrpc:string,id:json.Value,result:struct {content:[]struct {type,text:string},isError:bool}}{"2.0",id,{[]struct {type,text:string}{{"text",text}},is_error}})
@@ -242,8 +254,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		for text in args.task_write.acceptance do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 	}
 	if !nok || !args_ok {
-		if nok && string(name)=="chains.create" do return mcp_rpc_error(id,-32602,"chains.create requires title, coordinator_agent_id (agt_...), bridge_id (brg_...) and valid optional project_id (proj_...) and provider settings")
-		return mcp_rpc_error(id,-32602,"Unknown tool or invalid arguments")
+		return mcp_rpc_error(id,-32602,args.refusal if nok && args.refusal!="" else "unknown_tool")
 	}
 	if !mcp.scope_allows_tool(view.scope,string(name)) do return mcp_tool_result(id,"scope_missing",true)
 	args.include_configuration=mcp.scope_allows_tool(view.scope,"chains.configure")

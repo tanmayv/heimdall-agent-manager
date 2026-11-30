@@ -23,13 +23,13 @@ test_catalog_model_pages_bind_owner_bridge_agent_profile :: proc(t:^testing.T) {
 	}
 	testing.expect_value(t,count,205)
 	a.model_cursor=first_cursor
-	_,_,foreign_owner:=catalog_models_page("foreign",a,"work",models,true);testing.expect_value(t,foreign_owner,"invalid_arguments")
+	_,_,foreign_owner:=catalog_models_page("foreign",a,"work",models,true);testing.expect_value(t,foreign_owner,"invalid_arguments: model_cursor is invalid")
 	for field in 0..<3 {
 		bad:=a;profile:="work"
 		if field==0 do bad.bridge_id="brg_other"
 		if field==1 do bad.agent_id="agt_other"
 		if field==2 do profile="other"
-		_,_,code:=catalog_models_page("owner",bad,profile,models,true);testing.expect_value(t,code,"invalid_arguments")
+		_,_,code:=catalog_models_page("owner",bad,profile,models,true);testing.expect_value(t,code,"invalid_arguments: model_cursor is invalid")
 	}
 }
 

@@ -974,7 +974,7 @@ cancel_task :: proc(svc: ^Service, task: domain.Task, actor: Actor, reason: stri
 	if fresh.workflow_run_id != "" { _, _ = end_uow(svc, &u, false); return domain.domain_error(.Conflict, "cancel the owning workflow run", `{"code":"workflow_task_managed"}`) }
 	if fresh.state == .Done {
 		merge := task_merge_status(svc, fresh)
-		if merge.state == "none" || merge.state == "merged" { _, _ = end_uow(svc, &u, false); return domain.domain_error(.Conflict, "task already completed; reopen it explicitly") }
+		if merge.state == "none" || merge.state == "merged" { _, _ = end_uow(svc, &u, false); return domain.domain_error(.Conflict, "task already completed; reopen it explicitly", `{"code":"task_terminal"}`) }
 	}
 	if fresh.state == .Cancelled { _, _ = end_uow(svc, &u, true); return {} }
 	if strings.trim_space(reason) == "" { _, _ = end_uow(svc, &u, false); return domain.domain_error(.Validation_Failed, "cancellation reason is required") }

@@ -30,19 +30,49 @@ mcp_task_error :: proc(err:domain.Domain_Error)->string {
 		// Chain completion refusals name what to refresh or resolve; a managed
 		// runtime names where it is edited (fleet.apply).
 		for code in ([]string{"work_changed","chain_incomplete","fleet_runtime_managed"}) {
-			if strings.contains(err.details_json,strings.concatenate({`"code":"`,code,`"`},context.temp_allocator)) do return code
+			if mcp_error_has_code(err.details_json,code) do return code
 		}
-		return "conflict"
+		return mcp_conflict(err.details_json)
 	case .Bridge_Offline:return "bridge_offline"
 	case .Provider_Unavailable:return "provider_unavailable"
 	case .Validation_Failed,.Unprocessable_Entity:
 		// Agent-id assignment refusals name their fix (REQ-SCHED-3/4/8).
-		for code in ([]string{"assignee_required","reviewer_is_assignee","review_roles_removed","fleet_roles_removed"}) {
-			if strings.contains(err.details_json,strings.concatenate({`"code":"`,code,`"`},context.temp_allocator)) do return code
+		for code in ([]string{"assignee_required","reviewer_is_assignee","review_roles_removed","fleet_roles_removed","brief_incomplete","memory_not_editable"}) {
+			if mcp_error_has_code(err.details_json,code) do return code
 		}
+		if mcp_error_has_code(err.details_json,"dependency_cycle") do return "conflict: dependency_cycle"
 		return "invalid_arguments"
 	case:return "request_failed"
 	}
+}
+mcp_error_has_code :: proc(details,code:string)->bool {
+	return strings.contains(details,strings.concatenate({`"code":"`,code,`"`},context.temp_allocator))
+}
+// Why native refused a conflicting edit, as fixed codes only: native messages and
+// details can hold titles, ids or other private text and are never forwarded.
+MCP_CONFLICT_REASONS := [?]string{
+	"task_leased","task_draft","chain_draft","chain_inactive","already_published","invalid_transition","dependency_cycle",
+	"work_already_started","output_already_consumed","task_terminal","task_not_terminal","task_not_blocked","task_held","workflow_task_managed",
+}
+mcp_conflict :: proc(details:string)->string {
+	for code in MCP_CONFLICT_REASONS do if mcp_error_has_code(details,code) {
+		if code!="task_leased" do return strings.concatenate({"conflict: ",code},context.temp_allocator)
+		out:=strings.builder_make(context.temp_allocator)
+		strings.write_string(&out,"conflict: task_leased")
+		leased:struct {fields:[]string}
+		_=json.unmarshal_string(details,&leased,.JSON,context.temp_allocator)
+		// Native field names, as this tool's argument names.
+		separator:=" ("
+		for pair in ([][2]string{{"title","title"},{"description","description"},{"brief.assignee","assignee_agent_id"},{"brief.reviewers","reviewers"},{"bridge_id","bridge_id"}}) {
+			for field in leased.fields do if field==pair[0] {
+				strings.write_string(&out,separator);strings.write_string(&out,pair[1]);separator=", "
+				break
+			}
+		}
+		if separator==", " do strings.write_byte(&out,')')
+		return strings.to_string(out)
+	}
+	return "conflict"
 }
 
 // The shared runtime of an agent on a bridge with Fleet settings; found=false on
@@ -195,6 +225,8 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 	reviewers:=command.create.reviewer_agent_ids
 	if command.tool=="tasks.update" do reviewers=command.update.reviewer_agent_ids
 	for reviewer in reviewers {
+		// The connected user as reviewer; native turns on requires_user_approval.
+		if reviewer==tv2.REVIEWER_USER do continue
 		a,exists,aerr:=iface.agent_get(&g.repos.agents,reviewer)
 		if !strings.has_prefix(reviewer,"agt_") || !exists || aerr.code!=.None || string(a.owner_user_id)!=view.owner do return "","not_found"
 	}
@@ -280,8 +312,9 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 			ok=true
 		case "caps":
 			// Chain cap (REQ-SCHED-34); the service validates the ranges.
-			if !command.caps.has_max_parallel && !command.caps.has_review_reserve do return "","invalid_arguments"
+			if !command.caps.has_max_parallel && !command.caps.has_review_reserve do return "","invalid_arguments: max_parallel or review_reserve is required"
 			_,ok,operation_err=tc.update_chain(&chains,principal,chain.chain_id,command.caps)
+			if operation_err.code==.Validation_Failed do return "","invalid_arguments: max_parallel or review_reserve is invalid"
 		case:return "","invalid_arguments"
 		}
 		id=string(chain.chain_id)

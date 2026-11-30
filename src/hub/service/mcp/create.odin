@@ -9,6 +9,7 @@ import vault "odin_test:lib/vault"
 Control_Create_Proc :: proc(ctx:rawptr,raw:string,view:Access_View,args:Control_Arguments,title,description:string)->(chain_id,instance_id,error:string)
 
 control_coordinator_arguments_ok :: proc(args:Control_Arguments)->bool {
-	return strings.has_prefix(args.coordinator_agent_id,"agt_") && len(args.coordinator_agent_id)>4 && len(args.coordinator_agent_id)<=256 && vault.valid_id_value(args.coordinator_agent_id) &&
-		strings.has_prefix(args.bridge_id,"brg_") && len(args.bridge_id)>4 && len(args.bridge_id)<=256 && vault.valid_id_value(args.bridge_id)
+	return control_coordinator_id_ok(args.coordinator_agent_id) && control_bridge_id_ok(args.bridge_id)
 }
+control_coordinator_id_ok :: proc(id:string)->bool {return strings.has_prefix(id,"agt_") && len(id)>4 && len(id)<=256 && vault.valid_id_value(id)}
+control_bridge_id_ok :: proc(id:string)->bool {return strings.has_prefix(id,"brg_") && len(id)>4 && len(id)<=256 && vault.valid_id_value(id)}

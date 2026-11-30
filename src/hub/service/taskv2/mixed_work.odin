@@ -20,7 +20,7 @@ work_control_chain :: proc(svc: ^Service, owner: domain.User_ID, actor: Actor, c
 		authorized = is_coordinator(svc, chain, actor.id)
 	}
 	if !authorized do return {}, false, domain.domain_error(.Forbidden, "chain owner or coordinator required")
-	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active")
+	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active", `{"code":"chain_inactive"}`)
 
 	return chain, true, domain.Domain_Error{}
 }
@@ -34,7 +34,7 @@ work_task_write_chain :: proc(svc: ^Service, owner: domain.User_ID, actor: Actor
 	if !ok do return {}, false, err
 	if chain.owner_user_id != owner do return {}, false, domain.domain_error(.Not_Found, "chain not found")
 	if !task_write_actor_authorized(svc, chain, actor) do return {}, false, domain.domain_error(.Forbidden, "chain owner or an agent of the chain's owner required")
-	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active")
+	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active", `{"code":"chain_inactive"}`)
 	return chain, true, domain.Domain_Error{}
 }
 
@@ -131,7 +131,7 @@ work_dependency_add_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User_ID
 		}
 	}
 	if consumer.started do return {}, false, domain.domain_error(.Conflict, "cannot change the input contract of started work", `{"code":"work_already_started"}`)
-	if dependent == prerequisite do return {}, false, domain.domain_error(.Validation_Failed, "work cannot depend on itself")
+	if dependent == prerequisite do return {}, false, domain.domain_error(.Validation_Failed, "work cannot depend on itself", `{"code":"dependency_cycle"}`)
 	result, saved, serr := iface.taskchain_insert_work_dependency(svc.repo, domain.Work_Dependency{
 		dependency_id = platform.generate_id(svc.ids, "wdep_"), chain_id = chain_id, owner_user_id = owner,
 		dependent = dependent, prerequisite = prerequisite, created_by_kind = work_actor_kind(actor),

@@ -18,7 +18,7 @@ import project "odin_test:hub/service/project"
 import issue "odin_test:hub/service/issue"
 
 Control_Service :: struct {chains:^tc.Taskchain_Service,agents:^agent.Agent_Service,providers:^provider.Provider_Service,bridges:^iface.Bridge_Repository,content:^content.Content_Service,projects:^project.Project_Service,issues:^issue.Issue_Service,resource_ctx:rawptr,resource_page:iface.Resource_Page_Proc}
-Control_Arguments :: struct {chain_id,title,description,cursor,catalog_cursor,task_id,request_id,body,state,assignee_agent_id,comment_cursor:string,coordinator_agent_id,bridge_id,project_id,provider,provider_profile,model:string,limit,timeout_ms,comment_limit:int,task_write:Task_Tool_Arguments,catalog:Catalog_Arguments,runtime:Runtime_Arguments,fleet:Fleet_Arguments,resource:Resource_Arguments,include_configuration,include_comments:bool}
+Control_Arguments :: struct {chain_id,title,description,cursor,catalog_cursor,task_id,request_id,body,state,assignee_agent_id,comment_cursor:string,coordinator_agent_id,bridge_id,project_id,provider,provider_profile,model:string,limit,timeout_ms,comment_limit:int,task_write:Task_Tool_Arguments,catalog:Catalog_Arguments,runtime:Runtime_Arguments,fleet:Fleet_Arguments,resource:Resource_Arguments,include_configuration,include_comments:bool,refusal:string}
 Control_Data :: vault.Control_Data
 control_auth :: proc(owner:string)->contracts.Auth_Context {return {kind=.Internal_User,user_id=owner}}
 control_chain_status :: proc(c:domain.Task_Chain)->string {
@@ -53,7 +53,7 @@ control_read :: proc(s:^Control_Service,owner,name:string,args:Control_Arguments
 		start:=0
 		if args.cursor!="" {
 			value,ok:=strconv.parse_int(args.cursor)
-			if !ok || value<0 || value>len(all) do return {},"invalid_arguments"
+			if !ok || value<0 || value>len(all) do return {},"invalid_arguments: cursor is invalid"
 			start=value
 		}
 		stop:=min(len(all),start+limit)

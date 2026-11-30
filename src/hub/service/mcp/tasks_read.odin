@@ -23,7 +23,7 @@ control_read_tasks :: proc(s:^Control_Service,owner,name:string,args:Control_Arg
 		all,terr:=tc.list_tasks(s.chains,principal,chain.chain_id)
 		if terr.code!=.None do return {},"request_failed"
 		cursor,valid:=task_cursor(owner,"tasks",args,args.cursor)
-		if !valid do return {},"invalid_arguments"
+		if !valid do return {},"invalid_arguments: cursor is invalid"
 		slice.sort_by(all,proc(a,b:domain.Task)->bool {if a.created_at!=b.created_at do return a.created_at<b.created_at;return string(a.task_id)<string(b.task_id)})
 		limit:=args.limit;if limit==0 do limit=50
 		selected:=make([dynamic]domain.Task,context.temp_allocator)
