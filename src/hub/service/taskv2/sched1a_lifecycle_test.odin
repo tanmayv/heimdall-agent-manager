@@ -634,9 +634,8 @@ test_sched1a_row19_reconnect_after_disconnect_stops_unreachable_orphans :: proc(
 }
 
 // Spec SCHED 12 (bridge offline): the grace timer fires while the bridge is
-// offline. Since 64aea49f fire_idle_ttl skips only an Exited or never-started
-// process, so the unreachable-but-alive reviewer gets its stop intent at fire
-// time (user decision 2026-11-28, T2), and the stop is delivered on reconnect.
+// offline (the instance reads `unreachable`, nothing can be sent), and the
+// stop is delivered on reconnect.
 @(test)
 test_sched1a_grace_timer_while_offline_stops_on_reconnect :: proc(t: ^testing.T) {
 	fx, log, ok := lease_fixture(t, "s1a_offline")
@@ -651,7 +650,7 @@ test_sched1a_grace_timer_while_offline_stops_on_reconnect :: proc(t: ^testing.T)
 	fixture_advance(fx, 121)
 	wake_log_reset(log)
 	_ = fire_due(&fx.svc, now_ms(&fx.clock))
-	testing.expect(t, wake_log_has_stop(log, "inst_r1"), "the stop intent is issued while the bridge is offline")
+	testing.expect(t, !wake_log_has_stop(log, "inst_r1"), "no stop while the bridge is offline")
 	_, armed := s1a_idle_timer(&fx.svc, "inst_r1")
 	testing.expect(t, !armed, "the timer has fired")
 	testing.expect_value(t, s1a_inst(fx, "inst_r1").idle_since, since)
