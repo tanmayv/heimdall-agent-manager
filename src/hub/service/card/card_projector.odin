@@ -26,8 +26,10 @@ import jsonx "odin_test:lib/jsonx"
 //   message_options  crd_msg_<agent_instance_id> the latest standalone chat question
 //
 // The taskchain and content services report writes through
-// contracts.Attention_Notifier (see init_attention); a periodic reconciliation
-// (reconcile_attention) repairs anything a notification missed.
+// contracts.Attention_Notifier (see init_attention). Triggers also mark every
+// changed source (migration 286) and a committed projection clears its mark, so
+// the periodic recheck (reconcile_attention_changed) finds exactly what a
+// notification missed. A daily full check (reconcile_attention) backs both.
 //
 // CONSISTENCY. A projection never trusts its caller: it takes only ids, re-reads
 // the CURRENT source and computes the card from that. Projections are serialized
@@ -63,7 +65,9 @@ ATTENTION_CAS_ATTEMPTS :: 4
 // attention deck shows (wired to the live attention_changed event).
 Card_Changed_Hook :: struct {
 	ctx:     rawptr,
-	changed: proc(ctx: rawptr, owner_user_id: string, kind: string),
+	changed: proc(ctx: rawptr, owner_user_id: string, kind: string, card_id: string),
+	// The owner's latest announced version (see events.Attention_Debouncer).
+	version: proc(ctx: rawptr, owner_user_id: string) -> (epoch: string, version: u64),
 }
 
 // init_attention wires the projector: it needs the attention repository and
@@ -88,7 +92,7 @@ attention_notifier_proc :: proc(ctx: rawptr, owner_user_id: string, source_kind:
 	case contracts.ATTENTION_SOURCE_ASSIGNMENT:
 		c, found, _ := iface.card_get(s.cards, domain.Card_ID(source_id))
 		kind := c.kind if found else ATTENTION_KIND_AGENT_BLOCKER
-		notify_card_changed(s, domain.User_ID(owner_user_id), kind)
+		notify_card_changed(s, domain.User_ID(owner_user_id), kind, domain.Card_ID(source_id))
 		return
 	case:
 		return
@@ -151,16 +155,29 @@ project_attention_in_uow :: proc(s: ^Card_Service, owner: domain.User_ID, id: st
 	}
 	if !ok do return false, err
 	if opened {
+		// The source was read under this transaction's write lock, so whatever
+		// marked it is now reflected. A rollback keeps the mark for the recheck.
+		if err = iface.attention_clear_mark(s.attention_repo, {owner, attention_mark_kind(kind), id}); err.code != .None do return false, err
 		opened = false // COMMIT consumes the UoW even on failure.
 		if committed, commit_err := iface.unit_of_work_commit(&uow); !committed do return false, commit_err
 	}
 	return true, {}
 }
 
+attention_mark_kind :: proc(kind: Attention_Projection_Kind) -> string {
+	switch kind {
+	case .Task:    return contracts.ATTENTION_SOURCE_TASK
+	case .Message: return contracts.ATTENTION_SOURCE_AGENT_MESSAGE
+	case .Memory:  return contracts.ATTENTION_SOURCE_MEMORY
+	}
+	return ""
+}
+
 Projection_Changed_Effect :: struct {
 	s: ^Card_Service,
 	owner: string,
 	kind: string,
+	card_id: string,
 }
 
 projection_changed_discard :: proc(ctx: rawptr) {
@@ -168,20 +185,21 @@ projection_changed_discard :: proc(ctx: rawptr) {
 	heap := runtime.default_allocator()
 	delete(e.owner, heap)
 	delete(e.kind, heap)
+	delete(e.card_id, heap)
 	free(e, heap)
 }
 
 projection_changed_run :: proc(ctx: rawptr) {
 	e := (^Projection_Changed_Effect)(ctx)
 	defer projection_changed_discard(ctx)
-	notify_card_changed(e.s, domain.User_ID(e.owner), e.kind)
+	notify_card_changed(e.s, domain.User_ID(e.owner), e.kind, domain.Card_ID(e.card_id))
 }
 
-notify_projection_changed :: proc(s: ^Card_Service, uow: ^iface.Unit_Of_Work, owner: domain.User_ID, kind: string) {
+notify_projection_changed :: proc(s: ^Card_Service, uow: ^iface.Unit_Of_Work, owner: domain.User_ID, kind: string, card_id: domain.Card_ID) {
 	if s.card_changed.changed == nil do return
 	heap := runtime.default_allocator()
 	e := new(Projection_Changed_Effect, heap)
-	e^ = {s=s, owner=strings.clone(string(owner), heap), kind=strings.clone(kind, heap)}
+	e^ = {s=s, owner=strings.clone(string(owner), heap), kind=strings.clone(kind, heap), card_id=strings.clone(string(card_id), heap)}
 	// Nested projections notify only after the caller outer UoW commits; a
 	// rollback discards the heap-owned effect without publishing stale cards.
 	if iface.unit_of_work_after_commit(uow, {ctx=e, run=projection_changed_run, discard=projection_changed_discard}) do return
@@ -628,7 +646,7 @@ apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid:
 			inserted, err := iface.attention_card_insert_if_absent(s.attention_repo, card)
 			if err.code != .None do return false, err
 			if inserted {
-				notify_projection_changed(s, uow, owner, card.kind)
+				notify_projection_changed(s, uow, owner, card.kind, cid)
 				return true, domain.Domain_Error{}
 			}
 			continue // someone inserted it first: re-read and reconcile
@@ -647,7 +665,7 @@ apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid:
 		changed, err := iface.attention_card_compare_and_set(s.attention_repo, next, existing.status, existing.source_marker)
 		if err.code != .None do return false, err
 		if changed {
-			notify_projection_changed(s, uow, owner, next.kind)
+			notify_projection_changed(s, uow, owner, next.kind, cid)
 			return true, domain.Domain_Error{}
 		}
 	}
@@ -707,9 +725,9 @@ attention_card_differs :: proc(a, b: domain.Card) -> bool {
 		a.source_marker != b.source_marker
 }
 
-notify_card_changed :: proc(s: ^Card_Service, owner: domain.User_ID, kind: string) {
+notify_card_changed :: proc(s: ^Card_Service, owner: domain.User_ID, kind: string, card_id: domain.Card_ID) {
 	if s == nil || s.card_changed.changed == nil do return
-	s.card_changed.changed(s.card_changed.ctx, string(owner), kind)
+	s.card_changed.changed(s.card_changed.ctx, string(owner), kind, string(card_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -726,9 +744,80 @@ Attention_Reconcile_Stats :: struct {
 	last_failure_code: domain.Error_Code,
 }
 
-// reconcile_attention re-projects, for every owner, each source that currently
-// qualifies (creating missing cards) and each live card (retiring stale ones).
-// Run at hub startup and periodically; it repairs any missed notification.
+ATTENTION_MARKS_PAGE :: 200
+
+// reconcile_attention_changed re-projects only sources marked as changed (the
+// marks a lost notification or a failed projection left behind) and proposals
+// that expired. Its cost follows changes, not the number of cards or sources.
+reconcile_attention_changed :: proc(s: ^Card_Service) -> Attention_Reconcile_Stats {
+	stats: Attention_Reconcile_Stats
+	if s == nil || s.attention_repo == nil do return stats
+	page_arena, cursor_arena: virtual.Arena
+	if virtual.arena_init_growing(&page_arena) != nil || virtual.arena_init_growing(&cursor_arena) != nil {
+		virtual.arena_destroy(&page_arena)
+		reconcile_failed(&stats, "sweep arena", {})
+		return stats
+	}
+	defer virtual.arena_destroy(&page_arena)
+	defer virtual.arena_destroy(&cursor_arena)
+	context.allocator = virtual.arena_allocator(&page_arena)
+	context.temp_allocator = context.allocator
+
+	// Paging moves past a source that keeps failing; it is retried next time.
+	after: iface.Attention_Source_Mark
+	for {
+		marks, err := iface.attention_list_marks(s.attention_repo, after, ATTENTION_MARKS_PAGE)
+		if err.code != .None {
+			reconcile_failed(&stats, "list changed sources", err)
+			break
+		}
+		reproject_sources(s, marks, &stats)
+		if len(marks) < ATTENTION_MARKS_PAGE do break
+		last := marks[len(marks) - 1]
+		virtual.arena_free_all(&cursor_arena)
+		keep := virtual.arena_allocator(&cursor_arena)
+		after = {domain.User_ID(strings.clone(string(last.owner), keep)), strings.clone(last.kind, keep), strings.clone(last.id, keep)}
+		virtual.arena_free_all(&page_arena)
+	}
+	virtual.arena_free_all(&page_arena)
+	expired, exp_err := iface.attention_list_expired_memories(s.attention_repo, platform.clock_now(s.clock))
+	if exp_err.code != .None {
+		reconcile_failed(&stats, "list expired proposals", exp_err)
+	} else {
+		reproject_sources(s, expired, &stats)
+	}
+	return stats
+}
+
+@(private = "file")
+reproject_sources :: proc(s: ^Card_Service, sources: []iface.Attention_Source_Mark, stats: ^Attention_Reconcile_Stats) {
+	for m in sources {
+		ok: bool
+		err: domain.Domain_Error
+		switch m.kind {
+		case contracts.ATTENTION_SOURCE_TASK:          ok, err = project_task_card(s, m.owner, domain.Task_ID(m.id))
+		case contracts.ATTENTION_SOURCE_AGENT_MESSAGE: ok, err = project_message_card(s, m.owner, m.id)
+		case contracts.ATTENTION_SOURCE_MEMORY:        ok, err = project_memory_card(s, m.owner, m.id)
+		}
+		if ok {
+			stats.projected += 1
+		} else {
+			reconcile_failed(stats, "projection", err)
+		}
+	}
+}
+
+// what is always a literal: it outlives the sweep's arena.
+@(private = "file")
+reconcile_failed :: proc(stats: ^Attention_Reconcile_Stats, what: string, err: domain.Domain_Error) {
+	stats.failed += 1
+	stats.last_failure = what
+	stats.last_failure_code = err.code
+}
+
+// reconcile_attention is the full check: every source that currently qualifies,
+// for every owner (creating missing cards), and every live card (retiring stale
+// ones). Run at hub startup and daily, for what no mark covers.
 reconcile_attention :: proc(s: ^Card_Service) -> Attention_Reconcile_Stats {
 	stats: Attention_Reconcile_Stats
 	if s == nil || s.attention_repo == nil do return stats
@@ -738,8 +827,7 @@ reconcile_attention :: proc(s: ^Card_Service) -> Attention_Reconcile_Stats {
 	// never frees memory that belongs to its caller's temp allocator.
 	sweep_arena: virtual.Arena
 	if virtual.arena_init_growing(&sweep_arena) != nil {
-		stats.failed += 1
-		stats.last_failure = "sweep arena"
+		reconcile_failed(&stats, "sweep arena", {})
 		return stats
 	}
 	defer virtual.arena_destroy(&sweep_arena)
@@ -748,9 +836,7 @@ reconcile_attention :: proc(s: ^Card_Service) -> Attention_Reconcile_Stats {
 
 	owners_tmp, err := iface.attention_list_owners(s.attention_repo)
 	if err.code != .None {
-		stats.failed += 1
-		stats.last_failure = "list owners"
-		stats.last_failure_code = err.code
+		reconcile_failed(&stats, "list owners", err)
 		return stats
 	}
 	owners := make([]string, len(owners_tmp), runtime.heap_allocator())
@@ -773,20 +859,13 @@ reconcile_attention_owner :: proc(s: ^Card_Service, owner: domain.User_ID, stats
 		if ok {
 			stats.projected += 1
 		} else {
-			stats.failed += 1
-			stats.last_failure = "projection"
-			stats.last_failure_code = err.code
+			reconcile_failed(stats, "projection", err)
 		}
-	}
-	query_failed :: proc(stats: ^Attention_Reconcile_Stats, what: string, err: domain.Domain_Error) {
-		stats.failed += 1
-		stats.last_failure = what // always a literal at the call sites below
-		stats.last_failure_code = err.code
 	}
 
 	task_ids, task_err := iface.attention_list_validation_task_ids(s.attention_repo, owner)
 	if task_err.code != .None {
-		query_failed(stats, "list validation tasks", task_err)
+		reconcile_failed(stats, "list validation tasks", task_err)
 	} else {
 		for id in task_ids {
 			ok, err := project_task_card(s, owner, id)
@@ -795,7 +874,7 @@ reconcile_attention_owner :: proc(s: ^Card_Service, owner: domain.User_ID, stats
 	}
 	live_tasks, live_task_err := iface.attention_list_live_cards(s.attention_repo, owner, domain.CARD_PROVIDER_TASK_VALIDATION)
 	if live_task_err.code != .None {
-		query_failed(stats, "list live task cards", live_task_err)
+		reconcile_failed(stats, "list live task cards", live_task_err)
 	} else {
 		for c in live_tasks {
 			id := string(c.card_id)
@@ -806,7 +885,7 @@ reconcile_attention_owner :: proc(s: ^Card_Service, owner: domain.User_ID, stats
 	}
 	live_placements, placement_err := iface.attention_list_live_cards(s.attention_repo, owner, CARD_PROVIDER_TASK_PLACEMENT)
 	if placement_err.code != .None {
-		query_failed(stats, "list placement cards", placement_err)
+		reconcile_failed(stats, "list placement cards", placement_err)
 	} else {
 		for c in live_placements {
 			id := placement_task_id_from_card(c.card_id)
@@ -818,7 +897,7 @@ reconcile_attention_owner :: proc(s: ^Card_Service, owner: domain.User_ID, stats
 
 	instance_ids, inst_err := iface.attention_list_actionable_instance_ids(s.attention_repo, owner)
 	if inst_err.code != .None {
-		query_failed(stats, "list actionable instances", inst_err)
+		reconcile_failed(stats, "list actionable instances", inst_err)
 	} else {
 		for id in instance_ids {
 			ok, err := project_message_card(s, owner, id)
@@ -827,7 +906,7 @@ reconcile_attention_owner :: proc(s: ^Card_Service, owner: domain.User_ID, stats
 	}
 	memory_ids, mem_err := iface.attention_list_pending_memory_ids(s.attention_repo, owner)
 	if mem_err.code != .None {
-		query_failed(stats, "list pending memories", mem_err)
+		reconcile_failed(stats, "list pending memories", mem_err)
 	} else {
 		for id in memory_ids {
 			ok, err := project_memory_card(s, owner, id)
@@ -837,7 +916,7 @@ reconcile_attention_owner :: proc(s: ^Card_Service, owner: domain.User_ID, stats
 	// Also retires expired proposals (the expiry itself writes nothing).
 	live_mems, live_mem_err := iface.attention_list_live_cards(s.attention_repo, owner, domain.CARD_PROVIDER_MEMORY_PROPOSAL)
 	if live_mem_err.code != .None {
-		query_failed(stats, "list live memory cards", live_mem_err)
+		reconcile_failed(stats, "list live memory cards", live_mem_err)
 	} else {
 		for c in live_mems {
 			id := string(c.card_id)
@@ -849,7 +928,7 @@ reconcile_attention_owner :: proc(s: ^Card_Service, owner: domain.User_ID, stats
 
 	live_msgs, live_msg_err := iface.attention_list_live_cards(s.attention_repo, owner, domain.CARD_PROVIDER_MESSAGE_OPTIONS)
 	if live_msg_err.code != .None {
-		query_failed(stats, "list live message cards", live_msg_err)
+		reconcile_failed(stats, "list live message cards", live_msg_err)
 	} else {
 		for c in live_msgs {
 			id := string(c.card_id)

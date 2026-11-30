@@ -138,9 +138,25 @@ blocker_canonical_json :: proc(obj: json.Object, agent_instance_id: string) -> (
 	}, true
 }
 
+// agent_blocker_card_id is a live blocker's id as an attention item (temp).
+agent_blocker_card_id :: proc(blocker_id: string) -> string {
+	return strings.concatenate({"blk:", blocker_id}, context.temp_allocator)
+}
+
+// blockers_missing_from appends the ids of `from` that `other` lacks or shows
+// differently (temp clones).
+@(private = "file")
+blockers_missing_from :: proc(out: ^[dynamic]string, from, other: []Agent_Blocker) {
+	next: for b in from {
+		for o in other do if o.blocker_id == b.blocker_id && o.json == b.json do continue next
+		for id in out do if id == b.blocker_id do continue next
+		append(out, strings.clone(b.blocker_id, context.temp_allocator))
+	}
+}
+
 // blockers_publish emits resource_changed(agent_instance, id, agent_blockers_changed).
 @(private = "file")
-blockers_publish :: proc(service: ^Agent_Service, owner, instance_id: string, revision: i64, count: int) {
+blockers_publish :: proc(service: ^Agent_Service, owner, instance_id: string, revision: i64, count: int, changed_ids: []string) {
 	if owner == "" do return
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "{\"agent_instance_id\":\""); contracts.write_json_string(&b, instance_id)
@@ -152,7 +168,8 @@ blockers_publish :: proc(service: ^Agent_Service, owner, instance_id: string, re
 		sync.mutex_unlock(&service.blockers.mutex)
 	}
 	if service.event_bus != nil do events.publish_resource_changed(service.event_bus, owner, "agent_instance", instance_id, AGENT_BLOCKERS_REALTIME_CHANGE, summary)
-	if service.blockers.attention != nil do events.attention_debouncer_note(service.blockers.attention, owner, AGENT_BLOCKER_ATTENTION_KIND)
+	// Only blockers whose content changed: a new revision alone changes no item.
+	for id in changed_ids do events.attention_debouncer_note(service.blockers.attention, owner, AGENT_BLOCKER_ATTENTION_KIND, agent_blocker_card_id(id))
 }
 
 // apply_bridge_blockers_snapshot replaces an instance's blockers with the
@@ -200,6 +217,9 @@ apply_bridge_blockers_snapshot :: proc(service: ^Agent_Service, bridge_id, text:
 		}
 	}
 	owner := string(inst.owner_user_id)
+	changed_ids := make([dynamic]string, context.temp_allocator)
+	blockers_missing_from(&changed_ids, fresh[:], old.blockers[:])
+	blockers_missing_from(&changed_ids, old.blockers[:], fresh[:])
 	if had {
 		key, _ := delete_key(&service.blockers.entries, instance_id)
 		blocker_entry_destroy(&old)
@@ -218,7 +238,7 @@ apply_bridge_blockers_snapshot :: proc(service: ^Agent_Service, bridge_id, text:
 	}
 	count := len(fresh)
 	sync.mutex_unlock(&service.blockers.mutex)
-	if changed do blockers_publish(service, owner, instance_id, revision, count)
+	if changed do blockers_publish(service, owner, instance_id, revision, count, changed_ids[:])
 	return true
 }
 
@@ -228,7 +248,9 @@ clear_instance_blockers :: proc(service: ^Agent_Service, instance_id: string) ->
 	sync.mutex_lock(&service.blockers.mutex)
 	entry, had := service.blockers.entries[instance_id]
 	owner, revision := "", i64(0)
+	removed := make([dynamic]string, context.temp_allocator)
 	if had {
+		blockers_missing_from(&removed, entry.blockers[:], nil)
 		owner = strings.clone(entry.owner_user_id, context.temp_allocator)
 		revision = entry.revision
 		key, _ := delete_key(&service.blockers.entries, instance_id)
@@ -236,7 +258,7 @@ clear_instance_blockers :: proc(service: ^Agent_Service, instance_id: string) ->
 		delete(key, blockers_allocator())
 	}
 	sync.mutex_unlock(&service.blockers.mutex)
-	if had do blockers_publish(service, owner, instance_id, revision + 1, 0)
+	if had do blockers_publish(service, owner, instance_id, revision + 1, 0, removed[:])
 	return had
 }
 

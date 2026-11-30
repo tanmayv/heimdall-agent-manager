@@ -695,7 +695,7 @@ list_cards :: proc(s: ^Card_Service, auth: contracts.Auth_Context, filter: Card_
 				// user's decision: resolved, so a changed source can bring it back.
 				_, _ = iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now)
 				card.status = domain.CARD_STATUS_RESOLVED
-				notify_card_changed(s, owner, card.kind)
+				notify_card_changed(s, owner, card.kind, card.card_id)
 				continue
 			}
 		}
@@ -725,7 +725,7 @@ update_card_status :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: d
 
 	card.status = status
 	card.updated_at = now
-	notify_card_changed(s, card.owner_user_id, card.kind)
+	notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
 	return card, true, domain.Domain_Error{}
 }
 
@@ -836,7 +836,7 @@ check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card, retire_stale 
 		if guard_ok do guard_reason = "this legacy card is no longer supported"
 		if retire_stale {
 			now := platform.clock_now(s.clock)
-			if changed, _ := iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now); changed do notify_card_changed(s, card.owner_user_id, card.kind)
+			if changed, _ := iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now); changed do notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
 		}
 		return domain.Task{}, false, domain.domain_error(.Conflict, fmt.tprintf("card precondition changed: %s", guard_reason))
 	}
@@ -931,7 +931,7 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	if !guard_ok {
 		now := platform.clock_now(s.clock)
 		_, _ = iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now)
-		notify_card_changed(s, card.owner_user_id, card.kind)
+		notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card precondition changed: %s", guard_reason))
 	}
 
@@ -1339,7 +1339,7 @@ mark_card_accepted :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Card,
 			saved.status = domain.CARD_STATUS_ACCEPTED
 			saved.updated_at = now
 		}
-		notify_card_changed(s, saved.owner_user_id, saved.kind)
+		notify_card_changed(s, saved.owner_user_id, saved.kind, saved.card_id)
 		return saved, true, domain.Domain_Error{}
 	}
 	// With the projector wired, accept is a compare-and-set against the source
@@ -1359,7 +1359,7 @@ mark_card_accepted :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Card,
 		changed, err := iface.attention_card_compare_and_set(s.attention_repo, next, fresh.status, fresh.source_marker)
 		if err.code != .None do return domain.Card{}, false, err
 		if changed {
-			notify_card_changed(s, next.owner_user_id, next.kind)
+			notify_card_changed(s, next.owner_user_id, next.kind, next.card_id)
 			return next, true, domain.Domain_Error{}
 		}
 	}
@@ -1371,7 +1371,7 @@ mark_card_accepted :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Card,
 // notify_card_changed (here, the status/accept/delete paths, the projector and
 // guard retirement), which drives the live attention_changed event.
 notify_written :: proc(s: ^Card_Service, card: domain.Card, ok: bool, err: domain.Domain_Error) -> (domain.Card, bool, domain.Domain_Error) {
-	if ok do notify_card_changed(s, card.owner_user_id, card.kind)
+	if ok do notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
 	return card, ok, err
 }
 
@@ -1431,6 +1431,6 @@ delete_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	if !ok do return false, err
 
 	deleted, del_err := iface.card_delete(s.cards, id)
-	if deleted do notify_card_changed(s, card.owner_user_id, card.kind)
+	if deleted do notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
 	return deleted, del_err
 }

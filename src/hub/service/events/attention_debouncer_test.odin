@@ -1,6 +1,7 @@
 package events
 
 import "base:runtime"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:sync"
@@ -24,6 +25,37 @@ attention_record :: proc(ctx: rawptr, owner, event_json: string) {
 	append(&r.events, strings.clone(event_json, runtime.heap_allocator()))
 }
 
+attention_test_event :: proc(epoch, kinds: string, from, version: int, cards: string) -> string {
+	return strings.concatenate({`{"type":"attention_changed","kinds":`, kinds, `,"epoch":"`, epoch, `","from":`, fmt.tprint(from), `,"version":`, fmt.tprint(version), cards, "}"}, context.temp_allocator)
+}
+
+@(test)
+test_attention_debouncer_drops_the_list_when_it_cannot_name_every_card :: proc(t: ^testing.T) {
+	rec: Attention_Recorder
+	defer {
+		for s in rec.owners do delete(s, runtime.heap_allocator())
+		for s in rec.events do delete(s, runtime.heap_allocator())
+		delete(rec.owners); delete(rec.events)
+	}
+	d: Attention_Debouncer
+	init_attention_debouncer(&d, nil, 80 * time.Millisecond)
+	defer attention_debouncer_destroy(&d)
+	d.publish = attention_record
+	d.publish_ctx = &rec
+	for i in 0 ..= ATTENTION_EVENT_MAX_CARDS do attention_debouncer_note(&d, "many", "task", fmt.tprintf("crd_%d", i))
+	attention_debouncer_note(&d, "odd", "agent_blocker", "blk:ok-1")
+	attention_debouncer_note(&d, "odd", "agent_blocker", `blk:a,b"`)
+	time.sleep(400 * time.Millisecond)
+	sync.mutex_lock(&rec.mutex)
+	defer sync.mutex_unlock(&rec.mutex)
+	testing.expect_value(t, len(rec.events), 2)
+	for owner, i in rec.owners {
+		kinds, version := `["task"]`, ATTENTION_EVENT_MAX_CARDS + 1
+		if owner == "odd" do kinds, version = `["agent_blocker"]`, 2
+		testing.expect_value(t, rec.events[i], attention_test_event(d.epoch, kinds, 0, version, ""))
+	}
+}
+
 @(test)
 test_attention_debouncer_coalesces_per_owner :: proc(t: ^testing.T) {
 	rec: Attention_Recorder
@@ -34,15 +66,15 @@ test_attention_debouncer_coalesces_per_owner :: proc(t: ^testing.T) {
 	}
 	d: Attention_Debouncer
 	init_attention_debouncer(&d, nil, 80 * time.Millisecond)
-	defer delete(d.pending)
+	defer attention_debouncer_destroy(&d)
 	d.publish = attention_record
 	d.publish_ctx = &rec
 
 	// A burst for alice (three writes, two kinds) and one write for bob.
-	attention_debouncer_note(&d, "alice", "task")
-	attention_debouncer_note(&d, "alice", "task")
-	attention_debouncer_note(&d, "alice", "message")
-	attention_debouncer_note(&d, "bob", "message")
+	attention_debouncer_note(&d, "alice", "task", "crd_a")
+	attention_debouncer_note(&d, "alice", "task", "crd_a")
+	attention_debouncer_note(&d, "alice", "message", "crd_b")
+	attention_debouncer_note(&d, "bob", "message") // unnamed: no card list
 	// Unknown kinds and empty owners are ignored.
 	attention_debouncer_note(&d, "alice", "nonsense")
 	attention_debouncer_note(&d, "", "task")
@@ -53,8 +85,10 @@ test_attention_debouncer_coalesces_per_owner :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(rec.events), 2) // exactly one event per owner
 	for owner, i in rec.owners {
 		switch owner {
-		case "alice": testing.expect_value(t, rec.events[i], `{"type":"attention_changed","kinds":["message","task"]}`)
-		case "bob":   testing.expect_value(t, rec.events[i], `{"type":"attention_changed","kinds":["message"]}`)
+		case "alice":
+			testing.expect_value(t, rec.events[i], attention_test_event(d.epoch, `["message","task"]`, 0, 3, `,"cards":[{"card_id":"crd_a","kind":"task","version":2},{"card_id":"crd_b","kind":"message","version":3}]`))
+		case "bob":
+			testing.expect_value(t, rec.events[i], attention_test_event(d.epoch, `["message"]`, 0, 1, ""))
 		case:         testing.fail_now(t, "event for an owner that never wrote")
 		}
 	}
@@ -71,17 +105,24 @@ test_attention_debouncer_rearms_after_flush :: proc(t: ^testing.T) {
 	}
 	d: Attention_Debouncer
 	init_attention_debouncer(&d, nil, 50 * time.Millisecond)
-	defer delete(d.pending)
+	defer attention_debouncer_destroy(&d)
 	d.publish = attention_record
 	d.publish_ctx = &rec
 
-	attention_debouncer_note(&d, "carol", "task")
+	attention_debouncer_note(&d, "carol", "task", "crd_a")
 	time.sleep(250 * time.Millisecond)
-	attention_debouncer_note(&d, "carol", "task")
+	epoch, seen := attention_debouncer_version(&d, "carol")
+	testing.expect(t, epoch == d.epoch && seen == 1, "a reader gets the latest noted version")
+	attention_debouncer_note(&d, "carol", "task", "crd_a")
 	time.sleep(250 * time.Millisecond)
 	sync.mutex_lock(&rec.mutex)
 	defer sync.mutex_unlock(&rec.mutex)
 	testing.expect_value(t, len(rec.events), 2) // separate windows, separate hints
+	// Contiguous: the second event starts where the first one ended.
+	if len(rec.events) == 2 {
+		testing.expect_value(t, rec.events[0], attention_test_event(d.epoch, `["task"]`, 0, 1, `,"cards":[{"card_id":"crd_a","kind":"task","version":1}]`))
+		testing.expect_value(t, rec.events[1], attention_test_event(d.epoch, `["task"]`, 1, 2, `,"cards":[{"card_id":"crd_a","kind":"task","version":2}]`))
+	}
 }
 
 // Regression (crashed a live hub): a note made from a request thread whose
@@ -98,7 +139,7 @@ test_attention_debouncer_survives_reclaimed_request_arena :: proc(t: ^testing.T)
 	}
 	d: Attention_Debouncer
 	init_attention_debouncer(&d, nil, 100 * time.Millisecond)
-	defer delete(d.pending)
+	defer attention_debouncer_destroy(&d)
 	d.publish = attention_record
 	d.publish_ctx = &rec
 

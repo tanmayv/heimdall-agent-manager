@@ -132,7 +132,7 @@ test_attention_assignment_rolled_back_reject_is_not_announced :: proc(t: ^testin
 	})
 	if !testing.expect(t, ok, err.message) do return
 	calls := 0
-	h.svc.card_changed = {ctx=&calls, changed=proc(ctx: rawptr, owner, kind: string) { (^int)(ctx)^ += 1 }}
+	h.svc.card_changed = {ctx=&calls, changed=proc(ctx: rawptr, owner, kind, card_id: string) { (^int)(ctx)^ += 1 }}
 	_, rejected, re := reject_card(&h.svc, assignment_reviewer_token(), card.card_id, {summary="No"})
 	testing.expect(t, !rejected && re.code == .Conflict, re.message)
 	fresh, _ := ph_card(t, &h, card.card_id)

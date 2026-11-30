@@ -97,7 +97,7 @@ remove_source_cards :: proc(s: ^Card_Service, owner: domain.User_ID, kind: iface
 			// Nothing else can write inside this transaction, so a card that
 			// moved is unexpected: remove nothing rather than part of a chain.
 			if !deleted do return domain.domain_error(.Conflict, "a card changed while its source was archived; try again")
-			notify_projection_changed(s, &uow, owner, card.kind)
+			notify_projection_changed(s, &uow, owner, card.kind, card.card_id)
 		}
 	}
 	if len(plan.doomed) > 0 || plan.kept > 0 do count_source_cleanup(&uow, mode, len(plan.doomed), plan.kept)
