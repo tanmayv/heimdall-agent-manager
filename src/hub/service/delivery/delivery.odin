@@ -84,6 +84,7 @@ Forwarder :: struct {
 	invalidate_slots: i32,
 	// Supervisor deletes the consumer; callbacks only set these flags.
 	disabled, delete_consumer: i32,
+	diag_worker, diag_reader:  Diag_Crumb,
 }
 Service :: struct {
 	diagnostics: retry.State,
@@ -112,6 +113,7 @@ Service :: struct {
 	// Defaults are production constants. Tests may shorten these before start.
 	ack_wait_ms:                          i64,
 	max_deliver:                          int,
+	diag_supervisor:                      Diag_Crumb,
 }
 
 new_service :: proc(

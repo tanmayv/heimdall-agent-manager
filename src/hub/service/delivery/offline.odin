@@ -1,10 +1,12 @@
 package delivery
 
 import "base:runtime"
+import "core:fmt"
 import "core:log"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
@@ -84,13 +86,20 @@ on_bridge_online :: proc(s: ^Service, bridge_id: string) {
 }
 
 on_bridge_offline :: proc(s: ^Service, bridge_id: string) {
+	f := find_forwarder(s, bridge_id)
+	if f != nil do diag_set(&f.diag_reader, .ROWS, next_cycle = true)
 	_ = bridge_rows(s, bridge_id, .Offline)
-	if f := find_forwarder(s, bridge_id); f != nil do retire_idle_pull(f)
+	if f == nil do f = find_forwarder(s, bridge_id)
+	if f != nil do retire_idle_pull(f, &f.diag_reader)
 }
 
 on_bridge_deleted :: proc(s: ^Service, bridge_id: string) {
+	start := time.tick_now()
+	fmt.eprintln("delivery-diag deleted-begin")
 	_ = bridge_rows(s, bridge_id, .Deleted)
+	fmt.eprintfln("delivery-diag deleted-rows ms=%d", diag_elapsed_ms(start))
 	disable_forwarder(s, bridge_id)
+	fmt.eprintfln("delivery-diag deleted-end ms=%d", diag_elapsed_ms(start))
 }
 
 disable_forwarder :: proc(s: ^Service, bridge_id: string) {
@@ -101,6 +110,7 @@ disable_forwarder :: proc(s: ^Service, bridge_id: string) {
 	for v in s.forwarders do if v.bridge_id == bridge_id {f = v; break}
 	if f == nil {
 		sync.mutex_unlock(&s.mutex)
+		fmt.eprintln("delivery-diag join-skip: no forwarder")
 		queue_consumer_deletion(s, bridge_id)
 		return
 	}
@@ -114,9 +124,11 @@ disable_forwarder :: proc(s: ^Service, bridge_id: string) {
 	sync.sema_post(&f.wake)
 	sync.sema_post(&s.wake)
 	if f.worker != nil {
-		thread.join(f.worker)
+		diag_join_worker(f)
 		thread.destroy(f.worker)
 		f.worker = nil
+	} else {
+		fmt.eprintln("delivery-diag join-skip: no worker")
 	}
 }
 

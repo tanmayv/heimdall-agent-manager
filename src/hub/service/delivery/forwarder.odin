@@ -61,6 +61,7 @@ free_answers :: proc(answers: [dynamic]Answer) {
 forwarder_entry :: proc(data: rawptr) {
 	f := (^Forwarder)(data)
 	s := f.service
+	defer diag_set(&f.diag_worker, .EXITED)
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil do return
 	defer virtual.arena_destroy(&arena)
@@ -69,6 +70,7 @@ forwarder_entry :: proc(data: rawptr) {
 	for sync.atomic_load(&s.stopping) == 0 && sync.atomic_load(&f.disabled) == 0 {
 		wait := forwarder_pass(f)
 		free_all(context.allocator)
+		if wait != 0 do diag_set(&f.diag_worker, .PARKED_TIMED if wait > 0 else .PARKED)
 		if wait > 0 {_ = sync.sema_wait_with_timeout(&f.wake, wait)} else if wait < 0 {sync.sema_wait(&f.wake)}
 	}
 }
@@ -77,11 +79,16 @@ forwarder_entry :: proc(data: rawptr) {
 
 forwarder_pass :: proc(f: ^Forwarder) -> time.Duration {
 	s := f.service
+	crumb := &f.diag_worker
+	diag_set(crumb, .LIVE_CHECK, next_cycle = true)
 	if s.registry == nil || !project.bridge_runtime_registry_has_live(s.registry, f.bridge_id) {
-		retire_idle_pull(f)
+		retire_idle_pull(f, crumb)
 		return -1
 	}
+	diag_set(crumb, .WAIT_SH)
 	sync.rw_mutex_shared_lock(&s.conn_lock)
+	diag_set(crumb, .HOLD_SH_ENTER)
+	defer diag_set(crumb, .FREE) // after the unlock below
 	defer sync.rw_mutex_shared_unlock(&s.conn_lock)
 	if sync.atomic_load(&f.disabled) != 0 do return -1
 	if !s.connected || sync.atomic_load(&s.reconnect) != 0 do return -1
@@ -89,6 +96,7 @@ forwarder_pass :: proc(f: ^Forwarder) -> time.Duration {
 	if !valid do return time.Second
 	if sync.atomic_exchange(&f.invalidate_slots, 0) != 0 do reset_slots(f)
 	if !f.slots_loaded {
+		diag_set(crumb, .HOLD_SH_UOW)
 		uow, ok, _ := iface.unit_of_work_begin(s.factory)
 		if !ok do return time.Second
 		since := platform.format_rfc3339_utc(time.Time{_nsec = (ms - s.ack_wait_ms) * 1_000_000})
@@ -111,6 +119,7 @@ forwarder_pass :: proc(f: ^Forwarder) -> time.Duration {
 		f.recovered_until_ms = ms + s.ack_wait_ms
 		f.slots_loaded = true
 	}
+	diag_set(crumb, .HOLD_SH_ANSWERS)
 	answers := take_answers(f)
 	failed := false
 	for a in answers {
@@ -143,6 +152,7 @@ forwarder_pass :: proc(f: ^Forwarder) -> time.Duration {
 	if n <= 0 do return 100 * time.Millisecond
 	if f.pull == nil {
 		name := fmt.tprintf("brg_%s", f.bridge_id)
+		diag_set(crumb, .HOLD_SH_CONSUMER_ADD)
 		err := nats.consumer_add(s.conn, {
 			stream = STREAM,
 			durable = name,
@@ -152,11 +162,13 @@ forwarder_pass :: proc(f: ^Forwarder) -> time.Duration {
 			max_ack_pending = contracts.DELIVERY_MAX_ACK_PENDING,
 		})
 		if err.status != 0 {connection_failed(s); return -1}
+		diag_set(crumb, .HOLD_SH_BIND)
 		f.pull, err = nats.long_pull_bind(s.conn, STREAM, name)
 		if err.status != 0 {connection_failed(s); return -1}
 	}
 	// The 30s server pull survives 100ms local waits. Answers, shutdown and
 	// reconnect run between waits; conn_lock is never held for 30 seconds.
+	diag_set(crumb, .HOLD_SH_NEXT)
 	msg, requested, err := nats.long_pull_next(f.pull, n, 100)
 	if requested do sync.atomic_add(&s.pull_requests, 1)
 	if err.status != 0 {
@@ -164,6 +176,7 @@ forwarder_pass :: proc(f: ^Forwarder) -> time.Duration {
 		return 0
 	}
 	if sync.atomic_load(&f.disabled) != 0 {nats.message_destroy(msg); return -1}
+	diag_set(crumb, .HOLD_SH_GATE)
 	forwarded := forward_gate(f, msg)
 	// A message can refer to its subscription; destroy it before a failed
 	// pass retires the pull binding.
@@ -172,6 +185,7 @@ forwarder_pass :: proc(f: ^Forwarder) -> time.Duration {
 		// Match fetch-batch failure semantics: discard locally queued messages,
 		// leaving them unacked for redelivery rather than forwarding an old
 		// partial pull after the failure backoff.
+		diag_set(crumb, .HOLD_SH_PULL_DESTROY)
 		nats.long_pull_destroy(f.pull)
 		f.pull = nil
 		return 5 * time.Second
@@ -243,6 +257,7 @@ forward_gate :: proc(f: ^Forwarder, msg: ^nats.Message) -> bool {
 	if je != nil do return false
 	defer delete(body)
 	if s.commands == nil do return false
+	diag_set(&f.diag_worker, .HOLD_SH_GATE_SEND)
 	sent, _ := project.bridge_command_send_runtime(
 		s.commands^,
 		{bridge_id = f.bridge_id, command_id = frame.command_id, body_json = string(body)},
@@ -289,16 +304,22 @@ active_slots :: proc(f: ^Forwarder, ms: i64) -> int {
 	return f.recovered_slots + len(f.slots)
 }
 
+// crumb names the calling thread: &f.diag_worker or &f.diag_reader.
 // Stop server-side demand before an offline forwarder parks. Exclusive conn_lock
 // waits out the bounded local receive and prevents concurrent destruction.
-retire_idle_pull :: proc(f: ^Forwarder) {
+retire_idle_pull :: proc(f: ^Forwarder, crumb: ^Diag_Crumb) {
 	s := f.service
+	diag_set(crumb, .WAIT_EX)
 	sync.rw_mutex_lock(&s.conn_lock)
+	diag_set(crumb, .HOLD_EX_RETIRE)
+	defer diag_set(crumb, .FREE) // after the unlock below
 	defer sync.rw_mutex_unlock(&s.conn_lock)
 	if f.pull != nil {
+		diag_set(crumb, .HOLD_EX_RETIRE_DESTROY)
 		nats.long_pull_destroy(f.pull)
 		f.pull = nil
 		// Order UNSUB before the caller can consider this pull retired.
+		diag_set(crumb, .HOLD_EX_RETIRE_FLUSH)
 		if nats.flush(s.conn).status != 0 do connection_failed(s)
 	}
 }

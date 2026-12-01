@@ -1,6 +1,8 @@
 name: install.sh
 on:
   push:
+    # Diagnostic branches need the Windows run only.
+    branches-ignore: ['diag/**']
     paths:
       - 'scripts/install.sh'
       - 'scripts/ci/installer-smoke.sh'

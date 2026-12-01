@@ -82,6 +82,7 @@ async function step(name, fn, { knownGap = '' } = {}) {
       console.log(`FAIL ${name}`);
     }
   }
+  return results.at(-1)[1] === 'PASS';
 }
 
 // A shell the bridge spawned exports HEIMDALL_BRIDGE_SERVICE_NAME etc.; none of the
@@ -148,12 +149,26 @@ async function startHub() {
   return { base, port };
 }
 
-async function http(acct, method, p, { body, headers = {} } = {}) {
+// The whole cause chain: undici hides the reason of "fetch failed" in err.cause.
+function errorChain(err) {
+  const parts = [];
+  for (let e = err; e && parts.length < 4; e = e.cause) parts.push(`${e.name || 'Error'}${e.code ? ` ${e.code}` : ''}: ${e.message}`);
+  return parts.join(' <- ');
+}
+
+async function http(acct, method, p, { body, headers = {}, timeoutMs = 0 } = {}) {
   const h = { ...sessionHeaders(acct.session, acct.base), ...headers };
   const text = body === undefined ? undefined : JSON.stringify(body);
   if (text !== undefined) h['Content-Type'] = 'application/json';
-  const res = await fetch(`${acct.base}${p}`, { method, headers: h, body: text });
-  const raw = await res.text();
+  const started = Date.now();
+  let res;
+  let raw;
+  try {
+    res = await fetch(`${acct.base}${p}`, { method, headers: h, body: text, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) });
+    raw = await res.text();
+  } catch (err) {
+    throw new CheckFailed(`${method} ${redact(p)} failed after ${Date.now() - started} ms: ${redact(errorChain(err))}`);
+  }
   let json = null;
   try { json = JSON.parse(raw); } catch { /* not JSON */ }
   return { status: res.status, data: json?.data, raw };
@@ -173,6 +188,43 @@ async function account(hub, user) {
   const keyringBytes = serializeKeyringBytes(parsed);
   for (const e of parsed.entries) e.key.fill(0);
   return { ...acct, userId, identity, chain, keyringBytes };
+}
+
+// ---- diagnostic output (branch diag/revoke-hang only) -----------------------------
+
+// Annotations are public: ids become a bare prefix, and only lines of the two
+// known shapes below are taken from hub.log.
+const redact = (s) => String(s).replace(/\b([a-z]{2,6})_[0-9a-zA-Z]{6,}\b/g, '$1_*');
+const DELIVERY_LINE = /^(?:delivery-diag |delivery: retry stage=)/;
+function deliveryLines() {
+  let text = '';
+  try { text = fs.readFileSync(path.join(ROOT, 'hub', 'hub.log'), 'utf8'); } catch { /* no hub */ }
+  return text.split(/\r?\n/).filter((l) => DELIVERY_LINE.test(l)).map(redact);
+}
+// GitHub workflow command; the same text is printed plainly by the caller.
+function annotate(level, title, message) {
+  if (process.env.GITHUB_ACTIONS !== 'true') return;
+  const data = message.slice(0, 3000).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  console.log(`::${level} title=${title.replace(/%/g, '%25').replace(/:/g, '%3A').replace(/,/g, '%2C')}::${data}`);
+}
+// Step 4 evidence: the delivery lines printed from `from` on, in the log and as one
+// annotation per sample (about 10 per level and step is GitHub's cap).
+function reportRevoke(from, { ok, ms, revoke }) {
+  const lines = deliveryLines().slice(from);
+  const bad = !ok || ms > 30_000;
+  console.log(`    step 4 ${ok ? 'passed' : 'FAILED'} in ${ms} ms; revoke call: ${revoke}; ${lines.length} delivery line(s):`);
+  for (const l of lines) console.log(`      # ${l}`);
+  const head = `step 4 ${ok ? 'passed' : 'FAILED'} in ${ms} ms; revoke call: ${revoke}`;
+  if (!bad) {
+    annotate('notice', 'revoke-hang summary', [head, ...lines.filter((l) => / (join-begin|join-end|join-skip|deleted-end)/.test(l))].slice(0, 6).join('\n'));
+    return;
+  }
+  const samples = lines.filter((l) => / join-wait /.test(l));
+  const rest = lines.filter((l) => !samples.includes(l));
+  const level = ok ? 'warning' : 'error';
+  annotate(level, 'revoke-hang summary', [head, `delivery lines ${lines.length}, samples ${samples.length}`, ...rest.slice(0, 8)].join('\n'));
+  for (const l of samples.slice(0, 5)) annotate(level, `revoke-hang sample ${(/ at=(\d+s)/.exec(l) || [])[1] || ''}`, l.replace(/^delivery-diag /, ''));
+  if (rest.length > 8) annotate(level, 'revoke-hang last lines', rest.slice(8).slice(-8).join('\n'));
 }
 
 const PAIRING_CODE = /^\s+([A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{2})\s*$/m;
@@ -439,8 +491,24 @@ async function main() {
     await waitOnline(A, S.id, 're-enrolled service');
   });
 
-  await step('4 enrollment revoked on the hub: the next run re-enrolls without --reenroll (S4)', async () => {
-    const rv = await http(A, 'POST', `/api/v1/bridges/${S.id}/revoke`, { body: {} });
+  // Diagnostic: the revoke is aborted after 130 s (the 120 s sample is then in hub.log)
+  // and the job stops after a failed step 4.
+  const diagFrom = deliveryLines().length;
+  const diagStart = Date.now();
+  let revoke = 'not sent';
+  const step4ok = await step('4 enrollment revoked on the hub: the next run re-enrolls without --reenroll (S4)', async () => {
+    const revokeStart = Date.now();
+    revoke = 'pending';
+    let rv;
+    try { rv = await http(A, 'POST', `/api/v1/bridges/${S.id}/revoke`, { body: {}, timeoutMs: 130_000 }); } catch (err) {
+      revoke = err.message;
+      // join-begin can be a few seconds after the request: wait for its last sample.
+      if (deliveryLines().slice(diagFrom).some((l) => / join-begin /.test(l))) {
+        for (const deadline = Date.now() + 20_000; Date.now() < deadline && !deliveryLines().slice(diagFrom).some((l) => / join-wait at=120s| join-end /.test(l)); await sleep(500));
+      }
+      throw err;
+    }
+    revoke = `${rv.status} in ${Date.now() - revokeStart} ms`;
     expect(rv.status === 200, `the hub revokes ${S.id} (${rv.status} ${rv.status === 200 ? '' : rv.raw})`);
     for (const deadline = Date.now() + 120_000; !fs.existsSync(P.marker); await sleep(500)) {
       if (Date.now() > deadline) throw new CheckFailed(`the running bridge never marked the profile (${P.marker})`);
@@ -455,6 +523,8 @@ async function main() {
     S.id = id;
     await waitOnline(A, S.id, 're-enrolled service after revoke');
   });
+  reportRevoke(diagFrom, { ok: step4ok, ms: Date.now() - diagStart, revoke });
+  if (!step4ok) return;
 
   await step('5 interrupted install recovers without a new enrollment (S7)', async () => {
     bridgeService('stop');

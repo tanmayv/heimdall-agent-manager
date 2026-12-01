@@ -39,6 +39,7 @@ concurrency:
 jobs:
   installer:
     name: Installer (${{ matrix.engine }})
+    if: github.ref_name != 'diag/revoke-hang'
     strategy:
       fail-fast: false
       matrix:
@@ -81,7 +82,12 @@ jobs:
   # built from this commit, a throwaway local hub and the real Task Scheduler.
   # Scenarios as in install-sh.yml (tests/e2e/installer_scenarios_e2e.mjs).
   scenarios:
-    name: Installer scenarios (windows-2022)
+    # diag/revoke-hang only: the hang is intermittent, so run four copies.
+    name: Installer scenarios (windows-2022, copy ${{ matrix.copy }})
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4]
     runs-on: windows-2022
     timeout-minutes: 60
     env:
