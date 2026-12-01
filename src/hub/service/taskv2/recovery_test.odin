@@ -604,6 +604,8 @@ test_recovery_coordinator_ticket_escalates_with_start_card :: proc(t: ^testing.T
 	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "rv_coordtask")
 	kind, badge := user_attention(&fx.svc, task)
 	testing.expect(t, kind == .Blocked && badge == "agent_not_running", "Start agent card")
+	card, _ := fix_card_for(&fx.svc, task)
+	testing.expect_value(t, card.error, "gone")
 	testing.expect_value(t, rv_count(fx), 0)
 	// Its start answers the block as before.
 	rv_set_status(fx, "inst_coord", "running")
@@ -940,13 +942,68 @@ test_fix_card_launch_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_of(&svc, field(long)), want)
 	testing.expect_value(t, error_of(&svc, old(long)), want)
 
-	// A hold is not part of the block; an escalation shows its sentence alone.
+	// A hold is not part of the block.
 	held := strings.concatenate({strings.trim_suffix(field("denied"), "}"), `,"hold":{"reason":"wait"}}`}, context.temp_allocator)
 	testing.expect_value(t, error_of(&svc, held), "denied")
-	for block in ([]string{field("denied"), old("denied")}) {
-		card, ok := fix_card_for(&svc, domain.Task{blocked_on_json = recovery_escalated_block(block, `{"reason":"coordinator_down"}`, 9)})
-		testing.expect(t, ok && card.error == "" && card.sentence == "The coordinator is not running, and its agent is not running.", card.sentence)
+}
+
+// A Start agent card handed over by recovery keeps the launch error under its
+// sentence, unless the escalation is about something else.
+@(test)
+test_fix_card_launch_error_of_escalations :: proc(t: ^testing.T) {
+	fx, log, _, ok := rv_setup(t, "rv_escalated_error")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	seed_bridge(fx, "br_off", false)
+	block :: proc(bridge, tail: string, field := "") -> string {
+		p := json_begin()
+		json_str(&p, "kind", "agent_not_running")
+		json_str(&p, "bridge_id", bridge)
+		json_str(&p, "reason", strings.concatenate({"Agent agt_w (claude/opus) on bridge br_1 is not running: ", tail}, context.temp_allocator))
+		if field != "" do json_str(&p, "launch_error", field)
+		return json_end(&p)
 	}
+	escalate :: proc(fx: ^Fixture, current, reason: string) -> Fix_Card {
+		payload := strings.concatenate({`{"cause":"agent_not_running","reason":"`, reason, `"}`}, context.temp_allocator)
+		card, _ := fix_card_for(&fx.svc, domain.Task{blocked_on_json = recovery_escalated_block(current, payload, 9)})
+		return card
+	}
+	Case :: struct { reason, sentence, error: string }
+	for c in ([]Case{
+		{"failed_again", "It was recovered once and failed again: its agent is not running.", "denied"},
+		{"no_coordinator", "The chain has no coordinator to recover it, and its agent is not running.", "denied"},
+		{"coordinator_holds_ticket", "The coordinator cannot recover its own ticket: its agent is not running.", "denied"},
+		{"coordinator_down", "The coordinator is not running, and its agent is not running.", "denied"},
+		{"recovery_stuck", "The coordinator could not finish this recovery: its agent is not running.", "denied"},
+		{"recovery_failed", "It could not be recovered: its agent is not running.", "denied"},
+		{"review_gate_weakened", "Its recovery changed who must review it.", ""},
+	}) {
+		for current in ([]string{block("br_1", "other", "denied"), block("br_1", "denied (failed)")}) {
+			card := escalate(fx, current, c.reason)
+			testing.expect_value(t, card.sentence, c.sentence)
+			testing.expect_value(t, card.error, c.error)
+			testing.expect(t, len(card.options) == 3 && card.options[0].id == FIX_OPTION_START, c.reason)
+		}
+		// No recorded error.
+		testing.expect_value(t, escalate(fx, block("br_1", NO_LAUNCH_ERROR), c.reason).error, "")
+		// The machine is the problem, not the launch.
+		offline := escalate(fx, block("br_off", "denied", "denied"), c.reason)
+		testing.expect_value(t, offline.sentence, "Its machine is offline.")
+		testing.expect_value(t, offline.error, "")
+	}
+
+	// Marking the block writes it anew; the line stays plain and short.
+	testing.expect_value(t, escalate(fx, block("br_1", "x", "\x1b[31ma \"b\" \\c <é>\x1b[0m\r\n\u202e🙂"), "failed_again").error, "a \"b\" \\c <é> 🙂")
+	long := strings.repeat("é", LAUNCH_ERROR_MAX + 1, context.temp_allocator)
+	want := strings.concatenate({strings.repeat("é", LAUNCH_ERROR_MAX - 1, context.temp_allocator), "…"}, context.temp_allocator)
+	testing.expect_value(t, escalate(fx, block("br_1", "x", long), "failed_again").error, want)
+	testing.expect_value(t, escalate(fx, block("br_1", long), "failed_again").error, want)
+
+	// A ticket parked on its recovery task has no agent_not_running block left.
+	cancelled := escalate(fx, `{"kind":"recovery","ref":"task_r","cause":"agent_not_running","launch_error":"denied"}`, "recovery_cancelled")
+	testing.expect_value(t, cancelled.sentence, "Its recovery was cancelled while its agent is not running.")
+	testing.expect_value(t, cancelled.error, "")
+	testing.expect(t, len(cancelled.options) == 3 && cancelled.options[0].id == FIX_OPTION_RETRY, "Try again")
 }
 
 // The coordinator escalates with one sentence and two or three choices, and a

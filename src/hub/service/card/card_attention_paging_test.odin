@@ -400,8 +400,9 @@ test_attention_escalations_are_fix_cards_with_options :: proc(t: ^testing.T) {
 	for item in result.items do if item.hub_options do testing.expect(t, item.sealed_title != "", "sealed ticket title")
 }
 
-// The light item and the stored details carry the launch error; an offline
-// machine and an escalation do not, and it is never in the sentence.
+// The light item and the stored details carry the launch error; also
+// when recovery handed the block over. An offline machine and an escalation
+// about something else do not, and it is never in the sentence.
 @(test)
 test_attention_fix_card_launch_error :: proc(t: ^testing.T) {
 	h: Projector_Harness
@@ -417,7 +418,12 @@ test_attention_fix_card_launch_error :: proc(t: ^testing.T) {
 		{"task_old", `{"kind":"agent_not_running","reason":"Agent agt_w (claude/opus) on bridge br_1 is not running: launch refused"}`, "Its agent is not running.", "launch refused"},
 		{"task_none", `{"kind":"agent_not_running","reason":"Agent agt_w (claude/opus) on bridge br_1 is not running: x","launch_error":""}`, "Its agent is not running.", ""},
 		{"task_offline", `{"kind":"agent_not_running","bridge_id":"br_off","reason":"x","launch_error":"denied"}`, "Its machine is offline.", ""},
-		{"task_escalated", `{"kind":"agent_not_running","reason":"x","launch_error":"denied","recovery_escalated":"coordinator_down"}`, "The coordinator is not running, and its agent is not running.", ""},
+		{"task_escalated", `{"kind":"agent_not_running","reason":"x","launch_error":"denied","recovery_escalated":"coordinator_down"}`, "The coordinator is not running, and its agent is not running.", "denied"},
+		{"task_escalated_old", `{"kind":"agent_not_running","reason":"Agent agt_w (claude/opus) on bridge br_1 is not running: launch refused","recovery_escalated":"failed_again"}`, "It was recovered once and failed again: its agent is not running.", "launch refused"},
+		{"task_escalated_none", `{"kind":"agent_not_running","reason":"x","launch_error":"","recovery_escalated":"recovery_failed"}`, "It could not be recovered: its agent is not running.", ""},
+		{"task_escalated_offline", `{"kind":"agent_not_running","bridge_id":"br_off","reason":"x","launch_error":"denied","recovery_escalated":"failed_again"}`, "Its machine is offline.", ""},
+		{"task_reviewers", `{"kind":"agent_not_running","reason":"x","launch_error":"denied","recovery_escalated":"review_gate_weakened"}`, "Its recovery changed who must review it.", ""},
+		{"task_cancelled", `{"kind":"human","reason":"recovery_escalated","cause":"agent_not_running","escalation":"recovery_cancelled","launch_error":"denied"}`, "Its recovery was cancelled while its agent is not running.", ""},
 	}
 	for c in cases {
 		task := ph_task(c.id, .In_Validation, ph_ago(0))

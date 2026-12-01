@@ -35,7 +35,9 @@ fix_card_for :: proc(svc: ^Service, task: domain.Task) -> (card: Fix_Card, ok: b
 		if recovery_bridge_offline(svc, bridge) {
 			sentence, error = "Its machine is offline.", ""
 		} else if reason := jsonx.extract_string(raw, RECOVERY_ESCALATED, "", true, context.temp_allocator); reason != "" {
-			sentence, error = escalation_sentence(reason, "agent_not_running"), ""
+			sentence = escalation_sentence(reason, "agent_not_running")
+			// This one is about the reviewers, not about the agent's start.
+			if reason == "review_gate_weakened" do error = ""
 		}
 		return {sentence, error, fix_options({FIX_OPTION_START, "Start agent", ""})}, true
 	}
