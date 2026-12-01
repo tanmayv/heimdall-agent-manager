@@ -709,7 +709,7 @@ the pattern is only ever answered by the app gateway; without an app it is 404. 
 ```nginx
 server {
   listen 443 ssl;
-  server_name ~^[a-z2-9]{8}-app\.example\.com$;
+  server_name "~^[a-z2-9]{8}-app\.example\.com$";   # quoted: nginx reads a bare { as a block
   # ssl_certificate for *.example.com
   location / {
     proxy_pass http://127.0.0.1:8081;
