@@ -50,8 +50,8 @@ mcp_resource_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers
 	pcreate:=json.Object{"request_id"=json.String("resource_project"),"name"=json.String("Private project"),"description"=json.String("Private description"),"default_path"=json.String("/synthetic/default"),"repo_url"=json.String("https://example.invalid/repo"),"vcs_kind"=json.String("git"),"bridge_paths"=json.Array{json.Object{"bridge_id"=json.String("brg_placement_a"),"path"=json.String("/synthetic/override")}}}
 	response:=mcp_resource_heap_call(h,headers,"projects.create",pcreate);created:=mcp_task_test_output(t,response);if created==nil do return
 	pid:=created["resource_id"].(json.String)
-	testing.expect(t,response.body==mcp_resource_heap_call(h,headers,"projects.create",pcreate).body)
-	p,_,_:=iface.project_get(&g.repos.projects,domain.Project_ID(pid));testing.expect(t,strings.has_prefix(p.name,"vault:v2:") && strings.has_prefix(p.description,"vault:v2:") && !strings.has_prefix(p.slug,"vault:"))
+	mcp_contract_replayed(t,response,mcp_resource_heap_call(h,headers,"projects.create",pcreate))
+	p,_,_:=iface.project_get(&g.repos.projects,domain.Project_ID(pid));testing.expect(t,strings.has_prefix(p.name,"vault:v2:") && strings.has_prefix(p.description,"vault:v2:") && p.slug=="default")
 	prow:=mcp_resource_first(t,h,headers,"projects.get",json.Object{"project_id"=pid});if prow==nil do return
 	paths,_:=prow["bridge_paths"].(json.Array);testing.expect(t,prow["name"].(json.String)=="Private project" && len(paths)==1)
 	patch:=json.Object{"project_id"=pid,"request_id"=json.String("resource_project_patch"),"expected_revision"=prow["revision"],"description"=json.String(""),"repo_url"=json.String(""),"vcs_kind"=json.String(""),"bridge_paths"=json.Array{json.Object{"bridge_id"=json.String("brg_placement_a"),"path"=json.String("")}}}
@@ -82,6 +82,8 @@ mcp_resource_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers
 	mcp_resource_paging_test(t,g,h,headers,view,pid)
 	mcp_resource_commit_test(t,g,h,headers,view,mcreate,&probe)
 	mcp_resource_security_test(t,g,h,headers,view,raw,mid)
+	mcp_contract_resources(t,g,h,headers,view,mcreate)
+	mcp_contract_errors(t,h,headers,pid)
 	archive:=json.Object{"memory_id"=mid,"request_id"=json.String("resource_memory_archive"),"expected_revision"=mrow["revision"]}
 	if mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"memories.archive",archive))==nil do return
 	_,found,_:=iface.content_get_memory(&g.repos.content,string(mid));testing.expect(t,found,"archive retains memory row")

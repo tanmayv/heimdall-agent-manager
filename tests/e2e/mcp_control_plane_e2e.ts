@@ -49,16 +49,17 @@ async function main() {
     const launch = { coordinator_agent_id: coordinator.agent_id, bridge_id: bridge.bridgeId, provider: 'codex', provider_profile: local.provider_profile, model: localModel };
     const c = await h.tool(hosted, 'chains.create', { title: 'Disposable MCP acceptance', description: 'Synthetic task/result test; no production data.', ...launch });
     const chainId = c.chain_id; check(typeof chainId === 'string', 'MCP creates chain over authenticated HTTP');
+    check(c.status === 'active' && c.publish_state === 'draft', 'a created chain reports its status and publish_state apart');
     const created = await h.tool(hosted, 'artifacts.create', { request_id: 'http-artifact', name: 'result.md', content_type: 'text/markdown', content: '# Synthetic result\nVerified.', chain_id: chainId });
     const read = await h.tool(hosted, 'artifacts.get', { artifact_id: created.resource_id }); check(read.records[0].content === '# Synthetic result\nVerified.' && read.records[0].link === created.link, 'HTTP encrypted artifact roundtrip and stable link');
     const replay = await h.tool(hosted, 'artifacts.create', { request_id: 'http-artifact', name: 'result.md', content_type: 'text/markdown', content: '# Synthetic result\nVerified.', chain_id: chainId });
-    check(JSON.stringify(replay) === JSON.stringify(created), 'HTTP mutation replay is stable');
+    check(!('replayed' in created) && JSON.stringify(replay) === JSON.stringify({ ...created, replayed: true }), 'HTTP create replay is the stored result plus replayed');
     const deviceRead = await h.tool(device, 'artifacts.get', { artifact_id: created.resource_id });
     check(deviceRead.records[0].content === '# Synthetic result\nVerified.', 'device grant decrypts via real approved Bridge');
     const foreign = await h.foreignRequest('POST', '/api/v1/projects', { name: 'Other synthetic owner', slug: 'foreign-synthetic', default_path: path.join(h.root, 'foreign-project') });
     check(foreign.status === 201 && foreign.data.project_id, 'second synthetic owner creates private project (' + foreign.status + ' ' + (foreign.data.error?.message || foreign.data.message || '') + ')');
     const foreignRead = await h.rpc(hosted, 'tools/call', { name: 'projects.get', arguments: { project_id: foreign.data.project_id } });
-    check(foreignRead.json.result?.isError && foreignRead.json.result.content[0].text === 'not_found', 'foreign resource denied without content disclosure');
+    check(foreignRead.json.result?.isError && foreignRead.json.result.content[0].text === 'not_found: check project_id with projects.list', 'foreign resource denied without content disclosure');
     // Live runs skip this: its chain would launch a second real coordinator.
     if (!live) Object.assign(report, await mcpWriteAcceptance(h, hosted, legacy, launch, chainId));
     report.chain_id = chainId; report.bridge_id = bridge.bridgeId; report.artifact_id = created.resource_id;

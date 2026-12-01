@@ -29,6 +29,9 @@ against requested IDs, metadata, field allowlists and array lengths. Missing
 keys, malformed envelopes and ciphertext left in a projection fail closed;
 locked placeholders are not successful results.
 
+The title is the connected user's, so the coordinator is not asked to rename the
+chain.
+
 Creation seals both fields, including an empty description, under the verified
 current vault/epoch. The final credential/grant/directory check and persistence
 share one SQLite transaction and connection; failure rolls back the write. A
@@ -54,7 +57,7 @@ required. Provider settings use the same defaults as native instance creation.
 
 Chain, conversation, instance, and canonical coordinator membership are prepared
 in one transaction. Launch dispatch occurs after commit. The response reports
-`status: "draft"`, `chain_id`, and `coordinator_agent_instance_id`. A
+`status: "active"`, `publish_state: "draft"` (as `chains.get` does), `chain_id`, and `coordinator_agent_instance_id`. A
 `coordinator_launch_unconfirmed` error includes committed identifiers: inspect
 that instance before taking a recovery action. Do not resend creation to recover
 a launch; doing so creates another chain and coordinator.

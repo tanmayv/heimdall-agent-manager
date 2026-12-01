@@ -173,6 +173,8 @@ mcp_tool_result :: proc(id:json.Value,text:string,is_error:bool)->Response {
 	resp.sensitive=true
 	return resp
 }
+// A refused call: the codes that need it name the argument or read tool to use.
+mcp_tool_error :: proc(id:json.Value,tool,code:string)->Response {return mcp_tool_result(id,mcp.tool_error(tool,code),true)}
 mcp_unauthorized :: proc(h:^MCP_Control_Handlers)->Response {
 	resp:=mcp_oauth_error("invalid_token",401)
 	headers:=make([]contracts.HTTP_Header,len(resp.headers)+1,context.temp_allocator);copy(headers,resp.headers)
@@ -267,7 +269,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		cancellation:=MCP_Runtime_Cancellation{h=h,handle=handle,started=started}
 		result,code:=h.fleet(h.create_ctx,raw,view,string(name),args.fleet,&cancellation,mcp_runtime_cancelled)
 		if code=="invalid_token" do return mcp_unauthorized(h)
-		if code!="" do return mcp_tool_result(id,code,true)
+		if code!="" do return mcp_tool_error(id,string(name),code)
 		return mcp_tool_result(id,result,false)
 	}
 	if mcp.resource_write(string(name)) do return mcp_resource_write_call(h,id,raw,view,string(name),args.resource,handle,started)
@@ -276,7 +278,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		cancellation:=MCP_Runtime_Cancellation{h=h,handle=handle,started=started}
 		result,code:=h.runtime(h.create_ctx,raw,view,string(name),args.runtime,&cancellation,mcp_runtime_cancelled)
 		if code=="invalid_token" do return mcp_unauthorized(h)
-		if code!="" do return mcp_tool_result(id,code,true)
+		if code!="" do return mcp_tool_error(id,string(name),code)
 		return mcp_tool_result(id,result,false)
 	}
 	if mcp.catalog_write(string(name)) do return mcp_catalog_write_call(h,id,raw,view,string(name),args.catalog,handle,started)
@@ -294,7 +296,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if string(name)=="events.wait" {
 		// Validate ownership before attaching, attach before the baseline read.
 		_,owned,err:=tc.get_chain_for_read(h.control.chains,mcp.control_auth(view.owner),domain.Task_Chain_ID(args.chain_id))
-		if !owned || err.code!=.None do return mcp_tool_result(id,"not_found",true)
+		if !owned || err.code!=.None do return mcp_tool_error(id,string(name),"not_found")
 		hint,attached:=events.poll_attach(h.bus,view.owner,args.chain_id)
 		if !attached do return mcp_tool_result(id,"temporarily_unavailable",true)
 		defer events.poll_detach(h.bus,hint)
@@ -346,7 +348,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if !op.seal {
 		code:string
 		data,code=mcp.control_read(&h.control,view.owner,string(name),args)
-		if code!="" do return mcp_tool_result(id,code,true)
+		if code!="" do return mcp_tool_error(id,string(name),code)
 		op.data=data
 		if !mcp.control_payload_ok(data) do return mcp_tool_result(id,"result_too_large",true)
 		// An html-bundle download (one artifact record with content_base64) shares
@@ -378,10 +380,10 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		// No remote retry: this single owner-authorized write may have committed
 		// even if the client disconnects before receiving its result.
 		if h.create==nil do return mcp_tool_result(id,"request_failed",true)
-		chain_id,instance_id,code:=h.create(h.create_ctx,raw,view,args,title,description)
+		created,code:=h.create(h.create_ctx,raw,view,args,title,description)
 		if code=="invalid_token" do return mcp_unauthorized(h)
-		if code!="" && chain_id=="" do return mcp_tool_result(id,code,true)
-		encoded,_:=json.marshal(struct {chain_id,title,description,status,project_id,coordinator_agent_id,coordinator_agent_instance_id,error:string}{chain_id,args.title,args.description,"draft",args.project_id,args.coordinator_agent_id,instance_id,code},allocator=context.temp_allocator)
+		if code!="" && created.chain_id=="" do return mcp_tool_error(id,string(name),code)
+		encoded,_:=json.marshal(struct {chain_id,title,description,status,publish_state,project_id,coordinator_agent_id,coordinator_agent_instance_id,error:string}{created.chain_id,args.title,args.description,created.status,created.publish_state,args.project_id,args.coordinator_agent_id,created.instance_id,code},allocator=context.temp_allocator)
 		defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 		return mcp_tool_result(id,string(encoded),code!="")
 	}

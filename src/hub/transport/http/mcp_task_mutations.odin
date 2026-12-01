@@ -36,10 +36,10 @@ mcp_task_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,vie
 	if h.mutate_task==nil do return mcp_tool_result(id,"request_failed",true)
 	if tool=="tasks.update" || tool=="tasks.control" {
 		task,owned,err:=tc.get_task_for_read(h.control.chains,mcp.control_auth(view.owner),domain.Task_ID(args.task_id))
-		if !owned || err.code!=.None || string(task.chain_id)!=args.chain_id do return mcp_tool_result(id,"not_found",true)
+		if !owned || err.code!=.None || string(task.chain_id)!=args.chain_id do return mcp_tool_result(id,mcp.not_found("chain_id and task_id","tasks.list"),true)
 	} else {
 		_,owned,err:=tc.get_chain_for_read(h.control.chains,mcp.control_auth(view.owner),domain.Task_Chain_ID(args.chain_id))
-		if !owned || err.code!=.None do return mcp_tool_result(id,"not_found",true)
+		if !owned || err.code!=.None do return mcp_tool_result(id,mcp.not_found("chain_id","chains.list"),true)
 	}
 	encoded,err:=json.marshal(args,allocator=context.temp_allocator)
 	if err!=nil do return mcp_tool_result(id,"request_failed",true)
@@ -105,7 +105,7 @@ mcp_task_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,vie
 	command.applied_fields=applied[:]
 	result_json,code:=h.mutate_task(h.create_ctx,raw,view,command)
 	if code=="invalid_token" do return mcp_unauthorized(h)
-	if code!="" do return mcp_tool_result(id,code,true)
+	if code!="" do return mcp_tool_error(id,tool,code)
 	// Open clients refresh, as after the native chain PATCH.
 	if tool=="chains.update" do publish_chain_event(h.bus,view.owner,args.chain_id,"updated")
 	return mcp_tool_result(id,result_json,false)

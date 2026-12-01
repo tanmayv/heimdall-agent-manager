@@ -98,11 +98,11 @@ mcp_runtime_launchable :: proc(g:^App_Graph,owner:domain.User_ID,agent_id,bridge
 mcp_configure_fleet :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:contracts.Auth_Context,chain:domain.Task_Chain,input:tc.Upsert_Fleet_Input)->string {
 	owner:=chain.owner_user_id
 	a,exists,aerr:=iface.agent_get(&g.repos.agents,input.agent_id)
-	if !exists || aerr.code!=.None || a.owner_user_id!=owner do return "not_found"
+	if !exists || aerr.code!=.None || a.owner_user_id!=owner do return mcp.not_found("agent_id","agents.list")
 	if a.state!=.Active do return "agent_archived"
 	if input.bridge_id==nil do return "placement_required"
 	b,bridge_exists,berr:=iface.bridge_get_bridge(&g.repos.bridges,input.bridge_id^)
-	if !bridge_exists || berr.code!=.None || b.owner_user_id!=owner do return "not_found"
+	if !bridge_exists || berr.code!=.None || b.owner_user_id!=owner do return mcp.not_found("bridge_id","bridges.list")
 	if b.status!=.Online || b.plan_disabled_at!="" || b.enrollment_pending_until!="" do return "bridge_offline"
 	runtime,managed,code:=mcp_shared_runtime(g,owner,input.agent_id,b.bridge_id)
 	if code!="" do return code
@@ -158,10 +158,10 @@ mcp_task_target :: proc(g:^App_Graph,owner:domain.User_ID,chain:domain.Task_Chai
 	if agent_id=="" && bridge_id=="" do return ""
 	if agent_id=="" || bridge_id=="" || !strings.has_prefix(agent_id,"agt_") do return "placement_required"
 	a,found,err:=iface.agent_get(&g.repos.agents,agent_id)
-	if !found || err.code!=.None || a.owner_user_id!=owner do return "not_found"
+	if !found || err.code!=.None || a.owner_user_id!=owner do return mcp.not_found("assignee_agent_id","agents.list")
 	if a.state!=.Active do return "agent_archived"
 	b,owned,berr:=iface.bridge_get_bridge(&g.repos.bridges,bridge_id)
-	if !owned || berr.code!=.None || b.owner_user_id!=owner do return "not_found"
+	if !owned || berr.code!=.None || b.owner_user_id!=owner do return mcp.not_found("bridge_id","bridges.list")
 	if b.status!=.Online || b.plan_disabled_at!="" || b.enrollment_pending_until!="" do return "bridge_offline"
 	rows,rerr:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain,owner)
 	if rerr.code!=.None do return "request_failed"
@@ -208,10 +208,10 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 	if code:=mcp_task_write_check(g,raw,view,command.tool);code!="" do return "",code
 	if command.tool=="tasks.update" || command.tool=="tasks.control" {
 		bound,owned,berr:=tc.get_task_for_read(&g.taskchains,mcp.control_auth(view.owner),command.task_id)
-		if !owned || berr.code!=.None || bound.chain_id!=command.chain_id do return "","not_found"
+		if !owned || berr.code!=.None || bound.chain_id!=command.chain_id do return "",mcp.not_found("chain_id and task_id","tasks.list")
 	} else {
 		_,owned,berr:=tc.get_chain_for_read(&g.taskchains,mcp.control_auth(view.owner),command.chain_id)
-		if !owned || berr.code!=.None do return "","not_found"
+		if !owned || berr.code!=.None do return "",mcp.not_found("chain_id","chains.list")
 	}
 	prior,result,found,rerr:=sqlite.mcp_receipt_get(&g.db,view.owner,view.grant,command.tool,command.request_id)
 	if rerr.code!=.None do return "","request_failed"
@@ -219,7 +219,7 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 		if prior!=command.digest do return "","idempotency_conflict"
 		encoded,loaded:=sqlite.mcp_receipt_result(&g.db,view.owner,view.grant,command.tool,command.request_id)
 		if !loaded || encoded=="" do return "","request_failed"
-		return encoded,""
+		return mcp_replay(command.tool,encoded),""
 	}
 	principal:=mcp.control_auth(view.owner)
 	reviewers:=command.create.reviewer_agent_ids
@@ -228,7 +228,7 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 		// The connected user as reviewer; native turns on requires_user_approval.
 		if reviewer==tv2.REVIEWER_USER do continue
 		a,exists,aerr:=iface.agent_get(&g.repos.agents,reviewer)
-		if !strings.has_prefix(reviewer,"agt_") || !exists || aerr.code!=.None || string(a.owner_user_id)!=view.owner do return "","not_found"
+		if !strings.has_prefix(reviewer,"agt_") || !exists || aerr.code!=.None || string(a.owner_user_id)!=view.owner do return "",mcp.not_found("reviewers","agents.list")
 	}
 	chains:=g.taskchains
 	chains.attention=nil // refresh cards after commit, never under the outer UOW
@@ -238,15 +238,14 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 	if command.tool=="tasks.update" || command.tool=="tasks.control" {
 		var_ok:bool
 		task,var_ok,err=tc.get_task_for_read(&g.taskchains,principal,command.task_id)
-		if !var_ok || err.code!=.None do return "","not_found"
-		if task.chain_id!=command.chain_id do return "","not_found"
+		if !var_ok || err.code!=.None || task.chain_id!=command.chain_id do return "",mcp.not_found("chain_id and task_id","tasks.list")
 		chain_id=task.chain_id
 		revision,ok:=mcp.control_task_revision(&service,task)
 		if !ok do return "","request_failed"
 		if revision!=command.expected_revision do return "","revision_conflict"
 	}
 	chain,owned,cerr:=tc.get_chain_for_read(&g.taskchains,principal,chain_id)
-	if !owned || cerr.code!=.None do return "","not_found"
+	if !owned || cerr.code!=.None do return "",mcp.not_found("chain_id","chains.list")
 	id:string
 	operation_err:domain.Domain_Error
 	ok:=false

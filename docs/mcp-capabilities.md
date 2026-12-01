@@ -87,7 +87,21 @@ rejected. A conflict names its reason when the Hub has a code for it:
 | `conflict: workflow_task_managed` | use the workflow run's controls |
 | `conflict` | any other native refusal; read again |
 
-`revision_conflict` (stale `expected_revision`), `idempotency_conflict` (same
+Two codes are followed by what to check, as fixed text per tool:
+
+- `not_found: check <arguments> with <tools>` names the argument that has no record
+  you own, or the candidates when a native rule does not say which, and the tools
+  whose results hold valid values. A missing record and one of another owner get the same
+  text. Example: `not_found: check reviewers with agents.list`.
+- `revision_conflict: read <tool> again and review what changed, then send its
+  revision as expected_revision` (`configuration_revision` for `chains.configure` and
+  `chains.update`). The current revision is never in the error, so a stale edit
+  cannot be repeated without a read.
+
+A tool named there can need a permission the connection lacks. The `error_code` of
+`instances.operations` stays a bare code.
+
+`idempotency_conflict` (same
 `request_id`, other arguments), `work_changed`, `chain_incomplete` and
 `fleet_runtime_managed` stay separate codes. Native messages, titles and ids are
 never forwarded.
@@ -289,7 +303,8 @@ Profiles page with the ordinary `limit`/`cursor`. Each profile's models page
 independently with `model_limit` (default 50, max 100). To continue, select the
 returned `provider_profile` and pass its `models_next_cursor` as `model_cursor`;
 model cursors bind owner, bridge, agent and profile. Do not combine model and
-profile cursors. Unknown exact profiles return `not_found`.
+profile cursors. An unknown exact profile returns
+`not_found: check provider_profile with providers.list`.
 
 Public projections omit tokens/hashes, environment, executable arguments and
 paths, transcripts, launch epochs and raw diagnostic errors. Provider labels and
@@ -449,8 +464,10 @@ are encrypted under the verified current epoch, with a 64-KiB body limit and
 
 Project names/descriptions are encrypted. Slugs, repository URLs, VCS kind and
 paths retain their native operational representation; legacy encrypted slugs
-are opened as typed labels. An omitted create slug receives a generated label
-without exposing the plaintext name. Explicit empty `repo_url`/`vcs_kind` clears
+are opened as typed labels. An omitted create slug follows the native default for
+a sealed name: the last `default_path` segment in lower case with dashes (`project`
+when nothing is left), then `-2`, `-3` and so on while you already use it. The name
+never reaches it. Explicit empty `repo_url`/`vcs_kind` clears
 them, while omission preserves them. `default_path` remains required and nonempty.
 Optional `bridge_paths` contains up to 20 owned `{bridge_id, path}` deltas:
 nonempty paths set an override, empty paths remove it. Changes remain unvalidated
@@ -502,7 +519,7 @@ A prerequisite workflow run has no task ID and is not listed, but counts in the
 `reviewers` takes owned durable agent IDs and the literal `user`, the connected
 user's approval. As in the native API, listing `user` turns `requires_user_approval`
 on, and removing it turns that off unless the same call sets it. Any other entry that
-is not an owned `agt_…` ID returns `not_found`. The approval itself stays outside MCP.
+is not an owned `agt_…` ID returns `not_found: check reviewers with agents.list`. The approval itself stays outside MCP.
 
 `chains.list` returns the most recently updated chains first, without status or
 project filters. `limit` is 1–100 (default 50). Its `next_cursor` is an offset into
@@ -533,7 +550,12 @@ action/reason codes such as `lease_dispatched`, `state_changed`, `held`,
 `lease_active`, `review_pending`, `fleet_capacity` and `native_blocker`.
 Private native explanation text remains in the scoped task read; receipts never
 store human prose. Identical retries return the original operation snapshot,
-even when later native work changes the task; refresh with `tasks.get`.
+even when later native work changes the task; refresh with `tasks.get`. A repeated
+create (`tasks`, `agents`, `memories`, `projects`, `issues`, `artifacts`) returns that
+result with `replayed: true` added, and `changed` still describes the first call. A
+first call has no `replayed` field. `instances.create` adds the same flag to the
+operation's current status. Other tools replay unchanged; `chains.create` takes no
+`request_id` and cannot be repeated safely.
 Revoked or expired credentials cannot replay a receipt. Reconnecting creates a
 new grant: it does not authorize replaying the old grant's receipts.
 
@@ -577,7 +599,7 @@ commit, so a failed commit or receipt leaves none of them. Sealing in device mod
 needs a browser or bridge that knows `chains.update`; an older one refuses the job
 and the call returns `decryption_unavailable`.
 
-`chains.get` and `chains.list` report `publish_state` (`draft` or `published`),
+`chains.create`, `chains.get` and `chains.list` report `publish_state` (`draft` or `published`),
 since a draft chain's status is `active`. A device older than this field omits it.
 
 To offload work, configure chain staffing with `chains.configure` action `fleet`,

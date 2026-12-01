@@ -321,13 +321,13 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement","brg_placement_b"),"")
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement","brg_placement_a"),"placement_configuration_required")
 	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement","brg_placement_offline"),"bridge_offline")
-	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_missing","brg_placement_b"),"not_found")
+	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_missing","brg_placement_b"),"not_found: check assignee_agent_id with agents.list")
 	foreign_owner:=domain.User_ID("foreign_owner")
 	_,user_ok,_:=iface.user_save(&g.repos.users,{user_id=foreign_owner,name="Synthetic foreign owner",status=.Active})
 	testing.expect(t,user_ok)
 	_,foreign_saved,_:=iface.bridge_save_bridge(&g.repos.bridges,{bridge_id="brg_placement_foreign",owner_user_id=foreign_owner,label="Synthetic foreign bridge",status=.Online,created_at=now,updated_at=now})
 	testing.expect(t,foreign_saved)
-	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement","brg_placement_foreign"),"not_found")
+	testing.expect_value(t,mcp_task_target(g,owner,chain.chain_id,"agt_placement","brg_placement_foreign"),"not_found: check bridge_id with bridges.list")
 	for bridge in ([]string{"brg_placement_a","brg_placement_b"}) {
 		instance:="inst_placement_a";if bridge=="brg_placement_b" do instance="inst_placement_b"
 		_,instance_ok,_:=iface.agent_save_instance(&g.repos.agents,{agent_instance_id=instance,owner_user_id=owner,agent_id="agt_placement",bridge_id=bridge,display_name=instance,provider="codex",model=model,chain_id=string(chain.chain_id),runtime_status="running",activity_status="idle",created_at=now,updated_at=now,last_seen_at=now})
@@ -445,7 +445,8 @@ mcp_task_test_mutations :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	id,typed:=output["resource_id"].(json.String)
 	if !testing.expect(t,typed) do return
 	retry:=mcp_task_test_call(h,headers,"tasks.create",args)
-	testing.expect(t,first.body==retry.body)
+	mcp_contract_replayed(t,first,retry)
+	mcp_contract_stored(t,g,view,"tasks.create","create_retry",first)
 	task,found,err:=iface.taskchain_get_task(&g.repos.taskchains,domain.Task_ID(id))
 	if !testing.expect(t,found && err.code==.None) do return
 	testing.expect(t,task.priority==.P0 && output["publish_state"].(json.String)=="draft" && output["revision"]!=nil)
@@ -470,7 +471,7 @@ mcp_task_test_mutations :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	testing.expect(t,mcp_task_test_call(h,headers,"tasks.update",update).body==mcp_task_test_call(h,headers,"tasks.update",update).body)
 	update["request_id"]=json.String("stale_update")
 	stale:=mcp_task_test_call(h,headers,"tasks.update",update)
-	testing.expect(t,strings.contains(stale.body,"revision_conflict"))
+	mcp_reason_expect(t,stale,"revision_conflict: read tasks.get again and review what changed, then send its revision as expected_revision")
 	_,_,receipt,_:=sqlite.mcp_receipt_get(&g.db,view.owner,view.grant,"tasks.update","stale_update")
 	testing.expect(t,!receipt)
 	task,_,_=iface.taskchain_get_task(&g.repos.taskchains,domain.Task_ID(id))

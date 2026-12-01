@@ -32,7 +32,7 @@ mcp_chain_message_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,
 	if h.message==nil do return mcp_tool_result(id,"request_failed",true)
 	_,owned,err:=tc.get_chain_for_read(h.control.chains,mcp.control_auth(view.owner),domain.Task_Chain_ID(args.chain_id))
 	if err.code!=.None && err.code!=.Not_Found && err.code!=.Forbidden do return mcp_tool_result(id,"request_failed",true)
-	if !owned || err.code!=.None do return mcp_tool_result(id,"not_found",true)
+	if !owned || err.code!=.None do return mcp_tool_error(id,"chains.message","not_found")
 	encoded,eerr:=json.marshal(struct {chain_id,body:string}{args.chain_id,args.body},allocator=context.temp_allocator)
 	if eerr!=nil do return mcp_tool_result(id,"request_failed",true)
 	digest:=auth.sha256_hex(string(encoded))
@@ -50,6 +50,6 @@ mcp_chain_message_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,
 	if status!=.Ok || epoch!=view.epoch || vault.vault_id_hex(vid,buf[:])!=view.vault_id do return mcp_tool_result(id,"decryption_unavailable",true)
 	output,code:=h.message(h.create_ctx,raw,view,args.chain_id,args.request_id,digest,string(body))
 	if code=="invalid_token" do return mcp_unauthorized(h)
-	if code!="" do return mcp_tool_result(id,code,true)
+	if code!="" do return mcp_tool_error(id,"chains.message",code)
 	return mcp_tool_result(id,output,false)
 }

@@ -33,9 +33,9 @@ control_read_catalog :: proc(s:^Control_Service,owner,tool:string,a:Catalog_Argu
 	if s.agents==nil || s.agents.agents==nil || s.bridges==nil do return {},"request_failed"
 	auth:=control_auth(owner)
 	agent_active:=true
-	if a.agent_id!="" {row,found,err:=agent.get_agent(s.agents,auth,a.agent_id);if !found || err.code!=.None do return {},"not_found";agent_active=row.state==.Active}
+	if a.agent_id!="" {row,found,err:=agent.get_agent(s.agents,auth,a.agent_id);if !found || err.code!=.None do return {},not_found("agent_id","agents.list");agent_active=row.state==.Active}
 	bridge:domain.Bridge
-	if a.bridge_id!="" {b,found,err:=iface.bridge_get_bridge(s.bridges,a.bridge_id);if !found || err.code!=.None || string(b.owner_user_id)!=owner do return {},"not_found";bridge=b}
+	if a.bridge_id!="" {b,found,err:=iface.bridge_get_bridge(s.bridges,a.bridge_id);if !found || err.code!=.None || string(b.owner_user_id)!=owner do return {},not_found("bridge_id","bridges.list");bridge=b}
 	if a.agent_id!="" && a.bridge_id!="" {
 		support,found,err:=iface.agent_get_support(s.agents.agents,a.agent_id,a.bridge_id)
 		if err.code!=.None && err.code!=.Not_Found do return {},"request_failed"
@@ -106,7 +106,7 @@ control_read_catalog :: proc(s:^Control_Service,owner,tool:string,a:Catalog_Argu
 			owned:=catalog_public_copy(row).(json.Object);append(&rows,owned)
 			last=p.profile_id
 		}
-		if a.provider_profile!="" && !profile_found do return {},"not_found"
+		if a.provider_profile!="" && !profile_found do return {},not_found("provider_profile","providers.list")
 	}
 	out.records=rows[:]
 	return out,""

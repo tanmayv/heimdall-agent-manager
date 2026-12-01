@@ -17,18 +17,18 @@ mcp_mutate_catalog :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mc
 	service:=&g.agents
 	control:=mcp.Control_Service{agents=service}
 	current:domain.Agent
-	if command.tool!="agents.create" {row,found,e:=agent.get_agent(service,principal,a.agent_id);if !found || e.code!=.None do return "","not_found";current=row}
+	if command.tool!="agents.create" {row,found,e:=agent.get_agent(service,principal,a.agent_id);if !found || e.code!=.None do return "",mcp.not_found("agent_id","agents.list");current=row}
 	digest,_,found,rerr:=sqlite.mcp_receipt_get(&g.db,view.owner,view.grant,command.tool,a.request_id)
 	if rerr.code!=.None do return "","request_failed"
-	if found {if digest!=command.digest do return "","idempotency_conflict";result,ok:=sqlite.mcp_receipt_result(&g.db,view.owner,view.grant,command.tool,a.request_id);if !ok || result=="" do return "","request_failed";return result,""}
+	if found {if digest!=command.digest do return "","idempotency_conflict";result,ok:=sqlite.mcp_receipt_result(&g.db,view.owner,view.grant,command.tool,a.request_id);if !ok || result=="" do return "","request_failed";return mcp_replay(command.tool,result),""}
 	if command.tool!="agents.create" {revision,ok:=mcp.catalog_agent_revision(&control,current);if !ok do return "","request_failed";if revision!=a.expected_revision do return "","revision_conflict"}
 	if command.tool=="agents.update" && domain.agent_permission_mode_normalize(current.permission_mode)=="ask" && command.input.permission_mode=="yolo" do return "","permission_escalation_not_allowed"
 	if command.tool=="agents.create" || mcp.catalog_present(a,"template_id") {
 		template_id:=command.input.template_id;if template_id=="" do template_id=domain.TEMPLATE_EMPTY_ID
-		if !agent.agent_template_available(service,domain.User_ID(view.owner),template_id) do return "","not_found"
+		if !agent.agent_template_available(service,domain.User_ID(view.owner),template_id) do return "",mcp.not_found("template_id","agents.get")
 	}
 	// Support updates are configuration only: no launch/stop, no fallback target.
-	for support in a.supports {b,owned,e:=iface.bridge_get_bridge(service.bridges,support.bridge_id);if !owned || e.code!=.None || string(b.owner_user_id)!=view.owner do return "","not_found"}
+	for support in a.supports {b,owned,e:=iface.bridge_get_bridge(service.bridges,support.bridge_id);if !owned || e.code!=.None || string(b.owner_user_id)!=view.owner do return "",mcp.not_found("supports","bridges.list")}
 	row:domain.Agent;ok:bool;operation_err:domain.Domain_Error
 	switch command.tool {
 	case "agents.create":row,ok,operation_err=agent.create_agent(service,principal,command.input)

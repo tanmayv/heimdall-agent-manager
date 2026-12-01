@@ -56,5 +56,5 @@ mcp_resource_security_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control
 	for i in 0..<len(jobs) {jobs[i]={g=g,raw=raw,view=view,command=command};threads[i]=thread.create_and_start_with_poly_data(&jobs[i],mcp_resource_race)}
 	for th in threads {thread.join(th);thread.destroy(th)}
 	context.allocator=allocator
-	for job in jobs do testing.expect(t,job.ok && job.len==jobs[0].len && job.result==jobs[0].result)
+	mcp_contract_race(t,jobs[:])
 }

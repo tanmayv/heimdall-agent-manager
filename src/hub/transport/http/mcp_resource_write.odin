@@ -38,10 +38,10 @@ mcp_resource_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string
 	prior,prior_code:=h.mutate_resource(h.create_ctx,raw,view,{tool=tool,digest=digest,args=args,replay_only=true})
 	if prior_code=="invalid_token" do return mcp_unauthorized(h)
 	if prior_code=="" do return mcp_tool_result(id,prior,false)
-	if prior_code!="receipt_missing" do return mcp_tool_result(id,prior_code,true)
+	if prior_code!="receipt_missing" do return mcp_tool_error(id,tool,prior_code)
 	if a.id!="" {
 		row,_,code:=mcp.resource_get(&h.control,view.owner,mcp.resource_kind(tool),a.id,false)
-		if code!="" do return mcp_tool_result(id,code,true)
+		if code!="" do return mcp_tool_error(id,tool,code)
 		if read_only,_:=row["read_only"].(json.Boolean);bool(read_only) do return mcp_tool_result(id,"read_only",true)
 	}
 	sealed:=make(json.Object,context.temp_allocator)
@@ -86,6 +86,6 @@ mcp_resource_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string
 	if time.tick_since(started)>=30*time.Second || mcp.request_cancelled(&h.requests,handle) do return mcp_tool_result(id,"cancelled",true)
 	result,code:=h.mutate_resource(h.create_ctx,raw,view,{tool=tool,digest=digest,args=args,sealed=sealed})
 	if code=="invalid_token" do return mcp_unauthorized(h)
-	if code!="" do return mcp_tool_result(id,code,true)
+	if code!="" do return mcp_tool_error(id,tool,code)
 	return mcp_tool_result(id,result,false)
 }

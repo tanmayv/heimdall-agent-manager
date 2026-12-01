@@ -23,7 +23,7 @@ mcp_mutate_resource :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:m
 	if code:=mcp_task_write_check(g,raw,view,command.tool);code!="" do return "",code
 	digest,_,found,rerr:=sqlite.mcp_receipt_get(&g.db,view.owner,view.grant,command.tool,a.request_id)
 	if rerr.code!=.None do return "","request_failed"
-	if found {if digest!=command.digest do return "","idempotency_conflict";result,ok:=sqlite.mcp_receipt_result(&g.db,view.owner,view.grant,command.tool,a.request_id);if !ok || result=="" do return "","request_failed";return result,""}
+	if found {if digest!=command.digest do return "","idempotency_conflict";result,ok:=sqlite.mcp_receipt_result(&g.db,view.owner,view.grant,command.tool,a.request_id);if !ok || result=="" do return "","request_failed";return mcp_replay(command.tool,result),""}
 	if command.replay_only do return "","receipt_missing"
 	control:=mcp_resource_control(g);current:json.Object;revision:string
 	if a.id!="" {
@@ -73,10 +73,16 @@ mcp_resource_memory :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Resource_Com
 mcp_resource_error :: proc(err:domain.Domain_Error)->string {code:=mcp_task_error(err);if code=="" do code="request_failed";return code}
 mcp_resource_project :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Resource_Command)->(string,string,string) {
 	a:=c.args;auth:=mcp.control_auth(view.owner);row:domain.Project;ok:bool;err:domain.Domain_Error
-	slug:=a.slug;if slug=="" && c.tool=="projects.create" {label:=mcp.resource_digest(struct {grant,digest:string}{view.grant,c.digest});slug=strings.concatenate({"project_",label[:16]},context.temp_allocator)}
+	name:=mcp.resource_text(c.sealed,"name");slug:=a.slug
+	if c.tool=="projects.create" && slug=="" {
+		// The native default: the last default_path segment, since the name is sealed.
+		// That rule would copy a plaintext name, so refuse one that is not sealed.
+		if !domain.is_vault_armored(name) do return "","","request_failed"
+		slug=project.default_project_slug(name,a.default_path,context.temp_allocator)
+	}
 	switch c.tool {
-	case "projects.create":row,ok,err=project.create(&g.projects,auth,{name=mcp.resource_text(c.sealed,"name"),description=mcp.resource_text(c.sealed,"description"),slug=slug,repo_url=a.repo_url,vcs_kind=a.vcs_kind,default_path=a.default_path})
-	case "projects.update":row,ok,err=project.update(&g.projects,auth,domain.Project_ID(a.id),{name=mcp.resource_text(c.sealed,"name"),description=mcp.resource_text(c.sealed,"description"),slug=slug,repo_url=a.repo_url,vcs_kind=a.vcs_kind,default_path=a.default_path,has_repo_url=mcp.resource_present(a,"repo_url"),has_vcs_kind=mcp.resource_present(a,"vcs_kind")})
+	case "projects.create":row,ok,err=project.create(&g.projects,auth,{name=name,description=mcp.resource_text(c.sealed,"description"),slug=slug,repo_url=a.repo_url,vcs_kind=a.vcs_kind,default_path=a.default_path})
+	case "projects.update":row,ok,err=project.update(&g.projects,auth,domain.Project_ID(a.id),{name=name,description=mcp.resource_text(c.sealed,"description"),slug=slug,repo_url=a.repo_url,vcs_kind=a.vcs_kind,default_path=a.default_path,has_repo_url=mcp.resource_present(a,"repo_url"),has_vcs_kind=mcp.resource_present(a,"vcs_kind")})
 	case "projects.archive":row,ok,err=project.archive_project(&g.projects,auth,domain.Project_ID(a.id))
 	}
 	if !ok || err.code!=.None do return "","",mcp_resource_error(err)
@@ -87,12 +93,12 @@ mcp_resource_project :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Resource_Co
 	return string(row.project_id),domain.project_state_string(row.state),""
 }
 mcp_resource_issue_target :: proc(g:^App_Graph,owner,scope,target,chain:string)->string {
-	if chain!="" {row,found,e:=iface.taskchain_get_chain(&g.repos.taskchains,domain.Task_Chain_ID(chain));if !found || e.code!=.None || string(row.owner_user_id)!=owner do return "not_found"}
+	if chain!="" {row,found,e:=iface.taskchain_get_chain(&g.repos.taskchains,domain.Task_Chain_ID(chain));if !found || e.code!=.None || string(row.owner_user_id)!=owner do return mcp.not_found("chain_id","chains.list")}
 	switch scope {
 	case "","global":if target!="" do return "invalid_arguments: target_id is not accepted"
-	case "project":row,found,e:=iface.project_get(&g.repos.projects,domain.Project_ID(target));if !found || e.code!=.None || string(row.owner_user_id)!=owner do return "not_found"
-	case "agent_id":row,found,e:=iface.agent_get(&g.repos.agents,target);if !found || e.code!=.None || string(row.owner_user_id)!=owner do return "not_found"
-	case "bridge_id":row,found,e:=iface.bridge_get_bridge(&g.repos.bridges,target);if !found || e.code!=.None || string(row.owner_user_id)!=owner do return "not_found"
+	case "project":row,found,e:=iface.project_get(&g.repos.projects,domain.Project_ID(target));if !found || e.code!=.None || string(row.owner_user_id)!=owner do return mcp.not_found("target_id","projects.list")
+	case "agent_id":row,found,e:=iface.agent_get(&g.repos.agents,target);if !found || e.code!=.None || string(row.owner_user_id)!=owner do return mcp.not_found("target_id","agents.list")
+	case "bridge_id":row,found,e:=iface.bridge_get_bridge(&g.repos.bridges,target);if !found || e.code!=.None || string(row.owner_user_id)!=owner do return mcp.not_found("target_id","bridges.list")
 	case:return "invalid_arguments: scope_type is invalid"
 	}
 	return ""

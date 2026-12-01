@@ -56,7 +56,9 @@ mcp_catalog_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,
 	result:=mcp_task_test_output(t,response);if result==nil do return
 	id,_:=result["agent_id"].(json.String)
 	retry:=mcp_task_test_call(h,headers,"agents.create",args)
-	if !testing.expectf(t,strings.has_prefix(string(id),"agt_") && result["state"].(json.String)=="active" && response.body==retry.body,"create/retry: %s / %s",response.body,retry.body) do return
+	if !testing.expectf(t,strings.has_prefix(string(id),"agt_") && result["state"].(json.String)=="active","create: %s",response.body) do return
+	mcp_contract_replayed(t,response,retry)
+	mcp_contract_stored(t,g,view,"agents.create","catalog_create",response)
 	stored,found,_:=iface.agent_get(&g.repos.agents,string(id))
 	testing.expect(t,found && strings.has_prefix(stored.name,"vault:v2:") && strings.has_prefix(stored.slug,"vault:v2:") && strings.has_prefix(stored.instructions,"vault:v2:") && stored.permission_mode=="ask")
 	after,_:=iface.agent_list_instances_by_owner(&g.repos.agents,owner,100)

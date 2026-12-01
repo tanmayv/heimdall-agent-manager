@@ -102,9 +102,9 @@ mcp_task_test_dependencies :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control
 	native_row,_,_:=iface.taskchain_get_task(&g.repos.taskchains,task)
 	stale :: proc(d:^MCP_Deps,owner:domain.User_ID,task:domain.Task_ID,old:string,refs:json.Array,loc:=#caller_location) {
 		stored:=mcp_deps_stored(d,owner)
-		mcp_reason_expect(d.t,mcp_deps_update(d,task,old,"depends_on",refs),"revision_conflict",loc=loc)
-		mcp_reason_expect(d.t,mcp_deps_update(d,task,old,"depends_on",json.Array{}),"revision_conflict",loc=loc)
-		mcp_reason_expect(d.t,mcp_deps_update(d,task,old,"title",json.String("Synthetic stale")),"revision_conflict",loc=loc)
+		mcp_reason_expect(d.t,mcp_deps_update(d,task,old,"depends_on",refs),"revision_conflict: read tasks.get again and review what changed, then send its revision as expected_revision",loc=loc)
+		mcp_reason_expect(d.t,mcp_deps_update(d,task,old,"depends_on",json.Array{}),"revision_conflict: read tasks.get again and review what changed, then send its revision as expected_revision",loc=loc)
+		mcp_reason_expect(d.t,mcp_deps_update(d,task,old,"title",json.String("Synthetic stale")),"revision_conflict: read tasks.get again and review what changed, then send its revision as expected_revision",loc=loc)
 		testing.expect_value(d.t,mcp_deps_stored(d,owner),stored,loc=loc)
 	}
 	edge :: proc(d:^MCP_Deps,principal:contracts.Auth_Context,task,on:domain.Task_ID,add:bool,loc:=#caller_location) {

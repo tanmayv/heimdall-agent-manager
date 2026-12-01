@@ -59,9 +59,9 @@ mcp_task_test_reasons :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Hand
 	stored:=task.brief_json
 	for bad in ([]string{"User","users",view.owner,"inst_placement_b","agt_reason_foreign","agt_missing"}) {
 		refused:=update(g,&service,a,"reason_bad_reviewer");refused["reviewers"]=json.Array{json.String("user"),json.String(bad)}
-		mcp_reason_expect(t,mcp_task_test_call(h,headers,"tasks.update",refused),"not_found")
+		mcp_reason_expect(t,mcp_task_test_call(h,headers,"tasks.update",refused),"not_found: check reviewers with agents.list")
 		create["request_id"]=json.String("reason_bad_create");create["reviewers"]=refused["reviewers"]
-		mcp_reason_expect(t,mcp_task_test_call(h,headers,"tasks.create",create),"not_found")
+		mcp_reason_expect(t,mcp_task_test_call(h,headers,"tasks.create",create),"not_found: check reviewers with agents.list")
 	}
 	task,_,_=iface.taskchain_get_task(&g.repos.taskchains,a)
 	testing.expect_value(t,task.brief_json,stored)

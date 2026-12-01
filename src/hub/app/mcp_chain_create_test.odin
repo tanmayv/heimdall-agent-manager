@@ -83,10 +83,15 @@ mcp_chain_create_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Hand
 		events.poll_detach(&g.event_bus,chain_hint)
 	}
 	chain,found,_:=iface.taskchain_get_chain(&g.repos.taskchains,chain_id)
+	testing.expect_value(t,result["status"].(json.String),json.String("active"))
+	testing.expect_value(t,result["publish_state"].(json.String),json.String("draft"))
+	got,read_code:=mcp.control_read(&h.control,view.owner,"chains.get",{chain_id=string(chain_id)})
+	testing.expect(t,read_code=="" && mcp_chain_test_str(got.chain,"status")==string(result["status"].(json.String)) && mcp_chain_test_str(got.chain,"publish_state")==string(result["publish_state"].(json.String)))
 	testing.expect(t,found && chain.publish_state==.Draft && chain.coordinator_agent_instance_id==id && strings.has_prefix(chain.title,"vault:v2:"))
 	i,instance_found,_:=iface.agent_get_instance(&g.repos.agents,id)
 	testing.expect(t,instance_found && i.agent_id=="agt_placement" && i.chain_id==string(chain_id) && id!="inst_placement_a" && id!="inst_placement_b")
 	conv,conversation_found,_:=iface.content_get_conversation(&g.repos.content,i.conversation_id)
+	mcp_contract_title_nudge(t,g,chain,i)
 	// Native naming: the coordinator keeps "<agent name> #<n>" (instance and its
 	// conversation), never the caller's chain title, which stays on the chain.
 	testing.expectf(t,conversation_found && strings.has_prefix(i.display_name,"Synthetic placement #") && i.display_name!=chain.title && conv.title==i.display_name,"names: instance=%q conversation=%q",i.display_name,conv.title)
@@ -106,16 +111,16 @@ mcp_chain_create_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Hand
 	// Ambiguous dispatch returns committed IDs; it must not roll back or retry.
 	sink.fail=true
 	response:=mcp_task_test_call(h,headers,"chains.create",args)
-	testing.expectf(t,strings.contains(response.body,"coordinator_launch_unconfirmed") && strings.contains(response.body,"chain_id") && strings.contains(response.body,"coordinator_agent_instance_id"),"dispatch failure: %s",response.body)
+	testing.expectf(t,strings.contains(response.body,"coordinator_launch_unconfirmed") && strings.contains(response.body,"publish_state") && strings.contains(response.body,"chain_id") && strings.contains(response.body,"coordinator_agent_instance_id"),"dispatch failure: %s",response.body)
 	after,_=iface.taskchain_list_chains_by_owner(&g.repos.taskchains,owner)
 	testing.expect(t,len(after)==len(before)+3 && len(sink.commands)==3 && !sink.inside_transaction)
 	sink.fail=false
 	mcp_chain_create_project_test(t,g,h,headers,view,args,&sink,len(before)+3)
 	// Direct callback invocation cannot bypass argument validation or revocation.
-	_,_,bad:=mcp_create_chain(g,raw,view,{},chain.title,chain.description)
+	_,bad:=mcp_create_chain(g,raw,view,{},chain.title,chain.description)
 	testing.expect_value(t,bad,"coordinator_agent_id_and_bridge_id_required")
 	_=mcp.delegation_revoke(&g.mcp_delegation,view.owner,view.grant)
-	_,_,revoked:=mcp_create_chain(g,raw,view,{coordinator_agent_id="agt_placement",bridge_id="brg_placement_a"},chain.title,chain.description)
+	_,revoked:=mcp_create_chain(g,raw,view,{coordinator_agent_id="agt_placement",bridge_id="brg_placement_a"},chain.title,chain.description)
 	testing.expect(t,revoked!="" && len(sink.commands)==4)
 }
 

@@ -25,13 +25,13 @@ resource_get :: proc(s:^Control_Service,owner,kind,id:string,detail:bool)->(json
 	switch kind {
 	case "artifact":return resource_artifact_get(s,owner,id,detail)
 	case "memory":
-		m,found,err:=content.get_memory(s.content,auth,id);if !found || err.code!=.None do return nil,"","not_found"
+		m,found,err:=content.get_memory(s.content,auth,id);if !found || err.code!=.None do return nil,"",not_found("memory_id","memories.list")
 		if len(m.agent_ids)>100 || len(m.project_ids)>100 || len(m.bridge_ids)>100 || len(m.template_ids)>100 do return nil,"","result_too_large"
 		revision=resource_digest(m)
 		row=json.Object{"owner_user_id"=json.String(m.owner_user_id),"memory_id"=json.String(m.memory_id),"read_only"=json.Boolean(m.owner_user_id=="system"),"title"=json.String(m.title),"description"=json.String(m.description),"type"=json.String(domain.memory_type_string(m.type)),"status"=json.String(m.status),"expires_at"=json.String(m.expires_at),"agent_ids"=resource_strings(m.agent_ids),"project_ids"=resource_project_ids(m.project_ids),"bridge_ids"=resource_strings(m.bridge_ids),"template_ids"=resource_strings(m.template_ids),"proposed_by_instance_id"=json.String(m.proposed_by_instance_id),"proposed_in_chain_id"=json.String(m.proposed_in_chain_id),"created_at"=json.String(m.created_at),"updated_at"=json.String(m.updated_at)}
 		if detail {row["body"]=json.String(m.body);row["evidence"]=json.String(m.evidence)}
 	case "project":
-		p,found,err:=project.get(s.projects,auth,domain.Project_ID(id));if !found || err.code!=.None do return nil,"","not_found"
+		p,found,err:=project.get(s.projects,auth,domain.Project_ID(id));if !found || err.code!=.None do return nil,"",not_found("project_id","projects.list")
 		paths:[]domain.Project_Bridge_Path;code:string
 		revision,paths,code=resource_project_revision(s,p);if code!="" do return nil,"",code
 		row=json.Object{"owner_user_id"=json.String(p.owner_user_id),"project_id"=json.String(p.project_id),"name"=json.String(p.name),"slug"=json.String(p.slug),"description"=json.String(p.description),"repo_url"=json.String(p.repo_url),"vcs_kind"=json.String(p.vcs_kind),"default_path"=json.String(p.default_path),"state"=json.String(domain.project_state_string(p.state)),"created_at"=json.String(p.created_at),"updated_at"=json.String(p.updated_at)}
@@ -41,7 +41,7 @@ resource_get :: proc(s:^Control_Service,owner,kind,id:string,detail:bool)->(json
 			row["bridge_paths"]=items
 		}
 	case "issue":
-		i,found,err:=issue.get_issue(s.issues,auth,domain.Issue_ID(id));if !found || err.code!=.None do return nil,"","not_found"
+		i,found,err:=issue.get_issue(s.issues,auth,domain.Issue_ID(id));if !found || err.code!=.None do return nil,"",not_found("issue_id","issues.list")
 		revision=resource_digest(i)
 		row=json.Object{"owner_user_id"=json.String(i.owner_user_id),"issue_id"=json.String(i.issue_id),"title"=json.String(i.title),"description"=json.String(i.description),"created_by"=json.String(i.created_by),"status"=json.String(domain.issue_status_string(i.status)),"scope_type"=json.String(domain.issue_scope_type_string(i.scope_type)),"target_id"=json.String(i.target_id),"chain_id"=json.String(i.chain_id),"vote_count"=json.Integer(i.vote_count),"comment_count"=json.Integer(i.comment_count),"created_at"=json.String(i.created_at),"updated_at"=json.String(i.updated_at),"closed_at"=json.String(i.closed_at)}
 		if !detail do row["description_limit"]=json.Integer(512)

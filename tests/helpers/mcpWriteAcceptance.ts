@@ -32,8 +32,8 @@ export async function mcpWriteAcceptance(h: Hub, token: string, legacy: string, 
   check(row.title === edit.title && row.description === edit.description && row.configuration_revision !== draft.configuration_revision, 'chains.update stores title and description');
   await replays('chains.update', edit, edited, 'chains.update replay is stable');
   await refuse(token, 'chains.update', { ...edit, title: 'Other' }, 'idempotency_conflict', 'chains.update refuses a changed payload under one request_id');
-  await refuse(token, 'chains.update', { ...edit, request_id: 'chain-stale' }, 'revision_conflict', 'chains.update refuses a stale revision');
-  await refuse(token, 'chains.update', { chain_id: 'chain_missing', request_id: 'chain-missing', expected_revision: row.configuration_revision, title: 'x' }, 'not_found', 'chains.update refuses an unknown chain');
+  await refuse(token, 'chains.update', { ...edit, request_id: 'chain-stale' }, 'revision_conflict: read chains.get again and review what changed, then send its configuration_revision as expected_revision', 'chains.update refuses a stale revision');
+  await refuse(token, 'chains.update', { chain_id: 'chain_missing', request_id: 'chain-missing', expected_revision: row.configuration_revision, title: 'x' }, 'not_found: check chain_id with chains.list', 'chains.update refuses an unknown chain');
   await refuse(legacy, 'chains.update', { ...edit, request_id: 'chain-legacy' }, 'scope_missing', 'legacy grant cannot update chains');
   await h.tool(token, 'chains.update', { chain_id, request_id: 'chain-clear', expected_revision: await revision(), description: '' });
   row = await chain();
@@ -55,8 +55,8 @@ export async function mcpWriteAcceptance(h: Hub, token: string, legacy: string, 
   check(after.title === change.title && after.description === change.description && after.priority === 'p0' && after.revision !== before.revision, 'tasks.update stores title, description and priority');
   await replays('tasks.update', change, changed, 'tasks.update replay is stable');
   await refuse(token, 'tasks.update', { ...change, title: 'Other' }, 'idempotency_conflict', 'tasks.update refuses a changed payload under one request_id');
-  await refuse(token, 'tasks.update', { ...change, request_id: 'task-stale' }, 'revision_conflict', 'tasks.update refuses a stale revision');
-  await refuse(token, 'tasks.update', { ...change, request_id: 'task-wrong-chain', chain_id: otherChainId, expected_revision: after.revision }, 'not_found', 'tasks.update refuses a task of another chain');
+  await refuse(token, 'tasks.update', { ...change, request_id: 'task-stale' }, 'revision_conflict: read tasks.get again and review what changed, then send its revision as expected_revision', 'tasks.update refuses a stale revision');
+  await refuse(token, 'tasks.update', { ...change, request_id: 'task-wrong-chain', chain_id: otherChainId, expected_revision: after.revision }, 'not_found: check chain_id and task_id with tasks.list', 'tasks.update refuses a task of another chain');
   await refuse(legacy, 'tasks.update', { ...change, request_id: 'task-legacy' }, 'scope_missing', 'legacy grant cannot update tasks');
   await refuse(token, 'tasks.update', { chain_id, task_id, request_id: 'task-no-reason', expected_revision: after.revision, goal: 'Edited goal' }, '-32602 invalid_arguments: reason is required', 'tasks.update needs a reason for a new goal');
   await h.tool(token, 'tasks.update', { chain_id, task_id, request_id: 'task-goal', expected_revision: after.revision, goal: 'Edited goal', acceptance: ['Edited acceptance'], reason: 'Synthetic requirement change' });

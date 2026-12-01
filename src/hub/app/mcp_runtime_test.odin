@@ -137,6 +137,7 @@ mcp_runtime_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,
 	testing.expect(t,strings.contains(sink.commands[0].body_json,`"permission_mode":"ask"`))
 	before,_:=iface.agent_list_instances_by_owner(&g.repos.agents,domain.User_ID(view.owner),100)
 	retry:=mcp_task_test_output(t,mcp_runtime_heap_call(h,headers,"instances.create",create));if retry==nil do return
+	replayed,_:=retry["replayed"].(json.Boolean);testing.expect(t,"replayed" not_in result && bool(replayed))
 	after,_:=iface.agent_list_instances_by_owner(&g.repos.agents,domain.User_ID(view.owner),100)
 	testing.expect(t,retry["agent_instance_id"].(json.String)==id && len(sink.commands)==1 && len(after)==len(before))
 	i,_,_:=iface.agent_get_instance(&g.repos.agents,string(id));conversation,_,_:=iface.content_get_conversation(&g.repos.content,i.conversation_id)

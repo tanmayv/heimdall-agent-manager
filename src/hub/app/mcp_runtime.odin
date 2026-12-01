@@ -49,28 +49,28 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 		finished=true
 		committed,commit_err:=iface.unit_of_work_commit(&uow)
 		if !committed || commit_err.code!=.None do return "","request_failed"
-		return mcp_runtime_poll(g,view,state),""
+		return mcp_replay(tool,mcp_runtime_poll(g,view,state)),""
 	}
 	if tool=="instances.operations" do return "","not_found"
 	principal:=mcp.control_auth(view.owner)
 	i:domain.Agent_Instance;create_title:string
 	control:=mcp.Control_Service{agents=&g.agents}
 	if tool=="instances.create" {
-		definition,found,err:=agent.get_agent(&g.agents,principal,a.agent_id);if !found || err.code!=.None do return "","not_found"
+		definition,found,err:=agent.get_agent(&g.agents,principal,a.agent_id);if !found || err.code!=.None do return "",mcp.not_found("agent_id","agents.list")
 		create_title=definition.name
 		revision,ok:=mcp.catalog_agent_revision(&control,definition);if !ok do return "","request_failed";if revision!=a.expected_revision do return "","revision_conflict"
 		chain,chain_found,chain_err:=iface.taskchain_get_chain(&g.repos.taskchains,domain.Task_Chain_ID(a.chain_id))
-		if !chain_found || chain_err.code!=.None || string(chain.owner_user_id)!=view.owner do return "","not_found"
+		if !chain_found || chain_err.code!=.None || string(chain.owner_user_id)!=view.owner do return "",mcp.not_found("chain_id","chains.list")
 		if chain.status!=.Active do return "","conflict: chain_inactive"
 	} else {
-		row,found,err:=agent.get_instance(&g.agents,principal,a.agent_instance_id);if !found || err.code!=.None || row.kind!="agent" do return "","not_found";i=row
+		row,found,err:=agent.get_instance(&g.agents,principal,a.agent_instance_id);if !found || err.code!=.None || row.kind!="agent" do return "",mcp.not_found("agent_instance_id","instances.list");i=row
 		if mcp.runtime_revision(i)!=a.expected_revision do return "","revision_conflict"
 		if code:=mcp_runtime_idle(g,i);code!="" do return "",code
 		if busy,busy_err:=iface.agent_runtime_busy(&g.repos.agents,i.agent_instance_id);busy_err.code!=.None {return "","request_failed"} else if busy && a.retry_request_id=="" {return "","runtime_busy"}
 	}
 	if tool=="instances.create" || tool=="instances.reconfigure" {
 		bridge,found,err:=iface.bridge_get_bridge(&g.repos.bridges,a.bridge_id)
-		if !found || err.code!=.None || string(bridge.owner_user_id)!=view.owner do return "","not_found"
+		if !found || err.code!=.None || string(bridge.owner_user_id)!=view.owner do return "",mcp.not_found("bridge_id","bridges.list")
 		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_runtime_registry_has_live(g.agents.bridge_runtime_registry,a.bridge_id) do return "","bridge_offline"
 		durable:=a.agent_id;if tool=="instances.reconfigure" do durable=i.agent_id
 		_,valid,validation_err:=agent.resolve_provider_model(&g.agents,principal,durable,a.bridge_id,{provider=a.provider,provider_profile=a.provider_profile,model=a.model})
@@ -90,14 +90,14 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	state.native_key=state.result.operation_id
 	if a.retry_request_id!="" {
 		prior_json,found:=sqlite.mcp_receipt_result(&g.db,view.owner,view.grant,"instances.reconfigure",a.retry_request_id);prior:MCP_Runtime_State
-		if !found || json.unmarshal_string(prior_json,&prior,.JSON,context.temp_allocator)!=nil || prior.result.agent_instance_id!=i.agent_instance_id do return "","not_found"
+		if !found || json.unmarshal_string(prior_json,&prior,.JSON,context.temp_allocator)!=nil || prior.result.agent_instance_id!=i.agent_instance_id do return "",mcp.not_found("retry_request_id","instances.operations")
 		if prior.args.bridge_id!=a.bridge_id || prior.args.project_id!=a.project_id || prior.args.provider!=a.provider || prior.args.provider_profile!=a.provider_profile || prior.args.model!=a.model do return "","idempotency_conflict"
 		state.native_key=prior.native_key
 		op,op_found,err:=iface.instance_reconfiguration_get(&g.repos.agents,view.owner,i.agent_instance_id,state.native_key)
-		if !op_found || err.code!=.None do return "","not_found"
+		if !op_found || err.code!=.None do return "",mcp.not_found("retry_request_id","instances.operations")
 		valid:=op.phase==.Recovery_Required && op.revision==a.expected_operation_revision
 		domain.instance_reconfiguration_destroy(&op)
-		if !valid do return "","revision_conflict"
+		if !valid do return "","revision_conflict: read instances.operations again and review what changed, then send its operation_revision as expected_operation_revision"
 	}
 	prepared:=false
 	if tool=="instances.create" {

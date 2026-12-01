@@ -118,7 +118,7 @@ mcp_chain_update_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Hand
 	edit["title"]=json.String("Different title")
 	testing.expect(t,strings.contains(mcp_chain_update_call(&f,edit).body,"idempotency_conflict"))
 	edit["request_id"]=json.String("edit_stale")
-	testing.expect(t,strings.contains(mcp_chain_update_call(&f,edit).body,"revision_conflict"))
+	mcp_reason_expect(t,mcp_chain_update_call(&f,edit),"revision_conflict: read chains.get again and review what changed, then send its configuration_revision as expected_revision")
 	_,_,stale_receipt,_:=sqlite.mcp_receipt_get(&g.db,view.owner,view.grant,"chains.update","edit_stale")
 	testing.expect(t,!stale_receipt)
 	// The revision covers native title, description and status edits.

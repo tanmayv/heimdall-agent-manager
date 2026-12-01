@@ -35,7 +35,7 @@ mcp_artifact_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers
 	create:=json.Object{"request_id"=json.String("artifact_create"),"name"=json.String("Private result.md"),"description"=json.String("Private summary"),"content"=json.String("# Private result\nTask finished."),"content_type"=json.String("text/markdown"),"task_id"=json.String("task_comment"),"agent_id"=json.String("agt_placement")}
 	response:=mcp_resource_heap_call(h,headers,"artifacts.create",create);result:=mcp_task_test_output(t,response);if result==nil do return
 	id:=result["resource_id"].(json.String);testing.expect(t,result["link"].(json.String)==json.String(strings.concatenate({"artifact://",string(id)},context.temp_allocator)))
-	testing.expect(t,response.body==mcp_resource_heap_call(h,headers,"artifacts.create",create).body)
+	mcp_contract_replayed(t,response,mcp_resource_heap_call(h,headers,"artifacts.create",create))
 	native,found,_:=iface.content_get_artifact(&g.repos.content,string(id));testing.expect(t,found && strings.has_prefix(native.content,"vault:v2:") && strings.has_prefix(native.name,"vault:v2:") && strings.has_prefix(native.description,"vault:v2:") && native.chain_id=="chain_comment" && native.task_id=="task_comment")
 	row:=mcp_resource_first(t,h,headers,"artifacts.get",json.Object{"artifact_id"=id});if row==nil do return
 	testing.expect(t,row["content"].(json.String)=="# Private result\nTask finished." && row["name"].(json.String)=="Private result.md" && row["link"].(json.String)==result["link"].(json.String))
@@ -132,7 +132,7 @@ mcp_artifact_security_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control
 	for &job,i in jobs {job.g=g;job.raw=raw;job.view=view;job.command=command;threads[i]=thread.create_and_start_with_poly_data(&jobs[i],mcp_resource_race)}
 	for th in threads {thread.join(th);thread.destroy(th)}
 	context.allocator=allocator
-	for job in jobs do testing.expect(t,job.ok && job.len==jobs[0].len && job.result==jobs[0].result)
+	mcp_contract_race(t,jobs[:])
 }
 
 @(private="file") mcp_bundle_probe_seen:int
@@ -149,7 +149,7 @@ mcp_artifact_bundle_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_H
 	create:=json.Object{"request_id"=json.String("bundle_create"),"name"=json.String("Site"),"description"=json.String("Static site"),"entry"=json.String("index.html"),"files"=files,"task_id"=json.String("task_comment")}
 	response:=mcp_resource_heap_call(h,headers,"artifacts.create",create);result:=mcp_task_test_output(t,response);if result==nil do return
 	id:=string(result["resource_id"].(json.String))
-	testing.expect(t,response.body==mcp_resource_heap_call(h,headers,"artifacts.create",create).body,"bundle create replays its receipt")
+	mcp_contract_replayed(t,response,mcp_resource_heap_call(h,headers,"artifacts.create",create))
 	native,found,_:=iface.content_get_artifact(&g.repos.content,id)
 	testing.expect(t,found && native.kind=="html-bundle" && native.content_type=="application/zip" && native.ext=="zip" && strings.has_prefix(native.content,"vault:v2:") && strings.has_prefix(native.name,"vault:v2:") && native.chain_id=="chain_comment")
 	testing.expect(t,!strings.contains(native.content,"color:red") && !strings.contains(native.content,"doctype"),"stored content is ciphertext only")
