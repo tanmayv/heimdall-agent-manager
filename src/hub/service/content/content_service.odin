@@ -1,5 +1,6 @@
 package content
 
+import taskv2 "odin_test:hub/service/taskv2"
 import eventinbox "odin_test:hub/service/eventinbox"
 
 import "core:encoding/json"
@@ -58,7 +59,7 @@ Channel_Display_Hook :: struct {
 	ctx: rawptr,
 	get: proc(ctx: rawptr,m: domain.Chat_Message) -> Channel_Display,
 }
-Content_Service :: struct { channel_display: Channel_Display_Hook, channel_quote: Channel_Quote_Hook, reply_proof: Reply_Proof_Hook, messages_read: Messages_Read_Hook, uow_factory: ^iface.Unit_Of_Work_Factory, vault_directory: ^iface.Vault_Directory_Repository, agent_configuration_service: ^agent_service.Agent_Service, content: ^iface.Content_Repository, agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, projects: ^iface.Project_Repository, taskchains: ^iface.Taskchain_Repository, bridge_command_sink: project_service.Bridge_Command_Sink, clock: ^platform.Clock, ids: ^platform.ID_Generator, title_nudge_cooldown_seconds: int, audit_mode: bool, attention: ^contracts.Attention_Notifier, user_activity: User_Activity_Hook }
+Content_Service :: struct { cards: ^iface.Card_Repository, question_tasks: ^taskv2.Service, channel_display: Channel_Display_Hook, channel_quote: Channel_Quote_Hook, reply_proof: Reply_Proof_Hook, messages_read: Messages_Read_Hook, uow_factory: ^iface.Unit_Of_Work_Factory, vault_directory: ^iface.Vault_Directory_Repository, agent_configuration_service: ^agent_service.Agent_Service, content: ^iface.Content_Repository, agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, projects: ^iface.Project_Repository, taskchains: ^iface.Taskchain_Repository, bridge_command_sink: project_service.Bridge_Command_Sink, clock: ^platform.Clock, ids: ^platform.ID_Generator, title_nudge_cooldown_seconds: int, audit_mode: bool, attention: ^contracts.Attention_Notifier, card_source: iface.Card_Source_Hook, user_activity: User_Activity_Hook }
 Memory_Input :: struct { title,description,body,evidence,status,expires_at: string, proposed_by_instance_id,proposed_in_chain_id: string, agent_ids,template_ids,bridge_ids: []string, project_ids: []domain.Project_ID, type: domain.Memory_Type }
 Memory_Update_Input :: struct {
 	title:            string,
@@ -95,7 +96,8 @@ Memory_Filter :: struct {
 }
 Chat_Input :: struct { agent_id,agent_instance_id,chain_id,title,initial_body,artifact_ids_json,bridge_id,provider,provider_profile,model: string, project_id: domain.Project_ID }
 // reply_to_message_id: an agent reply's explicit answered input (chat send --reply-to).
-Message_Input :: struct { body,artifact_ids_json,message_type,metadata_json,reply_to_message_id: string }
+// action_card_id: the decided card a user message reports (action_card_outcome.odin).
+Message_Input :: struct { body,artifact_ids_json,message_type,metadata_json,reply_to_message_id,action_card_id: string }
 Pane_Capture_Input :: struct { width, settle_ms, line_limit: int }
 Pane_Capture_Result_Input :: struct { command_id,pane_capture_request_id,conversation_id,message_id,agent_instance_id,output,error_code,message: string, ok,truncated: bool, width,line_count: int }
 // acp_agent_unread: the ACP agent's own read; unread also covers bridge-admitted

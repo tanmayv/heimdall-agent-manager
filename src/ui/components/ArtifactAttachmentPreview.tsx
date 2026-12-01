@@ -85,9 +85,10 @@ function joinArtifactUrl(daemonUrl: string | undefined, path: string): string {
   return base ? `${base}${path}` : path;
 }
 
-async function fetchArtifactJson(url: string, token: string): Promise<any> {
+async function fetchArtifactJson(url: string, token: string, signal: AbortSignal): Promise<any> {
   const response = await fetch(url, {
     credentials: 'include',
+    signal,
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
   if (!response.ok) throw new Error(`Artifact metadata failed (${response.status})`);
@@ -95,9 +96,10 @@ async function fetchArtifactJson(url: string, token: string): Promise<any> {
   return body?.artifact || body?.data || body;
 }
 
-async function fetchArtifactBlob(url: string, token: string): Promise<Blob> {
+async function fetchArtifactBlob(url: string, token: string, signal: AbortSignal): Promise<Blob> {
   const response = await fetch(url, {
     credentials: 'include',
+    signal,
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
   if (!response.ok) throw new Error(`Artifact image failed (${response.status})`);
@@ -118,7 +120,7 @@ export function useArtifactAltText(name: string | null | undefined, fallback: st
 }
 
 export function useArtifactPreview({ artifactId = '', artifact = null, session: sessionProp }: { artifactId?: string; artifact?: ArtifactPreviewMeta | null; session?: ArtifactPreviewSession }): ArtifactPreviewState {
-  const storeSession = useSelector((state: any) => state.chat?.session || {});
+  const storeSession = useSelector((state: any) => state.chat?.session);
   const session = normalizeSession(sessionProp, storeSession);
   const token = authToken(session);
   const id = artifactId || artifactIdOf(artifact);
@@ -136,12 +138,13 @@ export function useArtifactPreview({ artifactId = '', artifact = null, session: 
     setError('');
     if (!id || propMeta) return;
     let cancelled = false;
+    const abort = new AbortController();
     setLoadingMeta(true);
-    fetchArtifactJson(joinArtifactUrl(session.daemonUrl, `/api/v1/artifacts/${encodeURIComponent(id)}`), token)
+    fetchArtifactJson(joinArtifactUrl(session.daemonUrl, `/api/v1/artifacts/${encodeURIComponent(id)}`), token, abort.signal)
       .then((meta) => { if (!cancelled) setFetchedMeta(meta || null); })
       .catch((err) => { if (!cancelled) setError(String(err?.message || err || 'Artifact metadata failed')); })
       .finally(() => { if (!cancelled) setLoadingMeta(false); });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; abort.abort(); };
   }, [id, propMeta, session.daemonUrl, token]);
 
   const meta = propMeta || fetchedMeta;
@@ -153,9 +156,10 @@ export function useArtifactPreview({ artifactId = '', artifact = null, session: 
     setLockReason('');
     if (!id || !image) return;
     let cancelled = false;
+    const abort = new AbortController();
     let nextUrl = '';
     setLoadingContent(true);
-    fetchArtifactBlob(joinArtifactUrl(session.daemonUrl, `/api/v1/artifacts/${encodeURIComponent(id)}/content`), token)
+    fetchArtifactBlob(joinArtifactUrl(session.daemonUrl, `/api/v1/artifacts/${encodeURIComponent(id)}/content`), token, abort.signal)
       // The active CryptoKey is a module-level ref, so it is read when the bytes arrive.
       .then((blob) => openArtifactContentBlob(blob, isUnlocked ? getActiveVaultKey() : null))
       .then((opened) => {
@@ -172,6 +176,7 @@ export function useArtifactPreview({ artifactId = '', artifact = null, session: 
       .finally(() => { if (!cancelled) setLoadingContent(false); });
     return () => {
       cancelled = true;
+      abort.abort();
       if (nextUrl) URL.revokeObjectURL(nextUrl);
     };
   }, [id, image, session.daemonUrl, token, isUnlocked]);

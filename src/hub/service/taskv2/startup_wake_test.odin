@@ -55,14 +55,20 @@ startup_wake_grant_generation_is_transactional_and_retries_reuse_it :: proc(t: ^
 	current, _, _ = iface.agent_get_instance(&fx.agents, "inst_w1")
 	testing.expect_value(t, current.run_count, 8)
 	testing.expect(t, !wake_log_has_run(log, "inst_w1"), "live notification has no run effect")
-	// SCHED-1a (REQ-SCHED-25): the worker's next task gets a fresh process even
-	// while the completed task's child is still running: exactly one more
-	// generation, delivered as a launch, never a nudge.
+	// SCHED-1a (REQ-SCHED-25): the worker's next task gets a fresh process:
+	// exactly one more generation, delivered as a launch, never a nudge. While
+	// the completed task's child may still run, that generation is not opened.
 	current.runtime_status = "running"
 	_, _, _ = iface.agent_save_instance(&fx.agents, current)
 	submit_via_release(t, fx, lease)
+	testing.expect(t, wake_log_has_stop(log, "inst_w1"), "completion stops the old child")
 	wake_log_reset(log)
 	_ = publish_task(t, fx, chain, "task_startup_wake_next")
+	current, _, _ = iface.agent_get_instance(&fx.agents, "inst_w1")
+	testing.expect_value(t, current.run_count, 8)
+	testing.expect_value(t, len(log.cmds), 0)
+	testing.expect_value(t, get_task(fx, "task_startup_wake_next").state, domain.Task_State.Ready)
+	if !confirm_stop_and_rematch(t, fx, "inst_w1") do return
 	current, _, _ = iface.agent_get_instance(&fx.agents, "inst_w1")
 	testing.expect_value(t, current.run_count, 9)
 	if !testing.expect(t, len(log.cmds) > 0, "next grant is delivered") do return

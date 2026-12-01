@@ -102,7 +102,7 @@ agent_action_lease_heartbeat_handler :: proc(ctx: rawptr, req: Request) -> Respo
 
 // ---- M2 lease verbs ------------------------------------------------------------------
 
-// POST /api/v1/agent-actions/lease/submit  params: {lease_id?, summary, handoff?, output?, vcs?, artifacts?}
+// POST /api/v1/agent-actions/lease/submit  params: {lease_id?, summary, handoff?, output?, vcs?, artifacts?, user_ask?, plan?}
 // The removed verify params (verify, skip_verify, skip_verify_reason, auto) are
 // accepted and ignored for one release, with a verify_removed warning (M2).
 // E12 (REQ-2): submit/handoff/switch/block publish no task event here. The
@@ -117,11 +117,14 @@ agent_action_lease_submit_handler :: proc(ctx: rawptr, req: Request) -> Response
 	// Facet bodies are stored VERBATIM: slice them out of the raw request
 	// (never through a parse → marshal round trip).
 	params := verbatim_params(req.body)
+	ask, plan, ask_err := lease_ask_metadata_wire(params, true)
+	if ask_err.code != .None do return respond_error(ask_err, req.request_id)
 	res, sok, err := taskv2.lease_submit(h.task_engine, auth, taskv2.Submit_Input{
 		requirements_revision = i64(jsonx.extract_int(params, "requirements_revision", 0, true)),
 		lease_id = json_string(params, "lease_id"), summary = json_string(params, "summary"),
 		handoff_json = verbatim_field(params, "handoff"), output_json = verbatim_field(params, "output"),
 		vcs_json = verbatim_field(params, "vcs"), artifacts_json = verbatim_field(params, "artifacts"),
+		user_ask_json = ask, plan = plan,
 	})
 	if !sok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_submit", fmt.tprintf("submitted %s (%s)", res.task.task_id, res.outcome))
@@ -169,11 +172,42 @@ agent_action_lease_block_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	if !ok do return resp
 	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
 	params := verbatim_params(req.body)
-	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = json_string(params, "summary")})
+	ask, _, ask_err := lease_ask_metadata_wire(params, false)
+	if ask_err.code != .None do return respond_error(ask_err, req.request_id)
+	source := json_string(params, contracts.BLOCK_QUESTION_SOURCE_KEY)
+	if source == "" && json_key_present(params, contracts.BLOCK_QUESTION_SOURCE_KEY) {
+		return respond_error(domain.domain_error(.Validation_Failed, "source_message_id must be a nonempty string"), req.request_id)
+	}
+	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = json_string(params, "summary"), user_ask_json = ask, source_message_id = source})
 	if !bok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_block", fmt.tprintf("blocked %s", task.task_id))
 	data, _ := json.marshal(make_simple_task_wire(task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	return respond_success(fmt.tprintf("{{\"task\":%s}}", string(data)), req.request_id, auth_ctx_server_time(req), 200)
+}
+
+// Read optional metadata by presence and type. The facet extractor only
+// accepts composite JSON values, so it cannot distinguish null from omission
+// or read the plan's string. Keep the ask bytes for strict contract validation.
+lease_ask_metadata_wire :: proc(params: string, submit: bool) -> (ask, plan: string, err: domain.Domain_Error) {
+	root, _ := jsonx.parse_body(params, context.temp_allocator)
+	obj, _ := root.(json.Object)
+	if value, exists := obj["user_ask"]; exists {
+		if _, typed := value.(json.Object); !typed {
+			return "", "", domain.domain_error(.Validation_Failed, "user_ask must be an object")
+		}
+		ask = verbatim_field(params, "user_ask")
+		if ask == "" do return "", "", domain.domain_error(.Validation_Failed, "user_ask must be a top-level object")
+	}
+	if submit {
+		if value, exists := obj["plan"]; exists {
+			sealed, typed := value.(json.String)
+			if !typed || sealed == "" {
+				return "", "", domain.domain_error(.Validation_Failed, "plan must be nonempty sealed Markdown")
+			}
+			plan = string(sealed)
+		}
+	}
+	return ask, plan, {}
 }
 
 // POST /api/v1/agent-actions/review/post  params: {task_id?, verdict, findings?:[…], on_behalf_of?}
@@ -216,7 +250,13 @@ agent_action_task_fetch_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	params := json_object_raw(req.body, "params")
 	task, tok, terr := taskchain_service.get_task_for_read(h.taskchains, auth, domain.Task_ID(json_string(params, "task_id")))
 	if !tok do return respond_error(terr, req.request_id)
-	raw, fok, err := taskv2.task_fetch(h.task_engine, task, json_string(params, "ref"))
+	ref := json_string(params, "ref")
+	if strings.trim_space(ref) == contracts.BLOCK_QUESTION_ANSWER_FETCH {
+		raw, fetched, fetch_err := taskv2.fetch_linked_question_answer(h.task_engine, auth, task)
+		if !fetched do return respond_error(fetch_err, req.request_id)
+		return respond_success(raw, req.request_id, auth_ctx_server_time(req), 200)
+	}
+	raw, fok, err := taskv2.task_fetch(h.task_engine, task, ref)
 	if !fok do return respond_error(err, req.request_id)
 	return respond_success(raw, req.request_id, auth_ctx_server_time(req), 200)
 }

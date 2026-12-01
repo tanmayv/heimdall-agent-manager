@@ -184,7 +184,7 @@ Reuse_Scan :: struct {
 	// and names the Start agent card reason (REQ-SCHED-32). A Dead instance
 	// (terminated, or failed without a typed error) does not: an agent with
 	// only Dead instances gets a new one (REQ-SCHED-30 (5)).
-	failure:       string,
+	failure:       Launch_Failure,
 	// unusable: a free instance that could not be reused because of its
 	// bridge (offline, ineligible, provider, busy directory); recorded with
 	// the grant (REQ-SCHED-31).
@@ -214,12 +214,17 @@ bridge_reuse_problem :: proc(svc: ^Service, ctx: ^Match_Context, fleet: domain.T
 // its pinned selection, not the placement's, is what to diagnose.
 @(private = "package")
 instance_runtime_problem :: proc(svc: ^Service, inst: domain.Agent_Instance) -> string {
-	if svc.agent_service == nil || svc.agent_service.providers == nil do return ""
+	return instance_runtime_failure(svc, inst).reason
+}
+
+@(private = "package")
+instance_runtime_failure :: proc(svc: ^Service, inst: domain.Agent_Instance) -> Launch_Failure {
+	if svc.agent_service == nil || svc.agent_service.providers == nil do return {}
 	selection, err := agent.launch_selection_launchable(svc.agent_service, inst)
 	defer domain.fleet_runtime_destroy(selection)
-	if err.code == .None do return ""
-	if selection.provider == "" || selection.model == "" do return fmt.tprintf("instance %s has no launchable runtime: %s", inst.agent_instance_id, err.message)
-	return fmt.tprintf("instance %s is pinned to %s/%s (profile %s), which is no longer available on bridge %s: %s; reconfigure the instance or run Fleet Apply", inst.agent_instance_id, selection.provider, selection.model, domain.profile_effective_id(selection.provider, selection.provider_profile), inst.bridge_id, err.message)
+	if err.code == .None do return {}
+	if selection.provider == "" || selection.model == "" do return {fmt.tprintf("instance %s has no launchable runtime: %s", inst.agent_instance_id, err.message), err.message}
+	return {fmt.tprintf("instance %s is pinned to %s/%s (profile %s), which is no longer available on bridge %s: %s; reconfigure the instance or run Fleet Apply", inst.agent_instance_id, selection.provider, selection.model, domain.profile_effective_id(selection.provider, selection.provider_profile), inst.bridge_id, err.message), err.message}
 }
 
 // reuse_scan is the read-only part of instance choice. `u` (may be nil) only
@@ -241,13 +246,13 @@ reuse_scan :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		if held { scan.held += 1; scan.occupied += 1; continue }
 		if busy, err := iface.agent_runtime_busy(svc.agents, inst.agent_instance_id); busy || err.code != .None {
 			if !held do scan.occupied += 1
-			if in_scope && !held do scan.failure = "instance has a pending runtime action"
+			if in_scope && !held do scan.failure = launch_failure("instance has a pending runtime action")
 			continue
 		}
 		// A person stopped this instance: never re-woken, re-granted or
 		// replaced, and not counted (REQ-SCHED-32, F4).
 		if inst.stopped_by == agent.STOPPED_BY_USER {
-			if in_scope && !held do scan.failure = fmt.tprintf("instance %s was stopped by the user", inst.agent_instance_id)
+			if in_scope && !held do scan.failure = {fmt.tprintf("instance %s was stopped by the user", inst.agent_instance_id), "stopped by the user"}
 			continue
 		}
 		probe_uow := u if in_scope else nil
@@ -275,7 +280,7 @@ reuse_scan :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		}
 		if disposition == .Dead do continue
 		if disposition == .Hold {
-			if in_scope && !held do scan.failure = instance_failure_reason(inst)
+			if in_scope && !held do scan.failure = instance_failure(inst)
 			continue
 		}
 		live := fact.state == .Alive
@@ -290,9 +295,9 @@ reuse_scan :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		// A stopped instance relaunches with its own runtime. A stale pinned
 		// selection is named, and is not replaced by a new instance.
 		if !live {
-			if problem := instance_runtime_problem(svc, inst); problem != "" {
-				if scan.failure == "" do scan.failure = problem
-				if !scan.have_stale do scan.stale, scan.have_stale, scan.stale_problem = inst, true, problem
+			if problem := instance_runtime_failure(svc, inst); problem.reason != "" {
+				if scan.failure.reason == "" do scan.failure = problem
+				if !scan.have_stale do scan.stale, scan.have_stale, scan.stale_problem = inst, true, problem.reason
 				continue
 			}
 		}

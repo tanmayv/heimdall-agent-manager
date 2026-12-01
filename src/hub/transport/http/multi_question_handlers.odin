@@ -31,12 +31,25 @@ answer_chat_questions_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	auth, ok, resp := require_auth(h.auth, req)
 	if !ok do return resp
 	if err := conversation_control_allowed(h, auth, path_part(req.path, 4), true); err.code != .None do return respond_error(err, req.request_id)
-	input, invalid := contracts.multi_question_parse_submission(req.body)
-	if invalid != "" do return respond_error(domain.domain_error(.Question_Invalid, invalid), req.request_id)
 	cid, source_id := path_part(req.path, 4), path_part(req.path, 6)
 	// Persist before waking/restarting the agent: invalid or stale forms must not
 	// start an instance. Normal inbox notification is issued only by the winner.
-	m, inserted, err := content_service.answer_questions(h.content, auth, cid, source_id, input)
+	m: domain.Chat_Message
+	inserted: bool
+	err: domain.Domain_Error
+	if json_key_present(req.body, "quick_reply") {
+		raw, found := jsonx.extract_raw_object(req.body, "quick_reply", true, context.temp_allocator)
+		if !found do return respond_error(domain.domain_error(.Question_Invalid, "quick_reply must be an object"), req.request_id)
+		option := json_string(raw, "option_id")
+		if option == "" && json_key_present(raw, "option_id") {
+			return respond_error(domain.domain_error(.Question_Invalid, "option_id must be a nonempty string"), req.request_id)
+		}
+		m, inserted, err = content_service.answer_flat_question(h.content, auth, cid, source_id, option, json_string(raw, "body"))
+	} else {
+		input, invalid := contracts.multi_question_parse_submission(req.body)
+		if invalid != "" do return respond_error(domain.domain_error(.Question_Invalid, invalid), req.request_id)
+		m, inserted, err = content_service.answer_questions(h.content, auth, cid, source_id, input)
+	}
 	if err.code != .None do return respond_error(err, req.request_id)
 	if inserted {
 		publish_user_message_created(h, auth, cid, m)

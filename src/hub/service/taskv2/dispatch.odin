@@ -21,12 +21,17 @@ agent_not_running_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Leas
 	if inst,found,_:=iface.agent_get_instance(svc.agents,lease.holder_instance_id);found {
 		if protected,_:=fleet_runtime_operation(svc,inst);protected do return .Gone
 	}
-	detail := failure
+	detail, launch_error := failure, failure
 	current, held, err := iface.taskchain_get_lease(svc.repo, lease.lease_id)
 	if !held do return .Gone if err.code == .None || err.code == .Not_Found else .Failed
 	if err.code != .None do return .Failed
 	if current.phase == domain.LEASE_PHASE_WAITING do return .Gone
 	if unconfirmed_only && (current.confirmed_at != "" || current.delivery != domain.LEASE_DELIVERY_WAKE) do return .Gone
+	if assigned, aerr := attention_return_for_lease(svc, u, lease, reconcile=false); aerr.code != .None {
+		return .Failed
+	} else if assigned {
+		return .Expired
+	}
 	// A failed wake of a handoff continuation did not create a new attempt.
 	// Keep the earlier worker's budget charge and resume that same attempt.
 	continuation := false
@@ -45,19 +50,21 @@ agent_not_running_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Leas
 		agent_id = inst.agent_id
 		// Only bridge absence: no failure report, error or user stop explains
 		// the loss. The bridge hello then answers this block and rematches.
-		if !confirmed_exit && !bridge_online(svc, inst.bridge_id) && inst.stopped_by == "" && jsonx.extract_string(inst.last_error_json, "message", "", true, context.temp_allocator) == "" {
+		// A stored status that still reads online after a restart is not presence.
+		if !confirmed_exit && !bridge_connected(svc, inst.bridge_id) && inst.stopped_by == "" && jsonx.extract_string(inst.last_error_json, "message", "", true, context.temp_allocator) == "" {
 			cause = "bridge_offline"
 		}
 		if provider == "" do provider = inst.provider
 		if model == "" && (lease.provider == "" || lease.provider == inst.provider) do model = inst.model
 		if bridge == "" do bridge = inst.bridge_id
 		if message := jsonx.extract_string(inst.last_error_json, "message", "", true, context.temp_allocator); message != "" {
+			launch_error = message
 			detail = fmt.tprintf("%s (%s)", message, inst.runtime_status)
 		} else if inst.runtime_status == "failed" || inst.runtime_status == "stopped" || inst.runtime_status == "unreachable" {
 			detail = fmt.tprintf("%s (%s)", detail, inst.runtime_status)
 		}
 	}
-	if strings.trim_space(detail) == "" do detail = "launch failed before startup confirmation"
+	if strings.trim_space(detail) == "" do detail = NO_LAUNCH_ERROR
 	waiting := json_begin()
 	json_str(&waiting, "kind", "agent_not_running")
 	json_str(&waiting, "agent_id", agent_id)
@@ -66,6 +73,7 @@ agent_not_running_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Leas
 	json_str(&waiting, "provider", provider)
 	json_str(&waiting, "model", model)
 	json_str(&waiting, "reason", fmt.tprintf("Agent %s (%s/%s) on bridge %s is not running: %s", agent_id, provider, model, bridge, detail))
+	json_str(&waiting, "launch_error", launch_error_line(launch_error))
 	json_int(&waiting, "since_ms", now_ms(svc.clock))
 	p := json_begin()
 	json_str(&p, "lease_id", lease.lease_id)
@@ -97,7 +105,7 @@ is_agent_not_running_block :: proc(raw: string) -> bool {
 	return kind == "agent_not_running" || kind == "dispatch"
 }
 
-block_ready_agent_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agent_id: string, placement_in: Placement, failure: string, cause := "") -> bool {
+block_ready_agent_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agent_id: string, placement_in: Placement, failure: Launch_Failure, cause := "") -> bool {
 	placement := placement_in
 	if instances, err := iface.agent_list_instances_by_chain(svc.agents, task.owner_user_id, string(task.chain_id)); err.code == .None {
 		for inst in instances {
@@ -116,7 +124,8 @@ block_ready_agent_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agen
 	if cause != "" do json_str(&waiting, "cause", cause)
 	json_str(&waiting, "provider", placement.provider)
 	json_str(&waiting, "model", placement.model)
-	json_str(&waiting, "reason", fmt.tprintf("Agent %s (%s/%s) on bridge %s is not running: %s", agent_id, placement.provider, placement.model, placement.bridge_id, failure))
+	json_str(&waiting, "reason", fmt.tprintf("Agent %s (%s/%s) on bridge %s is not running: %s", agent_id, placement.provider, placement.model, placement.bridge_id, failure.reason))
+	json_str(&waiting, "launch_error", launch_error_line(failure.error))
 	json_int(&waiting, "since_ms", now_ms(svc.clock))
 	p := json_begin()
 	json_raw(&p, "waiting_on", json_end(&waiting))
@@ -212,14 +221,14 @@ on_dispatch_failed :: proc(svc: ^Service, lease_id, detail: string) {
 
 // Explicit recovery of the exact blocked holder, including the pull-only
 // coordinator. Await readiness outside the transaction before clearing the card.
-start_blocked_task_instance :: proc(svc: ^Service, auth: contracts.Auth_Context, task: domain.Task, coord: domain.Agent_Instance) -> (bool, domain.Domain_Error) {
+start_blocked_task_instance :: proc(svc: ^Service, auth: contracts.Auth_Context, task: domain.Task, coord: domain.Agent_Instance, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil) -> (bool, domain.Domain_Error) {
 	started := false
 	start_err: domain.Domain_Error
 	if svc.agent_service == nil {
 		start_err = domain.domain_error(.Internal_Error, "agent launch service is unavailable")
 	} else {
 		row: domain.Agent_Instance
-		row, started, start_err = agent.start_instance_confirmed(svc.agent_service, auth, coord.agent_instance_id, .Coordinator_Dispatch)
+		row, started, start_err = agent.start_instance_confirmed(svc.agent_service, auth, coord.agent_instance_id, .Coordinator_Dispatch, guard_ctx, guard)
 		domain.agent_instance_destroy(&row)
 	}
 	u, ok, err := begin_uow(svc)
@@ -239,7 +248,7 @@ start_blocked_task_instance :: proc(svc: ^Service, auth: contracts.Auth_Context,
 	}
 	acted := false
 	if !started {
-		acted = block_ready_agent_in_uow(svc, &u, current, coord.agent_id, Placement{bridge_id = coord.bridge_id, provider = coord.provider, model = coord.model}, start_err.message)
+		acted = block_ready_agent_in_uow(svc, &u, current, coord.agent_id, Placement{bridge_id = coord.bridge_id, provider = coord.provider, model = coord.model}, launch_failure(start_err.message))
 	} else {
 		_, _, acted, err = record_event(svc, &u, current, actor_from_auth(auth), EV_ANSWERED, "{}")
 		match_scope_note_agent(task.chain_id, coord.agent_id)

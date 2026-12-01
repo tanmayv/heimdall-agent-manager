@@ -21,7 +21,7 @@ All commands use `./bin/ham-ctl`. Exact flags: the `ham-ctl-reference` skill or 
 | Checks pass on a clean tree | `lease submit --summary "<what exists now; checks run; outcomes>" [--decision …] [--dead-end …]` |
 | A check fails | fix, commit, re-run it; never submit a failure without saying so in the summary |
 | Context or time running out, not finished | `lease handoff --summary … --next-steps … [--dead-end …]` |
-| Need a user decision or an external system | `lease block --waiting-on user --reason "<question>"` (or `--waiting-on <system>`) |
+| Need a decision or an external system | Workers use `lease block --waiting-on coordinator --reason "<question>"`. Only the coordinator or work with no coordinator blocks on the user (with ask flags below). For an external dependency use `--waiting-on <system>`. |
 | Brief is ambiguous or contradicts itself | `task comment <task-id> --body "<what is unclear>"`, then block if you cannot proceed |
 | TASK.md shows **Checkpoint Requested** (the task was put on hold) | reach a safe point, commit, `lease handoff --summary … --next-steps …`; a reviewer hands off with its review progress instead of posting a verdict. The task stays parked until released |
 | Woken with **Merge Conflict** | merge the directory's branch into yours in the Workdir, resolve, commit, re-run the affected checks, submit |
@@ -102,13 +102,29 @@ The tasks after yours see only their `TASK.md`. What you write here is what they
   --next-steps "add the route in wiring.odin; run odin test src/hub/service/taskchain" \
   --dead-end "taking state_mutex before tx_mutex violates lockorder"
 
-# Waiting on the user or something external
+# Worker waiting on a coordinator decision
+./bin/ham-ctl lease block --waiting-on coordinator \
+  --reason "Confirm which datasets may be used"
+
+# Coordinator, or work with no coordinator, waiting on a user decision
 ./bin/ham-ctl lease block --waiting-on user \
-  --reason "Should the commit-diff limit default to 100 or 200?"
+  --reason "Both environments are ready. The choice determines who sees the rollout." \
+  --headline "Where should the rollout start?" \
+  --gist "Start in staging for a private check, or in production to reach everyone." \
+  --option staging=Staging --option production=Production --recommended staging
 ```
 - Inline flags or `--handoff-file handoff.json` (`{"decisions":[…],"dead_ends":[…],"next_steps":"…"}`), not both.
 - `artifacts.json`: `{"items":[{"kind":"file","path":"…","label":"…"},{"kind":"url","url":"…"},{"kind":"preview_port","port":5173}]}`.
-- A block parks the task in `backlog` and retains a waiting claim; the answer arrives in `TASK.md` ("Your Block Was Answered"). `--waiting-on` is free text: `user` for the user, `task` for another task, anything else for external systems.
+- A block parks the task in `backlog`. Workers retain a waiting claim and see the answer in `TASK.md` ("Your Block Was Answered"). A coordinator block does not create a user card. Record the blocker in a task comment and alert the coordinator directly if urgent. Use `task` for another task, or name the external system when waiting on one.
+- For a user block, offer concrete, distinct choices. Use `--free-text` only when the answer genuinely needs to be open-ended.
+- Keep `user_ask` separate from the audit `--summary` or block `--reason`. The headline says what decision is needed (up to 90 characters) and one to three short gist lines explain the stakes (up to 120 characters each). Use names, not Hub IDs, hashes, commands, or paths. Never copy sealed chat text into the ask. Good: “Approve the staged rollout” with “A small group gets access first.” Bad: “Approve task_123 at c9d6c229” with “Run the deploy script.” Technical evidence belongs in the audit fields. Keep real references in labeled `--link` values on submit.
+- Use Markdown in the body (`--body-file`) when it makes the decision easier: a short list, a small table, or one small Mermaid diagram for a flow or a before/after. Leave it out when the headline and gist are enough. Never repeat the gist; long detail goes in the plan or a linked artifact. At most 800 characters plus one `mermaid` block of at most 1,000, without Hub IDs, hashes or sealed text. For example:
+  ```markdown
+  | | Pilot | Everyone |
+  |---|---|---|
+  | Undo | Minutes | A day |
+  ```
+- For plan approval, submit the Markdown plan with `--plan-file` and the ask with `--headline` and `--gist`. Review the attached plan, not a plan comment. A changed plan needs a new submission and review. See `ham-ctl-reference` for exact ask flags.
 
 ## 6. Fetch omitted or referenced context
 `TASK.md` is capped (~8k tokens). When it overflows, resolved inputs go first, then dependency outputs, then the previous handoff summary, then the description; each is replaced by a fetch pointer. The brief, dead ends and open findings are never dropped.

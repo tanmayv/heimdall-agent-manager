@@ -358,6 +358,20 @@ task_attempt_save_sqlite :: proc(ctx: rawptr, attempt: domain.Task_Attempt) -> (
 	return attempt, true, domain.Domain_Error{}
 }
 
+task_latest_attempt_holder_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID, owner: domain.User_ID) -> (string, domain.Domain_Error) {
+	impl := (^Taskchain_Repo_SQLite)(ctx)
+	stmt, err := prepare(impl, "SELECT holder_instance_id FROM task_attempts WHERE task_id = ? AND owner_user_id = ? ORDER BY attempt_no DESC LIMIT 1;", "latest attempt holder")
+	if err.code != .None do return "", err
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(task_id))
+	bind_text(stmt, 2, string(owner))
+	switch sqlite3_step(stmt) {
+	case SQLITE_ROW: return column_text(stmt, 0), {}
+	case SQLITE_DONE: return "", {}
+	}
+	return "", domain.domain_error(.Internal_Error, "latest attempt holder lookup failed")
+}
+
 task_attempt_list_by_task_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID, owner_user_id: domain.User_ID) -> ([]domain.Task_Attempt, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	stmt, err := prepare(impl, "SELECT " + ATTEMPT_COLS + " FROM task_attempts WHERE task_id = ? AND owner_user_id = ? ORDER BY attempt_no ASC;", "task attempt list")
@@ -400,6 +414,22 @@ task_attempt_facet_save_sqlite :: proc(ctx: rawptr, facet: domain.Task_Attempt_F
 	return true, domain.Domain_Error{}
 }
 
+task_attempt_facet_get_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID, owner: domain.User_ID, attempt_no: int, kind: string) -> (domain.Task_Attempt_Facet, bool, domain.Domain_Error) {
+	impl := (^Taskchain_Repo_SQLite)(ctx)
+	stmt, err := prepare(impl, "SELECT " + FACET_COLS + " FROM task_attempt_facets WHERE task_id = ? AND attempt_no = ? AND kind = ? AND owner_user_id = ?;", "task facet get")
+	if err.code != .None do return {}, false, err
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(task_id))
+	sqlite3_bind_int64(stmt, 2, i64(attempt_no))
+	bind_text(stmt, 3, kind)
+	bind_text(stmt, 4, string(owner))
+	switch sqlite3_step(stmt) {
+	case SQLITE_ROW: return facet_from_stmt(stmt), true, {}
+	case SQLITE_DONE: return {}, false, {}
+	}
+	return {}, false, domain.domain_error(.Internal_Error, "attempt facet lookup failed")
+}
+
 task_attempt_facet_list_by_task_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID, owner_user_id: domain.User_ID) -> ([]domain.Task_Attempt_Facet, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	stmt, err := prepare(impl, "SELECT " + FACET_COLS + " FROM task_attempt_facets WHERE task_id = ? AND owner_user_id = ? ORDER BY attempt_no ASC, kind ASC;", "task facet list")
@@ -407,7 +437,13 @@ task_attempt_facet_list_by_task_sqlite :: proc(ctx: rawptr, task_id: domain.Task
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(task_id)); bind_text(stmt, 2, string(owner_user_id))
 	out := make([dynamic]domain.Task_Attempt_Facet)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, facet_from_stmt(stmt))
+	// A truncated list would read as "no placement failures" and retire a card.
+	for {
+		step_rc := sqlite3_step(stmt)
+		if step_rc == SQLITE_DONE do break
+		if step_rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "attempt facet list failed")
+		append(&out, facet_from_stmt(stmt))
+	}
 	return out[:], domain.Domain_Error{}
 }
 
@@ -568,6 +604,24 @@ task_review_save_sqlite :: proc(ctx: rawptr, review: domain.Task_Review) -> (dom
 	bind_text(stmt, 9, review.verdict); bind_text(stmt, 10, json_or_empty_array(review.findings_json)); bind_text(stmt, 11, review.created_at)
 	if sqlite3_step(stmt) != SQLITE_DONE do return domain.Task_Review{}, false, domain.domain_error(.Conflict, "task review could not be saved")
 	return review, true, domain.Domain_Error{}
+}
+
+task_review_list_by_attempt_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID, owner: domain.User_ID, attempt: int) -> ([]domain.Task_Review, domain.Domain_Error) {
+	impl := (^Taskchain_Repo_SQLite)(ctx)
+	stmt, err := prepare(impl, "SELECT " + REVIEW_COLS + " FROM task_reviews WHERE task_id = ? AND attempt_no = ? AND owner_user_id = ?;", "attempt review list")
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(task_id))
+	sqlite3_bind_int64(stmt, 2, i64(attempt))
+	bind_text(stmt, 3, string(owner))
+	out := make([dynamic]domain.Task_Review, context.temp_allocator)
+	for {
+		step := sqlite3_step(stmt)
+		if step == SQLITE_DONE do break
+		if step != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "attempt review list failed")
+		append(&out, review_from_stmt(stmt))
+	}
+	return out[:], {}
 }
 
 task_review_list_by_task_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID, owner_user_id: domain.User_ID) -> ([]domain.Task_Review, domain.Domain_Error) {

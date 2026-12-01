@@ -812,9 +812,10 @@ fold_stage :: proc(svc: ^Service, chain: Workflow_Context, stage_key: string, ta
 		if inst.state == .Cancelled {
 			any_failed = true
 		} else if inst.state == .Backlog && strings.trim_space(inst.blocked_on_json) != "" {
-			if strings.contains(inst.blocked_on_json, `"budget_exhausted"`) || strings.contains(inst.blocked_on_json, `"oscillation"`) {
-				any_failed = true
-			}
+			// With recovery tasks on, these two become a recovery or a user
+			// card (recovery.odin); neither fails the run.
+			reason := jsonx.extract_string(inst.blocked_on_json, "reason", "", true, context.temp_allocator)
+			if !recovery_enabled(svc) && (reason == "budget_exhausted" || reason == "oscillation") do any_failed = true
 		}
 	}
 	outputs := make([dynamic]string, 0, len(instances), allocator)
@@ -999,6 +1000,12 @@ materialize_single_stage_in_uow :: proc(
 			json_str(&gate_inner, "approver", st.approver if st.approver != "" else "user_or_coordinator")
 			json_str(&gate_inner, "prompt", prompt_sub)
 			json_raw(&gb, "gate", json_end(&gate_inner))
+			// Only the declared dependency stages are plan sources. An empty
+			// fan-out may wire a transitive scheduling dependency, not a plan.
+			direct_ids := collect_upstream_stage_task_ids(st.depends_on, existing_tasks, nil, context.temp_allocator)
+			pins, pin_err := workflow_gate_plan_pins(svc, direct_ids, chain.chain_id, chain.owner_user_id)
+			if pin_err.code != .None do return false, pin_err
+			json_raw(&gb, "plan_pins", pins)
 			brief_json = json_end(&gb)
 		} else {
 			brief_json = substitute_workflow_placeholders(st.brief_raw, snap, st.key, idx, total_count, item_json, stage_views, true, context.temp_allocator)

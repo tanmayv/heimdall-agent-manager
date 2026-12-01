@@ -38,6 +38,7 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 	if max_attempts <= 0 do max_attempts = domain.TASK_MAX_ATTEMPTS
 	dirs, _ := iface.taskchain_list_directories_by_chain(svc.repo, chain.chain_id, chain.owner_user_id)
 	dir_id := resolve_directory_for_bridge(dirs, lease.bridge_id if lease.bridge_id != "" else inst.bridge_id)
+	if task_is_attention_recommendation(task) do dir_id = ""
 	provider := lease.provider if lease.provider != "" else inst.provider
 	model := lease.model if lease.model != "" else inst.model
 	bridge_id := lease.bridge_id if lease.bridge_id != "" else inst.bridge_id
@@ -166,6 +167,9 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 		json_str(&a, "question", answered_question(evs, i, fold_input_for_task(task, true)))
 		json_str(&a, "note", jsonx.extract_string(evs[i].payload_json, "note", "", true, context.temp_allocator))
 		json_str(&a, "by", evs[i].actor_kind)
+		if jsonx.extract_string(evs[i].payload_json, contracts.BLOCK_QUESTION_ANSWER_KEY, "", true, context.temp_allocator) != "" {
+			json_str(&a, "fetch_ref", contracts.BLOCK_QUESTION_ANSWER_FETCH)
+		}
 		json_raw(&o, "answer", json_end(&a))
 		break
 	}
@@ -293,7 +297,7 @@ protocol_rules_json :: proc() -> string {
 "4. Choose and run checks appropriate to the change; report the commands and their outcomes in your submit summary",
 "5. Submit completed work on a clean working tree: ham-ctl lease submit --summary \"<what exists now>\" --decision \"<choice and why>\" --dead-end \"<what did not work>\" (repeat --decision/--dead-end per item). Submission retains a waiting claim while review is pending. Stay with this task; do not pull unrelated work while waiting.",
 "6. Hand off unfinished work for a fresh context window: ham-ctl lease handoff --summary \"<summary>\" --next-steps \"<steps>\" [--decision ...] [--dead-end ...]",
-"7. Block when waiting on a human or external dependency: ham-ctl lease block --waiting-on user --reason \"<question>\". Your waiting claim retains the task and role; resume when the dependency is resolved.",
+"7. Workers who need a decision use ham-ctl lease block --waiting-on coordinator --reason \"<question>\". Only the coordinator or work without one blocks on user, with --headline, --gist and --option (or --free-text for an open-ended answer). For external dependencies name the system. Reviewers route questions to the coordinator in task comments.",
 "8. Reviewers post verdicts with: ham-ctl review post --verdict approve|request_changes [--findings-file <json>]",
 "9. Fetch omitted or referenced context on demand: ham-ctl task fetch <task_id> <ref>",
 "10. On 409 lease_lost, stop immediately: ownership changed explicitly. A coordinator can assign ready work with lease <task-id> --instance <id>, move ownership with lease transfer, or cancel obsolete work with task cancel. Replacement work waits for the previous running holder to stop.",
@@ -854,12 +858,14 @@ dependencies_pack_json :: proc(svc: ^Service, task: domain.Task) -> string {
 	// The edges of this task only, not every edge of the chain (spec SCHED 10.2).
 	deps, derr := iface.taskchain_list_dependencies_by_task(svc.repo, task.task_id, task.owner_user_id)
 	if derr.code != .None do return "[]"
-    if task.workflow_run_id == "" {
+    {
         edges, err := iface.taskchain_list_work_dependencies_by_dependent(svc.repo, task.chain_id, task.owner_user_id, domain.Work_Item_Ref{kind = domain.WORK_ITEM_TASK, id = string(task.task_id)})
         if err.code == .None {
             combined := make([dynamic]domain.Task_Dependency, context.temp_allocator)
             append(&combined, ..deps)
             for edge in edges {
+                // A stage ticket's only work edge is its recovery task.
+                if task.workflow_run_id != "" && edge.edge_kind != domain.WORK_EDGE_RECOVERY do continue
                 if edge.removed_at == "" && edge.dependent.kind == domain.WORK_ITEM_TASK && edge.dependent.id == string(task.task_id) && edge.prerequisite.kind == domain.WORK_ITEM_TASK {
                     append(&combined, domain.Task_Dependency{task_id = task.task_id, depends_on_task_id = domain.Task_ID(edge.prerequisite.id)})
                 }

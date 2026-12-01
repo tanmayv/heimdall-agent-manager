@@ -41,12 +41,11 @@ card_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Card {
 	card.source_refs_json = column_text(stmt, 8)
 	if card.source_refs_json == "" do card.source_refs_json = "[]"
 	card.status = column_text(stmt, 9)
-	if card.status == "" do card.status = "pending"
+	card.status = card_read_status(card.status)
 	card.operations_json = column_text(stmt, 10)
 	if card.operations_json == "" do card.operations_json = "[]"
 	card.guard_json = column_text(stmt, 11)
 	if card.guard_json == "" do card.guard_json = "{}"
-	card.snooze_until = column_text(stmt, 12)
 	card.ttl_at = column_text(stmt, 13)
 	card.created_at = column_text(stmt, 14)
 	card.updated_at = column_text(stmt, 15)
@@ -62,13 +61,23 @@ card_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Card {
 	return card
 }
 
+// Snooze was removed without a data migration: a row stored as snoozed is read
+// as the pending card it is, and its snooze_until is ignored.
+card_read_status :: proc(stored: string) -> string {
+	return domain.CARD_STATUS_PENDING if stored == "" || stored == domain.CARD_STATUS_SNOOZED else stored
+}
+
+// CARD_STATUS_MATCHES compares the stored status with the one a reader got.
+CARD_STATUS_MATCHES :: " CASE WHEN status = 'snoozed' THEN 'pending' ELSE status END = "
+
 // card_normalized fills the defaults every write path stores, so the value a
 // write returns always equals what a later read yields.
 card_normalized :: proc(card: domain.Card) -> domain.Card {
 	n := card
 	if n.scope == "" do n.scope = "project"
 	if n.source_refs_json == "" do n.source_refs_json = "[]"
-	if n.status == "" do n.status = "pending"
+	n.status = card_read_status(n.status)
+	n.snooze_until = ""
 	if n.operations_json == "" do n.operations_json = "[]"
 	if n.guard_json == "" do n.guard_json = "{}"
 	if n.kind == "" do n.kind = domain.card_kind_for_provider(n.provider)

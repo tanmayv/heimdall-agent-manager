@@ -92,8 +92,8 @@ reaper_loop :: proc(graph: ^App_Graph) {
 	if interval <= 0 do interval = DEFAULT_REAPER_INTERVAL_SECONDS
 	reaper_with_scratch(graph, proc(graph: ^App_Graph) {
 		mcp_cleanup_once(graph)
-		// Attention cards: reconcile once at startup, then on the sweep cadence below.
-		attention_reconcile_maybe(graph, true)
+		// Attention cards: full check at startup, then on the sweep cadence below.
+		attention_reconcile_maybe(graph)
 		// REQ-EA-3: once at startup, before the first interval, so an enrollment that
 		// was pending when the hub stopped is rolled back as soon as the hub is back.
 		reaper_sweep_pending_enrollments(graph)
@@ -105,7 +105,7 @@ reaper_loop :: proc(graph: ^App_Graph) {
 		time.sleep(time.Duration(interval) * time.Second)
 		reaper_with_scratch(graph, proc(graph: ^App_Graph) {
 			reaper_sweep_once(graph)
-			attention_reconcile_maybe(graph, false)
+			attention_reconcile_maybe(graph)
 		})
 	}
 }
@@ -128,23 +128,47 @@ reaper_with_scratch :: proc(graph: ^App_Graph, pass: proc(graph: ^App_Graph)) {
 	pass(graph)
 }
 
-// ATTENTION_RECONCILE_INTERVAL_SECONDS: how often the attention-card
-// reconciliation (card_service.reconcile_attention) re-checks every source.
-// Write-through keeps cards current; this only repairs a missed notification,
-// so it can be infrequent.
+// ATTENTION_RECONCILE_INTERVAL_SECONDS: how often sources marked as changed are
+// rechecked. Write-through keeps cards current; this only repairs a missed
+// notification, so it can be infrequent.
 ATTENTION_RECONCILE_INTERVAL_SECONDS :: 10 * 60
 
-attention_last_reconcile: time.Tick
+// Every source is rechecked at startup and then daily; a full check that failed
+// in part is retried sooner, but not so often that it becomes the normal path.
+ATTENTION_FULL_CHECK_INTERVAL :: 24 * time.Hour
+ATTENTION_FULL_CHECK_RETRY    :: time.Hour
 
-// attention_reconcile_maybe rides the reaper thread (no extra timer thread). It
-// runs when forced or when the interval has elapsed since the last run.
-attention_reconcile_maybe :: proc(graph: ^App_Graph, force: bool) {
+attention_last_reconcile: time.Tick
+attention_next_full_check: time.Tick // {} = due
+
+Attention_Recheck :: enum { None, Changed, Full }
+
+// attention_recheck_due decides this tick's recheck.
+attention_recheck_due :: proc(now, last, next_full: time.Tick) -> Attention_Recheck {
+	if last != {} && time.tick_diff(last, now) < ATTENTION_RECONCILE_INTERVAL_SECONDS * time.Second do return .None
+	return .Full if next_full == {} || time.tick_diff(next_full, now) >= 0 else .Changed
+}
+
+// attention_reconcile_maybe rides the reaper thread (no extra timer thread).
+attention_reconcile_maybe :: proc(graph: ^App_Graph) {
 	if graph == nil do return
 	now := time.tick_now()
-	if !force && attention_last_reconcile != {} && time.tick_diff(attention_last_reconcile, now) < time.Duration(ATTENTION_RECONCILE_INTERVAL_SECONDS) * time.Second do return
+	due := attention_recheck_due(now, attention_last_reconcile, attention_next_full_check)
+	if due == .None do return
 	attention_last_reconcile = now
-	stats := card_service.reconcile_attention(&graph.cards)
-	if stats.failed > 0 do fmt.eprintfln("ham-hub WARN attention reconcile: owners=%d projected=%d failed=%d last_failure=%s code=%v", stats.owners, stats.projected, stats.failed, stats.last_failure, stats.last_failure_code)
+	// Marks first: a full check covers them too, but leaves the marks of sources
+	// that neither qualify nor have a card.
+	attention_reconcile_report("changed", card_service.reconcile_attention_changed(&graph.cards))
+	if due == .Full {
+		ok := attention_reconcile_report("full", card_service.reconcile_attention(&graph.cards))
+		attention_next_full_check = time.tick_add(now, ATTENTION_FULL_CHECK_INTERVAL if ok else ATTENTION_FULL_CHECK_RETRY)
+	}
+}
+
+attention_reconcile_report :: proc(what: string, stats: card_service.Attention_Reconcile_Stats) -> (ok: bool) {
+	if stats.failed == 0 do return true
+	fmt.eprintfln("ham-hub WARN attention reconcile (%s): owners=%d projected=%d failed=%d last_failure=%s code=%v", what, stats.owners, stats.projected, stats.failed, stats.last_failure, stats.last_failure_code)
+	return false
 }
 
 // reaper_sweep_once performs a single stale-instance sweep + event fan-out. Split

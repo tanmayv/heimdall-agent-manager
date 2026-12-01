@@ -17,6 +17,7 @@ import content_service "odin_test:hub/service/content"
 import project_service "odin_test:hub/service/project"
 import agent_service "odin_test:hub/service/agent"
 import issue_service "odin_test:hub/service/issue"
+import retention_service "odin_test:hub/service/retention"
 
 is_valid_json_array :: proc(s: string) -> bool {
 	trimmed := strings.trim_space(s)
@@ -324,6 +325,8 @@ Card_Service :: struct {
 	// Projector UoW must begin before this mutex; effects follow outer commit.
 	projector_mutex:    sync.Mutex,
 	card_changed:       Card_Changed_Hook,
+	// Mode of the cards retention policy (card_source.odin); nil means off.
+	retention:          ^retention_service.Worker,
 	// REQ-2: agent.prompt ops announce their message after the accept commits.
 	message_created:    content_service.Message_Created_Hook,
 }
@@ -367,9 +370,10 @@ create_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, input: Card_
 	if scope == "" do scope = domain.CARD_SCOPE_PROJECT
 
 	status := input.status
-	if status != domain.CARD_STATUS_SNOOZED {
-		status = domain.CARD_STATUS_PENDING
+	if status == domain.CARD_STATUS_SNOOZED || input.snooze_until != "" {
+		return domain.Card{}, false, domain.domain_error(.Validation_Failed, ERR_SNOOZE_REMOVED)
 	}
+	status = domain.CARD_STATUS_PENDING
 
 	confidence := input.confidence
 	if confidence <= 0.0 do confidence = 1.0
@@ -425,8 +429,8 @@ create_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, input: Card_
 		status           = status,
 		operations_json  = ops,
 		guard_json       = guard,
-		snooze_until     = input.snooze_until,
 		ttl_at           = ttl_at,
+		action_refs_json = created_approval_refs(s, auth, owner, input.provider, guard),
 		created_at       = now,
 		updated_at       = now,
 	}
@@ -458,15 +462,7 @@ sync_projected_cards :: proc(s: ^Card_Service, owner: domain.User_ID) {
 				if m.status != "pending" do continue
 
 				cid := domain.Card_ID(fmt.tprintf("crd_mem_%s", m.memory_id))
-				existing, exists, _ := iface.card_get(s.cards, cid)
-				if exists {
-					if existing.status == domain.CARD_STATUS_SNOOZED {
-						if existing.snooze_until != "" && existing.snooze_until <= now {
-							_, _ = iface.card_update_status(s.cards, cid, domain.CARD_STATUS_PENDING, now)
-						}
-					}
-					continue
-				}
+				if _, exists, _ := iface.card_get(s.cards, cid); exists do continue
 
 				m_title := m.title
 				if m_title == "" do m_title = "memory proposal"
@@ -691,7 +687,7 @@ list_cards :: proc(s: ^Card_Service, auth: contracts.Auth_Context, filter: Card_
 				// user's decision: resolved, so a changed source can bring it back.
 				_, _ = iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now)
 				card.status = domain.CARD_STATUS_RESOLVED
-				notify_card_changed(s, owner, card.kind)
+				notify_card_changed(s, owner, card.kind, card.card_id)
 				continue
 			}
 		}
@@ -721,13 +717,20 @@ update_card_status :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: d
 
 	card.status = status
 	card.updated_at = now
-	notify_card_changed(s, card.owner_user_id, card.kind)
+	notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
 	return card, true, domain.Domain_Error{}
 }
 
 update_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, input: Card_Update_Input) -> (domain.Card, bool, domain.Domain_Error) {
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return domain.Card{}, false, err
+	if input.status == domain.CARD_STATUS_SNOOZED || input.snooze_until != "" {
+		return {}, false, domain.domain_error(.Validation_Failed, ERR_SNOOZE_REMOVED)
+	}
+	// Both can take a card off the user's lists, which is a delete.
+	if (input.has_status || input.has_ttl_at) && !contracts.is_user_auth(auth) {
+		return {}, false, domain.domain_error(.Forbidden, "only the owner may change a card's status or expiry")
+	}
 	if card.provider == CARD_PROVIDER_TASK_PLACEMENT && (input.has_operations || input.has_guard || input.has_provider || input.has_source_refs) {
 		return {}, false, domain.domain_error(.Conflict, "placement cards are source-backed; use placement recovery")
 	}
@@ -747,7 +750,11 @@ update_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		}
 		card.source_refs_json = input.source_refs_json
 	}
-	if input.has_status do card.status = input.status
+	if input.has_status {
+		// Deleting has its own checks (card_discard.odin).
+		if input.status == domain.CARD_STATUS_DISCARDED do return {}, false, domain.domain_error(.Validation_Failed, "delete the card with the discard action")
+		card.status = input.status
+	}
 	if input.has_operations {
 		if !is_valid_json_array(input.operations_json) {
 			return domain.Card{}, false, domain.domain_error(.Validation_Failed, "operations must be a valid JSON array")
@@ -763,7 +770,6 @@ update_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		}
 		card.guard_json = input.guard_json
 	}
-	if input.has_snooze_until do card.snooze_until = input.snooze_until
 	if input.has_ttl_at do card.ttl_at = input.ttl_at
 
 	if input.has_provider do card.kind = domain.card_kind_for_provider(card.provider)
@@ -773,10 +779,6 @@ update_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	return notify_written(s, updated, updated_ok, updated_err)
 }
 
-discard_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID) -> (domain.Card, bool, domain.Domain_Error) {
-	return update_card_status(s, auth, id, domain.CARD_STATUS_DISCARDED)
-}
-
 // Card_Decision carries the words that go with a decision on a task card: the
 // note of an Answer (accept on a blocked card) and the summary / findings of a
 // Request changes (reject on a review card). Other cards ignore it.
@@ -784,10 +786,32 @@ Card_Decision :: struct {
 	note:          string,
 	summary:       string,
 	findings_json: string,
+	option_id: string,
+	expected_message_id: string,
+	expected_request: string, // attention_request_key of the card shown
+	question_answer_json: string,
 	// expected_block: the block the client showed the user (details.block_id).
 	// The card row is re-projected server-side when the agent blocks again, so
 	// only the client knows which question the user actually answered.
 	expected_block: string,
+	expected_attempt_no: int,
+	has_expected_attempt: bool,
+}
+
+// Action requests may echo the attempt and block from the displayed card.
+// The persisted row can already be newer even when its own guard passes.
+card_decision_context :: proc(card: domain.Card, decision: Card_Decision) -> domain.Domain_Error {
+	if card.provider != domain.CARD_PROVIDER_TASK_VALIDATION do return {}
+	if decision.has_expected_attempt {
+		attempt, present := jsonx.extract_int_found(card.guard_json, "expected_attempt", true)
+		if !present || int(attempt) != decision.expected_attempt_no {
+			return domain.domain_error(.Conflict, "the task attempt changed; reload the card")
+		}
+	}
+	if decision.expected_block != "" && decision.expected_block != jsonx.extract_string(card.guard_json, "expected_block", "", true, context.temp_allocator) {
+		return domain.domain_error(.Conflict, "the task block changed; reload the card")
+	}
+	return {}
 }
 
 // task_card_op: the op a task card advertises (task.review | task.answer), "" for
@@ -801,13 +825,14 @@ task_card_op :: proc(card: domain.Card) -> string {
 
 // check_task_card_guard re-checks a task card against the live task; a stale
 // card is retired to resolved and the caller gets a Conflict.
-check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Task, bool, domain.Domain_Error) {
+check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card, retire_stale := true) -> (domain.Task, bool, domain.Domain_Error) {
 	guard_ok, guard_reason := evaluate_guard(s, card.owner_user_id, card)
 	if !guard_ok || task_card_op(card) == "" {
 		if guard_ok do guard_reason = "this legacy card is no longer supported"
-		now := platform.clock_now(s.clock)
-		_, _ = iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now)
-		notify_card_changed(s, card.owner_user_id, card.kind)
+		if retire_stale {
+			now := platform.clock_now(s.clock)
+			if changed, _ := iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now); changed do notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
+		}
 		return domain.Task{}, false, domain.domain_error(.Conflict, fmt.tprintf("card precondition changed: %s", guard_reason))
 	}
 	task_id := jsonx.extract_string(card.guard_json, "task_id", "", true, context.temp_allocator)
@@ -819,8 +844,14 @@ check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Ta
 reject_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, decision := Card_Decision{}) -> (domain.Card, bool, domain.Domain_Error) {
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return domain.Card{}, false, err
+	return card_assignment_mutate(s, auth, card, decision, reject_card_decision)
+}
 
-	if card.status != domain.CARD_STATUS_PENDING && card.status != domain.CARD_STATUS_SNOOZED {
+@(private = "file")
+reject_card_decision :: proc(s: ^Card_Service, auth: contracts.Auth_Context, card: domain.Card, decision: Card_Decision) -> (domain.Card, bool, domain.Domain_Error) {
+	if stale := card_decision_context(card, decision); stale.code != .None do return {}, false, stale
+
+	if card.status != domain.CARD_STATUS_PENDING {
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card cannot be rejected in status '%s'", card.status))
 	}
 
@@ -835,7 +866,7 @@ reject_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		// summary); it runs through the same guard as Accept so a card from an
 		// older attempt cannot request changes on a newer one. A blocked card is
 		// answered (accept) or its task cancelled, never "rejected".
-		task, tok, terr := check_task_card_guard(s, card)
+		task, tok, terr := check_task_card_guard(s, card, retire_stale=auth.kind != .Instance_Token || s.uow_factory == nil)
 		if !tok do return domain.Card{}, false, terr
 		if task_card_op(card) != "task.review" do return domain.Card{}, false, domain.domain_error(.Conflict, "a blocked task is answered or cancelled, not rejected")
 		if strings.trim_space(decision.summary) == "" do return domain.Card{}, false, domain.domain_error(.Validation_Failed, "say what needs to change")
@@ -854,13 +885,13 @@ reject_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		}
 	}
 
-	return update_card_status(s, auth, id, domain.CARD_STATUS_REJECTED)
+	return update_card_status(s, auth, card.card_id, domain.CARD_STATUS_REJECTED)
 }
 
 // note_card_answered (after a committed accept / reject / discard by the
 // user): answering an action card an agent sent with chat send --actions is a
 // user event for that agent, i.e. a coordinator idle-stop reset (REQ-CIS-1).
-// Snoozing is not an answer; an agent acting on a card is not a user event;
+// An agent acting on a card is not a user event;
 // a card no message carried (curator cards) has no addressee.
 note_card_answered :: proc(s: ^Card_Service, auth: contracts.Auth_Context, action: string, card: domain.Card) {
 	if s == nil || s.content == nil || !contracts.is_user_auth(auth) do return
@@ -871,16 +902,19 @@ note_card_answered :: proc(s: ^Card_Service, auth: contracts.Auth_Context, actio
 accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, decision := Card_Decision{}) -> (domain.Card, bool, domain.Domain_Error) {
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return domain.Card{}, false, err
+	if denied := card_assignment_guard(s, auth, card); denied.code != .None do return {}, false, denied
 
-	if card.status != domain.CARD_STATUS_PENDING && card.status != domain.CARD_STATUS_SNOOZED {
+	if stale := card_decision_context(card, decision); stale.code != .None do return {}, false, stale
+	if decision.expected_message_id != "" || decision.question_answer_json != "" || card.provider == domain.CARD_PROVIDER_MESSAGE_OPTIONS {
+		return answer_chat_card(s, auth, card, decision)
+	}
+	if decision.option_id != "" && (card.provider != domain.CARD_PROVIDER_TASK_VALIDATION || task_card_op(card) != "task.answer") {
+		return {}, false, domain.domain_error(.Validation_Failed, "this card does not accept an option")
+	}
+
+	if card.status != domain.CARD_STATUS_PENDING {
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card cannot be accepted in status '%s'", card.status))
 	}
-	// A message card is answered (reply / mark read), never accepted: accepting
-	// it would hide the question without the agent ever hearing back.
-	if card.provider == domain.CARD_PROVIDER_MESSAGE_OPTIONS {
-		return domain.Card{}, false, domain.domain_error(.Conflict, "message cards are answered by replying or marking the conversation read")
-	}
-
 	// Defense-in-depth: validate operations before doing any work (also guards rows
 	// created before create-time validation existed).
 	if ops_ok, ops_reason := validate_card_operations(card.operations_json); !ops_ok {
@@ -892,13 +926,15 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	if !guard_ok {
 		now := platform.clock_now(s.clock)
 		_, _ = iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now)
-		notify_card_changed(s, card.owner_user_id, card.kind)
+		notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card precondition changed: %s", guard_reason))
 	}
 
 	trimmed_ops := strings.trim_space(card.operations_json)
 	if trimmed_ops == "" || trimmed_ops == "[]" {
-		return mark_card_accepted(s, card)
+		return card_assignment_mutate(s, auth, card, decision, proc(s: ^Card_Service, _: contracts.Auth_Context, c: domain.Card, _: Card_Decision) -> (domain.Card, bool, domain.Domain_Error) {
+			return mark_card_accepted(s, c)
+		})
 	}
 
 	ops_val, ops_err := json.parse_string(trimmed_ops)
@@ -937,6 +973,11 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		uow = var_uow
 	}
 
+	// The action and its last authority check share the write transaction.
+	if denied := card_assignment_guard(s, auth, card); denied.code != .None {
+		if has_uow do iface.unit_of_work_rollback(&uow)
+		return {}, false, denied
+	}
 	user_auth := contracts.Auth_Context{
 		kind    = .Internal_User,
 		user_id = string(card.owner_user_id),
@@ -989,7 +1030,19 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 				} else if decision.expected_block != "" && decision.expected_block != attention_block_id(task.blocked_on_json) {
 					t_err = domain.domain_error(.Conflict, "the agent has asked something newer; reload the card")
 				} else {
-					_, t_ok, t_err = taskv2.task_answer(s.taskchains.engine, task, taskv2.actor_from_auth(user_auth), decision.note)
+					if decision.option_id != "" {
+						if !contracts.is_user_auth(auth) {
+							t_err = domain.domain_error(.Forbidden, "only the user can answer this question")
+						} else if decision.expected_block == "" {
+							t_err = domain.domain_error(.Conflict, "reload the card before selecting an option")
+						} else if decision.note != "" {
+							t_err = domain.domain_error(.Validation_Failed, "choose an option or provide a note, not both")
+						} else {
+							_, t_ok, t_err = taskv2.task_answer_option(s.taskchains.engine, task, taskv2.actor_from_auth(user_auth), decision.option_id)
+						}
+					} else {
+						_, t_ok, t_err = taskv2.task_answer(s.taskchains.engine, task, taskv2.actor_from_auth(user_auth), decision.note)
+					}
 				}
 			}
 			if !t_ok {
@@ -1243,6 +1296,16 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		}
 	}
 
+	if has_uow && auth.kind == .Instance_Token {
+		accepted, saved, e := mark_card_accepted(s, card)
+		if !saved {
+			iface.unit_of_work_rollback(&uow)
+			return {}, false, e
+		}
+		if committed, commit_err := iface.unit_of_work_commit(&uow); !committed do return {}, false, commit_err
+		for m in sent_prompts do content_service.notify_message_created(s.message_created, m)
+		return accepted, true, {}
+	}
 	if has_uow {
 		commit_ok, commit_err := iface.unit_of_work_commit(&uow)
 		if !commit_ok do return domain.Card{}, false, commit_err
@@ -1271,7 +1334,7 @@ mark_card_accepted :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Card,
 			saved.status = domain.CARD_STATUS_ACCEPTED
 			saved.updated_at = now
 		}
-		notify_card_changed(s, saved.owner_user_id, saved.kind)
+		notify_card_changed(s, saved.owner_user_id, saved.kind, saved.card_id)
 		return saved, true, domain.Domain_Error{}
 	}
 	// With the projector wired, accept is a compare-and-set against the source
@@ -1286,12 +1349,11 @@ mark_card_accepted :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Card,
 		if fresh.source_marker != card.source_marker do return fresh, true, domain.Domain_Error{}
 		next := fresh
 		next.status = domain.CARD_STATUS_ACCEPTED
-		next.snooze_until = ""
 		next.updated_at = now
 		changed, err := iface.attention_card_compare_and_set(s.attention_repo, next, fresh.status, fresh.source_marker)
 		if err.code != .None do return domain.Card{}, false, err
 		if changed {
-			notify_card_changed(s, next.owner_user_id, next.kind)
+			notify_card_changed(s, next.owner_user_id, next.kind, next.card_id)
 			return next, true, domain.Domain_Error{}
 		}
 	}
@@ -1303,31 +1365,22 @@ mark_card_accepted :: proc(s: ^Card_Service, card: domain.Card) -> (domain.Card,
 // notify_card_changed (here, the status/accept/delete paths, the projector and
 // guard retirement), which drives the live attention_changed event.
 notify_written :: proc(s: ^Card_Service, card: domain.Card, ok: bool, err: domain.Domain_Error) -> (domain.Card, bool, domain.Domain_Error) {
-	if ok do notify_card_changed(s, card.owner_user_id, card.kind)
+	if ok do notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
 	return card, ok, err
 }
 
-snooze_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, snooze_until: string) -> (domain.Card, bool, domain.Domain_Error) {
-	card, ok, err := get_card(s, auth, id)
-	if !ok do return domain.Card{}, false, err
-
-	// Re-read immediately before the write so a concurrent projection's
-	// attention fields are not overwritten with the copy read above.
-	fresh, fresh_ok, _ := iface.card_get(s.cards, id)
-	if fresh_ok do card = fresh
-	now := platform.clock_now(s.clock)
-	card.status = domain.CARD_STATUS_SNOOZED
-	card.snooze_until = snooze_until
-	card.updated_at = now
-	updated, updated_ok, updated_err := iface.card_update(s.cards, card)
-	return notify_written(s, updated, updated_ok, updated_err)
-}
-
+// delete_card removes the row of a created action card. A source-backed card is
+// deleted with discard_card: without its row the next projection would bring the
+// same request back.
 delete_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID) -> (bool, domain.Domain_Error) {
+	if !contracts.is_user_auth(auth) do return false, domain.domain_error(.Forbidden, ERR_DELETE_OWNER_ONLY)
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return false, err
+	if domain.card_kind_for_provider(card.provider) != domain.CARD_KIND_APPROVAL {
+		return false, domain.domain_error(.Conflict, "this card follows its source; use the discard action")
+	}
 
 	deleted, del_err := iface.card_delete(s.cards, id)
-	if deleted do notify_card_changed(s, card.owner_user_id, card.kind)
+	if deleted do notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
 	return deleted, del_err
 }

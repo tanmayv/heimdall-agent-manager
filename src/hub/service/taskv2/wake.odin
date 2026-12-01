@@ -63,7 +63,9 @@ effect_wake_lease :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, task
      if eerr.code == .None {
       for event in events {
        if event.kind != EV_LEASE_GRANTED || jsonx.extract_string(event.payload_json,"lease_id","",true,context.temp_allocator) != lease.lease_id do continue
-       kept := jsonx.extract_bool(event.payload_json,"start_kept_live",false,true) && jsonx.extract_int(event.payload_json,"start_run_count",-1,true) == current.run_count
+       // A child proven exited is never nudged: the bridge would launch it again.
+       kept := jsonx.extract_bool(event.payload_json,"start_kept_live",false,true) && jsonx.extract_int(event.payload_json,"start_run_count",-1,true) == current.run_count &&
+        match_process_fact(svc, u, current, lease.chain_id).state != .Exited
        // Pre-T25 grants opened this generation without start_ref or event
        // metadata. Preserve their pending wake across the deploy/restart.
        legacy := !jsonx.has_key(event.payload_json,"start_run_count",true) && current.start_ref == "" &&

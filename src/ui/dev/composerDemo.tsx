@@ -376,7 +376,7 @@ function ComposerDemo() {
   });
 
   // The same open conditions as AgentChatPane, minus the ones this page has no source for
-  // (quotes, borrowed tray modes, uploads, pending reconfiguration, read-only).
+  // (quotes, uploads, pending reconfiguration, read-only).
   const expansion = useComposerExpanded({
     draft,
     hasAttachments: attachments.length > 0,

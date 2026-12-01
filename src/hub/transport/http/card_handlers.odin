@@ -15,6 +15,7 @@ import jsonx "odin_test:lib/jsonx"
 Card_Handlers :: struct {
 	auth:  ^auth_service.Auth_Service,
 	cards: ^card_service.Card_Service,
+	content_handlers: ^Content_Handlers,
 	clock: ^platform.Clock,
 }
 
@@ -261,11 +262,19 @@ delete_card_handler :: proc(ctx: rawptr, req: Request) -> Response {
 card_decision_from_body :: proc(body: string) -> card_service.Card_Decision {
 	if strings.trim_space(body) == "" do return {}
 	findings, _ := jsonx.extract_raw_array(body, "findings", true, context.temp_allocator)
+	question_answer, _ := json_raw_field(body, "question_answer", context.temp_allocator)
+	attempt, has_attempt := jsonx.extract_int_found(body, "expected_attempt_no", true)
 	return card_service.Card_Decision{
 		note          = json_string(body, "note"),
 		summary       = json_string(body, "summary"),
 		findings_json = findings,
 		expected_block = json_string(body, "expected_block"),
+		expected_message_id = json_string(body, "expected_message_id"),
+		expected_request = json_string(body, "expected_request"),
+		option_id = json_string(body, "option_id"),
+		question_answer_json = question_answer,
+		expected_attempt_no = int(attempt),
+		has_expected_attempt = has_attempt,
 	}
 }
 
@@ -277,25 +286,51 @@ card_action_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	id := domain.Card_ID(path_part(req.path, 4))
 	action := path_part(req.path, 5)
 
+	decision := card_decision_from_body(req.body)
+	if action == "accept" {
+		for key in ([]string{"option_id", "expected_message_id"}) {
+			if json_key_present(req.body, key) && json_string(req.body, key) == "" {
+				return respond_error(domain.domain_error(.Validation_Failed, fmt.tprintf("%s must be a nonempty string", key)), req.request_id)
+			}
+		}
+		if json_key_present(req.body, "question_answer") && decision.question_answer_json == "" {
+			return respond_error(domain.domain_error(.Question_Invalid, "question_answer must be an object"), req.request_id)
+		}
+	}
+	question_chat := ""
+	if action == "accept" && decision.expected_message_id != "" && h.content_handlers != nil {
+		target, found, target_err := card_service.get_card(h.cards, auth, id)
+		if !found do return respond_error(target_err, req.request_id)
+		if decision.expected_message_id == json_string(target.action_refs_json, "message_id") {
+			question_chat = json_string(target.action_refs_json, "conversation_id")
+			if policy_err := conversation_control_allowed(h.content_handlers, auth, question_chat, true); policy_err.code != .None {
+				return respond_error(policy_err, req.request_id)
+			}
+		}
+	}
 	card: domain.Card
 	action_ok := false
 	err: domain.Domain_Error
 
 	switch action {
 	case "discard":
-		card, action_ok, err = card_service.discard_card(h.cards, auth, id)
+		card, action_ok, err = card_service.discard_card(h.cards, auth, id, decision)
 	case "accept":
-		card, action_ok, err = card_service.accept_card(h.cards, auth, id, card_decision_from_body(req.body))
+		card, action_ok, err = card_service.accept_card(h.cards, auth, id, decision)
 	case "reject":
 		card, action_ok, err = card_service.reject_card(h.cards, auth, id, card_decision_from_body(req.body))
 	case "snooze":
-		snooze_until := json_string(req.body, "snooze_until")
-		card, action_ok, err = card_service.snooze_card(h.cards, auth, id, snooze_until)
+		err = domain.domain_error(.Validation_Failed, card_service.ERR_SNOOZE_REMOVED)
 	case:
 		return respond_error(domain.domain_error(.Not_Found, "route not found"), req.request_id)
 	}
 
 	if !action_ok do return respond_error(err, req.request_id)
+	if question_chat != "" {
+		if policy, policy_err := conversation_write_state(h.content_handlers, auth, question_chat); policy_err.code == .None && policy.generation == 0 {
+			_, _ = restart_stopped_conversation_instance(h.content_handlers, auth, question_chat, .User_Message)
+		}
+	}
 	// Answering an agent's action card is a user event for the agent that sent
 	// it (coordinator idle-stop reset, REQ-CIS-1).
 	card_service.note_card_answered(h.cards, auth, action, card)

@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { artifactsApi } from '../api/endpoints/artifacts';
 import { highlightCode, getActiveShikiTheme } from '../utils/codeHighlight';
-import { escapeHtml, normalizeMarkdownSource, renderMarkdown } from './markdownRender';
+import { DiagramSyntaxError, diagramImageUrl, diagrams } from './diagramFrame';
+import { escapeHtml, normalizeMarkdownSource, renderCardMarkdown, renderMarkdown } from './markdownRender';
 import { useStreamReveal, type StreamRevealOptions } from './chat/streamReveal';
 
 export {
@@ -15,40 +16,6 @@ export {
   renderMarkdown,
 } from './markdownRender';
 export type { ResourceIdPrefix } from './markdownRender';
-
-export type MermaidRenderer = {
-  initialize: (config: Record<string, any>) => void;
-  render: (id: string, code: string) => Promise<{ svg: string; bindFunctions?: (element: Element) => void }>;
-};
-
-let mermaidInitialized = false;
-let mermaidPromise: Promise<MermaidRenderer | null> | null = null;
-
-export async function getMermaid(): Promise<MermaidRenderer | null> {
-  if (typeof window === 'undefined') return null;
-  const ambient = (globalThis as any).mermaid;
-  if (ambient) {
-    if (!mermaidInitialized) {
-      ambient.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'loose', suppressErrorRendering: true });
-      mermaidInitialized = true;
-    }
-    return ambient;
-  }
-  if (!mermaidPromise) {
-    mermaidPromise = import('mermaid')
-      .then((mod) => {
-        const m = (mod.default || mod) as any;
-        m.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'loose', suppressErrorRendering: true });
-        mermaidInitialized = true;
-        return m as MermaidRenderer;
-      })
-      .catch((err) => {
-        console.warn('Failed to load mermaid:', err);
-        return null;
-      });
-  }
-  return mermaidPromise;
-}
 
 export type MarkdownTextSelection = {
   selectedText: string;
@@ -66,6 +33,8 @@ export type MarkdownBodyProps = {
   onTextSelectionChange?: (selection: MarkdownTextSelection | null) => void;
   /** Word-by-word reveal of a live reply (chat/streamReveal.ts). Omit to render instantly. */
   reveal?: StreamRevealOptions;
+  /** Inside an attention card: IDs are never shown (these are the card's own). See renderCardMarkdown. */
+  cardRefs?: readonly string[];
 };
 
 function csvEscape(value: string): string {
@@ -100,45 +69,40 @@ export function readMarkdownSelection(root: HTMLElement): MarkdownTextSelection 
 
 export async function renderMermaidElement(
   container: HTMLElement,
-  idx = 0,
   isCancelled: () => boolean = () => false
 ): Promise<boolean> {
-  const mermaid = await getMermaid();
-  if (isCancelled()) return false;
-  if (!mermaid) {
-    container.setAttribute('data-mermaid-rendered', 'unavailable');
-    return false;
-  }
   const block = container.closest('.mermaid-block') as HTMLElement | null;
   const code = block?.getAttribute('data-mermaid-code') || container.textContent || '';
   if (!code.trim()) return false;
-
-  const uniqueId = `mermaid-svg-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 8)}`;
   try {
-    const { svg, bindFunctions } = await mermaid.render(uniqueId, code);
+    const theme = document.documentElement.dataset.appearance === 'light' ? 'default' : 'dark';
+    const { svg, width, height } = await diagrams.draw(code, theme);
+    const image = document.createElement('img');
+    image.src = diagramImageUrl(svg);
+    image.width = Math.ceil(width);
+    image.height = Math.ceil(height);
+    image.alt = `Diagram: ${code.replace(/\s+/g, ' ').trim().slice(0, 500)}`;
+    image.draggable = false;
+    // An SVG that is not valid XML is a broken image: show the source instead.
+    await image.decode();
     if (isCancelled()) return false;
-    container.innerHTML = svg;
+    container.replaceChildren(image);
     container.setAttribute('data-mermaid-rendered', 'true');
-    if (bindFunctions && typeof bindFunctions === 'function') {
-      bindFunctions(container);
-    }
     return true;
   } catch (err) {
     if (isCancelled()) return false;
-    console.warn('Mermaid rendering failed:', err);
+    const reason = err instanceof DiagramSyntaxError ? 'Invalid diagram syntax' : 'This diagram could not be drawn';
     container.setAttribute('data-mermaid-rendered', 'error');
-    const tempEl = document.getElementById(`d${uniqueId}`) || document.getElementById(uniqueId);
-    if (tempEl && tempEl.parentNode) {
-      tempEl.parentNode.removeChild(tempEl);
-    }
-    container.innerHTML = `<div class="mb-2 flex items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 py-1 text-xs text-warning" data-debug-id="mermaid-syntax-error-indicator"><span>Invalid diagram syntax</span></div><pre class="font-mono text-[12px] leading-relaxed text-primary overflow-x-auto w-full" data-lang="mermaid"><code>${escapeHtml(code)}</code></pre>`;
+    container.innerHTML = `<div class="mb-2 flex items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 py-1 text-xs text-warning" data-debug-id="mermaid-syntax-error-indicator"><span>${reason}</span></div><pre class="font-mono text-[12px] leading-relaxed text-primary overflow-x-auto w-full" data-lang="mermaid"><code>${escapeHtml(code)}</code></pre>`;
     return false;
   }
 }
 
-export default function MarkdownBody({ source, className, compact, variant, copyAll = true, 'data-debug-id': dataDebugId, onArtifactClick, onTextSelectionChange, reveal }: MarkdownBodyProps) {
+export default function MarkdownBody({ source, className, compact, variant, copyAll = true, 'data-debug-id': dataDebugId, onArtifactClick, onTextSelectionChange, reveal, cardRefs }: MarkdownBodyProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const html = useMemo(() => renderMarkdown(source || '', copyAll), [source, copyAll]);
+  const refsKey = cardRefs?.join('\n');
+  const html = useMemo(() => refsKey === undefined ? renderMarkdown(source || '', copyAll) : renderCardMarkdown(source || '', refsKey.split('\n')),
+    [source, copyAll, refsKey]);
   useStreamReveal(rootRef, html, reveal);
   // Compact (chat) spacing lives in `.markdown-compact` (styles.css): a `space-y-*`
   // utility out-specifies the heading/paragraph margins and collapses every gap to 4px.
@@ -185,9 +149,7 @@ export default function MarkdownBody({ source, className, compact, variant, copy
 
     let cancelled = false;
 
-    containers.forEach((container, idx) => {
-      renderMermaidElement(container, idx, () => cancelled);
-    });
+    containers.forEach((container) => { void renderMermaidElement(container, () => cancelled); });
 
     return () => {
       cancelled = true;

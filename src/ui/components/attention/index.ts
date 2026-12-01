@@ -1,2 +1,2 @@
 export { AttentionDeck } from './AttentionDeck';
-export { AttentionUndoToast } from './AttentionUndoToast';
+export { AttentionErrorToast } from './AttentionErrorToast';

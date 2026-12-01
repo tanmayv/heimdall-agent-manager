@@ -20,7 +20,7 @@ test_hub_cards_repo_test :: proc(t: ^testing.T) {
 }
 
 main :: proc() {
-	db_path := "/tmp/cards_repo_test.db"
+	db_path := fmt.tprintf("%s/.cache/heimdall-tests/cards_repo_test-%d.db", os.get_env("HOME", context.temp_allocator), os.get_pid())
 	_ = os.remove(db_path)
 	defer _ = os.remove(db_path)
 
@@ -82,7 +82,7 @@ main :: proc() {
 	check(got1.status == "pending", "status mismatch")
 	check(got1.operations_json == "[{\"op\":\"memory.create\",\"args\":{\"title\":\"Docker port convention\"}}]", "operations_json mismatch")
 	check(got1.guard_json == "{\"memory_proposal_id\":\"mem_prop_101\",\"expected_status\":\"pending\"}", "guard_json mismatch")
-	check(got1.snooze_until == "2026-09-16T12:00:00Z", "snooze_until mismatch")
+	check(got1.snooze_until == "", "snooze was removed")
 	check(got1.ttl_at == "2026-09-20T12:00:00Z", "ttl_at mismatch")
 	check(got1.created_at == "2026-09-15T00:00:00Z", "created_at mismatch")
 	check(got1.updated_at == "2026-09-15T00:00:00Z", "updated_at mismatch")
@@ -192,13 +192,13 @@ main :: proc() {
 	updated1, ok_up1, err_up1 := repo.update(repo.ctx, card1_modified)
 	check(ok_up1, fmt.tprintf("update card1: %s", err_up1.message))
 	check(updated1.title == "Updated card title", "updated1 title mismatch")
-	check(updated1.status == "snoozed", "updated1 status mismatch")
+	check(updated1.status == "pending", "snooze was removed: stored as pending")
 
 	got1_after_up, _, _ := repo.get(repo.ctx, domain.Card_ID("crd_test_1"))
 	check(got1_after_up.title == "Updated card title", "persisted title mismatch")
 	check(got1_after_up.rationale == "New rationale description", "persisted rationale mismatch")
-	check(got1_after_up.status == "snoozed", "persisted status mismatch")
-	check(got1_after_up.snooze_until == "2026-09-17T00:00:00Z", "persisted snooze mismatch")
+	check(got1_after_up.status == "pending", "persisted status mismatch")
+	check(got1_after_up.snooze_until == "", "persisted snooze mismatch")
 	check(got1_after_up.updated_at == "2026-09-15T01:30:00Z", "persisted updated_at mismatch")
 
 	// Test 8: List cards by owner

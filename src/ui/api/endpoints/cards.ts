@@ -2,7 +2,7 @@ import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
 import { openCardOperations, sealCardOperations } from '../../utils/vaultCardOps';
 import { maskVaultArmored } from '../../utils/vaultContent';
-export { isCardExpired } from '../../components/cards/CardsPanel';
+export { isCardExpired } from '../../components/cards/cardExpiry';
 
 export type CardStatus = 'pending' | 'accepted' | 'rejected' | 'snoozed' | 'discarded';
 

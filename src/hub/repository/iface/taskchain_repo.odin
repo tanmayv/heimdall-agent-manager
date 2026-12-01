@@ -54,6 +54,7 @@ Task_Chain_Fleet_List_By_Chain_Proc :: proc(ctx: rawptr, chain_id: domain.Task_C
 Task_Chain_Fleet_Delete_Proc :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, agent_id: string, owner_user_id: domain.User_ID) -> (bool, domain.Domain_Error)
 
 Taskchain_Repository :: struct {
+	assignments: Attention_Assignment_Repo,
 	// Optional in bare test services; production wires this with the shared UoW.
 	catalog: Event_Outbox_Repository,
 	ctx: rawptr,
@@ -67,6 +68,7 @@ Taskchain_Repository :: struct {
 	save_task: Task_Save_Proc,
 	get_task: Task_Get_Proc,
 	list_tasks_by_chain: Task_List_By_Chain_Proc,
+	list_placement_candidates_by_chain: Task_List_By_Chain_Proc,
 	task_counts_by_chain: Task_Count_By_Chain_Proc,
 	save_comment: Task_Comment_Save_Proc,
 	list_comments_by_task: Task_Comment_List_By_Task_Proc,
@@ -106,8 +108,10 @@ Taskchain_Repository :: struct {
 	list_fold_events_by_chain: Task_Event_List_By_Chain_Proc,
 	list_ownership_stop_events: Task_Event_List_Ownership_Stops_Proc,
 	save_attempt: Task_Attempt_Save_Proc,
+	latest_attempt_holder: Task_Latest_Attempt_Holder_Proc,
 	list_attempts_by_task: Task_Attempt_List_By_Task_Proc,
 	save_facet: Task_Attempt_Facet_Save_Proc,
+	get_facet: Task_Attempt_Facet_Get_Proc,
 	list_facets_by_task: Task_Attempt_Facet_List_By_Task_Proc,
 	list_summary_facets_by_chain: Task_Attempt_Facet_List_Summary_By_Chain_Proc,
 	save_lease: Task_Lease_Save_Proc,
@@ -121,6 +125,7 @@ Taskchain_Repository :: struct {
 	list_all_leases: Task_Lease_List_All_Proc,
 	delete_lease: Task_Lease_Delete_Proc,
 	save_review: Task_Review_Save_Proc,
+	list_reviews_by_attempt: Task_Review_List_By_Attempt_Proc,
 	list_reviews_by_task: Task_Review_List_By_Task_Proc,
 	get_chain_summary: Chain_Summary_Get_Proc,
 	save_chain_summary: Chain_Summary_Save_Proc,

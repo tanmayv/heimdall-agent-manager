@@ -144,6 +144,47 @@ work_dependency_add_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User_ID
 	return result, saved, serr
 }
 
+// recovery_dependency_add_in_uow adds the hub's recovery edge: the ONLY edge
+// that may be added to started work, or to a workflow stage ticket (A4). Every
+// other dependency goes through work_dependency_add_in_uow and its
+// work_already_started guard. Migration 284 enforces the same rule in storage,
+// including at most one recovery edge per ticket.
+recovery_dependency_add_in_uow :: proc(svc: ^Service, u: ^Uow, task, recovery: domain.Task) -> (domain.Work_Dependency, bool, domain.Domain_Error) {
+	if task.kind != .Task || recovery.kind != .Task || recovery.stage_key != "" || task.task_id == recovery.task_id || task.chain_id != recovery.chain_id || task.owner_user_id != recovery.owner_user_id {
+		return {}, false, domain.domain_error(.Validation_Failed, "a recovery dependency joins a ticket and an ordinary ticket of its chain")
+	}
+	result, saved, err := iface.taskchain_insert_work_dependency(svc.repo, domain.Work_Dependency{
+		dependency_id = platform.generate_id(svc.ids, "wdep_"), chain_id = task.chain_id, owner_user_id = task.owner_user_id,
+		dependent = task_item_ref(task.task_id), prerequisite = task_item_ref(recovery.task_id),
+		created_by_kind = ACTOR_HUB, created_at = platform.clock_now(svc.clock), edge_kind = domain.WORK_EDGE_RECOVERY,
+	})
+	if saved do effect_publish_chain(u, task.chain_id, task.owner_user_id, "work_dependency_added")
+	return result, saved, err
+}
+
+task_item_ref :: proc(task_id: domain.Task_ID) -> domain.Work_Item_Ref {
+	return domain.Work_Item_Ref{kind = domain.WORK_ITEM_TASK, id = string(task_id)}
+}
+
+// recovery_edge_ready: a workflow stage ticket has no input edges of its own,
+// only (possibly) one recovery edge.
+recovery_edge_ready :: proc(svc: ^Service, task: domain.Task) -> (bool, domain.Domain_Error) {
+	item := task_item_ref(task.task_id)
+	edges, cached := fold_cache_work_edges(task.chain_id, task.owner_user_id)
+	if !cached {
+		loaded, err := iface.taskchain_list_work_dependencies_by_dependent(svc.repo, task.chain_id, task.owner_user_id, item)
+		if err.code != .None do return false, err
+		edges = loaded
+	}
+	for edge in edges {
+		if edge.removed_at != "" || edge.edge_kind != domain.WORK_EDGE_RECOVERY || edge.dependent != item do continue
+		provider, pok, perr := work_item_snapshot(svc, task.chain_id, task.owner_user_id, edge.prerequisite)
+		if !pok do return false, perr
+		if !provider.succeeded do return false, domain.Domain_Error{}
+	}
+	return true, domain.Domain_Error{}
+}
+
 work_dependency_remove :: proc(svc: ^Service, owner: domain.User_ID, actor: Actor, chain_id: domain.Task_Chain_ID, dependency_id, reason: string, reconcile := true) -> (bool, domain.Domain_Error) {
 	if svc.uow_factory == nil do return false, domain.domain_error(.Internal_Error, "mixed work requires a unit of work")
 	u, uok, uerr := begin_uow(svc)
@@ -164,6 +205,9 @@ work_dependency_remove_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User
 	for edge in edges {
 		if edge.dependency_id != dependency_id do continue
 		if edge.removed_at != "" do return true, domain.Domain_Error{}
+		if edge.edge_kind == domain.WORK_EDGE_RECOVERY && actor.kind != ACTOR_HUB {
+			return false, domain.domain_error(.Conflict, "a recovery dependency ends when its recovery task is done or cancelled", `{"code":"recovery_managed"}`)
+		}
 		ok, rerr := iface.taskchain_remove_work_dependency(svc.repo, chain_id, owner, dependency_id, platform.clock_now(svc.clock), work_actor_kind(actor), actor.id, reason)
 		if ok {
 			if refolded, ferr := work_refold_dependent_in_uow(svc, u, chain_id, edge.dependent, .Dep_Removed); !refolded do return false, ferr
@@ -217,7 +261,8 @@ task_dependencies_ready :: proc(svc: ^Service, task: domain.Task, all_tasks: []d
 		deps = loaded
 	}
 	if !deps_done_for(task.task_id, tasks, deps) do return false, domain.Domain_Error{}
-	if task.stage_key != "" || task.kind != .Task do return true, domain.Domain_Error{}
+	if task.kind != .Task do return true, domain.Domain_Error{}
+	if task.stage_key != "" do return recovery_edge_ready(svc, task)
 	// refold_chain loaded the edges for its pass; `task` is a ticket of that
 	// chain, so only its own incoming edges need checking.
 	if edges, cached := fold_cache_work_edges(task.chain_id, task.owner_user_id); cached {
@@ -302,7 +347,8 @@ work_capture_inputs_in_uow :: proc(svc: ^Service, chain_id: domain.Task_Chain_ID
 	receipts, rerr := iface.taskchain_list_work_receipts_by_dependent(svc.repo, chain_id, owner, item)
 	if rerr.code != .None do return false, rerr
 	for edge in edges {
-		if edge.removed_at != "" || edge.dependent != item do continue
+		// A recovery edge orders work; its output is not an input.
+		if edge.removed_at != "" || edge.dependent != item || edge.edge_kind == domain.WORK_EDGE_RECOVERY do continue
 		provider, pok, perr := work_item_snapshot(svc, chain_id, owner, edge.prerequisite)
 		if !pok do return false, perr
 		if !provider.succeeded do return false, domain.domain_error(.Conflict, "prerequisite has not succeeded", `{"code":"prerequisite_unsatisfied"}`)

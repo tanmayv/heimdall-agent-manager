@@ -21,7 +21,9 @@ attention_placement_card_id :: proc(task: domain.Task) -> domain.Card_ID {
 project_placement_card :: proc(s: ^Card_Service, owner: domain.User_ID, task_id: domain.Task_ID, task: domain.Task, found: bool, uow: ^iface.Unit_Of_Work = nil) -> (bool, domain.Domain_Error) {
 	if s.taskchains.engine == nil do return true, {}
 	failures: []taskv2.Placement_Failure
-	if found && task.owner_user_id == owner && !domain.task_state_is_terminal(task.state) {
+	// A recoverable failure is the coordinator's first (taskv2/recovery.odin):
+	// with recovery on, only a machine that stays offline gets here.
+	if found && task.owner_user_id == owner && !domain.task_state_is_terminal(task.state) && !taskv2.recovery_hides_placement(s.taskchains.engine, task) {
 		err: domain.Domain_Error
 		failures, err = taskv2.placement_failures(s.taskchains.engine, task)
 		if err.code != .None do return false, err
@@ -58,8 +60,19 @@ build_placement_card :: proc(s: ^Card_Service, task: domain.Task, failures: []ta
 		fleet_configuration: bool,
 		affected_task_ids: []string, // ready/review work potentially using the fleet row
 	}
-	chain_tasks, terr := iface.taskchain_list_tasks_by_chain(s.taskchains.repo, task.chain_id, task.owner_user_id)
-	if terr.code != .None do return {}, terr
+	chain_tasks: []domain.Task
+	for failure in failures {
+		if failure.phase == "work" do continue
+		repo := s.taskchains.repo
+		terr: domain.Domain_Error
+		if repo.list_placement_candidates_by_chain != nil {
+			chain_tasks, terr = repo.list_placement_candidates_by_chain(repo.ctx, task.chain_id, task.owner_user_id)
+		} else {
+			chain_tasks, terr = iface.taskchain_list_tasks_by_chain(repo, task.chain_id, task.owner_user_id)
+		}
+		if terr.code != .None do return {}, terr
+		break
+	}
 	targets := make([dynamic]Target, context.temp_allocator)
 	for f in failures {
 		worker := f.phase == "work"
@@ -106,7 +119,7 @@ build_placement_card :: proc(s: ^Card_Service, task: domain.Task, failures: []ta
 	}, allocator = context.temp_allocator)
 	return domain.Card{
 		owner_user_id = task.owner_user_id, title = task.title,
-		rationale = "Worker or reviewer placement needs repair",
+		rationale = taskv2.fix_card_placement(taskv2.placement_offline(s.taskchains.engine, failures)).sentence,
 		scope = domain.CARD_SCOPE_TASK, provider = CARD_PROVIDER_TASK_PLACEMENT,
 		kind = domain.CARD_KIND_TASK, confidence = 1,
 		operations_json = "[]", source_refs_json = "[]",

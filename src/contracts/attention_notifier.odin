@@ -25,3 +25,5 @@ attention_notify :: proc(n: ^Attention_Notifier, owner_user_id, source_kind, sou
 	if n == nil || n.notify == nil || owner_user_id == "" || source_id == "" do return
 	n.notify(n.ctx, owner_user_id, source_kind, source_id)
 }
+
+ATTENTION_SOURCE_ASSIGNMENT :: "assignment" // source_id = card_id

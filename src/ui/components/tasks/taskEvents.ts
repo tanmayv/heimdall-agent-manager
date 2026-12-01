@@ -1,4 +1,5 @@
 import { unknownReviewerLabel, type TaskNames } from './taskNames';
+import { blockReasonText } from './taskV2Types';
 
 /**
  * One timeline line per task event, in plain words with names instead of ids
@@ -214,7 +215,15 @@ export function describeTaskEvent(ev: TaskEventWire, names: TaskNames): Describe
     case 'merged':
       return known(`Merged into the directory${s(p.mode) ? ` (${s(p.mode).replace(/-/g, ' ')})` : ''}`);
     case 'merge_conflict':
-      return known(`The branch did not merge${s(p.files) ? `: conflicts in ${s(p.files)}` : ''}; waiting on you`);
+      return known(`The branch did not merge${s(p.files) ? `: conflicts in ${s(p.files)}` : ''}; ${p.worker_first === true ? 'sent back to its worker' : 'waiting on you'}`);
+    case 'recovery_restarted':
+      return known('The hub restarted an agent that had stopped');
+    case 'recovery_opened':
+      return known('The ticket stopped; the coordinator was asked to recover it');
+    case 'recovery_resolved':
+      return known('Recovered; the ticket continues');
+    case 'recovery_escalated':
+      return known(`${blockReasonText({ reason: 'recovery_escalated', escalation: p.reason })} Waiting on you`);
     case 'held':
       return known(`${who} paused dispatch${s(p.reason) ? `: ${s(p.reason)}` : ''}`);
     case 'hold_released':

@@ -9,6 +9,8 @@ import { heimdallApi, withSessionQuery } from '../heimdallApi';
 import { isVaultArmored, encryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
 import { decryptConversationRecord } from '../../utils/vaultChats';
 import type { QuestionSubmission } from '../../components/chat/multiQuestion';
+import { acceptCard } from '../../services/attention/attentionActions';
+import type { VaultKeyring } from '../../utils/vaultKeyring';
 import { parseSendNowBatch, parseSendNowState, type SendNowBatch, type SendNowState } from '../../components/chat/acpDelivery';
 
 const GUIDE_AGENT_ID = 'guide@heimdall';
@@ -40,7 +42,7 @@ function timeLabel(unixMs: number): string {
   return unixMs > 0 ? new Date(unixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
 }
 
-function extractMessageArtifactIds(message: any): string[] | undefined {
+export function extractMessageArtifactIds(message: any): string[] | undefined {
   const seen = new Set<string>();
   const out: string[] = [];
   const push = (value: any) => {
@@ -211,6 +213,17 @@ function appendChatMessage(dispatch: any, agentId: string, rawMessage: any) {
 
 function guideChatArgs() {
   return { limit: 80 };
+}
+
+async function sealQuestionSubmission(submission: QuestionSubmission, key: VaultKeyring): Promise<QuestionSubmission> {
+  return {
+    ...submission,
+    body: await encryptVaultText(submission.body, key),
+    answers: await Promise.all(submission.answers.map(async (answer) => ({
+      ...answer,
+      ...(answer.custom_text !== undefined ? { custom_text: await encryptVaultText(answer.custom_text, key) } : {}),
+    }))),
+  };
 }
 
 export const chatEndpoints = heimdallApi.injectEndpoints({
@@ -416,8 +429,8 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
         { type: 'SidebarConversations' as const, id: 'ALL' },
       ],
     }),
-    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number } }>({
-      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent }, api) => {
+    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number }; keepalive?: boolean; /** The decided action card this message reports; the hub checks it. */ actionCardId?: string }>({
+      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent, keepalive, actionCardId }, api) => {
         if (!conversationId || !body.trim()) return { error: { status: 'CUSTOM_ERROR', error: 'Missing conversation or body' } as any };
         try {
           const state: any = api.getState();
@@ -442,8 +455,9 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           const data = await cookieMutation(`/chats/${encodeURIComponent(conversationId)}/messages`, 'POST', {
             body: encBody,
             artifact_ids: artifactIds,
+            ...(actionCardId ? { action_card_id: actionCardId } : {}),
             ...(writeIntent ? { idempotency_key: writeIntent.key, activation_generation: writeIntent.generation } : {}),
-          });
+          }, { keepalive });
           expireConversationOptions(conversationId);
           // invalidatesTags below refreshes this tab; skip the hub's echo of the same id.
           noteLocalMessageSent(String(data?.message_id || data?.message?.message_id || data?.data?.message_id || ''));
@@ -465,14 +479,7 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           const blocked = vaultSendBlockFromState(api.getState(), activeKey, getExpectedUserId());
           if (blocked) throw blocked;
           if (!(api.getState() as any)?.vault?.isUnlocked || !activeKey) throw new Error('Unlock Vault to send answers.');
-          const payload = {
-            ...submission,
-            body: await encryptVaultText(submission.body, activeKey),
-            answers: await Promise.all(submission.answers.map(async (answer) => ({
-              ...answer,
-              ...(answer.custom_text !== undefined ? { custom_text: await encryptVaultText(answer.custom_text, activeKey) } : {}),
-            }))),
-          };
+          const payload = await sealQuestionSubmission(submission, activeKey);
           const data = await cookieMutation(`/chats/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(sourceMessageId)}/answers`, 'POST', payload);
           expireConversationOptions(conversationId);
           noteLocalMessageSent(String(data?.message?.message_id || ''));
@@ -485,11 +492,37 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
         { type: 'SidebarConversations' as const, id: 'ALL' },
       ],
     }),
-    markConversationRead: build.mutation<any, { conversationId: string }>({
-      queryFn: async ({ conversationId }) => {
+    /**
+     * Answers a chat question from its attention card. The hub settles the message and
+     * a ticket block linked to it in one step, and refuses an answer to another message.
+     */
+    answerCardQuestion: build.mutation<any, { cardId: string; conversationId: string; messageId: string; optionId?: string; text?: string; submission?: QuestionSubmission }>({
+      queryFn: async ({ cardId, conversationId, messageId, optionId, text, submission }, api) => {
+        try {
+          const activeKey = getActiveVaultKey();
+          const blocked = vaultSendBlockFromState(api.getState(), activeKey, getExpectedUserId());
+          if (blocked) throw blocked;
+          if (!(api.getState() as any)?.vault?.isUnlocked || !activeKey) throw new Error('Unlock Vault to send answers.');
+          const answer = submission ? { question_answer: await sealQuestionSubmission(submission, activeKey) } : {
+            ...(optionId === undefined ? {} : { option_id: optionId }),
+            note: await encryptVaultText(text ?? '', activeKey),
+          };
+          const data = await acceptCard(cardId, { expected_message_id: messageId, ...answer });
+          expireConversationOptions(conversationId);
+          return { data };
+        } catch (error) { return { error: customQueryError(error) as any }; }
+      },
+      invalidatesTags: (_r, _e, { conversationId }) => [
+        { type: 'Chat' as const, id: conversationId },
+        { type: 'ConversationSummaries' as const, id: conversationId },
+        { type: 'SidebarConversations' as const, id: 'ALL' },
+      ],
+    }),
+    markConversationRead: build.mutation<any, { conversationId: string; keepalive?: boolean }>({
+      queryFn: async ({ conversationId, keepalive }) => {
         if (!conversationId) return { data: {} };
         try {
-          const data = await cookieMutation(`/chats/${encodeURIComponent(conversationId)}/read`, 'POST');
+          const data = await cookieMutation(`/chats/${encodeURIComponent(conversationId)}/read`, 'POST', undefined, { keepalive });
           return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -894,6 +927,7 @@ export const {
   useRequestPaneCaptureMutation,
   useSendConversationMessageMutation,
   useAnswerConversationQuestionsMutation,
+  useAnswerCardQuestionMutation,
   useMarkConversationReadMutation,
 } = chatEndpoints;
 

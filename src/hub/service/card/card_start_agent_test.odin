@@ -67,7 +67,7 @@ test_start_agent_card_failure_preserves_block_and_retry_dispatches :: proc(t: ^t
 	_, accepted, acc_err = accept_card(&h.svc, auth, cid)
 	testing.expect(t, !accepted && strings.contains(acc_err.message, "launch refused"), "post-commit launch error propagated")
 	c, _ = ph_card(t, &h, cid)
-	testing.expect(t, c.status == domain.CARD_STATUS_PENDING && strings.contains(c.rationale, "launch refused"), "new failure persists despite card accept error")
+	testing.expect(t, c.status == domain.CARD_STATUS_PENDING && c.rationale == "Its agent is not running." && attention_json_field(c.details_json, "launch_error") == "bridge launch refused", "new failure persists despite card accept error")
 	h.engine.bridge_command_sink = success_sink
 	_, accepted, acc_err = accept_card(&h.svc, auth, cid)
 	testing.expectf(t, accepted && acc_err.code == .None, "retry succeeds: %s %s", acc_err.message, acc_err.details_json)

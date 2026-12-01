@@ -3,12 +3,11 @@
 //   GET /api/v1/attention/summary?since=   counts only (the always-visible bar)
 //   GET /api/v1/attention?since=&kind=     counts + the cards the deck renders
 //
-// Both carry the 'Attention' tag; the hub's attention_changed WebSocket hint
-// invalidates it (coalesced, wsInvalidation.ts). Nothing polls. Exactly one of
-// the two is subscribed at a time, so a change costs one request: the summary
-// while the deck is closed, the deck's query while it is open (the deck upserts
-// its counts into the summary cache, so the bar stays current and closing the
-// deck needs no fetch). Opening the deck always revalidates.
+// Both carry the 'Attention' tag. The hub's attention_changed WebSocket event
+// names the changed cards, and one small read patches every cached list and count
+// (attentionChanges.ts); a gap invalidates the tag instead. Nothing polls. The
+// deck upserts its counts into the summary cache, so the bar stays current and
+// closing the deck needs no fetch. Opening the deck always revalidates.
 //
 // kind 'agent_blocker' items are LIVE agent blockers (a provider permission
 // prompt, or a prompt detected in the agent terminal) that the hub merges in
@@ -16,14 +15,16 @@
 // surface: Allow / Deny call POST /agent-instances/{id}/blockers/{id}/resolve.
 import { cookieJsonFetch, customQueryError } from '../cookieFetch';
 import { heimdallApi } from '../heimdallApi';
+import type { QuestionGroup } from '../../components/chat/multiQuestion';
 import { recoverCardPlacement } from '../../services/attention/attentionActions';
 
 export type AttentionRange = '6h' | '24h' | '7d' | 'all';
 export type AttentionKind = 'message' | 'task' | 'memory' | 'agent_blocker';
+export type AttentionWireKind = AttentionKind | 'approval';
 export const ATTENTION_RANGES: readonly AttentionRange[] = ['6h', '24h', '7d', 'all'];
 
-/** total = message + task + memory + agent_blocker (the bar pill); snoozed is separate and never in total. */
-export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; snoozed: number; agent_blocker: number };
+/** total = message + task + memory + approval + agent_blocker (the bar pill); snoozed is separate and never in total. */
+export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; approval?: number; snoozed: number; agent_blocker: number; assigned?: number };
 
 export type AttentionExcerpt = { author_name: string; body: string; at: string };
 
@@ -36,7 +37,7 @@ export type AttentionTaskDetails = {
   /** Tickets: why the task needs the user. */
   attention?: 'review' | 'blocked' | 'placement';
   targets?: PlacementTarget[];
-  /** review | gate | question | agent_not_running | merge_conflict | budget_exhausted | oscillation */
+  /** review | gate | question | agent_not_running | merge_conflict | budget_exhausted | oscillation | recovery_escalated */
   badge?: string;
   state?: string;
   task_kind?: string;
@@ -111,13 +112,68 @@ export type AttentionBlockerDetails = {
   expires_at: string;
 };
 
-export type AttentionTaskRefs = { chain_id: string; task_id: string };
+export type AttentionTaskRefs = {
+  chain_id: string; task_id: string; attempt_no?: number; block_id?: string; recovery_path?: string;
+  conversation_id?: string; message_id?: string; agent_instance_id?: string;
+};
 /** chain_id is '' for an instance outside any chain. */
 export type AttentionBlockerRefs = { agent_instance_id: string; chain_id: string; blocker_id: string };
 export type AttentionMemoryRefs = { memory_id: string; agent_instance_id: string; chain_id: string };
 export type AttentionMessageRefs = { conversation_id: string; agent_instance_id: string; message_id: string };
 
+export type AttentionPlanRef = { label: string; task_id: string; attempt_no: number; kind: 'plan' };
+export type AttentionOption = { id: string; label: string; hint?: string };
+export type AttentionLink = { label: string; ref: string };
+
+/** Assign is recommendation-only, except a Fix card takes over the ticket. */
+export type AttentionAssignInput = {
+  request_id: string;
+  agent_id: string;
+  chain_id?: string;
+  new_instance?: { bridge_id: string; provider?: string; model?: string; provider_profile?: string };
+};
+
+export type AttentionAssignment = {
+  request_id: string;
+  status: 'assigned' | 'returned' | 'taken_back' | 'stopped' | 'cancelled';
+  agent_name: string;
+  work_task_id: string;
+  /** May be a sealed handoff summary. Use the existing vault display handling. */
+  recommendation?: string;
+  recommended_option_id?: string;
+};
+
+/** Where a card sorts: urgency rank, sort time, card id. */
+export type AttentionOrder = [rank: number, at: string, cardId: string];
+
 type AttentionItemBase = {
+  /** Light items: urgency rank and sort time. */
+  order?: [rank: number, at: string];
+  assignment?: AttentionAssignment;
+  type?: 'approve' | 'answer' | 'allow' | 'fix';
+  headline?: string;
+  sealed_title?: string;
+  gist?: string[];
+  options?: AttentionOption[];
+  /** The option the asking agent, or the agent the card was assigned to, recommends. */
+  recommended?: string;
+  /** The options are the hub's fix buttons (retry, start, open, cancel), not an agent's answers. */
+  hub_options?: boolean;
+  /** Why the agent of a fix card did not start: one line of plain text. */
+  launch_error?: string;
+  links?: AttentionLink[];
+  shots?: string[];
+  /** The ask has a Markdown body, read on its own for the shown card (getAttentionBody). */
+  has_body?: boolean;
+  /** What the card asks now: a new attempt or block changes it. */
+  request_key?: string;
+  plan_refs?: AttentionPlanRef[];
+  plan_count?: number;
+  plan_stale?: boolean;
+  tool_input_preview?: string;
+  tool_input_preview_incomplete?: boolean;
+  link_task_chains?: Record<string, string>;
+  memory_group?: string;
   card_id: string;
   provider: string;
   reason: string;
@@ -131,18 +187,50 @@ type AttentionItemBase = {
   title: string;
   rationale: string;
   primary_op: string | null;
+  /** Existing chat-group payload. Human text is vault-sealed. */
+  question_group?: QuestionGroup;
+  /** Original metadata indexes and labels, with the same vault rules as chat. */
+  question_options?: { id: string; label: string }[];
   operations: Array<{ op: string; label?: string }>;
-  context: { chain_title: string; agent_name: string; project_name: string; scope?: AttentionScope };
+  context: { chain_id?: string; chain_title: string; agent_name: string; project_name: string; scope?: AttentionScope };
 };
 
 export type AttentionTaskItem = AttentionItemBase & { kind: 'task'; details: AttentionTaskDetails; action_refs: AttentionTaskRefs };
 export type AttentionMessageItem = AttentionItemBase & { kind: 'message'; details: AttentionMessageDetails; action_refs: AttentionMessageRefs };
 export type AttentionMemoryItem = AttentionItemBase & { kind: 'memory'; details: AttentionMemoryDetails; action_refs: AttentionMemoryRefs };
 export type AttentionBlockerItem = AttentionItemBase & { kind: 'agent_blocker'; details: AttentionBlockerDetails; action_refs: AttentionBlockerRefs };
-export type AttentionItem = AttentionTaskItem | AttentionMessageItem | AttentionMemoryItem | AttentionBlockerItem;
+export type AttentionApprovalItem = AttentionItemBase & {
+  kind: 'approval';
+  operation_labels?: string[];
+  details: Record<string, unknown>;
+  action_refs: { chain_id?: string; task_id?: string; agent_instance_id?: string };
+};
+type LegacyAttentionItem = AttentionTaskItem | AttentionMessageItem | AttentionMemoryItem | AttentionBlockerItem;
+export type AttentionItem = LegacyAttentionItem | AttentionApprovalItem;
+export type AttentionWireItem = AttentionItem;
 
-export type AttentionSummary = { since: AttentionRange; counts: AttentionCounts };
-export type AttentionResult = AttentionSummary & { items: AttentionItem[] };
+/** epoch and version: the announced change this is at least as new as (absent from an older hub). */
+export type AttentionSummary = { since: AttentionRange; counts: AttentionCounts; epoch?: string; version?: number };
+export type AttentionResult = AttentionSummary & {
+  items: AttentionItem[];
+  nextCursor: string;
+  restartRequired: boolean;
+  /** With nextCursor: where the loaded pages end. */
+  after?: AttentionOrder;
+  /** Hub revision the loaded pages were patched to; sent with the next cursor. */
+  revision?: number;
+  /** When the counts were read. */
+  readAt: number;
+};
+export type AttentionPageArgs = {
+  since: AttentionRange;
+  kind?: AttentionWireKind | 'snoozed' | 'assigned';
+  view?: 'light';
+  chainId?: string;
+  instanceId?: string;
+  cursor?: string;
+  revision?: number;
+};
 
 export const EMPTY_ATTENTION_COUNTS: AttentionCounts = { total: 0, older: 0, message: 0, task: 0, memory: 0, snoozed: 0, agent_blocker: 0 };
 const EMPTY_COUNTS = EMPTY_ATTENTION_COUNTS;
@@ -150,23 +238,104 @@ const EMPTY_COUNTS = EMPTY_ATTENTION_COUNTS;
 export function normalizeAttentionCounts(raw: any): AttentionCounts {
   const n = (v: any) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
   if (!raw || typeof raw !== 'object') return { ...EMPTY_COUNTS };
-  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker) };
+  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), ...(raw.approval === undefined ? {} : { approval: n(raw.approval) }), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker), ...(raw.assigned === undefined ? {} : { assigned: n(raw.assigned) }) };
 }
 
-/** Keeps only well-formed items of the kinds v1 renders. */
-export function normalizeAttentionItems(raw: any): AttentionItem[] {
+/** Legacy callers omit approval cards until they render the shared card component. */
+export function normalizeAttentionItems(raw: any, includeApprovals: true): AttentionWireItem[];
+export function normalizeAttentionItems(raw: any, includeApprovals?: false): LegacyAttentionItem[];
+export function normalizeAttentionItems(raw: any, includeApprovals = false): AttentionWireItem[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((item: any) =>
-      item && typeof item.card_id === 'string' && (item.kind === 'task' || item.kind === 'message' || item.kind === 'memory' || item.kind === 'agent_blocker') &&
-      item.details && typeof item.details === 'object' && item.action_refs && typeof item.action_refs === 'object')
-    .map((item: any) => ({ ...item, snoozed: item.snoozed === true, snooze_until: typeof item.snooze_until === 'string' ? item.snooze_until : '' }));
+      item && typeof item.card_id === 'string' && (item.kind === 'task' || item.kind === 'message' || item.kind === 'memory' || (includeApprovals && item.kind === 'approval') || item.kind === 'agent_blocker') &&
+      item.action_refs && typeof item.action_refs === 'object')
+    .map((item: any) => ({ ...item, context: item.context ?? {}, details: item.details ?? {}, operations: item.operations ?? [], snoozed: item.snoozed === true, snooze_until: typeof item.snooze_until === 'string' ? item.snooze_until : '' }));
 }
 
-function attentionQuery(path: string, range: AttentionRange, kind?: AttentionKind) {
-  const params = new URLSearchParams({ since: range });
+function attentionQuery(path: string, { since, kind, view, chainId, instanceId, cursor, revision }: AttentionPageArgs) {
+  const params = new URLSearchParams({ since });
   if (kind) params.set('kind', kind);
+  if (view) params.set('view', view);
+  if (chainId) params.set('chain_id', chainId);
+  if (instanceId) params.set('agent_instance_id', instanceId);
+  if (cursor) params.set('cursor', cursor);
+  if (cursor && revision) params.set('revision', String(revision));
   return cookieJsonFetch(`${path}?${params.toString()}`);
+}
+
+// The newest change the hub announced. A read that started before the event may
+// answer with older state after it, and must not replace what the event already
+// patched in: it is read again. A read that a burst keeps overtaking is bounded,
+// and followed by a full refetch (refetchIfBehind).
+const READ_ATTEMPTS = 4;
+const REFETCH_DELAY_MS = 300;
+let announced: { epoch: string; version: number } | null = null;
+
+export function announceAttentionVersion(epoch: string, version: number): void {
+  if (announced?.epoch !== epoch || announced.version < version) announced = { epoch, version };
+}
+
+export function forgetAttentionVersion(): void {
+  announced = null;
+}
+
+function isBehind(data: AttentionSummary): boolean {
+  return Boolean(announced && data.epoch === announced.epoch && data.version !== undefined && data.version < announced.version);
+}
+
+async function readCurrent<T extends AttentionSummary>(read: () => Promise<T>): Promise<{ data: T; meta: { behind: boolean } }> {
+  let data = await read();
+  for (let tries = 1; tries < READ_ATTEMPTS && isBehind(data); tries += 1) data = await read();
+  return { data, meta: { behind: isBehind(data) } };
+}
+
+async function refetchIfBehind(dispatch: any, queryFulfilled: Promise<{ meta: unknown }>): Promise<void> {
+  try {
+    const { meta } = await queryFulfilled;
+    if ((meta as { behind?: boolean } | undefined)?.behind) setTimeout(() => dispatch(heimdallApi.util.invalidateTags([{ type: 'Attention', id: 'ALL' }])), REFETCH_DELAY_MS);
+  } catch { /* the query reports its own error */ }
+}
+
+function readVersion(data: any): Pick<AttentionSummary, 'epoch' | 'version'> {
+  return typeof data?.epoch === 'string' && Number.isSafeInteger(data.version) ? { epoch: data.epoch, version: data.version } : {};
+}
+
+async function readAttentionPage(args: AttentionPageArgs): Promise<AttentionResult> {
+  const data = await attentionQuery('/attention', args);
+  const nextCursor = typeof data?.next_cursor === 'string' ? data.next_cursor : '';
+  const last = Array.isArray(data?.items) ? data.items.at(-1) : undefined;
+  return {
+    since: args.since,
+    counts: normalizeAttentionCounts(data?.counts),
+    ...readVersion(data),
+    items: args.view === 'light' ? normalizeAttentionItems(data?.items, true) : normalizeAttentionItems(data?.items),
+    nextCursor,
+    ...(nextCursor && Array.isArray(last?.order) ? { after: [last.order[0], last.order[1], last.card_id] as AttentionOrder } : {}),
+    restartRequired: data?.restart_required === true,
+    readAt: Date.now(),
+  };
+}
+
+/** Placement observations stay off the light list and are loaded only on a ticket. */
+async function readTicketPlacement(chainId: string, taskId: string): Promise<AttentionTaskItem | null> {
+  if (!chainId || !taskId) return null;
+  for (let attempt = 0; attempt < 2; ++attempt) {
+    let cursor = '';
+    const visited = new Set<string>();
+    do {
+      const page = await readAttentionPage({ since: 'all', kind: 'task', chainId, cursor });
+      if (page.restartRequired) break;
+      const item = page.items.find((row): row is AttentionTaskItem =>
+        row.kind === 'task' && row.action_refs.task_id === taskId && row.details.attention === 'placement');
+      if (item) return item;
+      cursor = page.nextCursor;
+      if (!cursor) return null;
+      if (visited.has(cursor)) throw new Error('Placement page did not advance');
+      visited.add(cursor);
+    } while (cursor);
+  }
+  throw new Error('Placement changed while loading');
 }
 
 export const attentionApi = heimdallApi.injectEndpoints({
@@ -189,35 +358,51 @@ export const attentionApi = heimdallApi.injectEndpoints({
     getAttentionSummary: build.query<AttentionSummary, { since: AttentionRange }>({
       queryFn: async ({ since }) => {
         try {
-          const data = await attentionQuery('/attention/summary', since);
-          return { data: { since: (data?.since || since) as AttentionRange, counts: normalizeAttentionCounts(data?.counts) } };
+          return await readCurrent(async () => {
+            const data = await attentionQuery('/attention/summary', { since });
+            return { since: (data?.since || since) as AttentionRange, counts: normalizeAttentionCounts(data?.counts), ...readVersion(data) };
+          });
         } catch (error) {
           return { error: customQueryError(error) as any };
         }
       },
       providesTags: [{ type: 'Attention' as const, id: 'ALL' }],
+      onQueryStarted: (_args, { dispatch, queryFulfilled }) => refetchIfBehind(dispatch, queryFulfilled),
       // Paused while the deck is open (the deck's counts are upserted here
       // instead), so the cached value must outlive that pause.
       keepUnusedDataFor: 3600,
     }),
-    getAttention: build.query<AttentionResult, { since: AttentionRange; kind?: AttentionKind }>({
-      queryFn: async ({ since, kind }) => {
+    getAttention: build.query<AttentionResult, AttentionPageArgs>({
+      queryFn: async (args) => {
+        try { return args.cursor ? { data: await readAttentionPage(args) } : await readCurrent(() => readAttentionPage(args)); }
+        catch (error) { return { error: customQueryError(error) as any }; }
+      },
+      onQueryStarted: (_args, { dispatch, queryFulfilled }) => refetchIfBehind(dispatch, queryFulfilled),
+      // Full-detail lists are refetched, not patched, when their kind changes.
+      providesTags: (_result, _error, { view, kind }) => [
+        { type: 'Attention' as const, id: 'ALL' },
+        ...(view === 'light' ? [] : [{ type: 'Attention' as const, id: `DETAIL:${kind ?? 'any'}` }]),
+      ],
+    }),
+    /** The Markdown body of one card's ask. Fixed for its request, so nothing invalidates it; a newer request has its own key. */
+    getAttentionBody: build.query<string, { cardId: string; requestKey: string }>({
+      queryFn: async ({ cardId, requestKey }) => {
         try {
-          const data = await attentionQuery('/attention', since, kind);
-          return {
-            data: {
-              since: (data?.since || since) as AttentionRange,
-              counts: normalizeAttentionCounts(data?.counts),
-              items: normalizeAttentionItems(data?.items),
-            },
-          };
+          const data = await cookieJsonFetch(`/attention/${encodeURIComponent(cardId)}/body?${new URLSearchParams({ request_key: requestKey })}`);
+          return { data: data?.request_key === requestKey && typeof data.body === 'string' ? data.body : '' };
         } catch (error) {
           return { error: customQueryError(error) as any };
         }
       },
-      providesTags: [{ type: 'Attention' as const, id: 'ALL' }],
+    }),
+    getTicketPlacement: build.query<AttentionTaskItem | null, { chainId: string; taskId: string }>({
+      queryFn: async ({ chainId, taskId }) => {
+        try { return { data: await readTicketPlacement(chainId, taskId) }; }
+        catch (error) { return { error: customQueryError(error) as any }; }
+      },
+      providesTags: (_result, _error, { taskId }) => [{ type: 'Task', id: taskId }, { type: 'Attention', id: 'ALL' }, { type: 'Attention', id: 'DETAIL:task' }],
     }),
   }),
 });
 
-export const { useGetAttentionSummaryQuery, useGetAttentionQuery, useRecoverPlacementMutation } = attentionApi;
+export const { useGetAttentionSummaryQuery, useGetAttentionQuery, useGetAttentionBodyQuery, useGetTicketPlacementQuery, useRecoverPlacementMutation } = attentionApi;

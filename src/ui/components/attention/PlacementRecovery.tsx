@@ -121,9 +121,8 @@ function RecoveryTarget({ item, target, onOpenConfiguration }: { item: Attention
       { type: 'BridgeProviders', id: draft.bridgeId },
     ]));
     try {
-      const fresh = await dispatch(attentionApi.endpoints.getAttention.initiate({ since: 'all', kind: 'task' }, { subscribe: false, forceRefetch: true })).unwrap();
-      const card = fresh.items.find((i: any) => i.card_id === item.card_id);
-      const current = card?.kind === 'task' && card.details.targets?.find((t: PlacementTarget) => placementTargetKey(item.card_id, t) === key);
+      const fresh = await dispatch(attentionApi.endpoints.getTicketPlacement.initiate({ chainId, taskId }, { subscribe: false, forceRefetch: true })).unwrap();
+      const current = fresh?.card_id === item.card_id && fresh.details.targets?.find((t: PlacementTarget) => placementTargetKey(item.card_id, t) === key);
       // Only a successful fresh read can permit reviewing the same observation
       // again. A failed refresh must never re-enable the stale mutation.
       if (current && JSON.stringify(current.guard) === guardSignature) change({ rejectedGuard: undefined });

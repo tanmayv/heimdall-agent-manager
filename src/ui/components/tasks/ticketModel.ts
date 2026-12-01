@@ -1,5 +1,5 @@
 import type { TaskWire } from '../../api/taskWire';
-import { normalizeTaskState, ownershipPhase, ownershipWaitReason, reviewLeases, taskHold, workLease } from './taskV2Types';
+import { blockReasonText, normalizeTaskState, ownershipPhase, ownershipWaitReason, recoveryTaskId, reviewLeases, taskHold, workLease } from './taskV2Types';
 import { awaitingYourReview, blockedOnYou, getTaskActions, isDraft, isSupersededReview, taskNeedsYou, type TaskActionId } from './taskActions';
 import { isAgentRunning } from '../../utils/agentStatus';
 import { containsVaultArmored } from '../../utils/vaultCrypto';
@@ -268,20 +268,6 @@ export function ticketAsk(task: TaskWire): TicketAsk | null {
   if (blockedOnYou(task)) return 'answer';
   if (awaitingYourReview(task)) return 'review';
   return 'answer';
-}
-
-/** The hub's human-block reasons as a person would say them. */
-const HUB_BLOCK_REASONS: Record<string, string> = {
-  budget_exhausted: 'Every attempt in the budget is spent. Reopen it or raise its budget to try again.',
-  oscillation: 'The work kept going back and forth between attempts, so the hub stopped it.',
-  merge_conflict: 'The work could not be merged back because of a conflict. Resolve it, then recheck.',
-  blocked: 'The work is blocked and needs you.',
-};
-
-/** A block's reason for people: known hub reason codes become a sentence. */
-export function blockReasonText(reason: unknown): string {
-  const r = String(reason || '').trim();
-  return HUB_BLOCK_REASONS[r] || r;
 }
 
 export const ASK_LABELS: Record<TicketAsk, string> = {
@@ -935,7 +921,7 @@ export function needsYouContext(task: TaskWire, names: ContextNames): string {
   const b: any = task.blocked_on || {};
   if (ask === 'publish') return "Draft: agents can't see it until you publish it";
   if (ask === 'agent_down') return String(b.reason || 'The agent could not start');
-  if (ask === 'answer') return String(b.question || blockReasonText(b.reason) || b.message || 'An agent is waiting on your answer');
+  if (ask === 'answer') return String(b.question || blockReasonText(b) || b.message || 'An agent is waiting on your answer');
   const attempt = attemptInfo(task).no;
   const parts: string[] = [];
   const author = task.brief?.assignee ? names.agent(String(task.brief.assignee)) : '';
@@ -951,6 +937,7 @@ export function needsYouContext(task: TaskWire, names: ContextNames): string {
 
 /** "Starts after T-21 · Builder" for a ticket that is up next. */
 export function upNextContext(task: TaskWire, keys: Map<string, string>, tasks: readonly TaskWire[], names: ContextNames): string {
+  if (recoveryTaskId(task)) return 'Waiting on recovery · the coordinator is on it';
   const open = new Set(tasks.filter((t) => !isFinishedTask(t)).map((t) => t.task_id));
   const waits = (task.depends_on || []).filter((d) => open.has(d)).map((d) => keyFor(keys, d));
   const worker = task.brief?.assignee ? names.agent(String(task.brief.assignee)) : 'no assignee';

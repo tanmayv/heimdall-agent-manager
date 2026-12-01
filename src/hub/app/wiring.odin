@@ -42,6 +42,7 @@ import user_service "odin_test:hub/service/user"
 import billing_service "odin_test:hub/service/billing"
 import vault_directory_service "odin_test:hub/service/vault_directory"
 import card_service "odin_test:hub/service/card"
+import retention_service "odin_test:hub/service/retention"
 import issue_service "odin_test:hub/service/issue"
 import http "odin_test:hub/transport/http"
 import platform "odin_test:hub/platform"
@@ -163,6 +164,8 @@ App_Graph :: struct {
 	agent_action_handlers: http.Agent_Action_Handlers,
 	action_handlers: http.Action_Handlers,
 	cards: card_service.Card_Service,
+	// Shared retention worker (one policy per data type); started by run().
+	retention: retention_service.Worker,
 	shell_session_repo: iface.Shell_Session_Repository,
 	experiment_repo: iface.Experiment_Repository,
 	agent_write_repo: iface.Agent_Write_Repository,
@@ -467,13 +470,17 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// (on_tasks_changed) so the chain auto-completes when its last task is done.
 	graph.repos.taskchains.catalog = graph.repos.event_outbox
 	graph.task_engine = taskv2.new_service(&graph.repos.taskchains, &graph.repos.agents, &graph.repos.bridges, &graph.clock, &graph.ids)
+	graph.task_engine.question_content = &graph.repos.content
+	graph.content.question_tasks = &graph.task_engine
 	graph.task_engine.legacy_event_notices = config.legacy_event_notices
+	graph.task_engine.recovery_tasks = config.recovery_tasks
 	graph.task_engine.coordinator_idle_completed_seconds = config.coordinator_idle_completed_seconds
 	graph.task_engine.coordinator_idle_seconds = config.coordinator_idle_seconds
 	// Hub_Config 0 = disabled; the engine reads 0 as "default", < 0 as disabled.
 	graph.task_engine.lease_stall_seconds = config.lease_stall_seconds if config.lease_stall_seconds > 0 else -1
 	graph.task_engine.content = &graph.repos.content
 	graph.content.uow_factory = &graph.uow_factory
+	graph.content.cards = &graph.repos.cards
 	graph.content.vault_directory = &graph.vault_directory_repo
 	graph.task_engine.uow_factory = &graph.uow_factory
 	graph.task_engine.agent_service = &graph.agents
@@ -713,6 +720,12 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// message cards in step with their sources (write-through), so wire it into
 	// the services that own those sources.
 	card_service.init_attention(&graph.cards, &graph.repos.attention)
+	graph.retention = retention_service.Worker{uow_factory = &graph.uow_factory, clock = &graph.clock}
+	retention_service.register(&graph.retention, card_service.card_retention_policy(&graph.cards))
+	card_service.init_source_cleanup(&graph.cards, &graph.retention)
+	if retention_ok, retention_err := retention_service.apply_modes(&graph.retention, config.retention_modes); !retention_ok do return false, retention_err
+	graph.taskchains.card_source = card_service.card_source_hook(&graph.cards)
+	graph.content.card_source = card_service.card_source_hook(&graph.cards)
 	taskchain_service.set_attention_notifier(&graph.taskchains, &graph.cards.attention_notifier)
 	// The task engine re-projects the attention card of every task an event touched.
 	graph.task_engine.attention = &graph.cards.attention_notifier
@@ -720,7 +733,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	events.init_attention_debouncer(&graph.attention_events, &graph.event_bus)
 	// Agent blockers change the 'Needs you' deck too (kind agent_blocker).
 	graph.agents.blockers.attention = &graph.attention_events
-	graph.cards.card_changed = card_service.Card_Changed_Hook{ctx = rawptr(&graph.attention_events), changed = attention_card_changed}
+	graph.cards.card_changed = card_service.Card_Changed_Hook{ctx = rawptr(&graph.attention_events), changed = attention_card_changed, version = attention_card_version}
 	graph.cards.message_created = content_service.Message_Created_Hook{ctx = rawptr(graph), created = service_message_created}
 	graph.experiment_handlers = http.Experiment_Rest_Handlers{auth = &graph.auth, repo = &graph.experiment_repo, clock = &graph.clock}
 	graph.lsp_server_config_handlers = http.Lsp_Server_Config_Rest_Handlers{auth = &graph.auth, repo = &graph.lsp_server_config_repo, clock = &graph.clock, ids = &graph.ids}
@@ -778,7 +791,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.providers.redetector = &graph.acp_redetector
 	graph.agents.acp_redetector = &graph.acp_redetector
 	graph.agent_action_handlers.providers = &graph.providers
-	graph.card_handlers = http.Card_Handlers{auth = &graph.auth, cards = &graph.cards, clock = &graph.clock}
+	graph.card_handlers = http.Card_Handlers{auth = &graph.auth, cards = &graph.cards, clock = &graph.clock, content_handlers = &graph.content_handlers}
 	graph.issue_handlers = http.Issue_Handlers{auth = &graph.auth, issues = &graph.issues, clock = &graph.clock}
 	graph.agent_action_handlers.cards = &graph.cards
 	graph.router = http.new_router()
@@ -1305,6 +1318,11 @@ register_routes :: proc(graph: ^App_Graph) {
 	// Cards API
 	http.router_add(&graph.router, "GET", "/api/v1/attention", rawptr(&graph.card_handlers), http.attention_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/attention/summary", rawptr(&graph.card_handlers), http.attention_summary_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/attention/changes", rawptr(&graph.card_handlers), http.attention_changes_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/attention/*/body", rawptr(&graph.card_handlers), http.attention_body_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/attention/*/assign", rawptr(&graph.card_handlers), http.attention_assign_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/attention/*/take-back", rawptr(&graph.card_handlers), http.attention_take_back_handler)
+
 	http.router_add(&graph.router, "GET", "/api/v1/cards", rawptr(&graph.card_handlers), http.list_cards_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/cards", rawptr(&graph.card_handlers), http.create_card_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/cards/*", rawptr(&graph.card_handlers), http.get_card_handler)
@@ -1446,8 +1464,12 @@ device_bridge_minter :: proc(graph_ptr: rawptr, req: device_auth_service.Bridge_
 
 // attention_card_changed adapts the card service's change hook to the
 // debounced attention_changed event (one hint per owner per 500ms).
-attention_card_changed :: proc(ctx: rawptr, owner_user_id: string, kind: string) {
-	events.attention_debouncer_note((^events.Attention_Debouncer)(ctx), owner_user_id, kind)
+attention_card_changed :: proc(ctx: rawptr, owner_user_id: string, kind: string, card_id: string) {
+	events.attention_debouncer_note((^events.Attention_Debouncer)(ctx), owner_user_id, kind, card_id)
+}
+
+attention_card_version :: proc(ctx: rawptr, owner_user_id: string) -> (string, u64) {
+	return events.attention_debouncer_version((^events.Attention_Debouncer)(ctx), owner_user_id)
 }
 
 // configure_db_telemetry applies Hub_Config's DB telemetry settings

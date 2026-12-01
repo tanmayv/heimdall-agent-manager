@@ -46,7 +46,7 @@ test_projector_reconcile_and_task_verb_follow_tx_before_projector :: proc(t: ^te
 	h.svc.uow_factory = &observed
 	h.taskchains.uow_factory = &factory
 	h.engine.uow_factory = &factory
-	h.svc.card_changed = {ctx=&probe, changed=proc(ctx: rawptr, owner, kind: string) {
+	h.svc.card_changed = {ctx=&probe, changed=proc(ctx: rawptr, owner, kind, card_id: string) {
 		p := (^Projector_Order_Probe)(ctx)
 		effect_uow, opened, _ := iface.unit_of_work_begin(&p.factory)
 		outside_tx := opened && !effect_uow.nested

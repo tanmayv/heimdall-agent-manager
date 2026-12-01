@@ -117,3 +117,159 @@ test('HTML in source is escaped', () => {
   assert.doesNotMatch(html, /<script>/);
   assert.match(html, /&lt;script&gt;/);
 });
+
+test('card Markdown names resources, masks other IDs and hashes, and keeps ordinary words', async () => {
+  const { renderCardMarkdown, renderInlineMarkdown } = await import('../src/ui/components/markdownRender.ts');
+  const text = (src: string, refs?: string[]) => renderCardMarkdown(src, refs).replace(/<[^>]+>/g, '');
+  assert.match(text('in chain_18ec90bc75e276ac by inst_18eca1144d04840a'), /in Chain by Conversation/);
+  assert.match(text('artifact://art_18ecc1223626f74d'), /Artifact/);
+  assert.match(text('[The plan](artifact://art_18ecc1223626f74d)'), /The plan/);
+  assert.equal(text('task_18ecc1e82b430fd4 at **c9d6c229**'), '[id] at [id]');
+  assert.equal(text('chain_title, task_list and act_now'), 'chain_title, task_list and act_now');
+  assert.equal(text('the card own_ref_x', ['own_ref_x']), 'the card [id]');
+  const diagram = renderCardMarkdown('```mermaid\nflowchart LR\nA[task_18ecc1e82b430fd4]-->B\nstyle A fill:#1e293bff\n```');
+  assert.match(diagram, /data-mermaid-code="[^"]*A\[ref\]--&gt;B[^"]*#1e293bff/);
+  assert.doesNotMatch(diagram, /18ecc1e82b430fd4/);
+  assert.match(renderCardMarkdown('```sh\nx task_18ecc1e82b430fd4\n```'), /data-code-raw="x \[id\]"/);
+  assert.equal(renderInlineMarkdown('**a** <b>x</b>').replace(/&lt;/g, '<').replace(/&gt;/g, '>'), '<strong>a</strong> <b>x</b>');
+});
+
+test('links to another host are never taken for in-app paths', () => {
+  assert.doesNotMatch(md('[x](//evil.test) [y](/\\evil.test)'), /<a /);
+  assert.match(md('[x](/library) [y](#/chains/a)'), /href="\/library".*href="#\/chains\/a"/);
+});
+
+/** The frame is a browser's job; this drives the page's side of it with a stand-in document. */
+async function withFrame(run: (h: { dom: any; frames: () => any[]; nonce: (frame: any) => string; hello: (frame: any, data?: any, source?: any) => Promise<any>; make: (opts?: any) => any }) => Promise<void>) {
+  const { JSDOM } = await import('jsdom');
+  const { createDiagramFrame } = await import('../src/ui/components/diagramFrame.ts');
+  const dom: any = new JSDOM('<body></body>', { url: 'http://localhost/' });
+  const saved = { window: (globalThis as any).window, document: (globalThis as any).document };
+  Object.assign(globalThis as any, { window: dom.window, document: dom.window.document });
+  const ports: MessagePort[] = [];
+  const made: any[] = [];
+  const tick = () => new Promise((r) => setTimeout(r, 15));
+  try {
+    await run({
+      dom,
+      frames: () => [...dom.window.document.querySelectorAll('iframe')],
+      nonce: (frame) => frame.srcdoc.match(/'nonce-([0-9a-f]{32})'/)[1],
+      hello: async (frame, data, source = frame.contentWindow) => {
+        let got: any;
+        frame.contentWindow.postMessage = (message: any, _origin: string, transfer: MessagePort[]) => { got = { message, port: transfer[0] }; ports.push(transfer[0]); };
+        dom.window.dispatchEvent(new dom.window.MessageEvent('message', { source, data }));
+        await tick();
+        return got;
+      },
+      make: (opts) => { const frame = createDiagramFrame({ loadMermaid: async () => 'MERMAID', ...opts }); made.push(frame); return frame; },
+    });
+  } finally {
+    for (const frame of made) frame.dispose();
+    for (const port of ports) port.close();
+    Object.assign(globalThis as any, saved);
+  }
+}
+const rejects = (promise: Promise<unknown>) => promise.then(() => 'drawn', (error) => `${error.constructor.name}: ${error.message}`);
+
+test('diagrams draw in a frame that cannot reach the app or the network', async () => {
+  const { MERMAID_CONFIG, diagramFrameDocument, diagramImageUrl } = await import('../src/ui/components/diagramFrame.ts');
+  assert.equal(MERMAID_CONFIG.securityLevel, 'strict');
+  for (const key of ['secure', 'securityLevel', 'dompurifyConfig']) assert.ok(MERMAID_CONFIG.secure!.includes(key), key);
+  const html = diagramFrameDocument('abc');
+  assert.match(html, /content="default-src 'none'; script-src 'nonce-abc'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'"/);
+  assert.doesNotMatch(html, /https?:/);
+  assert.match(diagramImageUrl('<svg>#"</svg>'), /^data:image\/svg\+xml;charset=utf-8,%3Csvg%3E%23%22/);
+  await withFrame(async (h) => {
+    const frame = h.make();
+    assert.equal(h.frames().length, 0, 'nothing before the first diagram');
+    void rejects(frame.draw('a', 'dark'));
+    assert.equal(h.frames()[0].getAttribute('sandbox'), 'allow-scripts');
+  });
+});
+
+test('the page accepts a diagram only over the port of its own frame, and reuses that frame', async () => {
+  await withFrame(async (h) => {
+    const frame = h.make();
+    const first = frame.draw('one', 'dark');
+    const second = frame.draw('two', 'default');
+    assert.equal(h.frames().length, 1);
+    const el = h.frames()[0];
+    const nonce = h.nonce(el);
+    assert.equal(await h.hello(el, { nonce }, h.dom.window), undefined, 'another window');
+    assert.equal(await h.hello(el, { nonce: 'f'.repeat(32) }), undefined, 'another nonce');
+    const { message, port } = await h.hello(el, { nonce });
+    assert.deepEqual(message, { nonce, mermaid: 'MERMAID' });
+    const asked: any[] = [];
+    port.onmessage = ({ data }: any) => {
+      asked.push(data);
+      port.postMessage({ id: 99, svg: '<svg>forged</svg>', width: 1, height: 1 });
+      port.postMessage({ id: data.id, svg: `<svg>${data.code}</svg>`, width: 10, height: 20 });
+    };
+    port.postMessage({ ready: true });
+    assert.deepEqual(await first, { svg: '<svg>one</svg>', width: 10, height: 20 });
+    assert.deepEqual(await second, { svg: '<svg>two</svg>', width: 10, height: 20 });
+    assert.deepEqual(asked.map(({ code, theme }) => [code, theme]), [['one', 'dark'], ['two', 'default']]);
+    port.onmessage = ({ data }: any) => port.postMessage({ id: data.id, ...(data.code === 'bad' ? { error: 'Parse error' } : { svg: '<svg/>', width: NaN, height: 5 }) });
+    assert.equal(await rejects(frame.draw('bad', 'dark')), 'DiagramSyntaxError: Parse error');
+    assert.equal(await rejects(frame.draw('sizeless', 'dark')), 'DiagramSyntaxError: nothing to show');
+    assert.equal(h.frames().length, 1);
+  });
+});
+
+test('a frame that hangs, navigates or cannot start is dropped, and the next diagram gets a new one', async () => {
+  await withFrame(async (h) => {
+    const frame = h.make({ drawMs: 30, readyMs: 60 });
+    const never = rejects(frame.draw('x', 'dark'));
+    assert.equal(await never, 'Error: the diagram frame did not start');
+    assert.equal(h.frames().length, 0);
+
+    const slow = rejects(frame.draw('x', 'dark'));
+    const { port } = await h.hello(h.frames()[0], { nonce: h.nonce(h.frames()[0]) });
+    port.postMessage({ ready: true });
+    assert.equal(await slow, 'Error: the diagram took too long');
+    assert.equal(h.frames().length, 0);
+
+    const moved = rejects(frame.draw('x', 'dark'));
+    for (let i = 0; i < 2; i += 1) h.frames()[0].dispatchEvent(new h.dom.window.Event('load'));
+    assert.equal(await moved, 'Error: the diagram frame navigated');
+
+    const broken = h.make({ loadMermaid: async () => { throw new Error('offline'); } });
+    const failed = rejects(broken.draw('x', 'dark'));
+    const el = h.frames().at(-1);
+    await h.hello(el, { nonce: h.nonce(el) });
+    assert.equal(await failed, 'Error: Mermaid could not be loaded');
+  });
+});
+
+test('queued diagrams do not fail each other: a hung one is dropped and the rest draw in a new frame', async () => {
+  await withFrame(async (h) => {
+    const frame = h.make({ drawMs: 60 });
+    const hung = rejects(frame.draw('hung', 'dark'));
+    const second = frame.draw('second', 'dark');
+    const third = frame.draw('third', 'dark');
+    const serve = async (answer: (data: any, port: any) => void) => {
+      const el = h.frames()[0];
+      const { port } = await h.hello(el, { nonce: h.nonce(el) });
+      const asked: string[] = [];
+      port.onmessage = ({ data }: any) => { asked.push(data.code); answer(data, port); };
+      port.postMessage({ ready: true });
+      return asked;
+    };
+    const asked = await serve(() => {});
+    assert.equal(await hung, 'Error: the diagram took too long');
+    assert.deepEqual(asked, ['hung'], 'nothing else was posted while it drew');
+    // Each answer takes most of the limit: queued time does not count against a diagram.
+    const again = await serve((data, port) => { setTimeout(() => port.postMessage({ id: data.id, svg: `<svg>${data.code}</svg>`, width: 1, height: 1 }), 40); });
+    assert.equal((await second).svg, '<svg>second</svg>');
+    assert.deepEqual(again, ['second'], 'one at a time');
+    assert.equal((await third).svg, '<svg>third</svg>');
+    assert.equal(h.frames().length, 1);
+  });
+});
+
+test('gist lines lose IDs in the text only: a link keeps its address', async () => {
+  const { cardGist } = await import('../src/ui/components/attention/compactCardModel.ts');
+  const line = (text: string) => cardGist({ kind: 'task', gist: [text], action_refs: { task_id: 'task_secret_x' } } as any)[0];
+  assert.match(line('[why](https://host/commit/abc1234f)'), /href="https:\/\/host\/commit\/abc1234f"[^>]*>why</);
+  assert.doesNotMatch(line('see task_secret_x at abc1234f').replace(/<[^>]+>/g, ''), /task_secret_x|abc1234f/);
+});

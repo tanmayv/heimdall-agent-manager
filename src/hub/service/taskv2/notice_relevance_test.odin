@@ -381,7 +381,7 @@ test_agent_not_running_not_sent_to_the_unreachable_soloist :: proc(t: ^testing.T
 	testing.expect_value(t, notice_count(notices, "coordinator_item_ready", "task_1"), 1)
 	// The soloist's own agent cannot be started: the task parks on it.
 	u, _, _ := begin_uow(&fx.svc)
-	blocked := block_ready_agent_in_uow(&fx.svc, &u, get_task(fx, "task_1"), "agt_c", Placement{bridge_id = "br_1", provider = "claude", model = "claude-opus-5-5"}, "unreachable")
+	blocked := block_ready_agent_in_uow(&fx.svc, &u, get_task(fx, "task_1"), "agt_c", Placement{bridge_id = "br_1", provider = "claude", model = "claude-opus-5-5"}, launch_failure("unreachable"))
 	_, _ = end_uow(&fx.svc, &u, blocked)
 	if !testing.expect(t, is_agent_not_running_block(get_task(fx, "task_1").blocked_on_json), "parked on the soloist") do return
 	testing.expect_value(t, notice_count(notices, "agent_not_running"), 0)

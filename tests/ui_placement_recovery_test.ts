@@ -79,8 +79,8 @@ async function withRecovery(opts: Options, run: (h: any) => Promise<void>) {
   const { Provider } = await import('react-redux');
   const { createRoot } = await import('react-dom/client');
   const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
-  const { AttentionDeck } = await import('../src/ui/components/attention/AttentionDeck.tsx');
-  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
+  const { TicketPlacement } = await import('../src/ui/components/tasks/TicketPlacement.tsx');
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: 'http://localhost/#/chains/chain_recovery/tasks/task_recovery?placement=1', pretendToBeVisual: true });
   const saved: any = {};
   for (const k of ['window', 'document', 'HTMLElement', 'Node', 'KeyboardEvent', 'fetch']) saved[k] = (globalThis as any)[k];
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, KeyboardEvent: dom.window.KeyboardEvent, IS_REACT_ACT_ENVIRONMENT: true });
@@ -128,7 +128,7 @@ async function withRecovery(opts: Options, run: (h: any) => Promise<void>) {
   const root = createRoot(dom.window.document.getElementById('root')!);
   let closedCount = 0;
   const drain = async () => { await act(async () => { await new Promise((r) => setTimeout(r, 50)); }); };
-  const render = (open: boolean) => root.render(React.createElement(Provider, { store }, React.createElement(AttentionDeck, { open, onClose: () => { closedCount += 1; }, range: 'all', onRangeChange: () => {}, nowMs: Date.parse('2026-11-02T15:00:00Z') })));
+  const render = (open: boolean) => root.render(React.createElement(Provider, { store }, open ? React.createElement(TicketPlacement, { chainId: 'chain_recovery', taskId: 'task_recovery' }) : null));
   const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
   const click = async (id: string) => { assert.ok(q(id), id); await act(async () => q(id).click()); await drain(); };
   const select = async (id: string, value: string) => {
@@ -157,7 +157,7 @@ async function withRecovery(opts: Options, run: (h: any) => Promise<void>) {
 }
 const p = 'attention-placement-review-agt_failed';
 
-test('deck: effective reviewer bridge, fleet scope confirmation, targeted repair and independent attention retirement', async () => {
+test('ticket: effective reviewer bridge, fleet scope confirmation, targeted repair and independent attention retirement', async () => {
   const review = { ...placement(), card_id: 'crd_task_review', provider: 'task_validation', reason: 'awaiting_review', details: { priority: 'p2', attention: 'review', excerpt: null } };
   const question = { ...review, card_id: 'crd_task_question', details: { priority: 'p2', attention: 'blocked', badge: 'question', excerpt: null } };
   let payload: any;
@@ -177,12 +177,13 @@ test('deck: effective reviewer bridge, fleet scope confirmation, targeted repair
     assert.equal(h.hits.filter((r: any) => r.method === 'PATCH').length, 0);
     await h.serve([review, question]);
     assert.equal(h.q('attention-placement'), null);
-    const cached = Object.values((h.store.getState() as any)[(await import('../src/ui/api/heimdallApi.ts')).heimdallApi.reducerPath].queries).find((v: any) => v.endpointName === 'getAttention' && v.originalArgs.since === 'all') as any;
-    assert.deepEqual(cached.data.items.map((i: any) => i.card_id), ['crd_task_review', 'crd_task_question']);
+    assert.match(h.text(), /No placement issue needs repair/);
+    assert.ok(h.hits.some((hit: any) => hit.path.endsWith('/attention')), 'placement was rechecked through its scoped read');
+
   });
 });
 
-test('deck: multiple reviewer selections survive workspace errors and remount; replacement is ticket scoped', async () => {
+test('ticket: multiple reviewer selections survive workspace errors and remount; replacement is ticket scoped', async () => {
   await withRecovery({ items: [placement([target(), target('agt_second')])], failures: [{ status: 422, message: 'No chain workspace is mapped on the placement bridge' }] }, async (h) => {
     const second = 'attention-placement-review-agt_second';
     await h.select(`${p}-select`, 'brg_river');
@@ -202,7 +203,7 @@ test('deck: multiple reviewer selections survive workspace errors and remount; r
   });
 });
 
-test('deck: conflict refresh retains destination and requires confirmation with fresh guards', async () => {
+test('ticket: conflict refresh retains destination and requires confirmation with fresh guards', async () => {
   await withRecovery({ failures: [{ status: 409, message: 'Placement failure changed; refresh the card' }] }, async (h) => {
     await h.select(`${p}-select`, 'brg_river'); await h.click(`${p}-review`); await h.click(`${p}-apply`);
     assert.equal(h.q(`${p}-review`).disabled, true);
@@ -219,7 +220,7 @@ test('deck: conflict refresh retains destination and requires confirmation with 
   });
 });
 
-test('deck: workflow, live target lease and unavailable provider remain visible and prevent apply', async () => {
+test('ticket: workflow, live target lease and unavailable provider remain visible and prevent apply', async () => {
   await withRecovery({ task: { ...task, workflow_run_id: 'run_native' } }, async (h) => {
     assert.match(h.text(), /workflow-managed.*workflow configuration/);
     assert.equal(h.q(`${p}-select`), null);
@@ -237,7 +238,7 @@ test('deck: workflow, live target lease and unavailable provider remain visible 
   });
 });
 
-test('deck: a reviewer target offers Change reviewer and no review-role control (REQ-SCHED-8)', async () => {
+test('ticket: a reviewer target offers Change reviewer and no review-role control (REQ-SCHED-8)', async () => {
   await withRecovery({}, async (h) => {
     assert.ok(h.q(`${p}-identity`));
     assert.equal(h.q(`${p}-fleet`), null);
@@ -248,7 +249,7 @@ test('deck: a reviewer target offers Change reviewer and no review-role control 
   });
 });
 
-test('deck: worker assignee replacement keeps attempt zero, empty assignment and ticket scope', async () => {
+test('ticket: worker assignee replacement keeps attempt zero, empty assignment and ticket scope', async () => {
   const worker = target('agt_worker', 'work');
   let payload: any;
   await withRecovery({
@@ -266,7 +267,7 @@ test('deck: worker assignee replacement keeps attempt zero, empty assignment and
   });
 });
 
-test('deck: unrelated live reviewer does not prevent repair; target live reviewer does', async () => {
+test('ticket: unrelated live reviewer does not prevent repair; target live reviewer does', async () => {
   const liveTask = { ...task, leases: [{ kind: 'review', holder_instance_id: 'inst_second' }] };
   await withRecovery({ items: [placement([target(), target('agt_second')])], task: liveTask }, async (h) => {
     await h.select(`${p}-select`, 'brg_river');
@@ -277,7 +278,7 @@ test('deck: unrelated live reviewer does not prevent repair; target live reviewe
   });
 });
 
-test('deck: failed stale refresh keeps selection and disables replay until a successful current read', async () => {
+test('ticket: failed stale refresh keeps selection and disables replay until a successful current read', async () => {
   await withRecovery({ failures: [{ status: 409, message: 'Placement changed; refresh' }] }, async (h) => {
     await h.select(`${p}-select`, 'brg_river'); await h.click(`${p}-review`); await h.click(`${p}-apply`);
     h.failAttention(true);
@@ -294,7 +295,7 @@ test('deck: failed stale refresh keeps selection and disables replay until a suc
   });
 });
 
-test('deck: native dropdown and portaled chain staffing own their keyboard events', async () => {
+test('ticket: native dropdown and portaled chain staffing own their keyboard events', async () => {
   // Only the failed agents are staffed, so the reviewer has no replacement and
   // the card offers chain staffing instead.
   const staffed = fleets.filter((f) => f.agent_id === 'agt_failed' || f.agent_id === 'agt_second' || f.agent_id === 'agt_worker');
@@ -320,13 +321,13 @@ test('deck: native dropdown and portaled chain staffing own their keyboard event
     assert.equal(h.q('attention-snooze-menu'), null);
     await act(async () => drawer.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     await h.drain();
-    assert.equal(h.closed(), 0, 'Escape closes chain staffing without closing the deck');
+    assert.equal(h.closed(), 0, 'Escape closes chain staffing without affecting the ticket');
     assert.ok(h.q(p));
   });
 });
 
 
-test('deck: validates and maps an unmapped workspace to the effective bridge', async () => {
+test('ticket: validates and maps an unmapped workspace to the effective bridge', async () => {
   const failed = target('agt_worker', 'work');
   Object.assign(failed.failure, { reason: 'workspace_missing', bridge_id: 'brg_river', directory_id: '' });
   await withRecovery({
@@ -348,7 +349,7 @@ test('deck: validates and maps an unmapped workspace to the effective bridge', a
   });
 });
 
-test('deck: shows the bridge rejection and leaves the workspace repair available', async () => {
+test('ticket: shows the bridge rejection and leaves the workspace repair available', async () => {
   const failed = target('agt_worker', 'work');
   Object.assign(failed.failure, { reason: 'workspace_missing', bridge_id: 'brg_river', directory_id: '' });
   await withRecovery({

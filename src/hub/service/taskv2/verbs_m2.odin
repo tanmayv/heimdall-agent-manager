@@ -48,6 +48,8 @@ Submit_Input :: struct {
 	output_json:    string, // optional object: the brief's output contract
 	vcs_json:       string, // bridge .Local enrichment: {head, dirty, files:[…]}
 	artifacts_json: string, // optional object: {items:[{kind,title,uri?,path?,mime?,bytes?,sha256?}]}
+	user_ask_json:  string, // optional v1 contract from the caller
+	plan:           string, // optional sealed Markdown
 }
 
 Submit_Result :: struct {
@@ -55,13 +57,22 @@ Submit_Result :: struct {
 	outcome: string, // in_review | done
 }
 
-// lease_submit (plan §2.5): hard rejects = summary empty · output missing when
-// the brief requires one; everything else is truncated with truncated:true.
+// lease_submit validates the summary, output contract and optional submission
+// payloads before storing attempt facets and releasing the claim.
 // The worker reports the checks it chose in the summary/handoff; the review
-// gate (not a command result) decides the task. Releases the lease and stops
-// the holder.
+// gate (not a command result) decides the task.
 lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_Input) -> (Submit_Result, bool, domain.Domain_Error) {
 	if strings.trim_space(input.summary) == "" do return {}, false, domain.domain_error(.Validation_Failed, "summary is required")
+	input := input
+	ask, ask_err := normalized_user_ask(input.user_ask_json)
+	if ask_err.code != .None do return {}, false, ask_err
+	input.user_ask_json = ask
+	if input.plan != "" {
+		if err := domain.validate_capped_text("plan", input.plan, contracts.USER_ASK_PLAN_MAX_BYTES); err.code != .None do return {}, false, err
+		if !contracts.multi_question_valid_text(input.plan, true, contracts.USER_ASK_PLAN_MAX_BYTES) {
+			return {}, false, domain.domain_error(.Validation_Failed, fmt.tprintf("plan must be sealed with the vault and contain 1 to %d bytes of Markdown", contracts.USER_ASK_PLAN_MAX_BYTES))
+		}
+	}
 	if strings.trim_space(input.artifacts_json) != "" {
 		if _, aok, aerr := validate_artifacts_facet_json(input.artifacts_json); !aok {
 			return {}, false, aerr
@@ -96,6 +107,10 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 	json_int(&p, "requirements_revision", state.revision)
 	json_raw(&p, "requirements", requirements_snapshot(c.task.brief_json))
 	json_str(&p, "head", jsonx.extract_string(input.vcs_json, "head", "", true, context.temp_allocator))
+	if rerr := attention_record_submission(svc, &u, c.lease); rerr.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, rerr
+	}
 	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted")
 	if rok do rok, rerr = after_chain_change(svc, &u, c.task.chain_id, c.task.owner_user_id, .Lease_Released)
 	_, cerr := end_uow(svc, &u, rok)
@@ -119,7 +134,24 @@ write_submit_facets :: proc(svc: ^Service, u: ^Uow, task: domain.Task, attempt_n
 			if ok, _ := save_facet_verbatim(svc, task, attempt_no, FACET_ARTIFACTS, norm, FACET_WRITER_AGENT, u); !ok do return false
 		}
 	}
+	if input.user_ask_json != "" {
+		if ok, _ := save_facet_verbatim(svc, task, attempt_no, FACET_USER_ASK, input.user_ask_json, FACET_WRITER_AGENT, u); !ok do return false
+	}
+	if input.plan != "" {
+		body := json_begin()
+		json_str(&body, "content", input.plan)
+		if ok, _ := save_facet_verbatim(svc, task, attempt_no, FACET_PLAN, json_end(&body), FACET_WRITER_AGENT, u); !ok do return false
+	}
 	return true
+}
+
+@(private = "file")
+normalized_user_ask :: proc(raw: string) -> (string, domain.Domain_Error) {
+	// Omitted on legacy clients. Do not accept explicit null or malformed asks.
+	if raw == "" do return "", {}
+	ask, why := contracts.user_ask_parse(raw)
+	if why != "" do return "", domain.domain_error(.Validation_Failed, why)
+	return contracts.user_ask_json(ask), {}
 }
 
 // ---- lease.handoff ---------------------------------------------------------------------
@@ -144,6 +176,11 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 	if !iok { _, _ = end_uow(svc, &u, false); return {}, false, ierr }
 	if claim, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, inst.agent_instance_id); held && claim.phase == domain.LEASE_PHASE_WAITING {
 		if input.lease_id != "" && input.lease_id != claim.lease_id { _, _ = end_uow(svc, &u, false); return {}, false, lease_lost_error() }
+		if task, handled, err := attention_handoff_return(svc, &u, claim); handled || err.code != .None {
+			_, cerr := end_uow(svc, &u, err.code == .None)
+			if err.code != .None do return {}, false, err
+			return task, cerr.code == .None, cerr
+		}
 		task, found, err := iface.taskchain_get_task(svc.repo, claim.task_id)
 		if !found { _, _ = end_uow(svc, &u, false); return {}, false, err }
 		if deleted, _ := delete_claim(svc, claim); !deleted { _, _ = end_uow(svc, &u, false); return {}, false, lease_lost_error() }
@@ -175,6 +212,11 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 	}
 	if strings.has_prefix(strings.trim_space(input.vcs_json), "{") {
 		_, _ = save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_VCS, input.vcs_json, FACET_WRITER_BRIDGE, &u)
+	}
+	if task, handled, err := attention_handoff_return(svc, &u, c.lease); handled || err.code != .None {
+		_, cerr := end_uow(svc, &u, err.code == .None)
+		if err.code != .None do return {}, false, err
+		return task, cerr.code == .None, cerr
 	}
 	p := json_begin()
 	json_str(&p, "lease_id", c.lease.lease_id)
@@ -267,6 +309,14 @@ lease_switch :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Switch_
 	// The same process continues inline with the next task: never stopped.
 	left, rok, rerr := release_in_uow(svc, &u, c.lease, Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}, EV_HANDOFF, json_end(&p), "handoff", stop_holder = false)
 	if !rok { _, _ = end_uow(svc, &u, false); return {}, false, rerr }
+	// The switch already relinquished A. Return its card without fencing the
+	// same process, which continues on B only if the whole transaction commits.
+	if returned, err := attention_return_for_lease(svc, &u, c.lease, reconcile=false); err.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, err
+	} else if returned {
+		left, _, _ = iface.taskchain_get_task(svc.repo, c.task.task_id)
+	}
 	// Grant B BEFORE the matcher runs, so a mixed chain cannot wake-grant it to
 	// another worker first.
 	lease, task, granted, gerr := grant_inline_task_for_instance(svc, &u, chain, c.inst, domain.Task_ID(strings.trim_space(input.task_id)), .Lease_Next)
@@ -287,23 +337,47 @@ Block_Input :: struct {
 	lease_id:        string,
 	waiting_on_json: string, // {kind: human|task|external|…, ref?, reason}
 	summary:         string, // optional progress note stored as the handoff facet
+	user_ask_json:   string, // canonicalized and stored inside waiting_on
+	source_message_id: string, // optional exact agent chat question
 }
 
 lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_Input) -> (domain.Task, bool, domain.Domain_Error) {
 	waiting := strings.trim_space(input.waiting_on_json)
-	if !strings.has_prefix(waiting, "{") do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on {kind, reason} is required")
+	if !strings.has_prefix(waiting, "{") || !strings.has_suffix(waiting, "}") do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on {kind, reason} is required")
+	if jsonx.has_key(waiting, "user_ask", true) do return {}, false, domain.domain_error(.Validation_Failed, "provide user_ask next to waiting_on")
+	if jsonx.has_key(waiting, contracts.BLOCK_QUESTION_SOURCE_KEY, true) do return {}, false, domain.domain_error(.Validation_Failed, "provide source_message_id next to waiting_on")
+	ask, ask_err := normalized_user_ask(input.user_ask_json)
+	if ask_err.code != .None do return {}, false, ask_err
 	if jsonx.extract_string(waiting, "kind", "", true, context.temp_allocator) == "" do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on.kind is required")
 	u, uok, uerr := begin_uow(svc)
 	if !uok do return {}, false, uerr
 	c, ok, err := work_lease_caller(svc, auth, input.lease_id)
 	if !ok { _, _ = end_uow(svc, &u, false); return {}, false, err }
+	if aerr := recovery_ask_shape(c.task, waiting, ask); aerr.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, aerr
+	}
 	if strings.trim_space(input.summary) != "" {
 		_, _ = save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff_body_json(input.summary, ""), FACET_WRITER_AGENT, &u)
 	}
 	p := json_begin()
 	json_str(&p, "lease_id", c.lease.lease_id)
 	json_int(&p, "attempt_no", i64(c.lease.attempt_no))
-	json_raw(&p, "waiting_on", waiting_with_since(waiting, now_ms(svc.clock)))
+	waiting = waiting_with_since(waiting, now_ms(svc.clock))
+	if input.source_message_id != "" {
+		kind := jsonx.extract_string(waiting, "kind", "", true, context.temp_allocator)
+		link_err := bind_block_question(svc, &u, c.task, c.inst, kind, input.source_message_id)
+		if link_err.code != .None {
+			_, _ = end_uow(svc, &u, false)
+			return {}, false, link_err
+		}
+		field := json_begin()
+		json_str(&field, contracts.BLOCK_QUESTION_SOURCE_KEY, input.source_message_id)
+		raw := json_end(&field)
+		waiting = strings.concatenate({waiting[:len(waiting)-1], ",", raw[1:]}, context.temp_allocator)
+	}
+	if ask != "" do waiting = fmt.tprintf(`%s,"user_ask":%s}`, waiting[:len(waiting)-1], ask)
+	json_raw(&p, "waiting_on", waiting)
 	task, rok, rerr := release_in_uow(svc, &u, c.lease, Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}, EV_BLOCKED, json_end(&p), "blocked")
 	if rok do rok, rerr = after_chain_change(svc, &u, c.task.chain_id, c.task.owner_user_id, .Lease_Released)
 	_, cerr := end_uow(svc, &u, rok)
@@ -370,6 +444,12 @@ review_post :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Review_I
 		}
 	}
 
+	if has_target {
+		if aerr := attention_assignment_decision_guard(svc.repo, inst.owner_user_id, target_task.task_id, inst.agent_id); aerr.code != .None {
+			_, _ = end_uow(svc, &u, false)
+			return {}, false, aerr
+		}
+	}
 	if strings.trim_space(input.on_behalf_of) != "" || (has_target && target_task.kind == .Gate) {
 		if tid == "" {
 			_, _ = end_uow(svc, &u, false)
@@ -451,6 +531,10 @@ review_post :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Review_I
 	}
 	task, tok, terr := iface.taskchain_get_task(svc.repo, lease.task_id)
 	if !tok { _, _ = end_uow(svc, &u, false); return {}, false, terr }
+	if aerr := attention_assignment_decision_guard(svc.repo, inst.owner_user_id, task.task_id, inst.agent_id); aerr.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, aerr
+	}
 	if state, rerr := requirements_read(svc.repo, task); rerr.code != .None || (state.revision > 1 && input.lease_id != lease.lease_id) {
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, domain.domain_error(.Conflict, "review must name the current review lease")
@@ -539,6 +623,14 @@ user_review :: proc(svc: ^Service, auth: contracts.Auth_Context, task_id: domain
 	if rerr := requirements_review_guard(svc, task, input); rerr.code != .None {
 		_, _ = end_uow(svc, &u, false); return {}, false, rerr
 	}
+	if task.kind == .Gate && input.verdict == "approve" {
+		current, plan_err := gate_plans_current(svc, task, gate_plan_pins(task))
+		if plan_err.code != .None || !current {
+			_, _ = end_uow(svc, &u, false)
+			if plan_err.code != .None do return {}, false, plan_err
+			return {}, false, domain.domain_error(.Conflict, "The plan changed. Ask for a new gate before approving.", `{"code":"stale_gate_plan"}`)
+		}
+	}
 	chain, cok, cerr := iface.taskchain_get_chain(svc.repo, task.chain_id)
 	if !cok { _, _ = end_uow(svc, &u, false); return {}, false, cerr }
 	findings, _ := findings_json_capped(input.findings_json)
@@ -580,6 +672,7 @@ task_reopen :: proc(svc: ^Service, task_in: domain.Task, actor: Actor) -> (domai
 	if guard:=task_control_precondition(svc,task,actor,"reopen");guard.code!=.None do return {},false,guard
 	if task.workflow_run_id != "" do return {}, false, domain.domain_error(.Conflict, "retry the whole workflow run rather than reopening a generated task", `{"code":"workflow_task_managed"}`)
 	if !domain.task_state_is_terminal(task.state) do return {}, false, domain.domain_error(.Conflict, "only a done or cancelled task can be reopened")
+	if task_is_recovery(task) do return {}, false, domain.domain_error(.Conflict, "a recovery task is never reopened", `{"code":"recovery_managed"}`)
 	u, uok, uerr := begin_uow(svc)
 	if !uok do return {}, false, uerr
     task, uok, uerr = iface.taskchain_get_task(svc.repo, task_in.task_id)
@@ -611,9 +704,16 @@ task_reopen :: proc(svc: ^Service, task_in: domain.Task, actor: Actor) -> (domai
 
 // task_answer: a human clears a blocked_on (block, budget, oscillation) badge.
 task_answer :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note: string) -> (domain.Task, bool, domain.Domain_Error) {
+	return task_answer_impl(svc, task_in, actor, note, "", "", "")
+}
+
+@(private = "package")
+task_answer_impl :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note_in, source_id, answer_id, option_id: string) -> (domain.Task, bool, domain.Domain_Error) {
 	task := task_in
+	note := note_in
 	if guard:=task_control_precondition(svc,task,actor,"answer");guard.code!=.None do return {},false,guard
 	if strings.trim_space(task.blocked_on_json) == "" do return {}, false, domain.domain_error(.Conflict, "task is not blocked")
+	if is_recovery_block(task.blocked_on_json) do return {}, false, domain.domain_error(.Conflict, "task waits for its recovery task; finish or cancel that task", `{"code":"recovery_managed"}`)
 	if task_is_held(task) do return {}, false, domain.domain_error(.Conflict, "task is held; release it with `task release`")
 	u, uok, uerr := begin_uow(svc)
 	if !uok do return {}, false, uerr
@@ -628,9 +728,60 @@ task_answer :: proc(svc: ^Service, task_in: domain.Task, actor: Actor, note: str
         _, _ = end_uow(svc, &u, false)
         return {}, false, err
     }
+	if actor.kind == ACTOR_AGENT || actor.kind == ACTOR_COORDINATOR {
+		if inst, found, _ := iface.agent_get_instance(svc.agents, actor.id); found {
+			defer domain.agent_instance_destroy(&inst)
+			if err := attention_assignment_decision_guard(svc.repo, task.owner_user_id, task.task_id, inst.agent_id); err.code != .None {
+				_, _ = end_uow(svc, &u, false)
+				return {}, false, err
+			}
+		}
+	}
+	// Re-read inside the unit of work: a recovery may have opened meanwhile.
+	if is_recovery_block(task.blocked_on_json) {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, domain.domain_error(.Conflict, "task waits for its recovery task; finish or cancel that task", `{"code":"recovery_managed"}`)
+	}
+	if strings.trim_space(task.blocked_on_json) == "" || task_is_held(task) {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, domain.domain_error(.Conflict, "the task block changed")
+	}
+	if source_id != "" {
+		if !block_matches_question(task, source_id) {
+			_, _ = end_uow(svc, &u, false)
+			return {}, false, retired_linked_question()
+		}
+	} else if actor.kind == ACTOR_USER && block_question_source(task) != "" {
+		fresh, err := linked_block_question_fresh(svc, task)
+		if err.code != .None || fresh {
+			_, _ = end_uow(svc, &u, false)
+			if err.code != .None do return {}, false, err
+			return {}, false, domain.domain_error(.Conflict, "Answer the linked question in chat or on its attention card.")
+		}
+	}
+	if option_id != "" {
+		raw, _ := jsonx.extract_raw_object(task.blocked_on_json, "user_ask", true, context.temp_allocator)
+		ask, why := contracts.user_ask_parse(raw)
+		if why == "" {
+			for option in ask.options {
+				if option.id == option_id do note = option.label
+			}
+		}
+		// The hub's own buttons, when the ask offers none.
+		if why != "" || len(ask.options) == 0 do note = fix_option_answer(svc, task, option_id)
+		if note == "" {
+			_, _ = end_uow(svc, &u, false)
+			return {}, false, domain.domain_error(.Validation_Failed, "unknown option on this block")
+		}
+	}
+	escalated := is_recovery_escalated_block(task.blocked_on_json)
 	p := json_begin()
 	if strings.trim_space(note) != "" do json_str(&p, "note", note)
-	_, _, rok, rerr := record_event(svc, &u, task, actor, EV_ANSWERED, json_end(&p))
+	if answer_id != "" do json_str(&p, contracts.BLOCK_QUESTION_ANSWER_KEY, answer_id)
+	if option_id != "" do json_str(&p, "option_id", option_id)
+	answered, _, rok, rerr := record_event(svc, &u, task, actor, EV_ANSWERED, json_end(&p))
+	// Reviews posted while an escalated ticket was parked are decided now.
+	if rok && escalated do rok, rerr = recovery_regate_in_uow(svc, &u, answered, actor)
 	if rok do rok, rerr = after_chain_change(svc, &u, task.chain_id, task.owner_user_id, .Task_Updated)
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr

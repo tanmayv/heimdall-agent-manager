@@ -29,6 +29,7 @@ Service :: struct {
 	// Unset keeps the catalog v1 legacy notices enabled during dual-run.
 	legacy_event_notices: Maybe(bool),
 	repo:                ^iface.Taskchain_Repository,
+	question_content:    ^iface.Content_Repository,
 	agents:              ^iface.Agent_Repository,
 	bridges:             ^iface.Bridge_Repository,
 	clock:               ^platform.Clock,
@@ -59,6 +60,9 @@ Service :: struct {
 	// Instance IDs whose reported terminal state needs PTY-host evidence.
 	pending_terminal_probes: map[string]struct{},
 	pending_match_probes: map[string]Match_Probe,
+	// Automatic restarts due (recovery.odin): task id -> instance id; guarded
+	// by state_mutex, heap-owned, drained by the timer thread.
+	pending_recovery_restarts: map[string]string,
 	// Unit fixtures only. The observer is ignored in non-test builds.
 	fixture_process_fact: proc(domain.Agent_Instance) -> agent.Agent_Liveness,
 	touch_async:         bool,
@@ -92,6 +96,9 @@ Service :: struct {
 	// attention re-projects the user's attention card of every task an
 	// event touched (attention deck), after commit. nil in bare tests.
 	attention:           ^contracts.Attention_Notifier,
+	// recovery_tasks: system problems become coordinator recovery tasks
+	// (recovery.odin). The hub turns it on; open recoveries settle either way.
+	recovery_tasks:      bool,
 	// hold_stale_seconds: how long a held, unleased task waits before (and
 	// between) hold_stale reminders to the coordinator; <= 0 uses
 	// HOLD_STALE_SECONDS.
@@ -249,15 +256,18 @@ Jit_Reservation :: struct {
 }
 
 Attention_Effect :: struct {
-	owner:   string,
-	task_id: string,
+	owner, kind, source_id: string,
 }
 
 // effect_attention queues `task` for an attention-card re-projection.
 effect_attention :: proc(u: ^Uow, task: domain.Task) {
-	if u == nil || task.task_id == "" do return
-	for a in u.effects.attention_tasks do if a.task_id == string(task.task_id) do return
-	append(&u.effects.attention_tasks, Attention_Effect{owner = strings.clone(string(task.owner_user_id)), task_id = strings.clone(string(task.task_id))})
+	effect_attention_source(u, string(task.owner_user_id), contracts.ATTENTION_SOURCE_TASK, string(task.task_id))
+}
+
+effect_attention_source :: proc(u: ^Uow, owner, kind, id: string) {
+	if u == nil || id == "" do return
+	for a in u.effects.attention_tasks do if a.kind == kind && a.source_id == id do return
+	append(&u.effects.attention_tasks, Attention_Effect{strings.clone(owner), kind, strings.clone(id)})
 }
 
 Publish_Effect :: struct {
@@ -474,7 +484,7 @@ destroy_effects :: proc(e: ^Effects) {
 	delete(e.merges)
 	for n in e.nudges { delete(n.instance_id); delete(n.bridge_id); delete(n.line) }
 	delete(e.nudges)
-	for a in e.attention_tasks { delete(a.owner); delete(a.task_id) }
+	for a in e.attention_tasks { delete(a.owner); delete(a.source_id) }
 	delete(e.attention_tasks)
 	for k in e.keys do delete(k)
 	delete(e.keys)
@@ -575,7 +585,7 @@ flush_effects :: proc(svc: ^Service, e: ^Effects) {
 		if svc.on_tasks_changed != nil do svc.on_tasks_changed(svc.on_tasks_changed_ctx, c.chain_id, c.owner)
 	}
 	if svc.attention != nil {
-		for a in e.attention_tasks do contracts.attention_notify(svc.attention, a.owner, contracts.ATTENTION_SOURCE_TASK, a.task_id)
+		for a in e.attention_tasks do contracts.attention_notify(svc.attention, a.owner, a.kind, a.source_id)
 	}
 	flush_merges(svc, e)
 	for n in e.nudges {
@@ -685,6 +695,8 @@ notice_still_relevant :: proc(svc: ^Service, n: Coordinator_Notification) -> boo
 		if !task_is_held(task) do return false
 	case "lease_stalled":
 		if !lease_stall_notice_relevant(svc, task) do return false
+	case "blocked_on coordinator":
+		if jsonx.extract_string(task.blocked_on_json, "kind", "", true, context.temp_allocator) != "coordinator" do return false
 	case "agent_not_running", "blocked_on human", "budget_exhausted", "oscillation":
 		if strings.trim_space(task.blocked_on_json) == "" do return false
 	case "review_requested_from_user":
@@ -828,6 +840,9 @@ refold_task :: proc(svc: ^Service, u: ^Uow, task: domain.Task, tasks: []domain.T
 	if saved.state != task.state {
 		metric_task_transition(task.state, saved.state)
 	}
+	if u != nil && saved.state != task.state && domain.task_state_is_terminal(saved.state) {
+		if err := attention_task_terminal(svc, u, saved); err.code != .None do return task, view, false, err
+	}
 	// Merge applicability is fixed at Done, before any later directory change.
 	if saved.state == .Done && task.state != .Done {
 		if serr := record_merge_snapshot(svc, saved); serr.code != .None do return task, view, false, serr
@@ -910,16 +925,21 @@ check_coordinator_attention_on_refold :: proc(svc: ^Service, u: ^Uow, before, af
 	all_tasks := tasks_in
 	// A hold nested under another block is not a change of that block.
 	if after.blocked_on_json != "" && blocked_on_without_hold(after.blocked_on_json) != blocked_on_without_hold(before.blocked_on_json) {
-		if is_agent_not_running_block(after.blocked_on_json) {
+		kind := jsonx.extract_string(after.blocked_on_json, "kind", "", true, context.temp_allocator)
+		reason := jsonx.extract_string(after.blocked_on_json, "reason", "", true, context.temp_allocator)
+		if is_recovery_block(after.blocked_on_json) {
+			// The recovery task itself is announced (coordinator_item_ready).
+		} else if kind == "coordinator" {
+			effect_notify_task(svc, u, after, "blocked_on coordinator", fmt.tprintf("[taskv2] blocked_on coordinator: task %s is waiting for you. Read its task comments.", after.task_id))
+		} else if is_agent_not_running_block(after.blocked_on_json) {
 			if !block_names_coordinator(svc, after) {
-				reason := jsonx.extract_string(after.blocked_on_json, "reason", "", true, context.temp_allocator)
 				effect_notify_task(svc, u, after, "agent_not_running", fmt.tprintf("[taskv2] agent_not_running: task %s (%s): %s", after.task_id, after.title, reason))
 			}
-		} else if view.budget_exhausted || strings.contains(after.blocked_on_json, `"budget_exhausted"`) {
+		} else if view.budget_exhausted || reason == "budget_exhausted" {
 			effect_notify_task(svc, u, after, "budget_exhausted", fmt.tprintf("[taskv2] budget_exhausted: task %s (%s) exhausted attempt budget (#%d)", after.task_id, after.title, after.attempt_no))
-		} else if view.oscillating || strings.contains(after.blocked_on_json, `"oscillation"`) {
+		} else if view.oscillating || reason == "oscillation" {
 			effect_notify_task(svc, u, after, "oscillation", fmt.tprintf("[taskv2] oscillation: task %s (%s) parked after %d review rounds", after.task_id, after.title, view.review_rounds))
-		} else if strings.contains(after.blocked_on_json, `"human"`) || strings.contains(after.blocked_on_json, `"user"`) {
+		} else if kind == "human" || kind == "user" {
 			// `lease block --waiting-on user` (what TASK.md teaches) and the older
 			// `human` both mean the task waits on the user, as the UI treats them.
 			effect_notify_task(svc, u, after, "blocked_on human", fmt.tprintf("[taskv2] blocked_on human: task %s (%s) is waiting on human input", after.task_id, after.title))
@@ -1236,11 +1256,14 @@ after_chain_change :: proc(svc: ^Service, u: ^Uow, chain_id: domain.Task_Chain_I
 		mark = dbt.phase_mark()
 		_, uok, uerr := release_task_blocks_in_uow(svc, u, tasks)
 		if !uok { dbt.phase_record(&phases, .Release_Workflow, mark); return false, uerr }
+		// Before the workflow reconcile: a recovered ticket must not fail its run.
+		recovered, vok, verr := recovery_reconcile_in_uow(svc, u, chain, tasks)
+		if !vok { dbt.phase_record(&phases, .Release_Workflow, mark); return false, verr }
 		if tok, terr := trigger_on_output_workflows_in_uow(svc, u, chain, tasks); !tok { dbt.phase_record(&phases, .Release_Workflow, mark); return false, terr }
 		changed, wok, werr := workflow_reconcile_chain(svc, u, chain)
 		dbt.phase_record(&phases, .Release_Workflow, mark)
 		if !wok do return false, werr
-		if !changed do break
+		if !changed && !recovered do break
 	}
 	mark = dbt.phase_mark()
 	settled, rok, rerr := refold_chain(svc, u, chain)

@@ -1,5 +1,6 @@
 package card
 
+import "core:encoding/base64"
 import "core:encoding/json"
 import "core:slice"
 import "core:time"
@@ -15,8 +16,12 @@ import "core:strings"
 // maintains and shapes them for the deck. Read-only; every action goes through
 // the existing card / task / chat endpoints using the item's action_refs.
 
-// ATTENTION_ITEMS_PER_KIND caps each kind's items; counts stay exact.
+// Retain the old constant for legacy callers/tests. The cap is now per page.
 ATTENTION_ITEMS_PER_KIND :: 50
+ATTENTION_MAX_PAGE_SIZE :: 100
+// The light list's default page: 20 cards stay under 50 KB with every ask at its
+// limits (tests/attention_load_test.odin). Clients page on as the user moves.
+ATTENTION_LIGHT_PAGE_SIZE :: 20
 
 // Urgency escalation thresholds (age = now - attention_since).
 ATTENTION_TASK_ERROR_AFTER    :: 24 * time.Hour
@@ -26,8 +31,8 @@ ATTENTION_URGENCY_ERROR :: "error"
 ATTENTION_URGENCY_WARN  :: "warn"
 ATTENTION_URGENCY_INFO  :: "info"
 
-// ATTENTION_FILTER_SNOOZED is the deck's Snoozed tab as a kind filter (not a
-// card kind): cards whose snooze is still running, any served kind.
+// ATTENTION_FILTER_SNOOZED is the removed Snoozed tab. Older clients may still
+// ask for it; it is always empty.
 ATTENTION_FILTER_SNOOZED :: "snoozed"
 
 ATTENTION_REASON_AWAITING_REVIEW :: "awaiting_review"
@@ -46,6 +51,7 @@ ATTENTION_KIND_AGENT_BLOCKER :: agent_service.AGENT_BLOCKER_ATTENTION_KIND
 ATTENTION_MEMORY_WARN_BEFORE_EXPIRY :: 6 * time.Hour
 
 Attention_Item_Context :: struct {
+	chain_id: string, // routing and grouping only; never a display label
 	chain_title:  string, // may be vault ciphertext; the client decrypts
 	agent_name:   string,
 	project_name: string, // reserved; '' in v1
@@ -60,18 +66,39 @@ Attention_Item_Context :: struct {
 }
 
 Attention_Item :: struct {
+	assignment: Attention_Assignment_View,
 	card:       domain.Card,
+	order:      iface.Attention_Page_Key, // position in the list
 	reason:     string,
 	urgency:    string,
 	primary_op: string, // '' when the card has no one-tap action (messages)
-	snoozed:    bool,   // in the Snoozed tab (snooze still running)
+	request_key: string, // the request shown (card_discard.odin); '' for live blockers
 	ctx:        Attention_Item_Context,
+	type:       string,
+	ask:        contracts.User_Ask,
+	plan_refs:  []Attention_Plan_Ref,
+	plan_count: int,
+	plan_stale: bool,
+	sealed_title: string, // opaque task or memory title, never plaintext
+	tool_input_preview: string,
+	tool_input_preview_incomplete: bool,
+	link_task_chains: map[string]string, // owned task-link routes, never display text
+	memory_group: string, // stable across pages; member IDs remain in action_refs
+	question_group: ^contracts.Multi_Question_Group, // sealed labels and text from the chat source
+	question_options: []contracts.Chat_Question_Option,
+	operation_labels: []string,
+	launch_error: string, // plain text under a fix card's sentence: why its agent did not start
+	hub_options: bool, // ask.options are the hub's fix buttons (taskv2.FIX_OPTION_*)
 }
 
 Attention_Result :: struct {
 	since:  string,
 	counts: iface.Attention_Counts,
 	items:  []Attention_Item,
+	next_cursor: string,
+	restart_required: bool,
+	epoch: string, // '' when live versions are not wired
+	version: u64,  // the result is at least as new as this announced version
 }
 
 // attention_range_duration parses the deck's time range. ok=false for anything
@@ -87,57 +114,199 @@ attention_range_duration :: proc(since: string) -> (d: time.Duration, all: bool,
 }
 
 // list_attention returns the deck's counts and, when with_items, its items.
-// since defaults to 24h; kind ('' | message | task | snoozed) filters items only
-// -- counts always cover every kind. Live items (in range) come first in
-// urgency order; snoozed items (range-independent) follow, soonest to wake first.
-list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: string, kind: string, with_items: bool) -> (Attention_Result, domain.Domain_Error) {
+// since defaults to 24h; kind filters items only -- counts always cover every
+// kind. Items come in urgency order.
+list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: string, kind: string, with_items: bool, filters: Attention_Filters = {}) -> (Attention_Result, domain.Domain_Error) {
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return {}, err
 	if s == nil || s.attention_repo == nil do return {}, domain.domain_error(.Internal_Error, "attention is not configured")
+	// Before any read: a change these reads miss takes a later version.
+	epoch, version := attention_version(s, owner)
 
 	range_label := since if since != "" else "24h"
 	window, all_time, range_ok := attention_range_duration(range_label)
 	if !range_ok do return {}, domain.domain_error(.Validation_Failed, "since must be one of 6h, 24h, 7d, all")
-	if kind != "" && kind != domain.CARD_KIND_MESSAGE && kind != domain.CARD_KIND_TASK && kind != domain.CARD_KIND_MEMORY && kind != ATTENTION_KIND_AGENT_BLOCKER && kind != ATTENTION_FILTER_SNOOZED {
-		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, agent_blocker or snoozed")
+	if kind != "" && kind != domain.CARD_KIND_MESSAGE && kind != domain.CARD_KIND_TASK && kind != domain.CARD_KIND_MEMORY && kind != domain.CARD_KIND_APPROVAL && kind != ATTENTION_KIND_AGENT_BLOCKER && kind != ATTENTION_FILTER_SNOOZED && kind != "assigned" {
+		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, approval, agent_blocker, snoozed or assigned")
 	}
 
+	if filters.limit < 0 || filters.limit > ATTENTION_MAX_PAGE_SIZE || len(filters.chain_id) > 256 || len(filters.instance_id) > 256 {
+		return {}, domain.domain_error(.Validation_Failed, "invalid attention filter or page size")
+	}
+	limit := filters.limit
+	if limit == 0 do limit = ATTENTION_LIGHT_PAGE_SIZE if filters.light else ATTENTION_ITEMS_PER_KIND
 	now := platform.clock_now(s.clock)
-	now_t, now_ok := platform.parse_rfc3339_utc(now)
+	cursor := Attention_Cursor{
+		v = 1, owner = string(owner), now = now, since = range_label, kind = kind, chain_id = filters.chain_id, instance_id = filters.instance_id,
+		after = {rank = -1}, revision = -1,
+	}
+	if filters.cursor != "" {
+		prior, valid := attention_decode_cursor(filters.cursor)
+		if !with_items || !valid || prior.owner != cursor.owner || prior.since != cursor.since || prior.kind != kind || prior.chain_id != filters.chain_id || prior.instance_id != filters.instance_id || prior.now > now {
+			return {}, domain.domain_error(.Validation_Failed, "cursor does not match this attention view")
+		}
+		cursor = prior
+		// The client patched every announced change into its loaded pages, so the
+		// traversal continues from there instead of restarting for those.
+		cursor.revision = max(cursor.revision, filters.revision)
+	}
+	now_t, now_ok := platform.parse_rfc3339_utc(cursor.now)
 	if !now_ok do return {}, domain.domain_error(.Internal_Error, "clock returned an unparseable time")
-	cutoff := ""
-	if !all_time do cutoff = platform.format_rfc3339_utc(time.time_add(now_t, -window))
-
-	counts, count_err := iface.attention_count(s.attention_repo, owner, cutoff, now)
-	if count_err.code != .None do return {}, count_err
-	blockers := agent_service.list_owner_blockers(s.agents, string(owner))
-	counts.agent_blocker = len(blockers)
-	result := Attention_Result{since = range_label, counts = counts}
-	if !with_items do return result, domain.Domain_Error{}
-
-	items := make([dynamic]Attention_Item)
-	if kind == "" || kind == ATTENTION_KIND_AGENT_BLOCKER {
-		for blk in blockers do append(&items, attention_blocker_item(blk))
+	query := attention_page_query(now_t, window, all_time)
+	query.chain_id, query.instance_id, query.kind = filters.chain_id, filters.instance_id, kind
+	query.after, query.revision = cursor.after, cursor.revision
+	if with_items {
+		query.limit = 0 if filters.legacy_unpaged else limit + 1
+		query.legacy_per_kind = ATTENTION_ITEMS_PER_KIND if filters.legacy_unpaged else 0
 	}
-	for k in ([]string{domain.CARD_KIND_MESSAGE, domain.CARD_KIND_TASK, domain.CARD_KIND_MEMORY}) {
-		if kind != "" && kind != k do continue
-		cards, list_err := iface.attention_list_cards(s.attention_repo, owner, k, cutoff, now, ATTENTION_ITEMS_PER_KIND)
-		if list_err.code != .None do return {}, list_err
-		for c in cards do append(&items, attention_item_for(c, now_t))
-	}
-	slice.sort_by(items[:], attention_item_less)
-	if kind == "" || kind == ATTENTION_FILTER_SNOOZED {
-		snoozed, snoozed_err := iface.attention_list_snoozed_cards(s.attention_repo, owner, now, ATTENTION_ITEMS_PER_KIND)
-		if snoozed_err.code != .None do return {}, snoozed_err
-		for c in snoozed {
-			item := attention_item_for(c, now_t)
-			item.snoozed = true
-			append(&items, item)
+	rows, counts, revision, needs_restart, error := iface.attention_read_page(s.attention_repo, owner, query)
+	if error.code != .None do return {}, error
+
+	page := make([dynamic]Attention_Item, 0, len(rows), context.temp_allocator)
+	for row in rows do append(&page, attention_row_item(row, now_t))
+	blockers, blocker_err := attention_scope_blockers(s, owner, filters.chain_id, filters.instance_id, &counts)
+	if blocker_err.code != .None do return {}, blocker_err
+	for item in blockers {
+		assigned := item.order.rank == 4
+		if with_items && ((assigned && kind == "assigned") || (!assigned && (kind == "" || kind == ATTENTION_KIND_AGENT_BLOCKER))) {
+			// Counts report currently live blockers even on continuation pages.
+			// Newly observed blockers belong to the next fresh traversal.
+			if filters.cursor != "" && item.card.attention_since > cursor.now {
+				if filters.revision == 0 do needs_restart = true
+				continue
+			}
+			if attention_key_less(cursor.after, item.order) do append(&page, item)
 		}
 	}
-	attention_attach_context(s, owner, items[:])
-	result.items = items[:]
-	return result, domain.Domain_Error{}
+	result := Attention_Result{since = range_label, counts = counts, restart_required = needs_restart, epoch = epoch, version = version}
+	if !with_items do return result, {}
+	slice.sort_by(page[:], proc(a, b: Attention_Item) -> bool { return attention_key_less(a.order, b.order) })
+	if filters.legacy_unpaged do limit = len(page)
+	if len(page) > limit {
+		cursor.after = page[limit - 1].order
+		cursor.revision = revision
+		result.next_cursor = attention_encode_cursor(cursor)
+	}
+	items := slice.clone(page[:min(len(page), limit)])
+	if err := attention_finish_items(s, owner, items, filters.light); err.code != .None do return {}, err
+	result.items = items
+	return result, {}
+}
+
+// attention_version: see Card_Changed_Hook. ('', 0) when not wired.
+attention_version :: proc(s: ^Card_Service, owner: domain.User_ID) -> (string, u64) {
+	if s.card_changed.version == nil do return "", 0
+	return s.card_changed.version(s.card_changed.ctx, string(owner))
+}
+
+// attention_page_query fills the time bounds of a page read at now.
+attention_page_query :: proc(now: time.Time, window: time.Duration, all_time: bool) -> iface.Attention_Page_Query {
+	at :: proc(now: time.Time, d: time.Duration) -> string { return platform.format_rfc3339_utc(time.time_add(now, d)) }
+	return {
+		now = at(now, 0), cutoff = "" if all_time else at(now, -window),
+		task_error_before = at(now, -ATTENTION_TASK_ERROR_AFTER),
+		message_warn_before = at(now, -ATTENTION_MESSAGE_WARN_AFTER),
+		memory_warn_before = at(now, ATTENTION_MEMORY_WARN_BEFORE_EXPIRY),
+		after = {rank = -1}, revision = -1,
+	}
+}
+
+attention_row_item :: proc(row: iface.Attention_Page_Row, now: time.Time) -> Attention_Item {
+	item := attention_item_for(row.card, now)
+	item.order = row.key
+	item.request_key = attention_request_key(row.card)
+	return item
+}
+
+// attention_scope_blockers returns the scope's live blockers, adding them to counts.
+attention_scope_blockers :: proc(s: ^Card_Service, owner: domain.User_ID, chain_id, instance_id: string, counts: ^iface.Attention_Counts) -> ([]Attention_Item, domain.Domain_Error) {
+	out := make([dynamic]Attention_Item, context.temp_allocator)
+	for blk in agent_service.list_owner_blockers(s.agents, string(owner)) {
+		if instance_id != "" && blk.agent_instance_id != instance_id do continue
+		item := attention_blocker_item(blk)
+		a, has_assignment, err := attention_lookup_assignment(s, owner, item.card)
+		if err.code != .None do return nil, err
+		assigned := has_assignment && a.status == "assigned"
+		if chain_id != "" && blk.chain_id != chain_id && !(assigned && string(a.chain_id) == chain_id) do continue
+		if assigned { counts.assigned += 1 } else { counts.agent_blocker += 1 }
+		if has_assignment do item.assignment = attention_assignment_view(s, a)
+		item.order = {4 if assigned else 0, item.card.attention_since, string(item.card.card_id)}
+		append(&out, item)
+	}
+	return out[:], {}
+}
+
+// attention_finish_items attaches what a card shows to the rows of one response.
+attention_finish_items :: proc(s: ^Card_Service, owner: domain.User_ID, items: []Attention_Item, light: bool) -> domain.Domain_Error {
+	attention_attach_context(s, owner, items)
+	for &item in items {
+		attention_attach_display(s, owner, &item, !light)
+		if light do attention_attach_task_link_routes(s, owner, &item)
+		if item.card.kind == ATTENTION_KIND_AGENT_BLOCKER do continue
+		a, available, aerr := attention_lookup_assignment(s, owner, item.card)
+		if aerr.code != .None do return aerr
+		if available {
+			item.assignment = attention_assignment_view(s, a)
+			for option in item.ask.options {
+				if option.id == item.assignment.recommended_option_id do item.ask.recommended = option.id
+			}
+		}
+	}
+	return {}
+}
+
+Attention_Filters :: struct {
+	chain_id, instance_id, cursor: string,
+	limit: int,
+	revision: i64, // with cursor: Attention_Changes.revision the client is patched to
+	light: bool,
+	legacy_unpaged: bool, // HTTP compatibility for clients that do not page
+}
+
+Attention_Cursor :: struct {
+	v: int,
+	owner, now, since, kind, chain_id, instance_id: string,
+	after: iface.Attention_Page_Key,
+	revision: i64,
+}
+
+attention_encode_cursor :: proc(cursor: Attention_Cursor) -> string {
+	raw, _ := json.marshal(cursor, allocator = context.temp_allocator)
+	enc, _ := base64.encode(raw, allocator = context.temp_allocator)
+	safe := strings.clone(enc, context.temp_allocator)
+	for &b in transmute([]byte)safe {
+		if b == '+' do b = '-'
+		if b == '/' do b = '_'
+	}
+	return strings.trim_right(safe, "=")
+}
+
+attention_decode_cursor :: proc(value: string) -> (Attention_Cursor, bool) {
+	if len(value) > 2048 || len(value) % 4 == 1 do return {}, false
+	padded := make([]byte, len(value) + (4 - len(value) % 4) % 4, context.temp_allocator)
+	for b, i in transmute([]byte)value {
+		switch b {
+		case '-': padded[i] = '+'
+		case '_': padded[i] = '/'
+		case:
+			if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) do return {}, false
+			padded[i] = b
+		}
+	}
+	for &b in padded[len(value):] do b = '='
+	raw, err := base64.decode(string(padded), allocator = context.temp_allocator)
+	if err != nil do return {}, false
+	c: Attention_Cursor
+	if json.unmarshal(raw, &c, allocator = context.temp_allocator) != nil do return {}, false
+	_, time_ok := platform.parse_rfc3339_utc(c.now)
+	if !time_ok || c.v != 1 || c.revision < 0 || c.after.rank < 0 || c.after.rank > 4 || c.after.id == "" || attention_encode_cursor(c) != value do return {}, false
+	return c, true
+}
+
+attention_key_less :: proc(a, b: iface.Attention_Page_Key) -> bool {
+	if a.rank != b.rank do return a.rank < b.rank
+	if a.at != b.at do return a.at < b.at
+	return a.id < b.id
 }
 
 // attention_blocker_item shapes one live agent blocker as an attention item:
@@ -156,7 +325,8 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 		return string(v)
 	}
 	input := "{}"
-	if in_obj, ok := obj["input"].(json.Object); ok {
+	in_obj, has_input := obj["input"].(json.Object)
+	if has_input {
 		if bytes, merr := json.marshal(in_obj, allocator = context.temp_allocator); merr == nil do input = string(bytes)
 	}
 	tool_name, summary, created_at := text(obj, "tool_name"), text(obj, "summary"), text(obj, "created_at")
@@ -179,6 +349,10 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 	strings.write_string(&r, `","blocker_id":"`); contracts.write_json_string(&r, blk.blocker_id)
 	strings.write_string(&r, `"}`)
 
+	preview, preview_incomplete := "", true
+	if is_permission && has_input {
+		preview, preview_incomplete = attention_tool_preview(in_obj, {blk.agent_instance_id, blk.chain_id, blk.blocker_id, text(obj, "agent_id")})
+	}
 	title := summary
 	if title == "" do title = tool_name if is_permission && tool_name != "" else "Waiting for input in the terminal"
 	return Attention_Item{
@@ -194,7 +368,9 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 			details_json = strings.to_string(d),
 			action_refs_json = strings.to_string(r),
 		},
-		reason = ATTENTION_REASON_PERMISSION if is_permission else ATTENTION_REASON_TERMINAL_PROMPT,
+		tool_input_preview = preview,
+		tool_input_preview_incomplete = is_permission && preview_incomplete,
+		reason = ATTENTION_REASON_PERMISSION if is_permission else ATTENTION_REASON_TERMINAL_PROMPT if blk.kind == agent_service.AGENT_BLOCKER_KIND_TERMINAL_PROMPT else "startup",
 		// The agent is stalled until someone answers: always top of the deck.
 		urgency = ATTENTION_URGENCY_ERROR,
 	}
@@ -213,6 +389,10 @@ attention_item_for :: proc(c: domain.Card, now: time.Time) -> Attention_Item {
 	case domain.CARD_KIND_MESSAGE:
 		item.reason = ATTENTION_REASON_QUESTION
 		item.urgency = ATTENTION_URGENCY_WARN if age > ATTENTION_MESSAGE_WARN_AFTER else ATTENTION_URGENCY_INFO
+	case domain.CARD_KIND_APPROVAL:
+		item.reason = ATTENTION_REASON_AWAITING_REVIEW
+		item.urgency = ATTENTION_URGENCY_INFO
+		item.primary_op = attention_first_op(c.operations_json)
 	case domain.CARD_KIND_MEMORY:
 		item.reason = ATTENTION_REASON_MEMORY_PROPOSAL
 		item.urgency = ATTENTION_URGENCY_INFO
@@ -222,22 +402,6 @@ attention_item_for :: proc(c: domain.Card, now: time.Time) -> Attention_Item {
 		item.primary_op = attention_first_op(c.operations_json)
 	}
 	return item
-}
-
-attention_urgency_rank :: proc(u: string) -> int {
-	switch u {
-	case ATTENTION_URGENCY_ERROR: return 3
-	case ATTENTION_URGENCY_WARN:  return 2
-	}
-	return 1
-}
-
-// Deterministic order: urgency desc, then oldest first, then card_id.
-attention_item_less :: proc(a, b: Attention_Item) -> bool {
-	ra, rb := attention_urgency_rank(a.urgency), attention_urgency_rank(b.urgency)
-	if ra != rb do return ra > rb
-	if a.card.attention_since != b.card.attention_since do return a.card.attention_since < b.card.attention_since
-	return string(a.card.card_id) < string(b.card.card_id)
 }
 
 attention_first_op :: proc(operations_json: string) -> string {
@@ -281,7 +445,7 @@ attention_attach_context :: proc(s: ^Card_Service, owner: domain.User_ID, items:
 		case domain.CARD_KIND_MESSAGE:
 			if id := attention_json_field(refs, "conversation_id"); id != "" do append(&conversation_ids, id)
 			if id := attention_json_field(refs, "agent_instance_id"); id != "" do append(&instance_ids, id)
-		case domain.CARD_KIND_MEMORY, ATTENTION_KIND_AGENT_BLOCKER:
+		case domain.CARD_KIND_MEMORY, domain.CARD_KIND_APPROVAL, ATTENTION_KIND_AGENT_BLOCKER:
 			if id := attention_json_field(refs, "chain_id"); id != "" do append(&chain_ids, id)
 			if id := attention_json_field(refs, "agent_instance_id"); id != "" do append(&instance_ids, id)
 		}
@@ -296,21 +460,25 @@ attention_attach_context :: proc(s: ^Card_Service, owner: domain.User_ID, items:
 		refs := item.card.action_refs_json
 		switch item.card.kind {
 		case domain.CARD_KIND_TASK:
-			item.ctx.chain_title = resolved.chain_title[attention_json_field(refs, "chain_id")]
+			item.ctx.chain_id = attention_json_field(refs, "chain_id")
+			item.ctx.chain_title = resolved.chain_title[item.ctx.chain_id]
 			// The assignee's name is snapshotted into details by the projector.
 			item.ctx.agent_name = attention_json_field(item.card.details_json, "assignee_name")
 		case domain.CARD_KIND_MESSAGE:
 			chain_id := resolved.conversation_chain[attention_json_field(refs, "conversation_id")]
+			item.ctx.chain_id = chain_id
 			item.ctx.chain_title = resolved.chain_title[chain_id]
 			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]
 			if item.ctx.agent_name == "" do item.ctx.agent_name = attention_json_field(item.card.details_json, "excerpt")
 		case domain.CARD_KIND_MEMORY:
-			item.ctx.chain_title = resolved.chain_title[attention_json_field(refs, "chain_id")]
+			item.ctx.chain_id = attention_json_field(refs, "chain_id")
+			item.ctx.chain_title = resolved.chain_title[item.ctx.chain_id]
 			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]
 			// The proposer's name is snapshotted too, for a since-deleted instance.
 			if item.ctx.agent_name == "" do item.ctx.agent_name = attention_json_field(item.card.details_json, "proposer_name")
-		case ATTENTION_KIND_AGENT_BLOCKER:
-			item.ctx.chain_title = resolved.chain_title[attention_json_field(refs, "chain_id")]
+		case domain.CARD_KIND_APPROVAL, ATTENTION_KIND_AGENT_BLOCKER:
+			item.ctx.chain_id = attention_json_field(refs, "chain_id")
+			item.ctx.chain_title = resolved.chain_title[item.ctx.chain_id]
 			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]
 		}
 	}

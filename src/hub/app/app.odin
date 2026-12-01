@@ -7,6 +7,7 @@ import http "odin_test:hub/transport/http"
 import bridge_service "odin_test:hub/service/bridge"
 import taskv2 "odin_test:hub/service/taskv2"
 import bots "odin_test:hub/service/bots"
+import retention_service "odin_test:hub/service/retention"
 
 run :: proc(config: Hub_Config) -> (bool, string) {
 	graph: App_Graph
@@ -23,6 +24,9 @@ run :: proc(config: Hub_Config) -> (bool, string) {
 	// this graph's own fields, so a copy would alias the original anyway.
 	// thread-spawn: startup (caller's allocator is the process heap)
 	thread.run_with_data(rawptr(&graph), reaper_thread_entry)
+	// Retention has its own thread so a slow cleanup never delays the reaper.
+	// thread-spawn: startup (caller's allocator is the process heap)
+	thread.run_with_data(rawptr(&graph.retention), retention_thread_entry)
 	// Promoted bridge releases: fetched now and every 30 min off the request path;
 	// GET /bridges and update checks read only the in-memory snapshot.
 	bridge_service.bridge_catalog_refresher_start(&graph.bridge_update_catalog)
@@ -47,6 +51,12 @@ run :: proc(config: Hub_Config) -> (bool, string) {
 	bridge_service.bridge_catalog_refresher_stop(&graph.bridge_update_catalog)
 	if !served do return false, "hub server failed"
 	return true, "hub server stopped"
+}
+
+// retention_thread_entry adapts retention.loop to the thread.run_with_data ABI.
+retention_thread_entry :: proc(data: rawptr) {
+	if data == nil do return
+	retention_service.loop((^retention_service.Worker)(data))
 }
 
 // reaper_thread_entry adapts reaper_loop to the thread.run_with_data ABI.

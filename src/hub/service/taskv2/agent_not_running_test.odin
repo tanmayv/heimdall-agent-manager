@@ -43,6 +43,17 @@ test_agent_not_running_offline_start_failure_retry_and_dead_holder :: proc(t: ^t
 	testing.expect(t, strings.contains(get_task(fx, "task_anr").blocked_on_json, "launch refused"), "synchronous reconnect launch failure remains actionable")
 	task = get_task(fx, "task_anr")
 	testing.expect(t, task.state == .Backlog && strings.contains(task.blocked_on_json, "no credentials"), "failure kept and updated block")
+	card, fix := fix_card_for(&fx.svc, task)
+	testing.expect(t, fix && card.sentence == "Its agent is not running.", card.sentence)
+	testing.expect_value(t, card.error, "launch refused: no credentials")
+	fx.svc.bridge_command_sink = project.Bridge_Command_Sink{send_runtime_command = proc(ctx: rawptr, cmd: project.Runtime_Command) -> (bool, domain.Domain_Error) {
+		return false, domain.domain_error(.Internal_Error, "launch refused: disk full")
+	}}
+	// The agent starts, but the wake after the answer fails again.
+	_, _ = start_task_agent(&fx.svc, auth, task.task_id, task.blocked_on_json)
+	task = get_task(fx, "task_anr")
+	card, _ = fix_card_for(&fx.svc, task)
+	testing.expect_value(t, card.error, "launch refused: disk full")
 	fx.svc.bridge_command_sink = log.service.bridge_command_sink
 	started, err = start_task_agent(&fx.svc, contracts.Auth_Context{kind = .Instance_Token, user_id = "u1"}, task.task_id)
 	testing.expect(t, !started && err.code == .Forbidden, "agents cannot start task agents")
@@ -65,6 +76,41 @@ test_agent_not_running_offline_start_failure_retry_and_dead_holder :: proc(t: ^t
 	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "anr")
 	_, forbidden := start_task_agent(&fx.svc, contracts.Auth_Context{kind = .Session, user_id = "someone_else"}, task.task_id)
 	testing.expect_value(t, forbidden.code, domain.Error_Code.Not_Found)
+}
+
+// expect_launch_error: the fix card's error, from the stored field and, without
+// it, from the reason alone (a block written before the field).
+expect_launch_error :: proc(t: ^testing.T, fx: ^Fixture, task: domain.Task, want: string, loc := #caller_location) {
+	stored, found := jsonx.extract_string_found(task.blocked_on_json, "launch_error", true, context.temp_allocator)
+	testing.expect(t, found, "the block has the field", loc = loc)
+	testing.expect_value(t, stored, want, loc = loc)
+	old := json_begin()
+	json_str(&old, "kind", "agent_not_running")
+	json_str(&old, "reason", jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator))
+	for block in ([]string{task.blocked_on_json, json_end(&old)}) {
+		card, ok := fix_card_for(&fx.svc, domain.Task{blocked_on_json = block})
+		testing.expect(t, ok && card.sentence == "Its agent is not running.", card.sentence, loc = loc)
+		testing.expect_value(t, card.error, want, loc = loc)
+	}
+}
+
+// A ready task whose only instance may not be replaced (Hold) or was stopped.
+@(test)
+test_agent_not_running_ready_task_launch_error :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "anr_ready_error")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_anr_ready_error")
+	seed_fleet(fx, chain, "agt_w")
+	inst := seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "failed")
+	inst.last_error_json = `{"code":"provider_error","class":"fatal","message":"denied"}`
+	inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
+	held := publish_task(t, fx, chain, "task_hold")
+	testing.expect(t, strings.has_suffix(jsonx.extract_string(held.blocked_on_json, "reason", "", true, context.temp_allocator), "is not running: instance inst_w1 is failed: denied"), held.blocked_on_json)
+	expect_launch_error(t, fx, held, "denied")
+	inst.runtime_status, inst.last_error_json, inst.stopped_by = "stopped", "", "user"
+	_, _, _ = iface.agent_save_instance(&fx.agents, inst)
+	expect_launch_error(t, fx, publish_task(t, fx, chain, "task_user_stop"), "stopped by the user")
 }
 
 @(test)
@@ -135,6 +181,7 @@ test_agent_not_running_coordinator_start_launches_only_on_user_action :: proc(t:
 	_, _, _ = iface.agent_save_instance(&fx.agents, coord)
 	task := publish_coordinator_task(t, fx, chain, "task_coord_anr")
 	testing.expect(t, task.state == .Backlog && is_agent_not_running_block(task.blocked_on_json), "dead coordinator blocks ready work")
+	expect_launch_error(t, fx, task, "")
 	testing.expect(t, !wake_log_has_run(log, "inst_coord"), "no automatic coordinator wake")
 
 	pr_impl: sqlite.Project_Repo_SQLite
@@ -189,6 +236,7 @@ test_agent_not_running_coordinator_start_launches_only_on_user_action :: proc(t:
 	reason := jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator)
 	testing.expect(t, strings.contains(reason, "provider credentials expired"), "async provider error visible")
 	testing.expect(t, !strings.contains(reason, "{"), "provider error is readable text")
+	expect_launch_error(t, fx, task, "provider credentials expired")
 	started, err = start_task_agent(&fx.svc, auth, task.task_id)
 	testing.expect(t, started && err.code == .None, "coordinator retry after async failure")
 	coord, _, _ = iface.agent_get_instance(&fx.agents, "inst_coord")

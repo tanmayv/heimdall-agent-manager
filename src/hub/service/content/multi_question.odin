@@ -1,16 +1,16 @@
 package content
 
 import "core:encoding/json"
-import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import agent_service "odin_test:hub/service/agent"
 import jsonx "odin_test:lib/jsonx"
+import taskv2 "odin_test:hub/service/taskv2"
 
 question_answer_id :: proc(source_id: string) -> string {
-	return strings.concatenate({"msg_answer_", source_id}, context.temp_allocator)
+	return contracts.chat_question_answer_id(source_id)
 }
 
 question_group_from_metadata :: proc(metadata: string) -> (contracts.Multi_Question_Group, string) {
@@ -36,7 +36,12 @@ Question_Answer_State :: struct { answer_message_id, answered_at: string }
 
 message_is_latest_visible :: proc(s: ^Content_Service, source: domain.Chat_Message) -> bool {
 	latest, found, err := iface.content_latest_user_visible_message(s.content, source.conversation_id, source.owner_user_id)
-	return err.code == .None && found && latest.message_id == source.message_id
+	if err.code != .None || !found || latest.message_id != source.message_id do return false
+	if s.question_tasks != nil {
+		id, active, link_err := taskv2.linked_question_task(s.question_tasks, source)
+		if link_err.code != .None || (id != "" && !active) do return false
+	}
+	return true
 }
 
 question_answer_state :: proc(s: ^Content_Service, source: domain.Chat_Message) -> (Question_Answer_State, domain.Domain_Error) {
@@ -59,6 +64,20 @@ answer_questions :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid,
 // Shared by web and bound mobile delivery. A caller holding a unit of work
 // invokes delivery only after commit; a duplicate does not notify twice.
 persist_question_answer :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid, source_id: string, submission: contracts.Multi_Question_Submission) -> (answer: domain.Chat_Message, inserted: bool, err: domain.Domain_Error) {
+	if s.question_tasks == nil do return persist_question_answer_in_uow(s, auth, cid, source_id, submission)
+	if s.uow_factory == nil do return {}, false, domain.domain_error(.Internal_Error, "linked questions require transactional chat storage")
+	u, ok, begin_err := iface.unit_of_work_begin(s.uow_factory)
+	if !ok do return {}, false, begin_err
+	answer, inserted, err = persist_question_answer_in_uow(s, auth, cid, source_id, submission)
+	if err.code != .None {
+		iface.unit_of_work_rollback(&u)
+		return {}, false, err
+	}
+	if _, commit_err := iface.unit_of_work_commit(&u); commit_err.code != .None do return {}, false, commit_err
+	return
+}
+
+persist_question_answer_in_uow :: proc(s: ^Content_Service, auth: contracts.Auth_Context, cid, source_id: string, submission: contracts.Multi_Question_Submission) -> (answer: domain.Chat_Message, inserted: bool, err: domain.Domain_Error) {
 	if !contracts.is_user_auth(auth) do return {}, false, domain.domain_error(.Forbidden, "user authentication is required to answer questions")
 	c, found, conv_err := get_conversation(s, auth, cid)
 	if !found do return {}, false, conv_err
@@ -74,6 +93,8 @@ persist_question_answer :: proc(s: ^Content_Service, auth: contracts.Auth_Contex
 	if previous, exists, lookup_err := iface.content_get_message(s.content, question_answer_id(source_id)); exists {
 		return question_retry(previous, c, checked.idempotency_key)
 	} else if lookup_err.code != .Not_Found do return {}, false, lookup_err
+	linked_task, link_err := question_link_for_answer(s, source)
+	if link_err.code != .None do return {}, false, link_err
 	group, group_err := question_group_from_metadata(source.metadata_json)
 	if group_err != "" do return {}, false, domain.domain_error(.Question_Invalid, group_err)
 	if invalid := contracts.multi_question_validate_answers(group, checked); invalid != "" do return {}, false, domain.domain_error(.Question_Invalid, invalid)
@@ -103,6 +124,9 @@ persist_question_answer :: proc(s: ^Content_Service, auth: contracts.Auth_Contex
 	saved, created, save_err := iface.content_answer_question(s.content, source, m)
 	if save_err.code != .None do return {}, false, save_err
 	if !created do return question_retry(saved, c, checked.idempotency_key)
+	if linked_task != "" {
+		if settle_err := taskv2.settle_linked_question(s.question_tasks, auth, linked_task, source, saved); settle_err.code != .None do return {}, false, settle_err
+	}
 	return saved,true,{}
 }
 
@@ -127,4 +151,17 @@ question_retry :: proc(previous: domain.Chat_Message, c: domain.Chat_Conversatio
 	previous_key := jsonx.extract_string(meta, "idempotency_key", top_level_only = true, allocator = context.temp_allocator)
 	if key != previous_key do return {}, false, domain.domain_error(.Question_Answered, "These questions have already been answered.")
 	return previous, false, {}
+}
+
+question_link_for_answer :: proc(s: ^Content_Service, source: domain.Chat_Message) -> (domain.Task_ID, domain.Domain_Error) {
+	if s.question_tasks == nil do return "", {}
+	id, active, err := taskv2.linked_question_task(s.question_tasks, source)
+	if err.code != .None do return "", err
+	if id != "" && !active do return "", taskv2.retired_linked_question()
+	return id, {}
+}
+
+attention_question_group :: proc(msg: domain.Chat_Message) -> (contracts.Multi_Question_Group, bool) {
+	group, why := question_group_from_metadata(msg.metadata_json)
+	return group, why == ""
 }

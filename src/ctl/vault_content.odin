@@ -103,6 +103,11 @@ ctl_decrypt_json_value :: proc(v: ^json.Value, kr: ^vault.Vault_Keyring, key_con
 						new_str := ctl_decrypt_or_fallback_armored(str_val, kr, key_configured, allocator)
 						append(&updates, Json_Field_Update{k = k, v = json.String(new_str)})
 					}
+				} else if facet_kind, ok := val["kind"].(json.String); k == "body" && ok && facet_kind == "plan" {
+					// facet:<task>:<attempt>:plan wraps the sealed content in body.
+					body := sub_v
+					ctl_decrypt_json_value(&body, kr, key_configured, allocator)
+					append(&updates, Json_Field_Update{k = k, v = body})
 				}
             case "history", "requirements_history":
                 if text,ok:=sub_v.(json.String);ok {

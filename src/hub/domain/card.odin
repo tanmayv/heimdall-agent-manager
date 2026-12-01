@@ -3,6 +3,8 @@ package domain
 CARD_STATUS_PENDING   :: "pending"
 CARD_STATUS_ACCEPTED  :: "accepted"
 CARD_STATUS_REJECTED  :: "rejected"
+// CARD_STATUS_SNOOZED is only found in stored rows from before snooze was
+// removed; the repository reads it as pending and nothing writes it.
 CARD_STATUS_SNOOZED   :: "snoozed"
 CARD_STATUS_DISCARDED :: "discarded"
 // CARD_STATUS_RESOLVED: retired by the system because its source no longer needs
@@ -19,13 +21,11 @@ CARD_PROVIDER_TASK_VALIDATION :: "task_validation"
 CARD_PROVIDER_TASK_PLACEMENT  :: "task_placement"
 CARD_PROVIDER_MEMORY_PROPOSAL :: "memory_proposal"
 CARD_PROVIDER_CURATOR_LLM     :: "curator_llm"
-// CARD_PROVIDER_MESSAGE_OPTIONS: the latest unread agent message that offers
-// reply options, one card per agent instance.
+// CARD_PROVIDER_MESSAGE_OPTIONS: the latest standalone question per agent instance.
 CARD_PROVIDER_MESSAGE_OPTIONS :: "message_options"
 
 // Canonical attention kinds. Every card maps to exactly one kind, so the deck
-// never double counts. The attention deck v1 serves message and task only;
-// memory and approval exist so every stored card still has a kind.
+// never double counts.
 CARD_KIND_MESSAGE  :: "message"
 CARD_KIND_TASK     :: "task"
 CARD_KIND_APPROVAL :: "approval"

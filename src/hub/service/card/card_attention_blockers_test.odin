@@ -53,11 +53,18 @@ test_attention_merges_live_agent_blockers :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(term.card.card_id), "blk:term_inst_solo")
 		testing.expect_value(t, term.card.kind, ATTENTION_KIND_AGENT_BLOCKER)
 		testing.expect_value(t, term.reason, ATTENTION_REASON_TERMINAL_PROMPT)
+		testing.expect_value(t, term.type, "allow")
+		if testing.expect_value(t, len(term.ask.options), 1) do testing.expect_value(t, term.ask.options[0].label, "Open terminal")
 		testing.expect_value(t, term.card.action_refs_json, `{"agent_instance_id":"inst_solo","chain_id":"","blocker_id":"term_inst_solo"}`)
 		testing.expect_value(t, term.ctx.chain_title, "")
 
 		testing.expect_value(t, string(perm.card.card_id), "blk:blk_chain")
 		testing.expect_value(t, perm.reason, ATTENTION_REASON_PERMISSION)
+		testing.expect_value(t, perm.type, "allow")
+		if testing.expect_value(t, len(perm.ask.options), 2) {
+			testing.expect_value(t, perm.ask.options[0].label, "Allow")
+			testing.expect_value(t, perm.ask.options[1].label, "Deny")
+		}
 		testing.expect_value(t, perm.urgency, ATTENTION_URGENCY_ERROR)
 		testing.expect_value(t, perm.primary_op, "")
 		testing.expect_value(t, perm.card.operations_json, "[]")

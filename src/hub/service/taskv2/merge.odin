@@ -20,8 +20,9 @@ import contracts "odin_test:contracts"
 // branch and drop the worktree (`taskv2_merge_worktree`). The outcome lands on
 // the task timeline:
 //   merged          — audit only; the branch is in.
-//   merge_conflict  — fold: Done → blocked on a human (the bridge aborted the
-//                     merge and kept the worktree for the next attempt).
+//   merge_conflict  — fold: Done → back to its worker the first time, then
+//                     blocked on a human (the bridge aborted the merge and kept
+//                     the worktree for the next attempt).
 //   merge_failed    — audit only; the merge never ran (bridge offline, …).
 
 MERGE_COMMAND_TYPE :: "taskv2_merge_worktree"
@@ -41,7 +42,7 @@ Merge_Effect :: struct {
 // effect_merge_worktree queues the merge-back for a task that just became done.
 // No-op unless its work ran on a bridge whose chain directory gets worktrees.
 effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []domain.Task_Event, only_bridge := "") {
-	if u == nil || !PER_LEASE_WORKTREES_ENABLED do return
+	if u == nil || !PER_LEASE_WORKTREES_ENABLED || task_is_attention_recommendation(task) do return
 	if merge_queued(u, task.task_id) do return
 	if !workflow_merge_allowed(svc, task) do return
 	bridge_id := ""
@@ -253,6 +254,7 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 		_, _ = end_uow(svc, &u, recorded)
 		return
 	}
+	if outcome == .Conflict && merge_conflict_worker_first(svc, task, evs) do json_bool(&p, "worker_first", true)
 	saved, _, rok, _ := record_event(svc, &u, task, hub_actor(), kind, json_end(&p))
 	if rok && outcome != .Merged {
 		line := fmt.tprintf("[taskv2] merge %s: task %s (%s) branch %s did not merge into %s: %s",
@@ -263,6 +265,22 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 		rok, _ = after_chain_change(svc, &u, saved.chain_id, saved.owner_user_id, .Task_Updated)
 	}
 	_, _ = end_uow(svc, &u, rok)
+}
+
+// merge_conflict_worker_first: the conflict goes back to the ticket's worker and
+// raises no card. Only the first conflict since the branch last merged, and only
+// where a new attempt can really be granted; every other one asks the user.
+@(private = "file")
+merge_conflict_worker_first :: proc(svc: ^Service, task: domain.Task, evs: []domain.Task_Event) -> bool {
+	if !recovery_enabled(svc) || task.kind != .Task || brief_assignee(task.brief_json) == "" do return false
+	chain, found, _ := iface.taskchain_get_chain(svc.repo, task.chain_id)
+	if !found || chain.status != .Active || chain.publish_state != .Published do return false
+	if workflow_require_current_task(svc, task).code != .None do return false
+	#reverse for ev in evs {
+		if ev.kind == EV_MERGED do break
+		if ev.kind == EV_MERGE_CONFLICT do return false
+	}
+	return true
 }
 
 // merge_pending: the task's latest completion has no merge outcome yet (the
@@ -343,7 +361,7 @@ Merge_Status :: struct {
 task_merge_status :: proc(svc: ^Service, task: domain.Task) -> Merge_Status {
 	st := Merge_Status{state = "none"}
 	if svc == nil || svc.repo == nil || !PER_LEASE_WORKTREES_ENABLED do return st
-	if task.state != .Done && !strings.contains(task.blocked_on_json, `"merge_conflict"`) do return st
+	if task.state != .Done && jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator) != "merge_conflict" do return st
 	evs, eerr := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
 	if eerr.code != .None do return st
 	// The newest merge_snapshot after the Done-making event is the
@@ -420,6 +438,7 @@ git_directories_at :: proc(svc: ^Service, task: domain.Task, before_ms: i64 = 0)
 // caller's UoW rolls back and Done never commits without its snapshot.
 record_merge_snapshot :: proc(svc: ^Service, task: domain.Task) -> domain.Domain_Error {
 	if svc == nil || svc.repo == nil || !PER_LEASE_WORKTREES_ENABLED do return domain.Domain_Error{}
+	if task_is_attention_recommendation(task) do return append_merge_snapshot(svc, task, nil, false)
 	dirs, derr := git_directories_at(svc, task)
 	if derr.code != .None do return derr
 	return append_merge_snapshot(svc, task, dirs[:], false)

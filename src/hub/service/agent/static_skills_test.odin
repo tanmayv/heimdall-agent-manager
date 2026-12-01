@@ -20,6 +20,34 @@ test_static_skills_ham_ctl_reference_content :: proc(t: ^testing.T) {
 	testing.expect(t, found, "STATIC_SKILLS must contain ham-ctl-reference")
 }
 
+// REQ-ASK: guard what agents actually receive, not just the source docs.
+@(test)
+test_prompts_distinguish_user_asks_from_audit_evidence :: proc(t: ^testing.T) {
+	for template in ([]struct{name, content: string}{
+		{"coordinator", domain.TEMPLATE_MD_COORDINATOR},
+		{"worker", domain.TEMPLATE_MD_WORKER},
+		{"soloist", domain.TEMPLATE_MD_SOLOIST},
+		{"reviewer", domain.TEMPLATE_MD_REVIEWER},
+	}) {
+		for phrase in ([]string{"Good ask:", "Bad ask:", "audit"}) {
+			testing.expectf(t, strings.contains(template.content, phrase), "%s must teach %q", template.name, phrase)
+		}
+	}
+	for flag in ([]string{"--plan-file", "--summary", "--headline", "--gist"}) {
+		testing.expectf(t, strings.contains(BOOTSTRAP_AGENTS_TEMPLATE, flag), "planning bootstrap must teach %s", flag)
+	}
+	testing.expect(t, !strings.contains(BOOTSTRAP_AGENTS_TEMPLATE, "as a task comment"))
+	testing.expect(t, strings.contains(domain.TEMPLATE_MD_WORKER, "lease block --waiting-on coordinator"))
+	testing.expect(t, !strings.contains(domain.TEMPLATE_MD_WORKER, "lease block --waiting-on user"))
+	profile :: #load("../../../prompts/bootstrap_profile_guidance.md", string)
+	testing.expect(t, strings.contains(profile, "lease block --waiting-on coordinator"))
+	testing.expect(t, !strings.contains(profile, "lease block --waiting-on user"))
+	ref, _ := find_static_skill("ham-ctl-reference")
+	for flag in ([]string{"--plan-file", "--headline", "--gist", "--option", "--recommended", "--link", "--shot", "--free-text"}) {
+		testing.expectf(t, strings.contains(ref, flag), "ham-ctl-reference must document %s", flag)
+	}
+}
+
 @(test)
 test_static_skills_heimdall_preview_setup_content :: proc(t: ^testing.T) {
 	found := false
@@ -363,4 +391,27 @@ test_prompts_do_not_teach_roles_or_solo_mode :: proc(t: ^testing.T) {
 	// The Soloist is a coordinator: its submit and block delete its lease
 	// (REQ-SCHED-14), so it never holds a waiting claim.
 	testing.expect(t, !strings.contains(strings.to_lower(domain.TEMPLATE_MD_SOLOIST, context.temp_allocator), "waiting claim"), "soloist.md must not teach a waiting claim")
+}
+
+// Plan v7: every prompt that teaches the ask also asks for a short body, or none.
+@(test)
+test_prompts_ask_for_a_short_body :: proc(t: ^testing.T) {
+	profile :: #load("../../../prompts/bootstrap_profile_guidance.md", string)
+	worker_skill, _ := find_static_skill("worker-task-management")
+	coordinator_skill, _ := find_static_skill("coordinator-task-management")
+	reference, _ := find_static_skill("ham-ctl-reference")
+	for prompt in ([]struct{name, content: string}{
+		{"coordinator", domain.TEMPLATE_MD_COORDINATOR}, {"worker", domain.TEMPLATE_MD_WORKER},
+		{"soloist", domain.TEMPLATE_MD_SOLOIST}, {"reviewer", domain.TEMPLATE_MD_REVIEWER},
+		{"worker skill", worker_skill}, {"coordinator skill", coordinator_skill},
+		{"reference", reference}, {"profile guidance", profile},
+	}) {
+		for phrase in ([]string{
+			"--body-file", "when it makes the decision easier: a short list, a small table, or one small Mermaid diagram",
+			"Leave it out when the headline and gist are enough.", "Never repeat the gist; long detail goes in the plan or a linked artifact.",
+		}) {
+			testing.expectf(t, strings.contains(prompt.content, phrase), "%s must say %q", prompt.name, phrase)
+		}
+	}
+	testing.expect(t, strings.contains(BOOTSTRAP_AGENTS_TEMPLATE, "--body-file"))
 }

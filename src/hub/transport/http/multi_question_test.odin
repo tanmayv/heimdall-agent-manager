@@ -439,3 +439,32 @@ test_multi_question_http_history_pagination :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(legacy.body, "msg_c") && strings.contains(legacy.body, "msg_a"), "legacy cursor returns older rows")
 	testing.expect(t, !strings.contains(legacy.body, "msg_d") && !strings.contains(legacy.body, "msg_b"), "legacy cursor excludes boundary timestamp")
 }
+
+@(test)
+test_quick_reply_http_seals_and_replays_exact_source :: proc(t: ^testing.T) {
+	f: MQ_HTTP_Fixture
+	mq_http_open(t, &f, "mq_quick_reply")
+	defer mq_http_base_close(f.base)
+	factory_impl: sqlite.SQLite_Unit_Of_Work_Factory
+	repos := iface.Repositories{content = f.repo, agents = f.base.ag_repo}
+	factory := sqlite.new_unit_of_work_factory(&factory_impl, &f.base.conn, &repos)
+	f.svc.uow_factory = &factory
+	source, saved, err := iface.content_save_message(&f.repo, {
+		message_id = "msg_quick", owner_user_id = domain.User_ID(f.base.owner_user_id), conversation_id = "chat_mq",
+		sender_agent_instance_id = "inst_mq", direction = "agent_to_user", body = mq_http_seal("Use staging?"),
+		created_at = "2026-10-22T10:00:00Z", metadata_json = `{"options":["Staging"]}`,
+	})
+	if !testing.expectf(t, saved, "seed question: %s", err.message) do return
+	plain := mq_http_answer(&f, source.message_id, `{"quick_reply":{"option_id":"0","body":"Staging"}}`)
+	testing.expect_value(t, plain.status, 400)
+	token := mq_http_seal("Staging")
+	raw := fmt.tprintf(`{{"quick_reply":{{"option_id":"0","body":"%s"}}}}`, token)
+	written := mq_http_answer(&f, source.message_id, raw)
+	testing.expect_value(t, written.status, 201)
+	testing.expect(t, strings.contains(written.body, token) && !strings.contains(written.body, "Staging"), "response retains sealed body")
+	retry := mq_http_answer(&f, source.message_id, raw)
+	testing.expect_value(t, retry.status, 200)
+	testing.expect(t, strings.contains(retry.body, `"replayed":true`), "retry does not create another answer")
+	other := mq_http_answer(&f, source.message_id, raw, cid = "chat_other")
+	testing.expect_value(t, other.status, 404)
+}

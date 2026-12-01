@@ -407,8 +407,8 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 	// unavailable process gets the Start agent card.
 	if ctx.has_coordinator && assignee == ctx.coordinator.agent_id {
 		if trigger != .Timer do arm_workspace_mapping(svc, ctx, task, coordinator_placement(ctx), ctx.coordinator.agent_id)
-		if reason := coordinator_unavailable_reason(svc, u, ctx); reason != "" {
-			block_ready_agent_in_uow(svc, u, task, ctx.coordinator.agent_id, coordinator_placement(ctx), reason)
+		if failure := coordinator_unavailable(svc, u, ctx); failure.reason != "" {
+			block_ready_agent_in_uow(svc, u, task, ctx.coordinator.agent_id, coordinator_placement(ctx), failure)
 		}
 		return
 	}
@@ -424,7 +424,7 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 	if pok && trigger != .Timer do arm_workspace_mapping(svc, ctx, task, base, fleet.agent_id)
 	pick := pick_instance(svc, u, ctx, task, fleet, base, pok, placement_restriction(task, fleet, true), domain.LEASE_KIND_WORK, prefer)
 	if !pick.found {
-		if pick.why != "" do block_ready_agent_in_uow(svc, u, task, fleet.agent_id, pick.placement, pick.why)
+		if pick.why.reason != "" do block_ready_agent_in_uow(svc, u, task, fleet.agent_id, pick.placement, pick.why)
 		return
 	}
 	// The chain cap queues the grant silently; a slot frees by an event that
@@ -432,7 +432,7 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 	if chain_cap_refusal(svc, ctx, u, pick.inst, pick.counted, domain.LEASE_KIND_WORK, task) != "" do return
 	inst, placement, ready, why := pick_materialize(svc, u, ctx, fleet, pick, domain.LEASE_KIND_WORK)
 	if !ready {
-		if why != "" do block_ready_agent_in_uow(svc, u, task, fleet.agent_id, placement, why)
+		if why != "" do block_ready_agent_in_uow(svc, u, task, fleet.agent_id, placement, launch_failure(why))
 		return
 	}
 	lease, gok, gerr := grant_in_uow(svc, u, Grant_Request{
@@ -448,17 +448,17 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 	ctx.held[inst.agent_instance_id] = true
 }
 
-// coordinator_unavailable_reason: why the coordinator cannot pull an item
-// assigned to it ("" when it is running or starting, or its bridge is offline
+// coordinator_unavailable: why the coordinator cannot pull an item assigned
+// to it (empty when it is running or starting, or its bridge is offline
 // — the placement snapshot owns bridge absence; no business block).
 @(private = "package")
-coordinator_unavailable_reason :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context) -> string {
-	if !ctx.has_coordinator do return ""
+coordinator_unavailable :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context) -> Launch_Failure {
+	if !ctx.has_coordinator do return {}
 	coord := ctx.coordinator
-	if !bridge_online(svc, coord.bridge_id) do return ""
+	if !bridge_online(svc, coord.bridge_id) do return {}
 	fact := match_process_fact(svc, u, coord, ctx.chain.chain_id)
-	if fact.state == .Alive || (fact.state == .Unknown && fact.reason != .never_started) do return ""
-	return instance_failure_reason(coord)
+	if fact.state == .Alive || (fact.state == .Unknown && fact.reason != .never_started) do return {}
+	return instance_failure(coord)
 }
 
 @(private = "package")
@@ -476,7 +476,8 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	reviewers := required_reviewers(task, task_author_agent(svc, task))
 	if len(reviewers) == 0 do return
 	reviews, _ := iface.taskchain_list_reviews_by_task(svc.repo, task.task_id, task.owner_user_id)
-	failure, failed_agent := "", ""
+	failure: Launch_Failure
+	failed_agent := ""
 	failed_placement: Placement
 	// One review lease per (task, reviewer agent) (REQ-SCHED-6); the gate is a
 	// strict AND over the same agents (gate.odin).
@@ -485,8 +486,8 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 		if review_lease_live_for(ctx, svc, task.task_id, agent_id) do continue
 		// The coordinator pulls a review it owes (REQ-SCHED-13).
 		if ctx.has_coordinator && agent_id == ctx.coordinator.agent_id {
-			if reason := coordinator_unavailable_reason(svc, u, ctx); reason != "" {
-				failure, failed_agent, failed_placement = reason, agent_id, coordinator_placement(ctx)
+			if unavailable := coordinator_unavailable(svc, u, ctx); unavailable.reason != "" {
+				failure, failed_agent, failed_placement = unavailable, agent_id, coordinator_placement(ctx)
 			}
 			continue
 		}
@@ -496,7 +497,7 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 		pick := pick_instance(svc, u, ctx, task, fleet, base, pok, placement_restriction(task, fleet, false), domain.LEASE_KIND_REVIEW, "")
 		if !pick.found {
 			// Capacity and retriable backoff report no reason and simply wait.
-			if pick.why != "" do failure, failed_agent, failed_placement = pick.why, agent_id, pick.placement
+			if pick.why.reason != "" do failure, failed_agent, failed_placement = pick.why, agent_id, pick.placement
 			continue
 		}
 		// A review may take a grace instance's slot; otherwise it waits for a
@@ -505,7 +506,7 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 		if chain_cap_refusal(svc, ctx, u, pick.inst, pick.counted, domain.LEASE_KIND_REVIEW, task, &victim) != "" do continue
 		inst, placement, ready, why := pick_materialize(svc, u, ctx, fleet, pick, domain.LEASE_KIND_REVIEW)
 		if !ready {
-			if why != "" do failure, failed_agent, failed_placement = why, agent_id, placement
+			if why != "" do failure, failed_agent, failed_placement = launch_failure(why), agent_id, placement
 			continue
 		}
 		lease, gok, gerr := grant_in_uow(svc, u, Grant_Request{
@@ -526,7 +527,7 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// Surface it as the work path does (the same Start agent card); the block
 	// takes the task out of the matcher's In_Review scan, so it is raised once.
 	// While another review lease runs, its release rematches and decides then.
-	if failure == "" do return
+	if failure.reason == "" do return
 	for l in ctx.leases do if l.task_id == task.task_id && l.kind == domain.LEASE_KIND_REVIEW do return
 	block_ready_agent_in_uow(svc, u, task, failed_agent, failed_placement, failure)
 }
@@ -543,13 +544,29 @@ review_lease_live_for :: proc(ctx: ^Match_Context, svc: ^Service, task_id: domai
 	return false
 }
 
+// Launch_Failure: why an agent cannot run. `reason` is the block's full text;
+// `error` is the bare error the fix card shows ("" when none was recorded).
+// fix_card.odin reads the leads of these reasons back from older blocks.
+Launch_Failure :: struct {
+	reason, error: string,
+}
+
+// launch_failure: a failure whose whole text is the error.
+launch_failure :: proc(text: string) -> Launch_Failure {
+	return {text, text}
+}
+
 // Keep provider messages readable in both fleet and coordinator recovery cards.
-instance_failure_reason :: proc(inst: domain.Agent_Instance) -> string {
+instance_failure :: proc(inst: domain.Agent_Instance) -> Launch_Failure {
 	reason := fmt.tprintf("instance %s is %s", inst.agent_instance_id, inst.runtime_status)
 	if message := jsonx.extract_string(inst.last_error_json, "message", "", true, context.temp_allocator); message != "" {
-		return fmt.tprintf("%s: %s", reason, message)
+		return {fmt.tprintf("%s: %s", reason, message), message}
 	}
-	return reason
+	return {reason, ""}
+}
+
+instance_failure_reason :: proc(inst: domain.Agent_Instance) -> string {
+	return instance_failure(inst).reason
 }
 
 // ---- instance selection --------------------------------------------------------------
@@ -562,7 +579,7 @@ Pick :: struct {
 	found:      bool,
 	counted:    bool,   // inst already occupies a chain slot (REQ-SCHED-34)
 	jit:        bool,   // no instance can be reused: create one on `placement`
-	why:        string, // Start agent card reason when nothing may be picked
+	why:        Launch_Failure, // Start agent card reason when nothing may be picked
 	reuse_note: string, // why an existing instance was not reused (jit only)
 }
 
@@ -588,17 +605,17 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 		for inst in ctx.instances {
 			if inst.agent_instance_id != claim.holder_instance_id || inst.agent_id != fleet.agent_id do continue
 			placement := placement_on_bridge(ctx, fleet, inst.bridge_id)
-			if restrict != "" && inst.bridge_id != restrict do return {placement = placement, why = "assigned instance is on another bridge"}
+			if restrict != "" && inst.bridge_id != restrict do return {placement = placement, why = launch_failure("assigned instance is on another bridge")}
 			// Its bridge being away or ineligible is queueing reported by the
 			// placement snapshot, checked before the instance (as before reuse).
 			if reason, _ := placement_problem(svc, ctx, placement, true, fleet.agent_id); reason != "" do return {placement = placement}
 			fact := match_process_fact(svc, u, inst, task.chain_id, for_launch = true)
 			if fact.state == .Unknown && fact.reason != .never_started do return {placement = placement}
-			if disposition := agent.failure_disposition_from_process(inst, fact, ctx.now_ms); disposition == .Dead || disposition == .Hold do return {placement = placement, why = instance_failure_reason(inst)}
-			if inst.stopped_by == agent.STOPPED_BY_USER do return {placement = placement, why = "assigned instance was stopped by the user"}
-			if busy, err := iface.agent_runtime_busy(svc.agents, inst.agent_instance_id); busy || err.code != .None do return {placement = placement, why = "assigned instance has a pending runtime action"}
+			if disposition := agent.failure_disposition_from_process(inst, fact, ctx.now_ms); disposition == .Dead || disposition == .Hold do return {placement = placement, why = instance_failure(inst)}
+			if inst.stopped_by == agent.STOPPED_BY_USER do return {placement = placement, why = launch_failure("assigned instance was stopped by the user")}
+			if busy, err := iface.agent_runtime_busy(svc.agents, inst.agent_instance_id); busy || err.code != .None do return {placement = placement, why = launch_failure("assigned instance has a pending runtime action")}
 			if fact.state != .Alive {
-				if problem := instance_runtime_problem(svc, inst); problem != "" do return {placement = placement, why = problem}
+				if problem := instance_runtime_failure(svc, inst); problem.reason != "" do return {placement = placement, why = problem}
 			}
 			if kind == domain.LEASE_KIND_WORK && placement.directory_id != "" && directory_has_work_lease_ctx(ctx, placement.directory_id) do return {placement = placement}
 			return {inst = inst, placement = placement, found = true, counted = instance_slot_counted(svc, ctx, u, inst)}
@@ -635,9 +652,9 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// checked before an unusable instance's card (as before reuse).
 	if !base_ok do return {placement = base}
 	if reason, _ := placement_problem(svc, ctx, base, true, fleet.agent_id); reason != "" do return {placement = base}
-	if scan.failure != "" {
+	if scan.failure.reason != "" {
 		// A stale pinned instance blocks with its own runtime, not the placement's.
-		if scan.have_stale && scan.failure == scan.stale_problem {
+		if scan.have_stale && scan.failure.reason == scan.stale_problem {
 			stale := base
 			stale.bridge_id, stale.provider, stale.model = scan.stale.bridge_id, scan.stale.provider, scan.stale.model
 			stale.provider_profile = domain.profile_effective_id(scan.stale.provider, scan.stale.provider_profile)
@@ -843,6 +860,10 @@ puller_fleet_row :: proc(ctx: ^Match_Context, inst: domain.Agent_Instance, coord
 
 // last_attempt_holder: the holder of the highest-numbered attempt row.
 last_attempt_holder :: proc(svc: ^Service, task: domain.Task) -> string {
+	if svc.repo != nil && svc.repo.latest_attempt_holder != nil {
+		holder, _ := svc.repo.latest_attempt_holder(svc.repo.ctx, task.task_id, task.owner_user_id)
+		return holder
+	}
 	attempts, err := iface.taskchain_list_attempts_by_task(svc.repo, task.task_id, task.owner_user_id)
 	if err.code != .None do return ""
 	best := domain.Task_Attempt{attempt_no = -1}

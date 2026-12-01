@@ -30,7 +30,7 @@ Timer_Kind :: enum {
 	Requirements_Notice, // pending revision/read acknowledgements, rebuilt from durable events
 	Lease_TTL,         // key = lease_id,    armed = expires_at
 	Lease_Hard_Cap,    // key = lease_id,    armed = hard_deadline_at
-	Grant_Unconfirmed, // key = lease_id,    armed = granted_at (+ resend count via events)
+	Grant_Unconfirmed, // key = lease_id,    armed = granted_at (+ resend count via events); prefixed GRANT_BRIDGE_AWAY after one window with its bridge away
 	Idle_Grace,        // key = instance_id, armed = lease.last_beat_at
 	Idle_TTL,          // key = instance_id, armed = "" (release time)
 	Ready_Unclaimed,   // key = task_id,     armed = ready_since
@@ -55,6 +55,9 @@ Timer_Kind :: enum {
 	// holder shows no activity for a window is nudged once, then reported to
 	// the coordinator. Never expires the lease. One pending timer per lease.
 	Lease_Stalled,              // key = lease_id,    armed = "" (activity is re-read on fire)
+	// Recovery_Check (recovery.odin): a system problem may need its automatic
+	// restart, recovery task or escalation. One pending timer per task.
+	Recovery_Check,             // key = task_id,     armed = "" (the task is re-read on fire)
 }
 
 Timer :: struct {
@@ -77,6 +80,7 @@ Timer_Service :: struct {
 LEASE_TTL_SECONDS           :: 15 * 60
 LEASE_HARD_CAP_SECONDS      :: 60 * 60
 GRANT_UNCONFIRMED_SECONDS   :: 180
+GRANT_BRIDGE_AWAY           :: "bridge_away:"
 IDLE_GRACE_SECONDS          :: 5 * 60
 IDLE_TTL_DEFAULT_SECONDS    :: 600
 READY_UNCLAIMED_SECONDS     :: 10 * 60
@@ -114,9 +118,9 @@ timers_arm :: proc(svc: ^Service, kind: Timer_Kind, key: string, due_ms: i64, ar
 		for timer in ts.heap do if timer.kind == kind && timer.key == key && timer.armed == armed && timer.due_ms <= due_ms do return
 	}
 	// Lease_Stalled is armed at grant, confirm, rebuild and by its own fire:
-	// keep exactly one per lease, at the earliest requested due time (a fire
+	// (Recovery_Check: at each block change and by its own fire) keep exactly one per key, at the earliest requested due time (a fire
 	// that finds recent activity re-arms itself for the later window).
-	if kind == .Lease_Stalled {
+	if kind == .Lease_Stalled || kind == .Recovery_Check {
 		for &timer, i in ts.heap do if timer.kind == kind && timer.key == key {
 			if due_ms < timer.due_ms {
 				timer.due_ms = due_ms
@@ -232,7 +236,9 @@ arm_lease_timers :: proc(svc: ^Service, lease: domain.Task_Lease) {
 		}
 	}
 	if lease.phase != domain.LEASE_PHASE_WAITING && lease.confirmed_at == "" {
-		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, to_ms(lease.granted_at) + GRANT_UNCONFIRMED_SECONDS * 1000, lease.granted_at)
+		// A grant counts from now. So does a Hub boot: its bridges have yet to
+		// reconnect and get the wake again, so time spent down proves nothing.
+		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, now_ms(svc.clock) + GRANT_UNCONFIRMED_SECONDS * 1000, lease.granted_at)
 	}
 	arm_lease_stall(svc, lease)
 }
@@ -255,12 +261,13 @@ arm_task_timers :: proc(svc: ^Service, task: domain.Task) {
 	if task.state == .Ready && task.ready_since != "" {
 		timers_arm(svc, .Ready_Unclaimed, string(task.task_id), to_ms(task.ready_since) + READY_UNCLAIMED_SECONDS * 1000, task.ready_since)
 	}
-	if task.blocked_on_json != "" && strings.contains(task.blocked_on_json, `"human"`) {
+	if jsonx.extract_string(task.blocked_on_json, "kind", "", true, context.temp_allocator) == "human" {
 		timers_arm(svc, .Blocked_Realert, string(task.task_id), now_ms(svc.clock) + BLOCKED_REALERT_SECONDS * 1000, task.blocked_on_json)
 	}
 	if task.state == .Done && task.kind == .Task && task.stage_key == "" {
 		timers_arm(svc, .Dependency_Stalled, string(task.task_id), now_ms(svc.clock) + DEPENDENCY_STALLED_SECONDS * 1000, "done")
 	}
+	arm_recovery_check(svc, task)
 	if hold, held := task_hold_object(task.blocked_on_json); held {
 		since := i64(jsonx.extract_int(hold, "since_ms", 0, true))
 		timers_arm(svc, .Hold_Stale, string(task.task_id), max(since + hold_stale_ms(svc), now_ms(svc.clock)), fmt.tprintf("%d", since))
@@ -381,6 +388,7 @@ fire_timer :: proc(svc: ^Service, t: Timer, now_ms: i64, jump_detected: bool) {
 	case .Coordinator_Idle_Completed, .Coordinator_Idle:
 		idle_stop, has_idle_stop = fire_coordinator_idle(svc, t, now_ms)
 		if has_idle_stop do r = .Acted
+	case .Recovery_Check:   r = fire_recovery_check(svc, &u, t)
 	case .Lease_Stalled:    r = fire_lease_stalled(svc, &u, t, now_ms)
 	}
 	if r == .Failed {
@@ -432,9 +440,24 @@ fire_grant_unconfirmed :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result 
 	lease, ok, _ := iface.taskchain_get_lease(svc.repo, t.key)
 	if !ok do return .Noop
 	if lease.phase == domain.LEASE_PHASE_WAITING || lease.confirmed_at != "" do return .Noop
-	if lease.granted_at != t.armed do return .Noop
+	was_away := strings.has_prefix(t.armed, GRANT_BRIDGE_AWAY)
+	if lease.granted_at != strings.trim_prefix(t.armed, GRANT_BRIDGE_AWAY) do return .Noop
 	task, tok, _ := iface.taskchain_get_task(svc.repo, lease.task_id)
 	if !tok do return .Noop
+	next := now_ms(svc.clock) + GRANT_UNCONFIRMED_SECONDS * 1000
+	if !bridge_connected(svc, lease.bridge_id) {
+		// Nothing can be delivered and nothing is known about the holder. Give
+		// the bridge one window to reconnect (its hello re-sends the wake), then
+		// park the ticket on the bridge's absence; the reconnect answers that.
+		if was_away do return dispatch_failed_then_match(svc, u, lease, "the wake was not delivered: its bridge is disconnected")
+		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, next, strings.concatenate({GRANT_BRIDGE_AWAY, lease.granted_at}, context.temp_allocator))
+		return .Noop
+	}
+	if was_away {
+		// The reconnect has just re-sent the wake: a full window to confirm it.
+		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, next, lease.granted_at)
+		return .Noop
+	}
 	if !lease_resent(svc, lease) {
 		// Re-send the wake ONCE (the bridge may have dropped the frame), then
 		// give it another window.
@@ -442,12 +465,17 @@ fire_grant_unconfirmed :: proc(svc: ^Service, u: ^Uow, t: Timer) -> Fire_Result 
 		json_str(&p, "lease_id", lease.lease_id)
 		if _, aok, _ := append_event(svc.repo, svc.clock, task, hub_actor(), EV_LEASE_RESENT, json_end(&p)); !aok do return .Failed
 		effect_wake_lease(svc, u, lease, task)
-		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, now_ms(svc.clock) + GRANT_UNCONFIRMED_SECONDS * 1000, lease.granted_at)
+		timers_arm(svc, .Grant_Unconfirmed, lease.lease_id, next, lease.granted_at)
 		return .Acted
 	}
 	// After one delivery retry, missing startup confirmation is a dispatch
 	// failure. Park it with diagnostics instead of burning work attempts.
-	switch dispatch_failed_in_uow(svc, u, lease, "startup was not confirmed after retrying delivery") {
+	return dispatch_failed_then_match(svc, u, lease, "startup was not confirmed after retrying delivery")
+}
+
+@(private = "file")
+dispatch_failed_then_match :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, failure: string) -> Fire_Result {
+	switch dispatch_failed_in_uow(svc, u, lease, failure) {
 	case .Gone: return .Noop
 	case .Failed: return .Failed
 	case .Expired:
@@ -749,6 +777,7 @@ timer_thread_proc :: proc(t: ^thread.Thread) {
 		drain_instance_terminal_probes(svc)
 		drain_match_probe(svc)
 		drain_coordinator_wakes(svc)
+		drain_recovery_restarts(svc)
 		dbt.scope_end_background()
 		// Per-tick scratch (wake keys, JSON) lives on the temp allocator.
 		free_all(context.temp_allocator)

@@ -178,6 +178,10 @@ parse_args :: proc(config: ^app.Hub_Config) {
 	if v := os.get_env_alloc("HEIMDALL_METRICS_ADDR", context.allocator); v != "" {
 		config.metrics_addr = v
 	}
+	// retention_modes resolves default (dry run) -> env -> flag.
+	if v := os.get_env_alloc("HEIMDALL_RETENTION", context.allocator); v != "" {
+		config.retention_modes = v
+	}
 	// log_push_url resolves default (off) -> env -> flag. Loopback by convention
 	// (VictoriaLogs on 127.0.0.1:9428 in tools/telemetry/hub).
 	if v := os.get_env_alloc("HEIMDALL_LOG_PUSH_URL", context.allocator); v != "" {
@@ -315,6 +319,13 @@ parse_args :: proc(config: ^app.Hub_Config) {
 			config.metrics_addr = strings.clone(os.args[i + 1]); i += 1
 		} else if arg == "--log-push-url" && i + 1 < len(os.args) {
 			config.log_push_url = strings.clone(os.args[i + 1]); i += 1
+		} else if arg == "--retention" {
+			// A missing value must not be dropped: this is also the off switch.
+			if i + 1 >= len(os.args) {
+				fmt.eprintln("--retention requires <policy>=off|dry-run|delete")
+				os.exit(2)
+			}
+			config.retention_modes = strings.clone(os.args[i + 1]); i += 1
 		} else if arg == "--reaper-interval-seconds" && i + 1 < len(os.args) {
 			if parsed, ok := strconv.parse_int(os.args[i + 1]); ok do config.reaper_interval_seconds = int(parsed)
 			i += 1
@@ -361,6 +372,11 @@ parse_args :: proc(config: ^app.Hub_Config) {
 			parsed, ok := app.parse_idle_seconds(os.args[i + 1])
 			if !ok { fmt.eprintln(arg, "must be a nonnegative integer (0 disables)"); os.exit(2) }
 			config.lease_stall_seconds = parsed
+			i += 1
+		} else if arg == "--recovery-tasks" && i + 1 < len(os.args) {
+			parsed, ok := app.parse_bool_setting(os.args[i + 1])
+			if !ok { fmt.eprintln(arg, "must be true or false"); os.exit(2) }
+			config.recovery_tasks = parsed
 			i += 1
 		} else if arg == "--title-nudge-cooldown-seconds" && i + 1 < len(os.args) {
 			if parsed, ok := strconv.parse_int(os.args[i + 1]); ok do config.title_nudge_cooldown_seconds = int(parsed)
@@ -494,6 +510,11 @@ apply_paddle_env :: proc(config: ^app.Hub_Config) {
 // default -> env -> flag (REQ-CIS-1). A malformed value fails loudly rather
 // than silently disabling or shortening the timer.
 apply_coordinator_idle_env :: proc(config: ^app.Hub_Config) {
+	if v := os.get_env_alloc("HEIMDALL_RECOVERY_TASKS", context.temp_allocator); v != "" {
+		parsed, ok := app.parse_bool_setting(v)
+		if !ok { fmt.eprintln("HEIMDALL_RECOVERY_TASKS must be true or false"); os.exit(2) }
+		config.recovery_tasks = parsed
+	}
 	names := [3]string{"HEIMDALL_COORDINATOR_IDLE_COMPLETED_SECONDS", "HEIMDALL_COORDINATOR_IDLE_SECONDS", "HEIMDALL_LEASE_STALL_SECONDS"}
 	targets := [3]^int{&config.coordinator_idle_completed_seconds, &config.coordinator_idle_seconds, &config.lease_stall_seconds}
 	for name, i in names {

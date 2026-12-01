@@ -836,6 +836,18 @@ MIGRATION_282_EXTENSION_VERSION_SYNC :: #load("migrations/282_extension_version_
 
 MIGRATION_283_EXTENSION_VERSION_SYNC :: #load("migrations/283_extension_version_sync_0_5_104.sql", string)
 
+MIGRATION_284_RECOVERY_DEPENDENCIES :: #load("migrations/284_recovery_dependencies.sql", string)
+
+MIGRATION_285_CARDS_SETTLED_INDEX :: #load("migrations/285_cards_settled_index.sql", string)
+
+MIGRATION_286_ATTENTION_PAGE_REVISIONS :: #load("migrations/286_attention_page_revisions.sql", string)
+
+MIGRATION_287_ATTENTION_ASSIGNMENTS :: #load("migrations/287_attention_assignments.sql", string)
+
+MIGRATION_288_LINKED_QUESTIONS :: #load("migrations/288_linked_questions.sql", string)
+
+MIGRATION_289_ATTENTION_REFRESH :: #load("migrations/289_attention_refresh.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1158,6 +1170,12 @@ migration_order :: [?]string {
 	"281_extension_version_sync_0_5_102.sql",
 	"282_extension_version_sync_0_5_103.sql",
 	"283_extension_version_sync_0_5_104.sql",
+	"284_recovery_dependencies.sql",
+	"285_cards_settled_index.sql",
+	"286_attention_page_revisions.sql",
+	"287_attention_assignments.sql",
+	"288_linked_questions.sql",
+	"289_attention_refresh.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1770,6 +1788,12 @@ run_migrations :: proc(
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "283_extension_version_sync_0_5_104.sql" do return strings.clone(MIGRATION_283_EXTENSION_VERSION_SYNC)
+	if name == "284_recovery_dependencies.sql" do return strings.clone(MIGRATION_284_RECOVERY_DEPENDENCIES)
+	if name == "285_cards_settled_index.sql" do return strings.clone(MIGRATION_285_CARDS_SETTLED_INDEX)
+	if name == "286_attention_page_revisions.sql" do return strings.clone(MIGRATION_286_ATTENTION_PAGE_REVISIONS)
+	if name == "287_attention_assignments.sql" do return strings.clone(MIGRATION_287_ATTENTION_ASSIGNMENTS)
+	if name == "288_linked_questions.sql" do return strings.clone(MIGRATION_288_LINKED_QUESTIONS)
+	if name == "289_attention_refresh.sql" do return strings.clone(MIGRATION_289_ATTENTION_REFRESH)
 	if name == "282_extension_version_sync_0_5_103.sql" do return strings.clone(MIGRATION_282_EXTENSION_VERSION_SYNC)
 	if name == "281_extension_version_sync_0_5_102.sql" do return strings.clone(MIGRATION_281_EXTENSION_VERSION_SYNC)
 	if name == "280_extension_version_sync_0_5_101.sql" do return strings.clone(MIGRATION_280_EXTENSION_VERSION_SYNC)

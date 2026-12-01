@@ -379,7 +379,7 @@ test('startup and unknown blockers never offer permission decisions', async () =
 test('ACP pane reuses attention permission cards: Allow/Deny, failure recovery, instance scoping and stop', async () => {
   const { AcpPermissionBlockers } = await import('../src/ui/components/chat/AcpPermissionBlockers.tsx');
   const { Provider } = await import('react-redux');
-  const { createActionScheduler } = await import('../src/ui/services/attention/actionScheduler.ts');
+  const { createHiddenCards } = await import('../src/ui/services/attention/hiddenCards.ts');
   const { hideKey } = await import('../src/ui/components/attention/attentionModel.ts');
   const store = await makeVaultStore();
   const h = await browser();
@@ -391,7 +391,7 @@ test('ACP pane reuses attention permission cards: Allow/Deny, failure recovery, 
     action_refs: { agent_instance_id: instance, blocker_id: id },
   });
   const items = [item('allow'), item('deny'), item('other', 'other-instance'), item('auth', 'i', 'startup')];
-  const scheduler = createActionScheduler({ timers: { now: () => 0, setTimeout: () => 1, clearTimeout: () => {} } });
+  const hiddenCards = createHiddenCards({ timers: { now: () => 0, setTimeout: () => 1 } });
   let fail = true;
   globalThis.fetch = async (input: any, init: any = {}) => {
     const path = new URL(String(input), 'http://localhost').pathname;
@@ -403,7 +403,7 @@ test('ACP pane reuses attention permission cards: Allow/Deny, failure recovery, 
     return response({ items, counts: { total: 4, agent_blocker: 4 } });
   };
   const render = (runtimeStatus = 'running') => h.render(React.createElement(Provider, { store },
-    React.createElement(AcpPermissionBlockers, { agentInstanceId: 'i', visible: true, runtimeStatus, scheduler })));
+    React.createElement(AcpPermissionBlockers, { agentInstanceId: 'i', visible: true, runtimeStatus, hiddenCards })));
   try {
     await render(); await act(tick);
     assert.ok(h.doc.querySelector('[data-debug-id="agent-acp-permission-allow"]'));
@@ -413,7 +413,7 @@ test('ACP pane reuses attention permission cards: Allow/Deny, failure recovery, 
     assert.match(h.doc.body.textContent || '', /pwd/);
     await h.click('attention-blocker-allow-allow');
     assert.equal(h.doc.querySelector('[data-debug-id="agent-acp-permission-allow"]'), null);
-    assert.ok(scheduler.getSnapshot().hidden.has(hideKey(items[0])));
+    assert.ok(hiddenCards.getSnapshot().hidden.has(hideKey(items[0])));
     await h.click('attention-blocker-deny-deny');
     assert.ok(h.doc.querySelector('[data-debug-id="agent-acp-permission-deny"]'), 'a failed decision restores the prompt');
     assert.ok(h.doc.querySelector('[role="alert"]'));
@@ -425,7 +425,7 @@ test('ACP pane reuses attention permission cards: Allow/Deny, failure recovery, 
       { path: '/api/v1/agent-instances/i/blockers/deny/resolve', body: { decision: 'deny' } },
       { path: '/api/v1/agent-instances/i/blockers/deny/resolve', body: { decision: 'deny' } },
     ]);
-    await act(async () => scheduler.unsettle(hideKey(items[0])));
+    await act(async () => hiddenCards.unsettle(hideKey(items[0])));
     await render('stopped');
     assert.equal(h.doc.querySelector('[data-debug-id^="agent-acp-permission-"]'), null);
   } finally {

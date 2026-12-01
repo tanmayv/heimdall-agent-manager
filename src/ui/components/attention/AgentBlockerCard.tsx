@@ -12,31 +12,30 @@ import { Button, Icon } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
 import type { AttentionBlockerItem } from '../../api/endpoints/attention';
 import { useResolveAgentBlockerMutation } from '../../api/endpoints/extension';
-import { attentionScheduler, type ActionScheduler } from '../../services/attention/actionScheduler';
+import { hiddenCards as appHiddenCards, type HiddenCards } from '../../services/attention/hiddenCards';
 import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { summarizePermissionInput } from '../extension/permissionCardModel';
 import type { BlockerDecision } from '../extension/blockersModel';
-import { formatAge, hideKey, isTerminalPromptItem } from './attentionModel';
-import { needLabel } from './actionTrayModel';
+import { hideKey, isTerminalPromptItem } from './attentionModel';
 import { AcpAuthInstructions } from '../chat/AcpAuthInstructions';
 
 /** How long a resolved blocker stays hidden before a still-listed one shows again. */
 export const BLOCKER_RESOLVE_CONFIRM_MS = 15_000;
 
 /** Allow / Deny one blocker: hides it at once, restores it (and returns the error) on failure. */
-export function useResolveBlocker(scheduler: ActionScheduler = attentionScheduler) {
+export function useResolveBlocker(hiddenCards: HiddenCards = appHiddenCards) {
   const [resolve] = useResolveAgentBlockerMutation();
   return useCallback(async (item: AttentionBlockerItem, decision: BlockerDecision): Promise<string> => {
     const key = hideKey(item);
-    scheduler.settle(key);
-    const result: any = await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision });
+    hiddenCards.settle(key);
+    const result: any = await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision, keepalive: true });
     if (result?.error) {
-      scheduler.unsettle(key);
+      hiddenCards.unsettle(key);
       return apiErrorText(result.error, 'Could not send the decision.');
     }
-    scheduler.recheckAfter(key, BLOCKER_RESOLVE_CONFIRM_MS);
+    hiddenCards.recheckAfter(key, BLOCKER_RESOLVE_CONFIRM_MS);
     return '';
-  }, [resolve, scheduler]);
+  }, [resolve, hiddenCards]);
 }
 
 /** The blocked agent's conversation (its terminal tab is one click away there). */
@@ -79,8 +78,8 @@ export function AgentBlockerBody({ item }: { item: AttentionBlockerItem }) {
 }
 
 /** Allow / Deny (permission) or Open terminal (terminal prompt), with the last error. */
-export function AgentBlockerActions({ item, compact = false, scheduler, onDone }: { item: AttentionBlockerItem; compact?: boolean; scheduler?: ActionScheduler; onDone?: (label: string) => void }) {
-  const resolveBlocker = useResolveBlocker(scheduler);
+export function AgentBlockerActions({ item, compact = false, hiddenCards, onDone }: { item: AttentionBlockerItem; compact?: boolean; hiddenCards?: HiddenCards; onDone?: (label: string) => void }) {
+  const resolveBlocker = useResolveBlocker(hiddenCards);
   const [busy, setBusy] = useState<BlockerDecision | null>(null);
   const [error, setError] = useState('');
   const id = item.action_refs.blocker_id;
@@ -119,39 +118,5 @@ export function AgentBlockerActions({ item, compact = false, scheduler, onDone }
       </div>
       {error ? <p role="alert" data-debug-id={`attention-blocker-error-${id}`} className="text-[12px] text-danger">{error}</p> : null}
     </div>
-  );
-}
-
-/** The tray page for one blocker (ActionTaskCard's layout). */
-export function ActionBlockerCard({ item, mobile, now, scheduler }: { item: AttentionBlockerItem; mobile: boolean; now: number; scheduler?: ActionScheduler }) {
-  const agent = item.context.agent_name || 'Agent';
-  const age = formatAge(item.attention_since, now);
-  return (
-    <article
-      data-debug-id={`action-tray-card-${item.details.blocker_kind}`}
-      aria-label={isTerminalPromptItem(item) ? 'Agent waiting for input in its terminal' : 'Agent needs your permission'}
-      className="flex h-full min-h-0 min-w-0 flex-col gap-3"
-    >
-      <header className="min-w-0 space-y-1">
-        <div className="flex min-w-0 items-center gap-2 text-[13px] text-muted">
-          <span aria-hidden="true" className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-neutral-soft text-muted">
-            <Icon name="bot" size={12} />
-          </span>
-          <span data-debug-id="action-tray-card-agent" className="min-w-0 truncate">
-            <span className="font-medium text-primary">{agent}</span>
-            {age ? ` · ${age === 'just now' ? age : `${age} ago`}` : ''}
-          </span>
-        </div>
-        <p data-debug-id="action-tray-card-need" className={`pt-1 text-[12px] font-semibold uppercase tracking-wide text-warning`}>
-          {needLabel(item)}
-        </p>
-      </header>
-      <div data-debug-id="action-tray-card-ask" className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain pr-1">
-        <AgentBlockerBody item={item} />
-      </div>
-      <div className="shrink-0">
-        <AgentBlockerActions item={item} compact scheduler={scheduler} />
-      </div>
-    </article>
   );
 }

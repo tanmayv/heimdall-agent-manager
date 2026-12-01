@@ -1176,7 +1176,6 @@ ctl_agentmode_action_create_params :: proc(args: []string, tokens: []string = ni
 	if sr := option_value(args, "--source-refs", ""); sr != "" do append(&fields, json_kv_raw("source_refs", sr))
 	if g := option_value(args, "--guard", ""); g != "" do append(&fields, json_kv_raw("guard", g))
 	if s := option_value(args, "--status", ""); s != "" do append(&fields, json_kv("status", s))
-	if su := option_value(args, "--snooze-until", ""); su != "" do append(&fields, json_kv("snooze_until", su))
 	if ttl := option_value(args, "--ttl-at", ""); ttl != "" do append(&fields, json_kv("ttl_at", ttl))
 	return json_object_from_slice(fields[:]), true
 }
@@ -1245,7 +1244,6 @@ ctl_agentmode_cards_create_params :: proc(title: string, args: []string) -> stri
 	if ops := option_value(args, "--operations", ""); ops != "" do append(&fields, json_kv_raw("operations", ops))
 	if g := option_value(args, "--guard", ""); g != "" do append(&fields, json_kv_raw("guard", g))
 	if s := option_value(args, "--status", ""); s != "" do append(&fields, json_kv("status", s))
-	if su := option_value(args, "--snooze-until", ""); su != "" do append(&fields, json_kv("snooze_until", su))
 	if ttl := option_value(args, "--ttl-at", ""); ttl != "" do append(&fields, json_kv("ttl_at", ttl))
 	return json_object_from_slice(fields[:])
 }
@@ -1330,9 +1328,6 @@ render_human_card :: proc(body: string) {
 	project_id := ""
 	if s, ok := card_obj["project_id"].(json.String); ok do project_id = string(s)
 
-	snooze_until := ""
-	if s, ok := card_obj["snooze_until"].(json.String); ok do snooze_until = string(s)
-
 	ttl_at := ""
 	if s, ok := card_obj["ttl_at"].(json.String); ok do ttl_at = string(s)
 
@@ -1349,7 +1344,6 @@ render_human_card :: proc(body: string) {
 		fmt.printfln("Confidence: %.2f", confidence)
 	}
 	if project_id != "" do fmt.printfln("Project:    %s", project_id)
-	if snooze_until != "" do fmt.printfln("Snoozed:    %s", snooze_until)
 	if ttl_at != "" do fmt.printfln("TTL:        %s", ttl_at)
 	if rationale != "" do fmt.printfln("Rationale:  %s", rationale)
 
@@ -2472,10 +2466,10 @@ print_help_cards :: proc() {
 	fmt.println("      [--rationale <t>] [--scope <project|global>] [--provider <p>]")
 	fmt.println("      [--confidence <float>] [--project <id>] [--source-refs <json>]")
 	fmt.println("      [--operations <json>] [--guard <json>]")
-	fmt.println("  discard <card-id>                   Discard a card without executing operations.")
+	fmt.println("  discard <card-id>                   Withdraw an action card you created (no operations run).")
 	fmt.println("  accept  <card-id>                   Accept card and atomically execute all operations.")
 	fmt.println("")
-	fmt.println("  (agent mode has no reject/snooze — those are hub/user mode only.)")
+	fmt.println("  (agent mode has no reject: that is hub/user mode only.)")
 	fmt.println("")
 	fmt.println("OPERATIONS  (a card's operation types; each carries a human `label` shown in the dashboard)")
 	fmt.println("  task.review             Post your review verdict on a task. args: task_id, attempt_no,")
@@ -2561,6 +2555,10 @@ print_help_lease :: proc() {
 	fmt.println("                             --skip-verify, --skip-verify-reason and --auto flags are ignored")
 	fmt.println("                             with a warning.")
 	fmt.println("                             Changed requirements require --lease <id> --requirements-revision <n>.")
+	fmt.println("                             User approval needs --headline and at least one --gist line.")
+	fmt.println("                             Keep audit evidence in --summary, separate from the ask.")
+	fmt.println("                             Submit-only: --link <label=ref> and --shot <artifact-id> (repeatable),")
+	fmt.println("                             --plan-file <md> for the plan on this attempt. Resubmit if it changes.")
 	fmt.println("                             The bridge attaches your repo state (head, dirty, files).")
 	fmt.println("  handoff --summary <s> [handoff flags]")
 	fmt.println("                             Stop without finishing; the task returns to ready with your handoff")
@@ -2569,8 +2567,19 @@ print_help_lease :: proc() {
 	fmt.println("                             Hand the current task off (summary kept, attempt not")
 	fmt.println("                             counted) and take <task_id> (must be ready) in one step; on 409")
 	fmt.println("                             nothing changed and you still hold the current task.")
-	fmt.println("  block --waiting-on <kind> --reason <text> [--ref <id>] [--summary <s>]")
-	fmt.println("                             Park the task on something external (kind: user|task|…); ownership waits.")
+	fmt.println("  block --waiting-on <kind> --reason <text> [--ref <id>] [--summary <s>] [--source-message-id <id>]")
+	fmt.println("                             Park the task (kind: user|coordinator|task|…); ownership waits.")
+	fmt.println("                             Workers route decision blocks to coordinator. Only the coordinator")
+	fmt.println("                             or work with no coordinator blocks on user.")
+	fmt.println("                             User blocks need --headline, --gist and --option unless --free-text.")
+	fmt.println("  Ask flags: --headline <text>, --gist <line> (repeat), --option <id=label> (repeat),")
+	fmt.println("  --recommended <option-id>. For a hint, give --option a JSON object with id, label and hint.")
+	fmt.println("  Do not put Hub IDs or commit hashes in display text.")
+	fmt.println("  --body-file <md>: optional short Markdown body (800 characters), plus at most one")
+	fmt.println("  mermaid diagram (1000 characters). Use Markdown in the body when it makes the decision")
+	fmt.println("  easier: a short list, a small table, or one small Mermaid diagram for a flow or a")
+	fmt.println("  before/after. Leave it out when the headline and gist are enough. Never repeat the gist;")
+	fmt.println("  long detail goes in the plan or a linked artifact.")
 	fmt.println("")
 	fmt.println("  Handoff flags: --decision <text> and --dead-end <text> (repeat for each item) and --next-steps <s>,")
 	fmt.println("  or --handoff-file <json> instead. Decisions and dead ends reach every task that waits for this one")
@@ -2586,9 +2595,12 @@ print_help_lease :: proc() {
 	fmt.println("  ham-ctl lease heartbeat --note \"tests green, writing docs\"")
 	fmt.println("  ham-ctl lease submit --summary \"implemented X; odin test src/ctl: 42/42 pass\" --artifacts-file artifacts.json")
 	fmt.println("  ham-ctl lease submit --summary \"rotation done\" --decision \"sha256 for token hashes\" --dead-end \"bcrypt: too slow per request\"")
+	fmt.println("  ham-ctl lease submit --summary \"Checked rollout constraints\" --plan-file plan.md --headline \"Approve the staged rollout\" --gist \"A small group gets access first.\"")
+	fmt.println("  ham-ctl lease block --waiting-on coordinator --reason \"Confirm which datasets may be used\"")
 	fmt.println("  ham-ctl lease handoff --summary \"half done\" --next-steps \"wire the CLI flag; add tests\"")
 	fmt.println("  ham-ctl lease switch task_123 --summary \"paused after the parser\" --next-steps \"finish the printer\"")
-	fmt.println("  ham-ctl lease block --waiting-on user --reason \"need the staging credentials\"")
+	fmt.println("  ham-ctl lease submit --summary \"Compared both rollouts\" --headline \"Approve the staged rollout\" --gist \"A small group gets access first.\" --body-file rollout.md")
+	fmt.println("  ham-ctl lease block --waiting-on user --reason \"need a target\" --headline \"Where should this run?\" --gist \"Choose an environment\" --option stage=Staging --option prod=Production")
 }
 
 // Request builders use the command scratch allocator: request body/path storage

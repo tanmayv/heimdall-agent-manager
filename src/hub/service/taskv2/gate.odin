@@ -195,13 +195,19 @@ user_attention :: proc(svc: ^Service, task: domain.Task) -> (kind: User_Attentio
 	if task.state == .In_Review && awaits_user_review(svc, task) {
 		return .Review, ("gate" if task.kind == .Gate else "review")
 	}
-	if ok, b := blocked_on_user(task); ok do return .Blocked, b
+	if ok, b := blocked_on_user(task); ok && !recovery_hides_block(svc, task) do return .Blocked, b
 	return .None, ""
 }
 
 awaits_user_review :: proc(svc: ^Service, task: domain.Task) -> bool {
 	if svc == nil || task.state != .In_Review do return false
-	reviews, rerr := iface.taskchain_list_reviews_by_task(svc.repo, task.task_id, task.owner_user_id)
+	reviews: []domain.Task_Review
+	rerr: domain.Domain_Error
+	if svc.repo.list_reviews_by_attempt != nil {
+		reviews, rerr = svc.repo.list_reviews_by_attempt(svc.repo.ctx, task.task_id, task.owner_user_id, task.attempt_no)
+	} else {
+		reviews, rerr = iface.taskchain_list_reviews_by_task(svc.repo, task.task_id, task.owner_user_id)
+	}
 	if rerr.code != .None do return false
 	for r in reviews {
 		if r.attempt_no != task.attempt_no do continue
@@ -222,7 +228,10 @@ awaits_user_review :: proc(svc: ^Service, task: domain.Task) -> bool {
 blocked_on_user :: proc(task: domain.Task) -> (bool, string) {
 	raw := task.blocked_on_json
 	if len(raw) == 0 || domain.task_state_is_terminal(task.state) do return false, ""
-	if jsonx.extract_string(raw, "kind", "", true, context.temp_allocator) == "task" do return false, ""
+	kind := jsonx.extract_string(raw, "kind", "", true, context.temp_allocator)
+	if kind == "task" || kind == "coordinator" do return false, ""
+	// Waiting on its recovery task: the coordinator has it, not the user (A4).
+	if is_recovery_block(raw) do return false, ""
 	if is_agent_not_running_block(raw) do return true, "agent_not_running"
 	// A hold is an operator pause (coordinator/owner), not a question for the
 	// user, and task_answer refuses a held task: only a nested
@@ -232,7 +241,7 @@ blocked_on_user :: proc(task: domain.Task) -> (bool, string) {
 	reason := jsonx.extract_string(raw, "reason", "", true, context.temp_allocator)
 	switch reason {
 	case "paused_before_v2": return false, ""
-	case "merge_conflict", "budget_exhausted", "oscillation": return true, reason
+	case "merge_conflict", "budget_exhausted", "oscillation", RECOVERY_ESCALATED: return true, reason
 	}
 	return true, "question"
 }
