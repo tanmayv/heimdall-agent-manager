@@ -417,6 +417,7 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	if mutations {
 		mcp_task_test_mutations(t,g,h,headers,view,model)
 		mcp_task_test_reasons(t,g,h,headers,view,model,lease_b.task_id)
+		mcp_task_test_dependencies(t,g,h,headers,view,model)
 	}
 }
 

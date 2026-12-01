@@ -46,10 +46,8 @@ control_read_tasks :: proc(s:^Control_Service,owner,name:string,args:Control_Arg
 		if rerr.code!=.None do return {},"request_failed"
 		r:=make(json.Array,0,len(reviews),context.temp_allocator)
 		for review in reviews do if review.attempt_no==task.attempt_no do append(&r,json.Object{"verdict"=json.String(review.verdict),"role"=json.String(review.role),"reviewer_kind"=json.String(review.reviewer_kind),"reviewer_agent_id"=json.String(review.reviewer_agent_id),"reviewer_instance_id"=json.String(review.reviewer_instance_id),"created_at"=json.String(review.created_at),"attempt_no"=json.Integer(review.attempt_no)})
-		deps,derr:=iface.taskchain_list_dependencies_by_chain(s.chains.repo,task.chain_id,task.owner_user_id)
-		if derr.code!=.None do return {},"request_failed"
-		d:=make(json.Array,0,len(deps),context.temp_allocator)
-		for dep in deps do if dep.task_id==task.task_id do append(&d,json.String(dep.depends_on_task_id))
+		d,deps_ok:=control_task_depends_on(s,task)
+		if !deps_ok do return {},"request_failed"
 		row:=json.Object{"owner_user_id"=json.String(owner),"task_id"=json.String(task.task_id),"chain_id"=json.String(task.chain_id),"title"=json.String(task.title),"description"=json.String(task.description),"state"=json.String(domain.task_state_string(task.state)),"kind"=json.String(domain.task_kind_string(task.kind)),"attempt_no"=json.Integer(task.attempt_no),"requires_user_approval"=json.Boolean(task.requires_user_approval),"reviews"=r,"bridge_id"=json.String(task.bridge_id),"depends_on"=d,"publish_state"=json.String("published" if task.publish_state==.Published else "draft"),"priority"=json.String(domain.task_priority_string(task.priority)),"updated_at"=json.String(task.updated_at)}
 		if name=="tasks.get" {
             raw, req_err := tv2.requirements_projection_json(s.chains.repo,task)

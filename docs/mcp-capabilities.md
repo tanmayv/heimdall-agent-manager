@@ -492,6 +492,13 @@ supports canonical `state` and durable `assignee_agent_id` filters before stable
 keyset pagination (up to 100 tasks). Cursors bind the owner, chain and filters.
 Create/update accept native priorities `p0`, `p1` and `p2`.
 
+`depends_on` in `tasks.get` and `tasks.list` is the task's active dependencies on
+other tasks, each ID once, whether set through MCP, the native API, a workflow or
+hub recovery.
+A prerequisite workflow run has no task ID and is not listed, but counts in the
+`revision`. `tasks.update` with `depends_on` replaces the dependencies on tasks;
+`[]` clears them.
+
 `reviewers` takes owned durable agent IDs and the literal `user`, the connected
 user's approval. As in the native API, listing `user` turns `requires_user_approval`
 on, and removing it turns that off unless the same call sets it. Any other entry that
@@ -533,9 +540,10 @@ new grant: it does not authorize replaying the old grant's receipts.
 `tasks.update` and `tasks.control` require `expected_revision` from `tasks.get`.
 `chains.configure` requires `expected_revision` from the chain's
 `configuration_revision`. Revisions cover complete stored native records and
-relevant dependencies/fleet configuration, including same-timestamp native
-edits. A conflict requires a fresh read and a new intentional request ID; an
-identical successful retry is resolved before checking its now-old revision.
+fleet configuration, and a task's revision also its own active dependencies,
+including same-timestamp native edits. A conflict requires a fresh read and a
+new intentional request ID; an identical successful retry is resolved before
+checking its now-old revision.
 
 Prose is sealed under the verified current epoch, including goals, acceptance
 items, comments and control reasons. Device/browser jobs bind the exact tool
