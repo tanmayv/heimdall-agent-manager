@@ -308,6 +308,12 @@ form_encode :: proc(value: string, allocator := context.temp_allocator) -> strin
 	return strings.to_string(b)
 }
 
+// trim_ows removes what browsers and HTTP call whitespace around a header value or cookie: SP and HTAB.
+// Unicode spaces are part of a cookie's name: a page may set "<U+2000>__Host-x" for the parent domain.
+trim_ows :: proc(text: string) -> string {
+	return strings.trim(text, " \t")
+}
+
 // cookie_value returns the value of cookie `name` across all Cookie headers.
 // A name that appears more than once is treated as absent: ambiguous cookies
 // (e.g. one injected by a sibling origin) never authenticate.
@@ -325,7 +331,7 @@ cookie_value :: proc(headers: []contracts.HTTP_Header, name: string) -> (string,
 			} else {
 				rest = ""
 			}
-			part = strings.trim_space(part)
+			part = trim_ows(part)
 			eq := strings.index_byte(part, '=')
 			if eq < 0 do continue
 			if part[:eq] == name {

@@ -69,8 +69,8 @@ test_rebased_upgrade_from_main_tip_applies_104_and_105 :: proc(t: ^testing.T) {
 	if !testing.expect(t, user_ok, "seed user") do return
 	shell_impl: Shell_Session_Repo_SQLite
 	_ = new_shell_session_repository(&shell_impl, &conn)
-	saved, _ := shell_session_upsert_sqlite(&shell_impl, domain.Shell_Session{session_id = "sh_rmo", owner_user_id = RMO_OWNER,
-		bridge_id = "bridge_rmo", kind = "server", status = "running", cmd = "true", started_at = RMO_NOW, created_at = RMO_NOW})
+	// Raw SQL: the repository writes columns that newer migrations add.
+	saved := exec(&conn, "INSERT INTO shell_sessions (session_id, owner_user_id, bridge_id, kind, status, cmd, started_at, created_at) VALUES ('sh_rmo', '" + RMO_OWNER + "', 'bridge_rmo', 'server', 'running', 'true', '" + RMO_NOW + "', '" + RMO_NOW + "');")
 	if !testing.expect(t, saved, "seed shell row") do return
 
 	mig_ok, _ = run_migrations(&conn)
@@ -122,6 +122,7 @@ test_rebased_migration_numbers_after_102_are_unique :: proc(t: ^testing.T) {
 		// ledger is keyed by name, so both keep their applied identity.
 		if name == "272_bot_channel_conversion_sources.sql" do continue
 		if name == "pipeline_001_deliveries.sql" || name == "pipeline_002_read_ack.sql" || name == "acp_delivery_001_input_deliveries.sql" do continue
+		if name == "apps_001.sql" || name == "apps_002_grants.sql" || name == "apps_003_session_run.sql" || name == "apps_004_runtime.sql" || name == "apps_005_newest_version.sql" || name == "apps_005_secrets.sql" || name == "apps_006_links.sql" do continue
 		if name == "webhooks_002_dedupe_header.sql" || name == "webhooks_001.sql" || name == "actions_011_prompt_expiry.sql" || name == "events_009_incremental_inbox.sql" || name == "actions_010_agent_automation_audit.sql" || name == "actions_007_filter_tree.sql" || name == "events_008_state_heads.sql" || name == "actions_009_batch_history.sql" || name == "actions_008_target_batches.sql" || name == "events_007_entity_versions.sql" || name == "actions_006_template_vars.sql" || name == "actions_001_reset.sql" || name == "actions_002_lookup_indexes.sql" || name == "actions_003_history_performance.sql" || name == "actions_004_bot_activity.sql" || name == "actions_005_settle.sql" || name == "agents_001_start_ref.sql" || name == "native_001_oidc_identities.sql" || name == "whatsapp_001_invite_only.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "bots_web_003_action_refs.sql" || name == "coordinator_idle_001_user_activity.sql" || name == "coordinator_idle_002_stop_reason.sql" do continue
 		if strings.has_prefix(name, "events_") {
 			if !testing.expectf(t, len(name) > 10, "%s has an events sequence", name) do continue

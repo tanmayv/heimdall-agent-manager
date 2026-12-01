@@ -39,6 +39,12 @@ Groups:
 - [fleet-management.md](fleet-management.md): shared bridge runtime defaults/agent overrides, Apply/preview/status/retry, Home Fleet and chain staffing compatibility.
 - [fleet-management-verification.md](fleet-management-verification.md): integrated Fleet requirement coverage, removal audit and verification limits.
 - [multi-question-messages.md](multi-question-messages.md): version 1 multi-question message form and the agent CLI JSON format.
+- [app-grants.md](app-grants.md): standing app grants (Apps & Scripts): sending, storing, commits and limits.
+- [app-runs.md](app-runs.md): app and script runs: intent and reconciler, health and restarts, script inputs, limits.
+- [apps-api.md](apps-api.md): Apps & Scripts REST API and `ham-ctl app`: access, routes, versions and update detection, grants.
+- [app-gateway.md](app-gateway.md): the app gateway: hosts and labels, sign-in, what reaches an app, isolation from the Hub.
+- [app-links.md](app-links.md): secret links to apps: rules, limits, API, agent requests
+- [app-data.md](app-data.md): app secrets (sealed, versioned, reused by reference) and volumes (pinned, one writer, deletion).
 - [html-bundle-artifacts.md](html-bundle-artifacts.md): publishing multi-page static HTML bundles as artifacts and viewing them in an isolated iframe.
 - [quoted-context.md](quoted-context.md): the Quote feature that attaches selected message text to a coordinator message.
 

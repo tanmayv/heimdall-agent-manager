@@ -1,5 +1,6 @@
 package app
 
+import apps_service "odin_test:hub/service/apps"
 import webhooks "odin_test:hub/service/webhooks"
 
 import "core:fmt"
@@ -62,6 +63,10 @@ App_Graph :: struct {
 	event_inbox_handlers: http.Event_Inbox_Handlers,
 	sqlite_event_outbox: sqlite.Event_Outbox_Repo_SQLite,
  sqlite_webhooks: sqlite.Event_Webhook_Repo_SQLite,
+	sqlite_apps: sqlite.App_Repo_SQLite,
+	apps: apps_service.Service,
+	app_handlers: http.App_Handlers,
+	app_gateway: http.App_Gateway,
  webhooks: webhooks.Service,
  webhook_handlers: http.Event_Webhook_Handlers,
 	sqlite_event_subscriptions: sqlite.Event_Subscription_Repo_SQLite,
@@ -357,6 +362,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.billing = billing_service.Service{repo = &graph.billing_repo, clock = &graph.clock, config = billing_config}
 	graph.billing_handlers = http.Billing_Handlers{auth = &graph.auth, billing = &graph.billing, ui_origin = config.ui_origin}
 
+	graph.repos.apps = sqlite.new_app_repository(&graph.sqlite_apps, &graph.db)
 	graph.repos.webhooks = sqlite.new_event_webhook_repository(&graph.sqlite_webhooks,&graph.db)
  graph.repos.event_outbox = sqlite.new_event_outbox_repository(&graph.sqlite_event_outbox, &graph.db)
 	graph.repos.event_subscriptions = sqlite.new_event_subscription_repository(&graph.sqlite_event_subscriptions, &graph.db)
@@ -589,6 +595,21 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.shell_session_service.entitlements = billing_service.entitlement_lookup(&graph.billing)
 	shell_session_svc.shell_metrics_set_service(&graph.shell_session_service)
 	graph.shell_session_service.live_agents = &graph.agents
+	graph.shell_session_service.bridges = &graph.repos.bridges
+	graph.apps = apps_service.Service{
+		factory = &graph.uow_factory, clock = &graph.clock, ids = &graph.ids,
+		machine = apps_service.machine_over_shells(&graph.shell_session_service),
+		enabled_ctx = &graph.experiment_repo,
+		enabled = proc(ctx: rawptr, owner: domain.User_ID) -> bool {
+			return http.experiment_gate_error((^iface.Experiment_Repository)(ctx), string(owner), domain.APPS_EXPERIMENT_KEY).code == .None
+		},
+		changed_ctx = &graph.event_bus,
+		changed = proc(ctx: rawptr, owner: domain.User_ID, app_id: domain.App_ID) {
+			events.publish_resource_changed((^events.User_Event_Bus)(ctx), string(owner), "app", string(app_id), "updated", "{}")
+		},
+	}
+	graph.app_handlers = http.App_Handlers{auth = &graph.auth, apps = &graph.apps, shells = &graph.shell_session_service, experiments = &graph.experiment_repo, hosts = config.app_hosts}
+	graph.app_gateway = http.App_Gateway{apps = &graph.apps, tunnels = &graph.shell_session_stream_handlers, hosts = config.app_hosts, trusted_cidrs = config.app_forwarded_for_trusted_cidrs}
 	// REQ-SHELL-9 trigger A: a closed chain reaps its servers. Assigned HERE, after the
 	// shell-session service is constructed, rather than next to the other two taskchain
 	// dependencies at their construction above — graph.taskchains is built before this
@@ -734,6 +755,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// Agent blockers change the 'Needs you' deck too (kind agent_blocker).
 	graph.agents.blockers.attention = &graph.attention_events
 	graph.cards.card_changed = card_service.Card_Changed_Hook{ctx = rawptr(&graph.attention_events), changed = attention_card_changed, version = attention_card_version}
+	graph.cards.app_links = card_service.App_Link_Hook{ctx = rawptr(&graph.app_handlers), create = http.app_link_create_for_card}
 	graph.cards.message_created = content_service.Message_Created_Hook{ctx = rawptr(graph), created = service_message_created}
 	graph.experiment_handlers = http.Experiment_Rest_Handlers{auth = &graph.auth, repo = &graph.experiment_repo, clock = &graph.clock}
 	graph.lsp_server_config_handlers = http.Lsp_Server_Config_Rest_Handlers{auth = &graph.auth, repo = &graph.lsp_server_config_repo, clock = &graph.clock, ids = &graph.ids}
@@ -1243,6 +1265,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	// POST /api/v1/bridges/enroll (the token-for-credential exchange).
 	// Enrollment is browser-approved only; see the /api/v1/device/* routes.
 	http.router_add_secure_forms(&graph.router, &graph.bridge_handlers)
+	http.router_add_apps(&graph.router, &graph.app_handlers)
+	http.router_add(&graph.router, "GET", http.APP_AUTH_START_PATH, rawptr(&graph.app_gateway), http.app_auth_start_handler)
 	http.router_add_streams(&graph.router, &graph.bridge_handlers, &graph.user_handlers.ws_tickets)
 	http.router_add_upgrade(&graph.router, "GET", "/api/v1/bridge-ws", rawptr(&graph.bridge_handlers), http.bridge_ws_upgrade_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/agent-instances/*/bootstrap", rawptr(&graph.bridge_handlers), http.bridge_instance_bootstrap_handler)

@@ -671,6 +671,79 @@ curl -sI -H 'Accept-Encoding: gzip' "https://hub.example.com/$js" | grep -iE 'co
 # expect: content-encoding: gzip (or br/zstd) and cache-control: ... immutable
 ```
 
+### 1.6c App hosts (optional; needed to open apps)
+
+Apps (the `apps` experiment) each get their own host, for example `https://k3mpq7xz-app.example.com/`. Without this
+setting apps run, but nobody can open them, and the hub says so at startup.
+
+```bash
+ham-hub ... \
+  --ui-origin      https://hub.example.com \
+  --preview-origin https://hub-preview.example.com \
+  --app-origin     'https://*-app.example.com' \
+  --forwarded-for-trusted-cidr 127.0.0.1/32      # the proxy; * above is the app's label: 8 letters and digits, made by the hub
+```
+
+The `*` comes first and is followed by `-` or `.` and a domain, so every app host is **one DNS label** below it. The hub
+refuses to start when the pattern is not `https://`, when `--ui-origin` is empty, or when the pattern covers the host of
+the UI, the preview origin, the identity provider or a pairing origin (`https://*.example.com` would). A host that fits
+the pattern is only ever answered by the app gateway; without an app it is 404. How it works, and what reaches an app:
+[docs/app-gateway.md](docs/app-gateway.md).
+
+**Requirements**
+
+1. **Wildcard DNS.** DNS has no `*-app` wildcards: create `*.example.com` pointing at the reverse proxy. Records that
+   exist, such as `hub.example.com`, keep precedence. The wildcard makes every other name reach the proxy too, so give
+   the proxy a default host that answers 404. To avoid that, use a zone of its own: `*.apps.example.com` with
+   `--app-origin 'https://*.apps.example.com'`.
+2. **Wildcard certificate** for the same name: `*.example.com`, or `*.apps.example.com` (a wildcard covers one label, so
+   `*.example.com` does not cover that one). Wildcards need a DNS-01 challenge.
+3. **Reverse proxy:** forward only hosts of the form `<8 characters>-app.example.com`, every path and method, to the
+   **hub API listener**. Keep `Host` (the hub dispatches on it) and `Origin`, allow WebSocket upgrades and turn response
+   buffering off. No UI or static layer, no forward-auth: the hub signs the owner in itself.
+   Set `X-Forwarded-For` to the client's address, **replacing** what the client sent, and name the proxy with
+   `--forwarded-for-trusted-cidr` (the proxy's address as the hub sees it). App hosts do not use that setting's default: without it the header is
+   ignored there, and all visitors share one set of rate limits.
+4. **A tunnel or CDN in front** must accept the wildcard host and its certificate, and must not cache.
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name ~^[a-z2-9]{8}-app\.example\.com$;
+  # ssl_certificate for *.example.com
+  location / {
+    proxy_pass http://127.0.0.1:8081;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;     # not $proxy_add_x_forwarded_for: visitors choose that
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;   # the usual map of $http_upgrade
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+    client_max_body_size 50m;
+  }
+}
+```
+
+**Same-site notes.** When app hosts share the hub's registrable domain, a browser sends the owner's hub cookies along
+with requests an app's code makes to the hub, and an app may set cookies for the whole domain.
+
+- The hub's, the preview's and the apps' own cookies are `__Host-` cookies: no other host can read or replace them. The
+  hub refuses every request and WebSocket whose `Origin` is an app host, and its CSRF guard refuses the rest. Keep
+  `--ui-origin` right and do not let the proxy drop `Origin` or `Sec-Fetch-*`.
+- Other services on the domain need the same care: an app's code can send requests to `auth.example.com` or `nas.example.com`
+  with the viewer's cookies. Use `__Host-` or host-only cookies and CSRF protection there.
+- A separate domain for apps removes all of this. Prefer it when you can, as with a hub on `hub.example.com` and
+  `--app-origin 'https://*-app.example-apps.net'`. Sign-in works the same.
+
+Check:
+
+```bash
+curl -sI https://abcdefgh-app.example.com/            # 404 from the hub, no Hub JSON
+curl -s  https://abcdefgh-app.example.com/api/v1/me   # 404
+# A real app host, signed out, in a browser: hub sign-in, then back to the app.
+```
+
 ### 1.7 Single-user / VPN setup with dev-proxy (no TLS cert required)
 
 > **When to use this:** You are the only user, the hub is reachable only through a

@@ -26,4 +26,9 @@ acp_adapter_lock_acquire :: proc(path: string) -> (ACP_Adapter_Lock, ACP_Adapter
     return {fd}, .Acquired
 }
 
-acp_adapter_lock_release :: proc(lock: ACP_Adapter_Lock) { posix.close(lock.fd) }
+// Unlock explicitly: a child forked on another thread holds a copy of the descriptor until it
+// execs, and closing only ours would keep the lock busy for that moment.
+acp_adapter_lock_release :: proc(lock: ACP_Adapter_Lock) {
+    acp_adapter_flock(c.int(lock.fd), 8) // LOCK_UN
+    posix.close(lock.fd)
+}

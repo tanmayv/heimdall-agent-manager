@@ -61,6 +61,13 @@ main :: proc() {
 	}
 	config.preview_origin = normalized_preview_origin
 	fmt.eprintln(app.preview_legacy_path_notice(config.preview_origin, config.preview_legacy_path))
+	app_hosts, app_hosts_ok, app_hosts_error := app.parse_app_origin(config)
+	if !app_hosts_ok {
+		fmt.eprintln(app_hosts_error)
+		os.exit(2)
+	}
+	config.app_hosts = app_hosts
+	fmt.eprintln(app.app_origin_notice(config.app_hosts))
 	pairing_origins, pairing_ok, pairing_error := app.parse_pairing_hub_origins(config.pairing_hub_origins)
 	if !pairing_ok {
 		fmt.eprintln(pairing_error)
@@ -237,9 +244,7 @@ parse_args :: proc(config: ^app.Hub_Config) {
 			fmt.eprintfln("ham-hub: %s was removed: users authenticate only with OIDC (see --oidc-* / HAM_OIDC_*). For client-IP resolution behind a proxy use --forwarded-for-trusted-cidr.", arg)
 			os.exit(2)
 		} else if arg == "--forwarded-for-trusted-cidr" && i + 1 < len(os.args) {
-			cidrs := make([]string, 1)
-			cidrs[0] = strings.clone(os.args[i + 1])
-			config.forwarded_for_trusted_cidrs = cidrs
+			app.set_forwarded_for_trusted_cidr(config, os.args[i + 1])
 			i += 1
 		} else if arg == "--mcp-oauth-spike" {
 			config.mcp_oauth_spike = true
@@ -293,6 +298,8 @@ parse_args :: proc(config: ^app.Hub_Config) {
 			config.ui_origin = strings.clone(os.args[i + 1]); i += 1
 		} else if arg == "--preview-origin" && i + 1 < len(os.args) {
 			config.preview_origin = strings.clone(os.args[i + 1]); i += 1
+		} else if arg == "--app-origin" && i + 1 < len(os.args) {
+			config.app_origin = strings.clone(os.args[i + 1]); i += 1
 		} else if arg == "--billing-enforce-plan-limits" {
 			if i + 1 >= len(os.args) {
 				fmt.eprintln("--billing-enforce-plan-limits requires true or false")

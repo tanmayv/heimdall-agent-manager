@@ -193,6 +193,7 @@ bridge_shell_inventory_write_entry :: proc(b: ^strings.Builder, s: Bridge_Shell_
 	write_str(b, "project_id", s.project_id)
 	write_str(b, "chain_id", s.chain_id)
 	write_str(b, "agent_instance_id", s.agent_instance_id)
+	if s.kind == .App do write_str(b, "app_run_id", s.app.run_id)
 	strings.write_string(b, "\"background\":")
 	strings.write_string(b, s.background ? "true" : "false")
 	strings.write_byte(b, ',')

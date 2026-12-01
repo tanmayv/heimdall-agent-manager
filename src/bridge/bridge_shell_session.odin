@@ -22,7 +22,7 @@ import "core:time"
 // ---- session kind / status enums ----------------------------------------
 
 // The bridge's mirror of domain.Shell_Session_Kind (src/hub/domain/shell_session.odin)
-// — the same three kinds, one lifecycle, and the same wire spellings. REQ-SHELL-1
+// — the same kinds, one lifecycle, and the same wire spellings. REQ-SHELL-1
 // renamed Command->Run and Interactive->Shell and DELETED Agent outright; both
 // sides were changed together and neither accepts the old spellings, since there
 // is no back-compat requirement and a dual-accept parser would just keep the dead
@@ -31,6 +31,7 @@ Bridge_Shell_Session_Kind :: enum {
 	Run,
 	Shell,
 	Server,
+	App, // started only by app_start, under the owner's grant (app_session.odin)
 }
 
 Bridge_Shell_Session_Status :: enum {
@@ -61,6 +62,7 @@ Bridge_Shell_Session :: struct {
 	chain_id:          string,
 	agent_instance_id: string,
 	owner_user_id:     string,
+	app:               Bridge_App_Session, // kind=app only: what it runs, never how or with which values
 	pid:               int,
 	server_port:       int, // 0 unless a port was declared at start (any kind — XM-8)
 	status:            Bridge_Shell_Session_Status,
@@ -228,6 +230,7 @@ bridge_shell_session_clone :: proc(s: Bridge_Shell_Session, allocator: runtime.A
 	out.started_at        = clone_owned(s.started_at, allocator)
 	out.finished_at       = clone_owned(s.finished_at, allocator)
 	out.shell_id          = clone_owned(s.shell_id, allocator)
+	out.app               = bridge_app_session_clone(s.app, allocator)
 	return out
 }
 
@@ -309,6 +312,7 @@ bridge_shell_session_free_superseded :: proc(old, new: Bridge_Shell_Session, all
 	free_superseded(old.started_at, new.started_at, allocator)
 	free_superseded(old.finished_at, new.finished_at, allocator)
 	free_superseded(old.shell_id, new.shell_id, allocator)
+	if raw_data(old.app.run_id) != raw_data(new.app.run_id) do bridge_app_session_delete(old.app, allocator)
 }
 
 // bridge_shell_session_free_fields frees every owned string of a session,
@@ -335,6 +339,7 @@ bridge_shell_session_free_fields :: proc(s: Bridge_Shell_Session, allocator: run
 	free_owned(s.started_at, allocator)
 	free_owned(s.finished_at, allocator)
 	free_owned(s.shell_id, allocator)
+	bridge_app_session_delete(s.app, allocator)
 }
 
 // bridge_shell_session_exists reports whether the map holds a session, without
@@ -867,6 +872,7 @@ Shell_Session_Spec :: struct {
 	shell_id:          string      `json:"shell_id"`,
 	background:        bool        `json:"background"`,
 	pty_host:          Maybe(bool) `json:"pty_host"`,
+	app:               Maybe(Bridge_App_Session) `json:"app"`,
 }
 
 // bridge_shell_session_save_spec writes the session spec to disk atomically
@@ -904,6 +910,7 @@ bridge_shell_session_save_spec :: proc(data_dir: string, s: Bridge_Shell_Session
 		background        = s.background,
 		pty_host          = s.pty_host,
 	}
+	if s.kind == .App do spec.app = s.app
 
 	payload, merr := json.marshal(spec, allocator = context.temp_allocator)
 	if merr != nil {
@@ -975,6 +982,7 @@ bridge_shell_session_load_specs :: proc(data_dir: string, allocator: runtime.All
 		s.finished_at = strings.clone(spec.finished_at, allocator)
 		s.shell_id = strings.clone(spec.shell_id, allocator)
 		s.background = spec.background
+		if app, has_app := spec.app.?; has_app do s.app = bridge_app_session_clone(app, allocator)
 		// A spec written before REQ-SHELL-2 has no pty_host key and loads as false,
 		// i.e. "direct child". That is the SAFE default: the false branch proves
 		// liveness with ps before acting, while defaulting to true would ask the
@@ -1027,6 +1035,10 @@ bridge_shell_reconcile_end :: proc() {
 	defer sync.mutex_unlock(&_bridge_shell_reconcile_mu)
 	_bridge_shell_reconcile_running = false
 }
+
+// bridge_shell_sessions_known: a pass has compared the specs with the pty-host's roster, so a session
+// missing from the map is really gone. Until then absence proves nothing (app_status, app_start).
+bridge_shell_sessions_known: bool
 
 // bridge_shell_session_reconcile_now resolves the data dir and the live pty-host
 // agent list, then runs a reconcile pass. Intended to be launched on a background
@@ -1101,6 +1113,7 @@ bridge_shell_session_reconcile_now :: proc() {
 	bridge_shell_session_sweep(&bridge_shell_session_map, reply.agents, data_dir)
 
 	bridge_shell_session_reconcile(&bridge_shell_session_map, reply.agents, data_dir)
+	sync.atomic_store(&bridge_shell_sessions_known, true)
 
 	// REQ-SHELL-10: hand the hub this bridge's WHOLE live truth, so it can diff its
 	// rows against it instead of waiting for an event per divergence.
@@ -1498,6 +1511,7 @@ bridge_shell_session_kind_str :: proc(k: Bridge_Shell_Session_Kind) -> string {
 	case .Run:    return "run"
 	case .Shell:  return "shell"
 	case .Server: return "server"
+	case .App:    return "app"
 	}
 	return "run"
 }
@@ -1518,6 +1532,7 @@ bridge_shell_session_kind_from_str :: proc(s: string) -> Bridge_Shell_Session_Ki
 	switch s {
 	case "shell":  return .Shell
 	case "server": return .Server
+	case "app":    return .App
 	}
 	return .Run
 }

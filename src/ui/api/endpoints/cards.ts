@@ -1,3 +1,4 @@
+import { takeAppLink } from '../../services/appLinkReveal';
 import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
 import { openCardOperations, sealCardOperations } from '../../utils/vaultCardOps';
@@ -277,7 +278,7 @@ export const cardsApi = heimdallApi.injectEndpoints({
         const id = arg.cardId || arg.id;
         if (!id) return { error: { status: 'CUSTOM_ERROR', error: 'Missing card id' } as any };
         try {
-          const card = await cookieMutation(`/cards/${encodeURIComponent(id)}/accept`, 'POST', {});
+          const card = takeAppLink(await cookieMutation(`/cards/${encodeURIComponent(id)}/accept`, 'POST', {}));
           return { data: card };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: cardErrorText(error, 'Failed to accept card') } as any };

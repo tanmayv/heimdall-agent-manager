@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      DEV-ONLY Apps & Scripts mock (REQ-MOCK-1..6). Like composer-demo.html it is not a
+      production entry. `npm run build:apps-demo` builds only this page, into dist-apps-demo/.
+      Entry: src/ui/dev/appsDemo.tsx. No web fonts are linked: the page loads nothing but its
+      own assets, so it uses the system fallbacks.
+    -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
+    <meta name="robots" content="noindex" />
+    <link rel="icon" href="data:," />
+    <title>Apps &amp; Scripts mock</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/ui/dev/appsDemo.tsx"></script>
+  </body>
+</html>

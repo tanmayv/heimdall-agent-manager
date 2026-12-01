@@ -182,7 +182,7 @@ to start** unless both OIDC bearer and browser login are configured.
 | session idle | `HAM_SESSION_IDLE_HOURS` | `--session-idle-hours` | default 24 (capped at the TTL) |
 | claim existing users | `HAM_OIDC_CLAIM_EXISTING_USERS` | `--oidc-claim-existing-users` | `true`/`false`, default `false` |
 | auto-provision users | `HAM_AUTO_PROVISION_USERS` | `--auto-provision-users` | `true`/`false`; default `false` with OIDC |
-| XFF trusted proxies | — | `--forwarded-for-trusted-cidr` | client-IP resolution only (rate limits, audit); default `127.0.0.1/32`; the right-most X-Forwarded-For hop outside these CIDRs is the client |
+| XFF trusted proxies | — | `--forwarded-for-trusted-cidr` | client-IP resolution only (rate limits, audit); default `127.0.0.1/32` (app hosts: none); the right-most X-Forwarded-For hop outside these CIDRs is the client |
 | **dev only** | `HAM_OIDC_ALLOW_INSECURE_LOCALHOST=1` | `--oidc-allow-insecure-localhost` | accept `http://` endpoints / `ui_origin` / redirect whose host is exactly `localhost`, `127.0.0.1` or `[::1]`; prints a warning |
 
 All provider URLs, `ui_origin` and the redirect URI must be `https://`, except in the dev-only

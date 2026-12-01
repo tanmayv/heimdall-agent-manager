@@ -3,6 +3,7 @@
 import { cookieMutation } from '../../api/cookieFetch';
 import type { AttentionAssignInput, AttentionTaskRefs, PlacementRecoveryInput } from '../../api/endpoints/attention';
 import type { QuestionSubmission } from '../../components/chat/multiQuestion';
+import { takeAppLink } from '../appLinkReveal';
 import { taskCancelBody } from '../../api/taskCancel';
 
 /** Targeted repair preserves unrelated named/role reviews and user approval. */
@@ -24,7 +25,7 @@ export const acceptCard = (cardId: string, body: {
   note?: string; expected_block?: string; expected_attempt_no?: number;
   option_id?: string; expected_message_id?: string; question_answer?: QuestionSubmission;
 } = {}) =>
-  send(`/cards/${enc(cardId)}/accept`, body);
+  send(`/cards/${enc(cardId)}/accept`, body).then(takeAppLink);
 
 /**
  * Rejects the card's source: a memory proposal is rejected; a task review card

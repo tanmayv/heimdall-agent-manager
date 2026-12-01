@@ -100,6 +100,7 @@ Shell_Session_Inventory_Entry :: struct {
 	project_id:        string `json:"project_id"`,
 	chain_id:          string `json:"chain_id"`,
 	agent_instance_id: string `json:"agent_instance_id"`,
+	app_run_id:        string `json:"app_run_id"`, // kind=app only
 	background:        bool   `json:"background"`,
 	pid:               int    `json:"pid"`,
 	server_port:       int    `json:"server_port"`,
@@ -502,6 +503,7 @@ _adopt_inventory_entry :: proc(
 		project_id        = entry.project_id,
 		chain_id          = entry.chain_id,
 		agent_instance_id = entry.agent_instance_id,
+		app_run_id        = entry.app_run_id,
 		kind              = entry.kind,
 		label             = entry.label,
 		cmd               = entry.cmd,

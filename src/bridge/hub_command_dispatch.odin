@@ -288,8 +288,20 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	case "bot_delivery_report_ack":
 		return Bridge_Command_Spec{queued = false, requires_id = false}, true
 	// REQ-PROF-3: sealed provider profile edit/read from the user's browser.
-	case "provider_profile_op":
+	case "provider_profile_op", "app_grant_op", "app_prepare":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2}, true
+	case "app_prepare_status":
+		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2, retry_safe = true}, true
+	case "app_status":
+		// It probes the run's health checks, so it may take a while.
+		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 2, retry_safe = true}, true
+	case "app_release":
+		// It fetches from the app's origin. One at a time (its ordering key), so slow ones hold one worker.
+		return Bridge_Command_Spec{class = .General_IO, priority = .Background, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4, retry_safe = true}, true
+	case "app_run_input", "app_volume_delete":
+		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 2}, true
+	case "app_start":
+		return Bridge_Command_Spec{class = .Shell, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4}, true
 	// T2b: list/set/clear bridge-persisted context-window overrides (small JSON file).
 	case "context_window_op":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 2}, true
@@ -381,6 +393,13 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 	case "bridge_update", "bridge_uninstall": return strings.clone("bridge-update")
 	case "bridge_unseal", "set_telemetry", "auto_update_config": return strings.clone("bridge-control")
 	case "provider_profile_op": return strings.clone("provider-profiles")
+	case "app_grant_op", "app_prepare", "app_prepare_status": return strings.clone("app-grants")
+	case "app_release": return strings.clone("app-release")
+	case "app_status", "app_run_input":
+		run := extract_json_string(text, "run_id", "")
+		defer delete(run)
+		return strings.concatenate({command_type, ":", run})
+	case "app_volume_delete": return strings.clone("app-volumes")
 	case "context_window_op": return strings.clone("context-windows")
 	case "fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete":
 		// Batch operations can touch several paths. A single filesystem mutation key
@@ -400,7 +419,7 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 		defer delete(repo)
 		return strings.concatenate({"vcs:", repo if repo != "" else "global"})
 	}
-	if strings.has_prefix(command_type, "shell_") || command_type == "get_shell_output" {
+	if strings.has_prefix(command_type, "shell_") || command_type == "get_shell_output" || command_type == "app_start" {
 		id := extract_json_string(text, "session_id", "")
 		if id == "" {
 			delete(id)

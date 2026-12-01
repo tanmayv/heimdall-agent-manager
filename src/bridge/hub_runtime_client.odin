@@ -1088,6 +1088,14 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"provider_extension_install", bridge_hub_handle_extension_install_command},
 	{"install_acp_adapter", acp_adapter_handle_install},
 	{"provider_profile_op", bridge_hub_handle_provider_profile_op},
+	{contracts.APP_GRANT_OP_COMMAND, bridge_hub_handle_app_grant_op},
+	{contracts.APP_RELEASE_COMMAND, bridge_hub_handle_app_release},
+	{contracts.APP_PREPARE_COMMAND, bridge_hub_handle_app_prepare},
+	{contracts.APP_PREPARE_STATUS_COMMAND, bridge_hub_handle_app_prepare_status},
+	{contracts.APP_START_COMMAND, bridge_hub_handle_app_start},
+	{contracts.APP_STATUS_COMMAND, bridge_hub_handle_app_status},
+	{contracts.APP_RUN_INPUT_COMMAND, bridge_hub_handle_app_run_input},
+	{contracts.APP_VOLUME_DELETE_COMMAND, bridge_hub_handle_app_volume_delete},
 	{"task_chain_search", bridge_task_chain_search_handle_command},
 	{"context_window_op", bridge_hub_handle_context_window_op},
 	{"mcp_transform", bridge_mcp_transform},
@@ -3240,7 +3248,8 @@ bridge_runtime_find_on_path :: proc(name: string) -> string {
 		dir := path[start:end]
 		if strings.trim_space(dir) != "" do for file_name in bridge_os_executable_names(name) {
 			candidate := strings.concatenate({strings.trim_right(dir, "/\\"), "/", file_name})
-			if _, err := os.stat(candidate, context.allocator); err == nil {
+			if info, err := os.stat(candidate, context.allocator); err == nil {
+				os.file_info_delete(info, context.allocator)
 				if absolute, abs_err := os.get_absolute_path(candidate, context.allocator); abs_err == nil && strings.trim_space(absolute) != "" {
 					// get_absolute_path may return its input unchanged when candidate is
 					// already absolute. Preserve the single owned allocation in that case;
@@ -4887,7 +4896,7 @@ Bridge_Hello_Wire :: struct {
 // on every hello and on every legacy beat that carries features.
 // heartbeat_metadata_omission tells the hub this Bridge understands the bridge_ready
 // flag of the same name (contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION).
-BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1}
+BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1}
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])
@@ -5494,6 +5503,11 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 	}
 
 	kind := bridge_shell_session_kind_from_str(kind_str)
+	// Not even a sealed spec starts an app: its command comes from the grant and the checkout.
+	if kind == .App {
+		send_error(conn, session_id, command_id, "app_start_only", "an app session is started by app_start")
+		return
+	}
 
 	// REQ-SHELL-ENC-1: the execution spec is authenticated and decrypted from enc_spec;
 	// the plaintext cmd/cwd on the wire are never executed (there is no plaintext
@@ -5759,30 +5773,7 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 		pty_host          = true,
 		pty_host_provenance_known = true,
 	}
-	// SPEC FIRST, THEN REGISTER (REQ-SHELL-11 review). save_spec reads every string of
-	// `sess`, and once register has it the MAP owns those strings — a concurrent
-	// re-register of this session_id (a reconcile pass on the background thread, which
-	// a hub WS reconnect triggers while the hub is reissuing starts) would free them
-	// mid-read. The bridge_expand_home calls below used to sit inside that window and
-	// widen it.
-	//   Reordering DELETES the window instead of making it safe: `sess` is fully
-	// populated before either call — the pid included, so REQ-SHELL-2's "save the spec
-	// only once the pid is known" rule still holds — so the spec content is identical
-	// either way. It is also the better crash ordering: a crash between the two now
-	// leaves a spec with no map entry, which reconcile's orphan path already handles,
-	// rather than a map entry with no spec, which a restart simply loses.
-	data_dir := bridge_expand_home(bridge_config.data_dir)
-	if strings.trim_space(data_dir) == "" do data_dir = bridge_expand_home("~/.local/share/heimdall")
-	bridge_shell_session_save_spec(data_dir, sess)
-
-	// CONSUMES sess: it is zeroed here and must not be read below.
-	bridge_shell_session_register(&bridge_shell_session_map, &sess)
-	if started, tracked := bridge_shell_session_snapshot(&bridge_shell_session_map, session_id); tracked {
-		bridge_tool_live_shell(started, true)
-		bridge_shell_session_snapshot_destroy(&bridge_shell_session_map, started)
-	}
-
-	bridge_pty_host_events_ensure()
+	bridge_shell_session_adopt(&sess)
 
 	// REQ-SHELL-2 §8: arm the 30-minute hard cap. Only a RUN is armed — a server is
 	// long-running by definition and must never be capped — see
@@ -5816,6 +5807,41 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 	// shell_exited it would have seen for any other kill. The hub re-checks its own row
 	// after the reply and re-dispatches if an intent is still pending, so neither side
 	// depends on the other's ordering to get this right.
+	bridge_shell_kill_apply_intent(session_id)
+}
+
+// bridge_shell_session_adopt records a session that was just spawned: spec on disk, map, live view
+// and daemon events. It consumes sess, whose strings must come from the map's allocator.
+bridge_shell_session_adopt :: proc(sess: ^Bridge_Shell_Session) {
+	// SPEC FIRST, THEN REGISTER (REQ-SHELL-11 review). save_spec reads every string of
+	// `sess`, and once register has it the MAP owns those strings — a concurrent
+	// re-register of this session_id (a reconcile pass on the background thread, which
+	// a hub WS reconnect triggers while the hub is reissuing starts) would free them
+	// mid-read. The bridge_expand_home calls below used to sit inside that window and
+	// widen it.
+	//   Reordering DELETES the window instead of making it safe: `sess` is fully
+	// populated before either call — the pid included, so REQ-SHELL-2's "save the spec
+	// only once the pid is known" rule still holds — so the spec content is identical
+	// either way. It is also the better crash ordering: a crash between the two now
+	// leaves a spec with no map entry, which reconcile's orphan path already handles,
+	// rather than a map entry with no spec, which a restart simply loses.
+	data_dir := bridge_expand_home(bridge_config.data_dir)
+	if strings.trim_space(data_dir) == "" do data_dir = bridge_expand_home("~/.local/share/heimdall")
+	bridge_shell_session_save_spec(data_dir, sess^)
+
+	id := strings.clone(sess.session_id, context.temp_allocator)
+	// CONSUMES sess: it is zeroed here and must not be read below.
+	bridge_shell_session_register(&bridge_shell_session_map, sess)
+	if started, tracked := bridge_shell_session_snapshot(&bridge_shell_session_map, id); tracked {
+		bridge_tool_live_shell(started, true)
+		bridge_shell_session_snapshot_destroy(&bridge_shell_session_map, started)
+	}
+
+	bridge_pty_host_events_ensure()
+}
+
+// bridge_shell_kill_apply_intent kills a session that was just registered if its kill arrived first.
+bridge_shell_kill_apply_intent :: proc(session_id: string) {
 	if bridge_shell_kill_intent_take(session_id) {
 		// RE-READ THE DAEMON KEY FROM THE MAP rather than from `sess`. `sess` was handed
 		// to bridge_shell_session_register above, so the map owns its strings from that
@@ -6140,6 +6166,11 @@ bridge_hub_handle_shell_set_port :: proc(conn: ^ws.Connection, text: string) {
 		return
 	}
 
+	if sc.kind == .App {
+		send_result(conn, session_id, command_id, false, "app_port_fixed")
+		return
+	}
+
 	// An OWNED snapshot of the updated record, so the spec re-save below reads memory
 	// nothing else can supersede.
 	updated, ok := bridge_shell_session_set_server_port(&bridge_shell_session_map, session_id, port)
@@ -6207,6 +6238,12 @@ bridge_hub_handle_shell_restart :: proc(conn: ^ws.Connection, text: string) {
 		return
 	}
 	defer bridge_shell_session_snapshot_destroy(&bridge_shell_session_map, sess)
+
+	// An app's grant is checked again and its environment rebuilt, which only app_start does.
+	if sess.kind == .App {
+		send_result(conn, session_id, command_id, false, 0, "app_start_only")
+		return
+	}
 
 	shell_id := sess.shell_id if sess.shell_id != "" else sess.session_id
 

@@ -107,6 +107,11 @@ ctl_shell_bridge_boot_id :: proc(endpoint, token, bridge_id: string, args: []str
 	response, ok := ctl_agent_rest_local(endpoint, token, {method = .GET, path = ctl_api("bridges", bridge_id, "public-key")})
 	if !ok do return ""
 	defer delete(response)
+	return ctl_boot_id_from_response(response)
+}
+
+// ctl_boot_id_from_response reads the boot id of a public-key answer, "" when it has none. Temp.
+ctl_boot_id_from_response :: proc(response: string) -> string {
 	// The local reply wraps the hub's answer: {"data":{"data":{...,"unseal_boot_id"}}}.
 	// One or both envelope levels may be absent.
 	Boot_Id :: struct {

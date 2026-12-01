@@ -273,6 +273,7 @@ The bridge is a flat Odin package (`package main`, [src/bridge](../src/bridge));
 | Package | One-line responsibility |
 |---|---|
 | [agent_runtime](../src/lib/agent_runtime) | Per-agent run-dir contract: the `ham-ctl` shim location/invocation the bridge writes and every agent-facing string cites. |
+| [app_manifest](../src/lib/app_manifest) | Strict parser and validator for `.ninjy/apps/<slug>.json` (apps and scripts) and the checker for submitted script inputs; pure, no I/O. |
 | [bridgesvc](../src/lib/bridgesvc) | Platform-service model for bridge lifecycle (systemd/launchd/runit/Scheduled Task): setup, status, tray, uninstall engines. |
 | [config](../src/lib/config) | Shared config-file/environment helpers. |
 | [crashlog](../src/lib/crashlog) | Fatal-signal handler that writes a reason and backtrace to stderr, then re-raises. |

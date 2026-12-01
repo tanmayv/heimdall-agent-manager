@@ -26,10 +26,19 @@ import user_service "odin_test:hub/service/user"
 //      (throttled) that the parent session is still live, so logout/expiry of the
 //      main session ends the preview session too.
 //
+// App hosts (docs/app-gateway.md) use the same flow with their own audience, cookie and
+// endpoints: an entry made for one app host, or for the preview host, works nowhere else.
+//
 // Both tables are process memory: tickets live 60 s, and after a Hub restart a
 // preview navigation simply bounces through step 1 again.
 
 PREVIEW_COOKIE :: "__Host-heimdall_preview"
+// The session of one app host. Host-only, and bound to the host's label in the store.
+APP_COOKIE :: "__Host-heimdall_app"
+// A secret link's token on one app host (docs/app-links.md). It is no session and signs nobody in.
+APP_LINK_COOKIE :: "__Host-heimdall_app_link"
+// The gateway's own paths on an app host. Nothing under this prefix reaches the app.
+APP_RESERVED_PATH :: "/__ninjy/"
 // Browser binding for the handoff: set on the preview host when it starts a
 // sign-in bounce; the ticket carries sha256(bind value) and is only redeemable
 // by the browser holding that bind cookie (stops a planted ticket — login CSRF).
@@ -58,12 +67,14 @@ PREVIEW_MAX_TICKETS :: 4096
 PREVIEW_MAX_SESSIONS :: 16384
 
 Preview_Ticket :: struct {
+	audience: string, // an app's url label, or "" for the preview host
 	user_id, parent_session_hash, shell_session_id, return_to, bind_hash, bind_id: string,
 	hop: int,
 	expires_ms: i64,
 }
 
 Preview_Session :: struct {
+	audience: string, // as in the ticket
 	user_id, parent_session_hash: string,
 	expires_ms: i64,
 	created_ms: i64,
@@ -79,13 +90,13 @@ Preview_Auth_Store :: struct {
 @(private = "file")
 preview_free_ticket :: proc(key: string, t: Preview_Ticket) {
 	a := runtime.heap_allocator()
-	delete(key, a); delete(t.user_id, a); delete(t.parent_session_hash, a); delete(t.shell_session_id, a); delete(t.return_to, a); delete(t.bind_hash, a); delete(t.bind_id, a)
+	delete(key, a); delete(t.audience, a); delete(t.user_id, a); delete(t.parent_session_hash, a); delete(t.shell_session_id, a); delete(t.return_to, a); delete(t.bind_hash, a); delete(t.bind_id, a)
 }
 
 @(private = "file")
 preview_free_session :: proc(key: string, s: Preview_Session) {
 	a := runtime.heap_allocator()
-	delete(key, a); delete(s.user_id, a); delete(s.parent_session_hash, a)
+	delete(key, a); delete(s.audience, a); delete(s.user_id, a); delete(s.parent_session_hash, a)
 }
 
 // preview_prune drops expired entries (caller holds the mutex).
@@ -116,8 +127,6 @@ preview_return_to_ok :: proc(return_to, shell_session_id: string) -> bool {
 	return strings.has_prefix(return_to, prefix)
 }
 
-// preview_ticket_mint issues a handoff ticket for a browser Session principal.
-// The caller has already checked that `shell_session_id` belongs to the user.
 preview_bind_hash_ok :: proc(bind_hash: string) -> bool {
 	if len(bind_hash) != 64 do return false
 	for c in transmute([]byte)bind_hash do if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) do return false
@@ -174,11 +183,33 @@ preview_bind_value_ok :: proc(service: ^Auth_Service, bind_id, value: string) ->
 	return minted <= now + 60_000 && now - minted <= PREVIEW_BIND_TTL_S * 1000
 }
 
+// preview_ticket_mint issues a handoff ticket for a browser Session principal.
+// The caller has already checked that `shell_session_id` belongs to the user.
 preview_ticket_mint :: proc(service: ^Auth_Service, principal: contracts.Auth_Context, shell_session_id, return_to, bind_hash, bind_id: string, hop := 1) -> (string, domain.Domain_Error) {
-	if principal.kind != .Session || principal.session_id == "" do return "", domain.domain_error(.Forbidden, "a browser session is required to open a preview")
-	if !preview_bind_hash_ok(bind_hash) || !preview_bind_id_ok(bind_id) do return "", domain.domain_error(.Validation_Failed, "invalid preview bind")
 	if shell_session_id == "" || strings.contains_any(shell_session_id, "/?#%\\") do return "", domain.domain_error(.Validation_Failed, "invalid preview session")
 	if !preview_return_to_ok(return_to, shell_session_id) do return "", domain.domain_error(.Validation_Failed, "return_to must be a path inside the preview")
+	return handoff_ticket_mint(service, principal, "", shell_session_id, return_to, bind_hash, bind_id, hop)
+}
+
+// app_ticket_mint issues a handoff ticket for one app host. The caller has already checked that the
+// user may open the app.
+app_ticket_mint :: proc(service: ^Auth_Service, principal: contracts.Auth_Context, label, return_to, bind_hash, bind_id: string, hop := 1) -> (string, domain.Domain_Error) {
+	if !domain.app_url_label_valid(label) do return "", domain.domain_error(.Validation_Failed, "invalid app host")
+	if !app_return_to_ok(return_to) do return "", domain.domain_error(.Validation_Failed, "return_to must be a path of the app")
+	return handoff_ticket_mint(service, principal, label, "", return_to, bind_hash, bind_id, hop)
+}
+
+// app_return_to_ok: a path on the app host that is not one of the gateway's own.
+app_return_to_ok :: proc(return_to: string) -> bool {
+	if return_to == "" || strings.has_prefix(return_to, APP_RESERVED_PATH) do return false
+	_, ok := safe_return_to(return_to)
+	return ok
+}
+
+@(private = "file")
+handoff_ticket_mint :: proc(service: ^Auth_Service, principal: contracts.Auth_Context, audience, shell_session_id, return_to, bind_hash, bind_id: string, hop: int) -> (string, domain.Domain_Error) {
+	if principal.kind != .Session || principal.session_id == "" do return "", domain.domain_error(.Forbidden, "a browser session is required to sign in here")
+	if !preview_bind_hash_ok(bind_hash) || !preview_bind_id_ok(bind_id) do return "", domain.domain_error(.Validation_Failed, "invalid sign-in bind")
 	now, now_ok := now_unix_ms(service)
 	if !now_ok do return "", domain.domain_error(.Internal_Error, "clock unavailable")
 	raw, raw_ok := random_token(32)
@@ -191,6 +222,7 @@ preview_ticket_mint :: proc(service: ^Auth_Service, principal: contracts.Auth_Co
 	preview_prune(store, now)
 	if len(store.tickets) >= PREVIEW_MAX_TICKETS do return "", domain.domain_error(.Rate_Limited, "too many pending preview sign-ins; retry shortly")
 	store.tickets[strings.clone(sha256_hex(raw), a)] = Preview_Ticket{
+		audience = strings.clone(audience, a),
 		user_id = strings.clone(principal.user_id, a),
 		parent_session_hash = strings.clone(principal.session_id, a),
 		shell_session_id = strings.clone(shell_session_id, a),
@@ -208,7 +240,7 @@ preview_ticket_mint :: proc(service: ^Auth_Service, principal: contracts.Auth_Co
 // browser holding this flow's hub-minted bind cookie may redeem it. Returns the
 // raw preview session id (cookie value), its max age, the return_to path, the
 // flow's bind cookie name (to clear) and the bounce hop count.
-preview_ticket_redeem :: proc(service: ^Auth_Service, raw_ticket: string, headers: []contracts.HTTP_Header) -> (preview_id: string, max_age_s: i64, return_to: string, bind_cookie: string, hop: int, stage: string, ok: bool) {
+preview_ticket_redeem :: proc(service: ^Auth_Service, raw_ticket: string, headers: []contracts.HTTP_Header, audience := "") -> (preview_id: string, max_age_s: i64, return_to: string, bind_cookie: string, hop: int, stage: string, ok: bool) {
 	if raw_ticket == "" || len(raw_ticket) > 128 do return "", 0, "", "", 0, "ticket_missing", false
 	now, now_ok := now_unix_ms(service)
 	if !now_ok do return "", 0, "", "", 0, "clock", false
@@ -232,7 +264,9 @@ preview_ticket_redeem :: proc(service: ^Auth_Service, raw_ticket: string, header
 	expired := ticket.expires_ms <= now
 	bound := has_bind && preview_bind_value_ok(service, ticket.bind_id, bind_value) && oidc_constant_time_equal(sha256_hex(bind_value), ticket.bind_hash)
 	hops := ticket.hop
+	other_host := ticket.audience != audience
 	preview_free_ticket(key, ticket)
+	if other_host do return "", 0, "", "", 0, "ticket_other_host", false
 	// return_to and hop are returned on these two failures so the caller can
 	// re-bounce (start a fresh, correctly bound flow) instead of dead-ending.
 	if expired do return "", 0, target, cookie_name, hops, "ticket_expired", false
@@ -256,7 +290,7 @@ preview_ticket_redeem :: proc(service: ^Auth_Service, raw_ticket: string, header
 		oldest_key := ""
 		oldest := max(i64)
 		for k, ps in store.sessions {
-			if ps.parent_session_hash != parent do continue
+			if ps.parent_session_hash != parent || (ps.audience == "") != (audience == "") do continue
 			count += 1
 			if ps.created_ms < oldest {oldest = ps.created_ms; oldest_key = k}
 		}
@@ -265,6 +299,7 @@ preview_ticket_redeem :: proc(service: ^Auth_Service, raw_ticket: string, header
 		preview_free_session(k2, ps2)
 	}
 	store.sessions[strings.clone(sha256_hex(raw), a)] = Preview_Session{
+		audience = strings.clone(audience, a),
 		user_id = strings.clone(user_id, a),
 		parent_session_hash = strings.clone(parent, a),
 		expires_ms = row.expires_at_ms,
@@ -278,9 +313,21 @@ preview_ticket_redeem :: proc(service: ^Auth_Service, raw_ticket: string, header
 // only at __Host-heimdall_preview — never Authorization (owned by the previewed
 // app) and never the Hub session cookie.
 resolve_preview_auth :: proc(service: ^Auth_Service, headers: []contracts.HTTP_Header) -> (contracts.Auth_Context, bool, domain.Domain_Error) {
-	fail := domain.domain_error(.Unauthenticated, "preview sign-in required")
+	return resolve_handoff_auth(service, headers, PREVIEW_COOKIE, "")
+}
+
+// resolve_app_auth is resolve_preview_auth for the app host of `label`: only __Host-heimdall_app, and
+// only a session that was made on that host.
+resolve_app_auth :: proc(service: ^Auth_Service, headers: []contracts.HTTP_Header, label: string) -> (contracts.Auth_Context, bool, domain.Domain_Error) {
+	if label == "" do return {}, false, domain.domain_error(.Unauthenticated, "sign-in required")
+	return resolve_handoff_auth(service, headers, APP_COOKIE, label)
+}
+
+@(private = "file")
+resolve_handoff_auth :: proc(service: ^Auth_Service, headers: []contracts.HTTP_Header, cookie, audience: string) -> (contracts.Auth_Context, bool, domain.Domain_Error) {
+	fail := domain.domain_error(.Unauthenticated, "preview sign-in required" if audience == "" else "sign-in required")
 	if service == nil || service.users == nil do return {}, false, fail
-	raw, present := cookie_value(headers, PREVIEW_COOKIE)
+	raw, present := cookie_value(headers, cookie)
 	if !present || len(raw) < 32 || len(raw) > 128 do return {}, false, fail
 	now, now_ok := now_unix_ms(service)
 	if !now_ok do return {}, false, fail
@@ -290,7 +337,7 @@ resolve_preview_auth :: proc(service: ^Auth_Service, headers: []contracts.HTTP_H
 	entry: Preview_Session
 	found := false
 	if store.sessions != nil do entry, found = store.sessions[hash]
-	if !found || entry.expires_ms <= now {
+	if !found || entry.expires_ms <= now || entry.audience != audience {
 		sync.mutex_unlock(&store.mutex)
 		return {}, false, fail
 	}
@@ -339,6 +386,14 @@ preview_cookie_header :: proc(raw: string, max_age_s: i64) -> string {
 	return fmt.tprintf("%s=%s; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=%d", PREVIEW_COOKIE, raw, max_age_s)
 }
 
+app_cookie_header :: proc(raw: string, max_age_s: i64) -> string {
+	return fmt.tprintf("%s=%s; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=%d", APP_COOKIE, raw, max_age_s)
+}
+
+app_link_cookie_header :: proc(token: string, max_age_s: i64) -> string {
+	return fmt.tprintf("%s=%s; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=%d", APP_LINK_COOKIE, token, max_age_s)
+}
+
 preview_bind_cookie_header :: proc(bind_id, value: string) -> string {
 	return fmt.tprintf("%s=%s; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=%d", preview_bind_cookie_name(bind_id), value, PREVIEW_BIND_TTL_S)
 }
@@ -357,7 +412,7 @@ preview_bind_cookies :: proc(headers: []contracts.HTTP_Header) -> []Preview_Bind
 		if !ascii_equal_fold(h.name, "Cookie") do continue
 		rest := h.value
 		for part in strings.split_iterator(&rest, ";") {
-			pair := strings.trim_space(part)
+			pair := trim_ows(part)
 			eq := strings.index_byte(pair, '=')
 			if eq <= 0 || !strings.has_prefix(pair[:eq], prefix) do continue
 			minted: i64 = 0

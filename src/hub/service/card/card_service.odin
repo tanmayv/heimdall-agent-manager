@@ -151,6 +151,7 @@ validate_card_operations :: proc(ops_json: string) -> (bool, string) {
 		if !is_obj do return false, fmt.tprintf("operation %d: must be a JSON object", idx + 1)
 		op_name := json_obj_string(op_obj, "op")
 		if op_name == "agent.start" && len(arr) != 1 do return false, "agent.start must be the only operation"
+		if op_name == APP_LINK_CREATE_OP && len(arr) != 1 do return false, "app.link.create must be the only operation"
 		if op_name == "" do return false, fmt.tprintf("operation %d: missing required field \"op\"", idx + 1)
 		if ok, reason := validate_op_required_args(op_name, op_obj); !ok {
 			return false, fmt.tprintf("operation %d (%s): %s", idx + 1, op_name, reason)
@@ -224,6 +225,8 @@ validate_op_required_args :: proc(op_name: string, op_obj: json.Object) -> (bool
 	case "memory.create":
 		if op_arg_string(op_obj, "title") == "" do return false, op_field_missing("title")
 		if op_arg_string(op_obj, "body") == "" do return false, op_field_missing("body")
+	case APP_LINK_CREATE_OP:
+		return app_link_op_valid(op_obj)
 	case "issue.create":
 		if op_arg_string(op_obj, "title") == "" do return false, op_field_missing("title")
 	case "task_chain.set_status":
@@ -329,6 +332,7 @@ Card_Service :: struct {
 	retention:          ^retention_service.Worker,
 	// REQ-2: agent.prompt ops announce their message after the accept commits.
 	message_created:    content_service.Message_Created_Hook,
+	app_links:          App_Link_Hook,
 }
 
 new_card_service :: proc(
@@ -796,6 +800,9 @@ Card_Decision :: struct {
 	expected_block: string,
 	expected_attempt_no: int,
 	has_expected_attempt: bool,
+	// Where the URL of an accepted app.link.create goes, for the one who accepted. A caller that cannot
+	// show it leaves it nil and cannot accept such a card.
+	app_link_url: ^string,
 }
 
 // Action requests may echo the attempt and block from the displayed card.
@@ -964,6 +971,9 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 			if !started do return {}, false, start_err
 			return mark_card_accepted(s, card)
 		}
+	}
+	if len(ops_arr) == 1 {
+		if obj, valid := ops_arr[0].(json.Object); valid && json_obj_string(obj, "op") == APP_LINK_CREATE_OP do return accept_app_link_card(s, auth, card, obj, decision)
 	}
 	has_uow := s.uow_factory != nil
 	uow: iface.Unit_Of_Work

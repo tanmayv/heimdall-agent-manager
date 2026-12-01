@@ -312,6 +312,7 @@ HUB_TO_BRIDGE_RUNTIME_FRAME_TYPES := []string{
 	"permission_decision",
 	// bridge lifecycle
 	"bridge_unseal", "set_telemetry", "auto_update_config", "bridge_update", "provider_discover", "provider_models_discover", "provider_extension_install",
+	"app_grant_op", "app_release", "app_prepare", "app_prepare_status", "app_start", "app_status", "app_run_input", "app_volume_delete",
 	// agents
 	"launch_agent", "launch_provider_test", "stop_agent", "force_reset_agent", "wake_agent",
 	"get_agent_pane", "capture_agent_pane",

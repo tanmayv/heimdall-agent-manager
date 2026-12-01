@@ -8,6 +8,7 @@ import { normalizeChain, workspaceApi } from './endpoints/workspace';
 import { chatEndpoints } from './endpoints/chats';
 import { agentsApi, patchAgentCachesFromWs } from './endpoints/agents';
 import { agentsLiveApi } from './endpoints/agentsLive';
+import { appChangedTags } from './endpoints/apps';
 import { sidebarApi } from './endpoints/sidebar';
 import { shellListMayContain, shellListTagId, shellsApi, type ShellSessionFacts } from './endpoints/shells';
 import {
@@ -1191,6 +1192,11 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
     // case the payload fell through to `default: return` below and the correction was
     // silently dropped, which is precisely the class of update the deleted pollers
     // were papering over.
+    case 'app':
+      // Without an id every app changed (all links were turned off).
+      if (resourceId) queueInvalidation(dispatch, appChangedTags(resourceId));
+      else dispatch(heimdallApi.util.invalidateTags(['App']));
+      return;
     case 'shell_session':
       invalidateShellSession(dispatch, resourceId, { chain_id: stated(payload, 'chain_id') });
       return;

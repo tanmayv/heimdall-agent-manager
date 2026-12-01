@@ -4,6 +4,7 @@ import webhooks "odin_test:hub/service/webhooks"
 
 import "core:strings"
 import "core:encoding/json"
+import domain "odin_test:hub/domain"
 import actions "odin_test:hub/service/actions"
 import bots "odin_test:hub/service/bots"
 import "core:strconv"
@@ -84,6 +85,8 @@ Hub_Config :: struct {
 	// Reverse-proxy peers whose X-Forwarded-For is trusted when resolving the
 	// client IP (rate limits, device-approval audit). No authentication meaning.
 	forwarded_for_trusted_cidrs: []string,
+	// The same for app hosts, where strangers come in: only what the operator set, without the default.
+	app_forwarded_for_trusted_cidrs: []string,
 	auto_provision_users: bool,
 	// Browser origin the Hub returns as `verification_uri` from device authorize.
 	// Empty is deliberately invalid for bridge enrollment: the bridge refuses to
@@ -97,6 +100,9 @@ Hub_Config :: struct {
 	// app served from the Hub origin can call every Hub API as the viewer. Ignored when
 	// preview_origin is empty (the legacy route is then the only transport).
 	preview_legacy_path: bool,
+	// Hosts of apps, https://*-app.<domain>; "" gives apps no addresses. main fills app_hosts from it.
+	app_origin: string,
+	app_hosts: domain.App_Hosts,
 	device_auth_expires_in: int,
 	device_auth_interval: int,
 	device_auth_rate_limit: int,
@@ -176,6 +182,14 @@ Hub_Config :: struct {
 // send is gated on this; when false, subscription endpoints still function.
 vapid_is_configured :: proc(config: Hub_Config) -> bool {
 	return config.vapid_public_key != "" && config.vapid_private_key != ""
+}
+
+// set_forwarded_for_trusted_cidr applies --forwarded-for-trusted-cidr.
+set_forwarded_for_trusted_cidr :: proc(config: ^Hub_Config, cidr: string) {
+	cidrs := make([]string, 1)
+	cidrs[0] = strings.clone(cidr)
+	config.forwarded_for_trusted_cidrs = cidrs
+	config.app_forwarded_for_trusted_cidrs = cidrs
 }
 
 default_config :: proc() -> Hub_Config {
@@ -329,6 +343,54 @@ normalize_preview_origin :: proc(preview_origin, ui_origin: string) -> (string, 
 		return "", false, "--preview-origin must differ from --ui-origin"
 	}
 	return strings.clone(canonical), true, ""
+}
+
+// parse_app_origin validates --app-origin: https://*<suffix>[:port], where * is the app's label and the suffix
+// starts with "-" or "." so that a label is one DNS label. The Hub's own hosts, the preview host and the
+// identity provider's hosts must not match it: an app could otherwise be given their name.
+parse_app_origin :: proc(config: Hub_Config) -> (hosts: domain.App_Hosts, ok: bool, message: string) {
+	if config.app_origin == "" do return {}, true, ""
+	PREFIX :: "https://*"
+	value := strings.to_lower(config.app_origin, context.temp_allocator)
+	value = strings.trim_suffix(value, "/")
+	if !strings.has_prefix(value, PREFIX) || strings.count(value, "*") != 1 do return {}, false, "--app-origin must be like https://*-app.example.com"
+	suffix, port := value[len(PREFIX):], ""
+	if colon := strings.index_byte(suffix, ':'); colon >= 0 {
+		port = suffix[colon + 1:]
+		suffix = suffix[:colon]
+		number, number_ok := strconv.parse_int(port, 10)
+		if !number_ok || number < 1 || number > 65535 || len(port) > 5 || port[0] < '1' || port[0] > '9' do return {}, false, "--app-origin port must be between 1 and 65535"
+		if number == 443 do port = ""
+	}
+	sample := strings.concatenate({"abcdefgh", suffix}, context.temp_allocator)
+	if suffix == "" || (suffix[0] != '-' && suffix[0] != '.') || strings.count(suffix, ".") < 1 || strings.has_suffix(suffix, ".") || !preview_origin_host_valid(sample) {
+		return {}, false, "--app-origin must be like https://*-app.example.com: the label, then - or ., then a host name"
+	}
+	if config.ui_origin == "" do return {}, false, "--app-origin needs --ui-origin: it is where owners sign in, and what protects the Hub from apps"
+	hosts = {suffix = suffix, port = port}
+	taken := [?][2]string {
+		{"--ui-origin", config.ui_origin}, {"--preview-origin", config.preview_origin}, {"public_app_origin", config.public_app_origin},
+		{"oidc_issuer", config.oidc_issuer}, {"oidc_jwks_url", config.oidc_jwks_url}, {"oidc_userinfo_url", config.oidc_userinfo_url},
+		{"oidc_authorize_url", config.oidc_authorize_url}, {"oidc_token_url", config.oidc_token_url},
+		{"oidc_end_session_url", config.oidc_end_session_url}, {"oidc_redirect_uri", config.oidc_redirect_uri},
+	}
+	covers :: proc(hosts: domain.App_Hosts, url: string) -> bool {
+		_, matches := domain.app_host_match(hosts, domain.app_url_host(url, context.temp_allocator))
+		return matches
+	}
+	for entry in taken do if covers(hosts, entry[1]) {
+		return {}, false, strings.concatenate({"--app-origin covers the host of ", entry[0], "; an app could get its name"}, context.temp_allocator)
+	}
+	for origin in strings.split(config.pairing_hub_origins, ",", context.temp_allocator) do if covers(hosts, origin) {
+		return {}, false, "--app-origin covers a host of --pairing-hub-origins; an app could get its name"
+	}
+	return {strings.clone(suffix), strings.clone(port)}, true, ""
+}
+
+// app_origin_notice is the startup line that says whether apps can be opened.
+app_origin_notice :: proc(hosts: domain.App_Hosts) -> string {
+	if hosts.suffix == "" do return "--app-origin is not set: apps run but cannot be opened (SELF_HOSTING.md 1.6c)"
+	return strings.concatenate({"apps are opened at https://<label>", hosts.suffix, ":" if hosts.port != "" else "", hosts.port, "/"}, context.temp_allocator)
 }
 
 // preview_legacy_path_notice is the startup line describing how previews are isolated,

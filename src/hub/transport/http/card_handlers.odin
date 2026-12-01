@@ -311,6 +311,8 @@ card_action_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	card: domain.Card
 	action_ok := false
 	err: domain.Domain_Error
+	app_link: string
+	decision.app_link_url = &app_link
 
 	switch action {
 	case "discard":
@@ -337,5 +339,15 @@ card_action_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 	b := strings.builder_make()
 	write_card_json(&b, card)
-	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
+	if app_link == "" do return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
+	// The only time this URL is shown; the card does not keep it.
+	body := strings.trim_suffix(strings.to_string(b), "}")
+	linked := strings.builder_make()
+	strings.write_string(&linked, body)
+	strings.write_string(&linked, ",\"app_link_url\":\"")
+	write_handler_json_string(&linked, app_link)
+	strings.write_string(&linked, "\"}")
+	resp = respond_success(strings.to_string(linked), req.request_id, auth_ctx_server_time(req))
+	resp.sensitive = true
+	return resp
 }

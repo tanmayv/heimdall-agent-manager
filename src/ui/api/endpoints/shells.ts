@@ -323,7 +323,7 @@ export function setShellSpecClock(now?: () => number): void {
   specClock = now ?? (() => Date.now());
 }
 
-function randomHex(bytes: number): string {
+export function randomHex(bytes: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -331,10 +331,10 @@ function randomHex(bytes: number): string {
  * The bridge's current unseal boot id (relayed by the hub from its hello). A shell
  * enc_spec is bound to it, so the request is refused when it is unknown.
  */
-async function fetchBridgeBootId(bridgeId: string): Promise<string> {
+export async function fetchBridgeBootId(bridgeId: string): Promise<string> {
   const rec: any = await cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/public-key`);
   const bootId = String(rec?.unseal_boot_id || '');
-  if (!/^[0-9a-f]{1,64}$/.test(bootId)) throw new Error(`Bridge ${bridgeId} has not announced a boot id; cannot start a shell`);
+  if (!/^[0-9a-f]{1,64}$/.test(bootId)) throw new Error(`Bridge ${bridgeId} has not announced a boot id; it must be online to take a sealed command`);
   return bootId;
 }
 

@@ -291,3 +291,9 @@ each has `bot-chat-attachment-<local-key>`, `bot-chat-upload-retry-<local-key>`
 (on failure), and `bot-chat-upload-remove-<local-key>`. Stored attachment previews
 use `bot-chat-artifact-<message-id>-<artifact-id>-link` and, for loaded images,
 the corresponding `-image` ID. Local keys survive upload retries.
+
+### Apps
+
+Pages in `src/ui/components/apps` use `apps-<element>[-<app, run, link, volume, secret or machine>]`: rows `apps-row-*`,
+actions `apps-start|stop|restart|open|share-<app>`, tabs `apps-tab-<tab>`, dialogs `apps-share`, `apps-approve`, `apps-secret`,
+`apps-delete-volume`, `apps-confirm`, `apps-link-reveal`, and script inputs `apps-input-<name>`. The gate is `apps-unavailable-<state>`.

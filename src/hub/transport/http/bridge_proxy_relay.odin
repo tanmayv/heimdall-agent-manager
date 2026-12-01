@@ -127,7 +127,8 @@ bridge_proxy_authorise_target :: proc(h: ^Bridge_Handlers, origin_bridge_id, tar
 	// whatever the session kind; the port is read from the session record, never from the
 	// request, so relaxing this does not let a caller choose what gets dialled.
 	if session.status != "running" do return empty, "session_not_running", false
-	if session.server_port <= 0 do return empty, "no_server_port", false
+	// An app session's port is not a declared preview port.
+	if session.server_port <= 0 || session.kind == domain.Shell_Session_Kind_App do return empty, "no_server_port", false
 
 	return session, "", true
 }

@@ -383,6 +383,7 @@ bridge_shell_set_background :: proc(session_id: string) -> bool {
 // later — by then the run has usually finished and there is nothing to do.
 Bridge_Shell_Run_Cap_Ctx :: struct {
 	session_id: string,
+	limit:      time.Duration,
 }
 
 // bridge_shell_run_cap_start arms the 30-minute hard cap on a pty-host-spawned
@@ -403,10 +404,17 @@ Bridge_Shell_Run_Cap_Ctx :: struct {
 // The cap bounds the PROCESS and nothing else: no waiter is consulted, and a
 // dropped or absent waiter neither extends nor shortens it (W4).
 bridge_shell_run_cap_start :: proc(session_id: string, kind: Bridge_Shell_Session_Kind) {
-	if kind != .Run || session_id == "" do return
+	if kind != .Run do return
+	bridge_shell_cap_arm(session_id, BRIDGE_SHELL_HARD_TIMEOUT)
+}
+
+// bridge_shell_cap_arm kills a session that is still live after `limit`.
+bridge_shell_cap_arm :: proc(session_id: string, limit: time.Duration) {
+	if session_id == "" do return
 	heap := runtime.default_allocator()
 	ctx := new(Bridge_Shell_Run_Cap_Ctx, heap)
 	ctx.session_id = strings.clone(session_id, heap)
+	ctx.limit = limit
 	thread.run_with_data(rawptr(ctx), bridge_shell_run_cap_worker)
 }
 
@@ -424,7 +432,7 @@ bridge_shell_run_cap_worker :: proc(data: rawptr) {
 	// that finishes early releases this thread promptly instead of pinning it (and
 	// its stack) for thirty minutes after the work is done. The CAP itself is still
 	// measured from spawn — the loop only changes how often we check.
-	deadline := time.time_add(time.now(), BRIDGE_SHELL_HARD_TIMEOUT)
+	deadline := time.time_add(time.now(), ctx.limit)
 	for {
 		remaining := time.diff(time.now(), deadline)
 		if remaining <= 0 do break

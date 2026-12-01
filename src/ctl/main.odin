@@ -114,7 +114,7 @@ main :: proc() {
 		     "task", "tasks", "events", "channel", "channels", "chat", "chats", "artifact", "artifacts",
 		     "automations", "memory", "cards", "card", "action", "actions", "context", "search", "shell",
 		     "issue", "issues", "project", "projects", "lease", "review", "verify",
-		     "workflow", "workflows":
+		     "workflow", "workflows", "app", "apps":
 			ctl_agent_mode(cmd[:], os.args)
 			return
 		}
@@ -124,9 +124,14 @@ main :: proc() {
 	// context (so `ham-ctl task --help` documents the agent surface).
 	if has_flag(os.args, "--help") || has_flag(os.args, "-h") {
 		switch cmd[0] {
-		case "bridge", "bridges", "agents", "task-chain", "task-chains", "task", "tasks", "events", "channel", "channels", "chat", "chats", "artifact", "artifacts", "automations", "memory", "cards", "card", "action", "actions", "shell", "issue", "issues", "project", "projects", "lease", "review", "verify", "workflow", "workflows":
+		case "bridge", "bridges", "agents", "task-chain", "task-chains", "task", "tasks", "events", "channel", "channels", "chat", "chats", "artifact", "artifacts", "automations", "memory", "cards", "card", "action", "actions", "shell", "issue", "issues", "project", "projects", "lease", "review", "verify", "workflow", "workflows", "app", "apps":
 			print_agent_help(cmd[:]); return
 		}
+	}
+
+	if cmd[0] == "app" || cmd[0] == "apps" {
+		ctl_app_command(cmd[:], os.args)
+		return
 	}
 
 	if cmd[0] == "workflow" || cmd[0] == "workflows" {

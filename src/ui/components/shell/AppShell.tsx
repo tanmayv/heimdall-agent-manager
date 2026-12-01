@@ -97,6 +97,10 @@ import { priorUserClientStateCleared } from '../../store/store';
 import { selectAuxOpen, selectCurrentAuxTreeId } from '../../store/auxPanesSlice';
 import { selectOnlineLockedBridgeIds } from '../../utils/bridgeVaultStatus';
 import TaskChainSelectorModal from '../chains/TaskChainSelectorModal';
+import { AppLinkReveal } from '../apps/AppLinkReveal';
+import { filterAppsNavEntries } from '../apps/appsExperiment';
+import { isAppsRoute } from '../apps/appsModel';
+import { useAppsAccess } from '../apps/useApps';
 import { ActionsRouteGate } from '../actions/ActionsRouteGate';
 import { filterActionsNavEntries } from '../actions/actionsExperiment';
 import { useActionsAccess } from '../actions/useActionsAccess';
@@ -121,6 +125,7 @@ const BridgesPanel = lazy(() => import('../settings/BridgesPanel'));
 const ProjectsPanel = lazy(() => import('../settings/ProjectsPanel'));
 const TemplatesPanel = lazy(() => import('../settings/TemplatesPanel'));
 const AppearanceSettings = lazy(() => import('../settings/AppearanceSettings'));
+const AppsRoute = lazy(() => import('../apps/AppsRoute'));
 const ProjectListPage = lazy(() => import('../projects/ProjectListPage'));
 const ProjectViewPage = lazy(() => import('../projects/ProjectViewPage'));
 const ProjectFormPage = lazy(() => import('../projects/ProjectFormPage'));
@@ -213,6 +218,7 @@ const NAV_ROUTES: ShellRoute[] = [
   // Task Chains are no longer sidebar destinations (their routes still work).
   { path: '/new', label: 'New', icon: 'plus', description: 'Start a new conversation', group: 'primary' },
   { path: '/actions', label: 'Actions', icon: 'clock', description: 'Scheduled and on-demand prompts sent to your agents', group: 'primary' },
+  { path: '/apps', label: 'Apps', icon: 'rocket', description: 'Apps and scripts that run on your machines', group: 'primary' },
   { path: '/projects', label: 'Projects', icon: 'grid', description: 'Projects, their agents, memory and bridge paths', group: 'primary' },
   { path: '/agents', label: 'Agents', icon: 'bot', description: 'Agent identities and sessions', group: 'primary' },
   { path: '/memory', label: 'Memory', icon: 'spark', description: 'Durable facts, habits & skills for your agents', group: 'primary' },
@@ -279,6 +285,7 @@ function routeTitle(path: string): string {
   if (path.startsWith('/actions/') && path.endsWith('/edit')) return 'Edit action';
   if (path.startsWith('/actions/')) return 'Action detail';
   if (path.startsWith('/actions')) return 'Actions';
+  if (isAppsRoute(path)) return 'Apps';
   if (path === '/chains/new') return 'New task chain';
   if (path.startsWith('/chains/') && path.includes('/tasks/')) return 'Ticket detail';
   if (path.startsWith('/chains/')) return 'Task chain';
@@ -323,6 +330,7 @@ function routeDescription(path: string): string {
   if (path.startsWith('/actions/') && path.endsWith('/edit')) return 'Update the prompt or schedule for this action.';
   if (path.startsWith('/actions/')) return 'One action: its prompt, its schedule and the agent it targets.';
   if (path.startsWith('/actions')) return 'Scheduled and on-demand prompts sent to your agents.';
+  if (isAppsRoute(path)) return 'Apps and scripts that run on your machines.';
   if (path.startsWith('/chains/')) return 'Creation-ordered ticket list and ticket-detail route outlet. No graph editor or global inspector is present.';
   if (path.startsWith('/agents/')) return 'Agent overview, sessions, Bridges, and memory tabs will attach to this route.';
   if (path.startsWith('/library/artifacts/')) return 'Fullscreen artifact viewer route owned by the Library surface.';
@@ -392,6 +400,7 @@ function routeBreadcrumbs(path: string, conversations: ConversationSummary[] = [
   if (path === '/actions/new') return [{ label: 'Actions', href: '/actions' }, { label: 'New Action' }];
   if (path.startsWith('/actions/') && path.endsWith('/edit')) return [{ label: 'Actions', href: '/actions' }, { label: 'Edit Action' }];
   if (path.startsWith('/actions')) return [{ label: 'Actions' }];
+  if (isAppsRoute(path)) return [{ label: 'Apps' }];
   if (path.startsWith('/library')) return [{ label: 'Library' }];
   if (path.startsWith('/issues')) return [{ label: 'Issues' }];
   if (path.startsWith('/agents')) return [{ label: 'Agents' }];
@@ -1124,7 +1133,7 @@ function RouteOutlet({
   const lspFlagPending = isLspRoute && experimentsQuery.data === undefined && !experimentsQuery.isError;
   const isMappedRoute = useMemo(() => {
     return [
-      '/home', '/new', '/cards', '/conversations', '/conversations/new', '/actions', '/projects', '/chains', '/chains/new', '/agents', '/agents/new', '/library', '/memory', '/shells', '/settings', '/issues',
+      '/home', '/new', '/cards', '/conversations', '/conversations/new', '/actions', '/apps', '/projects', '/chains', '/chains/new', '/agents', '/agents/new', '/library', '/memory', '/shells', '/settings', '/issues',
     ].some((known) => path === known || path.startsWith(`${known}/`)) ||
       path.startsWith('/c/') ||
       path === BOT_CHAT_ROUTE ||
@@ -1234,6 +1243,9 @@ function RouteOutlet({
               <ActionViewPage actionId={decodeURIComponent(path.slice('/actions/'.length))} />
             )}
           </ActionsRouteGate>
+        ) : isAppsRoute(path) ? (
+          // Gated inside: nothing of Apps is mounted or fetched while the experiment is off.
+          <AppsRoute path={path} />
         ) : path === '/shells' ? (
           <ShellListPage />
         ) : path.startsWith('/shells/') ? (
@@ -1862,7 +1874,8 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
   // chrome. Resetting window scroll would fight that pan and is a prohibited scroll reset.
 
   const actionsAccess = useActionsAccess();
-  const primary = filterActionsNavEntries(NAV_ROUTES.filter((item) => item.group === 'primary'), actionsAccess);
+  const appsAccess = useAppsAccess();
+  const primary = filterAppsNavEntries(filterActionsNavEntries(NAV_ROUTES.filter((item) => item.group === 'primary'), actionsAccess), appsAccess);
   const conversationTree = useMemo(() => buildProjectConversationTree(conversations, liveProjects), [conversations, liveProjects]);
   const isEffectiveCollapsed = isMobile ? !drawerOpen : collapsed;
   const isWorkspaceRoute = isAgentConversationRoute(path);
@@ -2175,6 +2188,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
       />
       <AttentionDeck open={attentionOpen} onClose={() => setAttentionOpen(false)} range={attentionRange} onRangeChange={setAttentionRange} />
       {attentionOpen ? null : <AttentionErrorToast />}
+      <AppLinkReveal />
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onNavigate={handlePaletteNavigate} onAction={handlePaletteAction} actions={paletteActions} actionsEnabled={actionsAccess === 'enabled'} currentPath={path} conversationGroups={conversationTree.map((group) => ({ projectId: group.project.projectId, projectName: group.project.name, conversations: group.conversations.map((c) => ({ conversationId: c.conversationId, agentInstanceId: c.agentInstanceId, title: displayConversationTitle(c), agentName: c.agentName, isCoordinator: c.isCoordinator, runtimeStatus: c.runtimeStatus, activityStatus: c.activityStatus, unreadCount: c.unreadCount })) }))} chainGroups={chainGroups} />
       <ConversationSelectorModal

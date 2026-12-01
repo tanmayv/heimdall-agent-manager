@@ -4,12 +4,14 @@ Shell_Session_Kind :: enum {
 	Run,
 	Shell,
 	Server,
+	App,
 }
 
 shell_session_kind_string := [Shell_Session_Kind]string{
 	.Run    = "run",
 	.Shell  = "shell",
 	.Server = "server",
+	.App    = "app",
 }
 
 // The wire/storage spelling of each kind, for the many callers that hold a
@@ -20,6 +22,7 @@ shell_session_kind_string := [Shell_Session_Kind]string{
 Shell_Session_Kind_Run    :: "run"
 Shell_Session_Kind_Shell  :: "shell"
 Shell_Session_Kind_Server :: "server"
+Shell_Session_Kind_App    :: "app"
 
 shell_session_kind_from_string :: proc(s: string) -> (Shell_Session_Kind, bool) {
 	for spelling, kind in shell_session_kind_string {
@@ -35,6 +38,7 @@ shell_session_kind_from_string :: proc(s: string) -> (Shell_Session_Kind, bool) 
 //   run    — AGENT scoped.            Keyed by agent_instance_id.
 //   server — TASK CHAIN + BRIDGE.     Keyed by chain_id AND bridge_id.
 //   shell  — BRIDGE scoped.           Keyed by bridge_id; chain_id optional.
+//   app    — APP RUN + BRIDGE.        Keyed by app_run_id AND bridge_id.
 //
 // This is ONE definition, in the same spirit as SHELL_SESSION_TERMINAL_STATUSES
 // below: the service validates against it, the repository builds its list
@@ -45,6 +49,7 @@ Shell_Session_Scope_Column :: enum {
 	Bridge,
 	Chain,
 	Agent_Instance,
+	App_Run,
 }
 
 // Shell_Session_Scope_Rule describes one kind's scope contract.
@@ -74,9 +79,10 @@ Shell_Session_Scope_Rule :: struct {
 }
 
 SHELL_SESSION_SCOPE_RULES := [Shell_Session_Kind]Shell_Session_Scope_Rule{
-	.Run    = {key = {.Agent_Instance},   forbidden = {.Chain}},
-	.Server = {key = {.Chain, .Bridge},   forbidden = {.Agent_Instance}},
-	.Shell  = {key = {.Bridge},           optional = {.Chain}, forbidden = {.Agent_Instance}},
+	.Run    = {key = {.Agent_Instance},   forbidden = {.Chain, .App_Run}},
+	.Server = {key = {.Chain, .Bridge},   forbidden = {.Agent_Instance, .App_Run}},
+	.Shell  = {key = {.Bridge},           optional = {.Chain}, forbidden = {.Agent_Instance, .App_Run}},
+	.App    = {key = {.App_Run, .Bridge}, forbidden = {.Chain, .Agent_Instance}},
 }
 
 shell_session_scope_rule :: proc(kind: Shell_Session_Kind) -> Shell_Session_Scope_Rule {
@@ -91,6 +97,7 @@ shell_session_scope_column_value :: proc(s: Shell_Session, col: Shell_Session_Sc
 	case .Bridge:         return s.bridge_id
 	case .Chain:          return s.chain_id
 	case .Agent_Instance: return s.agent_instance_id
+	case .App_Run:        return s.app_run_id
 	}
 	return ""
 }
@@ -100,6 +107,7 @@ shell_session_scope_column_name :: proc(col: Shell_Session_Scope_Column) -> stri
 	case .Bridge:         return "bridge_id"
 	case .Chain:          return "chain_id"
 	case .Agent_Instance: return "agent_instance_id"
+	case .App_Run:        return "app_run_id"
 	}
 	return ""
 }
@@ -150,6 +158,8 @@ shell_session_validate_scope :: proc(s: Shell_Session) -> (col: string, missing:
 //   shell  — USER ONLY. It is an interactive terminal; an agent has no terminal
 //            to type into.
 //   server — EITHER. Explicitly "do not build an agent-only variant".
+//   app    — THE HUB ONLY (the apps service), and the bridge runs it only under the
+//            owner's standing grant. No caller's credentials make it a starter.
 //
 // This is AUTHORIZATION and is deliberately NOT part of the scope rules, which
 // are STRUCTURAL (which columns identify a session). Conflating the two is what
@@ -158,12 +168,14 @@ shell_session_validate_scope :: proc(s: Shell_Session) -> (col: string, missing:
 Shell_Session_Starter :: enum {
 	Agent,
 	User,
+	Hub, // never derived from a caller's credentials
 }
 
 SHELL_SESSION_STARTER_RULES := [Shell_Session_Kind]bit_set[Shell_Session_Starter]{
 	.Run    = {.Agent},
 	.Shell  = {.User},
 	.Server = {.Agent, .User},
+	.App    = {.Hub},
 }
 
 // shell_session_kind_may_start answers whether `starter` is allowed to create a
@@ -180,6 +192,7 @@ shell_session_starters_string :: proc(kind: Shell_Session_Kind) -> string {
 	case {.Agent}:        return "an agent"
 	case {.User}:         return "a user"
 	case {.Agent, .User}: return "an agent or a user"
+	case {.Hub}:          return "the apps service"
 	}
 	return "nobody"
 }
@@ -219,10 +232,12 @@ shell_session_run_may_background :: proc(s: Shell_Session) -> (ok: bool, reason:
 //
 // The scope of each cap follows the kind's own scope rule rather than being
 // chosen independently: runs are agent-scoped, so the cap is per agent instance;
-// servers are chain-scoped, so the cap is per chain. Only LIVE sessions count —
+// servers are chain-scoped, so the cap is per chain; apps are run-scoped, so per app
+// run (a manifest has at most 16 processes). Only LIVE sessions count —
 // a terminal one holds nothing.
 SHELL_SESSION_MAX_LIVE_RUNS_PER_AGENT :: 32
 SHELL_SESSION_MAX_LIVE_SERVERS_PER_CHAIN :: 16
+SHELL_SESSION_MAX_LIVE_APPS_PER_RUN :: 16
 
 Shell_Session_Status_Starting :: "starting"
 Shell_Session_Status_Running  :: "running"
@@ -256,7 +271,8 @@ Shell_Session :: struct {
 	project_id:          string,
 	chain_id:            string,
 	agent_instance_id:   string,
-	kind:                string, // "run" | "shell" | "server" (see Shell_Session_Kind)
+	app_run_id:          string, // kind=app only
+	kind:                string, // "run" | "shell" | "server" | "app" (see Shell_Session_Kind)
 	label:               string,
 	cmd:                 string,
 	cwd:                 string,
@@ -396,6 +412,7 @@ shell_session_destroy :: proc(s: Shell_Session) {
 	delete(s.project_id)
 	delete(s.chain_id)
 	delete(s.agent_instance_id)
+	delete(s.app_run_id)
 	delete(s.kind)
 	delete(s.conversation_id)
 	delete(s.kill_requested_at)

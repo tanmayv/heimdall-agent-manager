@@ -23,20 +23,23 @@ bridge_cause_error_code :: proc(cause: string) -> contracts.Error_Code {
 		return .None
 	case "vault_locked":
 		return .Vault_Locked
-	case "bridge_busy", "search_not_ready", "host_unavailable", "response_backpressure", "pty_host_unreachable", "provider_catalog_not_ready":
+	case "bridge_busy", "busy", "bridge_reconciling", "search_not_ready", "host_unavailable", "response_backpressure", "pty_host_unreachable", "provider_catalog_not_ready":
 		return .Bridge_Busy
 	case "deadline_exceeded", "capture_timeout":
 		return .Bridge_Timeout
 	case "path_not_found", "git_root_not_found", "session_not_found":
 		return .Not_Found
-	case "path_outside_root", "permission_denied", "cannot_delete_root":
+	case "path_outside_root", "permission_denied", "cannot_delete_root", "grant_missing", "grant_mismatch", "grant_changed", "grant_unreadable", "grant_invalid",
+	     "grant_bad_seal", "grant_stale_epoch", "grant_wrong_target", "grant_expired":
 		return .Forbidden
 	case "path_exists", "path_exists_not_dir", "dest_exists", "dir_not_empty", "session_not_running",
-	     "agent_not_running", "runtime_held":
+	     "agent_not_running", "runtime_held", "app_start_only", "app_port_fixed", "app_port_in_use", "app_not_prepared",
+	     "app_session_mismatch", "app_already_running", "app_secrets_unavailable", "app_volume_in_use", "app_volume_missing", "secret_locked", "secret_unreadable", "app_service_not_running",
+	     "app_run_ended", "app_env_conflict", "inputs_missing", "commit_not_published", "ref_not_found":
 		return .Conflict
 	case "path_not_directory", "path_is_directory", "not_a_file", "unsupported_type", "file_too_large",
 	     "invalid_ref", "missing_message", "missing_file", "untracked_file", "no_server_port", "missing_path", "missing_paths", "missing_branch",
-	     "invalid_envelope", "limit_exceeded", "query_too_short", "invalid_vault_key", "invalid_command", "invalid_payload",
+	     "invalid_envelope", "limit_exceeded", "query_too_short", "inputs_invalid", "manifest_invalid", "manifest_missing", "invalid_commit", "invalid_vault_key", "invalid_command", "invalid_payload",
 	     "missing_command_id", "missing_session_id", "command_too_large", "missing_cmd",
 	     "invalid_cwd", "missing_fields", "vault_unseal_failed":
 		return .Validation_Failed

@@ -9,6 +9,8 @@ import "core:strings"
 import "core:thread"
 import "core:time"
 import contracts "odin_test:contracts"
+import domain "odin_test:hub/domain"
+import auth_service "odin_test:hub/service/auth"
 import dbt "odin_test:hub/platform/dbtelemetry"
 import metrics "odin_test:lib/metrics"
 import ws "odin_test:lib/ws"
@@ -26,6 +28,8 @@ Server_Config :: struct {
 	ui_origin: string,
 	preview_ctx: rawptr,
 	preview_handler: Upgrade_Handler_Proc,
+	app_hosts: domain.App_Hosts,
+	app_gateway: ^App_Gateway,
 }
 
 Server_State :: struct {
@@ -107,7 +111,20 @@ handle_client :: proc(client: net.TCP_Socket, source: net.Endpoint, router: ^Rou
 	req_obj = event_webhook_redact(req_obj)
 	// The preview origin is a separate security boundary. Dispatch it before
 	// OPTIONS and every router path so no Hub API can ever be reached by Host.
-	if config.preview_origin != "" && preview_origin_host_matches(header_value(headers, "Host"), config.preview_origin) {
+	// So is every app host. All of them are dispatched here, also those no app has.
+	host := header_value(headers, "Host")
+	if label, is_app_host := domain.app_host_match(config.app_hosts, host); is_app_host {
+		context.allocator = heap
+		app_gateway_handler(config.app_gateway, req_obj, client, label)
+		return
+	}
+	// App hosts are same-site with the Hub and the preview host, so the browser adds the viewer's cookies to
+	// what an app sends there. An app has no business with either, whatever the method.
+	if domain.app_origin_is_app(config.app_hosts, header_value(headers, "Origin")) {
+		write_http_response(client, Response{status = 403, content_type = "application/json", body = csrf_rejected_body("requests from an app are not accepted here")})
+		return
+	}
+	if config.preview_origin != "" && preview_origin_host_matches(host, config.preview_origin) {
 		context.allocator = heap
 		if config.preview_handler != nil do config.preview_handler(config.preview_ctx, req_obj, client)
 		return
@@ -224,7 +241,7 @@ parse_headers :: proc(request: string) -> []contracts.HTTP_Header {
 		if first { first = false; continue }
 		colon := strings.index_byte(line, ':')
 		if colon <= 0 do continue
-		append(&out, contracts.HTTP_Header{name = strings.clone(strings.trim_space(line[:colon])), value = strings.clone(strings.trim_space(line[colon + 1:]))})
+		append(&out, contracts.HTTP_Header{name = strings.clone(auth_service.trim_ows(line[:colon])), value = strings.clone(auth_service.trim_ows(line[colon + 1:]))})
 	}
 	return out[:]
 }
@@ -297,6 +314,7 @@ status_text :: proc(status: int) -> string {
  case 415: return "Unsupported Media Type"
 	case 429: return "Too Many Requests"
 	case 500: return "Internal Server Error"
+	case 502: return "Bad Gateway"
 	case 503: return "Service Unavailable"
 	}
 	return "OK"

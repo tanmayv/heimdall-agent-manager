@@ -31,6 +31,9 @@ Preview_Tunnel_Stream :: struct {
 	cond:   sync.Cond,
 	chunks: [dynamic][]byte,
 	closed: bool,
+	// queued is what the relay has not written yet; max_queued > 0 limits it, and passing it ends the stream.
+	queued, max_queued: int, // queued: atomic
+	overflow:           bool, // atomic
 }
 
 Shell_Session_Service :: struct {
@@ -69,6 +72,7 @@ Shell_Session_Service :: struct {
 	tunnel_streams: map[string]^Preview_Tunnel_Stream, // stream_id → live stream
 	tunnel_mu:      sync.Mutex,
 	live_agents: ^agent_service.Agent_Service,
+	bridges:     ^iface.Bridge_Repository, // app sessions: owner and feature checks
 }
 
 new_shell_session_service :: proc(
@@ -817,21 +821,7 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 	_, upsert_err := iface.shell_session_upsert(svc.repo, session)
 	if upsert_err.code != .None do return {}, false, upsert_err
 
-	// Track owner and bridge for handle_exited and attach-gating (heap-allocated keys + values).
-	heap := runtime.heap_allocator()
-	sync.mutex_lock(&svc.mu)
-	svc.session_owners[strings.clone(session_id, heap)] = strings.clone(string(owner), heap)
-	svc.session_bridges[strings.clone(session_id, heap)] = strings.clone(input.bridge_id, heap)
-	sync.mutex_unlock(&svc.mu)
-
-	// Notify the operational session lists for all three kinds before the bridge
-	// round trip. A refused start is corrected by the terminal event below.
-	if svc.events != nil {
-		evt := _shell_session_started_event_json(session_id, session.kind, session.status, session.chain_id)
-		// `owner` is a User_ID here, unlike the exited path where it has already been
-		// read back out of svc.session_owners as a plain string.
-		events.publish_owned(svc.events, string(owner), evt)
-	}
+	_shell_session_track_started(svc, session)
 
 	// Send shell_start to bridge and wait for reply.
 	// cmd_id is NOT freed here, and must not be. platform.generate_id returns
@@ -858,6 +848,31 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 		30_000,
 	)
 
+	return _shell_session_apply_start_reply(svc, session, reply, reply_ok, reply_err)
+}
+
+// _shell_session_track_started remembers a new session's owner and bridge and announces it.
+_shell_session_track_started :: proc(svc: ^Shell_Session_Service, session: domain.Shell_Session) {
+	// Track owner and bridge for handle_exited and attach-gating (heap-allocated keys + values).
+	heap := runtime.heap_allocator()
+	sync.mutex_lock(&svc.mu)
+	svc.session_owners[strings.clone(session.session_id, heap)] = strings.clone(session.owner_user_id, heap)
+	svc.session_bridges[strings.clone(session.session_id, heap)] = strings.clone(session.bridge_id, heap)
+	sync.mutex_unlock(&svc.mu)
+
+	// Notify the operational session lists for every kind before the bridge
+	// round trip. A refused start is corrected by the terminal event below.
+	if svc.events != nil {
+		evt := _shell_session_started_event_json(session.session_id, session.kind, session.status, session.chain_id)
+		events.publish_owned(svc.events, session.owner_user_id, evt)
+	}
+}
+
+// _shell_session_apply_start_reply finishes a start whose row is stored as "starting": it records
+// the bridge's answer. Shared by shell_session_create and shell_session_start_app. It takes
+// ownership of the reply.
+_shell_session_apply_start_reply :: proc(svc: ^Shell_Session_Service, starting: domain.Shell_Session, reply: string, reply_ok: bool, reply_err: domain.Domain_Error) -> (domain.Shell_Session, bool, domain.Domain_Error) {
+	session := starting
 	// REQ-SHELL-16 D2: a start failure is a TERMINAL row, so it must carry a finish
 	// time. Both branches below set Failed; neither stamped finished_at, which left
 	// exactly one row in the table terminal with no finish time (sh_18d97f993089313f)
@@ -877,7 +892,7 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 		session.status      = domain.Shell_Session_Status_Failed
 		session.finished_at = platform.clock_now(svc.clock)
 		_, _ = iface.shell_session_upsert(svc.repo, session)
-		_publish_start_refused(svc, string(owner), session_id, reply_err, session.bridge_id)
+		_publish_start_refused(svc, session.owner_user_id, session.session_id, reply_err, session.bridge_id)
 		return session, false, reply_err
 	}
 	defer delete(reply)
@@ -887,11 +902,13 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 		session.finished_at = platform.clock_now(svc.clock)
 		_, _ = iface.shell_session_upsert(svc.repo, session)
 		start_err := _bridge_failure(reply, "bridge failed to start shell session", session.bridge_id)
-		_publish_start_refused(svc, string(owner), session_id, start_err, session.bridge_id)
+		_publish_start_refused(svc, session.owner_user_id, session.session_id, start_err, session.bridge_id)
 		return session, false, start_err
 	}
 
 	session.pid             = _json_int(reply, "pid", 0)
+	// Only an app's port is chosen by its bridge.
+	if session.kind == domain.Shell_Session_Kind_App do session.server_port = _json_int(reply, "server_port", 0)
 	session.last_activity_at = platform.clock_now(svc.clock)
 
 	// KILL BEFORE START (REQ-SHELL-3 work item 5b). A kill can be accepted while this
@@ -908,7 +925,7 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 	// (bridge_hub_handle_shell_start consuming its pending intent at spawn time) still
 	// applies the kill, so a re-read that cannot be done degrades to the bridge's
 	// guarantee rather than to silence.
-	if current, still_there, reread_err := iface.shell_session_get(svc.repo, string(owner), session_id); still_there && reread_err.code == .None {
+	if current, still_there, reread_err := iface.shell_session_get(svc.repo, session.owner_user_id, session.session_id); still_there && reread_err.code == .None {
 		// (1) Do not resurrect a row that already went terminal. A shell_exited for a
 		// session killed this early can land while we are still holding the start reply,
 		// and writing Running over it would report a dead process as live — with no
@@ -924,7 +941,7 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 			session.status           = domain.Shell_Session_Status_Running
 			session.kill_requested_at = current.kill_requested_at
 			_, _ = iface.shell_session_upsert(svc.repo, session)
-			_ = _shell_session_dispatch_kill(svc, session.bridge_id, session_id, session.run_seq)
+			_ = _shell_session_dispatch_kill(svc, session.bridge_id, session.session_id, session.run_seq)
 			return session, true, domain.Domain_Error{}
 		}
 	}
@@ -1453,6 +1470,7 @@ shell_session_set_port :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth
 	if domain.shell_session_is_terminal(session) {
 		return session, false, domain.domain_error(.Conflict, "session has already terminated")
 	}
+	if session.kind == domain.Shell_Session_Kind_App do return session, false, domain.domain_error(.Conflict, "the bridge chooses an app's port")
 
 	cmd_id := platform.generate_id(svc.ids, "cmd_sh_set_port_")
 	cmd_json := _shell_set_port_command_json(cmd_id, session_id, server_port)
@@ -1980,11 +1998,11 @@ _shell_run_notify_command_json :: proc(cmd_id, session_id, agent_instance_id, st
 
 // shell_session_tunnel_register creates and registers a new in-flight tunnel stream.
 // The returned pointer is valid until shell_session_tunnel_unregister is called.
-shell_session_tunnel_register :: proc(svc: ^Shell_Session_Service, stream_id: string) -> ^Preview_Tunnel_Stream {
+shell_session_tunnel_register :: proc(svc: ^Shell_Session_Service, stream_id: string, max_queued := 0) -> ^Preview_Tunnel_Stream {
 	heap := runtime.heap_allocator()
 	stream := new(Preview_Tunnel_Stream, heap)
 	stream.chunks = make([dynamic][]byte, heap)
-	stream.closed = false
+	stream.max_queued = max_queued
 	sync.mutex_lock(&svc.tunnel_mu)
 	svc.tunnel_streams[strings.clone(stream_id, heap)] = stream
 	sync.mutex_unlock(&svc.tunnel_mu)
@@ -1992,7 +2010,7 @@ shell_session_tunnel_register :: proc(svc: ^Shell_Session_Service, stream_id: st
 }
 
 // shell_session_tunnel_deliver appends a data chunk to a live tunnel stream.
-// No-op if the stream is already closed or not found.
+// No-op if the stream is already closed or not found; ends the stream when its queue is full.
 // tunnel_mu is held through the stream.mu section so that tunnel_unregister cannot
 // free the stream between the map lookup and the stream.mu lock (UAF guard).
 shell_session_tunnel_deliver :: proc(svc: ^Shell_Session_Service, stream_id: string, data: []byte) {
@@ -2004,11 +2022,20 @@ shell_session_tunnel_deliver :: proc(svc: ^Shell_Session_Service, stream_id: str
 		chunk := make([]byte, len(data), heap)
 		copy(chunk, data)
 		sync.mutex_lock(&stream.mu)
-		if !stream.closed {
-			append(&stream.chunks, chunk)
+		if stream.closed {
+			delete(chunk, heap)
+		} else if stream.max_queued > 0 && sync.atomic_load(&stream.queued) + len(data) > stream.max_queued {
+			// The reader takes less than the app sends: the relay ends the stream, and nothing is kept for it.
+			delete(chunk, heap)
+			for waiting in stream.chunks do delete(waiting, heap)
+			clear(&stream.chunks)
+			stream.closed = true
+			sync.atomic_store(&stream.overflow, true)
 			sync.cond_signal(&stream.cond)
 		} else {
-			delete(chunk, heap)
+			append(&stream.chunks, chunk)
+			sync.atomic_add(&stream.queued, len(data))
+			sync.cond_signal(&stream.cond)
 		}
 		sync.mutex_unlock(&stream.mu)
 	}
@@ -2202,6 +2229,10 @@ _shell_session_check_cap :: proc(svc: ^Shell_Session_Service, owner: string, kin
 		cap_value   = domain.SHELL_SESSION_MAX_LIVE_SERVERS_PER_CHAIN
 		scope_col   = .Chain
 		scope_label = "task chain"
+	case .App:
+		cap_value   = domain.SHELL_SESSION_MAX_LIVE_APPS_PER_RUN
+		scope_col   = .App_Run
+		scope_label = "app run"
 	case .Shell:
 		return domain.Domain_Error{}, false
 	}

@@ -54,6 +54,7 @@ Every operation object MUST carry a top-level `"label"`: a concise, plain-Englis
 - `task_chain.set_status`: `chain_id`, `status` (`"completed"`, `"cancelled"`, `"active"`)
 - `project.update`: `project_id`, `name`, `description`
 - `agent.prompt`: `instance_id`, `prompt`
+- `app.link.create`: `app_id` (id or name), optional `expires_in_hours`. A secret link to the published app. It must be the only operation, with exactly this label: `Create a secret link, until revoked: anyone who has it can open app <app_id>`, or `for <n> hours` in place of `until revoked`. Only the owner can accept, and only the owner sees the URL.
 
 Common card types, what to detect and the operations they use:
 - **Memory consolidation:** detect duplicate or fragmented memories covering the same topic. One atomic card, `memory.delete` for each duplicate plus one `memory.create` for the single synthesized, comprehensive memory.

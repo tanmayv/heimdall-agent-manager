@@ -7,6 +7,7 @@ import http "odin_test:hub/transport/http"
 import bridge_service "odin_test:hub/service/bridge"
 import taskv2 "odin_test:hub/service/taskv2"
 import bots "odin_test:hub/service/bots"
+import apps_service "odin_test:hub/service/apps"
 import retention_service "odin_test:hub/service/retention"
 
 run :: proc(config: Hub_Config) -> (bool, string) {
@@ -27,6 +28,12 @@ run :: proc(config: Hub_Config) -> (bool, string) {
 	// Retention has its own thread so a slow cleanup never delays the reaper.
 	// thread-spawn: startup (caller's allocator is the process heap)
 	thread.run_with_data(rawptr(&graph.retention), retention_thread_entry)
+	// Apps & Scripts: every open run converges from its stored state, also after a Hub restart.
+	// thread-spawn: startup (caller's allocator is the process heap)
+	thread.run_with_data(rawptr(&graph.apps), apps_thread_entry)
+	// Looking for new versions waits for bridges, so it has its own thread.
+	// thread-spawn: startup (caller's allocator is the process heap)
+	thread.run_with_data(rawptr(&graph.apps), apps_update_thread_entry)
 	// Promoted bridge releases: fetched now and every 30 min off the request path;
 	// GET /bridges and update checks read only the in-memory snapshot.
 	bridge_service.bridge_catalog_refresher_start(&graph.bridge_update_catalog)
@@ -47,6 +54,8 @@ run :: proc(config: Hub_Config) -> (bool, string) {
 		ui_origin = config.ui_origin,
 		preview_ctx = rawptr(&graph.shell_session_stream_handlers),
 		preview_handler = http.preview_origin_handler,
+		app_hosts = config.app_hosts,
+		app_gateway = &graph.app_gateway,
 	})
 	bridge_service.bridge_catalog_refresher_stop(&graph.bridge_update_catalog)
 	if !served do return false, "hub server failed"
@@ -57,6 +66,18 @@ run :: proc(config: Hub_Config) -> (bool, string) {
 retention_thread_entry :: proc(data: rawptr) {
 	if data == nil do return
 	retention_service.loop((^retention_service.Worker)(data))
+}
+
+// apps_thread_entry adapts apps.reconcile_loop to the thread.run_with_data ABI.
+apps_thread_entry :: proc(data: rawptr) {
+	if data == nil do return
+	apps_service.reconcile_loop((^apps_service.Service)(data))
+}
+
+// apps_update_thread_entry adapts apps.update_loop to the thread.run_with_data ABI.
+apps_update_thread_entry :: proc(data: rawptr) {
+	if data == nil do return
+	apps_service.update_loop((^apps_service.Service)(data))
 }
 
 // reaper_thread_entry adapts reaper_loop to the thread.run_with_data ABI.

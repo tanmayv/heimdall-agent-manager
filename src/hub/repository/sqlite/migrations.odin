@@ -1182,6 +1182,13 @@ migration_order :: [?]string {
 	"289_attention_refresh.sql",
 	"290_extension_version_sync_0_5_105.sql",
 	"291_extension_version_sync_0_5_106.sql",
+	"apps_001.sql",
+	"apps_002_grants.sql",
+	"apps_003_session_run.sql",
+	"apps_004_runtime.sql",
+	"apps_005_newest_version.sql",
+	"apps_005_secrets.sql",
+	"apps_006_links.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1846,6 +1853,13 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "238_extension_version_sync_0_5_75.sql" do return strings.clone(MIGRATION_238_EXTENSION_VERSION_SYNC)
  if name == "actions_011_prompt_expiry.sql" do return strings.clone(MIGRATION_ACTIONS_011_PROMPT_EXPIRY)
 	if name == "webhooks_002_dedupe_header.sql" do return strings.clone(MIGRATION_WEBHOOKS_002_DEDUPE_HEADER)
+	if name == "apps_001.sql" do return strings.clone(MIGRATION_APPS_001)
+	if name == "apps_002_grants.sql" do return strings.clone(MIGRATION_APPS_002_GRANTS)
+	if name == "apps_003_session_run.sql" do return strings.clone(MIGRATION_APPS_003_SESSION_RUN)
+	if name == "apps_004_runtime.sql" do return strings.clone(MIGRATION_APPS_004_RUNTIME)
+	if name == "apps_005_newest_version.sql" do return strings.clone(MIGRATION_APPS_005_NEWEST_VERSION)
+	if name == "apps_005_secrets.sql" do return strings.clone(MIGRATION_APPS_005_SECRETS)
+	if name == "apps_006_links.sql" do return strings.clone(MIGRATION_APPS_006_LINKS)
 	if name == "webhooks_001.sql" do return strings.clone(MIGRATION_WEBHOOKS_001)
 	if name == "actions_010_agent_automation_audit.sql" do return strings.clone(MIGRATION_ACTIONS_010_AGENT_AUTOMATION_AUDIT)
 	if name == "actions_001_reset.sql" do return strings.clone(MIGRATION_ACTIONS_001_RESET)
@@ -2754,6 +2768,20 @@ upgrade_memory_action_expiry_schema :: proc(conn: ^Conn) -> bool {
 }
 
 MIGRATION_EVENTS_009_INCREMENTAL_INBOX :: #load("migrations/events_009_incremental_inbox.sql", string)
+
+MIGRATION_APPS_001 :: #load("migrations/apps_001.sql", string)
+
+MIGRATION_APPS_002_GRANTS :: #load("migrations/apps_002_grants.sql", string)
+
+MIGRATION_APPS_003_SESSION_RUN :: #load("migrations/apps_003_session_run.sql", string)
+
+MIGRATION_APPS_004_RUNTIME :: #load("migrations/apps_004_runtime.sql", string)
+
+MIGRATION_APPS_005_NEWEST_VERSION :: #load("migrations/apps_005_newest_version.sql", string)
+
+MIGRATION_APPS_005_SECRETS :: #load("migrations/apps_005_secrets.sql", string)
+
+MIGRATION_APPS_006_LINKS :: #load("migrations/apps_006_links.sql", string)
 
 MIGRATION_WEBHOOKS_001 :: #load("migrations/webhooks_001.sql",string)
 

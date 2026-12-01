@@ -71,6 +71,7 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 	case "issue", "issues": ctl_issues_command(cmd[idx:], args); return
 	case "vault":           ctl_vault_command(cmd[idx:], args); return
 	case "project", "projects": ctl_projects_command(cmd[idx:], args); return
+	case "app", "apps": ctl_app_command(cmd[idx:], args); return
 	}
 	print_agent_help(cmd[idx:])
 }
@@ -2034,6 +2035,7 @@ print_agent_help :: proc(cmd: []string) {
 	case "extension", "extensions": print_help_extension(); return
 	case "issue", "issues": print_issues_help(); return
 	case "project", "projects": print_projects_help(); return
+	case "app", "apps": print_app_help(sub); return
 	case "vault": print_vault_help(); return
 	case "context": fmt.println("ham-ctl context\nOne-shot snapshot of this instance: chain, current task, unread counts.\nExample:\n  ham-ctl context"); return
 	case "start-success": fmt.println("ham-ctl start-success\nSignal this instance is ready (idempotent).\nExample:\n  ham-ctl start-success"); return
@@ -2065,6 +2067,7 @@ print_help_overview :: proc() {
 	fmt.println("  shell       Manage PTY/shell sessions on the Bridge host (start/kill/signal/restart/list/log/capture)")
 	fmt.println("  issue       Issues, bugs, and blockers (list, show, create, update, comment, vote, unvote)")
 	fmt.println("  projects    Manage projects (list, show, create, update)")
+	fmt.println("  app         Apps and scripts (list, show, start, stop, restart, run, logs, versions, rollback)")
 	fmt.println("  vault       Report the vault key source: env override and bridge status (status)")
 	fmt.println("  lease       Durable task claims: <task-id>, next, transfer, submit, handoff, block")
 	fmt.println("  verify      Removed (stub for one release): prints {\"ok\":true,\"verify\":\"removed\"} and exits 0")

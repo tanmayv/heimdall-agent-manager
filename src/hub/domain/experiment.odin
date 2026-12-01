@@ -16,6 +16,9 @@ BOTS_EXPERIMENT_KEY :: "bots"
 // in Settings -> Experimental falls back to the old modal.
 AGENT_SETTINGS_PANEL_EXPERIMENT_KEY :: "agent_settings_panel"
 
+// APPS_EXPERIMENT_KEY gates Apps & Scripts. Off until the user enables it.
+APPS_EXPERIMENT_KEY :: "apps"
+
 // EXPERIMENTAL_FEATURE_DISABLED_CODE is error.details.code on the 403 a gated route
 // answers while the owner's flag is off (REQ-EXP-GATE-3). error.code stays "forbidden".
 EXPERIMENTAL_FEATURE_DISABLED_CODE :: "experimental_feature_disabled"
@@ -53,6 +56,7 @@ experiment_feature_label :: proc(key: string) -> string {
 	case ACTIONS_EXPERIMENT_KEY:     return "Actions"
 	case STREAMING_TERMINAL_PANE_EXPERIMENT_KEY: return "Streaming Terminal Pane"
 	case AGENT_SETTINGS_PANEL_EXPERIMENT_KEY: return "Agent settings panel"
+	case APPS_EXPERIMENT_KEY: return "Apps & Scripts"
 	}
 	return key
 }

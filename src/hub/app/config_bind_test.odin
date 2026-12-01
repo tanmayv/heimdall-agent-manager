@@ -2,6 +2,7 @@ package app
 
 import "core:strings"
 import "core:testing"
+import domain "odin_test:hub/domain"
 
 @(test)
 test_preview_origin_validation :: proc(t: ^testing.T) {
@@ -172,5 +173,64 @@ test_coordinator_idle_config_defaults_and_parse :: proc(t: ^testing.T) {
 	for c in ([]struct{ raw: string, want: int, ok: bool }{{"0", 0, true}, {"3600", 3600, true}, {" 60 ", 60, true}, {"-1", 0, false}, {"1h", 0, false}, {"", 0, false}}) {
 		got, ok := parse_idle_seconds(c.raw)
 		testing.expectf(t, ok == c.ok && got == c.want, "parse_idle_seconds(%q) = %d, %v", c.raw, got, ok)
+	}
+}
+
+// App hosts trust no proxy by default, not even the loopback one that the rest of the hub trusts.
+@(test)
+test_app_hosts_trust_forwarded_for_only_when_set :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	config := default_config()
+	testing.expect(t, len(config.forwarded_for_trusted_cidrs) == 1 && len(config.app_forwarded_for_trusted_cidrs) == 0)
+	set_forwarded_for_trusted_cidr(&config, "10.0.0.0/8")
+	testing.expect(t, config.forwarded_for_trusted_cidrs[0] == "10.0.0.0/8" && config.app_forwarded_for_trusted_cidrs[0] == "10.0.0.0/8")
+}
+
+@(test)
+test_app_origin_validation :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	base := Hub_Config{
+		ui_origin = "https://hub.example.com", preview_origin = "https://hub-preview.example.com", public_app_origin = "https://hub.example.com",
+		oidc_issuer = "https://auth.example.com/o/", oidc_authorize_url = "https://auth.example.com/authorize", pairing_hub_origins = "https://api.example.com, https://alt.example.com",
+	}
+	parse :: proc(base: Hub_Config, origin: string) -> (domain.App_Hosts, bool, string) {
+		config := base
+		config.app_origin = origin
+		return parse_app_origin(config)
+	}
+	off, off_ok, _ := parse(base, "")
+	testing.expect(t, off_ok && off.suffix == "" && strings.contains(app_origin_notice(off), "--app-origin is not set"))
+	Case :: struct {origin, suffix, port: string}
+	for c in ([]Case{
+		{"https://*-app.example.com", "-app.example.com", ""}, {"https://*-App.Example.com/", "-app.example.com", ""},
+		{"https://*-app.example.com:443", "-app.example.com", ""}, {"https://*-app.example.com:8443", "-app.example.com", "8443"},
+		{"https://*.apps.example.com", ".apps.example.com", ""}, {"https://*-app.localhost", "-app.localhost", ""},
+	}) {
+		hosts, valid, message := parse(base, c.origin)
+		testing.expectf(t, valid && hosts.suffix == c.suffix && hosts.port == c.port, "%s: %v %s", c.origin, hosts, message)
+	}
+	for bad in ([]string{
+		"http://*-app.example.com", "https://app.example.com", "https://*", "https://*-app", "https://*app.example.com", "https://x-*.example.com",
+		"https://*.*.example.com", "https://*-app.example.com/x", "https://*-app.example.com?x", "https://*-app.example.com:0", "https://*-app.example.com:",
+		"https://*-app.example.com:99999", "https://*-app.example.com:+80", "https://*-app..com", "https://*-app.example.com.", "https://u@*-app.example.com", "https://*-app.exa mple.com",
+	}) {
+		_, valid, message := parse(base, bad)
+		testing.expectf(t, !valid && strings.contains(message, "--app-origin"), bad)
+	}
+	// No pattern may cover the Hub, the preview host, the identity provider or a pairing host.
+	for taken in ([]string{"https://*.example.com", "https://*-preview.example.com"}) {
+		_, valid, message := parse(base, taken)
+		testing.expectf(t, !valid && strings.contains(message, "covers"), taken)
+	}
+	only := [?]Hub_Config {
+		{ui_origin = "https://hub.x.com", preview_origin = "https://p-app.example.com:8443"},
+		{ui_origin = "https://hub.x.com", oidc_token_url = "https://abcdefgh-app.example.com/token"},
+		{ui_origin = "https://hub.x.com", public_app_origin = "https://a.b-app.example.com"},
+		{ui_origin = "https://hub.x.com", pairing_hub_origins = "https://x-app.example.com"},
+		{}, // no UI origin
+	}
+	for config in only {
+		_, valid, message := parse(config, "https://*-app.example.com")
+		testing.expectf(t, !valid, "%v %s", config, message)
 	}
 }

@@ -462,7 +462,6 @@ LEGACY_PREVIEW_PREFIX :: "/api/v1/preview/"
 // the client socket to the bridge for full bidirectionality (HMR, WS backends, etc.).
 preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, transport: Preview_Transport) {
 	h := (^Shell_Session_Stream_Handlers)(ctx)
-	heap := runtime.heap_allocator()
 	is_preview_origin := transport == .Dedicated_Origin
 	if !is_preview_origin {
 		if !preview_legacy_path_allowed(h.preview_origin, h.preview_legacy_path) || !strings.has_prefix(req.path, LEGACY_PREVIEW_PREFIX) {
@@ -515,16 +514,43 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 		write_upgrade_error(client, Response{status = 409, content_type = "application/json", body = "{\"error\":\"session is not running\"}"})
 		return
 	}
-	if session.server_port <= 0 {
+	// An app is opened through its own host, which checks what the manifest exposes.
+	if session.server_port <= 0 || session.kind == domain.Shell_Session_Kind_App {
 		write_upgrade_error(client, Response{status = 409, content_type = "application/json", body = "{\"error\":\"session has no server port\"}"})
 		return
 	}
 
+	// Compute forwarded path using the active public namespace.
+	session_prefix := strings.concatenate({"/p/" if is_preview_origin else LEGACY_PREVIEW_PREFIX, session_id})
+	defer delete(session_prefix)
+	client_addr := _preview_client_addr(req.remote_addr)
+	defer delete(client_addr)
+	tunnel_relay(h, req, client, auth_ctx, Tunnel_Target{
+		session_id = session_id, bridge_id = session.bridge_id, server_port = session.server_port, prefix = session_prefix,
+		forward = preview_forward_context(transport, session_prefix, header_value(req.headers, "Host"), client_addr),
+	})
+}
+
+// Tunnel_Target is what one relayed request goes to, decided before the relay from stored state.
+Tunnel_Target :: struct {
+	session_id, bridge_id: string,
+	server_port:           int,
+	prefix:                string, // public path prefix; "" at the root of an app host
+	forward:               Preview_Forward_Context,
+	// When set, every stream (plain HTTP too) is asked again each `recheck` and ends on false.
+	may_stay:              proc(ctx: rawptr) -> bool,
+	may_stay_ctx:          rawptr,
+	recheck:               time.Duration,
+}
+
+// tunnel_relay sends one request through the bridge tunnel and streams the answer.
+tunnel_relay :: proc(h: ^Shell_Session_Stream_Handlers, req: Request, client: net.TCP_Socket, auth_ctx: contracts.Auth_Context, target: Tunnel_Target) {
+	heap := runtime.heap_allocator()
 	// XM-2: detect WebSocket upgrade for bidirectional relay.
 	is_ws_upgrade := ascii_equal_fold(header_value(req.headers, "Upgrade"), "websocket")
 
-	// ws_ctrl is non-nil only for WS upgrades; guards one-shot tunnel_close send.
-	// XM-2: pump goroutine state allocation happens inside the is_ws_upgrade branch below.
+	// ws_ctrl is non-nil only once the upstream answered 101; guards one-shot tunnel_close send.
+	// XM-2: _preview_pump_start allocates the pump's state.
 	// Both declared at function scope so deferred teardown fires on all exit paths.
 	ws_ctrl: ^Preview_Ws_Ctrl
 	defer if ws_ctrl != nil do _preview_ws_ctrl_release(ws_ctrl)
@@ -563,7 +589,7 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 			close_json := _preview_tunnel_close_json(stream_id, "done")
 			project_service.bridge_command_send_runtime(
 				h.bridge_command_sink,
-				project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = close_json},
+				project_service.Runtime_Command{bridge_id = target.bridge_id, body_json = close_json},
 			)
 			delete(close_json)
 		}
@@ -571,40 +597,40 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 		thread.destroy(pump_thread)
 	}
 
+	// An app's WebSocket ends at once: this wakes the pump the deferred join above waits for. The socket is
+	// only shut down for reading; handle_client still closes it (docs/socket-lifetime.md).
+	defer if pump_thread != nil && target.may_stay != nil do net.shutdown(client, .Receive)
+
 	// Register tunnel stream BEFORE sending tunnel_open to bridge. (unchanged)
-	stream := shell_session_svc.shell_session_tunnel_register(h.shell_sessions, stream_id)
+	// What an app sends ahead of a slow reader is limited, and a reader that stops is noticed (tunnel_write).
+	stream := shell_session_svc.shell_session_tunnel_register(h.shell_sessions, stream_id, APP_STREAM_QUEUE_MAX if target.may_stay != nil else 0)
 	defer shell_session_svc.shell_session_tunnel_unregister(h.shell_sessions, stream_id)
+	if target.may_stay != nil do _ = net.set_option(client, .Send_Timeout, max(target.recheck / 10, time.Millisecond))
 
 	// Telemetry (plan 3.6). The tunnel gauge brackets the registered stream; the
 	// request counter fires once, on the first complete response head (or the
 	// synthesized 502), and falls back to "other" if the tunnel ends without one.
-	preview_tunnel := preview_tunnel_open(session.bridge_id)
+	preview_tunnel := preview_tunnel_open(target.bridge_id)
 	defer preview_tunnel_close(preview_tunnel)
 	preview_request_counted := false
 	defer if !preview_request_counted do preview_note_request(0)
 
-	// Compute forwarded path using the active public namespace.
-	session_prefix := strings.concatenate({"/p/" if is_preview_origin else LEGACY_PREVIEW_PREFIX, session_id})
-	defer delete(session_prefix)
-	forwarded_path := req.path[len(session_prefix):]
+	forwarded_path := req.path[len(target.prefix):]
 	if forwarded_path == "" do forwarded_path = "/"
 
 	// Send tunnel_open to bridge (fire-and-forget). (unchanged)
-	open_json := _preview_tunnel_open_json(stream_id, session_id, req.remote_addr)
+	open_json := _preview_tunnel_open_json(stream_id, target.session_id, req.remote_addr)
 	defer delete(open_json)
 	project_service.bridge_command_send_runtime(
 		h.bridge_command_sink,
-		project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = open_json},
+		project_service.Runtime_Command{bridge_id = target.bridge_id, body_json = open_json},
 	)
 
 	// Build and send raw HTTP request as tunnel_data frames (≤48KB base64 chunks).
 	// XM-2: pass is_ws_upgrade so WebSocket headers are forwarded and Connection:close suppressed.
-	client_addr := _preview_client_addr(req.remote_addr)
-	defer delete(client_addr)
-	forward_context := preview_forward_context(transport, session_prefix, header_value(req.headers, "Host"), client_addr)
 	// The hub's bounce counter is never forwarded to the previewed app.
 	forwarded_query, _ := preview_strip_hop(req.query)
-	raw_req := _preview_build_http_request(req.method, forwarded_path, forwarded_query, req.headers, req.body, session.server_port, forward_context, is_ws_upgrade)
+	raw_req := _preview_build_http_request(req.method, forwarded_path, forwarded_query, req.headers, req.body, target.server_port, target.forward, is_ws_upgrade)
 	defer delete(raw_req)
 	raw_bytes := transmute([]byte)raw_req
 	// CHUNK_SIZE IS A RAW-BYTE FIGURE AND IT DOES *NOT* FIT ONE WS FRAME. THAT IS FINE
@@ -645,44 +671,13 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 		delete(encoded)
 		project_service.bridge_command_send_runtime(
 			h.bridge_command_sink,
-			project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = data_json},
+			project_service.Runtime_Command{bridge_id = target.bridge_id, body_json = data_json},
 		)
 		delete(data_json)
 		preview_note_bytes_to_bridge(len(chunk))
 		seq += 1
 		off = end
 		if is_last do break
-	}
-
-	// XM-2: start the client→bridge pump goroutine for WebSocket upgrades.
-	// For plain HTTP the client sends no data after the initial request.
-	//
-	// ws_ctrl guards one-shot tunnel_close: whichever goroutine (relay or pump) detects
-	// end-of-stream first calls _preview_ws_ctrl_try_close; the returning-true caller
-	// sends tunnel_close and the other skips it.  Each goroutine holds one ref; the
-	// struct is freed by the last release.
-	if is_ws_upgrade {
-		ws_ctrl = new(Preview_Ws_Ctrl, heap)
-		ws_ctrl.refs = 2
-		pump_data := new(Preview_Pump_Data, heap)
-		pump_data^ = Preview_Pump_Data{
-			client              = client,
-			stream_id           = strings.clone(stream_id, heap),
-			bridge_id           = strings.clone(session.bridge_id, heap),
-			bridge_command_sink = h.bridge_command_sink,
-			shell_sessions      = h.shell_sessions,
-			ws_ctrl             = ws_ctrl,
-		}
-		// 5 s recv timeout: wakes a blocked recv_tcp periodically so the pump can
-		// detect ws_ctrl.closed and exit within one timeout after the relay signals done.
-		_ = net.set_option(client, .Receive_Timeout, 5 * time.Second)
-		// Thread struct must be heap-allocated (MEM-4 pattern): the pump outlives this
-		// handler, but an arena-backed Thread is freed when the arena is destroyed —
-		// while the OS thread is still running → SIGSEGV.
-		saved_alloc := context.allocator
-		context.allocator = heap
-		pump_thread = thread.create_and_start_with_data(rawptr(pump_data), _preview_client_to_bridge_pump, self_cleanup = false)
-		context.allocator = saved_alloc
 	}
 
 	// Streaming relay: forward upstream bytes to client as they arrive.
@@ -694,14 +689,43 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 	// Long-lived preview WebSockets (HMR) end when the user's session (or, on the
 	// preview origin, the preview session's parent) is logged out or expires.
 	ws_guard := stream_auth_guard_make(h.auth, auth_ctx)
+	// A secret link's visitor has no session; may_stay asks for the link instead.
+	if target.forward.link_visitor do ws_guard.auth = nil
+	// Set by a 101: the pump runs and ws_ctrl guards the one tunnel_close.
+	upgraded := false
+	rechecked, last_byte, last_heartbeat := time.tick_now(), time.tick_now(), time.tick_now()
 	for {
+		// A busy stream is asked too, not only an idle one.
+		if target.may_stay != nil && time.tick_since(rechecked) >= target.recheck {
+			rechecked = time.tick_now()
+			if !target.may_stay(target.may_stay_ctx) {
+				tunnel_close_revoked(h, ws_ctrl, stream_id, target.bridge_id)
+				return
+			}
+		}
 		if is_ws_upgrade && !stream_auth_still_valid(&ws_guard) {
-			preview_ws_close_revoked(h, ws_ctrl, stream_id, session.bridge_id)
+			tunnel_close_revoked(h, ws_ctrl, stream_id, target.bridge_id)
 			return
 		}
 		sync.mutex_lock(&stream.mu)
 		for len(stream.chunks) == 0 && !stream.closed {
-			if is_ws_upgrade {
+			if target.may_stay != nil {
+				signaled := sync.cond_wait_with_timeout(&stream.cond, &stream.mu, max(target.recheck - time.tick_since(rechecked), time.Millisecond))
+				if signaled || len(stream.chunks) > 0 || stream.closed do continue
+				sync.mutex_unlock(&stream.mu)
+				rechecked = time.tick_now()
+				reason := "" if target.may_stay(target.may_stay_ctx) else "auth_revoked"
+				if reason == "" && upgraded && time.tick_since(last_heartbeat) >= PREVIEW_WS_HEARTBEAT {
+					last_heartbeat = time.tick_now()
+					if bridge, bridge_found, _ := bridge_service.get_bridge(h.bridges, auth_ctx, target.bridge_id); !bridge_found || bridge.status == .Offline do reason = "bridge_offline"
+				}
+				if reason == "" && !upgraded && time.tick_since(last_byte) >= PREVIEW_IDLE_TIMEOUT do reason = "idle_timeout"
+				if reason != "" {
+					tunnel_close_revoked(h, ws_ctrl, stream_id, target.bridge_id, reason)
+					return
+				}
+				sync.mutex_lock(&stream.mu)
+			} else if upgraded {
 				// XM-2: heartbeat for bridge-death detection.  An idle-but-healthy WebSocket
 				// must not be torn down, but a socket orphaned by a bridge disconnect must not
 				// hold a thread and registry entry forever.  Wake every 30 s and check bridge
@@ -709,13 +733,13 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 				signaled := sync.cond_wait_with_timeout(&stream.cond, &stream.mu, PREVIEW_WS_HEARTBEAT)
 				if !signaled && len(stream.chunks) == 0 && !stream.closed {
 					sync.mutex_unlock(&stream.mu)
-					if bridge, bridge_found, _ := bridge_service.get_bridge(h.bridges, auth_ctx, session.bridge_id); !bridge_found || bridge.status == .Offline {
+					if bridge, bridge_found, _ := bridge_service.get_bridge(h.bridges, auth_ctx, target.bridge_id); !bridge_found || bridge.status == .Offline {
 						// Bridge is gone — tear down the orphaned socket.
 						if _preview_ws_ctrl_try_close(ws_ctrl) {
 							orphan_close := _preview_tunnel_close_json(stream_id, "bridge_offline")
 							project_service.bridge_command_send_runtime(
 								h.bridge_command_sink,
-								project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = orphan_close},
+								project_service.Runtime_Command{bridge_id = target.bridge_id, body_json = orphan_close},
 							)
 							delete(orphan_close)
 						}
@@ -723,7 +747,7 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 					}
 					// Bridge is alive — just an idle socket. Re-check the user's session too.
 					if !stream_auth_still_valid(&ws_guard) {
-						preview_ws_close_revoked(h, ws_ctrl, stream_id, session.bridge_id)
+						tunnel_close_revoked(h, ws_ctrl, stream_id, target.bridge_id)
 						return
 					}
 					sync.mutex_lock(&stream.mu)
@@ -736,7 +760,7 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 					idle_close := _preview_tunnel_close_json(stream_id, "idle_timeout")
 					project_service.bridge_command_send_runtime(
 						h.bridge_command_sink,
-						project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = idle_close},
+						project_service.Runtime_Command{bridge_id = target.bridge_id, body_json = idle_close},
 					)
 					delete(idle_close)
 					return
@@ -750,62 +774,51 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 		clear(&stream.chunks)
 		done := stream.closed
 		sync.mutex_unlock(&stream.mu)
+		// The reason to end the tunnel, once there is one.
+		ended := "client_stalled" if sync.atomic_load(&stream.overflow) else ""
+		last_byte = time.tick_now()
 
 		// Buffer the first response head so security-sensitive headers are filtered even
 		// when CRLFCRLF is split across tunnel chunks. This includes WS handshakes.
-		write_ok := true
-		head_overflow := false
 		for chunk in to_write {
-			if write_ok && !head_overflow {
+			if ended == "" {
 				if response_head_done {
-					write_ok = _preview_write_all(client, chunk)
-					if write_ok do preview_note_bytes_to_browser(len(chunk))
+					ended = tunnel_write(client, target, stream, &rechecked, chunk)
+					if ended == "" do preview_note_bytes_to_browser(len(chunk))
 				} else {
 					filtered, complete, overflow, status_code := _preview_response_head_feed_status(
-						&response_head_pending, chunk, session_prefix, session.server_port, forward_context.add_referrer_policy,
+						&response_head_pending, chunk, target.prefix, target.server_port, target.forward.add_referrer_policy, target.forward.frame_ancestors, target.forward.link_visitor,
 					)
-					if overflow {
-						head_overflow = true
-						if !preview_request_counted { preview_request_counted = true; preview_note_request(502) }
-						write_ok = _preview_write_all(client, transmute([]byte)filtered)
-						if write_ok do preview_note_bytes_to_browser(len(filtered))
-						delete(filtered, runtime.heap_allocator())
-					} else if complete {
-						response_head_done = true
+					if overflow || complete {
+						if overflow do status_code = 502
 						if !preview_request_counted { preview_request_counted = true; preview_note_request(status_code) }
-						write_ok = _preview_write_all(client, transmute([]byte)filtered)
-						if write_ok do preview_note_bytes_to_browser(len(filtered))
+						ended = tunnel_write(client, target, stream, &rechecked, transmute([]byte)filtered)
+						if ended == "" do preview_note_bytes_to_browser(len(filtered))
 						delete(filtered, runtime.heap_allocator())
+					}
+					if overflow && ended == "" do ended = "client_disconnect"
+					if complete && ended == "" {
+						response_head_done = true
+						if is_ws_upgrade && status_code != 101 {
+							// The app kept to HTTP and may read more requests on this connection: no byte of the
+							// client's follows the one the Hub checked.
+							ended = "upgrade_refused"
+						} else if is_ws_upgrade {
+							upgraded = true
+							ws_ctrl, pump_thread = _preview_pump_start(h, client, stream_id, target.bridge_id)
+						}
 					}
 				}
 			}
+			sync.atomic_sub(&stream.queued, len(chunk))
 			delete(chunk)
 		}
 		delete(to_write)
 
-		if !write_ok || head_overflow {
-			// Tear down on a client write failure or an oversized upstream head.
-			if is_ws_upgrade {
-				// XM-2: close-once — the pump goroutine may have already sent tunnel_close.
-				if _preview_ws_ctrl_try_close(ws_ctrl) {
-					disc_close := _preview_tunnel_close_json(stream_id, "client_disconnect")
-					project_service.bridge_command_send_runtime(
-						h.bridge_command_sink,
-						project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = disc_close},
-					)
-					delete(disc_close)
-				}
-			} else {
-				disc_close := _preview_tunnel_close_json(stream_id, "client_disconnect")
-				project_service.bridge_command_send_runtime(
-					h.bridge_command_sink,
-					project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = disc_close},
-				)
-				delete(disc_close)
-			}
+		if ended != "" {
+			tunnel_close_revoked(h, ws_ctrl, stream_id, target.bridge_id, ended)
 			return
 		}
-
 		if done {
 			// A non-empty head cut off by EOF is malformed and may contain unfiltered
 			// security-sensitive headers. Never forward it to the browser.
@@ -813,10 +826,8 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 				eof_response := _preview_response_head_eof(response_head_pending[:])
 				if eof_response != "" {
 					if !preview_request_counted { preview_request_counted = true; preview_note_request(502) }
-					write_ok := _preview_write_all(client, transmute([]byte)eof_response)
+					if tunnel_write(client, target, stream, &rechecked, transmute([]byte)eof_response) == "" do preview_note_bytes_to_browser(len(eof_response))
 					delete(eof_response, runtime.heap_allocator())
-					if !write_ok do return
-					preview_note_bytes_to_browser(len(eof_response))
 				}
 				clear(&response_head_pending)
 			}
@@ -824,26 +835,8 @@ preview_proxy_relay :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket, t
 		}
 	}
 
-	// Normal completion: upstream closed the connection.
-	if is_ws_upgrade {
-		// XM-2: close-once — the pump goroutine may have already sent tunnel_close
-		// (e.g. the client hung up at the same instant the upstream closed).
-		if _preview_ws_ctrl_try_close(ws_ctrl) {
-			close_json := _preview_tunnel_close_json(stream_id, "done")
-			project_service.bridge_command_send_runtime(
-				h.bridge_command_sink,
-				project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = close_json},
-			)
-			delete(close_json)
-		}
-	} else {
-		close_json := _preview_tunnel_close_json(stream_id, "done")
-		project_service.bridge_command_send_runtime(
-			h.bridge_command_sink,
-			project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = close_json},
-		)
-		delete(close_json)
-	}
+	// Upstream closed the connection.
+	tunnel_close_revoked(h, ws_ctrl, stream_id, target.bridge_id, "done")
 }
 
 // --- preview tunnel helpers ---
@@ -852,6 +845,7 @@ PREVIEW_RESPONSE_HEAD_MAX :: 64 * 1024
 PREVIEW_BAD_GATEWAY_RESPONSE :: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
 _preview_rewrite_location :: proc(value, prefix: string, server_port: int) -> string {
+	if prefix == "" && strings.has_prefix(value, "/") do return strings.clone(value, runtime.heap_allocator())
 	if value == prefix || strings.has_prefix(value, strings.concatenate({prefix, "/"}, context.temp_allocator)) {
 		return strings.clone(value, runtime.heap_allocator())
 	}
@@ -863,7 +857,7 @@ _preview_rewrite_location :: proc(value, prefix: string, server_port: int) -> st
 			if len(value) >= len(base) && strings.equal_fold(value[:len(base)], base) {
 				rest := value[len(base):]
 				if rest == "" || rest[0] == '/' || rest[0] == '?' || rest[0] == '#' {
-					return strings.concatenate({prefix, rest}, runtime.heap_allocator())
+					return strings.concatenate({prefix, "/" if prefix == "" && !strings.has_prefix(rest, "/") else "", rest}, runtime.heap_allocator())
 				}
 			}
 		}
@@ -878,15 +872,15 @@ _preview_filter_set_cookie :: proc(value, prefix: string) -> string {
 	parts := strings.split(value, ";")
 	defer delete(parts)
 	b := strings.builder_make(runtime.heap_allocator())
-	if len(parts) > 0 do strings.write_string(&b, strings.trim_space(parts[0]))
+	if len(parts) > 0 do strings.write_string(&b, auth_service.trim_ows(parts[0]))
 	found_path := false
 	for part in parts[1:] {
-		attr := strings.trim_space(part)
+		attr := auth_service.trim_ows(part)
 		name := attr
-		if eq := strings.index_byte(attr, '='); eq >= 0 do name = strings.trim_space(attr[:eq])
+		if eq := strings.index_byte(attr, '='); eq >= 0 do name = auth_service.trim_ows(attr[:eq])
 		if strings.equal_fold(name, "domain") do continue
 		strings.write_string(&b, "; ")
-		if strings.equal_fold(name, "path") {
+		if strings.equal_fold(name, "path") && prefix != "" {
 			strings.write_string(&b, "Path=")
 			strings.write_string(&b, prefix)
 			strings.write_byte(&b, '/')
@@ -895,7 +889,7 @@ _preview_filter_set_cookie :: proc(value, prefix: string) -> string {
 			strings.write_string(&b, attr)
 		}
 	}
-	if !found_path {
+	if !found_path && prefix != "" {
 		strings.write_string(&b, "; Path=")
 		strings.write_string(&b, prefix)
 		strings.write_byte(&b, '/')
@@ -903,7 +897,10 @@ _preview_filter_set_cookie :: proc(value, prefix: string) -> string {
 	return strings.to_string(b)
 }
 
-_preview_filter_response_head :: proc(head, prefix: string, server_port: int, add_referrer_policy := false) -> string {
+// frame_ancestors is set for app hosts: the sources that may frame the app. Such a host is same-site with
+// the Hub, so the app may not touch what reaches beyond its own host either. What a secret link's visitor
+// gets is kept out of search engines and Referer headers, whatever the app says.
+_preview_filter_response_head :: proc(head, prefix: string, server_port: int, add_referrer_policy := false, frame_ancestors := "", link_visitor := false) -> string {
 	lines := strings.split(head, "\n")
 	defer delete(lines)
 	b := strings.builder_make(runtime.heap_allocator())
@@ -916,9 +913,18 @@ _preview_filter_response_head :: proc(head, prefix: string, server_port: int, ad
 		name := line
 		if colon >= 0 do name = line[:colon]
 		if colon >= 0 && strings.equal_fold(name, "service-worker-allowed") do continue
+		if link_visitor && (strings.equal_fold(name, "referrer-policy") || strings.equal_fold(name, "x-robots-tag")) do continue
 		if colon >= 0 && strings.equal_fold(name, "referrer-policy") do has_referrer_policy = true
+		if frame_ancestors != "" && colon >= 0 {
+			// Clear-Site-Data for cookies covers the whole registrable domain: the Hub's too.
+			if strings.equal_fold(name, "clear-site-data") do continue
+			if strings.equal_fold(name, "set-cookie") {
+				cookie, _, _ := strings.partition(line[colon+1:], "=")
+				if _cookie_is_hub_owned(auth_service.trim_ows(cookie)) do continue
+			}
+		}
 		if colon >= 0 && strings.equal_fold(name, "set-cookie") {
-			filtered := _preview_filter_set_cookie(strings.trim_space(line[colon+1:]), prefix)
+			filtered := _preview_filter_set_cookie(auth_service.trim_ows(line[colon+1:]), prefix)
 			strings.write_string(&b, line[:colon+1]); strings.write_byte(&b, ' '); strings.write_string(&b, filtered); delete(filtered, runtime.heap_allocator())
 		} else if colon >= 0 && strings.equal_fold(name, "location") {
 			filtered := _preview_rewrite_location(strings.trim_space(line[colon+1:]), prefix, server_port)
@@ -928,7 +934,14 @@ _preview_filter_response_head :: proc(head, prefix: string, server_port: int, ad
 		}
 		strings.write_string(&b, "\r\n")
 	}
-	if add_referrer_policy && !has_referrer_policy do strings.write_string(&b, "Referrer-Policy: same-origin\r\n")
+	if link_visitor do strings.write_string(&b, "Referrer-Policy: no-referrer\r\nX-Robots-Tag: noindex, nofollow\r\n")
+	else if add_referrer_policy && !has_referrer_policy do strings.write_string(&b, "Referrer-Policy: same-origin\r\n")
+	// One policy more: browsers apply it together with the app's own.
+	if frame_ancestors != "" {
+		strings.write_string(&b, "Content-Security-Policy: frame-ancestors ")
+		strings.write_string(&b, frame_ancestors)
+		strings.write_string(&b, "\r\n")
+	}
 	strings.write_string(&b, "\r\n")
 	return strings.to_string(b)
 }
@@ -1002,7 +1015,7 @@ _preview_response_head_feed :: proc(pending: ^[dynamic]byte, chunk: []byte, pref
 // _preview_response_head_feed_status is _preview_response_head_feed plus the FINAL
 // (non-interim) status code it validated, for heimdall_preview_requests_total. The
 // code is 0 unless `complete` is true.
-_preview_response_head_feed_status :: proc(pending: ^[dynamic]byte, chunk: []byte, prefix: string, server_port: int, add_referrer_policy := false) -> (string, bool, bool, int) {
+_preview_response_head_feed_status :: proc(pending: ^[dynamic]byte, chunk: []byte, prefix: string, server_port: int, add_referrer_policy := false, frame_ancestors := "", link_visitor := false) -> (string, bool, bool, int) {
 	append(pending, ..chunk)
 	all := string(pending[:])
 	cursor := 0
@@ -1042,7 +1055,7 @@ _preview_response_head_feed_status :: proc(pending: ^[dynamic]byte, chunk: []byt
 	for cursor < final_head_end {
 		end := _preview_response_head_end(all[cursor:])
 		head_end := cursor + end
-		filtered := _preview_filter_response_head(all[cursor:head_end], prefix, server_port, add_referrer_policy && head_end == final_head_end)
+		filtered := _preview_filter_response_head(all[cursor:head_end], prefix, server_port, add_referrer_policy && head_end == final_head_end, frame_ancestors, link_visitor)
 		strings.write_string(&b, filtered)
 		delete(filtered, runtime.heap_allocator())
 		cursor = head_end
@@ -1096,6 +1109,8 @@ Preview_Forward_Context :: struct {
 	client_addr: string,
 	forward_cookies: bool,
 	add_referrer_policy: bool,
+	frame_ancestors: string, // app hosts only; see _preview_filter_response_head
+	link_visitor: bool, // app hosts only: opened with a secret link
 	// Forward the vault request signature (X-Heimdall-Device-{Id,Ts,Nonce,Sig}) so a
 	// Heimdall hub running as the previewed app can verify its own UI's signed calls.
 	// Set only for the dedicated preview origin, whose browser storage (and so device
@@ -1125,18 +1140,23 @@ preview_forward_context :: proc(transport: Preview_Transport, prefix, host, clie
 	}
 }
 
+// _cookie_is_hub_owned: cookies of the Hub, the preview host, app hosts and the identity provider.
+_cookie_is_hub_owned :: proc(name: string) -> bool {
+	lower_name := strings.to_lower(name, context.temp_allocator)
+	for prefix in ([]string{"authentik_", "__host-heimdall_", "heimdall_"}) do if strings.has_prefix(lower_name, prefix) do return true
+	return false
+}
+
 _preview_filter_cookie_header :: proc(value: string) -> string {
 	b := strings.builder_make()
 	first := true
 	remaining := value
 	for part in strings.split_iterator(&remaining, ";") {
-		cookie := strings.trim_space(part)
+		cookie := auth_service.trim_ows(part)
 		name := cookie
-		if eq := strings.index_byte(cookie, '='); eq >= 0 do name = strings.trim_space(cookie[:eq])
-		lower_name := strings.to_lower(name, context.temp_allocator)
-		if strings.has_prefix(lower_name, "authentik_") do continue
+		if eq := strings.index_byte(cookie, '='); eq >= 0 do name = auth_service.trim_ows(cookie[:eq])
 		// Hub session/login cookies never reach a previewed app.
-		if strings.has_prefix(lower_name, "__host-heimdall_") || strings.has_prefix(lower_name, "heimdall_") do continue
+		if _cookie_is_hub_owned(name) do continue
 		if !first do strings.write_string(&b, "; ")
 		strings.write_string(&b, cookie)
 		first = false
@@ -1259,7 +1279,62 @@ _preview_write_all :: proc(client: net.TCP_Socket, data: []byte) -> bool {
 	return true
 }
 
+// How many bytes one stream of an app may have waiting for its reader.
+APP_STREAM_QUEUE_MAX :: 32 * 1024 * 1024
+// An app's reader that takes nothing for this many re-checks (60 s) has stopped reading.
+APP_STREAM_STALL_RECHECKS :: 12
+
+// tunnel_write writes data to the client and returns "", or why the tunnel must end. An app's socket has a
+// send timeout of a tenth of the re-check, so that a reader who stopped cannot keep the stream past the
+// next one: it is asked early enough for two such waits (send_tcp sends the rest of a short write again).
+@(private = "file")
+tunnel_write :: proc(client: net.TCP_Socket, target: Tunnel_Target, stream: ^shell_session_svc.Preview_Tunnel_Stream, rechecked: ^time.Tick, data: []byte) -> string {
+	if target.may_stay == nil do return "" if _preview_write_all(client, data) else "client_disconnect"
+	remaining, progress := data, time.tick_now()
+	for len(remaining) > 0 {
+		if sync.atomic_load(&stream.overflow) do return "client_stalled"
+		if time.tick_since(rechecked^) >= target.recheck * 4 / 5 {
+			rechecked^ = time.tick_now()
+			if !target.may_stay(target.may_stay_ctx) do return "auth_revoked"
+		}
+		// Small pieces: send_tcp returns only when all is sent or nothing more could be for the timeout.
+		n, err := net.send_tcp(client, remaining[:min(len(remaining), 16 * 1024)])
+		if n > 0 do remaining, progress = remaining[n:], time.tick_now()
+		if err != nil && err != .Would_Block || err == nil && n <= 0 do return "client_disconnect"
+		if time.tick_since(progress) >= target.recheck * APP_STREAM_STALL_RECHECKS do return "client_stalled"
+	}
+	return ""
+}
+
 // --- XM-2: WebSocket bidirectional pump helpers ---
+
+// _preview_pump_start runs the client→bridge pump, once the upstream answered 101. Until then the client's
+// bytes stay in its socket. (For plain HTTP the client sends no data after the request.)
+//
+// ws_ctrl guards one-shot tunnel_close: whichever of relay and pump detects end-of-stream first calls
+// _preview_ws_ctrl_try_close; the returning-true caller sends tunnel_close and the other skips it. Each
+// holds one ref; the struct is freed by the last release.
+_preview_pump_start :: proc(h: ^Shell_Session_Stream_Handlers, client: net.TCP_Socket, stream_id, bridge_id: string) -> (^Preview_Ws_Ctrl, ^thread.Thread) {
+	// Thread struct must be heap-allocated (MEM-4 pattern): an arena-backed Thread is freed with
+	// the arena while the OS thread may still be running → SIGSEGV.
+	heap := runtime.heap_allocator()
+	context.allocator = heap
+	ws_ctrl := new(Preview_Ws_Ctrl, heap)
+	ws_ctrl.refs = 2
+	pump_data := new(Preview_Pump_Data, heap)
+	pump_data^ = Preview_Pump_Data{
+		client              = client,
+		stream_id           = strings.clone(stream_id, heap),
+		bridge_id           = strings.clone(bridge_id, heap),
+		bridge_command_sink = h.bridge_command_sink,
+		shell_sessions      = h.shell_sessions,
+		ws_ctrl             = ws_ctrl,
+	}
+	// 5 s recv timeout: wakes a blocked recv_tcp periodically so the pump can
+	// detect ws_ctrl.closed and exit within one timeout after the relay signals done.
+	_ = net.set_option(client, .Receive_Timeout, 5 * time.Second)
+	return ws_ctrl, thread.create_and_start_with_data(rawptr(pump_data), _preview_client_to_bridge_pump, self_cleanup = false)
+}
 
 // Preview_Ws_Ctrl coordinates a single tunnel_close send and ref-counts goroutine
 // lifetimes for a WebSocket-upgraded preview tunnel.  The main relay goroutine and the
@@ -1395,8 +1470,17 @@ preview_bounce :: proc(h: ^Shell_Session_Stream_Handlers, session_id, return_to:
 	if hop > auth_service.PREVIEW_MAX_HOPS {
 		return plain_response(403, "Preview sign-in keeps failing: this browser is not keeping the preview cookie. Allow cookies for this site (or disable strict tracking protection for it) and reopen the preview from Ninjy.", {"Cache-Control", "no-store"})
 	}
-	bind_id, bind_value, bind_ok := auth_service.preview_bind_new(h.auth)
-	if !bind_ok || h.ui_origin == "" do return plain_response(503, "preview sign-in unavailable", {"Cache-Control", "no-store"})
+	return handoff_bounce(h.auth, h.ui_origin, PREVIEW_AUTH_START_PATH, "session", session_id, return_to, hop, request_headers)
+}
+
+// handoff_bounce is preview_bounce for any host that signs in through a ticket: the start route on the UI
+// origin is told what is opened as ?<subject>=<id>.
+handoff_bounce :: proc(auth: ^auth_service.Auth_Service, ui_origin, start_path, subject, id, return_to: string, hop: int, request_headers: []contracts.HTTP_Header) -> Response {
+	if hop > auth_service.PREVIEW_MAX_HOPS {
+		return plain_response(403, "Sign-in keeps failing: this browser is not keeping the cookie of this site. Allow cookies for it (or disable strict tracking protection) and open it again from Ninjy.", {"Cache-Control", "no-store"})
+	}
+	bind_id, bind_value, bind_ok := auth_service.preview_bind_new(auth)
+	if !bind_ok || ui_origin == "" do return plain_response(503, "preview sign-in unavailable", {"Cache-Control", "no-store"})
 	headers := make([dynamic]contracts.HTTP_Header, context.temp_allocator)
 	// Cookie-bomb cap: keep at most PREVIEW_MAX_BIND_COOKIES bind cookies by
 	// expiring only the OLDEST ones (by the mint time in the value). Many panes
@@ -1406,8 +1490,8 @@ preview_bounce :: proc(h: ^Shell_Session_Stream_Handlers, session_id, return_to:
 		append(&headers, contracts.HTTP_Header{"Set-Cookie", auth_service.expired_cookie_header(name)})
 	}
 	location := strings.concatenate({
-		strings.trim_right(h.ui_origin, "/"), PREVIEW_AUTH_START_PATH,
-		"?session=", auth_service.form_encode(session_id),
+		strings.trim_right(ui_origin, "/"), start_path,
+		"?", subject, "=", auth_service.form_encode(id),
 		"&return_to=", auth_service.form_encode(return_to),
 		"&bind=", auth_service.sha256_hex(bind_value),
 		"&bind_id=", bind_id,
@@ -1560,10 +1644,11 @@ preview_auth_redeem :: proc(ctx: rawptr, req: Request) -> Response {
 	return plain_response(302, "", {"Location", target}, {"Set-Cookie", auth_service.preview_cookie_header(raw, max_age)}, {"Set-Cookie", auth_service.expired_cookie_header(bind_cookie)}, {"Set-Cookie", auth_service.preview_hop_cookie_header(hop)}, {"Cache-Control", "no-store"}, {"Referrer-Policy", "no-referrer"})
 }
 
-// preview_ws_close_revoked tears down a preview WebSocket whose user session ended.
-preview_ws_close_revoked :: proc(h: ^Shell_Session_Stream_Handlers, ws_ctrl: ^Preview_Ws_Ctrl, stream_id, bridge_id: string) {
-	if !_preview_ws_ctrl_try_close(ws_ctrl) do return
-	revoked := _preview_tunnel_close_json(stream_id, "auth_revoked")
+// tunnel_close_revoked ends a tunnel from the Hub's side: a WebSocket (ws_ctrl set) at most once, or a
+// plain response.
+tunnel_close_revoked :: proc(h: ^Shell_Session_Stream_Handlers, ws_ctrl: ^Preview_Ws_Ctrl, stream_id, bridge_id: string, reason := "auth_revoked") {
+	if ws_ctrl != nil && !_preview_ws_ctrl_try_close(ws_ctrl) do return
+	revoked := _preview_tunnel_close_json(stream_id, reason)
 	project_service.bridge_command_send_runtime(h.bridge_command_sink, project_service.Runtime_Command{bridge_id = bridge_id, body_json = revoked})
 	delete(revoked)
 }

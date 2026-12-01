@@ -1,0 +1,24 @@
+/*
+ * Readable text on the Apps screens in light themes: their tone and muted colours are below 4.5:1 on
+ * panels and tints. Same hues, darker, here only. The aliases are on :root because a token cannot be
+ * redefined in terms of itself.
+ */
+:root[data-appearance='light'] {
+  --apps-base-accent: var(--color-accent);
+  --apps-base-success: var(--color-success);
+  --apps-base-warning: var(--color-warning);
+  --apps-base-danger: var(--color-danger);
+  --apps-base-info: var(--color-info);
+  --apps-base-text: var(--color-text-primary);
+}
+
+:root[data-appearance='light'] .apps-scope {
+  --color-text-primary: color-mix(in srgb, var(--apps-base-text) 60%, black);
+  --color-text-muted: color-mix(in srgb, var(--apps-base-text) 75%, black);
+  --color-accent: color-mix(in srgb, var(--apps-base-accent) 70%, black);
+  --color-success: color-mix(in srgb, var(--apps-base-success) 45%, black);
+  --color-warning: color-mix(in srgb, var(--apps-base-warning) 45%, black);
+  --color-danger: color-mix(in srgb, var(--apps-base-danger) 65%, black);
+  --color-info: color-mix(in srgb, var(--apps-base-info) 45%, black);
+  color: var(--color-text-primary);
+}

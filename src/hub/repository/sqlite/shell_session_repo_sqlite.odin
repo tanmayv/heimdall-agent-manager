@@ -41,8 +41,8 @@ new_shell_session_repository :: proc(impl: ^Shell_Session_Repo_SQLite, conn: ^Co
 // 5:agent_instance_id 6:kind 7:label 8:cmd 9:cwd 10:status
 // 11:exit_code 12:pid 13:server_port 14:started_at 15:finished_at
 // 16:created_at 17:last_activity_at 18:background 19:conversation_id
-// 20:kill_requested_at 21:run_seq
-shell_session_select_cols :: "session_id, owner_user_id, bridge_id, project_id, chain_id, agent_instance_id, kind, label, cmd, cwd, status, exit_code, pid, server_port, started_at, finished_at, created_at, last_activity_at, background, conversation_id, kill_requested_at, run_seq"
+// 20:kill_requested_at 21:run_seq 22:app_run_id
+shell_session_select_cols :: "session_id, owner_user_id, bridge_id, project_id, chain_id, agent_instance_id, kind, label, cmd, cwd, status, exit_code, pid, server_port, started_at, finished_at, created_at, last_activity_at, background, conversation_id, kill_requested_at, run_seq, app_run_id"
 
 shell_session_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Shell_Session {
 	s: domain.Shell_Session
@@ -82,6 +82,7 @@ shell_session_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Shell_Session {
 	// 051 reads back as run 0, which is the same value a never-restarted session
 	// carries, so old rows and new ones agree without a backfill.
 	if v, ok := strconv.parse_int(column_text_unowned(stmt, 21)); ok do s.run_seq = v
+	s.app_run_id = column_text(stmt, 22)
 	return s
 }
 
@@ -98,8 +99,8 @@ shell_session_upsert_sqlite :: proc(ctx: rawptr, session: domain.Shell_Session) 
 		session_id, owner_user_id, bridge_id, project_id, chain_id, agent_instance_id,
 		kind, label, cmd, cwd, status, exit_code, pid, server_port,
 		started_at, finished_at, created_at, last_activity_at, background, conversation_id,
-		kill_requested_at, run_seq
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		kill_requested_at, run_seq, app_run_id
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(bridge_id, session_id) DO UPDATE SET
 		status           = excluded.status,
 		-- background is ONE-WAY (domain.shell_session_run_may_background): MAX, not
@@ -205,12 +206,14 @@ shell_session_upsert_sqlite :: proc(ctx: rawptr, session: domain.Shell_Session) 
 	bind_text(stmt, 20, session.conversation_id)
 	bind_text(stmt, 21, session.kill_requested_at)
 	sqlite3_bind_int(stmt, 22, c.int(session.run_seq))
+	// Set once at insert: the conflict branch never moves a session to another run.
+	bind_text(stmt, 23, session.app_run_id)
 	// The terminal set for the kill_requested_at CASE, bound after every value
 	// parameter so adding a status to the domain table shifts nothing above.
 	terminal := domain.SHELL_SESSION_TERMINAL_STATUSES
 	for st, i in terminal {
-		bind_text(stmt, 23 + i, st)
-		bind_text(stmt, 23 + len(terminal) + i, st)
+		bind_text(stmt, 24 + i, st)
+		bind_text(stmt, 24 + len(terminal) + i, st)
 	}
 
 	if sqlite3_step(stmt) != SQLITE_DONE {
@@ -782,7 +785,7 @@ shell_session_find_live_by_port_sqlite :: proc(ctx: rawptr, bridge_id: string, s
 // one scope, backing the per-agent run cap and the per-chain server cap.
 //
 // scope_column is NOT interpolated from user input: the service passes
-// domain.shell_session_scope_column_name(...), which returns one of three fixed
+// domain.shell_session_scope_column_name(...), which returns one of a fixed set of
 // literals, and anything else is refused below rather than reaching the SQL. That
 // keeps the column name a closed set even though it has to be concatenated (SQLite
 // cannot bind an identifier).

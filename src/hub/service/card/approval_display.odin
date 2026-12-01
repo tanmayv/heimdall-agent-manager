@@ -60,6 +60,7 @@ approval_operation_fallback :: proc(op: string) -> string {
 	case "memory.delete": return "Delete the memory"
 	case "memory.archive": return "Archive the memory"
 	case "memory.create": return "Create a memory"
+	case APP_LINK_CREATE_OP: return "Create a secret link to an app"
 	case "issue.create": return "Create an issue"
 	case "task_chain.set_status": return "Change the chain status"
 	case "project.update": return "Update the project"

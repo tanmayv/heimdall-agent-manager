@@ -13,6 +13,17 @@ test_actions_and_project_vcs_experiments_default_off :: proc(t: ^testing.T) {
 	testing.expect(t, experiment_default_enabled(STREAMING_TERMINAL_PANE_EXPERIMENT_KEY))
 }
 
+// Apps & Scripts is opt-in.
+@(test)
+test_apps_experiment_default_off :: proc(t: ^testing.T) {
+	testing.expect_value(t, APPS_EXPERIMENT_KEY, "apps")
+	testing.expect_value(t, experiment_feature_label(APPS_EXPERIMENT_KEY), "Apps & Scripts")
+	testing.expect(t, !experiment_default_enabled(APPS_EXPERIMENT_KEY))
+	testing.expect(t, !experiment_enabled_in({}, APPS_EXPERIMENT_KEY))
+	on := []Experiment{{key = APPS_EXPERIMENT_KEY, enabled = true}}
+	testing.expect(t, experiment_enabled_in(on, APPS_EXPERIMENT_KEY))
+}
+
 // The Agent settings panel is default-on; a stored off row falls back to the modal.
 @(test)
 test_agent_settings_panel_experiment_default_on :: proc(t: ^testing.T) {

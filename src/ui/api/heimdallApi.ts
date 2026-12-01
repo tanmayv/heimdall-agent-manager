@@ -72,6 +72,8 @@ export const HEIMDALL_TAG_TYPES = [
   'IssueComments',
   'TaskChainFleets',
   'ChainTokenUsage',
+  // Apps & Scripts: id is the app, or LIST for the list and app pages.
+  'App',
 ] as const;
 
 type QueryError = {

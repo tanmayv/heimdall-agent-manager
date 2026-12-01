@@ -1377,3 +1377,34 @@ test_shell_session_row_retention_refuses_an_empty_cutoff :: proc(t: ^testing.T) 
 	defer delete(count)
 	testing.expect(t, count == "1", "the table is intact")
 }
+
+// A kind=app session keeps its run, is counted per run, and is not a chain's or an agent's.
+@(test)
+test_app_session_row :: proc(t: ^testing.T) {
+	conn, ok := shell_test_db_migrated(t, "app")
+	if !ok do return
+	defer close(&conn)
+	impl: Shell_Session_Repo_SQLite
+	repo := new_shell_session_repository(&impl, &conn)
+	session := shell_test_session("sh_app", "user_a", "brg_1", domain.Shell_Session_Kind_App)
+	session.app_run_id, session.server_port = "run_1", 45001
+	_, err := iface.shell_session_upsert(&repo, session)
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	session.app_run_id, session.run_seq = "run_2", 1 // a later write cannot move it
+	_, err = iface.shell_session_upsert(&repo, session)
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	row, found, _ := iface.shell_session_get(&repo, "user_a", "sh_app")
+	defer domain.shell_session_destroy(row)
+	testing.expect(t, found && row.kind == "app" && row.app_run_id == "run_1" && row.run_seq == 1 && row.server_port == 45001)
+	for c in ([]struct {run: string, want: int}{{"run_1", 1}, {"run_2", 0}}) {
+		count, _ := iface.shell_session_count_live(&repo, "user_a", "app", "app_run_id", c.run)
+		testing.expect_value(t, count, c.want)
+	}
+	filters := []iface.Shell_Session_List_Filter{{}, {bridge_id = "brg_1"}, {chain_id = "chain"}, {agent_instance_id = "inst"}}
+	for filter, i in filters {
+		rows, cursor, _ := iface.shell_session_list_by_owner(&repo, "user_a", filter, "", 10)
+		testing.expect_value(t, len(rows), 1 if i < 2 else 0)
+		domain.shell_sessions_destroy(rows)
+		delete(cursor)
+	}
+}
