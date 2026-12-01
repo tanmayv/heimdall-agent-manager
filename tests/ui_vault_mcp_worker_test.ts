@@ -60,6 +60,15 @@ test('task comment worker requires signed write scope and binds the tool in its 
   assert.match(sealedTask.goal, /^vault:v2:/);
   assert.match(sealedTask.acceptance[0], /^vault:v2:/);
   assert.ok(!JSON.stringify(sealedTask).includes('private'));
+  const finish = { ...f.job, tool: 'chains.update', operation: 'seal_task' as const, payload: JSON.stringify({ summary: 'private final summary' }) };
+  finish.digest = await mcpJobDigest(finish);
+  await verifyMcpWorkerJob(finish, f.identity, f.chain, finish.resource, f.now);
+  const sealedSummary = JSON.parse(await transformMcpWorkerJob(finish, f.keyring)).summary;
+  assert.match(sealedSummary, /^vault:v2:/);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:tasks:read', 'chains.update', 'seal_task'), false);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:tasks:write', 'chains.update', 'seal'), false);
+  const chainRead = { ...f.job, payload: JSON.stringify({ chain: { owner_user_id: f.job.owner, chain_id: 'chain_a', title: sealedTask.title, status: 'active', publish_state: 'draft' } }) };
+  assert.equal(JSON.parse(await transformMcpWorkerJob(chainRead, f.keyring)).chain.publish_state, 'draft');
   await assert.rejects(transformMcpWorkerJob({ ...create, payload: JSON.stringify({ owner_user_id: 'foreign' }) }, f.keyring));
   await assert.rejects(transformMcpWorkerJob({ ...create, payload: JSON.stringify({ acceptance: ['x'.repeat(201)] }) }, f.keyring));
 });

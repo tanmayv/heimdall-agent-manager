@@ -187,7 +187,7 @@ update_memory :: proc(s:^Content_Service, auth:contracts.Auth_Context, id:string
 	m,ok,err:=iface.content_get_memory(s.content,id); if !ok do return {},false,err
 	if m.owner_user_id=="system" do return {},false,domain.domain_error(.Forbidden,"system memories are read-only")
 	if ok2,e:=ownership.require_owner(auth,m.owner_user_id); !ok2 do return {},false,e
-	if m.status!="pending" && m.status!="active" do return {},false,domain.domain_error(.Validation_Failed,"only pending or active memories can be updated")
+	if m.status!="pending" && m.status!="active" do return {},false,domain.domain_error(.Validation_Failed,"only pending or active memories can be updated",`{"code":"memory_not_editable"}`)
 	owner,own_ok,own_err:=ownership.owner_from_auth(auth); if !own_ok do return {},false,own_err
 	if input.has_agent_ids { for id in input.agent_ids { if id!="" && !agent_owned(s,owner,id) do return {},false,domain.domain_error(.Not_Found,"agent not found") } }
 	if input.has_project_ids { for id in input.project_ids { if string(id)!="" && !project_owned(s,owner,id) do return {},false,domain.domain_error(.Not_Found,"project not found") } }

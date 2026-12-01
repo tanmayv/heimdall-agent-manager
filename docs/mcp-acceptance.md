@@ -23,9 +23,13 @@ node --import ./tests/helpers/vaultEndpointHarness.ts \
   tests/e2e/mcp_control_plane_e2e.ts
 ```
 
-The default run validates OAuth, scoped discovery, hosted and device artifact
+The default run validates OAuth, the scoped tool catalog, hosted and device artifact
 decryption through a real enrolled Bridge, idempotency and ownership denial. It
-does not execute a model. To exercise actual model execution, explicitly add:
+also edits and closes a disposable chain with `chains.update`, and edits a draft
+task with `tasks.update`. `chains.create` launches a coordinator, so the harness
+puts a stand-in `codex` first on `PATH`; no model is executed. Expected tools are
+read from `src/hub/transport/http/mcp_tools.json` of the checkout, so use binaries
+built from it. To exercise actual model execution, explicitly add:
 
 ```bash
 export HEIMDALL_E2E_LIVE_RUNTIME=1

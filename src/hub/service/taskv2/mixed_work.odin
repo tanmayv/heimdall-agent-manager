@@ -20,7 +20,7 @@ work_control_chain :: proc(svc: ^Service, owner: domain.User_ID, actor: Actor, c
 		authorized = is_coordinator(svc, chain, actor.id)
 	}
 	if !authorized do return {}, false, domain.domain_error(.Forbidden, "chain owner or coordinator required")
-	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active")
+	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active", `{"code":"chain_inactive"}`)
 
 	return chain, true, domain.Domain_Error{}
 }
@@ -34,7 +34,7 @@ work_task_write_chain :: proc(svc: ^Service, owner: domain.User_ID, actor: Actor
 	if !ok do return {}, false, err
 	if chain.owner_user_id != owner do return {}, false, domain.domain_error(.Not_Found, "chain not found")
 	if !task_write_actor_authorized(svc, chain, actor) do return {}, false, domain.domain_error(.Forbidden, "chain owner or an agent of the chain's owner required")
-	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active")
+	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active", `{"code":"chain_inactive"}`)
 	return chain, true, domain.Domain_Error{}
 }
 
@@ -131,7 +131,7 @@ work_dependency_add_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User_ID
 		}
 	}
 	if consumer.started do return {}, false, domain.domain_error(.Conflict, "cannot change the input contract of started work", `{"code":"work_already_started"}`)
-	if dependent == prerequisite do return {}, false, domain.domain_error(.Validation_Failed, "work cannot depend on itself")
+	if dependent == prerequisite do return {}, false, domain.domain_error(.Validation_Failed, "work cannot depend on itself", `{"code":"dependency_cycle"}`)
 	result, saved, serr := iface.taskchain_insert_work_dependency(svc.repo, domain.Work_Dependency{
 		dependency_id = platform.generate_id(svc.ids, "wdep_"), chain_id = chain_id, owner_user_id = owner,
 		dependent = dependent, prerequisite = prerequisite, created_by_kind = work_actor_kind(actor),
@@ -147,7 +147,7 @@ work_dependency_add_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User_ID
 // recovery_dependency_add_in_uow adds the hub's recovery edge: the ONLY edge
 // that may be added to started work, or to a workflow stage ticket (A4). Every
 // other dependency goes through work_dependency_add_in_uow and its
-// work_already_started guard. Migration 283 enforces the same rule in storage,
+// work_already_started guard. Migration 284 enforces the same rule in storage,
 // including at most one recovery edge per ticket.
 recovery_dependency_add_in_uow :: proc(svc: ^Service, u: ^Uow, task, recovery: domain.Task) -> (domain.Work_Dependency, bool, domain.Domain_Error) {
 	if task.kind != .Task || recovery.kind != .Task || recovery.stage_key != "" || task.task_id == recovery.task_id || task.chain_id != recovery.chain_id || task.owner_user_id != recovery.owner_user_id {
@@ -426,12 +426,33 @@ work_chain_complete :: proc(svc: ^Service, owner: domain.User_ID, actor: Actor, 
 	u, ok, err := begin_uow(svc)
 	if !ok do return {}, false, err
 	chain, complete, cerr := work_chain_complete_in_uow(svc, &u, owner, actor, chain_id, expected_revision, summary)
+	// X applies while the chain is Completed: (re)arm it for the coordinator, once
+	// the outermost transaction (this one may be nested) has committed.
+	armed := false
+	if complete && u.has_tx && coordinator_idle_enabled(svc) {
+		arm := new(Idle_Arm)
+		arm^ = {svc, strings.clone(string(chain.chain_id))}
+		armed = iface.unit_of_work_after_commit(&u.tx, {ctx = arm, run = idle_arm_run, discard = idle_arm_discard})
+		if !armed do idle_arm_discard(arm)
+	}
 	_, commit_err := end_uow(svc, &u, complete)
 	if !complete do return {}, false, cerr
 	if commit_err.code != .None do return {}, false, commit_err
-	// X applies while the chain is Completed: (re)arm it for the coordinator.
-	arm_coordinator_idle_for_chain(svc, chain)
+	if !armed do arm_coordinator_idle_for_chain(svc, chain)
 	return chain, true, domain.Domain_Error{}
+}
+
+// Idle_Arm carries a completed chain to its post-commit idle-timer arm.
+Idle_Arm :: struct {svc: ^Service, chain_id: string}
+idle_arm_discard :: proc(ctx: rawptr) {
+	arm := (^Idle_Arm)(ctx)
+	delete(arm.chain_id); free(arm)
+}
+idle_arm_run :: proc(ctx: rawptr) {
+	defer idle_arm_discard(ctx)
+	arm := (^Idle_Arm)(ctx)
+	chain, found, _ := iface.taskchain_get_chain(arm.svc.repo, domain.Task_Chain_ID(arm.chain_id))
+	if found do arm_coordinator_idle_for_chain(arm.svc, chain)
 }
 
 work_chain_complete_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User_ID, actor: Actor, chain_id: domain.Task_Chain_ID, expected_revision: i64, summary: string) -> (domain.Task_Chain, bool, domain.Domain_Error) {

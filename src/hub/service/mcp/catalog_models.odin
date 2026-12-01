@@ -11,9 +11,9 @@ catalog_models_page :: proc(owner:string,a:Catalog_Arguments,profile:string,mode
 	c:=Catalog_Model_Cursor{owner=owner,bridge_id=a.bridge_id,agent_id=a.agent_id,provider_profile=profile}
 	if a.model_cursor!="" {
 		parsed:Catalog_Model_Cursor
-		if json.unmarshal_string(a.model_cursor,&parsed,.JSON,context.temp_allocator)!=nil do return nil,"","invalid_arguments"
+		if json.unmarshal_string(a.model_cursor,&parsed,.JSON,context.temp_allocator)!=nil do return nil,"","invalid_arguments: model_cursor is invalid"
 		encoded,err:=json.marshal(parsed,allocator=context.temp_allocator)
-		if err!=nil || string(encoded)!=a.model_cursor || parsed.owner!=owner || parsed.bridge_id!=a.bridge_id || parsed.agent_id!=a.agent_id || parsed.provider_profile!=profile || parsed.id=="" || len(parsed.id)>256 do return nil,"","invalid_arguments"
+		if err!=nil || string(encoded)!=a.model_cursor || parsed.owner!=owner || parsed.bridge_id!=a.bridge_id || parsed.agent_id!=a.agent_id || parsed.provider_profile!=profile || parsed.id=="" || len(parsed.id)>256 do return nil,"","invalid_arguments: model_cursor is invalid"
 		c=parsed
 	}
 	ordered:=make([]domain.Provider_Model,len(models),context.temp_allocator);copy(ordered,models)

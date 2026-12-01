@@ -49,7 +49,7 @@ mcp_comment_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,chain_id,tas
 	comment,_,ok,cerr:=tc.comment_task(&chains,mcp.control_auth(view.owner),{task_id=domain.Task_ID(task_id),body=body,delegated_client_id=view.client,delegated_grant_id=view.grant})
 	if !ok || cerr.code!=.None {
 		if cerr.code==.Not_Found || cerr.code==.Forbidden do return "","not_found"
-		if cerr.code==.Conflict do return "","conflict"
+		if cerr.code==.Conflict do return "",mcp_task_error(cerr)
 		return "","request_failed"
 	}
 	if perr:=sqlite.mcp_receipt_put(&graph.db,view.owner,view.grant,"tasks.comment",request_id,digest,string(comment.comment_id));perr.code!=.None do return "","request_failed"

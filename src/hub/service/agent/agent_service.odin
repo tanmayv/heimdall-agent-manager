@@ -986,8 +986,7 @@ stop_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Co
 	reason := input.reason
 	if reason == "" do reason = STOP_USER_REQUESTED
 	fact := agent_liveness(service, inst, force_probe = true)
-	op := ""
-	defer delete(op)
+	op := "" // generate_id results are temp-allocated; never delete them
 	switch fact.state {
 	case .Alive:
 		op = platform.generate_id(service.ids, "cmd_stop_")

@@ -3,12 +3,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { mcpWriteAcceptance } from '../helpers/mcpWriteAcceptance.ts';
 import { nativeMcpHub, check, eventually } from '../helpers/nativeMcpAcceptance.ts';
 import { claudeMcpAcceptance } from '../helpers/claudeMcpAcceptance.ts';
 import { remoteMcpBridge } from '../helpers/remoteMcpBridge.ts';
 
 const scope = 'mcp:chains mcp:tasks:read mcp:tasks:write mcp:agents:read mcp:agents:write mcp:instances:read mcp:instances:control mcp:memories:read mcp:memories:write mcp:projects:read mcp:projects:write mcp:issues:read mcp:issues:write mcp:artifacts:read mcp:artifacts:write';
+// The catalog the Hub embeds. The expanded grant omits only chain messaging.
+const catalog: string[] = JSON.parse(fs.readFileSync(new URL('../../src/hub/transport/http/mcp_tools.json', import.meta.url), 'utf8')).map((tool: any) => tool.name);
+const expandedTools = catalog.filter(name => name !== 'chains.message').sort();
+const legacyTools = ['chains.get', 'chains.list', 'events.wait'];
+const names = (reply: any) => reply.json.result.tools.map((tool: any) => tool.name).sort();
+const same = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
 async function main() {
+  const live = process.env.HEIMDALL_E2E_LIVE_RUNTIME === '1';
   const h = await nativeMcpHub();
   const report: Record<string, unknown> = { kind: 'isolated-native-http', production: false, actual_model_execution: false, external_claude: false, physical_machines: 1 };
   report.native_binaries = Object.fromEntries(['HUB', 'BRIDGE'].map(kind => [kind.toLowerCase(), createHash('sha256').update(fs.readFileSync(process.env[`HEIMDALL_E2E_${kind}_BIN`]!)).digest('hex')]));
@@ -19,20 +27,27 @@ async function main() {
     const hosted = await h.grant(scope);
     const legacy = await h.grant('mcp:chains');
     const device = await h.grant(scope, 'device');
-    const tools = await h.rpc(hosted, 'tools/list'); check(tools.json.result.tools.length === 46, 'expanded grant exposes 46 tools');
-    const oldTools = await h.rpc(legacy, 'tools/list'); check(oldTools.json.result.tools.length === 4, 'legacy grant still exposes only four tools');
+    const tools = await h.rpc(hosted, 'tools/list'); check(same(names(tools), expandedTools), `expanded grant exposes the whole catalog except chains.message (${expandedTools.length} tools)`);
+    const oldTools = await h.rpc(legacy, 'tools/list'); check(same(names(oldTools), legacyTools), 'legacy grant still exposes only chain reads and events');
     const denied = await h.rpc(legacy, 'tools/call', { name: 'artifacts.list', arguments: {} }); check(denied.json.result?.isError && denied.json.result.content[0].text === 'scope_missing', 'legacy grant cannot read artifacts');
-    const deviceTools = await h.rpc(device, 'tools/list'); check(deviceTools.json.result.tools.length === 46, 'device grant retains signed scope');
+    const deviceTools = await h.rpc(device, 'tools/list'); check(same(names(deviceTools), expandedTools), 'device grant retains signed scope');
     const bridges = await h.tool(hosted, 'bridges.list', {}); check(bridges.records.some((r: any) => r.bridge_id === bridge.bridgeId && r.eligible), 'MCP discovers real enrolled Bridge');
+    // A discovered account is enabled unless the owner turns it off.
+    check((await h.signed('PUT', `/api/v1/bridges/${bridge.bridgeId}/providers/codex`, { enabled: false })).status === 200, 'synthetic account explicitly disables its Codex provider');
     let providers = await h.tool(hosted, 'providers.list', { bridge_id: bridge.bridgeId });
-    check(!providers.records.find((r: any) => r.provider === 'codex')?.eligible, 'unchecked/disabled provider is not eligible');
-    if (process.env.HEIMDALL_E2E_LIVE_RUNTIME === '1') {
-      check((await h.signed('PUT', `/api/v1/bridges/${bridge.bridgeId}/providers/codex`, { enabled: true })).status === 200, 'synthetic account explicitly enables its Codex provider');
-      providers = await h.tool(hosted, 'providers.list', { bridge_id: bridge.bridgeId });
-    }
+    check(!providers.records.find((r: any) => r.provider === 'codex')?.eligible, 'disabled provider is not eligible');
+    // chains.create launches a coordinator, so it needs an enabled provider. The
+    // default run has only the model-free stand-in from nativeMcpHub.
+    check((await h.signed('PUT', `/api/v1/bridges/${bridge.bridgeId}/providers/codex`, { enabled: true })).status === 200, 'synthetic account explicitly enables its Codex provider');
+    providers = await h.tool(hosted, 'providers.list', { bridge_id: bridge.bridgeId });
     report.providers = providers.records.map((r: any) => ({ provider: r.provider, provider_profile: r.provider_profile, eligible: r.eligible, detection_state: r.detection_state, models_state: r.models_state, models: r.models.filter((m: any) => m.eligible).map((m: any) => m.model_id) }));
     console.log('PROVIDERS ' + JSON.stringify(report.providers));
-    const c = await h.tool(hosted, 'chains.create', { title: 'Disposable MCP acceptance', description: 'Synthetic task/result test; no production data.' });
+    const local = providers.records.find((r: any) => r.provider === 'codex' && r.eligible);
+    const localModel = process.env.HEIMDALL_E2E_MODEL || local?.models.find((m: any) => m.eligible)?.model_id;
+    check(local && localModel, 'enabled provider is eligible with a model');
+    const coordinator = await h.tool(hosted, 'agents.create', { request_id: 'coordinator', name: 'MCP acceptance coordinator', instructions: 'You are a disposable acceptance coordinator. Signal native readiness, then wait. Never create, change or review anything.', supports: [{ bridge_id: bridge.bridgeId, enabled: true, max_instances: 2 }] });
+    const launch = { coordinator_agent_id: coordinator.agent_id, bridge_id: bridge.bridgeId, provider: 'codex', provider_profile: local.provider_profile, model: localModel };
+    const c = await h.tool(hosted, 'chains.create', { title: 'Disposable MCP acceptance', description: 'Synthetic task/result test; no production data.', ...launch });
     const chainId = c.chain_id; check(typeof chainId === 'string', 'MCP creates chain over authenticated HTTP');
     const created = await h.tool(hosted, 'artifacts.create', { request_id: 'http-artifact', name: 'result.md', content_type: 'text/markdown', content: '# Synthetic result\nVerified.', chain_id: chainId });
     const read = await h.tool(hosted, 'artifacts.get', { artifact_id: created.resource_id }); check(read.records[0].content === '# Synthetic result\nVerified.' && read.records[0].link === created.link, 'HTTP encrypted artifact roundtrip and stable link');
@@ -44,6 +59,8 @@ async function main() {
     check(foreign.status === 201 && foreign.data.project_id, 'second synthetic owner creates private project (' + foreign.status + ' ' + (foreign.data.error?.message || foreign.data.message || '') + ')');
     const foreignRead = await h.rpc(hosted, 'tools/call', { name: 'projects.get', arguments: { project_id: foreign.data.project_id } });
     check(foreignRead.json.result?.isError && foreignRead.json.result.content[0].text === 'not_found', 'foreign resource denied without content disclosure');
+    // Live runs skip this: its chain would launch a second real coordinator.
+    if (!live) Object.assign(report, await mcpWriteAcceptance(h, hosted, legacy, launch, chainId));
     report.chain_id = chainId; report.bridge_id = bridge.bridgeId; report.artifact_id = created.resource_id;
     if (process.env.HEIMDALL_E2E_REMOTE_BRIDGE) {
       remote = await remoteMcpBridge(h); bridge = remote;
@@ -52,7 +69,7 @@ async function main() {
       providers = await h.tool(hosted, 'providers.list', { bridge_id: bridge.bridgeId });
       Object.assign(report, { physical_machines: 2, execution_machine: remote.physicalHostname, execution_bridge_id: remote.bridgeId });
     }
-    if (process.env.HEIMDALL_E2E_LIVE_RUNTIME === '1') {
+    if (live) {
       const eligible = providers.records.find((r: any) => r.provider === 'codex' && r.eligible);
       check(eligible, 'eligible real Codex provider available');
       const model = process.env.HEIMDALL_E2E_MODEL || eligible.models.find((m: any) => m.eligible)?.model_id;

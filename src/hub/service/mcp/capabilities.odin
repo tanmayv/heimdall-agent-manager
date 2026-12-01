@@ -48,7 +48,7 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	case "chains.list","chains.get","events.wait":capability=DELEGATION_SCOPE
 	case "chains.message":capability="mcp:chains:message"
 	case "tasks.list","tasks.get":capability="mcp:tasks:read"
-	case "tasks.create","tasks.update","tasks.comment","tasks.control","chains.configure":capability="mcp:tasks:write"
+	case "tasks.create","tasks.update","tasks.comment","tasks.control","chains.configure","chains.update":capability="mcp:tasks:write"
 	case "agents.list","agents.get":capability="mcp:agents:read"
 	case "agents.create","agents.update","agents.archive":capability="mcp:agents:write"
 	case "instances.list","instances.get","instances.operations","bridges.list","providers.list":capability="mcp:instances:read"

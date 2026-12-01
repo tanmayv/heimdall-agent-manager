@@ -89,11 +89,11 @@ mcp_resource_project :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Resource_Co
 mcp_resource_issue_target :: proc(g:^App_Graph,owner,scope,target,chain:string)->string {
 	if chain!="" {row,found,e:=iface.taskchain_get_chain(&g.repos.taskchains,domain.Task_Chain_ID(chain));if !found || e.code!=.None || string(row.owner_user_id)!=owner do return "not_found"}
 	switch scope {
-	case "","global":if target!="" do return "invalid_arguments"
+	case "","global":if target!="" do return "invalid_arguments: target_id is not accepted"
 	case "project":row,found,e:=iface.project_get(&g.repos.projects,domain.Project_ID(target));if !found || e.code!=.None || string(row.owner_user_id)!=owner do return "not_found"
 	case "agent_id":row,found,e:=iface.agent_get(&g.repos.agents,target);if !found || e.code!=.None || string(row.owner_user_id)!=owner do return "not_found"
 	case "bridge_id":row,found,e:=iface.bridge_get_bridge(&g.repos.bridges,target);if !found || e.code!=.None || string(row.owner_user_id)!=owner do return "not_found"
-	case:return "invalid_arguments"
+	case:return "invalid_arguments: scope_type is invalid"
 	}
 	return ""
 }

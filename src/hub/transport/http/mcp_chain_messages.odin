@@ -12,18 +12,19 @@ import tc "odin_test:hub/service/taskchain"
 import vault "odin_test:lib/vault"
 
 mcp_message_arguments :: proc(value:json.Value)->(mcp.Control_Arguments,bool) {
-	obj,ok:=value.(json.Object);if !ok || len(obj)!=3 do return {},false
+	obj,ok:=mcp_arguments_object(value);if !ok do return mcp_not_object()
 	args:mcp.Control_Arguments
 	for key,v in obj {
-		s,typed:=v.(json.String);if !typed do return {},false
+		if key!="chain_id" && key!="request_id" && key!="body" do return mcp_extra_field(key)
+		s,typed:=v.(json.String);if !typed do return mcp_bad_field(key)
 		switch key {
-		case "chain_id":if !mcp.control_id_ok(string(s)) do return {},false;args.chain_id=string(s)
-		case "request_id":if len(s)<1 || len(s)>256 || !vault.valid_id_value(string(s)) do return {},false;args.request_id=string(s)
-		case "body":if len(s)<1 || len(s)>20000 || strings.trim_space(string(s))=="" || !utf8.valid_string(string(s)) do return {},false;args.body=string(s)
-		case:return {},false
+		case "chain_id":if !mcp.control_id_ok(string(s)) do return mcp_bad_field(key);args.chain_id=string(s)
+		case "request_id":if len(s)<1 || len(s)>256 || !vault.valid_id_value(string(s)) do return mcp_bad_field(key);args.request_id=string(s)
+		case "body":if len(s)<1 || len(s)>20000 || strings.trim_space(string(s))=="" || !utf8.valid_string(string(s)) do return mcp_bad_field(key);args.body=string(s)
 		}
 	}
-	return args,args.chain_id!="" && args.request_id!="" && args.body!=""
+	if field,missing:=mcp_missing_field(obj,"chain_id","request_id","body");missing do return mcp_need_field(obj,field)
+	return args,true
 }
 
 mcp_chain_message_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,view:mcp.Access_View,args:mcp.Control_Arguments,handle:mcp.Request_Handle,started:time.Tick)->Response {

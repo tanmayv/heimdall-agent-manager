@@ -10,7 +10,7 @@ test_cards_settled_index_upgrades_existing_cards :: proc(t: ^testing.T) {
 	if !opened do return
 	defer close(&conn)
 
-	name :: "284_cards_settled_index.sql"
+	name :: "285_cards_settled_index.sql"
 	ok, err := run_migrations(&conn, stop_before = name)
 	if !testing.expect(t, ok, err.message) do return
 	testing.expect(t, !migration_applied(&conn, name) && !sqlite_object_exists(&conn, "idx_cards_settled"), "index and ledger entry are absent before the migration")

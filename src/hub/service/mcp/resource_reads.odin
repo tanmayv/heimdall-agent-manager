@@ -63,7 +63,7 @@ resource_read :: proc(s:^Control_Service,owner,tool:string,a:Resource_Arguments)
 		if tool=="issues.get" && a.include_comments {comments,next,err:=resource_issue_comments(s,owner,a);if err!="" do return {},err;row["comments"]=comments;row["comments_next_cursor"]=json.String(next)}
 		out.records=make([]json.Object,1,context.temp_allocator);out.records[0]=row;return out,""
 	}
-	cursor,valid:=resource_cursor(owner,tool,a,a.cursor,"");if !valid do return {},"invalid_arguments"
+	cursor,valid:=resource_cursor(owner,tool,a,a.cursor,"");if !valid do return {},"invalid_arguments: cursor is invalid"
 	limit:=a.limit;if limit==0 do limit=50
 	refs,err:=s.resource_page(s.resource_ctx,{kind=kind,owner=owner,after_created=cursor.created_at,after_id=cursor.id,status=a.status,type=a.type,agent_id=a.agent_id,project_id=a.project_id,bridge_id=a.bridge_id,template_id=a.template_id,scope_type=a.scope_type,target_id=a.target_id,chain_id=a.chain_id,task_id=a.task_id,agent_instance_id=a.agent_instance_id,limit=limit+1})
 	if err.code!=.None do return {},"request_failed"
@@ -78,7 +78,7 @@ resource_read :: proc(s:^Control_Service,owner,tool:string,a:Resource_Arguments)
 	out.records=rows[:];return out,""
 }
 resource_issue_comments :: proc(s:^Control_Service,owner:string,a:Resource_Arguments)->(json.Array,string,string) {
-	cursor,ok:=resource_cursor(owner,"issues.comments",a,a.comment_cursor,a.id);if !ok do return nil,"","invalid_arguments"
+	cursor,ok:=resource_cursor(owner,"issues.comments",a,a.comment_cursor,a.id);if !ok do return nil,"","invalid_arguments: comment_cursor is invalid"
 	limit:=a.comment_limit;if limit==0 do limit=50
 	refs,err:=s.resource_page(s.resource_ctx,{kind="issue_comment",owner=owner,issue_id=a.id,after_created=cursor.created_at,after_id=cursor.id,limit=limit+1});if err.code!=.None do return nil,"","request_failed"
 	items:=make(json.Array,0,min(limit,len(refs)),context.temp_allocator);next:string;bytes:=0

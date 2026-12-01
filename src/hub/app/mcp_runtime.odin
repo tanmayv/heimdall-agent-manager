@@ -61,7 +61,7 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 		revision,ok:=mcp.catalog_agent_revision(&control,definition);if !ok do return "","request_failed";if revision!=a.expected_revision do return "","revision_conflict"
 		chain,chain_found,chain_err:=iface.taskchain_get_chain(&g.repos.taskchains,domain.Task_Chain_ID(a.chain_id))
 		if !chain_found || chain_err.code!=.None || string(chain.owner_user_id)!=view.owner do return "","not_found"
-		if chain.status!=.Active do return "","conflict"
+		if chain.status!=.Active do return "","conflict: chain_inactive"
 	} else {
 		row,found,err:=agent.get_instance(&g.agents,principal,a.agent_instance_id);if !found || err.code!=.None || row.kind!="agent" do return "","not_found";i=row
 		if mcp.runtime_revision(i)!=a.expected_revision do return "","revision_conflict"
@@ -74,7 +74,11 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_runtime_registry_has_live(g.agents.bridge_runtime_registry,a.bridge_id) do return "","bridge_offline"
 		durable:=a.agent_id;if tool=="instances.reconfigure" do durable=i.agent_id
 		_,valid,validation_err:=agent.resolve_provider_model(&g.agents,principal,durable,a.bridge_id,{provider=a.provider,provider_profile=a.provider_profile,model=a.model})
-		if !valid || validation_err.code!=.None do return "",mcp_task_error(validation_err)
+		if !valid || validation_err.code!=.None {
+			code:=mcp_task_error(validation_err)
+			if code=="invalid_arguments" do code="invalid_arguments: provider, provider_profile or model is invalid"
+			return "",code
+		}
 		if a.project_id!="" {_,valid_path,path_err:=agent.resolve_project_path_for_launch(&g.agents,domain.User_ID(view.owner),domain.Project_ID(a.project_id),a.bridge_id);if !valid_path || path_err.code!=.None do return "",mcp_task_error(path_err)}
 	} else {
 		bridge,found,err:=iface.bridge_get_bridge(&g.repos.bridges,i.bridge_id)
@@ -125,7 +129,8 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 		if !sent {state.result.status="repair_required";state.result.phase="launch_unconfirmed";state.result.error_code=mcp_task_error(send_err)}
 	case "instances.start":
 		row,accepted,action_err:=agent.start_instance_confirmed(&g.agents,principal,i.agent_instance_id,.User_Start,&guard,mcp_runtime_native_guard)
-		if accepted {state.run_count=row.run_count} else {state.result.status="repair_required";state.result.phase="start_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
+		// A start can rotate the launch epoch; the poll compares with the started generation.
+		if accepted {state.run_count=row.run_count;state.launch_hash=auth.sha256_hex(row.launch_epoch)} else {state.result.status="repair_required";state.result.phase="start_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
 	case "instances.stop":
 		_,accepted,action_err:=agent.stop_instance_confirmed(&g.agents,principal,i.agent_instance_id,{reason=agent.STOP_USER_REQUESTED},&guard,mcp_runtime_native_guard)
 		if !accepted {state.result.status="repair_required";state.result.phase="stop_unconfirmed";state.result.error_code=mcp_task_error(action_err)}

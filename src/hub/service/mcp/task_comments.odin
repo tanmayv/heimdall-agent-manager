@@ -13,7 +13,7 @@ control_comment :: proc(c:domain.Task_Comment)->json.Object {
 }
 control_comment_page :: proc(s:^Control_Service,owner:string,args:Control_Arguments)->([]json.Object,string,string) {
 	cursor,valid:=task_cursor(owner,"comments",args,args.comment_cursor)
-	if !valid do return nil,"","invalid_arguments"
+	if !valid do return nil,"","invalid_arguments: comment_cursor is invalid"
 	limit:=args.comment_limit;if limit==0 do limit=50
 	if s.chains.repo.list_comments_page==nil do return nil,"","request_failed"
 	rows,err:=s.chains.repo.list_comments_page(s.chains.repo.ctx,domain.Task_ID(args.task_id),domain.User_ID(owner),cursor.created_at,cursor.id,limit+1,CONTROL_COMMENT_MAX_BYTES,CONTROL_COMMENT_PAGE_BYTES)

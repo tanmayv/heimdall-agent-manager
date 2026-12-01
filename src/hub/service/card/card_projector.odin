@@ -27,7 +27,7 @@ import jsonx "odin_test:lib/jsonx"
 //
 // The taskchain and content services report writes through
 // contracts.Attention_Notifier (see init_attention). Triggers also mark every
-// changed source (migration 288) and a committed projection clears its mark, so
+// changed source (migration 289) and a committed projection clears its mark, so
 // the periodic recheck (reconcile_attention_changed) finds exactly what a
 // notification missed. A daily full check (reconcile_attention) backs both.
 //

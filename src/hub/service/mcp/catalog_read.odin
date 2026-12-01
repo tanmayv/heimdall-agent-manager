@@ -41,7 +41,7 @@ control_read_catalog :: proc(s:^Control_Service,owner,tool:string,a:Catalog_Argu
 		if err.code!=.None && err.code!=.Not_Found do return {},"request_failed"
 		if found {if string(support.owner_user_id)!=owner do return {},"not_found";agent_active=agent_active && support.enabled}
 	}
-	cursor,valid:=catalog_cursor(owner,tool,a);if !valid do return {},"invalid_arguments"
+	cursor,valid:=catalog_cursor(owner,tool,a);if !valid do return {},"invalid_arguments: cursor is invalid"
 	limit:=a.limit;if limit==0 do limit=50
 	out:=Control_Data{}
 	switch tool {
@@ -84,7 +84,7 @@ control_read_catalog :: proc(s:^Control_Service,owner,tool:string,a:Catalog_Argu
 			append(&rows,catalog_bridge_record(b));last_created=b.created_at;last_id=b.bridge_id
 		}
 	} else {
-		if s.providers==nil || a.bridge_id=="" do return {},"invalid_arguments"
+		if s.providers==nil || a.bridge_id=="" do return {},"invalid_arguments: bridge_id is required"
 		profiles,err:=provider.list_bridge_providers(s.providers,a.bridge_id);if err.code!=.None do return {},"request_failed"
 		defer provider.bridge_provider_views_destroy(profiles)
 		slice.sort_by(profiles[:],proc(a,b:provider.Bridge_Provider_View)->bool {return a.profile_id<b.profile_id})

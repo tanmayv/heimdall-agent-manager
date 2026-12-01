@@ -8,8 +8,8 @@ task_publish_precondition :: proc(s:^Taskchain_Service,auth:contracts.Auth_Conte
 	if err:=require_manual_task(task);err.code!=.None do return err
 	chain,ok,err:=get_chain_for_owner_write(s,auth,task.chain_id)
 	if !ok do return err
-	if chain.publish_state!=.Published do return domain.domain_error(.Conflict,"cannot publish task before chain is published")
-	if task.publish_state!=.Draft do return domain.domain_error(.Conflict,"task is already published")
+	if chain.publish_state!=.Published do return domain.domain_error(.Conflict,"cannot publish task before chain is published",`{"code":"chain_draft"}`)
+	if task.publish_state!=.Draft do return domain.domain_error(.Conflict,"task is already published",`{"code":"already_published"}`)
 	if missing:=brief_publish_problems(s,chain,task);len(missing)>0 {
 		problems:=make(map[string][]string,context.temp_allocator);problems[string(task.task_id)]=missing
 		return publish_problems_error(problems)

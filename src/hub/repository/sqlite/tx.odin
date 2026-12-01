@@ -190,6 +190,10 @@ sqlite_uow_commit :: proc(ctx: rawptr) -> (bool, domain.Domain_Error) {
 		if !ok {
 			exec(uow_ctx.conn, sp.rollback)
 			drop_after_commit_from(uow_ctx.depth)
+		} else {
+			// A released savepoint's hooks belong to its parent: a later sibling
+			// savepoint that rolls back must not drop them.
+			for &pending in tx_after_commit do pending.depth = min(pending.depth, uow_ctx.depth - 1)
 		}
 		if ok && tx_outbox_mark_depth >= uow_ctx.depth do tx_outbox_mark_depth = uow_ctx.depth - 1
   if ok && tx_inbox_mark_depth >= uow_ctx.depth do tx_inbox_mark_depth = uow_ctx.depth - 1

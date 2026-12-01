@@ -91,10 +91,10 @@ mcp_task_test_contract :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Han
 	testing.expect_value(t,count,2005)
 	args.task_id="task_comment"
 	_,wrong_cursor:=mcp.control_read_tasks(&h.control,view.owner,"tasks.get",args)
-	testing.expect_value(t,wrong_cursor,"invalid_arguments")
+	testing.expect_value(t,wrong_cursor,"invalid_arguments: comment_cursor is invalid")
 	args.task_id="task_history"
 	_,_,cursor_error:=mcp.control_comment_page(&h.control,"foreign_owner",args)
-	testing.expect_value(t,cursor_error,"invalid_arguments")
+	testing.expect_value(t,cursor_error,"invalid_arguments: comment_cursor is invalid")
 
 	// Native policy drives action hints, including held/terminal/workflow cases.
 	task,_,_:=iface.taskchain_get_task(&g.repos.taskchains,"task_history")

@@ -1,16 +1,21 @@
 # MCP capability foundation
 
-Existing `mcp:chains` connections retain their four original tools. They do not
-gain task, agent, instance, memory, project, issue or artifact permissions through
-a refresh, deployment or hosted-decryption opt-in. Messaging and external task
-leases are excluded.
+`mcp:chains` alone gives three tools: `chains.list`, `chains.get` and
+`events.wait`. Existing connections with only that scope do not gain messaging,
+task, agent, instance, memory, project, issue or artifact permissions through a
+refresh, deployment or hosted-decryption opt-in. `chains.message` sends to a chain's
+coordinator and has its own scope, `mcp:chains:message`. `chains.create` needs
+`mcp:instances:control`, because it launches a coordinator. External task leases are
+excluded.
 
 The catalog is filtered by the connection's signed permissions. Task read adds
 `tasks.list` and `tasks.get`; task write adds `tasks.comment`, `tasks.create`,
-`tasks.update`, `tasks.control` and `chains.configure`. Agent read adds
+`tasks.update`, `tasks.control`, `chains.configure` and `chains.update`. Agent read adds
 `agents.list/get`; agent write adds `agents.create/update/archive`. Instance read
 adds `instances.list/get/operations`, `bridges.list` and `providers.list`.
-Instance control adds `instances.create/start/stop/reconfigure`. Memory and project
+Instance control adds `instances.create/start/stop/reconfigure`, `chains.create`,
+`fleet.apply` and `fleet.retry`; instance read adds `fleet.read` and `fleet.status`.
+Chain messaging adds `chains.message`. Memory and project
 read add `list/get`; their writes add `create/update/archive`. Issue read adds
 `list/get`; issue write adds `create/update/delete/comment`. Artifact read adds
 `artifacts.list/get`; artifact write adds `artifacts.create/update/delete`.
@@ -21,8 +26,9 @@ agents, memories, projects, issues and artifacts. Runtime sessions use
 read permission. Task placement configuration belongs to task write. Write does
 not imply read. Approval authority and permission-mode escalation are excluded.
 
-An OAuth authorization request must include `mcp:chains` and any additional
-permissions the connector requests. Missing scope preserves the legacy default.
+An OAuth authorization request names `mcp:chains` and any additional permissions
+the connector requests. A request without a scope asks for every supported
+permission, `mcp:chains` first; consent still decides what is granted.
 OAuth request order is normalized, but unknown/duplicate scopes are rejected.
 The consent page starts all additional permissions unchecked and can select only
 a subset of the request. A client that requests only the legacy scope cannot
@@ -40,6 +46,51 @@ an explicit token-endpoint scope must match the existing credential after
 canonicalization. Narrowing or broadening a family requires fresh consent rather
 than silently changing that family's rights. Revocation and current-directory
 checks remain in force. Device versus hosted decryption is an independent choice.
+
+## Errors
+
+A refused argument is JSON-RPC error `-32602` whose message names one offending
+field of the tool and never repeats a value that was sent:
+
+| Message | Meaning |
+| --- | --- |
+| `unknown_tool` | no such tool |
+| `invalid_arguments: <field> is required` | the field is missing |
+| `invalid_arguments: <field> is invalid` | wrong type, format, size or enum value |
+| `invalid_arguments: <field> is not accepted` | this tool, action or combination does not take the field |
+| `invalid_arguments: unknown field; see the tool's inputSchema` | the key is no field of any tool; it is not repeated |
+
+A few messages name the alternatives instead, such as
+`invalid_arguments: max_parallel or review_reserve is required` or
+`invalid_arguments: at least one field to change is required`. When several fields
+are wrong, any one of them is named.
+
+Checks that need stored records return a tool result with `isError` and a fixed code.
+Invalid or foreign cursors and some native rules use the same
+`invalid_arguments: …` text there. A native rule without a field of its own returns
+bare `invalid_arguments`. `brief_incomplete` means a published or to-be-published task lacks a
+usable goal or acceptance. `memory_not_editable` means the memory is archived or
+rejected. A conflict names its reason when the Hub has a code for it:
+
+| Code | Meaning |
+| --- | --- |
+| `conflict: task_leased (title, reviewers)` | a worker holds the task; the listed arguments cannot change until the lease ends |
+| `conflict: task_draft` | draft tasks take no comments |
+| `conflict: chain_draft` | publish the chain first |
+| `conflict: chain_inactive` | the chain is not active |
+| `conflict: already_published` | the task or chain is already published |
+| `conflict: invalid_transition` | the chain cannot go to that status from its current one |
+| `conflict: dependency_cycle` | `depends_on` would make the task wait for itself |
+| `conflict: work_already_started`, `conflict: output_already_consumed` | dependent work already began |
+| `conflict: task_terminal`, `conflict: task_not_terminal` | the task is done or cancelled, or is not |
+| `conflict: task_not_blocked`, `conflict: task_held` | `answer` needs a blocked task that is not held |
+| `conflict: workflow_task_managed` | use the workflow run's controls |
+| `conflict` | any other native refusal; read again |
+
+`revision_conflict` (stale `expected_revision`), `idempotency_conflict` (same
+`request_id`, other arguments), `work_changed`, `chain_incomplete` and
+`fleet_runtime_managed` stay separate codes. Native messages, titles and ids are
+never forwarded.
 
 ## Artifact content and task results
 
@@ -441,6 +492,18 @@ supports canonical `state` and durable `assignee_agent_id` filters before stable
 keyset pagination (up to 100 tasks). Cursors bind the owner, chain and filters.
 Create/update accept native priorities `p0`, `p1` and `p2`.
 
+`reviewers` takes owned durable agent IDs and the literal `user`, the connected
+user's approval. As in the native API, listing `user` turns `requires_user_approval`
+on, and removing it turns that off unless the same call sets it. Any other entry that
+is not an owned `agt_…` ID returns `not_found`. The approval itself stays outside MCP.
+
+`chains.list` returns the most recently updated chains first, without status or
+project filters. `limit` is 1–100 (default 50). Its `next_cursor` is an offset into
+the current order, not a keyset cursor: a chain created or updated between two calls
+can make a row repeat or go missing. Deduplicate by `chain_id` and restart without a
+cursor for a fresh list. `invalid_arguments: cursor is invalid` means the offset is
+not a number or is past the end.
+
 Task metadata is independent of comment volume. Comments are opt-in through
 `include_comments`, with `comment_limit` (1–100, default 50), `comment_cursor`
 and `comments_next_cursor`. Pages bind the owner/chain/task and contain at most
@@ -485,13 +548,49 @@ Outer rollback and failed commit also discard queued engine effects and release
 their launch reservations; a nested savepoint release does not transfer cleanup
 responsibility away from the outer transaction.
 
+`chains.update` edits or closes an owned chain. It also takes the chain's
+`configuration_revision`, which hashes the whole stored chain row (title,
+description, status and publish state included) plus its fleet. One call does one
+thing:
+
+- `title` and/or `description`, sealed like other prose; an empty description
+  clears it and is stored empty. Drafts can be edited.
+- `action` `complete`, with the chain's current `work_revision` and a `summary`
+  that is sealed. The native acceptance rules apply: `work_changed` means read
+  again, `chain_incomplete` means an included work item is unresolved.
+- `action` `cancel`, `archive` or `reopen`. Cancel stops leases and cancels open
+  tasks, and a cancelled chain can only be archived. Archive stops leases. Reopen
+  returns a completed or archived chain to active. A draft chain returns
+  `conflict: chain_draft` and any other transition `conflict: invalid_transition`; a
+  chain already in that status returns `noop`.
+
+Lease stops, the server reap and the member notice run only after the outer
+commit, so a failed commit or receipt leaves none of them. Sealing in device mode
+needs a browser or bridge that knows `chains.update`; an older one refuses the job
+and the call returns `decryption_unavailable`.
+
+`chains.get` and `chains.list` report `publish_state` (`draft` or `published`),
+since a draft chain's status is `active`. A device older than this field omits it.
+
 To offload work, configure chain staffing with `chains.configure` action `fleet`,
-an owned durable `agent_id` and explicit owned online `bridge_id`. On a bridge
-with shared Fleet policy, omit provider/profile/model and `bridge_models` runtime
-fields: runtime changes through this compatibility surface return
-`fleet_runtime_managed`. Set shared runtime with `fleet.apply`; precedence is
-bridge-agent override, bridge default, then legacy chain selection only until
-that bridge's first Apply, then catalog fallback for missing legacy values.
+an owned durable `agent_id` and explicit owned online `bridge_id`. The bridge
+decides about the runtime fields `provider`, `model` and `provider_profile`:
+
+- On a bridge with shared Fleet policy (after its first `fleet.apply`), omit them.
+  Sending any of them returns `fleet_runtime_managed` and changes nothing. The
+  shared runtime must be launchable there, else `provider_unavailable`. A fleet row
+  for the agent is then enough for tasks on that bridge.
+- On any other bridge, `provider` and `model` are required
+  (`placement_configuration_required`) and must be supported
+  (`provider_unavailable`).
+
+An owner can have both kinds. A write for a bridge without shared policy then sets
+only that bridge's own selection; the row's common runtime stays as stored, because
+it would also reach managed bridges. Moving a row to another bridge keeps the
+selection of an unmanaged bridge it leaves. Set shared runtime with `fleet.apply`;
+precedence is bridge-agent override, bridge default, then legacy chain selection
+only until that bridge's first Apply, then catalog fallback for missing legacy
+values.
 Then create the task with matching
 `assignee_agent_id` and `bridge_id`. A draft chain retains draft tasks; publishing
 the chain through action `publish` validates briefs and activates native

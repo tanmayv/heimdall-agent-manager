@@ -289,7 +289,7 @@ engine_actor :: proc(auth: contracts.Auth_Context) -> taskv2.Actor {
 // this call pattern only depends on it.
 //
 // THE TERMINAL SET IS {Completed, Cancelled, Archived} — deliberately the SAME set
-// broadcast_chain_closed uses below and fanout_chain_status_changed uses at
+// broadcast_chain_status_notice follows below and fanout_chain_status_changed uses at
 // subscription.odin:240, rather than a new narrower one. The user asked for "completes";
 // cancelled must reap too, because the hub already tells every member "All task
 // activities halted" on a cancel and a surviving server would make that a lie; archived
@@ -640,7 +640,7 @@ update_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
          if err := taskv2.work_require_chain_merges_settled(service.engine, chain); err.code != .None do return {}, false, err
         }
 		if st != chain.status {
-			if !valid_chain_transition(chain.status, st) do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "invalid chain status transition")
+			if !valid_chain_transition(chain.status, st) do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "invalid chain status transition", `{"code":"invalid_transition"}`)
 			status_reopened = st == .Active
 			chain.status = st
 			if st == .Completed || st == .Cancelled {
@@ -671,15 +671,12 @@ update_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	chain.updated_at = platform.clock_now(service.clock)
 	saved, save_ok, save_err := save_chain_with_catalog(service, chain)
 	if save_ok && status_closed {
-		// REQ-SHELL-9 trigger A. Before the broadcast rather than after, so the servers
-		// are already dying by the time members are told the chain closed.
-		reap_chain_servers_on_close(service, saved, closed_status)
 		// Task System v2: a closed chain reclaims every lease (stop[] the holders,
 		// coordinator exempt); a CANCELLED chain also cancels its open tasks.
 		engine_chain_closed(service, auth, saved, closed_status)
-		broadcast_chain_closed(service, auth, saved, closed_status)
+		chain_status_effects_after_commit(service, auth, saved, closed_status)
 	}
-	if save_ok && status_reopened do broadcast_chain_status_notice(service, auth, saved, .Active)
+	if save_ok && status_reopened do chain_status_effects_after_commit(service, auth, saved, .Active)
 	// A changed cap re-runs the matcher: a raised cap may admit queued grants.
 	// A lowered cap evicts nothing (spec 12); grants stop until counts fall.
 	if save_ok && caps_changed && !status_closed && service.engine != nil do _ = taskv2.fleet_changed(service.engine, saved)
@@ -735,7 +732,7 @@ set_own_chain_description :: proc(service: ^Taskchain_Service, auth: contracts.A
 publish_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: domain.Task_Chain_ID) -> (domain.Task_Chain, bool, domain.Domain_Error) {
 	chain, ok, err := get_chain_for_owner_write(service, auth, chain_id)
 	if !ok do return domain.Task_Chain{}, false, err
-	if chain.publish_state != .Draft do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "chain is already published")
+	if chain.publish_state != .Draft do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "chain is already published", `{"code":"already_published"}`)
 	// Atomic: every task's brief must be publishable, or nothing is published.
 	if drafts, derr := iface.taskchain_list_tasks_by_chain(service.repo, chain_id, chain.owner_user_id); derr.code == .None {
 		problems := make(map[string][]string, context.temp_allocator)
@@ -777,11 +774,11 @@ change_chain_status_impl :: proc(service: ^Taskchain_Service, auth: contracts.Au
 	// isolation stays (cross-owner is refused by require_owner).
 	chain, ok, err := get_chain_for_owner_write(service, auth, chain_id)
 	if !ok do return domain.Task_Chain{}, false, err
-	if chain.publish_state != .Published do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "draft chain has no execution status")
+	if chain.publish_state != .Published do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "draft chain has no execution status", `{"code":"chain_draft"}`)
  if next == .Cancelled && service.engine != nil {
   if err := taskv2.work_require_chain_merges_settled(service.engine, chain); err.code != .None do return {}, false, err
  }
-	if !valid_chain_transition(chain.status, next) do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "invalid chain status transition")
+	if !valid_chain_transition(chain.status, next) do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "invalid chain status transition", `{"code":"invalid_transition"}`)
 	status_reopened := next == .Active && chain.status != .Active
 	now := platform.clock_now(service.clock)
 	chain.status = next
@@ -793,15 +790,12 @@ change_chain_status_impl :: proc(service: ^Taskchain_Service, auth: contracts.Au
 	}
 	saved, save_ok, save_err := save_chain_with_catalog(service, chain)
 	// MEM-6 (#10): on chain close, broadcast a wake to all live members so any
-	// long-running loops/tasks halt.
+	// long-running loops/tasks halt. REQ-SHELL-9 trigger A reaps the servers too.
 	if save_ok && (next == .Completed || next == .Cancelled || next == .Archived) {
-		// REQ-SHELL-9 trigger A — see reap_chain_servers_on_close for why all three
-		// close paths call it and why that is safe.
-		reap_chain_servers_on_close(service, saved, next)
 		engine_chain_closed(service, auth, saved, next)
-		broadcast_chain_closed(service, auth, saved, next)
+		chain_status_effects_after_commit(service, auth, saved, next)
 	}
-	if save_ok && status_reopened do broadcast_chain_status_notice(service, auth, saved, .Active)
+	if save_ok && status_reopened do chain_status_effects_after_commit(service, auth, saved, .Active)
 	if save_ok && next == .Active && service.engine != nil {
 		// Reopening a chain re-evaluates it (nothing restarts by itself; the
 		// matcher grants whatever is ready).
@@ -818,14 +812,10 @@ engine_chain_closed :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Co
 	_ = taskv2.chain_closed(service.engine, chain, engine_actor(auth), next == .Cancelled)
 }
 
-// broadcast_chain_closed wakes every live member of a just-closed chain with a
-// human-readable [Chain Closed] notice. Current chain/lease state is authoritative;
-// the actor (closer) is not woken. MEM-6 spec §4 #10.
-broadcast_chain_closed :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status) {
-	broadcast_chain_status_notice(service, auth, chain, next)
-}
-
-// Close and reopen notices share recipient selection and transport.
+// broadcast_chain_status_notice wakes every live member of a just-closed or
+// reopened chain with a human-readable [Chain Closed]/[Chain Reopened] notice.
+// Current chain/lease state is authoritative; the actor is not woken. MEM-6 spec
+// §4 #10. Call it only after commit (chain_status_effects_after_commit).
 broadcast_chain_status_notice :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status) {
 	if service.bridge_command_sink.send_runtime_command == nil || service.agents == nil do return
 	actor := auth.agent_instance_id if auth.kind == .Instance_Token else ""
@@ -1052,7 +1042,7 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 	// get_chain_for_read (require_owner); a same-owner non-member is Forbidden.
 	chain, ok, err := get_chain_for_read(service, auth, input.chain_id)
 	if !ok do return domain.Task{}, false, err
-	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active")
+	if chain.status != .Active do return {}, false, domain.domain_error(.Conflict, "chain must be active", `{"code":"chain_inactive"}`)
 	// Task System v2: only the chain COORDINATOR (or the owner) shapes the
 	// ticket board; workers work their lease. (Ticket chains only — M3b.)
 	if auth.kind == .Instance_Token && !is_chain_coordinator(service, chain, auth.agent_instance_id) {
@@ -1511,7 +1501,7 @@ comment_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	if strings.trim_space(input.body) == "" do return domain.Task_Comment{}, nil, false, domain.domain_error(.Validation_Failed, "comment body is required")
 	task, ok, err := get_task(service, auth, input.task_id)
 	if !ok do return domain.Task_Comment{}, nil, false, err
-	if task.publish_state != .Published do return domain.Task_Comment{}, nil, false, domain.domain_error(.Conflict, "draft task cannot be commented on")
+	if task.publish_state != .Published do return domain.Task_Comment{}, nil, false, domain.domain_error(.Conflict, "draft task cannot be commented on", `{"code":"task_draft"}`)
 	if auth.kind == .Instance_Token && auth.agent_instance_id == "" do return domain.Task_Comment{}, nil, false, domain.domain_error(.Forbidden, "instance token is required")
 	now := platform.clock_now(service.clock)
 	comment := domain.Task_Comment{comment_id = platform.generate_id(service.ids, "cmt_"), task_id = task.task_id, chain_id = task.chain_id, owner_user_id = task.owner_user_id, author_agent_instance_id = auth.agent_instance_id, body = input.body, created_at = now, updated_at = now}
@@ -2076,6 +2066,8 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	defer delete(prior)
 	existing := domain.Task_Chain_Fleet{}
 	for row in prior { if row.agent_id == trimmed_agent { existing = row; break } }
+	// Runtime kept from the stored row because the caller sent none.
+	runtime_preserved := false
 	if service.agent_service != nil {
 		s := agent.fleet_service(service.agent_service)
 		candidate := existing
@@ -2088,6 +2080,7 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 			managed, e := fleet_settings.owner_has_managed_bridge(&s, chain.owner_user_id)
 			if e.code != .None do return {}, e
 			if managed {
+				runtime_preserved = true
 				input.provider, input.provider_profile, input.model = existing.provider, existing.provider_profile, existing.model
 				candidate.provider, candidate.provider_profile, candidate.model = existing.provider, existing.provider_profile, existing.model
 			}
@@ -2105,6 +2098,12 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 			bridge, found, _ := iface.bridge_get_bridge(service.agent_service.bridges, bridge_id)
 			if !found || bridge.owner_user_id != chain.owner_user_id do return {}, domain.domain_error(.Not_Found, "bridge not found")
 			if selection.provider == "" || selection.model == "" do return {}, domain.domain_error(.Validation_Failed, "bridge provider and model are required")
+			// On a managed bridge the entry never launches; guard_legacy_write
+			// already refused any change to it.
+			s := agent.fleet_service(service.agent_service)
+			managed, managed_err := fleet_settings.bridge_managed(&s, chain.owner_user_id, bridge_id)
+			if managed_err.code != .None do return {}, managed_err
+			if managed do continue
 			_, valid, validation_err := agent.validate_provider_model_intersection(service.agent_service, bridge_id, selection.provider, selection.model,selection.provider_profile)
 			if !valid do return {}, validation_err
 		}
@@ -2117,7 +2116,18 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
  profile_id:=input.provider_profile
  if profile_id=="" && !input.has_provider_profile && input.provider==existing.provider do profile_id=existing.provider_profile
  if profile_id!="" && input.provider=="" do return {},domain.domain_error(.Validation_Failed,"profile requires a provider")
- if profile_id!="" && profile_id!=input.provider && bridge_id!="" && service.agent_service!=nil {
+ // A preserved row profile that the target bridge does not launch is not checked
+ // there: a managed bridge uses shared policy, a bridge_models entry its own.
+ profile_unused:=false
+ if runtime_preserved && bridge_id!="" {
+  s:=agent.fleet_service(service.agent_service)
+  managed,managed_err:=fleet_settings.bridge_managed(&s,chain.owner_user_id,bridge_id)
+  if managed_err.code!=.None do return {},managed_err
+  entries:map[string]domain.Fleet_Bridge_Model
+  if bridge_models!="" do _=json.unmarshal_string(bridge_models,&entries,allocator=context.temp_allocator)
+  profile_unused=managed || bridge_id in entries
+ }
+ if profile_id!="" && profile_id!=input.provider && bridge_id!="" && service.agent_service!=nil && !profile_unused {
   if e:=provider_service.validate_profile(service.agent_service.providers,bridge_id,input.provider,profile_id);e.code!=.None do return {},e
  }
 	now := platform.clock_now(service.clock)
@@ -2145,9 +2155,7 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	// review gates and ready tasks against the new row.
 	if runtime_change != nil {
 		runtime_change.owner = string(chain.owner_user_id)
-		runtime_change.changed = existing.provider != saved.provider || existing.model != saved.model ||
-			domain.profile_effective_id(existing.provider, existing.provider_profile) != domain.profile_effective_id(saved.provider, saved.provider_profile) ||
-			existing.bridge_models_json != saved.bridge_models_json
+		runtime_change.changed = fleet_settings.legacy_runtime_changed(existing, saved)
 	}
 	if service.engine != nil {
 		if eerr:=taskv2.fleet_changed(service.engine,chain,trimmed_agent);eerr.code!=.None do return {},eerr
@@ -2456,9 +2464,8 @@ complete_chain :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context
 	if service.engine == nil do return {},false,domain.domain_error(.Internal_Error,"task engine unavailable")
 	chain,ok,err := taskv2.work_chain_complete(service.engine,domain.User_ID(auth.user_id),engine_actor(auth),chain_id,revision,summary)
 	if !ok do return {},false,err
-	reap_chain_servers_on_close(service,chain,.Completed)
 	engine_chain_closed(service,auth,chain,.Completed)
-	broadcast_chain_closed(service,auth,chain,.Completed)
+	chain_status_effects_after_commit(service,auth,chain,.Completed)
 	return chain,true,domain.Domain_Error{}
 }
 

@@ -96,12 +96,12 @@ test_mcp_resource_native_lifecycle_approval_paging_and_retries :: proc(t:^testin
 	mcp_task_test_fixture(t,#load("../../../tests/fixtures/mcp_resources_v2.json",string),true,false,true)
 }
 
-mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bool=false,resources:bool=false,artifacts:bool=false,messages:bool=false,message_device:bool=false,chain_creation:bool=false,fleet_mode:bool=false,fleet_lifecycle:bool=false) {
+mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bool=false,resources:bool=false,artifacts:bool=false,messages:bool=false,message_device:bool=false,chain_creation:bool=false,fleet_mode:bool=false,fleet_lifecycle:bool=false,chain_updates:bool=false,fleet_staffing:bool=false) {
 	context.allocator=context.temp_allocator
 	g:=new(App_Graph,context.temp_allocator)
 	v:MCP_Task_Test_Vector
 	if !testing.expect(t,json.unmarshal_string(vector,&v,.JSON,context.temp_allocator)==nil) do return
-	if messages && message_device {extra:struct {device:mcp.Consent_Input};json.unmarshal_string(vector,&extra,.JSON,context.temp_allocator);v.hosted=extra.device}
+	if message_device {extra:struct {device:mcp.Consent_Input};json.unmarshal_string(vector,&extra,.JSON,context.temp_allocator);v.hosted=extra.device}
 	repo,rerr:=sqlite.open_mcp_repository(&g.mcp_repository_impl,":memory:")
 	if !testing.expect(t,rerr.code==.None) do return
 	defer sqlite.close(&g.mcp_repository_impl.conn)
@@ -151,6 +151,14 @@ mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bo
 	_,cok,_:=iface.taskchain_save_chain(&g.repos.taskchains,{chain_id="chain_comment",owner_user_id=domain.User_ID(v.request.owner),title="Synthetic",kind="mixed_work",status=.Active,created_at=now,updated_at=now})
 	_,tok,_:=iface.taskchain_save_task(&g.repos.taskchains,{task_id="task_comment",chain_id="chain_comment",owner_user_id=domain.User_ID(v.request.owner),title="Synthetic",publish_state=.Published,state=.In_Review,brief_json="{}",created_at=now,updated_at=now})
 	if !testing.expect(t,cok && tok) do return
+	if chain_updates {
+		g.auth.clock=&g.clock
+		delegation:=http.MCP_Delegation_Handlers{auth=&g.auth,service=&g.mcp_delegation,directory=&directory,grant_directory=&directory,origin=g.mcp_delegation.issuer}
+		h:=http.MCP_Control_Handlers{delegation=&delegation,control={chains=&g.taskchains},create_ctx=g,mutate_task=mcp_mutate_task}
+		headers:=[]contracts.HTTP_Header{{"Authorization",strings.concatenate({"Bearer ",var_tokens.access_token},context.temp_allocator)},{"Content-Type","application/json"}}
+		mcp_chain_update_test(t,g,&h,headers,view,var_tokens.access_token)
+		return
+	}
 	if messages {
         g.auth.clock=&g.clock
         delegation:=http.MCP_Delegation_Handlers{auth=&g.auth,service=&g.mcp_delegation,directory=&directory,grant_directory=&directory,origin=g.mcp_delegation.issuer}
@@ -188,6 +196,7 @@ mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bo
 	headers:=[]contracts.HTTP_Header{{"Authorization",strings.concatenate({"Bearer ",var_tokens.access_token},context.temp_allocator)},{"Content-Type","application/json"}}
 	if catalog {
 		mcp_task_test_placement(t,g,&h,headers,view)
+		if fleet_staffing {mcp_fleet_staffing_test(t,g,&h,headers,view);return}
 		if fleet_mode {
 			h.fleet=mcp_fleet_call
 			if fleet_lifecycle {mcp_fleet_lifecycle_test(t,g,&h,headers,view)}
@@ -405,7 +414,10 @@ mcp_task_test_placement :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	testing.expect(t,instance_a.provider=="codex" && instance_a.model==model && instance_a.run_count==0 && instance_a.start_ref=="")
 	testing.expect(t,instance_b.provider=="codex" && instance_b.model==model && instance_b.run_count==0 && instance_b.start_ref=="")
 	mcp_task_test_outcomes(t,g,h,headers,view,lease_b.task_id)
-	if mutations do mcp_task_test_mutations(t,g,h,headers,view,model)
+	if mutations {
+		mcp_task_test_mutations(t,g,h,headers,view,model)
+		mcp_task_test_reasons(t,g,h,headers,view,model,lease_b.task_id)
+	}
 }
 
 // Needs mcp_task_test_placement's agent (agt_placement), online bridge

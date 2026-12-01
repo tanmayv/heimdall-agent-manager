@@ -8,7 +8,7 @@ import vault "odin_test:lib/vault"
 
 catalog_id :: proc(id,prefix:string)->bool {return len(id)>len(prefix) && len(id)<=256 && strings.has_prefix(id,prefix) && vault.valid_id_value(id)}
 mcp_catalog_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arguments,bool) {
-	obj,typed:=value.(json.Object);if value==nil {obj=make(json.Object,context.temp_allocator);typed=true};if !typed do return {},false
+	obj,typed:=mcp_arguments_object(value);if !typed do return mcp_not_object()
 	allowed:[]string
 	switch tool {
 	case "agents.list":allowed=[]string{"state","limit","cursor"}
@@ -20,59 +20,65 @@ mcp_catalog_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Argume
 	case "instances.get":allowed=[]string{"agent_instance_id"}
 	case "bridges.list":allowed=[]string{"limit","cursor"}
 	case "providers.list":allowed=[]string{"bridge_id","agent_id","limit","cursor","provider_profile","model_limit","model_cursor"}
-	case:return {},false
+	case:return mcp_refuse("unknown tool")
 	}
 	a:mcp.Catalog_Arguments
 	accepted:=false
 	defer if !accepted {for text in ([]string{a.name,a.slug,a.instructions}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))}
 	for key,v in obj {
 		known:=false;for k in allowed do if k==key do known=true
-		if !known do return {},false
+		if !known do return mcp_extra_field(key)
 		for k,i in mcp.CATALOG_KEYS do if k==key do a.present|=u64(1)<<u64(i)
-		if key=="limit" || key=="model_limit" {n,ok:=v.(json.Integer);if !ok || n<1 || n>100 do return {},false;continue}
+		if key=="limit" || key=="model_limit" {n,ok:=v.(json.Integer);if !ok || n<1 || n>100 do return mcp_bad_field(key);continue}
 		if key=="supports" {
-			rows,ok:=v.(json.Array);if !ok || len(rows)>100 do return {},false
+			rows,ok:=v.(json.Array);if !ok || len(rows)>100 do return mcp_bad_field(key)
 			seen:=make(map[string]bool,context.temp_allocator)
 			for raw in rows {
-				r,ok:=raw.(json.Object);if !ok do return {},false
-				id,valid:=r["bridge_id"].(json.String);if !valid || !catalog_id(string(id),"brg_") || seen[string(id)] do return {},false
+				r,ok:=raw.(json.Object);if !ok do return mcp_bad_field(key)
+				id,valid:=r["bridge_id"].(json.String);if !valid || !catalog_id(string(id),"brg_") || seen[string(id)] do return mcp_bad_field(key)
 				seen[string(id)]=true
-				if _,ok:=r["enabled"].(json.Boolean);!ok do return {},false
+				if _,ok:=r["enabled"].(json.Boolean);!ok do return mcp_bad_field(key)
 				for k,v in r {
-					switch k {case "bridge_id","enabled":case "priority","max_instances":n,ok:=v.(json.Integer);if !ok || n<0 || k=="priority" && n>100 || k=="max_instances" && n>64 do return {},false;case:return {},false}
+					switch k {case "bridge_id","enabled":case "priority","max_instances":n,ok:=v.(json.Integer);if !ok || n<0 || k=="priority" && n>100 || k=="max_instances" && n>64 do return mcp_bad_field(key);case:return mcp_bad_field(key)}
 				}
 			}
 			continue
 		}
-		s,ok:=v.(json.String);if !ok do return {},false
+		s,ok:=v.(json.String);if !ok do return mcp_bad_field(key)
 		limit:=256;switch key {case "name","slug":limit=500;case "instructions":limit=65536;case "cursor","model_cursor":limit=2048}
-		if len(s)>limit do return {},false
-		if (key=="name" || key=="slug") && strings.trim_space(string(s))=="" do return {},false
+		if len(s)>limit do return mcp_bad_field(key)
+		if (key=="name" || key=="slug") && strings.trim_space(string(s))=="" do return mcp_bad_field(key)
 	}
-	encoded,err:=json.marshal(obj,allocator=context.temp_allocator);if err!=nil do return {},false
+	encoded,err:=json.marshal(obj,allocator=context.temp_allocator);if err!=nil do return mcp_refuse("arguments could not be read")
 	defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 	// These bytes only back validated arguments until the enclosing request wipes them.
 	mask:=a.present
-	if json.unmarshal(encoded,&a,.JSON,context.temp_allocator)!=nil do return {},false
+	if json.unmarshal(encoded,&a,.JSON,context.temp_allocator)!=nil do return mcp_refuse("arguments could not be read")
 	a.present=mask
-	if mcp.catalog_present(a,"agent_id") && !catalog_id(a.agent_id,"agt_") do return {},false
-	if mcp.catalog_present(a,"agent_instance_id") && !catalog_id(a.agent_instance_id,"inst_") do return {},false
-	if mcp.catalog_present(a,"bridge_id") && !catalog_id(a.bridge_id,"brg_") do return {},false
-	if mcp.catalog_present(a,"template_id") && a.template_id!="" && !vault.valid_id_value(a.template_id) do return {},false
-	if mcp.catalog_present(a,"permission_mode") && a.permission_mode!="ask" && a.permission_mode!="yolo" do return {},false
-	if mcp.catalog_present(a,"provider_profile") && !catalog_profile_valid(a.provider_profile) do return {},false
-	if a.model_cursor!="" && (a.provider_profile=="" || a.cursor!="") do return {},false
+	if mcp.catalog_present(a,"agent_id") && !catalog_id(a.agent_id,"agt_") do return mcp_bad_field("agent_id")
+	if mcp.catalog_present(a,"agent_instance_id") && !catalog_id(a.agent_instance_id,"inst_") do return mcp_bad_field("agent_instance_id")
+	if mcp.catalog_present(a,"bridge_id") && !catalog_id(a.bridge_id,"brg_") do return mcp_bad_field("bridge_id")
+	if mcp.catalog_present(a,"template_id") && a.template_id!="" && !vault.valid_id_value(a.template_id) do return mcp_bad_field("template_id")
+	if mcp.catalog_present(a,"permission_mode") && a.permission_mode!="ask" && a.permission_mode!="yolo" do return mcp_bad_field("permission_mode")
+	if mcp.catalog_present(a,"provider_profile") && !catalog_profile_valid(a.provider_profile) do return mcp_bad_field("provider_profile")
+	if a.model_cursor!="" && a.provider_profile=="" do return mcp_need_field(obj,"provider_profile")
+	if a.model_cursor!="" && a.cursor!="" do return mcp_extra_field("cursor")
 	if mcp.catalog_present(a,"state") {
 		valid:=a.state=="active" || a.state=="archived"
 		if tool=="instances.list" {valid=false;for s in ([]string{"running","idle","busy","launching","starting","stopping","stopped","failed","unreachable","created","pending"}) do if a.state==s do valid=true}
-		if !valid do return {},false
+		if !valid do return mcp_bad_field("state")
 	}
 	if mcp.catalog_write(tool) {
-		if a.request_id=="" || !vault.valid_id_value(a.request_id) do return {},false
-		if tool=="agents.create" {if a.name=="" do return {},false} else {if a.agent_id=="" || len(a.expected_revision)!=64 || !vault.is_lower_hex(a.expected_revision) do return {},false}
-		if tool=="agents.update" && len(obj)<4 do return {},false
+		if a.request_id=="" || !vault.valid_id_value(a.request_id) do return mcp_need_field(obj,"request_id")
+		if tool=="agents.create" {if a.name=="" do return mcp_need_field(obj,"name")} else {
+			if a.agent_id=="" do return mcp_need_field(obj,"agent_id")
+			if len(a.expected_revision)!=64 || !vault.is_lower_hex(a.expected_revision) do return mcp_need_field(obj,"expected_revision")
+		}
+		if tool=="agents.update" && len(obj)<4 do return mcp_no_change()
 	}
-	if tool=="agents.get" && a.agent_id=="" || tool=="instances.get" && a.agent_instance_id=="" || tool=="providers.list" && a.bridge_id=="" do return {},false
+	if tool=="agents.get" && a.agent_id=="" do return mcp_need_field(obj,"agent_id")
+	if tool=="instances.get" && a.agent_instance_id=="" do return mcp_need_field(obj,"agent_instance_id")
+	if tool=="providers.list" && a.bridge_id=="" do return mcp_need_field(obj,"bridge_id")
 	accepted=true
 	return {catalog=a},true
 }

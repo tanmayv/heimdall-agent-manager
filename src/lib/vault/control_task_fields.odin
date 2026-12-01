@@ -21,7 +21,7 @@ control_seal_task_fields :: proc(kr:^Vault_Keyring,fields:json.Object)->(string,
 			out[key]=sealed
 		} else {
 			limit:=0
-			switch key {case "title":limit=500;case "description","reason":limit=20000;case "goal":limit=2000;case:return "",false}
+			switch key {case "title":limit=500;case "description","reason","summary":limit=20000;case "goal":limit=2000;case:return "",false}
 			text,typed:=value.(json.String);if !typed || len(text)>limit do return "",false
 			token,ok:=seal_string(string(text),kr,context.temp_allocator);if !ok do return "",false
 			out[key]=json.String(token)

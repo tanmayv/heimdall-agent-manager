@@ -20,6 +20,9 @@ test_control_job_scoped_operations_cannot_repurpose_consent :: proc(t:^testing.T
 	testing.expect(t,control_job_scope_ok(write,"tasks.create","seal_task"))
 	testing.expect(t,!control_job_scope_ok(read,"tasks.create","seal_task"))
 	testing.expect(t,!control_job_scope_ok(CONTROL_SCOPE_BASE,"","seal_task"))
+	testing.expect(t,control_job_scope_ok(write,"chains.update","seal_task"))
+	testing.expect(t,!control_job_scope_ok(write,"chains.update","seal"))
+	testing.expect(t,!control_job_scope_ok(read,"chains.update","seal_task"))
 }
 
 @(test)

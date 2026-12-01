@@ -30,7 +30,7 @@ mcp_task_envelope_ok :: proc(view:mcp.Access_View,token:string)->bool {
 
 mcp_task_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,view:mcp.Access_View,tool:string,args:mcp.Task_Tool_Arguments,handle:mcp.Request_Handle,started:time.Tick)->Response {
 	defer {
-		for text in ([]string{args.title,args.description,args.goal,args.reason}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
+		for text in ([]string{args.title,args.description,args.goal,args.reason,args.summary}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 		for text in args.acceptance do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 	}
 	if h.mutate_task==nil do return mcp_tool_result(id,"request_failed",true)
@@ -46,9 +46,11 @@ mcp_task_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,vie
 	digest:=auth.sha256_hex(string(encoded))
 	defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 	fields:=make(json.Object,context.temp_allocator)
-	for key in ([]string{"title","description","goal","reason"}) do if mcp.task_argument_present(args,key) {
+	for key in ([]string{"title","description","goal","reason","summary"}) do if mcp.task_argument_present(args,key) {
+		// An empty chain description is a clear, stored empty as the native verb does.
+		if tool=="chains.update" && key=="description" && args.description=="" do continue
 		text:=args.title
-		switch key {case "description":text=args.description;case "goal":text=args.goal;case "reason":text=args.reason}
+		switch key {case "description":text=args.description;case "goal":text=args.goal;case "reason":text=args.reason;case "summary":text=args.summary}
 		fields[key]=json.String(text)
 	}
 	if mcp.task_argument_present(args,"acceptance") {
@@ -91,14 +93,20 @@ mcp_task_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,vie
 	if tool=="chains.configure" && mcp.task_argument_present(args,"roles") do return mcp_tool_result(id,"fleet_roles_removed",true)
 	profile:=args.provider_profile;if profile=="" do profile=args.provider
 	command.fleet={chain_id=command.chain_id,agent_id=args.agent_id,bridge_id=bridge,provider=args.provider,model=args.model,provider_profile=profile,has_provider_profile=true,capacity=capacity}
+	for key in ([]string{"provider","model","provider_profile"}) do if mcp.task_argument_present(args,key) do command.fleet.has_runtime=true
 	// chains.configure `paused` (REQ-SCHED-2) is saved in the same row write.
 	if mcp.task_argument_present(args,"paused") {paused:=new(bool,context.temp_allocator);paused^=args.paused;command.fleet.paused=paused}
 	command.caps={max_parallel=args.max_parallel,has_max_parallel=mcp.task_argument_present(args,"max_parallel"),review_reserve=args.review_reserve,has_review_reserve=mcp.task_argument_present(args,"review_reserve")}
+	command.edit={title=get_text(sealed,"title"),title_source="user" if mcp.task_argument_present(args,"title") else "",description=get_text(sealed,"description"),has_description=mcp.task_argument_present(args,"description")}
+	command.work_revision=args.work_revision.? or_else -1
+	command.summary=get_text(sealed,"summary")
 	applied:=make([dynamic]string,context.temp_allocator)
 	for key in mcp.TASK_TOOL_KEYS do if mcp.task_argument_present(args,key) && key!="chain_id" && key!="task_id" && key!="request_id" && key!="expected_revision" do append(&applied,key)
 	command.applied_fields=applied[:]
 	result_json,code:=h.mutate_task(h.create_ctx,raw,view,command)
 	if code=="invalid_token" do return mcp_unauthorized(h)
 	if code!="" do return mcp_tool_result(id,code,true)
+	// Open clients refresh, as after the native chain PATCH.
+	if tool=="chains.update" do publish_chain_event(h.bus,view.owner,args.chain_id,"updated")
 	return mcp_tool_result(id,result_json,false)
 }

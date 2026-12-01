@@ -27,6 +27,14 @@ export function check(ok: unknown, message: string): asserts ok { if (!ok) throw
 export async function eventually<T>(fn: () => Promise<T | undefined>, label: string, ms = 30000): Promise<T> {
   for (const deadline = Date.now() + ms;;) { const value = await fn(); if (value !== undefined) return value; if (Date.now() > deadline) throw new Error(`Timeout: ${label}`); await pause(250); }
 }
+// Mirrors src/bridge/unix_socket_path.odin, so cleanup stops the daemon the Bridge started.
+function boundedSocketPath(socket: string, tmp = '/tmp') {
+  const bytes = Buffer.from(socket);
+  if (bytes.length <= 103) return socket;
+  let hash = 14695981039346656037n;
+  for (const byte of bytes) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 1099511628211n);
+  return path.join(tmp, `heimdall-${process.getuid!()}`, `${hash.toString(16).padStart(16, '0')}.sock`);
+}
 export async function nativeMcpHub() {
   const operatorEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => ["PATH","HOME","HEIMDALL_AGENT_TOKEN","HEIMDALL_AGENT_INSTANCE_ID","HEIMDALL_BRIDGE_ENDPOINT"].includes(key)));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'heimdall-mcp-acceptance-')); fs.chmodSync(root, 0o700);
@@ -54,6 +62,12 @@ export async function nativeMcpHub() {
   // Enrollment has service-install fallbacks. An isolated home and scrubbed
   // service environment prevent it from stopping the caller's real Bridge.
   Object.assign(env, { HOME: testHome, USERPROFILE: testHome, XDG_CONFIG_HOME: path.join(testHome, '.config') });
+  if (process.env.HEIMDALL_E2E_LIVE_RUNTIME !== '1') {
+    // Shadow any installed Codex, so the default run never starts a model.
+    const stub = path.join(root, 'bin'); fs.mkdirSync(stub);
+    fs.writeFileSync(path.join(stub, 'codex'), '#!/bin/sh\ncase "$*" in *--version*) echo "codex-cli 0.130.0";; *) exec sleep 300;; esac\n', { mode: 0o755 });
+    env.PATH = stub + path.delimiter + (env.PATH || '');
+  }
   const children: ChildProcess[] = [];
   const spawnOwned = (bin: string, args: string[], cwd: string, extra = {}, logName = 'child.log') => {
     const fd = fs.openSync(path.join(root, logName), 'w', 0o600);
@@ -210,7 +224,7 @@ export async function nativeMcpHub() {
       HEIMDALL_HAM_PTY_HOST_BIN: process.env.HEIMDALL_E2E_PTY_HOST_BIN,
     }, 'bridge.log');
     await eventually(async () => { const r = await request('GET', '/api/v1/bridges'); const rows = r.data?.bridges ?? r.data; return rows.find((b: any) => b.bridge_id === bridgeId && b.status === 'online'); }, 'Bridge online');
-    daemonSockets.push(path.join(dir, 'run', `pty-host-${bridgeId}.sock`));
+    daemonSockets.push(boundedSocketPath(path.join(dir, 'run', `pty-host-${bridgeId}.sock`), env.TMPDIR));
     return { bridgeId, runtime, dir };
   };
   return { root, base, certFile, runtimeBundle, operatorEnv, remoteProgress, remoteCallbackUrl: base + remoteCallbackPath, approveBridge, owner, keyringBytes, identity, chain, request, foreignRequest, signed, grant, rpc, tool, enroll,

@@ -3,7 +3,7 @@ package sqlite
 import "core:strings"
 import "core:testing"
 
-// Migration 283: existing edges become input edges and keep every 098 rule; a
+// Migration 284: existing edges become input edges and keep every 098 rule; a
 // recovery edge needs the hub, and a ticket gets only one, removed or not.
 @(test)
 test_recovery_dependencies_migration :: proc(t: ^testing.T) {
@@ -11,7 +11,7 @@ test_recovery_dependencies_migration :: proc(t: ^testing.T) {
 	conn, opened, _ := open(":memory:")
 	if !testing.expect(t, opened) do return
 	defer close(&conn)
-	migrated, err := run_migrations(&conn, stop_before = "283_recovery_dependencies.sql")
+	migrated, err := run_migrations(&conn, stop_before = "284_recovery_dependencies.sql")
 	if !testing.expect(t, migrated, err.message) do return
 	seed :: `
 BEGIN;
@@ -32,7 +32,7 @@ COMMIT;`
 	if !testing.expect(t, migrated, err.message) do return
 	migrated, err = run_migrations(&conn) // re-runnable
 	testing.expect(t, migrated, err.message)
-	testing.expect_value(t, migration_sql("283_recovery_dependencies.sql", ""), migration_sql("283_recovery_dependencies.sql", "src/hub/repository/sqlite/migrations"))
+	testing.expect_value(t, migration_sql("284_recovery_dependencies.sql", ""), migration_sql("284_recovery_dependencies.sql", "src/hub/repository/sqlite/migrations"))
 	n, ok := scalar_count(&conn, "SELECT COUNT(*) FROM work_dependencies WHERE dependency_id='old' AND edge_kind='input';")
 	testing.expect(t, ok && n == 1, "existing edges are inputs")
 
