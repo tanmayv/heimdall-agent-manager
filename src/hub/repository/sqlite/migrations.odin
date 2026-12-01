@@ -850,6 +850,8 @@ MIGRATION_289_ATTENTION_REFRESH :: #load("migrations/289_attention_refresh.sql",
 
 MIGRATION_290_EXTENSION_VERSION_SYNC :: #load("migrations/290_extension_version_sync_0_5_105.sql", string)
 
+MIGRATION_291_EXTENSION_VERSION_SYNC :: #load("migrations/291_extension_version_sync_0_5_106.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1179,6 +1181,7 @@ migration_order :: [?]string {
 	"288_linked_questions.sql",
 	"289_attention_refresh.sql",
 	"290_extension_version_sync_0_5_105.sql",
+	"291_extension_version_sync_0_5_106.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1790,6 +1793,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "291_extension_version_sync_0_5_106.sql" do return strings.clone(MIGRATION_291_EXTENSION_VERSION_SYNC)
 	if name == "290_extension_version_sync_0_5_105.sql" do return strings.clone(MIGRATION_290_EXTENSION_VERSION_SYNC)
 	if name == "283_extension_version_sync_0_5_104.sql" do return strings.clone(MIGRATION_283_EXTENSION_VERSION_SYNC)
 	if name == "284_recovery_dependencies.sql" do return strings.clone(MIGRATION_284_RECOVERY_DEPENDENCIES)
