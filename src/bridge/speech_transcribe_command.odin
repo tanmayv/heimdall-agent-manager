@@ -10,13 +10,21 @@ import speech "odin_test:lib/speech"
 import vault "odin_test:lib/vault"
 import ws "odin_test:lib/ws"
 
-bridge_speech_transcribe :: proc(cmd: c.Speech_Transcribe_Command, kr: ^vault.Vault_Keyring, deadline: i64) -> (r: c.Speech_Transcribe_Result) {
+bridge_speech_transcribe :: proc(cmd: c.Speech_Transcribe_Command, kr: ^vault.Vault_Keyring, deadline: i64) -> c.Speech_Transcribe_Result {
+	result := bridge_speech_transcribe_attempt(cmd,kr,deadline)
+	if !result.ok && kr!=nil && vault.keyring_user_id(kr)==cmd.owner_user_id {
+		result.fallback_sealed=bridge_voice_note_failure_body(cmd,kr,result.error)
+	}
+	return result
+}
+
+@(private="file")
+bridge_speech_transcribe_attempt :: proc(cmd: c.Speech_Transcribe_Command, kr: ^vault.Vault_Keyring, deadline: i64) -> (r: c.Speech_Transcribe_Result) {
 	r.type, r.command_id = "speech_transcribe_result", cmd.command_id
 	if kr==nil || vault.keyring_user_id(kr)!=cmd.owner_user_id {
 		r.error="vault_unavailable"
 		return
 	}
-	defer if !r.ok do r.fallback_sealed=bridge_voice_note_failure_body(cmd,kr,r.error)
 	if !c.voice_note_channel_valid(cmd.channel) || !c.voice_token_valid(cmd.provider_id,128) || !strings.has_prefix(cmd.artifact_id,"art_") ||
 	   !c.voice_token_valid(cmd.artifact_id,128) || len(cmd.artifact_sealed)>c.BOT_CHANNEL_ARTIFACT_MAX_TOKEN {
 		r.error="invalid_audio"

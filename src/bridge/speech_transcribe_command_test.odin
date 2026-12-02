@@ -66,7 +66,9 @@ test_speech_transcribe_seals_specific_channel_failure_with_caption :: proc(t: ^t
 			artifact_id="art_fixture",artifact_sealed=token,fallback_sealed=fallback}
 		r := bridge_speech_transcribe(cmd,&kr,1) // Expired queue budget, no clock waiting or engine.
 		body, opened := vault.open(r.fallback_sealed,&kr,context.temp_allocator)
-		testing.expect(t,!r.ok && r.error==err_code && opened==.Ok &&
-			body==strings.concatenate({"A caption\n\nnot transcribed: ",c.voice_note_failure_reason(err_code)},context.temp_allocator))
+		testing.expect(t,!r.ok)
+		testing.expect_value(t,r.error,err_code)
+		testing.expect(t,opened==.Ok,"the response must include an owner-sealed fallback")
+		testing.expect_value(t,body,strings.concatenate({"A caption\n\nnot transcribed: ",c.voice_note_failure_reason(err_code)},context.temp_allocator))
 	}
 }

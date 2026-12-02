@@ -288,12 +288,13 @@ test('voice message: Send uploads an audio attachment, then submits once it is u
   const sent: string[][] = [];
   const uploads: File[] = [];
   let api: any;
+  let finishUpload: (() => void) | undefined;
   function Composer() {
     const [attachments, setAttachments] = React.useState<any[]>([]);
     const uploadAttachment = (file: File, localId = 'x') => {
       uploads.push(file);
       setAttachments((rows) => [...rows, { localId, id: '', name: file.name, file, status: 'uploading', error: '' }]);
-      setTimeout(() => setAttachments((rows) => rows.map((row) => row.localId === localId ? { ...row, id: 'art_voice', status: 'uploaded' } : row)), 5);
+      finishUpload = () => setAttachments((rows) => rows.map((row) => row.localId === localId ? { ...row, id: 'art_voice', status: 'uploaded' } : row));
     };
     const voice = useVoiceMessage({ attachments, uploadAttachment, env: fake.env as any,
       onReadyToSend: () => sent.push(attachments.filter((a) => a.status === 'uploaded').map((a) => a.id)) });
@@ -311,7 +312,9 @@ test('voice message: Send uploads an audio attachment, then submits once it is u
   await click(q(container, 'conversation-voice-send'));
   assert.equal(api.active, true, 'uploading-to-send keeps the composer engaged');
   assert.equal(uploads[0].type, 'audio/webm');
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  assert.deepEqual(sent, [], 'submit waits for the upload receipt');
+  assert.ok(finishUpload);
+  await act(async () => { finishUpload!(); });
   assert.deepEqual(sent, [['art_voice']]);
   assert.equal(api.active, false);
 });
