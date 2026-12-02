@@ -237,11 +237,19 @@ app_remote_listener_free :: proc(l: ^App_Remote_Listener) {
 	free(l, heap)
 }
 
+// A script's listeners belong to the app run whose services it reaches: its session counts for that run.
 @(private = "file")
 app_run_has_live_session :: proc(m: ^Bridge_Shell_Session_Map, run_id: string) -> bool {
 	sync.mutex_guard(&m.mu)
-	for _, s in m.sessions do if s.kind == .App && s.app.run_id == run_id && !bridge_shell_session_status_is_terminal(s.status) do return true
+	for _, s in m.sessions do if s.kind == .App && (s.app.run_id == run_id || s.app.app_run == run_id) && !bridge_shell_session_status_is_terminal(s.status) do return true
 	return false
+}
+
+// app_registry_run is the run whose registry serves a run's sessions here: a script's app run, or the run itself.
+app_registry_run :: proc(m: ^Bridge_Shell_Session_Map, run_id: string) -> string {
+	sync.mutex_guard(&m.mu)
+	for _, s in m.sessions do if s.kind == .App && s.app.run_id == run_id && s.app.app_run != "" do return strings.clone(s.app.app_run, context.temp_allocator)
+	return run_id
 }
 
 // ── Recorded in the session ─────────────────────────────────────────────────
@@ -254,22 +262,23 @@ app_remote_text :: proc(remote: [][2]string) -> string {
 }
 
 // app_remote_listeners_restore opens again the listeners that live sessions of a run recorded, on
-// their ports, after this bridge restarted.
+// their ports, after this bridge restarted. A script's belong to its app run.
 app_remote_listeners_restore :: proc(m: ^Bridge_Shell_Session_Map, run_id: string) {
-	recorded := make([dynamic]string, context.temp_allocator)
+	recorded := make([dynamic][2]string, context.temp_allocator) // owning run, lines
 	{
 		sync.mutex_guard(&m.mu)
 		for _, s in m.sessions {
 			if s.kind != .App || s.app.run_id != run_id || s.app.remote == "" || bridge_shell_session_status_is_terminal(s.status) do continue
-			append(&recorded, strings.clone(s.app.remote, context.temp_allocator))
+			owner := s.app.app_run if s.app.script && s.app.app_run != "" else run_id
+			append(&recorded, [2]string{strings.clone(owner, context.temp_allocator), strings.clone(s.app.remote, context.temp_allocator)})
 		}
 	}
-	for text in recorded {
-		for line in strings.split_lines(text, context.temp_allocator) {
+	for entry in recorded {
+		for line in strings.split_lines(entry[1], context.temp_allocator) {
 			service, _, port_text := strings.partition(line, "=")
 			port, parsed := strconv.parse_int(port_text, 10)
-			if service == "" || !parsed || port < 1 || port > 65535 || app_remote_listener_port(run_id, service) != 0 do continue
-			_, _ = app_remote_listener_open(m, run_id, service, port)
+			if service == "" || !parsed || port < 1 || port > 65535 || app_remote_listener_port(entry[0], service) != 0 do continue
+			_, _ = app_remote_listener_open(m, entry[0], service, port)
 		}
 	}
 }

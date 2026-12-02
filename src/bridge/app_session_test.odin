@@ -1130,3 +1130,55 @@ test_app_session_remote_need_listener :: proc(t: ^testing.T) {
 	app_remote_listeners_prune(&m, 0) // no live session in this map
 	testing.expect_value(t, app_remote_listener_port("run_remote", "my-api"), 0)
 }
+
+// A script that needs a process on another machine reaches it through the app's run: its listener,
+// its registry and its streams are the app run's, and its session keeps them while it lives.
+@(test)
+test_app_script_remote_need_listener :: proc(t: ^testing.T) {
+	f := setup(t, "script-remote", `"web":{"run":"./run","role":"web","port":"http"}`)
+	defer vcs_test_rm(f.dir)
+	publish_manifest(t, &f, SCRIPTS)
+	prepare(t, &f)
+	m: Bridge_Shell_Session_Map
+	defer map_destroy(&m)
+	sync.mutex_guard(&app_registry_test_mutex) // its prune with no grace forgets other tests' runs
+
+	s := start(&f, "run_script_remote", "report")
+	s.remote_needs = {{"web", "http"}}
+	testing.expect_value(t, plan_code(&f, &m, s), "app_service_not_running") // which app run is not said
+	s.app_run_id = "run_app_remote"
+	plan, code, _ := app_plan(&f.gate, &m, &s)
+	if !testing.expect_value(t, code, "") do return
+	port := app_remote_listener_port("run_app_remote", "web")
+	testing.expect(t, port > 0 && app_remote_listener_port("run_script_remote", "web") == 0)
+	testing.expect_value(t, value(plan.env, "NINJY_SVC_WEB_URL"), bridge_app_join("tcp://127.0.0.1:", bridge_app_itoa(port)))
+	testing.expect(t, plan.session.script && plan.session.app_run == "run_app_remote" && plan.session.remote == bridge_app_join("web=", bridge_app_itoa(port), "\n"))
+
+	// Its live session keeps the app run's listener, and the Hub hears the app run's registry revision.
+	session := bridge_app_session_clone(plan.session, context.temp_allocator)
+	app_plan_destroy(&plan)
+	add_session(&m, {session_id = "sh_script_remote", kind = .App, status = .Running, app = session})
+	testing.expect_value(t, app_registry_run(&m, "run_script_remote"), "run_app_remote")
+	testing.expect_value(t, app_registry_run(&m, "run_other"), "run_other")
+	app_remote_listeners_prune(&m, 0)
+	testing.expect_value(t, app_remote_listener_port("run_app_remote", "web"), port)
+
+	// A restarted bridge opens it again, under the app run, on the same port.
+	bridge_shell_session_update_status(&m, "sh_script_remote", .Exited, 0, true)
+	app_remote_listeners_prune(&m, 0)
+	testing.expect_value(t, app_remote_listener_port("run_app_remote", "web"), 0)
+	for _ in 0 ..< 100 { // its accept thread closes the socket
+		socket, err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+		if err != nil do break
+		net.close(socket)
+		time.sleep(20 * time.Millisecond)
+	}
+	sess := m.sessions["sh_script_remote"]
+	sess.status = .Running
+	m.sessions["sh_script_remote"] = sess
+	app_remote_listeners_restore(&m, "run_script_remote")
+	testing.expect_value(t, app_remote_listener_port("run_app_remote", "web"), port)
+	bridge_shell_session_update_status(&m, "sh_script_remote", .Exited, 0, true)
+	app_remote_listeners_prune(&m, 0)
+	testing.expect_value(t, app_remote_listener_port("run_app_remote", "web"), 0)
+}

@@ -78,7 +78,8 @@ So run bridges only against a Hub you control or trust like the machine itself.
 - Whoever can push to the granted ref can run code on the bridge.
 - The bridge's OS user is trusted: it can edit the file and the checkout.
 - A stored grant has no expiry and stays in force after a vault rotation, a device revocation, and the end of the agent that made it.
-- Services are addressed on the same bridge only. A port is free when chosen; a program that takes
+- A run on several machines needs a grant on each of them; each bridge checks only its own.
+- A port is free when chosen; a program that takes
   it before the process binds it makes that process fail.
 - A commit stays startable under the same grant after its branch was rewritten.
 - Grants cover commits, not an uncommitted working tree.

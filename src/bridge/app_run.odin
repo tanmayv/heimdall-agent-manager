@@ -160,8 +160,11 @@ bridge_hub_handle_app_status :: proc(conn: ^ws.Connection, text: string) {
 			sessions = app_run_sessions(&bridge_shell_session_map, cmd.run_id)
 		}
 	}
-	// registry_revision tells the Hub which snapshot of the run this bridge holds (app_registry.odin).
-	app_reply(conn, struct {type, command_id: string, ok: bool, error: Bridge_Result_Error, grant: string, sessions: []App_Status_Session, registry_revision: i64}{"app_status_result", cmd.command_id, code == "", app_error(code), grant, sessions, app_registry_revision(cmd.run_id)})
+	// registry_revision tells the Hub which snapshot of the run this bridge holds (app_registry.odin); for a
+	// script that reaches the app's services, the snapshot of the app's run.
+	revision: i64
+	if bridge_app_id_valid(cmd.run_id) do revision = app_registry_revision(app_registry_run(&bridge_shell_session_map, cmd.run_id))
+	app_reply(conn, struct {type, command_id: string, ok: bool, error: Bridge_Result_Error, grant: string, sessions: []App_Status_Session, registry_revision: i64}{"app_status_result", cmd.command_id, code == "", app_error(code), grant, sessions, revision})
 }
 
 // ── Script inputs ───────────────────────────────────────────────────────────

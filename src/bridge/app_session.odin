@@ -39,6 +39,7 @@ Bridge_App_Session :: struct {
 	volumes: string, // names of the volumes it uses, each followed by a newline
 	script:  bool,
 	remote:  string, // its listeners for needs on another machine: "<service>=<port>" lines (app_registry.odin)
+	app_run: string, // a script's: the app's run, whose services it reaches and whose registry its listeners use
 }
 
 // bridge_app_session_same: the same process of the same run at the same commit.
@@ -52,12 +53,12 @@ bridge_app_session_clone :: proc(s: Bridge_App_Session, allocator: runtime.Alloc
 	}
 	return {
 		copy_text(s.app_id, allocator), copy_text(s.env_id, allocator), copy_text(s.run_id, allocator), copy_text(s.process, allocator), copy_text(s.commit, allocator),
-		copy_text(s.health, allocator), copy_text(s.volumes, allocator), s.script, copy_text(s.remote, allocator),
+		copy_text(s.health, allocator), copy_text(s.volumes, allocator), s.script, copy_text(s.remote, allocator), copy_text(s.app_run, allocator),
 	}
 }
 
 bridge_app_session_delete :: proc(s: Bridge_App_Session, allocator: runtime.Allocator) {
-	for text in ([]string{s.app_id, s.env_id, s.run_id, s.process, s.commit, s.health, s.volumes, s.remote}) do if text != "" do delete(text, allocator)
+	for text in ([]string{s.app_id, s.env_id, s.run_id, s.process, s.commit, s.health, s.volumes, s.remote, s.app_run}) do if text != "" do delete(text, allocator)
 }
 
 // ── The grant in force ──────────────────────────────────────────────────────
@@ -499,7 +500,8 @@ app_port_declared :: proc(m: ^Bridge_Shell_Session_Map, port: int) -> bool {
 // Nothing is ever pasted into a command. Only secrets the manifest declares are used, and all of them
 // must be there. `volumes` says which directories may be made. A script's services are those of `app_run`, which must be running.
 // A need named in `remote` runs on another machine: it gets a loopback listener here (app_registry.odin),
-// recorded in `listeners` as "<service>=<port>" lines. The caller owns the result (app_env_delete).
+// recorded in `listeners` as "<service>=<port>" lines; a script's listener belongs to `app_run`, whose
+// registry and streams it uses. The caller owns the result (app_env_delete).
 app_env :: proc(m: ^Bridge_Shell_Session_Map, data_dir: string, ref: Bridge_App_Session, manifest: ^app_manifest.Manifest, process: ^app_manifest.Process, secrets: [][2]string = nil, volumes: []contracts.App_Volume_Wire = nil, app_run := "", remote: []contracts.App_Remote_Need_Wire = nil) -> (env: [][2]string, port: int, code, about: string, listeners: string) {
 	list := make([dynamic][2]string)
 	defer if code != "" {
@@ -524,7 +526,9 @@ app_env :: proc(m: ^Bridge_Shell_Session_Map, data_dir: string, ref: Bridge_App_
 		for r in remote do elsewhere ||= r.service == need
 		service_port: int
 		if elsewhere {
-			service_port, ok = app_remote_listener_open(m, ref.run_id, service.name)
+			owner := app_run if ref.script else ref.run_id
+			if owner == "" do return nil, 0, "app_service_not_running", service.name, ""
+			service_port, ok = app_remote_listener_open(m, owner, service.name)
 			if !ok do return nil, 0, "app_port_unavailable", service.name, ""
 			append(&listened, [2]string{service.name, bridge_app_itoa(service_port)})
 		} else if ref.script {
@@ -650,6 +654,7 @@ app_plan :: proc(gate: ^App_Gate, m: ^Bridge_Shell_Session_Map, start: ^App_Star
 	ref := app_start_ref(start)
 	ref.script = script != nil
 	ref.health, ref.volumes = app_health_text(process), app_volumes_text(process)
+	if script != nil && len(start.remote_needs) > 0 do ref.app_run = start.app_run_id
 	if app_volume_in_use(m, &opened.manifest, process, ref) do return {}, "app_volume_in_use", ""
 	inputs: [][2]string
 	if script != nil {

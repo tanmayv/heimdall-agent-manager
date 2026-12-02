@@ -1,6 +1,6 @@
 # App and script runs
 
-How the Hub makes an app or a script run on one machine. What a bridge allows is in
+How the Hub makes an app or a script run, on one machine or on several. What a bridge allows is in
 [app-grants.md](app-grants.md).
 
 Code: [service/apps](../src/hub/service/apps) (entries, reconciler, loop),
@@ -17,14 +17,15 @@ Code: [service/apps](../src/hub/service/apps) (entries, reconciler, loop),
   bridge answers a generation it already runs with that process, so a lost answer, a crashed bridge or a
   restarted Hub never makes a second one. After a bridge restart it answers `bridge_reconciling` until it
   has found its surviving processes.
-- Each bridge has its own worker: a slow machine holds up only its own runs.
+- Each bridge has its own worker: a slow machine holds up only its own runs. A run on several machines is
+  stepped by the worker of its own bridge, which asks each of its machines in turn.
 
 | Status | Meaning |
 |---|---|
 | `preparing` | code is fetched and built, or the run waits (see its reason) |
 | `starting` | processes start in `needs` order until all are healthy |
 | `running` | all healthy, or ended cleanly |
-| `degraded` | a process is restarting or unhealthy, or the bridge is away |
+| `degraded` | a process is restarting or unhealthy, or a machine of the run is away |
 | `failed` | it stays open until its processes are gone, then it has `finished_at` |
 | `stopping`, `stopped` | wanted, and done |
 
@@ -32,10 +33,44 @@ Code: [service/apps](../src/hub/service/apps) (entries, reconciler, loop),
   a running process that stays unhealthy for 60 s is restarted unless its policy is `never`.
 - **Restarts:** 5, with a delay of 1, 2, 4, 8 and 16 s; ten good minutes give the budget back. Then the run fails.
 - **Blocked, not failed:** `vault_locked`, `grant_missing`, `grant_mismatch`, `grant_changed`,
-  `commit_not_published`, `app_volume_in_use`, `app_volume_missing`, `secret_locked`, `bridge_offline`, ... are the run's `reason`. They use no budget, and the
+  `commit_not_published`, `commit_differs`, `bridge_without_streams`, `app_volume_in_use`, `app_volume_missing`, `secret_locked`, `bridge_offline`, ... are the run's `reason`. They use no budget, and the
   run goes on by itself. A running app whose grant was removed runs on and shows the reason; stopping never needs a grant.
-- **Refused:** missing secrets (`secret_missing`, with their names), a volume on another machine (`volume_on_other_machine`) and
-  roles bound to different machines (`needs_other_machine`, `several_machines`). Secrets and volumes: [app-data.md](app-data.md).
+- **Refused:** missing secrets (`secret_missing`, with their names) and a volume on another machine than a process that uses it
+  (`volume_on_other_machine`). Secrets and volumes: [app-data.md](app-data.md).
+
+## Several machines
+
+Each role of an environment is bound to a machine (`bindings`); a role without a binding runs on the run's own bridge,
+which is the bridge of the first process's role (or the only bound or granted one). The processes of one run may
+therefore be on several machines, and reach each other by service name through the registry and streams below. A run
+on one machine behaves exactly as before: no listener, no stream, no other bridge asked.
+
+- **The same commit everywhere.** The run's own bridge prepares first and resolves the commit (a dev run's newest
+  commit too: never a working tree). Then each other machine prepares that commit, one machine at a time, before
+  anything starts. Every machine of the run must advertise `app_streams_v1` (`bridge_without_streams`), hold the grant
+  (`grant_missing`, `vault_locked`, ...), be online (`bridge_offline`) and report the same commit and manifest
+  (`commit_differs`; also when its checkout lacks the commit, after which it is asked again). Each of these waits,
+  spends no budget, and names the machine in `reason_detail`; a build that fails there fails the run, with the
+  machine before the message. While a run is on several machines, its own bridge is named the same way.
+- **Placement** is fixed when the run's processes are made: each process keeps its bridge for the run. Rebinding a
+  role applies to the next run. A volume stays on its machine: a process bound elsewhere is refused
+  (`volume_on_other_machine`), and so is a volume that processes on two machines use.
+- **Start order** is `needs` order across machines: a process starts once each of its needs runs healthy, wherever it
+  runs. A start names its needs on other machines in `remote_needs`; a refusal by one machine (its grant, its vault, its
+  link) names that machine.
+- **Partial failure.** Each step asks every machine about its own processes. A machine that does not answer keeps its
+  processes as they were last seen: nothing there is restarted or counted, and its endpoints turn `gone`, so callers on
+  the other machines fail fast. The run is `degraded` with that machine's reason and id (`bridge_offline`, `brg_...`); the
+  other machines' processes run on, restart under their own policy, and their pages still open. When the machine is
+  back, what survived there is found again and what did not is started again; nothing ever moves to another machine.
+  When no machine answers the reason names none, as on one machine. Stopping stops what it can reach at once and the
+  rest once its machine is back (`stopping` meanwhile); a removed bridge counts as stopped.
+- **Open** goes to the exposed process on its own machine ([app-gateway.md](app-gateway.md)).
+- **Scripts** run on the machine of their role. A script that needs a process on another machine is started with
+  `remote_needs` and the app's run (`app_run_id`): its listener, snapshot and streams are the app run's. The Hub sends
+  the app run's snapshot to the script's bridge, which reports the revision it holds in the script run's `app_status`;
+  streams from that bridge are allowed for a starting or running script of the same environment and version whose
+  manifest entry needs the service.
 
 ## Service registry
 
@@ -73,8 +108,8 @@ keeps no buffer for a stream; it forwards and counts.
   scoped by the Hub to the bridge's connection, so ids from another bridge or an earlier connection never match.
 - **Authorization, on every open.** The run is looked up under the owner of the asking bridge (another owner's run
   is `run_not_found`). It must be starting, running or degraded (`run_not_running`). The asking bridge must run a
-  process of the run (`not_in_run`), and one of those processes must declare the service in `needs`
-  (`undeclared_need`). The service's endpoint must be ready (`service_not_ready`) with exactly the requested
+  process of the run, or of a starting or running script of the same environment and version (`not_in_run`), and one
+  of those must declare the service in `needs` (`undeclared_need`). The service's endpoint must be ready (`service_not_ready`) with exactly the requested
   generation (`stale_generation`): a connection meant for a process that has since restarted is refused, never sent
   to its successor. The service's bridge must advertise `app_streams_v1` (`bridge_without_streams`) and be
   connected (`bridge_offline`). `app_stream_connect` carries the generation, and that bridge dials only a running
@@ -126,8 +161,8 @@ unshared volume of a process needs the app stopped, and a script that needs a pr
 
 ## Limits
 
-- One machine per run: roles bound to different machines are still refused, so remote needs, other bridges'
-  snapshots and streams between machines are not used by a run yet. A file part is at most about 256 KiB of data, because a bridge command holds 1 MiB.
+- A file part is at most about 256 KiB of data, because a bridge command holds 1 MiB.
+- Nothing moves between machines by itself: no failover, no moving volumes, no replicas.
 - Run folders and input files are not pruned yet.
 - The Hub sees process, script and input definitions (labels too) and plain input values, never a command.
 - A script's timeout is not enforced while its bridge has restarted and cannot reach the Hub.
