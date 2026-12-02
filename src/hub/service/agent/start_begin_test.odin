@@ -1110,6 +1110,16 @@ test_start_begin_unobserved_process_stays_retriable :: proc(t: ^testing.T) {
 			start_ticket_destroy(&ticket)
 			testing.expectf(t, refused.code == .Conflict && strings.contains(refused.details_json, START_LIVENESS_UNCONFIRMED_CODE), "%v: got %v %s", reason, refused.code, refused.details_json)
 		}
+		// Non-wake callers (ensure_running for bot/web messages, user start)
+		// probe without the launch-only check and keep Bridge_Busy, which
+		// they already map (bot delivery: agent_start_failed).
+		for reason in ([]Start_Reason{.User_Start, .Chain_Create}) {
+			for if_live in ([]Start_If_Live{.Refuse, .Keep}) {
+				ticket, other := start_begin(&h.service, start_test_auth(), "inst", {reason = reason, if_live = if_live, process_fact = Agent_Liveness{reason = .invalid_probe}})
+				start_ticket_destroy(&ticket)
+				testing.expectf(t, other.code == .Bridge_Busy && !strings.contains(other.details_json, START_LIVENESS_UNCONFIRMED_CODE), "%v/%v: got %v %s", reason, if_live, other.code, other.details_json)
+			}
+		}
 		testing.expect_value(t, start_test_row(t, h).run_count, 3)
 	})
 }

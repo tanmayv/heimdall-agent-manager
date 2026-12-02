@@ -116,13 +116,20 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 			return {}, domain.domain_error(.Conflict, "instance is already running", `{"code":"already_running"}`)
 		}
 		if fact.state == .Unknown && fact.reason != .never_started {
+			// Only the Bridge wake (which probes with for_launch) gets the
+			// distinct refusal. Every other caller keeps Bridge_Busy: they probe
+			// without the launch-only check and map Bridge_Busy themselves
+			// (for example bot delivery reports agent_start_failed).
+			if req.reason != .Bridge_Wake do return {}, domain.domain_error(.Bridge_Busy, "could not confirm previous process exited")
 			#partial switch fact.reason {
 			case .not_observed, .bridge_unavailable, .probe_timed_out:
 				// No process answer yet: a later attempt can get one.
 				return {}, domain.domain_error(.Bridge_Busy, "could not confirm previous process exited")
 			}
 			// The Bridge answered and still cannot prove the old process exited.
-			// Repeating the request gets the same answer, so this is not retriable.
+			// Repeating the request gets the same answer, so the wake parks.
+			// invalid_probe also covers a malformed or mismatched reply; those
+			// park too, and the Bridge re-checks at its slow backoff cap.
 			return {}, start_liveness_unconfirmed_error(fact.reason)
 		}
 	}
