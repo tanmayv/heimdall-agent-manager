@@ -49,7 +49,7 @@ const startTrace = (page) => page.evaluate(() => {
     const q = (id) => Math.round(document.querySelector(`[data-debug-id="thread-message-${id}"]`)?.getBoundingClientRect().height ?? -1);
     trace.push({ t: Math.round(performance.now() - t0), rowTop: row ? Math.round(row.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
       scrollTop: Math.round(scroller.scrollTop), q20: q('m20'), q26: q('m26') });
-    if (performance.now() - t0 < 600) requestAnimationFrame(tick);
+    if (performance.now() - t0 < 1500) requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
 });
@@ -63,54 +63,67 @@ const readTrace = (page) => page.evaluate(() => {
   return out;
 });
 
+// Each scenario: `during` actions at ms after the send (inside the 550ms travel), or
+// `after` actions once the travel has settled. Desired: the pinned row ends in its slot.
+const call = (expr) => (page) => page.evaluate(expr);
 const scenarios = {
   // Plain send in a long chat: the newest row lands in the slot.
-  baseline: async () => {},
-  // The newest-page refetch after the send: same content, new metadata objects.
-  refetch_new_metadata: async (page) => { await page.evaluate(() => window.__chat.refetch()); },
-  // Control: the same refetch with metadata identity kept.
-  refetch_stable_metadata: async (page) => { await page.evaluate(() => window.__chat.refetchStableMetadata()); },
-  // Any late growth above the pinned row (image load, code highlighting, chips).
-  grow_above_300: async (page) => { await page.evaluate(() => window.__chat.growAbove('m28', 300)); },
-  // Late growth during the travel instead of after it.
-  refetch_during_travel: null,
+  baseline: {},
+  // REQ-SCROLL-1: late resizes above the pinned row after the travel.
+  refetch_new_metadata: { after: call('window.__chat.refetch()') },
+  refetch_stable_metadata: { after: call('window.__chat.refetchStableMetadata()') },
+  grow_above_300: { after: call("window.__chat.growAbove('m28', 300)") },
+  // The same triggers inside the travel.
+  refetch_during_travel: { during: [[120, call('window.__chat.refetch()')]] },
+  grow_above_during_travel: { during: [[150, call("window.__chat.growAbove('m28', 300)")]] },
+  // REQ-SCROLL-1b: concurrent triggers during the send animation.
+  reply_during_travel: { during: [[200, call('window.__chat.reply()')]] },
+  tool_events_during_travel: { during: [[80, call('window.__chat.toolEvent()')], [220, call('window.__chat.toolEvent()')], [380, call('window.__chat.toolEvent()')]] },
+  delivery_status_during_travel: { during: [[150, call('window.__chat.deliveryStatus(180)')], [450, call('window.__chat.dock(88)')]] },
+  burst_during_travel: { during: [[60, call('window.__chat.toolEvent()')], [140, call('window.__chat.deliveryStatus(180)')],
+    [200, call('window.__chat.refetch()')], [260, call('window.__chat.reply()')], [330, call('window.__chat.toolEvent()')], [420, call('window.__chat.dock(88)')]] },
+  // The same burst after the travel (the reader is parked at the pin).
+  burst_after_travel: { after: async (page) => { for (const fn of ['toolEvent()', 'deliveryStatus(180)', 'refetch()', 'reply()', 'toolEvent()', 'dock(88)']) {
+    await page.evaluate(`window.__chat.${fn}`); await page.waitForTimeout(70); } } },
 };
 
 const results = [];
 const failures = [];
 try {
   for (const [width, height] of [[1280, 900], [390, 844]]) {
-    for (const [name, after] of Object.entries(scenarios)) {
+    for (const [name, scenario] of Object.entries(scenarios)) {
       const page = await browser.newPage({ viewport: { width, height } });
       const errors = [];
       page.on('pageerror', (e) => errors.push(e.message));
+      page.on('console', (m) => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
       await page.route('**/*', (route) => route.request().url().startsWith(`http://127.0.0.1:${port}/`) ? route.continue() : route.abort());
       await page.goto(`http://127.0.0.1:${port}/tests/fixtures/chat-scroll-jump.html`);
-      page.on('console', (m) => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
       try {
         await page.locator('[data-debug-id="thread-questions-m26-form"] fieldset').first().waitFor({ timeout: 15000 });
       } catch (err) {
         throw new Error(`fixture did not render: ${errors.join(' | ')} :: ${(await page.locator('body').innerText()).slice(0, 400)}`);
       }
       await page.waitForTimeout(300);
-      await page.evaluate(() => window.__chat.send());
-      if (name === 'refetch_during_travel') {
-        await page.waitForTimeout(120);
+      let trace = [];
+      if (scenario.during) {
         await startTrace(page);
-        await page.evaluate(() => window.__chat.refetch());
+        await page.evaluate(() => window.__chat.send());
+        let elapsed = 0;
+        for (const [at, fn] of scenario.during) { await page.waitForTimeout(Math.max(0, at - elapsed)); elapsed = at; await fn(page); }
         await page.waitForTimeout(SETTLE_MS);
+        trace = await readTrace(page);
       } else {
+        await page.evaluate(() => window.__chat.send());
         await page.waitForTimeout(SETTLE_MS);
       }
       const sent = await measure(page);
       await page.screenshot({ path: path.join(evidence, `${width}-${name}-1-after-send.png`) });
-      let trace = [];
-      if (name !== 'refetch_during_travel') {
+      if (scenario.after) {
         await startTrace(page);
-        await after(page);
+        await scenario.after(page);
         await page.waitForTimeout(700);
         trace = await readTrace(page);
-      } else trace = await readTrace(page);
+      }
       const final = await measure(page);
       await page.screenshot({ path: path.join(evidence, `${width}-${name}-2-final.png`) });
       const drift = final.pinned ? final.top - final.slot : null;

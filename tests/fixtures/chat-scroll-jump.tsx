@@ -47,6 +47,8 @@ async function main() {
   function Demo() {
     const [messages, setMessages] = useState<ChatMessage[]>(initial);
     const [grow, setGrow] = useState<Record<string, number>>({});
+    const [activityLines, setActivityLines] = useState(0);
+    const [dockHeight, setDockHeight] = useState(88);
     // Optimistic send, keyed local_ like AgentChatPane's optimisticUserMessage.
     api.send = (body = 'Newly sent message') => setMessages((rows) => [...rows,
       row(rows.length, { key: `local_${rows.length}`, messageId: `local_${rows.length}`, body, isUser: true, sending: true })]);
@@ -58,15 +60,34 @@ async function main() {
     api.refetchStableMetadata = () => setMessages((rows) => rows.map((r) => ({ ...r })));
     // Late layout growth above the pinned row (image load, highlighting, chips).
     api.growAbove = (k: string, px: number) => setGrow((g) => ({ ...g, [k]: px }));
+    // REQ-SCROLL-1b concurrent triggers. An agent reply appended below the sent row.
+    api.reply = (body = `Agent reply. ${lorem.repeat(4)}`) => setMessages((rows) => [...rows,
+      row(rows.length + 1, { key: `reply_${rows.length}`, messageId: `reply_${rows.length}`, body, isUser: false })]);
+    // Tool-call events: tool_activity rows appended, and the live activity slot growing.
+    api.toolEvent = () => {
+      setMessages((rows) => [...rows, row(rows.length + 1, { key: `tool_${rows.length}`, messageId: `tool_${rows.length}`,
+        body: `Tool call: shell run #${rows.length}`, isUser: false, messageType: 'tool_activity' })]);
+      setActivityLines((n) => n + 3);
+    };
+    // Delivery status: the sent row turns Delivered (server id echo keeps the key), and
+    // the queued tray / status strip above the composer changes the dock height.
+    api.deliveryStatus = (dock = 180) => {
+      setMessages((rows) => rows.map((r) => (r.messageId.startsWith('local_') ? { ...r, sending: false, deliveredUnixMs: Date.now() } : r)));
+      setDockHeight(dock);
+    };
+    api.dock = (px: number) => setDockHeight(px);
     return <main className="flex h-screen min-h-0 flex-col bg-canvas text-primary">
       <ChatMessageList conversationKey={cid} messages={messages} debugPrefix="thread"
-        onAnswerQuestions={async () => undefined} bottomInset={88}
+        onAnswerQuestions={async () => undefined} bottomInset={dockHeight}
+        getDeliveryStatus={(m) => (m.deliveredUnixMs ? { glyph: '✓', label: 'Delivered', tone: 'text-muted' } : { glyph: '✓', label: 'Sent', tone: 'text-faint' })}
+        agentActivity={activityLines ? <div data-debug-id="thread-live-activity">{Array.from({ length: activityLines }, (_, i) =>
+          <p key={i} className="text-sm text-muted">Running tool step {i + 1}…</p>)}</div> : null}
         pinOnSend={(m) => m.messageId.startsWith('local_')}
         renderMessageBody={({ message }) => <div>
           <p className="whitespace-pre-wrap">{message.body}</p>
           {grow[message.key] ? <div data-debug-id={`grow-${message.key}`} style={{ height: grow[message.key] }} className="rounded bg-surface" /> : null}
         </div>} />
-      <div style={{ position: 'fixed', left: 0, right: 0, bottom: 0, height: 88 }} className="border-t border-subtle bg-surface" />
+      <div data-debug-id="fixture-dock" style={{ position: 'fixed', left: 0, right: 0, bottom: 0, height: dockHeight }} className="border-t border-subtle bg-surface" />
     </main>;
   }
   createRoot(document.getElementById('root')!).render(<Provider store={store}><Demo /></Provider>);
