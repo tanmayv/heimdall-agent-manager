@@ -140,6 +140,24 @@ voice_http_cancel_requires_owner_and_targets_current_launch :: proc(t: ^testing.
     testing.expect_value(t,cmd.launch_epoch,"epoch")
     testing.expect_value(t,cmd.reason,"barge_in")
     testing.expect(t,cmd.command_id!="")
+    testing.expect_value(t,agent_turn_cancel_handler(&h,mq_http_req(f.mq.base,path,`{"reason":"barge_in","expected_turn_id":"turn_a"}`)).status,400)
+    testing.expect_value(t,agent_turn_cancel_handler(&h,mq_http_req(f.mq.base,path,`{"reason":"barge_in","expected_launch_epoch":"epoch"}`)).status,400)
+    obsolete:=agent_turn_cancel_handler(&h,mq_http_req(f.mq.base,path,`{"reason":"barge_in","expected_launch_epoch":"old_epoch","expected_turn_id":"turn_a"}`))
+    testing.expect(t,obsolete.status==409 && strings.contains(obsolete.body,"stale_launch"),obsolete.body)
+    testing.expect_value(t,len(f.delivery_sink.commands),1)
+    expected:=`{"reason":"barge_in","expected_launch_epoch":"epoch","expected_turn_id":"turn_a"}`
+    guarded:=agent_turn_cancel_handler(&h,mq_http_req(f.mq.base,path,expected))
+    testing.expect(t,guarded.status==200,guarded.body)
+    if !testing.expect_value(t,len(f.delivery_sink.commands),2) do return
+    cmd={}
+    testing.expect(t,json.unmarshal_string(f.delivery_sink.commands[1],&cmd,allocator=context.temp_allocator)==nil)
+    testing.expect_value(t,cmd.type,contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND)
+    testing.expect_value(t,cmd.agent_instance_id,"inst_mq")
+    testing.expect_value(t,cmd.launch_epoch,"epoch")
+    testing.expect_value(t,cmd.expected_turn_id,"turn_a")
+    f.delivery_sink.refuse=true;f.delivery_sink.cause="stale_turn"
+    stale:=agent_turn_cancel_handler(&h,mq_http_req(f.mq.base,path,expected))
+    testing.expect(t,stale.status==409 && strings.contains(stale.body,"stale_turn"),stale.body)
     f.delivery_sink.refuse=true;f.delivery_sink.cause="turn_not_cancelled"
     refused:=agent_turn_cancel_handler(&h,mq_http_req(f.mq.base,path,`{"reason":"barge_in"}`))
     testing.expect(t,refused.status==409 && strings.contains(refused.body,"turn_not_cancelled"),refused.body)
