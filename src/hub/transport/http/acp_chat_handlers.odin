@@ -30,10 +30,21 @@ get_conversation_message_handler :: proc(ctx: rawptr, req: Request) -> Response 
     return respond_success(strings.to_string(b),req.request_id,auth_ctx_server_time(req),200)
 }
 
+// require_turn_finalization_auth authenticates a bridge-authored turn report
+// and charges the instance's owner (http.agent), like the other auth helpers.
+require_turn_finalization_auth :: proc(h: ^Agent_Action_Handlers, req: Request) -> (auth_service.Turn_Finalization_Identity, bool, Response) {
+    budget_auth_attempted()
+    identity, authorized, denial := auth_service.authenticate_bridge_instance_for_turn_finalization(h.auth,{remote_addr=req.remote_addr,query=req.query,body=req.body,headers=req.headers})
+    if !authorized do return {}, false, respond_error(denial,req.request_id)
+    owner := contracts.Auth_Context{kind = .Instance_Token, user_id = string(identity.instance.owner_user_id), agent_instance_id = identity.instance.agent_instance_id}
+    if charged, refusal := budget_charge_owner(owner, req); !charged do return {}, false, refusal
+    return identity, true, {}
+}
+
 agent_action_chat_assistant_message_handler :: proc(ctx: rawptr, req: Request) -> Response {
     h := cast(^Agent_Action_Handlers)ctx
-    identity, authorized, denial := auth_service.authenticate_bridge_instance_for_turn_finalization(h.auth,{remote_addr=req.remote_addr,query=req.query,body=req.body,headers=req.headers})
-    if !authorized do return respond_error(denial,req.request_id)
+    identity, authorized, denial := require_turn_finalization_auth(h, req)
+    if !authorized do return denial
     inst := identity.instance
     raw := json_object_raw(req.body,"params")
     parsed, perr := json.parse(raw, allocator=context.temp_allocator, parse_integers=true)

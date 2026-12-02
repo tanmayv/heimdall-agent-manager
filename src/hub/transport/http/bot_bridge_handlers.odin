@@ -7,10 +7,8 @@ import bridge_service "odin_test:hub/service/bridge"
 
 bot_bridge_switch_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	auth, ok, err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !ok do return respond_error(err, req.request_id)
+	auth, ok, refusal := require_bridge_bearer(h, req)
+	if !ok do return refusal
 	if enabled, refusal := require_experiment_enabled(h.experiments, auth.user_id, "bots", req.request_id); !enabled do return refusal
 	if h.bots == nil do return respond_error(domain.domain_error(.Internal_Error, "bots service is not configured"), req.request_id)
 	candidate: contracts.Bot_Candidate_Wire

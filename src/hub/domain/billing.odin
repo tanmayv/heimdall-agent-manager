@@ -59,6 +59,20 @@ Billing_Event :: struct {
 	grace_until: string,
 }
 
+// Quota_Source orders quota rows by precedence, lowest first (budgets, Q0 8.3).
+Quota_Source :: enum u8 {
+	Hub,      // plan_quotas row with plan_id '*'
+	Plan,     // plan_quotas row for the account's effective plan
+	Override, // account_quota_overrides row
+}
+
+// Quota_Row is one key-value quota (plan_quotas / account_quota_overrides).
+Quota_Row :: struct {
+	source: Quota_Source,
+	resource: string,
+	value_json: string,
+}
+
 // A zero-valued lookup is permissive for self-hosted hubs and isolated tests.
 // Feature code can depend on this seam without importing the billing service.
 Entitlement_Lookup :: struct {

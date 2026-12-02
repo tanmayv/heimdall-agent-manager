@@ -6,6 +6,7 @@ import domain "odin_test:hub/domain"
 import auth_service "odin_test:hub/service/auth"
 
 require_auth :: proc(auth: ^auth_service.Auth_Service, req: Request) -> (contracts.Auth_Context, bool, Response) {
+	budget_auth_attempted()
 	ctx, ok, err := auth_service.resolve_auth(auth, auth_service.Auth_Request{
 		remote_addr = req.remote_addr,
 		query = req.query,
@@ -16,7 +17,16 @@ require_auth :: proc(auth: ^auth_service.Auth_Service, req: Request) -> (contrac
 		auth_metrics_record_failure(auth, req)
 		return contracts.Auth_Context{}, false, respond_error(err, req.request_id)
 	}
-	return oidc_device_gate(auth, ctx, req)
+	gated, gate_ok, gate_resp := oidc_device_gate(auth, ctx, req)
+	return budget_gate(gated, gate_ok, gate_resp, req)
+}
+
+// budget_gate charges the owner's budget (Q0 3.1 stage 2) after a successful
+// auth helper; a refusal returns through the helper's (ctx, false, Response).
+budget_gate :: proc(ctx: contracts.Auth_Context, ok: bool, resp: Response, req: Request) -> (contracts.Auth_Context, bool, Response) {
+	if !ok do return ctx, ok, resp
+	if charged, refusal := budget_charge_owner(ctx, req); !charged do return contracts.Auth_Context{}, false, refusal
+	return ctx, true, resp
 }
 
 csrf_origin_equal :: proc(left, right: string) -> bool {
@@ -70,6 +80,7 @@ reject_query_or_body_token :: proc(req: Request) -> (bool, Response) {
 }
 
 require_auth_any :: proc(auth: ^auth_service.Auth_Service, req: Request) -> (contracts.Auth_Context, bool, Response) {
+	budget_auth_attempted()
 	ctx, ok, err := auth_service.resolve_auth_any(auth, auth_service.Auth_Request{
 		remote_addr = req.remote_addr,
 		query = req.query,
@@ -99,7 +110,8 @@ require_auth_any :: proc(auth: ^auth_service.Auth_Service, req: Request) -> (con
 		auth_metrics_record_failure(auth, req)
 		return contracts.Auth_Context{}, false, respond_error(err, req.request_id)
 	}
-	return oidc_device_gate(auth, ctx, req)
+	gated, gate_ok, gate_resp := oidc_device_gate(auth, ctx, req)
+	return budget_gate(gated, gate_ok, gate_resp, req)
 }
 
 // bare_bridge_bearer_without_instance reports whether this request presented a
@@ -119,6 +131,7 @@ bare_bridge_bearer_without_instance :: proc(auth: ^auth_service.Auth_Service, re
 }
 
 require_auth_or_bridge_token :: proc(auth: ^auth_service.Auth_Service, req: Request) -> (contracts.Auth_Context, bool, Response) {
+	budget_auth_attempted()
 	ctx, ok, err := auth_service.resolve_auth_or_bridge_token(auth, auth_service.Auth_Request{
 		remote_addr = req.remote_addr,
 		query = req.query,
@@ -129,5 +142,6 @@ require_auth_or_bridge_token :: proc(auth: ^auth_service.Auth_Service, req: Requ
 		auth_metrics_record_failure(auth, req)
 		return contracts.Auth_Context{}, false, respond_error(err, req.request_id)
 	}
-	return oidc_device_gate(auth, ctx, req)
+	gated, gate_ok, gate_resp := oidc_device_gate(auth, ctx, req)
+	return budget_gate(gated, gate_ok, gate_resp, req)
 }

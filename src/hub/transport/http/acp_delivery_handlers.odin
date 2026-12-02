@@ -67,8 +67,8 @@ publish_messages_delivery :: proc(bus: ^events.User_Event_Bus, c: domain.Chat_Co
 // reports, relayed from the ACP chat outbox in FIFO order with assistant rows.
 agent_action_chat_input_state_handler :: proc(ctx: rawptr, req: Request) -> Response {
     h := cast(^Agent_Action_Handlers)ctx
-    identity, authorized, denial := auth_service.authenticate_bridge_instance_for_turn_finalization(h.auth,{remote_addr=req.remote_addr,query=req.query,body=req.body,headers=req.headers})
-    if !authorized do return respond_error(denial,req.request_id)
+    identity, authorized, denial := require_turn_finalization_auth(h, req)
+    if !authorized do return denial
     inst := identity.instance
     raw := json_object_raw(req.body,"params")
     report: contracts.ACP_Input_State_Report

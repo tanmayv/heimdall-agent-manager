@@ -1,0 +1,175 @@
+# Per-owner budgets
+
+Every request, socket and relayed byte the Hub serves is charged to an **owner**
+(the signed-in user, or the client IP before sign-in). A **resource** is one
+named limit ("http.user.write", "ws.user", "relay.bytes"). Each resource has a
+built-in value in code, can differ by plan and by account through two database
+tables, and has a mode: `off`, `observe` (count, never refuse) or `enforce`.
+
+Code:
+
+| Where | What |
+|---|---|
+| `src/lib/budget` | Registry, token bucket, concurrency gauge, stock and feature checks, accounts, thread-local scope, metrics |
+| `src/hub/service/budgets/catalog.odin` | The Hub's declared resources and their built-in values; the refusal error |
+| `src/hub/transport/http/budget_http.odin` | HTTP metering: scope per request, IP charge, owner charge in the auth helpers |
+| `src/hub/transport/http/budget_routes.odin` | The only place a route leaves its default class |
+| `src/hub/service/billing/entitlements.odin` | Quota rows are read with the entitlement cache (`budget_limit_lookup`) |
+| `src/hub/repository/sqlite/migrations/budgets_001_quota_tables.sql` | `plan_quotas`, `account_quota_overrides`, Free plan rows |
+
+## Adding a quota to a feature
+
+Declare the resource once in `catalog_init` (keep a handle on `Catalog`), then
+make one call where the feature spends it.
+
+**A rate** ("exports per owner"):
+
+```odin
+// catalog.odin, in catalog_init
+c.exports = budget.declare(&c.reg, {
+	name = "export.start", kind = .Rate, unit = "request", scope = .Owner,
+	rate = 0.2, burst = 5, mode = .Observe,
+})
+
+// in the handler, after require_auth (it has set the owner on the scope)
+if d := budget.take(h.budgets.exports); !d.ok do return respond_error(budgets.refusal_error(d), req.request_id)
+```
+
+**A concurrency cap** ("running exports per owner"):
+
+```odin
+lease, d := budget.acquire(h.budgets.exports_running)
+if !d.ok do return respond_error(budgets.refusal_error(d), req.request_id)
+defer budget.release(&lease)
+```
+
+**A stock cap** ("saved reports per owner", counted in the database):
+
+```odin
+if d := budget.check_stock(svc.budgets.reports, budget.owner(user_id), repo.count(user_id) + 1); !d.ok do return {}, budgets.refusal_error(d)
+```
+
+**A feature switch**: `budget.feature_enabled(r, budget.owner(user_id))`.
+
+Outside a request (a worker, a bridge frame) pass the principal explicitly:
+`budget.take(r, budget.owner(user_id))`. Inside a request the scoped forms
+charge the scope's owner, or the client IP when nobody is signed in.
+
+That is the whole cost. The feature gets, under its resource name: per-plan and
+per-account values (rows, no schema change), the mode switch, the refusal
+shape, metrics and the top-owners view.
+
+Rules:
+
+- Names are lowercase `a-z0-9._`; a duplicate or invalid name panics at start.
+- Ship new rates in `observe`; switch to `enforce` once the metrics show what
+  normal traffic looks like.
+- `-1` means unlimited, `0` means none.
+
+## HTTP routes are metered by default
+
+`router_add` gives every route a class: `read` for GET and HEAD, `write`
+otherwise. The auth helpers (`require_auth`, `require_auth_any`,
+`require_auth_or_bridge_token`, `require_instance_action_auth`,
+`require_bridge_bearer`, `require_turn_finalization_auth`) charge the signed-in
+owner's bucket for their actor kind (`http.user.read` / `http.user.write`,
+`http.agent`, `http.bridge`) and take one `http.inflight` slot. A request that
+charged no owner is charged to `http.ip` when it ends; once an IP is in debt it
+is refused before the handler runs.
+
+To change a route's class, add it to `ROUTE_BUDGET_OVERRIDES`:
+
+- `heavy`: also charged to `http.heavy` (search, file and VCS relay, uploads).
+- `public`: no sign-in; charged to the IP only.
+- `exempt`: charged to nothing; needs a `reason`.
+
+A new handler that authenticates by itself (not through one of the helpers
+above) must call `budget_auth_attempted()` before it checks the credential and
+`budget_charge_owner(auth, req)` after. `test_budget_route_table_every_route_is_metered`
+(`src/hub/budget_http_test.odin`) dispatches every route without credentials
+and fails on any route that ends unmetered. In production such a request
+counts in `heimdall_budget_unmetered_total{route}`, which must stay at zero.
+
+Upgrade and raw routes (sockets, preview tunnels) must name their resource in
+`UPGRADE_ROUTE_BUDGETS`; the same test checks it.
+
+## Quotas: built-in, plan, account
+
+Resolution for one account and resource, first match wins:
+
+1. `account_quota_overrides` row for the user.
+2. `plan_quotas` row for the account's effective plan (only when plan limits
+   are on: a Paddle-backed Hub or `HEIMDALL_BILLING_ENFORCE_PLAN_LIMITS`).
+3. `plan_quotas` row with `plan_id = '*'` (the whole Hub).
+4. The built-in value in `catalog.odin`, then `HEIMDALL_BUDGETS_JSON`.
+
+A self-hosted Hub without plan limits uses steps 1, 3 and 4. Rows are read with
+the billing entitlement cache, so a change made by SQL shows within 30 seconds
+and a billing webhook applies at once. If the database cannot be read, the last
+quota is kept. A row naming an unknown resource, or with an invalid value, is
+ignored, logged once and counted in `heimdall_budget_unknown_quota_total`.
+
+`value_json` by kind:
+
+| Kind | Value | Unlimited | None |
+|---|---|---|---|
+| rate | `{"rate": 50, "burst": 200}` | `{"rate": -1}` | `{"rate": 0}` |
+| concurrency, stock | `{"max": 8}` | `{"max": -1}` | `{"max": 0}` |
+| feature | `{"enabled": true}` | | `{"enabled": false}` |
+| any | `{"mode": "enforce"}` (only in a `'*'` row) | | |
+
+Operator examples:
+
+```sql
+-- Free plan: four event sockets, slower relay
+INSERT OR REPLACE INTO plan_quotas VALUES ('free', 'ws.user', '{"max":4}');
+
+-- One account gets more, by agreement
+INSERT INTO account_quota_overrides (user_id, resource, value_json, reason, updated_by, updated_at)
+VALUES ('usr_123', 'relay.bytes', '{"rate":67108864,"burst":134217728}', 'Agreed custom allowance', 'operator', '2026-12-03T00:00:00Z');
+
+-- Whole Hub: start enforcing a resource, without a restart
+INSERT OR REPLACE INTO plan_quotas VALUES ('*', 'http.user.write', '{"mode":"enforce"}');
+```
+
+### `HEIMDALL_BUDGETS_JSON`
+
+Changes built-in values at start, for Hubs that do not want to edit the
+database. Keys are resource names; values use the fields above (plus `global`
+for a Hub-wide ceiling):
+
+```sh
+HEIMDALL_BUDGETS_JSON='{"http.ip":{"rate":20,"burst":120},"ws.user":{"max":12,"mode":"enforce"}}'
+```
+
+An unknown resource or invalid value stops the Hub at start (exit 2).
+
+## Refusals
+
+| Case | Status | `error.code` |
+|---|---|---|
+| A rate | `429` + `Retry-After` | `rate_limited` |
+| A cap, with plan limits on | `402` | `plan_limit_reached` |
+| A cap without plan limits, or a Hub-wide ceiling | `429` | `rate_limited` |
+
+`error.details`: `limit` (the resource), `allowed`, `current`, `unit`,
+`retry_after_ms`, and `plan_label` / `upgrade_path` when a plan can be upgraded.
+`ham-ctl` and the bridge relay wait out a `429` (up to three times, at most
+30 s per wait) before reporting it.
+
+## Metrics
+
+On the private metrics listener:
+
+| Metric | Meaning |
+|---|---|
+| `heimdall_budget_decisions_total{resource,plan,result}` | `ok`, `refused`, `would_refuse` (observe), `evicted`, `delayed` |
+| `heimdall_budget_peak_usage_ratio{resource}` | Highest use/limit since the last scrape |
+| `heimdall_budget_delay_seconds{resource}` | Time paced by `reserve` |
+| `heimdall_budget_accounts{scope}` | Live accounts (owner, ip) |
+| `heimdall_budget_unknown_quota_total` | Ignored quota rows |
+| `heimdall_budget_unmetered_total{route}` | Requests that escaped metering; must be zero |
+
+`GET /budgets/top` on the same listener returns, per resource, the ten
+principals with the most refusals (then use) in the current window: who is
+being limited, before switching a resource to `enforce`.
