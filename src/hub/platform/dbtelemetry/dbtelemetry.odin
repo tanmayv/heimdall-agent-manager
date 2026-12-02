@@ -4,6 +4,8 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import metrics "odin_test:lib/metrics"
+import fairlock "odin_test:lib/fairlock"
+import budget "odin_test:lib/budget"
 
 // DB latency and lock-contention telemetry (docs/reference/db-telemetry.md,
 // plan docs/plans/db-latency-telemetry.md §2).
@@ -161,6 +163,7 @@ set_mode :: proc "contextless" (m: Mode) {
 
 Telemetry_Metrics :: struct {
 	initialised:    bool,
+	fair_wait:      [fairlock.Class]^metrics.Series,
 	lock_wait:      [Lock]^metrics.Series,
 	lock_hold:      [Lock]^metrics.Series, // app locks only
 	waiters:        [Lock]^metrics.Series,
@@ -188,6 +191,10 @@ init :: proc(reg: ^metrics.Registry) {
 	if tm.initialised do return
 	wait := metrics.new_histogram_seconds(reg, "heimdall_db_lock_wait_seconds",
 		"Time spent waiting to acquire a DB-guarding lock (app mutex or SQLite connection mutex).", {"lock"}, LOCK_WAIT_BUCKETS[:])
+	fair_wait := metrics.new_histogram_seconds(reg, "heimdall_db_fair_lock_wait_seconds",
+		"Time spent acquiring the fair SQLite transaction gate by scheduling class.", {"class"}, LOCK_WAIT_BUCKETS[:])
+	fair_labels := [fairlock.Class]string{.System = "system", .Anonymous = "anonymous", .Owner = "owner"}
+	for class in fairlock.Class do tm.fair_wait[class] = metrics.with(fair_wait, fair_labels[class])
 	hold := metrics.new_histogram_seconds(reg, "heimdall_db_lock_hold_seconds",
 		"Time a DB-guarding application lock was held (contains the holder's waits and execution; never add to wait).", {"lock"}, HOLD_BUCKETS[:])
 	waiters := metrics.new_gauge(reg, "heimdall_db_lock_waiters",
@@ -491,12 +498,49 @@ timed_lock :: proc "contextless" (mu: ^sync.Mutex, l: Lock) -> Lock_Token {
 	return Lock_Token{acquired = t1, timed = true}
 }
 
+// timed_fair_lock preserves the ordinary lock series and scope accounting.
+// Its extra histogram has only three fixed class labels, never owner IDs.
+timed_fair_lock :: proc(mu: ^fairlock.Fair_Lock, l: Lock) -> Lock_Token {
+	key: fairlock.Key
+	if owner := budget.db_owner(); owner != "" {
+		key = {.Owner, owner}
+	} else if budget.scope_active() {
+		key.class = .Anonymous
+	}
+	if !enabled() {
+		fairlock.lock(mu, key)
+		return {}
+	}
+	t0 := now_ns()
+	if !fairlock.try_lock(mu) {
+		begin_wait(l)
+		fairlock.lock_contended(mu, key)
+		end_wait(l)
+	}
+	t1 := now_ns()
+	wait := t1 - t0
+	record_wait(l, wait, .App_Lock_Wait)
+	observe_ns(tm.fair_wait[key.class], wait)
+	if s := tm.held[l]; s != nil do sync.atomic_store(&s.gauge, 1)
+	return {acquired = t1, timed = true}
+}
+
+timed_fair_unlock :: proc "contextless" (mu: ^fairlock.Fair_Lock, l: Lock, token: Lock_Token) {
+	record_release(l, token)
+	fairlock.unlock(mu)
+}
+
 timed_unlock :: proc "contextless" (mu: ^sync.Mutex, l: Lock, token: Lock_Token) {
+	record_release(l, token)
+	sync.mutex_unlock(mu)
+}
+
+@(private)
+record_release :: proc "contextless" (l: Lock, token: Lock_Token) {
 	if token.timed {
 		observe_ns(tm.lock_hold[l], now_ns() - token.acquired)
 		if s := tm.held[l]; s != nil do sync.atomic_store(&s.gauge, 0)
 	}
-	sync.mutex_unlock(mu)
 }
 
 // scope_end_background closes a background scope (timer tick, merge job,

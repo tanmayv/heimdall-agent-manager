@@ -6,6 +6,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import shells "odin_test:hub/service/shell_session"
+import budget "odin_test:lib/budget"
 
 // The reconciler: one step of one run at a time. A step reads what is wanted and what the bridge runs
 // now, then sends at most what is missing. Nothing depends on an answer arriving: a start is stored as
@@ -150,6 +151,8 @@ refusal :: proc(code: string) -> Refusal {
 
 // reconcile_run takes one step of a run.
 reconcile_run :: proc(svc: ^Service, owner: domain.User_ID, run_id: domain.App_Run_ID) -> Next {
+	old_db_owner := budget.db_owner_push(string(owner))
+	defer budget.db_owner_restore(old_db_owner)
 	context.allocator = context.temp_allocator
 	v, err := load(svc, owner, run_id)
 	if err.code == .Not_Found do return .Done

@@ -17,6 +17,7 @@ import httpc "odin_test:lib/httpc"
 import os_random "odin_test:lib/os_random"
 import chacha20poly1305 "core:crypto/chacha20poly1305"
 import vault "odin_test:lib/vault"
+import budget "odin_test:lib/budget"
 
 // Browser login (docs/plans/oidc-only-auth.md, "Browser session flow"): the Hub
 // is an OIDC client of the SAME provider/issuer as the native app, using the
@@ -599,6 +600,10 @@ resolve_session_auth :: proc(service: ^Auth_Service, raw_session: string, touch 
 	hash := sha256_hex(raw_session)
 	row, live := session_lookup_live(service, hash, now)
 	if !live do return {}, false, session_unauthenticated()
+	// The hash lookup has no owner. Attribute the subsequent read/touch to
+	// this session without changing HTTP rate accounting (or ring auth).
+	old_db_owner := budget.db_owner_push(row.user_id)
+	defer budget.db_owner_restore(old_db_owner)
 	user, found, user_err := user_service.get_user(service.users, domain.User_ID(row.user_id))
 	if !found || user_err.code != .None || user.status != .Active do return {}, false, session_unauthenticated()
 	if touch && now - row.last_seen_at_ms >= SESSION_TOUCH_INTERVAL_MS {

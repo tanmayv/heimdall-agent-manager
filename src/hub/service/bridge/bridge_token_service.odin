@@ -50,6 +50,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
+import budget "odin_test:lib/budget"
 
 // ACCESS/REFRESH prefixes. Distinct prefixes are not cosmetic: they are what makes
 // "a refresh token presented as an access token" a parse failure rather than a
@@ -378,6 +379,10 @@ verify_access_token_scoped :: proc(service: ^Bridge_Service, token: string, scop
 	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.repo, row.bridge_id)
 	if !bridge_ok && bridge_repository_read_failed(bridge_err) do return {}, "", false, bridge_repository_unavailable_error()
 	if !bridge_ok do return contracts.Auth_Context{}, "", false, invalid
+	// Token rows identify a bridge, not its owner. The bridge row provides
+	// the real owner for first-use bookkeeping and any further lookups.
+	old_db_owner := budget.db_owner_push(string(bridge.owner_user_id))
+	defer budget.db_owner_restore(old_db_owner)
 	// A revoked BRIDGE and a revoked TOKEN are two separate records and both are
 	// checked: revoke_bridge stamps both, but a token row written before that change
 	// (or by a future path that forgets) must not outlive its bridge.

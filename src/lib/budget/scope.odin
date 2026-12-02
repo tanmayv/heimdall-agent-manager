@@ -111,3 +111,24 @@ scope_principal :: proc(r: ^Resource) -> Principal {
 	}
 	return {}
 }
+
+// DB lock attribution can temporarily differ from HTTP rate charging:
+// authentication is labelled as soon as the owner is known, and workers
+// and bridge connections can carry an owner without an HTTP budget scope.
+// The borrowed ID must stay live until the caller restores the previous label.
+@(thread_local, private)
+db_owner_override: string
+
+db_owner_push :: proc(owner_id: string) -> string {
+	previous := db_owner_override
+	db_owner_override = owner_id
+	return previous
+}
+
+db_owner_restore :: proc(previous: string) {
+	db_owner_override = previous
+}
+
+db_owner :: proc() -> string {
+	return db_owner_override if db_owner_override != "" else scope_owner()
+}

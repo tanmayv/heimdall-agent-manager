@@ -7,6 +7,7 @@ import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
+import budget "odin_test:lib/budget"
 
 BATCH_MAX_RUNS :: 20
 BATCH_MAX_BYTES :: 24*1024
@@ -56,6 +57,8 @@ route_groups :: proc(r:^Router,items:[]Prepared_Run) {
    if failed_owners[owner] do continue
    rows,loaded:=owner_rules[owner]
    if !loaded {
+    old_db_owner:=budget.db_owner_push(owner)
+    defer budget.db_owner_restore(old_db_owner)
     uow,ok,_:=iface.unit_of_work_begin(r.factory)
     if !ok {failed_owners[owner]=true;continue}
     err:domain.Domain_Error
@@ -111,6 +114,8 @@ batch_render :: proc(repo:^iface.Action_Repository,members:[]Prepared_Run)->(str
 }
 route_group :: proc(r:^Router,group:Target_Group) {
  first:=group.members[0]
+ old_db_owner:=budget.db_owner_push(string(first.action.owner_user_id))
+ defer budget.db_owner_restore(old_db_owner)
  plan:=prompt_plan_with_rules(r,first.action,first.run,nil,group.rules,true)
  uow,ok,_:=iface.unit_of_work_begin(r.factory)
  if !ok do return

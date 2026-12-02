@@ -43,6 +43,7 @@ import vault "odin_test:lib/vault"
 import metrics "odin_test:lib/metrics"
 
 import bots "odin_test:hub/service/bots"
+import budget "odin_test:lib/budget"
 
 Bridge_Handlers :: struct {
 	frame_budget, tunnel_budget: ^budget.Resource,
@@ -1804,6 +1805,8 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 		// which shares this upgrade endpoint and nothing after it.
 		enroll_auth, family_id, enroll_ok, _ := bridge_service.verify_enroll_access_token(h.bridges, token)
 		if enroll_ok {
+			old_db_owner := budget.db_owner_push(enroll_auth.user_id)
+			defer budget.db_owner_restore(old_db_owner)
 			if body_bridge_id != "" && body_bridge_id != enroll_auth.bridge_id { _ = write_ws_text_frame(client, bridge_ws_error_payload("bridge_id does not match bearer token")); return }
 			bridge_ws_enroll_session(h, client, &reader, enroll_auth.bridge_id, enroll_auth.user_id, family_id, hello_text, hostname, platform_os, version_str)
 			return
@@ -1813,6 +1816,8 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 	// H2: a bridge that advertises credential_refresh_on_invalid answers an
 	// unknown-token refusal with one renewal instead of a permanent park.
 	if !auth_ok { bridge_metrics_connect_result(BRIDGE_ID_UNKNOWN, "auth_failed"); bridge_ws_auth_error(client, auth_err, json_bool(hello_text, BRIDGE_HELLO_REFRESH_ON_INVALID)); return }
+	old_db_owner := budget.db_owner_push(bridge_auth.user_id)
+	defer budget.db_owner_restore(old_db_owner)
 	admitted_bridge, found, lookup_err := iface.bridge_get_bridge(h.bridges.repo, bridge_auth.bridge_id)
 	if !found { bridge_metrics_connect_result(BRIDGE_ID_UNKNOWN, "auth_failed"); _ = write_ws_text_frame(client, bridge_ws_error_payload(lookup_err.message)); return }
 	defer domain.bridge_destroy(&admitted_bridge)
@@ -2098,6 +2103,8 @@ bridge_ws_runtime_loop :: proc(
 	artifact_wire: channelvault.Artifact_Wire
 	defer channelvault.artifact_wire_clear(&artifact_wire)
 	connection := (^project_service.Bridge_Runtime_Connection)(reader.control_context)
+	old_db_owner := budget.db_owner_push(connection.owner_id if connection != nil else "")
+	defer budget.db_owner_restore(old_db_owner)
 	last_frame := time.tick_now()
 	next_revalidate := time.tick_add(time.tick_now(), bridge_ws_revalidate_interval)
 	for {

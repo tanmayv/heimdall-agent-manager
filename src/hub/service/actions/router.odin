@@ -15,6 +15,7 @@ import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import delivery "odin_test:hub/service/delivery"
 import placement "odin_test:hub/service/placement"
+import budget "odin_test:lib/budget"
 
 Effect :: struct {kind: string, plan: proc(r:^Router, action:domain.Action, run:domain.Action_Run, exclude:[]string) -> Plan}
 EFFECTS := [?]Effect{prompt_effect}
@@ -357,7 +358,7 @@ drain_due :: proc(r:^Router,hints:[]Resume_Hint=nil) {
   iface.unit_of_work_rollback(&uow)
   if err.code==.None && found && string(run.owner_user_id)==hint.owner && run.state==domain.ACTION_RUN_DEFERRED {
    seen[strings.clone(run.run_id)]=true
-   drain_run(r,run.run_id,true,hint.not_before,&prepared)
+   drain_run(r,run.run_id,true,hint.not_before,&prepared,hint.owner)
   }
  }
  now:=platform.clock_now(r.clock)
@@ -369,7 +370,7 @@ drain_due :: proc(r:^Router,hints:[]Resume_Hint=nil) {
  for row in rows {
   if seen[row.run_id] do continue
   seen[strings.clone(row.run_id)]=true
-  drain_run(r,row.run_id,false,"",&prepared)
+  drain_run(r,row.run_id,false,"",&prepared,string(row.owner_user_id))
  }
  route_groups(r,prepared[:])
  if r.support.get!=nil && r.support.get(r.support.ctx)==2 {
@@ -394,7 +395,9 @@ drain_due :: proc(r:^Router,hints:[]Resume_Hint=nil) {
   }
  }
 }
-drain_run :: proc(r:^Router,id:string,hinted:bool,hint_deadline:string="",prepared:^[dynamic]Prepared_Run=nil) {
+drain_run :: proc(r:^Router,id:string,hinted:bool,hint_deadline:string="",prepared:^[dynamic]Prepared_Run=nil,owner:string="") {
+ old_db_owner:=budget.db_owner_push(owner)
+ defer budget.db_owner_restore(old_db_owner)
  uow,ok,_:=iface.unit_of_work_begin(r.factory)
  if !ok do return
  defer if uow.ctx!=nil do iface.unit_of_work_rollback(&uow)

@@ -44,7 +44,11 @@ BUDGET_ROUTE_PREVIEW_ORIGIN :: "preview-origin"
 
 // budget_request_begin opens the scope for one request on this thread.
 budget_request_begin :: proc(c: ^budgets.Catalog, req: Request, long_lived := false) {
-	if c == nil do return
+	if c == nil {
+		// Lock scheduling still needs HTTP dispatch labelled anonymous.
+		budget.scope_begin(nil, "", long_lived)
+		return
+	}
 	client_ip := device_auth.resolve_client_ip(req.remote_addr, header_value(req.headers, "X-Forwarded-For"), c.trusted_cidrs)
 	budget.scope_begin(c, client_ip, long_lived)
 }
@@ -144,10 +148,11 @@ budget_charge_owner :: proc(ctx: contracts.Auth_Context, req: Request) -> (bool,
 	if !s.active do return true, {}
 	s.auth_attempted = true
 	c := (^budgets.Catalog)(s.ctx)
-	if c == nil || ctx.user_id == "" || s.owner_charged do return true, {}
+	if ctx.user_id == "" || s.owner_charged do return true, {}
 	actor := budget_actor(ctx)
 	if actor == .System do return true, {}
 	budget.scope_set_owner(ctx.user_id, actor)
+	if c == nil do return true, {}
 	class := s.class
 	if class == .Unset do class = budget_default_class(req.method)
 	// Public and exempt routes are not charged to the owner; public ones pay
