@@ -85,7 +85,7 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
         session_id: focus.session_id, device_id: focus.device_id, epoch: focus.epoch,
       }, { keepalive: true });
     },
-    async connect(focus, opus) {
+    async connect(focus, opus, signal) {
       const { ticket } = await cookieMutation('/me/ws-ticket', 'POST');
       if (!ticket) throw new Error('Could not attach voice socket.');
       const url = new URL(await authenticatedStreamUrl('/api/v1/voice/sessions/' + encodeURIComponent(focus.session_id)));
@@ -93,6 +93,7 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       url.searchParams.set('epoch', String(focus.epoch));
       url.searchParams.set('ticket', ticket);
       if (opus) url.searchParams.set('ogg_opus', '1');
+      signal.throwIfAborted();
       return new WebSocket(url);
     },
     capture: openCapture,
@@ -163,9 +164,19 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
   const snapshot = useSyncExternalStore(manager.subscribe, manager.snapshot);
   useEffect(() => {
     const unsubscribe = observeAssistantOutput(manager.observe);
-    const detach = () => manager.destroy();
-    window.addEventListener('pagehide', detach);
-    return () => { unsubscribe(); window.removeEventListener('pagehide', detach); detach(); };
+    const visibility = () => manager.setForeground(document.visibilityState !== 'hidden');
+    const hide = () => manager.setForeground(false);
+    visibility();
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', hide);
+    window.addEventListener('pageshow', visibility);
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pagehide', hide);
+      window.removeEventListener('pageshow', visibility);
+      manager.destroy();
+    };
   }, [manager]);
   const conversationId = snapshot.active?.target.conversationId;
   return <CallContext.Provider value={manager}>

@@ -43,17 +43,11 @@ realtime_fake_frame :: proc(socket: net.TCP_Socket, body: []byte) -> string {
 	return string(body[:n])
 }
 
-realtime_fake_server :: proc(data: rawptr) {
-	fake := (^Realtime_Fake)(data)
-	_ = net.set_option(fake.listener, .Receive_Timeout, 3*time.Second)
-	socket, _, accept_err := net.accept_tcp(fake.listener)
-	if accept_err != nil do return
-	defer net.close(socket)
-	_ = net.set_option(socket, .Receive_Timeout, 3*time.Second)
+speech_fake_upgrade :: proc(socket: net.TCP_Socket) -> (string, bool) {
 	request: [8192]byte
 	n := 0
 	for n < len(request) {
-		if !realtime_fake_exact(socket, request[n:n+1]) do return
+		if !realtime_fake_exact(socket, request[n:n+1]) do return "", false
 		n += 1
 		if n >= 4 && string(request[n-4:n]) == "\r\n\r\n" do break
 	}
@@ -64,10 +58,7 @@ realtime_fake_server :: proc(data: rawptr) {
 			key = strings.trim_space(line[colon+1:])
 		}
 	}
-	if key == "" do return
-	fake.upgrade = strings.contains(head, "GET /v1/realtime?") && strings.contains(head, "intent=transcription")
-	fake.credentials = (strings.contains(head, "key=a%20b") || strings.contains(head, "key=a+b")) &&
-		strings.contains(head, "X-Test-Key: sealed-fixture")
+	if key == "" do return "", false
 	state: sha1.Context
 	sha1.init(&state)
 	accept := strings.concatenate({key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"}, context.temp_allocator)
@@ -76,7 +67,22 @@ realtime_fake_server :: proc(data: rawptr) {
 	sha1.final(&state, digest[:])
 	reply := fmt.tprintf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
 		base64.encode(digest[:], allocator = context.temp_allocator))
-	if _, err := net.send_tcp(socket, transmute([]byte)reply); err != nil do return
+	if _, err := net.send_tcp(socket, transmute([]byte)reply); err != nil do return "", false
+	return head, true
+}
+
+realtime_fake_server :: proc(data: rawptr) {
+	fake := (^Realtime_Fake)(data)
+	_ = net.set_option(fake.listener, .Receive_Timeout, 3*time.Second)
+	socket, _, accept_err := net.accept_tcp(fake.listener)
+	if accept_err != nil do return
+	defer net.close(socket)
+	_ = net.set_option(socket, .Receive_Timeout, 3*time.Second)
+	head, upgraded := speech_fake_upgrade(socket)
+	if !upgraded do return
+	fake.upgrade = strings.contains(head, "GET /v1/realtime?") && strings.contains(head, "intent=transcription")
+	fake.credentials = (strings.contains(head, "key=a%20b") || strings.contains(head, "key=a+b")) &&
+		strings.contains(head, "X-Test-Key: sealed-fixture")
 	frame: [4096]byte
 	config := realtime_fake_frame(socket, frame[:])
 	fake.configured = strings.contains(config, `"type":"session.update"`) && strings.contains(config, `"model":"fake-stt"`) &&

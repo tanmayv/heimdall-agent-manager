@@ -91,6 +91,11 @@ health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, err: Speech_Er
 	req, re := provider_request(p, .GET, {"models"}, cancel)
 	if re != "" do return 0, re
 	req.max_response_bytes = 1024*1024
+	if p.config.protocol == "elevenlabs-stream-input" {
+		models: json.Array
+		meta, err_http := httpc.send_json(req, &models, context.temp_allocator)
+		return meta.status, result_error(meta.status, err_http)
+	}
 	models: json.Object
 	meta, err_http := httpc.send_json(req, &models, context.temp_allocator)
 	if e := result_error(meta.status, err_http); e != "" do return meta.status, e
@@ -192,6 +197,7 @@ Synthesis :: struct {
 
 speak :: proc(p: Provider, text: string, settings: Settings = {}, format: Synthesis_Format = .PCM,
               consume: httpc.Body_Consumer = nil, userdata: rawptr = nil) -> (Synthesis, Meter, Speech_Error) {
+	if p.config.protocol == "elevenlabs-stream-input" do return elevenlabs_speak(p, text, settings, format, consume, userdata)
 	if p.config.protocol != "openai-speech" do return {}, {}, "voice_unsupported_protocol"
 	req, err := provider_request(p, .POST, {"audio", "speech"}, settings.cancel)
 	if err != "" do return {}, {}, err

@@ -5,6 +5,7 @@ import type { CallTarget } from '../../services/voice/CallManager';
 
 const states = { waking: 'Waking', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', paused: 'Paused' };
 const button = 'window-no-drag rounded-md px-2 py-1 font-medium hover:bg-neutral-soft focus-visible:shadow-focus';
+const tap = " min-h-10 shrink-0 sm:min-h-0";
 const hangup = 'rounded-md bg-danger-soft px-2 py-1 font-medium text-danger hover:opacity-80 focus-visible:shadow-focus';
 
 export function CallButton({ target, disabledReason }: { target: CallTarget; disabledReason?: string }) {
@@ -19,7 +20,7 @@ export function CallButton({ target, disabledReason }: { target: CallTarget; dis
       !profile.currentData.stt_provider_id || !profile.currentData.tts_provider_id ? 'Choose speech providers in Settings → Voice.' : '');
   return <button type="button" aria-label={reason ? 'Call unavailable. ' + reason : 'Call ' + target.name}
     aria-disabled={Boolean(reason)} title={reason || 'Call ' + target.name} data-debug-id="conversation-call-btn"
-    className={button + ' shrink-0 text-muted aria-disabled:opacity-50'}
+    className={button + tap + ' min-w-10 text-muted aria-disabled:opacity-50'}
     onClick={() => { if (!reason && profile.currentData) void manager.start(target, profile.currentData); }}>
     <Icon name="phone" size={15} />
   </button>;
@@ -54,7 +55,7 @@ function Waveform({ analyser, running }: { analyser?: AnalyserNode; running: boo
     draw();
     return () => cancelAnimationFrame(frame);
   }, [analyser, running]);
-  return <canvas ref={canvas} width={168} height={30} className="h-[22px] w-[110px] text-accent sm:w-[168px]"
+  return <canvas ref={canvas} width={168} height={30} className="h-[22px] w-[clamp(24px,18vw,110px)] min-w-0 flex-1 text-accent sm:w-[168px] sm:flex-none"
     aria-hidden="true" data-debug-id="voice-playback-waveform" />;
 }
 
@@ -69,10 +70,12 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
     {here && <div className="flex items-center gap-2">
       <Icon name="phone" size={15} className="shrink-0 text-accent" />
       <span className="font-medium text-primary" data-debug-id="voice-call-phase">{states[active.state]}</span>
-      <Waveform analyser={active.analyser} running={active.state === 'speaking'} />
+      {active.state === 'paused'
+        ? <button type="button" className={button + tap} onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn">Resume</button>
+        : <Waveform analyser={active.analyser} running={active.state === 'speaking'} />}
       <div className="ml-auto flex items-center gap-1">
-        <button type="button" aria-pressed={active.muted} className={button} onClick={manager.toggleMute} data-debug-id="voice-call-mute-btn">{active.muted ? 'Unmute' : 'Mute'}</button>
-        <button type="button" className={hangup} onClick={manager.hangup} data-debug-id="voice-call-hangup-btn">Hang up</button>
+        <button type="button" aria-pressed={active.muted} className={button + tap} onClick={manager.toggleMute} data-debug-id="voice-call-mute-btn">{active.muted ? 'Unmute' : 'Mute'}</button>
+        <button type="button" className={hangup + tap} onClick={manager.hangup} data-debug-id="voice-call-hangup-btn">Hang up</button>
       </div>
     </div>}
     {active?.caption && here && <p role="status" className="mt-1 break-words text-muted" data-debug-id="voice-call-caption">{active.caption}</p>}
@@ -101,16 +104,16 @@ export function CallIndicator({ compact = false }: { compact?: boolean }) {
   }, [since]);
   if (!manager || !active) return null;
   return <div data-debug-id="voice-status-indicator" className="flex min-w-0 items-center rounded-md bg-accent/10 text-[11px] text-primary">
-    <a href={active.target.href} className={button + ' inline-flex min-w-0 items-center gap-1.5'} data-debug-id="voice-status-return-link"
+    <a href={active.target.href} className={button + ' inline-flex min-h-10 min-w-0 items-center gap-1 sm:min-h-0 sm:gap-1.5'} data-debug-id="voice-status-return-link"
       title={'Return to ' + active.target.name + ' · ' + states[active.state]}>
       <Icon name="phone" size={13} className="shrink-0 text-accent" />
-      {!compact && <span className="max-w-[15ch] truncate font-semibold">{active.target.name}</span>}
+      <span className={(compact ? 'max-w-[7ch]' : 'max-w-[15ch]') + ' truncate font-semibold'}>{active.target.name}</span>
       <time className="tabular-nums">{formatDuration(now - active.since)}</time>
-      {!compact && <span className="text-muted">{states[active.state]}</span>}
+      <span className="truncate text-muted">{states[active.state]}</span>
     </a>
-    <button type="button" className={button} aria-pressed={active.muted} onClick={manager.toggleMute}
+    <button type="button" className={button + tap} aria-pressed={active.muted} onClick={manager.toggleMute}
       data-debug-id="voice-status-mute-btn">{active.muted ? 'Unmute' : 'Mute'}</button>
-    <button type="button" className={hangup} onClick={manager.hangup} data-debug-id="voice-status-hangup-btn">Hang up</button>
+    <button type="button" className={hangup + tap} onClick={manager.hangup} data-debug-id="voice-status-hangup-btn">Hang up</button>
   </div>;
 }
 

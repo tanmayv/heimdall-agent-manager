@@ -632,7 +632,7 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		done, err := job.done, job.error
 		if !cancelled && len(job.audio) != 0 {
 			if !job.started {
-				job.started = bridge_voice_control(entry, {type = "tts.segment", turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id})
+				job.started = bridge_voice_control(entry, {type = "tts.segment", turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id, text = job.text})
 			}
 			if job.started {
 				n := min(len(job.audio), c.VOICE_AUDIO_BYTES)

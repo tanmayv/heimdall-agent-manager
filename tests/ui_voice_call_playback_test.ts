@@ -267,3 +267,52 @@ for (const scenario of ['delayed acquisition', 'paused socket', 'connecting sock
     assert.deepEqual(opened, scenario === 'delayed acquisition' ? [other.agentId] : [target.agentId, other.agentId]);
   });
 }
+
+test('backgrounding aborts an in-flight attachment and its late socket cannot replace the resumed call', async t => {
+  const pending = deferred<WebSocket>();
+  const firstStarted = deferred<AbortSignal>();
+  const resumed = deferred<void>();
+  const focus = { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' };
+  const makeSocket = () => ({
+    onmessage: null as null | ((event: { data: string }) => void),
+    closes: 0,
+    close() { this.closes++; },
+  });
+  const first = makeSocket();
+  const second = makeSocket();
+  let captures = 0;
+  let attempts = 0;
+  const manager = new CallManager({
+    deviceId: 'tab',
+    async acquire() { return { conflict: false, focus }; },
+    async connect(selected, _opus, signal) {
+      assert.deepEqual(selected, focus);
+      if (++attempts === 1) { firstStarted.resolve(signal); return pending.promise; }
+      resumed.resolve();
+      return second as unknown as WebSocket;
+    },
+    async capture() { captures++; return { close() {}, mute() {} }; },
+    playback: playbackStub,
+    async supportsOpus() { return false; },
+  } as CallEnvironment);
+  t.after(() => manager.destroy());
+  const start = manager.start(target, profile);
+  const signal = await firstStarted.promise;
+  manager.setForeground(false);
+  assert.equal(signal.aborted, true);
+  assert.equal(manager.snapshot().active?.state, 'paused');
+  assert.equal(attempts, 1);
+  manager.setForeground(true);
+  await resumed.promise;
+  await setImmediate();
+  pending.resolve(first as unknown as WebSocket);
+  await start;
+  assert.equal(first.closes, 1);
+  assert.equal(first.onmessage, null);
+  assert.equal(second.closes, 0);
+  for (const event of [{ type: 'voice_status', phase: 'ready' }, { type: 'voice_codec', codec: 'pcm16' }]) {
+    second.onmessage?.({ data: JSON.stringify(event) });
+  }
+  assert.equal(captures, 1);
+  assert.equal(manager.snapshot().active?.state, 'listening');
+});

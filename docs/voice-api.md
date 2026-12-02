@@ -15,7 +15,7 @@ All routes below are under `/api/v1/voice` and require a user session. Providers
 | `PUT /profile` | Create or replace the profile. |
 | `DELETE /profile` | Remove the profile. |
 
-Provider responses contain `id`, `owner_user_id`, `config`, credential binding metadata, and timestamps. The `config` object can be sent back as the body of a provider write. A provider write accepts `name`, `kind` (`stt` or `tts`), `protocol` and `location`. Protocols are `openai-transcriptions`, `openai-realtime-transcription` (STT), and `openai-speech` and `elevenlabs-stream-input` (TTS). Runtime support and connection tests are separate from this registry.
+Provider responses contain `id`, `owner_user_id`, `config`, credential binding metadata, and timestamps. The `config` object can be sent back as the body of a provider write. A provider write accepts `name`, `kind` (`stt` or `tts`), `protocol` and `location`. Protocols are `openai-transcriptions`, `openai-realtime-transcription` (STT), and `openai-speech` and `elevenlabs-stream-input` (TTS). Runtime support and connection tests are separate from this registry. For ElevenLabs, use an HTTPS engine URL, `base_path: "/v1"`, `auth_style: "header"`, and `auth_name: "xi-api-key"`. Put the key in the sealed API-key field. The adapter connects to `/text-to-speech/{voice}/stream-input`, requests PCM24 for live calls and Ogg Opus for collected notes, and uses `/models` for health checks.
 
 | Location kind | Fields |
 | --- | --- |
@@ -158,6 +158,13 @@ use the existing agent turn cancellation route with the observed
 both in the ACP dispatcher before sending native cancellation. A stale
 handle does not cancel a newer turn. A completed reply may still have
 queued audio, so barge-in only cancels its playback and TTS.
+
+With `interrupt_policy: "queue"`, the browser does not duck, clear, or cancel
+the current answer when it detects speech. It sends confirmed spoken
+transcripts in order after the preceding turn and its playback finish.
+Backgrounding closes the voice attachment, stops capture/playback, and drops
+unsent speech. Foregrounding resumes the same call within the two-minute
+device-loss grace. See the [mobile checklist](voice/mobile-call-checklist.md).
 
 The Hub routes `voice_open`, `voice_data`, and `voice_close` on existing
 authenticated bridge connections. Audio frames on that hop use base64. The
