@@ -41,6 +41,8 @@ import taskchain_service "odin_test:hub/service/taskchain"
 import taskv2 "odin_test:hub/service/taskv2"
 import user_service "odin_test:hub/service/user"
 import billing_service "odin_test:hub/service/billing"
+import budgets_service "odin_test:hub/service/budgets"
+import metrics "odin_test:lib/metrics"
 import vault_directory_service "odin_test:hub/service/vault_directory"
 import card_service "odin_test:hub/service/card"
 import retention_service "odin_test:hub/service/retention"
@@ -98,6 +100,8 @@ App_Graph :: struct {
 	sqlite_billing: sqlite.Billing_Repo_SQLite,
 	billing_repo: iface.Billing_Repository,
 	billing: billing_service.Service,
+	// Per-owner budgets (design Q0): registry, declarations, quota lookup.
+	budgets: budgets_service.Catalog,
 	billing_handlers: http.Billing_Handlers,
 	sqlite_users: sqlite.User_Repo_SQLite,
 	sqlite_sessions: sqlite.Session_Repo_SQLite,
@@ -365,6 +369,14 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	if billing_err.code != .None do return false, billing_err.message
 	graph.billing_repo = billing_repo
 	graph.billing = billing_service.Service{repo = &graph.billing_repo, clock = &graph.clock, config = billing_config}
+	// Budgets resolve quotas through the billing entitlement cache (section 8.3),
+	// and drop them whenever billing invalidates it.
+	budgets_service.catalog_init(&graph.budgets, billing_service.budget_limit_lookup(&graph.billing))
+	if ok, message := budgets_service.apply_settings(&graph.budgets, config.budgets_json); !ok do return false, strings.concatenate({"HEIMDALL_BUDGETS_JSON ", message})
+	graph.budgets.trusted_cidrs = config.forwarded_for_trusted_cidrs
+	budgets_service.metrics_init(&graph.budgets, metrics.global())
+	graph.billing.quotas_invalidated_ctx = &graph.budgets
+	graph.billing.on_quotas_invalidated = budgets_service.invalidate_quotas
 	graph.billing_handlers = http.Billing_Handlers{auth = &graph.auth, billing = &graph.billing, ui_origin = config.ui_origin}
 
 	graph.repos.apps = sqlite.new_app_repository(&graph.sqlite_apps, &graph.db)
@@ -830,6 +842,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.issue_handlers = http.Issue_Handlers{auth = &graph.auth, issues = &graph.issues, clock = &graph.clock}
 	graph.agent_action_handlers.cards = &graph.cards
 	graph.router = http.new_router()
+	graph.router.budgets = &graph.budgets
 	if config.mcp_oauth_spike {
 		mcp_service.init(&graph.mcp_spike)
 		graph.mcp_spike_handlers = {auth = &graph.auth, store = &graph.mcp_spike, origin = strings.trim_right(config.ui_origin, "/")}
@@ -884,6 +897,7 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	agent_service.tool_live_destroy(&graph.agents.tool_live)
 	device_auth_service.grant_store_free(&graph.device_auth_store)
 	billing_service.service_free(&graph.billing)
+	budgets_service.catalog_destroy(&graph.budgets)
 	sqlite.close_billing_repository(&graph.sqlite_billing)
 	sqlite.close(&graph.sqlite_bridge_commit.conn)
 	if graph.config.mcp_oauth_spike || graph.config.mcp_oauth_key_file != "" do mcp_service.free(&graph.mcp_spike)

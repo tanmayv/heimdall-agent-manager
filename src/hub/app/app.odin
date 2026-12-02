@@ -45,6 +45,7 @@ run :: proc(config: Hub_Config) -> (bool, string) {
 	bots.bots_runtime_reconcile(&graph.bots_runtime)
 	defer bots.bots_runtime_stop(&graph.bots_runtime)
 	// Private Prometheus endpoint, off unless --metrics-addr is set.
+	metrics_budget_source = &graph.budgets.reg
 	start_metrics_listener(metrics.global(), config.metrics_addr)
 	if config.ui_origin == "" do fmt.eprintln("ham-hub WARNING: --ui-origin is empty; CSRF protection is disabled")
 	served := http.serve(&graph.router, http.Server_Config{
