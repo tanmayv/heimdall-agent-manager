@@ -68,6 +68,8 @@ Endpoints :: struct {
 	out_mu:       sync.Mutex,
 	out:          [dynamic]Out_Item,
 	out_bytes:    int,
+	out_ready:    proc(rawptr), // non-blocking, called under out_mu on empty -> nonempty
+	out_ready_ctx: rawptr,
 	stats:        Endpoint_Stats, // under out_mu
 	dial:         Dial_Proc,
 	dial_ctx:     rawptr,
@@ -104,6 +106,12 @@ endpoints_init :: proc(e: ^Endpoints, dial: Dial_Proc, dial_ctx: rawptr) {
 	e.out = make([dynamic]Out_Item, heap)
 	e.dial, e.dial_ctx = dial, dial_ctx
 	e.open_timeout = OPEN_TIMEOUT
+}
+
+// Clear the hook before releasing its context. Holding out_mu fences callbacks still in flight.
+endpoints_set_out_ready :: proc(e: ^Endpoints, ready: proc(rawptr), ctx: rawptr = nil) {
+	sync.mutex_guard(&e.out_mu)
+	e.out_ready, e.out_ready_ctx = ready, ctx
 }
 
 // endpoints_hub_connected marks that a Hub connection now carries streams. Until it is called, and
@@ -554,9 +562,11 @@ push_data :: proc(e: ^Endpoints, id: string, payload: []byte) {
 @(private)
 push :: proc(e: ^Endpoints, binary: bool, bytes: []byte) {
 	sync.mutex_guard(&e.out_mu)
+	was_empty := len(e.out) == 0
 	append(&e.out, Out_Item{binary, bytes})
 	e.out_bytes += len(bytes)
 	e.stats.max_outbox = max(e.stats.max_outbox, e.out_bytes)
+	if was_empty && e.out_ready != nil do e.out_ready(e.out_ready_ctx)
 }
 
 @(private)

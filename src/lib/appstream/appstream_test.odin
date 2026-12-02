@@ -294,8 +294,8 @@ test_app_stream_run_caps :: proc(t: ^testing.T) {
 	defer harness_stop(&h)
 	window := contracts.APP_STREAM_WINDOW_BYTES
 	sync.lock(&h.relay.mu)
-	h.relay.run_streams = 3
 	h.relay.run_in_flight = 2 * window + 2 * 64 * 1024 // room for one full stream and one of 64 KiB
+	h.relay.run_streams = h.relay.run_in_flight / (2 * contracts.APP_STREAM_MIN_WINDOW_BYTES) + 1
 	sync.unlock(&h.relay.mu)
 
 	Client :: struct {c: net.TCP_Socket, ok: bool}
@@ -369,6 +369,59 @@ recorder_relay :: proc(r: ^Relay, rec: ^Recorder) {
 data_frame :: proc(id: string, n: int) -> []byte {
 	payload := make([]byte, n, context.temp_allocator)
 	return contracts.app_stream_data_encode(id, payload, context.temp_allocator)
+}
+
+@(test)
+test_app_stream_max_window_leaves_credit_for_all_slots :: proc(t: ^testing.T) {
+	rec := Recorder{target = "B"}
+	rec.frames = make([dynamic]string, runtime.heap_allocator())
+	defer {
+		for line in rec.frames do delete(line, runtime.heap_allocator())
+		delete(rec.frames)
+	}
+	r: Relay
+	recorder_relay(&r, &rec)
+	defer {
+		relay_bridge_gone(&r, "B", 1)
+		delete(r.ends)
+		delete(r.runs)
+	}
+	first := 0
+	for i in 1 ..= contracts.APP_STREAM_MAX_PER_RUN {
+		open := contracts.app_stream_control_encode({
+			type = contracts.APP_STREAM_OPEN_FRAME,
+			stream_id = fmt.tprintf("o%d", i),
+			run_id = "run_one",
+			service = "api",
+			generation = 1,
+		}, context.temp_allocator)
+		testing.expect(t, relay_handle_text(&r, "A", 1, open))
+		usage := relay_run_usage(&r, "run_one")
+		if i == 1 do first = usage.reserved
+		testing.expect_value(t, usage.streams, i)
+		testing.expect(t, usage.reserved <= contracts.APP_STREAM_RUN_IN_FLIGHT_BYTES)
+	}
+	testing.expect_value(t, first, 2 * contracts.APP_STREAM_WINDOW_BYTES)
+	testing.expect_value(t, relay_stats(&r).refused, 0)
+}
+
+@(test)
+test_app_stream_outbox_wakes_again_after_drain :: proc(t: ^testing.T) {
+	e: Endpoints
+	endpoints_init(&e, nil, nil)
+	defer delete(e.streams)
+	defer delete(e.out)
+	defer endpoints_abort_all(&e, "test")
+	wakes := 0
+	endpoints_set_out_ready(&e, proc(ctx: rawptr) { (^int)(ctx)^ += 1 }, &wakes)
+	defer endpoints_set_out_ready(&e, nil)
+	close := contracts.App_Stream_Control_Wire{type = contracts.APP_STREAM_CLOSE_FRAME, stream_id = "o1", reason = contracts.APP_STREAM_DONE}
+	push_control(&e, close)
+	push_control(&e, close)
+	testing.expect_value(t, wakes, 1)
+	testing.expect(t, !endpoints_drain(&e, 4096, proc(_: rawptr, _: bool, _: []byte) -> bool { return true }, nil))
+	push_control(&e, close)
+	testing.expect_value(t, wakes, 2)
 }
 
 // The relay forwards without holding anything back, counts what each end has not had credited and
@@ -503,6 +556,9 @@ test_app_stream_wire :: proc(t: ^testing.T) {
 	frame := contracts.app_stream_data_encode("o12", transmute([]byte)string("payload"), context.temp_allocator)
 	id, payload, ok := contracts.app_stream_data_decode(frame)
 	testing.expect(t, ok && id == "o12" && string(payload) == "payload", "data round trip")
+	long_id := strings.repeat("o", contracts.APP_STREAM_ID_MAX_BYTES, context.temp_allocator)
+	largest := data_frame(long_id, contracts.APP_STREAM_MAX_DATA_BYTES)
+	testing.expect_value(t, len(largest), contracts.APP_STREAM_HUB_TO_BRIDGE_BYTES)
 	testing.expect(t, contracts.app_stream_data_encode("o1", make([]byte, contracts.APP_STREAM_MAX_DATA_BYTES + 1, context.temp_allocator)) == nil, "oversized payload refused")
 	testing.expect(t, contracts.app_stream_data_encode("o 1", transmute([]byte)string("x")) == nil, "invalid id refused")
 	text := contracts.app_stream_control_encode({type = contracts.APP_STREAM_OPEN_FRAME, stream_id = "o1", run_id = "run_1", service = "api", generation = 4}, context.temp_allocator)

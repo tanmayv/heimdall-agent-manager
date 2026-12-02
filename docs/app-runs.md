@@ -119,8 +119,9 @@ keeps no buffer for a stream; it forwards and counts.
 - **Frames.** Control frames are JSON text: `app_stream_open` (bridge → Hub: run, service, the generation its
   snapshot holds), `app_stream_connect` (Hub → the service's bridge), `app_stream_opened`, `app_stream_window`
   (credit), `app_stream_eof` (one direction finished: half close) and `app_stream_close` (with a reason). Data are
-  binary frames of kind `0x05` in the session-frame layout, at most 8 KiB each. Stream ids are chosen by each end and
-  scoped by the Hub to the bridge's connection, so ids from another bridge or an earlier connection never match.
+  binary frames of kind `0x05` in the session-frame layout. At most 10,028 bytes of data fit inside the existing
+  10,096-byte binary envelope even with the longest stream ID. Stream IDs are chosen by each end and scoped by
+  the Hub to the bridge's connection, so IDs from another bridge or an earlier connection never match.
 - **Authorization, on every open.** The run is looked up under the owner of the asking bridge (another owner's run
   is `run_not_found`). It must be starting, running or degraded (`run_not_running`). The asking bridge must run a
   process of the run, or of a starting or running script of the same environment and version (`not_in_run`), and one
@@ -131,14 +132,14 @@ keeps no buffer for a stream; it forwards and counts.
   process of the run whose session is that generation (`stale_generation` otherwise, so a restart between the Hub's
   check and the dial never reaches the successor), on loopback, on the port its own session records; the Hub never
   names a port (`service_gone`, `connect_failed`).
-- **Flow control.** Each direction has a credit window of 256 KiB. A sender sends only within the credit the other
+- **Flow control.** Each direction has a credit window of up to 512 KiB. A sender sends only within the credit the other
   end granted; the receiver grants it back once the bytes are written to its local socket. The Hub checks every data
   frame against the window and closes a stream that exceeds it (`window_exceeded`); so does a bridge. A slow reader
   therefore holds at most one window in its bridge and at most one window in flight at the Hub, per direction.
-- **Caps per run:** at most 256 open streams (`run_streams_cap`) and 64 MiB of granted windows (`run_bytes_cap`);
-  near the byte cap a stream gets a smaller window, at least 16 KiB, and below that it is refused. An open the
-  Hub does not answer within 3 s ends with `open_timeout`, and the program's connection is reset (see "When the Hub
-  is away" below).
+- **Caps per run.** At most 256 open streams (`run_streams_cap`) and 64 MiB of granted windows
+  across both directions (`run_bytes_cap`). The Hub keeps 16 KiB per direction available for each unused stream
+  slot, so larger windows on early streams cannot exhaust the budget for later streams. An open the Hub does not
+  answer within 3 s ends with `open_timeout` and resets the program's connection (see "When the Hub is away" below).
 - **Closing.** A finished direction is a half close: the other side's answer still arrives. A refused or failed
   stream resets the program's connection (it sees a reset, not a clean end), with the reason in the bridge's log.
   A bridge that disconnects ends its streams (`hub_disconnected` on the bridge, `bridge_offline` to the other end),
@@ -151,29 +152,41 @@ keeps no buffer for a stream; it forwards and counts.
   bounded by the windows, but a bridge whose socket is backed up delays everything else the other bridge sends to
   the Hub meanwhile (its terminals and command results too), until that write completes or fails. A per-stream queue at the Hub would remove this; it is not part of B2.
 - **Metrics:** stream frames are counted in `bridge_ws_frames` with kind `app_stream`, both directions.
-- **Cadence.** While streams carried bytes in the last 2 s a bridge's Hub loop turns every 1 ms; after that it turns
-  every 25 ms, so the first bytes after a quiet period may wait up to that long.
-- **Measured** in one process on loopback (`test_app_stream_load`: the real relay and bridge endpoints, no network or
-  WebSocket): one stream 310–335 MiB/s across runs (direct 2.7 GiB/s); a 64-byte round trip adds about 0.7 ms at p50 (p99 1.1 ms),
-  mostly the test pumps' polling; 100 parallel connections each echoing 2 MiB finish in 0.65 s (307 MiB/s in
-  total), never with more than one window unacknowledged at the Hub.
-- **Measured on two machines** (R2: a test Hub and bridge on one machine, a second bridge on another, 1 GbE LAN
-  with 0.26 ms ping; a client on the first reads a service on the second through its listener): one stream
-  52–58 MiB/s (the same link directly: 112 MiB/s); a 64-byte round trip p50 4.3 ms, p99 4.6 ms (directly 0.10 ms);
-  connect and first answer p50 7.8 ms (directly 0.4 ms); 100 parallel connections each echoing 2 MiB in 3.7 s,
-  54 MiB/s in total, no errors (directly 1.8 s). Streams between the same two bridges share that rate, and no process
-  is busy (Hub about 40% of a core, bridges 20–35%): the ceiling is the relay's pacing (8 KiB data frames, the
-  256 KiB window per round trip, the loop cadence), not the CPU or the network. Good for web pages, APIs and
-  database queries; bulk transfers between machines run at about half of a gigabit link.
-- **When the Hub is away.** A remote-need listener stays open, but while its bridge has no Hub connection every
-  connection to it is reset at once (the bridge logs `no Hub connection`), and nothing is queued for the Hub; streams
-  open when the connection drops are reset too (`hub_disconnected`). When the bridge connects again, new
-  connections through the same listener work, with nothing to restart. A connection the bridge believes is up but
-  the Hub does not answer is reset when its open is not answered within 3 s (`open_timeout`). That bound is two
-  round trips through the Hub and a loopback dial on the service's bridge (7.8 ms p50 on the R2 LAN, well under a
-  second on a slow WAN even with the 25 ms idle loop turns and one 1 s SYN retry against a full accept backlog),
-  with room to spare, and below common client timeouts (5 s in R2), so the program sees a reset rather than its own
-  timeout. Calls on one machine (direct ports) are unaffected.
+- **Cadence.** On Unix, data arriving on the Hub socket or a frame entering an empty app-stream outbox wakes the
+  bridge's Hub loop. It still has a 25 ms idle deadline to service other queues and timers. A busy app stream does
+  not sleep between full batches, but every turn gives the other drains a chance to run. Windows retains the
+  timed cadence (1 ms for recent stream traffic, 25 ms while idle).
+
+### Relay performance
+
+C3 compared the C1 baseline with larger frames and windows plus readiness-based wakes on Unix. Loopback is
+`test_app_stream_load`, which uses the real relay and endpoints but not the Bridge runtime loop or WebSockets.
+LAN is the R2 bench app on riverwood → Hub on riverwood → dawnstar over 1 GbE, using isolated Hub and Bridge
+processes.
+
+| Relay measurement | Loopback before | Loopback after | LAN before | LAN after |
+| --- | ---: | ---: | ---: | ---: |
+| Single stream, 256 MiB | 319 MiB/s | 574 MiB/s | 59.1 MiB/s | 111.4 MiB/s |
+| Warm 64 B RTT, p50 / p99 | 0.782 / 1.064 ms | 0.786 / 1.060 ms | 3.55 / 4.51 ms | 0.75 / 0.99 ms |
+| 100 parallel streams, 2 MiB echoed each | 0.59 s (341 MiB/s per direction) | 0.71 s (281 MiB/s) | 3.02 s (66.2 MiB/s) | 3.52 s (56.8 MiB/s) |
+| Quiet connect + first answer, p50 | 1.65 ms | 1.57 ms | 32.21 ms | 3.97 ms |
+
+Quiet means no active streams in the loopback harness (30 samples) and a gap of at least 2.13 s between
+requests on the LAN (12 samples), which exceeds the original two-second busy period. The LAN single-stream
+result is 1.88× the baseline and near R2's 112 MiB/s direct transfer. All 100 echo connections completed in both
+cases, but aggregate throughput in that scenario fell in this comparison. Idle Bridge CPU over 15 seconds was
+0.33% → 0.27% of one core on riverwood and 0.53% → 0.60% on dawnstar, a change of one scheduler accounting
+tick in either direction.
+
+### When the Hub is away
+
+A remote-need listener stays open, but while its bridge has no Hub connection every connection to it is reset
+at once (the bridge logs `no Hub connection`), and nothing is queued for the Hub. Streams open when the connection
+drops are reset too (`hub_disconnected`). When the bridge connects again, new connections through the same listener
+work, with nothing to restart. If the bridge believes the Hub connection is up but an open goes unanswered for
+3 s, it resets the stream (`open_timeout`). That leaves room for two round trips through the Hub and a loopback
+dial on the service's bridge, and stays below common client timeouts (5 s in R2). Calls on one machine (direct
+ports) are unaffected.
 
 ## Scripts
 

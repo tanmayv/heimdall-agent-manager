@@ -18,8 +18,7 @@ import "core:strings"
 //
 // Data travels as WebSocket BINARY frames in the pty_wire session-frame layout with kind
 // APP_STREAM_WIRE_KIND_DATA, the stream id in the session-id slot and at most
-// APP_STREAM_MAX_DATA_BYTES of payload, which fits both per-message caps (bridge to Hub 12 KiB,
-// Hub to bridge BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES + 4096) without the text chunker.
+// APP_STREAM_MAX_DATA_BYTES of payload, which fits both per-message caps without the text chunker.
 // Control frames are small JSON text frames.
 //
 // Flow control is a credit window per direction, end to end: a sender may have at most `window`
@@ -40,11 +39,14 @@ APP_STREAM_WINDOW_FRAME :: "app_stream_window" // either way: credit returned
 APP_STREAM_EOF_FRAME :: "app_stream_eof" // either way: the sender's local side will send no more
 APP_STREAM_CLOSE_FRAME :: "app_stream_close" // either way: the stream is over (reason)
 
-APP_STREAM_MAX_DATA_BYTES :: 8 * 1024
 APP_STREAM_MAX_CONTROL_BYTES :: 1024
 APP_STREAM_ID_MAX_BYTES :: 64
+// Keep the entire frame inside the existing binary envelope, including the longest stream id.
+APP_STREAM_HUB_TO_BRIDGE_BYTES :: BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES + 4096
+APP_STREAM_MAX_DATA_BYTES :: APP_STREAM_HUB_TO_BRIDGE_BYTES - PTY_WIRE_SESSION_HEADER_BYTES - APP_STREAM_ID_MAX_BYTES
+#assert(APP_STREAM_HUB_TO_BRIDGE_BYTES <= 12 * 1024)
 // Per-direction window. Throughput of one stream is at most window / round trip.
-APP_STREAM_WINDOW_BYTES :: 256 * 1024
+APP_STREAM_WINDOW_BYTES :: 512 * 1024
 // A run's streams may reserve at most this much in flight (2 x window each); a new stream gets a
 // smaller window when the run is near it and is refused below APP_STREAM_MIN_WINDOW_BYTES.
 APP_STREAM_RUN_IN_FLIGHT_BYTES :: 64 * 1024 * 1024

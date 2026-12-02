@@ -209,6 +209,14 @@ poll_text :: proc(conn: ^Connection) -> (text: string, ok: bool) {
 	return text, ok
 }
 
+// active_socket borrows the transport fd for readiness polling, never reads.
+// The compatibility TLS subprocess is not a socket owned by this Connection.
+active_socket :: proc(conn: ^Connection) -> (net.TCP_Socket, bool) {
+	if !conn.connected do return 0, false
+	if conn.curl_secure do return httpc.websocket_active_socket(&conn.curl_ws)
+	return conn.socket, !conn.secure && conn.socket != 0
+}
+
 // poll_frame returns the next complete data message and its opcode (0x1 text, 0x2 binary).
 // Binary payloads are returned as a string over the raw bytes — the caller transmutes.
 poll_frame :: proc(conn: ^Connection) -> (text: string, opcode: u8, ok: bool) {
@@ -249,7 +257,7 @@ poll_frame :: proc(conn: ^Connection) -> (text: string, opcode: u8, ok: bool) {
 				return "", 0, false
 			}
 			if read_n > 0 do append(&conn.curl_message, ..buf[:read_n])
-			if chunk.bytes_left > 0 || chunk.continuation do return "", 0, false
+			if chunk.bytes_left > 0 || chunk.continuation do continue
 			result := strings.clone(string(conn.curl_message[:]))
 			result_opcode := conn.curl_message_opcode
 			clear(&conn.curl_message)

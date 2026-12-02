@@ -19,6 +19,7 @@ import "core:thread"
 import "core:time"
 import bridgesvc "odin_test:lib/bridgesvc"
 import contracts "odin_test:contracts"
+import appstream "odin_test:lib/appstream"
 import cfg_lib "odin_test:lib/config"
 import httpc "odin_test:lib/httpc"
 import local_socket "odin_test:lib/local_socket"
@@ -755,6 +756,11 @@ BRIDGE_HUB_INBOUND_BUDGET :: 32
 bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 0) {
 	if sync.atomic_load(&bridge_hub_traffic_stopped) do return
 	defer bridge_tool_live_disconnect()
+	wake: Bridge_Hub_Wait
+	wake_enabled := bridge_hub_wait_init(&wake, conn)
+	defer bridge_hub_wait_close(&wake)
+	if wake_enabled do appstream.endpoints_set_out_ready(app_streams(), bridge_hub_wait_signal, &wake)
+	defer if wake_enabled do appstream.endpoints_set_out_ready(app_streams(), nil)
 	// App streams belong to this connection: the Hub forgets them when it ends (app_streams.odin).
 	defer app_streams_disconnected()
 	app_streams_connected()
@@ -859,7 +865,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// REQ-VOICE-6: byte-budgeted like the pty drain, and busy for the same reason.
 		tunnel_more := bridge_tunnel_data_drain_outgoing(conn)
 		// App streams: byte-budgeted the same way, and busy while streams carry bytes.
-		app_streams_more := app_streams_drain(conn)
+		app_streams_more := app_streams_drain(conn, wake_enabled)
 		bridge_lsp_drain_outgoing(conn)
 		// bridge_log relay: at most one frame per iteration, only after
 		// bridge_ready (this loop), gated by the telemetry switch inside.
@@ -890,10 +896,14 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// REQ-ACP-1: re-probe piped-spawn support off-thread when the daemon changed or
 		// a retry is due; bridge_acp_features_drain (above) re-advertises a change.
 		bridge_acp_runtime_probe_tick(now)
-		// Yield after a bounded burst. Idle connections retain the low-wake cadence;
-		// busy connections do not artificially process only 40 frames per second.
+		// Give all drains a turn between bounded app-stream bursts. Readiness wakes
+		// an idle turn immediately, while the timeout still services other producers
+		// and timers that do not signal this wait.
 		stream_more := stream_hub_drain(conn)
-		time.sleep(1 * time.Millisecond if inbound_count > 0 || pty_more || tunnel_more || stream_more || app_streams_more else 25 * time.Millisecond)
+		if !conn.connected do break
+		if wake_enabled && (inbound_count == BRIDGE_HUB_INBOUND_BUDGET || app_streams_more) do continue
+		busy := inbound_count > 0 || pty_more || tunnel_more || stream_more || app_streams_more || len(conn.curl_message) > 0
+		_ = bridge_hub_wait(&wake, 1 * time.Millisecond if busy else 25 * time.Millisecond)
 	}
 }
 

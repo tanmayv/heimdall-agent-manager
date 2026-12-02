@@ -95,6 +95,25 @@ test_app_stream_load :: proc(t: ^testing.T) {
 	testing.expect(t, d_ok && r_ok, "a latency run failed")
 	fmt.printfln("LOAD round trip, 64 B x %d: direct p50 %v p99 %v; through the relay p50 %v p99 %v (added p50 %v)", ROUNDS, d50, d99, r50, r99, r50 - d50)
 
+	// No previous stream is active. This measures opening through the B2 pumps,
+	// not the production Bridge idle wait (measured separately over the LAN).
+	quiet: [30]time.Duration
+	empty :: proc(h: ^Harness) -> bool { return relay_count(&h.relay) == 0 }
+	for &sample in quiet {
+		if !testing.expect(t, wait_for(empty, &h, time.Second), "previous stream did not drain") do return
+		started := time.tick_now()
+		q := harness_connect(&h)
+		_ = net.set_option(q, .Receive_Timeout, time.Second)
+		sent := send_all(q, []byte{'e', 'q'})
+		answer: [1]byte
+		n, err := recv_exact(q, answer[:])
+		sample = time.tick_since(started)
+		net.close(q)
+		if !testing.expect(t, sent && n == 1 && err == nil && answer[0] == 'q', "first answer after idle") do return
+	}
+	slice.sort(quiet[:])
+	fmt.printfln("LOAD quiet relay connect + first answer x%d: p50 %v p99 %v", len(quiet), quiet[len(quiet)/2], quiet[len(quiet)*99/100])
+
 	// 100 parallel connections, each echoing 2 MiB both ways at once.
 	PARALLEL :: 100
 	EACH :: 2 * 1024 * 1024

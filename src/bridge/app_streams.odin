@@ -92,12 +92,13 @@ app_streams_hub_binary :: proc(frame: []byte) -> bool {
 }
 
 // app_streams_drain sends one budget of queued frames; it reports whether the loop should stay busy.
-app_streams_drain :: proc(conn: ^ws.Connection) -> bool {
+app_streams_drain :: proc(conn: ^ws.Connection, wake_enabled := false) -> bool {
 	more := appstream.endpoints_drain(app_streams(), APP_STREAMS_DRAIN_BUDGET_BYTES, proc(ctx: rawptr, binary: bool, bytes: []byte) -> bool {
 		conn := (^ws.Connection)(ctx)
 		app_streams_touch()
 		return ws.send_binary(conn, bytes) if binary else ws.send_text(conn, string(bytes))
 	}, conn)
+	if wake_enabled do return more
 	sync.mutex_guard(&app_streams_active_mutex)
 	return more || (app_streams_last_active != {} && time.tick_since(app_streams_last_active) < APP_STREAMS_ACTIVE_WINDOW)
 }

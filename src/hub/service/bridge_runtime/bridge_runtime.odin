@@ -83,7 +83,7 @@ send_runtime_command :: proc(ctx: rawptr, command: project_service.Runtime_Comma
 // command_id, so no result is expected and no waiter can hang on it.
 send_runtime_binary :: proc(ctx: rawptr, bridge_id: string, frame: []byte) -> (bool, domain.Domain_Error) {
 	registry := (^project_service.Bridge_Runtime_Registry)(ctx)
-	if len(frame) > contracts.BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES + 4096 do return false, domain.domain_error(.Validation_Failed, "binary bridge frame exceeds the hub->bridge per-message cap")
+	if len(frame) > contracts.APP_STREAM_HUB_TO_BRIDGE_BYTES do return false, domain.domain_error(.Validation_Failed, "binary bridge frame exceeds the hub->bridge per-message cap")
 	if !project_service.bridge_runtime_registry_has_live(registry, bridge_id) do return false, domain.domain_error(.Bridge_Offline, "bridge is not connected")
 	connection := project_service.bridge_runtime_connection_acquire(registry, bridge_id)
 	if connection == nil do return false, domain.domain_error(.Bridge_Offline, "bridge connection retired")

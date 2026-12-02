@@ -178,6 +178,7 @@ when ODIN_OS == .Windows {
 
 @(private) CURLINFO_LONG :: 0x200000
 @(private) CURLINFO_RESPONSE_CODE :: CURLINFO(CURLINFO_LONG + 2)
+@(private) CURLINFO_ACTIVESOCKET :: CURLINFO(0x500000 + 44)
 
 @(private) CURLPROTO_HTTP :: c.long(1 << 0)
 @(private) CURLPROTO_HTTPS :: c.long(1 << 1)

@@ -237,13 +237,22 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 		refuse(r, origin_bridge, frame.stream_id, contracts.APP_STREAM_REASON_UNAVAILABLE)
 		return
 	}
-	st: ^Relay_Stream
 	cap_refusal := ""
+	target_sid := ""
+	window := 0
 	{
 		sync.mutex_guard(&r.mu)
 		if key in r.ends do return
 		usage := r.runs[frame.run_id]
-		window := min(r.window, (r.run_in_flight - usage.reserved) / 2)
+		window = min(r.window, (r.run_in_flight - usage.reserved) / 2)
+		// Leave a minimum window for each remaining slot when the run's byte budget can
+		// support that many streams. Early transfers can borrow spare credit but cannot
+		// exhaust the byte cap and bar smaller or latency-sensitive later transfers.
+		floor := contracts.APP_STREAM_MIN_WINDOW_BYTES
+		if r.run_streams > 0 && r.run_in_flight / 2 / r.run_streams >= floor {
+			later := max(0, r.run_streams - usage.streams - 1) * floor
+			window = min(window, (r.run_in_flight - usage.reserved) / 2 - later)
+		}
 		if usage.streams >= r.run_streams {
 			cap_refusal = contracts.APP_STREAM_REASON_RUN_STREAMS_CAP
 		} else if window < contracts.APP_STREAM_MIN_WINDOW_BYTES {
@@ -251,7 +260,7 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 		} else {
 			r.next_id += 1
 			buf: [24]byte
-			st = new(Relay_Stream, heap)
+			st := new(Relay_Stream, heap)
 			st.run_id = strings.clone(frame.run_id, heap)
 			st.bridge = {strings.clone(origin_bridge, heap), strings.clone(target, heap)}
 			st.conn = {origin_connection, target_connection}
@@ -263,6 +272,7 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 			if frame.run_id in r.runs do r.runs[frame.run_id] = {usage.streams + 1, usage.reserved + 2 * window}
 			else do r.runs[strings.clone(frame.run_id, heap)] = {1, 2 * window}
 			r.stats.opened += 1
+			target_sid = strings.clone(st.sid[1], context.temp_allocator)
 		}
 	}
 	if cap_refusal != "" {
@@ -270,8 +280,6 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 		return
 	}
 	// The target dials only now; its own session decides the port.
-	target_sid := strings.clone(st.sid[1], context.temp_allocator)
-	window := st.window
 	if !relay_send_control(r, target, {type = contracts.APP_STREAM_CONNECT_FRAME, stream_id = target_sid, run_id = frame.run_id, service = frame.service, generation = frame.generation, window = window}) {
 		relay_close_by_key(r, key, contracts.APP_STREAM_REASON_BRIDGE_OFFLINE)
 	}
