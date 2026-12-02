@@ -169,3 +169,13 @@ BRIDGE_READY_FEATURES_UPDATE :: "features_update"
 
 // The connected Hub supports bridge-initiated run generation opening.
 BRIDGE_READY_START_BEGIN :: "start_begin"
+
+// agent_wake_stuck (Bridge -> Hub): the Bridge stopped retrying an agent wake
+// after BRIDGE_WAKE_STUCK_FAILURES consecutive retriable refusals or
+// BRIDGE_WAKE_STUCK_MS (src/bridge/agent_wake.odin) and parked it with a slow
+// re-check. Sent once per stuck episode, and only to a Hub whose bridge_ready
+// carried BRIDGE_READY_WAKE_STUCK_REPORT (true); an older Hub gets nothing.
+//   {"type":"agent_wake_stuck","protocol_version":1,"agent_instance_id":"…",
+//    "failures":3,"since_unix_ms":…,"error":{"code":…,"reason":…,"hub_status":…}}
+AGENT_WAKE_STUCK_FRAME :: "agent_wake_stuck"
+BRIDGE_READY_WAKE_STUCK_REPORT :: "wake_stuck_report"

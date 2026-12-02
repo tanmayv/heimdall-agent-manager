@@ -10,6 +10,8 @@ import "core:sync"
 import "core:thread"
 import "core:mem/virtual"
 import httpc "odin_test:lib/httpc"
+import ws "odin_test:lib/ws"
+import contracts "odin_test:contracts"
 
 // Bridge-side agent wake machinery. The hub pushes work (leases, notices) to the
 // bridge via wake_agent / notify frames; when the target instance is not live
@@ -26,6 +28,14 @@ BRIDGE_WAKE_BACKOFF :: Bridge_Backoff_Policy{base_ms = 60_000, max_ms = 1_800_00
 // A parked wake re-checks its LOCAL unpark probe (provider resolvable on PATH) at
 // most this often; the probe may scan PATH, so it is not run on every tick.
 BRIDGE_WAKE_PARK_PROBE_MS :: i64(300_000)
+// REQ-WAKE-3: retriable wake failures are bounded. After this many consecutive
+// failures, or once the first of them is this old, the wake stops its backoff
+// loop, parks as STUCK (slow re-check at the backoff cap, like any parked
+// recoverable cause) and reports agent_wake_stuck to the Hub once per episode.
+// Hub unreachability (hub_connect_failed) does not count: it is the Bridge's own
+// connection, not a refusal, and the Hub could not be told anyway.
+BRIDGE_WAKE_STUCK_FAILURES :: 3
+BRIDGE_WAKE_STUCK_MS :: i64(15 * 60_000)
 
 bridge_wake_mutex: sync.Mutex
 bridge_agent_wake: map[string]Bridge_Wake_State // agent_instance_id -> wake state
@@ -77,14 +87,18 @@ bridge_task_status_notify_wake_local :: proc(instance_id: string) -> bool {
 
 // Per-instance wake state. The error class of the last failed wake decides what
 // happens next (see contracts.bridge_error_classify):
-//   retriable   -> exponential backoff (BRIDGE_WAKE_BACKOFF); never parks.
+//   retriable   -> exponential backoff (BRIDGE_WAKE_BACKOFF) until the stuck cap
+//                  (BRIDGE_WAKE_STUCK_FAILURES / BRIDGE_WAKE_STUCK_MS), then
+//                  PARKED as stuck: reported to the Hub once, re-checked at the
+//                  backoff cap (periodic_recheck) like a recoverable park.
 //   recoverable -> PARKED: no backoff retries. Unparks when the provider catalog
 //                  changes; for provider_missing / missing_binary when the provider
 //                  becomes resolvable locally; for vault_locked when the vault is
 //                  unsealed; for any other cause on a slow re-check at the backoff cap.
 //   fatal       -> PARKED until a launch of this instance succeeds by another path
 //                  (e.g. a hub launch_agent) or the bridge restarts.
-// Any successful launch resets the state (bridge_task_wake_note_launched).
+// Any successful launch resets the state (bridge_task_wake_note_launched), and the
+// state is in memory only, so a Bridge restart clears it too (REQ-WAKE-6).
 Bridge_Wake_State :: struct {
     ref: string, // owned, stable through retriable failures of one wake
     live_row_retry_at_ms: i64,
@@ -92,6 +106,9 @@ Bridge_Wake_State :: struct {
 
 	last_wake_ms:  i64, // last attempt; wakes within BRIDGE_WAKE_COALESCE_MS coalesce
 	failures:      int, // consecutive retriable failures
+	first_failure_ms: i64, // when the current run of retriable failures began
+	stuck:         bool,   // parked by the retriable cap (REQ-WAKE-3)
+	stuck_report_pending: bool, // the agent_wake_stuck report is not sent yet
 	next_at_ms:    i64, // earliest next attempt after a retriable failure
 	parked:        bool,
 	err:           Bridge_Error, // last failure
@@ -115,6 +132,13 @@ Bridge_Wake_Transition :: enum {
 	Recovered,
 	Backoff,
 	Parked,
+	Stuck,
+}
+
+// bridge_wake_clear_stuck ends a stuck episode (REQ-WAKE-3/6): any successful
+// launch, a force reset, or a Bridge restart (the state is in memory only).
+bridge_wake_clear_stuck :: proc(st: ^Bridge_Wake_State) {
+	st.stuck, st.stuck_report_pending, st.first_failure_ms = false, false, 0
 }
 
 bridge_wake_state_free :: proc(st: ^Bridge_Wake_State) {
@@ -141,13 +165,24 @@ bridge_wake_record :: proc(st: ^Bridge_Wake_State, ok: bool, err: Bridge_Error, 
 	if ok {
 		was_failing := st.parked || st.failures > 0
 		st.parked, st.failures, st.next_at_ms, st.err = false, 0, 0, {}
+		bridge_wake_clear_stuck(st)
 		return .Recovered if was_failing else .None
 	}
 	st.err = err
 	switch err.class {
 	case .retriable:
-		st.parked = false
+		if st.failures == 0 do st.first_failure_ms = now_ms
 		st.failures += 1
+		counts := err.code != .hub_connect_failed
+		if st.stuck || (counts && (st.failures >= BRIDGE_WAKE_STUCK_FAILURES || now_ms - st.first_failure_ms >= BRIDGE_WAKE_STUCK_MS)) {
+			// A failed re-check of a stuck wake stays parked and is not reported again.
+			was_stuck := st.stuck
+			st.parked, st.stuck, st.next_at_ms, st.probe_at_ms = true, true, 0, now_ms
+			if was_stuck do return .None
+			st.stuck_report_pending = true
+			return .Stuck
+		}
+		st.parked = false
 		st.next_at_ms = bridge_backoff_next_at_ms(BRIDGE_WAKE_BACKOFF, st.failures, now_ms, err, jitter_seed)
 		return .Backoff
 	case .recoverable, .fatal:
@@ -203,6 +238,7 @@ bridge_task_wake_forget :: proc(instance_id: string) {
 	if !has do return
 	bridge_wake_state_free(st)
 	st.parked, st.failures, st.next_at_ms, st.err = false, 0, 0, {}
+	bridge_wake_clear_stuck(st)
 	st.generation += 1
 	delete(st.ref, bridge_wake_owned_allocator()); st.ref = ""
 	st.live_row_retry_at_ms, st.live_row_retries = 0, 0
@@ -225,6 +261,7 @@ bridge_task_wake_note_launched :: proc(instance_id: string, now_ms: i64 = 0) {
 	if st.parked || st.failures > 0 do fmt.println("bridge wake RECOVERED (launched)", instance_id)
 	bridge_wake_state_free(st)
 	st.parked, st.failures, st.next_at_ms, st.err = false, 0, 0, {}
+	bridge_wake_clear_stuck(st)
 	// Invalidate any wake attempt still in flight: its (older) result must not
 	// re-park or back off an instance that has since launched.
 	st.generation += 1
@@ -359,9 +396,15 @@ bridge_wake_attempt :: proc(instance_id: string, now: i64, deadline_ns: i64 = 0,
 	}
 	bridge_task_wake_record_result(instance_id, generation, ok, detail, err, command_json, now)
 	retry := err.retry_after_ms
+	stuck := false
     sync.mutex_lock(&bridge_wake_mutex)
-    if state, found := bridge_agent_wake[instance_id]; found do retry = max(retry, state.next_at_ms - now)
+    if state, found := bridge_agent_wake[instance_id]; found {
+        retry = max(retry, state.next_at_ms - now)
+        stuck = !ok && state.stuck && state.generation == generation
+    }
     sync.mutex_unlock(&bridge_wake_mutex)
+    // The cap means stop retrying: callers (event delivery) answer it as parked.
+    if stuck do return {.Parked, err, 0}
     return {.Launched if ok else .Failed, err, max(0, retry)}
 }
 
@@ -395,6 +438,8 @@ bridge_task_wake_record_result :: proc(instance_id: string, generation: u64, ok:
 		fmt.printfln("bridge wake failed %s %s: %s; retry %d in %ds", instance_id, detail, bridge_error_string(err), st.failures, (st.next_at_ms - now) / 1000)
 	case .Parked:
 		fmt.printfln("bridge wake PARKED %s %s: %s; no timer retries until a resume trigger", instance_id, detail, bridge_error_string(err))
+	case .Stuck:
+		fmt.printfln("bridge wake STUCK %s %s: %s; %d failures over %ds, parked (re-check every %ds), reporting to hub", instance_id, detail, bridge_error_string(err), st.failures, (now - st.first_failure_ms) / 1000, BRIDGE_WAKE_BACKOFF.max_ms / 1000)
 	}
 }
 
@@ -523,6 +568,9 @@ bridge_wake_start_begin :: proc(instance_id, ref: string, deadline_ns: i64 = 0) 
         if resp.status == 409 && bridge_wake_error_has_code(value, BRIDGE_WAKE_LIVENESS_UNCONFIRMED) {
             e.reason, e.class = .liveness_unconfirmed, .recoverable
         }
+        // REQ-WAKE-5: the Hub had no process answer (bridge_busy, retriable):
+        // name it in the log instead of reason=other. The class is unchanged.
+        if e.reason == .other && bridge_wake_error_has_code(value, BRIDGE_WAKE_BRIDGE_BUSY) do e.reason = .bridge_busy
         if resp.status == 404 {
             obj, has := bridge_wake_object_text(httpc.text(resp), "error")
             if parse_err != nil || !has || extract_json_string(obj, "code", "", context.temp_allocator) == "" do e.class = .retriable
@@ -552,6 +600,7 @@ bridge_wake_start_begin :: proc(instance_id, ref: string, deadline_ns: i64 = 0) 
 // Hub start-begin refusal detail codes (see hub start_begin.odin).
 BRIDGE_WAKE_ALREADY_RUNNING :: "already_running"
 BRIDGE_WAKE_LIVENESS_UNCONFIRMED :: "liveness_unconfirmed"
+BRIDGE_WAKE_BRIDGE_BUSY :: "bridge_busy"
 
 bridge_wake_error_is_live :: proc(value: json.Value) -> bool {
     return bridge_wake_error_has_code(value, BRIDGE_WAKE_ALREADY_RUNNING)
@@ -625,6 +674,57 @@ bridge_wake_object_text :: proc(body, key: string) -> (string, bool) {
         i += 1
     }
     return "", false
+}
+
+// agent_wake_stuck report (REQ-WAKE-4). Sent from the hub loop, once per stuck
+// episode, only to a Hub that advertised BRIDGE_READY_WAKE_STUCK_REPORT. Against
+// an older Hub the report stays pending (harmless; the wake is parked either way)
+// and goes out if the Bridge later connects to a Hub that supports it.
+bridge_wake_stuck_send_proc: proc(conn: ^ws.Connection, text: string) -> bool = bridge_hub_send
+
+bridge_wake_stuck_frame_json :: proc(instance_id: string, st: Bridge_Wake_State, allocator := context.allocator) -> string {
+	Err :: struct {code, reason, class: string, hub_status: int}
+	Frame :: struct {
+		type: string,
+		protocol_version: int,
+		agent_instance_id: string,
+		failures: int,
+		since_unix_ms: i64,
+		error: Err,
+	}
+	frame := Frame{
+		type = contracts.AGENT_WAKE_STUCK_FRAME, protocol_version = 1, agent_instance_id = instance_id,
+		failures = st.failures, since_unix_ms = st.first_failure_ms,
+		error = {contracts.bridge_log_code_name(st.err.code), contracts.bridge_log_sym_name(st.err.reason), contracts.bridge_error_class_name(st.err.class), st.err.hub_status},
+	}
+	bytes, err := json.marshal(frame, allocator = allocator)
+	if err != nil do return ""
+	return string(bytes)
+}
+
+// bridge_wake_stuck_drain_outgoing sends each pending agent_wake_stuck report.
+// A report is cleared only after it was written; a send failure keeps it for the
+// next tick (or the next connection).
+bridge_wake_stuck_drain_outgoing :: proc(conn: ^ws.Connection) {
+	if !sync.atomic_load(&bridge_hub_wake_stuck_report_supported) do return
+	bridge_agent_wake_init()
+	Pending :: struct {id, frame: string, generation: u64}
+	pending := make([dynamic]Pending, context.temp_allocator)
+	sync.mutex_lock(&bridge_wake_mutex)
+	for id, st in bridge_agent_wake {
+		if !st.stuck_report_pending do continue
+		frame := bridge_wake_stuck_frame_json(id, st, context.temp_allocator)
+		if frame != "" do append(&pending, Pending{strings.clone(id, context.temp_allocator), frame, st.generation})
+	}
+	sync.mutex_unlock(&bridge_wake_mutex)
+	for p in pending {
+		if !bridge_wake_stuck_send_proc(conn, p.frame) do return
+		sync.mutex_lock(&bridge_wake_mutex)
+		// A launch in between (generation bump) already ended the episode.
+		if st, has := &bridge_agent_wake[p.id]; has && st.generation == p.generation do st.stuck_report_pending = false
+		sync.mutex_unlock(&bridge_wake_mutex)
+		fmt.println("bridge wake STUCK reported to hub", p.id)
+	}
 }
 
 bridge_wake_ref_counter: i64

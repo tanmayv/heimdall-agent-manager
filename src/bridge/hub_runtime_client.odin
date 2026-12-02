@@ -665,6 +665,8 @@ bridge_hub_apply_ready_settings :: proc(text: string) {
 	// Absent on hubs that predate bridge_features_update (acp_runtime_probe.odin).
 	sync.atomic_store(&bridge_hub_features_update_supported, extract_json_bool(text, contracts.BRIDGE_READY_FEATURES_UPDATE, false))
 	sync.atomic_store(&bridge_hub_start_begin_supported, extract_json_bool(text, contracts.BRIDGE_READY_START_BEGIN, false))
+	// Absent on hubs that predate agent_wake_stuck (REQ-WAKE-4): no report is sent.
+	sync.atomic_store(&bridge_hub_wake_stuck_report_supported, extract_json_bool(text, contracts.BRIDGE_READY_WAKE_STUCK_REPORT, false))
 }
 
 // Per-connection heartbeat negotiation (minimal heartbeat plan §4.4, T4). Both start
@@ -677,6 +679,7 @@ bridge_hub_apply_ready_settings :: proc(text: string) {
 // contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION), so heartbeats may drop
 // capabilities/features.
 bridge_hub_start_begin_supported: bool
+bridge_hub_wake_stuck_report_supported: bool
 bridge_hub_heartbeat_metadata_omission: bool
 // diagnostics_frame_v1: the hub accepts the separate bridge_diagnostics frame. Our
 // heartbeat drops its diagnostic members only once that frame is actually sent
@@ -695,6 +698,7 @@ bridge_hub_reset_heartbeat_negotiation :: proc() {
 	sync.atomic_store(&bridge_hub_diagnostics_frame_v1, false)
 	sync.atomic_store(&bridge_hub_features_update_supported, false)
 	sync.atomic_store(&bridge_hub_start_begin_supported, false)
+	sync.atomic_store(&bridge_hub_wake_stuck_report_supported, false)
 }
 
 // Bridge_Heartbeat_Shape selects which optional member groups a heartbeat carries.
@@ -862,6 +866,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		acp_chat_recovery_tick(bridge_runtime_now_ms())
         bridge_wake_retry_tick(bridge_runtime_now_ms())
 		bridge_runtime_drain_status_pushes(conn)
+		bridge_wake_stuck_drain_outgoing(conn)
 		bridge_blockers_drain_outgoing(conn)
 		bridge_credential_reauth_drain(conn)
 		now := time.to_unix_nanoseconds(time.now())

@@ -101,7 +101,9 @@ test_wake_gate_coalesces_backs_off_and_parks :: proc(t: ^testing.T) {
 @(test)
 test_wake_record_backoff_grows_then_resets_on_success :: proc(t: ^testing.T) {
 	st: Bridge_Wake_State
-	transient := bridge_error(.pty_host_unreachable)
+	// Hub unreachability is exempt from the stuck cap (REQ-WAKE-3), so it shows
+	// the uncapped backoff curve; capped failures are covered below.
+	transient := bridge_error(.hub_connect_failed, .transport)
 	now := i64(10_000_000)
 	testing.expect_value(t, bridge_wake_record(&st, false, transient, now, 0), Bridge_Wake_Transition.Backoff)
 	first := st.next_at_ms - now
@@ -110,7 +112,7 @@ test_wake_record_backoff_grows_then_resets_on_success :: proc(t: ^testing.T) {
 	testing.expect(t, st.next_at_ms - now > first, "second retry waits longer")
 	for _ in 0..<20 do bridge_wake_record(&st, false, transient, now, 0)
 	testing.expect(t, st.next_at_ms - now <= BRIDGE_WAKE_BACKOFF.max_ms * 12 / 10, "capped at 30m +-20%")
-	testing.expect(t, !st.parked, "retriable never parks")
+	testing.expect(t, !st.parked, "an unreachable Hub never parks")
 	testing.expect_value(t, bridge_wake_record(&st, true, {}, now, 0), Bridge_Wake_Transition.Recovered)
 	testing.expect_value(t, st.failures, 0)
 	testing.expect_value(t, st.next_at_ms, i64(0))
@@ -409,4 +411,85 @@ test_launch_supersedes_only_a_strictly_older_local_generation :: proc(t: ^testin
 	testing.expect(t, !bridge_launch_supersedes_local_generation(7, 7))
 	testing.expect(t, !bridge_launch_supersedes_local_generation(6, 7))
 	testing.expect(t, !bridge_launch_supersedes_local_generation(3, 0), "no local record: nothing to replace")
+}
+
+// REQ-WAKE-3: below the cap a retriable failure backs off as before; the third
+// consecutive one parks the wake as stuck, once. A failed slow re-check stays
+// stuck without a second report; a success clears the episode.
+@(test)
+test_wake_record_retriable_cap_parks_stuck_once :: proc(t: ^testing.T) {
+	st: Bridge_Wake_State
+	busy := bridge_error(.hub_rejected, .bridge_busy, 503)
+	testing.expect_value(t, busy.class, contracts.Bridge_Error_Class.retriable)
+	now := i64(10_000_000)
+	for i in 1..<BRIDGE_WAKE_STUCK_FAILURES {
+		testing.expect_value(t, bridge_wake_record(&st, false, busy, now + i64(i) * 60_000, 0), Bridge_Wake_Transition.Backoff)
+		testing.expect(t, !st.parked && !st.stuck, "below the cap: backoff only")
+	}
+	testing.expect_value(t, st.first_failure_ms, now + 60_000)
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, now + 300_000, 0), Bridge_Wake_Transition.Stuck)
+	testing.expect(t, st.parked && st.stuck && st.stuck_report_pending, "the cap parks, marks stuck and queues one report")
+	testing.expect_value(t, st.next_at_ms, i64(0))
+	testing.expect_value(t, bridge_wake_gate(st, true, now + 600_000), Bridge_Wake_Decision.Parked)
+	// The slow periodic re-check (REQ-WAKE-6) fires at the backoff cap.
+	testing.expect_value(t, bridge_wake_unpark_trigger(&st, now + 300_000 + BRIDGE_WAKE_BACKOFF.max_ms - 1), "")
+	testing.expect_value(t, bridge_wake_unpark_trigger(&st, now + 300_000 + BRIDGE_WAKE_BACKOFF.max_ms), "periodic_recheck")
+	st.stuck_report_pending = false // sent
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, now + 300_000 + BRIDGE_WAKE_BACKOFF.max_ms, 0), Bridge_Wake_Transition.None)
+	testing.expect(t, st.parked && st.stuck && !st.stuck_report_pending, "a failed re-check stays stuck and is not reported twice")
+	testing.expect_value(t, bridge_wake_record(&st, true, {}, now + 4_000_000, 0), Bridge_Wake_Transition.Recovered)
+	testing.expect(t, !st.parked && !st.stuck && !st.stuck_report_pending, "a successful wake ends the episode")
+	testing.expect_value(t, st.first_failure_ms, i64(0))
+	// The next failure starts a fresh count: transient again.
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, now + 5_000_000, 0), Bridge_Wake_Transition.Backoff)
+}
+
+// REQ-WAKE-3: the time cap also trips (two failures 15 minutes apart), and Hub
+// unreachability never counts toward the cap.
+@(test)
+test_wake_record_stuck_time_cap_and_hub_unreachable :: proc(t: ^testing.T) {
+	st: Bridge_Wake_State
+	busy := bridge_error(.hub_rejected, .bridge_busy, 503)
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, 1_000, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, 1_000 + BRIDGE_WAKE_STUCK_MS - 1, 0), Bridge_Wake_Transition.Backoff)
+	st = {}
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, 1_000, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, 1_000 + BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Stuck)
+
+	offline := bridge_error(.hub_connect_failed, .transport)
+	testing.expect_value(t, offline.class, contracts.Bridge_Error_Class.retriable)
+	st = {}
+	for i in 0..<10 do testing.expect_value(t, bridge_wake_record(&st, false, offline, i64(i) * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect(t, !st.parked && !st.stuck, "an unreachable Hub keeps the plain backoff")
+}
+
+// REQ-WAKE-6: every exit from the stuck state. A launch by any path (hub
+// launch_agent, explicit start) and a force reset clear it; the state lives in
+// memory only, so a Bridge restart (fresh map) starts clean.
+@(test)
+test_wake_stuck_cleared_by_launch_reset_and_restart :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved := bridge_agent_wake
+	bridge_agent_wake = make(map[string]Bridge_Wake_State, context.allocator)
+	defer { bridge_agent_wake_reset(); delete(bridge_agent_wake); bridge_agent_wake = saved }
+	make_stuck :: proc() {
+		sync.mutex_lock(&bridge_wake_mutex); defer sync.mutex_unlock(&bridge_wake_mutex)
+		if "inst_stuck" not_in bridge_agent_wake do bridge_agent_wake[strings.clone("inst_stuck", bridge_wake_owned_allocator())] = {}
+		st := &bridge_agent_wake["inst_stuck"]
+		busy := bridge_error(.hub_rejected, .bridge_busy, 503)
+		for _ in 0..<BRIDGE_WAKE_STUCK_FAILURES do bridge_wake_record(st, false, busy, 1_000, 0)
+	}
+	make_stuck()
+	testing.expect(t, bridge_agent_wake["inst_stuck"].stuck)
+	bridge_task_wake_note_launched("inst_stuck", 2_000)
+	st := bridge_agent_wake["inst_stuck"]
+	testing.expect(t, !st.stuck && !st.parked && !st.stuck_report_pending && st.failures == 0, "a launch by any path clears stuck")
+	make_stuck()
+	bridge_task_wake_forget("inst_stuck")
+	st = bridge_agent_wake["inst_stuck"]
+	testing.expect(t, !st.stuck && !st.parked && !st.stuck_report_pending, "a force reset clears stuck")
+	make_stuck()
+	bridge_agent_wake_reset() // what a restart leaves: an empty in-memory map
+	_, has := bridge_agent_wake["inst_stuck"]
+	testing.expect(t, !has, "a Bridge restart forgets the stuck state")
 }

@@ -11,6 +11,7 @@ import "core:testing"
 import "core:time"
 import httpc "odin_test:lib/httpc"
 import contracts "odin_test:contracts"
+import ws "odin_test:lib/ws"
 
 Fallback_Test :: struct {
     t: ^testing.T,
@@ -282,6 +283,66 @@ fallback_test_run :: proc(t: ^testing.T, name: string) {
             testing.expect_value(t, bridge_agent_wake["inst_fb"].failures, 1)
             testing.expect(t, !bridge_agent_wake["inst_fb"].parked)
             testing.expect_value(t, bridge_agent_wake["inst_fb"].err.reason, contracts.Bridge_Log_Sym.other)
+        case "stuck":
+            // REQ-WAKE-3/4/5/6 end to end: repeated bridge_busy refusals back off,
+            // then park as stuck at the cap and report once to a Hub that supports it.
+            f.status, f.body = 503, "{\"error\":{\"code\":\"bridge_busy\",\"class\":\"retriable\",\"cause\":\"\",\"message\":\"could not confirm previous process exited\"}}"
+            for i in 1..<BRIDGE_WAKE_STUCK_FAILURES {
+                result := fallback_test_attempt()
+                testing.expect_value(t, result.outcome, Bridge_Wake_Outcome.Failed)
+                testing.expect_value(t, result.err.reason, contracts.Bridge_Log_Sym.bridge_busy)
+                testing.expect(t, result.retry_after_ms > 0, "below the cap the caller still retries")
+                f.now += 200_000
+            }
+            line := bridge_error_string(bridge_agent_wake["inst_fb"].err)
+            testing.expectf(t, strings.contains(line, "reason=bridge_busy") && strings.contains(line, "class=retriable"), "log line: %s", line)
+            result := fallback_test_attempt()
+            testing.expect_value(t, result.outcome, Bridge_Wake_Outcome.Parked)
+            _, class, reason, retry := bridge_event_start_answer(result, false)
+            testing.expect_value(t, class, "fatal"); testing.expect_value(t, reason, "start_parked"); testing.expect_value(t, retry, i64(0))
+            st := bridge_agent_wake["inst_fb"]
+            testing.expect(t, st.parked && st.stuck && st.stuck_report_pending)
+            testing.expect_value(t, st.failures, BRIDGE_WAKE_STUCK_FAILURES)
+            posts := f.posts
+            f.now += 200_000
+            testing.expect_value(t, fallback_test_attempt().outcome, Bridge_Wake_Outcome.Parked)
+            testing.expect_value(t, f.posts, posts)
+            // An older Hub (no wake_stuck_report in bridge_ready) is never sent the frame.
+            old_send := bridge_wake_stuck_send_proc
+            defer bridge_wake_stuck_send_proc = old_send
+            bridge_wake_stuck_send_proc = proc(conn: ^ws.Connection, text: string) -> bool {
+                f := fallback_test
+                delete(f.report, f.owned); f.report = strings.clone(text, f.owned)
+                return true
+            }
+            old_flag := sync.atomic_load(&bridge_hub_wake_stuck_report_supported)
+            defer sync.atomic_store(&bridge_hub_wake_stuck_report_supported, old_flag)
+            bridge_hub_apply_ready_settings("{\"start_begin\":true}")
+            bridge_wake_stuck_drain_outgoing(nil)
+            testing.expect_value(t, f.report, "")
+            testing.expect(t, bridge_agent_wake["inst_fb"].stuck_report_pending, "kept for a Hub that supports it")
+            bridge_hub_apply_ready_settings("{\"start_begin\":true,\"wake_stuck_report\":true}")
+            bridge_wake_stuck_drain_outgoing(nil)
+            testing.expect_value(t, extract_json_string(f.report, "type", "", context.temp_allocator), contracts.AGENT_WAKE_STUCK_FRAME)
+            testing.expect_value(t, extract_json_string(f.report, "agent_instance_id", "", context.temp_allocator), "inst_fb")
+            testing.expect_value(t, extract_json_int(f.report, "failures", 0), BRIDGE_WAKE_STUCK_FAILURES)
+            testing.expect(t, strings.contains(f.report, "\"reason\":\"bridge_busy\""), "report names the refusal")
+            testing.expect(t, !bridge_agent_wake["inst_fb"].stuck_report_pending)
+            delete(f.report, f.owned); f.report = ""
+            bridge_wake_stuck_drain_outgoing(nil)
+            testing.expect_value(t, f.report, "")
+            // REQ-WAKE-6: the slow periodic re-check retries on its own; still
+            // refused, it stays stuck without a second report.
+            f.now += BRIDGE_WAKE_BACKOFF.max_ms
+            testing.expect_value(t, fallback_test_attempt().outcome, Bridge_Wake_Outcome.Parked)
+            testing.expect_value(t, f.posts, posts + 1)
+            testing.expect(t, bridge_agent_wake["inst_fb"].stuck && !bridge_agent_wake["inst_fb"].stuck_report_pending)
+            // ... and once the Hub accepts, the re-check launches and the episode ends.
+            f.status, f.body = 200, fmt.tprintf("%s%s%s", "{\"data\":{\"launch\":", FALLBACK_LAUNCH, "}}")
+            f.now += BRIDGE_WAKE_BACKOFF.max_ms
+            testing.expect_value(t, fallback_test_attempt().outcome, Bridge_Wake_Outcome.Launched)
+            st = bridge_agent_wake["inst_fb"]
+            testing.expect(t, !st.stuck && !st.parked && st.failures == 0)
         case "legacy", "reconnect":
             bridge_hub_apply_ready_settings("{\"start_begin\":true}")
             testing.expect(t, sync.atomic_load(&bridge_hub_start_begin_supported))
@@ -345,6 +406,7 @@ fallback_test_run :: proc(t: ^testing.T, name: string) {
 @(test) test_start_begin_flag_reset_on_reconnect :: proc(t:^testing.T) {fallback_test_run(t,"reconnect")}
 @(test) test_start_begin_404_without_error_body_is_retriable :: proc(t:^testing.T) {fallback_test_run(t,"404")}
 @(test) test_start_begin_liveness_unconfirmed_parks_wake :: proc(t:^testing.T) {fallback_test_run(t,"liveness_unconfirmed")}
+@(test) test_start_begin_bridge_busy_cap_parks_stuck_and_reports :: proc(t:^testing.T) {fallback_test_run(t,"stuck")}
 @(test) test_bot_launch_calls_start_begin :: proc(t:^testing.T) {fallback_test_run(t,"bot")}
 @(test) test_bot_launch_legacy_hub_uses_manifest :: proc(t:^testing.T) {fallback_test_run(t,"bot_legacy")}
 @(test) test_bot_launch_refused_reports_attempt :: proc(t:^testing.T) {fallback_test_run(t,"bot_refused")}
