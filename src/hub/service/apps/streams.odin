@@ -11,7 +11,8 @@ import iface "odin_test:hub/repository/iface"
 // connection); a run of another owner is not found, exactly like a missing one.
 //
 // A stream is allowed only within one run and along a declared need: the asking bridge runs a
-// process of that run whose manifest entry needs the service, and the service's endpoint is ready
+// process of that run whose manifest entry needs the service (or a running script of the same
+// environment and version whose entry needs it: a script reaches the app through the app's run), and the service's endpoint is ready
 // with exactly the generation the asking bridge's registry holds, so a connection meant for a
 // process that has since restarted or moved is refused rather than sent to its successor.
 //
@@ -37,6 +38,22 @@ stream_authorize :: proc(svc: ^Service, owner: domain.User_ID, origin_bridge: do
 		if p.bridge_id != origin_bridge do continue
 		in_run = true
 		if entry := package_process(&pkg, p.name); entry != nil && slice.contains(entry.needs, service) do needed = true
+	}
+	// A script of the environment that is running the same version reaches the app's services through
+	// the app's run, from the script's own bridge.
+	if !needed && run.script == "" {
+		open, open_err := open_runs(repo, run.env_id)
+		if open_err.code != .None do return "", contracts.APP_STREAM_REASON_UNAVAILABLE
+		for other in open {
+			if other.script == "" || other.commit_sha != run.commit_sha || other.desired != .Running || (other.status != .Starting && other.status != .Running) do continue
+			script_processes, script_err := repo.process_list(repo.ctx, owner, other.run_id)
+			if script_err.code != .None do return "", contracts.APP_STREAM_REASON_UNAVAILABLE
+			for p in script_processes {
+				if p.bridge_id != origin_bridge do continue
+				in_run = true
+				if entry := package_script(&pkg, other.script); entry != nil && slice.contains(entry.needs, service) do needed = true
+			}
+		}
 	}
 	if !in_run do return "", contracts.APP_STREAM_REASON_NOT_IN_RUN
 	if !needed do return "", contracts.APP_STREAM_REASON_UNDECLARED_NEED

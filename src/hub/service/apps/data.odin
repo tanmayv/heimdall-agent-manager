@@ -261,23 +261,30 @@ run_volumes :: proc(v: ^View, process := "") -> []string {
 	return list[:]
 }
 
-// admit_volumes pins the run's new volumes to its machine. A volume that is on another machine is never
-// replaced by an empty one here: the run is refused.
+// admit_volumes pins each new volume of the run to the machine of the process that uses it. A volume stays
+// on its machine: one that is on another machine than a process using it is never replaced by an empty
+// one here, and the run is refused; so is a volume that processes on two machines use.
 @(private)
-admit_volumes :: proc(svc: ^Service, repo: ^iface.App_Repository, v: ^View) -> (reason, detail: string, err: domain.Domain_Error) {
+admit_volumes :: proc(svc: ^Service, repo: ^iface.App_Repository, v: ^View, bindings: []domain.App_Binding) -> (reason, detail: string, err: domain.Domain_Error) {
 	names := run_volumes(v)
 	if len(names) == 0 do return
 	volumes: []domain.App_Volume
 	volumes, err = repo.volume_list(repo.ctx, v.run.owner_user_id, v.run.env_id)
 	if err.code != .None do return
-	for name in names {
-		if volume := live_volume(volumes, name); volume != nil && volume.bridge_id != v.run.bridge_id do return REASON_VOLUME_ELSEWHERE, name, {}
+	where_used := make([]domain.Bridge_ID, len(names)) // the machine of each name's processes
+	for name, i in names {
+		users := make([dynamic]domain.Bridge_ID, context.temp_allocator)
+		if v.run.script != "" do append(&users, v.run.bridge_id)
+		else do for p in v.reported.processes do for used in p.volumes do if used == name do add_machine(&users, placed(v, bindings, p.name, p.role))
+		if len(users) != 1 do return REASON_VOLUME_ELSEWHERE, name, {}
+		where_used[i] = users[0]
+		if volume := live_volume(volumes, name); volume != nil && volume.bridge_id != users[0] do return REASON_VOLUME_ELSEWHERE, name, {}
 	}
-	for name in names {
+	for name, i in names {
 		if live_volume(volumes, name) != nil do continue
 		err = repo.volume_create(repo.ctx, {
 			volume_id = domain.App_Volume_ID(platform.generate_id(svc.ids, "appvol_")), env_id = v.run.env_id, owner_user_id = v.run.owner_user_id,
-			name = name, bridge_id = v.run.bridge_id, state = .Pending, created_at = v.now, updated_at = v.now,
+			name = name, bridge_id = where_used[i], state = .Pending, created_at = v.now, updated_at = v.now,
 		})
 		if err.code != .None do return
 	}
@@ -319,10 +326,10 @@ Start_Data :: struct {
 	volumes: []contracts.App_Volume_Wire,
 }
 
-// start_data collects the secrets and volumes of one process and records the versions it is sent. With
+// start_data collects the secrets and volumes of one process, which runs on `bridge`, and records the versions it is sent. With
 // a reason nothing is sent and nothing recorded.
 @(private)
-start_data :: proc(svc: ^Service, v: ^View, process: string) -> (data: Start_Data, reason, detail: string, ok: bool) {
+start_data :: proc(svc: ^Service, v: ^View, process: string, bridge: domain.Bridge_ID) -> (data: Start_Data, reason, detail: string, ok: bool) {
 	names: []string
 	if v.run.script != "" {
 		if script := package_script(&v.reported, v.run.script); script != nil do names = script.secrets
@@ -340,7 +347,7 @@ start_data :: proc(svc: ^Service, v: ^View, process: string) -> (data: Start_Dat
 	for name in volume_names {
 		volume := live_volume(volumes, name)
 		if volume == nil do return {}, REASON_VOLUME_MISSING, name, true
-		if volume.bridge_id != v.run.bridge_id do return {}, REASON_VOLUME_ELSEWHERE, name, true
+		if volume.bridge_id != bridge do return {}, REASON_VOLUME_ELSEWHERE, name, true
 		append(&wires, contracts.App_Volume_Wire{name, volume.state == .Pending})
 	}
 	secrets := make([dynamic]contracts.App_Secret_Wire, context.temp_allocator)
