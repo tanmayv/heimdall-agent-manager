@@ -229,7 +229,9 @@ voice_live_error :: proc(socket: net.TCP_Socket, err: string) {
 	_ = voice_live_json(socket, c.Voice_Live_Control{type = "error", error = err})
 }
 
-voice_live_wake :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, inst: ^d.Agent_Instance, socket: net.TCP_Socket, call: voice.Call = {}) -> bool {
+Voice_Live_Wake_Result :: enum { Ready, Start_Failed, Attachment_Lost }
+
+voice_live_wake :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, inst: ^d.Agent_Instance, socket: net.TCP_Socket, call: voice.Call = {}) -> Voice_Live_Wake_Result {
 	Status :: struct {type, phase, agent, machine, provider, model, error: string}
 	status := Status{type = "voice_status", agent = inst.display_name, provider = inst.provider, model = inst.model}
 	if machine, found, _ := bridge.get_bridge(h.bridge_info, auth, inst.bridge_id); found {
@@ -238,7 +240,7 @@ voice_live_wake :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, inst: ^d.Agent
 	}
 	if inst.runtime_status != "running" || inst.startup_status != "ready" {
 		status.phase = "waking"
-		if !voice_live_json(socket, status) do return false
+		if !voice_live_json(socket, status) do return .Attachment_Lost
 		// Voice is a wake, never a request to relaunch a generation that
 		// another concurrent Start action already brought up.
 		fresh, ok, err := agent.start_instance_confirmed(h.agents, auth, inst.agent_instance_id, .User_Start, relaunch = false)
@@ -250,7 +252,7 @@ voice_live_wake :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, inst: ^d.Agent
 		if !ok {
 			status.phase, status.error = "failed", fmt.tprint(err.code)
 			_ = voice_live_json(socket, status)
-			return false
+			return .Start_Failed
 		}
 		defer d.agent_instance_destroy(&fresh)
 		if started_here do publish_instance_changed(h.event_bus, fresh, "status_changed")
@@ -259,10 +261,10 @@ voice_live_wake :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, inst: ^d.Agent
 	}
 	if call.socket != 0 && !voice.call_event(&h.live.calls, call, .Heartbeat, time.now()) {
 		_ = voice_live_json(socket, c.Voice_Live_Control{type = "voice_device_revoked"})
-		return false
+		return .Attachment_Lost
 	}
 	status.phase = "ready"
-	return voice_live_json(socket, status)
+	return .Ready if voice_live_json(socket, status) else .Attachment_Lost
 }
 
 // Join only a generation already admitted by the ordinary Start action.
@@ -339,11 +341,15 @@ voice_call_ws :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) {
 	_, opens, targets, target_err := voice_call_profile(h, auth, call)
 	if target_err.code != .None { write_stream_error(socket, voice_error(req, target_err)); return }
 	if !write_user_ws_upgrade_response(socket, user_ws_accept_key(key)) do return
-	if !voice_live_wake(h, auth, &inst, socket, call) {
+	switch voice_live_wake(h, auth, &inst, socket, call) {
+	case .Ready:
+		voice_call_relay(h, auth, call, socket, opens, targets)
+	case .Start_Failed:
 		_ = voice.call_event(&h.live.calls, call, .Hangup, time.now())
-		return
+	case .Attachment_Lost:
+		// The deferred socket cleanup pauses this attachment if it still
+		// owns audio focus. An already moved or ended call is left alone.
 	}
-	voice_call_relay(h, auth, call, socket, opens, targets)
 }
 
 voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.Call, socket: net.TCP_Socket, frames: [2]c.Voice_Live_Open, targets: [2]string) {

@@ -10,6 +10,7 @@ import voice "odin_test:hub/service/voice"
 import c "odin_test:contracts"
 import d "odin_test:hub/domain"
 import r "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
 import agent "odin_test:hub/service/agent"
 import bridge "odin_test:hub/service/bridge"
 import project "odin_test:hub/service/project"
@@ -20,6 +21,8 @@ Voice_Wake_Fake :: struct {
 	fixture: ^Coordinator_Wake_Fixture,
 	launches: int,
 	fail: bool,
+	drop_ready: Maybe(net.TCP_Socket),
+	dropped: bool,
 }
 
 voice_wake_fake_result :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeout_ms: int) -> (string, bool, d.Domain_Error) {
@@ -39,6 +42,11 @@ voice_wake_fake_result :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeou
 	}, row.run_count)
 	if !ready do return "", false, mark_err
 	defer d.agent_instance_destroy(&fresh)
+	if socket, drop := fake.drop_ready.?; drop {
+		// The upgrade and waking status have already been sent. Make the
+		// ready write fail deterministically before returning a successful start.
+		fake.dropped = net.shutdown(net.Any_Socket(socket), .Send) == nil
+	}
 	return strings.concatenate({`{"ok":true,"command_id":"`, cmd.command_id,
 		`","payload":{"status":"succeeded","result":{"agent_instance_id":"inst_wake","expected_run_count":`,
 		fmt.tprintf("%d", row.run_count), `,"process_pid":41,"runtime_status":"running"}}}`}), true, {}
@@ -72,7 +80,8 @@ voice_wake_scenario :: proc(t: ^testing.T, fixture: ^Coordinator_Wake_Fixture, f
 	socket, _, accept_err := net.accept_tcp(listener)
 	if !testing.expect(t, accept_err == nil) do return
 	defer net.close(socket)
-	testing.expect_value(t, voice_live_wake(&h, auth, &row, socket), !fail)
+	expected := Voice_Live_Wake_Result.Start_Failed if fail else Voice_Live_Wake_Result.Ready
+	testing.expect_value(t, voice_live_wake(&h, auth, &row, socket), expected)
 	testing.expect_value(t, fake.launches, 1)
 	reader := bridge_ws_reader_make(peer)
 	defer bridge_ws_reader_destroy(&reader)
@@ -109,6 +118,88 @@ voice_relay_test_pair :: proc(t: ^testing.T) -> (Voice_Relay_Test_Sockets, bool)
 	server, _, ae := net.accept_tcp(listener)
 	if !testing.expect(t, ae == nil) { net.close(client); return {}, false }
 	return {client, server}, true
+}
+
+voice_wake_ready_loss_scenario :: proc(t: ^testing.T, fixture: ^Coordinator_Wake_Fixture) {
+	f := fixture.f
+	browser, pair_ok := voice_relay_test_pair(t)
+	if !pair_ok do return
+	defer net.close(browser.client)
+	defer net.close(browser.server)
+	fake := Voice_Wake_Fake{fixture = fixture, drop_ready = browser.server}
+	f.ag_svc.bridge_command_sink = {ctx = &fake, send_runtime_command_wait = voice_wake_fake_result}
+
+	repos := r.Repositories{bridges = f.br_repo, voice = sqlite.new_voice_repository(&f.conn)}
+	factory_impl: sqlite.SQLite_Unit_Of_Work_Factory
+	factory := sqlite.new_unit_of_work_factory(&factory_impl, &f.conn, &repos)
+	{
+		uow, began, begin_err := r.unit_of_work_begin(&factory)
+		if !testing.expect(t, began, begin_err.message) do return
+		defer r.unit_of_work_rollback(&uow)
+		repo := uow.repos.voice
+		for id, i in ([2]string{"stt", "tts"}) {
+			protocol := "openai-transcriptions" if i == 0 else "openai-speech"
+			put_err := repo.put(repo.ctx, {id = id, owner_user_id = string(f.owner),
+				config = {name = id, kind = id, protocol = protocol, location = {
+					kind = "bridge", bridge_id = f.bridge_pin, scheme = "http", host = "127.0.0.1", port = 8770}}}, true)
+			if !testing.expect(t, put_err.code == .None, put_err.message) do return
+		}
+		profile := voice.profile_defaults()
+		profile.enabled, profile.stt_provider_id, profile.tts_provider_id = true, "stt", "tts"
+		profile_err := repo.profile_put(repo.ctx, string(f.owner), profile)
+		if !testing.expect(t, profile_err.code == .None, profile_err.message) do return
+		committed, commit_err := r.unit_of_work_commit(&uow)
+		if !testing.expect(t, committed, commit_err.message) do return
+	}
+	bs := bridge.new_bridge_service(&f.br_repo, &f.clock, &f.ids)
+	user := User_Handlers{auth = &f.auth_svc}
+	h := Voice_Handlers{agents = &f.ag_svc, bridge_info = &bs, event_bus = f.ah.event_bus,
+		factory = &factory, user = &user, bridges = &fixture.registry}
+	voice.call_registry_init(&h.live.calls)
+	h.live.sockets = make(map[string]^Voice_Live_Socket)
+	defer voice_handlers_destroy(&h)
+	pending, result := voice.call_select(&h.live.calls, {id = "call", owner = string(f.owner), agent_instance_id = "inst_wake",
+		device_id = "desktop", stt_provider_id = "stt", tts_provider_id = "tts", stt_bridge_id = f.bridge_pin,
+		tts_bridge_id = f.bridge_pin}, {}, time.now())
+	if !testing.expect_value(t, result, voice.Call_Result.OK) do return
+
+	req := wire_cookie_request(f, "GET", "/api/v1/voice/sessions/call", "")
+	req.query = fmt.tprintf("device_id=desktop&epoch=%d", pending.epoch)
+	headers := make([dynamic]c.HTTP_Header, context.temp_allocator)
+	append(&headers, ..req.headers)
+	append(&headers, c.HTTP_Header{"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="})
+	req.headers = headers[:]
+	voice_call_ws(&h, req, browser.server)
+
+	_ = net.shutdown(net.Any_Socket(browser.server), .Send)
+	wire := make([dynamic]byte, context.temp_allocator)
+	for {
+		chunk: [512]byte
+		n, err := net.recv_tcp(browser.client, chunk[:])
+		if err != nil || n == 0 do break
+		append(&wire, ..chunk[:n])
+	}
+	response := string(wire[:])
+	if !testing.expect(t, strings.has_prefix(response, "HTTP/1.1 101") &&
+		strings.contains(response, `"phase":"waking"`), response) {
+		return
+	}
+	testing.expect(t, !strings.contains(response, `"phase":"ready"`))
+
+	testing.expect_value(t, fake.launches, 1)
+	testing.expect(t, fake.dropped, "fake bridge must cut the socket after marking the agent ready")
+	paused, found := voice.call_snapshot(&h.live.calls, pending.owner, pending.id, time.now())
+	if !testing.expect(t, found) do return
+	if !testing.expect_value(t, paused.state, voice.Call_State.Paused) do return
+	testing.expect_value(t, paused.socket, u64(0))
+	resumed, ok := voice.call_attach(&h.live.calls, paused.owner, paused.id, paused.device_id, pending.epoch, time.time_add(paused.paused, time.Minute))
+	testing.expect(t, ok, "the same device and epoch can resume inside the grace window")
+	testing.expect_value(t, resumed.state, voice.Call_State.Active)
+}
+
+@(test)
+voice_http_wake_ready_write_loss_pauses_and_resumes :: proc(t: ^testing.T) {
+	start_http_run(t, voice_wake_ready_loss_scenario)
 }
 
 Voice_Relay_Test_Work :: struct {
