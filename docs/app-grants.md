@@ -41,6 +41,9 @@ vault and a grant for that app, environment and project; a refusal has a stable 
 - **State:** `app_status` reports a run's sessions, exits and health, and the registry revision it holds; it needs no grant.
 - **Registry:** `app_registry` (and `remote_needs` in `app_start`) go only to a bridge with `app_streams_v1`. It stores the
   run's snapshot and needs no grant: it starts nothing and holds no address of another machine.
+- **Streams:** `app_stream_connect` needs no grant either. The Hub authorizes every stream against the run and its
+  declared needs, and the bridge dials only a running process of that run, on loopback, on the port its own session
+  records ([app-runs.md](app-runs.md#streams-between-machines)).
 - **Environment:** `PORT`, `NINJY_SVC_<NAME>_HOST`, `_PORT` and `_URL` for each `needs` entry with a
   port (a loopback listener of this bridge when the service runs on another machine, see
   [app-runs.md](app-runs.md#service-registry)), and volume directories. Values travel only in the pty-host spawn request; the session spec

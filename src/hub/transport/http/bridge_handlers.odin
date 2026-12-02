@@ -15,6 +15,7 @@ import "core:sync"
 import "core:time"
 import "core:unicode/utf8"
 import contracts "odin_test:contracts"
+import appstream "odin_test:lib/appstream"
 import domain "odin_test:hub/domain"
 import delivery "odin_test:hub/service/delivery"
 import iface "odin_test:hub/repository/iface"
@@ -81,6 +82,9 @@ Bridge_Handlers :: struct {
 	// REQ-WAKE-4: where an agent_wake_stuck report goes (the automation alert,
 	// F3). nil report: the frame is accepted and ignored.
 	wake_stuck: Wake_Stuck_Port,
+	// App streams between bridges (docs/app-runs.md): the relay table. nil: app_stream_* frames
+	// are refused like any unknown frame.
+	app_streams: ^appstream.Relay,
 }
 
 // Wake_Stuck_Port raises the user alert for a Bridge's agent_wake_stuck report.
@@ -1997,6 +2001,8 @@ bridge_ws_disconnect :: proc(
 	bridge_ws_log_disconnect(bridge_id, reason, connection_generation, duration_ms, still_current)
 	project_service.bridge_runtime_registry_mark_offline(h.bridge_runtime_registry, bridge_id, connection_generation)
 	stream_bridge_disconnected(h, bridge_id, connection_generation)
+	// The bridge ends its app streams with this connection; the other ends hear of it.
+	if h.app_streams != nil do appstream.relay_bridge_gone(h.app_streams, bridge_id, connection_generation)
 	// Per-bridge gauges (bridge_info with its owner/version labels, heartbeat
 	// timestamp, M3 resource gauges) are tombstoned only once NO generation is
 	// live: a replaced connection's teardown must not erase its successor's info.
@@ -2340,6 +2346,8 @@ bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, c
 		return false
 	}
 	switch kind {
+	case contracts.APP_STREAM_WIRE_KIND_DATA:
+		if h.app_streams != nil do _ = appstream.relay_handle_binary(h.app_streams, bridge_id, connection_generation, transmute([]byte)raw)
 	case contracts.STREAM_WIRE_KIND_PIECE:
 		stream_bridge_piece(h, bridge_id, connection_generation, transmute([]byte)raw)
 	case contracts.PTY_WIRE_KIND_OUTPUT:
@@ -2790,6 +2798,16 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 	// opposed to the tunnel_* frames above which belong to streams the hub originated
 	// toward a bridge. Deliberately separate names: the two directions have different
 	// lifecycles and sharing the names would make both harder to follow.
+	// App streams (lib/appstream, docs/app-runs.md): the connection's own bridge id and
+	// generation key every stream end, never a value from the frame.
+	case contracts.APP_STREAM_OPEN_FRAME, contracts.APP_STREAM_OPENED_FRAME, contracts.APP_STREAM_WINDOW_FRAME, contracts.APP_STREAM_EOF_FRAME, contracts.APP_STREAM_CLOSE_FRAME:
+		if h.app_streams == nil {
+			refusal := bridge_protocol_error_frame(type, contracts.wire_error(.Not_Implemented, "unknown_frame_type", "hub does not handle this frame type"))
+			_ = write_ws_text_frame_locked(h, bridge_id, client, refusal)
+			delete(refusal)
+		} else {
+			_ = appstream.relay_handle_text(h.app_streams, bridge_id, connection_generation, text)
+		}
 	case "proxy_open":
 		if h.shell_sessions != nil do bridge_proxy_handle_open(h, bridge_id, text)
 	case "proxy_data":

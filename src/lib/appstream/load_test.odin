@@ -1,3 +1,4 @@
+#+build !windows
 package appstream
 
 // Load numbers for the relay core (printed; asserted only for correctness and loose floors):

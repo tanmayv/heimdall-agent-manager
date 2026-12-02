@@ -55,10 +55,47 @@ Each run has a registry in the Hub (`app_endpoints`, one row per process, keyed 
   each before the start and passes it in `NINJY_SVC_<NAME>_HOST/_PORT/_URL`. The listener is kept while the run
   has a live session on that bridge and is recorded in the session, so a restarted bridge opens it again on the same
   port. Once the run has no live session there (it stopped, or the start failed), the bridge's 30 s sweep or the
-  next `app_status` closes it, two minutes after it was last given to a start. Needs on the same machine get the service's own port, as before. Until the stream relay exists, a
-  connection to a listener is accepted and closed at once, with the reason in the bridge's log.
+  next `app_status` closes it, two minutes after it was last given to a start. Needs on the same machine get the service's own port, as before. A
+  connection to a listener becomes a stream to the service (below).
 - **Feature:** a bridge advertises `app_streams_v1`. The Hub sends neither `app_registry` nor `remote_needs` to a
   bridge without it; a start that needs it waits with `bridge_without_streams`.
+
+## Streams between machines
+
+A connection to a remote-need listener is relayed as raw TCP through the Hub to the service's process on its own
+bridge, over the bridges' existing Hub connections (`lib/appstream`, frames in `contracts/app_stream.odin`). The Hub
+keeps no buffer for a stream; it forwards and counts.
+
+- **Frames.** Control frames are JSON text: `app_stream_open` (bridge → Hub: run, service, the generation its
+  snapshot holds), `app_stream_connect` (Hub → the service's bridge), `app_stream_opened`, `app_stream_window`
+  (credit), `app_stream_eof` (one direction finished: half close) and `app_stream_close` (with a reason). Data are
+  binary frames of kind `0x05` in the session-frame layout, at most 8 KiB each. Stream ids are chosen by each end and
+  scoped by the Hub to the bridge's connection, so ids from another bridge or an earlier connection never match.
+- **Authorization, on every open.** The run is looked up under the owner of the asking bridge (another owner's run
+  is `run_not_found`). It must be starting, running or degraded (`run_not_running`). The asking bridge must run a
+  process of the run (`not_in_run`), and one of those processes must declare the service in `needs`
+  (`undeclared_need`). The service's endpoint must be ready (`service_not_ready`) with exactly the requested
+  generation (`stale_generation`): a connection meant for a process that has since restarted is refused, never sent
+  to its successor. The service's bridge must advertise `app_streams_v1` (`bridge_without_streams`) and be
+  connected (`bridge_offline`). That bridge dials only loopback, on the port its own session of the process records;
+  the Hub never names a port (`service_gone`, `connect_failed`).
+- **Flow control.** Each direction has a credit window of 256 KiB. A sender sends only within the credit the other
+  end granted; the receiver grants it back once the bytes are written to its local socket. The Hub checks every data
+  frame against the window and closes a stream that exceeds it (`window_exceeded`); so does a bridge. A slow reader
+  therefore holds at most one window in its bridge and at most one window in flight at the Hub, per direction.
+- **Caps per run:** at most 256 open streams (`run_streams_cap`) and 64 MiB of granted windows (`run_bytes_cap`);
+  near the byte cap a stream gets a smaller window, at least 16 KiB, and below that it is refused. An open not
+  answered within 20 s ends with `open_timeout`.
+- **Closing.** A finished direction is a half close: the other side's answer still arrives. A refused or failed
+  stream resets the program's connection (it sees a reset, not a clean end), with the reason in the bridge's log.
+  A bridge that disconnects ends its streams (`hub_disconnected` on the bridge, `bridge_offline` to the other end),
+  and a service that resets its connection resets the client's (`reset`).
+- **Cadence.** While streams carried bytes in the last 2 s a bridge's Hub loop turns every 1 ms; after that it turns
+  every 25 ms, so the first bytes after a quiet period may wait up to that long.
+- **Measured** in one process on loopback (`test_app_stream_load`: the real relay and bridge endpoints, no network or
+  WebSocket): one stream 334 MiB/s (direct 2.7 GiB/s); a 64-byte round trip adds about 0.7 ms at p50 (p99 1.1 ms),
+  mostly the test pumps' polling; 100 parallel connections each echoing 2 MiB finish in 0.65 s (307 MiB/s in
+  total), never with more than one window unacknowledged at the Hub.
 
 ## Scripts
 
@@ -79,8 +116,8 @@ unshared volume of a process needs the app stopped, and a script that needs a pr
 
 ## Limits
 
-- One machine per run: roles bound to different machines are still refused, so remote needs and other bridges'
-  snapshots are not used yet. A file part is at most about 256 KiB of data, because a bridge command holds 1 MiB.
+- One machine per run: roles bound to different machines are still refused, so remote needs, other bridges'
+  snapshots and streams between machines are not used by a run yet. A file part is at most about 256 KiB of data, because a bridge command holds 1 MiB.
 - Run folders and input files are not pruned yet.
 - The Hub sees process, script and input definitions (labels too) and plain input values, never a command.
 - A script's timeout is not enforced while its bridge has restarted and cannot reach the Hub.

@@ -755,6 +755,8 @@ BRIDGE_HUB_INBOUND_BUDGET :: 32
 bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 0) {
 	if sync.atomic_load(&bridge_hub_traffic_stopped) do return
 	defer bridge_tool_live_disconnect()
+	// App streams belong to this connection: the Hub forgets them when it ends (app_streams.odin).
+	defer app_streams_disconnected()
 	connection_generation := bridge_command_dispatch_begin_connection()
 	stream_connection(true)
 	defer stream_connection(false)
@@ -797,7 +799,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 			// REQ-PTY-NET-3: a BINARY frame from the hub is pty input (a pty_wire session
 			// frame). It never enters the command dispatcher: no command_id, no result.
 			if opcode == 0x2 {
-				bridge_hub_handle_binary_frame(conn, transmute([]byte)text)
+				if !app_streams_hub_binary(transmute([]byte)text) do bridge_hub_handle_binary_frame(conn, transmute([]byte)text)
 				delete(text)
 				continue
 			}
@@ -812,11 +814,11 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 				assembled, complete, ok := hub_command_reassemble(&reassemblies, text)
 				if !ok { ws.abort(conn); delete(text); break }
 				if ok && complete {
-					if !stream_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
+					if !app_streams_hub_text(assembled) && !stream_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
 					delete(assembled)
 				}
 			} else {
-				if !stream_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
+				if !app_streams_hub_text(text) && !stream_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
 			}
 			delete(text)
 			if sync.atomic_load(&bridge_hub_traffic_stopped) do break
@@ -854,6 +856,8 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		pty_more := bridge_pty_stream_drain_outgoing(conn)
 		// REQ-VOICE-6: byte-budgeted like the pty drain, and busy for the same reason.
 		tunnel_more := bridge_tunnel_data_drain_outgoing(conn)
+		// App streams: byte-budgeted the same way, and busy while streams carry bytes.
+		app_streams_more := app_streams_drain(conn)
 		bridge_lsp_drain_outgoing(conn)
 		// bridge_log relay: at most one frame per iteration, only after
 		// bridge_ready (this loop), gated by the telemetry switch inside.
@@ -887,7 +891,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// Yield after a bounded burst. Idle connections retain the low-wake cadence;
 		// busy connections do not artificially process only 40 frames per second.
 		stream_more := stream_hub_drain(conn)
-		time.sleep(1 * time.Millisecond if inbound_count > 0 || pty_more || tunnel_more || stream_more else 25 * time.Millisecond)
+		time.sleep(1 * time.Millisecond if inbound_count > 0 || pty_more || tunnel_more || stream_more || app_streams_more else 25 * time.Millisecond)
 	}
 }
 

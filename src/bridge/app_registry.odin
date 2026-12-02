@@ -12,8 +12,8 @@ package main
 // app_remote_listeners_prune, which the bridge's periodic sweep (shell_exit_sweep.odin) and every
 // app_status run, after a grace that covers a start or restart in progress.
 //
-// Until the stream relay exists (B2), a connection to a listener is accepted and closed at once,
-// with the reason in the bridge's log.
+// A connection to a listener becomes a stream through the Hub to the service's bridge
+// (app_streams.odin), for the generation of the service this bridge's snapshot holds.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -223,9 +223,7 @@ app_remote_listener_accept :: proc(l: ^App_Remote_Listener) {
 			time.sleep(50 * time.Millisecond) // a failing accept must not spin
 			continue
 		}
-		// No stream relay yet: the caller sees the connection end at once.
-		fmt.printfln("bridge app: connection to %s of run %s closed: streams to another machine are not available yet", l.service, l.run_id)
-		net.close(client)
+		app_streams_open_from_listener(client, l.run_id, l.service) // owns client from here
 	}
 	net.close(l.socket)
 	app_remote_listener_free(l)

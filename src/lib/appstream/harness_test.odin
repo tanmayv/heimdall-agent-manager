@@ -1,3 +1,4 @@
+#+build !windows
 package appstream
 
 // An in-process Hub for the tests: bridge "A" (origin, with a loopback listener standing in for a

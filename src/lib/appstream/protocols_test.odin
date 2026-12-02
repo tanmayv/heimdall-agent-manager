@@ -1,3 +1,4 @@
+#+build !windows
 package appstream
 
 // Real protocols through the relay: HTTP/1.1 with chunked bodies both ways and keep-alive, a
