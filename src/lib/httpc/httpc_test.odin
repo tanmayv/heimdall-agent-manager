@@ -700,6 +700,21 @@ tls_end_to_end_with_test_ca :: proc(t: ^testing.T) {
 	r4, e4 := send({method = .GET, url = good, timeout_ms = 5000, _test_ca_blob = string(other_pem)})
 	response_destroy(&r4)
 	testing.expectf(t, e4 == .Certificate, "unrelated CA blob: %v", e4)
+
+	// Production per-request overrides do not leak to the next transfer.
+	r5, e5 := send({method = .GET, url = good, timeout_ms = 5000, tls_ca_pem = string(pem)})
+	defer response_destroy(&r5)
+	testing.expectf(t, e5 == .None && r5.status == 200, "request CA: err=%v status=%d", e5, r5.status)
+	r6, e6 := send({method = .GET, url = by_ip, timeout_ms = 5000, tls_ca_pem = string(pem)})
+	defer response_destroy(&r6)
+	testing.expect_value(t, e6, Error.Certificate)
+	r7, e7 := send({method = .GET, url = by_ip, timeout_ms = 5000, tls_skip_verify = true})
+	defer response_destroy(&r7)
+	testing.expectf(t, e7 == .None && r7.status == 200, "request verify-off: err=%v status=%d", e7, r7.status)
+	r8, e8 := send({method = .GET, url = by_ip, timeout_ms = 5000})
+	defer response_destroy(&r8)
+	testing.expect_value(t, e8, Error.Certificate)
+
 }
 
 // ---- default trust anchors (ca.odin) -------------------------------------------------

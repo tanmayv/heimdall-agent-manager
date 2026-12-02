@@ -164,9 +164,12 @@ Request :: struct {
 	max_redirects:      int,
 	// Optional: set (atomically) to true from another thread to abort => .Aborted.
 	cancel:             ^bool,
+	// TLS verification is on unless explicitly disabled for this request.
+	tls_skip_verify: bool,
+	// Optional exclusive trust bundle, scoped to this request.
+	tls_ca_pem: string,
 	// Tests only: a CA bundle used exactly like HAM_TLS_CA_FILE, so a test need
-	// not mutate the process environment while other tests read it. Production
-	// code configures trust through the environment.
+	// not mutate the process environment while other tests read it.
 	_test_ca_file:      string,
 	// Tests only: a PEM bundle in memory, loaded with CURLOPT_CAINFO_BLOB as
 	// the embedded Linux fallback is (exclusive, like _test_ca_file).

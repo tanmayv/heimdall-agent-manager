@@ -28,7 +28,7 @@ router_add_voice :: proc(router: ^Router, h: ^Voice_Handlers) {
 		{"GET", "/api/v1/voice/providers"}, {"POST", "/api/v1/voice/providers"},
 		{"GET", "/api/v1/voice/providers/*"}, {"PUT", "/api/v1/voice/providers/*"},
 		{"DELETE", "/api/v1/voice/providers/*"}, {"GET", "/api/v1/voice/providers/*/target"},
-		{"PUT", "/api/v1/voice/providers/*/secrets"}, {"GET", "/api/v1/voice/profile"},
+		{"POST", "/api/v1/voice/providers/*/test"}, {"PUT", "/api/v1/voice/providers/*/secrets"}, {"GET", "/api/v1/voice/profile"},
 		{"PUT", "/api/v1/voice/profile"}, {"DELETE", "/api/v1/voice/profile"},
 	}) {
 		router_add(router, route.method, route.path, rawptr(h), voice_handler)
@@ -44,7 +44,11 @@ voice_fields :: proc(obj: json.Object, allowed: ..string) -> bool {
 }
 
 voice_body :: proc(req: Request, out: ^$T, allowed: ..string) -> (json.Object, bool) {
-	if len(req.body) > 96*1024 || strings.index_byte(req.body, 0) >= 0 do return nil, false
+	return voice_body_with_limit(req, out, 96*1024, ..allowed)
+}
+
+voice_body_with_limit :: proc(req: Request, out: ^$T, limit: int, allowed: ..string) -> (json.Object, bool) {
+	if len(req.body) > limit || strings.index_byte(req.body, 0) >= 0 do return nil, false
 	value, err := json.parse_string(req.body, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
 	obj, ok := value.(json.Object)
 	if err != .None || !ok || !voice_fields(obj, ..allowed) do return nil, false
@@ -106,6 +110,7 @@ voice_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	id, action := path_part(req.path, 5), path_part(req.path, 6)
 	if (id != "" || action != "") && (!strings.has_prefix(id, "vp_") || !c.voice_token_valid(id, 128)) do return voice_error(req, voice.invalid("invalid voice provider ID"))
 	if action == "secrets" do return voice_secrets_handler(h, req, auth, id)
+	if action == "test" do return voice_provider_test_handler(h, req, auth, id)
 	uow, began, begin_err := r.unit_of_work_begin(h.factory)
 	if !began do return voice_error(req, begin_err)
 	defer r.unit_of_work_rollback(&uow)
