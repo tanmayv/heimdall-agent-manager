@@ -162,7 +162,7 @@ voice_wake_ready_loss_scenario :: proc(t: ^testing.T, fixture: ^Coordinator_Wake
 		defer r.unit_of_work_rollback(&uow)
 		repo := uow.repos.voice
 		for id, i in ([2]string{"stt", "tts"}) {
-			protocol := "openai-transcriptions" if i == 0 else "openai-speech"
+			protocol := "openai-transcriptions" if i == 0 else "elevenlabs-stream-input"
 			put_err := repo.put(repo.ctx, {id = id, owner_user_id = string(f.owner),
 				config = {name = id, kind = id, protocol = protocol, location = {
 					kind = "bridge", bridge_id = f.bridge_pin, scheme = "http", host = "127.0.0.1", port = 8770}}}, true)
