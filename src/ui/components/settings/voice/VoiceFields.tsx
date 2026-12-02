@@ -21,7 +21,7 @@ export function VoiceField({ label, children }: { label: string; children: React
 
 export function VoiceSelect({ children, className, ...props }: SelectHTMLAttributes<HTMLSelectElement>) {
   return <span className="relative block min-w-0">
-    <select {...props} className={['peer block min-h-11 w-full min-w-0 appearance-none rounded-[var(--radius-md)] border border-subtle bg-surface-raised py-2 pl-3 pr-8 text-body text-primary focus-visible:border-accent focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-[.45] md:min-h-9', className].filter(Boolean).join(' ')}>
+    <select {...props} className={['peer block min-h-11 w-full min-w-0 appearance-none rounded-[var(--radius-md)] border border-subtle bg-subtle py-2 pl-3 pr-8 text-body text-primary focus-visible:border-accent focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-[.45] md:min-h-9', className].filter(Boolean).join(' ')}>
       {children}
     </select>
     <Icon name="chevron-down" size="sm" className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted peer-disabled:opacity-[.45]" />

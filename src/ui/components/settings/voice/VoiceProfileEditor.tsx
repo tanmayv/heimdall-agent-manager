@@ -64,7 +64,7 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
             <Text id="voice-profile-enable-label" role="label">Enable voice</Text>
             <Text role="body-sm" tone="muted">Use this profile for voice calls and voice notes.</Text>
           </div>
-          <Toggle checked={profile.enabled} onChange={enabled => patch({ enabled })} aria-labelledby="voice-profile-enable-label"
+          <Toggle mobileTouchTarget checked={profile.enabled} onChange={enabled => patch({ enabled })} aria-labelledby="voice-profile-enable-label"
             data-debug-id="voice-profile-enable" />
         </div>
         <div className={voiceGrid}>
