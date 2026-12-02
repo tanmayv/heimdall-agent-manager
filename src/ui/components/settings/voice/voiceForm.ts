@@ -19,7 +19,7 @@ export const defaultConfig = (): VoiceConfig => ({
 export type HeaderRow = VoiceHeader & { rowId: number };
 export const requiresSecret = (config: VoiceConfig, name: string) => {
   const key = name.trim().toLowerCase();
-  return ['authorization', 'cookie', 'x-api-key'].includes(key) ||
+  return ['authorization', 'cookie', 'x-api-key', 'xi-api-key'].includes(key) ||
     (config.auth_style === 'header' && key !== '' && key === config.auth_name.trim().toLowerCase());
 };
 

@@ -1,32 +1,17 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useDispatch } from 'react-redux';
-import { ApiError, apiUrl, cookieJsonFetch, cookieMutation, errorFromResponse, queryErrorStatus } from '../../api/cookieFetch';
+import { ApiError, apiUrl, cookieMutation, errorFromResponse } from '../../api/cookieFetch';
 import { chatEndpoints, useFetchConversationMessagesQuery } from '../../api/endpoints/chats';
-import { heimdallApi } from '../../api/heimdallApi';
 import { authenticatedStreamUrl } from '../../api/userStreamUrl';
 import { getExpectedUserGeneration, getExpectedUserId } from '../../utils/expectedUser';
 import { prepareChatWriteIntent } from '../../utils/chatWriteIntent';
 import { buildConversationHash } from '../../utils/conversationUrl';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
-import { CallManager, EMPTY_CALL, type CallFocus, type CallSnapshot, type VoiceProfile } from '../../services/voice/CallManager';
+import { CallManager, EMPTY_CALL, type CallFocus, type CallSnapshot } from '../../services/voice/CallManager';
 import { observeAssistantOutput, durableReplyObservation } from '../../services/voice/assistantObservation';
 import { openCapture, openPlayback } from '../../services/voice/browserAudio';
 import { encodeOggOpus, supportsOggOpus } from '../../services/voice/oggOpus';
 
-const callApi = heimdallApi.injectEndpoints({
-  endpoints: build => ({
-    voiceCallProfile: build.query<VoiceProfile | null, void>({
-      async queryFn() {
-        try { return { data: await cookieJsonFetch('/voice/profile') }; }
-        catch (error) {
-          if (queryErrorStatus(error) === 404) return { data: null };
-          return { error: { status: 'CUSTOM_ERROR', error: 'Could not load your voice profile.' } };
-        }
-      },
-    }),
-  }),
-});
-export const useVoiceCallProfile = callApi.useVoiceCallProfileQuery;
 
 function deviceId() {
   const key = 'heimdall-voice-device';
@@ -85,7 +70,7 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
         session_id: focus.session_id, device_id: focus.device_id, epoch: focus.epoch,
       }, { keepalive: true });
     },
-    async connect(focus, opus) {
+    async connect(focus, opus, signal) {
       const { ticket } = await cookieMutation('/me/ws-ticket', 'POST');
       if (!ticket) throw new Error('Could not attach voice socket.');
       const url = new URL(await authenticatedStreamUrl('/api/v1/voice/sessions/' + encodeURIComponent(focus.session_id)));
@@ -93,6 +78,7 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       url.searchParams.set('epoch', String(focus.epoch));
       url.searchParams.set('ticket', ticket);
       if (opus) url.searchParams.set('ogg_opus', '1');
+      signal.throwIfAborted();
       return new WebSocket(url);
     },
     capture: openCapture,
@@ -152,20 +138,49 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       return { agentId: focus.agent_instance_id, conversationId, href: buildConversationHash([focus.agent_instance_id]),
         writeGeneration: Number(row.write_generation) || undefined, name: String(row.agent_name || row.display_name || 'Agent') };
     },
-    speakStatus(text, language) {
-      if (!window.speechSynthesis || !text) return () => {};
-      const line = new SpeechSynthesisUtterance(text);
-      line.lang = language && language !== 'auto' ? language : 'en';
-      window.speechSynthesis.speak(line);
-      return () => { if (line.text) { line.text = ''; window.speechSynthesis.cancel(); } };
+    speakStatus(text, language, events) {
+      const synthesis = window.speechSynthesis;
+      if (!synthesis || !window.SpeechSynthesisUtterance || !text) {
+        events.error();
+        return () => {};
+      }
+      let line: SpeechSynthesisUtterance | undefined;
+      const detach = () => {
+        if (!line) return false;
+        line.onstart = line.onend = line.onerror = null;
+        line = undefined;
+        return true;
+      };
+      try {
+        line = new window.SpeechSynthesisUtterance(text);
+        line.lang = language && language !== 'auto' ? language : 'en';
+        line.onstart = events.start;
+        line.onend = () => { if (detach()) events.end(); };
+        line.onerror = () => { if (detach()) events.error(); };
+        synthesis.speak(line);
+      } catch {
+        detach();
+        events.error();
+      }
+      return () => { if (detach()) synthesis.cancel(); };
     },
   }), [dispatch, injected]);
   const snapshot = useSyncExternalStore(manager.subscribe, manager.snapshot);
   useEffect(() => {
     const unsubscribe = observeAssistantOutput(manager.observe);
-    const detach = () => manager.destroy();
-    window.addEventListener('pagehide', detach);
-    return () => { unsubscribe(); window.removeEventListener('pagehide', detach); detach(); };
+    const visibility = () => manager.setForeground(document.visibilityState !== 'hidden');
+    const hide = () => manager.setForeground(false);
+    visibility();
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', hide);
+    window.addEventListener('pageshow', visibility);
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pagehide', hide);
+      window.removeEventListener('pageshow', visibility);
+      manager.destroy();
+    };
   }, [manager]);
   const conversationId = snapshot.active?.target.conversationId;
   return <CallContext.Provider value={manager}>

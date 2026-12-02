@@ -91,10 +91,17 @@ health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, models: []c.Vo
 	req, re := provider_request(p, .GET, {"models"}, cancel)
 	if re != "" do return 0, nil, re
 	req.max_response_bytes = 1024*1024
-	listing: json.Object
+	elevenlabs := p.config.protocol == "elevenlabs-stream-input"
+	listing: json.Value
 	meta, err_http := httpc.send_json(req, &listing, context.temp_allocator)
 	if e := result_error(meta.status, err_http); e != "" do return meta.status, nil, e
-	rows, ok := listing["data"].(json.Array)
+	rows: json.Array
+	ok: bool
+	if elevenlabs {
+		rows, ok = listing.(json.Array)
+	} else if obj, is_object := listing.(json.Object); is_object {
+		rows, ok = obj["data"].(json.Array)
+	}
 	if !ok do return meta.status, nil, "voice_invalid_model_listing"
 	// Forward only bounded identifiers, never the engine's raw JSON.
 	models_out := make([dynamic]c.Voice_Test_Model, context.temp_allocator)
@@ -103,7 +110,10 @@ health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, models: []c.Vo
 	for raw in rows {
 		row, is_object := raw.(json.Object)
 		if !is_object do continue
-		id := voice_option_id(row["id"])
+		if elevenlabs {
+			if capable, known := row["can_do_text_to_speech"].(json.Boolean); known && !bool(capable) do continue
+		}
+		id := voice_option_id(row["model_id"] if elevenlabs else row["id"])
 		if id == "" || seen_models[id] do continue
 		seen_models[id] = true
 		voices := make([dynamic]string, context.temp_allocator)
@@ -230,6 +240,7 @@ Synthesis :: struct {
 
 speak :: proc(p: Provider, text: string, settings: Settings = {}, format: Synthesis_Format = .PCM,
               consume: httpc.Body_Consumer = nil, userdata: rawptr = nil) -> (Synthesis, Meter, Speech_Error) {
+	if p.config.protocol == "elevenlabs-stream-input" do return elevenlabs_speak(p, text, settings, format, consume, userdata)
 	if p.config.protocol != "openai-speech" do return {}, {}, "voice_unsupported_protocol"
 	req, err := provider_request(p, .POST, {"audio", "speech"}, settings.cancel)
 	if err != "" do return {}, {}, err

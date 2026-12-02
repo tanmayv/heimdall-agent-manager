@@ -7,12 +7,15 @@ import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
 const profile = { enabled: true, stt_provider_id: 'stt', tts_provider_id: 'tts', language: 'en' };
 const playbackStub = () => ({
-  push: () => true, afterQueued(done: () => void) { done(); }, duck() {}, clear() {}, close() {},
+  push(_pcm: Uint8Array, scheduled?: (hasStarted: () => boolean) => void) { scheduled?.(() => true); return true; },
+  afterQueued(done: () => void) { done(); }, duck() {}, clear() {}, close() {},
 });
 
-async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) {
+async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel',
+  speakStatus: CallEnvironment['speakStatus'] = () => () => {}) {
   const wire: any[] = [];
   const cancellations: any[] = [];
+  const spoken: string[] = [];
   let capture: any, playing: (value: boolean) => void;
   const socket: any = {
     readyState: 1, bufferedAmount: 0, send(text: string) { wire.push(JSON.parse(text)); }, close() {},
@@ -25,13 +28,13 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) 
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
     playback(update) { playing = update; return playback(update); },
     async supportsOpus() { return false; }, async encodeOpus() { return []; },
-    async send() { return 'irrelevant'; }, async cancel(...args) { cancellations.push(args); },
+    async send(_, text) { spoken.push(text); return 'speech_' + spoken.length; }, async cancel(...args) { cancellations.push(args); },
     async decrypt(text) { return text; },
-    async resolveTarget() { return target; }, speakStatus: () => () => {},
+    async resolveTarget() { return target; }, speakStatus,
   };
   const manager = new CallManager(env);
   t.after(() => manager.destroy());
-  await manager.start(target, profile);
+  await manager.start(target, { ...profile, interrupt_policy: policy });
   const control = (data: object) => socket.onmessage({ data: JSON.stringify(data) });
   control({ type: 'voice_tts_unavailable' }); // isolate reply TTS from the status line
   control({ type: 'voice_status', phase: 'ready' });
@@ -47,7 +50,32 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) 
     const start = wire.filter(event => event.type === 'speech.start').at(-1);
     control({ type: 'transcript.partial', utterance_id: start.utterance_id, text });
   };
-  return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech };
+  const beginSpeech = () => {
+    playing(true);
+    capture.start();
+    return wire.filter(event => event.type === 'speech.start').at(-1).utterance_id;
+  };
+  const endSpeech = () => capture.end(true);
+  const deliverTranscript = async (utterance_id: string, text: string) => {
+    control({ type: 'transcript.final', utterance_id, text });
+    control({ type: 'speech.ready', utterance_id });
+    await setImmediate();
+  };
+  const say = async (text: string) => {
+    const utterance = beginSpeech();
+    control({ type: 'transcript.partial', utterance_id: utterance, text });
+    await endSpeech();
+    await deliverTranscript(utterance, text);
+  };
+  let down = 0;
+  const sendPCM = () => {
+    const pcm = new Uint8Array(7);
+    pcm[0] = 2;
+    new DataView(pcm.buffer).setUint32(1, down++);
+    socket.onmessage({ data: pcm.buffer });
+  };
+  return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech,
+    beginSpeech, endSpeech, deliverTranscript, say, spoken, sendPCM };
 }
 
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
@@ -267,3 +295,287 @@ for (const scenario of ['delayed acquisition', 'paused socket', 'connecting sock
     assert.deepEqual(opened, scenario === 'delayed acquisition' ? [other.agentId] : [target.agentId, other.agentId]);
   });
 }
+
+test('backgrounding aborts an in-flight attachment and its late socket cannot replace the resumed call', async t => {
+  const pending = deferred<WebSocket>();
+  const firstStarted = deferred<AbortSignal>();
+  const resumed = deferred<void>();
+  const focus = { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' };
+  const makeSocket = () => ({
+    onmessage: null as null | ((event: { data: string }) => void),
+    closes: 0,
+    close() { this.closes++; },
+  });
+  const first = makeSocket();
+  const second = makeSocket();
+  let captures = 0;
+  let attempts = 0;
+  const manager = new CallManager({
+    deviceId: 'tab',
+    async acquire() { return { conflict: false, focus }; },
+    async connect(selected, _opus, signal) {
+      assert.deepEqual(selected, focus);
+      if (++attempts === 1) { firstStarted.resolve(signal); return pending.promise; }
+      resumed.resolve();
+      return second as unknown as WebSocket;
+    },
+    async capture() { captures++; return { close() {}, mute() {} }; },
+    playback: playbackStub,
+    async supportsOpus() { return false; },
+  } as CallEnvironment);
+  t.after(() => manager.destroy());
+  const start = manager.start(target, profile);
+  const signal = await firstStarted.promise;
+  manager.setForeground(false);
+  assert.equal(signal.aborted, true);
+  assert.equal(manager.snapshot().active?.state, 'paused');
+  assert.equal(attempts, 1);
+  manager.setForeground(true);
+  await resumed.promise;
+  await setImmediate();
+  pending.resolve(first as unknown as WebSocket);
+  await start;
+  assert.equal(first.closes, 1);
+  assert.equal(first.onmessage, null);
+  assert.equal(second.closes, 0);
+  for (const event of [{ type: 'voice_status', phase: 'ready' }, { type: 'voice_codec', codec: 'pcm16' }]) {
+    second.onmessage?.({ data: JSON.stringify(event) });
+  }
+  assert.equal(captures, 1);
+  assert.equal(manager.snapshot().active?.state, 'listening');
+});
+
+test('a call that exhausts the device-loss grace cannot reconnect on foreground', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  let attachments = 0;
+  const manager = new CallManager({
+    deviceId: 'tab',
+    async acquire() {
+      return { conflict: false, focus: { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' } };
+    },
+    async connect() { attachments++; return { close() {} } as WebSocket; },
+    playback: playbackStub,
+    async supportsOpus() { return false; },
+  } as CallEnvironment);
+  t.after(() => manager.destroy());
+  await manager.start(target, profile);
+  manager.setForeground(false);
+  t.mock.timers.tick(119_999);
+  assert.equal(manager.snapshot().active?.state, 'paused');
+  assert.equal(attachments, 1);
+  t.mock.timers.tick(1);
+  manager.setForeground(true);
+  await Promise.resolve();
+  assert.equal(manager.snapshot().active, undefined);
+  assert.match(manager.snapshot().error?.text ?? '', /could not reconnect/);
+  assert.equal(attachments, 1);
+});
+
+for (const policy of ['cancel', 'queue'] as const) {
+  test(policy + ' ignores two adjacent echoed segments and keeps only a genuine suffix', async t => {
+    const f = await fixture(t, playbackStub, policy);
+    const first = 'The build passed.';
+    const second = 'Tests are green.';
+    const echoed = first + ' ' + second;
+    f.acknowledge('user-input');
+    f.observe(echoed, ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+    await setImmediate();
+    const [turn] = f.tts();
+    const turnRef = { turn_id: turn.turn_id, turn_seq: turn.turn_seq };
+    for (const [index, text] of [first, second].entries()) {
+      const segment = { ...turnRef, segment_id: 'segment-' + index, text };
+      f.control({ type: 'tts.segment', ...segment });
+      f.sendPCM();
+      if (index === 0) f.control({ type: 'tts.segment.end', ...segment });
+    }
+    // The first segment is now history and the second is still playing.
+    // No transcript or guarded cancellation may come from silence.
+    await f.say(echoed);
+    assert.deepEqual(f.spoken, []);
+    assert.deepEqual(f.cancellations, []);
+    assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 0);
+
+    await f.say(echoed + ' Please check the logs.');
+    f.control({ type: 'tts.segment.end', ...turnRef, segment_id: 'segment-1', text: second });
+    if (policy === 'queue') {
+      assert.deepEqual(f.spoken, [], 'the genuine suffix waits for the previous reply');
+      f.observe(echoed, ['user-input'], { final: true });
+      await setImmediate();
+      f.control({ type: 'tts.turn.end', ...turnRef });
+      await setImmediate();
+      assert.equal(f.cancellations.length, 0);
+      assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 0);
+    } else {
+      assert.equal(f.cancellations.length, 1);
+      assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+    }
+    assert.deepEqual(f.spoken, ['Please check the logs.']);
+  });
+}
+
+test('the first audible segment is retained while five short segments await playback drain', async t => {
+  const marks: Array<() => void> = [];
+  let queued = 0;
+  const f = await fixture(t, () => ({
+    ...playbackStub(),
+    push(_pcm, scheduled) {
+      const index = ++queued;
+      scheduled?.(() => index === 1);
+      return true;
+    },
+    afterQueued(callback) { marks.push(callback); },
+  }));
+  const texts = ['This segment plays first.', 'Second short phrase.', 'Third short phrase.',
+    'Fourth distinct phrase.', 'Fifth queued phrase.'];
+  f.acknowledge('user-input');
+  f.observe(texts.join(' '), ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+  await setImmediate();
+  const [turn] = f.tts();
+  for (const [index, text] of texts.entries()) {
+    const segment = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'segment-' + index, text };
+    f.control({ type: 'tts.segment', ...segment });
+    f.sendPCM();
+    f.control({ type: 'tts.segment.end', ...segment });
+  }
+  assert.equal(queued, 5);
+  assert.equal(marks.length, 5, 'transport outran the playback clock');
+  await f.say(texts[0]);
+  assert.deepEqual(f.spoken, []);
+  assert.deepEqual(f.cancellations, []);
+  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 0);
+});
+
+for (const arrives of ['after speech.end', 'before speech.end but not yet audible']) {
+  test('genuine speech survives matching audio ' + arrives, async t => {
+    let queued = 0;
+    let secondAudible = false;
+    const f = await fixture(t, () => ({
+      ...playbackStub(),
+      push(_pcm, scheduled) {
+        const index = ++queued;
+        scheduled?.(() => index === 1 || secondAudible);
+        return true;
+      },
+      afterQueued() {},
+    }));
+    const cue = 'The agent is answering another question.';
+    const spoken = 'Please check the logs.';
+    f.acknowledge('user-input');
+    f.observe(cue + ' ' + spoken, ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+    await setImmediate();
+    const [turn] = f.tts();
+    const segment = (text: string, segment_id: string) => {
+      const info = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id, text };
+      f.control({ type: 'tts.segment', ...info });
+      f.sendPCM();
+      f.control({ type: 'tts.segment.end', ...info });
+    };
+    segment(cue, 'first');
+    const utterance = f.beginSpeech();
+    if (arrives.startsWith('before')) segment(spoken, 'late');
+    await f.endSpeech();
+    if (arrives.startsWith('after')) segment(spoken, 'late');
+    // STT is still finalizing, but the user is no longer capturing.
+    secondAudible = true;
+    await f.deliverTranscript(utterance, spoken);
+    assert.deepEqual(f.spoken, [spoken]);
+    assert.equal(f.cancellations.length, 1);
+  });
+}
+
+test('unavailable browser status speech does not discard a matching spoken request', async t => {
+  const f = await fixture(t, playbackStub, 'cancel', (_text, _language, events) => {
+    events.error();
+    return () => {};
+  });
+  await f.say('Agent');
+  assert.deepEqual(f.spoken, ['Agent']);
+});
+
+function fakeStatusSynthesis() {
+  const lines: Array<{ events: Parameters<CallEnvironment['speakStatus']>[2]; cancelled: boolean }> = [];
+  const speakStatus: CallEnvironment['speakStatus'] = (_text, _language, events) => {
+    const line = { events, cancelled: false };
+    lines.push(line);
+    return () => { line.cancelled = true; };
+  };
+  return { lines, speakStatus };
+}
+
+test('delayed browser status speech does not discard a matching request captured before start', async t => {
+  const { lines, speakStatus } = fakeStatusSynthesis();
+  const f = await fixture(t, playbackStub, 'queue', speakStatus);
+  const utterance = f.beginSpeech();
+  await f.endSpeech();
+  lines[0].events.start();
+  await f.deliverTranscript(utterance, 'Agent');
+  assert.deepEqual(f.spoken, ['Agent']);
+});
+
+test('a started browser status cue filters echo during playback and only briefly after end', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100 });
+  const { lines, speakStatus } = fakeStatusSynthesis();
+  const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+  lines[0].events.start();
+  t.mock.timers.tick(20_000);
+  await f.say('Connected to Agent.');
+  assert.deepEqual(f.spoken, []);
+  lines[0].events.end();
+  await f.say('Connected to Agent.');
+  assert.deepEqual(f.spoken, []);
+  t.mock.timers.tick(1501);
+  await f.say('Agent');
+  assert.deepEqual(f.spoken, ['Agent']);
+});
+
+for (const started of [false, true]) {
+  test('a replaced browser status cue cannot filter subsequent speech ' + (started ? 'after' : 'before') + ' start', async t => {
+    const { lines, speakStatus } = fakeStatusSynthesis();
+    const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+    if (started) lines[0].events.start();
+    f.control({ type: 'voice_status', phase: 'ready', agent: 'Scout' });
+    assert.equal(lines[0].cancelled, true);
+    lines[0].events.start(); // a stale event from the cancelled utterance
+    await f.say('Agent');
+    assert.deepEqual(f.spoken, ['Agent']);
+    f.manager.hangup();
+    assert.equal(lines[1].cancelled, true);
+  });
+}
+
+test('a failed browser status cue does not filter later matching speech', async t => {
+  const { lines, speakStatus } = fakeStatusSynthesis();
+  const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+  lines[0].events.start();
+  lines[0].events.error();
+  await f.say('Agent');
+  assert.deepEqual(f.spoken, ['Agent']);
+});
+
+for (const action of ['destroy', 'redial', 'dismiss', 'background'] as const) {
+  test('a failed wake keeps the final status cue owned until ' + action, async t => {
+    const { lines, speakStatus } = fakeStatusSynthesis();
+    const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+    f.control({ type: 'voice_status', phase: 'failed' });
+    const finalCue = lines.at(-1)!;
+    assert.equal(lines.length, 2);
+    assert.equal(f.manager.snapshot().active, undefined);
+    assert.match(f.manager.snapshot().error?.text ?? '', /Could not start/);
+    assert.equal(finalCue.cancelled, false, 'the final cue may still play on the error screen');
+    if (action === 'redial') await f.manager.start(target, profile);
+    else if (action === 'background') f.manager.setForeground(false);
+    else f.manager[action]();
+    assert.equal(finalCue.cancelled, true, 'owner teardown must cancel the pending browser utterance');
+  });
+}
+
+test('a failed wake lets the final cue complete without cancelling it on teardown', async t => {
+  const { lines, speakStatus } = fakeStatusSynthesis();
+  const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+  f.control({ type: 'voice_status', phase: 'failed' });
+  const finalCue = lines.at(-1)!;
+  finalCue.events.start();
+  finalCue.events.end();
+  f.manager.destroy();
+  assert.equal(finalCue.cancelled, false);
+});

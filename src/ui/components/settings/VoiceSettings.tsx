@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useDispatch } from 'react-redux';
 import { Badge, Button, Panel, Spinner, StatusPill, Text } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
+import { invalidateVoiceCallProfile } from '../../api/endpoints/voiceCall';
 import { voiceApi, type VoiceProfile, type VoiceProvider } from '../../api/voice';
 import { VoiceIssue } from './voice/VoiceFields';
 import { VoiceProfileEditor } from './voice/VoiceProfileEditor';
@@ -19,6 +21,7 @@ function locationLabel(location: VoiceProvider['config']['location']) {
 }
 
 export function VoiceSettings() {
+  const dispatch = useDispatch();
   const [providers, setProviders] = useState<VoiceProvider[]>([]);
   const [profile, setProfile] = useState<VoiceProfile>();
   const [loadIssue, setLoadIssue] = useState('');
@@ -102,7 +105,10 @@ export function VoiceSettings() {
     </Panel>
     {edit !== undefined && <VoiceProviderEditor key={edit?.id || 'new'} initial={edit} onSaved={onSaved}
       onClose={() => setEdit(undefined)} onProbe={refreshTests} />}
-    <VoiceProfileEditor initial={profile} providers={providers} onSave={setProfile} />
+    <VoiceProfileEditor initial={profile} providers={providers} onSave={saved => {
+      setProfile(saved);
+      dispatch(invalidateVoiceCallProfile());
+    }} />
     <VoiceTestPanel providers={providers} profile={profile} onProbe={refreshTests} />
   </div>;
 }

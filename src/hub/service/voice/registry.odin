@@ -57,7 +57,7 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 	for h, i in p.headers {
 		if !c.voice_header_name_valid(h.name) || !c.voice_field_clean(h.value, 4096) || h.secret && h.value != "" do return invalid("invalid header or unsealed secret")
 		if !h.secret && (strings.equal_fold(h.name, "authorization") || strings.equal_fold(h.name, "cookie") ||
-			strings.equal_fold(h.name, "x-api-key") || p.auth_style == "header" && strings.equal_fold(h.name, p.auth_name)) {
+			strings.equal_fold(h.name, "x-api-key") || strings.equal_fold(h.name, "xi-api-key") || p.auth_style == "header" && strings.equal_fold(h.name, p.auth_name)) {
 			return invalid("credential headers must be sealed")
 		}
 		for prior in p.headers[:i] do if strings.equal_fold(prior.name, h.name) do return invalid("duplicate headers")
@@ -76,7 +76,13 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 		return invalid("extra body too large")
 	}
 	extra, err := json.parse_string(p.extra_json, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
-	if _, ok := extra.(json.Object); err != .None || !ok do return invalid("extra body must be a JSON object")
+	fields, ok := extra.(json.Object)
+	if err != .None || !ok do return invalid("extra body must be a JSON object")
+	if p.protocol == "elevenlabs-stream-input" {
+		for name in fields {
+			if strings.equal_fold(name, "xi_api_key") do return invalid("credential fields must be sealed")
+		}
+	}
 	return normalize_location(&p.location)
 }
 

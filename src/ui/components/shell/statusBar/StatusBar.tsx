@@ -108,6 +108,7 @@ export function StatusBar({ modules, compact, data }: { modules: readonly Status
   useBottomChromeVar(ref);
   const { active } = useCallSnapshot();
   const ctx: StatusBarContext = { compact, data: { ...data, voiceCallActive: Boolean(active) } };
+  const callRow = compact && Boolean(active);
   return (
     <footer
       ref={ref}
@@ -116,9 +117,9 @@ export function StatusBar({ modules, compact, data }: { modules: readonly Status
       aria-label="Status bar"
       className={`ui-safe-bottom grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 bg-canvas px-2 text-muted ${compact ? 'min-h-9' : 'min-h-7'}`}
     >
-      <Slot slot="left" modules={modules} ctx={ctx} className="justify-start" />
-      <Slot slot="center" modules={modules} ctx={ctx} className="justify-center" />
-      <Slot slot="right" modules={modules} ctx={ctx} className="justify-end" />
+      <Slot slot="left" modules={modules} ctx={ctx} className={callRow ? 'row-start-2 justify-start' : 'justify-start'} />
+      <Slot slot="center" modules={modules} ctx={ctx} className={callRow ? 'col-span-3 row-start-1 flex-wrap justify-center' : 'justify-center'} />
+      <Slot slot="right" modules={modules} ctx={ctx} className={callRow ? 'col-start-3 row-start-2 justify-end' : 'justify-end'} />
     </footer>
   );
 }

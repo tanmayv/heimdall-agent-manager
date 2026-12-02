@@ -239,3 +239,18 @@ test_speech_filter_list_fences_and_quoted_indentation_across_batches :: proc(t: 
 	testing.expect_value(t, filter_lines(&filter, "  > inside_both_containers\n  > ```\n  List prose.\nAfter the list."), "List prose. After the list.")
 	testing.expect_value(t, filter_lines(&filter, "-     indented_list_code\nAfter the indented block."), "After the indented block.")
 }
+
+@(test)
+test_speech_elevenlabs_health_projects_only_speech_model_ids :: proc(t: ^testing.T) {
+	engine: fake.Engine
+	body := `[{"model_id":"eleven-flash","name":"not returned","can_do_text_to_speech":true},
+		{"model_id":"eleven-transcribe","can_do_text_to_speech":false},{"model_id":"eleven-flash"}]`
+	if !testing.expect(t, fake.start(&engine, body)) do return
+	defer fake.destroy(&engine)
+	p := test_provider(&engine, "elevenlabs-stream-input")
+	status, models, err := health(p)
+	fake.stop(&engine)
+	testing.expect_value(t, status, 200)
+	testing.expect_value(t, string(err), "")
+	if testing.expect_value(t, len(models), 1) do testing.expect_value(t, models[0].id, "eleven-flash")
+}

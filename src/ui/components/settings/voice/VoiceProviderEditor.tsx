@@ -10,7 +10,7 @@ const protocolNames: Record<VoiceProtocol, string> = {
   'openai-transcriptions': 'OpenAI-compatible transcriptions',
   'openai-realtime-transcription': 'OpenAI realtime transcription (live calls)',
   'openai-speech': 'OpenAI-compatible speech',
-  'elevenlabs-stream-input': 'ElevenLabs streaming (not available yet)',
+  'elevenlabs-stream-input': 'ElevenLabs streaming',
 };
 
 const toRows = (provider: VoiceProvider | null) => (provider?.config.headers ?? []).map((header, rowId) => ({ ...header, rowId }));
@@ -108,6 +108,7 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
     } finally { setBusy(false); onProbe(); }
   }
 
+  const elevenLabs = config.protocol === 'elevenlabs-stream-input';
   const voices = models.find(model => model.id === config.model)?.voices ?? [];
   const warnings = configWarnings(config);
   return <Panel className="min-w-0 space-y-3" data-debug-id="voice-provider-editor">
@@ -125,7 +126,16 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
             <option value="stt">Speech to text (STT)</option><option value="tts">Text to speech (TTS)</option>
           </VoiceSelect></VoiceField>
           <VoiceField label="Protocol"><VoiceSelect value={config.protocol} data-debug-id="voice-provider-protocol"
-            onChange={e => { setModels([]); edit({ protocol: e.target.value as VoiceProtocol }); }}>
+            onChange={e => {
+              const protocol = e.target.value as VoiceProtocol;
+              setModels([]);
+              if (protocol === 'elevenlabs-stream-input') {
+                setApiKey('');
+                const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
+                edit({ protocol, auth_style: 'header', auth_name: 'xi-api-key',
+                  ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.elevenlabs.io', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
+              } else edit({ protocol });
+            }}>
             {voiceProtocols[config.kind].map(protocol => <option key={protocol} value={protocol}>{protocolNames[protocol]}</option>)}
           </VoiceSelect></VoiceField>
         </div>
@@ -227,8 +237,10 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
             <VoiceField label="Model"><Input width="full" value={config.model} onChange={model => edit({ model })}
               list={models.length ? modelList : undefined} data-debug-id="voice-provider-model" /></VoiceField>
             <datalist id={modelList}>{models.map(item => <option key={item.id} value={item.id} />)}</datalist>
-            {config.kind === 'tts' && <VoiceField label="Voice"><Input width="full" value={config.voice} onChange={voice => edit({ voice })}
-              list={voices.length ? voiceList : undefined} data-debug-id="voice-provider-voice" /></VoiceField>}
+            {config.kind === 'tts' && <VoiceField label={elevenLabs ? 'Voice ID' : 'Voice'}>
+              <Input width="full" required={elevenLabs} value={config.voice} onChange={voice => edit({ voice })}
+                list={voices.length ? voiceList : undefined} data-debug-id="voice-provider-voice" />
+            </VoiceField>}
             <datalist id={voiceList}>{voices.map(voice => <option key={voice} value={voice} />)}</datalist>
             <VoiceField label="Language (optional)"><Input width="full" value={config.language} placeholder="auto, en, hi"
               onChange={language => edit({ language })} data-debug-id="voice-provider-language" /></VoiceField>

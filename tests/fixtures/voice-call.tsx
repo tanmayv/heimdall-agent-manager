@@ -17,6 +17,8 @@ const targets: Record<string, CallTarget> = {
   atlas: { agentId: 'inst_atlas', conversationId: 'chat_atlas', name: 'Atlas', href: '#atlas' },
   scout: { agentId: 'inst_scout', conversationId: 'chat_scout', name: 'Scout', href: '#scout' },
 };
+const params = new URLSearchParams(location.search);
+const mobileScenario = params.get('mobile');
 const transcripts: Array<{ device: string; body: string; voice?: VoiceInput; id: string }> = [];
 const activity: string[] = [];
 const captions: string[] = [];
@@ -26,6 +28,9 @@ let calls = 0;
 let focus: CallFocus | undefined;
 let heldTurn: any;
 let goLong = false;
+let finalSpeech = '';
+let wireSegment = '';
+const segmentStarts = new Map<string, () => boolean>();
 let capture: CaptureEvents | undefined;
 const sockets = new Map<string, FakeSocket>();
 const frame = new Float32Array(512).fill(0.4);
@@ -39,7 +44,7 @@ class FakeSocket {
   onerror: (() => void) | null = null;
   onmessage: ((event: { data: string | ArrayBuffer }) => void) | null = null;
   down = 0;
-  constructor(readonly device: string, readonly agent: string, readonly fresh: boolean) {
+  constructor(readonly device: string, readonly agent: string, readonly fresh: boolean, readonly opus: boolean) {
     setTimeout(() => {
       if (this.readyState !== 0) return;
       this.readyState = 1;
@@ -53,12 +58,12 @@ class FakeSocket {
   emit(value: Record<string, unknown>) { this.onmessage?.({ data: JSON.stringify(value) }); }
   ready() {
     this.emit({ type: 'voice_status', phase: 'ready', agent: this.agent === targets.atlas.agentId ? 'Atlas' : 'Scout', machine: 'Dawnstar', provider: 'Codex' });
-    this.emit({ type: 'voice_codec', codec: 'pcm16' });
+    this.emit({ type: 'voice_codec', codec: this.opus ? 'ogg-opus' : 'pcm16' });
   }
   chunk(event: any, length: number, suffix: string, text: string, end: boolean) {
     const segment_id = event.turn_id + suffix;
     const info = { turn_id: event.turn_id, turn_seq: event.turn_seq, segment_id };
-    this.emit({ type: 'tts.segment', ...info });
+    this.emit({ type: 'tts.segment', ...info, text });
     // Send a short synthetic tone to the production Web Audio playback graph.
     const samples = new Uint8Array(length * 2);
     const view = new DataView(samples.buffer);
@@ -71,7 +76,9 @@ class FakeSocket {
       wire[0] = 2;
       new DataView(wire.buffer).setUint32(1, this.down++);
       wire.set(part, 5);
+      wireSegment = segment_id;
       this.onmessage?.({ data: wire.buffer });
+      wireSegment = '';
     }
     if (end) this.emit({ type: 'tts.segment.end', ...info, text });
   }
@@ -82,7 +89,7 @@ class FakeSocket {
     activity.push(this.device + ':' + event.type);
     if (event.type === 'speech.start') this.speech = event.utterance_id;
     if (event.type === 'speech.end' || event.type === 'speech.discard') queueMicrotask(() => {
-      if (event.type === 'speech.end') this.emit({ type: 'transcript.final', utterance_id: this.speech, text: heldTurn ? 'Stop and let me continue' : 'Check the build status' });
+      if (event.type === 'speech.end') this.emit({ type: 'transcript.final', utterance_id: this.speech, text: mobileScenario === 'queue' && heldTurn ? finalSpeech : heldTurn ? 'Stop and let me continue' : 'Check the build status' });
       this.emit({ type: 'speech.ready', utterance_id: this.speech });
     });
     if (event.type === 'tts.text' && (event.final || goLong)) queueMicrotask(() => {
@@ -130,9 +137,9 @@ function makeDevice(device: string) {
     addRow(target, mid, body, voice, true);
     if (voice) stream(); // deliberately before POST ack
     if (goLong) {
-      pendingReply = () => {
-        addRow(target, reply, response, { reply: true, interrupted: true }, false);
-        manager.observe({ conversationId: target.conversationId, inputIds: [mid], messageId: reply, sealed: response, final: true, interrupted: true });
+      pendingReply = (interrupted = true) => {
+        addRow(target, reply, response, { reply: true, interrupted }, false);
+        manager.observe({ conversationId: target.conversationId, inputIds: [mid], messageId: reply, sealed: response, final: true, interrupted });
       };
     } else {
       addRow(target, reply, response, voice ? { reply: true } : undefined, false);
@@ -158,8 +165,10 @@ function makeDevice(device: string) {
       if (focus?.session_id === selected.session_id && focus.device_id === selected.device_id &&
           focus.epoch === selected.epoch) focus = undefined;
     },
-    async connect(selected) {
-      const socket = new FakeSocket(device, selected.agent_instance_id, selected.epoch === 1);
+    async connect(selected, opus) {
+      activity.push(device + ':attach:' + (opus ? 'opus' : 'pcm'));
+      const first = !sockets.has(device);
+      const socket = new FakeSocket(device, selected.agent_instance_id, selected.epoch === 1 && first, opus);
       sockets.set(device, socket);
       return socket as unknown as WebSocket;
     },
@@ -175,10 +184,17 @@ function makeDevice(device: string) {
     playback(playing) {
       const graph = openPlayback(value => { activity.push(device + ':playing=' + value); playing(value); });
       return { ...graph, afterQueued(cb) { graph.afterQueued(() => { activity.push(device + ':playback.mark'); cb(); }); },
+        push(pcm, scheduled) {
+          const segment = wireSegment;
+          return graph.push(pcm, scheduled && (hasStarted => {
+            if (mobileScenario && segment) segmentStarts.set(segment, hasStarted);
+            scheduled(hasStarted);
+          }));
+        },
         duck(on) { ducks.push(on); graph.duck(on); } };
     },
-    supportsOpus: async () => false,
-    encodeOpus: async () => [],
+    supportsOpus: mobileScenario === 'queue' ? supportsOggOpus : async () => mobileScenario === 'opus-failure',
+    encodeOpus: async () => { throw new Error('Unsupported Opus encoder'); },
     send: post,
     async cancel() { activity.push(device + ':cancelAgent'); pendingReply?.(); pendingReply = undefined; },
     decrypt: async input => input,
@@ -188,7 +204,7 @@ function makeDevice(device: string) {
   manager = new CallManager(env);
   return { manager, post };
 }
-let pendingReply: (() => void) | undefined;
+let pendingReply: ((interrupted?: boolean) => void) | undefined;
 const devices = { desktop: makeDevice('desktop'), laptop: makeDevice('laptop') };
 let evaluateMic: AbortController | undefined;
 Object.assign(window, {
@@ -202,8 +218,22 @@ Object.assign(window, {
       const socket = focus && sockets.get(focus.device_id);
       socket?.emit({ type: 'transcript.partial', utterance_id: socket.speech, text });
     },
-    finishBarge: () => capture?.end(true),
+    finishBarge: (text?: string) => { finalSpeech = text ?? ''; capture?.end(true); },
+    finishLongReply: () => {
+      const socket = focus && sockets.get(focus.device_id);
+      if (!socket || !heldTurn) return;
+      socket.emit({ type: 'tts.segment.end', turn_id: heldTurn.turn_id, turn_seq: heldTurn.turn_seq,
+        segment_id: heldTurn.turn_id + 'second', text: 'This tail was not heard.' });
+      socket.emit({ type: 'tts.turn.end', turn_id: heldTurn.turn_id, turn_seq: heldTurn.turn_seq });
+      pendingReply?.(false);
+      pendingReply = undefined;
+    },
+    visibility: (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
+      document.dispatchEvent(new Event('visibilitychange'));
+    },
     longReply: () => { goLong = true; },
+    heldTailAudible: () => !!heldTurn && !!segmentStarts.get(heldTurn.turn_id + 'second')?.(),
     activeDevice: () => focus?.device_id,
     async probeSilero() {
       evaluateMic = new AbortController();
@@ -260,7 +290,7 @@ function Device({ device, visible, route }: { device: keyof typeof devices; visi
             <button className="rounded-md bg-accent px-2 py-1 text-accent-fg">Send</button>
           </form>
         </main>
-        <StatusBar compact={false} modules={STATUS_BAR_MODULES} data={{
+        <StatusBar compact={Boolean(mobileScenario)} modules={STATUS_BAR_MODULES} data={{
           runningInstances: 2, shells: { shells: 0, previews: 0, capped: false },
           shortcutMode: 'normal', renderVaultToggle: () => null,
         }} />
@@ -279,10 +309,10 @@ function App() {
     return () => window.removeEventListener('hashchange', handler);
   }, []);
   return <>
-    <div style={{ position: 'absolute', bottom: 44, right: 12, zIndex: 50 }} className="flex gap-2 text-xs text-muted">
+    {!mobileScenario && <div style={{ position: 'absolute', bottom: 44, right: 12, zIndex: 50 }} className="flex gap-2 text-xs text-muted">
       <button data-debug-id="fixture-device-desktop" onClick={() => setDevice('desktop')}>Desktop</button>
       <button data-debug-id="fixture-device-laptop" onClick={() => setDevice('laptop')}>Laptop</button>
-    </div>
+    </div>}
     <Device device="desktop" visible={device === 'desktop'} route={route} />
     <Device device="laptop" visible={device === 'laptop'} route={route} />
   </>;

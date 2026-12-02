@@ -26,6 +26,7 @@ export interface VoiceProfile {
   stt_provider_id: string;
   tts_provider_id: string;
   language?: string;
+  interrupt_policy?: 'cancel' | 'queue';
   vad?: VadSettings;
 }
 export interface ReplyObservation {
@@ -56,12 +57,17 @@ export interface CallSnapshot {
   error?: { target: CallTarget; text: string };
   heard: ReadonlyMap<string, number>;
 }
+interface StatusSpeechEvents {
+  start(): void;
+  end(): void;
+  error(): void;
+}
 export interface CallEnvironment {
   deviceId: string;
   acquire(target: CallTarget, action?: 'move' | 'replace', expected?: CallFocus): Promise<{ focus: CallFocus; conflict: boolean }>;
   release(focus: CallFocus): Promise<void>;
-  connect(focus: CallFocus, opus: boolean): Promise<WebSocket>;
-  capture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal): Promise<Capture>;
+  connect(focus: CallFocus, opus: boolean, signal: AbortSignal): Promise<WebSocket>;
+  capture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal, audioContext?: AudioContext): Promise<Capture>;
   playback(playing: (playing: boolean) => void): CallPlayback;
   supportsOpus(): Promise<boolean>;
   encodeOpus(frames: Float32Array[], signal: AbortSignal): Promise<Uint8Array[]>;
@@ -69,7 +75,7 @@ export interface CallEnvironment {
   cancel(agentId: string, expected: { turnId: string; launchEpoch: string }): Promise<unknown>;
   decrypt(sealed: string): Promise<string>;
   resolveTarget(focus: CallFocus): Promise<CallTarget | undefined>;
-  speakStatus(text: string, language?: string): () => void;
+  speakStatus(text: string, language: string | undefined, events: StatusSpeechEvents): () => void;
 }
 const PRE_ROLL = 10; // 10 Silero v5 frames at 32ms, inclusive of the onset frame.
 const MAX_UTTERANCE_FRAMES = 1750; // 56s, below the relay cap.
@@ -78,6 +84,16 @@ const PAUSE_GRACE_MS = 120_000;
 const PING_TIMEOUT_MS = 65_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const ACK_WINDOW = 64;
+const ECHO_TAIL_MS = 1500;
+const MAX_QUEUED_SPEECH = 8;
+
+interface EchoOutput {
+  sequence: number;
+  text: string;
+  hasStarted: () => boolean;
+  browserSpeech?: boolean;
+  until?: number;
+}
 
 interface Utterance {
   id: string;
@@ -87,7 +103,8 @@ interface Utterance {
   discarded: boolean;
   final?: string;
   language?: string;
-  echoReference?: string;
+  echoOutput: Map<number, string>;
+  legacyEcho?: string;
   bargeTarget?: Turn;
 }
 interface Turn {
@@ -114,14 +131,16 @@ interface Run {
   socket?: WebSocket;
   capture?: Capture;
   captureAbort?: AbortController;
-  connectionPending?: boolean;
+  attachment?: AbortController;
+  activation?: symbol;
+  wakeLock?: WakeLockSentinel;
+  wakeRequest?: symbol;
   codec?: string;
   ready: boolean;
   pausedAt?: number;
   timer?: ReturnType<typeof setTimeout>;
   watchdog?: ReturnType<typeof setTimeout>;
   statusTimer?: ReturnType<typeof setTimeout>;
-  statusCancel?: () => void;
   statusQueue: string[];
   ttsUnavailable: boolean;
   wakeFailed: boolean;
@@ -130,10 +149,14 @@ interface Run {
   down: number;
   turnSeq: number;
   turn?: Turn;
-  segment?: { id: string; text: string };
+  segment?: { id: string; text: string; sequence: number; hasStarted?: () => boolean };
   played: boolean;
   ring: Float32Array[];
   speech?: Utterance;
+  speechQueue: Array<{ speech: Utterance; text: string }>;
+  sendingSpeech?: WebSocket;
+  recentOutput: EchoOutput[];
+  outputSeq: number;
   held: boolean;
   heard?: { interrupted_reply_id: string; heard_until: number };
   sent: Set<string>;
@@ -168,15 +191,38 @@ function statusCaption(event: any, fallback: string, sawWake: boolean, language?
   if (event.phase === 'failed') return 'Could not start ' + name + error + '. Try again.';
   return sawWake ? 'Ready.' : 'Connected to ' + identity + '.';
 }
-const word = /[\p{L}\p{N}]+/gu;
-function tokens(text: string): string[] { return text.toLocaleLowerCase().match(word) ?? []; }
-function realSpeech(text: string, reply: string): boolean {
-  const words = tokens(text);
-  if (!words.length) return false;
-  const candidate = words.join(' ');
-  const reference = ' ' + tokens(reply).join(' ') + ' ';
-  if (reference.includes(' ' + candidate + ' ')) return false;
-  return words.some(value => !/^(?:um+|uh+|hmm+|mm+|ah+|erm+)$/.test(value));
+const word = /[\p{L}\p{M}\p{N}]+/gu;
+function words(text: string) { return Array.from(text.matchAll(word)); }
+function signature(token: RegExpMatchArray) { return token[0].normalize('NFC').toLowerCase(); }
+
+function withoutEcho(text: string, references: string[]): string {
+  const candidate = words(text);
+  if (!candidate.length) return '';
+  const tokens = candidate.map(signature);
+  let best: { start: number; length: number } | undefined;
+  for (const reference of references) {
+    const spoken = words(reference).map(signature);
+    // Single-row longest common substring. Joining adjacent segments must
+    // not make a repeated word run take cubic time on phones.
+    const matches = new Uint32Array(spoken.length + 1);
+    for (const [end, token] of tokens.entries()) {
+      for (let j = spoken.length - 1; j >= 0; j--) {
+        const length = matches[j + 1] = token === spoken[j] ? matches[j] + 1 : 0;
+        if (length === tokens.length) return '';
+        // Short overlaps are common in real requests. Strip only a
+        // recognizable span, preserving the user's words on either side.
+        const start = end - length + 1;
+        if (length >= 3 && (!best || length > best.length || length === best.length && start < best.start)) {
+          best = { start, length };
+        }
+      }
+    }
+  }
+  const clean = best ? [
+    best.start ? text.slice(0, candidate[best.start].index).trimEnd() : '',
+    best.start + best.length < candidate.length ? text.slice(candidate[best.start + best.length].index) : '',
+  ].filter(Boolean).join(' ') : text;
+  return words(clean).some(token => !/^(?:um+|uh+|hmm+|mm+|ah+|erm+)$/.test(signature(token))) ? clean.trim() : '';
 }
 
 export class CallManager {
@@ -184,6 +230,9 @@ export class CallManager {
   private listeners = new Set<() => void>();
   private run?: Run;
   private releasePending?: Promise<void>;
+  // The failed-wake cue may outlive its run while the error is shown.
+  private statusCancel?: () => void;
+  private foreground = true;
   constructor(private readonly env: CallEnvironment) {}
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   snapshot = () => this.state;
@@ -208,8 +257,9 @@ export class CallManager {
 
   async start(target: CallTarget, profile: VoiceProfile, choice?: 'move' | 'replace') {
     const conflict = this.state.conflict;
-    if (this.run && !choice) return;
+    if (!this.foreground || this.run && !choice) return;
     if (choice && !conflict) return;
+    this.statusCancel?.();
     this.update({ conflict: undefined, error: undefined });
     if (this.run) this.dispose(this.run, false);
     let r!: Run;
@@ -225,9 +275,10 @@ export class CallManager {
     r = { target, playback, abort: new AbortController(), ready: false, statusQueue: [], ttsUnavailable: false,
       wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
       sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
-      opus: false, profile, typed: new Set() };
+      opus: false, profile, typed: new Set(), speechQueue: [], recentOutput: [], outputSeq: 0 };
     this.run = r;
     this.update({ active: { target, since: Date.now(), state: 'waking', muted: false, caption: '', analyser: playback.analyser } });
+    this.keepAwake(r);
     try {
       if (choice === 'move' && conflict && target.agentId !== conflict.focus.agent_instance_id) {
         const resolved = await this.env.resolveTarget(conflict.focus);
@@ -249,8 +300,9 @@ export class CallManager {
         this.update({ conflict: { target, focus: result.focus } });
         return;
       }
-      r.focus = result.focus;
       r.opus = await opus;
+      if (!this.isCurrent(r)) return;
+      r.focus = result.focus;
       await this.attach(r);
     } catch (error) {
       this.error(r, error instanceof Error ? error.message : 'Could not start the call.');
@@ -258,34 +310,98 @@ export class CallManager {
     }
   }
 
-  dismiss = () => this.update({ conflict: undefined, error: undefined });
+  dismiss = () => {
+    if (!this.run) this.statusCancel?.();
+    this.update({ conflict: undefined, error: undefined });
+  };
   hangup = () => { if (this.run) this.dispose(this.run, true); };
-  destroy = () => { if (this.run) this.dispose(this.run, false); };
+  destroy = () => {
+    this.statusCancel?.();
+    if (this.run) this.dispose(this.run, false);
+  };
+  setForeground = (visible: boolean) => {
+    if (this.foreground === visible) return;
+    this.foreground = visible;
+    const r = this.run;
+    if (!r) {
+      if (!visible) this.statusCancel?.();
+      return;
+    }
+    if (visible) this.resumeAudio();
+    else {
+      r.activation = undefined;
+      this.releaseWakeLock(r);
+      this.pause(r);
+      r.playback.suspend?.();
+    }
+  };
+  resumeAudio = () => {
+    const r = this.run;
+    if (!r || !r.pausedAt || !this.foreground) return;
+    const attempt = r.activation = Symbol();
+    this.keepAwake(r);
+    void Promise.resolve(r.playback.activate?.()).then(() => {
+      if (!this.isCurrent(r) || !this.foreground || r.activation !== attempt) return;
+      r.activation = undefined;
+      void this.attach(r);
+    }).catch(() => {
+      if (this.isCurrent(r) && r.activation === attempt) r.activation = undefined;
+    });
+  };
+  private keepAwake(r: Run) {
+    if (!this.isCurrent(r) || !this.foreground || r.wakeRequest || r.wakeLock || !navigator.wakeLock) return;
+    const attempt = r.wakeRequest = Symbol();
+    void navigator.wakeLock.request('screen').then(lock => {
+      if (r.wakeRequest !== attempt || !this.isCurrent(r) || !this.foreground) {
+        void lock.release().catch(() => {});
+        return;
+      }
+      if (lock.released) return;
+      r.wakeLock = lock;
+      lock.addEventListener('release', () => {
+        if (r.wakeLock === lock) r.wakeLock = undefined;
+      }, { once: true });
+    }).catch(() => {}).finally(() => {
+      if (r.wakeRequest === attempt) r.wakeRequest = undefined;
+    });
+  }
+  private releaseWakeLock(r: Run) {
+    r.wakeRequest = undefined;
+    const lock = r.wakeLock;
+    r.wakeLock = undefined;
+    void lock?.release().catch(() => {});
+  }
   private send(r: Run, data: object | Uint8Array): boolean {
     if (!this.isCurrent(r) || r.socket?.readyState !== 1) return false;
     if (r.socket.bufferedAmount > BUFFER_LIMIT) { this.pause(r); return false; }
     try { r.socket.send(data instanceof Uint8Array ? data : JSON.stringify(data)); return true; }
     catch { this.pause(r); return false; }
   }
-  private closeAttachment(r: Run) {
+  private closeAttachment(r: Run, keepStatus = false) {
     clearTimeout(r.watchdog);
     clearTimeout(r.statusTimer);
     r.statusTimer = undefined;
+    r.attachment?.abort();
+    r.attachment = undefined;
     const socket = r.socket;
     r.socket = undefined;
     if (socket) { socket.onopen = socket.onclose = socket.onmessage = socket.onerror = null; socket.close(); }
     r.captureAbort?.abort();
+    r.capture?.close();
     r.capture = undefined;
     r.captureAbort = undefined;
     r.playback.clear();
     r.playback.duck(false);
-    r.statusCancel?.();
-    r.statusCancel = undefined;
+    if (!keepStatus) this.statusCancel?.();
     r.statusQueue = [];
     r.segment = undefined;
     r.turn = undefined;
     r.ready = r.held = false;
     r.speech = undefined;
+    r.speechQueue = [];
+    r.sendingSpeech = undefined;
+    r.recentOutput = [];
+    r.outputSeq = 0;
     r.ring = [];
     r.codec = undefined;
     r.sent.clear();
@@ -295,7 +411,7 @@ export class CallManager {
     r.pending = [];
     r.up = r.down = r.turnSeq = 0;
   }
-  private dispose(r: Run, hangup: boolean) {
+  private dispose(r: Run, hangup: boolean, keepStatus = false) {
     if (!this.isCurrent(r)) return;
     if (hangup && r.acquisition) {
       const work = r.acquisition.catch(() => undefined).then(async result => {
@@ -311,7 +427,8 @@ export class CallManager {
     this.run = undefined;
     r.abort.abort();
     clearTimeout(r.timer);
-    this.closeAttachment(r);
+    this.releaseWakeLock(r);
+    this.closeAttachment(r, keepStatus);
     r.playback.close();
     this.update({ active: undefined });
   }
@@ -322,21 +439,29 @@ export class CallManager {
     this.view(r, { caption: '' });
     this.setPhase(r);
     clearTimeout(r.timer);
-    if (Date.now() - r.pausedAt >= PAUSE_GRACE_MS) {
-      this.error(r, 'The call could not reconnect. Start a new call to try again.');
-      this.dispose(r, false);
-    } else r.timer = setTimeout(() => { void this.attach(r); }, 1250);
+    const remaining = PAUSE_GRACE_MS - (Date.now() - r.pausedAt);
+    if (remaining <= 0) this.expirePause(r);
+    else if (this.foreground && remaining > 1250) r.timer = setTimeout(() => { void this.attach(r); }, 1250);
+    else r.timer = setTimeout(() => this.expirePause(r), remaining);
+  }
+  private expirePause(r: Run) {
+    if (!this.isCurrent(r) || !r.pausedAt) return;
+    this.error(r, 'The call could not reconnect. Start a new call to try again.');
+    this.dispose(r, false);
   }
   private watch(r: Run) {
     clearTimeout(r.watchdog);
     r.watchdog = setTimeout(() => this.pause(r), PING_TIMEOUT_MS);
   }
   private async attach(r: Run) {
-    if (!this.isCurrent(r) || !r.focus || r.connectionPending) return;
-    r.connectionPending = true;
+    if (!this.isCurrent(r) || !this.foreground || !r.focus || r.attachment || r.activation) return;
+    if (r.pausedAt && Date.now() - r.pausedAt >= PAUSE_GRACE_MS) { this.expirePause(r); return; }
+    const attachment = r.attachment = new AbortController();
+    clearTimeout(r.timer);
+    if (r.pausedAt) r.timer = setTimeout(() => this.expirePause(r), PAUSE_GRACE_MS - (Date.now() - r.pausedAt));
     try {
-      const socket = await this.env.connect(r.focus, r.opus);
-      if (!this.isCurrent(r)) { socket.close(); return; }
+      const socket = await this.env.connect(r.focus, r.opus, attachment.signal);
+      if (!this.isCurrent(r) || attachment.signal.aborted) { socket.close(); return; }
       r.socket = socket;
       socket.binaryType = 'arraybuffer';
       socket.onopen = () => {
@@ -356,8 +481,7 @@ export class CallManager {
         else if (event.data instanceof ArrayBuffer) this.audio(r, event.data);
       };
       this.watch(r);
-    } catch { this.pause(r); }
-    finally { r.connectionPending = false; }
+    } catch { if (!attachment.signal.aborted) this.pause(r); }
   }
 
   toggleMute = () => {
@@ -370,6 +494,7 @@ export class CallManager {
     if (muted) {
       r.ring = [];
       r.held = false;
+      r.speechQueue = [];
       if (r.speech) { r.speech.discarded = true; r.speech.finishing = true; r.speech.frames = []; }
       r.playback.duck(false);
     }
@@ -385,7 +510,7 @@ export class CallManager {
       end: valid => { if (r.captureAbort === abort) void this.speechEnd(r, valid); },
       lost: () => { if (r.captureAbort === abort) this.pause(r); },
     };
-    void this.env.capture(events, r.profile.vad ?? {}, abort.signal).then(capture => {
+    void this.env.capture(events, r.profile.vad ?? {}, abort.signal, r.playback.audioContext).then(capture => {
       if (!this.isCurrent(r) || r.captureAbort !== abort || abort.signal.aborted) capture.close();
       else { r.capture = capture; capture.mute(Boolean(this.state.active?.muted)); }
     }).catch(() => {
@@ -401,6 +526,7 @@ export class CallManager {
     if (r.ring.length > PRE_ROLL) r.ring.shift();
     const current = r.speech;
     if (!current || current.finishing) return;
+    this.trackEcho(r, current);
     if (++current.count >= MAX_UTTERANCE_FRAMES) { void this.speechEnd(r, true); return; }
     if (r.codec === 'ogg-opus') current.frames.push(frame);
     else this.sendAudio(r, pcm16(frame));
@@ -414,10 +540,11 @@ export class CallManager {
   private speechStart(r: Run) {
     if (!this.isCurrent(r) || !r.ready || this.state.active?.muted) return;
     r.held = true;
-    if (r.played && r.turn && !r.turn.status) r.playback.duck(true);
+    if (r.played && r.turn && !r.turn.status && r.profile.interrupt_policy !== 'queue') r.playback.duck(true);
     if (r.speech) return;
     const speech: Utterance = { id: id(), frames: [], count: 0, finishing: false, discarded: false,
-      echoReference: r.played ? r.turn?.raw : undefined, bargeTarget: r.played ? r.turn : undefined };
+      echoOutput: new Map(), legacyEcho: this.legacyEcho(r), bargeTarget: r.played ? r.turn : undefined };
+    this.trackEcho(r, speech);
     if (!this.send(r, { type: 'speech.start', utterance_id: speech.id })) return;
     r.speech = speech;
     if (r.codec === 'ogg-opus') speech.frames = [...r.ring];
@@ -428,6 +555,7 @@ export class CallManager {
     const speech = r.speech;
     if (!speech || speech.finishing) { r.playback.duck(false); return; }
     const capture = r.captureAbort;
+    this.trackEcho(r, speech);
     speech.finishing = true;
     speech.discarded = !valid;
     this.setPhase(r);
@@ -444,18 +572,72 @@ export class CallManager {
           if (i + batch < clip.length) await new Promise<void>(resolve => setTimeout(resolve, 16));
         }
       }
-    } catch { speech.discarded = true; this.error(r, 'Could not encode this utterance.'); }
+    } catch {
+      if (!this.isCurrent(r) || r.captureAbort !== capture || r.speech !== speech) return;
+      // The advertised encoder may still fail at runtime. Re-negotiate on
+      // a clean attachment so a partial Ogg utterance is never sent as PCM.
+      r.opus = false;
+      this.error(r, 'Audio encoding failed. Reconnecting with PCM. Please repeat that.');
+      this.pause(r);
+      return;
+    }
     finally { speech.frames = []; }
     if (this.isCurrent(r) && r.speech === speech && !this.state.active?.muted) {
       this.send(r, { type: speech.discarded ? 'speech.discard' : 'speech.end', utterance_id: speech.id });
     }
     if (speech.discarded) r.playback.duck(false);
   }
-  private confirm(r: Run, speech: Utterance, text: string): boolean {
+  private pruneEcho(r: Run) {
+    const now = Date.now();
+    r.recentOutput = r.recentOutput.filter(output => output.until === undefined || output.until >= now);
+  }
+  private legacyEcho(r: Run) {
+    // Older speech bridges do not include text on segment start.
+    return r.played && !r.segment?.text && !r.recentOutput.length ? r.turn?.raw : undefined;
+  }
+  private trackEcho(r: Run, speech: Utterance) {
+    if (speech.finishing) return;
+    this.pruneEcho(r);
+    for (const output of r.recentOutput) {
+      if (output.hasStarted()) speech.echoOutput.set(output.sequence, output.text);
+    }
+    speech.legacyEcho ??= this.legacyEcho(r);
+  }
+  private rememberOutput(r: Run, entry: EchoOutput) {
+    if (!entry.text) return;
+    this.pruneEcho(r);
+    const existing = r.recentOutput.find(output => output.sequence === entry.sequence);
+    if (existing) existing.text = entry.text;
+    else r.recentOutput.push(entry);
+  }
+  private clearPlayback(r: Run) {
+    const until = Date.now() + ECHO_TAIL_MS;
+    // Clearing the graph cancels drain markers. Keep only the real audible
+    // tail, never references for segments that did not start playing.
+    r.recentOutput = r.recentOutput.filter(output => output.hasStarted());
+    // Browser status speech is separate from the PCM graph.
+    for (const output of r.recentOutput) if (!output.browserSpeech) output.until ??= until;
+    this.pruneEcho(r);
+    r.playback.clear();
+  }
+  private cleanSpeech(r: Run, speech: Utterance, text: string) {
+    this.trackEcho(r, speech);
+    // Stitch only adjacent output in playback order. A transcript can cross
+    // a segment boundary, including when the first segment has since drained.
+    const ordered = [...speech.echoOutput].sort(([a], [b]) => a - b);
+    const references: string[] = [];
+    let previous = 0;
+    for (const [sequence, line] of ordered) {
+      if (references.length && sequence === previous + 1) references[references.length - 1] += ' ' + line;
+      else references.push(line);
+      previous = sequence;
+    }
+    if (speech.legacyEcho) references.push(speech.legacyEcho);
+    return withoutEcho(text, references);
+  }
+  private confirm(r: Run, speech: Utterance) {
     const turn = speech.bargeTarget;
-    if (!realSpeech(text, speech.echoReference || '')) return false;
-    if (!turn || turn !== r.turn || turn.status || turn.cancelled || !r.played) return true;
-    if (!realSpeech(text, turn.raw)) return false;
+    if (r.profile.interrupt_policy === 'queue' || !turn || turn !== r.turn || turn.status || turn.cancelled || !r.played) return;
     turn.cancelled = true;
     r.heard = { interrupted_reply_id: turn.replyId, heard_until: turn.heard };
     for (const input of turn.inputs) {
@@ -463,7 +645,7 @@ export class CallManager {
       if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
     }
     this.rememberHeard(turn.replyId, turn.heard);
-    r.playback.clear();
+    this.clearPlayback(r);
     r.playback.duck(false);
     this.send(r, { type: 'barge_in', stage: 'confirm', turn_id: turn.id, turn_seq: turn.seq });
     // Queued PCM can outlive model generation. Only a live, observed
@@ -473,7 +655,6 @@ export class CallManager {
         .catch(() => this.error(r, 'Could not stop the previous agent turn.'));
     }
     this.drainReplies(r);
-    return true;
   }
   private rememberHeard(replyId: string, heard: number) {
     if (!replyId) return;
@@ -504,9 +685,31 @@ export class CallManager {
     r.pending = r.pending.filter(item => !item.inputIds.includes(messageId));
     for (const item of ready) this.observe(item);
   }
-  private async submit(r: Run, speech: Utterance) {
-    const text = speech.final?.trim();
-    if (!text || speech.discarded || !this.confirm(r, speech, text)) return;
+  private submit(r: Run, speech: Utterance) {
+    const text = speech.final;
+    if (!text || speech.discarded) return;
+    if (r.profile.interrupt_policy === 'queue') {
+      if (r.speechQueue.length >= MAX_QUEUED_SPEECH) {
+        this.error(r, 'The voice queue is full. Please repeat that when the call is listening.');
+        return;
+      }
+      r.speechQueue.push({ speech, text });
+      this.drainSpeech(r);
+    } else void this.sendSpeech(r, speech, text);
+  }
+  private drainSpeech(r: Run) {
+    if (!this.isCurrent(r) || !r.ready || r.sendingSpeech || r.sent.size || r.statusTimer ||
+        r.turn && !r.turn.playbackDone && !r.turn.cancelled) return;
+    const next = r.speechQueue.shift();
+    if (!next || !r.socket) return;
+    const socket = r.sendingSpeech = r.socket;
+    void this.sendSpeech(r, next.speech, next.text).finally(() => {
+      if (r.sendingSpeech !== socket) return;
+      r.sendingSpeech = undefined;
+      this.drainSpeech(r);
+    });
+  }
+  private async sendSpeech(r: Run, speech: Utterance, text: string) {
     const socket = r.socket;
     r.playback.duck(false);
     const voice: VoiceInput = { utterance_id: speech.id, source: 'call', ...r.heard,
@@ -516,7 +719,7 @@ export class CallManager {
       if (!socket || !this.isCurrent(r, socket)) return;
       const mid = await this.env.send(r.target, text, voice, r.captureAbort?.signal ?? r.abort.signal);
       if (this.isCurrent(r, socket)) this.register(r.target.conversationId, voice, mid);
-    } catch { this.error(r, 'The transcript could not be sent.'); }
+    } catch { if (socket && this.isCurrent(r, socket)) this.error(r, 'The transcript could not be sent.'); }
   }
 
   observe = (event: ReplyObservation) => {
@@ -606,11 +809,12 @@ export class CallManager {
       this.remember(r.resolved, input);
     }
     this.setPhase(r);
+    this.drainSpeech(r);
   }
   private newTurn(r: Run, inputs: readonly string[], replyId: string, status: boolean, acpTurnId = '', launchEpoch = ''): Turn {
     // Relay switches to the newer sequence. Buffered audio from the older one
     // is only kept for status transitions, where the same audio queue is intentional.
-    if (r.turn && !r.turn.status) r.playback.clear();
+    if (r.turn && !r.turn.status) this.clearPlayback(r);
     clearTimeout(r.statusTimer);
     r.segment = undefined;
     return r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, launchEpoch, replyId, status, raw: '', heard: 0,
@@ -634,15 +838,20 @@ export class CallManager {
     if (view.getUint8(0) !== 2 || view.getUint32(1) !== r.down) { this.pause(r); return; }
     r.down++;
     const turn = r.turn;
-    if (!r.segment || !turn || turn.cancelled) return;
-    if (!r.playback.push(new Uint8Array(frame, 5))) this.playbackOverflow(r, turn);
+    const segment = r.segment;
+    if (!segment || !turn || turn.cancelled) return;
+    const scheduled = segment.hasStarted ? undefined : (hasStarted: () => boolean) => {
+      segment.hasStarted = hasStarted;
+      this.rememberOutput(r, { sequence: segment.sequence, text: segment.text, hasStarted });
+    };
+    if (!r.playback.push(new Uint8Array(frame, 5), scheduled)) this.playbackOverflow(r, turn);
   }
   private playbackOverflow(r: Run, turn: Turn) {
     // Fail the complete spoken turn. Never resume at a later segment, and
     // invalidate playback markers before clearing the queue.
     turn.cancelled = true;
     r.segment = undefined;
-    r.playback.clear();
+    this.clearPlayback(r);
     r.playback.duck(false);
     this.error(r, turn.status
       ? 'Status audio playback could not keep up.'
@@ -657,26 +866,58 @@ export class CallManager {
     const text = r.statusQueue.shift();
     if (!text) {
       if (r.wakeFailed) this.finishFailed(r);
-      else this.drainReplies(r);
+      else {
+        if (r.turn?.status) r.turn.playbackDone = true;
+        this.drainReplies(r);
+        this.drainSpeech(r);
+      }
       return;
     }
     if (r.ttsUnavailable) {
       this.speakFallback(r, text);
       if (r.wakeFailed) this.finishFailed(r);
+      else {
+        if (r.turn?.status) r.turn.playbackDone = true;
+        this.drainReplies(r);
+        this.drainSpeech(r);
+      }
       return;
     }
     this.sendText(r, this.newTurn(r, [], '', true), text, true);
     r.statusTimer = setTimeout(() => this.statusNext(r), STATUS_TIMEOUT_MS);
   }
   private speakFallback(r: Run, text: string) {
-    r.statusCancel?.();
-    r.statusCancel = this.env.speakStatus(text, r.profile.language);
+    this.statusCancel?.();
+    let output: EchoOutput | undefined;
+    let cancel: (() => void) | undefined;
+    const finish = (ended: boolean) => {
+      if (this.statusCancel !== stop) return;
+      this.statusCancel = undefined;
+      if (output) {
+        if (ended) output.until = Date.now() + ECHO_TAIL_MS;
+        else r.recentOutput = r.recentOutput.filter(entry => entry !== output);
+      }
+    };
+    const stop = () => {
+      finish(false);
+      cancel?.();
+    };
+    this.statusCancel = stop;
+    cancel = this.env.speakStatus(text, r.profile.language, {
+      start: () => {
+        if (!this.isCurrent(r) || this.statusCancel !== stop || output) return;
+        // The browser may enqueue a line without ever speaking it.
+        output = { sequence: ++r.outputSeq, text, hasStarted: () => true, browserSpeech: true };
+        this.rememberOutput(r, output);
+      },
+      end: () => finish(true),
+      error: () => finish(false),
+    });
   }
   private finishFailed(r: Run) {
     this.error(r, this.state.active?.caption || 'The agent did not start. Try again.');
-    // A failed call ends in the relay. Do not cancel the last browser status line.
-    if (r.ttsUnavailable) r.statusCancel = undefined;
-    this.dispose(r, true);
+    // The call ends in the relay, but the manager still owns the final cue.
+    this.dispose(r, true, r.ttsUnavailable);
   }
   private control(r: Run, raw: string) {
     let event: any;
@@ -699,6 +940,7 @@ export class CallManager {
         if (phase === 'ready' && this.isCurrent(r)) {
           r.ready = true;
           r.pausedAt = undefined;
+          clearTimeout(r.timer);
           if (this.state.active?.muted) this.send(r, { type: 'mute' });
           this.setPhase(r);
           this.ensureCapture(r);
@@ -718,16 +960,24 @@ export class CallManager {
       case 'voice_call_state':
         if (event.state === 'ended') this.dispose(r, false);
         break;
-      case 'transcript.partial':
-        if (r.speech?.id === event.utterance_id && !r.speech?.discarded && typeof event.text === 'string') this.confirm(r, r.speech, event.text);
+      case 'transcript.partial': {
+        const speech = r.speech;
+        if (speech && speech.id === event.utterance_id && !speech.discarded && typeof event.text === 'string' &&
+            this.cleanSpeech(r, speech, event.text)) this.confirm(r, speech);
         break;
-      case 'transcript.final':
-        if (r.speech?.id === event.utterance_id && typeof event.text === 'string' && r.speech) {
-          r.speech.final = event.text;
-          r.speech.language = typeof event.language === 'string' ? event.language : undefined;
-          if (!r.speech.discarded) r.speech.discarded = !this.confirm(r, r.speech, event.text);
+      }
+      case 'transcript.final': {
+        const speech = r.speech;
+        if (speech && speech.id === event.utterance_id && !speech.discarded && typeof event.text === 'string') {
+          speech.final = this.cleanSpeech(r, speech, event.text);
+          speech.echoOutput.clear();
+          speech.legacyEcho = undefined;
+          speech.language = typeof event.language === 'string' ? event.language : undefined;
+          if (speech.final) this.confirm(r, speech);
+          else speech.discarded = true;
         }
         break;
+      }
       case 'speech.ready':
       case 'speech.busy':
         if (r.speech && r.speech.id === event.utterance_id) {
@@ -742,16 +992,24 @@ export class CallManager {
         break;
       case 'tts.segment':
         if (r.turn && !r.turn.cancelled && event.turn_seq === r.turn.seq && event.turn_id === r.turn.id) {
-          r.segment = { id: event.segment_id, text: typeof event.text === 'string' ? event.text : '' };
+          const text = typeof event.text === 'string' ? event.text : '';
+          r.segment = { id: event.segment_id, text, sequence: ++r.outputSeq };
         }
         break;
       case 'tts.segment.end':
         if (r.turn && event.turn_seq === r.turn.seq && event.turn_id === r.turn.id && r.segment?.id === event.segment_id) {
           const turn = r.turn;
-          const text = typeof event.text === 'string' ? event.text : r.segment!.text;
+          const segment = r.segment!;
+          const text = typeof event.text === 'string' ? event.text : segment.text;
           r.segment = undefined;
+          // The end control can arrive ahead of its scheduled PCM. Use
+          // the playback cursor—not arrival time—to select references.
+          if (segment.hasStarted) this.rememberOutput(r, { sequence: segment.sequence, text, hasStarted: segment.hasStarted });
           r.playback.afterQueued(() => {
-            if (this.run !== r || r.turn !== turn || turn.cancelled) return;
+            if (this.run !== r) return;
+            const output = r.recentOutput.find(entry => entry.sequence === segment.sequence);
+            if (output) output.until = Date.now() + ECHO_TAIL_MS;
+            if (r.turn !== turn || turn.cancelled) return;
             if (!turn.status && text) {
               // Conservative boundary. Do not claim filtered or transformed text was heard.
               const index = turn.raw.indexOf(text, turn.heard);
@@ -767,7 +1025,7 @@ export class CallManager {
             if (this.run !== r || r.turn !== turn || turn.cancelled) return;
             turn.playbackDone = true;
             if (turn.status) this.statusNext(r);
-            else this.drainReplies(r);
+            else { this.drainReplies(r); this.drainSpeech(r); }
           });
         }
         break;

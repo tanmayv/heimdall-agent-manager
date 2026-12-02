@@ -94,7 +94,7 @@ voice_call_profile :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, previous: v
 		if lookup_err.code != .None { err = lookup_err; return }
 		protocol := p.config.protocol
 		if (i == 0 && (p.kind != "stt" || (protocol != "openai-transcriptions" && protocol != "openai-realtime-transcription"))) ||
-			(i == 1 && (p.kind != "tts" || protocol != "openai-speech")) {
+			(i == 1 && (p.kind != "tts" || (protocol != "openai-speech" && protocol != "elevenlabs-stream-input"))) {
 			err = voice.invalid("provider protocol does not support live calls")
 			return
 		}

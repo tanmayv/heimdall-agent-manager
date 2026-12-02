@@ -15,7 +15,7 @@ export interface Capture {
 
 export interface VadSettings { threshold?: number; min_speech_ms?: number; silence_ms?: number }
 
-export async function openCapture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal): Promise<Capture> {
+export async function openCapture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal, audioContext?: AudioContext): Promise<Capture> {
   let vad: MicVAD | undefined;
   let stream: MediaStream | undefined;
   const close = () => {
@@ -31,7 +31,7 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
     signal.throwIfAborted();
     const assets = new URL(import.meta.env.BASE_URL + 'voice-assets/', document.baseURI).href;
     vad = await MicVAD.new({
-      model: 'v5', baseAssetPath: assets, onnxWASMBasePath: assets, startOnLoad: false,
+      audioContext, model: 'v5', baseAssetPath: assets, onnxWASMBasePath: assets, startOnLoad: false,
       ortConfig: ort => { ort.env.wasm.numThreads = 1; },
       positiveSpeechThreshold: settings.threshold || 0.55,
       negativeSpeechThreshold: Math.max(0.05, (settings.threshold || 0.55) - 0.15),
@@ -68,27 +68,64 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
 
 export interface CallPlayback {
   readonly analyser?: AnalyserNode;
+  readonly audioContext?: AudioContext;
+  activate?(): Promise<void>;
+  suspend?(): void;
   /** False means the PCM would exceed the queue budget. No audio or marks are changed. */
-  push(pcm: Uint8Array): boolean;
+  push(pcm: Uint8Array, scheduled?: (hasStarted: () => boolean) => void): boolean;
   afterQueued(callback: () => void): void;
   duck(ducking: boolean): void;
   clear(): void;
   close(): void;
 }
 
-export function openPlayback(onPlaying: (playing: boolean) => void): CallPlayback {
+export function phoneAudioRoute(): boolean {
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+export function openPlayback(onPlaying: (playing: boolean) => void, useElement = phoneAudioRoute()): CallPlayback {
   const context = new AudioContext();
   const gain = context.createGain();
   const analyser = context.createAnalyser();
   analyser.fftSize = 256;
-  gain.connect(analyser).connect(context.destination);
+  gain.connect(analyser);
+  const sink = useElement && typeof context.createMediaStreamDestination === 'function'
+    ? context.createMediaStreamDestination() : undefined;
+  const element = sink ? document.createElement('audio') : undefined;
+  if (element && sink) {
+    element.setAttribute('playsinline', '');
+    element.hidden = true;
+    element.srcObject = sink.stream;
+    document.body.append(element);
+    analyser.connect(sink);
+  } else analyser.connect(context.destination);
   const sources = new Set<AudioBufferSourceNode>();
   const marks = new Set<ReturnType<typeof setTimeout>>();
   let nextAt = 0;
   let tail: number | undefined;
   let disposed = false;
-  // Start/resume inside the explicit call click, before profile/network/media awaits.
-  void context.resume().catch(() => {});
+  let activation = 0;
+  let direct = !element;
+  async function activate() {
+    const revision = ++activation;
+    // Both calls must start in the click stack. Keep the Web Audio route as
+    // a fallback if this browser rejects MediaStream-backed element playback.
+    const audio = context.resume();
+    const media = element && !direct ? element.play().catch(() => {
+      if (disposed || revision !== activation || direct) return;
+      analyser.disconnect(sink!);
+      analyser.connect(context.destination);
+      direct = true;
+    }) : undefined;
+    await Promise.all([audio, media]);
+  }
+  function suspend() {
+    activation++;
+    element?.pause();
+    void context.suspend().catch(() => {});
+  }
+  void activate().catch(() => {});
   function clear() {
     for (const mark of marks) clearTimeout(mark);
     marks.clear();
@@ -103,8 +140,8 @@ export function openPlayback(onPlaying: (playing: boolean) => void): CallPlaybac
     onPlaying(false);
   }
   return {
-    analyser,
-    push(pcm) {
+    analyser, audioContext: context, activate, suspend,
+    push(pcm, scheduled) {
       if (disposed) return false;
       if (!pcm.length) return true;
       const prepend = tail !== undefined ? 1 : 0;
@@ -129,6 +166,7 @@ export function openPlayback(onPlaying: (playing: boolean) => void): CallPlaybac
       sources.add(source);
       source.start(start);
       nextAt = start + buffer.duration;
+      scheduled?.(() => context.currentTime >= start);
       if (empty) onPlaying(true);
       source.onended = () => {
         sources.delete(source);
@@ -158,6 +196,10 @@ export function openPlayback(onPlaying: (playing: boolean) => void): CallPlaybac
     clear,
     close() {
       disposed = true;
+      activation++;
+      element?.pause();
+      if (element) { element.srcObject = null; element.remove(); }
+      sink?.stream.getTracks().forEach(track => track.stop());
       clear();
       gain.disconnect();
       analyser.disconnect();
