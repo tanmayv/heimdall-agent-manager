@@ -99,7 +99,7 @@ open_state :: proc(repo: ^iface.App_Repository, app: domain.App, env: domain.App
 	if err.code != .None do return
 	for e in endpoints {
 		// The endpoint of an earlier start is not this one's.
-		if e.process_id != process.process_id || e.generation != i64(process.generation) || e.protocol != .HTTP do continue
+		if e.process_id != process.process_id || e.generation != i64(process.generation) || e.protocol != .HTTP || e.state != .Ready do continue
 		target.port = e.port
 		return .Open, target, {}
 	}

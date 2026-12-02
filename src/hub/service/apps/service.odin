@@ -3,6 +3,7 @@ package apps
 import "core:encoding/json"
 import "core:sync"
 import "base:runtime"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
@@ -41,6 +42,8 @@ Machine :: struct {
 	grant:          proc(ctx: rawptr, target: shells.App_Target, kind, sealed: string) -> domain.Domain_Error,
 	release:        proc(ctx: rawptr, target: shells.App_Target, wanted: shells.App_Release_Wanted) -> (Release, domain.Domain_Error),
 	delete_volume:  proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error,
+	// Sends a run's registry snapshot to one bridge of it. sent is false for a bridge without app_streams_v1.
+	registry:       proc(ctx: rawptr, target: shells.App_Target, snapshot: contracts.App_Registry_Wire) -> (sent: bool, err: domain.Domain_Error),
 }
 
 // Release is what a publish rule names now, as a bridge reports it.
@@ -205,6 +208,9 @@ machine_over_shells :: proc(svc: ^shells.Shell_Session_Service) -> Machine {
 		},
 		delete_volume = proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error {
 			return shells.app_volume_delete((^shells.Shell_Session_Service)(ctx), target, sealed)
+		},
+		registry = proc(ctx: rawptr, target: shells.App_Target, snapshot: contracts.App_Registry_Wire) -> (bool, domain.Domain_Error) {
+			return shells.app_registry((^shells.Shell_Session_Service)(ctx), target, snapshot)
 		},
 	}
 }

@@ -37,6 +37,27 @@ Code: [service/apps](../src/hub/service/apps) (entries, reconciler, loop),
 - **Refused:** missing secrets (`secret_missing`, with their names), a volume on another machine (`volume_on_other_machine`) and
   roles bound to different machines (`needs_other_machine`, `several_machines`). Secrets and volumes: [app-data.md](app-data.md).
 
+## Service registry
+
+Each run has a registry in the Hub (`app_endpoints`, one row per process, keyed by run and service) with a revision
+(`app_runs.registry_revision`) that rises with every change.
+
+- **Ready and gone** come from the bridge's `app_status` answer, which reports each session's health. A process
+  that runs healthy has a `ready` endpoint (its bridge, protocol, port and generation). One that ended, restarts,
+  stops or is unhealthy is `gone`, as of its generation. A late `ready` of an older generation never replaces a
+  newer endpoint, and a `gone` row keeps the generation that ended it.
+- **Snapshots:** after a change the Hub sends `app_registry` (run, revision, and per service its bridge, protocol,
+  state and generation, never another machine's port) to every bridge that has a process of the run, and to no
+  other. A bridge keeps the snapshot with the highest revision and reports it in `app_status`; a bridge that holds
+  an older one is sent the snapshot again. A run whose services are all gone is forgotten.
+- **Needs on another machine:** `app_start` names them in `remote_needs`. The bridge opens a loopback listener for
+  each before the start and passes it in `NINJY_SVC_<NAME>_HOST/_PORT/_URL`. The listener is kept while the run
+  has a live session on that bridge and is recorded in the session, so a restarted bridge opens it again on the same
+  port. Needs on the same machine get the service's own port, as before. Until the stream relay exists, a
+  connection to a listener is accepted and closed at once, with the reason in the bridge's log.
+- **Feature:** a bridge advertises `app_streams_v1`. The Hub sends neither `app_registry` nor `remote_needs` to a
+  bridge without it; a start that needs it waits with `bridge_without_streams`.
+
 ## Scripts
 
 A script run uses the running app's version. It is independent of the app's run, with two rules: a script that uses an
@@ -56,7 +77,8 @@ unshared volume of a process needs the app stopped, and a script that needs a pr
 
 ## Limits
 
-- One machine per run. A file part is at most about 256 KiB of data, because a bridge command holds 1 MiB.
+- One machine per run: roles bound to different machines are still refused, so remote needs and other bridges'
+  snapshots are not used yet. A file part is at most about 256 KiB of data, because a bridge command holds 1 MiB.
 - Run folders and input files are not pruned yet.
 - The Hub sees process, script and input definitions (labels too) and plain input values, never a command.
 - A script's timeout is not enforced while its bridge has restarted and cannot reach the Hub.

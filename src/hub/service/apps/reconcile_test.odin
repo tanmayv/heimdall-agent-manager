@@ -58,6 +58,15 @@ World :: struct {
 	refused_message:  string,
 	deleted:          string, // the last order to delete a volume
 	delete_code:      string,
+	pushes:           [dynamic]Sim_Push, // registry snapshots sent
+	held:             map[string]i64, // the registry revision each run's bridge holds
+	drop_pushes:      bool, // registry snapshots are lost
+}
+
+Sim_Push :: struct {
+	bridge, run: string,
+	revision:    i64,
+	services:    string, // "<service>@<bridge>:<state>:<generation>" with spaces
 }
 
 refusal_of :: proc(code: string) -> domain.Domain_Error {
@@ -148,7 +157,7 @@ sim_machine :: proc(w: ^World) -> Machine {
 				if s.run != string(run_id) do continue
 				append(&list, shells.App_Session_State{session_id = s.id, process = s.process, run_seq = s.seq, port = s.port, live = s.live, healthy = s.live && s.healthy, killed = s.killed, exit_code_set = s.has_code, exit_code = s.code})
 			}
-			return {ok = true, grant = w.grant, sessions = list[:]}, {}
+			return {ok = true, grant = w.grant, sessions = list[:], registry_revision = w.held[string(run_id)]}, {}
 		},
 		stop = proc(ctx: rawptr, target: shells.App_Target, session_id: string, run_seq: int) -> domain.Domain_Error {
 			w := (^World)(ctx)
@@ -160,6 +169,17 @@ sim_machine :: proc(w: ^World) -> Machine {
 			w := (^World)(ctx)
 			w.input_sent, w.inputs_ready = strings.clone(sealed), true
 			return {}
+		},
+		registry = proc(ctx: rawptr, target: shells.App_Target, snapshot: contracts.App_Registry_Wire) -> (bool, domain.Domain_Error) {
+			w := (^World)(ctx)
+			heap := runtime.heap_allocator()
+			if err := link_error(w); err.code != .None do return false, err
+			if w.drop_pushes do return false, domain.domain_error(.Bridge_Timeout, "lost")
+			text := ""
+			for e in snapshot.services do text = fmt.aprintf("%s%s@%s:%s:%d ", text, e.service, e.bridge_id, e.state, e.generation, allocator = heap)
+			append(&w.pushes, Sim_Push{strings.clone(string(target.bridge_id), heap), strings.clone(snapshot.run_id, heap), snapshot.revision, text})
+			if target.bridge_id == "brg_a" do w.held[strings.clone(snapshot.run_id, heap)] = snapshot.revision
+			return true, {}
 		},
 		delete_volume = proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error {
 			w := (^World)(ctx)
@@ -209,6 +229,7 @@ open_world :: proc(t: ^testing.T, w: ^World) -> bool {
 	w.ids = platform.real_id_generator()
 	w.pkg = PACKAGE()
 	w.order, w.sessions = make([dynamic]string, runtime.heap_allocator()), make([dynamic]Sim_Session, runtime.heap_allocator())
+	w.pushes, w.held = make([dynamic]Sim_Push, runtime.heap_allocator()), make(map[string]i64, runtime.heap_allocator())
 	hub_restart(w)
 
 	uow, began, _ := iface.unit_of_work_begin(&w.factory)
@@ -506,6 +527,95 @@ test_run_health_and_restarts :: proc(t: ^testing.T) {
 	w.start_code = "app_port_in_use"
 	steps(&w, 60)
 	expect(t, &w, id, .Failed, REASON_RESTART_BUDGET, "api")
+}
+
+last_push :: proc(w: ^World, run: domain.App_Run_ID, bridge := "brg_a") -> (found: Sim_Push) {
+	for p in w.pushes do if p.run == string(run) && p.bridge == bridge do found = p
+	return
+}
+
+// The registry follows what the bridge reports after its health checks: ready while a process runs
+// healthy, gone once it ends, restarts or stops. Each bridge of the run gets the snapshot, and no other.
+@(test)
+test_registry_follows_health_and_reaches_the_run_bridges :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	id := running(t, &w)
+	push := last_push(&w, id)
+	testing.expectf(t, push.revision > 0 && push.services == "api@brg_a:ready:1 web@brg_a:ready:1 ", "%v", push)
+	// Steady: nothing is sent again.
+	n := len(w.pushes)
+	steps(&w, 3)
+	testing.expect_value(t, len(w.pushes), n)
+
+	// A crash retracts api; its restart brings it back as the next generation.
+	sim_exit(&w, "api", 3)
+	steps(&w)
+	testing.expectf(t, last_push(&w, id).services == "api@brg_a:gone:1 web@brg_a:ready:1 ", "%v", last_push(&w, id))
+	steps(&w, 6)
+	expect(t, &w, id, .Running)
+	testing.expectf(t, last_push(&w, id).services == "api@brg_a:ready:2 web@brg_a:ready:1 ", "%v", last_push(&w, id))
+
+	// Unhealthy is gone until healthy again.
+	for &s in w.sessions do if s.live && s.process == "web" do s.healthy = false
+	steps(&w)
+	testing.expectf(t, last_push(&w, id).services == "api@brg_a:ready:2 web@brg_a:gone:1 ", "%v", last_push(&w, id))
+	for &s in w.sessions do if s.live do s.healthy = true
+	steps(&w)
+	testing.expectf(t, last_push(&w, id).services == "api@brg_a:ready:2 web@brg_a:ready:1 ", "%v", last_push(&w, id))
+
+	// A lost snapshot is sent again: the bridge reports the older revision it holds.
+	w.drop_pushes = true
+	for &s in w.sessions do if s.live && s.process == "web" do s.healthy = false
+	steps(&w)
+	w.drop_pushes = false
+	revision := last_push(&w, id).revision
+	steps(&w)
+	push = last_push(&w, id)
+	testing.expectf(t, push.revision > revision && push.services == "api@brg_a:ready:2 web@brg_a:gone:1 ", "%v", push)
+	for &s in w.sessions do if s.live do s.healthy = true
+	steps(&w)
+
+	// Another run of the environment has its own registry, sent only to its own bridges: api of the
+	// prod run is placed on brg_b (as B3 will allow), the dev run stays on brg_a.
+	dev := running(t, &w, "dev")
+	testing.expect(t, sqlite.exec(&w.conn, fmt.tprintf("UPDATE app_processes SET bridge_id='brg_b' WHERE run_id='%s' AND name='api';", id)))
+	sim_exit(&w, "api", 1) // both start again, api now on brg_b
+	sim_exit(&w, "web", 1)
+	steps(&w, 8)
+	expect(t, &w, id, .Running)
+	for s in w.sessions do if s.run == string(dev) do testing.expect(t, s.live)
+	on_b := last_push(&w, id, "brg_b")
+	testing.expectf(t, on_b.revision == last_push(&w, id).revision && on_b.services == "api@brg_b:ready:3 web@brg_a:ready:2 ", "%v", on_b)
+	for p in w.pushes {
+		testing.expectf(t, p.bridge == "brg_a" || p.bridge == "brg_b", "pushed to %s", p.bridge)
+		if p.run == string(dev) do testing.expectf(t, p.bridge == "brg_a", "the dev run's registry went to %s", p.bridge)
+		if p.bridge == "brg_b" do testing.expectf(t, p.run == string(id), "brg_b got the registry of run %s", p.run)
+	}
+	// web's restart named api as a need on another machine.
+	testing.expect(t, w.last_start.process == "web" && len(w.last_start.remote_needs) == 1 && w.last_start.remote_needs[0] == {"api", "tcp"})
+
+	// Stopping retracts everything, and every bridge of the run hears it.
+	ok(t, stop_app(&w.svc, OWNER, "prod"))
+	steps(&w, 3)
+	expect(t, &w, id, .Stopped)
+	for bridge in ([]string{"brg_a", "brg_b"}) {
+		push = last_push(&w, id, bridge)
+		testing.expectf(t, !strings.contains(push.services, "ready"), "%s: %v", bridge, push)
+	}
+}
+
+// One machine: no process is told of a remote need, as in 1a.
+@(test)
+test_registry_one_machine_has_no_remote_needs :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	_ = running(t, &w)
+	testing.expect(t, w.last_start.process == "web" && len(w.last_start.remote_needs) == 0)
 }
 
 @(test)

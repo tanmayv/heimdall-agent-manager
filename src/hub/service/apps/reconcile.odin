@@ -1,6 +1,7 @@
 package apps
 
 import "core:fmt"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
@@ -136,7 +137,7 @@ refusal :: proc(code: string) -> Refusal {
 	switch code {
 	case "vault_locked", "grant_missing", "grant_mismatch", "grant_unreadable", "grant_changed", "commit_not_published",
 	     REASON_VOLUME_IN_USE, REASON_VOLUME_MISSING, REASON_SECRET_LOCKED, REASON_SECRET_UNREADABLE, REASON_INPUTS_MISSING, "app_service_not_running", shells.APP_BRIDGE_MISSING, shells.APP_BRIDGE_TOO_OLD,
-	     REASON_BRIDGE_OFFLINE, REASON_BRIDGE_UNAVAILABLE, "invalid_reply", "busy", "bridge_busy", "bridge_reconciling", "pty_host_unreachable",
+	     REASON_BRIDGE_OFFLINE, REASON_BRIDGE_UNAVAILABLE, shells.APP_BRIDGE_NO_STREAMS, "invalid_reply", "busy", "bridge_busy", "bridge_reconciling", "pty_host_unreachable",
 	     "deadline_exceeded", "response_backpressure", "host_unavailable", "bridge_timeout", "app_already_running":
 		return .Wait
 	case "app_not_prepared": return .Prepare
@@ -356,7 +357,7 @@ run_step :: proc(svc: ^Service, v: ^View) -> Next {
 		}
 	}
 	if !save(svc, v) do return .Soon // what was seen is stored before anything is sent
-	put_endpoints(svc, v, state)
+	sync_registry(svc, v, state)
 
 	blocked, blocked_detail := "", ""
 	for &p in v.processes {
@@ -486,7 +487,7 @@ start_process :: proc(svc: ^Service, v: ^View, p: ^domain.App_Process, app_run: 
 	err := svc.machine.start(svc.machine.ctx, {
 		target = run_target(v.app, v.run), run_id = v.run.run_id, session_id = p.session_id, run_seq = p.generation - 1, process = p.name,
 		commit_sha = v.run.commit_sha, app_run_id = app_run, inputs_json = v.run.inputs_json if v.run.script != "" else "",
-		secrets = data.secrets, volumes = data.volumes,
+		secrets = data.secrets, volumes = data.volumes, remote_needs = remote_needs(v, p),
 	})
 	if err.code == .None {
 		p.started_at = v.now
@@ -547,24 +548,78 @@ settle :: proc(svc: ^Service, v: ^View, grant, blocked, blocked_detail: string) 
 	return keep(svc, v, .Soon)
 }
 
+// remote_needs are the needs of a process that run on another machine. Its bridge gives it a
+// loopback listener for each instead of the service's own port (docs/app-runs.md).
 @(private)
-put_endpoints :: proc(svc: ^Service, v: ^View, state: shells.App_Run_State) {
+remote_needs :: proc(v: ^View, p: ^domain.App_Process) -> []contracts.App_Remote_Need_Wire {
+	process := package_process(&v.reported, p.name)
+	if process == nil do return nil
+	list := make([dynamic]contracts.App_Remote_Need_Wire)
+	for need in process.needs {
+		service := package_process(&v.reported, need)
+		if service == nil || service.port == "" do continue
+		for other in v.processes do if other.name == need && other.bridge_id != p.bridge_id do append(&list, contracts.App_Remote_Need_Wire{need, service.port})
+	}
+	return list[:]
+}
+
+// sync_registry records what the bridge reported after its health checks: the endpoint of a process
+// that runs healthy is ready, every other one is gone. Each bridge of the run gets the snapshot when
+// it changed, or when the run's bridge holds an older one. Nothing here holds up the run.
+@(private)
+sync_registry :: proc(svc: ^Service, v: ^View, state: shells.App_Run_State) {
+	if v.run.script != "" do return // a script offers no service
 	uow, began, _ := iface.unit_of_work_begin(svc.factory)
 	if !began do return
 	defer tx_end(&uow)
 	repo := &uow.repos.apps
+	before, revision_err := repo.registry_revision(repo.ctx, v.run.owner_user_id, v.run.run_id)
+	if revision_err.code != .None do return
 	stored, list_err := repo.endpoint_list(repo.ctx, v.run.owner_user_id, v.run.run_id)
 	if list_err.code != .None do return
 	next: for p in v.processes {
 		seen, found := find_session(state, p.session_id).?
 		process := package_process(&v.reported, p.name)
-		if !found || process == nil || p.status != .Running || seen.port <= 0 || process.port == "" do continue
-		protocol, known := domain.app_enum_parse(domain.APP_ENDPOINT_PROTOCOL_NAMES, process.port)
-		if !known do continue
-		for e in stored do if e.process_id == p.process_id && e.port == seen.port && e.generation == i64(p.generation) do continue next
-		_ = repo.endpoint_put(repo.ctx, {p.process_id, p.run_id, p.owner_user_id, p.name, p.bridge_id, protocol, seen.port, i64(p.generation), v.now})
+		ready := found && process != nil && p.status == .Running && p.unhealthy_since == "" && seen.port > 0 && process.port != ""
+		if ready {
+			protocol, known := domain.app_enum_parse(domain.APP_ENDPOINT_PROTOCOL_NAMES, process.port)
+			if !known do continue
+			for e in stored do if e.process_id == p.process_id && e.state == .Ready && e.port == seen.port && e.generation == i64(p.generation) do continue next
+			_ = repo.endpoint_put(repo.ctx, {p.process_id, p.run_id, p.owner_user_id, p.name, p.bridge_id, protocol, seen.port, i64(p.generation), v.now, .Ready})
+			continue
+		}
+		for e in stored {
+			if e.process_id != p.process_id || (e.state == .Gone && e.generation >= i64(p.generation)) do continue
+			_ = repo.endpoint_gone(repo.ctx, p.owner_user_id, p.run_id, p.process_id, max(e.generation, i64(p.generation)), v.now)
+		}
 	}
-	_ = tx_commit(&uow)
+	revision, _ := repo.registry_revision(repo.ctx, v.run.owner_user_id, v.run.run_id)
+	endpoints, _ := repo.endpoint_list(repo.ctx, v.run.owner_user_id, v.run.run_id)
+	if tx_commit(&uow).code != .None do return
+	if revision == before && state.registry_revision >= revision do return
+	push_registry(svc, v, revision, endpoints)
+}
+
+// push_registry sends the run's snapshot to each bridge the run has a process on, and to no other.
+@(private)
+push_registry :: proc(svc: ^Service, v: ^View, revision: i64, endpoints: []domain.App_Endpoint) {
+	if svc.machine.registry == nil do return
+	services := make([]contracts.App_Registry_Entry_Wire, len(endpoints))
+	for e, i in endpoints {
+		services[i] = {e.service, string(e.bridge_id), domain.APP_ENDPOINT_PROTOCOL_NAMES[e.protocol], domain.APP_ENDPOINT_STATE_NAMES[e.state], e.generation}
+	}
+	snapshot := contracts.App_Registry_Wire{run_id = string(v.run.run_id), revision = revision, services = services}
+	bridges := make([dynamic]domain.Bridge_ID)
+	append(&bridges, v.run.bridge_id)
+	each: for p in v.processes {
+		for b in bridges do if b == p.bridge_id do continue each
+		append(&bridges, p.bridge_id)
+	}
+	for bridge in bridges {
+		target := run_target(v.app, v.run)
+		target.bridge_id = bridge
+		_, _ = svc.machine.registry(svc.machine.ctx, target, snapshot) // a lost one is sent again when the bridge reports an older revision
+	}
 }
 
 // ── Scripts ─────────────────────────────────────────────────────────────────
@@ -644,6 +699,7 @@ stop_step :: proc(svc: ^Service, v: ^View) -> Next {
 		if v.run.script != "" && v.run.exit_code == nil do v.run.exit_code = p.exit_code
 	}
 	if !volumes_used(svc, v, state) do return keep(svc, v, .Soon)
+	if save(svc, v) do sync_registry(svc, v, state) // what stops is gone
 	if !failed do set_reason(v, "")
 	for p in v.processes do if p.status != .Stopped && p.status != .Failed do return keep(svc, v, .Soon)
 	return finish(svc, v)
@@ -656,5 +712,7 @@ finish :: proc(svc: ^Service, v: ^View) -> Next {
 	if v.run.status == .Stopped do set_reason(v, "")
 	for &p in v.processes do if p.status != .Failed do p.status = .Stopped
 	v.run.finished_at = v.now
-	return .Done if save(svc, v) else .Soon
+	if !save(svc, v) do return .Soon
+	sync_registry(svc, v, {}) // nothing of it is ready any more
+	return .Done
 }

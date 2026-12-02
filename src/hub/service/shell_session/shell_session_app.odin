@@ -16,6 +16,7 @@ APP_START_TIMEOUT_MS :: 30_000
 APP_STATUS_TIMEOUT_MS :: 35_000 // health checks may take a while
 APP_RELEASE_TIMEOUT_MS :: 30_000 // it fetches; a slower fetch goes on and helps the next look
 APP_PREPARE_TIMEOUT_MS :: 15_000 // only the answer; the work itself is asynchronous
+APP_REGISTRY_TIMEOUT_MS :: 10_000 // the bridge only stores it
 
 // App_Target names one environment on one bridge. The grant must match all of it.
 App_Target :: struct {
@@ -37,28 +38,34 @@ App_Process_Start :: struct {
 	inputs_json:  string, // a script's submission; never a secret
 	secrets:      []contracts.App_Secret_Wire, // sealed; never logged or stored here
 	volumes:      []contracts.App_Volume_Wire,
+	remote_needs: []contracts.App_Remote_Need_Wire, // needs on another machine; only to a bridge with app_streams_v1
 }
 
 // app_bridge_check: the bridge is the owner's, and it knows the app commands. Without the feature
-// nothing is sent, so an old bridge never runs an app as another kind of session.
-app_bridge_check :: proc(svc: ^Shell_Session_Service, target: App_Target) -> domain.Domain_Error {
+// nothing is sent, so an old bridge never runs an app as another kind of session. `streams` also
+// asks for app_streams_v1: app_registry and remote needs.
+app_bridge_check :: proc(svc: ^Shell_Session_Service, target: App_Target, streams := false) -> domain.Domain_Error {
 	if svc == nil || svc.repo == nil || svc.bridges == nil do return domain.domain_error(.Internal_Error, "shell session service is not configured")
 	bridge, found, err := iface.bridge_get_bridge(svc.bridges, string(target.bridge_id))
 	if err.code != .None do return err
 	defer domain.bridge_destroy(&bridge)
 	if !found || bridge.owner_user_id != target.owner_user_id || bridge.revoked_at != "" do return {code = .Not_Found, cause = APP_BRIDGE_MISSING, message = "bridge not found"}
 	if !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_APP_SESSION_V1) do return {code = .Unprocessable_Entity, cause = APP_BRIDGE_TOO_OLD, message = "this bridge is too old to run apps; update it and try again"}
+	if streams && !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_APP_STREAMS_V1) do return {code = .Unprocessable_Entity, cause = APP_BRIDGE_NO_STREAMS, message = "this bridge is too old to reach a service on another machine; update it and try again"}
 	return {}
 }
 
 APP_BRIDGE_MISSING :: "bridge_missing"
 APP_BRIDGE_TOO_OLD :: "bridge_too_old"
+APP_BRIDGE_NO_STREAMS :: "bridge_without_streams" // a need on another machine needs app_streams_v1
 
 // shell_session_start_app starts one process of an app run, or starts it again as a higher run_seq.
 // It may be repeated: a bridge answers the same run_seq with what already runs. Nothing is stored
 // before the bridge accepted, so a refusal leaves no session behind.
 shell_session_start_app :: proc(svc: ^Shell_Session_Service, start: App_Process_Start) -> (domain.Shell_Session, bool, domain.Domain_Error) {
-	if err := app_bridge_check(svc, start.target); err.code != .None do return {}, false, err
+	// A bridge without streams would give the process the service's own port, on the wrong machine.
+	if err := app_bridge_check(svc, start.target, len(start.remote_needs) > 0); err.code != .None do return {}, false, err
+	for need in start.remote_needs do if !domain.app_name_valid(need.service) || (need.protocol != "http" && need.protocol != "tcp") do return {}, false, domain.domain_error(.Validation_Failed, "a remote need is invalid")
 	if !domain.app_name_valid(start.process) do return {}, false, domain.domain_error(.Validation_Failed, "app process name is invalid")
 	if !domain.app_commit_valid(start.commit_sha) do return {}, false, domain.domain_error(.Validation_Failed, "an app starts from a full commit id")
 	now := platform.clock_now(svc.clock)
@@ -76,10 +83,10 @@ shell_session_start_app :: proc(svc: ^Shell_Session_Service, start: App_Process_
 	if !found do if cap_err, over := _shell_session_check_cap(svc, session.owner_user_id, .App, session); over do return {}, false, cap_err
 
 	command_id := platform.generate_id(svc.ids, "cmd_app_start_")
-	body := struct {type, command_id, session_id, owner_user_id, started_at, app_id, env_id, project_id, run_id, process, commit, app_run_id, inputs: string, run_seq: int, secrets: []contracts.App_Secret_Wire, volumes: []contracts.App_Volume_Wire} {
+	body := struct {type, command_id, session_id, owner_user_id, started_at, app_id, env_id, project_id, run_id, process, commit, app_run_id, inputs: string, run_seq: int, secrets: []contracts.App_Secret_Wire, volumes: []contracts.App_Volume_Wire, remote_needs: []contracts.App_Remote_Need_Wire `json:"remote_needs,omitempty"`} {
 		contracts.APP_START_COMMAND, command_id, session.session_id, session.owner_user_id, now,
 		string(start.app_id), string(start.env_id), string(start.project_id),
-		string(start.run_id), start.process, start.commit_sha, string(start.app_run_id), start.inputs_json, start.run_seq, start.secrets, start.volumes,
+		string(start.run_id), start.process, start.commit_sha, string(start.app_run_id), start.inputs_json, start.run_seq, start.secrets, start.volumes, start.remote_needs,
 	}
 	reply, sent, send_err := app_send(svc, start.bridge_id, command_id, body, APP_START_TIMEOUT_MS)
 	if !sent do return session, false, send_err
@@ -136,6 +143,7 @@ App_Run_State :: struct {
 	ok:       bool,
 	grant:    string, // why a start would be refused now; "" when it would not be
 	sessions: []App_Session_State,
+	registry_revision: i64, // of the run's registry snapshot the bridge holds; 0 for none
 }
 
 // app_run_state asks the bridge what is alive. It also closes session rows the bridge no longer runs,
@@ -182,6 +190,23 @@ app_run_state :: proc(svc: ^Shell_Session_Service, target: App_Target, run_id: d
 		state.sessions = all[:]
 	}
 	return
+}
+
+// app_registry sends a run's registry snapshot to one bridge of that run. A bridge without
+// app_streams_v1 gets nothing: sent is false and so is the error.
+app_registry :: proc(svc: ^Shell_Session_Service, target: App_Target, snapshot: contracts.App_Registry_Wire) -> (sent: bool, err: domain.Domain_Error) {
+	err = app_bridge_check(svc, target, streams = true)
+	if err.cause == APP_BRIDGE_NO_STREAMS || err.cause == APP_BRIDGE_TOO_OLD do return false, {}
+	if err.code != .None do return
+	if snapshot.run_id == "" || snapshot.revision < 0 do return false, domain.domain_error(.Validation_Failed, "the registry snapshot is invalid")
+	wire := snapshot
+	wire.type, wire.command_id = contracts.APP_REGISTRY_COMMAND, platform.generate_id(svc.ids, "cmd_app_registry_")
+	reply: string
+	reply, sent, err = app_send(svc, target.bridge_id, wire.command_id, wire, APP_REGISTRY_TIMEOUT_MS)
+	if !sent do return
+	defer delete(reply)
+	if !_json_bool(reply, "ok") do return false, _bridge_failure(reply, "bridge refused the registry", string(target.bridge_id))
+	return true, {}
 }
 
 // app_run_input passes one sealed script input on. The Hub cannot read it and stores none of it.

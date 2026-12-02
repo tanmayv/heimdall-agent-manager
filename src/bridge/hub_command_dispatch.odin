@@ -298,6 +298,9 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	case "app_release":
 		// It fetches from the app's origin. One at a time (its ordering key), so slow ones hold one worker.
 		return Bridge_Command_Spec{class = .General_IO, priority = .Background, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4, retry_safe = true}, true
+	case "app_registry":
+		// It only stores the run's snapshot; a newer one makes an older one moot.
+		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 1, retry_safe = true}, true
 	case "app_run_input", "app_volume_delete":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 2}, true
 	case "app_start":
@@ -395,7 +398,7 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 	case "provider_profile_op": return strings.clone("provider-profiles")
 	case "app_grant_op", "app_prepare", "app_prepare_status": return strings.clone("app-grants")
 	case "app_release": return strings.clone("app-release")
-	case "app_status", "app_run_input":
+	case "app_status", "app_run_input", "app_registry":
 		run := extract_json_string(text, "run_id", "")
 		defer delete(run)
 		return strings.concatenate({command_type, ":", run})

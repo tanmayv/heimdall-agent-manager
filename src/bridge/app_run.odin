@@ -155,10 +155,12 @@ bridge_hub_handle_app_status :: proc(conn: ^ws.Connection, text: string) {
 		if code == "" {
 			gate := app_gate()
 			_, grant = app_allowed(&gate, {cmd.app_id, cmd.env_id, cmd.project_id})
+			app_remote_listeners_restore(&bridge_shell_session_map, cmd.run_id) // after a restart of this bridge
 			sessions = app_run_sessions(&bridge_shell_session_map, cmd.run_id)
 		}
 	}
-	app_reply(conn, struct {type, command_id: string, ok: bool, error: Bridge_Result_Error, grant: string, sessions: []App_Status_Session}{"app_status_result", cmd.command_id, code == "", app_error(code), grant, sessions})
+	// registry_revision tells the Hub which snapshot of the run this bridge holds (app_registry.odin).
+	app_reply(conn, struct {type, command_id: string, ok: bool, error: Bridge_Result_Error, grant: string, sessions: []App_Status_Session, registry_revision: i64}{"app_status_result", cmd.command_id, code == "", app_error(code), grant, sessions, app_registry_revision(cmd.run_id)})
 }
 
 // ── Script inputs ───────────────────────────────────────────────────────────

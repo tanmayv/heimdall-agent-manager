@@ -7,6 +7,11 @@ package contracts
 // kind into a plain run. The Hub therefore sends none of these without the feature.
 BRIDGE_FEATURE_APP_SESSION_V1 :: "app_session_v1"
 
+// A bridge with app_streams_v1 takes app_registry and the remote_needs of app_start: it opens a
+// loopback listener for each need that runs on another machine (docs/app-runs.md). The Hub sends
+// neither to a bridge without it.
+BRIDGE_FEATURE_APP_STREAMS_V1 :: "app_streams_v1"
+
 APP_GRANT_OP_COMMAND :: "app_grant_op"
 APP_RELEASE_COMMAND :: "app_release"
 APP_PREPARE_COMMAND :: "app_prepare"
@@ -15,6 +20,28 @@ APP_START_COMMAND :: "app_start"
 APP_STATUS_COMMAND :: "app_status"
 APP_RUN_INPUT_COMMAND :: "app_run_input"
 APP_VOLUME_DELETE_COMMAND :: "app_volume_delete"
+APP_REGISTRY_COMMAND :: "app_registry"
+
+// App_Registry_Entry_Wire is one service of a run in app_registry: where it runs and whether it is
+// ready. It carries no port: a service on another machine is reached through the Hub (B2).
+App_Registry_Entry_Wire :: struct {
+	service, bridge_id, protocol, state: string, // protocol "http" or "tcp"; state "ready" or "gone"
+	generation:                          i64,
+}
+
+// App_Registry_Wire is the whole registry of one run. A bridge keeps the snapshot with the highest
+// revision and ignores an older one that arrives late.
+App_Registry_Wire :: struct {
+	type, command_id, run_id: string,
+	revision:                 i64,
+	services:                 []App_Registry_Entry_Wire,
+}
+
+// App_Remote_Need_Wire is one need of a starting process that runs on another machine. The bridge
+// gives the process a loopback listener for it instead of the service's own port.
+App_Remote_Need_Wire :: struct {
+	service, protocol: string,
+}
 
 // App_Secret_Wire is one secret in app_start: ciphertext the Hub cannot open. The bridge opens it and
 // takes the value only if the sealed document names this very app, environment and secret, or the

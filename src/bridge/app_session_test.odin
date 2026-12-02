@@ -316,7 +316,7 @@ test_app_session_environment :: proc(t: ^testing.T) {
 	defer bridge_app_code_destroy(&opened)
 	process := &opened.manifest.processes[3]
 	ref := Bridge_App_Session{app_id = "app_s", env_id = "env_s", run_id = "run_env", process = "sec", commit = f.head}
-	with, _, with_code, _ := app_env(&m, f.data, ref, &opened.manifest, process, {{"API_KEY", "hunter2"}, {"LD_PRELOAD", "x"}})
+	with, _, with_code, _, _ := app_env(&m, f.data, ref, &opened.manifest, process, {{"API_KEY", "hunter2"}, {"LD_PRELOAD", "x"}})
 	defer app_env_delete(with)
 	testing.expect_value(t, with_code, "")
 	testing.expect(t, value(with, "API_KEY") == "hunter2" && value(with, "LD_PRELOAD") == "<unset>")
@@ -461,9 +461,15 @@ test_app_session_other_commands_refuse :: proc(t: ^testing.T) {
 	cmd: App_Start
 	testing.expect(t, json.unmarshal_string(`{"type":"app_start","app_id":"a","env_id":"e","project_id":"p","run_id":"r","run_seq":4,"cmd":"evil"}`, &cmd, .JSON, context.temp_allocator) == nil)
 	testing.expect(t, cmd.app_id == "a" && cmd.env_id == "e" && cmd.project_id == "p" && cmd.run_id == "r" && cmd.run_seq == 4)
-	found := false
-	for feature in bridge_runtime_features() do found ||= feature == contracts.BRIDGE_FEATURE_APP_SESSION_V1
-	testing.expect(t, found)
+	found, streams := false, false
+	for feature in bridge_runtime_features() {
+		found ||= feature == contracts.BRIDGE_FEATURE_APP_SESSION_V1
+		streams ||= feature == contracts.BRIDGE_FEATURE_APP_STREAMS_V1
+	}
+	testing.expect(t, found && streams)
+	// Remote needs arrive as a list of names and protocols.
+	testing.expect(t, json.unmarshal_string(`{"type":"app_start","run_id":"r","remote_needs":[{"service":"api","protocol":"tcp"}]}`, &cmd, .JSON, context.temp_allocator) == nil)
+	testing.expect(t, len(cmd.remote_needs) == 1 && cmd.remote_needs[0].service == "api" && cmd.remote_needs[0].protocol == "tcp")
 }
 
 // The spec keeps ids only, and reconcile adopts an app after a bridge restart.
@@ -472,7 +478,7 @@ test_app_session_spec_and_reconcile :: proc(t: ^testing.T) {
 	dir := fmt.tprintf("%s/.cache/heimdall-tests/app-session-spec-%d", os.get_env("HOME", context.temp_allocator), os.get_pid())
 	vcs_test_rm(dir)
 	defer vcs_test_rm(dir)
-	ref := Bridge_App_Session{app_id = "app_s", env_id = "env_s", run_id = "run_x", process = "web", commit = strings.repeat("c", 40, context.temp_allocator), health = "http:/ok", volumes = "db\n"}
+	ref := Bridge_App_Session{app_id = "app_s", env_id = "env_s", run_id = "run_x", process = "web", commit = strings.repeat("c", 40, context.temp_allocator), health = "http:/ok", volumes = "db\n", remote = "api=41234\n"}
 	bridge_shell_session_save_spec(dir, {session_id = "sh_x", shell_id = "sh_x", owner_user_id = "usr_s", kind = .App, status = .Running, pid = 1, server_port = 4321, run_seq = 2, app = ref, pty_host = true})
 	raw, _ := os.read_entire_file(bridge_app_join(dir, "/shell_sessions/sh_x.json"), context.temp_allocator)
 	testing.expect(t, strings.contains(string(raw), `"cmd":""`) && !strings.contains(string(raw), "env\":"), string(raw))
@@ -1072,4 +1078,53 @@ when #config(HEIMDALL_PTY_LIVENESS_LIVE_TEST, false) {
 		testing.expect(t, !state.live && state.killed, fmt.tprint(state))
 		testing.expect(t, bridge_pty_host_close(socket, "sh_live"))
 	}
+}
+
+// A need on another machine gets a loopback listener in NINJY_SVC_*; one on this machine keeps the
+// service's own port, exactly as before. The listener is recorded in the session for a restart.
+@(test)
+test_app_session_remote_need_listener :: proc(t: ^testing.T) {
+	f := setup(t, "remote", `"web":{"run":"./web","role":"web","port":"http","needs":["my-api","job"]},"my-api":{"run":"./api","role":"gpu","port":"tcp"},"job":{"run":"./job","role":"web"}`)
+	defer vcs_test_rm(f.dir)
+	prepare(t, &f)
+	m: Bridge_Shell_Session_Map
+	defer map_destroy(&m)
+
+	// Same machine: the service's reserved port, no listener.
+	local := start(&f, "run_remote_local")
+	plan, code, _ := app_plan(&f.gate, &m, &local)
+	if !testing.expect_value(t, code, "") do return
+	own, _ := app_port_reserve(&m, "run_remote_local", "my-api")
+	testing.expect_value(t, value(plan.env, "NINJY_SVC_MY_API_PORT"), bridge_app_itoa(own))
+	testing.expect(t, plan.session.remote == "" && app_remote_listener_port("run_remote_local", "my-api") == 0)
+	app_plan_destroy(&plan)
+
+	// Another machine: a listener, the same one for every start of the run. A name that is no need,
+	// or a need without a port, gets none.
+	remote := start(&f, "run_remote")
+	remote.remote_needs = {{"my-api", "tcp"}, {"job", "tcp"}, {"other", "tcp"}}
+	plan, code, _ = app_plan(&f.gate, &m, &remote)
+	if !testing.expect_value(t, code, "") do return
+	port := app_remote_listener_port("run_remote", "my-api")
+	testing.expect(t, port > 0 && app_remote_listener_port("run_remote", "job") == 0 && app_remote_listener_port("run_remote", "other") == 0)
+	testing.expect_value(t, value(plan.env, "NINJY_SVC_MY_API_HOST"), "127.0.0.1")
+	testing.expect_value(t, value(plan.env, "NINJY_SVC_MY_API_PORT"), bridge_app_itoa(port))
+	testing.expect_value(t, value(plan.env, "NINJY_SVC_MY_API_URL"), bridge_app_join("tcp://127.0.0.1:", bridge_app_itoa(port)))
+	testing.expect_value(t, plan.session.remote, bridge_app_join("my-api=", bridge_app_itoa(port), "\n"))
+	app_plan_destroy(&plan)
+	again, _, _ := app_plan(&f.gate, &m, &remote)
+	testing.expect_value(t, value(again.env, "NINJY_SVC_MY_API_PORT"), bridge_app_itoa(port))
+	app_plan_destroy(&again)
+
+	// Until the relay exists a connection is accepted and ended at once.
+	client, dial_err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	if testing.expect(t, dial_err == nil) {
+		_ = net.set_option(client, .Receive_Timeout, 5 * time.Second)
+		buf: [16]byte
+		n, recv_err := net.recv_tcp(client, buf[:])
+		testing.expect(t, n == 0 && recv_err == nil, "the connection was not ended")
+		net.close(client)
+	}
+	app_remote_listeners_prune(&m, 0) // no live session in this map
+	testing.expect_value(t, app_remote_listener_port("run_remote", "my-api"), 0)
 }
