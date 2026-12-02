@@ -104,6 +104,27 @@ try {
     await page.evaluate(() => window.fixture.visibility('hidden'));
     await phase('Paused');
     await waitActivity('desktop:capture.close');
+    const pausedLayout = await q('conversation-call-strip').evaluate(strip => {
+      const bounds = id => strip.querySelector(`[data-debug-id="${id}"]`)?.getBoundingClientRect();
+      const resume = bounds('voice-call-resume-btn');
+      const waveform = bounds('voice-playback-waveform');
+      const mute = bounds('voice-call-mute-btn');
+      const hangup = bounds('voice-call-hangup-btn');
+      return {
+        resumeTappable: resume?.height >= 40,
+        waveformWidth: waveform?.width ?? 0,
+        gap: mute && waveform ? mute.left - waveform.right : null,
+        resumeToMute: mute && resume ? mute.left - resume.right : Infinity,
+        controlsFit: resume?.left >= 0 && hangup?.right <= window.innerWidth,
+      };
+    });
+    assert.ok(pausedLayout.resumeTappable && pausedLayout.controlsFit, 'paused actions remain tappable at ' + width + 'px');
+    if (width >= 390 || pausedLayout.waveformWidth > 0) {
+      assert.ok(pausedLayout.waveformWidth > 0, 'paused trace fills the space between Resume and Mute');
+      assert.equal(pausedLayout.gap, 8, 'paused trace ends 8 CSS pixels before Mute');
+    } else {
+      assert.ok(pausedLayout.resumeToMute <= 16, 'controls use the available space if the trace collapses');
+    }
     assert.deepEqual(await page.evaluate(() => window.wakeEvents), ['request:screen', 'release']);
     assert.equal(await page.evaluate(() => document.querySelector('audio')?.paused), true);
     await page.evaluate(requireTap => {

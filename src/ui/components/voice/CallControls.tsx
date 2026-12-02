@@ -104,10 +104,10 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
         <Icon name="phone" size="sm" />
         <span data-debug-id="voice-call-phase">{states[active.state]}</span>
       </StatusPill>
-      {active.state === 'paused'
-        ? <Button variant="secondary" size="sm" className={action + ' mr-auto'}
-          onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn">Resume</Button>
-        : <Waveform analyser={active.analyser} running={active.state === 'speaking'} />}
+      {active.state === 'paused' &&
+        <Button variant="secondary" size="sm" className={action}
+          onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn">Resume</Button>}
+      <Waveform analyser={active.analyser} running={active.state === 'speaking'} />
       <div className="flex shrink-0 items-center gap-1">
         <Button variant="ghost" size="sm" className={action} aria-pressed={active.muted}
           onClick={manager.toggleMute} data-debug-id="voice-call-mute-btn">{active.muted ? 'Unmute' : 'Mute'}</Button>

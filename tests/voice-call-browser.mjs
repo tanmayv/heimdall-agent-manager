@@ -93,7 +93,7 @@ try {
       !pixels.some((value, index) => index % 4 === 3 && value > 0 &&
         Math.abs(Math.floor(index / (width * 4)) + 0.5 - height / 2) > devicePixelRatio);
   });
-  for (const width of [390, 768, 1440]) {
+  for (const width of [390, 768, 1280, 1440, 1920]) {
     await page.setViewportSize({ width, height: 700 });
     await wait(() => {
       const canvas = document.querySelector('[data-debug-id="voice-playback-waveform"]');
@@ -120,7 +120,7 @@ try {
     assert.equal(edges.strip.left, edges.composer.left, 'left edge at ' + width);
     assert.equal(edges.strip.right, edges.composer.right, 'right edge at ' + width);
     assert.equal(edges.wave.left, edges.phase.right + edges.gap, 'trace starts after the label');
-    assert.equal(edges.wave.right, edges.mute.left - edges.gap, 'trace reaches the controls');
+    assert.equal(edges.mute.left - edges.wave.right, 8, 'trace ends 8 CSS pixels before Mute');
     assert.ok(edges.wave.width > 0);
     assert.deepEqual(edges.backing, [Math.round(edges.wave.width * edges.dpr), Math.round(edges.wave.height * edges.dpr)]);
     assert.ok(await idleWaveform(), 'flat line fills the backing store and stays centered');
@@ -306,8 +306,8 @@ try {
   const opus = await evaluate(() => window.fixture.probeOpus());
   if (opus) assert.ok(opus.pages > 3 && Math.abs(opus.seconds - 0.384) < 0.025, 'native Ogg/Opus matches source duration');
   assert.deepEqual(pageErrors, []);
-  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'two-device handoff', 'local Silero audio graph'],
-    opus, width, screenshots: 8, out: dir };
+  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'local Silero audio graph'],
+    opus, width, screenshots: 10, out: dir };
   await fs.writeFile(path.join(dir, 'results.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
 } finally {
