@@ -517,6 +517,12 @@ bridge_wake_start_begin :: proc(instance_id, ref: string, deadline_ns: i64 = 0) 
         e.class = .fatal
         if resp.status == 409 || resp.status == 423 || resp.status == 401 || resp.status == 403 || resp.status == 429 || resp.status >= 500 do e.class = .retriable
         if resp.status == 409 && already_running do e.retry_after_ms = BRIDGE_LIVE_ROW_RETRY_MS
+        // The Hub's process probe answered and could not confirm the previous
+        // child exited. Asking again gets the same answer: park (slow re-check)
+        // instead of a backoff loop, and say why in the log.
+        if resp.status == 409 && bridge_wake_error_has_code(value, BRIDGE_WAKE_LIVENESS_UNCONFIRMED) {
+            e.reason, e.class = .liveness_unconfirmed, .recoverable
+        }
         if resp.status == 404 {
             obj, has := bridge_wake_object_text(httpc.text(resp), "error")
             if parse_err != nil || !has || extract_json_string(obj, "code", "", context.temp_allocator) == "" do e.class = .retriable
@@ -543,16 +549,24 @@ bridge_wake_start_begin :: proc(instance_id, ref: string, deadline_ns: i64 = 0) 
     return strings.clone(launch), id, {}, true
 }
 
-// Search details at any depth; the outer error.code is usually "conflict".
+// Hub start-begin refusal detail codes (see hub start_begin.odin).
+BRIDGE_WAKE_ALREADY_RUNNING :: "already_running"
+BRIDGE_WAKE_LIVENESS_UNCONFIRMED :: "liveness_unconfirmed"
+
 bridge_wake_error_is_live :: proc(value: json.Value) -> bool {
+    return bridge_wake_error_has_code(value, BRIDGE_WAKE_ALREADY_RUNNING)
+}
+
+// Search details at any depth; the outer error.code is usually "conflict".
+bridge_wake_error_has_code :: proc(value: json.Value, code: string) -> bool {
     #partial switch v in value {
     case json.Object:
         for key, item in v {
-            if text, ok := item.(json.String); ok && key == "code" && string(text) == "already_running" do return true
-            if bridge_wake_error_is_live(item) do return true
+            if text, ok := item.(json.String); ok && key == "code" && string(text) == code do return true
+            if bridge_wake_error_has_code(item, code) do return true
         }
     case json.Array:
-        for item in v do if bridge_wake_error_is_live(item) do return true
+        for item in v do if bridge_wake_error_has_code(item, code) do return true
     }
     return false
 }

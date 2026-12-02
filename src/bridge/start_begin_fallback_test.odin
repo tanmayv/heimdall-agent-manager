@@ -257,6 +257,31 @@ fallback_test_run :: proc(t: ^testing.T, name: string) {
                 testing.expect_value(t, bridge_agent_wake["inst_fb"].failures, 1)
                 testing.expect(t, !bridge_agent_wake["inst_fb"].parked)
             }
+        case "liveness_unconfirmed":
+            // The Hub's probe answered but could not prove the old child exited:
+            // park with a specific reason instead of a retriable backoff loop.
+            f.status, f.body = 409, "{\"error\":{\"code\":\"conflict\",\"class\":\"recoverable\",\"details\":{\"code\":\"liveness_unconfirmed\",\"liveness_reason\":\"invalid_probe\"}}}"
+            result := fallback_test_attempt()
+            testing.expect_value(t, result.outcome, Bridge_Wake_Outcome.Failed)
+            st := bridge_agent_wake["inst_fb"]
+            testing.expect(t, st.parked, "liveness_unconfirmed parks the wake")
+            testing.expect_value(t, st.failures, 0)
+            testing.expect_value(t, st.err.class, contracts.Bridge_Error_Class.recoverable)
+            testing.expect_value(t, st.err.reason, contracts.Bridge_Log_Sym.liveness_unconfirmed)
+            testing.expect_value(t, st.err.hub_status, 409)
+            line := bridge_error_string(st.err)
+            testing.expectf(t, strings.contains(line, "reason=liveness_unconfirmed") && strings.contains(line, "class=recoverable"), "log line: %s", line)
+            // A parked wake makes no timer retries before the slow re-check.
+            f.now += 60_000
+            testing.expect_value(t, fallback_test_attempt().outcome, Bridge_Wake_Outcome.Parked)
+            testing.expect_value(t, f.posts, 1)
+            // Other 409 refusals keep their retriable class.
+            bridge_agent_wake_reset(); f.now += 2_000_000
+            f.body = "{\"error\":{\"code\":\"conflict\",\"details\":{\"code\":\"start_raced\"}}}"
+            _ = fallback_test_attempt()
+            testing.expect_value(t, bridge_agent_wake["inst_fb"].failures, 1)
+            testing.expect(t, !bridge_agent_wake["inst_fb"].parked)
+            testing.expect_value(t, bridge_agent_wake["inst_fb"].err.reason, contracts.Bridge_Log_Sym.other)
         case "legacy", "reconnect":
             bridge_hub_apply_ready_settings("{\"start_begin\":true}")
             testing.expect(t, sync.atomic_load(&bridge_hub_start_begin_supported))
@@ -319,6 +344,7 @@ fallback_test_run :: proc(t: ^testing.T, name: string) {
 @(test) test_fallback_legacy_hub_uses_manifest :: proc(t:^testing.T) {fallback_test_run(t,"legacy")}
 @(test) test_start_begin_flag_reset_on_reconnect :: proc(t:^testing.T) {fallback_test_run(t,"reconnect")}
 @(test) test_start_begin_404_without_error_body_is_retriable :: proc(t:^testing.T) {fallback_test_run(t,"404")}
+@(test) test_start_begin_liveness_unconfirmed_parks_wake :: proc(t:^testing.T) {fallback_test_run(t,"liveness_unconfirmed")}
 @(test) test_bot_launch_calls_start_begin :: proc(t:^testing.T) {fallback_test_run(t,"bot")}
 @(test) test_bot_launch_legacy_hub_uses_manifest :: proc(t:^testing.T) {fallback_test_run(t,"bot_legacy")}
 @(test) test_bot_launch_refused_reports_attempt :: proc(t:^testing.T) {fallback_test_run(t,"bot_refused")}

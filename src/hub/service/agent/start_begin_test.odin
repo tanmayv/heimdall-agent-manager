@@ -1024,3 +1024,92 @@ pty_restart_epoch_scenario :: proc(t:^testing.T,h:^Start_Test) {
 }
 @(test)
 test_pty_restart_replaces_an_inherited_launch_epoch :: proc(t: ^testing.T) { start_test_run(t, pty_restart_epoch_scenario) }
+
+// Mundus Ninjy 2026-12-01: a Bridge restart lost the PID record of a child
+// launched by the previous build, and that child died. The bridge-wake
+// start-begin asked for liveness without the launch-only absence check, got
+// "unknown" every time and refused with a retriable 503 for 13.5 h.
+Start_Wake_Probe :: struct {
+	calls, launch_calls: int,
+	absence_verified: bool,
+}
+start_wake_probe_reply :: proc(ctx: rawptr, command: project_service.Runtime_Command, _: int) -> (string, bool, domain.Domain_Error) {
+	probe := (^Start_Wake_Probe)(ctx)
+	if jsonx.extract_string(command.body_json, "type", "", true, context.temp_allocator) != contracts.INSTANCE_PROBE_COMMAND {
+		return "", false, domain.domain_error(.Bridge_Offline, "unexpected command")
+	}
+	probe.calls += 1
+	for_launch := jsonx.extract_bool(command.body_json, "for_launch", false, true)
+	if for_launch do probe.launch_calls += 1
+	// No PTY-host entry and no recorded PID: only the launch-only scan can
+	// prove absence. Without it the Bridge answers "unknown".
+	if for_launch && probe.absence_verified {
+		return fmt.aprintf(`{{"ok":true,"command_id":"%s","payload":{{"status":"succeeded","result":{{"agent_instance_id":"inst","state":"absent","source":"%s","pid":0,"run_count":3,"launch_epoch":""}}}}}}`, command.command_id, contracts.INSTANCE_PROBE_LAUNCH_ABSENCE), true, {}
+	}
+	return fmt.aprintf(`{{"ok":true,"command_id":"%s","payload":{{"status":"succeeded","result":{{"agent_instance_id":"inst","state":"unknown","pid":0,"run_count":3,"launch_epoch":""}}}}}}`, command.command_id), true, {}
+}
+start_wake_probe_setup :: proc(h: ^Start_Test, probe: ^Start_Wake_Probe) {
+	h.service.fixture_start_fact = nil
+	h.service.bridge_command_sink.ctx = probe
+	h.service.bridge_command_sink.send_runtime_command_wait = start_wake_probe_reply
+}
+
+@(test)
+test_bridge_wake_start_begin_uses_launch_absence :: proc(t: ^testing.T) {
+	start_test_run(t, proc(t: ^testing.T, h: ^Start_Test) {
+		probe := Start_Wake_Probe{absence_verified = true}
+		start_wake_probe_setup(h, &probe)
+		launch, count, reused, ok, err := start_begin_for_bridge(&h.service, "owner", "brg", "inst", "dlv_lost_pid")
+		defer delete(launch)
+		testing.expect(t, ok, err.message)
+		testing.expect(t, !reused)
+		testing.expect_value(t, count, 4)
+		testing.expect_value(t, probe.calls, 1)
+		testing.expect_value(t, probe.launch_calls, 1)
+		testing.expect_value(t, start_test_row(t, h).start_ref, "dlv_lost_pid")
+		testing.expect_value(t, h.registry.active_instances, 1)
+	})
+}
+
+@(test)
+test_bridge_wake_start_begin_refuses_unconfirmed_exit :: proc(t: ^testing.T) {
+	start_test_run(t, proc(t: ^testing.T, h: ^Start_Test) {
+		probe := Start_Wake_Probe{absence_verified = false}
+		start_wake_probe_setup(h, &probe)
+		before := start_test_row(t, h)
+		_, _, _, ok, err := start_begin_for_bridge(&h.service, "owner", "brg", "inst", "dlv_unknown")
+		testing.expect(t, !ok)
+		testing.expect_value(t, probe.launch_calls, 1)
+		// A definite unknown answer is a distinct, non-retriable refusal.
+		testing.expect_value(t, err.code, domain.Error_Code.Conflict)
+		testing.expect_value(t, jsonx.extract_string(err.details_json, "code", "", true, context.temp_allocator), START_LIVENESS_UNCONFIRMED_CODE)
+		testing.expect_value(t, jsonx.extract_string(err.details_json, "liveness_reason", "", true, context.temp_allocator), "invalid_probe")
+		testing.expect_value(t, contracts.error_code_class(.Conflict), contracts.Bridge_Error_Class.recoverable)
+		testing.expect_value(t, contracts.error_code_http_status(.Conflict), 409)
+		testing.expect_value(t, fmt.tprintf("%#v", start_test_row(t, h)), fmt.tprintf("%#v", before))
+		testing.expect_value(t, h.registry.active_instances, 0)
+	})
+}
+
+@(test)
+test_start_begin_unobserved_process_stays_retriable :: proc(t: ^testing.T) {
+	start_test_run(t, proc(t: ^testing.T, h: ^Start_Test) {
+		// No Bridge answer at all (sink unavailable / probe timeout) keeps the
+		// retriable Bridge_Busy refusal: a later attempt can get an answer.
+		h.service.fixture_start_fact = nil
+		for reason in ([]Agent_Liveness_Reason{.not_observed, .bridge_unavailable, .probe_timed_out}) {
+			ticket, err := start_begin(&h.service, start_test_auth(), "inst", {reason = .Bridge_Wake, if_live = .Refuse, process_fact = Agent_Liveness{reason = reason}})
+			start_ticket_destroy(&ticket)
+			testing.expectf(t, err.code == .Bridge_Busy, "%v: got %v", reason, err.code)
+		}
+		_, _, _, ok, err := start_begin_for_bridge(&h.service, "owner", "brg", "inst", "dlv_offline")
+		testing.expect(t, !ok)
+		testing.expect_value(t, err.code, domain.Error_Code.Bridge_Busy)
+		for reason in ([]Agent_Liveness_Reason{.invalid_probe, .stale_process_generation, .retired}) {
+			ticket, refused := start_begin(&h.service, start_test_auth(), "inst", {reason = .Bridge_Wake, if_live = .Refuse, process_fact = Agent_Liveness{reason = reason}})
+			start_ticket_destroy(&ticket)
+			testing.expectf(t, refused.code == .Conflict && strings.contains(refused.details_json, START_LIVENESS_UNCONFIRMED_CODE), "%v: got %v %s", reason, refused.code, refused.details_json)
+		}
+		testing.expect_value(t, start_test_row(t, h).run_count, 3)
+	})
+}

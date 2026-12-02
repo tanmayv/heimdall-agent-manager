@@ -196,6 +196,8 @@ Bridge_Log_Sym :: enum u8 {
 	retired, agents_still_hosted, spawn_in_progress, list_failed, stop_failed, stale_exe_path,
 	// provider (appended)
 	pi, kiro, opencode,
+	// hub refusal (appended): start-begin could not confirm the previous process exited
+	liveness_unconfirmed,
 }
 
 BRIDGE_LOG_SYM_NAMES :: [Bridge_Log_Sym]string{
@@ -275,6 +277,7 @@ BRIDGE_LOG_SYM_NAMES :: [Bridge_Log_Sym]string{
 	.pi               = "pi",
 	.kiro             = "kiro",
 	.opencode         = "opencode",
+	.liveness_unconfirmed = "liveness_unconfirmed",
 }
 
 // Name -> enum lookups (linear over small tables; only the hub's validator and

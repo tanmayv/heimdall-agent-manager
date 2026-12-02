@@ -1,5 +1,6 @@
 package agent
 
+import "core:fmt"
 import "core:strings"
 import jsonx "odin_test:lib/jsonx"
 import "core:mem"
@@ -115,7 +116,14 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 			return {}, domain.domain_error(.Conflict, "instance is already running", `{"code":"already_running"}`)
 		}
 		if fact.state == .Unknown && fact.reason != .never_started {
-			return {}, domain.domain_error(.Bridge_Busy, "could not confirm previous process exited")
+			#partial switch fact.reason {
+			case .not_observed, .bridge_unavailable, .probe_timed_out:
+				// No process answer yet: a later attempt can get one.
+				return {}, domain.domain_error(.Bridge_Busy, "could not confirm previous process exited")
+			}
+			// The Bridge answered and still cannot prove the old process exited.
+			// Repeating the request gets the same answer, so this is not retriable.
+			return {}, start_liveness_unconfirmed_error(fact.reason)
 		}
 	}
 	if idle, idle_err := reconfiguration_require_idle(service, instance_id); !idle do return {}, idle_err
@@ -175,6 +183,16 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	t.reservation = generation
 	t.reserved = true
 	return t, {}
+}
+
+START_LIVENESS_UNCONFIRMED_CODE :: "liveness_unconfirmed"
+
+// A definite "cannot confirm the previous process exited" answer. Conflict is
+// class recoverable: the caller parks until the instance's state changes
+// (a stop report, a manual start) instead of retrying the same probe.
+start_liveness_unconfirmed_error :: proc(reason: Agent_Liveness_Reason) -> domain.Domain_Error {
+	return domain.domain_error(.Conflict, "could not confirm previous process exited",
+		fmt.tprintf(`{{"code":"%s","liveness_reason":"%v"}}`, START_LIVENESS_UNCONFIRMED_CODE, reason))
 }
 
 start_ticket_for_row :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, ref: string, kept_live, reused: bool) -> Start_Ticket {
@@ -351,8 +369,12 @@ start_begin_for_bridge :: proc(service: ^Agent_Service, owner: domain.User_ID, b
 	if inst.owner_user_id != owner || inst.bridge_id != bridge_id do return "", 0, false, false, domain.domain_error(.Not_Found, "agent instance not found")
 	// A Bridge-triggered wake is also a demand for process evidence. Probe
 	// before taking the mutex, then fence the result against this generation.
-	fact := start_process_fact(service, inst)
-	if fact.reason == .not_observed do fact = agent_liveness(service, inst)
+	// The wake is a launch, so ask for the launch-only absence check: a Bridge
+	// that lost its PID record in a restart (or an instance launched by an older
+	// build) can only prove absence that way. Refusing live rows (if_live
+	// .Refuse) still guards against a second child.
+	fact := agent_liveness(service, inst, cache_only = true, for_launch = true)
+	if fact.reason == .not_observed do fact = agent_liveness(service, inst, for_launch = true)
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	defer dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	auth := contracts.Auth_Context{kind=.Session, user_id=string(owner)}
