@@ -3143,6 +3143,7 @@ export function AgentChatPane({
         data-debug-id="conversation-composer-shell"
 >
         <div className="mx-auto w-full max-w-4xl">
+          {!isAuxSubagent && <CallStrip conversationId={conversationId} />}
           {writeBlockReason && (
             <div data-debug-id="conversation-write-policy-blocked" role="status"
               className="mb-2 flex flex-wrap gap-2 rounded-xl border border-subtle bg-surface-raised px-3 py-2 text-xs text-secondary">
@@ -4002,7 +4003,6 @@ export function AgentChatPane({
               />
             </div>
           ) : null}
-          {!isAuxSubagent && <CallStrip conversationId={conversationId} />}
           {renderComposer()}
         </FloatingComposerDock>
       </div>
