@@ -2360,6 +2360,10 @@ bridge_ws_try_reauth :: proc(h: ^Bridge_Handlers, connection: ^project_service.B
 // stream is not something to keep reading from.
 bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connection_generation: int, raw: string) -> bool {
 	defer delete(raw)
+	// The relay re-encodes into temp scratch and writes it synchronously. Reclaim
+	// it per frame without changing the allocator that owns raw and PTY buffers.
+	temp := runtime.default_temp_allocator_temp_begin()
+	defer runtime.default_temp_allocator_temp_end(temp)
 	if project_service.bridge_runtime_registry_generation(h.bridge_runtime_registry, bridge_id) != connection_generation do return false
 	kind, flags, session_id, payload, ok := contracts.pty_wire_decode_session_frame(transmute([]byte)raw)
 	if !ok {

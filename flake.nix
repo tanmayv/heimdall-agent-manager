@@ -23,8 +23,8 @@
           import nixpkgs { inherit system; };
 
       # Keep appVersion in sync with src/contracts/protocol.odin APP_VERSION.
-      appVersion = "0.5.111";
-      npmDepsHash = "sha256-LYQwi/MLe1ZBS+Q+xDR5YGHB3WJEFgv9vAGx3rXlv1o=";
+      appVersion = "0.5.112";
+      npmDepsHash = "sha256-6bl8X0ksrbW/l2Yas7Tdxnr/FFgAxA/sX2hzNEWVdYs=";
 
       # Every Odin binary that links src/lib/httpc links the ONE libcurl pinned
       # in nix/libcurl-pin.json (built by nix/libcurl.nix). Nix-native packages
