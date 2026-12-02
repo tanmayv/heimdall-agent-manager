@@ -995,6 +995,73 @@ test_automatic_start_relaunches_after_complete_roster_absence :: proc(t: ^testin
 	})
 }
 
+// Mundus Ninjy 2026-12-01: a Bridge update restarted the Bridge, the bot's child
+// died and its process identity was lost. Every bridge wake (start-begin) then
+// probed without for_launch, got Unknown and was refused with a retriable 503
+// for 13.5 h. A wake must use the launch-path probe; a live or unverifiable
+// process must still refuse so no second copy can start.
+@(thread_local) wake_probe_reply_state: string
+@(test)
+test_bridge_wake_uses_launch_probe_after_identity_loss :: proc(t: ^testing.T) {
+	start_test_run(t, proc(t: ^testing.T, h: ^Start_Test) {
+		h.service.fixture_start_fact = nil
+		start_test_sql(t, h, "UPDATE agent_instances SET runtime_status='stopped', startup_status='stopped';")
+		// The Bridge answers like bridge_instance_probe_for_hub after a restart:
+		// "unknown" unless the Hub asked for the launch-only absence check.
+		h.service.bridge_command_sink.send_runtime_command_wait = proc(_: rawptr, command: project_service.Runtime_Command, _: int) -> (string, bool, domain.Domain_Error) {
+			for_launch := jsonx.extract_bool(command.body_json, "for_launch", false, true)
+			state, source, pid := "unknown", "", 0
+			switch wake_probe_reply_state {
+			case "launch_absent": if for_launch do state, source = "absent", contracts.INSTANCE_PROBE_LAUNCH_ABSENCE
+			case "alive": state, pid = "alive", 42
+			}
+			return fmt.aprintf(`{{"ok":true,"command_id":"%s","payload":{{"status":"succeeded","result":{{"agent_instance_id":"inst","state":"%s","source":"%s","pid":%d,"run_count":3,"launch_epoch":""}}}}}}`, command.command_id, state, source, pid), true, {}
+		}
+		reset_cache :: proc(h: ^Start_Test) { h.service.liveness_cache = {} }
+
+		// Without the launch check the same reply is Unknown: today's refusal.
+		wake_probe_reply_state = "launch_absent"
+		row := start_test_row(t, h)
+		testing.expect_value(t, agent_liveness(&h.service, row).state, Agent_Liveness_State.Unknown)
+		reset_cache(h)
+
+		// An unverifiable process still refuses, even for a launch.
+		wake_probe_reply_state = "unknown"
+		_, _, _, ok, err := start_begin_for_bridge(&h.service, "owner", "brg", "inst", "wake_unknown")
+		testing.expect(t, !ok)
+		testing.expect_value(t, err.code, domain.Error_Code.Bridge_Busy)
+		testing.expect_value(t, start_test_row(t, h).run_count, 3)
+		reset_cache(h)
+
+		// A live process still refuses: no duplicate child.
+		wake_probe_reply_state = "alive"
+		_, _, _, ok, err = start_begin_for_bridge(&h.service, "owner", "brg", "inst", "wake_alive")
+		testing.expect(t, !ok)
+		testing.expect(t, strings.contains(err.details_json, "already_running"), err.message)
+		testing.expect_value(t, start_test_row(t, h).run_count, 3)
+		reset_cache(h)
+
+		// Launch absence verified: the wake opens the next generation.
+		wake_probe_reply_state = "launch_absent"
+		launch, count, reused, started, serr := start_begin_for_bridge(&h.service, "owner", "brg", "inst", "wake_absent")
+		defer delete(launch)
+		testing.expect(t, started, serr.message)
+		testing.expect(t, !reused)
+		testing.expect_value(t, count, 4)
+		testing.expect_value(t, start_test_row(t, h).run_count, 4)
+
+		// A cached Unknown from a non-launch probe does not pin the refusal.
+		reset_cache(h)
+		start_test_sql(t, h, "UPDATE agent_instances SET runtime_status='stopped', startup_status='stopped', run_count=3, start_ref='';")
+		row2 := start_test_row(t, h)
+		testing.expect_value(t, agent_liveness(&h.service, row2).state, Agent_Liveness_State.Unknown)
+		launch2, _, _, started2, serr2 := start_begin_for_bridge(&h.service, "owner", "brg", "inst", "wake_cached")
+		defer delete(launch2)
+		testing.expect(t, started2, serr2.message)
+		wake_probe_reply_state = ""
+	})
+}
+
 // Mundus Ninjy 2026-11-29: a PTY instance that inherited a launch epoch from a
 // reconfiguration kept it on every restart, so the bridge treated a restart as a
 // duplicate of the live launch and the old run's status readied the new run.

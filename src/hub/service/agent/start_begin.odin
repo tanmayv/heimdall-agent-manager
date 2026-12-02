@@ -351,8 +351,13 @@ start_begin_for_bridge :: proc(service: ^Agent_Service, owner: domain.User_ID, b
 	if inst.owner_user_id != owner || inst.bridge_id != bridge_id do return "", 0, false, false, domain.domain_error(.Not_Found, "agent instance not found")
 	// A Bridge-triggered wake is also a demand for process evidence. Probe
 	// before taking the mutex, then fence the result against this generation.
+	// A wake is a launch, so use the launch-path probe (as taskv2 admission
+	// does): when a Bridge restart discarded the previous process identity,
+	// only its launch-absence check can prove nothing is left to replace.
+	// Without it the fact stays Unknown and every wake is refused
+	// (Ninjy bot outage 2026-12-01). A cached Unknown is re-probed the same way.
 	fact := start_process_fact(service, inst)
-	if fact.reason == .not_observed do fact = agent_liveness(service, inst)
+	if fact.reason == .not_observed || fact.state == .Unknown do fact = agent_liveness(service, inst, for_launch = true)
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	defer dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	auth := contracts.Auth_Context{kind=.Session, user_id=string(owner)}
