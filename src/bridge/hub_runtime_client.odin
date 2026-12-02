@@ -1131,6 +1131,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{contracts.FORCE_RESET_AGENT_COMMAND, bridge_hub_cmd_force_reset_agent},
 	{contracts.ACP_SEND_NOW_BATCH_COMMAND, bridge_hub_cmd_acp_send_now_batch_command},
 	{contracts.ACP_INPUTS_READ_COMMAND, bridge_hub_cmd_acp_inputs_read_command},
+	{contracts.AGENT_TURN_CANCEL_COMMAND, bridge_hub_cmd_agent_turn_cancel},
 	{"notify_agent_message", bridge_hub_cmd_notify_agent_message},
 	{"notify_task_nudge", bridge_hub_cmd_notify_task_nudge},
 	{"notify_shell_run", bridge_hub_cmd_notify_shell_run},
@@ -1369,6 +1370,30 @@ bridge_hub_cmd_acp_send_now_batch_command :: proc(conn: ^ws.Connection, text: st
 
 bridge_hub_cmd_acp_inputs_read_command :: proc(conn: ^ws.Connection, text: string) {
 	bridge_runtime_delivery_command(conn, contracts.ACP_INPUTS_READ_COMMAND, text)
+}
+
+bridge_hub_cmd_agent_turn_cancel :: proc(conn: ^ws.Connection, text: string) {
+	cmd: contracts.Agent_Turn_Cancel_Command
+	if json.unmarshal_string(text, &cmd, allocator = context.temp_allocator) != nil || cmd.command_id == "" do return
+	if cached, found := bridge_runtime_cached_command(cmd.command_id); found {
+		_ = bridge_hub_send(conn, cached)
+		return
+	}
+	reply := bridge_agent_turn_cancel_result(cmd)
+	defer delete(reply)
+	bridge_runtime_cache_command(cmd.command_id, reply)
+	_ = bridge_hub_send(conn, reply)
+}
+
+bridge_agent_turn_cancel_result :: proc(cmd: contracts.Agent_Turn_Cancel_Command) -> string {
+	// Do not let a replacement launch slip between the epoch check and dispatch.
+	lifecycle := bridge_agent_lifecycle_enter(cmd.agent_instance_id)
+	defer bridge_agent_lifecycle_leave(lifecycle)
+	if cmd.launch_epoch != "" && !bridge_notice_for_current_launch(cmd.agent_instance_id, cmd.launch_epoch) {
+		return bridge_notify_stale_launch_reply(cmd.command_id)
+	}
+	if bridge_runtime_interrupt(cmd.agent_instance_id) do return bridge_command_result_json(cmd.command_id, "succeeded", "")
+	return bridge_command_failed_json(cmd.command_id, contracts.wire_error(.Conflict, "turn_not_cancelled", "the agent runtime did not accept turn cancellation"))
 }
 
 // bridge_notify_stale_launch_reply answers a re-admission notice that names a

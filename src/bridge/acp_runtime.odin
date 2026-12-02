@@ -32,7 +32,7 @@ ACP_Runtime_Durable :: struct {
 // dispatcher and must honor replay_only. No RPC pointer escapes in a launch copy.
 ACP_Runtime_Events :: struct {
     notification: proc(r: ^ACP_Runtime, method, params: string),
-    prompt_started: proc(r: ^ACP_Runtime, input_id: string),
+    prompt_started: proc(r: ^ACP_Runtime, input_id, voice_input_id: string),
     prompt_finished: proc(r: ^ACP_Runtime, input_id, result, error: string),
 }
 acp_runtime_events := ACP_Runtime_Events{acp_events_notification, acp_events_prompt_started, acp_events_prompt_finished}

@@ -254,16 +254,18 @@ acp_send_now_collect :: proc(r: ^ACP_Runtime) -> Bridge_Inbox_Input {
     for input in r.inbox.queue do if input.kind == BRIDGE_INBOX_SEND_NOW_KIND do count += 1
     fmt.sbprintf(&b, "[Heimdall: %d queued user messages sent together, oldest first. Each keeps its own message context.]", count)
     n := 0
+    voice_input_id := ""
     for i := 0; i < len(r.inbox.queue); {
         input := r.inbox.queue[i]
         if input.kind != BRIDGE_INBOX_SEND_NOW_KIND { i += 1; continue }
         n += 1
         fmt.sbprintf(&b, "\n\n--- message %d of %d ---\n", n, count)
         strings.write_string(&b, input.text)
+        if count==1 do voice_input_id=strings.clone(input.voice_input_id)
         acp_inbox_dispatched(r, input.id)
         ordered_remove(&r.inbox.queue, i); bridge_inbox_input_delete(input)
     }
-    return {id = strings.clone(acp_send_now_input_id(r)), text = strings.clone(strings.to_string(b)), lane = .Steer, kind = strings.clone(BRIDGE_INBOX_SEND_NOW_KIND)}
+    return {id = strings.clone(acp_send_now_input_id(r)), text = strings.clone(strings.to_string(b)), lane = .Steer, kind = strings.clone(BRIDGE_INBOX_SEND_NOW_KIND), voice_input_id=voice_input_id}
 }
 
 // Busy and the batch cannot be steered right now. When the driver reports the

@@ -1,5 +1,6 @@
 package http
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:net"
 import "core:strconv"
@@ -39,6 +40,20 @@ agent_instance_input_handler :: proc(ctx: rawptr, req: Request) -> Response {
 }
 
 post_agent_instance_input_handler :: agent_instance_input_handler
+
+// POST /api/v1/agent-instances/{id}/turn/cancel
+agent_turn_cancel_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Handlers)(ctx)
+	auth, ok, refusal := require_auth(h.auth, req)
+	if !ok do return refusal
+	input: contracts.Agent_Turn_Cancel_Input
+	if json.unmarshal_string(req.body, &input, allocator=context.temp_allocator) != nil {
+		return respond_error(domain.domain_error(.Validation_Failed, "invalid turn cancellation body"), req.request_id)
+	}
+	sent, err := agent_service.cancel_turn(h.agents, auth, path_part(req.path, 4), input)
+	if !sent do return respond_error(err, req.request_id)
+	return respond_success("{\"ok\":true}", req.request_id, auth_ctx_server_time(req))
+}
 
 // POST /api/v1/agent-instances/{id}/resize
 // Updates the PTY terminal window size (rows and cols) for an agent instance.

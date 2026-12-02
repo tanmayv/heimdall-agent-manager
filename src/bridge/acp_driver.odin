@@ -61,6 +61,9 @@ ACP_Steer_Readiness :: enum { Now, Later, Never }
 // Steering readiness for the input at the front of the steer lane. Shared by
 // the inbox and Send now: inputs that already failed a steer go next turn.
 acp_runtime_steer_readiness :: proc(r: ^ACP_Runtime, front: Bridge_Inbox_Input) -> ACP_Steer_Readiness {
+    // Keep a spoken reply tied to the input that requested it. A deferred
+    // voice message starts a fresh prompt, including after explicit cancel.
+    if front.voice_input_id!="" || (r.chat!=nil && r.chat.d.voice_input_id!="") do return .Never
     if !r.d.steering_supported || acp_inbox_next_turn_only(front.kind) do return .Never
     driver := acp_runtime_driver(r)
     if driver.can_steer == nil do return .Now

@@ -1,0 +1,135 @@
+package main
+
+import "base:runtime"
+import "core:encoding/json"
+import "core:fmt"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import contracts "odin_test:contracts"
+import vault "odin_test:lib/vault"
+
+voice_test_enqueue :: proc(t: ^testing.T,f: ^T4_Runtime_Test,id,body: string,metadata: json.Object) -> bool {
+    kr,_:=t5_keyring();defer vault.keyring_wipe(&kr)
+    row:=acp_event_object(`{"direction":"user_to_agent"}`)
+    row["message_id"]=json.String(id)
+    row["body"]=json.String(body)
+    row["metadata"]=metadata
+    voice: bool
+    prompt,opened:=acp_chat_input_text(row,&kr,&voice)
+    if !testing.expect(t,opened) do return false
+    raw:=acp_event_json(struct{id,text,voice_input_id:string}{id,prompt,id if voice else ""})
+    return t4_runtime_call(f,strings.concatenate({"chat_queue:",raw},context.temp_allocator))
+}
+
+voice_test_reply_params: string
+voice_test_send_count: int
+voice_test_write :: proc(f: ^T4_Runtime_Test,index: int) -> string {
+    sync.mutex_lock(&f.f.mu);defer sync.mutex_unlock(&f.f.mu)
+    if index>=len(f.f.writes) do return ""
+    return strings.clone(f.f.writes[index].bytes,context.temp_allocator)
+}
+
+voice_test_relay :: proc(path: []string,method,params: string,rec: Bridge_Local_Agent_Token_Record,timeout_ms: int) -> Bridge_Local_Relay_Result {
+    if method=="agent.chat.prepare_reply" do return {ok=true,status=200,body=strings.clone(`{"data":{}}`)}
+    if method!="agent.chat.send" || len(path)!=5 || path[4]!="send-to-user" do return {ok=true,status=400}
+    delete(voice_test_reply_params,runtime.heap_allocator())
+    voice_test_reply_params=strings.clone(params,runtime.heap_allocator())
+    voice_test_send_count+=1
+    return {ok=true,status=201,body=strings.clone("{}")}
+}
+
+@(test)
+voice_acp_cancel_resolves_pending_permission_and_saves_partial_text :: proc(t: ^testing.T) {
+    c4_chat_test(t,proc(t: ^testing.T,f: ^T4_Runtime_Test) {
+        runtimes:=acp_runtimes
+        acp_runtimes=make(map[string]^ACP_Runtime,runtime.heap_allocator())
+        acp_runtimes[f.r.instance]=f.r
+        defer {delete(acp_runtimes);acp_runtimes=runtimes;bridge_permission_test_reset(f.r.instance)}
+        sync.mutex_lock(&bridge_runtime_mutex)
+        for &inst in bridge_runtime_instances do if inst.agent_instance_id==f.r.instance do inst.runtime_transport=acp_agent_runtime.transport
+        sync.mutex_unlock(&bridge_runtime_mutex)
+        assertion:=fmt.tprintf("hit_%s~%s",f.r.instance,f.r.epoch)
+        acp_runtime_replace(&f.r.rec.instance_token,assertion)
+        sync.mutex_lock(&bridge_local_token_mutex)
+        for &rec in bridge_local_token_records do if rec.agent_instance_id==f.r.instance do rec.instance_token=assertion
+        sync.mutex_unlock(&bridge_local_token_mutex)
+        f.r.client.callbacks.inbound_request=t9_inbound
+        if !testing.expect(t,voice_test_enqueue(t,f,"msg_voice","Speak to me",acp_event_object(`{"voice":{"source":"call"}}`))) do return
+        c4_text(f,t,1,"The part already generated")
+        t9_permission(f,t,"8",2)
+        blocker:=t9_blocker(t,f,"8")
+        defer delete(blocker)
+        stale:=bridge_agent_turn_cancel_result({agent_instance_id=f.r.instance,launch_epoch="replaced",command_id="cmd_stale",reason="barge_in"})
+        defer delete(stale)
+        testing.expect(t,strings.contains(stale,`"cause":"stale_launch"`))
+        testing.expect_value(t,t16_writes(f),1)
+        cancel:=bridge_agent_turn_cancel_result({agent_instance_id=f.r.instance,launch_epoch=f.r.epoch,command_id="cmd_voice_cancel",reason="barge_in"})
+        defer delete(cancel)
+        if !testing.expect(t,strings.contains(cancel,`"status":"succeeded"`),cancel) {
+            _=t4_runtime_call(f,"interrupt")
+            return
+        }
+        t9_response(t,f,1,"8","")
+        t9_worker_barrier(f)
+        if !acp_test_wait(t,&f.f,.Writes,3) do return
+        testing.expect(t,strings.contains(voice_test_write(f,2),"session/cancel"),"native session/cancel follows the permission response")
+        for pending in bridge_blockers_list(f.r.instance) do testing.expect(t,pending.blocker_id!=blocker)
+        t4_runtime_reply(t,f,0,`{"stopReason":"cancelled"}`,3)
+
+        saved_reply: contracts.ACP_Assistant_Message_Input
+        for entry in f.r.chat.d.outbox do if entry.kind==ACP_OUTBOX_CHAT_SEND do saved_reply=entry
+        if !testing.expect(t,saved_reply.kind==ACP_OUTBOX_CHAT_SEND,"cancelled voice text reaches normal chat publication") do return
+        testing.expect(t,vault.is_armored(saved_reply.body))
+        c4_body(t,saved_reply,"The part already generated")
+        prev:=acp_chat_relay;acp_chat_relay=voice_test_relay;voice_test_send_count=0
+        defer {acp_chat_relay=prev;delete(voice_test_reply_params,runtime.heap_allocator());voice_test_reply_params=""}
+        testing.expect_value(t,acp_chat_publish_entry(acp_event_json(saved_reply),f.r.rec),ACP_Chat_Publication_Result.Saved)
+        testing.expect_value(t,voice_test_send_count,1)
+        params:=acp_event_object(voice_test_reply_params)
+        testing.expect_value(t,acp_event_string(params,"reply_to"),"msg_voice")
+        testing.expect_value(t,acp_event_string(params,"reply_message_id"),saved_reply.message_id)
+        testing.expect_value(t,acp_event_string(params,"body"),saved_reply.body)
+        testing.expect(t,strings.contains(voice_test_reply_params,`"voice":{"reply":true,"interrupted":true}`))
+        testing.expect(t,!strings.contains(voice_test_reply_params,"The part already generated"))
+
+        kr,_:=t5_keyring();defer vault.keyring_wipe(&kr)
+        sealed,_:=bridge_encrypt_vault_text("The part",&kr,context.temp_allocator)
+        heard:=acp_event_object(`{"source":"typed"}`)
+        heard["interrupted_reply_id"]=json.String(saved_reply.message_id)
+        heard["heard_until"]=json.String(sealed)
+        next:=acp_event_object("{}");next["voice"]=heard
+        testing.expect(t,voice_test_enqueue(t,f,"msg_next","Continue",next))
+        if !acp_test_wait(t,&f.f,.Writes,4) do return
+        prompt:=voice_test_write(f,3)
+        testing.expect(t,strings.contains(prompt,"Your previous reply was interrupted; the user heard up to:") &&
+            strings.contains(prompt,"The part") && strings.contains(prompt,"Voice reply mode") && strings.contains(prompt,"Continue"))
+        testing.expect(t,!strings.contains(prompt,sealed))
+    })
+}
+
+@(test)
+voice_acp_only_voice_completion_auto_sends_and_preserves_all_segments :: proc(t: ^testing.T) {
+    c4_chat_test(t,proc(t: ^testing.T,f: ^T4_Runtime_Test) {
+        testing.expect(t,voice_test_enqueue(t,f,"msg_typed","typed ask",acp_event_object("{}")))
+        c4_text(f,t,1,"typed answer")
+        t4_runtime_reply(t,f,0,`{"stopReason":"end_turn"}`,2)
+        for entry in f.r.chat.d.outbox do testing.expect(t,entry.kind!=ACP_OUTBOX_CHAT_SEND)
+        typed_prompt:=voice_test_write(f,0)
+        testing.expect(t,strings.contains(typed_prompt,"chat send --to user") && !strings.contains(typed_prompt,"Voice reply mode"))
+
+        meta:=acp_event_object(`{"voice":{"source":"voice_note"}}`)
+        testing.expect(t,voice_test_enqueue(t,f,"msg_spoken","voice ask",meta))
+        c4_text(f,t,3,"part ")
+        testing.expect(t,c4_call(f,"split"))
+        t4_runtime_reply(t,f,1,`{"stopReason":"end_turn"}`,4)
+        n:=0
+        for entry in f.r.chat.d.outbox {
+            if entry.kind!=ACP_OUTBOX_CHAT_SEND do continue
+            n+=1
+            c4_body(t,entry,"part x")
+            testing.expect_value(t,entry.stop_reason,"")
+        }
+        testing.expect_value(t,n,1)
+    })
+}

@@ -107,7 +107,7 @@ acp_inbox_interrupt_pending :: proc(r: ^ACP_Runtime) {
 // mutex is needed, including while the Hub/vault is disconnected.
 acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     if !acp_runtime_current(r) || !r.d.ready || r.d.error != "" || r.d.exit_pending || r.d.steering_pending || len(r.inbox.queue) == 0 do return
-    if r.chat != nil && (!acp_chat_can_process(r) || acp_chat_bytes(r.chat) > 1536*1024) do return
+    if r.chat != nil && (r.chat.d.voice_final_pending || !acp_chat_can_process(r) || acp_chat_bytes(r.chat) > 1536*1024) do return
     steer := -1
     for input, i in r.inbox.queue do if input.lane == .Steer { steer = i; break }
     if r.d.phase == "prompt" {
@@ -204,7 +204,7 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     }
     if has_notices do strings.write_string(&b, "</heimdall_notice_digest>")
     bridge_inbox_window_reset(r.inbox)
-    acp_runtime_prompt(r, {id = primary.id, text = strings.to_string(b)})
+    acp_runtime_prompt(r, {id = primary.id, text = strings.to_string(b), voice_input_id = primary.voice_input_id})
 }
 
 // Stale notices were dropped without a prompt: commit their removal.

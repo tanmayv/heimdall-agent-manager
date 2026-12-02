@@ -391,9 +391,17 @@ The bridge writes `AGENTS.md` / `CLAUDE.md` into the run dir.
 | PTY message delivery: never the body. One coalesced notice (`New messages — run './bin/ham-ctl chat read' to view them.`), and the agent's own `chat read` is the read evidence. | `pty_runtime_enqueue`, `bridge_pty_host_unread_notice` |
 | PTY Send now = interrupt keys (Esc), notice, submit (Enter), idempotent per request id. PTY steer presses the interrupt keys only while the agent is busy, never at a trusted idle. | `pty_agent_send_now`, `pty_runtime_execute` (`Interrupt_If_Busy`) |
 | Durable inbox: every queued input survives bridge and agent restarts | [`bridge_inbox.odin`](../src/bridge/bridge_inbox.odin), [`task_notice_queue.odin`](../src/bridge/task_notice_queue.odin) |
-| Streamed output (G12): ACP assistant text, thoughts and plans stream to the UI live and are not stored as messages. Replies reach the user only through `ham-ctl chat send`. | [spec §9](specs/acp-runtime-transport.md#9-direct-input-and-streamed-assistant-chat) |
+| Streamed output (G12): ACP assistant text, thoughts and plans stream to the UI live. The live segments are never stored as messages. Ordinary replies use `ham-ctl chat send`; voice turns automatically send their final assistant text through the same chat path. | [spec §9](specs/acp-runtime-transport.md#9-direct-input-and-streamed-assistant-chat) |
 | Usage: ACP `usage_update` (`ACP_USAGE_SOURCE`), Codex token notifications, hook transcripts, or a tool-traffic estimate (`BRIDGE_EXT_ESTIMATE_SOURCE`) | `acp_driver_acp_usage`, [`extension_token_usage.odin`](../src/bridge/extension_token_usage.odin) |
 | Permission relay to the UI as an agent blocker, with the native prompt kept as the fallback when no decision arrives | `relay_permission`, `extension_permission.odin` |
+
+Voice clients send the transcript or typed body to `POST /api/v1/chats/{cid}/messages` as ordinary chat with
+`metadata.voice.source` set to `call`, `typed`, or `voice_note`. The client seals any playback excerpt
+in `metadata.voice.heard_until` like the body, or supplies a nonnegative character offset. This field
+and `interrupted_reply_id` travel on the next user message only. The existing reply is never patched.
+A client can stop generation with `POST /api/v1/agent-instances/{id}/turn/cancel` and a short `reason`.
+If generation was still active, the stored ordinary text reply marks `metadata.voice.interrupted`.
+The reply ID matches the first live segment's message ID.
 
 ## 5. Tests to add
 

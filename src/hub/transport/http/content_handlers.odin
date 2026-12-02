@@ -1,6 +1,7 @@
 package http
 
 import "core:fmt"
+import "core:encoding/json"
 import "core:strconv"
 import "core:strings"
 import internal_b64 "core:encoding/base64"
@@ -207,6 +208,9 @@ send_chat_message_handler :: proc(ctx: rawptr, req: Request) -> Response {
     policy, err := conversation_write_state(h, auth, cid)
     if err.code != .None do return respond_error(err, req.request_id)
     input := message_input(req.body)
+    metadata, valid := user_message_metadata(req.body)
+    if !valid do return respond_error(domain.domain_error(.Validation_Failed, "invalid chat message metadata"), req.request_id)
+    input.metadata_json = metadata
     m: domain.Chat_Message
     delivery: content_service.Message_Delivery
     created := true
@@ -486,6 +490,48 @@ memory_update_input :: proc(body: string) -> (content_service.Memory_Update_Inpu
 }
 chat_input :: proc(body:string)->content_service.Chat_Input{ return content_service.Chat_Input{agent_id=json_string(body,"agent_id"),agent_instance_id=json_string(body,"agent_instance_id"),chain_id=json_string(body,"chain_id"),project_id=domain.Project_ID(json_string(body,"project_id")),title=json_string(body,"title"),initial_body=json_object_string(body,"initial_message","body"),artifact_ids_json=json_array_raw(body,"artifact_ids"),bridge_id=json_string(body,"bridge_id"),provider=json_string(body,"provider"),provider_profile=json_string(body,"provider_profile"),model=json_string(body,"model")} }
 message_input :: proc(body:string)->content_service.Message_Input{ return content_service.Message_Input{body=json_string(body,"body"),artifact_ids_json=json_array_raw(body,"artifact_ids"),action_card_id=jsonx.extract_string(body,"action_card_id",top_level_only=true,allocator=context.temp_allocator)} }
+
+// Keep server-authored markers (e.g. action_card_outcome and reply_origin)
+// out of browser writes. Voice routing fields are structural, like artifact
+// IDs. Playback text is supplied already vaulted, just like the body.
+user_message_metadata :: proc(body: string) -> (string, bool) {
+    parsed, err := json.parse_string(body, parse_integers = true, allocator = context.temp_allocator)
+    obj, ok := parsed.(json.Object)
+    if err != nil || !ok do return "", false
+    raw, present := obj["metadata"]
+    if !present do return "", true
+    metadata, object := raw.(json.Object)
+    if !object do return "", true // legacy clients' non-voice fields are ignored
+    voice_value, has_voice := metadata["voice"]
+    if !has_voice do return "", true
+    voice, voice_object := voice_value.(json.Object)
+    if !voice_object do return "", false
+    source, _ := voice["source"].(json.String)
+    if !contracts.chat_voice_input_source(string(source)) do return "", false
+    for name, value in voice {
+        switch name {
+        case "source":
+        case "utterance_id", "interrupted_reply_id", "channel", "language":
+            str, is_str := value.(json.String)
+            if !is_str || len(str) > 128 do return "", false
+        case "duration_s":
+            if _, integer := value.(json.Integer); !integer {
+                if _, number := value.(json.Float); !number do return "", false
+            }
+        case "heard_until":
+            #partial switch v in value {
+            case json.String:
+                if !domain.is_vault_armored(string(v)) || len(v) > domain.vault_armored_max_bytes(contracts.VOICE_HEARD_TEXT_MAX_BYTES) do return "", false
+            case json.Integer:
+                if v < 0 || v > contracts.ACP_ASSISTANT_MAX_BYTES do return "", false
+            case: return "", false
+            }
+        case: return "", false
+        }
+    }
+    encoded, merr := json.marshal(struct{voice:json.Object}{voice}, allocator = context.temp_allocator)
+    return string(encoded), merr == nil
+}
 pane_capture_input :: proc(body:string)->content_service.Pane_Capture_Input{ return content_service.Pane_Capture_Input{width=json_body_int(body,"width",80),settle_ms=json_body_int(body,"settle_ms",3000),line_limit=json_body_int(body,"line_limit",120)} }
 artifact_input :: proc(body:string)->content_service.Artifact_Input{
 	content := json_string(body,"content")

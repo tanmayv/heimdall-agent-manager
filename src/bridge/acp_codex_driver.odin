@@ -235,7 +235,7 @@ acp_codex_prompt :: proc(r: ^ACP_Runtime,input: Bridge_Inbox_Input,bootstrap: bo
     // Predict the dispatcher-owned counter so the start identity is in the
     // same checkpoint as the outgoing RPC, including before a lost receipt.
     acp_runtime_replace(&acp_codex(r).start_id,acp_rpc_internal_id(r.epoch,r.client.state.next_rpc_id))
-    if acp_runtime_events.prompt_started!=nil do acp_runtime_events.prompt_started(r,input.id)
+    if acp_runtime_events.prompt_started!=nil do acp_runtime_events.prompt_started(r,input.id,input.voice_input_id)
     if acp_runtime_request(r,"turn/start",acp_event_json(params)) do bridge_runtime_note_agent_activity(r.instance,"active","acp")
 }
 
@@ -250,7 +250,7 @@ acp_codex_compact :: proc(r: ^ACP_Runtime) -> bool {
     acp_runtime_replace(&acp_codex(r).message_id,""); acp_codex(r).message_bytes=0; acp_codex(r).message_done=false
     id := fmt.tprintf("%s%d",ACP_COMPACT_INPUT_PREFIX,r.client.state.next_rpc_id)
     acp_runtime_replace(&r.d.phase,"prompt"); acp_runtime_replace(&r.d.current_input,id)
-    if acp_runtime_events.prompt_started!=nil do acp_runtime_events.prompt_started(r,id)
+    if acp_runtime_events.prompt_started!=nil do acp_runtime_events.prompt_started(r,id,"")
     if !acp_runtime_request(r,"thread/compact/start",acp_event_json(struct{threadId:string}{r.session})) do return false
     bridge_runtime_note_agent_activity(r.instance,"active","acp")
     return true
