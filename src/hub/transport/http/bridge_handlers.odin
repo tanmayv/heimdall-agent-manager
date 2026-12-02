@@ -78,6 +78,32 @@ Bridge_Handlers :: struct {
 	task_engine: ^taskv2.Service,
 	// Passwordless vault: a rolled-back enrollment's directory entry is retired.
 	vault: ^vd.Service,
+	// REQ-WAKE-4: where an agent_wake_stuck report goes (the automation alert,
+	// F3). nil report: the frame is accepted and ignored.
+	wake_stuck: Wake_Stuck_Port,
+}
+
+// Wake_Stuck_Port raises the user alert for a Bridge's agent_wake_stuck report.
+// The implementation checks that the instance is hosted by bridge_id and
+// deduplicates per episode; it returns how many alerts were newly raised.
+Wake_Stuck_Port :: struct {
+	ctx:    rawptr,
+	report: proc(ctx: rawptr, bridge_id, instance_id: string) -> (raised: int, err: domain.Domain_Error),
+}
+
+// bridge_apply_wake_stuck_frame handles agent_wake_stuck (contracts/bridge.odin).
+// A malformed frame is refused with protocol_error, never fatal; a well-formed one
+// goes to the wake_stuck port. ok=false means the frame was malformed.
+bridge_apply_wake_stuck_frame :: proc(h: ^Bridge_Handlers, bridge_id, text: string) -> (raised: int, ok: bool) {
+	Frame :: struct {type: string, protocol_version: int, agent_instance_id: string, failures: int}
+	frame: Frame
+	if json.unmarshal_string(text, &frame, allocator = context.temp_allocator) != nil do return 0, false
+	if frame.type != contracts.AGENT_WAKE_STUCK_FRAME || frame.protocol_version != 1 || strings.trim_space(frame.agent_instance_id) == "" do return 0, false
+	fmt.eprintln("hub: bridge", bridge_id, "reports wake stuck for", frame.agent_instance_id, "after", frame.failures, "failures")
+	if h.wake_stuck.report == nil do return 0, true
+	n, err := h.wake_stuck.report(h.wake_stuck.ctx, bridge_id, frame.agent_instance_id)
+	if err.code != .None do fmt.eprintln("hub: wake stuck alert for", frame.agent_instance_id, "failed:", err.message)
+	return n, true
 }
 
 list_bridges_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -2770,6 +2796,12 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		if h.shell_sessions != nil do bridge_proxy_handle_data(h, bridge_id, text)
 	case "proxy_close":
 		if h.shell_sessions != nil do bridge_proxy_handle_close(h, bridge_id, text)
+	case contracts.AGENT_WAKE_STUCK_FRAME:
+		if _, ok := bridge_apply_wake_stuck_frame(h, bridge_id, text); !ok {
+			refusal := bridge_protocol_error_frame(type, contracts.wire_error(.Validation_Failed, "invalid_agent_wake_stuck", "agent_wake_stuck could not be parsed"))
+			_ = write_ws_text_frame_locked(h, bridge_id, client, refusal)
+			delete(refusal)
+		}
 	case "bot_delivery_report":
 		if h.bots != nil {
 			reply, parse_failed := bots.bots_on_report(h.bots, bridge_id, text)
@@ -3442,6 +3474,8 @@ bridge_ready_payload :: proc(bridge_id: string, generation: int, replaced: bool,
 	// This hub applies bridge_features_update (bridge_apply_features_update).
 	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_FEATURES_UPDATE + "\":true")
 	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_START_BEGIN + "\":true")
+	// This hub accepts agent_wake_stuck (bridge_apply_wake_stuck_frame).
+	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_WAKE_STUCK_REPORT + "\":true")
 	strings.write_string(&b, "}}")
 	return strings.to_string(b)
 }
