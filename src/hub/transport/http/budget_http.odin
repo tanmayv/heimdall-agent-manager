@@ -62,8 +62,9 @@ budget_request_end :: proc(c: ^budgets.Catalog) {
 	}
 	if s.class != .Exempt && !s.owner_charged {
 		budget.charge(c.http_ip, budget.ip(budget.scope_ip()))
-		// App hosts and the preview origin are charged to http.tunnel by Q2a;
-		// until then they are expected to be unmetered and not counted.
+		// App hosts and the preview origin charge the owner's http.tunnel in
+		// tunnel_relay; their other answers (sign-in redirects, link refusals,
+		// unknown apps) have no owner and are charged to the IP, not counted.
 		pre_router := s.route == BUDGET_ROUTE_APP_HOST || s.route == BUDGET_ROUTE_PREVIEW_ORIGIN
 		if s.class != .Public && !s.auth_attempted && s.route != ROUTE_UNMATCHED && !pre_router {
 			if f := budget_http_metrics.unmetered; f != nil do metrics.counter_inc(metrics.with(f, s.route))

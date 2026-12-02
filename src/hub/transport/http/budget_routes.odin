@@ -65,7 +65,9 @@ ROUTE_BUDGET_OVERRIDES := [?]Route_Budget{
 }
 
 // Upgrade and raw routes hold a socket or a tunnel for a long time; each names
-// the resource that admits it (wired by Q2a and Q3; declared in the catalog).
+// the resource that admits it (declared in the catalog). Browser sockets take it
+// in ws_admit (budget_ws.odin), tunnels in budget_tunnel_admit, and the bridge
+// socket meters its frames in the bridge read loop (Q3).
 Upgrade_Budget :: struct {
 	method:   string,
 	path:     string,
@@ -74,7 +76,8 @@ Upgrade_Budget :: struct {
 
 UPGRADE_ROUTE_BUDGETS := [?]Upgrade_Budget{
 	{"GET", "/api/v1/user-ws", "ws.user"},
-	{"GET", "/api/v1/agent-instances/*/stream", "ws.stream_view"},
+	// An agent's terminal stream is a pane (shell_session_attach), not a screencast view.
+	{"GET", "/api/v1/agent-instances/*/stream", "ws.pane"},
 	{"GET", "/api/v1/bridge-ws", "bridge.frames"},
 	{"GET", "/api/v1/tool-activity/stream", "ws.tool"},
 	{"GET", "/api/v1/shells/*/stream", "ws.pane"},

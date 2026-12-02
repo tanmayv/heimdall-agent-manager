@@ -15,6 +15,7 @@ import device_auth "odin_test:hub/service/device_auth"
 import domain "odin_test:hub/domain"
 import events "odin_test:hub/service/events"
 import eventinbox "odin_test:hub/service/eventinbox"
+import budget "odin_test:lib/budget"
 import ws "odin_test:lib/ws"
 import project_service "odin_test:hub/service/project"
 import user_service "odin_test:hub/service/user"
@@ -159,12 +160,24 @@ user_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socke
 	ws_close_reason := "error"
 	defer project_service.ws_track_close(project_service.WS_KIND_USER, ws_opened, ws_close_reason)
 	ws_rx := ws_bytes_series(project_service.WS_KIND_USER, "rx", "")
+	// Budget admission (Q0 4): ws.connect, then ws.user. Over the owner's cap the owner's
+	// oldest socket is closed with 4409 and its lease moves to this one; a full table or a
+	// rate refusal closes this socket with 1013.
+	lease, admitted := ws_admit(.User, auth_ctx.user_id, client, user_ws_evictor(handlers.event_bus))
+	if !admitted {
+		project_service.ws_track_rejected(project_service.WS_KIND_USER, "limit")
+		ws_close_reason = "budget"
+		return
+	}
+	// Until attach takes it, the lease is ours; release is a no-op once it has moved.
+	defer budget.release(&lease)
 	// Attach registers the socket and writes user_ws_ready (stream_epoch + watermark) in
 	// one step, so no event can be published between them. A full table is refused with
 	// close 1013 instead of a ready that would never be followed by an event (REQ-3).
 	// The fd stays ours: detach first (it waits out any in-flight fan-out write), and the
-	// server closes the socket after this handler returns.
-	handle, attach := events.user_ws_attach(handlers.event_bus, auth_ctx.user_id, client)
+	// server closes the socket after this handler returns. The bus holds the lease from
+	// here and releases it with the slot.
+	handle, attach := events.user_ws_attach(handlers.event_bus, auth_ctx.user_id, client, &lease)
 	switch attach {
 	case .Attached:
 	case .Slots_Full:

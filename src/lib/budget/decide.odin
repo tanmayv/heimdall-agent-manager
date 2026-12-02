@@ -259,7 +259,12 @@ acquire :: proc {
 	acquire_scoped,
 }
 
-acquire_principal :: proc(r: ^Resource, p: Principal) -> (lease: Lease, d: Decision) {
+// evict_on_full (On_Full = Evict_Oldest, enforce mode): a principal over its own cap
+// gets ok=false WITHOUT the refusal being counted or logged, because the caller will
+// evict one of the principal's units instead; it then records the outcome with
+// note_evicted, or note_refused when nothing could be evicted. A global refusal is
+// always counted here.
+acquire_principal :: proc(r: ^Resource, p: Principal, evict_on_full := false) -> (lease: Lease, d: Decision) {
 	d = Decision{ok = true, resource = r}
 	if r == nil do return
 	reg := r.registry
@@ -291,7 +296,13 @@ acquire_principal :: proc(r: ^Resource, p: Principal) -> (lease: Lease, d: Decis
 					d.allowed = r.global
 					d.current = sync.atomic_load(&r.global_used) - 1
 				}
-				refusal_fill(&d, a, c, t, mode, &result)
+				if evict_on_full && !d.global && mode == .Enforce {
+					d.ok = false
+					if a.plan_label != "" do d.plan_label = strings.clone(a.plan_label, context.temp_allocator)
+					counted = false
+				} else {
+					refusal_fill(&d, a, c, t, mode, &result)
+				}
 			}
 			if d.ok {
 				c.count += 1
@@ -329,10 +340,28 @@ release :: proc(lease: ^Lease) {
 	lease^ = {}
 }
 
+// usage is the principal's current count of a concurrency resource (units held).
+usage :: proc(r: ^Resource, p: Principal) -> int {
+	if r == nil do return 0
+	a := account_get(r.registry, p)
+	if a == nil do return 0
+	defer account_put(a)
+	sync.mutex_lock(&a.mutex)
+	defer sync.mutex_unlock(&a.mutex)
+	return a.cells[r.id].count
+}
+
 // note_evicted counts an eviction made by the caller (On_Full = Evict_Oldest).
 note_evicted :: proc(r: ^Resource, plan := "") {
 	if r == nil do return
 	metrics_decision(r, plan, .Evicted)
+}
+
+// note_refused counts a refusal that acquire left to the caller (evict_on_full) when
+// the caller found nothing to evict.
+note_refused :: proc(d: Decision) {
+	if d.resource == nil do return
+	metrics_decision(d.resource, d.plan_label, .Refused)
 }
 
 // ---- stock and feature -------------------------------------------------------

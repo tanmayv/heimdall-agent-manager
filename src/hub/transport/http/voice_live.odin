@@ -24,6 +24,7 @@ import project "odin_test:hub/service/project"
 import voice "odin_test:hub/service/voice"
 import ws "odin_test:lib/ws"
 import jsonx "odin_test:lib/jsonx"
+import budget "odin_test:lib/budget"
 
 VOICE_RELAY_CAP :: 128 * 1024
 VOICE_RELAY_POLL :: 50 * time.Millisecond
@@ -378,6 +379,11 @@ voice_call_ws :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) {
 	if target_err.code != .None { write_stream_error(socket, voice_error(req, target_err)); return }
 	opens[0].browser_ogg_opus = query_value(req.query, "ogg_opus") == "1"
 	if !write_user_ws_upgrade_response(socket, user_ws_accept_key(key)) do return
+	// Budget admission (Q0 4): ws.connect and ws.voice (off until a value is chosen; the
+	// voice service already allows one live call per audio focus).
+	voice_lease, admitted := ws_admit(.Voice, auth.user_id, socket)
+	if !admitted do return
+	defer budget.release(&voice_lease)
 	voice_call_relay(h, auth, call, socket, opens, targets, &inst)
 }
 

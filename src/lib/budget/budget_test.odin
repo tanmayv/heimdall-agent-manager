@@ -517,3 +517,33 @@ index_of :: proc(s, sub: string) -> int {
 	for i in 0 ..= len(s) - len(sub) do if s[i:i + len(sub)] == sub do return i
 	return -1
 }
+
+// evict_on_full (Q2a, ws.user): over the principal's own cap the refusal is left to the
+// caller (not counted, global ceiling untouched); a global refusal is still counted, and
+// observe mode admits as before. usage reports the units held.
+@(test)
+test_acquire_evict_on_full_leaves_the_refusal_to_the_caller :: proc(t: ^testing.T) {
+	reg: Registry
+	test_registry(&reg)
+	defer registry_destroy(&reg)
+	r := declare(&reg, {name = "t.sock", kind = .Concurrency, unit = "socket", scope = .Owner, max = 2, global = 3, on_full = .Evict_Oldest, mode = .Enforce})
+	a, b := owner("usr_a"), owner("usr_b")
+	l1, _ := acquire(r, a)
+	l2, _ := acquire(r, a)
+	testing.expect_value(t, usage(r, a), 2)
+	_, over := acquire_principal(r, a, evict_on_full = true)
+	testing.expect(t, !over.ok && !over.global, "over the owner's cap")
+	testing.expect_value(t, sync.atomic_load(&r.global_used), 2)
+	acc := account_get(&reg, a)
+	testing.expect_value(t, acc.cells[r.id].refused, u64(0))
+	account_put(acc)
+	l3, _ := acquire(r, b)
+	_, full := acquire_principal(r, b, evict_on_full = true)
+	testing.expect(t, !full.ok && full.global, "the global ceiling refuses, also with evict_on_full")
+	acc = account_get(&reg, b)
+	testing.expect_value(t, acc.cells[r.id].refused, u64(1))
+	account_put(acc)
+	release(&l1); release(&l2); release(&l3)
+	testing.expect_value(t, usage(r, a), 0)
+	testing.expect_value(t, sync.atomic_load(&r.global_used), 0)
+}

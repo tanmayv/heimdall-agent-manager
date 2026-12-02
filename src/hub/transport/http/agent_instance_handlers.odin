@@ -12,6 +12,7 @@ import iface "odin_test:hub/repository/iface"
 import agent_service "odin_test:hub/service/agent"
 import project_service "odin_test:hub/service/project"
 import shell_session_svc "odin_test:hub/service/shell_session"
+import budget "odin_test:lib/budget"
 
 // POST /api/v1/agent-instances/{id}/input
 // Streams interactive keystrokes and raw terminal input to a running agent instance.
@@ -199,6 +200,16 @@ agent_instance_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP
 	ws_close_reason := "error"
 	defer project_service.ws_track_close(project_service.WS_KIND_AGENT_STREAM, ws_opened, ws_close_reason)
 	ws_rx := ws_bytes_series(project_service.WS_KIND_AGENT_STREAM, "rx", inst.bridge_id)
+
+	// Budget admission (Q0 4): ws.connect and ws.pane (the pane entitlement below still
+	// decides the plan cap until M1 moves it onto ws.pane).
+	pane_lease, admitted := ws_admit(.Pane, auth_ctx.user_id, client)
+	if !admitted {
+		project_service.ws_track_rejected(project_service.WS_KIND_AGENT_STREAM, "limit")
+		ws_close_reason = "budget"
+		return
+	}
+	defer budget.release(&pane_lease)
 
 	// REQ-SHELL-29: same late-join hole as the shells pane — both consume the identical
 	// `screen` frame and both funnel through shell_session_attach. See the shells handler.

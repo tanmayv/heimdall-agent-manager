@@ -11,6 +11,7 @@ import "core:sync"
 import "core:testing"
 import contracts "odin_test:contracts"
 import app "odin_test:hub/app"
+import events "odin_test:hub/service/events"
 import api_http "odin_test:hub/transport/http"
 import budget "odin_test:lib/budget"
 
@@ -68,6 +69,8 @@ test_budget_route_table_every_route_is_metered :: proc(t: ^testing.T) {
 		testing.expectf(t, route.budget_resource != "", "upgrade route %s %s names no budget resource (UPGRADE_ROUTE_BUDGETS)", route.method, route.path)
 		if route.budget_resource != "" do testing.expectf(t, budget.find(&graph.budgets.reg, route.budget_resource) != nil, "upgrade route %s %s names undeclared resource %q", route.method, route.path, route.budget_resource)
 	}
+	// The user socket table is sized from ws.user's global ceiling (Q2a, Q0 4.4).
+	testing.expect_value(t, events.user_ws_bus_slots(&graph.event_bus), graph.budgets.ws_user.global)
 	for entry in api_http.UPGRADE_ROUTE_BUDGETS {
 		found := false
 		for route in router.upgrade_routes do if route.method == entry.method && route.path == entry.path do found = true
