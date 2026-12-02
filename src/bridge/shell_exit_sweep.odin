@@ -234,6 +234,8 @@ bridge_shell_session_sweep_ensure_started :: proc() {
 		for {
 			time.sleep(SHELL_EXIT_SWEEP_INTERVAL)
 			bridge_shell_session_sweep_now()
+			// Loopback listeners and registry snapshots of app runs that ended here (app_registry.odin).
+			app_remote_listeners_prune(&bridge_shell_session_map)
 		}
 	})
 }

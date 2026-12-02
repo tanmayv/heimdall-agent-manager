@@ -32,9 +32,23 @@ test_app_registry_keeps_the_newest_snapshot :: proc(t: ^testing.T) {
 	testing.expect_value(t, app_registry_revision("run_registry_other"), i64(0))
 	_, ok = app_registry_lookup("run_registry_other", "api")
 	testing.expect(t, !ok)
-	// Everything gone: the run is forgotten.
+	// Everything gone: no service is left, but the revision is, so a late older snapshot is refused
+	// and the Hub, which reads this revision in app_status, does not send it again.
 	taken, _ = app_registry_apply({run_id = RUN, revision = 4, services = {gone}})
 	testing.expect(t, taken)
+	testing.expect_value(t, app_registry_revision(RUN), i64(4))
+	_, ok = app_registry_lookup(RUN, "api")
+	testing.expect(t, !ok)
+	taken, _ = app_registry_apply({run_id = RUN, revision = 3, services = {api}})
+	testing.expect(t, !taken)
+	_, ok = app_registry_lookup(RUN, "api")
+	testing.expect(t, !ok)
+	// Without a live session of the run here it is forgotten, after a grace for a start to come.
+	m: Bridge_Shell_Session_Map
+	defer delete(m.sessions)
+	app_remote_listeners_prune(&m)
+	testing.expect_value(t, app_registry_revision(RUN), i64(4))
+	app_remote_listeners_prune(&m, 0)
 	testing.expect_value(t, app_registry_revision(RUN), i64(0))
 	// Not ours.
 	for bad in ([]contracts.App_Registry_Wire{
@@ -66,7 +80,11 @@ test_app_remote_listener_lifetime :: proc(t: ^testing.T) {
 	_, ok = app_remote_listener_open(&m, "../x", "db")
 	testing.expect(t, !ok)
 
-	// No live session: closed.
+	// No live session (the run stopped, or the start that opened it failed): kept for the grace that
+	// covers a start in progress, then closed by a prune alone, as the periodic sweep and app_status
+	// run it, without any other listener opening.
+	app_remote_listeners_prune(&m)
+	testing.expect_value(t, app_remote_listener_port(RUN, "db"), port)
 	app_remote_listeners_prune(&m, 0)
 	testing.expect_value(t, app_remote_listener_port(RUN, "db"), 0)
 	testing.expect(t, wait_refused(port), "the listener still accepts")

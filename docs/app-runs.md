@@ -49,11 +49,13 @@ Each run has a registry in the Hub (`app_endpoints`, one row per process, keyed 
 - **Snapshots:** after a change the Hub sends `app_registry` (run, revision, and per service its bridge, protocol,
   state and generation, never another machine's port) to every bridge that has a process of the run, and to no
   other. A bridge keeps the snapshot with the highest revision and reports it in `app_status`; a bridge that holds
-  an older one is sent the snapshot again. A run whose services are all gone is forgotten.
+  an older one is sent the snapshot again. A run whose services are all gone keeps only its revision; the bridge
+  forgets the run once it has no live session of it there (after a two-minute grace).
 - **Needs on another machine:** `app_start` names them in `remote_needs`. The bridge opens a loopback listener for
   each before the start and passes it in `NINJY_SVC_<NAME>_HOST/_PORT/_URL`. The listener is kept while the run
   has a live session on that bridge and is recorded in the session, so a restarted bridge opens it again on the same
-  port. Needs on the same machine get the service's own port, as before. Until the stream relay exists, a
+  port. Once the run has no live session there (it stopped, or the start failed), the bridge's 30 s sweep or the
+  next `app_status` closes it, two minutes after it was last given to a start. Needs on the same machine get the service's own port, as before. Until the stream relay exists, a
   connection to a listener is accepted and closed at once, with the reason in the bridge's log.
 - **Feature:** a bridge advertises `app_streams_v1`. The Hub sends neither `app_registry` nor `remote_needs` to a
   bridge without it; a start that needs it waits with `bridge_without_streams`.

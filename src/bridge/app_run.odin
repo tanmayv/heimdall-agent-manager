@@ -155,6 +155,7 @@ bridge_hub_handle_app_status :: proc(conn: ^ws.Connection, text: string) {
 		if code == "" {
 			gate := app_gate()
 			_, grant = app_allowed(&gate, {cmd.app_id, cmd.env_id, cmd.project_id})
+			app_remote_listeners_prune(&bridge_shell_session_map) // listeners of runs that ended here
 			app_remote_listeners_restore(&bridge_shell_session_map, cmd.run_id) // after a restart of this bridge
 			sessions = app_run_sessions(&bridge_shell_session_map, cmd.run_id)
 		}

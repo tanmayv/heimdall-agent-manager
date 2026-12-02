@@ -885,9 +885,9 @@ test_script_secret_inputs :: proc(t: ^testing.T) {
 	expect(t, &w, id, .Failed, REASON_INPUTS_MISSING)
 }
 
-// database_bytes is the whole database as one text.
+// database_bytes is the whole database as one text. Tests run in parallel: one file per world.
 database_bytes :: proc(t: ^testing.T, w: ^World) -> string {
-	path := fmt.tprintf("%s/.cache/heimdall-tests/apps-dump-%d.db", os.get_env("HOME", context.temp_allocator), os.get_pid())
+	path := fmt.tprintf("%s/.cache/heimdall-tests/apps-dump-%d-%p.db", os.get_env("HOME", context.temp_allocator), os.get_pid(), w)
 	_ = os.remove(path)
 	defer _ = os.remove(path)
 	testing.expect(t, sqlite.exec(&w.conn, fmt.tprintf("VACUUM INTO '%s';", path)))
