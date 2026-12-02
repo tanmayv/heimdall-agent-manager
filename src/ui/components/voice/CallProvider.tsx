@@ -138,12 +138,31 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       return { agentId: focus.agent_instance_id, conversationId, href: buildConversationHash([focus.agent_instance_id]),
         writeGeneration: Number(row.write_generation) || undefined, name: String(row.agent_name || row.display_name || 'Agent') };
     },
-    speakStatus(text, language) {
-      if (!window.speechSynthesis || !text) return () => {};
-      const line = new SpeechSynthesisUtterance(text);
-      line.lang = language && language !== 'auto' ? language : 'en';
-      window.speechSynthesis.speak(line);
-      return () => { if (line.text) { line.text = ''; window.speechSynthesis.cancel(); } };
+    speakStatus(text, language, events) {
+      const synthesis = window.speechSynthesis;
+      if (!synthesis || !window.SpeechSynthesisUtterance || !text) {
+        events.error();
+        return () => {};
+      }
+      let line: SpeechSynthesisUtterance | undefined;
+      const detach = () => {
+        if (!line) return false;
+        line.onstart = line.onend = line.onerror = null;
+        line = undefined;
+        return true;
+      };
+      try {
+        line = new window.SpeechSynthesisUtterance(text);
+        line.lang = language && language !== 'auto' ? language : 'en';
+        line.onstart = events.start;
+        line.onend = () => { if (detach()) events.end(); };
+        line.onerror = () => { if (detach()) events.error(); };
+        synthesis.speak(line);
+      } catch {
+        detach();
+        events.error();
+      }
+      return () => { if (detach()) synthesis.cancel(); };
     },
   }), [dispatch, injected]);
   const snapshot = useSyncExternalStore(manager.subscribe, manager.snapshot);

@@ -57,6 +57,11 @@ export interface CallSnapshot {
   error?: { target: CallTarget; text: string };
   heard: ReadonlyMap<string, number>;
 }
+interface StatusSpeechEvents {
+  start(): void;
+  end(): void;
+  error(): void;
+}
 export interface CallEnvironment {
   deviceId: string;
   acquire(target: CallTarget, action?: 'move' | 'replace', expected?: CallFocus): Promise<{ focus: CallFocus; conflict: boolean }>;
@@ -70,7 +75,7 @@ export interface CallEnvironment {
   cancel(agentId: string, expected: { turnId: string; launchEpoch: string }): Promise<unknown>;
   decrypt(sealed: string): Promise<string>;
   resolveTarget(focus: CallFocus): Promise<CallTarget | undefined>;
-  speakStatus(text: string, language?: string): () => void;
+  speakStatus(text: string, language: string | undefined, events: StatusSpeechEvents): () => void;
 }
 const PRE_ROLL = 10; // 10 Silero v5 frames at 32ms, inclusive of the onset frame.
 const MAX_UTTERANCE_FRAMES = 1750; // 56s, below the relay cap.
@@ -86,6 +91,7 @@ interface EchoOutput {
   sequence: number;
   text: string;
   hasStarted: () => boolean;
+  browserSpeech?: boolean;
   until?: number;
 }
 
@@ -599,7 +605,8 @@ export class CallManager {
     // Clearing the graph cancels drain markers. Keep only the real audible
     // tail, never references for segments that did not start playing.
     r.recentOutput = r.recentOutput.filter(output => output.hasStarted());
-    for (const output of r.recentOutput) output.until ??= until;
+    // Browser status speech is separate from the PCM graph.
+    for (const output of r.recentOutput) if (!output.browserSpeech) output.until ??= until;
     this.pruneEcho(r);
     r.playback.clear();
   }
@@ -871,9 +878,31 @@ export class CallManager {
   }
   private speakFallback(r: Run, text: string) {
     r.statusCancel?.();
-    this.rememberOutput(r, { sequence: ++r.outputSeq, text, hasStarted: () => true,
-      until: Date.now() + Math.min(8000, 1000 + 80 * text.length) + ECHO_TAIL_MS });
-    r.statusCancel = this.env.speakStatus(text, r.profile.language);
+    let output: EchoOutput | undefined;
+    let cancel: (() => void) | undefined;
+    const finish = (ended: boolean) => {
+      if (r.statusCancel !== stop) return;
+      r.statusCancel = undefined;
+      if (output) {
+        if (ended) output.until = Date.now() + ECHO_TAIL_MS;
+        else r.recentOutput = r.recentOutput.filter(entry => entry !== output);
+      }
+    };
+    const stop = () => {
+      finish(false);
+      cancel?.();
+    };
+    r.statusCancel = stop;
+    cancel = this.env.speakStatus(text, r.profile.language, {
+      start: () => {
+        if (!this.isCurrent(r) || r.statusCancel !== stop || output) return;
+        // The browser may enqueue a line without ever speaking it.
+        output = { sequence: ++r.outputSeq, text, hasStarted: () => true, browserSpeech: true };
+        this.rememberOutput(r, output);
+      },
+      end: () => finish(true),
+      error: () => finish(false),
+    });
   }
   private finishFailed(r: Run) {
     this.error(r, this.state.active?.caption || 'The agent did not start. Try again.');

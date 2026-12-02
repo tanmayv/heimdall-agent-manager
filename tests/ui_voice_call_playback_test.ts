@@ -11,7 +11,8 @@ const playbackStub = () => ({
   afterQueued(done: () => void) { done(); }, duck() {}, clear() {}, close() {},
 });
 
-async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel') {
+async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel',
+  speakStatus: CallEnvironment['speakStatus'] = () => () => {}) {
   const wire: any[] = [];
   const cancellations: any[] = [];
   const spoken: string[] = [];
@@ -29,7 +30,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     async supportsOpus() { return false; }, async encodeOpus() { return []; },
     async send(_, text) { spoken.push(text); return 'speech_' + spoken.length; }, async cancel(...args) { cancellations.push(args); },
     async decrypt(text) { return text; },
-    async resolveTarget() { return target; }, speakStatus: () => () => {},
+    async resolveTarget() { return target; }, speakStatus,
   };
   const manager = new CallManager(env);
   t.after(() => manager.destroy());
@@ -481,3 +482,72 @@ for (const arrives of ['after speech.end', 'before speech.end but not yet audibl
     assert.equal(f.cancellations.length, 1);
   });
 }
+
+test('unavailable browser status speech does not discard a matching spoken request', async t => {
+  const f = await fixture(t, playbackStub, 'cancel', (_text, _language, events) => {
+    events.error();
+    return () => {};
+  });
+  await f.say('Agent');
+  assert.deepEqual(f.spoken, ['Agent']);
+});
+
+function fakeStatusSynthesis() {
+  const lines: Array<{ events: Parameters<CallEnvironment['speakStatus']>[2]; cancelled: boolean }> = [];
+  const speakStatus: CallEnvironment['speakStatus'] = (_text, _language, events) => {
+    const line = { events, cancelled: false };
+    lines.push(line);
+    return () => { line.cancelled = true; };
+  };
+  return { lines, speakStatus };
+}
+
+test('delayed browser status speech does not discard a matching request captured before start', async t => {
+  const { lines, speakStatus } = fakeStatusSynthesis();
+  const f = await fixture(t, playbackStub, 'queue', speakStatus);
+  const utterance = f.beginSpeech();
+  await f.endSpeech();
+  lines[0].events.start();
+  await f.deliverTranscript(utterance, 'Agent');
+  assert.deepEqual(f.spoken, ['Agent']);
+});
+
+test('a started browser status cue filters echo during playback and only briefly after end', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100 });
+  const { lines, speakStatus } = fakeStatusSynthesis();
+  const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+  lines[0].events.start();
+  t.mock.timers.tick(20_000);
+  await f.say('Connected to Agent.');
+  assert.deepEqual(f.spoken, []);
+  lines[0].events.end();
+  await f.say('Connected to Agent.');
+  assert.deepEqual(f.spoken, []);
+  t.mock.timers.tick(1501);
+  await f.say('Agent');
+  assert.deepEqual(f.spoken, ['Agent']);
+});
+
+for (const started of [false, true]) {
+  test('a replaced browser status cue cannot filter subsequent speech ' + (started ? 'after' : 'before') + ' start', async t => {
+    const { lines, speakStatus } = fakeStatusSynthesis();
+    const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+    if (started) lines[0].events.start();
+    f.control({ type: 'voice_status', phase: 'ready', agent: 'Scout' });
+    assert.equal(lines[0].cancelled, true);
+    lines[0].events.start(); // a stale event from the cancelled utterance
+    await f.say('Agent');
+    assert.deepEqual(f.spoken, ['Agent']);
+    f.manager.hangup();
+    assert.equal(lines[1].cancelled, true);
+  });
+}
+
+test('a failed browser status cue does not filter later matching speech', async t => {
+  const { lines, speakStatus } = fakeStatusSynthesis();
+  const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+  lines[0].events.start();
+  lines[0].events.error();
+  await f.say('Agent');
+  assert.deepEqual(f.spoken, ['Agent']);
+});
