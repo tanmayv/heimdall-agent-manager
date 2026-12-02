@@ -878,6 +878,7 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	http.stream_routing_destroy(&graph.bridge_handlers)
 	http.router_free(&graph.router)
 	http.user_ws_ticket_store_free(&graph.user_handlers.ws_tickets)
+	http.voice_handlers_destroy(&graph.voice_handlers)
 	shell_session_svc.shell_metrics_detach_service(&graph.shell_session_service)
 	shell_session_svc.shell_session_service_free(&graph.shell_session_service)
 	agent_service.tool_live_destroy(&graph.agents.tool_live)
@@ -1280,7 +1281,10 @@ register_routes :: proc(graph: ^App_Graph) {
 	// Enrollment is browser-approved only; see the /api/v1/device/* routes.
 	http.router_add_secure_forms(&graph.router, &graph.bridge_handlers)
 	http.router_add_apps(&graph.router, &graph.app_handlers)
-	graph.voice_handlers = http.Voice_Handlers{auth = &graph.auth, factory = &graph.uow_factory, bridges = &graph.bridge_runtime_registry, ids = &graph.ids, clock = &graph.clock}
+	graph.voice_handlers = http.Voice_Handlers{auth = &graph.auth, factory = &graph.uow_factory, bridges = &graph.bridge_runtime_registry, ids = &graph.ids, clock = &graph.clock,
+		agents = &graph.agents, bridge_info = &graph.bridges, user = &graph.user_handlers, event_bus = &graph.event_bus}
+	graph.bridge_handlers.voice = &graph.voice_handlers
+	graph.content_handlers.voice_calls = &graph.voice_handlers
 	http.router_add_voice(&graph.router, &graph.voice_handlers)
 	http.router_add(&graph.router, "GET", http.APP_AUTH_START_PATH, rawptr(&graph.app_gateway), http.app_auth_start_handler)
 	http.router_add_streams(&graph.router, &graph.bridge_handlers, &graph.user_handlers.ws_tickets)

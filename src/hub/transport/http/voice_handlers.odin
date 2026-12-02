@@ -7,6 +7,9 @@ import c "odin_test:contracts"
 import d "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import r "odin_test:hub/repository/iface"
+import agent "odin_test:hub/service/agent"
+import bridge "odin_test:hub/service/bridge"
+import events "odin_test:hub/service/events"
 import auth_svc "odin_test:hub/service/auth"
 import runtime "odin_test:hub/service/bridge_runtime"
 import project "odin_test:hub/service/project"
@@ -19,11 +22,20 @@ Voice_Handlers :: struct {
 	bridges: ^project.Bridge_Runtime_Registry,
 	ids: ^platform.ID_Generator,
 	clock: ^platform.Clock,
+	agents: ^agent.Agent_Service,
+	bridge_info: ^bridge.Bridge_Service,
+	user: ^User_Handlers,
+	event_bus: ^events.User_Event_Bus,
+	live: Voice_Live_Hub,
 	// Serialize bridge writes for a provider without holding the database lock across I/O.
 	secret_locks: [32]sync.Mutex,
 }
 
 router_add_voice :: proc(router: ^Router, h: ^Voice_Handlers) {
+	voice.call_registry_init(&h.live.calls)
+	h.live.sockets = make(map[string]^Voice_Live_Socket)
+	router_add(router, "POST", "/api/v1/voice/sessions", rawptr(h), voice_call_post)
+	router_add_upgrade(router, "GET", "/api/v1/voice/sessions/*", rawptr(h), voice_call_ws)
 	for route in ([]struct{method, path: string}{
 		{"GET", "/api/v1/voice/providers"}, {"POST", "/api/v1/voice/providers"},
 		{"GET", "/api/v1/voice/providers/*"}, {"PUT", "/api/v1/voice/providers/*"},

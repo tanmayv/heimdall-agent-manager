@@ -62,9 +62,15 @@ new_bridge_command_sink :: proc(registry: ^project_service.Bridge_Runtime_Regist
 }
 
 send_runtime_command :: proc(ctx: rawptr, command: project_service.Runtime_Command) -> (bool, domain.Domain_Error) {
+	return send_runtime_command_generation(ctx, command, 0)
+}
+
+// A persistent relay binds both directions to one authenticated transport
+// generation. Zero preserves command routing to the current generation.
+send_runtime_command_generation :: proc(ctx: rawptr, command: project_service.Runtime_Command, generation: int) -> (bool, domain.Domain_Error) {
 	registry := (^project_service.Bridge_Runtime_Registry)(ctx)
 	if !project_service.bridge_runtime_registry_has_live(registry, command.bridge_id) do return false, domain.domain_error(.Bridge_Offline, "bridge is not connected")
-	connection := project_service.bridge_runtime_connection_acquire(registry, command.bridge_id)
+	connection := project_service.bridge_runtime_connection_acquire(registry, command.bridge_id, generation)
 	if connection == nil do return false, domain.domain_error(.Bridge_Offline, "bridge connection retired")
 	defer project_service.bridge_runtime_connection_release(registry, connection)
 	// The writer lock is per durable Bridge id. A slow socket cannot stall command

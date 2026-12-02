@@ -763,6 +763,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 	defer if wake_enabled do appstream.endpoints_set_out_ready(app_streams(), nil)
 	// App streams belong to this connection: the Hub forgets them when it ends (app_streams.odin).
 	defer app_streams_disconnected()
+	defer bridge_voice_disconnected()
 	app_streams_connected()
 	connection_generation := bridge_command_dispatch_begin_connection()
 	stream_connection(true)
@@ -821,11 +822,11 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 				assembled, complete, ok := hub_command_reassemble(&reassemblies, text)
 				if !ok { ws.abort(conn); delete(text); break }
 				if ok && complete {
-					if !app_streams_hub_text(assembled) && !stream_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
+					if !bridge_voice_receive(assembled, conn) && !app_streams_hub_text(assembled) && !stream_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
 					delete(assembled)
 				}
 			} else {
-				if !app_streams_hub_text(text) && !stream_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
+				if !bridge_voice_receive(text, conn) && !app_streams_hub_text(text) && !stream_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
 			}
 			delete(text)
 			if sync.atomic_load(&bridge_hub_traffic_stopped) do break
@@ -866,6 +867,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		tunnel_more := bridge_tunnel_data_drain_outgoing(conn)
 		// App streams: byte-budgeted the same way, and busy while streams carry bytes.
 		app_streams_more := app_streams_drain(conn, wake_enabled)
+		voice_more := bridge_voice_drain(conn)
 		bridge_lsp_drain_outgoing(conn)
 		// bridge_log relay: at most one frame per iteration, only after
 		// bridge_ready (this loop), gated by the telemetry switch inside.
@@ -901,8 +903,8 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// and timers that do not signal this wait.
 		stream_more := stream_hub_drain(conn)
 		if !conn.connected do break
-		if wake_enabled && (inbound_count == BRIDGE_HUB_INBOUND_BUDGET || app_streams_more) do continue
-		busy := inbound_count > 0 || pty_more || tunnel_more || stream_more || app_streams_more || len(conn.curl_message) > 0
+		if wake_enabled && (inbound_count == BRIDGE_HUB_INBOUND_BUDGET || app_streams_more || voice_more) do continue
+		busy := inbound_count > 0 || pty_more || tunnel_more || stream_more || app_streams_more || voice_more || len(conn.curl_message) > 0
 		_ = bridge_hub_wait(&wake, 1 * time.Millisecond if busy else 25 * time.Millisecond)
 	}
 }
