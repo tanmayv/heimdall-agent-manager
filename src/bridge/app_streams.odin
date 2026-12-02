@@ -6,7 +6,8 @@ package main
 // taken from its session, never from the Hub.
 //
 // The runtime loop hands in the Hub's frames (app_streams_hub_text, app_streams_hub_binary), sends
-// the queued ones (app_streams_drain) and ends every stream when its connection ends.
+// the queued ones (app_streams_drain) and ends every stream when its connection ends. Between
+// connections a listener's connection is reset at once instead of waiting for the Hub.
 
 import "core:fmt"
 import "core:net"
@@ -101,7 +102,14 @@ app_streams_drain :: proc(conn: ^ws.Connection) -> bool {
 	return more || (app_streams_last_active != {} && time.tick_since(app_streams_last_active) < APP_STREAMS_ACTIVE_WINDOW)
 }
 
-// app_streams_disconnected ends every stream: the Hub forgot them with the connection.
+// app_streams_connected lets listener connections become streams over the new Hub connection.
+// Without one they are reset at once (docs/app-runs.md, "When the Hub is away").
+app_streams_connected :: proc() {
+	appstream.endpoints_hub_connected(app_streams())
+}
+
+// app_streams_disconnected ends every stream, the Hub forgot them with the connection, and resets
+// new listener connections until the next one.
 app_streams_disconnected :: proc() {
 	appstream.endpoints_abort_all(app_streams(), contracts.APP_STREAM_REASON_HUB_DISCONNECTED)
 }

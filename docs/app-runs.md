@@ -136,8 +136,9 @@ keeps no buffer for a stream; it forwards and counts.
   frame against the window and closes a stream that exceeds it (`window_exceeded`); so does a bridge. A slow reader
   therefore holds at most one window in its bridge and at most one window in flight at the Hub, per direction.
 - **Caps per run:** at most 256 open streams (`run_streams_cap`) and 64 MiB of granted windows (`run_bytes_cap`);
-  near the byte cap a stream gets a smaller window, at least 16 KiB, and below that it is refused. An open not
-  answered within 20 s ends with `open_timeout`.
+  near the byte cap a stream gets a smaller window, at least 16 KiB, and below that it is refused. An open the
+  Hub does not answer within 3 s ends with `open_timeout`, and the program's connection is reset (see "When the Hub
+  is away" below).
 - **Closing.** A finished direction is a half close: the other side's answer still arrives. A refused or failed
   stream resets the program's connection (it sees a reset, not a clean end), with the reason in the bridge's log.
   A bridge that disconnects ends its streams (`hub_disconnected` on the bridge, `bridge_offline` to the other end),
@@ -164,8 +165,15 @@ keeps no buffer for a stream; it forwards and counts.
   is busy (Hub about 40% of a core, bridges 20–35%): the ceiling is the relay's pacing (8 KiB data frames, the
   256 KiB window per round trip, the loop cadence), not the CPU or the network. Good for web pages, APIs and
   database queries; bulk transfers between machines run at about half of a gigabit link.
-- **When the Hub is away**, a program can still connect to its listener, but the connection gets no answer until its
-  own timeout (seen in R2 with a 5 s client timeout; it is not refused at once); calls on one machine are unaffected.
+- **When the Hub is away.** A remote-need listener stays open, but while its bridge has no Hub connection every
+  connection to it is reset at once (the bridge logs `no Hub connection`), and nothing is queued for the Hub; streams
+  open when the connection drops are reset too (`hub_disconnected`). When the bridge connects again, new
+  connections through the same listener work, with nothing to restart. A connection the bridge believes is up but
+  the Hub does not answer is reset when its open is not answered within 3 s (`open_timeout`). That bound is two
+  round trips through the Hub and a loopback dial on the service's bridge (7.8 ms p50 on the R2 LAN, well under a
+  second on a slow WAN even with the 25 ms idle loop turns and one 1 s SYN retry against a full accept backlog),
+  with room to spare, and below common client timeouts (5 s in R2), so the program sees a reset rather than its own
+  timeout. Calls on one machine (direct ports) are unaffected.
 
 ## Scripts
 

@@ -757,6 +757,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 	defer bridge_tool_live_disconnect()
 	// App streams belong to this connection: the Hub forgets them when it ends (app_streams.odin).
 	defer app_streams_disconnected()
+	app_streams_connected()
 	connection_generation := bridge_command_dispatch_begin_connection()
 	stream_connection(true)
 	defer stream_connection(false)

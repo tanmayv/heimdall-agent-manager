@@ -33,8 +33,14 @@ import contracts "odin_test:contracts"
 // close reason (contracts APP_STREAM_REASON_*).
 Dial_Proc :: proc(ctx: rawptr, run_id, service: string, generation: i64) -> (socket: net.TCP_Socket, refusal: string)
 
-// How long an origin stream waits for the Hub's answer before it gives up.
-OPEN_TIMEOUT :: 20 * time.Second
+// How long an origin stream waits for the Hub's answer before it resets the program's connection.
+// An answer needs two round trips through the Hub and a loopback dial on the service's bridge:
+// milliseconds on a LAN (7.8 ms p50 measured in R2), well under a second on a slow WAN even with
+// the 25 ms idle loop turns of both bridges and one SYN retry (1 s) against a service whose accept
+// backlog is full. 3 s stays clear of that and below the common client timeouts (5 s in R2), so
+// a Hub that holds the connection but does not answer is seen as a reset, not as the program's
+// own timeout.
+OPEN_TIMEOUT :: 3 * time.Second
 // Periodic wakes of the socket threads. An abort shuts down only the receiving side, which wakes a
 // parked recv at once; shutting down the sending side would send the program a clean end before the
 // reset. A send parked on a program that reads slowly wakes by its timeout and sees the abort, so
@@ -67,6 +73,7 @@ Endpoints :: struct {
 	dial_ctx:     rawptr,
 	open_timeout: time.Duration,
 	live_threads: int, // readers still running; atomic
+	hub_up:       bool, // under mu: a Hub connection carries streams (endpoints_hub_connected)
 }
 
 Stream :: struct {
@@ -99,6 +106,14 @@ endpoints_init :: proc(e: ^Endpoints, dial: Dial_Proc, dial_ctx: rawptr) {
 	e.open_timeout = OPEN_TIMEOUT
 }
 
+// endpoints_hub_connected marks that a Hub connection now carries streams. Until it is called, and
+// from endpoints_abort_all until it is called again, a connection to a remote-need listener is
+// reset at once rather than left waiting for an answer no one will send.
+endpoints_hub_connected :: proc(e: ^Endpoints) {
+	sync.mutex_guard(&e.mu)
+	e.hub_up = true
+}
+
 // endpoints_open_origin takes a connection accepted on a remote-need listener and opens a stream
 // for it. It owns `socket` from here, also when it fails.
 endpoints_open_origin :: proc(e: ^Endpoints, socket: net.TCP_Socket, run_id, service: string, generation: i64) -> bool {
@@ -112,12 +127,24 @@ endpoints_open_origin :: proc(e: ^Endpoints, socket: net.TCP_Socket, run_id, ser
 	s.owner, s.origin, s.socket, s.generation = e, true, socket, generation
 	s.inbound = make([dynamic][]byte, heap)
 	s.run_id, s.service = strings.clone(run_id, heap), strings.clone(service, heap)
+	hub_up: bool
 	{
+		// Checked and registered under the table's mutex, the one endpoints_abort_all holds when it
+		// marks the Hub gone: a stream is either refused here or ended there, never left waiting.
 		sync.mutex_guard(&e.mu)
-		e.next_id += 1
-		buf: [24]byte
-		s.id = strings.concatenate({"o", strconv.write_uint(buf[:], e.next_id, 10)}, heap)
-		e.streams[s.id] = s
+		hub_up = e.hub_up
+		if hub_up {
+			e.next_id += 1
+			buf: [24]byte
+			s.id = strings.concatenate({"o", strconv.write_uint(buf[:], e.next_id, 10)}, heap)
+			e.streams[s.id] = s
+		}
+	}
+	if !hub_up {
+		fmt.eprintfln("bridge app stream: connection to %s of run %s reset: no Hub connection", service, run_id)
+		reset_close(socket)
+		stream_free(s)
+		return false
 	}
 	sync.atomic_add(&e.live_threads, 1)
 	if thread.create_and_start_with_poly_data(s, stream_reader, self_cleanup = true) == nil {
@@ -217,10 +244,12 @@ endpoints_handle_binary :: proc(e: ^Endpoints, frame: []byte) -> bool {
 }
 
 // endpoints_abort_all ends every stream: the Hub connection is gone and it forgot them. Queued
-// frames are dropped; they belong to that connection.
+// frames are dropped; they belong to that connection. New connections to a listener are reset
+// until endpoints_hub_connected.
 endpoints_abort_all :: proc(e: ^Endpoints, reason: string) {
 	{
 		sync.mutex_guard(&e.mu)
+		e.hub_up = false
 		for _, s in e.streams do abort(s, reason, notify = false)
 	}
 	sync.mutex_guard(&e.out_mu)

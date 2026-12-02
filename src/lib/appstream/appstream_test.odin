@@ -546,3 +546,89 @@ test_app_stream_relay_closes_unknown_streams :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(rec.frames), 2)
 	for f in rec.frames do testing.expect_value(t, f, `B {"type":"app_stream_close","stream_id":"h7","reason":"unavailable"}`)
 }
+
+// While the bridge has no Hub connection a program's connection to the listener is reset at once,
+// and nothing is queued for the Hub; once a connection carries streams again, the same listener
+// works (docs/app-runs.md, "When the Hub is away").
+@(test)
+test_app_stream_fails_fast_without_hub :: proc(t: ^testing.T) {
+	svc: Service
+	service_start(&svc, serve_echo)
+	defer service_stop(&svc)
+	h: Harness
+	harness_start(&h, svc.port)
+	defer harness_stop(&h)
+
+	// A's Hub connection ends: the bridge's runtime loop and the Hub each forget its streams.
+	endpoints_abort_all(&h.a, contracts.APP_STREAM_REASON_HUB_DISCONNECTED)
+	relay_bridge_gone(&h.relay, "A", 1)
+	started := time.tick_now()
+	c := harness_connect(&h)
+	_ = net.set_option(c, .Receive_Timeout, 5 * time.Second)
+	buf: [16]byte
+	n, err := net.recv_tcp(c, buf[:])
+	elapsed := time.tick_since(started)
+	net.close(c)
+	testing.expectf(t, n == 0 && err != nil && err != .Timeout && err != .Would_Block, "expected a reset, got n=%d err=%v", n, err)
+	testing.expectf(t, elapsed < time.Second, "the reset took %v", elapsed)
+	testing.expect_value(t, sync.atomic_load(&h.authorized), 0)
+	testing.expect_value(t, endpoints_count(&h.a), 0)
+	{
+		sync.mutex_guard(&h.a.out_mu)
+		testing.expect_value(t, len(h.a.out), 0)
+	}
+
+	// The connection is back: a new connection through the same listener reaches the service.
+	endpoints_hub_connected(&h.a)
+	c = harness_connect(&h)
+	defer net.close(c)
+	_ = net.set_option(c, .Receive_Timeout, 5 * time.Second)
+	testing.expect(t, send_all(c, transmute([]byte)string("ping")))
+	got, recv_err := recv_exact(c, buf[:4])
+	testing.expectf(t, got == 4 && recv_err == nil && string(buf[:4]) == "ping", "no echo after the Hub returned: %d %v", got, recv_err)
+	_ = net.shutdown(c, .Send)
+	rest, end_err := recv_until_close(c)
+	delete(rest)
+	testing.expect_value(t, end_err, nil)
+	testing.expect(t, wait_for(proc(h: ^Harness) -> bool {return relay_count(&h.relay) == 0 && endpoints_count(&h.a) == 0 && endpoints_count(&h.b) == 0}, &h, 5 * time.Second), "the stream was not released")
+	testing.expect_value(t, endpoints_stats(&h.a).done, 1)
+}
+
+// A Hub that holds the connection but never answers an open: the program's connection is reset
+// after OPEN_TIMEOUT, and the Hub is told why.
+@(test)
+test_app_stream_open_without_answer_resets :: proc(t: ^testing.T) {
+	e: Endpoints
+	endpoints_init(&e, nil, nil)
+	endpoints_hub_connected(&e)
+	l, _ := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	bound, _ := net.bound_endpoint(l)
+	c, _ := net.dial_tcp(net.Endpoint{net.IP4_Loopback, bound.port})
+	accepted, _, _ := net.accept_tcp(l)
+	net.close(l)
+	defer net.close(c)
+
+	started := time.tick_now()
+	testing.expect(t, endpoints_open_origin(&e, accepted, "run_one", "api", 1))
+	_ = net.set_option(c, .Receive_Timeout, OPEN_TIMEOUT + 5 * time.Second)
+	buf: [16]byte
+	n, err := net.recv_tcp(c, buf[:])
+	elapsed := time.tick_since(started)
+	testing.expectf(t, n == 0 && err != nil && err != .Timeout && err != .Would_Block, "expected a reset, got n=%d err=%v", n, err)
+	testing.expectf(t, elapsed >= OPEN_TIMEOUT - 50 * time.Millisecond && elapsed < OPEN_TIMEOUT + time.Second, "reset after %v, bound %v", elapsed, OPEN_TIMEOUT)
+	started = time.tick_now()
+	for endpoints_live_threads(&e) > 0 && time.tick_since(started) < 5 * time.Second do time.sleep(2 * time.Millisecond)
+	texts := make([dynamic]string, context.temp_allocator)
+	{
+		sync.mutex_guard(&e.out_mu)
+		for item in e.out do if !item.binary do append(&texts, strings.clone(string(item.bytes), context.temp_allocator))
+	}
+	testing.expect_value(t, len(texts), 2)
+	if len(texts) == 2 {
+		testing.expect(t, contains(texts[0], `"type":"app_stream_open"`), texts[0])
+		testing.expect(t, contains(texts[1], `"reason":"open_timeout"`), texts[1])
+	}
+	endpoints_abort_all(&e, contracts.APP_STREAM_REASON_HUB_DISCONNECTED)
+	delete(e.streams)
+	delete(e.out)
+}

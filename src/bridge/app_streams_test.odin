@@ -10,7 +10,11 @@ import contracts "odin_test:contracts"
 
 // The bridge's side of app streams: a listener connection becomes an open for the generation the
 // registry holds, and a stream from the Hub reaches only a running process of that run, on the port
-// its session records. Run ids are unique per test: the registry and the stream table are global.
+// its session records. Run ids are unique per test: the registry and the stream table are global,
+// and the tests take streams_test_mutex because one of them ends every stream (a Hub disconnect).
+
+@(private = "file")
+streams_test_mutex: sync.Mutex
 
 @(private = "file")
 outbox_texts :: proc() -> []string {
@@ -46,6 +50,8 @@ pair :: proc() -> (client, accepted: net.TCP_Socket) {
 test_app_streams_from_a_listener :: proc(t: ^testing.T) {
 	RUN :: "run_streams_listener"
 	sync.mutex_guard(&app_registry_test_mutex) // a prune elsewhere would forget the snapshot
+	sync.mutex_guard(&streams_test_mutex)
+	app_streams_connected()
 	// The registry does not know db yet: the program's connection is reset, nothing goes to the Hub.
 	c, accepted := pair()
 	app_streams_open_from_listener(accepted, RUN, "db")
@@ -59,6 +65,22 @@ test_app_streams_from_a_listener :: proc(t: ^testing.T) {
 	// Ready at generation 7: the stream opens for exactly that generation.
 	taken, _ := app_registry_apply({run_id = RUN, revision = 1, services = {{"db", "brg_other", "tcp", "ready", 7}}})
 	testing.expect(t, taken)
+
+	// No Hub connection: the program's connection to the ready service is reset at once, not left
+	// waiting for an answer, and nothing is queued for the Hub.
+	app_streams_disconnected()
+	c, accepted = pair()
+	_ = net.set_option(c, .Receive_Timeout, 5 * time.Second)
+	started := time.tick_now()
+	app_streams_open_from_listener(accepted, RUN, "db")
+	n, recv_err = net.recv_tcp(c, buf[:])
+	testing.expectf(t, n == 0 && recv_err != nil && recv_err != .Timeout, "expected a reset without the Hub, got %d %v", n, recv_err)
+	testing.expectf(t, time.tick_since(started) < time.Second, "the reset took %v", time.tick_since(started))
+	net.close(c)
+	for text in outbox_texts() do testing.expect(t, !strings.contains(text, RUN), "an open went out without the Hub")
+
+	// The Hub is back: a new connection opens a stream.
+	app_streams_connected()
 	c, accepted = pair()
 	app_streams_open_from_listener(accepted, RUN, "db")
 	testing.expect(t, wait_outbox(`"run_id":"run_streams_listener","service":"db","generation":7`), "no open for generation 7")
@@ -74,6 +96,7 @@ test_app_streams_from_a_listener :: proc(t: ^testing.T) {
 @(test)
 test_app_streams_reach_only_the_running_process :: proc(t: ^testing.T) {
 	RUN :: "run_streams_target"
+	sync.mutex_guard(&streams_test_mutex)
 	echo, _ := net.listen_tcp({address = net.IP4_Loopback, port = 0})
 	defer net.close(echo)
 	bound, _ := net.bound_endpoint(echo)

@@ -43,6 +43,8 @@ harness_start :: proc(h: ^Harness, service_port: int) {
 	relay_init(&h.relay, h, harness_authorize, harness_send_text, harness_send_binary)
 	endpoints_init(&h.a, harness_dial, h)
 	endpoints_init(&h.b, harness_dial, h)
+	endpoints_hub_connected(&h.a)
+	endpoints_hub_connected(&h.b)
 	append(&h.pumps, thread.create_and_start_with_poly_data2(h, true, pump_up))
 	append(&h.pumps, thread.create_and_start_with_poly_data2(h, false, pump_up))
 	append(&h.pumps, thread.create_and_start_with_poly_data2(h, true, pump_down))
