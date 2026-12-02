@@ -13,6 +13,7 @@ export function publishAssistantOutput(raw: any) {
     conversationId: raw.conversation_id,
     messageId: raw.message_id,
     turnId: raw.turn_id,
+    launchEpoch: typeof raw.launch_epoch === 'string' ? raw.launch_epoch : undefined,
     sealed: raw.body,
     inputIds: raw.input_ids.filter((id: unknown) => typeof id === 'string'),
     revision: Number(raw.revision) || 0,

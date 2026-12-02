@@ -59,9 +59,13 @@ ACP_Input_State_Report :: struct {
 ACP_SEND_NOW_BATCH_COMMAND :: "acp_send_now_batch"
 ACP_INPUTS_READ_COMMAND :: "acp_inputs_read"
 AGENT_TURN_CANCEL_COMMAND :: "agent_turn_cancel"
-Agent_Turn_Cancel_Input :: struct { reason: string }
+// A distinct command tag makes an unupgraded bridge refuse the request
+// instead of silently interpreting it as an unfenced interrupt.
+AGENT_TURN_CANCEL_EXPECTED_COMMAND :: "agent_turn_cancel_expected"
+Agent_Turn_Cancel_Input :: struct { reason, expected_launch_epoch, expected_turn_id: string }
 Agent_Turn_Cancel_Command :: struct {
     type, command_id, agent_instance_id, launch_epoch, reason: string,
+    expected_turn_id: string `json:",omitempty"`,
 }
 
 // Voice metadata belongs to ordinary text messages, never a message type.

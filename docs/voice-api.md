@@ -143,8 +143,13 @@ The bridge filters speakable text, then emits `tts.segment`, PCM packets, and
 `tts.turn.end` after all segments of a finalized turn have drained. A device
 can mark an unambiguously matched source-text boundary as heard only after
 playback reaches that segment end. `tts.cancel` with the same `turn_id` and `turn_seq` stops active and
-prefetched speech. Late chunks from an older or cancelled turn are ignored. Discard local playback immediately and use the existing
-agent turn cancellation route for confirmed barge-in.
+prefetched speech. Late chunks from an older or cancelled turn are ignored. Discard local playback immediately. If the assistant turn is still live,
+use the existing agent turn cancellation route with the observed
+`expected_launch_epoch` and the root `expected_turn_id` from the
+`assistant_segment` stream (omit any segment suffix). The bridge compares
+both in the ACP dispatcher before sending native cancellation. A stale
+handle does not cancel a newer turn. A completed reply may still have
+queued audio, so barge-in only cancels its playback and TTS.
 
 The Hub routes `voice_open`, `voice_data`, and `voice_close` on existing
 authenticated bridge connections. Audio frames on that hop use base64. The

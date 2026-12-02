@@ -86,7 +86,7 @@ class FakeSocket {
       if (event.type === 'speech.end') this.emit({ type: 'transcript.final', utterance_id: this.speech, text: heldTurn ? 'Stop and let me continue' : 'Check the build status' });
       this.emit({ type: 'speech.ready', utterance_id: this.speech });
     });
-    if (event.type === 'tts.text' && event.final) queueMicrotask(() => {
+    if (event.type === 'tts.text' && (event.final || goLong)) queueMicrotask(() => {
       const status = /^(?:Waking up|Connected|Ready)/.test(event.text);
       if (status) {
         captions.push(event.text);
@@ -126,7 +126,7 @@ function makeDevice(device: string) {
     const response = goLong ? 'You heard this. This tail was not heard.' :
       voice?.source === 'call' ? 'The build is green.' : 'I will check the logs.';
     const stream = () => manager.observe({ conversationId: target.conversationId, inputIds: [mid],
-      sealed: response, messageId: reply, turnId: 'turn_' + mid, revision: 1, final: true });
+      sealed: response, messageId: reply, turnId: 'ham:fixture:' + mid, launchEpoch: 'fixture', revision: 1, final: !goLong });
     transcripts.push({ device, body, voice, id: mid });
     addRow(target, mid, body, voice, true);
     if (voice) stream(); // deliberately before POST ack

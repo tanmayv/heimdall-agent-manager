@@ -12,6 +12,8 @@ const playbackStub = () => ({
 
 async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) {
   const wire: any[] = [];
+  const cancellations: any[] = [];
+  let capture: any, playing: (value: boolean) => void;
   const socket: any = {
     readyState: 1, bufferedAmount: 0, send(text: string) { wire.push(JSON.parse(text)); }, close() {},
   };
@@ -19,10 +21,10 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) 
   const env: CallEnvironment = {
     deviceId: 'tab', async acquire() { return { conflict: false, focus }; },
     async connect() { return socket; },
-    async capture() { return { mute() {}, close() {} }; },
-    playback,
+    async capture(events) { capture = events; return { mute() {}, close() {} }; },
+    playback(update) { playing = update; return playback(update); },
     async supportsOpus() { return false; }, async encodeOpus() { return []; },
-    async send() { return 'irrelevant'; }, async cancel() {},
+    async send() { return 'irrelevant'; }, async cancel(...args) { cancellations.push(args); },
     async decrypt(text) { return text; },
     async resolveTarget() { return target; }, speakStatus: () => () => {},
   };
@@ -32,12 +34,19 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) 
   const control = (data: object) => socket.onmessage({ data: JSON.stringify(data) });
   control({ type: 'voice_tts_unavailable' }); // isolate reply TTS from the status line
   control({ type: 'voice_status', phase: 'ready' });
+  control({ type: 'voice_codec', codec: 'pcm16' });
   const acknowledge = (id: string) => manager.register('chat', manager.typed('chat')!, id);
   const observe = (sealed: string, inputIds: string[], event: Record<string, any>) => manager.observe({
     conversationId: 'chat', final: false, messageId: 'reply', sealed, inputIds, ...event,
   });
   const tts = () => wire.filter(evt => evt.type === 'tts.text');
-  return { manager, acknowledge, control, observe, tts, socket, wire };
+  const interruptSpeech = (text: string) => {
+    playing(true);
+    capture.start();
+    const start = wire.filter(event => event.type === 'speech.start').at(-1);
+    control({ type: 'transcript.partial', utterance_id: start.utterance_id, text });
+  };
+  return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech };
 }
 
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
@@ -147,4 +156,41 @@ test('fast TTS cannot clear audio and later restart mid-sentence or advance hear
   f.observe('A new reply plays.', ['next'], { messageId: 'next-reply', final: true });
   await setImmediate();
   assert.equal(f.tts().at(-1)?.text, 'A new reply plays.');
+});
+
+test('barge-in over completed A stops its PCM but does not cancel running B', async t => {
+  const f = await fixture(t);
+  f.acknowledge('input-a');
+  f.observe('Heard this. More of A.', ['input-a'],
+    { messageId: 'reply-a', turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 2, final: true });
+  f.observe('Heard this. More of A.', ['input-a'], { messageId: 'reply-a', final: true });
+  await setImmediate();
+  const [a] = f.tts();
+  const mark = { turn_id: a.turn_id, turn_seq: a.turn_seq, segment_id: 'first-a' };
+  f.control({ type: 'tts.segment', ...mark });
+  f.control({ type: 'tts.segment.end', ...mark, text: 'Heard this.' });
+
+  f.acknowledge('input-b');
+  f.observe('B has started.', ['input-b'],
+    { messageId: 'reply-b', turnId: 'ham:epoch:2', launchEpoch: 'epoch', revision: 1 });
+  await setImmediate();
+  assert.equal(f.tts().length, 1, 'A is still occupying the playback lane');
+  f.interruptSpeech('Please clarify');
+  await setImmediate();
+
+  assert.deepEqual(f.cancellations, [], 'the active agent turn B cannot be cancelled by A audio');
+  assert.ok(f.wire.some(event => event.type === 'barge_in' && event.turn_id === a.turn_id));
+  assert.equal(f.manager.snapshot().heard.get('reply-a'), 'Heard this.'.length);
+  assert.equal(f.tts().at(-1)?.text, 'B has started.', 'queued B speech can continue after local interruption');
+});
+
+test('barge-in during active A cancels its observed ACP root and launch only', async t => {
+  const f = await fixture(t);
+  f.acknowledge('input-a');
+  f.observe('Still answering A…', ['input-a'],
+    { messageId: 'reply-a', turnId: 'ham:epoch:1:s2', launchEpoch: 'epoch', revision: 1 });
+  await setImmediate();
+  f.interruptSpeech('Please clarify');
+  await setImmediate();
+  assert.deepEqual(f.cancellations, [['agent', { turnId: 'ham:epoch:1', launchEpoch: 'epoch' }]]);
 });

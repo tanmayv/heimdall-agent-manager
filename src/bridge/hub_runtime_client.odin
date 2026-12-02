@@ -1136,6 +1136,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{contracts.ACP_SEND_NOW_BATCH_COMMAND, bridge_hub_cmd_acp_send_now_batch_command},
 	{contracts.ACP_INPUTS_READ_COMMAND, bridge_hub_cmd_acp_inputs_read_command},
 	{contracts.AGENT_TURN_CANCEL_COMMAND, bridge_hub_cmd_agent_turn_cancel},
+	{contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND, bridge_hub_cmd_agent_turn_cancel},
 	{"notify_agent_message", bridge_hub_cmd_notify_agent_message},
 	{"notify_task_nudge", bridge_hub_cmd_notify_task_nudge},
 	{"notify_shell_run", bridge_hub_cmd_notify_shell_run},
@@ -1396,7 +1397,15 @@ bridge_agent_turn_cancel_result :: proc(cmd: contracts.Agent_Turn_Cancel_Command
 	if cmd.launch_epoch != "" && !bridge_notice_for_current_launch(cmd.agent_instance_id, cmd.launch_epoch) {
 		return bridge_notify_stale_launch_reply(cmd.command_id)
 	}
-	if bridge_runtime_interrupt(cmd.agent_instance_id) do return bridge_command_result_json(cmd.command_id, "succeeded", "")
+	if cmd.type == contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND {
+		matched, cancelled := acp_runtime_interrupt_expected(cmd.agent_instance_id, cmd.launch_epoch, cmd.expected_turn_id)
+		if !matched {
+			return bridge_command_failed_json(cmd.command_id, contracts.wire_error(.Conflict, "stale_turn", "the observed agent turn is no longer active"))
+		}
+		if cancelled do return bridge_command_result_json(cmd.command_id, "succeeded", "")
+	} else if bridge_runtime_interrupt(cmd.agent_instance_id) {
+		return bridge_command_result_json(cmd.command_id, "succeeded", "")
+	}
 	return bridge_command_failed_json(cmd.command_id, contracts.wire_error(.Conflict, "turn_not_cancelled", "the agent runtime did not accept turn cancellation"))
 }
 

@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useDispatch } from 'react-redux';
-import { apiUrl, cookieJsonFetch, cookieMutation, errorFromResponse, queryErrorStatus } from '../../api/cookieFetch';
+import { ApiError, apiUrl, cookieJsonFetch, cookieMutation, errorFromResponse, queryErrorStatus } from '../../api/cookieFetch';
 import { chatEndpoints, useFetchConversationMessagesQuery } from '../../api/endpoints/chats';
 import { heimdallApi } from '../../api/heimdallApi';
 import { authenticatedStreamUrl } from '../../api/userStreamUrl';
@@ -116,7 +116,19 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       }
       finally { signal.removeEventListener('abort', abort); request.reset(); }
     },
-    cancel: agentId => cookieMutation('/agent-instances/' + encodeURIComponent(agentId) + '/turn/cancel', 'POST', { reason: 'barge_in' }),
+    async cancel(agentId, expected) {
+      try {
+        return await cookieMutation('/agent-instances/' + encodeURIComponent(agentId) + '/turn/cancel', 'POST', {
+          reason: 'barge_in', expected_turn_id: expected.turnId, expected_launch_epoch: expected.launchEpoch,
+        });
+      } catch (error) {
+        // A natural finish or relaunch during dispatch is not a failure to
+        // stop the audio we were actually playing.
+        if (error instanceof ApiError && error.status === 409 &&
+            (error.errorCause === 'stale_turn' || error.errorCause === 'stale_launch')) return;
+        throw error;
+      }
+    },
     async decrypt(sealed) {
       const key = getActiveVaultKey();
       if (!key || !isVaultArmored(sealed)) throw new Error('Voice only speaks unlocked, sealed replies.');

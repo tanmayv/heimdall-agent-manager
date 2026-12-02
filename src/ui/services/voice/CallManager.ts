@@ -35,6 +35,7 @@ export interface ReplyObservation {
   sealed: string;
   // Durable replies omit turnId. Live snapshots supply the stable ACP root ID.
   turnId?: string;
+  launchEpoch?: string;
   revision?: number;
   final: boolean;
   interrupted?: boolean;
@@ -64,7 +65,7 @@ export interface CallEnvironment {
   supportsOpus(): Promise<boolean>;
   encodeOpus(frames: Float32Array[], signal: AbortSignal): Promise<Uint8Array[]>;
   send(target: CallTarget, text: string, voice: VoiceInput, signal: AbortSignal): Promise<string>;
-  cancel(agentId: string): Promise<unknown>;
+  cancel(agentId: string, expected: { turnId: string; launchEpoch: string }): Promise<unknown>;
   decrypt(sealed: string): Promise<string>;
   resolveTarget(focus: CallFocus): Promise<CallTarget | undefined>;
   speakStatus(text: string, language?: string): () => void;
@@ -86,6 +87,7 @@ interface Utterance {
   final?: string;
   language?: string;
   echoReference?: string;
+  bargeTarget?: Turn;
 }
 interface Turn {
   id: string;
@@ -93,6 +95,7 @@ interface Turn {
   status: boolean;
   inputs: Set<string>;
   acpTurnId: string;
+  launchEpoch: string;
   replyId: string;
   raw: string;
   heard: number;
@@ -399,7 +402,7 @@ export class CallManager {
     if (r.played && r.turn && !r.turn.status) r.playback.duck(true);
     if (r.speech) return;
     const speech: Utterance = { id: id(), frames: [], count: 0, finishing: false, discarded: false,
-      echoReference: r.played ? r.turn?.raw : undefined };
+      echoReference: r.played ? r.turn?.raw : undefined, bargeTarget: r.played ? r.turn : undefined };
     if (!this.send(r, { type: 'speech.start', utterance_id: speech.id })) return;
     r.speech = speech;
     if (r.codec === 'ogg-opus') speech.frames = [...r.ring];
@@ -433,10 +436,10 @@ export class CallManager {
     }
     if (speech.discarded) r.playback.duck(false);
   }
-  private confirm(r: Run, text: string): boolean {
-    const turn = r.turn;
-    if (!realSpeech(text, r.speech?.echoReference || '')) return false;
-    if (!turn || turn.status || turn.cancelled || !r.played) return true;
+  private confirm(r: Run, speech: Utterance, text: string): boolean {
+    const turn = speech.bargeTarget;
+    if (!realSpeech(text, speech.echoReference || '')) return false;
+    if (!turn || turn !== r.turn || turn.status || turn.cancelled || !r.played) return true;
     if (!realSpeech(text, turn.raw)) return false;
     turn.cancelled = true;
     r.heard = { interrupted_reply_id: turn.replyId, heard_until: turn.heard };
@@ -448,9 +451,13 @@ export class CallManager {
     r.playback.clear();
     r.playback.duck(false);
     this.send(r, { type: 'barge_in', stage: 'confirm', turn_id: turn.id, turn_seq: turn.seq });
-    if (this.isCurrent(r)) {
-      r.cancelWork = this.env.cancel(r.target.agentId).catch(() => this.error(r, 'Could not stop the previous agent turn.'));
+    // Queued PCM can outlive model generation. Only a live, observed
+    // ACP turn can be cancelled, and its server handle is always required.
+    if (this.isCurrent(r) && !turn.final && turn.acpTurnId && turn.launchEpoch) {
+      r.cancelWork = this.env.cancel(r.target.agentId, { turnId: turn.acpTurnId, launchEpoch: turn.launchEpoch })
+        .catch(() => this.error(r, 'Could not stop the previous agent turn.'));
     }
+    this.drainReplies(r);
     return true;
   }
   private rememberHeard(replyId: string, heard: number) {
@@ -484,7 +491,7 @@ export class CallManager {
   }
   private async submit(r: Run, speech: Utterance) {
     const text = speech.final?.trim();
-    if (!text || speech.discarded || !realSpeech(text, speech.echoReference || '') || !this.confirm(r, text)) return;
+    if (!text || speech.discarded || !this.confirm(r, speech, text)) return;
     const socket = r.socket;
     r.playback.duck(false);
     const voice: VoiceInput = { utterance_id: speech.id, source: 'call', ...r.heard,
@@ -531,9 +538,10 @@ export class CallManager {
       if (same && (previous.cancelled || previous.final)) return;
       const text = event.sealed ? await this.env.decrypt(event.sealed) : '';
       if (!this.isCurrent(r, socket)) return;
-      const turn = r.turn === previous && same ? previous : this.newTurn(r, event.inputIds, event.messageId, false, root);
+      const turn = r.turn === previous && same ? previous : this.newTurn(r, event.inputIds, event.messageId, false, root, event.launchEpoch);
       if (turn.cancelled || turn.final) return;
       if (event.turnId) {
+        if (root === turn.acpTurnId && event.launchEpoch) turn.launchEpoch = event.launchEpoch;
         const old = turn.segments.get(event.messageId);
         if (old && (event.revision ?? 0) <= old.revision) return;
         if (old && !text.startsWith(old.text)) return;
@@ -584,13 +592,13 @@ export class CallManager {
     }
     this.setPhase(r);
   }
-  private newTurn(r: Run, inputs: readonly string[], replyId: string, status: boolean, acpTurnId = ''): Turn {
+  private newTurn(r: Run, inputs: readonly string[], replyId: string, status: boolean, acpTurnId = '', launchEpoch = ''): Turn {
     // Relay switches to the newer sequence. Buffered audio from the older one
     // is only kept for status transitions, where the same audio queue is intentional.
     if (r.turn && !r.turn.status) r.playback.clear();
     clearTimeout(r.statusTimer);
     r.segment = undefined;
-    return r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, replyId, status, raw: '', heard: 0,
+    return r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, launchEpoch, replyId, status, raw: '', heard: 0,
       cancelled: false, final: false, playbackDone: false, segments: new Map() };
   }
   private sendText(r: Run, turn: Turn, delta: string, final: boolean) {
@@ -696,13 +704,13 @@ export class CallManager {
         if (event.state === 'ended') this.dispose(r, false);
         break;
       case 'transcript.partial':
-        if (r.speech?.id === event.utterance_id && !r.speech?.discarded && typeof event.text === 'string') this.confirm(r, event.text);
+        if (r.speech?.id === event.utterance_id && !r.speech?.discarded && typeof event.text === 'string') this.confirm(r, r.speech, event.text);
         break;
       case 'transcript.final':
         if (r.speech?.id === event.utterance_id && typeof event.text === 'string' && r.speech) {
           r.speech.final = event.text;
           r.speech.language = typeof event.language === 'string' ? event.language : undefined;
-          if (!r.speech.discarded) r.speech.discarded = !this.confirm(r, event.text);
+          if (!r.speech.discarded) r.speech.discarded = !this.confirm(r, r.speech, event.text);
         }
         break;
       case 'speech.ready':
