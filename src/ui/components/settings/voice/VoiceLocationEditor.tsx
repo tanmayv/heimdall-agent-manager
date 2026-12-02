@@ -1,12 +1,12 @@
-import { Input, Text } from '@ui';
+import { Icon, Input, Text } from '@ui';
 import { useAppPackageQuery, useListAppsQuery } from '../../../api/endpoints/apps';
 import { useListBridgesQuery, type Bridge } from '../../../api/endpoints/bridgeSupport';
 import type { VoiceLocation } from '../../../api/voice';
-import { VoiceField, VoiceSelect, voiceGrid } from './VoiceFields';
+import { VoiceCheckbox, VoiceField, VoiceSelect, voiceGrid } from './VoiceFields';
 import { defaultLocation } from './voiceForm';
 
 const locations = [
-  ['app', 'Ninjy app'], ['bridge', 'Bridge + port'], ['url', 'Custom URL'],
+  ['app', 'Ninjy app'], ['bridge', 'Bridge and port'], ['url', 'Custom URL'],
 ] as const;
 
 function bridgesFrom(rows: Bridge[]) {
@@ -39,13 +39,14 @@ export function VoiceLocationEditor({ value, onChange }: { value: VoiceLocation;
 
   return <div className="space-y-3">
     <fieldset className="min-w-0 space-y-1">
-      <legend className="mb-1 text-sm font-medium text-primary">Location</legend>
-      <div className="flex flex-wrap gap-1">
+      <legend className="mb-1 text-label text-primary">Location</legend>
+      <div className="flex flex-wrap gap-2">
         {locations.map(([kind, title]) => <label key={kind} className="relative cursor-pointer">
           <input type="radio" name="voice-location" value={kind} checked={value.kind === kind}
             onChange={() => onChange(defaultLocation(kind))} className="peer sr-only"
             data-debug-id={'voice-location-kind-' + kind} />
-          <span className="block rounded-lg border border-subtle px-2.5 py-2 text-sm text-muted peer-checked:border-accent peer-checked:bg-surface-raised peer-checked:text-primary peer-focus-visible:shadow-focus">
+          <span className="inline-flex min-h-11 items-center gap-2 rounded-[var(--radius-md)] border border-subtle px-3 text-label text-muted hover:bg-neutral-soft peer-checked:border-strong peer-checked:bg-neutral-soft peer-checked:text-primary peer-checked:[&>svg]:visible peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus md:min-h-8">
+            <Icon name="check" size="sm" className="invisible shrink-0" />
             {title}
           </span>
         </label>)}
@@ -93,11 +94,10 @@ export function VoiceLocationEditor({ value, onChange }: { value: VoiceLocation;
       <VoiceField label="Provider URL"><Input required width="full" type="url" value={value.url} placeholder="https://voice.example"
         data-debug-id="voice-location-url" onChange={url => onChange({ ...value, url, allow_plain_http: /^http:\/\//i.test(url) && value.allow_plain_http })} /></VoiceField>
       {bridgePicker(value.run_from_bridge_id, 'Run from bridge', run_from_bridge_id => onChange({ ...value, run_from_bridge_id }))}
-      {/^http:\/\//i.test(value.url.trim()) && <label className="flex items-center gap-2 text-sm text-primary">
-        <input type="checkbox" checked={value.allow_plain_http} required
-          data-debug-id="voice-location-allow-http" onChange={e => onChange({ ...value, allow_plain_http: e.target.checked })} />
+      {/^http:\/\//i.test(value.url.trim()) && <VoiceCheckbox checked={value.allow_plain_http} required
+        data-debug-id="voice-location-allow-http" onChange={allow_plain_http => onChange({ ...value, allow_plain_http })}>
         Allow plain HTTP for this provider
-      </label>}
+      </VoiceCheckbox>}
     </div>}
     {value.kind !== 'app' && bridgeQuery.isError && <Text role="body-sm" tone="muted">Couldn’t load bridges.</Text>}
   </div>;

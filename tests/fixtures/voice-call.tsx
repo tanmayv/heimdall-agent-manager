@@ -286,11 +286,11 @@ function Device({ device, visible, route }: { device: keyof typeof devices; visi
             void local.post(target, draft, voice).then(mid => { if (voice) local.manager.register(target.conversationId, voice, mid); });
             setDraft('');
           }}>
-            <input aria-label="Message" className="flex-1 bg-transparent p-2 outline-none" value={draft} onChange={event => setDraft(event.target.value)} />
+            <input aria-label="Message" className="min-w-0 flex-1 bg-transparent p-2 outline-none" value={draft} onChange={event => setDraft(event.target.value)} />
             <button className="rounded-md bg-accent px-2 py-1 text-accent-fg">Send</button>
           </form>
         </main>
-        <StatusBar compact={Boolean(mobileScenario)} modules={STATUS_BAR_MODULES} data={{
+        <StatusBar compact={Boolean(mobileScenario) || params.get('layout') === 'compact'} modules={STATUS_BAR_MODULES} data={{
           runningInstances: 2, shells: { shells: 0, previews: 0, capped: false },
           shortcutMode: 'normal', renderVaultToggle: () => null,
         }} />
@@ -309,7 +309,7 @@ function App() {
     return () => window.removeEventListener('hashchange', handler);
   }, []);
   return <>
-    {!mobileScenario && <div style={{ position: 'absolute', bottom: 44, right: 12, zIndex: 50 }} className="flex gap-2 text-xs text-muted">
+    {!mobileScenario && <div data-debug-id="fixture-device-switcher" style={{ position: 'absolute', bottom: 44, right: 12, zIndex: 50 }} className="flex gap-2 text-xs text-muted">
       <button data-debug-id="fixture-device-desktop" onClick={() => setDevice('desktop')}>Desktop</button>
       <button data-debug-id="fixture-device-laptop" onClick={() => setDevice('laptop')}>Laptop</button>
     </div>}

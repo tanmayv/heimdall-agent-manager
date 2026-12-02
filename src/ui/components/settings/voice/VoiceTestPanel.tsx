@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Panel, Text, Textarea } from '@ui';
+import { Panel, Text, Textarea } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
 import { voiceApi, type VoiceProfile, type VoiceProvider, type VoiceTestResult } from '../../../api/voice';
-import { VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
+import { VoiceButton, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
 import { bytesToBase64, getVoiceSample, recordVoiceTest, testAudioBlob } from './voiceTestAudio';
 
 function choice(id: string, preferred: string, providers: VoiceProvider[]) {
@@ -150,7 +150,7 @@ export function VoiceTestPanel({ providers, profile, onProbe }: {
     </div>
     <fieldset disabled={blocked} className="min-w-0 space-y-3">
       {picker('Connection provider', connectionId, setConnection, providers, 'voice-test-connection-provider')}
-      <Button size="sm" disabled={!connectionId} loading={busy === 'health'} data-debug-id="voice-test-health" onClick={() => void run('health')}>Check connection</Button>
+      <VoiceButton size="sm" disabled={!connectionId} loading={busy === 'health'} data-debug-id="voice-test-health" onClick={() => void run('health')}>Check connection</VoiceButton>
       <div className={voiceGrid}>
         {picker('STT provider', sttId, setSttProvider, stt, 'voice-test-stt-provider')}
         {picker('TTS provider', ttsId, setTtsProvider, tts, 'voice-test-tts-provider')}
@@ -158,23 +158,23 @@ export function VoiceTestPanel({ providers, profile, onProbe }: {
       <VoiceField label="Text to speak"><Textarea width="full" rows={2} value={text}
         onChange={value => setText(Array.from(value).slice(0, 300).join(''))} data-debug-id="voice-test-text" /></VoiceField>
     </fieldset>
-    <div className="space-y-2 rounded-lg border border-subtle p-3">
+    <div className="space-y-2 rounded-[var(--radius-lg)] border border-subtle p-3">
       <Text role="body-sm" tone="muted">{capturing === 'recording' ? 'Recording up to 10 seconds…' :
         capturing === 'permission' ? 'Waiting for microphone permission…' : 'Test clip: ' + (clipLabel || 'Built-in speech sample')}</Text>
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" disabled={!sttId || Boolean(busy)} data-debug-id="voice-test-record"
-          onClick={() => capturing ? stopRecording() : void record()}>{capturing === 'permission' ? 'Cancel recording' : capturing ? 'Stop recording' : 'Record (up to 10 s)'}</Button>
-        <Button size="sm" disabled={blocked || !clip} data-debug-id="voice-test-sample" onClick={() => { setClip(null); setClipLabel(''); }}>Use built-in sample</Button>
+        <VoiceButton size="sm" disabled={!sttId || Boolean(busy)} data-debug-id="voice-test-record"
+          onClick={() => capturing ? stopRecording() : void record()}>{capturing === 'permission' ? 'Cancel recording' : capturing ? 'Stop recording' : 'Record (up to 10 s)'}</VoiceButton>
+        <VoiceButton size="sm" disabled={blocked || !clip} data-debug-id="voice-test-sample" onClick={() => { setClip(null); setClipLabel(''); }}>Use built-in sample</VoiceButton>
       </div>
     </div>
     <div className="flex flex-wrap gap-2">
-      <Button size="sm" disabled={blocked || !sttId} loading={busy === 'stt'} data-debug-id="voice-test-stt" onClick={() => void run('stt')}>Test STT</Button>
-      <Button size="sm" disabled={blocked || !ttsId || !text.trim()} loading={busy === 'tts'} data-debug-id="voice-test-tts" onClick={() => void run('tts')}>Test TTS</Button>
-      <Button size="sm" disabled={blocked || !sttId || !ttsId} loading={busy === 'roundtrip'} data-debug-id="voice-test-roundtrip" onClick={() => void run('roundtrip')}>Round trip</Button>
+      <VoiceButton size="sm" disabled={blocked || !sttId} loading={busy === 'stt'} data-debug-id="voice-test-stt" onClick={() => void run('stt')}>Test STT</VoiceButton>
+      <VoiceButton size="sm" disabled={blocked || !ttsId || !text.trim()} loading={busy === 'tts'} data-debug-id="voice-test-tts" onClick={() => void run('tts')}>Test TTS</VoiceButton>
+      <VoiceButton size="sm" disabled={blocked || !sttId || !ttsId} loading={busy === 'roundtrip'} data-debug-id="voice-test-roundtrip" onClick={() => void run('roundtrip')}>Round trip</VoiceButton>
     </div>
     {issue && <VoiceIssue>{issue}</VoiceIssue>}
-    {status && <p role="status" className="text-sm text-primary">{status}</p>}
-    {transcript && <div className="min-w-0 break-words rounded-lg bg-surface-raised p-3" data-debug-id="voice-test-transcript">
+    {status && <p role="status" className="break-words text-body-sm text-primary">{status}</p>}
+    {transcript && <div className="min-w-0 break-words rounded-[var(--radius-lg)] bg-surface-raised p-3" data-debug-id="voice-test-transcript">
       <Text role="label">Transcript {transcript.language ? '(' + transcript.language + ')' : ''}</Text>
       <Text role="body-sm">{transcript.text || 'No speech detected.'}</Text>
     </div>}

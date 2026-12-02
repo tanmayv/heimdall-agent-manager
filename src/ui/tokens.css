@@ -79,6 +79,9 @@
   /* Serif for page titles, section headings and agent replies (design system: display / heading / reading). */
   --font-display: 'Source Serif 4', Georgia, 'Times New Roman', serif;
 
+  --text-reading-size: 16px;
+  --text-reading-leading: 26px;
+
   --text-display-size: 32px;
   --text-display-weight: 400;
   --text-display-leading: 1.1875;
