@@ -99,11 +99,13 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
   if (!manager || (!here && !issue)) return null;
   return <section aria-label="Voice call" data-debug-id="conversation-call-strip"
     className="mb-2 min-w-0 rounded-[var(--radius-lg)] border border-subtle bg-surface-raised px-3 py-2">
-    {here && <div className="flex items-center gap-2">
-      <StatusPill tone={active.state === 'paused' ? 'neutral' : 'info'} className="shrink-0">
-        <Icon name="phone" size="sm" />
-        <span data-debug-id="voice-call-phase">{states[active.state]}</span>
-      </StatusPill>
+    {here && <div className={'flex items-center gap-2' + (active.state === 'paused' ? ' max-[359px]:flex-wrap' : '')}>
+      <div className={'flex shrink-0' + (active.state === 'paused' ? ' max-[359px]:basis-full' : '')}>
+        <StatusPill tone={active.state === 'paused' ? 'neutral' : 'info'}>
+          <Icon name="phone" size="sm" />
+          <span data-debug-id="voice-call-phase">{states[active.state]}</span>
+        </StatusPill>
+      </div>
       {active.state === 'paused' &&
         <Button variant="secondary" size="sm" className={action}
           onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn">Resume</Button>}
