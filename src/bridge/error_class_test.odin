@@ -426,7 +426,7 @@ test_wake_record_retriable_cap_parks_stuck_once :: proc(t: ^testing.T) {
 		testing.expect_value(t, bridge_wake_record(&st, false, busy, now + i64(i) * 60_000, 0), Bridge_Wake_Transition.Backoff)
 		testing.expect(t, !st.parked && !st.stuck, "below the cap: backoff only")
 	}
-	testing.expect_value(t, st.first_failure_ms, now + 60_000)
+	testing.expect_value(t, st.first_counted_ms, now + 60_000)
 	testing.expect_value(t, bridge_wake_record(&st, false, busy, now + 300_000, 0), Bridge_Wake_Transition.Stuck)
 	testing.expect(t, st.parked && st.stuck && st.stuck_report_pending, "the cap parks, marks stuck and queues one report")
 	testing.expect_value(t, st.next_at_ms, i64(0))
@@ -439,7 +439,8 @@ test_wake_record_retriable_cap_parks_stuck_once :: proc(t: ^testing.T) {
 	testing.expect(t, st.parked && st.stuck && !st.stuck_report_pending, "a failed re-check stays stuck and is not reported twice")
 	testing.expect_value(t, bridge_wake_record(&st, true, {}, now + 4_000_000, 0), Bridge_Wake_Transition.Recovered)
 	testing.expect(t, !st.parked && !st.stuck && !st.stuck_report_pending, "a successful wake ends the episode")
-	testing.expect_value(t, st.first_failure_ms, i64(0))
+	testing.expect_value(t, st.first_counted_ms, i64(0))
+	testing.expect_value(t, st.counted_failures, 0)
 	// The next failure starts a fresh count: transient again.
 	testing.expect_value(t, bridge_wake_record(&st, false, busy, now + 5_000_000, 0), Bridge_Wake_Transition.Backoff)
 }
@@ -461,6 +462,27 @@ test_wake_record_stuck_time_cap_and_hub_unreachable :: proc(t: ^testing.T) {
 	st = {}
 	for i in 0..<10 do testing.expect_value(t, bridge_wake_record(&st, false, offline, i64(i) * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Backoff)
 	testing.expect(t, !st.parked && !st.stuck, "an unreachable Hub keeps the plain backoff")
+	testing.expect_value(t, st.counted_failures, 0)
+	testing.expect_value(t, st.first_counted_ms, i64(0))
+	// Review fix: Hub-outage attempts are not charged to the next refusal. Two
+	// offline errors (a short outage), then the Hub answers bridge_busy: backoff.
+	st = {}
+	testing.expect_value(t, bridge_wake_record(&st, false, offline, 1_000, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, bridge_wake_record(&st, false, offline, 61_000, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, 181_000, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, st.counted_failures, 1)
+	testing.expect_value(t, st.failures, 3) // the backoff curve still sees every attempt
+	// A long outage (past the time cap), then one refusal: still only backoff.
+	st = {}
+	testing.expect_value(t, bridge_wake_record(&st, false, offline, 1_000, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, bridge_wake_record(&st, false, offline, 1_000 + 2 * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, 2_000 + 2 * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, st.first_counted_ms, 2_000 + 2 * BRIDGE_WAKE_STUCK_MS)
+	// Counted refusals interleaved with outages still reach the cap on their own count.
+	testing.expect_value(t, bridge_wake_record(&st, false, offline, 3_000 + 2 * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, 4_000 + 2 * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Backoff)
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, 5_000 + 2 * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Stuck)
+	testing.expect_value(t, st.counted_failures, BRIDGE_WAKE_STUCK_FAILURES)
 }
 
 // REQ-WAKE-6: every exit from the stuck state. A launch by any path (hub

@@ -303,6 +303,7 @@ fallback_test_run :: proc(t: ^testing.T, name: string) {
             st := bridge_agent_wake["inst_fb"]
             testing.expect(t, st.parked && st.stuck && st.stuck_report_pending)
             testing.expect_value(t, st.failures, BRIDGE_WAKE_STUCK_FAILURES)
+            testing.expect_value(t, st.counted_failures, BRIDGE_WAKE_STUCK_FAILURES)
             posts := f.posts
             f.now += 200_000
             testing.expect_value(t, fallback_test_attempt().outcome, Bridge_Wake_Outcome.Parked)
@@ -327,6 +328,7 @@ fallback_test_run :: proc(t: ^testing.T, name: string) {
             testing.expect_value(t, extract_json_string(f.report, "agent_instance_id", "", context.temp_allocator), "inst_fb")
             testing.expect_value(t, extract_json_int(f.report, "failures", 0), BRIDGE_WAKE_STUCK_FAILURES)
             testing.expect(t, strings.contains(f.report, "\"reason\":\"bridge_busy\""), "report names the refusal")
+            testing.expect_value(t, i64(extract_json_int(f.report, "since_unix_ms", 0)), st.first_counted_ms)
             testing.expect(t, !bridge_agent_wake["inst_fb"].stuck_report_pending)
             delete(f.report, f.owned); f.report = ""
             bridge_wake_stuck_drain_outgoing(nil)

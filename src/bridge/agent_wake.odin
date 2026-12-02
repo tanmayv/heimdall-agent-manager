@@ -106,7 +106,11 @@ Bridge_Wake_State :: struct {
 
 	last_wake_ms:  i64, // last attempt; wakes within BRIDGE_WAKE_COALESCE_MS coalesce
 	failures:      int, // consecutive retriable failures
-	first_failure_ms: i64, // when the current run of retriable failures began
+	// Retriable failures that count toward the stuck cap (all but hub_connect_failed)
+	// and when the first of them happened. Kept apart from `failures`, which drives
+	// the backoff curve and also counts Hub-unreachable attempts.
+	counted_failures: int,
+	first_counted_ms: i64,
 	stuck:         bool,   // parked by the retriable cap (REQ-WAKE-3)
 	stuck_report_pending: bool, // the agent_wake_stuck report is not sent yet
 	next_at_ms:    i64, // earliest next attempt after a retriable failure
@@ -138,7 +142,7 @@ Bridge_Wake_Transition :: enum {
 // bridge_wake_clear_stuck ends a stuck episode (REQ-WAKE-3/6): any successful
 // launch, a force reset, or a Bridge restart (the state is in memory only).
 bridge_wake_clear_stuck :: proc(st: ^Bridge_Wake_State) {
-	st.stuck, st.stuck_report_pending, st.first_failure_ms = false, false, 0
+	st.stuck, st.stuck_report_pending, st.counted_failures, st.first_counted_ms = false, false, 0, 0
 }
 
 bridge_wake_state_free :: proc(st: ^Bridge_Wake_State) {
@@ -171,10 +175,15 @@ bridge_wake_record :: proc(st: ^Bridge_Wake_State, ok: bool, err: Bridge_Error, 
 	st.err = err
 	switch err.class {
 	case .retriable:
-		if st.failures == 0 do st.first_failure_ms = now_ms
 		st.failures += 1
+		// An unreachable Hub never feeds the cap, not even through the counters,
+		// so the first refusal after an outage starts a fresh count.
 		counts := err.code != .hub_connect_failed
-		if st.stuck || (counts && (st.failures >= BRIDGE_WAKE_STUCK_FAILURES || now_ms - st.first_failure_ms >= BRIDGE_WAKE_STUCK_MS)) {
+		if counts {
+			if st.counted_failures == 0 do st.first_counted_ms = now_ms
+			st.counted_failures += 1
+		}
+		if st.stuck || (counts && (st.counted_failures >= BRIDGE_WAKE_STUCK_FAILURES || now_ms - st.first_counted_ms >= BRIDGE_WAKE_STUCK_MS)) {
 			// A failed re-check of a stuck wake stays parked and is not reported again.
 			was_stuck := st.stuck
 			st.parked, st.stuck, st.next_at_ms, st.probe_at_ms = true, true, 0, now_ms
@@ -188,6 +197,7 @@ bridge_wake_record :: proc(st: ^Bridge_Wake_State, ok: bool, err: Bridge_Error, 
 	case .recoverable, .fatal:
 		was_parked := st.parked
 		st.parked, st.failures, st.next_at_ms, st.probe_at_ms = true, 0, 0, now_ms
+		if !st.stuck do st.counted_failures, st.first_counted_ms = 0, 0
 		return .None if was_parked else .Parked
 	}
 	return .None
@@ -439,7 +449,7 @@ bridge_task_wake_record_result :: proc(instance_id: string, generation: u64, ok:
 	case .Parked:
 		fmt.printfln("bridge wake PARKED %s %s: %s; no timer retries until a resume trigger", instance_id, detail, bridge_error_string(err))
 	case .Stuck:
-		fmt.printfln("bridge wake STUCK %s %s: %s; %d failures over %ds, parked (re-check every %ds), reporting to hub", instance_id, detail, bridge_error_string(err), st.failures, (now - st.first_failure_ms) / 1000, BRIDGE_WAKE_BACKOFF.max_ms / 1000)
+		fmt.printfln("bridge wake STUCK %s %s: %s; %d failures over %ds, parked (re-check every %ds), reporting to hub", instance_id, detail, bridge_error_string(err), st.counted_failures, (now - st.first_counted_ms) / 1000, BRIDGE_WAKE_BACKOFF.max_ms / 1000)
 	}
 }
 
@@ -694,7 +704,7 @@ bridge_wake_stuck_frame_json :: proc(instance_id: string, st: Bridge_Wake_State,
 	}
 	frame := Frame{
 		type = contracts.AGENT_WAKE_STUCK_FRAME, protocol_version = 1, agent_instance_id = instance_id,
-		failures = st.failures, since_unix_ms = st.first_failure_ms,
+		failures = st.counted_failures, since_unix_ms = st.first_counted_ms,
 		error = {contracts.bridge_log_code_name(st.err.code), contracts.bridge_log_sym_name(st.err.reason), contracts.bridge_error_class_name(st.err.class), st.err.hub_status},
 	}
 	bytes, err := json.marshal(frame, allocator = allocator)
