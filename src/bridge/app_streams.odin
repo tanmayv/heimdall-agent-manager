@@ -43,6 +43,17 @@ app_streams :: proc() -> ^appstream.Endpoints {
 // at the generation the Hub authorized.
 @(private = "file")
 app_streams_dial :: proc(ctx: rawptr, run_id, service: string, generation: i64) -> (net.TCP_Socket, string) {
+	port, reason := app_local_service_port(run_id, service, generation)
+	if reason != "" do return 0, reason
+	socket, ok := bridge_preview_dial_loopback(port) // loopback only
+	if !ok do return 0, contracts.APP_STREAM_REASON_CONNECT_FAILED
+	return socket, ""
+}
+
+// Shared with the speech adapter. Only this bridge's running app session can
+// supply the port, never the Hub's endpoint projection.
+app_local_service_port :: proc(run_id, service: string, generation: i64) -> (int, string) {
+	if run_id == "" || service == "" || generation <= 0 do return 0, contracts.APP_STREAM_REASON_SERVICE_GONE
 	port := 0
 	stale := false
 	{
@@ -61,9 +72,7 @@ app_streams_dial :: proc(ctx: rawptr, run_id, service: string, generation: i64) 
 		}
 	}
 	if port == 0 do return 0, contracts.APP_STREAM_REASON_STALE_GENERATION if stale else contracts.APP_STREAM_REASON_SERVICE_GONE
-	socket, ok := bridge_preview_dial_loopback(port) // loopback only
-	if !ok do return 0, contracts.APP_STREAM_REASON_CONNECT_FAILED
-	return socket, ""
+	return port, ""
 }
 
 // app_streams_open_from_listener takes a connection accepted on the listener for `service` of

@@ -116,3 +116,34 @@ voice_header_name_valid :: proc(s: string) -> bool {
 	}
 	return true
 }
+
+// The test route accepts one operation for one provider. Test audio always
+// uses standard base64 and is limited to ten seconds in either direction.
+VOICE_TEST_MAX_SECONDS :: 10
+VOICE_TEST_MAX_AUDIO_BYTES :: 4*1024*1024
+VOICE_TEST_MAX_AUDIO_B64 :: ((VOICE_TEST_MAX_AUDIO_BYTES+2)/3)*4
+VOICE_TEST_TIMEOUT_MS :: 60_000
+
+Voice_Test_Input :: struct {
+	op, audio_b64, text: string,
+}
+
+Voice_Test_App :: struct {
+	run_id, service: string,
+	generation: i64,
+}
+
+Voice_Test_Command :: struct {
+	type, command_id, provider_id, secret_version: string,
+	op, audio_b64, text: string,
+	config: Voice_Provider_Config,
+	app: Maybe(Voice_Test_App) `json:"app,omitempty"`,
+}
+
+Voice_Test_Result :: struct {
+	type, command_id: string,
+	ok: bool,
+	error, text, language, audio_b64, audio_format: string,
+	sample_rate: int,
+	metrics: map[string]f64,
+}

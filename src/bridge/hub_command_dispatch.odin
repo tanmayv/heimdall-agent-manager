@@ -292,6 +292,8 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2}, true
 	case "app_prepare_status":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2, retry_safe = true}, true
+	case "voice_test":
+		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, queued = true, requires_id = true, timeout_ms = contracts.VOICE_TEST_TIMEOUT_MS, cost_units = 2}, true
 	case "app_status":
 		// It probes the run's health checks, so it may take a while.
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 2, retry_safe = true}, true

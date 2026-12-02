@@ -50,3 +50,28 @@ The browser resolves the target, reads the bridge's current `unseal_boot_id`, an
 Send only `{bridge_id, version, sealed}` to the secrets route. The Hub forwards the seal unread and persists only the bridge ID and version after acknowledgement. The bridge checks epoch, provider, route version, its own bridge and boot IDs, timestamp and replay. Each update stages ciphertext in an immutable `<data_dir>/bridge/voice-secrets/<provider_id>/<version>` file with mode `0600` on POSIX. Readers load only the version selected by the Hub, using a held epoch key. A lost reply or failed Hub commit leaves the preceding version usable. Retry with a fresh version and nonce after checking the current binding. Send an empty API key and empty header list to select a version with no credentials. Earlier sealed files are retained on the bridge.
 
 As with provider profiles, bridge binding is enforced by the receiving bridge. It does not cryptographically isolate the payload from another device that holds the same account epoch key. If the execution bridge changes, the target reports `reseal_required` and the user must re-enter credentials on the new target. Previous bridge files are not migrated. Deleting the Hub record prevents further use through the registry but does not delete files on the bridge.
+
+## Test a configured provider
+
+`POST /api/v1/voice/providers/{id}/test` accepts exactly one operation.
+
+| Operation | Request fields | Successful result |
+|---|---|---|
+| `health` | `op` | HTTP status and elapsed milliseconds in `metrics` |
+| `stt` | `op`, `audio_b64` | `text`, optional detected `language`, and `metrics.stt_seconds` |
+| `tts` | `op`, `text` | `audio_b64`, `audio_format: "pcm"`, `sample_rate: 24000`, and duration/character metrics |
+
+Use PCM WAV or Ogg/Opus, encoded with standard base64, for an STT test of up to 10
+seconds and 4 MiB decoded. A TTS test takes up to 300 Unicode characters and
+returns at most 10 seconds of mono little-endian PCM16. A provider failure
+returns `ok: false` and an `error` code, without echoing upstream diagnostic
+text. Invalid requests, authorization failures and unavailable bridge
+connections use the normal HTTP error envelope.
+
+The Hub resolves the current execution bridge for each test. For an app
+location it sends only the run ID, service name and generation as target
+coordinates. The bridge checks its running local session immediately before
+the request. When the bridge reports a stale or missing service before dialing,
+the Hub re-resolves and retries at most once if the endpoint tuple changed.
+The Hub records the last test status and metrics if the provider settings and
+secret version still match. Test audio and transcripts are not saved there.

@@ -2,6 +2,7 @@
 package http
 
 import "core:encoding/json"
+import "core:encoding/base64"
 import "core:fmt"
 import "core:net"
 import "base:runtime"
@@ -15,6 +16,10 @@ import sqlite "odin_test:hub/repository/sqlite"
 import project "odin_test:hub/service/project"
 import bridge_runtime "odin_test:hub/service/bridge_runtime"
 import vault "odin_test:lib/vault"
+import speech "odin_test:lib/speech"
+import fake "odin_test:lib/speech/testengine"
+import httpc "odin_test:lib/httpc"
+import ws "odin_test:lib/ws"
 
 Voice_Fixture :: struct {
 	wire: ^wire_fixture,
@@ -238,4 +243,100 @@ test_voice_registry_relays_only_opaque_secrets :: proc(t: ^testing.T) {
 
 	voice_call(t, &f, "PUT", path, make_provider("Moved", f.wire.bridge_alt))
 	voice_call(t, &f, "PUT", secret_path, body, 409)
+}
+
+@(test)
+test_voice_provider_test_routes_audio_through_execution_bridge :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Voice_Fixture
+	voice_setup(t, &f)
+	defer voice_down(&f)
+
+	engine: fake.Engine
+	if !testing.expect(t, fake.start(&engine, `{"text":"Fixture transcript","language":"en"}`)) do return
+	defer fake.destroy(&engine)
+	bridge_id := f.wire.bridge_pin
+	config := strings.concatenate({`{"name":"Fake","kind":"stt","protocol":"openai-transcriptions","model":"fixture","location":{"kind":"bridge","bridge_id":"`, bridge_id,
+		`","port":`, fmt.tprintf("%d", engine.port), `}}`})
+	row := voice_call(t, &f, "POST", "providers", config, 201)
+	id, ok := row["id"].(json.String)
+	if !testing.expect(t, ok && id != "") do return
+	path := fmt.tprintf("providers/%s/test", id)
+	bad_clip, _ := base64.encode(fake.wav(11), allocator = context.temp_allocator)
+	bad, _ := json.marshal(c.Voice_Test_Input{op = "stt", audio_b64 = bad_clip}, allocator = context.temp_allocator)
+	voice_call(t, &f, "POST", path, string(bad), 400)
+	voice_call(t, &f, "POST", path, `{"op":"tts","text":"wrong provider"}`, 400)
+	voice_call(t, &f, "POST", path, `{"op":"health","address":"injected"}`, 400)
+	good_clip, _ := base64.encode(fake.wav(1), allocator = context.temp_allocator)
+	req, _ := json.marshal(c.Voice_Test_Input{op = "stt", audio_b64 = good_clip}, allocator = context.temp_allocator)
+	voice_call(t, &f, "POST", path, string(req), 404, true)
+
+	registry: project.Bridge_Runtime_Registry
+	f.h.bridges = &registry
+	defer project.bridge_runtime_registry_destroy(&registry)
+	_, _, _ = bridge_runtime.runtime_accept_hello(&registry, bridge_id, bridge_runtime.PROTOCOL_VERSION, "")
+	listener, listen_err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if !testing.expect(t, listen_err == nil) do return
+	defer net.close(listener)
+	endpoint, _ := net.bound_endpoint(listener)
+	client, dial_err := net.dial_tcp(endpoint)
+	if !testing.expect(t, dial_err == nil) do return
+	defer net.close(client)
+	hub, _, accept_err := net.accept_tcp(listener)
+	if !testing.expect(t, accept_err == nil) do return
+	defer net.close(hub)
+	gen := project.bridge_runtime_registry_generation(&registry, bridge_id)
+	project.bridge_runtime_registry_set_command_socket(&registry, bridge_id, hub, gen)
+	defer project.bridge_runtime_registry_mark_offline(&registry, bridge_id, gen)
+
+	job := Voice_Relay_Job{fixture = &f, path = path, body = string(req)}
+	worker := thread.create_and_start_with_data(&job, proc(data: rawptr) {
+		context.allocator = context.temp_allocator
+		j := (^Voice_Relay_Job)(data)
+		resp := voice_send(j.fixture, "POST", j.path, j.body)
+		j.status = resp.status
+		j.response = strings.clone(resp.body, runtime.default_allocator())
+	})
+	reader := bridge_ws_reader_make(client)
+	defer bridge_ws_reader_destroy(&reader)
+	chunks := make([dynamic]ws.Chunk_Reassembly, context.temp_allocator)
+	defer ws.chunk_reassemblies_free(&chunks)
+	frame := ""
+	for frame == "" {
+		wire, received, _ := bridge_ws_read_frame(&reader, 5*time.Second)
+		if !received do break
+		if !ws.frame_is_chunk(wire) {
+			frame = wire
+			break
+		}
+		assembled, complete, valid := ws.reassemble_chunk(&chunks, wire)
+		if !testing.expect(t, valid) do break
+		if complete do frame = assembled
+	}
+	got := frame != ""
+	replied := false
+	if testing.expect(t, got, "provider test reached its execution bridge") {
+		command: c.Voice_Test_Command
+		if testing.expect(t, json.unmarshal_string(frame, &command, allocator = context.temp_allocator) == nil) {
+			testing.expect_value(t, command.type, "voice_test")
+			testing.expect_value(t, command.provider_id, string(id))
+			testing.expect_value(t, command.config.location.port, engine.port)
+			testing.expect_value(t, command.config.location.bridge_id, bridge_id)
+			url, _ := httpc.url_from_parts("http", "127.0.0.1", command.config.location.port)
+			result := speech.run_provider_test({config = command.config, url = url}, command)
+			result_bytes, _ := json.marshal(result, allocator = context.temp_allocator)
+			replied = bridge_runtime.runtime_command_result_for_connection(&registry, bridge_id, gen, command.command_id, string(result_bytes))
+		}
+	}
+	if !testing.expect(t, replied) do project.bridge_runtime_registry_mark_offline(&registry, bridge_id, gen)
+	thread.join(worker)
+	thread.destroy(worker)
+	defer delete(job.response, runtime.default_allocator())
+	testing.expectf(t, job.status == 200, "%d %s", job.status, job.response)
+	testing.expect(t, strings.contains(job.response, "Fixture transcript") && strings.contains(job.response, "stt_seconds"))
+	fake.stop(&engine)
+	testing.expect(t, strings.has_prefix(engine.request, "POST /v1/audio/transcriptions "))
+	saved := voice_send(&f, "GET", fmt.tprintf("providers/%s", id), "")
+	testing.expect(t, strings.contains(saved.body, "last_test") && strings.contains(saved.body, "stt_seconds"))
+	testing.expect(t, !strings.contains(saved.body, "Fixture transcript") && !strings.contains(saved.body, "audio_b64"))
 }

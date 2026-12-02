@@ -3,6 +3,7 @@ package http
 
 import "base:runtime"
 import base64 "core:encoding/base64"
+import "core:encoding/json"
 import "core:fmt"
 import "core:net"
 import "core:strings"
@@ -15,6 +16,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import apps "odin_test:hub/service/apps"
+import bridge_runtime "odin_test:hub/service/bridge_runtime"
 import auth_service "odin_test:hub/service/auth"
 import project_service "odin_test:hub/service/project"
 import shells "odin_test:hub/service/shell_session"
@@ -1055,4 +1057,92 @@ test_unicode_space_cookies :: proc(t: ^testing.T) {
 	testing.expect_value(t, _preview_filter_cookie_header("\t __Host-heimdall_session=x;\t__Host-heimdall_app =y; a=1"), "a=1")
 	opened, _ := sent(&g, "tunnel_open")
 	testing.expect_value(t, opened, 0)
+}
+
+@(test)
+test_voice_provider_test_re_resolves_app_and_omits_projected_port :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	g: Gate
+	open_gate(t, &g)
+	defer close_gate(&g)
+	g.repos.bridges = g.wire.br_repo
+	g.repos.voice = sqlite.new_voice_repository(&g.wire.conn)
+	registry: project_service.Bridge_Runtime_Registry
+	defer project_service.bridge_runtime_registry_destroy(&registry)
+	handlers := Voice_Handlers{auth = &g.wire.auth_svc, factory = &g.factory, ids = &g.wire.ids,
+		clock = &g.wire.clock, bridges = &registry}
+	router_add_voice(&g.router, &handlers)
+	req := Request{method = "POST", path = "/api/v1/voice/providers", request_id = "test-voice-app",
+		headers = g.wire.user_headers,
+		body = strings.concatenate({`{"name":"App voice","kind":"tts","protocol":"openai-speech","location":{"kind":"app","app_id":"`,
+			string(g.run.app_id), `","env":"prod","service":"web"}}`})}
+	created := router_dispatch(&g.router, req)
+	if !testing.expectf(t, created.status == 201, "%d %s", created.status, created.body) do return
+	record: struct {data: contracts.Voice_Provider}
+	if !testing.expect(t, json.unmarshal_string(created.body, &record, allocator = context.temp_allocator) == nil && record.data.id != "") do return
+
+	bridge := g.wire.bridge_pin
+	_, _, _ = bridge_runtime.runtime_accept_hello(&registry, bridge, bridge_runtime.PROTOCOL_VERSION, "")
+	listener, le := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if !testing.expect(t, le == nil) do return
+	defer net.close(listener)
+	ep, _ := net.bound_endpoint(listener)
+	client, de := net.dial_tcp(ep)
+	if !testing.expect(t, de == nil) do return
+	defer net.close(client)
+	hub, _, ae := net.accept_tcp(listener)
+	if !testing.expect(t, ae == nil) do return
+	defer net.close(hub)
+	gen := project_service.bridge_runtime_registry_generation(&registry, bridge)
+	project_service.bridge_runtime_registry_set_command_socket(&registry, bridge, hub, gen)
+	defer project_service.bridge_runtime_registry_mark_offline(&registry, bridge, gen)
+	req.path = fmt.tprintf("/api/v1/voice/providers/%s/test", record.data.id)
+	req.body = `{"op":"health"}`
+	Job :: struct { router: ^Router, request: Request, status: int }
+	job := Job{router = &g.router, request = req}
+	worker := thread.create_and_start_with_data(&job, proc(raw: rawptr) {
+		context.allocator = context.temp_allocator
+		job := (^Job)(raw)
+		job.status = router_dispatch(job.router, job.request).status
+	})
+	reader := bridge_ws_reader_make(client)
+	defer bridge_ws_reader_destroy(&reader)
+	replied := false
+	first_id := ""
+	for expected in 1..=2 {
+		frame, got, _ := bridge_ws_read_frame(&reader, 5*time.Second)
+		if !testing.expect(t, got) do break
+		cmd: contracts.Voice_Test_Command
+		e := json.unmarshal_string(frame, &cmd, allocator = context.temp_allocator)
+		app, app_ok := cmd.app.?
+		if !testing.expect(t, e == nil && app_ok && cmd.type == "voice_test") do break
+		testing.expect_value(t, app.run_id, string(g.run.run_id))
+		testing.expect_value(t, app.service, "web")
+		testing.expect_value(t, app.generation, i64(expected))
+		testing.expect_value(t, cmd.config.location.port, 0)
+		if expected == 1 {
+			first_id = cmd.command_id
+			// Advance the real app projection before returning a stale-generation
+			// error, as if the bridge observed a restart after the first resolve.
+			uow, began, _ := iface.unit_of_work_begin(&g.factory)
+			if !testing.expect(t, began) do break
+			g.process.generation = 2
+			r := &uow.repos.apps
+			clean(t, r.process_update(r.ctx, g.process))
+			clean(t, r.endpoint_put(r.ctx, {"p1", "run1", g.owner, "web", g.run.bridge_id, .HTTP, 4999, 2, "2026-12-01T10:00:01Z", .Ready}))
+			clean(t, voice_commit(&uow))
+			iface.unit_of_work_rollback(&uow)
+		} else {
+			testing.expect(t, cmd.command_id != first_id)
+		}
+		res := contracts.Voice_Test_Result{type = "voice_test_result", command_id = cmd.command_id,
+			ok = expected == 2, error = contracts.APP_STREAM_REASON_STALE_GENERATION if expected == 1 else ""}
+		body, _ := json.marshal(res, allocator = context.temp_allocator)
+		replied = bridge_runtime.runtime_command_result_for_connection(&registry, bridge, gen, cmd.command_id, string(body))
+		if !testing.expect(t, replied) do break
+	}
+	if !replied do project_service.bridge_runtime_registry_mark_offline(&registry, bridge, gen)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, job.status, 200)
 }

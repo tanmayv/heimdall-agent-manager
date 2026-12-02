@@ -1,0 +1,274 @@
+package speech
+
+import "core:encoding/json"
+import "core:strings"
+import "core:sync"
+import "core:time"
+import c "odin_test:contracts"
+import httpc "odin_test:lib/httpc"
+
+Provider :: struct {
+	config: c.Voice_Provider_Config,
+	url: httpc.Url,
+	secrets: c.Voice_Secrets,
+}
+
+Meter :: struct {
+	stt_seconds: f64,
+	tts_chars: int,
+}
+
+Speech_Error :: string
+
+Transcription :: struct {
+	text, language: string,
+}
+
+Settings :: struct {
+	language, voice: string,
+	// Ask an auto-detect engine for verbose metadata on a language probe.
+	// The normal OpenAI transcription uses response_format=json.
+	detect_language: bool,
+	cancel: ^bool,
+}
+
+@(private)
+provider_request :: proc(p: Provider, method: httpc.Method, suffix: []string, cancel: ^bool) -> (httpc.Request, Speech_Error) {
+	cfg := p.config
+	path := make([dynamic]string, context.temp_allocator)
+	base := strings.trim(cfg.base_path, "/")
+	if base != "" {
+		for part in strings.split(base, "/", context.temp_allocator) do if part != "" do append(&path, part)
+	}
+	append(&path, ..suffix)
+	req := httpc.Request{method = method, url = p.url, path = path[:], cancel = cancel,
+		connect_timeout_ms = cfg.connect_timeout_ms, timeout_ms = cfg.request_timeout_ms,
+		tls_skip_verify = !cfg.tls_verify, tls_ca_pem = cfg.ca_pem}
+	headers := make([dynamic]httpc.Header, context.temp_allocator)
+	for h in cfg.headers {
+		value := h.value
+		if h.secret {
+			found := false
+			for secret in p.secrets.secret_headers {
+				if strings.equal_fold(secret.name, h.name) {
+					value, found = secret.value, true
+					break
+				}
+			}
+			if !found do return {}, "voice_credentials_missing"
+		}
+		if strings.equal_fold(h.name, "Content-Type") do continue // adapter sets it
+		append(&headers, httpc.Header{h.name, value})
+	}
+	if key := p.secrets.api_key; key != "" {
+		name, value := "", key
+		switch cfg.auth_style {
+		case "bearer": name, value = "Authorization", strings.concatenate({"Bearer ", key}, context.temp_allocator)
+		case "header": name = cfg.auth_name
+		case "query":
+			req.query = make([]httpc.Query_Param, 1, context.temp_allocator)
+			req.query[0] = {cfg.auth_name, key}
+		}
+		if name != "" {
+			for h in headers do if strings.equal_fold(h.name, name) do return {}, "voice_duplicate_auth_header"
+			append(&headers, httpc.Header{name, value})
+		}
+	}
+	req.headers = headers[:]
+	return req, ""
+}
+
+// Even for failed HTTP responses, never forward provider text or CURLOPT's
+// diagnostic string, which can contain credential-bearing URLs.
+@(private)
+result_error :: proc(status: int, err: httpc.Error) -> Speech_Error {
+	if err != .None do return Speech_Error(httpc.error_string(err))
+	if !httpc.ok_status(status) do return "voice_provider_http_error"
+	return ""
+}
+
+health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, err: Speech_Error) {
+	req, re := provider_request(p, .GET, {"models"}, cancel)
+	if re != "" do return 0, re
+	req.max_response_bytes = 1024*1024
+	models: json.Object
+	meta, err_http := httpc.send_json(req, &models, context.temp_allocator)
+	if e := result_error(meta.status, err_http); e != "" do return meta.status, e
+	if _, ok := models["data"].(json.Array); !ok do return meta.status, "voice_invalid_model_listing"
+	return meta.status, ""
+}
+
+// OpenAI file STT collects a single utterance. Callers own the input buffer and
+// the cancellation flag. An unset/auto language leaves detection to the engine.
+transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seconds: f64 = 600) -> (Transcription, Meter, Speech_Error) {
+	if p.config.protocol != "openai-transcriptions" do return {}, {}, "voice_unsupported_protocol"
+	if len(audio) > 25*1024*1024 do return {}, {}, "voice_invalid_audio"
+	format, duration := audio_info(audio)
+	if format == .Unknown || duration > max_seconds do return {}, {}, "voice_invalid_audio"
+	req, err := provider_request(p, .POST, {"audio", "transcriptions"}, settings.cancel)
+	if err != "" do return {}, {}, err
+	req.max_response_bytes = 256*1024
+	filename, content_type := "clip.wav", "audio/wav"
+	if format == .Ogg_Opus do filename, content_type = "clip.ogg", "audio/ogg"
+	parts := make([dynamic]httpc.Multipart_Part, context.temp_allocator)
+	append(&parts, httpc.Multipart_Part{name = "file", filename = filename, content_type = content_type, value = audio})
+	add_field :: proc(parts: ^[dynamic]httpc.Multipart_Part, name, value: string) {
+		append(parts, httpc.Multipart_Part{name = name, value = transmute([]byte)value})
+	}
+	add_field(&parts, "model", p.config.model)
+	language := stt_language(settings.language, p.config.language)
+	add_field(&parts, "response_format", "verbose_json" if settings.detect_language && language == "" else "json")
+	if language != "" do add_field(&parts, "language", language)
+	if p.config.extra_json != "" {
+		fields, ok := extra_fields(p.config.extra_json)
+		if !ok do return {}, {}, "voice_invalid_extra_fields"
+		for name, value in fields {
+			switch name {
+			case "file", "model", "response_format", "language": continue
+			}
+			if str, ok := value.(json.String); ok {
+				add_field(&parts, name, string(str))
+			} else {
+				bytes, err := json.marshal(value, allocator = context.temp_allocator)
+				if err != nil do return {}, {}, "voice_invalid_extra_fields"
+				add_field(&parts, name, string(bytes))
+			}
+		}
+	}
+	req.body = httpc.multipart_body(parts[:])
+	result: Transcription
+	meta, he := httpc.send_json(req, &result, context.temp_allocator)
+	if e := result_error(meta.status, he); e != "" do return {}, {}, e
+	return result, Meter{stt_seconds = duration}, ""
+}
+
+File_Transcription :: struct {
+	provider: Provider,
+	settings: Settings,
+	audio: [dynamic]byte,
+}
+
+stt_open :: proc(p: Provider, settings: Settings = {}, allocator := context.allocator) -> File_Transcription {
+	return {p, settings, make([dynamic]byte, allocator)}
+}
+
+stt_write :: proc(stt: ^File_Transcription, data: []byte) -> bool {
+	if cancelled(stt.settings.cancel) || len(data) > 25*1024*1024-len(stt.audio) do return false
+	append(&stt.audio, ..data)
+	return true
+}
+
+stt_finish :: proc(stt: ^File_Transcription, max_seconds: f64 = 600) -> (Transcription, Meter, Speech_Error) {
+	return transcribe(stt.provider, stt.audio[:], stt.settings, max_seconds)
+}
+
+stt_destroy :: proc(stt: ^File_Transcription) {
+	delete(stt.audio)
+	stt^ = {}
+}
+
+cancel :: proc(flag: ^bool) {
+	if flag != nil do sync.atomic_store(flag, true)
+}
+
+@(private)
+cancelled :: proc(flag: ^bool) -> bool {
+	return flag != nil && sync.atomic_load(flag)
+}
+
+@(private)
+extra_fields :: proc(document: string) -> (json.Object, bool) {
+	value, err := json.parse_string(document, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	fields, ok := value.(json.Object)
+	return fields, ok && err == .None
+}
+
+Synthesis_Format :: enum { PCM, Opus }
+
+Synthesis :: struct {
+	audio: []byte, // temp allocated; empty in streaming mode
+	first_audio_ms, duration_s: f64,
+}
+
+speak :: proc(p: Provider, text: string, settings: Settings = {}, format: Synthesis_Format = .PCM,
+              consume: httpc.Body_Consumer = nil, userdata: rawptr = nil) -> (Synthesis, Meter, Speech_Error) {
+	if p.config.protocol != "openai-speech" do return {}, {}, "voice_unsupported_protocol"
+	req, err := provider_request(p, .POST, {"audio", "speech"}, settings.cancel)
+	if err != "" do return {}, {}, err
+	req.max_response_bytes = 8*1024*1024
+	fields := make(json.Object, context.temp_allocator)
+	if p.config.extra_json != "" {
+		obj, ok := extra_fields(p.config.extra_json)
+		if !ok do return {}, {}, "voice_invalid_extra_fields"
+		fields = obj
+	}
+	fields["model"] = json.String(p.config.model)
+	fields["input"] = json.String(text)
+	fields["voice"] = json.String(settings.voice if settings.voice != "" else p.config.voice)
+	fields["response_format"] = json.String("pcm" if format == .PCM else "opus")
+	fields["speed"] = json.Float(p.config.speed)
+	req.body = httpc.json_body(fields)
+	meter := Meter{tts_chars = char_count(text)}
+	result: Synthesis
+	start := time.tick_now()
+	if consume == nil {
+		resp, he := httpc.send(req, context.temp_allocator)
+		if e := result_error(resp.status, he); e != "" do return {}, {}, e
+		result.audio = resp.body
+		if len(result.audio) == 0 do return {}, {}, "voice_empty_audio"
+		if format == .PCM {
+			if len(result.audio)%2 != 0 do return {}, {}, "voice_incomplete_pcm_sample"
+			result.duration_s = f64(len(result.audio))/48000
+		} else {
+			audio_format, seconds := audio_info(result.audio)
+			if audio_format != .Ogg_Opus do return {}, {}, "voice_invalid_opus"
+			result.duration_s = seconds
+		}
+	} else {
+		Stream :: struct {
+			out: ^Synthesis,
+			start: time.Tick,
+			started: bool,
+			consume: httpc.Body_Consumer,
+			userdata: rawptr,
+			settings_cancel: ^bool,
+			pcm, pending: bool,
+			carry: byte,
+			played_bytes: int,
+		}
+		deliver :: proc(s: ^Stream, bytes: []byte) -> bool {
+			if cancelled(s.settings_cancel) do return false
+			if len(bytes) == 0 do return true
+			if !s.started {
+				s.started = true
+				s.out.first_audio_ms = time.duration_milliseconds(time.tick_since(s.start))
+			}
+			s.played_bytes += len(bytes)
+			return s.consume(s.userdata, bytes)
+		}
+		stream := Stream{out = &result, start = start, consume = consume, userdata = userdata,
+			settings_cancel = settings.cancel, pcm = format == .PCM}
+		meta, he := httpc.send_stream(req, proc(opaque: rawptr, bytes: []byte) -> bool {
+			s := (^Stream)(opaque)
+			if !s.pcm do return deliver(s, bytes)
+			// HTTP chunk boundaries have no relationship to PCM samples.
+			i := 0
+			if s.pending {
+				pair := [2]byte{s.carry, bytes[0]}
+				s.pending = false
+				if !deliver(s, pair[:]) do return false
+				i = 1
+			}
+			end := len(bytes) - (len(bytes)-i)%2
+			if end < len(bytes) {
+				s.pending, s.carry = true, bytes[end]
+			}
+			return deliver(s, bytes[i:end])
+		}, &stream)
+		if stream.pcm do result.duration_s = f64(stream.played_bytes)/48000
+		if e := result_error(meta.status, he); e != "" do return result, meter if stream.started else {}, e
+		if stream.pending do return result, meter, "voice_incomplete_pcm_sample"
+		if !stream.started do return {}, {}, "voice_empty_audio"
+	}
+	return result, meter, ""
+}
