@@ -116,19 +116,30 @@ bridge_update_stop_confirm :: proc(
 	}
 }
 
-// bridge_update_stop_frame_json builds the report frame (caller owns it).
+// The wire form of one report; the Hub unmarshals it as Bridge_Update_Stop_Report.
+Bridge_Update_Stop_Frame :: struct {
+	type:              string `json:"type"`,
+	agent_instance_id: string `json:"agent_instance_id"`,
+	launch_epoch:      string `json:"launch_epoch"`,
+	run_count:         int    `json:"run_count"`,
+	pid:               i32    `json:"pid"`,
+	reason:            string `json:"reason"`,
+}
+
+// bridge_update_stop_frame_json marshals the report frame (caller owns it;
+// "" if it cannot be marshalled).
 bridge_update_stop_frame_json :: proc(a: Bridge_Update_Stopped_Agent) -> string {
-	b := strings.builder_make()
-	strings.write_string(&b, `{"type":"`)
-	strings.write_string(&b, contracts.BRIDGE_AGENT_UPDATE_STOPPED_FRAME_TYPE)
-	strings.write_string(&b, `","agent_instance_id":"`)
-	contracts.write_json_string(&b, a.agent_instance_id)
-	strings.write_string(&b, `","launch_epoch":"`)
-	contracts.write_json_string(&b, a.launch_epoch)
-	fmt.sbprintf(&b, `","run_count":%d,"pid":%d,"reason":"`, a.run_count, a.pid)
-	strings.write_string(&b, contracts.BRIDGE_UPDATE_STOPPED_REASON)
-	strings.write_string(&b, `"}`)
-	return strings.to_string(b)
+	frame := Bridge_Update_Stop_Frame{
+		type              = contracts.BRIDGE_AGENT_UPDATE_STOPPED_FRAME_TYPE,
+		agent_instance_id = a.agent_instance_id,
+		launch_epoch      = a.launch_epoch,
+		run_count         = a.run_count,
+		pid               = a.pid,
+		reason            = contracts.BRIDGE_UPDATE_STOPPED_REASON,
+	}
+	data, err := json.marshal(frame)
+	if err != nil do return ""
+	return string(data)
 }
 
 // Caller owns the result.
@@ -149,6 +160,7 @@ bridge_update_stop_outbox_write :: proc(data_dir: string, agents: []Bridge_Updat
 	for a in agents {
 		frame := bridge_update_stop_frame_json(a)
 		defer delete(frame)
+		if frame == "" do continue
 		payload, merr := json.marshal(Bridge_Update_Stop_Envelope{enqueued_at_ms = now_ms, event = frame}, allocator = context.temp_allocator)
 		if merr != nil do continue
 		// The shell outbox's name sanitizer: an instance id is wire data and must
@@ -173,7 +185,8 @@ bridge_update_stop_outbox_write :: proc(data_dir: string, agents: []Bridge_Updat
 // bridge_update_stop_outbox_drain sends every persisted report and removes each
 // file once its frame is on the socket. A failed send leaves the rest for the
 // next connection. Expired or corrupt files are dropped.
-bridge_update_stop_outbox_drain :: proc(data_dir: string, now_ms: i64, send: proc(frame: string) -> bool) -> (sent: int, ok: bool) {
+// user is passed through to send unchanged (the runtime loop passes its conn).
+bridge_update_stop_outbox_drain :: proc(data_dir: string, now_ms: i64, send: proc(frame: string, user: rawptr) -> bool, user: rawptr) -> (sent: int, ok: bool) {
 	sync.mutex_lock(&bridge_update_stop_outbox_mu)
 	defer sync.mutex_unlock(&bridge_update_stop_outbox_mu)
 	dir := bridge_update_stop_outbox_dir(data_dir)
@@ -197,7 +210,7 @@ bridge_update_stop_outbox_drain :: proc(data_dir: string, now_ms: i64, send: pro
 			_ = os.remove(path)
 			continue
 		}
-		if !send(envelope.event) do return sent, false
+		if !send(envelope.event, user) do return sent, false
 		_ = os.remove(path)
 		sent += 1
 	}
@@ -255,11 +268,8 @@ bridge_update_stop_outbox_restore :: proc() {
 }
 
 @(private = "file")
-bridge_update_stop_drain_conn: ^ws.Connection
-
-@(private = "file")
-bridge_update_stop_send_on_conn :: proc(frame: string) -> bool {
-	return bridge_hub_send(bridge_update_stop_drain_conn, frame)
+bridge_update_stop_send_on_conn :: proc(frame: string, user: rawptr) -> bool {
+	return bridge_hub_send((^ws.Connection)(user), frame)
 }
 
 // bridge_update_stop_drain_outgoing runs on the Hub runtime loop (it owns conn).
@@ -268,9 +278,7 @@ bridge_update_stop_drain_outgoing :: proc(conn: ^ws.Connection) {
 	sync.atomic_store(&bridge_update_stop_outbox_pending, false)
 	data_dir := bridge_shell_data_dir()
 	defer delete(data_dir)
-	bridge_update_stop_drain_conn = conn
-	defer bridge_update_stop_drain_conn = nil
-	sent, ok := bridge_update_stop_outbox_drain(data_dir, bridge_now_unix_ms(), bridge_update_stop_send_on_conn)
+	sent, ok := bridge_update_stop_outbox_drain(data_dir, bridge_now_unix_ms(), bridge_update_stop_send_on_conn, conn)
 	if sent > 0 do fmt.println("bridge update: sent", sent, "stopped-agent report(s) to the hub")
 	if !ok {
 		sync.atomic_store(&bridge_update_stop_outbox_pending, true)

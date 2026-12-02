@@ -52,23 +52,22 @@ stop_ok :: proc(socket: string) -> (bool, string) { return true, "" }
 @(private = "file")
 stop_aborted :: proc(socket: string) -> (bool, string) { return false, "pid 1 serving x is not ham-pty-host; update aborted before restart" }
 
+// Each test owns its capture list and passes it as the drain's user pointer,
+// so tests running on parallel threads share nothing.
 @(private = "file")
-captured_frames: [dynamic]string
-
-@(private = "file")
-capture_send :: proc(frame: string) -> bool {
-	append(&captured_frames, strings.clone(frame))
+capture_send :: proc(frame: string, user: rawptr) -> bool {
+	frames := (^[dynamic]string)(user)
+	append(frames, strings.clone(frame))
 	return true
 }
 
 @(private = "file")
-refuse_send :: proc(frame: string) -> bool { return false }
+refuse_send :: proc(frame: string, user: rawptr) -> bool { return false }
 
 @(private = "file")
-captured_frames_reset :: proc() {
-	for f in captured_frames do delete(f)
-	delete(captured_frames)
-	captured_frames = nil
+captured_frames_delete :: proc(frames: ^[dynamic]string) {
+	for f in frames do delete(f)
+	delete(frames^)
 }
 
 @(private = "file")
@@ -111,8 +110,9 @@ test_update_stop_reports_only_verified_gone_agents_and_survives_restart :: proc(
 	testing.expect_value(t, outbox_file_count(data_dir), 1)
 
 	// A restart keeps nothing in memory; draining reads the disk only.
-	defer captured_frames_reset()
-	sent, drained := bridge_update_stop_outbox_drain(data_dir, bridge_now_unix_ms(), capture_send)
+	captured_frames: [dynamic]string
+	defer captured_frames_delete(&captured_frames)
+	sent, drained := bridge_update_stop_outbox_drain(data_dir, bridge_now_unix_ms(), capture_send, &captured_frames)
 	testing.expect(t, drained)
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, len(captured_frames), 1)
@@ -162,16 +162,18 @@ test_update_stop_failed_send_keeps_the_report_for_the_next_connection :: proc(t:
 	// A wire id cannot name a file outside the outbox.
 	testing.expect_value(t, outbox_file_count(data_dir), 2)
 
-	sent, drained := bridge_update_stop_outbox_drain(data_dir, bridge_now_unix_ms(), refuse_send)
+	sent, drained := bridge_update_stop_outbox_drain(data_dir, bridge_now_unix_ms(), refuse_send, nil)
 	testing.expect(t, !drained)
 	testing.expect_value(t, sent, 0)
 	testing.expect_value(t, outbox_file_count(data_dir), 2)
 
 	// Past the retention bound an undeliverable report is dropped, not resent forever.
 	far_future := bridge_now_unix_ms() + BRIDGE_UPDATE_STOP_OUTBOX_MAX_AGE_MS + 60_000
-	defer captured_frames_reset()
-	sent, drained = bridge_update_stop_outbox_drain(data_dir, far_future, capture_send)
+	captured_frames: [dynamic]string
+	defer captured_frames_delete(&captured_frames)
+	sent, drained = bridge_update_stop_outbox_drain(data_dir, far_future, capture_send, &captured_frames)
 	testing.expect(t, drained)
 	testing.expect_value(t, sent, 0)
+	testing.expect_value(t, len(captured_frames), 0)
 	testing.expect_value(t, outbox_file_count(data_dir), 0)
 }
