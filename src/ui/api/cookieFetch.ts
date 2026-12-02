@@ -73,6 +73,49 @@ export async function errorFromResponse(res: Response): Promise<ApiError> {
   return error;
 }
 
+// Q0 section 9: a 429 from the hub is a RATE refusal (the request was refused before
+// any work and waiting helps). It names the wait in `error.retry_after_ms` (also in
+// `error.details`) and in `Retry-After`. The helpers below retry such a refusal quietly
+// when the wait is short, so a momentary burst never surfaces as an error; a long wait,
+// a third refusal or a 429 without a hint is returned to the caller as before. A 402
+// `plan_limit_reached` is a cap, not a rate: never retried, announced as today.
+export const RATE_LIMIT_MAX_RETRIES = 2;
+export const RATE_LIMIT_MAX_QUIET_WAIT_MS = 5000;
+
+// rateLimitRetryDelayMs reads the wait a 429 asks for, or undefined when it names none.
+export async function rateLimitRetryDelayMs(res: Response): Promise<number | undefined> {
+  if (res.status !== 429) return undefined;
+  try {
+    const body = await res.clone().json();
+    const ms = body?.error?.retry_after_ms ?? body?.error?.details?.retry_after_ms;
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) return ms;
+  } catch { /* not JSON: fall back to the header */ }
+  const header = res.headers?.get?.('Retry-After')?.trim();
+  if (header && /^[0-9]{1,6}$/.test(header)) return Number(header) * 1000;
+  return undefined;
+}
+
+function waitFor(ms: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new DOMException('Aborted', 'AbortError')); return; }
+    const onAbort = () => { clearTimeout(timer); reject(signal!.reason ?? new DOMException('Aborted', 'AbortError')); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+// fetchHonouringRateLimit is fetch with the bounded quiet retry above. A keepalive
+// request (sent while the page unloads) is not retried.
+export async function fetchHonouringRateLimit(url: string, init: RequestInit): Promise<Response> {
+  for (let attempt = 0; ; attempt += 1) {
+    const res = await fetch(url, init);
+    if (res.status !== 429 || attempt >= RATE_LIMIT_MAX_RETRIES || init.keepalive) return res;
+    const delay = await rateLimitRetryDelayMs(res);
+    if (delay === undefined || delay > RATE_LIMIT_MAX_QUIET_WAIT_MS) return res;
+    await waitFor(delay, init.signal);
+  }
+}
+
 // `withApiBase` is the identity in every normal build; it only does something in a
 // preview build, where the app is served under a path prefix (see apiBase.ts).
 export function apiUrl(path: string): string {
@@ -85,7 +128,7 @@ export function apiUrl(path: string): string {
 // `init` carries an optional AbortSignal so a caller can bound a request that stalls.
 export async function cookieJsonFetch(path: string, init?: RequestInit): Promise<any> {
   guardDesktopUpdateRequest(init?.method);
-  const res = await fetch(apiUrl(path), { ...init, credentials: 'include' });
+  const res = await fetchHonouringRateLimit(apiUrl(path), { ...init, credentials: 'include' });
   if (!res.ok) throw await errorFromResponse(res);
   let rawText: string;
   try {
@@ -110,7 +153,7 @@ export async function cookieJsonFetch(path: string, init?: RequestInit): Promise
 // `useInfiniteList` hands each fetch a signal it expects to be honoured.
 export async function cookieJsonFetchEnvelope(path: string, init?: RequestInit): Promise<any> {
   guardDesktopUpdateRequest(init?.method);
-  const res = await fetch(apiUrl(path), { ...init, credentials: 'include' });
+  const res = await fetchHonouringRateLimit(apiUrl(path), { ...init, credentials: 'include' });
   if (!res.ok) throw await errorFromResponse(res);
   return res.json();
 }
@@ -121,7 +164,7 @@ const KEEPALIVE_MAX_CHARS = 16_000;
 export async function cookieMutation(path: string, method: string = 'POST', data?: any, { keepalive = false }: { keepalive?: boolean } = {}): Promise<any> {
   guardDesktopUpdateRequest(method);
   const body = data ? JSON.stringify(data) : undefined;
-  const res = await fetch(apiUrl(path), {
+  const res = await fetchHonouringRateLimit(apiUrl(path), {
     method,
     headers: { 'Content-Type': 'application/json' },
     body,

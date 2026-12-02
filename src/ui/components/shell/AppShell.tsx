@@ -1656,7 +1656,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
       ? decodeSegment(routePath.split('/')[2] || '')
       : '';
   }
-  const { status: wsStatus, connected: wsConnected } = useUserWebSocket(wsCtxRef);
+  const { status: wsStatus, connected: wsConnected } = useUserWebSocket(wsCtxRef, user?.user_id);
 
   // UI-13: viewport-aware shell. On mobile the sidebar is an off-canvas drawer
   // (toggled), main is full-width, and a bottom tab bar replaces sidebar chrome.

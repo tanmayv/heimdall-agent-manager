@@ -10,6 +10,11 @@
 //   resource_changed is NOT a gap signal.)
 // - `{type:"resync_required", reason}` replaces an event the hub could not deliver.
 // - Close 1013: the hub has no free slot; retry later.
+// - Close 1013 may carry a retry hint in its reason, e.g. `budget ws.user retry_ms=5000`
+//   (Q0 section 9): the next attempt waits at least that long.
+// - Close 4409: this socket was replaced by a newer one of the same user (the hub evicts
+//   the owner's oldest event socket at the per-user cap). Do not reconnect until the user
+//   focuses the app again, or two old tabs would evict each other in a loop.
 // - Close 4401/4403: post-upgrade auth revoked (reserved: the hub does not send these
 //   yet, because cookie/proxy auth cannot be re-checked from the socket).
 //
@@ -23,6 +28,7 @@ export const USER_WS_RESYNC_EVENT = 'heimdall:user-ws-resync';
 export const USER_WS_CLOSE_TRY_AGAIN_LATER = 1013;
 export const USER_WS_CLOSE_UNAUTHENTICATED = 4401;
 export const USER_WS_CLOSE_FORBIDDEN = 4403;
+export const USER_WS_CLOSE_REPLACED = 4409;
 
 export type StreamVerdict = { deliver: boolean; resync: UserWsResyncReason | null };
 
@@ -137,7 +143,7 @@ export function reconnectDelayMs(failures: number, random: () => number = Math.r
   return Math.round(half + random() * half);
 }
 
-export type CloseClass = 'auth' | 'forbidden' | 'transient' | 'unknown';
+export type CloseClass = 'auth' | 'forbidden' | 'replaced' | 'transient' | 'unknown';
 
 // classifyClose names what a close code says on its own. A browser cannot see the HTTP
 // status of a refused upgrade (it surfaces as 1006), so 'unknown' before ready means
@@ -145,8 +151,22 @@ export type CloseClass = 'auth' | 'forbidden' | 'transient' | 'unknown';
 export function classifyClose(code: number | undefined): CloseClass {
   if (code === USER_WS_CLOSE_UNAUTHENTICATED) return 'auth';
   if (code === USER_WS_CLOSE_FORBIDDEN) return 'forbidden';
+  if (code === USER_WS_CLOSE_REPLACED) return 'replaced';
   if (code === USER_WS_CLOSE_TRY_AGAIN_LATER || code === 1001 || code === 1012) return 'transient';
   return 'unknown';
+}
+
+// A server hint longer than this is treated as this long: a bad value must not park the
+// socket for hours (the failure bound and focus/online resume still apply).
+export const MAX_RETRY_HINT_MS = 5 * 60 * 1000;
+
+// retryHintMs reads the wait a close reason asks for: `retry_ms=<n>` (Q0 section 9) or
+// `retry_after_ms=<n>` (the name the HTTP refusal body uses). Undefined when absent.
+export function retryHintMs(reason: unknown): number | undefined {
+  if (typeof reason !== 'string' || !reason) return undefined;
+  const m = /(?:^|[\s,;])retry(?:_after)?_ms=([0-9]{1,9})(?![0-9])/.exec(reason);
+  if (!m) return undefined;
+  return Math.min(MAX_RETRY_HINT_MS, Number(m[1]));
 }
 
 export type AuthProbeResult = 'ok' | 'unauthenticated' | 'forbidden' | 'unavailable';
