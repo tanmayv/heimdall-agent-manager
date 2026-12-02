@@ -1,32 +1,17 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useDispatch } from 'react-redux';
-import { ApiError, apiUrl, cookieJsonFetch, cookieMutation, errorFromResponse, queryErrorStatus } from '../../api/cookieFetch';
+import { ApiError, cookieMutation } from '../../api/cookieFetch';
 import { chatEndpoints, useFetchConversationMessagesQuery } from '../../api/endpoints/chats';
-import { heimdallApi } from '../../api/heimdallApi';
 import { authenticatedStreamUrl } from '../../api/userStreamUrl';
 import { getExpectedUserGeneration, getExpectedUserId } from '../../utils/expectedUser';
 import { prepareChatWriteIntent } from '../../utils/chatWriteIntent';
 import { buildConversationHash } from '../../utils/conversationUrl';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
-import { CallManager, EMPTY_CALL, type CallFocus, type CallSnapshot, type VoiceProfile } from '../../services/voice/CallManager';
+import { CallManager, EMPTY_CALL, type CallFocus, type CallSnapshot } from '../../services/voice/CallManager';
 import { observeAssistantOutput, durableReplyObservation } from '../../services/voice/assistantObservation';
 import { openCapture, openPlayback } from '../../services/voice/browserAudio';
 import { encodeOggOpus, supportsOggOpus } from '../../services/voice/oggOpus';
 
-const callApi = heimdallApi.injectEndpoints({
-  endpoints: build => ({
-    voiceCallProfile: build.query<VoiceProfile | null, void>({
-      async queryFn() {
-        try { return { data: await cookieJsonFetch('/voice/profile') }; }
-        catch (error) {
-          if (queryErrorStatus(error) === 404) return { data: null };
-          return { error: { status: 'CUSTOM_ERROR', error: 'Could not load your voice profile.' } };
-        }
-      },
-    }),
-  }),
-});
-export const useVoiceCallProfile = callApi.useVoiceCallProfileQuery;
 
 function deviceId() {
   const key = 'heimdall-voice-device';

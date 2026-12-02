@@ -316,3 +316,29 @@ test('backgrounding aborts an in-flight attachment and its late socket cannot re
   assert.equal(captures, 1);
   assert.equal(manager.snapshot().active?.state, 'listening');
 });
+
+test('a call that exhausts the device-loss grace cannot reconnect on foreground', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  let attachments = 0;
+  const manager = new CallManager({
+    deviceId: 'tab',
+    async acquire() {
+      return { conflict: false, focus: { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' } };
+    },
+    async connect() { attachments++; return { close() {} } as WebSocket; },
+    playback: playbackStub,
+    async supportsOpus() { return false; },
+  } as CallEnvironment);
+  t.after(() => manager.destroy());
+  await manager.start(target, profile);
+  manager.setForeground(false);
+  t.mock.timers.tick(119_999);
+  assert.equal(manager.snapshot().active?.state, 'paused');
+  assert.equal(attachments, 1);
+  t.mock.timers.tick(1);
+  manager.setForeground(true);
+  await Promise.resolve();
+  assert.equal(manager.snapshot().active, undefined);
+  assert.match(manager.snapshot().error?.text ?? '', /could not reconnect/);
+  assert.equal(attachments, 1);
+});

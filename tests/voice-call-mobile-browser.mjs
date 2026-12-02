@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { createServer } from 'vite';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
-const server = await createServer({ server: { port: 0, host: '127.0.0.1', hmr: false }, clearScreen: false });
-await server.listen();
-const origin = 'http://127.0.0.1:' + server.httpServer.address().port;
-let browser;
+const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voice-mobile-browser-'));
+let browser, server;
 try {
+  server = await createServer({ cacheDir, server: { port: 0, host: '127.0.0.1', hmr: false }, clearScreen: false });
+  await server.listen();
+  const origin = 'http://127.0.0.1:' + server.httpServer.address().port;
   browser = await chromium.launch({
     executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true,
     args: ['--no-sandbox', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
@@ -24,6 +28,15 @@ try {
       // Force capability absence on the iOS-shaped fixture. Android will
       // advertise support then hit a runtime encoder failure in the fake.
       if (navigator.userAgent.includes('iPhone')) Object.defineProperty(window, 'AudioEncoder', { value: undefined });
+      const resume = AudioContext.prototype.resume;
+      AudioContext.prototype.resume = function () {
+        if (window.requireResumeTap) {
+          window.requireResumeTap = false;
+          window.resumeTapRequired = true;
+          return Promise.reject(new DOMException('Resume requires a tap', 'NotAllowedError'));
+        }
+        return resume.call(this);
+      };
       window.wakeEvents = [];
       Object.defineProperty(navigator, 'wakeLock', { value: {
         async request(type) {
@@ -87,7 +100,16 @@ try {
     await waitActivity('desktop:capture.close');
     assert.deepEqual(await page.evaluate(() => window.wakeEvents), ['request:screen', 'release']);
     assert.equal(await page.evaluate(() => document.querySelector('audio')?.paused), true);
-    await page.evaluate(() => window.fixture.visibility('visible'));
+    await page.evaluate(requireTap => {
+      window.requireResumeTap = requireTap;
+      window.fixture.visibility('visible');
+    }, scenario === 'queue');
+    if (scenario === 'queue') {
+      await page.waitForFunction(() => window.resumeTapRequired);
+      await phase('Paused');
+      assert.equal(await page.evaluate(() => window.fixture.activity.filter(event => event === 'desktop:capture.open').length), 1);
+      await q('voice-call-resume-btn').tap();
+    }
     await waitActivity('desktop:capture.open', 2);
     await phase('Listening');
     assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'true');
@@ -138,5 +160,6 @@ try {
   }
 } finally {
   await browser?.close();
-  await server.close();
+  await server?.close();
+  await fs.rm(cacheDir, { recursive: true, force: true });
 }

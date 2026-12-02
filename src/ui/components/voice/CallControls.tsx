@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from '@ui';
-import { useCallManager, useCallSnapshot, useVoiceCallProfile } from './CallProvider';
+import { useCallManager, useCallSnapshot } from './CallProvider';
+import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
 import type { CallTarget } from '../../services/voice/CallManager';
 
 const states = { waking: 'Waking', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', paused: 'Paused' };
@@ -14,7 +15,7 @@ export function CallButton({ target, disabledReason }: { target: CallTarget; dis
   const profile = useVoiceCallProfile(undefined, { skip: !manager || Boolean(disabledReason), refetchOnMountOrArgChange: true });
   if (!manager) return null;
   const reason = disabledReason || (active ? 'Hang up the current call first.' : '') ||
-    (profile.isFetching && profile.currentData === undefined ? 'Checking voice settings…' : '') ||
+    (profile.isFetching ? 'Checking voice settings…' : '') ||
     (profile.isError ? 'Voice settings could not be loaded.' : '') ||
     (!profile.currentData ? 'Set up a voice profile in Settings → Voice.' : !profile.currentData.enabled ? 'Voice is off in Settings → Voice.' :
       !profile.currentData.stt_provider_id || !profile.currentData.tts_provider_id ? 'Choose speech providers in Settings → Voice.' : '');
@@ -131,7 +132,7 @@ export function CallConflictDialog() {
   if (!manager || !conflict) return null;
   const sameAgent = conflict.focus.agent_instance_id === conflict.target.agentId;
   const decide = (choice: 'move' | 'replace') => {
-    if (profile.currentData) void manager.start(conflict.target, profile.currentData, choice);
+    if (profile.currentData && !profile.isFetching) void manager.start(conflict.target, profile.currentData, choice);
   };
   return <dialog ref={dialog} aria-labelledby="voice-conflict-title" data-debug-id="voice-conflict-dialog"
       onCancel={event => { event.preventDefault(); manager.dismiss(); }}
@@ -140,9 +141,9 @@ export function CallConflictDialog() {
     <p className="my-3 text-sm text-muted">Moving the call here stops its microphone and playback on the other device.</p>
     <div className="flex flex-wrap justify-end gap-1">
       <button autoFocus type="button" className={button} onClick={manager.dismiss} data-debug-id="voice-conflict-cancel-btn">Cancel</button>
-      {!sameAgent && <button type="button" className={button} disabled={!profile.currentData}
+      {!sameAgent && <button type="button" className={button} disabled={!profile.currentData || profile.isFetching}
         onClick={() => decide('replace')} data-debug-id="voice-conflict-replace-btn">End it and start new</button>}
-      <button type="button" className={button + ' bg-accent text-accent-fg hover:bg-accent/90'} disabled={!profile.currentData}
+      <button type="button" className={button + ' bg-accent text-accent-fg hover:bg-accent/90'} disabled={!profile.currentData || profile.isFetching}
         onClick={() => decide('move')} data-debug-id="voice-conflict-move-btn">Move call here</button>
     </div>
   </dialog>;
