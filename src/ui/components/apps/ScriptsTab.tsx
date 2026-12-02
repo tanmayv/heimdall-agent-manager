@@ -36,7 +36,7 @@ function RunResult({ run, script }: { run: AppRun; script: PackageScript }) {
         <Fact label="Exit code">{typeof run.exit_code === 'number' ? run.exit_code : runIsOpen(run) ? 'Still running' : 'None'}</Fact>
         <Fact label="Duration">{runDuration(run, now)}</Fact>
       </FactList>
-      {run.reason ? <Notice tone={run.status === 'failed' ? 'danger' : 'info'} role="status">{reasonText(run.reason, run.reason_detail)}</Notice> : null}
+      {run.reason ? <Notice tone={run.status === 'failed' ? 'danger' : 'info'} role="status">{reasonText(run.reason, run.reason_detail, nameOf)}</Notice> : null}
       {runIsOpen(run) && !isOnline(run.bridge_id) ? <Notice tone="warning" role="status">{nameOf(run.bridge_id)} is offline. The run goes on when it is back.</Notice> : null}
       <RunOutput key={run.run_id} run={run} process={script.name} label={`Output of ${script.name}`} />
     </div>

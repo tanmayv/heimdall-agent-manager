@@ -30,11 +30,11 @@ Ctl_App_Verb :: struct {
 @(rodata)
 CTL_APP_VERBS := [?]Ctl_App_Verb {
 	{"list", "[--project <id>]", "--project", "List your apps: status, update available, machines.", 0},
-	{"show", "<app>|<run-id>", "", "Show an app (by id or name) or one run with its processes.", 1},
+	{"show", "<app>|<run-id>", "", "Show an app (by id or name) with the machine of each role, or one run with its processes, the machine (bridge_id) of each and why it waits (reason, reason_detail: a bridge id names the machine it is about).", 1},
 	{"create", "--project <id> --manifest <path>/.ninjy/apps/<name>.json [--branch <branch>|--tag <pattern>] [--name <text>] [--description <text>]", "--project --manifest --branch --tag --name --description", "Create an app from a package manifest. The file is checked here; only its name, its path in the repository and the publish rule (default: branch main) are sent.", 0},
 	{"update", "<app> [--branch <branch>|--tag <pattern>] [--name <text>] [--description <text>]", "--branch --tag --name --description", "Change settings. After a new publish rule, grant the app again.", 1},
-	{"bind", "<app> <role> <bridge-id> [--env prod|dev]", "--env", "Choose the machine a role of the manifest runs on.", 3},
-	{"unbind", "<app> <role> [--env prod|dev]", "--env", "Remove a binding.", 2},
+	{"bind", "<app> <role> <bridge-id> [--env prod|dev]", "--env", "Choose the machine a role of the manifest runs on. Roles may be on different machines: their processes reach each other through the Hub. Each machine needs its own grant and the same commit. Counts from the next start; a role that uses a volume stays on the volume's machine.", 3},
+	{"unbind", "<app> <role> [--env prod|dev]", "--env", "Remove a binding: the role then runs where the app starts (the first bound machine, else the only granted one).", 2},
 	{"grants", "<app> [--env prod|dev]", "--env", "Ask each machine whether it would run this app now.", 1},
 	{"grant", "<app> --bridge <id> --path <checkout> [--env prod|dev] [--branch <branch>|--tag <pattern>]", "--bridge --path --env --branch --tag", "Let a machine prepare and run this app unattended, from the checkout at <path> (the top of the repository). Sealed here for that machine. prod uses the app's publish rule; dev may name its own.", 1},
 	{"revoke", "<app> --bridge <id> [--env prod|dev]", "--bridge --env", "Take the grant back. A running app goes on; it does not start again.", 1},

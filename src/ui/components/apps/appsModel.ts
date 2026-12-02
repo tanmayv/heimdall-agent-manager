@@ -132,10 +132,36 @@ const REASONS: Record<string, string> = {
   lost: 'Nobody saw this run end. It is not run again by itself.',
 };
 
-/** A reason as words; `detail` names what it is about. Unknown codes are shown as they are. */
-export function reasonText(reason: string, detail = ''): string {
+/** How a reason reads when it is about one machine of a run on several machines; `{m}` is the machine's name. */
+const MACHINE_REASONS: Record<string, string> = {
+  preparing: '{m} is fetching and building the code.',
+  vault_locked: 'The vault is locked on {m}. Unlock it to go on.',
+  grant_missing: '{m} is not approved to run this app. Approve it under Settings.',
+  grant_mismatch: 'The approval on {m} is for other settings. Approve it again under Settings.',
+  grant_unreadable: 'The approval on {m} cannot be read. Approve it again under Settings.',
+  bridge_offline: '{m} is offline. The app goes on there when it is back.',
+  bridge_unavailable: '{m} did not answer.',
+  commit_differs: '{m} does not have the commit the other machines run. Push it, or fetch it there.',
+  bridge_without_streams: '{m} is too old to reach the other machines of this app. Update its bridge.',
+};
+
+const BRIDGE_ID = /^brg_[A-Za-z0-9_-]+$/;
+const BRIDGE_PREFIX = /^(brg_[A-Za-z0-9_-]+): /;
+
+/**
+ * A reason as words; `detail` names what it is about. Unknown codes are shown as they are. With `nameOf`, a detail
+ * that is a machine (a run on several machines names the one it is about) reads with that machine's name.
+ */
+export function reasonText(reason: string, detail = '', nameOf?: (bridgeId: string) => string): string {
   if (!reason) return '';
   const text = REASONS[reason] ?? `${reason.replace(/_/g, ' ')}.`;
+  if (nameOf && BRIDGE_ID.test(detail)) {
+    const machine = nameOf(detail);
+    const about = MACHINE_REASONS[reason];
+    return about ? about.replace('{m}', machine) : `On ${machine}: ${text}`;
+  }
+  // A build that failed on another machine: "<bridge>: <message>".
+  if (nameOf) detail = detail.replace(BRIDGE_PREFIX, (_, id: string) => `${nameOf(id)}: `);
   return detail ? `${text} (${detail})` : text;
 }
 
@@ -151,6 +177,38 @@ export function grantShown(state: string): Shown & { text: string } {
 export function machinesOf(env: AppEnv | undefined): string[] {
   if (!env) return [];
   return [...new Set([...(env.bindings ?? []).map((b) => b.bridge_id), ...(env.run && runIsOpen(env.run) ? [env.run.bridge_id] : []), ...(env.granted_on ?? [])])].filter(Boolean);
+}
+
+/**
+ * The machine a process runs on: where the run placed it, else where its role is bound, else where the app starts
+ * (`fallback`). '' when that is not known yet. As the Hub places them (docs/app-runs.md, "Several machines").
+ */
+export function machineOfProcess(name: string, role: string, placed: Array<{ name: string; bridge_id: string }>, bindings: AppEnv['bindings'], fallback: string): string {
+  return placed.find((p) => p.name === name)?.bridge_id || (bindings ?? []).find((b) => b.role === role)?.bridge_id || fallback;
+}
+
+/** Where an unbound role runs: the machine the run started on, else the first bound one, else the only approved one. */
+export function startMachine(env: AppEnv | undefined): string {
+  if (env?.run && runIsOpen(env.run)) return env.run.bridge_id;
+  const bound = env?.bindings?.[0]?.bridge_id;
+  if (bound) return bound;
+  return env?.granted_on?.length === 1 ? env.granted_on[0] : '';
+}
+
+export interface NeedRoute { need: string; machine: string; how: 'direct' | 'hub' | 'unknown' }
+
+/** Where each need of a process resolves: its machine, and whether the call stays on the machine or goes through the Hub. */
+export function needRoutes(needs: string[], from: string, machineOf: (name: string) => string): NeedRoute[] {
+  return needs.map((need) => {
+    const machine = machineOf(need);
+    return { need, machine, how: !machine || !from ? 'unknown' : machine === from ? 'direct' : 'hub' };
+  });
+}
+
+/** Machines an open run uses: where it started, and where its roles are bound. */
+export function runMachinesOf(env: AppEnv | undefined): string[] {
+  if (!env?.run || !runIsOpen(env.run)) return [];
+  return [...new Set([env.run.bridge_id, ...(env.bindings ?? []).map((b) => b.bridge_id)])].filter(Boolean);
 }
 
 /** Callers first, so the map reads in the direction of the calls. */

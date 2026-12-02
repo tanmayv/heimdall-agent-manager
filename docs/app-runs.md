@@ -72,6 +72,21 @@ on one machine behaves exactly as before: no listener, no stream, no other bridg
   streams from that bridge are allowed for a starting or running script of the same environment and version whose
   manifest entry needs the service.
 
+### In the pages and ham-ctl
+
+- **Bind a role:** Settings → Machines has one choice per role (`Not bound` runs it where the app starts). A refused
+  binding shows the Hub's message under the role; a role whose volume is on another machine shows that a start will be
+  refused, and a machine that is not approved yet says so. `ham-ctl app bind <app> <role> <bridge-id> [--env dev]` and
+  `ham-ctl app unbind <app> <role>` do the same.
+- **Where things run:** Processes shows each process's machine and status (a process on an offline machine shows
+  `Machine offline`). The service map lists, for each `needs` entry, the machine of that service and whether the call
+  stays on the machine (direct) or goes through the Hub. Before a start this is where the bindings would place them.
+  `ham-ctl app show <run-id>` has each process's `bridge_id`.
+- **Reasons:** a `reason_detail` that is a bridge id is shown with the machine's name ("dawnstar is offline",
+  "dawnstar is not approved to run this app", "dawnstar does not have the commit the other machines run",
+  "dawnstar is too old to reach the other machines"). A build failure on another machine (`<bridge>: <message>`)
+  names it the same way. ham-ctl prints the codes as they are.
+
 ## Service registry
 
 Each run has a registry in the Hub (`app_endpoints`, one row per process, keyed by run and service) with a revision
