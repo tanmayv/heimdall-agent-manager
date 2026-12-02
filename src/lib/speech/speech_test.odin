@@ -181,3 +181,16 @@ test_speech_health_probe_uses_configured_base_and_sealed_headers :: proc(t: ^tes
 	testing.expect(t, strings.contains(engine.request, "%2b") || strings.contains(engine.request, "%2B"))
 	testing.expect(t, strings.contains(engine.request, "\r\nX-Fixture: sealed fixture\r\n"))
 }
+
+
+@(test)
+test_speech_filter_keeps_quoted_fences_private_across_batches :: proc(t: ^testing.T) {
+	filter: Speakable_Filter
+	testing.expect_value(t, filter_lines(&filter, "Before.\n> > ```odin"), "Before.")
+	testing.expect_value(t, filter_lines(&filter, "> > secret_implementation()"), "")
+	testing.expect_value(t, filter_lines(&filter, "> > ```\n> Quoted prose.\nAfter."), "Quoted prose. After.")
+	testing.expect_value(t, filter_lines(&filter, "> ~~~shell\n> private_command"), "")
+	testing.expect_value(t, filter_lines(&filter, "Outside the closed quote."), "Outside the closed quote.")
+	testing.expect_value(t, filter_lines(&filter, "```md\n> ```"), "")
+	testing.expect_value(t, filter_lines(&filter, "unquoted_code_stays_hidden\n```\nDone."), "Done.")
+}

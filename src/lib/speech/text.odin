@@ -33,7 +33,7 @@ Speakable_Source :: enum { Assistant, Tool }
 // unterminated line is allowed at end of turn.
 Speakable_Filter :: struct {
 	fence: byte,
-	fence_len, list_count: int,
+	fence_len, fence_quote_depth, list_count: int,
 	omitted: bool,
 }
 
@@ -43,13 +43,21 @@ filter_lines :: proc(state: ^Speakable_Filter, text: string, source: Speakable_S
 	rest := text
 	for line in strings.split_iterator(&rest, "\n") {
 		s := strings.trim_space(line)
+		quote_depth := 0
+		for len(s) > 0 && s[0] == '>' {
+			quote_depth += 1
+			s = strings.trim_space(s[1:])
+		}
+		// A fence is scoped to its quote. Nested quote markers must not
+		// masquerade as the closing fence of an outer code block.
+		if state.fence != 0 && quote_depth < state.fence_quote_depth do state.fence = 0
 		if len(s) >= 3 && (s[0] == '`' || s[0] == '~') {
 			n := marker_count(s, s[0])
 			if n >= 3 {
 				if state.fence == 0 {
-					state.fence, state.fence_len = s[0], n
+					state.fence, state.fence_len, state.fence_quote_depth = s[0], n, quote_depth
 					state.omitted = true
-				} else if state.fence == s[0] && n >= state.fence_len && strings.trim_space(s[n:]) == "" {
+				} else if quote_depth == state.fence_quote_depth && state.fence == s[0] && n >= state.fence_len && strings.trim_space(s[n:]) == "" {
 					state.fence = 0
 				}
 				continue
@@ -71,7 +79,7 @@ filter_lines :: proc(state: ^Speakable_Filter, text: string, source: Speakable_S
 		} else {
 			state.list_count = 0
 		}
-		s = strings.trim_space(strings.trim_left(s, "#>"))
+		s = strings.trim_space(strings.trim_left(s, "#"))
 		if strings.has_prefix(s, "|") {
 			state.omitted = true
 			continue

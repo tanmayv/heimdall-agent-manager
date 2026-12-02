@@ -154,6 +154,28 @@ bridge_command_dispatch_mcp_large_admit :: proc(lane_bytes, incoming: int) -> bo
 }
 // Large-lane result frames waiting in the outbox (at most one LIMIT-sized frame).
 bridge_dispatch_mcp_large_outbox_bytes: int
+// A voice_test can carry a 4 MiB clip inline as base64, above both ordinary
+// budgets. Reserve one large request at a time, from admission until finish
+// or disconnect cleanup. Voice results still use the ordinary outbox.
+#assert(contracts.VOICE_TEST_MAX_COMMAND_BYTES <= contracts.BRIDGE_WS_MAX_REASSEMBLY_BYTES)
+#assert(contracts.VOICE_TEST_MAX_COMMAND_BYTES / contracts.BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES + 1 <= contracts.BRIDGE_WS_MAX_CHUNK_COUNT)
+bridge_dispatch_voice_large_bytes: int
+
+bridge_command_dispatch_is_voice_large :: proc(command_type: string, n: int) -> bool {
+	return command_type == "voice_test" && n > BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
+}
+
+bridge_command_dispatch_account_job_locked :: proc(job: Bridge_Dispatch_Job, sign: int) {
+	charge := sign * job.owned_bytes
+	if job.mcp_large {
+		bridge_dispatch_mcp_large_bytes += charge
+	} else if bridge_command_dispatch_is_voice_large(job.command_type, len(job.text)) {
+		bridge_dispatch_voice_large_bytes += charge
+	} else {
+		bridge_dispatch_owned_bytes += charge
+	}
+}
+
 BRIDGE_DISPATCH_DEFAULT_TIMEOUT_MS :: 30_000
 BRIDGE_DISPATCH_CLAIM_LIMIT :: 256
 BRIDGE_DISPATCH_COST_LIMIT :: 256
@@ -232,7 +254,7 @@ bridge_command_dispatch_drop_stale_queue_locked :: proc(queue: ^[dynamic]Bridge_
 			delete(bridge_dispatch_claims[claim_i].result_json, runtime.default_allocator())
 			ordered_remove(&bridge_dispatch_claims, claim_i)
 		}
-		if job.mcp_large {bridge_dispatch_mcp_large_bytes -= job.owned_bytes} else {bridge_dispatch_owned_bytes -= job.owned_bytes}
+		bridge_command_dispatch_account_job_locked(job, -1)
 		bridge_dispatch_queued_cost -= job.cost_units
 		if job.command_type=="mcp_transform" && job.text!="" do crypto.zero_explicit(raw_data(job.text),len(job.text))
 		delete(job.text, runtime.default_allocator())
@@ -599,7 +621,12 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 		return true
 	}
 	mcp_large := bridge_command_dispatch_is_mcp_large(command_type, len(text))
-	if len(text) > (BRIDGE_DISPATCH_MCP_LARGE_BYTES_LIMIT if mcp_large else BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT) {
+	voice_large := bridge_command_dispatch_is_voice_large(command_type, len(text))
+	limit := BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
+	if mcp_large do limit = BRIDGE_DISPATCH_MCP_LARGE_BYTES_LIMIT
+	if voice_large do limit = contracts.VOICE_TEST_MAX_COMMAND_BYTES
+	owned_bytes := len(text) + len(command_id) + len(command_type)
+	if len(text) > limit || voice_large && owned_bytes > limit {
 		protocol_error := bridge_command_dispatch_protocol_error_json(command_id, "command_too_large")
 		defer delete(protocol_error)
 		_ = bridge_hub_send(conn, protocol_error)
@@ -611,7 +638,6 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 	timeout_ms := bridge_command_budget_ms(text, spec)
 	now_ns := time.to_unix_nanoseconds(time.now())
 	deadline := now_ns + i64(time.Duration(timeout_ms) * time.Millisecond)
-	owned_bytes := len(text) + len(command_id) + len(command_type)
 
 	sync.mutex_lock(&bridge_dispatch_mu)
 	claim_index := bridge_command_dispatch_claim_index_locked(command_id)
@@ -636,8 +662,9 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 		return true
 	}
 
-	scope := bridge_command_dispatch_admission_scope(class, bridge_command_dispatch_total_locked(), bridge_command_dispatch_queue_len_locked(class), bridge_dispatch_owned_bytes, bridge_dispatch_outbox_bytes, 0 if mcp_large else owned_bytes, spec.priority == .Recovery, bridge_dispatch_queued_cost, spec.cost_units)
+	scope := bridge_command_dispatch_admission_scope(class, bridge_command_dispatch_total_locked(), bridge_command_dispatch_queue_len_locked(class), bridge_dispatch_owned_bytes, bridge_dispatch_outbox_bytes, 0 if mcp_large || voice_large else owned_bytes, spec.priority == .Recovery, bridge_dispatch_queued_cost, spec.cost_units)
 	if scope == "" && mcp_large && !bridge_command_dispatch_mcp_large_admit(bridge_dispatch_mcp_large_bytes, owned_bytes) do scope = "mcp_large"
+	if scope == "" && voice_large && bridge_dispatch_voice_large_bytes != 0 do scope = "voice_large"
 	if scope == "" && bridge_command_may_spawn_process(command_type) && bridge_process_slot_count() >= BRIDGE_PROCESS_SLOT_LIMIT do scope = "process"
 	if scope == "" && !bridge_command_dispatch_prune_claim_locked() do scope = "global"
 	if scope != "" {
@@ -664,7 +691,7 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 	}
 	bridge_command_dispatch_enqueue_locked(job)
 	append(&bridge_dispatch_claims, Bridge_Dispatch_Claim{command_id = strings.clone(command_id, runtime.default_allocator()), state = .Queued})
-	if mcp_large {bridge_dispatch_mcp_large_bytes += owned_bytes} else {bridge_dispatch_owned_bytes += owned_bytes}
+	bridge_command_dispatch_account_job_locked(job, 1)
 	bridge_dispatch_queued_cost += spec.cost_units
 	bridge_dispatch_metrics.accepted += 1
 	bridge_dispatch_metrics.queue_high_water = max(bridge_dispatch_metrics.queue_high_water, bridge_command_dispatch_total_locked())
@@ -775,7 +802,7 @@ bridge_command_dispatch_finish :: proc(worker: ^Bridge_Dispatch_Worker, job: ^Br
 		bridge_dispatch_claims[i].result_json=""
 		if job.command_type!="mcp_transform" do bridge_dispatch_claims[i].result_json = strings.clone(worker.last_result, runtime.default_allocator())
 	}
-	if job.mcp_large {bridge_dispatch_mcp_large_bytes -= job.owned_bytes} else {bridge_dispatch_owned_bytes -= job.owned_bytes}
+	bridge_command_dispatch_account_job_locked(job^, -1)
 	bridge_dispatch_queued_cost -= job.cost_units
 	bridge_dispatch_metrics.completed += 1
 	if worker.started_ns > 0 {

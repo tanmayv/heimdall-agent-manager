@@ -122,6 +122,8 @@ voice_header_name_valid :: proc(s: string) -> bool {
 VOICE_TEST_MAX_SECONDS :: 10
 VOICE_TEST_MAX_AUDIO_BYTES :: 4*1024*1024
 VOICE_TEST_MAX_AUDIO_B64 :: ((VOICE_TEST_MAX_AUDIO_BYTES+2)/3)*4
+// Includes the encoded clip plus the serialized provider and command envelope.
+VOICE_TEST_MAX_COMMAND_BYTES :: VOICE_TEST_MAX_AUDIO_B64 + 1024*1024
 VOICE_TEST_TIMEOUT_MS :: 60_000
 
 Voice_Test_Input :: struct {

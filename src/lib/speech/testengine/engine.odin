@@ -112,18 +112,19 @@ read_request :: proc(client: net.TCP_Socket) -> string {
 	return ""
 }
 
-// Mono PCM16 WAV containing deterministic silence.
-wav :: proc(seconds: int, rate := 8000) -> []byte {
-	n := 2*seconds*rate
+// PCM16 WAV containing deterministic silence.
+wav :: proc(seconds: int, rate := 8000, channels := 1) -> []byte {
+	align := 2*channels
+	n := align*seconds*rate
 	data := make([]byte, 44+n, context.temp_allocator)
 	copy(data[:], transmute([]byte)string("RIFF"))
 	put_u32(data[4:], 36+n)
 	copy(data[8:], transmute([]byte)string("WAVEfmt "))
 	put_u32(data[16:], 16)
-	data[20], data[22] = 1, 1
+	data[20], data[22] = 1, byte(channels)
 	put_u32(data[24:], rate)
-	put_u32(data[28:], 2*rate)
-	data[32], data[34] = 2, 16
+	put_u32(data[28:], align*rate)
+	data[32], data[34] = byte(align), 16
 	copy(data[36:], transmute([]byte)string("data"))
 	put_u32(data[40:], n)
 	return data
