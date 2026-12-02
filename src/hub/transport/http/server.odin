@@ -157,10 +157,7 @@ handle_client :: proc(client: net.TCP_Socket, source: net.Endpoint, router: ^Rou
 		// (the registry / event-bus / ticket stores clone what they retain, so the
 		// small parse-time arena is safe to free at disconnect).
 		context.allocator = heap
-		budget_request_begin(budgets, req_obj, long_lived = true)
-		upgraded := router_dispatch_upgrade(router, req_obj, client)
-		budget_request_end(budgets)
-		if upgraded do return
+		if router_dispatch_long_lived(router, req_obj, client, .Upgrade) do return
 	}
 	// Raw-socket routes (raw=true in the router) handle ALL request methods — they must
 	// also serve plain HTTP GET/POST, not just WebSocket upgrades.  Set context.allocator
@@ -168,10 +165,7 @@ handle_client :: proc(client: net.TCP_Socket, source: net.Endpoint, router: ^Rou
 	// per-chunk allocations that must outlive the per-request arena.  Explicitly restore
 	// req_allocator afterwards so normal router_dispatch runs on the arena as designed.
 	context.allocator = heap
-	budget_request_begin(budgets, req_obj, long_lived = true)
-	raw_dispatched := router_dispatch_raw_upgrade(router, req_obj, client)
-	budget_request_end(budgets)
-	if raw_dispatched do return
+	if router_dispatch_long_lived(router, req_obj, client, .Raw) do return
 	context.allocator = req_allocator
 	// HTTP metrics cover ONLY this plain-dispatch path: the timer starts after the
 	// request was fully read and the upgrade/raw paths above have been ruled out,

@@ -104,7 +104,8 @@ value_fits :: proc(r: ^Resource, v: Quota_Value, settings: bool) -> bool {
 apply_value :: proc(l: ^Limit, v: Quota_Value) {
 	if v.has_rate {
 		l.rate = v.rate
-		if !v.has_burst do l.burst = max(v.rate, 1) if v.rate >= 0 else 0
+		// rate 0 means none: no burst either, as for a declaration with rate 0.
+		if !v.has_burst do l.burst = max(v.rate, 1) if v.rate > 0 else 0
 	}
 	if v.has_burst do l.burst = v.burst
 	if v.has_max do l.max = v.max
