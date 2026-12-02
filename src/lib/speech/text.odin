@@ -101,13 +101,19 @@ filter_lines :: proc(state: ^Speakable_Filter, text: string, source: Speakable_S
 		if indent < 4 && len(s) >= 3 && (s[0] == '`' || s[0] == '~') {
 			n := marker_count(s, s[0])
 			if n >= 3 {
-				if state.fence == 0 {
+				if state.fence != 0 {
+					if state.fence == s[0] && n >= state.fence_len && strings.trim_space(s[n:]) == "" {
+						state.fence = 0
+					}
+					continue
+				}
+				// CommonMark forbids backticks in a backtick fence's info
+				// string. Leave candidates like ```sample``` to inline handling.
+				if s[0] == '~' || strings.index_byte(s[n:], '`') < 0 {
 					state.fence, state.fence_len = s[0], n
 					state.omitted = true
-				} else if state.fence == s[0] && n >= state.fence_len && strings.trim_space(s[n:]) == "" {
-					state.fence = 0
+					continue
 				}
-				continue
 			}
 		}
 		if state.fence != 0 || s == "" do continue

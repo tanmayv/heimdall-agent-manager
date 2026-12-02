@@ -196,6 +196,19 @@ test_speech_filter_keeps_quoted_fences_private_across_batches :: proc(t: ^testin
 }
 
 @(test)
+test_speech_filter_backtick_info_string_keeps_next_fence_private :: proc(t: ^testing.T) {
+	filter: Speakable_Filter
+	testing.expect_value(t, filter_lines(&filter, "```sample```"), "")
+	testing.expect_value(t, filter_lines(&filter, "```"), "")
+	testing.expect_value(t, filter_lines(&filter, "private_implementation()\n```sample```\nmore_private_code()"), "")
+	testing.expect_value(t, filter_lines(&filter, "```\nTrailing prose."), "Trailing prose.")
+
+	filter = {}
+	testing.expect_value(t, filter_lines(&filter, "> ~~~ info with `backticks`"), "")
+	testing.expect_value(t, filter_lines(&filter, "> private_command\n> ~~~\n> Quoted prose."), "Quoted prose.")
+}
+
+@(test)
 test_speech_filter_list_fences_and_quoted_indentation_across_batches :: proc(t: ^testing.T) {
 	filter: Speakable_Filter
 	testing.expect_value(t, filter_lines(&filter, "Before.\n- ~~~odin"), "Before.")
