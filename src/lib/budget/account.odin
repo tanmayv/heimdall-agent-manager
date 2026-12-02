@@ -46,6 +46,7 @@ Account :: struct {
 	quota_gen:      u64,
 	quota_loaded:   bool,
 	refreshing:     bool,
+	invalidations:  u64, // per-owner invalidate() calls; a refresh that saw one start keeps the result expired
 	last_used_ns:   i64,
 }
 
@@ -141,6 +142,7 @@ account_refresh_quotas :: proc(reg: ^Registry, a: ^Account, p: Principal, t: i64
 		return
 	}
 	a.refreshing = true
+	invalidations := a.invalidations
 	sync.mutex_unlock(&a.mutex)
 
 	rows: []Quota_Row
@@ -177,6 +179,9 @@ account_refresh_quotas :: proc(reg: ^Registry, a: ^Account, p: Principal, t: i64
 	a.quota_expires = t + ttl
 	a.quota_loaded = true
 	a.quota_gen = gen
+	// Invalidated while the lookup ran: these rows may predate the change, so
+	// use them only until the next call, which reads again.
+	if a.invalidations != invalidations do a.quota_expires = 0
 }
 
 // invalidate drops cached quotas: one owner's, or every account's when
@@ -197,6 +202,7 @@ invalidate :: proc(reg: ^Registry, user_id := "") {
 	if a, found := s.accounts[key]; found {
 		sync.mutex_lock(&a.mutex)
 		a.quota_expires = 0
+		a.invalidations += 1
 		sync.mutex_unlock(&a.mutex)
 	}
 }

@@ -65,7 +65,7 @@ catalog_init :: proc(c: ^Catalog, lookup: budget.Limit_Lookup = {}) {
 	// visitor bucket before enforcing (reviewer note on Q0).
 	c.http_tunnel = budget.declare(r, {name = "http.tunnel", kind = .Rate, unit = "request", scope = .Owner, rate = 100, burst = 400, mode = .Observe})
 	c.ws_user = budget.declare(r, {name = "ws.user", kind = .Concurrency, unit = "socket", scope = .Owner, max = 8, global = 256, on_full = .Evict_Oldest, mode = .Enforce})
-	c.ws_connect = budget.declare(r, {name = "ws.connect", kind = .Rate, unit = "connect", scope = .Owner, rate = 1, burst = 60, mode = .Enforce})
+	c.ws_connect = budget.declare(r, {name = "ws.connect", kind = .Rate, unit = "connect", scope = .Owner, rate = 1, burst = 60, mode = .Observe})
 	c.ws_tool = budget.declare(r, {name = "ws.tool", kind = .Concurrency, unit = "socket", scope = .Owner, max = 4, mode = .Enforce})
 	c.ws_lsp = budget.declare(r, {name = "ws.lsp", kind = .Concurrency, unit = "socket", scope = .Owner, max = 16, mode = .Enforce})
 	c.ws_stream_view = budget.declare(r, {name = "ws.stream_view", kind = .Concurrency, unit = "socket", scope = .Owner, max = 16, mode = .Enforce})

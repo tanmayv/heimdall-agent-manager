@@ -53,13 +53,19 @@ budget_request_begin :: proc(c: ^budgets.Catalog, req: Request, long_lived := fa
 // counts unmetered requests and releases the in-flight slot.
 budget_request_end :: proc(c: ^budgets.Catalog) {
 	s := budget.scope()
-	if c == nil || !s.active || s.ctx != rawptr(c) {
+	// A scope that matched no route did no work: handle_client probes the
+	// upgrade and raw routes before the plain dispatch, and a probe that falls
+	// through must charge nothing (the plain dispatch opens its own scope).
+	if c == nil || !s.active || s.ctx != rawptr(c) || s.route == "" {
 		_ = budget.scope_end()
 		return
 	}
 	if s.class != .Exempt && !s.owner_charged {
 		budget.charge(c.http_ip, budget.ip(budget.scope_ip()))
-		if s.class != .Public && !s.auth_attempted && s.route != ROUTE_UNMATCHED && s.route != "" {
+		// App hosts and the preview origin are charged to http.tunnel by Q2a;
+		// until then they are expected to be unmetered and not counted.
+		pre_router := s.route == BUDGET_ROUTE_APP_HOST || s.route == BUDGET_ROUTE_PREVIEW_ORIGIN
+		if s.class != .Public && !s.auth_attempted && s.route != ROUTE_UNMATCHED && !pre_router {
 			if f := budget_http_metrics.unmetered; f != nil do metrics.counter_inc(metrics.with(f, s.route))
 			sync.atomic_add(&c.unmetered_seen, 1)
 			if c.strict_unmetered do panic(fmt.tprintf("budget: request on %q finished unmetered (no owner charge, no auth attempt); declare it public or exempt in budget_routes.odin", s.route))
@@ -75,6 +81,22 @@ router_dispatch_metered :: proc(router: ^Router, req: Request) -> (Response, str
 	budget_request_begin(c, req)
 	defer budget_request_end(c)
 	return router_dispatch_matched(router, req)
+}
+
+Long_Lived_Dispatch :: enum { Upgrade, Raw }
+
+// router_dispatch_long_lived is handle_client's probe of the upgrade or raw
+// routes, inside its own budget scope (no http.inflight: these hold their
+// thread for hours). False means no route matched and nothing was charged.
+router_dispatch_long_lived :: proc(router: ^Router, req: Request, client: net.TCP_Socket, kind: Long_Lived_Dispatch) -> bool {
+	c := router.budgets if router != nil else nil
+	budget_request_begin(c, req, long_lived = true)
+	defer budget_request_end(c)
+	switch kind {
+	case .Upgrade: return router_dispatch_upgrade(router, req, client)
+	case .Raw: return router_dispatch_raw_upgrade(router, req, client)
+	}
+	return false
 }
 
 // budget_pre_router handles the dispatches that never reach the router (app

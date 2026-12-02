@@ -245,6 +245,10 @@ Fake_Billing :: struct {
 	ttl:   i64,
 	fail:  bool,
 	calls: int,
+	// Runs inside the lookup, after the rows were read: a webhook racing a refresh.
+	during: proc(f: ^Fake_Billing),
+	reg:    ^Registry,
+	next:   []Quota_Row,
 }
 
 @(private = "file")
@@ -252,7 +256,13 @@ fake_lookup :: proc(ctx: rawptr, owner: string) -> ([]Quota_Row, string, i64, bo
 	f := (^Fake_Billing)(ctx)
 	f.calls += 1
 	if f.fail do return nil, "", 0, false
-	return f.rows, f.label, f.ttl, true
+	rows := f.rows
+	if f.during != nil {
+		during := f.during
+		f.during = nil
+		during(f)
+	}
+	return rows, f.label, f.ttl, true
 }
 
 @(test)
@@ -384,6 +394,52 @@ test_quota_ttl_invalidation_and_lookup_failure :: proc(t: ^testing.T) {
 	_, d10 := acquire(g, owner("usr_new"))
 	testing.expect(t, d10.ok)
 	testing.expect_value(t, d10.allowed, 3)
+}
+
+// A webhook that invalidates an owner while that owner's refresh is reading
+// rows must not wait one TTL: the stale result is used for one call only.
+@(test)
+test_invalidate_during_refresh_applies_next_call :: proc(t: ^testing.T) {
+	reg: Registry
+	test_registry(&reg)
+	defer registry_destroy(&reg)
+	g := declare(&reg, {name = "t.gauge", kind = .Concurrency, scope = .Owner, max = 3, mode = .Enforce})
+	fb := Fake_Billing{rows = []Quota_Row{{.Plan, "t.gauge", `{"max": 1}`}}, reg = &reg, next = []Quota_Row{{.Override, "t.gauge", `{"max": 2}`}}}
+	fb.during = proc(f: ^Fake_Billing) {
+		f.rows = f.next
+		invalidate(f.reg, "usr_a")
+	}
+	reg.lookup = {ctx = &fb, lookup = fake_lookup}
+	p := owner("usr_a")
+	l1, d1 := acquire(g, p)
+	testing.expect_value(t, d1.allowed, 1) // read before the change
+	l2, d2 := acquire(g, p)
+	testing.expect(t, d2.ok, "the next call reads again and sees max 2")
+	testing.expect_value(t, d2.allowed, 2)
+	testing.expect_value(t, fb.calls, 2)
+	_, d3 := acquire(g, p)
+	testing.expect_value(t, fb.calls, 2) // then cached as usual
+	testing.expect(t, !d3.ok)
+	release(&l1); release(&l2)
+}
+
+// {"rate": 0} means none: refused from the first request, like a declaration
+// with rate 0 (no burst is implied).
+@(test)
+test_rate_zero_row_admits_nothing :: proc(t: ^testing.T) {
+	reg: Registry
+	test_registry(&reg)
+	defer registry_destroy(&reg)
+	fb := Fake_Billing{rows = []Quota_Row{{.Plan, "t.rate", `{"rate": 0}`}}}
+	reg.lookup = {ctx = &fb, lookup = fake_lookup}
+	r := declare(&reg, {name = "t.rate", kind = .Rate, scope = .Owner, rate = 5, burst = 10, mode = .Enforce})
+	zero := declare(&reg, {name = "t.none", kind = .Rate, scope = .IP, rate = 0, mode = .Enforce})
+	testing.expect(t, !take(r, owner("usr_a")).ok, "no request is admitted")
+	advance(time.Hour)
+	testing.expect(t, !take(r, owner("usr_a")).ok, "nothing refills")
+	testing.expect(t, !take(zero, ip("1.2.3.4")).ok, "a rate-0 declaration agrees")
+	limits, _ := resolve_rows(&reg, []Quota_Row{{.Plan, "t.rate", `{"rate": 0.5}`}})
+	testing.expect_value(t, limits[r.id].burst, 1) // a slow rate still gets one token
 }
 
 @(test)

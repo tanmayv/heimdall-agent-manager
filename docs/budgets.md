@@ -88,7 +88,8 @@ above) must call `budget_auth_attempted()` before it checks the credential and
 `budget_charge_owner(auth, req)` after. `test_budget_route_table_every_route_is_metered`
 (`src/hub/budget_http_test.odin`) dispatches every route without credentials
 and fails on any route that ends unmetered. In production such a request
-counts in `heimdall_budget_unmetered_total{route}`, which must stay at zero.
+counts in `heimdall_budget_unmetered_total{route}`, which must stay at zero. App hosts and the preview origin are not counted
+there yet: they are charged to the IP until `http.tunnel` meters them (Q2a).
 
 Upgrade and raw routes (sockets, preview tunnels) must name their resource in
 `UPGRADE_ROUTE_BUDGETS`; the same test checks it.

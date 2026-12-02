@@ -4,6 +4,7 @@ import natstest "odin_test:lib/natstest"
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -102,6 +103,15 @@ test_budget_route_table_every_route_is_metered :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&graph.budgets.unmetered_seen), before + 1)
 	top := budget.top_json(&graph.budgets.reg, 100)
 	testing.expect(t, strings.contains(top, `"principal":"i:192.0.2.11","used":1`), top)
+
+	// App hosts and the preview origin are not counted until Q2a meters them.
+	for label in ([]string{api_http.BUDGET_ROUTE_APP_HOST, api_http.BUDGET_ROUTE_PREVIEW_ORIGIN}) {
+		before = sync.atomic_load(&graph.budgets.unmetered_seen)
+		api_http.budget_request_begin(&graph.budgets, api_http.Request{remote_addr = "192.0.2.12"}, long_lived = true)
+		budget.scope_set_class(.Unset, label)
+		api_http.budget_request_end(&graph.budgets)
+		testing.expectf(t, sync.atomic_load(&graph.budgets.unmetered_seen) == before, "%s counted as unmetered", label)
+	}
 }
 
 Refusal_Body :: struct {
@@ -217,4 +227,48 @@ test_budget_http_observe_mode_refuses_nothing :: proc(t: ^testing.T) {
 	}
 	top := budget.top_json(&b.reg, 10)
 	testing.expect(t, strings.contains(top, `"used":1,"refused":4`), top)
+}
+
+// handle_client's sequence (server.odin): probe the upgrade routes (for an
+// Upgrade request) and the raw routes, each in its own scope, then the plain
+// dispatch. Probes that match nothing must charge nothing.
+@(private = "file")
+dispatch_like_handle_client :: proc(router: ^api_http.Router, req: api_http.Request, upgrade := false) -> api_http.Response {
+	client := net.TCP_Socket(0) // never touched: no upgrade or raw route matches these paths
+	if upgrade && api_http.router_dispatch_long_lived(router, req, client, .Upgrade) do return {}
+	if api_http.router_dispatch_long_lived(router, req, client, .Raw) do return {}
+	resp, _ := api_http.router_dispatch_metered(router, req)
+	return resp
+}
+
+// Review finding (attempt 1): the probe scopes charged http.ip on every request.
+@(test)
+test_budget_handle_client_probes_charge_nothing :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, ok := budget_test_graph(t, &graph, "probes")
+	defer _ = os.remove(db_path)
+	if !ok do return
+	defer app.shutdown_graph(&graph)
+	b := &graph.budgets
+	// One token and no refill: a single stray charge would show.
+	b.http_ip.mode, b.http_ip.rate, b.http_ip.burst = .Enforce, 0, 1
+	alice := hub_test_user_headers(&graph, "alice")
+	addr := "198.51.100.20"
+	for upgrade in ([]bool{false, true, false}) {
+		me := dispatch_like_handle_client(&graph.router, api_http.Request{method = "GET", path = "/api/v1/me", request_id = "req_me", remote_addr = addr, headers = alice[:]}, upgrade)
+		testing.expect_value(t, me.status, 200)
+		health := dispatch_like_handle_client(&graph.router, api_http.Request{method = "GET", path = "/api/v1/health", request_id = "req_health", remote_addr = addr}, upgrade)
+		testing.expect_value(t, health.status, 200)
+	}
+	testing.expect(t, budget.peek(b.http_ip, budget.ip(addr)).ok, "signed-in and exempt requests left the IP bucket untouched")
+	testing.expect(t, !budget.scope_active())
+	// An anonymous request pays once, not once per probe.
+	anon := "203.0.113.30"
+	first := dispatch_like_handle_client(&graph.router, api_http.Request{method = "GET", path = "/api/v1/me", request_id = "req_anon", remote_addr = anon}, true)
+	testing.expect_value(t, first.status, 401)
+	top := budget.top_json(&b.reg, 100)
+	testing.expect(t, strings.contains(top, `"principal":"i:203.0.113.30","used":1,`), top)
+	second := dispatch_like_handle_client(&graph.router, api_http.Request{method = "GET", path = "/api/v1/me", request_id = "req_anon", remote_addr = anon})
+	testing.expect_value(t, second.status, 429)
 }
