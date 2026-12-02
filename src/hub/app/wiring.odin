@@ -67,6 +67,7 @@ App_Graph :: struct {
 	sqlite_apps: sqlite.App_Repo_SQLite,
 	apps: apps_service.Service,
 	app_handlers: http.App_Handlers,
+	voice_handlers: http.Voice_Handlers,
 	app_gateway: http.App_Gateway,
 	// App streams between bridges (docs/app-runs.md): the relay and the sink it writes through.
 	app_stream_relay: appstream.Relay,
@@ -367,6 +368,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.billing_handlers = http.Billing_Handlers{auth = &graph.auth, billing = &graph.billing, ui_origin = config.ui_origin}
 
 	graph.repos.apps = sqlite.new_app_repository(&graph.sqlite_apps, &graph.db)
+	graph.repos.voice = sqlite.new_voice_repository(&graph.db)
 	graph.repos.webhooks = sqlite.new_event_webhook_repository(&graph.sqlite_webhooks,&graph.db)
  graph.repos.event_outbox = sqlite.new_event_outbox_repository(&graph.sqlite_event_outbox, &graph.db)
 	graph.repos.event_subscriptions = sqlite.new_event_subscription_repository(&graph.sqlite_event_subscriptions, &graph.db)
@@ -1277,6 +1279,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	// Enrollment is browser-approved only; see the /api/v1/device/* routes.
 	http.router_add_secure_forms(&graph.router, &graph.bridge_handlers)
 	http.router_add_apps(&graph.router, &graph.app_handlers)
+	graph.voice_handlers = http.Voice_Handlers{auth = &graph.auth, factory = &graph.uow_factory, bridges = &graph.bridge_runtime_registry, ids = &graph.ids, clock = &graph.clock}
+	http.router_add_voice(&graph.router, &graph.voice_handlers)
 	http.router_add(&graph.router, "GET", http.APP_AUTH_START_PATH, rawptr(&graph.app_gateway), http.app_auth_start_handler)
 	http.router_add_streams(&graph.router, &graph.bridge_handlers, &graph.user_handlers.ws_tickets)
 	http.router_add_upgrade(&graph.router, "GET", "/api/v1/bridge-ws", rawptr(&graph.bridge_handlers), http.bridge_ws_upgrade_handler)

@@ -2007,3 +2007,80 @@ test_app_delete_forgets_removed_machine_without_orders :: proc(t: ^testing.T) {
 	_, _, err = get_run(&w.svc, OWNER, run)
 	testing.expect_value(t, err.code, domain.Error_Code.Not_Found)
 }
+
+resolve_for_test :: proc(t: ^testing.T, w: ^World, who: contracts.Auth_Context, app_id: domain.App_ID, env, service: string) -> (Endpoint_Target, domain.Domain_Error) {
+	uow, began, err := iface.unit_of_work_begin(&w.factory)
+	if !testing.expect(t, began) do return {}, err
+	defer tx_end(&uow)
+	return endpoint_resolve(&uow.repos.apps, who, app_id, env, service)
+}
+
+@(test)
+test_endpoint_resolve_reads_current_ready_generation :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+
+	_, err := resolve_for_test(t, &w, OWNER, "app", "prod", "web")
+	testing.expect_value(t, err.code, domain.Error_Code.Conflict)
+	testing.expect_value(t, err.message, "app not running")
+	first := running(t, &w)
+	initial, ie := resolve_for_test(t, &w, OWNER, "app", "prod", "web")
+	ok(t, ie)
+	testing.expect(t, initial.run_id == first && initial.bridge_id == "brg_a" && initial.port > 0 && initial.state == .Ready && initial.protocol == .HTTP)
+
+	dev := running(t, &w, "dev")
+	other_env, oe := resolve_for_test(t, &w, OWNER, "app", "dev", "web")
+	ok(t, oe)
+	testing.expect(t, other_env.run_id == dev && other_env.run_id != initial.run_id && other_env.port != initial.port)
+
+	sim_exit(&w, "web", 3)
+	steps(&w)
+	_, gone := resolve_for_test(t, &w, OWNER, "app", "prod", "web")
+	testing.expect_value(t, gone.code, domain.Error_Code.Conflict)
+	steps(&w, 6)
+	next, ne := resolve_for_test(t, &w, OWNER, "app", "prod", "web")
+	ok(t, ne)
+	testing.expect(t, next.run_id == first && next.generation > initial.generation && next.port != initial.port)
+
+	// A newer production run without a ready endpoint must not fall back to
+	// the preceding run's still-ready row or to the other environment.
+	uow, began, _ := iface.unit_of_work_begin(&w.factory)
+	if !testing.expect(t, began) do return
+	r := &uow.repos.apps
+	ok(t, r.run_request_stop(r.ctx, "alice", first, {.User, "alice"}))
+	ok(t, r.run_create(r.ctx, {
+		run_id = "replacement", app_id = "app", env_id = "prod", owner_user_id = "alice",
+		version_id = "v1", source = .Published, commit_sha = SHA, status = .Starting,
+		desired = .Running, started_by = {.User, "alice"}, created_at = "2026-12-02T10:00:00Z",
+	}))
+	ok(t, tx_commit(&uow))
+	_, no_fallback := resolve_for_test(t, &w, OWNER, "app", "prod", "web")
+	testing.expect_value(t, no_fallback.code, domain.Error_Code.Conflict)
+}
+
+@(test)
+test_endpoint_resolve_authorizes_and_hides_deleted_apps :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	uow, began, _ := iface.unit_of_work_begin(&w.factory)
+	if !testing.expect(t, began) do return
+	_, foreign_err := endpoint_resolve(&uow.repos.apps, {kind = .Session, user_id = "bob"}, "app", "prod", "web")
+	_, machine := endpoint_resolve(&uow.repos.apps, {kind = .Bridge_Token, user_id = "alice"}, "app", "prod", "web")
+	testing.expect_value(t, foreign_err.code, domain.Error_Code.Not_Found)
+	testing.expect_value(t, machine.code, domain.Error_Code.Not_Found)
+	repo := &uow.repos.apps
+	for env_id in ([2]domain.App_Env_ID{"prod", "dev"}) {
+		ok(t, repo.grant_set(repo.ctx, {env_id = env_id, owner_user_id = "alice", bridge_id = "brg_a"}, false))
+	}
+	ok(t, tx_commit(&uow))
+
+	// An app with no runs has no active resources to stop before deletion.
+	ok(t, delete_app(&w.svc, OWNER, "photos", {confirm = "photos"}))
+	_, deleted := resolve_for_test(t, &w, OWNER, "app", "prod", "web")
+	testing.expect_value(t, deleted.code, domain.Error_Code.Not_Found)
+	testing.expect_value(t, deleted.message, foreign_err.message)
+}

@@ -1,0 +1,118 @@
+package contracts
+
+import "core:strings"
+
+Voice_Location :: struct {
+	kind: string,
+	app_id, env, service: string,
+	bridge_id, host, scheme: string,
+	port: int,
+	url, run_from_bridge_id: string,
+	allow_plain_http: bool,
+}
+
+Voice_Header :: struct {
+	name, value: string,
+	secret: bool,
+}
+
+// Configuration contains no credentials. Secret headers have only names here.
+Voice_Provider_Config :: struct {
+	name, kind, protocol: string,
+	location: Voice_Location,
+	base_path, auth_style, auth_name: string,
+	headers: []Voice_Header,
+	tls_verify: bool,
+	ca_pem: string,
+	connect_timeout_ms, request_timeout_ms: int,
+	model, voice, language: string,
+	speed: f64,
+	sample_rate: int,
+	response_format: string,
+	extra_json: string,
+}
+
+Voice_Provider :: struct {
+	id, owner_user_id: string,
+	using config: Voice_Provider_Config,
+	secret_bridge_id, secret_version: string,
+	last_test: Maybe(Voice_Last_Test) `json:"last_test,omitempty"`,
+	created_at, updated_at: string,
+}
+
+Voice_Last_Test :: struct {
+	at, op, error: string,
+	ok: bool,
+	metrics: map[string]f64,
+}
+
+Voice_Profile :: struct {
+	enabled: bool,
+	stt_provider_id, tts_provider_id, language: string,
+	voice_by_language: map[string]string,
+	vad: struct {
+		threshold: f64,
+		min_speech_ms, silence_ms: int,
+	},
+	interrupt_policy: string,
+	tool_cue: bool,
+	auto_hangup_min: int,
+}
+
+Voice_Target :: struct {
+	bridge_id, address, run_id: string,
+	port: int,
+	generation: i64,
+}
+
+Voice_Secret_Header :: struct {
+	name, value: string,
+}
+
+Voice_Secrets :: struct {
+	api_key: string,
+	secret_headers: []Voice_Secret_Header,
+}
+
+// Only the bridge opens this body. The Hub relays a bound, opaque vault token.
+Voice_Secret_Op :: struct {
+	provider_id, bridge_id, boot_id, version, nonce: string,
+	ts: i64,
+	body: Voice_Secrets,
+}
+
+Voice_Secret_Command :: struct {
+	type, command_id, provider_id, version, sealed: string,
+}
+
+Voice_Secret_Result :: struct {
+	type, command_id: string,
+	ok: bool,
+	error: string,
+}
+
+voice_token_valid :: proc(s: string, max_len: int) -> bool {
+	if len(s) == 0 || len(s) > max_len do return false
+	for c in transmute([]byte)s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') do return false
+	}
+	return true
+}
+
+voice_field_clean :: proc(s: string, max_size: int) -> bool {
+	if len(s) > max_size do return false
+	for b in transmute([]byte)s do if b < 32 || b == 127 do return false
+	return true
+}
+
+voice_header_name_valid :: proc(s: string) -> bool {
+	if len(s) == 0 || len(s) > 128 do return false
+	for b in transmute([]byte)s {
+		if !(b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || strings.index_byte("!#$%&'*+-.^`_|~", b) >= 0) do return false
+	}
+	switch strings.to_lower(s, context.temp_allocator) {
+	case "host", "connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade", "content-length":
+		return false
+	}
+	return true
+}
