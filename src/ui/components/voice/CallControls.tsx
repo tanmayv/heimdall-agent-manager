@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Icon, StatusPill, Text } from '@ui';
+import { Icon, IconButton, StatusPill, Text } from '@ui';
 import { useCallManager, useCallSnapshot } from './CallProvider';
 import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
 import type { CallTarget } from '../../services/voice/CallManager';
 
 const states = { waking: 'Waking', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', paused: 'Paused' };
 const focus = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus';
-const action = 'window-no-drag min-h-11 shrink-0 whitespace-nowrap md:min-h-7 ' + focus;
+// Keep the desktop control compact and keep the touch target on narrow or touch-only screens.
+const callAction = 'window-no-drag shrink-0 max-sm:min-h-11 max-sm:min-w-11 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11';
 
 
 export function CallButton({ target, disabledReason }: { target: CallTarget; disabledReason?: string }) {
@@ -107,24 +108,25 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
         </StatusPill>
       </div>
       {active.state === 'paused' &&
-        <Button variant="secondary" size="sm" className={action}
-          onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn">Resume</Button>}
+        <IconButton icon="play" label="Resume" size="sm" className={callAction}
+          onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn" />}
       <Waveform analyser={active.analyser} running={active.state === 'speaking'} />
       <div className="flex shrink-0 items-center gap-1">
-        <Button variant="ghost" size="sm" className={action} aria-pressed={active.muted}
-          onClick={manager.toggleMute} data-debug-id="voice-call-mute-btn">{active.muted ? 'Unmute' : 'Mute'}</Button>
-        <Button variant="danger" size="sm" className={action}
-          onClick={manager.hangup} data-debug-id="voice-call-hangup-btn">Hang up</Button>
+        <IconButton icon="mic" pressedIcon="mic-off" label="Mute microphone" pressed={active.muted}
+          size="sm" className={callAction} onClick={manager.toggleMute} data-debug-id="voice-call-mute-btn" />
+        <IconButton icon="phone-hangup" label="Hang up" variant="danger" size="sm"
+          className={callAction + ' bg-danger-soft'} onClick={manager.hangup} data-debug-id="voice-call-hangup-btn" />
       </div>
     </div>}
     {active?.caption && here && <p role="status" className="mt-2 break-words text-body-sm text-muted" data-debug-id="voice-call-caption">{active.caption}</p>}
     {issue && <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-lg)] bg-danger-soft px-3 py-2">
       <p role="alert" className="min-w-0 flex-1 break-words text-body-sm text-danger">{issue}</p>
-      {here && error?.retrySpeech && <Button variant="secondary" size="sm" className={action}
-        onClick={manager.retrySpeech} disabled={active.state === 'paused' || active.state === 'waking'}
-        data-debug-id="voice-call-retry-message">Retry message</Button>}
-      <Button variant="ghost" size="sm" className={action}
-        onClick={manager.dismiss} data-debug-id="voice-call-dismiss-error">Dismiss</Button>
+      {here && error?.retrySpeech && <IconButton icon="refresh" label="Retry message" variant="solid"
+        size="sm" className={callAction} onClick={manager.retrySpeech}
+        disabled={active.state === 'paused' || active.state === 'waking'}
+        data-debug-id="voice-call-retry-message" />}
+      <IconButton icon="close" label="Dismiss" size="sm" className={callAction}
+        onClick={manager.dismiss} data-debug-id="voice-call-dismiss-error" />
     </div>}
   </section>;
 }
@@ -157,9 +159,10 @@ export function CallIndicator({ compact = false }: { compact?: boolean }) {
       <time className="shrink-0 tabular-nums text-muted">{formatDuration(now - active.since)}</time>
       <span className={'shrink-0 ' + (active.state === 'paused' ? 'text-muted' : 'text-info')}>{states[active.state]}</span>
     </a>
-    <Button size="sm" variant="ghost" className={action} aria-pressed={active.muted} onClick={manager.toggleMute}
-      data-debug-id="voice-status-mute-btn">{active.muted ? 'Unmute' : 'Mute'}</Button>
-    <Button size="sm" variant="danger" className={action} onClick={manager.hangup} data-debug-id="voice-status-hangup-btn">Hang up</Button>
+    <IconButton icon="mic" pressedIcon="mic-off" label="Mute microphone" pressed={active.muted}
+      size="sm" className={callAction} onClick={manager.toggleMute} data-debug-id="voice-status-mute-btn" />
+    <IconButton icon="phone-hangup" label="Hang up" variant="danger" size="sm"
+      className={callAction + ' bg-danger-soft'} onClick={manager.hangup} data-debug-id="voice-status-hangup-btn" />
   </div>;
 }
 
@@ -188,11 +191,14 @@ export function CallConflictDialog() {
       Moving the call here stops its microphone and playback on the other device.
     </Text>
     <div className="mt-6 flex flex-wrap justify-end gap-2">
-      <Button autoFocus variant="ghost" className={action} onClick={manager.dismiss} data-debug-id="voice-conflict-cancel-btn">Cancel</Button>
-      {!sameAgent && <Button variant="secondary" className={action} disabled={!profile.currentData || profile.isFetching}
-        onClick={() => decide('replace')} data-debug-id="voice-conflict-replace-btn">End it and start new</Button>}
-      <Button variant="primary" className={action} disabled={!profile.currentData || profile.isFetching}
-        onClick={() => decide('move')} data-debug-id="voice-conflict-move-btn">Move call here</Button>
+      <IconButton autoFocus icon="close" label="Cancel" size="sm" className={callAction}
+        onClick={manager.dismiss} data-debug-id="voice-conflict-cancel-btn" />
+      {!sameAgent && <IconButton icon="refresh" label="End it and start new" variant="solid" size="sm" className={callAction}
+        disabled={!profile.currentData || profile.isFetching}
+        onClick={() => decide('replace')} data-debug-id="voice-conflict-replace-btn" />}
+      <IconButton icon="device" label="Move call here" variant="primary" size="sm" className={callAction}
+        disabled={!profile.currentData || profile.isFetching}
+        onClick={() => decide('move')} data-debug-id="voice-conflict-move-btn" />
     </div>
   </dialog>;
 }

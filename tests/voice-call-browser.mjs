@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from 'vite';
+import { assertCallButton } from './helpers/voiceCallButtons.mjs';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const width = Number(process.env.VOICE_VIEWPORT_WIDTH ?? 1024);
@@ -128,19 +129,38 @@ try {
       path: path.join(dir, 'call-strip-' + width + '.png'),
       style: '[data-debug-id="fixture-device-switcher"] { visibility: hidden }',
     });
+    if (width === 1440) {
+      const hitAreas = {};
+      for (const surface of ['call', 'status']) {
+        for (const [action, label] of [['mute', 'Mute microphone'], ['hangup', 'Hang up']]) {
+          const id = `voice-${surface}-${action}-btn`;
+          hitAreas[id] = await assertCallButton(page, id, label, 36);
+        }
+      }
+      await page.screenshot({ path: path.join(dir, 'call-controls-1440.png'), scale: 'css',
+        style: '[data-debug-id="fixture-device-switcher"] { visibility: hidden }' });
+      console.log(JSON.stringify({ viewport: width, hitAreas }));
+    }
     console.log(JSON.stringify({ viewport: width, left: edges.strip.left, right: edges.strip.right,
       waveform: edges.wave.width, backing: edges.backing, dpr: edges.dpr }));
   }
-  const canvasWidth = () => q('voice-playback-waveform').evaluate(canvas => canvas.width);
-  const beforeMute = await canvasWidth();
-  await q('voice-call-mute-btn').click();
-  await q('voice-call-mute-btn').getByText('Unmute', { exact: true }).waitFor();
-  await wait(previous => {
-    const canvas = document.querySelector('[data-debug-id="voice-playback-waveform"]');
-    return canvas.width < previous && canvas.width === Math.round(canvas.getBoundingClientRect().width * devicePixelRatio);
-  }, beforeMute);
-  assert.ok(await idleWaveform(), 'resizes and repaints even without a viewport resize');
-  await q('voice-call-mute-btn').click();
+  const mute = q('voice-call-mute-btn');
+  const muteGlyph = () => mute.locator('svg').innerHTML();
+  const unmutedGlyph = await muteGlyph();
+  const unmutedWidth = await q('voice-playback-waveform').evaluate(canvas => canvas.width);
+  await q('voice-status-return-link').focus();
+  await page.keyboard.press('Tab');
+  const statusMute = q('voice-status-mute-btn');
+  assert.equal(await statusMute.evaluate(node => node === document.activeElement && node.matches(':focus-visible')), true);
+  await page.keyboard.press('Space');
+  await page.waitForFunction(() => document.querySelector('[data-debug-id="voice-call-mute-btn"]')
+    ?.getAttribute('aria-pressed') === 'true');
+  assert.equal(await statusMute.getAttribute('aria-pressed'), 'true');
+  assert.notEqual(await muteGlyph(), unmutedGlyph, 'muted state changes the glyph');
+  assert.equal(await q('voice-playback-waveform').evaluate(canvas => canvas.width), unmutedWidth,
+    'muting does not shift the waveform');
+  assert.ok(await idleWaveform(), 'flat line remains centered after mute');
+  await mute.click();
   await page.setViewportSize({ width, height: compact ? 844 : 900 });
   await evaluate(() => window.fixture.idle());
   assert.equal(await evaluate(() => window.fixture.uplink.length), 0);
@@ -289,13 +309,15 @@ try {
   await q('voice-conflict-dialog').waitFor();
   await fits('voice-conflict-dialog');
   await shot('move-call-prompt');
+  await assertCallButton(page, 'voice-conflict-cancel-btn', 'Cancel', compact ? 44 : 36);
+  await assertCallButton(page, 'voice-conflict-move-btn', 'Move call here', compact ? 44 : 36);
   await q('voice-conflict-move-btn').click();
   await wait(count, ['laptop:capture.open', 1]);
   assert.equal(await evaluate(() => window.fixture.activeDevice()), 'laptop');
   const activity = await evaluate(() => window.fixture.activity);
   assert.ok(activity.indexOf('desktop:capture.close') < activity.indexOf('laptop:capture.open'));
   await q('voice-call-mute-btn').click();
-  await q('voice-call-mute-btn').getByText('Unmute', { exact: true }).waitFor();
+  assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'true');
   await q('voice-call-hangup-btn').click();
   await wait(count, ['laptop:capture.close', 1]);
   await q('voice-status-indicator').waitFor({ state: 'hidden' });
@@ -307,7 +329,7 @@ try {
   if (opus) assert.ok(opus.pages > 3 && Math.abs(opus.seconds - 0.384) < 0.025, 'native Ogg/Opus matches source duration');
   assert.deepEqual(pageErrors, []);
   const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'local Silero audio graph'],
-    opus, width, screenshots: 10, out: dir };
+    opus, width, screenshots: 11, out: dir };
   await fs.writeFile(path.join(dir, 'results.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
 } finally {

@@ -51,7 +51,9 @@ export type IconName =
   | 'play'
   | 'pause'
   | 'mic'
+  | 'mic-off'
   | 'phone'
+  | 'phone-hangup'
   | 'search'
   | 'device'
   | 'menu'
@@ -157,6 +159,10 @@ const PATHS: Record<IconName, ReactElement> = {
       <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" />
     </g>
   ),
+  'mic-off': <path fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round"
+    d="M3 3l18 18M9 9v2a3 3 0 0 0 5.12 2.12M9.16 5.04A3 3 0 0 1 15 6v4.2M5.5 11a6.5 6.5 0 0 0 10.91 4.77M18.5 11a6.48 6.48 0 0 1-.39 2.23M12 17.5V21M8.5 21h7" />,
+  'phone-hangup': <path fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round"
+    d="M2.2 12a1.5 1.5 0 0 0-.35 1.44l.8 2.5a1.5 1.5 0 0 0 1.86.97l3.24-.98a1.5 1.5 0 0 0 1.06-1.28l.23-2.13a11.6 11.6 0 0 1 5.92 0l.23 2.13a1.5 1.5 0 0 0 1.06 1.28l3.24.98a1.5 1.5 0 0 0 1.86-.97l.8-2.5a1.5 1.5 0 0 0-.35-1.44 14.7 14.7 0 0 0-19.6 0Z" />,
   search: (
     <g fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round">
       <circle cx={10.5} cy={10.5} r={6} />
