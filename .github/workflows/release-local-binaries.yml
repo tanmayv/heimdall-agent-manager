@@ -715,7 +715,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/libcurl-static
-          key: libcurl-static-windows-x64-${{ hashFiles('nix/libcurl-pin.json', 'scripts/windows/build-libcurl.ps1') }}
+          key: libcurl-static-windows-x64-${{ hashFiles('nix/libcurl-pin.json', 'nix/patches/curl-*.patch', 'scripts/windows/build-libcurl.ps1') }}
 
       - name: Build the pinned static libcurl
         if: ${{ steps.curl-cache.outputs.cache-hit != 'true' }}

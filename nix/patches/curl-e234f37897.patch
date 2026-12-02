@@ -1,0 +1,325 @@
+From e234f37897021513ae126d712e4903bcf5e058b8 Mon Sep 17 00:00:00 2001
+From: Michiel van Slobbe <michiel.van.slobbe@gmail.com>
+Date: Thu, 22 Oct 2026 18:02:44 +0200
+Subject: [PATCH] ws: mask outgoing payload in chunks
+
+ws_enc_write_payload() masks one byte at a time and calls
+Curl_bufq_write() once per byte. That limits WebSocket sends
+(curl_ws_send() and uploads through the ws encode reader) to about
+250 MB/s on one core, whatever the frame size.
+
+This change masks into a 1 KiB stack buffer, eight bytes at a time, with
+the mask rotated to the current offset. Each chunk then goes to the bufq
+in a single call. Partial writes and CURLE_AGAIN behave as before: the
+xor index and payload_remain advance only by the bytes the bufq
+accepted.
+
+The masking now lives in ws_enc_mask_write(), marked UNITTEST, and the
+new unit test 2607 drives it with random piece sizes, mask offsets and
+drains through a hard-limited bufq, so partial writes and CURLE_AGAIN
+are covered. It checks the output against a byte-by-byte reference.
+
+A microbenchmark of the function body (clang 22 -O2, one P-core of an
+i7-12700H, 64 MiB sent per frame size, median of 7 runs, output compared
+byte for byte against the old loop):
+
+| frame size | before    | after       |
+|------------|-----------|-------------|
+| 16 B       | 200 MB/s  | 1222 MB/s   |
+| 125 B      | 239 MB/s  | 7527 MB/s   |
+| 1000 B     | 244 MB/s  | 31319 MB/s  |
+| 16 KiB     | 245 MB/s  | 36416 MB/s  |
+| 1 MiB      | 245 MB/s  | 20796 MB/s  |
+
+Tests 2300-2304, 2601, 2607 and 2700-2723 pass in a debug build with
+ASan and UBSan.
+
+Closes #23567
+---
+ lib/ws.c                |  71 ++++++++++++++++++-----
+ tests/data/Makefile.am  |   1 +
+ tests/data/test2607     |  19 ++++++
+ tests/unit/Makefile.inc |   1 +
+ tests/unit/unit2607.c   | 125 ++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 202 insertions(+), 15 deletions(-)
+ create mode 100644 tests/data/test2607
+ create mode 100644 tests/unit/unit2607.c
+
+diff --git a/lib/ws.c b/lib/ws.c
+index 0895cfdd409e..9bce4c052131 100644
+--- a/lib/ws.c
++++ b/lib/ws.c
+@@ -998,37 +998,78 @@ static CURLcode ws_enc_write_head(struct Curl_easy *data,
+   return ws_enc_add_frame(data, enc, flags, payload_len, out);
+ }
+ 
++/*
++ * Mask and append payload to the bufq in chunks.
++ *
++ * @unittest 2607
++ */
++UNITTEST CURLcode ws_enc_mask_write(const uint8_t *mask, unsigned int *pxori,
++                                    const uint8_t *buf, size_t len,
++                                    struct bufq *out, size_t *pnwritten);
++UNITTEST CURLcode ws_enc_mask_write(const uint8_t *mask, unsigned int *pxori,
++                                    const uint8_t *buf, size_t len,
++                                    struct bufq *out, size_t *pnwritten)
++{
++  CURLcode result;
++  size_t i, done = 0;
++
++  *pnwritten = 0;
++  while(done < len) {
++    uint8_t tmp[1024];
++    uint8_t mask8[8];
++    uint64_t m;
++    size_t n = CURLMIN(len - done, sizeof(tmp));
++    size_t nwritten;
++
++    for(i = 0; i < 8; i++)
++      mask8[i] = mask[(*pxori + i) & 3];
++    memcpy(&m, mask8, 8);
++    for(i = 0; i + 8 <= n; i += 8) {
++      uint64_t v;
++      memcpy(&v, &buf[done + i], 8);
++      v ^= m;
++      memcpy(&tmp[i], &v, 8);
++    }
++    for(; i < n; i++)
++      tmp[i] = buf[done + i] ^ mask8[i & 7];
++
++    result = Curl_bufq_write(out, tmp, n, &nwritten);
++    if(result) {
++      if((result != CURLE_AGAIN) || !done)
++        return result;
++      break;
++    }
++    done += nwritten;
++    *pxori = (*pxori + (unsigned int)nwritten) & 3;
++    if(nwritten < n)
++      break;
++  }
++  *pnwritten = done;
++  return CURLE_OK;
++}
++
+ static CURLcode ws_enc_write_payload(struct ws_encoder *enc,
+                                      struct Curl_easy *data,
+                                      const uint8_t *buf, size_t buflen,
+                                      struct bufq *out, size_t *pnwritten)
+ {
+   CURLcode result;
+-  size_t i, len, n, remain;
++  size_t len, remain;
+ 
+   *pnwritten = 0;
+   if(Curl_bufq_is_full(out))
+     return CURLE_AGAIN;
+ 
+-  /* not the most performant way to do this */
+   len = buflen;
+   remain = curlx_sotouz_range(enc->payload_remain, 0, SIZE_MAX);
+   if(remain < len)
+     len = remain;
+ 
+-  for(i = 0; i < len; ++i) {
+-    uint8_t c = buf[i] ^ enc->mask[enc->xori];
+-    result = Curl_bufq_write(out, &c, 1, &n);
+-    if(result) {
+-      if((result != CURLE_AGAIN) || !i)
+-        return result;
+-      break;
+-    }
+-    enc->xori++;
+-    enc->xori &= 3;
+-  }
+-  *pnwritten = i;
+-  enc->payload_remain -= (curl_off_t)i;
++  result = ws_enc_mask_write(enc->mask, &enc->xori, buf, len, out,
++                             pnwritten);
++  if(result)
++    return result;
++  enc->payload_remain -= (curl_off_t)*pnwritten;
+   ws_enc_info(enc, data, "buffered");
+   return CURLE_OK;
+ }
+diff --git a/tests/data/Makefile.am b/tests/data/Makefile.am
+index d106e3738360..c0951da3b4b8 100644
+--- a/tests/data/Makefile.am
++++ b/tests/data/Makefile.am
+@@ -2013,6 +2013,7 @@ TESTCASES = \
+   test2604 \
+   test2605 \
+   test2606 \
++  test2607 \
+   test2622 \
+   test2700 \
+   test2701 \
+diff --git a/tests/data/test2607 b/tests/data/test2607
+new file mode 100644
+index 000000000000..50e0854d7681
+--- /dev/null
++++ b/tests/data/test2607
+@@ -0,0 +1,19 @@
++<?xml version="1.0" encoding="US-ASCII"?>
++<testcase>
++<info>
++<keywords>
++unittest
++WebSocket
++</keywords>
++</info>
++
++<client>
++<features>
++unittest
++ws
++</features>
++<name>
++WebSocket payload masking into a hard-limited bufq
++</name>
++</client>
++</testcase>
+diff --git a/tests/unit/Makefile.inc b/tests/unit/Makefile.inc
+index 52296b056606..ab3372907b3f 100644
+--- a/tests/unit/Makefile.inc
++++ b/tests/unit/Makefile.inc
+@@ -91,6 +91,7 @@ TESTS_C = \
+   unit2604.c \
+   unit2605.c \
+   unit2606.c \
++  unit2607.c \
+   unit3200.c \
+   unit3205.c \
+   unit3211.c \
+diff --git a/tests/unit/unit2607.c b/tests/unit/unit2607.c
+new file mode 100644
+index 000000000000..51a28412415b
+--- /dev/null
++++ b/tests/unit/unit2607.c
+@@ -0,0 +1,125 @@
++/***************************************************************************
++ *                                  _   _ ____  _
++ *  Project                     ___| | | |  _ \| |
++ *                             / __| | | | |_) | |
++ *                            | (__| |_| |  _ <| |___
++ *                             \___|\___/|_| \_\_____|
++ *
++ * Copyright (C) Daniel Stenberg, <daniel@haxx.se>, et al.
++ *
++ * This software is licensed as described in the file COPYING, which
++ * you should have received as part of this distribution. The terms
++ * are also available at https://curl.se/docs/copyright.html.
++ *
++ * You may opt to use, copy, modify, merge, publish, distribute and/or sell
++ * copies of the Software, and permit persons to whom the Software is
++ * furnished to do so, under the terms of the COPYING file.
++ *
++ * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
++ * KIND, either express or implied.
++ *
++ * SPDX-License-Identifier: curl
++ *
++ ***************************************************************************/
++#include "unitcheck.h"
++#include "urldata.h"
++#include "bufq.h"
++
++/* Test ws_enc_mask_write(): payload pushed in random pieces into a
++ * hard-limited bufq, with random drains in between, must come out
++ * masked exactly as with a byte-by-byte reference, and the xor index
++ * must only advance by the bytes the bufq accepted. */
++
++#ifndef CURL_DISABLE_WEBSOCKETS
++
++static unsigned int t2607_rand(unsigned int *seed)
++{
++  *seed = *seed * 1103515245U + 12345U;
++  return (*seed >> 16) & 0x7fff;
++}
++
++static CURLcode test_unit2607(const char *arg)
++{
++  UNITTEST_BEGIN_SIMPLE
++
++  static uint8_t pool[8192];
++  static uint8_t piece[3000];
++  static uint8_t drained[2048];
++  unsigned int seed = 2607;
++  unsigned int round;
++  size_t i;
++
++  for(i = 0; i < sizeof(pool); i++)
++    pool[i] = (uint8_t)t2607_rand(&seed);
++
++  for(round = 0; round < 300; round++) {
++    struct bufq q;
++    uint8_t mask[4];
++    unsigned int xori0 = t2607_rand(&seed) & 3;
++    unsigned int xori = xori0;
++    size_t chunk_size = 1 + (t2607_rand(&seed) % 700);
++    size_t max_chunks = 1 + (t2607_rand(&seed) % 3);
++    size_t sent = 0;   /* bytes accepted by the bufq */
++    size_t checked = 0; /* bytes read back and verified */
++    unsigned int step;
++
++    for(i = 0; i < 4; i++)
++      mask[i] = (uint8_t)t2607_rand(&seed);
++    Curl_bufq_init(&q, chunk_size, max_chunks);
++
++    for(step = 0; step < 100; step++) {
++      size_t len = t2607_rand(&seed) % sizeof(piece);
++      size_t drain = t2607_rand(&seed) % sizeof(drained);
++      size_t before = Curl_bufq_len(&q);
++      bool full = Curl_bufq_is_full(&q);
++      size_t nwritten, nread;
++      CURLcode result;
++
++      for(i = 0; i < len; i++)
++        piece[i] = pool[(sent + i) % sizeof(pool)];
++      result = ws_enc_mask_write(mask, &xori, piece, len, &q, &nwritten);
++      if(full && len) {
++        fail_unless(result == CURLE_AGAIN, "full bufq must return AGAIN");
++        fail_unless(!nwritten, "full bufq must not take data");
++      }
++      else {
++        fail_unless(result == CURLE_OK, "unexpected result");
++        fail_unless(nwritten <= len, "wrote more than given");
++        fail_unless(!len || nwritten, "no progress on non-full bufq");
++      }
++      fail_unless(Curl_bufq_len(&q) == before + nwritten,
++                  "bufq length does not match nwritten");
++      sent += nwritten;
++      fail_unless(xori == ((xori0 + sent) & 3), "xor index out of step");
++
++      result = Curl_bufq_read(&q, drained, drain, &nread);
++      fail_unless(!result || result == CURLE_AGAIN, "read failed");
++      for(i = 0; i < nread; i++) {
++        size_t k = checked + i;
++        uint8_t want = pool[k % sizeof(pool)] ^ mask[(xori0 + k) & 3];
++        if(drained[i] != want) {
++          /* report the first difference only */
++          fail_unless(drained[i] == want,
++                      "masked output differs from reference");
++          break;
++        }
++      }
++      checked += nread;
++    }
++    fail_unless(checked + Curl_bufq_len(&q) == sent, "lost data");
++    Curl_bufq_free(&q);
++  }
++
++  UNITTEST_END_SIMPLE
++}
++
++#else
++
++static CURLcode test_unit2607(const char *arg)
++{
++  UNITTEST_BEGIN_SIMPLE
++  puts("not tested since WebSocket is disabled");
++  UNITTEST_END_SIMPLE
++}
++
++#endif

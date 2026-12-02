@@ -1,0 +1,114 @@
+From e84f95a6012c1ca209e37b9be5e1481bf12a061b Mon Sep 17 00:00:00 2001
+From: Daniel Stenberg <daniel@haxx.se>
+Date: Thu, 15 Oct 2026 20:55:25 +0200
+Subject: [PATCH] rtsp: refuse doing uploads with CRLF conversions
+
+Since then it doesn't know how big it gets.
+
+Verified by test 2622
+
+Reported-by: revolik on hackerone
+Closes #23425
+---
+ lib/rtsp.c             |  4 ++++
+ tests/data/Makefile.am |  2 +-
+ tests/data/test2622    | 46 ++++++++++++++++++++++++++++++++++++++++++
+ tests/libtest/lib568.c |  4 ++++
+ 4 files changed, 55 insertions(+), 1 deletion(-)
+ create mode 100644 tests/data/test2622
+
+diff --git a/lib/rtsp.c b/lib/rtsp.c
+index 72b57c0ca5ef..3d7fff17a751 100644
+--- a/lib/rtsp.c
++++ b/lib/rtsp.c
+@@ -232,6 +232,10 @@ static CURLcode rtsp_setup_body(struct Curl_easy *data,
+     }
+ 
+     if(req_clen > 0) {
++      if(data->set.crlf) {
++        failf(data, "Cannot do CRLF conversions on upload");
++        return CURLE_UPLOAD_FAILED;
++      }
+       /* As stated in the http comments, it is probably not wise to
+        * actually set a custom Content-Length in the headers */
+       if(!Curl_checkheaders(data, STRCONST("Content-Length"))) {
+diff --git a/tests/data/Makefile.am b/tests/data/Makefile.am
+index 5eadd364556e..2be7b179166c 100644
+--- a/tests/data/Makefile.am
++++ b/tests/data/Makefile.am
+@@ -2008,7 +2008,7 @@ TESTCASES = \
+   test2604 \
+   test2605 \
+   test2606 \
+-  \
++  test2622 \
+   test2700 \
+   test2701 \
+   test2702 \
+diff --git a/tests/data/test2622 b/tests/data/test2622
+new file mode 100644
+index 000000000000..b66962125ddc
+--- /dev/null
++++ b/tests/data/test2622
+@@ -0,0 +1,46 @@
++<?xml version="1.0" encoding="US-ASCII"?>
++<testcase>
++<info>
++<keywords>
++RTSP
++ANNOUNCE
++CRLF
++libtest
++</keywords>
++</info>
++
++# Server-side
++<reply>
++
++</reply>
++
++# Client-Side
++<client>
++<server>
++rtsp
++</server>
++
++<name>
++RTSP upload with requested CRLF conversion fails
++</name>
++<command>
++rtsp://%HOSTIP:%RTSPPORT/%TESTNUMBER %LOGDIR/file%TESTNUMBER.txt crlf
++</command>
++
++<file name="%LOGDIR/file%TESTNUMBER.txt">
++content
++</file>
++<tool>
++lib568
++</tool>
++</client>
++
++<verify>
++
++# CURLE_UPLOAD_FAILED
++<errorcode>
++25
++</errorcode>
++</verify>
++
++</testcase>
+diff --git a/tests/libtest/lib568.c b/tests/libtest/lib568.c
+index 654de68461a3..3273885a4725 100644
+--- a/tests/libtest/lib568.c
++++ b/tests/libtest/lib568.c
+@@ -90,6 +90,10 @@ static CURLcode test_lib568(const char *URL)
+   easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)file_info.st_size);
+   easy_setopt(curl, CURLOPT_VERBOSE, 1L);
+ 
++  if(libtest_arg3 && !strcmp(libtest_arg3, "crlf")) {
++    easy_setopt(curl, CURLOPT_CRLF, 1L);
++  }
++
+   /* Do the ANNOUNCE */
+   result = curl_easy_perform(curl);
+   if(result)
