@@ -6,6 +6,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 import c "odin_test:contracts"
 import speech "odin_test:lib/speech"
 import fake "odin_test:lib/speech/testengine"
@@ -202,9 +203,54 @@ voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^t
 	testing.expect(t, strings.contains(detected.request, "verbose_json") && !strings.contains(detected.request, `name="language"`))
 	testing.expect_value(t, entry.language.locked, "hi")
 
+	// A successful empty replacement must explicitly clear the visible draft.
+	// Provider failures, in contrast, must not change it.
+	oversized := strings.repeat("x", BRIDGE_VOICE_TRANSCRIPT_CAP+1, context.temp_allocator)
+	cases := [?]struct{body: string, status: int, publishes_clear: bool}{
+		{`{"text":""}`, 200, true},
+		{`{"text":" \t "}`, 200, true},
+		{fmt.tprintf(`{{"text":"%s"}}`, oversized), 200, true},
+		{`{"error":"temporarily unavailable"}`, 503, false},
+	}
+	for step in cases {
+		engine: fake.Engine
+		if !testing.expect(t, fake.start(&engine, step.body, status = step.status)) do return
+		defer fake.destroy(&engine)
+		command.config.location.port = engine.port
+		entry.stt_command = command
+		resize(&entry.pcm_or_ogg, len(entry.pcm_or_ogg) + BRIDGE_VOICE_SNAPSHOT_STEP)
+		before := len(entry.outbound)
+		bridge_voice_snapshot_poll(&entry)
+		if !testing.expect(t, entry.snapshot_stt != nil) do return
+		thread.join(entry.snapshot_stt.worker)
+		fake.stop(&engine)
+		bridge_voice_snapshot_poll(&entry)
+		want := 2 if step.publishes_clear else 1
+		if !testing.expect_value(t, len(entry.outbound)-before, want) do return
+		if step.publishes_clear {
+			wire := entry.outbound[before+1]
+			testing.expect(t, strings.contains(wire, `"type":"transcript.partial"`) &&
+				strings.contains(wire, `"stage":"snapshot"`) &&
+				strings.contains(wire, `"text":""`), wire)
+		}
+	}
+
+	{
+		qerr := speech.queue_acquire(&bridge_speech_queue, .Live_Call, timeout = 5*time.Second)
+		if !testing.expect(t, qerr == "") do return
+		defer speech.queue_release(&bridge_speech_queue)
+		before := len(entry.outbound)
+		resize(&entry.pcm_or_ogg, len(entry.pcm_or_ogg) + BRIDGE_VOICE_SNAPSHOT_STEP)
+		bridge_voice_snapshot_poll(&entry)
+		if !testing.expect(t, entry.snapshot_stt != nil) do return
+		thread.join(entry.snapshot_stt.worker)
+		bridge_voice_snapshot_poll(&entry)
+		testing.expect(t, len(entry.outbound) == before, "busy engine emits no meter or clear")
+	}
+
 	command.config.location.port = preview.port
 	entry.stt_command = command
-	resize(&entry.pcm_or_ogg, BRIDGE_VOICE_SNAPSHOT_AUTO_STEP + BRIDGE_VOICE_SNAPSHOT_STEP)
+	resize(&entry.pcm_or_ogg, len(entry.pcm_or_ogg) + BRIDGE_VOICE_SNAPSHOT_STEP)
 	bridge_voice_snapshot_poll(&entry)
 	if !testing.expect(t, entry.snapshot_stt != nil, "after lock, request at the 0.9 s step") do return
 	thread.join(entry.snapshot_stt.worker)
@@ -223,9 +269,9 @@ voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^t
 	testing.expect(t, entry.snapshot_stt == nil && entry.file_stt == nil)
 	testing.expect(t, strings.contains(preview.request, `name="language"`) && strings.contains(preview.request, "\r\nhi\r\n"))
 	testing.expect(t, strings.contains(final.request, `name="language"`) && strings.contains(final.request, string(full_wav)))
-	if !testing.expect_value(t, len(entry.outbound), 6) do return
-	testing.expect(t, strings.contains(entry.outbound[4], `"type":"transcript.final"`) &&
-		strings.contains(entry.outbound[4], "independent final"))
-	testing.expect(t, strings.contains(entry.outbound[5], `"type":"speech.ready"`))
+	if !testing.expect_value(t, len(entry.outbound), 13) do return
+	testing.expect(t, strings.contains(entry.outbound[11], `"type":"transcript.final"`) &&
+		strings.contains(entry.outbound[11], "independent final"))
+	testing.expect(t, strings.contains(entry.outbound[12], `"type":"speech.ready"`))
 	for control in entry.outbound do testing.expect(t, !strings.contains(control, "later preview"))
 }

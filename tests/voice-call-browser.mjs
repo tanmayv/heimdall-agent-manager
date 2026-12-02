@@ -148,6 +148,8 @@ try {
   await evaluate(() => window.fixture.partial('Different interim words', 'snapshot'));
   await transcript.getByText('Different interim words', { exact: true }).waitFor();
   assert.equal(await transcript.getByText('Interim only', { exact: true }).count(), 0);
+  await evaluate(() => window.fixture.partial('', 'snapshot'));
+  await transcript.waitFor({ state: 'hidden' });
   assert.equal(await evaluate(() => window.fixture.transcripts.length), 0, 'preview never enters the message sender');
   await page.setViewportSize({ width: 320, height: 760 });
   await evaluate(() => window.fixture.partial('A'.repeat(120), 'snapshot'));

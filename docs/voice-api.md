@@ -144,7 +144,9 @@ and retry after readiness. The Hub does not forward its buffered uplink.
 
 PCM16 calls using REST transcription can receive `transcript.partial` with
 `stage: "snapshot"` while capture is active. Snapshots contain the growing
-utterance, not a text delta. They run at roughly 0.9 seconds of new audio per
+utterance, not a text delta. An empty replacement clears the previous
+hypothesis. A skipped, failed, or cancelled request emits no replacement.
+Snapshots run at roughly 0.9 seconds of new audio per
 request, with a 2.7-second first window in Auto before a language is detected.
 The bridge skips snapshots when the speech queue is busy and cancels any
 pending preview when capture ends or is discarded. Remote Ogg/Opus is sent as a

@@ -20,6 +20,7 @@ BRIDGE_VOICE_AUDIO_CAP :: 60 * BRIDGE_VOICE_PCM_BYTES_PER_SECOND
 BRIDGE_VOICE_SNAPSHOT_STEP :: 9 * BRIDGE_VOICE_PCM_BYTES_PER_SECOND / 10
 BRIDGE_VOICE_SNAPSHOT_AUTO_STEP :: 3 * BRIDGE_VOICE_SNAPSHOT_STEP
 BRIDGE_VOICE_SNAPSHOT_TIMEOUT_MS :: 4000
+BRIDGE_VOICE_TRANSCRIPT_CAP :: 4096
 BRIDGE_VOICE_TTS_CAP :: 512 * 1024
 BRIDGE_VOICE_DRAIN_BUDGET :: 64 * 1024
 
@@ -56,7 +57,7 @@ Bridge_Voice_File_STT :: struct {
 	attachment: ^Bridge_Voice_Attachment,
 	worker: ^thread.Thread,
 	clip: [dynamic]byte,
-	pcm, advisory: bool,
+	pcm, advisory, recognized: bool,
 	language: string,
 	cancel, done: bool,
 	text, detected, err: string,
@@ -391,7 +392,7 @@ bridge_voice_final :: proc(entry: ^Bridge_Voice_Attachment, text, language: stri
 	previous := entry.language.locked
 	language := speech.language_observe(&entry.language, language, time.tick_since(entry.speech_started))
 	if previous == "" && entry.language.locked != "" do entry.language.locked = strings.clone(entry.language.locked)
-	if len(text) > 4096 {
+	if len(text) > BRIDGE_VOICE_TRANSCRIPT_CAP {
 		bridge_voice_stt_error(entry, "voice_transcript_limit")
 		return
 	}
@@ -455,6 +456,8 @@ bridge_voice_file_worker :: proc(data: rawptr) {
 	result, _, stt_err := speech.transcribe(p, clip, {language = job.language,
 		detect_language = true, cancel = &job.cancel}, max_seconds = 60)
 	if stt_err != "" { job.err = strings.clone(string(stt_err)); return }
+	job.recognized = true
+	if job.advisory && len(result.text) > BRIDGE_VOICE_TRANSCRIPT_CAP do return
 	job.text, job.detected = strings.clone(result.text), strings.clone(result.language)
 }
 
@@ -480,18 +483,20 @@ bridge_voice_file_destroy :: proc(slot: ^^Bridge_Voice_File_STT) {
 bridge_voice_snapshot_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 	if job := entry.snapshot_stt; job != nil {
 		if !sync.atomic_load(&job.done) do return
-		if entry.collecting && !sync.atomic_load(&job.cancel) && job.err == "" &&
-		   len(job.text) <= 4096 && strings.trim_space(job.text) != "" {
+		if entry.collecting && !sync.atomic_load(&job.cancel) && job.recognized {
+			// A completed blank or oversized hypothesis replaces the old
+			// preview with nothing. Skipped or failed requests do not.
+			text := job.text if strings.trim_space(job.text) != "" else ""
 			// Only an Auto request with a valid language code can establish a
 			// lock. The duration comes from the copied PCM, not wall time.
-			if job.language == "" && bridge_voice_snapshot_language_valid(job.detected) {
+			if text != "" && job.language == "" && bridge_voice_snapshot_language_valid(job.detected) {
 				previous := entry.language.locked
 				recognized := time.Duration(len(job.clip))*time.Second / BRIDGE_VOICE_PCM_BYTES_PER_SECOND
 				_ = speech.language_observe(&entry.language, job.detected, recognized)
 				if previous == "" && entry.language.locked != "" do entry.language.locked = strings.clone(entry.language.locked)
 			}
 			_ = bridge_voice_control(entry, {type = "transcript.partial", stage = "snapshot",
-				utterance_id = entry.utterance, text = job.text})
+				utterance_id = entry.utterance, text = text})
 		}
 		bridge_voice_file_destroy(&entry.snapshot_stt)
 	}
@@ -545,7 +550,7 @@ bridge_voice_stt_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		if ev.final && entry.waiting {
 			bridge_voice_final(entry, ev.text, "")
 			bridge_voice_stt_reset(entry, false)
-		} else if !ev.final && ev.text != "" && entry.utterance != "" && len(ev.text) <= 4096 {
+		} else if !ev.final && ev.text != "" && entry.utterance != "" && len(ev.text) <= BRIDGE_VOICE_TRANSCRIPT_CAP {
 			_ = bridge_voice_control(entry, {type = "transcript.partial", utterance_id = entry.utterance, text = ev.text})
 		}
 		if !more do break
