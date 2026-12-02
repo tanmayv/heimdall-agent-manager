@@ -284,7 +284,11 @@ agent_action_chat_prepare_reply_handler :: proc(ctx: rawptr, req: Request) -> Re
 	if !ok do return resp
 	if inst.bridge_id != auth.bridge_id do return respond_error(domain.domain_error(.Conflict, "reply belongs to a superseded assignment"), req.request_id)
 	params := json_object_raw(req.body, "params")
-	scope, origin, err := bots_service.prepare_canonical_reply(h.bots, inst, strings.trim_space(json_string(params,"reply_to")))
+	stable_id := json_string(params, "reply_message_id")
+	if stable_id != "" && !contracts.chat_stable_reply_id(stable_id) {
+		return respond_error(domain.domain_error(.Validation_Failed, "invalid stable reply message ID"),req.request_id)
+	}
+	scope, origin, err := bots_service.prepare_canonical_reply(h.bots, inst, strings.trim_space(json_string(params,"reply_to")), stable_id)
 	if err.code != .None do return respond_error(err,req.request_id)
 	raw, json_err := json.marshal(struct {
 		scope: type_of(scope),
@@ -327,19 +331,35 @@ agent_action_chat_send_to_user_handler :: proc(ctx: rawptr, req: Request) -> Res
 	input := content_service.Message_Input{body = json_string(params, "body"), artifact_ids_json = json_array_optional(params, "artifact_ids"), message_type = json_string(params, "message_type"), metadata_json = metadata_json, reply_to_message_id = strings.trim_space(json_string(params, "reply_to"))}
 	proof := content_service.Reply_Source_Proof{input_message_id=json_string(params,"input_message_id"),proof=json_string(params,"source_proof")}
 	reply_id := json_string(params,"channel_reply_id")
+	stable_id := json_string(params,"reply_message_id")
 	if (reply_id!="") != (proof.input_message_id!="" && proof.proof!="") ||
 	   (proof.input_message_id!="") != (proof.proof!="") {
 		return respond_error(domain.domain_error(.Validation_Failed, "incomplete channel reply proof"),req.request_id)
 	}
+	if stable_id == "" && reply_id != "" && !strings.has_prefix(reply_id,"msg_chreply_") {
+		return respond_error(domain.domain_error(.Validation_Failed, "invalid channel reply message ID"),req.request_id)
+	}
 	msg: domain.Chat_Message
 	saved: bool
+	replayed: bool
 	err: domain.Domain_Error
-	if reply_id == "" {
+	if stable_id != "" {
+		if !contracts.chat_stable_reply_id(stable_id) || input.reply_to_message_id == "" ||
+		   (input.message_type != "" && input.message_type != "text") || (reply_id != "" && reply_id != stable_id) {
+			return respond_error(domain.domain_error(.Validation_Failed, "invalid stable text reply"),req.request_id)
+		}
+		msg,saved,err = content_service.send_agent_message_with_id(h.content,auth,inst.agent_instance_id,input,stable_id,&inst,proof,&replayed)
+	} else if reply_id == "" {
 		msg,saved,err = content_service.send_agent_message(h.content,auth,inst.agent_instance_id,input,&inst)
 	} else {
 		msg,saved,err = content_service.send_agent_message_with_id(h.content,auth,inst.agent_instance_id,input,reply_id,&inst,proof)
 	}
 	if !saved do return respond_error(err, req.request_id)
+	if replayed {
+		b := strings.builder_make(allocator=context.temp_allocator)
+		write_message_json(&b,msg,h.content)
+		return respond_success(strings.to_string(b),req.request_id,auth_ctx_server_time(req),200)
+	}
 	// Notify the human's UI so it can toast + raise an OS notification. This is a
 	// metadata event with a SHORT body preview (<=140 chars) — the full body is
 	// still fetched durably via REST (fetch_required). System messages

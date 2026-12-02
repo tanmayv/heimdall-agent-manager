@@ -61,7 +61,11 @@ send_generation_message :: proc(h: ^Content_Handlers, auth: contracts.Auth_Conte
 	if !inserted {
 		saved, found, get_err := iface.content_get_message(repo, id)
 		if !found do return {}, {}, false, get_err
-		if saved.conversation_id != cid || string(saved.owner_user_id) != auth.user_id || saved.body != input.body || saved.artifact_ids_json != artifact_json_or_empty(input.artifact_ids_json) do return {}, {}, false, domain.domain_error(.Conflict, "this request key already belongs to another message")
+		if saved.conversation_id != cid || string(saved.owner_user_id) != auth.user_id ||
+		   saved.body != input.body || saved.artifact_ids_json != artifact_json_or_empty(input.artifact_ids_json) ||
+		   !client_voice_metadata_equal(saved.metadata_json, input.metadata_json) {
+			return {}, {}, false, domain.domain_error(.Conflict, "this request key already belongs to another message")
+		}
 		return saved, {.Pending, contracts.MESSAGE_DELIVERY_REASON_DELIVERY_UNAVAILABLE}, false, {}
 	}
 	if !state.enabled || i64(expected) != state.generation do return {}, {}, false, domain.domain_error(.Conflict, "conversation activation changed; refresh before sending")
@@ -77,6 +81,46 @@ send_generation_message :: proc(h: ^Content_Handlers, auth: contracts.Auth_Conte
 	if h.write_policy.deliver != nil do return m, h.write_policy.deliver(h.write_policy.ctx,h.content,auth,m,state.generation), true, {}
 	delivery, _ := content.deliver_user_message(h.content, auth, cid, m)
 	return m, delivery, true, {}
+}
+
+// Compare only the client-owned namespace, not server-added markers such as
+// action_card_outcome. Map order and equivalent JSON number encodings are not
+// request identity, but different sealed playback excerpts are.
+client_voice_metadata_equal :: proc(stored, incoming: string) -> bool {
+	left := client_voice_metadata(stored)
+	right := client_voice_metadata(incoming)
+	if len(left) != len(right) do return false
+	for key, expected in left {
+		actual, found := right[key]
+		if !found || !client_voice_field_equal(expected, actual) do return false
+	}
+	return true
+}
+
+client_voice_metadata :: proc(raw: string) -> json.Object {
+	if raw == "" do return nil
+	value, err := json.parse_string(raw, parse_integers=true, allocator=context.temp_allocator)
+	obj, ok := value.(json.Object)
+	if err != nil || !ok do return nil
+	voice, _ := obj["voice"].(json.Object)
+	return voice
+}
+
+client_voice_field_equal :: proc(a, b: json.Value) -> bool {
+	#partial switch v in a {
+	case json.String:
+		text, ok := b.(json.String)
+		return ok && v == text
+	case json.Integer:
+		if num, ok := b.(json.Integer); ok do return v == num
+		if num, ok := b.(json.Float); ok && -9223372036854775808.0 <= num && num < 9223372036854775808.0 {
+			return i64(v) == i64(num) && f64(i64(num)) == num
+		}
+	case json.Float:
+		if num, ok := b.(json.Float); ok do return v == num
+		if _, ok := b.(json.Integer); ok do return client_voice_field_equal(b,a)
+	}
+	return false
 }
 
 conversation_require_live :: proc(repo: ^iface.Agent_Repository, instance_id: string) -> domain.Domain_Error {

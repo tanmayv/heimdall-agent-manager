@@ -332,7 +332,9 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 	// ---- chat -------------------------------------------------------------
 	case "agent.chat.send":
 		// to == "user" -> send-to-user; else to is an agent-instance-id.
-		to := strings.trim_space(bridge_local_extract_json_string(params, "to", ""))
+		target := bridge_local_extract_json_string(params, "to", "")
+		defer delete(target)
+		to := strings.trim_space(target)
 		if to == "user" {
 			return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "chat", "send-to-user")}
 		}

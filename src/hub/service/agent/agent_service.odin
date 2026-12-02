@@ -1177,6 +1177,24 @@ agent_service_send_pty_input :: proc(service: ^Agent_Service, auth: contracts.Au
 
 send_pty_input :: agent_service_send_pty_input
 
+cancel_turn :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: contracts.Agent_Turn_Cancel_Input) -> (bool, domain.Domain_Error) {
+	inst, ok, err := get_instance(service, auth, instance_id)
+	if !ok do return false, err
+	if strings.trim_space(input.reason) == "" || len(input.reason) > 80 {
+		return false, domain.domain_error(.Validation_Failed, "reason must be between 1 and 80 bytes")
+	}
+	if inst.bridge_id == "" do return false, domain.domain_error(.Bridge_Offline, "agent instance has no bridge")
+	cmd_id := platform.generate_id(service.ids, "cmd_cancel_")
+	body, enc_err := json.marshal(contracts.Agent_Turn_Cancel_Command{
+		type = contracts.AGENT_TURN_CANCEL_COMMAND, command_id = cmd_id,
+		agent_instance_id = instance_id, launch_epoch = inst.launch_epoch, reason = input.reason,
+	}, allocator = context.temp_allocator)
+	if enc_err != nil do return false, domain.domain_error(.Internal_Error, "could not encode turn cancellation")
+	return project_service.bridge_command_send_runtime_checked(service.bridge_command_sink, {
+		bridge_id = inst.bridge_id, command_id = cmd_id, body_json = string(body),
+	}, true)
+}
+
 // agent_service_send_pty_input_binary is the pane-WebSocket form: one binary pty_wire
 // INPUT frame, no command_id, no ack (REQ-PTY-NET-3). Twin of
 // bridge_service.send_shell_input_binary; the bridge keys both on shell_id.

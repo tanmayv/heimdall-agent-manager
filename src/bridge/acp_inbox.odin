@@ -107,11 +107,14 @@ acp_inbox_interrupt_pending :: proc(r: ^ACP_Runtime) {
 // mutex is needed, including while the Hub/vault is disconnected.
 acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     if !acp_runtime_current(r) || !r.d.ready || r.d.error != "" || r.d.exit_pending || r.d.steering_pending || len(r.inbox.queue) == 0 do return
-    if r.chat != nil && (!acp_chat_can_process(r) || acp_chat_bytes(r.chat) > 1536*1024) do return
+    if r.chat != nil && (r.chat.d.voice_final_pending || !acp_chat_can_process(r) || acp_chat_bytes(r.chat) > 1536*1024) do return
     steer := -1
     for input, i in r.inbox.queue do if input.lane == .Steer { steer = i; break }
     if r.d.phase == "prompt" {
         if steer < 0 do return
+        // A split Send now can interrupt the turn that preceded the batch,
+        // but no member of that batch interrupts an earlier owned member.
+        if acp_send_now_active(r) && r.inbox.send_now.separate && acp_send_now_member(r, r.d.current_input) do return
         // Keep normal input FIFO behind a next-turn-only entry. Explicit
         // Send now may move queued native chat ahead of that entry.
         front := r.inbox.queue[steer]
@@ -179,7 +182,7 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     // in the same checkpoint as the outgoing RPC.
     acp_inbox_dispatched_clear(r)
     primary: Bridge_Inbox_Input
-    if steer >= 0 && r.inbox.queue[steer].kind == BRIDGE_INBOX_SEND_NOW_KIND { primary = acp_send_now_collect(r) }
+    if steer >= 0 && r.inbox.queue[steer].kind == BRIDGE_INBOX_SEND_NOW_KIND && !r.inbox.send_now.separate { primary = acp_send_now_collect(r) }
     else if steer >= 0 { primary = r.inbox.queue[steer]; ordered_remove(&r.inbox.queue, steer); acp_inbox_dispatched(r, primary.id) }
     else { primary.id = strings.clone(fmt.tprintf("digest_%d", r.client.state.next_rpc_id), runtime.heap_allocator()) }
     defer bridge_inbox_input_delete(primary)
@@ -204,7 +207,7 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     }
     if has_notices do strings.write_string(&b, "</heimdall_notice_digest>")
     bridge_inbox_window_reset(r.inbox)
-    acp_runtime_prompt(r, {id = primary.id, text = strings.to_string(b)})
+    acp_runtime_prompt(r, {id = primary.id, text = strings.to_string(b), voice_input_id = primary.voice_input_id})
 }
 
 // Stale notices were dropped without a prompt: commit their removal.

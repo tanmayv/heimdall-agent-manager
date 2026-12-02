@@ -178,7 +178,7 @@ Reply_Proof_Hook :: struct {
 
 // save_agent_reply persists an agent->user message. A reply records its
 // origin and advances the watermark in the same unit of work as the row.
-save_agent_reply :: proc(s: ^Content_Service, c: domain.Chat_Conversation, m: domain.Chat_Message, reply_to, now: string, expected: ^domain.Agent_Instance = nil, proof: Reply_Source_Proof = {}) -> (domain.Chat_Message, bool, domain.Domain_Error) {
+save_agent_reply :: proc(s: ^Content_Service, c: domain.Chat_Conversation, m: domain.Chat_Message, reply_to, now: string, expected: ^domain.Agent_Instance = nil, proof: Reply_Source_Proof = {}, replayed: ^bool = nil) -> (domain.Chat_Message, bool, domain.Domain_Error) {
 	has_proof := proof.proof!="" || proof.input_message_id!=""
 	if has_proof && (s.reply_proof.commit==nil || s.uow_factory==nil || !iface.content_reply_origin_supported(s.content) || !reply_origin_applies(m.message_type)) {
 		return {},false,domain.domain_error(.Validation_Failed,"channel reply proof is not supported for this message")
@@ -206,6 +206,23 @@ save_agent_reply :: proc(s: ^Content_Service, c: domain.Chat_Conversation, m: do
 			return {}, false, domain.domain_error(.Conflict, "reply belongs to a superseded assignment")
 		}
 		if idle, phase_err := agent.reconfiguration_require_idle(&agent.Agent_Service{agents=agents}, c.agent_instance_id); !idle do return {}, false, phase_err
+	}
+	if replayed != nil {
+		prior, found, lookup := iface.content_get_message(repo,m.message_id)
+		if lookup.code != .None && lookup.code != .Not_Found do return {},false,lookup
+		if found {
+			holder: struct { reply_origin: domain.Reply_Origin }
+			if prior.owner_user_id != c.owner_user_id || prior.conversation_id != c.conversation_id ||
+			   prior.direction != "agent_to_user" || prior.sender_agent_instance_id != m.sender_agent_instance_id ||
+			   prior.message_type != m.message_type ||
+			   json.unmarshal_string(prior.metadata_json,&holder,allocator=context.temp_allocator) != nil ||
+			   holder.reply_origin.source != domain.REPLY_SOURCE_REPLY_TO ||
+			   len(holder.reply_origin.answered_message_ids) != 1 || holder.reply_origin.answered_message_ids[0] != reply_to {
+				return {},false,domain.domain_error(.Conflict,"stable reply ID is already in use")
+			}
+			replayed^ = true
+			return prior,true,{}
+		}
 	}
 	origin, oerr := reply_origin_record(repo, c, m.message_id, reply_to, now)
 	if oerr.code != .None do return {}, false, oerr

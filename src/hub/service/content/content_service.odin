@@ -298,7 +298,7 @@ send_agent_message :: proc(s:^Content_Service, auth:contracts.Auth_Context, inst
 	return send_agent_message_with_id(s, auth, instance_id, input, platform.generate_id(s.ids, "msg_"), expected)
 }
 
-send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Context, instance_id: string, input: Message_Input, message_id: string, expected: ^domain.Agent_Instance = nil, proof: Reply_Source_Proof = {}) -> (domain.Chat_Message, bool, domain.Domain_Error) {
+send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Context, instance_id: string, input: Message_Input, message_id: string, expected: ^domain.Agent_Instance = nil, proof: Reply_Source_Proof = {}, replayed: ^bool = nil) -> (domain.Chat_Message, bool, domain.Domain_Error) {
 	if auth.kind != .Instance_Token || auth.agent_instance_id == "" || auth.agent_instance_id != instance_id do return {}, false, domain.domain_error(.Forbidden, "instance token is required")
 	c, ok, err := get_conversation_by_instance(s, auth, instance_id)
 	if !ok do return {}, false, err
@@ -306,8 +306,9 @@ send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Con
 	now := platform.clock_now(s.clock)
 	m_type := input.message_type if input.message_type != "" else "text"
 	m := domain.Chat_Message{message_id = message_id, conversation_id = c.conversation_id, owner_user_id = c.owner_user_id, direction = "agent_to_user", sender_agent_id = c.agent_id, sender_agent_instance_id = c.agent_instance_id, body = input.body, artifact_ids_json = artifact_json_or_empty(input.artifact_ids_json), message_type = m_type, metadata_json = input.metadata_json, created_at = now}
-	saved, save_ok, save_err := save_agent_reply(s, c, m, input.reply_to_message_id, now, expected, proof)
+	saved, save_ok, save_err := save_agent_reply(s, c, m, input.reply_to_message_id, now, expected, proof, replayed)
 	if !save_ok do return {}, false, save_err
+	if replayed != nil && replayed^ do return saved, true, {}
 	c.last_message_preview = input.body
 	c.last_message_at = now
 	c.unread_count += 1
