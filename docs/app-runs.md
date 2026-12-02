@@ -156,6 +156,16 @@ keeps no buffer for a stream; it forwards and counts.
   WebSocket): one stream 310–335 MiB/s across runs (direct 2.7 GiB/s); a 64-byte round trip adds about 0.7 ms at p50 (p99 1.1 ms),
   mostly the test pumps' polling; 100 parallel connections each echoing 2 MiB finish in 0.65 s (307 MiB/s in
   total), never with more than one window unacknowledged at the Hub.
+- **Measured on two machines** (R2: a test Hub and bridge on one machine, a second bridge on another, 1 GbE LAN
+  with 0.26 ms ping; a client on the first reads a service on the second through its listener): one stream
+  52–58 MiB/s (the same link directly: 112 MiB/s); a 64-byte round trip p50 4.3 ms, p99 4.6 ms (directly 0.10 ms);
+  connect and first answer p50 7.8 ms (directly 0.4 ms); 100 parallel connections each echoing 2 MiB in 3.7 s,
+  54 MiB/s in total, no errors (directly 1.8 s). Streams between the same two bridges share that rate, and no process
+  is busy (Hub about 40% of a core, bridges 20–35%): the ceiling is the relay's pacing (8 KiB data frames, the
+  256 KiB window per round trip, the loop cadence), not the CPU or the network. Good for web pages, APIs and
+  database queries; bulk transfers between machines run at about half of a gigabit link.
+- **When the Hub is away**, a program can still connect to its listener, but the connection gets no answer until its
+  own timeout (seen in R2 with a 5 s client timeout; it is not refused at once); calls on one machine are unaffected.
 
 ## Scripts
 
