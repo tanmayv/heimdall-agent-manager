@@ -1,5 +1,6 @@
 package agent
 
+import "core:fmt"
 import "core:strings"
 import jsonx "odin_test:lib/jsonx"
 import "core:mem"
@@ -115,7 +116,21 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 			return {}, domain.domain_error(.Conflict, "instance is already running", `{"code":"already_running"}`)
 		}
 		if fact.state == .Unknown && fact.reason != .never_started {
-			return {}, domain.domain_error(.Bridge_Busy, "could not confirm previous process exited")
+			// Only the Bridge wake (which probes with for_launch) gets the
+			// distinct refusal. Every other caller keeps Bridge_Busy: they probe
+			// without the launch-only check and map Bridge_Busy themselves
+			// (for example bot delivery reports agent_start_failed).
+			if req.reason != .Bridge_Wake do return {}, domain.domain_error(.Bridge_Busy, "could not confirm previous process exited")
+			#partial switch fact.reason {
+			case .not_observed, .bridge_unavailable, .probe_timed_out:
+				// No process answer yet: a later attempt can get one.
+				return {}, domain.domain_error(.Bridge_Busy, "could not confirm previous process exited")
+			}
+			// The Bridge answered and still cannot prove the old process exited.
+			// Repeating the request gets the same answer, so the wake parks.
+			// invalid_probe also covers a malformed or mismatched reply; those
+			// park too, and the Bridge re-checks at its slow backoff cap.
+			return {}, start_liveness_unconfirmed_error(fact.reason)
 		}
 	}
 	if idle, idle_err := reconfiguration_require_idle(service, instance_id); !idle do return {}, idle_err
@@ -175,6 +190,16 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	t.reservation = generation
 	t.reserved = true
 	return t, {}
+}
+
+START_LIVENESS_UNCONFIRMED_CODE :: "liveness_unconfirmed"
+
+// A definite "cannot confirm the previous process exited" answer. Conflict is
+// class recoverable: the caller parks until the instance's state changes
+// (a stop report, a manual start) instead of retrying the same probe.
+start_liveness_unconfirmed_error :: proc(reason: Agent_Liveness_Reason) -> domain.Domain_Error {
+	return domain.domain_error(.Conflict, "could not confirm previous process exited",
+		fmt.tprintf(`{{"code":"%s","liveness_reason":"%v"}}`, START_LIVENESS_UNCONFIRMED_CODE, reason))
 }
 
 start_ticket_for_row :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, ref: string, kept_live, reused: bool) -> Start_Ticket {
