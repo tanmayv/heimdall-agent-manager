@@ -28,13 +28,18 @@ export function CallButton({ target, disabledReason }: { target: CallTarget; dis
 function Waveform({ analyser, running }: { analyser?: AnalyserNode; running: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
-    const context = canvas.current?.getContext('2d');
-    if (!context || !canvas.current) return;
-    const { width, height } = canvas.current;
+    const node = canvas.current;
+    const context = node?.getContext('2d');
+    if (!node || !context) return;
     const samples = new Uint8Array(analyser?.fftSize ?? 256);
-    const color = getComputedStyle(canvas.current).color;
+    const animated = running && Boolean(analyser);
+    let width = 0;
+    let height = 0;
+    let color = '';
     let frame = 0;
+
     const draw = () => {
+      if (!width || !height) return;
       context.clearRect(0, 0, width, height);
       context.strokeStyle = color;
       context.lineWidth = 2;
@@ -42,19 +47,44 @@ function Waveform({ analyser, running }: { analyser?: AnalyserNode; running: boo
       const middle = height / 2;
       if (running && analyser) {
         analyser.getByteTimeDomainData(samples);
+        const amplitude = Math.min(middle * 0.9, Math.max(0, middle - context.lineWidth / 2));
         for (let i = 0; i < samples.length; i++) {
           const x = i / (samples.length - 1) * width;
-          const y = middle + (samples[i] / 128 - 1) * middle * 0.9;
+          const y = middle + (samples[i] / 128 - 1) * amplitude;
           if (i === 0) context.moveTo(x, y); else context.lineTo(x, y);
         }
-        frame = requestAnimationFrame(draw);
       } else { context.moveTo(0, middle); context.lineTo(width, middle); }
       context.stroke();
     };
-    draw();
-    return () => cancelAnimationFrame(frame);
+    const resize = () => {
+      ({ width, height } = node.getBoundingClientRect());
+      const dpr = window.devicePixelRatio;
+      const pixelsWide = Math.round(width * dpr);
+      const pixelsHigh = Math.round(height * dpr);
+      if (node.width !== pixelsWide) node.width = pixelsWide;
+      if (node.height !== pixelsHigh) node.height = pixelsHigh;
+      if (!pixelsWide || !pixelsHigh) return;
+      // Draw in CSS pixels so the stroke and amplitude stay the same on dense displays.
+      context.setTransform(pixelsWide / width, 0, 0, pixelsHigh / height, 0, 0);
+      color = getComputedStyle(node).color;
+      draw();
+    };
+    const tick = () => {
+      draw();
+      frame = requestAnimationFrame(tick);
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(node);
+    window.addEventListener('resize', resize);
+    resize();
+    if (animated) frame = requestAnimationFrame(tick);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', resize);
+      cancelAnimationFrame(frame);
+    };
   }, [analyser, running]);
-  return <canvas ref={canvas} width={168} height={30} className="h-[22px] w-[110px] text-accent sm:w-[168px]"
+  return <canvas ref={canvas} className="h-[22px] w-0 min-w-0 flex-1 text-accent"
     aria-hidden="true" data-debug-id="voice-playback-waveform" />;
 }
 
@@ -65,12 +95,12 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
   const issue = error?.target.conversationId === conversationId ? error.text : '';
   if (!manager || (!here && !issue)) return null;
   return <section aria-label="Voice call" data-debug-id="conversation-call-strip"
-    className="mb-1.5 min-w-0 rounded-xl border border-subtle bg-surface-raised px-3 py-2 text-xs shadow-sm">
+    className="mb-1.5 min-w-0 rounded-xl border border-subtle bg-surface-raised px-3 py-2 text-xs">
     {here && <div className="flex items-center gap-2">
       <Icon name="phone" size={15} className="shrink-0 text-accent" />
-      <span className="font-medium text-primary" data-debug-id="voice-call-phase">{states[active.state]}</span>
+      <span className="shrink-0 font-medium text-primary" data-debug-id="voice-call-phase">{states[active.state]}</span>
       <Waveform analyser={active.analyser} running={active.state === 'speaking'} />
-      <div className="ml-auto flex items-center gap-1">
+      <div className="flex shrink-0 items-center gap-1">
         <button type="button" aria-pressed={active.muted} className={button} onClick={manager.toggleMute} data-debug-id="voice-call-mute-btn">{active.muted ? 'Unmute' : 'Mute'}</button>
         <button type="button" className={hangup} onClick={manager.hangup} data-debug-id="voice-call-hangup-btn">Hang up</button>
       </div>

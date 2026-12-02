@@ -5,6 +5,8 @@ import { store } from '../../src/ui/store/store';
 import { CallProvider } from '../../src/ui/components/voice/CallProvider';
 import { CallButton, CallConflictDialog, CallStrip } from '../../src/ui/components/voice/CallControls';
 import ChatMessageList from '../../src/ui/components/chat/ChatMessageList';
+import { FloatingComposerCard, FloatingComposerDock, FloatingComposerForm } from '../../src/ui/components/chat/FloatingComposerDock';
+import { useComposerExpanded } from '../../src/ui/components/chat/MessageComposer';
 import type { ChatMessage } from '../../src/ui/components/chat/types';
 import { StatusBar } from '../../src/ui/components/shell/statusBar/StatusBar';
 import { STATUS_BAR_MODULES } from '../../src/ui/components/shell/statusBar/modules';
@@ -227,6 +229,7 @@ function Device({ device, visible, route }: { device: keyof typeof devices; visi
   const local = devices[device];
   const target = targets[route] ?? targets.atlas;
   const [draft, setDraft] = useState('');
+  const expansion = useComposerExpanded({ draft });
   const [, refresh] = useState(0);
   useEffect(() => {
     const render = () => refresh(n => n + 1);
@@ -246,19 +249,27 @@ function Device({ device, visible, route }: { device: keyof typeof devices; visi
             <a href="#scout" data-debug-id="fixture-route-scout">Scout</a>
           </nav>
         </header>
-        <main className="mx-auto flex min-h-0 w-full flex-1 flex-col p-4" style={{ maxWidth: 840 }}>
+        <main className="relative flex min-h-0 w-full flex-1 flex-col">
           <ChatMessageList conversationKey={target.conversationId} debugPrefix="fixture"
             messages={rows[target.conversationId] ?? []} />
-          <CallStrip conversationId={target.conversationId} />
-          <form className="flex items-center gap-2 rounded-xl border border-subtle bg-surface-raised p-2" onSubmit={event => {
-            event.preventDefault();
-            const voice = local.manager.typed(target.conversationId);
-            void local.post(target, draft, voice).then(mid => { if (voice) local.manager.register(target.conversationId, voice, mid); });
-            setDraft('');
-          }}>
-            <input aria-label="Message" className="flex-1 bg-transparent p-2 outline-none" value={draft} onChange={event => setDraft(event.target.value)} />
-            <button className="rounded-md bg-accent px-2 py-1 text-accent-fg">Send</button>
-          </form>
+          <FloatingComposerDock data-debug-id="fixture-composer-dock">
+            <FloatingComposerForm mobile={false} onSubmit={event => {
+              event.preventDefault();
+              const voice = local.manager.typed(target.conversationId);
+              void local.post(target, draft, voice).then(mid => { if (voice) local.manager.register(target.conversationId, voice, mid); });
+              setDraft('');
+            }}>
+              <div className="mx-auto w-full max-w-4xl">
+                <CallStrip conversationId={target.conversationId} />
+                <FloatingComposerCard expansion={expansion} debugPrefix="fixture" debugId="fixture-composer-card">
+                  <div className="flex items-center gap-2 py-2">
+                    <input aria-label="Message" className="min-w-0 flex-1 bg-transparent p-2 outline-none" value={draft} onChange={event => setDraft(event.target.value)} />
+                    <button className="rounded-md bg-accent px-2 py-1 text-accent-fg">Send</button>
+                  </div>
+                </FloatingComposerCard>
+              </div>
+            </FloatingComposerForm>
+          </FloatingComposerDock>
         </main>
         <StatusBar compact={false} modules={STATUS_BAR_MODULES} data={{
           runningInstances: 2, shells: { shells: 0, previews: 0, capped: false },
@@ -279,7 +290,7 @@ function App() {
     return () => window.removeEventListener('hashchange', handler);
   }, []);
   return <>
-    <div style={{ position: 'absolute', bottom: 44, right: 12, zIndex: 50 }} className="flex gap-2 text-xs text-muted">
+    <div data-debug-id="fixture-device-switcher" style={{ position: 'absolute', bottom: 44, right: 12, zIndex: 50 }} className="flex gap-2 text-xs text-muted">
       <button data-debug-id="fixture-device-desktop" onClick={() => setDevice('desktop')}>Desktop</button>
       <button data-debug-id="fixture-device-laptop" onClick={() => setDevice('laptop')}>Laptop</button>
     </div>
