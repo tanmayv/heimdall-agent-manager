@@ -765,6 +765,7 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 	// marking its rows read would hide live input from that agent's queue.
 	if effective_instance_id != inst.agent_instance_id do mark_read = false
 
+	own_acp_inbox := contracts.runtime_transport_capabilities(inst.runtime_transport).delivers_inputs && !bridge_input && effective_instance_id == inst.agent_instance_id
 	filter := content_service.Agent_Inbox_Filter{
 		oldest_first=jsonx.extract_bool(params,"oldest_first",false),
 		agent_instance_id=effective_instance_id,
@@ -777,7 +778,7 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 		// The ACP agent's own read: bridge admission (legacy read_at) must not
 		// hide inputs it has not actually read. The bridge's input drain keeps
 		// the legacy filter so admission never loops.
-		acp_agent_unread=contracts.runtime_transport_capabilities(inst.runtime_transport).delivers_inputs && !bridge_input && target_id == "",
+		acp_agent_unread=own_acp_inbox && target_id == "",
 	}
 
 	listed, err := content_service.list_agent_inbox_messages(h.content, auth, filter)
@@ -798,25 +799,48 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 	was_legacy_unread := make([]bool, len(rows), context.temp_allocator)
 	for row, i in rows { if row.read_at == "" { legacy_unread += 1; was_legacy_unread[i] = true } }
 
+	readable := rows[:]
+	reserved_voice: []bool
+	if mark_read && own_acp_inbox && (!unread_only || !filter.acp_agent_unread) {
+		// History and explicitly targeted reads can show the transcript, but
+		// cannot acknowledge voice input and take it from the native queue.
+		reserved_voice = make([]bool, len(rows), context.temp_allocator)
+		eligible := make([dynamic]domain.Chat_Message, 0, len(rows), context.temp_allocator)
+		for row, i in rows {
+			if row.direction == "user_to_agent" {
+				voice := client_voice_metadata(row.metadata_json)
+				source, _ := voice["source"].(json.String)
+				if contracts.chat_voice_input_source(string(source)) {
+					reserved_voice[i] = true
+					continue
+				}
+			}
+			append(&eligible, row)
+		}
+		readable = eligible[:]
+	}
+
 	marked_count := 0
 	through_message_id := ""
 	through_created_at := ""
-	if mark_read && len(rows) > 0 && unread_count_before > 0 {
-		through_message_id = rows[len(rows)-1].message_id
-		through_created_at = rows[len(rows)-1].created_at
+	if mark_read && len(readable) > 0 && unread_count_before > 0 {
+		through_message_id = readable[len(readable)-1].message_id
+		through_created_at = readable[len(readable)-1].created_at
 	}
 
-	if mark_read && len(rows) > 0 && legacy_unread > 0 {
+	if mark_read && len(readable) > 0 && legacy_unread > 0 {
 		ids := make([dynamic]string)
 		defer delete(ids)
-		for row in rows { if row.read_at == "" do append(&ids, row.message_id) }
+		for row in readable { if row.read_at == "" do append(&ids, row.message_id) }
 		read_at := ""
 		mark_err: domain.Domain_Error
 		marked_count, read_at, mark_err = content_service.mark_messages_read_by_ids_at(h.content, auth, ids[:])
 		if mark_err.code != .None do return respond_error(mark_err, req.request_id)
 		// E4: the rows were listed before the mark; report the committed receipt.
 		if marked_count > 0 {
-			for &row in rows { if row.read_at == "" do row.read_at = read_at }
+			for &row, i in rows {
+				if row.read_at == "" && (reserved_voice == nil || !reserved_voice[i]) do row.read_at = read_at
+			}
 		}
 		// Notify the conversation owner (the human) that their agent read these
 		// messages, so the UI can show read receipts on the user's sent bubbles.
@@ -827,7 +851,7 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 	// An agent's own chat read is read evidence for ACP input (the bridge's
 	// input drain is admission only and never counts).
 	acp_read: []string
-	if mark_read && !bridge_input && target_id == "" do acp_read = acp_note_agent_read_rows(h, auth, inst, rows[:])
+	if mark_read && !bridge_input && target_id == "" do acp_read = acp_note_agent_read_rows(h, auth, inst, readable)
 	// Reply origin (R7): only the agent's own marking read of its unread inbox
 	// consumes input; --include-read, transcript and mark_read=false do not.
 	if mark_read && unread_only && !bridge_input && target_id == "" && len(rows) > 0 {

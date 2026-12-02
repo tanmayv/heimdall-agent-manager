@@ -71,8 +71,11 @@ Agent_Turn_Cancel_Command :: struct {
 // Voice metadata belongs to ordinary text messages, never a message type.
 // heard_until is either vault-sealed text or a nonnegative character offset.
 VOICE_HEARD_TEXT_MAX_BYTES :: 4096
+CHAT_VOICE_SOURCE_CALL :: "call"
+CHAT_VOICE_SOURCE_TYPED :: "typed"
+CHAT_VOICE_SOURCE_NOTE :: "voice_note"
 chat_voice_input_source :: proc(source: string) -> bool {
-    return source == "call" || source == "typed" || source == "voice_note"
+    return source == CHAT_VOICE_SOURCE_CALL || source == CHAT_VOICE_SOURCE_TYPED || source == CHAT_VOICE_SOURCE_NOTE
 }
 
 Chat_Voice_Reply_Metadata :: struct { reply, interrupted: bool }
