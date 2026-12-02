@@ -1025,11 +1025,14 @@ test_bridge_wake_uses_launch_probe_after_identity_loss :: proc(t: ^testing.T) {
 		testing.expect_value(t, agent_liveness(&h.service, row).state, Agent_Liveness_State.Unknown)
 		reset_cache(h)
 
-		// An unverifiable process still refuses, even for a launch.
+		// An unverifiable process still refuses, even for a launch. The Bridge
+		// answered, so F2 makes it the definite liveness_unconfirmed refusal
+		// (Conflict, recoverable: the wake parks) rather than Bridge_Busy.
 		wake_probe_reply_state = "unknown"
 		_, _, _, ok, err := start_begin_for_bridge(&h.service, "owner", "brg", "inst", "wake_unknown")
 		testing.expect(t, !ok)
-		testing.expect_value(t, err.code, domain.Error_Code.Bridge_Busy)
+		testing.expect_value(t, err.code, domain.Error_Code.Conflict)
+		testing.expect_value(t, jsonx.extract_string(err.details_json, "code", "", true, context.temp_allocator), START_LIVENESS_UNCONFIRMED_CODE)
 		testing.expect_value(t, start_test_row(t, h).run_count, 3)
 		reset_cache(h)
 
