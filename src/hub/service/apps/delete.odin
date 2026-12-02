@@ -2,7 +2,6 @@ package apps
 
 import "core:fmt"
 import "core:strings"
-import "core:sync"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -11,6 +10,7 @@ import shells "odin_test:hub/service/shell_session"
 
 App_Delete_Item :: struct {
 	id, env_id, bridge_id, name: string,
+	removed: bool `json:"removed,omitempty"`,
 }
 
 App_Delete_Preview :: struct {
@@ -50,12 +50,22 @@ preview_delete :: proc(svc: ^Service, auth: contracts.Auth_Context, ref: string)
 		if flag_err.code != .None do return {}, flag_err
 		for flag in flags {
 			bridge, env_id := string(flag.bridge_id), string(env.env_id)
-			append(&grants, App_Delete_Item{fmt.tprintf("%s/%s", env_id, bridge), env_id, bridge, ""})
+			append(&grants, App_Delete_Item{fmt.tprintf("%s/%s", env_id, bridge), env_id, bridge, "", false})
 		}
 		rows, vol_err := s.repo.volume_list(s.repo.ctx, s.owner, env.env_id)
 		if vol_err.code != .None do return {}, vol_err
 		for v in rows do if v.state != .Deleted {
-			append(&volumes, App_Delete_Item{string(v.volume_id), string(env.env_id), string(v.bridge_id), v.name})
+			append(&volumes, App_Delete_Item{string(v.volume_id), string(env.env_id), string(v.bridge_id), v.name, false})
+		}
+	}
+	// Do not look up bridge enrollment inside the apps unit of work.
+	app := s.app
+	scope_close(&s)
+	groups := [2][]App_Delete_Item{grants[:], volumes[:]}
+	for items in groups {
+		for &item in items {
+			item.removed, err = delete_bridge_removed(svc, delete_target(app, item))
+			if err.code != .None do return
 		}
 	}
 	plan.grants, plan.volumes = grants[:], volumes[:]
@@ -80,7 +90,8 @@ sealed_for_delete :: proc(orders: []App_Delete_Order, id: string) -> string {
 // inspect and retry, without admitting new work or granting a bridge again.
 delete_app :: proc(svc: ^Service, auth: contracts.Auth_Context, ref: string, input: App_Delete_Input) -> domain.Domain_Error {
 	context.allocator = context.temp_allocator
-	sync.mutex_guard(&svc.delete_mu)
+	mutation := owner_mutation_lock(svc, auth.user_id)
+	defer owner_mutation_unlock(svc, mutation)
 	s, err := app_scope(svc, auth, .Delete, ref)
 	if err.code != .None do return err
 	defer scope_close(&s)
@@ -136,26 +147,32 @@ delete_app :: proc(svc: ^Service, auth: contracts.Auth_Context, ref: string, inp
 	failed := make([dynamic]string)
 	for item in plan.grants {
 		target := delete_target(app, item)
-		sealed := sealed_for_delete(input.grants, item.id)
-		if len(sealed) > SEALED_GRANT_MAX_BYTES || !strings.has_prefix(sealed, "vault:") {
-			append(&failed, fmt.tprintf("grant %s: no sealed order for the machine", item.id))
-			continue
+		err = {}
+		if !item.removed {
+			sealed := sealed_for_delete(input.grants, item.id)
+			if len(sealed) > SEALED_GRANT_MAX_BYTES || !strings.has_prefix(sealed, "vault:") {
+				append(&failed, fmt.tprintf("grant %s: no sealed order for the machine", item.id))
+				continue
+			}
+			err = svc.machine.grant(svc.machine.ctx, target, APP_GRANT_OP_REMOVE, sealed)
 		}
-		err = svc.machine.grant(svc.machine.ctx, target, APP_GRANT_OP_REMOVE, sealed)
-		if err.code == .None do err = checkpoint_delete(svc, target, "")
+		if err.code == .None || delete_bridge_is_missing(err) do err = checkpoint_delete(svc, target, "")
 		if err.code != .None do append(&failed, fmt.tprintf("grant %s: %s", item.id, error_reason(err)))
 	}
 	if len(failed) > 0 do return refuse("app_delete_pending", fmt.tprintf("Grants still to remove. Retry deletion: %s", strings.join(failed[:], ", ", context.temp_allocator)))
 	for item in plan.volumes {
 		target := delete_target(app, item)
 		target.volume_name = item.name
-		sealed := sealed_for_delete(input.volumes, item.id)
-		if !secret_sealed(sealed) {
-			append(&failed, fmt.tprintf("volume %s on %s: no sealed order for the machine", item.name, item.bridge_id))
-			continue
+		err = {}
+		if !item.removed {
+			sealed := sealed_for_delete(input.volumes, item.id)
+			if !secret_sealed(sealed) {
+				append(&failed, fmt.tprintf("volume %s on %s: no sealed order for the machine", item.name, item.bridge_id))
+				continue
+			}
+			err = svc.machine.delete_volume(svc.machine.ctx, target, sealed)
 		}
-		err = svc.machine.delete_volume(svc.machine.ctx, target, sealed)
-		if err.code == .None do err = checkpoint_delete(svc, target, domain.App_Volume_ID(item.id))
+		if err.code == .None || delete_bridge_is_missing(err) do err = checkpoint_delete(svc, target, domain.App_Volume_ID(item.id))
 		if err.code != .None do append(&failed, fmt.tprintf("volume %s on %s: %s", item.name, item.bridge_id, error_reason(err)))
 	}
 	if len(failed) > 0 do return refuse("app_delete_pending", fmt.tprintf("Volumes still to remove. Retry deletion: %s", strings.join(failed[:], ", ", context.temp_allocator)))
@@ -169,8 +186,11 @@ delete_app :: proc(svc: ^Service, auth: contracts.Auth_Context, ref: string, inp
 		for p in processes {
 			if p.generation == 0 do continue // never dispatched to a machine
 			target := shells.App_Target{owner_user_id = owner, bridge_id = p.bridge_id, app_id = app.app_id, env_id = run.env_id, project_id = app.project_id}
-			err = svc.machine.purge_log(svc.machine.ctx, target, p.session_id)
-			if err.code != .None do append(&failed, fmt.tprintf("log %s on %s: %s", p.session_id, p.bridge_id, error_reason(err)))
+			removed, enrollment_err := delete_bridge_removed(svc, target)
+			if removed do continue
+			err = enrollment_err
+			if err.code == .None do err = svc.machine.purge_log(svc.machine.ctx, target, p.session_id)
+			if err.code != .None && !delete_bridge_is_missing(err) do append(&failed, fmt.tprintf("log %s on %s: %s", p.session_id, p.bridge_id, error_reason(err)))
 		}
 	}
 
@@ -183,6 +203,21 @@ delete_app :: proc(svc: ^Service, auth: contracts.Auth_Context, ref: string, inp
 	if err = scope_commit(svc, &last); err.code != .None do return err
 	for affected in refs do announce(svc, owner, domain.App_ID(affected.app_id))
 	return {}
+}
+
+// A removed bridge is no longer manageable, so only forget its Hub records. Never
+// mistake a connection or repository failure for removal.
+@(private)
+delete_bridge_removed :: proc(svc: ^Service, target: shells.App_Target) -> (bool, domain.Domain_Error) {
+	if svc.machine.enrollment == nil do return false, {}
+	err := svc.machine.enrollment(svc.machine.ctx, target)
+	if delete_bridge_is_missing(err) do return true, {}
+	return false, err
+}
+
+@(private)
+delete_bridge_is_missing :: proc(err: domain.Domain_Error) -> bool {
+	return err.code == .Not_Found && err.cause == shells.APP_BRIDGE_MISSING
 }
 
 @(private)

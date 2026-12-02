@@ -244,7 +244,7 @@ test_app_sends_inputs_sealed :: proc(t: ^testing.T) {
 @(test)
 test_app_delete_seals_orders_for_each_machine :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
-	plan := object(`{"volumes":[{"id":"vol_a","env_id":"env_prod","bridge_id":"brg_a","name":"db"},{"id":"vol_b","env_id":"env_dev","bridge_id":"brg_b","name":"db"}],"grants":[{"id":"g_b","env_id":"env_dev","bridge_id":"brg_b"}]}`)
+	plan := object(`{"volumes":[{"id":"vol_a","env_id":"env_prod","bridge_id":"brg_a","name":"db"},{"id":"vol_b","env_id":"env_dev","bridge_id":"brg_b","name":"db"},{"id":"vol_removed","env_id":"env_dev","bridge_id":"brg_removed","name":"db","removed":true}],"grants":[{"id":"g_b","env_id":"env_dev","bridge_id":"brg_b"},{"id":"g_removed","env_id":"env_dev","bridge_id":"brg_removed","removed":true}]}`)
 	args := []string{"--vault-keyring", tkr_b64(KEY), "--bridge-boot-id", BOOT}
 	volumes := ctl_app_delete_orders({}, plan, "app_1", "volumes", args)
 	grants := ctl_app_delete_orders({}, plan, "app_1", "grants", args)

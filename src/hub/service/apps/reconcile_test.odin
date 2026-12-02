@@ -91,7 +91,10 @@ refusal_of :: proc(code: string) -> domain.Domain_Error {
 
 link_error :: proc(w: ^World, bridge: domain.Bridge_ID = "brg_a") -> domain.Domain_Error {
 	if w.offline || w.away[string(bridge)] == "offline" do return domain.domain_error(.Bridge_Offline, "offline")
-	if code := w.away[string(bridge)]; code != "" do return refusal_of(code)
+	if code := w.away[string(bridge)]; code != "" {
+		if code == shells.APP_BRIDGE_MISSING do return {code = .Not_Found, cause = code, message = "bridge not found"}
+		return refusal_of(code)
+	}
 	if w.reconciling do return refusal_of("bridge_reconciling")
 	return {}
 }
@@ -1951,4 +1954,56 @@ test_app_delete_retries_machine_work_and_preserves_dependent_app :: proc(t: ^tes
 	audit, audit_err := list_run_secrets(&w.svc, OWNER, "run_consumer")
 	ok(t, audit_err)
 	testing.expect(t, len(audit) == 1 && audit[0].name == "REFERENCE_NAME" && audit[0].secret_id == ref.secret_id)
+}
+
+@(test)
+test_app_delete_forgets_removed_machine_without_orders :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	w.svc.machine.enrollment = proc(ctx: rawptr, target: shells.App_Target) -> domain.Domain_Error {
+		// Connectivity changes are not enrollment changes.
+		if (^World)(ctx).away[string(target.bridge_id)] == shells.APP_BRIDGE_MISSING do return {code = .Not_Found, cause = shells.APP_BRIDGE_MISSING}
+		return {}
+	}
+	// A call to the transport would fail the test: the removed machine cannot accept
+	// an order or acknowledge a purge of the dispatched run's output.
+	w.svc.machine.grant = proc(ctx: rawptr, target: shells.App_Target, kind, sealed: string) -> domain.Domain_Error {return refusal_of("unexpected_call")}
+	w.svc.machine.delete_volume = proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error {return refusal_of("unexpected_call")}
+	w.svc.machine.purge_log = proc(ctx: rawptr, target: shells.App_Target, session_id: string) -> domain.Domain_Error {return refusal_of("unexpected_call")}
+	run := running(t, &w)
+	testing.expect(t, process(&w, run, "api").generation > 0)
+	uow, began, _ := iface.unit_of_work_begin(&w.factory)
+	if !testing.expect(t, began) do return
+	repo := &uow.repos.apps
+	now := platform.clock_now(&w.clock)
+	ok(t, repo.volume_create(repo.ctx, {volume_id = "vol_removed", env_id = "prod", owner_user_id = "alice", name = "db", bridge_id = "brg_a", state = .Ready, created_at = now, updated_at = now}))
+	ok(t, tx_commit(&uow))
+
+	w.away["brg_a"] = "offline"
+	plan, err := preview_delete(&w.svc, OWNER, "photos")
+	ok(t, err)
+	if !testing.expect(t, len(plan.grants) == 2 && len(plan.volumes) == 1) do return
+	testing.expect(t, !plan.grants[0].removed && !plan.grants[1].removed && !plan.volumes[0].removed)
+
+	input := App_Delete_Input{confirm = "photos"}
+	err = delete_app(&w.svc, OWNER, "photos", input)
+	testing.expect(t, err.cause == "app_delete_pending")
+	steps(&w, 3)
+	err = delete_app(&w.svc, OWNER, "photos", input)
+	testing.expect(t, err.cause == "app_delete_pending", "offline alone does not abandon the run or its records")
+
+	testing.expect(t, sqlite.exec(&w.conn, "DELETE FROM bridges WHERE bridge_id='brg_a';"))
+	w.away["brg_a"] = shells.APP_BRIDGE_MISSING
+	plan, err = preview_delete(&w.svc, OWNER, "photos")
+	ok(t, err)
+	if !testing.expect(t, len(plan.grants) == 2 && len(plan.volumes) == 1) do return
+	testing.expect(t, plan.grants[0].removed && plan.grants[1].removed && plan.volumes[0].removed)
+	steps(&w, 4)
+	ok(t, delete_app(&w.svc, OWNER, "photos", input))
+	_, err = get_app(&w.svc, OWNER, "photos")
+	testing.expect_value(t, err.code, domain.Error_Code.Not_Found)
+	_, _, err = get_run(&w.svc, OWNER, run)
+	testing.expect_value(t, err.code, domain.Error_Code.Not_Found)
 }

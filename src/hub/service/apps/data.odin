@@ -1,7 +1,6 @@
 package apps
 
 import "core:strings"
-import "core:sync"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -214,7 +213,8 @@ list_volumes :: proc(svc: ^Service, auth: contracts.Auth_Context, env_id: domain
 // removed is only forgotten: what is on that machine stays there.
 delete_volume :: proc(svc: ^Service, auth: contracts.Auth_Context, env_id: domain.App_Env_ID, volume_id: domain.App_Volume_ID, confirm, sealed: string) -> domain.Domain_Error {
 	context.allocator = context.temp_allocator
-	sync.mutex_guard(&svc.delete_mu)
+	mutation := owner_mutation_lock(svc, auth.user_id)
+	defer owner_mutation_unlock(svc, mutation)
 	s, err := scope_open(svc, auth, .Data, env_id)
 	if err.code != .None do return err
 	if s.app.deleting {

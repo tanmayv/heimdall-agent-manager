@@ -42,15 +42,32 @@ App_Process_Start :: struct {
 	remote_needs: []contracts.App_Remote_Need_Wire, // needs on another machine; only to a bridge with app_streams_v1
 }
 
+// app_owned_bridge checks durable enrollment only. A disconnected bridge can still be enrolled.
+@(private)
+app_owned_bridge :: proc(svc: ^Shell_Session_Service, target: App_Target) -> (domain.Bridge, domain.Domain_Error) {
+	if svc == nil || svc.repo == nil || svc.bridges == nil do return {}, domain.domain_error(.Internal_Error, "shell session service is not configured")
+	bridge, found, err := iface.bridge_get_bridge(svc.bridges, string(target.bridge_id))
+	if err.code != .None do return {}, err
+	if !found || bridge.owner_user_id != target.owner_user_id || bridge.revoked_at != "" {
+		domain.bridge_destroy(&bridge)
+		return {}, {code = .Not_Found, cause = APP_BRIDGE_MISSING, message = "bridge not found"}
+	}
+	return bridge, {}
+}
+
+app_bridge_enrollment :: proc(svc: ^Shell_Session_Service, target: App_Target) -> domain.Domain_Error {
+	bridge, err := app_owned_bridge(svc, target)
+	if err.code == .None do domain.bridge_destroy(&bridge)
+	return err
+}
+
 // app_bridge_check: the bridge is the owner's, and it knows the app commands. Without the feature
 // nothing is sent, so an old bridge never runs an app as another kind of session. `streams` also
 // asks for app_streams_v1: app_registry and remote needs.
 app_bridge_check :: proc(svc: ^Shell_Session_Service, target: App_Target, streams := false, deletion := false) -> domain.Domain_Error {
-	if svc == nil || svc.repo == nil || svc.bridges == nil do return domain.domain_error(.Internal_Error, "shell session service is not configured")
-	bridge, found, err := iface.bridge_get_bridge(svc.bridges, string(target.bridge_id))
+	bridge, err := app_owned_bridge(svc, target)
 	if err.code != .None do return err
 	defer domain.bridge_destroy(&bridge)
-	if !found || bridge.owner_user_id != target.owner_user_id || bridge.revoked_at != "" do return {code = .Not_Found, cause = APP_BRIDGE_MISSING, message = "bridge not found"}
 	if !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_APP_SESSION_V1) do return {code = .Unprocessable_Entity, cause = APP_BRIDGE_TOO_OLD, message = "this bridge is too old to run apps; update it and try again"}
 	if deletion && !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_APP_DELETE_V1) do return {code = .Unprocessable_Entity, cause = APP_BRIDGE_TOO_OLD, message = "update the bridge to finish deleting the app"}
 	if streams && !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_APP_STREAMS_V1) do return {code = .Unprocessable_Entity, cause = APP_BRIDGE_NO_STREAMS, message = "this bridge is too old to reach a service on another machine; update it and try again"}

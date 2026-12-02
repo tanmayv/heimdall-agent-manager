@@ -45,6 +45,9 @@ export function DeleteAppDialog({ app, onClose }: { app: App; onClose: () => voi
       <form onSubmit={(event) => void submit(event)}>
         <Modal.Body className="flex flex-col gap-3">
           <Notice tone="danger">This permanently removes the app, its volumes, secrets, links and run history. The project, repository and manifest file stay.</Notice>
+          {plan?.volumes?.some((item) => item.removed) || plan?.grants?.some((item) => item.removed) ? (
+            <Notice tone="warning">Records for removed machines will be forgotten. Data on those machines cannot be erased from here.</Notice>
+          ) : null}
           {loading ? <Text role="body-sm" tone="muted">Checking which apps reuse its secrets…</Text> : null}
           {plan?.references?.length ? (
             <Notice tone="warning" title="Secrets will be unset in these apps">

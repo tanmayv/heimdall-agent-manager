@@ -175,7 +175,7 @@ export async function deleteVolume(app: App, env: AppEnvName, volume: AppVolume,
 
 // ── App deletion ──
 
-interface DeleteItem { id: string; env_id: string; bridge_id: string; name: string }
+interface DeleteItem { id: string; env_id: string; bridge_id: string; name: string; removed?: boolean }
 export interface AppDeletePreview {
   app_id: string;
   slug: string;
@@ -191,7 +191,7 @@ export async function deleteApp(plan: AppDeletePreview, confirm: string): Promis
   if (confirm !== plan.slug) throw new Error('Type the app slug to confirm deletion.');
   const bootIds = new Map<string, Promise<string | null>>();
   const orders = (items: DeleteItem[], kind: 'app_grant_remove' | 'app_volume_delete') =>
-    Promise.all(items.map(async (item) => {
+    Promise.all(items.filter((item) => !item.removed).map(async (item) => {
       if (!bootIds.has(item.bridge_id)) bootIds.set(item.bridge_id, fetchBridgeBootId(item.bridge_id).catch(() => null));
       const bootId = await bootIds.get(item.bridge_id);
       if (!bootId) return null; // let the Hub stop runs and report the exact pending machine work

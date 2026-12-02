@@ -744,6 +744,14 @@ ctl_app_delete_orders :: proc(transport: Ctl_Transport, plan: json.Object, app_i
 		row, ok := item.(json.Object)
 		if !ok do continue
 		id, env, bridge := ctl_app_text(row, "id"), ctl_app_text(row, "env_id"), ctl_app_text(row, "bridge_id")
+		if removed, _ := row["removed"].(json.Boolean); removed {
+			if kind == "volumes" {
+				fmt.eprintfln("Volume %s on removed machine %s will be forgotten. Data on that machine will not be erased.", ctl_app_text(row, "name"), bridge)
+			} else {
+				fmt.eprintfln("Grant %s on removed machine %s will be forgotten.", id, bridge)
+			}
+			continue
+		}
 		binding, problem := ctl_app_binding(transport, bridge, args)
 		if problem != "" {
 			fmt.eprintfln("%s: %s", bridge, problem)

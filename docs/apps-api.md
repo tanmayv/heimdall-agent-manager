@@ -87,16 +87,17 @@ build and checkout caches are not managed by deletion.
    have the old value until stopped. Historical audit entries pointing to the deleted source secret are removed.
 2. Send `DELETE /apps/{app}` using the preview's app id, the exact slug as `confirm`, and the preview's
    `references` unchanged. A changed list must be reviewed again before deletion can start.
-3. For each preview grant and volume item, submit an `{id, sealed}` in the corresponding array. Start with
+3. For each preview grant and volume item without `removed: true`, submit an `{id, sealed}` in the corresponding array. Start with
    the same owner-sealed `app_grant_remove` or `app_volume_delete` document as for individual cleanup. The
    item's `env_id` is the document's `session_id` and its `bridge_id` identifies the machine. For a volume,
    include its `name`. The Hub checks the confirmation and the machine verifies the sealed order.
 
 Success is 200 with `{deleted: true}`. If the app is stopping or a machine has not acknowledged cleanup,
 the Hub reports the pending work (409, `app_delete_pending`) and retains the app record. The app is no longer
-startable. Fix the reported problem, get a fresh preview and sealed orders, and repeat the request. Offline
-or removed machines are not treated as successful. A bridge that reports it is too old must be updated
-before it can remove logs or verify volume deletion. The CLI and app detail dialog handle the preview and sealing.
+startable. Fix the reported problem, get a fresh preview and sealed orders, and repeat the request. An
+offline but enrolled machine must come back online. If a machine was removed or its enrollment revoked, the
+Hub forgets its records without a sealed order and does not claim to erase any data still on that machine.
+A bridge that reports it is too old must be updated before it can remove logs or verify volume deletion. The CLI and app detail dialog handle the preview and sealing.
 
 ## Live updates
 

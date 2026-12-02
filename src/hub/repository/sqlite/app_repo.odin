@@ -331,7 +331,13 @@ app_grant_flag_read :: proc(stmt: sqlite3_stmt) -> (row: domain.App_Grant_Flag, 
 
 app_grant_set :: proc(ctx: rawptr, flag: domain.App_Grant_Flag, granted: bool) -> domain.Domain_Error {
 	if err := app_require_env(ctx, flag.owner_user_id, flag.env_id); err.code != .None do return err
-	if err := app_require_bridge(ctx, flag.owner_user_id, flag.bridge_id); err.code != .None do return err
+	if err := app_require_bridge(ctx, flag.owner_user_id, flag.bridge_id); err.code != .None {
+		if granted || err.code != .Not_Found do return err
+		// The enrollment may be gone while its grant flag remains. The caller can
+		// forget a flag belonging to its own environment, never add a new one here.
+		if existing := app_require(ctx, "SELECT 1 FROM app_grants WHERE env_id=? AND bridge_id=? AND owner_user_id=?;",
+			string(flag.env_id), string(flag.bridge_id), string(flag.owner_user_id)); existing.code != .None do return existing
+	}
 	err: domain.Domain_Error
 	if granted {
 		_, err = app_exec(ctx,
