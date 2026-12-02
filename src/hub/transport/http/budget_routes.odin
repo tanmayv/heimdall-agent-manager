@@ -11,7 +11,7 @@ import budget "odin_test:lib/budget"
 //   exempt - charged to nothing; needs a reason
 // `path` is a route pattern; a trailing "/**" covers every route below it, and
 // method "*" covers every method. The first matching entry wins. The router
-// test (budget_routes_test) checks that every entry matches a registered route,
+// test (test_budget_route_table_every_route_is_metered, src/hub/budget_http_test.odin) checks that every entry matches a registered route,
 // every exempt entry has a reason, and every route either authenticates or is
 // listed here as public or exempt.
 Route_Budget :: struct {
@@ -41,9 +41,21 @@ ROUTE_BUDGET_OVERRIDES := [?]Route_Budget{
 	{"*", "/api/v1/bridges/*/fs", .Heavy, ""},
 
 	// Public: no sign-in, charged to the client IP (and their own limiters).
-	{"*", "/api/v1/auth/**", .Public, ""},
-	{"*", "/api/v1/device/**", .Public, ""},
+	// Only routes that carry no credential; signed-in routes under the same
+	// prefixes (device/approve, device/pair-salts) keep their default class.
+	{"GET", "/api/v1/auth/config", .Public, ""},
+	{"GET", "/api/v1/auth/login", .Public, ""},
+	{"GET", "/api/v1/auth/callback", .Public, ""},
+	{"POST", "/api/v1/device/authorize", .Public, ""},
 	{"GET", "/api/v1/device", .Public, ""},
+	{"GET", "/api/v1/device/add", .Public, ""},
+	{"POST", "/api/v1/device/verify", .Public, ""},
+	{"POST", "/api/v1/device/token", .Public, ""},
+	// Signed in, but with no single owner to charge: charged to the IP.
+	{"GET", "/api/v1/auth/sessions", .Public, "session ring: reads every account signed in on this browser, no single owner"},
+	{"POST", "/api/v1/auth/switch", .Public, "session ring: moves between accounts signed in on this browser, no single owner"},
+	{"POST", "/api/v1/auth/logout", .Public, "session ring: may sign out several accounts, no single owner"},
+	{"POST", "/api/v1/device/bridge-refresh", .Public, "the refresh credential names no owner before rotation, and refusing after rotation would strand the bridge's new token"},
 	{"POST", "/api/v1/billing/paddle/webhook", .Public, ""},
 	{"*", "/api/v1/channels/whatsapp/webhook", .Public, ""},
 	{"*", "/api/v1/hooks/**", .Public, ""},

@@ -77,6 +77,8 @@ test_budget_route_table_every_route_is_metered :: proc(t: ^testing.T) {
 	// Dispatch every plain route without credentials: none may end unmetered.
 	// The IP bucket is turned off so the sweep itself is never refused.
 	graph.budgets.http_ip.mode = .Off
+	// Strict: an unmetered request panics with its route (Q0 3.2, test builds).
+	graph.budgets.strict_unmetered = true
 	unmetered := make([dynamic]string, context.temp_allocator)
 	for route in router.routes {
 		method := route.method
@@ -91,6 +93,8 @@ test_budget_route_table_every_route_is_metered :: proc(t: ^testing.T) {
 	}
 	for entry in unmetered do testing.expectf(t, false, "route finished unmetered (authenticate first, or declare it public/exempt): %s", entry)
 	testing.expect_value(t, len(unmetered), 0)
+
+	graph.budgets.strict_unmetered = false
 
 	// The guard itself: a route whose handler never authenticates is caught,
 	// and the request is charged to the IP instead.
@@ -271,4 +275,36 @@ test_budget_handle_client_probes_charge_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(top, `"principal":"i:203.0.113.30","used":1,`), top)
 	second := dispatch_like_handle_client(&graph.router, api_http.Request{method = "GET", path = "/api/v1/me", request_id = "req_anon", remote_addr = anon})
 	testing.expect_value(t, second.status, 429)
+}
+
+// Review round 2: heavy is charged on top of the method's own class, and a
+// signed-in route under /api/v1/device is charged to its owner, not the IP.
+@(test)
+test_budget_heavy_get_and_signed_in_device_routes :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, ok := budget_test_graph(t, &graph, "heavy")
+	defer _ = os.remove(db_path)
+	if !ok do return
+	defer app.shutdown_graph(&graph)
+	b := &graph.budgets
+	// One token each, no refill, enforcing: one charge empties a bucket.
+	for r in ([]^budget.Resource{b.http_user_read, b.http_user_write, b.http_heavy, b.http_ip}) {
+		r.mode, r.rate, r.burst = .Enforce, 0, 1
+	}
+	alice := hub_test_user_headers(&graph, "alice")
+	addr := "198.51.100.40"
+	p := budget.owner("alice")
+	_, _ = api_http.router_dispatch_metered(&graph.router, api_http.Request{method = "GET", path = "/api/v1/search", query = "q=x", request_id = "req_search", remote_addr = addr, headers = alice[:]})
+	testing.expect(t, !budget.peek(b.http_user_read, p).ok, "a heavy GET takes http.user.read")
+	testing.expect(t, !budget.peek(b.http_heavy, p).ok, "and http.heavy")
+	testing.expect(t, budget.peek(b.http_user_write, p).ok, "and leaves http.user.write untouched")
+
+	bob := hub_test_user_headers(&graph, "bob")
+	_, _ = api_http.router_dispatch_metered(&graph.router, api_http.Request{method = "POST", path = "/api/v1/device/approve", body = `{"user_code":"ABCD-EFGH"}`, request_id = "req_approve", remote_addr = addr, headers = bob[:]})
+	testing.expect(t, !budget.peek(b.http_user_write, budget.owner("bob")).ok, "device/approve is charged to its signed-in owner")
+	testing.expect(t, budget.peek(b.http_ip, budget.ip(addr)).ok, "and not to the IP")
+	// The anonymous device flow still pays with the IP.
+	_, _ = api_http.router_dispatch_metered(&graph.router, api_http.Request{method = "POST", path = "/api/v1/device/authorize", body = "{}", request_id = "req_authorize", remote_addr = addr})
+	testing.expect(t, !budget.peek(b.http_ip, budget.ip(addr)).ok, "device/authorize is public: charged to the IP")
 }

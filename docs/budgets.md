@@ -119,6 +119,10 @@ ignored, logged once and counted in `heimdall_budget_unknown_quota_total`.
 | feature | `{"enabled": true}` | | `{"enabled": false}` |
 | any | `{"mode": "enforce"}` (only in a `'*'` row) | | |
 
+Quota rows apply to owner-scoped resources only. IP-scoped resources
+(`http.ip`) take their values and mode from the built-in declaration and
+`HEIMDALL_BUDGETS_JSON`; a `'*'` row naming them has no effect.
+
 Operator examples:
 
 ```sql
