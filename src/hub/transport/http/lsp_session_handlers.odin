@@ -41,6 +41,7 @@ import bridge_service "odin_test:hub/service/bridge"
 import project_service "odin_test:hub/service/project"
 import metrics "odin_test:lib/metrics"
 import ws "odin_test:lib/ws"
+import budget "odin_test:lib/budget"
 
 
 // LSP_EXPERIMENT_KEY gates the whole feature (REQ-EXP-1).
@@ -677,6 +678,15 @@ lsp_session_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_So
 	defer project_service.ws_track_close(project_service.WS_KIND_LSP, ws_opened, ws_close_reason)
 	ws_rx := ws_bytes_series(project_service.WS_KIND_LSP, "rx", "")
 	ws_tx := ws_bytes_series(project_service.WS_KIND_LSP, "tx", "")
+
+	// Budget admission (Q0 4): ws.connect and ws.lsp.
+	lsp_lease, admitted := ws_admit(.Lsp, auth_ctx.user_id, client)
+	if !admitted {
+		project_service.ws_track_rejected(project_service.WS_KIND_LSP, "limit")
+		ws_close_reason = "budget"
+		return
+	}
+	defer budget.release(&lsp_lease)
 	lsp_gauge: ^metrics.Series // heimdall_lsp_sessions{language} while started
 	defer if lsp_gauge != nil do lsp_session_stopped(lsp_gauge)
 

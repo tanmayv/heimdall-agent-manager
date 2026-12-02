@@ -19,6 +19,7 @@ import bridge_service "odin_test:hub/service/bridge"
 import iface "odin_test:hub/repository/iface"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import project_service "odin_test:hub/service/project"
+import budget "odin_test:lib/budget"
 
 Shell_Session_Stream_Handlers :: struct {
 	entitlements: domain.Entitlement_Lookup,
@@ -177,6 +178,16 @@ shell_session_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_
 	ws_close_reason := "error"
 	defer project_service.ws_track_close(project_service.WS_KIND_SHELL, ws_opened, ws_close_reason)
 	ws_rx := ws_bytes_series(project_service.WS_KIND_SHELL, "rx", session.bridge_id)
+
+	// Budget admission (Q0 4): ws.connect and ws.pane (the pane entitlement below still
+	// decides the plan cap until M1 moves it onto ws.pane).
+	pane_lease, admitted := ws_admit(.Pane, auth_ctx.user_id, client)
+	if !admitted {
+		project_service.ws_track_rejected(project_service.WS_KIND_SHELL, "limit")
+		ws_close_reason = "budget"
+		return
+	}
+	defer budget.release(&pane_lease)
 
 	// REQ-SHELL-29: a viewer joining a session that already had viewers triggers no bridge
 	// attach, so the pty-host's catchup screen never fires for it. Remember that here and
@@ -548,6 +559,16 @@ tunnel_relay :: proc(h: ^Shell_Session_Stream_Handlers, req: Request, client: ne
 	heap := runtime.heap_allocator()
 	// XM-2: detect WebSocket upgrade for bidirectional relay.
 	is_ws_upgrade := ascii_equal_fold(header_value(req.headers, "Upgrade"), "websocket")
+
+	// Budgets (Q0 3.4): every relayed request is charged to the owner's http.tunnel, and a
+	// WebSocket holds one ws.tunnel unit until it ends. App hosts, the preview origin and
+	// the raw preview route all end here. Nothing is on the wire yet, so a refusal is HTTP.
+	tunnel_lease, tunnel_ok, tunnel_refusal := budget_tunnel_admit(auth_ctx, is_ws_upgrade, req.request_id)
+	if !tunnel_ok {
+		write_http_response(client, tunnel_refusal)
+		return
+	}
+	defer budget.release(&tunnel_lease)
 
 	// ws_ctrl is non-nil only once the upstream answered 101; guards one-shot tunnel_close send.
 	// XM-2: _preview_pump_start allocates the pump's state.

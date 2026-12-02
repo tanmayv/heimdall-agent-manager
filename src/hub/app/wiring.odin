@@ -374,6 +374,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	budgets_service.catalog_init(&graph.budgets, billing_service.budget_limit_lookup(&graph.billing))
 	if ok, message := budgets_service.apply_settings(&graph.budgets, config.budgets_json); !ok do return false, strings.concatenate({"HEIMDALL_BUDGETS_JSON ", message})
 	graph.budgets.trusted_cidrs = config.forwarded_for_trusted_cidrs
+	// The user socket table is sized from ws.user's global ceiling (Q0 4.4), so the
+	// budget's global refusal and the table agree.
+	if graph.budgets.ws_user.global > 0 do events.user_ws_bus_configure(&graph.event_bus, graph.budgets.ws_user.global)
 	budgets_service.metrics_init(&graph.budgets, metrics.global())
 	graph.billing.quotas_invalidated_ctx = &graph.budgets
 	graph.billing.on_quotas_invalidated = budgets_service.invalidate_quotas

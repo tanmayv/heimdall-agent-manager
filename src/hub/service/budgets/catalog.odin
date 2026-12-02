@@ -16,7 +16,9 @@ MIB :: 1024 * 1024
 // Catalog holds the registry and a stable handle per declared resource.
 // Built-in values are the "Built-in" column of section 8.1 (Hobbyist equals
 // them); Free values are plan rows (migration budgets_001). Rates ship in
-// observe; the socket caps are enforced where they are wired (Q2a).
+// observe; the socket caps and ws.connect (it bounds reconnect and eviction
+// loops, Q0 4.3) are enforced (section 8.1). ws_user.global is the size of the
+// user socket table (events.user_ws_bus_configure).
 Catalog :: struct {
 	reg:            budget.Registry,
 	// HTTP (Q1)
@@ -28,7 +30,7 @@ Catalog :: struct {
 	http_heavy:     ^budget.Resource,
 	http_inflight:  ^budget.Resource,
 	http_tunnel:    ^budget.Resource,
-	// WebSockets (wired in Q2a)
+	// WebSockets (ws_admit, budget_tunnel_admit)
 	ws_user:        ^budget.Resource,
 	ws_connect:     ^budget.Resource,
 	ws_tool:        ^budget.Resource,
@@ -66,7 +68,7 @@ catalog_init :: proc(c: ^Catalog, lookup: budget.Limit_Lookup = {}) {
 	// visitor bucket before enforcing (reviewer note on Q0).
 	c.http_tunnel = budget.declare(r, {name = "http.tunnel", kind = .Rate, unit = "request", scope = .Owner, rate = 100, burst = 400, mode = .Observe})
 	c.ws_user = budget.declare(r, {name = "ws.user", kind = .Concurrency, unit = "socket", scope = .Owner, max = 8, global = 256, on_full = .Evict_Oldest, mode = .Enforce})
-	c.ws_connect = budget.declare(r, {name = "ws.connect", kind = .Rate, unit = "connect", scope = .Owner, rate = 1, burst = 60, mode = .Observe})
+	c.ws_connect = budget.declare(r, {name = "ws.connect", kind = .Rate, unit = "connect", scope = .Owner, rate = 1, burst = 60, mode = .Enforce})
 	c.ws_tool = budget.declare(r, {name = "ws.tool", kind = .Concurrency, unit = "socket", scope = .Owner, max = 4, mode = .Enforce})
 	c.ws_lsp = budget.declare(r, {name = "ws.lsp", kind = .Concurrency, unit = "socket", scope = .Owner, max = 16, mode = .Enforce})
 	c.ws_stream_view = budget.declare(r, {name = "ws.stream_view", kind = .Concurrency, unit = "socket", scope = .Owner, max = 16, mode = .Enforce})

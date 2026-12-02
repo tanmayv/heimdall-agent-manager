@@ -89,10 +89,43 @@ above) must call `budget_auth_attempted()` before it checks the credential and
 (`src/hub/budget_http_test.odin`) dispatches every route without credentials
 and fails on any route that ends unmetered. In production such a request
 counts in `heimdall_budget_unmetered_total{route}`, which must stay at zero. App hosts and the preview origin are not counted
-there yet: they are charged to the IP until `http.tunnel` meters them (Q2a).
+there: what they relay is charged to the owner's `http.tunnel` in `tunnel_relay`,
+and their other answers (sign-in redirects, link refusals, unknown apps) have no
+owner and are charged to the IP.
 
 Upgrade and raw routes (sockets, preview tunnels) must name their resource in
 `UPGRADE_ROUTE_BUDGETS`; the same test checks it.
+
+## WebSockets
+
+Every browser socket handler calls `ws_admit(kind, owner, client)`
+(`src/hub/transport/http/budget_ws.odin`) once, after it has authenticated and
+written its `101`, and holds the returned lease until the socket ends
+(`defer budget.release(&lease)`). `ws_admit` takes the owner's `ws.connect`
+(60 per minute, enforced) and one unit of the kind's resource:
+
+| Kind | Resource | Built-in per owner | On full |
+|---|---|---|---|
+| `/api/v1/user-ws` | `ws.user` | 8 (Free 4), table 256 | close the same owner's oldest socket with `4409` |
+| shell and agent terminal streams | `ws.pane` | off (the `max_concurrent_streams` entitlement still applies) | refuse |
+| `/tool-activity/stream` | `ws.tool` | 4 (Free 2) | refuse |
+| `/lsp/*/stream` | `ws.lsp` | 16 (Free 4) | refuse |
+| `/streams/*/view` | `ws.stream_view` | 16 (Free 4) | refuse |
+| `/voice/sessions/*` | `ws.voice` | off | refuse |
+| WebSockets through `tunnel_relay` | `ws.tunnel` | 64 (Free 16), observe | refuse (HTTP, before the app's `101`) |
+
+A refused socket gets a close frame: `1013` with the reason
+`budget <resource> retry_ms=<n>` (`budget ws.user global retry_ms=<n>` when the
+Hub-wide table is full), or, for a per-user cap on a Hub with plan limits, the
+plan error frame and `4402`. Another owner's socket is never closed. Tunnelled
+requests (app hosts, the preview origin, `/api/v1/preview/**`) also take
+`http.tunnel` per request from the app or session owner; secret-link visitors
+are charged to the owner too.
+
+The user socket table is the `ws.user` resource's `global` value (default 256),
+set at start: `HEIMDALL_BUDGETS_JSON='{"ws.user":{"global":512}}'`. A publish
+visits only the owner's own sockets. A new socket kind adds a `Ws_Kind`, a
+resource in `catalog_init` and an `UPGRADE_ROUTE_BUDGETS` entry.
 
 ## Quotas: built-in, plan, account
 
