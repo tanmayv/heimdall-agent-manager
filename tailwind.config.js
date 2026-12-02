@@ -70,6 +70,7 @@ export default {
         body: 'var(--font-body)',
       },
       fontSize: {
+        reading: ['var(--text-reading-size)', { lineHeight: 'var(--text-reading-leading)' }],
         display: ['var(--text-display-size)', { lineHeight: 'var(--text-display-leading)', letterSpacing: 'var(--text-display-tracking)', fontWeight: 'var(--text-display-weight)' }],
         headline: ['var(--text-headline-size)', { lineHeight: 'var(--text-headline-leading)', letterSpacing: 'var(--text-headline-tracking)', fontWeight: 'var(--text-headline-weight)' }],
         'headline-sm': ['var(--text-headline-sm-size)', { lineHeight: 'var(--text-headline-sm-leading)', letterSpacing: 'var(--text-headline-tracking)', fontWeight: 'var(--text-headline-weight)' }],

@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react';
-import { Button, Input, Panel, Text, Toggle } from '@ui';
+import { Input, Panel, Text, Toggle } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
 import { voiceApi, type VoiceKind, type VoiceProfile, type VoiceProvider } from '../../../api/voice';
-import { VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
+import { VoiceButton, VoiceCheckbox, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
 
 export function VoiceProfileEditor({ initial, providers, onSave }: {
   initial: VoiceProfile; providers: VoiceProvider[]; onSave: (profile: VoiceProfile) => void;
@@ -81,25 +81,25 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
             placeholder="e.g. en, hi, en-GB" onChange={language => patch({ language })} data-debug-id="voice-profile-language" /></VoiceField>}
         </div>
         <fieldset className="min-w-0 space-y-2">
-          <legend className="mb-2 text-sm font-medium text-primary">Voice per language</legend>
-          {voices.map(row => <div key={row.id} className="space-y-2 rounded-lg border border-subtle p-2">
+          <legend className="mb-2 text-label text-primary">Voice per language</legend>
+          {voices.map(row => <div key={row.id} className="space-y-2 rounded-[var(--radius-lg)] border border-subtle p-2">
             <div className={voiceGrid}>
               <VoiceField label="Language code"><Input required width="full" value={row.language} placeholder="hi"
                 onChange={language => changeVoice(row.id, { language })} data-debug-id={'voice-profile-voice-language-' + row.id} /></VoiceField>
               <VoiceField label="Voice"><Input required width="full" value={row.voice} placeholder="hf_alpha"
                 onChange={voice => changeVoice(row.id, { voice })} data-debug-id={'voice-profile-voice-id-' + row.id} /></VoiceField>
             </div>
-            <Button variant="ghost" size="sm" data-debug-id={'voice-profile-voice-remove-' + row.id}
+            <VoiceButton variant="ghost" size="sm" data-debug-id={'voice-profile-voice-remove-' + row.id}
               aria-label={'Remove voice for ' + (row.language || 'language ' + (row.id + 1))}
-              onClick={() => { setVoices(previous => previous.filter(item => item.id !== row.id)); setSaved(false); }}>Remove</Button>
+              onClick={() => { setVoices(previous => previous.filter(item => item.id !== row.id)); setSaved(false); }}>Remove</VoiceButton>
           </div>)}
-          <Button size="sm" disabled={voices.length >= 100} data-debug-id="voice-profile-voice-add" onClick={() => {
+          <VoiceButton size="sm" disabled={voices.length >= 100} data-debug-id="voice-profile-voice-add" onClick={() => {
             const id = nextId.current++;
             setVoices(previous => [...previous, { id, language: '', voice: '' }]); setSaved(false);
-          }}>Add language voice</Button>
+          }}>Add language voice</VoiceButton>
         </fieldset>
-        <details className="space-y-3 border-t border-subtle pt-3">
-          <summary className="cursor-pointer text-sm font-medium text-primary" data-debug-id="voice-profile-timing-summary">Voice detection and call behavior</summary>
+        <details className="group/voice space-y-3 border-t border-subtle pt-3">
+          <VoiceDisclosure data-debug-id="voice-profile-timing-summary">Voice detection and call behavior</VoiceDisclosure>
           <div className={voiceGrid}>
             <VoiceField label="Speech detection threshold (0–1)"><Input width="full" type="number" required min={0} max={1} step="any"
               value={String(profile.vad.threshold)} data-debug-id="voice-profile-vad-threshold"
@@ -121,15 +121,12 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
               value={String(profile.auto_hangup_min)} onChange={value => patch({ auto_hangup_min: Number(value) })}
               data-debug-id="voice-profile-auto-hangup" /></VoiceField>
           </div>
-          <label className="flex items-center gap-2 text-sm text-primary">
-            <input type="checkbox" checked={profile.tool_cue} onChange={e => patch({ tool_cue: e.target.checked })}
-              data-debug-id="voice-profile-tool-cue" />
-            Play a cue when the agent uses a tool
-          </label>
+          <VoiceCheckbox checked={profile.tool_cue} onChange={tool_cue => patch({ tool_cue })}
+            data-debug-id="voice-profile-tool-cue">Play a cue when the agent uses a tool</VoiceCheckbox>
         </details>
         {issue && <VoiceIssue>{issue}</VoiceIssue>}
-        {saved && <p role="status" className="text-sm text-muted">Profile saved.</p>}
-        <Button type="submit" variant="primary" loading={busy} data-debug-id="voice-profile-save">Save profile</Button>
+        {saved && <p role="status" className="break-words text-body-sm text-muted">Profile saved.</p>}
+        <VoiceButton type="submit" variant="primary" loading={busy} data-debug-id="voice-profile-save">Save profile</VoiceButton>
       </fieldset>
     </form>
   </Panel>;

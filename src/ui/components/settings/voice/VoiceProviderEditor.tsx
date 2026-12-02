@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Button, Input, Panel, Text, Textarea } from '@ui';
+import { Input, Panel, Text, Textarea } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
 import { voiceApi, voiceProtocols, type VoiceConfig, type VoiceKind, type VoiceModel, type VoiceProvider, type VoiceProtocol } from '../../../api/voice';
-import { VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
+import { VoiceButton, VoiceCheckbox, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
 import { VoiceLocationEditor } from './VoiceLocationEditor';
 import { configWarnings, defaultConfig, prepareProvider, requiresSecret, type HeaderRow } from './voiceForm';
 
@@ -114,7 +114,7 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
   return <Panel className="min-w-0 space-y-3" data-debug-id="voice-provider-editor">
     <div className="flex flex-wrap items-start justify-between gap-2">
       <Text as="h3" role="heading">{initial ? 'Edit provider' : 'Add provider'}</Text>
-      <Button size="sm" variant="ghost" disabled={busy} data-debug-id="voice-provider-editor-close" onClick={onClose}>Done</Button>
+      <VoiceButton size="sm" variant="ghost" disabled={busy} data-debug-id="voice-provider-editor-close" onClick={onClose}>Done</VoiceButton>
     </div>
     <form data-debug-id="voice-provider-form" onSubmit={event => { event.preventDefault(); void save(); }}>
       <fieldset disabled={busy} className="min-w-0 space-y-4">
@@ -140,7 +140,7 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
           </VoiceSelect></VoiceField>
         </div>
         <VoiceLocationEditor value={config.location} onChange={location => { setModels([]); edit({ location }); }} />
-        {warnings.length > 0 && <ul className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm text-warning" data-debug-id="voice-provider-warnings">
+        {warnings.length > 0 && <ul className="rounded-[var(--radius-lg)] border border-warning-soft bg-warning-soft p-3 text-body-sm text-warning" data-debug-id="voice-provider-warnings">
           {warnings.map(({ label, description }) => <li key={label}>{description}</li>)}
         </ul>}
         <div className="space-y-3 border-t border-subtle pt-3">
@@ -160,17 +160,14 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
               disabled={stored && !replace} placeholder={stored && !replace ? 'Stored on the bridge' : 'Enter an API key'}
               onChange={setApiKey} data-debug-id="voice-provider-api-key" /></VoiceField>}
           </div>
-          {stored && <label className="flex items-center gap-2 text-sm text-primary">
-            <input type="checkbox" checked={replace} data-debug-id="voice-provider-replace-credentials"
-              onChange={e => {
-                setReplace(e.target.checked);
-                if (!e.target.checked) {
-                  setApiKey('');
-                  setRows(prev => prev.map(row => ({ ...row, value: row.secret || requiresSecret(config, row.name) ? '' : row.value })));
-                }
-              }} />
-            Replace stored credentials
-          </label>}
+          {stored && <VoiceCheckbox checked={replace} data-debug-id="voice-provider-replace-credentials"
+            onChange={next => {
+              setReplace(next);
+              if (!next) {
+                setApiKey('');
+                setRows(prev => prev.map(row => ({ ...row, value: row.secret || requiresSecret(config, row.name) ? '' : row.value })));
+              }
+            }}>Replace stored credentials</VoiceCheckbox>}
           {stored && !provider?.secret_bridge_id ? <VoiceIssue>The connection changed. Replace the stored credentials to use this provider.</VoiceIssue> :
             targetBridge && <VoiceIssue>Execution moved to {targetBridge}. Replace and re-enter the credentials to use this provider.</VoiceIssue>}
           <Text role="body-sm" tone="muted">
@@ -178,12 +175,12 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
               'API keys and secret header values are sealed in this browser and stored on the execution bridge.'}
           </Text>
           <fieldset className="min-w-0 space-y-2">
-            <legend className="mb-2 text-sm font-medium text-primary">Custom headers</legend>
+            <legend className="mb-2 text-label text-primary">Custom headers</legend>
             {rows.map(row => {
               const forced = requiresSecret(config, row.name);
               const secret = row.secret || forced;
               const prefix = 'voice-header-' + row.rowId;
-              return <div key={row.rowId} className="space-y-2 rounded-lg border border-subtle p-2">
+              return <div key={row.rowId} className="space-y-2 rounded-[var(--radius-lg)] border border-subtle p-2">
                 <div className={voiceGrid}>
                   <VoiceField label="Header name"><Input required width="full" value={row.name}
                     onChange={name => updateRow(row.rowId, { name, secret: row.secret || forced || requiresSecret(config, name) })}
@@ -194,27 +191,21 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
                     onChange={value => updateRow(row.rowId, { value })} data-debug-id={prefix + '-value'} /></VoiceField>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="flex items-center gap-2 text-sm text-primary">
-                    <input type="checkbox" checked={secret} disabled={forced} data-debug-id={prefix + '-secret'}
-                      onChange={e => updateRow(row.rowId, { secret: e.target.checked, ...(!e.target.checked ? { value: '' } : {}) })} />
-                    Secret
-                  </label>
-                  <Button size="sm" variant="ghost" data-debug-id={prefix + '-remove'} aria-label={'Remove header ' + (row.name || row.rowId + 1)}
-                    onClick={() => { setRows(prev => prev.filter(item => item.rowId !== row.rowId)); changed(); }}>Remove</Button>
+                  <VoiceCheckbox checked={secret} disabled={forced} data-debug-id={prefix + '-secret'}
+                    onChange={next => updateRow(row.rowId, { secret: next, ...(!next ? { value: '' } : {}) })}>Secret</VoiceCheckbox>
+                  <VoiceButton size="sm" variant="ghost" data-debug-id={prefix + '-remove'} aria-label={'Remove header ' + (row.name || row.rowId + 1)}
+                    onClick={() => { setRows(prev => prev.filter(item => item.rowId !== row.rowId)); changed(); }}>Remove</VoiceButton>
                 </div>
               </div>;
             })}
-            <Button size="sm" disabled={rows.length >= 32} data-debug-id="voice-header-add" onClick={() => {
+            <VoiceButton size="sm" disabled={rows.length >= 32} data-debug-id="voice-header-add" onClick={() => {
               const rowId = nextRow.current++;
               setRows(prev => [...prev, { rowId, name: '', value: '', secret: false }]);
               changed();
-            }}>Add header</Button>
+            }}>Add header</VoiceButton>
           </fieldset>
-          <label className="flex items-center gap-2 text-sm text-primary">
-            <input type="checkbox" checked={config.tls_verify} onChange={e => edit({ tls_verify: e.target.checked })}
-              data-debug-id="voice-provider-tls-verify" />
-            Verify TLS certificates
-          </label>
+          <VoiceCheckbox checked={config.tls_verify} onChange={tls_verify => edit({ tls_verify })}
+            data-debug-id="voice-provider-tls-verify">Verify TLS certificates</VoiceCheckbox>
           <VoiceField label="Custom CA (PEM, optional)"><Textarea width="full" rows={2} value={config.ca_pem}
             onChange={ca_pem => edit({ ca_pem })} data-debug-id="voice-provider-ca" /></VoiceField>
           <div className={voiceGrid}>
@@ -229,8 +220,8 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
         <div className="space-y-3 border-t border-subtle pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Text as="h4" role="heading">Model and audio</Text>
-            <Button size="sm" disabled={!provider || dirty || replace || Boolean(apiKey)}
-              onClick={() => void discover()} data-debug-id="voice-model-discover">Load choices</Button>
+            <VoiceButton size="sm" disabled={!provider || dirty || replace || Boolean(apiKey)}
+              onClick={() => void discover()} data-debug-id="voice-model-discover">Load choices</VoiceButton>
           </div>
           {!provider || dirty || replace ? <Text role="body-sm" tone="muted">Save the connection to load provider choices, or enter values manually.</Text> : null}
           <div className={voiceGrid}>
@@ -247,8 +238,8 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
             <VoiceField label="Speed"><Input type="number" width="full" required min={0.25} max={4} step="any" value={String(config.speed)}
               onChange={value => edit({ speed: Number(value) })} data-debug-id="voice-provider-speed" /></VoiceField>
           </div>
-          <details className="space-y-3" data-debug-id="voice-provider-advanced">
-            <summary className="cursor-pointer text-sm font-medium text-primary" data-debug-id="voice-provider-advanced-summary">Advanced audio options</summary>
+          <details className="group/voice space-y-3" data-debug-id="voice-provider-advanced">
+            <VoiceDisclosure data-debug-id="voice-provider-advanced-summary">Advanced audio options</VoiceDisclosure>
             <VoiceField label="Sample rate (Hz)"><Input type="number" width="full" required min={8000} max={192000} value={String(config.sample_rate)}
               onChange={value => edit({ sample_rate: Number(value) })} data-debug-id="voice-provider-sample-rate" /></VoiceField>
             <VoiceField label="Extra request JSON"><Textarea width="full" rows={3} value={config.extra_json}
@@ -256,8 +247,8 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
           </details>
         </div>
         {issue && <VoiceIssue>{issue}</VoiceIssue>}
-        {status && <p role="status" className="text-sm text-muted">{status}</p>}
-        <Button type="submit" variant="primary" loading={busy} data-debug-id="voice-provider-save">Save provider</Button>
+        {status && <p role="status" className="break-words text-body-sm text-muted">{status}</p>}
+        <VoiceButton type="submit" variant="primary" loading={busy} data-debug-id="voice-provider-save">Save provider</VoiceButton>
       </fieldset>
     </form>
   </Panel>;

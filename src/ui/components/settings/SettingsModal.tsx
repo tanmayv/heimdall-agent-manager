@@ -377,7 +377,7 @@ export function SettingsModal({
                 setMobileSection(null);
                 // Leaving the mobile Voice detail must unmount an active microphone test.
                 if (headingTab === 'voice') setActiveTab(normalizeSettingsTab());
-              }} className="mb-2 col-span-2 inline-flex min-h-11 items-center rounded-[var(--radius-md)] px-2 text-sm text-accent focus-visible:outline-none focus-visible:shadow-focus md:hidden">← Settings</button> : null}
+              }} className="mb-2 col-span-2 inline-flex min-h-11 items-center gap-2 self-start justify-self-start rounded-[var(--radius-md)] px-2 text-body-sm text-accent hover:bg-neutral-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus md:hidden"><Icon name="chevron-left" size="sm" /> Settings</button> : null}
               <div className="min-w-0 flex-1">
                 {sharedSurfaceTab ? (
                   <div className="space-y-2 break-words">
@@ -406,7 +406,7 @@ export function SettingsModal({
                 data-debug-id="settings-modal-close-button"
                 data-testid="settings-modal-close-button"
                 aria-label="Close"
-                className="rounded-lg p-1.5 text-muted transition-colors hover:bg-surface-raised hover:text-primary focus-visible:outline-none focus-visible:shadow-focus shrink-0 ml-4"
+                className="inline-flex size-11 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-muted transition-colors hover:bg-neutral-soft hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus md:ml-4 md:size-8"
               >
                 <Icon name="close" size="md" />
               </button>

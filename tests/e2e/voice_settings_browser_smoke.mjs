@@ -34,16 +34,48 @@ try {
   const url = 'http://127.0.0.1:' + address.port + fixturePath;
   browser = await chromium.launch({ executablePath: CHROMIUM, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   const byId = (page, id) => page.locator('[data-debug-id="' + id + '"]');
+  const locally = page => page.route('**/*', route => new URL(route.request().url()).origin === new URL(url).origin ? route.continue() : route.abort());
+  const assertFits = page => byId(page, 'voice-settings').evaluate(panel => {
+    const { clientWidth } = document.documentElement;
+    const bounds = panel.getBoundingClientRect();
+    const selector = 'button,input,select,summary,textarea,audio';
+    const overflow = [...panel.querySelectorAll(selector)].filter(control => {
+      const box = control.getBoundingClientRect();
+      return box.width > 1 && (box.left < bounds.left - 1 || box.right > Math.min(clientWidth, bounds.right) + 1);
+    }).map(control => control.dataset.debugId || control.tagName);
+    return bounds.width <= clientWidth && panel.scrollWidth <= panel.clientWidth + 1 && overflow.length === 0;
+  });
+  const captureSettings = async (page, label) => {
+    const capture = async (section, suffix, block = 'start') => {
+      await byId(page, section).evaluate((target, block) => target.scrollIntoView({ block }), block);
+      assert.ok(await assertFits(page), suffix + ' fits at ' + label);
+      await page.screenshot({ path: join(VOICE_SCREENSHOT_DIR, label + '-settings-' + suffix + '.png') });
+    };
+    await capture('voice-providers', 'providers');
+    await byId(page, 'voice-profile-timing-summary').click();
+    await capture('voice-profile-interrupt', 'call-behavior', 'center');
+    await byId(page, 'voice-profile-timing-summary').click();
+    await capture('voice-test-panel', 'tests');
+    await byId(page, 'voice-provider-add').click();
+    await byId(page, 'voice-provider-kind').selectOption('tts');
+    await byId(page, 'voice-provider-protocol').selectOption('elevenlabs-stream-input');
+    await capture('voice-provider-protocol', 'elevenlabs', 'center');
+    await byId(page, 'voice-provider-editor-close').click();
+  };
   const wide = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  await locally(wide);
   await wide.goto(url + '#/settings/voice');
   await byId(wide, 'voice-provider-row-vp_stt').waitFor();
   await wide.screenshot({ path: join(VOICE_SCREENSHOT_DIR, 'voice-settings-desktop.png') });
+
+  await captureSettings(wide, '1440');
 
   const phone = await browser.newContext({
     viewport: { width: 390, height: 844 }, screen: { width: 390, height: 844 },
     isMobile: true, hasTouch: true, permissions: ['microphone'],
   });
   const page = await phone.newPage();
+  await locally(page);
   await page.addInitScript(() => {
     window.voiceFixtureTracks = [];
     const media = navigator.mediaDevices;
@@ -63,14 +95,7 @@ try {
   assert.equal(await page.evaluate(() => window.voiceFixtureRequests.filter(r => r.method === 'GET' && r.path === '/api/v1/voice/profile').length), 1);
   await byId(page, 'voice-provider-edit-vp_custom').click();
   await byId(page, 'voice-location-url').scrollIntoViewIfNeeded();
-  const checkPhoneWidth = () => byId(page, 'voice-settings').evaluate(panel => {
-    const bounds = panel.getBoundingClientRect();
-    const overflow = [...panel.querySelectorAll('button,input,select,textarea,audio')].filter(control => {
-      const box = control.getBoundingClientRect();
-      return box.width > 1 && (box.left < 0 || box.right > innerWidth + 1);
-    });
-    return bounds.width <= innerWidth && panel.scrollWidth <= panel.clientWidth + 1 && overflow.length === 0;
-  });
+  const checkPhoneWidth = () => assertFits(page);
   assert.ok(await checkPhoneWidth(), 'voice settings and editor fit a 390px viewport');
   await byId(page, 'voice-provider-editor-close').click();
 
@@ -100,6 +125,9 @@ try {
   assert.equal(await byId(page, 'voice-settings').count(), 0);
   assert.ok(await page.evaluate(() => window.voiceFixtureTracks.length === 2 && window.voiceFixtureTracks.every(track => track.readyState === 'ended')));
 
+  await byId(page, 'mobile-nav-item-voice').click();
+  await byId(page, 'voice-provider-row-vp_stt').waitFor();
+  await captureSettings(page, '390');
   assert.deepEqual(pageErrors, []);
   console.log('Chromium desktop and phone settings, fake-mic WAV, round trip, playback, microphone cleanup, and screenshots passed.');
 } finally {
