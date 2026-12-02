@@ -153,6 +153,8 @@ Voice_Test_Result :: struct {
 VOICE_NOTE_MAX_SECONDS :: 600
 VOICE_NOTE_TIMEOUT_MS :: 60_000
 VOICE_NOTE_MAX_TRANSCRIPT_BYTES :: 64*1024
+VOICE_NOTE_MAX_METADATA_BYTES :: 512
+VOICE_NOTE_GENERIC_FAILURE :: "transcription failed"
 VOICE_NOTE_MAX_COMMAND_BYTES :: BOT_CHANNEL_ARTIFACT_MAX_TOKEN + 1024*1024
 
 // The Hub loads the owned artifact by ID and relays only its ordinary vault
@@ -160,6 +162,7 @@ VOICE_NOTE_MAX_COMMAND_BYTES :: BOT_CHANNEL_ARTIFACT_MAX_TOKEN + 1024*1024
 Speech_Transcribe_Command :: struct {
 	type, command_id, owner_user_id, provider_id, secret_version: string,
 	artifact_id, artifact_sealed, language_hint: string,
+	channel, fallback_sealed: string,
 	config: Voice_Provider_Config,
 	app: Maybe(Voice_Test_App) `json:"app,omitempty"`,
 }
@@ -167,6 +170,24 @@ Speech_Transcribe_Command :: struct {
 Speech_Transcribe_Result :: struct {
 	type, command_id: string,
 	ok: bool,
-	error, transcript_sealed, language: string,
+	error, transcript_sealed, metadata_sealed, fallback_sealed: string,
+}
+
+Voice_Note_Metadata :: struct {
+	source, channel, language: string,
 	duration_s: f64,
+}
+
+voice_note_channel_valid :: proc(channel: string) -> bool {
+	return channel=="telegram" || channel=="whatsapp" || channel=="web"
+}
+
+voice_note_failure_reason :: proc(code: string) -> string {
+	switch code {
+	case "too_large": return "too large"
+	case "too_long": return "too long"
+	case "unsupported_audio": return "unsupported audio"
+	case "queue_unavailable": return "speech service busy"
+	}
+	return VOICE_NOTE_GENERIC_FAILURE
 }

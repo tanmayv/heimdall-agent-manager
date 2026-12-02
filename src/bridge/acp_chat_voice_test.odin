@@ -224,14 +224,18 @@ test_acp_voice_note_uses_normal_answer_metadata_and_artifact_context :: proc(t: 
 	row["metadata"]=acp_event_object("{}")
 	typed, typed_ok := acp_chat_input_text(row,&kr)
 	if !testing.expect(t,typed_ok && strings.contains(typed,"normal prompt text")) do return
-	row["metadata"]=acp_event_object(`{"voice":{"source":"voice_note","channel":"telegram","language":"hi","duration_s":2}}`)
+	token, token_ok := vault.seal_string(`{"source":"voice_note","channel":"telegram","language":"hi","duration_s":2}`,&kr,context.temp_allocator)
+	if !testing.expect(t,token_ok) do return
+	meta:=acp_event_object("{}")
+	meta["voice"]=json.String(token)
+	row["metadata"]=meta
 	spoken: bool
 	note, opened := acp_chat_input_text(row,&kr,&spoken)
 	testing.expect(t,opened && spoken && strings.contains(note,"Voice reply mode") &&
 		strings.contains(note,"answer_metadata: ") && strings.contains(note,`"language":"hi"`) &&
 		strings.contains(note,`"duration_s":2`) && strings.contains(note,"art_voice (voice, audio/ogg)") &&
 		strings.has_suffix(note,"normal prompt text"))
-	row["metadata"]=acp_event_object(`{"voice":{"source":"voice_note","channel":"web","fallback_reason":"no voice profile"}}`)
+	row["metadata"]=acp_event_object(`{"voice_note_failure":"no voice profile"}`)
 	spoken=false
 	fallback, fallback_opened := acp_chat_input_text(row,&kr,&spoken)
 	testing.expect(t,fallback_opened && !spoken && strings.contains(fallback,"not transcribed: no voice profile") &&

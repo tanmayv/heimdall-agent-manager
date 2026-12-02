@@ -16,7 +16,8 @@ bridge_speech_transcribe :: proc(cmd: c.Speech_Transcribe_Command, kr: ^vault.Va
 		r.error="vault_unavailable"
 		return
 	}
-	if !c.voice_token_valid(cmd.provider_id,128) || !strings.has_prefix(cmd.artifact_id,"art_") ||
+	defer if !r.ok do r.fallback_sealed=bridge_voice_note_failure_body(cmd,kr,r.error)
+	if !c.voice_note_channel_valid(cmd.channel) || !c.voice_token_valid(cmd.provider_id,128) || !strings.has_prefix(cmd.artifact_id,"art_") ||
 	   !c.voice_token_valid(cmd.artifact_id,128) || len(cmd.artifact_sealed)>c.BOT_CHANNEL_ARTIFACT_MAX_TOKEN {
 		r.error="invalid_audio"
 		return
@@ -85,7 +86,18 @@ bridge_speech_transcribe :: proc(cmd: c.Speech_Transcribe_Command, kr: ^vault.Va
 	}
 	language := speech.stt_language(cmd.language_hint,p.config.language)
 	if language=="" && c.voice_field_clean(transcript.language,32) do language=transcript.language
-	r.transcript_sealed,r.language,r.duration_s,r.ok=sealed,language,duration,true
+	meta, meta_err := json.marshal(c.Voice_Note_Metadata{"voice_note",cmd.channel,language,duration},allocator=context.temp_allocator)
+	if meta_err!=nil || len(meta)>c.VOICE_NOTE_MAX_METADATA_BYTES {
+		r.error="transcription_failed"
+		return
+	}
+	metadata, meta_ok := vault.seal(meta,kr,context.temp_allocator)
+	defer channelvault.wipe(string(meta))
+	if !meta_ok {
+		r.error="vault_unavailable"
+		return
+	}
+	r.transcript_sealed,r.metadata_sealed,r.ok=sealed,metadata,true
 	return
 }
 
@@ -97,4 +109,23 @@ bridge_hub_handle_speech_transcribe :: proc(conn: ^ws.Connection, text: string) 
 	result := bridge_speech_transcribe(cmd,&kr if unlocked else nil,bridge_command_worker_deadline_ns(conn))
 	wire, err := json.marshal(result,allocator=context.temp_allocator)
 	if err==nil && conn!=nil do _=bridge_hub_send(conn,string(wire))
+}
+
+// Failure notes are not supplied by the engine. Replace only the known
+// fallback suffix on an already-sealed, owner-scoped channel caption.
+bridge_voice_note_failure_body :: proc(cmd: c.Speech_Transcribe_Command, kr: ^vault.Vault_Keyring, code: string) -> string {
+	reason := c.voice_note_failure_reason(code)
+	if reason==c.VOICE_NOTE_GENERIC_FAILURE || (cmd.channel!="telegram" && cmd.channel!="whatsapp") ||
+	   cmd.fallback_sealed=="" || len(cmd.fallback_sealed)>c.BOT_CHANNEL_VAULT_MAX_TOKEN {return ""}
+	old, opened := vault.open(cmd.fallback_sealed,kr,context.temp_allocator)
+	defer channelvault.wipe(old)
+	suffix :: "not transcribed: "+c.VOICE_NOTE_GENERIC_FAILURE
+	if opened!=.Ok || !utf8.valid_string(old) || !strings.has_suffix(old,suffix) do return ""
+	prefix := old[:len(old)-len(suffix)]
+	if prefix!="" && !strings.has_suffix(prefix,"\n\n") do return ""
+	text := strings.concatenate({prefix,"not transcribed: ",reason},context.temp_allocator)
+	defer channelvault.wipe(text)
+	if len(text)>c.BOT_CHANNEL_VAULT_MAX_PLAINTEXT do return ""
+	sealed,_ := vault.seal_string(text,kr,context.temp_allocator)
+	return sealed
 }

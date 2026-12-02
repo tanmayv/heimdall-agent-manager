@@ -91,7 +91,7 @@ send_generation_message :: proc(h: ^Content_Handlers, auth: contracts.Auth_Conte
 		if digest_err:=repo.set_message_request_body_digest(repo.ctx,id,digest); digest_err.code!=.None do return {},{},false,digest_err
 		input.metadata_json=bots.web_voice_note_fallback("transcription failed" if hold else note.fallback)
 	}
-	m, saved, write_err := content.persist_user_message(&local, auth, cid, input, id, hold)
+	m, saved, write_err := content.persist_user_message(&local, auth, cid, input, id, state.generation if hold else 0)
 	if !saved do return {}, {}, false, write_err
 	committed, commit_err := iface.unit_of_work_commit(&uow)
 	uow.ctx = nil
@@ -102,6 +102,7 @@ send_generation_message :: proc(h: ^Content_Handlers, auth: contracts.Auth_Conte
 		if !won do return m,{.Pending,"transcribing"},false,{}
 		m=final
 	}
+	if m.message_status=="transcription_cancelled" do return m,{.Pending,m.message_status},true,{}
 	if h.write_policy.deliver != nil do return m, h.write_policy.deliver(h.write_policy.ctx,h.content,auth,m,state.generation), true, {}
 	delivery, _ := content.deliver_user_message(h.content, auth, cid, m)
 	return m, delivery, true, {}

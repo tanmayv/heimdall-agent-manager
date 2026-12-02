@@ -21,7 +21,7 @@ Voice_Note_Intake_Fixture :: struct {
 	cid, instance: string,
 	audio: []byte,
 	calls: int,
-	fail: bool,
+	failure_code: string,
 }
 
 voice_note_fixture_wait :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeout: int) -> (string,bool,d.Domain_Error) {
@@ -41,10 +41,16 @@ voice_note_fixture_wait :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeo
 	testing.expect(t,exists && media.content==inbound.artifact_sealed && strings.has_prefix(inbound.artifact_sealed,"vault:v2:"))
 	audio, opened := vault.open(inbound.artifact_sealed,&f.v.kr,context.temp_allocator)
 	testing.expect(t,opened==.Ok && audio==string(f.audio))
-	res := c.Speech_Transcribe_Result{type="speech_transcribe_result",command_id=cmd.command_id,ok=!f.fail,error="test failure" if f.fail else ""}
-	if !f.fail {
+	res := c.Speech_Transcribe_Result{type="speech_transcribe_result",command_id=cmd.command_id,
+		ok=f.failure_code=="",error=f.failure_code}
+	if res.ok {
 		res.transcript_sealed,_=vault.seal_string("test voice transcript",&f.v.kr,context.temp_allocator)
-		res.language,res.duration_s="hi",2
+		meta,_:=json.marshal(c.Voice_Note_Metadata{"voice_note",inbound.channel,"hi",2},allocator=context.temp_allocator)
+		res.metadata_sealed,_=vault.seal(meta,&f.v.kr,context.temp_allocator)
+	} else if reason:=c.voice_note_failure_reason(f.failure_code); reason!=c.VOICE_NOTE_GENERIC_FAILURE {
+		plain, opened := vault.open(inbound.fallback_sealed,&f.v.kr,context.temp_allocator)
+		testing.expect(t,opened==.Ok && plain=="A caption\n\nnot transcribed: transcription failed")
+		res.fallback_sealed,_=vault.seal_string(channel_media_body("A caption",strings.concatenate({"not transcribed: ",reason},context.temp_allocator)),&f.v.kr,context.temp_allocator)
 	}
 	raw, err := json.marshal(res)
 	return string(raw),err==nil,{}
@@ -61,26 +67,28 @@ voice_note_fixture_media :: proc(ctx: rawptr, ref: string, cap: i64, allocator :
 
 @(test)
 test_voice_note_telegram_uses_normal_inbox_and_preserves_audio :: proc(t: ^testing.T) {
-	test_voice_note_channel_case(t,"telegram",true,false)
+	test_voice_note_channel_case(t,"telegram",true,"")
 }
 
 @(test)
 test_voice_note_whatsapp_uses_normal_inbox_and_preserves_audio :: proc(t: ^testing.T) {
-	test_voice_note_channel_case(t,"whatsapp",true,false)
+	test_voice_note_channel_case(t,"whatsapp",true,"")
 }
 
 @(test)
 test_voice_note_web_uses_normal_hold_and_success :: proc(t: ^testing.T) {
-	test_voice_note_channel_case(t,"web",true,false)
+	test_voice_note_channel_case(t,"web",true,"")
 }
 
 @(test)
 test_voice_note_channel_fallback_keeps_original_recording :: proc(t: ^testing.T) {
-	test_voice_note_channel_case(t,"telegram",true,true)
-	test_voice_note_channel_case(t,"whatsapp",false,false)
+	test_voice_note_channel_case(t,"telegram",true,"transcription_failed")
+	test_voice_note_channel_case(t,"telegram",true,"unsupported_audio")
+	test_voice_note_channel_case(t,"whatsapp",true,"queue_unavailable")
+	test_voice_note_channel_case(t,"whatsapp",false,"")
 }
 
-test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile, fail: bool) {
+test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: bool, failure_code: string) {
 	arena: virtual.Arena
 	if !testing.expect(t,virtual.arena_init_growing(&arena)==nil) do return
 	defer virtual.arena_destroy(&arena)
@@ -121,7 +129,7 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile, f
 	state, activation_err := set_web_activation(s,"alice",true,0)
 	if !testing.expect(t,activation_err.code==.None,activation_err.message) do return
 	if provider!="web" && !make_conversion_binding(t,af,"voice_binding",provider,1) do return
-	fx := Voice_Note_Intake_Fixture{t=t,v=&f,cid=state.conversation_id,instance=state.agent_instance_id,audio=fake.wav(2),fail=fail}
+	fx := Voice_Note_Intake_Fixture{t=t,v=&f,cid=state.conversation_id,instance=state.agent_instance_id,audio=fake.wav(2),failure_code=failure_code}
 	svc.bridge_command_sink={ctx=&fx,send_runtime_command_wait=voice_note_fixture_wait}
 	if provider=="web" {
 		fx.audio=fake.webm()
@@ -137,7 +145,7 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile, f
 		note := prepare_web_voice_note(s,uow.repos,auth,input)
 		iface.unit_of_work_rollback(&uow)
 		if !testing.expect(t,note.artifact_id==art.artifact_id && note.fallback=="") do return
-		m, made, save_err := content.persist_user_message(&svc,auth,state.conversation_id,input,"msg_voice_web",true)
+		m, made, save_err := content.persist_user_message(&svc,auth,state.conversation_id,input,"msg_voice_web",state.generation)
 		if !testing.expect(t,made,save_err.message) do return
 		final, won, finish_err := finish_web_voice_note(s,&svc,m,note)
 		if !testing.expect(t,won,finish_err.message) do return
@@ -154,6 +162,7 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile, f
 			s.adapter.ctx=&fx
 			s.adapter.media_fetch=voice_note_fixture_media
 		}
+		e.text="A caption"
 		e.media={kind=.Voice,file_ref="voice-fixture",size=i64(len(fx.audio)),mime="audio/wav"}
 		result, err := accept_canonical_channel_text(s,&svc,provider,e)
 		if !testing.expect(t,result.disposition==.Handled && result.message_id!="" && err.code==.None,err.message) do return
@@ -168,13 +177,20 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile, f
 	testing.expect(t,opened==.Ok)
 	testing.expect_value(t,m.message_type,"text")
 	testing.expect_value(t,m.message_status,"complete")
-	if profile && !fail {
+	if profile && failure_code=="" {
 		testing.expect_value(t,body,"test voice transcript")
-		testing.expect(t,strings.contains(m.metadata_json,`"source":"voice_note"`) &&
-		   strings.contains(m.metadata_json,`"language":"hi"`) && strings.contains(m.metadata_json,`"duration_s":2`) &&
-		   strings.contains(m.metadata_json,strings.concatenate({`"channel":"`,provider,`"`},context.temp_allocator)))
+		stored: struct {voice: string}
+		if !testing.expect(t,json.unmarshal_string(m.metadata_json,&stored)==nil &&
+		  strings.has_prefix(stored.voice,"vault:v2:") && !strings.contains(m.metadata_json,"voice_note") &&
+		  !strings.contains(m.metadata_json,"duration_s") &&
+		  !strings.contains(m.metadata_json,"language"),"SQLite stores only the opaque voice envelope") {return}
+		raw, result := vault.open(stored.voice,&f.kr,context.temp_allocator)
+		fields: c.Voice_Note_Metadata
+		testing.expect(t,result==.Ok && json.unmarshal_string(raw,&fields)==nil &&
+			fields.source=="voice_note" && fields.channel==provider && fields.language=="hi" && fields.duration_s==2)
 	} else {
-		testing.expect_value(t,body,"not transcribed: transcription failed" if profile else "not transcribed: no voice profile")
+		reason := c.voice_note_failure_reason(failure_code) if profile else "no voice profile"
+		testing.expect_value(t,body,channel_media_body("A caption",strings.concatenate({"not transcribed: ",reason},context.temp_allocator)))
 		testing.expect_value(t,m.metadata_json,"{}")
 	}
 	ids: []string
@@ -230,17 +246,67 @@ test_voice_note_recovery_finalizes_only_the_expired_hold :: proc(t: ^testing.T) 
 	s.canonical_content=&svc
 	auth := c.Auth_Context{kind=.Internal_User,user_id="alice"}
 	sealed, _ := vault.seal_string("not transcribed: transcription failed",&f.kr,context.temp_allocator)
-	m, made, save_err := content.persist_user_message(&svc,auth,state.conversation_id,{body=sealed},"msg_held_recent",true)
+	m, made, save_err := content.persist_user_message(&svc,auth,state.conversation_id,{body=sealed},"msg_held_recent",state.generation)
 	if !testing.expect(t,made,save_err.message) do return
 	m.message_id,m.created_at="msg_held_expired","2026-11-16T12:00:00Z"
 	_, old_made, old_err := iface.content_save_message(svc.content,m)
 	if !testing.expect(t,old_made,old_err.message) do return
+	testing.expect_value(t,svc.content.set_transcription_generation(svc.content.ctx,m.message_id,state.generation).code,d.Error_Code.None)
 	recover_expired_voice_notes(s)
 	recover_expired_voice_notes(s)
 	old, old_found, _ := iface.content_get_message(svc.content,m.message_id)
 	fresh, fresh_found, _ := iface.content_get_message(svc.content,"msg_held_recent")
 	testing.expect(t,old_found && old.message_status=="complete" && old.body==sealed)
 	testing.expect(t,fresh_found && fresh.message_status=="transcribing")
-	_, won, _ := content.finalize_transcribing_user_message(&svc,m,"late result","{}")
+	_, won, _, _ := content.finalize_transcribing_user_message(&svc,m,"late result","{}")
 	testing.expect(t,!won,"late completion cannot overwrite or redeliver the recovered fallback")
+}
+
+@(test)
+test_voice_note_expiry_does_not_start_or_notify_replacement_generation :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t,virtual.arena_init_growing(&arena)==nil) do return
+	defer virtual.arena_destroy(&arena)
+	context.allocator=virtual.arena_allocator(&arena)
+	context.temp_allocator=context.allocator
+	f: Vault_Roundtrip
+	if !testing.expect(t,roundtrip_boot(t,&f)) do return
+	defer activation_fixture_close(&f.fixture)
+	defer vault.keyring_wipe(&f.kr)
+	af := &f.fixture
+	s := &af.pair.service
+	now := "2026-11-17T12:01:00Z"
+	clock := platform.Clock{ctx=&now,now=proc(ctx: rawptr) -> string {return (^string)(ctx)^}}
+	s.clock=&clock
+	state, err := set_web_activation(s,"alice",true,0)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	svc := content.Content_Service{content=&af.repos.content,agents=&af.repos.agents,uow_factory=&af.pair.uow,clock=&clock,ids=&af.ids}
+	s.canonical_content=&svc
+	auth := c.Auth_Context{kind=.Internal_User,user_id="alice"}
+	sealed,_ := vault.seal_string("not transcribed: transcription failed",&f.kr,context.temp_allocator)
+	m, made, save_err := content.persist_user_message(&svc,auth,state.conversation_id,{body=sealed},"msg_revoked_hold",state.generation)
+	if !testing.expect(t,made,save_err.message) do return
+	off, off_err := set_web_activation(s,"alice",false,state.generation)
+	if !testing.expect(t,off_err.code==.None,off_err.message) do return
+	replacement, on_err := set_web_activation(s,"alice",true,off.generation)
+	if !testing.expect(t,on_err.code==.None && replacement.generation!=state.generation &&
+	   replacement.conversation_id==state.conversation_id && replacement.agent_instance_id==state.agent_instance_id,on_err.message) {return}
+	starts_or_notices: int
+	sink := project.Bridge_Command_Sink{ctx=&starts_or_notices,send_runtime_command=proc(ctx: rawptr, cmd: project.Runtime_Command) -> (bool,d.Domain_Error) {
+		if strings.contains(cmd.body_json,"start_agent") || strings.contains(cmd.body_json,"notify_agent_message") do (^int)(ctx)^+=1
+		return true,{}
+	}}
+	af.agent.bridge_command_sink=sink
+	svc.bridge_command_sink=sink
+	before, lookup, _ := iface.agent_get_instance(svc.agents,state.agent_instance_id)
+	if !testing.expect(t,lookup) do return
+	now="2026-11-17T12:03:00Z"
+	recover_expired_voice_notes(s)
+	recover_expired_voice_notes(s)
+	curr, exists, _ := iface.content_get_message(svc.content,m.message_id)
+	after, found, _ := iface.agent_get_instance(svc.agents,state.agent_instance_id)
+	inbox, inbox_err := iface.content_list_agent_inbox_messages(svc.content,state.conversation_id,"alice",state.agent_instance_id,true,true,false,false,10,"",true,true)
+	testing.expect(t,exists && curr.message_status=="transcription_cancelled" && curr.body==sealed)
+	testing.expect(t,found && after.run_count==before.run_count && starts_or_notices==0)
+	testing.expect(t,inbox_err.code==.None && len(inbox)==0,"replacement activation cannot fetch the revoked hold")
 }

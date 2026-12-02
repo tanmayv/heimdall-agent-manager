@@ -186,7 +186,7 @@ test_web_voice_note_fallback_keeps_sealed_caption_and_receipt :: proc(t: ^testin
 	raw, _ := json.marshal(input,allocator=context.temp_allocator)
 	request := bot_http_request(f,"POST","/api/v1/chats/"+cid+"/messages",string(raw))
 	res := send_chat_message_handler(&h,request)
-	if !testing.expect(t,res.status==201 && strings.contains(res.body,`"fallback_reason":"no voice profile"`) &&
+	if !testing.expect(t,res.status==201 && strings.contains(res.body,`"voice_note_failure":"no voice profile"`) &&
 	   strings.contains(res.body,"art_voice_fixture") && !strings.contains(res.body,"Some context"),res.body) {return}
 	repeat := send_chat_message_handler(&h,request)
 	testing.expect_value(t,repeat.status,200)

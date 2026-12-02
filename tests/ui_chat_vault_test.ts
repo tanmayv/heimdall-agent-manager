@@ -200,3 +200,17 @@ test('embedded ciphertext tokens in message bodies and sender-prefixed previews 
   assert.equal(decryptedActionMsg.body, `Action receipt for approval ${secretBody}`);
 });
 
+
+test('voice note metadata is restored only by the owner vault, not by a wrong key', async () => {
+  const voice = { source: 'voice_note', channel: 'web', language: 'hi', duration_s: 2.5 };
+  const token = await encryptVaultText(JSON.stringify(voice), TEST_KEY_HEX);
+  const wire = { body: await encryptVaultText('नमस्ते', TEST_KEY_HEX), metadata: { voice: token } };
+  assert.equal(typeof wire.metadata.voice, 'string');
+  assert.ok(isVaultArmored(wire.metadata.voice));
+  assert.doesNotMatch(JSON.stringify(wire.metadata), /voice_note|duration_s|language/);
+  assert.deepEqual((await decryptChatMessage(wire, TEST_KEY_HEX)).metadata.voice, voice);
+  assert.equal((await decryptChatMessage(wire, DIFFERENT_KEY_HEX)).metadata.voice, token);
+
+  const live = { body: 'typed', metadata: { voice: { source: 'typed' } } };
+  assert.deepEqual(await decryptChatMessage(live, TEST_KEY_HEX), live);
+});

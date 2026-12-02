@@ -62,8 +62,8 @@ bots_web_send :: proc(s: ^Bots_Service, owner, text, idempotency_key: string, at
 }
 
 // Canonical web sends already carry an owner-sealed caption and artifact IDs.
-// Leave the caption encrypted. If STT is unavailable, a fixed machine-generated
-// note travels in metadata.voice and is rendered alongside the caption.
+// Leave the caption encrypted. If STT is unavailable, a fixed public
+// delivery diagnostic (no transcript metadata) renders alongside it.
 Web_Voice_Note :: struct {
 	artifact_id, fallback: string,
 	job: Voice_Note_Job,
@@ -93,9 +93,7 @@ prepare_web_voice_note :: proc(s: ^Bots_Service, repos: ^iface.Repositories, aut
 }
 
 web_voice_note_fallback :: proc(reason: string) -> string {
-	meta, err := json.marshal(struct {voice: struct {source,channel,fallback_reason:string}}{
-		voice={"voice_note","web",reason},
-	},allocator=context.temp_allocator)
+	meta, err := json.marshal(struct {voice_note_failure: string}{reason},allocator=context.temp_allocator)
 	return string(meta) if err==nil else ""
 }
 
@@ -105,5 +103,6 @@ finish_web_voice_note :: proc(s: ^Bots_Service, svc: ^content.Content_Service, m
 		body=m.body
 		metadata=web_voice_note_fallback(reason)
 	}
-	return content.finalize_transcribing_user_message(svc,m,body,metadata)
+	final, won, _, err := content.finalize_transcribing_user_message(svc,m,body,metadata)
+	return final,won,err
 }

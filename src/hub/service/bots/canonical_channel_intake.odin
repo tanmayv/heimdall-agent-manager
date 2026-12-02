@@ -80,7 +80,7 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 			} else {
 				reason: string
 				voice_job, reason = prepare_voice_note(s,auth,provider)
-				if reason=="" do reason="transcription failed"
+				if reason=="" do reason=contracts.VOICE_NOTE_GENERIC_FAILURE
 				media_note=strings.concatenate({"not transcribed: ",reason},context.temp_allocator)
 			}
 		}
@@ -151,7 +151,7 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 		hold = voice_note_rate_allowed(local.content,domain.User_ID(owner),platform.clock_now(s.clock))
 		if !hold do body=rate_fallback
 	}
-	m,saved,save_err := content.persist_user_message(&local,auth,activation.conversation_id,{body=body,artifact_ids_json=artifacts},id,hold)
+	m,saved,save_err := content.persist_user_message(&local,auth,activation.conversation_id,{body=body,artifact_ids_json=artifacts},id,activation.generation if hold else 0)
 	if !saved do return {.Retry,"",{}},save_err
 	if origin_err := iface.bot_channel_conversion_origin_insert(&uow.repos.bots,{id,binding.binding_id,event.update_key,event.external_message_id}); origin_err.code != .None {
 		return {.Retry,"",{}},origin_err
@@ -170,14 +170,18 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 	committed, commit_err := bots_uow_commit(&uow)
 	if !committed do return {.Retry,"",{}},commit_err
 	if hold {
-		body, metadata, _ := voice_note_transcribe(s,svc,voice_job,artifact_id)
-		final, won, finish_err := content.finalize_transcribing_user_message(svc,m,body,metadata)
+		body, metadata, reason := voice_note_transcribe(s,svc,voice_job,artifact_id,m.body)
+		// A bounded, authenticated failure may replace only the presealed
+		// fallback body. In all other cases the durable generic note survives.
+		if reason!="" do metadata=""
+		final, won, _, finish_err := content.finalize_transcribing_user_message(svc,m,body,metadata)
 		if finish_err.code!=.None || !won {
 			return {.Handled,strings.clone(id),{.Pending,"transcribing"}},{}
 		}
 		m=final
 	}
 	publish_canonical_channel_change(s,m,"message_created")
+	if m.message_status=="transcription_cancelled" do return {.Handled, strings.clone(id),{.Pending,m.message_status}},{}
 	delivery := deliver_canonical_message(s,svc,auth,m,activation.generation)
 	if delivery.state==.Pending && s.repo.channel_queue_feedback!=nil {
 		_ = s.repo.channel_queue_feedback(s.repo.ctx,id)

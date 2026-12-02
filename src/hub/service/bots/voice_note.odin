@@ -43,8 +43,8 @@ prepare_voice_note_with_repos :: proc(repos: ^iface.Repositories, auth: contract
 	return {auth.user_id,target.bridge_id,channel,cmd},""
 }
 
-voice_note_transcribe :: proc(s: ^Bots_Service, svc: ^content.Content_Service, job: Voice_Note_Job, artifact_id: string) -> (body, metadata, reason: string) {
-	reason="transcription failed"
+voice_note_transcribe :: proc(s: ^Bots_Service, svc: ^content.Content_Service, job: Voice_Note_Job, artifact_id: string, fallback_sealed: string = "") -> (body, metadata, reason: string) {
+	reason=contracts.VOICE_NOTE_GENERIC_FAILURE
 	auth := contracts.Auth_Context{kind=.Internal_User,user_id=job.owner}
 	art, found, err := content.get_artifact(svc,auth,artifact_id)
 	defer domain.artifact_destroy(&art)
@@ -58,6 +58,7 @@ voice_note_transcribe :: proc(s: ^Bots_Service, svc: ^content.Content_Service, j
 	if !valid_vid || vid!=expected_vid do return
 	cmd := job.command
 	cmd.artifact_id,cmd.artifact_sealed=artifact_id,art.content
+	cmd.channel,cmd.fallback_sealed=job.channel,fallback_sealed
 	cmd.command_id=platform.generate_id(s.ids,"cmd_vn_")
 	wire, enc_err := json.marshal(cmd,allocator=context.temp_allocator)
 	if enc_err!=nil || len(wire)>contracts.VOICE_NOTE_MAX_COMMAND_BYTES do return
@@ -68,29 +69,28 @@ voice_note_transcribe :: proc(s: ^Bots_Service, svc: ^content.Content_Service, j
 	result: contracts.Speech_Transcribe_Result
 	if json.unmarshal_string(reply,&result,allocator=context.temp_allocator)!=nil ||
 	   result.type!="speech_transcribe_result" || result.command_id!=cmd.command_id {return}
+	current, current_err := channel_vault_authority(s,job.owner,job.bridge_id)
+	if current_err.code!=.None || current!=authority do return
 	if !result.ok {
-		switch result.error {
-		case "too_large": reason="too large"
-		case "too_long": reason="too long"
-		case "unsupported_audio": reason="unsupported audio"
-		case "queue_unavailable": reason="speech service busy"
+		reason=contracts.voice_note_failure_reason(result.error)
+		if fallback_sealed!="" && reason!=contracts.VOICE_NOTE_GENERIC_FAILURE &&
+		   voice_note_envelope_valid(result.fallback_sealed,expected_vid,current.vault_epoch,contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT) {
+			body=result.fallback_sealed
 		}
 		return
 	}
-	if
-	   !(result.duration_s>0 && result.duration_s<=contracts.VOICE_NOTE_MAX_SECONDS) ||
-	   !contracts.voice_field_clean(result.language,32) {return}
-	current, current_err := channel_vault_authority(s,job.owner,job.bridge_id)
-	if current_err.code!=.None || current!=authority do return
-	out_id, epoch, cipher, parsed := vault.envelope_parse(result.transcript_sealed,context.temp_allocator)
-	defer delete(cipher,context.temp_allocator)
-	if parsed!=.Ok || out_id!=expected_vid || epoch!=current.vault_epoch || len(cipher)<=vault.HEADER_BYTES ||
-	   len(cipher)>contracts.VOICE_NOTE_MAX_TRANSCRIPT_BYTES+vault.HEADER_BYTES {return}
-	meta, meta_err := json.marshal(struct {voice: struct {source,channel,language:string,duration_s:f64}}{
-		voice={"voice_note",job.channel,result.language,result.duration_s},
-	},allocator=context.temp_allocator)
+	if !voice_note_envelope_valid(result.transcript_sealed,expected_vid,current.vault_epoch,contracts.VOICE_NOTE_MAX_TRANSCRIPT_BYTES) ||
+	   !voice_note_envelope_valid(result.metadata_sealed,expected_vid,current.vault_epoch,contracts.VOICE_NOTE_MAX_METADATA_BYTES) {return}
+	meta, meta_err := json.marshal(struct {voice: string}{result.metadata_sealed},allocator=context.temp_allocator)
 	if meta_err!=nil do return
 	return result.transcript_sealed,string(meta),""
+}
+
+voice_note_envelope_valid :: proc(token: string, vid: vault.Vault_Id, epoch: u32, limit: int) -> bool {
+	if len(token)>domain.vault_armored_max_bytes(limit) do return false
+	out_id, out_epoch, cipher, parsed := vault.envelope_parse(token,context.temp_allocator)
+	defer delete(cipher,context.temp_allocator)
+	return parsed==.Ok && out_id==vid && out_epoch==epoch && len(cipher)>vault.HEADER_BYTES && len(cipher)<=limit+vault.HEADER_BYTES
 }
 
 voice_note_rate_allowed :: proc(repo: ^iface.Content_Repository, owner: domain.User_ID, now: string) -> bool {
@@ -113,14 +113,12 @@ recover_expired_voice_notes :: proc(s: ^Bots_Service) {
 	rows, err := svc.content.list_expired_transcribing(svc.content.ctx,cutoff,8)
 	if err.code!=.None do return
 	for pending in rows {
-		m, won, _ := content.finalize_transcribing_user_message(svc,pending,"","")
+		m, won, generation, _ := content.finalize_transcribing_user_message(svc,pending,"","")
 		if !won do continue
 		owner := string(m.owner_user_id)
 		publish_canonical_channel_change(s,m,"message_created")
-		activation, found, _ := iface.bot_web_activation_get(s.repo,owner)
-		defer domain.bot_web_activation_destroy(&activation)
-		if !found || !activation.enabled || activation.conversation_id!=m.conversation_id do continue
+		if m.message_status!="complete" do continue
 		auth := contracts.Auth_Context{kind=.Internal_User,user_id=owner}
-		_ = deliver_canonical_message(s,svc,auth,m,activation.generation)
+		_ = deliver_canonical_message(s,svc,auth,m,generation)
 	}
 }

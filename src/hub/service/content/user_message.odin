@@ -10,7 +10,7 @@ import platform "odin_test:hub/platform"
 
 // Persistence only: callers with a UOW commit the message, conversation preview
 // and their receipt together before invoking deliver_user_message.
-persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,input:Message_Input, request_message_id := "", hold_for_transcription := false)->(domain.Chat_Message,bool,domain.Domain_Error) {
+persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,input:Message_Input, request_message_id := "", transcription_generation := i64(0))->(domain.Chat_Message,bool,domain.Domain_Error) {
 	c,ok,err:=get_conversation(s,auth,cid)
 	if !ok do return {},false,err
 	if s.agent_configuration_service!=nil {
@@ -35,9 +35,14 @@ persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:
 			}
 		}
 	}
+	hold_for_transcription := transcription_generation>0
 	if hold_for_transcription do m.message_status="transcribing"
 	saved,written,werr:=iface.content_save_message(s.content,m)
 	if !written do return {},false,werr
+	if hold_for_transcription {
+		if s.content.set_transcription_generation==nil do return {},false,domain.domain_error(.Internal_Error,"transcription generation repository is unavailable")
+		if fence_err:=s.content.set_transcription_generation(s.content.ctx,id,transcription_generation); fence_err.code!=.None do return {},false,fence_err
+	}
 	c.last_message_preview=input.body;c.last_message_at=now;c.updated_at=now
 	if _,updated,uerr:=iface.content_save_conversation(s.content,c);!updated do return {},false,uerr
 	if !hold_for_transcription do acp_delivery_record_sent(s,c,saved)
@@ -69,7 +74,7 @@ message_delivery_for :: proc(inst: domain.Agent_Instance, found, notified: bool,
 }
 
 deliver_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,m:domain.Chat_Message, pending: Maybe(Message_Delivery) = nil, expected: ^domain.Agent_Instance = nil)->(Message_Delivery,domain.Domain_Error) {
-	if m.message_status=="transcribing" do return {.Pending,"transcribing"},{}
+	if m.message_status=="transcribing" || m.message_status=="transcription_cancelled" do return {.Pending,m.message_status},{}
 	c,ok,err:=get_conversation(s,auth,cid)
 	if !ok do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_CONVERSATION_UNAVAILABLE},err
 	notify_message_attention(s,m)
@@ -111,33 +116,44 @@ note_action_card_answered :: proc(s:^Content_Service, owner:domain.User_ID, card
 // Complete an already-admitted ordinary message. Empty body preserves the
 // sealed fallback that was saved with the recording. A retry or recovery
 // worker that loses the transition must not repeat the delivery side effects.
-finalize_transcribing_user_message :: proc(s: ^Content_Service, pending: domain.Chat_Message, body, metadata: string) -> (domain.Chat_Message,bool,domain.Domain_Error) {
+finalize_transcribing_user_message :: proc(s: ^Content_Service, pending: domain.Chat_Message, body, metadata: string) -> (domain.Chat_Message,bool,i64,domain.Domain_Error) {
 	uow, began, err := iface.unit_of_work_begin(s.uow_factory)
-	if !began do return {},false,err
+	if !began do return {},false,0,err
 	defer if uow.ctx!=nil do iface.unit_of_work_rollback(&uow)
 	local := s^
 	local.content=&uow.repos.content
 	local.agents=&uow.repos.agents
 	old, found, read_err := iface.content_get_message(local.content,pending.message_id)
-	if !found || read_err.code!=.None do return {},false,read_err
+	if !found || read_err.code!=.None do return {},false,0,read_err
 	if old.owner_user_id!=pending.owner_user_id || old.conversation_id!=pending.conversation_id ||
-	   old.direction!="user_to_agent" || old.message_status!="transcribing" {return old,false,{}}
+	   old.direction!="user_to_agent" || old.message_status!="transcribing" {return old,false,0,{}}
+	if local.content.transcription_generation==nil do return {},false,0,domain.domain_error(.Internal_Error,"transcription generation repository is unavailable")
+	generation, gen_err := local.content.transcription_generation(local.content.ctx,old.message_id)
+	if gen_err.code!=.None do return {},false,0,gen_err
+	activation, active, activation_err := iface.bot_web_activation_get(&uow.repos.bots,string(old.owner_user_id))
+	defer domain.bot_web_activation_destroy(&activation)
+	if activation_err.code!=.None do return {},false,0,activation_err
+	// A revoked hold is retained for the user, not admitted to the agent
+	// inbox or its delivery journal under the replacement activation.
+	release := generation>0 && active && activation.enabled && activation.generation==generation &&
+		activation.conversation_id==old.conversation_id && activation.agent_instance_id==old.sender_agent_instance_id
+	status := "complete" if release else "transcription_cancelled"
 	body, metadata := body, metadata
-	if body=="" {
+	if body=="" || !release {
 		body=old.body
 		metadata=old.metadata_json
 	}
-	m, saved, update_err := iface.content_update_message(local.content,old.owner_user_id,old.conversation_id,old.message_id,body,"complete",metadata)
-	if !saved do return {},false,update_err
+	m, saved, update_err := iface.content_update_message(local.content,old.owner_user_id,old.conversation_id,old.message_id,body,status,metadata)
+	if !saved do return {},false,0,update_err
 	c, exists, conv_err := iface.content_get_conversation(local.content,m.conversation_id)
-	if !exists || conv_err.code!=.None do return {},false,conv_err
+	if !exists || conv_err.code!=.None do return {},false,0,conv_err
 	if c.last_message_at==m.created_at && c.last_message_preview==old.body {
 		c.last_message_preview=m.body
-		if _, updated, preview_err := iface.content_save_conversation(local.content,c); !updated do return {},false,preview_err
+		if _, updated, preview_err := iface.content_save_conversation(local.content,c); !updated do return {},false,0,preview_err
 	}
-	acp_delivery_record_sent(&local,c,m)
+	if release do acp_delivery_record_sent(&local,c,m)
 	committed, commit_err := iface.unit_of_work_commit(&uow)
 	uow.ctx=nil
-	if !committed do return {},false,commit_err
-	return m,true,{}
+	if !committed do return {},false,0,commit_err
+	return m,true,generation,{}
 }

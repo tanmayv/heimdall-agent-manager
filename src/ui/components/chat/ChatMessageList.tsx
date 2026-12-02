@@ -1269,8 +1269,8 @@ export default function ChatMessageList({
             const voice = message.metadata?.voice;
             const heardUntil = !message.isUser ? heard.get(message.messageId) ?? storedHeard.get(message.messageId) : undefined;
             const interrupted = heardUntil !== undefined || voice?.interrupted === true;
-            const voiceNoteFailure = message.isUser && voice?.source === 'voice_note' && voice?.channel === 'web'
-              && typeof voice.fallback_reason === 'string' ? voice.fallback_reason : '';
+            const noteDiagnostic = message.metadata?.voice_note_failure;
+            const voiceNoteFailure = message.isUser && typeof noteDiagnostic === 'string' ? noteDiagnostic : '';
             const delivery = getDeliveryStatus(message);
             const isDivider = message.messageType === 'configuration_change' || message.messageType === 'agent_start_clubbed' || message.messageType === 'agent_start' || (message.messageType === 'system' && (
               !message.body || message.body.toLowerCase().includes('started') || message.body.toLowerCase().includes('ready') || message.body.toLowerCase().includes('restart')
