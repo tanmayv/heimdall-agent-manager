@@ -36,6 +36,7 @@ Catalog :: struct {
 	ws_stream_view: ^budget.Resource,
 	ws_tunnel:      ^budget.Resource,
 	ws_pane:        ^budget.Resource,
+	ws_voice:       ^budget.Resource,
 	// Byte streams and bridge frames (wired in Q3)
 	bridge_frames:  ^budget.Resource,
 	relay_bytes:    ^budget.Resource,
@@ -73,6 +74,10 @@ catalog_init :: proc(c: ^Catalog, lookup: budget.Limit_Lookup = {}) {
 	// Today the max_concurrent_streams entitlement column; it moves to rows in M1
 	// (section 8.4). Declared so the terminal stream route names a resource.
 	c.ws_pane = budget.declare(r, {name = "ws.pane", kind = .Concurrency, unit = "socket", scope = .Owner, max = budget.UNLIMITED, mode = .Off, legacy = "max_concurrent_streams"})
+	// Voice call sockets (added on main after Q0): the voice service already
+	// allows one live call per audio focus. Named so the socket is admitted
+	// through a resource; off until a value is chosen (Q2a).
+	c.ws_voice = budget.declare(r, {name = "ws.voice", kind = .Concurrency, unit = "socket", scope = .Owner, max = budget.UNLIMITED, mode = .Off})
 	c.bridge_frames = budget.declare(r, {name = "bridge.frames", kind = .Rate, unit = "frame", scope = .Owner, rate = 5000, burst = 20000, on_full = .Delay, mode = .Observe})
 	c.relay_bytes = budget.declare(r, {name = "relay.bytes", kind = .Rate, unit = "byte", scope = .Owner, rate = 32 * MIB, burst = 64 * MIB, on_full = .Delay, mode = .Observe})
 	c.tunnel_bytes = budget.declare(r, {name = "tunnel.bytes", kind = .Rate, unit = "byte", scope = .Owner, rate = 16 * MIB, burst = 32 * MIB, on_full = .Delay, mode = .Observe})

@@ -69,6 +69,7 @@ UPGRADE_ROUTE_BUDGETS := [?]Upgrade_Budget{
 	{"GET", "/api/v1/lsp/*/stream", "ws.lsp"},
 	{"ANY", "/api/v1/preview/**", "ws.tunnel"},
 	{"GET", "/api/v1/streams/*/view", "ws.stream_view"},
+	{"GET", "/api/v1/voice/sessions/*", "ws.voice"},
 }
 
 route_budget_override :: proc(method, path: string) -> (Route_Budget, bool) {
