@@ -983,7 +983,7 @@ test_app_slow_reader_gets_all :: proc(t: ^testing.T) {
 
 // policy_bytes is what the gateway adds to the head of a signed-in viewer's answer.
 policy_bytes :: proc() -> int {
-	return len("Referrer-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'self' \r\n") + len(HUB)
+	return len("Referrer-Policy: same-origin\r\nCache-Control: private\r\nContent-Security-Policy: frame-ancestors 'self' \r\n") + len(HUB)
 }
 
 @(test)
