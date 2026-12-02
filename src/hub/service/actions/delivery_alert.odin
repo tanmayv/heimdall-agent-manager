@@ -251,6 +251,36 @@ alert_instance_stuck :: proc(r: ^Router, uow: ^iface.Unit_Of_Work, owner, instan
 	return raised, {}
 }
 
+// report_bridge_wake_stuck implements the Hub's Wake_Stuck_Port (F4,
+// REQ-WAKE-4) for a Bridge's agent_wake_stuck report. Only the Bridge that hosts
+// the instance may report it: an unknown instance or one hosted elsewhere is
+// ignored. The alert goes to the instance owner's automations through
+// alert_instance_stuck, which keeps one alert per episode. ctx is the ^Router.
+report_bridge_wake_stuck :: proc(ctx: rawptr, bridge_id, instance_id: string) -> (raised: int, err: domain.Domain_Error) {
+	context.allocator = context.temp_allocator
+	r := (^Router)(ctx)
+	if r == nil || r.factory == nil || bridge_id == "" || instance_id == "" do return 0, {}
+	uow, opened, begin_err := iface.unit_of_work_begin(r.factory)
+	if !opened do return 0, begin_err
+	inst, found, get_err := iface.agent_get_instance(&uow.repos.agents, instance_id)
+	if get_err.code != .None && get_err.code != .Not_Found {
+		iface.unit_of_work_rollback(&uow)
+		return 0, get_err
+	}
+	if !found || inst.bridge_id != bridge_id {
+		iface.unit_of_work_rollback(&uow)
+		return 0, {}
+	}
+	raised, err = alert_instance_stuck(r, &uow, string(inst.owner_user_id), instance_id)
+	if err.code != .None {
+		iface.unit_of_work_rollback(&uow)
+		return 0, err
+	}
+	committed, commit_err := iface.unit_of_work_commit(&uow)
+	if !committed do return 0, commit_err
+	return raised, {}
+}
+
 // delivery_alert_on_final applies one finished delivery to the alert episodes
 // of its member runs' automations (each automation once).
 delivery_alert_on_final :: proc(r: ^Router, uow: ^iface.Unit_Of_Work, members: []domain.Action_Run, state, reason: string) -> domain.Domain_Error {

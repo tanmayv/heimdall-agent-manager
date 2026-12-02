@@ -156,6 +156,32 @@ alert_instance_stuck_scenario :: proc(t:^testing.T,f:^Action_Test) {
  testing.expect_value(t,f.attention_notes,1)
 }
 
+// F4 (REQ-WAKE-4): the Bridge report path. Only the hosting Bridge may report
+// an instance; the alert is raised once per episode and committed.
+alert_bridge_wake_stuck_scenario :: proc(t:^testing.T,f:^Action_Test) {
+ _,ok,err:=iface.agent_save_instance(&f.repos.agents,{agent_instance_id="instance",owner_user_id="owner",agent_id="agent",display_name="Night bot #1",runtime_status="stopped",bridge_id="brg_host"})
+ testing.expectf(t,ok && err.code==.None,"seed instance: %v",err)
+ n,rerr:=report_bridge_wake_stuck(&f.runtime.router,"brg_other","instance")
+ testing.expect(t,rerr.code==.None && n==0,"another bridge cannot report the instance")
+ n,rerr=report_bridge_wake_stuck(&f.runtime.router,"brg_host","missing")
+ testing.expect(t,rerr.code==.None && n==0,"unknown instance is ignored")
+ _,found:=alert_test_card(t,f)
+ testing.expect(t,!found,"no alert yet")
+ testing.expect_value(t,f.attention_notes,0)
+ n,rerr=report_bridge_wake_stuck(&f.runtime.router,"brg_host","instance")
+ testing.expect(t,rerr.code==.None && n==1,"hosting bridge report raises the alert")
+ c,cfound:=alert_test_card(t,f)
+ testing.expect(t,cfound && c.status==domain.CARD_STATUS_PENDING && string(c.owner_user_id)=="owner","alert committed for the owner")
+ testing.expect(t,strings.contains(c.details_json,`"reason":"wake_stuck"`),"reason wake_stuck")
+ testing.expect_value(t,f.attention_notes,1)
+ // The bridge re-sends after a reconnect, or a second stuck episode starts
+ // before any delivery succeeds: still one alert.
+ n,rerr=report_bridge_wake_stuck(&f.runtime.router,"brg_host","instance")
+ testing.expect(t,rerr.code==.None && n==0,"deduplicated per episode")
+ testing.expect_value(t,f.attention_notes,1)
+}
+
+@(test) test_delivery_alert_bridge_wake_stuck_report :: proc(t:^testing.T) {action_test_case(t,alert_bridge_wake_stuck_scenario)}
 @(test) test_delivery_alert_first_failure_alerts :: proc(t:^testing.T) {action_test_case(t,alert_first_failure_scenario)}
 @(test) test_delivery_alert_same_episode_does_not_realert :: proc(t:^testing.T) {action_test_case(t,alert_repeat_scenario)}
 @(test) test_delivery_alert_success_ends_episode :: proc(t:^testing.T) {action_test_case(t,alert_success_ends_episode_scenario)}

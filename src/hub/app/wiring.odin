@@ -726,6 +726,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
  graph.webhooks = webhooks.Service{factory=graph.actions.factory,clock=&graph.clock,limits=webhook_limits,experiments=&graph.experiment_repo}
  graph.webhook_handlers = http.Event_Webhook_Handlers{actions=&graph.action_handlers,service=&graph.webhooks,trusted_cidrs=config.forwarded_for_trusted_cidrs}
  graph.action_handlers = http.Action_Handlers{auth=&graph.auth,service=&graph.actions,router=&graph.action_router,experiments=&graph.experiment_repo}
+ // A Bridge's agent_wake_stuck report raises the automation alert (F4, REQ-WAKE-4).
+ graph.bridge_handlers.wake_stuck = {ctx=&graph.action_router,report=actions_service.report_bridge_wake_stuck}
 	graph.issues = issue_service.new_issue_service(&graph.repos.issues, &graph.clock, &graph.ids)
 	graph.cards = card_service.new_card_service(
 		&graph.repos.cards,
