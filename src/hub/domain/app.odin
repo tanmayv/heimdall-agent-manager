@@ -87,6 +87,7 @@ App :: struct {
 	name:          string,
 	description:   string,
 	state:         App_State,
+	deleting:      bool, // hard-delete started; the app record remains until cleanup completes
 	manifest_path: string,
 	release_kind:  App_Release_Kind,
 	release_ref:   string, // branch name, or tag pattern

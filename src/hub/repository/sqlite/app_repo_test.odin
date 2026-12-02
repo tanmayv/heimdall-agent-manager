@@ -832,3 +832,22 @@ test_app_repo_links :: proc(t: ^testing.T) {
 	app_expect_code(t, err, .Not_Found)
 	app_expect_code(t, r.link_event_add(r.ctx, {"l1", "bob", .Opened, domain.APP_LINK_VISITOR, "", "", APP_T1}), .Conflict)
 }
+
+@(test)
+test_app_delete_migration_keeps_existing_archive_distinct :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	conn, opened, _ := open(":memory:")
+	if !testing.expect(t, opened) do return
+	defer close(&conn)
+	migrated, err := run_migrations(&conn, stop_before = "apps_008_delete.sql")
+	if !testing.expect(t, migrated, err.message) do return
+	testing.expect(t, exec(&conn, `
+		INSERT INTO projects(project_id,owner_user_id,name,slug,default_path,created_at,updated_at)
+		VALUES('prj','alice','Project','proj','/p','t','t');
+		INSERT INTO apps(app_id,owner_user_id,project_id,slug,name,state,manifest_path,release_kind,release_ref,created_at,updated_at)
+		VALUES('app_old','alice','prj','photos','Photos','archived','.ninjy/apps/photos.json','branch','main','t','t');
+	`))
+	migrated, err = run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	testing.expect_value(t, app_count(&conn, "SELECT count(*) FROM apps WHERE app_id='app_old' AND state='archived' AND deleting=0;"), 1)
+}

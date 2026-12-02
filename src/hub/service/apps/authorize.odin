@@ -16,6 +16,7 @@ Action :: enum {
 	Secrets,
 	Configure,
 	Share,
+	Delete,
 }
 
 // app_authorize is the only place that decides access to an app (REQ-AZ-1): handlers, streams,
@@ -34,6 +35,11 @@ app_authorize :: proc(principal: contracts.Auth_Context, action: Action, app: do
 	switch action {
 	case .View, .Open, .Run, .Stop, .Logs, .Data, .Secrets, .Configure:
 		return true, {}
+	case .Delete:
+		#partial switch principal.kind {
+		case .Session, .OIDC: return true, {}
+		}
+		return false, domain.domain_error(.Forbidden, "only the owner can delete an app")
 	case .Share:
 		#partial switch principal.kind {
 		case .Session, .OIDC: return true, {}

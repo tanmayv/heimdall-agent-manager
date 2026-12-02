@@ -1,6 +1,7 @@
 package apps
 
 import "core:strings"
+import "core:sync"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -39,6 +40,7 @@ app_scope :: proc(svc: ^Service, auth: contracts.Auth_Context, action: Action, r
 	if err.code != .None && err.code != .Not_Found do return
 	// A missing row leaves an empty app, which authorize answers like a foreign one.
 	_, err = app_authorize(auth, action, s.app)
+	if err.code == .None && action == .Configure && s.app.deleting do err = app_delete_locked()
 	s.actor, _ = app_actor(auth)
 	return
 }
@@ -252,6 +254,7 @@ bind :: proc(svc: ^Service, auth: contracts.Auth_Context, env_id: domain.App_Env
 // the bridge opens it, checks it and decides (docs/app-grants.md).
 put_grant :: proc(svc: ^Service, auth: contracts.Auth_Context, env_id: domain.App_Env_ID, bridge_id: domain.Bridge_ID, remove: bool, sealed: string) -> domain.Domain_Error {
 	context.allocator = context.temp_allocator
+	sync.mutex_guard(&svc.delete_mu)
 	if bridge_id == "" do return domain.domain_error(.Validation_Failed, "bridge_id is required")
 	if len(sealed) > SEALED_GRANT_MAX_BYTES || !strings.has_prefix(sealed, "vault:") do return domain.domain_error(.Validation_Failed, "a grant must be sealed and at most 16 KiB")
 	s, err := scope_open(svc, auth, .Configure, env_id)

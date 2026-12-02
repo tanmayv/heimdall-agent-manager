@@ -80,6 +80,7 @@ app_env_of :: proc(c: ^App_Call) -> (app: domain.App, env: domain.App_Env, refus
 @(private = "file")
 App_Wire :: struct {
 	app_id, project_id, slug, name, description, state, manifest_path: string,
+	deleting:       bool `json:"deleting,omitempty"`,
 	release:        App_Release_Wire,
 	newest_version: Maybe(App_Version_Wire),
 	checked_at:     string,
@@ -170,7 +171,7 @@ app_wire :: proc(h: ^App_Handlers, view: apps.App_View) -> (w: App_Wire) {
 	a := view.app
 	w = {
 		app_id = string(a.app_id), project_id = string(a.project_id), slug = a.slug, name = a.name, description = a.description,
-		state = domain.APP_STATE_NAMES[a.state], manifest_path = a.manifest_path,
+		state = domain.APP_STATE_NAMES[a.state], deleting = a.deleting, manifest_path = a.manifest_path,
 		release = {domain.APP_RELEASE_KIND_NAMES[a.release_kind], a.release_ref},
 		checked_at = a.checked_at, check_error = a.check_error, created_at = a.created_at, updated_at = a.updated_at,
 	}
@@ -611,12 +612,33 @@ app_run_logs_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return app_reply(&c, struct {session_id: string, lines: []string, truncated: bool, total_lines: int}{session_id, lines[:], result.truncated, result.total_lines})
 }
 
+// GET /api/v1/apps/{app}/deletion lists what the confirmation covers.
+app_delete_preview_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	c, refused, ok := app_call(ctx, req)
+	if !ok do return refused
+	plan, err := apps.preview_delete(c.h.apps, c.auth, path_part(req.path, 4))
+	if err.code != .None do return app_failed(&c, err)
+	return app_reply(&c, plan)
+}
+
+// DELETE /api/v1/apps/{app} accepts confirmation and owner-sealed machine orders.
+app_delete_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	c, refused, ok := app_call(ctx, req)
+	if !ok do return refused
+	body: apps.App_Delete_Input
+	if refused, ok = app_body(&c, &body, "confirm", "references", "grants", "volumes"); !ok do return refused
+	if err := apps.delete_app(c.h.apps, c.auth, path_part(req.path, 4), body); err.code != .None do return app_failed(&c, err)
+	return app_reply(&c, struct {deleted: bool}{true})
+}
+
 router_add_apps :: proc(router: ^Router, h: ^App_Handlers) {
 	ENV :: "/api/v1/apps/*/envs/*"
 	router_add(router, "GET", "/api/v1/apps", h, apps_list_handler)
 	router_add(router, "POST", "/api/v1/apps", h, app_create_handler)
 	router_add(router, "GET", "/api/v1/apps/*", h, app_get_handler)
 	router_add(router, "PATCH", "/api/v1/apps/*", h, app_update_handler)
+	router_add(router, "GET", "/api/v1/apps/*/deletion", h, app_delete_preview_handler)
+	router_add(router, "DELETE", "/api/v1/apps/*", h, app_delete_handler)
 	router_add(router, "GET", "/api/v1/apps/*/versions", h, app_versions_handler)
 	router_add(router, "PUT", ENV + "/bindings/*", h, app_binding_handler)
 	router_add(router, "DELETE", ENV + "/bindings/*", h, app_binding_handler)

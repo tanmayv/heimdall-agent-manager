@@ -25,6 +25,7 @@ Service :: struct {
 	changed:     proc(ctx: rawptr, owner: domain.User_ID, app_id: domain.App_ID),
 	changed_ctx: rawptr,
 
+	delete_mu: sync.Mutex, // serialize deletion with sealed grant and volume writes
 	mu:   sync.Mutex,
 	due:  map[string]i64, // run id to Unix ms; a run that is absent is due. Process heap.
 	busy: map[string]bool, // bridges a worker is on. Process heap.
@@ -41,6 +42,7 @@ Machine :: struct {
 	input:          proc(ctx: rawptr, target: shells.App_Target, run_id: domain.App_Run_ID, sealed: string) -> domain.Domain_Error,
 	grant:          proc(ctx: rawptr, target: shells.App_Target, kind, sealed: string) -> domain.Domain_Error,
 	release:        proc(ctx: rawptr, target: shells.App_Target, wanted: shells.App_Release_Wanted) -> (Release, domain.Domain_Error),
+	purge_log: proc(ctx: rawptr, target: shells.App_Target, session_id: string) -> domain.Domain_Error,
 	delete_volume:  proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error,
 	// Sends a run's registry snapshot to one bridge of it. sent is false for a bridge without app_streams_v1.
 	registry:       proc(ctx: rawptr, target: shells.App_Target, snapshot: contracts.App_Registry_Wire) -> (sent: bool, err: domain.Domain_Error),
@@ -206,6 +208,9 @@ machine_over_shells :: proc(svc: ^shells.Shell_Session_Service) -> Machine {
 			if json.unmarshal(transmute([]byte)reply, &answer, .JSON, context.temp_allocator) != nil do return {}, {code = .Internal_Error, cause = "invalid_reply", message = "the bridge's answer could not be read"}
 			w := answer.release
 			return {commit = w.commit, ref = w.ref, manifest_hash = w.manifest_hash, reported = {w.processes, w.scripts}}, {}
+		},
+		purge_log = proc(ctx: rawptr, target: shells.App_Target, session_id: string) -> domain.Domain_Error {
+			return shells.app_purge_log((^shells.Shell_Session_Service)(ctx), target, session_id)
 		},
 		delete_volume = proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error {
 			return shells.app_volume_delete((^shells.Shell_Session_Service)(ctx), target, sealed)

@@ -1,6 +1,7 @@
 package apps
 
 import "core:strings"
+import "core:sync"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -48,6 +49,7 @@ remove_secret :: proc(svc: ^Service, auth: contracts.Auth_Context, env_id: domai
 	s, err = scope_open(svc, auth, .Secrets, env_id)
 	if err.code != .None do return
 	defer scope_close(&s)
+	if s.app.deleting do return {}, app_delete_locked()
 	if _, err = s.repo.secret_get(s.repo.ctx, s.owner, env_id, name); err.code != .None do return
 	return store_secret(svc, &s, {name = name})
 }
@@ -59,6 +61,7 @@ write_secret :: proc(svc: ^Service, auth: contracts.Auth_Context, env_id: domain
 	s, err = scope_open(svc, auth, .Secrets, env_id)
 	if err.code != .None do return
 	defer scope_close(&s)
+	if s.app.deleting do return {}, app_delete_locked()
 	if !app_manifest.env_name_valid(name) || app_manifest.env_name_reserved(name) do return {}, domain.domain_error(.Validation_Failed, "a secret's name is an environment variable: A-Z, 0-9 and underscores, and not one the platform reserves")
 	if !secret_sealed(sealed) do return {}, domain.domain_error(.Validation_Failed, "a secret must be sealed on your device and at most 64 KiB")
 	row := domain.App_Secret{name = name, sealed = sealed}
@@ -88,6 +91,7 @@ readable_secret :: proc(s: ^Scope, auth: contracts.Auth_Context, env_id: domain.
 	if err.code == .None do app, err = s.repo.get(s.repo.ctx, s.owner, env.app_id)
 	if err.code != .None && err.code != .Not_Found do return
 	if _, err = app_authorize(auth, .Secrets, app); err.code != .None do return
+	if app.deleting do return {}, app_delete_locked()
 	secret, err = s.repo.secret_get(s.repo.ctx, s.owner, env_id, name)
 	if err.code == .Not_Found || (err.code == .None && secret.sealed == "") do return {}, domain.domain_error(.Not_Found, "the secret to reuse has no value")
 	return
@@ -210,8 +214,13 @@ list_volumes :: proc(svc: ^Service, auth: contracts.Auth_Context, env_id: domain
 // removed is only forgotten: what is on that machine stays there.
 delete_volume :: proc(svc: ^Service, auth: contracts.Auth_Context, env_id: domain.App_Env_ID, volume_id: domain.App_Volume_ID, confirm, sealed: string) -> domain.Domain_Error {
 	context.allocator = context.temp_allocator
+	sync.mutex_guard(&svc.delete_mu)
 	s, err := scope_open(svc, auth, .Data, env_id)
 	if err.code != .None do return err
+	if s.app.deleting {
+		scope_close(&s)
+		return app_delete_locked()
+	}
 	defer scope_close(&s)
 	volume: domain.App_Volume
 	volumes: []domain.App_Volume

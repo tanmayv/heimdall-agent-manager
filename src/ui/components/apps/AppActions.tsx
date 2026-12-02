@@ -5,6 +5,7 @@ import { restartApp, startApp, stopApp, type Started } from './appsClient';
 import { appHref, canStop, envOf, openUrl, reasonText, runIsOpen, runShown } from './appsModel';
 import { Notice } from './Notice';
 import { ConfirmDialog } from './parts';
+import { DeleteAppDialog } from './DeleteAppDialog';
 import { ShareDialog } from './ShareDialog';
 import { Button, StatusPill, type Tone } from './ui';
 import { useAppAction, useMachines, useToast } from './useApps';
@@ -37,6 +38,8 @@ export function AppActions({ app, pkg, detail = false }: { app: App; pkg: AppPac
   const toast = useToast();
   const [sharing, setSharing] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const deletionPending = app.deleting;
   const env = envOf(app, 'prod');
   const url = openUrl(env);
   const scriptsOnly = Boolean(pkg?.known && pkg.processes.length === 0);
@@ -46,7 +49,7 @@ export function AppActions({ app, pkg, detail = false }: { app: App; pkg: AppPac
   };
   return (
     <>
-      {scriptsOnly ? (
+      {deletionPending ? null : scriptsOnly ? (
         detail ? null : <Button variant="secondary" onClick={() => { window.location.hash = appHref(app.slug, 'scripts'); }} data-debug-id={`apps-scripts-${app.app_id}`} aria-label={`Scripts of ${app.name}`}>Scripts</Button>
       ) : canStop(env) ? (
         <>
@@ -66,7 +69,7 @@ export function AppActions({ app, pkg, detail = false }: { app: App; pkg: AppPac
           {env?.run?.status === 'failed' ? 'Start again' : 'Start'}
         </Button>
       )}
-      {scriptsOnly ? null : (
+      {deletionPending || scriptsOnly ? null : (
         <Button
           variant={detail && url ? 'primary' : 'secondary'}
           disabled={!url}
@@ -77,7 +80,9 @@ export function AppActions({ app, pkg, detail = false }: { app: App; pkg: AppPac
           Open
         </Button>
       )}
-      <Button variant="ghost" onClick={() => setSharing(true)} data-debug-id={`apps-share-${app.app_id}`} aria-label={`Share ${app.name}`}>Share</Button>
+      {deletionPending ? null : <Button variant="ghost" onClick={() => setSharing(true)} data-debug-id={`apps-share-${app.app_id}`} aria-label={`Share ${app.name}`}>Share</Button>}
+      {detail ? <Button variant="danger" onClick={() => setDeleting(true)} disabled={busy !== ''} data-debug-id="apps-delete">{deletionPending ? 'Resume deletion' : 'Delete'}</Button> : null}
+      {deleting ? <DeleteAppDialog app={app} onClose={() => setDeleting(false)} /> : null}
       {sharing ? <ShareDialog app={app} pkg={pkg} onClose={() => setSharing(false)} /> : null}
       <ConfirmDialog
         open={restarting}

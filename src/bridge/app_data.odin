@@ -113,13 +113,14 @@ app_volume_open :: proc(data_dir: string, ref: Bridge_App_Session, volumes: []co
 
 // app_volume_delete removes a volume's data on the owner's sealed order, which passes the checks of a
 // grant and needs none to be in force. Nothing may be using it. Deleting what is gone is not an error.
-app_volume_delete :: proc(gate: ^App_Gate, m: ^Bridge_Shell_Session_Map, env_id, sealed: string, kr: ^vault.Vault_Keyring, boot_id: string, now_ms: i64) -> (code: string) {
+app_volume_delete :: proc(gate: ^App_Gate, m: ^Bridge_Shell_Session_Map, env_id, sealed: string, kr: ^vault.Vault_Keyring, boot_id: string, now_ms: i64, expected_app := "", expected_name := "") -> (code: string) {
 	if !bridge_app_id_valid(env_id) do return "invalid_payload"
 	o: json.Object
 	o, code = app_sealed_open(sealed, {contracts.APP_VOLUME_DELETE_COMMAND}, {"app_id", "name"}, {}, gate.bridge_id, env_id, kr, boot_id, now_ms)
 	if code != "" do return
 	app_id, name := string(o["app_id"].(json.String)), string(o["name"].(json.String))
 	if !bridge_app_id_valid(app_id) || !app_manifest.name_valid(name) do return "invalid_payload"
+	if expected_name != "" && (app_id != expected_app || name != expected_name) do return "grant_wrong_target"
 	key := app_env_claim_key(env_id)
 	if !app_start_claim(key) do return "busy"
 	defer app_start_release(key)
@@ -154,7 +155,7 @@ app_session_has_volume :: proc(s: Bridge_App_Session, name: string) -> bool {
 }
 
 App_Volume_Delete_Wire :: struct {
-	command_id, env_id, sealed: string,
+	command_id, env_id, sealed, app_id, name: string,
 }
 
 bridge_hub_handle_app_volume_delete :: proc(conn: ^ws.Connection, text: string) {
@@ -165,8 +166,8 @@ bridge_hub_handle_app_volume_delete :: proc(conn: ^ws.Connection, text: string) 
 		defer vault.keyring_wipe(&kr)
 		gate := app_gate()
 		code = app_sessions_known()
-		if code == "" do code = app_volume_delete(&gate, &bridge_shell_session_map, cmd.env_id, cmd.sealed, &kr if status == .Unlocked else nil, bridge_unseal_boot_id(), bridge_now_unix_ms())
+		if code == "" do code = app_volume_delete(&gate, &bridge_shell_session_map, cmd.env_id, cmd.sealed, &kr if status == .Unlocked else nil, bridge_unseal_boot_id(), bridge_now_unix_ms(), cmd.app_id, cmd.name)
 	}
 	if code != "" do fmt.printfln("bridge app volume delete refused: %s", code)
-	app_reply(conn, struct {type, command_id: string, ok: bool, error: Bridge_Result_Error}{"app_volume_delete_result", cmd.command_id, code == "", app_error(code)})
+	app_reply(conn, struct {type, command_id: string, ok, target_verified: bool, error: Bridge_Result_Error}{"app_volume_delete_result", cmd.command_id, code == "", code == "" && cmd.name != "", app_error(code)})
 }

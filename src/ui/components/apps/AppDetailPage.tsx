@@ -82,6 +82,7 @@ export function AppDetailPage({ appRef, tab }: { appRef: string; tab?: AppTab })
       className="apps-scope"
     >
       {error ? <Notice tone="warning" title="This may be out of date">{apiErrorText(error)}</Notice> : null}
+      {app.deleting ? <Notice tone="warning" title="Deletion pending">This app cannot start. Use Resume deletion to finish removing it.</Notice> : null}
       <Facts app={app} pkg={pkg} />
       <StatusNote app={app} />
       {pkg && !pkg.known ? (

@@ -301,7 +301,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	case "app_registry":
 		// It only stores the run's snapshot; a newer one makes an older one moot.
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 1, retry_safe = true}, true
-	case "app_run_input", "app_volume_delete":
+	case "app_run_input", "app_volume_delete", "app_purge_log":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 2}, true
 	case "app_start":
 		return Bridge_Command_Spec{class = .Shell, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4}, true
@@ -402,7 +402,7 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 		run := extract_json_string(text, "run_id", "")
 		defer delete(run)
 		return strings.concatenate({command_type, ":", run})
-	case "app_volume_delete": return strings.clone("app-volumes")
+	case "app_volume_delete", "app_purge_log": return strings.clone("app-volumes")
 	case "context_window_op": return strings.clone("context-windows")
 	case "fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete":
 		// Batch operations can touch several paths. A single filesystem mutation key
