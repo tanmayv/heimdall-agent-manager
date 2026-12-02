@@ -34,7 +34,7 @@ ATTENTION_EVENT_MAX_CARDS :: 20
 ATTENTION_CARD_ID_MAX :: 200
 
 // Attention kinds the event can name, as a small bit set per owner.
-ATTENTION_KIND_BITS :: [?]string{"message", "task", "approval", "memory", "agent_blocker"}
+ATTENTION_KIND_BITS :: [?]string{"message", "task", "approval", "memory", "agent_blocker", "automation"}
 
 Attention_Publish_Proc :: proc(ctx: rawptr, owner_user_id: string, event_json: string)
 

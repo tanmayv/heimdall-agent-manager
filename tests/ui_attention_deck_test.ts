@@ -49,6 +49,23 @@ function memoryItem(id: string, extra: any = {}): any {
   };
 }
 
+/** As the hub serves an automation delivery alert in the light view (card_attention_display.odin). */
+function automationItem(id: string, extra: any = {}): any {
+  const startable = extra.startable ?? true;
+  delete extra.startable;
+  return {
+    card_id: `crd_automation_act_secret_${id}_inst_secret`, kind: 'automation', provider: 'automation_delivery', reason: 'automation_failed', urgency: 'error', status: 'pending',
+    attention_since: '2026-10-16T11:00:00Z', type: 'fix', headline: `Automation "Nightly ${id}" failed for Night bot #1`,
+    gist: ['The target agent did not pick up the prompt', startable ? 'Start the agent, or open the automation to check its target.' : 'Open the automation to check its target.', 'This clears when a run is delivered.'],
+    title: `Automation "Nightly ${id}" failed for Night bot #1`, rationale: 'The target agent did not pick up the prompt',
+    primary_op: startable ? 'agent.start' : null, operations: startable ? [{ op: 'agent.start', label: 'Start agent' }] : [],
+    details: { attention: 'automation_delivery', action_id: `act_secret_${id}`, action_name: `Nightly ${id}`, target_kind: 'bot', target_instance_id: 'inst_secret', target_name: 'Night bot #1', reason: 'no_answer', reason_text: 'The target agent did not pick up the prompt', since: '2026-10-16T11:00:00Z' },
+    action_refs: { action_id: `act_secret_${id}`, agent_instance_id: 'inst_secret' },
+    context: { chain_title: '', agent_name: 'Night bot #1', project_name: '' },
+    ...extra,
+  };
+}
+
 function jsonResponse(body: any) {
   return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(body), json: async () => body } as any;
 }
@@ -134,6 +151,7 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
       const kind = url.searchParams.get('kind');
       (counts as any).agent_blocker = live.filter((i) => i.kind === 'agent_blocker').length;
       (counts as any).approval = live.filter((i) => i.kind === 'approval').length;
+      (counts as any).automation = live.filter((i) => i.kind === 'automation').length;
       const page = opts.page?.(url, items) ?? { counts, items: kind ? live.filter((i) => i.kind === kind) : items };
       return jsonResponse({ data: page });
     }
@@ -250,6 +268,10 @@ test('api: counts and items are normalised defensively', () => {
   assert.equal(api.normalizeAttentionCounts({ total: 1, approval: 1 }).approval, 1);
   const approval = { card_id: 'crd_approve', kind: 'approval', details: {}, action_refs: { chain_id: 'chain_1' } };
   assert.equal(api.normalizeAttentionItems([approval], true)[0]?.kind, 'approval');
+  assert.equal(api.normalizeAttentionCounts({ total: 1, automation: 1 }).automation, 1);
+  assert.equal('automation' in api.normalizeAttentionCounts({ total: 1 }), false, 'an older hub sends no automation count');
+  assert.equal(api.normalizeAttentionItems([automationItem('a')], true)[0]?.kind, 'automation');
+  assert.deepEqual(api.normalizeAttentionItems([automationItem('a')]), [], 'legacy callers never get an alert they cannot render');
   const items = api.normalizeAttentionItems([taskItem('a'), { card_id: 'x', kind: 'shell', details: {}, action_refs: {} }, null, { kind: 'task' }]);
   assert.deepEqual(items.map((i: any) => i.card_id), ['crd_task_a']);
 });
@@ -373,7 +395,7 @@ test('the deck shows one card at a time in urgency order, with tabs, counts, ran
     memoryItem('a', { memory_group: 'chain_secret_id' }), memoryItem('b', { memory_group: 'chain_secret_id' }),
   ].sort(model.compareUrgency);
   await withDeck(items, async (h) => {
-    assert.deepEqual(Array.from(h.dom.window.document.querySelectorAll('[role="tab"]')).map((node: any) => node.textContent), ['Permissions0', 'Messages0', 'Tickets2', 'Memories2', 'Assigned0']);
+    assert.deepEqual(Array.from(h.dom.window.document.querySelectorAll('[role="tab"]')).map((node: any) => node.textContent), ['Permissions0', 'Messages0', 'Tickets2', 'Memories2', 'Automations0', 'Assigned0']);
     assert.equal(h.q('[role="tab"][aria-selected="true"]').textContent, 'Tickets2', 'opens on the first tab with cards');
     assert.equal(h.q('[data-debug-id="attention-deck-card"]').querySelectorAll('article').length, 1);
     assert.match(h.text(), /Attention work · soloist #3/, 'the card names its chain');
@@ -496,7 +518,7 @@ test('a number key sends only a choice that is on screen', async () => {
 test('Delete sends only the discard at once for every stored kind, without a message', async () => {
   const approval = { card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Save the rule', gist: [], urgency: 'info', attention_since: '2026-10-16T11:00:00Z', action_refs: {}, context: {} };
   const placement = taskItem('placement', { type: 'fix', reason: 'placement' });
-  for (const item of [taskItem('t'), placement, messageItem('m'), memoryItem('x'), approval]) {
+  for (const item of [taskItem('t'), placement, messageItem('m'), memoryItem('x'), approval, automationItem('d')]) {
     await withDeck([item], async (h) => {
       await press(h, 'd');
       assert.equal(h.q('[data-attention-card]'), null);
@@ -2022,4 +2044,55 @@ test('Assign is on every card, in the bar and the tray, and only opens its dialo
     await press(h, 'Escape');
     assert.equal(h.closed(), 1, 'no panel is left open behind it');
   }, { routes: PEOPLE });
+});
+
+test('automation alert: its own tab, counted, first when it is the only kind waiting', () => {
+  const item = automationItem('a');
+  assert.equal(model.tabOf(item), 'automation');
+  assert.ok(model.DECK_TABS.some((t: any) => t.id === 'automation' && t.label === 'Automations'));
+  const per = model.tabCounts({ total: 1, older: 0, message: 0, task: 0, memory: 0, automation: 1, snoozed: 0, agent_blocker: 0 }, []);
+  assert.equal(per.automation, 1);
+  assert.equal(model.defaultTab(per), 'automation');
+  assert.equal(model.nextLiveTab('memory', per), 'automation');
+  // An older hub sends no automation count: the tab is simply empty.
+  assert.equal(model.tabCounts({ total: 0, older: 0, message: 0, task: 0, memory: 0, snoozed: 0, agent_blocker: 0 }, []).automation, 0);
+  assert.equal(model.requestHideKey(item), `${item.card_id}#${item.attention_since}`, 'a new failure episode shows again at once');
+});
+
+test('automation alert names automation, target and reason; Start agent accepts it, in deck and tray', async () => {
+  for (const tray of [false, true]) {
+    await withDeck([automationItem('a')], async (h) => {
+      if (!tray) assert.equal(h.q('[role="tab"][aria-selected="true"]').textContent, 'Automations1');
+      assert.match(h.text(), /Automation "Nightly a" failed for Night bot #1/);
+      assert.match(h.text(), /Automation · Night bot #1/, 'the source line says what it is');
+      assert.match(h.text(), /did not pick up the prompt.*Start the agent, or open the automation.*clears when a run is delivered/);
+      assert.doesNotMatch(h.text(), /inst_secret|act_secret|crd_automation/, 'never shows ids');
+      assert.ok(button(h, 'Start agent'), 'Start agent offered');
+      await click(h, 'Start agent');
+      await settle(h);
+      assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_automation_act_secret_a_inst_secret/accept']);
+      assert.deepEqual(h.writes.at(-1), {}, 'no task guard and no answer: the hub starts the target');
+      assert.equal(h.q('[data-attention-card]'), null);
+    }, { tray });
+  }
+  // The hub refuses (the agent is running again, or the launch failed): the card comes back with why.
+  await withDeck([automationItem('a')], async (h) => {
+    await press(h, 'a');
+    await settle(h);
+    assert.ok(h.q('[data-attention-card]'), 'a refused start comes back');
+    assert.match(h.q('[data-debug-id$="-failure"]').textContent, /Start agent failed/);
+  }, { refuse: /\/accept$/ });
+});
+
+test('automation alert without a startable target only opens the automation', async () => {
+  await withDeck([automationItem('b', { startable: false })], async (h) => {
+    assert.equal(button(h, 'Start agent'), undefined);
+    assert.match(h.text(), /Open the automation to check its target/);
+    await press(h, 'a');
+    assert.deepEqual(posts(h), [], 'nothing to start');
+    await press(h, 'o');
+    assert.deepEqual(posts(h), [], 'Open only navigates');
+    assert.equal(h.dom.window.location.hash, '#/actions/act_secret_b');
+    assert.equal(h.closed(), 1);
+  });
 });

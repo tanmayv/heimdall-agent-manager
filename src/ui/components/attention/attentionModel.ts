@@ -3,8 +3,8 @@ import type { AttentionBlockerItem, AttentionCounts, AttentionItem, AttentionWir
 
 type PlacementCandidate = { agentId: string; name: string; source: 'fleet' };
 
-/** The deck's tabs. Action cards sit in Messages, fix cards in Tickets, anything an agent has under Assigned. */
-export type DeckTab = 'agent_blocker' | 'message' | 'task' | 'memory' | 'assigned';
+/** The deck's tabs. Action cards sit in Messages, fix cards in Tickets, failing automations in Automations, anything an agent has under Assigned. */
+export type DeckTab = 'agent_blocker' | 'message' | 'task' | 'memory' | 'automation' | 'assigned';
 
 export const DECK_TABS: ReadonlyArray<{ id: DeckTab; label: string }> = [
   // Live agent blockers first: an agent is stalled until someone answers.
@@ -12,6 +12,7 @@ export const DECK_TABS: ReadonlyArray<{ id: DeckTab; label: string }> = [
   { id: 'message', label: 'Messages' },
   { id: 'task', label: 'Tickets' },
   { id: 'memory', label: 'Memories' },
+  { id: 'automation', label: 'Automations' },
   { id: 'assigned', label: 'Assigned' },
 ];
 
@@ -40,7 +41,7 @@ export function requestHideKey(item: AttentionItem): string {
 }
 
 const TAB_KINDS: Record<DeckTab, readonly (AttentionWireKind | 'assigned')[]> = {
-  agent_blocker: ['agent_blocker'], message: ['message', 'approval'], task: ['task'], memory: ['memory'], assigned: ['assigned'],
+  agent_blocker: ['agent_blocker'], message: ['message', 'approval'], task: ['task'], memory: ['memory'], automation: ['automation'], assigned: ['assigned'],
 };
 
 export function tabOf(item: AttentionItem): DeckTab {

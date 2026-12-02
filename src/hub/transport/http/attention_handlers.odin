@@ -12,7 +12,7 @@ import card_service "odin_test:hub/service/card"
 // time range, and a counts-only read for the always-visible bar. Served by the
 // card service; mounted on Card_Handlers.
 //
-//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|approval|agent_blocker|assigned
+//   GET /api/v1/attention?since=6h|24h|7d|all&kind=message|task|memory|approval|automation|agent_blocker|assigned
 //
 // agent_blocker items are live agent blockers (permission prompts / terminal
 // prompts) merged in at read time from the agent service's in-memory map.
@@ -170,7 +170,7 @@ write_attention_version_json :: proc(b: ^strings.Builder, epoch: string, version
 write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Counts) {
 	// Built piecewise: fmt treats a literal '{' as a format directive.
 	strings.write_string(b, `{"total":`)
-	strings.write_int(b, c.message + c.task + c.memory + c.approval + c.agent_blocker)
+	strings.write_int(b, c.message + c.task + c.memory + c.approval + c.automation + c.agent_blocker)
 	strings.write_string(b, `,"older":`)
 	strings.write_int(b, c.older)
 	strings.write_string(b, `,"message":`)
@@ -181,6 +181,8 @@ write_attention_counts_json :: proc(b: ^strings.Builder, c: iface.Attention_Coun
 	strings.write_int(b, c.memory)
 	strings.write_string(b, `,"approval":`)
 	strings.write_int(b, c.approval)
+	strings.write_string(b, `,"automation":`)
+	strings.write_int(b, c.automation)
 	// Snooze was removed; older clients still read the fields.
 	strings.write_string(b, `,"snoozed":0,"agent_blocker":`)
 	strings.write_int(b, c.agent_blocker)

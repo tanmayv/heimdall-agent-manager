@@ -168,6 +168,9 @@ attention_request_key :: proc(card: domain.Card) -> string {
 		placement_request_key(&b, card.details_json, part)
 	case domain.CARD_PROVIDER_MESSAGE_OPTIONS:
 		part(&b, card.source_marker)
+	case domain.CARD_PROVIDER_AUTOMATION_DELIVERY:
+		// One request per failure episode; repeated failures do not change it.
+		part(&b, card.source_marker)
 	case domain.CARD_PROVIDER_MEMORY_PROPOSAL:
 		part(&b, card.source_marker)
 		// Two edits within one second share the marker.

@@ -44,6 +44,13 @@ Message_Created_Hook :: struct {
  ctx:rawptr,
  created:proc(ctx:rawptr,message:domain.Chat_Message),
 }
+// Attention_Changed_Hook announces an owner's 'Needs you' deck change (kind
+// automation, naming the changed card) after commit; the app wires it to the
+// attention debouncer, whose event lets clients patch just that card.
+Attention_Changed_Hook :: struct {
+ ctx:rawptr,
+ changed:proc(ctx:rawptr,owner,kind,card_id:string),
+}
 Prompt_Hint :: struct {hook:Message_Created_Hook,message:domain.Chat_Message}
 prompt_hint_discard :: proc(ctx:rawptr) {
  context.allocator=runtime.heap_allocator()
@@ -66,6 +73,7 @@ Router :: struct {
  expiry_failures:i64,
  expiry_diagnostics:retry.State,
  message_created:Message_Created_Hook,
+ attention_changed:Attention_Changed_Hook,
  factory:^iface.Unit_Of_Work_Factory,
  experiments:^iface.Experiment_Repository,
  placement:^placement.Service,
@@ -131,6 +139,9 @@ on_delivery_final :: proc(ctx:rawptr,uow:^iface.Unit_Of_Work,d:domain.Pipeline_D
  }
  now:=platform.clock_now(r.clock)
  if err:=repo.runs_finish_delivery(repo.ctx,d.delivery_id,state,reason,now);err.code!=.None do return err
+ // Failed deliveries alert the owner once per (automation, target) episode;
+ // a delivered run ends the episode (F3, delivery_alert.odin).
+ if err:=delivery_alert_on_final(r,uow,members,state,reason);err.code!=.None do return err
  wake,release_err:=repo.runs_release_parked(repo.ctx,string(members[0].owner_user_id),members[0].target_instance_id,now)
  if release_err.code!=.None do return release_err
  for run in members {

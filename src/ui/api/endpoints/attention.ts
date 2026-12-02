@@ -20,11 +20,11 @@ import { recoverCardPlacement } from '../../services/attention/attentionActions'
 
 export type AttentionRange = '6h' | '24h' | '7d' | 'all';
 export type AttentionKind = 'message' | 'task' | 'memory' | 'agent_blocker';
-export type AttentionWireKind = AttentionKind | 'approval';
+export type AttentionWireKind = AttentionKind | 'approval' | 'automation';
 export const ATTENTION_RANGES: readonly AttentionRange[] = ['6h', '24h', '7d', 'all'];
 
-/** total = message + task + memory + approval + agent_blocker (the bar pill); snoozed is separate and never in total. */
-export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; approval?: number; snoozed: number; agent_blocker: number; assigned?: number };
+/** total = message + task + memory + approval + automation + agent_blocker (the bar pill); snoozed is separate and never in total. */
+export type AttentionCounts = { total: number; older: number; message: number; task: number; memory: number; approval?: number; automation?: number; snoozed: number; agent_blocker: number; assigned?: number };
 
 export type AttentionExcerpt = { author_name: string; body: string; at: string };
 
@@ -205,8 +205,32 @@ export type AttentionApprovalItem = AttentionItemBase & {
   details: Record<string, unknown>;
   action_refs: { chain_id?: string; task_id?: string; agent_instance_id?: string };
 };
+/** An automation whose deliveries to its target keep failing (start_failed, no_answer or wake_stuck). */
+export type AttentionAutomationDetails = {
+  attention: 'automation_delivery';
+  action_id: string;
+  action_name: string;
+  target_kind: string;
+  target_instance_id: string;
+  target_name: string;
+  /** start_failed | no_answer | wake_stuck */
+  reason: string;
+  reason_text: string;
+  since: string;
+};
+/**
+ * One card per automation and target while its deliveries keep failing. Its
+ * agent.start operation (offered only while the target is stopped) starts the
+ * target; a later delivered run resolves it. agent_instance_id is '' when the
+ * failed delivery never reached an instance.
+ */
+export type AttentionAutomationItem = AttentionItemBase & {
+  kind: 'automation';
+  details: Partial<AttentionAutomationDetails>;
+  action_refs: { action_id: string; agent_instance_id: string };
+};
 type LegacyAttentionItem = AttentionTaskItem | AttentionMessageItem | AttentionMemoryItem | AttentionBlockerItem;
-export type AttentionItem = LegacyAttentionItem | AttentionApprovalItem;
+export type AttentionItem = LegacyAttentionItem | AttentionApprovalItem | AttentionAutomationItem;
 export type AttentionWireItem = AttentionItem;
 
 /** epoch and version: the announced change this is at least as new as (absent from an older hub). */
@@ -238,17 +262,17 @@ const EMPTY_COUNTS = EMPTY_ATTENTION_COUNTS;
 export function normalizeAttentionCounts(raw: any): AttentionCounts {
   const n = (v: any) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
   if (!raw || typeof raw !== 'object') return { ...EMPTY_COUNTS };
-  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), ...(raw.approval === undefined ? {} : { approval: n(raw.approval) }), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker), ...(raw.assigned === undefined ? {} : { assigned: n(raw.assigned) }) };
+  return { total: n(raw.total), older: n(raw.older), message: n(raw.message), task: n(raw.task), memory: n(raw.memory), ...(raw.approval === undefined ? {} : { approval: n(raw.approval) }), ...(raw.automation === undefined ? {} : { automation: n(raw.automation) }), snoozed: n(raw.snoozed), agent_blocker: n(raw.agent_blocker), ...(raw.assigned === undefined ? {} : { assigned: n(raw.assigned) }) };
 }
 
-/** Legacy callers omit approval cards until they render the shared card component. */
+/** Legacy callers omit action cards and automation alerts until they render the shared card component. */
 export function normalizeAttentionItems(raw: any, includeApprovals: true): AttentionWireItem[];
 export function normalizeAttentionItems(raw: any, includeApprovals?: false): LegacyAttentionItem[];
 export function normalizeAttentionItems(raw: any, includeApprovals = false): AttentionWireItem[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((item: any) =>
-      item && typeof item.card_id === 'string' && (item.kind === 'task' || item.kind === 'message' || item.kind === 'memory' || (includeApprovals && item.kind === 'approval') || item.kind === 'agent_blocker') &&
+      item && typeof item.card_id === 'string' && (item.kind === 'task' || item.kind === 'message' || item.kind === 'memory' || (includeApprovals && (item.kind === 'approval' || item.kind === 'automation')) || item.kind === 'agent_blocker') &&
       item.action_refs && typeof item.action_refs === 'object')
     .map((item: any) => ({ ...item, context: item.context ?? {}, details: item.details ?? {}, operations: item.operations ?? [], snoozed: item.snoozed === true, snooze_until: typeof item.snooze_until === 'string' ? item.snooze_until : '' }));
 }

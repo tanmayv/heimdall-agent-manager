@@ -23,6 +23,10 @@ Action_Test :: struct {
  content_impl:sqlite.Content_Repo_SQLite,
  outbox_impl:sqlite.Event_Outbox_Repo_SQLite,
  deliveries_impl:sqlite.Pipeline_Delivery_Repo_SQLite,
+ cards_impl:sqlite.Card_Repo_SQLite,
+ attention_impl:sqlite.Attention_Repo_SQLite,
+ agents_impl:sqlite.Agent_Repo_SQLite,
+ attention_notes:int,
  factory_impl:sqlite.SQLite_Unit_Of_Work_Factory,
  factory:iface.Unit_Of_Work_Factory,
  original_factory:iface.Unit_Of_Work_Factory,
@@ -51,6 +55,10 @@ action_test_clock :: proc(ctx:rawptr)->string {
 action_test_id :: proc(ctx:rawptr,prefix:string)->string {
  f:=(^Action_Test)(ctx); f.serial+=1
  return fmt.tprintf("%s%d",prefix,f.serial)
+}
+action_test_attention_changed :: proc(ctx:rawptr,owner,kind,card_id:string) {
+ f:=(^Action_Test)(ctx)
+ if owner=="owner" && kind==domain.CARD_KIND_AUTOMATION && strings.has_prefix(card_id,DELIVERY_ALERT_CARD_PREFIX) do f.attention_notes+=1
 }
 action_test_support :: proc(ctx:rawptr)->int {return ((^Action_Test)(ctx)).support}
 action_test_experiments :: proc(ctx:rawptr,owner:string)->([dynamic]domain.Experiment,domain.Domain_Error) {
@@ -117,6 +125,9 @@ action_test_case :: proc(t:^testing.T,scenario:proc(^testing.T,^Action_Test)) {
   f.repos.content=sqlite.new_content_repository(&f.content_impl,&f.db)
   f.repos.event_outbox=sqlite.new_event_outbox_repository(&f.outbox_impl,&f.db)
   f.repos.pipeline_deliveries=sqlite.new_pipeline_delivery_repository(&f.deliveries_impl,&f.db)
+  f.repos.cards=sqlite.new_card_repository(&f.cards_impl,&f.db)
+  f.repos.attention=sqlite.new_attention_repository(&f.attention_impl,&f.db)
+  f.repos.agents=sqlite.new_agent_repository(&f.agents_impl,&f.db)
   f.factory=sqlite.new_unit_of_work_factory(&f.factory_impl,&f.db,&f.repos)
   f.now_ms,_=platform.rfc3339_to_unix_ms("2026-11-23T00:00:00Z")
   f.clock={ctx=&f,now=action_test_clock}; f.ids={ctx=&f,generate=action_test_id}
@@ -127,7 +138,8 @@ action_test_case :: proc(t:^testing.T,scenario:proc(^testing.T,^Action_Test)) {
   f.runtime.svc=&Service{factory=&f.factory,repos=&f.repos,clock=&f.clock,ids=&f.ids}
   f.runtime.router=Router{factory=&f.factory,experiments=&f.experiments,placement=&f.place,clock=&f.clock,ids=&f.ids,
    support={ctx=&f,get=action_test_support},agents={ctx=&f,instance=action_test_instance,persist_prompt=action_test_persist,retire_prompt=action_test_retire},
-   pipeline={ctx=&f,route=action_test_route,expire=action_test_expire}}
+   pipeline={ctx=&f,route=action_test_route,expire=action_test_expire},
+   attention_changed={ctx=&f,changed=action_test_attention_changed}}
   delivery.register_sink(&f.pipeline,{kind="prompt",ctx=&f.runtime.router,on_final=on_delivery_final,replace=on_delivery_replace})
   defer {
    for sink in f.pipeline.sinks do delete(sink.kind,runtime.heap_allocator())

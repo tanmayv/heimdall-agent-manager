@@ -716,6 +716,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
  factory=&graph.uow_factory,experiments=&graph.experiment_repo,placement=&graph.placement,
  clock=&graph.clock,ids=&graph.ids,support=graph.actions.support,
  message_created={ctx=graph,created=service_message_created},
+ // Automation delivery alerts (F3) refresh the owner's 'Needs you' deck.
+ attention_changed={ctx=rawptr(&graph.attention_events),changed=attention_card_changed},
  agents={ctx=graph,find=action_agent_find,create=action_agent_create,stop=action_agent_stop,instance=action_agent_instance,persist_prompt=action_persist_prompt,retire_prompt=action_retire_prompt},
  pipeline={ctx=graph.delivery,route=action_route_delivery,expire=action_expire_delivery,unread=action_unread_delivery},
  }

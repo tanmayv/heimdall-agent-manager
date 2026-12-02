@@ -40,6 +40,7 @@ ATTENTION_REASON_QUESTION        :: "question"
 ATTENTION_REASON_MEMORY_PROPOSAL :: "memory_proposal"
 ATTENTION_REASON_PERMISSION       :: "permission"
 ATTENTION_REASON_TERMINAL_PROMPT  :: "terminal_prompt"
+ATTENTION_REASON_AUTOMATION_FAILED :: "automation_failed"
 
 // ATTENTION_KIND_AGENT_BLOCKER items are live agent blockers. They are NOT
 // cards: they are built at read time from the agent service's in-memory map
@@ -126,8 +127,8 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	range_label := since if since != "" else "24h"
 	window, all_time, range_ok := attention_range_duration(range_label)
 	if !range_ok do return {}, domain.domain_error(.Validation_Failed, "since must be one of 6h, 24h, 7d, all")
-	if kind != "" && kind != domain.CARD_KIND_MESSAGE && kind != domain.CARD_KIND_TASK && kind != domain.CARD_KIND_MEMORY && kind != domain.CARD_KIND_APPROVAL && kind != ATTENTION_KIND_AGENT_BLOCKER && kind != ATTENTION_FILTER_SNOOZED && kind != "assigned" {
-		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, approval, agent_blocker, snoozed or assigned")
+	if kind != "" && kind != domain.CARD_KIND_MESSAGE && kind != domain.CARD_KIND_TASK && kind != domain.CARD_KIND_MEMORY && kind != domain.CARD_KIND_APPROVAL && kind != domain.CARD_KIND_AUTOMATION && kind != ATTENTION_KIND_AGENT_BLOCKER && kind != ATTENTION_FILTER_SNOOZED && kind != "assigned" {
+		return {}, domain.domain_error(.Validation_Failed, "kind must be message, task, memory, approval, automation, agent_blocker, snoozed or assigned")
 	}
 
 	if filters.limit < 0 || filters.limit > ATTENTION_MAX_PAGE_SIZE || len(filters.chain_id) > 256 || len(filters.instance_id) > 256 {
@@ -400,6 +401,11 @@ attention_item_for :: proc(c: domain.Card, now: time.Time) -> Attention_Item {
 			if time.diff(now, expires) < ATTENTION_MEMORY_WARN_BEFORE_EXPIRY do item.urgency = ATTENTION_URGENCY_WARN
 		}
 		item.primary_op = attention_first_op(c.operations_json)
+	case domain.CARD_KIND_AUTOMATION:
+		// A scheduled automation keeps failing until someone acts.
+		item.reason = ATTENTION_REASON_AUTOMATION_FAILED
+		item.urgency = ATTENTION_URGENCY_ERROR
+		item.primary_op = attention_first_op(c.operations_json)
 	}
 	return item
 }
@@ -448,6 +454,8 @@ attention_attach_context :: proc(s: ^Card_Service, owner: domain.User_ID, items:
 		case domain.CARD_KIND_MEMORY, domain.CARD_KIND_APPROVAL, ATTENTION_KIND_AGENT_BLOCKER:
 			if id := attention_json_field(refs, "chain_id"); id != "" do append(&chain_ids, id)
 			if id := attention_json_field(refs, "agent_instance_id"); id != "" do append(&instance_ids, id)
+		case domain.CARD_KIND_AUTOMATION:
+			if id := attention_json_field(refs, "agent_instance_id"); id != "" do append(&instance_ids, id)
 		}
 	}
 	attention_attach_scope_names(s, owner, items)
@@ -480,6 +488,10 @@ attention_attach_context :: proc(s: ^Card_Service, owner: domain.User_ID, items:
 			item.ctx.chain_id = attention_json_field(refs, "chain_id")
 			item.ctx.chain_title = resolved.chain_title[item.ctx.chain_id]
 			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]
+		case domain.CARD_KIND_AUTOMATION:
+			item.ctx.agent_name = resolved.instance_name[attention_json_field(refs, "agent_instance_id")]
+			// The target's name is snapshotted too, for a since-deleted instance.
+			if item.ctx.agent_name == "" do item.ctx.agent_name = attention_json_field(item.card.details_json, "target_name")
 		}
 	}
 	delete(resolved.conversation_chain)

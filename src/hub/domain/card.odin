@@ -23,6 +23,9 @@ CARD_PROVIDER_MEMORY_PROPOSAL :: "memory_proposal"
 CARD_PROVIDER_CURATOR_LLM     :: "curator_llm"
 // CARD_PROVIDER_MESSAGE_OPTIONS: the latest standalone question per agent instance.
 CARD_PROVIDER_MESSAGE_OPTIONS :: "message_options"
+// CARD_PROVIDER_AUTOMATION_DELIVERY: an automation whose deliveries to its
+// target keep failing, one card per (automation, target) failure episode.
+CARD_PROVIDER_AUTOMATION_DELIVERY :: "automation_delivery"
 
 // Canonical attention kinds. Every card maps to exactly one kind, so the deck
 // never double counts.
@@ -30,6 +33,7 @@ CARD_KIND_MESSAGE  :: "message"
 CARD_KIND_TASK     :: "task"
 CARD_KIND_APPROVAL :: "approval"
 CARD_KIND_MEMORY   :: "memory"
+CARD_KIND_AUTOMATION :: "automation"
 
 // card_kind_for_provider is the single provider -> kind mapping. Any provider
 // that is not source-backed (curator, agent-created, ...) is a generic approval.
@@ -39,6 +43,7 @@ card_kind_for_provider :: proc(provider: string) -> string {
 	case CARD_PROVIDER_TASK_PLACEMENT: return CARD_KIND_TASK
 	case CARD_PROVIDER_MEMORY_PROPOSAL: return CARD_KIND_MEMORY
 	case CARD_PROVIDER_MESSAGE_OPTIONS: return CARD_KIND_MESSAGE
+	case CARD_PROVIDER_AUTOMATION_DELIVERY: return CARD_KIND_AUTOMATION
 	}
 	return CARD_KIND_APPROVAL
 }

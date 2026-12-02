@@ -201,6 +201,13 @@ agent_state_string :: proc(state: Agent_State) -> string {
 	return "active"
 }
 
+// agent_instance_runtime_stopped: the instance has no running process and can
+// be started without replacing one (stopped, failed, or its process is
+// unreachable). Live, launching, stopping and terminated instances are not.
+agent_instance_runtime_stopped :: proc(runtime_status: string) -> bool {
+	return runtime_status == "stopped" || runtime_status == "failed" || runtime_status == "unreachable"
+}
+
 agent_instance_destroy :: proc(inst: ^Agent_Instance) {
 	if inst == nil do return
 	if len(inst.runtime_transport)>0 do delete(inst.runtime_transport)

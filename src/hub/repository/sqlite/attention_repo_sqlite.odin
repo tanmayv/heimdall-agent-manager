@@ -435,7 +435,7 @@ attention_count_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, cutof
 	impl, ok := attention_repo_open(ctx)
 	if !ok do return {}, not_open()
 	stmt: sqlite3_stmt = nil
-	query := "SELECT kind, SUM(CASE WHEN attention_since >= ? THEN 1 ELSE 0 END), SUM(CASE WHEN attention_since < ? THEN 1 ELSE 0 END) FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory', 'approval') AND" + LIVE_CARD_WHERE + " AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?4) GROUP BY kind;"
+	query := "SELECT kind, SUM(CASE WHEN attention_since >= ? THEN 1 ELSE 0 END), SUM(CASE WHEN attention_since < ? THEN 1 ELSE 0 END) FROM cards WHERE owner_user_id = ? AND kind IN ('message', 'task', 'memory', 'approval', 'automation') AND" + LIVE_CARD_WHERE + " AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?4) GROUP BY kind;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return {}, domain.domain_error(.Internal_Error, "failed to prepare attention count")
 	}
@@ -454,6 +454,7 @@ attention_count_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID, cutof
 		case domain.CARD_KIND_TASK:    counts.task = in_range
 		case domain.CARD_KIND_MEMORY:  counts.memory = in_range
 		case domain.CARD_KIND_APPROVAL: counts.approval = in_range
+		case domain.CARD_KIND_AUTOMATION: counts.automation = in_range
 		}
 	}
 	return counts, domain.Domain_Error{}
