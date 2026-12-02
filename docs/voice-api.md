@@ -53,11 +53,13 @@ As with provider profiles, bridge binding is enforced by the receiving bridge. I
 
 ## Test a configured provider
 
+In **Settings → Voice**, save the provider before loading model choices or running tests. Enter model and voice IDs manually if the engine does not advertise them. A round trip uses the selected STT and TTS providers in sequence. The input is either a browser recording or a bundled synthetic speech sample, and the output plays as a preview.
+
 `POST /api/v1/voice/providers/{id}/test` accepts exactly one operation.
 
 | Operation | Request fields | Successful result |
 |---|---|---|
-| `health` | `op` | HTTP status and elapsed milliseconds in `metrics` |
+| `health` | `op` | HTTP status and elapsed milliseconds in `metrics`, plus `models` with `id` and optional `voices` (IDs) advertised by `GET {base}/models`. Raw upstream JSON is never forwarded. |
 | `stt` | `op`, `audio_b64` | `text`, optional detected `language`, and `metrics.stt_seconds` |
 | `tts` | `op`, `text` | `audio_b64`, `audio_format: "pcm"`, `sample_rate: 24000`, and duration/character metrics |
 

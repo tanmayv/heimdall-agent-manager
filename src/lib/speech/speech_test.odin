@@ -164,7 +164,7 @@ test_speech_auto_lock_pinned_and_voice_fallback :: proc(t: ^testing.T) {
 @(test)
 test_speech_health_probe_uses_configured_base_and_sealed_headers :: proc(t: ^testing.T) {
 	engine: fake.Engine
-	if !testing.expect(t, fake.start(&engine, `{"data":[]}`)) do return
+	if !testing.expect(t, fake.start(&engine, `{"data":[{"id":"kokoro","owned_by":"not for the client","voices":[{"id":"af_heart","name":"Heart"},{"name":"hf_alpha"},"af_heart",{"id":"bad\nvalue"},5]},{"id":"whisper"},{"id":"kokoro"},{"voice":"no model ID"}]}`)) do return
 	defer fake.destroy(&engine)
 	p := test_provider(&engine, "openai-speech")
 	p.config.kind = "tts"
@@ -177,6 +177,15 @@ test_speech_health_probe_uses_configured_base_and_sealed_headers :: proc(t: ^tes
 	fake.stop(&engine)
 	testing.expectf(t, r.ok, "health error: %s", r.error)
 	testing.expect_value(t, r.metrics["http_status"], 200.0)
+	if testing.expect_value(t, len(r.models), 2) {
+		testing.expect_value(t, r.models[0].id, "kokoro")
+		if testing.expect_value(t, len(r.models[0].voices), 2) {
+			testing.expect_value(t, r.models[0].voices[0], "af_heart")
+			testing.expect_value(t, r.models[0].voices[1], "hf_alpha")
+		}
+		testing.expect_value(t, r.models[1].id, "whisper")
+		testing.expect_value(t, len(r.models[1].voices), 0)
+	}
 	testing.expect(t, strings.has_prefix(engine.request, "GET /speech/v1/models?key=fake"))
 	testing.expect(t, strings.contains(engine.request, "%2b") || strings.contains(engine.request, "%2B"))
 	testing.expect(t, strings.contains(engine.request, "\r\nX-Fixture: sealed fixture\r\n"))

@@ -142,10 +142,16 @@ Voice_Test_Command :: struct {
 	app: Maybe(Voice_Test_App) `json:"app,omitempty"`,
 }
 
+Voice_Test_Model :: struct {
+	id: string,
+	voices: []string `json:"voices,omitempty"`,
+}
+
 Voice_Test_Result :: struct {
 	type, command_id: string,
 	ok: bool,
 	error, text, language, audio_b64, audio_format: string,
 	sample_rate: int,
 	metrics: map[string]f64,
+	models: []Voice_Test_Model `json:"models,omitempty"`,
 }

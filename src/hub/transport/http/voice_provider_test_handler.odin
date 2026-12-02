@@ -87,7 +87,8 @@ voice_provider_test_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Au
 		error, text, language, audio_b64, audio_format: string,
 		sample_rate: int,
 		metrics: map[string]f64,
-	}{result.ok, result.error, result.text, result.language, result.audio_b64, result.audio_format, result.sample_rate, result.metrics})
+		models: []c.Voice_Test_Model `json:"models,omitempty"`,
+	}{result.ok, result.error, result.text, result.language, result.audio_b64, result.audio_format, result.sample_rate, result.metrics, result.models})
 }
 
 // A running test must not overwrite a newer provider edit or credential binding.

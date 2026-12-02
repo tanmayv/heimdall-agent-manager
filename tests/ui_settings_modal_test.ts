@@ -30,6 +30,9 @@ test('AppShell routing integration ensures settings routes resolve without crash
   assert.equal(resolveSettingsTab('/settings/appearance'), 'appearance');
   assert.equal(resolveSettingsTab('/settings/bridges'), 'bridges');
   assert.equal(resolveSettingsTab('/settings/notifications'), 'notifications');
+  assert.equal(resolveSettingsTab('/settings/voice'), 'voice');
+  assert.ok(SETTINGS_CATEGORIES.some(category => category.id === 'voice' && category.label === 'Voice'));
+  assert.ok(DEFAULT_NAV.some(item => item.label === 'Voice' && item.route === '/settings/voice'));
   assert.equal(resolveSettingsTab('/settings/providers'), 'providers');
   assert.equal(resolveSettingsTab('/settings/projects'), 'projects');
   assert.equal(resolveSettingsTab('/settings/experimental'), 'experimental');

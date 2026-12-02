@@ -44,6 +44,8 @@ export default defineConfig({
     ],
   },
   build: {
+    // AudioWorklet loads a same-origin JavaScript module, not an inlined data URL.
+    assetsInlineLimit: file => file.endsWith('/voice-test-capture.js') ? false : undefined,
     rollupOptions: {
       output: {
         // React and Redux change far less often than the app, so a separate chunk

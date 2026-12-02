@@ -9,6 +9,7 @@ import AppearanceSettings from './AppearanceSettings';
 import DesktopUpdatesPanel from './DesktopUpdatesPanel';
 import NotificationsPanel from './NotificationsPanel';
 import { ProvidersPanel, type ProviderSettingsHeading } from './ProvidersPanel';
+import { VoiceSettings } from './VoiceSettings';
 import BridgesPanel from './BridgesPanel';
 import ExperimentalPanel from './ExperimentalPanel';
 import DevicesPanel from './DevicesPanel';
@@ -51,6 +52,12 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     label: 'Providers',
     title: 'Providers',
     description: 'Manage provider profiles and runtime settings on each bridge.',
+  },
+  {
+    id: 'voice',
+    label: 'Voice',
+    title: 'Voice',
+    description: 'Configure speech providers, test audio, and set your voice profile.',
   },
   {
     id: 'bridges',
@@ -125,7 +132,8 @@ export function SettingsModal({
 
   const [bridgeHeading, setBridgeHeading] = useState<ProviderSettingsHeading | null>(null);
   const [providerHeading, setProviderHeading] = useState<ProviderSettingsHeading | null>(null);
-  const surfaceHeading = normalizeSettingsTab(activeTab) === 'bridges' ? bridgeHeading : providerHeading;
+  const headingTab = normalizeSettingsTab(activeTab);
+  const surfaceHeading = headingTab === 'bridges' ? bridgeHeading : headingTab === 'models' ? providerHeading : null;
   const surfaceHeadingRef = useRef<HTMLElement>(null);
   const previousSurfaceFocus = useRef<string | null>(null);
   useEffect(() => {
@@ -201,7 +209,7 @@ export function SettingsModal({
     };
   }, [activeTab, categories]);
 
-  const sharedSurfaceTab = ['models', 'bridges'].includes(normalizeSettingsTab(activeTab));
+  const sharedSurfaceTab = ['models', 'bridges', 'voice'].includes(normalizeSettingsTab(activeTab));
   const selectCategory = (id: string) => {
     setActiveTab(id);
     setMobileSection(id);
@@ -228,6 +236,8 @@ export function SettingsModal({
       case 'models':
       case 'providers':
         return <ProvidersPanel onHeadingChange={setProviderHeading} />;
+      case 'voice':
+        return <VoiceSettings />;
       case 'bridges':
         return <BridgesPanel onHeadingChange={setBridgeHeading} />;
       case 'updates':
@@ -280,7 +290,7 @@ export function SettingsModal({
         {/* =============================================================== */}
         {/* 2. Desktop / Tablet 2-Pane Layout (md:flex)                     */}
         {/* =============================================================== */}
-        {/* Providers use one mounted content tree across breakpoints so resizing
+        {/* Shared settings use one mounted content tree across breakpoints so resizing
             never discards a draft or duplicates discovery requests. */}
         <div className={`${sharedSurfaceTab && mobileSection !== null ? 'flex' : 'hidden md:flex'} flex-row w-full h-full overflow-hidden`}>
           {/* Left Navigation Pane (w-64 border-r border-subtle bg-surface-raised/40) */}
@@ -363,7 +373,11 @@ export function SettingsModal({
           >
             {/* Header: title, description, and Close button (X) */}
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 px-4 md:flex md:px-8 pt-4 md:pt-7 pb-4 shrink-0">
-              {sharedSurfaceTab ? <button type="button" data-debug-id="providers-settings-back" onClick={() => setMobileSection(null)} className="mb-2 col-span-2 inline-flex min-h-11 items-center rounded-[var(--radius-md)] px-2 text-sm text-accent focus-visible:outline-none focus-visible:shadow-focus md:hidden">← Settings</button> : null}
+              {sharedSurfaceTab ? <button type="button" data-debug-id={headingTab === 'voice' ? 'voice-settings-back' : 'providers-settings-back'} onClick={() => {
+                setMobileSection(null);
+                // Leaving the mobile Voice detail must unmount an active microphone test.
+                if (headingTab === 'voice') setActiveTab(normalizeSettingsTab());
+              }} className="mb-2 col-span-2 inline-flex min-h-11 items-center rounded-[var(--radius-md)] px-2 text-sm text-accent focus-visible:outline-none focus-visible:shadow-focus md:hidden">← Settings</button> : null}
               <div className="min-w-0 flex-1">
                 {sharedSurfaceTab ? (
                   <div className="space-y-2 break-words">
@@ -508,7 +522,7 @@ export function SettingsModal({
 
               {/* Detail Content Body */}
               <div className="flex-1 overflow-y-auto p-4">
-                {normalizeSettingsTab(mobileSection) !== 'models' ? renderTabContent(mobileSection) : null}
+                {!sharedSurfaceTab ? renderTabContent(mobileSection) : null}
               </div>
             </div>
           )}

@@ -1,0 +1,241 @@
+import { unlockVault, lockVaultFully } from './helpers/vaultEndpointHarness.ts';
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { JSDOM } from 'jsdom';
+import { createElement as h, act } from 'react';
+import { Provider } from 'react-redux';
+import { configureStore } from '@reduxjs/toolkit';
+import { voiceFixtureBoot, voiceFixtureBridge, voiceFixtureProfile, voiceFixtureProviders, voiceSettingsFixture } from './helpers/voiceSettingsFixture.ts';
+
+const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://fixture.test/' });
+const actualFetch = globalThis.fetch;
+Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true });
+after(() => dom.window.close());
+
+const { createRoot } = await import('react-dom/client');
+const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+const { default: vault } = await import('../src/ui/store/vaultSlice.ts');
+const { VoiceSettings } = await import('../src/ui/components/settings/VoiceSettings.tsx');
+const { decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
+const sample = new Uint8Array(readFileSync(new URL('../src/ui/components/settings/voice/voice-test-sample.ogg', import.meta.url)));
+
+async function setup(t: import('node:test').TestContext, seed = false) {
+  const fixture = voiceSettingsFixture({ sample, ...(seed ? { seed: voiceFixtureProviders, initialProfile: voiceFixtureProfile } : {}) });
+  const store = configureStore({
+    reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer, vault },
+    middleware: defaults => defaults().concat(heimdallApi.middleware),
+    // Feed this isolated JSDOM renderer subscription changes without RTK's browser animation-frame batching.
+    enhancers: defaults => defaults({ autoBatch: false }),
+  });
+  const keyring = await unlockVault(store, 'ab'.repeat(32));
+  globalThis.fetch = fixture.fetchMock;
+  const rootEl = document.createElement('div');
+  document.body.append(rootEl);
+  const root = createRoot(rootEl);
+  t.after(async () => {
+    await act(async () => { root.unmount(); await lockVaultFully(store); });
+    rootEl.remove();
+    globalThis.fetch = actualFetch;
+  });
+  await act(async () => root.render(h(Provider, { store, children: h(VoiceSettings) })));
+
+  function control<T extends HTMLElement = HTMLInputElement>(id: string) {
+    const node = rootEl.querySelector<T>(`[data-debug-id="${id}"]`);
+    assert.ok(node, 'missing control ' + id);
+    return node;
+  }
+  const click = (id: string, afterClick?: Promise<void>) => act(async () => { control(id).click(); await afterClick; });
+  const fill = (id: string, value: string) => act(async () => {
+    const node = control(id);
+    if (node.tagName === 'SELECT') {
+      (node as unknown as HTMLSelectElement).value = value;
+      node.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    } else {
+      const proto = node.tagName === 'TEXTAREA' ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(node, value);
+      node.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    }
+  });
+  const content = (id: string) => control<HTMLElement>(id).textContent ?? '';
+  const expectSave = (method: string, path: string) => {
+    const request = fixture.requests.findLast(item => item.method === method && item.path === '/api/v1' + path);
+    assert.ok(request, method + ' ' + path + ' did not run. ' + rootEl.textContent);
+    return JSON.parse(request.body);
+  };
+  return { ...fixture, keyring, control, click, fill, content, expectSave };
+}
+
+const uiTest = (name: string, run: (t: import('node:test').TestContext) => Promise<void>) => test(name, { timeout: 5000 }, run);
+
+uiTest('create and edit a Ninjy app without losing its environment or using a TCP service', async t => {
+  const ui = await setup(t);
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'Speech on an app');
+  await ui.fill('voice-location-app', 'app_speech');
+  await ui.fill('voice-location-environment', 'dev');
+  assert.doesNotMatch(ui.content('voice-location-service'), /not-http/);
+  await ui.fill('voice-location-service', 'speech-dev');
+  await ui.click('voice-provider-save');
+  assert.deepEqual(ui.expectSave('POST', '/voice/providers').location, { kind: 'app', app_id: 'app_speech', env: 'dev', service: 'speech-dev' });
+  await ui.click('voice-provider-editor-close');
+  await ui.click('voice-provider-edit-vp_added_1');
+  assert.equal(ui.control('voice-location-service').value, 'speech-dev');
+  await ui.fill('voice-location-environment', 'prod');
+  assert.equal(ui.control('voice-location-service').value, '');
+  assert.doesNotMatch(ui.content('voice-location-service'), /speech-dev/);
+  await ui.fill('voice-location-service', 'speech');
+  await ui.click('voice-provider-save');
+  assert.deepEqual(ui.expectSave('PUT', '/voice/providers/vp_added_1').location, { kind: 'app', app_id: 'app_speech', env: 'prod', service: 'speech' });
+});
+
+uiTest('create and edit a bridge address, warn on HTTP, and keep free text beside discovered models and voices', async t => {
+  const ui = await setup(t);
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'Bridge speech');
+  await ui.fill('voice-provider-kind', 'tts');
+  await ui.click('voice-location-kind-bridge');
+  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  await ui.fill('voice-location-port', '8770');
+  assert.match(ui.content('voice-provider-warnings'), /Plain HTTP/);
+  await ui.click('voice-provider-save');
+  assert.deepEqual(ui.expectSave('POST', '/voice/providers').location, { kind: 'bridge', bridge_id: voiceFixtureBridge, host: '127.0.0.1', scheme: 'http', port: 8770 });
+  await ui.click('voice-provider-editor-close');
+  await ui.click('voice-provider-edit-vp_added_1');
+  assert.equal(ui.control('voice-location-port').value, '8770');
+  await ui.click('voice-model-discover');
+  assert.ok(ui.control('voice-provider-model').list?.querySelector('option[value="fixture-kokoro"]'));
+  await ui.fill('voice-provider-model', 'fixture-kokoro');
+  assert.ok(ui.control('voice-provider-voice').list?.querySelector('option[value="hf_alpha"]'));
+  await ui.fill('voice-provider-voice', 'a-manual-voice');
+  await ui.fill('voice-location-host', 'speech.lan');
+  await ui.fill('voice-location-scheme', 'https');
+  await ui.click('voice-provider-tls-verify');
+  assert.match(ui.content('voice-provider-warnings'), /TLS verification is off/);
+  await ui.click('voice-provider-save');
+  const body = ui.expectSave('PUT', '/voice/providers/vp_added_1');
+  assert.equal(body.voice, 'a-manual-voice');
+  assert.equal(body.location.host, 'speech.lan');
+  assert.equal(body.location.scheme, 'https');
+  assert.equal(body.tls_verify, false);
+});
+
+uiTest('create and edit a custom URL with ciphertext-only credentials, preserving the binding on a normal edit', async t => {
+  const ui = await setup(t);
+  const secret = 'fixture-header-value-not-for-the-hub';
+  const key = 'fixture-api-key-not-for-the-hub';
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'Custom speech');
+  await ui.click('voice-location-kind-url');
+  await ui.fill('voice-location-url', 'https://voice.example.test');
+  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  await ui.fill('voice-provider-auth-style', 'bearer');
+  await ui.fill('voice-provider-api-key', key);
+  await ui.click('voice-header-add');
+  await ui.fill('voice-header-0-name', 'X-Speech-Token');
+  await ui.click('voice-header-0-secret');
+  assert.equal(ui.control('voice-header-0-value').type, 'password');
+  await ui.fill('voice-header-0-value', secret);
+  await ui.click('voice-header-add');
+  await ui.fill('voice-header-1-name', 'X-Region');
+  await ui.fill('voice-header-1-value', 'local');
+  await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
+  const body = ui.expectSave('POST', '/voice/providers');
+  assert.deepEqual(body.location, { kind: 'url', url: 'https://voice.example.test', run_from_bridge_id: voiceFixtureBridge, allow_plain_http: false });
+  assert.deepEqual(body.headers, [
+    { name: 'X-Speech-Token', value: '', secret: true }, { name: 'X-Region', value: 'local', secret: false },
+  ]);
+  const sealed = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+  assert.deepEqual(Object.keys(sealed).sort(), ['bridge_id', 'sealed', 'version']);
+  assert.match(sealed.sealed, /^vault:v2:/);
+  const operation = JSON.parse(await decryptVaultText(sealed.sealed, ui.keyring));
+  assert.equal(operation.provider_id, 'vp_added_1');
+  assert.equal(operation.bridge_id, voiceFixtureBridge);
+  assert.equal(operation.boot_id, voiceFixtureBoot);
+  assert.equal(operation.version, sealed.version);
+  assert.deepEqual(operation.body, { api_key: key, secret_headers: [{ name: 'X-Speech-Token', value: secret }] });
+
+  await ui.click('voice-provider-editor-close');
+  await ui.click('voice-provider-edit-vp_added_1');
+  assert.equal(ui.control('voice-provider-api-key').value, '');
+  assert.equal(ui.control('voice-header-0-value').disabled, true);
+  await ui.fill('voice-location-url', 'http://voice.example.test:8080');
+  assert.match(ui.content('voice-provider-warnings'), /Plain HTTP/);
+  await ui.click('voice-location-allow-http');
+  await ui.click('voice-provider-save');
+  assert.equal(ui.expectSave('PUT', '/voice/providers/vp_added_1').location.allow_plain_http, true);
+  assert.equal(ui.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/secrets')).length, 1);
+  assert.ok(ui.requests.every(request => !request.body.includes(secret) && !request.body.includes(key)), 'a secret appeared in a Hub request');
+});
+
+uiTest('credential retry reuses the saved provider ID and unmarking a secret discards its value', async t => {
+  const ui = await setup(t);
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'Retry credentials');
+  await ui.click('voice-location-kind-bridge');
+  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  await ui.fill('voice-location-port', '8770');
+  await ui.click('voice-header-add');
+  await ui.fill('voice-header-0-name', 'X-Internal');
+  await ui.click('voice-header-0-secret');
+  await ui.fill('voice-header-0-value', 'discard-me');
+  await ui.click('voice-header-0-secret');
+  assert.equal(ui.control('voice-header-0-value').value, '');
+  await ui.click('voice-header-0-secret');
+  await ui.fill('voice-header-0-value', 'sealed-on-retry');
+  ui.failNextSecret();
+  await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
+  assert.match(ui.content('voice-provider-editor'), /Configuration was saved, but credentials were not replaced/);
+  await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets', 2));
+  assert.match(ui.content('voice-provider-editor'), /Provider saved/);
+  assert.equal(ui.requests.filter(request => request.method === 'POST' && request.path === '/api/v1/voice/providers').length, 1);
+  const writes = ui.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/secrets')).map(request => JSON.parse(request.body));
+  assert.equal(writes.length, 2);
+  assert.notEqual(writes[0].version, writes[1].version);
+  assert.ok(ui.requests.every(request => !request.body.includes('discard-me') && !request.body.includes('sealed-on-retry')));
+});
+
+uiTest('run connection, STT, TTS, and a two-provider round trip against the test API', async t => {
+  const ui = await setup(t, true);
+  await ui.click('voice-test-health');
+  assert.match(ui.content('voice-test-panel'), /Connection passed in 27 ms/);
+  await ui.click('voice-test-stt');
+  assert.match(ui.content('voice-test-transcript'), /Heimdall test transcript/);
+  assert.deepEqual(Buffer.from(ui.expectSave('POST', '/voice/providers/vp_stt/test').audio_b64, 'base64'), Buffer.from(sample));
+  await ui.fill('voice-test-text', 'Say this instead');
+  await ui.click('voice-test-tts');
+  assert.deepEqual(ui.expectSave('POST', '/voice/providers/vp_tts/test'), { op: 'tts', text: 'Say this instead' });
+  assert.match(ui.control<HTMLAudioElement>('voice-test-audio').src, /^blob:/);
+  const checkpoint = ui.requests.length;
+  await ui.click('voice-test-roundtrip');
+  const calls = ui.requests.slice(checkpoint).filter(request => request.path.endsWith('/test'));
+  assert.deepEqual(calls.map(request => [request.path, JSON.parse(request.body).op]), [
+    ['/api/v1/voice/providers/vp_stt/test', 'stt'], ['/api/v1/voice/providers/vp_tts/test', 'tts'],
+  ]);
+  assert.equal(JSON.parse(calls[1].body).text, 'Heimdall test transcript');
+  assert.match(ui.content('voice-test-panel'), /Round trip passed/);
+  ui.failNextTest();
+  await ui.click('voice-test-health');
+  assert.match(ui.content('voice-test-panel'), /provider returned an HTTP error/i);
+  assert.match(ui.content('voice-provider-row-vp_stt'), /Last test failed/);
+});
+
+uiTest('persist the enable toggle, pinned language, per-language voice, and conversation timings together', async t => {
+  const ui = await setup(t, true);
+  await ui.click('voice-profile-enable');
+  await ui.fill('voice-profile-language-mode', 'pinned');
+  await ui.fill('voice-profile-language', 'hi');
+  await ui.fill('voice-profile-voice-id-0', 'hf_beta');
+  await ui.click('voice-profile-timing-summary');
+  await ui.fill('voice-profile-vad-silence', '750');
+  await ui.fill('voice-profile-interrupt', 'queue');
+  await ui.fill('voice-profile-auto-hangup', '15');
+  await ui.click('voice-profile-save');
+  const saved = ui.expectSave('PUT', '/voice/profile');
+  assert.equal(saved.enabled, false);
+  assert.equal(saved.language, 'hi');
+  assert.deepEqual(saved.voice_by_language, { hi: 'hf_beta' });
+  assert.equal(saved.vad.silence_ms, 750);
+  assert.equal(saved.interrupt_policy, 'queue');
+  assert.equal(saved.auto_hangup_min, 15);
+});

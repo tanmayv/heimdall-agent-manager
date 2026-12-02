@@ -1,0 +1,108 @@
+// Optional real Chromium smoke and screenshots using the installed Playwright runner.
+// PLAYWRIGHT_MODULE, CHROMIUM and VOICE_SCREENSHOT_DIR are absolute local paths.
+import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createServer } from 'vite';
+
+const { PLAYWRIGHT_MODULE, CHROMIUM, VOICE_SCREENSHOT_DIR } = process.env;
+assert.ok(PLAYWRIGHT_MODULE && CHROMIUM && VOICE_SCREENSHOT_DIR, 'Set PLAYWRIGHT_MODULE, CHROMIUM and VOICE_SCREENSHOT_DIR');
+const { chromium } = await import(pathToFileURL(PLAYWRIGHT_MODULE).href);
+await mkdir(VOICE_SCREENSHOT_DIR, { recursive: true });
+const fixturePath = '/__voice-fixture';
+const server = await createServer({
+  server: { host: '127.0.0.1', port: 0, hmr: false, open: false },
+  plugins: [{
+    name: 'voice-settings-browser-fixture',
+    configureServer(vite) {
+      vite.middlewares.use(async (req, res, next) => {
+        if (req.url !== fixturePath) return next();
+        const html = await vite.transformIndexHtml(fixturePath,
+          '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voice settings fixture</title><body><div id="root"></div><script type="module" src="/tests/helpers/voiceSettingsBrowser.tsx"></script></body></html>');
+        res.setHeader('Content-Type', 'text/html');
+        res.end(html);
+      });
+    },
+  }],
+});
+let browser;
+try {
+  await server.listen();
+  const address = server.httpServer.address();
+  assert.ok(address && typeof address !== 'string');
+  const url = 'http://127.0.0.1:' + address.port + fixturePath;
+  browser = await chromium.launch({ executablePath: CHROMIUM, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
+  const byId = (page, id) => page.locator('[data-debug-id="' + id + '"]');
+  const wide = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  await wide.goto(url + '#/settings/voice');
+  await byId(wide, 'voice-provider-row-vp_stt').waitFor();
+  await wide.screenshot({ path: join(VOICE_SCREENSHOT_DIR, 'voice-settings-desktop.png') });
+
+  const phone = await browser.newContext({
+    viewport: { width: 390, height: 844 }, screen: { width: 390, height: 844 },
+    isMobile: true, hasTouch: true, permissions: ['microphone'],
+  });
+  const page = await phone.newPage();
+  await page.addInitScript(() => {
+    window.voiceFixtureTracks = [];
+    const media = navigator.mediaDevices;
+    const getUserMedia = media.getUserMedia.bind(media);
+    media.getUserMedia = async options => {
+      const stream = await getUserMedia(options);
+      window.voiceFixtureTracks.push(...stream.getTracks());
+      return stream;
+    };
+  });
+  const pageErrors = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
+  await page.goto(url);
+  await byId(page, 'mobile-nav-item-voice').click();
+  await byId(page, 'voice-provider-row-vp_stt').waitFor();
+  assert.equal(await byId(page, 'voice-settings').count(), 1);
+  assert.equal(await page.evaluate(() => window.voiceFixtureRequests.filter(r => r.method === 'GET' && r.path === '/api/v1/voice/profile').length), 1);
+  await byId(page, 'voice-provider-edit-vp_custom').click();
+  await byId(page, 'voice-location-url').scrollIntoViewIfNeeded();
+  const checkPhoneWidth = () => byId(page, 'voice-settings').evaluate(panel => {
+    const bounds = panel.getBoundingClientRect();
+    const overflow = [...panel.querySelectorAll('button,input,select,textarea,audio')].filter(control => {
+      const box = control.getBoundingClientRect();
+      return box.width > 1 && (box.left < 0 || box.right > innerWidth + 1);
+    });
+    return bounds.width <= innerWidth && panel.scrollWidth <= panel.clientWidth + 1 && overflow.length === 0;
+  });
+  assert.ok(await checkPhoneWidth(), 'voice settings and editor fit a 390px viewport');
+  await byId(page, 'voice-provider-editor-close').click();
+
+  // Capture a full bounded WAV with Chromium’s fake mic. Never use a real mic or engine.
+  await byId(page, 'voice-test-record').click();
+  await page.getByText('Test clip: Recorded clip').or(byId(page, 'voice-test-panel').getByRole('alert')).waitFor({ timeout: 15000 });
+  assert.match(await byId(page, 'voice-test-panel').innerText(), /Test clip: Recorded clip/);
+  await byId(page, 'voice-test-roundtrip').click();
+  await page.getByText('Round trip passed. Play the spoken transcript below.').waitFor();
+  const requests = await page.evaluate(() => window.voiceFixtureRequests.filter(request => request.path.endsWith('/test')));
+  const [stt, tts] = requests.map(request => JSON.parse(request.body));
+  assert.equal(stt.op, 'stt');
+  assert.equal(tts.text, 'Heimdall test transcript');
+  const wav = Buffer.from(stt.audio_b64, 'base64');
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+  assert.ok(wav.readUInt32LE(40) > 0 && wav.readUInt32LE(40) / wav.readUInt32LE(28) <= 10);
+  await page.waitForFunction(() => document.querySelector('[data-debug-id="voice-test-audio"]')?.readyState >= 2);
+  assert.ok(await checkPhoneWidth(), 'voice test and preview fit a 390px viewport');
+  await byId(page, 'voice-test-audio').evaluate(async audio => { await audio.play(); });
+  await byId(page, 'voice-test-audio').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(VOICE_SCREENSHOT_DIR, 'voice-settings-phone.png') });
+  await byId(page, 'voice-test-record').click();
+  await page.getByText('Recording up to 10 seconds…').waitFor();
+  await byId(page, 'voice-settings-back').click();
+  await byId(page, 'mobile-nav-item-voice').waitFor();
+  assert.equal(await byId(page, 'voice-settings').count(), 0);
+  assert.ok(await page.evaluate(() => window.voiceFixtureTracks.length === 2 && window.voiceFixtureTracks.every(track => track.readyState === 'ended')));
+
+  assert.deepEqual(pageErrors, []);
+  console.log('Chromium desktop and phone settings, fake-mic WAV, round trip, playback, microphone cleanup, and screenshots passed.');
+} finally {
+  await browser?.close();
+  await server.close();
+}
