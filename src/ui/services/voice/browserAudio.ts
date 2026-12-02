@@ -1,0 +1,163 @@
+import type { MicVAD } from '@ricky0123/vad-web';
+import { AUDIO_RATE } from './pcm';
+
+export interface CaptureEvents {
+  frame(samples: Float32Array): void;
+  start(): void;
+  end(valid: boolean): void;
+  lost(): void;
+}
+
+export interface Capture {
+  mute(muted: boolean): void;
+  close(): void;
+}
+
+export interface VadSettings { threshold?: number; min_speech_ms?: number; silence_ms?: number }
+
+export async function openCapture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal): Promise<Capture> {
+  let vad: MicVAD | undefined;
+  let stream: MediaStream | undefined;
+  const close = () => {
+    for (const track of stream?.getTracks() ?? []) { track.onended = null; track.stop(); }
+    const current = vad;
+    vad = undefined;
+    stream = undefined;
+    if (current) void current.destroy().catch(() => {});
+  };
+  signal.addEventListener('abort', close, { once: true });
+  try {
+    const { MicVAD } = await import('@ricky0123/vad-web');
+    signal.throwIfAborted();
+    const assets = new URL(import.meta.env.BASE_URL + 'voice-assets/', document.baseURI).href;
+    vad = await MicVAD.new({
+      model: 'v5', baseAssetPath: assets, onnxWASMBasePath: assets, startOnLoad: false,
+      ortConfig: ort => { ort.env.wasm.numThreads = 1; },
+      positiveSpeechThreshold: settings.threshold || 0.55,
+      negativeSpeechThreshold: Math.max(0.05, (settings.threshold || 0.55) - 0.15),
+      minSpeechMs: settings.min_speech_ms || 128,
+      redemptionMs: settings.silence_ms || 500,
+      async getStream() {
+        signal.throwIfAborted();
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+        });
+        if (signal.aborted) { for (const track of stream.getTracks()) track.stop(); signal.throwIfAborted(); }
+        for (const track of stream.getAudioTracks()) track.onended = events.lost;
+        return stream;
+      },
+      onFrameProcessed: (_probability, frame) => events.frame(frame),
+      onSpeechStart: events.start,
+      onSpeechEnd: () => events.end(true),
+      onVADMisfire: () => events.end(false),
+    });
+    signal.throwIfAborted();
+    await vad.start();
+    signal.throwIfAborted();
+    if (!vad || vad.errored || !stream) throw new Error('Microphone capture did not start.');
+    return {
+      mute(muted) { for (const track of stream?.getAudioTracks() ?? []) track.enabled = !muted; },
+      close() { signal.removeEventListener('abort', close); close(); },
+    };
+  } catch (error) {
+    signal.removeEventListener('abort', close);
+    close();
+    throw error;
+  }
+}
+
+export interface CallPlayback {
+  readonly analyser?: AnalyserNode;
+  push(pcm: Uint8Array): void;
+  afterQueued(callback: () => void): void;
+  duck(ducking: boolean): void;
+  clear(): void;
+  close(): void;
+}
+
+export function openPlayback(onPlaying: (playing: boolean) => void): CallPlayback {
+  const context = new AudioContext();
+  const gain = context.createGain();
+  const analyser = context.createAnalyser();
+  analyser.fftSize = 256;
+  gain.connect(analyser).connect(context.destination);
+  const sources = new Set<AudioBufferSourceNode>();
+  const marks = new Set<ReturnType<typeof setTimeout>>();
+  let nextAt = 0;
+  let tail: number | undefined;
+  let disposed = false;
+  // Start/resume inside the explicit call click, before profile/network/media awaits.
+  void context.resume().catch(() => {});
+  function clear() {
+    for (const mark of marks) clearTimeout(mark);
+    marks.clear();
+    for (const source of sources) {
+      source.onended = null;
+      source.stop();
+      source.disconnect();
+    }
+    sources.clear();
+    nextAt = 0;
+    tail = undefined;
+    onPlaying(false);
+  }
+  return {
+    analyser,
+    push(pcm) {
+      if (disposed || !pcm.length) return;
+      const prepend = tail !== undefined ? 1 : 0;
+      const total = pcm.length + prepend;
+      const byte = (i: number) => prepend && i === 0 ? tail! : pcm[i - prepend];
+      const samples = total >> 1;
+      const buffer = samples ? context.createBuffer(1, samples, AUDIO_RATE) : undefined;
+      const channel = buffer?.getChannelData(0);
+      for (let i = 0; channel && i < samples; i++) {
+        const word = byte(i * 2) | (byte(i * 2 + 1) << 8);
+        channel[i] = ((word << 16) >> 16) / 32768;
+      }
+      tail = total % 2 ? byte(total - 1) : undefined;
+      if (!buffer) return;
+      if (nextAt > context.currentTime + 15) { clear(); return; }
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(gain);
+      const empty = sources.size === 0;
+      sources.add(source);
+      nextAt = Math.max(context.currentTime + (empty ? 0.045 : 0.002), nextAt);
+      source.start(nextAt);
+      nextAt += buffer.duration;
+      if (empty) onPlaying(true);
+      source.onended = () => {
+        sources.delete(source);
+        source.disconnect();
+        if (!sources.size) onPlaying(false);
+      };
+    },
+    afterQueued(callback) {
+      const end = nextAt;
+      if (!sources.size) { callback(); return; }
+      // AudioContext time stops when suspended, unlike setTimeout.
+      const check = () => {
+        if (disposed) return;
+        if (context.currentTime >= end) callback();
+        else schedule();
+      };
+      const schedule = () => {
+        const timer = setTimeout(() => { marks.delete(timer); check(); }, Math.max(16, (end - context.currentTime) * 1000));
+        marks.add(timer);
+      };
+      schedule();
+    },
+    duck(on) {
+      gain.gain.setTargetAtTime(on ? 0.12 : 1, context.currentTime, 0.01);
+    },
+    clear,
+    close() {
+      disposed = true;
+      clear();
+      gain.disconnect();
+      analyser.disconnect();
+      void context.close().catch(() => {});
+    },
+  };
+}

@@ -1,5 +1,6 @@
 package http
 
+import "base:runtime"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
@@ -10,6 +11,7 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
+import "core:thread"
 import c "odin_test:contracts"
 import d "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
@@ -17,7 +19,7 @@ import r "odin_test:hub/repository/iface"
 import agent "odin_test:hub/service/agent"
 import auth_svc "odin_test:hub/service/auth"
 import bridge "odin_test:hub/service/bridge"
-import runtime "odin_test:hub/service/bridge_runtime"
+import bridge_runtime "odin_test:hub/service/bridge_runtime"
 import project "odin_test:hub/service/project"
 import voice "odin_test:hub/service/voice"
 import ws "odin_test:lib/ws"
@@ -192,7 +194,7 @@ voice_live_bridge_role :: proc(frame: c.Voice_Live_Frame, stt, tts: bool) -> boo
 	switch control.type {
 	case "voice_codec", "transcript.partial", "transcript.final", "speech.ready", "meter.stt":
 		return stt
-	case "tts.segment", "tts.segment.end", "meter.tts":
+	case "tts.segment", "tts.segment.end", "tts.turn.end", "meter.tts":
 		return tts
 	case "error":
 		return true
@@ -216,7 +218,7 @@ voice_live_send :: proc(h: ^Voice_Handlers, target: string, generation: int, bod
 	bytes, err := json.marshal(body, allocator = context.temp_allocator)
 	if err != nil do return false
 	if generation <= 0 do return false
-	ok, _ := runtime.send_runtime_command_generation(h.bridges, project.Runtime_Command{bridge_id = target, body_json = string(bytes)}, generation)
+	ok, _ := bridge_runtime.send_runtime_command_generation(h.bridges, project.Runtime_Command{bridge_id = target, body_json = string(bytes)}, generation)
 	return ok
 }
 
@@ -229,42 +231,61 @@ voice_live_error :: proc(socket: net.TCP_Socket, err: string) {
 	_ = voice_live_json(socket, c.Voice_Live_Control{type = "error", error = err})
 }
 
-Voice_Live_Wake_Result :: enum { Ready, Start_Failed, Attachment_Lost }
+Voice_Wake_Status :: struct {type, phase, agent, machine, provider, model, error: string}
 
-voice_live_wake :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, inst: ^d.Agent_Instance, socket: net.TCP_Socket, call: voice.Call = {}) -> Voice_Live_Wake_Result {
-	Status :: struct {type, phase, agent, machine, provider, model, error: string}
-	status := Status{type = "voice_status", agent = inst.display_name, provider = inst.provider, model = inst.model}
+voice_live_wake_status :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, inst: ^d.Agent_Instance) -> Voice_Wake_Status {
+	status := Voice_Wake_Status{type = "voice_status", phase = "ready", agent = inst.display_name, provider = inst.provider, model = inst.model}
 	if machine, found, _ := bridge.get_bridge(h.bridge_info, auth, inst.bridge_id); found {
 		status.machine = strings.clone(machine.label if machine.label != "" else machine.machine_hostname, context.temp_allocator)
 		d.bridge_destroy(&machine)
 	}
-	if inst.runtime_status != "running" || inst.startup_status != "ready" {
-		status.phase = "waking"
-		if !voice_live_json(socket, status) do return .Attachment_Lost
-		// Voice is a wake, never a request to relaunch a generation that
-		// another concurrent Start action already brought up.
-		fresh, ok, err := agent.start_instance_confirmed(h.agents, auth, inst.agent_instance_id, .User_Start, relaunch = false)
-		started_here := ok
-		if !ok && (err.code == .Bridge_Busy ||
-			jsonx.extract_string(err.details_json, "code", top_level_only = true, allocator = context.temp_allocator) == "already_running") {
-			fresh, ok = voice_live_join_start(h, auth, inst^, call)
-		}
-		if !ok {
-			status.phase, status.error = "failed", fmt.tprint(err.code)
-			_ = voice_live_json(socket, status)
-			return .Start_Failed
-		}
-		defer d.agent_instance_destroy(&fresh)
-		if started_here do publish_instance_changed(h.event_bus, fresh, "status_changed")
-		status.provider = strings.clone(fresh.provider, context.temp_allocator)
-		status.model = strings.clone(fresh.model, context.temp_allocator)
+	if inst.runtime_status != "running" || inst.startup_status != "ready" do status.phase = "waking"
+	return status
+}
+
+Voice_Wake_Job :: struct {
+	h: ^Voice_Handlers,
+	auth: c.Auth_Context,
+	inst: ^d.Agent_Instance,
+	call: voice.Call,
+	provider, model, error: string,
+	done: bool,
+}
+
+voice_live_start :: proc(raw: rawptr) {
+	job := (^Voice_Wake_Job)(raw)
+	defer sync.atomic_store(&job.done, true)
+	h, auth, inst := job.h, job.auth, job.inst
+	// Voice is a wake, never a request to relaunch a generation that
+	// another concurrent Start action already brought up.
+	fresh, ok, err := agent.start_instance_confirmed(h.agents, auth, inst.agent_instance_id, .User_Start, relaunch = false)
+	started_here := ok
+	if !ok && (err.code == .Bridge_Busy ||
+		jsonx.extract_string(err.details_json, "code", top_level_only = true, allocator = context.temp_allocator) == "already_running") {
+		fresh, ok = voice_live_join_start(h, auth, inst^, job.call)
 	}
-	if call.socket != 0 && !voice.call_event(&h.live.calls, call, .Heartbeat, time.now()) {
-		_ = voice_live_json(socket, c.Voice_Live_Control{type = "voice_device_revoked"})
-		return .Attachment_Lost
+	if !ok {
+		job.error = strings.clone(fmt.tprint(err.code), runtime.heap_allocator())
+		return
 	}
-	status.phase = "ready"
-	return .Ready if voice_live_json(socket, status) else .Attachment_Lost
+	defer d.agent_instance_destroy(&fresh)
+	if started_here do publish_instance_changed(h.event_bus, fresh, "status_changed")
+	job.provider = strings.clone(fresh.provider, runtime.heap_allocator())
+	job.model = strings.clone(fresh.model, runtime.heap_allocator())
+}
+
+voice_live_wake_result :: proc(status: ^Voice_Wake_Status, job: ^Voice_Wake_Job) {
+	if job.error != "" {
+		status.phase, status.error = "failed", job.error
+	} else {
+		status.phase, status.provider, status.model = "ready", job.provider, job.model
+	}
+}
+
+voice_live_wake_job_destroy :: proc(job: ^Voice_Wake_Job) {
+	delete(job.provider, runtime.heap_allocator())
+	delete(job.model, runtime.heap_allocator())
+	delete(job.error, runtime.heap_allocator())
 }
 
 // Join only a generation already admitted by the ordinary Start action.
@@ -340,19 +361,12 @@ voice_call_ws :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) {
 	defer d.agent_instance_destroy(&inst)
 	_, opens, targets, target_err := voice_call_profile(h, auth, call)
 	if target_err.code != .None { write_stream_error(socket, voice_error(req, target_err)); return }
+	opens[0].browser_ogg_opus = query_value(req.query, "ogg_opus") == "1"
 	if !write_user_ws_upgrade_response(socket, user_ws_accept_key(key)) do return
-	switch voice_live_wake(h, auth, &inst, socket, call) {
-	case .Ready:
-		voice_call_relay(h, auth, call, socket, opens, targets)
-	case .Start_Failed:
-		_ = voice.call_event(&h.live.calls, call, .Hangup, time.now())
-	case .Attachment_Lost:
-		// The deferred socket cleanup pauses this attachment if it still
-		// owns audio focus. An already moved or ended call is left alone.
-	}
+	voice_call_relay(h, auth, call, socket, opens, targets, &inst)
 }
 
-voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.Call, socket: net.TCP_Socket, frames: [2]c.Voice_Live_Open, targets: [2]string) {
+voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.Call, socket: net.TCP_Socket, frames: [2]c.Voice_Live_Open, targets: [2]string, inst: ^d.Agent_Instance = nil) {
 	if !voice.call_event(&h.live.calls, call, .Heartbeat, time.now()) {
 		_ = voice_live_json(socket, c.Voice_Live_Control{type = "voice_device_revoked"})
 		return
@@ -380,22 +394,68 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 		sync.mutex_unlock(&h.live.mutex)
 	}
 	opened := [2]bool{}
+	combined := targets[0] == targets[1]
+	tts_index := 0 if combined else 1
+	// Combined attachments open both logical roles but the bridge does not
+	// contact STT until speech.start. Separate STT attachments wait for ready.
+	tts_frame := frames[tts_index]
+	tts_frame.session_id = wire
+	opened[tts_index] = voice_live_send(h, targets[tts_index], io.generations[tts_index], tts_frame)
+	tts_available := opened[tts_index]
+	if !tts_available && !voice_live_json(socket, c.Voice_Live_Control{type = "voice_tts_unavailable"}) do return
+
+	job := Voice_Wake_Job{h = h, auth = auth, inst = inst, call = call}
+	wake_thread: ^thread.Thread
+	defer {
+		if wake_thread != nil {
+			// Revoke audio ownership before waiting for a bounded ordinary launch.
+			voice.call_socket_closed(&h.live.calls, call, time.now())
+			thread.join(wake_thread)
+			thread.destroy(wake_thread)
+		}
+		voice_live_wake_job_destroy(&job)
+	}
+	// Fence speech before releasing retiring audio focus, even during wake.
 	defer for yes, i in opened {
 		if yes do _ = voice_live_send(h, targets[i], io.generations[i], c.Voice_Live_Frame{type = c.VOICE_CLOSE, session_id = wire})
 	}
-	for incoming, i in frames {
-		if i == 1 && targets[0] == targets[1] do break
-		frame := incoming
-		frame.session_id = wire
-		opened[i] = voice_live_send(h, targets[i], io.generations[i], frame)
-		if !opened[i] { voice_live_error(socket, "voice_bridge_unavailable"); return }
+	status: Voice_Wake_Status
+	ready := inst == nil
+	failed_at: time.Time
+	if inst != nil {
+		status = voice_live_wake_status(h, auth, inst)
+		if !voice_live_json(socket, status) do return
+		if status.phase == "waking" {
+			wake_thread = thread.create_and_start_with_data(&job, voice_live_start)
+			if wake_thread == nil {
+				status.phase, status.error = "failed", "launch_unavailable"
+				if !voice_live_json(socket, status) do return
+				failed_at = time.now()
+			}
+		} else { ready = true }
 	}
+	open_stt := proc(h: ^Voice_Handlers, opened: ^[2]bool, frame: c.Voice_Live_Open, wire, target: string, generation: int, combined: bool) -> bool {
+		if combined do return opened[0]
+		request := frame
+		request.session_id = wire
+		opened[0] = voice_live_send(h, target, generation, request)
+		return opened[0]
+	}
+	if ready && !open_stt(h, &opened, frames[0], wire, targets[0], io.generations[0], combined) {
+		voice_live_error(socket, "voice_bridge_unavailable")
+		return
+	}
+
 	reader := bridge_ws_reader_make(socket)
 	defer bridge_ws_reader_destroy(&reader)
 	reader.max_buffer_bytes = 8192
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil do return
-	defer virtual.arena_destroy(&arena)
+	outer_temp := context.temp_allocator
+	defer {
+		context.temp_allocator = outer_temp
+		virtual.arena_destroy(&arena)
+	}
 	context.temp_allocator = virtual.arena_allocator(&arena)
 	next_ping := time.time_add(time.now(), voice.CALL_HEARTBEAT)
 	next_up: u32
@@ -412,8 +472,31 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 				"voice_call_state", voice_call_view(current).state, current.reason, current.counters})
 			return
 		}
-		if project.bridge_runtime_registry_generation(h.bridges, targets[0]) != conn.stt_generation ||
-			project.bridge_runtime_registry_generation(h.bridges, targets[1]) != conn.tts_generation {
+		if wake_thread != nil && sync.atomic_load(&job.done) {
+			thread.join(wake_thread)
+			thread.destroy(wake_thread)
+			wake_thread = nil
+			voice_live_wake_result(&status, &job)
+			if !voice_live_json(socket, status) {
+				if status.phase == "failed" do _ = voice.call_event(&h.live.calls, call, .Hangup, now)
+				return
+			}
+			if status.phase == "failed" {
+				failed_at = now
+			} else {
+				ready = true
+				if !open_stt(h, &opened, frames[0], wire, targets[0], io.generations[0], combined) {
+					voice_live_error(socket, "voice_bridge_unavailable")
+					return
+				}
+			}
+		}
+		if failed_at != {} && (!tts_available || time.diff(failed_at, now) >= 20*time.Second) {
+			_ = voice.call_event(&h.live.calls, call, .Hangup, now)
+			return
+		}
+		if (opened[0] && project.bridge_runtime_registry_generation(h.bridges, targets[0]) != conn.stt_generation) ||
+			(opened[1] && project.bridge_runtime_registry_generation(h.bridges, targets[1]) != conn.tts_generation) {
 			voice_live_error(socket, "voice_bridge_disconnected")
 			return
 		}
@@ -426,6 +509,11 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 			raw, ok := voice_live_dequeue(h, &conn, context.temp_allocator)
 			if !ok { voice_live_error(socket, "voice_backpressure"); return }
 			if raw == "" do break
+			if !ready && tts_available && jsonx.extract_string(raw, "type", top_level_only = true, allocator = context.temp_allocator) == c.VOICE_CLOSE {
+				tts_available = false
+				if !voice_live_json(socket, c.Voice_Live_Control{type = "voice_tts_unavailable"}) do return
+				continue
+			}
 			if !voice_live_down(h, call, socket, &io, raw, now) do return
 		}
 		body, received, reason := bridge_ws_read_frame(&reader, VOICE_RELAY_POLL)
@@ -440,6 +528,7 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 			return
 		}
 		if reader.last_opcode == 2 {
+			if !ready do continue
 			b := transmute([]byte)body
 			if len(b) <= c.VOICE_BROWSER_HEADER_BYTES || len(b) > c.VOICE_BROWSER_HEADER_BYTES + c.VOICE_AUDIO_BYTES || b[0] != c.VOICE_UP_TAG do return
 			seq := u32(b[1])<<24 | u32(b[2])<<16 | u32(b[3])<<8 | u32(b[4])
@@ -453,6 +542,11 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 			data := base64.encode(b[c.VOICE_BROWSER_HEADER_BYTES:], allocator = context.temp_allocator)
 			if !voice_live_send(h, targets[0], io.generations[0], c.Voice_Live_Frame{type = c.VOICE_DATA, session_id = wire, stream = "up", seq = seq, data_b64 = string(data)}) do return
 			continue
+		}
+		if !ready {
+			kind := jsonx.extract_string(body, "type", top_level_only = true, allocator = context.temp_allocator)
+			if kind != "hangup" && kind != "pong" && kind != "ping" &&
+				(!tts_available || (kind != "tts.text" && kind != "tts.cancel")) { continue }
 		}
 		if !voice_live_up(h, call, socket, wire, &io, body, time.now()) {
 			current, present := voice.call_snapshot(&h.live.calls, call.owner, call.id, time.now())
@@ -569,7 +663,7 @@ voice_live_down :: proc(h: ^Voice_Handlers, call: voice.Call, socket: net.TCP_So
 			io.rejected_utterance, io.active_utterance = io.active_utterance, ""
 		}
 		return voice_live_json(socket, control)
-	case "tts.segment", "tts.segment.end":
+	case "tts.segment", "tts.segment.end", "tts.turn.end":
 		return control.turn_seq != io.turn_seq || control.turn_id != io.turn_id || io.turn_cancelled || voice_live_json(socket, control)
 	case "voice_codec", "transcript.partial", "transcript.final", "error":
 		return voice_live_json(socket, control)

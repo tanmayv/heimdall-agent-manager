@@ -103,14 +103,22 @@ within two minutes after device loss. Route changes are not detach events.
 
 The Hub emits `voice_status` with `phase` (`waking`, `ready`, or `failed`),
 `agent`, `machine`, `provider`, `model`, and `error`. These are not chat
-messages. The Hub sends a `ping` every 20 seconds. Respond with
+messages. The TTS attachment opens before the confirmed agent start so the
+browser can send the waking template and hear it while startup is in flight.
+Only TTS and lifecycle controls are admitted before ready. If opening TTS
+fails, the Hub sends `voice_tts_unavailable` and the browser may use local
+speech synthesis for status only. For a failed launch, the browser plays the
+failed status, then sends `hangup`. The Hub also ends an unresponsive failed
+attachment after a bounded grace period. The Hub sends a `ping` every 20 seconds. Respond with
 `{"type":"pong"}`. Three missed heartbeats pause the call. Hang up explicitly
 with `{"type":"hangup"}`. The final state includes request/message counters.
 The call has a two-hour hard cap and uses the profile's silence hangup limit.
 
 The bridge emits `voice_codec` with `codec: "pcm16"` (raw mono 24 kHz
 little-endian) or `"ogg-opus"` (a container per utterance for remote file STT).
-Realtime STT always uses PCM. Open capture with
+Realtime STT always uses PCM. Add `ogg_opus=1` to the attachment URL only
+if the browser can encode Opus. Missing capability selects PCM16 even for
+remote file STT. Open capture with
 `{"type":"speech.start","utterance_id":"u1"}`, send audio, then
 `speech.end` with the same ID (or `speech.discard`). Each binary packet is
 one stream byte (1 uplink, 2 downlink), four big-endian sequence bytes starting
@@ -131,7 +139,10 @@ on the call device, and send `tts.text` with a `turn_id`, `turn_seq`,
 each new turn, starting at 1 on each attachment. Reuse that number for
 all text chunks and cancellation of that turn. Never send reasoning, tools, or output from another conversation.
 The bridge filters speakable text, then emits `tts.segment`, PCM packets, and
-`tts.segment.end`. `tts.cancel` with the same `turn_id` and `turn_seq` stops active and
+`tts.segment.end` with the speakable text for that segment, then
+`tts.turn.end` after all segments of a finalized turn have drained. A device
+can mark an unambiguously matched source-text boundary as heard only after
+playback reaches that segment end. `tts.cancel` with the same `turn_id` and `turn_seq` stops active and
 prefetched speech. Late chunks from an older or cancelled turn are ignored. Discard local playback immediately and use the existing
 agent turn cancellation route for confirmed barge-in.
 

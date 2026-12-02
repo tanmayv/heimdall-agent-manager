@@ -16,6 +16,7 @@ Voice_Live_Open :: struct {
 	session_id: string, // per-attachment ID, not the public call ID
 	stt, tts: Maybe(Voice_Test_Command),
 	language: string,
+	browser_ogg_opus: bool, // optional capability for remote file STT
 	voice_by_language: map[string]string,
 }
 

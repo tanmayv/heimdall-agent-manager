@@ -1,3 +1,5 @@
+import { CallButton, CallStrip } from '../voice/CallControls';
+import { useCallManager, voiceSentId } from '../voice/CallProvider';
 import { FloatingComposerDock, FloatingComposerForm, FloatingComposerCard } from '../chat/FloatingComposerDock';
 import { PlainMessageBody } from '../chat/PlainMessageBody';
 import { pendingMessageDeliveryNotice } from '../../api/messageDelivery';
@@ -826,6 +828,7 @@ export function AgentChatPane({
   const [updateTaskChain, updateChainState] = useUpdateTaskChainMutation();
   const [requestPaneCapture, requestPaneCaptureState] = useRequestPaneCaptureMutation();
   const [sendMessage] = useSendConversationMessageMutation();
+  const callManager = useCallManager();
   const writePolicyChecked = Boolean(conversationId);
   const writePolicyError = convQuery.isError;
   const writeGeneration = Number(conversation?.write_generation || 0);
@@ -853,7 +856,7 @@ export function AgentChatPane({
     setNormalSendBusy(true);
     setError('');
     try {
-      await sendMessage({ conversationId, body: attempt.body, artifactIds: attempt.artifactIds,
+      await sendMessage({ conversationId, body: attempt.body, artifactIds: attempt.artifactIds, voice: attempt.voice,
         writeIntent: { key: attempt.key, generation: writePolicy.generation } }).unwrap();
       attempt.confirm();
       setRecoveredWrite(current => current?.key === attempt.key ? null : current);
@@ -873,14 +876,16 @@ export function AgentChatPane({
     const accountGeneration = getExpectedUserGeneration();
     const vault = selectActiveVaultKey();
     if (!vault) throw new Error('Unlock Vault to send messages.');
-    const outgoing = await prepareChatWriteIntent(account, input.conversationId, input.body, input.artifactIds ?? [], vault);
+    const outgoing = await prepareChatWriteIntent(account, input.conversationId, input.body, input.artifactIds ?? [], vault, input.voice);
     if (getExpectedUserGeneration() !== accountGeneration) throw new Error('The signed-in account changed. Refresh before sending.');
     try {
       const result = await sendMessage({
         ...input,
         body: outgoing.body,
+        voice: outgoing.voice,
         writeIntent: { key: outgoing.key, generation: writePolicy.generation },
       }).unwrap();
+      if (outgoing.voice) callManager?.register(conversationId, outgoing.voice, voiceSentId(result));
       outgoing.confirm();
       setRecoveredWrite(current => current?.key === outgoing.key ? null : current);
       return result;
@@ -2186,12 +2191,15 @@ export function AgentChatPane({
     updateDraft('');
     if (isMobile) textareaRef.current?.blur();
     try {
+      const voiceInput = callManager?.typed(conversationId);
       const result = await sendWithPolicy({
         conversationId,
         body: sendBody,
+        voice: voiceInput,
         artifactIds: attachmentIds,
         ...(submittedQuotes.length ? { quoteTarget: { chainId, coordinatorAgentInstanceId: agentInstanceId, epoch: submittedEpoch } } : {}),
       });
+      if (voiceInput) callManager?.register(conversationId, voiceInput, voiceSentId(result));
       if (submittedQuotes.length && ((reduxStore.getState() as any).composerContext?.epoch !== submittedEpoch || selectActiveVaultKey() !== submittedKey)) return;
       dispatch(consumeComposerQuotes({ target: ownTargetId, ids: submittedQuotes.map(q => q.id), epoch: submittedEpoch }));
       if (!mountedRef.current || routeGeneration.current !== submittedGeneration || currentTargetRef.current !== submittedTarget) {
@@ -3643,6 +3651,10 @@ export function AgentChatPane({
                 </span>
                 <Icon name="chevron-down" size={13} className="shrink-0 text-muted" />
               </button>
+              <CallButton target={{ agentId: agentInstanceId, conversationId, name: isVaultArmored(agentBreadcrumbLabel) ? 'Agent' : agentBreadcrumbLabel,
+                href: buildConversationHash([routeInstanceId]), writeGeneration: writeGeneration || undefined }}
+                disabledReason={writeBlockReason || vaultSendBlocked?.message || (!conversationId ? 'Conversation is unavailable.' :
+                  !acpConversation ? 'Calls require an ACP agent.' : undefined)} />
             </div>
           )}
           {titleError ? (
@@ -3990,6 +4002,7 @@ export function AgentChatPane({
               />
             </div>
           ) : null}
+          {!isAuxSubagent && <CallStrip conversationId={conversationId} />}
           {renderComposer()}
         </FloatingComposerDock>
       </div>

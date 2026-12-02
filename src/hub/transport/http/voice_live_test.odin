@@ -22,6 +22,7 @@ Voice_Wake_Fake :: struct {
 	launches: int,
 	fail: bool,
 	drop_ready: Maybe(net.TCP_Socket),
+	allow_finish: Maybe(net.TCP_Socket),
 	dropped: bool,
 }
 
@@ -33,15 +34,18 @@ voice_wake_fake_result :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeou
 		return "", false, d.domain_error(.Validation_Failed, "expected ordinary confirmed start")
 	}
 	fake.launches += 1
+	if gate, waits := fake.allow_finish.?; waits {
+		gate_byte: [1]byte
+		_, _ = net.recv_tcp(gate, gate_byte[:])
+	}
 	if fake.fail do return "", false, d.domain_error(.Bridge_Timeout, "fake bridge failed to start")
 	row, found, err := r.agent_get_instance(&f.ag_repo, "inst_wake")
 	if !found do return "", false, err
 	defer d.agent_instance_destroy(&row)
-	fresh, ready, mark_err := agent.mark_instance_start_success(&f.ag_svc, {
+	_, ready, mark_err := agent.mark_instance_start_success(&f.ag_svc, {
 		kind = .Instance_Token, user_id = string(f.owner), agent_instance_id = row.agent_instance_id,
 	}, row.run_count)
 	if !ready do return "", false, mark_err
-	defer d.agent_instance_destroy(&fresh)
 	if socket, drop := fake.drop_ready.?; drop {
 		// The upgrade and waking status have already been sent. Make the
 		// ready write fail deterministically before returning a successful start.
@@ -50,6 +54,26 @@ voice_wake_fake_result :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeou
 	return strings.concatenate({`{"ok":true,"command_id":"`, cmd.command_id,
 		`","payload":{"status":"succeeded","result":{"agent_instance_id":"inst_wake","expected_run_count":`,
 		fmt.tprintf("%d", row.run_count), `,"process_pid":41,"runtime_status":"running"}}}`}), true, {}
+}
+
+Voice_Live_Wake_Result :: enum { Ready, Start_Failed, Attachment_Lost }
+
+// Synchronous driver for the isolated launch/status contract tests.
+voice_live_wake :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, inst: ^d.Agent_Instance, socket: net.TCP_Socket, call: voice.Call = {}) -> Voice_Live_Wake_Result {
+	status := voice_live_wake_status(h, auth, inst)
+	if status.phase == "waking" {
+		if !voice_live_json(socket, status) do return .Attachment_Lost
+		job := Voice_Wake_Job{h = h, auth = auth, inst = inst, call = call}
+		defer voice_live_wake_job_destroy(&job)
+		voice_live_start(&job)
+		voice_live_wake_result(&status, &job)
+		if status.phase == "failed" {
+			_ = voice_live_json(socket, status)
+			return .Start_Failed
+		}
+		return .Ready if voice_live_json(socket, status) else .Attachment_Lost
+	}
+	return .Ready if voice_live_json(socket, status) else .Attachment_Lost
 }
 
 voice_wake_scenario :: proc(t: ^testing.T, fixture: ^Coordinator_Wake_Fixture, fail: bool, raced := false) {
@@ -207,13 +231,15 @@ Voice_Relay_Test_Work :: struct {
 	call: voice.Call,
 	socket: net.TCP_Socket,
 	split: bool,
+	inst: ^d.Agent_Instance,
 }
 
 voice_relay_test_work :: proc(raw: rawptr) {
 	w := (^Voice_Relay_Test_Work)(raw)
 	defer voice.call_socket_closed(&w.h.live.calls, w.call, time.now())
 	targets := [2]string{"stt","tts"} if w.split else [2]string{"bridge","bridge"}
-	voice_call_relay(w.h, {}, w.call, w.socket, {{type = c.VOICE_OPEN}, {type = c.VOICE_OPEN}}, targets)
+	auth := c.Auth_Context{kind = .Session, user_id = w.call.owner}
+	voice_call_relay(w.h, auth, w.call, w.socket, {{type = c.VOICE_OPEN}, {type = c.VOICE_OPEN}}, targets, w.inst)
 }
 
 @(test)
@@ -244,7 +270,7 @@ voice_http_relay_revokes_old_device_and_closes_both_directions :: proc(t: ^testi
 	attached, attached_ok := voice.call_attach(&h.live.calls, row.owner, row.id, row.device_id, row.epoch, now)
 	if !testing.expect(t, attached_ok) do return
 
-	work := Voice_Relay_Test_Work{&h, attached, browser.server, false}
+	work := Voice_Relay_Test_Work{h = &h, call = attached, socket = browser.server}
 	worker := thread.create_and_start_with_data(&work, voice_relay_test_work)
 	if !testing.expect(t, worker != nil) do return
 	defer {
@@ -421,4 +447,87 @@ voice_http_split_bridge_roles_refuse_wrong_sender_and_close_both :: proc(t: ^tes
 		defer delete(close)
 		testing.expect(t, closed && strings.contains(close, `"type":"voice_close"`), close)
 	}
+}
+voice_wake_tts_before_launch_scenario :: proc(t: ^testing.T, fixture: ^Coordinator_Wake_Fixture) {
+	f := fixture.f
+	browser, browser_ok := voice_relay_test_pair(t)
+	if !browser_ok do return
+	defer net.close(browser.client)
+	defer net.close(browser.server)
+	speech, speech_ok := voice_relay_test_pair(t)
+	if !speech_ok do return
+	defer net.close(speech.client)
+	defer net.close(speech.server)
+	gate, gate_ok := voice_relay_test_pair(t)
+	if !gate_ok do return
+	defer net.close(gate.client)
+	defer net.close(gate.server)
+	fake := Voice_Wake_Fake{fixture = fixture, fail = true, allow_finish = gate.server}
+	f.ag_svc.bridge_command_sink = {ctx = &fake, send_runtime_command_wait = voice_wake_fake_result}
+	bs := bridge.new_bridge_service(&f.br_repo, &f.clock, &f.ids)
+	auth := c.Auth_Context{kind = .Session, user_id = string(f.owner)}
+	inst, found, _ := agent.get_instance(&f.ag_svc, auth, "inst_wake")
+	if !testing.expect(t, found) do return
+	defer d.agent_instance_destroy(&inst)
+	bridges: project.Bridge_Runtime_Registry
+	defer project.bridge_runtime_registry_destroy(&bridges)
+	if !testing.expect(t, project.bridge_runtime_registry_mark_live(&bridges, "bridge", false, "")) do return
+	project.bridge_runtime_registry_set_command_socket(&bridges, "bridge", speech.server)
+	gen := project.bridge_runtime_registry_generation(&bridges, "bridge")
+	h := Voice_Handlers{agents = &f.ag_svc, bridge_info = &bs, event_bus = f.ah.event_bus, bridges = &bridges}
+	voice.call_registry_init(&h.live.calls)
+	h.live.sockets = make(map[string]^Voice_Live_Socket)
+	defer voice_handlers_destroy(&h)
+	now := time.now()
+	row, _ := voice.call_select(&h.live.calls, {id = "call", owner = auth.user_id, agent_instance_id = inst.agent_instance_id, device_id = "tab"}, {}, now)
+	call, attached := voice.call_attach(&h.live.calls, row.owner, row.id, row.device_id, row.epoch, now)
+	if !testing.expect(t, attached) do return
+	work := Voice_Relay_Test_Work{h = &h, call = call, socket = browser.server, inst = &inst}
+	worker := thread.create_and_start_with_data(&work, voice_relay_test_work)
+	if !testing.expect(t, worker != nil) do return
+	defer {
+		_ = net.shutdown(net.Any_Socket(gate.client), .Both)
+		_ = net.shutdown(net.Any_Socket(browser.client), .Both)
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+	tts, client := bridge_ws_reader_make(speech.client), bridge_ws_reader_make(browser.client)
+	defer bridge_ws_reader_destroy(&tts)
+	defer bridge_ws_reader_destroy(&client)
+	opened, received, _ := bridge_ws_read_frame(&tts, time.Second)
+	defer delete(opened)
+	if !testing.expect(t, received && strings.contains(opened, "voice_open"), opened) do return
+	wire := jsonx.extract_string(opened, "session_id", top_level_only=true, allocator=context.temp_allocator)
+	waking, waking_ok, _ := bridge_ws_read_frame(&client, time.Second)
+	defer delete(waking)
+	if !testing.expect(t, waking_ok && strings.contains(waking, `"phase":"waking"`), waking) do return
+	testing.expect(t, write_ws_text_frame(browser.client, `{"type":"tts.text","turn_id":"status","turn_seq":1,"text":"Waking up.","final":true}`))
+	status, got_status, _ := bridge_ws_read_frame(&tts, time.Second)
+	defer delete(status)
+	if !testing.expect(t, got_status && strings.contains(status, "Waking up."), status) do return
+	audio := fmt.tprintf(`{{"type":"voice_data","session_id":"%s","stream":"down","turn_id":"status","turn_seq":1,"data_b64":"AAABAA=="}}`, wire)
+	voice_live_from_bridge(&h, "bridge", gen, audio)
+	heard, got_audio, _ := bridge_ws_read_frame(&client, time.Second)
+	defer delete(heard)
+	testing.expect(t, got_audio && client.last_opcode == 2 && len(heard) == 9, "status audio reached the browser before launch completed")
+
+	_ = net.shutdown(net.Any_Socket(gate.client), .Send)
+	failed, failed_ok, _ := bridge_ws_read_frame(&client, 2*time.Second)
+	defer delete(failed)
+	if !testing.expect(t, failed_ok && strings.contains(failed, `"phase":"failed"`), failed) do return
+	testing.expect(t, write_ws_text_frame(browser.client, `{"type":"tts.text","turn_id":"failure","turn_seq":2,"text":"Could not start.","final":true}`))
+	failure_tts, failure_tts_ok, _ := bridge_ws_read_frame(&tts, time.Second)
+	defer delete(failure_tts)
+	testing.expect(t, failure_tts_ok && strings.contains(failure_tts, "Could not start."), failure_tts)
+	testing.expect(t, write_ws_text_frame(browser.client, `{"type":"hangup"}`))
+	closing, closing_ok, _ := bridge_ws_read_frame(&tts, time.Second)
+	defer delete(closing)
+	testing.expect(t, closing_ok && strings.contains(closing, "voice_close"), closing)
+	rows, _ := r.content_list_messages(&fixture.content_repo, "chat_wake", f.owner, 10, "")
+	testing.expect_value(t, len(rows), 0)
+}
+
+@(test)
+voice_http_status_audio_runs_before_wake_and_failure_can_finish :: proc(t: ^testing.T) {
+	start_http_run(t, voice_wake_tts_before_launch_scenario)
 }

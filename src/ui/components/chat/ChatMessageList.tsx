@@ -1,3 +1,5 @@
+import { useCallSnapshot } from '../voice/CallProvider';
+import { InterruptedVoiceBody, VoiceBadge } from '../voice/VoiceMessage';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode, RefObject, UIEvent } from 'react';
 import { useSelector } from 'react-redux';
@@ -407,6 +409,18 @@ export default function ChatMessageList({
   pinOriginRef?: RefObject<HTMLElement | null>;
 }) {
   const isMobile = useIsMobile();
+  const { heard } = useCallSnapshot();
+  const storedHeard = useMemo(() => {
+    const offsets = new Map<string, number>();
+    for (const message of messages) {
+      const voice = message.metadata?.voice;
+      if (message.isUser && typeof voice?.interrupted_reply_id === 'string' &&
+          Number.isSafeInteger(voice.heard_until) && voice.heard_until >= 0) {
+        offsets.set(voice.interrupted_reply_id, voice.heard_until);
+      }
+    }
+    return offsets;
+  }, [messages]);
   const isUnlocked = useSelector(selectIsVaultUnlocked);
   const installedKey = useSelector(selectActiveVaultKey);
   const activeKey = isUnlocked ? installedKey : null;
@@ -1252,6 +1266,9 @@ export default function ChatMessageList({
             emptyState || <div className="rounded-2xl border border-dashed border-subtle p-6 text-sm text-faint">{emptyText}</div>
           ) : messages.map((message, index) => {
             const timestamp = formatTimestamp(message.createdUnixMs);
+            const voice = message.metadata?.voice;
+            const heardUntil = !message.isUser ? heard.get(message.messageId) ?? storedHeard.get(message.messageId) : undefined;
+            const interrupted = heardUntil !== undefined || voice?.interrupted === true;
             const delivery = getDeliveryStatus(message);
             const isDivider = message.messageType === 'configuration_change' || message.messageType === 'agent_start_clubbed' || message.messageType === 'agent_start' || (message.messageType === 'system' && (
               !message.body || message.body.toLowerCase().includes('started') || message.body.toLowerCase().includes('ready') || message.body.toLowerCase().includes('restart')
@@ -1279,7 +1296,8 @@ export default function ChatMessageList({
                   {renderMessageTop ? renderMessageTop({ message, index, messages }) : null}
                   <div data-chat-body="" className={`min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere] ${message.isUser ? 'rounded-[15px] border border-subtle bg-surface-raised px-[14px] py-[10px] text-primary' : 'w-full text-primary'}`}>
                     {message.channelQuote && <ChannelQuotePreview quote={message.channelQuote} />}
-                    {renderMessageBody ? renderMessageBody({ message, onReply: reply, reveal }) : <DefaultMessageBody body={message.body} reveal={reveal} />}
+                    {interrupted ? <InterruptedVoiceBody body={message.body} heard={heardUntil} vault={activeKey} /> :
+                      renderMessageBody ? renderMessageBody({ message, onReply: reply, reveal }) : <DefaultMessageBody body={message.body} reveal={reveal} />}
                     <ChatActionCard message={message} conversationId={conversationKey} onReply={reply} onSendFeedback={onSendActionFeedback} />
                     {questionGroup && !message.isUser ? <MultiQuestionForm
                       key={`${conversationKey}-${message.messageId}`} group={questionGroup}
@@ -1320,6 +1338,7 @@ export default function ChatMessageList({
                     <div data-debug-id={`${debugPrefix}-message-actions-${message.messageId}`} data-chat-actions="" data-reply-chrome={replyMotion || undefined}
                       className={`mt-1 flex min-h-11 w-full items-center justify-end gap-1.5 text-[10px] text-faint sm:min-h-8${replyMotion === 'revealing' ? ' reply-chrome-held' : ''}`}>
                       <MessageCopyButton debugId={`${debugPrefix}-message-copy-btn-${message.messageId}`} body={message.body} className={`rounded-full border border-subtle bg-surface/80 shadow-lg${replyMotion === 'settled' ? ' reply-chrome-in' : ''}`} />
+                      {(voice?.source === 'call' || voice?.source === 'typed' || voice?.reply || interrupted) && <VoiceBadge interrupted={interrupted} />}
                       {renderMessageMeta ? renderMessageMeta(message) : null}
                       {timestamp.label ? <time data-debug-id={`${debugPrefix}-message-${message.messageId}-time`} dateTime={timestamp.iso} title={timestamp.iso} className={replyMotion === 'settled' ? 'reply-meta-in' : undefined}>{timestamp.label}</time> : null}
                       {message.isUser && delivery.glyph ? (

@@ -44,7 +44,7 @@ Bridge_Voice_Attachment :: struct {
 	seq, next_segment: u32,
 	start_tick: time.Tick,
 	turn_seq: u64,
-	turn_cancelled: bool,
+	turn_cancelled, turn_final: bool,
 }
 
 Bridge_Voice_File_STT :: struct {
@@ -241,7 +241,8 @@ bridge_voice_provider :: proc(command: c.Voice_Test_Command) -> (p: speech.Provi
 	return
 }
 
-bridge_voice_codec :: proc(stt: c.Voice_Test_Command) -> string {
+bridge_voice_codec :: proc(stt: c.Voice_Test_Command, browser_ogg_opus := false) -> string {
+	if !browser_ogg_opus do return "pcm16"
 	if stt.config.protocol == "openai-realtime-transcription" do return "pcm16"
 	loc := stt.config.location
 	if loc.kind == "app" || (loc.kind == "bridge" && (loc.host == "" || loc.host == "localhost" ||
@@ -271,7 +272,7 @@ bridge_voice_worker :: proc(data: rawptr) {
 	defer delete(entry.language.locked)
 	defer bridge_voice_tts_destroy(entry)
 	if stt, ok := input.stt.?; ok {
-		entry.codec = bridge_voice_codec(stt)
+		entry.codec = bridge_voice_codec(stt, input.browser_ogg_opus)
 		if !bridge_voice_control(entry, {type = "voice_codec", codec = entry.codec}) do return
 	}
 	for !sync.atomic_load(&entry.stop) {
@@ -555,7 +556,10 @@ bridge_voice_tts_text :: proc(entry: ^Bridge_Voice_Attachment, message: c.Voice_
 	new_tail := strings.clone(text)
 	delete(entry.tail)
 	entry.tail = new_tail
-	if message.final do bridge_voice_tts_flush(entry, now, true)
+	if message.final {
+		bridge_voice_tts_flush(entry, now, true)
+		entry.turn_final = !entry.turn_cancelled
+	}
 }
 
 bridge_voice_tts_flush :: proc(entry: ^Bridge_Voice_Attachment, now: time.Duration, final: bool) {
@@ -573,7 +577,7 @@ bridge_voice_tts_select :: proc(entry: ^Bridge_Voice_Attachment, turn: string, s
 	if entry.turn_seq != 0 && !entry.turn_cancelled do bridge_voice_tts_clear(entry)
 	next := strings.clone(turn)
 	delete(entry.turn)
-	entry.turn, entry.turn_seq, entry.turn_cancelled = next, seq, false
+	entry.turn, entry.turn_seq, entry.turn_cancelled, entry.turn_final = next, seq, false, false
 	return true
 }
 
@@ -583,7 +587,7 @@ bridge_voice_tts_cancel :: proc(entry: ^Bridge_Voice_Attachment, turn: string, s
 }
 
 bridge_voice_tts_clear :: proc(entry: ^Bridge_Voice_Attachment) {
-	entry.turn_cancelled = true
+	entry.turn_cancelled, entry.turn_final = true, false
 	for job in entry.jobs do if job != nil && job.turn_seq == entry.turn_seq do speech.cancel(&job.cancel)
 	for group in entry.groups do delete(group)
 	clear(&entry.groups)
@@ -645,7 +649,7 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		if ready {
 			if !cancelled {
 				if err != "" do bridge_voice_error(entry, string(err))
-				if job.started && !bridge_voice_control(entry, {type = "tts.segment.end", turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id}) do return
+				if job.started && !bridge_voice_control(entry, {type = "tts.segment.end", turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id, text = job.text}) do return
 			}
 			thread.join(job.worker)
 			thread.destroy(job.worker)
@@ -672,6 +676,10 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 			return
 		}
 		entry.jobs[i] = job
+	}
+	if entry.turn_final && entry.jobs[0] == nil && entry.jobs[1] == nil && len(entry.groups) == 0 {
+		entry.turn_final = false
+		bridge_voice_required_control(entry, {type = "tts.turn.end", turn_id = entry.turn, turn_seq = entry.turn_seq})
 	}
 }
 

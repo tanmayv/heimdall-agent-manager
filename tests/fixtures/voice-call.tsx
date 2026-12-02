@@ -1,0 +1,287 @@
+import React, { useEffect, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Provider } from 'react-redux';
+import { store } from '../../src/ui/store/store';
+import { CallProvider } from '../../src/ui/components/voice/CallProvider';
+import { CallButton, CallConflictDialog, CallStrip } from '../../src/ui/components/voice/CallControls';
+import ChatMessageList from '../../src/ui/components/chat/ChatMessageList';
+import type { ChatMessage } from '../../src/ui/components/chat/types';
+import { StatusBar } from '../../src/ui/components/shell/statusBar/StatusBar';
+import { STATUS_BAR_MODULES } from '../../src/ui/components/shell/statusBar/modules';
+import { CallManager, type CallEnvironment, type CallFocus, type CallTarget, type VoiceInput } from '../../src/ui/services/voice/CallManager';
+import { openCapture, openPlayback, type CaptureEvents } from '../../src/ui/services/voice/browserAudio';
+import { encodeOggOpus, supportsOggOpus } from '../../src/ui/services/voice/oggOpus';
+import '../../src/ui/styles.css';
+
+const targets: Record<string, CallTarget> = {
+  atlas: { agentId: 'inst_atlas', conversationId: 'chat_atlas', name: 'Atlas', href: '#atlas' },
+  scout: { agentId: 'inst_scout', conversationId: 'chat_scout', name: 'Scout', href: '#scout' },
+};
+const transcripts: Array<{ device: string; body: string; voice?: VoiceInput; id: string }> = [];
+const activity: string[] = [];
+const captions: string[] = [];
+const ducks: boolean[] = [];
+const uplink: number[] = [];
+let calls = 0;
+let focus: CallFocus | undefined;
+let heldTurn: any;
+let goLong = false;
+let capture: CaptureEvents | undefined;
+const sockets = new Map<string, FakeSocket>();
+const frame = new Float32Array(512).fill(0.4);
+
+class FakeSocket {
+  readyState = 0;
+  bufferedAmount = 0;
+  binaryType = 'arraybuffer';
+  onopen: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onmessage: ((event: { data: string | ArrayBuffer }) => void) | null = null;
+  down = 0;
+  constructor(readonly device: string, readonly agent: string, readonly fresh: boolean) {
+    setTimeout(() => {
+      if (this.readyState !== 0) return;
+      this.readyState = 1;
+      this.onopen?.();
+      const name = this.agent === targets.atlas.agentId ? 'Atlas' : 'Scout';
+      if (fresh) this.emit({ type: 'voice_status', phase: 'waking', agent: name, machine: 'Dawnstar', provider: 'Codex', model: 'GPT-6.2' });
+      else this.ready();
+    }, 0);
+  }
+  close() { this.readyState = 3; this.onclose?.(); }
+  emit(value: Record<string, unknown>) { this.onmessage?.({ data: JSON.stringify(value) }); }
+  ready() {
+    this.emit({ type: 'voice_status', phase: 'ready', agent: this.agent === targets.atlas.agentId ? 'Atlas' : 'Scout', machine: 'Dawnstar', provider: 'Codex' });
+    this.emit({ type: 'voice_codec', codec: 'pcm16' });
+  }
+  chunk(event: any, length: number, suffix: string, text: string, end: boolean) {
+    const segment_id = event.turn_id + suffix;
+    const info = { turn_id: event.turn_id, turn_seq: event.turn_seq, segment_id };
+    this.emit({ type: 'tts.segment', ...info });
+    // Send a short synthetic tone to the production Web Audio playback graph.
+    const samples = new Uint8Array(length * 2);
+    const view = new DataView(samples.buffer);
+    for (let i = 0; i < length; i++) {
+      view.setInt16(i * 2, Math.round(Math.sin(i * 2 * Math.PI * 220 / 24000) * Math.sin(i / 1000) * 7500), true);
+    }
+    for (let i = 0; i < samples.length; i += 4096) {
+      const part = samples.subarray(i, i + 4096);
+      const wire = new Uint8Array(5 + part.length);
+      wire[0] = 2;
+      new DataView(wire.buffer).setUint32(1, this.down++);
+      wire.set(part, 5);
+      this.onmessage?.({ data: wire.buffer });
+    }
+    if (end) this.emit({ type: 'tts.segment.end', ...info, text });
+  }
+  speech = '';
+  send(value: string | Uint8Array) {
+    if (typeof value !== 'string') { uplink.push(value.length); return; }
+    const event = JSON.parse(value);
+    activity.push(this.device + ':' + event.type);
+    if (event.type === 'hangup') { focus = undefined; return; }
+    if (event.type === 'speech.start') this.speech = event.utterance_id;
+    if (event.type === 'speech.end' || event.type === 'speech.discard') queueMicrotask(() => {
+      if (event.type === 'speech.end') this.emit({ type: 'transcript.final', utterance_id: this.speech, text: heldTurn ? 'Stop and let me continue' : 'Check the build status' });
+      this.emit({ type: 'speech.ready', utterance_id: this.speech });
+    });
+    if (event.type === 'tts.text' && event.final) queueMicrotask(() => {
+      const status = /^(?:Waking up|Connected|Ready)/.test(event.text);
+      if (status) {
+        captions.push(event.text);
+        this.chunk(event, 640, 'status', event.text, true);
+        this.emit({ type: 'tts.turn.end', turn_seq: event.turn_seq, turn_id: event.turn_id });
+      } else if (goLong) {
+        goLong = false;
+        heldTurn = event;
+        this.chunk(event, 2400, 'first', 'You heard this.', true);
+        this.chunk(event, 48_000, 'second', 'This tail was not heard.', false);
+      } else {
+        this.chunk(event, 14400, 'reply', event.text, true);
+        this.emit({ type: 'tts.turn.end', turn_seq: event.turn_seq, turn_id: event.turn_id });
+      }
+    });
+  }
+}
+
+const initialChat: ChatMessage = {
+  key: 'welcome', messageId: 'welcome', body: 'I can check the build or review the work with you.',
+  isUser: false, createdUnixMs: 0, deliveredUnixMs: 0, readUnixMs: 0, deliveryFailedUnixMs: 0,
+  deliveryError: '', sending: false, authorLabel: 'Atlas',
+};
+const rows: Record<string, ChatMessage[]> = { chat_atlas: [initialChat], chat_scout: [] };
+const listeners = new Set<() => void>();
+function addRow(target: CallTarget, mid: string, body: string, voice: VoiceInput | { reply: boolean; interrupted?: boolean } | undefined, isUser: boolean) {
+  rows[target.conversationId] = [...(rows[target.conversationId] ?? []), { ...initialChat, key: mid, messageId: mid,
+    body, isUser, authorLabel: isUser ? 'You' : target.name, metadata: voice ? { voice } : {} }];
+  for (const listener of listeners) listener();
+}
+
+function makeDevice(device: string) {
+  let manager!: CallManager;
+  async function post(target: CallTarget, body: string, voice?: VoiceInput) {
+    const mid = 'input_' + (transcripts.length + 1);
+    const reply = 'reply_' + (transcripts.length + 1);
+    const response = goLong ? 'You heard this. This tail was not heard.' :
+      voice?.source === 'call' ? 'The build is green.' : 'I will check the logs.';
+    const stream = () => manager.observe({ conversationId: target.conversationId, inputIds: [mid],
+      sealed: response, messageId: reply, turnId: 'turn_' + mid, revision: 1, final: true });
+    transcripts.push({ device, body, voice, id: mid });
+    addRow(target, mid, body, voice, true);
+    if (voice) stream(); // deliberately before POST ack
+    if (goLong) {
+      pendingReply = () => {
+        addRow(target, reply, response, { reply: true, interrupted: true }, false);
+        manager.observe({ conversationId: target.conversationId, inputIds: [mid], messageId: reply, sealed: response, final: true, interrupted: true });
+      };
+    } else {
+      addRow(target, reply, response, voice ? { reply: true } : undefined, false);
+      if (voice) manager.observe({ conversationId: target.conversationId, inputIds: [mid], messageId: reply, sealed: response, final: true });
+    }
+    return mid;
+  }
+  const env: CallEnvironment = {
+    deviceId: device,
+    async acquire(target, action, expected) {
+      if (focus && !action) return { focus, conflict: true };
+      if (focus && expected) {
+        if (focus.session_id !== expected.session_id || focus.epoch !== expected.epoch) return { focus, conflict: true };
+        const previous = sockets.get(focus.device_id);
+        const original = focus;
+        focus = { ...original, agent_instance_id: action === 'move' ? original.agent_instance_id : target.agentId,
+          device_id: device, epoch: original.epoch + 1 };
+        previous?.emit({ type: 'voice_device_revoked' });
+      } else focus = { session_id: 'call_' + ++calls, device_id: device, epoch: 1, agent_instance_id: target.agentId };
+      return { focus, conflict: false };
+    },
+    async connect(selected) {
+      const socket = new FakeSocket(device, selected.agent_instance_id, selected.epoch === 1);
+      sockets.set(device, socket);
+      return socket as unknown as WebSocket;
+    },
+    async capture(events, _settings, signal) {
+      capture = events;
+      activity.push(device + ':capture.open');
+      signal.addEventListener('abort', () => {
+        if (capture === events) capture = undefined;
+        activity.push(device + ':capture.close');
+      }, { once: true });
+      return { close() {}, mute(value) { activity.push(device + ':capture.muted=' + value); } };
+    },
+    playback(playing) {
+      const graph = openPlayback(value => { activity.push(device + ':playing=' + value); playing(value); });
+      return { ...graph, afterQueued(cb) { graph.afterQueued(() => { activity.push(device + ':playback.mark'); cb(); }); },
+        duck(on) { ducks.push(on); graph.duck(on); } };
+    },
+    supportsOpus: async () => false,
+    encodeOpus: async () => [],
+    send: post,
+    async cancel() { activity.push(device + ':cancelAgent'); pendingReply?.(); pendingReply = undefined; },
+    decrypt: async input => input,
+    resolveTarget: async selected => Object.values(targets).find(t => t.agentId === selected.agent_instance_id),
+    speakStatus: () => () => {},
+  };
+  manager = new CallManager(env);
+  return { manager, post };
+}
+let pendingReply: (() => void) | undefined;
+const devices = { desktop: makeDevice('desktop'), laptop: makeDevice('laptop') };
+let evaluateMic: AbortController | undefined;
+Object.assign(window, {
+  fixture: {
+    activity, captions, ducks, uplink, transcripts,
+    ready: (device: keyof typeof devices) => sockets.get(device)?.ready(),
+    idle: () => { for (let i = 0; i < 12; i++) capture?.frame(frame); },
+    speak: () => { capture?.start(); capture?.frame(frame); capture?.end(true); },
+    startBarge: () => { capture?.start(); capture?.frame(frame); },
+    partial: (text: string) => {
+      const socket = focus && sockets.get(focus.device_id);
+      socket?.emit({ type: 'transcript.partial', utterance_id: socket.speech, text });
+    },
+    finishBarge: () => capture?.end(true),
+    longReply: () => { goLong = true; },
+    activeDevice: () => focus?.device_id,
+    async probeSilero() {
+      evaluateMic = new AbortController();
+      const result = await openCapture({ frame() {}, start() {}, end() {}, lost() {} }, {}, evaluateMic.signal);
+      result.close();
+      return true;
+    },
+    async probeOpus() {
+      if (!await supportsOggOpus()) return null;
+      const parts = await encodeOggOpus(Array.from({ length: 12 }, () => frame), new AbortController().signal);
+      const audio = new AudioContext();
+      try {
+        const buffer = await audio.decodeAudioData(await new Blob(parts).arrayBuffer());
+        return { samples: buffer.length, seconds: buffer.duration, pages: parts.length };
+      } finally { await audio.close(); }
+    },
+  },
+});
+
+function Device({ device, visible, route }: { device: keyof typeof devices; visible: boolean; route: string }) {
+  const local = devices[device];
+  const target = targets[route] ?? targets.atlas;
+  const [draft, setDraft] = useState('');
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    const render = () => refresh(n => n + 1);
+    listeners.add(render);
+    return () => { listeners.delete(render); };
+  }, []);
+  return <div hidden={!visible} data-debug-id={device + '-device'} className="h-full min-h-0">
+    <CallProvider manager={local.manager}>
+      <div className="flex h-full flex-col" style={{ height: '100vh' }}>
+        <header className="flex items-center gap-3 border-b border-subtle px-5 py-3">
+          <div className="flex items-center gap-3" data-debug-id="fixture-call-header">
+            <h1 className="font-semibold">{target.name}</h1>
+            <CallButton target={target} />
+          </div>
+          <nav className="ml-auto flex gap-4 text-sm text-muted">
+            <a href="#atlas" data-debug-id="fixture-route-atlas">Atlas</a>
+            <a href="#scout" data-debug-id="fixture-route-scout">Scout</a>
+          </nav>
+        </header>
+        <main className="mx-auto flex min-h-0 w-full flex-1 flex-col p-4" style={{ maxWidth: 840 }}>
+          <ChatMessageList conversationKey={target.conversationId} debugPrefix="fixture"
+            messages={rows[target.conversationId] ?? []} />
+          <CallStrip conversationId={target.conversationId} />
+          <form className="flex items-center gap-2 rounded-xl border border-subtle bg-surface-raised p-2" onSubmit={event => {
+            event.preventDefault();
+            const voice = local.manager.typed(target.conversationId);
+            void local.post(target, draft, voice).then(mid => { if (voice) local.manager.register(target.conversationId, voice, mid); });
+            setDraft('');
+          }}>
+            <input aria-label="Message" className="flex-1 bg-transparent p-2 outline-none" value={draft} onChange={event => setDraft(event.target.value)} />
+            <button className="rounded-md bg-accent px-2 py-1 text-accent-fg">Send</button>
+          </form>
+        </main>
+        <StatusBar compact={false} modules={STATUS_BAR_MODULES} data={{
+          runningInstances: 2, shells: { shells: 0, previews: 0, capped: false },
+          shortcutMode: 'normal', renderVaultToggle: () => null,
+        }} />
+        {visible && <CallConflictDialog />}
+      </div>
+    </CallProvider>
+  </div>;
+}
+
+function App() {
+  const [route, setRoute] = useState(() => location.hash.slice(1) || 'atlas');
+  const [device, setDevice] = useState<keyof typeof devices>('desktop');
+  useEffect(() => {
+    const handler = () => setRoute(location.hash.slice(1) || 'atlas');
+    window.addEventListener('hashchange', handler);
+    return () => window.removeEventListener('hashchange', handler);
+  }, []);
+  return <>
+    <div style={{ position: 'absolute', bottom: 44, right: 12, zIndex: 50 }} className="flex gap-2 text-xs text-muted">
+      <button data-debug-id="fixture-device-desktop" onClick={() => setDevice('desktop')}>Desktop</button>
+      <button data-debug-id="fixture-device-laptop" onClick={() => setDevice('laptop')}>Laptop</button>
+    </div>
+    <Device device="desktop" visible={device === 'desktop'} route={route} />
+    <Device device="laptop" visible={device === 'laptop'} route={route} />
+  </>;
+}
+createRoot(document.getElementById('root')!).render(<Provider store={store}><App /></Provider>);

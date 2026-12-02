@@ -65,13 +65,14 @@ const data = {
 
 test('BAR-2: registry modules declare slot + order and render per compact context', () => {
   const ids = STATUS_BAR_MODULES.map((m) => m.id);
-  assert.deepEqual([...ids].sort(), ['attention', 'instances', 'previews', 'shells', 'shortcut-mode', 'vault']);
+  assert.deepEqual([...ids].sort(), ['attention', 'instances', 'previews', 'shells', 'shortcut-mode', 'vault', 'voice-call']);
   assert.equal(new Set(ids).size, ids.length, 'module ids are unique');
   const left = renderSlot(STATUS_BAR_MODULES, 'left', { compact: false, data });
   const right = renderSlot(STATUS_BAR_MODULES, 'right', { compact: false, data });
   assert.deepEqual(left.map((e) => e.id), ['shortcut-mode'], 'attention renders nothing without data; it took the bridge count\'s slot');
   assert.deepEqual(right.map((e) => e.id), ['instances', 'shells', 'previews', 'vault']);
   assert.deepEqual(renderSlot(STATUS_BAR_MODULES, 'center', { compact: false, data }), []);
+  assert.deepEqual(renderSlot(STATUS_BAR_MODULES, 'center', { compact: false, data: { ...data, voiceCallActive: true } }).map(entry => entry.id), ['voice-call']);
   // Every module is told whether it is compact.
   assert.equal(right[3].node, 'vault:false');
   assert.equal(renderSlot(STATUS_BAR_MODULES, 'right', { compact: true, data })[3].node, 'vault:true');
