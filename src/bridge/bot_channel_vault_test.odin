@@ -59,6 +59,7 @@ test_channel_vault_bounded_ws_round_trip_and_no_log :: proc(t: ^testing.T) {
 	hub_conn := ws.Connection{socket = peer, connected = true}
 	bridge_conn := ws.Connection{socket = server, connected = true}
 	defer {delete(hub_conn.pending_bytes); delete(bridge_conn.pending_bytes)}
+	defer {delete(hub_conn.pending_texts); delete(hub_conn.pending_opcodes); delete(bridge_conn.pending_texts); delete(bridge_conn.pending_opcodes)}
 
 	id := vault.Vault_Id{}
 	id[0] = 12
@@ -98,6 +99,36 @@ test_channel_vault_bounded_ws_round_trip_and_no_log :: proc(t: ^testing.T) {
 	testing.expect_value(t, result, "synthetic authored reply")
 	req.request_id, req.input_message_id = "relay_test_03", "alternate_source"
 	_ = channel_vault_wire_exchange(t, &hub_conn, &bridge_conn, req, now_ms, &key, "invalid_scope")
+	req.request_id, req.operation = "1234567890abcdef1234567890abcdef", contracts.BOT_CHANNEL_ARTIFACT_OPERATION
+	req.provider_event_id = "telegram:fake:95"
+	req.source_proof, req.input_message_id, req.reply_message_id = "", "msg_voice", ""
+	sample := strings.repeat("binary\x00audio", 4000, context.temp_allocator)
+	req.body, _ = base64.encode(transmute([]byte)sample, allocator=context.temp_allocator)
+	defer channelvault.wipe(req.body)
+	req.scope_digest, _ = contracts.bot_channel_vault_scope_digest(req, context.temp_allocator)
+	raw, raw_err := json.marshal(req, allocator=context.temp_allocator)
+	if !testing.expect(t, raw_err==nil) do return
+	defer channelvault.wipe(string(raw))
+	// An artifact request cannot enter the ordinary small-frame handler.
+	bridge_bot_channel_vault_reply(&bridge_conn,string(raw),req.bridge_id,now_ms,&key,req.request_id)
+	received: channelvault.Artifact_Wire
+	defer channelvault.artifact_wire_clear(&received)
+	for offset:=0; offset<len(sample)*2; offset+=channelvault.ARTIFACT_WIRE_BODY_BYTES {
+		frame, opcode, got := ws.poll_frame(&hub_conn)
+		defer {channelvault.wipe(frame); delete(frame)}
+		if !testing.expect(t,got && opcode==0x1) do return
+		complete, ok := channelvault.artifact_wire_accept(&received,frame)
+		if !testing.expect(t,ok) do return
+		if complete do break
+	}
+	reply: contracts.Bot_Channel_Vault_Result
+	if !testing.expect(t, received.used==len(received.body) &&
+	    json.unmarshal(received.body,&reply,allocator=context.temp_allocator)==nil) {return}
+	testing.expect_value(t,reply.request_id,req.request_id)
+	testing.expect_value(t,reply.status,"ok")
+	voice, voice_err := vault.open(reply.body,&key,context.temp_allocator)
+	defer channelvault.wipe(voice)
+	testing.expect(t,voice_err==.Ok && voice==sample,"the segmented wire reply contains a single ordinary binary artifact")
 	testing.expect_value(t, messages.count, 0)
 }
 

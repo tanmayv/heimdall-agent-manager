@@ -202,3 +202,69 @@ test_canonical_telegram_pairing_requires_new_code_and_fences_same_second_updates
 	rows, read_err := iface.content_list_messages(&af.repos.content,a.conversation_id,"alice",10,"")
 	testing.expect(t,read_err.code==.None && len(rows)==2,read_err.message)
 }
+
+@(test)
+test_canonical_telegram_large_voice_keeps_one_sealed_artifact :: proc(t: ^testing.T) {
+	canonical_telegram_voice_cap(t, contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT + 1, true)
+}
+
+@(test)
+test_canonical_telegram_voice_preserves_artifact_limit_and_fallback :: proc(t: ^testing.T) {
+	canonical_telegram_voice_cap(t, contracts.ARTIFACT_MAX_CONTENT_BYTES, true)
+	canonical_telegram_voice_cap(t, contracts.ARTIFACT_MAX_CONTENT_BYTES + 1, false)
+	canonical_telegram_voice_cap(t, channel.TELEGRAM_MEDIA_FETCH_MAX_BYTES + 1, false)
+}
+
+canonical_telegram_voice_cap :: proc(t: ^testing.T, voice_bytes: int, expected_artifact: bool) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	f: Vault_Roundtrip
+	if !testing.expect(t, roundtrip_boot(t, &f)) do return
+	defer activation_fixture_close(&f.fixture)
+	defer vault.keyring_wipe(&f.kr)
+	af := &f.fixture
+	s := &af.pair.service
+	a, err := set_web_activation(s, "alice", true, 0)
+	if !testing.expect(t, err.code == .None, err.message) do return
+	if !make_conversion_binding(t, af, "chb_fresh", "telegram", 1) do return
+	svc := content.Content_Service{content=&af.repos.content, agents=&af.repos.agents, uow_factory=&af.pair.uow, clock=&af.pair.clock, ids=&af.ids}
+	fixture_size := voice_bytes
+	s.adapter.ctx = &fixture_size
+	s.adapter.media_fetch = proc(ctx: rawptr, ref: string, limit: i64, allocator := context.allocator) -> (channel.Fetched_Media, channel.Channel_Error) {
+		voice_bytes := (^int)(ctx)^
+		if ref != "fake-voice" do return {}, {kind=.Invalid_Request}
+		if limit < i64(voice_bytes) do return {}, {kind=.Media_Too_Large}
+		b := make([]byte, voice_bytes, allocator)
+		for &v, i in b do v = byte(i % 251)
+		return {bytes=b, mime=strings.clone("audio/ogg", allocator)}, {}
+	}
+	event := channel.Inbound{kind=.Media, chat_is_private=true, update_key="telegram:1:41",
+		external_chat_id="fake-recipient", external_message_id="77", external_user_id="fake-sender",
+		provider_time=CONVERSION_AT, media={kind=.Voice, file_ref="fake-voice", mime="audio/ogg", size=i64(voice_bytes)}}
+	result, intake_err := accept_canonical_channel_text(s, &svc, "telegram", event)
+	if !testing.expect(t, result.disposition == .Handled && intake_err.code == .None, intake_err.message) do return
+	rows, rows_err := iface.content_list_messages(&af.repos.content, a.conversation_id, "alice", 10, "")
+	if !testing.expect(t, rows_err.code == .None && len(rows) == 1, rows_err.message) do return
+	if !expected_artifact {
+		body, opened := vault.open(rows[0].body, &f.kr)
+		testing.expect(t, opened == .Ok && body == "not transcribed: too large")
+		testing.expect_value(t, rows[0].artifact_ids_json, "[]")
+		return
+	}
+	ids: []string
+	if !testing.expect(t, json.unmarshal_string(rows[0].artifact_ids_json, &ids) == nil && len(ids) == 1,
+		"voice over 16 KiB must still have exactly one original artifact") {return}
+	art, found, art_err := iface.content_get_artifact(&af.repos.content, ids[0])
+	if !testing.expect(t, found && art_err.code == .None && art.mime == "audio/ogg", art_err.message) do return
+	body, opened := vault.open(art.content, &f.kr)
+	if !testing.expect(t, opened == .Ok && len(body) == voice_bytes, "ordinary vault envelope must open to the full recording") do return
+	for v, i in transmute([]byte)body {
+		if v != byte(i % 251) {
+			testing.expect(t, false, "original audio bytes changed")
+			break
+		}
+	}
+}

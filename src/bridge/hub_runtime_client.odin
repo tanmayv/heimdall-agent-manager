@@ -4,6 +4,7 @@ import virtual "core:mem/virtual"
 
 import "base:runtime"
 import "core:crypto"
+import channelvault "odin_test:lib/channelvault"
 import "core:crypto/hash"
 import base64 "core:encoding/base64"
 import "core:encoding/hex"
@@ -784,6 +785,8 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 	// disagree about an in-flight command — the exact state the core invariant forbids.
 	reassemblies := make([dynamic]Hub_Command_Reassembly)
 	defer hub_command_reassemblies_free(&reassemblies)
+	artifact_wire: channelvault.Artifact_Wire
+	defer channelvault.artifact_wire_clear(&artifact_wire)
 	// Send one heartbeat immediately on connect so the hub gets the initial
 	// instance digest without waiting a full cycle.
 	last_heartbeat := bridge_hub_send_connect_heartbeat(conn)
@@ -796,6 +799,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 	bridge_tool_live_drain(conn, true)
 	last_iteration := time.now()
 	for conn.connected && !sync.atomic_load(&bridge_hub_traffic_stopped) {
+		channelvault.artifact_wire_expire(&artifact_wire)
 		now_iteration := time.now()
 		bridge_command_dispatch_observe_loop_delay(time.diff(last_iteration, now_iteration))
 		last_iteration = now_iteration
@@ -809,6 +813,17 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 			if opcode == 0x2 {
 				if !app_streams_hub_binary(transmute([]byte)text) do bridge_hub_handle_binary_frame(conn, transmute([]byte)text)
 				delete(text)
+				continue
+			}
+			if channelvault.artifact_wire_is_frame(text) {
+				complete, valid := channelvault.artifact_wire_accept(&artifact_wire,text)
+				channelvault.wipe(text)
+				delete(text)
+				if !valid {ws.abort(conn); break}
+				if complete {
+					_ = bridge_bot_channel_vault_receive(conn,string(artifact_wire.body),string(artifact_wire.request_id[:]))
+					channelvault.artifact_wire_clear(&artifact_wire)
+				}
 				continue
 			}
 			if bridge_bot_channel_vault_receive(conn, text) {
@@ -4959,7 +4974,7 @@ Bridge_Hello_Wire :: struct {
 // on every hello and on every legacy beat that carries features.
 // heartbeat_metadata_omission tells the hub this Bridge understands the bridge_ready
 // flag of the same name (contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION).
-BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1, contracts.BRIDGE_FEATURE_APP_STREAMS_V1, contracts.BRIDGE_FEATURE_APP_DELETE_V1}
+BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_BOT_CHANNEL_ARTIFACT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1, contracts.BRIDGE_FEATURE_APP_STREAMS_V1, contracts.BRIDGE_FEATURE_APP_DELETE_V1}
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])

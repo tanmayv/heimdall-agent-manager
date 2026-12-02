@@ -3,6 +3,7 @@ package http
 import "base:runtime"
 
 import "core:crypto"
+import channelvault "odin_test:lib/channelvault"
 import "core:crypto/legacy/sha1"
 import base64 "core:encoding/base64"
 import "core:encoding/json"
@@ -2091,6 +2092,8 @@ bridge_ws_runtime_loop :: proc(
 	// buffer needs no lock; it is freed on loop return / disconnect.
 	reassemblies := make([dynamic]Bridge_Chunk_Reassembly)
 	defer bridge_chunk_reassemblies_free(&reassemblies)
+	artifact_wire: channelvault.Artifact_Wire
+	defer channelvault.artifact_wire_clear(&artifact_wire)
 	connection := (^project_service.Bridge_Runtime_Connection)(reader.control_context)
 	last_frame := time.tick_now()
 	next_revalidate := time.tick_add(time.tick_now(), bridge_ws_revalidate_interval)
@@ -2107,6 +2110,7 @@ bridge_ws_runtime_loop :: proc(
 		// The read also wakes EARLY, at the session credential's expiry and at each
 		// revocation re-check, so an idle session is ended on time. An early wake is
 		// not idleness: the 120s idle rule still counts from the last frame.
+		channelvault.artifact_wire_expire(&artifact_wire)
 		wait := BRIDGE_WS_IDLE_DEADLINE - time.tick_since(last_frame)
 		wait = min(wait, max(time.Duration(0), time.tick_diff(time.tick_now(), next_revalidate)))
 		if connection != nil {
@@ -2148,6 +2152,22 @@ bridge_ws_runtime_loop :: proc(
 				reason = .Frame_Rejected
 				metrics.counter_inc(metrics.with(project_service.fleet_metrics.bridge_frames_rejected, "rejected"))
 				return
+			}
+			continue
+		}
+		if channelvault.artifact_wire_is_frame(text) {
+			check := struct {h: ^Bridge_Handlers, connection: ^project_service.Bridge_Runtime_Connection}{h,connection}
+			complete, valid := channelvault.artifact_wire_accept(&artifact_wire,text,&check,proc(ctx: rawptr, id: string) -> bool {
+				c := (^struct {h: ^Bridge_Handlers, connection: ^project_service.Bridge_Runtime_Connection})(ctx)
+				return bridge_runtime_service.bot_channel_artifact_reply_pending(c.h.bridge_runtime_registry,c.connection,id)
+			})
+			channelvault.wipe(text)
+			delete(text)
+			if !valid {
+				channelvault.artifact_wire_clear(&artifact_wire)
+			} else if complete {
+				bridge_ws_process_channel_vault_reply(h,bridge_id,connection_generation,string(artifact_wire.body),string(artifact_wire.request_id[:]))
+				channelvault.artifact_wire_clear(&artifact_wire)
 			}
 			continue
 		}
@@ -2367,8 +2387,9 @@ bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, c
 // The sensitive lane borrows and scrubs the wire. Keep its JSON body out
 // of the generic parser, which materializes a DOM on the reader heap.
 @(private="file")
-bridge_ws_process_channel_vault_reply :: proc(h: ^Bridge_Handlers, bridge_id: string, generation: int, text: string) {
-	if len(text) > contracts.BOT_CHANNEL_VAULT_MAX_FRAME do return
+bridge_ws_process_channel_vault_reply :: proc(h: ^Bridge_Handlers, bridge_id: string, generation: int, text: string, artifact_id: string = "") {
+	max_wire := contracts.BOT_CHANNEL_ARTIFACT_MAX_WIRE if artifact_id!="" else contracts.BOT_CHANNEL_VAULT_MAX_FRAME
+	if len(text)>max_wire do return
 	scratch: virtual.Arena
 	if virtual.arena_init_growing(&scratch) != nil do return
 	defer virtual.arena_destroy(&scratch)
@@ -2376,6 +2397,8 @@ bridge_ws_process_channel_vault_reply :: proc(h: ^Bridge_Handlers, bridge_id: st
 	reply: contracts.Bot_Channel_Vault_Result
 	defer if len(reply.body) > 0 do crypto.zero_explicit(raw_data(reply.body), len(reply.body))
 	if json.unmarshal_string(text, &reply, .JSON, a) == nil {
+		if (reply.operation==contracts.BOT_CHANNEL_ARTIFACT_OPERATION)!=(artifact_id!="") ||
+		   (artifact_id!="" && reply.request_id!=artifact_id) {return}
 		_ = bridge_runtime_service.complete_bot_channel_vault(h.bridge_runtime_registry, bridge_id, generation, reply)
 	}
 }
