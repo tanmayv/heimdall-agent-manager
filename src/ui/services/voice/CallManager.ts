@@ -180,7 +180,7 @@ interface Run {
   work: Promise<void>;
   opus: boolean;
   stop?: StopRequest;
-  posting: Map<string, { interrupted: boolean }>;
+  posting: Map<string, { interrupted: boolean; earlyInputs?: readonly string[] }>;
   retrySpeech?: { speech: Utterance; text: string };
   profile: VoiceProfile;
 }
@@ -672,7 +672,13 @@ export class CallManager {
   private interrupt(r: Run): boolean {
     if (!this.isCurrent(r) || !r.ready || r.wakeFailed) return false;
     const audio = r.turn && !r.turn.status && !r.turn.cancelled && !r.turn.playbackDone ? r.turn : undefined;
-    const pendingInputs = [...r.sent];
+    // A stream can identify the current prompt before its POST returns a
+    // message ID. Only use unmatched observations seen during an outstanding
+    // send, and do not re-arm a turn we already resolved or interrupted.
+    const earlyInputs = [...r.posting.values()].flatMap(post => post.interrupted ? [] : post.earlyInputs ?? []);
+    const pendingInputs = [...new Set([...r.sent, ...earlyInputs])]
+      .filter(input => !r.resolved.has(input) && !r.interrupted.has(input) &&
+        (r.sent.has(input) || r.observed.has(input)));
     const liveInputs = pendingInputs.filter(input => !r.observed.get(input)?.final && !r.finalized.has(input));
     const current = r.observed.get(liveInputs.at(-1) ?? '');
     // A previous reply may still be draining while the next prompt is
@@ -787,8 +793,8 @@ export class CallManager {
     if (voice.source === 'typed' && !post) return;
     r.posting.delete(voice.utterance_id);
     if (!messageId || r.resolved.has(messageId)) return;
-    if (post?.interrupted) {
-      r.interrupted.set(messageId, 0);
+    if (post?.interrupted || r.interrupted.has(messageId)) {
+      if (!r.interrupted.has(messageId)) r.interrupted.set(messageId, 0);
       if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
     } else {
       r.sent.add(messageId);
@@ -847,7 +853,22 @@ export class CallManager {
       }
     }
     const belongsHere = () => event.inputIds.some(input => r.sent.has(input));
-    if (!belongsHere() || r.statusTimer) { this.deferReply(r, event); return; }
+    if (!belongsHere()) {
+      if (event.turnId) {
+        const early = event.inputIds.filter(input => !r.resolved.has(input));
+        if (early.length) for (const post of r.posting.values()) {
+          if (!post.interrupted) post.earlyInputs = early;
+        }
+      } else {
+        // The durable result may be the first terminal event to arrive.
+        for (const input of event.inputIds) {
+          if (r.observed.has(input)) this.noteTurn(r, input, { final: true });
+        }
+      }
+      this.deferReply(r, event);
+      return;
+    }
+    if (r.statusTimer) { this.deferReply(r, event); return; }
     const socket = r.socket;
     r.work = r.work.then(async () => {
       if (!socket || !this.isCurrent(r, socket) || !belongsHere() || r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
