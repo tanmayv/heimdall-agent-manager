@@ -14,6 +14,7 @@ Code: [app_handlers.odin](../src/hub/transport/http/app_handlers.odin), service
 - An agent's instance token acts for its owner, and is recorded as itself (`started_by`, `stopped_by`). A bridge
   credential alone is refused.
 - The only sharing is secret links ([app-links.md](app-links.md)), which only the owner in person can make or end.
+  App deletion and its preview are also limited to the owner in person.
 
 ## Routes
 
@@ -25,6 +26,8 @@ fields named here.
 | `GET /apps[?project_id=]` | list, with status and `update_available` of each environment |
 | `POST /apps` | `{project_id, name, description?, manifest_path, release: {kind: branch\|tag, ref}}`. The slug is that of `.ninjy/apps/<slug>.json`. Makes `prod` and `dev` |
 | `GET`, `PATCH /apps/{app}` | show; change `{name?, description?, release?}` |
+| `GET /apps/{app}/deletion` | preview affected secret references and outstanding machine orders |
+| `DELETE /apps/{app}` | `{confirm, references?, grants?, volumes?}` ([deletion below](#delete-an-app)) |
 | `GET /apps/{app}/versions` | versions, newest number first |
 | `PUT`, `DELETE /apps/{app}/envs/{env}/bindings/{role}` | `{bridge_id}`: the machine of a role |
 | `GET`, `POST .../grants`, `POST .../grants/revoke` | status; `{bridge_id, sealed}`: send or remove a grant |
@@ -72,6 +75,30 @@ says. The Hub passes it on unread and keeps a flag after the bridge accepted it.
 bridge: `granted`, or the code it would refuse with (`grant_missing`, `vault_locked`, `bridge_offline`, ...). A grant or
 removal needs the bridge online. `ham-ctl app grant` and `revoke` do the sealing.
 
+## Delete an app
+
+Deletion stops all app and script runs in both environments, revokes secret links and machine grants, and
+removes all managed volumes, secrets, release snapshots, logs and run history. The project, Git repositories,
+and tracked manifest file are kept. The same slug can be registered again after deletion succeeds. Bridge
+build and checkout caches are not managed by deletion.
+
+1. Read `GET /apps/{app}/deletion`. Review `references` (app id, slug, environment and secret name). Those
+   secrets will be unset in the listed apps. Those apps and their runs stay. Existing processes may still
+   have the old value until stopped. Historical audit entries pointing to the deleted source secret are removed.
+2. Send `DELETE /apps/{app}` using the preview's app id, the exact slug as `confirm`, and the preview's
+   `references` unchanged. A changed list must be reviewed again before deletion can start.
+3. For each preview grant and volume item without `removed: true`, submit an `{id, sealed}` in the corresponding array. Start with
+   the same owner-sealed `app_grant_remove` or `app_volume_delete` document as for individual cleanup. The
+   item's `env_id` is the document's `session_id` and its `bridge_id` identifies the machine. For a volume,
+   include its `name`. The Hub checks the confirmation and the machine verifies the sealed order.
+
+Success is 200 with `{deleted: true}`. If the app is stopping or a machine has not acknowledged cleanup,
+the Hub reports the pending work (409, `app_delete_pending`) and retains the app record. The app is no longer
+startable. Fix the reported problem, get a fresh preview and sealed orders, and repeat the request. An
+offline but enrolled machine must come back online. If a machine was removed or its enrollment revoked, the
+Hub forgets its records without a sealed order and does not claim to erase any data still on that machine.
+A bridge that reports it is too old must be updated before it can remove logs or verify volume deletion. The CLI and app detail dialog handle the preview and sealing.
+
 ## Live updates
 
 After each stored change of an app the Hub sends its owner `resource_changed` with `resource: "app"` and the app's id (empty
@@ -85,7 +112,7 @@ empty while the Hub has no `--app-origin` ([app-gateway.md](app-gateway.md)).
 
 ## ham-ctl
 
-`ham-ctl app list | show | create | update | bind | unbind | grants | grant | revoke | check | versions | start | stop |
+`ham-ctl app list | show | create | update | delete | bind | unbind | grants | grant | revoke | check | versions | start | stop |
 restart | rollback | scripts | run | runs | logs | link | secret | volumes | volume delete`; `ham-ctl app --help` has the flags. Unknown flags are refused.
 
 `run <app> <script> --inputs-file <file.json>` reads one JSON object: a secret is a string, a file input a path or a list of
@@ -95,10 +122,12 @@ taken from the command line.
 `secret set <app> <NAME> --value-file <file>` seals a value here, and `volume delete <app> <name> --confirm <name>` an order for the
 volume's machine. The browser does the same for what the pages send.
 
+`delete <app> --confirm <slug>` prints the dependent app secrets it will unset and seals the machine orders.
+
 `create` checks the manifest locally and sends only its name, its path in the repository and the rule.
 
 ## Limits
 
 - Looks use one machine, the one prod is bound to or granted on. A first fetch of a large repository may take longer than
   a look waits (30 s); the fetch goes on and a later look finds it.
-- Apps cannot be deleted or archived here yet. The log of a failed build is not shown yet.
+- The log of a failed build is not shown yet.

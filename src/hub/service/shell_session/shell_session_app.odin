@@ -25,6 +25,7 @@ App_Target :: struct {
 	app_id:        domain.App_ID,
 	env_id:        domain.App_Env_ID,
 	project_id:    domain.Project_ID,
+	volume_name:   string, // checked against the sealed order for an app-wide delete
 }
 
 App_Process_Start :: struct {
@@ -41,16 +42,34 @@ App_Process_Start :: struct {
 	remote_needs: []contracts.App_Remote_Need_Wire, // needs on another machine; only to a bridge with app_streams_v1
 }
 
+// app_owned_bridge checks durable enrollment only. A disconnected bridge can still be enrolled.
+@(private)
+app_owned_bridge :: proc(svc: ^Shell_Session_Service, target: App_Target) -> (domain.Bridge, domain.Domain_Error) {
+	if svc == nil || svc.repo == nil || svc.bridges == nil do return {}, domain.domain_error(.Internal_Error, "shell session service is not configured")
+	bridge, found, err := iface.bridge_get_bridge(svc.bridges, string(target.bridge_id))
+	if err.code != .None do return {}, err
+	if !found || bridge.owner_user_id != target.owner_user_id || bridge.revoked_at != "" {
+		domain.bridge_destroy(&bridge)
+		return {}, {code = .Not_Found, cause = APP_BRIDGE_MISSING, message = "bridge not found"}
+	}
+	return bridge, {}
+}
+
+app_bridge_enrollment :: proc(svc: ^Shell_Session_Service, target: App_Target) -> domain.Domain_Error {
+	bridge, err := app_owned_bridge(svc, target)
+	if err.code == .None do domain.bridge_destroy(&bridge)
+	return err
+}
+
 // app_bridge_check: the bridge is the owner's, and it knows the app commands. Without the feature
 // nothing is sent, so an old bridge never runs an app as another kind of session. `streams` also
 // asks for app_streams_v1: app_registry and remote needs.
-app_bridge_check :: proc(svc: ^Shell_Session_Service, target: App_Target, streams := false) -> domain.Domain_Error {
-	if svc == nil || svc.repo == nil || svc.bridges == nil do return domain.domain_error(.Internal_Error, "shell session service is not configured")
-	bridge, found, err := iface.bridge_get_bridge(svc.bridges, string(target.bridge_id))
+app_bridge_check :: proc(svc: ^Shell_Session_Service, target: App_Target, streams := false, deletion := false) -> domain.Domain_Error {
+	bridge, err := app_owned_bridge(svc, target)
 	if err.code != .None do return err
 	defer domain.bridge_destroy(&bridge)
-	if !found || bridge.owner_user_id != target.owner_user_id || bridge.revoked_at != "" do return {code = .Not_Found, cause = APP_BRIDGE_MISSING, message = "bridge not found"}
 	if !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_APP_SESSION_V1) do return {code = .Unprocessable_Entity, cause = APP_BRIDGE_TOO_OLD, message = "this bridge is too old to run apps; update it and try again"}
+	if deletion && !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_APP_DELETE_V1) do return {code = .Unprocessable_Entity, cause = APP_BRIDGE_TOO_OLD, message = "update the bridge to finish deleting the app"}
 	if streams && !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_APP_STREAMS_V1) do return {code = .Unprocessable_Entity, cause = APP_BRIDGE_NO_STREAMS, message = "this bridge is too old to reach a service on another machine; update it and try again"}
 	return {}
 }
@@ -267,13 +286,32 @@ app_release :: proc(svc: ^Shell_Session_Service, target: App_Target, wanted: App
 // app_volume_delete passes the owner's sealed order to delete a volume's data on. The Hub is
 // trusted not to have one forged (docs/app-grants.md).
 app_volume_delete :: proc(svc: ^Shell_Session_Service, target: App_Target, sealed: string) -> domain.Domain_Error {
-	if err := app_bridge_check(svc, target); err.code != .None do return err
+	if err := app_bridge_check(svc, target, deletion = target.volume_name != ""); err.code != .None do return err
 	command_id := platform.generate_id(svc.ids, "cmd_app_volume_delete_")
-	body := struct {type, command_id, env_id, sealed: string} {contracts.APP_VOLUME_DELETE_COMMAND, command_id, string(target.env_id), sealed}
+	body := struct {type, command_id, env_id, sealed: string, app_id, name: string `json:",omitempty"`} {
+		contracts.APP_VOLUME_DELETE_COMMAND, command_id, string(target.env_id), sealed, string(target.app_id) if target.volume_name != "" else "", target.volume_name,
+	}
 	reply, sent, err := app_send(svc, target.bridge_id, command_id, body, APP_STATUS_TIMEOUT_MS)
 	if !sent do return err
 	defer delete(reply)
 	if !_json_bool(reply, "ok") do return _bridge_failure(reply, "bridge did not delete the volume", string(target.bridge_id))
+	if target.volume_name != "" && !_json_bool(reply, "target_verified") {
+		return {code = .Unprocessable_Entity, cause = APP_BRIDGE_TOO_OLD, message = "update the bridge to verify the volume deletion"}
+	}
+	return {}
+}
+
+// app_purge_log removes the output of one stopped app process.
+app_purge_log :: proc(svc: ^Shell_Session_Service, target: App_Target, session_id: string) -> domain.Domain_Error {
+	if err := app_bridge_check(svc, target, deletion = true); err.code != .None do return err
+	command_id := platform.generate_id(svc.ids, "cmd_app_purge_log_")
+	body := struct {type, command_id, app_id, env_id, session_id: string} {
+		contracts.APP_PURGE_LOG_COMMAND, command_id, string(target.app_id), string(target.env_id), session_id,
+	}
+	reply, sent, err := app_send(svc, target.bridge_id, command_id, body, APP_PREPARE_TIMEOUT_MS)
+	if !sent do return err
+	defer delete(reply)
+	if !_json_bool(reply, "ok") do return _bridge_failure(reply, "bridge did not remove the run log", string(target.bridge_id))
 	return {}
 }
 

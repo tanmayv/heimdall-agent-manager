@@ -102,7 +102,7 @@ call :: proc(t: ^testing.T, f: ^Fixture, method, target: string, body := "", sta
 
 // Every route of the API; {} in a path is the run.
 ROUTES := [?][2]string {
-	{"GET", "/apps"}, {"POST", "/apps"}, {"GET", "/apps/photos"}, {"PATCH", "/apps/photos"}, {"GET", "/apps/photos/versions"},
+	{"GET", "/apps"}, {"POST", "/apps"}, {"GET", "/apps/photos"}, {"PATCH", "/apps/photos"}, {"GET", "/apps/photos/deletion"}, {"DELETE", "/apps/photos"}, {"GET", "/apps/photos/versions"},
 	{"PUT", "/apps/photos/envs/prod/bindings/web"}, {"DELETE", "/apps/photos/envs/prod/bindings/web"},
 	{"GET", "/apps/photos/envs/prod/grants"}, {"POST", "/apps/photos/envs/prod/grants"}, {"POST", "/apps/photos/envs/prod/grants/revoke"},
 	{"POST", "/apps/photos/envs/prod/check"}, {"GET", "/apps/photos/envs/prod/package"},
@@ -397,4 +397,27 @@ test_apps_api_link_card :: proc(t: ^testing.T) {
 	testing.expect(t, missing.status == 404, missing.body)
 	links := call(t, &f, "GET", "/apps/photos/envs/prod/links")
 	testing.expect(t, links["count"].(json.Float) == 1 && links["links"].(json.Array)[0].(json.Object)["created_by"].(json.Object)["kind"].(json.String) == "user")
+}
+
+@(test)
+test_apps_api_delete_requires_owner_and_slug :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Fixture
+	setup(t, &f)
+	defer teardown(&f)
+	enable(t, &f, string(f.wire.owner))
+	other, _, _ := require_auth_any(&f.wire.auth_svc, {headers = f.other, remote_addr = "127.0.0.1:4444"})
+	enable(t, &f, other.user_id)
+	body := `{"project_id":"prj","name":"Photos","manifest_path":".ninjy/apps/photos.json","release":{"kind":"branch","ref":"main"}}`
+	first := call(t, &f, "POST", "/apps", body, 201)
+	call(t, &f, "DELETE", "/apps/photos", `{"confirm":"wrong"}`, 400)
+	preview := call(t, &f, "GET", "/apps/photos/deletion")
+	testing.expect(t, preview["app_id"].(json.String) == first["app_id"].(json.String))
+	testing.expect_value(t, send(&f, f.other, "DELETE", "/apps/photos", `{"confirm":"photos"}`).status, 404)
+	testing.expect_value(t, send(&f, f.other, "GET", "/apps/photos/deletion").status, 404)
+	testing.expect_value(t, send(&f, f.wire.agent_headers[:], "DELETE", "/apps/photos", `{"confirm":"photos"}`).status, 403)
+	call(t, &f, "DELETE", "/apps/photos", `{"confirm":"photos","references":[],"grants":[],"volumes":[]}`)
+	call(t, &f, "GET", "/apps/photos", "", 404)
+	second := call(t, &f, "POST", "/apps", body, 201)
+	testing.expect(t, second["app_id"].(json.String) != first["app_id"].(json.String), "the same project and manifest can be registered again")
 }

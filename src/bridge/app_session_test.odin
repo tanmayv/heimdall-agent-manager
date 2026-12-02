@@ -945,6 +945,12 @@ test_app_volume_delete :: proc(t: ^testing.T) {
 	testing.expect_value(t, app_volume_delete(&f.gate, &m, "env_s", "db", &kr, boot, now), "grant_bad_seal") // not sealed by a vault device
 	testing.expect_value(t, app_volume_delete(&f.gate, &m, "env_s", "db", nil, boot, now), "vault_locked")
 
+	// An app deletion order for db must not authorize marking a different volume deleted.
+	mismatched := order
+	mismatched.nonce = "app-delete-mismatched-volume"
+	testing.expect_value(t, app_volume_delete(&f.gate, &m, "env_s", seal(t, &kr, mismatched), &kr, boot, now, "app_s", "keep"), "grant_wrong_target")
+	testing.expect(t, os.exists(path) && os.exists(keep))
+
 	// Not while a process uses it, or a start of the environment is under way.
 	add_session(&m, {session_id = "sh_w", kind = .App, status = .Running, app = {app_id = "app_s", env_id = "env_s", run_id = "run_d", process = "web", volumes = "log\ndb\n"}})
 	send(t, &f, &m, &kr, order, "app_volume_in_use")
@@ -1181,4 +1187,31 @@ test_app_script_remote_need_listener :: proc(t: ^testing.T) {
 	bridge_shell_session_update_status(&m, "sh_script_remote", .Exited, 0, true)
 	app_remote_listeners_prune(&m, 0)
 	testing.expect_value(t, app_remote_listener_port("run_app_remote", "web"), 0)
+}
+
+@(test)
+test_app_purge_log_keeps_other_output_and_refuses_live_sessions :: proc(t: ^testing.T) {
+	f := setup(t, "purge-log", `"web":{"run":"./run","role":"web"}`)
+	defer vcs_test_rm(f.dir)
+	m: Bridge_Shell_Session_Map
+	defer map_destroy(&m)
+	body := App_Purge_Log_Wire{app_id = "app_s", env_id = "env_s", session_id = "sh_a"}
+	add_session(&m, {session_id = "sh_a", kind = .App, status = .Running, app = {app_id = "app_s", env_id = "env_s"}})
+	log := bridge_app_join(f.dir, "/sh_a.out")
+	other := bridge_app_join(f.dir, "/sh_b.out")
+	tomb := bridge_app_join(f.dir, "/sh_a.out.reclaimed")
+	for path in ([]string{log, other, tomb}) do testing.expect(t, os.write_entire_file(path, "a") == nil)
+	testing.expect_value(t, app_purge_log(&m, f.dir, body), "app_volume_in_use")
+	testing.expect(t, os.exists(log))
+	bridge_shell_session_update_status(&m, "sh_a", .Exited, 0, true)
+	wrong := body
+	wrong.app_id = "app_other"
+	testing.expect_value(t, app_purge_log(&m, f.dir, wrong), "app_session_mismatch")
+	spec := bridge_app_join(f.dir, "/sh_a.json")
+	testing.expect(t, os.write_entire_file(spec, "{}") == nil)
+	testing.expect_value(t, app_purge_log(&m, f.dir, body), "app_volume_in_use")
+	testing.expect(t, os.remove(spec) == nil)
+	testing.expect_value(t, app_purge_log(&m, f.dir, body), "")
+	testing.expect_value(t, app_purge_log(&m, f.dir, body), "") // lost acknowledgement
+	testing.expect(t, !os.exists(log) && !os.exists(tomb) && os.exists(other))
 }

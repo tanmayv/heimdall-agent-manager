@@ -36,7 +36,7 @@ test_app_authorize_table :: proc(t: ^testing.T) {
 			ok, err := app_authorize(c.who, action, app)
 			want := domain.Error_Code.None
 			switch c.want {
-			case .Owner: if action == .Share && c.who.kind != .Session && c.who.kind != .OIDC do want = .Forbidden
+			case .Owner: if (action == .Share || action == .Delete) && c.who.kind != .Session && c.who.kind != .OIDC do want = .Forbidden
 			case .Not_Found: want = .Not_Found
 			case .Unauthenticated: want = .Unauthenticated
 			}

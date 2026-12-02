@@ -319,6 +319,45 @@ test('a start is followed by a fresh read, and a new link is in the dialog only 
   });
 });
 
+test('app deletion previews dependent secrets, requires the slug, and can retry', async () => {
+  const { AppDetailPage } = await import(`${A}AppDetailPage.tsx`);
+  await rendered(async ({ dom, render, until, $, click, type }) => {
+    const references = [{ app_id: 'app_2', slug: 'reports', env: 'dev', name: 'API_KEY' }];
+    let attempts = 0;
+    const calls = serve({
+      'GET /apps/photos': () => ({ ...app(), deleting: attempts > 0 }), 'GET /apps/app_1/envs/prod/package': PKG,
+      'GET /apps/app_1/versions': { versions: [] }, 'GET /apps/app_1/envs/prod/links': { links: [] },
+      'GET /apps/app_1/deletion': { app_id: 'app_1', slug: 'photos', references,
+        grants: [{ id: 'grant-old', env_id: 'env_p', bridge_id: 'brg_removed', removed: true }],
+        volumes: [{ id: 'volume-old', env_id: 'env_p', bridge_id: 'brg_removed', name: 'data', removed: true }] },
+      'DELETE /apps/app_1': () => ++attempts === 1 ? new Error('Volume db on bridge B is offline. Retry deletion.') : { deleted: true },
+    });
+    await render(React.createElement(AppDetailPage, { appRef: 'photos' }));
+    await until(() => $('apps-delete'), 'Delete action');
+    await click($('apps-delete'));
+    await until(() => dom.window.document.body.textContent.includes('reports (dev) — API_KEY'), 'dependent secret list');
+    assert.match(dom.window.document.body.textContent, /Data on those machines cannot be erased/);
+    const action = () => $('apps-delete-action') as HTMLButtonElement;
+    assert.equal(action().disabled, true);
+    await type($('apps-delete-confirm'), 'Photos');
+    assert.equal(action().disabled, true);
+    assert.equal(attempts, 0);
+    await type($('apps-delete-confirm'), 'photos');
+    assert.equal(action().disabled, false);
+    await click(action());
+    await until(() => dom.window.document.body.textContent.includes('bridge B is offline'), 'retryable machine failure');
+    await until(() => action() && !action().disabled, 'refreshed preview');
+    await until(() => $('apps-delete')?.textContent === 'Resume deletion' && !$('apps-start-app_1'), 'pending app cannot start');
+    await click(action());
+    await until(() => !action() && dom.window.location.hash === '#/apps', 'return to Apps');
+    assert.ok(!calls.some((c) => c.path === '/bridges/brg_removed/public-key'));
+    assert.deepEqual(calls.filter((c) => c.method === 'DELETE').map((c) => c.body), [
+      { confirm: 'photos', references, grants: [], volumes: [] },
+      { confirm: 'photos', references, grants: [], volumes: [] },
+    ]);
+  });
+});
+
 test('typed secrets leave the form when they are used and are in no state', async () => {
   const { ScriptsTab } = await import(`${A}ScriptsTab.tsx`);
   const { SettingsTab } = await import(`${A}SettingsTab.tsx`);

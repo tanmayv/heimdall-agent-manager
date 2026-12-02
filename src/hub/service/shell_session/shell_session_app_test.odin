@@ -348,3 +348,35 @@ test_app_streams_need_the_feature :: proc(t: ^testing.T) {
 	_, ok, err = shell_session_start_app(&f.svc, remote)
 	testing.expect(t, !ok && err.code == .Not_Found && f.sent == 0)
 }
+
+@(test)
+test_app_delete_requires_bridge_that_verifies_target :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Fixture
+	make_fixture(&f)
+	defer shell_session_service_free(&f.svc)
+	target := start_input().target
+	target.volume_name = "db"
+	// Lacking a new feature is not the same as losing enrollment.
+	testing.expect(t, app_bridge_enrollment(&f.svc, target).code == .None)
+	f.bridge.revoked_at = "2026-12-01T00:00:00Z"
+	testing.expect_value(t, app_bridge_enrollment(&f.svc, target).cause, APP_BRIDGE_MISSING)
+	f.bridge.revoked_at = ""
+	other_owner := target
+	other_owner.owner_user_id = "usr_2"
+	testing.expect_value(t, app_bridge_enrollment(&f.svc, other_owner).cause, APP_BRIDGE_MISSING)
+	absent := target
+	absent.bridge_id = "brg_absent"
+	testing.expect_value(t, app_bridge_enrollment(&f.svc, absent).cause, APP_BRIDGE_MISSING)
+	testing.expect_value(t, app_volume_delete(&f.svc, target, "vault:v2:x").cause, APP_BRIDGE_TOO_OLD)
+	testing.expect_value(t, app_purge_log(&f.svc, target, "sh_1").cause, APP_BRIDGE_TOO_OLD)
+	testing.expect_value(t, f.sent, 0)
+	f.bridge.capabilities_json = `{"features":["app_session_v1","app_delete_v1"]}`
+	f.reply = `{"ok":true}`
+	testing.expect_value(t, app_volume_delete(&f.svc, target, "vault:v2:x").cause, APP_BRIDGE_TOO_OLD)
+	f.reply = `{"ok":true,"target_verified":true}`
+	testing.expect(t, app_volume_delete(&f.svc, target, "vault:v2:x").code == .None)
+	testing.expect(t, strings.contains(f.body, `"app_id":"app_1"`) && strings.contains(f.body, `"name":"db"`), f.body)
+	testing.expect(t, app_purge_log(&f.svc, target, "sh_1").code == .None)
+	testing.expect(t, strings.contains(f.body, `"type":"app_purge_log"`) && strings.contains(f.body, `"session_id":"sh_1"`), f.body)
+}

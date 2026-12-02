@@ -1117,6 +1117,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{contracts.APP_STATUS_COMMAND, bridge_hub_handle_app_status},
 	{contracts.APP_RUN_INPUT_COMMAND, bridge_hub_handle_app_run_input},
 	{contracts.APP_VOLUME_DELETE_COMMAND, bridge_hub_handle_app_volume_delete},
+	{contracts.APP_PURGE_LOG_COMMAND, bridge_hub_handle_app_purge_log},
 	{contracts.APP_REGISTRY_COMMAND, bridge_hub_handle_app_registry},
 	{"task_chain_search", bridge_task_chain_search_handle_command},
 	{"context_window_op", bridge_hub_handle_context_window_op},
@@ -4920,7 +4921,7 @@ Bridge_Hello_Wire :: struct {
 // on every hello and on every legacy beat that carries features.
 // heartbeat_metadata_omission tells the hub this Bridge understands the bridge_ready
 // flag of the same name (contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION).
-BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1, contracts.BRIDGE_FEATURE_APP_STREAMS_V1}
+BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1, contracts.BRIDGE_FEATURE_APP_STREAMS_V1, contracts.BRIDGE_FEATURE_APP_DELETE_V1}
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])

@@ -22,6 +22,7 @@ APP_RESULT_FRAMES := [?]string{
 	"app_status_result",
 	"app_run_input_result",
 	"app_volume_delete_result",
+	"app_purge_log_result",
 	"app_registry_result",
 }
 

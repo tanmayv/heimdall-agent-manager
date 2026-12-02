@@ -32,7 +32,7 @@ export interface AppEnv {
   update_available: boolean; run?: AppRun | null; bindings: Array<{ role: string; bridge_id: string }> | null; granted_on: string[] | null;
 }
 export interface App {
-  app_id: string; project_id: string; slug: string; name: string; description: string; state: string; manifest_path: string;
+  app_id: string; project_id: string; slug: string; name: string; description: string; state: string; deleting?: boolean; manifest_path: string;
   release: AppRelease; newest_version?: AppVersion | null; checked_at: string; check_error: string; envs: AppEnv[];
   created_at: string; updated_at: string;
 }

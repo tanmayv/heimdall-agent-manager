@@ -91,7 +91,10 @@ refusal_of :: proc(code: string) -> domain.Domain_Error {
 
 link_error :: proc(w: ^World, bridge: domain.Bridge_ID = "brg_a") -> domain.Domain_Error {
 	if w.offline || w.away[string(bridge)] == "offline" do return domain.domain_error(.Bridge_Offline, "offline")
-	if code := w.away[string(bridge)]; code != "" do return refusal_of(code)
+	if code := w.away[string(bridge)]; code != "" {
+		if code == shells.APP_BRIDGE_MISSING do return {code = .Not_Found, cause = code, message = "bridge not found"}
+		return refusal_of(code)
+	}
 	if w.reconciling do return refusal_of("bridge_reconciling")
 	return {}
 }
@@ -1859,4 +1862,148 @@ test_script_needs_a_process_on_another_machine :: proc(t: ^testing.T) {
 	expect(t, &w, run.run_id, .Stopped)
 	_, refusal = stream_authorize(&w.svc, "alice", "brg_c", app, "api", 2)
 	testing.expect_value(t, refusal, contracts.APP_STREAM_REASON_NOT_IN_RUN)
+}
+
+@(test)
+test_app_delete_retries_machine_work_and_preserves_dependent_app :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	w.svc.machine.grant = proc(ctx: rawptr, target: shells.App_Target, kind, sealed: string) -> domain.Domain_Error {
+		if kind != APP_GRANT_OP_REMOVE || sealed != SEALED_1 do return refusal_of("bad_order")
+		return link_error((^World)(ctx), target.bridge_id)
+	}
+	w.svc.enabled = proc(ctx: rawptr, owner: domain.User_ID) -> bool {return true}
+	link, _, token, link_err := create_link(&w.svc, OWNER, "photos", "prod", 0)
+	ok(t, link_err)
+	w.svc.machine.purge_log = proc(ctx: rawptr, target: shells.App_Target, session_id: string) -> domain.Domain_Error {
+		return link_error((^World)(ctx), target.bridge_id)
+	}
+	consumer, create_err := create_app(&w.svc, OWNER, {project_id = "prj", name = "Reports", manifest_path = ".ninjy/apps/reports.json", release_kind = "branch", release_ref = "main"})
+	ok(t, create_err)
+	_, env, env_err := find_env(&w.svc, OWNER, string(consumer.app_id), "dev")
+	ok(t, env_err)
+	_, secret_err := put_secret(&w.svc, OWNER, "prod", "API_KEY", SEALED_1)
+	ok(t, secret_err)
+	_, secret_err = put_secret_reference(&w.svc, OWNER, env.env_id, "API_KEY", "prod", "API_KEY", SEALED_1)
+	ok(t, secret_err)
+	run := running(t, &w)
+	uow, began, _ := iface.unit_of_work_begin(&w.factory)
+	if !testing.expect(t, began) do return
+	repo := &uow.repos.apps
+	now := platform.clock_now(&w.clock)
+	ok(t, repo.volume_create(repo.ctx, {volume_id = "vol_a", env_id = "prod", owner_user_id = "alice", name = "db", bridge_id = "brg_b", state = .Ready, created_at = now, updated_at = now}))
+	ok(t, repo.binding_set(repo.ctx, {env_id = "prod", owner_user_id = "alice", role = "web", bridge_id = "brg_a", updated_at = now}))
+	ok(t, repo.run_create(repo.ctx, {run_id = "run_consumer", env_id = env.env_id, app_id = consumer.app_id, owner_user_id = "alice", source = .Dev, commit_sha = SHA, status = .Stopped, started_by = {.User, "alice"}, created_at = now, finished_at = now}))
+	source, source_err := repo.secret_get(repo.ctx, "alice", "prod", "API_KEY")
+	ok(t, source_err)
+	ref, ref_err := repo.secret_get(repo.ctx, "alice", env.env_id, "API_KEY")
+	ok(t, ref_err)
+	ok(t, repo.run_secret_add(repo.ctx, {"run_consumer", "alice", "API_KEY", source.secret_id, 1, now}))
+	ok(t, repo.run_secret_add(repo.ctx, {"run_consumer", "alice", "REFERENCE_NAME", ref.secret_id, 1, now}))
+	ok(t, tx_commit(&uow))
+
+	plan, err := preview_delete(&w.svc, OWNER, "photos")
+	ok(t, err)
+	if !testing.expect(t, len(plan.references) == 1 && len(plan.grants) == 2 && len(plan.volumes) == 1) do return
+	testing.expect_value(t, plan.references[0].slug, "reports")
+	input := App_Delete_Input{confirm = "photos"}
+	testing.expect_value(t, delete_app(&w.svc, OWNER, "photos", input).cause, "app_delete_references_changed")
+	input.references = plan.references
+	input.grants = {{plan.grants[0].id, SEALED_1}, {plan.grants[1].id, SEALED_1}}
+	input.volumes = {{plan.volumes[0].id, SEALED_1}}
+	err = delete_app(&w.svc, OWNER, "photos", input)
+	testing.expect(t, err.cause == "app_delete_pending" && strings.contains(err.message, string(run)))
+	_, err = start_app(&w.svc, OWNER, {env_id = "prod", version_id = "v1"})
+	testing.expect_value(t, err.cause, "app_archived")
+	steps(&w, 6)
+
+	w.away["brg_b"] = "offline"
+	err = delete_app(&w.svc, OWNER, "photos", input)
+	testing.expect(t, err.cause == "app_delete_pending" && strings.contains(err.message, "db on brg_b") && strings.contains(err.message, "bridge_offline"), err.message)
+	plan, err = preview_delete(&w.svc, OWNER, "photos")
+	ok(t, err)
+	testing.expect(t, len(plan.grants) == 0 && len(plan.volumes) == 1, "successful revocations are not repeated")
+	testing.expect_value(t, volume_of(t, &w, "db").state, domain.App_Volume_State.Ready)
+	_, err = visit(&w.svc, "label-prod", token)
+	testing.expect_value(t, err.code, domain.Error_Code.Forbidden)
+	links, links_err := list_links(&w.svc, OWNER, "photos", "prod")
+	ok(t, links_err)
+	testing.expect(t, len(links) == 1 && links[0].link.link_id == link.link_id && links[0].state == .Revoked)
+
+	w.away["brg_b"] = ""
+	w.away["brg_a"] = "offline"
+	err = delete_app(&w.svc, OWNER, "photos", input)
+	testing.expect(t, err.cause == "app_delete_pending" && strings.contains(err.message, "Logs still to remove") && strings.contains(err.message, "on brg_a"), err.message)
+	plan, err = preview_delete(&w.svc, OWNER, "photos")
+	ok(t, err)
+	testing.expect_value(t, len(plan.volumes), 0)
+	w.away["brg_a"] = ""
+	ok(t, delete_app(&w.svc, OWNER, "photos", input))
+	_, err = get_app(&w.svc, OWNER, "photos")
+	testing.expect_value(t, err.code, domain.Error_Code.Not_Found)
+	_, _, err = get_run(&w.svc, OWNER, run)
+	testing.expect_value(t, err.code, domain.Error_Code.Not_Found)
+	info := secret_of(t, &w, "API_KEY", env.env_id)
+	testing.expect(t, !info.set && info.version == 2)
+	_, err = get_app(&w.svc, OWNER, "reports")
+	ok(t, err)
+	_, _, err = get_run(&w.svc, OWNER, "run_consumer")
+	ok(t, err)
+	audit, audit_err := list_run_secrets(&w.svc, OWNER, "run_consumer")
+	ok(t, audit_err)
+	testing.expect(t, len(audit) == 1 && audit[0].name == "REFERENCE_NAME" && audit[0].secret_id == ref.secret_id)
+}
+
+@(test)
+test_app_delete_forgets_removed_machine_without_orders :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	w.svc.machine.enrollment = proc(ctx: rawptr, target: shells.App_Target) -> domain.Domain_Error {
+		// Connectivity changes are not enrollment changes.
+		if (^World)(ctx).away[string(target.bridge_id)] == shells.APP_BRIDGE_MISSING do return {code = .Not_Found, cause = shells.APP_BRIDGE_MISSING}
+		return {}
+	}
+	// A call to the transport would fail the test: the removed machine cannot accept
+	// an order or acknowledge a purge of the dispatched run's output.
+	w.svc.machine.grant = proc(ctx: rawptr, target: shells.App_Target, kind, sealed: string) -> domain.Domain_Error {return refusal_of("unexpected_call")}
+	w.svc.machine.delete_volume = proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error {return refusal_of("unexpected_call")}
+	w.svc.machine.purge_log = proc(ctx: rawptr, target: shells.App_Target, session_id: string) -> domain.Domain_Error {return refusal_of("unexpected_call")}
+	run := running(t, &w)
+	testing.expect(t, process(&w, run, "api").generation > 0)
+	uow, began, _ := iface.unit_of_work_begin(&w.factory)
+	if !testing.expect(t, began) do return
+	repo := &uow.repos.apps
+	now := platform.clock_now(&w.clock)
+	ok(t, repo.volume_create(repo.ctx, {volume_id = "vol_removed", env_id = "prod", owner_user_id = "alice", name = "db", bridge_id = "brg_a", state = .Ready, created_at = now, updated_at = now}))
+	ok(t, tx_commit(&uow))
+
+	w.away["brg_a"] = "offline"
+	plan, err := preview_delete(&w.svc, OWNER, "photos")
+	ok(t, err)
+	if !testing.expect(t, len(plan.grants) == 2 && len(plan.volumes) == 1) do return
+	testing.expect(t, !plan.grants[0].removed && !plan.grants[1].removed && !plan.volumes[0].removed)
+
+	input := App_Delete_Input{confirm = "photos"}
+	err = delete_app(&w.svc, OWNER, "photos", input)
+	testing.expect(t, err.cause == "app_delete_pending")
+	steps(&w, 3)
+	err = delete_app(&w.svc, OWNER, "photos", input)
+	testing.expect(t, err.cause == "app_delete_pending", "offline alone does not abandon the run or its records")
+
+	testing.expect(t, sqlite.exec(&w.conn, "DELETE FROM bridges WHERE bridge_id='brg_a';"))
+	w.away["brg_a"] = shells.APP_BRIDGE_MISSING
+	plan, err = preview_delete(&w.svc, OWNER, "photos")
+	ok(t, err)
+	if !testing.expect(t, len(plan.grants) == 2 && len(plan.volumes) == 1) do return
+	testing.expect(t, plan.grants[0].removed && plan.grants[1].removed && plan.volumes[0].removed)
+	steps(&w, 4)
+	ok(t, delete_app(&w.svc, OWNER, "photos", input))
+	_, err = get_app(&w.svc, OWNER, "photos")
+	testing.expect_value(t, err.code, domain.Error_Code.Not_Found)
+	_, _, err = get_run(&w.svc, OWNER, run)
+	testing.expect_value(t, err.code, domain.Error_Code.Not_Found)
 }

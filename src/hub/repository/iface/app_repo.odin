@@ -8,7 +8,15 @@ import domain "odin_test:hub/domain"
 //
 // Reads return caller-owned rows (domain.*_destroy, domain.app_rows_destroy).
 // There is deliberately no app, env or volume row delete. Volumes are only marked deleted.
+App_Delete_Reference :: struct {
+	app_id, slug, env, name: string,
+}
+
 App_Repository :: struct {
+	delete_references: proc(ctx: rawptr, owner: domain.User_ID, id: domain.App_ID) -> ([]App_Delete_Reference, domain.Domain_Error),
+	delete_runs: proc(ctx: rawptr, owner: domain.User_ID, id: domain.App_ID) -> ([]domain.App_Run, domain.Domain_Error),
+	delete_app: proc(ctx: rawptr, owner: domain.User_ID, id: domain.App_ID, actor: domain.App_Actor, now: string) -> domain.Domain_Error,
+
 	ctx: rawptr,
 
 	// The project must belong to the same owner. A taken slug is Conflict.

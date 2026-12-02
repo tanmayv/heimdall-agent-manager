@@ -40,6 +40,7 @@ scope_open :: proc(svc: ^Service, auth: contracts.Auth_Context, action: Action, 
 	// A missing row leaves an empty app, which authorize answers like a foreign one.
 	_, err = app_authorize(auth, action, s.app)
 	if err.code != .None do return
+	if action == .Configure && s.app.deleting do return s, app_delete_locked()
 	s.actor, _ = app_actor(auth)
 	s.open, err = open_runs(s.repo, env_id)
 	return

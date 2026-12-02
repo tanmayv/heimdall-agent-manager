@@ -12,6 +12,7 @@ new_app_repository :: proc(impl: ^App_Repo_SQLite, conn: ^Conn) -> iface.App_Rep
 	impl.conn = conn
 	return {
 		ctx = impl,
+		delete_references = app_delete_references, delete_runs = app_delete_runs, delete_app = app_delete_rows,
 		create = app_create, get = app_get, get_by_slug = app_get_by_slug, list = app_list, list_unchecked = app_list_unchecked, update = app_update,
 		env_create = app_env_create, env_get = app_env_get, env_by_label_unchecked = app_env_by_label_unchecked, env_list = app_env_list, env_set_desired = app_env_set_desired,
 		binding_set = app_binding_set, binding_list = app_binding_list, binding_remove = app_binding_remove,
@@ -176,7 +177,7 @@ app_column_exit :: proc(stmt: sqlite3_stmt, index: int) -> Maybe(int) {
 
 // ── Apps ──
 
-APP_COLUMNS :: "app_id,owner_user_id,project_id,slug,name,description,state,manifest_path,release_kind,release_ref,created_at,updated_at,newest_version_id,checked_at,check_error"
+APP_COLUMNS :: "app_id,owner_user_id,project_id,slug,name,description,state,manifest_path,release_kind,release_ref,created_at,updated_at,newest_version_id,checked_at,check_error,deleting"
 
 app_read :: proc(stmt: sqlite3_stmt) -> (row: domain.App, ok: bool) {
 	row = {
@@ -185,6 +186,7 @@ app_read :: proc(stmt: sqlite3_stmt) -> (row: domain.App, ok: bool) {
 		description = column_text(stmt, 5), manifest_path = column_text(stmt, 7), release_ref = column_text(stmt, 9),
 		created_at = column_text(stmt, 10), updated_at = column_text(stmt, 11),
 		newest_version_id = domain.App_Version_ID(column_text(stmt, 12)), checked_at = column_text(stmt, 13), check_error = column_text(stmt, 14),
+		deleting = app_column_int(stmt, 15) != 0,
 	}
 	row.state = domain.app_enum_parse(domain.APP_STATE_NAMES, column_text_unowned(stmt, 6)) or_return
 	row.release_kind = domain.app_enum_parse(domain.APP_RELEASE_KIND_NAMES, column_text_unowned(stmt, 8)) or_return
@@ -195,11 +197,11 @@ app_create :: proc(ctx: rawptr, app: domain.App) -> domain.Domain_Error {
 	if err := domain.validate_app(app); err.code != .None do return err
 	if err := app_require(ctx, "SELECT 1 FROM projects WHERE project_id=? AND owner_user_id=?;", string(app.project_id), string(app.owner_user_id)); err.code != .None do return err
 	_, err := app_exec(ctx,
-		"INSERT INTO apps(" + APP_COLUMNS + ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
+		"INSERT INTO apps(" + APP_COLUMNS + ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
 		string(app.app_id), string(app.owner_user_id), string(app.project_id), app.slug, app.name, app.description,
 		domain.APP_STATE_NAMES[app.state], app.manifest_path,
 		domain.APP_RELEASE_KIND_NAMES[app.release_kind], app.release_ref, app.created_at, app.updated_at,
-		string(app.newest_version_id), app.checked_at, app.check_error)
+		string(app.newest_version_id), app.checked_at, app.check_error, app.deleting)
 	return err
 }
 
@@ -226,10 +228,10 @@ app_list :: proc(ctx: rawptr, owner: domain.User_ID, project_id: domain.Project_
 app_update :: proc(ctx: rawptr, app: domain.App) -> domain.Domain_Error {
 	if err := domain.validate_app(app); err.code != .None do return err
 	return app_exec_one(ctx,
-		"UPDATE apps SET slug=?,name=?,description=?,state=?,manifest_path=?,release_kind=?,release_ref=?,updated_at=?,newest_version_id=?,checked_at=?,check_error=? WHERE app_id=? AND owner_user_id=?;",
+		"UPDATE apps SET slug=?,name=?,description=?,state=?,manifest_path=?,release_kind=?,release_ref=?,updated_at=?,newest_version_id=?,checked_at=?,check_error=?,deleting=? WHERE app_id=? AND owner_user_id=?;",
 		app.slug, app.name, app.description, domain.APP_STATE_NAMES[app.state], app.manifest_path,
 		domain.APP_RELEASE_KIND_NAMES[app.release_kind], app.release_ref, app.updated_at,
-		string(app.newest_version_id), app.checked_at, app.check_error, string(app.app_id), string(app.owner_user_id))
+		string(app.newest_version_id), app.checked_at, app.check_error, app.deleting, string(app.app_id), string(app.owner_user_id))
 }
 
 app_list_unchecked :: proc(ctx: rawptr, before: string, limit: int) -> ([]domain.App, domain.Domain_Error) {
@@ -329,7 +331,13 @@ app_grant_flag_read :: proc(stmt: sqlite3_stmt) -> (row: domain.App_Grant_Flag, 
 
 app_grant_set :: proc(ctx: rawptr, flag: domain.App_Grant_Flag, granted: bool) -> domain.Domain_Error {
 	if err := app_require_env(ctx, flag.owner_user_id, flag.env_id); err.code != .None do return err
-	if err := app_require_bridge(ctx, flag.owner_user_id, flag.bridge_id); err.code != .None do return err
+	if err := app_require_bridge(ctx, flag.owner_user_id, flag.bridge_id); err.code != .None {
+		if granted || err.code != .Not_Found do return err
+		// The enrollment may be gone while its grant flag remains. The caller can
+		// forget a flag belonging to its own environment, never add a new one here.
+		if existing := app_require(ctx, "SELECT 1 FROM app_grants WHERE env_id=? AND bridge_id=? AND owner_user_id=?;",
+			string(flag.env_id), string(flag.bridge_id), string(flag.owner_user_id)); existing.code != .None do return existing
+	}
 	err: domain.Domain_Error
 	if granted {
 		_, err = app_exec(ctx,

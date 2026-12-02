@@ -11,6 +11,7 @@ BRIDGE_FEATURE_APP_SESSION_V1 :: "app_session_v1"
 // loopback listener for each need that runs on another machine (docs/app-runs.md). The Hub sends
 // neither to a bridge without it.
 BRIDGE_FEATURE_APP_STREAMS_V1 :: "app_streams_v1"
+BRIDGE_FEATURE_APP_DELETE_V1 :: "app_delete_v1" // verified volume targets and physical log removal
 
 APP_GRANT_OP_COMMAND :: "app_grant_op"
 APP_RELEASE_COMMAND :: "app_release"
@@ -20,6 +21,7 @@ APP_START_COMMAND :: "app_start"
 APP_STATUS_COMMAND :: "app_status"
 APP_RUN_INPUT_COMMAND :: "app_run_input"
 APP_VOLUME_DELETE_COMMAND :: "app_volume_delete"
+APP_PURGE_LOG_COMMAND :: "app_purge_log"
 APP_REGISTRY_COMMAND :: "app_registry"
 
 // App_Registry_Entry_Wire is one service of a run in app_registry: where it runs and whether it is
