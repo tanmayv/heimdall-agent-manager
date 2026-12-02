@@ -73,12 +73,14 @@ try {
         interrupt_policy: scenario === 'legacy-queue-profile' ? 'queue' : 'cancel',
       } : [] } });
     });
-    await page.goto(origin + '/tests/fixtures/voice-call.html?mobile=' + scenario, { waitUntil: 'commit' });
+    await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.fallback() : route.abort());
+    await page.goto(origin + '/tests/fixtures/voice-call.html?mobile=' + scenario);
     const q = id => page.locator('[data-debug-id="' + id + '"]:visible').first();
     const phase = text => q('voice-call-phase').getByText(text, { exact: true }).waitFor();
     const waitActivity = (name, count = 1) => page.waitForFunction(([name, count]) =>
       window.fixture.activity.filter(event => event === name).length === count, [name, count]);
-    await page.waitForFunction(() => document.querySelector('[data-debug-id="conversation-call-btn"]')?.getAttribute('aria-disabled') === 'false');
+    await page.locator('[data-debug-id="conversation-call-btn"][aria-disabled="false"]:visible').waitFor()
+      .catch(error => { throw new Error('Call fixture did not initialize: ' + errors.join('; '), { cause: error }); });
     assert.equal(await page.locator('audio').count(), 0);
     assert.deepEqual(await page.evaluate(() => window.wakeEvents), []);
     await q('conversation-call-btn').tap();

@@ -141,7 +141,7 @@ try {
   }, beforeMute);
   assert.ok(await idleWaveform(), 'resizes and repaints even without a viewport resize');
   await q('voice-call-mute-btn').click();
-  await page.setViewportSize({ width: 1024, height: 700 });
+  await page.setViewportSize({ width, height: compact ? 844 : 900 });
   await evaluate(() => window.fixture.idle());
   assert.equal(await evaluate(() => window.fixture.uplink.length), 0);
   await evaluate(() => window.fixture.speak());
