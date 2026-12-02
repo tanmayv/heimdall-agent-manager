@@ -55,7 +55,7 @@ interface Conflict { target: CallTarget; focus: CallFocus }
 export interface CallSnapshot {
   active?: Active;
   conflict?: Conflict;
-  error?: { target: CallTarget; text: string };
+  error?: { target: CallTarget; text: string; retrySpeech?: boolean };
   heard: ReadonlyMap<string, number>;
 }
 interface StatusSpeechEvents {
@@ -73,7 +73,7 @@ export interface CallEnvironment {
   supportsOpus(): Promise<boolean>;
   encodeOpus(frames: Float32Array[], signal: AbortSignal): Promise<Uint8Array[]>;
   send(target: CallTarget, text: string, voice: VoiceInput, signal: AbortSignal): Promise<string>;
-  cancel(agentId: string, expected?: { turnId: string; launchEpoch: string }): Promise<unknown>;
+  cancel(agentId: string, expected?: TurnHandle): Promise<unknown>;
   decrypt(sealed: string): Promise<string>;
   resolveTarget(focus: CallFocus): Promise<CallTarget | undefined>;
   speakStatus(text: string, language: string | undefined, events: StatusSpeechEvents): () => void;
@@ -120,6 +120,12 @@ interface Turn {
   cancelled: boolean;
   final: boolean;
   playbackDone: boolean;
+}
+interface TurnHandle { turnId: string; launchEpoch: string }
+interface StopRequest {
+  expected?: TurnHandle;
+  result?: Promise<boolean>;
+  failed?: boolean;
 }
 interface ObservedTurn {
   turnId?: string;
@@ -173,8 +179,9 @@ interface Run {
   stoppedBusy?: boolean;
   work: Promise<void>;
   opus: boolean;
-  cancelWork?: Promise<unknown>;
-  typed: Set<string>;
+  stop?: StopRequest;
+  posting: Map<string, { interrupted: boolean }>;
+  retrySpeech?: { speech: Utterance; text: string };
   profile: VoiceProfile;
 }
 const NO_HEARD = new Map<string, number>();
@@ -252,8 +259,8 @@ export class CallManager {
   private isCurrent(r: Run, socket?: WebSocket) {
     return r === this.run && !r.abort.signal.aborted && (!socket || r.socket === socket);
   }
-  private error(r: Run, text: string) {
-    if (this.isCurrent(r)) this.update({ error: { target: r.target, text } });
+  private error(r: Run, text: string, retrySpeech = false) {
+    if (this.isCurrent(r)) this.update({ error: { target: r.target, text, retrySpeech } });
   }
   private setPhase(r: Run) {
     const state = r.pausedAt ? 'paused' : !r.ready ? 'waking' : r.played ? 'speaking' :
@@ -281,7 +288,7 @@ export class CallManager {
     r = { target, playback, abort: new AbortController(), ready: false, statusQueue: [], ttsUnavailable: false,
       wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
       sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
-      opus: false, profile, typed: new Set(), observed: new Map(), recentOutput: [], outputSeq: 0 };
+      opus: false, profile, posting: new Map(), observed: new Map(), recentOutput: [], outputSeq: 0 };
     this.run = r;
     this.update({ active: { target, since: Date.now(), state: 'waking', muted: false, caption: '', analyser: playback.analyser } });
     this.keepAwake(r);
@@ -411,8 +418,8 @@ export class CallManager {
     r.sent.clear();
     r.observed.clear();
     r.finalized.clear();
-    r.cancelWork = undefined;
-    r.typed.clear();
+    r.posting.clear();
+    // Stop and the unsent replacement belong to the call, not this socket.
     r.pending = [];
     r.up = r.down = r.turnSeq = 0;
   }
@@ -672,7 +679,12 @@ export class CallManager {
     // already running. Select the stop target independently of the audio.
     const active = liveInputs.length > 0 || (!audio?.final && r.agentBusy && !r.stoppedBusy);
     const unplayedInputs = pendingInputs.filter(input => r.observed.get(input)?.replyId);
-    if (!audio && !active && !unplayedInputs.length) return false;
+    if (!audio && !active && !unplayedInputs.length) {
+      // A failed stop outlives the locally cleared playback and sent IDs.
+      if (!r.stop) return false;
+      this.requestStop(r, r.stop);
+      return true;
+    }
 
     const unplayed = r.observed.get(unplayedInputs.at(-1) ?? '');
     const replyId = audio?.replyId || current?.replyId || unplayed?.replyId;
@@ -699,15 +711,46 @@ export class CallManager {
       r.stoppedBusy = true;
       const expected = current?.turnId && current.launchEpoch
         ? { turnId: current.turnId, launchEpoch: current.launchEpoch } : undefined;
-      // Before a handle is visible, use the same current-turn command as Stop.
-      // The message POST waits for its acknowledgement, so it can't stop itself.
-      r.cancelWork = this.env.cancel(r.target.agentId, expected)
-        .catch(() => this.error(r, 'Could not stop the previous agent turn.'));
-    }
+      // A reply can precede its POST acknowledgement. Mark existing sends
+      // by utterance now, and bind the fence to the message ID at register().
+      for (const post of r.posting.values()) post.interrupted = true;
+      this.requestStop(r, r.stop ??= { expected });
+    } else if (r.stop) this.requestStop(r, r.stop);
     this.setPhase(r);
     this.drainReplies(r);
     return true;
   }
+  private requestStop(r: Run, stop: StopRequest) {
+    if (stop.result && !stop.failed) return;
+    stop.failed = false;
+    // Both success and a stale, already-ended turn are handled by the
+    // environment. A genuine failure must never release the next POST.
+    stop.result = this.env.cancel(r.target.agentId, stop.expected).then(() => {
+      if (r.stop === stop) r.stop = undefined;
+      return true;
+    }, () => {
+      stop.failed = true;
+      if (r.stop === stop) this.error(r, 'Could not stop the previous agent turn.', Boolean(r.retrySpeech));
+      return false;
+    });
+  }
+
+  private async stopAcknowledged(r: Run) {
+    while (r.stop) {
+      if (!await r.stop.result) return false;
+    }
+    return true;
+  }
+
+  retrySpeech = () => {
+    const r = this.run;
+    const retry = r?.retrySpeech;
+    if (!r?.ready || !retry) return;
+    r.retrySpeech = undefined;
+    this.interrupt(r);
+    void this.sendSpeech(r, retry.speech, retry.text);
+  };
+
   private rememberHeard(replyId: string, heard: number) {
     if (!replyId) return;
     const values = new Map(this.state.heard);
@@ -718,26 +761,42 @@ export class CallManager {
 
   async typed(conversationId: string): Promise<VoiceInput | undefined> {
     const r = this.run;
-    if (!r?.ready || r.target.conversationId !== conversationId || r.wakeFailed) return;
+    if (!r || r.target.conversationId !== conversationId || r.wakeFailed) return;
+    if (!r.ready) {
+      if (r.stop) throw new Error('Reconnect the call before retrying your message.');
+      return;
+    }
     const socket = r.socket;
     this.interrupt(r);
     const heard = r.heard;
-    await r.cancelWork;
-    if (!socket || !this.isCurrent(r, socket)) return;
+    if (!await this.stopAcknowledged(r)) throw new Error('Could not stop the previous agent turn. Try sending again.');
+    if (!socket || !this.isCurrent(r, socket)) throw new Error('The call changed before your message was sent. Try sending again.');
     const utterance_id = id();
-    r.typed.add(utterance_id);
-    if (r.typed.size > ACK_WINDOW) r.typed.delete(r.typed.values().next().value!);
+    r.posting.set(utterance_id, { interrupted: false });
+    this.clearRetrySpeech(r);
     return { utterance_id, source: 'typed', ...heard };
+  }
+  discardTyped(conversationId: string, voice: VoiceInput) {
+    const r = this.run;
+    if (r?.target.conversationId === conversationId) r.posting.delete(voice.utterance_id);
   }
   register(conversationId: string, voice: VoiceInput, messageId: string) {
     const r = this.run;
-    if (!r?.ready || r.target.conversationId !== conversationId || !messageId || r.resolved.has(messageId)) return;
-    if (voice.source === 'typed' && !r.typed.delete(voice.utterance_id)) return;
-    r.sent.add(messageId);
-    if (r.sent.size > ACK_WINDOW) r.sent.delete(r.sent.values().next().value!);
+    if (!r?.ready || r.target.conversationId !== conversationId) return;
+    const post = r.posting.get(voice.utterance_id);
+    if (voice.source === 'typed' && !post) return;
+    r.posting.delete(voice.utterance_id);
+    if (!messageId || r.resolved.has(messageId)) return;
+    if (post?.interrupted) {
+      r.interrupted.set(messageId, 0);
+      if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
+    } else {
+      r.sent.add(messageId);
+      if (r.sent.size > ACK_WINDOW) r.sent.delete(r.sent.values().next().value!);
+    }
     if (voice.interrupted_reply_id === r.heard?.interrupted_reply_id) r.heard = undefined;
     this.setPhase(r);
-    if (r.statusTimer) return;
+    if (r.statusTimer && !post?.interrupted) return;
     const ready = r.pending.filter(item => item.inputIds.includes(messageId));
     r.pending = r.pending.filter(item => !item.inputIds.includes(messageId));
     for (const item of ready) this.observe(item);
@@ -753,11 +812,25 @@ export class CallManager {
     const voice: VoiceInput = { utterance_id: speech.id, source: 'call', ...r.heard,
       ...(speech.language ? { language: speech.language } : {}) };
     try {
-      await r.cancelWork;
-      if (!socket || !this.isCurrent(r, socket)) return;
+      const acknowledged = await this.stopAcknowledged(r);
+      if (!this.isCurrent(r)) return;
+      if (!acknowledged || !socket || !this.isCurrent(r, socket)) {
+        r.retrySpeech = { speech, text };
+        this.error(r, acknowledged
+          ? 'The call disconnected before your message was sent.'
+          : 'Could not stop the previous agent turn. Your message was not sent.', true);
+        return;
+      }
+      this.clearRetrySpeech(r);
+      r.posting.set(voice.utterance_id, { interrupted: false });
       const mid = await this.env.send(r.target, text, voice, r.captureAbort?.signal ?? r.abort.signal);
       if (this.isCurrent(r, socket)) this.register(r.target.conversationId, voice, mid);
     } catch { if (socket && this.isCurrent(r, socket)) this.error(r, 'The transcript could not be sent.'); }
+    finally { r.posting.delete(voice.utterance_id); }
+  }
+  private clearRetrySpeech(r: Run) {
+    r.retrySpeech = undefined;
+    if (this.state.error?.target === r.target && this.state.error.retrySpeech) this.update({ error: undefined });
   }
 
   observe = (event: ReplyObservation) => {
