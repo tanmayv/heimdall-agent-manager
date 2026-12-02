@@ -2347,6 +2347,7 @@ bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, c
 	}
 	switch kind {
 	case contracts.APP_STREAM_WIRE_KIND_DATA:
+		metrics.counter_inc(metrics.with(project_service.fleet_metrics.bridge_ws_frames, "rx", "app_stream"))
 		if h.app_streams != nil do _ = appstream.relay_handle_binary(h.app_streams, bridge_id, connection_generation, transmute([]byte)raw)
 	case contracts.STREAM_WIRE_KIND_PIECE:
 		stream_bridge_piece(h, bridge_id, connection_generation, transmute([]byte)raw)

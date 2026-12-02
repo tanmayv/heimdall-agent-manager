@@ -116,7 +116,7 @@ harness_authorize :: proc(ctx: rawptr, origin_bridge, run_id, service: string, g
 }
 
 @(private = "file")
-harness_dial :: proc(ctx: rawptr, run_id, service: string) -> (net.TCP_Socket, string) {
+harness_dial :: proc(ctx: rawptr, run_id, service: string, generation: i64) -> (net.TCP_Socket, string) {
 	h := (^Harness)(ctx)
 	s, err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, h.service_port})
 	if err != nil do return 0, contracts.APP_STREAM_REASON_CONNECT_FAILED

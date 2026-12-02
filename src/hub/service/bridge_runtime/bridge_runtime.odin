@@ -99,7 +99,10 @@ send_runtime_binary :: proc(ctx: rawptr, bridge_id: string, frame: []byte) -> (b
 	if result == .Peer_Gone || result == .Desynchronised do _ = net.shutdown(net.Any_Socket(socket), .Both)
 	if result != .Ok do return false, command_write_error(.Send_Failed if result != .Too_Large else .Too_Large)
 	metrics.counter_add(connection.tx_bytes, u64(len(frame)))
-	metrics.counter_inc(metrics.with(project_service.fleet_metrics.bridge_ws_frames, "tx", "shell_pty_input"))
+	// The only other binary frames are app stream data (lib/appstream): counted apart, so the
+	// keystroke series stays keystrokes.
+	kind := "app_stream" if frame[0] == contracts.APP_STREAM_WIRE_KIND_DATA else "shell_pty_input"
+	metrics.counter_inc(metrics.with(project_service.fleet_metrics.bridge_ws_frames, "tx", kind))
 	return true, domain.Domain_Error{}
 }
 

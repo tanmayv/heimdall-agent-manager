@@ -77,8 +77,10 @@ keeps no buffer for a stream; it forwards and counts.
   (`undeclared_need`). The service's endpoint must be ready (`service_not_ready`) with exactly the requested
   generation (`stale_generation`): a connection meant for a process that has since restarted is refused, never sent
   to its successor. The service's bridge must advertise `app_streams_v1` (`bridge_without_streams`) and be
-  connected (`bridge_offline`). That bridge dials only loopback, on the port its own session of the process records;
-  the Hub never names a port (`service_gone`, `connect_failed`).
+  connected (`bridge_offline`). `app_stream_connect` carries the generation, and that bridge dials only a running
+  process of the run whose session is that generation (`stale_generation` otherwise, so a restart between the Hub's
+  check and the dial never reaches the successor), on loopback, on the port its own session records; the Hub never
+  names a port (`service_gone`, `connect_failed`).
 - **Flow control.** Each direction has a credit window of 256 KiB. A sender sends only within the credit the other
   end granted; the receiver grants it back once the bytes are written to its local socket. The Hub checks every data
   frame against the window and closes a stream that exceeds it (`window_exceeded`); so does a bridge. A slow reader
@@ -89,11 +91,18 @@ keeps no buffer for a stream; it forwards and counts.
 - **Closing.** A finished direction is a half close: the other side's answer still arrives. A refused or failed
   stream resets the program's connection (it sees a reset, not a clean end), with the reason in the bridge's log.
   A bridge that disconnects ends its streams (`hub_disconnected` on the bridge, `bridge_offline` to the other end),
-  and a service that resets its connection resets the client's (`reset`).
+  and a service that resets its connection resets the client's (`reset`). A bridge that answers, credits or sends
+  data on a stream the Hub no longer knows (it ended, or the open raced a reconnect) is told to close it
+  (`unavailable`), so it does not keep the service's connection.
+- **Hub forwarding is synchronous.** The Hub writes a stream's frames to the other bridge's socket from the reading
+  bridge's own reader, under that socket's writer lock, as it does for every other bridge command. Memory stays
+  bounded by the windows, but a bridge whose socket is backed up delays everything else the other bridge sends to
+  the Hub meanwhile (its terminals and command results too), until that write completes or fails. A per-stream queue at the Hub would remove this; it is not part of B2.
+- **Metrics:** stream frames are counted in `bridge_ws_frames` with kind `app_stream`, both directions.
 - **Cadence.** While streams carried bytes in the last 2 s a bridge's Hub loop turns every 1 ms; after that it turns
   every 25 ms, so the first bytes after a quiet period may wait up to that long.
 - **Measured** in one process on loopback (`test_app_stream_load`: the real relay and bridge endpoints, no network or
-  WebSocket): one stream 334 MiB/s (direct 2.7 GiB/s); a 64-byte round trip adds about 0.7 ms at p50 (p99 1.1 ms),
+  WebSocket): one stream 310–335 MiB/s across runs (direct 2.7 GiB/s); a 64-byte round trip adds about 0.7 ms at p50 (p99 1.1 ms),
   mostly the test pumps' polling; 100 parallel connections each echoing 2 MiB finish in 0.65 s (307 MiB/s in
   total), never with more than one window unacknowledged at the Hub.
 

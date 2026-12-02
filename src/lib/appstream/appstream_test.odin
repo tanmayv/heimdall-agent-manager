@@ -337,7 +337,7 @@ test_app_stream_relay_enforces_the_window :: proc(t: ^testing.T) {
 
 	_ = relay_handle_text(&r, "A", 1, `{"type":"app_stream_open","stream_id":"o1","run_id":"run_one","service":"api","generation":3}`)
 	testing.expect_value(t, len(rec.frames), 1)
-	testing.expect(t, strings.has_prefix(rec.frames[0], `B {"type":"app_stream_connect","stream_id":"h1","run_id":"run_one","service":"api","window":16384}`), rec.frames[0])
+	testing.expect(t, strings.has_prefix(rec.frames[0], `B {"type":"app_stream_connect","stream_id":"h1","run_id":"run_one","service":"api","generation":3,"window":16384}`), rec.frames[0])
 	// Data from the origin before the target answered: a protocol error, both ends told.
 	_ = relay_handle_binary(&r, "A", 1, data_frame("o1", 10))
 	testing.expect_value(t, relay_count(&r), 0)
@@ -429,13 +429,13 @@ test_app_stream_endpoint_refuses_past_the_window :: proc(t: ^testing.T) {
 	defer service_stop(&svc)
 	gate.port = svc.port
 	e: Endpoints
-	endpoints_init(&e, proc(ctx: rawptr, run_id, service: string) -> (net.TCP_Socket, string) {
+	endpoints_init(&e, proc(ctx: rawptr, run_id, service: string, generation: i64) -> (net.TCP_Socket, string) {
 		g := (^Gate)(ctx)
 		for !sync.atomic_load(&g.open) do time.sleep(time.Millisecond) // a slow dial: data arrives meanwhile
 		s, err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, g.port})
 		return s, "" if err == nil else contracts.APP_STREAM_REASON_CONNECT_FAILED
 	}, &gate)
-	_ = endpoints_handle_text(&e, `{"type":"app_stream_connect","stream_id":"h9","run_id":"run_one","service":"api","window":16384}`)
+	_ = endpoints_handle_text(&e, `{"type":"app_stream_connect","stream_id":"h9","run_id":"run_one","service":"api","generation":1,"window":16384}`)
 	_ = endpoints_handle_binary(&e, data_frame("h9", 8192))
 	_ = endpoints_handle_binary(&e, data_frame("h9", 8192))
 	testing.expect_value(t, endpoints_stats(&e).aborted, 0)
@@ -462,11 +462,16 @@ test_app_stream_wire :: proc(t: ^testing.T) {
 	text := contracts.app_stream_control_encode({type = contracts.APP_STREAM_OPEN_FRAME, stream_id = "o1", run_id = "run_1", service = "api", generation = 4}, context.temp_allocator)
 	back, decoded := contracts.app_stream_control_decode(text)
 	testing.expect(t, decoded && back.run_id == "run_1" && back.service == "api" && back.generation == 4, text)
+	testing.expect_value(t, text, `{"type":"app_stream_open","stream_id":"o1","run_id":"run_1","service":"api","generation":4}`)
+	// Marshalled, not pasted: whatever a caller passes stays one well-formed frame.
+	odd := contracts.app_stream_control_encode({type = contracts.APP_STREAM_CLOSE_FRAME, stream_id = "o1", reason = `a"b\c`}, context.temp_allocator)
+	testing.expect_value(t, odd, `{"type":"app_stream_close","stream_id":"o1","reason":"a\"b\\c"}`)
 	bad := []string{
 		`{"type":"app_stream_open","stream_id":"o1","run_id":"r","service":"api","generation":0}`,
 		`{"type":"app_stream_window","stream_id":"o1","bytes":0}`,
 		`{"type":"app_stream_window","stream_id":"o1","bytes":999999999}`,
-		`{"type":"app_stream_connect","stream_id":"h1","run_id":"r","service":"api","window":1}`,
+		`{"type":"app_stream_connect","stream_id":"h1","run_id":"r","service":"api","generation":1,"window":1}`,
+		`{"type":"app_stream_connect","stream_id":"h1","run_id":"r","service":"api","window":16384}`,
 		`{"type":"app_stream_close","stream_id":"h1","reason":"Not A Code"}`,
 		"{\"type\":\"app_stream_eof\",\"stream_id\":\"h1\"\x00}",
 		`{"type":"app_stream_eof","stream_id":"h1/2"}`,
@@ -475,4 +480,22 @@ test_app_stream_wire :: proc(t: ^testing.T) {
 		_, valid := contracts.app_stream_control_decode(b)
 		testing.expectf(t, !valid, "accepted: %s", b)
 	}
+}
+
+// A bridge that opens, credits or sends data on a stream the relay does not know (it ended, or the
+// open raced a reconnect of that bridge) is told to close it, so it does not keep its service
+// connection; eof and close are never answered, which would only bounce.
+@(test)
+test_app_stream_relay_closes_unknown_streams :: proc(t: ^testing.T) {
+	rec := Recorder{target = "B"}
+	rec.frames = make([dynamic]string, runtime.heap_allocator())
+	r: Relay
+	recorder_relay(&r, &rec)
+	_ = relay_handle_text(&r, "B", 2, `{"type":"app_stream_opened","stream_id":"h7"}`)
+	_ = relay_handle_text(&r, "B", 2, `{"type":"app_stream_window","stream_id":"h7","bytes":10}`)
+	_ = relay_handle_binary(&r, "B", 2, data_frame("h7", 10))
+	_ = relay_handle_text(&r, "B", 2, `{"type":"app_stream_eof","stream_id":"h7"}`)
+	_ = relay_handle_text(&r, "B", 2, `{"type":"app_stream_close","stream_id":"h7","reason":"done"}`)
+	testing.expect_value(t, len(rec.frames), 3)
+	for f in rec.frames do testing.expect_value(t, f, `B {"type":"app_stream_close","stream_id":"h7","reason":"unavailable"}`)
 }

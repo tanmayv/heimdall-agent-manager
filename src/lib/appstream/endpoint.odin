@@ -31,7 +31,7 @@ import contracts "odin_test:contracts"
 // Dial_Proc connects a target stream to the service's own port on this machine. It resolves the
 // port from the bridge's own sessions, never from the Hub, and dials loopback only. A refusal is a
 // close reason (contracts APP_STREAM_REASON_*).
-Dial_Proc :: proc(ctx: rawptr, run_id, service: string) -> (socket: net.TCP_Socket, refusal: string)
+Dial_Proc :: proc(ctx: rawptr, run_id, service: string, generation: i64) -> (socket: net.TCP_Socket, refusal: string)
 
 // How long an origin stream waits for the Hub's answer before it gives up.
 OPEN_TIMEOUT :: 20 * time.Second
@@ -288,6 +288,7 @@ connect_target :: proc(e: ^Endpoints, frame: contracts.App_Stream_Control_Wire) 
 	s.id = strings.clone(frame.stream_id, heap)
 	s.run_id, s.service = strings.clone(frame.run_id, heap), strings.clone(frame.service, heap)
 	s.window, s.credit, s.opened = frame.window, frame.window, true
+	s.generation = frame.generation
 	{
 		sync.mutex_guard(&e.mu)
 		e.streams[s.id] = s
@@ -311,7 +312,7 @@ stream_reader :: proc(s: ^Stream) {
 
 	if !s.origin {
 		// A target stream dials here, not on the runtime loop: a loopback connect can still wait.
-		socket, refusal := e.dial(e.dial_ctx, s.run_id, s.service)
+		socket, refusal := e.dial(e.dial_ctx, s.run_id, s.service, s.generation)
 		if refusal != "" {
 			push_control(e, {type = contracts.APP_STREAM_CLOSE_FRAME, stream_id = s.id, reason = refusal})
 			unregister(e, s)

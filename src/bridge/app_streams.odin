@@ -38,20 +38,28 @@ app_streams :: proc() -> ^appstream.Endpoints {
 	return &app_streams_endpoints
 }
 
-// app_streams_dial connects a stream to the running process `service` of `run_id` on this bridge.
+// app_streams_dial connects a stream to the running process `service` of `run_id` on this bridge,
+// at the generation the Hub authorized.
 @(private = "file")
-app_streams_dial :: proc(ctx: rawptr, run_id, service: string) -> (net.TCP_Socket, string) {
+app_streams_dial :: proc(ctx: rawptr, run_id, service: string, generation: i64) -> (net.TCP_Socket, string) {
 	port := 0
+	stale := false
 	{
 		m := &bridge_shell_session_map
 		sync.mutex_guard(&m.mu)
 		for _, s in m.sessions {
 			if s.kind != .App || s.app.script || s.app.run_id != run_id || s.app.process != service || s.status != .Running || s.server_port <= 0 do continue
+			// The Hub authorized this generation (its run_seq + 1): a process that restarted since
+			// is refused, never reached in its predecessor's place.
+			if i64(s.run_seq) + 1 != generation {
+				stale = true
+				continue
+			}
 			port = s.server_port
 			break
 		}
 	}
-	if port == 0 do return 0, contracts.APP_STREAM_REASON_SERVICE_GONE
+	if port == 0 do return 0, contracts.APP_STREAM_REASON_STALE_GENERATION if stale else contracts.APP_STREAM_REASON_SERVICE_GONE
 	socket, ok := bridge_preview_dial_loopback(port) // loopback only
 	if !ok do return 0, contracts.APP_STREAM_REASON_CONNECT_FAILED
 	return socket, ""

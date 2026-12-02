@@ -89,10 +89,16 @@ relay_handle_text :: proc(r: ^Relay, bridge_id: string, connection: int, text: s
 	}
 	key := end_key(bridge_id, connection, frame.stream_id, context.temp_allocator)
 	notices := make([dynamic]Notice, context.temp_allocator)
-	{
+	locked: {
 		sync.mutex_guard(&r.mu)
 		st := r.ends[key]
-		if st == nil do return true // over already
+		if st == nil {
+			// Over already, or never known here (an open that raced a reconnect of this bridge): an
+			// end that still opens or credits is told to stop, so it does not keep its service
+			// connection. Never for eof or close, which would only bounce.
+			if frame.type == contracts.APP_STREAM_OPENED_FRAME || frame.type == contracts.APP_STREAM_WINDOW_FRAME do append(&notices, notice(bridge_id, {type = contracts.APP_STREAM_CLOSE_FRAME, stream_id = frame.stream_id, reason = contracts.APP_STREAM_REASON_UNAVAILABLE}))
+			break locked
+		}
 		i := 0 if st.key[0] == key else 1
 		other := 1 - i
 		forward := contracts.App_Stream_Control_Wire{type = frame.type, stream_id = st.sid[other]}
@@ -137,10 +143,13 @@ relay_handle_binary :: proc(r: ^Relay, bridge_id: string, connection: int, frame
 	notices := make([dynamic]Notice, context.temp_allocator)
 	out: []byte
 	to_bridge: string
-	{
+	locked: {
 		sync.mutex_guard(&r.mu)
 		st := r.ends[key]
-		if st == nil do return true
+		if st == nil {
+			append(&notices, notice(bridge_id, {type = contracts.APP_STREAM_CLOSE_FRAME, stream_id = sid, reason = contracts.APP_STREAM_REASON_UNAVAILABLE})) // as for opened above
+			break locked
+		}
 		i := 0 if st.key[0] == key else 1
 		switch {
 		case !st.opened:
@@ -261,7 +270,7 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 	// The target dials only now; its own session decides the port.
 	target_sid := strings.clone(st.sid[1], context.temp_allocator)
 	window := st.window
-	if !relay_send_control(r, target, {type = contracts.APP_STREAM_CONNECT_FRAME, stream_id = target_sid, run_id = frame.run_id, service = frame.service, window = window}) {
+	if !relay_send_control(r, target, {type = contracts.APP_STREAM_CONNECT_FRAME, stream_id = target_sid, run_id = frame.run_id, service = frame.service, generation = frame.generation, window = window}) {
 		relay_close_by_key(r, key, contracts.APP_STREAM_REASON_BRIDGE_OFFLINE)
 	}
 }

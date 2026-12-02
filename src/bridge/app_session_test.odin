@@ -1089,6 +1089,7 @@ test_app_session_remote_need_listener :: proc(t: ^testing.T) {
 	prepare(t, &f)
 	m: Bridge_Shell_Session_Map
 	defer map_destroy(&m)
+	sync.mutex_guard(&app_registry_test_mutex) // its prune with no grace forgets other tests' runs
 
 	// Same machine: the service's reserved port, no listener.
 	local := start(&f, "run_remote_local")
@@ -1116,13 +1117,14 @@ test_app_session_remote_need_listener :: proc(t: ^testing.T) {
 	testing.expect_value(t, value(again.env, "NINJY_SVC_MY_API_PORT"), bridge_app_itoa(port))
 	app_plan_destroy(&again)
 
-	// Until the relay exists a connection is accepted and ended at once.
+	// A connection becomes a stream (app_streams.odin); with no ready service in this bridge's
+	// snapshot it is reset at once.
 	client, dial_err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	if testing.expect(t, dial_err == nil) {
 		_ = net.set_option(client, .Receive_Timeout, 5 * time.Second)
 		buf: [16]byte
 		n, recv_err := net.recv_tcp(client, buf[:])
-		testing.expect(t, n == 0 && recv_err == nil, "the connection was not ended")
+		testing.expectf(t, n == 0 && recv_err != nil && recv_err != .Timeout, "the connection was not reset: %d %v", n, recv_err)
 		net.close(client)
 	}
 	app_remote_listeners_prune(&m, 0) // no live session in this map

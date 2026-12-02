@@ -117,7 +117,7 @@ app_stream_control_decode :: proc(text: string, allocator := context.temp_alloca
 	case APP_STREAM_OPEN_FRAME:
 		if !app_stream_name_valid(frame.run_id) || !app_stream_name_valid(frame.service) || frame.generation < 1 do return {}, false
 	case APP_STREAM_CONNECT_FRAME:
-		if !app_stream_name_valid(frame.run_id) || !app_stream_name_valid(frame.service) || frame.window < APP_STREAM_MIN_WINDOW_BYTES || frame.window > APP_STREAM_WINDOW_BYTES do return {}, false
+		if !app_stream_name_valid(frame.run_id) || !app_stream_name_valid(frame.service) || frame.generation < 1 || frame.window < APP_STREAM_MIN_WINDOW_BYTES || frame.window > APP_STREAM_WINDOW_BYTES do return {}, false
 	case APP_STREAM_OPENED_FRAME:
 		if frame.window != 0 && (frame.window < APP_STREAM_MIN_WINDOW_BYTES || frame.window > APP_STREAM_WINDOW_BYTES) do return {}, false
 	case APP_STREAM_WINDOW_FRAME:
@@ -137,43 +137,26 @@ app_stream_name_valid :: proc(name: string) -> bool {
 	return true
 }
 
-// app_stream_control_encode writes a control frame. Unused members are left out.
+// app_stream_control_encode writes a control frame with json.marshal; unused members are left out
+// (zero numbers too: omitempty on a plain int still writes 0, so they go out as Maybe).
 app_stream_control_encode :: proc(frame: App_Stream_Control_Wire, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, `{"type":"`)
-	strings.write_string(&b, frame.type) // a constant
-	strings.write_string(&b, `","stream_id":"`)
-	strings.write_string(&b, frame.stream_id) // validated: no escaping needed
-	strings.write_byte(&b, '"')
-	if frame.run_id != "" {
-		strings.write_string(&b, `,"run_id":"`)
-		strings.write_string(&b, frame.run_id)
-		strings.write_byte(&b, '"')
+	Out :: struct {
+		type:       string    `json:"type"`,
+		stream_id:  string    `json:"stream_id"`,
+		run_id:     string    `json:"run_id,omitempty"`,
+		service:    string    `json:"service,omitempty"`,
+		reason:     string    `json:"reason,omitempty"`,
+		generation: Maybe(i64) `json:"generation,omitempty"`,
+		window:     Maybe(int) `json:"window,omitempty"`,
+		bytes:      Maybe(int) `json:"bytes,omitempty"`,
 	}
-	if frame.service != "" {
-		strings.write_string(&b, `,"service":"`)
-		strings.write_string(&b, frame.service)
-		strings.write_byte(&b, '"')
-	}
-	if frame.reason != "" {
-		strings.write_string(&b, `,"reason":"`)
-		strings.write_string(&b, frame.reason)
-		strings.write_byte(&b, '"')
-	}
-	if frame.generation != 0 {
-		strings.write_string(&b, `,"generation":`)
-		strings.write_i64(&b, frame.generation)
-	}
-	if frame.window != 0 {
-		strings.write_string(&b, `,"window":`)
-		strings.write_int(&b, frame.window)
-	}
-	if frame.bytes != 0 {
-		strings.write_string(&b, `,"bytes":`)
-		strings.write_int(&b, frame.bytes)
-	}
-	strings.write_byte(&b, '}')
-	return strings.to_string(b)
+	out := Out{type = frame.type, stream_id = frame.stream_id, run_id = frame.run_id, service = frame.service, reason = frame.reason}
+	if frame.generation != 0 do out.generation = frame.generation
+	if frame.window != 0 do out.window = frame.window
+	if frame.bytes != 0 do out.bytes = frame.bytes
+	data, err := json.marshal(out, {spec = .JSON}, allocator)
+	if err != nil do return ""
+	return string(data)
 }
 
 // app_stream_data_encode builds a data frame. Nil for an invalid id or an empty or oversized payload.

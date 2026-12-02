@@ -3,16 +3,22 @@ package main
 
 import "core:net"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 import contracts "odin_test:contracts"
 
 // The registry snapshots and the loopback listeners of app_registry.odin. Run ids are unique per
-// test: both are process-wide.
+// test: both are process-wide. A prune with no grace forgets every run without a live session, so
+// the tests that hold a snapshot or listener take app_registry_test_mutex (expect only, never
+// fail_now, while it is held).
+
+app_registry_test_mutex: sync.Mutex
 
 @(test)
 test_app_registry_keeps_the_newest_snapshot :: proc(t: ^testing.T) {
 	RUN :: "run_registry_newest"
+	sync.mutex_guard(&app_registry_test_mutex)
 	api := contracts.App_Registry_Entry_Wire{"api", "brg_b", "tcp", "ready", 2}
 	taken, code := app_registry_apply({run_id = RUN, revision = 3, services = {api}})
 	testing.expect(t, taken && code == "")
@@ -68,6 +74,7 @@ test_app_registry_keeps_the_newest_snapshot :: proc(t: ^testing.T) {
 @(test)
 test_app_remote_listener_lifetime :: proc(t: ^testing.T) {
 	RUN :: "run_listener_life"
+	sync.mutex_guard(&app_registry_test_mutex)
 	m: Bridge_Shell_Session_Map
 	defer {
 		for _, s in m.sessions do bridge_shell_session_free_fields(s, bridge_shell_session_map_allocator(&m))

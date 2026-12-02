@@ -45,6 +45,7 @@ pair :: proc() -> (client, accepted: net.TCP_Socket) {
 @(test)
 test_app_streams_from_a_listener :: proc(t: ^testing.T) {
 	RUN :: "run_streams_listener"
+	sync.mutex_guard(&app_registry_test_mutex) // a prune elsewhere would forget the snapshot
 	// The registry does not know db yet: the program's connection is reset, nothing goes to the Hub.
 	c, accepted := pair()
 	app_streams_open_from_listener(accepted, RUN, "db")
@@ -79,7 +80,7 @@ test_app_streams_reach_only_the_running_process :: proc(t: ^testing.T) {
 
 	m := &bridge_shell_session_map
 	s := Bridge_Shell_Session {
-		session_id = "sh_streams_api", shell_id = "sh_streams_api", kind = .App, status = .Running, server_port = bound.port,
+		session_id = "sh_streams_api", shell_id = "sh_streams_api", kind = .App, status = .Running, server_port = bound.port, run_seq = 2,
 		app = {app_id = "app_s", env_id = "env_s", run_id = RUN, process = "api", commit = strings.repeat("b", 40, context.temp_allocator)},
 	}
 	copy := bridge_shell_session_clone(s, bridge_shell_session_map_allocator(m))
@@ -93,13 +94,17 @@ test_app_streams_reach_only_the_running_process :: proc(t: ^testing.T) {
 	}
 
 	// Another process, or another run, is not there to reach.
-	testing.expect(t, app_streams_hub_text(`{"type":"app_stream_connect","stream_id":"h901","run_id":"run_streams_target","service":"web","window":65536}`))
+	testing.expect(t, app_streams_hub_text(`{"type":"app_stream_connect","stream_id":"h901","run_id":"run_streams_target","service":"web","generation":1,"window":65536}`))
 	testing.expect(t, wait_outbox(`{"type":"app_stream_close","stream_id":"h901","reason":"service_gone"}`), "web is not running here")
-	testing.expect(t, app_streams_hub_text(`{"type":"app_stream_connect","stream_id":"h902","run_id":"run_streams_other","service":"api","window":65536}`))
+	testing.expect(t, app_streams_hub_text(`{"type":"app_stream_connect","stream_id":"h902","run_id":"run_streams_other","service":"api","generation":1,"window":65536}`))
 	testing.expect(t, wait_outbox(`{"type":"app_stream_close","stream_id":"h902","reason":"service_gone"}`), "another run")
 
+	// The api that runs now is generation 3 (run_seq 2): a stream authorized for its predecessor is refused.
+	testing.expect(t, app_streams_hub_text(`{"type":"app_stream_connect","stream_id":"h904","run_id":"run_streams_target","service":"api","generation":2,"window":65536}`))
+	testing.expect(t, wait_outbox(`{"type":"app_stream_close","stream_id":"h904","reason":"stale_generation"}`), "an older generation reached the process")
+
 	// The running api: dialed on its own port; bytes from the Hub reach it.
-	testing.expect(t, app_streams_hub_text(`{"type":"app_stream_connect","stream_id":"h903","run_id":"run_streams_target","service":"api","window":65536}`))
+	testing.expect(t, app_streams_hub_text(`{"type":"app_stream_connect","stream_id":"h903","run_id":"run_streams_target","service":"api","generation":3,"window":65536}`))
 	conn, _, accept_err := net.accept_tcp(echo)
 	testing.expect(t, accept_err == nil)
 	testing.expect(t, wait_outbox(`{"type":"app_stream_opened","stream_id":"h903"}`), "no opened")
