@@ -50,12 +50,18 @@ export function anchorTargetFor(anchor: ScrollAnchor, topOf: (key: string) => nu
 }
 
 // The first row whose bottom is below the scroller's top edge (viewport coordinates),
-// i.e. the row the reader is reading. -1 when there is none.
-export function firstVisibleRow(rows: Array<{ top: number; bottom: number }>, viewportTop: number): number {
-  for (let index = 0; index < rows.length; index += 1) {
-    if (rows[index].bottom > viewportTop + 0.5) return index;
+// i.e. the row the reader is reading. -1 when there is none. Rows stack top to bottom,
+// so their bottoms never decrease: a binary search reads O(log n) rows, not all of them
+// (this runs on every reader scroll event, on long chats, on phones).
+export function firstVisibleRow<T>(rows: readonly T[], viewportTop: number,
+  bottomOf: (row: T) => number = (row) => (row as { bottom: number }).bottom): number {
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (bottomOf(rows[mid]) > viewportTop + 0.5) hi = mid; else lo = mid + 1;
   }
-  return -1;
+  return lo < rows.length ? lo : -1;
 }
 
 // A scroll event the owner did not cause: the reader's, or a browser clamp (the range
@@ -75,7 +81,10 @@ export function tweenDurationFor(distance: number, maxMs: number): number {
 const ANCHOR_FALLBACK_ROWS = 3;
 const OWN_WRITE_MS = 120;
 
-type Motion = { intent: ScrollIntent; finish: () => void };
+// 'tween': the owner's own animated scroll; it owns scrollTop until it lands, so anchor
+// corrections stand aside. 'claimed': a motion the caller runs (the send travel, which
+// moves transforms, not scrollTop); corrections keep running under it.
+type Motion = { intent: ScrollIntent; kind: 'tween' | 'claimed'; finish: () => void };
 
 export function useChatScrollOwner({ scrollRef, contentRef, userScrolling, reduceMotionRef, ease, maxTweenMs }: {
   scrollRef: MutableRefObject<HTMLDivElement | null>;
@@ -123,10 +132,7 @@ export function useChatScrollOwner({ scrollRef, contentRef, userScrolling, reduc
     if (key) start = rows.findIndex((row) => row.dataset.chatRowKey === key);
     if (start < 0) {
       const viewportTop = node.getBoundingClientRect().top;
-      start = firstVisibleRow(rows.map((row) => {
-        const rect = row.getBoundingClientRect();
-        return { top: rect.top, bottom: rect.bottom };
-      }), viewportTop);
+      start = firstVisibleRow(rows, viewportTop, (row) => row.getBoundingClientRect().bottom);
     }
     if (start < 0) return;
     anchorRef.current = {
@@ -143,7 +149,7 @@ export function useChatScrollOwner({ scrollRef, contentRef, userScrolling, reduc
   const correct = useCallback((structural = false) => {
     const node = scrollRef.current;
     if (!node) return;
-    if (motionRef.current && motionRef.current.intent !== 'pin') return; // the tween's live target owns it
+    if (motionRef.current?.kind === 'tween') return; // the tween's live target owns scrollTop
     const anchor = anchorRef.current;
     if (!anchor) { record(); return; }
     if (!structural && userScrolling()) { pendingRef.current = true; return; }
@@ -181,12 +187,12 @@ export function useChatScrollOwner({ scrollRef, contentRef, userScrolling, reduc
   const claim = useCallback((intent: ScrollIntent, finish: () => void): boolean => {
     if (resolveIntent(runningIntent(), intent) === 'drop') return false;
     cancel();
-    motionRef.current = { intent, finish };
+    motionRef.current = { intent, kind: 'claimed', finish };
     return true;
   }, [cancel, runningIntent]);
 
   const release = useCallback((intent: ScrollIntent) => {
-    if (motionRef.current?.intent === intent) motionRef.current = null;
+    if (motionRef.current?.kind === 'claimed' && motionRef.current.intent === intent) motionRef.current = null;
   }, []);
 
   // The owner's own animated scroll to a live target (replaces native smooth scrolling).
@@ -201,8 +207,9 @@ export function useChatScrollOwner({ scrollRef, contentRef, userScrolling, reduc
     if (first === null) return false;
     const from = node.scrollTop;
     const duration = tweenDurationFor(clamp(first) - from, maxTweenMs);
+    const motion: Motion = { intent, kind: 'tween', finish: () => done?.() };
     const land = () => {
-      if (motionRef.current?.intent === intent) motionRef.current = null;
+      if (motionRef.current === motion) motionRef.current = null;
       cancelAnimationFrame(tweenFrameRef.current);
       tweenFrameRef.current = 0;
       done?.();
@@ -212,7 +219,7 @@ export function useChatScrollOwner({ scrollRef, contentRef, userScrolling, reduc
       done?.();
       return true;
     }
-    motionRef.current = { intent, finish: () => done?.() };
+    motionRef.current = motion;
     let begin = -1;
     const step = (now: number) => {
       if (begin < 0) begin = now;
@@ -233,7 +240,7 @@ export function useChatScrollOwner({ scrollRef, contentRef, userScrolling, reduc
     const node = scrollRef.current;
     if (!node) return 'own';
     const now = performance.now();
-    const own = (motionRef.current !== null && motionRef.current.intent !== 'pin')
+    const own = motionRef.current?.kind === 'tween'
       || (now < ownRef.current.until && Math.abs(node.scrollTop - ownRef.current.top) < 1);
     const kind = classifyScroll({ own, inputActive, scrollTop: node.scrollTop, previous: lastTopRef.current,
       max: node.scrollHeight - node.clientHeight });

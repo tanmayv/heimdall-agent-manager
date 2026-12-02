@@ -997,3 +997,44 @@ test('a wheel-up during the jump tween stops it where it is; nothing is written 
     tail.extra = 0;
   });
 });
+
+test('review fix: a non-pinning user row tweens to the end; mid-tween layout changes never write the old anchor back', async () => {
+  await withList(async ({ render, list, geometry, frame, settle, observers, tail }) => {
+    // No send is pinned. A user row that is not an own send (another device, a bot
+    // channel message) takes the plain path: the owner's tween to the end of the range.
+    const rows = [...history, msg('a4', false, 'Answer'), msg('a5', false, 'More')];
+    await render(list(rows));
+    const scroll = geometry();
+    // The reader reads row 3 (rowTop 1900) 100px from the top: a Reading anchor exists.
+    await scrollTo(scroll, rowTop(3) - 100);
+    await act(async () => { await sleep(PIN_SCROLL_IDLE_MS + 40); });
+    const reading = scroll.scrollTop;
+    tail.extra = 600; // the new row is tall, so the end of the range is well below
+    await render(list([...rows, msg('echo', true, 'From my phone')]));
+    await frame(16); // the pending bottom frame starts the tween
+    for (let i = 0; i < 6; i += 1) await frame(16);
+    const writes = (scroll as any).writes as number[];
+    const from = writes.length - 1;
+    assert.ok(scroll.scrollTop > reading + 20, 'the tween is under way');
+    // Mid-tween: rows resize (ResizeObserver) and a reply arrives (commit).
+    await act(async () => { observers.forEach((cb: (entries: any[]) => void) => cb([])); });
+    await render(list([...rows, msg('echo', true, 'From my phone'), msg('reply', false, 'Bot reply')]));
+    await frame(16);
+    await settle();
+    const during = writes.slice(from);
+    assert.ok(during.length > 0, 'the tween kept writing');
+    for (let i = 1; i < during.length; i += 1) assert.ok(during[i] >= during[i - 1] - 0.5, `no snap back toward the old anchor: ${during.join(',')}`);
+    assert.ok(!during.includes(reading), `the old anchor position ${reading} is never written back: ${during.join(',')}`);
+    assert.equal(scroll.scrollTop, scroll.scrollHeight - VIEWPORT, 'lands on the live end of the range');
+    tail.extra = 0;
+  });
+});
+
+test('review fix: firstVisibleRow reads O(log n) rows', () => {
+  const rows = Array.from({ length: 1000 }, (_, i) => ({ top: i * 50 - 20_000, bottom: i * 50 - 19_960 }));
+  let reads = 0;
+  const index = firstVisibleRow(rows, 0, (row) => { reads += 1; return row.bottom; });
+  assert.equal(index, 400);
+  assert.ok(reads <= 11, `read ${reads} rows`);
+  assert.equal(firstVisibleRow(rows, 1e9), -1);
+});
