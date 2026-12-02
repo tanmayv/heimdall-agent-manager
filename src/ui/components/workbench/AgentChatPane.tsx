@@ -2191,7 +2191,7 @@ export function AgentChatPane({
     updateDraft('');
     if (isMobile) textareaRef.current?.blur();
     try {
-      const voiceInput = callManager?.typed(conversationId);
+      const voiceInput = await callManager?.typed(conversationId);
       const result = await sendWithPolicy({
         conversationId,
         body: sendBody,

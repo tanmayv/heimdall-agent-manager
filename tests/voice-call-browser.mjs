@@ -7,7 +7,9 @@ import { createServer } from 'vite';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const dir = process.env.VOICE_EVIDENCE_DIR || await fs.mkdtemp(path.join(os.tmpdir(), 'voice-call-evidence-'));
 await fs.mkdir(dir, { recursive: true });
-const server = await createServer({ server: { port: 0, host: '127.0.0.1', hmr: false }, clearScreen: false });
+const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voice-call-vite-'));
+const server = await createServer({ cacheDir, optimizeDeps: { entries: ['tests/fixtures/voice-call.html'] },
+  server: { port: 0, host: '127.0.0.1', hmr: false }, clearScreen: false });
 await server.listen();
 const origin = 'http://127.0.0.1:' + server.httpServer.address().port;
 let browser;
@@ -28,7 +30,7 @@ try {
   page.setDefaultTimeout(10_000);
   const q = id => page.locator('[data-debug-id="' + id + '"]:visible').first();
   const shot = name => page.screenshot({ path: path.join(dir, name + '.png'), animations: 'disabled' });
-  const evaluate = operation => page.evaluate(operation);
+  const evaluate = (operation, arg) => page.evaluate(operation, arg);
   const wait = (operation, args) => page.waitForFunction(operation, args);
   const send = async text => {
     const composer = page.getByRole('textbox', { name: 'Message' });
@@ -106,7 +108,7 @@ try {
   assert.deepEqual(ducked, { ducking: true, cancelled: false });
   await evaluate(() => window.fixture.partial('Stop and let me continue'));
   await wait(count, ['desktop:cancelAgent', 1]);
-  await q('voice-message-unheard').getByText('This tail was not heard.', { exact: true }).waitFor();
+  await q('fixture-message-reply_4').locator('[data-debug-id=voice-message-unheard]').getByText('This tail was not heard.', { exact: true }).waitFor();
   await shot('interrupted-reply');
   await evaluate(() => window.fixture.finishBarge());
   await wait(() => window.fixture.transcripts.length === 5);
@@ -114,6 +116,39 @@ try {
   assert.equal(interrupt.voice.interrupted_reply_id, 'reply_4');
   assert.equal(interrupt.voice.heard_until, 'You heard this.'.length);
   assert.ok(await evaluate(() => window.fixture.activity.includes('desktop:barge_in')));
+
+  for (const [index, mode] of ['thinking', 'tool', 'typed'].entries()) {
+    const oldPrompt = 'Start ' + mode;
+    const newPrompt = 'Interrupt ' + mode;
+    const currentCount = 5 + index * 2;
+    await q('voice-call-phase').getByText('Listening', { exact: true }).waitFor();
+    await evaluate(() => window.fixture.quietReply());
+    await send(oldPrompt);
+    await q('voice-call-phase').getByText('Thinking', { exact: true }).waitFor();
+    if (mode === 'tool') await evaluate(() => window.fixture.workingTool());
+    const activityStart = await evaluate(() => window.fixture.activity.length);
+    if (mode === 'typed') {
+      await send(newPrompt);
+    } else {
+      await evaluate(text => {
+        window.fixture.startBarge();
+        window.fixture.partial(text);
+      }, newPrompt);
+    }
+    await wait(count, ['desktop:cancelAgent', index + 2]);
+    if (mode !== 'typed') await evaluate(text => window.fixture.finishBarge(text), newPrompt);
+    assert.equal(await evaluate(() => window.fixture.transcripts.length), currentCount + 1,
+      'the next message waits for stop acknowledgement');
+    const target = mode === 'tool' ? 'ham:fixture:input_' + (currentCount + 1) : 'current';
+    assert.ok(await evaluate(([name, start]) => window.fixture.activity.slice(start).includes('desktop:stop-target:' + name), [target, activityStart]));
+    await evaluate(() => window.fixture.acknowledgeStop());
+    await wait(count, ['desktop:post:' + newPrompt, 1]);
+    const activity = await evaluate(start => window.fixture.activity.slice(start), activityStart);
+    assert.equal(activity.filter(event => event === 'desktop:cancelAgent').length, 1);
+    assert.ok(activity.indexOf('desktop:cancelAgent') < activity.indexOf('desktop:post:' + newPrompt));
+    await q('fixture-message-reply_' + (currentCount + 1)).getByText('This entire reply was unheard.', { exact: true }).waitFor();
+    assert.equal(await q('fixture-message-reply_' + (currentCount + 1)).locator('[data-debug-id="voice-message-unheard"]').getAttribute('title'), 'Not played before interruption');
+  }
 
   await q('fixture-device-laptop').click();
   await q('conversation-call-btn').click();
@@ -135,11 +170,12 @@ try {
   const opus = await evaluate(() => window.fixture.probeOpus());
   if (opus) assert.ok(opus.pages > 3 && Math.abs(opus.seconds - 0.384) < 0.025, 'native Ogg/Opus matches source duration');
   assert.deepEqual(pageErrors, []);
-  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'barge-in/echo/heard position', 'two-device handoff', 'local Silero audio graph'],
+  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'two-device handoff', 'local Silero audio graph'],
     opus, screenshots: 4, out: dir };
   await fs.writeFile(path.join(dir, 'results.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
 } finally {
   await browser?.close();
   await server.close();
+  await fs.rm(cacheDir, { recursive: true, force: true });
 }

@@ -28,6 +28,9 @@ let calls = 0;
 let focus: CallFocus | undefined;
 let heldTurn: any;
 let goLong = false;
+let goQuiet = false;
+let holdStop = false;
+let resolveStop: (() => void) | undefined;
 let finalSpeech = '';
 let wireSegment = '';
 const segmentStarts = new Map<string, () => boolean>();
@@ -89,7 +92,10 @@ class FakeSocket {
     activity.push(this.device + ':' + event.type);
     if (event.type === 'speech.start') this.speech = event.utterance_id;
     if (event.type === 'speech.end' || event.type === 'speech.discard') queueMicrotask(() => {
-      if (event.type === 'speech.end') this.emit({ type: 'transcript.final', utterance_id: this.speech, text: mobileScenario === 'queue' && heldTurn ? finalSpeech : heldTurn ? 'Stop and let me continue' : 'Check the build status' });
+      if (event.type === 'speech.end') {
+        this.emit({ type: 'transcript.final', utterance_id: this.speech, text: finalSpeech || 'Check the build status' });
+        finalSpeech = '';
+      }
       this.emit({ type: 'speech.ready', utterance_id: this.speech });
     });
     if (event.type === 'tts.text' && (event.final || goLong)) queueMicrotask(() => {
@@ -129,14 +135,17 @@ function makeDevice(device: string) {
   async function post(target: CallTarget, body: string, voice?: VoiceInput) {
     const mid = 'input_' + (transcripts.length + 1);
     const reply = 'reply_' + (transcripts.length + 1);
-    const response = goLong ? 'You heard this. This tail was not heard.' :
+    const quiet = goQuiet;
+    goQuiet = false;
+    const response = quiet ? 'This entire reply was unheard.' : goLong ? 'You heard this. This tail was not heard.' :
       voice?.source === 'call' ? 'The build is green.' : 'I will check the logs.';
     const stream = () => manager.observe({ conversationId: target.conversationId, inputIds: [mid],
       sealed: response, messageId: reply, turnId: 'ham:fixture:' + mid, launchEpoch: 'fixture', revision: 1, final: !goLong });
+    activity.push(device + ':post:' + body);
     transcripts.push({ device, body, voice, id: mid });
     addRow(target, mid, body, voice, true);
-    if (voice) stream(); // deliberately before POST ack
-    if (goLong) {
+    if (voice && !quiet) stream(); // deliberately before POST ack
+    if (goLong || quiet) {
       pendingReply = (interrupted = true) => {
         addRow(target, reply, response, { reply: true, interrupted }, false);
         manager.observe({ conversationId: target.conversationId, inputIds: [mid], messageId: reply, sealed: response, final: true, interrupted });
@@ -193,10 +202,16 @@ function makeDevice(device: string) {
         },
         duck(on) { ducks.push(on); graph.duck(on); } };
     },
-    supportsOpus: mobileScenario === 'queue' ? supportsOggOpus : async () => mobileScenario === 'opus-failure',
+    supportsOpus: mobileScenario === 'legacy-queue-profile' ? supportsOggOpus : async () => mobileScenario === 'opus-failure',
     encodeOpus: async () => { throw new Error('Unsupported Opus encoder'); },
     send: post,
-    async cancel() { activity.push(device + ':cancelAgent'); pendingReply?.(); pendingReply = undefined; },
+    async cancel(_agent, expected) {
+      activity.push(device + ':cancelAgent');
+      activity.push(device + ':stop-target:' + (expected?.turnId ?? 'current'));
+      if (holdStop) await new Promise<void>(resolve => { resolveStop = resolve; });
+      pendingReply?.();
+      pendingReply = undefined;
+    },
     decrypt: async input => input,
     resolveTarget: async selected => Object.values(targets).find(t => t.agentId === selected.agent_instance_id),
     speakStatus: () => () => {},
@@ -218,21 +233,22 @@ Object.assign(window, {
       const socket = focus && sockets.get(focus.device_id);
       socket?.emit({ type: 'transcript.partial', utterance_id: socket.speech, text });
     },
-    finishBarge: (text?: string) => { finalSpeech = text ?? ''; capture?.end(true); },
-    finishLongReply: () => {
-      const socket = focus && sockets.get(focus.device_id);
-      if (!socket || !heldTurn) return;
-      socket.emit({ type: 'tts.segment.end', turn_id: heldTurn.turn_id, turn_seq: heldTurn.turn_seq,
-        segment_id: heldTurn.turn_id + 'second', text: 'This tail was not heard.' });
-      socket.emit({ type: 'tts.turn.end', turn_id: heldTurn.turn_id, turn_seq: heldTurn.turn_seq });
-      pendingReply?.(false);
-      pendingReply = undefined;
-    },
+    finishBarge: (text = 'Stop and let me continue') => { finalSpeech = text; capture?.end(true); },
     visibility: (state: DocumentVisibilityState) => {
       Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
       document.dispatchEvent(new Event('visibilitychange'));
     },
     longReply: () => { goLong = true; },
+    quietReply: () => { goQuiet = true; holdStop = true; },
+    workingTool: () => {
+      const input = transcripts.at(-1)!.id;
+      devices.desktop.manager.observeDelivery(targets.atlas.conversationId, input, 'ham:fixture:' + input, 'fixture');
+    },
+    acknowledgeStop: () => {
+      holdStop = false;
+      resolveStop?.();
+      resolveStop = undefined;
+    },
     heldTailAudible: () => !!heldTurn && !!segmentStarts.get(heldTurn.turn_id + 'second')?.(),
     activeDevice: () => focus?.device_id,
     async probeSilero() {
@@ -282,8 +298,10 @@ function Device({ device, visible, route }: { device: keyof typeof devices; visi
           <CallStrip conversationId={target.conversationId} />
           <form className="flex items-center gap-2 rounded-xl border border-subtle bg-surface-raised p-2" onSubmit={event => {
             event.preventDefault();
-            const voice = local.manager.typed(target.conversationId);
-            void local.post(target, draft, voice).then(mid => { if (voice) local.manager.register(target.conversationId, voice, mid); });
+            void local.manager.typed(target.conversationId).then(async voice => {
+              const mid = await local.post(target, draft, voice);
+              if (voice) local.manager.register(target.conversationId, voice, mid);
+            });
             setDraft('');
           }}>
             <input aria-label="Message" className="flex-1 bg-transparent p-2 outline-none" value={draft} onChange={event => setDraft(event.target.value)} />
