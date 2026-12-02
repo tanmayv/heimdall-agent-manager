@@ -38,15 +38,34 @@ Use a bridge whose local users you trust.
 
 ## Download, start and warm up
 
-Run these commands in order. Wait for each run to finish successfully before
-starting the next one. `ham-ctl app show <run-id>` reports run status and
-`ham-ctl app logs <run-id>` shows script output.
+1. Download the models while the app is stopped.
 
-```bash
-ham-ctl app run "$app" pull-models --env prod
-ham-ctl app start "$app" --env prod
-ham-ctl app run "$app" warmup --env prod
-```
+   ```bash
+   ham-ctl app run "$app" pull-models --env prod
+   ```
+
+   Use `ham-ctl app show <run-id>` on the returned script run ID and
+   wait for the download to finish successfully. If it fails, check
+   `ham-ctl app logs <run-id>` before going on.
+
+2. Start the app.
+
+   ```bash
+   ham-ctl app start "$app" --env prod
+   ```
+
+   Check the app run with `ham-ctl app show <run-id>`. Wait until its
+   status is `running` and leave it running for warmup.
+
+3. Warm up the running app.
+
+   ```bash
+   ham-ctl app run "$app" warmup --env prod
+   ```
+
+   Use `ham-ctl app show <run-id>` on the warmup script's run ID to check
+   that it finished successfully and `ham-ctl app logs <run-id>` for the
+   result of loading each model.
 
 - **`pull-models`** pulls the image if missing and downloads the model
   snapshots named in [model_aliases.json](model_aliases.json) from Hugging
