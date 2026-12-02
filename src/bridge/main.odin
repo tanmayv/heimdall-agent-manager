@@ -1,6 +1,7 @@
 package main
 
 import "core:crypto"
+import channelvault "odin_test:lib/channelvault"
 import "core:crypto/legacy/sha1"
 import base64 "core:encoding/base64"
 import "core:fmt"
@@ -1036,13 +1037,22 @@ bridge_hub_send :: proc(conn: ^ws.Connection, text: string) -> bool {
 
 // Scope-specific direct reply. This never enters worker completion capture
 // or generic chunking. It takes the same sequence lock as all Hub writes.
-bridge_hub_send_channel_vault :: proc(conn: ^ws.Connection, text: string) -> bool {
-	if len(text) == 0 || len(text) > contracts.BOT_CHANNEL_VAULT_MAX_FRAME ||
-	   len(text) > bridge_hub_runtime_chunk_payload_bytes() {return false}
+bridge_hub_send_channel_vault :: proc(conn: ^ws.Connection, text: string, artifact_id: string = "") -> bool {
+	large := artifact_id != ""
+	max_wire := contracts.BOT_CHANNEL_ARTIFACT_MAX_WIRE if large else min(contracts.BOT_CHANNEL_VAULT_MAX_FRAME,bridge_hub_runtime_chunk_payload_bytes())
+	if len(text)==0 || len(text)>max_wire do return false
 	sync.mutex_lock(&_bridge_hub_send_mu)
 	defer sync.mutex_unlock(&_bridge_hub_send_mu)
-	// The runtime connection carries send_disabled, checked under the writer lock.
-	return ws.send_text_sensitive(conn, text)
+	if !large do return ws.send_text_sensitive(conn, text)
+	scratch: [channelvault.ARTIFACT_WIRE_FRAME_BYTES]byte
+	defer crypto.zero_explicit(&scratch,len(scratch))
+	started := time.tick_now()
+	for offset:=0; offset<len(text); offset+=channelvault.ARTIFACT_WIRE_BODY_BYTES {
+		part := channelvault.artifact_wire_frame(text,artifact_id,offset,scratch[:])
+		if part=="" || time.tick_since(started)>=time.Duration(contracts.BOT_CHANNEL_ARTIFACT_MAX_AGE_MS)*time.Millisecond ||
+		   !ws.send_text_sensitive(conn,part) {return false}
+	}
+	return true
 }
 
 // bridge_hub_send_binary writes one BINARY frame (a pty_wire session frame) to the

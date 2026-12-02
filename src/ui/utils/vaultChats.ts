@@ -68,20 +68,34 @@ export async function decryptChatMessage<T extends ChatMessagePayload>(
   activeKey?: VaultKeyring | null,
 ): Promise<T> {
   const resolvedKey = activeKey || getActiveVaultKey();
-  if (!resolvedKey || !message.body || (!isVaultArmored(message.body) && !containsVaultArmored(message.body))) {
-    return message;
+  if (!resolvedKey) return message;
+  let result = message;
+  if (message.body && (isVaultArmored(message.body) || containsVaultArmored(message.body))) {
+    try {
+      const body = isVaultArmored(message.body)
+        ? await decryptVaultText(message.body, resolvedKey)
+        : await decryptEmbeddedVaultTokens(message.body, resolvedKey);
+      result = { ...message, body };
+    } catch {}
   }
+
+  // The normal chat shape is restored only on a device with the owner's vault.
+  // Leave existing live-call metadata objects and locked ciphertext untouched.
   try {
-    const decryptedBody = isVaultArmored(message.body)
-      ? await decryptVaultText(message.body, resolvedKey)
-      : await decryptEmbeddedVaultTokens(message.body, resolvedKey);
-    return {
-      ...message,
-      body: decryptedBody,
-    };
-  } catch {
-    return message;
-  }
+    const raw = message.metadata ?? message.metadata_json ?? message.metadataJson;
+    const metadata = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    const token = metadata?.voice;
+    if (typeof token !== 'string' || token.length > 1024 || !isVaultArmored(token)) return result;
+    const plain = await decryptVaultText(token, resolvedKey);
+    if (plain.length > 512) return result;
+    const voice = JSON.parse(plain);
+    if (voice?.source === 'voice_note' && ['telegram', 'whatsapp', 'web'].includes(voice.channel)
+        && typeof voice.language === 'string' && voice.language.length <= 32
+        && typeof voice.duration_s === 'number' && voice.duration_s > 0 && voice.duration_s <= 600) {
+      return { ...result, metadata: { ...metadata, voice } };
+    }
+  } catch {}
+  return result;
 }
 
 /**

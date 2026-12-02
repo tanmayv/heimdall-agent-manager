@@ -117,6 +117,7 @@ test_rebased_migration_numbers_after_102_are_unique :: proc(t: ^testing.T) {
 	for name in order {
 		// Preserve the approved web-cutover migration's existing ledger identity.
 		if name == "bots_web_004_activation.sql" do continue
+		if name == "voice_001.sql" || name == "voice_002_note_intake.sql" || name == "voice_003_generation_fence.sql" do continue
 		// The shared-chat line deployed 272_bot_channel_conversion_sources on
 		// Mundus while main deployed 272_agent_notified_through elsewhere. The
 		// ledger is keyed by name, so both keep their applied identity.

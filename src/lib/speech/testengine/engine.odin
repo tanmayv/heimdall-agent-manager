@@ -153,3 +153,20 @@ ogg :: proc() -> []byte {
 	}
 	return out[:]
 }
+
+// Two Opus silence packets in MediaRecorder-style WebM, with unknown-size
+// Segment and first Cluster and no Duration element.
+webm :: proc(second_stamp_ms: u16 = 1000) -> []byte {
+	prefix :: "\x1a\x45\xdf\xa3\x87\x42\x82\x84webm" +
+		"\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x90\xae\x8e" +
+		"\xd7\x81\x01\x83\x81\x02\x86\x86A_OPUS" +
+		"\x1f\x43\xb6\x75\xff\xe7\x81\x00" +
+		"\xa3\x87\x81\x00\x00\x80\xf8\xff\xfe" +
+		"\x1f\x43\xb6\x75\x8d\xe7\x82"
+	tail :: "\xa3\x87\x81\x00\x14\x80\xf8\xff\xfe"
+	out := make([]byte,len(prefix)+2+len(tail),context.temp_allocator)
+	copy(out,prefix)
+	out[len(prefix)],out[len(prefix)+1]=byte(second_stamp_ms>>8),byte(second_stamp_ms&0xff)
+	copy(out[len(prefix)+2:],tail)
+	return out
+}

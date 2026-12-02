@@ -146,6 +146,8 @@ transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seco
 	req.max_response_bytes = 256*1024
 	filename, content_type := "clip.wav", "audio/wav"
 	if format == .Ogg_Opus do filename, content_type = "clip.ogg", "audio/ogg"
+	if format == .MP3 do filename, content_type = "clip.mp3", "audio/mpeg"
+	if format == .WebM_Opus do filename, content_type = "clip.webm", "audio/webm"
 	parts := make([dynamic]httpc.Multipart_Part, context.temp_allocator)
 	append(&parts, httpc.Multipart_Part{name = "file", filename = filename, content_type = content_type, value = audio})
 	add_field :: proc(parts: ^[dynamic]httpc.Multipart_Part, name, value: string) {

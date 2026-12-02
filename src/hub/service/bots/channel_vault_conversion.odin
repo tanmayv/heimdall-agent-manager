@@ -8,6 +8,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import channel "odin_test:hub/service/channel"
 import vault "odin_test:lib/vault"
+import speech "odin_test:lib/speech"
 
 Channel_Vault_Exchange :: struct {
 	ctx: rawptr,
@@ -45,6 +46,7 @@ Conversion_Intent :: struct {
 	owner, binding, input, provider, reply: string,
 	event: channel.Inbound,
 	media: []byte,
+	artifact_media: bool,
 }
 
 // Read both authorities in one transaction. Release the transaction before
@@ -77,6 +79,10 @@ convert_channel_text :: proc(s: ^Bots_Service, intent: Conversion_Intent, consum
 	if intent.reply == "" do req.body = intent.event.text
 	if len(intent.media) > 0 {
 		req.operation = "seal_media"
+		if intent.artifact_media && len(intent.media) > contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT {
+			if !authority.artifact_seal do return "", bots_detail_error(.Bridge_Offline, "channel_media_artifact_unsupported")
+			req.operation = contracts.BOT_CHANNEL_ARTIFACT_OPERATION
+		}
 		req.body = string(intent.media)
 	}
 	if s.channel_vault_exchange.run == nil do return "", bots_detail_error(.Bridge_Offline, "channel_vault_bridge_unavailable")
@@ -103,7 +109,7 @@ convert_channel_text :: proc(s: ^Bots_Service, intent: Conversion_Intent, consum
 		else do consumer.accept(consumer.ctx,current.provider,current.recipient,result.body)
 		return "", {}
 	}
-	if len(result.body) > contracts.BOT_CHANNEL_VAULT_MAX_TOKEN do return "", bots_detail_error(.Validation_Failed, "channel_vault_invalid_response")
+	if len(result.body) > contracts.bot_channel_vault_result_limit(req.operation) do return "", bots_detail_error(.Validation_Failed, "channel_vault_invalid_response")
 	vid, epoch, cipher, parsed := vault.envelope_parse(result.body, context.temp_allocator)
 	defer delete(cipher, context.temp_allocator)
 	expected, valid_id := vault.vault_id_from_hex(authority.vault_id)
@@ -117,18 +123,23 @@ convert_channel_text :: proc(s: ^Bots_Service, intent: Conversion_Intent, consum
 Canonical_Media_Seal :: struct {
 	token, mime: string,
 	source: Channel_Vault_Prepared,
+	duration_s: f64,
 }
 
 // Only the exact verified provider update may fetch its media. We request at
-// most one scoped vault frame and use the normal artifact envelope. No raw
-// file, provider fetch reference, or caption is written to a legacy spool.
+// one scoped vault conversion and use the normal artifact envelope. Large
+// voice media uses the artifact-sized wire lane, not chunked storage.
 seal_canonical_channel_media :: proc(s: ^Bots_Service, owner, binding, input, provider: string, event: channel.Inbound) -> (Canonical_Media_Seal,string,domain.Domain_Error) {
 	a := bots_adapter(s,provider)
 	if a==nil || a.media_fetch==nil || event.media.file_ref=="" do return {},"Attachment unavailable.",{}
+	voice := event.media.kind == .Voice || event.media.kind == .Audio
+	too_large := "not transcribed: too large" if voice else "Attachment exceeds the current channel upload limit."
 	max_bytes := i64(contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT)
-	if event.media.size>max_bytes do return {},"Attachment exceeds the current channel upload limit.",{}
-	intent := Conversion_Intent{owner=owner,binding=binding,input=input,provider=provider,event=event}
-	initial, _, auth_err := channel_conversion_snapshot(s,intent)
+	if voice do max_bytes = i64(contracts.ARTIFACT_MAX_CONTENT_BYTES)
+	if a.media.fetch_max_bytes > 0 do max_bytes = min(max_bytes, a.media.fetch_max_bytes)
+	if event.media.size > max_bytes do return {},too_large,{}
+	intent := Conversion_Intent{owner=owner,binding=binding,input=input,provider=provider,event=event,artifact_media=voice}
+	initial, authority, auth_err := channel_conversion_snapshot(s,intent)
 	if auth_err.code!=.None do return {},"",auth_err
 	if !canonical_channel_sender_matches(provider,initial.recipient,initial.external_user_id,event) do return {},"",channel_conversion_denied()
 	f, provider_err := a.media_fetch(a.ctx,event.media.file_ref,max_bytes)
@@ -139,12 +150,15 @@ seal_canonical_channel_media :: proc(s: ^Bots_Service, owner, binding, input, pr
 	}
 	#partial switch provider_err.kind {
 	case .None:
-	case .Media_Too_Large: return {},"Attachment exceeds the current channel upload limit.",{}
+	case .Media_Too_Large: return {},too_large,{}
 	case .Media_Unavailable,.Invalid_Request: return {},"Attachment unavailable.",{}
 	case: return {},"",bots_detail_error(.Provider_Unavailable,"channel_media_fetch_pending")
 	}
 	if len(f.bytes)==0 do return {},"Attachment unavailable.",{}
-	if len(f.bytes)>int(max_bytes) do return {},"Attachment exceeds the current channel upload limit.",{}
+	if len(f.bytes)>int(max_bytes) do return {},too_large,{}
+	if voice && len(f.bytes)>contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT && !authority.artifact_seal {
+		return {},"Attachment unavailable.",{}
+	}
 	intent.media=f.bytes
 	confirmed: Channel_Vault_Prepared
 	token, conversion_err := convert_channel_text(s,intent,{},&confirmed)
@@ -155,5 +169,7 @@ seal_canonical_channel_media :: proc(s: ^Bots_Service, owner, binding, input, pr
 	}
 	mime := bots_media_mime(event.media.kind,f.mime if f.mime!="" else event.media.mime)
 	if event.media.kind==.Image do mime=bots_media_sniff_image(f.bytes,mime)
-	return {token,strings.clone(mime,context.temp_allocator),confirmed},"",{}
+	duration: f64
+	if voice do _, duration = speech.audio_info(f.bytes)
+	return {token,strings.clone(mime,context.temp_allocator),confirmed,duration},"",{}
 }
