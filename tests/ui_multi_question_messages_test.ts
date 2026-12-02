@@ -327,8 +327,11 @@ test('an action card decided in the chat reports its outcome and keeps the quest
     assert.equal(reads, before);
     kept('after the echo');
     // Another tab or device decided a card: the event expires the controls until the read.
+    // §2.4.2 (chat scroll fix): while the read is pending they stay laid out but inert, so the
+    // card does not collapse under the reader; nothing can be answered until the read.
     await created('msg_elsewhere');
-    assert.equal(h.q('chat-questions-source-submit'), null);
+    assert.ok(h.q('chat-questions-source-form')?.getAttribute('aria-disabled') === 'true', 'expired controls are inert until the read');
+    assert.ok(h.q('chat-questions-source-submit')?.disabled === true, 'submit is disabled until the read');
     await wait();
     kept('after another tab reported an outcome');
     asked = false;
