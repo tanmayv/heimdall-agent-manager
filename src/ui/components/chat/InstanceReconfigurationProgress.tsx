@@ -1,9 +1,27 @@
 import { useEffect, useState } from 'react';
+import { StatusPill } from '@ui';
+import type { Emphasis, Tone } from '../ui/types';
 import { VaultText } from '../vault/VaultText';
 import type { InstanceReconfiguration } from '../../api/endpoints/agents';
 
 function permissionLabel(mode: string | undefined): string {
   return mode === 'ask' ? 'Approvals required' : mode === 'yolo' ? 'Permissions bypassed' : 'Agent default permissions';
+}
+
+/**
+ * Per-row status chip. It used to be a bare rounded span with only a text color, so
+ * "Needs attention" sat on a transparent pill over the card. It now uses the shared
+ * StatusPill tokens; the row that needs the user is painted solid (warning: "needs a
+ * person") so it reads as a badge in light and dark themes.
+ */
+function RowStatus({ status, tone, debugId }: { status: string; tone: 'success' | 'attention' | 'pending' | 'neutral'; debugId: string }) {
+  const pillTone: Tone = tone === 'attention' ? 'warning' : tone;
+  const emphasis: Emphasis = tone === 'attention' ? 'solid' : 'soft';
+  return (
+    <StatusPill tone={pillTone} emphasis={emphasis} data-debug-id={debugId} data-status-tone={tone} className="shrink-0">
+      {status}
+    </StatusPill>
+  );
 }
 
 export default function InstanceReconfigurationProgress({ operation }: { operation: InstanceReconfiguration }) {
@@ -38,7 +56,9 @@ export default function InstanceReconfigurationProgress({ operation }: { operati
             <div className="break-words text-sm font-medium text-primary">{row.config.bridge_label || row.config.bridge_id} · {row.config.project_id ? <VaultText value={row.config.project_label || row.config.project_id} fallback="Project" /> : 'No project'}</div>
             <div className="break-words text-xs text-muted">{row.config.provider} · {row.config.model}{permissionChanged ? ` · ${permissionLabel(row.config.permission_mode)}` : ''}</div>
           </div>
-          <span className={`shrink-0 rounded-full px-2 py-1 text-xs ${row.complete ? 'text-success' : failed && ((row.key === 'source' && !operation.source_stopped) || (row.key === 'destination' && operation.source_stopped)) ? 'text-danger' : row.status.endsWith('…') ? 'text-accent' : 'text-muted'}`}>{row.status}</span>
+          <RowStatus status={row.status} tone={row.complete ? 'success'
+            : failed && ((row.key === 'source' && !operation.source_stopped) || (row.key === 'destination' && operation.source_stopped)) ? 'attention'
+            : row.status.endsWith('…') ? 'pending' : 'neutral'} debugId={`conversation-reconfiguration-${row.key}-status`} />
         </div>
       ))}
       {operation.failure_message ? <p className={`mt-2 text-xs ${recoveryStopped ? 'text-muted' : 'text-danger'}`}>{operation.failure_message}{!recoveryStopped ? ' This conversation remains read-only until recovery is confirmed.' : ''}</p> : null}

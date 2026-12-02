@@ -207,12 +207,15 @@ export function RuntimeSection(props: RuntimeSectionProps) {
           </Text>
         ) : null}
 
-        <div className="mt-4 flex items-center gap-2">
+        {/* The runtime actions are equal-width cells of a 2x2 grid (lifecycle row, then the
+            force row) so they line up and stay readable at phone width. */}
+        <div className="mt-4 grid min-w-0 grid-cols-2 gap-2" data-debug-id="agent-panel-runtime-actions">
           {stopped ? (
             <Button
               variant="secondary"
               data-debug-id="agent-panel-runtime-start"
-              className={controlSize}
+              width="full"
+              className={`${controlSize} min-w-0`}
               leading={<Icon name="play" size="sm" />}
               disabled={actionsDisabled}
               loading={pendingAction === 'start'}
@@ -225,7 +228,8 @@ export function RuntimeSection(props: RuntimeSectionProps) {
               <Button
                 variant="secondary"
                 data-debug-id="agent-panel-runtime-restart"
-                className={controlSize}
+                width="full"
+                className={`${controlSize} min-w-0`}
                 leading={<Icon name="refresh" size="sm" />}
                 disabled={actionsDisabled || view.state !== 'running'}
                 loading={pendingAction === 'restart'}
@@ -236,7 +240,8 @@ export function RuntimeSection(props: RuntimeSectionProps) {
               <Button
                 variant="secondary"
                 data-debug-id="agent-panel-runtime-stop"
-                className={controlSize}
+                width="full"
+                className={`${controlSize} min-w-0`}
                 leading={<Icon name="stop" size="sm" />}
                 disabled={actionsDisabled || view.state !== 'running'}
                 loading={pendingAction === 'stop'}
@@ -247,12 +252,13 @@ export function RuntimeSection(props: RuntimeSectionProps) {
             </>
           )}
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-2" data-debug-id="agent-panel-runtime-force-actions">
+        <div className="mt-2 grid min-w-0 grid-cols-2 gap-2" data-debug-id="agent-panel-runtime-force-actions">
           <Button
             variant="secondary"
             tone="danger"
             data-debug-id="agent-panel-runtime-force-restart"
-            className={controlSize}
+            width="full"
+            className={`${controlSize} min-w-0`}
             disabled={forceDisabled}
             loading={pendingAction === 'force_restart'}
             onClick={() => ask('restart')}
@@ -262,9 +268,10 @@ export function RuntimeSection(props: RuntimeSectionProps) {
           {props.showForceStop ? (
             <Button
               variant="secondary"
-            tone="danger"
+              tone="danger"
               data-debug-id="agent-panel-runtime-force-stop"
-              className={controlSize}
+              width="full"
+              className={`${controlSize} min-w-0`}
               disabled={forceDisabled}
               loading={pendingAction === 'force_stop'}
               onClick={() => ask('stop')}

@@ -403,6 +403,48 @@ test('Runtime card renders status, config, folder and running actions', async ()
   });
 });
 
+test('Runtime card: actions are equal-width cells of a 2x2 grid that fits a phone', async () => {
+  await withDom(375, async ({ doc, render }) => {
+    const { RuntimeSection } = await import('../src/ui/components/agentSettings/RuntimeSection.tsx');
+    const { props } = runtimeProps();
+    await render(React.createElement(RuntimeSection, props));
+    for (const row of ['agent-panel-runtime-actions', 'agent-panel-runtime-force-actions']) {
+      const cls = q(doc, row)!.className.split(/\s+/);
+      assert.ok(cls.includes('grid') && cls.includes('grid-cols-2'), `${row} is a two-column grid`);
+      assert.ok(!cls.includes('flex-wrap'), `${row} no longer wraps unevenly`);
+    }
+    const ids = ['restart', 'stop', 'force-restart', 'force-stop'];
+    for (const id of ids) {
+      const cls = q(doc, `agent-panel-runtime-${id}`)!.className.split(/\s+/);
+      assert.ok(cls.includes('w-full') && cls.includes('min-w-0'), `${id} fills its cell and may shrink`);
+    }
+    assert.deepEqual(
+      ids.map((id) => q(doc, `agent-panel-runtime-${id}`)!.parentElement!.getAttribute('data-debug-id')),
+      ['agent-panel-runtime-actions', 'agent-panel-runtime-actions', 'agent-panel-runtime-force-actions', 'agent-panel-runtime-force-actions'],
+      'two buttons per row: lifecycle, then force',
+    );
+  });
+});
+
+test('Reconfiguration progress: "Needs attention" is a solid warning StatusPill, not a transparent span', async () => {
+  await withDom(1440, async ({ doc, render }) => {
+    const { default: InstanceReconfigurationProgress } = await import('../src/ui/components/chat/InstanceReconfigurationProgress.tsx');
+    const config = { bridge_id: 'brg_1', bridge_label: 'riverwood', project_id: '', provider: 'claude', model: 'opus', permission_mode: 'ask' };
+    const operation = { operation_id: 'op1', revision: 2, phase: 'failed', failure_code: 'start_failed', failure_message: '',
+      source_stopped: true, destination_committed: true, updated_at: new Date().toISOString(), source: config, destination: config } as any;
+    await render(React.createElement(InstanceReconfigurationProgress, { operation }));
+    const badge = q(doc, 'conversation-reconfiguration-destination-status')!;
+    assert.equal(badge.textContent, 'Needs attention');
+    assert.equal(badge.getAttribute('data-status-tone'), 'attention');
+    const cls = badge.className.split(/\s+/);
+    assert.ok(cls.includes('bg-warning') && cls.includes('text-canvas'), 'solid token background, readable in both themes');
+    assert.ok(!cls.some((c) => c.endsWith('-soft') || c === 'bg-transparent'), 'no translucent tint');
+    const source = q(doc, 'conversation-reconfiguration-source-status')!;
+    assert.equal(source.textContent, 'Stopped');
+    assert.ok(source.className.split(/\s+/).includes('bg-success-soft'), 'other rows keep a soft StatusPill');
+  });
+});
+
 test('Runtime card: stopped shows Start only; restarting disables Restart/Stop and shows a spinner', async () => {
   await withDom(1440, async ({ doc, render }) => {
     const { RuntimeSection } = await import('../src/ui/components/agentSettings/RuntimeSection.tsx');

@@ -315,14 +315,67 @@ test('QueuedMessages: left bubbles without time, one batch action, honest states
     assert.ok((pendingBtn as HTMLButtonElement).disabled, 'no double submit while pending');
 
     await render({ batchId: 'b', requestId: 'r', launchEpoch: 'e', attempt: 1, state: 'failed', error: 'cancel_timeout', messageIds: ['m1', 'm2'] });
-    assert.match(q('conversation-queued-title')!.textContent!, /Not sent yet/);
+    // The messages are saved at the Hub; only the agent notification failed: warning, not red.
+    assert.equal(q('conversation-queued-title')!.textContent, 'Saved \u2013 agent not notified');
+    assert.equal(q('conversation-queued-title')!.getAttribute('data-label-tone'), 'warning');
+    assert.ok(q('conversation-queued-title')!.className.includes('text-warning'));
+    assert.ok(!dom.window.document.body.innerHTML.includes('text-danger'), 'no error red for a saved message');
+    assert.ok(!dom.window.document.body.textContent!.includes('Not sent yet'));
+    assert.equal(q('conversation-queued-retry')!.textContent!.trim(), 'Retry');
+    assert.match(q('conversation-queued-status')!.textContent!, /2 messages saved, the agent was not notified/);
     await act(async () => q('conversation-queued-retry')!.click());
     assert.equal(retried, 1);
     assert.match(q('conversation-queued-status')!.textContent!, /Couldn't stop the current turn in time/);
 
     await render(null, sendNowErrorText('stale_epoch'));
-    assert.match(q('conversation-queued-title')!.textContent!, /Not sent yet/);
+    assert.equal(q('conversation-queued-title')!.textContent, 'Saved \u2013 agent not notified');
+    assert.equal(q('conversation-queued-title')!.getAttribute('data-label-tone'), 'warning');
+    assert.match(q('conversation-queued-title')!.getAttribute('title')!, /^Saved, but the agent was not notified yet\. The agent restarted/);
     assert.equal(all('[data-debug-id="conversation-queued-send-now"]').length, 1, 'a new Send now is offered');
+    await act(async () => root.unmount());
+  } finally {
+    Object.assign(globalThis, previous);
+  }
+});
+
+test('UnreadSendNow: a failed notice or local error says the messages are saved and the agent was not notified, with Retry', async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'https://hub.test/', pretendToBeVisual: true });
+  const names = ['window', 'document', 'HTMLElement', 'Node', 'IS_REACT_ACT_ENVIRONMENT'];
+  const previous = Object.fromEntries(names.map((name) => [name, (globalThis as any)[name]]));
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true });
+  try {
+    const { UnreadSendNow } = await import('../src/ui/components/chat/QueuedMessages.tsx');
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as HTMLElement | null;
+    let retried = 0;
+    let sent = 0;
+    const render = async (phase: 'idle' | 'pending' | 'failed', error = '', localError = '') => {
+      await act(async () => root.render(React.createElement(UnreadSendNow, {
+        unread: 2, state: 'pending', phase, error, tooltip: 'tip', localError,
+        onSendNow: () => { sent += 1; }, onRetry: () => { retried += 1; },
+      })));
+    };
+    await render('idle');
+    assert.equal(q('conversation-queued-title')!.textContent, '2 messages not read yet');
+    assert.equal(q('conversation-queued-title')!.getAttribute('data-label-tone'), 'faint');
+
+    await render('failed', 'bridge_offline');
+    const title = q('conversation-queued-title')!;
+    assert.equal(title.textContent, 'Saved \u2013 agent not notified');
+    assert.equal(title.getAttribute('data-label-tone'), 'warning');
+    assert.ok(title.className.includes('text-warning') && !title.className.includes('text-danger'), 'warning tone, not error red');
+    assert.match(title.getAttribute('title')!, /^Saved, but the agent was not notified yet\. The agent's bridge is offline/);
+    assert.ok(!dom.window.document.body.textContent!.includes('Not sent yet'));
+    assert.ok(!dom.window.document.body.innerHTML.includes('text-danger'));
+    await act(async () => q('conversation-queued-retry')!.click());
+    assert.equal(retried, 1);
+
+    await render('idle', '', sendNowErrorText('stale_epoch'));
+    assert.equal(q('conversation-queued-title')!.textContent, 'Saved \u2013 agent not notified');
+    assert.equal(q('conversation-queued-title')!.getAttribute('data-label-tone'), 'warning');
+    await act(async () => q('conversation-queued-send-now')!.click());
+    assert.equal(sent, 1, 'Send now is offered again after a local error');
     await act(async () => root.unmount());
   } finally {
     Object.assign(globalThis, previous);

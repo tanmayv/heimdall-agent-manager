@@ -21,6 +21,13 @@ const BUBBLE_WIDTH_CLASS = 'flex min-w-0 max-w-[86%] flex-col items-start sm:max
 const CLAMP_PX = 132;
 const CLAMP_FADE = 'linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent)';
 const QUIET_ACTION = 'shrink-0 !px-1.5 !py-0.5 text-[11px] max-sm:-my-2 max-sm:min-h-11';
+/**
+ * Every message in this tray is already saved at the Hub. When Send now or the agent notice
+ * fails, only the notification is missing, so the label says so in a warning tone instead of
+ * the red "Not sent yet" that read as a lost message next to a sent one.
+ */
+const NOT_NOTIFIED_LABEL = 'Saved \u2013 agent not notified';
+const NOT_NOTIFIED_HINT = 'Saved, but the agent was not notified yet';
 
 type Tone = 'queued' | 'sending' | 'failed';
 
@@ -47,7 +54,7 @@ function QueuedBubble({ message, tone, title, renderBody, bubbleRef }: {
     return () => observer?.disconnect();
   }, [message.body]);
   const toneClass = tone === 'sending' ? 'opacity-60'
-    : tone === 'failed' ? '[border-color:color-mix(in_srgb,var(--color-danger)_50%,transparent)] opacity-70'
+    : tone === 'failed' ? '[border-color:color-mix(in_srgb,var(--color-warning)_50%,transparent)] opacity-70'
     : 'opacity-85';
   return (
     <li data-debug-id={`conversation-queued-item-${message.messageId}`} data-queued-item={message.key} data-queued-tone={tone}
@@ -68,12 +75,12 @@ function QueuedBubble({ message, tone, title, renderBody, bubbleRef }: {
 
 /** Small label lined up with the bubble text, with at most one quiet action beside it. */
 function GroupLabel({ children, action, tone = 'faint', title, debugId }: {
-  children: ReactNode; action?: ReactNode; tone?: 'faint' | 'danger'; title?: string; debugId?: string;
+  children: ReactNode; action?: ReactNode; tone?: 'faint' | 'warning'; title?: string; debugId?: string;
 }) {
   return (
     <li role="presentation" className="flex min-h-7 items-center justify-start gap-1 pl-[15px]">
-      <span data-debug-id={debugId} title={title}
-        className={`inline-flex min-w-0 items-center gap-1 truncate text-[11px] font-medium leading-4 ${tone === 'danger' ? 'text-danger' : 'text-faint'}`}>
+      <span data-debug-id={debugId} data-label-tone={tone} title={title}
+        className={`inline-flex min-w-0 items-center gap-1 truncate text-[11px] font-medium leading-4 ${tone === 'warning' ? 'text-warning' : 'text-faint'}`}>
         {children}
       </span>
       {action}
@@ -121,7 +128,7 @@ export function QueuedMessages({
   const parts: string[] = [];
   if (sending.length) parts.push(`Sending ${count(sending.length)}.`);
   if (pending) parts.push(`Sending ${count(batch.length || waiting.length)} now.`);
-  else if (failed) parts.push(`${sendNowErrorText(batchError)} ${count(batch.length)} not sent yet.`);
+  else if (failed) parts.push(`${sendNowErrorText(batchError)} ${count(batch.length)} saved, the agent was not notified.`);
   else if (localError) parts.push(localError);
   if (!pending && !failed && waiting.length) parts.push(`${count(waiting.length)} will be sent after this turn.`);
   if ((pending || failed) && batch.length && waiting.length) parts.push(`${count(waiting.length)} arrived later and wait for their own Send now.`);
@@ -139,19 +146,19 @@ export function QueuedMessages({
     );
   } else if (failed) {
     queuedLead = (
-      <GroupLabel debugId="conversation-queued-title" tone="danger" title={sendNowErrorText(batchError)} action={
+      <GroupLabel debugId="conversation-queued-title" tone="warning" title={`${NOT_NOTIFIED_HINT}. ${sendNowErrorText(batchError)}`} action={
         <Button size="sm" variant="ghost" data-debug-id="conversation-queued-retry"
           aria-label={`Retry sending ${count(batch.length)} now`} title={tooltip}
-          className={`${QUIET_ACTION} text-danger`} leading={<Icon name="refresh" size={12} />} onClick={onRetry}>
+          className={`${QUIET_ACTION} text-warning`} leading={<Icon name="refresh" size={12} />} onClick={onRetry}>
           Retry
         </Button>
-      }><Icon name="alert" size={12} className="shrink-0" />Not sent yet</GroupLabel>
+      }><Icon name="alert" size={12} className="shrink-0" />{NOT_NOTIFIED_LABEL}</GroupLabel>
     );
   } else if (waiting.length) {
     queuedLead = (
-      <GroupLabel debugId="conversation-queued-title" tone={localError ? 'danger' : 'faint'}
-        title={localError || tooltip} action={sendNowButton}>
-        {localError ? <><Icon name="alert" size={12} className="shrink-0" />Not sent yet</> : 'After this turn'}
+      <GroupLabel debugId="conversation-queued-title" tone={localError ? 'warning' : 'faint'}
+        title={localError ? `${NOT_NOTIFIED_HINT}. ${localError}` : tooltip} action={sendNowButton}>
+        {localError ? <><Icon name="alert" size={12} className="shrink-0" />{NOT_NOTIFIED_LABEL}</> : 'After this turn'}
       </GroupLabel>
     );
   }
@@ -166,7 +173,7 @@ export function QueuedMessages({
           title="Saved, not yet received by the agent">Sending</GroupLabel> : null}
         {sending.map((m) => <QueuedBubble key={m.key} message={m} tone="sending" title="Sending" renderBody={renderBody} bubbleRef={bubbleRef} />)}
         {queuedLead}
-        {batch.map((m) => <QueuedBubble key={m.key} message={m} tone={batchTone} title={pending ? 'Sending now' : 'Not sent yet'} renderBody={renderBody} bubbleRef={bubbleRef} />)}
+        {batch.map((m) => <QueuedBubble key={m.key} message={m} tone={batchTone} title={pending ? 'Sending now' : NOT_NOTIFIED_HINT} renderBody={renderBody} bubbleRef={bubbleRef} />)}
         {(pending || failed) && batch.length > 0 && waiting.length > 0 ? (
           <GroupLabel debugId="conversation-queued-later" title="Arrived after Send now: waits for its own Send now">
             Arrived later
@@ -219,7 +226,7 @@ export function UnreadSendNow({ unread, state, phase, error, tooltip, localError
     action = (
       <Button size="sm" variant="ghost" data-debug-id="conversation-queued-retry"
         aria-label={`Retry asking the agent to read ${count(unread)} now`} title={tooltip}
-        className={`${QUIET_ACTION} text-danger`} leading={<Icon name="refresh" size={12} />} onClick={onRetry}>
+        className={`${QUIET_ACTION} text-warning`} leading={<Icon name="refresh" size={12} />} onClick={onRetry}>
         Retry
       </Button>
     );
@@ -246,9 +253,9 @@ export function UnreadSendNow({ unread, state, phase, error, tooltip, localError
       aria-label="Messages the agent has not read yet" className="mb-2">
       <span data-debug-id="conversation-queued-status" role="status" aria-live="polite" className="sr-only">{announcement}</span>
       <ol className="flex min-w-0 flex-col pl-[6px] pr-1">
-        <GroupLabel debugId="conversation-queued-title" tone={failed ? 'danger' : 'faint'}
-          title={phase === 'failed' ? sendNowErrorText(error) : localError || spoken} action={action}>
-          {failed ? <><Icon name="alert" size={12} className="shrink-0" />Not sent yet</> : label}
+        <GroupLabel debugId="conversation-queued-title" tone={failed ? 'warning' : 'faint'}
+          title={phase === 'failed' ? `${NOT_NOTIFIED_HINT}. ${sendNowErrorText(error)}` : localError ? `${NOT_NOTIFIED_HINT}. ${localError}` : spoken} action={action}>
+          {failed ? <><Icon name="alert" size={12} className="shrink-0" />{NOT_NOTIFIED_LABEL}</> : label}
         </GroupLabel>
       </ol>
     </section>

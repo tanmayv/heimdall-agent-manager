@@ -527,7 +527,8 @@ test('ACP pane: a failed batch says so and Retry reuses its request_id for the m
     await wait(() => Boolean(q('conversation-queued-retry')), 'Retry offered');
     await act(async () => { await new Promise(r => setTimeout(r, 60)); });
     assert.ok(q('conversation-queued-retry'), 'still offered after the Send now state refetch');
-    assert.match(q('conversation-queued-title')!.textContent || '', /Not sent yet/);
+    assert.match(q('conversation-queued-title')!.textContent || '', /Saved \u2013 agent not notified/);
+    assert.equal(q('conversation-queued-title')!.getAttribute('data-label-tone'), 'warning', 'saved messages never read as lost');
     assert.match(q('conversation-queued-status')!.textContent || '', /bridge is offline\. Still waiting/);
     assert.deepEqual(queuedIds(), ['msg_m1', 'msg_m2'], 'nothing moved into the chat');
     await act(async () => q('conversation-queued-retry')!.click());
