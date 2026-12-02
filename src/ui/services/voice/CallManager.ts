@@ -141,7 +141,6 @@ interface Run {
   timer?: ReturnType<typeof setTimeout>;
   watchdog?: ReturnType<typeof setTimeout>;
   statusTimer?: ReturnType<typeof setTimeout>;
-  statusCancel?: () => void;
   statusQueue: string[];
   ttsUnavailable: boolean;
   wakeFailed: boolean;
@@ -231,6 +230,8 @@ export class CallManager {
   private listeners = new Set<() => void>();
   private run?: Run;
   private releasePending?: Promise<void>;
+  // The failed-wake cue may outlive its run while the error is shown.
+  private statusCancel?: () => void;
   private foreground = true;
   constructor(private readonly env: CallEnvironment) {}
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -258,6 +259,7 @@ export class CallManager {
     const conflict = this.state.conflict;
     if (!this.foreground || this.run && !choice) return;
     if (choice && !conflict) return;
+    this.statusCancel?.();
     this.update({ conflict: undefined, error: undefined });
     if (this.run) this.dispose(this.run, false);
     let r!: Run;
@@ -308,14 +310,23 @@ export class CallManager {
     }
   }
 
-  dismiss = () => this.update({ conflict: undefined, error: undefined });
+  dismiss = () => {
+    if (!this.run) this.statusCancel?.();
+    this.update({ conflict: undefined, error: undefined });
+  };
   hangup = () => { if (this.run) this.dispose(this.run, true); };
-  destroy = () => { if (this.run) this.dispose(this.run, false); };
+  destroy = () => {
+    this.statusCancel?.();
+    if (this.run) this.dispose(this.run, false);
+  };
   setForeground = (visible: boolean) => {
     if (this.foreground === visible) return;
     this.foreground = visible;
     const r = this.run;
-    if (!r) return;
+    if (!r) {
+      if (!visible) this.statusCancel?.();
+      return;
+    }
     if (visible) this.resumeAudio();
     else {
       r.activation = undefined;
@@ -366,7 +377,7 @@ export class CallManager {
     try { r.socket.send(data instanceof Uint8Array ? data : JSON.stringify(data)); return true; }
     catch { this.pause(r); return false; }
   }
-  private closeAttachment(r: Run) {
+  private closeAttachment(r: Run, keepStatus = false) {
     clearTimeout(r.watchdog);
     clearTimeout(r.statusTimer);
     r.statusTimer = undefined;
@@ -381,8 +392,7 @@ export class CallManager {
     r.captureAbort = undefined;
     r.playback.clear();
     r.playback.duck(false);
-    r.statusCancel?.();
-    r.statusCancel = undefined;
+    if (!keepStatus) this.statusCancel?.();
     r.statusQueue = [];
     r.segment = undefined;
     r.turn = undefined;
@@ -401,7 +411,7 @@ export class CallManager {
     r.pending = [];
     r.up = r.down = r.turnSeq = 0;
   }
-  private dispose(r: Run, hangup: boolean) {
+  private dispose(r: Run, hangup: boolean, keepStatus = false) {
     if (!this.isCurrent(r)) return;
     if (hangup && r.acquisition) {
       const work = r.acquisition.catch(() => undefined).then(async result => {
@@ -418,7 +428,7 @@ export class CallManager {
     r.abort.abort();
     clearTimeout(r.timer);
     this.releaseWakeLock(r);
-    this.closeAttachment(r);
+    this.closeAttachment(r, keepStatus);
     r.playback.close();
     this.update({ active: undefined });
   }
@@ -877,12 +887,12 @@ export class CallManager {
     r.statusTimer = setTimeout(() => this.statusNext(r), STATUS_TIMEOUT_MS);
   }
   private speakFallback(r: Run, text: string) {
-    r.statusCancel?.();
+    this.statusCancel?.();
     let output: EchoOutput | undefined;
     let cancel: (() => void) | undefined;
     const finish = (ended: boolean) => {
-      if (r.statusCancel !== stop) return;
-      r.statusCancel = undefined;
+      if (this.statusCancel !== stop) return;
+      this.statusCancel = undefined;
       if (output) {
         if (ended) output.until = Date.now() + ECHO_TAIL_MS;
         else r.recentOutput = r.recentOutput.filter(entry => entry !== output);
@@ -892,10 +902,10 @@ export class CallManager {
       finish(false);
       cancel?.();
     };
-    r.statusCancel = stop;
+    this.statusCancel = stop;
     cancel = this.env.speakStatus(text, r.profile.language, {
       start: () => {
-        if (!this.isCurrent(r) || r.statusCancel !== stop || output) return;
+        if (!this.isCurrent(r) || this.statusCancel !== stop || output) return;
         // The browser may enqueue a line without ever speaking it.
         output = { sequence: ++r.outputSeq, text, hasStarted: () => true, browserSpeech: true };
         this.rememberOutput(r, output);
@@ -906,9 +916,8 @@ export class CallManager {
   }
   private finishFailed(r: Run) {
     this.error(r, this.state.active?.caption || 'The agent did not start. Try again.');
-    // A failed call ends in the relay. Do not cancel the last browser status line.
-    if (r.ttsUnavailable) r.statusCancel = undefined;
-    this.dispose(r, true);
+    // The call ends in the relay, but the manager still owns the final cue.
+    this.dispose(r, true, r.ttsUnavailable);
   }
   private control(r: Run, raw: string) {
     let event: any;

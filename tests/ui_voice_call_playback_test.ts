@@ -551,3 +551,31 @@ test('a failed browser status cue does not filter later matching speech', async 
   await f.say('Agent');
   assert.deepEqual(f.spoken, ['Agent']);
 });
+
+for (const action of ['destroy', 'redial', 'dismiss', 'background'] as const) {
+  test('a failed wake keeps the final status cue owned until ' + action, async t => {
+    const { lines, speakStatus } = fakeStatusSynthesis();
+    const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+    f.control({ type: 'voice_status', phase: 'failed' });
+    const finalCue = lines.at(-1)!;
+    assert.equal(lines.length, 2);
+    assert.equal(f.manager.snapshot().active, undefined);
+    assert.match(f.manager.snapshot().error?.text ?? '', /Could not start/);
+    assert.equal(finalCue.cancelled, false, 'the final cue may still play on the error screen');
+    if (action === 'redial') await f.manager.start(target, profile);
+    else if (action === 'background') f.manager.setForeground(false);
+    else f.manager[action]();
+    assert.equal(finalCue.cancelled, true, 'owner teardown must cancel the pending browser utterance');
+  });
+}
+
+test('a failed wake lets the final cue complete without cancelling it on teardown', async t => {
+  const { lines, speakStatus } = fakeStatusSynthesis();
+  const f = await fixture(t, playbackStub, 'cancel', speakStatus);
+  f.control({ type: 'voice_status', phase: 'failed' });
+  const finalCue = lines.at(-1)!;
+  finalCue.events.start();
+  finalCue.events.end();
+  f.manager.destroy();
+  assert.equal(finalCue.cancelled, false);
+});
