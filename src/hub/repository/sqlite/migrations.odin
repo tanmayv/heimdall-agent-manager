@@ -864,6 +864,8 @@ MIGRATION_296_EXTENSION_VERSION_SYNC :: #load("migrations/296_extension_version_
 
 MIGRATION_297_EXTENSION_VERSION_SYNC :: #load("migrations/297_extension_version_sync_0_5_111.sql", string)
 
+MIGRATION_298_EXTENSION_VERSION_SYNC :: #load("migrations/298_extension_version_sync_0_5_112.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1209,6 +1211,7 @@ migration_order :: [?]string {
 	"296_extension_version_sync_0_5_110.sql",
 	"apps_008_delete.sql",
 	"297_extension_version_sync_0_5_111.sql",
+	"298_extension_version_sync_0_5_112.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1820,6 +1823,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "298_extension_version_sync_0_5_112.sql" do return strings.clone(MIGRATION_298_EXTENSION_VERSION_SYNC)
 	if name == "297_extension_version_sync_0_5_111.sql" do return strings.clone(MIGRATION_297_EXTENSION_VERSION_SYNC)
 	if name == "296_extension_version_sync_0_5_110.sql" do return strings.clone(MIGRATION_296_EXTENSION_VERSION_SYNC)
 	if name == "295_extension_version_sync_0_5_109.sql" do return strings.clone(MIGRATION_295_EXTENSION_VERSION_SYNC)
