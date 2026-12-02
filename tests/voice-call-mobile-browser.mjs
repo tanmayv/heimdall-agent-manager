@@ -136,6 +136,7 @@ try {
       await composer.fill('Give me a longer answer');
       await composer.press('Enter');
       await phase('Speaking');
+      await page.waitForFunction(() => window.fixture.heldTailAudible());
       // A complete echo is dropped. A mixed transcript is kept but must
       // neither cancel nor post until the previous answer finishes playing.
       await page.evaluate(() => {

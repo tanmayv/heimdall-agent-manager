@@ -80,11 +80,14 @@ const PING_TIMEOUT_MS = 65_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const ACK_WINDOW = 64;
 const ECHO_TAIL_MS = 1500;
-const ECHO_PENDING_MS = 15_000;
-const ECHO_CAPTURE_SPANS = 16;
 const MAX_QUEUED_SPEECH = 8;
 
-interface EchoOutput { sequence: number; text: string; until: number }
+interface EchoOutput {
+  sequence: number;
+  text: string;
+  hasStarted: () => boolean;
+  until?: number;
+}
 
 interface Utterance {
   id: string;
@@ -141,7 +144,7 @@ interface Run {
   down: number;
   turnSeq: number;
   turn?: Turn;
-  segment?: { id: string; text: string; sequence: number; echoRecorded: boolean };
+  segment?: { id: string; text: string; sequence: number; hasStarted?: () => boolean };
   played: boolean;
   ring: Float32Array[];
   speech?: Utterance;
@@ -194,14 +197,19 @@ function withoutEcho(text: string, references: string[]): string {
   let best: { start: number; length: number } | undefined;
   for (const reference of references) {
     const spoken = words(reference).map(signature);
-    for (let start = 0; start < tokens.length; start++) {
-      for (let j = 0; j < spoken.length; j++) {
-        let length = 0;
-        while (start + length < tokens.length && tokens[start + length] === spoken[j + length]) length++;
+    // Single-row longest common substring. Joining adjacent segments must
+    // not make a repeated word run take cubic time on phones.
+    const matches = new Uint32Array(spoken.length + 1);
+    for (const [end, token] of tokens.entries()) {
+      for (let j = spoken.length - 1; j >= 0; j--) {
+        const length = matches[j + 1] = token === spoken[j] ? matches[j] + 1 : 0;
         if (length === tokens.length) return '';
         // Short overlaps are common in real requests. Strip only a
         // recognizable span, preserving the user's words on either side.
-        if (length >= 3 && length > (best?.length ?? 0)) best = { start, length };
+        const start = end - length + 1;
+        if (length >= 3 && (!best || length > best.length || length === best.length && start < best.start)) {
+          best = { start, length };
+        }
       }
     }
   }
@@ -502,6 +510,7 @@ export class CallManager {
     if (r.ring.length > PRE_ROLL) r.ring.shift();
     const current = r.speech;
     if (!current || current.finishing) return;
+    this.trackEcho(r, current);
     if (++current.count >= MAX_UTTERANCE_FRAMES) { void this.speechEnd(r, true); return; }
     if (r.codec === 'ogg-opus') current.frames.push(frame);
     else this.sendAudio(r, pcm16(frame));
@@ -519,7 +528,7 @@ export class CallManager {
     if (r.speech) return;
     const speech: Utterance = { id: id(), frames: [], count: 0, finishing: false, discarded: false,
       echoOutput: new Map(), legacyEcho: this.legacyEcho(r), bargeTarget: r.played ? r.turn : undefined };
-    this.trackEcho(speech, this.recentEcho(r));
+    this.trackEcho(r, speech);
     if (!this.send(r, { type: 'speech.start', utterance_id: speech.id })) return;
     r.speech = speech;
     if (r.codec === 'ogg-opus') speech.frames = [...r.ring];
@@ -530,6 +539,7 @@ export class CallManager {
     const speech = r.speech;
     if (!speech || speech.finishing) { r.playback.duck(false); return; }
     const capture = r.captureAbort;
+    this.trackEcho(r, speech);
     speech.finishing = true;
     speech.discarded = !valid;
     this.setPhase(r);
@@ -561,27 +571,40 @@ export class CallManager {
     }
     if (speech.discarded) r.playback.duck(false);
   }
-  private recentEcho(r: Run) {
-    return r.recentOutput.filter(entry => entry.until >= Date.now());
+  private pruneEcho(r: Run) {
+    const now = Date.now();
+    r.recentOutput = r.recentOutput.filter(output => output.until === undefined || output.until >= now);
   }
   private legacyEcho(r: Run) {
     // Older speech bridges do not include text on segment start.
-    return r.played && !r.segment?.text && !this.recentEcho(r).length ? r.turn?.raw : undefined;
+    return r.played && !r.segment?.text && !r.recentOutput.length ? r.turn?.raw : undefined;
   }
-  private trackEcho(speech: Utterance, output: EchoOutput[]) {
-    for (const entry of output) speech.echoOutput.set(entry.sequence, entry.text);
-    while (speech.echoOutput.size > ECHO_CAPTURE_SPANS) speech.echoOutput.delete(speech.echoOutput.keys().next().value!);
+  private trackEcho(r: Run, speech: Utterance) {
+    if (speech.finishing) return;
+    this.pruneEcho(r);
+    for (const output of r.recentOutput) {
+      if (output.hasStarted()) speech.echoOutput.set(output.sequence, output.text);
+    }
+    speech.legacyEcho ??= this.legacyEcho(r);
   }
-  private rememberOutput(r: Run, sequence: number, text: string, until: number) {
-    if (!text) return;
-    const entry = { sequence, text, until };
-    const index = r.recentOutput.findIndex(output => output.sequence === sequence);
-    if (index >= 0) r.recentOutput[index] = entry;
-    else r.recentOutput = [...r.recentOutput, entry].slice(-4);
-    if (r.speech && !r.speech.discarded) this.trackEcho(r.speech, [entry]);
+  private rememberOutput(r: Run, entry: EchoOutput) {
+    if (!entry.text) return;
+    this.pruneEcho(r);
+    const existing = r.recentOutput.find(output => output.sequence === entry.sequence);
+    if (existing) existing.text = entry.text;
+    else r.recentOutput.push(entry);
+  }
+  private clearPlayback(r: Run) {
+    const until = Date.now() + ECHO_TAIL_MS;
+    // Clearing the graph cancels drain markers. Keep only the real audible
+    // tail, never references for segments that did not start playing.
+    r.recentOutput = r.recentOutput.filter(output => output.hasStarted());
+    for (const output of r.recentOutput) output.until ??= until;
+    this.pruneEcho(r);
+    r.playback.clear();
   }
   private cleanSpeech(r: Run, speech: Utterance, text: string) {
-    this.trackEcho(speech, this.recentEcho(r));
+    this.trackEcho(r, speech);
     // Stitch only adjacent output in playback order. A transcript can cross
     // a segment boundary, including when the first segment has since drained.
     const ordered = [...speech.echoOutput].sort(([a], [b]) => a - b);
@@ -592,8 +615,7 @@ export class CallManager {
       else references.push(line);
       previous = sequence;
     }
-    const legacy = speech.legacyEcho || this.legacyEcho(r);
-    if (legacy) references.push(legacy);
+    if (speech.legacyEcho) references.push(speech.legacyEcho);
     return withoutEcho(text, references);
   }
   private confirm(r: Run, speech: Utterance) {
@@ -606,7 +628,7 @@ export class CallManager {
       if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
     }
     this.rememberHeard(turn.replyId, turn.heard);
-    r.playback.clear();
+    this.clearPlayback(r);
     r.playback.duck(false);
     this.send(r, { type: 'barge_in', stage: 'confirm', turn_id: turn.id, turn_seq: turn.seq });
     // Queued PCM can outlive model generation. Only a live, observed
@@ -775,7 +797,7 @@ export class CallManager {
   private newTurn(r: Run, inputs: readonly string[], replyId: string, status: boolean, acpTurnId = '', launchEpoch = ''): Turn {
     // Relay switches to the newer sequence. Buffered audio from the older one
     // is only kept for status transitions, where the same audio queue is intentional.
-    if (r.turn && !r.turn.status) r.playback.clear();
+    if (r.turn && !r.turn.status) this.clearPlayback(r);
     clearTimeout(r.statusTimer);
     r.segment = undefined;
     return r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, launchEpoch, replyId, status, raw: '', heard: 0,
@@ -801,18 +823,18 @@ export class CallManager {
     const turn = r.turn;
     const segment = r.segment;
     if (!segment || !turn || turn.cancelled) return;
-    if (!r.playback.push(new Uint8Array(frame, 5))) this.playbackOverflow(r, turn);
-    else if (segment.text && !segment.echoRecorded) {
-      segment.echoRecorded = true;
-      this.rememberOutput(r, segment.sequence, segment.text, Date.now() + ECHO_PENDING_MS);
-    }
+    const scheduled = segment.hasStarted ? undefined : (hasStarted: () => boolean) => {
+      segment.hasStarted = hasStarted;
+      this.rememberOutput(r, { sequence: segment.sequence, text: segment.text, hasStarted });
+    };
+    if (!r.playback.push(new Uint8Array(frame, 5), scheduled)) this.playbackOverflow(r, turn);
   }
   private playbackOverflow(r: Run, turn: Turn) {
     // Fail the complete spoken turn. Never resume at a later segment, and
     // invalidate playback markers before clearing the queue.
     turn.cancelled = true;
     r.segment = undefined;
-    r.playback.clear();
+    this.clearPlayback(r);
     r.playback.duck(false);
     this.error(r, turn.status
       ? 'Status audio playback could not keep up.'
@@ -849,7 +871,8 @@ export class CallManager {
   }
   private speakFallback(r: Run, text: string) {
     r.statusCancel?.();
-    this.rememberOutput(r, ++r.outputSeq, text, Date.now() + Math.min(8000, 1000 + 80 * text.length) + ECHO_TAIL_MS);
+    this.rememberOutput(r, { sequence: ++r.outputSeq, text, hasStarted: () => true,
+      until: Date.now() + Math.min(8000, 1000 + 80 * text.length) + ECHO_TAIL_MS });
     r.statusCancel = this.env.speakStatus(text, r.profile.language);
   }
   private finishFailed(r: Run) {
@@ -909,6 +932,8 @@ export class CallManager {
         const speech = r.speech;
         if (speech && speech.id === event.utterance_id && !speech.discarded && typeof event.text === 'string') {
           speech.final = this.cleanSpeech(r, speech, event.text);
+          speech.echoOutput.clear();
+          speech.legacyEcho = undefined;
           speech.language = typeof event.language === 'string' ? event.language : undefined;
           if (speech.final) this.confirm(r, speech);
           else speech.discarded = true;
@@ -930,7 +955,7 @@ export class CallManager {
       case 'tts.segment':
         if (r.turn && !r.turn.cancelled && event.turn_seq === r.turn.seq && event.turn_id === r.turn.id) {
           const text = typeof event.text === 'string' ? event.text : '';
-          r.segment = { id: event.segment_id, text, sequence: ++r.outputSeq, echoRecorded: false };
+          r.segment = { id: event.segment_id, text, sequence: ++r.outputSeq };
         }
         break;
       case 'tts.segment.end':
@@ -939,14 +964,14 @@ export class CallManager {
           const segment = r.segment!;
           const text = typeof event.text === 'string' ? event.text : segment.text;
           r.segment = undefined;
-          // The segment-end control can arrive ahead of its scheduled PCM.
-          // Keep the same sequence on drain so callback order cannot
-          // reorder the recorded reference for later captures.
-          this.rememberOutput(r, segment.sequence, text, Date.now() + ECHO_PENDING_MS);
+          // The end control can arrive ahead of its scheduled PCM. Use
+          // the playback cursor—not arrival time—to select references.
+          if (segment.hasStarted) this.rememberOutput(r, { sequence: segment.sequence, text, hasStarted: segment.hasStarted });
           r.playback.afterQueued(() => {
-            if (this.run !== r || r.turn !== turn || turn.cancelled) return;
+            if (this.run !== r) return;
             const output = r.recentOutput.find(entry => entry.sequence === segment.sequence);
             if (output) output.until = Date.now() + ECHO_TAIL_MS;
+            if (r.turn !== turn || turn.cancelled) return;
             if (!turn.status && text) {
               // Conservative boundary. Do not claim filtered or transformed text was heard.
               const index = turn.raw.indexOf(text, turn.heard);

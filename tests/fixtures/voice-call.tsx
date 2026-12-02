@@ -29,6 +29,8 @@ let focus: CallFocus | undefined;
 let heldTurn: any;
 let goLong = false;
 let finalSpeech = '';
+let wireSegment = '';
+const segmentStarts = new Map<string, () => boolean>();
 let capture: CaptureEvents | undefined;
 const sockets = new Map<string, FakeSocket>();
 const frame = new Float32Array(512).fill(0.4);
@@ -74,7 +76,9 @@ class FakeSocket {
       wire[0] = 2;
       new DataView(wire.buffer).setUint32(1, this.down++);
       wire.set(part, 5);
+      wireSegment = segment_id;
       this.onmessage?.({ data: wire.buffer });
+      wireSegment = '';
     }
     if (end) this.emit({ type: 'tts.segment.end', ...info, text });
   }
@@ -180,6 +184,13 @@ function makeDevice(device: string) {
     playback(playing) {
       const graph = openPlayback(value => { activity.push(device + ':playing=' + value); playing(value); });
       return { ...graph, afterQueued(cb) { graph.afterQueued(() => { activity.push(device + ':playback.mark'); cb(); }); },
+        push(pcm, scheduled) {
+          const segment = wireSegment;
+          return graph.push(pcm, scheduled && (hasStarted => {
+            if (mobileScenario && segment) segmentStarts.set(segment, hasStarted);
+            scheduled(hasStarted);
+          }));
+        },
         duck(on) { ducks.push(on); graph.duck(on); } };
     },
     supportsOpus: mobileScenario === 'queue' ? supportsOggOpus : async () => mobileScenario === 'opus-failure',
@@ -222,6 +233,7 @@ Object.assign(window, {
       document.dispatchEvent(new Event('visibilitychange'));
     },
     longReply: () => { goLong = true; },
+    heldTailAudible: () => !!heldTurn && !!segmentStarts.get(heldTurn.turn_id + 'second')?.(),
     activeDevice: () => focus?.device_id,
     async probeSilero() {
       evaluateMic = new AbortController();

@@ -72,7 +72,7 @@ export interface CallPlayback {
   activate?(): Promise<void>;
   suspend?(): void;
   /** False means the PCM would exceed the queue budget. No audio or marks are changed. */
-  push(pcm: Uint8Array): boolean;
+  push(pcm: Uint8Array, scheduled?: (hasStarted: () => boolean) => void): boolean;
   afterQueued(callback: () => void): void;
   duck(ducking: boolean): void;
   clear(): void;
@@ -141,7 +141,7 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
   }
   return {
     analyser, audioContext: context, activate, suspend,
-    push(pcm) {
+    push(pcm, scheduled) {
       if (disposed) return false;
       if (!pcm.length) return true;
       const prepend = tail !== undefined ? 1 : 0;
@@ -166,6 +166,7 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
       sources.add(source);
       source.start(start);
       nextAt = start + buffer.duration;
+      scheduled?.(() => context.currentTime >= start);
       if (empty) onPlaying(true);
       source.onended = () => {
         sources.delete(source);

@@ -7,7 +7,8 @@ import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
 const profile = { enabled: true, stt_provider_id: 'stt', tts_provider_id: 'tts', language: 'en' };
 const playbackStub = () => ({
-  push: () => true, afterQueued(done: () => void) { done(); }, duck() {}, clear() {}, close() {},
+  push(_pcm: Uint8Array, scheduled?: (hasStarted: () => boolean) => void) { scheduled?.(() => true); return true; },
+  afterQueued(done: () => void) { done(); }, duck() {}, clear() {}, close() {},
 });
 
 async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel') {
@@ -48,16 +49,32 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     const start = wire.filter(event => event.type === 'speech.start').at(-1);
     control({ type: 'transcript.partial', utterance_id: start.utterance_id, text });
   };
-  const say = async (text: string) => {
-    interruptSpeech(text);
-    const start = wire.filter(event => event.type === 'speech.start').at(-1);
-    const speech = { utterance_id: start.utterance_id, text };
-    await capture.end(true);
-    control({ type: 'transcript.final', ...speech });
-    control({ type: 'speech.ready', ...speech });
+  const beginSpeech = () => {
+    playing(true);
+    capture.start();
+    return wire.filter(event => event.type === 'speech.start').at(-1).utterance_id;
+  };
+  const endSpeech = () => capture.end(true);
+  const deliverTranscript = async (utterance_id: string, text: string) => {
+    control({ type: 'transcript.final', utterance_id, text });
+    control({ type: 'speech.ready', utterance_id });
     await setImmediate();
   };
-  return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech, say, spoken };
+  const say = async (text: string) => {
+    const utterance = beginSpeech();
+    control({ type: 'transcript.partial', utterance_id: utterance, text });
+    await endSpeech();
+    await deliverTranscript(utterance, text);
+  };
+  let down = 0;
+  const sendPCM = () => {
+    const pcm = new Uint8Array(7);
+    pcm[0] = 2;
+    new DataView(pcm.buffer).setUint32(1, down++);
+    socket.onmessage({ data: pcm.buffer });
+  };
+  return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech,
+    beginSpeech, endSpeech, deliverTranscript, say, spoken, sendPCM };
 }
 
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
@@ -367,10 +384,7 @@ for (const policy of ['cancel', 'queue'] as const) {
     for (const [index, text] of [first, second].entries()) {
       const segment = { ...turnRef, segment_id: 'segment-' + index, text };
       f.control({ type: 'tts.segment', ...segment });
-      const pcm = new Uint8Array(7);
-      pcm[0] = 2;
-      new DataView(pcm.buffer).setUint32(1, index);
-      f.socket.onmessage({ data: pcm.buffer });
+      f.sendPCM();
       if (index === 0) f.control({ type: 'tts.segment.end', ...segment });
     }
     // The first segment is now history and the second is still playing.
@@ -395,5 +409,75 @@ for (const policy of ['cancel', 'queue'] as const) {
       assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
     }
     assert.deepEqual(f.spoken, ['Please check the logs.']);
+  });
+}
+
+test('the first audible segment is retained while five short segments await playback drain', async t => {
+  const marks: Array<() => void> = [];
+  let queued = 0;
+  const f = await fixture(t, () => ({
+    ...playbackStub(),
+    push(_pcm, scheduled) {
+      const index = ++queued;
+      scheduled?.(() => index === 1);
+      return true;
+    },
+    afterQueued(callback) { marks.push(callback); },
+  }));
+  const texts = ['This segment plays first.', 'Second short phrase.', 'Third short phrase.',
+    'Fourth distinct phrase.', 'Fifth queued phrase.'];
+  f.acknowledge('user-input');
+  f.observe(texts.join(' '), ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+  await setImmediate();
+  const [turn] = f.tts();
+  for (const [index, text] of texts.entries()) {
+    const segment = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'segment-' + index, text };
+    f.control({ type: 'tts.segment', ...segment });
+    f.sendPCM();
+    f.control({ type: 'tts.segment.end', ...segment });
+  }
+  assert.equal(queued, 5);
+  assert.equal(marks.length, 5, 'transport outran the playback clock');
+  await f.say(texts[0]);
+  assert.deepEqual(f.spoken, []);
+  assert.deepEqual(f.cancellations, []);
+  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 0);
+});
+
+for (const arrives of ['after speech.end', 'before speech.end but not yet audible']) {
+  test('genuine speech survives matching audio ' + arrives, async t => {
+    let queued = 0;
+    let secondAudible = false;
+    const f = await fixture(t, () => ({
+      ...playbackStub(),
+      push(_pcm, scheduled) {
+        const index = ++queued;
+        scheduled?.(() => index === 1 || secondAudible);
+        return true;
+      },
+      afterQueued() {},
+    }));
+    const cue = 'The agent is answering another question.';
+    const spoken = 'Please check the logs.';
+    f.acknowledge('user-input');
+    f.observe(cue + ' ' + spoken, ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+    await setImmediate();
+    const [turn] = f.tts();
+    const segment = (text: string, segment_id: string) => {
+      const info = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id, text };
+      f.control({ type: 'tts.segment', ...info });
+      f.sendPCM();
+      f.control({ type: 'tts.segment.end', ...info });
+    };
+    segment(cue, 'first');
+    const utterance = f.beginSpeech();
+    if (arrives.startsWith('before')) segment(spoken, 'late');
+    await f.endSpeech();
+    if (arrives.startsWith('after')) segment(spoken, 'late');
+    // STT is still finalizing, but the user is no longer capturing.
+    secondAudible = true;
+    await f.deliverTranscript(utterance, spoken);
+    assert.deepEqual(f.spoken, [spoken]);
+    assert.equal(f.cancellations.length, 1);
   });
 }
