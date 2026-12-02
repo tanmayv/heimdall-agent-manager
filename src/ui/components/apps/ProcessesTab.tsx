@@ -38,7 +38,8 @@ export function ProcessesTab({ app, pkg }: { app: App; pkg: AppPackage | undefin
   if (rows.length === 0) return <EmptyState icon="layers" title="No processes known yet" description="They appear when a machine has read the manifest." />;
   const selected = rows.find((r) => r.name === picked) ?? rows[0];
   // Where each process is, or will be at the next start: the run's placement first, then the bindings.
-  const fallback = startMachine(env);
+  // The package's first process in manifest order, not the map's call order: that is the role the Hub starts with.
+  const fallback = startMachine(env, pkg?.processes[0]?.role ?? '');
   const machineOf = (name: string) => {
     const row = rows.find((r) => r.name === name);
     return machineOfProcess(name, row?.state?.role ?? row?.definition?.role ?? '', states, env?.bindings ?? null, fallback);

@@ -187,11 +187,16 @@ export function machineOfProcess(name: string, role: string, placed: Array<{ nam
   return placed.find((p) => p.name === name)?.bridge_id || (bindings ?? []).find((b) => b.role === role)?.bridge_id || fallback;
 }
 
-/** Where an unbound role runs: the machine the run started on, else the first bound one, else the only approved one. */
-export function startMachine(env: AppEnv | undefined): string {
+/**
+ * Where an unbound role runs, as the Hub's choose_bridge (entries.odin) places a run: the machine the open run started
+ * on; else the binding of the package's first process's role (`firstRole`, manifest order); else the first binding
+ * (the Hub lists them by role); else the only approved machine.
+ */
+export function startMachine(env: AppEnv | undefined, firstRole = ''): string {
   if (env?.run && runIsOpen(env.run)) return env.run.bridge_id;
-  const bound = env?.bindings?.[0]?.bridge_id;
-  if (bound) return bound;
+  const bindings = env?.bindings ?? [];
+  const bound = (firstRole ? bindings.find((b) => b.role === firstRole) : undefined) ?? bindings[0];
+  if (bound?.bridge_id) return bound.bridge_id;
   return env?.granted_on?.length === 1 ? env.granted_on[0] : '';
 }
 

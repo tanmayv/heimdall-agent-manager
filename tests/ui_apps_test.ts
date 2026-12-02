@@ -385,7 +385,11 @@ test('several machines: reasons name the machine, and each need resolves to a ma
 
   const env = { ...app().envs[0], bindings: [{ role: 'api', bridge_id: 'brg_d' }, { role: 'data', bridge_id: 'brg_d' }], granted_on: ['brg_r', 'brg_d'] };
   // Before a start: bound roles where they are bound, the rest where the app starts (the first bound machine).
+  // Bindings come sorted by role. The first process's role wins; without one, the first binding.
   assert.equal(model.startMachine(env), 'brg_d');
+  const sorted = { ...env, bindings: [{ role: 'api', bridge_id: 'brg_d' }, { role: 'web', bridge_id: 'brg_r' }] };
+  assert.equal(model.startMachine(sorted, 'web'), 'brg_r');
+  assert.equal(model.startMachine(sorted, 'data'), 'brg_d');
   assert.equal(model.startMachine({ ...env, bindings: null }), '');
   assert.equal(model.startMachine({ ...env, bindings: null, granted_on: ['brg_r'] }), 'brg_r');
   assert.equal(model.startMachine({ ...env, run: run({ bridge_id: 'brg_r' }) }), 'brg_r');
@@ -433,11 +437,12 @@ test('several machines: a stopped app shows where the bindings would place each 
   const { readPackage } = await import('../src/ui/api/endpoints/apps.ts');
   await rendered(async ({ render, until, $ }) => {
     serve({ 'GET /bridges': TWO });
-    const stopped = app({ bindings: [{ role: 'web', bridge_id: 'brg_r' }, { role: 'api', bridge_id: 'brg_d' }], granted_on: ['brg_r', 'brg_d'] });
+    // As the Hub lists them: by role, so web's binding is not the first one.
+    const stopped = app({ bindings: [{ role: 'api', bridge_id: 'brg_d' }, { role: 'web', bridge_id: 'brg_r' }], granted_on: ['brg_r', 'brg_d'] });
     await render(React.createElement(ProcessesTab, { app: stopped, pkg: readPackage(SPLIT) }));
     await until(() => /Runs on riverwood/.test($('apps-service-web').textContent), 'the planned machines');
     assert.match($('apps-service-web-needs-api').textContent, /api: on dawnstar, through the Hub/);
-    // db's role is not bound: it runs where the app starts, the first bound machine.
+    // db's role is not bound: it runs where the app starts, the machine of web (the first process), not of api.
     assert.match($('apps-service-db').textContent, /Runs on riverwood/);
     assert.match($('apps-service-api-needs-db').textContent, /db: on riverwood, through the Hub/);
   });
