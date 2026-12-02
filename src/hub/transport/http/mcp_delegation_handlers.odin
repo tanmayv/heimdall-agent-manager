@@ -149,10 +149,15 @@ mcp_delegation_connections_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	}
 	rows,err:=mcp.delegation_grants(h.service,principal.user_id)
 	if err.code!=.None do return respond_error(err,req.request_id)
-	Row :: struct {grant,client,resource,mode:string,created_ms:i64,revoked:bool}
-	out:=make([]Row,len(rows),context.temp_allocator)
-	for row,i in rows do out[i]={row.id,row.client,row.resource,row.mode,row.created_ms,row.revoked}
-	return mcp_json(out)
+	return mcp_json(mcp_connection_rows(rows))
+}
+// Public view of a grant for Settings > AI connections. scope is the signed,
+// canonical granted scope; consent, signature, wraps and keys stay private.
+MCP_Connection_Row :: struct {grant,client,resource,mode,scope:string,created_ms:i64,revoked:bool}
+mcp_connection_rows :: proc(rows:[]domain.MCP_Record)->[]MCP_Connection_Row {
+	out:=make([]MCP_Connection_Row,len(rows),context.temp_allocator)
+	for row,i in rows do out[i]={row.id,row.client,row.resource,row.mode,row.scope,row.created_ms,row.revoked}
+	return out
 }
 mcp_delegation_token_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	defer if req.body!="" do crypto.zero_explicit(raw_data(req.body),len(req.body))

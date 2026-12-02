@@ -5,6 +5,7 @@ import { useSelector } from 'react-redux';
 import { selectDeviceVault } from '../../store/deviceVaultSlice';
 import { refreshConnectorEpochs } from '../../services/deviceVault';
 import { isMcpWorkerEnabled, subscribeMcpWorker, setMcpWorkerEnabled } from '../../services/mcpWorker';
+import { mcpScopeLabels } from '../../utils/mcpCapabilities';
 
 export function McpConnections() {
   const deliveryError = useSelector(selectDeviceVault).mcpKeyDeliveryError;
@@ -38,11 +39,24 @@ export function McpConnections() {
     {rows.filter((r) => !r.revoked).map((row) => <Panel key={row.grant} className="space-y-2">
       <Text as="p" role="code">{row.client}</Text>
       <Text as="p" role="body-sm">{row.mode === 'hosted' ? 'Hosted decryption allowed' : 'An approved device decrypts results'}</Text>
+      <ConnectionPermissions grant={row.grant} scope={row.scope} />
       <Button data-debug-id={`settings-mcp-disconnect-${row.grant}`} variant="danger" loading={busy === row.grant} disabled={!!busy} onClick={() => disconnect(row.grant)}>Disconnect</Button>
     </Panel>)}
     {!rows.some((r) => !r.revoked) && <Text as="p" role="body-sm">No active connections.</Text>}
+    {rows.some((r) => !r.revoked) && <Text as="p" role="caption" tone="muted" data-debug-id="settings-mcp-permissions-hint">To add permissions, Disconnect and reconnect the connector, then tick them on the consent page (extra permissions start unchecked).</Text>}
     {rows.some((r) => !r.revoked && r.mode === 'hosted') && <Button data-debug-id="settings-mcp-deliver-keys" variant="secondary" disabled={!!busy} onClick={async () => { setBusy('delivery'); try { await refreshConnectorEpochs(); } finally { setBusy(''); } }}>Refresh decryption keys</Button>}
     {deliveryError && <Alert tone="warning" title="Key delivery needed">{deliveryError}</Alert>}
     {error && <Alert tone="danger" title="Connection unavailable">{error}</Alert>}
   </section>;
+}
+
+export function ConnectionPermissions({ grant, scope }: { grant: string; scope?: string }) {
+  const labels = mcpScopeLabels(scope);
+  if (!labels.length) return <Text as="p" role="caption" tone="muted">Permissions not reported by this Hub.</Text>;
+  return <div data-debug-id={`settings-mcp-permissions-${grant}`}>
+    <Text as="p" role="label">Permissions</Text>
+    <ul className="list-disc space-y-0.5 pl-5">
+      {labels.map((label) => <li key={label}><Text as="span" role="body-sm">{label}</Text></li>)}
+    </ul>
+  </div>;
 }

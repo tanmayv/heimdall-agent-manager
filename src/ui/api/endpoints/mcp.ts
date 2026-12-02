@@ -30,7 +30,8 @@ export function fetchMcpConsent(ticket: string): Promise<McpConsentRequest> {
 export function completeMcpConsent(body: McpConsentBody): Promise<{ redirect: string }> {
   return request('POST', '/consent', body);
 }
-export interface McpConnection { grant: string; client: string; resource: string; mode: string; created_ms: number; revoked: boolean }
+/** scope is the signed granted scope; older Hubs omit it. */
+export interface McpConnection { grant: string; client: string; resource: string; mode: string; scope?: string; created_ms: number; revoked: boolean }
 export function fetchMcpConnections(): Promise<McpConnection[]> { return request('GET', '/connections'); }
 export function disconnectMcpConnection(grant: string): Promise<{ disconnected: boolean }> { return request('POST', '/disconnect', { grant }); }
 export function fetchMcpRecipients(): Promise<ConnectorRecipient[]> { return request('GET', '/recipients', undefined, 10000); }

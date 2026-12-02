@@ -131,6 +131,18 @@ mcp_http_consent_flow :: proc(t:^testing.T,vector_json:string) {
 	testing.expect(t,recipients.status==200 && strings.contains(recipients.body,v.request.grant) && !strings.contains(recipients.body,v.hosted.private_capability))
 	delivered:=mcp_connector_epoch_handler(&h,{method="POST",path=MCP_OAUTH+"/wraps",body=strings.clone(v.delivery_body,context.temp_allocator),headers=mcp_http_headers(cookie,v.delivery_headers,h.origin)})
 	testing.expect(t,delivered.status==200)
+	// Settings lists each connection's signed granted scope and nothing private.
+	grants,gerr:=mcp.delegation_grants(&s,v.request.owner)
+	testing.expect(t,gerr.code==.None && len(grants)==1)
+	listed,lerr:=json.marshal(mcp_connection_rows(grants),allocator=context.temp_allocator)
+	testing.expect(t,lerr==nil)
+	connections:[]struct {grant,client,mode,scope:string,revoked:bool}
+	testing.expect(t,json.unmarshal(listed,&connections,.JSON,context.temp_allocator)==nil && len(connections)==1)
+	if len(connections)==1 {
+		testing.expect_value(t,connections[0].scope,consent.scope)
+		testing.expect(t,connections[0].grant==v.request.grant && connections[0].client==v.request.client && !connections[0].revoked)
+	}
+	for private in ([]string{v.hosted.consent,v.hosted.signature,v.hosted.wrap_json,v.hosted.private_capability,"recipient_public_key","approver","family","consent","signature","wrap_json"}) do if private!="" do testing.expectf(t,!strings.contains(string(listed),private),"connections list leaks %s",private[:min(len(private),24)])
 	disconnect:=mcp_delegation_connections_handler(&h,{method="POST",path=MCP_OAUTH+"/disconnect",body=strings.clone(v.disconnect_body,context.temp_allocator),headers=mcp_http_headers(cookie,v.disconnect_headers,h.origin)})
 	testing.expect(t,disconnect.status==200)
 	after:=mcp_delegation_token_handler(&h,{method="POST",body=strings.clone(refresh_form,context.temp_allocator),headers=form_headers})

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MCP_CAPABILITIES, validMcpScopes, mcpScopeSubset, mcpConsentVersion, mcpConsentDomain, selectedMcpScopes } from '../src/ui/utils/mcpCapabilities.ts';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ConnectionPermissions } from '../src/ui/components/settings/McpConnections.tsx';
+import { MCP_CAPABILITIES, mcpScopeLabels, validMcpScopes, mcpScopeSubset, mcpConsentVersion, mcpConsentDomain, selectedMcpScopes } from '../src/ui/utils/mcpCapabilities.ts';
 
 test('MCP capabilities are canonical, explicit and versioned without implicit escalation', () => {
   assert.equal(mcpConsentVersion('mcp:chains'), 1);
@@ -18,4 +21,17 @@ test('MCP capabilities are canonical, explicit and versioned without implicit es
     assert.equal(validMcpScopes(bad), false, bad);
     assert.equal(mcpConsentVersion(bad), 0, bad);
   }
+});
+
+test('AI connection permissions render readable labels and survive unknown or missing scopes', () => {
+  assert.deepEqual(mcpScopeLabels('mcp:chains'), ['Read chains']);
+  assert.deepEqual(mcpScopeLabels('mcp:chains mcp:tasks:read mcp:issues:write'), ['Read chains', 'Read tasks', 'Manage issues']);
+  assert.deepEqual(mcpScopeLabels('mcp:chains  mcp:legacy:thing mcp:legacy:thing'), ['Read chains', 'mcp:legacy:thing']);
+  for (const missing of [undefined, null, '', 42, {}]) assert.deepEqual(mcpScopeLabels(missing), []);
+  const html = renderToStaticMarkup(React.createElement(ConnectionPermissions, { grant: 'g1', scope: 'mcp:chains mcp:issues:read mcp:future:scope' }));
+  assert.match(html, /Read chains/);
+  assert.match(html, /Read issues/);
+  assert.match(html, /mcp:future:scope/);
+  assert.doesNotMatch(html, /Manage issues/);
+  assert.match(renderToStaticMarkup(React.createElement(ConnectionPermissions, { grant: 'g2' })), /Permissions not reported/);
 });

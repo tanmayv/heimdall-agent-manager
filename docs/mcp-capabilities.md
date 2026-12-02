@@ -33,6 +33,10 @@ OAuth request order is normalized, but unknown/duplicate scopes are rejected.
 The consent page starts all additional permissions unchecked and can select only
 a subset of the request. A client that requests only the legacy scope cannot
 receive broader rights: it must start a new authorization requesting them.
+Settings → Devices → AI connections lists each connection's granted permissions
+(the signed scope, returned as `scope` by `GET /api/v1/mcp/oauth/connections`).
+To add permissions, disconnect there and reconnect the connector, then select
+them on the consent page.
 
 Legacy consent uses version 1 and `heimdall-mcp-consent/v1`. Expanded consent uses
 version 2 and a distinct `heimdall-mcp-consent/v2` signature domain, with the full

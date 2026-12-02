@@ -10,6 +10,16 @@ export const MCP_CAPABILITIES = [
   ['mcp:chains:message', 'Send messages as you to chain coordinators and wake them on your machines'],
 ] as const;
 
+/**
+ * Readable labels for a granted scope, in scope order. Never throws: unknown
+ * or legacy scope tokens are shown raw, and a missing scope yields no labels.
+ */
+export function mcpScopeLabels(scope: unknown): string[] {
+  if (typeof scope !== 'string') return [];
+  const tokens = [...new Set(scope.split(/\s+/).filter(Boolean))];
+  return tokens.map((token) => token === MCP_BASE_SCOPE ? 'Read chains' : MCP_CAPABILITIES.find(([value]) => value === token)?.[1] ?? token);
+}
+
 /** Fixed order and unique known scopes match the signed native representation. */
 export function validMcpScopes(scope: unknown): scope is string {
   if (scope === MCP_BASE_SCOPE) return true;
