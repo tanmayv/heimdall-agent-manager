@@ -20,6 +20,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) 
   const focus = { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' };
   const env: CallEnvironment = {
     deviceId: 'tab', async acquire() { return { conflict: false, focus }; },
+    async release() {},
     async connect() { return socket; },
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
     playback(update) { playing = update; return playback(update); },
@@ -194,3 +195,75 @@ test('barge-in during active A cancels its observed ACP root and launch only', a
   await setImmediate();
   assert.deepEqual(f.cancellations, [['agent', { turnId: 'ham:epoch:1', launchEpoch: 'epoch' }]]);
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+for (const scenario of ['delayed acquisition', 'paused socket', 'connecting socket']) {
+  test('Hang up allows immediate redial after ' + scenario, async t => {
+    const other = { ...target, agentId: 'scout', conversationId: 'scout' };
+    const firstAcquisition = deferred<void>();
+    const firstStarted = deferred<void>();
+    const releaseStarted = deferred<void>();
+    const releaseReply = deferred<void>();
+    const opened: string[] = [];
+    const picked: string[] = [];
+    const socket = { readyState: 1, onclose: null as null | (() => void), close() { this.readyState = 3; } };
+    let held: Awaited<ReturnType<CallEnvironment['acquire']>>['focus'] | undefined;
+    const manager = new CallManager({
+      deviceId: 'tab',
+      async acquire(next) {
+        picked.push(next.agentId);
+        if (next === target) {
+          firstStarted.resolve();
+          if (scenario === 'delayed acquisition') await firstAcquisition.promise;
+        }
+        if (held) return { conflict: true, focus: held };
+        held = { session_id: 'call_' + next.agentId, epoch: 1, device_id: 'tab', agent_instance_id: next.agentId };
+        return { conflict: false, focus: held };
+      },
+      async release(focus) {
+        assert.deepEqual(focus, held);
+        releaseStarted.resolve();
+        await releaseReply.promise;
+        held = undefined;
+      },
+      async connect(focus) {
+        opened.push(focus.agent_instance_id);
+        socket.readyState = scenario === 'connecting socket' && focus.agent_instance_id === target.agentId ? 0 : 1;
+        return socket as unknown as WebSocket;
+      },
+      playback: playbackStub,
+      async supportsOpus() { return false; },
+    } as CallEnvironment);
+    t.after(() => manager.destroy());
+
+    const first = manager.start(target, profile);
+    await firstStarted.promise;
+    if (scenario !== 'delayed acquisition') {
+      await first;
+      if (scenario === 'paused socket') {
+        socket.readyState = 3;
+        socket.onclose?.();
+        assert.equal(manager.snapshot().active?.state, 'paused');
+        assert.equal(held?.agent_instance_id, target.agentId, 'passive loss retains focus');
+      }
+    }
+
+    manager.hangup();
+    assert.equal(manager.snapshot().active, undefined);
+    const second = manager.start(other, profile);
+    firstAcquisition.resolve();
+    await setImmediate();
+    assert.deepEqual(picked, [target.agentId], 'redial must wait for the prior release');
+    await releaseStarted.promise;
+    releaseReply.resolve();
+    await Promise.all([first, second]);
+    assert.equal(manager.snapshot().conflict, undefined);
+    assert.equal(held?.agent_instance_id, other.agentId);
+    assert.deepEqual(opened, scenario === 'delayed acquisition' ? [other.agentId] : [target.agentId, other.agentId]);
+  });
+}

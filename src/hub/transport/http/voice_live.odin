@@ -162,6 +162,21 @@ voice_call_post :: proc(ctx: rawptr, req: Request) -> Response {
 	return voice_reply(req, voice_call_view(call), 200 if result == .OK else 409)
 }
 
+voice_call_release :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Voice_Handlers)(ctx)
+	auth, ok, refused := require_auth_any(h.auth, req)
+	if !ok do return refused
+	if auth.user_id == "" || (auth.kind != .Session && auth.kind != .OIDC) do return voice_error(req, d.domain_error(.Forbidden, "voice calls require a user session"))
+	input: struct {session_id, device_id: string, epoch: u64}
+	if _, valid := voice_body_with_limit(req, &input, 1024, "session_id", "device_id", "epoch"); !valid ||
+		!c.voice_token_valid(input.session_id, 128) || !c.voice_token_valid(input.device_id, 128) || input.epoch == 0 {
+		return voice_error(req, voice.invalid("release requires a session ID, device ID and epoch"))
+	}
+	// Treat already-ended, unknown and superseded claims as idempotent no-ops.
+	_ = voice.call_release(&h.live.calls, auth.user_id, input.session_id, input.device_id, input.epoch, time.now())
+	return Response{status = 204}
+}
+
 voice_live_from_bridge :: proc(h: ^Voice_Handlers, bridge_id: string, generation: int, text: string) {
 	if h == nil || len(text) > 8192 do return
 	frame: c.Voice_Live_Frame

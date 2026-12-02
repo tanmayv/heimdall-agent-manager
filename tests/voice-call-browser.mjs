@@ -128,7 +128,7 @@ try {
   await q('voice-call-hangup-btn').click();
   await wait(count, ['laptop:capture.close', 1]);
   await q('voice-status-indicator').waitFor({ state: 'hidden' });
-  assert.equal(await evaluate(() => window.fixture.activeDevice()), undefined);
+  await wait(() => window.fixture.activeDevice() === undefined);
 
   const silero = await evaluate(() => window.fixture.probeSilero());
   assert.equal(silero, true);

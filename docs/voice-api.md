@@ -93,6 +93,14 @@ with `action: "move"` and the displayed `expected_session_id` and
 `expected_epoch`. Use `action: "replace"` with the same comparison fields to
 end it and call a different agent. A stale comparison never moves focus.
 
+Explicit Hang up posts to `/api/v1/voice/sessions/release` with the selected
+claim's `session_id`, `device_id` and `epoch`. It does not require an open
+WebSocket. The Hub returns 204 for a successful release or a claim that is
+already gone or no longer matches. A moved call cannot be ended by its old
+device. The browser waits for this release before sending a new selection,
+even if the first selection is still in flight. Closing a connection without
+an explicit Hang up still pauses the call for the usual grace period.
+
 Connect to `GET /api/v1/voice/sessions/{session_id}?device_id=…&epoch=…&ticket=…`
 with the normal short-lived user WebSocket ticket. Obtain a fresh ticket for
 each connection. A second WebSocket cannot attach concurrently with a live one.
@@ -108,10 +116,10 @@ browser can send the waking template and hear it while startup is in flight.
 Only TTS and lifecycle controls are admitted before ready. If opening TTS
 fails, the Hub sends `voice_tts_unavailable` and the browser may use local
 speech synthesis for status only. For a failed launch, the browser plays the
-failed status, then sends `hangup`. The Hub also ends an unresponsive failed
+failed status, then releases the claim. The Hub also ends an unresponsive failed
 attachment after a bounded grace period. The Hub sends a `ping` every 20 seconds. Respond with
-`{"type":"pong"}`. Three missed heartbeats pause the call. Hang up explicitly
-with `{"type":"hangup"}`. The final state includes request/message counters.
+`{"type":"pong"}`. Three missed heartbeats pause the call. An attached socket
+also accepts `{"type":"hangup"}`. The final state includes request/message counters.
 The call has a two-hour hard cap and uses the profile's silence hangup limit.
 
 The bridge emits `voice_codec` with `codec: "pcm16"` (raw mono 24 kHz

@@ -35,6 +35,7 @@ router_add_voice :: proc(router: ^Router, h: ^Voice_Handlers) {
 	voice.call_registry_init(&h.live.calls)
 	h.live.sockets = make(map[string]^Voice_Live_Socket)
 	router_add(router, "POST", "/api/v1/voice/sessions", rawptr(h), voice_call_post)
+	router_add(router, "POST", "/api/v1/voice/sessions/release", rawptr(h), voice_call_release)
 	router_add_upgrade(router, "GET", "/api/v1/voice/sessions/*", rawptr(h), voice_call_ws)
 	for route in ([]struct{method, path: string}{
 		{"GET", "/api/v1/voice/providers"}, {"POST", "/api/v1/voice/providers"},

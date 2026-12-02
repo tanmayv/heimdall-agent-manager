@@ -74,10 +74,16 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       if (!response.ok && response.status !== 409) throw await errorFromResponse(response);
       const json = await response.json();
       const focus = json.data as CallFocus | undefined;
-      if (!focus?.session_id || !focus?.agent_instance_id || !Number.isSafeInteger(focus.epoch)) {
+      if (!focus?.session_id || !focus?.agent_instance_id || !focus.device_id ||
+          !Number.isSafeInteger(focus.epoch) || focus.epoch < 1 || (response.ok && focus.device_id !== this.deviceId)) {
         throw new Error(json?.error?.message || 'The call could not be selected.');
       }
       return { focus, conflict: response.status === 409 };
+    },
+    async release(focus) {
+      await cookieMutation('/voice/sessions/release', 'POST', {
+        session_id: focus.session_id, device_id: focus.device_id, epoch: focus.epoch,
+      }, { keepalive: true });
     },
     async connect(focus, opus) {
       const { ticket } = await cookieMutation('/me/ws-ticket', 'POST');

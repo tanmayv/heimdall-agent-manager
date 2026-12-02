@@ -186,6 +186,25 @@ call_snapshot :: proc(r: ^Call_Registry, owner, id: string, now: time.Time, allo
 	return result, true
 }
 
+// Explicit hang-up is fenced by the focus claim, not a socket. The same
+// owner can release before attachment or while paused, but cannot end a
+// moved call. Keep any retiring socket fenced until transport drains it.
+call_release :: proc(r: ^Call_Registry, owner, id, device: string, epoch: u64, now: time.Time) -> bool {
+	sync.mutex_guard(&r.mutex)
+	c, exists := &r.calls[owner]
+	if !exists || c.id != id || c.device_id != device || c.epoch != epoch do return false
+	call_expire(c, now)
+	if c.state == .Ended do return false
+	call_end_hangup(c)
+	return true
+}
+
+@(private)
+call_end_hangup :: proc(c: ^Call) {
+	if c.socket != 0 do c.retiring = c.socket
+	c.state, c.reason, c.socket, c.utterance = .Ended, "hangup", 0, {}
+}
+
 Call_Event :: enum { Heartbeat, Speech_Start, Audio, Speech_End, Speech_Discard, STT, TTS, Message, Disconnect, Hangup }
 
 call_event :: proc(r: ^Call_Registry, call: Call, event: Call_Event, now: time.Time) -> bool {
@@ -211,9 +230,7 @@ call_event :: proc(r: ^Call_Registry, call: Call, event: Call_Event, now: time.T
 	case .Message: c.counters.messages += 1
 	case .Disconnect:
 		c.state, c.paused, c.socket, c.utterance = .Paused, now, 0, {}
-	case .Hangup:
-		c.state, c.reason, c.socket = .Ended, "hangup", 0
-		c.retiring = call.socket
+	case .Hangup: call_end_hangup(c)
 	}
 	return true
 }

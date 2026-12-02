@@ -59,6 +59,7 @@ export interface CallSnapshot {
 export interface CallEnvironment {
   deviceId: string;
   acquire(target: CallTarget, action?: 'move' | 'replace', expected?: CallFocus): Promise<{ focus: CallFocus; conflict: boolean }>;
+  release(focus: CallFocus): Promise<void>;
   connect(focus: CallFocus, opus: boolean): Promise<WebSocket>;
   capture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal): Promise<Capture>;
   playback(playing: (playing: boolean) => void): CallPlayback;
@@ -109,6 +110,7 @@ interface Run {
   playback: CallPlayback;
   abort: AbortController;
   focus?: CallFocus;
+  acquisition?: ReturnType<CallEnvironment['acquire']>;
   socket?: WebSocket;
   capture?: Capture;
   captureAbort?: AbortController;
@@ -181,6 +183,7 @@ export class CallManager {
   private state = EMPTY_CALL;
   private listeners = new Set<() => void>();
   private run?: Run;
+  private releasePending?: Promise<void>;
   constructor(private readonly env: CallEnvironment) {}
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   snapshot = () => this.state;
@@ -233,9 +236,13 @@ export class CallManager {
         target = r.target = resolved;
         this.view(r, { target });
       }
-      const [result, opus] = await Promise.all([
-        this.env.acquire(target, choice, conflict?.focus), this.env.supportsOpus(),
-      ]);
+      // A redial must not race a preceding Hang up, including one whose
+      // focus selection is still in flight.
+      if (this.releasePending) await this.releasePending;
+      if (!this.isCurrent(r)) return;
+      const opus = this.env.supportsOpus().catch(() => false);
+      r.acquisition = this.env.acquire(target, choice, conflict?.focus);
+      const result = await r.acquisition;
       if (!this.isCurrent(r)) return;
       if (result.conflict) {
         this.dispose(r, false);
@@ -243,11 +250,11 @@ export class CallManager {
         return;
       }
       r.focus = result.focus;
-      r.opus = opus;
+      r.opus = await opus;
       await this.attach(r);
     } catch (error) {
       this.error(r, error instanceof Error ? error.message : 'Could not start the call.');
-      this.dispose(r, false);
+      this.dispose(r, Boolean(r.focus));
     }
   }
 
@@ -290,8 +297,16 @@ export class CallManager {
   }
   private dispose(r: Run, hangup: boolean) {
     if (!this.isCurrent(r)) return;
-    if (hangup && r.socket?.readyState === 1) {
-      try { r.socket.send(JSON.stringify({ type: 'hangup' })); } catch { /* closed before send */ }
+    if (hangup && r.acquisition) {
+      const work = r.acquisition.catch(() => undefined).then(async result => {
+        if (result && !result.conflict) await this.env.release(result.focus);
+      });
+      this.releasePending = work;
+      const clear = () => { if (this.releasePending === work) this.releasePending = undefined; };
+      void work.then(clear, () => {
+        clear();
+        if (!this.run) this.update({ error: { target: r.target, text: 'Could not release the call. Try again when connected.' } });
+      });
     }
     this.run = undefined;
     r.abort.abort();

@@ -80,7 +80,6 @@ class FakeSocket {
     if (typeof value !== 'string') { uplink.push(value.length); return; }
     const event = JSON.parse(value);
     activity.push(this.device + ':' + event.type);
-    if (event.type === 'hangup') { focus = undefined; return; }
     if (event.type === 'speech.start') this.speech = event.utterance_id;
     if (event.type === 'speech.end' || event.type === 'speech.discard') queueMicrotask(() => {
       if (event.type === 'speech.end') this.emit({ type: 'transcript.final', utterance_id: this.speech, text: heldTurn ? 'Stop and let me continue' : 'Check the build status' });
@@ -154,6 +153,10 @@ function makeDevice(device: string) {
         previous?.emit({ type: 'voice_device_revoked' });
       } else focus = { session_id: 'call_' + ++calls, device_id: device, epoch: 1, agent_instance_id: target.agentId };
       return { focus, conflict: false };
+    },
+    async release(selected) {
+      if (focus?.session_id === selected.session_id && focus.device_id === selected.device_id &&
+          focus.epoch === selected.epoch) focus = undefined;
     },
     async connect(selected) {
       const socket = new FakeSocket(device, selected.agent_instance_id, selected.epoch === 1);
