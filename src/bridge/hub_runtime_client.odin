@@ -1129,6 +1129,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"voice_secret_put", bridge_hub_handle_voice_secret_put},
 	{"voice_test", bridge_hub_handle_voice_test},
 	{"speech_transcribe", bridge_hub_handle_speech_transcribe},
+	{"speech_synthesize", bridge_hub_handle_speech_synthesize},
 	{contracts.APP_GRANT_OP_COMMAND, bridge_hub_handle_app_grant_op},
 	{contracts.APP_RELEASE_COMMAND, bridge_hub_handle_app_release},
 	{contracts.APP_PREPARE_COMMAND, bridge_hub_handle_app_prepare},

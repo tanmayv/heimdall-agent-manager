@@ -202,3 +202,26 @@ voice_note_failure_reason :: proc(code: string) -> string {
 	}
 	return VOICE_NOTE_GENERIC_FAILURE
 }
+
+// Output is sealed for ordinary artifact storage. Mobile audio is also returned
+// for the already-authorized provider send and is never persisted in plaintext.
+VOICE_REPLY_MAX_AUDIO_BYTES :: 2*1024*1024
+VOICE_REPLY_WHATSAPP_MAX_BYTES :: 512*1024
+VOICE_REPLY_MAX_SECONDS :: 90
+VOICE_REPLY_MAX_COMMAND_BYTES :: 2*1024*1024 // Owner envelope of the maximum ACP assistant text plus configuration.
+VOICE_REPLY_MAX_RESULT_BYTES :: 6*1024*1024 // One sealed and one transient base64 copy, plus framing.
+
+Speech_Synthesize_Command :: struct {
+	type, command_id, owner_user_id, provider_id, secret_version: string,
+	channel, text_sealed, input_voice_sealed, language: string,
+	voice_by_language: map[string]string,
+	config: Voice_Provider_Config,
+	app: Maybe(Voice_Test_App) `json:"app,omitempty"`,
+}
+
+Speech_Synthesize_Result :: struct {
+	type, command_id: string,
+	ok: bool,
+	error, audio_sealed, audio_b64: string,
+	duration_s: f64,
+}

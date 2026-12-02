@@ -318,7 +318,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2}, true
 	case "app_prepare_status":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2, retry_safe = true}, true
-	case "speech_transcribe":
+	case "speech_transcribe", "speech_synthesize":
 		return Bridge_Command_Spec{class=.General_IO,priority=.Background,queued=true,requires_id=true,timeout_ms=contracts.VOICE_NOTE_TIMEOUT_MS,cost_units=2},true
 	case "voice_test":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, queued = true, requires_id = true, timeout_ms = contracts.VOICE_TEST_TIMEOUT_MS, cost_units = 2}, true
@@ -629,6 +629,7 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 	mcp_large := bridge_command_dispatch_is_mcp_large(command_type, len(text))
 	voice_large := bridge_command_dispatch_is_voice_large(command_type, len(text))
 	limit := BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
+	if command_type=="speech_synthesize" do limit=contracts.VOICE_REPLY_MAX_COMMAND_BYTES
 	if mcp_large do limit = BRIDGE_DISPATCH_MCP_LARGE_BYTES_LIMIT
 	if voice_large do limit = contracts.VOICE_NOTE_MAX_COMMAND_BYTES if command_type=="speech_transcribe" else contracts.VOICE_TEST_MAX_COMMAND_BYTES
 	owned_bytes := len(text) + len(command_id) + len(command_type)
@@ -904,9 +905,13 @@ bridge_command_worker_capture_send :: proc(conn: ^ws.Connection, text: string) -
 		captured := text
 		fallback := ""
 		// A large mcp_transform_result (bundle seal/download) uses its own one-frame
-		// budget; every other frame keeps the 1 MiB / 8 MiB outbox caps.
+		// budget. Speech synthesis can use a larger frame inside the shared 8 MiB outbox.
 		mcp_large := bridge_command_dispatch_is_mcp_large_result(text) && bridge_command_dispatch_mcp_large_admit(bridge_dispatch_mcp_large_outbox_bytes, len(text))
-		if !mcp_large && (len(text) > BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT || bridge_dispatch_outbox_bytes + len(text) > BRIDGE_DISPATCH_OUTBOX_BYTES_LIMIT) {
+		input_type:=extract_json_string(text,"type","")
+		voice_result:=input_type=="speech_synthesize_result"
+		defer delete(input_type)
+		limit := contracts.VOICE_REPLY_MAX_RESULT_BYTES if voice_result else BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
+		if !mcp_large && (len(text) > limit || bridge_dispatch_outbox_bytes + len(text) > BRIDGE_DISPATCH_OUTBOX_BYTES_LIMIT) {
 			// Reserve a bounded terminal answer even when a normal result cannot fit.
 			// At most one such small over-cap frame exists per worker, so the byte
 			// budget remains bounded and the Hub sees a failure instead of timing out.
@@ -916,9 +921,7 @@ bridge_command_worker_capture_send :: proc(conn: ^ws.Connection, text: string) -
 			bridge_dispatch_metrics.response_backpressure += 1
 		}
 		defer delete(fallback)
-		frame_type:=extract_json_string(captured,"type","")
-		sensitive:=frame_type=="mcp_transform_result"
-		delete(frame_type)
+		sensitive:=fallback=="" && (input_type=="mcp_transform_result" || voice_result)
 		append(&bridge_dispatch_outputs, Bridge_Dispatch_Output{text = strings.clone(captured, runtime.default_allocator()), generation = worker.current_generation,sensitive=sensitive,mcp_large=mcp_large})
 		if mcp_large {bridge_dispatch_mcp_large_outbox_bytes += len(captured)} else {bridge_dispatch_outbox_bytes += len(captured)}
 		delete(worker.last_result, runtime.default_allocator())

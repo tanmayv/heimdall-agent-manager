@@ -133,6 +133,7 @@ export function createFakeTelegram({token='TEST:FAKE', botUsername='ninjy_test_b
         const bytes=Buffer.from(await file.arrayBuffer());
         const message={message_id:nextMessage++,method,chat_id:Number(chat),
           ...(form.has('caption') ? {caption:form.get('caption')} : {}),
+          ...(form.has('duration') ? {duration:Number(form.get('duration'))} : {}),
           filename:file.name,mime:file.type,size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
         sent.push(message);
         reply(res,200,{ok:true,result:{...message,chat:{id:Number(chat)}}});return;

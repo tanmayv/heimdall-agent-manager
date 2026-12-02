@@ -410,12 +410,17 @@ telegram_send_media :: proc(ctx: rawptr, external_chat_id: string, media: Outbou
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
 	chat := fmt.tprintf("%d", chat_id)
-	parts := [3]httpc.Multipart_Part{
+	parts := [4]httpc.Multipart_Part{
 		{name = "chat_id", value = transmute([]byte)chat},
 		{name = field, filename = media.name, content_type = media.mime, value = media.bytes},
 		{name = "caption", value = transmute([]byte)media.caption},
+		{},
 	}
 	count := 3 if media.caption != "" else 2
+	if media.kind==.Voice && media.duration_s>0 {
+		parts[count]={name="duration",value=transmute([]byte)fmt.tprintf("%d",media.duration_s)}
+		count+=1
+	}
 	body := httpc.multipart_body(parts[:count], allocator = context.temp_allocator)
 	resp, err := telegram_request((^Telegram_Adapter)(ctx), method, .POST, nil, body, clamp(timeout_ms, 1, MEDIA_PROVIDER_BUDGET_MS))
 	defer httpc.response_destroy(&resp)
