@@ -288,7 +288,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	case "bot_delivery_report_ack":
 		return Bridge_Command_Spec{queued = false, requires_id = false}, true
 	// REQ-PROF-3: sealed provider profile edit/read from the user's browser.
-	case "provider_profile_op", "app_grant_op", "app_prepare":
+	case "provider_profile_op", "voice_secret_put", "app_grant_op", "app_prepare":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2}, true
 	case "app_prepare_status":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2, retry_safe = true}, true
@@ -396,6 +396,7 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 	case "bridge_update", "bridge_uninstall": return strings.clone("bridge-update")
 	case "bridge_unseal", "set_telemetry", "auto_update_config": return strings.clone("bridge-control")
 	case "provider_profile_op": return strings.clone("provider-profiles")
+	case "voice_secret_put": return strings.clone("voice-secrets")
 	case "app_grant_op", "app_prepare", "app_prepare_status": return strings.clone("app-grants")
 	case "app_release": return strings.clone("app-release")
 	case "app_status", "app_run_input", "app_registry":

@@ -1208,6 +1208,7 @@ migration_order :: [?]string {
 	"apps_007_registry.sql",
 	"296_extension_version_sync_0_5_110.sql",
 	"apps_008_delete.sql",
+	"voice_001.sql",
 	"297_extension_version_sync_0_5_111.sql",
 }
 
@@ -1888,6 +1889,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "apps_006_links.sql" do return strings.clone(MIGRATION_APPS_006_LINKS)
 	if name == "apps_007_registry.sql" do return strings.clone(MIGRATION_APPS_007_REGISTRY)
 	if name == "apps_008_delete.sql" do return strings.clone(MIGRATION_APPS_008_DELETE)
+	if name == "voice_001.sql" do return strings.clone(MIGRATION_VOICE_001)
 	if name == "webhooks_001.sql" do return strings.clone(MIGRATION_WEBHOOKS_001)
 	if name == "actions_010_agent_automation_audit.sql" do return strings.clone(MIGRATION_ACTIONS_010_AGENT_AUTOMATION_AUDIT)
 	if name == "actions_001_reset.sql" do return strings.clone(MIGRATION_ACTIONS_001_RESET)
@@ -2809,6 +2811,7 @@ MIGRATION_APPS_005_NEWEST_VERSION :: #load("migrations/apps_005_newest_version.s
 
 MIGRATION_APPS_005_SECRETS :: #load("migrations/apps_005_secrets.sql", string)
 
+MIGRATION_VOICE_001 :: #load("migrations/voice_001.sql", string)
 MIGRATION_APPS_006_LINKS :: #load("migrations/apps_006_links.sql", string)
 
 MIGRATION_APPS_007_REGISTRY :: #load("migrations/apps_007_registry.sql", string)

@@ -1109,6 +1109,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"provider_extension_install", bridge_hub_handle_extension_install_command},
 	{"install_acp_adapter", acp_adapter_handle_install},
 	{"provider_profile_op", bridge_hub_handle_provider_profile_op},
+	{"voice_secret_put", bridge_hub_handle_voice_secret_put},
 	{contracts.APP_GRANT_OP_COMMAND, bridge_hub_handle_app_grant_op},
 	{contracts.APP_RELEASE_COMMAND, bridge_hub_handle_app_release},
 	{contracts.APP_PREPARE_COMMAND, bridge_hub_handle_app_prepare},
