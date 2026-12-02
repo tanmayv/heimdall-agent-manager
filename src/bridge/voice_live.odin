@@ -217,6 +217,18 @@ bridge_voice_error :: proc(entry: ^Bridge_Voice_Attachment, reason: string) {
 	_ = bridge_voice_control(entry, {type = "error", error = reason})
 }
 
+// Completion controls are not droppable. A client must never see readiness
+// after its final transcript or terminal error failed to enter the queue.
+bridge_voice_required_control :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_Live_Control) {
+	if bridge_voice_control(entry, control) do return
+	sync.mutex_guard(&bridge_voice_mu)
+	bridge_voice_stop_locked(entry, "voice_backpressure")
+}
+
+bridge_voice_stt_error :: proc(entry: ^Bridge_Voice_Attachment, error: string) {
+	bridge_voice_required_control(entry, {type = "error", error = error})
+}
+
 bridge_voice_provider :: proc(command: c.Voice_Test_Command) -> (p: speech.Provider, reason: string) {
 	p.config = command.config
 	p.url, reason = bridge_voice_test_target(command)
@@ -283,13 +295,13 @@ bridge_voice_apply :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_
 		if decode_err != nil || len(audio) == 0 || len(audio) > c.VOICE_AUDIO_BYTES do return
 		if entry.stt.connected {
 			if !speech.realtime_write(&entry.stt, audio) {
-				bridge_voice_error(entry, "voice_realtime_write_failed")
+				bridge_voice_stt_error(entry, "voice_realtime_write_failed")
 				bridge_voice_stt_reset(entry, true)
 			}
 			return
 		}
 		if len(audio) > BRIDGE_VOICE_AUDIO_CAP-len(entry.pcm_or_ogg) {
-			bridge_voice_error(entry, "voice_utterance_limit")
+			bridge_voice_stt_error(entry, "voice_utterance_limit")
 			bridge_voice_stt_reset(entry, true)
 			return
 		}
@@ -314,10 +326,7 @@ bridge_voice_apply :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_
 
 bridge_voice_stt_reset :: proc(entry: ^Bridge_Voice_Attachment, close: bool) {
 	entry.collecting, entry.waiting = false, false
-	if entry.utterance != "" && !bridge_voice_control(entry, {type = "speech.ready", utterance_id = entry.utterance}) {
-		sync.mutex_guard(&bridge_voice_mu)
-		bridge_voice_stop_locked(entry, "voice_backpressure")
-	}
+	if entry.utterance != "" do bridge_voice_required_control(entry, {type = "speech.ready", utterance_id = entry.utterance})
 	delete(entry.utterance)
 	entry.utterance = ""
 	delete(entry.pcm_or_ogg)
@@ -328,16 +337,16 @@ bridge_voice_stt_reset :: proc(entry: ^Bridge_Voice_Attachment, close: bool) {
 bridge_voice_stt_start :: proc(entry: ^Bridge_Voice_Attachment, id: string) {
 	command, has := entry.stt_command.?
 	if !has || entry.collecting || entry.waiting || entry.file_stt != nil {
-		_ = bridge_voice_control(entry, {type = "speech.ready", utterance_id = id, error = "voice_stt_busy"})
+		bridge_voice_required_control(entry, {type = "speech.ready", utterance_id = id, error = "voice_stt_busy"})
 		return
 	}
 	entry.utterance = strings.clone(id)
 	if command.config.protocol == "openai-realtime-transcription" && !entry.stt.connected {
 		p, err := bridge_voice_provider(command)
-		if err != "" { bridge_voice_error(entry, err); bridge_voice_stt_reset(entry, true); return }
+		if err != "" { bridge_voice_stt_error(entry, err); bridge_voice_stt_reset(entry, true); return }
 		_ = bridge_voice_control(entry, {type = "meter.stt"})
 		if open_err := speech.realtime_open(&entry.stt, p, {language = entry.language.pinned, cancel = &entry.stop}); open_err != "" {
-			bridge_voice_error(entry, string(open_err))
+			bridge_voice_stt_error(entry, string(open_err))
 			bridge_voice_stt_reset(entry, true)
 			return
 		}
@@ -370,8 +379,11 @@ bridge_voice_final :: proc(entry: ^Bridge_Voice_Attachment, text, language: stri
 	previous := entry.language.locked
 	language := speech.language_observe(&entry.language, language, time.tick_since(entry.speech_started))
 	if previous == "" && entry.language.locked != "" do entry.language.locked = strings.clone(entry.language.locked)
-	if len(text) > 4096 { bridge_voice_error(entry, "voice_transcript_limit"); return }
-	if strings.trim_space(text) != "" do _ = bridge_voice_control(entry, {type = "transcript.final",
+	if len(text) > 4096 {
+		bridge_voice_stt_error(entry, "voice_transcript_limit")
+		return
+	}
+	if strings.trim_space(text) != "" do bridge_voice_required_control(entry, {type = "transcript.final",
 		utterance_id = entry.utterance, text = text, language = language, final = true})
 }
 
@@ -379,7 +391,7 @@ bridge_voice_stt_finish :: proc(entry: ^Bridge_Voice_Attachment) {
 	entry.collecting = false
 	if entry.stt.connected {
 		entry.waiting = speech.realtime_commit(&entry.stt)
-		if !entry.waiting { bridge_voice_error(entry, "voice_realtime_commit_failed"); bridge_voice_stt_reset(entry, true) }
+		if !entry.waiting { bridge_voice_stt_error(entry, "voice_realtime_commit_failed"); bridge_voice_stt_reset(entry, true) }
 		entry.last_speech = time.tick_now()
 		return
 	}
@@ -395,8 +407,8 @@ bridge_voice_stt_finish :: proc(entry: ^Bridge_Voice_Attachment) {
 	job.worker = thread.create_and_start_with_data(job, bridge_voice_file_worker)
 	if job.worker == nil {
 		bridge_voice_file_free(job)
+		bridge_voice_stt_error(entry, "voice_stt_worker_unavailable")
 		bridge_voice_stt_reset(entry, false)
-		bridge_voice_error(entry, "voice_stt_worker_unavailable")
 		return
 	}
 	entry.file_stt = job
@@ -445,25 +457,25 @@ bridge_voice_file_destroy :: proc(entry: ^Bridge_Voice_Attachment) {
 bridge_voice_stt_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 	if job := entry.file_stt; job != nil && sync.atomic_load(&job.done) {
 		if !sync.atomic_load(&job.cancel) {
-			if job.err != "" { bridge_voice_error(entry, job.err) } else { bridge_voice_final(entry, job.text, job.detected) }
+			if job.err != "" { bridge_voice_stt_error(entry, job.err) } else { bridge_voice_final(entry, job.text, job.detected) }
 		}
 		bridge_voice_file_destroy(entry)
 		bridge_voice_stt_reset(entry, false)
 	}
 	if entry.collecting && time.tick_since(entry.speech_started) >= 60*time.Second {
-		bridge_voice_error(entry, "voice_utterance_limit")
+		bridge_voice_stt_error(entry, "voice_utterance_limit")
 		bridge_voice_stt_reset(entry, true)
 	}
 	if !entry.stt.connected do return
 	if !entry.collecting && time.tick_since(entry.last_speech) >= 20*time.Second {
-		if entry.waiting do bridge_voice_error(entry, "voice_realtime_timeout")
+		if entry.waiting do bridge_voice_stt_error(entry, "voice_realtime_timeout")
 		bridge_voice_stt_reset(entry, true)
 		return
 	}
 	for _ in 0..<8 {
 		ev, more := speech.realtime_poll(&entry.stt)
 		if ev.error != "" {
-			bridge_voice_error(entry, string(ev.error))
+			bridge_voice_stt_error(entry, string(ev.error))
 			bridge_voice_stt_reset(entry, true)
 			break
 		}

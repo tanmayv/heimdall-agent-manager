@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import c "odin_test:contracts"
 import speech "odin_test:lib/speech"
 
@@ -83,4 +84,51 @@ voice_bridge_capacity_returns_an_attachment_scoped_refusal :: proc(t: ^testing.T
 	got := bridge_voice_open_refusal("call_42", BRIDGE_VOICE_CALLS_CAP, 1024)
 	testing.expect(t, strings.contains(got, `"type":"voice_close"`) &&
 		strings.contains(got, `"session_id":"call_42"`) && strings.contains(got, `"error":"voice_bridge_capacity"`), got)
+}
+
+@(test)
+voice_bridge_file_completion_preserves_final_or_reports_backpressure :: proc(t: ^testing.T) {
+	text := strings.repeat("transcribed words ", 100, context.temp_allocator)
+	for congested in ([]bool{false, true}) {
+		entry := Bridge_Voice_Attachment{id = "attachment", utterance = strings.clone("utterance")}
+		defer {
+			bridge_voice_file_destroy(&entry)
+			delete(entry.utterance)
+			clear_voice_queue(&entry.outbound)
+			delete(entry.outbound)
+		}
+		if congested {
+			// Leave exactly enough room for normal readiness, but not for
+			// transcript.final. This was the silent-loss boundary.
+			testing.expect(t, bridge_voice_control(&entry, {type = "speech.ready", utterance_id = entry.utterance}))
+			free_bytes := entry.out_bytes
+			clear_voice_queue(&entry.outbound)
+			filled := strings.repeat("x", BRIDGE_VOICE_QUEUE_CAP-free_bytes)
+			append(&entry.outbound, filled)
+			entry.out_bytes = len(filled)
+		}
+		job := new(Bridge_Voice_File_STT)
+		job.text = strings.clone(text)
+		job.worker = thread.create_and_start_with_data(nil, proc(_: rawptr) {})
+		if !testing.expect(t, job.worker != nil) {
+			bridge_voice_file_free(job)
+			return
+		}
+		entry.file_stt = job
+		sync.atomic_store(&job.done, true)
+		bridge_voice_stt_poll(&entry)
+
+		testing.expect(t, entry.file_stt == nil && entry.utterance == "", "always release completed utterance state")
+		if congested {
+			testing.expect(t, sync.atomic_load(&entry.stop), "do not report readiness after losing the final")
+			if !testing.expect_value(t, len(entry.outbound), 1) do continue
+			testing.expect(t, strings.contains(entry.outbound[0], `"type":"voice_close"`) &&
+				strings.contains(entry.outbound[0], `"error":"voice_backpressure"`) &&
+				!strings.contains(entry.outbound[0], "speech.ready"))
+		} else {
+			if !testing.expect_value(t, len(entry.outbound), 2) do continue
+			testing.expect(t, strings.contains(entry.outbound[0], `"type":"transcript.final"`) &&
+				strings.contains(entry.outbound[1], `"type":"speech.ready"`), "queue final before readiness")
+		}
+	}
 }
