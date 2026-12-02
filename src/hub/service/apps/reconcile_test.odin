@@ -1501,3 +1501,56 @@ test_secret_links :: proc(t: ^testing.T) {
 	_, _, _, limit_err := create_link(&w.svc, OWNER, "photos", "prod", 0)
 	testing.expect_value(t, limit_err.cause, "link_limit")
 }
+
+// Streams between machines are authorized on every open: within one run, along a declared need, to
+// the current generation of a ready service, and never for another owner.
+@(test)
+test_stream_authorize :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	id := running(t, &w)
+	// api moves to brg_b, as B3 will place it; web stays on brg_a and needs it.
+	testing.expect(t, sqlite.exec(&w.conn, fmt.tprintf("UPDATE app_processes SET bridge_id='brg_b' WHERE run_id='%s' AND name='api';", id)))
+	sim_exit(&w, "api", 1)
+	steps(&w, 8)
+	expect(t, &w, id, .Running)
+	api := process(&w, id, "api")
+	generation := i64(api.generation)
+	testing.expect_value(t, last_push(&w, id).services, fmt.tprintf("api@brg_b:ready:%d web@brg_a:ready:1 ", generation))
+
+	target, refusal := stream_authorize(&w.svc, "alice", "brg_a", id, "api", generation)
+	testing.expectf(t, target == "brg_b" && refusal == "", "the declared need was refused: %q %q", target, refusal)
+
+	Case :: struct {owner: domain.User_ID, bridge: domain.Bridge_ID, run: domain.App_Run_ID, service: string, generation: i64, want: string}
+	dev := running(t, &w, "dev")
+	cases := []Case{
+		{"mallory", "brg_a", id, "api", generation, contracts.APP_STREAM_REASON_RUN_NOT_FOUND}, // another owner
+		{"alice", "brg_b", dev, "api", 1, contracts.APP_STREAM_REASON_NOT_IN_RUN}, // another run: brg_b has no process of it
+		{"alice", "brg_c", id, "api", generation, contracts.APP_STREAM_REASON_NOT_IN_RUN},
+		{"alice", "brg_b", id, "web", 1, contracts.APP_STREAM_REASON_UNDECLARED_NEED}, // api does not need web
+		{"alice", "brg_a", id, "db", 1, contracts.APP_STREAM_REASON_UNDECLARED_NEED},
+		{"alice", "brg_a", id, "api", generation - 1, contracts.APP_STREAM_REASON_STALE_GENERATION},
+		{"alice", "brg_a", id, "api", generation + 1, contracts.APP_STREAM_REASON_STALE_GENERATION},
+		{"alice", "brg_a", "run_missing", "api", generation, contracts.APP_STREAM_REASON_RUN_NOT_FOUND},
+	}
+	for c in cases {
+		got_target, got := stream_authorize(&w.svc, c.owner, c.bridge, c.run, c.service, c.generation)
+		testing.expectf(t, got == c.want && got_target == "", "%v: got %q %q, wanted %q", c, got_target, got, c.want)
+	}
+
+	// An unhealthy api is not ready; a stopped run takes no streams.
+	for &s in w.sessions do if s.live && s.process == "api" do s.healthy = false
+	steps(&w)
+	_, refusal = stream_authorize(&w.svc, "alice", "brg_a", id, "api", generation)
+	testing.expect_value(t, refusal, contracts.APP_STREAM_REASON_SERVICE_NOT_READY)
+	for &s in w.sessions do if s.live do s.healthy = true
+	steps(&w)
+	_, refusal = stream_authorize(&w.svc, "alice", "brg_a", id, "api", generation)
+	testing.expect_value(t, refusal, "")
+	ok(t, stop_app(&w.svc, OWNER, "prod"))
+	steps(&w, 3)
+	_, refusal = stream_authorize(&w.svc, "alice", "brg_a", id, "api", generation)
+	testing.expect_value(t, refusal, contracts.APP_STREAM_REASON_RUN_NOT_RUNNING)
+}
