@@ -4,7 +4,7 @@ import { useAppVersionsQuery, type App, type AppPackage, type AppRelease, type A
 import { apiErrorText } from '../../api/cookieFetch';
 import { RunPill, StatusNote } from './AppActions';
 import { checkForUpdates, restartApp, rollbackApp, startApp, stopApp, updateRelease, type Started } from './appsClient';
-import { appHref, canStop, envOf, openUrl, reasonText, runIsOpen, shortCommit } from './appsModel';
+import { appHref, canStop, envOf, openUrl, reasonText, runIsOpen, runMachinesOf, shortCommit } from './appsModel';
 import { Notice } from './Notice';
 import { ago, ConfirmDialog, Fact, FactList, Mono } from './parts';
 import { Badge, Button, FormField, Input, Link, Panel, Radio, StatusPill, Text } from './ui';
@@ -73,7 +73,7 @@ function DevRunPanel({ app }: { app: App }) {
         {runIsOpen(run) ? (
           <FactList>
             <Fact label="Commit">{run!.commit ? <Mono>{shortCommit(run!.commit)}</Mono> : 'The newest of the approved rule'}</Fact>
-            <Fact label="Runs on">{nameOf(run!.bridge_id)}</Fact>
+            <Fact label="Runs on">{runMachinesOf(env).map(nameOf).join(', ')}</Fact>
           </FactList>
         ) : null}
         <StatusNote app={app} env="dev" />

@@ -11,31 +11,54 @@ import { ago, ConfirmDialog, Fact, FactList, Mono } from './parts';
 import { Badge, Button, FormField, Input, Modal, Panel, Radio, Select, StatusPill, Text } from './ui';
 import { useAppAction, useMachines, useNow } from './useApps';
 
+/** What is wrong with binding a role to a machine, as far as this page can tell; the Hub decides. */
+function bindingProblem(bound: string, pinned: { name: string; bridge_id: string } | undefined, approved: string[], nameOf: (id: string) => string): { error?: string; warning?: string } {
+  if (!bound) return {};
+  if (pinned && pinned.bridge_id !== bound) return { error: `Its data (${pinned.name}) is on ${nameOf(pinned.bridge_id)}. A start is refused until the role is bound there.` };
+  if (!approved.includes(bound)) return { warning: `${nameOf(bound)} is not approved for this app yet. Approve it under Approved machines.` };
+  return {};
+}
+
 function MachinesPanel({ app, env, pkg }: { app: App; env: AppEnvName; pkg: AppPackage | undefined }) {
   const { machines, nameOf } = useMachines();
-  const { busy, actOrToast } = useAppAction(app.app_id);
+  const { busy, act } = useAppAction(app.app_id);
   const { data: runs } = useAppRunsQuery({ appId: app.app_id, env });
   const { data: volumes } = useAppVolumesQuery({ appId: app.app_id, env });
+  const [failed, setFailed] = useState<Record<string, string>>({});
   const bindings = envOf(app, env)?.bindings ?? [];
+  const approved = envOf(app, env)?.granted_on ?? [];
   const known = rolesOf(pkg);
   const roles = [...known, ...bindings.filter((b) => !known.some((r) => r.role === b.role)).map((b) => ({ role: b.role, names: [] as string[], volumes: [] as string[] }))];
   const idle = runs ? isIdle(runs) : true;
+  const bind = async (role: string, id: string) => {
+    setFailed((f) => ({ ...f, [role]: '' }));
+    const result = await act(`bind-${role}`, () => bindRole(app, env, role, id), 'Machine saved');
+    if (!result.ok) setFailed((f) => ({ ...f, [role]: (result as { message: string }).message }));
+  };
   return (
     <Panel title="Machines">
-      {roles.length === 0 ? <Text role="body-sm" tone="muted">Roles appear when a machine has read the manifest. Until then the app runs on the one machine you approved.</Text> : null}
       <div className="flex flex-col gap-4">
+        <Text role="body-sm" tone="muted">
+          Each role runs on the machine it is bound to, and roles may be on different machines: they reach each other through the Hub.
+          Every machine needs its own approval and the same commit. A role that is not bound runs where the app starts.
+          {idle ? ' Changes count from the next start.' : ' What runs now keeps its machines; changes count from the next start.'}
+        </Text>
+        {roles.length === 0 ? <Text role="body-sm" tone="muted">Roles appear when a machine has read the manifest. Until then the app runs on the machine you approved.</Text> : null}
         {roles.map(({ role, names, volumes: uses }) => {
           const bound = bindings.find((b) => b.role === role)?.bridge_id ?? '';
           const pinned = volumes?.find((v) => v.state !== 'deleted' && uses.includes(v.name));
           const options = machines.map((m) => ({ value: m.id, label: m.online ? m.name : `${m.name} (offline)` }));
           if (bound && !machines.some((m) => m.id === bound)) options.push({ value: bound, label: nameOf(bound) });
+          const problem = bindingProblem(bound, pinned, approved, nameOf);
+          const error = failed[role] || problem.error;
           return (
             <FormField
               key={role}
               label={`Role ${role}${names.length > 0 ? ` (${names.join(', ')})` : ''}`}
-              hint={pinned ? `Its data (${pinned.name}) is on ${nameOf(pinned.bridge_id)}. It is refused on another machine.` : idle ? 'Used at the next start or run. All roles must be on one machine.' : 'Counts from the next start.'}
+              error={error || undefined}
+              hint={error ? undefined : problem.warning ?? (pinned ? `Its data (${pinned.name}) is on ${nameOf(pinned.bridge_id)}, so the role stays there.` : undefined)}
             >
-              <Select width="full" disabled={busy !== ''} value={bound} onChange={(id) => void actOrToast('bind', () => bindRole(app, env, role, id), 'Machine saved')} options={[{ value: '', label: 'The approved machine' }, ...options]} data-debug-id={`apps-bind-${role}`} />
+              <Select width="full" disabled={busy !== ''} value={bound} onChange={(id) => void bind(role, id)} options={[{ value: '', label: 'Not bound: where the app starts' }, ...options]} data-debug-id={`apps-bind-${role}`} />
             </FormField>
           );
         })}

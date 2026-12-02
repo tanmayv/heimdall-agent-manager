@@ -5,6 +5,7 @@ package httpc
 // and the socket. Callers never see CURL types or codes.
 
 import "core:c"
+import "core:net"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -31,6 +32,19 @@ WebSocket :: struct {
 	_mu:        sync.Mutex,
 	_connected: bool,
 	_aborted:   bool,
+}
+
+// Borrow the socket for a readiness wait only. The WebSocket owner must keep
+// the connection alive for the wait and must still receive through libcurl.
+websocket_active_socket :: proc(ws: ^WebSocket) -> (net.TCP_Socket, bool) {
+	if ws == nil do return 0, false
+	sync.mutex_guard(&ws._mu)
+	if ws._easy == nil || !ws._connected || sync.atomic_load(&ws._aborted) do return 0, false
+	// curl_socket_t is SOCKET on Windows and int on Unix.
+	Socket :: uintptr when ODIN_OS == .Windows else c.int
+	sock: Socket
+	if curl_easy_getinfo(ws._easy, CURLINFO_ACTIVESOCKET, &sock) != CURLE_OK || sock == ~Socket(0) do return 0, false
+	return net.TCP_Socket(sock), true
 }
 
 websocket_url :: proc(raw: string, allocator := context.temp_allocator) -> (out: string, err: Error) {

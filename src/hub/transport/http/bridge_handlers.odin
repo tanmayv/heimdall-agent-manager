@@ -15,6 +15,7 @@ import "core:sync"
 import "core:time"
 import "core:unicode/utf8"
 import contracts "odin_test:contracts"
+import appstream "odin_test:lib/appstream"
 import domain "odin_test:hub/domain"
 import delivery "odin_test:hub/service/delivery"
 import iface "odin_test:hub/repository/iface"
@@ -81,6 +82,9 @@ Bridge_Handlers :: struct {
 	// REQ-WAKE-4: where an agent_wake_stuck report goes (the automation alert,
 	// F3). nil report: the frame is accepted and ignored.
 	wake_stuck: Wake_Stuck_Port,
+	// App streams between bridges (docs/app-runs.md): the relay table. nil: app_stream_* frames
+	// are refused like any unknown frame.
+	app_streams: ^appstream.Relay,
 }
 
 // Wake_Stuck_Port raises the user alert for a Bridge's agent_wake_stuck report.
@@ -1997,6 +2001,8 @@ bridge_ws_disconnect :: proc(
 	bridge_ws_log_disconnect(bridge_id, reason, connection_generation, duration_ms, still_current)
 	project_service.bridge_runtime_registry_mark_offline(h.bridge_runtime_registry, bridge_id, connection_generation)
 	stream_bridge_disconnected(h, bridge_id, connection_generation)
+	// The bridge ends its app streams with this connection; the other ends hear of it.
+	if h.app_streams != nil do appstream.relay_bridge_gone(h.app_streams, bridge_id, connection_generation)
 	// Per-bridge gauges (bridge_info with its owner/version labels, heartbeat
 	// timestamp, M3 resource gauges) are tombstoned only once NO generation is
 	// live: a replaced connection's teardown must not erase its successor's info.
@@ -2340,6 +2346,9 @@ bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, c
 		return false
 	}
 	switch kind {
+	case contracts.APP_STREAM_WIRE_KIND_DATA:
+		metrics.counter_inc(metrics.with(project_service.fleet_metrics.bridge_ws_frames, "rx", "app_stream"))
+		if h.app_streams != nil do _ = appstream.relay_handle_binary(h.app_streams, bridge_id, connection_generation, transmute([]byte)raw)
 	case contracts.STREAM_WIRE_KIND_PIECE:
 		stream_bridge_piece(h, bridge_id, connection_generation, transmute([]byte)raw)
 	case contracts.PTY_WIRE_KIND_OUTPUT:
@@ -2595,7 +2604,7 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		mcp_bridge_result(h,bridge_id,text,connection_generation)
 	case "provider_profiles_report":
 		if err:=bridge_provider_profiles_frame(h,bridge_id,text);err.code!=.None do fmt.eprintln("provider profiles report:",err.message)
-	case "session_projects_result", "auto_update_config_result", "provider_profile_op_result", "command_result", "project_path_validation_result", "provider_discovery_report", "provider_model_discovery_report", "fs_list_dir_result", "fs_stat_result", "fs_make_dir_result", "fs_read_file_result", "fs_create_file_result", "fs_write_file_result", "fs_batch_write_result", "fs_move_result", "fs_delete_result", "vcs_capabilities_result", "vcs_status_result", "vcs_files_result", "vcs_diff_result", "vcs_log_result", "vcs_commit_diff_result", "vcs_show_file_result", "vcs_workspaces_result", "vcs_stage_result", "vcs_unstage_result", "vcs_revert_result", "vcs_save_file_result", "vcs_commit_result", "vcs_upload_result", "vcs_sync_result", "fs_find_files_result", "fs_grep_result", "shell_start_result", "shell_restart_result", "shell_list_result", "shell_logs_result", "shell_capture_result", "shell_set_port_result", "app_grant_op_result", "app_release_result", "app_prepare_result", "app_prepare_status_result", "app_start_result", "app_status_result", "app_run_input_result", "app_volume_delete_result", "bridge_unseal_result", "task_chain_search_result", "taskv2_merge_worktree_result", "context_window_op_result":
+	case "session_projects_result", "auto_update_config_result", "provider_profile_op_result", "command_result", "project_path_validation_result", "provider_discovery_report", "provider_model_discovery_report", "fs_list_dir_result", "fs_stat_result", "fs_make_dir_result", "fs_read_file_result", "fs_create_file_result", "fs_write_file_result", "fs_batch_write_result", "fs_move_result", "fs_delete_result", "vcs_capabilities_result", "vcs_status_result", "vcs_files_result", "vcs_diff_result", "vcs_log_result", "vcs_commit_diff_result", "vcs_show_file_result", "vcs_workspaces_result", "vcs_stage_result", "vcs_unstage_result", "vcs_revert_result", "vcs_save_file_result", "vcs_commit_result", "vcs_upload_result", "vcs_sync_result", "fs_find_files_result", "fs_grep_result", "shell_start_result", "shell_restart_result", "shell_list_result", "shell_logs_result", "shell_capture_result", "shell_set_port_result", "app_grant_op_result", "app_release_result", "app_prepare_result", "app_prepare_status_result", "app_start_result", "app_status_result", "app_run_input_result", "app_volume_delete_result", "app_registry_result", "bridge_unseal_result", "task_chain_search_result", "taskv2_merge_worktree_result", "context_window_op_result":
 		if ext_err := bridge_extension_frame(h, bridge_id, type, text); ext_err.code != .None do fmt.eprintln("extension command result:", ext_err.message)
 		command_id := json_string(text, "command_id")
 		if h.delivery != nil && type == "command_result" && strings.has_prefix(command_id, contracts.DELIVERY_ID_PREFIX) do delivery.on_command_result(h.delivery, bridge_id, command_id, text)
@@ -2800,6 +2809,16 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 	// opposed to the tunnel_* frames above which belong to streams the hub originated
 	// toward a bridge. Deliberately separate names: the two directions have different
 	// lifecycles and sharing the names would make both harder to follow.
+	// App streams (lib/appstream, docs/app-runs.md): the connection's own bridge id and
+	// generation key every stream end, never a value from the frame.
+	case contracts.APP_STREAM_OPEN_FRAME, contracts.APP_STREAM_OPENED_FRAME, contracts.APP_STREAM_WINDOW_FRAME, contracts.APP_STREAM_EOF_FRAME, contracts.APP_STREAM_CLOSE_FRAME:
+		if h.app_streams == nil {
+			refusal := bridge_protocol_error_frame(type, contracts.wire_error(.Not_Implemented, "unknown_frame_type", "hub does not handle this frame type"))
+			_ = write_ws_text_frame_locked(h, bridge_id, client, refusal)
+			delete(refusal)
+		} else {
+			_ = appstream.relay_handle_text(h.app_streams, bridge_id, connection_generation, text)
+		}
 	case "proxy_open":
 		if h.shell_sessions != nil do bridge_proxy_handle_open(h, bridge_id, text)
 	case "proxy_data":

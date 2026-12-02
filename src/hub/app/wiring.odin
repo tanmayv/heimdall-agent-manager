@@ -46,6 +46,7 @@ import card_service "odin_test:hub/service/card"
 import retention_service "odin_test:hub/service/retention"
 import issue_service "odin_test:hub/service/issue"
 import http "odin_test:hub/transport/http"
+import appstream "odin_test:lib/appstream"
 import platform "odin_test:hub/platform"
 
 App_Graph :: struct {
@@ -67,6 +68,9 @@ App_Graph :: struct {
 	apps: apps_service.Service,
 	app_handlers: http.App_Handlers,
 	app_gateway: http.App_Gateway,
+	// App streams between bridges (docs/app-runs.md): the relay and the sink it writes through.
+	app_stream_relay: appstream.Relay,
+	app_stream_sink: project_service.Bridge_Command_Sink,
  webhooks: webhooks.Service,
  webhook_handlers: http.Event_Webhook_Handlers,
 	sqlite_event_subscriptions: sqlite.Event_Subscription_Repo_SQLite,
@@ -728,6 +732,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
  graph.action_handlers = http.Action_Handlers{auth=&graph.auth,service=&graph.actions,router=&graph.action_router,experiments=&graph.experiment_repo}
  // A Bridge's agent_wake_stuck report raises the automation alert (F4, REQ-WAKE-4).
  graph.bridge_handlers.wake_stuck = {ctx=&graph.action_router,report=actions_service.report_bridge_wake_stuck}
+	graph.app_stream_sink = bridge_command_sink
+	appstream.relay_init(&graph.app_stream_relay, graph, app_stream_authorize, app_stream_send_text, app_stream_send_binary)
+	graph.bridge_handlers.app_streams = &graph.app_stream_relay
 	graph.issues = issue_service.new_issue_service(&graph.repos.issues, &graph.clock, &graph.ids)
 	graph.cards = card_service.new_card_service(
 		&graph.repos.cards,
@@ -1701,4 +1708,39 @@ delivery_messages_read :: proc(ctx:rawptr,uow:^iface.Unit_Of_Work,owner:domain.U
 // Channel text only travels on a live, generation-pinned bridge connection.
 exchange_channel_vault :: proc(ctx: rawptr, generation: int, req: contracts.Bot_Channel_Vault_Request) -> (contracts.Bot_Channel_Vault_Result, bool) {
 	return bridge_runtime_service.exchange_bot_channel_vault((^project_service.Bridge_Runtime_Registry)(ctx), generation, req)
+}
+
+// ── App streams (lib/appstream, docs/app-runs.md) ───────────────────────────
+
+// app_stream_authorize decides an open from a bridge: the run's rules (apps.stream_authorize) under
+// the asking bridge's owner, then the service's bridge must take streams and be connected.
+app_stream_authorize :: proc(ctx: rawptr, origin_bridge, run_id, service: string, generation: i64) -> (string, int, string) {
+	graph := (^App_Graph)(ctx)
+	bridge, found, _ := iface.bridge_get_bridge(graph.bridges.repo, origin_bridge)
+	if !found do return "", 0, contracts.APP_STREAM_REASON_RUN_NOT_FOUND
+	owner := domain.User_ID(strings.clone(string(bridge.owner_user_id), context.temp_allocator))
+	revoked := bridge.revoked_at != ""
+	domain.bridge_destroy(&bridge)
+	if revoked || owner == "" do return "", 0, contracts.APP_STREAM_REASON_RUN_NOT_FOUND
+	target, refusal := apps_service.stream_authorize(&graph.apps, owner, domain.Bridge_ID(origin_bridge), domain.App_Run_ID(run_id), service, generation)
+	if refusal != "" do return "", 0, refusal
+	if err := shell_session_svc.app_bridge_check(&graph.shell_session_service, {owner_user_id = owner, bridge_id = target}, streams = true); err.code != .None {
+		if err.cause == shell_session_svc.APP_BRIDGE_NO_STREAMS || err.cause == shell_session_svc.APP_BRIDGE_TOO_OLD do return "", 0, contracts.APP_STREAM_REASON_NO_STREAMS
+		return "", 0, contracts.APP_STREAM_REASON_UNAVAILABLE
+	}
+	connection := project_service.bridge_runtime_registry_generation(&graph.bridge_runtime_registry, string(target))
+	if connection == 0 do return "", 0, contracts.APP_STREAM_REASON_BRIDGE_OFFLINE
+	return string(target), connection, ""
+}
+
+app_stream_send_text :: proc(ctx: rawptr, bridge_id, text: string) -> bool {
+	graph := (^App_Graph)(ctx)
+	sent, _ := project_service.bridge_command_send_runtime(graph.app_stream_sink, {bridge_id = bridge_id, body_json = text})
+	return sent
+}
+
+app_stream_send_binary :: proc(ctx: rawptr, bridge_id: string, frame: []byte) -> bool {
+	graph := (^App_Graph)(ctx)
+	sent, _ := project_service.bridge_command_send_runtime_binary(graph.app_stream_sink, bridge_id, frame)
+	return sent
 }

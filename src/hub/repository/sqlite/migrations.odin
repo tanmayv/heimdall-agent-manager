@@ -1190,6 +1190,10 @@ migration_order :: [?]string {
 	"289_attention_refresh.sql",
 	"290_extension_version_sync_0_5_105.sql",
 	"291_extension_version_sync_0_5_106.sql",
+	"292_extension_version_sync_0_5_107.sql",
+	"293_attention_automation_cards.sql",
+	"294_extension_version_sync_0_5_108.sql",
+	"295_extension_version_sync_0_5_109.sql",
 	"apps_001.sql",
 	"apps_002_grants.sql",
 	"apps_003_session_run.sql",
@@ -1197,10 +1201,7 @@ migration_order :: [?]string {
 	"apps_005_newest_version.sql",
 	"apps_005_secrets.sql",
 	"apps_006_links.sql",
-	"292_extension_version_sync_0_5_107.sql",
-	"293_attention_automation_cards.sql",
-	"294_extension_version_sync_0_5_108.sql",
-	"295_extension_version_sync_0_5_109.sql",
+	"apps_007_registry.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1876,6 +1877,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "apps_005_newest_version.sql" do return strings.clone(MIGRATION_APPS_005_NEWEST_VERSION)
 	if name == "apps_005_secrets.sql" do return strings.clone(MIGRATION_APPS_005_SECRETS)
 	if name == "apps_006_links.sql" do return strings.clone(MIGRATION_APPS_006_LINKS)
+	if name == "apps_007_registry.sql" do return strings.clone(MIGRATION_APPS_007_REGISTRY)
 	if name == "webhooks_001.sql" do return strings.clone(MIGRATION_WEBHOOKS_001)
 	if name == "actions_010_agent_automation_audit.sql" do return strings.clone(MIGRATION_ACTIONS_010_AGENT_AUTOMATION_AUDIT)
 	if name == "actions_001_reset.sql" do return strings.clone(MIGRATION_ACTIONS_001_RESET)
@@ -2798,6 +2800,8 @@ MIGRATION_APPS_005_NEWEST_VERSION :: #load("migrations/apps_005_newest_version.s
 MIGRATION_APPS_005_SECRETS :: #load("migrations/apps_005_secrets.sql", string)
 
 MIGRATION_APPS_006_LINKS :: #load("migrations/apps_006_links.sql", string)
+
+MIGRATION_APPS_007_REGISTRY :: #load("migrations/apps_007_registry.sql", string)
 
 MIGRATION_WEBHOOKS_001 :: #load("migrations/webhooks_001.sql",string)
 

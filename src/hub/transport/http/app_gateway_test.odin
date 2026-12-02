@@ -121,7 +121,7 @@ seed_run :: proc(t: ^testing.T, g: ^Gate, app: domain.App, env: domain.App_Env) 
 	clean(t, r.process_create(r.ctx, g.process))
 	g.process.status, g.process.generation, g.process.started_at = .Running, 1, "2026-12-01T10:00:00Z"
 	clean(t, r.process_update(r.ctx, g.process))
-	clean(t, r.endpoint_put(r.ctx, {"p1", "run1", g.owner, "web", g.run.bridge_id, .HTTP, 4001, 1, "2026-12-01T10:00:00Z"}))
+	clean(t, r.endpoint_put(r.ctx, {"p1", "run1", g.owner, "web", g.run.bridge_id, .HTTP, 4001, 1, "2026-12-01T10:00:00Z", .Ready}))
 	committed, _ := iface.unit_of_work_commit(&uow)
 	testing.expect(t, committed)
 }

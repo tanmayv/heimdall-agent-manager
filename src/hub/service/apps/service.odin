@@ -3,6 +3,7 @@ package apps
 import "core:encoding/json"
 import "core:sync"
 import "base:runtime"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
@@ -41,6 +42,10 @@ Machine :: struct {
 	grant:          proc(ctx: rawptr, target: shells.App_Target, kind, sealed: string) -> domain.Domain_Error,
 	release:        proc(ctx: rawptr, target: shells.App_Target, wanted: shells.App_Release_Wanted) -> (Release, domain.Domain_Error),
 	delete_volume:  proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error,
+	// Sends a run's registry snapshot to one bridge of it. sent is false for a bridge without app_streams_v1.
+	registry:       proc(ctx: rawptr, target: shells.App_Target, snapshot: contracts.App_Registry_Wire) -> (sent: bool, err: domain.Domain_Error),
+	// Says why a bridge cannot take part in a run on several machines (it lacks app_streams_v1), or nothing. nil checks nothing.
+	streams:        proc(ctx: rawptr, target: shells.App_Target) -> domain.Domain_Error,
 }
 
 // Release is what a publish rule names now, as a bridge reports it.
@@ -84,8 +89,7 @@ REASON_SECRET_MISSING :: "secret_missing"
 REASON_SECRET_LOCKED :: "secret_locked"
 REASON_SECRET_UNREADABLE :: "secret_unreadable"
 REASON_SECRETS_TOO_LARGE :: "secrets_too_large"
-REASON_OTHER_MACHINE :: "needs_other_machine"
-REASON_SEVERAL_MACHINES :: "several_machines"
+REASON_COMMIT_DIFFERS :: "commit_differs" // another machine of the run cannot prepare the run's commit as it is
 REASON_NEEDS_APP :: "needs_running_app"
 REASON_UNKNOWN_SCRIPT :: "unknown_script"
 REASON_MANIFEST_CHANGED :: "manifest_changed"
@@ -205,6 +209,12 @@ machine_over_shells :: proc(svc: ^shells.Shell_Session_Service) -> Machine {
 		},
 		delete_volume = proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error {
 			return shells.app_volume_delete((^shells.Shell_Session_Service)(ctx), target, sealed)
+		},
+		registry = proc(ctx: rawptr, target: shells.App_Target, snapshot: contracts.App_Registry_Wire) -> (bool, domain.Domain_Error) {
+			return shells.app_registry((^shells.Shell_Session_Service)(ctx), target, snapshot)
+		},
+		streams = proc(ctx: rawptr, target: shells.App_Target) -> domain.Domain_Error {
+			return shells.app_bridge_check((^shells.Shell_Session_Service)(ctx), target, streams = true)
 		},
 	}
 }

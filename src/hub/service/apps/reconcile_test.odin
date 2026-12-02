@@ -22,6 +22,7 @@ OWNER :: contracts.Auth_Context{kind = .Session, user_id = "alice"}
 
 Sim_Session :: struct {
 	id, run, process: string,
+	bridge:           string,
 	seq, port:        int,
 	live, healthy:    bool,
 	killed, has_code: bool,
@@ -58,16 +59,50 @@ World :: struct {
 	refused_message:  string,
 	deleted:          string, // the last order to delete a volume
 	delete_code:      string,
+	pushes:           [dynamic]Sim_Push, // registry snapshots sent
+	held:             map[string]i64, // the registry revision "<bridge>/<run>" holds
+	drop_pushes:      bool, // registry snapshots are lost
+
+	// Other bridges than brg_a: the fields above are brg_a's, and offline and grant are every bridge's.
+	away:        map[string]string, // a bridge's link error: "offline" or a refusal code
+	grants:      map[string]string, // why a bridge refuses starts and preparations
+	elsewhere:   map[string]Sim_Prepared, // the preparation on a bridge other than brg_a
+	no_streams:  map[string]bool,
+	script_app:  map[string]string, // a script run's app run, whose registry its bridge reports
+	asked:       [dynamic]string, // "<bridge> <commit>" of every preparation asked for
+	starts:      [dynamic]string, // "<process>@<bridge>" of every spawn
+}
+
+Sim_Prepared :: struct {
+	preparing, prepared: bool,
+	commit:              string, // what it reports as ready; "" is the asked commit
+	missing:             bool, // its checkout lacks the commit
+}
+
+Sim_Push :: struct {
+	bridge, run: string,
+	revision:    i64,
+	services:    string, // "<service>@<bridge>:<state>:<generation>" with spaces
 }
 
 refusal_of :: proc(code: string) -> domain.Domain_Error {
 	return {code = .Conflict, cause = code, message = "refused"}
 }
 
-link_error :: proc(w: ^World) -> domain.Domain_Error {
-	if w.offline do return domain.domain_error(.Bridge_Offline, "offline")
+link_error :: proc(w: ^World, bridge: domain.Bridge_ID = "brg_a") -> domain.Domain_Error {
+	if w.offline || w.away[string(bridge)] == "offline" do return domain.domain_error(.Bridge_Offline, "offline")
+	if code := w.away[string(bridge)]; code != "" do return refusal_of(code)
 	if w.reconciling do return refusal_of("bridge_reconciling")
 	return {}
+}
+
+grant_of :: proc(w: ^World, bridge: domain.Bridge_ID) -> string {
+	if w.grant != "" do return w.grant
+	return w.grants[string(bridge)]
+}
+
+held_key :: proc(bridge: domain.Bridge_ID, run: string) -> string {
+	return fmt.aprintf("%s/%s", bridge, run, allocator = runtime.heap_allocator())
 }
 
 sim_find :: proc(w: ^World, id: string) -> ^Sim_Session {
@@ -95,17 +130,37 @@ sim_machine :: proc(w: ^World) -> Machine {
 		ctx = w,
 		prepare = proc(ctx: rawptr, target: shells.App_Target, commit: string) -> domain.Domain_Error {
 			w := (^World)(ctx)
-			if err := link_error(w); err.code != .None do return err
-			if w.grant != "" do return refusal_of(w.grant)
+			if err := link_error(w, target.bridge_id); err.code != .None do return err
+			if grant := grant_of(w, target.bridge_id); grant != "" do return refusal_of(grant)
+			append(&w.asked, fmt.aprintf("%s %s", target.bridge_id, commit, allocator = runtime.heap_allocator()))
+			if target.bridge_id != "brg_a" {
+				other := w.elsewhere[string(target.bridge_id)]
+				other.preparing = true
+				w.elsewhere[string(target.bridge_id)] = other
+				return {}
+			}
 			w.prepares += 1
 			w.preparing = true
 			return {}
 		},
 		prepare_status = proc(ctx: rawptr, target: shells.App_Target, commit: string) -> (status: Prepare_Status, err: domain.Domain_Error) {
 			w := (^World)(ctx)
-			if err = link_error(w); err.code != .None do return
-			if w.grant != "" do return {}, refusal_of(w.grant)
+			if err = link_error(w, target.bridge_id); err.code != .None do return
+			if grant := grant_of(w, target.bridge_id); grant != "" do return {}, refusal_of(grant)
 			status.state = "none"
+			if target.bridge_id != "brg_a" {
+				other := w.elsewhere[string(target.bridge_id)]
+				defer w.elsewhere[string(target.bridge_id)] = other
+				if other.preparing {
+					other.preparing = false
+					if other.missing do return {state = "failed", error = "ref_not_found", message = "no such commit"}, {}
+					if w.prepare_error != "" do return {state = "failed", error = w.prepare_error, message = "it failed"}, {}
+					other.prepared = true
+					return {state = "running"}, {}
+				}
+				if other.prepared do return {state = "ready", commit = other.commit if other.commit != "" else commit, manifest_hash = "hash", reported = w.pkg}, {}
+				return
+			}
 			if w.preparing {
 				w.preparing = false
 				if w.prepare_error != "" do return {state = "failed", error = w.prepare_error, message = "it failed"}, {}
@@ -118,8 +173,8 @@ sim_machine :: proc(w: ^World) -> Machine {
 		start = proc(ctx: rawptr, start: shells.App_Process_Start) -> domain.Domain_Error {
 			w := (^World)(ctx)
 			heap := runtime.heap_allocator() // a worker's allocators end with its step
-			if err := link_error(w); err.code != .None do return err
-			if w.grant != "" do return refusal_of(w.grant)
+			if err := link_error(w, start.target.bridge_id); err.code != .None do return err
+			if grant := grant_of(w, start.target.bridge_id); grant != "" do return refusal_of(grant)
 			if w.start_code != "" && (w.refused == "" || w.refused == start.process) {
 				err := refusal_of(w.start_code)
 				if w.refused_message != "" do err.message = w.refused_message
@@ -132,28 +187,32 @@ sim_machine :: proc(w: ^World) -> Machine {
 			if s != nil && start.run_seq == s.seq do return {} if s.live else refusal_of("app_run_ended")
 			w.spawns += 1
 			append(&w.order, strings.clone(start.process, heap))
+			append(&w.starts, fmt.aprintf("%s@%s", start.process, start.target.bridge_id, allocator = heap))
+			if start.app_run_id != "" do w.script_app[strings.clone(string(start.run_id), heap)] = strings.clone(string(start.app_run_id), heap)
 			if s == nil {
 				append(&w.sessions, Sim_Session{id = strings.clone(start.session_id, heap), run = strings.clone(string(start.run_id), heap), process = strings.clone(start.process, heap)})
 				s = &w.sessions[len(w.sessions) - 1]
 			}
 			s.seq, s.live, s.healthy, s.killed, s.has_code = start.run_seq, true, w.unhealthy != start.process, false, false
+			s.bridge = strings.clone(string(start.target.bridge_id), heap)
 			s.port = 4000 + len(w.sessions)
 			return domain.domain_error(.Bridge_Timeout, "no answer") if w.lose_start else {}
 		},
 		state = proc(ctx: rawptr, target: shells.App_Target, run_id: domain.App_Run_ID, expected: []shells.App_Session_State) -> (state: shells.App_Run_State, err: domain.Domain_Error) {
 			w := (^World)(ctx)
-			if err = link_error(w); err.code != .None do return
+			if err = link_error(w, target.bridge_id); err.code != .None do return
 			list := make([dynamic]shells.App_Session_State, context.temp_allocator)
 			for s in w.sessions {
-				if s.run != string(run_id) do continue
+				if s.run != string(run_id) || s.bridge != string(target.bridge_id) do continue
 				append(&list, shells.App_Session_State{session_id = s.id, process = s.process, run_seq = s.seq, port = s.port, live = s.live, healthy = s.live && s.healthy, killed = s.killed, exit_code_set = s.has_code, exit_code = s.code})
 			}
-			return {ok = true, grant = w.grant, sessions = list[:]}, {}
+			registry_run := w.script_app[string(run_id)] or_else string(run_id)
+			return {ok = true, grant = grant_of(w, target.bridge_id), sessions = list[:], registry_revision = w.held[fmt.tprintf("%s/%s", target.bridge_id, registry_run)]}, {}
 		},
 		stop = proc(ctx: rawptr, target: shells.App_Target, session_id: string, run_seq: int) -> domain.Domain_Error {
 			w := (^World)(ctx)
-			if err := link_error(w); err.code != .None do return err
-			if s := sim_find(w, session_id); s != nil && s.live do s.live, s.killed = false, true
+			if err := link_error(w, target.bridge_id); err.code != .None do return err
+			if s := sim_find(w, session_id); s != nil && s.live && s.bridge == string(target.bridge_id) do s.live, s.killed = false, true
 			return {}
 		},
 		input = proc(ctx: rawptr, target: shells.App_Target, run_id: domain.App_Run_ID, sealed: string) -> domain.Domain_Error {
@@ -161,11 +220,27 @@ sim_machine :: proc(w: ^World) -> Machine {
 			w.input_sent, w.inputs_ready = strings.clone(sealed), true
 			return {}
 		},
+		registry = proc(ctx: rawptr, target: shells.App_Target, snapshot: contracts.App_Registry_Wire) -> (bool, domain.Domain_Error) {
+			w := (^World)(ctx)
+			heap := runtime.heap_allocator()
+			if err := link_error(w, target.bridge_id); err.code != .None do return false, err
+			if w.drop_pushes do return false, domain.domain_error(.Bridge_Timeout, "lost")
+			text := ""
+			for e in snapshot.services do text = fmt.aprintf("%s%s@%s:%s:%d ", text, e.service, e.bridge_id, e.state, e.generation, allocator = heap)
+			append(&w.pushes, Sim_Push{strings.clone(string(target.bridge_id), heap), strings.clone(snapshot.run_id, heap), snapshot.revision, text})
+			w.held[held_key(target.bridge_id, snapshot.run_id)] = snapshot.revision
+			return true, {}
+		},
 		delete_volume = proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error {
 			w := (^World)(ctx)
-			if err := link_error(w); err.code != .None do return err
+			if err := link_error(w, target.bridge_id); err.code != .None do return err
 			if w.delete_code != "" do return refusal_of(w.delete_code)
 			w.deleted = fmt.tprintf("%s %s %s", target.bridge_id, target.env_id, sealed)
+			return {}
+		},
+		streams = proc(ctx: rawptr, target: shells.App_Target) -> domain.Domain_Error {
+			w := (^World)(ctx)
+			if w.no_streams[string(target.bridge_id)] do return {code = .Unprocessable_Entity, cause = shells.APP_BRIDGE_NO_STREAMS, message = "too old"}
 			return {}
 		},
 	}
@@ -198,7 +273,7 @@ open_world :: proc(t: ^testing.T, w: ^World) -> bool {
 	if !testing.expect(t, migrated) do return false
 	seeded := sqlite.exec(&w.conn, `
 		INSERT INTO projects(project_id,owner_user_id,name,slug,default_path,created_at,updated_at) VALUES ('prj','alice','A','a','/a','t','t');
-		INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES ('brg_a','alice','t','t'),('brg_b','alice','t','t');`)
+		INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES ('brg_a','alice','t','t'),('brg_b','alice','t','t'),('brg_c','alice','t','t');`)
 	if !testing.expect(t, seeded) do return false
 	w.repos.apps = sqlite.new_app_repository(&w.impl, &w.conn)
 	w.factory = sqlite.new_unit_of_work_factory(&w.factory_impl, &w.conn, &w.repos)
@@ -209,6 +284,11 @@ open_world :: proc(t: ^testing.T, w: ^World) -> bool {
 	w.ids = platform.real_id_generator()
 	w.pkg = PACKAGE()
 	w.order, w.sessions = make([dynamic]string, runtime.heap_allocator()), make([dynamic]Sim_Session, runtime.heap_allocator())
+	heap := runtime.heap_allocator()
+	w.pushes, w.held = make([dynamic]Sim_Push, heap), make(map[string]i64, heap)
+	w.away, w.grants, w.elsewhere = make(map[string]string, heap), make(map[string]string, heap), make(map[string]Sim_Prepared, heap)
+	w.no_streams, w.script_app = make(map[string]bool, heap), make(map[string]string, heap)
+	w.asked, w.starts = make([dynamic]string, heap), make([dynamic]string, heap)
 	hub_restart(w)
 
 	uow, began, _ := iface.unit_of_work_begin(&w.factory)
@@ -508,6 +588,95 @@ test_run_health_and_restarts :: proc(t: ^testing.T) {
 	expect(t, &w, id, .Failed, REASON_RESTART_BUDGET, "api")
 }
 
+last_push :: proc(w: ^World, run: domain.App_Run_ID, bridge := "brg_a") -> (found: Sim_Push) {
+	for p in w.pushes do if p.run == string(run) && p.bridge == bridge do found = p
+	return
+}
+
+// The registry follows what the bridge reports after its health checks: ready while a process runs
+// healthy, gone once it ends, restarts or stops. Each bridge of the run gets the snapshot, and no other.
+@(test)
+test_registry_follows_health_and_reaches_the_run_bridges :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	id := running(t, &w)
+	push := last_push(&w, id)
+	testing.expectf(t, push.revision > 0 && push.services == "api@brg_a:ready:1 web@brg_a:ready:1 ", "%v", push)
+	// Steady: nothing is sent again.
+	n := len(w.pushes)
+	steps(&w, 3)
+	testing.expect_value(t, len(w.pushes), n)
+
+	// A crash retracts api; its restart brings it back as the next generation.
+	sim_exit(&w, "api", 3)
+	steps(&w)
+	testing.expectf(t, last_push(&w, id).services == "api@brg_a:gone:1 web@brg_a:ready:1 ", "%v", last_push(&w, id))
+	steps(&w, 6)
+	expect(t, &w, id, .Running)
+	testing.expectf(t, last_push(&w, id).services == "api@brg_a:ready:2 web@brg_a:ready:1 ", "%v", last_push(&w, id))
+
+	// Unhealthy is gone until healthy again.
+	for &s in w.sessions do if s.live && s.process == "web" do s.healthy = false
+	steps(&w)
+	testing.expectf(t, last_push(&w, id).services == "api@brg_a:ready:2 web@brg_a:gone:1 ", "%v", last_push(&w, id))
+	for &s in w.sessions do if s.live do s.healthy = true
+	steps(&w)
+	testing.expectf(t, last_push(&w, id).services == "api@brg_a:ready:2 web@brg_a:ready:1 ", "%v", last_push(&w, id))
+
+	// A lost snapshot is sent again: the bridge reports the older revision it holds.
+	w.drop_pushes = true
+	for &s in w.sessions do if s.live && s.process == "web" do s.healthy = false
+	steps(&w)
+	w.drop_pushes = false
+	revision := last_push(&w, id).revision
+	steps(&w)
+	push = last_push(&w, id)
+	testing.expectf(t, push.revision > revision && push.services == "api@brg_a:ready:2 web@brg_a:gone:1 ", "%v", push)
+	for &s in w.sessions do if s.live do s.healthy = true
+	steps(&w)
+
+	// Another run of the environment has its own registry, sent only to its own bridges: api of the
+	// prod run is placed on brg_b (as B3 will allow), the dev run stays on brg_a.
+	dev := running(t, &w, "dev")
+	testing.expect(t, sqlite.exec(&w.conn, fmt.tprintf("UPDATE app_processes SET bridge_id='brg_b' WHERE run_id='%s' AND name='api';", id)))
+	sim_exit(&w, "api", 1) // both start again, api now on brg_b
+	sim_exit(&w, "web", 1)
+	steps(&w, 8)
+	expect(t, &w, id, .Running)
+	for s in w.sessions do if s.run == string(dev) do testing.expect(t, s.live)
+	on_b := last_push(&w, id, "brg_b")
+	testing.expectf(t, on_b.revision == last_push(&w, id).revision && on_b.services == "api@brg_b:ready:3 web@brg_a:ready:2 ", "%v", on_b)
+	for p in w.pushes {
+		testing.expectf(t, p.bridge == "brg_a" || p.bridge == "brg_b", "pushed to %s", p.bridge)
+		if p.run == string(dev) do testing.expectf(t, p.bridge == "brg_a", "the dev run's registry went to %s", p.bridge)
+		if p.bridge == "brg_b" do testing.expectf(t, p.run == string(id), "brg_b got the registry of run %s", p.run)
+	}
+	// web's restart named api as a need on another machine.
+	testing.expect(t, w.last_start.process == "web" && len(w.last_start.remote_needs) == 1 && w.last_start.remote_needs[0] == {"api", "tcp"})
+
+	// Stopping retracts everything, and every bridge of the run hears it.
+	ok(t, stop_app(&w.svc, OWNER, "prod"))
+	steps(&w, 3)
+	expect(t, &w, id, .Stopped)
+	for bridge in ([]string{"brg_a", "brg_b"}) {
+		push = last_push(&w, id, bridge)
+		testing.expectf(t, !strings.contains(push.services, "ready"), "%s: %v", bridge, push)
+	}
+}
+
+// One machine: no process is told of a remote need, as in 1a.
+@(test)
+test_registry_one_machine_has_no_remote_needs :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	_ = running(t, &w)
+	testing.expect(t, w.last_start.process == "web" && len(w.last_start.remote_needs) == 0)
+}
+
 @(test)
 test_run_blocked_by_the_grant :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -574,12 +743,6 @@ test_run_refusals :: proc(t: ^testing.T) {
 	w: World
 	if !open_world(t, &w) do return
 	defer close_world(&w)
-	bind :: proc(t: ^testing.T, w: ^World, role, bridge: string) {
-		uow, _, _ := iface.unit_of_work_begin(&w.factory)
-		r := &uow.repos.apps
-		ok(t, r.binding_set(r.ctx, {env_id = "prod", owner_user_id = "alice", role = role, bridge_id = domain.Bridge_ID(bridge), updated_at = "t"}))
-		ok(t, tx_commit(&uow))
-	}
 	// A declared secret without a value: at first when the package is known, then at once.
 	w.pkg.processes[1].secrets = list("API_KEY")
 	id := start(t, &w)
@@ -592,20 +755,6 @@ test_run_refusals :: proc(t: ^testing.T) {
 	id = running(t, &w)
 	ok(t, stop_app(&w.svc, OWNER, "prod"))
 	steps(&w, 3)
-
-	// Another machine is refused clearly, and nothing is started.
-	bind(t, &w, "web", "brg_a")
-	bind(t, &w, "gpu", "brg_b")
-	spawns := w.spawns
-	id = start(t, &w)
-	steps(&w, 4)
-	expect(t, &w, id, .Failed, REASON_OTHER_MACHINE, "web needs api, which is bound to another machine")
-	w.pkg.processes[0].needs = nil
-	id = start(t, &w)
-	steps(&w, 4)
-	expect(t, &w, id, .Failed, REASON_SEVERAL_MACHINES, "api")
-	testing.expect_value(t, w.spawns, spawns)
-	bind(t, &w, "gpu", "brg_a")
 
 	// A version whose manifest is not the recorded one, a missing version, and no machine at all.
 	_, err = start_app(&w.svc, OWNER, {env_id = "prod"})
@@ -775,9 +924,9 @@ test_script_secret_inputs :: proc(t: ^testing.T) {
 	expect(t, &w, id, .Failed, REASON_INPUTS_MISSING)
 }
 
-// database_bytes is the whole database as one text.
+// database_bytes is the whole database as one text. Tests run in parallel: one file per world.
 database_bytes :: proc(t: ^testing.T, w: ^World) -> string {
-	path := fmt.tprintf("%s/.cache/heimdall-tests/apps-dump-%d.db", os.get_env("HOME", context.temp_allocator), os.get_pid())
+	path := fmt.tprintf("%s/.cache/heimdall-tests/apps-dump-%d-%p.db", os.get_env("HOME", context.temp_allocator), os.get_pid(), w)
 	_ = os.remove(path)
 	defer _ = os.remove(path)
 	testing.expect(t, sqlite.exec(&w.conn, fmt.tprintf("VACUUM INTO '%s';", path)))
@@ -1390,4 +1539,324 @@ test_secret_links :: proc(t: ^testing.T) {
 	for _ in 0 ..< domain.APP_LINKS_PER_ENV do make_link(t, &w)
 	_, _, _, limit_err := create_link(&w.svc, OWNER, "photos", "prod", 0)
 	testing.expect_value(t, limit_err.cause, "link_limit")
+}
+
+// Streams between machines are authorized on every open: within one run, along a declared need, to
+// the current generation of a ready service, and never for another owner.
+@(test)
+test_stream_authorize :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	id := running(t, &w)
+	// api moves to brg_b, as B3 will place it; web stays on brg_a and needs it.
+	testing.expect(t, sqlite.exec(&w.conn, fmt.tprintf("UPDATE app_processes SET bridge_id='brg_b' WHERE run_id='%s' AND name='api';", id)))
+	sim_exit(&w, "api", 1)
+	steps(&w, 8)
+	expect(t, &w, id, .Running)
+	api := process(&w, id, "api")
+	generation := i64(api.generation)
+	testing.expect_value(t, last_push(&w, id).services, fmt.tprintf("api@brg_b:ready:%d web@brg_a:ready:1 ", generation))
+
+	target, refusal := stream_authorize(&w.svc, "alice", "brg_a", id, "api", generation)
+	testing.expectf(t, target == "brg_b" && refusal == "", "the declared need was refused: %q %q", target, refusal)
+
+	Case :: struct {owner: domain.User_ID, bridge: domain.Bridge_ID, run: domain.App_Run_ID, service: string, generation: i64, want: string}
+	dev := running(t, &w, "dev")
+	cases := []Case{
+		{"mallory", "brg_a", id, "api", generation, contracts.APP_STREAM_REASON_RUN_NOT_FOUND}, // another owner
+		{"alice", "brg_b", dev, "api", 1, contracts.APP_STREAM_REASON_NOT_IN_RUN}, // another run: brg_b has no process of it
+		{"alice", "brg_c", id, "api", generation, contracts.APP_STREAM_REASON_NOT_IN_RUN},
+		{"alice", "brg_b", id, "web", 1, contracts.APP_STREAM_REASON_UNDECLARED_NEED}, // api does not need web
+		{"alice", "brg_a", id, "db", 1, contracts.APP_STREAM_REASON_UNDECLARED_NEED},
+		{"alice", "brg_a", id, "api", generation - 1, contracts.APP_STREAM_REASON_STALE_GENERATION},
+		{"alice", "brg_a", id, "api", generation + 1, contracts.APP_STREAM_REASON_STALE_GENERATION},
+		{"alice", "brg_a", "run_missing", "api", generation, contracts.APP_STREAM_REASON_RUN_NOT_FOUND},
+	}
+	for c in cases {
+		got_target, got := stream_authorize(&w.svc, c.owner, c.bridge, c.run, c.service, c.generation)
+		testing.expectf(t, got == c.want && got_target == "", "%v: got %q %q, wanted %q", c, got_target, got, c.want)
+	}
+
+	// An unhealthy api is not ready; a stopped run takes no streams.
+	for &s in w.sessions do if s.live && s.process == "api" do s.healthy = false
+	steps(&w)
+	_, refusal = stream_authorize(&w.svc, "alice", "brg_a", id, "api", generation)
+	testing.expect_value(t, refusal, contracts.APP_STREAM_REASON_SERVICE_NOT_READY)
+	for &s in w.sessions do if s.live do s.healthy = true
+	steps(&w)
+	_, refusal = stream_authorize(&w.svc, "alice", "brg_a", id, "api", generation)
+	testing.expect_value(t, refusal, "")
+	ok(t, stop_app(&w.svc, OWNER, "prod"))
+	steps(&w, 3)
+	_, refusal = stream_authorize(&w.svc, "alice", "brg_a", id, "api", generation)
+	testing.expect_value(t, refusal, contracts.APP_STREAM_REASON_RUN_NOT_RUNNING)
+}
+
+// ── Several machines ────────────────────────────────────────────────────────
+
+OTHER_SHA :: "89abcdef0123456789abcdef0123456789abcdef"
+
+bind_role :: proc(t: ^testing.T, w: ^World, role: string, bridge: domain.Bridge_ID, loc := #caller_location) {
+	uow, _, _ := iface.unit_of_work_begin(&w.factory)
+	r := &uow.repos.apps
+	ok(t, r.binding_set(r.ctx, {env_id = "prod", owner_user_id = "alice", role = role, bridge_id = bridge, updated_at = "t"}), loc)
+	ok(t, tx_commit(&uow), loc)
+}
+
+// web (role web) on brg_a, api (role gpu) on brg_b. The package is known, so a run's own bridge is web's.
+two_machines :: proc(t: ^testing.T, w: ^World) {
+	bind_role(t, w, "web", "brg_a")
+	bind_role(t, w, "gpu", "brg_b")
+	text, encoded := package_encode(w.pkg)
+	testing.expect(t, encoded)
+	uow, _, _ := iface.unit_of_work_begin(&w.factory)
+	r := &uow.repos.apps
+	ok(t, r.package_put(r.ctx, {"app", "alice", SHA, "hash", text, "t"}))
+	ok(t, tx_commit(&uow))
+}
+
+status_of :: proc(w: ^World, id: domain.App_Run_ID) -> domain.App_Run {
+	run, _, _ := get_run(&w.svc, OWNER, id)
+	return run
+}
+
+// Each machine prepares the same commit before anything starts; then the processes start in needs
+// order across the machines, each on its own, and a need on another machine is named in the start.
+@(test)
+test_two_machines_prepare_and_start_in_needs_order :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	two_machines(t, &w)
+	id := start(t, &w)
+	for _ in 0 ..< 12 {
+		steps(&w)
+		if status_of(&w, id).status != .Preparing do break
+	}
+	expect(t, &w, id, .Starting)
+	testing.expectf(t, w.spawns == 0 && len(w.asked) == 2, "%v", w.asked)
+	for bridge in ([]string{"brg_a", "brg_b"}) {
+		found := false
+		for asked in w.asked do found ||= asked == fmt.tprintf("%s %s", bridge, SHA)
+		testing.expectf(t, found, "%s was not asked to prepare %s: %v", bridge, SHA, w.asked)
+	}
+	steps(&w, 6)
+	expect(t, &w, id, .Running)
+	testing.expectf(t, len(w.starts) == 2 && w.starts[0] == "api@brg_b" && w.starts[1] == "web@brg_a", "%v", w.starts)
+	testing.expect(t, process(&w, id, "api").bridge_id == "brg_b" && process(&w, id, "web").bridge_id == "brg_a")
+	testing.expect(t, w.last_start.process == "web" && len(w.last_start.remote_needs) == 1 && w.last_start.remote_needs[0] == {"api", "tcp"})
+	for bridge in ([]string{"brg_a", "brg_b"}) {
+		push := last_push(&w, id, bridge)
+		testing.expectf(t, push.services == "api@brg_b:ready:1 web@brg_a:ready:1 ", "%s: %v", bridge, push)
+	}
+	target, refusal := stream_authorize(&w.svc, "alice", "brg_a", id, "api", 1)
+	testing.expectf(t, target == "brg_b" && refusal == "", "%q %q", target, refusal)
+
+	// Open reaches the exposed process on its own machine, whichever that is.
+	w.svc.enabled = proc(ctx: rawptr, owner: domain.User_ID) -> bool {return true}
+	state, open, err := open_app(&w.svc, OWNER, "label-prod")
+	ok(t, err)
+	testing.expect(t, state == .Open && open.bridge_id == "brg_a" && open.port == sim_named(&w, "web").port)
+	ok(t, stop_app(&w.svc, OWNER, "prod"))
+	steps(&w, 4)
+	expect(t, &w, id, .Stopped)
+	testing.expect_value(t, sim_live(&w), 0)
+	clear(&w.sessions)
+	bind_role(t, &w, "web", "brg_b")
+	bind_role(t, &w, "gpu", "brg_a")
+	id = start(t, &w)
+	steps(&w, 14)
+	expect(t, &w, id, .Running)
+	state, open, err = open_app(&w.svc, OWNER, "label-prod")
+	ok(t, err)
+	testing.expect(t, state == .Open && open.bridge_id == "brg_b" && process(&w, id, "web").bridge_id == "brg_b" && open.port == sim_named(&w, "web").port)
+}
+
+// What holds back one machine is the run's reason, naming that machine; nothing starts and nothing is spent.
+@(test)
+test_two_machines_wait_with_reasons :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	two_machines(t, &w)
+	// The run's own bridge first, then the other.
+	w.away["brg_a"] = "offline"
+	id := start(t, &w)
+	steps(&w, 3)
+	expect(t, &w, id, .Preparing, REASON_BRIDGE_OFFLINE, "brg_a")
+	w.away["brg_a"] = ""
+	w.away["brg_b"] = "offline"
+	steps(&w, 6)
+	expect(t, &w, id, .Preparing, REASON_BRIDGE_OFFLINE, "brg_b")
+	w.away["brg_b"] = ""
+	for code in ([]string{"grant_missing", "vault_locked", "grant_mismatch"}) {
+		w.grants["brg_b"] = code
+		steps(&w, 3)
+		expect(t, &w, id, .Preparing, code, "brg_b")
+	}
+	w.grants["brg_b"] = ""
+	w.no_streams["brg_b"] = true
+	steps(&w, 3)
+	expect(t, &w, id, .Preparing, shells.APP_BRIDGE_NO_STREAMS, "brg_b")
+	w.no_streams["brg_b"] = false
+	// Its checkout lacks the commit, then it holds another one: the run waits, and asks again.
+	w.elsewhere["brg_b"] = {missing = true}
+	steps(&w, 3)
+	expect(t, &w, id, .Preparing, REASON_COMMIT_DIFFERS, "brg_b")
+	steps(&w, 3)
+	expect(t, &w, id, .Preparing, REASON_COMMIT_DIFFERS, "brg_b")
+	w.elsewhere["brg_b"] = {prepared = true, commit = OTHER_SHA}
+	steps(&w, 3)
+	expect(t, &w, id, .Preparing, REASON_COMMIT_DIFFERS, "brg_b")
+	testing.expect_value(t, w.spawns, 0)
+	w.elsewhere["brg_b"] = {}
+	steps(&w, 14)
+	expect(t, &w, id, .Running)
+	testing.expect(t, w.spawns == 2 && process(&w, id, "api").restart_count == 0 && process(&w, id, "web").restart_count == 0)
+
+	// Running: a start on that machine that its grant refuses waits, names it, and spends nothing.
+	w.grants["brg_b"] = "grant_missing"
+	steps(&w)
+	expect(t, &w, id, .Running, "grant_missing", "brg_b")
+	sim_exit(&w, "api", 1)
+	steps(&w, 30)
+	expect(t, &w, id, .Degraded, "grant_missing", "brg_b")
+	testing.expect(t, process(&w, id, "api").restart_count <= 1 && sim_named(&w, "web").live)
+	w.grants["brg_b"] = ""
+	steps(&w, 6)
+	expect(t, &w, id, .Running)
+
+	// A build that fails on the other machine fails the run, and says where.
+	ok(t, stop_app(&w.svc, OWNER, "prod"))
+	steps(&w, 4)
+	w.elsewhere["brg_b"] = {}
+	w.prepare_error = "build_failed" // brg_a holds its build already; only brg_b builds anew
+	id = start(t, &w)
+	steps(&w, 6)
+	expect(t, &w, id, .Failed, "build_failed", "brg_b: it failed")
+}
+
+// One machine away: the run is degraded, the other machine's processes go on untouched, and it
+// recovers by itself. Volumes stay where they are.
+@(test)
+test_two_machines_partial_failure :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	w.pkg.processes[1].volumes = list("db") // api's
+	two_machines(t, &w)
+	id := start(t, &w)
+	steps(&w, 14)
+	expect(t, &w, id, .Running)
+	volume := volume_of(t, &w, "db")
+	testing.expect(t, volume.bridge_id == "brg_b" && volume.state == .Ready)
+	spawns := w.spawns
+
+	w.away["brg_b"] = "offline"
+	steps(&w, 3)
+	expect(t, &w, id, .Degraded, REASON_BRIDGE_OFFLINE, "brg_b")
+	testing.expect(t, w.spawns == spawns && sim_named(&w, "web").live && process(&w, id, "api").status == .Running && process(&w, id, "web").status == .Running)
+	// brg_a hears that api is gone; the page of web still opens.
+	testing.expectf(t, last_push(&w, id, "brg_a").services == "api@brg_b:gone:1 web@brg_a:ready:1 ", "%v", last_push(&w, id, "brg_a"))
+	w.svc.enabled = proc(ctx: rawptr, owner: domain.User_ID) -> bool {return true}
+	state, _, err := open_app(&w.svc, OWNER, "label-prod")
+	ok(t, err)
+	testing.expect_value(t, state, Open_State.Open)
+	// web crashes meanwhile: it starts again on its own machine.
+	sim_exit(&w, "web", 1)
+	steps(&w, 6)
+	expect(t, &w, id, .Degraded, REASON_BRIDGE_OFFLINE, "brg_b")
+	testing.expect(t, w.spawns == spawns + 1 && process(&w, id, "web").generation == 2 && sim_named(&w, "web").live)
+
+	// Back with its process: nothing is started there.
+	w.away["brg_b"] = ""
+	steps(&w, 3)
+	expect(t, &w, id, .Running)
+	testing.expect_value(t, w.spawns, spawns + 1)
+	for bridge in ([]string{"brg_a", "brg_b"}) {
+		push := last_push(&w, id, bridge)
+		testing.expectf(t, push.services == "api@brg_b:ready:1 web@brg_a:ready:2 ", "%s: %v", bridge, push)
+	}
+
+	// It rebooted while away: only api starts again, on its machine, with its volume.
+	w.away["brg_b"] = "offline"
+	steps(&w, 2)
+	for &s in w.sessions do if s.bridge == "brg_b" do s.live = false
+	w.away["brg_b"] = ""
+	steps(&w, 8)
+	expect(t, &w, id, .Running)
+	testing.expect(t, w.spawns == spawns + 2 && w.starts[len(w.starts) - 1] == "api@brg_b" && process(&w, id, "api").generation == 2 && process(&w, id, "web").generation == 2)
+	testing.expect(t, len(w.last_start.volumes) == 1 && w.last_start.volumes[0] == {"db", false})
+
+	// Stopping while one machine is away: the other stops now, the away one once it is back.
+	w.away["brg_b"] = "offline"
+	ok(t, stop_app(&w.svc, OWNER, "prod"))
+	steps(&w, 3)
+	expect(t, &w, id, .Stopping, REASON_BRIDGE_OFFLINE, "brg_b")
+	testing.expect(t, !sim_named(&w, "web").live && sim_named(&w, "api").live)
+	w.away["brg_b"] = ""
+	steps(&w, 4)
+	expect(t, &w, id, .Stopped)
+	testing.expect_value(t, sim_live(&w), 0)
+
+	// The volume never moves: api bound elsewhere is refused, and so is a volume used on two machines.
+	bind_role(t, &w, "gpu", "brg_a")
+	moved := start(t, &w)
+	steps(&w, 6)
+	expect(t, &w, moved, .Failed, REASON_VOLUME_ELSEWHERE, "db")
+	bind_role(t, &w, "gpu", "brg_b")
+	w.pkg.processes[0].volumes = list("db")
+	shared := start(t, &w)
+	steps(&w, 8)
+	expect(t, &w, shared, .Failed, REASON_VOLUME_ELSEWHERE, "db")
+	testing.expect(t, w.spawns == spawns + 2 && volume_of(t, &w, "db").bridge_id == "brg_b" && volume_of(t, &w, "db").volume_id == volume.volume_id)
+}
+
+// A script on a third machine reaches a process of the app on another one, through the app's run.
+@(test)
+test_script_needs_a_process_on_another_machine :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	two_machines(t, &w)
+	bind_role(t, &w, "ops", "brg_c")
+	w.pkg.scripts[2].role = "ops" // report needs api
+	app := start(t, &w)
+	steps(&w, 14)
+	expect(t, &w, app, .Running)
+	run, err := start_script(&w.svc, OWNER, {env_id = "prod", script = "report"})
+	ok(t, err)
+	steps(&w, 8)
+	expect(t, &w, run.run_id, .Running)
+	testing.expect(t, w.starts[len(w.starts) - 1] == "report@brg_c" && w.last_start.app_run_id == app)
+	testing.expect(t, len(w.last_start.remote_needs) == 1 && w.last_start.remote_needs[0] == {"api", "tcp"})
+	testing.expectf(t, last_push(&w, app, "brg_c").services == "api@brg_b:ready:1 web@brg_a:ready:1 ", "%v", last_push(&w, app, "brg_c"))
+	target, refusal := stream_authorize(&w.svc, "alice", "brg_c", app, "api", 1)
+	testing.expectf(t, target == "brg_b" && refusal == "", "%q %q", target, refusal)
+	_, refusal = stream_authorize(&w.svc, "alice", "brg_c", app, "web", 1)
+	testing.expect_value(t, refusal, contracts.APP_STREAM_REASON_UNDECLARED_NEED)
+
+	// api restarts: the script's machine hears of its new generation.
+	sim_exit(&w, "api", 1)
+	steps(&w, 8)
+	expect(t, &w, app, .Running)
+	testing.expectf(t, last_push(&w, app, "brg_c").services == "api@brg_b:ready:2 web@brg_a:ready:1 ", "%v", last_push(&w, app, "brg_c"))
+	// A lost snapshot is sent again: the script's bridge reports the app run's revision it holds.
+	delete_key(&w.held, fmt.tprintf("brg_c/%s", app))
+	n := len(w.pushes)
+	steps(&w, 2)
+	testing.expect(t, len(w.pushes) > n && last_push(&w, app, "brg_c").services == "api@brg_b:ready:2 web@brg_a:ready:1 ")
+
+	// Once the script ended, its machine opens nothing more.
+	sim_exit(&w, "report", 0)
+	steps(&w, 3)
+	expect(t, &w, run.run_id, .Stopped)
+	_, refusal = stream_authorize(&w.svc, "alice", "brg_c", app, "api", 2)
+	testing.expect_value(t, refusal, contracts.APP_STREAM_REASON_NOT_IN_RUN)
 }

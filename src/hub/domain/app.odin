@@ -40,6 +40,8 @@ App_Run_Source :: enum {Published, Dev}
 App_Run_Status :: enum {Preparing, Starting, Running, Degraded, Stopping, Stopped, Failed}
 App_Process_Status :: enum {Pending, Starting, Running, Stopping, Stopped, Failed}
 App_Endpoint_Protocol :: enum {HTTP, TCP}
+// Gone keeps the generation that ended it, so a late Ready of an older start is refused.
+App_Endpoint_State :: enum {Ready, Gone}
 // Deleted is a tombstone: it records that the owner explicitly deleted the data.
 App_Volume_State :: enum {Pending, Ready, Deleted}
 App_Actor_Kind :: enum {User, Agent, Internal}
@@ -59,6 +61,7 @@ App_Actor_Kind :: enum {User, Agent, Internal}
 	.Stopping = "stopping", .Stopped = "stopped", .Failed = "failed",
 }
 @(rodata) APP_ENDPOINT_PROTOCOL_NAMES := [App_Endpoint_Protocol]string{.HTTP = "http", .TCP = "tcp"}
+@(rodata) APP_ENDPOINT_STATE_NAMES := [App_Endpoint_State]string{.Ready = "ready", .Gone = "gone"}
 @(rodata) APP_VOLUME_STATE_NAMES := [App_Volume_State]string{.Pending = "pending", .Ready = "ready", .Deleted = "deleted"}
 @(rodata) APP_ACTOR_KIND_NAMES := [App_Actor_Kind]string{.User = "user", .Agent = "agent", .Internal = "internal"}
 
@@ -178,8 +181,9 @@ App_Process :: struct {
 	finished_at:   string,
 }
 
-// App_Endpoint is where a process of a run listens. Its service name is the process name.
-// A higher generation replaces a lower one; a late registration never does the reverse.
+// App_Endpoint is where a process of a run listens: the run's service registry (docs/app-runs.md).
+// Its service name is the process name. A higher generation replaces a lower one; a late
+// registration never does the reverse. A Gone endpoint's address is no longer true.
 App_Endpoint :: struct {
 	process_id:    App_Process_ID,
 	run_id:        App_Run_ID,
@@ -190,6 +194,7 @@ App_Endpoint :: struct {
 	port:          int,
 	generation:    i64,
 	updated_at:    string,
+	state:         App_Endpoint_State,
 }
 
 // App_Package is what a bridge reported about a prepared commit. It never holds a command.

@@ -303,6 +303,8 @@ websocket_wss_echoes_with_bearer_over_verified_tls :: proc(t: ^testing.T) {
 	if !testing.expectf(t, err == .None, "connect: %v %s", err, detail) do return
 	defer websocket_close(&ws)
 
+	_, socket_ok := websocket_active_socket(&ws)
+	testing.expect(t, socket_ok, "the runtime can wait on the socket without taking it away from libcurl")
 	testing.expect(t, websocket_send(&ws, transmute([]byte)string("hello over wss")), "send")
 	kind, data, _, rok := ws_test_receive(&ws, 5 * time.Second)
 	defer delete(data)

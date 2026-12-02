@@ -33,7 +33,8 @@ flowchart LR
   changed. Names such as `www`, `auth` or `api` are not labels. The pattern may not cover the Hub's, the preview's or the
   identity provider's hosts.
 - **Target.** The newest run of the environment, its only process with `expose: true`, healthy, at the endpoint of its current
-  start. Bridge, session and port are stored state. Opening an app never starts it. An app that exposes several processes has no page.
+  start. Bridge, session and port are stored state: the tunnel goes to the bridge that process runs on, also when the
+  run is on several machines. A machine of the run that is away closes the page only when it is the exposed process's. Opening an app never starts it. An app that exposes several processes has no page.
 - **Sign-in** is the preview ticket flow with the label as audience: `<ui>/api/v1/app-auth/start`, then
   `<app host>/__ninjy/auth`. The cookie `__Host-heimdall_app` is valid on that host only. Paths under `/__ninjy/` never reach the app.
 - **Who.** `app_authorize` with `Open`: the owner. Others get the same 404 as for no app, unless they have a working

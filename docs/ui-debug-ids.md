@@ -296,4 +296,5 @@ the corresponding `-image` ID. Local keys survive upload retries.
 
 Pages in `src/ui/components/apps` use `apps-<element>[-<app, run, link, volume, secret or machine>]`: rows `apps-row-*`,
 actions `apps-start|stop|restart|open|share-<app>`, tabs `apps-tab-<tab>`, dialogs `apps-share`, `apps-approve`, `apps-secret`,
-`apps-delete-volume`, `apps-confirm`, `apps-link-reveal`, and script inputs `apps-input-<name>`. The gate is `apps-unavailable-<state>`.
+`apps-delete-volume`, `apps-confirm`, `apps-link-reveal`, script inputs `apps-input-<name>`, role bindings `apps-bind-<role>`, and the
+service map `apps-service-<process>` with `apps-service-<process>-needs-<service>` and process rows `apps-process-<process>`. The gate is `apps-unavailable-<state>`.

@@ -567,6 +567,67 @@ test_app_repo_endpoint_generation :: proc(t: ^testing.T) {
 	}
 }
 
+// The registry: Gone retracts an endpoint as of a generation, a late Ready of an older start never
+// comes back, and every change raises the run's revision while a repeat does not.
+@(test)
+test_app_repo_registry_gone_and_revision :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: App_Fixture
+	if !app_fixture_open(t, &f) do return
+	defer app_fixture_close(&f)
+	app_fixture_seed(t, &f) // a ready endpoint at generation 1
+	r := f.repos.apps
+	revision :: proc(t: ^testing.T, r: iface.App_Repository) -> i64 {
+		n, err := r.registry_revision(r.ctx, "alice", "run_a")
+		app_expect_ok(t, err)
+		return n
+	}
+	state :: proc(t: ^testing.T, r: iface.App_Repository) -> domain.App_Endpoint {
+		endpoints, err := r.endpoint_list(r.ctx, "alice", "run_a")
+		app_expect_ok(t, err)
+		if !testing.expect_value(t, len(endpoints), 1) do return {}
+		return endpoints[0]
+	}
+	testing.expect_value(t, revision(t, r), i64(1))
+	app_expect_ok(t, r.endpoint_put(r.ctx, app_endpoint_sample(1, 8080))) // the same again
+	testing.expect_value(t, revision(t, r), i64(1))
+
+	app_expect_ok(t, r.endpoint_gone(r.ctx, "alice", "run_a", "prc_a", 1, APP_T1))
+	testing.expect_value(t, revision(t, r), i64(2))
+	e := state(t, r)
+	testing.expect(t, e.state == .Gone && e.generation == 1 && e.updated_at == APP_T1)
+	app_expect_ok(t, r.endpoint_gone(r.ctx, "alice", "run_a", "prc_a", 1, APP_T1)) // the same again
+	testing.expect_value(t, revision(t, r), i64(2))
+
+	// The same start healthy again.
+	app_expect_ok(t, r.endpoint_put(r.ctx, app_endpoint_sample(1, 8080)))
+	testing.expect_value(t, state(t, r).state, domain.App_Endpoint_State.Ready)
+	testing.expect_value(t, revision(t, r), i64(3))
+
+	// A restart retracts generation 1 as of generation 2; generation 1 cannot come back.
+	app_expect_ok(t, r.endpoint_gone(r.ctx, "alice", "run_a", "prc_a", 2, APP_T1))
+	app_expect_code(t, r.endpoint_put(r.ctx, app_endpoint_sample(1, 8080)), .Conflict)
+	app_expect_code(t, r.endpoint_gone(r.ctx, "alice", "run_a", "prc_a", 1, APP_T1), .Conflict)
+	e = state(t, r)
+	testing.expect(t, e.state == .Gone && e.generation == 2)
+	// Generation 2 comes up on another port.
+	app_expect_ok(t, r.endpoint_put(r.ctx, app_endpoint_sample(2, 8081)))
+	e = state(t, r)
+	testing.expect(t, e.state == .Ready && e.generation == 2 && e.port == 8081)
+	testing.expect_value(t, revision(t, r), i64(5))
+
+	ready := app_endpoint_sample(3, 8082)
+	ready.state = .Gone
+	app_expect_code(t, r.endpoint_put(r.ctx, ready), .Validation_Failed)
+	app_expect_code(t, r.endpoint_gone(r.ctx, "alice", "run_a", "prc_a", 0, APP_T1), .Validation_Failed)
+	// Another owner reaches nothing, and a process without an endpoint has nothing to retract.
+	app_expect_missing(t, r.endpoint_gone(r.ctx, "bob", "run_a", "prc_a", 9, APP_T1))
+	_, err := r.registry_revision(r.ctx, "bob", "run_a")
+	app_expect_missing(t, err)
+	app_expect_ok(t, r.endpoint_gone(r.ctx, "alice", "run_a", "prc_none", 9, APP_T1))
+	testing.expect_value(t, revision(t, r), i64(5))
+}
+
 // Rows own their strings: no temp allocator here, so the tracking allocator sees leaks,
 // including on a row the domain cannot read.
 @(test)

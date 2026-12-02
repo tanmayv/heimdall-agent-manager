@@ -22,7 +22,7 @@ new_app_repository :: proc(impl: ^App_Repo_SQLite, conn: ^Conn) -> iface.App_Rep
 		run_set_commit = app_run_set_commit, run_update = app_run_update, run_delete = app_run_delete,
 		process_create = app_process_create, process_list = app_process_list, process_update = app_process_update,
 		package_put = app_package_put, package_get = app_package_get,
-		endpoint_put = app_endpoint_put, endpoint_list = app_endpoint_list,
+		endpoint_put = app_endpoint_put, endpoint_gone = app_endpoint_gone, endpoint_list = app_endpoint_list, registry_revision = app_registry_revision,
 		volume_create = app_volume_create, volume_list = app_volume_list, volume_set_state = app_volume_set_state,
 		link_create = app_link_create, link_by_hash_unchecked = app_link_by_hash_unchecked, link_list = app_link_list,
 		link_revoke = app_link_revoke, link_opened = app_link_opened, link_event_add = app_link_event_add, link_event_list = app_link_event_list,
@@ -555,7 +555,7 @@ app_package_get :: proc(ctx: rawptr, owner: domain.User_ID, app_id: domain.App_I
 
 // ── Endpoints ──
 
-APP_ENDPOINT_COLUMNS :: "process_id,run_id,owner_user_id,service,bridge_id,protocol,port,generation,updated_at"
+APP_ENDPOINT_COLUMNS :: "process_id,run_id,owner_user_id,service,bridge_id,protocol,port,generation,updated_at,state"
 
 app_endpoint_read :: proc(stmt: sqlite3_stmt) -> (row: domain.App_Endpoint, ok: bool) {
 	row = {
@@ -565,26 +565,77 @@ app_endpoint_read :: proc(stmt: sqlite3_stmt) -> (row: domain.App_Endpoint, ok: 
 		generation = sqlite3_column_int64(stmt, 7), updated_at = column_text(stmt, 8),
 	}
 	row.protocol = domain.app_enum_parse(domain.APP_ENDPOINT_PROTOCOL_NAMES, column_text_unowned(stmt, 5)) or_return
+	row.state = domain.app_enum_parse(domain.APP_ENDPOINT_STATE_NAMES, column_text_unowned(stmt, 9)) or_return
 	return row, true
+}
+
+// app_endpoint_current is the stored endpoint of a process, if any. Temp.
+@(private = "file")
+app_endpoint_current :: proc(ctx: rawptr, owner: domain.User_ID, run_id: domain.App_Run_ID, process_id: domain.App_Process_ID) -> (row: domain.App_Endpoint, found: bool, err: domain.Domain_Error) {
+	rows: []domain.App_Endpoint
+	rows, err = app_query_all(ctx, "SELECT " + APP_ENDPOINT_COLUMNS + " FROM app_endpoints WHERE process_id=? AND run_id=? AND owner_user_id=?;",
+		app_endpoint_read, domain.app_endpoint_destroy, string(process_id), string(run_id), string(owner))
+	if err.code != .None || len(rows) == 0 do return
+	return rows[0], true, {}
+}
+
+@(private = "file")
+app_registry_changed :: proc(ctx: rawptr, owner: domain.User_ID, run_id: domain.App_Run_ID) -> domain.Domain_Error {
+	return app_exec_one(ctx, "UPDATE app_runs SET registry_revision=registry_revision+1 WHERE run_id=? AND owner_user_id=?;", string(run_id), string(owner))
 }
 
 app_endpoint_put :: proc(ctx: rawptr, endpoint: domain.App_Endpoint) -> domain.Domain_Error {
 	if endpoint.port < 1 || endpoint.port > 65535 || endpoint.generation < 1 do return app_invalid("app endpoint needs a port and a generation")
+	if endpoint.state != .Ready do return app_invalid("an endpoint is registered ready; endpoint_gone retracts it")
 	if err := app_require(ctx,
 		"SELECT 1 FROM app_processes WHERE process_id=? AND run_id=? AND owner_user_id=? AND name=? AND bridge_id=?;",
 		string(endpoint.process_id), string(endpoint.run_id), string(endpoint.owner_user_id), endpoint.service, string(endpoint.bridge_id)); err.code != .None do return err
-	changes, err := app_exec(ctx,
-		"INSERT INTO app_endpoints(" + APP_ENDPOINT_COLUMNS + ") VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(process_id) DO UPDATE SET bridge_id=excluded.bridge_id,protocol=excluded.protocol,port=excluded.port,generation=excluded.generation,updated_at=excluded.updated_at WHERE excluded.generation>app_endpoints.generation OR (excluded.generation=app_endpoints.generation AND excluded.bridge_id=app_endpoints.bridge_id AND excluded.protocol=app_endpoints.protocol AND excluded.port=app_endpoints.port);",
+	context.allocator = context.temp_allocator
+	current, found, err := app_endpoint_current(ctx, endpoint.owner_user_id, endpoint.run_id, endpoint.process_id)
+	if err.code != .None do return err
+	if found {
+		same := current.bridge_id == endpoint.bridge_id && current.protocol == endpoint.protocol && current.port == endpoint.port
+		switch {
+		case endpoint.generation < current.generation: return domain.domain_error(.Conflict, "a newer app endpoint is registered")
+		case current.state == .Ready && endpoint.generation == current.generation:
+			if same do return {} // registered already: no change
+			return domain.domain_error(.Conflict, "a newer app endpoint is registered")
+		}
+		// A newer start, or the same start healthy again after it was retracted.
+	}
+	_, err = app_exec(ctx,
+		"INSERT INTO app_endpoints(" + APP_ENDPOINT_COLUMNS + ") VALUES(?,?,?,?,?,?,?,?,?,'ready') ON CONFLICT(process_id) DO UPDATE SET bridge_id=excluded.bridge_id,protocol=excluded.protocol,port=excluded.port,generation=excluded.generation,updated_at=excluded.updated_at,state='ready';",
 		string(endpoint.process_id), string(endpoint.run_id), string(endpoint.owner_user_id), endpoint.service, string(endpoint.bridge_id),
 		domain.APP_ENDPOINT_PROTOCOL_NAMES[endpoint.protocol], i64(endpoint.port), endpoint.generation, endpoint.updated_at)
-	if err.code == .None && changes == 0 do return domain.domain_error(.Conflict, "a newer app endpoint is registered")
-	return err
+	if err.code != .None do return err
+	return app_registry_changed(ctx, endpoint.owner_user_id, endpoint.run_id)
+}
+
+app_endpoint_gone :: proc(ctx: rawptr, owner: domain.User_ID, run_id: domain.App_Run_ID, process_id: domain.App_Process_ID, generation: i64, at: string) -> domain.Domain_Error {
+	if generation < 1 do return app_invalid("app endpoint needs a generation")
+	if err := app_require_run(ctx, owner, run_id); err.code != .None do return err
+	context.allocator = context.temp_allocator
+	current, found, err := app_endpoint_current(ctx, owner, run_id, process_id)
+	if err.code != .None || !found do return err // nothing was ever registered: nothing to retract
+	if generation < current.generation do return domain.domain_error(.Conflict, "a newer app endpoint is registered")
+	if current.state == .Gone && generation == current.generation do return {}
+	_, err = app_exec(ctx, "UPDATE app_endpoints SET state='gone',generation=?,updated_at=? WHERE process_id=? AND run_id=? AND owner_user_id=?;",
+		generation, at, string(process_id), string(run_id), string(owner))
+	if err.code != .None do return err
+	return app_registry_changed(ctx, owner, run_id)
 }
 
 app_endpoint_list :: proc(ctx: rawptr, owner: domain.User_ID, run_id: domain.App_Run_ID) -> ([]domain.App_Endpoint, domain.Domain_Error) {
 	if err := app_require_run(ctx, owner, run_id); err.code != .None do return nil, err
 	return app_query_all(ctx, "SELECT " + APP_ENDPOINT_COLUMNS + " FROM app_endpoints WHERE run_id=? AND owner_user_id=? ORDER BY service;",
 		app_endpoint_read, domain.app_endpoint_destroy, string(run_id), string(owner))
+}
+
+app_registry_revision :: proc(ctx: rawptr, owner: domain.User_ID, run_id: domain.App_Run_ID) -> (i64, domain.Domain_Error) {
+	read :: proc(stmt: sqlite3_stmt) -> (i64, bool) {
+		return sqlite3_column_int64(stmt, 0), true
+	}
+	return app_query_one(ctx, "SELECT registry_revision FROM app_runs WHERE run_id=? AND owner_user_id=?;", read, proc(_: ^i64) {}, string(run_id), string(owner))
 }
 
 // ── Volumes ──

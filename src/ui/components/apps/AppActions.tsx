@@ -20,7 +20,7 @@ export function StatusNote({ app, env = 'prod', className }: { app: App; env?: '
   const run = envOf(app, env)?.run;
   if (!run) return null;
   const away = runIsOpen(run) && !isOnline(run.bridge_id);
-  const text = run.reason ? reasonText(run.reason, run.reason_detail) : '';
+  const text = run.reason ? reasonText(run.reason, run.reason_detail, nameOf) : '';
   if (!away && (!text || (!runIsOpen(run) && run.status !== 'failed'))) return null;
   const tone: Tone = run.status === 'failed' ? 'danger' : away || run.status === 'degraded' ? 'warning' : 'info';
   return (
