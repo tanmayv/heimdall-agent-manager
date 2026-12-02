@@ -34,8 +34,11 @@ BRIDGE_WAKE_PARK_PROBE_MS :: i64(300_000)
 // recoverable cause) and reports agent_wake_stuck to the Hub once per episode.
 // Hub unreachability (hub_connect_failed) does not count: it is the Bridge's own
 // connection, not a refusal, and the Hub could not be told anyway.
-BRIDGE_WAKE_STUCK_FAILURES :: 3
-BRIDGE_WAKE_STUCK_MS :: i64(15 * 60_000)
+// The user approved 5 failures. With the 1m/2m/4m/8m backoff the fifth failure
+// lands about 15 minutes after the first, so the failure count normally governs;
+// the 60-minute time cap only backstops slow or irregular attempts.
+BRIDGE_WAKE_STUCK_FAILURES :: 5
+BRIDGE_WAKE_STUCK_MS :: i64(60 * 60_000)
 
 bridge_wake_mutex: sync.Mutex
 bridge_agent_wake: map[string]Bridge_Wake_State // agent_instance_id -> wake state

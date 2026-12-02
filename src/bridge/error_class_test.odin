@@ -413,8 +413,8 @@ test_launch_supersedes_only_a_strictly_older_local_generation :: proc(t: ^testin
 	testing.expect(t, !bridge_launch_supersedes_local_generation(3, 0), "no local record: nothing to replace")
 }
 
-// REQ-WAKE-3: below the cap a retriable failure backs off as before; the third
-// consecutive one parks the wake as stuck, once. A failed slow re-check stays
+// REQ-WAKE-3: below the cap a retriable failure backs off as before; the
+// BRIDGE_WAKE_STUCK_FAILURES-th (5th) consecutive one parks the wake as stuck, once. A failed slow re-check stays
 // stuck without a second report; a success clears the episode.
 @(test)
 test_wake_record_retriable_cap_parks_stuck_once :: proc(t: ^testing.T) {
@@ -445,8 +445,29 @@ test_wake_record_retriable_cap_parks_stuck_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, bridge_wake_record(&st, false, busy, now + 5_000_000, 0), Bridge_Wake_Transition.Backoff)
 }
 
-// REQ-WAKE-3: the time cap also trips (two failures 15 minutes apart), and Hub
-// unreachability never counts toward the cap.
+// REQ-WAKE-3 (user-approved cap of 5): a wake that retries on its own backoff
+// schedule reaches the failure count long before the time cap, whatever the
+// jitter, so the count normally decides when a wake is stuck.
+@(test)
+test_wake_record_failure_count_governs_on_backoff_schedule :: proc(t: ^testing.T) {
+	testing.expect_value(t, BRIDGE_WAKE_STUCK_FAILURES, 5)
+	testing.expect_value(t, BRIDGE_WAKE_STUCK_MS, i64(60 * 60_000))
+	busy := bridge_error(.hub_rejected, .bridge_busy, 503)
+	for seed in u64(0)..<64 {
+		st: Bridge_Wake_State
+		now := i64(1_000)
+		for i in 1..<BRIDGE_WAKE_STUCK_FAILURES {
+			testing.expect_value(t, bridge_wake_record(&st, false, busy, now, seed * 7919 + u64(i)), Bridge_Wake_Transition.Backoff)
+			now = st.next_at_ms
+		}
+		testing.expectf(t, now - st.first_counted_ms < BRIDGE_WAKE_STUCK_MS / 2, "seed %d: fifth attempt at %d ms", seed, now - st.first_counted_ms)
+		testing.expect_value(t, bridge_wake_record(&st, false, busy, now, seed), Bridge_Wake_Transition.Stuck)
+		testing.expect_value(t, st.counted_failures, BRIDGE_WAKE_STUCK_FAILURES)
+	}
+}
+
+// REQ-WAKE-3: the time cap also trips (two failures BRIDGE_WAKE_STUCK_MS apart),
+// and Hub unreachability never counts toward the cap.
 @(test)
 test_wake_record_stuck_time_cap_and_hub_unreachable :: proc(t: ^testing.T) {
 	st: Bridge_Wake_State
@@ -479,9 +500,15 @@ test_wake_record_stuck_time_cap_and_hub_unreachable :: proc(t: ^testing.T) {
 	testing.expect_value(t, bridge_wake_record(&st, false, busy, 2_000 + 2 * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Backoff)
 	testing.expect_value(t, st.first_counted_ms, 2_000 + 2 * BRIDGE_WAKE_STUCK_MS)
 	// Counted refusals interleaved with outages still reach the cap on their own count.
-	testing.expect_value(t, bridge_wake_record(&st, false, offline, 3_000 + 2 * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Backoff)
-	testing.expect_value(t, bridge_wake_record(&st, false, busy, 4_000 + 2 * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Backoff)
-	testing.expect_value(t, bridge_wake_record(&st, false, busy, 5_000 + 2 * BRIDGE_WAKE_STUCK_MS, 0), Bridge_Wake_Transition.Stuck)
+	at := 2_000 + 2 * BRIDGE_WAKE_STUCK_MS
+	for _ in 2..<BRIDGE_WAKE_STUCK_FAILURES {
+		at += 1_000
+		testing.expect_value(t, bridge_wake_record(&st, false, offline, at, 0), Bridge_Wake_Transition.Backoff)
+		at += 1_000
+		testing.expect_value(t, bridge_wake_record(&st, false, busy, at, 0), Bridge_Wake_Transition.Backoff)
+	}
+	testing.expect_value(t, st.counted_failures, BRIDGE_WAKE_STUCK_FAILURES - 1)
+	testing.expect_value(t, bridge_wake_record(&st, false, busy, at + 1_000, 0), Bridge_Wake_Transition.Stuck)
 	testing.expect_value(t, st.counted_failures, BRIDGE_WAKE_STUCK_FAILURES)
 }
 

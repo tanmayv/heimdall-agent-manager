@@ -292,7 +292,8 @@ fallback_test_run :: proc(t: ^testing.T, name: string) {
                 testing.expect_value(t, result.outcome, Bridge_Wake_Outcome.Failed)
                 testing.expect_value(t, result.err.reason, contracts.Bridge_Log_Sym.bridge_busy)
                 testing.expect(t, result.retry_after_ms > 0, "below the cap the caller still retries")
-                f.now += 200_000
+                // Retry when the backoff allows it (1m, 2m, 4m, 8m with jitter).
+                f.now = max(f.now + 200_000, bridge_agent_wake["inst_fb"].next_at_ms)
             }
             line := bridge_error_string(bridge_agent_wake["inst_fb"].err)
             testing.expectf(t, strings.contains(line, "reason=bridge_busy") && strings.contains(line, "class=retriable"), "log line: %s", line)
