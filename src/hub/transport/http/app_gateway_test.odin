@@ -1098,12 +1098,14 @@ test_voice_provider_test_re_resolves_app_and_omits_projected_port :: proc(t: ^te
 	defer project_service.bridge_runtime_registry_mark_offline(&registry, bridge, gen)
 	req.path = fmt.tprintf("/api/v1/voice/providers/%s/test", record.data.id)
 	req.body = `{"op":"health"}`
-	Job :: struct { router: ^Router, request: Request, status: int }
+	Job :: struct { router: ^Router, request: Request, status: int, response: string }
 	job := Job{router = &g.router, request = req}
 	worker := thread.create_and_start_with_data(&job, proc(raw: rawptr) {
 		context.allocator = context.temp_allocator
 		job := (^Job)(raw)
-		job.status = router_dispatch(job.router, job.request).status
+		response := router_dispatch(job.router, job.request)
+		job.status = response.status
+		job.response = strings.clone(response.body, runtime.default_allocator())
 	})
 	reader := bridge_ws_reader_make(client)
 	defer bridge_ws_reader_destroy(&reader)
@@ -1137,6 +1139,7 @@ test_voice_provider_test_re_resolves_app_and_omits_projected_port :: proc(t: ^te
 		}
 		res := contracts.Voice_Test_Result{type = "voice_test_result", command_id = cmd.command_id,
 			ok = expected == 2, error = contracts.APP_STREAM_REASON_STALE_GENERATION if expected == 1 else ""}
+		if res.ok do res.models = {{id = "fixture-kokoro", voices = {"fixture-voice"}}}
 		body, _ := json.marshal(res, allocator = context.temp_allocator)
 		replied = bridge_runtime.runtime_command_result_for_connection(&registry, bridge, gen, cmd.command_id, string(body))
 		if !testing.expect(t, replied) do break
@@ -1144,5 +1147,7 @@ test_voice_provider_test_re_resolves_app_and_omits_projected_port :: proc(t: ^te
 	if !replied do project_service.bridge_runtime_registry_mark_offline(&registry, bridge, gen)
 	thread.join(worker)
 	thread.destroy(worker)
+	defer delete(job.response, runtime.default_allocator())
 	testing.expect_value(t, job.status, 200)
+	testing.expect(t, strings.contains(job.response, `"models":[{"id":"fixture-kokoro","voices":["fixture-voice"]}]`))
 }

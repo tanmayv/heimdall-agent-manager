@@ -35,7 +35,8 @@ run_provider_test :: proc(p: Provider, command: c.Voice_Test_Command) -> c.Voice
 	}
 	switch command.op {
 	case "health":
-		status, err := health(p)
+		status, models, err := health(p)
+		res.models = models
 		res.error = string(err)
 		if status > 0 do res.metrics["http_status"] = f64(status)
 	case "stt":

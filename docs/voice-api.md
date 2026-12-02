@@ -15,7 +15,7 @@ All routes below are under `/api/v1/voice` and require a user session. Providers
 | `PUT /profile` | Create or replace the profile. |
 | `DELETE /profile` | Remove the profile. |
 
-Provider responses contain `id`, `owner_user_id`, `config`, credential binding metadata, and timestamps. The `config` object can be sent back as the body of a provider write. A provider write accepts `name`, `kind` (`stt` or `tts`), `protocol` and `location`. Protocols are `openai-transcriptions`, `openai-realtime-transcription` (STT), and `openai-speech` and `elevenlabs-stream-input` (TTS). Runtime support and connection tests are separate from this registry.
+Provider responses contain `id`, `owner_user_id`, `config`, credential binding metadata, `connection_revision`, and timestamps. The `config` object can be sent back as the body of a provider write. A provider write accepts `name`, `kind` (`stt` or `tts`), `protocol` and `location`. Protocols are `openai-transcriptions`, `openai-realtime-transcription` (STT), and `openai-speech` and `elevenlabs-stream-input` (TTS). Runtime support and connection tests are separate from this registry.
 
 | Location kind | Fields |
 | --- | --- |
@@ -29,7 +29,7 @@ A profile accepts `enabled`, `stt_provider_id`, `tts_provider_id`, `language` (d
 
 ## Resolve on connection
 
-For an app, Apps & Scripts authorizes access and reads only a ready service in the environment's current run. A stopped app or service without a ready endpoint returns 409 with “app not running”. A deleted app returns 404. The target contains `bridge_id`, `address`, `port`, `run_id`, `generation`, and `reseal_required`. For an app, the adapter must run on the resolved `bridge_id`. The returned loopback address and port are informational. That bridge verifies the app run and service generation and dials the local session port it finds. Never forward the app target to another bridge or cache the port. Re-resolve before every connection and when the app run or service generation changes.
+For an app, Apps & Scripts authorizes access and reads only a ready service in the environment's current run. A stopped app or service without a ready endpoint returns 409 with “app not running”. A deleted app returns 404. The target contains `bridge_id`, `address`, `port`, `run_id`, `generation`, `connection_revision`, and `reseal_required`. For an app, the adapter must run on the resolved `bridge_id`. The returned loopback address and port are informational. That bridge verifies the app run and service generation and dials the local session port it finds. Never forward the app target to another bridge or cache the port. Re-resolve before every connection and when the app run or service generation changes.
 
 ## Save credentials
 
@@ -47,17 +47,19 @@ The browser resolves the target, reads the bridge's current `unseal_boot_id`, an
 }
 ```
 
-Send only `{bridge_id, version, sealed}` to the secrets route. The Hub forwards the seal unread and persists only the bridge ID and version after acknowledgement. The bridge checks epoch, provider, route version, its own bridge and boot IDs, timestamp and replay. Each update stages ciphertext in an immutable `<data_dir>/bridge/voice-secrets/<provider_id>/<version>` file with mode `0600` on POSIX. Readers load only the version selected by the Hub, using a held epoch key. A lost reply or failed Hub commit leaves the preceding version usable. Retry with a fresh version and nonce after checking the current binding. Send an empty API key and empty header list to select a version with no credentials. Earlier sealed files are retained on the bridge.
+Send only `{bridge_id, version, sealed, connection_revision}` to the secrets route. Use the revision from the provider record being edited and confirm it matches the resolved target. The Hub checks that revision before relaying and again before accepting the bridge acknowledgement. The Hub forwards the seal unread and persists only the bridge ID and version after acknowledgement. The bridge checks epoch, provider, route version, its own bridge and boot IDs, timestamp and replay. Each update stages ciphertext in an immutable `<data_dir>/bridge/voice-secrets/<provider_id>/<version>` file with mode `0600` on POSIX. Readers load only the version selected by the Hub, using a held epoch key. For a rotation on the same connection, a lost reply or failed Hub commit leaves the preceding version usable. Retry with a fresh version and nonce after checking the current binding. Send an empty API key and empty header list to select a version with no credentials. Earlier sealed files are retained on the bridge.
 
-As with provider profiles, bridge binding is enforced by the receiving bridge. It does not cryptographically isolate the payload from another device that holds the same account epoch key. If the execution bridge changes, the target reports `reseal_required` and the user must re-enter credentials on the new target. Previous bridge files are not migrated. Deleting the Hub record prevents further use through the registry but does not delete files on the bridge.
+As with provider profiles, bridge binding is enforced by the receiving bridge. It does not cryptographically isolate the payload from another device that holds the same account epoch key. If the execution bridge changes, the target reports `reseal_required` and the user must re-enter credentials on the new target. Saving changed connection coordinates, protocol, authentication routing or TLS settings atomically changes the revision and removes the old bridge binding. The provider stays unavailable for tests until the replacement is acknowledged, even if the execution bridge is unchanged. The old version remains reserved rather than reactivated. A display name or model edit does not change this binding. Previous bridge files are not migrated. Deleting the Hub record prevents further use through the registry but does not delete files on the bridge.
 
 ## Test a configured provider
+
+In **Settings → Voice**, save the provider before loading model choices or running tests. Enter model and voice IDs manually if the engine does not advertise them. A round trip uses the selected STT and TTS providers in sequence. The input is either a browser recording or a bundled synthetic speech sample, and the output plays as a preview.
 
 `POST /api/v1/voice/providers/{id}/test` accepts exactly one operation.
 
 | Operation | Request fields | Successful result |
 |---|---|---|
-| `health` | `op` | HTTP status and elapsed milliseconds in `metrics` |
+| `health` | `op` | HTTP status and elapsed milliseconds in `metrics`, plus `models` with `id` and optional `voices` (IDs) advertised by `GET {base}/models`. Raw upstream JSON is never forwarded. |
 | `stt` | `op`, `audio_b64` | `text`, optional detected `language`, and `metrics.stt_seconds` |
 | `tts` | `op`, `text` | `audio_b64`, `audio_format: "pcm"`, `sample_rate: 24000`, and duration/character metrics |
 
