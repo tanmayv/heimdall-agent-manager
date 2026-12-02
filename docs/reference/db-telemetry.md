@@ -39,10 +39,12 @@ Set `HEIMDALL_DB_TELEMETRY=off` in the hub environment, then restart. Unsetting 
 
 ### SQLite transaction-gate scheduling
 
-The Hub defaults to `HEIMDALL_DB_LOCK=fair`. Waiting owners take turns, all
-anonymous HTTP requests share one turn, and system work can take up to four
-consecutive grants while owners wait. This changes scheduling, not SQLite
-capacity. To return to the plain mutex, set `HEIMDALL_DB_LOCK=mutex` and restart.
+The Hub defaults to the plain mutex. To opt into fair scheduling, set
+`HEIMDALL_DB_LOCK=fair` and restart. With fair scheduling, waiting owners take
+turns, all anonymous HTTP requests share one turn, and system work can take up
+to four consecutive grants while owners wait. This changes scheduling, not
+SQLite capacity. Set `HEIMDALL_DB_LOCK=mutex` or unset it and restart to return
+to the default.
 An unsupported value fails boot. No schema or data changes are involved.
 
 With basic telemetry, `heimdall_db_fair_lock_wait_seconds{class="system|anonymous|owner"}`

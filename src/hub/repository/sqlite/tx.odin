@@ -68,8 +68,8 @@ configure_db_lock :: proc(value: string) -> (bool, string) {
 @(private)
 parse_db_lock :: proc(value: string) -> (use_mutex, ok: bool) {
 	switch value {
-	case "", "fair": return false, true
-	case "mutex": return true, true
+	case "", "mutex": return true, true
+	case "fair": return false, true
 	}
 	return false, false
 }

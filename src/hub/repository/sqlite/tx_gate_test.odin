@@ -10,7 +10,7 @@ test_tx_gate_modes :: proc(t: ^testing.T) {
 	for value in modes {
 		use_mutex, ok := parse_db_lock(value)
 		testing.expect(t, ok)
-		testing.expect_value(t, use_mutex, value == "mutex")
+		testing.expect_value(t, use_mutex, value != "fair")
 		gate := Tx_Gate{use_mutex = use_mutex}
 		token := tx_gate_lock(&gate)
 		// The active gate is held. The unused alternative is still free.
