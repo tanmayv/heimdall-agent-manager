@@ -561,9 +561,16 @@ new grant: it does not authorize replaying the old grant's receipts.
 
 `tasks.update` and `tasks.control` require `expected_revision` from `tasks.get`.
 `chains.configure` requires `expected_revision` from the chain's
-`configuration_revision`. Revisions cover complete stored native records and
-fleet configuration, and a task's revision also its own active dependencies,
-including same-timestamp native edits. A conflict requires a fresh read and a
+`configuration_revision`. A task's revision covers its complete stored native
+record and its own active dependencies, including same-timestamp native edits.
+`configuration_revision` covers only chain configuration: the chain's title,
+description, status, publish state, kind, coordinator and caps (`max_parallel`,
+`review_reserve`), plus each fleet row's agent, bridge, provider, profile, model,
+capacity, warm and idle settings, pause and bridge selections. Timestamps, work
+and summary fields and task data are left out, so creating, updating or
+controlling a task does not change it. One exception: an assignee or reviewer
+without a fleet row in the chain gets one added on `tasks.create` or
+`tasks.update`, and that new row changes `configuration_revision`. A conflict requires a fresh read and a
 new intentional request ID; an identical successful retry is resolved before
 checking its now-old revision.
 
@@ -579,9 +586,9 @@ their launch reservations; a nested savepoint release does not transfer cleanup
 responsibility away from the outer transaction.
 
 `chains.update` edits or closes an owned chain. It also takes the chain's
-`configuration_revision`, which hashes the whole stored chain row (title,
-description, status and publish state included) plus its fleet. One call does one
-thing:
+`configuration_revision` (chain configuration and fleet rows, described above),
+so a concurrent title, description, status or fleet edit is a
+`revision_conflict`. One call does one thing:
 
 - `title` and/or `description`, sealed like other prose; an empty description
   clears it and is stored empty. Drafts can be edited.
@@ -625,7 +632,8 @@ precedence is bridge-agent override, bridge default, then legacy chain selection
 only until that bridge's first Apply, then catalog fallback for missing legacy
 values.
 Then create the task with matching
-`assignee_agent_id` and `bridge_id`. A draft chain retains draft tasks; publishing
+`assignee_agent_id` and `bridge_id`. `tasks.create` requires `assignee_agent_id`
+(`assignee_required` without it). A draft chain retains draft tasks; publishing
 the chain through action `publish` validates the briefs of tasks that are not
 cancelled and activates native dispatch. Creating on a live chain publishes immediately and can dispatch.
 The native matcher retains its capacity, eligibility, review and lease rules.
