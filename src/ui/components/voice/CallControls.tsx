@@ -31,13 +31,18 @@ export function CallButton({ target, disabledReason }: { target: CallTarget; dis
 function Waveform({ analyser, running }: { analyser?: AnalyserNode; running: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
-    const context = canvas.current?.getContext('2d');
-    if (!context || !canvas.current) return;
-    const { width, height } = canvas.current;
+    const node = canvas.current;
+    const context = node?.getContext('2d');
+    if (!node || !context) return;
     const samples = new Uint8Array(analyser?.fftSize ?? 256);
-    const color = getComputedStyle(canvas.current).color;
+    const animated = running && Boolean(analyser);
+    let width = 0;
+    let height = 0;
+    let color = '';
     let frame = 0;
+
     const draw = () => {
+      if (!width || !height) return;
       context.clearRect(0, 0, width, height);
       context.strokeStyle = color;
       context.lineWidth = 2;
@@ -45,19 +50,44 @@ function Waveform({ analyser, running }: { analyser?: AnalyserNode; running: boo
       const middle = height / 2;
       if (running && analyser) {
         analyser.getByteTimeDomainData(samples);
+        const amplitude = Math.min(middle * 0.9, Math.max(0, middle - context.lineWidth / 2));
         for (let i = 0; i < samples.length; i++) {
           const x = i / (samples.length - 1) * width;
-          const y = middle + (samples[i] / 128 - 1) * middle * 0.9;
+          const y = middle + (samples[i] / 128 - 1) * amplitude;
           if (i === 0) context.moveTo(x, y); else context.lineTo(x, y);
         }
-        frame = requestAnimationFrame(draw);
       } else { context.moveTo(0, middle); context.lineTo(width, middle); }
       context.stroke();
     };
-    draw();
-    return () => cancelAnimationFrame(frame);
+    const resize = () => {
+      ({ width, height } = node.getBoundingClientRect());
+      const dpr = window.devicePixelRatio;
+      const pixelsWide = Math.round(width * dpr);
+      const pixelsHigh = Math.round(height * dpr);
+      if (node.width !== pixelsWide) node.width = pixelsWide;
+      if (node.height !== pixelsHigh) node.height = pixelsHigh;
+      if (!pixelsWide || !pixelsHigh) return;
+      // Draw in CSS pixels so the stroke and amplitude stay the same on dense displays.
+      context.setTransform(pixelsWide / width, 0, 0, pixelsHigh / height, 0, 0);
+      color = getComputedStyle(node).color;
+      draw();
+    };
+    const tick = () => {
+      draw();
+      frame = requestAnimationFrame(tick);
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(node);
+    window.addEventListener('resize', resize);
+    resize();
+    if (animated) frame = requestAnimationFrame(tick);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', resize);
+      cancelAnimationFrame(frame);
+    };
   }, [analyser, running]);
-  return <canvas ref={canvas} width={168} height={30} className="h-5 min-w-0 flex-1 text-muted md:max-w-40"
+  return <canvas ref={canvas} className="h-5 w-0 min-w-0 flex-1 text-muted"
     aria-hidden="true" data-debug-id="voice-playback-waveform" />;
 }
 
@@ -69,17 +99,16 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
   if (!manager || (!here && !issue)) return null;
   return <section aria-label="Voice call" data-debug-id="conversation-call-strip"
     className="mb-2 min-w-0 rounded-[var(--radius-lg)] border border-subtle bg-surface-raised px-3 py-2">
-    {here && <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-      <div className="flex min-w-0 flex-1 basis-28 items-center gap-2">
-        <StatusPill tone={active.state === 'paused' ? 'neutral' : 'info'} className="shrink-0">
-          <Icon name="phone" size="sm" />
-          <span data-debug-id="voice-call-phase">{states[active.state]}</span>
-        </StatusPill>
-        {active.state !== 'paused' && <Waveform analyser={active.analyser} running={active.state === 'speaking'} />}
-      </div>
-      <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
-        {active.state === 'paused' && <Button variant="secondary" size="sm" className={action}
-          onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn">Resume</Button>}
+    {here && <div className="flex items-center gap-2">
+      <StatusPill tone={active.state === 'paused' ? 'neutral' : 'info'} className="shrink-0">
+        <Icon name="phone" size="sm" />
+        <span data-debug-id="voice-call-phase">{states[active.state]}</span>
+      </StatusPill>
+      {active.state === 'paused'
+        ? <Button variant="secondary" size="sm" className={action + ' mr-auto'}
+          onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn">Resume</Button>
+        : <Waveform analyser={active.analyser} running={active.state === 'speaking'} />}
+      <div className="flex shrink-0 items-center gap-1">
         <Button variant="ghost" size="sm" className={action} aria-pressed={active.muted}
           onClick={manager.toggleMute} data-debug-id="voice-call-mute-btn">{active.muted ? 'Unmute' : 'Mute'}</Button>
         <Button variant="danger" size="sm" className={action}

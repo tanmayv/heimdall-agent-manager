@@ -9,7 +9,7 @@ const width = Number(process.env.VOICE_VIEWPORT_WIDTH ?? 1024);
 const compact = width < 768;
 const dir = process.env.VOICE_EVIDENCE_DIR || await fs.mkdtemp(path.join(os.tmpdir(), 'voice-call-evidence-'));
 await fs.mkdir(dir, { recursive: true });
-const server = await createServer({ server: { port: 0, host: '127.0.0.1', hmr: false }, clearScreen: false });
+const server = await createServer({ cacheDir: path.join(dir, 'vite-cache'), server: { port: 0, host: '127.0.0.1', hmr: false }, clearScreen: false });
 await server.listen();
 const origin = 'http://127.0.0.1:' + server.httpServer.address().port;
 let browser;
@@ -18,7 +18,7 @@ try {
     executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true,
     args: ['--no-sandbox', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
   });
-  const page = await browser.newPage({ viewport: { width, height: compact ? 844 : 900 }, permissions: ['microphone'] });
+  const page = await browser.newPage({ viewport: { width, height: compact ? 844 : 900 }, deviceScaleFactor: 2, permissions: ['microphone'] });
   const pageErrors = [];
   page.on('pageerror', error => { pageErrors.push(error.message); console.error(error); });
   await page.route('**/api/v1/**', route => {
@@ -72,6 +72,66 @@ try {
   await wait(count, ['desktop:capture.open', 1]);
   await wait(() => window.fixture.captions.includes('Ready.'));
   await q('voice-call-phase').getByText('Listening', { exact: true }).waitFor();
+  const idleWaveform = () => q('voice-playback-waveform').evaluate(canvas => {
+    const context = canvas.getContext('2d');
+    const { width, height } = canvas;
+    if (!width || !height) return false;
+    const pixels = context.getImageData(0, 0, width, height).data;
+    const y = Math.floor(height / 2);
+    const alpha = (x, row) => pixels[(row * width + x) * 4 + 3];
+    return alpha(0, y) > 0 && alpha(width - 1, y) > 0 &&
+      !pixels.some((value, index) => index % 4 === 3 && value > 0 &&
+        Math.abs(Math.floor(index / (width * 4)) + 0.5 - height / 2) > devicePixelRatio);
+  });
+  for (const width of [390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 700 });
+    await wait(() => {
+      const canvas = document.querySelector('[data-debug-id="voice-playback-waveform"]');
+      const { width, height } = canvas.getBoundingClientRect();
+      return canvas.width === Math.round(width * devicePixelRatio) &&
+        canvas.height === Math.round(height * devicePixelRatio);
+    });
+    const edges = await q('conversation-call-strip').evaluate(strip => {
+      const bounds = node => {
+        const { left, right, width, height } = node.getBoundingClientRect();
+        return { left, right, width, height };
+      };
+      const find = (root, id) => root.querySelector('[data-debug-id="' + id + '"]');
+      const canvas = find(strip, 'voice-playback-waveform');
+      const phase = find(strip, 'voice-call-phase');
+      const mute = find(strip, 'voice-call-mute-btn');
+      return {
+        strip: bounds(strip), composer: bounds(find(strip.parentElement, 'fixture-composer-card')),
+        wave: bounds(canvas), phase: bounds(phase.parentElement), mute: bounds(mute),
+        gap: parseFloat(getComputedStyle(canvas.parentElement).columnGap),
+        backing: [canvas.width, canvas.height], dpr: devicePixelRatio,
+      };
+    });
+    assert.equal(edges.strip.left, edges.composer.left, 'left edge at ' + width);
+    assert.equal(edges.strip.right, edges.composer.right, 'right edge at ' + width);
+    assert.equal(edges.wave.left, edges.phase.right + edges.gap, 'trace starts after the label');
+    assert.equal(edges.wave.right, edges.mute.left - edges.gap, 'trace reaches the controls');
+    assert.ok(edges.wave.width > 0);
+    assert.deepEqual(edges.backing, [Math.round(edges.wave.width * edges.dpr), Math.round(edges.wave.height * edges.dpr)]);
+    assert.ok(await idleWaveform(), 'flat line fills the backing store and stays centered');
+    await q('fixture-composer-dock').screenshot({
+      path: path.join(dir, 'call-strip-' + width + '.png'),
+      style: '[data-debug-id="fixture-device-switcher"] { visibility: hidden }',
+    });
+    console.log(JSON.stringify({ viewport: width, left: edges.strip.left, right: edges.strip.right,
+      waveform: edges.wave.width, backing: edges.backing, dpr: edges.dpr }));
+  }
+  const canvasWidth = () => q('voice-playback-waveform').evaluate(canvas => canvas.width);
+  const beforeMute = await canvasWidth();
+  await q('voice-call-mute-btn').click();
+  await q('voice-call-mute-btn').getByText('Unmute', { exact: true }).waitFor();
+  await wait(previous => {
+    const canvas = document.querySelector('[data-debug-id="voice-playback-waveform"]');
+    return canvas.width < previous && canvas.width === Math.round(canvas.getBoundingClientRect().width * devicePixelRatio);
+  }, beforeMute);
+  assert.ok(await idleWaveform(), 'resizes and repaints even without a viewport resize');
+  await q('voice-call-mute-btn').click();
+  await page.setViewportSize({ width: 1024, height: 700 });
   await evaluate(() => window.fixture.idle());
   assert.equal(await evaluate(() => window.fixture.uplink.length), 0);
   await evaluate(() => window.fixture.speak());
@@ -175,7 +235,7 @@ try {
   if (opus) assert.ok(opus.pages > 3 && Math.abs(opus.seconds - 0.384) < 0.025, 'native Ogg/Opus matches source duration');
   assert.deepEqual(pageErrors, []);
   const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'barge-in/echo/heard position', 'two-device handoff', 'local Silero audio graph'],
-    opus, width, screenshots: 5, out: dir };
+    opus, width, screenshots: 8, out: dir };
   await fs.writeFile(path.join(dir, 'results.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
 } finally {
