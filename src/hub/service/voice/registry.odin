@@ -179,6 +179,19 @@ validate_profile :: proc(repo: ^r.Voice_Repository, owner: string, p: c.Voice_Pr
 	return {}
 }
 
+// Revoke the old destination's credential binding if any setting changes
+// where the adapter connects or how it authenticates that connection.
+connection_changed :: proc(a, b: c.Voice_Provider_Config) -> bool {
+	return a.location != b.location || a.base_path != b.base_path || a.protocol != b.protocol ||
+		a.auth_style != b.auth_style || a.auth_name != b.auth_name ||
+		a.tls_verify != b.tls_verify || a.ca_pem != b.ca_pem
+}
+
+connection_revision :: proc(provider: c.Voice_Provider) -> string {
+	// Pre-revision records use their stable unique ID until the connection changes.
+	return provider.connection_revision if provider.connection_revision != "" else provider.id
+}
+
 needs_reseal :: proc(provider: c.Voice_Provider, target: c.Voice_Target) -> bool {
-	return provider.secret_version != "" && provider.secret_bridge_id != target.bridge_id
+	return provider.secret_version != "" && (provider.secret_bridge_id == "" || provider.secret_bridge_id != target.bridge_id)
 }

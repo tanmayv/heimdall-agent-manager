@@ -87,20 +87,61 @@ result_error :: proc(status: int, err: httpc.Error) -> Speech_Error {
 	return ""
 }
 
-health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, err: Speech_Error) {
+health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, models: []c.Voice_Test_Model, err: Speech_Error) {
 	req, re := provider_request(p, .GET, {"models"}, cancel)
-	if re != "" do return 0, re
+	if re != "" do return 0, nil, re
 	req.max_response_bytes = 1024*1024
-	if p.config.protocol == "elevenlabs-stream-input" {
-		models: json.Array
-		meta, err_http := httpc.send_json(req, &models, context.temp_allocator)
-		return meta.status, result_error(meta.status, err_http)
+	elevenlabs := p.config.protocol == "elevenlabs-stream-input"
+	listing: json.Value
+	meta, err_http := httpc.send_json(req, &listing, context.temp_allocator)
+	if e := result_error(meta.status, err_http); e != "" do return meta.status, nil, e
+	rows: json.Array
+	ok: bool
+	if elevenlabs {
+		rows, ok = listing.(json.Array)
+	} else if obj, is_object := listing.(json.Object); is_object {
+		rows, ok = obj["data"].(json.Array)
 	}
-	models: json.Object
-	meta, err_http := httpc.send_json(req, &models, context.temp_allocator)
-	if e := result_error(meta.status, err_http); e != "" do return meta.status, e
-	if _, ok := models["data"].(json.Array); !ok do return meta.status, "voice_invalid_model_listing"
-	return meta.status, ""
+	if !ok do return meta.status, nil, "voice_invalid_model_listing"
+	// Forward only bounded identifiers, never the engine's raw JSON.
+	models_out := make([dynamic]c.Voice_Test_Model, context.temp_allocator)
+	seen_models := make(map[string]bool, context.temp_allocator)
+	voices_left := 256
+	for raw in rows {
+		row, is_object := raw.(json.Object)
+		if !is_object do continue
+		if elevenlabs {
+			if capable, known := row["can_do_text_to_speech"].(json.Boolean); known && !bool(capable) do continue
+		}
+		id := voice_option_id(row["model_id"] if elevenlabs else row["id"])
+		if id == "" || seen_models[id] do continue
+		seen_models[id] = true
+		voices := make([dynamic]string, context.temp_allocator)
+		seen_voices := make(map[string]bool, context.temp_allocator)
+		if entries, listed := row["voices"].(json.Array); listed {
+			for entry in entries {
+				if voices_left == 0 || len(voices) == 128 do break
+				value := voice_option_id(entry)
+				if obj, is_voice := entry.(json.Object); is_voice {
+					value = voice_option_id(obj["id"])
+					if value == "" do value = voice_option_id(obj["name"])
+				}
+				if value == "" || seen_voices[value] do continue
+				seen_voices[value] = true
+				append(&voices, value)
+				voices_left -= 1
+			}
+		}
+		append(&models_out, c.Voice_Test_Model{id, voices[:]})
+		if len(models_out) == 64 do break
+	}
+	return meta.status, models_out[:], ""
+}
+
+@(private)
+voice_option_id :: proc(value: json.Value) -> string {
+	id, ok := value.(json.String)
+	return string(id) if ok && c.voice_field_clean(string(id), 512) else ""
 }
 
 // OpenAI file STT collects a single utterance. Callers own the input buffer and

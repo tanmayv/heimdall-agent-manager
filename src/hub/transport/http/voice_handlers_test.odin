@@ -194,7 +194,13 @@ test_voice_registry_relays_only_opaque_secrets :: proc(t: ^testing.T) {
 
 	path := fmt.tprintf("providers/%s", id)
 	secret_path := fmt.tprintf("%s/secrets", path)
-	body := fmt.tprintf("{{\"bridge_id\":\"%s\",\"version\":\"v1\",\"sealed\":\"%s\"}}", bridge_id, sealed)
+	revision := string(row["connection_revision"].(json.String))
+	if !testing.expect(t, revision != "") do return
+	secret_body :: proc(bridge, version, sealed, rev: string) -> string {
+		body, _ := json.marshal(c.Voice_Secret_Input{bridge, version, sealed, rev}, allocator = context.temp_allocator)
+		return string(body)
+	}
+	body := secret_body(bridge_id, "v1", sealed, revision)
 	voice_call(t, &f, "PUT", secret_path, body, 404, true)
 	job := Voice_Relay_Job{fixture = &f, path = secret_path, body = body}
 	worker := thread.create(voice_relay_worker)
@@ -227,7 +233,10 @@ test_voice_registry_relays_only_opaque_secrets :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(resp.body, sealed) && !strings.contains(resp.body, sentinel))
 	// The bridge can persist v2 and disconnect before returning its result.
 	// Do not publish that version just because the command was sent.
-	second_body := fmt.tprintf("{{\"bridge_id\":\"%s\",\"version\":\"v2\",\"sealed\":\"%s\"}}", bridge_id, sealed)
+	renamed := voice_call(t, &f, "PUT", path, make_provider("Friendly name", bridge_id))
+	testing.expect_value(t, string(renamed["connection_revision"].(json.String)), revision)
+	testing.expect_value(t, renamed["secret_bridge_id"].(json.String), json.String(bridge_id))
+	second_body := secret_body(bridge_id, "v2", sealed, revision)
 	interrupted := Voice_Relay_Job{fixture = &f, path = secret_path, body = second_body}
 	retry_worker := thread.create(voice_relay_worker)
 	retry_worker.data = &interrupted
@@ -241,6 +250,70 @@ test_voice_registry_relays_only_opaque_secrets :: proc(t: ^testing.T) {
 	testing.expect(t, interrupted.status >= 400 && strings.contains(interrupted.response, "bridge_offline"))
 	after_disconnect := voice_call(t, &f, "GET", path)
 	testing.expect_value(t, after_disconnect["secret_version"].(json.String), json.String("v1"))
+
+	// Moving to a different endpoint on the same bridge must fence the active
+	// bundle even when the next write cannot reach the bridge.
+	moved, _ := strings.replace_all(make_provider("New endpoint", bridge_id), "8770", "8771", context.temp_allocator)
+	voice_call(t, &f, "PUT", path, moved)
+	after_move := voice_call(t, &f, "GET", path)
+	testing.expect_value(t, after_move["secret_bridge_id"].(json.String), json.String(""))
+	pending := voice_call(t, &f, "GET", fmt.tprintf("%s/target", path))
+	testing.expect_value(t, pending["reseal_required"].(json.Boolean), json.Boolean(true))
+	new_revision := string(pending["connection_revision"].(json.String))
+	testing.expect(t, new_revision != "" && new_revision != revision)
+	stale := voice_send(&f, "PUT", secret_path, second_body)
+	testing.expect_value(t, stale.status, 409)
+	testing.expect(t, strings.contains(stale.body, "voice connection changed"))
+	replacement := voice_send(&f, "PUT", secret_path, secret_body(bridge_id, "v3", sealed, new_revision))
+	testing.expect(t, replacement.status >= 400 && strings.contains(replacement.body, "bridge_offline"))
+	test_path := fmt.tprintf("%s/test", path)
+	test_after_failure := voice_send(&f, "POST", test_path, `{"op":"health"}`)
+	testing.expect_value(t, test_after_failure.status, 409)
+	testing.expect(t, strings.contains(test_after_failure.body, "re-enter voice credentials"))
+
+	// Reconnect the isolated fake and acknowledge a write only after a second
+	// client changes the port again. The late acknowledgement cannot rebind it.
+	new_client, reconnect_err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = endpoint.port})
+	if !testing.expect(t, reconnect_err == nil) do return
+	defer net.close(new_client)
+	new_hub, _, reconnect_accept_err := net.accept_tcp(listener)
+	if !testing.expect(t, reconnect_accept_err == nil) do return
+	defer net.close(new_hub)
+	_, accepted, hello_err := bridge_runtime.runtime_accept_hello(&registry, bridge_id, bridge_runtime.PROTOCOL_VERSION, "")
+	if !testing.expect(t, accepted && hello_err.code == .None) do return
+	gen = project.bridge_runtime_registry_generation(&registry, bridge_id)
+	project.bridge_runtime_registry_set_command_socket(&registry, bridge_id, new_hub, gen)
+	defer project.bridge_runtime_registry_mark_offline(&registry, bridge_id, gen)
+	new_reader := bridge_ws_reader_make(new_client)
+	defer bridge_ws_reader_destroy(&new_reader)
+	pending_job := Voice_Relay_Job{fixture = &f, path = secret_path, body = secret_body(bridge_id, "v4", sealed, new_revision)}
+	late_worker := thread.create(voice_relay_worker)
+	late_worker.data = &pending_job
+	thread.start(late_worker)
+	late_frame, late_received, _ := bridge_ws_read_frame(&new_reader, 5*time.Second)
+	if testing.expect(t, late_received) {
+		testing.expect_value(t, json_string(late_frame, "version"), "v4")
+		moved_again, _ := strings.replace_all(moved, "8771", "8772", context.temp_allocator)
+		voice_call(t, &f, "PUT", path, moved_again)
+		cmd := json_string(late_frame, "command_id")
+		response := fmt.tprintf("{{\"type\":\"voice_secret_put_result\",\"command_id\":\"%s\",\"ok\":true}}", cmd)
+		if !testing.expect(t, bridge_runtime.runtime_command_result_for_connection(&registry, bridge_id, gen, cmd, response)) {
+			project.bridge_runtime_registry_mark_offline(&registry, bridge_id, gen)
+		}
+	} else {
+		project.bridge_runtime_registry_mark_offline(&registry, bridge_id, gen)
+	}
+	thread.join(late_worker)
+	thread.destroy(late_worker)
+	defer delete(pending_job.response, runtime.default_allocator())
+	testing.expect_value(t, pending_job.status, 409)
+	testing.expect(t, strings.contains(pending_job.response, "voice connection changed"))
+	still_fenced := voice_call(t, &f, "GET", path)
+	testing.expect_value(t, still_fenced["secret_version"].(json.String), json.String("v1"))
+	testing.expect_value(t, still_fenced["secret_bridge_id"].(json.String), json.String(""))
+	still_unsafe := voice_send(&f, "POST", test_path, `{"op":"health"}`)
+	testing.expect_value(t, still_unsafe.status, 409)
+	testing.expect(t, strings.contains(still_unsafe.body, "re-enter voice credentials"))
 
 	voice_call(t, &f, "PUT", path, make_provider("Moved", f.wire.bridge_alt))
 	voice_call(t, &f, "PUT", secret_path, body, 409)
