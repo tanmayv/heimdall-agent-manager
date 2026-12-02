@@ -89,14 +89,17 @@ send_runtime_command_generation :: proc(ctx: rawptr, command: project_service.Ru
 // command_id, so no result is expected and no waiter can hang on it.
 send_runtime_binary :: proc(ctx: rawptr, bridge_id: string, frame: []byte) -> (bool, domain.Domain_Error) {
 	registry := (^project_service.Bridge_Runtime_Registry)(ctx)
-	if len(frame) > contracts.APP_STREAM_HUB_TO_BRIDGE_BYTES do return false, domain.domain_error(.Validation_Failed, "binary bridge frame exceeds the hub->bridge per-message cap")
+	if len(frame) == 0 || len(frame) > contracts.APP_STREAM_HUB_TO_BRIDGE_BYTES do return false, domain.domain_error(.Validation_Failed, "binary bridge frame exceeds the hub->bridge per-message cap")
 	if !project_service.bridge_runtime_registry_has_live(registry, bridge_id) do return false, domain.domain_error(.Bridge_Offline, "bridge is not connected")
 	connection := project_service.bridge_runtime_connection_acquire(registry, bridge_id)
 	if connection == nil do return false, domain.domain_error(.Bridge_Offline, "bridge connection retired")
 	defer project_service.bridge_runtime_connection_release(registry, connection)
-	// A keystroke is a single-frame writer: it goes out between the chunks of a large
-	// command instead of waiting behind the whole sequence (REQ-ERR-PROTO-C).
-	project_service.bridge_runtime_connection_lock_writer(connection)
+	// Terminal input is control traffic even though it's binary.
+	if frame[0] == contracts.APP_STREAM_WIRE_KIND_DATA {
+		project_service.bridge_runtime_connection_lock_bulk(connection)
+	} else {
+		project_service.bridge_runtime_connection_lock_writer(connection)
+	}
 	defer sync.unlock(&connection.writer_mutex)
 	socket := connection.socket
 	if socket == net.TCP_Socket(0) || sync.atomic_load(&connection.retired) do return false, domain.domain_error(.Bridge_Offline, "bridge websocket command path is not connected")
@@ -394,8 +397,10 @@ CHUNK_YIELD_MAX :: 5 * time.Millisecond
 
 write_ws_command_on_connection :: proc(connection: ^project_service.Bridge_Runtime_Connection, text: string) -> Command_Write_Result {
 	payload := contracts.BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES
+	bulk := strings.has_prefix(text, `{"type":"tunnel_data",`)
 	if len(text) <= payload {
-		project_service.bridge_runtime_connection_lock_writer(connection)
+		if bulk do project_service.bridge_runtime_connection_lock_bulk(connection)
+		else do project_service.bridge_runtime_connection_lock_writer(connection)
 		defer sync.unlock(&connection.writer_mutex)
 		socket := connection.socket
 		if socket == net.TCP_Socket(0) || sync.atomic_load(&connection.retired) do return .Not_Connected
@@ -424,8 +429,9 @@ write_ws_command_on_connection :: proc(connection: ^project_service.Bridge_Runti
 		// only for CHUNK_YIELD_MAX: a steady stream of small frames must not starve the
 		// sequence. After that the chunk competes for the lock like any writer.
 		yield_started := time.tick_now()
-		for sync.atomic_load(&connection.writer_waiters) > 0 && time.tick_since(yield_started) < CHUNK_YIELD_MAX do thread.yield()
-		sync.lock(&connection.writer_mutex)
+		for !bulk && sync.atomic_load(&connection.writer_waiters) > 0 && time.tick_since(yield_started) < CHUNK_YIELD_MAX do thread.yield()
+		if bulk do project_service.bridge_runtime_connection_lock_bulk(connection)
+		else do sync.lock(&connection.writer_mutex)
 		// Retired, or the socket was cleared, mid-sequence: the rest goes nowhere. The
 		// bridge's partial reassembly expires on its own (see write_ws_command).
 		if connection.socket != socket || sync.atomic_load(&connection.retired) {

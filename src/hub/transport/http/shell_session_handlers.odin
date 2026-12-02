@@ -13,6 +13,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import contracts "odin_test:contracts"
+import budget "odin_test:lib/budget"
 import domain "odin_test:hub/domain"
 import auth_service "odin_test:hub/service/auth"
 import bridge_service "odin_test:hub/service/bridge"
@@ -22,6 +23,7 @@ import project_service "odin_test:hub/service/project"
 import budget "odin_test:lib/budget"
 
 Shell_Session_Stream_Handlers :: struct {
+	tunnel_budget: ^budget.Resource,
 	entitlements: domain.Entitlement_Lookup,
 	auth:                ^auth_service.Auth_Service,
 	ws_tickets:          ^User_WS_Ticket_Store,
@@ -624,7 +626,7 @@ tunnel_relay :: proc(h: ^Shell_Session_Stream_Handlers, req: Request, client: ne
 
 	// Register tunnel stream BEFORE sending tunnel_open to bridge. (unchanged)
 	// What an app sends ahead of a slow reader is limited, and a reader that stops is noticed (tunnel_write).
-	stream := shell_session_svc.shell_session_tunnel_register(h.shell_sessions, stream_id, APP_STREAM_QUEUE_MAX if target.may_stay != nil else 0)
+	stream := shell_session_svc.shell_session_tunnel_register(h.shell_sessions, stream_id, APP_STREAM_QUEUE_MAX)
 	defer shell_session_svc.shell_session_tunnel_unregister(h.shell_sessions, stream_id)
 	if target.may_stay != nil do _ = net.set_option(client, .Send_Timeout, max(target.recheck / 10, time.Millisecond))
 
@@ -687,6 +689,7 @@ tunnel_relay :: proc(h: ^Shell_Session_Stream_Handlers, req: Request, client: ne
 		if end > len(raw_bytes) do end = len(raw_bytes)
 		chunk := raw_bytes[off:end]
 		is_last := end >= len(raw_bytes)
+		_ = flow_pace({resource = h.tunnel_budget, owner = budget.owner(string(auth_ctx.user_id))}, len(chunk))
 		encoded := base64.encode(chunk)
 		data_json := _preview_tunnel_data_json(stream_id, string(encoded), seq, is_last)
 		delete(encoded)
@@ -826,7 +829,7 @@ tunnel_relay :: proc(h: ^Shell_Session_Stream_Handlers, req: Request, client: ne
 							ended = "upgrade_refused"
 						} else if is_ws_upgrade {
 							upgraded = true
-							ws_ctrl, pump_thread = _preview_pump_start(h, client, stream_id, target.bridge_id)
+							ws_ctrl, pump_thread = _preview_pump_start(h, client, stream_id, target.bridge_id, string(auth_ctx.user_id))
 						}
 					}
 				}
@@ -1384,7 +1387,7 @@ tunnel_write :: proc(client: net.TCP_Socket, target: Tunnel_Target, stream: ^she
 // ws_ctrl guards one-shot tunnel_close: whichever of relay and pump detects end-of-stream first calls
 // _preview_ws_ctrl_try_close; the returning-true caller sends tunnel_close and the other skips it. Each
 // holds one ref; the struct is freed by the last release.
-_preview_pump_start :: proc(h: ^Shell_Session_Stream_Handlers, client: net.TCP_Socket, stream_id, bridge_id: string) -> (^Preview_Ws_Ctrl, ^thread.Thread) {
+_preview_pump_start :: proc(h: ^Shell_Session_Stream_Handlers, client: net.TCP_Socket, stream_id, bridge_id, owner_id: string) -> (^Preview_Ws_Ctrl, ^thread.Thread) {
 	// Thread struct must be heap-allocated (MEM-4 pattern): an arena-backed Thread is freed with
 	// the arena while the OS thread may still be running → SIGSEGV.
 	heap := runtime.heap_allocator()
@@ -1399,6 +1402,8 @@ _preview_pump_start :: proc(h: ^Shell_Session_Stream_Handlers, client: net.TCP_S
 		bridge_command_sink = h.bridge_command_sink,
 		shell_sessions      = h.shell_sessions,
 		ws_ctrl             = ws_ctrl,
+		resource            = h.tunnel_budget,
+		owner_id            = strings.clone(owner_id, heap),
 	}
 	// 5 s recv timeout: wakes a blocked recv_tcp periodically so the pump can
 	// detect ws_ctrl.closed and exit within one timeout after the relay signals done.
@@ -1446,6 +1451,8 @@ Preview_Pump_Data :: struct {
 	bridge_command_sink: project_service.Bridge_Command_Sink,
 	shell_sessions:      ^shell_session_svc.Shell_Session_Service,
 	ws_ctrl:             ^Preview_Ws_Ctrl,
+	resource:            ^budget.Resource,
+	owner_id:            string,
 }
 
 // _preview_client_to_bridge_pump reads bytes from the client socket and forwards them as
@@ -1468,11 +1475,18 @@ _preview_client_to_bridge_pump :: proc(data_ptr: rawptr) {
 		_preview_ws_ctrl_release(d.ws_ctrl)
 		delete(d.stream_id, heap)
 		delete(d.bridge_id, heap)
+		delete(d.owner_id, heap)
 		free(d, heap)
 	}
 
 	buf: [4096]byte
 	seq := 0
+	flow := Flow_Pacing{resource = d.resource, owner = budget.owner(d.owner_id), stop_ctx = d.ws_ctrl,
+		stopped = proc(ctx: rawptr) -> bool {
+			ctrl := (^Preview_Ws_Ctrl)(ctx)
+			sync.mutex_guard(&ctrl.mu)
+			return ctrl.closed
+		}}
 	for {
 		n, recv_err := net.recv_tcp(d.client, buf[:])
 		if recv_err == .Would_Block {
@@ -1485,6 +1499,7 @@ _preview_client_to_bridge_pump :: proc(data_ptr: rawptr) {
 			continue
 		}
 		if recv_err != nil || n <= 0 do break
+		if !flow_pace(flow, n) do break // do not read more until the current chunk has credit
 		encoded := base64.encode(buf[:n])
 		frame_json := _preview_tunnel_data_json(d.stream_id, string(encoded), seq, false)
 		delete(encoded)

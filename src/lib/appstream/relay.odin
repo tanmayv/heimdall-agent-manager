@@ -6,7 +6,7 @@ package appstream
 // The generation keeps a reconnected bridge, whose stream ids start again, apart from what its
 // previous connection left, and lets that connection's teardown end only its own streams.
 //
-// The relay never buffers: each frame from one end is forwarded to the other at once, by the
+// The relay never buffers data: each payload is forwarded to the other end at once, by the
 // thread that read it (one reader per bridge connection, so each direction stays in order). It
 // counts the bytes each end sent that the other has not yet credited and closes a stream that goes
 // past its window, so what a misbehaving bridge can push through is bounded by the window too.
@@ -18,12 +18,13 @@ import "base:runtime"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import budget "odin_test:lib/budget"
 import contracts "odin_test:contracts"
 
 // Authorize_Proc decides an open from `origin_bridge`. It returns the bridge that runs the
 // service and the generation of that bridge's live connection, or a refusal (contracts
 // APP_STREAM_REASON_*). It may read the database; the relay holds no lock while it runs.
-Authorize_Proc :: proc(ctx: rawptr, origin_bridge, run_id, service: string, generation: i64) -> (target_bridge: string, target_connection: int, refusal: string)
+Authorize_Proc :: proc(ctx: rawptr, origin_bridge, run_id, service: string, generation: i64) -> (target_bridge: string, target_connection: int, owner, refusal: string)
 Send_Text_Proc :: proc(ctx: rawptr, bridge_id, text: string) -> bool
 Send_Binary_Proc :: proc(ctx: rawptr, bridge_id: string, frame: []byte) -> bool
 
@@ -46,6 +47,9 @@ Relay :: struct {
 	run_streams:   int, // streams per run
 	run_in_flight: int, // bytes a run's streams may reserve, 2 x window each
 	stats:         Relay_Stats,
+	bytes_budget:  ^budget.Resource,
+	send_credit:   Send_Credit_Proc,
+	credit:        Credit_State,
 }
 
 Run_Usage :: struct {
@@ -54,6 +58,11 @@ Run_Usage :: struct {
 
 @(private)
 Relay_Stream :: struct {
+	id:       u64,
+	owner:    string,
+	account:  ^budget.Account,
+	withheld: [2]int, // validated credit waiting for bucket tokens
+	pending:  [2]int, // granted credit waiting for the connection writer
 	run_id:  string, // heap, like every string here
 	bridge:  [2]string, // 0 origin, 1 target
 	conn:    [2]int, // the generation of each bridge's connection
@@ -88,6 +97,14 @@ relay_handle_text :: proc(r: ^Relay, bridge_id: string, connection: int, text: s
 		return true // only the Hub sends it
 	}
 	key := end_key(bridge_id, connection, frame.stream_id, context.temp_allocator)
+	if frame.type == contracts.APP_STREAM_WINDOW_FRAME && r.bytes_budget != nil {
+		owner: string
+		{
+			sync.mutex_guard(&r.mu)
+			if st := r.ends[key]; st != nil do owner = strings.clone(st.owner, context.temp_allocator)
+		}
+		if owner != "" do budget.account_put(budget.account_get(r.bytes_budget.registry, budget.owner(owner)))
+	}
 	notices := make([dynamic]Notice, context.temp_allocator)
 	locked: {
 		sync.mutex_guard(&r.mu)
@@ -114,13 +131,27 @@ relay_handle_text :: proc(r: ^Relay, bridge_id: string, connection: int, text: s
 			forward.window = st.window
 			append(&notices, notice(st.bridge[other], forward))
 		case contracts.APP_STREAM_WINDOW_FRAME:
-			st.unacked[other] -= frame.bytes
-			if st.unacked[other] < 0 || !st.opened {
+			if frame.bytes > st.unacked[other] || !st.opened {
 				relay_detach(r, st, contracts.APP_STREAM_REASON_PROTOCOL, &notices)
 				break
 			}
-			forward.bytes = frame.bytes
-			append(&notices, notice(st.bridge[other], forward))
+			st.unacked[other] -= frame.bytes
+			blocked := r.credit.waiting[st.account] > 0
+			granted, _ := budget.reserve_account(r.bytes_budget, st.account, frame.bytes, defer_grant = blocked)
+			if granted < frame.bytes {
+				if st.withheld[other] == 0 {
+					append(&r.credit.waiters, Credit_End{st, other})
+					r.credit.waiting[st.account] += 1
+					sync.cond_signal(&r.credit.wake)
+				}
+				st.withheld[other] += frame.bytes - granted
+			}
+			if granted > 0 {
+				forward.bytes = granted
+				n := notice(st.bridge[other], forward)
+				n.connection = st.conn[other]
+				append(&notices, n)
+			}
 		case contracts.APP_STREAM_EOF_FRAME:
 			append(&notices, notice(st.bridge[other], forward))
 		case contracts.APP_STREAM_CLOSE_FRAME:
@@ -228,7 +259,7 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 		sync.mutex_guard(&r.mu)
 		if key in r.ends do return // a repeated open: the stream goes on as it is
 	}
-	target, target_connection, refusal := r.authorize(r.ctx, origin_bridge, frame.run_id, frame.service, frame.generation)
+	target, target_connection, owner, refusal := r.authorize(r.ctx, origin_bridge, frame.run_id, frame.service, frame.generation)
 	if refusal != "" {
 		refuse(r, origin_bridge, frame.stream_id, refusal)
 		return
@@ -237,6 +268,9 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 		refuse(r, origin_bridge, frame.stream_id, contracts.APP_STREAM_REASON_UNAVAILABLE)
 		return
 	}
+	account: ^budget.Account
+	if r.bytes_budget != nil do account = budget.account_get(r.bytes_budget.registry, budget.owner(owner))
+	defer budget.account_put(account)
 	cap_refusal := ""
 	target_sid := ""
 	window := 0
@@ -261,6 +295,11 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 			r.next_id += 1
 			buf: [24]byte
 			st := new(Relay_Stream, heap)
+			st.id = r.next_id
+			st.owner = strings.clone(owner, heap)
+			st.account = account
+			account = nil // transferred to the live stream
+			budget.debit_account(r.bytes_budget, st.account, f64(2 * window))
 			st.run_id = strings.clone(frame.run_id, heap)
 			st.bridge = {strings.clone(origin_bridge, heap), strings.clone(target, heap)}
 			st.conn = {origin_connection, target_connection}
@@ -291,6 +330,7 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 Notice :: struct {
 	bridge: string,
 	frame:  contracts.App_Stream_Control_Wire,
+	connection: int, // nonzero for generation-bound credit
 }
 
 @(private)
@@ -300,7 +340,7 @@ notice :: proc(bridge: string, frame: contracts.App_Stream_Control_Wire) -> Noti
 	f.reason = strings.clone(frame.reason, context.temp_allocator)
 	f.run_id = strings.clone(frame.run_id, context.temp_allocator)
 	f.service = strings.clone(frame.service, context.temp_allocator)
-	return {strings.clone(bridge, context.temp_allocator), f}
+	return {bridge = strings.clone(bridge, context.temp_allocator), frame = f}
 }
 
 // relay_detach ends a stream the relay gives up on; both ends are told why. r.mu is held.
@@ -316,18 +356,24 @@ relay_detach :: proc(r: ^Relay, st: ^Relay_Stream, reason: string, notices: ^[dy
 @(private)
 relay_flush :: proc(r: ^Relay, notices: []Notice, key: string) {
 	for n in notices {
-		if relay_send_control(r, n.bridge, n.frame) || n.frame.type == contracts.APP_STREAM_CLOSE_FRAME || key == "" do continue
+		sent: bool
+		if n.connection != 0 && r.send_credit != nil {
+			sent = r.send_credit(r.ctx, n.bridge, n.connection, contracts.app_stream_control_encode(n.frame, context.temp_allocator))
+		} else {
+			sent = relay_send_control(r, n.bridge, n.frame)
+		}
+		if sent || n.frame.type == contracts.APP_STREAM_CLOSE_FRAME || key == "" do continue
 		relay_close_by_key(r, key, contracts.APP_STREAM_REASON_BRIDGE_OFFLINE)
 	}
 }
 
 @(private)
-relay_close_by_key :: proc(r: ^Relay, key, reason: string) {
+relay_close_by_key :: proc(r: ^Relay, key, reason: string, stream_id: u64 = 0) {
 	notices := make([dynamic]Notice, context.temp_allocator)
 	{
 		sync.mutex_guard(&r.mu)
 		st := r.ends[key]
-		if st == nil do return
+		if st == nil || (stream_id != 0 && st.id != stream_id) do return
 		relay_detach(r, st, reason, &notices)
 	}
 	relay_flush(r, notices[:], "")
@@ -337,6 +383,11 @@ relay_close_by_key :: proc(r: ^Relay, key, reason: string) {
 @(private)
 relay_remove :: proc(r: ^Relay, st: ^Relay_Stream) {
 	heap := runtime.heap_allocator()
+	// A graceful close can beat the final credit from the other bridge, and a
+	// reset need not return credit at all. Reconcile accepted payload bytes for
+	// usage only, with no token debit, grant, or wire change at teardown.
+	budget.record_usage_account(r.bytes_budget, st.account, st.unacked[0] + st.unacked[1])
+	relay_remove_credit(r, st)
 	for i in 0 ..< 2 do delete_key(&r.ends, st.key[i]) // the keys are st.key, freed with st
 	if usage, found := r.runs[st.run_id]; found {
 		usage.streams -= 1
@@ -354,6 +405,8 @@ relay_remove :: proc(r: ^Relay, st: ^Relay_Stream) {
 @(private)
 relay_free :: proc(st: ^Relay_Stream) {
 	heap := runtime.heap_allocator()
+	budget.account_put(st.account)
+	delete(st.owner, heap)
 	delete(st.run_id, heap)
 	for i in 0 ..< 2 {
 		delete(st.bridge[i], heap)

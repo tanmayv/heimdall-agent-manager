@@ -637,6 +637,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// service exists, so wiring it there would store a pointer to a zero value.
 	graph.taskchains.shell_sessions = &graph.shell_session_service
 	graph.shell_session_stream_handlers = http.Shell_Session_Stream_Handlers{
+		tunnel_budget = graph.budgets.tunnel_bytes,
 		entitlements = billing_service.entitlement_lookup(&graph.billing),
 		auth                = &graph.auth,
 		ws_tickets          = &graph.user_handlers.ws_tickets,
@@ -673,6 +674,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		bridge_runtime_registry = &graph.bridge_runtime_registry,
 	}
 	graph.bridge_handlers = http.Bridge_Handlers{
+		frame_budget = graph.budgets.bridge_frames,
+		tunnel_budget = graph.budgets.tunnel_bytes,
 		uow_factory = &graph.uow_factory,
 		delivery = graph.delivery,
 		mcp_control = &graph.mcp_control_handlers,
@@ -750,8 +753,6 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
  // A Bridge's agent_wake_stuck report raises the automation alert (F4, REQ-WAKE-4).
  graph.bridge_handlers.wake_stuck = {ctx=&graph.action_router,report=actions_service.report_bridge_wake_stuck}
 	graph.app_stream_sink = bridge_command_sink
-	appstream.relay_init(&graph.app_stream_relay, graph, app_stream_authorize, app_stream_send_text, app_stream_send_binary)
-	graph.bridge_handlers.app_streams = &graph.app_stream_relay
 	graph.issues = issue_service.new_issue_service(&graph.repos.issues, &graph.clock, &graph.ids)
 	graph.cards = card_service.new_card_service(
 		&graph.repos.cards,
@@ -866,6 +867,10 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	eventrelay.start(&graph.event_relay, &graph.uow_factory, {url = config.nats_url, creds_file = config.nats_creds_file, ca_file = config.nats_ca_file, timeout_ms = 1000})
 	if !delivery.start(graph.delivery) do return false, "failed to start delivery pipeline"
  if !actions_service.start(&graph.action_runtime,&graph.actions,graph.action_router,{nats_url=config.nats_url,creds_file=config.nats_creds_file,ca_file=config.nats_ca_file,max_deliver=int(graph.event_inbox.max_deliver)}) do return false,"failed to start actions runtime"
+	// Start the credit worker only after the graph has no more fallible setup.
+	appstream.relay_init(&graph.app_stream_relay, graph, app_stream_authorize, app_stream_send_text, app_stream_send_binary)
+	appstream.relay_enable_credit(&graph.app_stream_relay, graph.budgets.relay_bytes, app_stream_send_credit)
+	graph.bridge_handlers.app_streams = &graph.app_stream_relay
 	return true, ""
 }
 
@@ -889,6 +894,7 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	db_collectors_detach()
 	// Join the bridge_log writer (final drain) while the DB is still open.
 	bridge_log_service.service_free(&graph.bridge_logs)
+	appstream.relay_destroy(&graph.app_stream_relay)
 	bridge_runtime_service.runtime_command_cache_destroy(&graph.bridge_runtime_registry)
 	http.secure_form_routing_destroy(&graph.bridge_handlers.secure_forms)
 	http.stream_routing_destroy(&graph.bridge_handlers)
@@ -1740,23 +1746,29 @@ exchange_channel_vault :: proc(ctx: rawptr, generation: int, req: contracts.Bot_
 
 // app_stream_authorize decides an open from a bridge: the run's rules (apps.stream_authorize) under
 // the asking bridge's owner, then the service's bridge must take streams and be connected.
-app_stream_authorize :: proc(ctx: rawptr, origin_bridge, run_id, service: string, generation: i64) -> (string, int, string) {
+app_stream_authorize :: proc(ctx: rawptr, origin_bridge, run_id, service: string, generation: i64) -> (string, int, string, string) {
 	graph := (^App_Graph)(ctx)
 	bridge, found, _ := iface.bridge_get_bridge(graph.bridges.repo, origin_bridge)
-	if !found do return "", 0, contracts.APP_STREAM_REASON_RUN_NOT_FOUND
+	if !found do return "", 0, "", contracts.APP_STREAM_REASON_RUN_NOT_FOUND
 	owner := domain.User_ID(strings.clone(string(bridge.owner_user_id), context.temp_allocator))
 	revoked := bridge.revoked_at != ""
 	domain.bridge_destroy(&bridge)
-	if revoked || owner == "" do return "", 0, contracts.APP_STREAM_REASON_RUN_NOT_FOUND
+	if revoked || owner == "" do return "", 0, "", contracts.APP_STREAM_REASON_RUN_NOT_FOUND
 	target, refusal := apps_service.stream_authorize(&graph.apps, owner, domain.Bridge_ID(origin_bridge), domain.App_Run_ID(run_id), service, generation)
-	if refusal != "" do return "", 0, refusal
+	if refusal != "" do return "", 0, "", refusal
 	if err := shell_session_svc.app_bridge_check(&graph.shell_session_service, {owner_user_id = owner, bridge_id = target}, streams = true); err.code != .None {
-		if err.cause == shell_session_svc.APP_BRIDGE_NO_STREAMS || err.cause == shell_session_svc.APP_BRIDGE_TOO_OLD do return "", 0, contracts.APP_STREAM_REASON_NO_STREAMS
-		return "", 0, contracts.APP_STREAM_REASON_UNAVAILABLE
+		if err.cause == shell_session_svc.APP_BRIDGE_NO_STREAMS || err.cause == shell_session_svc.APP_BRIDGE_TOO_OLD do return "", 0, "", contracts.APP_STREAM_REASON_NO_STREAMS
+		return "", 0, "", contracts.APP_STREAM_REASON_UNAVAILABLE
 	}
 	connection := project_service.bridge_runtime_registry_generation(&graph.bridge_runtime_registry, string(target))
-	if connection == 0 do return "", 0, contracts.APP_STREAM_REASON_BRIDGE_OFFLINE
-	return string(target), connection, ""
+	if connection == 0 do return "", 0, "", contracts.APP_STREAM_REASON_BRIDGE_OFFLINE
+	return string(target), connection, string(owner), ""
+}
+
+app_stream_send_credit :: proc(ctx: rawptr, bridge_id: string, connection: int, text: string) -> bool {
+	graph := (^App_Graph)(ctx)
+	sent, _ := bridge_runtime_service.send_runtime_command_generation(&graph.bridge_runtime_registry, {bridge_id = bridge_id, body_json = text}, connection)
+	return sent
 }
 
 app_stream_send_text :: proc(ctx: rawptr, bridge_id, text: string) -> bool {

@@ -15,6 +15,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import contracts "odin_test:contracts"
+import budget "odin_test:lib/budget"
 
 Harness :: struct {
 	relay:         Relay,
@@ -33,7 +34,7 @@ Harness :: struct {
 	authorized:    int, // atomic: authorize calls
 }
 
-harness_start :: proc(h: ^Harness, service_port: int) {
+harness_start :: proc(h: ^Harness, service_port: int, resource: ^budget.Resource = nil) {
 	context.allocator = runtime.heap_allocator()
 	h.service_port = service_port
 	h.generation = 1
@@ -41,6 +42,7 @@ harness_start :: proc(h: ^Harness, service_port: int) {
 	h.to_b = make([dynamic]Out_Item)
 	h.pumps = make([dynamic]^thread.Thread)
 	relay_init(&h.relay, h, harness_authorize, harness_send_text, harness_send_binary)
+	if resource != nil do relay_enable_credit(&h.relay, resource, nil)
 	endpoints_init(&h.a, harness_dial, h)
 	endpoints_init(&h.b, harness_dial, h)
 	endpoints_hub_connected(&h.a)
@@ -71,6 +73,7 @@ harness_stop :: proc(h: ^Harness) {
 	endpoints_abort_all(&h.a, contracts.APP_STREAM_REASON_HUB_DISCONNECTED)
 	endpoints_abort_all(&h.b, contracts.APP_STREAM_REASON_HUB_DISCONNECTED)
 	_ = wait_for(proc(h: ^Harness) -> bool {return endpoints_live_threads(&h.a) == 0 && endpoints_live_threads(&h.b) == 0}, h, 10 * time.Second)
+	relay_destroy(&h.relay)
 	heap := runtime.heap_allocator()
 	for item in h.to_a do delete(item.bytes, heap)
 	for item in h.to_b do delete(item.bytes, heap)
@@ -109,12 +112,12 @@ harness_accept :: proc(h: ^Harness) {
 }
 
 @(private = "file")
-harness_authorize :: proc(ctx: rawptr, origin_bridge, run_id, service: string, generation: i64) -> (string, int, string) {
+harness_authorize :: proc(ctx: rawptr, origin_bridge, run_id, service: string, generation: i64) -> (string, int, string, string) {
 	h := (^Harness)(ctx)
 	sync.atomic_add(&h.authorized, 1)
-	if h.refusal != "" do return "", 0, h.refusal
-	if origin_bridge != "A" || run_id != "run_one" || service != "api" do return "", 0, contracts.APP_STREAM_REASON_UNDECLARED_NEED
-	return "B", 1, ""
+	if h.refusal != "" do return "", 0, "test_owner", h.refusal
+	if origin_bridge != "A" || run_id != "run_one" || service != "api" do return "", 0, "test_owner", contracts.APP_STREAM_REASON_UNDECLARED_NEED
+	return "B", 1, "test_owner", ""
 }
 
 @(private = "file")

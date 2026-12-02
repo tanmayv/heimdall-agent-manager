@@ -348,9 +348,9 @@ Recorder :: struct {
 @(private = "file")
 recorder_relay :: proc(r: ^Relay, rec: ^Recorder) {
 	relay_init(r, rec,
-		proc(ctx: rawptr, origin, run_id, service: string, generation: i64) -> (string, int, string) {
+		proc(ctx: rawptr, origin, run_id, service: string, generation: i64) -> (string, int, string, string) {
 			rec := (^Recorder)(ctx)
-			return rec.target, 1, rec.refusal
+			return rec.target, 1, "test_owner", rec.refusal
 		},
 		proc(ctx: rawptr, bridge, text: string) -> bool {
 			rec := (^Recorder)(ctx)
