@@ -154,11 +154,15 @@ try {
   await transcript.getByText('A'.repeat(120), { exact: true }).waitFor();
   assert.ok(await transcript.evaluate(node => node.scrollWidth <= node.clientWidth), 'long preview wraps at phone width');
   await page.setViewportSize({ width: 1024, height: 700 });
+  // Waking and Ready can share one playback interval. Check that each reply
+  // begins playback relative to its own boundary, not the status cue count.
+  const playbackStarts = () => evaluate(() => window.fixture.activity.filter(event => event === 'desktop:playing=true').length);
+  const voiceReplyBaseline = await playbackStarts();
   await evaluate(() => window.fixture.finishBarge('Check the build status'));
   await transcript.getByText('Check the build status', { exact: true }).waitFor();
   await transcript.getByRole('status').getByText('Sent', { exact: true }).waitFor();
   await page.getByText('The build is green.', { exact: true }).first().waitFor();
-  await wait(count, ['desktop:playing=true', 3]);
+  await wait(count, ['desktop:playing=true', voiceReplyBaseline + 1]);
   await wait(() => {
     const canvas = document.querySelector('[data-debug-id="desktop-device"] [data-debug-id="voice-playback-waveform"]');
     const ctx = canvas?.getContext('2d');
@@ -178,9 +182,23 @@ try {
   assert.equal(stt.uplink.length, 11, 'ten 32 ms pre-roll frames plus one live frame, no idle uplink');
   assert.ok(stt.uplink.every(n => n === 1541), '24 kHz, 16-bit PCM and five-byte framing');
 
+  await q('voice-call-phase').getByText('Listening', { exact: true }).waitFor();
+  await evaluate(() => { window.fixture.startBarge(); window.fixture.partial('Book a'); });
+  await transcript.getByText('Book a', { exact: true }).waitFor();
+  await evaluate(() => window.fixture.partial(' table'));
+  await transcript.getByText('Book a table', { exact: true }).waitFor();
+  await evaluate(() => window.fixture.discardSpeech());
+  await transcript.getByText('Not sent: no speech', { exact: true }).waitFor();
+  await evaluate(() => { window.fixture.startBarge(); window.fixture.partial('A new utterance'); });
+  await transcript.getByText('A new utterance', { exact: true }).waitFor();
+  await evaluate(() => window.fixture.discardSpeech());
+  await transcript.getByText('Not sent: no speech', { exact: true }).waitFor();
+  assert.equal(await evaluate(() => window.fixture.transcripts.length), 1);
+
+  const typedReplyBaseline = await playbackStarts();
   await send('Check the logs too');
   await page.getByText('I will check the logs.', { exact: true }).first().waitFor();
-  await wait(count, ['desktop:playing=true', 4]);
+  await wait(count, ['desktop:playing=true', typedReplyBaseline + 1]);
   assert.equal(await evaluate(() => window.fixture.transcripts[1].voice.source), 'typed');
   await q('fixture-route-scout').click();
   await q('conversation-call-strip').waitFor({ state: 'hidden' });
@@ -195,19 +213,24 @@ try {
   assert.equal(await evaluate(() => window.fixture.activity.filter(v => v === 'desktop:capture.open').length), 1);
   assert.equal(await evaluate(() => window.fixture.activity.includes('desktop:capture.close')), false);
 
-  const marksBefore = await evaluate(() => window.fixture.activity.filter(event => event === 'desktop:playback.mark').length);
   await evaluate(() => window.fixture.longReply());
   await send('Give me a longer answer');
   await q('voice-call-phase').getByText('Speaking', { exact: true }).waitFor();
-  await wait(count, ['desktop:playback.mark', marksBefore + 1]);
+  await wait(() => window.fixture.heldPrefixDrained());
   // Acoustic onset ducks synchronously. Echo / filler alone never confirms interruption.
   const ducked = await evaluate(() => {
+    const cancelled = () => window.fixture.activity.includes('desktop:cancelAgent');
+    const before = cancelled();
     window.fixture.startBarge();
-    window.fixture.partial('You heard this');
-    window.fixture.partial('um');
-    return { ducking: window.fixture.ducks.at(-1), cancelled: window.fixture.activity.includes('desktop:cancelAgent') };
+    window.fixture.partial('You heard');
+    const prefix = cancelled();
+    window.fixture.partial(' this.');
+    const echo = cancelled();
+    window.fixture.partial(' um');
+    return { ducking: window.fixture.ducks.at(-1), before, prefix, echo, cancelled: cancelled() };
   });
-  assert.deepEqual(ducked, { ducking: true, cancelled: false });
+  assert.deepEqual(ducked, { ducking: true, before: false, prefix: false, echo: false, cancelled: false });
+  await transcript.waitFor({ state: 'hidden' });
   await evaluate(() => window.fixture.partial('You heard this. Stop and let me', 'snapshot'));
   await transcript.getByText('Stop and let me', { exact: true }).waitFor();
   assert.equal(await evaluate(() => window.fixture.activity.includes('desktop:cancelAgent')), false,
@@ -222,8 +245,14 @@ try {
   assert.equal(await evaluate(() => window.fixture.transcripts.length), 4);
   await evaluate(() => {
     window.fixture.startBarge();
-    window.fixture.partial('You heard this. Stop and let me continue');
+    window.fixture.partial('You heard');
+    window.fixture.partial(' this. Stop and let');
   });
+  await transcript.getByText('Stop and let', { exact: true }).waitFor();
+  await evaluate(() => {
+    window.fixture.partial(' me continue');
+  });
+  await transcript.getByText('Stop and let me continue', { exact: true }).waitFor();
   await wait(count, ['desktop:cancelAgent', 1]);
   await q('fixture-message-reply_4').locator('[data-debug-id=voice-message-unheard]').getByText('This tail was not heard.', { exact: true }).waitFor();
   await shot('interrupted-reply');

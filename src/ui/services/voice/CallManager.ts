@@ -91,6 +91,7 @@ const STATUS_TIMEOUT_MS = 8_000;
 const ACK_WINDOW = 64;
 const ECHO_TAIL_MS = 1500;
 const TRANSCRIPT_RESULT_MS = 5000;
+const MAX_NATIVE_HYPOTHESIS_CHARS = 4096;
 
 interface EchoOutput {
   sequence: number;
@@ -106,6 +107,7 @@ interface Utterance {
   count: number;
   finishing: boolean;
   discarded: boolean;
+  nativeHypothesis?: string | null;
   final?: string;
   language?: string;
   echoOutput: Map<number, string>;
@@ -1159,18 +1161,29 @@ export class CallManager {
         const speech = r.speech;
         if (speech && speech.id === event.utterance_id && !speech.discarded && speech.final === undefined &&
             typeof event.text === 'string') {
-          const text = this.cleanSpeech(r, speech, event.text);
+          const snapshot = event.stage === 'snapshot';
+          let raw = event.text;
+          if (!snapshot) {
+            // Native STT sends deltas, not replacements. Keep whitespace at
+            // the join and filter the whole hypothesis, including split echo.
+            const prior = speech.nativeHypothesis;
+            speech.nativeHypothesis = prior !== null && (prior?.length ?? 0) + raw.length <= MAX_NATIVE_HYPOTHESIS_CHARS
+              ? (prior ?? '') + raw : null;
+            raw = speech.nativeHypothesis ?? '';
+          }
+          const text = this.cleanSpeech(r, speech, raw);
           if (!speech.finishing && r.transcriptUtterance === speech.id) {
             // Replace the entire hypothesis, including when filtering removes it.
             this.view(r, { transcript: text ? { state: 'preview', text } : undefined });
           }
-          if (text && event.stage !== 'snapshot') this.confirm(r, speech);
+          if (text && !snapshot) this.confirm(r, speech);
         }
         break;
       }
       case 'transcript.final': {
         const speech = r.speech;
         if (speech && speech.id === event.utterance_id && !speech.discarded && typeof event.text === 'string') {
+          speech.nativeHypothesis = undefined;
           speech.final = this.cleanSpeech(r, speech, event.text);
           speech.echoOutput.clear();
           speech.legacyEcho = undefined;
