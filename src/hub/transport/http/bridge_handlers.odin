@@ -85,6 +85,7 @@ Bridge_Handlers :: struct {
 	// App streams between bridges (docs/app-runs.md): the relay table. nil: app_stream_* frames
 	// are refused like any unknown frame.
 	app_streams: ^appstream.Relay,
+	voice: ^Voice_Handlers,
 }
 
 // Wake_Stuck_Port raises the user alert for a Bridge's agent_wake_stuck report.
@@ -2831,6 +2832,8 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 			_ = write_ws_text_frame_locked(h, bridge_id, client, refusal)
 			delete(refusal)
 		}
+	case "voice_data", "voice_close":
+		voice_live_from_bridge(h.voice, bridge_id, connection_generation, text)
 	case "bot_delivery_report":
 		if h.bots != nil {
 			reply, parse_failed := bots.bots_on_report(h.bots, bridge_id, text)

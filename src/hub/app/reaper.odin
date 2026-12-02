@@ -105,6 +105,7 @@ reaper_loop :: proc(graph: ^App_Graph) {
 		time.sleep(time.Duration(interval) * time.Second)
 		reaper_with_scratch(graph, proc(graph: ^App_Graph) {
 			reaper_sweep_once(graph)
+			http.voice_calls_reap(&graph.voice_handlers)
 			attention_reconcile_maybe(graph)
 		})
 	}

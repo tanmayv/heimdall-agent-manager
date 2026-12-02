@@ -75,3 +75,61 @@ the request. When the bridge reports a stale or missing service before dialing,
 the Hub re-resolves and retries at most once if the endpoint tuple changed.
 The Hub records the last test status and metrics if the provider settings and
 secret version still match. Test audio and transcripts are not saved there.
+
+## Live calls
+
+Live calls require an enabled profile with an STT and a TTS provider, an ACP
+agent instance, and an authenticated user. They are process-local on the Hub.
+An in-progress call does not survive a Hub restart. No raw audio, interim
+transcript, or TTS text is persisted by the relay.
+
+`POST /api/v1/voice/sessions` acquires audio focus. Send
+`{"agent_instance_id":"inst_…","device_id":"browser-tab-id"}`. The device ID
+should remain stable across reloads of the same tab. The response identifies
+`session_id`, `epoch`, `device_id`, `agent_instance_id`, `state`, and
+`counters`. If another device or conversation holds focus, HTTP 409 returns the
+current focus in the same data shape. To move the same call, repeat the POST
+with `action: "move"` and the displayed `expected_session_id` and
+`expected_epoch`. Use `action: "replace"` with the same comparison fields to
+end it and call a different agent. A stale comparison never moves focus.
+
+Connect to `GET /api/v1/voice/sessions/{session_id}?device_id=…&epoch=…&ticket=…`
+with the normal short-lived user WebSocket ticket. Obtain a fresh ticket for
+each connection. A second WebSocket cannot attach concurrently with a live one.
+After a move, the previous socket receives `voice_device_revoked` before the
+new socket can relay audio. If its transport is still closing, retry the new
+attachment with a fresh ticket. Reconnect with the same session ID and epoch
+within two minutes after device loss. Route changes are not detach events.
+
+The Hub emits `voice_status` with `phase` (`waking`, `ready`, or `failed`),
+`agent`, `machine`, `provider`, `model`, and `error`. These are not chat
+messages. The Hub sends a `ping` every 20 seconds. Respond with
+`{"type":"pong"}`. Three missed heartbeats pause the call. Hang up explicitly
+with `{"type":"hangup"}`. The final state includes request/message counters.
+The call has a two-hour hard cap and uses the profile's silence hangup limit.
+
+The bridge emits `voice_codec` with `codec: "pcm16"` (raw mono 24 kHz
+little-endian) or `"ogg-opus"` (a container per utterance for remote file STT).
+Realtime STT always uses PCM. Open capture with
+`{"type":"speech.start","utterance_id":"u1"}`, send audio, then
+`speech.end` with the same ID (or `speech.discard`). Each binary packet is
+one stream byte (1 uplink, 2 downlink), four big-endian sequence bytes starting
+at zero per socket and per direction, then at most 4096 bytes of audio. Capture
+must stop before 60 seconds. Realtime STT opens on first speech and closes after
+20 seconds without speech.
+
+Only final, nonempty transcripts should be sealed and posted to the existing
+chat send route with `metadata.voice.source = "call"` and `utterance_id`.
+Typed call turns use `source = "typed"`. Replies stay on the normal sealed
+chat/assistant-stream path. Observe and decrypt the existing assistant output
+on the call device, and send `tts.text` with a `turn_id`, `text` (delta), and
+`final`. Never send reasoning, tools, or output from another conversation.
+The bridge filters speakable text, then emits `tts.segment`, PCM packets, and
+`tts.segment.end`. `tts.cancel` with the same `turn_id` stops active and
+prefetched speech. Discard local playback immediately and use the existing
+agent turn cancellation route for confirmed barge-in.
+
+The Hub routes `voice_open`, `voice_data`, and `voice_close` on existing
+authenticated bridge connections. Audio frames on that hop use base64. The
+relay binds each attachment to its bridge connection generation and bounds
+both queues. Slow or disconnected consumers cannot accumulate unlimited audio.

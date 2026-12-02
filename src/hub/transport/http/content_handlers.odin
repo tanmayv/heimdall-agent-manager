@@ -4,6 +4,8 @@ import "core:fmt"
 import "core:encoding/json"
 import "core:strconv"
 import "core:strings"
+import "core:time"
+import voice_calls "odin_test:hub/service/voice"
 import internal_b64 "core:encoding/base64"
 
 import contracts "odin_test:contracts"
@@ -16,7 +18,8 @@ import events "odin_test:hub/service/events"
 import jsonx "odin_test:lib/jsonx"
 import vault "odin_test:lib/vault"
 
-Content_Handlers :: struct { auth: ^auth_service.Auth_Service, agents: ^agent_service.Agent_Service, content: ^content_service.Content_Service, event_bus: ^events.User_Event_Bus, agent_writes: ^iface.Agent_Write_Repository, write_policy: Conversation_Write_Policy }
+Content_Handlers :: struct {
+    voice_calls: ^Voice_Handlers, auth: ^auth_service.Auth_Service, agents: ^agent_service.Agent_Service, content: ^content_service.Content_Service, event_bus: ^events.User_Event_Bus, agent_writes: ^iface.Agent_Write_Repository, write_policy: Conversation_Write_Policy }
 
 list_memories_handler :: proc(ctx:rawptr, req:Request)->Response{
 	h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth(h.auth,req); if !ok do return resp
@@ -223,7 +226,10 @@ send_chat_message_handler :: proc(ctx: rawptr, req: Request) -> Response {
         if !ok do return respond_error(err, req.request_id)
     }
     if err.code != .None do return respond_error(err, req.request_id)
-    if created do publish_user_message_created(h, auth, cid, m)
+    if created {
+        publish_user_message_created(h, auth, cid, m)
+        if h.voice_calls != nil && metadata != "" do voice_calls.call_count_message(&h.voice_calls.live.calls, auth.user_id, cid, time.now())
+    }
     b := strings.builder_make(allocator=context.temp_allocator)
     write_message_json(&b, m, h.content)
     write_message_delivery_json(&b, delivery)

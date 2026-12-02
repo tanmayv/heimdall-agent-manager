@@ -310,9 +310,9 @@ start :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id
 // Manual start is a relaunch when a child already exists. The Bridge holds
 // its per-instance lock across closing the old child and spawning the new
 // one. Release the Hub lifecycle lock before waiting: start-success needs it.
-start_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+start_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil, relaunch := true) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
-	ticket, begin_err := start_begin(service, auth, instance_id, {if_live = .Relaunch, reason = reason, guard = guard, guard_ctx = guard_ctx})
+	ticket, begin_err := start_begin(service, auth, instance_id, {if_live = .Relaunch if relaunch else .Refuse, reason = reason, guard = guard, guard_ctx = guard_ctx})
 	dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	if begin_err.code != .None do return {}, false, begin_err
 	defer start_ticket_destroy(&ticket)
