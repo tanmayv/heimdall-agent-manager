@@ -194,3 +194,26 @@ test_speech_filter_keeps_quoted_fences_private_across_batches :: proc(t: ^testin
 	testing.expect_value(t, filter_lines(&filter, "```md\n> ```"), "")
 	testing.expect_value(t, filter_lines(&filter, "unquoted_code_stays_hidden\n```\nDone."), "Done.")
 }
+
+@(test)
+test_speech_filter_list_fences_and_quoted_indentation_across_batches :: proc(t: ^testing.T) {
+	filter: Speakable_Filter
+	testing.expect_value(t, filter_lines(&filter, "Before.\n- ~~~odin"), "Before.")
+	testing.expect_value(t, filter_lines(&filter, "  private_list_code()"), "")
+	testing.expect_value(t, filter_lines(&filter, "  ~~~\nAfter."), "After.")
+
+	filter = {}
+	testing.expect_value(t, filter_lines(&filter, "> Quoted prose.\n>     quoted_code()"), "Quoted prose.")
+	testing.expect_value(t, filter_lines(&filter, ">     more_quoted_code()\n> Still quoted.\nOutside."), "Still quoted. Outside.")
+
+	testing.expect_value(t, filter_lines(&filter, "> 12. A list explanation."), "A list explanation.")
+	testing.expect_value(t, filter_lines(&filter, ">     ```text\n>     private_child_code"), "")
+	testing.expect_value(t, filter_lines(&filter, ">     ```\n>     Back in the list.\n> Back in the quote."), "Back in the list. Back in the quote.")
+
+	testing.expect_value(t, filter_lines(&filter, "1. ```md\n   - not a nested list"), "")
+	testing.expect_value(t, filter_lines(&filter, "Another paragraph, outside the list."), "Another paragraph, outside the list.")
+
+	testing.expect_value(t, filter_lines(&filter, "- > ```text"), "")
+	testing.expect_value(t, filter_lines(&filter, "  > inside_both_containers\n  > ```\n  List prose.\nAfter the list."), "List prose. After the list.")
+	testing.expect_value(t, filter_lines(&filter, "-     indented_list_code\nAfter the indented block."), "After the indented block.")
+}

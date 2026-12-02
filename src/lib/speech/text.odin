@@ -32,8 +32,12 @@ Speakable_Source :: enum { Assistant, Tool }
 // expose code in a subsequent batch. Pass complete Markdown lines; a final
 // unterminated line is allowed at end of turn.
 Speakable_Filter :: struct {
+	// A zero-width prefix is a quote. A positive width is the number
+	// of indentation columns a continuation owes to that list item.
+	containers: [32]int,
+	container_count: int,
 	fence: byte,
-	fence_len, fence_quote_depth, list_count: int,
+	fence_len, list_count: int,
 	omitted: bool,
 }
 
@@ -42,42 +46,74 @@ filter_lines :: proc(state: ^Speakable_Filter, text: string, source: Speakable_S
 	out := strings.builder_make(context.temp_allocator)
 	rest := text
 	for line in strings.split_iterator(&rest, "\n") {
-		s := strings.trim_space(line)
-		quote_depth := 0
-		for len(s) > 0 && s[0] == '>' {
-			quote_depth += 1
-			s = strings.trim_space(s[1:])
+		body := line
+		matched := 0
+		in_list := false
+		for width in state.containers[:state.container_count] {
+			rest: string
+			ok: bool
+			if width == 0 {
+				rest, ok = quote_prefix(body)
+			} else {
+				rest, ok = remove_indent(body, width)
+				// A blank line needs no list padding. An enclosing quote
+				// is still checked in order, including any nested quote.
+				if !ok && strings.trim_space(body) == "" do rest, ok = "", true
+				in_list = in_list || ok
+			}
+			if !ok do break
+			body = rest
+			matched += 1
 		}
-		// A fence is scoped to its quote. Nested quote markers must not
-		// masquerade as the closing fence of an outer code block.
-		if state.fence != 0 && quote_depth < state.fence_quote_depth do state.fence = 0
-		if len(s) >= 3 && (s[0] == '`' || s[0] == '~') {
+		if matched != state.container_count {
+			state.container_count = matched
+			state.fence = 0 // this line left the fence's opening container
+		}
+
+		new_item := false
+		if state.fence == 0 {
+			for {
+				rest, quoted := quote_prefix(body)
+				width := 0
+				if !quoted {
+					rest, width = list_prefix(body)
+					if width == 0 do break
+				}
+				if state.container_count == len(state.containers) {
+					state.omitted = true
+					body = ""
+					break
+				}
+				state.containers[state.container_count] = width
+				state.container_count += 1
+				body = rest
+				if width > 0 do in_list, new_item = true, true
+			}
+		}
+		if new_item {
+			state.list_count += 1
+		} else if !in_list && strings.trim_space(body) != "" {
+			state.list_count = 0
+		}
+
+		_, indent := markdown_indent(body)
+		s := strings.trim_space(body)
+		if indent < 4 && len(s) >= 3 && (s[0] == '`' || s[0] == '~') {
 			n := marker_count(s, s[0])
 			if n >= 3 {
 				if state.fence == 0 {
-					state.fence, state.fence_len, state.fence_quote_depth = s[0], n, quote_depth
+					state.fence, state.fence_len = s[0], n
 					state.omitted = true
-				} else if quote_depth == state.fence_quote_depth && state.fence == s[0] && n >= state.fence_len && strings.trim_space(s[n:]) == "" {
+				} else if state.fence == s[0] && n >= state.fence_len && strings.trim_space(s[n:]) == "" {
 					state.fence = 0
 				}
 				continue
 			}
 		}
-		if state.fence != 0 do continue
-		if strings.has_prefix(line, "    ") || strings.has_prefix(line, "\t") {
+		if state.fence != 0 || s == "" do continue
+		if indent >= 4 || in_list && state.list_count > 3 {
 			state.omitted = true
 			continue
-		}
-		if s == "" do continue
-		if body, list := list_item(s); list {
-			state.list_count += 1
-			if state.list_count > 3 {
-				state.omitted = true
-				continue
-			}
-			s = body
-		} else {
-			state.list_count = 0
 		}
 		s = strings.trim_space(strings.trim_left(s, "#"))
 		if strings.has_prefix(s, "|") {
@@ -148,12 +184,65 @@ marker_count :: proc(s: string, marker: byte) -> int {
 }
 
 @(private)
-list_item :: proc(line: string) -> (string, bool) {
-	if len(line) > 2 && (line[0] == '-' || line[0] == '*' || line[0] == '+') && line[1] == ' ' do return strings.trim_space(line[2:]), true
-	n := 0
-	for n < len(line) && line[n] >= '0' && line[n] <= '9' do n += 1
-	if n > 0 && n+1 < len(line) && (line[n] == '.' || line[n] == ')') && line[n+1] == ' ' do return strings.trim_space(line[n+2:]), true
-	return line, false
+markdown_indent :: proc(line: string, start_column := 0) -> (bytes, columns: int) {
+	for bytes < len(line) {
+		switch line[bytes] {
+		case ' ': columns += 1
+		case '\t': columns += 4 - (start_column + columns)%4
+		case: return
+		}
+		bytes += 1
+	}
+	return
+}
+
+@(private)
+remove_indent :: proc(line: string, width: int, start_column := 0) -> (string, bool) {
+	i, columns := 0, 0
+	for columns < width && i < len(line) {
+		switch line[i] {
+		case ' ': columns += 1
+		case '\t': columns += 4 - (start_column + columns)%4
+		case: return line, false
+		}
+		i += 1
+	}
+	if columns < width do return line, false
+	if columns == width do return line[i:], true
+	padding := strings.repeat(" ", columns-width, context.temp_allocator)
+	return strings.concatenate({padding, line[i:]}, context.temp_allocator), true
+}
+
+@(private)
+quote_prefix :: proc(line: string) -> (string, bool) {
+	i, indent := markdown_indent(line)
+	if indent >= 4 || i == len(line) || line[i] != '>' do return line, false
+	body := line[i+1:]
+	// The quote owns only one optional padding column, not every space
+	// before the text. Four remaining columns still make a code block.
+	if rest, ok := remove_indent(body, 1, indent+1); ok do return rest, true
+	return body, true
+}
+
+@(private)
+list_prefix :: proc(line: string) -> (string, int) {
+	i, indent := markdown_indent(line)
+	if indent >= 4 || i == len(line) do return line, 0
+	start := i
+	switch line[i] {
+	case '-', '*', '+': i += 1
+	case:
+		for i < len(line) && line[i] >= '0' && line[i] <= '9' do i += 1
+		if i == start || i-start > 9 || i == len(line) || (line[i] != '.' && line[i] != ')') do return line, 0
+		i += 1
+	}
+	marker_end := indent + i-start
+	if i == len(line) do return "", marker_end+1
+	_, padding := markdown_indent(line[i:], marker_end)
+	if padding == 0 do return line, 0
+	if padding > 4 do padding = 1
+	body, _ := remove_indent(line[i:], padding, marker_end)
+	return body, marker_end+padding
 }
 
 // Extract complete sentences, leaving a trailing incomplete sentence unless
