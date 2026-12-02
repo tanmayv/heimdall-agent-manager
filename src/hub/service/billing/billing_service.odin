@@ -23,6 +23,10 @@ Service :: struct {
 	plan_change_ctx: rawptr,
 	on_entitlements: proc(ctx: rawptr, user_id: string, entitlements: domain.User_Entitlements) -> domain.Domain_Error,
 	on_plan_change: proc(ctx: rawptr) -> domain.Domain_Error,
+	// Called after every invalidate_entitlements with the same user_id ("" = all):
+	// budget accounts drop their cached quotas so a change applies at once.
+	quotas_invalidated_ctx: rawptr,
+	on_quotas_invalidated: proc(ctx: rawptr, user_id: string),
 	entitlements_mutex: sync.Mutex,
 	entitlements_cache: map[string]Entitlement_Cache_Entry,
 	repo: ^iface.Billing_Repository,

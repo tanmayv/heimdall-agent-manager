@@ -183,6 +183,8 @@ COMMIT;
 
 Raw SQL changes become effective at the next entitlement cache miss (within 30 seconds on a subsequent request), or immediately on the next authenticated `GET /api/v1/account/billing`. Application code that writes overrides must call `invalidate_entitlements(service, user_id)` after the write. Entitlement refresh also reconciles disabled bridges; do not manually edit `plan_disabled_at`. Set an override column to `NULL` to resume catalog defaults. Add custom catalog rows and corresponding approved price mappings to support additional plans. A custom agreement without Paddle can use an arbitrary catalog plan with account billing status `custom`. An authenticated admin workflow, full audit history, override expiry, multiple price/billing interval offers, periodic reconciliation, and a durable asynchronous webhook queue remain follow-up work.
 
+Per-owner rate, socket and relay quotas (event sockets, request rates, relay bandwidth) are rows in `plan_quotas` and `account_quota_overrides`, resolved with the same cache; see [budgets.md](budgets.md).
+
 ## Verification
 
 Tests cover database restart persistence, owner isolation, custom plan parameters, explicit zero/false overrides, stale/duplicate events, rejected prices with rollback, grace expiry, account-bound checkout/portal logic, raw-byte signatures and microsecond event ordering, checkout URL validation and redirect, and portal URL validation.

@@ -4,6 +4,8 @@ import "core:net"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
+import budgets "odin_test:hub/service/budgets"
+import budget "odin_test:lib/budget"
 
 Handler_Proc :: proc(ctx: rawptr, req: Request) -> Response
 Upgrade_Handler_Proc :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket)
@@ -27,6 +29,9 @@ Route :: struct {
 	path:    string,
 	ctx:     rawptr,
 	handler: Handler_Proc,
+	// Which bucket a request is charged to (budget_routes.odin); assigned at
+	// router_add from the method unless the override table names the route.
+	budget_class: budget.Route_Class,
 }
 
 Upgrade_Route :: struct {
@@ -38,11 +43,15 @@ Upgrade_Route :: struct {
 	// raw=true: dispatched for ALL request methods — use for raw-socket handlers that
 	// must also handle plain HTTP (e.g. the preview tunnel proxy).
 	raw:     bool,
+	// The budget resource that admits this socket or tunnel (budget_routes.odin).
+	budget_resource: string,
 }
 
 Router :: struct {
 	routes: [dynamic]Route,
 	upgrade_routes: [dynamic]Upgrade_Route,
+	// Per-owner budgets; nil disables metering (isolated tests).
+	budgets: ^budgets.Catalog,
 }
 
 new_router :: proc() -> Router {
@@ -60,18 +69,18 @@ router_free :: proc(router: ^Router) {
 }
 
 router_add :: proc(router: ^Router, method, path: string, ctx: rawptr, handler: Handler_Proc) {
-	append(&router.routes, Route{method = strings.clone(method), path = strings.clone(path), ctx = ctx, handler = handler})
+	append(&router.routes, Route{method = strings.clone(method), path = strings.clone(path), ctx = ctx, handler = handler, budget_class = route_budget_class(method, path)})
 }
 
 router_add_upgrade :: proc(router: ^Router, method, path: string, ctx: rawptr, handler: Upgrade_Handler_Proc) {
-	append(&router.upgrade_routes, Upgrade_Route{method = strings.clone(method), path = strings.clone(path), ctx = ctx, handler = handler, raw = false})
+	append(&router.upgrade_routes, Upgrade_Route{method = strings.clone(method), path = strings.clone(path), ctx = ctx, handler = handler, raw = false, budget_resource = upgrade_route_budget_resource(method, path)})
 }
 
 // router_add_raw_upgrade registers a raw-socket route that is dispatched for ALL request
 // methods, not just WebSocket upgrades.  Use this when the handler must serve plain HTTP
 // requests as well as (future) WS upgrades on the same path.
 router_add_raw_upgrade :: proc(router: ^Router, method, path: string, ctx: rawptr, handler: Upgrade_Handler_Proc) {
-	append(&router.upgrade_routes, Upgrade_Route{method = strings.clone(method), path = strings.clone(path), ctx = ctx, handler = handler, raw = true})
+	append(&router.upgrade_routes, Upgrade_Route{method = strings.clone(method), path = strings.clone(path), ctx = ctx, handler = handler, raw = true, budget_resource = upgrade_route_budget_resource(method, path)})
 }
 
 route_matches :: proc(pattern, path: string) -> bool {
@@ -102,7 +111,11 @@ router_dispatch_upgrade :: proc(router: ^Router, req: Request, client: net.TCP_S
 router_dispatch_upgrade_safe :: proc(router: ^Router, req: Request, client: net.TCP_Socket) -> bool {
 	if router == nil || !strings.has_prefix(req.path, contracts.API_V1_BASE_PATH) do return false
 	for route in router.upgrade_routes {
-		if !route.raw && (route.method == req.method || route.method == "ANY") && route.handler != nil && route_matches(route.path, req.path) { route.handler(route.ctx, req, client); return true }
+		if !route.raw && (route.method == req.method || route.method == "ANY") && route.handler != nil && route_matches(route.path, req.path) {
+			if !budget_upgrade_matched(router, route, req, client) do return true
+			route.handler(route.ctx, req, client)
+			return true
+		}
 	}
 	return false
 }
@@ -116,7 +129,11 @@ router_dispatch_raw_upgrade :: proc(router: ^Router, req: Request, client: net.T
 router_dispatch_raw_upgrade_safe :: proc(router: ^Router, req: Request, client: net.TCP_Socket) -> bool {
 	if router == nil || !strings.has_prefix(req.path, contracts.API_V1_BASE_PATH) do return false
 	for route in router.upgrade_routes {
-		if route.raw && (route.method == req.method || route.method == "ANY") && route.handler != nil && route_matches(route.path, req.path) { route.handler(route.ctx, req, client); return true }
+		if route.raw && (route.method == req.method || route.method == "ANY") && route.handler != nil && route_matches(route.path, req.path) {
+			if !budget_upgrade_matched(router, route, req, client) do return true
+			route.handler(route.ctx, req, client)
+			return true
+		}
 	}
 	return false
 }
@@ -156,13 +173,16 @@ router_dispatch_matched_safe :: proc(router: ^Router, req: Request) -> (Response
 	// convenience. The two upgrade dispatchers above keep their own
 	// unconditional /api/v1 gate regardless.
 	if !strings.has_prefix(req.path, contracts.API_V1_BASE_PATH) && !(req.method == "GET" && mcp_discovery_path(req.path)) {
+		budget.scope_set_class(.Unset, ROUTE_UNMATCHED)
 		return respond_error(domain.domain_error(.Not_Found, "route not found"), req.request_id), ROUTE_UNMATCHED
 	}
 	for route in router.routes {
 		if (route.method == req.method || route.method == "ANY") && route.handler != nil && route_matches(route.path, req.path) {
+			if ok, refusal := budget_route_matched(router.budgets, route.budget_class, route.path, req.request_id); !ok do return refusal, route.path
 			return route.handler(route.ctx, req), route.path
 		}
 	}
+	budget.scope_set_class(.Unset, ROUTE_UNMATCHED)
 	return respond_error(domain.domain_error(.Not_Found, "route not found"), req.request_id), ROUTE_UNMATCHED
 }
 
@@ -179,4 +199,12 @@ router_add_secure_forms :: proc(router: ^Router, h: ^Bridge_Handlers) {
 	router_add(router, "GET", contracts.SECURE_FORM_API_PATH + "/*", h, secure_form_http_handler)
 	router_add(router, "POST", contracts.SECURE_FORM_API_PATH + "/*/submit", h, secure_form_http_handler)
 	router_add(router, "POST", contracts.SECURE_FORM_API_PATH + "/*/decline", h, secure_form_http_handler)
+}
+
+// budget_upgrade_matched records the matched upgrade or raw route on the scope
+// and refuses an IP in debt with a plain 429 before the handler takes the socket.
+budget_upgrade_matched :: proc(router: ^Router, route: Upgrade_Route, req: Request, client: net.TCP_Socket) -> bool {
+	ok, refusal := budget_route_matched(router.budgets, route_budget_class(route.method, route.path), route.path, req.request_id)
+	if !ok do write_http_response(client, refusal)
+	return ok
 }

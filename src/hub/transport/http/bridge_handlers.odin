@@ -161,8 +161,9 @@ bridge_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	auth_ctx: contracts.Auth_Context
 	if token, has_bearer := bearer_token(req); has_bearer {
 		if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-		bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-		if !bridge_ok do return respond_error(bridge_err, req.request_id)
+		_ = token
+		bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+		if !bridge_ok do return refusal
 		if bridge_auth.bridge_id != bridge_id do return respond_error(domain.domain_error(.Not_Found, "bridge not found"), req.request_id)
 		auth_ctx = bridge_auth
 	} else {
@@ -3054,10 +3055,8 @@ bridge_ws_handler :: proc(ctx: rawptr, req: Request) -> Response {
 bridge_instance_bootstrap_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	// Manifest-only path: the legacy bundle response has been removed (HUB-4).
 	// The bridge always fetches the manifest and resolves fragment/skill blobs
 	// via per-hash GETs; per-instance data is injected by the bridge locally.
@@ -3070,10 +3069,8 @@ bridge_instance_bootstrap_handler :: proc(ctx: rawptr, req: Request) -> Response
 bridge_instance_start_begin_handler :: proc(ctx: rawptr, req: Request) -> Response {
  h := (^Bridge_Handlers)(ctx)
  if rejected, resp := reject_query_or_body_token(req); rejected do return resp
- token, token_ok := bearer_token(req)
- if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
- bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
- if !bridge_ok do return respond_error(bridge_err, req.request_id)
+ bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+ if !bridge_ok do return refusal
  launch, count, reused, ok, err := agent_service.start_begin_for_bridge(h.agents, domain.User_ID(bridge_auth.user_id), bridge_auth.bridge_id, path_part(req.path,5), json_string(req.body,"ref"))
  if !ok do return respond_error(err, req.request_id)
  defer delete(launch)
@@ -3091,10 +3088,8 @@ bridge_instance_start_begin_handler :: proc(ctx: rawptr, req: Request) -> Respon
 bridge_agent_manifest_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	// /api/v1/bridge/agents/{agent_id}/bootstrap-manifest -> agent_id at index 5.
 	agent_id := path_part(req.path, 5)
 	role := query_value(req.query, "role")
@@ -3145,10 +3140,8 @@ etag_unquote :: proc(value: string) -> string {
 bridge_blobs_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	_, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	_, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	result := agent_service.resolve_blobs_json(h.agents, req.body)
 	return respond_success(result, req.request_id, auth_ctx_server_time(req))
 }
@@ -3160,10 +3153,8 @@ bridge_blobs_handler :: proc(ctx: rawptr, req: Request) -> Response {
 bridge_blob_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	_, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	_, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	// /api/v1/bridge/blobs/{hash} -> hash at index 5. Hashes are url-encoded
 	// ("sha256%3A..") since they contain a colon; decode before lookup.
 	hash := query_component_decode(path_part(req.path, 5))
@@ -3201,10 +3192,8 @@ revoke_bridge_handler :: proc(ctx: rawptr, req: Request) -> Response {
 // exactly one bridge, so there is no id in the path to confuse.
 bridge_self_revoke_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	return bridge_revoke_respond(h, bridge_auth, bridge_auth.bridge_id, req)
 }
 

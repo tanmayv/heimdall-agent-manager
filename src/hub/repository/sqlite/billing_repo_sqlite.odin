@@ -87,7 +87,8 @@ new_billing_repository :: proc(impl: ^Billing_Repo_SQLite, path, environment, ho
 		close_billing_repository(impl); return {}, billing_error()
 	}
 	return iface.Billing_Repository{ctx = impl, get_account = billing_get_account, list_plans = billing_list_plans,
-		reserve_checkout = billing_reserve_checkout, finish_checkout = billing_finish_checkout, apply_event = billing_apply_event}, {}
+		reserve_checkout = billing_reserve_checkout, finish_checkout = billing_finish_checkout, apply_event = billing_apply_event,
+		list_quota_rows = billing_list_quota_rows}, {}
 }
 
 close_billing_repository :: proc(impl: ^Billing_Repo_SQLite) {
@@ -161,6 +162,28 @@ billing_list_plans :: proc(ctx: rawptr) -> ([]domain.Billing_Plan, domain.Domain
 		append(&plans, domain.Billing_Plan{plan_id = column_text(stmt, 0), plan_label = column_text(stmt, 1), price_id = column_text(stmt, 2), entitlements = {max_bridges = int_v(column_text_unowned(stmt, 3)), terminal_streaming_enabled = column_text_unowned(stmt, 4) == "1", terminal_input_enabled = column_text_unowned(stmt, 5) == "1", max_concurrent_streams = int_v(column_text_unowned(stmt, 6)), shells_enabled = column_text_unowned(stmt, 7) == "1", whatsapp_enabled = column_text_unowned(stmt, 8) == "1"}})
 	}
 	return plans[:], {}
+}
+
+// One statement, one snapshot, on the read-only connection (never the main DB lock).
+BILLING_LIST_QUOTA_ROWS_SQL :: `SELECT 2, resource, value_json FROM account_quota_overrides WHERE user_id = ?1
+	UNION ALL SELECT CASE WHEN plan_id = '*' THEN 0 ELSE 1 END, resource, value_json FROM plan_quotas
+		WHERE plan_id = '*' OR (?2 != '' AND plan_id = ?2)
+	ORDER BY 1, 2;`
+
+billing_list_quota_rows :: proc(ctx: rawptr, user_id, plan_id: string) -> ([]domain.Quota_Row, domain.Domain_Error) {
+	impl := (^Billing_Repo_SQLite)(ctx)
+	lock_tok := dbt.timed_lock(&impl.read_mutex, .Billing); defer dbt.timed_unlock(&impl.read_mutex, .Billing, lock_tok)
+	stmt := billing_prepare_on(&impl.read_conn, BILLING_LIST_QUOTA_ROWS_SQL, {user_id, plan_id})
+	if stmt == nil do return nil, billing_error()
+	defer sqlite3_finalize(stmt)
+	rows := make([dynamic]domain.Quota_Row, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, billing_error()
+		append(&rows, domain.Quota_Row{source = domain.Quota_Source(int_v(column_text_unowned(stmt, 0))), resource = column_text(stmt, 1), value_json = column_text(stmt, 2)})
+	}
+	return rows[:], {}
 }
 
 billing_reserve_checkout :: proc(ctx: rawptr, checkout: domain.Billing_Checkout, now: string) -> (domain.Billing_Checkout, bool, domain.Domain_Error) {

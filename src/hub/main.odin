@@ -628,6 +628,13 @@ apply_action_filter_env :: proc(config:^app.Hub_Config) {
    os.exit(2)
   }
  }
+ if raw:=os.get_env_alloc("HEIMDALL_BUDGETS_JSON",context.temp_allocator);raw!="" {
+  if ok,message:=app.validate_budgets_json(raw);!ok {
+   fmt.eprintln("HEIMDALL_BUDGETS_JSON", message)
+   os.exit(2)
+  }
+  config.budgets_json=strings.clone(raw)
+ }
  if raw:=os.get_env_alloc("HEIMDALL_WEBHOOK_LIMITS_JSON",context.temp_allocator);raw!="" {
   if !app.apply_webhook_limits_json(config,raw) {
    fmt.eprintln("HEIMDALL_WEBHOOK_LIMITS_JSON contains invalid webhook limits")

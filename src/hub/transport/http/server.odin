@@ -113,8 +113,14 @@ handle_client :: proc(client: net.TCP_Socket, source: net.Endpoint, router: ^Rou
 	// OPTIONS and every router path so no Hub API can ever be reached by Host.
 	// So is every app host. All of them are dispatched here, also those no app has.
 	host := header_value(headers, "Host")
+	// Budget scope (Q0 3.1 stage 1): opened on every dispatch path below and
+	// closed when this request ends; the auth helpers charge the owner into it.
+	budgets := router.budgets if router != nil else nil
 	if label, is_app_host := domain.app_host_match(config.app_hosts, host); is_app_host {
 		context.allocator = heap
+		budget_request_begin(budgets, req_obj, long_lived = true)
+		defer budget_request_end(budgets)
+		if !budget_pre_router(budgets, BUDGET_ROUTE_APP_HOST, req_obj, client) do return
 		app_gateway_handler(config.app_gateway, req_obj, client, label)
 		return
 	}
@@ -126,6 +132,9 @@ handle_client :: proc(client: net.TCP_Socket, source: net.Endpoint, router: ^Rou
 	}
 	if config.preview_origin != "" && preview_origin_host_matches(host, config.preview_origin) {
 		context.allocator = heap
+		budget_request_begin(budgets, req_obj, long_lived = true)
+		defer budget_request_end(budgets)
+		if !budget_pre_router(budgets, BUDGET_ROUTE_PREVIEW_ORIGIN, req_obj, client) do return
 		if config.preview_handler != nil do config.preview_handler(config.preview_ctx, req_obj, client)
 		return
 	}
@@ -148,7 +157,7 @@ handle_client :: proc(client: net.TCP_Socket, source: net.Endpoint, router: ^Rou
 		// (the registry / event-bus / ticket stores clone what they retain, so the
 		// small parse-time arena is safe to free at disconnect).
 		context.allocator = heap
-		if router_dispatch_upgrade(router, req_obj, client) do return
+		if router_dispatch_long_lived(router, req_obj, client, .Upgrade) do return
 	}
 	// Raw-socket routes (raw=true in the router) handle ALL request methods — they must
 	// also serve plain HTTP GET/POST, not just WebSocket upgrades.  Set context.allocator
@@ -156,7 +165,7 @@ handle_client :: proc(client: net.TCP_Socket, source: net.Endpoint, router: ^Rou
 	// per-chunk allocations that must outlive the per-request arena.  Explicitly restore
 	// req_allocator afterwards so normal router_dispatch runs on the arena as designed.
 	context.allocator = heap
-	if router_dispatch_raw_upgrade(router, req_obj, client) do return
+	if router_dispatch_long_lived(router, req_obj, client, .Raw) do return
 	context.allocator = req_allocator
 	// HTTP metrics cover ONLY this plain-dispatch path: the timer starts after the
 	// request was fully read and the upgrade/raw paths above have been ruled out,
@@ -165,7 +174,7 @@ handle_client :: proc(client: net.TCP_Socket, source: net.Endpoint, router: ^Rou
 	defer metrics.gauge_dec(http_metrics.in_flight)
 	dbt.scope_begin(.Http)
 	started := time.tick_now()
-	resp, route := router_dispatch_matched(router, req_obj)
+	resp, route := router_dispatch_metered(router, req_obj)
 	elapsed := time.tick_since(started)
 	http_metrics_observe(route, method, resp.status, elapsed)
 	http_request_db_observe(route, method, resp.status, elapsed, req_obj.request_id)
