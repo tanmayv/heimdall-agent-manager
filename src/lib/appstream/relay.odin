@@ -246,8 +246,8 @@ relay_open :: proc(r: ^Relay, origin_bridge: string, origin_connection: int, fra
 		usage := r.runs[frame.run_id]
 		window = min(r.window, (r.run_in_flight - usage.reserved) / 2)
 		// Leave a minimum window for each remaining slot when the run's byte budget can
-		// support that many streams. Early transfers can borrow spare credit but cannot
-		// exhaust the byte cap and bar smaller or latency-sensitive later transfers.
+		// support that many streams. The normal-sized windows cannot exhaust the byte
+		// cap and bar smaller or latency-sensitive later transfers.
 		floor := contracts.APP_STREAM_MIN_WINDOW_BYTES
 		if r.run_streams > 0 && r.run_in_flight / 2 / r.run_streams >= floor {
 			later := max(0, r.run_streams - usage.streams - 1) * floor

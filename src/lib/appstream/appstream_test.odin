@@ -387,6 +387,8 @@ test_app_stream_max_window_leaves_credit_for_all_slots :: proc(t: ^testing.T) {
 		delete(r.runs)
 	}
 	first := 0
+	bench_min_window := contracts.APP_STREAM_WINDOW_BYTES
+	previous_reserved := 0
 	for i in 1 ..= contracts.APP_STREAM_MAX_PER_RUN {
 		open := contracts.app_stream_control_encode({
 			type = contracts.APP_STREAM_OPEN_FRAME,
@@ -398,10 +400,15 @@ test_app_stream_max_window_leaves_credit_for_all_slots :: proc(t: ^testing.T) {
 		testing.expect(t, relay_handle_text(&r, "A", 1, open))
 		usage := relay_run_usage(&r, "run_one")
 		if i == 1 do first = usage.reserved
+		// The real 100-connection workload must not favor early opens. Check the
+		// actual incremental reservation, not merely whether the opens succeed.
+		if i <= 100 do bench_min_window = min(bench_min_window, (usage.reserved - previous_reserved) / 2)
+		previous_reserved = usage.reserved
 		testing.expect_value(t, usage.streams, i)
 		testing.expect(t, usage.reserved <= contracts.APP_STREAM_RUN_IN_FLIGHT_BYTES)
 	}
 	testing.expect_value(t, first, 2 * contracts.APP_STREAM_WINDOW_BYTES)
+	testing.expect_value(t, bench_min_window, 256 * 1024)
 	testing.expect_value(t, relay_stats(&r).refused, 0)
 }
 

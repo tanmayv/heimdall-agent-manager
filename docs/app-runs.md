@@ -132,13 +132,14 @@ keeps no buffer for a stream; it forwards and counts.
   process of the run whose session is that generation (`stale_generation` otherwise, so a restart between the Hub's
   check and the dial never reaches the successor), on loopback, on the port its own session records; the Hub never
   names a port (`service_gone`, `connect_failed`).
-- **Flow control.** Each direction has a credit window of up to 512 KiB. A sender sends only within the credit the other
+- **Flow control.** Each direction has a credit window of up to 256 KiB. A sender sends only within the credit the other
   end granted; the receiver grants it back once the bytes are written to its local socket. The Hub checks every data
   frame against the window and closes a stream that exceeds it (`window_exceeded`); so does a bridge. A slow reader
   therefore holds at most one window in its bridge and at most one window in flight at the Hub, per direction.
 - **Caps per run.** At most 256 open streams (`run_streams_cap`) and 64 MiB of granted windows
   across both directions (`run_bytes_cap`). The Hub keeps 16 KiB per direction available for each unused stream
-  slot, so larger windows on early streams cannot exhaust the budget for later streams. An open the Hub does not
+  slot. At the default caps the first 119 concurrent streams in a fresh run get 256 KiB per direction, and the
+  remaining slots can still open with smaller windows. An open the Hub does not
   answer within 3 s ends with `open_timeout` and resets the program's connection (see "When the Hub is away" below).
 - **Closing.** A finished direction is a half close: the other side's answer still arrives. A refused or failed
   stream resets the program's connection (it sees a reset, not a clean end), with the reason in the bridge's log.
@@ -159,24 +160,27 @@ keeps no buffer for a stream; it forwards and counts.
 
 ### Relay performance
 
-C3 compared the C1 baseline with larger frames and windows plus readiness-based wakes on Unix. Loopback is
+C3 compared the C1 baseline with larger frames plus readiness-based wakes on Unix. Loopback is
 `test_app_stream_load`, which uses the real relay and endpoints but not the Bridge runtime loop or WebSockets.
 LAN is the R2 bench app on riverwood → Hub on riverwood → dawnstar over 1 GbE, using isolated Hub and Bridge
 processes.
 
 | Relay measurement | Loopback before | Loopback after | LAN before | LAN after |
 | --- | ---: | ---: | ---: | ---: |
-| Single stream, 256 MiB | 319 MiB/s | 574 MiB/s | 59.1 MiB/s | 111.4 MiB/s |
-| Warm 64 B RTT, p50 / p99 | 0.782 / 1.064 ms | 0.786 / 1.060 ms | 3.55 / 4.51 ms | 0.75 / 0.99 ms |
-| 100 parallel streams, 2 MiB echoed each | 0.59 s (341 MiB/s per direction) | 0.71 s (281 MiB/s) | 3.02 s (66.2 MiB/s) | 3.52 s (56.8 MiB/s) |
-| Quiet connect + first answer, p50 | 1.65 ms | 1.57 ms | 32.21 ms | 3.97 ms |
+| Single stream, 256 MiB | 319 MiB/s | 320 MiB/s | 59.1 MiB/s | 111.2 MiB/s |
+| Warm 64 B RTT, p50 / p99 | 0.782 / 1.064 ms | 0.787 / 1.065 ms | 3.55 / 4.51 ms | 0.79 / 0.96 ms |
+| 100 parallel streams, 2 MiB echoed each | 0.59 s (341 MiB/s per direction) | 0.55 s (363 MiB/s) | 3.02 s (66.2 MiB/s) | 2.03 s (98.5 MiB/s) |
+| Quiet connect + first answer, p50 | 1.65 ms | 1.44 ms | 32.21 ms | 4.40 ms |
 
 Quiet means no active streams in the loopback harness (30 samples) and a gap of at least 2.13 s between
 requests on the LAN (12 samples), which exceeds the original two-second busy period. The LAN single-stream
-result is 1.88× the baseline and near R2's 112 MiB/s direct transfer. All 100 echo connections completed in both
-cases, but aggregate throughput in that scenario fell in this comparison. Idle Bridge CPU over 15 seconds was
-0.33% → 0.27% of one core on riverwood and 0.53% → 0.60% on dawnstar, a change of one scheduler accounting
-tick in either direction.
+result is 1.88× the baseline and near R2's measured direct rate of 112 MiB/s. An earlier 512 KiB window
+experiment reached 111.4 MiB/s but left most of the second half of the 100-stream cohort on 16 KiB windows.
+The final 256 KiB ceiling keeps that entire cohort on full windows with the same byte cap. The 100-stream
+LAN run improved from 3.52 s in that experiment to 2.03 s, with no errors. Streams still share the Bridge
+connection, and synchronous Hub forwarding means a backed-up Bridge socket can delay other streams.
+Idle Bridge CPU over 15 seconds stayed below 1% of one core on both machines, from 0.33% to 0.20% on
+riverwood and from 0.53% to 0.80% on dawnstar.
 
 ### When the Hub is away
 

@@ -46,7 +46,7 @@ APP_STREAM_HUB_TO_BRIDGE_BYTES :: BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES + 
 APP_STREAM_MAX_DATA_BYTES :: APP_STREAM_HUB_TO_BRIDGE_BYTES - PTY_WIRE_SESSION_HEADER_BYTES - APP_STREAM_ID_MAX_BYTES
 #assert(APP_STREAM_HUB_TO_BRIDGE_BYTES <= 12 * 1024)
 // Per-direction window. Throughput of one stream is at most window / round trip.
-APP_STREAM_WINDOW_BYTES :: 512 * 1024
+APP_STREAM_WINDOW_BYTES :: 256 * 1024
 // A run's streams may reserve at most this much in flight (2 x window each); a new stream gets a
 // smaller window when the run is near it and is refused below APP_STREAM_MIN_WINDOW_BYTES.
 APP_STREAM_RUN_IN_FLIGHT_BYTES :: 64 * 1024 * 1024
