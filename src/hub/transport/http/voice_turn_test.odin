@@ -162,3 +162,73 @@ voice_http_cancel_requires_owner_and_targets_current_launch :: proc(t: ^testing.
     refused:=agent_turn_cancel_handler(&h,mq_http_req(f.mq.base,path,`{"reason":"barge_in"}`))
     testing.expect(t,refused.status==409 && strings.contains(refused.body,"turn_not_cancelled"),refused.body)
 }
+
+@(test)
+voice_http_inbox_read_cannot_steal_the_next_call_turn :: proc(t: ^testing.T) {
+    arena:=ad_arena();defer virtual.arena_destroy(&arena)
+    context.allocator=virtual.arena_allocator(&arena);context.temp_allocator=context.allocator
+    f: ACP_Chat_Fixture;ad_open(t,&f);defer mq_http_base_close(f.mq.base)
+    f.mq.handlers.agents=nil
+    user_path:="/api/v1/chats/chat_mq/messages"
+    agent_read:="/api/v1/agent-actions/chat/read"
+    input_body:=acp_chat_seal("Call transcript")
+    voice_body:=fmt.tprintf(`{{"body":"%s","metadata":{{"voice":{{"source":"call"}}}}}}`,input_body)
+    first:=send_chat_message_handler(&f.mq.handlers,mq_http_req(f.mq.base,user_path,voice_body))
+    if !testing.expect(t,first.status==201,first.body) do return
+    first_id:=jsonx_reply_id(first.body)
+    first_dispatch:=ad_report(&f,{launch_epoch="epoch",report_seq=1,inputs={{message_id=first_id,state="delivered",mode="prompt",turn_id="ham:epoch:1"}}})
+    if !testing.expect(t,first_dispatch.status==200,first_dispatch.body) do return
+    _, first_origin:=ro_reply(t,&f,reply_to=first_id)
+    ro_expect_ids(t,first_origin,first_id)
+
+    second:=send_chat_message_handler(&f.mq.handlers,mq_http_req(f.mq.base,user_path,voice_body))
+    if !testing.expect(t,second.status==201,second.body) do return
+    second_id:=jsonx_reply_id(second.body)
+    // An unrelated startup reply can arrive before the waiting voice input
+    // is dispatched. It must not impersonate a reply to that input.
+    _, startup:=ro_reply(t,&f)
+    testing.expect_value(t,startup.source,domain.REPLY_SOURCE_INHERITED)
+    ro_expect_ids(t,startup,first_id)
+
+    history:=agent_action_chat_read_handler(&f.mq.agent_handlers,ro_agent_req(&f,agent_read,`{"unread_only":false,"mark_read":true}`))
+    testing.expect(t,history.status==200 && strings.contains(history.body,second_id),"history still exposes the transcript")
+    ro_read(t,&f,`{"target_instance_id":"inst_mq"}`)
+    second_row,_,_:=iface.content_get_message(&f.mq.repo,second_id)
+    testing.expect_value(t,second_row.read_at,"")
+    testing.expect_value(t,ad_row(&f,second_id).state,"sent")
+
+    fetch:=agent_action_chat_read_handler(&f.mq.agent_handlers,ro_agent_req(&f,agent_read,`{"input_source":"bridge_acp","mark_read":false,"limit":100}`))
+    testing.expect(t,fetch.status==200 && strings.contains(fetch.body,second_id),"the bridge can still fetch the second turn")
+    ack:=agent_action_chat_read_handler(&f.mq.agent_handlers,ro_agent_req(&f,agent_read,fmt.tprintf(`{{"ack_message_ids":["%s"]}}`,second_id)))
+    testing.expect(t,ack.status==200,ack.body)
+    queued:=ad_queued(&f,2,second_id)
+    testing.expect(t,queued.status==200,queued.body)
+
+    typed_id:=ad_send(t,&f,"A plain typed input")
+    inbox:=agent_action_chat_read_handler(&f.mq.agent_handlers,ro_agent_req(&f,agent_read,`{"limit":1,"oldest_first":true}`))
+    testing.expect(t,inbox.status==200 && !strings.contains(inbox.body,second_id),"the actionable inbox does not take over queued voice")
+    testing.expect(t,strings.contains(inbox.body,typed_id),"an older voice input does not use up the typed inbox page")
+    testing.expect_value(t,ad_row(&f,second_id).agent_read_at,"")
+    testing.expect_value(t,ad_row(&f,typed_id).mode,"read")
+    testing.expect_value(t,ad_count(&f,contracts.ACP_INPUTS_READ_COMMAND),1)
+    drop:=ad_cmd(&f,contracts.ACP_INPUTS_READ_COMMAND,0)
+    testing.expect(t,strings.contains(drop,typed_id) && !strings.contains(drop,second_id),"only the plain typed message can be removed from native dispatch")
+    _, typed_origin:=ro_reply(t,&f)
+    testing.expect_value(t,typed_origin.source,domain.REPLY_SOURCE_CONSUMED)
+    ro_expect_ids(t,typed_origin,typed_id)
+
+    second_dispatch:=ad_report(&f,{launch_epoch="epoch",report_seq=3,inputs={{message_id=second_id,state="delivered",mode="prompt",turn_id="ham:epoch:2"}}})
+    testing.expect(t,second_dispatch.status==200,second_dispatch.body)
+    if !testing.expect_value(t,ad_row(&f,second_id).turn_id,"ham:epoch:2") do return
+
+    // This is the existing bridge voice final send shape: stable reply ID,
+    // explicit source bound to the native prompt, and a sealed response.
+    final_params:=fmt.tprintf(`{{"body":"%s","reply_to":"%s","reply_message_id":"msg_0123456789abcdef","metadata":{{"voice":{{"reply":true}}}}}}`,acp_chat_seal("Second call reply"),second_id)
+    final:=agent_action_chat_send_to_user_handler(&f.mq.agent_handlers,ro_agent_req(&f,"/api/v1/agent-actions/chat/send-to-user",final_params))
+    if !testing.expect(t,final.status==201,final.body) do return
+    parsed: Ro_Reply
+    if !testing.expect(t,json.unmarshal_string(final.body,&parsed,allocator=context.temp_allocator)==nil,final.body) do return
+    second_origin:=parsed.data.metadata.reply_origin
+    testing.expect_value(t,second_origin.source,domain.REPLY_SOURCE_REPLY_TO)
+    ro_expect_ids(t,second_origin,second_id)
+}

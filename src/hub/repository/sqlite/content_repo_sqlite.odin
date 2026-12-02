@@ -175,6 +175,11 @@ content_list_agent_inbox_messages_sqlite :: proc(ctx:rawptr, cid:string, owner:d
 		// input the agent has not itself read and that was never delivered (prompt
 		// or steer) is still unread for the agent.
 		append(&filters, "(read_at='' OR EXISTS (SELECT 1 FROM acp_input_deliveries d WHERE d.message_id=chat_messages.message_id AND d.agent_read_at='' AND d.state NOT IN ('delivered','discarded')))")
+		// Voice-tagged user inputs belong to a native prompt, not the agent's
+		// actionable inbox. Filter before LIMIT so they cannot hide plain inputs.
+		voice_source := "(CASE WHEN json_valid(metadata_json) THEN COALESCE(json_extract(metadata_json,'$.voice.source'),'') ELSE '' END)"
+		append(&filters, fmt.tprintf("(direction != 'user_to_agent' OR %s NOT IN ('%s','%s','%s'))",
+			voice_source, contracts.CHAT_VOICE_SOURCE_CALL, contracts.CHAT_VOICE_SOURCE_TYPED, contracts.CHAT_VOICE_SOURCE_NOTE))
 	} else if unread_only do append(&filters, "read_at=''")
 	if !include_outgoing {
 		append(&filters, "direction != 'agent_to_user'")
