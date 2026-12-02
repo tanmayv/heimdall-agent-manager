@@ -39,6 +39,7 @@ let resolveStop: (() => void) | undefined;
 let finalSpeech = '';
 let wireSegment = '';
 const segmentStarts = new Map<string, () => boolean>();
+const drainedSegments = new Set<string>();
 let capture: CaptureEvents | undefined;
 const sockets = new Map<string, FakeSocket>();
 const frame = new Float32Array(512).fill(0.4);
@@ -88,7 +89,11 @@ class FakeSocket {
       this.onmessage?.({ data: wire.buffer });
       wireSegment = '';
     }
-    if (end) this.emit({ type: 'tts.segment.end', ...info, text });
+    if (end) {
+      wireSegment = segment_id;
+      this.emit({ type: 'tts.segment.end', ...info, text });
+      wireSegment = '';
+    }
   }
   speech = '';
   send(value: string | Uint8Array) {
@@ -202,7 +207,14 @@ function makeDevice(device: string) {
     },
     playback(playing) {
       const graph = openPlayback(value => { activity.push(device + ':playing=' + value); playing(value); });
-      return { ...graph, afterQueued(cb) { graph.afterQueued(() => { activity.push(device + ':playback.mark'); cb(); }); },
+      return { ...graph, afterQueued(cb) {
+          const segment = wireSegment;
+          graph.afterQueued(() => {
+            activity.push(device + ':playback.mark');
+            if (segment) drainedSegments.add(segment);
+            cb();
+          });
+        },
         push(pcm, scheduled) {
           const segment = wireSegment;
           return graph.push(pcm, scheduled && (hasStarted => {
@@ -239,10 +251,11 @@ Object.assign(window, {
     idle: () => { for (let i = 0; i < 12; i++) capture?.frame(frame); },
     speak: () => { capture?.start(); capture?.frame(frame); capture?.end(true); },
     startBarge: () => { capture?.start(); capture?.frame(frame); },
-    partial: (text: string) => {
+    partial: (text: string, stage?: string) => {
       const socket = focus && sockets.get(focus.device_id);
-      socket?.emit({ type: 'transcript.partial', utterance_id: socket.speech, text });
+      socket?.emit({ type: 'transcript.partial', utterance_id: socket.speech, text, stage });
     },
+    discardSpeech: () => capture?.end(false),
     finishBarge: (text = 'Stop and let me continue') => { finalSpeech = text; capture?.end(true); },
     visibility: (state: DocumentVisibilityState) => {
       Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
@@ -266,6 +279,7 @@ Object.assign(window, {
       resolveStop?.();
       resolveStop = undefined;
     },
+    heldPrefixDrained: () => !!heldTurn && drainedSegments.has(heldTurn.turn_id + 'first'),
     heldTailAudible: () => !!heldTurn && !!segmentStarts.get(heldTurn.turn_id + 'second')?.(),
     activeDevice: () => focus?.device_id,
     async probeSilero() {

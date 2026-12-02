@@ -791,3 +791,18 @@ test('a failed wake lets the final cue complete without cancelling it on teardow
   f.manager.destroy();
   assert.equal(finalCue.cancelled, false);
 });
+
+test('an oversized native draft is discarded without affecting the independent final', async t => {
+  const f = await fixture(t);
+  const utterance_id = f.beginSpeech();
+  const delta = (text: string) => f.control({ type: 'transcript.partial', utterance_id, text });
+  delta('a'.repeat(4096));
+  assert.equal(f.manager.snapshot().active?.transcript?.state, 'preview');
+  delta(' plus extra');
+  assert.equal(f.manager.snapshot().active?.transcript, undefined);
+  delta('do not restart an oversized draft');
+  assert.equal(f.manager.snapshot().active?.transcript, undefined);
+  await f.endSpeech();
+  await f.deliverTranscript(utterance_id, 'A short final transcript');
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sent', text: 'A short final transcript' });
+});

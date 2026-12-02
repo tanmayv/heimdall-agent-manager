@@ -142,6 +142,19 @@ The final transcript, if any, precedes `speech.ready`. An early
 `speech.start` gets `speech.busy` for its ID. Stop that capture, discard it,
 and retry after readiness. The Hub does not forward its buffered uplink.
 
+PCM16 calls using REST transcription can receive `transcript.partial` with
+`stage: "snapshot"` while capture is active. Snapshots contain the growing
+utterance, not a text delta. An empty replacement clears the previous
+hypothesis. A skipped, failed, or cancelled request emits no replacement.
+Snapshots run at roughly 0.9 seconds of new audio per
+request, with a 2.7-second first window in Auto before a language is detected.
+The bridge skips snapshots when the speech queue is busy and cancels any
+pending preview when capture ends or is discarded. Remote Ogg/Opus is sent as a
+complete file at the end and does not produce these snapshots. Snapshot text is
+only for the on-device caption, and does not trigger barge-in or post a message.
+Native realtime partials have no snapshot stage and carry incremental text
+deltas. The browser accumulates them per utterance before filtering.
+
 Only final, nonempty transcripts should be sealed and posted to the existing
 chat send route with `metadata.voice.source = "call"` and `utterance_id`.
 Typed call turns use `source = "typed"`. Replies stay on the normal sealed

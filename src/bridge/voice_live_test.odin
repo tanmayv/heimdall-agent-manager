@@ -1,12 +1,15 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 import c "odin_test:contracts"
 import speech "odin_test:lib/speech"
+import fake "odin_test:lib/speech/testengine"
 
 @(test)
 voice_bridge_barge_in_cancels_live_and_prefetch_and_fences_late_text :: proc(t: ^testing.T) {
@@ -93,7 +96,7 @@ voice_bridge_file_completion_preserves_final_or_reports_backpressure :: proc(t: 
 	for congested in ([]bool{false, true}) {
 		entry := Bridge_Voice_Attachment{id = "attachment", utterance = strings.clone("utterance")}
 		defer {
-			bridge_voice_file_destroy(&entry)
+			bridge_voice_file_destroy(&entry.file_stt)
 			delete(entry.utterance)
 			clear_voice_queue(&entry.outbound)
 			delete(entry.outbound)
@@ -151,4 +154,124 @@ voice_bridge_tts_turn_end_follows_existing_segment_markers :: proc(t: ^testing.T
 	testing.expect(t, strings.contains(entry.outbound[0], `"type":"tts.turn.end"`) &&
 		strings.contains(entry.outbound[0], `"turn_id":"quiet"`) &&
 		!strings.contains(entry.outbound[0], "private.call"), entry.outbound[0])
+}
+
+@(test)
+voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^testing.T) {
+	// The attachment and its workers pass heap-owned strings across threads,
+	// as in production. The test thread's tracking allocator cannot free
+	// allocations independently made by these real worker threads.
+	context.allocator = runtime.heap_allocator()
+	entry := Bridge_Voice_Attachment{id = "caption_call", codec = "pcm16"}
+	defer {
+		bridge_voice_file_destroy(&entry.snapshot_stt)
+		bridge_voice_file_destroy(&entry.file_stt)
+		delete(entry.language.locked)
+		delete(entry.utterance)
+		delete(entry.pcm_or_ogg)
+		clear_voice_queue(&entry.outbound)
+		delete(entry.outbound)
+	}
+
+	// No sleeps or shared files. The first engine returns a language code in
+	// verbose JSON. Pinned snapshots and the final get distinct engines.
+	detected, preview, final: fake.Engine
+	if !testing.expect(t, fake.start(&detected, `{"text":"first preview","language":"hi"}`)) do return
+	defer fake.destroy(&detected)
+	if !testing.expect(t, fake.start(&preview, `{"text":"later preview"}`)) do return
+	defer fake.destroy(&preview)
+	if !testing.expect(t, fake.start(&final, `{"text":"independent final"}`)) do return
+	defer fake.destroy(&final)
+	command := c.Voice_Test_Command{config = {protocol = "openai-transcriptions", model = "fixture",
+		base_path = "/v1", connect_timeout_ms = 1500, request_timeout_ms = 3000,
+		location = {kind = "bridge", bridge_id = bridge_config.daemon_id, scheme = "http", host = "127.0.0.1", port = detected.port}}}
+	entry.stt_command = command
+	bridge_voice_stt_start(&entry, "utterance")
+	resize(&entry.pcm_or_ogg, BRIDGE_VOICE_SNAPSHOT_AUTO_STEP-2)
+	bridge_voice_snapshot_poll(&entry)
+	if !testing.expect(t, entry.snapshot_stt == nil, "no Auto request before 2.7 s of PCM") do return
+	resize(&entry.pcm_or_ogg, BRIDGE_VOICE_SNAPSHOT_AUTO_STEP)
+	bridge_voice_snapshot_poll(&entry)
+	if !testing.expect(t, entry.snapshot_stt != nil) do return
+	thread.join(entry.snapshot_stt.worker)
+	fake.stop(&detected)
+	bridge_voice_snapshot_poll(&entry)
+	if !testing.expect_value(t, len(entry.outbound), 2) do return
+	testing.expect(t, strings.contains(entry.outbound[1], "first preview") &&
+		strings.contains(entry.outbound[1], `"type":"transcript.partial"`) &&
+		strings.contains(entry.outbound[1], `"stage":"snapshot"`))
+	testing.expect(t, strings.contains(detected.request, "verbose_json") && !strings.contains(detected.request, `name="language"`))
+	testing.expect_value(t, entry.language.locked, "hi")
+
+	// A successful empty replacement must explicitly clear the visible draft.
+	// Provider failures, in contrast, must not change it.
+	oversized := strings.repeat("x", BRIDGE_VOICE_TRANSCRIPT_CAP+1, context.temp_allocator)
+	cases := [?]struct{body: string, status: int, publishes_clear: bool}{
+		{`{"text":""}`, 200, true},
+		{`{"text":" \t "}`, 200, true},
+		{fmt.tprintf(`{{"text":"%s"}}`, oversized), 200, true},
+		{`{"error":"temporarily unavailable"}`, 503, false},
+	}
+	for step in cases {
+		engine: fake.Engine
+		if !testing.expect(t, fake.start(&engine, step.body, status = step.status)) do return
+		defer fake.destroy(&engine)
+		command.config.location.port = engine.port
+		entry.stt_command = command
+		resize(&entry.pcm_or_ogg, len(entry.pcm_or_ogg) + BRIDGE_VOICE_SNAPSHOT_STEP)
+		before := len(entry.outbound)
+		bridge_voice_snapshot_poll(&entry)
+		if !testing.expect(t, entry.snapshot_stt != nil) do return
+		thread.join(entry.snapshot_stt.worker)
+		fake.stop(&engine)
+		bridge_voice_snapshot_poll(&entry)
+		want := 2 if step.publishes_clear else 1
+		if !testing.expect_value(t, len(entry.outbound)-before, want) do return
+		if step.publishes_clear {
+			wire := entry.outbound[before+1]
+			testing.expect(t, strings.contains(wire, `"type":"transcript.partial"`) &&
+				strings.contains(wire, `"stage":"snapshot"`) &&
+				strings.contains(wire, `"text":""`), wire)
+		}
+	}
+
+	{
+		qerr := speech.queue_acquire(&bridge_speech_queue, .Live_Call, timeout = 5*time.Second)
+		if !testing.expect(t, qerr == "") do return
+		defer speech.queue_release(&bridge_speech_queue)
+		before := len(entry.outbound)
+		resize(&entry.pcm_or_ogg, len(entry.pcm_or_ogg) + BRIDGE_VOICE_SNAPSHOT_STEP)
+		bridge_voice_snapshot_poll(&entry)
+		if !testing.expect(t, entry.snapshot_stt != nil) do return
+		thread.join(entry.snapshot_stt.worker)
+		bridge_voice_snapshot_poll(&entry)
+		testing.expect(t, len(entry.outbound) == before, "busy engine emits no meter or clear")
+	}
+
+	command.config.location.port = preview.port
+	entry.stt_command = command
+	resize(&entry.pcm_or_ogg, len(entry.pcm_or_ogg) + BRIDGE_VOICE_SNAPSHOT_STEP)
+	bridge_voice_snapshot_poll(&entry)
+	if !testing.expect(t, entry.snapshot_stt != nil, "after lock, request at the 0.9 s step") do return
+	thread.join(entry.snapshot_stt.worker)
+	fake.stop(&preview)
+	// Leave the completed but unpolled preview present when speech.end
+	// arrives. It must not be published or consumed as the final.
+	command.config.location.port = final.port
+	entry.stt_command = command
+	resize(&entry.pcm_or_ogg, len(entry.pcm_or_ogg) + 320)
+	full_wav := bridge_voice_wav(entry.pcm_or_ogg[:])
+	bridge_voice_stt_finish(&entry)
+	if !testing.expect(t, entry.file_stt != nil) do return
+	thread.join(entry.file_stt.worker)
+	fake.stop(&final)
+	bridge_voice_stt_poll(&entry)
+	testing.expect(t, entry.snapshot_stt == nil && entry.file_stt == nil)
+	testing.expect(t, strings.contains(preview.request, `name="language"`) && strings.contains(preview.request, "\r\nhi\r\n"))
+	testing.expect(t, strings.contains(final.request, `name="language"`) && strings.contains(final.request, string(full_wav)))
+	if !testing.expect_value(t, len(entry.outbound), 13) do return
+	testing.expect(t, strings.contains(entry.outbound[11], `"type":"transcript.final"`) &&
+		strings.contains(entry.outbound[11], "independent final"))
+	testing.expect(t, strings.contains(entry.outbound[12], `"type":"speech.ready"`))
+	for control in entry.outbound do testing.expect(t, !strings.contains(control, "later preview"))
 }
