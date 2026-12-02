@@ -77,3 +77,35 @@ test_voice_note_synthesis_large_mobile_result_is_not_cached :: proc(t: ^testing.
 	testing.expect(t,bridge_dispatch_outputs[0].text==result && bridge_dispatch_outputs[0].sensitive &&
 		worker.last_result=="" && !worker.output_failed)
 }
+
+@(test)
+test_voice_note_synthesis_code_only_speaks_only_public_tail :: proc(t: ^testing.T) {
+	sync.mutex_guard(&bridge_test_config_mutex)
+	vid: vault.Vault_Id
+	vid[0]=53
+	key: [32]byte
+	key[0]=17
+	kr, ok := vault.keyring_from_single_key("owner_fixture",vid,2,key[:])
+	if !testing.expect(t,ok) do return
+	defer vault.keyring_wipe(&kr)
+	f: fake.Engine
+	ogg := fake.ogg()
+	if !testing.expect(t,fake.start(&f,string(ogg))) do return
+	defer fake.destroy(&f)
+	sealed,_ := vault.seal_string("```odin\nDO_NOT_READ_IMPLEMENTATION()\n```",&kr,context.temp_allocator)
+	meta,_ := vault.seal_string(`{"source":"voice_note","channel":"telegram","language":"en","duration_s":2}`,&kr,context.temp_allocator)
+	reply := bridge_speech_synthesize({
+		type="speech_synthesize",command_id="cmd_code_only",owner_user_id="owner_fixture",
+		provider_id="vp_fixture",text_sealed=sealed,input_voice_sealed=meta,language="auto",channel="telegram",
+		config={kind="tts",protocol="openai-speech",base_path="/v1",model="fake-model",voice="default",request_timeout_ms=2000,
+			location={kind="bridge",bridge_id=bridge_config.daemon_id,scheme="http",host="127.0.0.1",port=f.port}},
+	},&kr,0)
+	fake.stop(&f)
+	plain, opened := vault.open(reply.audio_sealed,&kr,context.temp_allocator)
+	testing.expect(t,reply.ok && reply.audio_b64!="" && opened==.Ok && plain==string(ogg))
+	first := strings.index(f.request,"\r\n\r\n")
+	if !testing.expect(t,first>=0) do return
+	request: struct {input: string}
+	if !testing.expect(t,json.unmarshal_string(f.request[first+4:],&request,allocator=context.temp_allocator)==nil) do return
+	testing.expect_value(t,request.input,speech.DETAILS_TAIL)
+}

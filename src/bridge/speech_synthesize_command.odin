@@ -40,7 +40,9 @@ bridge_speech_synthesize :: proc(cmd: c.Speech_Synthesize_Command, kr: ^vault.Va
 		return
 	}
 	text := speech.speakable(plain,note=true)
-	defer channelvault.wipe(text)
+	// For an entirely omitted reply, speakable can return the static public
+	// fallback. Only the other, caller-owned filtered strings may be wiped.
+	defer if text!=speech.DETAILS_TAIL do channelvault.wipe(text)
 	if text=="" {
 		r.error="invalid_reply"
 		return
