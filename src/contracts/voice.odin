@@ -36,6 +36,7 @@ Voice_Provider :: struct {
 	id, owner_user_id: string,
 	using config: Voice_Provider_Config,
 	secret_bridge_id, secret_version: string,
+	connection_revision: string `json:"connection_revision,omitempty"`,
 	last_test: Maybe(Voice_Last_Test) `json:"last_test,omitempty"`,
 	created_at, updated_at: string,
 }
@@ -79,6 +80,10 @@ Voice_Secret_Op :: struct {
 	provider_id, bridge_id, boot_id, version, nonce: string,
 	ts: i64,
 	body: Voice_Secrets,
+}
+
+Voice_Secret_Input :: struct {
+	bridge_id, version, sealed, connection_revision: string,
 }
 
 Voice_Secret_Command :: struct {

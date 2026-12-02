@@ -43,6 +43,7 @@ export type VoiceProvider = {
   config: VoiceConfig;
   secret_version: string;
   secret_bridge_id: string;
+  connection_revision: string;
   last_test?: VoiceLastTest;
 };
 
@@ -85,7 +86,7 @@ export const voiceApi = {
     }),
   target: (id: string, signal?: AbortSignal): Promise<{ bridge_id: string; reseal_required: boolean }> =>
     cookieJsonFetch(providerPath(id) + '/target', { signal }),
-  credentials: saveVoiceCredentials as (id: string, credentials: Parameters<typeof saveVoiceCredentials>[1]) => Promise<VoiceProvider>,
+  credentials: saveVoiceCredentials as (id: string, revision: string, credentials: Parameters<typeof saveVoiceCredentials>[2]) => Promise<VoiceProvider>,
   remove: (id: string) => cookieMutation(providerPath(id), 'DELETE'),
   async profile(signal?: AbortSignal): Promise<VoiceProfile> {
     try {

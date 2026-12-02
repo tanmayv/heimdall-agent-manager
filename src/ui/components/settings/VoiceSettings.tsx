@@ -90,6 +90,7 @@ export function VoiceSettings() {
                     title={test ? (operations[test.op] || test.op) + ' · ' + new Date(test.at).toLocaleString() : undefined}>
                     {test ? test.ok ? 'Last test passed' : 'Last test failed' : 'Not tested'}
                   </StatusPill>
+                  {provider.secret_version && !provider.secret_bridge_id && <Badge tone="warning">Credentials need replacement</Badge>}
                   {warnings.map(({ label, description }) => <Badge key={label} title={description} tone="warning">{label}</Badge>)}
                 </div>
               </div>

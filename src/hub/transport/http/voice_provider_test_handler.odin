@@ -29,7 +29,7 @@ voice_provider_test_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Au
 		target, err = voice.resolve(uow.repos, auth, provider.location)
 		if err.code != .None do return voice_error(req, err)
 		if voice.needs_reseal(provider, target) {
-			return voice_error(req, d.domain_error(.Conflict, "execution bridge changed; re-enter voice credentials"))
+			return voice_error(req, d.domain_error(.Conflict, "voice connection or execution bridge changed; re-enter voice credentials"))
 		}
 	}
 	if input.op == "stt" {
@@ -60,7 +60,7 @@ voice_provider_test_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Au
 		if remaining > 0 && refreshed.bridge_id != "" &&
 			(refreshed.bridge_id != target.bridge_id || refreshed.run_id != target.run_id || refreshed.generation != target.generation) {
 			if voice.needs_reseal(provider, refreshed) {
-				return voice_error(req, d.domain_error(.Conflict, "execution bridge changed; re-enter voice credentials"))
+				return voice_error(req, d.domain_error(.Conflict, "voice connection or execution bridge changed; re-enter voice credentials"))
 			}
 			result, err = voice_test_relay(h, provider, refreshed, input, remaining)
 			if err.code != .None do return voice_error(req, err)
@@ -93,7 +93,7 @@ voice_provider_test_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Au
 
 // A running test must not overwrite a newer provider edit or credential binding.
 voice_test_snapshot_matches :: proc(a, b: c.Voice_Provider) -> bool {
-	if a.secret_version != b.secret_version || a.secret_bridge_id != b.secret_bridge_id do return false
+	if a.secret_version != b.secret_version || a.secret_bridge_id != b.secret_bridge_id || a.connection_revision != b.connection_revision do return false
 	left, le := json.marshal(a.config, allocator = context.temp_allocator)
 	right, re := json.marshal(b.config, allocator = context.temp_allocator)
 	return le == nil && re == nil && string(left) == string(right)

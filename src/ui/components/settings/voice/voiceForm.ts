@@ -48,7 +48,18 @@ export function prepareProvider(config: VoiceConfig, rows: HeaderRow[], apiKey: 
   if (update && headers.some(h => h.secret && !h.value)) {
     throw new Error('Enter every secret header value, or remove the headers you no longer use.');
   }
-  const location = config.location.kind === 'url' ? { ...config.location, url: config.location.url.trim() } : config.location;
+  let location = config.location;
+  if (location.kind === 'url') {
+    const url = location.url.trim();
+    let parsed: URL;
+    try { parsed = new URL(url); }
+    catch { throw new Error('Enter a valid HTTP or HTTPS provider URL.'); }
+    if (parsed.username || parsed.password || /[?#]/.test(url) || /^https?:\/\/[^/]*@/i.test(url)) {
+      throw new Error('Remove credentials, queries and fragments from the provider URL. Use the sealed authentication fields for credentials.');
+    }
+    if (!/^https?:\/\//.test(url) || url.includes('\\')) throw new Error('Enter a valid HTTP or HTTPS provider URL.');
+    location = { ...location, url };
+  }
   return {
     config: {
       ...config, location, name: config.name.trim(),

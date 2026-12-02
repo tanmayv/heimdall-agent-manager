@@ -84,6 +84,12 @@ voice_decode_profile :: proc(req: Request, p: ^c.Voice_Profile) -> bool {
 	return true
 }
 
+voice_wire_provider :: proc(provider: c.Voice_Provider) -> c.Voice_Provider {
+	p := provider
+	p.connection_revision = voice.connection_revision(provider)
+	return p
+}
+
 voice_reply :: proc(req: Request, body: $T, status := 200) -> Response {
 	return respond_success_typed(body, req.request_id, auth_ctx_server_time(req), status)
 }
@@ -119,6 +125,7 @@ voice_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if req.method == "GET" && id == "" {
 		rows, err := repo.list(repo.ctx, owner)
 		if err.code != .None do return voice_error(req, err)
+		for &row in rows do row = voice_wire_provider(row)
 		return voice_reply(req, struct {providers: []c.Voice_Provider}{rows})
 	}
 	p: c.Voice_Provider
@@ -133,9 +140,9 @@ voice_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		if action == "target" {
 			target, err := voice.resolve(uow.repos, auth, p.location)
 			if err.code != .None do return voice_error(req, err)
-			return voice_reply(req, struct {bridge_id, address, run_id: string, port: int, generation: i64, reseal_required: bool}{target.bridge_id, target.address, target.run_id, target.port, target.generation, voice.needs_reseal(p, target)})
+			return voice_reply(req, struct {bridge_id, address, run_id, connection_revision: string, port: int, generation: i64, reseal_required: bool}{target.bridge_id, target.address, target.run_id, voice.connection_revision(p), target.port, target.generation, voice.needs_reseal(p, target)})
 		}
-		return voice_reply(req, p)
+		return voice_reply(req, voice_wire_provider(p))
 	case "POST", "PUT":
 		config := voice.provider_defaults()
 		if !voice_decode_provider(req, &config) do return voice_error(req, bad)
@@ -148,11 +155,18 @@ voice_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		} else if p.kind != config.kind {
 			return voice_error(req, voice.invalid("provider kind cannot be changed"))
 		}
+		if create || voice.connection_changed(p.config, config) {
+			p.connection_revision = platform.generate_id(h.ids, "vpc_")
+			// Persist the destination and the fence in the same transaction. The
+			// version remains reserved, but an empty bridge cannot satisfy resolve.
+			p.secret_bridge_id = ""
+			p.last_test = nil
+		}
 		p.config = config
 		p.updated_at = stamp
 		if err := repo.put(repo.ctx, p, create); err.code != .None do return voice_error(req, err)
 		if err := voice_commit(&uow); err.code != .None do return voice_error(req, err)
-		return voice_reply(req, p, 201 if create else 200)
+		return voice_reply(req, voice_wire_provider(p), 201 if create else 200)
 	case "DELETE":
 		profile, err := repo.profile(repo.ctx, owner)
 		if err.code != .None && err.code != .Not_Found do return voice_error(req, err)
@@ -188,10 +202,11 @@ voice_profile_handler :: proc(uow: ^r.Unit_Of_Work, req: Request, owner: string)
 	return voice_error(req, voice.invalid("invalid voice profile operation"))
 }
 
-voice_secret_target :: proc(uow: ^r.Unit_Of_Work, auth: c.Auth_Context, id, bridge: string) -> (c.Voice_Provider, d.Domain_Error) {
+voice_secret_target :: proc(uow: ^r.Unit_Of_Work, auth: c.Auth_Context, id, bridge, revision: string) -> (c.Voice_Provider, d.Domain_Error) {
 	repo := &uow.repos.voice
 	p, err := repo.get(repo.ctx, auth.user_id, id)
 	if err.code != .None do return {}, err
+	if voice.connection_revision(p) != revision do return {}, d.domain_error(.Conflict, "voice connection changed; review it and re-enter credentials")
 	target, terr := voice.resolve(uow.repos, auth, p.location)
 	if terr.code != .None do return {}, terr
 	if bridge != target.bridge_id do return {}, d.domain_error(.Conflict, "execution bridge changed; re-enter voice credentials")
@@ -199,8 +214,9 @@ voice_secret_target :: proc(uow: ^r.Unit_Of_Work, auth: c.Auth_Context, id, brid
 }
 
 voice_secrets_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Auth_Context, id: string) -> Response {
-	input: struct {bridge_id, version, sealed: string}
-	if _, ok := voice_body(req, &input, "bridge_id", "version", "sealed"); !ok || !c.voice_token_valid(input.bridge_id, 128) ||
+	input: c.Voice_Secret_Input
+	if _, ok := voice_body(req, &input, "bridge_id", "version", "sealed", "connection_revision"); !ok || !c.voice_token_valid(input.bridge_id, 128) ||
+		!c.voice_token_valid(input.connection_revision, 128) ||
 		!c.voice_token_valid(input.version, 64) || len(input.sealed) > 64*1024 || !vault.is_armored(input.sealed) {
 		return voice_error(req, voice.invalid("expected an opaque sealed voice secret operation"))
 	}
@@ -216,7 +232,7 @@ voice_secrets_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Auth_Con
 		uow, ok, err := r.unit_of_work_begin(h.factory)
 		if !ok do return voice_error(req, err)
 		defer r.unit_of_work_rollback(&uow)
-		provider, terr := voice_secret_target(&uow, auth, id, input.bridge_id)
+		provider, terr := voice_secret_target(&uow, auth, id, input.bridge_id, input.connection_revision)
 		if terr.code != .None do return voice_error(req, terr)
 		if provider.secret_version == input.version do return voice_error(req, d.domain_error(.Conflict, "use a fresh voice secret version"))
 	}
@@ -242,12 +258,12 @@ voice_secrets_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Auth_Con
 	uow, began, berr := r.unit_of_work_begin(h.factory)
 	if !began do return voice_error(req, berr)
 	defer r.unit_of_work_rollback(&uow)
-	p, terr := voice_secret_target(&uow, auth, id, input.bridge_id)
+	p, terr := voice_secret_target(&uow, auth, id, input.bridge_id, input.connection_revision)
 	if terr.code != .None do return voice_error(req, terr)
 	p.secret_bridge_id, p.secret_version = input.bridge_id, input.version
 	p.updated_at = platform.clock_now(h.clock)
 	repo := &uow.repos.voice
 	if err := repo.put(repo.ctx, p, false); err.code != .None do return voice_error(req, err)
 	if err := voice_commit(&uow); err.code != .None do return voice_error(req, err)
-	return voice_reply(req, p)
+	return voice_reply(req, voice_wire_provider(p))
 }

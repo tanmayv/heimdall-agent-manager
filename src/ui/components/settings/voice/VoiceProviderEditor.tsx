@@ -76,12 +76,16 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
         setDirty(false);
       }
       if (prepared.credentials) {
-        saved = await voiceApi.credentials(saved.id, prepared.credentials);
+        saved = await voiceApi.credentials(saved.id, saved.connection_revision, prepared.credentials);
         setProvider(saved);
         onSaved(saved);
         setReplace(false);
+        setTargetBridge('');
         setApiKey('');
         setRows(prev => prev.map(row => ({ ...row, value: row.secret || requiresSecret(config, row.name) ? '' : row.value })));
+      } else if (saved.secret_version && !saved.secret_bridge_id) {
+        setIssue('Connection saved. Replace the stored credentials before running tests.');
+        return;
       }
       setStatus('Provider saved.');
     } catch (error) {
@@ -157,7 +161,8 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
               }} />
             Replace stored credentials
           </label>}
-          {targetBridge && <VoiceIssue>Execution moved to {targetBridge}. Replace and re-enter the credentials to use this provider.</VoiceIssue>}
+          {stored && !provider?.secret_bridge_id ? <VoiceIssue>The connection changed. Replace the stored credentials to use this provider.</VoiceIssue> :
+            targetBridge && <VoiceIssue>Execution moved to {targetBridge}. Replace and re-enter the credentials to use this provider.</VoiceIssue>}
           <Text role="body-sm" tone="muted">
             {replace ? 'Replacement overwrites the full credential bundle. Leave the API key blank to clear it.' :
               'API keys and secret header values are sealed in this browser and stored on the execution bridge.'}

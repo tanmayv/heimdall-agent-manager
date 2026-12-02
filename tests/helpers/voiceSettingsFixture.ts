@@ -10,15 +10,15 @@ const engine = {
 } satisfies Omit<VoiceConfig, 'name' | 'kind' | 'protocol' | 'location'>;
 
 export const voiceFixtureProviders: VoiceProvider[] = [
-  { id: 'vp_stt', secret_version: '', secret_bridge_id: '', config: { ...engine, name: 'Speaches transcription',
+  { id: 'vp_stt', secret_version: '', secret_bridge_id: '', connection_revision: 'vpc_stt', config: { ...engine, name: 'Speaches transcription',
     kind: 'stt', protocol: 'openai-transcriptions', model: 'whisper-large-v3-turbo',
     location: { kind: 'app', app_id: 'app_speech', env: 'prod', service: 'speech' } },
     last_test: { at: '2026-12-02T10:00:00Z', op: 'stt', ok: true, error: '' } },
-  { id: 'vp_tts', secret_version: '', secret_bridge_id: '', config: { ...engine, name: 'Speaches synthesis',
+  { id: 'vp_tts', secret_version: '', secret_bridge_id: '', connection_revision: 'vpc_tts', config: { ...engine, name: 'Speaches synthesis',
     kind: 'tts', protocol: 'openai-speech', model: 'kokoro', voice: 'af_heart',
     location: { kind: 'bridge', bridge_id: voiceFixtureBridge, host: '127.0.0.1', port: 8770, scheme: 'http' } },
     last_test: { at: '2026-12-02T10:00:00Z', op: 'tts', ok: true, error: '' } },
-  { id: 'vp_custom', secret_version: '', secret_bridge_id: '', config: { ...engine, name: 'Studio voice',
+  { id: 'vp_custom', secret_version: '', secret_bridge_id: '', connection_revision: 'vpc_custom', config: { ...engine, name: 'Studio voice',
     kind: 'tts', protocol: 'openai-speech', location: { kind: 'url', url: 'https://speech.example.test',
       run_from_bridge_id: voiceFixtureBridge, allow_plain_http: false } } },
 ];
@@ -50,6 +50,7 @@ export function voiceSettingsFixture({
   const providers = new Map(seed.map(provider => [provider.id, structuredClone(provider)]));
   let profile = initialProfile;
   let next = 0;
+  let revision = 0;
   let secretFailure = false;
   let testFailure = false;
   type WireRequest = { path: string; method: string; body: string };
@@ -86,7 +87,7 @@ export function voiceSettingsFixture({
     if (route === '/voice/providers') {
       if (method === 'GET') return reply({ providers: [...providers.values()] });
       const id = 'vp_added_' + ++next;
-      const provider = { id, config: payload, secret_version: '', secret_bridge_id: '' };
+      const provider = { id, config: payload, secret_version: '', secret_bridge_id: '', connection_revision: 'vpc_' + ++revision };
       providers.set(id, provider);
       return reply(provider, 201);
     }
@@ -112,14 +113,17 @@ export function voiceSettingsFixture({
     const [, id, action] = match;
     const existing = providers.get(id);
     if (!existing) return error('Unknown fixture provider');
-    if (action === 'target') return reply({ bridge_id: voiceFixtureBridge, reseal_required: false });
+    const pending = Boolean(existing.secret_version && existing.secret_bridge_id !== voiceFixtureBridge);
+    if (action === 'target') return reply({ bridge_id: voiceFixtureBridge, reseal_required: pending, connection_revision: existing.connection_revision });
     if (action === 'secrets') {
+      if (payload.connection_revision !== existing.connection_revision) return error('Voice connection changed', 409);
       if (secretFailure) { secretFailure = false; return error('Fixture bridge is locked', 409); }
       const updated = { ...existing, secret_version: payload.version, secret_bridge_id: payload.bridge_id };
       providers.set(id, updated);
       return reply(updated);
     }
     if (action === 'test') {
+      if (pending) return error('Voice connection changed; re-enter voice credentials', 409);
       const result: VoiceTestResult = { ok: !testFailure, error: testFailure ? 'voice_provider_http_error' : '',
         text: '', language: '', audio_b64: '', audio_format: '', sample_rate: 0, metrics: { elapsed_ms: 27 } };
       testFailure = false;
@@ -132,7 +136,8 @@ export function voiceSettingsFixture({
       return reply(result);
     }
     if (method === 'PUT') {
-      const updated = { ...existing, config: payload };
+      const changed = JSON.stringify(existing.config.location) !== JSON.stringify(payload.location);
+      const updated = { ...existing, config: payload, ...(changed ? { secret_bridge_id: '', connection_revision: 'vpc_' + ++revision } : {}) };
       providers.set(id, updated);
       return reply(updated);
     }

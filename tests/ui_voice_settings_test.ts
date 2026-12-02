@@ -146,7 +146,7 @@ uiTest('create and edit a custom URL with ciphertext-only credentials, preservin
     { name: 'X-Speech-Token', value: '', secret: true }, { name: 'X-Region', value: 'local', secret: false },
   ]);
   const sealed = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
-  assert.deepEqual(Object.keys(sealed).sort(), ['bridge_id', 'sealed', 'version']);
+  assert.deepEqual(Object.keys(sealed).sort(), ['bridge_id', 'connection_revision', 'sealed', 'version']);
   assert.match(sealed.sealed, /^vault:v2:/);
   const operation = JSON.parse(await decryptVaultText(sealed.sealed, ui.keyring));
   assert.equal(operation.provider_id, 'vp_added_1');
@@ -159,13 +159,28 @@ uiTest('create and edit a custom URL with ciphertext-only credentials, preservin
   await ui.click('voice-provider-edit-vp_added_1');
   assert.equal(ui.control('voice-provider-api-key').value, '');
   assert.equal(ui.control('voice-header-0-value').disabled, true);
-  await ui.fill('voice-location-url', 'http://voice.example.test:8080');
-  assert.match(ui.content('voice-provider-warnings'), /Plain HTTP/);
-  await ui.click('voice-location-allow-http');
+  await ui.fill('voice-provider-name', 'Custom speech renamed');
   await ui.click('voice-provider-save');
-  assert.equal(ui.expectSave('PUT', '/voice/providers/vp_added_1').location.allow_plain_http, true);
+  assert.equal(ui.expectSave('PUT', '/voice/providers/vp_added_1').name, 'Custom speech renamed');
   assert.equal(ui.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/secrets')).length, 1);
   assert.ok(ui.requests.every(request => !request.body.includes(secret) && !request.body.includes(key)), 'a secret appeared in a Hub request');
+});
+
+uiTest('reject pasted URL credentials before any provider write', async t => {
+  const ui = await setup(t);
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'Custom speech');
+  await ui.click('voice-location-kind-url');
+  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  for (const url of [
+    'https://user:fixture-password@voice.example.test',
+    'https://voice.example.test/v1?api_key=fixture-query-value',
+  ]) {
+    await ui.fill('voice-location-url', url);
+    await ui.click('voice-provider-save');
+    assert.match(ui.content('voice-provider-editor'), /sealed authentication/);
+    assert.equal(ui.requests.filter(request => request.method !== 'GET' && request.path.includes('/voice/providers')).length, 0);
+  }
 });
 
 uiTest('credential retry reuses the saved provider ID and unmarking a secret discards its value', async t => {
@@ -193,6 +208,42 @@ uiTest('credential retry reuses the saved provider ID and unmarking a secret dis
   assert.equal(writes.length, 2);
   assert.notEqual(writes[0].version, writes[1].version);
   assert.ok(ui.requests.every(request => !request.body.includes('discard-me') && !request.body.includes('sealed-on-retry')));
+});
+
+uiTest('fence the old same-bridge credentials after an endpoint edit and a failed replacement', async t => {
+  const ui = await setup(t, true);
+  // Use the actual initial UI/API to configure a binding before changing the endpoint.
+  await ui.click('voice-provider-edit-vp_custom');
+  await ui.fill('voice-provider-auth-style', 'bearer');
+  await ui.fill('voice-provider-api-key', 'old-fixture-key');
+  const secretPath = '/api/v1/voice/providers/vp_custom/secrets';
+  await ui.click('voice-provider-save', ui.whenRequest('PUT', secretPath));
+  await ui.click('voice-provider-editor-close');
+
+  await ui.click('voice-provider-edit-vp_custom');
+  await ui.fill('voice-location-url', 'http://new-voice.example.test:8080');
+  assert.match(ui.content('voice-provider-warnings'), /Plain HTTP/);
+  await ui.click('voice-location-allow-http');
+  await ui.click('voice-provider-replace-credentials');
+  await ui.fill('voice-provider-api-key', 'replacement-fixture-key');
+  ui.failNextSecret();
+  await ui.click('voice-provider-save', ui.whenRequest('PUT', secretPath, 2));
+  assert.match(ui.content('voice-provider-editor'), /Configuration was saved, but credentials were not replaced/);
+  assert.match(ui.content('voice-provider-row-vp_custom'), /Credentials need replacement/);
+  assert.equal(ui.expectSave('PUT', '/voice/providers/vp_custom').location.allow_plain_http, true);
+  await ui.fill('voice-test-connection-provider', 'vp_custom');
+  await ui.click('voice-test-health');
+  assert.match(ui.content('voice-test-panel'), /re-enter voice credentials/);
+
+  await ui.click('voice-provider-save', ui.whenRequest('PUT', secretPath, 3));
+  assert.match(ui.content('voice-provider-editor'), /Provider saved/);
+  assert.doesNotMatch(ui.content('voice-provider-row-vp_custom'), /Credentials need replacement/);
+  const writes = ui.requests.filter(request => request.method === 'PUT' && request.path === secretPath).map(request => JSON.parse(request.body));
+  assert.notEqual(writes[0].connection_revision, writes[1].connection_revision);
+  assert.equal(writes[1].connection_revision, writes[2].connection_revision);
+  assert.notEqual(writes[1].version, writes[2].version);
+  assert.equal(ui.requests.filter(request => request.method === 'PUT' && request.path === '/api/v1/voice/providers/vp_custom').length, 2);
+  assert.ok(ui.requests.every(request => !request.body.includes('old-fixture-key') && !request.body.includes('replacement-fixture-key')));
 });
 
 uiTest('run connection, STT, TTS, and a two-provider round trip against the test API', async t => {
