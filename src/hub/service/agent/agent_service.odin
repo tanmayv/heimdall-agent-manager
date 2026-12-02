@@ -1183,11 +1183,23 @@ cancel_turn :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, insta
 	if strings.trim_space(input.reason) == "" || len(input.reason) > 80 {
 		return false, domain.domain_error(.Validation_Failed, "reason must be between 1 and 80 bytes")
 	}
+	kind := contracts.AGENT_TURN_CANCEL_COMMAND
+	guarded := input.expected_launch_epoch != "" || input.expected_turn_id != ""
+	if guarded {
+		if input.expected_launch_epoch == "" || input.expected_turn_id == "" ||
+			len(input.expected_launch_epoch) > 256 || len(input.expected_turn_id) > 256 {
+			return false, domain.domain_error(.Validation_Failed, "expected launch epoch and turn ID are both required")
+		}
+		if input.expected_launch_epoch != inst.launch_epoch {
+			return false, domain.domain_error_from_wire(contracts.wire_error(.Conflict, "stale_launch", "the observed agent launch has changed"))
+		}
+		kind = contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND
+	}
 	if inst.bridge_id == "" do return false, domain.domain_error(.Bridge_Offline, "agent instance has no bridge")
 	cmd_id := platform.generate_id(service.ids, "cmd_cancel_")
 	body, enc_err := json.marshal(contracts.Agent_Turn_Cancel_Command{
-		type = contracts.AGENT_TURN_CANCEL_COMMAND, command_id = cmd_id,
-		agent_instance_id = instance_id, launch_epoch = inst.launch_epoch, reason = input.reason,
+		type = kind, command_id = cmd_id,
+		agent_instance_id = instance_id, launch_epoch = inst.launch_epoch, reason = input.reason, expected_turn_id = input.expected_turn_id,
 	}, allocator = context.temp_allocator)
 	if enc_err != nil do return false, domain.domain_error(.Internal_Error, "could not encode turn cancellation")
 	return project_service.bridge_command_send_runtime_checked(service.bridge_command_sink, {

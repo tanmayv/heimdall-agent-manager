@@ -1,5 +1,6 @@
+import type { VoiceInput } from '../../services/voice/CallManager';
 import { buildRuntimePayload, type RuntimeSelection } from '../runtimePayload';
-import { getExpectedUserId } from '../../utils/expectedUser';
+import { getExpectedUserGeneration, getExpectedUserId } from '../../utils/expectedUser';
 import { guardDesktopUpdateRequest } from '../../utils/desktopUpdatePreparation';
 import { vaultSendBlockFromState } from '../../utils/vaultSendGuard';
 import { noteLocalMessageSent, conversationOptionsRevision, expireConversationOptions } from '../conversationMessageEvents';
@@ -429,15 +430,17 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
         { type: 'SidebarConversations' as const, id: 'ALL' },
       ],
     }),
-    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number }; keepalive?: boolean; /** The decided action card this message reports; the hub checks it. */ actionCardId?: string }>({
-      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent, keepalive, actionCardId }, api) => {
+    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number }; keepalive?: boolean; voice?: VoiceInput; /** The decided action card this message reports; the hub checks it. */ actionCardId?: string }>({
+      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent, keepalive, actionCardId, voice }, api) => {
         if (!conversationId || !body.trim()) return { error: { status: 'CUSTOM_ERROR', error: 'Missing conversation or body' } as any };
         try {
           const state: any = api.getState();
           const isUnlocked = Boolean(state?.vault?.isUnlocked);
           const activeKey = getActiveVaultKey();
+          const accountGeneration = getExpectedUserGeneration();
           const blocked = vaultSendBlockFromState(state, activeKey, getExpectedUserId());
           if (blocked) return { error: customQueryError(blocked) as any };
+          if (voice && (!isUnlocked || !activeKey)) throw new Error('Unlock Vault to send call messages.');
           if (quoteTarget && (!isUnlocked || !activeKey || state.composerContext?.epoch !== quoteTarget.epoch)) throw new Error('Unlock Vault and add the quote again.');
           let encBody = body;
           if (isUnlocked && activeKey && encBody && !isVaultArmored(encBody)) {
@@ -452,8 +455,10 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
             const latest: any = api.getState();
             if (!latest.vault?.isUnlocked || getActiveVaultKey() !== activeKey || latest.composerContext?.epoch !== quoteTarget.epoch) throw new Error('Vault state changed. Add the quote again.');
           }
+          if (voice && (api.signal.aborted || getActiveVaultKey() !== activeKey || getExpectedUserGeneration() !== accountGeneration)) throw new Error('Call or Vault state changed.');
           const data = await cookieMutation(`/chats/${encodeURIComponent(conversationId)}/messages`, 'POST', {
             body: encBody,
+            ...(voice ? { metadata: { voice } } : {}),
             artifact_ids: artifactIds,
             ...(actionCardId ? { action_card_id: actionCardId } : {}),
             ...(writeIntent ? { idempotency_key: writeIntent.key, activation_generation: writeIntent.generation } : {}),

@@ -21,8 +21,36 @@ const APP_VERSION = process.env.VITE_APP_VERSION
 const DEV_PROXY_URL = process.env.HEIMDALL_DEV_PROXY_URL || 'http://127.0.0.1:8080';
 const LONG_PROXY_TIMEOUT_MS = 16 * 60 * 1000;
 
+// Silero locates model/WASM/AudioWorklet assets by basename at runtime.
+const voiceAssets = {
+  'silero_vad_v5.onnx': '@ricky0123/vad-web',
+  'vad.worklet.bundle.min.js': '@ricky0123/vad-web',
+  'ort-wasm-simd-threaded.mjs': 'onnxruntime-web',
+  'ort-wasm-simd-threaded.wasm': 'onnxruntime-web',
+};
+const assetBytes = (name, pkg) => readFileSync(new URL('./node_modules/' + pkg + '/dist/' + name, import.meta.url));
+function localVoiceAssets() {
+  return {
+    name: 'local-voice-assets',
+    configureServer(server) {
+      server.middlewares.use('/voice-assets', (request, response, next) => {
+        const name = (request.url || '').slice(1).split('?')[0];
+        if (!Object.hasOwn(voiceAssets, name)) return next();
+        response.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' :
+          /\.m?js$/.test(name) ? 'text/javascript' : 'application/octet-stream');
+        response.end(assetBytes(name, voiceAssets[name]));
+      });
+    },
+    generateBundle() {
+      for (const [name, pkg] of Object.entries(voiceAssets)) {
+        this.emitFile({ type: 'asset', fileName: 'voice-assets/' + name, source: assetBytes(name, pkg) });
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), localVoiceAssets()],
   base: './',
   define: {
     'import.meta.env.VITE_APP_VERSION': JSON.stringify(APP_VERSION),

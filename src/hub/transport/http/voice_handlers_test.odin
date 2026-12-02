@@ -20,6 +20,7 @@ import speech "odin_test:lib/speech"
 import fake "odin_test:lib/speech/testengine"
 import httpc "odin_test:lib/httpc"
 import ws "odin_test:lib/ws"
+import voice "odin_test:hub/service/voice"
 
 Voice_Fixture :: struct {
 	wire: ^wire_fixture,
@@ -339,4 +340,87 @@ test_voice_provider_test_routes_audio_through_execution_bridge :: proc(t: ^testi
 	saved := voice_send(&f, "GET", fmt.tprintf("providers/%s", id), "")
 	testing.expect(t, strings.contains(saved.body, "last_test") && strings.contains(saved.body, "stt_seconds"))
 	testing.expect(t, !strings.contains(saved.body, "Fixture transcript") && !strings.contains(saved.body, "audio_b64"))
+}
+
+@(test)
+voice_http_release_ends_unattached_and_paused_focus :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Voice_Fixture
+	voice_setup(t, &f)
+	defer voice_down(&f)
+	defer voice_handlers_destroy(&f.h)
+	now := time.now()
+	r := &f.h.live.calls
+	desired := voice.Call{id = "call", owner = string(f.wire.owner), agent_instance_id = "atlas", device_id = "desktop"}
+	scout := voice.Call{id = "new", owner = desired.owner, agent_instance_id = "scout", device_id = desired.device_id}
+	release := `{"session_id":"call","device_id":"desktop","epoch":1}`
+	for paused in ([2]bool{false, true}) {
+		first, result := voice.call_select(r, desired, {}, now)
+		if !testing.expect_value(t, result, voice.Call_Result.OK) do return
+		if paused {
+			attached, ok := voice.call_attach(r, desired.owner, first.id, first.device_id, first.epoch, now)
+			if !testing.expect(t, ok) do return
+			voice.call_socket_closed(r, attached, now)
+		}
+		_, busy := voice.call_select(r, scout, {}, now)
+		testing.expect(t, busy == .Busy, "passive loss or no attachment retains focus")
+		testing.expect_value(t, voice_send(&f, "POST", "sessions/release", release, true).status, 204)
+		_, still_busy := voice.call_select(r, scout, {}, now)
+		testing.expect(t, still_busy == .Busy, "other user cannot release this call")
+		testing.expect_value(t, voice_send(&f, "POST", "sessions/release", release).status, 204)
+		next, selected := voice.call_select(r, scout, {}, time.now())
+		if !testing.expect(t, selected == .OK, "another agent can be called immediately") do return
+		testing.expect_value(t, next.agent_instance_id, "scout")
+		testing.expect_value(t, voice_send(&f, "POST", "sessions/release", release).status, 204)
+		replacement, still_selected := voice.call_snapshot(r, desired.owner, next.id, time.now())
+		testing.expect(t, still_selected && replacement.state == .Active, "old session cannot end its replacement")
+		voice.call_release(r, next.owner, next.id, next.device_id, next.epoch, time.now())
+	}
+}
+
+@(test)
+voice_http_release_is_fenced_across_device_move :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Voice_Fixture
+	voice_setup(t, &f)
+	defer voice_down(&f)
+	defer voice_handlers_destroy(&f.h)
+	now := time.now()
+	r := &f.h.live.calls
+	desired := voice.Call{id = "call", owner = string(f.wire.owner), agent_instance_id = "atlas", device_id = "desktop"}
+	first, result := voice.call_select(r, desired, {}, now)
+	if !testing.expect_value(t, result, voice.Call_Result.OK) do return
+	old, attached := voice.call_attach(r, desired.owner, first.id, first.device_id, first.epoch, now)
+	if !testing.expect(t, attached) do return
+
+	desired.device_id = "laptop"
+	moved, move_result := voice.call_select(r, desired, {.Move, first.id, first.epoch}, now)
+	if !testing.expect_value(t, move_result, voice.Call_Result.OK) do return
+	testing.expect_value(t, voice_send(&f, "POST", "sessions/release", `{"session_id":"call","device_id":"desktop","epoch":1}`).status, 204)
+	_, early := voice.call_attach(r, desired.owner, moved.id, moved.device_id, moved.epoch, time.now())
+	testing.expect(t, !early, "stale release does not bypass the retiring socket")
+	voice.call_socket_closed(r, old, time.now())
+	current, arrived := voice.call_attach(r, desired.owner, moved.id, moved.device_id, moved.epoch, time.now())
+	if !testing.expect(t, arrived, "moved device can attach despite the stale release") do return
+
+	for body in ([3]string{
+		`{"session_id":"call","device_id":"desktop","epoch":1}`,
+		`{"session_id":"call","device_id":"desktop","epoch":2}`,
+		`{"session_id":"call","device_id":"laptop","epoch":1}`,
+	}) {
+		testing.expect_value(t, voice_send(&f, "POST", "sessions/release", body).status, 204)
+	}
+	testing.expect(t, voice.call_event(r, current, .Heartbeat, time.now()), "neither stale device nor stale epoch can end the new attachment")
+	testing.expect_value(t, voice_send(&f, "POST", "sessions/release", `{"session_id":"call","device_id":"laptop","epoch":0}`).status, 400)
+	testing.expect_value(t, voice_send(&f, "POST", "sessions/release", `{"session_id":"call","device_id":"laptop","epoch":2}`).status, 204)
+	testing.expect(t, !voice.call_event(r, current, .Heartbeat, time.now()))
+	desired.id, desired.agent_instance_id = "new", "scout"
+	next, next_result := voice.call_select(r, desired, {}, time.now())
+	if !testing.expect_value(t, next_result, voice.Call_Result.OK) do return
+	_, too_soon := voice.call_attach(r, next.owner, next.id, next.device_id, next.epoch, time.now())
+	testing.expect(t, !too_soon, "hang-up allows selection but waits for retiring audio before attachment")
+	voice.call_socket_closed(r, current, time.now())
+	replacement, ready := voice.call_attach(r, next.owner, next.id, next.device_id, next.epoch, time.now())
+	testing.expect(t, ready)
+	voice.call_socket_closed(r, replacement, time.now())
 }

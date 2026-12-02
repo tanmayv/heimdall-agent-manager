@@ -1,3 +1,4 @@
+import { CallButton } from '../voice/CallControls';
 import { FloatingComposerDock, FloatingComposerForm, FloatingComposerCard } from '../chat/FloatingComposerDock';
 import { PlainMessageBody } from '../chat/PlainMessageBody';
 import { ComposerAttachmentTray } from '../chat/ComposerAttachmentTray';
@@ -96,6 +97,8 @@ export default function BotChatPage({ headerLeading = null }: { headerLeading?: 
       className={`window-drag flex ${isMobile ? 'h-14' : 'h-12'} min-w-0 shrink-0 items-center gap-2 px-3 sm:px-4`}>
       {headerLeading ? <div data-debug-id="bot-chat-header-leading" className="flex shrink-0 items-center">{headerLeading}</div> : null}
       <h1 data-debug-id="bot-chat-title" className={`min-w-0 truncate px-1.5 font-medium text-primary ${isMobile ? 'text-[15px]' : 'text-sm'}`}>{bot?.display_name ?? (fresh ? 'Bot' : '')}</h1>
+      {fresh && !fresh.enabled && <CallButton target={{ agentId: '', conversationId: '', name: bot?.display_name || 'Bot', href: '#/bot' }}
+        disabledReason="Start or resume the shared bot conversation to call it." />}
     </header>
   );
   let body: React.ReactNode;

@@ -1,3 +1,5 @@
+import { CallProvider } from '../voice/CallProvider';
+import { CallConflictDialog } from '../voice/CallControls';
 import { useGetBotQuery } from '../../api/endpoints/bots';
 import { filterBotConversations } from '../settings/botsView';
 import { BOTS_EXPERIMENT_KEY, resolveExperimentFlag } from '../settings/experimentFlags';
@@ -989,7 +991,10 @@ function AuthGate() {
       <AuthAccountsProvider value={accountSession}>
         <AuthUserProvider value={auth.user}>
           <DeviceVaultGate>
-            <AuthenticatedShell key={authUserId(auth.user) || 'authenticated'} user={auth.user || {}} />
+            <CallProvider key={authUserId(auth.user) || 'authenticated'}>
+              <AuthenticatedShell user={auth.user || {}} />
+              <CallConflictDialog />
+            </CallProvider>
           </DeviceVaultGate>
         </AuthUserProvider>
       </AuthAccountsProvider>

@@ -35,11 +35,12 @@ voice_bridge_codec_keeps_realtime_pcm_and_wraps_local_file_bytes :: proc(t: ^tes
 	cmd := c.Voice_Test_Command{}
 	cmd.config.location.kind = "url"
 	cmd.config.protocol = "openai-realtime-transcription"
-	testing.expect_value(t, bridge_voice_codec(cmd), "pcm16")
+	testing.expect_value(t, bridge_voice_codec(cmd, true), "pcm16")
 	cmd.config.protocol = "openai-transcriptions"
-	testing.expect_value(t, bridge_voice_codec(cmd), "ogg-opus")
-	cmd.config.location.kind = "app"
 	testing.expect_value(t, bridge_voice_codec(cmd), "pcm16")
+	testing.expect_value(t, bridge_voice_codec(cmd, true), "ogg-opus")
+	cmd.config.location.kind = "app"
+	testing.expect_value(t, bridge_voice_codec(cmd, true), "pcm16")
 	pcm: [48000]byte
 	format, seconds := speech.audio_info(bridge_voice_wav(pcm[:]))
 	testing.expect_value(t, format, speech.Audio_Format.WAV)
@@ -131,4 +132,23 @@ voice_bridge_file_completion_preserves_final_or_reports_backpressure :: proc(t: 
 				strings.contains(entry.outbound[1], `"type":"speech.ready"`), "queue final before readiness")
 		}
 	}
+}
+
+@(test)
+voice_bridge_tts_turn_end_follows_existing_segment_markers :: proc(t: ^testing.T) {
+	entry := Bridge_Voice_Attachment{id = "call", tts_command = c.Voice_Test_Command{}}
+	defer {
+		bridge_voice_tts_destroy(&entry)
+		clear_voice_queue(&entry.outbound)
+		delete(entry.outbound)
+	}
+	// A finalized code-only reply has no synth job but must unlock the
+	// browser queue just like a reply whose last audio has drained.
+	bridge_voice_tts_text(&entry, {turn_id = "quiet", turn_seq = 1, text = "~~~odin\nprivate.call()\n~~~", final = true})
+	bridge_voice_tts_poll(&entry)
+	bridge_voice_tts_poll(&entry)
+	if !testing.expect_value(t, len(entry.outbound), 1) do return
+	testing.expect(t, strings.contains(entry.outbound[0], `"type":"tts.turn.end"`) &&
+		strings.contains(entry.outbound[0], `"turn_id":"quiet"`) &&
+		!strings.contains(entry.outbound[0], "private.call"), entry.outbound[0])
 }

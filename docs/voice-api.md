@@ -93,6 +93,14 @@ with `action: "move"` and the displayed `expected_session_id` and
 `expected_epoch`. Use `action: "replace"` with the same comparison fields to
 end it and call a different agent. A stale comparison never moves focus.
 
+Explicit Hang up posts to `/api/v1/voice/sessions/release` with the selected
+claim's `session_id`, `device_id` and `epoch`. It does not require an open
+WebSocket. The Hub returns 204 for a successful release or a claim that is
+already gone or no longer matches. A moved call cannot be ended by its old
+device. The browser waits for this release before sending a new selection,
+even if the first selection is still in flight. Closing a connection without
+an explicit Hang up still pauses the call for the usual grace period.
+
 Connect to `GET /api/v1/voice/sessions/{session_id}?device_id=…&epoch=…&ticket=…`
 with the normal short-lived user WebSocket ticket. Obtain a fresh ticket for
 each connection. A second WebSocket cannot attach concurrently with a live one.
@@ -103,14 +111,22 @@ within two minutes after device loss. Route changes are not detach events.
 
 The Hub emits `voice_status` with `phase` (`waking`, `ready`, or `failed`),
 `agent`, `machine`, `provider`, `model`, and `error`. These are not chat
-messages. The Hub sends a `ping` every 20 seconds. Respond with
-`{"type":"pong"}`. Three missed heartbeats pause the call. Hang up explicitly
-with `{"type":"hangup"}`. The final state includes request/message counters.
+messages. The TTS attachment opens before the confirmed agent start so the
+browser can send the waking template and hear it while startup is in flight.
+Only TTS and lifecycle controls are admitted before ready. If opening TTS
+fails, the Hub sends `voice_tts_unavailable` and the browser may use local
+speech synthesis for status only. For a failed launch, the browser plays the
+failed status, then releases the claim. The Hub also ends an unresponsive failed
+attachment after a bounded grace period. The Hub sends a `ping` every 20 seconds. Respond with
+`{"type":"pong"}`. Three missed heartbeats pause the call. An attached socket
+also accepts `{"type":"hangup"}`. The final state includes request/message counters.
 The call has a two-hour hard cap and uses the profile's silence hangup limit.
 
 The bridge emits `voice_codec` with `codec: "pcm16"` (raw mono 24 kHz
 little-endian) or `"ogg-opus"` (a container per utterance for remote file STT).
-Realtime STT always uses PCM. Open capture with
+Realtime STT always uses PCM. Add `ogg_opus=1` to the attachment URL only
+if the browser can encode Opus. Missing capability selects PCM16 even for
+remote file STT. Open capture with
 `{"type":"speech.start","utterance_id":"u1"}`, send audio, then
 `speech.end` with the same ID (or `speech.discard`). Each binary packet is
 one stream byte (1 uplink, 2 downlink), four big-endian sequence bytes starting
@@ -131,9 +147,17 @@ on the call device, and send `tts.text` with a `turn_id`, `turn_seq`,
 each new turn, starting at 1 on each attachment. Reuse that number for
 all text chunks and cancellation of that turn. Never send reasoning, tools, or output from another conversation.
 The bridge filters speakable text, then emits `tts.segment`, PCM packets, and
-`tts.segment.end`. `tts.cancel` with the same `turn_id` and `turn_seq` stops active and
-prefetched speech. Late chunks from an older or cancelled turn are ignored. Discard local playback immediately and use the existing
-agent turn cancellation route for confirmed barge-in.
+`tts.segment.end` with the speakable text for that segment, then
+`tts.turn.end` after all segments of a finalized turn have drained. A device
+can mark an unambiguously matched source-text boundary as heard only after
+playback reaches that segment end. `tts.cancel` with the same `turn_id` and `turn_seq` stops active and
+prefetched speech. Late chunks from an older or cancelled turn are ignored. Discard local playback immediately. If the assistant turn is still live,
+use the existing agent turn cancellation route with the observed
+`expected_launch_epoch` and the root `expected_turn_id` from the
+`assistant_segment` stream (omit any segment suffix). The bridge compares
+both in the ACP dispatcher before sending native cancellation. A stale
+handle does not cancel a newer turn. A completed reply may still have
+queued audio, so barge-in only cancels its playback and TTS.
 
 The Hub routes `voice_open`, `voice_data`, and `voice_close` on existing
 authenticated bridge connections. Audio frames on that hop use base64. The

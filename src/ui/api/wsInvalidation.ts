@@ -1,3 +1,4 @@
+import { publishAssistantOutput } from '../services/voice/assistantObservation';
 import { agentOutputPayloadFromEvent, agentOutputSegmentReceived, agentReplyReceived } from '../store/agentOutputSlice';
 import { secureFormChanged, secureFormEventDetail } from '../utils/secureFormCrypto';
 import { announceTaskChainCreated } from './taskChainCreationEvents';
@@ -608,7 +609,10 @@ function applyLegacyStatusPatch(dispatch: any, payload: any, agentId: string): v
 // Query cache entry, never a refetch, never stored.
 function handleAgentOutputEvent(dispatch: any, payload: any) {
   const segment = agentOutputPayloadFromEvent(payload);
-  if (segment) dispatch(agentOutputSegmentReceived(segment));
+  if (segment) {
+    publishAssistantOutput(payload);
+    dispatch(agentOutputSegmentReceived(segment));
+  }
 }
 
 // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema

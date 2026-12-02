@@ -64,7 +64,10 @@ voice_acp_cancel_resolves_pending_permission_and_saves_partial_text :: proc(t: ^
         defer delete(stale)
         testing.expect(t,strings.contains(stale,`"cause":"stale_launch"`))
         testing.expect_value(t,t16_writes(f),1)
-        cancel:=bridge_agent_turn_cancel_result({agent_instance_id=f.r.instance,launch_epoch=f.r.epoch,command_id="cmd_voice_cancel",reason="barge_in"})
+        first_turn:=strings.clone(f.r.chat.d.turn_id,context.temp_allocator)
+        if !testing.expect(t,first_turn!="") do return
+        cancel:=bridge_agent_turn_cancel_result({type=contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND,
+            agent_instance_id=f.r.instance,launch_epoch=f.r.epoch,expected_turn_id=first_turn,command_id="cmd_voice_cancel",reason="barge_in"})
         defer delete(cancel)
         if !testing.expect(t,strings.contains(cancel,`"status":"succeeded"`),cancel) {
             _=t4_runtime_call(f,"interrupt")
@@ -105,6 +108,20 @@ voice_acp_cancel_resolves_pending_permission_and_saves_partial_text :: proc(t: ^
         testing.expect(t,strings.contains(prompt,"Your previous reply was interrupted; the user heard up to:") &&
             strings.contains(prompt,"The part") && strings.contains(prompt,"Voice reply mode") && strings.contains(prompt,"Continue"))
         testing.expect(t,!strings.contains(prompt,sealed))
+        next_turn:=strings.clone(f.r.chat.d.turn_id,context.temp_allocator)
+        if !testing.expect(t,next_turn!="" && next_turn!=first_turn) do return
+        old:=bridge_agent_turn_cancel_result({type=contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND,
+            agent_instance_id=f.r.instance,launch_epoch=f.r.epoch,expected_turn_id=first_turn,command_id="cmd_old_turn",reason="barge_in"})
+        defer delete(old)
+        testing.expect(t,strings.contains(old,`"cause":"stale_turn"`),old)
+        testing.expect_value(t,sn_count_writes(f,"session/cancel"),1)
+        active:=bridge_agent_turn_cancel_result({type=contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND,
+            agent_instance_id=f.r.instance,launch_epoch=f.r.epoch,expected_turn_id=next_turn,command_id="cmd_next_turn",reason="barge_in"})
+        defer delete(active)
+        testing.expect(t,strings.contains(active,`"status":"succeeded"`),active)
+        if !acp_test_wait(t,&f.f,.Writes,5) do return
+        testing.expect_value(t,sn_count_writes(f,"session/cancel"),2)
+        t4_runtime_reply(t,f,3,`{"stopReason":"cancelled"}`,4)
     })
 }
 

@@ -1,3 +1,4 @@
+import { useCallSnapshot } from '../../voice/CallProvider';
 import { useRef, type ReactNode } from 'react';
 import { Icon, type IconName } from '@ui';
 import { useBottomChromeVar } from '../responsive';
@@ -21,6 +22,8 @@ export type StatusBarData = {
   runningInstances: number;
   shells: ShellCounts;
   shortcutMode: ShortcutMode;
+  /** Derived by the bar from the app-level call provider. */
+  voiceCallActive?: boolean;
   /** Shell-owned vault toggle (its handlers and modal state live in AppShell). */
   renderVaultToggle: (compact: boolean) => ReactNode;
   /**
@@ -103,7 +106,8 @@ export function StatusBar({ modules, compact, data }: { modules: readonly Status
   // Publishes the bar's height as --ui-bottom-chrome so fixed mobile action bars
   // (BulkActionBar, detail-page sticky footers) sit above it instead of under it.
   useBottomChromeVar(ref);
-  const ctx: StatusBarContext = { compact, data };
+  const { active } = useCallSnapshot();
+  const ctx: StatusBarContext = { compact, data: { ...data, voiceCallActive: Boolean(active) } };
   return (
     <footer
       ref={ref}

@@ -51,6 +51,7 @@ export type IconName =
   | 'play'
   | 'pause'
   | 'mic'
+  | 'phone'
   | 'search'
   | 'device'
   | 'menu'
@@ -149,6 +150,7 @@ const PATHS: Record<IconName, ReactElement> = {
   stop: <rect x={6.5} y={6.5} width={11} height={11} rx={2} fill="currentColor" />,
   play: <path d="M8 5.5v13l11-6.5z" fill="currentColor" />,
   pause: <g fill="currentColor"><rect x={6.5} y={5.5} width={4} height={13} rx={1.2} /><rect x={13.5} y={5.5} width={4} height={13} rx={1.2} /></g>,
+  phone: <path fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" d="M22 16.9v3a2 2 0 0 1-2.2 2A18 18 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7l.5 3a2 2 0 0 1-.5 2.1L7.8 10a15 15 0 0 0 6.2 6.2l1.2-1.3a2 2 0 0 1 2.1-.5l3 .5a2 2 0 0 1 1.7 2Z" />,
   mic: (
     <g fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
       <rect x={9} y={3} width={6} height={11} rx={3} />

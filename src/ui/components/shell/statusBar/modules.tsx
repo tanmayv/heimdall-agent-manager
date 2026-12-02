@@ -1,3 +1,4 @@
+import { CallIndicator } from '../../voice/CallControls';
 import { Icon } from '@ui';
 import { StatusCount, type StatusBarModuleDef } from './StatusBar';
 import { formatCount } from './statusBarModel';
@@ -122,6 +123,7 @@ export const attentionModule: StatusBarModuleDef = {
 
 /** Global modules, in no particular order (each declares its slot and order). */
 export const STATUS_BAR_MODULES: readonly StatusBarModuleDef[] = [
+  { id: 'voice-call', slot: 'center', order: 0, render: ({ compact, data }) => data.voiceCallActive ? <CallIndicator compact={compact} /> : null },
   shortcutModeModule,
   vaultModule,
   instancesModule,
