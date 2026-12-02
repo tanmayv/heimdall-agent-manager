@@ -93,10 +93,12 @@ relay_handle_text :: proc(r: ^Relay, bridge_id: string, connection: int, text: s
 		sync.mutex_guard(&r.mu)
 		st := r.ends[key]
 		if st == nil {
-			// Over already, or never known here (an open that raced a reconnect of this bridge): an
-			// end that still opens or credits is told to stop, so it does not keep its service
-			// connection. Never for eof or close, which would only bounce.
-			if frame.type == contracts.APP_STREAM_OPENED_FRAME || frame.type == contracts.APP_STREAM_WINDOW_FRAME do append(&notices, notice(bridge_id, {type = contracts.APP_STREAM_CLOSE_FRAME, stream_id = frame.stream_id, reason = contracts.APP_STREAM_REASON_UNAVAILABLE}))
+			// Never known here (an open that raced a reconnect of this bridge): the target end that
+			// answers is told to stop, so it does not keep its service connection; an orphaned end
+			// always sends opened first. Credits are never answered: after a graceful end (done) the
+			// other end keeps crediting what it still writes to its program, and a close would cut
+			// that off. Nor are eof and close, which would only bounce.
+			if frame.type == contracts.APP_STREAM_OPENED_FRAME do append(&notices, notice(bridge_id, {type = contracts.APP_STREAM_CLOSE_FRAME, stream_id = frame.stream_id, reason = contracts.APP_STREAM_REASON_UNAVAILABLE}))
 			break locked
 		}
 		i := 0 if st.key[0] == key else 1
@@ -147,7 +149,7 @@ relay_handle_binary :: proc(r: ^Relay, bridge_id: string, connection: int, frame
 		sync.mutex_guard(&r.mu)
 		st := r.ends[key]
 		if st == nil {
-			append(&notices, notice(bridge_id, {type = contracts.APP_STREAM_CLOSE_FRAME, stream_id = sid, reason = contracts.APP_STREAM_REASON_UNAVAILABLE})) // as for opened above
+			append(&notices, notice(bridge_id, {type = contracts.APP_STREAM_CLOSE_FRAME, stream_id = sid, reason = contracts.APP_STREAM_REASON_UNAVAILABLE})) // data never follows a graceful end, so this is an orphan or an aborted stream
 			break locked
 		}
 		i := 0 if st.key[0] == key else 1

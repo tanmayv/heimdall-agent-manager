@@ -91,9 +91,10 @@ keeps no buffer for a stream; it forwards and counts.
 - **Closing.** A finished direction is a half close: the other side's answer still arrives. A refused or failed
   stream resets the program's connection (it sees a reset, not a clean end), with the reason in the bridge's log.
   A bridge that disconnects ends its streams (`hub_disconnected` on the bridge, `bridge_offline` to the other end),
-  and a service that resets its connection resets the client's (`reset`). A bridge that answers, credits or sends
-  data on a stream the Hub no longer knows (it ended, or the open raced a reconnect) is told to close it
-  (`unavailable`), so it does not keep the service's connection.
+  and a service that resets its connection resets the client's (`reset`). A bridge that answers an open or sends data
+  on a stream the Hub does not know (the open raced a reconnect) is told to close it (`unavailable`), so it does
+  not keep the service's connection. Credits for a stream that ended are not answered: after a graceful end the
+  receiving bridge still writes, and credits, what it holds.
 - **Hub forwarding is synchronous.** The Hub writes a stream's frames to the other bridge's socket from the reading
   bridge's own reader, under that socket's writer lock, as it does for every other bridge command. Memory stays
   bounded by the windows, but a bridge whose socket is backed up delays everything else the other bridge sends to

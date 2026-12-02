@@ -236,6 +236,52 @@ test_app_stream_half_close_keeps_the_answer :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(got), len("got 10 bytes") + 600_000)
 }
 
+// A slow client after a graceful end: the service answers and closes while most of the answer is
+// still on its way, so the service's bridge ends the stream (done) before the client's bridge has
+// written it all. That bridge keeps crediting what it writes; the Hub, which has forgotten the
+// stream, must not answer those credits, or the rest of the answer would be cut off with a reset.
+@(test)
+test_app_stream_slow_client_gets_the_whole_answer :: proc(t: ^testing.T) {
+	ANSWER :: 600_000
+	svc: Service
+	service_start(&svc, proc(svc: ^Service, conn: net.TCP_Socket) {
+		request, err := recv_until_close(conn)
+		delete(request)
+		if err != nil do return
+		big := make([]byte, ANSWER, context.temp_allocator)
+		pattern(big, 5)
+		_ = send_all(conn, big)
+	})
+	defer service_stop(&svc)
+	h: Harness
+	harness_start(&h, svc.port)
+	defer harness_stop(&h)
+
+	c := harness_connect(&h)
+	defer net.close(c)
+	_ = net.set_option(c, .Receive_Timeout, 20 * time.Second)
+	_ = send_all(c, transmute([]byte)string("GET"))
+	_ = net.shutdown(c, .Send)
+	time.sleep(300 * time.Millisecond) // the service has answered and closed; done has passed the Hub
+	got := make([dynamic]byte, context.temp_allocator)
+	buf: [16 * 1024]byte
+	err: net.Network_Error
+	for {
+		n, recv_err := net.recv_tcp(c, buf[:])
+		if recv_err != nil || n == 0 {
+			err = recv_err
+			break
+		}
+		append(&got, ..buf[:n])
+		time.sleep(time.Millisecond)
+	}
+	want := make([]byte, ANSWER, context.temp_allocator)
+	pattern(want, 5)
+	testing.expectf(t, err == nil, "the answer ended with %v after %d bytes", err, len(got))
+	testing.expect_value(t, len(got), ANSWER)
+	testing.expect(t, string(got[:]) == string(want), "the answer differs")
+}
+
 // Caps: a run's stream count, and its bytes in flight, where a new stream gets a smaller window and
 // is refused when not even the minimum fits.
 @(test)
@@ -482,9 +528,10 @@ test_app_stream_wire :: proc(t: ^testing.T) {
 	}
 }
 
-// A bridge that opens, credits or sends data on a stream the relay does not know (it ended, or the
-// open raced a reconnect of that bridge) is told to close it, so it does not keep its service
-// connection; eof and close are never answered, which would only bounce.
+// A bridge that answers an open or sends data on a stream the relay does not know (the open raced a
+// reconnect of that bridge) is told to close it, so it does not keep its service connection.
+// Credits are not answered (they follow a graceful end, test_app_stream_slow_client_gets_the_whole_answer),
+// nor are eof and close, which would only bounce.
 @(test)
 test_app_stream_relay_closes_unknown_streams :: proc(t: ^testing.T) {
 	rec := Recorder{target = "B"}
@@ -496,6 +543,6 @@ test_app_stream_relay_closes_unknown_streams :: proc(t: ^testing.T) {
 	_ = relay_handle_binary(&r, "B", 2, data_frame("h7", 10))
 	_ = relay_handle_text(&r, "B", 2, `{"type":"app_stream_eof","stream_id":"h7"}`)
 	_ = relay_handle_text(&r, "B", 2, `{"type":"app_stream_close","stream_id":"h7","reason":"done"}`)
-	testing.expect_value(t, len(rec.frames), 3)
+	testing.expect_value(t, len(rec.frames), 2)
 	for f in rec.frames do testing.expect_value(t, f, `B {"type":"app_stream_close","stream_id":"h7","reason":"unavailable"}`)
 }
