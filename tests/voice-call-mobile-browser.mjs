@@ -8,7 +8,13 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright')
 const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voice-mobile-browser-'));
 let browser, server;
 try {
-  server = await createServer({ cacheDir, server: { port: 0, host: '127.0.0.1', hmr: false }, clearScreen: false });
+  server = await createServer({
+    cacheDir, clearScreen: false,
+    // A fresh fixture cache needs only the voice page's modules. Avoid
+    // scanning the unrelated app entries before our readiness checkpoint.
+    optimizeDeps: { entries: ['tests/fixtures/voice-call.html'] },
+    server: { port: 0, host: '127.0.0.1', hmr: false },
+  });
   await server.listen();
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port;
   browser = await chromium.launch({
@@ -67,7 +73,7 @@ try {
         interrupt_policy: scenario === 'queue' ? 'queue' : 'cancel',
       } : [] } });
     });
-    await page.goto(origin + '/tests/fixtures/voice-call.html?mobile=' + scenario);
+    await page.goto(origin + '/tests/fixtures/voice-call.html?mobile=' + scenario, { waitUntil: 'commit' });
     const q = id => page.locator('[data-debug-id="' + id + '"]:visible').first();
     const phase = text => q('voice-call-phase').getByText(text, { exact: true }).waitFor();
     const waitActivity = (name, count = 1) => page.waitForFunction(([name, count]) =>
