@@ -65,6 +65,14 @@ queue_acquire :: proc(q: ^Queue, priority: Queue_Priority, flag: ^bool = nil,
 	}
 }
 
+// Advisory work must not jump the queue or wait for an occupied engine.
+queue_try_acquire :: proc(q: ^Queue, flag: ^bool = nil) -> bool {
+	sync.mutex_guard(&q.mu)
+	if q.active || q.count != 0 || cancelled(flag) do return false
+	q.active = true
+	return true
+}
+
 queue_release :: proc(q: ^Queue) {
 	sync.mutex_guard(&q.mu)
 	q.active = false

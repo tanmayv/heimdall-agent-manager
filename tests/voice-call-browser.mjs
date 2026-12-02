@@ -142,7 +142,21 @@ try {
   await page.setViewportSize({ width: 1024, height: 700 });
   await evaluate(() => window.fixture.idle());
   assert.equal(await evaluate(() => window.fixture.uplink.length), 0);
-  await evaluate(() => window.fixture.speak());
+  const transcript = q('voice-transcript-caption');
+  await evaluate(() => { window.fixture.startBarge(); window.fixture.partial('Interim only', 'snapshot'); });
+  await transcript.getByText('Interim only', { exact: true }).waitFor();
+  await evaluate(() => window.fixture.partial('Different interim words', 'snapshot'));
+  await transcript.getByText('Different interim words', { exact: true }).waitFor();
+  assert.equal(await transcript.getByText('Interim only', { exact: true }).count(), 0);
+  assert.equal(await evaluate(() => window.fixture.transcripts.length), 0, 'preview never enters the message sender');
+  await page.setViewportSize({ width: 320, height: 760 });
+  await evaluate(() => window.fixture.partial('A'.repeat(120), 'snapshot'));
+  await transcript.getByText('A'.repeat(120), { exact: true }).waitFor();
+  assert.ok(await transcript.evaluate(node => node.scrollWidth <= node.clientWidth), 'long preview wraps at phone width');
+  await page.setViewportSize({ width: 1024, height: 700 });
+  await evaluate(() => window.fixture.finishBarge('Check the build status'));
+  await transcript.getByText('Check the build status', { exact: true }).waitFor();
+  await transcript.getByRole('status').getByText('Sent', { exact: true }).waitFor();
   await page.getByText('The build is green.', { exact: true }).first().waitFor();
   await wait(count, ['desktop:playing=true', 3]);
   await wait(() => {
@@ -194,13 +208,31 @@ try {
     return { ducking: window.fixture.ducks.at(-1), cancelled: window.fixture.activity.includes('desktop:cancelAgent') };
   });
   assert.deepEqual(ducked, { ducking: true, cancelled: false });
-  await evaluate(() => window.fixture.partial('Stop and let me continue'));
+  await evaluate(() => window.fixture.partial('You heard this. Stop and let me', 'snapshot'));
+  await transcript.getByText('Stop and let me', { exact: true }).waitFor();
+  assert.equal(await evaluate(() => window.fixture.activity.includes('desktop:cancelAgent')), false,
+    'an advisory snapshot must not cancel the active turn');
+  await evaluate(() => window.fixture.partial('You heard this.', 'snapshot'));
+  await transcript.waitFor({ state: 'hidden' });
+  await evaluate(() => window.fixture.finishBarge('You heard this.'));
+  await transcript.getByText('Not sent: filtered as echo', { exact: true }).waitFor();
+  assert.equal(await evaluate(() => window.fixture.transcripts.length), 4);
+  await evaluate(() => { window.fixture.startBarge(); window.fixture.discardSpeech(); });
+  await transcript.getByText('Not sent: no speech', { exact: true }).waitFor();
+  assert.equal(await evaluate(() => window.fixture.transcripts.length), 4);
+  await evaluate(() => {
+    window.fixture.startBarge();
+    window.fixture.partial('You heard this. Stop and let me continue');
+  });
   await wait(count, ['desktop:cancelAgent', 1]);
   await q('fixture-message-reply_4').locator('[data-debug-id=voice-message-unheard]').getByText('This tail was not heard.', { exact: true }).waitFor();
   await shot('interrupted-reply');
-  await evaluate(() => window.fixture.finishBarge());
+  await evaluate(() => window.fixture.finishBarge('You heard this. Stop and let me continue'));
   await wait(() => window.fixture.transcripts.length === 5);
+  await transcript.getByText('Stop and let me continue', { exact: true }).waitFor();
+  await transcript.getByRole('status').getByText('Sent', { exact: true }).waitFor();
   const interrupt = await evaluate(() => window.fixture.transcripts.at(-1));
+  assert.equal(interrupt.body, 'Stop and let me continue');
   assert.equal(interrupt.voice.interrupted_reply_id, 'reply_4');
   assert.equal(interrupt.voice.heard_until, 'You heard this.'.length);
   assert.ok(await evaluate(() => window.fixture.activity.includes('desktop:barge_in')));
@@ -289,7 +321,7 @@ try {
   const opus = await evaluate(() => window.fixture.probeOpus());
   if (opus) assert.ok(opus.pages > 3 && Math.abs(opus.seconds - 0.384) < 0.025, 'native Ogg/Opus matches source duration');
   assert.deepEqual(pageErrors, []);
-  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'local Silero audio graph'],
+  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'live caption/filter/send/discard', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'local Silero audio graph'],
     opus, screenshots: 10, out: dir };
   await fs.writeFile(path.join(dir, 'results.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));

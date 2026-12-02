@@ -43,12 +43,16 @@ export interface ReplyObservation {
   interrupted?: boolean;
 }
 type State = 'waking' | 'listening' | 'thinking' | 'speaking' | 'paused';
+export type TranscriptCaption =
+  | { state: 'preview' | 'sending' | 'sent'; text: string }
+  | { state: 'not-sent'; reason: 'no speech' | 'filtered as echo' | 'microphone muted' | 'transcription failed' | 'delivery failed' };
 interface Active {
   target: CallTarget;
   since: number;
   state: State;
   muted: boolean;
   caption: string;
+  transcript?: TranscriptCaption;
   analyser?: AnalyserNode;
 }
 interface Conflict { target: CallTarget; focus: CallFocus }
@@ -86,6 +90,7 @@ const PING_TIMEOUT_MS = 65_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const ACK_WINDOW = 64;
 const ECHO_TAIL_MS = 1500;
+const TRANSCRIPT_RESULT_MS = 5000;
 
 interface EchoOutput {
   sequence: number;
@@ -164,6 +169,8 @@ interface Run {
   played: boolean;
   ring: Float32Array[];
   speech?: Utterance;
+  transcriptUtterance?: string;
+  transcriptTimer?: ReturnType<typeof setTimeout>;
   recentOutput: EchoOutput[];
   outputSeq: number;
   held: boolean;
@@ -261,6 +268,21 @@ export class CallManager {
   }
   private error(r: Run, text: string, retrySpeech = false) {
     if (this.isCurrent(r)) this.update({ error: { target: r.target, text, retrySpeech } });
+  }
+  private clearTranscript(r: Run) {
+    clearTimeout(r.transcriptTimer);
+    r.transcriptTimer = undefined;
+    r.transcriptUtterance = undefined;
+    if (this.state.active?.transcript) this.view(r, { transcript: undefined });
+  }
+  private showTranscript(r: Run, speech: Utterance, transcript: TranscriptCaption) {
+    if (!this.isCurrent(r) || r.transcriptUtterance !== speech.id) return;
+    clearTimeout(r.transcriptTimer);
+    r.transcriptTimer = undefined;
+    this.view(r, { transcript });
+    if (transcript.state === 'sent' || transcript.state === 'not-sent') {
+      r.transcriptTimer = setTimeout(() => this.clearTranscript(r), TRANSCRIPT_RESULT_MS);
+    }
   }
   private setPhase(r: Run) {
     const state = r.pausedAt ? 'paused' : !r.ready ? 'waking' : r.played ? 'speaking' :
@@ -391,6 +413,7 @@ export class CallManager {
     catch { this.pause(r); return false; }
   }
   private closeAttachment(r: Run, keepStatus = false) {
+    this.clearTranscript(r);
     clearTimeout(r.watchdog);
     clearTimeout(r.statusTimer);
     r.statusTimer = undefined;
@@ -506,7 +529,12 @@ export class CallManager {
     if (muted) {
       r.ring = [];
       r.held = false;
-      if (r.speech) { r.speech.discarded = true; r.speech.finishing = true; r.speech.frames = []; }
+      if (r.speech) {
+        r.speech.discarded = true;
+        r.speech.finishing = true;
+        r.speech.frames = [];
+        this.showTranscript(r, r.speech, { state: 'not-sent', reason: 'microphone muted' });
+      }
       r.playback.duck(false);
     }
     this.send(r, { type: muted ? 'mute' : 'unmute' });
@@ -558,6 +586,8 @@ export class CallManager {
     this.trackEcho(r, speech);
     if (!this.send(r, { type: 'speech.start', utterance_id: speech.id })) return;
     r.speech = speech;
+    this.clearTranscript(r);
+    r.transcriptUtterance = speech.id;
     if (r.codec === 'ogg-opus') speech.frames = [...r.ring];
     else for (const frame of r.ring) this.sendAudio(r, pcm16(frame));
   }
@@ -569,6 +599,7 @@ export class CallManager {
     this.trackEcho(r, speech);
     speech.finishing = true;
     speech.discarded = !valid;
+    if (!valid) this.showTranscript(r, speech, { state: 'not-sent', reason: 'no speech' });
     this.setPhase(r);
     try {
       if (valid && speech.frames.length && capture) {
@@ -836,6 +867,7 @@ export class CallManager {
       if (!this.isCurrent(r)) return;
       if (!acknowledged || !socket || !this.isCurrent(r, socket)) {
         r.retrySpeech = { speech, text };
+        this.showTranscript(r, speech, { state: 'not-sent', reason: 'delivery failed' });
         this.error(r, acknowledged
           ? 'The call disconnected before your message was sent.'
           : 'Could not stop the previous agent turn. Your message was not sent.', true);
@@ -844,8 +876,16 @@ export class CallManager {
       this.clearRetrySpeech(r);
       r.posting.set(voice.utterance_id, { interrupted: false });
       const mid = await this.env.send(r.target, text, voice, r.captureAbort?.signal ?? r.abort.signal);
-      if (this.isCurrent(r, socket)) this.register(r.target.conversationId, voice, mid);
-    } catch { if (socket && this.isCurrent(r, socket)) this.error(r, 'The transcript could not be sent.'); }
+      if (this.isCurrent(r, socket)) {
+        this.register(r.target.conversationId, voice, mid);
+        this.showTranscript(r, speech, { state: 'sent', text });
+      }
+    } catch {
+      if (socket && this.isCurrent(r, socket)) {
+        this.showTranscript(r, speech, { state: 'not-sent', reason: 'delivery failed' });
+        this.error(r, 'The transcript could not be sent.');
+      }
+    }
     finally { r.posting.delete(voice.utterance_id); }
   }
   private clearRetrySpeech(r: Run) {
@@ -1117,8 +1157,15 @@ export class CallManager {
         break;
       case 'transcript.partial': {
         const speech = r.speech;
-        if (speech && speech.id === event.utterance_id && !speech.discarded && typeof event.text === 'string' &&
-            this.cleanSpeech(r, speech, event.text)) this.confirm(r, speech);
+        if (speech && speech.id === event.utterance_id && !speech.discarded && speech.final === undefined &&
+            typeof event.text === 'string') {
+          const text = this.cleanSpeech(r, speech, event.text);
+          if (!speech.finishing && r.transcriptUtterance === speech.id) {
+            // Replace the entire hypothesis, including when filtering removes it.
+            this.view(r, { transcript: text ? { state: 'preview', text } : undefined });
+          }
+          if (text && event.stage !== 'snapshot') this.confirm(r, speech);
+        }
         break;
       }
       case 'transcript.final': {
@@ -1128,8 +1175,14 @@ export class CallManager {
           speech.echoOutput.clear();
           speech.legacyEcho = undefined;
           speech.language = typeof event.language === 'string' ? event.language : undefined;
-          if (speech.final) this.confirm(r, speech);
-          else speech.discarded = true;
+          if (speech.final) {
+            this.showTranscript(r, speech, { state: 'sending', text: speech.final });
+            this.confirm(r, speech);
+          } else {
+            speech.discarded = true;
+            this.showTranscript(r, speech, { state: 'not-sent',
+              reason: withoutEcho(event.text, []) ? 'filtered as echo' : 'no speech' });
+          }
         }
         break;
       }
@@ -1138,6 +1191,10 @@ export class CallManager {
         if (r.speech && r.speech.id === event.utterance_id) {
           const speech = r.speech;
           r.speech = undefined;
+          if (!speech.discarded && !speech.final) {
+            this.showTranscript(r, speech, { state: 'not-sent',
+              reason: event.error || event.type === 'speech.busy' ? 'transcription failed' : 'no speech' });
+          }
           if (event.type === 'speech.ready') void this.submit(r, speech);
           else this.send(r, { type: 'speech.discard', utterance_id: speech.id });
           r.playback.duck(false);

@@ -239,10 +239,11 @@ Object.assign(window, {
     idle: () => { for (let i = 0; i < 12; i++) capture?.frame(frame); },
     speak: () => { capture?.start(); capture?.frame(frame); capture?.end(true); },
     startBarge: () => { capture?.start(); capture?.frame(frame); },
-    partial: (text: string) => {
+    partial: (text: string, stage?: string) => {
       const socket = focus && sockets.get(focus.device_id);
-      socket?.emit({ type: 'transcript.partial', utterance_id: socket.speech, text });
+      socket?.emit({ type: 'transcript.partial', utterance_id: socket.speech, text, stage });
     },
+    discardSpeech: () => capture?.end(false),
     finishBarge: (text = 'Stop and let me continue') => { finalSpeech = text; capture?.end(true); },
     visibility: (state: DocumentVisibilityState) => {
       Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });

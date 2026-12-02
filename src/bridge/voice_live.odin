@@ -15,7 +15,11 @@ import ws "odin_test:lib/ws"
 
 BRIDGE_VOICE_CALLS_CAP :: 32
 BRIDGE_VOICE_QUEUE_CAP :: 128 * 1024
-BRIDGE_VOICE_AUDIO_CAP :: 60 * 48000
+BRIDGE_VOICE_PCM_BYTES_PER_SECOND :: 48000
+BRIDGE_VOICE_AUDIO_CAP :: 60 * BRIDGE_VOICE_PCM_BYTES_PER_SECOND
+BRIDGE_VOICE_SNAPSHOT_STEP :: 9 * BRIDGE_VOICE_PCM_BYTES_PER_SECOND / 10
+BRIDGE_VOICE_SNAPSHOT_AUTO_STEP :: 3 * BRIDGE_VOICE_SNAPSHOT_STEP
+BRIDGE_VOICE_SNAPSHOT_TIMEOUT_MS :: 4000
 BRIDGE_VOICE_TTS_CAP :: 512 * 1024
 BRIDGE_VOICE_DRAIN_BUDGET :: 64 * 1024
 
@@ -28,12 +32,13 @@ Bridge_Voice_Attachment :: struct {
 	stop, finished: bool,
 	// The rest belongs exclusively to the attachment worker.
 	stt: speech.Realtime_STT,
-	file_stt: ^Bridge_Voice_File_STT,
+	file_stt, snapshot_stt: ^Bridge_Voice_File_STT,
+	snapshot_bytes: int,
 	stt_command, tts_command: Maybe(c.Voice_Test_Command),
 	codec, utterance: string,
 	language: speech.Language_Policy,
 	voice_by_language: map[string]string,
-	collecting, waiting: bool,
+	collecting, waiting, stt_failed: bool,
 	last_speech, speech_started: time.Tick,
 	pcm_or_ogg: [dynamic]byte,
 	filter: speech.Speakable_Filter,
@@ -51,7 +56,7 @@ Bridge_Voice_File_STT :: struct {
 	attachment: ^Bridge_Voice_Attachment,
 	worker: ^thread.Thread,
 	clip: [dynamic]byte,
-	pcm: bool,
+	pcm, advisory: bool,
 	language: string,
 	cancel, done: bool,
 	text, detected, err: string,
@@ -226,6 +231,7 @@ bridge_voice_required_control :: proc(entry: ^Bridge_Voice_Attachment, control: 
 }
 
 bridge_voice_stt_error :: proc(entry: ^Bridge_Voice_Attachment, error: string) {
+	entry.stt_failed = true
 	bridge_voice_required_control(entry, {type = "error", error = error})
 }
 
@@ -268,7 +274,8 @@ bridge_voice_worker :: proc(data: rawptr) {
 	entry.stt_command, entry.tts_command = input.stt, input.tts
 	entry.language.pinned, entry.voice_by_language = input.language, input.voice_by_language
 	defer bridge_voice_stt_reset(entry, true)
-	defer bridge_voice_file_destroy(entry)
+	defer bridge_voice_file_destroy(&entry.file_stt)
+	defer bridge_voice_file_destroy(&entry.snapshot_stt)
 	defer delete(entry.language.locked)
 	defer bridge_voice_tts_destroy(entry)
 	if stt, ok := input.stt.?; ok {
@@ -327,7 +334,11 @@ bridge_voice_apply :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_
 
 bridge_voice_stt_reset :: proc(entry: ^Bridge_Voice_Attachment, close: bool) {
 	entry.collecting, entry.waiting = false, false
-	if entry.utterance != "" do bridge_voice_required_control(entry, {type = "speech.ready", utterance_id = entry.utterance})
+	if entry.snapshot_stt != nil do speech.cancel(&entry.snapshot_stt.cancel)
+	entry.snapshot_bytes = 0
+	if entry.utterance != "" do bridge_voice_required_control(entry, {type = "speech.ready",
+		utterance_id = entry.utterance, error = "voice_stt_failed" if entry.stt_failed else ""})
+	entry.stt_failed = false
 	delete(entry.utterance)
 	entry.utterance = ""
 	delete(entry.pcm_or_ogg)
@@ -390,6 +401,9 @@ bridge_voice_final :: proc(entry: ^Bridge_Voice_Attachment, text, language: stri
 
 bridge_voice_stt_finish :: proc(entry: ^Bridge_Voice_Attachment) {
 	entry.collecting = false
+	// Do not join the advisory job here. Final STT can queue independently
+	// while cancellation releases any engine slot held by the snapshot.
+	if entry.snapshot_stt != nil do speech.cancel(&entry.snapshot_stt.cancel)
 	if entry.stt.connected {
 		entry.waiting = speech.realtime_commit(&entry.stt)
 		if !entry.waiting { bridge_voice_stt_error(entry, "voice_realtime_commit_failed"); bridge_voice_stt_reset(entry, true) }
@@ -424,12 +438,20 @@ bridge_voice_file_worker :: proc(data: rawptr) {
 	clip := job.clip[:]
 	if job.pcm do clip = bridge_voice_wav(clip)
 	if len(clip) == 0 do return
-	qerr := speech.queue_acquire(&bridge_speech_queue, .Live_Call, &job.cancel, 5*time.Second)
-	if qerr != "" { job.err = strings.clone(string(qerr)); return }
+	if job.advisory {
+		if !speech.queue_try_acquire(&bridge_speech_queue, &job.cancel) do return
+	} else {
+		qerr := speech.queue_acquire(&bridge_speech_queue, .Live_Call, &job.cancel, 5*time.Second)
+		if qerr != "" { job.err = strings.clone(string(qerr)); return }
+	}
 	defer speech.queue_release(&bridge_speech_queue)
 	p, err := bridge_voice_provider(cmd)
 	if err != "" { job.err = strings.clone(err); return }
-	if !bridge_voice_control(entry, {type = "meter.stt"}) do return
+	if job.advisory {
+		p.config.connect_timeout_ms = min(p.config.connect_timeout_ms, BRIDGE_VOICE_SNAPSHOT_TIMEOUT_MS)
+		p.config.request_timeout_ms = min(p.config.request_timeout_ms, BRIDGE_VOICE_SNAPSHOT_TIMEOUT_MS)
+	}
+	if sync.atomic_load(&job.cancel) || !bridge_voice_control(entry, {type = "meter.stt"}) do return
 	result, _, stt_err := speech.transcribe(p, clip, {language = job.language,
 		detect_language = true, cancel = &job.cancel}, max_seconds = 60)
 	if stt_err != "" { job.err = strings.clone(string(stt_err)); return }
@@ -445,14 +467,53 @@ bridge_voice_file_free :: proc(job: ^Bridge_Voice_File_STT) {
 	free(job)
 }
 
-bridge_voice_file_destroy :: proc(entry: ^Bridge_Voice_Attachment) {
-	job := entry.file_stt
+bridge_voice_file_destroy :: proc(slot: ^^Bridge_Voice_File_STT) {
+	job := slot^
 	if job == nil do return
 	speech.cancel(&job.cancel)
 	thread.join(job.worker)
 	thread.destroy(job.worker)
 	bridge_voice_file_free(job)
-	entry.file_stt = nil
+	slot^ = nil
+}
+
+bridge_voice_snapshot_poll :: proc(entry: ^Bridge_Voice_Attachment) {
+	if job := entry.snapshot_stt; job != nil {
+		if !sync.atomic_load(&job.done) do return
+		if entry.collecting && !sync.atomic_load(&job.cancel) && job.err == "" &&
+		   len(job.text) <= 4096 && strings.trim_space(job.text) != "" {
+			// Only an Auto request with a valid language code can establish a
+			// lock. The duration comes from the copied PCM, not wall time.
+			if job.language == "" && bridge_voice_snapshot_language_valid(job.detected) {
+				previous := entry.language.locked
+				recognized := time.Duration(len(job.clip))*time.Second / BRIDGE_VOICE_PCM_BYTES_PER_SECOND
+				_ = speech.language_observe(&entry.language, job.detected, recognized)
+				if previous == "" && entry.language.locked != "" do entry.language.locked = strings.clone(entry.language.locked)
+			}
+			_ = bridge_voice_control(entry, {type = "transcript.partial", stage = "snapshot",
+				utterance_id = entry.utterance, text = job.text})
+		}
+		bridge_voice_file_destroy(&entry.snapshot_stt)
+	}
+	cmd, has := entry.stt_command.?
+	if !entry.collecting || !has || entry.codec != "pcm16" || cmd.config.protocol != "openai-transcriptions" do return
+	language := speech.stt_language(speech.stt_language(entry.language.locked, entry.language.pinned), cmd.config.language)
+	step := BRIDGE_VOICE_SNAPSHOT_AUTO_STEP if language == "" else BRIDGE_VOICE_SNAPSHOT_STEP
+	if len(entry.pcm_or_ogg)-entry.snapshot_bytes < step || len(entry.pcm_or_ogg)%2 != 0 do return
+	entry.snapshot_bytes = len(entry.pcm_or_ogg)
+	job := new(Bridge_Voice_File_STT)
+	job.attachment, job.pcm, job.advisory = entry, true, true
+	job.language = strings.clone(language)
+	append(&job.clip, ..entry.pcm_or_ogg[:])
+	job.worker = thread.create_and_start_with_data(job, bridge_voice_file_worker)
+	if job.worker == nil { bridge_voice_file_free(job); return }
+	entry.snapshot_stt = job
+}
+
+bridge_voice_snapshot_language_valid :: proc(code: string) -> bool {
+	if len(code) != 2 && len(code) != 3 do return false
+	for ch in code do if ch < 'a' || ch > 'z' do return false
+	return true
 }
 
 bridge_voice_stt_poll :: proc(entry: ^Bridge_Voice_Attachment) {
@@ -460,13 +521,14 @@ bridge_voice_stt_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		if !sync.atomic_load(&job.cancel) {
 			if job.err != "" { bridge_voice_stt_error(entry, job.err) } else { bridge_voice_final(entry, job.text, job.detected) }
 		}
-		bridge_voice_file_destroy(entry)
+		bridge_voice_file_destroy(&entry.file_stt)
 		bridge_voice_stt_reset(entry, false)
 	}
 	if entry.collecting && time.tick_since(entry.speech_started) >= 60*time.Second {
 		bridge_voice_stt_error(entry, "voice_utterance_limit")
 		bridge_voice_stt_reset(entry, true)
 	}
+	bridge_voice_snapshot_poll(entry)
 	if !entry.stt.connected do return
 	if !entry.collecting && time.tick_since(entry.last_speech) >= 20*time.Second {
 		if entry.waiting do bridge_voice_stt_error(entry, "voice_realtime_timeout")

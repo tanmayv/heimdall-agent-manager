@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Icon, IconButton } from '@ui';
 import { useCallManager, useCallSnapshot } from './CallProvider';
 import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
-import type { CallTarget } from '../../services/voice/CallManager';
+import type { CallTarget, TranscriptCaption } from '../../services/voice/CallManager';
 
 const states = { waking: 'Waking', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', paused: 'Paused' };
 const button = 'window-no-drag rounded-md px-2 py-1 font-medium hover:bg-neutral-soft focus-visible:shadow-focus';
@@ -91,6 +91,18 @@ function Waveform({ analyser, running }: { analyser?: AnalyserNode; running: boo
     aria-hidden="true" data-debug-id="voice-playback-waveform" />;
 }
 
+function SpeechCaption({ caption }: { caption: TranscriptCaption }) {
+  const label = caption.state === 'not-sent' ? 'Not sent: ' + caption.reason :
+    caption.state === 'sending' ? 'Sending' : caption.state === 'sent' ? 'Sent' : '';
+  return <p className="mt-1 flex min-w-0 flex-wrap gap-x-2 text-muted" data-debug-id="voice-transcript-caption">
+    {caption.state !== 'not-sent' && <span className="min-w-0 [overflow-wrap:anywhere]">
+      <span className="font-medium text-primary">You:</span>{' '}
+      <bdi dir="auto">{caption.text}</bdi>
+    </span>}
+    {label && <span role="status">{label}</span>}
+  </p>;
+}
+
 export function CallStrip({ conversationId }: { conversationId: string }) {
   const manager = useCallManager();
   const { active, error } = useCallSnapshot();
@@ -114,6 +126,7 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
       </div>
     </div>}
     {active?.caption && here && <p role="status" className="mt-1 break-words text-muted" data-debug-id="voice-call-caption">{active.caption}</p>}
+    {here && active.transcript && <SpeechCaption caption={active.transcript} />}
     {issue && <p role="alert" className="mt-1 text-danger">{issue}{' '}
       {here && error?.retrySpeech && <IconButton icon="refresh" label="Retry message" size="sm"
         className={callAction + ' align-middle'} onClick={manager.retrySpeech}
