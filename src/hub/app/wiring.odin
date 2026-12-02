@@ -102,6 +102,10 @@ App_Graph :: struct {
 	billing: billing_service.Service,
 	// Per-owner budgets (design Q0): registry, declarations, quota lookup.
 	budgets: budgets_service.Catalog,
+	// Storage totals (Q6, section 8.5): account_usage reads and the reconcile job.
+	sqlite_usage: sqlite.Usage_Repo_SQLite,
+	usage_repo: iface.Usage_Repository,
+	usage_reconciler: budgets_service.Usage_Reconciler,
 	billing_handlers: http.Billing_Handlers,
 	sqlite_users: sqlite.User_Repo_SQLite,
 	sqlite_sessions: sqlite.Session_Repo_SQLite,
@@ -381,6 +385,13 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	budgets_service.metrics_init(&graph.budgets, metrics.global())
 	graph.billing.quotas_invalidated_ctx = &graph.budgets
 	graph.billing.on_quotas_invalidated = budgets_service.invalidate_quotas
+	// Storage quotas (section 8.5): totals for the account view, hourly reconcile.
+	graph.usage_repo = sqlite.new_usage_repository(&graph.sqlite_usage, &graph.db)
+	graph.budgets.usage_repo = &graph.usage_repo
+	graph.billing.usage_ctx = &graph.budgets
+	graph.billing.usage_rows = budgets_service.usage_rows_hook
+	graph.usage_reconciler = budgets_service.Usage_Reconciler{repo = &graph.usage_repo, clock = &graph.clock}
+	budgets_service.usage_metrics_init(&graph.usage_reconciler, metrics.global())
 	graph.billing_handlers = http.Billing_Handlers{auth = &graph.auth, billing = &graph.billing, ui_origin = config.ui_origin}
 
 	graph.repos.apps = sqlite.new_app_repository(&graph.sqlite_apps, &graph.db)
@@ -490,6 +501,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.content = content_service.new_content_service_with_runtime(&graph.repos.content, &graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.taskchains, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.content.agent_configuration_service = &graph.agents
 	graph.content.title_nudge_cooldown_seconds = config.title_nudge_cooldown_seconds
+	graph.content.storage_check = budgets_service.storage_artifacts_check(&graph.budgets)
 	graph.taskchains = taskchain_service.new_taskchain_service_with_runtime(&graph.repos.taskchains, &graph.repos.agents, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.taskchains.agent_service = &graph.agents
 	graph.taskchains.event_bus = &graph.event_bus

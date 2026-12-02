@@ -19,6 +19,10 @@ Canonical_Intake :: struct {
 	delivery: content.Message_Delivery,
 }
 
+// CHANNEL_MEDIA_STORAGE_FULL replaces an attachment the owner's artifact
+// storage (storage.artifacts, budgets Q6) cannot hold.
+CHANNEL_MEDIA_STORAGE_FULL :: "Attachment not stored: your artifact storage is full."
+
 // Verified providers share this admission. No raw text is committed or put in
 // a legacy queue. The caller may not advance its cursor on a Retry result.
 accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Service, provider: string, event: channel.Inbound) -> (Canonical_Intake, domain.Domain_Error) {
@@ -71,10 +75,17 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 		media_err: domain.Domain_Error
 		media,media_note,media_err = seal_canonical_channel_media(s,owner,binding.binding_id,id,provider,event)
 		if media_err.code!=.None do return {.Retry,"",{}},media_err
+		if media.token!="" && !content.artifact_storage_fits(svc,owner,len(media.token)) {
+			// storage.artifacts is full (budgets Q6): the message is delivered
+			// with a note in place of the attachment instead of being retried.
+			delete(media.token)
+			media.token=""
+			media_note=CHANNEL_MEDIA_STORAGE_FULL
+		}
 		message.kind=.Text
 		if event.media.kind==.Voice || event.media.kind==.Audio {
 			if media.token=="" {
-				if media_note!="not transcribed: too large" do media_note="not transcribed: audio unavailable"
+				if media_note!="not transcribed: too large" && media_note!=CHANNEL_MEDIA_STORAGE_FULL do media_note="not transcribed: audio unavailable"
 			} else if media.duration_s>contracts.VOICE_NOTE_MAX_SECONDS {
 				media_note="not transcribed: too long"
 			} else {

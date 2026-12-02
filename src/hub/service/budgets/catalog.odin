@@ -8,10 +8,12 @@ package budgets
 import "core:encoding/json"
 import "core:fmt"
 import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
 import budget "odin_test:lib/budget"
 import metrics "odin_test:lib/metrics"
 
 MIB :: 1024 * 1024
+GIB :: 1024 * MIB
 
 // Catalog holds the registry and a stable handle per declared resource.
 // Built-in values are the "Built-in" column of section 8.1 (Hobbyist equals
@@ -43,6 +45,10 @@ Catalog :: struct {
 	bridge_frames:  ^budget.Resource,
 	relay_bytes:    ^budget.Resource,
 	tunnel_bytes:   ^budget.Resource,
+	// Stored bytes per owner (Q6, section 8.5; storage.odin)
+	storage_artifacts: ^budget.Resource,
+	storage_content:   ^budget.Resource,
+	usage_repo:        ^iface.Usage_Repository, // totals for the account usage list
 	// Client IPs are resolved behind these proxies (X-Forwarded-For).
 	trusted_cidrs:  []string,
 	// Test builds: a request that ends unmetered fails loudly (section 3.2).
@@ -83,6 +89,12 @@ catalog_init :: proc(c: ^Catalog, lookup: budget.Limit_Lookup = {}) {
 	c.bridge_frames = budget.declare(r, {name = "bridge.frames", kind = .Rate, unit = "frame", scope = .Owner, rate = 5000, burst = 20000, on_full = .Delay, mode = .Observe})
 	c.relay_bytes = budget.declare(r, {name = "relay.bytes", kind = .Rate, unit = "byte", scope = .Owner, rate = 32 * MIB, burst = 64 * MIB, on_full = .Delay, mode = .Observe})
 	c.tunnel_bytes = budget.declare(r, {name = "tunnel.bytes", kind = .Rate, unit = "byte", scope = .Owner, rate = 16 * MIB, burst = 32 * MIB, on_full = .Delay, mode = .Observe})
+	// Storage (section 8.5). Totals are kept by triggers (account_usage). Both
+	// ship in observe (decision 12): an operator enforces storage.artifacts with a
+	// '*' row after reading the first reconcile totals. storage.content is never
+	// checked on a write path: users cannot delete that data yet (decision 11).
+	c.storage_artifacts = budget.declare(r, {name = "storage.artifacts", kind = .Stock, unit = "byte", scope = .Owner, max = 5 * GIB, mode = .Observe})
+	c.storage_content = budget.declare(r, {name = "storage.content", kind = .Stock, unit = "byte", scope = .Owner, max = 1 * GIB, mode = .Observe})
 }
 
 // apply_settings applies HEIMDALL_BUDGETS_JSON (section 8.3). Startup only.
@@ -126,7 +138,10 @@ refusal_error :: proc(d: budget.Decision) -> domain.Domain_Error {
 	case .Default:
 	}
 	if r.kind != .Rate && d.plan_label != "" && !d.global {
-		return domain.plan_limit_error(name, d.allowed, d.current, d.plan_label)
+		// Today's plan_limit_error body (domain/errors.odin) plus the unit, so a
+		// storage refusal says its values are bytes (section 8.5).
+		message := fmt.tprintf("%s plan limit reached (%s: %d allowed, %d current). Upgrade your plan to continue.", d.plan_label, name, d.allowed, d.current)
+		return domain.domain_error(.Plan_Limit_Reached, message, details_json(d, name, false))
 	}
 	seconds := max((d.retry_after_ms + 999) / 1000, 1)
 	unit := "second" if seconds == 1 else "seconds"

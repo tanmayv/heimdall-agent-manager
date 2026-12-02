@@ -298,3 +298,34 @@ test_verified_subscription_event_is_parsed_and_persisted :: proc(t: ^testing.T) 
 	ten, _ := strings.replace(body, ".123456Z", ".1234567890Z", 1)
 	testing.expect_value(t, receive_webhook(&service, signature_for(ten), ten).code, domain.Error_Code.Validation_Failed)
 }
+
+// Budgets Q6 (section 8.5): the account view carries the usage rows the hook
+// returns, and a hook failure leaves the list empty instead of failing the view.
+@(test)
+test_account_view_lists_usage :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	fixture: Fixture; repo: iface.Billing_Repository; clock: platform.Clock
+	service := fixture_setup(&fixture, &repo, &clock)
+	view, err := account_view(&service, "alice")
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect_value(t, len(view.usage), 0) // no hook wired
+	rows :: proc(ctx: rawptr, user_id: string) -> ([]domain.Usage_Row, domain.Domain_Error) {
+		if user_id != "alice" do return nil, domain.domain_error(.Internal_Error, "wrong user")
+		out := make([]domain.Usage_Row, 1, context.temp_allocator)
+		out[0] = {resource = "storage.artifacts", label = "Artifact storage", used = 734003200, allowed = 1073741824, unit = "byte"}
+		return out, {}
+	}
+	service.usage_rows = rows
+	view, err = account_view(&service, "alice")
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	if testing.expect_value(t, len(view.usage), 1) do testing.expect_value(t, view.usage[0].used, 734003200)
+	encoded, _ := json.marshal(view, allocator = context.temp_allocator)
+	testing.expect(t, strings.contains(string(encoded), `"usage":[{"resource":"storage.artifacts","label":"Artifact storage","used":734003200,"allowed":1073741824,"unit":"byte"}]`), string(encoded))
+	failing :: proc(ctx: rawptr, user_id: string) -> ([]domain.Usage_Row, domain.Domain_Error) {
+		return nil, domain.domain_error(.Internal_Error, "database is busy")
+	}
+	service.usage_rows = failing
+	view, err = account_view(&service, "alice")
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect_value(t, len(view.usage), 0)
+}

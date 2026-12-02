@@ -97,3 +97,14 @@ entitlement_limit_error :: proc(source: Entitlement_Lookup, user_id, limit: stri
 	if source.limit_error != nil do return source.limit_error(source.ctx, user_id, limit, allowed, current)
 	return plan_limit_error(limit, allowed, current, "Current")
 }
+
+// Usage_Row is one line of "used of allowed" in GET /api/v1/account/billing
+// (budgets design Q0 section 8.5). allowed -1 = unlimited. A resource declared
+// later appears in the list without a UI change.
+Usage_Row :: struct {
+	resource: string `json:"resource"`,
+	label:    string `json:"label"`,
+	used:     int    `json:"used"`,
+	allowed:  int    `json:"allowed"`,
+	unit:     string `json:"unit"`,
+}

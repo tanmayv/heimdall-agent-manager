@@ -16,6 +16,8 @@ Code:
 | `src/hub/transport/http/budget_routes.odin` | The only place a route leaves its default class |
 | `src/hub/service/billing/entitlements.odin` | Quota rows are read with the entitlement cache (`budget_limit_lookup`) |
 | `src/hub/repository/sqlite/migrations/budgets_001_quota_tables.sql` | `plan_quotas`, `account_quota_overrides`, Free plan rows |
+| `src/hub/repository/sqlite/migrations/budgets_002_account_usage.sql` | `account_usage`, the storage triggers, Free and Hobbyist storage rows |
+| `src/hub/service/budgets/storage.odin` | Storage check for artifacts, reconcile job, the account usage list |
 
 ## Adding a quota to a feature
 
@@ -195,6 +197,56 @@ An unknown resource or invalid value stops the Hub at start (exit 2).
 `ham-ctl` and the bridge relay wait out a `429` (up to three times, at most
 30 s per wait) before reporting it.
 
+## Storage quotas
+
+Two stock resources count stored bytes per user (stored size: most user text
+arrives encrypted, so about 4/3 of the plaintext):
+
+| Resource | Counts | Built-in | Free | Hobbyist | Mode |
+|---|---|---|---|---|---|
+| `storage.artifacts` | `artifacts.size_bytes` | 5 GiB | 1 GiB | 10 GiB | `observe`; enforce after reading the first reconcile totals |
+| `storage.content` | chat and channel messages, task comments, memories, issues, issue comments, templates | 1 GiB | 250 MiB | 2 GiB | `observe` only: users cannot delete this data yet |
+
+Bridge disks do not count: they are the user's machines.
+
+- **Totals.** `account_usage` holds one row per user and resource. Triggers on
+  every counted table change it in the same statement as the write, so any
+  writer is counted. A missing row means "not yet counted": the first artifact
+  write of a user counts the total once, and the reconcile job fills in the rest.
+- **Check.** `content.create_artifact` (HTTP, agent actions, MCP and bot media
+  all go through it) reads the total and stores the artifact under one hold of
+  the database lock, so two uploads cannot both pass when only one fits. A save
+  that does not grow an artifact is never refused.
+- **At the limit** (enforce): a new artifact gets `402 plan_limit_reached` with
+  `limit`, `allowed`, `current` and `unit: "byte"` (`429` on a Hub without plan
+  limits). Nothing is ever deleted; reading, listing, downloading and deleting
+  always work, and a user over quota after a downgrade keeps their data. Bot
+  media that does not fit is not stored and the message is delivered with a
+  note in its place. Voice-reply audio of an already delivered reply is counted
+  but never refused.
+- **Reconcile.** An hourly job (content daily) recomputes every user's total in
+  batches of 200 under the database lock, corrects it, and counts each
+  correction in `heimdall_usage_reconcile_drift_total{resource}`, which should
+  stay at zero. Each run logs `ham-hub usage reconcile <resource>: users=…
+  total_bytes=… max_user_bytes=…`: the numbers to read before enforcing.
+- **Account.** `GET /api/v1/account/billing` returns `usage: [{resource, label,
+  used, allowed, unit}]` (`allowed: -1` = unlimited); Settings → Account shows
+  each row as "700 MB of 1 GB" with a bar and warns from 80%.
+
+To enforce artifact storage on the whole Hub:
+
+```sql
+INSERT OR REPLACE INTO plan_quotas VALUES ('*', 'storage.artifacts', '{"mode":"enforce"}');
+```
+
+**Adding a counted table.** Add the three triggers (`account_usage_<table>_ai`,
+`_ad`, `_au`) in a migration and a row to `USAGE_COUNTED_TABLES`
+(`usage_repo_sqlite.odin`) with the same size expression. Never write a counted
+table with `REPLACE` (its implicit delete fires no delete trigger), and a
+migration that rebuilds a counted table must recreate its triggers.
+`test_account_usage_every_counted_table_has_triggers` and
+`test_account_usage_triggers_match_reconcile` fail otherwise.
+
 ## Metrics
 
 On the private metrics listener:
@@ -207,6 +259,7 @@ On the private metrics listener:
 | `heimdall_budget_accounts{scope}` | Live accounts (owner, ip) |
 | `heimdall_budget_unknown_quota_total` | Ignored quota rows |
 | `heimdall_budget_unmetered_total{route}` | Requests that escaped metering; must be zero |
+| `heimdall_usage_reconcile_drift_total{resource}` | Storage totals the reconcile job corrected; should be zero |
 
 `GET /budgets/top` on the same listener returns, per resource, the ten
 principals with the most refusals (then use) in the current window: who is

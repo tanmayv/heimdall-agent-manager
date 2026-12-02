@@ -9,6 +9,7 @@ import taskv2 "odin_test:hub/service/taskv2"
 import bots "odin_test:hub/service/bots"
 import apps_service "odin_test:hub/service/apps"
 import retention_service "odin_test:hub/service/retention"
+import budgets_service "odin_test:hub/service/budgets"
 
 run :: proc(config: Hub_Config) -> (bool, string) {
 	graph: App_Graph
@@ -28,6 +29,9 @@ run :: proc(config: Hub_Config) -> (bool, string) {
 	// Retention has its own thread so a slow cleanup never delays the reaper.
 	// thread-spawn: startup (caller's allocator is the process heap)
 	thread.run_with_data(rawptr(&graph.retention), retention_thread_entry)
+	// Storage totals (budgets Q6): hourly reconcile; the first pass is the backfill.
+	// thread-spawn: startup (caller's allocator is the process heap)
+	thread.run_with_data(rawptr(&graph.usage_reconciler), usage_reconcile_thread_entry)
 	// Apps & Scripts: every open run converges from its stored state, also after a Hub restart.
 	// thread-spawn: startup (caller's allocator is the process heap)
 	thread.run_with_data(rawptr(&graph.apps), apps_thread_entry)
@@ -67,6 +71,12 @@ run :: proc(config: Hub_Config) -> (bool, string) {
 retention_thread_entry :: proc(data: rawptr) {
 	if data == nil do return
 	retention_service.loop((^retention_service.Worker)(data))
+}
+
+// usage_reconcile_thread_entry adapts budgets.usage_reconcile_loop to the thread.run_with_data ABI.
+usage_reconcile_thread_entry :: proc(data: rawptr) {
+	if data == nil do return
+	budgets_service.usage_reconcile_loop((^budgets_service.Usage_Reconciler)(data))
 }
 
 // apps_thread_entry adapts apps.reconcile_loop to the thread.run_with_data ABI.
