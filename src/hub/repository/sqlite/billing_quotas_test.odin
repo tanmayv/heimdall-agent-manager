@@ -45,10 +45,11 @@ test_quota_tables_migration_and_rows :: proc(t: ^testing.T) {
 	testing.expect_value(t, count(rows, .Plan, "ws.user", `{"max":10}`), 0) // another plan's row
 	seeded := 0
 	for row in rows do if row.source == .Plan do seeded += 1
-	testing.expect_value(t, seeded, 14)
-	// Bob on Hobbyist: no overrides, Hobbyist rows, '*' rows.
+	testing.expect_value(t, seeded, 16) // 14 from budgets_001, 2 storage rows from budgets_002
+	// Bob on Hobbyist: no overrides, Hobbyist rows (his and the two storage
+	// rows from budgets_002), '*' rows.
 	rows, _ = repo.list_quota_rows(repo.ctx, "bob", "hobbyist")
-	testing.expect_value(t, len(rows), 3)
+	testing.expect_value(t, len(rows), 5)
 	testing.expect_value(t, count(rows, .Plan, "ws.user", `{"max":10}`), 1)
 	// Plan limits off: no plan rows at all.
 	rows, _ = repo.list_quota_rows(repo.ctx, "alice", "")

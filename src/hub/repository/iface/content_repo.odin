@@ -92,6 +92,9 @@ Content_Repository :: struct {
 	list_agent_inbox_messages: Content_List_Agent_Inbox_Messages_Proc,
 	mark_messages_read: Content_Mark_Messages_Read_Proc,
 	save_artifact: Content_Save_Artifact_Proc,
+	// save_artifact_counted: save_artifact with a storage quota check under the
+	// database lock (usage_repo.odin). nil in fakes: saves without a check.
+	save_artifact_counted: proc(ctx: rawptr, a: domain.Artifact, check: Storage_Check) -> (domain.Artifact, bool, domain.Domain_Error),
 	get_artifact: Content_Get_Artifact_Proc,
 	get_artifact_bounded: proc(ctx:rawptr,id:string,owner:domain.User_ID,cap:int)->(domain.Artifact,int,bool,domain.Domain_Error),
 	update_artifact_metadata: proc(ctx:rawptr,id:string,owner:domain.User_ID,name,description,updated_at:string)->(bool,domain.Domain_Error),

@@ -105,6 +105,9 @@ prepare_voice_reply :: proc(s: ^Bots_Service, auth: contracts.Auth_Context) -> (
 store_voice_reply_artifact :: proc(s: ^Bots_Service, repo: ^iface.Content_Repository, row: domain.Chat_Message, audio: Voice_Reply_Audio) -> (domain.Artifact,bool) {
 	svc := s.canonical_content^
 	svc.content=repo
+	// The reply was already delivered; its audio copy is counted toward
+	// storage.artifacts but never refused, or delivery bookkeeping would retry.
+	svc.storage_check={}
 	art, saved, _ := content.create_artifact(&svc,{kind=.Internal_User,user_id=string(row.owner_user_id)},{
 		name="Voice reply.ogg",kind="voice",mime="audio/ogg",ext="ogg",content=audio.sealed,
 		origin_kind="chat_message",origin_ref=row.message_id,

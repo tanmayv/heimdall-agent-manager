@@ -343,6 +343,22 @@ check_stock :: proc(r: ^Resource, p: Principal, after: int) -> Decision {
 	return check_cap(r, p, after, .Stock)
 }
 
+// stock_limit returns the principal's resolved cap for a stock or concurrency
+// resource and its mode, deciding nothing and counting nothing: for showing
+// "x of y" and for a caller that must know ahead whether a write would be
+// refused (section 8.5). limit is -1 (unlimited) when the resource is off.
+stock_limit :: proc(r: ^Resource, p: Principal) -> (limit: int, mode: Mode) {
+	if r == nil do return UNLIMITED, .Off
+	a := account_get(r.registry, p)
+	if a == nil do return r.max, r.mode
+	defer account_put(a)
+	sync.mutex_lock(&a.mutex)
+	defer sync.mutex_unlock(&a.mutex)
+	mode = a.modes[r.id]
+	if mode == .Off do return UNLIMITED, mode
+	return a.limits[r.id].max, mode
+}
+
 // feature_enabled answers whether the principal's switch is on.
 feature_enabled :: proc(r: ^Resource, p: Principal) -> Decision {
 	return check_cap(r, p, 0, .Feature)

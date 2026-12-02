@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { describeEntitlements } from '../src/ui/utils/accountEntitlements.ts';
+import { describeEntitlements, describeUsage, formatStorageBytes } from '../src/ui/utils/accountEntitlements.ts';
 import { redirectToCheckout, validateCheckoutUrl, validatePortalUrl } from '../src/ui/services/paddleCheckout.ts';
 
 test('user parameters describe custom bridge counts and explicit capabilities', () => {
@@ -38,4 +38,22 @@ test('portal links reject spoofed origins and non-HTTPS URLs', () => {
   for (const url of ['javascript:alert(1)', 'https://customer-portal.paddle.com.evil.test/', 'https://customer-portal.paddle.com@evil.test/', 'http://customer-portal.paddle.com/', 'https://user:pass@customer-portal.paddle.com/', 'https://customer-portal.paddle.com:8443/']) {
     assert.throws(() => validatePortalUrl(url));
   }
+});
+
+test('usage rows read as "x of y" with a bar, warn from 80% and allow unlimited', () => {
+  assert.equal(formatStorageBytes(0), '0 B');
+  assert.equal(formatStorageBytes(1536), '1.5 KB');
+  assert.equal(formatStorageBytes(734003200), '700 MB');
+  assert.equal(formatStorageBytes(1073741824), '1 GB');
+  assert.deepEqual(describeUsage({ resource: 'storage.artifacts', label: 'Artifact storage', used: 734003200, allowed: 1073741824, unit: 'byte' }),
+    { text: '700 MB of 1 GB', percent: 68, warn: false });
+  assert.deepEqual(describeUsage({ resource: 'storage.content', label: 'Messages and notes', used: 858993460, allowed: 1073741824, unit: 'byte' }),
+    { text: '819 MB of 1 GB', percent: 80, warn: true });
+  // Over quota after a downgrade: the bar stops at 100%.
+  assert.deepEqual(describeUsage({ resource: 'storage.artifacts', label: 'Artifact storage', used: 2147483648, allowed: 1073741824, unit: 'byte' }),
+    { text: '2 GB of 1 GB', percent: 100, warn: true });
+  assert.deepEqual(describeUsage({ resource: 'storage.artifacts', label: 'Artifact storage', used: 5242880, allowed: -1, unit: 'byte' }),
+    { text: '5 MB used · no limit', percent: null, warn: false });
+  assert.deepEqual(describeUsage({ resource: 'bridge.count', label: 'Bridges', used: 1, allowed: 1, unit: 'item' }),
+    { text: '1 of 1', percent: 100, warn: true });
 });
