@@ -158,7 +158,10 @@ budget_charge_owner :: proc(ctx: contracts.Auth_Context, req: Request) -> (bool,
 	switch actor {
 	case .Agent: bucket = c.http_agent
 	case .Bridge: bucket = c.http_bridge
-	case .User, .Visitor, .Unknown, .System: bucket = c.http_user_read if class == .Read else c.http_user_write
+	case .User, .Visitor, .Unknown, .System:
+		// Heavy is charged in addition to the method's own class (Q0 3.2).
+		rw := budget_default_class(req.method) if class == .Heavy else class
+		bucket = c.http_user_read if rw == .Read else c.http_user_write
 	}
 	if d := budget.take(bucket, p); !d.ok do return false, respond_error(budgets.refusal_error(d), req.request_id)
 	if class == .Heavy {
