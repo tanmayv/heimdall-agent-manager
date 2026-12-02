@@ -10,7 +10,7 @@ import platform "odin_test:hub/platform"
 
 // Persistence only: callers with a UOW commit the message, conversation preview
 // and their receipt together before invoking deliver_user_message.
-persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,input:Message_Input, request_message_id := "")->(domain.Chat_Message,bool,domain.Domain_Error) {
+persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,input:Message_Input, request_message_id := "", hold_for_transcription := false)->(domain.Chat_Message,bool,domain.Domain_Error) {
 	c,ok,err:=get_conversation(s,auth,cid)
 	if !ok do return {},false,err
 	if s.agent_configuration_service!=nil {
@@ -35,11 +35,12 @@ persist_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:
 			}
 		}
 	}
+	if hold_for_transcription do m.message_status="transcribing"
 	saved,written,werr:=iface.content_save_message(s.content,m)
 	if !written do return {},false,werr
 	c.last_message_preview=input.body;c.last_message_at=now;c.updated_at=now
 	if _,updated,uerr:=iface.content_save_conversation(s.content,c);!updated do return {},false,uerr
-	acp_delivery_record_sent(s,c,saved)
+	if !hold_for_transcription do acp_delivery_record_sent(s,c,saved)
 	return saved,true,{}
 }
 
@@ -68,6 +69,7 @@ message_delivery_for :: proc(inst: domain.Agent_Instance, found, notified: bool,
 }
 
 deliver_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:string,m:domain.Chat_Message, pending: Maybe(Message_Delivery) = nil, expected: ^domain.Agent_Instance = nil)->(Message_Delivery,domain.Domain_Error) {
+	if m.message_status=="transcribing" do return {.Pending,"transcribing"},{}
 	c,ok,err:=get_conversation(s,auth,cid)
 	if !ok do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_CONVERSATION_UNAVAILABLE},err
 	notify_message_attention(s,m)
@@ -104,4 +106,38 @@ note_action_card_answered :: proc(s:^Content_Service, owner:domain.User_ID, card
 	if s==nil || s.user_activity.run==nil do return
 	sender,found,_:=iface.content_action_card_sender(s.content,owner,card_id)
 	if found do note_user_activity(s,sender)
+}
+
+// Complete an already-admitted ordinary message. Empty body preserves the
+// sealed fallback that was saved with the recording. A retry or recovery
+// worker that loses the transition must not repeat the delivery side effects.
+finalize_transcribing_user_message :: proc(s: ^Content_Service, pending: domain.Chat_Message, body, metadata: string) -> (domain.Chat_Message,bool,domain.Domain_Error) {
+	uow, began, err := iface.unit_of_work_begin(s.uow_factory)
+	if !began do return {},false,err
+	defer if uow.ctx!=nil do iface.unit_of_work_rollback(&uow)
+	local := s^
+	local.content=&uow.repos.content
+	local.agents=&uow.repos.agents
+	old, found, read_err := iface.content_get_message(local.content,pending.message_id)
+	if !found || read_err.code!=.None do return {},false,read_err
+	if old.owner_user_id!=pending.owner_user_id || old.conversation_id!=pending.conversation_id ||
+	   old.direction!="user_to_agent" || old.message_status!="transcribing" {return old,false,{}}
+	body, metadata := body, metadata
+	if body=="" {
+		body=old.body
+		metadata=old.metadata_json
+	}
+	m, saved, update_err := iface.content_update_message(local.content,old.owner_user_id,old.conversation_id,old.message_id,body,"complete",metadata)
+	if !saved do return {},false,update_err
+	c, exists, conv_err := iface.content_get_conversation(local.content,m.conversation_id)
+	if !exists || conv_err.code!=.None do return {},false,conv_err
+	if c.last_message_at==m.created_at && c.last_message_preview==old.body {
+		c.last_message_preview=m.body
+		if _, updated, preview_err := iface.content_save_conversation(local.content,c); !updated do return {},false,preview_err
+	}
+	acp_delivery_record_sent(&local,c,m)
+	committed, commit_err := iface.unit_of_work_commit(&uow)
+	uow.ctx=nil
+	if !committed do return {},false,commit_err
+	return m,true,{}
 }

@@ -4,6 +4,8 @@ import "core:encoding/json"
 import "core:strings"
 import "core:sync"
 import "core:unicode/utf8"
+import contracts "odin_test:contracts"
+import content "odin_test:hub/service/content"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
@@ -57,4 +59,51 @@ bots_web_send :: proc(s: ^Bots_Service, owner, text, idempotency_key: string, at
 	rows := []domain.Channel_Message{stored} if fresh else nil
 	err = delivery_on_inbound(s, bot.bot_id, ms, rows)
 	return stored, fresh, err
+}
+
+// Canonical web sends already carry an owner-sealed caption and artifact IDs.
+// Leave the caption encrypted. If STT is unavailable, a fixed machine-generated
+// note travels in metadata.voice and is rendered alongside the caption.
+Web_Voice_Note :: struct {
+	artifact_id, fallback: string,
+	job: Voice_Note_Job,
+}
+
+prepare_web_voice_note :: proc(s: ^Bots_Service, repos: ^iface.Repositories, auth: contracts.Auth_Context, input: content.Message_Input) -> (w: Web_Voice_Note) {
+	if s==nil || input.metadata_json!="" || (input.message_type!="" && input.message_type!="text") ||
+	   input.action_card_id!="" || input.artifact_ids_json=="" || repos.content.get_artifact_bounded==nil {return}
+	ids: []string
+	if json.unmarshal_string(input.artifact_ids_json,&ids,allocator=context.temp_allocator)!=nil do return
+	for id in ids {
+		art, bytes, found, _ := repos.content.get_artifact_bounded(repos.content.ctx,id,domain.User_ID(auth.user_id),0)
+		defer domain.artifact_destroy(&art)
+		if !found || (art.kind!="audio" && art.kind!="voice") do continue
+		w.artifact_id=id
+		if bytes>contracts.BOT_CHANNEL_ARTIFACT_MAX_TOKEN {
+			w.fallback="too large"
+		} else {
+			w.job,w.fallback=prepare_voice_note_with_repos(repos,auth,"web")
+			if w.fallback=="" && !voice_note_rate_allowed(&repos.content,domain.User_ID(auth.user_id),platform.clock_now(s.clock)) {
+				w.fallback="hourly limit"
+			}
+		}
+		return
+	}
+	return
+}
+
+web_voice_note_fallback :: proc(reason: string) -> string {
+	meta, err := json.marshal(struct {voice: struct {source,channel,fallback_reason:string}}{
+		voice={"voice_note","web",reason},
+	},allocator=context.temp_allocator)
+	return string(meta) if err==nil else ""
+}
+
+finish_web_voice_note :: proc(s: ^Bots_Service, svc: ^content.Content_Service, m: domain.Chat_Message, note: Web_Voice_Note) -> (domain.Chat_Message,bool,domain.Domain_Error) {
+	body, metadata, reason := voice_note_transcribe(s,svc,note.job,note.artifact_id)
+	if reason!="" {
+		body=m.body
+		metadata=web_voice_note_fallback(reason)
+	}
+	return content.finalize_transcribing_user_message(svc,m,body,metadata)
 }

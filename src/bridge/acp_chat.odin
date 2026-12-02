@@ -602,9 +602,13 @@ acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,voice_input:
     quote := acp_chat_quote_text(row,kr)
     if opened_obj, object := opened_metadata.(json.Object); object && sender=="user" {
         if voice, is_voice := opened_obj["voice"].(json.Object); is_voice && contracts.chat_voice_input_source(acp_event_string(voice,"source")) {
-            if voice_input!=nil do voice_input^=true
-            note := acp_chat_voice_heard_note(voice)
-            return fmt.tprintf("%s[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\nVoice reply mode: Answer in your normal assistant text, in the user's language. It is spoken as it streams. Keep it short. Use chat send only for a separate follow-up with code or long detail.\n[/Heimdall message context]\n\n%s",note,sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),body),true
+            if failure:=acp_event_string(voice,"fallback_reason"); failure!="" && acp_event_string(voice,"source")=="voice_note" && acp_event_string(voice,"channel")=="web" {
+                origin=fmt.tprintf("%s\nnot transcribed: %s",origin,failure)
+            } else {
+                if voice_input!=nil do voice_input^=true
+                note := acp_chat_voice_heard_note(voice)
+                return fmt.tprintf("%s[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\nVoice reply mode: Answer in your normal assistant text, in the user's language. It is spoken as it streams. Keep it short. Use chat send only for a separate follow-up with code or long detail.\n[/Heimdall message context]\n\n%s",note,sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),body),true
+            }
         }
     }
     return fmt.tprintf("[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\nAttachments are fetchable artifact references. Inline images/resources are not supplied in this text prompt.\nReply with `./bin/ham-ctl chat send --to %s --body \"...\"`; your assistant text is not delivered as a message.\n[/Heimdall message context]\n\n%s",sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),reply_to,body),true

@@ -1269,6 +1269,8 @@ export default function ChatMessageList({
             const voice = message.metadata?.voice;
             const heardUntil = !message.isUser ? heard.get(message.messageId) ?? storedHeard.get(message.messageId) : undefined;
             const interrupted = heardUntil !== undefined || voice?.interrupted === true;
+            const voiceNoteFailure = message.isUser && voice?.source === 'voice_note' && voice?.channel === 'web'
+              && typeof voice.fallback_reason === 'string' ? voice.fallback_reason : '';
             const delivery = getDeliveryStatus(message);
             const isDivider = message.messageType === 'configuration_change' || message.messageType === 'agent_start_clubbed' || message.messageType === 'agent_start' || (message.messageType === 'system' && (
               !message.body || message.body.toLowerCase().includes('started') || message.body.toLowerCase().includes('ready') || message.body.toLowerCase().includes('restart')
@@ -1298,6 +1300,9 @@ export default function ChatMessageList({
                     {message.channelQuote && <ChannelQuotePreview quote={message.channelQuote} />}
                     {interrupted ? <InterruptedVoiceBody body={message.body} heard={heardUntil} vault={activeKey} /> :
                       renderMessageBody ? renderMessageBody({ message, onReply: reply, reveal }) : <DefaultMessageBody body={message.body} reveal={reveal} />}
+                    {message.messageStatus === 'transcribing'
+                      ? <p className="mt-1 text-xs text-muted">Transcribing…</p>
+                      : voiceNoteFailure && <p className="mt-1 text-xs text-muted">not transcribed: {voiceNoteFailure}</p>}
                     <ChatActionCard message={message} conversationId={conversationKey} onReply={reply} onSendFeedback={onSendActionFeedback} />
                     {questionGroup && !message.isUser ? <MultiQuestionForm
                       key={`${conversationKey}-${message.messageId}`} group={questionGroup}

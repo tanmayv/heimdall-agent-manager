@@ -13,7 +13,7 @@ Content_Repo_SQLite :: struct { conn: ^Conn }
 
 new_content_repository :: proc(impl: ^Content_Repo_SQLite, conn: ^Conn) -> iface.Content_Repository {
 	impl.conn = conn
-	return iface.Content_Repository{claim_message_request=content_claim_message_request,conversation_by_instance=content_conversation_by_instance_sqlite, action_conversation=content_action_conversation_sqlite,ctx=rawptr(impl), get_input_delivery=content_get_input_delivery_sqlite, save_input_delivery=content_save_input_delivery_sqlite, list_open_input_deliveries=content_list_open_input_deliveries_sqlite, get_send_now_batch=content_get_send_now_batch_sqlite, find_send_now_batch=content_find_send_now_batch_sqlite, save_send_now_batch=content_save_send_now_batch_sqlite, get_input_runtime=content_get_input_runtime_sqlite, save_input_runtime=content_save_input_runtime_sqlite, set_message_delivery_flags=content_set_message_delivery_flags_sqlite, record_input_consumption=content_record_input_consumption_sqlite, list_input_consumptions=content_list_input_consumptions_sqlite, get_reply_watermark=content_get_reply_watermark_sqlite, advance_reply_watermark=content_advance_reply_watermark_sqlite, message_origin=content_message_origin_sqlite,set_authenticated_channel_origin=content_set_authenticated_channel_origin_sqlite, conversation_has_channel=content_conversation_has_channel_sqlite, note_agent_notified=content_note_agent_notified_sqlite, agent_notified_through=content_agent_notified_through_sqlite, answer_question=content_answer_question_sqlite, bind_linked_question=content_bind_linked_question_sqlite, linked_question_task=content_linked_question_task_sqlite, latest_user_visible_message=content_latest_user_visible_message_sqlite, list_unread_incoming_ids=content_list_unread_incoming_ids_sqlite, action_card_sender=content_action_card_sender_sqlite, save_memory=content_save_memory_sqlite, get_memory=content_get_memory_sqlite, list_memories=content_list_memories_sqlite, save_conversation=content_save_conversation_sqlite, get_conversation=content_get_conversation_sqlite, list_conversations=content_list_conversations_sqlite, list_conversation_project_links=content_list_conversation_project_links_sqlite, save_message=content_save_message_sqlite, get_message=content_get_message_sqlite, update_message=content_update_message_sqlite, list_messages=content_list_messages_sqlite, list_user_visible_messages=content_list_user_visible_messages_sqlite, list_agent_inbox_messages=content_list_agent_inbox_messages_sqlite, mark_messages_read=content_mark_messages_read_sqlite, save_artifact=content_save_artifact_sqlite, get_artifact=content_get_artifact_sqlite, get_artifact_bounded=content_get_artifact_bounded_sqlite, update_artifact_metadata=content_update_artifact_metadata_sqlite, list_artifacts=content_list_artifacts_sqlite, delete_artifact=content_delete_artifact_sqlite, save_template=content_save_template_sqlite, get_template=content_get_template_sqlite, list_templates=content_list_templates_sqlite, delete_template=content_delete_template_sqlite}
+	return iface.Content_Repository{set_message_request_body_digest=content_set_message_request_body_digest,message_request_body_digest=content_message_request_body_digest,count_recent_voice_notes=content_count_recent_voice_notes_sqlite,list_expired_transcribing=content_list_expired_transcribing_sqlite,claim_message_request=content_claim_message_request,conversation_by_instance=content_conversation_by_instance_sqlite, action_conversation=content_action_conversation_sqlite,ctx=rawptr(impl), get_input_delivery=content_get_input_delivery_sqlite, save_input_delivery=content_save_input_delivery_sqlite, list_open_input_deliveries=content_list_open_input_deliveries_sqlite, get_send_now_batch=content_get_send_now_batch_sqlite, find_send_now_batch=content_find_send_now_batch_sqlite, save_send_now_batch=content_save_send_now_batch_sqlite, get_input_runtime=content_get_input_runtime_sqlite, save_input_runtime=content_save_input_runtime_sqlite, set_message_delivery_flags=content_set_message_delivery_flags_sqlite, record_input_consumption=content_record_input_consumption_sqlite, list_input_consumptions=content_list_input_consumptions_sqlite, get_reply_watermark=content_get_reply_watermark_sqlite, advance_reply_watermark=content_advance_reply_watermark_sqlite, message_origin=content_message_origin_sqlite,set_authenticated_channel_origin=content_set_authenticated_channel_origin_sqlite, conversation_has_channel=content_conversation_has_channel_sqlite, note_agent_notified=content_note_agent_notified_sqlite, agent_notified_through=content_agent_notified_through_sqlite, answer_question=content_answer_question_sqlite, bind_linked_question=content_bind_linked_question_sqlite, linked_question_task=content_linked_question_task_sqlite, latest_user_visible_message=content_latest_user_visible_message_sqlite, list_unread_incoming_ids=content_list_unread_incoming_ids_sqlite, action_card_sender=content_action_card_sender_sqlite, save_memory=content_save_memory_sqlite, get_memory=content_get_memory_sqlite, list_memories=content_list_memories_sqlite, save_conversation=content_save_conversation_sqlite, get_conversation=content_get_conversation_sqlite, list_conversations=content_list_conversations_sqlite, list_conversation_project_links=content_list_conversation_project_links_sqlite, save_message=content_save_message_sqlite, get_message=content_get_message_sqlite, update_message=content_update_message_sqlite, list_messages=content_list_messages_sqlite, list_user_visible_messages=content_list_user_visible_messages_sqlite, list_agent_inbox_messages=content_list_agent_inbox_messages_sqlite, mark_messages_read=content_mark_messages_read_sqlite, save_artifact=content_save_artifact_sqlite, get_artifact=content_get_artifact_sqlite, get_artifact_bounded=content_get_artifact_bounded_sqlite, update_artifact_metadata=content_update_artifact_metadata_sqlite, list_artifacts=content_list_artifacts_sqlite, delete_artifact=content_delete_artifact_sqlite, save_template=content_save_template_sqlite, get_template=content_get_template_sqlite, list_templates=content_list_templates_sqlite, delete_template=content_delete_template_sqlite}
 
 }
 
@@ -160,6 +160,7 @@ content_list_agent_inbox_messages_sqlite :: proc(ctx:rawptr, cid:string, owner:d
 	
 	filters := make([dynamic]string)
 	append(&filters, "conversation_id=? AND owner_user_id=?")
+	append(&filters, "COALESCE(message_status,'complete') != 'transcribing'")
 	if unread_only && acp_agent_unread {
 		// ACP agent's own read: legacy read_at is bridge admission, so an admitted
 		// input the agent has not itself read and that was never delivered (prompt
@@ -527,3 +528,52 @@ content_list_conversation_project_links_sqlite :: proc(ctx: rawptr, owner: domai
 
 ACTION_CONVERSATION_LOOKUP_SQL :: "SELECT conversation_id, owner_user_id, agent_id, agent_instance_id, project_id, chain_id, title, unread_count, last_message_preview, last_message_at, created_at, updated_at, last_activity_at, last_title_nudge_at, title_source FROM chat_conversations WHERE owner_user_id=? AND agent_instance_id=? ORDER BY created_at DESC, conversation_id DESC LIMIT 1;"
 content_action_conversation_sqlite :: proc(ctx: rawptr, owner:domain.User_ID, instance_id:string)->(domain.Chat_Conversation,bool,domain.Domain_Error){ impl:=(^Content_Repo_SQLite)(ctx); stmt:sqlite3_stmt=nil; q:=ACTION_CONVERSATION_LOOKUP_SQL; if sqlite3_prepare_v2(impl.conn.db,cstring(raw_data(q)),-1,&stmt,nil)!=SQLITE_OK do return {},false,domain.domain_error(.Internal_Error,"failed conversation lookup"); defer sqlite3_finalize(stmt); bind_text(stmt,1,string(owner)); bind_text(stmt,2,instance_id); rc:=sqlite3_step(stmt); if rc==SQLITE_DONE do return {},false,domain.domain_error(.Not_Found,"conversation not found"); if rc!=SQLITE_ROW do return {},false,domain.domain_error(.Internal_Error,"failed action conversation lookup"); return conversation_from_stmt(stmt),true,{} }
+
+// Rate admission and message persistence share the caller's write transaction.
+content_count_recent_voice_notes_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, cutoff: string) -> (int,domain.Domain_Error) {
+	impl := (^Content_Repo_SQLite)(ctx)
+	q := "SELECT count(*) FROM (SELECT 1 FROM chat_messages m WHERE m.owner_user_id=? AND m.direction='user_to_agent' AND m.created_at>=? AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.artifact_ids_json) THEN m.artifact_ids_json ELSE '[]' END) j JOIN artifacts a ON a.artifact_id=j.value AND a.owner_user_id=m.owner_user_id WHERE a.kind IN ('voice','audio')) LIMIT 30);"
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(impl.conn.db,cstring(raw_data(q)),-1,&stmt,nil)!=SQLITE_OK do return 0,domain.domain_error(.Internal_Error,"voice-note rate lookup failed")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt,1,string(owner))
+	bind_text(stmt,2,cutoff)
+	if sqlite3_step(stmt)!=SQLITE_ROW do return 0,domain.domain_error(.Internal_Error,"voice-note rate lookup failed")
+	return int(sqlite3_column_int64(stmt,0)),{}
+}
+
+content_list_expired_transcribing_sqlite :: proc(ctx: rawptr, cutoff: string, limit: int) -> ([]domain.Chat_Message,domain.Domain_Error) {
+	impl := (^Content_Repo_SQLite)(ctx)
+	q := strings.concatenate({"SELECT ",CHAT_MESSAGE_SELECT," FROM chat_messages WHERE message_status='transcribing' AND direction='user_to_agent' AND created_at<? ORDER BY created_at,message_id LIMIT ?;"},context.temp_allocator)
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(impl.conn.db,strings.clone_to_cstring(q,context.temp_allocator),-1,&stmt,nil)!=SQLITE_OK do return nil,domain.domain_error(.Internal_Error,"voice-note recovery lookup failed")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt,1,cutoff)
+	bind_text(stmt,2,int_s(limit))
+	out := make([dynamic]domain.Chat_Message)
+	for sqlite3_step(stmt)==SQLITE_ROW do append(&out,message_from_stmt(stmt))
+	return out[:],{}
+}
+
+content_set_message_request_body_digest :: proc(ctx: rawptr,id,digest: string) -> domain.Domain_Error {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	conn := ((^Content_Repo_SQLite)(ctx)).conn
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(conn.db,"UPDATE conversation_message_requests SET body_digest=? WHERE message_id=? AND body_digest='';",-1,&stmt,nil)!=SQLITE_OK do return domain.domain_error(.Internal_Error,"could not prepare chat receipt digest")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt,1,digest)
+	bind_text(stmt,2,id)
+	if sqlite3_step(stmt)!=SQLITE_DONE || sqlite3_changes(conn.db)!=1 do return domain.domain_error(.Conflict,"could not record chat receipt digest")
+	return {}
+}
+
+content_message_request_body_digest :: proc(ctx: rawptr,id: string) -> (string,domain.Domain_Error) {
+	conn := ((^Content_Repo_SQLite)(ctx)).conn
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(conn.db,"SELECT body_digest FROM conversation_message_requests WHERE message_id=?;",-1,&stmt,nil)!=SQLITE_OK do return "",domain.domain_error(.Internal_Error,"could not prepare chat receipt digest")
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt,1,id)
+	if sqlite3_step(stmt)!=SQLITE_ROW do return "",domain.domain_error(.Internal_Error,"could not read chat receipt digest")
+	return column_text(stmt,0),{}
+}

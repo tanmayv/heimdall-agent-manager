@@ -206,3 +206,34 @@ voice_acp_mixed_send_now_preserves_fifo_and_one_owned_durable_reply :: proc(t: ^
         testing.expect_value(t,n,1)
     })
 }
+
+@(test)
+test_acp_voice_note_uses_normal_answer_metadata_and_artifact_context :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	vid: vault.Vault_Id
+	vid[0]=42
+	key: [32]byte
+	key[0]=17
+	kr, ok := vault.keyring_from_single_key("owner_fixture",vid,2,key[:])
+	if !testing.expect(t,ok) do return
+	defer vault.keyring_wipe(&kr)
+	body, sealed := vault.seal_string("normal prompt text",&kr,context.temp_allocator)
+	if !testing.expect(t,sealed) do return
+	row := acp_event_object(`{"message_id":"msg_fixture","direction":"user_to_agent","artifacts":[{"artifact_id":"art_voice","kind":"voice","mime":"audio/ogg"}]}`)
+	row["body"]=json.String(body)
+	row["metadata"]=acp_event_object("{}")
+	typed, typed_ok := acp_chat_input_text(row,&kr)
+	if !testing.expect(t,typed_ok && strings.contains(typed,"normal prompt text")) do return
+	row["metadata"]=acp_event_object(`{"voice":{"source":"voice_note","channel":"telegram","language":"hi","duration_s":2}}`)
+	spoken: bool
+	note, opened := acp_chat_input_text(row,&kr,&spoken)
+	testing.expect(t,opened && spoken && strings.contains(note,"Voice reply mode") &&
+		strings.contains(note,"answer_metadata: ") && strings.contains(note,`"language":"hi"`) &&
+		strings.contains(note,`"duration_s":2`) && strings.contains(note,"art_voice (voice, audio/ogg)") &&
+		strings.has_suffix(note,"normal prompt text"))
+	row["metadata"]=acp_event_object(`{"voice":{"source":"voice_note","channel":"web","fallback_reason":"no voice profile"}}`)
+	spoken=false
+	fallback, fallback_opened := acp_chat_input_text(row,&kr,&spoken)
+	testing.expect(t,fallback_opened && !spoken && strings.contains(fallback,"not transcribed: no voice profile") &&
+		strings.contains(fallback,"art_voice (voice, audio/ogg)") && strings.has_suffix(fallback,"normal prompt text"))
+}

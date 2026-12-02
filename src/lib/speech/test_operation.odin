@@ -19,7 +19,7 @@ test_clip :: proc(encoded: string) -> ([]byte, bool) {
 	audio, err := base64.decode(encoded, allocator = context.temp_allocator)
 	if err != nil || len(audio) > c.VOICE_TEST_MAX_AUDIO_BYTES do return nil, false
 	format, seconds := audio_info(audio)
-	return audio, format != .Unknown && seconds <= c.VOICE_TEST_MAX_SECONDS
+	return audio, (format == .WAV || format == .Ogg_Opus) && seconds <= c.VOICE_TEST_MAX_SECONDS
 }
 
 // Shared execution for the bridge command and a hermetic transport fixture.

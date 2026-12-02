@@ -14,12 +14,13 @@ import domain "odin_test:hub/domain"
 import auth_service "odin_test:hub/service/auth"
 import agent_service "odin_test:hub/service/agent"
 import content_service "odin_test:hub/service/content"
+import bots_service "odin_test:hub/service/bots"
 import events "odin_test:hub/service/events"
 import jsonx "odin_test:lib/jsonx"
 import vault "odin_test:lib/vault"
 
 Content_Handlers :: struct {
-    voice_calls: ^Voice_Handlers, auth: ^auth_service.Auth_Service, agents: ^agent_service.Agent_Service, content: ^content_service.Content_Service, event_bus: ^events.User_Event_Bus, agent_writes: ^iface.Agent_Write_Repository, write_policy: Conversation_Write_Policy }
+    voice_calls: ^Voice_Handlers, voice_notes: ^bots_service.Bots_Service, auth: ^auth_service.Auth_Service, agents: ^agent_service.Agent_Service, content: ^content_service.Content_Service, event_bus: ^events.User_Event_Bus, agent_writes: ^iface.Agent_Write_Repository, write_policy: Conversation_Write_Policy }
 
 list_memories_handler :: proc(ctx:rawptr, req:Request)->Response{
 	h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth(h.auth,req); if !ok do return resp

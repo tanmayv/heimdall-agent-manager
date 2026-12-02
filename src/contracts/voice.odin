@@ -149,3 +149,24 @@ Voice_Test_Result :: struct {
 	sample_rate: int,
 	metrics: map[string]f64,
 }
+
+VOICE_NOTE_MAX_SECONDS :: 600
+VOICE_NOTE_TIMEOUT_MS :: 60_000
+VOICE_NOTE_MAX_TRANSCRIPT_BYTES :: 64*1024
+VOICE_NOTE_MAX_COMMAND_BYTES :: BOT_CHANNEL_ARTIFACT_MAX_TOKEN + 1024*1024
+
+// The Hub loads the owned artifact by ID and relays only its ordinary vault
+// envelope. A command never carries raw audio or a generic artifact read key.
+Speech_Transcribe_Command :: struct {
+	type, command_id, owner_user_id, provider_id, secret_version: string,
+	artifact_id, artifact_sealed, language_hint: string,
+	config: Voice_Provider_Config,
+	app: Maybe(Voice_Test_App) `json:"app,omitempty"`,
+}
+
+Speech_Transcribe_Result :: struct {
+	type, command_id: string,
+	ok: bool,
+	error, transcript_sealed, language: string,
+	duration_s: f64,
+}

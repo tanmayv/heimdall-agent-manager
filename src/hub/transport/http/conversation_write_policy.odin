@@ -6,6 +6,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import content "odin_test:hub/service/content"
+import bots "odin_test:hub/service/bots"
 import vault "odin_test:lib/vault"
 
 Conversation_Write_State :: struct {
@@ -61,9 +62,19 @@ send_generation_message :: proc(h: ^Content_Handlers, auth: contracts.Auth_Conte
 	if !inserted {
 		saved, found, get_err := iface.content_get_message(repo, id)
 		if !found do return {}, {}, false, get_err
+		body_matches := saved.body==input.body
+		meta_matches := client_voice_metadata_equal(saved.metadata_json,input.metadata_json)
+		if repo.message_request_body_digest!=nil {
+			digest, digest_err := repo.message_request_body_digest(repo.ctx,id)
+			if digest_err.code!=.None do return {},{},false,digest_err
+			if digest!="" {
+				body_matches = digest==contracts.bot_channel_vault_sha256_hex(transmute([]byte)input.body,context.temp_allocator)
+				meta_matches = input.metadata_json==""
+			}
+		}
 		if saved.conversation_id != cid || string(saved.owner_user_id) != auth.user_id ||
-		   saved.body != input.body || saved.artifact_ids_json != artifact_json_or_empty(input.artifact_ids_json) ||
-		   !client_voice_metadata_equal(saved.metadata_json, input.metadata_json) {
+		   !body_matches || saved.artifact_ids_json != artifact_json_or_empty(input.artifact_ids_json) ||
+		   !meta_matches {
 			return {}, {}, false, domain.domain_error(.Conflict, "this request key already belongs to another message")
 		}
 		return saved, {.Pending, contracts.MESSAGE_DELIVERY_REASON_DELIVERY_UNAVAILABLE}, false, {}
@@ -72,12 +83,25 @@ send_generation_message :: proc(h: ^Content_Handlers, auth: contracts.Auth_Conte
 	local := h.content^
 	local.content = repo
 	local.agents = &uow.repos.agents
-	m, saved, write_err := content.persist_user_message(&local, auth, cid, input, id)
+	input := input
+	note := bots.prepare_web_voice_note(h.voice_notes,uow.repos,auth,input)
+	hold := note.artifact_id!="" && note.fallback==""
+	if note.artifact_id!="" {
+		digest := contracts.bot_channel_vault_sha256_hex(transmute([]byte)input.body,context.temp_allocator)
+		if digest_err:=repo.set_message_request_body_digest(repo.ctx,id,digest); digest_err.code!=.None do return {},{},false,digest_err
+		input.metadata_json=bots.web_voice_note_fallback("transcription failed" if hold else note.fallback)
+	}
+	m, saved, write_err := content.persist_user_message(&local, auth, cid, input, id, hold)
 	if !saved do return {}, {}, false, write_err
 	committed, commit_err := iface.unit_of_work_commit(&uow)
 	uow.ctx = nil
 	if !committed do return {}, {}, false, commit_err
 	m.message_id = strings.clone(id, context.temp_allocator)
+	if hold {
+		final, won, _ := bots.finish_web_voice_note(h.voice_notes,h.content,m,note)
+		if !won do return m,{.Pending,"transcribing"},false,{}
+		m=final
+	}
 	if h.write_policy.deliver != nil do return m, h.write_policy.deliver(h.write_policy.ctx,h.content,auth,m,state.generation), true, {}
 	delivery, _ := content.deliver_user_message(h.content, auth, cid, m)
 	return m, delivery, true, {}

@@ -227,6 +227,7 @@ bots_attempt_tick_locked :: proc(s: ^Bots_Service, a: domain.Bot_Delivery_Attemp
 bots_supervisor_tick :: proc(s: ^Bots_Service) {
 	if s == nil do return
 	context.allocator = context.temp_allocator
+	recover_expired_voice_notes(s)
 	sync.mutex_lock(&s.mutex)
 	now := platform.clock_now(s.clock)
 	ms := bots_stamp_ms(now)

@@ -1,7 +1,7 @@
 package speech
 
 
-Audio_Format :: enum { Unknown, WAV, Ogg_Opus }
+Audio_Format :: enum { Unknown, WAV, Ogg_Opus, MP3 }
 
 audio_info :: proc(data: []byte) -> (Audio_Format, f64) {
 	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE" {
@@ -32,6 +32,7 @@ audio_info :: proc(data: []byte) -> (Audio_Format, f64) {
 		if rate > 0 && data_size > 0 && data_size%align == 0 do return .WAV, f64(data_size)/f64(rate*align)
 	}
 	if d, ok := ogg_duration(data); ok do return .Ogg_Opus, d
+	if d, ok := mp3_duration(data); ok do return .MP3, d
 	return .Unknown, 0
 }
 

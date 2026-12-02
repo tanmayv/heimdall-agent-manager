@@ -157,12 +157,14 @@ bridge_dispatch_mcp_large_outbox_bytes: int
 // A voice_test can carry a 4 MiB clip inline as base64, above both ordinary
 // budgets. Reserve one large request at a time, from admission until finish
 // or disconnect cleanup. Voice results still use the ordinary outbox.
+#assert(contracts.VOICE_NOTE_MAX_COMMAND_BYTES <= contracts.BRIDGE_WS_MAX_REASSEMBLY_BYTES)
+#assert(contracts.VOICE_NOTE_MAX_COMMAND_BYTES / contracts.BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES + 1 <= contracts.BRIDGE_WS_MAX_CHUNK_COUNT)
 #assert(contracts.VOICE_TEST_MAX_COMMAND_BYTES <= contracts.BRIDGE_WS_MAX_REASSEMBLY_BYTES)
 #assert(contracts.VOICE_TEST_MAX_COMMAND_BYTES / contracts.BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES + 1 <= contracts.BRIDGE_WS_MAX_CHUNK_COUNT)
 bridge_dispatch_voice_large_bytes: int
 
 bridge_command_dispatch_is_voice_large :: proc(command_type: string, n: int) -> bool {
-	return command_type == "voice_test" && n > BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
+	return (command_type == "voice_test" || command_type == "speech_transcribe") && n > BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
 }
 
 bridge_command_dispatch_account_job_locked :: proc(job: Bridge_Dispatch_Job, sign: int) {
@@ -316,6 +318,8 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2}, true
 	case "app_prepare_status":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2, retry_safe = true}, true
+	case "speech_transcribe":
+		return Bridge_Command_Spec{class=.General_IO,priority=.Background,queued=true,requires_id=true,timeout_ms=contracts.VOICE_NOTE_TIMEOUT_MS,cost_units=2},true
 	case "voice_test":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, queued = true, requires_id = true, timeout_ms = contracts.VOICE_TEST_TIMEOUT_MS, cost_units = 2}, true
 	case "app_status":
@@ -626,7 +630,7 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 	voice_large := bridge_command_dispatch_is_voice_large(command_type, len(text))
 	limit := BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
 	if mcp_large do limit = BRIDGE_DISPATCH_MCP_LARGE_BYTES_LIMIT
-	if voice_large do limit = contracts.VOICE_TEST_MAX_COMMAND_BYTES
+	if voice_large do limit = contracts.VOICE_NOTE_MAX_COMMAND_BYTES if command_type=="speech_transcribe" else contracts.VOICE_TEST_MAX_COMMAND_BYTES
 	owned_bytes := len(text) + len(command_id) + len(command_type)
 	if len(text) > limit || voice_large && owned_bytes > limit {
 		protocol_error := bridge_command_dispatch_protocol_error_json(command_id, "command_too_large")

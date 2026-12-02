@@ -38,6 +38,10 @@ Content_List_Conversation_Project_Links_Proc :: proc(ctx: rawptr, owner_user_id:
 Content_Conversation_By_Instance_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, agent_instance_id: string) -> (domain.Chat_Conversation, bool, domain.Domain_Error)
 
 Content_Repository :: struct {
+	set_message_request_body_digest: proc(ctx: rawptr,id,digest: string) -> domain.Domain_Error,
+	message_request_body_digest: proc(ctx: rawptr,id: string) -> (string,domain.Domain_Error),
+	count_recent_voice_notes: proc(ctx: rawptr, owner: domain.User_ID, cutoff: string) -> (int,domain.Domain_Error),
+	list_expired_transcribing: proc(ctx: rawptr, cutoff: string, limit: int) -> ([]domain.Chat_Message,domain.Domain_Error),
 	claim_message_request: proc(ctx: rawptr, message_id: string) -> (bool, domain.Domain_Error),
 	conversation_by_instance: Content_Conversation_By_Instance_Proc,
  action_conversation: proc(ctx:rawptr,owner:domain.User_ID,instance_id:string)->(domain.Chat_Conversation,bool,domain.Domain_Error),
