@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { CallManager, type CallEnvironment } from '../src/ui/services/voice/CallManager.ts';
+import { deliveryObservation } from '../src/ui/services/voice/assistantObservation.ts';
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
 
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
@@ -12,7 +13,7 @@ const playbackStub = () => ({
 });
 
 async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel',
-  speakStatus: CallEnvironment['speakStatus'] = () => () => {}) {
+  speakStatus: CallEnvironment['speakStatus'] = () => () => {}, stop?: () => Promise<void>, postAck?: (messageId: string) => Promise<void>) {
   const wire: any[] = [];
   const cancellations: any[] = [];
   const spoken: string[] = [];
@@ -28,7 +29,13 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
     playback(update) { playing = update; return playback(update); },
     async supportsOpus() { return false; }, async encodeOpus() { return []; },
-    async send(_, text) { spoken.push(text); return 'speech_' + spoken.length; }, async cancel(...args) { cancellations.push(args); },
+    async send(_, text) {
+      spoken.push(text);
+      const messageId = 'speech_' + spoken.length;
+      await postAck?.(messageId);
+      return messageId;
+    },
+    async cancel(...args) { cancellations.push(args); await stop?.(); },
     async decrypt(text) { return text; },
     async resolveTarget() { return target; }, speakStatus,
   };
@@ -39,7 +46,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   control({ type: 'voice_tts_unavailable' }); // isolate reply TTS from the status line
   control({ type: 'voice_status', phase: 'ready' });
   control({ type: 'voice_codec', codec: 'pcm16' });
-  const acknowledge = (id: string) => manager.register('chat', manager.typed('chat')!, id);
+  const acknowledge = (id: string) => manager.register('chat', { utterance_id: id, source: 'call' }, id);
   const observe = (sealed: string, inputIds: string[], event: Record<string, any>) => manager.observe({
     conversationId: 'chat', final: false, messageId: 'reply', sealed, inputIds, ...event,
   });
@@ -187,7 +194,7 @@ test('fast TTS cannot clear audio and later restart mid-sentence or advance hear
   assert.equal(f.tts().at(-1)?.text, 'A new reply plays.');
 });
 
-test('barge-in over completed A stops its PCM but does not cancel running B', async t => {
+test('barge-in over completed A stops its PCM and targets running B', async t => {
   const f = await fixture(t);
   f.acknowledge('input-a');
   f.observe('Heard this. More of A.', ['input-a'],
@@ -207,10 +214,11 @@ test('barge-in over completed A stops its PCM but does not cancel running B', as
   f.interruptSpeech('Please clarify');
   await setImmediate();
 
-  assert.deepEqual(f.cancellations, [], 'the active agent turn B cannot be cancelled by A audio');
+  assert.deepEqual(f.cancellations, [['agent', { turnId: 'ham:epoch:2', launchEpoch: 'epoch' }]]);
   assert.ok(f.wire.some(event => event.type === 'barge_in' && event.turn_id === a.turn_id));
   assert.equal(f.manager.snapshot().heard.get('reply-a'), 'Heard this.'.length);
-  assert.equal(f.tts().at(-1)?.text, 'B has started.', 'queued B speech can continue after local interruption');
+  assert.equal(f.tts().length, 1, 'B never starts playing after interruption');
+  assert.equal(f.manager.snapshot().heard.get('reply-b'), 0);
 });
 
 test('barge-in during active A cancels its observed ACP root and launch only', async t => {
@@ -222,6 +230,220 @@ test('barge-in during active A cancels its observed ACP root and launch only', a
   f.interruptSpeech('Please clarify');
   await setImmediate();
   assert.deepEqual(f.cancellations, [['agent', { turnId: 'ham:epoch:1', launchEpoch: 'epoch' }]]);
+});
+
+test('a late reply from an interrupted silent turn is all unheard and cannot take the playback lane', async t => {
+  const f = await fixture(t);
+  f.acknowledge('first');
+  await f.say('Please do something else');
+  assert.deepEqual(f.cancellations, [['agent', undefined]]);
+  assert.deepEqual(f.spoken, ['Please do something else']);
+
+  f.observe('Late text', ['first'], { messageId: 'late', turnId: 'ham:epoch:1', launchEpoch: 'epoch' });
+  f.observe('New answer', ['speech_1'], { messageId: 'new', turnId: 'ham:epoch:2', launchEpoch: 'epoch' });
+  f.observe('Late durable text', ['first'], { messageId: 'late-durable', final: true });
+  await setImmediate();
+  assert.deepEqual(f.tts().map(event => event.text), ['New answer']);
+  assert.equal(f.manager.snapshot().heard.get('late'), 0);
+  assert.equal(f.manager.snapshot().heard.get('late-durable'), 0);
+});
+
+test('a call can interrupt work that was already in progress when it joined', async t => {
+  const f = await fixture(t);
+  f.manager.agentActivity('another-chat', true);
+  assert.equal(f.manager.snapshot().active?.state, 'listening');
+  f.manager.agentActivity('chat', true);
+  assert.equal(f.manager.snapshot().active?.state, 'thinking');
+  await f.say('Take a different approach');
+  assert.deepEqual(f.cancellations, [['agent', undefined]]);
+  assert.deepEqual(f.spoken, ['Take a different approach']);
+});
+
+test('a typed interruption waits for the stop acknowledgement and retains the heard offset', async t => {
+  const stop = deferred<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, () => stop.promise);
+  f.acknowledge('first');
+  f.observe('Still answering', ['first'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch' });
+  await setImmediate();
+  assert.equal(await f.manager.typed('another-chat'), undefined);
+  assert.deepEqual(f.cancellations, []);
+  let completed = false;
+  const pending = f.manager.typed('chat').then(voice => { completed = true; return voice; });
+  await setImmediate();
+  assert.equal(completed, false);
+  assert.deepEqual(f.cancellations, [['agent', { turnId: 'ham:epoch:1', launchEpoch: 'epoch' }]]);
+  stop.resolve();
+  const voice = await pending;
+  assert.equal(voice?.source, 'typed');
+  assert.equal(voice?.interrupted_reply_id, 'reply');
+  assert.equal(voice?.heard_until, 0);
+});
+
+test('failed stop never sends spoken replacement, and retry retains the exact transcript', async t => {
+  let attempts = 0;
+  const allowed = deferred<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, async () => {
+    if (++attempts === 1) throw new Error('Bridge offline');
+    await allowed.promise;
+  });
+  f.acknowledge('first');
+  const previous = { turnId: 'ham:epoch:1', launchEpoch: 'epoch' };
+  f.observe('Still answering', ['first'], previous);
+  await setImmediate();
+  await f.say('Use the original retry text');
+  assert.deepEqual(f.cancellations, [['agent', previous]]);
+  assert.deepEqual(f.spoken, []);
+  assert.equal(f.manager.snapshot().error?.retrySpeech, true);
+
+  f.manager.setForeground(false);
+  assert.equal(f.manager.snapshot().active?.state, 'paused');
+  await assert.rejects(f.manager.typed('chat'), /reconnect/i);
+  f.manager.setForeground(true);
+  await setImmediate();
+  f.control({ type: 'voice_tts_unavailable' });
+  f.control({ type: 'voice_status', phase: 'ready' });
+
+  f.manager.retrySpeech();
+  await setImmediate();
+  assert.deepEqual(f.cancellations, [['agent', previous], ['agent', previous]]);
+  assert.deepEqual(f.spoken, []);
+  allowed.resolve();
+  await setImmediate();
+  assert.deepEqual(f.spoken, ['Use the original retry text']);
+  assert.equal(f.manager.snapshot().error, undefined);
+});
+
+test('failed stop prevents typed send and retains the guarded stop for a composer retry', async t => {
+  let attempts = 0;
+  const f = await fixture(t, playbackStub, 'cancel', undefined, async () => {
+    if (++attempts === 1) throw new Error('Bridge offline');
+  });
+  f.acknowledge('first');
+  const handle = { turnId: 'ham:epoch:1', launchEpoch: 'epoch' };
+  f.manager.observeDelivery('chat', 'first', handle.turnId, handle.launchEpoch);
+  const posts: string[] = [];
+  const submit = async () => {
+    const voice = await f.manager.typed('chat');
+    if (voice) posts.push('original typed draft');
+    return voice;
+  };
+  await assert.rejects(submit(), /previous agent turn/);
+  assert.deepEqual(posts, []);
+  assert.equal((await submit())?.source, 'typed');
+  assert.deepEqual(posts, ['original typed draft']);
+  assert.deepEqual(f.cancellations, [['agent', handle], ['agent', handle]]);
+});
+
+test('matching delivery cancels a thinking turn before its POST ACK and waits for stop ACK', async t => {
+  const firstAck = deferred<void>();
+  const stopAck = deferred<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, () => stopAck.promise,
+    async id => { if (id === 'speech_1') await firstAck.promise; });
+  const handle = { turnId: 'ham:epoch:1', launchEpoch: 'epoch' };
+  await f.say('Start the first prompt');
+  const utterance = f.wire.find(event => event.type === 'speech.start').utterance_id;
+  const delivery = deliveryObservation({
+    direction: 'user_to_agent', message_id: 'speech_1',
+    acp_delivery: { turn_id: handle.turnId, launch_epoch: handle.launchEpoch },
+    metadata_json: JSON.stringify({ voice: { source: 'call', utterance_id: utterance } }),
+  });
+  assert.ok(delivery);
+  f.manager.observeDelivery('chat', delivery.input, delivery.turnId, delivery.launchEpoch, delivery.utteranceId);
+  f.manager.observeDelivery('chat', 'historic', 'ham:historic:2', 'historic', 'older-utterance');
+
+  await f.say('Replace it');
+  assert.deepEqual(f.cancellations, [['agent', handle]]);
+  assert.deepEqual(f.spoken, ['Start the first prompt'], 'replacement must wait for the stop ACK');
+  stopAck.resolve();
+  await setImmediate();
+  assert.deepEqual(f.spoken, ['Start the first prompt', 'Replace it'], 'old POST ACK is still held');
+  assert.deepEqual(f.cancellations, [['agent', handle]], 'exactly one stop was sent');
+
+  firstAck.resolve();
+  await setImmediate();
+  f.observe('Too late', ['speech_1'], { messageId: 'old-answer', final: true });
+  await setImmediate();
+  assert.deepEqual(f.tts(), []);
+  assert.equal(f.manager.snapshot().heard.get('old-answer'), 0);
+});
+
+test('historical delivery cannot stand in for a pending utterance', async t => {
+  const firstAck = deferred<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined,
+    async id => { if (id === 'speech_1') await firstAck.promise; });
+  await f.say('Start the first prompt');
+  f.manager.observeDelivery('chat', 'historic', 'ham:epoch:1', 'epoch', 'older-utterance');
+  f.manager.observeDelivery('chat', 'legacy', 'ham:epoch:2', 'epoch');
+  await f.say('Send without stopping a historical turn');
+  assert.deepEqual(f.cancellations, []);
+  assert.equal(f.spoken.length, 2);
+  firstAck.resolve();
+});
+
+test('early streamed speech triggers stop before its POST ACK or busy notification', async t => {
+  const firstAck = deferred<void>();
+  const stopAck = deferred<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, () => stopAck.promise,
+    async id => { if (id === 'speech_1') await firstAck.promise; });
+  const old = { messageId: 'old', turnId: 'ham:epoch:1', launchEpoch: 'epoch' };
+  await f.say('Start the first prompt');
+  f.observe('Deferred old stream', ['speech_1'], old);
+  assert.deepEqual(f.tts(), []);
+
+  await f.say('Replace it');
+  assert.deepEqual(f.cancellations, [['agent', { turnId: old.turnId, launchEpoch: old.launchEpoch }]]);
+  assert.deepEqual(f.spoken, ['Start the first prompt'], 'replacement waits for stop, not for the old POST ACK');
+  stopAck.resolve();
+  await setImmediate();
+  assert.deepEqual(f.spoken, ['Start the first prompt', 'Replace it']);
+  f.observe('Only the replacement plays', ['speech_2'], { messageId: 'new', turnId: 'ham:epoch:2', launchEpoch: 'epoch' });
+  firstAck.resolve();
+  await setImmediate();
+  f.observe('Durable old stream', ['speech_1'], { messageId: 'durable-old', final: true });
+  await setImmediate();
+  assert.deepEqual(f.tts().map(event => event.text), ['Only the replacement plays']);
+  assert.equal(f.manager.snapshot().heard.get('old'), 0);
+  assert.equal(f.manager.snapshot().heard.get('durable-old'), 0);
+});
+
+test('early streamed typing triggers stop before its POST ACK or busy notification', async t => {
+  const stopAck = deferred<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, () => stopAck.promise);
+  const first = await f.manager.typed('chat');
+  assert.ok(first);
+  const old = { messageId: 'typed-old', turnId: 'ham:epoch:1', launchEpoch: 'epoch' };
+  f.observe('Typed old reply', ['typed_1'], old);
+  let posted = false;
+  const replacement = f.manager.typed('chat').then(voice => { posted = true; return voice; });
+  await setImmediate();
+  assert.deepEqual(f.cancellations, [['agent', { turnId: old.turnId, launchEpoch: old.launchEpoch }]]);
+  assert.equal(posted, false, 'typed replacement waits for stop');
+  stopAck.resolve();
+  const next = await replacement;
+  assert.ok(next);
+  assert.equal(next.interrupted_reply_id, old.messageId);
+  assert.equal(next.heard_until, 0);
+  f.manager.register('chat', next, 'typed_2');
+  f.manager.register('chat', first, 'typed_1');
+  f.observe('Replacement reply', ['typed_2'], { messageId: 'new', turnId: 'ham:epoch:2', launchEpoch: 'epoch' });
+  await setImmediate();
+  assert.deepEqual(f.tts().map(event => event.text), ['Replacement reply']);
+  assert.equal(f.manager.snapshot().heard.get('typed-old'), 0);
+});
+
+test('a terminal early reply is silenced locally without sending a stop', async t => {
+  const f = await fixture(t);
+  const first = await f.manager.typed('chat');
+  assert.ok(first);
+  const old = { messageId: 'old', turnId: 'ham:epoch:1', launchEpoch: 'epoch' };
+  f.observe('Already finished', ['first'], old);
+  f.observe('Already finished', ['first'], { messageId: old.messageId, final: true });
+  const replacement = await f.manager.typed('chat');
+  assert.deepEqual(f.cancellations, []);
+  assert.equal(replacement?.heard_until, 0);
+  f.manager.register('chat', first, 'first');
+  await setImmediate();
+  assert.deepEqual(f.tts(), []);
 });
 
 function deferred<T>() {
@@ -397,18 +619,8 @@ for (const policy of ['cancel', 'queue'] as const) {
 
     await f.say(echoed + ' Please check the logs.');
     f.control({ type: 'tts.segment.end', ...turnRef, segment_id: 'segment-1', text: second });
-    if (policy === 'queue') {
-      assert.deepEqual(f.spoken, [], 'the genuine suffix waits for the previous reply');
-      f.observe(echoed, ['user-input'], { final: true });
-      await setImmediate();
-      f.control({ type: 'tts.turn.end', ...turnRef });
-      await setImmediate();
-      assert.equal(f.cancellations.length, 0);
-      assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 0);
-    } else {
-      assert.equal(f.cancellations.length, 1);
-      assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
-    }
+    assert.equal(f.cancellations.length, 1);
+    assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
     assert.deepEqual(f.spoken, ['Please check the logs.']);
   });
 }

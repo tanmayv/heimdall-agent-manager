@@ -22,7 +22,7 @@ try {
     args: ['--no-sandbox', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
   });
   const devices = [
-    ['queue', 320, 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'],
+    ['legacy-queue-profile', 320, 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'],
     ['opus-failure', 393, 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/136.0.0.0 Mobile Safari/537.36'],
   ];
   for (const [scenario, width, userAgent] of devices) {
@@ -70,7 +70,7 @@ try {
       const isProfile = new URL(route.request().url()).pathname === '/api/v1/voice/profile';
       return route.fulfill({ json: { data: isProfile ? {
         enabled: true, stt_provider_id: 'stt', tts_provider_id: 'tts',
-        interrupt_policy: scenario === 'queue' ? 'queue' : 'cancel',
+        interrupt_policy: scenario === 'legacy-queue-profile' ? 'queue' : 'cancel',
       } : [] } });
     });
     await page.goto(origin + '/tests/fixtures/voice-call.html?mobile=' + scenario, { waitUntil: 'commit' });
@@ -83,7 +83,7 @@ try {
     assert.deepEqual(await page.evaluate(() => window.wakeEvents), []);
     await q('conversation-call-btn').tap();
     await q('voice-call-caption').getByText(/Waking up/).waitFor();
-    await waitActivity('desktop:attach:' + (scenario === 'queue' ? 'pcm' : 'opus'));
+    await waitActivity('desktop:attach:' + (scenario === 'legacy-queue-profile' ? 'pcm' : 'opus'));
     assert.equal(await page.evaluate(() => document.querySelector('audio')?.srcObject?.getAudioTracks().length), 1);
     await page.evaluate(() => window.fixture.ready('desktop'));
     await phase('Listening');
@@ -109,8 +109,8 @@ try {
     await page.evaluate(requireTap => {
       window.requireResumeTap = requireTap;
       window.fixture.visibility('visible');
-    }, scenario === 'queue');
-    if (scenario === 'queue') {
+    }, scenario === 'legacy-queue-profile');
+    if (scenario === 'legacy-queue-profile') {
       await page.waitForFunction(() => window.resumeTapRequired);
       await phase('Paused');
       assert.equal(await page.evaluate(() => window.fixture.activity.filter(event => event === 'desktop:capture.open').length), 1);
@@ -137,24 +137,23 @@ try {
       await composer.press('Enter');
       await phase('Speaking');
       await page.waitForFunction(() => window.fixture.heldTailAudible());
-      // A complete echo is dropped. A mixed transcript is kept but must
-      // neither cancel nor post until the previous answer finishes playing.
+      // A saved queue profile must still ignore pure echo and interrupt on real words.
       await page.evaluate(() => {
         window.fixture.startBarge();
         window.fixture.finishBarge('You heard this. This tail was not heard.');
       });
       await waitActivity('desktop:speech.end');
+      assert.equal(await page.evaluate(() => window.fixture.transcripts.length), 1);
+      assert.equal(await page.evaluate(() => window.fixture.activity.includes('desktop:barge_in')), false);
       await page.evaluate(() => {
         window.fixture.startBarge();
         window.fixture.finishBarge('You heard this. This tail was not heard. Please check the logs');
       });
       await waitActivity('desktop:speech.end', 2);
-      assert.equal(await page.evaluate(() => window.fixture.transcripts.length), 1);
-      assert.equal(await page.evaluate(() => window.fixture.activity.includes('desktop:barge_in')), false);
-      await page.evaluate(() => window.fixture.finishLongReply());
+      await waitActivity('desktop:cancelAgent');
       await page.waitForFunction(() => window.fixture.transcripts.length === 2);
       assert.equal(await page.evaluate(() => window.fixture.transcripts.at(-1).body), 'Please check the logs');
-      assert.equal(await page.evaluate(() => window.fixture.activity.includes('desktop:cancelAgent')), false);
+      assert.ok(await page.evaluate(() => window.fixture.activity.includes('desktop:barge_in')));
     }
 
     await q('voice-status-hangup-btn').tap();

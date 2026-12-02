@@ -26,6 +26,7 @@ export interface VoiceProfile {
   stt_provider_id: string;
   tts_provider_id: string;
   language?: string;
+  // Older saved profiles can still carry this value. Calls always interrupt.
   interrupt_policy?: 'cancel' | 'queue';
   vad?: VadSettings;
 }
@@ -54,7 +55,7 @@ interface Conflict { target: CallTarget; focus: CallFocus }
 export interface CallSnapshot {
   active?: Active;
   conflict?: Conflict;
-  error?: { target: CallTarget; text: string };
+  error?: { target: CallTarget; text: string; retrySpeech?: boolean };
   heard: ReadonlyMap<string, number>;
 }
 interface StatusSpeechEvents {
@@ -72,7 +73,7 @@ export interface CallEnvironment {
   supportsOpus(): Promise<boolean>;
   encodeOpus(frames: Float32Array[], signal: AbortSignal): Promise<Uint8Array[]>;
   send(target: CallTarget, text: string, voice: VoiceInput, signal: AbortSignal): Promise<string>;
-  cancel(agentId: string, expected: { turnId: string; launchEpoch: string }): Promise<unknown>;
+  cancel(agentId: string, expected?: TurnHandle): Promise<unknown>;
   decrypt(sealed: string): Promise<string>;
   resolveTarget(focus: CallFocus): Promise<CallTarget | undefined>;
   speakStatus(text: string, language: string | undefined, events: StatusSpeechEvents): () => void;
@@ -85,7 +86,6 @@ const PING_TIMEOUT_MS = 65_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const ACK_WINDOW = 64;
 const ECHO_TAIL_MS = 1500;
-const MAX_QUEUED_SPEECH = 8;
 
 interface EchoOutput {
   sequence: number;
@@ -105,7 +105,7 @@ interface Utterance {
   language?: string;
   echoOutput: Map<number, string>;
   legacyEcho?: string;
-  bargeTarget?: Turn;
+  confirmed?: boolean;
 }
 interface Turn {
   id: string;
@@ -113,7 +113,6 @@ interface Turn {
   status: boolean;
   inputs: Set<string>;
   acpTurnId: string;
-  launchEpoch: string;
   replyId: string;
   raw: string;
   heard: number;
@@ -121,6 +120,18 @@ interface Turn {
   cancelled: boolean;
   final: boolean;
   playbackDone: boolean;
+}
+interface TurnHandle { turnId: string; launchEpoch: string }
+interface StopRequest {
+  expected?: TurnHandle;
+  result?: Promise<boolean>;
+  failed?: boolean;
+}
+interface ObservedTurn {
+  turnId?: string;
+  launchEpoch?: string;
+  replyId?: string;
+  final?: boolean;
 }
 interface Run {
   target: CallTarget;
@@ -153,8 +164,6 @@ interface Run {
   played: boolean;
   ring: Float32Array[];
   speech?: Utterance;
-  speechQueue: Array<{ speech: Utterance; text: string }>;
-  sendingSpeech?: WebSocket;
   recentOutput: EchoOutput[];
   outputSeq: number;
   held: boolean;
@@ -165,10 +174,14 @@ interface Run {
   finalized: Set<string>;
   completedReplies: Set<string>;
   interrupted: Map<string, number>;
+  observed: Map<string, ObservedTurn>;
+  agentBusy?: boolean;
+  stoppedBusy?: boolean;
   work: Promise<void>;
   opus: boolean;
-  cancelWork?: Promise<unknown>;
-  typed: Set<string>;
+  stop?: StopRequest;
+  posting: Map<string, { interrupted: boolean; deliveredInput?: string; earlyInputs?: readonly string[] }>;
+  retrySpeech?: { speech: Utterance; text: string };
   profile: VoiceProfile;
 }
 const NO_HEARD = new Map<string, number>();
@@ -246,12 +259,12 @@ export class CallManager {
   private isCurrent(r: Run, socket?: WebSocket) {
     return r === this.run && !r.abort.signal.aborted && (!socket || r.socket === socket);
   }
-  private error(r: Run, text: string) {
-    if (this.isCurrent(r)) this.update({ error: { target: r.target, text } });
+  private error(r: Run, text: string, retrySpeech = false) {
+    if (this.isCurrent(r)) this.update({ error: { target: r.target, text, retrySpeech } });
   }
   private setPhase(r: Run) {
     const state = r.pausedAt ? 'paused' : !r.ready ? 'waking' : r.played ? 'speaking' :
-      r.speech?.finishing || r.sent.size > 0 ? 'thinking' : 'listening';
+      r.speech?.finishing || (r.sent.size > 0 || r.agentBusy && !r.stoppedBusy) ? 'thinking' : 'listening';
     this.view(r, { state });
   }
 
@@ -275,7 +288,7 @@ export class CallManager {
     r = { target, playback, abort: new AbortController(), ready: false, statusQueue: [], ttsUnavailable: false,
       wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
       sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
-      opus: false, profile, typed: new Set(), speechQueue: [], recentOutput: [], outputSeq: 0 };
+      opus: false, profile, posting: new Map(), observed: new Map(), recentOutput: [], outputSeq: 0 };
     this.run = r;
     this.update({ active: { target, since: Date.now(), state: 'waking', muted: false, caption: '', analyser: playback.analyser } });
     this.keepAwake(r);
@@ -398,16 +411,15 @@ export class CallManager {
     r.turn = undefined;
     r.ready = r.held = false;
     r.speech = undefined;
-    r.speechQueue = [];
-    r.sendingSpeech = undefined;
     r.recentOutput = [];
     r.outputSeq = 0;
     r.ring = [];
     r.codec = undefined;
     r.sent.clear();
+    r.observed.clear();
     r.finalized.clear();
-    r.cancelWork = undefined;
-    r.typed.clear();
+    r.posting.clear();
+    // Stop and the unsent replacement belong to the call, not this socket.
     r.pending = [];
     r.up = r.down = r.turnSeq = 0;
   }
@@ -494,7 +506,6 @@ export class CallManager {
     if (muted) {
       r.ring = [];
       r.held = false;
-      r.speechQueue = [];
       if (r.speech) { r.speech.discarded = true; r.speech.finishing = true; r.speech.frames = []; }
       r.playback.duck(false);
     }
@@ -540,10 +551,10 @@ export class CallManager {
   private speechStart(r: Run) {
     if (!this.isCurrent(r) || !r.ready || this.state.active?.muted) return;
     r.held = true;
-    if (r.played && r.turn && !r.turn.status && r.profile.interrupt_policy !== 'queue') r.playback.duck(true);
+    if (r.played && r.turn && !r.turn.status) r.playback.duck(true);
     if (r.speech) return;
     const speech: Utterance = { id: id(), frames: [], count: 0, finishing: false, discarded: false,
-      echoOutput: new Map(), legacyEcho: this.legacyEcho(r), bargeTarget: r.played ? r.turn : undefined };
+      echoOutput: new Map(), legacyEcho: this.legacyEcho(r) };
     this.trackEcho(r, speech);
     if (!this.send(r, { type: 'speech.start', utterance_id: speech.id })) return;
     r.speech = speech;
@@ -636,26 +647,130 @@ export class CallManager {
     return withoutEcho(text, references);
   }
   private confirm(r: Run, speech: Utterance) {
-    const turn = speech.bargeTarget;
-    if (r.profile.interrupt_policy === 'queue' || !turn || turn !== r.turn || turn.status || turn.cancelled || !r.played) return;
-    turn.cancelled = true;
-    r.heard = { interrupted_reply_id: turn.replyId, heard_until: turn.heard };
-    for (const input of turn.inputs) {
-      r.interrupted.set(input, turn.heard);
-      if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
-    }
-    this.rememberHeard(turn.replyId, turn.heard);
-    this.clearPlayback(r);
-    r.playback.duck(false);
-    this.send(r, { type: 'barge_in', stage: 'confirm', turn_id: turn.id, turn_seq: turn.seq });
-    // Queued PCM can outlive model generation. Only a live, observed
-    // ACP turn can be cancelled, and its server handle is always required.
-    if (this.isCurrent(r) && !turn.final && turn.acpTurnId && turn.launchEpoch) {
-      r.cancelWork = this.env.cancel(r.target.agentId, { turnId: turn.acpTurnId, launchEpoch: turn.launchEpoch })
-        .catch(() => this.error(r, 'Could not stop the previous agent turn.'));
-    }
-    this.drainReplies(r);
+    if (!speech.confirmed) speech.confirmed = this.interrupt(r);
   }
+
+  agentActivity(conversationId: string, busy: boolean) {
+    const r = this.run;
+    if (!r || r.target.conversationId !== conversationId || r.agentBusy === busy) return;
+    r.agentBusy = busy;
+    r.stoppedBusy = false;
+    this.setPhase(r);
+  }
+
+  expectsEarlyDelivery(conversationId: string, input: string) {
+    const r = this.run;
+    return Boolean(r?.ready && r.target.conversationId === conversationId &&
+      !r.sent.has(input) && !r.resolved.has(input) && !r.interrupted.has(input) &&
+      [...r.posting.values()].some(post => !post.interrupted && !post.deliveredInput));
+  }
+
+  observeDelivery(conversationId: string, input: string, turnId: string, launchEpoch: string, utteranceId?: string) {
+    const r = this.run;
+    if (!r?.ready || r.target.conversationId !== conversationId || r.resolved.has(input) || r.interrupted.has(input)) return;
+    if (!r.sent.has(input)) {
+      // The query also contains old delivery rows. Only a matching outstanding
+      // utterance can establish ownership before we know its message ID.
+      const post = utteranceId ? r.posting.get(utteranceId) : undefined;
+      if (!post || post.interrupted || (post.deliveredInput && post.deliveredInput !== input)) return;
+      post.deliveredInput = input;
+    }
+    this.noteTurn(r, input, { turnId, launchEpoch });
+  }
+
+  private noteTurn(r: Run, input: string, update: ObservedTurn) {
+    if (!r.observed.has(input) && r.observed.size >= ACK_WINDOW) r.observed.delete(r.observed.keys().next().value!);
+    r.observed.set(input, { ...r.observed.get(input), ...update });
+  }
+
+  private interrupt(r: Run): boolean {
+    if (!this.isCurrent(r) || !r.ready || r.wakeFailed) return false;
+    const audio = r.turn && !r.turn.status && !r.turn.cancelled && !r.turn.playbackDone ? r.turn : undefined;
+    // Delivery can identify a prompt before its POST returns a message ID.
+    // Prefer that match to provisional IDs from the live reply stream.
+    const earlyInputs = [...r.posting.values()].flatMap(post =>
+      post.interrupted ? [] : post.deliveredInput ? [post.deliveredInput] : post.earlyInputs ?? []);
+    const pendingInputs = [...new Set([...r.sent, ...earlyInputs])]
+      .filter(input => !r.resolved.has(input) && !r.interrupted.has(input) &&
+        (r.sent.has(input) || r.observed.has(input)));
+    const liveInputs = pendingInputs.filter(input => !r.observed.get(input)?.final && !r.finalized.has(input));
+    const current = r.observed.get(liveInputs.at(-1) ?? '');
+    // A previous reply may still be draining while the next prompt is
+    // already running. Select the stop target independently of the audio.
+    const active = liveInputs.length > 0 || (!audio?.final && r.agentBusy && !r.stoppedBusy);
+    const unplayedInputs = pendingInputs.filter(input => r.observed.get(input)?.replyId);
+    if (!audio && !active && !unplayedInputs.length) {
+      // A failed stop outlives the locally cleared playback and sent IDs.
+      if (!r.stop) return false;
+      this.requestStop(r, r.stop);
+      return true;
+    }
+
+    const unplayed = r.observed.get(unplayedInputs.at(-1) ?? '');
+    const replyId = audio?.replyId || current?.replyId || unplayed?.replyId;
+    const heard = audio?.heard ?? 0;
+    if (replyId) {
+      r.heard = { interrupted_reply_id: replyId, heard_until: heard };
+      this.rememberHeard(replyId, heard);
+    }
+    for (const input of new Set([...liveInputs, ...unplayedInputs, ...(audio?.inputs ?? [])])) {
+      const offset = audio?.inputs.has(input) ? heard : 0;
+      r.interrupted.set(input, offset);
+      const observedReply = r.observed.get(input)?.replyId;
+      if (observedReply && observedReply !== replyId) this.rememberHeard(observedReply, offset);
+      if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
+      r.sent.delete(input);
+    }
+    if (audio) {
+      audio.cancelled = true;
+      this.clearPlayback(r);
+      this.send(r, { type: 'barge_in', stage: 'confirm', turn_id: audio.id, turn_seq: audio.seq });
+    }
+    r.playback.duck(false);
+    if (active && this.isCurrent(r)) {
+      r.stoppedBusy = true;
+      const expected = current?.turnId && current.launchEpoch
+        ? { turnId: current.turnId, launchEpoch: current.launchEpoch } : undefined;
+      // A reply can precede its POST acknowledgement. Mark existing sends
+      // by utterance now, and bind the fence to the message ID at register().
+      for (const post of r.posting.values()) post.interrupted = true;
+      this.requestStop(r, r.stop ??= { expected });
+    } else if (r.stop) this.requestStop(r, r.stop);
+    this.setPhase(r);
+    this.drainReplies(r);
+    return true;
+  }
+  private requestStop(r: Run, stop: StopRequest) {
+    if (stop.result && !stop.failed) return;
+    stop.failed = false;
+    // Both success and a stale, already-ended turn are handled by the
+    // environment. A genuine failure must never release the next POST.
+    stop.result = this.env.cancel(r.target.agentId, stop.expected).then(() => {
+      if (r.stop === stop) r.stop = undefined;
+      return true;
+    }, () => {
+      stop.failed = true;
+      if (r.stop === stop) this.error(r, 'Could not stop the previous agent turn.', Boolean(r.retrySpeech));
+      return false;
+    });
+  }
+
+  private async stopAcknowledged(r: Run) {
+    while (r.stop) {
+      if (!await r.stop.result) return false;
+    }
+    return true;
+  }
+
+  retrySpeech = () => {
+    const r = this.run;
+    const retry = r?.retrySpeech;
+    if (!r?.ready || !retry) return;
+    r.retrySpeech = undefined;
+    this.interrupt(r);
+    void this.sendSpeech(r, retry.speech, retry.text);
+  };
+
   private rememberHeard(replyId: string, heard: number) {
     if (!replyId) return;
     const values = new Map(this.state.heard);
@@ -664,23 +779,44 @@ export class CallManager {
     this.update({ heard: values });
   }
 
-  typed(conversationId: string): VoiceInput | undefined {
+  async typed(conversationId: string): Promise<VoiceInput | undefined> {
     const r = this.run;
-    if (!r?.ready || r.target.conversationId !== conversationId || r.wakeFailed) return;
+    if (!r || r.target.conversationId !== conversationId || r.wakeFailed) return;
+    if (!r.ready) {
+      if (r.stop) throw new Error('Reconnect the call before retrying your message.');
+      return;
+    }
+    const socket = r.socket;
+    this.interrupt(r);
+    const heard = r.heard;
+    if (!await this.stopAcknowledged(r)) throw new Error('Could not stop the previous agent turn. Try sending again.');
+    if (!socket || !this.isCurrent(r, socket)) throw new Error('The call changed before your message was sent. Try sending again.');
     const utterance_id = id();
-    r.typed.add(utterance_id);
-    if (r.typed.size > ACK_WINDOW) r.typed.delete(r.typed.values().next().value!);
-    return { utterance_id, source: 'typed' };
+    r.posting.set(utterance_id, { interrupted: false });
+    this.clearRetrySpeech(r);
+    return { utterance_id, source: 'typed', ...heard };
+  }
+  discardTyped(conversationId: string, voice: VoiceInput) {
+    const r = this.run;
+    if (r?.target.conversationId === conversationId) r.posting.delete(voice.utterance_id);
   }
   register(conversationId: string, voice: VoiceInput, messageId: string) {
     const r = this.run;
-    if (!r?.ready || r.target.conversationId !== conversationId || !messageId || r.resolved.has(messageId)) return;
-    if (voice.source === 'typed' && !r.typed.delete(voice.utterance_id)) return;
-    r.sent.add(messageId);
-    if (r.sent.size > ACK_WINDOW) r.sent.delete(r.sent.values().next().value!);
+    if (!r?.ready || r.target.conversationId !== conversationId) return;
+    const post = r.posting.get(voice.utterance_id);
+    if (voice.source === 'typed' && !post) return;
+    r.posting.delete(voice.utterance_id);
+    if (!messageId || r.resolved.has(messageId)) return;
+    if (post?.interrupted || r.interrupted.has(messageId)) {
+      if (!r.interrupted.has(messageId)) r.interrupted.set(messageId, 0);
+      if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
+    } else {
+      r.sent.add(messageId);
+      if (r.sent.size > ACK_WINDOW) r.sent.delete(r.sent.values().next().value!);
+    }
     if (voice.interrupted_reply_id === r.heard?.interrupted_reply_id) r.heard = undefined;
     this.setPhase(r);
-    if (r.statusTimer) return;
+    if (r.statusTimer && !post?.interrupted) return;
     const ready = r.pending.filter(item => item.inputIds.includes(messageId));
     r.pending = r.pending.filter(item => !item.inputIds.includes(messageId));
     for (const item of ready) this.observe(item);
@@ -688,26 +824,7 @@ export class CallManager {
   private submit(r: Run, speech: Utterance) {
     const text = speech.final;
     if (!text || speech.discarded) return;
-    if (r.profile.interrupt_policy === 'queue') {
-      if (r.speechQueue.length >= MAX_QUEUED_SPEECH) {
-        this.error(r, 'The voice queue is full. Please repeat that when the call is listening.');
-        return;
-      }
-      r.speechQueue.push({ speech, text });
-      this.drainSpeech(r);
-    } else void this.sendSpeech(r, speech, text);
-  }
-  private drainSpeech(r: Run) {
-    if (!this.isCurrent(r) || !r.ready || r.sendingSpeech || r.sent.size || r.statusTimer ||
-        r.turn && !r.turn.playbackDone && !r.turn.cancelled) return;
-    const next = r.speechQueue.shift();
-    if (!next || !r.socket) return;
-    const socket = r.sendingSpeech = r.socket;
-    void this.sendSpeech(r, next.speech, next.text).finally(() => {
-      if (r.sendingSpeech !== socket) return;
-      r.sendingSpeech = undefined;
-      this.drainSpeech(r);
-    });
+    void this.sendSpeech(r, speech, text);
   }
   private async sendSpeech(r: Run, speech: Utterance, text: string) {
     const socket = r.socket;
@@ -715,22 +832,60 @@ export class CallManager {
     const voice: VoiceInput = { utterance_id: speech.id, source: 'call', ...r.heard,
       ...(speech.language ? { language: speech.language } : {}) };
     try {
-      await r.cancelWork;
-      if (!socket || !this.isCurrent(r, socket)) return;
+      const acknowledged = await this.stopAcknowledged(r);
+      if (!this.isCurrent(r)) return;
+      if (!acknowledged || !socket || !this.isCurrent(r, socket)) {
+        r.retrySpeech = { speech, text };
+        this.error(r, acknowledged
+          ? 'The call disconnected before your message was sent.'
+          : 'Could not stop the previous agent turn. Your message was not sent.', true);
+        return;
+      }
+      this.clearRetrySpeech(r);
+      r.posting.set(voice.utterance_id, { interrupted: false });
       const mid = await this.env.send(r.target, text, voice, r.captureAbort?.signal ?? r.abort.signal);
       if (this.isCurrent(r, socket)) this.register(r.target.conversationId, voice, mid);
     } catch { if (socket && this.isCurrent(r, socket)) this.error(r, 'The transcript could not be sent.'); }
+    finally { r.posting.delete(voice.utterance_id); }
+  }
+  private clearRetrySpeech(r: Run) {
+    r.retrySpeech = undefined;
+    if (this.state.error?.target === r.target && this.state.error.retrySpeech) this.update({ error: undefined });
   }
 
   observe = (event: ReplyObservation) => {
     const r = this.run;
     if (!r?.ready || r.target.conversationId !== event.conversationId || !event.inputIds.length) return;
-    if (r.completedReplies.has(event.messageId)) return;
+    if (r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
+    if (event.turnId) {
+      const turnId = event.turnId.replace(/:s\d+$/, '');
+      for (const input of event.inputIds) {
+        if (!r.resolved.has(input)) this.noteTurn(r, input, {
+          turnId, ...(event.launchEpoch ? { launchEpoch: event.launchEpoch } : {}),
+          replyId: event.messageId, ...(event.final ? { final: true } : {}),
+        });
+      }
+    }
     const belongsHere = () => event.inputIds.some(input => r.sent.has(input));
-    if (!belongsHere() || r.statusTimer) { this.deferReply(r, event); return; }
+    if (!belongsHere()) {
+      if (event.turnId) {
+        const early = event.inputIds.filter(input => !r.resolved.has(input));
+        if (early.length) for (const post of r.posting.values()) {
+          if (!post.interrupted) post.earlyInputs = early;
+        }
+      } else {
+        // The durable result may be the first terminal event to arrive.
+        for (const input of event.inputIds) {
+          if (r.observed.has(input)) this.noteTurn(r, input, { final: true });
+        }
+      }
+      this.deferReply(r, event);
+      return;
+    }
+    if (r.statusTimer) { this.deferReply(r, event); return; }
     const socket = r.socket;
     r.work = r.work.then(async () => {
-      if (!socket || !this.isCurrent(r, socket) || !belongsHere() || r.completedReplies.has(event.messageId)) return;
+      if (!socket || !this.isCurrent(r, socket) || !belongsHere() || r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
       const root = event.turnId?.replace(/:s\d+$/, '') ?? '';
       const previous = r.turn;
       const same = previous && !previous.status &&
@@ -740,10 +895,6 @@ export class CallManager {
       const inputs = same ? previous.inputs : event.inputIds;
 
       if (!event.turnId) {
-        for (const id of inputs) {
-          const heard = r.interrupted.get(id);
-          if (heard !== undefined) { this.rememberHeard(event.messageId, heard); break; }
-        }
         if ((same && (previous.cancelled || previous.final)) || [...inputs].some(id => r.finalized.has(id))) {
           this.finishReply(r, event.messageId, inputs);
           return;
@@ -755,11 +906,10 @@ export class CallManager {
       }
       if (same && (previous.cancelled || previous.final)) return;
       const text = event.sealed ? await this.env.decrypt(event.sealed) : '';
-      if (!this.isCurrent(r, socket)) return;
-      const turn = r.turn === previous && same ? previous : this.newTurn(r, event.inputIds, event.messageId, false, root, event.launchEpoch);
+      if (!this.isCurrent(r, socket) || this.skipInterrupted(r, event) || !belongsHere()) return;
+      const turn = r.turn === previous && same ? previous : this.newTurn(r, event.inputIds, event.messageId, false, root);
       if (turn.cancelled || turn.final) return;
       if (event.turnId) {
-        if (root === turn.acpTurnId && event.launchEpoch) turn.launchEpoch = event.launchEpoch;
         const old = turn.segments.get(event.messageId);
         if (old && (event.revision ?? 0) <= old.revision) return;
         if (old && !text.startsWith(old.text)) return;
@@ -780,6 +930,13 @@ export class CallManager {
       }
     }).catch(() => {});
   };
+  private skipInterrupted(r: Run, event: ReplyObservation): boolean {
+    const heard = event.inputIds.map(input => r.interrupted.get(input)).find(value => value !== undefined);
+    if (heard === undefined) return false;
+    this.rememberHeard(event.messageId, heard);
+    if (!event.turnId) this.finishReply(r, event.messageId, event.inputIds.filter(input => r.interrupted.has(input)));
+    return true;
+  }
   private deferReply(r: Run, event: ReplyObservation) {
     if (r.completedReplies.has(event.messageId) || event.inputIds.every(value => r.resolved.has(value))) return;
     // Fast output can precede the normal POST ack or the previous turn's playback tail.
@@ -805,19 +962,19 @@ export class CallManager {
     for (const input of inputs) {
       r.sent.delete(input);
       r.finalized.delete(input);
+      r.observed.delete(input);
       r.interrupted.delete(input);
       this.remember(r.resolved, input);
     }
     this.setPhase(r);
-    this.drainSpeech(r);
   }
-  private newTurn(r: Run, inputs: readonly string[], replyId: string, status: boolean, acpTurnId = '', launchEpoch = ''): Turn {
+  private newTurn(r: Run, inputs: readonly string[], replyId: string, status: boolean, acpTurnId = ''): Turn {
     // Relay switches to the newer sequence. Buffered audio from the older one
     // is only kept for status transitions, where the same audio queue is intentional.
     if (r.turn && !r.turn.status) this.clearPlayback(r);
     clearTimeout(r.statusTimer);
     r.segment = undefined;
-    return r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, launchEpoch, replyId, status, raw: '', heard: 0,
+    return r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, replyId, status, raw: '', heard: 0,
       cancelled: false, final: false, playbackDone: false, segments: new Map() };
   }
   private sendText(r: Run, turn: Turn, delta: string, final: boolean) {
@@ -869,7 +1026,6 @@ export class CallManager {
       else {
         if (r.turn?.status) r.turn.playbackDone = true;
         this.drainReplies(r);
-        this.drainSpeech(r);
       }
       return;
     }
@@ -879,7 +1035,6 @@ export class CallManager {
       else {
         if (r.turn?.status) r.turn.playbackDone = true;
         this.drainReplies(r);
-        this.drainSpeech(r);
       }
       return;
     }
@@ -1025,7 +1180,7 @@ export class CallManager {
             if (this.run !== r || r.turn !== turn || turn.cancelled) return;
             turn.playbackDone = true;
             if (turn.status) this.statusNext(r);
-            else { this.drainReplies(r); this.drainSpeech(r); }
+            else this.drainReplies(r);
           });
         }
         break;

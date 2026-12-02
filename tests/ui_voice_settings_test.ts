@@ -26,8 +26,8 @@ function CallProfileProbe() {
   return h('output', { 'data-debug-id': 'fixture-cached-call-policy' }, result.currentData?.interrupt_policy);
 }
 
-async function setup(t: import('node:test').TestContext, seed = false, probeCall = false) {
-  const fixture = voiceSettingsFixture({ sample, ...(seed ? { seed: voiceFixtureProviders, initialProfile: voiceFixtureProfile } : {}) });
+async function setup(t: import('node:test').TestContext, seed = false, probeCall = false, legacyQueue = false) {
+  const fixture = voiceSettingsFixture({ sample, ...(seed ? { seed: voiceFixtureProviders, initialProfile: { ...voiceFixtureProfile, interrupt_policy: legacyQueue ? 'queue' : 'cancel' } } : {}) });
   const store = configureStore({
     reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer, vault },
     middleware: defaults => defaults().concat(heimdallApi.middleware),
@@ -278,16 +278,16 @@ uiTest('run connection, STT, TTS, and a two-provider round trip against the test
   assert.match(ui.content('voice-provider-row-vp_stt'), /Last test failed/);
 });
 
-uiTest('persist the voice profile and refresh Queue for the next call without reloading', async t => {
-  const ui = await setup(t, true, true);
-  assert.equal(ui.content('fixture-cached-call-policy'), 'cancel');
+uiTest('save profile changes without an option to queue call interruptions', async t => {
+  const ui = await setup(t, true, true, true);
+  assert.equal(ui.content('fixture-cached-call-policy'), 'queue');
   await ui.click('voice-profile-enable');
   await ui.fill('voice-profile-language-mode', 'pinned');
   await ui.fill('voice-profile-language', 'hi');
   await ui.fill('voice-profile-voice-id-0', 'hf_beta');
   await ui.click('voice-profile-timing-summary');
   await ui.fill('voice-profile-vad-silence', '750');
-  await ui.fill('voice-profile-interrupt', 'queue');
+  assert.doesNotMatch(ui.content('voice-profile'), /queue my speech|when i speak during a reply/i);
   await ui.fill('voice-profile-auto-hangup', '15');
   await ui.click('voice-profile-save', ui.whenRequest('GET', '/api/v1/voice/profile', 3));
   const saved = ui.expectSave('PUT', '/voice/profile');
@@ -295,8 +295,8 @@ uiTest('persist the voice profile and refresh Queue for the next call without re
   assert.equal(saved.language, 'hi');
   assert.deepEqual(saved.voice_by_language, { hi: 'hf_beta' });
   assert.equal(saved.vad.silence_ms, 750);
-  assert.equal(saved.interrupt_policy, 'queue');
-  assert.equal(ui.content('fixture-cached-call-policy'), 'queue');
+  assert.equal(saved.interrupt_policy, 'cancel');
+  assert.equal(ui.content('fixture-cached-call-policy'), 'cancel');
   assert.equal(saved.auto_hangup_min, 15);
 });
 

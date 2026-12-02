@@ -1,5 +1,6 @@
 import { CallButton, CallStrip } from '../voice/CallControls';
 import { useCallManager, voiceSentId } from '../voice/CallProvider';
+import type { VoiceInput } from '../../services/voice/CallManager';
 import { FloatingComposerDock, FloatingComposerForm, FloatingComposerCard } from '../chat/FloatingComposerDock';
 import { PlainMessageBody } from '../chat/PlainMessageBody';
 import { pendingMessageDeliveryNotice } from '../../api/messageDelivery';
@@ -2190,8 +2191,9 @@ export function AgentChatPane({
     // collapses with its morph while the bubble travels.
     updateDraft('');
     if (isMobile) textareaRef.current?.blur();
+    let voiceInput: VoiceInput | undefined;
     try {
-      const voiceInput = callManager?.typed(conversationId);
+      voiceInput = await callManager?.typed(conversationId);
       const result = await sendWithPolicy({
         conversationId,
         body: sendBody,
@@ -2231,6 +2233,7 @@ export function AgentChatPane({
         }),
       );
     } catch (err: any) {
+      if (voiceInput) callManager?.discardTyped(conversationId, voiceInput);
       settlePendingSend(localId, null);
       // The input was cleared at send, so every failure path puts the draft back.
       if (!mountedRef.current || routeGeneration.current !== submittedGeneration || currentTargetRef.current !== submittedTarget) {

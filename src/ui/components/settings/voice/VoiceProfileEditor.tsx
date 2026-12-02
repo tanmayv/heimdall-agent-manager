@@ -32,7 +32,7 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
       const keys = voices.map(({ language }) => language.trim().toLowerCase());
       if (new Set(keys).size !== keys.length) throw new Error('Use one voice per language.');
       const updated = await voiceApi.saveProfile({
-        ...profile, language: mode === 'auto' ? 'auto' : profile.language.trim(),
+        ...profile, interrupt_policy: 'cancel', language: mode === 'auto' ? 'auto' : profile.language.trim(),
         voice_by_language: Object.fromEntries(voices.map(({ voice }, index) => [keys[index], voice.trim()])),
       });
       setProfile(updated);
@@ -110,13 +110,6 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
             <VoiceField label="End-of-speech silence (ms)"><Input width="full" type="number" required min={1} max={10000}
               value={String(profile.vad.silence_ms)} data-debug-id="voice-profile-vad-silence"
               onChange={value => patch({ vad: { ...profile.vad, silence_ms: Number(value) } })} /></VoiceField>
-            <VoiceField label="When I speak during a reply">
-              <VoiceSelect value={profile.interrupt_policy}
-                onChange={e => patch({ interrupt_policy: e.target.value === 'queue' ? 'queue' : 'cancel' })} data-debug-id="voice-profile-interrupt">
-                <option value="cancel">Cancel the agent’s reply</option><option value="queue">Queue my speech</option>
-              </VoiceSelect>
-              <Text as="span" role="body-sm" tone="muted" className="block">Applies to the next call. Queued speech waits for the current reply to finish.</Text>
-            </VoiceField>
             <VoiceField label="Auto-hangup (minutes, 0 disables)"><Input width="full" type="number" required min={0} max={1440}
               value={String(profile.auto_hangup_min)} onChange={value => patch({ auto_hangup_min: Number(value) })}
               data-debug-id="voice-profile-auto-hangup" /></VoiceField>

@@ -2,13 +2,14 @@ import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, ty
 import { useDispatch } from 'react-redux';
 import { ApiError, apiUrl, cookieMutation, errorFromResponse } from '../../api/cookieFetch';
 import { chatEndpoints, useFetchConversationMessagesQuery } from '../../api/endpoints/chats';
+import { useFetchAgentInstanceQuery } from '../../api/endpoints/agents';
 import { authenticatedStreamUrl } from '../../api/userStreamUrl';
 import { getExpectedUserGeneration, getExpectedUserId } from '../../utils/expectedUser';
 import { prepareChatWriteIntent } from '../../utils/chatWriteIntent';
 import { buildConversationHash } from '../../utils/conversationUrl';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
 import { CallManager, EMPTY_CALL, type CallFocus, type CallSnapshot } from '../../services/voice/CallManager';
-import { observeAssistantOutput, durableReplyObservation } from '../../services/voice/assistantObservation';
+import { observeAssistantOutput, observeInputDeliveries, deliveryObservation, durableReplyObservation } from '../../services/voice/assistantObservation';
 import { openCapture, openPlayback } from '../../services/voice/browserAudio';
 import { encodeOggOpus, supportsOggOpus } from '../../services/voice/oggOpus';
 
@@ -35,14 +36,45 @@ export function useCallSnapshot(): CallSnapshot {
   const manager = useCallManager();
   return useSyncExternalStore(manager?.subscribe ?? noSubscribe, manager?.snapshot ?? emptySnapshot);
 }
-function ReplyObserver({ manager, conversationId }: { manager: CallManager; conversationId: string }) {
+function ReplyObserver({ manager, conversationId, agentId }: { manager: CallManager; conversationId: string; agentId: string }) {
   const { currentData } = useFetchConversationMessagesQuery({ conversationId });
+  const { currentData: agent } = useFetchAgentInstanceQuery({ instanceId: agentId });
+  const activity = agent?.instance?.activity_status;
+  useEffect(() => {
+    if (activity) manager.agentActivity(conversationId, ['active', 'busy', 'working'].includes(activity));
+  }, [activity, conversationId, manager]);
   useEffect(() => {
     for (const row of [...(currentData?.messages ?? [])].reverse()) {
+      const delivery = deliveryObservation(row);
+      if (delivery) {
+        manager.observeDelivery(conversationId, delivery.input, delivery.turnId, delivery.launchEpoch, delivery.utteranceId);
+      }
       const event = durableReplyObservation(conversationId, row);
       if (event) manager.observe(event);
     }
   }, [conversationId, currentData, manager]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const unsubscribe = observeInputDeliveries((chat, ids) => {
+      if (chat !== conversationId) return;
+      for (const input of new Set(ids)) {
+        if (!manager.expectsEarlyDelivery(chat, input)) continue;
+        // RTK tag invalidation waits for pending mutations, including the
+        // very send whose delivery we need. Read just the affected row now.
+        const url = apiUrl('/chats/' + encodeURIComponent(chat) + '/messages/' + encodeURIComponent(input));
+        void fetch(url, { credentials: 'include', signal })
+          .then(async response => response.ok ? deliveryObservation((await response.json()).data) : undefined)
+          .then(delivery => {
+            if (!signal.aborted && delivery?.input === input) {
+              manager.observeDelivery(chat, input, delivery.turnId, delivery.launchEpoch, delivery.utteranceId);
+            }
+          })
+          .catch(() => { /* The regular chat refresh remains the fallback. */ });
+      }
+    });
+    return () => { unsubscribe(); controller.abort(); };
+  }, [conversationId, manager]);
   return null;
 }
 
@@ -111,7 +143,7 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
     async cancel(agentId, expected) {
       try {
         return await cookieMutation('/agent-instances/' + encodeURIComponent(agentId) + '/turn/cancel', 'POST', {
-          reason: 'barge_in', expected_turn_id: expected.turnId, expected_launch_epoch: expected.launchEpoch,
+          reason: 'barge_in', expected_turn_id: expected?.turnId, expected_launch_epoch: expected?.launchEpoch,
         });
       } catch (error) {
         // A natural finish or relaunch during dispatch is not a failure to
@@ -182,9 +214,9 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       manager.destroy();
     };
   }, [manager]);
-  const conversationId = snapshot.active?.target.conversationId;
+  const target = snapshot.active?.target;
   return <CallContext.Provider value={manager}>
-    {conversationId && <ReplyObserver manager={manager} conversationId={conversationId} />}
+    {target && <ReplyObserver manager={manager} conversationId={target.conversationId} agentId={target.agentId} />}
     {children}
   </CallContext.Provider>;
 }
