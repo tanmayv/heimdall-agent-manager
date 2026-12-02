@@ -738,6 +738,9 @@ update_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	if card.provider == CARD_PROVIDER_TASK_PLACEMENT && (input.has_operations || input.has_guard || input.has_provider || input.has_source_refs) {
 		return {}, false, domain.domain_error(.Conflict, "placement cards are source-backed; use placement recovery")
 	}
+	if is_automation_alert_card(card) && (input.has_operations || input.has_guard || input.has_provider || input.has_source_refs) {
+		return {}, false, domain.domain_error(.Conflict, "automation alerts are source-backed; start the agent or delete the alert")
+	}
 
 	if input.has_title {
 		t := strings.trim_space(input.title)
@@ -922,6 +925,9 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	if card.status != domain.CARD_STATUS_PENDING {
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card cannot be accepted in status '%s'", card.status))
 	}
+	// An automation delivery alert's Start agent starts its target instance;
+	// it is handled before generic operations (agent.start is task-bound there).
+	if is_automation_alert_card(card) do return accept_automation_alert(s, auth, card)
 	// Defense-in-depth: validate operations before doing any work (also guards rows
 	// created before create-time validation existed).
 	if ops_ok, ops_reason := validate_card_operations(card.operations_json); !ops_ok {

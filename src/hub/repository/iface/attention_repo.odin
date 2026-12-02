@@ -103,6 +103,8 @@ Attention_Counts :: struct {
 	task:    int,
 	memory:  int,
 	approval: int,
+	// Automation delivery alerts (F3): one per failing (automation, target).
+	automation: int,
 	older:   int,
 	assigned: int,
 	// Live agent blockers (in memory, never stored); the card service fills it.

@@ -71,6 +71,12 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		body = attention_json_field(c.details_json, "description")
 		if body == "" do body = "Review the proposed memory before saving it."
 		item.memory_group = attention_json_field(c.action_refs_json, "chain_id")
+	case domain.CARD_KIND_AUTOMATION:
+		// Something to fix: the automation fails on every run until it is.
+		item.type = "fix"
+		title = attention_display_line(title, "An automation keeps failing")
+		body = attention_json_field(c.details_json, "reason_text")
+		if body == "" do body = c.rationale
 	case ATTENTION_KIND_AGENT_BLOCKER:
 		item.type = "allow"
 		title = "Allow the agent's request"
@@ -99,6 +105,11 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Review the proposed memory before saving it."
 	case domain.CARD_KIND_MESSAGE:
 		if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Open the chat to read the question."
+	case domain.CARD_KIND_AUTOMATION:
+		if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Its deliveries to the target agent keep failing."
+		// What to do, and that the card goes away by itself once runs work.
+		next := "Start the agent, or open the automation to check its target." if item.primary_op == "agent.start" else "Open the automation to check its target."
+		item.ask.gist = slice.clone([]string{item.ask.gist[0], next, "This clears when a run is delivered."}, context.temp_allocator)
 	}
 	if c.kind == domain.CARD_KIND_MESSAGE {
 		if conv := attention_json_field(c.action_refs_json, "conversation_id"); conv != "" {

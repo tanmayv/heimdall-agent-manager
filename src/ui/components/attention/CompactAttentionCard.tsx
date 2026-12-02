@@ -345,6 +345,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   const grouped = item.kind === 'memory' && members.length > 1;
   const chain = cardChainId(item);
   const approval = item.kind === 'approval' ? item.action_refs : null;
+  const automation = item.kind === 'automation' ? item : null;
 
   const openPanel = (next: Panel) => {
     setOther(false);
@@ -398,6 +399,8 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
     if (task) goto(`/chains/${encodeURIComponent(task.action_refs.chain_id)}/tasks/${encodeURIComponent(task.action_refs.task_id)}`, item.reason === 'placement' ? 'placement=1' : '');
     else if (approval) goto(approvalPath);
     else if (item.kind === 'memory') goto(`/memory/${encodeURIComponent(item.action_refs.memory_id)}/edit`);
+    // The automation's page lists its failed runs and its target.
+    else if (automation) goto(`/actions/${encodeURIComponent(automation.action_refs.action_id)}`);
     else if (item.action_refs.agent_instance_id) goto(`/conversations/${encodeURIComponent(item.action_refs.agent_instance_id)}`, item.reason === 'terminal_prompt' ? 'panel=terminal' : '');
   };
   const openLink = async (link: CompactLink) => {
@@ -612,6 +615,15 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
       assignCard, remove,
       { id: 'edit', key: 'e', label: 'Edit', icon: 'pencil', run: openSource },
     ];
+  } else if (automation) {
+    // The hub offers Start agent only while the target is stopped, and starts it
+    // only if it still is; a failed start brings the card back with the error.
+    const startable = automation.operations.some((op) => op.op === 'agent.start');
+    actions = [
+      ...(startable ? [{ id: 'start', key: 'a', label: 'Start agent', icon: 'play', tone: 'success', primary: true,
+        run: () => void send('Start agent', 'Agent started', (row) => acceptCard(row.card_id)) } satisfies CardAction] : []),
+      open('Open automation', !startable), assignCard, remove,
+    ];
   } else if (message) {
     actions = [
       ...(questionGroup ? [] : [messageActive ? typedAnswer('reply', 'r', 'Reply')
@@ -690,7 +702,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
       <header className="flex shrink-0 items-start gap-2">
         <div className="min-w-0 flex-1">
           <p className="truncate text-xs text-muted" data-debug-id={`${debug}-source`}>
-            <CardName value={item.context.chain_title} fallback={card.chain ? 'Task chain' : 'Outside a chain'} refs={refs} />
+            <CardName value={item.context.chain_title} fallback={card.chain ? 'Task chain' : item.kind === 'automation' ? 'Automation' : 'Outside a chain'} refs={refs} />
             {item.context.agent_name ? <> · {cardText(item.context.agent_name, 40, refs)}</> : null}
           </p>
           <h3 data-card-text className="select-text break-words text-[15px] font-semibold leading-[22px] text-primary">

@@ -200,6 +200,12 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
     setIndex(0);
     setDragX(0);
   };
+  // The tab strip scrolls sideways when it does not fit; keep the shown tab in view
+  // (the deck may open on a tab past the edge, e.g. Automations on a phone).
+  useEffect(() => {
+    if (!open) return;
+    panelRef.current?.querySelector<HTMLElement>(`[data-debug-id="attention-deck-tab-${tab}"]`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [open, tab]);
 
   // Reopening resumes on the same tab and card. Only when that tab is empty does
   // the deck move to the first tab with cards, unless the user picked a tab.

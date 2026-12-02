@@ -18,6 +18,8 @@ WITH snapshot AS (
 				WHERE a.owner_user_id = cards.owner_user_id AND a.card_id = cards.card_id
 					AND a.status = 'assigned' AND (a.fix = 1 OR a.source_marker = coalesce(nullif(cards.source_marker, ''), cards.attention_since))) THEN 4
 			WHEN kind = 'task' AND attention_since < ?6 THEN 0
+			-- A failing automation keeps failing every run until someone acts.
+			WHEN kind = 'automation' THEN 0
 			WHEN kind = 'task' OR (kind = 'message' AND attention_since < ?7)
 				OR (kind = 'memory' AND NULLIF(json_extract(
 					CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.expires_at'), '') < ?8) THEN 1
@@ -25,7 +27,7 @@ WITH snapshot AS (
 		END AS rank
 	FROM cards INDEXED BY idx_cards_live
 	WHERE owner_user_id = ?1 AND status IN ('pending', 'snoozed')
-		AND kind IN ('message', 'task', 'memory', 'approval')
+		AND kind IN ('message', 'task', 'memory', 'approval', 'automation')
 		AND (kind != 'approval' OR ttl_at = '' OR ttl_at > ?2)
 		AND (?4 = '' OR (
 			CASE WHEN kind = 'message' THEN (
@@ -49,6 +51,7 @@ WITH snapshot AS (
 		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'task'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'memory'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'approval'),
+		count(*) FILTER (WHERE rank < 3 AND attention_since >= ?3 AND kind = 'automation'),
 		count(*) FILTER (WHERE rank < 3 AND attention_since < ?3),
 		count(*) FILTER (WHERE rank = 4)
 	FROM scoped
@@ -129,10 +132,11 @@ attention_read_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, q: iface.
 		counts.task = int(sqlite3_column_int64(stmt, 24))
 		counts.memory = int(sqlite3_column_int64(stmt, 25))
 		counts.approval = int(sqlite3_column_int64(stmt, 26))
-		counts.older = int(sqlite3_column_int64(stmt, 27))
-		counts.assigned = int(sqlite3_column_int64(stmt, 28))
-		rev = sqlite3_column_int64(stmt, 29)
-		restart = sqlite3_column_int64(stmt, 30) != 0
+		counts.automation = int(sqlite3_column_int64(stmt, 27))
+		counts.older = int(sqlite3_column_int64(stmt, 28))
+		counts.assigned = int(sqlite3_column_int64(stmt, 29))
+		rev = sqlite3_column_int64(stmt, 30)
+		restart = sqlite3_column_int64(stmt, 31) != 0
 		if column_text_unowned(stmt, 0) == "" do continue
 		c := card_from_stmt(stmt)
 		append(&out, iface.Attention_Page_Row{
