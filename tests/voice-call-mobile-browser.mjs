@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer } from 'vite';
+import { assertCallButton } from './helpers/voiceCallButtons.mjs';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voice-mobile-browser-'));
@@ -23,10 +24,12 @@ try {
   });
   const devices = [
     ['legacy-queue-profile', 320, 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'],
-    ['opus-failure', 393, 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/136.0.0.0 Mobile Safari/537.36'],
+    ['opus-failure', 390, 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/136.0.0.0 Mobile Safari/537.36'],
   ];
   for (const [scenario, width, userAgent] of devices) {
-    const page = await browser.newPage({ viewport: { width, height: 700 }, isMobile: true, hasTouch: true, userAgent });
+    const page = await browser.newPage({
+      viewport: { width, height: 700 }, isMobile: true, hasTouch: true, userAgent,
+    });
     page.setDefaultTimeout(10_000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -89,12 +92,23 @@ try {
     await phase('Listening');
     await waitActivity('desktop:capture.open');
 
-    for (const id of ['voice-call-mute-btn', 'voice-call-hangup-btn', 'voice-status-return-link', 'voice-status-hangup-btn']) {
-      const box = await q(id).boundingBox();
-      assert.ok(box && box.height >= 40 && box.x >= 0 && box.x + box.width <= width, id + ' remains tappable at ' + width + 'px');
+    const returnBox = await q('voice-status-return-link').boundingBox();
+    assert.ok(returnBox && returnBox.height >= 40 && returnBox.x >= 0 && returnBox.x + returnBox.width <= width);
+    const hitAreas = {};
+    for (const surface of ['call', 'status']) {
+      for (const [action, label] of [['mute', 'Mute microphone'], ['hangup', 'Hang up']]) {
+        const id = `voice-${surface}-${action}-btn`;
+        hitAreas[id] = await assertCallButton(page, id, label, 44);
+      }
     }
     await q('voice-call-mute-btn').tap();
-    await q('voice-call-mute-btn').getByText('Unmute', { exact: true }).waitFor();
+    assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'true');
+    assert.equal(await q('voice-status-mute-btn').getAttribute('aria-pressed'), 'true');
+    if (width === 390 && process.env.VOICE_EVIDENCE_DIR) {
+      await fs.mkdir(process.env.VOICE_EVIDENCE_DIR, { recursive: true });
+      await page.screenshot({ path: path.join(process.env.VOICE_EVIDENCE_DIR, 'call-controls-390.png'),
+        scale: 'css', animations: 'disabled' });
+    }
     await q('fixture-route-scout').tap();
     await q('conversation-call-strip').waitFor({ state: 'hidden' });
     await q('voice-status-return-link').getByText('Atlas').waitFor();
@@ -104,6 +118,7 @@ try {
     await page.evaluate(() => window.fixture.visibility('hidden'));
     await phase('Paused');
     await waitActivity('desktop:capture.close');
+    hitAreas['voice-call-resume-btn'] = await assertCallButton(page, 'voice-call-resume-btn', 'Resume', 44);
     const pausedLayout = await q('conversation-call-strip').evaluate(strip => {
       const bounds = id => strip.querySelector(`[data-debug-id="${id}"]`)?.getBoundingClientRect();
       const resume = bounds('voice-call-resume-btn');
@@ -111,14 +126,13 @@ try {
       const mute = bounds('voice-call-mute-btn');
       const hangup = bounds('voice-call-hangup-btn');
       return {
-        resumeTappable: resume?.height >= 40,
         waveformWidth: waveform?.width ?? 0,
         gap: mute && waveform ? mute.left - waveform.right : null,
         resumeToMute: mute && resume ? mute.left - resume.right : Infinity,
         controlsFit: resume?.left >= 0 && hangup?.right <= window.innerWidth,
       };
     });
-    assert.ok(pausedLayout.resumeTappable && pausedLayout.controlsFit, 'paused actions remain tappable at ' + width + 'px');
+    assert.ok(pausedLayout.controlsFit, 'paused actions remain tappable at ' + width + 'px');
     if (width >= 390 || pausedLayout.waveformWidth > 0) {
       assert.ok(pausedLayout.waveformWidth > 0, 'paused trace fills the space between Resume and Mute');
       assert.equal(pausedLayout.gap, 8, 'paused trace ends 8 CSS pixels before Mute');
@@ -145,6 +159,7 @@ try {
     if (scenario === 'opus-failure') {
       await page.evaluate(() => window.fixture.speak());
       await q('conversation-call-strip').getByRole('alert').getByText(/Reconnecting with PCM/).waitFor();
+      hitAreas['voice-call-dismiss-error'] = await assertCallButton(page, 'voice-call-dismiss-error', 'Dismiss', 44);
       await waitActivity('desktop:attach:pcm');
       await waitActivity('desktop:capture.open', 3);
       await page.evaluate(() => window.fixture.speak());
@@ -183,6 +198,7 @@ try {
     assert.deepEqual(await page.evaluate(() => window.wakeEvents), ['request:screen', 'release', 'request:screen', 'release']);
     assert.deepEqual(errors, []);
     await page.close();
+    console.log(JSON.stringify({ viewport: width, hitAreas }));
     console.log('PASS ' + scenario + ' mobile browser viewport ' + width);
   }
 } finally {
