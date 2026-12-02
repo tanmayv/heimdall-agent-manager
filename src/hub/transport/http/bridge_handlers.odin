@@ -2558,6 +2558,16 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		delete(instance_id)
 		delete(runtime_status)
 		delete(activity_status)
+	case contracts.BRIDGE_AGENT_UPDATE_STOPPED_FRAME_TYPE:
+		// F5: a bridge update stopped this agent's process (verified gone). Record
+		// a confirmed stop so a later wake or start does not need a probe.
+		if h.agents != nil {
+			if stopped, applied := bridge_apply_update_stop(h, bridge_id, connection_generation, text); applied {
+				publish_instance_changed(h.event_bus, stopped, "status_changed")
+				taskv2.on_match_process_stopped(h.task_engine, stopped)
+				domain.agent_instance_destroy(&stopped)
+			}
+		}
 	case "bridge_log":
 		// bridge_logs plan v2 §4.1: validate + count + hand off; never SQLite here.
 		_ = bridge_apply_log_frame(h.bridge_logs, bridge_id, text, connection)
@@ -2907,6 +2917,31 @@ bridge_apply_task_stop_receipt :: proc(h: ^Bridge_Handlers, bridge_id: string, g
 		return {}, false
 	}
 	project_service.bridge_runtime_instance_retire(h.bridge_runtime_registry, bridge_id, generation, instance.agent_instance_id, "stopped", "pty_stop_confirmed", command_id)
+	return instance, true
+}
+
+// Same fencing as a task stop receipt: the current, unretired connection, one
+// UoW for the read/check/write, and the runtime cache retired only after commit.
+bridge_apply_update_stop :: proc(h: ^Bridge_Handlers, bridge_id: string, generation: int, text: string) -> (domain.Agent_Instance, bool) {
+	report: agent_service.Bridge_Update_Stop_Report
+	if json.unmarshal_string(text, &report, allocator = context.temp_allocator) != nil do return {}, false
+	uow, opened, _ := bridge_persist_begin(h)
+	if !opened do return {}, false
+	defer bridge_persist_rollback(&uow)
+	c := project_service.bridge_runtime_connection_acquire(h.bridge_runtime_registry, bridge_id, generation)
+	if c == nil do return {}, false
+	defer project_service.bridge_runtime_connection_release(h.bridge_runtime_registry, c)
+	project_service.connection_state_lock(c)
+	retired := sync.atomic_load(&c.retired)
+	project_service.connection_state_unlock(c)
+	if retired do return {}, false
+	instance, applied := agent_service.apply_bridge_update_stop(h.agents, bridge_id, domain.User_ID(c.owner_id), report)
+	if !applied do return {}, false
+	if committed, _ := bridge_persist_commit(&uow); !committed {
+		domain.agent_instance_destroy(&instance)
+		return {}, false
+	}
+	project_service.bridge_runtime_instance_retire(h.bridge_runtime_registry, bridge_id, generation, instance.agent_instance_id, "stopped", agent_service.BRIDGE_UPDATE_STOPPED_STATUS)
 	return instance, true
 }
 

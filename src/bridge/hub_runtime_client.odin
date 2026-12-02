@@ -833,6 +833,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		bridge_pane_capture_drain_outgoing(conn)
 		bridge_shell_output_drain_outgoing(conn)
 		bridge_shell_exited_drain_outgoing(conn)
+		bridge_update_stop_drain_outgoing(conn)
 		bridge_tool_live_drain(conn)
 		bridge_agent_notified_drain(conn)
 		// REQ-SHELL-10: immediately after the exit drain, so the fast path's exits are
@@ -2197,7 +2198,9 @@ bridge_runtime_apply_update :: proc(
 	_ = bridge_update_send_progress(conn, command_id, "stopping_pty_host", 82, "Stopping bridge-owned PTY host and agent processes...")
 	pty_socket := pty_host_socket_path()
 	defer delete(pty_socket)
-	if stop_ok, stop_detail := bridge_update_stop_pty_host(pty_socket); !stop_ok {
+	// F5: each agent the stop verifiably ended is reported to the Hub as stopped
+	// (reason bridge_update) through a durable outbox; an aborted stop reports none.
+	if stop_ok, stop_detail := bridge_update_stop_pty_host_reporting(pty_socket); !stop_ok {
 		_ = os.remove_all(stage_dir)
 		blog_error(.update_apply_failed, blog_sym(.stage, .drain))
 		return false, stop_detail
@@ -6665,6 +6668,8 @@ bridge_hub_runtime_start :: proc() {
 	// forever. Must follow init (it appends to the queue init makes) and precede the
 	// worker that drains it.
 	bridge_shell_exited_outbox_restore()
+	// F5: stopped-agent reports a bridge update queued before the restart.
+	bridge_update_stop_outbox_restore()
 	credential_snapshot_5593, _ := bridge_credential_peek()
 	defer delete(credential_snapshot_5593)
 	if strings.trim_space(credential_snapshot_5593) != "" && strings.trim_space(bridge_config.daemon_url) != "" {
