@@ -91,7 +91,8 @@ interface Turn {
   id: string;
   seq: number;
   status: boolean;
-  input: string;
+  inputs: Set<string>;
+  acpTurnId: string;
   replyId: string;
   raw: string;
   heard: number;
@@ -134,6 +135,7 @@ interface Run {
   pending: ReplyObservation[];
   resolved: Set<string>;
   finalized: Set<string>;
+  completedReplies: Set<string>;
   interrupted: Map<string, number>;
   work: Promise<void>;
   opus: boolean;
@@ -216,7 +218,7 @@ export class CallManager {
     }
     r = { target, playback, abort: new AbortController(), ready: false, statusQueue: [], ttsUnavailable: false,
       wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
-      sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), interrupted: new Map(), work: Promise.resolve(),
+      sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
       opus: false, profile, typed: new Set() };
     this.run = r;
     this.update({ active: { target, since: Date.now(), state: 'waking', muted: false, caption: '', analyser: playback.analyser } });
@@ -438,7 +440,10 @@ export class CallManager {
     if (!realSpeech(text, turn.raw)) return false;
     turn.cancelled = true;
     r.heard = { interrupted_reply_id: turn.replyId, heard_until: turn.heard };
-    r.interrupted.set(turn.input, turn.heard);
+    for (const input of turn.inputs) {
+      r.interrupted.set(input, turn.heard);
+      if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
+    }
     this.rememberHeard(turn.replyId, turn.heard);
     r.playback.clear();
     r.playback.duck(false);
@@ -495,30 +500,38 @@ export class CallManager {
   observe = (event: ReplyObservation) => {
     const r = this.run;
     if (!r?.ready || r.target.conversationId !== event.conversationId || !event.inputIds.length) return;
-    const input = event.inputIds.find(value => r.sent.has(value));
-    if (!input || r.statusTimer) { this.deferReply(r, event); return; }
+    if (r.completedReplies.has(event.messageId)) return;
+    const belongsHere = () => event.inputIds.some(input => r.sent.has(input));
+    if (!belongsHere() || r.statusTimer) { this.deferReply(r, event); return; }
     const socket = r.socket;
     r.work = r.work.then(async () => {
-      if (!socket || !this.isCurrent(r, socket) || r.resolved.has(input)) return;
-      const interrupted = r.interrupted.get(input);
-      if (!event.turnId && interrupted !== undefined) this.rememberHeard(event.messageId, interrupted);
-      if (!event.turnId && r.finalized.has(input)) { this.resolve(r, input); return; }
-      let turn = r.turn;
-      if (turn && !turn.status && turn.input !== input && !turn.cancelled && !turn.playbackDone) {
+      if (!socket || !this.isCurrent(r, socket) || !belongsHere() || r.completedReplies.has(event.messageId)) return;
+      const root = event.turnId?.replace(/:s\d+$/, '') ?? '';
+      const previous = r.turn;
+      const same = previous && !previous.status &&
+        (Boolean(root && previous.acpTurnId === root) ||
+          event.messageId === previous.replyId || event.inputIds.some(id => previous.inputs.has(id)));
+      if (same) for (const id of event.inputIds) previous.inputs.add(id);
+      const inputs = same ? previous.inputs : event.inputIds;
+
+      if (!event.turnId) {
+        for (const id of inputs) {
+          const heard = r.interrupted.get(id);
+          if (heard !== undefined) { this.rememberHeard(event.messageId, heard); break; }
+        }
+        if ((same && (previous.cancelled || previous.final)) || [...inputs].some(id => r.finalized.has(id))) {
+          this.finishReply(r, event.messageId, inputs);
+          return;
+        }
+      }
+      if (previous && !previous.status && !same && !previous.cancelled && !previous.playbackDone) {
         this.deferReply(r, event);
         return;
       }
-      if (turn?.input === input && (turn.cancelled || !event.turnId && turn.raw)) {
-        if (!event.turnId) {
-          if (!turn.cancelled && !turn.final) this.sendText(r, turn, '', true);
-          this.resolve(r, input);
-        }
-        return;
-      }
+      if (same && (previous.cancelled || previous.final)) return;
       const text = event.sealed ? await this.env.decrypt(event.sealed) : '';
       if (!this.isCurrent(r, socket)) return;
-      turn = r.turn;
-      if (turn?.input !== input) turn = this.newTurn(r, input, event.messageId, false);
+      const turn = r.turn === previous && same ? previous : this.newTurn(r, event.inputIds, event.messageId, false, root);
       if (turn.cancelled || turn.final) return;
       if (event.turnId) {
         const old = turn.segments.get(event.messageId);
@@ -526,18 +539,23 @@ export class CallManager {
         if (old && !text.startsWith(old.text)) return;
         turn.segments.set(event.messageId, { revision: event.revision ?? 0, text });
         this.sendText(r, turn, text.slice(old?.text.length ?? 0), event.final);
-        if (event.final) {
-          r.finalized.add(input);
-          if (r.finalized.size > ACK_WINDOW) r.finalized.delete(r.finalized.values().next().value!);
-        }
+        if (event.final) for (const id of turn.inputs) this.remember(r.finalized, id);
       } else {
-        this.sendText(r, turn, text, true);
-        this.resolve(r, input);
+        turn.replyId = event.messageId;
+        if (text.startsWith(turn.raw)) {
+          this.sendText(r, turn, text.slice(turn.raw.length), true);
+        } else {
+          // Without a stable overlap we cannot splice the new text into
+          // already-played speech. Leave the authoritative reply in chat.
+          this.error(r, 'The final reply differed from the streamed text. Read the complete reply in chat.');
+          this.sendText(r, turn, '', true);
+        }
+        this.finishReply(r, event.messageId, turn.inputs);
       }
     }).catch(() => {});
   };
   private deferReply(r: Run, event: ReplyObservation) {
-    if (event.inputIds.some(value => r.resolved.has(value))) return;
+    if (r.completedReplies.has(event.messageId) || event.inputIds.every(value => r.resolved.has(value))) return;
     // Fast output can precede the normal POST ack or the previous turn's playback tail.
     r.pending = [...r.pending.filter(item => item.messageId !== event.messageId ||
       item.turnId !== event.turnId || (item.revision ?? 0) > (event.revision ?? 0)), event].slice(-ACK_WINDOW);
@@ -547,21 +565,32 @@ export class CallManager {
     r.pending = r.pending.filter(item => !ready.includes(item));
     for (const item of ready) this.observe(item);
   }
-  private resolve(r: Run, input: string) {
-    r.sent.delete(input);
-    r.finalized.delete(input);
-    r.interrupted.delete(input);
-    r.resolved.add(input);
-    if (r.resolved.size > ACK_WINDOW) r.resolved.delete(r.resolved.values().next().value!);
+  private remember(ids: Set<string>, id: string) {
+    ids.add(id);
+    if (ids.size > ACK_WINDOW) ids.delete(ids.values().next().value!);
+  }
+  private finishReply(r: Run, messageId: string, inputs: Iterable<string>) {
+    this.remember(r.completedReplies, messageId);
+    this.resolve(r, inputs);
+  }
+  private resolve(r: Run, inputs: Iterable<string>) {
+    // A reply can reach us before the HTTP acknowledgement for every input
+    // in the batch. Remember all of them during the normal ack window.
+    for (const input of inputs) {
+      r.sent.delete(input);
+      r.finalized.delete(input);
+      r.interrupted.delete(input);
+      this.remember(r.resolved, input);
+    }
     this.setPhase(r);
   }
-  private newTurn(r: Run, input: string, replyId: string, status: boolean): Turn {
+  private newTurn(r: Run, inputs: readonly string[], replyId: string, status: boolean, acpTurnId = ''): Turn {
     // Relay switches to the newer sequence. Buffered audio from the older one
     // is only kept for status transitions, where the same audio queue is intentional.
     if (r.turn && !r.turn.status) r.playback.clear();
     clearTimeout(r.statusTimer);
     r.segment = undefined;
-    return r.turn = { id: id(), seq: ++r.turnSeq, input, replyId, status, raw: '', heard: 0,
+    return r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, replyId, status, raw: '', heard: 0,
       cancelled: false, final: false, playbackDone: false, segments: new Map() };
   }
   private sendText(r: Run, turn: Turn, delta: string, final: boolean) {
@@ -581,7 +610,23 @@ export class CallManager {
     const view = new DataView(frame);
     if (view.getUint8(0) !== 2 || view.getUint32(1) !== r.down) { this.pause(r); return; }
     r.down++;
-    if (r.segment && !r.turn?.cancelled) r.playback.push(new Uint8Array(frame, 5));
+    const turn = r.turn;
+    if (!r.segment || !turn || turn.cancelled) return;
+    if (!r.playback.push(new Uint8Array(frame, 5))) this.playbackOverflow(r, turn);
+  }
+  private playbackOverflow(r: Run, turn: Turn) {
+    // Fail the complete spoken turn. Never resume at a later segment, and
+    // invalidate playback markers before clearing the queue.
+    turn.cancelled = true;
+    r.segment = undefined;
+    r.playback.clear();
+    r.playback.duck(false);
+    this.error(r, turn.status
+      ? 'Status audio playback could not keep up.'
+      : 'Audio playback could not keep up. Read the complete reply in chat.');
+    this.send(r, { type: 'tts.cancel', turn_id: turn.id, turn_seq: turn.seq });
+    if (turn.status) this.statusNext(r);
+    else { this.resolve(r, turn.inputs); this.drainReplies(r); }
   }
   private statusNext(r: Run) {
     clearTimeout(r.statusTimer);
@@ -597,7 +642,7 @@ export class CallManager {
       if (r.wakeFailed) this.finishFailed(r);
       return;
     }
-    this.sendText(r, this.newTurn(r, '', '', true), text, true);
+    this.sendText(r, this.newTurn(r, [], '', true), text, true);
     r.statusTimer = setTimeout(() => this.statusNext(r), STATUS_TIMEOUT_MS);
   }
   private speakFallback(r: Run, text: string) {

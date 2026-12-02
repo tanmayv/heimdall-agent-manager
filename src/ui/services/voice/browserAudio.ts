@@ -68,7 +68,8 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
 
 export interface CallPlayback {
   readonly analyser?: AnalyserNode;
-  push(pcm: Uint8Array): void;
+  /** False means the PCM would exceed the queue budget. No audio or marks are changed. */
+  push(pcm: Uint8Array): boolean;
   afterQueued(callback: () => void): void;
   duck(ducking: boolean): void;
   clear(): void;
@@ -104,11 +105,16 @@ export function openPlayback(onPlaying: (playing: boolean) => void): CallPlaybac
   return {
     analyser,
     push(pcm) {
-      if (disposed || !pcm.length) return;
+      if (disposed) return false;
+      if (!pcm.length) return true;
       const prepend = tail !== undefined ? 1 : 0;
       const total = pcm.length + prepend;
       const byte = (i: number) => prepend && i === 0 ? tail! : pcm[i - prepend];
       const samples = total >> 1;
+      const empty = sources.size === 0;
+      const start = Math.max(context.currentTime + (empty ? 0.045 : 0.002), nextAt);
+      // Reject before decoding, scheduling, or committing a split PCM byte.
+      if (samples && start + samples / AUDIO_RATE > context.currentTime + 15) return false;
       const buffer = samples ? context.createBuffer(1, samples, AUDIO_RATE) : undefined;
       const channel = buffer?.getChannelData(0);
       for (let i = 0; channel && i < samples; i++) {
@@ -116,22 +122,20 @@ export function openPlayback(onPlaying: (playing: boolean) => void): CallPlaybac
         channel[i] = ((word << 16) >> 16) / 32768;
       }
       tail = total % 2 ? byte(total - 1) : undefined;
-      if (!buffer) return;
-      if (nextAt > context.currentTime + 15) { clear(); return; }
+      if (!buffer) return true;
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(gain);
-      const empty = sources.size === 0;
       sources.add(source);
-      nextAt = Math.max(context.currentTime + (empty ? 0.045 : 0.002), nextAt);
-      source.start(nextAt);
-      nextAt += buffer.duration;
+      source.start(start);
+      nextAt = start + buffer.duration;
       if (empty) onPlaying(true);
       source.onended = () => {
         sources.delete(source);
         source.disconnect();
         if (!sources.size) onPlaying(false);
       };
+      return true;
     },
     afterQueued(callback) {
       const end = nextAt;
