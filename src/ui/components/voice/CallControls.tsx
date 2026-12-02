@@ -110,7 +110,11 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
       </div>
     </div>}
     {active?.caption && here && <p role="status" className="mt-1 break-words text-muted" data-debug-id="voice-call-caption">{active.caption}</p>}
-    {issue && <p role="alert" className="mt-1 text-danger">{issue} <button type="button" className={button}
+    {issue && <p role="alert" className="mt-1 text-danger">{issue}{' '}
+      {here && error?.retrySpeech && <button type="button" className={button + tap} onClick={manager.retrySpeech}
+        disabled={active.state === 'paused' || active.state === 'waking'}
+        data-debug-id="voice-call-retry-message">Retry message</button>}{' '}
+      <button type="button" className={button}
       onClick={manager.dismiss} data-debug-id="voice-call-dismiss-error">Dismiss</button></p>}
   </section>;
 }
