@@ -124,9 +124,10 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile, f
 	fx := Voice_Note_Intake_Fixture{t=t,v=&f,cid=state.conversation_id,instance=state.agent_instance_id,audio=fake.wav(2),fail=fail}
 	svc.bridge_command_sink={ctx=&fx,send_runtime_command_wait=voice_note_fixture_wait}
 	if provider=="web" {
+		fx.audio=fake.webm()
 		auth := c.Auth_Context{kind=.Internal_User,user_id="alice"}
 		token,_ := vault.seal(fx.audio,&f.kr,context.temp_allocator)
-		art,stored,art_err := content.create_artifact(&svc,auth,{kind="voice",name="Recording",mime="audio/wav",content=token})
+		art,stored,art_err := content.create_artifact(&svc,auth,{kind="voice",name="Recording",mime="audio/webm",content=token})
 		if !testing.expect(t,stored,art_err.message) do return
 		caption,_ := vault.seal_string("web caption",&f.kr,context.temp_allocator)
 		raw,_ := json.marshal([]string{art.artifact_id},allocator=context.temp_allocator)
