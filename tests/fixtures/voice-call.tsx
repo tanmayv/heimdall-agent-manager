@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Provider } from 'react-redux';
+import { handleUserWsEvent } from '../../src/ui/api/wsInvalidation';
 import { store } from '../../src/ui/store/store';
 import { CallProvider } from '../../src/ui/components/voice/CallProvider';
 import { CallButton, CallConflictDialog, CallStrip } from '../../src/ui/components/voice/CallControls';
@@ -32,6 +33,8 @@ let heldTurn: any;
 let goLong = false;
 let goQuiet = false;
 let holdStop = false;
+let holdPost = false;
+let resolvePost: (() => void) | undefined;
 let resolveStop: (() => void) | undefined;
 let finalSpeech = '';
 let wireSegment = '';
@@ -156,6 +159,11 @@ function makeDevice(device: string) {
       addRow(target, reply, response, voice ? { reply: true } : undefined, false);
       if (voice) manager.observe({ conversationId: target.conversationId, inputIds: [mid], messageId: reply, sealed: response, final: true });
     }
+    if (holdPost) {
+      holdPost = false;
+      await new Promise<void>(resolve => { resolvePost = resolve; });
+    }
+    activity.push(device + ':post-ack:' + mid);
     return mid;
   }
   const env: CallEnvironment = {
@@ -246,6 +254,13 @@ Object.assign(window, {
       const input = transcripts.at(-1)!.id;
       devices.desktop.manager.observeDelivery(targets.atlas.conversationId, input, 'ham:fixture:' + input, 'fixture');
     },
+    holdDeliveryPost: () => { goQuiet = true; holdStop = true; holdPost = true; },
+    reportDelivery: () => {
+      handleUserWsEvent(store.dispatch, { type: 'chat_event', event: 'messages_delivery',
+        conversation_id: targets.atlas.conversationId, message_ids: [transcripts.at(-1)!.id] });
+    },
+    awaitsDelivery: (input: string) => devices.desktop.manager.expectsEarlyDelivery(targets.atlas.conversationId, input),
+    acknowledgePost: () => { resolvePost?.(); resolvePost = undefined; },
     acknowledgeStop: () => {
       holdStop = false;
       resolveStop?.();

@@ -1,4 +1,4 @@
-import { publishAssistantOutput } from '../services/voice/assistantObservation';
+import { publishAssistantOutput, publishInputDeliveries } from '../services/voice/assistantObservation';
 import { agentOutputPayloadFromEvent, agentOutputSegmentReceived, agentReplyReceived } from '../store/agentOutputSlice';
 import { secureFormChanged, secureFormEventDetail } from '../utils/secureFormCrypto';
 import { announceTaskChainCreated } from './taskChainCreationEvents';
@@ -651,6 +651,7 @@ function handleChatEvent(dispatch: any, payload: any, ctx: WsCtx) {
   // changed. Only the conversation's newest page and its Send now state refetch; no new
   // message exists, so the sidebar, options and chain views stay as they are.
   if (conversationId && payload.event === 'messages_delivery') {
+    publishInputDeliveries(conversationId, payload.message_ids);
     queueInvalidation(dispatch, [{ type: 'Chat', id: conversationId }, { type: 'SendNow', id: conversationId }]);
     return;
   }

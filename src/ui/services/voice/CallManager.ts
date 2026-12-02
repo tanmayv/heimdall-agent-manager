@@ -180,7 +180,7 @@ interface Run {
   work: Promise<void>;
   opus: boolean;
   stop?: StopRequest;
-  posting: Map<string, { interrupted: boolean; earlyInputs?: readonly string[] }>;
+  posting: Map<string, { interrupted: boolean; deliveredInput?: string; earlyInputs?: readonly string[] }>;
   retrySpeech?: { speech: Utterance; text: string };
   profile: VoiceProfile;
 }
@@ -658,9 +658,23 @@ export class CallManager {
     this.setPhase(r);
   }
 
-  observeDelivery(conversationId: string, input: string, turnId: string, launchEpoch: string) {
+  expectsEarlyDelivery(conversationId: string, input: string) {
     const r = this.run;
-    if (!r || r.target.conversationId !== conversationId || !r.sent.has(input)) return;
+    return Boolean(r?.ready && r.target.conversationId === conversationId &&
+      !r.sent.has(input) && !r.resolved.has(input) && !r.interrupted.has(input) &&
+      [...r.posting.values()].some(post => !post.interrupted && !post.deliveredInput));
+  }
+
+  observeDelivery(conversationId: string, input: string, turnId: string, launchEpoch: string, utteranceId?: string) {
+    const r = this.run;
+    if (!r?.ready || r.target.conversationId !== conversationId || r.resolved.has(input) || r.interrupted.has(input)) return;
+    if (!r.sent.has(input)) {
+      // The query also contains old delivery rows. Only a matching outstanding
+      // utterance can establish ownership before we know its message ID.
+      const post = utteranceId ? r.posting.get(utteranceId) : undefined;
+      if (!post || post.interrupted || (post.deliveredInput && post.deliveredInput !== input)) return;
+      post.deliveredInput = input;
+    }
     this.noteTurn(r, input, { turnId, launchEpoch });
   }
 
@@ -672,10 +686,10 @@ export class CallManager {
   private interrupt(r: Run): boolean {
     if (!this.isCurrent(r) || !r.ready || r.wakeFailed) return false;
     const audio = r.turn && !r.turn.status && !r.turn.cancelled && !r.turn.playbackDone ? r.turn : undefined;
-    // A stream can identify the current prompt before its POST returns a
-    // message ID. Only use unmatched observations seen during an outstanding
-    // send, and do not re-arm a turn we already resolved or interrupted.
-    const earlyInputs = [...r.posting.values()].flatMap(post => post.interrupted ? [] : post.earlyInputs ?? []);
+    // Delivery can identify a prompt before its POST returns a message ID.
+    // Prefer that match to provisional IDs from the live reply stream.
+    const earlyInputs = [...r.posting.values()].flatMap(post =>
+      post.interrupted ? [] : post.deliveredInput ? [post.deliveredInput] : post.earlyInputs ?? []);
     const pendingInputs = [...new Set([...r.sent, ...earlyInputs])]
       .filter(input => !r.resolved.has(input) && !r.interrupted.has(input) &&
         (r.sent.has(input) || r.observed.has(input)));
