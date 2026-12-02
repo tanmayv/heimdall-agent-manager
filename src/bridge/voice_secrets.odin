@@ -11,9 +11,9 @@ import ws "odin_test:lib/ws"
 
 VOICE_SEAL_MAX :: 64 * 1024
 
-voice_secret_path :: proc(dir, id: string) -> string {
-	if !strings.has_prefix(id, "vp_") || !c.voice_token_valid(id, 128) do return ""
-	path, _ := filepath.join({dir, id}, context.temp_allocator)
+voice_secret_path :: proc(dir, id, version: string) -> string {
+	if !strings.has_prefix(id, "vp_") || !c.voice_token_valid(id, 128) || !c.voice_token_valid(version, 64) do return ""
+	path, _ := filepath.join({dir, id, version}, context.temp_allocator)
 	return path
 }
 
@@ -32,17 +32,19 @@ voice_secret_decode :: proc(plain: string, id, bridge_id, version: string) -> (c
 }
 
 voice_secret_put :: proc(dir: string, cmd: c.Voice_Secret_Command, kr: ^vault.Vault_Keyring, bridge_id, boot_id: string, now_ms: i64) -> string {
-	path := voice_secret_path(dir, cmd.provider_id)
-	if path == "" || !c.voice_token_valid(cmd.version, 64) || len(cmd.sealed) > VOICE_SEAL_MAX do return "voice_bad_request"
+	path := voice_secret_path(dir, cmd.provider_id, cmd.version)
+	if path == "" || len(cmd.sealed) > VOICE_SEAL_MAX do return "voice_bad_request"
 	plain, opened := bridge_open_current_epoch_token(cmd.sealed, kr, context.temp_allocator)
 	if !opened do return "voice_bad_seal"
 	defer crypto.zero_explicit(raw_data(plain), len(plain))
 	op, ok := voice_secret_decode(plain, cmd.provider_id, bridge_id, cmd.version)
 	if !ok do return "voice_wrong_target"
 	if op.boot_id == "" || op.boot_id != boot_id do return "voice_stale_boot"
-	if fresh := bridge_enc_spec_check_fresh(op.ts, op.nonce, now_ms); fresh != "" {
-	return "voice_not_fresh"
-	}
+	if fresh := bridge_enc_spec_check_fresh(op.ts, op.nonce, now_ms); fresh != "" do return "voice_not_fresh"
+	// Voice-secret writes are serialized by the bridge command scheduler. A
+	// version that might still be selected by the Hub must never be replaced.
+	if os.exists(path) do return "voice_version_exists"
+	if err := bridge_make_directory_all(filepath.dir(path), {.Read_User, .Write_User, .Execute_User}); err != nil do return "voice_store_failed"
 	if !profile_atomic_write(path, transmute([]byte)cmd.sealed) do return "voice_store_failed"
 	return ""
 }
@@ -50,8 +52,8 @@ voice_secret_put :: proc(dir: string, cmd: c.Voice_Secret_Command, kr: ^vault.Va
 // Consumers pass the version acknowledged by the Hub, never a fallback from disk.
 // A prior-boot file stays readable. A prior-epoch file needs the retained epoch key.
 voice_secret_load :: proc(dir, id, bridge_id, version: string, kr: ^vault.Vault_Keyring) -> (c.Voice_Secrets, bool) {
-	path := voice_secret_path(dir, id)
-	if path == "" || !c.voice_token_valid(version, 64) || kr == nil do return {}, false
+	path := voice_secret_path(dir, id, version)
+	if path == "" || kr == nil do return {}, false
 	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil || len(data) > VOICE_SEAL_MAX do return {}, false
 	plain, opened := bridge_decrypt_vault_token(string(data), kr, context.temp_allocator)

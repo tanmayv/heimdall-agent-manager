@@ -219,6 +219,23 @@ test_voice_registry_relays_only_opaque_secrets :: proc(t: ^testing.T) {
 	testing.expect_value(t, got["secret_bridge_id"].(json.String), json.String(bridge_id))
 	resp := voice_send(&f, "GET", path, "")
 	testing.expect(t, !strings.contains(resp.body, sealed) && !strings.contains(resp.body, sentinel))
+	// The bridge can persist v2 and disconnect before returning its result.
+	// Do not publish that version just because the command was sent.
+	second_body := fmt.tprintf("{{\"bridge_id\":\"%s\",\"version\":\"v2\",\"sealed\":\"%s\"}}", bridge_id, sealed)
+	interrupted := Voice_Relay_Job{fixture = &f, path = secret_path, body = second_body}
+	retry_worker := thread.create(voice_relay_worker)
+	retry_worker.data = &interrupted
+	thread.start(retry_worker)
+	second_frame, second_received, _ := bridge_ws_read_frame(&reader, 5*time.Second)
+	if testing.expect(t, second_received) do testing.expect_value(t, json_string(second_frame, "version"), "v2")
+	project.bridge_runtime_registry_mark_offline(&registry, bridge_id, gen)
+	thread.join(retry_worker)
+	thread.destroy(retry_worker)
+	defer delete(interrupted.response, runtime.default_allocator())
+	testing.expect(t, interrupted.status >= 400 && strings.contains(interrupted.response, "bridge_offline"))
+	after_disconnect := voice_call(t, &f, "GET", path)
+	testing.expect_value(t, after_disconnect["secret_version"].(json.String), json.String("v1"))
+
 	voice_call(t, &f, "PUT", path, make_provider("Moved", f.wire.bridge_alt))
 	voice_call(t, &f, "PUT", secret_path, body, 409)
 }

@@ -19,7 +19,8 @@ Endpoint_Target :: struct {
 endpoint_env :: proc(repo: ^iface.App_Repository, auth: contracts.Auth_Context, app_id: domain.App_ID, name: string) -> (env_id: domain.App_Env_ID, err: domain.Domain_Error) {
 	owner := domain.User_ID(auth.user_id)
 	app, get_err := repo.get(repo.ctx, owner, app_id)
-	if get_err.code != .None && get_err.code != .Not_Found do return "", get_err
+	if get_err.code == .Not_Found do return "", domain.domain_error(.Not_Found, domain.APP_NOT_FOUND_MESSAGE)
+	if get_err.code != .None do return "", get_err
 	defer domain.app_destroy(&app)
 	if _, err = app_authorize(auth, .Open, app); err.code != .None do return
 	if app.deleting do return "", domain.domain_error(.Not_Found, domain.APP_NOT_FOUND_MESSAGE)
