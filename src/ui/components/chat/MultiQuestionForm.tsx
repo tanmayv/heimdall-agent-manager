@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { VaultKeyring } from '../../utils/vaultKeyring';
 import { apiErrorText } from '../../api/cookieFetch';
 import { buildQuestionSubmission, decryptQuestionGroup, readQuestionDraft, type QuestionDraft, type QuestionGroup, type QuestionSubmission } from './multiQuestion';
@@ -15,7 +15,7 @@ function refused(err: any): boolean {
 }
 
 /** One source owns one draft and retry key. The parent keys this by conversation/source. */
-export default function MultiQuestionForm({ group, eligible, refreshing = false, answered, vaultKey, debugPrefix, onSubmit, memory, otherLabel }: {
+export default function MultiQuestionForm({ group, eligible, refreshing = false, answered, vaultKey, debugPrefix, onSubmit, onLayoutChange, memory, otherLabel }: {
   group: QuestionGroup;
   eligible: boolean;
   /** §2.4.2: eligibility is being re-checked (options refresh): keep the controls laid
@@ -25,6 +25,9 @@ export default function MultiQuestionForm({ group, eligible, refreshing = false,
   vaultKey: VaultKeyring | null;
   debugPrefix: string;
   onSubmit: (submission: QuestionSubmission) => Promise<unknown>;
+  /** Called in the commit whose own state changed the card's shape (decrypted, answered,
+   *  inert), so the chat list re-anchors before the browser lays it out (no clamp). */
+  onLayoutChange?: () => void;
   memory?: QuestionFormMemory;
   /** Puts the typed answer behind a button with this label. */
   otherLabel?: string;
@@ -64,6 +67,14 @@ export default function MultiQuestionForm({ group, eligible, refreshing = false,
   const interactive = eligible && !complete && !stale && Boolean(vaultKey);
   const laidOut = interactive || (refreshing && !complete && !stale && Boolean(vaultKey));
   const inert = laidOut && !interactive;
+  const shape = `${plain ? 1 : 0}${complete ? 1 : 0}${laidOut ? 1 : 0}${error ? 1 : 0}:${typing.length}`;
+  const onLayoutChangeRef = useRef(onLayoutChange);
+  onLayoutChangeRef.current = onLayoutChange;
+  const firstShape = useRef(true);
+  useLayoutEffect(() => {
+    if (firstShape.current) { firstShape.current = false; return; }
+    onLayoutChangeRef.current?.();
+  }, [shape]);
   const frozen = sending || Boolean(pending.current);
   useEffect(() => {
     // Sending disables the controls, and a message that is read again takes them away for a moment: both drop the focus.

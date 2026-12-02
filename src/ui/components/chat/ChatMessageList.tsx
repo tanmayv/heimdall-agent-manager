@@ -1177,6 +1177,13 @@ export default function ChatMessageList({
     }
   }, [onAnswerQuestions, pinEnabled, sizeTurnSpacer]);
   useEffect(() => () => clearTimeout(answerHoldTimerRef.current), []);
+  // A row changed shape in a commit of its own (the question card turning into its
+  // answered summary): re-size the exchange and re-anchor now, in that commit.
+  const relayout = useCallback(() => {
+    if (pinKeyRef.current !== null || answerPinRef.current !== null) sizeTurnSpacer();
+    if (settlingOpen()) scrollToBottom('auto');
+    else owner.correct();
+  }, [owner, scrollToBottom, settlingOpen, sizeTurnSpacer]);
 
   const activity = agentActivity ?? (agentIsWorking && (
     <div data-debug-id={`${debugPrefix}-working-indicator`} className="msg flex min-w-0 max-w-full justify-start">
@@ -1279,6 +1286,7 @@ export default function ChatMessageList({
                       eligible={eligible && Boolean(onAnswerQuestions)} refreshing={optionsPending && Boolean(onAnswerQuestions)} answered={Boolean(message.questionAnswer)} vaultKey={activeKey}
                       debugPrefix={`${debugPrefix}-questions-${message.messageId}`}
                       onSubmit={(submission) => answerQuestions(message.messageId, submission)}
+                      onLayoutChange={relayout}
                     /> : null}
                   </div>
                   {options.length > 0 && !message.isUser && (
