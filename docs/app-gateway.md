@@ -45,6 +45,11 @@ flowchart LR
   identity or `X-Forwarded-*` headers are dropped. The app's own cookies and `Authorization` pass.
 - **From the app:** `Domain` is removed from `Set-Cookie`, cookies with the Hub's names and `Clear-Site-Data` are dropped, and
   redirects to its loopback address become paths.
+- **Caching:** no shared cache (a CDN such as Cloudflare in front of the Hub) may store an app's answer, since every page is
+  the owner's or a secret link's. The final response gets one `Cache-Control` (several are merged): none becomes `private`,
+  `public` becomes `private`, and `private` is added unless `private` or `no-store` is already there. Other directives stay
+  (`public, max-age=3600` becomes `private, max-age=3600`); `private="<fields>"` becomes plain `private`. Browsers still cache as
+  the app says. Previews are not changed. Code: `_app_cache_control`.
 - **Requests** with a method that is no token, a `Content-Length` that is not plain digits, or control characters are 400. Bytes after the
   body are dropped.
 - **WebSockets:** what the visitor sends reaches the app only after its 101. Any other answer to an upgrade ends the tunnel.

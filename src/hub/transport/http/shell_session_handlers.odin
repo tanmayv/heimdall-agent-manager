@@ -899,12 +899,17 @@ _preview_filter_set_cookie :: proc(value, prefix: string) -> string {
 
 // frame_ancestors is set for app hosts: the sources that may frame the app. Such a host is same-site with
 // the Hub, so the app may not touch what reaches beyond its own host either. What a secret link's visitor
-// gets is kept out of search engines and Referer headers, whatever the app says.
+// gets is kept out of search engines and Referer headers, whatever the app says. An app host's final
+// response is never for shared caches (a CDN in front of the Hub): see _app_cache_control.
 _preview_filter_response_head :: proc(head, prefix: string, server_port: int, add_referrer_policy := false, frame_ancestors := "", link_visitor := false) -> string {
 	lines := strings.split(head, "\n")
 	defer delete(lines)
 	b := strings.builder_make(runtime.heap_allocator())
 	has_referrer_policy := false
+	app_host := frame_ancestors != ""
+	// Interim (1xx) heads are not cached; only the final one gets the cache rule.
+	private_cache := app_host && !(len(lines) > 0 && len(lines[0]) > 9 && lines[0][9] == '1')
+	cache_control := make([dynamic]string, context.temp_allocator)
 	for raw_line in lines {
 		line := raw_line
 		if strings.has_suffix(line, "\r") do line = line[:len(line)-1]
@@ -913,6 +918,10 @@ _preview_filter_response_head :: proc(head, prefix: string, server_port: int, ad
 		name := line
 		if colon >= 0 do name = line[:colon]
 		if colon >= 0 && strings.equal_fold(name, "service-worker-allowed") do continue
+		if private_cache && colon >= 0 && strings.equal_fold(name, "cache-control") {
+			append(&cache_control, line[colon+1:])
+			continue
+		}
 		if link_visitor && (strings.equal_fold(name, "referrer-policy") || strings.equal_fold(name, "x-robots-tag")) do continue
 		if colon >= 0 && strings.equal_fold(name, "referrer-policy") do has_referrer_policy = true
 		if frame_ancestors != "" && colon >= 0 {
@@ -936,6 +945,11 @@ _preview_filter_response_head :: proc(head, prefix: string, server_port: int, ad
 	}
 	if link_visitor do strings.write_string(&b, "Referrer-Policy: no-referrer\r\nX-Robots-Tag: noindex, nofollow\r\n")
 	else if add_referrer_policy && !has_referrer_policy do strings.write_string(&b, "Referrer-Policy: same-origin\r\n")
+	if private_cache {
+		strings.write_string(&b, "Cache-Control: ")
+		strings.write_string(&b, _app_cache_control(cache_control[:]))
+		strings.write_string(&b, "\r\n")
+	}
 	// One policy more: browsers apply it together with the app's own.
 	if frame_ancestors != "" {
 		strings.write_string(&b, "Content-Security-Policy: frame-ancestors ")
@@ -944,6 +958,41 @@ _preview_filter_response_head :: proc(head, prefix: string, server_port: int, ad
 	}
 	strings.write_string(&b, "\r\n")
 	return strings.to_string(b)
+}
+
+// _app_cache_control merges an app's Cache-Control values (several headers are one list) so that no shared
+// cache may store the response: `public` and field-qualified `private="..."` are dropped and `private` is
+// added unless the list already says `private` or `no-store`. Other directives (max-age, no-cache, ...)
+// stay in their order. No header at all gives `private`. The result is in the temp allocator.
+_app_cache_control :: proc(values: []string) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	keep_private := false
+	for value in values {
+		rest := value
+		for len(rest) > 0 {
+			// Split at commas outside quoted strings (no-cache="a, b").
+			end, quoted := len(rest), false
+			for i := 0; i < len(rest); i += 1 {
+				c := rest[i]
+				if quoted && c == '\\' { i += 1; continue }
+				if c == '"' do quoted = !quoted
+				if !quoted && c == ',' { end = i; break }
+			}
+			directive := strings.trim_space(rest[:end])
+			rest = rest[min(end+1, len(rest)):]
+			if directive == "" do continue
+			name := directive
+			if eq := strings.index_byte(directive, '='); eq >= 0 do name = strings.trim_space(directive[:eq])
+			if strings.equal_fold(name, "public") do continue
+			if strings.equal_fold(name, "private") && name != directive do continue
+			if strings.equal_fold(directive, "private") || strings.equal_fold(directive, "no-store") do keep_private = true
+			if strings.builder_len(b) > 0 do strings.write_string(&b, ", ")
+			strings.write_string(&b, directive)
+		}
+	}
+	if keep_private do return strings.to_string(b)
+	if strings.builder_len(b) == 0 do return "private"
+	return strings.concatenate({"private, ", strings.to_string(b)}, context.temp_allocator)
 }
 
 _preview_response_token_byte :: proc(b: byte) -> bool {
