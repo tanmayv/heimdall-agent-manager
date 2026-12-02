@@ -822,11 +822,11 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 				assembled, complete, ok := hub_command_reassemble(&reassemblies, text)
 				if !ok { ws.abort(conn); delete(text); break }
 				if ok && complete {
-					if !bridge_voice_receive(assembled) && !app_streams_hub_text(assembled) && !stream_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
+					if !bridge_voice_receive(assembled, conn) && !app_streams_hub_text(assembled) && !stream_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
 					delete(assembled)
 				}
 			} else {
-				if !bridge_voice_receive(text) && !app_streams_hub_text(text) && !stream_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
+				if !bridge_voice_receive(text, conn) && !app_streams_hub_text(text) && !stream_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
 			}
 			delete(text)
 			if sync.atomic_load(&bridge_hub_traffic_stopped) do break

@@ -116,20 +116,32 @@ Realtime STT always uses PCM. Open capture with
 one stream byte (1 uplink, 2 downlink), four big-endian sequence bytes starting
 at zero per socket and per direction, then at most 4096 bytes of audio. Capture
 must stop before 60 seconds. Realtime STT opens on first speech and closes after
-20 seconds without speech.
+20 seconds without speech. After `speech.end` or `speech.discard` wait for
+`speech.ready` with the same `utterance_id` before sending another capture.
+The final transcript, if any, precedes `speech.ready`. An early
+`speech.start` gets `speech.busy` for its ID. Stop that capture, discard it,
+and retry after readiness. The Hub does not forward its buffered uplink.
 
 Only final, nonempty transcripts should be sealed and posted to the existing
 chat send route with `metadata.voice.source = "call"` and `utterance_id`.
 Typed call turns use `source = "typed"`. Replies stay on the normal sealed
 chat/assistant-stream path. Observe and decrypt the existing assistant output
-on the call device, and send `tts.text` with a `turn_id`, `text` (delta), and
-`final`. Never send reasoning, tools, or output from another conversation.
+on the call device, and send `tts.text` with a `turn_id`, `turn_seq`,
+`text` (delta), and `final`. Assign a positive, increasing `turn_seq` to
+each new turn, starting at 1 on each attachment. Reuse that number for
+all text chunks and cancellation of that turn. Never send reasoning, tools, or output from another conversation.
 The bridge filters speakable text, then emits `tts.segment`, PCM packets, and
-`tts.segment.end`. `tts.cancel` with the same `turn_id` stops active and
-prefetched speech. Discard local playback immediately and use the existing
+`tts.segment.end`. `tts.cancel` with the same `turn_id` and `turn_seq` stops active and
+prefetched speech. Late chunks from an older or cancelled turn are ignored. Discard local playback immediately and use the existing
 agent turn cancellation route for confirmed barge-in.
 
 The Hub routes `voice_open`, `voice_data`, and `voice_close` on existing
 authenticated bridge connections. Audio frames on that hop use base64. The
 relay binds each attachment to its bridge connection generation and bounds
 both queues. Slow or disconnected consumers cannot accumulate unlimited audio.
+
+On separate STT and TTS bridges, only the STT bridge can emit transcripts
+or codec/readiness. Only the TTS bridge can emit speech audio and segment
+controls. Lifecycle events originate on the Hub. A speech bridge refusing
+an attachment (for example, at capacity) ends that attachment and the
+Hub closes the other bridge stream rather than leaving a silent live socket.

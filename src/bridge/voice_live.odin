@@ -43,7 +43,8 @@ Bridge_Voice_Attachment :: struct {
 	jobs: [2]^Bridge_Voice_TTS,
 	seq, next_segment: u32,
 	start_tick: time.Tick,
-	cancelled_turns: map[string]bool,
+	turn_seq: u64,
+	turn_cancelled: bool,
 }
 
 Bridge_Voice_File_STT :: struct {
@@ -60,6 +61,7 @@ Bridge_Voice_TTS :: struct {
 	mu: sync.Mutex,
 	attachment: ^Bridge_Voice_Attachment,
 	text, segment_id, turn, voice: string,
+	turn_seq: u64,
 	audio: [dynamic]byte,
 	done, cancel, started: bool,
 	worker: ^thread.Thread,
@@ -69,15 +71,23 @@ Bridge_Voice_TTS :: struct {
 bridge_voice_mu: sync.Mutex
 bridge_voice_calls: map[string]^Bridge_Voice_Attachment
 
-bridge_voice_receive :: proc(raw: string) -> bool {
+bridge_voice_receive :: proc(raw: string, conn: ^ws.Connection = nil) -> bool {
 	type := jsonx.extract_string(raw, "type", top_level_only = true, allocator = context.temp_allocator)
 	if type != c.VOICE_OPEN && type != c.VOICE_DATA && type != c.VOICE_CLOSE do return false
 	id := jsonx.extract_string(raw, "session_id", top_level_only = true, allocator = context.temp_allocator)
 	if !c.voice_token_valid(id, 160) do return true
-	sync.mutex_guard(&bridge_voice_mu)
+	sync.mutex_lock(&bridge_voice_mu)
+	locked := true
+	defer if locked do sync.mutex_unlock(&bridge_voice_mu)
 	entry := bridge_voice_calls[id]
 	if type == c.VOICE_OPEN {
-		if entry != nil || len(bridge_voice_calls) >= BRIDGE_VOICE_CALLS_CAP || len(raw) > 64*1024 do return true
+		if entry != nil do return true
+		if refusal := bridge_voice_open_refusal(id, len(bridge_voice_calls), len(raw)); refusal != "" {
+			sync.mutex_unlock(&bridge_voice_mu)
+			locked = false
+			if conn != nil do _ = ws.send_text_sensitive(conn, refusal)
+			return true
+		}
 		entry = new(Bridge_Voice_Attachment)
 		entry.id, entry.open = strings.clone(id), strings.clone(raw)
 		if bridge_voice_calls == nil do bridge_voice_calls = make(map[string]^Bridge_Voice_Attachment)
@@ -87,20 +97,39 @@ bridge_voice_receive :: proc(raw: string) -> bool {
 	}
 	if entry == nil || entry.finished || sync.atomic_load(&entry.stop) do return true
 	if type == c.VOICE_CLOSE || len(raw) > BRIDGE_VOICE_QUEUE_CAP-entry.in_bytes {
-		clear_voice_queue(&entry.inbound)
-		clear_voice_queue(&entry.outbound)
-		entry.in_bytes, entry.out_bytes = 0, 0
-		if type != c.VOICE_CLOSE {
-			close := fmt.aprintf(`{{"type":"voice_close","session_id":"%s"}}`, id)
-			append(&entry.outbound, close)
-			entry.out_bytes = len(close)
-		}
-		sync.atomic_store(&entry.stop, true)
+		bridge_voice_stop_locked(entry, "voice_backpressure" if type != c.VOICE_CLOSE else "")
 		return true
 	}
 	append(&entry.inbound, strings.clone(raw))
 	entry.in_bytes += len(raw)
 	return true
+}
+
+// Before stopping for overflow, replace pending data with a bounded terminal
+// control so the Hub does not leave the other bridge and browser attached.
+bridge_voice_stop_locked :: proc(entry: ^Bridge_Voice_Attachment, error: string) {
+	if sync.atomic_load(&entry.stop) do return
+	clear_voice_queue(&entry.inbound)
+	clear_voice_queue(&entry.outbound)
+	entry.in_bytes, entry.out_bytes = 0, 0
+	if error != "" {
+		if notice := bridge_voice_close_json(entry.id, error); notice != "" {
+			append(&entry.outbound, strings.clone(notice))
+			entry.out_bytes = len(notice)
+		}
+	}
+	sync.atomic_store(&entry.stop, true)
+}
+
+bridge_voice_close_json :: proc(id, reason: string) -> string {
+	bytes, err := json.marshal(c.Voice_Live_Frame{type = c.VOICE_CLOSE, session_id = id,
+		control = c.Voice_Live_Control{type = "error", error = reason}}, allocator = context.temp_allocator)
+	return string(bytes) if err == nil else ""
+}
+
+bridge_voice_open_refusal :: proc(id: string, count, size: int) -> string {
+	reason := "voice_bridge_capacity" if count >= BRIDGE_VOICE_CALLS_CAP else ("voice_bad_open" if size > 64*1024 else "")
+	return bridge_voice_close_json(id, reason) if reason != "" else ""
 }
 
 bridge_voice_disconnected :: proc() {
@@ -279,12 +308,16 @@ bridge_voice_apply :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_
 			bridge_voice_stt_reset(entry, true)
 		}
 	case "tts.text": bridge_voice_tts_text(entry, control)
-	case "tts.cancel": bridge_voice_tts_cancel(entry, control.turn_id)
+	case "tts.cancel": bridge_voice_tts_cancel(entry, control.turn_id, control.turn_seq)
 	}
 }
 
 bridge_voice_stt_reset :: proc(entry: ^Bridge_Voice_Attachment, close: bool) {
 	entry.collecting, entry.waiting = false, false
+	if entry.utterance != "" && !bridge_voice_control(entry, {type = "speech.ready", utterance_id = entry.utterance}) {
+		sync.mutex_guard(&bridge_voice_mu)
+		bridge_voice_stop_locked(entry, "voice_backpressure")
+	}
 	delete(entry.utterance)
 	entry.utterance = ""
 	delete(entry.pcm_or_ogg)
@@ -294,17 +327,21 @@ bridge_voice_stt_reset :: proc(entry: ^Bridge_Voice_Attachment, close: bool) {
 
 bridge_voice_stt_start :: proc(entry: ^Bridge_Voice_Attachment, id: string) {
 	command, has := entry.stt_command.?
-	if !has || entry.collecting || entry.waiting || entry.file_stt != nil do return
+	if !has || entry.collecting || entry.waiting || entry.file_stt != nil {
+		_ = bridge_voice_control(entry, {type = "speech.ready", utterance_id = id, error = "voice_stt_busy"})
+		return
+	}
+	entry.utterance = strings.clone(id)
 	if command.config.protocol == "openai-realtime-transcription" && !entry.stt.connected {
 		p, err := bridge_voice_provider(command)
-		if err != "" { bridge_voice_error(entry, err); return }
+		if err != "" { bridge_voice_error(entry, err); bridge_voice_stt_reset(entry, true); return }
 		_ = bridge_voice_control(entry, {type = "meter.stt"})
 		if open_err := speech.realtime_open(&entry.stt, p, {language = entry.language.pinned, cancel = &entry.stop}); open_err != "" {
 			bridge_voice_error(entry, string(open_err))
+			bridge_voice_stt_reset(entry, true)
 			return
 		}
 	}
-	entry.utterance = strings.clone(id)
 	entry.collecting = true
 	entry.speech_started, entry.last_speech = time.tick_now(), time.tick_now()
 }
@@ -444,24 +481,21 @@ bridge_voice_group :: proc(entry: ^Bridge_Voice_Attachment, text: string) {
 	if text == "" do return
 	if len(entry.groups) >= 32 {
 		bridge_voice_error(entry, "voice_tts_queue_full")
-		bridge_voice_tts_cancel(entry, entry.turn)
+		bridge_voice_tts_cancel(entry, entry.turn, entry.turn_seq)
 		return
 	}
 	append(&entry.groups, strings.clone(text))
 }
 
 bridge_voice_tts_text :: proc(entry: ^Bridge_Voice_Attachment, message: c.Voice_Live_Control) {
-	if _, has := entry.tts_command.?; !has || entry.cancelled_turns[message.turn_id] do return
-	if entry.turn != message.turn_id {
-		if entry.turn != "" do bridge_voice_tts_cancel(entry, entry.turn)
-		delete(entry.turn)
-		entry.turn = strings.clone(message.turn_id)
-		entry.filter = {}
+	if _, has := entry.tts_command.?; !has || !bridge_voice_tts_select(entry, message.turn_id, message.turn_seq) ||
+		entry.turn_cancelled {
+		return
 	}
 	markdown := strings.concatenate({entry.markdown_tail, message.text}, context.temp_allocator)
 	if len(markdown) > 16*1024 {
 		bridge_voice_error(entry, "voice_tts_text_limit")
-		bridge_voice_tts_cancel(entry, entry.turn)
+		bridge_voice_tts_cancel(entry, entry.turn, entry.turn_seq)
 		return
 	}
 	complete, pending := markdown, ""
@@ -486,7 +520,7 @@ bridge_voice_tts_text :: proc(entry: ^Bridge_Voice_Attachment, message: c.Voice_
 	text := strings.concatenate({entry.tail, separator, filtered}, context.temp_allocator)
 	if len(text) > 16*1024 {
 		bridge_voice_error(entry, "voice_tts_text_limit")
-		bridge_voice_tts_cancel(entry, entry.turn)
+		bridge_voice_tts_cancel(entry, entry.turn, entry.turn_seq)
 		return
 	}
 	now := time.tick_since(entry.start_tick)
@@ -500,7 +534,7 @@ bridge_voice_tts_text :: proc(entry: ^Bridge_Voice_Attachment, message: c.Voice_
 		if len(groups) > 32-len(entry.groups) {
 			delete(previous)
 			bridge_voice_error(entry, "voice_tts_queue_full")
-			bridge_voice_tts_cancel(entry, entry.turn)
+			bridge_voice_tts_cancel(entry, entry.turn, entry.turn_seq)
 			return
 		}
 		for group in groups do bridge_voice_group(entry, group)
@@ -519,21 +553,26 @@ bridge_voice_tts_flush :: proc(entry: ^Bridge_Voice_Attachment, now: time.Durati
 	}
 }
 
-// Cancellation invalidates queued work and both live workers for precisely one
-// turn. A late text chunk for that turn cannot restart playback.
-bridge_voice_tts_cancel :: proc(entry: ^Bridge_Voice_Attachment, turn: string) {
-	if turn == "" do return
-	if entry.cancelled_turns == nil do entry.cancelled_turns = make(map[string]bool)
-	if !entry.cancelled_turns[turn] {
-		if len(entry.cancelled_turns) >= 128 {
-			// Do not evict an old cancellation and allow its audio to restart.
-			sync.atomic_store(&entry.stop, true)
-			return
-		}
-		entry.cancelled_turns[strings.clone(turn)] = true
-	}
-	for job in entry.jobs do if job != nil && job.turn == turn do speech.cancel(&job.cancel)
-	if turn != entry.turn do return
+// The client assigns a monotonic ordinal to each turn on this attachment.
+// A watermark is enough to reject late text, even after thousands of turns.
+bridge_voice_tts_select :: proc(entry: ^Bridge_Voice_Attachment, turn: string, seq: u64) -> bool {
+	if turn == "" || seq == 0 || seq < entry.turn_seq do return false
+	if seq == entry.turn_seq do return turn == entry.turn
+	if entry.turn_seq != 0 && !entry.turn_cancelled do bridge_voice_tts_clear(entry)
+	next := strings.clone(turn)
+	delete(entry.turn)
+	entry.turn, entry.turn_seq, entry.turn_cancelled = next, seq, false
+	return true
+}
+
+bridge_voice_tts_cancel :: proc(entry: ^Bridge_Voice_Attachment, turn: string, seq: u64) {
+	if !bridge_voice_tts_select(entry, turn, seq) || entry.turn_cancelled do return
+	bridge_voice_tts_clear(entry)
+}
+
+bridge_voice_tts_clear :: proc(entry: ^Bridge_Voice_Attachment) {
+	entry.turn_cancelled = true
+	for job in entry.jobs do if job != nil && job.turn_seq == entry.turn_seq do speech.cancel(&job.cancel)
 	for group in entry.groups do delete(group)
 	clear(&entry.groups)
 	delete(entry.tail)
@@ -561,8 +600,6 @@ bridge_voice_tts_destroy :: proc(entry: ^Bridge_Voice_Attachment) {
 		thread.destroy(job.worker)
 		bridge_voice_tts_free_job(job)
 	}
-	for turn in entry.cancelled_turns do delete(turn)
-	delete(entry.cancelled_turns)
 	for group in entry.groups do delete(group)
 	delete(entry.groups)
 	delete(entry.turn)
@@ -579,12 +616,12 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		done, err := job.done, job.error
 		if !cancelled && len(job.audio) != 0 {
 			if !job.started {
-				job.started = bridge_voice_control(entry, {type = "tts.segment", turn_id = job.turn, segment_id = job.segment_id})
+				job.started = bridge_voice_control(entry, {type = "tts.segment", turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id})
 			}
 			if job.started {
 				n := min(len(job.audio), c.VOICE_AUDIO_BYTES)
 				bytes := base64.encode(job.audio[:n], allocator = context.temp_allocator)
-				if bridge_voice_emit(entry, {stream = "down", turn_id = job.turn, seq = entry.seq, data_b64 = string(bytes)}) {
+				if bridge_voice_emit(entry, {stream = "down", turn_id = job.turn, turn_seq = job.turn_seq, seq = entry.seq, data_b64 = string(bytes)}) {
 					entry.seq += 1
 					copy(job.audio[:], job.audio[n:])
 					resize(&job.audio, len(job.audio)-n)
@@ -596,7 +633,7 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		if ready {
 			if !cancelled {
 				if err != "" do bridge_voice_error(entry, string(err))
-				if job.started && !bridge_voice_control(entry, {type = "tts.segment.end", turn_id = job.turn, segment_id = job.segment_id}) do return
+				if job.started && !bridge_voice_control(entry, {type = "tts.segment.end", turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id}) do return
 			}
 			thread.join(job.worker)
 			thread.destroy(job.worker)
@@ -612,6 +649,7 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		job.text = entry.groups[0]
 		ordered_remove(&entry.groups, 0)
 		job.turn = strings.clone(entry.turn)
+		job.turn_seq = entry.turn_seq
 		job.segment_id = fmt.aprintf("%s_%d", entry.turn, entry.next_segment)
 		entry.next_segment += 1
 		job.voice = speech.language_voice(entry.voice_by_language, speech.stt_language(entry.language.locked, entry.language.pinned), cmd.config.voice)

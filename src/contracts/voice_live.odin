@@ -24,6 +24,7 @@ Voice_Live_Frame :: struct {
 	session_id: string,
 	stream, turn_id: string,
 	seq: u32,
+	turn_seq: u64,
 	data_b64: string,
 	control: Maybe(Voice_Live_Control),
 }
@@ -33,4 +34,5 @@ Voice_Live_Control :: struct {
 	utterance_id, turn_id, segment_id: string,
 	text, language, codec, error, stage: string,
 	final: bool,
+	turn_seq: u64,
 }

@@ -14,6 +14,7 @@ import agent "odin_test:hub/service/agent"
 import bridge "odin_test:hub/service/bridge"
 import project "odin_test:hub/service/project"
 import jsonx "odin_test:lib/jsonx"
+import ws "odin_test:lib/ws"
 
 Voice_Wake_Fake :: struct {
 	fixture: ^Coordinator_Wake_Fixture,
@@ -43,7 +44,7 @@ voice_wake_fake_result :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeou
 		fmt.tprintf("%d", row.run_count), `,"process_pid":41,"runtime_status":"running"}}}`}), true, {}
 }
 
-voice_wake_scenario :: proc(t: ^testing.T, fixture: ^Coordinator_Wake_Fixture, fail: bool) {
+voice_wake_scenario :: proc(t: ^testing.T, fixture: ^Coordinator_Wake_Fixture, fail: bool, raced := false) {
 	f := fixture.f
 	fake := Voice_Wake_Fake{fixture = fixture, fail = fail}
 	f.ag_svc.bridge_command_sink = {ctx = &fake, send_runtime_command_wait = voice_wake_fake_result}
@@ -53,6 +54,13 @@ voice_wake_scenario :: proc(t: ^testing.T, fixture: ^Coordinator_Wake_Fixture, f
 	row, found, err := agent.get_instance(&f.ag_svc, auth, "inst_wake")
 	if !testing.expect(t, found, err.message) do return
 	defer d.agent_instance_destroy(&row)
+	if raced {
+		// Preserve the stale stopped snapshot while the separate Start action
+		// completes against the same fake bridge.
+		started, ok, start_err := agent.start_instance_confirmed(&f.ag_svc, auth, row.agent_instance_id, .User_Start)
+		if !testing.expect(t, ok, start_err.message) do return
+		defer d.agent_instance_destroy(&started)
+	}
 	listener, listen_err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if !testing.expect(t, listen_err == nil) do return
 	defer net.close(listener)
@@ -107,12 +115,14 @@ Voice_Relay_Test_Work :: struct {
 	h: ^Voice_Handlers,
 	call: voice.Call,
 	socket: net.TCP_Socket,
+	split: bool,
 }
 
 voice_relay_test_work :: proc(raw: rawptr) {
 	w := (^Voice_Relay_Test_Work)(raw)
 	defer voice.call_socket_closed(&w.h.live.calls, w.call, time.now())
-	voice_call_relay(w.h, {}, w.call, w.socket, {{type = c.VOICE_OPEN}, {}}, {"bridge", "bridge"})
+	targets := [2]string{"stt","tts"} if w.split else [2]string{"bridge","bridge"}
+	voice_call_relay(w.h, {}, w.call, w.socket, {{type = c.VOICE_OPEN}, {type = c.VOICE_OPEN}}, targets)
 }
 
 @(test)
@@ -143,7 +153,7 @@ voice_http_relay_revokes_old_device_and_closes_both_directions :: proc(t: ^testi
 	attached, attached_ok := voice.call_attach(&h.live.calls, row.owner, row.id, row.device_id, row.epoch, now)
 	if !testing.expect(t, attached_ok) do return
 
-	work := Voice_Relay_Test_Work{&h, attached, browser.server}
+	work := Voice_Relay_Test_Work{&h, attached, browser.server, false}
 	worker := thread.create_and_start_with_data(&work, voice_relay_test_work)
 	if !testing.expect(t, worker != nil) do return
 	defer {
@@ -179,4 +189,145 @@ voice_http_relay_revokes_old_device_and_closes_both_directions :: proc(t: ^testi
 	thread.join(worker)
 	_, accepts_phone := voice.call_attach(&h.live.calls, row.owner, row.id, moved.device_id, moved.epoch, time.now())
 	testing.expect(t, accepts_phone)
+}
+
+@(test)
+voice_http_wake_joins_a_concurrent_confirmed_start :: proc(t: ^testing.T) {
+	start_http_run(t, proc(t: ^testing.T, f: ^Coordinator_Wake_Fixture) { voice_wake_scenario(t, f, false, true) })
+}
+
+@(test)
+voice_http_stt_backpressure_rejects_early_capture_and_allows_retry :: proc(t: ^testing.T) {
+	browser, ok := voice_relay_test_pair(t)
+	if !ok do return
+	defer net.close(browser.client)
+	defer net.close(browser.server)
+	h := Voice_Handlers{}
+	voice.call_registry_init(&h.live.calls)
+	defer voice_handlers_destroy(&h)
+	io := Voice_Live_IO{allocator = context.allocator, pending_utterance = strings.clone("first")}
+	defer {
+		delete(io.pending_utterance)
+		delete(io.rejected_utterance)
+		delete(io.active_utterance)
+	}
+	now := time.now()
+	row, _ := voice.call_select(&h.live.calls, {id="call", owner="user", device_id="tab"}, {}, now)
+	call, attached := voice.call_attach(&h.live.calls, row.owner, row.id, row.device_id, row.epoch, now)
+	if !testing.expect(t, attached) do return
+	reader := bridge_ws_reader_make(browser.client)
+	defer bridge_ws_reader_destroy(&reader)
+
+	testing.expect(t, voice_live_up(&h, call, browser.server, "wire", &io, `{"type":"speech.start","utterance_id":"second"}`, now))
+	refusal, received, _ := bridge_ws_read_frame(&reader, time.Second)
+	defer delete(refusal)
+	testing.expect(t, received && strings.contains(refusal, "speech.busy"))
+	testing.expect(t, io.rejected_utterance == "second" && io.pending_utterance == "first")
+	testing.expect(t, voice_live_up(&h, call, browser.server, "wire", &io, `{"type":"speech.discard","utterance_id":"second"}`, now))
+	testing.expect(t, voice_live_down(&h, call, browser.server, &io, `{"type":"voice_data","control":{"type":"speech.ready","utterance_id":"first"}}`, now))
+	ready, ready_ok, _ := bridge_ws_read_frame(&reader, time.Second)
+	defer delete(ready)
+	testing.expect(t, ready_ok && strings.contains(ready, "speech.ready"))
+	testing.expect_value(t, io.pending_utterance, "")
+	// No bridge is bound in this fixture, so the transport write fails.
+	_ = voice_live_up(&h, call, browser.server, "wire", &io, `{"type":"speech.start","utterance_id":"second"}`, now)
+	testing.expect_value(t, io.active_utterance, "second")
+}
+
+@(test)
+voice_http_split_bridge_roles_refuse_wrong_sender_and_close_both :: proc(t: ^testing.T) {
+	browser, b_ok := voice_relay_test_pair(t)
+	if !b_ok do return
+	defer net.close(browser.client)
+	defer net.close(browser.server)
+	stt, s_ok := voice_relay_test_pair(t)
+	if !s_ok do return
+	defer net.close(stt.client)
+	defer net.close(stt.server)
+	tts, t_ok := voice_relay_test_pair(t)
+	if !t_ok do return
+	defer net.close(tts.client)
+	defer net.close(tts.server)
+	bridges: project.Bridge_Runtime_Registry
+	defer project.bridge_runtime_registry_destroy(&bridges)
+	for end, i in ([2]Voice_Relay_Test_Sockets{stt,tts}) {
+		id := "stt" if i == 0 else "tts"
+		if !testing.expect(t, project.bridge_runtime_registry_mark_live(&bridges, id, false, "")) do return
+		project.bridge_runtime_registry_set_command_socket(&bridges, id, end.server)
+	}
+	h := Voice_Handlers{bridges = &bridges}
+	voice.call_registry_init(&h.live.calls)
+	h.live.sockets = make(map[string]^Voice_Live_Socket)
+	defer voice_handlers_destroy(&h)
+	now := time.now()
+	row, _ := voice.call_select(&h.live.calls, {id="call", owner="user", device_id="tab"}, {}, now)
+	call, attached := voice.call_attach(&h.live.calls, row.owner, row.id, row.device_id, row.epoch, now)
+	if !testing.expect(t, attached) do return
+	work := Voice_Relay_Test_Work{h = &h, call = call, socket = browser.server, split = true}
+	worker := thread.create_and_start_with_data(&work, voice_relay_test_work)
+	if !testing.expect(t, worker != nil) do return
+	defer {
+		_ = net.shutdown(net.Any_Socket(browser.client), .Both)
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+	readers := [3]Bridge_WS_Reader{bridge_ws_reader_make(stt.client), bridge_ws_reader_make(tts.client), bridge_ws_reader_make(browser.client)}
+	defer for &rdr in readers do bridge_ws_reader_destroy(&rdr)
+	wire := ""
+	for i in 0..<2 {
+		open, received, _ := bridge_ws_read_frame(&readers[i], time.Second)
+		defer delete(open)
+		if !testing.expect(t, received && strings.contains(open, `"type":"voice_open"`), open) do return
+		wire = jsonx.extract_string(open, "session_id", top_level_only=true, allocator=context.temp_allocator)
+	}
+	stt_gen := project.bridge_runtime_registry_generation(&bridges, "stt")
+	tts_gen := project.bridge_runtime_registry_generation(&bridges, "tts")
+	// Hold the first response until the browser has attempted a second
+	// capture. Neither its start nor its speculative audio may reach STT.
+	testing.expect(t, write_ws_text_frame(browser.client, `{"type":"speech.start","utterance_id":"first"}`))
+	testing.expect(t, write_ws_text_frame(browser.client, `{"type":"speech.end","utterance_id":"first"}`))
+	for kind in ([2]string{"speech.start","speech.end"}) {
+		raw, got, _ := bridge_ws_read_frame(&readers[0], time.Second)
+		defer delete(raw)
+		testing.expect(t, got && strings.contains(raw, kind) && strings.contains(raw, "first"), raw)
+	}
+	testing.expect(t, write_ws_text_frame(browser.client, `{"type":"speech.start","utterance_id":"second"}`))
+	busy, busy_ok, _ := bridge_ws_read_frame(&readers[2], time.Second)
+	defer delete(busy)
+	testing.expect(t, busy_ok && strings.contains(busy, "speech.busy") && strings.contains(busy, "second"), busy)
+	// Socket write uses the reader's binary frame shape. The packet sequence
+	// still advances even though the rejected capture is deliberately ignored.
+	early := [6]byte{c.VOICE_UP_TAG,0,0,0,0,42}
+	testing.expect_value(t, ws.write_server_opcode(browser.client, 2, string(early[:]), false), ws.Text_Write_Result.Ok)
+	testing.expect(t, write_ws_text_frame(browser.client, `{"type":"speech.discard","utterance_id":"second"}`))
+
+	transcript := fmt.tprintf(`{{"type":"voice_data","session_id":"%s","control":{{"type":"transcript.final","utterance_id":"first","text":"stt only"}}}}`, wire)
+	forged := fmt.tprintf(`{{"type":"voice_data","session_id":"%s","control":{{"type":"voice_device_revoked"}}}}`, wire)
+	wrong_bridge, _ := strings.replace_all(transcript, "stt only", "wrong bridge", context.temp_allocator)
+	voice_live_from_bridge(&h, "tts", tts_gen, wrong_bridge)
+	voice_live_from_bridge(&h, "stt", stt_gen, forged)
+	voice_live_from_bridge(&h, "stt", stt_gen, transcript)
+	final, final_ok, _ := bridge_ws_read_frame(&readers[2], time.Second)
+	defer delete(final)
+	testing.expect(t, final_ok && strings.contains(final, "stt only"), final)
+	ready := fmt.tprintf(`{{"type":"voice_data","session_id":"%s","control":{{"type":"speech.ready","utterance_id":"first"}}}}`, wire)
+	voice_live_from_bridge(&h, "stt", stt_gen, ready)
+	ready_reply, ready_ok, _ := bridge_ws_read_frame(&readers[2], time.Second)
+	defer delete(ready_reply)
+	testing.expect(t, ready_ok && strings.contains(ready_reply, "speech.ready"), ready_reply)
+	testing.expect(t, write_ws_text_frame(browser.client, `{"type":"speech.start","utterance_id":"second"}`))
+	accepted, accepted_ok, _ := bridge_ws_read_frame(&readers[0], time.Second)
+	defer delete(accepted)
+	testing.expect(t, accepted_ok && strings.contains(accepted, "speech.start") && strings.contains(accepted, "second"), accepted)
+
+	refusal := fmt.tprintf(`{{"type":"voice_close","session_id":"%s","control":{{"type":"error","error":"voice_bridge_capacity"}}}}`, wire)
+	voice_live_from_bridge(&h, "tts", tts_gen, refusal)
+	failure, failure_ok, _ := bridge_ws_read_frame(&readers[2], time.Second)
+	defer delete(failure)
+	testing.expect(t, failure_ok && strings.contains(failure, "voice_bridge_capacity"), failure)
+	for i in 0..<2 {
+		close, closed, _ := bridge_ws_read_frame(&readers[i], time.Second)
+		defer delete(close)
+		testing.expect(t, closed && strings.contains(close, `"type":"voice_close"`), close)
+	}
 }
