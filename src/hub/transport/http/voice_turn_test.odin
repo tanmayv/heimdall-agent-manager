@@ -65,10 +65,58 @@ voice_http_messages_keep_the_normal_intake_and_send_contract :: proc(t: ^testing
     testing.expect_value(t,ad_count(&f,"notify_agent_message"),2)
     c,_,_:=iface.content_get_conversation(&f.mq.repo,"chat_mq")
     testing.expect_value(t,c.unread_count,2)
-    bad:=mq_http_req(f.mq.base,user_path,fmt.tprintf(`{{"body":"%s","metadata":{{"voice":{{"source":"call","heard_until":"do not store this unsealed"}}}}}}`,body))
-    testing.expect_value(t,send_chat_message_handler(&f.mq.handlers,bad).status,400)
+    for invalid in ([]string{
+        "do not store this unsealed",
+        "vault:v2:looks-private but is not an envelope",
+        strings.concatenate({heard," trailing cleartext"},context.temp_allocator),
+        "vault:v2:0123456789abcdef:e1:AA==",
+    }) {
+        bad:=mq_http_req(f.mq.base,user_path,fmt.tprintf(`{{"body":"%s","metadata":{{"voice":{{"source":"call","heard_until":"%s"}}}}}}`,body,invalid))
+        testing.expect_value(t,send_chat_message_handler(&f.mq.handlers,bad).status,400)
+    }
     rows,_:=iface.content_list_messages(&f.mq.repo,"chat_mq","tanmay",100,"")
     testing.expect_value(t,len(rows),4)
+}
+
+voice_generation_read :: proc(_:rawptr,_:contracts.Auth_Context,_:string) -> (Conversation_Write_State,domain.Domain_Error) {
+    return {generation=1,enabled=true,instance_id="inst_mq"},{}
+}
+
+@(test)
+voice_http_generation_receipt_compares_only_client_voice_metadata :: proc(t: ^testing.T) {
+    arena:=ad_arena();defer virtual.arena_destroy(&arena)
+    context.allocator=virtual.arena_allocator(&arena);context.temp_allocator=context.allocator
+    f: ACP_Chat_Fixture;ad_open(t,&f);defer mq_http_base_close(f.mq.base)
+    f.mq.handlers.write_policy={read=voice_generation_read}
+    path:="/api/v1/chats/chat_mq/messages"
+    body:=acp_chat_seal("generation-scoped voice input")
+    prefix:=fmt.tprintf(`{{"body":"%s","activation_generation":1,"idempotency_key":"voice-intent","metadata":`,body)
+    first_meta:=`{"voice":{"source":"call","heard_until":12,"interrupted_reply_id":"msg_previous","duration_s":1}}`
+    req:=mq_http_req(f.mq.base,path,strings.concatenate({prefix,first_meta,"}"},context.temp_allocator))
+    first:=send_chat_message_handler(&f.mq.handlers,req)
+    if !testing.expect(t,first.status==201,first.body) do return
+    id:=jsonx_reply_id(first.body)
+    // Preserve the client fields when conversation-side logic added its own
+    // authenticated marker. Its presence is not a different write intent.
+    enriched:=`{"action_card_outcome":{"card_id":"card_server"},"voice":{"source":"call","heard_until":12,"interrupted_reply_id":"msg_previous","duration_s":1}}`
+    _,updated,err:=iface.content_update_message(&f.mq.repo,"tanmay","chat_mq",id,body,"complete",enriched)
+    if !testing.expect(t,updated,err.message) do return
+    same:=`{"voice":{"duration_s":1.0,"interrupted_reply_id":"msg_previous","heard_until":12,"source":"call"}}`
+    req.body=strings.concatenate({prefix,same,"}"},context.temp_allocator)
+    retry:=send_chat_message_handler(&f.mq.handlers,req)
+    testing.expect(t,retry.status==200 && jsonx_reply_id(retry.body)==id,retry.body)
+    for changed in ([]string{
+        `{"voice":{"source":"typed","heard_until":12,"interrupted_reply_id":"msg_previous","duration_s":1}}`,
+        `{"voice":{"source":"call","heard_until":13,"interrupted_reply_id":"msg_previous","duration_s":1}}`,
+        `{}`,
+    }) {
+        req.body=strings.concatenate({prefix,changed,"}"},context.temp_allocator)
+        conflict:=send_chat_message_handler(&f.mq.handlers,req)
+        testing.expect(t,conflict.status==409,conflict.body)
+    }
+    rows,_:=iface.content_list_messages(&f.mq.repo,"chat_mq","tanmay",10,"")
+    testing.expect_value(t,len(rows),1)
+    testing.expect_value(t,ad_count(&f,"notify_agent_message"),1)
 }
 
 @(test)

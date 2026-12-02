@@ -133,3 +133,59 @@ voice_acp_only_voice_completion_auto_sends_and_preserves_all_segments :: proc(t:
         testing.expect_value(t,n,1)
     })
 }
+
+@(test)
+voice_acp_mixed_send_now_preserves_fifo_and_one_owned_durable_reply :: proc(t: ^testing.T) {
+    sn_chat_test(t,proc(t: ^testing.T,f: ^T4_Runtime_Test) {
+        testing.expect(t,sn_msg(f,"msg_active","prior work"))
+        testing.expect(t,sn_msg(f,"msg_first","first typed request"))
+        testing.expect(t,voice_test_enqueue(t,f,"msg_voice","only spoken request",acp_event_object(`{"voice":{"source":"call"}}`)))
+        testing.expect(t,sn_msg(f,"msg_last","last typed request"))
+        ids:=[]string{"msg_last","msg_voice","msg_first"}
+        testing.expect(t,sn_batch(f,"mixed_voice",1,ids))
+        if !acp_test_wait(t,&f.f,.Writes,2) do return
+        testing.expect_value(t,sn_count_writes(f,"session/cancel"),1)
+        t4_runtime_reply(t,f,0,`{"stopReason":"cancelled"}`,1)
+        if !acp_test_wait(t,&f.f,.Writes,3) do return
+        first:=sn_write(f,2)
+        testing.expect(t,strings.contains(first,"first typed request") && !strings.contains(first,"Voice reply mode") && !strings.contains(first,"only spoken request"))
+
+        // A new attempt for the same request cannot rewrite the first
+        // member's delivery evidence or cancel it to start the voice turn.
+        testing.expect(t,sn_batch(f,"mixed_voice",2,ids))
+        testing.expect(t,t4_runtime_call(f,"inbox_tick"))
+        testing.expect_value(t,sn_last(f,"msg_first").state,"delivered")
+        testing.expect_value(t,sn_last(f,"msg_voice").state,"queued")
+        testing.expect_value(t,sn_count_writes(f,"session/cancel"),1)
+        c4_text(f,t,2,"typed output one")
+        t4_runtime_reply(t,f,2,`{"stopReason":"end_turn"}`,3)
+
+        if !acp_test_wait(t,&f.f,.Writes,4) do return
+        spoken:=sn_write(f,3)
+        testing.expect(t,strings.contains(spoken,"only spoken request") && strings.contains(spoken,"Voice reply mode") && !strings.contains(spoken,"typed request"))
+        c4_text(f,t,4,"only spoken answer")
+        t4_runtime_reply(t,f,3,`{"stopReason":"end_turn"}`,5)
+
+        if !acp_test_wait(t,&f.f,.Writes,5) do return
+        last:=sn_write(f,4)
+        testing.expect(t,strings.contains(last,"last typed request") && !strings.contains(last,"Voice reply mode") && !strings.contains(last,"only spoken request"))
+        c4_text(f,t,6,"typed output two")
+        t4_runtime_reply(t,f,4,`{"stopReason":"end_turn"}`,7)
+
+        state,_,attempt:=sn_last_batch(f)
+        testing.expect_value(t,state,"delivered")
+        testing.expect_value(t,attempt,i64(2))
+        testing.expect_value(t,sn_count_writes(f,"session/cancel"),1)
+        a,b,c:=sn_last(f,"msg_first"),sn_last(f,"msg_voice"),sn_last(f,"msg_last")
+        testing.expect(t,a.state=="delivered" && b.state=="delivered" && c.state=="delivered")
+        testing.expect(t,a.turn_id!=b.turn_id && b.turn_id!=c.turn_id)
+        n:=0
+        for entry in f.r.chat.d.outbox {
+            if entry.kind!=ACP_OUTBOX_CHAT_SEND do continue
+            n+=1
+            if testing.expect_value(t,len(entry.input_ids),1) do testing.expect_value(t,entry.input_ids[0],"msg_voice")
+            c4_body(t,entry,"only spoken answer")
+        }
+        testing.expect_value(t,n,1)
+    })
+}

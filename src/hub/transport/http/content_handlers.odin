@@ -14,6 +14,7 @@ import agent_service "odin_test:hub/service/agent"
 import content_service "odin_test:hub/service/content"
 import events "odin_test:hub/service/events"
 import jsonx "odin_test:lib/jsonx"
+import vault "odin_test:lib/vault"
 
 Content_Handlers :: struct { auth: ^auth_service.Auth_Service, agents: ^agent_service.Agent_Service, content: ^content_service.Content_Service, event_bus: ^events.User_Event_Bus, agent_writes: ^iface.Agent_Write_Repository, write_policy: Conversation_Write_Policy }
 
@@ -521,7 +522,10 @@ user_message_metadata :: proc(body: string) -> (string, bool) {
         case "heard_until":
             #partial switch v in value {
             case json.String:
-                if !domain.is_vault_armored(string(v)) || len(v) > domain.vault_armored_max_bytes(contracts.VOICE_HEARD_TEXT_MAX_BYTES) do return "", false
+                if len(v) > domain.vault_armored_max_bytes(contracts.VOICE_HEARD_TEXT_MAX_BYTES) do return "", false
+                _, _, sealed, seal_result := vault.envelope_parse(string(v), context.temp_allocator)
+                defer delete(sealed, context.temp_allocator)
+                if seal_result != .Ok || len(sealed) - vault.HEADER_BYTES > contracts.VOICE_HEARD_TEXT_MAX_BYTES do return "", false
             case json.Integer:
                 if v < 0 || v > contracts.ACP_ASSISTANT_MAX_BYTES do return "", false
             case: return "", false

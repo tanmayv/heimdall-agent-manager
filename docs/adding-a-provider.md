@@ -402,6 +402,8 @@ and `interrupted_reply_id` travel on the next user message only. The existing re
 A client can stop generation with `POST /api/v1/agent-instances/{id}/turn/cancel` and a short `reason`.
 If generation was still active, the stored ordinary text reply marks `metadata.voice.interrupted`.
 The reply ID matches the first live segment's message ID.
+If a Send now selection includes voice, each selected input gets its own turn in queue order.
+Text-only selections still combine into one prompt.
 
 ## 5. Tests to add
 

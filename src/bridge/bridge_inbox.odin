@@ -85,6 +85,9 @@ Bridge_Inbox_Send_Now :: struct {
     batch_id, state: string,
     attempt: i64,
     members: [dynamic]string,
+    // A selection containing voice is dispatched in FIFO, one owned turn
+    // per member, so no combined prompt can route a reply across origins.
+    separate: bool `json:"separate,omitempty"`,
 }
 
 Bridge_Inbox :: struct {

@@ -112,6 +112,9 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     for input, i in r.inbox.queue do if input.lane == .Steer { steer = i; break }
     if r.d.phase == "prompt" {
         if steer < 0 do return
+        // A split Send now can interrupt the turn that preceded the batch,
+        // but no member of that batch interrupts an earlier owned member.
+        if acp_send_now_active(r) && r.inbox.send_now.separate && acp_send_now_member(r, r.d.current_input) do return
         // Keep normal input FIFO behind a next-turn-only entry. Explicit
         // Send now may move queued native chat ahead of that entry.
         front := r.inbox.queue[steer]
@@ -179,7 +182,7 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     // in the same checkpoint as the outgoing RPC.
     acp_inbox_dispatched_clear(r)
     primary: Bridge_Inbox_Input
-    if steer >= 0 && r.inbox.queue[steer].kind == BRIDGE_INBOX_SEND_NOW_KIND { primary = acp_send_now_collect(r) }
+    if steer >= 0 && r.inbox.queue[steer].kind == BRIDGE_INBOX_SEND_NOW_KIND && !r.inbox.send_now.separate { primary = acp_send_now_collect(r) }
     else if steer >= 0 { primary = r.inbox.queue[steer]; ordered_remove(&r.inbox.queue, steer); acp_inbox_dispatched(r, primary.id) }
     else { primary.id = strings.clone(fmt.tprintf("digest_%d", r.client.state.next_rpc_id), runtime.heap_allocator()) }
     defer bridge_inbox_input_delete(primary)
