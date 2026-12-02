@@ -9,7 +9,7 @@ import { prepareChatWriteIntent } from '../../utils/chatWriteIntent';
 import { buildConversationHash } from '../../utils/conversationUrl';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
 import { CallManager, EMPTY_CALL, type CallFocus, type CallSnapshot } from '../../services/voice/CallManager';
-import { observeAssistantOutput, durableReplyObservation } from '../../services/voice/assistantObservation';
+import { observeAssistantOutput, observeInputDeliveries, deliveryObservation, durableReplyObservation } from '../../services/voice/assistantObservation';
 import { openCapture, openPlayback } from '../../services/voice/browserAudio';
 import { encodeOggOpus, supportsOggOpus } from '../../services/voice/oggOpus';
 
@@ -45,14 +45,36 @@ function ReplyObserver({ manager, conversationId, agentId }: { manager: CallMana
   }, [activity, conversationId, manager]);
   useEffect(() => {
     for (const row of [...(currentData?.messages ?? [])].reverse()) {
-      const delivery = (row as { acp_delivery?: { turn_id?: string; launch_epoch?: string } }).acp_delivery;
-      if (row.direction === 'user_to_agent' && row.message_id && delivery?.turn_id && delivery.launch_epoch) {
-        manager.observeDelivery(conversationId, row.message_id, delivery.turn_id, delivery.launch_epoch);
+      const delivery = deliveryObservation(row);
+      if (delivery) {
+        manager.observeDelivery(conversationId, delivery.input, delivery.turnId, delivery.launchEpoch, delivery.utteranceId);
       }
       const event = durableReplyObservation(conversationId, row);
       if (event) manager.observe(event);
     }
   }, [conversationId, currentData, manager]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const unsubscribe = observeInputDeliveries((chat, ids) => {
+      if (chat !== conversationId) return;
+      for (const input of new Set(ids)) {
+        if (!manager.expectsEarlyDelivery(chat, input)) continue;
+        // RTK tag invalidation waits for pending mutations, including the
+        // very send whose delivery we need. Read just the affected row now.
+        const url = apiUrl('/chats/' + encodeURIComponent(chat) + '/messages/' + encodeURIComponent(input));
+        void fetch(url, { credentials: 'include', signal })
+          .then(async response => response.ok ? deliveryObservation((await response.json()).data) : undefined)
+          .then(delivery => {
+            if (!signal.aborted && delivery?.input === input) {
+              manager.observeDelivery(chat, input, delivery.turnId, delivery.launchEpoch, delivery.utteranceId);
+            }
+          })
+          .catch(() => { /* The regular chat refresh remains the fallback. */ });
+      }
+    });
+    return () => { unsubscribe(); controller.abort(); };
+  }, [conversationId, manager]);
   return null;
 }
 

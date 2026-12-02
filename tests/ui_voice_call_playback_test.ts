@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { CallManager, type CallEnvironment } from '../src/ui/services/voice/CallManager.ts';
+import { deliveryObservation } from '../src/ui/services/voice/assistantObservation.ts';
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
 
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
@@ -331,6 +332,52 @@ test('failed stop prevents typed send and retains the guarded stop for a compose
   assert.equal((await submit())?.source, 'typed');
   assert.deepEqual(posts, ['original typed draft']);
   assert.deepEqual(f.cancellations, [['agent', handle], ['agent', handle]]);
+});
+
+test('matching delivery cancels a thinking turn before its POST ACK and waits for stop ACK', async t => {
+  const firstAck = deferred<void>();
+  const stopAck = deferred<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, () => stopAck.promise,
+    async id => { if (id === 'speech_1') await firstAck.promise; });
+  const handle = { turnId: 'ham:epoch:1', launchEpoch: 'epoch' };
+  await f.say('Start the first prompt');
+  const utterance = f.wire.find(event => event.type === 'speech.start').utterance_id;
+  const delivery = deliveryObservation({
+    direction: 'user_to_agent', message_id: 'speech_1',
+    acp_delivery: { turn_id: handle.turnId, launch_epoch: handle.launchEpoch },
+    metadata_json: JSON.stringify({ voice: { source: 'call', utterance_id: utterance } }),
+  });
+  assert.ok(delivery);
+  f.manager.observeDelivery('chat', delivery.input, delivery.turnId, delivery.launchEpoch, delivery.utteranceId);
+  f.manager.observeDelivery('chat', 'historic', 'ham:historic:2', 'historic', 'older-utterance');
+
+  await f.say('Replace it');
+  assert.deepEqual(f.cancellations, [['agent', handle]]);
+  assert.deepEqual(f.spoken, ['Start the first prompt'], 'replacement must wait for the stop ACK');
+  stopAck.resolve();
+  await setImmediate();
+  assert.deepEqual(f.spoken, ['Start the first prompt', 'Replace it'], 'old POST ACK is still held');
+  assert.deepEqual(f.cancellations, [['agent', handle]], 'exactly one stop was sent');
+
+  firstAck.resolve();
+  await setImmediate();
+  f.observe('Too late', ['speech_1'], { messageId: 'old-answer', final: true });
+  await setImmediate();
+  assert.deepEqual(f.tts(), []);
+  assert.equal(f.manager.snapshot().heard.get('old-answer'), 0);
+});
+
+test('historical delivery cannot stand in for a pending utterance', async t => {
+  const firstAck = deferred<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined,
+    async id => { if (id === 'speech_1') await firstAck.promise; });
+  await f.say('Start the first prompt');
+  f.manager.observeDelivery('chat', 'historic', 'ham:epoch:1', 'epoch', 'older-utterance');
+  f.manager.observeDelivery('chat', 'legacy', 'ham:epoch:2', 'epoch');
+  await f.say('Send without stopping a historical turn');
+  assert.deepEqual(f.cancellations, []);
+  assert.equal(f.spoken.length, 2);
+  firstAck.resolve();
 });
 
 test('early streamed speech triggers stop before its POST ACK or busy notification', async t => {
