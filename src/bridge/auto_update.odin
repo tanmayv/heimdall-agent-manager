@@ -533,7 +533,7 @@ bridge_auto_update_reserve_forced :: proc() -> bool {
 bridge_auto_update_stop_host :: proc() -> (bool, string) {
 	socket := pty_host_socket_path()
 	defer delete(socket)
-	return bridge_update_stop_pty_host(socket)
+	return bridge_update_stop_pty_host_reporting(socket)
 }
 
 // bridge_auto_update_notify logs the line and reports it to the hub as a

@@ -167,6 +167,17 @@ BRIDGE_FEATURE_ACP_RUNTIME :: "acp_runtime_v1"
 BRIDGE_FEATURES_UPDATE_FRAME_TYPE :: "bridge_features_update"
 BRIDGE_READY_FEATURES_UPDATE :: "features_update"
 
+// A bridge update stops the PTY host and every agent it hosts (F5). Once the
+// stop succeeded and an agent's process is verified gone, the Bridge reports it:
+//   {"type":"agent_instance_update_stopped","agent_instance_id":"…","launch_epoch":"…",
+//    "run_count":N,"pid":P,"reason":"bridge_update"}
+// The report is durable on the Bridge (sent before the restart, or replayed after
+// it), so the Hub records a confirmed exit instead of an unconfirmed liveness. It is
+// fenced by run_count and launch_epoch, so a replay after a relaunch changes
+// nothing. An older Hub refuses the unknown frame type and the Bridge only logs it.
+BRIDGE_AGENT_UPDATE_STOPPED_FRAME_TYPE :: "agent_instance_update_stopped"
+BRIDGE_UPDATE_STOPPED_REASON :: "bridge_update"
+
 // The connected Hub supports bridge-initiated run generation opening.
 BRIDGE_READY_START_BEGIN :: "start_begin"
 

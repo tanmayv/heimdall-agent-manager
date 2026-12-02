@@ -73,6 +73,9 @@ agent_liveness :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, for
 	if inst.runtime_status == "terminated" do return {reason = .retired}
 	if inst.run_count == 0 do return {reason = .never_started}
 	if inst.status_message == "pty_stop_confirmed" && inst.stopped_at != "" do return {state = .Exited, reason = .stop_confirmed}
+	// F5: the bridge stopped the PTY host for an update and verified this
+	// generation's process is gone. As durable as an acknowledged close.
+	if inst.status_message == BRIDGE_UPDATE_STOPPED_STATUS && inst.stopped_at != "" do return {state = .Exited, reason = .stop_confirmed}
 	if service == nil do return {}
 	key := agent_liveness_key(inst)
 	index := int(key[0]) % len(service.liveness_cache.rows)

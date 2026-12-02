@@ -1330,12 +1330,12 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 	normalized_reason := runtime_observation_reason(reason)
 	// These durable fence reasons are reserved. Neither a delayed ready
 	// observation nor a legacy status hint can manufacture or undo one.
-	if normalized_reason == "pty_stop_confirmed" || normalized_reason == "missing_from_pty_roster" || normalized_reason == "orphan_reaped" ||
+	if normalized_reason == "pty_stop_confirmed" || normalized_reason == "missing_from_pty_roster" || normalized_reason == "orphan_reaped" || normalized_reason == BRIDGE_UPDATE_STOPPED_STATUS ||
 	   (normalized_reason == "pty_child_exited" && !instance_runtime_is_terminal(runtime_status)) {
 		normalized_reason = ""
 	}
 	fenced := inst.status_message == "pty_stop_confirmed" || inst.status_message == "pty_child_exited" ||
-			inst.status_message == "missing_from_pty_roster" || inst.status_message == "orphan_reaped"
+			inst.status_message == "missing_from_pty_roster" || inst.status_message == "orphan_reaped" || inst.status_message == BRIDGE_UPDATE_STOPPED_STATUS
 	if fenced && inst.stopped_at != "" && runtime_expected_active(runtime_status) && !(inst.kind == "bot" && inst.stop_reason == "bot_idle") {
 		domain.agent_instance_destroy(&inst)
 		return {}, false, domain.domain_error(.Conflict, "runtime report follows a confirmed exit")
