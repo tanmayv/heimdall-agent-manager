@@ -27,7 +27,7 @@ test_bridge_binary_dispatch_releases_relay_scratch :: proc(t: ^testing.T) {
 	rec := Recorder{payload = payload[:], arena = scope.arena}
 	relay: appstream.Relay
 	appstream.relay_init(&relay, &rec,
-		proc(_: rawptr, _, _, _: string, _: i64) -> (string, int, string) { return "target", 0, "" },
+		proc(_: rawptr, _, _, _: string, _: i64) -> (string, int, string, string) { return "target", 0, "test_owner", "" },
 		proc(_: rawptr, _, _: string) -> bool { return true },
 		proc(ctx: rawptr, bridge: string, frame: []byte) -> bool {
 			r := (^Recorder)(ctx)

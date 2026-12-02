@@ -165,6 +165,30 @@ charge :: proc(r: ^Resource, p: Principal, cost: f64 = 1) {
 	note_peak(r, l.burst - c.tokens, l.burst)
 }
 
+// record_usage_account counts traffic already admitted without taking more
+// tokens. For example, an app-stream peer can close before returning the
+// credit for its last window, whose tokens were reserved ahead of time.
+record_usage_account :: proc(r: ^Resource, a: ^Account, units: int) {
+	if r == nil || a == nil || units <= 0 do return
+	sync.mutex_lock(&a.mutex)
+	defer sync.mutex_unlock(&a.mutex)
+	if a.modes[r.id] != .Off do a.cells[r.id].used += u64(units)
+}
+
+// debit_account charges pre-issued credit without counting it as actual traffic.
+debit_account :: proc(r: ^Resource, a: ^Account, cost: f64) {
+	if r == nil || a == nil do return
+	t := now(r.registry)
+	sync.mutex_lock(&a.mutex)
+	defer sync.mutex_unlock(&a.mutex)
+	l, mode := a.limits[r.id], a.modes[r.id]
+	if mode == .Off || l.rate < 0 do return
+	c := &a.cells[r.id]
+	refill(c, l, t)
+	c.tokens = max(c.tokens - cost, -l.burst)
+	note_peak(r, l.burst - c.tokens, l.burst)
+}
+
 // peek refuses when the bucket holds less than one unit (empty or in debt),
 // without taking anything.
 peek :: proc(r: ^Resource, p: Principal) -> Decision {
@@ -203,14 +227,20 @@ reserve :: proc {
 	reserve_scoped,
 }
 
-reserve_principal :: proc(r: ^Resource, p: Principal, want: int) -> (granted: int, wait_ms: int) {
-	granted = want
-	if r == nil || want <= 0 do return
-	reg := r.registry
-	a := account_get(reg, p)
-	if a == nil do return
+reserve_principal :: proc(r: ^Resource, p: Principal, want: int, meter := true, observe_only := false) -> (granted: int, wait_ms: int) {
+	if r == nil || want <= 0 do return want, 0
+	a := account_get(r.registry, p)
 	defer account_put(a)
-	t := now(reg)
+	return reserve_account(r, a, want, meter, observe_only)
+}
+
+// reserve_account uses a retained account with cached quotas. It never calls the
+// quota resolver, which may acquire the DB lock. Retry only the ungranted part
+// with meter=false so usage counts the incoming units exactly once.
+reserve_account :: proc(r: ^Resource, a: ^Account, want: int, meter := true, observe_only := false, defer_grant := false) -> (granted: int, wait_ms: int) {
+	granted = want
+	if r == nil || a == nil || want <= 0 do return
+	t := now(r.registry)
 	result := Result.Ok
 	plan := ""
 	would_wait := 0
@@ -221,9 +251,11 @@ reserve_principal :: proc(r: ^Resource, p: Principal, want: int) -> (granted: in
 		c := &a.cells[r.id]
 		if mode == .Off do return
 		plan = a.plan_label
-		c.used += u64(want)
+		if meter do c.used += u64(want)
 		if l.rate < 0 do return
 		refill(c, l, t)
+		// If siblings already wait, do not let a new return jump the queue.
+		if defer_grant && mode == .Enforce && !observe_only do return 0, 0
 		avail := max(int(math.floor(c.tokens)), 0)
 		if avail >= want {
 			c.tokens -= f64(want)
@@ -233,7 +265,7 @@ reserve_principal :: proc(r: ^Resource, p: Principal, want: int) -> (granted: in
 		missing := f64(want - avail)
 		would_wait = NO_REFILL_RETRY_MS if l.rate <= 0 else max(int(math.ceil(min(missing, max(l.burst, 1)) / l.rate * 1000)), 1)
 		note_peak(r, 1, 1)
-		if mode == .Observe {
+		if mode == .Observe || observe_only {
 			c.tokens = max(c.tokens - f64(want), -l.burst)
 			result = .Would_Refuse
 		} else {

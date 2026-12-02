@@ -1,5 +1,6 @@
 package bridge_runtime
 
+import "base:runtime"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -49,7 +50,7 @@ interleave_peer_run :: proc(data: rawptr) {
 			payload := string(rest[header:header + length])
 			sync.lock(&p.mu)
 			// Binary frames (pty_wire keystrokes) are tagged so the test can find them.
-			append(&p.frames, strings.concatenate({"BIN:", payload}) if rest[0] & 0x0f == 0x2 else strings.clone(payload))
+			append(&p.frames, strings.concatenate({"BIN:", payload}, runtime.heap_allocator()) if rest[0] & 0x0f == 0x2 else strings.clone(payload, runtime.heap_allocator()))
 			sync.unlock(&p.mu)
 			consumed += header + length
 		}
@@ -101,9 +102,9 @@ interleave_run :: proc(t: ^testing.T, binary: bool) {
 	if !testing.expect(t, connection != nil) do return
 	defer project_service.bridge_runtime_connection_release(registry, connection)
 
-	peer := Interleave_Peer{socket = peer_socket, paused = true}
+	peer := Interleave_Peer{socket = peer_socket, paused = true, frames = make([dynamic]string, runtime.heap_allocator())}
 	defer {
-		for f in peer.frames do delete(f)
+		for f in peer.frames do delete(f, runtime.heap_allocator())
 		delete(peer.frames)
 	}
 	peer_thread := thread.create_and_start_with_data(rawptr(&peer), interleave_peer_run)
@@ -198,9 +199,9 @@ runtime_chunked_command_is_not_starved_by_waiting_writers :: proc(t: ^testing.T)
 	if !testing.expect(t, connection != nil) do return
 	defer project_service.bridge_runtime_connection_release(registry, connection)
 
-	peer := Interleave_Peer{socket = peer_socket}
+	peer := Interleave_Peer{socket = peer_socket, frames = make([dynamic]string, runtime.heap_allocator())}
 	defer {
-		for f in peer.frames do delete(f)
+		for f in peer.frames do delete(f, runtime.heap_allocator())
 		delete(peer.frames)
 	}
 	peer_thread := thread.create_and_start_with_data(rawptr(&peer), interleave_peer_run)
@@ -261,4 +262,65 @@ runtime_stalled_bridge_write_fails_within_send_timeout :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, failed, "writes to a bridge that stopped reading eventually fail")
 	testing.expectf(t, slowest < 8 * time.Second, "no single write blocked past the 5s send timeout (slowest %v)", slowest)
+}
+
+// Hold the socket writer until a bulk sender and a terminal input are queued.
+// A bulk writer must let control through even if it queued first.
+@(test)
+runtime_terminal_input_overtakes_app_stream_bulk :: proc(t: ^testing.T) {
+	r: project_service.Bridge_Runtime_Registry
+	defer runtime_command_cache_destroy(&r)
+	listener, err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	if !testing.expect(t, err == nil) do return
+	defer net.close(listener)
+	bound, _ := net.bound_endpoint(listener)
+	peer, err1 := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = bound.port})
+	if !testing.expect(t, err1 == nil) do return
+	defer net.close(peer)
+	socket, _, err2 := net.accept_tcp(listener)
+	if !testing.expect(t, err2 == nil) do return
+	defer net.close(socket)
+	hello, ok, _ := runtime_accept_hello(&r, "prio", PROTOCOL_VERSION, "")
+	if !testing.expect(t, ok) do return
+	project_service.bridge_runtime_registry_set_command_socket(&r, "prio", socket, hello.generation)
+	connection := project_service.bridge_runtime_connection_acquire(&r, "prio", hello.generation)
+	if !testing.expect(t, connection != nil) do return
+	defer project_service.bridge_runtime_connection_release(&r, connection)
+	_ = net.set_option(peer, .Receive_Timeout, time.Second)
+
+	Send :: struct {
+		r: ^project_service.Bridge_Runtime_Registry,
+		ready: sync.Sema,
+		result: bool,
+		kind: byte,
+	}
+	send :: proc(s: ^Send) {
+		sync.sema_post(&s.ready)
+		s.result, _ = send_runtime_binary(s.r, "prio", []byte{s.kind, 42})
+	}
+	bulk := Send{r = &r, kind = contracts.APP_STREAM_WIRE_KIND_DATA}
+	control := Send{r = &r, kind = contracts.PTY_WIRE_KIND_INPUT}
+	sync.lock(&connection.writer_mutex)
+	bulk_thread := thread.create_and_start_with_poly_data(&bulk, send)
+	sync.sema_wait(&bulk.ready)
+	control_thread := thread.create_and_start_with_poly_data(&control, send)
+	sync.sema_wait(&control.ready)
+	started := time.tick_now()
+	for sync.atomic_load(&connection.writer_waiters) == 0 && time.tick_since(started) < time.Second do thread.yield()
+	// Only control is counted as a waiting single-frame writer.
+	testing.expect_value(t, sync.atomic_load(&connection.writer_waiters), 1)
+	sync.unlock(&connection.writer_mutex)
+	thread.join(control_thread)
+	thread.destroy(control_thread)
+	thread.join(bulk_thread)
+	thread.destroy(bulk_thread)
+	if !testing.expect(t, control.result && bulk.result, "both frames must make it to the bridge") do return
+	wanted := [8]byte{0x82, 2, control.kind, 42, 0x82, 2, bulk.kind, 42}
+	got: [8]byte
+	for off := 0; off < len(got); {
+		n, e := net.recv_tcp(peer, got[off:])
+		if !testing.expect(t, n > 0 && e == nil) do return
+		off += n
+	}
+	testing.expect_value(t, got, wanted)
 }

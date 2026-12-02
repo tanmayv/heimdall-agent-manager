@@ -178,3 +178,28 @@ On the private metrics listener:
 `GET /budgets/top` on the same listener returns, per resource, the ten
 principals with the most refusals (then use) in the current window: who is
 being limited, before switching a resource to `enforce`.
+
+## Relay and tunnel traffic
+
+- `relay.bytes` is keyed by the authorized owner. The Hub forwards payloads
+  unchanged and meters each validated window return once. At teardown it counts
+  accepted bytes whose credit never came back, for usage only. Initial windows
+  debit the bucket without being counted as payload. In enforce mode, credit the owner
+  cannot afford is held until the 25 ms release tick. Siblings take turns, and
+  each bridge connection has its own sender for released credit. The wire
+  protocol is unchanged. In observe mode, credit is returned immediately.
+- `bridge.frames` meters the authenticated bridge's text and binary messages
+  before dispatch, including chunk envelopes before reassembly. App-stream
+  payloads and tunnel data yield the Hub's bridge writer to waiting control
+  traffic. No round-robin writer scheduler is installed.
+- `tunnel.bytes` meters raw tunnel bytes for the owner, not their base64 or
+  WebSocket envelopes. Downloads are observe-only even if enforcement is enabled
+  for uploads. Previews and app gateways share a 32 MiB per-stream response queue
+  cap. That cap is independent of byte-budget modes.
+- Q3 deviation from Q0 §7.4: normal HTTP uploads are paced while forwarding the
+  already buffered request to the bridge. The HTTP parser reads the body before
+  routing and finding the owner, and retains its existing 80 MiB request bound
+  (`MAX_HTTP_REQUEST_BYTES` in `src/hub/transport/http/server.odin`, checked
+  between reads). Only upgraded WebSocket uploads apply TCP backpressure to
+  the browser. Header-first HTTP ingress streaming and pacing are follow-up
+  work. `tunnel.bytes`, `relay.bytes`, and `bridge.frames` ship in observe.

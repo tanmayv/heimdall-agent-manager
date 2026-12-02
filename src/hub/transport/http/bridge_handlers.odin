@@ -17,6 +17,7 @@ import "core:time"
 import "core:unicode/utf8"
 import contracts "odin_test:contracts"
 import appstream "odin_test:lib/appstream"
+import budget "odin_test:lib/budget"
 import domain "odin_test:hub/domain"
 import delivery "odin_test:hub/service/delivery"
 import iface "odin_test:hub/repository/iface"
@@ -44,6 +45,7 @@ import metrics "odin_test:lib/metrics"
 import bots "odin_test:hub/service/bots"
 
 Bridge_Handlers :: struct {
+	frame_budget, tunnel_budget: ^budget.Resource,
 	secure_forms: Secure_Form_Routing,
 	streams: stream_svc.Registry,
 	stream_controls: sync.Mutex,
@@ -2140,6 +2142,20 @@ bridge_ws_runtime_loop :: proc(
 			return
 		}
 		last_frame = time.tick_now()
+		if h.frame_budget != nil && connection != nil {
+			flow := Flow_Pacing{resource = h.frame_budget, owner = budget.owner(connection.owner_id), stop_ctx = connection,
+				stopped = proc(ctx: rawptr) -> bool {
+					c := (^project_service.Bridge_Runtime_Connection)(ctx)
+					return sync.atomic_load(&c.retired) || sync.atomic_load(&c.credential_revoked) || project_service.bridge_runtime_connection_auth_expired(c)
+				}}
+			if !flow_pace(flow, 1) {
+				delete(text)
+				reason = bridge_ws_session_check(h, connection, bridge_id, client, &next_revalidate)
+				if reason == .None do reason = .Connection_Replaced
+				return
+			}
+			last_frame = time.tick_now()
+		}
 		// Inbound half of the bound: a frame that arrives after the credential ran out
 		// is refused, never dispatched, so nothing slips in between timed checks.
 		if end := bridge_ws_session_check(h, connection, bridge_id, client, &next_revalidate); end != .None {
@@ -2818,6 +2834,11 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 			if stream_id != "" && data_b64 != "" {
 				decoded, decode_err := base64.decode(data_b64)
 				if decode_err == nil && len(decoded) > 0 {
+					// A bridge can't be backpressured for one download without
+					// also blocking all its other streams and control frames.
+					if h.tunnel_budget != nil && connection != nil {
+						_, _ = budget.reserve_principal(h.tunnel_budget, budget.owner(connection.owner_id), len(decoded), observe_only = true)
+					}
 					shell_session_svc.shell_session_tunnel_deliver(h.shell_sessions, stream_id, decoded)
 				}
 				delete(decoded)
