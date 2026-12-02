@@ -634,8 +634,11 @@ update_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	status_reopened := false
 	status_closed := false
 	closed_status: domain.Task_Chain_Status
+	draft := chain.publish_state != .Published
 	if input.status != "" {
 		st := chain_status_from_string(input.status)
+		// Same draft rule as change_chain_status_impl: only cancel or archive.
+		if draft && st != chain.status && st != .Cancelled && st != .Archived do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "draft chain has no execution status", `{"code":"chain_draft"}`)
         if st == .Cancelled && service.engine != nil {
          if err := taskv2.work_require_chain_merges_settled(service.engine, chain); err.code != .None do return {}, false, err
         }
@@ -673,7 +676,7 @@ update_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	if save_ok && status_closed {
 		// Task System v2: a closed chain reclaims every lease (stop[] the holders,
 		// coordinator exempt); a CANCELLED chain also cancels its open tasks.
-		engine_chain_closed(service, auth, saved, closed_status)
+		engine_chain_closed(service, auth, saved, closed_status, cancel_tasks = draft)
 		chain_status_effects_after_commit(service, auth, saved, closed_status)
 	}
 	if save_ok && status_reopened do chain_status_effects_after_commit(service, auth, saved, .Active)
@@ -733,10 +736,14 @@ publish_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Con
 	chain, ok, err := get_chain_for_owner_write(service, auth, chain_id)
 	if !ok do return domain.Task_Chain{}, false, err
 	if chain.publish_state != .Draft do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "chain is already published", `{"code":"already_published"}`)
+	// A draft closed by cancel or archive stays closed.
+	if chain.status != .Active do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "chain must be active", `{"code":"chain_inactive"}`)
 	// Atomic: every task's brief must be publishable, or nothing is published.
 	if drafts, derr := iface.taskchain_list_tasks_by_chain(service.repo, chain_id, chain.owner_user_id); derr.code == .None {
 		problems := make(map[string][]string, context.temp_allocator)
 		for t in drafts {
+			// A cancelled task never runs, so its brief is not checked.
+			if t.state == .Cancelled do continue
 			if missing := brief_publish_problems(service, chain, t); len(missing) > 0 do problems[string(t.task_id)] = missing
 		}
 		if len(problems) > 0 do return domain.Task_Chain{}, false, publish_problems_error(problems)
@@ -774,10 +781,13 @@ change_chain_status_impl :: proc(service: ^Taskchain_Service, auth: contracts.Au
 	// isolation stays (cross-owner is refused by require_owner).
 	chain, ok, err := get_chain_for_owner_write(service, auth, chain_id)
 	if !ok do return domain.Task_Chain{}, false, err
-	if chain.publish_state != .Published do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "draft chain has no execution status", `{"code":"chain_draft"}`)
- if next == .Cancelled && service.engine != nil {
-  if err := taskv2.work_require_chain_merges_settled(service.engine, chain); err.code != .None do return {}, false, err
- }
+	// A draft can only be closed (cancel or archive), never completed or
+	// reopened; closing it starts nothing and cancels its open tasks.
+	draft := chain.publish_state != .Published
+	if draft && next != .Cancelled && next != .Archived do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "draft chain has no execution status", `{"code":"chain_draft"}`)
+	if next == .Cancelled && service.engine != nil {
+		if err := taskv2.work_require_chain_merges_settled(service.engine, chain); err.code != .None do return {}, false, err
+	}
 	if !valid_chain_transition(chain.status, next) do return domain.Task_Chain{}, false, domain.domain_error(.Conflict, "invalid chain status transition", `{"code":"invalid_transition"}`)
 	status_reopened := next == .Active && chain.status != .Active
 	now := platform.clock_now(service.clock)
@@ -792,7 +802,7 @@ change_chain_status_impl :: proc(service: ^Taskchain_Service, auth: contracts.Au
 	// MEM-6 (#10): on chain close, broadcast a wake to all live members so any
 	// long-running loops/tasks halt. REQ-SHELL-9 trigger A reaps the servers too.
 	if save_ok && (next == .Completed || next == .Cancelled || next == .Archived) {
-		engine_chain_closed(service, auth, saved, next)
+		engine_chain_closed(service, auth, saved, next, cancel_tasks = draft)
 		chain_status_effects_after_commit(service, auth, saved, next)
 	}
 	if save_ok && status_reopened do chain_status_effects_after_commit(service, auth, saved, .Active)
@@ -807,9 +817,10 @@ change_chain_status_impl :: proc(service: ^Taskchain_Service, auth: contracts.Au
 // engine_chain_closed forwards a chain close to the engine: leases reclaimed,
 // holders stopped, open tasks cancelled on a cancel. Best-effort (the chain row
 // is already saved); the engine logs its own failures.
-engine_chain_closed :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status) {
+// cancel_tasks also cancels them on archive (a closed draft keeps no open task).
+engine_chain_closed :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status, cancel_tasks := false) {
 	if service.engine == nil do return
-	_ = taskv2.chain_closed(service.engine, chain, engine_actor(auth), next == .Cancelled)
+	_ = taskv2.chain_closed(service.engine, chain, engine_actor(auth), cancel_tasks || next == .Cancelled)
 }
 
 // broadcast_chain_status_notice wakes every live member of a just-closed or

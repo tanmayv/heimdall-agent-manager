@@ -76,7 +76,7 @@ rejected. A conflict names its reason when the Hub has a code for it:
 | --- | --- |
 | `conflict: task_leased (title, reviewers)` | a worker holds the task; the listed arguments cannot change until the lease ends |
 | `conflict: task_draft` | draft tasks take no comments |
-| `conflict: chain_draft` | publish the chain first |
+| `conflict: chain_draft` | the chain is a draft: publish it first, or close it with cancel or archive |
 | `conflict: chain_inactive` | the chain is not active |
 | `conflict: already_published` | the task or chain is already published |
 | `conflict: invalid_transition` | the chain cannot go to that status from its current one |
@@ -590,8 +590,11 @@ thing:
   again, `chain_incomplete` means an included work item is unresolved.
 - `action` `cancel`, `archive` or `reopen`. Cancel stops leases and cancels open
   tasks, and a cancelled chain can only be archived. Archive stops leases. Reopen
-  returns a completed or archived chain to active. A draft chain returns
-  `conflict: chain_draft` and any other transition `conflict: invalid_transition`; a
+  returns a completed or archived chain to active. A draft chain can be cancelled
+  or archived: it takes that status, its open draft tasks are cancelled, and
+  nothing is started or dispatched; it stays a draft and cannot be published
+  (`conflict: chain_inactive`). Complete or reopen on a draft returns
+  `conflict: chain_draft`, and any other transition `conflict: invalid_transition`; a
   chain already in that status returns `noop`.
 
 Lease stops, the server reap and the member notice run only after the outer
@@ -600,7 +603,7 @@ needs a browser or bridge that knows `chains.update`; an older one refuses the j
 and the call returns `decryption_unavailable`.
 
 `chains.create`, `chains.get` and `chains.list` report `publish_state` (`draft` or `published`),
-since a draft chain's status is `active`. A device older than this field omits it.
+since a draft chain's status is `active` until it is cancelled or archived. A device older than this field omits it.
 
 To offload work, configure chain staffing with `chains.configure` action `fleet`,
 an owned durable `agent_id` and explicit owned online `bridge_id`. The bridge
@@ -623,8 +626,8 @@ only until that bridge's first Apply, then catalog fallback for missing legacy
 values.
 Then create the task with matching
 `assignee_agent_id` and `bridge_id`. A draft chain retains draft tasks; publishing
-the chain through action `publish` validates briefs and activates native
-dispatch. Creating on a live chain publishes immediately and can dispatch.
+the chain through action `publish` validates the briefs of tasks that are not
+cancelled and activates native dispatch. Creating on a live chain publishes immediately and can dispatch.
 The native matcher retains its capacity, eligibility, review and lease rules.
 Staffing-only configuration preserves existing legacy runtime selections.
 For an unconfigured bridge, legacy explicit provider/profile/model selections

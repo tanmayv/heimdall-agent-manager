@@ -199,6 +199,8 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
 
   const currentTasks = tasks.filter((task) => !task.workflow_run_id || workflowRuns.some((run) => run.run_id === task.workflow_run_id && run.execution_no === task.workflow_execution_no));
   const chainIsDraft = String(chain.publishState || chain.publish_state || '').toLowerCase() === 'draft';
+  // A draft closed by cancel or archive cannot be published (chain_inactive).
+  const chainCanPublish = chainIsDraft && String(chain.status || 'active').toLowerCase() === 'active';
   const editingTask = editing ? tasks.find((t) => t.task_id === editing.taskId) || null : null;
   const handlePublishChain = async () => {
     setPublishError('');
@@ -244,7 +246,7 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
             onEditTicket={editTicket}
             onNewTask={() => setShowNewTaskModal(true)}
             onOpenStaffing={() => setShowStaffing(true)}
-            onPublishChain={chainIsDraft ? handlePublishChain : undefined}
+            onPublishChain={chainCanPublish ? handlePublishChain : undefined}
             publishingChain={publishChainState.isLoading}
             publishError={publishError}
             hasWorkflowRuns={workflowRuns.length > 0}

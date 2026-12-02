@@ -458,6 +458,7 @@ idle_arm_run :: proc(ctx: rawptr) {
 work_chain_complete_in_uow :: proc(svc: ^Service, u: ^Uow, owner: domain.User_ID, actor: Actor, chain_id: domain.Task_Chain_ID, expected_revision: i64, summary: string) -> (domain.Task_Chain, bool, domain.Domain_Error) {
 	chain, ok, err := work_task_write_chain(svc, owner, actor, chain_id)
 	if !ok do return {}, false, err
+	if chain.publish_state != .Published do return {}, false, domain.domain_error(.Conflict, "draft chain has no execution status", `{"code":"chain_draft"}`)
 	if strings.trim_space(summary) == "" do return {}, false, domain.domain_error(.Validation_Failed, "final acceptance summary is required")
 	if pending := strings.trim_space(chain_proposal_json(chain)); pending != "" && pending != "{}" && pending != "null" do return {}, false, domain.domain_error(.Conflict, "decide the pending proposal before finishing")
 	if chain.work_revision != expected_revision do return {}, false, domain.domain_error(.Conflict, "work changed; refresh before finishing", `{"code":"work_changed"}`)

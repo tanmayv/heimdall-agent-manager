@@ -136,9 +136,33 @@ mcp_chain_update_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Hand
 	cleared,_,_:=iface.taskchain_get_chain(&g.repos.taskchains,"chain_edit")
 	testing.expect(t,cleared.description=="" && cleared.title==stored.title)
 
-	// A draft has no status; other owners and missing chains look the same.
-	for action in ([]string{"cancel","archive","reopen"}) {
-		testing.expectf(t,strings.contains(mcp_chain_update_call(&f,mcp_chain_update_args(&f,"chain_edit",strings.concatenate({"draft_",action}),action)).body,"conflict: chain_draft"),"draft %s",action)
+	// A draft cannot be completed or reopened; other owners and missing chains look the same.
+	for action in ([]string{"complete","reopen"}) {
+		args:=mcp_chain_update_args(&f,"chain_edit",strings.concatenate({"draft_",action}),action)
+		if action=="complete" {args["summary"]=json.String("Private final summary");args["work_revision"]=json.Integer(0)}
+		testing.expectf(t,strings.contains(mcp_chain_update_call(&f,args).body,"conflict: chain_draft"),"draft %s",action)
+	}
+	// A draft can be cancelled or archived: its open draft tasks are cancelled,
+	// nothing is leased or sent, it stays a draft, and a repeat is a noop.
+	for action in ([]string{"cancel","archive"}) {
+		id:=strings.concatenate({"chain_draft_",action})
+		mcp_chain_update_chain(&f,id,.Draft)
+		for state in ([]string{"backlog","cancelled"}) {
+			task:=domain.Task_ID(strings.concatenate({"task_",id,"_",state}))
+			_,task_ok,_:=iface.taskchain_save_task(&g.repos.taskchains,{task_id=task,chain_id=domain.Task_Chain_ID(id),owner_user_id=f.owner,title="Synthetic",kind=.Task,publish_state=.Draft,state=.Cancelled if state=="cancelled" else .Backlog,attempt_no=1,brief_json="{}",created_at=now,updated_at=now})
+			_,_,eerr:=iface.taskchain_append_event(&g.repos.taskchains,{task_id=task,chain_id=domain.Task_Chain_ID(id),owner_user_id=f.owner,kind=tv2.EV_MIGRATED,payload_json=strings.concatenate({`{"state":"`,state,`","published":false,"attempt_no":1}`})})
+			testing.expect(t,task_ok && eerr.code==.None)
+		}
+		sent:=len(sink.commands)
+		out:=mcp_task_test_output(t,mcp_chain_update_call(&f,mcp_chain_update_args(&f,id,strings.concatenate({"close_",id}),action)));if out==nil do return
+		status:="cancelled" if action=="cancel" else "archived"
+		testing.expectf(t,string(out["state"].(json.String))==status && out["publish_state"].(json.String)=="draft","draft %s: %v",action,out)
+		closed,_,_:=iface.taskchain_get_task(&g.repos.taskchains,domain.Task_ID(strings.concatenate({"task_",id,"_backlog"})))
+		leases,_:=iface.taskchain_list_leases_by_chain(&g.repos.taskchains,domain.Task_Chain_ID(id))
+		testing.expectf(t,closed.state==.Cancelled && closed.publish_state==.Draft && len(leases)==0 && len(sink.commands)==sent,"draft %s cancels open tasks and starts nothing: commands %d",action,len(sink.commands)-sent)
+		again:=mcp_task_test_output(t,mcp_chain_update_call(&f,mcp_chain_update_args(&f,id,strings.concatenate({"again_",id}),action)));if again==nil do return
+		testing.expectf(t,again["status"].(json.String)=="noop","draft %s repeat is a noop",action)
+		testing.expectf(t,strings.contains(mcp_chain_update_call(&f,mcp_chain_update_args(&f,id,strings.concatenate({"reopen_",id}),"reopen")).body,"conflict: chain_draft"),"closed draft %s cannot be reopened",action)
 	}
 	_,_,_=iface.user_save(&g.repos.users,{user_id="foreign_chain_owner",name="Foreign",status=.Active})
 	_,_,_=iface.taskchain_save_chain(&g.repos.taskchains,{chain_id="chain_update_foreign",owner_user_id="foreign_chain_owner",title="Foreign",kind="mixed_work",publish_state=.Published,status=.Active})
