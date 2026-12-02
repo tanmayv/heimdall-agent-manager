@@ -20,7 +20,6 @@ import bridge_service "odin_test:hub/service/bridge"
 import iface "odin_test:hub/repository/iface"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import project_service "odin_test:hub/service/project"
-import budget "odin_test:lib/budget"
 
 Shell_Session_Stream_Handlers :: struct {
 	tunnel_budget: ^budget.Resource,

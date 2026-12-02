@@ -43,7 +43,6 @@ import vault "odin_test:lib/vault"
 import metrics "odin_test:lib/metrics"
 
 import bots "odin_test:hub/service/bots"
-import budget "odin_test:lib/budget"
 
 Bridge_Handlers :: struct {
 	frame_budget, tunnel_budget: ^budget.Resource,
