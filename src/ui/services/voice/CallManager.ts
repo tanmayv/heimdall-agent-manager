@@ -80,7 +80,11 @@ const PING_TIMEOUT_MS = 65_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const ACK_WINDOW = 64;
 const ECHO_TAIL_MS = 1500;
+const ECHO_PENDING_MS = 15_000;
+const ECHO_CAPTURE_SPANS = 16;
 const MAX_QUEUED_SPEECH = 8;
+
+interface EchoOutput { sequence: number; text: string; until: number }
 
 interface Utterance {
   id: string;
@@ -90,7 +94,8 @@ interface Utterance {
   discarded: boolean;
   final?: string;
   language?: string;
-  echoReferences: string[];
+  echoOutput: Map<number, string>;
+  legacyEcho?: string;
   bargeTarget?: Turn;
 }
 interface Turn {
@@ -136,13 +141,14 @@ interface Run {
   down: number;
   turnSeq: number;
   turn?: Turn;
-  segment?: { id: string; text: string };
+  segment?: { id: string; text: string; sequence: number; echoRecorded: boolean };
   played: boolean;
   ring: Float32Array[];
   speech?: Utterance;
   speechQueue: Array<{ speech: Utterance; text: string }>;
   sendingSpeech?: WebSocket;
-  recentOutput: Array<{ text: string; until: number }>;
+  recentOutput: EchoOutput[];
+  outputSeq: number;
   held: boolean;
   heard?: { interrupted_reply_id: string; heard_until: number };
   sent: Set<string>;
@@ -253,7 +259,7 @@ export class CallManager {
     r = { target, playback, abort: new AbortController(), ready: false, statusQueue: [], ttsUnavailable: false,
       wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
       sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
-      opus: false, profile, typed: new Set(), speechQueue: [], recentOutput: [] };
+      opus: false, profile, typed: new Set(), speechQueue: [], recentOutput: [], outputSeq: 0 };
     this.run = r;
     this.update({ active: { target, since: Date.now(), state: 'waking', muted: false, caption: '', analyser: playback.analyser } });
     this.keepAwake(r);
@@ -371,6 +377,7 @@ export class CallManager {
     r.speechQueue = [];
     r.sendingSpeech = undefined;
     r.recentOutput = [];
+    r.outputSeq = 0;
     r.ring = [];
     r.codec = undefined;
     r.sent.clear();
@@ -511,7 +518,8 @@ export class CallManager {
     if (r.played && r.turn && !r.turn.status && r.profile.interrupt_policy !== 'queue') r.playback.duck(true);
     if (r.speech) return;
     const speech: Utterance = { id: id(), frames: [], count: 0, finishing: false, discarded: false,
-      echoReferences: this.echoReferences(r), bargeTarget: r.played ? r.turn : undefined };
+      echoOutput: new Map(), legacyEcho: this.legacyEcho(r), bargeTarget: r.played ? r.turn : undefined };
+    this.trackEcho(speech, this.recentEcho(r));
     if (!this.send(r, { type: 'speech.start', utterance_id: speech.id })) return;
     r.speech = speech;
     if (r.codec === 'ogg-opus') speech.frames = [...r.ring];
@@ -553,17 +561,44 @@ export class CallManager {
     }
     if (speech.discarded) r.playback.duck(false);
   }
-  private echoReferences(r: Run) {
-    const active = r.played ? r.segment?.text || (r.recentOutput.length ? undefined : r.turn?.raw) : undefined;
-    return [...(active ? [active] : []), ...r.recentOutput.filter(entry => entry.until >= Date.now()).map(entry => entry.text)];
+  private recentEcho(r: Run) {
+    return r.recentOutput.filter(entry => entry.until >= Date.now());
   }
-  private rememberOutput(r: Run, text: string, until = Date.now() + ECHO_TAIL_MS) {
-    if (text) r.recentOutput = [...r.recentOutput, { text, until }].slice(-4);
+  private legacyEcho(r: Run) {
+    // Older speech bridges do not include text on segment start.
+    return r.played && !r.segment?.text && !this.recentEcho(r).length ? r.turn?.raw : undefined;
   }
-  private confirm(r: Run, speech: Utterance, text: string): boolean {
+  private trackEcho(speech: Utterance, output: EchoOutput[]) {
+    for (const entry of output) speech.echoOutput.set(entry.sequence, entry.text);
+    while (speech.echoOutput.size > ECHO_CAPTURE_SPANS) speech.echoOutput.delete(speech.echoOutput.keys().next().value!);
+  }
+  private rememberOutput(r: Run, sequence: number, text: string, until: number) {
+    if (!text) return;
+    const entry = { sequence, text, until };
+    const index = r.recentOutput.findIndex(output => output.sequence === sequence);
+    if (index >= 0) r.recentOutput[index] = entry;
+    else r.recentOutput = [...r.recentOutput, entry].slice(-4);
+    if (r.speech && !r.speech.discarded) this.trackEcho(r.speech, [entry]);
+  }
+  private cleanSpeech(r: Run, speech: Utterance, text: string) {
+    this.trackEcho(speech, this.recentEcho(r));
+    // Stitch only adjacent output in playback order. A transcript can cross
+    // a segment boundary, including when the first segment has since drained.
+    const ordered = [...speech.echoOutput].sort(([a], [b]) => a - b);
+    const references: string[] = [];
+    let previous = 0;
+    for (const [sequence, line] of ordered) {
+      if (references.length && sequence === previous + 1) references[references.length - 1] += ' ' + line;
+      else references.push(line);
+      previous = sequence;
+    }
+    const legacy = speech.legacyEcho || this.legacyEcho(r);
+    if (legacy) references.push(legacy);
+    return withoutEcho(text, references);
+  }
+  private confirm(r: Run, speech: Utterance) {
     const turn = speech.bargeTarget;
-    if (!withoutEcho(text, [...speech.echoReferences, ...this.echoReferences(r)])) return false;
-    if (r.profile.interrupt_policy === 'queue' || !turn || turn !== r.turn || turn.status || turn.cancelled || !r.played) return true;
+    if (r.profile.interrupt_policy === 'queue' || !turn || turn !== r.turn || turn.status || turn.cancelled || !r.played) return;
     turn.cancelled = true;
     r.heard = { interrupted_reply_id: turn.replyId, heard_until: turn.heard };
     for (const input of turn.inputs) {
@@ -581,7 +616,6 @@ export class CallManager {
         .catch(() => this.error(r, 'Could not stop the previous agent turn.'));
     }
     this.drainReplies(r);
-    return true;
   }
   private rememberHeard(replyId: string, heard: number) {
     if (!replyId) return;
@@ -613,9 +647,8 @@ export class CallManager {
     for (const item of ready) this.observe(item);
   }
   private submit(r: Run, speech: Utterance) {
-    if (!speech.final || speech.discarded || !this.confirm(r, speech, speech.final)) return;
-    const text = withoutEcho(speech.final, [...speech.echoReferences, ...this.echoReferences(r)]);
-    if (!text) return;
+    const text = speech.final;
+    if (!text || speech.discarded) return;
     if (r.profile.interrupt_policy === 'queue') {
       if (r.speechQueue.length >= MAX_QUEUED_SPEECH) {
         this.error(r, 'The voice queue is full. Please repeat that when the call is listening.');
@@ -766,8 +799,13 @@ export class CallManager {
     if (view.getUint8(0) !== 2 || view.getUint32(1) !== r.down) { this.pause(r); return; }
     r.down++;
     const turn = r.turn;
-    if (!r.segment || !turn || turn.cancelled) return;
+    const segment = r.segment;
+    if (!segment || !turn || turn.cancelled) return;
     if (!r.playback.push(new Uint8Array(frame, 5))) this.playbackOverflow(r, turn);
+    else if (segment.text && !segment.echoRecorded) {
+      segment.echoRecorded = true;
+      this.rememberOutput(r, segment.sequence, segment.text, Date.now() + ECHO_PENDING_MS);
+    }
   }
   private playbackOverflow(r: Run, turn: Turn) {
     // Fail the complete spoken turn. Never resume at a later segment, and
@@ -811,7 +849,7 @@ export class CallManager {
   }
   private speakFallback(r: Run, text: string) {
     r.statusCancel?.();
-    this.rememberOutput(r, text, Date.now() + Math.min(8000, 1000 + 80 * text.length) + ECHO_TAIL_MS);
+    this.rememberOutput(r, ++r.outputSeq, text, Date.now() + Math.min(8000, 1000 + 80 * text.length) + ECHO_TAIL_MS);
     r.statusCancel = this.env.speakStatus(text, r.profile.language);
   }
   private finishFailed(r: Run) {
@@ -861,19 +899,22 @@ export class CallManager {
       case 'voice_call_state':
         if (event.state === 'ended') this.dispose(r, false);
         break;
-      case 'transcript.partial':
-        if (r.speech?.id === event.utterance_id && !r.speech?.discarded && typeof event.text === 'string') this.confirm(r, r.speech, event.text);
+      case 'transcript.partial': {
+        const speech = r.speech;
+        if (speech && speech.id === event.utterance_id && !speech.discarded && typeof event.text === 'string' &&
+            this.cleanSpeech(r, speech, event.text)) this.confirm(r, speech);
         break;
-      case 'transcript.final':
-        if (r.speech?.id === event.utterance_id && typeof event.text === 'string' && r.speech) {
-          r.speech.final = event.text;
-          r.speech.language = typeof event.language === 'string' ? event.language : undefined;
-          if (!r.speech.discarded) {
-            r.speech.echoReferences = [...r.speech.echoReferences, ...this.echoReferences(r)];
-            r.speech.discarded = !this.confirm(r, r.speech, event.text);
-          }
+      }
+      case 'transcript.final': {
+        const speech = r.speech;
+        if (speech && speech.id === event.utterance_id && !speech.discarded && typeof event.text === 'string') {
+          speech.final = this.cleanSpeech(r, speech, event.text);
+          speech.language = typeof event.language === 'string' ? event.language : undefined;
+          if (speech.final) this.confirm(r, speech);
+          else speech.discarded = true;
         }
         break;
+      }
       case 'speech.ready':
       case 'speech.busy':
         if (r.speech && r.speech.id === event.utterance_id) {
@@ -889,22 +930,23 @@ export class CallManager {
       case 'tts.segment':
         if (r.turn && !r.turn.cancelled && event.turn_seq === r.turn.seq && event.turn_id === r.turn.id) {
           const text = typeof event.text === 'string' ? event.text : '';
-          r.segment = { id: event.segment_id, text };
+          r.segment = { id: event.segment_id, text, sequence: ++r.outputSeq, echoRecorded: false };
         }
         break;
       case 'tts.segment.end':
         if (r.turn && event.turn_seq === r.turn.seq && event.turn_id === r.turn.id && r.segment?.id === event.segment_id) {
           const turn = r.turn;
-          const text = typeof event.text === 'string' ? event.text : r.segment!.text;
+          const segment = r.segment!;
+          const text = typeof event.text === 'string' ? event.text : segment.text;
           r.segment = undefined;
           // The segment-end control can arrive ahead of its scheduled PCM.
-          this.rememberOutput(r, text, Date.now() + 15_000);
+          // Keep the same sequence on drain so callback order cannot
+          // reorder the recorded reference for later captures.
+          this.rememberOutput(r, segment.sequence, text, Date.now() + ECHO_PENDING_MS);
           r.playback.afterQueued(() => {
             if (this.run !== r || r.turn !== turn || turn.cancelled) return;
-            if (text) {
-              r.recentOutput = r.recentOutput.filter(entry => entry.text !== text);
-              this.rememberOutput(r, text);
-            }
+            const output = r.recentOutput.find(entry => entry.sequence === segment.sequence);
+            if (output) output.until = Date.now() + ECHO_TAIL_MS;
             if (!turn.status && text) {
               // Conservative boundary. Do not claim filtered or transformed text was heard.
               const index = turn.raw.indexOf(text, turn.heard);

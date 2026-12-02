@@ -10,9 +10,10 @@ const playbackStub = () => ({
   push: () => true, afterQueued(done: () => void) { done(); }, duck() {}, clear() {}, close() {},
 });
 
-async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) {
+async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel') {
   const wire: any[] = [];
   const cancellations: any[] = [];
+  const spoken: string[] = [];
   let capture: any, playing: (value: boolean) => void;
   const socket: any = {
     readyState: 1, bufferedAmount: 0, send(text: string) { wire.push(JSON.parse(text)); }, close() {},
@@ -25,13 +26,13 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) 
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
     playback(update) { playing = update; return playback(update); },
     async supportsOpus() { return false; }, async encodeOpus() { return []; },
-    async send() { return 'irrelevant'; }, async cancel(...args) { cancellations.push(args); },
+    async send(_, text) { spoken.push(text); return 'speech_' + spoken.length; }, async cancel(...args) { cancellations.push(args); },
     async decrypt(text) { return text; },
     async resolveTarget() { return target; }, speakStatus: () => () => {},
   };
   const manager = new CallManager(env);
   t.after(() => manager.destroy());
-  await manager.start(target, profile);
+  await manager.start(target, { ...profile, interrupt_policy: policy });
   const control = (data: object) => socket.onmessage({ data: JSON.stringify(data) });
   control({ type: 'voice_tts_unavailable' }); // isolate reply TTS from the status line
   control({ type: 'voice_status', phase: 'ready' });
@@ -47,7 +48,16 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub) 
     const start = wire.filter(event => event.type === 'speech.start').at(-1);
     control({ type: 'transcript.partial', utterance_id: start.utterance_id, text });
   };
-  return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech };
+  const say = async (text: string) => {
+    interruptSpeech(text);
+    const start = wire.filter(event => event.type === 'speech.start').at(-1);
+    const speech = { utterance_id: start.utterance_id, text };
+    await capture.end(true);
+    control({ type: 'transcript.final', ...speech });
+    control({ type: 'speech.ready', ...speech });
+    await setImmediate();
+  };
+  return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech, say, spoken };
 }
 
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
@@ -342,3 +352,48 @@ test('a call that exhausts the device-loss grace cannot reconnect on foreground'
   assert.match(manager.snapshot().error?.text ?? '', /could not reconnect/);
   assert.equal(attachments, 1);
 });
+
+for (const policy of ['cancel', 'queue'] as const) {
+  test(policy + ' ignores two adjacent echoed segments and keeps only a genuine suffix', async t => {
+    const f = await fixture(t, playbackStub, policy);
+    const first = 'The build passed.';
+    const second = 'Tests are green.';
+    const echoed = first + ' ' + second;
+    f.acknowledge('user-input');
+    f.observe(echoed, ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+    await setImmediate();
+    const [turn] = f.tts();
+    const turnRef = { turn_id: turn.turn_id, turn_seq: turn.turn_seq };
+    for (const [index, text] of [first, second].entries()) {
+      const segment = { ...turnRef, segment_id: 'segment-' + index, text };
+      f.control({ type: 'tts.segment', ...segment });
+      const pcm = new Uint8Array(7);
+      pcm[0] = 2;
+      new DataView(pcm.buffer).setUint32(1, index);
+      f.socket.onmessage({ data: pcm.buffer });
+      if (index === 0) f.control({ type: 'tts.segment.end', ...segment });
+    }
+    // The first segment is now history and the second is still playing.
+    // No transcript or guarded cancellation may come from silence.
+    await f.say(echoed);
+    assert.deepEqual(f.spoken, []);
+    assert.deepEqual(f.cancellations, []);
+    assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 0);
+
+    await f.say(echoed + ' Please check the logs.');
+    f.control({ type: 'tts.segment.end', ...turnRef, segment_id: 'segment-1', text: second });
+    if (policy === 'queue') {
+      assert.deepEqual(f.spoken, [], 'the genuine suffix waits for the previous reply');
+      f.observe(echoed, ['user-input'], { final: true });
+      await setImmediate();
+      f.control({ type: 'tts.turn.end', ...turnRef });
+      await setImmediate();
+      assert.equal(f.cancellations.length, 0);
+      assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 0);
+    } else {
+      assert.equal(f.cancellations.length, 1);
+      assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+    }
+    assert.deepEqual(f.spoken, ['Please check the logs.']);
+  });
+}

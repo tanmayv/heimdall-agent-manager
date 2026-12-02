@@ -134,12 +134,12 @@ try {
       // neither cancel nor post until the previous answer finishes playing.
       await page.evaluate(() => {
         window.fixture.startBarge();
-        window.fixture.finishBarge('This tail was not heard.');
+        window.fixture.finishBarge('You heard this. This tail was not heard.');
       });
       await waitActivity('desktop:speech.end');
       await page.evaluate(() => {
         window.fixture.startBarge();
-        window.fixture.finishBarge('This tail was not heard. Please check the logs');
+        window.fixture.finishBarge('You heard this. This tail was not heard. Please check the logs');
       });
       await waitActivity('desktop:speech.end', 2);
       assert.equal(await page.evaluate(() => window.fixture.transcripts.length), 1);
