@@ -245,7 +245,9 @@ export function ArtifactAttachmentPreview({
   if (preview.isImage) {
     return (
       <a data-debug-id={`${debugId}-link`} href={target} className="group block min-w-0 max-w-[min(320px,100%)] overflow-hidden rounded-xl border border-subtle bg-surface text-left hover:border-accent/40 hover:bg-surface-raised">
-        <div className="grid max-h-56 min-h-[120px] place-items-center overflow-hidden bg-surface-raised">
+        {/* cdl_chat_scroll_fix §2.4.3: a reserved box (the image's full max height), so a
+            lazy image loading late never changes the chat's layout. */}
+        <div className="grid h-56 place-items-center overflow-hidden bg-surface-raised">
           {preview.contentUrl ? (
             <img data-debug-id={`${debugId}-image`} src={preview.contentUrl} alt={altText} loading="lazy" className="max-h-56 w-full object-contain" />
           ) : (

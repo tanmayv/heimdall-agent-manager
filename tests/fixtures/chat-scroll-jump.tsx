@@ -1,7 +1,8 @@
-/** RCA repro fixture (cdl_chat_scroll_rca): the real ChatMessageList with pinOnSend, a
- * 30-row conversation holding multi-question forms, and hooks the browser check drives:
- * send an optimistic row, simulate the newest-page refetch that follows a send, and grow
- * a block above the pinned row. No backend. Not a build entry. */
+/** Regression fixture (cdl_chat_scroll_rca, cdl_chat_scroll_fix): the real ChatMessageList
+ * with pinOnSend, a 30-row conversation holding multi-question forms, and hooks the browser
+ * check drives: send an optimistic row, simulate the newest-page refetch that follows a
+ * send, grow a block above the pinned row, ask and answer a question card (REQ-SCROLL-3b)
+ * and prepend an older page. No backend. Not a build entry. */
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Provider } from 'react-redux';
@@ -11,6 +12,7 @@ import type { ChatMessage } from '../../src/ui/components/chat/types';
 import type { QuestionGroup } from '../../src/ui/components/chat/multiQuestion';
 import vaultReducer, { keyringInstalled } from '../../src/ui/store/vaultSlice';
 import { setActiveVaultKey } from '../../src/ui/utils/vaultCrypto';
+import { conversationOptionsRevision, expireConversationOptions } from '../../src/ui/api/conversationMessageEvents';
 import { applyThemeToDocument } from '../../src/ui/store/themeSlice';
 import '../../src/ui/styles.css';
 
@@ -46,6 +48,22 @@ async function main() {
 
   function Demo() {
     const [messages, setMessages] = useState<ChatMessage[]>(initial);
+    // Like the real endpoint: the POST expires the card's options at once (the card
+    // collapses), returns after a network delay, and the newest-page refetch then brings
+    // the answer row (a server id, never local_). `answerRowFirst` models the WS echo
+    // landing before the POST returns.
+    const answer = async (sourceMessageId: string, submission: { body: string }) => {
+      expireConversationOptions(cid);
+      const id = `answer_${sourceMessageId}`;
+      const addRow = () => setMessages((rows) => [...rows.map((r) => (r.messageId === sourceMessageId
+        ? { ...r, isLatestMessage: false, questionAnswer: { answer_message_id: id, answered_at: '2026-12-02T05:00:00Z' } } : r)),
+        row(rows.length, { key: id, messageId: id, isUser: true, body: submission.body || 'Answers', isLatestMessage: true })]);
+      const latency = Number(api.answerLatency ?? 180);
+      if (api.answerRowFirst) { await new Promise((r) => setTimeout(r, latency / 2)); addRow(); }
+      await new Promise((r) => setTimeout(r, latency));
+      if (!api.answerRowFirst) setTimeout(addRow, Number(api.refetchDelay ?? 120));
+      return { message: { message_id: id } };
+    };
     const [grow, setGrow] = useState<Record<string, number>>({});
     const [activityLines, setActivityLines] = useState(0);
     const [dockHeight, setDockHeight] = useState(88);
@@ -76,9 +94,18 @@ async function main() {
       setDockHeight(dock);
     };
     api.dock = (px: number) => setDockHeight(px);
+    // REQ-SCROLL-3b: the agent asks a question card (the latest message, so it is
+    // interactive). Answering it goes through onAnswerQuestions below.
+    api.askQuestion = () => setMessages((rows) => [...rows.map((r) => ({ ...r, isLatestMessage: false })),
+      row(rows.length, { key: `ask_${rows.length}`, messageId: `ask_${rows.length}`, isUser: false, body: 'Agent questionnaire: please choose',
+        messageType: 'multi_question', metadata: { multi_question: group(rows.length) }, isLatestMessage: true,
+        optionsRevision: conversationOptionsRevision(cid) })]);
+    // Older history arriving at the top (infinite scroll).
+    api.prependOlder = (n = 5) => setMessages((rows) => [...Array.from({ length: n }, (_, i) =>
+      row(i, { key: `older_${rows[0].key}_${i}`, messageId: `older_${rows[0].key}_${i}` })), ...rows]);
     return <main className="flex h-screen min-h-0 flex-col bg-canvas text-primary">
       <ChatMessageList conversationKey={cid} messages={messages} debugPrefix="thread"
-        onAnswerQuestions={async () => undefined} bottomInset={dockHeight}
+        onAnswerQuestions={answer} bottomInset={dockHeight}
         getDeliveryStatus={(m) => (m.deliveredUnixMs ? { glyph: '✓', label: 'Delivered', tone: 'text-muted' } : { glyph: '✓', label: 'Sent', tone: 'text-faint' })}
         agentActivity={activityLines ? <div data-debug-id="thread-live-activity">{Array.from({ length: activityLines }, (_, i) =>
           <p key={i} className="text-sm text-muted">Running tool step {i + 1}…</p>)}</div> : null}

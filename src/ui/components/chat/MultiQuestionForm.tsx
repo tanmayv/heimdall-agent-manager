@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { VaultKeyring } from '../../utils/vaultKeyring';
 import { apiErrorText } from '../../api/cookieFetch';
 import { buildQuestionSubmission, decryptQuestionGroup, readQuestionDraft, type QuestionDraft, type QuestionGroup, type QuestionSubmission } from './multiQuestion';
@@ -15,9 +15,12 @@ function refused(err: any): boolean {
 }
 
 /** One source owns one draft and retry key. The parent keys this by conversation/source. */
-export default function MultiQuestionForm({ group, eligible, answered, vaultKey, debugPrefix, onSubmit, memory, otherLabel }: {
+export default function MultiQuestionForm({ group, eligible, refreshing = false, answered, vaultKey, debugPrefix, onSubmit, memory, otherLabel }: {
   group: QuestionGroup;
   eligible: boolean;
+  /** §2.4.2: eligibility is being re-checked (options refresh): keep the controls laid
+   *  out, inert, instead of collapsing to the read-only summary. */
+  refreshing?: boolean;
   answered?: boolean;
   vaultKey: VaultKeyring | null;
   debugPrefix: string;
@@ -26,7 +29,12 @@ export default function MultiQuestionForm({ group, eligible, answered, vaultKey,
   /** Puts the typed answer behind a button with this label. */
   otherLabel?: string;
 }) {
-  const [resolved, setResolved] = useState<{ source: QuestionGroup; key: VaultKeyring | null; group: QuestionGroup } | null>(null);
+  // cdl_chat_scroll_fix §2.4.1: decrypt keyed by CONTENT, not object identity. A refetch
+  // hands the same questions in a new object; re-keying on identity flashed the one-line
+  // locked placeholder (shrinking the ~335px card) until the async decrypt finished, which
+  // dragged the chat's scroll position. The same content keeps its plaintext on screen.
+  const sourceKey = useMemo(() => JSON.stringify(group), [group]);
+  const [resolved, setResolved] = useState<{ source: string; key: VaultKeyring | null; group: QuestionGroup } | null>(null);
   const [draft, setDraft] = useState<QuestionDraft>(memory?.draft ?? {});
   // Once a question is typed it stays a text field: swapping it for the button mid-edit would drop the focus.
   const [typing, setTyping] = useState<readonly string[]>(() => group.questions.map((q) => q.id).filter((id) => readQuestionDraft(memory?.draft ?? {}, id).customText));
@@ -41,17 +49,21 @@ export default function MultiQuestionForm({ group, eligible, answered, vaultKey,
   const form = useRef<HTMLFormElement>(null);
   /** The control in use; one that goes away keeps it, one the user leaves clears it. */
   const inUse = useRef('');
+  const groupRef = useRef(group);
+  groupRef.current = group;
   useEffect(() => {
     let current = true;
-    decryptQuestionGroup(group, vaultKey).then((value) => {
-      if (current) setResolved({ source: group, key: vaultKey, group: value });
+    decryptQuestionGroup(groupRef.current, vaultKey).then((value) => {
+      if (current) setResolved({ source: sourceKey, key: vaultKey, group: value });
     }).catch(() => { if (current) setResolved(null); });
     return () => { current = false; };
-  }, [group, vaultKey]);
-  // Never render a previous key's plaintext during a lock or source replacement.
-  const plain = resolved?.source === group && resolved.key === vaultKey ? resolved.group : null;
+  }, [sourceKey, vaultKey]);
+  // Never render a previous key's plaintext during a lock, nor another source's.
+  const plain = resolved?.source === sourceKey && resolved.key === vaultKey ? resolved.group : null;
   const complete = answered || sent;
   const interactive = eligible && !complete && !stale && Boolean(vaultKey);
+  const laidOut = interactive || (refreshing && !complete && !stale && Boolean(vaultKey));
+  const inert = laidOut && !interactive;
   const frozen = sending || Boolean(pending.current);
   useEffect(() => {
     // Sending disables the controls, and a message that is read again takes them away for a moment: both drop the focus.
@@ -90,13 +102,15 @@ export default function MultiQuestionForm({ group, eligible, answered, vaultKey,
       setError(apiErrorText(err, 'Could not send answers. Retry to send the same answers.'));
     } finally { inFlight.current = false; setSending(false); }
   };
-  return <form ref={form} onFocus={(event) => { inUse.current = (event.target as HTMLElement).dataset.debugId ?? ''; }} onBlur={(event) => { if (event.relatedTarget) inUse.current = ''; }} data-debug-id={`${debugPrefix}-form`} className="mt-3 min-w-0 space-y-4 rounded-xl border border-subtle bg-surface p-3 sm:p-4" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+  return <form ref={form} onFocus={(event) => { inUse.current = (event.target as HTMLElement).dataset.debugId ?? ''; }} onBlur={(event) => { if (event.relatedTarget) inUse.current = ''; }}
+    data-debug-id={`${debugPrefix}-form`} aria-disabled={inert || undefined} aria-busy={inert || undefined}
+    className={`mt-3 min-w-0 space-y-4 rounded-xl border border-subtle bg-surface p-3 sm:p-4${inert ? ' opacity-60' : ''}`} onSubmit={(event) => { event.preventDefault(); void submit(); }}>
     {plain.questions.map((q) => {
       const value = readQuestionDraft(draft, q.id);
       return <fieldset key={q.id} disabled={!interactive || frozen} className="min-w-0 space-y-2">
         <legend className="mb-2 whitespace-pre-wrap font-medium">{q.text}</legend>
-        {interactive ? <>
-          {q.options.map((o) => <label key={o.id} data-debug-id={`${debugPrefix}-question-${q.id}-choice-${o.id}`} className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border border-subtle px-3 py-2 has-[:checked]:border-accent has-[:checked]:bg-accent/10">
+        {laidOut ? <>
+          {q.options.map((o) => <label key={o.id} data-debug-id={`${debugPrefix}-question-${q.id}-choice-${o.id}`} className={`flex min-h-11 ${inert ? 'cursor-default' : 'cursor-pointer'} items-center gap-3 rounded-lg border border-subtle px-3 py-2 has-[:checked]:border-accent has-[:checked]:bg-accent/10`}>
             <input type={q.selection_mode === 'multiple' ? 'checkbox' : 'radio'} name={`${debugPrefix}-${q.id}`} value={o.id}
               data-debug-id={`${debugPrefix}-question-${q.id}-option-${o.id}`} checked={value.optionIds.includes(o.id)}
               onChange={() => change(q.id, { customText: '', optionIds: q.selection_mode === 'multiple' ? (value.optionIds.includes(o.id) ? value.optionIds.filter((id) => id !== o.id) : [...value.optionIds, o.id]) : [o.id] })} />
@@ -117,7 +131,7 @@ export default function MultiQuestionForm({ group, eligible, answered, vaultKey,
         </div>}
       </fieldset>;
     })}
-    {complete ? <p role="status" data-debug-id={`${debugPrefix}-answered`} className="text-sm text-muted">Answers submitted.</p> : !interactive ? <p role="status" className="text-sm text-muted">{!vaultKey ? 'Unlock Vault to answer.' : 'This question is no longer accepting answers.'}</p> : <button type="submit" disabled={sending} data-debug-id={`${debugPrefix}-submit`} className="min-h-11 w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-50 sm:w-auto">{sending ? 'Sending answers…' : pending.current ? 'Retry answers' : 'Submit all answers'}</button>}
+    {complete ? <p role="status" data-debug-id={`${debugPrefix}-answered`} className="text-sm text-muted">Answers submitted.</p> : !laidOut ? <p role="status" className="text-sm text-muted">{!vaultKey ? 'Unlock Vault to answer.' : 'This question is no longer accepting answers.'}</p> : <button type="submit" disabled={sending || inert} aria-disabled={inert || undefined} data-debug-id={`${debugPrefix}-submit`} className="min-h-11 w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-fg disabled:opacity-50 sm:w-auto">{sending ? 'Sending answers…' : pending.current ? 'Retry answers' : 'Submit all answers'}</button>}
     {error ? <p role="alert" data-debug-id={`${debugPrefix}-error`} className="text-sm text-danger">{error}{pending.current && !stale ? ' Your draft is preserved; retry sends the same answers.' : ''}</p> : null}
   </form>;
 }

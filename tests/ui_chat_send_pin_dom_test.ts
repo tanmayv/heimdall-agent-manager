@@ -6,6 +6,7 @@ import { createRoot } from 'react-dom/client';
 import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
 import { JSDOM } from 'jsdom';
+import { anchorTargetFor, classifyScroll, firstVisibleRow, resolveIntent, tweenDurationFor } from '../src/ui/components/chat/chatScrollOwner.ts';
 import ChatMessageList, { PIN_TAIL_PX, PIN_TAIL_MAX_PX, pinOffsetFor, pinTailFor, pinSpacerFor, pinFadeFor, PIN_FADE_RANGE_PX, PIN_TRAVEL_MS, PIN_SETTLE_MS, PIN_ACTIVITY_DELAY_MS, PIN_EASE, PIN_EASE_X, PIN_SCROLL_IDLE_MS, JUMP_THRESHOLD_PX, cubicBezierAt, restingInsetFor, TOP_FADE_PX, topFadeFor } from '../src/ui/components/chat/ChatMessageList.tsx';
 import { useComposerDockInset } from '../src/ui/components/chat/MessageComposer.tsx';
 import { PaneVisibilityProvider } from '../src/ui/components/workbench/paneVisibility.tsx';
@@ -19,7 +20,10 @@ import { PaneVisibilityProvider } from '../src/ui/components/workbench/paneVisib
 const VIEWPORT = 600;
 const ROW_Y = 1900;
 const ROW_H = 40;
-const rowTop = (index: number) => (index < 3 ? -1000 : ROW_Y + 200 * (index - 3));
+// cdl_chat_scroll_fix: `above.px` models a row above index `above.from` growing (or
+// shrinking): every row from there down moves by it.
+const above = { from: 3, px: 0 };
+const rowTop = (index: number) => (index < 3 ? -1000 : ROW_Y + 200 * (index - 3)) + (index >= above.from ? above.px : 0);
 
 const msg = (key: string, isUser: boolean, body = key) => ({ key, messageId: key, body, isUser,
   createdUnixMs: 1, deliveredUnixMs: 0, readUnixMs: 0, deliveryFailedUnixMs: 0 }) as any;
@@ -106,6 +110,8 @@ async function withList(run: (env: any) => Promise<void>) {
       scrollToCalls: () => scrollToCalls,
       reduceMotion: async (value: boolean) => { await act(async () => { media.matches = value; mediaListeners.forEach((fn) => fn()); }); } });
   } finally {
+    above.px = 0;
+    above.from = 3;
     await act(async () => root.unmount());
     assert.equal(frames.size, 0, 'no animation frame survives unmount');
     delete (dom.window.HTMLElement.prototype as any).offsetTop;
@@ -385,7 +391,8 @@ test('user QA 13:24: jump-latest shows only while the last content is below the 
     const jump = q('pin-jump-latest-btn');
     assert.ok(jump, 'the last content is below the composer top: offered');
     await act(async () => jump!.click());
-    assert.equal(scroll.scrollTop, target, 'tapping it returns to the pin position');
+    await settle();
+    assert.equal(scroll.scrollTop, target, 'tapping it returns to the pin position (the scroll owner\'s tween)');
     assert.equal(q('pin-jump-latest-btn'), null, 'and hides it');
     // The composer's live top counts (an expanded draft covers the reply), but only for
     // this check: the spacer and scrollTop do not move.
@@ -533,7 +540,9 @@ test('a reply taller than the view needs no spacer and is not followed; jump-lat
     assert.ok(jump, 'jump-latest offered while the reply continues below');
     const calls = env.scrollToCalls();
     await act(async () => jump!.click());
-    assert.equal(env.scrollToCalls(), calls + 1, 'jump-latest scrolls to the end of the range');
+    await settle();
+    assert.equal(env.scrollToCalls(), calls, 'no native scrollTo: the scroll owner tweens');
+    assert.equal(scroll.scrollTop, scroll.scrollHeight - VIEWPORT, 'jump-latest lands at the end of the range');
     await scrollTo(scroll, 1e6);
     assert.equal(scroll.scrollTop, scroll.scrollHeight - VIEWPORT, 'the reply\'s end is reachable');
     assert.ok(scroll.scrollTop > target);
@@ -808,5 +817,183 @@ test('a mounted pane the layout hid lands at the bottom when it is shown again',
     assert.equal(scroll.scrollTop, 150, 'hiding does not move it');
     await render(shown(true));
     assert.equal(scroll.scrollTop, atBottom(scroll), 'showing it again starts at the latest message');
+  });
+});
+
+// ---- cdl_chat_scroll_fix: one scroll owner (REQ-SCROLL-3/4/5) ----------------------
+
+test('scroll owner: intent priority, anchor target, first visible row, scroll classification', () => {
+  // gesture > pin > jump > focus > settle; equal or higher cancels, lower is dropped.
+  assert.equal(resolveIntent(null, 'settle'), 'start');
+  assert.equal(resolveIntent('pin', 'jump'), 'drop', 'a send travel outranks jump-latest');
+  assert.equal(resolveIntent('pin', 'focus'), 'drop', 'a deep link arriving mid-send is dropped');
+  assert.equal(resolveIntent('pin', 'pin'), 'start', 'the next send cancels the previous travel');
+  assert.equal(resolveIntent('jump', 'pin'), 'start');
+  assert.equal(resolveIntent('focus', 'jump'), 'start');
+  assert.equal(resolveIntent('jump', 'settle'), 'drop');
+  assert.equal(resolveIntent('pin', 'gesture'), 'start', 'the reader always wins');
+  const anchor = { scrollTop: 1000, entries: [{ key: 'a', top: 1100 }, { key: 'b', top: 1300 }] };
+  assert.deepEqual(anchorTargetFor(anchor, (key) => (key === 'a' ? 1400 : 1600)), { scrollTop: 1300, index: 0 }, 'moves with the row');
+  assert.deepEqual(anchorTargetFor(anchor, (key) => (key === 'b' ? 900 : null)), { scrollTop: 600, index: 1 }, 'falls back to the next row');
+  assert.equal(anchorTargetFor(anchor, () => null), null);
+  assert.equal(firstVisibleRow([{ top: -300, bottom: -10 }, { top: -10, bottom: 40 }, { top: 40, bottom: 90 }], 0), 1);
+  assert.equal(firstVisibleRow([], 0), -1);
+  assert.equal(classifyScroll({ own: false, inputActive: true, scrollTop: 10, previous: 50, max: 10 }), 'user');
+  assert.equal(classifyScroll({ own: true, inputActive: false, scrollTop: 10, previous: 50, max: 900 }), 'own');
+  assert.equal(classifyScroll({ own: false, inputActive: false, scrollTop: 500, previous: 990, max: 500 }), 'clamp',
+    'the range shrank under a scrollTop at its end: not the reader');
+  assert.equal(classifyScroll({ own: false, inputActive: false, scrollTop: 400, previous: 990, max: 500 }), 'user');
+  assert.ok(tweenDurationFor(4000, PIN_TRAVEL_MS) === PIN_TRAVEL_MS && tweenDurationFor(40, PIN_TRAVEL_MS) < PIN_TRAVEL_MS);
+});
+
+test('REQ-SCROLL-3: growth above the pinned row, after the travel, keeps the row in its slot', async () => {
+  await withList(async ({ render, list, geometry, settle, observers }) => {
+    await render(list(history));
+    const scroll = geometry();
+    await render(list([...history, msg('local_a', true)]));
+    await settle();
+    assert.equal(scroll.scrollTop, target);
+    above.px = 300;
+    await act(async () => { observers.forEach((cb: (entries: any[]) => void) => cb([])); });
+    assert.equal(scroll.scrollTop, target + 300, 'scrollTop moved with the row (was: 300px drift)');
+  });
+});
+
+test('REQ-SCROLL-4: a shrink that clamps and then regrows (questionnaire placeholder) leaves no drift', async () => {
+  await withList(async ({ render, list, geometry, settle, observers }) => {
+    await render(list(history));
+    const scroll = geometry();
+    await render(list([...history, msg('local_a', true)]));
+    await settle();
+    const fire = async () => act(async () => { observers.forEach((cb: (entries: any[]) => void) => cb([])); });
+    above.px = -490;
+    await fire();
+    assert.equal(scroll.scrollTop, target - 490, 'follows the row up');
+    above.px = 0;
+    await fire();
+    assert.equal(scroll.scrollTop, target, 'and back down: the row is in its slot again');
+  });
+});
+
+test('REQ-SCROLL-3: growth above during the travel moves scrollTop by the same amount under the transforms', async () => {
+  await withList(async ({ q, render, list, geometry, frame, settle, observers }) => {
+    await render(list(history));
+    const scroll = geometry();
+    await render(list([...history, msg('local_a', true)]));
+    await frame(16);
+    await frame(16);
+    const transform = q('pin-messages-container')!.style.transform;
+    assert.notEqual(transform, '', 'travelling');
+    above.px = 300;
+    await act(async () => { observers.forEach((cb: (entries: any[]) => void) => cb([])); });
+    assert.equal(scroll.scrollTop, target + 300, 'corrected mid-travel');
+    await settle();
+    assert.equal(scroll.scrollTop, target + 300, 'lands in the slot');
+    assert.equal(q('pin-messages-container')!.style.transform, '');
+  });
+});
+
+test('REQ-SCROLL-5: no correction write during a gesture; the pending one lands once idle', async () => {
+  await withList(async ({ dom, render, list, geometry, settle, observers }) => {
+    await render(list(history));
+    const scroll = geometry();
+    await render(list([...history, msg('local_a', true)]));
+    await settle();
+    const Touch = (dom.window as any).TouchEvent ?? dom.window.Event;
+    await act(async () => { scroll.dispatchEvent(new Touch('touchstart', { bubbles: true })); });
+    const writes = (scroll as any).writes.length;
+    above.px = 120;
+    await act(async () => { observers.forEach((cb: (entries: any[]) => void) => cb([])); });
+    assert.equal((scroll as any).writes.length, writes, 'finger down: no write');
+    await act(async () => { scroll.dispatchEvent(new Touch('touchend', { bubbles: true })); });
+    await act(async () => { await sleep(PIN_SCROLL_IDLE_MS * 2 + 40); });
+    assert.equal((scroll as any).writes.length, writes + 1, 'one write once idle');
+    assert.equal(scroll.scrollTop, target + 120);
+  });
+});
+
+test('REQ-SCROLL-5: once the reader scrolls away, the row they read is the anchor; the pin no longer pulls', async () => {
+  await withList(async ({ render, list, geometry, settle, observers }) => {
+    await render(list([msg('m1', false), msg('m2', true), msg('m3', false), msg('m4', false), msg('m5', true), msg('m6', false)]));
+    const scroll = geometry();
+    await render(list([msg('m1', false), msg('m2', true), msg('m3', false), msg('m4', false), msg('m5', true), msg('m6', false), msg('local_a', true)]));
+    await settle();
+    const pinTarget = rowTop(6) - OFFSET;
+    assert.equal(scroll.scrollTop, pinTarget);
+    // Read row 4 (index 4 at rowTop(4) = 2100), 30px into it.
+    await scrollTo(scroll, rowTop(4) + 30);
+    await act(async () => { await sleep(PIN_SCROLL_IDLE_MS + 40); }); // the reader's scroll is idle
+    above.from = 5; // a row between the read row and the pinned row grows
+    above.px = 250;
+    await act(async () => { observers.forEach((cb: (entries: any[]) => void) => cb([])); });
+    assert.equal(scroll.scrollTop, rowTop(4) + 30, 'growth below the read row moves nothing');
+    above.from = 4; // now the read row itself moves down (growth above it)
+    await act(async () => { observers.forEach((cb: (entries: any[]) => void) => cb([])); });
+    assert.equal(scroll.scrollTop, rowTop(4) + 30, 'the read row stays where the reader sees it');
+  });
+});
+
+test('older-page prepend while reading keeps the read row (scroll owner replaces the prepend fix)', async () => {
+  await withList(async ({ render, list, geometry, settle }) => {
+    const rows = [msg('m1', false), msg('m2', true), msg('m3', false), msg('m4', false), msg('m5', true), msg('m6', false)];
+    await render(list(rows));
+    const scroll = geometry();
+    await render(list([...rows, msg('local_a', true)]));
+    await settle();
+    await scrollTo(scroll, rowTop(4) + 10);
+    // Two older rows arrive: everything moves down two slots (the fixture places rows by index).
+    await render(list([msg('o1', false), msg('o2', true), ...rows, msg('local_a', true)]));
+    assert.equal(scroll.scrollTop, rowTop(6) + 10, 'the read row (now index 6) is still 10px into the view');
+  });
+});
+
+test('jump-latest pressed mid-travel cancels the travel and tweens to the end; reduced motion lands at once', async () => {
+  await withList(async ({ q, render, list, geometry, frame, settle, observers, tail, reduceMotion }) => {
+    await render(list(history));
+    const scroll = geometry();
+    await render(list([...history, msg('local_a', true)]));
+    await settle();
+    tail.extra = 900;
+    await render(list([...history, msg('local_a', true), msg('reply', false, 'A very long answer')]));
+    await act(async () => { observers.forEach((cb: (entries: any[]) => void) => cb([])); });
+    await scrollTo(scroll, target);
+    await act(async () => q('pin-jump-latest-btn')!.click());
+    await frame(16);
+    await frame(100);
+    const mid = scroll.scrollTop;
+    assert.ok(mid > target && mid < scroll.scrollHeight - VIEWPORT, 'animated, not a jump');
+    // Content arriving mid-tween moves where it lands (live target).
+    tail.extra = 1200;
+    await settle();
+    assert.equal(scroll.scrollTop, scroll.scrollHeight - VIEWPORT, 'lands on the live end of the range');
+    await scrollTo(scroll, target);
+    await reduceMotion(true);
+    await act(async () => q('pin-jump-latest-btn')!.click());
+    assert.equal(scroll.scrollTop, scroll.scrollHeight - VIEWPORT, 'reduced motion: no animation');
+    await reduceMotion(false);
+    tail.extra = 0;
+  });
+});
+
+test('a wheel-up during the jump tween stops it where it is; nothing is written afterwards', async () => {
+  await withList(async ({ dom, q, render, list, geometry, frame, settle, observers, tail }) => {
+    await render(list(history));
+    const scroll = geometry();
+    await render(list([...history, msg('local_a', true)]));
+    await settle();
+    tail.extra = 900;
+    await render(list([...history, msg('local_a', true), msg('reply', false, 'A very long answer')]));
+    await act(async () => { observers.forEach((cb: (entries: any[]) => void) => cb([])); });
+    await scrollTo(scroll, target);
+    await act(async () => q('pin-jump-latest-btn')!.click());
+    await frame(16);
+    await frame(100);
+    await act(async () => scroll.dispatchEvent(new dom.window.WheelEvent('wheel', { deltaY: -40, bubbles: true })));
+    const stopped = scroll.scrollTop;
+    const writes = (scroll as any).writes.length;
+    await settle();
+    assert.equal((scroll as any).writes.length, writes, 'no further writes');
+    assert.equal(scroll.scrollTop, stopped);
+    tail.extra = 0;
   });
 });

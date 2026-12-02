@@ -20,6 +20,9 @@ const { parseQuestionGroup, buildQuestionSubmission } = await import('../src/ui/
 const { encryptVaultText, decryptVaultText } = await import('../src/ui/utils/vaultContent.ts');
 
 const KEY_HEX = '0123456789abcdef'.repeat(4);
+// cdl_chat_scroll_fix §2.4.2: options whose freshness is being re-checked stay laid out
+// but inert (disabled + aria-disabled), so "not actionable" is absent OR disabled.
+const notActionable = (el: any) => !el || (el.disabled === true && el.getAttribute('aria-disabled') === 'true');
 const group = { version: 1 as const, questions: [
   { id: 'target', text: 'Where should this run?', options: [{ id: 'stage', label: 'Staging' }, { id: 'prod', label: 'Production' }] },
   { id: 'checks', text: 'Which checks?', selection_mode: 'multiple' as const, options: [{ id: 'smoke', label: 'Smoke' }, { id: 'integration', label: 'Integration' }] },
@@ -203,14 +206,14 @@ test('canonical last-message eligibility survives reversed timestamps, grouping,
     for (const isUser of [true, false]) {
       await act(async () => events.expireConversationOptions(cid));
       await show([...messages, row(`new-${isUser}`, { isUser, messageType: 'text', isLatestMessage: false, metadata: {} })]);
-      assert.equal(h.q('chat-questions-source-submit'), null);
+      assert.ok(notActionable(h.q('chat-questions-source-submit')));
       assert.match(h.text(), /Body for source/); assert.match(h.text(), /Where should this run/);
     }
     const shell = row('shell', { messageType: 'shell_run', metadata: { session_id: 'sh_example' }, isLatestMessage: false });
     await show(groupTranscriptMessages([shell, ...messages], new Set()));
-    assert.equal(h.q('chat-questions-source-submit'), null, 'grouping or losing the newer row must not revive controls');
+    assert.ok(notActionable(h.q('chat-questions-source-submit')), 'grouping or losing the newer row must not revive controls');
     await show([source]);
-    assert.equal(h.q('chat-questions-source-submit'), null, 'a paginated subset cannot revive a previously latest row');
+    assert.ok(notActionable(h.q('chat-questions-source-submit')), 'a paginated subset cannot revive a previously latest row');
     assert.equal(messageOptionsEligible({ isLatestMessage: true, optionsRevision: events.conversationOptionsRevision(cid), questionAnswer: { answer_message_id: 'answer' } }, events.conversationOptionsRevision(cid)), false);
   });
 });
@@ -228,6 +231,15 @@ test('legacy chips use canonical freshness and vault gating and send decrypted c
     await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
     assert.deepEqual(replies, ['Go ahead']);
     await act(async () => events.expireConversationOptions(cid));
+    // §2.4.2: kept in layout while the options refresh, but inert: a click sends nothing.
+    const inert = h.q('chat-option-chip-chip-0');
+    assert.ok(inert && notActionable(inert), 'inert, not removed');
+    assert.ok(inert.className.includes('opacity-50') && !inert.className.includes('hover:'), 'visibly inert, no hover');
+    await act(async () => inert.click());
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    assert.deepEqual(replies, ['Go ahead'], 'no reply from an inert chip');
+    // The fetched data says it is no longer the latest message: removed.
+    await h.render(React.createElement(List, { conversationKey: cid, messages: [{ ...source, isLatestMessage: false }], debugPrefix: 'chat', onReply: (value: string) => replies.push(value), renderMessageBody: () => null }));
     assert.equal(h.q('chat-option-chip-chip-0'), null);
     source.optionsRevision = events.conversationOptionsRevision(cid);
     await h.render(null);
@@ -409,5 +421,58 @@ test('prototype-named question IDs render, validate, update and submit without i
     await show({ key: 'reloaded-special-ids', answered: true });
     assert.match(h.text(), /Answers submitted/);
     assert.match(h.text(), /Which checks/);
+  });
+});
+
+// cdl_chat_scroll_fix §2.4.1: a refetch hands the same questions in a new object. The
+// form must keep its plaintext (no one-line locked placeholder flash), because the
+// ~300px collapse and regrow dragged the chat's scroll position.
+test('an equal question group in a new object never flashes the locked placeholder', async () => {
+  await withUI(async (h) => {
+    await h.render(form(h.key, async () => undefined));
+    assert.ok(h.q('mq-form'), 'decrypted form shown');
+    const seen: string[] = [];
+    const observer = new h.dom.window.MutationObserver((records: any[]) => {
+      for (const record of records) for (const node of record.addedNodes) {
+        if (node.nodeType === 1 && (node.matches?.('[data-debug-id="mq-locked"]') || node.querySelector?.('[data-debug-id="mq-locked"]'))) seen.push('locked');
+      }
+    });
+    observer.observe(h.dom.window.document.body, { childList: true, subtree: true });
+    await h.render(form(h.key, async () => undefined, { group: JSON.parse(JSON.stringify(group)) }));
+    await h.render(form(h.key, async () => undefined, { group: JSON.parse(JSON.stringify(group)) }));
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    observer.disconnect();
+    assert.deepEqual(seen, [], 'no placeholder frame');
+    assert.ok(h.q('mq-form'), 'still the form');
+    // Different content is a different source: it never shows the old plaintext.
+    const changed = JSON.parse(JSON.stringify(group));
+    changed.questions[0].text = 'Where should this run now?';
+    await h.render(form(h.key, async () => undefined, { group: changed }));
+    assert.match(h.text(), /Where should this run now\?/);
+  });
+});
+
+test('§2.4.2: a refreshing question card stays laid out (no collapse), inert and accessible, then resumes', async () => {
+  await withUI(async (h: any) => {
+    const cid = 'chat_inert_form';
+    const source = row('src', { optionsRevision: events.conversationOptionsRevision(cid) });
+    const show = (rows: any[]) => h.render(React.createElement(List, { conversationKey: cid, messages: rows, debugPrefix: 'chat', onAnswerQuestions: async () => {}, renderMessageBody: ({ message }: any) => React.createElement('p', null, message.body) }));
+    await show([source]);
+    const choice = 'chat-questions-src-question-target-option-stage';
+    assert.ok(h.q(choice) && !h.q(choice).disabled);
+    await act(async () => h.q(choice).click());
+    await act(async () => events.expireConversationOptions(cid));
+    const formEl = h.q('chat-questions-src-form');
+    assert.equal(formEl.getAttribute('aria-disabled'), 'true');
+    assert.ok(formEl.className.includes('opacity-60'));
+    assert.ok(h.q(choice), 'the choices stay rendered (same layout)');
+    assert.ok(h.q(choice).closest('fieldset').disabled, 'but disabled');
+    assert.ok(h.q(choice).checked, 'and the draft is kept');
+    assert.ok(notActionable(h.q('chat-questions-src-submit')));
+    // The refetch re-stamps the still-latest card: interactive again, draft intact.
+    await show([{ ...source, optionsRevision: events.conversationOptionsRevision(cid) }]);
+    assert.equal(h.q('chat-questions-src-form').getAttribute('aria-disabled'), null);
+    assert.ok(!h.q('chat-questions-src-submit').disabled);
+    assert.ok(h.q(choice).checked);
   });
 });

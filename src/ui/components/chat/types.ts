@@ -34,6 +34,17 @@ export function messageOptionsEligible(message: {
   return message.isLatestMessage === true && message.optionsRevision === revision && !message.questionAnswer;
 }
 
+/** cdl_chat_scroll_fix §2.4.2: the latest message's options were stamped before the
+ *  current revision (a newest-page fetch is in flight, or a message event expired them).
+ *  They stay laid out but inert until the fetched data says whether they are still
+ *  eligible, so the list does not collapse and regrow under the reader. */
+export function messageOptionsPending(message: {
+  isLatestMessage?: boolean; optionsRevision?: number; questionAnswer?: unknown;
+}, revision: number): boolean {
+  return message.isLatestMessage === true && !message.questionAnswer
+    && typeof message.optionsRevision === 'number' && message.optionsRevision < revision;
+}
+
 export type ChatTimestamp = { label: string; iso: string };
 export type ChatDeliveryStatus = { glyph: string; label: string; tone: string };
 

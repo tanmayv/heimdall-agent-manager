@@ -16,7 +16,7 @@ import {
   getActiveVaultKey,
 } from '../../utils/vaultContent';
 import { selectActiveVaultKey, selectIsVaultUnlocked } from '../../store/vaultSlice';
-import { visibleMessageOptions, messageOptionsEligible } from './types';
+import { visibleMessageOptions, messageOptionsEligible, messageOptionsPending } from './types';
 import { conversationOptionsRevision, subscribeConversationOptions } from '../../api/conversationMessageEvents';
 import SecureForms from './SecureForm';
 import { parseQuestionGroup, type QuestionSubmission } from './multiQuestion';
@@ -24,6 +24,7 @@ import MultiQuestionForm from './MultiQuestionForm';
 import type { ChatDeliveryStatus, ChatMessage, ChatTimestamp } from './types';
 import ChatActionCard from './ChatActionCard';
 import { useIsMobile } from '../shell/responsive';
+import { resolveIntent, useChatScrollOwner, type ScrollIntent } from './chatScrollOwner';
 import { usePaneLayoutVisible } from '../workbench/paneVisibility';
 import { Icon, Spinner } from '@ui';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
@@ -37,6 +38,9 @@ const EMPTY_DELIVERY: ChatDeliveryStatus = { glyph: '', label: '', tone: '' };
 // scroll the list. Only opening a conversation, "jump to latest" and the user's OWN send
 // move it: to the bottom, or with pinOnSend to the pin position under the top of the
 // list (REQ-PIN-1), which the exchange spacer makes the end of the scroll range.
+// cdl_chat_scroll_fix: every scroll write goes through one owner (chatScrollOwner.ts),
+// which also keeps the anchored row (the pinned send, else the row being read) in place
+// across late layout changes above it.
 
 // Infinite scroll: start fetching the previous page once the top sentinel is within
 // this distance of the viewport, so it usually lands before the reader reaches it.
@@ -129,6 +133,10 @@ export function restingInsetFor(previous: number, inset: number): number {
 // user scroll event, the list never shrinks the spacer or writes scrollTop (iOS kills
 // momentum on either); a deferred re-size lands once the scroll is idle.
 export const PIN_SCROLL_IDLE_MS = 160;
+// A scroll event this soon after a wheel, scroll key or scrollbar press is the reader's.
+const READER_INPUT_MS = 250;
+// REQ-SCROLL-3b: how long a question-card submit holds the scroll range for its answer row.
+export const ANSWER_HOLD_MS = 15_000;
 // "Jump to latest" shows only when the reader is this far above the end of the range.
 // A pinOnSend list uses lastContentHidden instead (user QA 2026-11-04 13:24).
 export const JUMP_THRESHOLD_PX = 64;
@@ -409,11 +417,11 @@ export default function ChatMessageList({
   const revision = useSyncExternalStore(subscribeConversationOptions, () => conversationOptionsRevision(conversationKey), () => 0);
   const stickyRef = useRef(true);
   const lastCountRef = useRef(0);
-  // First/last keys and scrollHeight as of the previous layout pass, to tell a
-  // prepended older page (keep the reader's position) from an appended message.
+  // First/last keys as of the previous layout pass, to tell a prepended older page or a
+  // trimmed top (structural: the scroll owner keeps the anchor row) from an appended message.
   const firstKeyRef = useRef<string | null>(null);
   const lastKeyRef = useRef<string | null>(null);
-  const prevScrollHeightRef = useRef(0);
+  const structuralRef = useRef(false);
   const topSentinelRef = useRef<HTMLDivElement | null>(null);
   const lastConversationRef = useRef(conversationKey);
   const didInitialScrollRef = useRef(false);
@@ -459,12 +467,6 @@ export default function ChatMessageList({
   // switch or the row leaving the list.
   const [pinKey, setPinKeyState] = useState<string | null>(null);
   const pinKeyRef = useRef<string | null>(null);
-  const pinIndex = useMemo(() => (pinKey === null ? -1 : messages.findIndex((message) => message.key === pinKey)), [messages, pinKey]);
-  // Where the pinned row (else the last row) sat in content coordinates at the end of the
-  // previous layout pass, and the scrollTop then: a refetch that drops rows from the top
-  // shifts everything up, and the browser may already have clamped scrollTop by the time
-  // the layout effect runs.
-  const anchorRef = useRef<{ key: string; top: number; scrollTop: number } | null>(null);
   const prevMessagesRef = useRef<ChatMessage[]>([]);
   // True only while the send travel runs.
   const travelRef = useRef(false);
@@ -502,15 +504,20 @@ export default function ChatMessageList({
   const gestureRef = useRef({ touching: false, lastScroll: -Infinity });
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const deferredSizeRef = useRef(false);
+  // The last reader input that scrolls (wheel, scroll key, scrollbar press): a scroll
+  // event shortly after it is the reader's, never a browser clamp or the owner's write,
+  // and no owner write lands right after it (a write would cancel the browser's smooth
+  // wheel or key scroll before its first scroll event).
+  const inputAtRef = useRef(-Infinity);
   const userScrolling = useCallback(() => gestureRef.current.touching
-    || performance.now() - gestureRef.current.lastScroll < PIN_SCROLL_IDLE_MS, []);
-  // Every programmatic scrollTop write on this list goes through here: the scroll event
-  // it raises is not the reader's gesture.
-  const programmaticScrollUntilRef = useRef(0);
-  const writeScrollTop = useCallback((node: HTMLElement, top: number) => {
-    programmaticScrollUntilRef.current = performance.now() + 50;
-    node.scrollTop = top;
-  }, []);
+    || performance.now() - gestureRef.current.lastScroll < PIN_SCROLL_IDLE_MS
+    || performance.now() - inputAtRef.current < READER_INPUT_MS, []);
+  const pinEase = useCallback((progress: number) => cubicBezierAt(PIN_EASE, progress), []);
+  const owner = useChatScrollOwner({ scrollRef, contentRef, userScrolling, reduceMotionRef, ease: pinEase, maxTweenMs: PIN_TRAVEL_MS });
+  // REQ-SCROLL-3b: a question-card submit. Until the answer row arrives the scroll range
+  // is held (the card collapsing must not clamp the view), then that row pins like a send.
+  const answerPinRef = useRef<{ sourceMessageId: string; messageId: string | null; minScrollHeight: number; until: number } | null>(null);
+  const answerHoldTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const setPinKey = useCallback((key: string | null) => {
     pinKeyRef.current = key;
     setPinKeyState(key);
@@ -576,6 +583,7 @@ export default function ChatMessageList({
   }, []);
 
   const clearPinMotion = useCallback(() => {
+    owner.release('pin');
     cancelAnimationFrame(pinFrameRef.current);
     pinFrameRef.current = 0;
     finishTravelRef.current = null;
@@ -589,7 +597,7 @@ export default function ChatMessageList({
     if (!content) return;
     content.style.transform = '';
     resetPinnedRowStyle(content);
-  }, []);
+  }, [owner]);
 
   // REQ-PIN-2 rev2: size the spacer that ends the newest exchange (the sent row and
   // everything after it) so max scrollTop puts that row at pinOffset. Layout positions
@@ -613,6 +621,12 @@ export default function ChatMessageList({
       overflow = Math.max(0, Math.round(below - (node.clientHeight - pinOffsetRef.current)));
     }
     const current = parseFloat(spacer.style.height) || 0;
+    // REQ-SCROLL-3b: while a question-card answer is on its way, the range never shrinks
+    // below what it was at submit, so the collapsing card cannot clamp the view.
+    const hold = answerPinRef.current;
+    if (hold && performance.now() < hold.until) {
+      height = Math.max(height, Math.ceil(hold.minScrollHeight - (node.scrollHeight - current)));
+    }
     if (height < current && !force && userScrolling()) {
       deferredSizeRef.current = true;
       // The visibility check moves no layout, so it need not wait for the gesture.
@@ -665,10 +679,15 @@ export default function ChatMessageList({
     const fromScroll = node.scrollTop;
     sizeTurnSpacer(true);
     const inset = restingInsetRef.current.value;
-    writeScrollTop(node, node.scrollHeight - node.clientHeight);
+    owner.write(node.scrollHeight - node.clientHeight);
+    // REQ-SCROLL-3: the sent row is the anchor (Pinned): any layout change above it, during
+    // or after the travel, moves scrollTop with it, under unchanged transforms.
+    owner.record(key);
+    owner.claim('pin', () => finishTravelRef.current?.());
     travelRef.current = true;
     applyPinFade();
     const settle = () => {
+      owner.release('pin');
       cancelAnimationFrame(pinFrameRef.current);
       pinFrameRef.current = 0;
       finishTravelRef.current = null;
@@ -678,6 +697,8 @@ export default function ChatMessageList({
       if (animations) { animations.content.cancel(); animations.rows.forEach((a) => a.cancel()); }
       content.style.transform = '';
       resetPinnedRowStyle(content);
+      // The slot, asserted once more at rest (the travel's extra range is gone now).
+      owner.correct();
       applyPinFade();
       updateJump();
       setActivityHeld(true);
@@ -744,13 +765,13 @@ export default function ChatMessageList({
       pinFrameRef.current = requestAnimationFrame(step);
     };
     pinFrameRef.current = requestAnimationFrame(step);
-  }, [applyPinFade, clearPinMotion, setPinKey, sizeTurnSpacer, updateJump, writeScrollTop]);
+  }, [applyPinFade, clearPinMotion, owner, setPinKey, sizeTurnSpacer, updateJump]);
 
   // The optimistic local_ -> server-id swap re-mounts the pinned row mid-travel: carry
   // its animations (and raised stacking) over to the new element, in step with the list.
   // Every layout pass also re-sizes the exchange spacer, before paint.
   useLayoutEffect(() => {
-    if (pinKeyRef.current !== null) sizeTurnSpacer();
+    if (pinKeyRef.current !== null || answerPinRef.current !== null) sizeTurnSpacer();
     const animations = pinAnimationsRef.current;
     if (!animations || !travelRef.current) return;
     const row = contentRef.current?.querySelector<HTMLElement>('[data-chat-pin-row="true"]');
@@ -775,17 +796,39 @@ export default function ChatMessageList({
     clearTimeout(activityTimerRef.current);
   }, []);
 
+  // Re-take the anchor from the view: the pinned row while it sits in its slot (Pinned),
+  // else the first visible row (Reading).
+  const recordFromView = useCallback(() => {
+    const node = scrollRef.current;
+    const key = pinKeyRef.current;
+    const row = key === null ? null : owner.rowByKey(key);
+    if (node && row && Math.abs(row.getBoundingClientRect().top - node.getBoundingClientRect().top - pinOffsetRef.current) <= 4) {
+      owner.record(key);
+      return;
+    }
+    owner.record();
+  }, [owner]);
+
   // The end of the scroll range: with an exchange spacer this is the pin position
-  // (REQ-PIN-3 rev2), so the initial open and "jump to latest" both land there.
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+  // (REQ-PIN-3 rev2), so the initial open and "jump to latest" both land there. 'smooth'
+  // is the owner's own tween toward the live end of the range (not native smooth scroll,
+  // which aims at a fixed pixel and misses when content arrives mid-way).
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto', intent: ScrollIntent = 'settle') => {
     const node = scrollRef.current;
     if (!node) return;
-    // Programmatic: the scroll event it fires is not the reader's gesture.
-    programmaticScrollUntilRef.current = performance.now() + 50;
-    node.scrollTo({ top: node.scrollHeight, behavior: prefersReducedMotion() ? 'auto' : behavior });
+    const end = () => node.scrollHeight - node.clientHeight;
+    const landed = () => { recordFromView(); updateJump(); };
+    if (behavior === 'smooth' && !prefersReducedMotion()) {
+      if (!owner.tween(intent, end, landed)) return;
+    } else {
+      if (resolveIntent(owner.runningIntent(), intent) === 'drop') return;
+      owner.cancel();
+      owner.write(end());
+      recordFromView();
+    }
     stickyRef.current = true;
     setShowJump(false);
-  }, []);
+  }, [owner, recordFromView, updateJump]);
 
   const settlingOpen = useCallback(() => openSettleRef.current && didInitialScrollRef.current
     && pinKeyRef.current === null && !userScrolling(), [userScrolling]);
@@ -796,17 +839,20 @@ export default function ChatMessageList({
     const lastKey = messages[messages.length - 1]?.key ?? null;
     const prevFirstKey = firstKeyRef.current;
     const prevLastKey = lastKeyRef.current;
-    const prevScrollHeight = prevScrollHeightRef.current;
     firstKeyRef.current = firstKey;
     lastKeyRef.current = lastKey;
-    prevScrollHeightRef.current = node?.scrollHeight ?? 0;
-    const anchor = anchorRef.current;
-    anchorRef.current = null;
+    // REQ-PIN-1: rows trimmed from the top or an older page prepended (the first row
+    // changed) move every row; the scroll owner keeps the anchor row in place for these
+    // even during a gesture (see the correction pass below).
+    structuralRef.current = prevFirstKey !== null && firstKey !== prevFirstKey;
 
     if (lastConversationRef.current !== conversationKey) {
       lastConversationRef.current = conversationKey;
       lastCountRef.current = 0;
       clearPinMotion();
+      owner.cancel();
+      owner.clear();
+      answerPinRef.current = null;
       setPinKey(null);
       sizeTurnSpacer();
       stickyRef.current = true;
@@ -847,28 +893,27 @@ export default function ChatMessageList({
       }
     }
 
-    // REQ-PIN-1: rows were trimmed from the top (the old first row is gone): everything
-    // below moved up by the lost height, so move scrollTop with the anchor row and the
-    // view stays put. This runs whatever the count did (31 -> 30, or 30 -> 30 with a new
-    // reply at the end).
-    if (node && anchor && prevFirstKey !== null && firstKey !== prevFirstKey
-      && !messages.some((message) => message.key === prevFirstKey)) {
-      const index = messages.findIndex((message) => message.key === anchor.key);
-      const row = index < 0 ? null : contentRef.current?.querySelector<HTMLElement>(`[data-chat-pin-index="${index}"]`);
-      if (row && row.offsetTop !== anchor.top) writeScrollTop(node, anchor.scrollTop + row.offsetTop - anchor.top);
-    }
-
     if (count !== lastCountRef.current) {
       openSettleRef.current = false;
       const prevCount = lastCountRef.current;
       const grew = count > prevCount;
       lastCountRef.current = count;
-      // An older page was prepended (same newest message, new oldest one): hold the
-      // reader where they were by shifting scrollTop by the height that was added
-      // above them. Never scroll to the bottom for this.
-      if (grew && node && lastKey === prevLastKey && firstKey !== prevFirstKey) {
-        writeScrollTop(node, node.scrollTop + node.scrollHeight - prevScrollHeight);
-        return;
+      // An older page was prepended (same newest message, new oldest one): the scroll
+      // owner keeps the reader's row in place. Never scroll to the bottom for this.
+      if (grew && node && lastKey === prevLastKey && firstKey !== prevFirstKey) return;
+      // REQ-SCROLL-3b: the answer to a question card this list submitted pins like a send.
+      // Until the POST returns its id, the first new user row stands in for it.
+      const answer = answerPinRef.current;
+      if (grew && answer && pinEnabled) {
+        const seen = new Set(prevMessages.map((message) => message.key));
+        const index = messages.findIndex((message) => !seen.has(message.key) && message.isUser
+          && (answer.messageId === null || message.messageId === answer.messageId));
+        if (index >= 0) {
+          answerPinRef.current = null;
+          cancelAnimationFrame(pendingBottomFrameRef.current);
+          pinRow(index, messages[index].key);
+          return;
+        }
       }
       // Only the user's OWN send moves the list (user QA round 3: inbound messages,
       // activity and replies never auto-scroll to the bottom).
@@ -885,10 +930,20 @@ export default function ChatMessageList({
         // REQ-PIN-3: while a send is pinned, a user row that is not a new own send (a
         // server copy, an echo from another device) never pulls the view to the bottom.
         if (pinKeyRef.current !== null) return;
-        pendingBottomFrameRef.current = requestAnimationFrame(() => scrollToBottom('smooth'));
+        pendingBottomFrameRef.current = requestAnimationFrame(() => scrollToBottom('smooth', 'pin'));
       }
     }
-  }, [clearPinMotion, conversationKey, messages, pinRow, scrollToBottom, setPinKey, sizeTurnSpacer, writeScrollTop]);
+  }, [clearPinMotion, conversationKey, messages, owner, pinEnabled, pinRow, scrollToBottom, setPinKey, sizeTurnSpacer]);
+
+  // The scroll owner's correction pass for this commit: rows that changed height,
+  // appeared or left above the anchor row move scrollTop with it (REQ-SCROLL-3/4). While
+  // a conversation is still settling at its bottom, it only re-takes the anchor.
+  useLayoutEffect(() => {
+    if (messages.length === 0) return;
+    if (settlingOpen()) { owner.record(); return; }
+    owner.correct(structuralRef.current);
+    structuralRef.current = false;
+  });
 
   // The strips fade into the list's own background, measured per conversation (and again
   // at each send, in pinRow).
@@ -897,16 +952,6 @@ export default function ChatMessageList({
     setPinBackground(opaqueBackgroundRgb(scrollRef.current));
     applyPinFade();
   }, [applyPinFade, conversationKey, pinEnabled]);
-
-  // Record the anchor for the top-trim compensation above, after every layout pass.
-  useLayoutEffect(() => {
-    const node = scrollRef.current;
-    const content = contentRef.current;
-    if (!node || !content || messages.length === 0) return;
-    const index = pinIndex >= 0 ? pinIndex : messages.length - 1;
-    const row = content.querySelector<HTMLElement>(`[data-chat-pin-index="${index}"]`);
-    anchorRef.current = row ? { key: messages[index].key, top: row.offsetTop, scrollTop: node.scrollTop } : null;
-  });
 
   useLayoutEffect(() => () => cancelAnimationFrame(pendingBottomFrameRef.current), [conversationKey]);
 
@@ -936,10 +981,18 @@ export default function ChatMessageList({
     const el = node.querySelector<HTMLElement>(`[data-debug-id="${debugPrefix}-message-${focusMessageId}"]`);
     if (el) {
       focusedRef.current = focusMessageId;
+      const focusKey = messages.find((message) => message.messageId === focusMessageId)?.key ?? null;
       const frame = requestAnimationFrame(() => {
-        el.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
+        // Centre the match with the scroll owner's tween (live target), then anchor on it
+        // (Reading). A send travelling right now outranks a deep link, which then stays put.
+        const centre = () => {
+          if (!el.isConnected) return null;
+          const rect = el.getBoundingClientRect();
+          return node.scrollTop + rect.top - node.getBoundingClientRect().top - (node.clientHeight - rect.height) / 2;
+        };
+        owner.tween('focus', centre, () => owner.record(focusKey));
         // Move keyboard/AT focus to the matched message (non-tab-stop) so keyboard and
-        // screen-reader users land on it; preventScroll keeps scrollIntoView in charge.
+        // screen-reader users land on it; preventScroll keeps the scroll owner in charge.
         el.tabIndex = -1;
         el.focus({ preventScroll: true });
         stickyRef.current = false; // we intentionally moved off the bottom
@@ -964,7 +1017,7 @@ export default function ChatMessageList({
       gaveUpRef.current = focusMessageId;
       setFocusAnnouncement('Could not find the matching message in this conversation.');
     }
-  }, [focusMessageId, messages, debugPrefix, hasMore, loadingOlder, onLoadOlder, reduceMotion]);
+  }, [focusMessageId, messages, debugPrefix, hasMore, loadingOlder, onLoadOlder, owner]);
 
   // Infinite scroll: fetch the previous page when the top sentinel nears the viewport.
   // Waits for the initial bottom-scroll so opening a conversation doesn't page in
@@ -1019,15 +1072,16 @@ export default function ChatMessageList({
     const content = contentRef.current;
     if (!content || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      // Keep prepend compensation based on the latest tail height, including
-      // changes while the reader is stationary in history.
-      prevScrollHeightRef.current = scrollRef.current?.scrollHeight ?? 0;
       sizeTurnSpacer();
+      // REQ-SCROLL-3/4: a row above the anchor grew or shrank (a questionnaire decrypting,
+      // chips, an image, a shrink that regrows): put the anchor row back. ResizeObserver
+      // runs after layout and before paint, so the reader never sees the drift.
       if (settlingOpen()) scrollToBottom('auto');
+      else owner.correct();
     });
     observer.observe(content);
     return () => observer.disconnect();
-  }, [conversationKey, scrollToBottom, settlingOpen, sizeTurnSpacer]);
+  }, [conversationKey, owner, scrollToBottom, settlingOpen, sizeTurnSpacer]);
 
   // REQ-PIN-2 rev3: the scroller's own resize (rotation, window, app viewport) re-sizes
   // the exchange. No visualViewport listener and no inset observer: the keyboard and the
@@ -1035,10 +1089,10 @@ export default function ChatMessageList({
   useEffect(() => {
     const node = scrollRef.current;
     if (!pinEnabled || !node || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => sizeTurnSpacer());
+    const observer = new ResizeObserver(() => { sizeTurnSpacer(); owner.correct(); });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [conversationKey, pinEnabled, sizeTurnSpacer]);
+  }, [conversationKey, owner, pinEnabled, sizeTurnSpacer]);
 
   // A spacer shrink deferred during the reader's gesture lands once the scroll is idle.
   const scheduleIdle = useCallback(() => {
@@ -1046,25 +1100,32 @@ export default function ChatMessageList({
     idleTimerRef.current = setTimeout(() => {
       if (userScrolling()) { scheduleIdle(); return; }
       if (deferredSizeRef.current) sizeTurnSpacer();
+      owner.correctIfPending();
     }, PIN_SCROLL_IDLE_MS);
-  }, [sizeTurnSpacer, userScrolling]);
+  }, [owner, sizeTurnSpacer, userScrolling]);
   useEffect(() => () => clearTimeout(idleTimerRef.current), []);
 
   const onScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
     onScrollProp?.(event);
     const node = scrollRef.current;
     if (!node) return;
-    prevScrollHeightRef.current = node.scrollHeight;
-    if (anchorRef.current) anchorRef.current.scrollTop = node.scrollTop;
-    if (performance.now() >= programmaticScrollUntilRef.current) {
+    const now = performance.now();
+    const inputActive = gestureRef.current.touching || now - inputAtRef.current < READER_INPUT_MS
+      || now - gestureRef.current.lastScroll < PIN_SCROLL_IDLE_MS;
+    // REQ-SCROLL-5: the reader's scroll wins. It ends any motion (a send travel lands at
+    // once, a tween stops where it is) and the row they now read becomes the anchor. The
+    // owner's own writes and browser clamps never move the anchor.
+    if (owner.classify(inputActive) === 'user') {
       openSettleRef.current = false;
-      gestureRef.current.lastScroll = performance.now();
+      gestureRef.current.lastScroll = now;
       scheduleIdle();
+      if (owner.runningIntent() !== null) owner.cancel();
+      recordFromView();
     }
     // Scrolling never changes the layout (REQ-PIN-2 rev2), only the tail overlays' opacity.
     applyPinFade();
     updateJump();
-  }, [applyPinFade, onScrollProp, scheduleIdle, updateJump]);
+  }, [applyPinFade, onScrollProp, owner, recordFromView, scheduleIdle, updateJump]);
 
   const onTouchStart = () => {
     gestureRef.current.touching = true;
@@ -1079,10 +1140,43 @@ export default function ChatMessageList({
   // The reader's own scroll-up gesture: stop a pending bottom scroll, and land a send
   // travel at once so it never fights their scroll.
   const cancelTailFollow = () => {
+    inputAtRef.current = performance.now();
+    scheduleIdle();
     cancelAnimationFrame(pendingBottomFrameRef.current);
+    owner.cancel();
     finishTravelRef.current?.();
     stickyRef.current = false;
   };
+  const noteReaderInput = () => { inputAtRef.current = performance.now(); scheduleIdle(); };
+
+  // REQ-SCROLL-3b: a question-card submit is a send. Hold the scroll range from now (the
+  // card collapses as soon as the answer is accepted, before the answer row arrives) and
+  // pin the answer row with the send animation when it lands. The hold ends when the row
+  // pins, on failure, or after ANSWER_HOLD_MS.
+  const answerQuestions = useCallback(async (sourceMessageId: string, submission: QuestionSubmission) => {
+    const node = scrollRef.current;
+    if (!onAnswerQuestions) return undefined;
+    if (pinEnabled && node) {
+      answerPinRef.current = { sourceMessageId, messageId: null, minScrollHeight: node.scrollHeight, until: performance.now() + ANSWER_HOLD_MS };
+      clearTimeout(answerHoldTimerRef.current);
+      answerHoldTimerRef.current = setTimeout(() => {
+        if (answerPinRef.current?.sourceMessageId !== sourceMessageId) return;
+        answerPinRef.current = null;
+        sizeTurnSpacer();
+      }, ANSWER_HOLD_MS);
+    }
+    try {
+      const result: any = await onAnswerQuestions(sourceMessageId, submission);
+      const id = String(result?.message?.message_id ?? result?.message_id ?? '');
+      const pending = answerPinRef.current;
+      if (id && pending?.sourceMessageId === sourceMessageId) pending.messageId = id;
+      return result;
+    } catch (err) {
+      if (answerPinRef.current?.sourceMessageId === sourceMessageId) { answerPinRef.current = null; sizeTurnSpacer(); }
+      throw err;
+    }
+  }, [onAnswerQuestions, pinEnabled, sizeTurnSpacer]);
+  useEffect(() => () => clearTimeout(answerHoldTimerRef.current), []);
 
   const activity = agentActivity ?? (agentIsWorking && (
     <div data-debug-id={`${debugPrefix}-working-indicator`} className="msg flex min-w-0 max-w-full justify-start">
@@ -1120,12 +1214,13 @@ export default function ChatMessageList({
           to screen readers without stealing focus or blocking. */}
       <div data-debug-id={`${debugPrefix}-focus-status`} role="status" aria-live="polite" className="sr-only">{focusAnnouncement}</div>
       <div ref={scrollRef} data-debug-id={`${debugPrefix}-scroll`} onScroll={onScroll}
-        onWheel={(event) => { if (event.deltaY < 0) cancelTailFollow(); }} onTouchMove={cancelTailFollow}
+        onWheel={(event) => { if (event.deltaY < 0) cancelTailFollow(); else noteReaderInput(); }} onTouchMove={cancelTailFollow}
         onTouchStart={onTouchStart} onTouchEnd={onTouchEnd} onTouchCancel={onTouchEnd}
         onPointerDown={(event) => { if (event.target === event.currentTarget) cancelTailFollow(); }}
         onKeyDown={(event) => {
           if (event.defaultPrevented || (event.target as HTMLElement).closest('input, textarea, select, [contenteditable="true"]')) return;
           if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) cancelTailFollow();
+          else if (['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) noteReaderInput();
         }}
         className={scrollClassName}
         style={{ overflowAnchor: 'none', ...(pinEnabled ? { ['--chat-pin-offset' as string]: `${pinOffset}px`, ['--chat-pin-start' as string]: `${pinTop}px` } : {}) }}>
@@ -1158,7 +1253,9 @@ export default function ChatMessageList({
             // tool_activity is a lean marker (REQ-EXT-CONV-2): no copy/time row.
             const hideCardChrome = isDivider || isClubbedGroup || message.messageType === 'tool_activity';
             const eligible = messageOptionsEligible(message, revision);
-            const options = eligible ? visibleMessageOptions(message, Boolean(activeKey)) : [];
+            // §2.4.2: options waiting for the fetch that re-stamps them keep their layout, inert.
+            const optionsPending = !eligible && messageOptionsPending(message, revision);
+            const options = eligible || optionsPending ? visibleMessageOptions(message, Boolean(activeKey)) : [];
             const questionGroup = message.messageType === 'multi_question' ? parseQuestionGroup(message.metadata) : null;
             const replyMotion = replyPhase(message.key);
             const reveal: StreamRevealOptions | undefined = replyMotion ? {
@@ -1167,6 +1264,7 @@ export default function ChatMessageList({
             } : undefined;
             return (
               <div key={message.key} data-debug-id={`${debugPrefix}-message-${message.messageId}`}
+                data-chat-row-key={message.key}
                 data-chat-pin-index={pinEnabled ? index : undefined}
                 data-chat-pin-row={pinEnabled && message.key === pinKey ? 'true' : undefined}
                 className={`msg group flex min-w-0 max-w-full rounded-xl outline-none focus-visible:shadow-focus ${reduceMotion ? '' : 'transition-colors duration-500'} ${message.messageId === highlightId ? 'bg-warning-soft ring-1 ring-warning' : ''} ${message.isUser ? 'justify-end' : 'justify-start'}`}>
@@ -1178,27 +1276,30 @@ export default function ChatMessageList({
                     <ChatActionCard message={message} conversationId={conversationKey} onReply={reply} onSendFeedback={onSendActionFeedback} />
                     {questionGroup && !message.isUser ? <MultiQuestionForm
                       key={`${conversationKey}-${message.messageId}`} group={questionGroup}
-                      eligible={eligible && Boolean(onAnswerQuestions)} answered={Boolean(message.questionAnswer)} vaultKey={activeKey}
+                      eligible={eligible && Boolean(onAnswerQuestions)} refreshing={optionsPending && Boolean(onAnswerQuestions)} answered={Boolean(message.questionAnswer)} vaultKey={activeKey}
                       debugPrefix={`${debugPrefix}-questions-${message.messageId}`}
-                      onSubmit={(submission) => onAnswerQuestions!(message.messageId, submission)}
+                      onSubmit={(submission) => answerQuestions(message.messageId, submission)}
                     /> : null}
                   </div>
                   {options.length > 0 && !message.isUser && (
-                    <div data-debug-id={`${debugPrefix}-message-options-${message.messageId}`} className="mt-2 flex flex-wrap gap-1.5">
+                    <div data-debug-id={`${debugPrefix}-message-options-${message.messageId}`} data-options-pending={optionsPending || undefined}
+                      aria-busy={optionsPending || undefined} className="mt-2 flex flex-wrap gap-1.5">
                       {options.map((option, optIdx) => (
                         <button
                           key={optIdx}
                           type="button"
                           data-debug-id={`${debugPrefix}-option-chip-${message.messageId}-${optIdx}`}
+                          disabled={optionsPending}
+                          aria-disabled={optionsPending || undefined}
                           onClick={() => {
-                            if (conversationOptionsRevision(conversationKey) !== revision) return;
+                            if (optionsPending || conversationOptionsRevision(conversationKey) !== revision) return;
                             if (isVaultArmored(option) && activeKey) {
                               void decryptVaultText(option, activeKey).then((value) => {
                                 if (conversationOptionsRevision(conversationKey) === revision && getActiveVaultKey() === activeKey) reply(value);
                               }).catch(() => undefined);
                             } else reply(option);
                           }}
-                          className={`inline-flex items-center rounded-full border border-accent/40 bg-accent/10 ${isMobile ? 'min-h-11 px-4 text-sm' : 'px-3 py-1 text-xs'} font-medium text-accent hover:bg-accent/20 active:scale-95 transition-all cursor-pointer`}
+                          className={`inline-flex items-center rounded-full border border-accent/40 bg-accent/10 ${isMobile ? 'min-h-11 px-4 text-sm' : 'px-3 py-1 text-xs'} font-medium text-accent transition-all ${optionsPending ? 'cursor-default opacity-50' : 'hover:bg-accent/20 active:scale-95 cursor-pointer'}`}
                         >
                           <VaultText value={option} />
                         </button>
@@ -1259,7 +1360,7 @@ export default function ChatMessageList({
           data-debug-id={`${debugPrefix}-jump-latest-btn`}
           aria-label="Jump to latest"
           title="Jump to latest"
-          onClick={() => scrollToBottom('smooth')}
+          onClick={() => scrollToBottom('smooth', 'jump')}
           style={bottomInset > 0 ? { bottom: bottomInset + 12 } : undefined}
           className={`ui-liquid-glass absolute bottom-3 left-1/2 z-30 grid -translate-x-1/2 place-items-center rounded-full text-primary transition-transform active:scale-95 ${isMobile ? 'h-11 w-11' : 'h-9 w-9'}`}
         >
