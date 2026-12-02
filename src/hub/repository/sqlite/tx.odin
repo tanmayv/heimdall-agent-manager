@@ -7,8 +7,9 @@ import iface "odin_test:hub/repository/iface"
 import lockorder "odin_test:lib/lockorder"
 import metrics "odin_test:lib/metrics"
 import dbt "odin_test:hub/platform/dbtelemetry"
+import fairlock "odin_test:lib/fairlock"
 
-// tx_mutex serialises every unit of work in the process (Task System v2 §2.1).
+// The transaction gate serialises every unit of work in the process (Task System v2 §2.1).
 //
 // The hub has ONE sqlite connection shared by every request thread
 // (server.odin is thread-per-connection) and no application-level lock around
@@ -46,7 +47,56 @@ import dbt "odin_test:hub/platform/dbtelemetry"
 // the outermost COMMIT after the mutex is released, so the no-I/O rule holds
 // for nested units too (review S7).
 @(private = "file")
-tx_mutex: sync.Mutex
+tx_gate: Tx_Gate
+
+@(private)
+Tx_Gate :: struct {
+	fair: fairlock.Fair_Lock,
+	mutex: sync.Mutex,
+	use_mutex: bool,
+}
+
+// configure_db_lock runs at startup, before connections can use the gate.
+// Switching a live gate would allow both locks to be held at once.
+configure_db_lock :: proc(value: string) -> (bool, string) {
+	use_mutex, ok := parse_db_lock(value)
+	if !ok do return false, "HEIMDALL_DB_LOCK must be fair or mutex"
+	tx_gate.use_mutex = use_mutex
+	return true, ""
+}
+
+@(private)
+parse_db_lock :: proc(value: string) -> (use_mutex, ok: bool) {
+	switch value {
+	case "", "fair": return false, true
+	case "mutex": return true, true
+	}
+	return false, false
+}
+
+@(private)
+tx_gate_lock :: proc(gate: ^Tx_Gate) -> dbt.Lock_Token {
+	if gate.use_mutex do return dbt.timed_lock(&gate.mutex, .Uow_Tx)
+	return dbt.timed_fair_lock(&gate.fair, .Uow_Tx)
+}
+
+@(private)
+tx_gate_unlock :: proc(gate: ^Tx_Gate, token: dbt.Lock_Token) {
+	if gate.use_mutex do dbt.timed_unlock(&gate.mutex, .Uow_Tx, token)
+	else do dbt.timed_fair_unlock(&gate.fair, .Uow_Tx, token)
+}
+
+@(private)
+tx_gate_probe :: proc(gate: ^Tx_Gate) -> bool {
+	if gate.use_mutex {
+		if !sync.mutex_try_lock(&gate.mutex) do return false
+		sync.mutex_unlock(&gate.mutex)
+	} else {
+		if !fairlock.try_lock(&gate.fair) do return false
+		fairlock.unlock(&gate.fair)
+	}
+	return true
+}
 // tx_owner_thread / tx_depth are read before the mutex is taken (to detect
 // same-thread nesting), so they are accessed atomically (review S7).
 @(private = "file")
@@ -259,11 +309,11 @@ sqlite_uow_rollback :: proc(ctx: rawptr) {
 // tx_lock / tx_unlock take and release tx_mutex for the OUTER unit of work.
 // With DB telemetry on they observe lock wait/hold{uow_tx} and the tx duration
 // (outer BEGIN start -> COMMIT/ROLLBACK return; after-commit hooks run later,
-// outside it). Lock order and semantics are exactly sync.mutex_lock/unlock.
+// outside it). Mutual exclusion and lock order are unchanged.
 @(private = "file")
 tx_lock :: proc(conn: ^Conn) {
 	profile_t0 := dbt.profile_start()
-	tx_lock_token = dbt.timed_lock(&tx_mutex, .Uow_Tx)
+	tx_lock_token = tx_gate_lock(&tx_gate)
 	if profile_t0 != 0 do tx_profile_acquired = dbt.profile_acquired(.Uow_Tx, profile_t0)
 	if !tx_lock_token.timed do return
 	tx_started = time.tick_now()
@@ -287,7 +337,7 @@ tx_unlock :: proc(conn: ^Conn, outcome: Tx_Outcome) {
 		tl_uow_active = false
 		tl_uow_wrote = false
 	}
-	dbt.timed_unlock(&tx_mutex, .Uow_Tx, token)
+	tx_gate_unlock(&tx_gate, token)
 }
 
 // uow_oldest_hold_ns is the age of the open outer unit of work (0 if none),
@@ -303,11 +353,7 @@ uow_oldest_hold_ns :: proc() -> i64 {
 // work mutex is currently free by trying to take it (and releasing it at once on
 // success). Production code must never call it.
 tx_mutex_try_lock :: proc() -> bool {
-	if sync.mutex_try_lock(&tx_mutex) {
-		sync.mutex_unlock(&tx_mutex)
-		return true
-	}
-	return false
+	return tx_gate_probe(&tx_gate)
 }
 
 // outbox_uow_owns prevents a shared-handle relay from observing uncommitted rows.
@@ -317,7 +363,7 @@ outbox_uow_owns :: proc(conn: ^Conn) -> bool {
 
 // Short repository-owned transactions/savepoints share the UoW serialization
 // gate. Enter before taking db_mutex; leave after COMMIT/ROLLBACK and releasing
-// db_mutex. When already inside this threads UoW, its gate is already held.
+// db_mutex. When already inside this thread's UoW, its gate is already held.
 Repository_Tx_Guard :: struct {locked, entered: bool, token: dbt.Lock_Token, profile_acquired: i64}
 
 // Repository entry points call other repository writers (for example identity
@@ -336,7 +382,7 @@ tx_repository_enter :: proc() -> Repository_Tx_Guard {
 	// The opt-in lock profile counts these acquisitions too: repository reads
 	// outside a UoW (every lease-next lookup) take tx_mutex here, not in tx_lock.
 	profile_t0 := dbt.profile_start()
-	token := dbt.timed_lock(&tx_mutex, .Uow_Tx)
+	token := tx_gate_lock(&tx_gate)
 	profile_acquired := dbt.profile_acquired(.Uow_Tx, profile_t0)
 	repository_tx_depth = 1
 	return {locked=true, entered=true, token=token, profile_acquired=profile_acquired}
@@ -349,7 +395,7 @@ tx_repository_leave :: proc(guard: Repository_Tx_Guard) {
 	if guard.locked {
 		assert(repository_tx_depth == 0)
 		dbt.profile_released(.Uow_Tx, guard.profile_acquired)
-		dbt.timed_unlock(&tx_mutex, .Uow_Tx, guard.token)
+		tx_gate_unlock(&tx_gate, guard.token)
 	}
 }
 

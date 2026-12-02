@@ -327,6 +327,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// DB telemetry mode must be fixed before any family is registered or any
 	// handle is opened; an unsupported mode fails boot instead of guessing.
 	if ok, message := configure_db_telemetry(config); !ok do return false, message
+	if ok, message := sqlite.configure_db_lock(config.db_lock); !ok do return false, message
 	init_metrics()
 	project_service.fleet_metrics_set_registry(&graph.bridge_runtime_registry)
 

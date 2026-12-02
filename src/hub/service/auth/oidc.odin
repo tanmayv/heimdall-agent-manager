@@ -13,6 +13,7 @@ import platform "odin_test:hub/platform"
 import users "odin_test:hub/service/user"
 import httpc "odin_test:lib/httpc"
 import vault "odin_test:lib/vault"
+import budget "odin_test:lib/budget"
 
 // Bearer validation settings, all from Hub configuration (no provider is
 // hard-coded). `audience` is the API audience a native access token must carry
@@ -636,6 +637,8 @@ resolve_oidc_auth :: proc(
 	}
 	user, ok, err := oidc_resolve_identity(service, entry.identity)
 	if !ok do return {}, false, err
+	old_db_owner := budget.db_owner_push(string(user.user_id))
+	defer budget.db_owner_restore(old_db_owner)
 	users.ensure_canonical_resources(service.users, user.user_id)
 	return contracts.Auth_Context {
 		kind = .OIDC,
