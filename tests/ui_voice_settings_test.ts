@@ -16,11 +16,17 @@ after(() => dom.window.close());
 const { createRoot } = await import('react-dom/client');
 const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
 const { default: vault } = await import('../src/ui/store/vaultSlice.ts');
+const { useVoiceCallProfile } = await import('../src/ui/api/endpoints/voiceCall.ts');
 const { VoiceSettings } = await import('../src/ui/components/settings/VoiceSettings.tsx');
 const { decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
 const sample = new Uint8Array(readFileSync(new URL('../src/ui/components/settings/voice/voice-test-sample.ogg', import.meta.url)));
 
-async function setup(t: import('node:test').TestContext, seed = false) {
+function CallProfileProbe() {
+  const result = useVoiceCallProfile();
+  return h('output', { 'data-debug-id': 'fixture-cached-call-policy' }, result.currentData?.interrupt_policy);
+}
+
+async function setup(t: import('node:test').TestContext, seed = false, probeCall = false) {
   const fixture = voiceSettingsFixture({ sample, ...(seed ? { seed: voiceFixtureProviders, initialProfile: voiceFixtureProfile } : {}) });
   const store = configureStore({
     reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer, vault },
@@ -38,7 +44,8 @@ async function setup(t: import('node:test').TestContext, seed = false) {
     rootEl.remove();
     globalThis.fetch = actualFetch;
   });
-  await act(async () => root.render(h(Provider, { store, children: h(VoiceSettings) })));
+  await act(async () => root.render(h(Provider, { store, children: h('div', null,
+    h(VoiceSettings), probeCall ? h(CallProfileProbe) : null) })));
 
   function control<T extends HTMLElement = HTMLInputElement>(id: string) {
     const node = rootEl.querySelector<T>(`[data-debug-id="${id}"]`);
@@ -271,8 +278,9 @@ uiTest('run connection, STT, TTS, and a two-provider round trip against the test
   assert.match(ui.content('voice-provider-row-vp_stt'), /Last test failed/);
 });
 
-uiTest('persist the enable toggle, pinned language, per-language voice, and conversation timings together', async t => {
-  const ui = await setup(t, true);
+uiTest('persist the voice profile and refresh Queue for the next call without reloading', async t => {
+  const ui = await setup(t, true, true);
+  assert.equal(ui.content('fixture-cached-call-policy'), 'cancel');
   await ui.click('voice-profile-enable');
   await ui.fill('voice-profile-language-mode', 'pinned');
   await ui.fill('voice-profile-language', 'hi');
@@ -281,12 +289,38 @@ uiTest('persist the enable toggle, pinned language, per-language voice, and conv
   await ui.fill('voice-profile-vad-silence', '750');
   await ui.fill('voice-profile-interrupt', 'queue');
   await ui.fill('voice-profile-auto-hangup', '15');
-  await ui.click('voice-profile-save');
+  await ui.click('voice-profile-save', ui.whenRequest('GET', '/api/v1/voice/profile', 3));
   const saved = ui.expectSave('PUT', '/voice/profile');
   assert.equal(saved.enabled, false);
   assert.equal(saved.language, 'hi');
   assert.deepEqual(saved.voice_by_language, { hi: 'hf_beta' });
   assert.equal(saved.vad.silence_ms, 750);
   assert.equal(saved.interrupt_policy, 'queue');
+  assert.equal(ui.content('fixture-cached-call-policy'), 'queue');
   assert.equal(saved.auto_hangup_min, 15);
+});
+
+uiTest('configure ElevenLabs with sealed key and the selected voice for speech tests', async t => {
+  const ui = await setup(t);
+  const key = 'fixture-eleven-key-only';
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'ElevenLabs voice');
+  await ui.fill('voice-provider-kind', 'tts');
+  assert.match(ui.content('voice-provider-protocol'), /ElevenLabs streaming/);
+  assert.doesNotMatch(ui.content('voice-provider-protocol'), /not available/);
+  await ui.fill('voice-provider-protocol', 'elevenlabs-stream-input');
+  assert.equal(ui.control('voice-provider-auth-style').value, 'header');
+  assert.equal(ui.control('voice-provider-auth-name').value, 'xi-api-key');
+  assert.equal(ui.control('voice-location-url').value, 'https://api.elevenlabs.io');
+  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  await ui.fill('voice-provider-voice', 'fixture-voice-id');
+  await ui.fill('voice-provider-api-key', key);
+  await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
+  const saved = ui.expectSave('POST', '/voice/providers');
+  assert.equal(saved.protocol, 'elevenlabs-stream-input');
+  assert.equal(saved.voice, 'fixture-voice-id');
+  assert.equal(saved.auth_name, 'xi-api-key');
+  const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+  assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+  assert.ok(ui.requests.every(request => !request.body.includes(key)));
 });
