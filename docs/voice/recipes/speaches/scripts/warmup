@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+base="${NINJY_SVC_SPEACHES_URL:?Run warmup with the Speaches app running}"
+curl --noproxy '*' --fail --silent --show-error --max-time 5 "$base/health" >/dev/null
+
+# The process dependency gives us the app's loopback endpoint, never the existing quadlet.
+# A reload is unnecessary if the service already has a model resident (HTTP 409).
+models="$(python3 -c 'import json; print("\n".join(dict.fromkeys(json.load(open("model_aliases.json")).values())))')"
+while IFS= read -r model_id; do
+  code="$(curl --noproxy '*' --silent --show-error --max-time 120 --output /dev/null \
+    --write-out '%{http_code}' --request POST "$base/api/ps/$model_id")"
+  printf 'Load %s: HTTP %s\n' "$model_id" "$code"
+  if [[ "$code" != 201 && "$code" != 409 ]]; then
+    exit 1
+  fi
+done <<< "$models"
