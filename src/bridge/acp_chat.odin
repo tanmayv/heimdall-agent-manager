@@ -623,6 +623,9 @@ acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,voice_input:
         if voice, is_voice := opened_obj["voice"].(json.Object); is_voice && contracts.chat_voice_input_source(acp_event_string(voice,"source")) {
             if voice_input!=nil do voice_input^=true
             note := acp_chat_voice_heard_note(voice)
+            if acp_event_string(voice,"source")=="voice_note" {
+                return fmt.tprintf("[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\nVoice reply mode: For this voice note, answer once in your normal assistant text, in the user's language. Keep the spoken part short and conversational. Do not read code or long lists aloud. Include necessary details in the same reply so they stay available in Heimdall.\n[/Heimdall message context]\n\n%s",sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),body),true
+            }
             return fmt.tprintf("%s[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\nVoice reply mode: Answer in your normal assistant text, in the user's language. It is spoken as it streams. Keep it short. Use chat send only for a separate follow-up with code or long detail.\n[/Heimdall message context]\n\n%s",note,sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),body),true
         }
     }

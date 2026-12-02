@@ -1,6 +1,7 @@
 package bots
 
 import "core:sync"
+import "core:math"
 import "core:encoding/json"
 import iface "odin_test:hub/repository/iface"
 import channelvault "odin_test:lib/channelvault"
@@ -105,9 +106,18 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 		for button in presentation.buttons do channelvault.wipe(button.label)
 	}
 	parts := channel_text_chunks(send_body,context.temp_allocator)
+	row: domain.Chat_Message
+	audio: Voice_Reply_Audio
+	defer channelvault.wipe(string(audio.bytes))
 	if s.canonical_content!=nil {
-		row, found, err := iface.content_get_message(s.canonical_content.content,d.job.reply_message_id)
-		if err.code!=.None || !found do return
+		found: bool
+		read_err: domain.Domain_Error
+		row,found,read_err=iface.content_get_message(s.canonical_content.content,d.job.reply_message_id)
+		if read_err.code!=.None || !found do return
+		if !question && d.adapter.send_media!=nil {
+			source := voice_reply_input(s.canonical_content.content,row,expected.request.input_message_id)
+			audio=synthesize_voice_reply(s,row,source,expected.provider)
+		}
 		ids: []string
 		if row.artifact_ids_json!="" {
 			if json.unmarshal_string(row.artifact_ids_json,&ids,allocator=context.temp_allocator)!=nil do return
@@ -166,7 +176,13 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 		part_status := "sent"
 		stop_status: string
 		buttons := presentation.buttons if index==0 else nil
-		if index==0 && quote_target!="" {
+		use_voice := index==0 && audio.sealed!=""
+		if use_voice {
+			external_id,result=send_native_channel_media(d.adapter,expected.recipient,{
+				kind=.Voice,name="voice-reply.ogg",mime="audio/ogg",bytes=audio.bytes,
+				duration_s=int(math.ceil(audio.duration_s)),
+			},MEDIA_SEND_REQUEST_BUDGET_MS)
+		} else if index==0 && quote_target!="" {
 			external_id,result=send_canonical_provider_part(d.adapter,expected.recipient,body,quote_target,buttons)
 			if result.kind==.Quote_Unavailable && external_id=="" {
 				// The quoted request definitely was not accepted.
@@ -195,6 +211,12 @@ send_canonical_reply_parts :: proc(raw:rawptr, expected: Channel_Vault_Prepared,
 				part_status="failed"
 			case: part_status="unknown"
 			}
+		}
+		if use_voice && part_status=="sent" {
+			// Mark part and job together. A crash cannot leave a sent
+			// voice part followed by fallback text on recovery.
+			d.status="sent" if finish_canonical_voice_reply(d,row,audio,anchor,external_id,account) else "unknown"
+			return
 		}
 		if record_err := s.repo.channel_reply_part_finish(s.repo.ctx,d.job.reply_message_id,index,part_status,
 			external_id if part_status=="sent" else "",account if part_status=="sent" else ""); record_err.code!=.None {
@@ -247,4 +269,19 @@ canonical_whatsapp_window :: proc(d: ^Canonical_Reply_Delivery) -> (bool,string,
 	window_open := !bots_window_closed(d.adapter,binding,max(d.now_ms,bots_now_ms(s))) && (d.job.hold_anchor=="" || anchor>d.job.hold_anchor)
 	if !window_open && d.job.hold_anchor>anchor do anchor=d.job.hold_anchor
 	return window_open,anchor,{}
+}
+
+@(private="file")
+finish_canonical_voice_reply :: proc(d: ^Canonical_Reply_Delivery, row: domain.Chat_Message, audio: Voice_Reply_Audio, anchor, external_id, account: string) -> bool {
+	uow, began, _ := iface.unit_of_work_begin(d.s.uow_factory)
+	if !began do return false
+	defer if uow.ctx!=nil do iface.unit_of_work_rollback(&uow)
+	repo := &uow.repos.bots
+	_, stored := store_voice_reply_artifact(d.s,&uow.repos.content,row,audio)
+	if !stored do return false
+	if err:=repo.channel_reply_part_finish(repo.ctx,d.job.reply_message_id,0,"sent",external_id,account); err.code!=.None do return false
+	if err:=repo.channel_reply_finish(repo.ctx,d.job.reply_message_id,"sent",anchor,0); err.code!=.None do return false
+	ok,_:=iface.unit_of_work_commit(&uow)
+	uow.ctx=nil
+	return ok
 }

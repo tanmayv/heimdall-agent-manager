@@ -28,6 +28,7 @@ bots_runtime_reconcile :: proc(rt: ^Bots_Runtime) {
 	if rt == nil || rt.service == nil do return
 	sync.mutex_lock(&rt.lifecycle_mutex)
 	defer sync.mutex_unlock(&rt.lifecycle_mutex)
+	web_voice_reply_worker_start(rt.service)
 	n, err := iface.experiment_count_enabled(rt.service.experiments, "bots")
 	if err.code != .None {
 		fmt.eprintln("bots: could not count enabled experiments")
@@ -107,6 +108,7 @@ bots_runtime_stop :: proc(rt: ^Bots_Runtime) {
 	bots_runtime_stop_locked(rt, .Poller)
 	bots_runtime_stop_locked(rt, .Supervisor)
 	bots_runtime_stop_locked(rt, .Intake)
+	if rt.service!=nil do web_voice_reply_worker_stop(rt.service)
 }
 
 // True means stopping. Spurious wake-ups preserve the remaining wait budget.

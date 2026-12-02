@@ -1,6 +1,7 @@
 package bots
 
 import "core:encoding/json"
+import "core:encoding/base64"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
@@ -14,6 +15,7 @@ import content "odin_test:hub/service/content"
 import project "odin_test:hub/service/project"
 import fake "odin_test:lib/speech/testengine"
 import vault "odin_test:lib/vault"
+import channelvault "odin_test:lib/channelvault"
 
 Voice_Note_Intake_Fixture :: struct {
 	t: ^testing.T,
@@ -22,6 +24,9 @@ Voice_Note_Intake_Fixture :: struct {
 	audio: []byte,
 	calls: int,
 	failure_code: string,
+	reply_fail: bool,
+	reply_calls, text_sends, voice_sends: int,
+	sent_body: string,
 }
 
 voice_note_fixture_wait :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeout: int) -> (string,bool,d.Domain_Error) {
@@ -88,7 +93,7 @@ test_voice_note_channel_fallback_keeps_original_recording :: proc(t: ^testing.T)
 	test_voice_note_channel_case(t,"whatsapp",false,"")
 }
 
-test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: bool, failure_code: string) {
+test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: bool, failure_code: string, check_reply := false, reply_fail := false) {
 	arena: virtual.Arena
 	if !testing.expect(t,virtual.arena_init_growing(&arena)==nil) do return
 	defer virtual.arena_destroy(&arena)
@@ -110,6 +115,11 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: b
 	} else {
 		svc={content=&af.repos.content,agents=&af.repos.agents,uow_factory=&af.pair.uow,clock=&af.pair.clock,ids=&af.ids}
 	}
+	if check_reply {
+		if provider=="telegram" do s.canonical_telegram=true
+		s.canonical_content=&svc
+		svc.reply_proof={ctx=s,commit=record_canonical_reply_proof}
+	}
 	af.repos.voice=sqlite.new_voice_repository(&af.pair.conn)
 	af.repos.bridges=af.placement.bridge_repo
 	if profile {
@@ -120,7 +130,12 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: b
 		err := r.put(r.ctx,{id="vp_test",owner_user_id="alice",kind="stt",protocol="openai-transcriptions",
 			location={kind="bridge",bridge_id="b",scheme="http",host="127.0.0.1",port=1}},true)
 		if !testing.expect(t,err.code==.None,err.message) do return
-		err=r.profile_put(r.ctx,"alice",{enabled=true,stt_provider_id="vp_test",language="auto"})
+		if check_reply {
+			err=r.put(r.ctx,{id="vp_tts",owner_user_id="alice",kind="tts",protocol="openai-speech",
+				location={kind="bridge",bridge_id="b",scheme="http",host="127.0.0.1",port=1}},true)
+			if !testing.expect(t,err.code==.None,err.message) do return
+		}
+		err=r.profile_put(r.ctx,"alice",{enabled=true,stt_provider_id="vp_test",tts_provider_id="vp_tts" if check_reply else "",language="auto"})
 		if !testing.expect(t,err.code==.None,err.message) do return
 		committed, commit_err := iface.unit_of_work_commit(&uow)
 		uow.ctx=nil
@@ -199,6 +214,10 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: b
 	if !testing.expect(t,found && art.kind=="voice") do return
 	audio, audio_err := vault.open(art.content,&f.kr,context.temp_allocator)
 	testing.expect(t,audio_err==.Ok && audio==string(fx.audio))
+	if check_reply {
+		fx.reply_fail=reply_fail
+		voice_note_fixture_check_reply(&fx,&svc,m,provider)
+	}
 }
 
 @(test)
@@ -309,4 +328,153 @@ test_voice_note_expiry_does_not_start_or_notify_replacement_generation :: proc(t
 	testing.expect(t,exists && curr.message_status=="transcription_cancelled" && curr.body==sealed)
 	testing.expect(t,found && after.run_count==before.run_count && starts_or_notices==0)
 	testing.expect(t,inbox_err.code==.None && len(inbox)==0,"replacement activation cannot fetch the revoked hold")
+}
+
+@(test)
+test_voice_note_reply_telegram_sends_exactly_one_voice_and_keeps_full_text :: proc(t: ^testing.T) {
+	test_voice_note_channel_case(t,"telegram",true,"",check_reply=true)
+}
+
+@(test)
+test_voice_note_reply_whatsapp_sends_exactly_one_voice_and_keeps_full_text :: proc(t: ^testing.T) {
+	test_voice_note_channel_case(t,"whatsapp",true,"",check_reply=true)
+}
+
+@(test)
+test_voice_note_reply_tts_failure_uses_normal_text_egress :: proc(t: ^testing.T) {
+	test_voice_note_channel_case(t,"telegram",true,"",check_reply=true,reply_fail=true)
+}
+
+@(test)
+test_voice_note_reply_web_attaches_playable_artifact_to_same_text :: proc(t: ^testing.T) {
+	test_voice_note_channel_case(t,"web",true,"",check_reply=true)
+}
+
+VOICE_REPLY_FIXTURE_BODY :: "The answer is ready.\n\n```odin\nexample()\n```"
+
+voice_note_fixture_synth :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeout: int) -> (string,bool,d.Domain_Error) {
+	f := (^Voice_Note_Intake_Fixture)(ctx)
+	f.reply_calls+=1
+	request: c.Speech_Synthesize_Command
+	t := f.t
+	if !testing.expect(t,json.unmarshal_string(cmd.body_json,&request,allocator=context.temp_allocator)==nil) do return "",false,{}
+	testing.expect(t,request.type=="speech_synthesize" && request.owner_user_id=="alice" && request.provider_id=="vp_tts" &&
+		cmd.bridge_id=="b" && timeout==c.VOICE_NOTE_TIMEOUT_MS && !strings.contains(cmd.body_json,"example()"))
+	body, opened := vault.open(request.text_sealed,&f.v.kr,context.temp_allocator)
+	testing.expect(t,opened==.Ok && body==VOICE_REPLY_FIXTURE_BODY)
+	result := c.Speech_Synthesize_Result{type="speech_synthesize_result",command_id=cmd.command_id,ok=!f.reply_fail}
+	if result.ok {
+		ogg := fake.ogg()
+		result.audio_sealed,_=vault.seal(ogg,&f.v.kr,context.temp_allocator)
+		if request.channel!="web" do result.audio_b64,_=base64.encode(ogg,allocator=context.temp_allocator)
+		result.duration_s=0.02
+	} else {result.error="synthesis_failed"}
+	raw, err := json.marshal(result)
+	return string(raw),err==nil,{}
+}
+
+voice_note_fixture_send_text :: proc(ctx: rawptr, chat, body: string) -> (string, channel.Channel_Error) {
+	f := (^Voice_Note_Intake_Fixture)(ctx)
+	f.text_sends+=1
+	f.sent_body=strings.clone(body,context.temp_allocator)
+	testing.expect_value(f.t,chat,"fake-recipient")
+	return strings.clone("fixture-text"),{}
+}
+
+voice_note_fixture_send_voice :: proc(ctx: rawptr, chat: string, media: channel.Outbound_Media, timeout: int) -> (string, channel.Channel_Error) {
+	f := (^Voice_Note_Intake_Fixture)(ctx)
+	f.voice_sends+=1
+	testing.expect(f.t,chat=="fake-recipient" && media.kind==.Voice && media.mime=="audio/ogg" &&
+		media.caption=="" && media.duration_s==1 && string(media.bytes)==string(fake.ogg()) && timeout>0)
+	return strings.clone("fixture-voice"),{}
+}
+
+voice_note_fixture_check_reply :: proc(f: ^Voice_Note_Intake_Fixture, svc: ^content.Content_Service, voice_input: d.Chat_Message, provider: string) {
+	t := f.t
+	af := &f.v.fixture
+	s := &af.pair.service
+	svc.bridge_command_sink={ctx=f,send_runtime_command_wait=voice_note_fixture_synth}
+	inst, found, _ := iface.agent_get_instance(&af.repos.agents,f.instance)
+	if !testing.expect(t,found) do return
+	auth := c.Auth_Context{kind=.Instance_Token,user_id="alice",agent_instance_id=f.instance}
+	is_web := provider=="web"
+	adapter := bots_adapter(s,provider)
+	if !is_web {
+		adapter.ctx=f
+		adapter.send_text=voice_note_fixture_send_text
+		adapter.send_media=voice_note_fixture_send_voice
+	}
+	for input_voice in ([2]bool{true,false}) {
+		input := voice_input
+		if !input_voice {
+			body,_ := vault.open(voice_input.body,&f.v.kr,context.temp_allocator)
+			if is_web {
+				sealed_ok: bool
+				input,sealed_ok,_ = content.persist_user_message(svc,{kind=.Internal_User,user_id="alice"},f.cid,{body=voice_input.body})
+				if !testing.expect(t,sealed_ok) do return
+			} else {
+				event := channel.Inbound{kind=.Text,chat_is_private=true,update_key="telegram:1:42",external_chat_id="fake-recipient",
+					external_message_id="78",external_user_id="fake-sender",provider_time=CONVERSION_AT,text=body}
+				if provider=="whatsapp" do event=canonical_wa_text("whatsapp:pn:typed","2026-11-18T12:15:20Z",body)
+				accepted, err := accept_canonical_channel_text(s,svc,provider,event)
+				if !testing.expect(t,accepted.message_id!="" && err.code==.None,err.message) do return
+				read_ok: bool
+				input,read_ok,_=iface.content_get_message(&af.repos.content,accepted.message_id)
+				if !testing.expect(t,read_ok) do return
+			}
+			typed_text, opened := vault.open(input.body,&f.v.kr,context.temp_allocator)
+			testing.expect(t,opened==.Ok && typed_text==body && input.direction==voice_input.direction &&
+				input.message_type==voice_input.message_type && input.message_status==voice_input.message_status &&
+				input.sender_agent_instance_id==voice_input.sender_agent_instance_id && input.metadata_json=="{}")
+		}
+		row: d.Chat_Message
+		saved: bool
+		save_err: d.Domain_Error
+		if is_web {
+			token,_ := vault.seal_string(VOICE_REPLY_FIXTURE_BODY,&f.v.kr,context.temp_allocator)
+			row,saved,save_err=content.send_agent_message(svc,auth,f.instance,{body=token,reply_to_message_id=input.message_id},&inst)
+		} else {
+			scope,_,err := prepare_canonical_reply(s,inst,input.message_id)
+			if !testing.expect(t,scope.reply_message_id!="" && err.code==.None,err.message) do return
+			token,proof,authored := channelvault.seal_authored(scope,VOICE_REPLY_FIXTURE_BODY,&f.v.kr)
+			if !testing.expect(t,authored) do return
+			row,saved,save_err=content.send_agent_message_with_id(svc,auth,f.instance,{body=token,reply_to_message_id=input.message_id},
+				scope.reply_message_id,&inst,{input.message_id,proof})
+		}
+		if !testing.expect(t,saved && save_err.code==.None,save_err.message) do return
+		if is_web {
+			complete_web_voice_reply(s,row.message_id)
+		} else {
+			bots_canonical_egress_tick(s,provider,bots_now_ms(s))
+			bots_canonical_egress_tick(s,provider,bots_now_ms(s))
+		}
+		stored, ok, _ := iface.content_get_message(&af.repos.content,row.message_id)
+		plain, opened := vault.open(stored.body,&f.v.kr,context.temp_allocator)
+		testing.expect(t,ok && opened==.Ok && plain==VOICE_REPLY_FIXTURE_BODY && stored.message_type=="text" &&
+			stored.direction=="agent_to_user" && stored.metadata_json==row.metadata_json)
+		testing.expect_value(t,f.reply_calls,1)
+		if is_web {
+			ids: []string
+			if !testing.expect(t,json.unmarshal_string(stored.artifact_ids_json,&ids)==nil && len(ids)==(1 if input_voice else 0)) do return
+			if input_voice {
+				art, have, _ := iface.content_get_artifact(&af.repos.content,ids[0])
+				audio, status := vault.open(art.content,&f.v.kr,context.temp_allocator)
+				testing.expect(t,have && art.kind=="voice" && art.mime=="audio/ogg" && status==.Ok && audio==string(fake.ogg()))
+			}
+		} else {
+			testing.expect_value(t,f.voice_sends,0 if f.reply_fail else 1)
+			expected_text := (0 if input_voice else 1) + (1 if f.reply_fail else 0)
+			testing.expect_value(t,f.text_sends,expected_text)
+			if expected_text>0 do testing.expect_value(t,f.sent_body,VOICE_REPLY_FIXTURE_BODY)
+		}
+	}
+	if !is_web {
+		binding, bound, _ := iface.binding_get(s.repo,"voice_binding")
+		if !testing.expect(t,bound) do return
+		_, _, blocked_text := channel_send(s,binding,"must never send",true)
+		_, _, _, _, blocked_media := channel_send_media(s,binding,"",{mime="audio/ogg",bytes=fake.ogg()})
+		testing.expect(t,blocked_text.code==.Conflict && blocked_media.code==.Conflict)
+		count,_ := sqlite.scalar_count(&af.pair.conn,"SELECT count(*) FROM channel_messages WHERE direction='outbound';")
+		testing.expect_value(t,count,0)
+	}
 }

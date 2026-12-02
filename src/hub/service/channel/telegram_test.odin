@@ -423,7 +423,7 @@ test_telegram_send_media_methods :: proc(t: ^testing.T) {
 	bytes := []byte{0, 255, 128}
 	for kind, i in ([]Media_Kind{.Image, .Document, .Voice, .Audio}) {
 		caption := "caption 🌏" if i%2 == 0 else ""
-		id, err := a.send_media(a.ctx, "111", {kind, "file.bin", "application/octet-stream", bytes, caption}, 1000)
+		id, err := a.send_media(a.ctx, "111", {kind, "file.bin", "application/octet-stream", bytes, caption, 7 if kind==.Voice else 0}, 1000)
 		testing.expect(t, err.kind == .None && id == fmt.tprintf("%d", i+1))
 		delete(id)
 	}
@@ -446,8 +446,11 @@ test_telegram_send_media_methods :: proc(t: ^testing.T) {
 		row, _ := message.(json.Object)
 		_, has_caption := row["caption"]
 		testing.expect(t, has_caption == (i%2 == 0))
+		duration, has_duration := row["duration"]
+		testing.expect(t,has_duration==(i==2))
+		if i==2 do testing.expect_value(t,duration.(json.Float),json.Float(7))
 	}
-	id, invalid := a.send_media(a.ctx, "bad", {.Document, "f", "application/pdf", bytes, ""}, 1000)
+	id, invalid := a.send_media(a.ctx, "bad", {.Document, "f", "application/pdf", bytes, "", 0}, 1000)
 	delete(id)
 	testing.expect(t, invalid.kind == .Invalid_Request)
 }
@@ -458,7 +461,7 @@ test_telegram_send_media_400_is_invalid_request :: proc(t: ^testing.T) {
 	defer telegram_test_stop(&f)
 	if !telegram_test_start(t, &f) do return
 	telegram_test_control(t, &f, "fail", struct {method: string, status: int}{"sendDocument", 400})
-	id, err := telegram_send_media(&f.telegram, "111", {.Document, "f.pdf", "application/pdf", []byte{1}, ""}, 1000)
+	id, err := telegram_send_media(&f.telegram, "111", {.Document, "f.pdf", "application/pdf", []byte{1}, "", 0}, 1000)
 	defer delete(id)
 	testing.expect(t, err.kind == .Invalid_Request)
 }
@@ -473,7 +476,7 @@ telegram_test_media_timeout :: proc(t: ^testing.T, media: bool) {
 	id: string
 	err: Channel_Error
 	if media {
-		id, err = telegram_send_media(&f.telegram, "111", {.Document, "f.pdf", "application/pdf", []byte{1}, ""}, 500)
+		id, err = telegram_send_media(&f.telegram, "111", {.Document, "f.pdf", "application/pdf", []byte{1}, "", 0}, 500)
 	} else {
 		id, err = telegram_send_text_within(&f.telegram, "111", "hello", 500)
 	}
@@ -517,7 +520,7 @@ test_telegram_media_errors_hide_token :: proc(t: ^testing.T) {
 				delete(got.bytes); delete(got.mime)
 			} else {
 				id: string
-				id, err = telegram_send_media(&f.telegram, "111", {.Document, "f", "application/pdf", []byte{1}, ""}, 1000)
+				id, err = telegram_send_media(&f.telegram, "111", {.Document, "f", "application/pdf", []byte{1}, "", 0}, 1000)
 				delete(id)
 			}
 			testing.expect(t, err.kind != .None && !strings.contains(err.message, "TEST:FAKE") && !strings.contains(err.message, "secret"))

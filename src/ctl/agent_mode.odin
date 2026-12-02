@@ -1612,14 +1612,23 @@ ctl_agentmode_chat_send_params :: proc(to: string, body: string, args: []string)
 
 // Request no plaintext in the preflight. If we cannot establish a fresh
 // destination, save through ordinary chat and let R7 report the web outcome.
-ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, args: []string) -> string {
+ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, args: []string, require_channel := false) -> string {
 	reply_to, invalid := ctl_chat_send_reply_to(to,args)
 	questions := has_flag(args,"--questions-file")
 	if invalid!="" || to!="user" || (!questions && is_vault_armored(body)) {
-		return ctl_agentmode_chat_send_params(to,body,args)
+		return "" if require_channel else ctl_agentmode_chat_send_params(to,body,args)
 	}
 	request := json_object(json_kv("reply_to",reply_to))
-	raw, reachable := ctl_agent_local_call(endpoint,token,"agent.chat.prepare_reply",request)
+	raw: string
+	reachable: bool
+	if require_channel {
+		// Probe once before choosing the legacy endpoint. Its regular
+		// retry policy still applies to the send itself.
+		raw, reachable = ctl_agent_local_send(endpoint,ctl_agent_jsonl_request(token,"agent.chat.prepare_reply",request))
+	} else {
+		raw, reachable = ctl_agent_local_call(endpoint,token,"agent.chat.prepare_reply",request)
+	}
+	defer delete(raw)
 	scope, prepared := ctl_channel_reply_scope(raw)
 	if reachable && prepared {
 		kr := ctl_vault_keyring_for_write(args)
@@ -1639,7 +1648,7 @@ ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, ar
 			return ctl_json_object_add_field(params,json_kv("source_proof",proof))
 		}
 	}
-	return ctl_agentmode_chat_send_params(to,body,args)
+	return "" if require_channel else ctl_agentmode_chat_send_params(to,body,args)
 }
 
 // The JSONL bridge envelope contains the Hub's API envelope as data.

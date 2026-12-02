@@ -383,6 +383,7 @@ agent_action_chat_send_to_user_handler :: proc(ctx: rawptr, req: Request) -> Res
 	}
 	// Ephemeral activity bubble (skip non-actionable system banners).
 	if msg.message_type != "system" do publish_agent_action(h, inst, "chat_send", "sent a message")
+	bots_service.observe_web_voice_note_reply(h.bots,msg)
 	b := strings.builder_make()
 	write_message_json(&b, msg, h.content)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)

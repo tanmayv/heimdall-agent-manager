@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
+import "core:unicode/utf8"
 
 CHANNEL_HELP :: `ham-ctl channel read [--limit N]        Read your owner's unanswered messages from one channel (marks them read).
                                         Files they sent are saved as artifacts and listed in "attachments".
@@ -86,6 +87,22 @@ ctl_v2_channel :: proc(endpoint, token: string, tokens, args: []string) {
 			args,
 		)
 	} else {
+		// Canonical owners never pass the legacy channel fence. Prepare and
+		// author via ordinary chat only if a channel target is proven.
+		if verb=="send" && !has_flag(args,"--action") && !has_flag(args,"--actions") {
+			text := ctl_channel_string(params,"text","")
+			if len(text)>0 && len(text)<=16384 && utf8.valid_string(text) {
+				chat_args: []string
+				when ODIN_TEST {
+					if val := option_value(args,"--vault-keyring",""); val!="" do chat_args={"--vault-keyring",val}
+				}
+				canonical := ctl_agentmode_channel_reply_params(endpoint,token,"user",text,chat_args,require_channel=true)
+				if canonical!="" {
+					ctl_agent_call_task(endpoint,token,"agent.chat.send",canonical,args)
+					return
+				}
+			}
+		}
 		ctl_agent_call_task(endpoint, token, fmt.tprintf("agent.channel.%s", verb), params, args)
 	}
 }

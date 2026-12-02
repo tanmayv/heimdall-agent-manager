@@ -227,6 +227,12 @@ bots_media_send_text :: proc(a: ^channel.Channel_Adapter, chat, text: string, ti
 	if a.send_text_within != nil do return a.send_text_within(a.ctx, chat, text, timeout_ms)
 	return a.send_text(a.ctx, chat, text)
 }
+// Shared native send edge. Canonical egress owns canonical claims, while
+// legacy channel_send_media owns its own admission and legacy rows.
+send_native_channel_media :: proc(a: ^channel.Channel_Adapter, recipient: string, media: channel.Outbound_Media, timeout_ms: int) -> (string,channel.Channel_Error) {
+	return a.send_media(a.ctx,recipient,media,timeout_ms)
+}
+
 bots_media_budget_error :: proc() -> domain.Domain_Error {
 	return domain.domain_error(.Provider_Unavailable, "channel send failed", `{"code":"channel_send_failed","kind":"Budget_Exhausted"}`)
 }
@@ -309,7 +315,7 @@ channel_send_media :: proc(s: ^Bots_Service, binding: domain.Channel_Binding, ca
 			id: string
 			e: channel.Channel_Error = {kind = .Aborted}
 			if bots_legacy_provider_admit(s, binding.owner_user_id) {
-				id, e = a.send_media(a.ctx, binding.external_chat_id, {rule.kind, media.name, media.mime, media.bytes, "" if separate else caption}, left)
+				id, e = send_native_channel_media(a, binding.external_chat_id, {kind=rule.kind, name=media.name, mime=media.mime, bytes=media.bytes, caption="" if separate else caption}, left)
 			}
 			defer delete(id)
 			if e.kind == .None {

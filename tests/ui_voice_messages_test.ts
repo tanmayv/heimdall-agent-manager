@@ -43,6 +43,7 @@ Object.defineProperty(media, 'duration', { configurable: true, get(this: any) { 
 Object.defineProperty(media, 'currentTime', { configurable: true, get(this: any) { return this._currentTime ?? 0; }, set(this: any, v: number) { this._currentTime = v; } });
 
 const { createRoot } = await import('react-dom/client');
+const { PlainMessageBody } = await import('../src/ui/components/chat/PlainMessageBody.tsx');
 const audio = await import('../src/ui/utils/audioArtifact.ts');
 const upload = await import('../src/ui/utils/artifactUpload.ts');
 const { normalizeArtifactRecord } = await import('../src/ui/api/endpoints/artifacts.ts');
@@ -424,6 +425,35 @@ test('transcript: an audio artifact renders the inline player from fetched (decr
     assert.match(q<HTMLAudioElement>(container, 't-audio-player-audio')!.getAttribute('src') || '', /^blob:/);
     assert.equal(q<HTMLButtonElement>(container, 't-audio-player-toggle')!.disabled, false);
     assert.equal(q(container, 't-link')!.getAttribute('href'), '#/library/artifacts/art_v');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('a web voice reply keeps the complete chat text and offers an inline Opus player', async () => {
+  const realFetch = globalThis.fetch;
+  let markContentRequested!: () => void;
+  const contentRequested = new Promise<void>(resolve => { markContentRequested = resolve; });
+  globalThis.fetch = (async (url: string) => {
+    if (String(url).endsWith('/content')) {
+      markContentRequested();
+      return new Response(new Blob(['OggS'], { type: 'audio/ogg' }), { status: 200 });
+    }
+    assert.equal(String(url), '/api/v1/artifacts/art_reply');
+    return new Response(JSON.stringify({
+      artifact: { artifact_id: 'art_reply', name: 'Voice reply.ogg', kind: 'voice', mime: 'audio/ogg' },
+    }), { status: 200 });
+  }) as any;
+  try {
+    const { container } = await mount(h(PlainMessageBody, {
+      body: 'The answer is ready. Full implementation details remain here.',
+      artifactIds: ['art_reply'], messageId: 'msg_reply', debugPrefix: 'voice-reply',
+    }));
+    await act(async () => { await contentRequested; });
+    assert.match(container.textContent ?? '', /Full implementation details remain here\./);
+    const id = 'voice-reply-artifact-msg_reply-art_reply-audio-player';
+    assert.match(q<HTMLAudioElement>(container, id + '-audio')?.getAttribute('src') ?? '', /^blob:/);
+    assert.equal(q<HTMLButtonElement>(container, id + '-toggle')?.disabled, false);
   } finally {
     globalThis.fetch = realFetch;
   }
