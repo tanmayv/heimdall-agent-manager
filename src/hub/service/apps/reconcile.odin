@@ -280,7 +280,10 @@ prepared :: proc(svc: ^Service, v: ^View, status: ^Prepare_Status) -> Next {
 			v.run.commit_sha = status.commit
 			v.stored_run.commit_sha = status.commit
 		}
-		if repo.package_put(repo.ctx, {v.run.app_id, v.run.owner_user_id, status.commit, status.manifest_hash, text, v.now}).code != .None do return .Soon
+		// While other machines prepare this is asked at every step: a steady run writes nothing.
+		if row, row_err := repo.package_get(repo.ctx, v.run.owner_user_id, v.run.app_id, status.commit); row_err.code != .None || row.package_json != text || row.manifest_hash != status.manifest_hash {
+			if repo.package_put(repo.ctx, {v.run.app_id, v.run.owner_user_id, status.commit, status.manifest_hash, text, v.now}).code != .None do return .Soon
+		}
 		list, list_err := repo.binding_list(repo.ctx, v.run.owner_user_id, v.run.env_id)
 		if list_err.code != .None do return .Later
 		bindings = list
