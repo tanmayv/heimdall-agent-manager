@@ -262,30 +262,44 @@ test('sustained VAD alone stops playback, drops queued PCM, and preserves the au
   assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
 });
 
-test('a short VAD-only burst restores playback and a later burst uses its own configured window', async t => {
-  const clock = playbackClock(t);
-  const f = await fixture(t, clock.open, 'cancel', undefined, undefined, undefined, { barge_in_ms: 96 });
-  f.acknowledge('user-input');
-  f.observe('The results are almost ready.', ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
-  await setImmediate();
-  const [turn] = f.tts();
-  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'audio' });
-  f.sendPCM(FRAME_BYTES, 1);
-  const noise = f.beginSpeech();
-  f.speechFrames(2); // 64 ms of speech.
-  f.speechFrames(10, false);
-  await f.endSpeech();
-  assert.equal(clock.gains.at(-1), 1, 'restore gain at the VAD boundary without waiting for STT');
-  f.control({ type: 'speech.ready', utterance_id: noise });
+for (const ready of ['before onset', 'during overlap', 'after cutoff']) {
+  test('brief VAD restores playback and a new burst gets its own window with speech.ready ' + ready, async t => {
+    const clock = playbackClock(t);
+    const f = await fixture(t, clock.open, 'cancel', undefined, undefined, undefined, { barge_in_ms: 96 });
+    f.acknowledge('user-input');
+    f.observe('The results are almost ready.', ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+    await setImmediate();
+    const [turn] = f.tts();
+    f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'audio' });
+    f.sendPCM(FRAME_BYTES, 1);
+    const noise = f.beginSpeech();
+    f.speechFrames(2); // 64 ms of speech.
+    f.speechFrames(10, false);
+    await f.endSpeech();
+    assert.equal(clock.gains.at(-1), 1, 'restore gain at the VAD boundary without waiting for STT');
+    const release = () => f.control({ type: 'speech.ready', utterance_id: noise });
+    if (ready === 'before onset') release();
 
-  f.beginSpeech();
-  f.speechFrames(2);
-  assert.equal(f.wire.some(event => event.type === 'barge_in'), false, 'prior VAD burst is not carried over');
-  assert.equal(clock.blocks.some(block => block.stopped), false);
-  f.speechFrames(1);
-  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
-  assert.deepEqual(f.cancellations, [['agent', { turnId: 'acp', launchEpoch: 'launch' }]]);
-});
+    f.beginSpeech();
+    f.speechFrames(2);
+    assert.equal(f.wire.some(event => event.type === 'barge_in'), false, 'prior VAD burst is not carried over');
+    assert.equal(clock.blocks.some(block => block.stopped), false);
+    if (ready === 'during overlap') {
+      release();
+      assert.ok(clock.gains.at(-1)! < 1, 'an earlier receipt must not unduck live overlap');
+    }
+    f.speechFrames(1);
+    assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+    assert.deepEqual(f.cancellations, [['agent', { turnId: 'acp', launchEpoch: 'launch' }]]);
+    if (ready === 'after cutoff') release();
+    const replacement = f.wire.filter(event => event.type === 'speech.start').at(-1).utterance_id;
+    assert.notEqual(replacement, noise);
+    await f.endSpeech();
+    await f.deliverTranscript(replacement, 'Check the logs.');
+    assert.deepEqual(f.spoken, ['Check the logs.']);
+    assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+  });
+}
 
 test('a 60-second TTS burst drains in order before the next reply takes the lane', async t => {
   const f = await fastReply(t);

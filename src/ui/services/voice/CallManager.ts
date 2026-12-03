@@ -114,7 +114,6 @@ interface Utterance {
   echoOutput: Map<number, string>;
   legacyEcho?: string;
   confirmed?: boolean;
-  overlap?: { turn: Turn; samples: number };
 }
 interface Turn {
   id: string;
@@ -178,6 +177,7 @@ interface Run {
   recentOutput: EchoOutput[];
   outputSeq: number;
   held: boolean;
+  overlap?: { turn: Turn; samples: number; confirmed?: boolean };
   heard?: { interrupted_reply_id: string; heard_until: number };
   sent: Set<string>;
   pending: ReplyObservation[];
@@ -437,6 +437,7 @@ export class CallManager {
     r.segment = undefined;
     r.turn = undefined;
     r.ready = r.held = false;
+    r.overlap = undefined;
     r.speech = undefined;
     r.recentOutput = [];
     r.outputSeq = 0;
@@ -533,6 +534,7 @@ export class CallManager {
     if (muted) {
       r.ring = [];
       r.held = false;
+      r.overlap = undefined;
       if (r.speech) {
         r.speech.discarded = true;
         r.speech.finishing = true;
@@ -567,10 +569,10 @@ export class CallManager {
     if (!this.isCurrent(r) || !r.ready || this.state.active?.muted) return;
     r.ring.push(frame);
     if (r.ring.length > PRE_ROLL) r.ring.shift();
-    const current = r.speech;
-    if (!current || current.finishing) return;
-    this.trackEcho(r, current);
-    if (speech) this.detectOverlap(r, current, frame.length);
+    const current = r.speech?.finishing ? undefined : r.speech;
+    if (current) this.trackEcho(r, current);
+    if (speech && r.held) this.detectOverlap(r, frame.length, current);
+    if (!current) return;
     if (++current.count >= MAX_UTTERANCE_FRAMES) { void this.speechEnd(r, true); return; }
     if (r.codec === 'ogg-opus') current.frames.push(frame);
     else this.sendAudio(r, pcm16(frame));
@@ -585,29 +587,32 @@ export class CallManager {
     const turn = r.turn;
     if (r.played && turn && !turn.status && !turn.cancelled && !turn.playbackDone) return turn;
   }
-  private detectOverlap(r: Run, speech: Utterance, speechSamples: number) {
+  private detectOverlap(r: Run, speechSamples: number, speech?: Utterance) {
     const turn = this.playingReply(r);
-    if (!turn || speech.confirmed) return;
-    if (speech.overlap?.turn !== turn) {
-      speech.overlap = { turn, samples: 0 };
+    if (!turn || speech?.confirmed || r.overlap?.confirmed) return;
+    if (r.overlap?.turn !== turn) {
+      r.overlap = { turn, samples: 0 };
       r.playback.duck(true);
     }
-    // Count only positive VAD frames of this utterance over the same reply.
-    // The silence hangover and pre-roll are not evidence of sustained speech.
+    // Count positive frames of this local VAD burst over the same reply.
+    // Neither the STT slot nor its receipt owns the VAD burst. Silence
+    // hangover and pre-roll do not contribute to the window.
     const configured = r.profile.vad?.barge_in_ms ?? DEFAULT_BARGE_IN_MS;
     const ms = configured >= 1 && configured <= MAX_BARGE_IN_MS ? configured : DEFAULT_BARGE_IN_MS;
-    speech.overlap.samples += speechSamples;
-    if (speech.overlap.samples * 1000 >= ms * VAD_SAMPLE_RATE) this.confirm(r, speech);
+    const overlap = r.overlap;
+    overlap.samples += speechSamples;
+    if (overlap.samples * 1000 >= ms * VAD_SAMPLE_RATE && this.interrupt(r)) {
+      overlap.confirmed = true;
+      if (speech) speech.confirmed = true;
+    }
   }
   private speechStart(r: Run, onsetSamples = 0) {
     if (!this.isCurrent(r) || !r.ready || this.state.active?.muted) return;
     r.held = true;
-    if (r.speech) {
-      if (this.playingReply(r)) r.playback.duck(true);
-      return;
-    }
+    this.detectOverlap(r, onsetSamples, r.speech?.finishing ? undefined : r.speech);
+    if (r.speech) return;
     const speech: Utterance = { id: id(), frames: [], count: 0, finishing: false, discarded: false,
-      echoOutput: new Map(), legacyEcho: this.legacyEcho(r) };
+      confirmed: r.overlap?.confirmed, echoOutput: new Map(), legacyEcho: this.legacyEcho(r) };
     this.trackEcho(r, speech);
     if (!this.send(r, { type: 'speech.start', utterance_id: speech.id })) return;
     r.speech = speech;
@@ -615,10 +620,10 @@ export class CallManager {
     r.transcriptUtterance = speech.id;
     if (r.codec === 'ogg-opus') speech.frames = [...r.ring];
     else for (const frame of r.ring) this.sendAudio(r, pcm16(frame));
-    this.detectOverlap(r, speech, onsetSamples);
   }
   private async speechEnd(r: Run, valid: boolean) {
     r.held = false;
+    r.overlap = undefined;
     r.playback.duck(false);
     const speech = r.speech;
     if (!speech || speech.finishing) return;
@@ -1236,8 +1241,8 @@ export class CallManager {
           }
           if (event.type === 'speech.ready') void this.submit(r, speech);
           else this.send(r, { type: 'speech.discard', utterance_id: speech.id });
-          r.playback.duck(false);
           if (r.held) this.speechStart(r);
+          else r.playback.duck(false);
           this.setPhase(r);
         }
         break;
