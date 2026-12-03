@@ -22,7 +22,7 @@ test_speech_openai_file_formats_and_language :: proc(t: ^testing.T) {
 		p.config.auth_style = "header"
 		p.config.auth_name = "X-Engine-Key"
 		p.secrets.api_key = "fake-key"
-		p.config.extra_json = `{"prompt":"Indian Hindi","model":"must-not-override"}`
+		p.config.extra_json = `{"prompt":"Indian Hindi","model":"must-not-override","stream":true,"STREAM":true}`
 		stt := stt_open(p, {language = "auto" if i == 0 else "hi"})
 		defer stt_destroy(&stt)
 		testing.expect(t, stt_write(&stt, clip[:len(clip)/2]))
@@ -39,6 +39,8 @@ test_speech_openai_file_formats_and_language :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(engine.request, string(clip)))
 		testing.expect(t, strings.contains(engine.request, `name="language"`) == (i == 1))
 		testing.expect(t, strings.contains(engine.request, "Indian Hindi") && !strings.contains(engine.request, "must-not-override"))
+		testing.expect(t, !strings.contains(strings.to_lower(engine.request, context.temp_allocator), `name="stream"`),
+			"batch requests must not ask for streaming, even if extras set it")
 	}
 }
 

@@ -61,6 +61,7 @@ Bridge_Voice_File_STT :: struct {
 	language: string,
 	cancel, done: bool,
 	text, detected, err: string,
+	http_status: int,
 }
 
 Bridge_Voice_TTS :: struct {
@@ -119,6 +120,7 @@ bridge_voice_stop_locked :: proc(entry: ^Bridge_Voice_Attachment, error: string)
 	clear_voice_queue(&entry.outbound)
 	entry.in_bytes, entry.out_bytes = 0, 0
 	if error != "" {
+		bridge_voice_log_error(entry.id, nil, "attachment", error, "attachment queue overflow")
 		if notice := bridge_voice_close_json(entry.id, error); notice != "" {
 			append(&entry.outbound, strings.clone(notice))
 			entry.out_bytes = len(notice)
@@ -135,7 +137,9 @@ bridge_voice_close_json :: proc(id, reason: string) -> string {
 
 bridge_voice_open_refusal :: proc(id: string, count, size: int) -> string {
 	reason := "voice_bridge_capacity" if count >= BRIDGE_VOICE_CALLS_CAP else ("voice_bad_open" if size > 64*1024 else "")
-	return bridge_voice_close_json(id, reason) if reason != "" else ""
+	if reason == "" do return ""
+	bridge_voice_log_error(id, nil, "attachment", reason, reason)
+	return bridge_voice_close_json(id, reason)
 }
 
 bridge_voice_disconnected :: proc() {
@@ -219,8 +223,25 @@ bridge_voice_control :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_L
 	return bridge_voice_emit(entry, {control = control})
 }
 
-bridge_voice_error :: proc(entry: ^Bridge_Voice_Attachment, reason: string) {
-	_ = bridge_voice_control(entry, {type = "error", error = reason})
+bridge_voice_log_error :: proc(session_id: string, command: Maybe(c.Voice_Test_Command),
+	stage, code, detail: string, http_status := 0) {
+	cmd, _ := command.?
+	// These are internal diagnostics, never raw provider bodies, URLs or audio.
+	fmt.eprintfln("bridge voice: session=%q stage=%s provider=%q protocol=%q code=%q http_status=%d detail=%q",
+		session_id, stage, cmd.provider_id, cmd.config.protocol, code, http_status, detail)
+}
+
+bridge_voice_tts_error :: proc(entry: ^Bridge_Voice_Attachment, detail: string) {
+	code := "voice_tts_failed"
+	if strings.has_prefix(detail, "voice_tts_") {
+		code = detail
+	} else if detail == "timed out" {
+		code = "voice_tts_timeout"
+	} else if bridge_voice_connection_error(detail) {
+		code = "voice_tts_connection_failed"
+	}
+	bridge_voice_log_error(entry.id, entry.tts_command, "tts", code, detail)
+	_ = bridge_voice_control(entry, {type = "error", error = code})
 }
 
 // Completion controls are not droppable. A client must never see readiness
@@ -231,9 +252,29 @@ bridge_voice_required_control :: proc(entry: ^Bridge_Voice_Attachment, control: 
 	bridge_voice_stop_locked(entry, "voice_backpressure")
 }
 
-bridge_voice_stt_error :: proc(entry: ^Bridge_Voice_Attachment, error: string) {
+bridge_voice_connection_error :: proc(detail: string) -> bool {
+	switch detail {
+	case "DNS resolution failed", "connect failed", "TLS handshake failed",
+		"TLS certificate verification failed", "send failed", "receive failed":
+		return true
+	}
+	return false
+}
+
+bridge_voice_stt_code :: proc(detail: string) -> string {
+	switch detail {
+	case "response did not decode": return "voice_stt_invalid_response"
+	case "timed out": return "voice_stt_timeout"
+	}
+	if bridge_voice_connection_error(detail) do return "voice_stt_connection_failed"
+	return detail if strings.has_prefix(detail, "voice_") else "voice_stt_failed"
+}
+
+bridge_voice_stt_error :: proc(entry: ^Bridge_Voice_Attachment, detail: string, http_status := 0) {
+	code := bridge_voice_stt_code(detail)
+	bridge_voice_log_error(entry.id, entry.stt_command, "stt", code, detail, http_status)
 	entry.stt_failed = true
-	bridge_voice_required_control(entry, {type = "error", error = error})
+	bridge_voice_required_control(entry, {type = "error", error = code})
 }
 
 bridge_voice_provider :: proc(command: c.Voice_Test_Command) -> (p: speech.Provider, reason: string) {
@@ -389,6 +430,7 @@ bridge_voice_wav :: proc(pcm: []byte) -> []byte {
 }
 
 bridge_voice_final :: proc(entry: ^Bridge_Voice_Attachment, text, language: string) {
+	if strings.trim_space(text) == "" do return
 	previous := entry.language.locked
 	language := speech.language_observe(&entry.language, language, time.tick_since(entry.speech_started))
 	if previous == "" && entry.language.locked != "" do entry.language.locked = strings.clone(entry.language.locked)
@@ -396,7 +438,7 @@ bridge_voice_final :: proc(entry: ^Bridge_Voice_Attachment, text, language: stri
 		bridge_voice_stt_error(entry, "voice_transcript_limit")
 		return
 	}
-	if strings.trim_space(text) != "" do bridge_voice_required_control(entry, {type = "transcript.final",
+	bridge_voice_required_control(entry, {type = "transcript.final",
 		utterance_id = entry.utterance, text = text, language = language, final = true})
 }
 
@@ -437,6 +479,13 @@ bridge_voice_file_worker :: proc(data: rawptr) {
 	cmd, has := entry.stt_command.?
 	if !has do return
 	clip := job.clip[:]
+	evidence := bridge_voice_file_evidence(clip, job.pcm)
+	if evidence == .Silent {
+		// Treat filtered audio like a successful empty decode, including clearing
+		// an advisory caption. No engine slot or billing event is needed.
+		job.recognized = true
+		return
+	}
 	if job.pcm do clip = bridge_voice_wav(clip)
 	if len(clip) == 0 do return
 	if job.advisory {
@@ -454,9 +503,11 @@ bridge_voice_file_worker :: proc(data: rawptr) {
 	}
 	if sync.atomic_load(&job.cancel) || !bridge_voice_control(entry, {type = "meter.stt"}) do return
 	result, _, stt_err := speech.transcribe(p, clip, {language = job.language,
-		detect_language = true, cancel = &job.cancel}, max_seconds = 60)
+		detect_language = true, whisper_confidence = true, cancel = &job.cancel}, max_seconds = 60,
+		http_status = &job.http_status)
 	if stt_err != "" { job.err = strings.clone(string(stt_err)); return }
 	job.recognized = true
+	if bridge_voice_filter_transcript(result, evidence) do return
 	if job.advisory && len(result.text) > BRIDGE_VOICE_TRANSCRIPT_CAP do return
 	job.text, job.detected = strings.clone(result.text), strings.clone(result.language)
 }
@@ -483,6 +534,9 @@ bridge_voice_file_destroy :: proc(slot: ^^Bridge_Voice_File_STT) {
 bridge_voice_snapshot_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 	if job := entry.snapshot_stt; job != nil {
 		if !sync.atomic_load(&job.done) do return
+		if entry.collecting && !sync.atomic_load(&job.cancel) && job.err != "" {
+			bridge_voice_log_error(entry.id, entry.stt_command, "stt_snapshot", bridge_voice_stt_code(job.err), job.err, job.http_status)
+		}
 		if entry.collecting && !sync.atomic_load(&job.cancel) && job.recognized {
 			// A completed blank or oversized hypothesis replaces the old
 			// preview with nothing. Skipped or failed requests do not.
@@ -524,7 +578,11 @@ bridge_voice_snapshot_language_valid :: proc(code: string) -> bool {
 bridge_voice_stt_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 	if job := entry.file_stt; job != nil && sync.atomic_load(&job.done) {
 		if !sync.atomic_load(&job.cancel) {
-			if job.err != "" { bridge_voice_stt_error(entry, job.err) } else { bridge_voice_final(entry, job.text, job.detected) }
+			if job.err != "" {
+				bridge_voice_stt_error(entry, job.err, job.http_status)
+			} else {
+				bridge_voice_final(entry, job.text, job.detected)
+			}
 		}
 		bridge_voice_file_destroy(&entry.file_stt)
 		bridge_voice_stt_reset(entry, false)
@@ -562,7 +620,7 @@ bridge_voice_stt_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 bridge_voice_group :: proc(entry: ^Bridge_Voice_Attachment, text: string) {
 	if text == "" do return
 	if len(entry.groups) >= 32 {
-		bridge_voice_error(entry, "voice_tts_queue_full")
+		bridge_voice_tts_error(entry, "voice_tts_queue_full")
 		bridge_voice_tts_cancel(entry, entry.turn, entry.turn_seq)
 		return
 	}
@@ -576,7 +634,7 @@ bridge_voice_tts_text :: proc(entry: ^Bridge_Voice_Attachment, message: c.Voice_
 	}
 	markdown := strings.concatenate({entry.markdown_tail, message.text}, context.temp_allocator)
 	if len(markdown) > 16*1024 {
-		bridge_voice_error(entry, "voice_tts_text_limit")
+		bridge_voice_tts_error(entry, "voice_tts_text_limit")
 		bridge_voice_tts_cancel(entry, entry.turn, entry.turn_seq)
 		return
 	}
@@ -601,7 +659,7 @@ bridge_voice_tts_text :: proc(entry: ^Bridge_Voice_Attachment, message: c.Voice_
 	separator := " " if entry.tail != "" && filtered != "" else ""
 	text := strings.concatenate({entry.tail, separator, filtered}, context.temp_allocator)
 	if len(text) > 16*1024 {
-		bridge_voice_error(entry, "voice_tts_text_limit")
+		bridge_voice_tts_error(entry, "voice_tts_text_limit")
 		bridge_voice_tts_cancel(entry, entry.turn, entry.turn_seq)
 		return
 	}
@@ -615,7 +673,7 @@ bridge_voice_tts_text :: proc(entry: ^Bridge_Voice_Attachment, message: c.Voice_
 		entry.grouper.pending = strings.clone(entry.grouper.pending)
 		if len(groups) > 32-len(entry.groups) {
 			delete(previous)
-			bridge_voice_error(entry, "voice_tts_queue_full")
+			bridge_voice_tts_error(entry, "voice_tts_queue_full")
 			bridge_voice_tts_cancel(entry, entry.turn, entry.turn_seq)
 			return
 		}
@@ -717,7 +775,7 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		sync.mutex_unlock(&job.mu)
 		if ready {
 			if !cancelled {
-				if err != "" do bridge_voice_error(entry, string(err))
+				if err != "" do bridge_voice_tts_error(entry, string(err))
 				if job.started && !bridge_voice_control(entry, {type = "tts.segment.end", turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id, text = job.text}) do return
 			}
 			thread.join(job.worker)
@@ -741,7 +799,7 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		job.worker = thread.create_and_start_with_data(job, bridge_voice_tts_worker)
 		if job.worker == nil {
 			bridge_voice_tts_free_job(job)
-			bridge_voice_error(entry, "voice_tts_worker_unavailable")
+			bridge_voice_tts_error(entry, "voice_tts_worker_unavailable")
 			return
 		}
 		entry.jobs[i] = job

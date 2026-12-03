@@ -160,6 +160,34 @@ voice_bridge_tts_turn_end_follows_existing_segment_markers :: proc(t: ^testing.T
 }
 
 @(test)
+voice_bridge_playback_transport_failure_emits_a_tts_error_and_finishes_the_turn :: proc(t: ^testing.T) {
+	entry := Bridge_Voice_Attachment{id = "call", turn = strings.clone("reply"), turn_seq = 1,
+		turn_final = true, tts_command = c.Voice_Test_Command{provider_id = "vp_tts_fixture"}}
+	defer {
+		bridge_voice_tts_destroy(&entry)
+		clear_voice_queue(&entry.outbound)
+		delete(entry.outbound)
+	}
+	// Model a completed synthesis job whose HTTP connection failed before audio
+	// arrived. Exercise the call relay, not just the error classification.
+	job := new(Bridge_Voice_TTS)
+	job.done, job.error = true, "connect failed"
+	job.worker = thread.create_and_start_with_data(nil, proc(_: rawptr) {})
+	if !testing.expect(t, job.worker != nil) {
+		bridge_voice_tts_free_job(job)
+		return
+	}
+	entry.jobs[0] = job
+	bridge_voice_tts_poll(&entry)
+
+	if !testing.expect_value(t, len(entry.outbound), 2) do return
+	testing.expect(t, strings.contains(entry.outbound[0], `"type":"error"`) &&
+		strings.contains(entry.outbound[0], `"error":"voice_tts_connection_failed"`) &&
+		!strings.contains(entry.outbound[0], "connect failed"))
+	testing.expect(t, strings.contains(entry.outbound[1], `"type":"tts.turn.end"`))
+}
+
+@(test)
 voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^testing.T) {
 	sync.mutex_guard(&bridge_test_config_mutex)
 	// The attachment and its workers pass heap-owned strings across threads,
@@ -192,6 +220,8 @@ voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^t
 	entry.stt_command = command
 	bridge_voice_stt_start(&entry, "utterance")
 	resize(&entry.pcm_or_ogg, BRIDGE_VOICE_SNAPSHOT_AUTO_STEP-2)
+	// The rest is VAD padding. Keep a short audible section in each snapshot.
+	voice_test_pcm(entry.pcm_or_ogg[:BRIDGE_VOICE_PCM_BYTES_PER_SECOND/5], 700)
 	bridge_voice_snapshot_poll(&entry)
 	if !testing.expect(t, entry.snapshot_stt == nil, "no Auto request before 2.7 s of PCM") do return
 	resize(&entry.pcm_or_ogg, BRIDGE_VOICE_SNAPSHOT_AUTO_STEP)
@@ -278,4 +308,84 @@ voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^t
 		strings.contains(entry.outbound[11], "independent final"))
 	testing.expect(t, strings.contains(entry.outbound[12], `"type":"speech.ready"`))
 	for control in entry.outbound do testing.expect(t, !strings.contains(control, "later preview"))
+}
+
+voice_test_pcm :: proc(pcm: []byte, amplitude: i16) {
+	for i := 0; i+1 < len(pcm); i += 2 {
+		sample := u16(amplitude if (i/120)%2 == 0 else -amplitude)
+		pcm[i], pcm[i+1] = byte(sample), byte(sample >> 8)
+	}
+}
+
+@(test)
+voice_bridge_batch_silence_filter_keeps_real_short_answers :: proc(t: ^testing.T) {
+	sync.mutex_guard(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	cases := [?]struct {
+		ms: int,
+		amplitude: i16,
+		body, want, code: string,
+	}{
+		{1000, 0, "", "", ""},
+		{1000, 8, "", "", ""},
+		{50, 700, "", "", ""},
+		{180, 80, `{"text":"Thank you."}`, "", ""},
+		{500, 700, `{"text":"Thank you."}`, "Thank you.", ""},
+		{500, 700, `{"text":"[Music]","segments":[{"avg_logprob":-1.2}]}`, "", ""},
+		{500, 700, `{"text":"Thanks for watching.","segments":[{"no_speech_prob":0.9}]}`, "", ""},
+		{500, 700, `{"text":"Ordinary hallucination","segments":[{"no_speech_prob":0.9,"avg_logprob":-1.4}]}`, "", ""},
+		{500, 700, `{"text":"Thanks.","segments":[{"no_speech_prob":0.9,"avg_logprob":-1.4},{"avg_logprob":-0.2}]}`, "Thanks.", ""},
+		{180, 80, `{"text":"Yes!","segments":[{"no_speech_prob":1,"avg_logprob":-2}]}`, "Yes!", ""},
+		{180, 80, `{"text":"No."}`, "No.", ""},
+		{180, 80, `{"text":"Music"}`, "Music", ""},
+		{500, 700, "data: not batch JSON", "", "voice_stt_invalid_response"},
+	}
+	for row in cases {
+		entry := Bridge_Voice_Attachment{id = "silence_filter", codec = "pcm16"}
+		defer {
+			bridge_voice_file_destroy(&entry.file_stt)
+			delete(entry.utterance)
+			delete(entry.language.locked)
+			delete(entry.pcm_or_ogg)
+			clear_voice_queue(&entry.outbound)
+			delete(entry.outbound)
+		}
+		engine: fake.Engine
+		command := c.Voice_Test_Command{config = {protocol = "openai-transcriptions", model = "whisper-1",
+			base_path = "/v1", connect_timeout_ms = 1500, request_timeout_ms = 3000,
+			location = {kind = "bridge", bridge_id = bridge_config.daemon_id, scheme = "http", host = "127.0.0.1"}}}
+		if row.body != "" {
+			if !testing.expect(t, fake.start(&engine, row.body)) do return
+			command.config.location.port = engine.port
+		}
+		defer if row.body != "" do fake.destroy(&engine)
+		entry.stt_command = command
+		entry.language.pinned = "en"
+		bridge_voice_stt_start(&entry, "utterance")
+		resize(&entry.pcm_or_ogg, BRIDGE_VOICE_PCM_BYTES_PER_SECOND*row.ms/1000)
+		voice_test_pcm(entry.pcm_or_ogg[:], row.amplitude)
+		bridge_voice_stt_finish(&entry)
+		if !testing.expect(t, entry.file_stt != nil) do return
+		thread.join(entry.file_stt.worker)
+		if row.body != "" {
+			fake.stop(&engine)
+			testing.expect(t, strings.contains(engine.request, "verbose_json"), "pinned Whisper still requests confidence")
+		}
+		bridge_voice_stt_poll(&entry)
+		expected := (1 if row.body == "" else 2) + (1 if row.want != "" || row.code != "" else 0)
+		if !testing.expect(t, len(entry.outbound) == expected,
+			fmt.tprintf("case %s: expected %d controls, got %v", row.body, expected, entry.outbound)) {
+			continue
+		}
+		if row.want != "" {
+			testing.expect(t, strings.contains(entry.outbound[1], `"type":"transcript.final"`) &&
+				strings.contains(entry.outbound[1], row.want))
+		}
+		if row.code != "" {
+			testing.expect(t, strings.contains(entry.outbound[1], `"type":"error"`) &&
+				strings.contains(entry.outbound[1], row.code))
+		}
+		testing.expect(t, strings.contains(entry.outbound[expected-1], `"type":"speech.ready"`))
+		testing.expect(t, strings.contains(entry.outbound[expected-1], "voice_stt_failed") == (row.code != ""))
+	}
 }
