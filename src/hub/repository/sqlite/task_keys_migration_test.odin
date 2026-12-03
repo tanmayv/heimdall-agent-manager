@@ -48,6 +48,19 @@ INSERT INTO tasks(task_id,chain_id,owner_user_id,title,publish_state,state,kind,
 	_, same_ok, _ := iface.taskchain_insert_task(&repo, same_owner)
 	testing.expect(t, same_ok)
 
+
+	// A generator collision at the insert boundary must not become an update,
+	// no matter which chain or owner already holds the generated ID.
+	for candidate in ([2]domain.Task{other_owner, same_owner}) {
+		colliding := candidate
+		colliding.task_id = generated.task_id
+		colliding.task_key = "unrelated"
+		_, inserted, insert_err := iface.taskchain_insert_task(&repo, colliding)
+		testing.expect(t, !inserted && insert_err.code == .Conflict)
+	}
+	unchanged, unchanged_ok, _ := iface.taskchain_get_task(&repo, generated.task_id)
+	testing.expect(t, unchanged_ok && unchanged.chain_id == "key_c1" && unchanged.owner_user_id == "key_u1" && unchanged.title == "Generated" && unchanged.task_key == "")
+
 	legacy.title = "Renamed"
 	_, updated, _ := iface.taskchain_save_task(&repo, legacy)
 	after, after_ok, _ := iface.taskchain_get_task(&repo, legacy.task_id)
