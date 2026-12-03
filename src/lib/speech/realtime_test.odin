@@ -28,9 +28,9 @@ realtime_fake_exact :: proc(socket: net.TCP_Socket, bytes: []byte) -> bool {
 	return true
 }
 
-realtime_fake_frame :: proc(socket: net.TCP_Socket, body: []byte) -> string {
+realtime_fake_frame :: proc(socket: net.TCP_Socket, body: []byte, opcode: byte = 0x81) -> string {
 	hdr: [2]byte
-	if !realtime_fake_exact(socket, hdr[:]) || hdr[0] != 0x81 || hdr[1]&0x80 == 0 do return ""
+	if !realtime_fake_exact(socket, hdr[:]) || hdr[0] != opcode || hdr[1]&0x80 == 0 do return ""
 	n := int(hdr[1]&0x7f)
 	if n == 126 {
 		ext: [2]byte

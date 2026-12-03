@@ -38,7 +38,7 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 	if strings.trim_space(p.name) == "" || !c.voice_field_clean(p.name, 120) do return invalid("invalid voice provider name")
 	switch p.kind {
 	case "stt":
-		if !c.voice_batch_stt_protocol(p.protocol) && p.protocol != "openai-realtime-transcription" do return invalid("invalid STT protocol")
+		if !c.voice_batch_stt_protocol(p.protocol) && !c.voice_realtime_stt_protocol(p.protocol) do return invalid("invalid STT protocol")
 	case "tts":
 		if p.protocol != "openai-speech" && p.protocol != "elevenlabs-stream-input" do return invalid("invalid TTS protocol")
 	case: return invalid("invalid voice provider kind")
@@ -49,6 +49,8 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 		if !c.voice_header_name_valid(p.auth_name) do return invalid("invalid authentication header")
 	case "query":
 		if !c.voice_token_valid(p.auth_name, 128) do return invalid("invalid authentication parameter")
+	case "token":
+		if p.protocol != c.VOICE_STT_DEEPGRAM || p.auth_name != "" do return invalid("invalid Deepgram token authentication")
 	case "bearer", "none":
 		if p.auth_name != "" do return invalid("unexpected authentication name")
 	case: return invalid("invalid authentication style")

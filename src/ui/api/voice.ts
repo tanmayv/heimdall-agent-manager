@@ -4,7 +4,7 @@ import { saveVoiceCredentials } from './voiceCredentials';
 
 export type VoiceKind = 'stt' | 'tts';
 export const voiceProtocols = {
-  stt: ['openai-transcriptions', 'openai-realtime-transcription', 'elevenlabs-speech-to-text'],
+  stt: ['openai-transcriptions', 'openai-realtime-transcription', 'deepgram-live', 'elevenlabs-speech-to-text'],
   tts: ['openai-speech', 'elevenlabs-stream-input'],
 } as const;
 export type VoiceProtocol = typeof voiceProtocols[VoiceKind][number];
@@ -21,7 +21,7 @@ export interface VoiceConfig {
   protocol: VoiceProtocol;
   location: VoiceLocation;
   base_path: string;
-  auth_style: 'none' | 'bearer' | 'header' | 'query';
+  auth_style: 'none' | 'bearer' | 'header' | 'query' | 'token';
   auth_name: string;
   headers: VoiceHeader[];
   tls_verify: boolean;

@@ -1165,7 +1165,7 @@ export class CallManager {
             typeof event.text === 'string') {
           const snapshot = event.stage === 'snapshot';
           let raw = event.text;
-          if (!snapshot) {
+          if (!snapshot && event.stage !== 'replacement') {
             // Native STT sends deltas, not replacements. Keep whitespace at
             // the join and filter the whole hypothesis, including split echo.
             const prior = speech.nativeHypothesis;

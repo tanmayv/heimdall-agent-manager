@@ -35,3 +35,19 @@ voice_elevenlabs_credentials_must_not_be_stored_in_public_config :: proc(t: ^tes
 	provider.extra_json = `{"voice_settings":{"stability":0.5}}`
 	testing.expect(t, normalize_provider(&provider).code == .None)
 }
+
+@(test)
+voice_deepgram_accepts_sealed_token_or_local_no_auth_but_not_public_credentials :: proc(t: ^testing.T) {
+	provider := provider_defaults()
+	provider.name, provider.kind, provider.protocol = "Live STT", "stt", c.VOICE_STT_DEEPGRAM
+	provider.auth_style = "token"
+	provider.location = {kind = "url", url = "https://api.deepgram.com", run_from_bridge_id = "bridge"}
+	testing.expect(t, normalize_provider(&provider).code == .None)
+	provider.headers = []c.Voice_Header{{name = "authorization", value = "Token fixture"}}
+	testing.expect(t, normalize_provider(&provider).code == .Validation_Failed)
+	provider.headers = nil
+	provider.auth_style = "none"
+	testing.expect(t, normalize_provider(&provider).code == .None)
+	provider.kind = "tts"
+	testing.expect(t, normalize_provider(&provider).code == .Validation_Failed)
+}

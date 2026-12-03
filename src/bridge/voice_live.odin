@@ -250,7 +250,7 @@ bridge_voice_provider :: proc(command: c.Voice_Test_Command) -> (p: speech.Provi
 
 bridge_voice_codec :: proc(stt: c.Voice_Test_Command, browser_ogg_opus := false) -> string {
 	if !browser_ogg_opus do return "pcm16"
-	if stt.config.protocol == "openai-realtime-transcription" do return "pcm16"
+	if c.voice_realtime_stt_protocol(stt.config.protocol) do return "pcm16"
 	loc := stt.config.location
 	if loc.kind == "app" || (loc.kind == "bridge" && (loc.host == "" || loc.host == "localhost" ||
 		loc.host == "::1" || strings.has_prefix(loc.host, "127."))) { return "pcm16" }
@@ -354,7 +354,7 @@ bridge_voice_stt_start :: proc(entry: ^Bridge_Voice_Attachment, id: string) {
 		return
 	}
 	entry.utterance = strings.clone(id)
-	if command.config.protocol == "openai-realtime-transcription" && !entry.stt.connected {
+	if c.voice_realtime_stt_protocol(command.config.protocol) && !entry.stt.connected {
 		p, err := bridge_voice_provider(command)
 		if err != "" { bridge_voice_stt_error(entry, err); bridge_voice_stt_reset(entry, true); return }
 		_ = bridge_voice_control(entry, {type = "meter.stt"})
@@ -549,9 +549,11 @@ bridge_voice_stt_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		}
 		if ev.final && entry.waiting {
 			bridge_voice_final(entry, ev.text, "")
-			bridge_voice_stt_reset(entry, false)
-		} else if !ev.final && ev.text != "" && entry.utterance != "" && len(ev.text) <= BRIDGE_VOICE_TRANSCRIPT_CAP {
-			_ = bridge_voice_control(entry, {type = "transcript.partial", utterance_id = entry.utterance, text = ev.text})
+			bridge_voice_stt_reset(entry, entry.stt.deepgram)
+			if !entry.stt.connected do break
+		} else if !ev.final && (ev.text != "" || ev.replacement) && entry.utterance != "" && len(ev.text) <= BRIDGE_VOICE_TRANSCRIPT_CAP {
+			_ = bridge_voice_control(entry, {type = "transcript.partial", stage = "replacement" if ev.replacement else "",
+				utterance_id = entry.utterance, text = ev.text})
 		}
 		if !more do break
 	}
