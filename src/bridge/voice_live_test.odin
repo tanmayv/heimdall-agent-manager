@@ -157,6 +157,34 @@ voice_bridge_tts_turn_end_follows_existing_segment_markers :: proc(t: ^testing.T
 }
 
 @(test)
+voice_bridge_playback_transport_failure_emits_a_tts_error_and_finishes_the_turn :: proc(t: ^testing.T) {
+	entry := Bridge_Voice_Attachment{id = "call", turn = strings.clone("reply"), turn_seq = 1,
+		turn_final = true, tts_command = c.Voice_Test_Command{provider_id = "vp_tts_fixture"}}
+	defer {
+		bridge_voice_tts_destroy(&entry)
+		clear_voice_queue(&entry.outbound)
+		delete(entry.outbound)
+	}
+	// Model a completed synthesis job whose HTTP connection failed before audio
+	// arrived. Exercise the call relay, not just the error classification.
+	job := new(Bridge_Voice_TTS)
+	job.done, job.error = true, "connect failed"
+	job.worker = thread.create_and_start_with_data(nil, proc(_: rawptr) {})
+	if !testing.expect(t, job.worker != nil) {
+		bridge_voice_tts_free_job(job)
+		return
+	}
+	entry.jobs[0] = job
+	bridge_voice_tts_poll(&entry)
+
+	if !testing.expect_value(t, len(entry.outbound), 2) do return
+	testing.expect(t, strings.contains(entry.outbound[0], `"type":"error"`) &&
+		strings.contains(entry.outbound[0], `"error":"voice_tts_connection_failed"`) &&
+		!strings.contains(entry.outbound[0], "connect failed"))
+	testing.expect(t, strings.contains(entry.outbound[1], `"type":"tts.turn.end"`))
+}
+
+@(test)
 voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^testing.T) {
 	sync.mutex_guard(&bridge_test_config_mutex)
 	// The attachment and its workers pass heap-owned strings across threads,

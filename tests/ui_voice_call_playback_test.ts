@@ -104,6 +104,18 @@ test('call errors show a short reason without exposing provider detail', async t
   assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /sensitive request/);
 });
 
+test('reply playback connection errors do not say the delivered speech was lost', async t => {
+  const f = await fixture(t);
+  await f.say('Please read the result.');
+  f.observe('The job finished successfully.', ['speech_1'], { turnId: 'acp', revision: 1, final: true });
+  await setImmediate();
+  assert.ok(f.tts().length > 0);
+  f.control({ type: 'error', error: 'voice_tts_connection_failed' });
+  assert.equal(f.manager.snapshot().error?.text, 'Could not reach the reply playback service.');
+  assert.deepEqual(f.spoken, ['Please read the result.']);
+  assert.equal(f.manager.snapshot().active?.transcript?.state, 'sent');
+});
+
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
   const f = await fixture(t);
   f.acknowledge('spoken');
