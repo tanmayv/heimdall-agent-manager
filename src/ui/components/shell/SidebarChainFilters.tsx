@@ -47,7 +47,7 @@ type FilterProps = {
 
 function FilterFields({ query, onChange, onClose }: FilterProps) {
   const radioName = useId();
-  const projectList = useListProjectsQuery();
+  const projectList = useListProjectsQuery({ allPages: true });
   const projects: Project[] = projectList.currentData?.projects ?? [];
   const knownIds = new Set(projects.map(project => project.project_id));
   const choices = [

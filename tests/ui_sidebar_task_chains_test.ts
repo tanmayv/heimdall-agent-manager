@@ -24,6 +24,7 @@ const deferred = () => {
 async function fixture(run: (f: any) => Promise<void>, reply: (url: URL, init: any) => any) {
   const { JSDOM } = await import('jsdom');
   const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: 'http://localhost/#/home' });
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
   const names = ['window', 'document', 'HTMLElement', 'localStorage', 'navigator', 'fetch', 'IntersectionObserver', 'requestAnimationFrame', 'cancelAnimationFrame'];
   const prior = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   for (const name of ['window', 'document', 'HTMLElement', 'localStorage', 'navigator']) {
@@ -65,12 +66,18 @@ async function fixture(run: (f: any) => Promise<void>, reply: (url: URL, init: a
   const scrollRoot = dom.window.document.createElement('div');
   dom.window.document.body.append(scrollRoot);
   let props = { scrollRoot, active: true, currentPath: '/home', onNavigate: () => {}, userId: 'sidebar-test-owner' };
+  let palette: React.ReactNode;
   scrollRoot.append(dom.window.document.getElementById('root')!);
   const render = async (next = {}) => {
     props = { ...props, ...next };
     await act(async () => root.render(React.createElement(Provider, { store },
       React.createElement(AuthUserProvider, { value: { user_id: props.userId } },
-        React.createElement(SidebarTaskChains, props)))));
+        React.createElement(SidebarTaskChains, props), palette))));
+  };
+  const renderPalette = async (chainGroups: import('../src/ui/api/endpoints/tasks.ts').ChainProjectGroup[], onNavigate: (route: string) => void) => {
+    const { CommandPalette } = await import('../src/ui/components/ui/patterns/CommandPalette.tsx');
+    palette = React.createElement(CommandPalette, { open: true, onClose: () => {}, onNavigate, chainGroups, actions: [] });
+    await render();
   };
   const wait = async (predicate: () => boolean) => {
     for (let i = 0; i < 100; i++) {
@@ -97,7 +104,7 @@ async function fixture(run: (f: any) => Promise<void>, reply: (url: URL, init: a
     target.click();
   });
   const click = async (id: string) => { await act(async () => (doc.querySelector(`[data-debug-id="${id}"]`) as any).click()); };
-  try { await run({ dom, doc, store, act, render, wait, rows, observer, fire, click, requests, scrollRoot, button, press, choose }); }
+  try { await run({ dom, doc, store, act, render, wait, rows, observer, fire, click, requests, scrollRoot, button, press, choose, renderPalette }); }
   finally {
     await act(async () => { root.unmount(); store.dispatch(heimdallApi.util.resetApiState()); });
     dom.window.close();
@@ -358,11 +365,80 @@ test('preferences survive an account round-trip, reset, and discard old-scope pa
     assert.deepEqual(JSON.parse(f.dom.window.localStorage.getItem('sidebar-chain-preferences:sidebar-test-owner')),
       { mode: 'none', filters: [], projects: [] });
   }, (url, init) => {
-    if (url.pathname.endsWith('/projects')) return json({ data: [{ project_id: 'proj_client', name: 'Client Platform' }] });
+    if (url.pathname.endsWith('/projects')) return json({
+      data: [{ project_id: 'proj_client', name: 'Client Platform' }],
+      page: { has_more: false, next_cursor: null },
+    });
     if (url.searchParams.has('cursor')) { oldSignal = init.signal; return pending.promise; }
     if (url.searchParams.get('group_by') === 'pending') {
       return json({ data: [group([chain('pending')], null, 'pending', 'With pending work')] });
     }
     return page([chain('default')], 'old-cursor');
+  });
+});
+
+test('project filters can select a project beyond the first page', async () => {
+  const cursor = 'projects/page+2';
+  const projects = Array.from({ length: 50 }, (_, i) => ({ project_id: 'project_' + i, name: 'Project ' + i }));
+  const target = { project_id: 'project_50', name: 'Project 51 on page two' };
+  const path = '/api/v1/projects';
+  await fixture(async f => {
+    await f.render();
+    await f.press('Group and filter chains');
+    await f.wait(() => Array.from(f.doc.querySelectorAll('label')).some((label: any) => label.textContent.includes(target.name)));
+    const projectRequests = f.requests.filter((url: URL) => url.pathname === path);
+    assert.deepEqual(projectRequests.map((url: URL) => url.searchParams.get('cursor')), [null, cursor]);
+    await f.choose(target.name);
+    await f.wait(() => f.rows().includes('second-page-project-chain'));
+    const filteredRequest = f.requests.find((url: URL) => url.searchParams.get('project') === target.project_id);
+    assert.equal(filteredRequest?.searchParams.get('group_by'), 'none');
+  }, url => {
+    if (url.pathname === path) {
+      return url.searchParams.get('cursor') === cursor
+        ? json({ data: [target], page: { has_more: false, next_cursor: null } })
+        : json({ data: projects, page: { has_more: true, next_cursor: cursor } });
+    }
+    return url.searchParams.get('project') === target.project_id
+      ? page([chain('second-page-project-chain')])
+      : page([chain('unfiltered-chain')]);
+  });
+});
+
+test('an overlapping sidebar row keeps the palette preview coordinator and opens directly', async () => {
+  const preview = chain('overlap', {
+    title: 'Preview title', project_id: 'proj_ham', project_name: 'Heimdall',
+    coordinator_agent_instance_id: 'preview-coordinator',
+  });
+  await fixture(async f => {
+    const { fetchSidebarTaskChainGroups } = await import('../src/ui/api/endpoints/tasks.ts');
+    const { mergePaletteChainGroups } = await import('../src/ui/components/shell/paletteChainGroups.ts');
+    const previews = await fetchSidebarTaskChainGroups(new AbortController().signal);
+    let sidebar: import('../src/ui/api/endpoints/tasks.ts').ChainListItem[] = [];
+    await f.render({ onChainsChange: (loaded: typeof sidebar) => { sidebar = loaded; } });
+    await f.wait(() => sidebar.length === 1);
+    assert.equal(sidebar[0].coordinatorAgentInstanceId, '', 'the grouped reply never supplied a coordinator');
+    const groups = mergePaletteChainGroups(previews, sidebar);
+    const routes: string[] = [];
+    await f.renderPalette(groups, (route: string) => routes.push(route));
+    const option = Array.from(f.doc.querySelectorAll('[role=option]')).find(
+      (el: any) => el.textContent.includes('Current sidebar title'),
+    ) as HTMLElement | undefined;
+    assert.ok(option, 'the palette uses the grouped row title');
+    const countBeforeActivation = f.requests.length;
+    await f.act(async () => option.click());
+    assert.deepEqual(routes, ['/conversations/chain:overlap']);
+    assert.deepEqual(f.requests.slice(countBeforeActivation), [], 'no chain summary fetch on activation');
+  }, url => {
+    if (url.searchParams.has('group_by')) {
+      const { coordinator_agent_instance_id: _absent, ...row } = preview;
+      return page([{ ...row, title: 'Current sidebar title' }]);
+    }
+    if (url.pathname === '/api/v1/task-chains') {
+      return json({ data: [{ project_id: 'proj_ham', project_name: 'Heimdall', chains: [preview] }] });
+    }
+    if (url.pathname === '/api/v1/task-chains/overlap') {
+      return json({ data: { chain_id: 'overlap', coordinator_agent_instance_id: 'preview-coordinator' } });
+    }
+    return json({ data: {} });
   });
 });
