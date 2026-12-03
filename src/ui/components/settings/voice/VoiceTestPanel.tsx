@@ -113,7 +113,8 @@ export function VoiceTestPanel({ providers, profile, onProbe }: {
       let synthesisText = text.trim();
       if (op !== 'tts') {
         let source = clip ?? await getVoiceSample(abort.signal);
-        if (stt.find(provider => provider.id === sttId)?.config.protocol === 'deepgram-live') {
+        const protocol = stt.find(provider => provider.id === sttId)?.config.protocol;
+        if (protocol === 'deepgram-live' || protocol === 'elevenlabs-realtime-stt') {
           source = await linear16VoiceTest(source);
         }
         abort.signal.throwIfAborted();

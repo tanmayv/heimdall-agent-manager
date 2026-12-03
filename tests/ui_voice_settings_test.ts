@@ -480,45 +480,144 @@ uiTest('save ElevenLabs credentials with no model or voice ID and return to the 
   assert.equal(persisted.data.providers[0].secret_version, binding.version);
 });
 
-uiTest('save a Deepgram provider with sealed Token auth and send PCM from Test STT', async t => {
-  const ui = await setup(t);
-  const key = 'fixture-deepgram-key-only';
-  await ui.click('voice-provider-add');
-  await ui.fill('voice-provider-name', 'Live transcription');
-  await ui.fill('voice-provider-protocol', 'deepgram-live');
-  assert.equal(ui.control('voice-provider-auth-style').value, 'token');
-  assert.equal(ui.control('voice-provider-base-path').value, '/v1');
-  assert.equal(ui.control('voice-location-url').value, 'https://api.deepgram.com');
-  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
-  await ui.fill('voice-provider-api-key', key);
-  await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
-  const saved = ui.expectSave('POST', '/voice/providers');
-  assert.equal(saved.protocol, 'deepgram-live');
-  assert.equal(saved.auth_style, 'token');
-  const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
-  assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
-  assert.ok(ui.requests.every(request => !request.body.includes(key)));
+for (const change of [
+  { from: 'deepgram-live', to: 'elevenlabs-realtime-stt', url: 'https://api.elevenlabs.io', authStyle: 'header', authName: 'xi-api-key' },
+  { from: 'elevenlabs-realtime-stt', to: 'deepgram-live', url: 'https://api.deepgram.com', authStyle: 'token', authName: '' },
+  { from: 'deepgram-live', to: 'elevenlabs-realtime-stt', url: 'https://custom.example.test/stt', authStyle: 'header',
+    authName: 'xi-api-key', custom: true },
+]) {
+  uiTest(`switching from ${change.from} to ${change.to} saves a safe host and auth pairing${change.custom ? ' with a custom location' : ''}`, async t => {
+    const ui = await setup(t);
+    const key = 'fixture-switched-live-key';
+    await ui.click('voice-provider-add');
+    await ui.fill('voice-provider-name', 'Switched live transcription');
+    await ui.fill('voice-provider-protocol', change.from);
+    await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+    if (change.custom) await ui.fill('voice-location-url', change.url);
+    await ui.fill('voice-provider-api-key', 'fixture-previous-vendor-key');
+    await ui.fill('voice-provider-protocol', change.to);
+    assert.equal(ui.control('voice-provider-api-key').value, '');
+    await ui.fill('voice-provider-api-key', key);
+    await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
+    const saved = ui.expectSave('POST', '/voice/providers');
+    assert.equal(saved.protocol, change.to);
+    assert.equal(saved.location.url, change.url);
+    assert.equal(saved.location.run_from_bridge_id, voiceFixtureBridge);
+    assert.equal(saved.auth_style, change.authStyle);
+    assert.equal(saved.auth_name, change.authName);
+    assert.equal(saved.model, change.to === 'elevenlabs-realtime-stt' ? 'scribe_v2_realtime' : '');
+    const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+    assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+    assert.ok(ui.requests.every(request => !request.body.includes(key)));
+  });
+}
 
-  // The DOM fixture has no audio decoder. Keep the conversion and actual
-  // request path real, substituting only the browser's decoded audio.
-  Object.defineProperty(globalThis, 'OfflineAudioContext', { configurable: true, value: class {
-    constructor(channels: number, _frames: number, rate: number) {
-      assert.equal(channels, 1);
-      assert.equal(rate, 16000);
+for (const replacing of [false, true]) {
+  uiTest(`switching vendor draft credentials clears old secret headers when ${replacing ? 'replacing credentials' : 'adding a provider'}`, async t => {
+    const ui = await setup(t);
+    const path = '/api/v1/voice/providers/vp_added_1/secrets';
+    const priorHeader = 'fixture-old-draft-secret-header';
+    const nextHeader = 'fixture-new-draft-secret-header';
+    await ui.click('voice-provider-add');
+    await ui.fill('voice-provider-name', 'Switch custom header');
+    await ui.fill('voice-provider-protocol', 'deepgram-live');
+    await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+    await ui.click('voice-header-add');
+    await ui.fill('voice-header-0-name', 'X-Speech-Token');
+    await ui.click('voice-header-0-secret');
+    await ui.click('voice-header-add');
+    await ui.fill('voice-header-1-name', 'X-Region');
+    await ui.fill('voice-header-1-value', 'fixture-region');
+    if (replacing) {
+      await ui.fill('voice-provider-api-key', 'fixture-stored-deepgram-key');
+      await ui.fill('voice-header-0-value', 'fixture-stored-deepgram-header');
+      await ui.click('voice-provider-save', ui.whenRequest('PUT', path));
+      await ui.click('voice-provider-edit-vp_added_1');
+      await ui.click('voice-provider-replace-credentials');
     }
-    async decodeAudioData(input: ArrayBuffer) {
-      assert.deepEqual(new Uint8Array(input), sample);
-      return { length: 2, numberOfChannels: 1, getChannelData: () => Float32Array.of(-0.5, 0.5) };
-    }
-  } });
-  t.after(() => Reflect.deleteProperty(globalThis, 'OfflineAudioContext'));
-  const path = '/voice/providers/vp_added_1/test';
-  await ui.click('voice-test-stt', ui.whenRequest('POST', '/api/v1' + path));
-  const sent = ui.expectSave('POST', path);
-  assert.equal(sent.op, 'stt');
-  const wav = Buffer.from(sent.audio_b64, 'base64');
-  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
-  assert.equal(wav.readUInt32LE(24), 16000);
-  assert.equal(wav.readInt16LE(44), -16384);
-  assert.equal(wav.readInt16LE(46), 16384);
+    await ui.fill('voice-header-0-value', priorHeader);
+    await ui.fill('voice-provider-protocol', 'elevenlabs-realtime-stt');
+    assert.equal(ui.control('voice-header-0-value').value, '');
+    assert.equal(ui.control('voice-header-1-value').value, 'fixture-region');
+    await ui.fill('voice-provider-api-key', 'fixture-new-scribe-key');
+    await ui.click('voice-provider-save');
+    assert.match(ui.content('voice-provider-editor'), /Enter every secret header value/);
+    assert.equal(ui.requests.filter(request => request.method === 'PUT' && request.path === path).length, replacing ? 1 : 0);
+    await ui.fill('voice-header-0-value', nextHeader);
+    await ui.click('voice-provider-save', ui.whenRequest('PUT', path, replacing ? 2 : 1));
+    const saved = ui.expectSave(replacing ? 'PUT' : 'POST', replacing ? '/voice/providers/vp_added_1' : '/voice/providers');
+    assert.equal(saved.location.url, 'https://api.elevenlabs.io');
+    assert.deepEqual(saved.headers, [
+      { name: 'X-Speech-Token', value: '', secret: true }, { name: 'X-Region', value: 'fixture-region', secret: false },
+    ]);
+    const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+    assert.deepEqual(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body, {
+      api_key: 'fixture-new-scribe-key', secret_headers: [{ name: 'X-Speech-Token', value: nextHeader }],
+    });
+    assert.ok(ui.requests.every(request => !request.body.includes(priorHeader) && !request.body.includes(nextHeader)));
+  });
+}
+
+uiTest('switching realtime to batch Scribe saves a batch model', async t => {
+  const ui = await setup(t);
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'Batch transcription');
+  await ui.fill('voice-provider-protocol', 'elevenlabs-realtime-stt');
+  assert.equal(ui.control('voice-provider-model').value, 'scribe_v2_realtime');
+  await ui.fill('voice-provider-protocol', 'elevenlabs-speech-to-text');
+  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  await ui.click('voice-provider-save');
+  const saved = ui.expectSave('POST', '/voice/providers');
+  assert.equal(saved.protocol, 'elevenlabs-speech-to-text');
+  assert.equal(saved.model, 'scribe_v2');
 });
+
+for (const live of [
+  { protocol: 'deepgram-live', label: 'Deepgram', authStyle: 'token', authName: '', url: 'https://api.deepgram.com', model: '' },
+  { protocol: 'elevenlabs-realtime-stt', label: 'ElevenLabs realtime', authStyle: 'header', authName: 'xi-api-key', url: 'https://api.elevenlabs.io', model: 'scribe_v2_realtime' },
+]) {
+  uiTest(`save a ${live.label} provider with sealed auth and send PCM from Test STT`, async t => {
+    const ui = await setup(t);
+    const key = 'fixture-live-key-only';
+    await ui.click('voice-provider-add');
+    await ui.fill('voice-provider-name', 'Live transcription');
+    await ui.fill('voice-provider-protocol', live.protocol);
+    assert.equal(ui.control('voice-provider-auth-style').value, live.authStyle);
+    assert.equal(ui.control('voice-provider-base-path').value, '/v1');
+    assert.equal(ui.control('voice-location-url').value, live.url);
+    await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+    await ui.fill('voice-provider-api-key', key);
+    await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
+    const saved = ui.expectSave('POST', '/voice/providers');
+    assert.equal(saved.protocol, live.protocol);
+    assert.equal(saved.auth_style, live.authStyle);
+    assert.equal(saved.auth_name, live.authName);
+    assert.equal(saved.model, live.model);
+    const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+    assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+    assert.ok(ui.requests.every(request => !request.body.includes(key)));
+
+    // The DOM fixture has no audio decoder. Keep the conversion and actual
+    // request path real, substituting only the browser's decoded audio.
+    Object.defineProperty(globalThis, 'OfflineAudioContext', { configurable: true, value: class {
+      constructor(channels: number, _frames: number, rate: number) {
+        assert.equal(channels, 1);
+        assert.equal(rate, 16000);
+      }
+      async decodeAudioData(input: ArrayBuffer) {
+        assert.deepEqual(new Uint8Array(input), sample);
+        return { length: 2, numberOfChannels: 1, getChannelData: () => Float32Array.of(-0.5, 0.5) };
+      }
+    } });
+    t.after(() => Reflect.deleteProperty(globalThis, 'OfflineAudioContext'));
+    const path = '/voice/providers/vp_added_1/test';
+    await ui.click('voice-test-stt', ui.whenRequest('POST', '/api/v1' + path));
+    const sent = ui.expectSave('POST', path);
+    assert.equal(sent.op, 'stt');
+    const wav = Buffer.from(sent.audio_b64, 'base64');
+    assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+    assert.equal(wav.readUInt32LE(24), 16000);
+    assert.equal(wav.readInt16LE(44), -16384);
+    assert.equal(wav.readInt16LE(46), 16384);
+  });
+}

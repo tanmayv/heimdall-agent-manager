@@ -44,7 +44,7 @@ speech_deepgram_rejects_incomplete_wav_chunks_before_dial :: proc(t: ^testing.T)
 		"RIFF\x0e\x00\x00\x00WAVEfmt \x02\x00\x00\x00\x01\x00", // Too short for fmt fields.
 	}
 	for clip in cases {
-		_, _, err := deepgram_test_clip({}, transmute([]byte)clip)
+		_, _, err := realtime_test_linear16_clip({}, transmute([]byte)clip)
 		testing.expect_value(t, err, Speech_Error("voice_invalid_audio"))
 	}
 }
@@ -66,7 +66,7 @@ speech_deepgram_rejects_non_mono_or_non_linear16_wav_before_dial :: proc(t: ^tes
 		}
 		format, _ := audio_info(clip[:])
 		testing.expect_value(t, format, Audio_Format.WAV)
-		_, _, err := deepgram_test_clip({}, clip[:])
+		_, _, err := realtime_test_linear16_clip({}, clip[:])
 		testing.expect_value(t, err, Speech_Error("voice_invalid_audio"))
 	}
 }

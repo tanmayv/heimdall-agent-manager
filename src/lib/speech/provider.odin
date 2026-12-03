@@ -97,7 +97,8 @@ health :: proc(p: Provider, cancel: ^bool = nil, filter_kind := false) -> (statu
 	if re != "" do return 0, nil, re
 	req.max_response_bytes = 1024*1024
 	scribe := p.config.protocol == c.VOICE_STT_ELEVENLABS
-	elevenlabs := scribe || p.config.protocol == "elevenlabs-stream-input"
+	scribe_realtime := p.config.protocol == c.VOICE_STT_ELEVENLABS_REALTIME
+	elevenlabs := scribe || scribe_realtime || p.config.protocol == "elevenlabs-stream-input"
 	listing: json.Value
 	meta, err_http := httpc.send_json(req, &listing, context.temp_allocator)
 	if e := result_error(meta.status, err_http); e != "" do return meta.status, nil, e
@@ -117,6 +118,11 @@ health :: proc(p: Provider, cancel: ^bool = nil, filter_kind := false) -> (statu
 		models := make([]c.Voice_Test_Model, 3, context.temp_allocator)
 		models[0].id, models[1].id = "scribe_v2", "scribe_v3"
 		models[2].id = "scribe_v2_medical"
+		return meta.status, models, ""
+	}
+	if scribe_realtime {
+		models := make([]c.Voice_Test_Model, 2, context.temp_allocator)
+		models[0].id, models[1].id = c.VOICE_ELEVENLABS_REALTIME_MODEL, "scribe_v3_live"
 		return meta.status, models, ""
 	}
 	// Forward only bounded identifiers, never the engine's raw JSON.

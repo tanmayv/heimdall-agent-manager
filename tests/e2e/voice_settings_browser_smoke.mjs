@@ -123,6 +123,14 @@ try {
     await capture('voice-provider-protocol', 'elevenlabs', 'center');
     await respondToDiscard(page, true, () => byId(page, 'voice-provider-editor-close').click());
     await byId(page, 'voice-provider-editor').waitFor({ state: 'detached' });
+    await byId(page, 'voice-provider-add').click();
+    await byId(page, 'voice-provider-protocol').selectOption('elevenlabs-realtime-stt');
+    assert.equal(await byId(page, 'voice-provider-model').inputValue(), 'scribe_v2_realtime');
+    assert.equal(await byId(page, 'voice-provider-auth-name').inputValue(), 'xi-api-key');
+    assert.equal(await byId(page, 'voice-location-url').inputValue(), 'https://api.elevenlabs.io');
+    await capture('voice-provider-protocol', 'scribe-realtime', 'center');
+    await respondToDiscard(page, true, () => byId(page, 'voice-provider-editor-close').click());
+    await byId(page, 'voice-provider-editor').waitFor({ state: 'detached' });
   };
   const wide = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await locally(wide);

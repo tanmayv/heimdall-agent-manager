@@ -54,6 +54,9 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 		if p.auth_name != "" do return invalid("unexpected authentication name")
 	case: return invalid("invalid authentication style")
 	}
+	if p.protocol == c.VOICE_STT_ELEVENLABS_REALTIME && (p.auth_style != "header" || !strings.equal_fold(p.auth_name, "xi-api-key")) {
+		return invalid("ElevenLabs realtime requires xi-api-key header authentication")
+	}
 	if len(p.headers) > 32 do return invalid("too many headers")
 	for h, i in p.headers {
 		if !c.voice_header_name_valid(h.name) || !c.voice_field_clean(h.value, 4096) || h.secret && h.value != "" do return invalid("invalid header or unsealed secret")
@@ -84,7 +87,7 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 			if strings.equal_fold(name, "xi_api_key") do return invalid("credential fields must be sealed")
 		}
 	}
-	if p.protocol == c.VOICE_STT_ELEVENLABS {
+	if p.protocol == c.VOICE_STT_ELEVENLABS || p.protocol == c.VOICE_STT_ELEVENLABS_REALTIME {
 		for name in fields {
 			if strings.equal_fold(name, "xi_api_key") || strings.equal_fold(name, "xi-api-key") ||
 				strings.equal_fold(name, "api_key") || strings.equal_fold(name, "token") {

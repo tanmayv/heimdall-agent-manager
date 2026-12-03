@@ -38,7 +38,8 @@ voice_bridge_barge_in_cancels_live_and_prefetch_and_fences_late_text :: proc(t: 
 voice_bridge_codec_keeps_realtime_pcm_and_wraps_local_file_bytes :: proc(t: ^testing.T) {
 	cmd := c.Voice_Test_Command{}
 	cmd.config.location.kind = "url"
-	cmd.config.protocol = "openai-realtime-transcription"
+	cmd.config.protocol = c.VOICE_STT_ELEVENLABS_REALTIME
+	testing.expect_value(t, bridge_voice_codec(cmd, true), "pcm16")
 	cmd.config.protocol = c.VOICE_STT_DEEPGRAM
 	testing.expect_value(t, bridge_voice_codec(cmd, true), "pcm16")
 	cmd.config.protocol = "openai-realtime-transcription"

@@ -65,8 +65,8 @@ run_provider_test :: proc(p: Provider, command: c.Voice_Test_Command) -> c.Voice
 		out: Transcription
 		meter: Meter
 		err: Speech_Error
-		if p.config.protocol == c.VOICE_STT_DEEPGRAM {
-			out, meter, err = deepgram_test_clip(p, clip)
+		if p.config.protocol == c.VOICE_STT_DEEPGRAM || p.config.protocol == c.VOICE_STT_ELEVENLABS_REALTIME {
+			out, meter, err = realtime_test_linear16_clip(p, clip)
 		} else {
 			out, meter, err = transcribe(p, clip, max_seconds = c.VOICE_TEST_MAX_SECONDS)
 		}

@@ -4,9 +4,11 @@ import "core:strings"
 
 VOICE_STT_ELEVENLABS :: "elevenlabs-speech-to-text"
 VOICE_STT_DEEPGRAM :: "deepgram-live"
+VOICE_STT_ELEVENLABS_REALTIME :: "elevenlabs-realtime-stt"
+VOICE_ELEVENLABS_REALTIME_MODEL :: "scribe_v2_realtime"
 
 voice_realtime_stt_protocol :: proc(protocol: string) -> bool {
-	return protocol == "openai-realtime-transcription" || protocol == VOICE_STT_DEEPGRAM
+	return protocol == "openai-realtime-transcription" || protocol == VOICE_STT_DEEPGRAM || protocol == VOICE_STT_ELEVENLABS_REALTIME
 }
 
 voice_batch_stt_protocol :: proc(protocol: string) -> bool {
