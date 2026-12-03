@@ -3,6 +3,7 @@ package main
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:testing"
 
 @(test)
@@ -78,4 +79,91 @@ test_taskv2_submit_head_uses_worktree_ladder :: proc(t: ^testing.T) {
 		}
 	}
 	_ = os.remove_all(run_dir)
+}
+
+@(test)
+test_taskv2_creation_recovers_original_base_after_marker_failures :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	workdir := fmt.tprintf("%s/.heimdall/worktrees/task_r",f.path)
+	branch :: "heimdall/task_r"
+	bad_write :: proc(_: string, _: []byte) -> bool { return false }
+	post :: proc(_: Taskv2_Created_Work) -> bool { return true }
+	if !testing.expect(t,!taskv2_ensure_named_worktree(f.path,workdir,"dir_r","task_r",branch,"main",write_intent=bad_write,post=post)) do return
+	testing.expect(t,!bridge_taskv2_branch_exists(f.path,branch),"failed intent write cannot create a branch")
+	testing.expect(t,!bridge_taskv2_is_checkout_root(workdir))
+	// The file may already be durable when the writer reports a failure.
+	// Retrying after a destination move must use the saved intent, not fetch
+	// and install a different base.
+	late_failure :: proc(path: string, body: []byte) -> bool {
+		_ = taskv2_write_creation(path,body)
+		return false
+	}
+	testing.expect(t,!taskv2_ensure_named_worktree(f.path,workdir,"dir_r","task_r",branch,"main",write_intent=late_failure,post=post))
+	testing.expect(t,!bridge_taskv2_branch_exists(f.path,branch))
+	wd_fixture_edit(&f,"advanced","the destination moved")
+	testing.expect(t,wd_fixture_cmd(&f,"rev-parse","HEAD")!=base)
+	// A failed acknowledgement write after branch creation must also leave
+	// the same base available for an idempotent registration replay.
+	if !testing.expect(t,taskv2_ensure_named_worktree(f.path,workdir,"dir_r","task_r",branch,"main",post=post,write_ack=bad_write)) do return
+	work, path, prepared := taskv2_prepare_creation(f.path,workdir,"dir_r","task_r",branch,"main",write=bad_write)
+	if !testing.expect(t,prepared) do return
+	testing.expect_value(t,work.registration.base_sha,base)
+	testing.expect(t,!os.exists(fmt.tprintf("%s.registered",path)))
+	testing.expect(t,taskv2_ensure_named_worktree(f.path,workdir,"dir_r","task_r",branch,"main",post=post))
+	testing.expect(t,os.exists(fmt.tprintf("%s.registered",path)))
+	testing.expect_value(t,taskv2_checkpoint_base(workdir,branch),base)
+}
+
+@(test)
+test_taskv2_submit_enrichment_uses_creation_base_despite_later_peek :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	g:=WD_Git{run=wd_fixture_run,user=&f}
+	wd_fixture_edit(&f,"pre-task","already in the destination")
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	workdir := fmt.tprintf("%s/.heimdall/worktrees/task_s",f.path)
+	branch :: "heimdall/task_s"
+	post :: proc(_: Taskv2_Created_Work) -> bool { return true }
+	if !testing.expect(t,taskv2_ensure_named_worktree(f.path,workdir,"dir_s","task_s",branch,"main",post=post)) do return
+	wd_fixture_edit(&f,"shared-only","not part of the task")
+	commit :: proc(t: ^testing.T, g: WD_Git, path, name: string) -> string {
+		testing.expect(t,os.write_entire_file_from_string(fmt.tprintf("%s/%s",path,name),name)==nil)
+		_, added:=wd_git_call(g,path,{"add","--",name})
+		_, saved:=wd_git_call(g,path,{"commit","-m",name})
+		testing.expect(t,added==0 && saved==0)
+		return taskv2_read_commit(g,path,"HEAD")
+	}
+	first := commit(t,g,workdir,"task-first.txt")
+	peek_params := strings.concatenate({`{"cwd":"`,workdir,`"}`},context.temp_allocator)
+	peek := bridge_taskv2_enrich_lease_params("agent.lease.next",peek_params,{agent_instance_id="test_wd3_submit"})
+	defer delete(peek)
+	testing.expect(t,strings.contains(peek,first))
+	head := commit(t,g,workdir,"task-second.txt")
+	testing.expect(t,head!=first && first!=base && head!=wd_fixture_cmd(&f,"rev-parse","HEAD"))
+	params := strings.concatenate({`{"placement_workdir":"`,workdir,`","cwd":"`,f.path,`"}`},context.temp_allocator)
+	enriched := bridge_taskv2_enrich_lease_params("agent.lease.submit",params,{agent_instance_id="test_wd3_submit"})
+	defer delete(enriched)
+	testing.expect(t,strings.contains(enriched,head))
+	testing.expect(t,strings.contains(enriched,"task-first.txt") && strings.contains(enriched,"task-second.txt"),enriched)
+	testing.expect(t,!strings.contains(enriched,"shared-only") && !strings.contains(enriched,"pre-task"),enriched)
+	override := strings.concatenate({params[:len(params)-1],`,"vcs_base":"`,first,`"}`},context.temp_allocator)
+	narrow := bridge_taskv2_enrich_lease_params("agent.lease.submit",override,{agent_instance_id="test_wd3_submit"})
+	defer delete(narrow)
+	testing.expect(t,!strings.contains(narrow,"task-first.txt") && strings.contains(narrow,"task-second.txt"),narrow)
+
+	// Legacy/manual registration can know the clone root even when the
+	// selected task branch is checked out in a linked worktree elsewhere.
+	testing.expect(t,os.remove(taskv2_creation_path(workdir,branch))==nil)
+	registered := strings.concatenate({
+		`{"registered_workdir":"`,f.path,`","registered_branch":"`,branch,
+		`","registered_base_sha":"`,base,`","cwd":"`,f.path,`"}`,
+	},context.temp_allocator)
+	manual := bridge_taskv2_enrich_lease_params("agent.lease.submit",registered,{agent_instance_id="test_wd3_submit"})
+	defer delete(manual)
+	testing.expect(t,strings.contains(manual,head) && strings.contains(manual,"task-first.txt"),manual)
+	testing.expect(t,strings.contains(manual,strings.concatenate({`"clone_path":"`,f.path,`"`},context.temp_allocator)),manual)
 }

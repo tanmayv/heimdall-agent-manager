@@ -28,34 +28,6 @@ import "core:sync"
 import jsonx "odin_test:lib/jsonx"
 import ws "odin_test:lib/ws"
 
-// Per-instance cached vcs_base captured on `agent.lease.next` so a subsequent
-// `agent.lease.submit` / `handoff` in a clean committed tree still reports
-// `git diff --numstat <vcs_base>..HEAD` in `vcs.files`.
-bridge_taskv2_vcs_base_mutex: sync.Mutex
-bridge_taskv2_vcs_base_by_instance: map[string]string
-
-bridge_taskv2_cache_vcs_base :: proc(instance_id, base: string) {
-	id := strings.trim_space(instance_id)
-	if id == "" || strings.trim_space(base) == "" do return
-	sync.mutex_lock(&bridge_taskv2_vcs_base_mutex)
-	defer sync.mutex_unlock(&bridge_taskv2_vcs_base_mutex)
-	if old, has := bridge_taskv2_vcs_base_by_instance[id]; has {
-		delete(old)
-		bridge_taskv2_vcs_base_by_instance[id] = strings.clone(base)
-	} else {
-		bridge_taskv2_vcs_base_by_instance[strings.clone(id)] = strings.clone(base)
-	}
-}
-
-bridge_taskv2_lookup_vcs_base :: proc(instance_id: string, allocator := context.temp_allocator) -> string {
-	id := strings.trim_space(instance_id)
-	if id == "" do return ""
-	sync.mutex_lock(&bridge_taskv2_vcs_base_mutex)
-	defer sync.mutex_unlock(&bridge_taskv2_vcs_base_mutex)
-	if v, has := bridge_taskv2_vcs_base_by_instance[id]; has do return strings.clone(v, allocator)
-	return ""
-}
-
 // bridge_taskv2_git_head returns HEAD's sha for `dir`, or ("", false) when the
 // directory is not a usable git repository (no repo, unborn branch, git missing).
 // The returned sha is an owned clone.
@@ -108,7 +80,8 @@ bridge_taskv2_git_files_json :: proc(dir, base: string) -> string {
 		out, run_ok := vcs_run([]string{"git", "-C", dir, "diff", "--numstat", revspec, "--"})
 		defer if len(out) > 0 do delete(out)
 		if run_ok {
-			for line in strings.split_lines_iterator(&out) {
+			iter := out
+			for line in strings.split_lines_iterator(&iter) {
 				parts := strings.fields(line, context.temp_allocator)
 				if len(parts) < 3 do continue
 				if !first do strings.write_byte(&b, ',')
@@ -135,7 +108,7 @@ bridge_taskv2_write_file_change :: proc(b: ^strings.Builder, path, status: strin
 
 // bridge_taskv2_vcs_object_json builds the `vcs` params object for submit /
 // handoff from already-computed pieces. Pure; `files_json` is spliced raw.
-bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: string, workdir := "", branch := "") -> string {
+bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: string, workdir := "", branch := "", clone_path := "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"kind\":\"git\",\"head\":\"")
 	bridge_local_write_json_string(&b, head)
@@ -147,6 +120,11 @@ bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: str
 		strings.write_string(&b, "\",\"branch\":\"")
 		bridge_local_write_json_string(&b, branch)
 		strings.write_byte(&b, '"')
+	}
+	if clone_path != "" {
+		strings.write_string(&b,",\"clone_path\":\"")
+		bridge_local_write_json_string(&b,clone_path)
+		strings.write_byte(&b,'"')
 	}
 	strings.write_string(&b, ",\"files\":")
 	strings.write_string(&b, files_json if strings.trim_space(files_json) != "" else "[]")
@@ -238,7 +216,7 @@ bridge_taskv2_submit_repo :: proc(params, shared_path: string, allow_cwd := true
 // no repository, relays `params` unchanged (always an owned clone).
 bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
 	// A coordinator assigning another instance cannot describe that instance's
-	// checkout using its own cwd or cached VCS base.
+	// checkout using its own cwd or VCS base.
 	if method == "agent.lease.claim" && !bridge_taskv2_claim_is_local(params, rec.agent_instance_id) do return strings.clone(params)
 	repo: string
 	if method == "agent.lease.submit" || method == "agent.lease.handoff" {
@@ -255,8 +233,6 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 
 	switch method {
 	case "agent.lease.next", "agent.lease.claim":
-		peek, _ := jsonx.extract_bool_literal(params, "peek", true)
-		if !peek do bridge_taskv2_cache_vcs_base(rec.agent_instance_id, head)
 		quoted := bridge_local_json_escaped(head)
 		defer delete(quoted)
 		raw := strings.concatenate({"\"", quoted, "\""})
@@ -264,20 +240,30 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 		return bridge_taskv2_params_inject(params, "vcs_base", raw)
 	case "agent.lease.submit", "agent.lease.handoff":
 		dirty, _ := bridge_taskv2_git_dirty(repo)
-		base := bridge_local_extract_json_string(params, "vcs_base", "", context.temp_allocator)
-		if strings.trim_space(base) == "" do base = bridge_taskv2_lookup_vcs_base(rec.agent_instance_id, context.temp_allocator)
-		files := bridge_taskv2_git_files_json(repo, base)
-		defer delete(files)
 		ref, _ := vcs_run({"git", "-C", repo, "symbolic-ref", "-q", "HEAD"})
 		defer delete(ref)
 		branch := strings.trim_prefix(strings.trim_space(ref), "refs/heads/")
+		reg_path := jsonx.extract_string(params,"registered_workdir","",true,context.temp_allocator)
+		reg_branch := jsonx.extract_string(params,"registered_branch","",true,context.temp_allocator)
+		reg_base := jsonx.extract_string(params,"registered_base_sha","",true,context.temp_allocator)
+		clone_path := ""
+		if strings.trim_prefix(reg_branch,"refs/heads/")==branch && bridge_taskv2_registered_root(reg_path,reg_branch)==repo {
+			clone_path=reg_path
+		}
+		base := bridge_local_extract_json_string(params,"vcs_base","",context.temp_allocator)
+		if strings.trim_space(base)=="" {
+			base=taskv2_checkpoint_base(repo,branch)
+			if base=="" && clone_path!="" && wd_sha(reg_base) do base=reg_base
+		}
+		files := bridge_taskv2_git_files_json(repo,base)
+		defer delete(files)
 		checkpoint_path := repo
 		// Preserve the placement's path spelling when Git canonicalizes a
 		// symlinked chain directory. The Hub matches its configured clone path.
 		if placed := jsonx.extract_string(params,"placement_workdir","",true,context.temp_allocator); placed != "" {
 			if canonical, found := bridge_os_real_path(placed); found && canonical == repo do checkpoint_path = placed
 		}
-		obj := bridge_taskv2_vcs_object_json(head, dirty, files, checkpoint_path, branch)
+		obj := bridge_taskv2_vcs_object_json(head, dirty, files, checkpoint_path, branch, clone_path)
 		defer delete(obj)
 		return bridge_taskv2_params_inject(params, "vcs", obj)
 	}
@@ -321,7 +307,7 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 				// The task's checkout must exist before the agent reads TASK.md
 				// and cds into it.
 				if !bridge_taskv2_ensure_pack_worktree(pack_obj) {
-					return bridge_local_response_error(request_id, "task_worktree_unavailable", "Could not create the task worktree from its destination; retry lease next")
+					return bridge_local_response_error(request_id, "task_worktree_unavailable", "Could not prepare or register the task worktree; retry lease next")
 				}
 				if strings.trim_space(run_dir) != "" {
 					if !bridge_taskv2_materialize_task_md(run_dir, pack_obj, pack_version = version) {
@@ -1084,29 +1070,28 @@ bridge_taskv2_branch_exists :: proc(repo, branch: string) -> bool {
 // creating the branch from the destination the first time. Idempotent: an
 // existing checkout (a retry, a review lease, a changes-requested round) is
 // left as is, so the task's work carries across attempts.
-bridge_taskv2_ensure_task_worktree :: proc(repo, workdir, branch: string, destination := "", created_base: ^Taskv2_Work_Base = nil) -> bool {
+bridge_taskv2_ensure_task_worktree :: proc(repo, workdir, branch: string, destination := "", recorded_base := "") -> bool {
 	if strings.trim_space(repo) == "" || strings.trim_space(workdir) == "" || strings.trim_space(branch) == "" do return false
 	if bridge_taskv2_is_checkout_root(workdir) do return true
 	bridge_taskv2_exclude_worktrees(repo)
 	if prune, pok := vcs_run([]string{"git", "-C", repo, "worktree", "prune"}); pok || len(prune) > 0 do delete(prune)
 	if slash := strings.last_index_byte(strings.trim_right(workdir, "/"), '/'); slash > 0 do _ = bridge_make_directory_all(workdir[:slash])
 	args: []string
-	base: Taskv2_Work_Base
 	if bridge_taskv2_branch_exists(repo, branch) {
 		args = []string{"git", "-C", repo, "worktree", "add", workdir, branch}
 	} else {
-		base = taskv2_select_work_base(WD_Git{run=wd_git_process}, repo, destination)
-		if base.sha == "" {
+		base := recorded_base
+		if base=="" do base=taskv2_select_work_base(WD_Git{run=wd_git_process}, repo, destination).sha
+		if base == "" {
 			fmt.eprintfln("taskv2: no usable destination base for worktree %s", workdir)
 			return false
 		}
-		args = []string{"git", "-C", repo, "worktree", "add", "-b", branch, workdir, base.sha}
+		args = []string{"git", "-C", repo, "worktree", "add", "-b", branch, workdir, base}
 	}
 	out, errs, ok := vcs_run_capture(args)
 	defer if len(out) > 0 do delete(out)
 	defer if len(errs) > 0 do delete(errs)
 	if !ok do fmt.eprintfln("taskv2: worktree add %s failed: %s", workdir, strings.trim_space(errs))
-	if ok && created_base != nil do created_base^ = base
 	return ok
 }
 
@@ -1129,9 +1114,31 @@ bridge_taskv2_ensure_pack_worktree :: proc(pack_json: string) -> bool {
 	destination := jsonx.extract_string(place, "destination_ref", "", true, context.temp_allocator)
 	directory := jsonx.extract_string(place, "directory_id", "", true, context.temp_allocator)
 	task := jsonx.extract_string(pack_json, "task_id", "", true, context.temp_allocator)
-	base: Taskv2_Work_Base
-	if !bridge_taskv2_ensure_task_worktree(repo, workdir, branch, destination, &base) do return false
-	taskv2_register_created_work(repo, workdir, directory, task, branch, base)
+	return taskv2_ensure_named_worktree(repo,workdir,directory,task,branch,destination)
+}
+
+taskv2_ensure_named_worktree :: proc(repo,workdir,directory,task,branch,destination: string,
+	write_intent: taskv2_write_creation_proc = taskv2_write_creation,
+	post: taskv2_send_creation_proc = taskv2_created_post,
+	write_ack: taskv2_write_creation_proc = taskv2_write_creation) -> bool {
+	if directory=="" || task=="" do return bridge_taskv2_ensure_task_worktree(repo,workdir,branch,destination)
+	work, path, prepared := taskv2_prepare_creation(repo,workdir,directory,task,branch,destination,write_intent)
+	if !prepared {
+		fmt.eprintfln("taskv2: could not persist worktree creation intent for %s",workdir)
+		return false
+	}
+	if !bridge_taskv2_ensure_task_worktree(repo,workdir,branch,destination,work.registration.base_sha) do return false
+	if work.task_id!="" {
+		ack := fmt.tprintf("%s.registered",path)
+		if !os.exists(ack) {
+			if !post(work) {
+				fmt.eprintfln("taskv2: registration pending for %s",workdir)
+				return false
+			}
+			// An ack write failure only causes a harmless idempotent repost.
+			_ = write_ack(ack,[]byte{1})
+		}
+	}
 	return true
 }
 

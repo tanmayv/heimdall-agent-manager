@@ -792,8 +792,8 @@ test_wd_CX_H16_H17_inventory_keyset_and_unchanged_at_two_scales :: proc(t: ^test
 		seed := fmt.tprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d)
 		 INSERT OR IGNORE INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
 		 SELECT printf('inv_%%04d',i),'chain_a','alice','Inventory','','' FROM n;
-		 INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
-		 SELECT t.task_id,c.clone_id,'dir_a','missing/ref','','',2,0,0,0
+		 INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
+		 SELECT t.task_id,c.clone_id,'dir_a','missing/ref','','',2,0,0,0,c.bridge_id
 		 FROM tasks t CROSS JOIN vcs_clones c WHERE t.task_id GLOB 'inv_*' AND c.bridge_id='bridge_a';`,scale)
 		if !testing.expect(t,exec(&f.conn,seed)) do return
 		trace: WD_Trace
@@ -881,14 +881,14 @@ test_wd_CX_H6_lifecycle_checkpoint_is_one_indexed_statement_per_stage :: proc(t:
 	wd_apply_ok(t,&f,wd_sample({row}))
 	testing.expect_value(t,wd_scalar(&f,"SELECT flags FROM task_work_refs"),i64(0))
 	testing.expect_value(t,wd_scalar(&f,"SELECT base_source FROM task_work_refs"),i64(2))
-	wd_explain(t,&f,WD_CHECKPOINT_REF,"SEARCH w USING PRIMARY KEY")
-	wd_explain(t,&f,WD_CHECKPOINT_DONE,"idx_work_checkpoints_stage",true)
+	wd_explain(t,&f,WD_CHECKPOINT_EXACT,"SEARCH w USING PRIMARY KEY")
+	wd_explain(t,&f,WD_CHECKPOINT_DONE,"idx_work_checkpoint_submission",true)
 	for scale in ([?]int{10,1000}) {
 		seed:=fmt.tprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d)
 			INSERT OR IGNORE INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
 			SELECT printf('noise_%%04d',i),'chain_a','alice','Noise','','' FROM n;
-			INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
-			SELECT t.task_id,w.clone_id,w.directory_id,w.branch,w.base_sha,w.head_sha,w.bucket,w.cause,w.flags,w.reported_at
+			INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
+			SELECT t.task_id,w.clone_id,w.directory_id,w.branch,w.base_sha,w.head_sha,w.bucket,w.cause,w.flags,w.reported_at,w.bridge_id
 			FROM tasks t JOIN task_work_refs w ON w.task_id='task_0000' WHERE t.task_id GLOB 'noise_*';`,scale)
 		if !testing.expect(t,exec(&f.conn,seed)) do return
 		u, ok, begin_err := iface.unit_of_work_begin(&f.factory)
@@ -897,7 +897,8 @@ test_wd_CX_H6_lifecycle_checkpoint_is_one_indexed_statement_per_stage :: proc(t:
 		for stage in ([?]string{"submit","done","lease_end"}) {
 			input := domain.Work_Checkpoint_Input{
 				owner="alice",task="task_0000",bridge="bridge_a",branch=created.branch,
-				head=WD_HEAD_B if stage=="submit" else "",stage=stage,at=1_800_000_000_000+i64(scale),
+				path="/repo/.heimdall/worktrees/task_0000" if stage=="submit" else "",
+				head=WD_HEAD_B if stage=="submit" else "",stage=stage,at=1_800_000_000_000,event_id=0 if stage=="lease_end" else i64(scale),
 			}
 			trace: WD_Trace
 			wd_trace(f.conn.db,1,wd_test_trace,&trace)
@@ -910,7 +911,7 @@ test_wd_CX_H6_lifecycle_checkpoint_is_one_indexed_statement_per_stage :: proc(t:
 		u={}
 		testing.expect(t,err.code==.None,err.message)
 	}
-	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints"),i64(6))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints"),i64(5))
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints WHERE stage IN ('submit','done') AND head_sha='" + WD_HEAD_B + "'"),i64(4))
 }
 
@@ -937,7 +938,16 @@ test_wd_lifecycle_migration_preserves_refs_and_inventory :: proc(t: ^testing.T) 
 	f: WD_Fixture
 	defer close(&f.conn)
 	if !wd_fixture(t,&f,stop_before="309_work_delivery_lease.sql") do return
-	wd_apply_ok(t,&f,wd_sample({wd_work()}))
+	old_data := exec(&f.conn,`
+		INSERT INTO vcs_repos(repo_id,owner_user_id,repo_key,provider) VALUES(31,'alice','https://example.org/work','git');
+		INSERT INTO vcs_clones(clone_id,repo_id,bridge_id,path) VALUES(31,31,'bridge_a','/repo');
+		INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
+		VALUES('task_0000',31,'dir_a','ticket/first','','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',4,0,0,1);
+		INSERT INTO task_work_state(task_id,owner_user_id,chain_id,bucket) VALUES('task_0000','alice','chain_a',4);
+		INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket)
+		VALUES('task_0000',31,'ticket/first','submit',100,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',4);
+	`)
+	if !testing.expect(t,old_data) do return
 	membership := wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE task='task_0000' AND removed=0")
 	testing.expect_value(t,membership,i64(1))
 	migrated, err := run_migrations(&f.conn)
@@ -945,6 +955,47 @@ test_wd_lifecycle_migration_preserves_refs_and_inventory :: proc(t: ^testing.T) 
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs WHERE task_id='task_0000' AND directory_id='dir_a' AND bucket=4 AND base_source=0"),i64(1))
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE task='task_0000' AND removed=0"),membership)
 	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints WHERE event_id=0 AND recorded_at=100000"),i64(1))
 	testing.expect(t,exec(&f.conn,"DELETE FROM task_work_refs WHERE task_id='task_0000'"))
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE task='task_0000' AND removed=1"),membership)
+}
+
+@(test)
+test_wd_CX_H6_checkpoint_vm_steps_are_bounded_on_the_same_task :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	target := wd_work()
+	target.branch="zz/target"
+	wd_apply_ok(t,&f,wd_sample({target}))
+	wd_explain(t,&f,WD_CHECKPOINT_EXACT,"SEARCH w USING PRIMARY KEY")
+	wd_explain(t,&f,WD_CHECKPOINT_BRIDGE,"idx_work_refs_task_bridge_branch")
+	baseline: [4]int
+	for scale in ([?]int{10,1000}) {
+		seed:=fmt.tprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d)
+			INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
+			SELECT 'task_0000',c.clone_id,'dir_a',printf('noise/%%04d',i),'','',2,0,0,0,c.bridge_id
+			FROM n CROSS JOIN vcs_clones c WHERE c.bridge_id='bridge_a';`,scale)
+		if !testing.expect(t,exec(&f.conn,seed)) do return
+		Test :: struct { sql: cstring, path, branch: string, changes: int }
+		for probe,i in ([?]Test{
+			{WD_CHECKPOINT_EXACT,"/repo","zz/target",1},
+			{WD_CHECKPOINT_EXACT,"/repo","zz/missing",0},
+			{WD_CHECKPOINT_CLONE,"/repo","",0},
+			{WD_CHECKPOINT_BRIDGE,"","",0},
+		}) {
+			args := [?]WD_Arg{"alice","task_0000","bridge_a",probe.path,probe.branch,"submit",i64(1000),"","",i64(scale*10+i+1)}
+			stmt, err:=wd_prepare(&f.conn,probe.sql,args[:])
+			if !testing.expect(t,err.code==.None,err.message) do return
+			rc, changes:=step_changes(f.conn.db,stmt)
+			vm:=int(sqlite3_stmt_status(stmt,SQLITE_STMTSTATUS_VM_STEP,0))
+			sqlite3_finalize(stmt)
+			testing.expect_value(t,rc,SQLITE_DONE)
+			testing.expect_value(t,changes,probe.changes)
+			if scale==10 do baseline[i]=vm
+			if scale==1000 do fmt.printfln("checkpoint probe %d VM steps at 10 / 1000 refs: %d / %d",i,baseline[i],vm)
+			testing.expectf(t,vm<=baseline[i]+8,"probe %d: %d VM steps at %d refs vs baseline %d",i,vm,scale,baseline[i])
+		}
+	}
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints WHERE recorded_at=1000"),i64(2))
 }

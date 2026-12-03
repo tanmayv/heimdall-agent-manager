@@ -87,18 +87,18 @@ WITH observed AS MATERIALIZED (
   LEFT JOIN task_work_state s ON s.task_id=t.task_id
   WHERE s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done'))
 )
-INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
-SELECT task_id,?4,?5,branch,base_sha,head_sha,bucket,cause,flags,unixepoch()
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
+SELECT task_id,?4,?5,branch,base_sha,head_sha,bucket,cause,flags,unixepoch(),(SELECT bridge_id FROM vcs_clones WHERE clone_id=?4)
 FROM observed WHERE true
 ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET
-  base_sha=CASE WHEN excluded.base_sha<>'' THEN excluded.base_sha ELSE task_work_refs.base_sha END,
+  base_sha=coalesce(nullif(task_work_refs.base_sha,''),excluded.base_sha),
   head_sha=excluded.head_sha,bucket=excluded.bucket,cause=excluded.cause,flags=excluded.flags,offline=0,
   reported_at=CASE WHEN
-    task_work_refs.reported_at=0 OR (task_work_refs.base_sha<>excluded.base_sha AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
+    task_work_refs.reported_at=0 OR (task_work_refs.base_sha='' AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
     OR task_work_refs.bucket<>excluded.bucket OR task_work_refs.cause<>excluded.cause OR task_work_refs.flags<>excluded.flags
     THEN excluded.reported_at ELSE task_work_refs.reported_at END
 WHERE task_work_refs.directory_id=excluded.directory_id AND (
-  task_work_refs.reported_at=0 OR (task_work_refs.base_sha<>excluded.base_sha AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
+  task_work_refs.reported_at=0 OR (task_work_refs.base_sha='' AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
   OR task_work_refs.bucket<>excluded.bucket OR task_work_refs.cause<>excluded.cause
   OR task_work_refs.flags<>excluded.flags OR task_work_refs.offline<>0)
 RETURNING task_id
@@ -271,8 +271,8 @@ JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=t.owner_user_id
 `
 
 WD_REGISTER :: `
-INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual,base_source)
-SELECT t.task_id,c.clone_id,d.directory_id,?5,?6,?7,2,0,CASE WHEN ?9=2 THEN 2 ELSE 0 END,0,?8,?9
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual,base_source,bridge_id)
+SELECT t.task_id,c.clone_id,d.directory_id,?5,?6,?7,2,0,CASE WHEN ?9=2 THEN 2 ELSE 0 END,0,?8,?9,c.bridge_id
 ` + WD_REGISTER_SCOPE + `
 LEFT JOIN task_work_state s ON s.task_id=t.task_id
 WHERE t.task_id=?3 AND t.owner_user_id=?1 AND d.bridge_id=?2

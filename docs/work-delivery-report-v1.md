@@ -224,8 +224,9 @@ uses the corresponding saved origin-tracking ref. If neither exists, it does
 not start from the shared checkout. A repository with no origin uses its
 named local destination. Existing task branches are not reset.
 
-The bridge registers the new ref through the separate bridge-authenticated
-registration route. `base_source` is permanent and is one of `origin_fetched`,
+The bridge saves immutable creation intent in the shared Git administration
+directory before creating the worktree, then registers the new ref through
+the separate bridge-authenticated route. A retry uses the same intent. `base_source` is permanent and is one of `origin_fetched`,
 `remote_tracking_fallback`, or `manual`. The scanner report retains its
 original wire fields and `stale_base_possible` remains a recoverable fetch
 indicator. For a checkout without a mapped chain directory, an agent can
@@ -236,6 +237,9 @@ This does not enroll the location as a chain directory.
 Submit and handoff prefer the task's placed worktree, then `--workdir`, then
 an unambiguous work ref registered for the task on this bridge, then the
 command's own Git toplevel. The shared launch checkout never supplies the
-head. If there is no usable worktree, the command can still be recorded and
-prints a warning. The Hub captures history at submit, done and work-claim
-release, without changing the existing merge-back operation.
+head. Committed-file diffs use the selected ref’s saved base or an explicit
+`--vcs-base`. If there is no usable worktree, the command can still be
+recorded and prints a warning. The Hub captures history at submit, done and
+work-claim release, without changing the existing merge-back operation.
+Done copies evidence from the accepted submission event only. If that event
+has no identified ref, Done does not borrow evidence from an earlier attempt.

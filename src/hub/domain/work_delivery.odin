@@ -154,5 +154,5 @@ Work_Inventory_Request :: struct {
 Work_Ref_Placement :: struct { path, branch, base_sha: string }
 Work_Checkpoint_Input :: struct {
 	owner, task, bridge, path, branch, head, stage: string,
-	at: i64,
+	at, event_id: i64,
 }

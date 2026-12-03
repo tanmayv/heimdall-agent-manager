@@ -1,9 +1,12 @@
 package main
 
 import "core:encoding/json"
+import "core:encoding/hex"
+import hash "core:crypto/hash"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import domain "odin_test:hub/domain"
 import httpc "odin_test:lib/httpc"
 import jsonx "odin_test:lib/jsonx"
@@ -63,28 +66,85 @@ taskv2_created_post :: proc(work: Taskv2_Created_Work) -> bool {
 	return err==.None && response.status==200
 }
 
-// The administrative Git directory is outside the worktree's tracked files.
-// Keep the immutable snapshot until the Hub acknowledges it so a repeated
-// wake can register the original base even after the branch has advanced.
-taskv2_register_created_work :: proc(repo, workdir, directory, task, branch: string, base: Taskv2_Work_Base) {
-	if directory=="" || task=="" do return
-	g := WD_Git{run=wd_git_process}
-	dir, status := wd_git_call(g,workdir,{"rev-parse","--absolute-git-dir"})
-	if status!=0 || strings.trim_space(dir)=="" do return
-	path := fmt.tprintf("%s/heimdall-pending-registration.json",strings.trim_space(dir))
-	if base.sha!="" {
-		identity, ok := taskv2_work_repo_identity(repo)
-		if !ok do return
-		work := Taskv2_Created_Work{task,{directory_id=directory,branch=branch,base_sha=base.sha,base_source=base.source,destination_ref=base.destination,repo=identity}}
-		body, err := json.marshal(work,allocator=context.temp_allocator)
-		if err!=nil || !bridge_retry_atomic_write(path,body) do return
-	}
-	raw, read_err := os.read_entire_file(path,context.temp_allocator)
-	if read_err!=nil do return
+// Store the immutable creation intent in the shared Git administration
+// directory, before creating any branch. A failed write cannot create an
+// unrecoverable checkout. Once saved, subsequent attempts reuse the same
+// OID and provenance even if origin advances.
+taskv2_creation_path :: proc(repo, branch: string) -> string {
+	if branch == "" do return ""
+	common, ok := wd_git_common_directory(WD_Git{run=wd_git_process},repo)
+	if !ok do return ""
+	digest: [32]byte
+	hash.hash_string_to_buffer(.SHA256,branch,digest[:])
+	key, _ := hex.encode(digest[:],context.temp_allocator)
+	return fmt.tprintf("%s/heimdall-work-bases/%s.json",common,key)
+}
+
+taskv2_read_creation :: proc(path: string) -> (Taskv2_Created_Work, bool) {
+	if path == "" do return {},false
+	raw, err := os.read_entire_file(path,context.temp_allocator)
+	if err!=nil do return {},false
 	work: Taskv2_Created_Work
 	if json.unmarshal(raw,&work,allocator=context.temp_allocator)!=nil ||
-	   work.task_id!=task || work.registration.directory_id!=directory || work.registration.branch!=branch {
-		return
+	   !wd_sha(work.registration.base_sha) {
+		return {},false
 	}
-	if taskv2_created_post(work) do _=os.remove(path)
+	return work,true
+}
+
+taskv2_write_creation :: proc(path: string, body: []byte) -> bool {
+	if split := strings.last_index_byte(path,'/'); split>0 {
+		if bridge_make_directory_all(path[:split])!=nil do return false
+	}
+	return bridge_retry_atomic_write(path,body)
+}
+
+taskv2_write_creation_proc :: #type proc(path: string, body: []byte) -> bool
+taskv2_send_creation_proc :: #type proc(work: Taskv2_Created_Work) -> bool
+taskv2_creation_mutex: sync.Mutex
+
+taskv2_prepare_creation :: proc(repo, workdir, directory, task, branch, destination: string,
+	write: taskv2_write_creation_proc = taskv2_write_creation) -> (Taskv2_Created_Work, string, bool) {
+	path := taskv2_creation_path(repo,branch)
+	if path=="" do return {},"",false
+	if work, recorded := taskv2_read_creation(path); recorded {
+		r := work.registration
+		if work.task_id!=task || r.directory_id!=directory || r.branch!=branch ||
+		   (destination!="" && destination!=r.destination_ref) {
+			return {},"",false
+		}
+		return work,path,true
+	}
+	// Legacy worktrees are not rewritten. For new work, there must be a
+	// usable and durably saved intent before either branch or checkout exists.
+	if os.exists(path) do return {},"",false
+	if bridge_taskv2_is_checkout_root(workdir) || bridge_taskv2_branch_exists(repo,branch) do return {},path,true
+	identity, known := taskv2_work_repo_identity(repo)
+	if !known do return {},"",false
+	base := taskv2_select_work_base(WD_Git{run=wd_git_process},repo,destination)
+	if base.sha=="" do return {},"",false
+	work := Taskv2_Created_Work{task,{directory_id=directory,branch=branch,base_sha=base.sha,base_source=base.source,destination_ref=base.destination,repo=identity}}
+	body, err := json.marshal(work,allocator=context.temp_allocator)
+	// Concurrent wakes must not replace the first persisted intent. Keep
+	// fetch outside the mutex and consult what won before installing.
+	sync.mutex_guard(&taskv2_creation_mutex)
+	if prior, recorded := taskv2_read_creation(path); recorded {
+		r := prior.registration
+		if prior.task_id!=task || r.directory_id!=directory || r.branch!=branch ||
+		   (destination!="" && destination!=r.destination_ref) {
+			return {},"",false
+		}
+		return prior,path,true
+	}
+	if os.exists(path) do return {},"",false
+	if err!=nil || !write(path,body) {
+		return {},"",false
+	}
+	return work,path,true
+}
+
+taskv2_checkpoint_base :: proc(repo, branch: string) -> string {
+	work, ok := taskv2_read_creation(taskv2_creation_path(repo,branch))
+	if ok && work.registration.branch==branch do return work.registration.base_sha
+	return ""
 }

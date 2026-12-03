@@ -1,5 +1,7 @@
 package sqlite
 
+import "core:fmt"
+import "core:strings"
 import domain "odin_test:hub/domain"
 
 WD_REGISTER_PATH_CLONE :: `
@@ -10,8 +12,8 @@ ON CONFLICT(bridge_id,path) DO NOTHING
 `
 
 WD_REGISTER_PATH :: `
-INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual,base_source)
-SELECT t.task_id,c.clone_id,NULL,?5,?6,'',2,0,0,0,1,0
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual,base_source,bridge_id)
+SELECT t.task_id,c.clone_id,NULL,?5,?6,'',2,0,0,0,1,0,c.bridge_id
 FROM tasks t
 JOIN vcs_clones c ON c.bridge_id=?2 AND c.path=?3
 JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=t.owner_user_id AND r.repo_key=?4 AND r.provider='git'
@@ -56,7 +58,7 @@ wd_register_path :: proc(conn: ^Conn, owner, bridge, task: string, r: domain.Wor
 WD_FIND_WORKTREE :: `
 SELECT c.path,w.branch,w.base_sha
 FROM tasks t
-JOIN task_work_refs w ON w.task_id=t.task_id
+JOIN task_work_refs w INDEXED BY idx_work_refs_task_bridge_manual ON w.task_id=t.task_id AND w.bridge_id=?3
 JOIN vcs_clones c ON c.clone_id=w.clone_id AND c.bridge_id=?3
 JOIN bridges b ON b.bridge_id=c.bridge_id AND b.owner_user_id=?1
 WHERE t.owner_user_id=?1 AND t.task_id=?2 AND w.manual=1
@@ -82,40 +84,49 @@ wd_find_worktree :: proc(ctx: rawptr, owner, task, bridge: string) -> (domain.Wo
 	return {},wd_error("could not resolve registered worktree")
 }
 
-// One statement, operating on the selected task and bridge's ref only.
-// Without a path (e.g. a process disappeared), capture the latest known ref
-// rather than probing Git. An explicit worktree head supersedes scanner lag.
-WD_CHECKPOINT_REF :: `
-WITH eligible AS MATERIALIZED (
-  SELECT w.task_id,w.clone_id,w.branch,w.head_sha,w.effective_bucket AS bucket
-  FROM tasks t
-  JOIN task_work_refs w ON w.task_id=t.task_id
-  JOIN vcs_clones c ON c.clone_id=w.clone_id AND c.bridge_id=?3
-  JOIN bridges b ON b.bridge_id=c.bridge_id AND b.owner_user_id=?1
-  LEFT JOIN task_chain_directories d ON d.directory_id=w.directory_id
-  WHERE t.task_id=?2 AND t.owner_user_id=?1
-  AND ((w.directory_id IS NULL AND (?4='' OR ?4=c.path))
-       OR (d.path=c.path AND d.bridge_id=?3 AND
-           (?4='' OR ?4=c.path OR ?4=rtrim(c.path,'/')||'/.heimdall/worktrees/'||t.task_id)))
-  AND (?5='' OR w.branch=?5 OR w.branch='refs/heads/'||?5)
+// Probe candidate identities using the clone key and the ref PK. Each
+// path/branch spelling contributes at most one row. Without either key, cap
+// the task/bridge index at two before touching the clone or directory tables.
+// An unresolved historical sibling is not proof that another copy is current.
+WD_CHECKPOINT_PROBE_CLONE :: `
+  SELECT w.* FROM vcs_clones c
+  CROSS JOIN task_work_refs w ON w.task_id=?2 AND w.clone_id=c.clone_id
+  WHERE c.bridge_id=?3 AND c.path IN (?4,?9)
+`
+WD_CHECKPOINT_PROBE_BRIDGE :: `
+  SELECT w.* FROM task_work_refs w INDEXED BY idx_work_refs_task_bridge_branch
+  WHERE w.task_id=?2 AND w.bridge_id=?3
+`
+WD_CHECKPOINT_BRANCH :: " AND w.branch IN (?5,'refs/heads/'||?5)"
+WD_CHECKPOINT_PREFIX :: "WITH eligible AS MATERIALIZED ("
+WD_CHECKPOINT_SUFFIX :: `
   LIMIT 2
 )
-INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket)
-SELECT task_id,clone_id,branch,?6,?7,coalesce(nullif(?8,''),head_sha),bucket
-FROM eligible WHERE (SELECT count(*) FROM eligible)=1
+INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket,event_id)
+SELECT candidate.task_id,candidate.clone_id,candidate.branch,?6,?7,coalesce(nullif(?8,''),candidate.head_sha),candidate.effective_bucket,?10
+FROM eligible candidate
+JOIN tasks t ON t.task_id=candidate.task_id AND t.owner_user_id=?1
+JOIN vcs_clones c ON c.clone_id=candidate.clone_id AND c.bridge_id=?3
+JOIN bridges b ON b.bridge_id=c.bridge_id AND b.owner_user_id=?1
+LEFT JOIN task_chain_directories d ON d.directory_id=candidate.directory_id
+WHERE (SELECT count(*) FROM eligible)=1
+  AND (candidate.directory_id IS NULL OR (d.path=c.path AND d.bridge_id=?3))
 ON CONFLICT DO NOTHING
 `
+WD_CHECKPOINT_EXACT :: WD_CHECKPOINT_PREFIX + WD_CHECKPOINT_PROBE_CLONE + WD_CHECKPOINT_BRANCH + WD_CHECKPOINT_SUFFIX
+WD_CHECKPOINT_CLONE :: WD_CHECKPOINT_PREFIX + WD_CHECKPOINT_PROBE_CLONE + WD_CHECKPOINT_SUFFIX
+WD_CHECKPOINT_BRANCH_ONLY :: WD_CHECKPOINT_PREFIX + WD_CHECKPOINT_PROBE_BRIDGE + WD_CHECKPOINT_BRANCH + WD_CHECKPOINT_SUFFIX
+WD_CHECKPOINT_BRIDGE :: WD_CHECKPOINT_PREFIX + WD_CHECKPOINT_PROBE_BRIDGE + WD_CHECKPOINT_SUFFIX
 
-// Done may be decided by a reviewer on a different bridge. Use the submit
-// checkpoint's provenance, not the review lease's placement.
+// Missing evidence for the approved event is intentionally missing history,
+// never evidence inherited from an earlier submission.
 WD_CHECKPOINT_DONE :: `
-INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket)
-SELECT p.task_id,p.clone_id,p.branch,'done',?3,p.head_sha,coalesce(w.effective_bucket,p.bucket)
+INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket,event_id)
+SELECT p.task_id,p.clone_id,p.branch,'done',?3,p.head_sha,coalesce(w.effective_bucket,p.bucket),p.event_id
 FROM task_work_checkpoints p
 JOIN tasks t ON t.task_id=p.task_id AND t.owner_user_id=?1
 LEFT JOIN task_work_refs w ON w.task_id=p.task_id AND w.clone_id=p.clone_id AND w.branch=p.branch
-WHERE p.task_id=?2 AND p.stage='submit'
-ORDER BY p.recorded_at DESC,p.clone_id,p.branch LIMIT 1
+WHERE p.task_id=?2 AND p.stage='submit' AND p.event_id=?4 AND p.event_id>0
 ON CONFLICT DO NOTHING
 `
 
@@ -123,9 +134,25 @@ wd_checkpoint :: proc(ctx: rawptr, input: domain.Work_Checkpoint_Input) -> domai
 	conn := (^Conn)(ctx)
 	if !outbox_uow_owns(conn) do return wd_error("work checkpoint requires a unit of work")
 	if input.stage == "done" {
-		_,err := wd_exec(conn,WD_CHECKPOINT_DONE,input.owner,input.task,input.at)
+		if input.event_id<=0 do return {}
+		_,err := wd_exec(conn,WD_CHECKPOINT_DONE,input.owner,input.task,input.at,input.event_id)
 		return err
 	}
-	_,err := wd_exec(conn,WD_CHECKPOINT_REF,input.owner,input.task,input.bridge,input.path,input.branch,input.stage,input.at,input.head)
+	branch := strings.trim_prefix(input.branch,"refs/heads/")
+	// The submit event may be valid even without a usable Git worktree.
+	// Only a head tied to an identified ref can become approved evidence.
+	if input.stage=="submit" && (input.head=="" || input.path=="" || branch=="") do return {}
+	alternate := ""
+	if branch==fmt.tprintf("heimdall/%s",input.task) {
+		suffix := fmt.tprintf("/.heimdall/worktrees/%s",input.task)
+		if strings.has_suffix(input.path,suffix) do alternate=strings.trim_suffix(input.path,suffix)
+	}
+	sql: cstring
+	if input.path!="" {
+		sql=WD_CHECKPOINT_EXACT if branch!="" else WD_CHECKPOINT_CLONE
+	} else {
+		sql=WD_CHECKPOINT_BRANCH_ONLY if branch!="" else WD_CHECKPOINT_BRIDGE
+	}
+	_,err := wd_exec(conn,sql,input.owner,input.task,input.bridge,input.path,branch,input.stage,input.at,input.head,alternate,input.event_id)
 	return err
 }

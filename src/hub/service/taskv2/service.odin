@@ -780,9 +780,12 @@ effect_tasks_changed :: proc(u: ^Uow, chain_id: domain.Task_Chain_ID, owner: dom
 // the task's cached projection. It returns the refolded task row (saved) and
 // its view. `tasks`/`deps` are the chain snapshot used for deps_done; pass nil
 // to have them loaded.
-record_event :: proc(svc: ^Service, u: ^Uow, task: domain.Task, actor: Actor, kind: string, payload_json: string, tasks: []domain.Task = nil, deps: []domain.Task_Dependency = nil) -> (domain.Task, Task_View, bool, domain.Domain_Error) {
-	if _, ok, err := append_event(svc.repo, svc.clock, task, actor, kind, payload_json); !ok {
-		return task, Task_View{}, false, err
+record_event :: proc(svc: ^Service, u: ^Uow, task: domain.Task, actor: Actor, kind: string, payload_json: string, tasks: []domain.Task = nil, deps: []domain.Task_Dependency = nil, submission_bridge := "", submission_vcs := "") -> (domain.Task, Task_View, bool, domain.Domain_Error) {
+	event, appended, append_err := append_event(svc.repo,svc.clock,task,actor,kind,payload_json)
+	if !appended do return task,Task_View{},false,append_err
+	if kind==EV_SUBMITTED && submission_bridge!="" {
+		err := work_checkpoint(svc,task.owner_user_id,task.task_id,submission_bridge,"submit",submission_vcs,event.event_id)
+		if err.code != .None do return task,Task_View{},false,err
 	}
 	uow_note_actor(u, actor)
 	// Any event can change whether the task awaits the user — including ones
@@ -846,7 +849,7 @@ refold_task :: proc(svc: ^Service, u: ^Uow, task: domain.Task, tasks: []domain.T
 	}
 	// Merge applicability is fixed at Done, before any later directory change.
 	if saved.state == .Done && task.state != .Done {
-		if derr := work_checkpoint(svc, saved.owner_user_id, saved.task_id, "", "done", ""); derr.code != .None do return task, view, false, derr
+		if derr := work_checkpoint(svc, saved.owner_user_id, saved.task_id, "", "done", "", view.submission_event_id); derr.code != .None do return task, view, false, derr
 		if serr := record_merge_snapshot(svc, saved); serr.code != .None do return task, view, false, serr
 	}
 	// Column-backed alerts: ready_unclaimed (ready_since) and blocked-on-human

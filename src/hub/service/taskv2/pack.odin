@@ -64,12 +64,13 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 		json_str(&placement_obj, "branch", branch)
 		if destination != "" do json_str(&placement_obj, "destination_ref", destination)
 	}
-	if workdir == "" && svc.work_delivery != nil && svc.work_delivery.find_worktree != nil && bridge_id != "" {
+	if svc.work_delivery != nil && svc.work_delivery.find_worktree != nil && bridge_id != "" {
 		repo := svc.work_delivery
 		ref, rerr := repo.find_worktree(repo.ctx, string(task.owner_user_id), string(task.task_id), bridge_id)
 		if rerr.code == .None && ref.path != "" {
 			json_str(&placement_obj, "registered_workdir", ref.path)
 			json_str(&placement_obj, "registered_branch", ref.branch)
+			json_str(&placement_obj, "registered_base_sha", ref.base_sha)
 		}
 	}
 	json_str(&placement_obj, "provider", provider)

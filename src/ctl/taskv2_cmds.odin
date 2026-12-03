@@ -524,6 +524,7 @@ ctl_lease_workdir_fields :: proc(args: []string, lease: Ctl_Lease_Peek, fields: 
 	if lease.registered_workdir != "" {
 		append(fields, json_kv("registered_workdir", lease.registered_workdir))
 		append(fields, json_kv("registered_branch", lease.registered_branch))
+		if lease.registered_base_sha != "" do append(fields,json_kv("registered_base_sha",lease.registered_base_sha))
 	}
 }
 
@@ -996,7 +997,7 @@ Ctl_Lease_Peek :: struct {
 	requires_user_approval: bool,
 	// placement.workdir (the task's own git worktree) when the hub names one,
 	// else placement.directory_path.
-	directory_path, workdir, registered_workdir, registered_branch: string,
+	directory_path, workdir, registered_workdir, registered_branch, registered_base_sha: string,
 }
 
 // ctl_lease_peek_parse reads a lease.next (or task.show) response. The
@@ -1028,6 +1029,7 @@ ctl_lease_peek_parse :: proc(response: string) -> (Ctl_Lease_Peek, bool) {
 		if path, has := pl["registered_workdir"].(json.String); has && out.registered_workdir == "" {
 			out.registered_workdir = string(path)
 			if branch, typed := pl["registered_branch"].(json.String); typed do out.registered_branch = string(branch)
+			if base, typed := pl["registered_base_sha"].(json.String); typed do out.registered_base_sha=string(base)
 		}
 	}
 	out: Ctl_Lease_Peek

@@ -549,12 +549,12 @@ test_lease_submit_passes_worktree_selection_inputs :: proc(t: ^testing.T) {
 	context.allocator=context.temp_allocator
 	lease, ok := ctl_lease_peek_parse(`{
 		"lease":{"lease_id":"lse_a","task_id":"task_a","placement":{"directory_path":"/shared"}},
-		"pack":{"placement":{"workdir":"/placed","registered_workdir":"/registered","registered_branch":"work"}}
+		"pack":{"placement":{"workdir":"/placed","registered_workdir":"/registered","registered_branch":"work","registered_base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
 	}`)
 	if !testing.expect(t,ok) do return
 	fields, built := ctl_v2_lease_submit_params({"--summary","ready","--workdir","/explicit"},cwd_override="/managed",peeked_lease_id=lease.lease_id,placement=lease)
 	if !testing.expect(t,built) do return
-	for want in ([?]string{`"placement_workdir":"/placed"`,`"workdir":"/explicit"`,`"registered_workdir":"/registered"`,`"registered_branch":"work"`,`"cwd":"/managed"`}) {
+	for want in ([?]string{`"placement_workdir":"/placed"`,`"workdir":"/explicit"`,`"registered_workdir":"/registered"`,`"registered_branch":"work"`,`"registered_base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"`,`"cwd":"/managed"`}) {
 		testing.expect(t,strings.contains(fields,want),want)
 	}
 	tokens := command_tokens({"ham-ctl","lease","submit","--workdir","/explicit","--summary","ready"})

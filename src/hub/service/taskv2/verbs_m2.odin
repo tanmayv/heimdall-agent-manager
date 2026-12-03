@@ -112,11 +112,7 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 		return {}, false, rerr
 	}
 	bridge := c.lease.bridge_id if c.lease.bridge_id != "" else c.inst.bridge_id
-	if derr := work_checkpoint(svc, c.task.owner_user_id, c.task.task_id, bridge, "submit", input.vcs_json); derr.code != .None {
-		_, _ = end_uow(svc, &u, false)
-		return {}, false, derr
-	}
-	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted", vcs=input.vcs_json)
+	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted", vcs=input.vcs_json, submission_bridge=bridge)
 	// With no agent verdict preceding user approval, submission itself opens
 	// the durable review request. The review gate opens it after agent reviews
 	// when those are required.

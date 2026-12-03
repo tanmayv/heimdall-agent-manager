@@ -964,7 +964,7 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 	if strings.has_prefix(strings.trim_space(d.pack_json), "{") {
 		if !bridge_taskv2_ensure_pack_worktree(d.pack_json) {
 			bridge_bootstrap_free_file_set(files)
-			return nil, Bridge_Bootstrap_Result{ok=false,stage="worktree",detail="could not create the task worktree from its destination"}
+			return nil, Bridge_Bootstrap_Result{ok=false,stage="worktree",detail="could not prepare or register the task worktree"}
 		}
 		task_md := bridge_taskv2_render_task_md(d.pack_json)
 		if strings.trim_space(task_md) != "" {

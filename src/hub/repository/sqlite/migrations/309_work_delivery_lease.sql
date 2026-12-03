@@ -20,13 +20,16 @@ CREATE TABLE task_work_refs (
   reported_at INTEGER NOT NULL,
   manual INTEGER NOT NULL DEFAULT 0 CHECK(manual IN (0,1)),
   base_source INTEGER NOT NULL DEFAULT 0 CHECK(base_source BETWEEN 0 AND 2),
+  bridge_id TEXT NOT NULL, -- denormalized immutable clone bridge for bounded lifecycle probes
   PRIMARY KEY(task_id, clone_id, branch)
 ) WITHOUT ROWID;
 CREATE INDEX idx_work_refs_worst ON task_work_refs(task_id, effective_bucket DESC);
 CREATE INDEX idx_work_refs_clone ON task_work_refs(clone_id, task_id, branch);
 CREATE INDEX idx_work_refs_directory ON task_work_refs(directory_id, task_id, clone_id, branch);
 
-INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,offline,reported_at,manual) SELECT task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,offline,reported_at,manual FROM wd_old_refs;
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,offline,reported_at,manual,bridge_id)
+SELECT w.task_id,w.clone_id,w.directory_id,w.branch,w.base_sha,w.head_sha,w.bucket,w.cause,w.flags,w.offline,w.reported_at,w.manual,c.bridge_id
+FROM wd_old_refs w JOIN vcs_clones c ON c.clone_id=w.clone_id;
 DROP TABLE wd_old_refs;
 CREATE INDEX idx_work_refs_online_nonlanded ON task_work_refs(clone_id, task_id, branch) WHERE offline=0 AND bucket>0;
 CREATE INDEX idx_work_refs_offline ON task_work_refs(clone_id, task_id) WHERE offline=1;
@@ -77,4 +80,26 @@ BEGIN
     revision=excluded.revision,clone=excluded.clone,removed=excluded.removed;
 END;
 
-CREATE INDEX idx_work_checkpoints_stage ON task_work_checkpoints(task_id,stage,recorded_at DESC,clone_id,branch);
+CREATE INDEX idx_work_refs_task_bridge_branch ON task_work_refs(task_id,bridge_id,branch);
+CREATE INDEX idx_work_refs_task_bridge_manual ON task_work_refs(task_id,bridge_id) WHERE manual=1;
+
+-- A second-precision clock cannot identify a submission. Preserve legacy
+-- checkpoints as unbound history and key new rows by their exact event.
+CREATE TEMP TABLE wd_old_checkpoints AS SELECT * FROM task_work_checkpoints;
+DROP TABLE task_work_checkpoints;
+CREATE TABLE task_work_checkpoints (
+  task_id TEXT NOT NULL REFERENCES tasks ON DELETE CASCADE,
+  clone_id INTEGER NOT NULL REFERENCES vcs_clones ON DELETE CASCADE,
+  branch TEXT NOT NULL CHECK(length(CAST(branch AS BLOB)) BETWEEN 1 AND 255),
+  stage TEXT NOT NULL CHECK(stage IN ('submit','done','lease_end')),
+  recorded_at INTEGER NOT NULL,
+  event_id INTEGER NOT NULL DEFAULT 0,
+  head_sha TEXT NOT NULL CHECK(length(head_sha) IN (0,40,64) AND head_sha NOT GLOB '*[^0-9a-f]*'),
+  bucket INTEGER NOT NULL CHECK(bucket BETWEEN 0 AND 6),
+  PRIMARY KEY(task_id,recorded_at,event_id,stage,clone_id,branch)
+) WITHOUT ROWID;
+INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket)
+SELECT task_id,clone_id,branch,stage,recorded_at*1000,head_sha,bucket FROM wd_old_checkpoints;
+DROP TABLE wd_old_checkpoints;
+CREATE UNIQUE INDEX idx_work_checkpoint_submission ON task_work_checkpoints(task_id,event_id,stage)
+WHERE event_id>0;
