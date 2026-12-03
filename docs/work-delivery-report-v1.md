@@ -192,8 +192,13 @@ Linked worktrees share fetch scheduling by their canonical Git common directory,
 even though they have separate report directory IDs. On each fetch cycle the
 bridge discovers the advertised destination and inventory branches, then fetches
 only those refs with explicit refspecs. Missing and excluded branches do not
-qualify. The bridge does not update the user's branches, tracking refs or
-`FETCH_HEAD`.
+qualify. Before fetching, the bridge removes only obsolete private refs that
+would block a branch-name hierarchy change, such as `topic` to `topic/next`.
+This cleanup cannot make a failed fetch publish a fresh tip. The bridge does
+not update the user's branches, tracking refs or `FETCH_HEAD`. A qualified
+destination such as `refs/heads/origin/release` keeps the literal branch name
+`origin/release`, while the shorthand `origin/release` means branch `release`
+on origin.
 
 Verified evidence is held under `refs/heimdall/remotes/<remote_key>/`, where
 the key hashes the normalized origin URL. The bridge also fences the effective

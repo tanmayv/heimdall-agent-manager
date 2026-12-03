@@ -86,6 +86,10 @@ WD_Origin :: struct {
 
 WD_REF_ROOT :: "refs/heimdall/remotes/"
 
+wd_private_ref :: proc(namespace, branch: string) -> string {
+	return fmt.tprintf("%s%s",namespace,branch)
+}
+
 wd_read_refs :: proc(g: WD_Git, path: string, repo: ^WD_Repo, observed: map[string]string) -> bool {
 	args := make([dynamic]string,context.temp_allocator)
 	append(&args,"for-each-ref","--format=%(refname)%00%(objectname)","refs/heads")
@@ -182,7 +186,7 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 	}
 	if destination=="" {
 		if repo.remote_namespace!="" && default_branch!="" && default_sha!="" &&
-			repo.refs[fmt.tprintf("%s%s",repo.remote_namespace,default_branch)].sha==default_sha {
+			repo.refs[wd_private_ref(repo.remote_namespace,default_branch)].sha==default_sha {
 			destination=fmt.tprintf("origin/%s",default_branch)
 		} else {
 			head, status := wd_git_call(g,path,{"symbolic-ref","-q","--short","HEAD"})
@@ -190,12 +194,9 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 		}
 	}
 	repo.destination=destination
-	ref := strings.trim_prefix(strings.trim_prefix(destination,"refs/remotes/"),"refs/heads/")
-	local := strings.trim_prefix(ref,"origin/")
-	local_ref := strings.concatenate({"refs/heads/",local},context.temp_allocator)
-	repo.local_sha=repo.refs[local_ref].sha
-	if repo.remote_namespace!="" && (!strings.has_prefix(destination,"refs/remotes/") || strings.has_prefix(ref,"origin/")) {
-		repo.remote_sha=repo.refs[fmt.tprintf("%s%s",repo.remote_namespace,local)].sha
+	if branch, valid := wd_destination_branch(destination); valid {
+		repo.local_sha=repo.refs[fmt.tprintf("refs/heads/%s",branch)].sha
+		if repo.remote_namespace!="" do repo.remote_sha=repo.refs[wd_private_ref(repo.remote_namespace,branch)].sha
 	}
 	if !g.degraded && repo.identity.provider=="git" {
 		args := make([dynamic]string,context.temp_allocator)
@@ -261,7 +262,7 @@ wd_scan_ref :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Wor
 			d.base_wrong=base_rc>1
 		}
 		if repo.remote_namespace!="" {
-			origin := fmt.tprintf("%s%s",repo.remote_namespace,strings.trim_prefix(ref,"refs/heads/"))
+			origin := wd_private_ref(repo.remote_namespace,strings.trim_prefix(ref,"refs/heads/"))
 			d.pushed=repo.refs[origin].sha==tip.sha
 		}
 		d.push_rejected=d.push_rejected && !d.pushed

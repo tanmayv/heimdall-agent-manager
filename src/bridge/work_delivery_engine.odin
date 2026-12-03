@@ -321,7 +321,14 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 		fetch_failed := d.fetch!=nil && d.fetch.failed
 		row := domain.Work_Observation{task_id=item.task_id,branch=item.branch,base_sha=item.base_sha,bucket="unknown",stale_base_possible=fetch_failed}
 		diag: WD_Diagnostic
-		branch_checked := origin.url=="" || (use_remote && strings.trim_prefix(item.branch,"refs/heads/") in f.checked)
+		branch_checked := origin.url==""
+		name := strings.trim_prefix(item.branch,"refs/heads/")
+		if use_remote && name in f.checked {
+			// A pre-fetch ref hierarchy cleanup can remove positive evidence
+			// before a failed fetch. Missing evidence is not proved absence.
+			oid := f.observed[name]
+			branch_checked=oid=="" || repo.refs[wd_private_ref(repo.remote_namespace,name)].sha==oid
+		}
 		if observe && branch_checked do row,diag=wd_scan_ref(e.git,e.cache,&repo,item,r.push_rejected,fetch_failed)
 		if row!=r.observation {
 			next := wd_clone_observation(row)
@@ -380,7 +387,7 @@ wd_refresh_source :: proc(e: ^WD_Engine, d: ^WD_Directory, now, utc_ms: i64) -> 
 		requested := make(map[string]bool,context.temp_allocator)
 		want_default := false
 		for member in f.members {
-			if branch, ok := wd_fetch_destination(member.destination); ok do requested[branch]=true
+			if branch, ok := wd_destination_branch(member.destination); ok do requested[branch]=true
 			want_default=want_default || member.destination==""
 			for key, tracked in member.refs {
 				if tracked.bucket=="landed" do continue

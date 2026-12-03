@@ -1032,3 +1032,113 @@ test_wd_new_inventory_ref_waits_for_its_first_private_fetch :: proc(t: ^testing.
 	testing.expect_value(t,row.observation.bucket,"not_landed")
 	testing.expect_value(t,f.fetch_calls,2)
 }
+
+@(test)
+test_wd_private_ref_hierarchy_transitions_recover_with_one_fetch :: proc(t: ^testing.T) {
+	for parent_first in ([]bool{true,false}) {
+		f, remote: WD_Fixture
+		defer wd_fixture_close(&f)
+		defer wd_fixture_close(&remote)
+		if !wd_fixture_open(&f,t) || !wd_fixture_open(&remote,t) do return
+		a, b := "topic","topic/next"
+		if !parent_first do a,b=b,a
+		url := "https://example.invalid/ref-hierarchy"
+		wd_fixture_origin_alias(&f,url,remote.path)
+		_ = wd_fixture_cmd(&f,"remote","add","origin",url)
+		base := wd_fixture_cmd(&f,"rev-parse","main")
+		_ = wd_fixture_cmd(&f,"push",remote.path,fmt.tprintf("%s:refs/heads/destination",base))
+		_ = wd_fixture_cmd(&f,"switch","-c",a)
+		wd_fixture_edit(&f,"work","ticket")
+		head := wd_fixture_cmd(&f,"rev-parse","HEAD")
+		_ = wd_fixture_cmd(&f,"push",remote.path,a)
+		e := wd_fixture_inventory_engine(&f,proc(_: rawptr,_: domain.Work_Report)->bool{return true},nil)
+		defer wd_engine_destroy(&e)
+		header := domain.Work_Inventory_Item{directory_id="d",path=f.path,destination_ref="origin/destination",vcs_kind="git"}
+		wd_inventory_apply(&e,{header,{directory_id="d",task_id="t",branch=a,manual=true,base_sha=base}},true)
+		wd_engine_tick(&e,1000,10_000)
+		d := e.dirs["d"]
+		testing.expect_value(t,d.tip.sha,base)
+		testing.expect_value(t,d.refs[WD_Key{"t",a}].observation.bucket,"not_landed")
+		if !parent_first do _=wd_fixture_cmd(&f,"pack-refs","--all")
+
+		_ = wd_fixture_cmd(&f,"switch","main")
+		_ = wd_fixture_cmd(&f,"branch","-D",a)
+		_ = wd_fixture_cmd(&f,"switch","-c",b,head)
+		_ = wd_fixture_cmd(&remote,"branch","-D",a)
+		_ = wd_fixture_cmd(&f,"push",remote.path,b)
+		_ = wd_fixture_cmd(&remote,"switch","destination")
+		wd_fixture_edit(&remote,"independent","origin advanced")
+		advanced := wd_fixture_cmd(&remote,"rev-parse","HEAD")
+		wd_inventory_apply(&e,{header,{directory_id="d",task_id="t",branch=b,manual=true,base_sha=base}},true)
+		row := d.refs[WD_Key{"t",b}]
+		current, _ := wd_read_origin(e.git,f.path)
+		stamp := strings.clone(d.tip.fetched_at,context.temp_allocator)
+		now, utc, fetches := i64(310_000),i64(319_000),2
+		if !parent_first {
+			f.fail_fetch=true
+			wd_engine_tick(&e,now,utc)
+			f.fail_fetch=false
+			testing.expect(t,d.fetch.failed)
+			testing.expect(t,row.observation.stale_base_possible)
+			testing.expect_value(t,row.observation.bucket,"unknown")
+			testing.expect_value(t,d.tip.sha,base)
+			testing.expect_value(t,d.tip.fetched_at,stamp)
+			testing.expect_value(t,wd_fixture_cmd(&f,"rev-parse",wd_private_ref(current.namespace,"destination")),base)
+			testing.expect_value(t,f.fetch_calls,fetches)
+			now,utc,fetches=620_000,629_000,3
+		}
+		wd_engine_tick(&e,now,utc)
+		testing.expect(t,!d.fetch.failed)
+		testing.expect(t,!row.observation.stale_base_possible)
+		testing.expect_value(t,row.observation.dest_sha,advanced)
+		testing.expect_value(t,row.observation.cause,"diverged")
+		testing.expect_value(t,d.tip.sha,advanced)
+		testing.expect(t,d.tip.fetched_at!=stamp)
+		testing.expect_value(t,f.fetch_calls,fetches)
+		_, gone := wd_git_call(e.git,f.path,{"show-ref","--verify","--quiet",fmt.tprintf("%s%s",current.namespace,a)})
+		testing.expect_value(t,gone,1)
+		testing.expect_value(t,wd_fixture_cmd(&f,"rev-parse",fmt.tprintf("%s%s",current.namespace,b)),head)
+	}
+}
+
+@(test)
+test_wd_destination_prefixes_preserve_origin_named_local_branch :: proc(t: ^testing.T) {
+	f, remote: WD_Fixture
+	defer wd_fixture_close(&f)
+	defer wd_fixture_close(&remote)
+	if !wd_fixture_open(&f,t) || !wd_fixture_open(&remote,t) do return
+	url := "https://example.invalid/dest-prefix"
+	wd_fixture_origin_alias(&f,url,remote.path)
+	_ = wd_fixture_cmd(&f,"remote","add","origin",url)
+	base := wd_fixture_cmd(&f,"rev-parse","main")
+	_ = wd_fixture_cmd(&f,"switch","-c","ticket")
+	wd_fixture_edit(&f,"ticket","work")
+	head := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	_ = wd_fixture_cmd(&f,"push",remote.path,fmt.tprintf("%s:refs/heads/release",base),"ticket:refs/heads/origin/release","ticket")
+	e := wd_fixture_inventory_engine(&f,proc(_: rawptr,_: domain.Work_Report)->bool{return true},nil)
+	defer wd_engine_destroy(&e)
+	Cases :: [?][2]string{
+		{"refs/heads/origin/release","landed"},
+		{"refs/remotes/origin/origin/release","landed"},
+		{"origin/release","not_landed"},
+		{"refs/remotes/origin/release","not_landed"},
+		{"refs/heads/release","not_landed"},
+		{"release","not_landed"},
+	}
+	for example in Cases {
+		wd_inventory_apply(&e,{
+			{directory_id=example[0],path=f.path,destination_ref=example[0],vcs_kind="git"},
+			{directory_id=example[0],task_id="t",branch="ticket",manual=true,base_sha=base},
+		},false)
+	}
+	wd_engine_tick(&e,1000,10_000)
+	testing.expect_value(t,f.fetch_calls,1)
+	testing.expect_value(t,len(f.last_refspecs),3)
+	for example in Cases {
+		d := e.dirs[example[0]]
+		dest := head if example[1]=="landed" else base
+		row := d.refs[WD_Key{"t","ticket"}].observation
+		testing.expectf(t,row.dest_sha==dest && row.bucket==example[1],"%s: expected %s against %s, got %v",example[0],example[1],dest,row)
+		testing.expect_value(t,d.tip.sha,dest)
+	}
+}

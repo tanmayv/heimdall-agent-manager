@@ -25,9 +25,19 @@ wd_fetch_branch :: proc(branch: string) -> bool {
 	return true
 }
 
-wd_fetch_destination :: proc(destination: string) -> (branch: string, ok: bool) {
-	if strings.has_prefix(destination,"refs/remotes/") && !strings.has_prefix(destination,"refs/remotes/origin/") do return
-	branch=strings.trim_prefix(strings.trim_prefix(strings.trim_prefix(destination,"refs/remotes/"),"refs/heads/"),"origin/")
+wd_destination_branch :: proc(destination: string) -> (branch: string, ok: bool) {
+	switch {
+	case strings.has_prefix(destination,"refs/heads/"):
+		branch=destination[len("refs/heads/"):]
+	case strings.has_prefix(destination,"refs/remotes/origin/"):
+		branch=destination[len("refs/remotes/origin/"):]
+	case strings.has_prefix(destination,"refs/remotes/"):
+		return // Only the configured origin is observed.
+	case strings.has_prefix(destination,"origin/"):
+		branch=destination[len("origin/"):]
+	case:
+		branch=destination
+	}
 	return branch,wd_fetch_branch(branch)
 }
 
@@ -102,6 +112,7 @@ wd_fetch_tick :: proc(f: ^WD_Fetch, g: WD_Git, cache: WD_Cache, path: string, no
 		advertised[default_branch]=default_sha
 	}
 	if len(advertised)>0 {
+		if !wd_fetch_prune_conflicts(g,path,origin.namespace,advertised) do return true
 		clear(&args)
 		// --refmap= disables implicit writes to the user's tracking refs.
 		append(&args,"fetch","--atomic","--prune","--no-prune-tags","--no-tags","--no-write-fetch-head",
@@ -118,6 +129,42 @@ wd_fetch_tick :: proc(f: ^WD_Fetch, g: WD_Git, cache: WD_Cache, path: string, no
 	f.fetched_at=utc_ms
 	wd_string_update(&f.default_branch,default_branch)
 	wd_string_update(&f.default_sha,default_sha)
+	return true
+}
+
+// Git cannot atomically replace a ref with a namespace containing that
+// ref, or vice versa. Remove only obsolete blockers in our namespace before
+// fetching. Leave unrelated refs intact so a failed fetch retains as much
+// of its last verified snapshot as possible.
+wd_fetch_prune_conflicts :: proc(g: WD_Git, path, namespace: string, advertised: map[string]string) -> bool {
+	out, status := wd_git_call(g,path,{"for-each-ref","--format=%(refname)%00%(objectname)",namespace})
+	if status!=0 || len(out)>=BRIDGE_PROCESS_OUTPUT_LIMIT do return false
+	parents := make(map[string]bool,context.temp_allocator)
+	for branch in advertised {
+		for ch, i in transmute([]byte)branch do if ch=='/' do parents[branch[:i]]=true
+	}
+	deletions := strings.builder_make(context.temp_allocator)
+	for entry in strings.split_lines_iterator(&out) {
+		oid := entry
+		ref := wd_split(&oid,"\x00")
+		if !strings.has_prefix(ref,namespace) || !wd_sha(oid) do continue
+		branch := ref[len(namespace):]
+		if branch in advertised do continue
+		conflict := branch in parents
+		if !conflict {
+			for ch, i in transmute([]byte)branch {
+				if ch=='/' && branch[:i] in advertised {
+					conflict=true
+					break
+				}
+			}
+		}
+		if conflict do fmt.sbprintf(&deletions,"delete %s %s\n",ref,oid)
+	}
+	if input:=strings.to_string(deletions); input!="" {
+		_, code := wd_git_call(g,path,{"update-ref","--stdin"},input=input)
+		return code==0
+	}
 	return true
 }
 
