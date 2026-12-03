@@ -271,8 +271,8 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
           </details>
         </div>
         {issue && <VoiceIssue>{issue}</VoiceIssue>}
-        <VoiceButton type="submit" variant="primary" loading={operation === 'save'} data-debug-id="voice-provider-save">
-          {operation === 'save' ? 'Saving provider…' : 'Save provider'}
+        <VoiceButton type="submit" variant="primary" loading={busy} data-debug-id="voice-provider-save">
+          {busy ? 'Saving provider…' : 'Save provider'}
         </VoiceButton>
       </fieldset>
     </form>
