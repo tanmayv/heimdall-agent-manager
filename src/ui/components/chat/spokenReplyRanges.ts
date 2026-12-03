@@ -1,12 +1,15 @@
-// Only relay-confirmed prose can acquire a dimmed range. Walk the existing
-// Markdown instead of splitting its DOM or guessing which source will be read.
+// Project the existing Markdown without splitting its DOM. Relay chunks anchor
+// the cursor. Eligible text after the last anchor is provisional until queued.
 const omitted = 'pre, code, button, [hidden], [aria-hidden="true"], [data-code-block], [data-mermaid-code], .markdown-table';
 const block = 'br, p, li, ol, ul, blockquote, h1, h2, h3, h4, h5, h6, hr';
-type Point = { node: Text; offset: number };
+type Point = { node: Text; offset: number; preview: boolean };
+// The live relay slices subsequent long sentences at this code-point count
+// (GROUP_CHAR_LIMIT in src/lib/speech/text.odin).
+const relayCut = 300;
 const word = /[\p{L}\p{M}\p{N}]/u;
 
-export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: readonly string[], heard: number): Range[] {
-  if (!bodies.length || heard >= chunks.length) return [];
+export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: readonly string[], heard: number, preview = false): Range[] {
+  if (!bodies.length || (!preview && heard >= chunks.length)) return [];
   const points: Array<Point | undefined> = [];
   let prose = '';
   function appendSpace(point?: Point) {
@@ -15,12 +18,13 @@ export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: read
       points.push(point);
     }
   }
-  function walk(node: Node) {
+  let listItems = 0;
+  function walk(node: Node, eligible: boolean) {
     if (node.nodeType === 3) {
       const text = node as Text;
       for (let offset = 0; offset < text.length; offset++) {
         const char = text.data[offset];
-        const point = { node: text, offset };
+        const point = { node: text, offset, preview: eligible };
         if (/\s/.test(char)) appendSpace(point);
         else {
           prose += char;
@@ -34,43 +38,38 @@ export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: read
         return;
       }
       const boundary = el.matches(block);
+      if (el.matches('li')) {
+        ++listItems;
+        // The relay caps consecutive list items. Confirmed chunks can still
+        // match text here if the Markdown and speech list boundaries differ.
+        eligible = eligible && listItems <= 3;
+      } else if (el.matches('p, h1, h2, h3, h4, h5, h6, blockquote')) {
+        listItems = 0;
+        // The renderer can show source indented code or pipe-led lines as
+        // prose. Wait for relay confirmation on these ambiguous blocks.
+        if (/^(?: {4}|\t| *\|)/.test(el.textContent ?? '')) eligible = false;
+      }
       if (boundary) appendSpace();
-      for (let child = el.firstChild; child; child = child.nextSibling) walk(child);
+      for (let child = el.firstChild; child; child = child.nextSibling) walk(child, eligible);
       if (boundary) appendSpace();
     }
   }
   for (const body of bodies) {
-    walk(body);
+    walk(body, true);
     appendSpace();
   }
 
-  function find(needle: string, from: number): number {
-    for (let i = prose.indexOf(needle, from); i !== -1; i = prose.indexOf(needle, i + 1)) {
-      if (word.test(needle[0]) && word.test(prose[i - 1] ?? '')) continue;
-      if (word.test(needle.at(-1)!) && word.test(prose[i + needle.length] ?? '')) continue;
-      return i;
-    }
-    return -1;
-  }
-
   const ranges: Range[] = [];
-  let cursor = 0;
-  for (const [chunkIndex, chunk] of chunks.entries()) {
-    const needle = chunk.trim().replace(/\s+/g, ' ');
-    if (!needle) continue;
-    if (prose[cursor] === ' ') cursor++;
-    const start = find(needle, cursor);
-    // Off-cursor duplicates might be separated by prose omitted by the relay.
-    // Leave them alone until a later, unambiguous chunk can anchor the match.
-    if (start === -1 || (start !== cursor && find(needle, start + 1) !== -1)) continue;
-    cursor = start + needle.length;
-    if (chunkIndex < heard) continue;
-    // A single cross-element Range would also paint omitted nodes, such as
-    // inline code between two words. Make ranges within each text node instead.
+  function addRanges(start: number, end: number, provisional = false) {
+    // A cross-element Range would also paint omitted nodes, such as inline
+    // code between two words. Make ranges within each text node instead.
     let range: Range | undefined;
-    for (let i = start; i < cursor; i++) {
+    for (let i = start; i < end; i++) {
       const point = points[i];
-      if (!point) continue;
+      if (!point || (provisional && !point.preview)) {
+        range = undefined;
+        continue;
+      }
       if (range?.endContainer === point.node) {
         range.setEnd(point.node, point.offset + 1);
       } else {
@@ -81,5 +80,40 @@ export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: read
       }
     }
   }
+
+  let cursor = 0;
+  let anchored = false;
+  let insideWord = false;
+  for (const [chunkIndex, chunk] of chunks.entries()) {
+    const needle = chunk.trim().replace(/\s+/g, ' ');
+    if (!needle) continue;
+    if (prose[cursor] === ' ') cursor++;
+    const canSplit = Array.from(chunk).length === relayCut;
+    const leftWord = word.test(needle[0]);
+    const rightWord = word.test(needle.at(-1)!);
+    function find(from: number): number {
+      for (let i = prose.indexOf(needle, from); i !== -1; i = prose.indexOf(needle, i + 1)) {
+        if (leftWord && word.test(prose[i - 1] ?? '') && !(i === cursor && insideWord)) continue;
+        // Trust the relay's fixed cut only at the next expected position.
+        // A short, unrelated substring still cannot match inside a word.
+        if (rightWord && word.test(prose[i + needle.length] ?? '') && !(i === cursor && canSplit)) continue;
+        return i;
+      }
+      return -1;
+    }
+
+    const start = find(cursor);
+    // Off-cursor duplicates might be separated by prose omitted by the relay.
+    // Leave them alone until a later, unambiguous chunk can anchor the match.
+    anchored = start !== -1 && (start === cursor || find(start + 1) === -1);
+    if (!anchored) {
+      insideWord = false;
+      continue;
+    }
+    cursor = start + needle.length;
+    insideWord = rightWord && word.test(prose[cursor] ?? '');
+    if (chunkIndex >= heard) addRanges(start, cursor);
+  }
+  if (preview && anchored) addRanges(prose[cursor] === ' ' ? cursor + 1 : cursor, prose.length, true);
   return ranges;
 }

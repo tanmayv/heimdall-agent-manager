@@ -256,24 +256,34 @@ try {
   assert.equal(await evaluate(() => window.fixture.activity.filter(v => v === 'desktop:capture.open').length), 1);
   assert.equal(await evaluate(() => window.fixture.activity.includes('desktop:capture.close')), false);
 
-  await evaluate(() => window.fixture.longReply());
+  await evaluate(() => window.fixture.longReply(true));
   await send('Give me a longer answer');
-  await q('voice-call-phase').getByText('Speaking', { exact: true }).waitFor();
-  await wait(() => window.fixture.heldPrefixDrained());
-  await wait(() => [...(CSS.highlights.get('voice-reply-pending') ?? [])]
-    .map(range => range.toString()).join('') === 'This tail was not heard.');
-  const progress = await q('fixture-message-reply_4').locator('.markdown p').evaluate(body => {
+  await wait(() => window.fixture.tailHeld());
+  const pendingText = text => wait(expected => [...(CSS.highlights.get('voice-reply-pending') ?? [])]
+    .map(range => range.toString()).join('').replace(/\s+/g, '') === expected.replace(/\s+/g, ''), text);
+  await pendingText('You heard this. This tail was not heard.');
+  const progress = await q('fixture-message-reply_4').locator('.markdown').evaluate(body => {
     const pending = [...CSS.highlights.get('voice-reply-pending')];
+    const code = body.querySelector('pre code');
     return {
       withinMessage: pending.every(range => body.contains(range.startContainer) && body.contains(range.endContainer)),
       dimmed: pending.every(range => {
         const element = range.startContainer.parentElement;
         return getComputedStyle(element, '::highlight(voice-reply-pending)').color !== getComputedStyle(element).color;
       }),
-      text: body.textContent,
+      code: code?.textContent.trim(),
+      codeUntouched: pending.every(range => !range.intersectsNode(code)),
+      secondChunkHeld: window.fixture.tailHeld(),
     };
   });
-  assert.deepEqual(progress, { withinMessage: true, dimmed: true, text: 'You heard this. This tail was not heard.' });
+  assert.deepEqual(progress, { withinMessage: true, dimmed: true, code: 'private-command',
+    codeUntouched: true, secondChunkHeld: true });
+  await evaluate(() => window.fixture.finishHeldPrefix());
+  await wait(() => window.fixture.heldPrefixDrained());
+  await pendingText('This tail was not heard.');
+  assert.equal(await evaluate(() => window.fixture.tailHeld()), true, 'later prose stays dim without any of its PCM');
+  await evaluate(() => window.fixture.playHeldTail());
+  await pendingText('This tail was not heard.');
   assert.doesNotMatch(await q('conversation-call-strip').textContent(), /You heard this|This tail was not heard/);
   await fits('conversation-call-strip');
   // Acoustic onset ducks synchronously. Echo / filler alone never confirms interruption.
@@ -313,7 +323,7 @@ try {
   });
   await transcript.getByText('Stop and let me continue', { exact: true }).waitFor();
   await wait(count, ['desktop:cancelAgent', 1]);
-  await q('fixture-message-reply_4').locator('[data-debug-id=voice-message-unheard]').getByText('This tail was not heard.', { exact: true }).waitFor();
+  await q('fixture-message-reply_4').locator('[data-debug-id=voice-message-unheard]').getByText(/This tail was not heard[.]/).waitFor();
   assert.equal(await evaluate(() => CSS.highlights.has('voice-reply-pending')), false);
   await shot('interrupted-reply');
   await evaluate(() => window.fixture.finishBarge('You heard this. Stop and let me continue'));

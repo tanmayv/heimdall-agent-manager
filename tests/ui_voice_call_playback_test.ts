@@ -131,7 +131,7 @@ test('voice message progress follows the audio cursor and retires interrupted tu
   play('second', first);
   play('third', 'Check the logs.');
   assert.deepEqual(current(), { conversationId: 'chat', turnId: turn_id,
-    replyIds: ['reply-first', 'reply-second'], chunks: [first, first, 'Check the logs.'], heard: 0 });
+    replyIds: ['reply-first', 'reply-second'], chunks: [first, first, 'Check the logs.'], heard: 0, preview: true });
   marks.shift()!();
   marks.shift()!();
   assert.equal(current()?.heard, 2, 'repeated chunks advance only when the queued samples drain');
@@ -154,6 +154,7 @@ test('voice message progress follows the audio cursor and retires interrupted tu
   assert.deepEqual(current()?.replyIds, ['replacement']);
   f.control({ type: 'tts.turn.end', ...segment });
   assert.equal(current()?.heard, 0, 'network end is not the playback end');
+  assert.equal(current()?.preview, false, 'but it ends the preview of text without relay audio');
   marks.shift()!();
   assert.equal(current()?.heard, 1);
   marks.shift()!();

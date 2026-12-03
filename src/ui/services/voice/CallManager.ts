@@ -73,6 +73,7 @@ export interface SpokenReply {
   replyIds: readonly string[];
   chunks: readonly string[];
   heard: number;
+  preview: boolean;
 }
 interface Conflict { target: CallTarget; focus: CallFocus }
 export interface CallSnapshot {
@@ -155,7 +156,7 @@ interface Turn {
   replyId: string;
   raw: string;
   heard: number;
-  progress?: Pick<SpokenReply, 'chunks' | 'heard'>;
+  progress?: Pick<SpokenReply, 'chunks' | 'heard' | 'preview'>;
   replyIds: Set<string>;
   segments: Map<number, ReplySegment>;
   nextSegment: number;
@@ -408,7 +409,8 @@ export class CallManager {
     const progress = turn?.progress;
     if (r && turn && progress) {
       if (previous?.turnId === turn.id && previous.chunks === progress.chunks &&
-          previous.heard === progress.heard && previous.replyIds.length === turn.replyIds.size) return;
+          previous.heard === progress.heard && previous.preview === progress.preview &&
+          previous.replyIds.length === turn.replyIds.size) return;
       this.spokenReply = { conversationId: r.target.conversationId, turnId: turn.id,
         replyIds: [...turn.replyIds], ...progress };
     } else {
@@ -425,7 +427,7 @@ export class CallManager {
       if (!text) return;
       const chunks = previous?.chunks ?? [];
       segment.progressIndex = chunks.length;
-      turn.progress = { chunks: [...chunks, text], heard: previous?.heard ?? 0 };
+      turn.progress = { chunks: [...chunks, text], heard: previous?.heard ?? 0, preview: previous?.preview ?? true };
     } else {
       if (!previous || previous.chunks[segment.progressIndex] === text) return;
       // The end marker can provide text unavailable in the start marker.
@@ -1908,6 +1910,10 @@ export class CallManager {
         if (r.turn && event.turn_seq === r.turn.seq && event.turn_id === r.turn.id) {
           const turn = r.turn;
           this.log(r, 'log', 'playback.turn_end_received', { bytes: turn.audioBytes });
+          if (!turn.cancelled && turn.progress?.preview) {
+            turn.progress = { ...turn.progress, preview: false };
+            this.showSpokenReply(r, turn);
+          }
           r.playback.afterQueued(() => {
             if (this.run !== r || r.turn !== turn || turn.cancelled) return;
             turn.playbackDone = true;

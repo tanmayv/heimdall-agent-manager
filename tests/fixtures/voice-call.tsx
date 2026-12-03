@@ -31,6 +31,9 @@ let calls = 0;
 let focus: CallFocus | undefined;
 let heldTurn: any;
 let goLong = false;
+let holdTail = false;
+let releasePrefix: (() => void) | undefined;
+let releaseTail: (() => void) | undefined;
 let goQuiet = false;
 let holdStop = false;
 let holdPost = false;
@@ -89,11 +92,13 @@ class FakeSocket {
       this.onmessage?.({ data: wire.buffer });
       wireSegment = '';
     }
-    if (end) {
-      wireSegment = segment_id;
-      this.emit({ type: 'tts.segment.end', ...info, text });
-      wireSegment = '';
-    }
+    if (end) this.endChunk(event, suffix, text);
+  }
+  endChunk(event: any, suffix: string, text: string) {
+    const segment_id = event.turn_id + suffix;
+    wireSegment = segment_id;
+    this.emit({ type: 'tts.segment.end', turn_id: event.turn_id, turn_seq: event.turn_seq, segment_id, text });
+    wireSegment = '';
   }
   speech = '';
   send(value: string | Uint8Array) {
@@ -118,8 +123,12 @@ class FakeSocket {
       } else if (goLong) {
         goLong = false;
         heldTurn = event;
-        this.chunk(event, 2400, 'first', 'You heard this.', true);
-        this.chunk(event, 48_000, 'second', 'This tail was not heard.', false);
+        this.chunk(event, 2400, 'first', 'You heard this.', !holdTail);
+        const sendTail = () => this.chunk(event, 48_000, 'second', 'This tail was not heard.', false);
+        if (holdTail) {
+          releasePrefix = () => this.endChunk(event, 'first', 'You heard this.');
+          releaseTail = sendTail;
+        } else sendTail();
       } else {
         this.chunk(event, 14400, 'reply', event.text, true);
         this.emit({ type: 'tts.turn.end', turn_seq: event.turn_seq, turn_id: event.turn_id });
@@ -152,7 +161,8 @@ function makeDevice(device: string) {
     const reply = 'reply_' + (transcripts.length + 1);
     const quiet = goQuiet;
     goQuiet = false;
-    const response = quiet ? 'This entire reply was unheard.' : goLong ? 'You heard this. This tail was not heard.' :
+    const response = quiet ? 'This entire reply was unheard.' : goLong
+      ? 'You heard this. This tail was not heard.' + (holdTail ? '\n\n~~~sh\nprivate-command\n~~~' : '') :
       voice?.source === 'call' ? (target.agentId === targets.scout.agentId ? 'Scout has your update.' : 'The build is green.') : 'I will check the logs.';
     const stream = () => manager.observe({ conversationId: target.conversationId, inputIds: [mid],
       sealed: response, messageId: reply, turnId: 'ham:fixture:' + mid, launchEpoch: 'fixture', revision: 1, final: !goLong });
@@ -269,7 +279,19 @@ Object.assign(window, {
       Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
       document.dispatchEvent(new Event('visibilitychange'));
     },
-    longReply: () => { goLong = true; },
+    longReply: (delayTail = false) => { goLong = true; holdTail = delayTail; },
+    tailHeld: () => Boolean(releaseTail),
+    finishHeldPrefix: () => {
+      const release = releasePrefix;
+      releasePrefix = undefined;
+      release?.();
+    },
+    playHeldTail: () => {
+      const release = releaseTail;
+      releaseTail = undefined;
+      holdTail = false;
+      release?.();
+    },
     quietReply: () => { goQuiet = true; holdStop = true; },
     workingTool: () => {
       const input = transcripts.at(-1)!.id;

@@ -27,7 +27,7 @@ export function useSpokenReplyProgress(
     function paint() {
       clear();
       const reply = manager?.spokenReplySnapshot();
-      if (!reply || reply.conversationId !== conversationId || reply.heard >= reply.chunks.length) {
+      if (!reply || reply.conversationId !== conversationId || (!reply.preview && reply.heard >= reply.chunks.length)) {
         observer.disconnect();
         observed = false;
         return;
@@ -47,7 +47,7 @@ export function useSpokenReplyProgress(
           const body = row.querySelector<HTMLElement>('.markdown');
           return body ? [body] : [];
         });
-      ranges = pendingSpokenRanges(bodies, reply.chunks, reply.heard);
+      ranges = pendingSpokenRanges(bodies, reply.chunks, reply.heard, reply.preview);
       if (!ranges.length) return;
       // More than one pane can be mounted. Each owns only its own ranges.
       const highlight = registry.get(highlightName) ?? new Highlight();

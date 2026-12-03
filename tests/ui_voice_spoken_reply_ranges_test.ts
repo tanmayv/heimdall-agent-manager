@@ -49,3 +49,37 @@ test('voice progress does not match a transformed chunk inside another word', t 
   const { map } = fixture(t, 'Catalog item.\n\nNext.');
   assert.deepEqual(map(['log', 'Next.']).map(r => r.toString()), ['Next.']);
 });
+
+test('voice progress previews later eligible text before its first audio frame', t => {
+  const { bodies } = fixture(t, [
+    'Spoken first. Later prose.',
+    '',
+    '~~~sh',
+    'Code outside speech',
+    '~~~',
+    '',
+    '- First item',
+    '- Second item',
+    '- Third item',
+    '- Fourth item is omitted',
+  ].join('\n'));
+  const chunks = ['Spoken first.'];
+  const pending = (heard: number, preview: boolean) =>
+    pendingSpokenRanges(bodies, chunks, heard, preview).map(range => range.toString().trim());
+  assert.deepEqual(pending(0, true), ['Spoken first.', 'Later prose.', 'First item', 'Second item', 'Third item']);
+  assert.deepEqual(pending(1, true), ['Later prose.', 'First item', 'Second item', 'Third item'],
+    'draining the first chunk removes only that chunk while later audio is absent');
+  assert.deepEqual(pending(0, false), ['Spoken first.'], 'relay end removes any unconfirmed preview');
+});
+
+test('voice progress accepts both sides of the relay cut inside a long word', t => {
+  const sentence = Array(40).fill('example').join(' ') + '.';
+  const left = sentence.slice(0, 300);
+  const right = sentence.slice(300);
+  assert.ok(left.endsWith('exam') && right.startsWith('ple'));
+  const { map } = fixture(t, 'Intro. ' + sentence);
+  assert.deepEqual(map(['Intro.', left, right], 1).map(r => r.toString()), [left, right]);
+  assert.deepEqual(map(['Intro.', left, right], 2).map(r => r.toString()), [right]);
+  assert.deepEqual(map(['Intro.', right]).map(r => r.toString()), ['Intro.'],
+    'an orphan fragment cannot match inside a word without the preceding relay cutoff');
+});
