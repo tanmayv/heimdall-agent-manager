@@ -32,6 +32,24 @@ Voice_Provider_Config :: struct {
 	extra_json: string,
 }
 
+voice_provider_defaults :: proc() -> Voice_Provider_Config {
+	return {base_path = "/v1", auth_style = "bearer", tls_verify = true,
+		connect_timeout_ms = 5000, request_timeout_ms = 30000, speed = 1, sample_rate = 24000, response_format = "pcm", extra_json = "{}"}
+}
+
+// Keep discovery independent of display/audio edits. The Hub validates a copy
+// for routing; the bridge derives the same delivery config from sealed draft bytes.
+voice_discovery_config :: proc(draft: Voice_Provider_Config) -> Voice_Provider_Config {
+	config := draft
+	config.name, config.model, config.voice, config.language = "Discovery", "", "", ""
+	config.speed, config.sample_rate, config.response_format, config.extra_json = 1, 24000, "pcm", "{}"
+	if config.location.kind == "bridge" {
+		if config.location.host == "" do config.location.host = "127.0.0.1"
+		if config.location.scheme == "" do config.location.scheme = "http"
+	}
+	return config
+}
+
 Voice_Provider :: struct {
 	id, owner_user_id: string,
 	using config: Voice_Provider_Config,
@@ -146,7 +164,7 @@ Voice_Test_Command :: struct {
 	config: Voice_Provider_Config,
 	app: Maybe(Voice_Test_App) `json:"app,omitempty"`,
 	draft_sealed: string `json:"draft_sealed,omitempty"`,
-	draft_digest: string `json:"draft_digest,omitempty"`,
+	draft_config_json: string `json:"draft_config_json,omitempty"`,
 }
 
 Voice_Test_Model :: struct {

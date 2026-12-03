@@ -1,7 +1,5 @@
 package http
 
-import "core:crypto/hash"
-import "core:encoding/hex"
 import "core:strings"
 import c "odin_test:contracts"
 import d "odin_test:hub/domain"
@@ -19,21 +17,16 @@ voice_discovery_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Auth_C
 	target_only := path_part(req.path, 5) == "target"
 	bad := voice.invalid("expected a voice connection draft without unsealed credentials")
 	if _, ok := voice_body_with_limit(req, &input, 256*1024, "config_json", "provider_id", "bridge_id", "sealed"); !ok do return voice_error(req, bad)
-	config := voice.provider_defaults()
-	if !voice_decode_provider(Request{body = input.config_json}, &config) do return voice_error(req, bad)
-	// Discovery only uses connection fields.
-	config.name, config.model, config.voice, config.language = "Discovery", "", "", ""
-	config.speed, config.sample_rate, config.response_format, config.extra_json = 1, 24000, "pcm", "{}"
+	draft := c.voice_provider_defaults()
+	if !voice_decode_provider(Request{body = input.config_json}, &draft) do return voice_error(req, bad)
+	draft = c.voice_discovery_config(draft)
+	config := draft
 	if err := voice.normalize_provider(&config); err.code != .None do return voice_error(req, err)
 	if input.provider_id != "" && (!strings.has_prefix(input.provider_id, "vp_") || !c.voice_token_valid(input.provider_id, 128)) do return voice_error(req, bad)
 	if target_only && (input.sealed != "" || input.bridge_id != "") || (input.sealed == "") != (input.bridge_id == "") do return voice_error(req, bad)
-	digest: string
 	if input.sealed != "" {
 		if len(input.sealed) > 64*1024 || !vault.is_armored(input.sealed) do return voice_error(req, bad)
 		if _, _, _, parsed := vault.envelope_parse(input.sealed, context.temp_allocator); parsed != .Ok do return voice_error(req, bad)
-		buf: [32]byte
-		hash.hash_string_to_buffer(.SHA256, input.config_json, buf[:])
-		digest = string(hex.encode(buf[:], context.temp_allocator))
 	}
 	provider := c.Voice_Provider{id = "voice_discovery", config = config}
 	target: c.Voice_Target
@@ -50,7 +43,7 @@ voice_discovery_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Auth_C
 		}
 		target, err = voice.resolve(uow.repos, auth, config.location)
 		if err.code != .None do return voice_error(req, err)
-		if target_only do return voice_reply(req, struct{bridge_id: string}{target.bridge_id})
+		if target_only do return voice_reply(req, struct{bridge_id, run_id: string, generation: i64}{target.bridge_id, target.run_id, target.generation})
 		if input.sealed != "" && input.bridge_id != target.bridge_id do return voice_error(req, d.domain_error(.Conflict, "execution bridge changed; refresh choices"))
 		if input.sealed == "" && stored.secret_version != "" {
 			// Don't send stored credentials to changed endpoints or with changed auth/TLS.
@@ -61,7 +54,14 @@ voice_discovery_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Auth_C
 		}
 	}
 
-	result, err := voice_test_relay(h, provider, target, {op = "discover"}, c.VOICE_TEST_TIMEOUT_MS, input.sealed, digest)
+	draft_json: string
+	if input.sealed != "" {
+		// Preserve the wire projection, not the URL normalization the Hub used
+		// for routing. The bridge independently projects and checks exact bytes.
+		provider.config = draft
+		draft_json = input.config_json
+	}
+	result, err := voice_test_relay(h, provider, target, {op = "discover"}, c.VOICE_TEST_TIMEOUT_MS, input.sealed, draft_json)
 	if err.code != .None do return voice_error(req, err)
 	return voice_reply(req, struct {
 		ok: bool,

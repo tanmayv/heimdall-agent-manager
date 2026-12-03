@@ -27,7 +27,14 @@ export async function discoverVoiceChoices(
   const bootId = String(bridge?.unseal_boot_id || '');
   if (!bootId) throw new Error('Connect the execution bridge to load choices.');
 
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(configJson));
+  const runId = String(target?.run_id || '');
+  const generation = Number(target?.generation ?? 0);
+  if (!Number.isSafeInteger(generation) || (runId ? generation <= 0 || !/^[A-Za-z0-9_-]+$/.test(runId) : generation !== 0)) {
+    throw new Error('The execution app changed. Refresh choices.');
+  }
+  // Same framing as bridge_voice_verified_draft. The final field is the exact draft.
+  const binding = runId + '\n' + generation + '\n' + configJson;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(binding));
   const version = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
   if (getActiveVaultKey() !== keyring) throw new Error('The device keyring changed. Try again.');
   const sealed = await encryptVaultText(JSON.stringify({

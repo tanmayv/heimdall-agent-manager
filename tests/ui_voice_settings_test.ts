@@ -107,6 +107,24 @@ uiTest('create and edit a Ninjy app without losing its environment or using a TC
   assert.deepEqual(ui.expectSave('PUT', '/voice/providers/vp_added_1').location, { kind: 'app', app_id: 'app_speech', env: 'prod', service: 'speech' });
 });
 
+uiTest('bind draft app credentials to the resolved app run without saving', async t => {
+  const ui = await setup(t);
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-location-app', 'app_speech');
+  await ui.fill('voice-location-service', 'speech');
+  await ui.fill('voice-provider-auth-style', 'bearer');
+  await ui.fill('voice-provider-api-key', 'fixture-app-key');
+
+  await act(async () => ui.whenRequest('POST', '/api/v1/voice/discovery'));
+  const draft = ui.expectSave('POST', '/voice/discovery');
+  assert.equal(ui.requests.some(r => r.path === '/api/v1/voice/providers' && r.method === 'POST'), false);
+  const operation = JSON.parse(await decryptVaultText(draft.sealed, ui.keyring));
+  const binding = 'apprun_fixture\n3\n' + draft.config_json;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(binding));
+  assert.equal(operation.version, Buffer.from(digest).toString('hex'));
+  assert.equal(operation.body.api_key, 'fixture-app-key');
+});
+
 uiTest('discover draft TTS choices without saving, select a model and voice, and keep a custom voice on edit', async t => {
   const ui = await setup(t);
   await ui.click('voice-provider-add');
@@ -178,7 +196,7 @@ uiTest('create and edit a custom URL with ciphertext-only credentials, preservin
   assert.equal(probe.provider_id, 'voice_discovery');
   assert.equal(probe.bridge_id, voiceFixtureBridge);
   assert.equal(probe.boot_id, voiceFixtureBoot);
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(draft.config_json));
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('\n0\n' + draft.config_json));
   assert.equal(probe.version, Buffer.from(digest).toString('hex'));
   assert.deepEqual(probe.body, { api_key: key, secret_headers: [{ name: 'X-Speech-Token', value: secret }] });
 

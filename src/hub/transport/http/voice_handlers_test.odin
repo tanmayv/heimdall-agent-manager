@@ -118,8 +118,10 @@ test_voice_discovery_owns_draft_destination_and_does_not_save :: proc(t: ^testin
 	defer bridge_ws_reader_destroy(&reader)
 
 	probe :: proc(t: ^testing.T, f: ^Voice_Fixture, registry: ^project.Bridge_Runtime_Registry, reader: ^Bridge_WS_Reader,
-		bridge_id, config, id, stored_version: string, gen: int) {
-		body, _ := json.marshal(Voice_Discovery_Input{config_json = config, provider_id = id}, allocator = context.temp_allocator)
+		bridge_id, config, id, stored_version: string, gen: int, sealed := "") {
+		draft := Voice_Discovery_Input{config_json = config, provider_id = id, sealed = sealed}
+		if sealed != "" do draft.bridge_id = bridge_id
+		body, _ := json.marshal(draft, allocator = context.temp_allocator)
 		job := Voice_Relay_Job{fixture = f, path = "discovery", body = string(body)}
 		worker := thread.create_and_start_with_data(&job, proc(data: rawptr) {
 			context.allocator = context.temp_allocator
@@ -135,6 +137,8 @@ test_voice_discovery_owns_draft_destination_and_does_not_save :: proc(t: ^testin
 			testing.expect_value(t, command.op, "discover")
 			testing.expect_value(t, command.provider_id, id if id != "" else "voice_discovery")
 			testing.expect_value(t, command.secret_version, stored_version)
+			testing.expect_value(t, command.draft_sealed, sealed)
+			testing.expect_value(t, command.draft_config_json, config if sealed != "" else "")
 			testing.expect_value(t, command.config.location.port, 8770)
 			res, _ := json.marshal(c.Voice_Test_Result{type = "voice_test_result", command_id = command.command_id,
 				ok = true, models = {{id = "fixture-stt"}}}, allocator = context.temp_allocator)
@@ -148,6 +152,15 @@ test_voice_discovery_owns_draft_destination_and_does_not_save :: proc(t: ^testin
 		testing.expect(t, strings.contains(job.response, "fixture-stt"))
 	}
 	probe(t, &f, &registry, &reader, bridge_id, config, "", "", gen)
+	// The Hub passes the exact original bytes and does not introduce a digest
+	// that could disagree with the configuration actually used by the bridge.
+	material: [32]byte
+	vid: vault.Vault_Id
+	nonce: [vault.NONCE_BYTES]byte
+	vid[0] = 1
+	sealed, sealed_ok := vault.seal_with_nonce(transmute([]byte)string("fixture"), material[:], vid, 1, nonce[:], context.temp_allocator)
+	if !testing.expect(t, sealed_ok) do return
+	probe(t, &f, &registry, &reader, bridge_id, config, "", "", gen, sealed)
 
 	// A draft may not use a stored seal at a new address, even on the same bridge.
 	{

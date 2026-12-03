@@ -85,7 +85,11 @@ export function voiceSettingsFixture({
     listeners.forEach(listener => listener());
     const payload = body ? JSON.parse(body) : undefined;
     const route = path.slice('/api/v1'.length);
-    if (route === '/voice/discovery/target') return reply({ bridge_id: voiceFixtureBridge });
+    if (route === '/voice/discovery/target') {
+      const draft: VoiceConfig = JSON.parse(payload.config_json);
+      return reply({ bridge_id: voiceFixtureBridge,
+        ...(draft.location.kind === 'app' ? { run_id: 'apprun_fixture', generation: 3 } : {}) });
+    }
     if (route === '/voice/discovery') {
       if (discoveryFailure) {
         discoveryFailure = false;

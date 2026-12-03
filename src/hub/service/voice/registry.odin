@@ -26,8 +26,7 @@ language_valid :: proc(s: string) -> bool {
 }
 
 provider_defaults :: proc() -> c.Voice_Provider_Config {
-	return {base_path = "/v1", auth_style = "bearer", tls_verify = true,
-		connect_timeout_ms = 5000, request_timeout_ms = 30000, speed = 1, sample_rate = 24000, response_format = "pcm", extra_json = "{}"}
+	return c.voice_provider_defaults()
 }
 
 profile_defaults :: proc() -> c.Voice_Profile {

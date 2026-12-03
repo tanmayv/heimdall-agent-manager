@@ -16,6 +16,8 @@ const failureText: Record<string, string> = {
   voice_credentials_unavailable: 'The bridge could not open the stored credentials.',
   voice_locked: 'Unlock the execution bridge and refresh choices.',
   voice_stale_boot: 'The bridge restarted. Refresh choices.',
+  voice_wrong_target: 'The execution target changed. Refresh choices.',
+  voice_draft_config_mismatch: 'The connection changed. Refresh choices.',
   voice_provider_http_error: 'The provider rejected the discovery request. Check the connection and authentication.',
   voice_invalid_model_listing: 'The provider did not return a valid model list.',
 };

@@ -10,7 +10,84 @@ import "core:testing"
 import "core:time"
 import c "odin_test:contracts"
 import fake "odin_test:lib/speech/testengine"
+import vault "odin_test:lib/vault"
 import ws "odin_test:lib/ws"
+
+
+@(test)
+test_voice_discovery_rejects_changed_delivery_config_before_dial :: proc(t: ^testing.T) {
+	engine: fake.Engine
+	if !testing.expect(t, fake.start(&engine, `{"data":[]}`)) do return
+	defer fake.destroy(&engine)
+	raw :: `{"kind":"stt","protocol":"openai-transcriptions","location":{"kind":"bridge","bridge_id":"brg_draft_fixture","port":443,"scheme":"https"},"tls_verify":true}`
+	config := c.voice_provider_defaults()
+	if !testing.expect(t, json.unmarshal_string(raw, &config, allocator = context.temp_allocator) == nil) do return
+	config = c.voice_discovery_config(config)
+	command := c.Voice_Test_Command{type = "voice_test", command_id = "voice-draft-binding", provider_id = "voice_discovery",
+		op = "discover", config = config, draft_config_json = raw}
+	_, digest, verified := bridge_voice_verified_draft(command)
+	if !testing.expect_value(t, verified, "") do return
+	kr := test_keyring_from_hex(TEST_VAULT_KEY_HEX)
+	defer vault.keyring_wipe(&kr)
+	op := c.Voice_Secret_Op{provider_id = "voice_discovery", bridge_id = "brg_draft_fixture", boot_id = "boot_fixture",
+		version = digest, nonce = "voice-discovery-config-test-nonce", ts = bridge_now_unix_ms(), body = {api_key = "fixture-private-key"}}
+	body, jerr := json.marshal(op, allocator = context.temp_allocator)
+	if !testing.expect(t, jerr == nil) do return
+	sealed, ok := bridge_encrypt_vault_text(string(body), &kr, context.temp_allocator)
+	if !testing.expect(t, ok) do return
+	command.draft_sealed = sealed
+	for change in 0..<3 {
+		tampered := command
+		switch change {
+		case 0: tampered.config.location.port = engine.port
+		case 1: tampered.config.tls_verify = false
+		case 2: tampered.config.base_path = "/unbound"
+		}
+		result := bridge_voice_run_provider_test(tampered, 0)
+		testing.expect(t, !result.ok)
+		testing.expect_value(t, result.error, "voice_draft_config_mismatch")
+	}
+	// Replacing both cleartext copies doesn't authorize a new delivery either.
+	tampered := command
+	tampered.config.tls_verify = false
+	tampered.draft_config_json = `{"kind":"stt","protocol":"openai-transcriptions","location":{"kind":"bridge","bridge_id":"brg_draft_fixture","port":443,"scheme":"https"},"tls_verify":false}`
+	_, changed_digest, changed_err := bridge_voice_verified_draft(tampered)
+	testing.expect_value(t, changed_err, "")
+	_, wrong_target := voice_draft_open(sealed, changed_digest, &kr, op.bridge_id, op.boot_id, op.ts)
+	testing.expect_value(t, wrong_target, "voice_wrong_target")
+	secret, seal_err := voice_draft_open(sealed, digest, &kr, op.bridge_id, op.boot_id, op.ts)
+	testing.expect(t, seal_err == "" && secret.api_key == op.body.api_key)
+	fake.stop(&engine)
+	testing.expect_value(t, engine.request, "")
+}
+
+@(test)
+test_voice_discovery_seal_binds_resolved_app_run :: proc(t: ^testing.T) {
+	raw :: `{"kind":"tts","protocol":"openai-speech","location":{"kind":"app","app_id":"app_speech","env":"prod","service":"speech"}}`
+	config := c.voice_provider_defaults()
+	if !testing.expect(t, json.unmarshal_string(raw, &config, allocator = context.temp_allocator) == nil) do return
+	command := c.Voice_Test_Command{config = c.voice_discovery_config(config), draft_config_json = raw,
+		app = c.Voice_Test_App{"run_expected", "speech", 3}}
+	_, digest, err := bridge_voice_verified_draft(command)
+	if !testing.expect_value(t, err, "") do return
+	kr := test_keyring_from_hex(TEST_VAULT_KEY_HEX)
+	defer vault.keyring_wipe(&kr)
+	op := c.Voice_Secret_Op{provider_id = "voice_discovery", bridge_id = "brg_draft_fixture", boot_id = "boot_fixture",
+		version = digest, nonce = "voice-discovery-app-run-test-nonce", ts = bridge_now_unix_ms(), body = {api_key = "fixture-private-key"}}
+	body, jerr := json.marshal(op, allocator = context.temp_allocator)
+	if !testing.expect(t, jerr == nil) do return
+	sealed, ok := bridge_encrypt_vault_text(string(body), &kr, context.temp_allocator)
+	if !testing.expect(t, ok) do return
+	for changed in ([2]c.Voice_Test_App{{"run_other", "speech", 3}, {"run_expected", "speech", 4}}) {
+		command.app = changed
+		_, changed_digest, config_err := bridge_voice_verified_draft(command)
+		testing.expect_value(t, config_err, "")
+		_, seal_err := voice_draft_open(sealed, changed_digest, &kr, op.bridge_id, op.boot_id, op.ts)
+		testing.expect_value(t, seal_err, "voice_wrong_target")
+	}
+	_, correct := voice_draft_open(sealed, digest, &kr, op.bridge_id, op.boot_id, op.ts)
+	testing.expect_value(t, correct, "")
+}
 
 @(test)
 test_voice_command_checks_local_app_generation_before_speech :: proc(t: ^testing.T) {
