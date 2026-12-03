@@ -46,7 +46,7 @@ user_resolve_external_sqlite :: proc(
 	bool,
 	domain.Domain_Error,
 ) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 	impl := (^User_Repo_SQLite)(ctx)
 	if impl == nil || impl.conn == nil || impl.conn.db == nil do return {}, false, domain.domain_error(.Internal_Error, "identity repository unavailable")
