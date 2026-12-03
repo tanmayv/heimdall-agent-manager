@@ -32,12 +32,14 @@ foreign task_chain_search_sqlite {
 	sqlite3_exec :: proc(db: Task_Chain_Search_SQLite, sql: cstring, callback, arg: rawptr, errmsg: [^]cstring) -> c.int ---
 	sqlite3_free :: proc(ptr: rawptr) ---
 	sqlite3_prepare_v2 :: proc(db: Task_Chain_Search_SQLite, sql: cstring, bytes: c.int, stmt: [^]Task_Chain_Search_Stmt, tail: [^]cstring) -> c.int ---
+	sqlite3_reset :: proc(stmt: Task_Chain_Search_Stmt) -> c.int ---
 	sqlite3_finalize :: proc(stmt: Task_Chain_Search_Stmt) -> c.int ---
 	sqlite3_step :: proc(stmt: Task_Chain_Search_Stmt) -> c.int ---
 	sqlite3_bind_text :: proc(stmt: Task_Chain_Search_Stmt, index: c.int, value: cstring, bytes: c.int, destructor: rawptr) -> c.int ---
 	sqlite3_bind_int :: proc(stmt: Task_Chain_Search_Stmt, index: c.int, value: c.int) -> c.int ---
 	sqlite3_column_text :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> cstring ---
 	sqlite3_column_bytes :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> c.int ---
+	sqlite3_column_int64 :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> i64 ---
 	sqlite3_column_double :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> c.double ---
 }
 

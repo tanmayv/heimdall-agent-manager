@@ -134,3 +134,56 @@ selected projects are read as bounded branches of one UNION ALL statement
 and merged by updated time and chain ID. This costs one seek per selected
 project, not one query per ticket. Reconnect recounts delivery counters
 and separately repairs the chain's indexed grouping attributes.
+
+## Bridge inventory (v1 addition)
+
+Use the bridge bearer for
+`GET /api/v1/bridges/work-delivery/inventory?since_revision=<n>&cursor=<c>&limit=<k>`.
+Owner and bridge come from the token. No identity or path parameter changes
+the scope. Limit defaults to 100 and accepts 1–200.
+
+The response data contains `inventory_revision`, `items`, and
+`next_cursor`. An empty cursor ends the snapshot. Omit `since_revision` for
+a full read. Pass the last fully applied revision (including 0) for a delta.
+Continue paging with the same `since_revision` and the returned cursor.
+The cursor is scoped to the token's owner and bridge and pins the target
+revision. If membership changes mid-page, restart from the original
+`since_revision` when the Hub returns a conflict. Do not advance the
+watermark or apply a partial inventory.
+
+Items with an empty `task_id` are directories (`directory_id`, `path`,
+`destination_ref`, `vcs_kind`). A work ref has `directory_id`, `task_id`,
+`branch`, `base_sha`, last observed `head_sha`, `bucket`, and `manual`.
+The full inventory includes registered refs the bridge cannot find on disk.
+Logs and raw Git output are never inventory fields. The `manual` bit records
+registration via the manual endpoint. Historical registrations already
+observed before the inventory migration had no stored provenance, so only
+still-unobserved registrations can be recovered as manual on upgrade.
+
+A delta returns the newest change for each key after the watermark, including
+`removed:true` tombstones. Tombstones carry only key fields. A removed directory
+invalidates its refs in the bridge. Moving a directory to another bridge
+tombstones the old mapping without returning the new path to the old bridge.
+Mapped directories and their refs are current at the scope's bridge/path.
+An equal revision returns no items after the one revision-key read. Reported
+bucket and head changes do not change inventory membership or bump its clock.
+
+The bridge uses a full read on startup and WebSocket reconnect, followed by
+a full delivery snapshot. It polls for deltas every 30 seconds. Ordinary
+reports send only changed observations. Ahead/behind, dirty counts, orphan
+diagnostics and the degraded indicator remain bridge-local.
+
+The bridge fetches `origin` at most once per clone per interval. The default is
+five minutes and `HEIMDALL_WORK_DELIVERY_FETCH_SECONDS` accepts 30–86400.
+Only successful fetches advance `origin_tip.fetched_at`. The scanner uses
+inotify on Linux, with bounded metadata watching on other platforms and
+periodic reconciliation if a watcher hits its cap.
+
+A cold branch check batches distinct remote and local merges on Git 2.39 or
+newer. Git 2.38 uses separate merges and derives ancestry from the same
+left/right count used for diagnostics. Older Git uses `git cherry` and
+records the degraded indicator. Each path uses at most four per-branch
+comparison invocations, excluding the single worktree status and shared
+clone inventory. No path creates commits, updates a user's branch, or
+initiates a push. The existing user push action can supply a non-fast-forward
+observation scoped to the attempted worktree head.

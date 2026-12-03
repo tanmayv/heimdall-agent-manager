@@ -7,7 +7,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
 new_work_delivery_repository :: proc(conn: ^Conn) -> iface.Work_Delivery_Repository {
-	return {ctx=conn, report=wd_report, register=wd_register,
+	return {ctx=conn, report=wd_report, register=wd_register, inventory=wd_inventory,
 		chain_delivery=wd_chain_delivery, task_delivery=wd_task_delivery,
 		pending_chains=wd_pending_chains,pending_tasks=wd_pending_tasks,groups=wd_groups,group_page=wd_group_page}
 }
@@ -270,14 +270,16 @@ JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=t.owner_user_id
 `
 
 WD_REGISTER :: `
-INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
-SELECT t.task_id,c.clone_id,d.directory_id,?5,?6,'',2,0,0,0
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual)
+SELECT t.task_id,c.clone_id,d.directory_id,?5,?6,'',2,0,0,0,1
 ` + WD_REGISTER_SCOPE + `
 LEFT JOIN task_work_state s ON s.task_id=t.task_id
 WHERE t.task_id=?3 AND t.owner_user_id=?1 AND d.bridge_id=?2
   AND (s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done')))
-ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET base_sha=excluded.base_sha
-WHERE task_work_refs.directory_id=excluded.directory_id AND task_work_refs.base_sha='' AND excluded.base_sha<>''
+ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET base_sha=coalesce(nullif(excluded.base_sha,''),task_work_refs.base_sha),manual=1
+WHERE task_work_refs.directory_id=excluded.directory_id
+  AND (excluded.base_sha='' OR task_work_refs.base_sha IN ('',excluded.base_sha))
+  AND (task_work_refs.manual=0 OR (task_work_refs.base_sha='' AND excluded.base_sha<>''))
 `
 
 WD_REGISTER_REPLAY :: `

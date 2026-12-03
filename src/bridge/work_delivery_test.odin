@@ -1,0 +1,529 @@
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "core:time"
+import domain "odin_test:hub/domain"
+
+WD_Fixture :: struct {
+	t: ^testing.T,
+	path, git: string,
+	calls, worktree_calls, refs_calls, fetch_calls: int,
+}
+
+wd_fixture_open :: proc(f: ^WD_Fixture, t: ^testing.T) -> bool {
+	f.t=t
+	f.git=bridge_runtime_find_on_path("git")
+	if !testing.expect(t,f.git!="","Git is required for work-delivery fixture tests") do return false
+	parent, parent_err := os.temp_directory(context.temp_allocator)
+	if !testing.expect(t,parent_err==nil) do return false
+	path, path_err := os.make_directory_temp(parent,"ham-wd-fixture-*",context.temp_allocator)
+	f.path=path
+	if !testing.expect(t,path_err==nil) do return false
+	_ = wd_fixture_cmd(f,"init","-b","main")
+	_ = wd_fixture_cmd(f,"commit","--allow-empty","-m","base")
+	return true
+}
+
+wd_fixture_close :: proc(f: ^WD_Fixture) {
+	if f.path!="" do _=os.remove_all(f.path)
+	delete(f.git)
+}
+
+wd_fixture_args :: proc(f: ^WD_Fixture, argv: []string) -> []string {
+	args := make([dynamic]string,context.temp_allocator)
+	append(&args,f.git,"-c","user.name=WD Fixture","-c","user.email=wd@example.invalid","-c","commit.gpgSign=false","-c","core.hooksPath=/dev/null")
+	append(&args,..argv[1:])
+	return args[:]
+}
+
+wd_fixture_env :: proc(f: ^WD_Fixture) -> []string {
+	return bridge_app_env({fmt.tprintf("HOME=%s",f.path),"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null","GIT_TERMINAL_PROMPT=0","LC_ALL=C"})
+}
+
+wd_fixture_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
+	f := (^WD_Fixture)(user)
+	f.calls+=1
+	for arg in argv {
+		switch arg {
+		case "for-each-ref": f.refs_calls+=1
+		case "worktree": f.worktree_calls+=1
+		case "fetch": f.fetch_calls+=1
+		}
+	}
+	in_file, ok := wd_git_input(input)
+	if !ok do return "",-1
+	defer if in_file!=nil do os.close(in_file)
+	run := bridge_app_exec(wd_fixture_args(f,argv),{cwd=f.path,stdin=in_file,env=wd_fixture_env(f),timeout=timeout,output_limit=BRIDGE_PROCESS_OUTPUT_LIMIT})
+	return run.output,run.exit_code if run.end==.Exited else -1
+}
+
+wd_fixture_cmd :: proc(f: ^WD_Fixture, args: ..string) -> string {
+	out, code := wd_git_call({run=wd_fixture_run,user=f},f.path,args)
+	testing.expectf(f.t,code==0,"git %v returned %d: %s",args,code,out)
+	return strings.trim_space(out)
+}
+
+wd_fixture_edit :: proc(f: ^WD_Fixture, name, content: string) {
+	testing.expect(f.t,os.write_entire_file(fmt.tprintf("%s/%s",f.path,name),transmute([]byte)content)==nil)
+	_ = wd_fixture_cmd(f,"add","--",name)
+	_ = wd_fixture_cmd(f,"commit","-m",name)
+}
+
+wd_fixture_scan :: proc(f: ^WD_Fixture, g: WD_Git, cache: WD_Cache, branch, base: string, rejected := false) -> (domain.Work_Observation, WD_Diagnostic) {
+	repo, ok := wd_read_repo(g,f.path,"origin/main","git",{remote_url_norm="https://example.invalid/repo",provider="git"})
+	testing.expect(f.t,ok)
+	return wd_scan_ref(g,cache,&repo,{directory_id="dir_a",task_id="task_a",branch=branch,base_sha=base},rejected,false)
+}
+
+wd_fixture_history :: proc(f: ^WD_Fixture, base, branch: string, count: int) -> string {
+	input := strings.builder_make(context.temp_allocator)
+	for i in 0..<count {
+		fmt.sbprintf(&input,"commit refs/heads/%s\ncommitter WD Fixture <wd@example.invalid> %d +0000\ndata %d\n%s\n",branch,1_700_000_000+i,len(branch),branch)
+		if i==0 {
+			fmt.sbprintf(&input,"from %s\nM 100644 inline delivered\ndata 6\nbranch\n",base)
+		}
+		strings.write_byte(&input,'\n')
+	}
+	path := fmt.tprintf("%s/.git/fixture-import",f.path)
+	testing.expect(f.t,os.write_entire_file(path,transmute([]byte)strings.to_string(input))==nil)
+	inp, err := os.open(path)
+	if !testing.expect(f.t,err==nil) do return ""
+	defer os.close(inp)
+	args := wd_fixture_args(f,{"git","-C",f.path,"fast-import","--quiet"})
+	child, start := os.process_start({command=args,env=wd_fixture_env(f),stdin=inp})
+	if !testing.expect(f.t,start==nil) do return ""
+	result, waited := os.process_wait(child,15*time.Second)
+	if waited!=nil {
+		_=os.process_kill(child)
+		_,_=os.process_wait(child,time.Second)
+	}
+	testing.expect(f.t,waited==nil && result.success)
+	return wd_fixture_cmd(f,"rev-parse",branch)
+}
+
+@(test)
+test_wd_CX_B1_four_git_calls_at_one_and_500_commits :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	short := wd_fixture_history(&f,base,"short",1)
+	long := wd_fixture_history(&f,base,"long",500)
+	for head, i in ([]string{short,long}) {
+		f.calls=0
+		pair, ok := wd_git_pair({run=wd_fixture_run,user=&f},f.path,head,base,"")
+		testing.expect(t,ok)
+		testing.expect_value(t,pair.ahead,1 if i==0 else 500)
+		testing.expect_value(t,f.calls,4)
+	}
+}
+
+@(test)
+test_wd_CX_B2_one_porcelain_call_counts_rename_and_untracked :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	wd_fixture_edit(&f,"before","fixture")
+	_ = wd_fixture_cmd(&f,"mv","before","after")
+	testing.expect(t,os.write_entire_file(fmt.tprintf("%s/%s",f.path,"untracked file"),[]byte{1})==nil)
+	f.calls=0
+	count, ok := wd_git_dirty({run=wd_fixture_run,user=&f},f.path)
+	testing.expect(t,ok)
+	testing.expect_value(t,count,2)
+	testing.expect_value(t,f.calls,1)
+}
+
+@(test)
+test_wd_CX_B3_B4_reopen_cache_hit_zero_git_and_one_pair_per_slot :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	path := fmt.tprintf("%s/.git/wd.sqlite",f.path)
+	cache := wd_cache_open(path)
+	defer wd_cache_close(&cache)
+	if !testing.expect(t,cache.db!=nil) do return
+	g := WD_Git{run=wd_fixture_run,user=&f}
+	head: string
+	for i in 0..<10 {
+		head=wd_fixture_history(&f,base,fmt.tprintf("ticket%d",i),1)
+		_, ok := wd_cache_pair(cache,"one-slot",g,f.path,head,base,"")
+		testing.expect(t,ok)
+	}
+	wd_cache_close(&cache)
+	cache=wd_cache_open(path)
+	f.calls=0
+	got, cached := wd_cache_pair(cache,"one-slot",g,f.path,head,base,"")
+	testing.expect(t,cached)
+	testing.expect_value(t,got.ahead,1)
+	testing.expect_value(t,f.calls,0)
+	stmt := wd_cache_stmt(cache,"SELECT count(*) FROM wd_pairs")
+	defer sqlite3_finalize(stmt)
+	testing.expect_value(t,sqlite3_step(stmt),TASK_CHAIN_SEARCH_SQLITE_ROW)
+	testing.expect_value(t,sqlite3_column_int64(stmt,0),i64(1))
+}
+
+@(test)
+test_wd_CX_B5_startup_invocations_linear_in_refs :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	head := wd_fixture_history(&f,base,"seed-ref",1)
+	g := WD_Git{run=wd_fixture_run,user=&f}
+	for n in ([]int{2,20}) {
+		cache := wd_cache_open(":memory:")
+		defer wd_cache_close(&cache)
+		for i in 0..<n do _=wd_fixture_cmd(&f,"update-ref",fmt.tprintf("refs/heads/wd_%d",i),head)
+		f.calls=0
+		repo, ok := wd_read_repo(g,f.path,"main","git",{root_sha=base,provider="git"})
+		testing.expect(t,ok)
+		fixed := f.calls
+		for i in 0..<n {
+			row, _ := wd_scan_ref(g,cache,&repo,{directory_id="d",task_id="t",branch=fmt.tprintf("wd_%d",i),base_sha=base},false,false)
+			testing.expect_value(t,row.bucket,"unpushed")
+		}
+		testing.expect_value(t,f.calls-fixed,3*n)
+	}
+}
+
+@(test)
+test_wd_CX_B6_100_events_coalesce_at_two_seconds :: proc(t: ^testing.T) {
+	debounce: WD_Debounce
+	rechecks := 0
+	for now in 1000..<5000 {
+		if now<2000 && now%10==0 do wd_changed(&debounce,i64(now))
+		if wd_take_change(&debounce,i64(now)) {
+			testing.expect_value(t,now,3000)
+			rechecks+=1
+		}
+	}
+	testing.expect_value(t,rechecks,1)
+}
+
+@(test)
+test_wd_CX_B7_one_fetch_per_shared_clone_per_interval :: proc(t: ^testing.T) {
+	calls := 0
+	g := WD_Git{
+		run=proc(ctx: rawptr, argv: []string, _: time.Duration, _: string)->(string,int) {
+			if len(argv)>3 && argv[3]=="fetch" do (^int)(ctx)^+=1
+			return "",0
+		},
+		user=&calls,
+	}
+	clone: WD_Fetch
+	for _ in 0..<100 do _=wd_fetch_tick(&clone,g,"/fixture",1000,5000,300_000)
+	testing.expect_value(t,calls,1)
+	testing.expect_value(t,clone.fetched_at,i64(5000))
+	testing.expect(t,wd_fetch_tick(&clone,g,"/fixture",301_000,305_000,300_000))
+	testing.expect_value(t,calls,2)
+}
+
+@(test)
+test_wd_CX_B8_orphan_scan_two_inventory_calls_and_changed_pair_only :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	_ = wd_fixture_history(&f,base,"heimdall/task_orphan",1)
+	_ = wd_fixture_history(&f,base,"claimed",1)
+	g := WD_Git{run=wd_fixture_run,user=&f}
+	cache := wd_cache_open(":memory:")
+	defer wd_cache_close(&cache)
+	claimed := make(map[string]bool)
+	claimed["refs/heads/claimed"]=true
+	defer delete(claimed)
+	for pass in 0..<2 {
+		f.worktree_calls,f.refs_calls=0,0
+		repo, ok := wd_read_repo(g,f.path,"main","git",{root_sha=base,provider="git"})
+		testing.expect(t,ok)
+		testing.expect_value(t,f.worktree_calls,1)
+		testing.expect_value(t,f.refs_calls,1)
+		f.calls=0
+		orphans := wd_scan_orphans(g,cache,"dir",&repo,claimed)
+		if testing.expect_value(t,len(orphans),1) do testing.expect_value(t,orphans[0].possible_task,"task_orphan")
+		testing.expect_value(t,f.calls,3 if pass==0 else 0)
+	}
+}
+
+@(test)
+test_wd_CX_B9_report_only_changes_retry_same_batch_and_reconnect_full :: proc(t: ^testing.T) {
+	Trace :: struct {
+		t: ^testing.T,
+		attempts: int,
+	}
+	trace := Trace{t=t}
+	post :: proc(user: rawptr, report: domain.Work_Report) -> bool {
+		f := (^Trace)(user)
+		f.attempts+=1
+		switch f.attempts {
+		case 1:
+			testing.expect_value(f.t,report.kind,"full_snapshot")
+			testing.expect_value(f.t,len(report.rows),2)
+		case 2,3:
+			testing.expect_value(f.t,report.kind,"delta")
+			if testing.expect_value(f.t,len(report.rows),1) do testing.expect_value(f.t,report.rows[0].bucket,"unpushed")
+		case 4:
+			testing.expect_value(f.t,report.kind,"full_snapshot")
+			testing.expect_value(f.t,len(report.rows),2)
+		case: testing.expect(f.t,false,"unexpected report")
+		}
+		return f.attempts!=2
+	}
+	r := WD_Reporter{want_full=true}
+	defer wd_report_destroy(&r)
+	rows := [?]domain.Work_Observation{{task_id="t1",branch="b1",bucket="unknown"},{task_id="t2",branch="b2",bucket="unknown"}}
+	header := domain.Work_Report{version=1,directory_id="d",destination_ref="main"}
+	testing.expect(t,wd_report_tick(&r,header,rows[:],1000,post,&trace))
+	testing.expect(t,!wd_report_tick(&r,header,rows[:],3000,post,&trace))
+	rows[0].bucket="unpushed"
+	testing.expect(t,!wd_report_tick(&r,header,rows[:],3100,post,&trace))
+	rows[0].bucket="uncommitted"
+	r.want_full=true
+	testing.expect(t,!wd_report_tick(&r,header,rows[:],4000,post,&trace))
+	testing.expect(t,wd_report_tick(&r,header,rows[:],5100,post,&trace))
+	testing.expect(t,wd_report_tick(&r,header,rows[:],7100,post,&trace))
+	testing.expect_value(t,trace.attempts,4)
+}
+
+@(test)
+test_wd_fixture_remote_buckets_and_integration_causes :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	g := WD_Git{run=wd_fixture_run,user=&f}
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	_ = wd_fixture_cmd(&f,"update-ref","refs/remotes/origin/main",base)
+	_ = wd_fixture_cmd(&f,"switch","-c","ticket")
+	row, _ := wd_fixture_scan(&f,g,{},"ticket",base)
+	testing.expect_value(t,row.bucket,"no_work")
+	testing.expect(t,os.write_entire_file(fmt.tprintf("%s/dirty",f.path),[]byte{1})==nil)
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",base)
+	testing.expect_value(t,row.bucket,"uncommitted")
+	_ = os.remove(fmt.tprintf("%s/dirty",f.path))
+	row, _ = wd_fixture_scan(&f,g,{},"missing",base)
+	testing.expect_value(t,row.bucket,"unknown")
+	wd_fixture_edit(&f,"delivered","ticket")
+	head := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",base)
+	testing.expect_value(t,row.bucket,"unpushed")
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",base,true)
+	testing.expect_value(t,row.cause,"push_rejected")
+	_ = wd_fixture_cmd(&f,"update-ref","refs/remotes/origin/ticket",head)
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",base)
+	testing.expect_value(t,row.bucket,"not_landed")
+	testing.expect(t,!row.landed_local)
+	_ = wd_fixture_cmd(&f,"update-ref","refs/heads/main",head)
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",base)
+	testing.expect_value(t,row.bucket,"not_landed")
+	testing.expect(t,row.landed_local)
+	_ = wd_fixture_cmd(&f,"update-ref","refs/heads/main",base)
+	row, _ = wd_fixture_scan(&f,g,{},"ticket","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	testing.expect_value(t,row.cause,"wrong_base")
+	_ = wd_fixture_cmd(&f,"switch","main")
+	wd_fixture_edit(&f,"independent","destination")
+	main := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	_ = wd_fixture_cmd(&f,"update-ref","refs/remotes/origin/main",main)
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",base)
+	testing.expect_value(t,row.bucket,"needs_integration")
+	testing.expect_value(t,row.cause,"diverged")
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",head)
+	testing.expect_value(t,row.cause,"")
+	// The supplied base exists but is not part of the destination ancestry.
+	other := wd_fixture_history(&f,base,"lost-base",1)
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",other)
+	testing.expect_value(t,row.cause,"stale_base")
+	wd_fixture_edit(&f,"delivered","different")
+	main = wd_fixture_cmd(&f,"rev-parse","HEAD")
+	_ = wd_fixture_cmd(&f,"update-ref","refs/remotes/origin/main",main)
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",base)
+	testing.expect_value(t,row.cause,"conflict")
+	_ = wd_fixture_cmd(&f,"update-ref","refs/remotes/origin/main",head)
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",base)
+	testing.expect_value(t,row.bucket,"landed")
+	repo, ok := wd_read_repo(g,f.path,"origin/main","jj",{remote_url_norm="https://example.invalid/repo",provider="jj"})
+	testing.expect(t,ok)
+	row, _ = wd_scan_ref(g,{},&repo,{task_id="t",branch="ticket",base_sha=base},false,false)
+	testing.expect_value(t,row.bucket,"unknown")
+}
+
+@(test)
+test_wd_fixture_merge_squash_rebase_and_cherry_pick_containment :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	g := WD_Git{run=wd_fixture_run,user=&f}
+	base := wd_fixture_cmd(&f,"rev-parse","main")
+	_ = wd_fixture_cmd(&f,"switch","-c","ticket")
+	wd_fixture_edit(&f,"part-a","first")
+	h1 := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	wd_fixture_edit(&f,"part-b","second")
+	head := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	_ = wd_fixture_cmd(&f,"switch","main")
+	wd_fixture_edit(&f,"main-only","unrelated")
+	dest := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	for kind in ([]string{"merge","squash","rebase","pick"}) {
+		_ = wd_fixture_cmd(&f,"switch","-C",kind,dest)
+		switch kind {
+		case "merge": _=wd_fixture_cmd(&f,"merge","--no-ff","--no-edit","ticket")
+		case "squash":
+			_=wd_fixture_cmd(&f,"merge","--squash","ticket")
+			_=wd_fixture_cmd(&f,"commit","-m","squash")
+		case "rebase":
+			_=wd_fixture_cmd(&f,"switch","-C",kind,head)
+			_=wd_fixture_cmd(&f,"rebase","--onto",dest,base)
+		case "pick": _=wd_fixture_cmd(&f,"cherry-pick",h1,head)
+		}
+		tip := wd_fixture_cmd(&f,"rev-parse","HEAD")
+		pair, ok := wd_git_pair(g,f.path,head,tip,"")
+		testing.expectf(t,ok,"could not classify %s",kind)
+		testing.expect_value(t,pair.match,WD_Match.ancestor if kind=="merge" else WD_Match.tree)
+		if kind=="pick" || kind=="squash" {
+			legacy := g
+			legacy.degraded=true
+			old, old_ok := wd_git_pair(legacy,f.path,head,tip,"")
+			testing.expect(t,old_ok)
+			testing.expect_value(t,old.match,WD_Match.patch if kind=="pick" else WD_Match.none)
+		}
+	}
+	testing.expect(t,!wd_git_supports_merge_tree("git version 2.37.9"))
+	testing.expect(t,wd_git_supports_merge_tree("git version 2.38.0"))
+}
+
+@(test)
+test_wd_inventory_driver_paginates_missing_refs_and_reconnects_full :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	Trace :: struct { fixture: ^WD_Fixture, posts: int, delta: bool }
+	trace := Trace{fixture=&f}
+	inventory :: proc(user: rawptr, since: i64, cursor: string) -> (domain.Work_Inventory, bool) {
+		s := (^Trace)(user)
+		item := domain.Work_Inventory_Item{directory_id="d",task_id="t",branch="missing",manual=true}
+		rows := make([]domain.Work_Inventory_Item,1,context.temp_allocator)
+		rows[0]=item
+		if since==0 do return {},false
+		if s.delta && since==2 {
+			rows[0].removed=true
+			return {inventory_revision=3,items=rows},true
+		}
+		if since!=-1 do return {},false
+		if cursor=="" do return {inventory_revision=2,items=rows,next_cursor="last"},true
+		rows[0]={directory_id="d",path=s.fixture.path,destination_ref="main",vcs_kind="git"}
+		return {inventory_revision=2,items=rows},true
+	}
+	post :: proc(user: rawptr, report: domain.Work_Report) -> bool {
+		s := (^Trace)(user)
+		t := s.fixture.t
+		s.posts+=1
+		testing.expect_value(t,report.kind,"full_snapshot")
+		if testing.expect_value(t,len(report.rows),1) {
+			testing.expect_value(t,report.rows[0].branch,"missing")
+			testing.expect_value(t,report.rows[0].bucket,"unknown")
+		}
+		return true
+	}
+	engine := WD_Engine{
+		git={run=wd_fixture_run,user=&f},cache=wd_cache_open(":memory:"),
+		post=post,inventory=inventory,user=&trace,fetch_ms=WD_FETCH_DEFAULT_MS,
+		dirs=make(map[string]^WD_Directory),fetches=make(map[string]^WD_Fetch),
+	}
+	defer wd_engine_destroy(&engine)
+	if !testing.expect(t,wd_inventory_load(&engine,true)) do return
+	wd_engine_tick(&engine,1000,10_000)
+	testing.expect_value(t,trace.posts,1)
+	wd_engine_tick(&engine,3100,12_000)
+	testing.expect_value(t,trace.posts,1)
+	if !testing.expect(t,wd_inventory_load(&engine,true)) do return
+	wd_engine_tick(&engine,5100,14_000)
+	testing.expect_value(t,trace.posts,2)
+	trace.delta=true
+	if !testing.expect(t,wd_inventory_load(&engine,false)) do return
+	testing.expect_value(t,engine.revision,i64(3))
+	testing.expect_value(t,len(engine.dirs["d"].refs),0)
+	wd_engine_tick(&engine,7400,16_000)
+	testing.expect_value(t,trace.posts,2)
+}
+
+@(test)
+test_wd_remote_identity_never_reports_credentials_or_local_paths :: proc(t: ^testing.T) {
+	for example in ([][2]string{
+		{"https://name:secret@Example.INVALID/org/repo.git?access=secret#token","https://example.invalid/org/repo"},
+		{"git@Example.INVALID:org/repo.git","ssh://example.invalid/org/repo"},
+		{"file:///home/fixture/repo",""},
+		{"/home/fixture/repo",""},
+		{"ext::/bin/not-git",""},
+	}) {
+		testing.expect_value(t,wd_normalize_remote(example[0]),example[1])
+	}
+}
+
+@(test)
+test_wd_CX_B1_complete_cold_observation_four_git_calls :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	_ = wd_fixture_cmd(&f,"switch","-c","ticket")
+	wd_fixture_edit(&f,"ticket-file","ticket")
+	head := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	wd_fixture_edit(&f,"upstream-file","already pushed")
+	upstream := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	_ = wd_fixture_cmd(&f,"switch","main")
+	wd_fixture_edit(&f,"local-file","local only")
+	_ = wd_fixture_cmd(&f,"switch","-c","destination")
+	wd_fixture_edit(&f,"remote-file","remote only")
+	remote := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	_ = wd_fixture_cmd(&f,"update-ref","refs/heads/ticket",head)
+	_ = wd_fixture_cmd(&f,"update-ref","refs/remotes/origin/main",remote)
+	_ = wd_fixture_cmd(&f,"update-ref","refs/remotes/origin/ticket",upstream)
+	_ = wd_fixture_cmd(&f,"config","remote.origin.url","https://example.invalid/repo")
+	_ = wd_fixture_cmd(&f,"config","remote.origin.fetch","+refs/heads/*:refs/remotes/origin/*")
+	_ = wd_fixture_cmd(&f,"config","branch.ticket.remote","origin")
+	_ = wd_fixture_cmd(&f,"config","branch.ticket.merge","refs/heads/ticket")
+	for mode in 0..<3 {
+		g := WD_Git{run=wd_fixture_run,user=&f,degraded=mode==0,single_merge=mode==1}
+		cache := wd_cache_open(":memory:")
+		defer wd_cache_close(&cache)
+		repo, ok := wd_read_repo(g,f.path,"origin/main","git",{})
+		if !testing.expect(t,ok) do return
+		testing.expect(t,strings.contains(repo.refs["refs/heads/ticket"].tracking,"behind 1"))
+		item := domain.Work_Inventory_Item{directory_id="dir",task_id="task",branch="ticket",base_sha=base}
+		f.calls=0
+		row, _ := wd_scan_ref(g,cache,&repo,item,false,false)
+		testing.expect_value(t,row.cause,"diverged")
+		testing.expect_value(t,f.calls,4)
+		f.calls=0
+		again, _ := wd_scan_ref(g,cache,&repo,item,false,false)
+		testing.expect_value(t,again,row)
+		testing.expect_value(t,f.calls,0)
+	}
+}
+
+@(test)
+test_wd_push_rejection_is_fenced_to_attempted_head :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	head := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	g := WD_Git{run=wd_fixture_run,user=&f}
+	_ = wd_fixture_cmd(&f,"update-ref","refs/remotes/origin/main",head)
+	_ = wd_fixture_cmd(&f,"switch","-c","ticket")
+	wd_fixture_edit(&f,"before-rejection","committed")
+	attempted := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	testing.expect(t,wd_git_push_non_ff(" ! [rejected] main -> main (non-fast-forward)\n"))
+	testing.expect(t,wd_git_push_non_ff(" ! [rejected] main -> main (fetch first)\n"))
+	testing.expect(t,!wd_git_push_non_ff("fatal: Authentication failed\n"))
+	bridge_work_delivery_note_push(f.path,attempted,true)
+	defer bridge_work_delivery_note_push(f.path,attempted,false)
+	row, _ := wd_fixture_scan(&f,g,{},"ticket",head)
+	testing.expect_value(t,row.cause,"push_rejected")
+	wd_fixture_edit(&f,"new-head","later change")
+	row, _ = wd_fixture_scan(&f,g,{},"ticket",head)
+	testing.expect_value(t,row.bucket,"unpushed")
+	testing.expect_value(t,row.cause,"")
+}

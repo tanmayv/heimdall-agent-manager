@@ -110,3 +110,40 @@ test_wd_http_group_cursors_are_filter_and_group_scoped :: proc(t: ^testing.T) {
 	req.query=fmt.tprintf("group_by=none&filter=active_agents&per_group=2&group=all&cursor=%s",cursor)
 	xc_expect(t,list_task_chains_handler(&f.th,req),400)
 }
+
+@(test)
+test_wd_http_inventory_requires_bridge_and_fences_cursor :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	c := xc_setup(t)
+	defer xc_close(c)
+	f := c.wire
+	c.repos.work_delivery=sqlite.new_work_delivery_repository(&f.conn)
+	svc := work_delivery.Service{uow_factory=&c.uow,reads=&c.repos.work_delivery}
+	bh := Bridge_Handlers{bridges=&f.br_svc,work_delivery=&svc}
+	for id in ([]string{"dir_wd_a","dir_wd_b"}) {
+		_, ok, err := iface.taskchain_save_directory(&f.tc_repo,domain.Task_Chain_Directory{
+			directory_id=id,chain_id=f.chain_id,owner_user_id=f.owner,bridge_id=f.bridge_pin,path=fmt.tprintf("/%s",id),
+		})
+		if !testing.expect(t,ok,err.message) do return
+	}
+	path := "/api/v1/bridges/work-delivery/inventory"
+	req := wire_cookie_request(f,"GET",path,"")
+	xc_expect(t,work_delivery_inventory_handler(&bh,req),401)
+	req.headers=f.agent_headers[:1]
+	req.query="limit=1&bridge_id=not_the_calling_bridge&owner=not_the_calling_owner"
+	post := work_delivery_inventory_handler(&bh,req)
+	xc_expect(t,post,200)
+	body: struct { data: domain.Work_Inventory }
+	err := json.unmarshal_string(post.body,&body,allocator=context.temp_allocator)
+	if !testing.expect(t,err==nil && len(body.data.items)==1,post.body) do return
+	testing.expect_value(t,body.data.items[0].directory_id,"dir_wd_a")
+	if !testing.expect(t,body.data.next_cursor!="") do return
+	req.query=fmt.tprintf("limit=1&cursor=%s",body.data.next_cursor)
+	xc_expect(t,work_delivery_inventory_handler(&bh,req),200)
+	req.query=fmt.tprintf("limit=1&cursor=%s&since_revision=0",body.data.next_cursor)
+	xc_expect(t,work_delivery_inventory_handler(&bh,req),400)
+	req.query=fmt.tprintf("since_revision=%d",body.data.inventory_revision)
+	unchanged := work_delivery_inventory_handler(&bh,req)
+	xc_expect(t,unchanged,200)
+	testing.expect(t,strings.contains(unchanged.body,`"items":[]`))
+}

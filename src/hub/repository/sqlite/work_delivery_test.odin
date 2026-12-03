@@ -778,3 +778,85 @@ test_wd_registration_replay_follows_current_directory_mapping :: proc(t: ^testin
 		testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
 	}
 }
+
+@(test)
+test_wd_CX_H16_H17_inventory_keyset_and_unchanged_at_two_scales :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	wd_apply_ok(t,&f,wd_sample())
+	wd_explain(t,&f,WD_INVENTORY_CLOCK,"SEARCH wd_inventory_clock USING PRIMARY KEY",true)
+	wd_explain(t,&f,WD_INVENTORY_FULL,"SEARCH k USING INDEX wd_inventory_full",true)
+	wd_explain(t,&f,WD_INVENTORY_DELTA,"SEARCH k USING INDEX wd_inventory_delta",true)
+	for scale in ([]int{10,1000}) {
+		seed := fmt.tprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d)
+		 INSERT OR IGNORE INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
+		 SELECT printf('inv_%%04d',i),'chain_a','alice','Inventory','','' FROM n;
+		 INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
+		 SELECT t.task_id,c.clone_id,'dir_a','missing/ref','','',2,0,0,0
+		 FROM tasks t CROSS JOIN vcs_clones c WHERE t.task_id GLOB 'inv_*' AND c.bridge_id='bridge_a';`,scale)
+		if !testing.expect(t,exec(&f.conn,seed)) do return
+		trace: WD_Trace
+		wd_trace(f.conn.db,1,wd_test_trace,&trace)
+		full, cursor, err := wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=3})
+		testing.expect_value(t,trace.count,2)
+		testing.expect_value(t,err.code,domain.Error_Code.None)
+		if !testing.expect_value(t,len(full.items),3) do return
+		testing.expect_value(t,full.items[0].path,"/repo")
+		testing.expect_value(t,full.items[1].head_sha,"")
+		testing.expect_value(t,full.items[1].bucket,"unknown")
+		testing.expect(t,cursor.directory_id!="")
+		trace={}
+		next, _, page_err := wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=3,after=cursor})
+		testing.expect_value(t,trace.count,2)
+		testing.expect_value(t,page_err.code,domain.Error_Code.None)
+		if testing.expect_value(t,len(next.items),3) do testing.expect(t,next.items[0].task_id>full.items[2].task_id)
+		trace={}
+		empty, _, poll_err := wd_inventory(&f.conn,"alice","bridge_a",{since=full.inventory_revision,limit=3})
+		testing.expect_value(t,trace.count,1)
+		testing.expect_value(t,poll_err.code,domain.Error_Code.None)
+		testing.expect_value(t,len(empty.items),0)
+		wd_trace(f.conn.db,0,nil,nil)
+	}
+}
+
+@(test)
+test_wd_inventory_tombstones_owner_bridge_and_path_scope :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	wd_apply_ok(t,&f,wd_sample())
+	reg_err := delivery.register(&f.service,f.agent,"task_0000",{directory_id="dir_a",branch="not-on-disk",base_sha=WD_HEAD_A})
+	testing.expect_value(t,reg_err.code,domain.Error_Code.None)
+	before, _, read_err := wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=10})
+	testing.expect_value(t,read_err.code,domain.Error_Code.None)
+	if !testing.expect_value(t,len(before.items),2) do return
+	testing.expect(t,before.items[1].manual)
+	testing.expect_value(t,before.items[1].branch,"not-on-disk")
+	foreign_owner, _, _ := wd_inventory(&f.conn,"bob","bridge_a",{since=-1,limit=10})
+	testing.expect_value(t,len(foreign_owner.items),0)
+	foreign_bridge, _, _ := wd_inventory(&f.conn,"alice","bridge_b",{since=-1,limit=10})
+	if !testing.expect_value(t,len(foreign_bridge.items),1) do return
+	testing.expect_value(t,foreign_bridge.items[0].directory_id,"dir_b")
+	testing.expect(t,exec(&f.conn,`UPDATE task_chain_directories SET bridge_id='bridge_b',path='/moved' WHERE directory_id='dir_a';`))
+	old, _, _ := wd_inventory(&f.conn,"alice","bridge_a",{since=before.inventory_revision,limit=10})
+	if !testing.expect_value(t,len(old.items),2) do return
+	for tombstone in old.items {
+		testing.expect(t,tombstone.removed)
+		testing.expect_value(t,tombstone.path,"")
+		testing.expect_value(t,tombstone.base_sha,"")
+	}
+	moved, _, _ := wd_inventory(&f.conn,"alice","bridge_b",{since=foreign_bridge.inventory_revision,limit=10})
+	if !testing.expect_value(t,len(moved.items),1) do return
+	testing.expect_value(t,moved.items[0].path,"/moved")
+	testing.expect(t,exec(&f.conn,`UPDATE task_chain_directories SET bridge_id='bridge_a',path='/repo' WHERE directory_id='dir_a';`))
+	back, _, _ := wd_inventory(&f.conn,"alice","bridge_a",{since=old.inventory_revision,limit=10})
+	if !testing.expect_value(t,len(back.items),2) do return
+	testing.expect(t,back.items[1].manual)
+	testing.expect_value(t,back.items[1].branch,"not-on-disk")
+	testing.expect(t,exec(&f.conn,`DELETE FROM tasks WHERE task_id='task_0000';`))
+	deleted, _, _ := wd_inventory(&f.conn,"alice","bridge_a",{since=back.inventory_revision,limit=10})
+	if !testing.expect_value(t,len(deleted.items),1) do return
+	testing.expect(t,deleted.items[0].removed)
+	testing.expect_value(t,deleted.items[0].task_id,"task_0000")
+}

@@ -126,3 +126,26 @@ Work_Group_Result :: struct {
 	group: Work_Chain_Group,
 	next: Work_Page,
 }
+
+Work_Inventory_Item :: struct {
+	directory_id, path, destination_ref, vcs_kind: string,
+	task_id, branch, base_sha, head_sha, bucket: string,
+	manual, removed: bool,
+}
+
+Work_Inventory :: struct {
+	inventory_revision: i64,
+	items: []Work_Inventory_Item,
+	next_cursor: string,
+}
+
+Work_Inventory_Key :: struct {
+	revision, through: i64,
+	directory_id, task_id, branch: string,
+}
+
+Work_Inventory_Request :: struct {
+	since: i64, // -1 means a full inventory, zero is a valid delta watermark
+	limit: int,
+	after: Work_Inventory_Key,
+}

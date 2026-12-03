@@ -11,5 +11,6 @@ Work_Delivery_Repository :: struct {
 	pending_tasks: proc(ctx: rawptr, owner, chain: string, page: domain.Work_Page_Request) -> ([]domain.Work_Read_Task, domain.Work_Page, domain.Domain_Error),
 	groups: proc(ctx: rawptr, owner: string, q: domain.Work_Group_Query, limit: int) -> ([]domain.Work_Group_Result, domain.Domain_Error),
 	group_page: proc(ctx: rawptr, owner, key: string, q: domain.Work_Group_Query, page: domain.Work_Page_Request) -> (domain.Work_Group_Result, domain.Domain_Error),
+	inventory: proc(ctx: rawptr, owner, bridge: string, q: domain.Work_Inventory_Request) -> (domain.Work_Inventory, domain.Work_Inventory_Key, domain.Domain_Error),
 	register: proc(ctx: rawptr, owner, bridge, task: string, registration: domain.Work_Registration) -> domain.Domain_Error,
 }
