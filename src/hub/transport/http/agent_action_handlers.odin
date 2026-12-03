@@ -133,6 +133,26 @@ agent_action_lease_submit_handler :: proc(ctx: rawptr, req: Request) -> Response
 	return respond_success(body, req.request_id, auth_ctx_server_time(req), 200)
 }
 
+// POST /api/v1/agent-actions/lease/withdraw  params: {task_id, reason}
+agent_action_lease_withdraw_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Action_Handlers)(ctx)
+	auth, inst, ok, resp := require_instance_action_auth(h, req)
+	if !ok do return resp
+	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
+	params := verbatim_params(req.body)
+	res, withdrawn, err := taskv2.lease_withdraw(h.task_engine, auth, contracts.Lease_Withdraw_Input{
+		task_id = json_string(params, "task_id"), reason = json_string(params, "reason"),
+	})
+	if !withdrawn do return respond_error(err, req.request_id)
+	publish_agent_action(h, inst, "lease_withdraw", fmt.tprintf("withdrew submission for %s", res.task.task_id))
+	wire := Lease_Next_Wire{
+		status = res.status, lease = make_lease_wire(res.lease), task = make_simple_task_wire(res.task),
+		pack = json_value_or_null(res.pack_json), pack_version = res.pack_version,
+	}
+	data, _ := json.marshal(wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
+	return respond_success(string(data), req.request_id, auth_ctx_server_time(req), 200)
+}
+
 // POST /api/v1/agent-actions/lease/handoff  params: {lease_id?, summary, handoff?, vcs?}
 agent_action_lease_handoff_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Agent_Action_Handlers)(ctx)

@@ -15,14 +15,20 @@ Requirements_Submission :: struct {
 	revision: i64,
 	attempt_no: int,
 	head, snapshot: string,
+	author_instance_id: string,
+	replaces_withdrawn: bool,
 }
 
 requirements_submission :: proc(events: []domain.Task_Event, attempt: int) -> Requirements_Submission {
 	out := Requirements_Submission{revision = 1, attempt_no = attempt}
 	for event in events {
+		if event.kind == EV_SUBMISSION_WITHDRAWN && jsonx.extract_int(event.payload_json, "attempt_no", 0, true) < attempt {
+			out.replaces_withdrawn = true
+		}
 		if event.kind != EV_SUBMITTED || jsonx.extract_int(event.payload_json, "attempt_no", 0, true) != attempt do continue
 		out.revision = i64(jsonx.extract_int(event.payload_json, "requirements_revision", 1, true))
 		out.event_id = event.event_id
+		out.author_instance_id = event.actor_id if event.actor_kind == ACTOR_AGENT else ""
 		out.head = jsonx.extract_string(event.payload_json, "head", "", true, context.temp_allocator)
 		out.snapshot, _ = raw_object_field(event.payload_json, "requirements")
 	}
@@ -105,7 +111,9 @@ requirements_review_guard :: proc(svc: ^Service, task: domain.Task, input: Revie
 	current := requirements_state(events).revision
 	submitted := requirements_submission(events, task.attempt_no)
 	if current != submitted.revision do return domain.domain_error(.Conflict, "requirements changed after submission; worker rework is required")
-	if current == 1 && input.requirements_revision == 0 do return {}
+	// A withdrawal invalidates any verdict drafted for the old submission,
+	// even when the requirements revision and VCS head have not changed.
+	if current == 1 && input.requirements_revision == 0 && !submitted.replaces_withdrawn do return {}
 	if input.requirements_revision != current || input.expected_attempt_no != task.attempt_no || input.expected_head != submitted.head {
 		return domain.domain_error(.Conflict, "review context is stale; reload the submitted attempt and requirements")
 	}
@@ -118,10 +126,11 @@ requirements_review_guard :: proc(svc: ^Service, task: domain.Task, input: Revie
 // knows only the attempt it was raised for, so it binds the rest here. The guard
 // still refuses a verdict when that attempt is no longer the one in review, or the
 // requirements changed after it was submitted.
-user_review_context :: proc(svc: ^Service, task: domain.Task, attempt_no: int) -> (requirements_revision: i64, head: string, err: domain.Domain_Error) {
+user_review_context :: proc(svc: ^Service, task: domain.Task, attempt_no: int) -> (requirements_revision: i64, head: string, replaces_withdrawn: bool, err: domain.Domain_Error) {
 	events, lerr := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
-	if lerr.code != .None do return 0, "", lerr
-	return requirements_state(events).revision, requirements_submission(events, attempt_no).head, {}
+	if lerr.code != .None do return 0, "", false, lerr
+	submission := requirements_submission(events, attempt_no)
+	return requirements_state(events).revision, submission.head, submission.replaces_withdrawn, {}
 }
 
 requirements_review_binding :: proc(svc: ^Service, task: domain.Task, payload: ^Json_Object) -> domain.Domain_Error {
@@ -199,6 +208,7 @@ requirements_pack_json :: proc(svc: ^Service, task: domain.Task, lease: domain.T
 	json_int(&p, "submitted_revision", submitted.revision)
 	json_int(&p, "submitted_attempt_no", i64(submitted.attempt_no))
 	json_str(&p, "submitted_head", submitted.head)
+	json_bool(&p, "review_binding_required", state.revision > 1 || submitted.replaces_withdrawn)
 	if submitted.event_id > 0 do json_str(&p, "submitted_fetch", fmt.tprintf("ham-ctl task fetch %s '#%d'", task.task_id, submitted.event_id))
 	if submitted.snapshot != "" && len(submitted.snapshot) <= 2048 do json_raw(&p, "submitted_requirements", submitted.snapshot)
 	json_bool(&p, "review_checkpoint_required", task.state == .In_Review && submitted.revision != state.revision)

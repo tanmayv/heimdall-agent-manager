@@ -155,6 +155,8 @@ export function describeTaskEvent(ev: TaskEventWire, names: TaskNames): Describe
         };
       }
       return known(`${who} submitted the work for review${attempt(p)}`);
+    case 'submission_withdrawn':
+      return known(`${who} withdrew the submission${attempt(p)}${s(p.reason) ? `: ${s(p.reason)}` : ''}`);
     case 'blocked': {
       const w = p.waiting_on || {};
       const on = s(w.kind) === 'human' ? 'you' : s(w.kind) ? s(w.kind).replace(/_/g, ' ') : 'input';

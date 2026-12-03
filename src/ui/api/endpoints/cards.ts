@@ -51,6 +51,16 @@ export type Card = {
   updated_at: string;
 };
 
+// A native review card can keep its ID after resubmission. Use the card the
+// user actually saw, not a fresh lookup just before sending the decision.
+export function displayedCardReviewAttempt(card: Pick<Card, 'provider' | 'guard'>): number | undefined {
+  if (card.provider !== 'task_validation' || card.guard?.expected_attention !== 'review') return undefined;
+  const attempt = card.guard.expected_attempt;
+  return typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt > 0 ? attempt : undefined;
+}
+
+type CardDecisionArg = { id?: string; cardId?: string; expectedAttemptNo?: number };
+
 export type ListCardsQueryArg = {
   projectId?: string;
   status?: string;
@@ -273,12 +283,12 @@ export const cardsApi = heimdallApi.injectEndpoints({
       invalidatesTags: [{ type: 'Cards' as const, id: 'LIST' }],
     }),
 
-    acceptCard: build.mutation<Card, { id?: string; cardId?: string }>({
+    acceptCard: build.mutation<Card, CardDecisionArg>({
       queryFn: async (arg) => {
         const id = arg.cardId || arg.id;
         if (!id) return { error: { status: 'CUSTOM_ERROR', error: 'Missing card id' } as any };
         try {
-          const card = takeAppLink(await cookieMutation(`/cards/${encodeURIComponent(id)}/accept`, 'POST', {}));
+          const card = takeAppLink(await cookieMutation(`/cards/${encodeURIComponent(id)}/accept`, 'POST', { expected_attempt_no: arg.expectedAttemptNo }));
           return { data: card };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: cardErrorText(error, 'Failed to accept card') } as any };
@@ -293,12 +303,15 @@ export const cardsApi = heimdallApi.injectEndpoints({
       ],
     }),
 
-    rejectCard: build.mutation<Card, { id?: string; cardId?: string }>({
+    rejectCard: build.mutation<Card, CardDecisionArg & { summary?: string }>({
       queryFn: async (arg) => {
         const id = arg.cardId || arg.id;
         if (!id) return { error: { status: 'CUSTOM_ERROR', error: 'Missing card id' } as any };
         try {
-          const card = await cookieMutation(`/cards/${encodeURIComponent(id)}/reject`, 'POST', {});
+          const card = await cookieMutation(`/cards/${encodeURIComponent(id)}/reject`, 'POST', {
+            expected_attempt_no: arg.expectedAttemptNo,
+            summary: arg.summary,
+          });
           return { data: card };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: cardErrorText(error, 'Failed to reject card') } as any };

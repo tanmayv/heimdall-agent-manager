@@ -4,11 +4,27 @@ import "core:encoding/json"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
 
 // Task System v2 (M2) ctl surface: the brief param builder behind
 // `task create/update` and the per-task rendering of a publish 422
 // brief_incomplete (both envelopes). Pure procs, no bridge/hub involved.
+
+@(test)
+test_lease_withdraw_cli_requires_task_and_reason :: proc(t: ^testing.T) {
+	for c in ([?]struct {task, reason: string}{{"", "Changed scope"}, {"task_plan", " "}}) {
+		_, valid := ctl_v2_lease_withdraw_params(c.task, {"--reason", c.reason})
+		testing.expect(t, !valid, "omitted task or blank reason is invalid")
+	}
+	raw, ok := ctl_v2_lease_withdraw_params("task_plan", {"--reason", "  Plan needs \"pilot\" first.  "})
+	if !testing.expect(t, ok) do return
+	input: contracts.Lease_Withdraw_Input
+	err := json.unmarshal(transmute([]u8)raw, &input, allocator = context.temp_allocator)
+	testing.expect(t, err == nil)
+	testing.expect_value(t, input.task_id, "task_plan")
+	testing.expect_value(t, input.reason, "Plan needs \"pilot\" first.")
+}
 
 @(test)
 test_task_brief_json_from_flags :: proc(t: ^testing.T) {

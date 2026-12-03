@@ -13,6 +13,7 @@ import { EditedText } from './RequirementsEditorModal';
 export type ActivityTab = 'all' | 'comments' | 'requirements' | 'handoffs' | 'raw';
 
 const HANDOFF_KINDS = new Set(['submitted', 'handoff']);
+const HANDOFF_HISTORY_KINDS = new Set([...HANDOFF_KINDS, 'submission_withdrawn']);
 
 export interface TicketActivityProps {
   chainId: string;
@@ -154,7 +155,7 @@ function RequirementChanges({ history, rawHistory, names, now, truncated }: { hi
 function EventFeed({ chainId, taskId, names, now, mode }: { chainId: string; taskId: string; names: TaskNames; now: number; mode: 'all' | 'handoffs' | 'raw' }) {
   const { data, isFetching, error } = useFetchTaskEventsQuery({ chainId, taskId });
   const events = useMemo(() => [...((data?.events || []) as TaskEventWire[])].sort((a, b) => (b.event_id ?? 0) - (a.event_id ?? 0)), [data?.events]);
-  const shown = useMemo(() => (mode === 'handoffs' ? events.filter((e) => HANDOFF_KINDS.has(String(e.kind))) : events), [events, mode]);
+  const shown = useMemo(() => (mode === 'handoffs' ? events.filter((e) => HANDOFF_HISTORY_KINDS.has(String(e.kind))) : events), [events, mode]);
   if (error) return <Text role="caption" tone="danger">Could not load activity.</Text>;
   if (!data && isFetching) return <Text role="caption" tone="faint">Loading activity…</Text>;
   return (

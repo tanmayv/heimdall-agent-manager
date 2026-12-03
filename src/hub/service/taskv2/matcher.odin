@@ -817,14 +817,18 @@ inline_bridge_refusal :: proc(task: domain.Task, fleet: domain.Task_Chain_Fleet,
 }
 
 // grant_inline_task_for_instance: the work pass of grant_inline_for_instance
-// restricted to ONE named task (lease switch). Returns why it cannot be granted.
-grant_inline_task_for_instance :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, inst: domain.Agent_Instance, task_id: domain.Task_ID, trigger: Trigger) -> (domain.Task_Lease, domain.Task, bool, domain.Domain_Error) {
+// restricted to one named task. Withdrawal can resume a proven author who
+// took the original work through an explicit claim outside the managed fleet.
+grant_inline_task_for_instance :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, inst: domain.Agent_Instance, task_id: domain.Task_ID, trigger: Trigger, resume_author := false) -> (domain.Task_Lease, domain.Task, bool, domain.Domain_Error) {
 	if chain.publish_state != .Published || chain.status != .Active do return {}, {}, false, domain.domain_error(.Conflict, "chain is not active")
 	ctx, ok, err := load_match_context(svc, chain, with_tasks = false)
 	if !ok do return {}, {}, false, err
 	defer destroy_match_context(&ctx)
 	fleet, has_fleet := puller_fleet_row(&ctx, inst, is_coordinator(svc, chain, inst.agent_instance_id))
-	if !has_fleet do return {}, {}, false, domain.domain_error(.Conflict, "this agent has no fleet row in the chain")
+	if !has_fleet {
+		if !resume_author do return {}, {}, false, domain.domain_error(.Conflict, "this agent has no fleet row in the chain")
+		fleet = {task_chain_id = chain.chain_id, agent_id = inst.agent_id, capacity = 1}
+	}
 	if fleet.paused do return {}, {}, false, domain.domain_error(.Conflict, "this agent's fleet row is paused on the chain")
 	// One point read of the named task, not the chain's tasks.
 	if task, found, _ := iface.taskchain_get_task(svc.repo, task_id); found && task.chain_id == chain.chain_id && task.owner_user_id == chain.owner_user_id {
@@ -838,6 +842,7 @@ grant_inline_task_for_instance :: proc(svc: ^Service, u: ^Uow, chain: domain.Tas
 			chain = chain, task = task, instance = inst,
 			kind = domain.LEASE_KIND_WORK, delivery = domain.LEASE_DELIVERY_INLINE,
 			placement = placement, actor = Actor{kind = ACTOR_AGENT, id = inst.agent_instance_id}, trigger = trigger,
+			explicit_identity = resume_author && !has_fleet,
 		})
 		if !gok do return {}, {}, false, gerr
 		fresh, _, _ := iface.taskchain_get_task(svc.repo, task.task_id)

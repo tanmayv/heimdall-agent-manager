@@ -92,9 +92,11 @@ bridge_lease_verbs_routed :: proc(t: ^testing.T) {
 	testing.expect(t, block.kind == .Envelope && bridge_agent_route_target(block) == "/api/v1/agent-actions/lease/block", "lease.block relays")
 	review := bridge_agent_route("agent.review.post", `{"verdict":"approve"}`)
 	testing.expect(t, review.kind == .Envelope && bridge_agent_route_target(review) == "/api/v1/agent-actions/review/post", "review.post relays")
+	withdraw := bridge_agent_route("agent.lease.withdraw", `{"task_id":"task_plan","reason":"The rollout changed"}`)
+	testing.expect(t, withdraw.kind == .Local && withdraw.local_op == "lease.withdraw" && bridge_agent_route_target(withdraw) == "/api/v1/agent-actions/lease/withdraw", "withdraw relays and refreshes the local task context")
 	fetch := bridge_agent_route("agent.task.fetch", `{"task_id":"task_1","ref":"#evt_1"}`)
 	testing.expect(t, fetch.kind == .Envelope && bridge_agent_route_target(fetch) == "/api/v1/agent-actions/task/fetch", "task.fetch relays")
-	for m in ([?]string{"agent.lease.next", "agent.lease.heartbeat", "agent.lease.submit", "agent.lease.handoff", "agent.lease.block", "agent.review.post", "agent.task.fetch"}) {
+	for m in ([?]string{"agent.lease.next", "agent.lease.heartbeat", "agent.lease.submit", "agent.lease.withdraw", "agent.lease.handoff", "agent.lease.block", "agent.review.post", "agent.task.fetch"}) {
 		testing.expectf(t, bridge_agent_method_allowed(m), "%s allow-listed", m)
 	}
 }

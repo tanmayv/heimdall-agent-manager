@@ -217,6 +217,11 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			if !v.in_review do continue
 			v.in_review = false
 			v.last_release = .Replaced // requirement changes do not spend worker failure budget
+		case EV_SUBMISSION_WITHDRAWN:
+			if !v.in_review || jsonx.extract_int(ev.payload_json, "attempt_no", 0, true) != v.attempt_no do continue
+			v.in_review = false
+			v.review_lease_count = 0
+			v.last_release = .Replaced // replacement submission gets its own, non-counting attempt
 		case EV_CHANGES_REQUESTED:
 			// Verdicts only mean something while the task awaits review.
 			if !v.in_review do continue
