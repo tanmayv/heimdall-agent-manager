@@ -13,6 +13,7 @@ package main
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem/virtual"
 import "core:net"
 import "core:os"
 import "core:path/filepath"
@@ -43,7 +44,8 @@ ctl_extension_command :: proc(cmd: []string, args: []string) {
 		if !ok do return
 		env.ts = ctl_extension_now_rfc3339()
 		env.permission_timeout_ms = ext.permission_timeout_from_env()
-		out := ext.hook_run(provider, raw, env, ctl_extension_send)
+		out := ctl_extension_run_hook(provider, raw, env, ctl_extension_send)
+		defer delete(out)
 		if out != "" do fmt.println(out)
 	case "event":
 		if !ext.env_ready(env) do return
@@ -85,6 +87,19 @@ ctl_extension_command :: proc(cmd: []string, args: []string) {
 		print_help_extension()
 		os.exit(2)
 	}
+}
+
+// Mapping and synchronous delivery share a scratch arena. Only nonempty
+// stdout text survives the call and is owned by the caller.
+ctl_extension_run_hook :: proc(provider, raw: string, env: ext.Hook_Env, send: ext.Send_Proc) -> string {
+	stdout_allocator := context.allocator
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch) != nil do return ""
+	defer virtual.arena_destroy(&scratch)
+	context.temp_allocator = virtual.arena_allocator(&scratch)
+	context.allocator = context.temp_allocator
+	out := ext.hook_run(provider, raw, env, send)
+	return strings.clone(out, stdout_allocator) if out != "" else ""
 }
 
 // ctl_extension_read_stdin reads fd 0 directly. Opening /dev/stdin (as the other
