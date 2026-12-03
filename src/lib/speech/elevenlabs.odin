@@ -5,11 +5,82 @@ import "core:encoding/base64"
 import "core:encoding/json"
 import "core:strings"
 import "core:time"
+import "core:unicode/utf8"
+import c "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
 
 ELEVEN_AUDIO_LIMIT :: 8 * 1024 * 1024
 ELEVEN_FRAME_LIMIT :: 2 * 1024 * 1024
 ELEVEN_WIRE_LIMIT :: 16 * 1024 * 1024
+ELEVEN_ERROR_CODE :: "voice_elevenlabs_provider_error"
+ELEVEN_ERROR_MESSAGE_LIMIT :: 200
+
+elevenlabs_provider_failure :: proc(reason: string) -> bool {
+	return reason == ELEVEN_ERROR_CODE || strings.has_prefix(reason, ELEVEN_ERROR_CODE + ": ")
+}
+
+@(private)
+elevenlabs_error_field :: proc(value: json.Value, p: Provider, req: httpc.Request, limit: int) -> string {
+	field, ok := value.(json.String)
+	if !ok do return ""
+	raw := string(field)
+	// Omit a suspect field altogether. Never truncate before checking for an
+	// echoed credential, emit a serialized error object, or include a URL.
+	if !c.voice_field_clean(raw, limit) || !utf8.valid_string(raw) do return ""
+	text := strings.trim_space(raw)
+	lower := strings.to_lower(text, context.temp_allocator)
+	for marker in ([13]string{"xi-api-key", "x-api-key", "api_key:", "api_key=", "authorization", "cookie",
+		"bearer ", "basic ", "token ", "sk_", "://", "%", "\\"}) {
+		if strings.contains(lower, marker) do return ""
+	}
+	if p.secrets.api_key != "" && strings.contains(raw, p.secrets.api_key) do return ""
+	for header in p.secrets.secret_headers {
+		if header.value != "" && strings.contains(raw, header.value) do return ""
+	}
+	for header in req.headers {
+		if header.value != "" && strings.contains(raw, header.value) do return ""
+		if strings.contains(lower, strings.to_lower(header.name, context.temp_allocator)) do return ""
+	}
+	for param in req.query {
+		if param.value != "" && strings.contains(raw, param.value) do return ""
+		if strings.contains(lower, strings.to_lower(param.name, context.temp_allocator)) do return ""
+	}
+	return text
+}
+
+@(private)
+elevenlabs_error :: proc(p: Provider, req: httpc.Request, code, status, message, problem, detail: json.Value) -> Speech_Error {
+	code, status, message, problem, detail := code, status, message, problem, detail
+	// Stream errors can be flat or carry the API's structured error detail.
+	if object, ok := detail.(json.Object); ok {
+		code, status, message = object["code"], object["status"], object["message"]
+	} else if object, ok := problem.(json.Object); ok {
+		code, status, message = object["code"], object["status"], object["message"]
+	}
+	tag: string
+	for value in ([3]json.Value{code, status, problem}) {
+		candidate := elevenlabs_error_field(value, p, req, 48)
+		if c.voice_token_valid(candidate, 48) {
+			tag = candidate
+			break
+		}
+	}
+	for value in ([3]json.Value{message, problem, detail}) {
+		if text := elevenlabs_error_field(value, p, req, ELEVEN_ERROR_MESSAGE_LIMIT); text != "" && text != tag {
+			if tag != "" do return Speech_Error(strings.concatenate({ELEVEN_ERROR_CODE, ": ", tag, " - ", text}, context.temp_allocator))
+			return Speech_Error(strings.concatenate({ELEVEN_ERROR_CODE, ": ", text}, context.temp_allocator))
+		}
+	}
+	if tag != "" do return Speech_Error(strings.concatenate({ELEVEN_ERROR_CODE, ": ", tag}, context.temp_allocator))
+	return ELEVEN_ERROR_CODE
+}
+
+@(private)
+elevenlabs_nonempty_error_field :: proc(value: json.Value) -> bool {
+	if text, ok := value.(json.String); ok do return text != ""
+	if flag, ok := value.(json.Boolean); ok do return bool(flag)
+	return value != nil
+}
 
 @(private)
 elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: Synthesis_Format,
@@ -33,7 +104,9 @@ elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: 
 	append(&query, httpc.Query_Param{"auto_mode", "true"})
 	// ElevenLabs accepts ISO 639-1 here, not a BCP-47 region or script.
 	language := stt_language(settings.language, p.config.language)
-	if len(language) >= 2 && (len(language) == 2 || language[2] == '-') {
+	// The endpoint defaults to multilingual v2, which does not accept language_code.
+	if p.config.model != "" && p.config.model != "eleven_multilingual_v2" &&
+	   len(language) >= 2 && (len(language) == 2 || language[2] == '-') {
 		append(&query, httpc.Query_Param{"language_code", language[:2]})
 	}
 	raw, ue := httpc.build_url(req.url, req.path, query[:], context.temp_allocator)
@@ -59,10 +132,14 @@ elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: 
 		if !ok do return {}, {}, "voice_invalid_extra_fields"
 		init = fields
 	}
-	delete_key(&init, "xi_api_key")
+	for key in ([3]string{"xi_api_key", "xi-api-key", "authorization"}) do delete_key(&init, key)
 	voice_settings, has := init["voice_settings"].(json.Object)
 	if !has do voice_settings = make(json.Object, context.temp_allocator)
-	voice_settings["speed"] = json.Float(p.config.speed if p.config.speed > 0 else 1)
+	// Match the documented RealtimeVoiceSettings defaults when the user did
+	// not override them. The generic voice speed range is wider than ElevenLabs'.
+	if _, ok := voice_settings["stability"]; !ok do voice_settings["stability"] = json.Float(0.5)
+	if _, ok := voice_settings["similarity_boost"]; !ok do voice_settings["similarity_boost"] = json.Float(0.75)
+	voice_settings["speed"] = json.Float(clamp(p.config.speed, 0.7, 1.2) if p.config.speed > 0 else 1)
 	init["voice_settings"] = voice_settings
 	init["text"] = json.String(" ")
 	send :: proc(socket: ^httpc.WebSocket, payload: json.Object, start: time.Tick, timeout: time.Duration, cancel: ^bool) -> bool {
@@ -111,11 +188,14 @@ elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: 
 		event: struct {
 			audio: string,
 			isFinal, is_final: bool,
-			error, message: string,
+			code, status, message, error, detail: json.Value,
 		}
 		if json.unmarshal(message[:], &event, allocator = context.temp_allocator) != nil do return out, meter, "voice_elevenlabs_bad_frame"
 		clear(&message)
-		if event.error != "" || event.message != "" do return out, meter, "voice_elevenlabs_provider_error"
+		if elevenlabs_nonempty_error_field(event.error) || elevenlabs_nonempty_error_field(event.message) ||
+		   elevenlabs_nonempty_error_field(event.code) || elevenlabs_nonempty_error_field(event.detail) {
+			return out, meter, elevenlabs_error(p, req, event.code, event.status, event.message, event.error, event.detail)
+		}
 		final = event.isFinal || event.is_final
 		if event.audio == "" do continue
 		bytes, decode_err := base64.decode(event.audio, allocator = context.temp_allocator)

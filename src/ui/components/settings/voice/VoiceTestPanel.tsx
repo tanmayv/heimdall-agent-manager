@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Panel, Text, Textarea } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
+import { elevenLabsErrorText } from '../../../services/voice/providerError';
 import { voiceApi, type VoiceProfile, type VoiceProvider, type VoiceTestResult } from '../../../api/voice';
 import { VoiceButton, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
 import { bytesToBase64, getVoiceSample, linear16VoiceTest, recordVoiceTest, testAudioBlob } from './voiceTestAudio';
@@ -18,7 +19,7 @@ function checkResult(result: VoiceTestResult) {
       voice_unsupported_protocol: 'This protocol does not support that test yet.',
       voice_invalid_model_listing: 'The provider did not return a model list.',
     };
-    throw new Error(messages[result.error] || result.error || 'The provider test failed.');
+    throw new Error(elevenLabsErrorText(result.error) ?? (messages[result.error] || result.error || 'The provider test failed.'));
   }
   return result;
 }

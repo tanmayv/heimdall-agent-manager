@@ -338,6 +338,13 @@ uiTest('run connection, STT, TTS, and a two-provider round trip against the test
   assert.match(ui.content('voice-provider-row-vp_stt'), /Last test failed/);
 });
 
+uiTest('shows sanitized ElevenLabs diagnostics for a failed TTS test', async t => {
+  const ui = await setup(t, true);
+  ui.failNextTest('voice_elevenlabs_provider_error: voice_not_found - Choose another voice.');
+  await ui.click('voice-test-tts');
+  assert.match(ui.content('voice-test-panel'), /ElevenLabs could not generate speech[.] voice_not_found - Choose another voice[.]/);
+});
+
 uiTest('save profile changes without an option to queue call interruptions', async t => {
   const ui = await setup(t, true, true, true);
   assert.equal(ui.content('fixture-cached-call-policy'), 'queue');

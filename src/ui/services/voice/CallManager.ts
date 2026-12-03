@@ -1,6 +1,7 @@
 import type { CallPlayback, Capture, CaptureEvents, VadSettings } from './browserAudio';
 import { audioFrame, FRAME_BYTES, pcm16 } from './pcm';
 import { callCommand, couldBeCallCommand } from './callCommands';
+import { elevenLabsErrorText } from './providerError';
 
 export interface CallTarget {
   agentId: string;
@@ -1304,7 +1305,7 @@ export class CallManager {
         }
         break;
       case 'error':
-        this.error(r, 'The speech service reported an error. Affected audio was not sent.');
+        this.error(r, elevenLabsErrorText(event.error) ?? 'The speech service reported an error. Affected audio was not sent.');
         break;
     }
   }

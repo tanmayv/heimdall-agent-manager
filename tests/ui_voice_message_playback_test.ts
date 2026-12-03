@@ -51,6 +51,7 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
     body: { provider_id: string; text: string; offset: number };
     signal: AbortSignal;
     reply: (next?: number, audio?: string) => void;
+    fail: (message: string) => void;
   }> = [];
   const json = (data: unknown) => new Response(JSON.stringify({ data }));
   const fetch = async (input: string, init?: RequestInit) => {
@@ -61,6 +62,7 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
       body: JSON.parse(String(init?.body)), signal: init!.signal!,
       // Intentionally deliver even after abort. The UI also has to fence late responses.
       reply: (next = 0, audio = 'AAE=') => resolve(json({ audio_b64: audio, next_offset: next })),
+      fail: message => resolve(new Response(JSON.stringify({ error: { message } }), { status: 409 })),
     }));
   };
   const globals = {
@@ -193,9 +195,14 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
       t.mock.timers.reset();
     }
     await click('one');
+    await act(async () => requests.at(-1)!.fail('voice_elevenlabs_provider_error: voice_not_found - Choose another voice.'));
+    assert.match(dom.window.document.body.textContent ?? '', /ElevenLabs could not generate speech[.] voice_not_found - Choose another voice[.]/);
+    assert.equal(button('one')?.getAttribute('aria-label'), 'Read message aloud');
+    await click('one');
+    const pending = requests.at(-1)!;
     await act(async () => root.unmount());
     mounted = false;
-    assert.ok(requests[8].signal.aborted, 'unmount stops in-flight playback');
+    assert.ok(pending.signal.aborted, 'unmount stops in-flight playback');
     await act(async () => requests.slice(3).forEach(request => request.reply()));
     assert.equal(contexts.at(-1)?.started, 0, 'unmount prevents the late response from scheduling audio');
     assert.ok(contexts.every(audio => audio.closed === 1));

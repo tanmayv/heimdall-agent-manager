@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
+import { apiErrorText } from '../../api/cookieFetch';
 import { voiceApi } from '../../api/voice';
+import { elevenLabsErrorText } from '../../services/voice/providerError';
 import { openPlayback, type CallPlayback } from '../../services/voice/browserAudio';
 import { AUDIO_RATE } from '../../services/voice/pcm';
 import { getExpectedUserGeneration } from '../../utils/expectedUser';
@@ -122,8 +124,8 @@ export function useMessagePlayback(providerId: string, conversation: string, key
           [clip] = await Promise.all([fetchClip(next), ended]);
           offset = next;
         }
-      } catch {
-        run.stop('Could not read this message aloud.');
+      } catch (error) {
+        run.stop(elevenLabsErrorText(apiErrorText(error)) ?? 'Could not read this message aloud.');
       }
     })();
   }
