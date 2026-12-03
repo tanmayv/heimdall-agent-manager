@@ -3,6 +3,7 @@ package main
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -256,4 +257,99 @@ voice_acp_handoff_keeps_the_summary_as_context_not_a_spoken_reply :: proc(t: ^te
     testing.expect(t, opened && !auto_reply && strings.contains(prompt, "live call handoff from inst_previous"))
     testing.expect(t, strings.has_suffix(prompt, summary), "the recipient sees the original sealed summary")
     testing.expect(t, !strings.contains(prompt, "chat send --to inst_previous"), "the handoff is context for the caller, not a reply to the old holder")
+}
+
+@(test)
+acp_chat_reply_mode_prompt_matches_baseline :: proc(t: ^testing.T) {
+    context.allocator=context.temp_allocator
+    kr,ready:=t5_keyring()
+    defer vault.keyring_wipe(&kr)
+    if !testing.expect(t,ready) do return
+    body,body_ok:=bridge_encrypt_vault_text("Hello\nagain.",&kr)
+    quote,quote_ok:=bridge_encrypt_vault_text("  Earlier message.  ",&kr)
+    heard,heard_ok:=bridge_encrypt_vault_text("I said this.",&kr)
+    voice_note,note_ok:=bridge_encrypt_vault_text(`{"source":"voice_note","channel":"telegram","duration_s":2,"language":"hi"}`,&kr)
+    if !testing.expect(t,body_ok && quote_ok && heard_ok && note_ok) do return
+
+    typed_hint :: "Attachments are fetchable artifact references. Inline images/resources are not supplied in this text prompt.\nReply with "
+    user_hint :: typed_hint + "`./bin/ham-ctl chat send --to user --body \"...\"`; your assistant text is not delivered as a message."
+    peer_hint :: typed_hint + "`./bin/ham-ctl chat send --to inst_peer --body \"...\"`; your assistant text is not delivered as a message."
+    note_hint :: "Voice reply mode: For this voice note, answer once in your normal assistant text, in the user's language. Keep the spoken part short and conversational. Do not read code or long lists aloud. Include necessary details in the same reply so they stay available in Heimdall."
+    call_hint :: "Voice reply mode: Answer in your normal assistant text, in the user's language. It is spoken as it streams. Keep it short. Use chat send only for a separate follow-up with code or long detail."
+    // These goldens were checked against the old builder. In particular, "typed"
+    // voice metadata means typed during a call, not ordinary typed chat.
+    cases := [?]struct {
+        name, sender, metadata, extra_context, prefix, instruction: string,
+        stream_reply: bool,
+    }{
+        {"typed", "user", "{}", "", "", user_hint, false},
+        {"voice note and channel origin", "user",
+            `{"voice":{"channel":"telegram","source":"voice_note","duration_s":2.0000000000000000,"language":"hi"}}`,
+            "\nchannel: telegram", "", note_hint, true},
+        {"call", "user", `{"voice":{"source":"call"}}`, "", "", call_hint, true},
+        {"interrupted call", "user",
+            `{"voice":{"interrupted_reply_id":"msg_prior","source":"call","heard_until":"I said this."}}`, "",
+            "(Your previous reply was interrupted; the user heard up to: \"I said this.\")\n\n", call_hint, true},
+        {"typed during a call", "user", `{"voice":{"source":"typed"}}`, "", "", call_hint, true},
+        {"channel quote", "user", "{}", "\nchannel: whatsapp\nquoted_message (source text): " +
+            `{"message_id":"msg_original","preview":"Earlier message."}`, "", user_hint, false},
+        {"peer", "inst_peer", `{"voice":{"source":"call"}}`, "", "", peer_hint, false},
+    }
+    for c in cases {
+        row:=acp_event_object(`{"message_id":"msg_fixture","direction":"user_to_agent","artifact_ids":["art_fixture"]}`)
+        row["body"]=json.String(body)
+        row["metadata"]=acp_event_object(c.metadata)
+        switch c.name {
+        case "voice note and channel origin":
+            meta:=make(json.Object)
+            meta["voice"]=json.String(voice_note)
+            row["metadata"]=meta
+            row["channel"]=acp_event_object(`{"provider":"telegram","status":"received"}`)
+        case "interrupted call":
+            meta:=row["metadata"].(json.Object)
+            voice:=meta["voice"].(json.Object)
+            voice["heard_until"]=json.String(heard)
+        case "channel quote":
+            row["channel"]=acp_event_object(`{"provider":"whatsapp","status":"received"}`)
+            original:=acp_event_object(`{"status":"available","message_id":"msg_original"}`)
+            original["sealed_body"]=json.String(quote)
+            row["channel_quote"]=original
+        case "peer":
+            row["direction"]=json.String("agent_to_agent")
+            row["sender_agent_instance_id"]=json.String(c.sender)
+        }
+        stream_reply: bool
+        prompt,opened:=acp_chat_input_text(row,&kr,&stream_reply)
+        if !testing.expect(t,opened,c.name) do continue
+        prefix:=fmt.tprintf("%s[Heimdall message context]\nsender: %s\nmessage_id: msg_fixture%s\nanswer_metadata: ",
+            c.prefix,c.sender,c.extra_context)
+        suffix:=fmt.tprintf("\nartifact_refs: [art_fixture]\n%s\n[/Heimdall message context]\n\nHello\nagain.",c.instruction)
+        if testing.expect(t,len(prompt)>=len(prefix)+len(suffix) && strings.has_prefix(prompt,prefix) &&
+            strings.has_suffix(prompt,suffix),fmt.tprintf("%s\nexpected: %q\nactual:   %q",c.name,strings.concatenate({prefix,c.metadata,suffix},context.temp_allocator),prompt)) {
+            actual_metadata:=prompt[len(prefix):len(prompt)-len(suffix)]
+            testing.expect(t,acp_chat_reply_golden_metadata_equal(actual_metadata,c.metadata),
+                fmt.tprintf("%s metadata: expected %q, got %q",c.name,c.metadata,actual_metadata))
+        }
+        testing.expect_value(t,stream_reply,c.stream_reply)
+    }
+}
+
+// JSON object iteration order is unspecified. Compare the exact serialized
+// bytes of each fixture member, allowing only the member order to vary.
+acp_chat_reply_golden_metadata_equal :: proc(actual,expected: string) -> bool {
+    if actual==expected do return true
+    opening :: `{"voice":{`
+    closing :: "}}"
+    if !strings.has_prefix(expected,opening) || len(actual)!=len(expected) ||
+       !strings.has_prefix(actual,opening) || !strings.has_suffix(actual,closing) {
+        return false
+    }
+    // These fixtures have no commas inside member names or values.
+    actual_fields:=strings.split(actual[len(opening):len(actual)-len(closing)],",",context.temp_allocator)
+    expected_fields:=strings.split(expected[len(opening):len(expected)-len(closing)],",",context.temp_allocator)
+    if len(actual_fields)!=len(expected_fields) do return false
+    slice.sort(actual_fields)
+    slice.sort(expected_fields)
+    for field,i in actual_fields do if field!=expected_fields[i] do return false
+    return true
 }

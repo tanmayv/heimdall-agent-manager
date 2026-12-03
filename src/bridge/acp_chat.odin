@@ -556,10 +556,10 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
         for value in rows {
             row,_:=value.(json.Object)
             id:=acp_event_string(row,"message_id")
-            voice: bool
-            text,opened:=acp_chat_input_text(row,&kr,&voice)
+            save_streamed_reply: bool
+            text,opened:=acp_chat_input_text(row,&kr,&save_streamed_reply)
             if !opened || id=="" { accepted=false;break }
-            raw:=acp_event_json(struct{id,text,voice_input_id:string}{id,text,id if voice else ""})
+            raw:=acp_event_json(struct{id,text,voice_input_id:string}{id,text,id if save_streamed_reply else ""})
             queued:=acp_chat_call(chat,strings.concatenate({"chat_queue:",raw},context.temp_allocator))
             crypto.zero_explicit(raw_data(raw),len(raw));crypto.zero_explicit(raw_data(text),len(text))
             if !queued { accepted=false;break }
@@ -578,7 +578,7 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
     return false
 }
 
-acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,voice_input: ^bool = nil) -> (string,bool) {
+acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,save_streamed_reply: ^bool = nil) -> (string,bool) {
     body,opened:=bridge_vault_decrypt_field(acp_event_string(row,"body"),kr,context.temp_allocator)
     if !opened do return "",false
     defer crypto.zero_explicit(raw_data(body),len(body))
@@ -593,12 +593,7 @@ acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,voice_input:
             decoded,_:=opened_metadata.(json.Object)
             raw,_:=decoded["voice"].(json.String)
             voice_plain=string(raw)
-            sealed_voice: contracts.Voice_Note_Metadata
-            if len(raw)>contracts.VOICE_NOTE_MAX_METADATA_BYTES ||
-               json.unmarshal_string(string(raw),&sealed_voice,allocator=context.temp_allocator)!=nil ||
-               sealed_voice.source!="voice_note" || !contracts.voice_note_channel_valid(sealed_voice.channel) ||
-               !(sealed_voice.duration_s>0 && sealed_voice.duration_s<=contracts.VOICE_NOTE_MAX_SECONDS) ||
-               !contracts.voice_field_clean(sealed_voice.language,32) {return "",false}
+            if !acp_chat_sealed_voice_note_valid(voice_plain) do return "",false
             decoded["voice"]=acp_event_object(string(raw))
         }
     }
@@ -607,9 +602,6 @@ acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,voice_input:
     sender:=acp_event_string(row,"sender_agent_instance_id")
     if acp_event_string(row,"direction")=="user_to_agent" do sender="user"
     if sender=="" do sender=acp_event_string(row,"direction")
-    // G12: assistant text is a live stream only; the reply is an explicit send.
-    reply_to:="user"
-    if from:=acp_event_string(row,"sender_agent_instance_id");acp_event_string(row,"direction")=="agent_to_agent" && from!="" do reply_to=from
     origin: string
     if channel,ok:=row["channel"].(json.Object); ok && acp_event_string(channel,"status")=="received" {
         provider:=acp_event_string(channel,"provider")
@@ -621,20 +613,19 @@ acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,voice_input:
             return fmt.tprintf("[Heimdall live call handoff from %s]\nThe agent handed you the user's call. Use this context for the next spoken turn. Wait for the user to speak.\n\n%s",sender,body),true
         }
     }
+    voice: json.Object
     if opened_obj, object := opened_metadata.(json.Object); object && sender=="user" {
         if failure:=acp_event_string(opened_obj,"voice_note_failure"); failure!="" {
             origin=fmt.tprintf("%s\nnot transcribed: %s",origin,failure)
         }
-        if voice, is_voice := opened_obj["voice"].(json.Object); is_voice && contracts.chat_voice_input_source(acp_event_string(voice,"source")) {
-            if voice_input!=nil do voice_input^=true
-            note := acp_chat_voice_heard_note(voice)
-            if acp_event_string(voice,"source")=="voice_note" {
-                return fmt.tprintf("[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\nVoice reply mode: For this voice note, answer once in your normal assistant text, in the user's language. Keep the spoken part short and conversational. Do not read code or long lists aloud. Include necessary details in the same reply so they stay available in Heimdall.\n[/Heimdall message context]\n\n%s",sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),body),true
-            }
-            return fmt.tprintf("%s[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\nVoice reply mode: Answer in your normal assistant text, in the user's language. It is spoken as it streams. Keep it short. Use chat send only for a separate follow-up with code or long detail.\n[/Heimdall message context]\n\n%s",note,sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),body),true
-        }
+        voice,_=opened_obj["voice"].(json.Object)
     }
-    return fmt.tprintf("[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\nAttachments are fetchable artifact references. Inline images/resources are not supplied in this text prompt.\nReply with `./bin/ham-ctl chat send --to %s --body \"...\"`; your assistant text is not delivered as a message.\n[/Heimdall message context]\n\n%s",sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),reply_to,body),true
+    reply_to:="user"
+    if from:=acp_event_string(row,"sender_agent_instance_id");acp_event_string(row,"direction")=="agent_to_agent" && from!="" do reply_to=from
+    mode:=acp_chat_reply_mode(voice,reply_to)
+    if save_streamed_reply!=nil do save_streamed_reply^=mode.save_streamed_reply
+    return fmt.tprintf("%s[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\n%s\n[/Heimdall message context]\n\n%s",
+        mode.prefix,sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),mode.instruction,body),true
 }
 
 // The Hub only publishes a source from the authenticated same binding.
