@@ -189,19 +189,22 @@ initiates a push. The existing user push action can supply a non-fast-forward
 observation scoped to the attempted worktree head.
 
 Linked worktrees share fetch scheduling by their canonical Git common directory,
-even though they have separate report directory IDs. The bridge checks the
-configured and effective origin around fetches and before publishing observations.
-An origin change invalidates the old tip, observations and unacknowledged report.
-Tracking refs are not used for the new network origin until that clone verifies
-a fetch for it. This does not overwrite a different repository's existing
-Hub mapping at the same path.
+even though they have separate report directory IDs. On each fetch cycle the
+bridge discovers the advertised destination and inventory branches, then fetches
+only those refs with explicit refspecs. Missing and excluded branches do not
+qualify. The bridge does not update the user's branches, tracking refs or
+`FETCH_HEAD`.
 
-A successful fetch alone does not prove a destination was fetched. The bridge
-requires a receipt for the destination that matches its observed tracking OID.
-It reads the fetch's verbose porcelain records on Git 2.41 and newer. On
-older Git it uses that worktree's `FETCH_HEAD` for same-name origin tracking
-branches. An omitted or excluded destination contributes no fresh tip or
-destination SHA, even if an older tracking ref still exists locally.
+Verified evidence is held under `refs/heimdall/remotes/<remote_key>/`, where
+the key hashes the normalized origin URL. The bridge also fences the effective
+transport and fetch policy around the fetch and before publishing. An origin
+change invalidates the old tip, observations and unacknowledged report.
+Destination containment uses only the current private destination, and
+pushed status requires exact equality with the current private branch tip.
+The clone keeps the last verified observation on a fetch failure, marked
+stale without advancing the tip timestamp. Old namespaces are removed
+after seven days when the clone next fetches. This does not overwrite a
+different repository's existing Hub mapping at the same path.
 
 Comparison slots include the directory's actual checkout, canonical common
 directory, destination and repository identity. A bridge restart can reuse

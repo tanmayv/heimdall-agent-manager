@@ -1,6 +1,7 @@
 package main
 
 import "core:c"
+import "core:fmt"
 import "core:strings"
 import "core:strconv"
 
@@ -13,6 +14,11 @@ CREATE TABLE IF NOT EXISTS wd_pairs (
   slot TEXT PRIMARY KEY, head TEXT NOT NULL, dest TEXT NOT NULL,
   legacy INTEGER NOT NULL, evidence INTEGER NOT NULL, ahead INTEGER NOT NULL, behind INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS wd_remote_namespaces (
+  clone TEXT NOT NULL, namespace TEXT NOT NULL, seen_ms INTEGER NOT NULL,
+  PRIMARY KEY (clone, namespace)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS wd_remote_namespace_age ON wd_remote_namespaces(clone, seen_ms);
 `
 
 wd_cache_open :: proc(path: string) -> WD_Cache {
@@ -132,4 +138,35 @@ wd_cache_prune_disconnected :: proc(cache: WD_Cache, dirs: map[string]^WD_Direct
 	}
 	sqlite3_finalize(stmt)
 	for id in expired do wd_cache_prune(cache,id,nil)
+}
+
+wd_cache_namespace_touch :: proc(cache: WD_Cache, common, namespace: string, now: i64) {
+	stmt := wd_cache_stmt(cache,`INSERT INTO wd_remote_namespaces(clone,namespace,seen_ms) VALUES(?,?,?)
+	ON CONFLICT(clone,namespace) DO UPDATE SET seen_ms=MAX(seen_ms,excluded.seen_ms)`)
+	if stmt==nil do return
+	defer sqlite3_finalize(stmt)
+	if task_chain_search_bind_text(stmt,1,common) && task_chain_search_bind_text(stmt,2,namespace) &&
+		task_chain_search_bind_text(stmt,3,fmt.tprintf("%d",now)) { _=sqlite3_step(stmt) }
+}
+
+wd_cache_namespaces_expired :: proc(cache: WD_Cache, common, current: string, cutoff: i64) -> map[string]bool {
+	scopes := make(map[string]bool,context.temp_allocator)
+	stmt := wd_cache_stmt(cache,`SELECT namespace FROM wd_remote_namespaces WHERE clone=? AND seen_ms<=? AND namespace!=?`)
+	if stmt==nil do return scopes
+	defer sqlite3_finalize(stmt)
+	if task_chain_search_bind_text(stmt,1,common) && task_chain_search_bind_text(stmt,2,fmt.tprintf("%d",cutoff)) &&
+		task_chain_search_bind_text(stmt,3,current) {
+		for sqlite3_step(stmt)==TASK_CHAIN_SEARCH_SQLITE_ROW {
+			scope := string(sqlite3_column_text(stmt,0))
+			scopes[strings.clone(scope,context.temp_allocator)]=true
+		}
+	}
+	return scopes
+}
+
+wd_cache_namespace_forget :: proc(cache: WD_Cache, common, namespace: string) {
+	stmt := wd_cache_stmt(cache,`DELETE FROM wd_remote_namespaces WHERE clone=? AND namespace=?`)
+	if stmt==nil do return
+	defer sqlite3_finalize(stmt)
+	if task_chain_search_bind_text(stmt,1,common) && task_chain_search_bind_text(stmt,2,namespace) do _=sqlite3_step(stmt)
 }

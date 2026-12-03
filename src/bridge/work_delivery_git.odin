@@ -1,6 +1,7 @@
 package main
 
 import "core:os"
+import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -10,7 +11,7 @@ WD_Git_Run :: #type proc(user: rawptr, argv: []string, timeout: time.Duration, i
 WD_Git :: struct {
 	run: WD_Git_Run,
 	user: rawptr,
-	degraded, single_merge, fetch_porcelain: bool,
+	degraded, single_merge: bool,
 }
 
 wd_git_process :: proc(_: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
@@ -28,9 +29,9 @@ wd_git_process :: proc(_: rawptr, argv: []string, timeout: time.Duration, input:
 	append(&args,..argv[1:])
 	cwd, err := os.get_working_directory(context.temp_allocator)
 	if err!=nil do return "",-1
-	in_file, ok := wd_git_input(input)
+	in_file, input_dir, ok := wd_git_input(input)
 	if !ok do return "",-1
-	defer if in_file!=nil do os.close(in_file)
+	defer wd_git_input_close(in_file,input_dir)
 	result := bridge_app_exec(args[:],{
 		cwd=cwd,stdin=in_file,
 		env=bridge_app_env({"LC_ALL=C","GIT_TERMINAL_PROMPT=0","GIT_OPTIONAL_LOCKS=0"}),
@@ -39,20 +40,37 @@ wd_git_process :: proc(_: rawptr, argv: []string, timeout: time.Duration, input:
 	return result.output,result.exit_code if result.end==.Exited else -1
 }
 
-// The merge-tree batch has at most two lines of full OIDs. It fits in
-// PIPE_BUF, so the process never needs an input writer thread or a temp file.
-wd_git_input :: proc(input: string) -> (^os.File, bool) {
-	if input=="" do return nil,true
-	if len(input)>512 do return nil,false
+// Merge-tree batches fit in PIPE_BUF. A larger ref transaction uses an
+// exclusive temporary directory instead of blocking a pre-spawn pipe write.
+wd_git_input :: proc(input: string) -> (^os.File, string, bool) {
+	if input=="" do return nil,"",true
+	if len(input)>512 {
+		parent, temp_err := os.temp_directory(context.temp_allocator)
+		if temp_err!=nil do return nil,"",false
+		dir, dir_err := os.make_directory_temp(parent,"ham-wd-input-*",context.temp_allocator)
+		if dir_err!=nil do return nil,"",false
+		name, join_err := filepath.join({dir,"stdin"},context.temp_allocator)
+		if join_err==nil && os.write_entire_file_from_string(name,input)==nil {
+			file, open_err := os.open(name)
+			if open_err==nil do return file,dir,true
+		}
+		_=os.remove_all(dir)
+		return nil,"",false
+	}
 	reader, writer, err := os.pipe()
-	if err!=nil do return nil,false
+	if err!=nil do return nil,"",false
 	n, wrote := os.write(writer,transmute([]byte)input)
 	_ = os.close(writer)
 	if wrote!=nil || n!=len(input) {
 		_ = os.close(reader)
-		return nil,false
+		return nil,"",false
 	}
-	return reader,true
+	return reader,"",true
+}
+
+wd_git_input_close :: proc(file: ^os.File, dir: string) {
+	if file!=nil do os.close(file)
+	if dir!="" do _=os.remove_all(dir)
 }
 
 wd_git_call :: proc(g: WD_Git, path: string, args: []string, timeout := 15*time.Second, input := "") -> (string, int) {

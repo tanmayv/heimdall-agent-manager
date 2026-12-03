@@ -8,12 +8,12 @@ import "core:path/filepath"
 import "core:strings"
 import domain "odin_test:hub/domain"
 
-WD_Ref :: struct { sha, upstream, tracking: string }
+WD_Ref :: struct { sha: string }
 WD_Tree :: struct { path, branch, sha: string }
 WD_Repo :: struct {
 	path, destination, remote_sha, local_sha, remote_tree, local_tree, git_common: string,
 	identity: domain.Work_Repo_Identity,
-	cache_scope, origin_branch: string,
+	cache_scope, remote_namespace: string,
 	refs: map[string]WD_Ref,
 	trees: map[string]WD_Tree,
 	detached: []WD_Tree,
@@ -78,39 +78,52 @@ wd_read_worktrees :: proc(g: WD_Git, path: string, repo: ^WD_Repo) -> bool {
 	return true
 }
 
-wd_read_refs :: proc(g: WD_Git, path: string, repo: ^WD_Repo) -> bool {
-	out, code := wd_git_call(g,path,{"for-each-ref","--format=%(refname)%00%(objectname)%00%(upstream)%00%(upstream:track)","refs/heads","refs/remotes"})
+WD_Origin :: struct {
+	url, namespace: string,
+	source: [32]byte,
+	refspecs: []string,
+}
+
+WD_REF_ROOT :: "refs/heimdall/remotes/"
+
+wd_read_refs :: proc(g: WD_Git, path: string, repo: ^WD_Repo, observed: map[string]string) -> bool {
+	args := make([dynamic]string,context.temp_allocator)
+	append(&args,"for-each-ref","--format=%(refname)%00%(objectname)","refs/heads")
+	if repo.remote_namespace!="" do append(&args,repo.remote_namespace)
+	out, code := wd_git_call(g,path,args[:])
 	if code!=0 || len(out)>=BRIDGE_PROCESS_OUTPUT_LIMIT do return false
 	for entry in strings.split_lines_iterator(&out) {
 		line := entry
 		ref := wd_split(&line,"\x00")
-		sha := wd_split(&line,"\x00")
-		upstream := wd_split(&line,"\x00")
-		if wd_sha(sha) do repo.refs[ref]=WD_Ref{sha,upstream,line}
+		if !strings.has_prefix(ref,"refs/heads/") && observed!=nil && observed[strings.trim_prefix(ref,repo.remote_namespace)]!=line do continue
+		if wd_sha(line) do repo.refs[ref]=WD_Ref{line}
 	}
 	return true
 }
 
-WD_Origin :: struct {
-	url, effective: string,
-	source: [32]byte,
-	configured: bool,
-}
-
 wd_read_origin :: proc(g: WD_Git, path: string) -> (origin: WD_Origin, ok: bool) {
-	raw, status := wd_git_call(g,path,{"config","--get","remote.origin.url"})
+	raw, status := wd_git_call(g,path,{"config","--null","--get-all","remote.origin.url"})
 	if status==1 do return {},true // no configured origin
 	if status!=0 do return {},false
+	raw=wd_split(&raw,"\x00")
 	effective, resolved := wd_git_call(g,path,{"remote","get-url","origin"})
 	if resolved!=0 do return {},false
-	// Compare the configured and effective transport sources without retaining
-	// credentials in clone state. Only the sanitized configured URL is reported.
-	hash.hash_string_to_buffer(.SHA256,strings.concatenate({raw,"\x00",effective},context.temp_allocator),origin.source[:])
 	origin.url=wd_normalize_remote(raw)
-	origin.effective=strings.trim_space(effective)
-	origin.configured=true
-	ok=true
-	return
+	if origin.url=="" do return origin,true
+	policy, policy_status := wd_git_call(g,path,{"config","--null","--get-all","remote.origin.fetch"})
+	if (policy_status!=0 && policy_status!=1) || len(policy)>=BRIDGE_PROCESS_OUTPUT_LIMIT do return {},false
+	// Use the normalized public URL plus a fingerprint of the effective
+	// binding and fetch policy. Policy changes must not inherit excluded refs,
+	// and neither URLs with credentials nor local transport paths are stored.
+	hash.hash_string_to_buffer(.SHA256,strings.concatenate({origin.url,"\x00",raw,"\x00",effective,"\x00",policy},context.temp_allocator),origin.source[:])
+	remote_key: [32]byte
+	hash.hash_string_to_buffer(.SHA256,origin.url,remote_key[:])
+	suffix, _ := hex.encode(remote_key[:],context.temp_allocator)
+	origin.namespace=fmt.tprintf("%s%s/",WD_REF_ROOT,string(suffix))
+	specs := make([dynamic]string,context.temp_allocator)
+	for policy!="" do append(&specs,wd_split(&policy,"\x00"))
+	origin.refspecs=specs[:]
+	return origin,true
 }
 
 wd_git_working_path :: proc(directory, kind: string) -> (string,string) {
@@ -143,14 +156,15 @@ wd_git_common_directory :: proc(g: WD_Git, path: string) -> (string,bool) {
 }
 
 wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: domain.Work_Repo_Identity,
-	resolved_common := "", source: Maybe(WD_Origin) = nil) -> (WD_Repo, bool) {
+	resolved_common := "", source: Maybe(WD_Origin) = nil, use_remote := false, default_branch := "", default_sha := "", observed: map[string]string = nil) -> (WD_Repo, bool) {
 	destination := configured
 	path, provider := wd_git_working_path(directory,kind)
 	repo := WD_Repo{
 		path=path, destination=destination, identity=known,
 		refs=make(map[string]WD_Ref,context.temp_allocator),trees=make(map[string]WD_Tree,context.temp_allocator),
 	}
-	if !wd_read_refs(g,path,&repo) || !wd_read_worktrees(g,path,&repo) do return repo,false
+	if origin, has_source := source.?; has_source && use_remote do repo.remote_namespace=origin.namespace
+	if !wd_read_refs(g,path,&repo,observed) || !wd_read_worktrees(g,path,&repo) do return repo,false
 	if repo.identity.provider=="" {
 		origin, loaded := source.?
 		if !loaded do origin,loaded=wd_read_origin(g,path)
@@ -167,12 +181,10 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 		repo.identity.provider="jj" if provider=="jj" else "git"
 	}
 	if destination=="" {
-		origin, explicit := source.?
-		if !explicit || origin.configured {
-			remote_head, remote_status := wd_git_call(g,path,{"symbolic-ref","-q","refs/remotes/origin/HEAD"})
-			if remote_status==0 do destination=strings.trim_prefix(strings.trim_space(remote_head),"refs/remotes/")
-		}
-		if destination=="" {
+		if repo.remote_namespace!="" && default_branch!="" && default_sha!="" &&
+			repo.refs[fmt.tprintf("%s%s",repo.remote_namespace,default_branch)].sha==default_sha {
+			destination=fmt.tprintf("origin/%s",default_branch)
+		} else {
 			head, status := wd_git_call(g,path,{"symbolic-ref","-q","--short","HEAD"})
 			if status==0 do destination=strings.trim_space(head)
 		}
@@ -181,13 +193,9 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 	ref := strings.trim_prefix(strings.trim_prefix(destination,"refs/remotes/"),"refs/heads/")
 	local := strings.trim_prefix(ref,"origin/")
 	local_ref := strings.concatenate({"refs/heads/",local},context.temp_allocator)
-	origin_ref := strings.concatenate({"refs/remotes/origin/",local},context.temp_allocator)
 	repo.local_sha=repo.refs[local_ref].sha
-	repo.remote_sha=repo.refs[origin_ref].sha
-	repo.origin_branch=local
-	if destination!="" && !strings.has_prefix(destination,"refs/heads/") && strings.has_prefix(destination,"refs/remotes/") && !strings.has_prefix(ref,"origin/") {
-		repo.remote_sha=repo.refs[destination].sha
-		repo.origin_branch=""
+	if repo.remote_namespace!="" && (!strings.has_prefix(destination,"refs/remotes/") || strings.has_prefix(ref,"origin/")) {
+		repo.remote_sha=repo.refs[fmt.tprintf("%s%s",repo.remote_namespace,local)].sha
 	}
 	if !g.degraded && repo.identity.provider=="git" {
 		args := make([dynamic]string,context.temp_allocator)
@@ -252,13 +260,8 @@ wd_scan_ref :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Wor
 			d.base_stale=base_rc==1
 			d.base_wrong=base_rc>1
 		}
-		upstream := repo.refs[tip.upstream].sha
-		if upstream!="" {
-			// for-each-ref calculates tracked ahead/behind in the single
-			// clone ref-enumeration process. A behind-only branch is pushed.
-			d.pushed=!strings.contains(tip.tracking,"ahead ")
-		} else {
-			origin := strings.concatenate({"refs/remotes/origin/",strings.trim_prefix(ref,"refs/heads/")},context.temp_allocator)
+		if repo.remote_namespace!="" {
+			origin := fmt.tprintf("%s%s",repo.remote_namespace,strings.trim_prefix(ref,"refs/heads/"))
 			d.pushed=repo.refs[origin].sha==tip.sha
 		}
 		d.push_rejected=d.push_rejected && !d.pushed
