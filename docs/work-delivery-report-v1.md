@@ -70,7 +70,9 @@ next one for this directory.
   for `needs_integration`; otherwise send the empty string. `landed_local`
   is true only with `not_landed`.
 - `reported_at` is Hub-assigned when a persisted observation changes.
-  A heartbeat never advances that clock. Replaying an identical observation
+  An agent-registered pointer is unstamped until its first bridge observation,
+  even if the branch is still unknown. A heartbeat never advances that clock.
+  Replaying an identical observation
   does not write a work-ref or rollup row. A changed head, cause or flag
   does not write a rollup unless the aggregate bucket changes.
 - Ahead/behind, dirty-file counts, landed evidence, orphan diagnostics, files,
@@ -93,7 +95,9 @@ does not run Git or change the workflow state.
 
 - `GET /api/v1/task-chains/{chain}/delivery` returns the chain rollup,
   directory destinations and origin tips, and a page of ticket work
-  refs. A ticket with no refs still has a row. A ticket with many refs
+  refs. Each ref carries `directory_id` to join it to its exact directory
+  and origin tip, even when multiple repos use the same destination name.
+  A ticket with no refs still has a row. A ticket with many refs
   can span consecutive pages. Task IDs and creation timestamps support
   the existing ticket-key projection.
 - `GET /api/v1/tasks/{task}/delivery` returns task state, a page of refs,

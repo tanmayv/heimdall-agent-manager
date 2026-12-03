@@ -82,20 +82,8 @@ CREATE TABLE task_work_checkpoints (
   PRIMARY KEY(task_id, recorded_at, stage, clone_id, branch)
 ) WITHOUT ROWID;
 
--- All state changes share the report transaction. LIMIT 1 is an index seek,
--- not a recount, regardless of how many clones have refs for the task.
-CREATE TRIGGER wd_ref_insert AFTER INSERT ON task_work_refs BEGIN
-  INSERT INTO task_work_state(task_id, owner_user_id, chain_id, bucket)
-  SELECT task_id, owner_user_id, chain_id,
-    (SELECT effective_bucket FROM task_work_refs WHERE task_id=NEW.task_id ORDER BY effective_bucket DESC LIMIT 1)
-  FROM tasks WHERE task_id=NEW.task_id
-  ON CONFLICT(task_id) DO UPDATE SET bucket=excluded.bucket WHERE bucket<>excluded.bucket;
-END;
-CREATE TRIGGER wd_ref_bucket AFTER UPDATE ON task_work_refs
-WHEN OLD.effective_bucket<>NEW.effective_bucket BEGIN
-  UPDATE task_work_state SET bucket=(SELECT effective_bucket FROM task_work_refs WHERE task_id=NEW.task_id ORDER BY effective_bucket DESC LIMIT 1)
-  WHERE task_id=NEW.task_id AND bucket<>(SELECT effective_bucket FROM task_work_refs WHERE task_id=NEW.task_id ORDER BY effective_bucket DESC LIMIT 1);
-END;
+-- Report/registration writers establish task state after writing their batch.
+-- Deletion has no report batch and must still maintain state on FK cascades.
 CREATE TRIGGER wd_ref_delete AFTER DELETE ON task_work_refs BEGIN
   DELETE FROM task_work_state WHERE task_id=OLD.task_id
     AND NOT EXISTS (SELECT 1 FROM task_work_refs WHERE task_id=OLD.task_id);
@@ -126,6 +114,7 @@ CREATE TRIGGER wd_state_delete AFTER DELETE ON task_work_state BEGIN
 END;
 
 CREATE INDEX idx_work_refs_online_nonlanded ON task_work_refs(clone_id, task_id, branch) WHERE offline=0 AND bucket>0;
+CREATE INDEX idx_work_refs_offline ON task_work_refs(clone_id, task_id) WHERE offline=1;
 CREATE INDEX idx_work_tasks_by_owner_chain ON tasks(owner_user_id, chain_id, task_id);
 CREATE INDEX idx_work_chains_by_owner ON task_chains(owner_user_id, updated_at DESC, chain_id DESC);
 
@@ -140,6 +129,14 @@ WHEN OLD.status='online' AND NEW.status<>'online' BEGIN
       SELECT 1 FROM task_work_state s JOIN tasks t ON t.task_id=s.task_id
       WHERE s.task_id=task_work_refs.task_id AND (s.bucket=0 OR (s.bucket=1 AND t.state='done'))
     );
+  UPDATE task_work_state
+  SET bucket=(SELECT effective_bucket FROM task_work_refs WHERE task_id=task_work_state.task_id ORDER BY effective_bucket DESC LIMIT 1)
+  WHERE owner_user_id=NEW.owner_user_id AND task_id IN (
+    SELECT w.task_id FROM vcs_clones c
+    JOIN task_work_refs w INDEXED BY idx_work_refs_offline ON w.clone_id=c.clone_id
+    WHERE c.bridge_id=NEW.bridge_id AND w.offline=1
+  )
+  AND bucket<>(SELECT effective_bucket FROM task_work_refs WHERE task_id=task_work_state.task_id ORDER BY effective_bucket DESC LIMIT 1);
 END;
 
 -- Indexed list attributes are projections, not totals or preferences.

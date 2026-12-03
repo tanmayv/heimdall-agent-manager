@@ -39,7 +39,7 @@ Work_Rollup :: struct {
 }
 
 Work_Read_Ref :: struct {
-	branch, base_sha, head_sha, bucket, cause, device, bridge_id, destination_ref, provider: string,
+	branch, base_sha, head_sha, bucket, cause, device, bridge_id, directory_id, destination_ref, provider: string,
 	clone_id: i64,
 	landed_local, stale_base_possible, offline: bool,
 	reported_at: string,

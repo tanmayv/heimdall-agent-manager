@@ -31,7 +31,7 @@ WD_REF_COLUMNS :: `
  w.clone_id,w.branch,w.base_sha,w.head_sha,w.effective_bucket,CASE WHEN NOT w.offline THEN w.cause END,
  CASE WHEN w.offline THEN w.flags & 2 ELSE w.flags END,w.offline,
  CASE WHEN w.reported_at>0 THEN strftime('%Y-%m-%dT%H:%M:%SZ',w.reported_at,'unixepoch') END,
- c.bridge_id,coalesce(nullif(b.label,''),c.bridge_id),d.destination_ref,r.provider
+ c.bridge_id,coalesce(nullif(b.label,''),c.bridge_id),d.destination_ref,r.provider,w.directory_id
 `
 
 WD_REF_LOOKUPS :: `
@@ -117,7 +117,7 @@ wd_read_ref :: proc(stmt: sqlite3_stmt, i: i32) -> domain.Work_Read_Ref {
 		bucket=wd_bucket_text(int(sqlite3_column_int64(stmt,i+4))),cause=wd_cause_text(int(sqlite3_column_int64(stmt,i+5))),
 		landed_local=flags&1 != 0,stale_base_possible=flags&2 != 0,offline=sqlite3_column_int64(stmt,i+7)!=0,
 		reported_at=wd_column(stmt,int(i+8)),bridge_id=wd_column(stmt,int(i+9)),
-		device=wd_column(stmt,int(i+10)),destination_ref=wd_column(stmt,int(i+11)),provider=wd_column(stmt,int(i+12)),
+		device=wd_column(stmt,int(i+10)),destination_ref=wd_column(stmt,int(i+11)),provider=wd_column(stmt,int(i+12)),directory_id=wd_column(stmt,int(i+13)),
 	}
 }
 

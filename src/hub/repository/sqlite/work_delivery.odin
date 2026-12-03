@@ -82,7 +82,7 @@ WITH observed AS MATERIALIZED (
            WHEN 'stale_base' THEN 4 WHEN 'wrong_base' THEN 5 ELSE 0 END AS cause,
          (j.value->>'landed_local')+2*(j.value->>'stale_base_possible') AS flags
   FROM json_each(?1) j
-  JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
+  CROSS JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
   LEFT JOIN task_work_state s ON s.task_id=t.task_id
   WHERE s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done'))
 )
@@ -93,14 +93,55 @@ ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET
   base_sha=CASE WHEN excluded.base_sha<>'' THEN excluded.base_sha ELSE task_work_refs.base_sha END,
   head_sha=excluded.head_sha,bucket=excluded.bucket,cause=excluded.cause,flags=excluded.flags,offline=0,
   reported_at=CASE WHEN
-    (task_work_refs.base_sha<>excluded.base_sha AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
+    task_work_refs.reported_at=0 OR (task_work_refs.base_sha<>excluded.base_sha AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
     OR task_work_refs.bucket<>excluded.bucket OR task_work_refs.cause<>excluded.cause OR task_work_refs.flags<>excluded.flags
     THEN excluded.reported_at ELSE task_work_refs.reported_at END
 WHERE task_work_refs.directory_id=excluded.directory_id AND (
-  (task_work_refs.base_sha<>excluded.base_sha AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
+  task_work_refs.reported_at=0 OR (task_work_refs.base_sha<>excluded.base_sha AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
   OR task_work_refs.bucket<>excluded.bucket OR task_work_refs.cause<>excluded.cause
   OR task_work_refs.flags<>excluded.flags OR task_work_refs.offline<>0)
+RETURNING task_id
 `
+
+// Exactly one indexed worst-ref seek for each distinct task changed by the
+// report. No task or rollup is updated for intermediate per-ref buckets.
+WD_REFRESH_TASK_STATES :: `
+INSERT INTO task_work_state(task_id,owner_user_id,chain_id,bucket)
+SELECT t.task_id,t.owner_user_id,t.chain_id,
+       (SELECT effective_bucket FROM task_work_refs WHERE task_id=t.task_id ORDER BY effective_bucket DESC LIMIT 1)
+FROM json_each(?1) ids CROSS JOIN tasks t
+WHERE t.task_id=ids.value AND t.owner_user_id=?2 AND (?3='' OR t.chain_id=?3)
+ON CONFLICT(task_id) DO UPDATE SET bucket=excluded.bucket
+WHERE task_work_state.bucket<>excluded.bucket
+`
+
+wd_refresh_task_states :: proc(conn: ^Conn, owner, chain: string, tasks: []string) -> domain.Domain_Error {
+	if len(tasks)==0 do return {}
+	data, marshal_err:=json.marshal(tasks,allocator=context.temp_allocator)
+	if marshal_err!=nil do return wd_error("could not encode changed delivery tasks")
+	_,err:=wd_exec(conn,WD_REFRESH_TASK_STATES,string(data),owner,chain)
+	return err
+}
+
+wd_apply_observations :: proc(conn: ^Conn, rows, owner, chain: string, clone: i64, directory: string) -> domain.Domain_Error {
+	args := [?]WD_Arg{rows,owner,chain,clone,directory}
+	stmt,err:=wd_prepare(conn,WD_OBSERVATIONS,args[:])
+	if err.code!=.None do return err
+	tasks:=make([dynamic]string,context.temp_allocator)
+	seen:=make(map[string]bool,context.temp_allocator)
+	rc:=sqlite3_step(stmt)
+	for rc==SQLITE_ROW {
+		task:=wd_column(stmt,0)
+		if !(task in seen) {
+			seen[task]=true
+			append(&tasks,task)
+		}
+		rc=sqlite3_step(stmt)
+	}
+	sqlite3_finalize(stmt)
+	if rc!=SQLITE_DONE do return wd_error("could not apply work delivery observations")
+	return wd_refresh_task_states(conn,owner,chain,tasks[:])
+}
 
 WD_INTEGRATION_EVENTS :: `
 INSERT OR IGNORE INTO work_integration_events(task_id,head_sha,dest_sha,cause)
@@ -108,7 +149,7 @@ SELECT t.task_id,j.value->>'head_sha',j.value->>'dest_sha',
        CASE j.value->>'cause' WHEN 'conflict' THEN 1 WHEN 'diverged' THEN 2
          WHEN 'push_rejected' THEN 3 WHEN 'stale_base' THEN 4 ELSE 5 END
 FROM json_each(?1) j
-JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
+CROSS JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
 LEFT JOIN task_work_state s ON s.task_id=t.task_id
 WHERE j.value->>'bucket'='needs_integration'
   AND (s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done')))
@@ -209,7 +250,7 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 	if len(r.rows) > 0 {
 		_, err = wd_exec(conn, WD_INTEGRATION_EVENTS,rows,owner,chain)
 		if err.code != .None do return err
-		_, err = wd_exec(conn, WD_OBSERVATIONS,rows,owner,chain,clone,r.directory_id)
+		err = wd_apply_observations(conn,rows,owner,chain,clone,r.directory_id)
 		if err.code != .None do return err
 	}
 	if r.kind == "full_snapshot" {
@@ -236,7 +277,8 @@ wd_register :: proc(ctx: rawptr, owner, bridge, task: string, r: domain.Work_Reg
 	conn := (^Conn)(ctx)
 	if !outbox_uow_owns(conn) do return wd_error("work branch registration requires a unit of work")
 	changes, err := wd_exec(conn, WD_REGISTER,owner,bridge,task,r.directory_id,r.branch,r.base_sha)
-	if err.code != .None || changes > 0 do return err
+	if err.code != .None do return err
+	if changes > 0 do return wd_refresh_task_states(conn,owner,"",[]string{task})
 	args := [?]WD_Arg{owner,bridge,task,r.directory_id,r.branch,r.base_sha}
 	stmt, check_err := wd_prepare(conn,`SELECT ?6='' OR w.base_sha=?6 FROM task_work_refs w
 	  JOIN tasks t ON t.task_id=w.task_id JOIN vcs_clones c ON c.clone_id=w.clone_id

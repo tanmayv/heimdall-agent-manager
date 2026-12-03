@@ -200,7 +200,7 @@ test_wd_CX_H6_H7_H8_H12_batch_delta_recount_and_zero_replay_writes :: proc(t: ^t
 		testing.expect(t,!info.aggregate)
 		counts[i]=info.count
 	}
-	testing.expect_value(t,counts[0],6)
+	testing.expect_value(t,counts[0],7)
 	testing.expect_value(t,counts[0],counts[1])
 	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(100))
 	with_changed_head := wd_work()
@@ -528,4 +528,104 @@ test_wd_worst_bucket_across_clones_stops_tracking_only_when_all_land :: proc(t: 
 	report_a.rows[0].bucket="uncommitted"
 	wd_apply_ok(t,&f,report_a)
 	testing.expect_value(t,wd_changes(f.conn.db)-before,i64(0))
+}
+
+@(test)
+test_wd_ref_swaps_compare_only_pre_report_and_final_worst_bucket :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	a:=wd_work()
+	b:=wd_work()
+	b.branch="ticket/second"
+	b.bucket="not_landed"
+	wd_apply_ok(t,&f,wd_sample([]domain.Work_Observation{a,b}))
+	ok:=exec(&f.conn,`
+		UPDATE chain_work_rollup SET updated_at=123 WHERE chain_id='chain_a';
+		CREATE TEMP TABLE wd_rollup_writes(value INTEGER);
+		CREATE TEMP TRIGGER wd_rollup_probe AFTER UPDATE ON chain_work_rollup
+		BEGIN INSERT INTO wd_rollup_writes VALUES(1); END;
+	`)
+	if !testing.expect(t,ok) do return
+	swapped_a,swapped_b:=a,b
+	swapped_a.bucket="not_landed"
+	swapped_b.bucket="unpushed"
+	for reverse in ([?]bool{false,true}) {
+		wd_apply_ok(t,&f,wd_sample([]domain.Work_Observation{a,b}))
+		swap:=[?]domain.Work_Observation{swapped_a,swapped_b}
+		if reverse do swap[0],swap[1]=swap[1],swap[0]
+		before:=wd_changes(f.conn.db)
+		wd_apply_ok(t,&f,wd_sample(swap[:]))
+		testing.expect_value(t,wd_changes(f.conn.db)-before,i64(2))
+		testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_rollup_writes"),i64(0))
+		testing.expect_value(t,wd_scalar(&f,"SELECT updated_at FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(123))
+		testing.expect_value(t,wd_scalar(&f,"SELECT bucket FROM task_work_state WHERE task_id='task_0000'"),i64(4))
+	}
+	wd_explain(t,&f,WD_REFRESH_TASK_STATES,"idx_work_refs_worst")
+	swapped_a.bucket="uncommitted"
+	wd_apply_ok(t,&f,wd_sample([]domain.Work_Observation{swapped_a,swapped_b}))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_rollup_writes"),i64(1))
+}
+
+@(test)
+test_wd_first_unknown_observation_stamps_registered_pointer_without_replay_writes :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	wd_apply_ok(t,&f,wd_sample())
+	err:=delivery.register(&f.service,f.agent,"task_0000",{directory_id="dir_a",branch="missing"})
+	if !testing.expect(t,err.code==.None,err.message) do return
+	testing.expect_value(t,wd_scalar(&f,"SELECT reported_at FROM task_work_refs WHERE branch='missing'"),i64(0))
+	row:=domain.Work_Observation{task_id="task_0000",branch="missing",bucket="unknown"}
+	report:=wd_sample([]domain.Work_Observation{row})
+	report.kind="full_snapshot"
+	before:=wd_changes(f.conn.db)
+	wd_apply_ok(t,&f,report)
+	testing.expect_value(t,wd_changes(f.conn.db)-before,i64(1))
+	stamp:=wd_scalar(&f,"SELECT reported_at FROM task_work_refs WHERE branch='missing'")
+	testing.expect(t,stamp>0)
+	view,_,read_err:=wd_task_delivery(&f.conn,"alice","task_0000",{limit=5})
+	if !testing.expect(t,read_err.code==.None && len(view.task.refs)==1,read_err.message) do return
+	testing.expect(t,view.task.refs[0].reported_at!="")
+	before=wd_changes(f.conn.db)
+	wd_apply_ok(t,&f,report)
+	testing.expect_value(t,wd_changes(f.conn.db)-before,i64(0))
+	testing.expect_value(t,wd_scalar(&f,"SELECT reported_at FROM task_work_refs WHERE branch='missing'"),stamp)
+}
+
+@(test)
+test_wd_ref_directory_disambiguates_same_named_destinations_and_origin_tips :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	report_a:=wd_sample([]domain.Work_Observation{wd_work()})
+	report_a.origin_tip=domain.Work_Origin_Tip{sha=WD_HEAD_B,fetched_at="2026-12-03T17:00:00Z"}
+	wd_apply_ok(t,&f,report_a)
+	report_b:=wd_sample([]domain.Work_Observation{wd_work()})
+	report_b.directory_id="dir_b"
+	report_b.repo.remote_url_norm="https://example.org/other"
+	report_b.origin_tip=domain.Work_Origin_Tip{sha=WD_HEAD_C,fetched_at="2026-12-03T17:30:00Z"}
+	bridge_b:=f.bridge
+	bridge_b.bridge_id="bridge_b"
+	err:=delivery.apply_report(&f.service,bridge_b,report_b)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	view,_,read_err:=wd_chain_delivery(&f.conn,"alice","chain_a",{limit=5})
+	if !testing.expect(t,read_err.code==.None && len(view.items)==1 && len(view.directories)==2,read_err.message) do return
+	tips:=make(map[string]string,context.temp_allocator)
+	for directory in view.directories {
+		testing.expect_value(t,directory.destination_ref,"origin/main")
+		tips[directory.directory_id]=directory.origin_sha
+	}
+	refs:=view.items[0].refs
+	if !testing.expect_value(t,len(refs),2) do return
+	for ref in refs {
+		testing.expect_value(t,ref.destination_ref,"origin/main")
+		if ref.bridge_id=="bridge_a" {
+			testing.expect_value(t,ref.directory_id,"dir_a")
+			testing.expect_value(t,tips[ref.directory_id],WD_HEAD_B)
+		} else {
+			testing.expect_value(t,ref.directory_id,"dir_b")
+			testing.expect_value(t,tips[ref.directory_id],WD_HEAD_C)
+		}
+	}
 }
