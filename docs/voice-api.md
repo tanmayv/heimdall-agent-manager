@@ -123,8 +123,9 @@ agent-action envelope and params `{target, summary, back}`. The caller must hold
 the account's current call. The target is a same-owner, running and ready live
 voice instance, specified by ID or an unambiguous name. Set `back: true` with no
 target to select the previous holder. The summary is a sealed chat body, limited
-to 1,024 bytes before sealing. It is sent through ordinary agent chat before
-the same-device focus moves. This operation does not launch instances.
+to 1,024 bytes before sealing. The Hub admits the move before saving the
+summary through ordinary agent chat, then notifies the recipient after focus
+moves. This operation does not launch instances.
 
 The previous browser socket receives `voice_call_moved` with a `focus` object
 containing the new instance, conversation, name and epoch. The old attachment
@@ -133,7 +134,8 @@ the browser can post its claim to `/api/v1/voice/sessions/focus` to follow the
 latest agent handoff on the same device, or receive 204 if the claim is no
 longer valid. Hang up still works from that claim. Browser speech posts carry
 the current claim in the ephemeral `call_focus` field of the regular chat
-request. A stale claim cannot deliver speech to the previous holder.
+request. Missing or stale claims are rejected for live-call transcripts. Regular
+typed messages do not need a focus claim.
 
 The Hub emits `voice_status` with `phase` (`waking`, `ready`, or `failed`),
 `agent`, `machine`, `provider`, `model`, and `error`. These are not chat

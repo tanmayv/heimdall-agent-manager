@@ -322,6 +322,7 @@ send_agent_to_agent :: proc(
 	auth: contracts.Auth_Context,
 	target_instance_id: string,
 	input: Message_Input,
+	deferred_notice: ^domain.Chat_Conversation = nil,
 ) -> (
 	domain.Chat_Message,
 	bool,
@@ -368,7 +369,11 @@ send_agent_to_agent :: proc(
 	c.last_message_at = now
 	c.updated_at = now
 	_, _, _ = iface.content_save_conversation(s.content, c)
-	notify_agent_message(s, c, "agent_to_agent", sender.agent_instance_id, saved.message_id, sender.display_name)
+	// A caller coordinating another in-memory admission may own publication
+	// after the canonical insert. The default still notifies here.
+	if deferred_notice != nil { deferred_notice^ = c } else {
+		notify_agent_message(s, c, "agent_to_agent", sender.agent_instance_id, saved.message_id, sender.display_name)
+	}
 	record_activity_and_maybe_nudge(s, c.conversation_id, now)
 	return saved, true, {}
 }

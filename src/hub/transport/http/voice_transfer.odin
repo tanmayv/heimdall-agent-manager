@@ -112,18 +112,17 @@ agent_action_voice_transfer :: proc(ctx: rawptr, req: Request) -> Response {
 		return voice_error(req, d.domain_error(.Conflict, "the target must be a running, ready live-voice agent"))
 	}
 
-	// Reuse canonical agent-to-agent chat (vault validation, durable write,
-	// native delivery). Do it before handing focus over, so the new browser
-	// attachment cannot send its first transcript ahead of the summary.
+	// Admit expiry before saving anything. The registry pins this epoch until
+	// Move or cancellation. Do not notify the recipient before Move commits.
+	if !voice.call_begin_handoff(&h.live.calls, call, time.now()) {
+		return voice_error(req, d.domain_error(.Conflict, "the voice call ended before it could move"))
+	}
+	defer voice.call_cancel_handoff(&h.live.calls, call, time.now())
+	conv: d.Chat_Conversation
 	msg, saved, send_err := content.send_agent_to_agent(actions.content, auth, dest.agent_instance_id, {
 		body = input.summary, metadata_json = `{"voice":{"source":"handoff"}}`,
-	})
+	}, deferred_notice = &conv)
 	if !saved do return voice_error(req, send_err)
-	if h.event_bus != nil {
-		if conv, ok, _ := content.get_conversation(actions.content, auth, msg.conversation_id); ok {
-			publish_chat_message_created(h.event_bus, conv, msg)
-		}
-	}
 
 	desired := call
 	desired.agent_instance_id, desired.conversation_id = dest.agent_instance_id, dest.conversation_id
@@ -132,5 +131,9 @@ agent_action_voice_transfer :: proc(ctx: rawptr, req: Request) -> Response {
 	// and epoch under its own lock, and fences the old relay before returning.
 	moved, result := voice.call_select(&h.live.calls, desired, {.Move, call.id, call.epoch, auth.agent_instance_id}, time.now())
 	if result != .OK do return voice_error(req, d.domain_error(.Conflict, "the voice call ended before it could move"))
+	// The browser's transcript ingress shares our focus lock, so this
+	// canonical notice is sent before the next transcript can be admitted.
+	content.notify_agent_message(actions.content, conv, "agent_to_agent", sender.agent_instance_id, msg.message_id, sender.display_name)
+	if h.event_bus != nil do publish_chat_message_created(h.event_bus, conv, msg)
 	return voice_reply(req, voice_call_focus_view(moved))
 }

@@ -5,9 +5,22 @@ import "core:fmt"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
+import "core:time"
+import voice "odin_test:hub/service/voice"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+
+voice_turn_claim :: `"call_focus":{"session_id":"call","device_id":"tab","epoch":1}`
+
+attach_voice_turn_fixture :: proc(t: ^testing.T, h: ^Voice_Handlers, chat: ^Content_Handlers) {
+    voice.call_registry_init(&h.live.calls)
+    chat.voice_calls = h
+    now := time.now()
+    focus, _ := voice.call_select(&h.live.calls, {id="call", owner="tanmay", agent_instance_id="inst_mq", conversation_id="chat_mq", device_id="tab"}, {}, now)
+    _, attached := voice.call_attach(&h.live.calls, focus.owner, focus.id, focus.device_id, focus.epoch, now)
+    testing.expect(t, attached)
+}
 
 @(test)
 voice_http_messages_keep_the_normal_intake_and_send_contract :: proc(t: ^testing.T) {
@@ -15,6 +28,9 @@ voice_http_messages_keep_the_normal_intake_and_send_contract :: proc(t: ^testing
     context.allocator=virtual.arena_allocator(&arena);context.temp_allocator=context.allocator
     f: ACP_Chat_Fixture; ad_open(t,&f);defer mq_http_base_close(f.mq.base)
     f.mq.handlers.agents=nil // the fake receiver is already running
+    h: Voice_Handlers
+    attach_voice_turn_fixture(t, &h, &f.mq.handlers)
+    defer voice.call_registry_destroy(&h.live.calls)
     body:=acp_chat_seal("same user's words")
     heard:=acp_chat_seal("private played excerpt")
     reply_body:=acp_chat_seal("same agent words")
@@ -23,7 +39,7 @@ voice_http_messages_keep_the_normal_intake_and_send_contract :: proc(t: ^testing
     user_path:="/api/v1/chats/chat_mq/messages"
     agent_path:="/api/v1/agent-actions/chat/send-to-user"
     for is_voice,i in ([]bool{false,true}) {
-        meta:=fmt.tprintf(`,"metadata":{{"voice":{{"source":"call","utterance_id":"u1","interrupted_reply_id":"msg_previous","heard_until":"%s"}}}}`,heard) if is_voice else ""
+        meta:=fmt.tprintf(`,%s,"metadata":{{"voice":{{"source":"call","utterance_id":"u1","interrupted_reply_id":"msg_previous","heard_until":"%s"}}}}`,voice_turn_claim,heard) if is_voice else ""
         req:=mq_http_req(f.mq.base,user_path,fmt.tprintf(`{{"body":"%s"%s}}`,body,meta))
         response:=send_chat_message_handler(&f.mq.handlers,req)
         if !testing.expect(t,response.status==201 && strings.contains(response.body,`"state":"accepted"`),response.body) do return
@@ -88,9 +104,12 @@ voice_http_generation_receipt_compares_only_client_voice_metadata :: proc(t: ^te
     context.allocator=virtual.arena_allocator(&arena);context.temp_allocator=context.allocator
     f: ACP_Chat_Fixture;ad_open(t,&f);defer mq_http_base_close(f.mq.base)
     f.mq.handlers.write_policy={read=voice_generation_read}
+    h: Voice_Handlers
+    attach_voice_turn_fixture(t, &h, &f.mq.handlers)
+    defer voice.call_registry_destroy(&h.live.calls)
     path:="/api/v1/chats/chat_mq/messages"
     body:=acp_chat_seal("generation-scoped voice input")
-    prefix:=fmt.tprintf(`{{"body":"%s","activation_generation":1,"idempotency_key":"voice-intent","metadata":`,body)
+    prefix:=fmt.tprintf(`{{"body":"%s",%s,"activation_generation":1,"idempotency_key":"voice-intent","metadata":`,body,voice_turn_claim)
     first_meta:=`{"voice":{"source":"call","heard_until":12,"interrupted_reply_id":"msg_previous","duration_s":1}}`
     req:=mq_http_req(f.mq.base,path,strings.concatenate({prefix,first_meta,"}"},context.temp_allocator))
     first:=send_chat_message_handler(&f.mq.handlers,req)
@@ -169,10 +188,13 @@ voice_http_inbox_read_cannot_steal_the_next_call_turn :: proc(t: ^testing.T) {
     context.allocator=virtual.arena_allocator(&arena);context.temp_allocator=context.allocator
     f: ACP_Chat_Fixture;ad_open(t,&f);defer mq_http_base_close(f.mq.base)
     f.mq.handlers.agents=nil
+    h: Voice_Handlers
+    attach_voice_turn_fixture(t, &h, &f.mq.handlers)
+    defer voice.call_registry_destroy(&h.live.calls)
     user_path:="/api/v1/chats/chat_mq/messages"
     agent_read:="/api/v1/agent-actions/chat/read"
     input_body:=acp_chat_seal("Call transcript")
-    voice_body:=fmt.tprintf(`{{"body":"%s","metadata":{{"voice":{{"source":"call"}}}}}}`,input_body)
+    voice_body:=fmt.tprintf(`{{"body":"%s",%s,"metadata":{{"voice":{{"source":"call"}}}}}}`,input_body,voice_turn_claim)
     first:=send_chat_message_handler(&f.mq.handlers,mq_http_req(f.mq.base,user_path,voice_body))
     if !testing.expect(t,first.status==201,first.body) do return
     first_id:=jsonx_reply_id(first.body)

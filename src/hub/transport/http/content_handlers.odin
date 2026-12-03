@@ -211,6 +211,9 @@ send_chat_message_handler :: proc(ctx: rawptr, req: Request) -> Response {
     auth, ok, refusal := require_auth(h.auth, req)
     if !ok do return refusal
     cid := path_part(req.path, 4)
+    metadata, valid_metadata := user_message_metadata(req.body)
+    if !valid_metadata do return respond_error(domain.domain_error(.Validation_Failed, "invalid chat message metadata"), req.request_id)
+    live_transcript := metadata != "" && json_object_string(metadata, "voice", "source") == "call"
     // Browser call transcripts carry an ephemeral focus claim separate from
     // durable voice metadata. Check and deliver under the transfer fence so
     // an HTTP request already in flight cannot land on the retired holder.
@@ -237,17 +240,18 @@ send_chat_message_handler :: proc(ctx: rawptr, req: Request) -> Response {
                 return respond_error(domain.domain_error(.Conflict, "the call recipient is no longer ready"), req.request_id)
             }
         }
-        return send_chat_message(h, req, auth, cid, allow_wake = current.previous_agent_id == "")
+        return send_chat_message(h, req, auth, cid, metadata, allow_wake = current.previous_agent_id == "")
     }
-    return send_chat_message(h, req, auth, cid)
+    if live_transcript {
+        return respond_error(domain.domain_error(.Conflict, "live call transcripts require a current voice call focus; reconnect the call"), req.request_id)
+    }
+    return send_chat_message(h, req, auth, cid, metadata)
 }
 
-send_chat_message :: proc(h: ^Content_Handlers, req: Request, auth: contracts.Auth_Context, cid: string, allow_wake := true) -> Response {
+send_chat_message :: proc(h: ^Content_Handlers, req: Request, auth: contracts.Auth_Context, cid, metadata: string, allow_wake := true) -> Response {
     policy, err := conversation_write_state(h, auth, cid)
     if err.code != .None do return respond_error(err, req.request_id)
     input := message_input(req.body)
-    metadata, valid := user_message_metadata(req.body)
-    if !valid do return respond_error(domain.domain_error(.Validation_Failed, "invalid chat message metadata"), req.request_id)
     input.metadata_json = metadata
     m: domain.Chat_Message
     delivery: content_service.Message_Delivery

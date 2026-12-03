@@ -7,8 +7,11 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import c "odin_test:contracts"
+import d "odin_test:hub/domain"
 import r "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import project "odin_test:hub/service/project"
+import jsonx "odin_test:lib/jsonx"
 import voice "odin_test:hub/service/voice"
 
 voice_transfer_request :: proc(f: ^wire_fixture, sender: string, input: c.Voice_Transfer_Input) -> Response {
@@ -19,6 +22,23 @@ voice_transfer_request :: proc(f: ^wire_fixture, sender: string, input: c.Voice_
 	headers[1].value = strings.concatenate({"hit_", sender}, context.temp_allocator)
 	req.headers = headers[:]
 	return agent_action_voice_transfer(&f.ah, req)
+}
+
+Voice_Transfer_Notice_Observer :: struct {
+	fixture: ^Coordinator_Wake_Fixture,
+	h: ^Voice_Handlers,
+	owner: string,
+	notice_epoch: u64,
+}
+
+voice_transfer_observe_notice :: proc(ctx: rawptr, cmd: project.Runtime_Command) -> (bool, d.Domain_Error) {
+	observer := (^Voice_Transfer_Notice_Observer)(ctx)
+	if jsonx.extract_string(cmd.body_json, "type", top_level_only = true, allocator = context.temp_allocator) == "notify_agent_message" {
+		target := jsonx.extract_string(cmd.body_json, "agent_instance_id", top_level_only = true, allocator = context.temp_allocator)
+		call, found := voice.call_current(&observer.h.live.calls, observer.owner, time.now())
+		if found && target == call.agent_instance_id && !call.handoff_pending do observer.notice_epoch = call.epoch
+	}
+	return coordinator_wake_test_command(observer.fixture, cmd)
 }
 
 @(test)
@@ -44,6 +64,20 @@ voice_http_transfer_delivers_handoff_and_back_only_for_the_holder :: proc(t: ^te
 		testing.expect_value(t, denied.status, 403)
 		no_previous := voice_transfer_request(f, f.instance_id, {back=true, summary=sealed})
 		testing.expect_value(t, no_previous.status, 409)
+		// A failed insert must not expose a move or emit the native handoff.
+		prior_save := fixture.content_repo.save_message
+		fixture.content_repo.save_message = proc(_: rawptr, _: d.Chat_Message) -> (d.Chat_Message, bool, d.Domain_Error) {
+			return {}, false, d.domain_error(.Internal_Error, "fixture write refused")
+		}
+		before_write := len(fixture.commands)
+		failed := voice_transfer_request(f, f.instance_id, {target="sCoUt", summary=sealed})
+		fixture.content_repo.save_message = prior_save
+		testing.expect_value(t, failed.status, 500)
+		held, still_live := voice.call_current(&h.live.calls, orig.owner, time.now())
+		testing.expect(t, still_live && held.epoch == orig.epoch && held.socket == old.socket && !held.handoff_pending)
+		testing.expect_value(t, len(fixture.commands), before_write)
+		observer := Voice_Transfer_Notice_Observer{fixture = fixture, h = &h, owner = orig.owner}
+		fixture.content.bridge_command_sink = {ctx = &observer, send_runtime_command = voice_transfer_observe_notice}
 		// The CLI accepts the instance display name as well as an ID.
 		moved := voice_transfer_request(f, f.instance_id, {target="sCoUt", summary=sealed})
 		if !testing.expectf(t, moved.status == 200, "%d %s", moved.status, moved.body) do return
@@ -52,6 +86,7 @@ voice_http_transfer_delivers_handoff_and_back_only_for_the_holder :: proc(t: ^te
 		testing.expect_value(t, reply.data.conversation_id, "chat_wake")
 		testing.expect_value(t, reply.data.agent_name, "Scout")
 		testing.expect_value(t, reply.data.epoch, orig.epoch+1)
+		testing.expect_value(t, observer.notice_epoch, reply.data.epoch)
 		testing.expect(t, !voice.call_event(&h.live.calls, old, .Heartbeat, time.now()))
 		follow := voice_call_focus(&h, wire_cookie_request(f, "POST", "/api/v1/voice/sessions/focus", `{"session_id":"call","device_id":"tab","epoch":1}`))
 		testing.expect_value(t, follow.status, 200)
@@ -61,6 +96,11 @@ voice_http_transfer_delivers_handoff_and_back_only_for_the_holder :: proc(t: ^te
 		late_text := send_chat_message_handler(chat, wire_cookie_request(f, "POST", "/api/v1/chats/chat_orig/messages",
 			`{"body":"late transcript","call_focus":{"session_id":"call","device_id":"tab","epoch":1},"metadata":{"voice":{"source":"call"}}}`))
 		testing.expect_value(t, late_text.status, 409)
+		before_claimless := len(fixture.commands)
+		stale_legacy := send_chat_message_handler(chat, wire_cookie_request(f, "POST", "/api/v1/chats/chat_orig/messages",
+			`{"body":"late old browser transcript","metadata":{"voice":{"source":"call"}}}`))
+		testing.expect(t, stale_legacy.status == 409 && strings.contains(stale_legacy.body, "require a current voice call focus"))
+		testing.expect_value(t, len(fixture.commands), before_claimless)
 		to_peer, _ := r.content_list_messages(&fixture.content_repo, "chat_wake", f.owner, 10, "")
 		if testing.expect_value(t, len(to_peer), 1) {
 			testing.expect_value(t, to_peer[0].body, sealed)
@@ -83,6 +123,9 @@ voice_http_transfer_delivers_handoff_and_back_only_for_the_holder :: proc(t: ^te
 		testing.expect(t, live && restored.agent_instance_id == f.instance_id && restored.epoch == orig.epoch+2)
 		to_orig, _ := r.content_list_messages(&fixture.content_repo, "chat_orig", f.owner, 10, "")
 		if testing.expect_value(t, len(to_orig), 1) do testing.expect_value(t, to_orig[0].sender_agent_instance_id, "inst_wake")
+		typed := send_chat_message_handler(chat, wire_cookie_request(f, "POST", "/api/v1/chats/chat_wake/messages",
+			`{"body":"Typed into the other conversation","metadata":{"voice":{"source":"typed"}}}`))
+		testing.expect_value(t, typed.status, 201)
 	})
 }
 

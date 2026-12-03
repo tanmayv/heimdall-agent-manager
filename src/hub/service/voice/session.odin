@@ -23,6 +23,7 @@ Call :: struct {
 	stt_provider_id, tts_provider_id, stt_bridge_id, tts_bridge_id: string,
 	epoch, socket, retiring: u64,
 	state: Call_State,
+	handoff_pending: bool, // a checked move is reserved while its summary is saved
 	created, heartbeat, activity, paused, utterance: time.Time,
 	idle_limit: time.Duration,
 	counters: Call_Counters,
@@ -101,7 +102,7 @@ call_elapsed :: proc(now, then: time.Time, limit: time.Duration) -> bool {
 
 @(private)
 call_expire :: proc(c: ^Call, now: time.Time) {
-	if c.state == .Ended do return
+	if c.state == .Ended || c.handoff_pending do return
 	if c.state == .Active && call_elapsed(now, c.heartbeat, 3 * CALL_HEARTBEAT) {
 		c.state = .Paused
 		c.paused = time.time_add(c.heartbeat, 3 * CALL_HEARTBEAT)
@@ -132,6 +133,7 @@ call_select :: proc(r: ^Call_Registry, desired: Call, req: Call_Request, now: ti
 	if c, exists := &r.calls[desired.owner]; exists {
 		call_expire(c, now)
 		if c.state != .Ended {
+			if c.handoff_pending && req.expected_holder == "" do return call_clone(c^, allocator), .Busy
 			if req.change == .Start {
 				if c.device_id == desired.device_id && c.agent_instance_id == desired.agent_instance_id {
 					return call_clone(c^, allocator), .OK
@@ -167,6 +169,7 @@ call_select :: proc(r: ^Call_Registry, desired: Call, req: Call_Request, now: ti
 					c.state, c.paused, c.heartbeat = .Paused, now, now
 					c.utterance = {}
 				}
+				c.handoff_pending = false
 				return call_clone(c^, allocator), .OK
 			}
 		} else if req.change != .Start {
@@ -216,7 +219,7 @@ call_snapshot :: proc(r: ^Call_Registry, owner, id: string, now: time.Time, allo
 call_release :: proc(r: ^Call_Registry, owner, id, device: string, epoch: u64, now: time.Time) -> bool {
 	sync.mutex_guard(&r.mutex)
 	c, exists := &r.calls[owner]
-	if !exists || !call_matches_device(c^, id, device, epoch) do return false
+	if !exists || c.handoff_pending || !call_matches_device(c^, id, device, epoch) do return false
 	call_expire(c, now)
 	if c.state == .Ended do return false
 	call_end_hangup(c)
@@ -254,7 +257,9 @@ call_event :: proc(r: ^Call_Registry, call: Call, event: Call_Event, now: time.T
 	case .Message: c.counters.messages += 1
 	case .Disconnect:
 		c.state, c.paused, c.socket, c.utterance = .Paused, now, 0, {}
-	case .Hangup: call_end_hangup(c)
+	case .Hangup:
+		if c.handoff_pending do return false
+		call_end_hangup(c)
 	}
 	return true
 }
@@ -314,4 +319,29 @@ call_current :: proc(r: ^Call_Registry, owner: string, now: time.Time, allocator
 	call_expire(c, now)
 	if c.state == .Ended do return {}, false
 	return call_clone(c^, allocator), true
+}
+
+// Reserve the already selected holder/epoch before the caller saves the summary.
+// This is the expiry admission point. Reaping or socket teardown can run while
+// the canonical message write is in flight, but cannot invalidate that admission.
+// The transport serializes user focus mutations with this short reservation.
+call_begin_handoff :: proc(r: ^Call_Registry, expected: Call, now: time.Time) -> bool {
+	sync.mutex_guard(&r.mutex)
+	c, exists := &r.calls[expected.owner]
+	if !exists || c.handoff_pending || c.id != expected.id || c.epoch != expected.epoch ||
+		c.agent_instance_id != expected.agent_instance_id {
+		return false
+	}
+	call_expire(c, now)
+	if c.state == .Ended do return false
+	c.handoff_pending = true
+	return true
+}
+
+call_cancel_handoff :: proc(r: ^Call_Registry, expected: Call, now: time.Time) {
+	sync.mutex_guard(&r.mutex)
+	c, exists := &r.calls[expected.owner]
+	if !exists || !c.handoff_pending || c.id != expected.id || c.epoch != expected.epoch do return
+	c.handoff_pending = false
+	call_expire(c, now)
 }
