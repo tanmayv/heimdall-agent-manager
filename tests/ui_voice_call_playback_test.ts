@@ -177,7 +177,13 @@ test('the mute button discards open audio once without disabling subsequent spok
   assert.deepEqual(f.spoken, []);
 });
 
-for (const command of ['Ninjy end call', 'Ninja, end the call!', 'Ninji, hang up.']) {
+for (const command of [
+  'Ninjy end call',
+  'Ninja, end the call!',
+  'Ninji, hang up.',
+  'Ninjie, hang up.',
+  'Ninjee, hang up.',
+]) {
   test('spoken hang-up releases the call while muted (' + command + ')', async t => {
     const f = await fixture(t);
     f.manager.toggleMute();

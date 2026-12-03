@@ -1,6 +1,6 @@
 type CallCommand = 'mute' | 'unmute' | 'hangup';
 
-const names = new Set(['ninjy', 'ninja', 'ninji', 'ninjee', 'injy']);
+const names = new Set(['ninjy', 'ninja', 'ninji', 'ninjie', 'ninjee', 'injy']);
 const phrases: ReadonlyArray<readonly [string, CallCommand]> = [
   ['call mute', 'mute'],
   ['call unmute', 'unmute'],
