@@ -274,6 +274,23 @@ next_sentence :: proc(text: string, final := false) -> (sentence, remaining: str
 	return "", text
 }
 
+// Short, word-bounded clips for read-aloud. Input is already filtered. Keep
+// punctuation within sentences and don't split UTF-8 even for very long words.
+playback_clip :: proc(text: string) -> (clip: string, consumed: int) {
+	limit :: 120
+	sentence, _ := next_sentence(text, true)
+	if char_count(sentence) <= limit do return sentence, len(sentence)
+	prefix := char_prefix(sentence, limit)
+	cut := len(prefix)
+	for i := cut-1; i >= 0; i -= 1 {
+		if prefix[i] == ' ' || prefix[i] == '\t' {
+			cut = i
+			break
+		}
+	}
+	return strings.trim_space(prefix[:cut]), cut
+}
+
 // A turn-local grouping state. Feed completed sentences in order, then call
 // group_flush_due at group_deadline (or at the end of the turn). All strings
 // are borrowed or allocated with the current temp allocator.

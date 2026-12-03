@@ -106,6 +106,27 @@ test_speech_opus_note_and_redacted_provider_failure :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_speech_playback_clip_preserves_long_unicode_reply :: proc(t: ^testing.T) {
+	// Both an ordinary word boundary and a token longer than one clip.
+	raw := strings.concatenate({strings.repeat("नमस्ते ", 74, context.temp_allocator),
+		strings.repeat("防", 128, context.temp_allocator), ". Last sentence."}, context.temp_allocator)
+	tail := raw
+	played := strings.builder_make(context.temp_allocator)
+	for count := 0; tail != "" && count < 12; count += 1 {
+		clip, used := playback_clip(tail)
+		if !testing.expect(t, used > 0 && char_count(clip) <= 120) do return
+		testing.expect_value(t, clip, tail[:used])
+		strings.write_string(&played, clip)
+		tail = tail[used:]
+		for len(tail) > 0 && tail[0] == ' ' {
+			strings.write_byte(&played, tail[0])
+			tail = tail[1:]
+		}
+	}
+	testing.expect_value(t, strings.to_string(played), raw)
+}
+
+@(test)
 test_speech_speakable_filter_and_note_cap :: proc(t: ^testing.T) {
 	input := "Introduction.\n" + "```odin\n" + "not_for_speech()\n" + "```\n" +
 		"1. One\n2. Two\n3. Three\n4. Four\n\nKeep [the label](https://example.invalid) and omit `inline()`."

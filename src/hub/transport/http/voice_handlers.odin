@@ -43,6 +43,7 @@ router_add_voice :: proc(router: ^Router, h: ^Voice_Handlers) {
 		{"DELETE", "/api/v1/voice/providers/*"}, {"GET", "/api/v1/voice/providers/*/target"},
 		{"POST", "/api/v1/voice/providers/*/test"}, {"PUT", "/api/v1/voice/providers/*/secrets"}, {"GET", "/api/v1/voice/profile"},
 		{"PUT", "/api/v1/voice/profile"}, {"DELETE", "/api/v1/voice/profile"},
+		{"POST", "/api/v1/voice/playback"},
 	}) {
 		router_add(router, route.method, route.path, rawptr(h), voice_handler)
 	}
@@ -126,6 +127,7 @@ voice_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	auth, ok, refused := require_auth_any(h.auth, req)
 	if !ok do return refused
 	if auth.user_id == "" || auth.kind != .Session && auth.kind != .OIDC do return voice_error(req, d.domain_error(.Forbidden, "voice settings require a user session"))
+	if req.path == "/api/v1/voice/playback" do return voice_playback_handler(h, req, auth)
 	id, action := path_part(req.path, 5), path_part(req.path, 6)
 	if (id != "" || action != "") && (!strings.has_prefix(id, "vp_") || !c.voice_token_valid(id, 128)) do return voice_error(req, voice.invalid("invalid voice provider ID"))
 	if action == "secrets" do return voice_secrets_handler(h, req, auth, id)

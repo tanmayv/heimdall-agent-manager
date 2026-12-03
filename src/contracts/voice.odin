@@ -130,6 +130,9 @@ VOICE_TEST_MAX_AUDIO_B64 :: ((VOICE_TEST_MAX_AUDIO_BYTES+2)/3)*4
 // Includes the encoded clip plus the serialized provider and command envelope.
 VOICE_TEST_MAX_COMMAND_BYTES :: VOICE_TEST_MAX_AUDIO_B64 + 1024*1024
 VOICE_TEST_TIMEOUT_MS :: 60_000
+// A read-aloud clip fits the ordinary 1 MiB bridge response and the
+// browser's 15-second PCM queue, including its scheduling lead.
+VOICE_PLAYBACK_CLIP_SECONDS :: 14
 
 Voice_Test_Input :: struct {
 	op, audio_b64, text: string,
@@ -145,6 +148,8 @@ Voice_Test_Command :: struct {
 	op, audio_b64, text: string,
 	config: Voice_Provider_Config,
 	app: Maybe(Voice_Test_App) `json:"app,omitempty"`,
+	playback: bool `json:"playback,omitempty"`,
+	playback_voice: string `json:"playback_voice,omitempty"`,
 }
 
 Voice_Test_Model :: struct {
@@ -155,6 +160,7 @@ Voice_Test_Model :: struct {
 Voice_Test_Result :: struct {
 	type, command_id: string,
 	ok: bool,
+	playback: bool `json:"playback,omitempty"`,
 	error, text, language, audio_b64, audio_format: string,
 	sample_rate: int,
 	metrics: map[string]f64,

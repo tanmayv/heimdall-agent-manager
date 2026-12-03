@@ -3,6 +3,7 @@ package main
 import "core:encoding/json"
 import "core:time"
 import c "odin_test:contracts"
+import channelvault "odin_test:lib/channelvault"
 import httpc "odin_test:lib/httpc"
 import speech "odin_test:lib/speech"
 import ws "odin_test:lib/ws"
@@ -82,6 +83,8 @@ bridge_hub_handle_voice_test :: proc(conn: ^ws.Connection, text: string) {
 	command: c.Voice_Test_Command
 	if json.unmarshal_string(text, &command, allocator = context.temp_allocator) != nil || command.command_id == "" do return
 	result := bridge_voice_run_provider_test(command, bridge_command_worker_deadline_ns(conn))
+	defer if command.playback do channelvault.wipe(result.audio_b64)
 	bytes, err := json.marshal(result, allocator = context.temp_allocator)
+	defer if command.playback do channelvault.wipe(string(bytes))
 	if err == nil && conn != nil do _ = bridge_hub_send(conn, string(bytes))
 }

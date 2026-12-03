@@ -416,6 +416,112 @@ test_voice_provider_test_routes_audio_through_execution_bridge :: proc(t: ^testi
 }
 
 @(test)
+voice_http_playback_uses_configured_provider :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Voice_Fixture
+	voice_setup(t, &f)
+	defer voice_down(&f)
+
+	engine: fake.Engine
+	if !testing.expect(t, fake.start(&engine, "ABCD")) do return
+	defer fake.destroy(&engine)
+	bridge_id := f.wire.bridge_pin
+	config := voice.provider_defaults()
+	config.name, config.kind, config.protocol, config.model = "Read aloud", "tts", "openai-speech", "fixture"
+	config.location = {kind = "bridge", bridge_id = bridge_id, port = engine.port}
+	config_wire, _ := json.marshal(config, allocator = context.temp_allocator)
+	row := voice_call(t, &f, "POST", "providers", string(config_wire), 201)
+	id, ok := row["id"].(json.String)
+	if !testing.expect(t, ok && id != "") do return
+	request := Voice_Playback_Input{provider_id = string(id), text = "नमस्ते!\n> ```sh\n> hidden-code\n> ```\nThen **continue** with `private-command`."}
+	body, _ := json.marshal(request, allocator = context.temp_allocator)
+	voice_call(t, &f, "POST", "playback", string(body), 404)
+	profile := voice.profile_defaults()
+	profile.tts_provider_id = string(id)
+	profile_wire, _ := json.marshal(profile, allocator = context.temp_allocator)
+	voice_call(t, &f, "PUT", "profile", string(profile_wire))
+	voice_call(t, &f, "POST", "playback", string(body), 409)
+	profile.enabled, profile.language = true, "hi"
+	profile.voice_by_language = make(map[string]string, context.temp_allocator)
+	profile.voice_by_language["hi"] = "profile-voice"
+	profile_wire, _ = json.marshal(profile, allocator = context.temp_allocator)
+	voice_call(t, &f, "PUT", "profile", string(profile_wire))
+	voice_call(t, &f, "POST", "playback", string(body), 404, true)
+	voice_call(t, &f, "POST", "playback", `{"provider_id":"vp_not_selected","text":"No"}`, 409)
+	code_only, _ := json.marshal(Voice_Playback_Input{provider_id = string(id), text = "```sh\nnever-send\n```"}, allocator = context.temp_allocator)
+	empty := voice_call(t, &f, "POST", "playback", string(code_only))
+	testing.expect_value(t, empty["audio_b64"].(json.String), json.String(""))
+	bad_offset, _ := json.marshal(Voice_Playback_Input{provider_id = string(id), text = "नमस्ते", offset = 1}, allocator = context.temp_allocator)
+	voice_call(t, &f, "POST", "playback", string(bad_offset), 400)
+
+	registry: project.Bridge_Runtime_Registry
+	f.h.bridges = &registry
+	defer project.bridge_runtime_registry_destroy(&registry)
+	_, _, _ = bridge_runtime.runtime_accept_hello(&registry, bridge_id, bridge_runtime.PROTOCOL_VERSION, "")
+	listener, listen_err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if !testing.expect(t, listen_err == nil) do return
+	defer net.close(listener)
+	endpoint, _ := net.bound_endpoint(listener)
+	client, dial_err := net.dial_tcp(endpoint)
+	if !testing.expect(t, dial_err == nil) do return
+	defer net.close(client)
+	hub, _, accept_err := net.accept_tcp(listener)
+	if !testing.expect(t, accept_err == nil) do return
+	defer net.close(hub)
+	gen := project.bridge_runtime_registry_generation(&registry, bridge_id)
+	project.bridge_runtime_registry_set_command_socket(&registry, bridge_id, hub, gen)
+	defer project.bridge_runtime_registry_mark_offline(&registry, bridge_id, gen)
+	reader := bridge_ws_reader_make(client)
+	defer bridge_ws_reader_destroy(&reader)
+	for spoken, i in ([2]string{"नमस्ते!", "Then continue with ."}) {
+		// Offset is a UTF-8 byte offset, not a character count.
+		request.offset = len("नमस्ते!") if i > 0 else 0
+		wire, _ := json.marshal(request, allocator = context.temp_allocator)
+		job := Voice_Relay_Job{fixture = &f, path = "playback", body = string(wire)}
+		worker := thread.create_and_start_with_data(&job, proc(data: rawptr) {
+			context.allocator = context.temp_allocator
+			j := (^Voice_Relay_Job)(data)
+			resp := voice_send(j.fixture, "POST", j.path, j.body)
+			j.status = resp.status
+			j.response = strings.clone(resp.body, runtime.default_allocator())
+		})
+		frame, received, _ := bridge_ws_read_frame(&reader, 5*time.Second)
+		command: c.Voice_Test_Command
+		replied := false
+		if testing.expect(t, received && json.unmarshal_string(frame, &command, allocator = context.temp_allocator) == nil) {
+			testing.expect_value(t, command.type, "voice_test")
+			testing.expect_value(t, command.provider_id, string(id))
+			testing.expect_value(t, command.text, spoken)
+			testing.expect_value(t, command.playback_voice, "profile-voice")
+			testing.expect(t, command.playback)
+			result := c.Voice_Test_Result{type = "voice_test_result", command_id = command.command_id,
+				ok = true, audio_b64 = "QUJDRA==", audio_format = "pcm", sample_rate = 24000}
+			if i == 0 {
+				url, _ := httpc.url_from_parts("http", "127.0.0.1", command.config.location.port)
+				result = speech.run_provider_test({config = command.config, url = url}, command)
+			}
+			result_wire, _ := json.marshal(result, allocator = context.temp_allocator)
+			replied = bridge_runtime.runtime_command_result_for_connection(&registry, bridge_id, gen, command.command_id, string(result_wire))
+		}
+		if !testing.expect(t, replied) do project.bridge_runtime_registry_mark_offline(&registry, bridge_id, gen)
+		thread.join(worker)
+		thread.destroy(worker)
+		defer delete(job.response, runtime.default_allocator())
+		testing.expectf(t, job.status == 200, "%d %s", job.status, job.response)
+		reply: struct {data: Voice_Playback_Clip}
+		testing.expect(t, json.unmarshal_string(job.response, &reply, allocator = context.temp_allocator) == nil)
+		testing.expect_value(t, reply.data.audio_b64, "QUJDRA==")
+		testing.expect_value(t, reply.data.next_offset, len("नमस्ते!") if i == 0 else 0)
+	}
+	fake.stop(&engine)
+	testing.expect(t, strings.has_prefix(engine.request, "POST /v1/audio/speech "))
+	testing.expect(t, strings.contains(engine.request, `"voice":"profile-voice"`))
+	testing.expect(t, !strings.contains(engine.request, "hidden-code") && !strings.contains(engine.request, "private-command"))
+	saved := voice_send(&f, "GET", fmt.tprintf("providers/%s", id), "")
+	testing.expect(t, !strings.contains(saved.body, "last_test"), "playback must not update provider diagnostics")
+}
+
+@(test)
 voice_http_release_ends_unattached_and_paused_focus :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	f: Voice_Fixture

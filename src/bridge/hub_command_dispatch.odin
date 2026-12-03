@@ -921,7 +921,10 @@ bridge_command_worker_capture_send :: proc(conn: ^ws.Connection, text: string) -
 			bridge_dispatch_metrics.response_backpressure += 1
 		}
 		defer delete(fallback)
-		sensitive:=fallback=="" && (input_type=="mcp_transform_result" || voice_result)
+		// The ordinary test relay also carries read-aloud PCM. Do not retain
+		// synthesized chat audio in the completed command's replay cache.
+		playback_result := input_type=="voice_test_result" && strings.contains(text,`"playback":true`)
+		sensitive:=fallback=="" && (input_type=="mcp_transform_result" || voice_result || playback_result)
 		append(&bridge_dispatch_outputs, Bridge_Dispatch_Output{text = strings.clone(captured, runtime.default_allocator()), generation = worker.current_generation,sensitive=sensitive,mcp_large=mcp_large})
 		if mcp_large {bridge_dispatch_mcp_large_outbox_bytes += len(captured)} else {bridge_dispatch_outbox_bytes += len(captured)}
 		delete(worker.last_result, runtime.default_allocator())

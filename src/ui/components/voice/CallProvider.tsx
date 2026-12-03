@@ -3,6 +3,7 @@ import { useDispatch } from 'react-redux';
 import { ApiError, apiUrl, cookieMutation, errorFromResponse } from '../../api/cookieFetch';
 import { chatEndpoints, useFetchConversationMessagesQuery } from '../../api/endpoints/chats';
 import { useFetchAgentInstanceQuery } from '../../api/endpoints/agents';
+import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
 import { authenticatedStreamUrl } from '../../api/userStreamUrl';
 import { getExpectedUserGeneration, getExpectedUserId } from '../../utils/expectedUser';
 import { prepareChatWriteIntent } from '../../utils/chatWriteIntent';
@@ -28,10 +29,12 @@ export function voiceSentId(result: any): string {
   return String(result?.message_id || result?.message?.message_id || '');
 }
 const CallContext = createContext<CallManager | null>(null);
+const ReadAloudProviderContext = createContext('');
 const noSubscribe = () => () => {};
 const emptySnapshot = () => EMPTY_CALL;
 
 export function useCallManager() { return useContext(CallContext); }
+export function useReadAloudProvider() { return useContext(ReadAloudProviderContext); }
 export function useCallSnapshot(): CallSnapshot {
   const manager = useCallManager();
   return useSyncExternalStore(manager?.subscribe ?? noSubscribe, manager?.snapshot ?? emptySnapshot);
@@ -198,6 +201,8 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
     },
   }), [dispatch, injected]);
   const snapshot = useSyncExternalStore(manager.subscribe, manager.snapshot);
+  const { currentData: profile } = useVoiceCallProfile();
+  const readAloudProvider = !snapshot.active && profile?.enabled ? profile.tts_provider_id : '';
   useEffect(() => {
     const unsubscribe = observeAssistantOutput(manager.observe);
     const visibility = () => manager.setForeground(document.visibilityState !== 'hidden');
@@ -217,6 +222,6 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
   const target = snapshot.active?.target;
   return <CallContext.Provider value={manager}>
     {target && <ReplyObserver manager={manager} conversationId={target.conversationId} agentId={target.agentId} />}
-    {children}
+    <ReadAloudProviderContext.Provider value={readAloudProvider}>{children}</ReadAloudProviderContext.Provider>
   </CallContext.Provider>;
 }
