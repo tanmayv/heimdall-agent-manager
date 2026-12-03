@@ -183,6 +183,24 @@ test_voice_discovery_owns_draft_destination_and_does_not_save :: proc(t: ^testin
 }
 
 @(test)
+test_voice_profile_barge_in_window_round_trip :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Voice_Fixture
+	voice_setup(t, &f)
+	defer voice_down(&f)
+	// A legacy profile update omits barge_in_ms but can still save and dial.
+	legacy := voice_call(t, &f, "PUT", "profile", `{"vad":{"threshold":0.5,"min_speech_ms":250,"silence_ms":600}}`)
+	testing.expect_value(t, legacy["vad"].(json.Object)["barge_in_ms"].(json.Float), json.Float(1500))
+	voice_call(t, &f, "PUT", "profile", `{"vad":{"silence_ms":600,"barge_in_ms":2400}}`)
+	for invalid in ([]string{"0", "10001", "null", "1500.5"}) {
+		body := fmt.tprintf(`{"vad":{"silence_ms":600,"barge_in_ms":%s}}`, invalid)
+		voice_call(t, &f, "PUT", "profile", body, 400)
+	}
+	saved := voice_call(t, &f, "GET", "profile")
+	testing.expect_value(t, saved["vad"].(json.Object)["barge_in_ms"].(json.Float), json.Float(2400))
+}
+
+@(test)
 test_voice_registry_crud_and_owner_scope :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	f: Voice_Fixture

@@ -347,6 +347,7 @@ uiTest('save profile changes without an option to queue call interruptions', asy
   await ui.fill('voice-profile-voice-id-0', 'hf_beta');
   await ui.click('voice-profile-timing-summary');
   await ui.fill('voice-profile-vad-silence', '750');
+  await ui.fill('voice-profile-vad-barge-in', '1800');
   assert.doesNotMatch(ui.content('voice-profile'), /queue my speech|when i speak during a reply/i);
   await ui.fill('voice-profile-auto-hangup', '15');
   await ui.click('voice-profile-save', ui.whenRequest('GET', '/api/v1/voice/profile', 3));
@@ -355,6 +356,7 @@ uiTest('save profile changes without an option to queue call interruptions', asy
   assert.equal(saved.language, 'hi');
   assert.deepEqual(saved.voice_by_language, { hi: 'hf_beta' });
   assert.equal(saved.vad.silence_ms, 750);
+  assert.equal(saved.vad.barge_in_ms, 1800);
   assert.equal(saved.interrupt_policy, 'cancel');
   assert.equal(ui.content('fixture-cached-call-policy'), 'cancel');
   assert.equal(saved.auto_hangup_min, 15);

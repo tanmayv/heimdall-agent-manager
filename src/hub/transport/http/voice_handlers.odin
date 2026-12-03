@@ -94,7 +94,12 @@ voice_decode_profile :: proc(req: Request, p: ^c.Voice_Profile) -> bool {
 	if !ok do return false
 	if v, exists := obj["vad"]; exists {
 		vad, object := v.(json.Object)
-		if !object || !voice_fields(vad, "threshold", "min_speech_ms", "silence_ms") do return false
+		if !object || !voice_fields(vad, "threshold", "min_speech_ms", "silence_ms", "barge_in_ms") do return false
+		if value, supplied := vad["barge_in_ms"]; supplied {
+			if _, integer := value.(json.Integer); !integer do return false
+		} else {
+			p.vad.barge_in_ms = c.DEFAULT_VOICE_BARGE_IN_MS
+		}
 	}
 	return true
 }
@@ -203,6 +208,8 @@ voice_profile_handler :: proc(uow: ^r.Unit_Of_Work, req: Request, owner: string)
 	case "GET":
 		profile, err := repo.profile(repo.ctx, owner)
 		if err.code != .None do return voice_error(req, err)
+		// Profiles persisted before this option was introduced have no value.
+		if profile.vad.barge_in_ms == 0 do profile.vad.barge_in_ms = c.DEFAULT_VOICE_BARGE_IN_MS
 		return voice_reply(req, profile)
 	case "PUT":
 		profile := voice.profile_defaults()

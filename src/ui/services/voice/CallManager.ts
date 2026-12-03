@@ -1,4 +1,5 @@
-import type { CallPlayback, Capture, CaptureEvents, VadSettings } from './browserAudio';
+import type { CallPlayback, Capture, CaptureEvents } from './browserAudio';
+import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS, VAD_SAMPLE_RATE, type VadSettings } from './vadSettings';
 import { audioFrame, FRAME_BYTES, pcm16 } from './pcm';
 import { callCommand, couldBeCallCommand } from './callCommands';
 
@@ -116,6 +117,7 @@ interface Utterance {
   echoOutput: Map<number, string>;
   legacyEcho?: string;
   confirmed?: boolean;
+  commandCandidate?: boolean;
 }
 interface Turn {
   id: string;
@@ -181,6 +183,7 @@ interface Run {
   recentOutput: EchoOutput[];
   outputSeq: number;
   held: boolean;
+  overlap?: { turn: Turn; samples: number; confirmed?: boolean };
   heard?: { interrupted_reply_id: string; heard_until: number };
   sent: Set<string>;
   pending: ReplyObservation[];
@@ -467,6 +470,7 @@ export class CallManager {
     r.segment = undefined;
     r.turn = undefined;
     r.ready = r.held = false;
+    r.overlap = undefined;
     r.speech = undefined;
     r.recentOutput = [];
     r.outputSeq = 0;
@@ -568,6 +572,7 @@ export class CallManager {
     r.held = false;
     if (muted) {
       this.clearRetrySpeech(r);
+      r.overlap = undefined;
       r.playback.duck(false);
     }
     const speech = r.speech;
@@ -589,8 +594,8 @@ export class CallManager {
     const abort = new AbortController();
     r.captureAbort = abort;
     const events: CaptureEvents = {
-      frame: frame => { if (r.captureAbort === abort) this.frame(r, frame); },
-      start: () => { if (r.captureAbort === abort) this.speechStart(r); },
+      frame: (frame, speech) => { if (r.captureAbort === abort) this.frame(r, frame, speech); },
+      start: samples => { if (r.captureAbort === abort) this.speechStart(r, samples); },
       end: valid => { if (r.captureAbort === abort) void this.speechEnd(r, valid); },
       lost: () => { if (r.captureAbort === abort) this.pause(r); },
     };
@@ -604,13 +609,14 @@ export class CallManager {
       }
     });
   }
-  private frame(r: Run, frame: Float32Array) {
+  private frame(r: Run, frame: Float32Array, speech: boolean) {
     if (!this.isCurrent(r) || !r.ready) return;
     r.ring.push(frame);
     if (r.ring.length > PRE_ROLL) r.ring.shift();
-    const current = r.speech;
-    if (!current || current.finishing) return;
-    this.trackEcho(r, current);
+    const current = r.speech?.finishing ? undefined : r.speech;
+    if (current) this.trackEcho(r, current);
+    if (speech && r.held) this.detectOverlap(r, frame.length, current);
+    if (!current) return;
     if (++current.count >= MAX_UTTERANCE_FRAMES) { void this.speechEnd(r, true); return; }
     if (r.codec === 'ogg-opus') current.frames.push(frame);
     else this.sendAudio(r, pcm16(frame));
@@ -621,13 +627,36 @@ export class CallManager {
       r.up++;
     }
   }
-  private speechStart(r: Run) {
+  private playingReply(r: Run): Turn | undefined {
+    const turn = r.turn;
+    if (r.played && turn && !turn.status && !turn.cancelled && !turn.playbackDone) return turn;
+  }
+  private detectOverlap(r: Run, speechSamples: number, speech?: Utterance) {
+    const turn = this.playingReply(r);
+    if (r.muted || !turn || speech?.confirmed || r.overlap?.confirmed) return;
+    if (r.overlap?.turn !== turn) {
+      r.overlap = { turn, samples: 0 };
+      r.playback.duck(true);
+    }
+    // Count positive frames of this local VAD burst over the same reply.
+    // Neither the STT slot nor its receipt owns the VAD burst. Silence
+    // hangover and pre-roll do not contribute to the window.
+    const configured = r.profile.vad?.barge_in_ms ?? DEFAULT_BARGE_IN_MS;
+    const ms = configured >= 1 && configured <= MAX_BARGE_IN_MS ? configured : DEFAULT_BARGE_IN_MS;
+    const overlap = r.overlap;
+    overlap.samples += speechSamples;
+    if (!speech?.commandCandidate && overlap.samples * 1000 >= ms * VAD_SAMPLE_RATE && this.interrupt(r)) {
+      overlap.confirmed = true;
+      if (speech) speech.confirmed = true;
+    }
+  }
+  private speechStart(r: Run, onsetSamples = 0) {
     if (!this.isCurrent(r) || !r.ready) return;
     r.held = true;
-    if (!r.muted && r.played && r.turn && !r.turn.status) r.playback.duck(true);
+    this.detectOverlap(r, onsetSamples, r.speech?.finishing ? undefined : r.speech);
     if (r.speech) return;
     const speech: Utterance = { id: id(), frames: [], count: 0, finishing: false, discarded: false,
-      echoOutput: new Map(), legacyEcho: this.legacyEcho(r) };
+      confirmed: r.overlap?.confirmed, echoOutput: new Map(), legacyEcho: this.legacyEcho(r) };
     this.trackEcho(r, speech);
     if (!this.send(r, { type: 'speech.start', utterance_id: speech.id })) return;
     r.speech = speech;
@@ -640,8 +669,10 @@ export class CallManager {
   }
   private async speechEnd(r: Run, valid: boolean) {
     r.held = false;
+    r.overlap = undefined;
+    r.playback.duck(false);
     const speech = r.speech;
-    if (!speech || speech.finishing) { r.playback.duck(false); return; }
+    if (!speech || speech.finishing) return;
     const capture = r.captureAbort;
     this.trackEcho(r, speech);
     speech.finishing = true;
@@ -675,7 +706,6 @@ export class CallManager {
       speech.endSent = true;
       this.send(r, { type: speech.discarded ? 'speech.discard' : 'speech.end', utterance_id: speech.id });
     }
-    if (speech.discarded) r.playback.duck(false);
   }
   private pruneEcho(r: Run) {
     const now = Date.now();
@@ -1225,7 +1255,7 @@ export class CallManager {
           }
           const text = this.cleanSpeech(r, speech, raw);
           if (r.muted) break;
-          const commandCandidate = couldBeCallCommand(raw);
+          const commandCandidate = speech.commandCandidate = couldBeCallCommand(raw);
           if (!speech.finishing && r.transcriptUtterance === speech.id) {
             // Replace the entire hypothesis, including when filtering removes it.
             this.view(r, { transcript: text && !commandCandidate ? { state: 'preview', text } : undefined });
@@ -1284,8 +1314,8 @@ export class CallManager {
           }
           if (event.type === 'speech.ready') void this.submit(r, speech);
           else if (!speech.endSent) this.send(r, { type: 'speech.discard', utterance_id: speech.id });
-          r.playback.duck(false);
           if (r.held) this.speechStart(r);
+          else r.playback.duck(false);
           this.setPhase(r);
         }
         break;
