@@ -9,6 +9,7 @@ import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import agent_service "odin_test:hub/service/agent"
 import events "odin_test:hub/service/events"
+import taskv2 "odin_test:hub/service/taskv2"
 
 // As wired in app/wiring.odin; the long delay keeps flushes out of the tests.
 @(private = "file")
@@ -284,4 +285,63 @@ INSERT INTO attention_source_marks SELECT 'usr_attention', 'task', printf('task_
 	h.tasks.get_task = get
 	stats = reconcile_attention_changed(&h.svc)
 	testing.expect(t, stats.projected == 450 && len(ac_marks(&h)) == 0, "then all are cleared")
+}
+
+@(test)
+test_live_action_cards_announce_new_requests_not_edits_dismissals_or_repairs :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	h: Projector_Harness
+	ph_open(t, &h, "att_arrival", in_memory = true)
+	defer ph_close(&h)
+	h.svc.uow_factory = &h.factory
+	Recorder :: struct {
+		kinds: [8]string,
+		count, changes: int,
+	}
+	r: Recorder
+	h.svc.card_changed = {
+		ctx = &r,
+		changed = proc(ctx: rawptr, owner, kind, id: string) { (^Recorder)(ctx).changes += 1 },
+		arrived = proc(ctx: rawptr, owner, kind, id: string, a: events.Attention_Card_Arrival) {
+			r := (^Recorder)(ctx)
+			r.kinds[r.count] = a.kind
+			r.count += 1
+		},
+	}
+
+	_, _, _ = iface.taskchain_save_task(&h.tasks, ph_task("task_repair", .In_Validation, "2026-10-01T02:00:00Z"))
+	stats := reconcile_attention_changed(&h.svc)
+	testing.expect(t, stats.projected > 0, "the repair really created a card")
+	testing.expect_value(t, r.count, 0)
+	testing.expect(t, r.changes > 0, "repair still invalidates the attention deck")
+
+	review := ph_task("task_review_sound", .In_Progress, "2026-10-01T02:00:00Z")
+	review.state = .In_Review
+	review.requires_user_approval = true
+	review.attempt_no = 2
+	_, _, _ = iface.taskchain_save_task(&h.tasks, review)
+	_, _ = taskv2.save_facet_verbatim(&h.engine, review, 2, taskv2.FACET_HANDOFF, `{"summary":"ready"}`, taskv2.FACET_WRITER_AGENT)
+	ph_save_task(t, &h, review)
+	testing.expect_value(t, r.count, 1)
+	testing.expect_value(t, r.kinds[0], "other")
+
+	review.title = "Edited review title"
+	review.updated_at = "2026-10-01T03:00:00Z"
+	ph_save_task(t, &h, review)
+	testing.expect_value(t, r.count, 1)
+	_, ok, err := discard_card(&h.svc, ph_auth(), attention_task_card_id(review.task_id), {})
+	testing.expect(t, ok, err.message)
+	testing.expect_value(t, r.count, 1)
+
+	ph_save_task(t, &h, ph_task("task_ask_sound", .In_Validation, "2026-10-01T02:00:00Z"))
+	testing.expect_value(t, r.count, 2)
+	testing.expect_value(t, r.kinds[1], "request_answer")
+
+	card, created, create_err := create_card(&h.svc, ph_auth(), {title = "Other action"})
+	testing.expect(t, created, create_err.message)
+	testing.expect_value(t, r.count, 3)
+	testing.expect_value(t, r.kinds[2], "other")
+	removed, remove_err := delete_card(&h.svc, ph_auth(), card.card_id)
+	testing.expect(t, removed, remove_err.message)
+	testing.expect_value(t, r.count, 3)
 }

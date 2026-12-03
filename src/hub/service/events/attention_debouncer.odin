@@ -38,10 +38,17 @@ ATTENTION_KIND_BITS :: [?]string{"message", "task", "approval", "memory", "agent
 
 Attention_Publish_Proc :: proc(ctx: rawptr, owner_user_id: string, event_json: string)
 
+// Optional metadata for a newly actionable card, never inferred from a read
+// or reconciliation. request_id distinguishes different asks on a reused card.
+Attention_Card_Arrival :: struct {
+	kind, request_id, message_id: string,
+}
+
 Attention_Changed_Card :: struct {
 	card_id: string,
 	bit:     u8,
 	version: u64,
+	arrival: Attention_Card_Arrival,
 }
 
 Attention_Pending :: struct {
@@ -49,6 +56,7 @@ Attention_Pending :: struct {
 	from:    u64,
 	version: u64,
 	cards:   [dynamic]Attention_Changed_Card,
+	first_arrival: Attention_Changed_Card, // preserve one cue if the burst needs a full deck refresh
 	unnamed: bool, // some change cannot be listed: the event carries no cards
 }
 
@@ -111,7 +119,7 @@ attention_debouncer_version :: proc(d: ^Attention_Debouncer, owner_user_id: stri
 // attention_debouncer_note records that an owner's card of kind changed. Cheap
 // and non-blocking: at most it starts the owner's one-shot flush thread. A
 // change whose card is not known (card_id "") makes clients refetch fully.
-attention_debouncer_note :: proc(d: ^Attention_Debouncer, owner_user_id: string, kind: string, card_id := "") {
+attention_debouncer_note :: proc(d: ^Attention_Debouncer, owner_user_id: string, kind: string, card_id := "", arrival: Attention_Card_Arrival = {}) {
 	if d == nil || owner_user_id == "" do return
 	bit := attention_kind_bit(kind)
 	if bit == 0 do return
@@ -141,29 +149,54 @@ attention_debouncer_note :: proc(d: ^Attention_Debouncer, owner_user_id: string,
 		}
 		p.bits |= bit
 		p.version = version
-		attention_pending_add(p, card_id, bit, version)
+		attention_pending_add(p, card_id, bit, version, arrival)
 	}
 	if owner != "" do thread.run_with_poly_data2(d, owner, attention_debouncer_flush_after)
 }
 
 @(private = "file")
-attention_pending_add :: proc(p: ^Attention_Pending, card_id: string, bit: u8, version: u64) {
+attention_pending_add :: proc(p: ^Attention_Pending, card_id: string, bit: u8, version: u64, arrival: Attention_Card_Arrival = {}) {
+	if p.first_arrival.card_id == "" && arrival.kind != "" && attention_card_id_listable(card_id) {
+		p.first_arrival = {card_id = strings.clone(card_id), bit = bit, version = version, arrival = attention_arrival_clone(arrival)}
+	}
 	if p.unnamed do return
 	for &c in p.cards do if c.card_id == card_id {
 		c.bit, c.version = bit, version
+		if arrival.kind != "" {
+			attention_arrival_destroy(c.arrival)
+			c.arrival = attention_arrival_clone(arrival)
+		}
 		return
 	}
 	if !attention_card_id_listable(card_id) || len(p.cards) >= ATTENTION_EVENT_MAX_CARDS {
 		p.unnamed = true
 		return
 	}
-	append(&p.cards, Attention_Changed_Card{strings.clone(card_id), bit, version})
+	append(&p.cards, Attention_Changed_Card{card_id = strings.clone(card_id), bit = bit, version = version, arrival = attention_arrival_clone(arrival)})
+}
+
+@(private = "file")
+attention_arrival_clone :: proc(a: Attention_Card_Arrival) -> Attention_Card_Arrival {
+	return {strings.clone(a.kind), strings.clone(a.request_id), strings.clone(a.message_id)}
+}
+
+@(private = "file")
+attention_arrival_destroy :: proc(a: Attention_Card_Arrival) {
+	heap := runtime.heap_allocator()
+	delete(a.kind, heap)
+	delete(a.request_id, heap)
+	delete(a.message_id, heap)
 }
 
 @(private = "file")
 attention_pending_destroy :: proc(p: ^Attention_Pending) {
 	heap := runtime.heap_allocator()
-	for c in p.cards do delete(c.card_id, heap)
+	for c in p.cards {
+		delete(c.card_id, heap)
+		attention_arrival_destroy(c.arrival)
+	}
+	delete(p.first_arrival.card_id, heap)
+	attention_arrival_destroy(p.first_arrival.arrival)
 	delete(p.cards)
 	free(p, heap)
 }
@@ -217,17 +250,40 @@ attention_changed_json :: proc(epoch: string, p: ^Attention_Pending) -> string {
 		strings.write_string(&b, `,"cards":[`)
 		for c, i in p.cards {
 			if i > 0 do strings.write_byte(&b, ',')
-			// Listable ids need no JSON escaping.
-			strings.write_string(&b, `{"card_id":"`)
-			strings.write_string(&b, c.card_id)
-			strings.write_string(&b, `","kind":"`)
-			for k, bit in ATTENTION_KIND_BITS do if c.bit == u8(1) << u8(bit) do strings.write_string(&b, k)
-			strings.write_string(&b, `","version":`)
-			strings.write_u64(&b, c.version)
-			strings.write_byte(&b, '}')
+			attention_write_changed_card(&b, c)
 		}
 		strings.write_byte(&b, ']')
+	} else if p.first_arrival.card_id != "" {
+		strings.write_string(&b, `,"first_arrival":`)
+		attention_write_changed_card(&b, p.first_arrival)
 	}
 	strings.write_byte(&b, '}')
 	return strings.to_string(b)
+}
+
+@(private = "file")
+attention_write_changed_card :: proc(b: ^strings.Builder, c: Attention_Changed_Card) {
+	// Listable ids need no JSON escaping.
+	strings.write_string(b, `{"card_id":"`)
+	strings.write_string(b, c.card_id)
+	strings.write_string(b, `","kind":"`)
+	for k, bit in ATTENTION_KIND_BITS do if c.bit == u8(1) << u8(bit) do strings.write_string(b, k)
+	strings.write_string(b, `","version":`)
+	strings.write_u64(b, c.version)
+	if c.arrival.kind == "request_answer" || c.arrival.kind == "other" {
+		strings.write_string(b, `,"created":true,"sound_kind":"`)
+		strings.write_string(b, c.arrival.kind)
+		strings.write_byte(b, '"')
+		if attention_card_id_listable(c.arrival.request_id) {
+			strings.write_string(b, `,"request_id":"`)
+			strings.write_string(b, c.arrival.request_id)
+			strings.write_byte(b, '"')
+		}
+		if attention_card_id_listable(c.arrival.message_id) {
+			strings.write_string(b, `,"message_id":"`)
+			strings.write_string(b, c.arrival.message_id)
+			strings.write_byte(b, '"')
+		}
+	}
+	strings.write_byte(b, '}')
 }

@@ -1,11 +1,13 @@
 package http
 
 import "core:fmt"
+import "core:encoding/json"
 import "core:strings"
 
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import events "odin_test:hub/service/events"
+import taskv2 "odin_test:hub/service/taskv2"
 
 // Targeted resource-change hints for event-driven UI refresh (REQ-2, chain
 // chain_18e07ff905d87912 task refresh_producers). Every helper here is called
@@ -45,8 +47,51 @@ chat_message_created_event_json :: proc(c: domain.Chat_Conversation, m: domain.C
 	fmt.sbprintf(&b, "\",\"unread_count\":%d", c.unread_count)
 	strings.write_string(&b, ",\"fetch_required\":true,\"fetch_kind\":\"chat_message\",\"fetch_id\":\"")
 	write_handler_json_string(&b, m.message_id)
-	strings.write_string(&b, "\"}")
+	strings.write_byte(&b, '"')
+	write_live_chat_arrival(&b, m)
+	strings.write_byte(&b, '}')
 	return strings.to_string(b)
+}
+
+// Only committed new chat rows use this helper. Copy no option labels, prompt
+// text, or arbitrary metadata to the live feed, just the sound kind and IDs.
+write_live_chat_arrival :: proc(b: ^strings.Builder, m: domain.Chat_Message) {
+	if m.direction != "agent_to_user" || m.message_type == "system" do return
+	strings.write_string(b, `,"created":true`)
+	if taskv2.chat_question_source(m) {
+		strings.write_string(b, `,"sound_kind":"request_answer"`)
+		return
+	}
+	if m.metadata_json == "" do return
+	value, err := json.parse_string(m.metadata_json, allocator = context.temp_allocator)
+	obj, ok := value.(json.Object)
+	if err != .None || !ok do return
+	ids := obj["action_ids"]
+	if ids == nil do ids = obj["actions"]
+	if ids == nil && obj["run_id"] == nil && obj["runId"] == nil && obj["event_type"] == nil && obj["eventType"] == nil {
+		ids = obj["actionId"]
+		if ids == nil do ids = obj["action_id"]
+	}
+	count := 0
+	write_id :: proc(b: ^strings.Builder, id: string, count: ^int) {
+		id := strings.trim_space(id)
+		if !strings.has_prefix(id, "crd_") || !events.attention_card_id_listable(id) || count^ >= events.ATTENTION_EVENT_MAX_CARDS do return
+		if count^ == 0 do strings.write_string(b, `,"card_ids":[`)
+		else do strings.write_byte(b, ',')
+		strings.write_byte(b, '"')
+		strings.write_string(b, id)
+		strings.write_byte(b, '"')
+		count^ += 1
+	}
+	#partial switch v in ids {
+	case json.Array:
+		for item in v {
+			if id, is_string := item.(json.String); is_string do write_id(b, string(id), &count)
+		}
+	case json.String: write_id(b, string(v), &count)
+	case:
+	}
+	if count > 0 do strings.write_byte(b, ']')
 }
 
 publish_chat_message_created :: proc(bus: ^events.User_Event_Bus, c: domain.Chat_Conversation, m: domain.Chat_Message) {

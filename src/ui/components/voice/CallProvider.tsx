@@ -1,3 +1,4 @@
+import { uiSoundPlayer } from '../../services/uiSounds/playback';
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useDispatch } from 'react-redux';
 import { ApiError, apiUrl, cookieMutation, errorFromResponse } from '../../api/cookieFetch';
@@ -194,6 +195,9 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
   const readAloudProvider = !snapshot.active && profile?.enabled ? profile.tts_provider_id : '';
   useEffect(() => {
     const unsubscribe = observeAssistantOutput(manager.observe);
+    const syncSound = () => uiSoundPlayer.setCallSpeaking(manager.snapshot().active?.state === 'speaking');
+    const unsubscribeSound = manager.subscribe(syncSound);
+    syncSound();
     const visibility = () => manager.setForeground(document.visibilityState !== 'hidden');
     const hide = () => manager.setForeground(false);
     visibility();
@@ -202,6 +206,8 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
     window.addEventListener('pageshow', visibility);
     return () => {
       unsubscribe();
+      unsubscribeSound();
+      uiSoundPlayer.setCallSpeaking(false);
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('pagehide', hide);
       window.removeEventListener('pageshow', visibility);

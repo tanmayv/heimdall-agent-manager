@@ -1,3 +1,5 @@
+import { selectNotificationsState } from '../../store/notificationsSlice.ts';
+import { uiSoundPlayer } from '../../services/uiSounds/playback.ts';
 import type { VoiceInput } from '../../services/voice/CallManager';
 import { buildRuntimePayload, type RuntimeSelection } from '../runtimePayload';
 import { getExpectedUserGeneration, getExpectedUserId } from '../../utils/expectedUser';
@@ -465,7 +467,13 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           }, { keepalive });
           expireConversationOptions(conversationId);
           // invalidatesTags below refreshes this tab; skip the hub's echo of the same id.
-          noteLocalMessageSent(String(data?.message_id || data?.message?.message_id || data?.data?.message_id || ''));
+          const messageId = String(data?.message_id || data?.message?.message_id || data?.data?.message_id || '');
+          noteLocalMessageSent(messageId);
+          if (messageId && !api.signal.aborted && getExpectedUserGeneration() === accountGeneration) {
+            try {
+              uiSoundPlayer.cue({ event: 'sent', id: `sent:${messageId}` }, selectNotificationsState(api.getState()).sounds);
+            } catch { /* a sound cannot turn a completed write into an error */ }
+          }
           return { data };
         } catch (error: any) {
           return { error: customQueryError(error) as any };

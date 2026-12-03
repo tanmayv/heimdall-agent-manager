@@ -8,6 +8,7 @@ import "core:strings"
 import "core:mem/virtual"
 import "core:sync"
 import contracts "odin_test:contracts"
+import events "odin_test:hub/service/events"
 import dbt "odin_test:hub/platform/dbtelemetry"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
@@ -67,6 +68,8 @@ ATTENTION_CAS_ATTEMPTS :: 4
 Card_Changed_Hook :: struct {
 	ctx:     rawptr,
 	changed: proc(ctx: rawptr, owner_user_id: string, kind: string, card_id: string),
+	// An arrival still updates the deck, but also carries live-only sound metadata.
+	arrived: proc(ctx: rawptr, owner_user_id, kind, card_id: string, arrival: events.Attention_Card_Arrival),
 	// The owner's latest announced version (see events.Attention_Debouncer).
 	version: proc(ctx: rawptr, owner_user_id: string) -> (epoch: string, version: u64),
 }
@@ -85,11 +88,11 @@ attention_notifier_proc :: proc(ctx: rawptr, owner_user_id: string, source_kind:
 	err: domain.Domain_Error
 	switch source_kind {
 	case contracts.ATTENTION_SOURCE_TASK:
-		ok, err = project_task_card(s, domain.User_ID(owner_user_id), domain.Task_ID(source_id))
+		ok, err = project_task_card(s, domain.User_ID(owner_user_id), domain.Task_ID(source_id), live = true)
 	case contracts.ATTENTION_SOURCE_AGENT_MESSAGE:
 		ok, err = project_message_card(s, domain.User_ID(owner_user_id), source_id)
 	case contracts.ATTENTION_SOURCE_MEMORY:
-		ok, err = project_memory_card(s, domain.User_ID(owner_user_id), source_id)
+		ok, err = project_memory_card(s, domain.User_ID(owner_user_id), source_id, live = true)
 	case contracts.ATTENTION_SOURCE_ASSIGNMENT:
 		c, found, _ := iface.card_get(s.cards, domain.Card_ID(source_id))
 		kind := c.kind if found else ATTENTION_KIND_AGENT_BLOCKER
@@ -121,7 +124,7 @@ attention_message_card_id :: proc(agent_instance_id: string) -> domain.Card_ID {
 // not. All paths must therefore be tx_mutex -> projector_mutex -> repository.
 Attention_Projection_Kind :: enum {Task, Message, Memory}
 
-project_attention_in_uow :: proc(s: ^Card_Service, owner: domain.User_ID, id: string, kind: Attention_Projection_Kind) -> (bool, domain.Domain_Error) {
+project_attention_in_uow :: proc(s: ^Card_Service, owner: domain.User_ID, id: string, kind: Attention_Projection_Kind, live := false) -> (bool, domain.Domain_Error) {
 	uow: iface.Unit_Of_Work
 	opened := false
 	if s.uow_factory != nil {
@@ -137,7 +140,7 @@ project_attention_in_uow :: proc(s: ^Card_Service, owner: domain.User_ID, id: st
 		lock_tok := dbt.timed_lock(&s.projector_mutex, .Projector)
 		defer dbt.timed_unlock(&s.projector_mutex, .Projector, lock_tok)
 		switch kind {
-		case .Task: ok, err = project_task_card_locked(s, owner, domain.Task_ID(id), &uow)
+		case .Task: ok, err = project_task_card_locked(s, owner, domain.Task_ID(id), &uow, live)
 		case .Message:
 			ok, err = project_message_card_locked(s, owner, id, &uow)
 			if ok {
@@ -151,7 +154,7 @@ project_attention_in_uow :: proc(s: ^Card_Service, owner: domain.User_ID, id: st
 					}
 				}
 			}
-		case .Memory: ok, err = project_memory_card_locked(s, owner, id, &uow)
+		case .Memory: ok, err = project_memory_card_locked(s, owner, id, &uow, live)
 		}
 	}
 	if !ok do return false, err
@@ -179,6 +182,7 @@ Projection_Changed_Effect :: struct {
 	owner: string,
 	kind: string,
 	card_id: string,
+	arrival: events.Attention_Card_Arrival,
 }
 
 projection_changed_discard :: proc(ctx: rawptr) {
@@ -187,20 +191,23 @@ projection_changed_discard :: proc(ctx: rawptr) {
 	delete(e.owner, heap)
 	delete(e.kind, heap)
 	delete(e.card_id, heap)
+	delete(e.arrival.request_id, heap)
+	delete(e.arrival.message_id, heap)
 	free(e, heap)
 }
 
 projection_changed_run :: proc(ctx: rawptr) {
 	e := (^Projection_Changed_Effect)(ctx)
 	defer projection_changed_discard(ctx)
-	notify_card_changed(e.s, domain.User_ID(e.owner), e.kind, domain.Card_ID(e.card_id))
+	notify_card_changed(e.s, domain.User_ID(e.owner), e.kind, domain.Card_ID(e.card_id), e.arrival)
 }
 
-notify_projection_changed :: proc(s: ^Card_Service, uow: ^iface.Unit_Of_Work, owner: domain.User_ID, kind: string, card_id: domain.Card_ID) {
-	if s.card_changed.changed == nil do return
+notify_projection_changed :: proc(s: ^Card_Service, uow: ^iface.Unit_Of_Work, owner: domain.User_ID, kind: string, card_id: domain.Card_ID, arrival: events.Attention_Card_Arrival = {}) {
+	if s.card_changed.changed == nil && s.card_changed.arrived == nil do return
 	heap := runtime.default_allocator()
 	e := new(Projection_Changed_Effect, heap)
-	e^ = {s=s, owner=strings.clone(string(owner), heap), kind=strings.clone(kind, heap), card_id=strings.clone(string(card_id), heap)}
+	e^ = {s=s, owner=strings.clone(string(owner), heap), kind=strings.clone(kind, heap), card_id=strings.clone(string(card_id), heap),
+		arrival={arrival.kind, strings.clone(arrival.request_id, heap), strings.clone(arrival.message_id, heap)}}
 	// Nested projections notify only after the caller outer UoW commits; a
 	// rollback discards the heap-owned effect without publishing stale cards.
 	if iface.unit_of_work_after_commit(uow, {ctx=e, run=projection_changed_run, discard=projection_changed_discard}) do return
@@ -215,13 +222,13 @@ task_user_attention :: proc(s: ^Card_Service, task: domain.Task) -> (taskv2.User
 	return taskv2.user_attention(s.taskchains.engine, task)
 }
 
-project_task_card :: proc(s: ^Card_Service, owner: domain.User_ID, task_id: domain.Task_ID) -> (bool, domain.Domain_Error) {
+project_task_card :: proc(s: ^Card_Service, owner: domain.User_ID, task_id: domain.Task_ID, live := false) -> (bool, domain.Domain_Error) {
 	if s == nil || s.attention_repo == nil || s.cards == nil do return true, domain.Domain_Error{}
 	if s.taskchains == nil || s.taskchains.repo == nil do return false, domain.domain_error(.Internal_Error, "taskchain repository is not configured")
-	return project_attention_in_uow(s, owner, string(task_id), .Task)
+	return project_attention_in_uow(s, owner, string(task_id), .Task, live)
 }
 
-project_task_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, task_id: domain.Task_ID, uow: ^iface.Unit_Of_Work) -> (bool, domain.Domain_Error) {
+project_task_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, task_id: domain.Task_ID, uow: ^iface.Unit_Of_Work, live := false) -> (bool, domain.Domain_Error) {
 	task, found, get_err := iface.taskchain_get_task(s.taskchains.repo, task_id)
 	// Only a definite "no such task" may retire a card; any other read failure
 	// leaves the card untouched (reconciliation retries it).
@@ -242,8 +249,8 @@ project_task_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, task_i
 			if ok, err := project_linked_question(s, task, source, &desired, uow); !ok do return false, err
 		}
 	}
-	if ok, err := apply_attention_projection(s, owner, attention_task_card_id(task_id), desired, qualifies, uow); !ok do return false, err
-	return project_placement_card(s, owner, task_id, task, found, uow)
+	if ok, err := apply_attention_projection(s, owner, attention_task_card_id(task_id), desired, qualifies, uow, live); !ok do return false, err
+	return project_placement_card(s, owner, task_id, task, found, uow, live)
 }
 
 // build_task_card renders one task's attention card. A review card advertises
@@ -533,21 +540,21 @@ memory_awaits_user :: proc(m: domain.Memory, now: string) -> bool {
 	return m.status == "pending" && (m.expires_at == "" || m.expires_at > now)
 }
 
-project_memory_card :: proc(s: ^Card_Service, owner: domain.User_ID, memory_id: string) -> (bool, domain.Domain_Error) {
+project_memory_card :: proc(s: ^Card_Service, owner: domain.User_ID, memory_id: string, live := false) -> (bool, domain.Domain_Error) {
 	if s == nil || s.attention_repo == nil || s.cards == nil do return true, domain.Domain_Error{}
 	if memory_id == "" do return true, domain.Domain_Error{}
 	if s.content == nil || s.content.content == nil do return false, domain.domain_error(.Internal_Error, "content repository is not configured")
-	return project_attention_in_uow(s, owner, string(memory_id), .Memory)
+	return project_attention_in_uow(s, owner, string(memory_id), .Memory, live)
 }
 
-project_memory_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, memory_id: string, uow: ^iface.Unit_Of_Work) -> (bool, domain.Domain_Error) {
+project_memory_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, memory_id: string, uow: ^iface.Unit_Of_Work, live := false) -> (bool, domain.Domain_Error) {
 	m, found, get_err := iface.content_get_memory(s.content.content, memory_id)
 	// As for tasks: only a definite "no such memory" may retire a card.
 	if !found && get_err.code != .Not_Found do return false, get_err
 	qualifies := found && m.owner_user_id == owner && memory_awaits_user(m, platform.clock_now(s.clock))
 	desired: domain.Card
 	if qualifies do desired = build_memory_card(s, m)
-	return apply_attention_projection(s, owner, attention_memory_card_id(memory_id), desired, qualifies, uow)
+	return apply_attention_projection(s, owner, attention_memory_card_id(memory_id), desired, qualifies, uow, live)
 }
 
 build_memory_card :: proc(s: ^Card_Service, m: domain.Memory) -> domain.Card {
@@ -643,7 +650,7 @@ write_json_string_list :: proc(b: ^strings.Builder, values: []string) {
 // apply_attention_projection reconciles the stored card cid with the source:
 // desired is the card the current source implies (ignored when !qualifies).
 // The caller holds projector_mutex.
-apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid: domain.Card_ID, desired: domain.Card, qualifies: bool, uow: ^iface.Unit_Of_Work = nil) -> (bool, domain.Domain_Error) {
+apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid: domain.Card_ID, desired: domain.Card, qualifies: bool, uow: ^iface.Unit_Of_Work = nil, live := false) -> (bool, domain.Domain_Error) {
 	for _ in 0 ..< ATTENTION_CAS_ATTEMPTS {
 		now := platform.clock_now(s.clock)
 		existing, exists, get_err := iface.card_get(s.cards, cid)
@@ -662,7 +669,7 @@ apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid:
 			inserted, err := iface.attention_card_insert_if_absent(s.attention_repo, card)
 			if err.code != .None do return false, err
 			if inserted {
-				notify_projection_changed(s, uow, owner, card.kind, cid)
+				notify_projection_changed(s, uow, owner, card.kind, cid, projected_card_arrival({}, card, live))
 				return true, domain.Domain_Error{}
 			}
 			continue // someone inserted it first: re-read and reconcile
@@ -681,7 +688,7 @@ apply_attention_projection :: proc(s: ^Card_Service, owner: domain.User_ID, cid:
 		changed, err := iface.attention_card_compare_and_set(s.attention_repo, next, existing.status, existing.source_marker)
 		if err.code != .None do return false, err
 		if changed {
-			notify_projection_changed(s, uow, owner, next.kind, cid)
+			notify_projection_changed(s, uow, owner, next.kind, cid, projected_card_arrival(existing, next, live))
 			return true, domain.Domain_Error{}
 		}
 	}
@@ -734,9 +741,29 @@ attention_card_differs :: proc(a, b: domain.Card) -> bool {
 		a.source_marker != b.source_marker
 }
 
-notify_card_changed :: proc(s: ^Card_Service, owner: domain.User_ID, kind: string, card_id: domain.Card_ID) {
-	if s == nil || s.card_changed.changed == nil do return
-	s.card_changed.changed(s.card_changed.ctx, string(owner), kind, string(card_id))
+// Task and placement rows reuse IDs across distinct requests. Ignore edits
+// to the same request, dismissals, and every read/repair projection. Standalone
+// chat questions are announced at actual message creation, not by the projector.
+projected_card_arrival :: proc(before, after: domain.Card, live: bool) -> events.Attention_Card_Arrival {
+	if !live || after.status != domain.CARD_STATUS_PENDING do return {}
+	key := ""
+	if after.kind == domain.CARD_KIND_TASK {
+		key = attention_request_key(after)
+		if before.status == domain.CARD_STATUS_PENDING && attention_request_key(before) == key do return {}
+	} else if before.card_id != "" do return {}
+	message_id := attention_json_field(after.action_refs_json, "message_id")
+	ask := message_id != "" || attention_json_field(after.details_json, "badge") == "question"
+	return {("request_answer" if ask else "other"), key, message_id}
+}
+
+notify_card_changed :: proc(s: ^Card_Service, owner: domain.User_ID, kind: string, card_id: domain.Card_ID, arrival: events.Attention_Card_Arrival = {}) {
+	if s == nil do return
+	hook := s.card_changed
+	if arrival.kind != "" && hook.arrived != nil {
+		hook.arrived(hook.ctx, string(owner), kind, string(card_id), arrival)
+	} else if hook.changed != nil {
+		hook.changed(hook.ctx, string(owner), kind, string(card_id))
+	}
 }
 
 // ---------------------------------------------------------------------------
