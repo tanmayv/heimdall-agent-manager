@@ -878,9 +878,10 @@ MIGRATION_301_EXTENSION_VERSION_SYNC :: #load("migrations/301_extension_version_
 MIGRATION_302_EXTENSION_VERSION_SYNC :: #load("migrations/302_extension_version_sync_0_5_116.sql", string)
 
 MIGRATION_303_EXTENSION_VERSION_SYNC :: #load("migrations/303_extension_version_sync_0_5_117.sql", string)
-MIGRATION_304_TASK_KEYS :: #load("migrations/304_task_keys.sql", string)
 
 MIGRATION_305_BRIDGE_TOKENS_LIVE_SCOPE :: #load("migrations/305_bridge_tokens_live_scope.sql", string)
+
+MIGRATION_306_TASK_KEYS :: #load("migrations/306_task_keys.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1239,7 +1240,7 @@ migration_order :: [?]string {
 	"302_extension_version_sync_0_5_116.sql",
 	"303_extension_version_sync_0_5_117.sql",
 	"305_bridge_tokens_live_scope.sql",
-	"304_task_keys.sql",
+	"306_task_keys.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1308,11 +1309,11 @@ run_migrations :: proc(
 		}
 		// The attention update trigger references the bridge_id column, which
 		// older installations may only have received via the post-loop upgrade.
-		if name == "304_task_keys.sql" && !migration_applied(conn, name) && !upgrade_task_bridge_schema(conn) {
+		if name == "306_task_keys.sql" && !migration_applied(conn, name) && !upgrade_task_bridge_schema(conn) {
 			return false, domain.domain_error(.Internal_Error, "task key migration prerequisite failed")
 		}
 		// The final index proves that the transactional task key backfill committed.
-		if name == "304_task_keys.sql" && !migration_applied(conn, name) && sqlite_object_exists(conn, "idx_tasks_chain_key") {
+		if name == "306_task_keys.sql" && !migration_applied(conn, name) && sqlite_object_exists(conn, "idx_tasks_chain_key") {
 			mark_migration_applied(conn, name)
 			continue
 		}
@@ -1870,8 +1871,8 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "306_task_keys.sql" do return strings.clone(MIGRATION_306_TASK_KEYS)
 	if name == "305_bridge_tokens_live_scope.sql" do return strings.clone(MIGRATION_305_BRIDGE_TOKENS_LIVE_SCOPE)
-	if name == "304_task_keys.sql" do return strings.clone(MIGRATION_304_TASK_KEYS)
 	if name == "303_extension_version_sync_0_5_117.sql" do return strings.clone(MIGRATION_303_EXTENSION_VERSION_SYNC)
 	if name == "302_extension_version_sync_0_5_116.sql" do return strings.clone(MIGRATION_302_EXTENSION_VERSION_SYNC)
 	if name == "301_extension_version_sync_0_5_115.sql" do return strings.clone(MIGRATION_301_EXTENSION_VERSION_SYNC)

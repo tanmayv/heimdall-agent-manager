@@ -12,7 +12,7 @@ test_task_keys_upgrade_and_isolation :: proc(t: ^testing.T) {
 	conn, open_ok, _ := open(":memory:")
 	if !testing.expect(t, open_ok) do return
 	defer close(&conn)
-	migrated, err := run_migrations(&conn, stop_before = "304_task_keys.sql")
+	migrated, err := run_migrations(&conn, stop_before = "306_task_keys.sql")
 	if !testing.expect(t, migrated, err.message) do return
 	seed :: `
 INSERT INTO users(user_id,name,display_name,status,created_at,updated_at) VALUES

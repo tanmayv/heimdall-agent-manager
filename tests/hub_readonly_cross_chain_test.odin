@@ -15,8 +15,7 @@ package hub_readonly_cross_chain_test
 //      get_chain_for_read(Y) ok; list_tasks(Y) ok; get_task_for_read(taskY) ok;
 //      list_chain_members / list_chain_dependencies ok.
 //   2. inst_a CANNOT WRITE to Y: create_task -> Forbidden (the closed hole);
-//      the membership-gated get_chain/get_task still Forbid; change_chain_status
-//      -> Forbidden.
+//      the membership-gated get_chain/get_task still Forbid.
 //   3. Owner isolation: bob's Instance_Token gets Not_Found on Y and its task,
 //      and list_chains returns none of alice's chains.
 //   4. Member paths still work: inst_b (coordinator of Y) can create_task on Y;
@@ -208,8 +207,6 @@ main :: proc() {
 	check(!gcs_ok && gcs_err.code == .Forbidden, "2: strict get_chain(Y) must remain Forbidden for a non-member")
 	_, gts_ok, gts_err := taskchain_service.get_task(&service, auth_a, "task_y1")
 	check(!gts_ok && gts_err.code == .Forbidden, "2: strict get_task(Y task) must remain Forbidden for a non-member")
-	_, ccs_ok, ccs_err := taskchain_service.change_chain_status(&service, auth_a, "chain_y", .Completed)
-	check(!ccs_ok && ccs_err.code == .Forbidden, "2: change_chain_status(Y) must be Forbidden for a non-member")
 
 	// ---- 3. Owner isolation: bob (different owner) gets Not_Found, never Forbidden ----
 	auth_bob := contracts.Auth_Context{kind = .Instance_Token, user_id = "bob", agent_instance_id = "inst_bob"}
@@ -228,6 +225,12 @@ main :: proc() {
 	check(cby_ok, fmt.tprintf("4: Y's coordinator must be able to create_task on Y: %s", cby_err.message))
 	_, cax_ok, cax_err := taskchain_service.create_task(&service, auth_a, taskchain_service.Create_Task_Input{chain_id = "chain_x", title = "own chain", assignee_agent_id = "agt_a"})
 	check(cax_ok, fmt.tprintf("4: a member/coordinator must be able to create_task on its own chain X: %s", cax_err.message))
+
+	// REQ-AUTHZ-1: status changes are owner-scoped, unlike task creation.
+	_, cross_close, cross_err := taskchain_service.change_chain_status(&service, auth_bob, "chain_y", .Cancelled)
+	check(!cross_close && cross_err.code == .Not_Found, "status changes must remain owner-scoped")
+	closed, close_ok, close_err := taskchain_service.change_chain_status(&service, auth_a, "chain_y", .Cancelled)
+	check(close_ok && closed.status == .Cancelled, fmt.tprintf("same-owner non-member can cancel: %s", close_err.message))
 
 	fmt.println("PASS: hub read-only cross-chain access (same-owner reads ok, writes gated, cross-owner Not_Found)")
 }
