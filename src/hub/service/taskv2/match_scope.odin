@@ -187,7 +187,7 @@ delete_claim :: proc(svc: ^Service, lease: domain.Task_Lease, vcs := "") -> (boo
 	deleted, err := iface.taskchain_delete_lease(svc.repo, lease.lease_id)
 	if deleted {
 		if lease.kind == domain.LEASE_KIND_WORK {
-			if derr := work_checkpoint(svc, lease.owner_user_id, lease.task_id, lease.bridge_id, "lease_end", vcs); derr.code != .None do return false, derr
+			if derr := work_checkpoint(svc, lease.owner_user_id, lease.task_id, lease.bridge_id, "lease_end", vcs, release_id=lease.lease_id); derr.code != .None do return false, derr
 		}
 		match_scope_note_claim_freed(lease)
 	}

@@ -1130,13 +1130,13 @@ taskv2_ensure_named_worktree :: proc(repo,workdir,directory,task,branch,destinat
 	if !bridge_taskv2_ensure_task_worktree(repo,workdir,branch,destination,work.registration.base_sha) do return false
 	if work.task_id!="" {
 		ack := fmt.tprintf("%s.registered",path)
-		if !os.exists(ack) {
+		if !taskv2_creation_marker_matches(path,"registered",work.registration.creation_id) {
 			if !post(work) {
 				fmt.eprintfln("taskv2: registration pending for %s",workdir)
 				return false
 			}
 			// An ack write failure only causes a harmless idempotent repost.
-			_ = write_ack(ack,[]byte{1})
+			_ = write_ack(ack,transmute([]byte)work.registration.creation_id)
 		}
 	}
 	return true
@@ -1230,6 +1230,12 @@ bridge_taskv2_merge_task_worktree :: proc(repo, workdir, branch, task_id: string
 	case r.head == before: r.mode = "none"
 	case r.head == tip:    r.mode = "fast-forward"
 	case:                  r.mode = "merge"
+	}
+	if !taskv2_retire_creation(repo,branch) {
+		// The merge succeeded. Keep the checkout rather than losing the
+		// evidence needed to distinguish a restart from an interrupted add.
+		fmt.eprintfln("taskv2: merged %s but could not record branch retirement; keeping checkout",branch)
+		return r
 	}
 	if bridge_taskv2_is_checkout_root(workdir) do _ = bridge_taskv2_worktree_remove_force(repo, workdir)
 	del, _ := vcs_run([]string{"git", "-C", repo, "branch", "-D", branch})

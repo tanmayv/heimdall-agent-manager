@@ -1142,3 +1142,30 @@ test_wd_destination_prefixes_preserve_origin_named_local_branch :: proc(t: ^test
 		testing.expect_value(t,d.tip.sha,dest)
 	}
 }
+
+@(test)
+test_wd_inventory_new_lifetime_discards_old_report_even_at_same_base :: proc(t: ^testing.T) {
+	e := WD_Engine{dirs=make(map[string]^WD_Directory),fetches=make(map[string]^WD_Fetch)}
+	defer wd_engine_destroy(&e)
+	items := [?]domain.Work_Inventory_Item{
+		{directory_id="d",path="/fixture",destination_ref="main",vcs_kind="git"},
+		{directory_id="d",task_id="task_t",branch="heimdall/task_t",base_sha="same",bucket="landed",creation_id="life1"},
+	}
+	wd_inventory_apply(&e,items[:],true)
+	d := e.dirs["d"]
+	ref := d.refs[WD_Key{"task_t","heimdall/task_t"}]
+	if !testing.expect(t,ref!=nil) do return
+	row := domain.Work_Observation{task_id=ref.key.task_id,branch=ref.key.branch,base_sha="same",bucket="landed"}
+	ref.observation=wd_clone_observation(row)
+	fail_post :: proc(_: rawptr, _: domain.Work_Report) -> bool { return false }
+	header := domain.Work_Report{version=1,directory_id="d",destination_ref="main"}
+	testing.expect(t,!wd_report_tick(&d.reporter,header,{row},1000,fail_post,nil))
+	testing.expect(t,len(d.reporter.pending.rows)==1)
+	items[1].creation_id,items[1].bucket="life2","unknown"
+	wd_inventory_apply(&e,items[1:],false)
+	testing.expect(t,ref.needs_scan && d.needs_scan)
+	testing.expect_value(t,ref.bucket,"unknown")
+	testing.expect_value(t,ref.observation.bucket,"")
+	testing.expect_value(t,d.reporter.pending.kind,"")
+	testing.expect(t,d.reporter.want_full)
+}

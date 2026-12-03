@@ -243,3 +243,10 @@ recorded and prints a warning. The Hub captures history at submit, done and
 work-claim release, without changing the existing merge-back operation.
 Done copies evidence from the accepted submission event only. If that event
 has no identified ref, Done does not borrow evidence from an earlier attempt.
+
+Successful merge-back marks the branch lifetime retired before removing the
+checkout. Reopening fetches a fresh base and registers a new creation ID
+against the retired lifetime's ID. The scanner receives the creation ID in
+inventory so it drops the old lifetime's local observations. The report v1
+body is unchanged. Work-claim release history uses the released claim ID so
+distinct releases remain distinct at the same clock time.

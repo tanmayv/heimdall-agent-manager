@@ -102,8 +102,8 @@ WD_CHECKPOINT_PREFIX :: "WITH eligible AS MATERIALIZED ("
 WD_CHECKPOINT_SUFFIX :: `
   LIMIT 2
 )
-INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket,event_id)
-SELECT candidate.task_id,candidate.clone_id,candidate.branch,?6,?7,coalesce(nullif(?8,''),candidate.head_sha),candidate.effective_bucket,?10
+INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket,event_id,release_id)
+SELECT candidate.task_id,candidate.clone_id,candidate.branch,?6,?7,coalesce(nullif(?8,''),candidate.head_sha),candidate.effective_bucket,?10,?11
 FROM eligible candidate
 JOIN tasks t ON t.task_id=candidate.task_id AND t.owner_user_id=?1
 JOIN vcs_clones c ON c.clone_id=candidate.clone_id AND c.bridge_id=?3
@@ -138,6 +138,7 @@ wd_checkpoint :: proc(ctx: rawptr, input: domain.Work_Checkpoint_Input) -> domai
 		_,err := wd_exec(conn,WD_CHECKPOINT_DONE,input.owner,input.task,input.at,input.event_id)
 		return err
 	}
+	if input.stage=="lease_end" && input.release_id=="" do return wd_error("work-claim release requires its claim ID")
 	branch := strings.trim_prefix(input.branch,"refs/heads/")
 	// The submit event may be valid even without a usable Git worktree.
 	// Only a head tied to an identified ref can become approved evidence.
@@ -153,6 +154,6 @@ wd_checkpoint :: proc(ctx: rawptr, input: domain.Work_Checkpoint_Input) -> domai
 	} else {
 		sql=WD_CHECKPOINT_BRANCH_ONLY if branch!="" else WD_CHECKPOINT_BRIDGE
 	}
-	_,err := wd_exec(conn,sql,input.owner,input.task,input.bridge,input.path,branch,input.stage,input.at,input.head,alternate,input.event_id)
+	_,err := wd_exec(conn,sql,input.owner,input.task,input.bridge,input.path,branch,input.stage,input.at,input.head,alternate,input.event_id,input.release_id)
 	return err
 }

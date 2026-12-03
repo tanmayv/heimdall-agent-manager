@@ -120,7 +120,7 @@ register :: proc(s: ^Service, auth: contracts.Auth_Context, task: string, r: dom
 		return domain.domain_error(.Forbidden, "agent authentication required")
 	}
 	if !valid_text(task, 128) || !valid_text(r.branch, 255) || !valid_sha(r.base_sha, true) ||
-	   r.base_source != "" || r.destination_ref != "" || (r.directory_id == "") == (r.path == "") ||
+	   r.base_source != "" || r.destination_ref != "" || r.creation_id != "" || r.previous_creation_id != "" || (r.directory_id == "") == (r.path == "") ||
 	   (r.directory_id != "" && !valid_text(r.directory_id, 128)) ||
 	   (r.path != "" && (!valid_text(r.path, 4096) || r.repo.provider != "git" || !valid_repo(r.repo))) {
 		return invalid("invalid work branch registration")
@@ -137,12 +137,20 @@ register :: proc(s: ^Service, auth: contracts.Auth_Context, task: string, r: dom
 	return err
 }
 
+valid_creation_id :: proc(id: string) -> bool {
+	if len(id)!=32 do return false
+	for ch in id do if !(ch>='0' && ch<='9') && !(ch>='a' && ch<='f') do return false
+	return true
+}
+
 register_created :: proc(s: ^Service, auth: contracts.Auth_Context, task: string, r: domain.Work_Registration) -> domain.Domain_Error {
 	if auth.kind != .Bridge_Token || auth.user_id == "" || auth.bridge_id == "" {
 		return domain.domain_error(.Forbidden, "bridge authentication required")
 	}
 	if !valid_text(task,128) || r.branch != strings.concatenate({"heimdall/",task},context.temp_allocator) ||
 	   !valid_text(r.branch,255) || !valid_sha(r.base_sha) || r.path != "" || r.repo.provider != "git" ||
+	   !valid_creation_id(r.creation_id) || (r.previous_creation_id!="" && !valid_creation_id(r.previous_creation_id)) ||
+	   r.creation_id==r.previous_creation_id ||
 	   (r.base_source != "origin_fetched" && r.base_source != "remote_tracking_fallback" && r.base_source != "manual") {
 		return invalid("invalid created work branch")
 	}

@@ -164,7 +164,7 @@ test_wd_http_created_ref_requires_the_bridge_and_keeps_provenance :: proc(t: ^te
 	if !testing.expect(t,ok,err.message) do return
 	_ = xc_task(t,c,"task_wd")
 	endpoint :: "/api/v1/bridges/work-delivery/register"
-	body :: `{"task_id":"task_wd","registration":{"directory_id":"dir_wd","branch":"heimdall/task_wd","base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base_source":"origin_fetched","destination_ref":"origin/main","repo":{"remote_url_norm":"https://example.org/repo","provider":"git"}}}`
+	body :: `{"task_id":"task_wd","registration":{"directory_id":"dir_wd","branch":"heimdall/task_wd","base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base_source":"origin_fetched","creation_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","destination_ref":"origin/main","repo":{"remote_url_norm":"https://example.org/repo","provider":"git"}}}`
 	req:=wire_cookie_request(f,"POST",endpoint,body)
 	xc_expect(t,work_delivery_created_handler(&bh,req),401)
 	req.headers=f.agent_headers[:1]

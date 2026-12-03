@@ -32,6 +32,7 @@ Work_Observation :: struct {
 
 Work_Registration :: struct {
 	directory_id, branch, base_sha, path, base_source, destination_ref: string,
+	creation_id, previous_creation_id: string,
 	repo: Work_Repo_Identity,
 }
 
@@ -130,7 +131,7 @@ Work_Group_Result :: struct {
 
 Work_Inventory_Item :: struct {
 	directory_id, path, destination_ref, vcs_kind: string,
-	task_id, branch, base_sha, head_sha, bucket: string,
+	task_id, branch, base_sha, head_sha, bucket, creation_id: string,
 	manual, removed: bool,
 }
 
@@ -153,6 +154,6 @@ Work_Inventory_Request :: struct {
 
 Work_Ref_Placement :: struct { path, branch, base_sha: string }
 Work_Checkpoint_Input :: struct {
-	owner, task, bridge, path, branch, head, stage: string,
+	owner, task, bridge, path, branch, head, stage, release_id: string,
 	at, event_id: i64,
 }

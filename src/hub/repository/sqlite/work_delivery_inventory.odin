@@ -8,7 +8,7 @@ SELECT k.revision,k.directory,k.task,k.branch,k.removed,
        CASE WHEN k.task='' THEN d.path END,
        CASE WHEN k.task='' THEN d.destination_ref END,
        CASE WHEN k.task='' THEN d.vcs_kind END,
-       w.base_sha,w.head_sha,w.bucket,w.manual
+       w.base_sha,w.head_sha,w.bucket,w.manual,w.creation_id
 FROM wd_inventory_keys k
 `
 WD_INVENTORY_SCOPE :: `
@@ -59,7 +59,7 @@ wd_inventory :: proc(ctx: rawptr, owner, bridge: string, q: domain.Work_Inventor
 			directory_id=wd_column(stmt,1),task_id=wd_column(stmt,2),branch=wd_column(stmt,3),
 			removed=sqlite3_column_int64(stmt,4)!=0,
 			path=wd_column(stmt,5),destination_ref=wd_column(stmt,6),vcs_kind=wd_column(stmt,7),
-			base_sha=wd_column(stmt,8),head_sha=wd_column(stmt,9),manual=sqlite3_column_int64(stmt,11)!=0,
+			base_sha=wd_column(stmt,8),head_sha=wd_column(stmt,9),manual=sqlite3_column_int64(stmt,11)!=0,creation_id=wd_column(stmt,12),
 		}
 		if !item.removed && item.task_id!="" do item.bucket=wd_bucket_text(int(sqlite3_column_int64(stmt,10)))
 		append(&rows,item)

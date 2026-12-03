@@ -70,7 +70,7 @@ FROM task_work_checkpoints p
 JOIN tasks t ON t.task_id=p.task_id AND t.owner_user_id=?1
 JOIN vcs_clones c ON c.clone_id=p.clone_id
 JOIN bridges b ON b.bridge_id=c.bridge_id AND b.owner_user_id=?1
-WHERE p.task_id=?2 ORDER BY p.recorded_at DESC,p.event_id DESC,p.stage DESC,p.clone_id DESC,p.branch DESC LIMIT 200
+WHERE p.task_id=?2 ORDER BY p.recorded_at DESC,p.event_id DESC,p.release_id DESC,p.stage DESC,p.clone_id DESC,p.branch DESC LIMIT 200
 `
 
 WD_PENDING_CHAINS :: `

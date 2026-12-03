@@ -869,6 +869,7 @@ test_wd_CX_H6_lifecycle_checkpoint_is_one_indexed_statement_per_stage :: proc(t:
 	created := domain.Work_Registration{
 		directory_id="dir_a", branch="heimdall/task_0000", base_sha=WD_HEAD_A,
 		base_source="remote_tracking_fallback", destination_ref="origin/main", repo=wd_sample().repo,
+		creation_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 	}
 	err := delivery.register_created(&f.service,f.bridge,"task_0000",created)
 	if !testing.expect(t,err.code==.None,err.message) do return
@@ -898,6 +899,7 @@ test_wd_CX_H6_lifecycle_checkpoint_is_one_indexed_statement_per_stage :: proc(t:
 			input := domain.Work_Checkpoint_Input{
 				owner="alice",task="task_0000",bridge="bridge_a",branch=created.branch,
 				path="/repo/.heimdall/worktrees/task_0000" if stage=="submit" else "",
+				release_id="lease_budget" if stage=="lease_end" else "",
 				head=WD_HEAD_B if stage=="submit" else "",stage=stage,at=1_800_000_000_000,event_id=0 if stage=="lease_end" else i64(scale),
 			}
 			trace: WD_Trace
@@ -984,7 +986,7 @@ test_wd_CX_H6_checkpoint_vm_steps_are_bounded_on_the_same_task :: proc(t: ^testi
 			{WD_CHECKPOINT_CLONE,"/repo","",0},
 			{WD_CHECKPOINT_BRIDGE,"","",0},
 		}) {
-			args := [?]WD_Arg{"alice","task_0000","bridge_a",probe.path,probe.branch,"submit",i64(1000),"","",i64(scale*10+i+1)}
+			args := [?]WD_Arg{"alice","task_0000","bridge_a",probe.path,probe.branch,"submit",i64(1000),"","",i64(scale*10+i+1),""}
 			stmt, err:=wd_prepare(&f.conn,probe.sql,args[:])
 			if !testing.expect(t,err.code==.None,err.message) do return
 			rc, changes:=step_changes(f.conn.db,stmt)
@@ -998,4 +1000,75 @@ test_wd_CX_H6_checkpoint_vm_steps_are_bounded_on_the_same_task :: proc(t: ^testi
 		}
 	}
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints WHERE recorded_at=1000"),i64(2))
+}
+
+@(test)
+test_wd_reopen_replaces_only_the_predecessor_creation_and_revives_inventory :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	old := domain.Work_Registration{
+		directory_id="dir_a",branch="heimdall/task_0000",base_sha=WD_HEAD_A,base_source="remote_tracking_fallback",
+		destination_ref="origin/main",repo=wd_sample().repo,creation_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+	err := delivery.register_created(&f.service,f.bridge,"task_0000",old)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	landed := wd_work()
+	landed.branch,landed.base_sha,landed.bucket=old.branch,old.base_sha,"landed"
+	wd_apply_ok(t,&f,wd_sample({landed}))
+	view, _, read_err := wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=10})
+	testing.expect(t,read_err.code==.None,read_err.message)
+	high := view.inventory_revision
+
+	fresh := old
+	fresh.creation_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	fresh.previous_creation_id=old.creation_id
+	fresh.base_sha,fresh.base_source=WD_HEAD_B,"origin_fetched"
+	err=delivery.register_created(&f.service,f.bridge,"task_0000",fresh)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	view, _, read_err=wd_inventory(&f.conn,"alice","bridge_a",{since=high,limit=10})
+	if !testing.expect(t,read_err.code==.None && len(view.items)==1,read_err.message) do return
+	testing.expect_value(t,view.items[0].creation_id,fresh.creation_id)
+	testing.expect_value(t,view.items[0].bucket,"unknown")
+	testing.expect_value(t,view.items[0].head_sha,WD_HEAD_B)
+	testing.expect_value(t,wd_scalar(&f,"SELECT base_source FROM task_work_refs"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup"),i64(1))
+	high=view.inventory_revision
+	err=delivery.register_created(&f.service,f.bridge,"task_0000",fresh)
+	testing.expect(t,err.code==.None,err.message)
+	err=delivery.register_created(&f.service,f.bridge,"task_0000",old)
+	testing.expect_value(t,err.code,domain.Error_Code.Conflict)
+	err=delivery.apply_report(&f.service,f.bridge,wd_sample({landed}))
+	testing.expect(t,err.code!=.None,"an old-base scanner batch cannot overwrite the reopened ref")
+	view,_,read_err=wd_inventory(&f.conn,"alice","bridge_a",{since=high,limit=10})
+	testing.expect(t,read_err.code==.None && view.inventory_revision==high && len(view.items)==0,read_err.message)
+}
+
+@(test)
+test_wd_same_second_claim_releases_keep_both_heads_and_deduplicate_replay :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	wd_apply_ok(t,&f,wd_sample({wd_work()}))
+	u, ok, err := iface.unit_of_work_begin(&f.factory)
+	if !testing.expect(t,ok,err.message) do return
+	defer iface.unit_of_work_rollback(&u)
+	input := domain.Work_Checkpoint_Input{
+		owner="alice",task="task_0000",bridge="bridge_a",path="/repo",branch="ticket/first",
+		at=123000,stage="lease_end",release_id="lease_first",head=WD_HEAD_A,
+	}
+	err=u.repos.work_delivery.checkpoint(u.repos.work_delivery.ctx,input)
+	testing.expect(t,err.code==.None,err.message)
+	input.release_id,input.head="lease_second",WD_HEAD_B
+	err=u.repos.work_delivery.checkpoint(u.repos.work_delivery.ctx,input)
+	testing.expect(t,err.code==.None,err.message)
+	input.at,input.head=124000,WD_HEAD_C
+	err=u.repos.work_delivery.checkpoint(u.repos.work_delivery.ctx,input)
+	testing.expect(t,err.code==.None,err.message)
+	_,err=iface.unit_of_work_commit(&u)
+	u={}
+	if !testing.expect(t,err.code==.None,err.message) do return
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints"),i64(2))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(DISTINCT head_sha) FROM task_work_checkpoints WHERE recorded_at=123000"),i64(2))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints WHERE release_id='lease_second' AND head_sha='" + WD_HEAD_B + "'"),i64(1))
 }

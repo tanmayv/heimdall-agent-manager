@@ -21,6 +21,7 @@ CREATE TABLE task_work_refs (
   manual INTEGER NOT NULL DEFAULT 0 CHECK(manual IN (0,1)),
   base_source INTEGER NOT NULL DEFAULT 0 CHECK(base_source BETWEEN 0 AND 2),
   bridge_id TEXT NOT NULL, -- denormalized immutable clone bridge for bounded lifecycle probes
+  creation_id TEXT NOT NULL DEFAULT '' CHECK(length(creation_id) IN (0,32) AND creation_id NOT GLOB '*[^0-9a-f]*'),
   PRIMARY KEY(task_id, clone_id, branch)
 ) WITHOUT ROWID;
 CREATE INDEX idx_work_refs_worst ON task_work_refs(task_id, effective_bucket DESC);
@@ -54,8 +55,8 @@ BEGIN
     revision=excluded.revision,clone=excluded.clone,removed=excluded.removed;
 END;
 
-CREATE TRIGGER wd_inventory_ref_update AFTER UPDATE OF base_sha,manual ON task_work_refs
-WHEN (OLD.base_sha,OLD.manual)<>(NEW.base_sha,NEW.manual)
+CREATE TRIGGER wd_inventory_ref_update AFTER UPDATE OF base_sha,manual,creation_id ON task_work_refs
+WHEN (OLD.base_sha,OLD.manual,OLD.creation_id)<>(NEW.base_sha,NEW.manual,NEW.creation_id)
 BEGIN
   INSERT INTO wd_inventory_clock SELECT d.owner_user_id,d.bridge_id,1 FROM task_chain_directories d JOIN vcs_clones c ON c.clone_id=NEW.clone_id AND c.bridge_id=d.bridge_id AND c.path=d.path WHERE d.directory_id=NEW.directory_id
   ON CONFLICT(owner,bridge) DO UPDATE SET revision=revision+1;
@@ -94,12 +95,16 @@ CREATE TABLE task_work_checkpoints (
   stage TEXT NOT NULL CHECK(stage IN ('submit','done','lease_end')),
   recorded_at INTEGER NOT NULL,
   event_id INTEGER NOT NULL DEFAULT 0,
+  release_id TEXT NOT NULL DEFAULT '' CHECK(length(CAST(release_id AS BLOB))<=128),
   head_sha TEXT NOT NULL CHECK(length(head_sha) IN (0,40,64) AND head_sha NOT GLOB '*[^0-9a-f]*'),
   bucket INTEGER NOT NULL CHECK(bucket BETWEEN 0 AND 6),
-  PRIMARY KEY(task_id,recorded_at,event_id,stage,clone_id,branch)
+  PRIMARY KEY(task_id,recorded_at,event_id,release_id,stage,clone_id,branch)
 ) WITHOUT ROWID;
 INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket)
 SELECT task_id,clone_id,branch,stage,recorded_at*1000,head_sha,bucket FROM wd_old_checkpoints;
 DROP TABLE wd_old_checkpoints;
 CREATE UNIQUE INDEX idx_work_checkpoint_submission ON task_work_checkpoints(task_id,event_id,stage)
 WHERE event_id>0;
+
+CREATE UNIQUE INDEX idx_work_checkpoint_release ON task_work_checkpoints(task_id,release_id)
+WHERE release_id<>'';

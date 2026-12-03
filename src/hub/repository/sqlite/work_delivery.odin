@@ -59,6 +59,7 @@ SELECT 1 FROM json_each(?1) j
 LEFT JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
 LEFT JOIN task_work_refs w ON w.task_id=t.task_id AND w.clone_id=?4 AND w.branch=j.value->>'branch'
 WHERE t.task_id IS NULL OR (w.directory_id IS NOT NULL AND w.directory_id<>?5)
+ OR (w.creation_id<>'' AND j.value->>'base_sha'<>'' AND w.base_sha<>j.value->>'base_sha')
 LIMIT 1
 `
 
@@ -284,6 +285,31 @@ WHERE task_work_refs.directory_id=excluded.directory_id
   AND (task_work_refs.manual=0 OR (task_work_refs.base_sha='' AND excluded.base_sha<>''))
 `
 
+// An authenticated bridge can roll a managed ref to a new lifetime only
+// by naming the immediately preceding creation. Later scanner reports still
+// cannot alter the base or provenance inside that lifetime.
+WD_REGISTER_CREATED :: `
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,base_source,bridge_id,creation_id)
+SELECT t.task_id,c.clone_id,d.directory_id,?5,?6,?6,2,0,CASE WHEN ?7=2 THEN 2 ELSE 0 END,0,?7,c.bridge_id,?9
+` + WD_REGISTER_SCOPE + `
+WHERE t.task_id=?3 AND t.owner_user_id=?1 AND d.bridge_id=?2 AND t.state NOT IN ('done','cancelled')
+  AND (?8='' OR EXISTS(SELECT 1 FROM task_work_refs prior
+       WHERE prior.task_id=t.task_id AND prior.clone_id=c.clone_id AND prior.branch=?5
+         AND prior.directory_id=d.directory_id AND prior.creation_id=?8))
+ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET
+  base_sha=excluded.base_sha,head_sha=excluded.head_sha,bucket=2,cause=0,flags=excluded.flags,offline=0,
+  reported_at=0,base_source=excluded.base_source,creation_id=excluded.creation_id
+WHERE task_work_refs.directory_id=excluded.directory_id AND task_work_refs.creation_id=?8
+  AND (?8<>'' OR task_work_refs.base_sha IN ('',excluded.base_sha))
+`
+
+WD_REGISTER_CREATED_REPLAY :: `
+SELECT w.creation_id=?7 AND w.base_sha=?6
+` + WD_REGISTER_SCOPE + `
+JOIN task_work_refs w ON w.task_id=t.task_id AND w.clone_id=c.clone_id AND w.branch=?5 AND w.directory_id=d.directory_id
+WHERE t.task_id=?3 AND t.owner_user_id=?1 AND d.bridge_id=?2
+`
+
 WD_REGISTER_REPLAY :: `
 SELECT ?6='' OR w.base_sha=?6
 ` + WD_REGISTER_SCOPE + `
@@ -300,19 +326,25 @@ wd_register :: proc(ctx: rawptr, owner, bridge, task: string, r: domain.Work_Reg
 	case "origin_fetched": source = 1
 	case "remote_tracking_fallback": source = 2
 	}
-	automatic := r.base_source != ""
-	head := r.base_sha if automatic else ""
-	changes, err := wd_exec(conn, WD_REGISTER,owner,bridge,task,r.directory_id,r.branch,r.base_sha,head,i64(0 if automatic else 1),source)
+	automatic := r.creation_id != ""
+	changes: int
+	err: domain.Domain_Error
+	if automatic {
+		changes,err=wd_exec(conn,WD_REGISTER_CREATED,owner,bridge,task,r.directory_id,r.branch,r.base_sha,source,r.previous_creation_id,r.creation_id)
+	} else {
+		changes,err=wd_exec(conn,WD_REGISTER,owner,bridge,task,r.directory_id,r.branch,r.base_sha,"",i64(1),i64(0))
+	}
 	if err.code != .None do return err
 	if changes > 0 do return wd_refresh_task_states(conn,owner,"",[]string{task})
-	args := [?]WD_Arg{owner,bridge,task,r.directory_id,r.branch,r.base_sha}
-	stmt, check_err := wd_prepare(conn,WD_REGISTER_REPLAY,args[:])
+	args := [?]WD_Arg{owner,bridge,task,r.directory_id,r.branch,r.base_sha,r.creation_id}
+	replay: cstring = WD_REGISTER_CREATED_REPLAY if automatic else WD_REGISTER_REPLAY
+	stmt, check_err := wd_prepare(conn,replay,args[:] if automatic else args[:6])
 	if check_err.code != .None do return check_err
 	defer sqlite3_finalize(stmt)
 	switch sqlite3_step(stmt) {
 	case SQLITE_ROW:
 		if sqlite3_column_int64(stmt,0)!=0 do return {}
-		return domain.domain_error(.Conflict,"branch already has a different base")
+		return domain.domain_error(.Conflict,"branch already has a different base or creation identity")
 	case SQLITE_DONE: return wd_missing()
 	}
 	return wd_error("could not verify work branch registration")

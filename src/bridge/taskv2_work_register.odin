@@ -1,6 +1,7 @@
 package main
 
 import "core:encoding/json"
+import "core:crypto"
 import "core:encoding/hex"
 import hash "core:crypto/hash"
 import "core:fmt"
@@ -103,43 +104,75 @@ taskv2_write_creation_proc :: #type proc(path: string, body: []byte) -> bool
 taskv2_send_creation_proc :: #type proc(work: Taskv2_Created_Work) -> bool
 taskv2_creation_mutex: sync.Mutex
 
+taskv2_creation_marker_matches :: proc(path, suffix, id: string) -> bool {
+	if id=="" do return false
+	raw, err := os.read_entire_file(fmt.tprintf("%s.%s",path,suffix),context.temp_allocator)
+	return err==nil && string(raw)==id
+}
+
+taskv2_creation_matches :: proc(work: Taskv2_Created_Work, directory, task, branch, destination: string) -> bool {
+	r := work.registration
+	return work.task_id==task && r.directory_id==directory && r.branch==branch &&
+		(destination=="" || destination==r.destination_ref)
+}
+
+// A registration acknowledgement proves that checkout creation already
+// happened. A successful merge also records retirement before removing the
+// branch, covering the case where the acknowledgement file could not be saved.
+taskv2_retire_creation :: proc(repo, branch: string) -> bool {
+	path := taskv2_creation_path(repo,branch)
+	if path=="" do return false
+	work, found := taskv2_read_creation(path)
+	if !found do return !os.exists(path)
+	id := work.registration.creation_id
+	if id=="" do return false
+	if taskv2_write_creation(fmt.tprintf("%s.retired",path),transmute([]byte)id) do return true
+	return taskv2_creation_marker_matches(path,"registered",id)
+}
+
 taskv2_prepare_creation :: proc(repo, workdir, directory, task, branch, destination: string,
 	write: taskv2_write_creation_proc = taskv2_write_creation) -> (Taskv2_Created_Work, string, bool) {
 	path := taskv2_creation_path(repo,branch)
 	if path=="" do return {},"",false
+	previous := ""
 	if work, recorded := taskv2_read_creation(path); recorded {
-		r := work.registration
-		if work.task_id!=task || r.directory_id!=directory || r.branch!=branch ||
-		   (destination!="" && destination!=r.destination_ref) {
-			return {},"",false
+		if !taskv2_creation_matches(work,directory,task,branch,"") do return {},"",false
+		id := work.registration.creation_id
+		completed := taskv2_creation_marker_matches(path,"retired",id) || taskv2_creation_marker_matches(path,"registered",id)
+		if !completed || bridge_taskv2_branch_exists(repo,branch) || bridge_taskv2_is_checkout_root(workdir) {
+			if !taskv2_creation_matches(work,directory,task,branch,destination) do return {},"",false
+			return work,path,true
 		}
-		return work,path,true
+		previous=id
+	} else {
+		// A legacy checkout may not have provenance. Do not invent it.
+		if os.exists(path) do return {},"",false
+		if bridge_taskv2_is_checkout_root(workdir) || bridge_taskv2_branch_exists(repo,branch) do return {},path,true
 	}
-	// Legacy worktrees are not rewritten. For new work, there must be a
-	// usable and durably saved intent before either branch or checkout exists.
-	if os.exists(path) do return {},"",false
-	if bridge_taskv2_is_checkout_root(workdir) || bridge_taskv2_branch_exists(repo,branch) do return {},path,true
 	identity, known := taskv2_work_repo_identity(repo)
 	if !known do return {},"",false
 	base := taskv2_select_work_base(WD_Git{run=wd_git_process},repo,destination)
 	if base.sha=="" do return {},"",false
-	work := Taskv2_Created_Work{task,{directory_id=directory,branch=branch,base_sha=base.sha,base_source=base.source,destination_ref=base.destination,repo=identity}}
+	random: [16]byte
+	crypto.rand_bytes(random[:])
+	id, _ := hex.encode(random[:],context.temp_allocator)
+	work := Taskv2_Created_Work{task,{
+		directory_id=directory,branch=branch,base_sha=base.sha,base_source=base.source,
+		destination_ref=base.destination,repo=identity,creation_id=string(id),previous_creation_id=previous,
+	}}
 	body, err := json.marshal(work,allocator=context.temp_allocator)
-	// Concurrent wakes must not replace the first persisted intent. Keep
-	// fetch outside the mutex and consult what won before installing.
+	// Concurrent wakes must not replace the winner of this lifetime.
 	sync.mutex_guard(&taskv2_creation_mutex)
 	if prior, recorded := taskv2_read_creation(path); recorded {
-		r := prior.registration
-		if prior.task_id!=task || r.directory_id!=directory || r.branch!=branch ||
-		   (destination!="" && destination!=r.destination_ref) {
-			return {},"",false
+		if !taskv2_creation_matches(prior,directory,task,branch,"") do return {},"",false
+		if prior.registration.creation_id!=previous {
+			if !taskv2_creation_matches(prior,directory,task,branch,destination) do return {},"",false
+			return prior,path,true
 		}
-		return prior,path,true
-	}
-	if os.exists(path) do return {},"",false
-	if err!=nil || !write(path,body) {
+	} else if previous!="" || os.exists(path) {
 		return {},"",false
 	}
+	if err!=nil || !write(path,body) do return {},"",false
 	return work,path,true
 }
 

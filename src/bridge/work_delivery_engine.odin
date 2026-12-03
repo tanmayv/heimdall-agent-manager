@@ -28,7 +28,7 @@ wd_take_change :: proc(d: ^WD_Debounce, now: i64) -> bool {
 
 WD_Tracked :: struct {
 	key: WD_Key,
-	base, head, bucket: string,
+	base, head, bucket, creation_id: string,
 	manual, needs_scan, push_rejected: bool,
 	seen: i64,
 	observation: domain.Work_Observation,
@@ -88,7 +88,7 @@ wd_forget_ref :: proc(d: ^WD_Directory, r: ^WD_Tracked) {
 	wd_report_forget(&d.reporter,r.key)
 	wd_delete_observation(r.observation)
 	delete(r.key.task_id); delete(r.key.branch)
-	delete(r.base); delete(r.head); delete(r.bucket)
+	delete(r.base); delete(r.head); delete(r.bucket); delete(r.creation_id)
 	free(r)
 }
 
@@ -236,6 +236,17 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 			r.key={strings.clone(item.task_id),strings.clone(item.branch)}
 			d.refs[r.key]=r
 			r.needs_scan=true
+		}
+		if item.creation_id!="" && item.creation_id!=r.creation_id {
+			// A reopened branch may reuse its name (even its base), but
+			// neither landed evidence nor a pending batch belongs to it.
+			wd_report_forget(&d.reporter,r.key)
+			wd_delete_observation(r.observation)
+			r.observation={}
+			r.diagnostic={}
+			r.push_rejected=false
+			r.needs_scan=true
+			wd_string_update(&r.creation_id,item.creation_id)
 		}
 		if r.base!=item.base_sha || r.manual!=item.manual do r.needs_scan=true
 		wd_string_update(&r.base,item.base_sha)
