@@ -1,0 +1,539 @@
+[
+  {
+    "data": {
+      "chain_id": "chain_wire_tb2",
+      "title": "TB-2 Wire Chain",
+      "description": "",
+      "summary": "Publish after review",
+      "publish_state": "draft",
+      "status": "active",
+      "kind": "mixed_work",
+      "coordinator_agent_instance_id": "",
+      "work_revision": 4,
+      "completion_summary": "",
+      "defaults": {},
+      "created_at": "2026-09-25T10:00:00Z",
+      "updated_at": "2026-09-25T10:00:00Z",
+      "is_pinned": false,
+      "pinned_at": "",
+      "max_parallel": 0,
+      "review_reserve": 0,
+      "members": [
+        {
+          "chain_id": "chain_wire_tb2",
+          "agent_instance_id": "inst_wire_tb2",
+          "agent_id": "agt_wire_tb2",
+          "role": "coordinator",
+          "display_name": "wire instance",
+          "runtime_status": "running",
+          "activity_status": "",
+          "created_at": "2026-09-25T10:00:00Z"
+        }
+      ],
+      "tasks": [
+        {
+          "requirements": {
+            "acknowledgements": [],
+            "checkpoint_required": false,
+            "history": "",
+            "history_truncated": false,
+            "revision": 1.0,
+            "submitted_head": "",
+            "submitted_revision": 1.0
+          },
+          "task_id": "task_view_00",
+          "chain_id": "chain_wire_tb2",
+          "title": "task_view_00",
+          "publish_state": "published",
+          "state": "done",
+          "kind": "task",
+          "priority": "p1",
+          "attempt_no": 1,
+          "bridge_id": "",
+          "brief": {
+            "assignee": "agt_worker",
+            "goal": "Ship",
+            "reviewers": [
+              "agt_qa"
+            ]
+          },
+          "blocked_on": null,
+          "requires_user_approval": false,
+          "ready_since": "",
+          "stage_key": "",
+          "stage_index": 0,
+          "workflow_run_id": "",
+          "workflow_execution_no": 0,
+          "blocked": false,
+          "unblocks_dependents": true,
+          "depends_on": [],
+          "comment_summary": {
+            "count": 0,
+            "last_comment_at": "",
+            "last_comment_author_agent_instance_id": "",
+            "last_comment_preview": ""
+          },
+          "leases": [],
+          "reviews": [],
+          "merge": {
+            "state": "merged",
+            "detail": "fast_forward",
+            "head": "abcd1234"
+          },
+          "created_at": "2026-09-25T10:00:00Z",
+          "updated_at": "2026-09-25T10:00:00Z",
+          "started_at": "",
+          "completed_at": ""
+        },
+        {
+          "requirements": {
+            "acknowledgements": [
+              {
+                "holder_instance_id": "inst_wire_tb2",
+                "lease_id": "lease_review_work",
+                "pending": true,
+                "revision": 0.0
+              }
+            ],
+            "checkpoint_required": true,
+            "history": "",
+            "history_truncated": false,
+            "revision": 2.0,
+            "submitted_head": "",
+            "submitted_revision": 1.0
+          },
+          "task_id": "task_view_01",
+          "chain_id": "chain_wire_tb2",
+          "title": "task_view_01",
+          "publish_state": "published",
+          "state": "in_review",
+          "kind": "task",
+          "priority": "p1",
+          "attempt_no": 1,
+          "bridge_id": "",
+          "brief": {
+            "assignee": "agt_worker",
+            "goal": "Ship",
+            "reviewers": [
+              "agt_qa"
+            ]
+          },
+          "blocked_on": null,
+          "requires_user_approval": false,
+          "ready_since": "",
+          "stage_key": "",
+          "stage_index": 0,
+          "workflow_run_id": "",
+          "workflow_execution_no": 0,
+          "blocked": false,
+          "unblocks_dependents": false,
+          "depends_on": [],
+          "comment_summary": {
+            "count": 1,
+            "last_comment_at": "2026-09-25T10:00:00Z",
+            "last_comment_author_agent_instance_id": "inst_wire_tb2",
+            "last_comment_preview": "Ready for review"
+          },
+          "leases": [
+            {
+              "phase": "waiting",
+              "lease_id": "lease_review_work",
+              "kind": "work",
+              "holder_instance_id": "inst_wire_tb2",
+              "attempt_no": 1,
+              "bridge_id": "",
+              "granted_at": "2026-09-25T10:00:00Z",
+              "confirmed_at": "2026-09-25T10:00:00Z",
+              "expires_at": "",
+              "hard_deadline_at": "",
+              "delivery": "wake"
+            }
+          ],
+          "reviews": [
+            {
+              "reviewer": "agt_qa",
+              "reviewer_kind": "agent",
+              "reviewer_instance_id": "",
+              "verdict": "approve",
+              "created_at": "2026-09-25T10:00:00Z"
+            }
+          ],
+          "merge": {
+            "state": "none",
+            "detail": "",
+            "head": ""
+          },
+          "created_at": "2026-09-25T10:00:00Z",
+          "updated_at": "2026-09-25T10:00:00Z",
+          "started_at": "",
+          "completed_at": ""
+        },
+        {
+          "requirements": {
+            "acknowledgements": [],
+            "checkpoint_required": false,
+            "history": "",
+            "history_truncated": false,
+            "revision": 1.0,
+            "submitted_head": "",
+            "submitted_revision": 1.0
+          },
+          "task_id": "task_view_02",
+          "chain_id": "chain_wire_tb2",
+          "title": "task_view_02",
+          "publish_state": "published",
+          "state": "backlog",
+          "kind": "task",
+          "priority": "p1",
+          "attempt_no": 0,
+          "bridge_id": "",
+          "brief": {
+            "assignee": "agt_worker",
+            "goal": "Ship",
+            "reviewers": [
+              "agt_qa"
+            ]
+          },
+          "blocked_on": null,
+          "requires_user_approval": false,
+          "ready_since": "",
+          "stage_key": "",
+          "stage_index": 0,
+          "workflow_run_id": "",
+          "workflow_execution_no": 0,
+          "blocked": true,
+          "unblocks_dependents": false,
+          "depends_on": [
+            "task_view_01"
+          ],
+          "comment_summary": {
+            "count": 0,
+            "last_comment_at": "",
+            "last_comment_author_agent_instance_id": "",
+            "last_comment_preview": ""
+          },
+          "leases": [],
+          "reviews": [],
+          "merge": {
+            "state": "none",
+            "detail": "",
+            "head": ""
+          },
+          "created_at": "2026-09-25T10:00:00Z",
+          "updated_at": "2026-09-25T10:00:00Z",
+          "started_at": "",
+          "completed_at": ""
+        }
+      ],
+      "directories": [
+        {
+          "directory_id": "dir_docs",
+          "path": "/project",
+          "bridge_id": "",
+          "vcs_kind": "none",
+          "vcs": {}
+        }
+      ]
+    },
+    "meta": {
+      "request_id": "req_wire",
+      "server_time": "2026-07-22T10:00:00Z"
+    }
+  },
+  {
+    "data": [
+      {
+        "requirements": {
+          "acknowledgements": [],
+          "checkpoint_required": false,
+          "history": "",
+          "history_truncated": false,
+          "revision": 1.0,
+          "submitted_head": "",
+          "submitted_revision": 1.0
+        },
+        "task_id": "task_view_00",
+        "chain_id": "chain_wire_tb2",
+        "title": "task_view_00",
+        "publish_state": "published",
+        "state": "done",
+        "kind": "task",
+        "priority": "p1",
+        "attempt_no": 1,
+        "bridge_id": "",
+        "brief": {
+          "assignee": "agt_worker",
+          "goal": "Ship",
+          "reviewers": [
+            "agt_qa"
+          ]
+        },
+        "blocked_on": null,
+        "requires_user_approval": false,
+        "ready_since": "",
+        "stage_key": "",
+        "stage_index": 0,
+        "workflow_run_id": "",
+        "workflow_execution_no": 0,
+        "blocked": false,
+        "unblocks_dependents": true,
+        "depends_on": [],
+        "comment_summary": {
+          "count": 0,
+          "last_comment_at": "",
+          "last_comment_author_agent_instance_id": "",
+          "last_comment_preview": ""
+        },
+        "leases": [],
+        "reviews": [],
+        "merge": {
+          "state": "merged",
+          "detail": "fast_forward",
+          "head": "abcd1234"
+        },
+        "created_at": "2026-09-25T10:00:00Z",
+        "updated_at": "2026-09-25T10:00:00Z",
+        "started_at": "",
+        "completed_at": ""
+      },
+      {
+        "requirements": {
+          "acknowledgements": [
+            {
+              "holder_instance_id": "inst_wire_tb2",
+              "lease_id": "lease_review_work",
+              "pending": true,
+              "revision": 0.0
+            }
+          ],
+          "checkpoint_required": true,
+          "history": "",
+          "history_truncated": false,
+          "revision": 2.0,
+          "submitted_head": "",
+          "submitted_revision": 1.0
+        },
+        "task_id": "task_view_01",
+        "chain_id": "chain_wire_tb2",
+        "title": "task_view_01",
+        "publish_state": "published",
+        "state": "in_review",
+        "kind": "task",
+        "priority": "p1",
+        "attempt_no": 1,
+        "bridge_id": "",
+        "brief": {
+          "assignee": "agt_worker",
+          "goal": "Ship",
+          "reviewers": [
+            "agt_qa"
+          ]
+        },
+        "blocked_on": null,
+        "requires_user_approval": false,
+        "ready_since": "",
+        "stage_key": "",
+        "stage_index": 0,
+        "workflow_run_id": "",
+        "workflow_execution_no": 0,
+        "blocked": false,
+        "unblocks_dependents": false,
+        "depends_on": [],
+        "comment_summary": {
+          "count": 1,
+          "last_comment_at": "2026-09-25T10:00:00Z",
+          "last_comment_author_agent_instance_id": "inst_wire_tb2",
+          "last_comment_preview": "Ready for review"
+        },
+        "leases": [
+          {
+            "phase": "waiting",
+            "lease_id": "lease_review_work",
+            "kind": "work",
+            "holder_instance_id": "inst_wire_tb2",
+            "attempt_no": 1,
+            "bridge_id": "",
+            "granted_at": "2026-09-25T10:00:00Z",
+            "confirmed_at": "2026-09-25T10:00:00Z",
+            "expires_at": "",
+            "hard_deadline_at": "",
+            "delivery": "wake"
+          }
+        ],
+        "reviews": [
+          {
+            "reviewer": "agt_qa",
+            "reviewer_kind": "agent",
+            "reviewer_instance_id": "",
+            "verdict": "approve",
+            "created_at": "2026-09-25T10:00:00Z"
+          }
+        ],
+        "merge": {
+          "state": "none",
+          "detail": "",
+          "head": ""
+        },
+        "created_at": "2026-09-25T10:00:00Z",
+        "updated_at": "2026-09-25T10:00:00Z",
+        "started_at": "",
+        "completed_at": ""
+      },
+      {
+        "requirements": {
+          "acknowledgements": [],
+          "checkpoint_required": false,
+          "history": "",
+          "history_truncated": false,
+          "revision": 1.0,
+          "submitted_head": "",
+          "submitted_revision": 1.0
+        },
+        "task_id": "task_view_02",
+        "chain_id": "chain_wire_tb2",
+        "title": "task_view_02",
+        "publish_state": "published",
+        "state": "backlog",
+        "kind": "task",
+        "priority": "p1",
+        "attempt_no": 0,
+        "bridge_id": "",
+        "brief": {
+          "assignee": "agt_worker",
+          "goal": "Ship",
+          "reviewers": [
+            "agt_qa"
+          ]
+        },
+        "blocked_on": null,
+        "requires_user_approval": false,
+        "ready_since": "",
+        "stage_key": "",
+        "stage_index": 0,
+        "workflow_run_id": "",
+        "workflow_execution_no": 0,
+        "blocked": true,
+        "unblocks_dependents": false,
+        "depends_on": [
+          "task_view_01"
+        ],
+        "comment_summary": {
+          "count": 0,
+          "last_comment_at": "",
+          "last_comment_author_agent_instance_id": "",
+          "last_comment_preview": ""
+        },
+        "leases": [],
+        "reviews": [],
+        "merge": {
+          "state": "none",
+          "detail": "",
+          "head": ""
+        },
+        "created_at": "2026-09-25T10:00:00Z",
+        "updated_at": "2026-09-25T10:00:00Z",
+        "started_at": "",
+        "completed_at": ""
+      }
+    ],
+    "page": {
+      "limit": 50,
+      "next_cursor": null,
+      "has_more": false
+    },
+    "meta": {
+      "request_id": "req_wire",
+      "server_time": "2026-07-22T10:00:00Z"
+    }
+  },
+  {
+    "data": {
+      "requirements": {
+        "acknowledgements": [
+          {
+            "holder_instance_id": "inst_wire_tb2",
+            "lease_id": "lease_review_work",
+            "pending": true,
+            "revision": 0.0
+          }
+        ],
+        "checkpoint_required": true,
+        "history": "Revision 2 — hub  — 0\nReason: Clarify checks\nBefore goal: Ship\nAfter goal: Verify and ship\nHistory event: #2\n\n",
+        "history_truncated": false,
+        "revision": 2.0,
+        "submitted_head": "",
+        "submitted_revision": 1.0
+      },
+      "task_id": "task_view_01",
+      "chain_id": "chain_wire_tb2",
+      "title": "task_view_01",
+      "description": "Private detail prose",
+      "publish_state": "published",
+      "state": "in_review",
+      "kind": "task",
+      "priority": "p1",
+      "attempt_no": 1,
+      "bridge_id": "",
+      "brief": {
+        "assignee": "agt_worker",
+        "goal": "Ship",
+        "reviewers": [
+          "agt_qa"
+        ]
+      },
+      "blocked_on": null,
+      "requires_user_approval": false,
+      "ready_since": "",
+      "stage_key": "",
+      "stage_index": 0,
+      "workflow_run_id": "",
+      "workflow_execution_no": 0,
+      "blocked": false,
+      "unblocks_dependents": false,
+      "depends_on": [],
+      "comment_summary": {
+        "count": 1,
+        "last_comment_at": "2026-09-25T10:00:00Z",
+        "last_comment_author_agent_instance_id": "inst_wire_tb2",
+        "last_comment_preview": "Ready for review"
+      },
+      "leases": [
+        {
+          "phase": "waiting",
+          "lease_id": "lease_review_work",
+          "kind": "work",
+          "holder_instance_id": "inst_wire_tb2",
+          "attempt_no": 1,
+          "bridge_id": "",
+          "granted_at": "2026-09-25T10:00:00Z",
+          "confirmed_at": "2026-09-25T10:00:00Z",
+          "expires_at": "",
+          "hard_deadline_at": "",
+          "delivery": "wake"
+        }
+      ],
+      "reviews": [
+        {
+          "reviewer": "agt_qa",
+          "reviewer_kind": "agent",
+          "reviewer_instance_id": "",
+          "verdict": "approve",
+          "created_at": "2026-09-25T10:00:00Z"
+        }
+      ],
+      "merge": {
+        "state": "none",
+        "detail": "",
+        "head": ""
+      },
+      "created_at": "2026-09-25T10:00:00Z",
+      "updated_at": "2026-09-25T10:00:00Z",
+      "started_at": "",
+      "completed_at": ""
+    },
+    "meta": {
+      "request_id": "req_wire",
+      "server_time": "2026-07-22T10:00:00Z"
+    }
+  }
+]
