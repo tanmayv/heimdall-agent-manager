@@ -22,6 +22,7 @@ realtime_open :: proc(stt: ^Realtime_STT, p: Provider, settings: Settings) -> Sp
 	query := make([dynamic]httpc.Query_Param, context.temp_allocator)
 	append(&query, ..req.query)
 	append(&query, httpc.Query_Param{"intent", "transcription"})
+	if p.config.model != "" do append(&query, httpc.Query_Param{"model", p.config.model})
 	url, url_err := httpc.build_url(req.url, req.path, query[:], context.temp_allocator)
 	if url_err != .None do return "voice_bad_target"
 	scheme, suffix: string
