@@ -35,7 +35,7 @@ import { shellSessionEventReceived } from '../store/shellSlice';
 import { agentActionReceived } from '../store/agentActivitySlice';
 import { fireNotificationForWsEvent } from '../services/notificationService';
 import { uiSoundArrivals } from '../services/uiSounds/arrivals';
-import { uiSoundPlayer } from '../services/uiSounds/playback';
+import { playUiSoundArrival } from '../services/uiSounds/tabs';
 import { selectNotificationsState } from '../store/notificationsSlice';
 import { upsertChainTitle, upsertConversationTitle } from '../store/searchTitleSlice';
 import { isVaultArmored, decryptVaultText, getActiveVaultKey } from '../utils/vaultContent';
@@ -1318,7 +1318,7 @@ export function handleUserWsEvent(dispatch: any, payload: any, ctx: WsCtx = {}) 
         const arrivals = uiSoundArrivals(payload);
         if (arrivals.length) {
           const prefs = selectNotificationsState(getState()).sounds;
-          for (const arrival of arrivals) uiSoundPlayer.cue(arrival, prefs);
+          for (const arrival of arrivals) void playUiSoundArrival(arrival, prefs);
         }
       } catch (_err) {
         /* notifications must never break cache invalidation */

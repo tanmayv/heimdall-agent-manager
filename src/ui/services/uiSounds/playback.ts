@@ -7,7 +7,7 @@ const urls: Record<UiSound, URL> = {
   'action-card': new URL('./action-card.wav', import.meta.url),
 };
 
-const ARRIVAL_WINDOW_MS = 450;
+export const ARRIVAL_WINDOW_MS = 450;
 const SEEN_LIMIT = 2048;
 
 type Cue = { event: UiSoundEvent; id: string };
@@ -61,6 +61,7 @@ export function createUiSoundPlayer(play: Play, now = () => performance.now()) {
       callSpeaking = speaking;
       if (speaking) stop('arrival');
     },
+    stopArrival() { stop('arrival'); },
     stopAutomatic() {
       stop('arrival');
       stop('sent');
@@ -78,6 +79,10 @@ export function createUiSoundPlayer(play: Play, now = () => performance.now()) {
 
 let context: AudioContext | undefined;
 const decoded = new Map<UiSound, Promise<AudioBuffer>>();
+
+export function uiSoundUnlocked(): boolean {
+  return context?.state === 'running';
+}
 
 async function play(sound: UiSound, isCurrent: () => boolean): Promise<Stop | undefined> {
   const audio = context;

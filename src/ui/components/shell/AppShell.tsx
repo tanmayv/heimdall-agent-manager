@@ -991,7 +991,7 @@ function AuthGate() {
       <AuthAccountsProvider value={accountSession}>
         <AuthUserProvider value={auth.user}>
           <DeviceVaultGate>
-            <CallProvider key={authUserId(auth.user) || 'authenticated'}>
+            <CallProvider key={authUserId(auth.user) || 'authenticated'} userId={authUserId(auth.user)}>
               <AuthenticatedShell user={auth.user || {}} />
               <CallConflictDialog />
             </CallProvider>

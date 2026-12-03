@@ -29,8 +29,7 @@ try {
   const { port } = server.httpServer.address();
   const origin = 'http://127.0.0.1:' + port;
   browser = await chromium.launch({ executablePath: CHROMIUM });
-  for (const width of [360, 1100]) {
-    const page = await browser.newPage({ viewport: { width, height: 800 } });
+  async function openFixture(page) {
     await page.route('**/*', route => {
       const url = new URL(route.request().url());
       return url.origin === origin && url.pathname.startsWith(base) ? route.continue() : route.abort();
@@ -38,14 +37,23 @@ try {
     await page.addInitScript(() => {
       // Exercise the real audio loader and decoder. Record only successful starts.
       window.soundStarts = [];
+      window.soundStops = 0;
       const start = AudioBufferSourceNode.prototype.start;
       AudioBufferSourceNode.prototype.start = function (...args) {
         start.apply(this, args);
         window.soundStarts.push([this.buffer.numberOfChannels, this.buffer.duration]);
       };
-      Object.defineProperty(window, 'PushManager', { value: undefined });
+      const stop = AudioBufferSourceNode.prototype.stop;
+      AudioBufferSourceNode.prototype.stop = function (...args) {
+        stop.apply(this, args);
+        window.soundStops += 1;
+      };
     });
     await page.goto(origin + base);
+    return page;
+  }
+  for (const width of [360, 1100]) {
+    const page = await openFixture(await browser.newPage({ viewport: { width, height: 800 } }));
     const toggle = page.getByRole('switch', { name: 'Enable app sounds' });
     const picker = page.getByRole('combobox', { name: 'Message sent sound' });
     const preview = page.getByRole('button', { name: 'Preview sound for message sent' });
@@ -71,6 +79,59 @@ try {
     await page.close();
   }
   console.log('Four WAV previews decoded and played under a nested prefix at phone and desktop widths. None and the master toggle survived reload.');
+  const shared = await browser.newContext();
+  const tabs = await Promise.all([shared.newPage(), shared.newPage()]);
+  await Promise.all(tabs.map(openFixture));
+  for (const page of tabs) {
+    await page.getByRole('button', { name: 'Preview sound for message sent' }).click();
+    await page.waitForFunction(() => window.soundStarts.length === 1);
+    await page.evaluate(() => {
+      window.soundClock = 1000;
+      Date.now = () => window.soundClock;
+      Object.defineProperty(performance, 'now', { value: () => window.soundClock });
+      window.soundStarts = [];
+    });
+  }
+  async function relay(messageId, time) {
+    return Promise.all(tabs.map(page => page.evaluate(async ({ messageId, time }) => {
+      window.soundClock = time;
+      const [played] = await window.soundFixtureReceive({
+        type: 'chat_event', event: 'message_created', created: true,
+        direction: 'agent_to_user', message_id: messageId,
+      });
+      return played;
+    }, { messageId, time })));
+  }
+  async function oneArrival(id, time, previousTotal = 0) {
+    const wins = await relay(id, time);
+    assert.equal(wins.filter(Boolean).length, 1);
+    const winner = tabs[wins.indexOf(true)];
+    const previous = await winner.evaluate(() => window.soundStarts.length);
+    // Receipt arbitration precedes lazy decode. Synchronize on one actual source start.
+    const count = async () => (await Promise.all(tabs.map(page => page.evaluate(() => window.soundStarts.length))))
+      .reduce((total, n) => total + n, 0);
+    if (await count() < previousTotal + 1) await winner.waitForFunction(before => window.soundStarts.length > before, previous);
+    assert.equal(await count(), previousTotal + 1);
+    return winner;
+  }
+
+  const winner = await oneArrival('msg_shared', 2000);
+  const other = tabs.find(page => page !== winner);
+  await other.evaluate(() => window.soundFixtureSpeaking(true));
+  await winner.waitForFunction(() => window.soundStops > 0);
+  assert.deepEqual(await relay('msg_while_other_speaks', 3000), [false, false]);
+  await winner.evaluate(() => window.soundFixtureSpeaking(true));
+  await other.evaluate(() => window.soundFixtureSpeaking(false));
+  assert.deepEqual(await relay('msg_while_winner_speaks', 4000), [false, false]);
+  await winner.evaluate(() => window.soundFixtureSpeaking(false));
+  assert.deepEqual(await relay('msg_while_winner_speaks', 5000), [false, false], 'a suppressed event never plays as a late duplicate');
+  assert.deepEqual(await relay('msg_shared', 6000), [false, false], 'the original receipt remains deduplicated past the burst window');
+  await oneArrival('msg_after_speech', 7000, 1);
+  await winner.getByRole('switch', { name: 'Enable app sounds' }).click();
+  assert.deepEqual(await relay('msg_while_muted', 8000), [false, false], 'the other tab respects the shared master');
+  await shared.close();
+  console.log('Two same-user tabs played one shared arrival, stopped it on remote speech, and neither played while either tab was speaking.');
+
 } finally {
   await browser?.close();
   await server.close();

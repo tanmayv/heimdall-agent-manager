@@ -1,4 +1,4 @@
-import { selectNotificationsState } from '../../store/notificationsSlice.ts';
+import { currentUiSoundPreferences, selectNotificationsState } from '../../store/notificationsSlice.ts';
 import { uiSoundPlayer } from '../../services/uiSounds/playback.ts';
 import type { VoiceInput } from '../../services/voice/CallManager';
 import { buildRuntimePayload, type RuntimeSelection } from '../runtimePayload';
@@ -471,7 +471,8 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           noteLocalMessageSent(messageId);
           if (messageId && !api.signal.aborted && getExpectedUserGeneration() === accountGeneration) {
             try {
-              uiSoundPlayer.cue({ event: 'sent', id: `sent:${messageId}` }, selectNotificationsState(api.getState()).sounds);
+              const prefs = currentUiSoundPreferences(selectNotificationsState(api.getState()).sounds);
+              uiSoundPlayer.cue({ event: 'sent', id: `sent:${messageId}` }, prefs);
             } catch { /* a sound cannot turn a completed write into an error */ }
           }
           return { data };

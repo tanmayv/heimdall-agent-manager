@@ -29,7 +29,7 @@ export type NotificationsState = {
   sounds: UiSoundPreferences;
 };
 
-const STORAGE_KEY = 'heimdall:notifications:v1';
+export const NOTIFICATIONS_STORAGE_KEY = 'heimdall:notifications:v1';
 
 function detectPermission(): NotificationPermission {
   try {
@@ -50,7 +50,7 @@ function detectPermission(): NotificationPermission {
 function loadPersisted(): Pick<NotificationsState, 'enabled' | 'categories' | 'sounds'> {
   let parsed: any;
   try {
-    const raw = typeof window === 'undefined' ? null : window.localStorage.getItem(STORAGE_KEY);
+    const raw = typeof window === 'undefined' ? null : window.localStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
     if (raw) parsed = JSON.parse(raw);
   } catch (_err) {
     /* use defaults if storage is unavailable or invalid */
@@ -68,7 +68,7 @@ function loadPersisted(): Pick<NotificationsState, 'enabled' | 'categories' | 's
 function persist(state: NotificationsState) {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: state.enabled, categories: state.categories, sounds: state.sounds }));
+    window.localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify({ enabled: state.enabled, categories: state.categories, sounds: state.sounds }));
   } catch (_err) {
     /* ignore persistence errors (private mode, quota) */
   }
@@ -120,6 +120,9 @@ const notificationsSlice = createSlice({
       state.sounds.enabled = action.payload;
       persist(state);
     },
+    uiSoundPreferencesSynced(state, action: PayloadAction<UiSoundPreferences>) {
+      state.sounds = action.payload;
+    },
     uiSoundChoiceSet(state, action: PayloadAction<{ event: UiSoundEvent; choice: UiSoundChoice }>) {
       state.sounds.choices[action.payload.event] = action.payload.choice;
       persist(state);
@@ -134,7 +137,18 @@ export const {
   notificationCategorySet,
   uiSoundsEnabledSet,
   uiSoundChoiceSet,
+  uiSoundPreferencesSynced,
 } = notificationsSlice.actions;
+
+// Playback consults disk before competing for an incoming cue so a settings
+// write in another renderer is already visible even before its storage event.
+export function currentUiSoundPreferences(fallback: UiSoundPreferences): UiSoundPreferences {
+  try {
+    const raw = typeof window === 'undefined' ? null : window.localStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
+    if (raw) return loadUiSoundPreferences(JSON.parse(raw)?.sounds);
+  } catch { /* settings still work in this renderer if storage is unavailable */ }
+  return fallback;
+}
 
 // Selector helpers (kept tiny + framework-agnostic for reuse/testing).
 export function selectNotificationsState(root: any): NotificationsState {
