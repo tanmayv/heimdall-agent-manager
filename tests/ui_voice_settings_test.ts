@@ -451,6 +451,38 @@ uiTest('save ElevenLabs credentials with no model or voice ID and return to the 
   assert.equal(persisted.data.providers[0].secret_version, binding.version);
 });
 
+for (const change of [
+  { from: 'deepgram-live', to: 'elevenlabs-realtime-stt', url: 'https://api.elevenlabs.io', authStyle: 'header', authName: 'xi-api-key' },
+  { from: 'elevenlabs-realtime-stt', to: 'deepgram-live', url: 'https://api.deepgram.com', authStyle: 'token', authName: '' },
+  { from: 'deepgram-live', to: 'elevenlabs-realtime-stt', url: 'https://custom.example.test/stt', authStyle: 'header',
+    authName: 'xi-api-key', custom: true },
+]) {
+  uiTest(`switching from ${change.from} to ${change.to} saves a safe host and auth pairing${change.custom ? ' with a custom location' : ''}`, async t => {
+    const ui = await setup(t);
+    const key = 'fixture-switched-live-key';
+    await ui.click('voice-provider-add');
+    await ui.fill('voice-provider-name', 'Switched live transcription');
+    await ui.fill('voice-provider-protocol', change.from);
+    await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+    if (change.custom) await ui.fill('voice-location-url', change.url);
+    await ui.fill('voice-provider-api-key', 'fixture-previous-vendor-key');
+    await ui.fill('voice-provider-protocol', change.to);
+    assert.equal(ui.control('voice-provider-api-key').value, '');
+    await ui.fill('voice-provider-api-key', key);
+    await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
+    const saved = ui.expectSave('POST', '/voice/providers');
+    assert.equal(saved.protocol, change.to);
+    assert.equal(saved.location.url, change.url);
+    assert.equal(saved.location.run_from_bridge_id, voiceFixtureBridge);
+    assert.equal(saved.auth_style, change.authStyle);
+    assert.equal(saved.auth_name, change.authName);
+    assert.equal(saved.model, change.to === 'elevenlabs-realtime-stt' ? 'scribe_v2_realtime' : '');
+    const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+    assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+    assert.ok(ui.requests.every(request => !request.body.includes(key)));
+  });
+}
+
 for (const live of [
   { protocol: 'deepgram-live', label: 'Deepgram', authStyle: 'token', authName: '', url: 'https://api.deepgram.com', model: '' },
   { protocol: 'elevenlabs-realtime-stt', label: 'ElevenLabs realtime', authStyle: 'header', authName: 'xi-api-key', url: 'https://api.elevenlabs.io', model: 'scribe_v2_realtime' },

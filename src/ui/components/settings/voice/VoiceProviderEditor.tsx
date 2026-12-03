@@ -17,6 +17,24 @@ const protocolNames: Record<VoiceProtocol, string> = {
   'elevenlabs-stream-input': 'ElevenLabs streaming',
 };
 
+const deepgramUrl = 'https://api.deepgram.com';
+const elevenLabsUrl = 'https://api.elevenlabs.io';
+
+function vendorLocation(current: VoiceConfig['location'], url: string): Partial<VoiceConfig> {
+  if (current.kind === 'app' && !current.app_id) {
+    return { location: { kind: 'url', url, run_from_bridge_id: '', allow_plain_http: false } };
+  }
+  if (current.kind === 'url') {
+    // The known root URLs are vendor presets. Keep the selected execution
+    // bridge, but don't carry the previous provider's host over to new auth.
+    const endpoint = current.url.trim().toLowerCase().replace(/\/+$/, '');
+    if (endpoint !== url && (endpoint === deepgramUrl || endpoint === elevenLabsUrl)) {
+      return { location: { ...current, url } };
+    }
+  }
+  return {};
+}
+
 const toRows = (provider: VoiceProvider | null) => (provider?.config.headers ?? []).map((header, rowId) => ({ ...header, rowId }));
 
 export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEditorRef }: {
@@ -149,21 +167,17 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
               const protocol = e.target.value as VoiceProtocol;
               if (protocol === 'elevenlabs-realtime-stt') {
                 setApiKey('');
-                const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
                 edit({ protocol, base_path: '/v1', model: 'scribe_v2_realtime', sample_rate: 16000,
-                  auth_style: 'header', auth_name: 'xi-api-key',
-                  ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.elevenlabs.io', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
+                  auth_style: 'header', auth_name: 'xi-api-key', ...vendorLocation(config.location, elevenLabsUrl) });
               } else if (protocol === 'elevenlabs-stream-input' || protocol === 'elevenlabs-speech-to-text') {
                 setApiKey('');
-                const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
                 edit({ protocol, auth_style: 'header', auth_name: 'xi-api-key',
                   ...(protocol === 'elevenlabs-speech-to-text' && !config.model ? { model: 'scribe_v2' } : {}),
-                  ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.elevenlabs.io', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
+                  ...vendorLocation(config.location, elevenLabsUrl) });
               } else if (protocol === 'deepgram-live') {
                 setApiKey('');
-                const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
                 edit({ protocol, base_path: '/v1', sample_rate: 16000, auth_style: 'token', auth_name: '',
-                  ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.deepgram.com', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
+                  ...(scribeRealtime ? { model: '' } : {}), ...vendorLocation(config.location, deepgramUrl) });
               } else edit({ protocol, ...(config.auth_style === 'token' ? { auth_style: 'none', auth_name: '' } : {}) });
             }}>
             {voiceProtocols[config.kind].map(protocol => <option key={protocol} value={protocol}>{protocolNames[protocol]}</option>)}
