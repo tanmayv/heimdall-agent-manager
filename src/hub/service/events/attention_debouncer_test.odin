@@ -163,3 +163,23 @@ test_attention_debouncer_survives_reclaimed_request_arena :: proc(t: ^testing.T)
 	testing.expect_value(t, len(rec.events), 1)
 	if len(rec.owners) == 1 do testing.expect_value(t, rec.owners[0], "dave")
 }
+
+@(test)
+test_attention_arrival_is_an_additive_ids_only_hint :: proc(t: ^testing.T) {
+	cards := make([dynamic]Attention_Changed_Card, context.temp_allocator)
+	append(&cards, Attention_Changed_Card{card_id = "crd_question", bit = attention_kind_bit("task"), version = 2,
+		arrival = {kind = "request_answer", request_id = "new_ask", message_id = "msg_question"}})
+	append(&cards, Attention_Changed_Card{card_id = "crd_edited", bit = attention_kind_bit("task"), version = 3})
+	pending := Attention_Pending{bits = attention_kind_bit("task"), from = 1, version = 3, cards = cards}
+	event := attention_changed_json("live", &pending)
+	defer delete(event)
+	testing.expect_value(t, event, attention_test_event("live", `["task"]`, 1, 3,
+		`,"cards":[{"card_id":"crd_question","kind":"task","version":2,"created":true,"sound_kind":"request_answer","request_id":"new_ask","message_id":"msg_question"},{"card_id":"crd_edited","kind":"task","version":3}]`))
+
+	pending.unnamed = true
+	pending.first_arrival = cards[0]
+	saturated := attention_changed_json("live", &pending)
+	defer delete(saturated)
+	testing.expect_value(t, saturated, attention_test_event("live", `["task"]`, 1, 3,
+		`,"first_arrival":{"card_id":"crd_question","kind":"task","version":2,"created":true,"sound_kind":"request_answer","request_id":"new_ask","message_id":"msg_question"}`))
+}

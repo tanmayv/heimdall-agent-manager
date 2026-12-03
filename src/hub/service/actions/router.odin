@@ -13,6 +13,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
+import events "odin_test:hub/service/events"
 import delivery "odin_test:hub/service/delivery"
 import placement "odin_test:hub/service/placement"
 import budget "odin_test:lib/budget"
@@ -51,6 +52,7 @@ Message_Created_Hook :: struct {
 Attention_Changed_Hook :: struct {
  ctx:rawptr,
  changed:proc(ctx:rawptr,owner,kind,card_id:string),
+ arrived: proc(ctx: rawptr, owner, kind, card_id: string, arrival: events.Attention_Card_Arrival),
 }
 Prompt_Hint :: struct {hook:Message_Created_Hook,message:domain.Chat_Message}
 prompt_hint_discard :: proc(ctx:rawptr) {

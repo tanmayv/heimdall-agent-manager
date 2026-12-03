@@ -1,3 +1,4 @@
+import { bindUiSoundTabs, setUiSoundCallSpeaking } from '../../services/uiSounds/tabs';
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useDispatch } from 'react-redux';
 import { ApiError, apiUrl, cookieJsonFetch, cookieMutation, errorFromResponse } from '../../api/cookieFetch';
@@ -81,7 +82,7 @@ function ReplyObserver({ manager, conversationId, agentId }: { manager: CallMana
   return null;
 }
 
-export function CallProvider({ children, manager: injected }: { children: ReactNode; manager?: CallManager }) {
+export function CallProvider({ children, manager: injected, userId = '' }: { children: ReactNode; manager?: CallManager; userId?: string }) {
   const dispatch = useDispatch<any>();
   const manager = useMemo(() => injected ?? new CallManager({
     deviceId: deviceId(),
@@ -225,6 +226,16 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       manager.destroy();
     };
   }, [manager]);
+  useEffect(() => {
+    const releaseSounds = bindUiSoundTabs(userId);
+    const syncSound = () => { void setUiSoundCallSpeaking(manager.snapshot().active?.state === 'speaking'); };
+    const unsubscribe = manager.subscribe(syncSound);
+    syncSound();
+    return () => {
+      unsubscribe();
+      releaseSounds();
+    };
+  }, [manager, userId]);
   const target = snapshot.active?.target;
   return <CallContext.Provider value={manager}>
     {target && <ReplyObserver manager={manager} conversationId={target.conversationId} agentId={target.agentId} />}

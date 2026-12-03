@@ -2,6 +2,7 @@ import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 import type { NotificationCategory } from '../api/notificationMapper';
 import { desktopNotifications } from '../utils/desktopNotifications.ts';
 import { desktopCapabilities } from '../bridge/desktopBridge.ts';
+import { loadUiSoundPreferences, type UiSoundPreferences, type UiSoundChoice, type UiSoundEvent } from '../services/uiSounds/preferences.ts';
 
 // Native OS notification settings for browser and Electron delivery.
 //
@@ -24,11 +25,11 @@ export type NotificationsState = {
   // Browser permission, or desktop API capability (OS policy is checked by the
   // native backend). Updated via explicit user gesture / feature detection.
   permission: NotificationPermission;
+  // In-app audio does not require OS notification permission.
+  sounds: UiSoundPreferences;
 };
 
-const STORAGE_KEY = 'heimdall:notifications:v1';
-
-const DEFAULT_CATEGORIES: NotificationCategoryPrefs = { chat: true, attention: true };
+export const NOTIFICATIONS_STORAGE_KEY = 'heimdall:notifications:v1';
 
 function detectPermission(): NotificationPermission {
   try {
@@ -46,26 +47,28 @@ function detectPermission(): NotificationPermission {
   }
 }
 
-function loadPersisted(): { enabled: boolean; categories: NotificationCategoryPrefs } {
+function loadPersisted(): Pick<NotificationsState, 'enabled' | 'categories' | 'sounds'> {
+  let parsed: any;
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return { enabled: false, categories: { ...DEFAULT_CATEGORIES } };
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { enabled: false, categories: { ...DEFAULT_CATEGORIES } };
-    const parsed = JSON.parse(raw);
-    const categories: NotificationCategoryPrefs = {
+    const raw = typeof window === 'undefined' ? null : window.localStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
+    if (raw) parsed = JSON.parse(raw);
+  } catch (_err) {
+    /* use defaults if storage is unavailable or invalid */
+  }
+  return {
+    enabled: Boolean(parsed?.enabled),
+    categories: {
       chat: parsed?.categories?.chat !== false,
       attention: parsed?.categories?.attention !== false,
-    };
-    return { enabled: Boolean(parsed?.enabled), categories };
-  } catch (_err) {
-    return { enabled: false, categories: { ...DEFAULT_CATEGORIES } };
-  }
+    },
+    sounds: loadUiSoundPreferences(parsed?.sounds),
+  };
 }
 
 function persist(state: NotificationsState) {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: state.enabled, categories: state.categories }));
+    window.localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify({ enabled: state.enabled, categories: state.categories, sounds: state.sounds }));
   } catch (_err) {
     /* ignore persistence errors (private mode, quota) */
   }
@@ -79,12 +82,13 @@ function buildInitialState(): NotificationsState {
     enabled: persisted.enabled && permission === 'granted',
     categories: persisted.categories,
     permission,
+    sounds: persisted.sounds,
   };
 }
 
 const notificationsSlice = createSlice({
   name: 'notifications',
-  initialState: buildInitialState(),
+  initialState: buildInitialState,
   reducers: {
     // Recompute permission from the live browser state (feature detect only —
     // no requestPermission side effect here).
@@ -112,6 +116,17 @@ const notificationsSlice = createSlice({
       state.categories[action.payload.category] = action.payload.enabled;
       persist(state);
     },
+    uiSoundsEnabledSet(state, action: PayloadAction<boolean>) {
+      state.sounds.enabled = action.payload;
+      persist(state);
+    },
+    uiSoundPreferencesSynced(state, action: PayloadAction<UiSoundPreferences>) {
+      state.sounds = action.payload;
+    },
+    uiSoundChoiceSet(state, action: PayloadAction<{ event: UiSoundEvent; choice: UiSoundChoice }>) {
+      state.sounds.choices[action.payload.event] = action.payload.choice;
+      persist(state);
+    },
   },
 });
 
@@ -120,7 +135,20 @@ export const {
   notificationPermissionSet,
   notificationsEnabledSet,
   notificationCategorySet,
+  uiSoundsEnabledSet,
+  uiSoundChoiceSet,
+  uiSoundPreferencesSynced,
 } = notificationsSlice.actions;
+
+// Playback consults disk before competing for an incoming cue so a settings
+// write in another renderer is already visible even before its storage event.
+export function currentUiSoundPreferences(fallback: UiSoundPreferences): UiSoundPreferences {
+  try {
+    const raw = typeof window === 'undefined' ? null : window.localStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
+    if (raw) return loadUiSoundPreferences(JSON.parse(raw)?.sounds);
+  } catch { /* settings still work in this renderer if storage is unavailable */ }
+  return fallback;
+}
 
 // Selector helpers (kept tiny + framework-agnostic for reuse/testing).
 export function selectNotificationsState(root: any): NotificationsState {

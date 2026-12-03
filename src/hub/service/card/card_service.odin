@@ -443,7 +443,10 @@ create_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, input: Card_
 	}
 
 	created, created_ok, created_err := iface.card_create(s.cards, card)
-	return notify_written(s, created, created_ok, created_err)
+	if created_ok {
+		notify_card_changed(s, created.owner_user_id, domain.card_kind_for_provider(created.provider), created.card_id, {kind = "other"})
+	}
+	return created, created_ok, created_err
 }
 
 sync_projected_cards :: proc(s: ^Card_Service, owner: domain.User_ID) {

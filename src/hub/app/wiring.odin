@@ -754,7 +754,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
  clock=&graph.clock,ids=&graph.ids,support=graph.actions.support,
  message_created={ctx=graph,created=service_message_created},
  // Automation delivery alerts (F3) refresh the owner's 'Needs you' deck.
- attention_changed={ctx=rawptr(&graph.attention_events),changed=attention_card_changed},
+ attention_changed={ctx=rawptr(&graph.attention_events),changed=attention_card_changed,arrived=attention_card_arrived},
  agents={ctx=graph,find=action_agent_find,create=action_agent_create,stop=action_agent_stop,instance=action_agent_instance,persist_prompt=action_persist_prompt,retire_prompt=action_retire_prompt},
  pipeline={ctx=graph.delivery,route=action_route_delivery,expire=action_expire_delivery,unread=action_unread_delivery},
  }
@@ -796,7 +796,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	events.init_attention_debouncer(&graph.attention_events, &graph.event_bus)
 	// Agent blockers change the 'Needs you' deck too (kind agent_blocker).
 	graph.agents.blockers.attention = &graph.attention_events
-	graph.cards.card_changed = card_service.Card_Changed_Hook{ctx = rawptr(&graph.attention_events), changed = attention_card_changed, version = attention_card_version}
+	graph.cards.card_changed = card_service.Card_Changed_Hook{ctx = rawptr(&graph.attention_events), changed = attention_card_changed, arrived = attention_card_arrived, version = attention_card_version}
 	graph.cards.app_links = card_service.App_Link_Hook{ctx = rawptr(&graph.app_handlers), create = http.app_link_create_for_card}
 	graph.cards.message_created = content_service.Message_Created_Hook{ctx = rawptr(graph), created = service_message_created}
 	graph.experiment_handlers = http.Experiment_Rest_Handlers{auth = &graph.auth, repo = &graph.experiment_repo, clock = &graph.clock}
@@ -1549,6 +1549,10 @@ device_bridge_minter :: proc(graph_ptr: rawptr, req: device_auth_service.Bridge_
 // debounced attention_changed event (one hint per owner per 500ms).
 attention_card_changed :: proc(ctx: rawptr, owner_user_id: string, kind: string, card_id: string) {
 	events.attention_debouncer_note((^events.Attention_Debouncer)(ctx), owner_user_id, kind, card_id)
+}
+
+attention_card_arrived :: proc(ctx: rawptr, owner_user_id, kind, card_id: string, arrival: events.Attention_Card_Arrival) {
+	events.attention_debouncer_note((^events.Attention_Debouncer)(ctx), owner_user_id, kind, card_id, arrival)
 }
 
 attention_card_version :: proc(ctx: rawptr, owner_user_id: string) -> (string, u64) {

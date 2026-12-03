@@ -77,6 +77,7 @@ Alert_Changed_Effect :: struct {
 	hook:    Attention_Changed_Hook,
 	owner:   string,
 	card_id: string,
+	request_id: string,
 }
 
 @(private = "file")
@@ -85,6 +86,7 @@ alert_changed_discard :: proc(ctx: rawptr) {
 	heap := runtime.default_allocator()
 	delete(e.owner, heap)
 	delete(e.card_id, heap)
+	delete(e.request_id, heap)
 	free(e, heap)
 }
 
@@ -92,17 +94,21 @@ alert_changed_discard :: proc(ctx: rawptr) {
 alert_changed_run :: proc(ctx: rawptr) {
 	e := (^Alert_Changed_Effect)(ctx)
 	defer alert_changed_discard(ctx)
-	e.hook.changed(e.hook.ctx, e.owner, domain.CARD_KIND_AUTOMATION, e.card_id)
+	if e.request_id != "" && e.hook.arrived != nil {
+		e.hook.arrived(e.hook.ctx, e.owner, domain.CARD_KIND_AUTOMATION, e.card_id, {kind = "other", request_id = e.request_id})
+	} else if e.hook.changed != nil {
+		e.hook.changed(e.hook.ctx, e.owner, domain.CARD_KIND_AUTOMATION, e.card_id)
+	}
 }
 
 // Announces a deck change after the outer transaction commits; a rollback
 // discards it so the client never refetches for a card that was not written.
 @(private = "file")
-alert_changed :: proc(r: ^Router, uow: ^iface.Unit_Of_Work, owner: string, card_id: domain.Card_ID) {
-	if r.attention_changed.changed == nil do return
+alert_changed :: proc(r: ^Router, uow: ^iface.Unit_Of_Work, owner: string, card_id: domain.Card_ID, request_id := "") {
+	if r.attention_changed.changed == nil && r.attention_changed.arrived == nil do return
 	heap := runtime.default_allocator()
 	e := new(Alert_Changed_Effect, heap)
-	e^ = {hook = r.attention_changed, owner = strings.clone(owner, heap), card_id = strings.clone(string(card_id), heap)}
+	e^ = {hook = r.attention_changed, owner = strings.clone(owner, heap), card_id = strings.clone(string(card_id), heap), request_id = strings.clone(request_id, heap)}
 	if iface.unit_of_work_after_commit(uow, {ctx = e, run = alert_changed_run, discard = alert_changed_discard}) do return
 	alert_changed_run(e)
 }
@@ -195,7 +201,7 @@ raise_delivery_alert :: proc(r: ^Router, uow: ^iface.Unit_Of_Work, alert: Delive
 		if cas_err.code != .None do return false, cas_err
 		if !changed do return false, {} // a concurrent writer moved it first
 	}
-	alert_changed(r, uow, alert.owner, id)
+	alert_changed(r, uow, alert.owner, id, card.source_marker)
 	return true, {}
 }
 

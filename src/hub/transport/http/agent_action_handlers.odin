@@ -427,7 +427,9 @@ agent_to_user_chat_event_json :: proc(inst: domain.Agent_Instance, m: domain.Cha
 	write_handler_json_string(&b, chat_event_preview(m.body, 140))
 	strings.write_string(&b, "\",\"fetch_required\":true,\"fetch_kind\":\"chat_message\",\"fetch_id\":\"")
 	write_handler_json_string(&b, m.message_id)
-	strings.write_string(&b, "\"}")
+	strings.write_byte(&b, '"')
+	write_live_chat_arrival(&b, m)
+	strings.write_byte(&b, '}')
 	return strings.to_string(b)
 }
 

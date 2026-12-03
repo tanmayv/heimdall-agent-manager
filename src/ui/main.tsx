@@ -7,8 +7,11 @@ import ToastViewport from './components/ToastViewport';
 import { store } from './store/store';
 import { legacyPathRouteHash } from './utils/appLocation';
 import { registerNotificationServiceWorker } from './services/notificationService';
+import { installUiSoundUnlock } from './services/uiSounds/playback';
 import { resubscribeOnLoad } from './services/pushSubscriptionService';
-import { selectNotificationsState } from './store/notificationsSlice';
+import {
+  currentUiSoundPreferences, NOTIFICATIONS_STORAGE_KEY, selectNotificationsState, uiSoundPreferencesSynced,
+} from './store/notificationsSlice';
 import { configureDeviceVault } from './services/deviceVault';
 import { bridgeUnsealTransport } from './api/endpoints/bridges';
 import { fetchMcpRecipients, deliverMcpEpochWrap } from './api/endpoints/mcp';
@@ -49,6 +52,14 @@ import { heimdallApi } from './api/heimdallApi';
 // are outside the React tree. See src/ui/utils/appViewportHeight.ts for why this needs a
 // settling tick and why it must never subtract `visualViewport.offsetTop`.
 if (typeof window !== 'undefined') installAppViewportHeightSync(window as never);
+if (typeof document !== 'undefined') installUiSoundUnlock(document);
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== NOTIFICATIONS_STORAGE_KEY) return;
+    const fallback = selectNotificationsState(store.getState()).sounds;
+    store.dispatch(uiSoundPreferencesSynced(currentUiSoundPreferences(fallback)));
+  });
+}
 
 // REQ-UI-CHUNK-RELOAD-1: a window loaded before a deploy (typically the long-lived
 // desktop window) reloads once when a lazy page's old chunk is gone, instead of
