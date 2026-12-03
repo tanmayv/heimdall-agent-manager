@@ -1114,3 +1114,44 @@ test('voice diagnostics export only the last 200 entries in chronological order'
   assert.ok(lines.slice(0, -1).every(line => line.includes('playback.invalid_frame_size')));
   assert.match(lines.at(-1), /capture\.mute .*"muted":true/);
 });
+
+test('voice diagnostics explain delivered and echo-filtered utterances without logging their words', async t => {
+  const logs = t.mock.method(console, 'log', () => {});
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const f = await fixture(t);
+  const sentWords = 'Private spoken request';
+  await f.say(sentWords);
+  assert.deepEqual(f.spoken, [sentWords]);
+  assert.equal(f.manager.snapshot().active?.transcript?.state, 'sent');
+
+  const echoedWords = 'Private playback sentence.';
+  f.acknowledge('voice-input');
+  f.observe(echoedWords, ['voice-input'], { turnId: 'acp', revision: 1 });
+  await setImmediate();
+  const turn = f.tts().at(-1);
+  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'echo', text: echoedWords });
+  f.sendPCM();
+  await f.say(echoedWords);
+  assert.deepEqual(f.spoken, [sentWords]);
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'not-sent', reason: 'filtered as echo' });
+
+  const utteranceIds = f.wire.filter(event => event.type === 'speech.start').map(event => event.utterance_id);
+  const copied = f.manager.diagnosticsText();
+  const states = copied.split('\n').flatMap(line => {
+    const entry = line.split(' speech.transcript_state ')[1];
+    if (!entry) return [];
+    const { utteranceId, state, reason } = JSON.parse(entry);
+    return [{ utteranceId, state, reason }];
+  });
+  assert.deepEqual(states, [
+    { utteranceId: utteranceIds[0].slice(0, 8), state: 'sending', reason: undefined },
+    { utteranceId: utteranceIds[0].slice(0, 8), state: 'sent', reason: undefined },
+    { utteranceId: utteranceIds[1].slice(0, 8), state: 'not-sent', reason: 'filtered as echo' },
+  ]);
+  const consoleLines = [...logs.mock.calls, ...warnings.mock.calls].flatMap(call => call.arguments);
+  const isTranscriptState = (line: string) => line.includes(' speech.transcript_state ');
+  assert.deepEqual(consoleLines.filter(isTranscriptState), copied.split('\n').filter(isTranscriptState));
+  for (const secret of [sentWords, echoedWords, ...utteranceIds]) {
+    assert.ok(!copied.includes(secret) && consoleLines.every(line => !line.includes(secret)));
+  }
+});

@@ -302,6 +302,15 @@ export class CallManager {
     if (!this.isCurrent(r) || r.transcriptUtterance !== speech.id) return;
     clearTimeout(r.transcriptTimer);
     r.transcriptTimer = undefined;
+    const previous = this.state.active?.transcript;
+    const reason = transcript.state === 'not-sent' ? transcript.reason : undefined;
+    const previousReason = previous?.state === 'not-sent' ? previous.reason : undefined;
+    if (transcript.state !== 'preview' && (transcript.state !== previous?.state || reason !== previousReason)) {
+      const failed = reason === 'delivery failed' || reason === 'transcription failed';
+      this.log(r, failed ? 'warn' : 'log', 'speech.transcript_state', {
+        state: transcript.state, utteranceId: shortVoiceId(speech.id), reason,
+      });
+    }
     this.view(r, { transcript });
     if (transcript.state === 'sent' || transcript.state === 'not-sent') {
       r.transcriptTimer = setTimeout(() => this.clearTranscript(r), TRANSCRIPT_RESULT_MS);
