@@ -6,7 +6,7 @@ import { useListAgentIdentitiesQuery } from '../../api/endpoints/agents';
 import { useGetBridgeFleetSettingsQuery } from '../../api/endpoints/bridgeFleet';
 import { useBridgeProviderStatus, useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
 import { useGetTaskChainFleetsQuery, type TaskChainFleet } from '../../api/endpoints/taskChains';
-import { useFetchChainTaskDetailQuery, useFetchTaskChainDetailQuery, useFetchTaskChainGroupsQuery } from '../../api/endpoints/tasks';
+import { useFetchChainTaskDetailQuery, useFetchTaskChainSummaryQuery, useFetchTaskChainGroupsQuery } from '../../api/endpoints/tasks';
 import { bridgeIdOf, bridgeLabel } from '../../utils/bridgeLaunchOptions';
 import { composerBridgeOptions } from '../../utils/composerBridgeOptions';
 import { assignCandidates, newInstanceDefaults, type AssignCandidate } from './assignModel';
@@ -30,7 +30,7 @@ export function AssignDialog({ item, debug, onAssign, onClose }: {
   const fix = item.type === 'fix';
   const identities = useListAgentIdentitiesQuery();
   const fleets = useGetTaskChainFleetsQuery({ chainId }, { skip: !chainId });
-  const chain = useFetchTaskChainDetailQuery({ chainId }, { skip: !chainId });
+  const chain = useFetchTaskChainSummaryQuery({ chainId }, { skip: !chainId });
   const ticket = useFetchChainTaskDetailQuery({ chainId, taskId: task?.task_id ?? '' }, { skip: !task });
   const [view, setView] = useState<'suggested' | 'more' | 'new'>('suggested');
   const [pickedChain, setPickedChain] = useState('');

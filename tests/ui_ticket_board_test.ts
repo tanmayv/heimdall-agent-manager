@@ -525,7 +525,7 @@ test('ticket tab render: toolbar, title, decision block, requirements, details a
   const html = await renderWith(
     (React) => React.createElement(TicketView, { chainId: 'chain_1', taskId: 'tsk_review', onShowBoard: () => {}, onOpenTicket: () => {}, onSwitchTicket: () => {}, onOpenAgent: () => {} }),
     async (store) => {
-      await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskChainDetail', { chainId: 'chain_1' }, { chain: { chain_id: 'chain_1', tasks: [task, working], members: [] } } as any));
+      await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskSummaries', { chainId: 'chain_1' }, { tasks: [task, working] }));
       await store.dispatch(tasksApi.util.upsertQueryData('fetchChainTaskDetail', { chainId: 'chain_1', taskId: 'tsk_review' }, { task } as any));
     },
   );
@@ -551,7 +551,7 @@ test('ticket tab render: a ticket waiting on recovery says so and links to the r
   const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
   const task = makeTask({ task_id: 'tsk_waiting', state: 'backlog', blocked_on: { kind: 'recovery', ref: 'tsk_fix', cause: 'oscillation', since_ms: NOW } as any });
   const seed = async (store: any) => {
-    await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskChainDetail', { chainId: 'chain_1' }, { chain: { chain_id: 'chain_1', tasks: [task, working], members: [] } } as any));
+    await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskSummaries', { chainId: 'chain_1' }, { tasks: [task, working] }));
     await store.dispatch(tasksApi.util.upsertQueryData('fetchChainTaskDetail', { chainId: 'chain_1', taskId: 'tsk_waiting' }, { task } as any));
   };
   const html = await renderWith(
@@ -602,7 +602,7 @@ test('ticket tab render: a ticket that left the chain says so, with Back to Tick
   const html = await renderWith(
     (React) => React.createElement(TicketView, { chainId: 'chain_1', taskId: 'tsk_gone', onShowBoard: () => {}, onOpenTicket: () => {}, onSwitchTicket: () => {}, onOpenAgent: () => {} }),
     async (store) => {
-      await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskChainDetail', { chainId: 'chain_1' }, { chain: { chain_id: 'chain_1', tasks: [working], members: [] } } as any));
+      await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskSummaries', { chainId: 'chain_1' }, { tasks: [working] }));
       await store.dispatch(tasksApi.util.upsertQueryData('fetchChainTaskDetail', { chainId: 'chain_1', taskId: 'tsk_gone' }, { task: null } as any));
     },
   );

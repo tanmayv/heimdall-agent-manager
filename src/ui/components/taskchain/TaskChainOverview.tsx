@@ -1,13 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { Badge, Button, IconButton, Text } from '@ui';
-import { usePublishTaskChainMutation } from '../../api/endpoints/tasks';
+import { Badge, Button, IconButton, Modal, ModalBody, ModalFooter, Text } from '@ui';
+import { useFetchChainTaskDetailQuery, usePublishTaskChainMutation } from '../../api/endpoints/tasks';
 import { TicketBoard } from '../tasks/TicketBoard';
 import { TicketView } from '../tasks/TicketView';
 import { RequirementsEditorModal } from '../tasks/RequirementsEditorModal';
 import { TaskEditModal, type TaskEditField } from '../tasks/TaskEditModal';
 import type { TicketOpenFocus } from '../tasks/BoardTicketCard';
 import { useChainTickets } from '../tasks/useChainTickets';
-import { replacementLinks, ticketTabTitle, keyFor } from '../tasks/ticketModel';
+import { ticketTabTitle, keyFor } from '../tasks/ticketModel';
 import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { VaultText } from '../vault/VaultText';
 import { WorkflowPipelineView } from '../tasks/WorkflowPipelineView';
@@ -112,6 +112,10 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
   const [showNewTaskModal, setShowNewTaskModal] = useState(false);
   const [showStaffing, setShowStaffing] = useState(false);
   const [editing, setEditing] = useState<{ taskId: string; field: TaskEditField } | null>(null);
+  const editQuery = useFetchChainTaskDetailQuery(
+    { chainId, taskId: editing?.taskId || '' },
+    { skip: !chainId || !editing },
+  );
   const [publishChain, publishChainState] = usePublishTaskChainMutation();
   const [publishError, setPublishError] = useState('');
 
@@ -150,18 +154,7 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
   const workflowRuns = workflowRunsQuery.currentData?.runs || [];
 
 
-  // Gap G2: a replacement is recorded as a comment; the last comment's preview
-  // is the only place the board sees it without fetching every thread.
-  const replacedBy = React.useMemo(() => {
-    const out: Record<string, string> = {};
-    for (const t of tickets) {
-      const link = replacementLinks(String(t.comment_summary?.last_comment_preview || '')).replacedBy;
-      if (link) out[t.task_id] = link;
-    }
-    return out;
-  }, [tickets]);
-
-  if (ctx.isLoading && !chain) {
+  if (ctx.isLoading) {
     return (
       <div data-debug-id="taskchain-loading" className="h-full overflow-hidden bg-canvas">
         <TaskBoardSkeleton />
@@ -201,7 +194,7 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
   const chainIsDraft = String(chain.publishState || chain.publish_state || '').toLowerCase() === 'draft';
   // A draft closed by cancel or archive cannot be published (chain_inactive).
   const chainCanPublish = chainIsDraft && String(chain.status || 'active').toLowerCase() === 'active';
-  const editingTask = editing ? tasks.find((t) => t.task_id === editing.taskId) || null : null;
+  const editingTask = editQuery.currentData?.task;
   const handlePublishChain = async () => {
     setPublishError('');
     try {
@@ -239,7 +232,6 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
             machines={machines}
             chainFleets={fleets}
             chainKind={String(chain.kind || '')}
-            replacedBy={replacedBy}
             isMobile={isMobile}
             onOpenTicket={openTicket}
             onOpenAgent={openAgent}
@@ -280,6 +272,19 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
         />
       )}
 
+      {editing && !editingTask && (
+        <Modal open title="Edit ticket" onOpenChange={(open) => { if (!open) setEditing(null); }} size="sm">
+          <ModalBody>
+            {editQuery.isError
+              ? <Text role="body-sm" tone="danger">Could not load this ticket.</Text>
+              : <Text role="body-sm">Loading ticket…</Text>}
+          </ModalBody>
+          <ModalFooter>
+            <Button variant="secondary" onClick={() => setEditing(null)}>Cancel</Button>
+            {editQuery.isError && <Button onClick={() => void editQuery.refetch()}>Retry</Button>}
+          </ModalFooter>
+        </Modal>
+      )}
       {editing && editingTask && editing.field === 'requirements' && (
         <RequirementsEditorModal open onClose={() => setEditing(null)} chainId={chainId} task={editingTask} keys={keys} names={names} />
       )}

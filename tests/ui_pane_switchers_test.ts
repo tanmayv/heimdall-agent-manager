@@ -109,6 +109,7 @@ async function withDom<T>(hash: string, fn: (dom: any) => Promise<T>): Promise<T
         replaced_coordinator_instance_ids: REPLACED[chainId] || [],
       } });
     }
+    if (/\/task-chains\/[^/?]+\/tasks\?view=summary$/.test(url)) return json({ data: [] });
     const chainDetail = url.match(/\/task-chains\/([^/?]+)(?:\?|$)/);
     if (chainDetail) {
       const chainId = decodeURIComponent(chainDetail[1]);
@@ -119,7 +120,6 @@ async function withDom<T>(hash: string, fn: (dom: any) => Promise<T>): Promise<T
         title: summary?.title || (chainId === 'chain-1' ? 'Chain One' : chainId),
         coordinator_agent_instance_id: summary?.coordinator_agent_instance_id || (chainId === 'chain-1' ? 'a' : ''),
         members: CHAIN_MEMBERS[chainId] || [],
-        tasks: [],
       } });
     }
     if (/\/task-chains(\?|$)/.test(url)) return json({ groups: GROUPS });
@@ -544,7 +544,7 @@ test('s o a opens only the focused pane same-chain agent switcher and reuses in-
       await waitFor(() => Object.values(
         (store.getState() as any)[heimdallApi.reducerPath].queries,
       ).filter((query: any) => (
-        query.endpointName === 'fetchTaskChainDetail' && query.status === 'fulfilled'
+        query.endpointName === 'fetchTaskChainSummary' && query.status === 'fulfilled'
       )).length === 2, act);
       await act(async () => settle());
 

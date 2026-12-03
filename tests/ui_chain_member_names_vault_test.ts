@@ -51,7 +51,7 @@ test('decryptChainRecord also opens member names (getTaskChain path)', async () 
   assert.equal(chain.members[0].display_name, TITLE);
 });
 
-test('fetchTaskChainDetail opens member names before they are copied into task refs', async () => {
+test('fetchTaskChainSummary opens member names without requesting task detail', async () => {
   const cap = installFetchCapture();
   installWindowShim();
   const store = await makeVaultStore();
@@ -63,16 +63,16 @@ test('fetchTaskChainDetail opens member names before they are copied into task r
         chain_id: 'chain_mcp',
         title: SEALED_TITLE,
         members: [{ agent_instance_id: 'inst_mcp', agent_id: 'agt_c', role: 'coordinator', display_name: SEALED_TITLE }],
-        tasks: [{ task_id: 'task_1', title: 'T', assignee_ref: { agent_instance_id: 'inst_mcp' } }],
       },
     });
     const res = await store.dispatch(
-      tasksApi.endpoints.fetchTaskChainDetail.initiate({ chainId: 'chain_mcp' }, { subscribe: false, forceRefetch: true }),
+      tasksApi.endpoints.fetchTaskChainSummary.initiate({ chainId: 'chain_mcp' }, { subscribe: false, forceRefetch: true }),
     );
-    assert.ok(!res?.error, `fetchTaskChainDetail failed: ${JSON.stringify(res?.error)}`);
+    assert.ok(!res?.error, `fetchTaskChainSummary failed: ${JSON.stringify(res?.error)}`);
     const chain = res.data.chain;
     assert.equal(chain.title, TITLE);
     assert.equal(chain.members[0].displayName, TITLE);
+    assert.equal(chain.tasks, undefined);
     assert.doesNotMatch(JSON.stringify(chain), /vault:v2:/, 'no ciphertext anywhere in the normalized chain');
   } finally {
     await lockVaultFully(store);
@@ -89,11 +89,10 @@ test('Chain Agents panel masks a member name it cannot open', async () => {
   await clearActiveKey();
   const store = await makeVaultStore();
   await store.dispatch(
-    tasksApi.util.upsertQueryData('fetchTaskChainDetail', { chainId: 'chain_mcp' }, {
+    tasksApi.util.upsertQueryData('fetchTaskChainSummary', { chainId: 'chain_mcp' }, {
       chain: {
         chain_id: 'chain_mcp',
         members: [{ agentInstanceId: 'inst_mcp', displayName: SEALED_TITLE, runtimeStatus: 'running' }],
-        tasks: [],
       },
     }),
   );

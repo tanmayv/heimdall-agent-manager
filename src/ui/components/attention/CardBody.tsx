@@ -22,7 +22,7 @@ const once = { subscribe: false } as const;
 /** The name behind a resource link, '' when there is none to show. */
 async function resourceName(dispatch: any, type: string, id: string): Promise<string> {
   const read = (request: any) => dispatch(request).unwrap();
-  if (type === 'chain') return (await read(tasksApi.endpoints.fetchTaskChainDetail.initiate({ chainId: id }, once)))?.chain?.title;
+  if (type === 'chain') return (await read(tasksApi.endpoints.fetchTaskChainSummary.initiate({ chainId: id }, once)))?.chain?.title;
   if (type === 'issue') return (await read(issuesApi.endpoints.getIssue.initiate({ issueId: id }, once)))?.title;
   if (type === 'memory') return (await read(memoryApi.endpoints.getMemory.initiate({ memoryId: id }, once)))?.title;
   if (type === 'project') return (await read(projectsApi.endpoints.fetchProject.initiate({ projectId: id }, once)))?.project?.name;

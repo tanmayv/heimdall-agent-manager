@@ -224,7 +224,7 @@ test('lifecycle acceptance refreshes scoped lists and chain without agentId; WS 
   const subs = [
     store.dispatch(agents.agentsApi.endpoints.fetchAgentInstance.initiate({ instanceId: 'inst_a' })),
     ...[undefined, { agentId: 'agt_a' }, { agentId: 'agt_b' }, { projectId: 'proj_a' }].map(arg => store.dispatch(agents.agentsApi.endpoints.listAgentInstances.initiate(arg))),
-    ...['chain_a', 'chain_b'].map(chainId => store.dispatch(tasksApi.endpoints.fetchTaskChainDetail.initiate({ chainId }))),
+    ...['chain_a', 'chain_b'].map(chainId => store.dispatch(tasksApi.endpoints.fetchTaskChainSummary.initiate({ chainId }))),
   ];
   try {
     await Promise.all(subs);
@@ -237,7 +237,7 @@ test('lifecycle acceptance refreshes scoped lists and chain without agentId; WS 
       assert.equal(gets.filter(h => h.endsWith('/agent-instances')).length, 1, 'one global list refresh');
       assert.ok(gets.some(h => h.endsWith('agent_id=agt_a')));
       assert.ok(gets.some(h => h.endsWith('project_id=proj_a')));
-      assert.ok(gets.some(h => h.endsWith('/task-chains/chain_a')));
+      assert.ok(gets.some(h => h.endsWith('/task-chains/chain_a?view=summary')));
       assert.ok(!gets.some(h => h.includes('agt_b') || h.includes('chain_b')));
       assert.equal(agents.agentsApi.endpoints.fetchAgentInstance.select({ instanceId: 'inst_a' })(store.getState()).data?.instance?.runtime_status, 'starting', '202 acceptance does not imply readiness');
     }
@@ -245,7 +245,7 @@ test('lifecycle acceptance refreshes scoped lists and chain without agentId; WS 
     handleUserWsEvent(store.dispatch, { type: 'resource_changed', resource: 'agent_instance', resource_id: 'inst_a', change: 'status_changed', summary: { ...instance, runtime_status: 'running', startup_status: 'ready', updated_at: '2026-11-26T00:00:00Z' } });
     await settle(INVALIDATION_COALESCE_MS + 60);
     assert.equal(agents.agentsApi.endpoints.listAgentInstances.select(undefined)(store.getState()).data?.instances[0].runtime_status, 'running');
-    assert.deepEqual(hits, ['GET /api/v1/task-chains/chain_a'], 'status patches lists; only affected chain projection refetches');
+    assert.deepEqual(hits, ['GET /api/v1/task-chains/chain_a?view=summary'], 'status patches lists; only affected chain projection refetches');
     const largeLists = [
       store.dispatch(agents.agentsApi.endpoints.listAgentInstances.initiate({ agentId: 'agt_a', limit: 1000 })),
       store.dispatch(agents.agentsApi.endpoints.listAgentInstances.initiate({ projectId: 'proj_a', limit: 1000 })),
@@ -261,7 +261,7 @@ test('lifecycle acceptance refreshes scoped lists and chain without agentId; WS 
     hits.length = 0;
     handleUserWsEvent(store.dispatch, { type: 'resource_changed', resource: 'agent_instance', resource_id: 'inst_a', change: 'status_changed', summary: { ...instance, runtime_status: 'failed', updated_at: '2026-11-26T00:02:00Z' } });
     await settle(INVALIDATION_COALESCE_MS + 60);
-    assert.deepEqual(hits.sort(), ['GET /api/v1/agent-instances/inst_a', 'GET /api/v1/task-chains/chain_a'], 'failure refreshes detail and runtime projection, never large lists');
+    assert.deepEqual(hits.sort(), ['GET /api/v1/agent-instances/inst_a', 'GET /api/v1/task-chains/chain_a?view=summary'], 'failure refreshes detail and runtime projection, never large lists');
     for (const arg of [{ agentId: 'agt_a', limit: 1000 }, { projectId: 'proj_a', limit: 1000 }]) {
       assert.equal(agents.agentsApi.endpoints.listAgentInstances.select(arg)(store.getState()).data?.instances[0].runtime_status, 'failed', 'large-list runtime is patched without refetch');
     }

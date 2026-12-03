@@ -142,9 +142,12 @@ test('ChainOverviewPanel shows each member\'s ticket from leases: work title, Re
     runtime_status: 'running',
   }));
   await store.dispatch(
-    tasksApi.util.upsertQueryData('fetchTaskChainDetail', { chainId: 'chain-1' }, {
-      chain: { chain_id: 'chain-1', members, tasks: [workTask, reviewTask] },
+    tasksApi.util.upsertQueryData('fetchTaskChainSummary', { chainId: 'chain-1' }, {
+      chain: { chain_id: 'chain-1', members } as any,
     }),
+  );
+  await store.dispatch(
+    tasksApi.util.upsertQueryData('fetchTaskSummaries', { chainId: 'chain-1' }, { tasks: [workTask, reviewTask] }),
   );
   const html = renderToStaticMarkup(
     React.createElement(Provider, {

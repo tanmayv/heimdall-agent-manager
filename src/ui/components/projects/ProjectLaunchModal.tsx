@@ -5,7 +5,7 @@ import { Button, Checkbox, Icon, Modal, Select } from '@ui';
 import { VaultText, useDecryptedText } from '../vault/VaultText';
 import {
   useListTaskChainsQuery,
-  useFetchTaskChainDetailQuery,
+  useFetchTaskChainSummaryQuery,
   ChainListItem,
 } from '../../api/endpoints/tasks';
 import {
@@ -95,7 +95,7 @@ export default function ProjectLaunchModal({
   const chainNextCursor = chainsQuery.data?.nextCursor || '';
 
   // Selected chain detail
-  const chainDetailQuery = useFetchTaskChainDetailQuery(
+  const chainDetailQuery = useFetchTaskChainSummaryQuery(
     { chainId: selectedChainId },
     { skip: !isOpen || !selectedChainId || activeTab !== 'chain' }
   );

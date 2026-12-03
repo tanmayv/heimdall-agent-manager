@@ -19,7 +19,8 @@ import {
 } from '@ui';
 import {
   useFetchChainTaskDetailQuery,
-  useFetchTaskChainDetailQuery,
+  useFetchTaskChainSummaryQuery,
+  useFetchTaskSummariesQuery,
   useUserReviewTaskMutation,
 } from '../../api/endpoints/tasks';
 import {
@@ -137,7 +138,7 @@ function AttentionTaskReviewCard({
   onVoteSuccess?: () => void;
 }) {
   const taskId = String(task.task_id || task.taskId || task.id || '');
-  const { data: detailData, isLoading: isDetailLoading } = useFetchChainTaskDetailQuery(
+  const { currentData: detailData, isLoading: isDetailLoading } = useFetchChainTaskDetailQuery(
     { chainId, taskId },
     { skip: !chainId || !taskId }
   );
@@ -190,6 +191,7 @@ function AttentionTaskReviewCard({
   }, [effectiveDescription]);
 
   const handleVote = async (result: 'lgtm' | 'ngtm') => {
+    if (!detailData?.task) return;
     try {
       setVoteError('');
       const verdict = result === 'lgtm' ? 'approve' : 'request_changes';
@@ -282,7 +284,7 @@ function AttentionTaskReviewCard({
           type="button"
           tone="success"
           size="sm"
-          disabled={isVoting}
+          disabled={isVoting || !detailData?.task}
           data-debug-id={`chain-overview-vote-lgtm-${taskId}`}
           onClick={() => handleVote('lgtm')}
           className="flex-1"
@@ -294,7 +296,7 @@ function AttentionTaskReviewCard({
           type="button"
           tone="danger"
           size="sm"
-          disabled={isVoting}
+          disabled={isVoting || !detailData?.task}
           data-debug-id={`chain-overview-vote-ngtm-${taskId}`}
           onClick={() => handleVote('ngtm')}
           className="flex-1"
@@ -349,13 +351,15 @@ export default function ChainOverviewPanel({
   const isCollapsed = useCallback((key: string) => Boolean(collapsedSections[key]), [collapsedSections]);
 
   // Queries
-  const { data: chainData, isLoading: isChainLoading, refetch: refetchChain } = useFetchTaskChainDetailQuery(
+  const { currentData: chainData, isLoading: isSummaryLoading } = useFetchTaskChainSummaryQuery(
     { chainId },
     // task/task_chain events invalidate Chain:<id>; artifacts and VCS below have no
     // events and keep their slow polls, only while this panel is on screen (a hidden
     // aux dock or background browser tab does not poll; polling resumes when shown).
     { skip: !chainId }
   );
+  const taskList = useFetchTaskSummariesQuery({ chainId }, { skip: !chainId });
+  const isChainLoading = isSummaryLoading || taskList.isLoading;
   const panelVisible = usePaneVisible();
   const slowPoll = visiblePollInterval(panelVisible, 30000);
 
@@ -395,7 +399,7 @@ export default function ChainOverviewPanel({
 
   const chain = chainData?.chain;
   const members: any[] = useMemo(() => chain?.members || [], [chain?.members]);
-  const tasks: any[] = useMemo(() => chain?.tasks || [], [chain?.tasks]);
+  const tasks = useMemo(() => taskList.currentData?.tasks || [], [taskList.currentData?.tasks]);
   const artifacts: any[] = useMemo(() => artifactsData?.artifacts || [], [artifactsData?.artifacts]);
   const vcsFiles: VcsChangedFile[] = useMemo(() => vcsFilesQuery.data?.files || [], [vcsFilesQuery.data?.files]);
 
@@ -764,7 +768,7 @@ export default function ChainOverviewPanel({
                         chainId={chainId}
                         task={task}
                         onVoteSuccess={() => {
-                          refetchChain();
+                          void taskList.refetch();
                           setExpandedAttentionTaskId(null);
                         }}
                       />

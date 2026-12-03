@@ -10,7 +10,7 @@ import { decryptTaskRecord, decryptTaskList, decryptTaskComments } from '../../u
 import { taskCreateBridgeFields, taskPatchBridgeFields } from '../../utils/taskBridgePin';
 import { publishErrorMessage } from '../../utils/taskBrief';
 import { taskCancelBody } from '../taskCancel';
-import type { TaskBriefWire, TaskLeaseWire, TaskWire } from '../taskWire';
+import type { TaskBriefWire, TaskLeaseWire, TaskListSummaryWire, TaskWire } from '../taskWire';
 
 /** POST …/tasks/{id}/recheck: what changed (`actions`) and why the rest holds (`reasons`). */
 export interface TaskRecheckResult {
@@ -238,6 +238,20 @@ export function normalizeTask(task: any) {
 }
 
 // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
+function normalizeTaskSummary(task: TaskListSummaryWire): TaskWire {
+  const reviewerRefs = (task.reviewers || []).map((agentId) => agentId === 'user'
+    ? { type: 'user' }
+    : { type: 'agent_id', agent_id: agentId });
+  return normalizeTask({
+    ...task,
+    brief: { assignee: task.assignee, reviewers: task.reviewers, budget: { max_attempts: task.max_attempts } },
+    assignee_ref: task.assignee ? { type: 'agent_id', agent_id: task.assignee } : null,
+    reviewer_refs: reviewerRefs,
+    leases: [...(task.worker ? [task.worker] : []), ...(task.review_claims || [])],
+    comment_summary: { count: Number(task.comment_count || 0) },
+  });
+}
+
 function normalizeTaskLogEvent(event: any) {
   return {
     eventId: event.event_id || '',
@@ -412,6 +426,8 @@ export function normalizeTaskChainDetail(data: any) {
   };
 }
 
+type ChainSummary = Omit<NonNullable<ReturnType<typeof normalizeTaskChainDetail>>, 'tasks'>;
+
 // TC-API list shapes: a chain row + a project group. The grouped endpoint returns
 // an array of groups (each with up to 5 chains); the per-project endpoint returns
 // one group with real cursor pagination. Both share the same chain-row shape.
@@ -422,6 +438,8 @@ export type ChainListItem = {
   kind?: string;
   updatedAt: string;
   coordinatorAgentInstanceId: string;
+  coordinatorName?: string;
+  taskCountsByState?: Partial<Record<string, number>>;
   projectId: string;
   projectName: string;
   taskCount: number;
@@ -448,6 +466,8 @@ function normalizeChainListItem(c: any): ChainListItem {
     kind: String(c?.kind || 'ticket'),
     updatedAt: String(c?.updated_at ?? c?.updatedAt ?? ''),
     coordinatorAgentInstanceId: String(c?.coordinator_agent_instance_id ?? c?.coordinatorAgentInstanceId ?? ''),
+    coordinatorName: String(c?.coordinator_name ?? ''),
+    taskCountsByState: c?.task_counts_by_state,
     projectId: String(c?.project_id ?? c?.projectId ?? ''),
     projectName: String(c?.project_name ?? c?.projectName ?? ''),
     taskCount: Number(c?.task_count ?? c?.taskCount ?? 0),
@@ -483,7 +503,11 @@ async function decryptChainListItem<T extends ChainListItem>(c: T, key: VaultKey
       projectName = await decryptVaultText(projectName, key);
     } catch {}
   }
-  return { ...c, title, projectName };
+  let coordinatorName = c.coordinatorName;
+  if (coordinatorName && isVaultArmored(coordinatorName)) {
+    try { coordinatorName = await decryptVaultText(coordinatorName, key); } catch {}
+  }
+  return { ...c, title, projectName, coordinatorName };
 }
 
 async function decryptChainProjectGroup(g: ChainProjectGroup, key: VaultKeyring): Promise<ChainProjectGroup> {
@@ -716,46 +740,41 @@ export const tasksApi = heimdallApi.injectEndpoints({
         { type: 'ChainList' as const, id: 'ALL' },
       ],
     }),
-    // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    fetchTaskChainDetail: build.query<any, { chainId: string }>({
+    fetchTaskChainSummary: build.query<{ chain: ChainSummary | null }, { chainId: string }>({
       queryFn: async ({ chainId }, api) => {
         if (!chainId) return { data: { chain: null } };
         try {
-          const raw = await cookieJsonFetch(`/task-chains/${encodeURIComponent(chainId)}`);
-          let data = unwrapData(raw);
+          const data = unwrapData(await cookieJsonFetch(`/task-chains/${encodeURIComponent(chainId)}?view=summary`));
           if (!data || typeof data !== 'object' || Array.isArray(data)
             || typeof (data.chain_id ?? data.chainId) !== 'string' || !(data.chain_id ?? data.chainId).trim()
-            || (data.tasks != null && !Array.isArray(data.tasks))
             || (data.members != null && !Array.isArray(data.members))) {
-            throw new Error('Invalid task chain detail response');
+            throw new Error('Invalid task chain summary response');
           }
-          const state: any = api?.getState?.();
-          const isUnlocked = Boolean(state?.vault?.isUnlocked);
-          const activeKey = getActiveVaultKey();
-          // Open member names on the wire record, before normalizing copies them
-          // into task assignee/reviewer refs.
-          if (isUnlocked && activeKey && data && Array.isArray(data.members)) {
-            data = { ...data, members: await decryptChainMembers(data.members, activeKey) };
-          }
-          let chain = data ? normalizeTaskChainDetail(data) : null;
-          if (isUnlocked && activeKey && chain) {
-            chain = await decryptChainRecord(chain, activeKey);
-            if (Array.isArray(chain.tasks)) {
-              chain.tasks = await decryptTaskList(chain.tasks, activeKey);
-            }
-          }
-          // Partial detail consumers may still resolve a coordinator, but Home
-          // must not interpret omitted collections as confirmed empty snapshots.
-          const hasCompleteSnapshot = Array.isArray(data.tasks) && Array.isArray(data.members);
-          return { data: { chain, hasCompleteSnapshot } };
+          const key = (api.getState() as any).vault?.isUnlocked && getActiveVaultKey();
+          const members = key ? await decryptChainMembers(data.members || [], key) : data.members;
+          const { tasks: _tasks, ...chain } = normalizeTaskChainDetail({ ...data, members, tasks: [] })!;
+          return { data: { chain: key ? await decryptChainRecord(chain, key) : chain } };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
       },
-      providesTags: (_result, _error, { chainId }) => [
-        { type: 'Chain', id: chainId },
-        { type: 'ChainTasks', id: chainId },
-      ],
+      providesTags: (_result, _error, { chainId }) => [{ type: 'Chain', id: chainId }],
+    }),
+    fetchTaskSummaries: build.query<{ tasks: TaskWire[] }, { chainId: string }>({
+      queryFn: async ({ chainId }, api) => {
+        if (!chainId) return { data: { tasks: [] } };
+        try {
+          const data = unwrapData(await cookieJsonFetch(`/task-chains/${encodeURIComponent(chainId)}/tasks?view=summary`));
+          if (!Array.isArray(data)) throw new Error('Invalid task summary list response');
+          let tasks = data.map(normalizeTaskSummary);
+          const key = (api.getState() as any).vault?.isUnlocked && getActiveVaultKey();
+          if (key) tasks = await decryptTaskList(tasks, key);
+          return { data: { tasks } };
+        } catch (error: any) {
+          return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
+        }
+      },
+      providesTags: (_result, _error, { chainId }) => [{ type: 'ChainTasks', id: chainId }],
     }),
     // REQ-TV2-7: the chain's CURRENT coordinator instance/conversation, which a
     // `chain:<id>` pane target resolves through. Tagged with the chain so a
@@ -1785,7 +1804,8 @@ export const {
   useFetchTaskChainProjectPageQuery,
   useLazyFetchTaskChainProjectPageQuery,
   useListTaskChainsQuery,
-  useFetchTaskChainDetailQuery,
+  useFetchTaskChainSummaryQuery,
+  useFetchTaskSummariesQuery,
   useFetchTaskChainConversationQuery,
   useLazyFetchTaskChainConversationQuery,
   useFetchChainTaskDetailQuery,

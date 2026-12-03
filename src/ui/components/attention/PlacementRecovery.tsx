@@ -5,7 +5,7 @@ import { attentionApi, useRecoverPlacementMutation, type AttentionTaskItem, type
 import { useListAgentIdentitiesQuery, useListAgentInstancesQuery } from '../../api/endpoints/agents';
 import { useListBridgesQuery, useBridgeProviderStatus, useListAgentBridgeSupportQuery } from '../../api/endpoints/bridgeSupport';
 import { useGetTaskChainFleetsQuery } from '../../api/endpoints/taskChains';
-import { useFetchChainTaskDetailQuery, useFetchTaskChainDetailQuery, useMapChainDirectoryMutation, type TaskChainDirectory } from '../../api/endpoints/tasks';
+import { useFetchChainTaskDetailQuery, useFetchTaskChainSummaryQuery, useFetchTaskSummariesQuery, useMapChainDirectoryMutation, type TaskChainDirectory } from '../../api/endpoints/tasks';
 import { apiErrorText, queryErrorStatus } from '../../api/cookieFetch';
 import { heimdallApi } from '../../api/heimdallApi';
 import { setPlacementDraft, clearPlacementDraft, type PlacementDraft } from '../../store/attentionSlice';
@@ -62,10 +62,11 @@ function RecoveryTarget({ item, target, onOpenConfiguration }: { item: Attention
   const f = target.failure;
   const worker = f.phase === 'work';
   const workspaceMissing = f.reason === 'workspace_missing' && !!f.bridge_id;
-  const affected = useFetchTaskChainDetailQuery({ chainId }, { skip: !workspaceMissing && (worker || draft.action !== 'bridge' || !confirmation) });
+  const workspaces = useFetchTaskChainSummaryQuery({ chainId }, { skip: !workspaceMissing });
+  const affected = useFetchTaskSummariesQuery({ chainId }, { skip: worker || draft.action !== 'bridge' || !confirmation });
   const [mapWorkspace, mapping] = useMapChainDirectoryMutation();
   const [workspaceSelection, setWorkspaceSelection] = useState('');
-  const workspaceOptions: TaskChainDirectory[] = (affected.data?.chain?.directories || []).filter((d: TaskChainDirectory) => !d.bridgeId);
+  const workspaceOptions: TaskChainDirectory[] = (workspaces.currentData?.chain?.directories || []).filter((d: TaskChainDirectory) => !d.bridgeId);
   const workspaceDirectory = workspaceOptions.length === 1
     ? workspaceOptions[0]
     : workspaceOptions.find((d) => d.directoryId === workspaceSelection);
@@ -152,8 +153,8 @@ function RecoveryTarget({ item, target, onOpenConfiguration }: { item: Attention
       <p data-debug-id={`${prefix}-cause`} role="status" className="text-warning">{f.message || f.reason}</p>
       {workspaceMissing && effectiveBridge && bridgeIsOnline(effectiveBridge) ? (
         <div className="space-y-2">
-          {affected.isFetching ? <p role="status">Checking chain workspaces…</p> : null}
-          {affected.isError ? <p role="alert">Could not load chain workspaces. Refresh to retry.</p> : null}
+          {workspaces.isFetching ? <p role="status">Checking chain workspaces…</p> : null}
+          {workspaces.isError ? <p role="alert">Could not load chain workspaces. Refresh to retry.</p> : null}
           {workspaceOptions.length > 1 ? (
             <div>
               <p className="text-muted">Workspace to map</p>
@@ -166,7 +167,7 @@ function RecoveryTarget({ item, target, onOpenConfiguration }: { item: Attention
           {workspaceOptions.length ? (
             <>
               <p className="text-muted">The bridge will validate {workspaceDirectory?.path || 'the selected path'} before mapping it for this chain.</p>
-              <Button size="sm" variant="primary" data-debug-id={`${prefix}-map-workspace`} disabled={!workspaceDirectory || affected.isFetching || affected.isError || mapping.isLoading} onClick={() => void applyWorkspace()}>
+              <Button size="sm" variant="primary" data-debug-id={`${prefix}-map-workspace`} disabled={!workspaceDirectory || workspaces.isFetching || workspaces.isError || mapping.isLoading} onClick={() => void applyWorkspace()}>
                 {mapping.isLoading ? 'Validating workspace…' : `Map workspace to ${bridgeLabel(effectiveBridge)}`}
               </Button>
             </>
@@ -212,7 +213,7 @@ function RecoveryTarget({ item, target, onOpenConfiguration }: { item: Attention
                   <p className="text-muted">{affected.isFetching ? 'Loading affected ticket titles…' : 'Potentially affected ready/review work:'}</p>
                   <ul className="list-disc pl-4">
                     {target.affected_task_ids.map((id) => {
-                      const queued = (affected.data?.chain?.tasks || []).find((t: any) => (t.task_id || t.id) === id);
+                      const queued = (affected.currentData?.tasks || []).find((t: any) => (t.task_id || t.id) === id);
                       return <li key={id}><a data-debug-id={`${prefix}-affected-${id}`} href={`#/chains/${encodeURIComponent(chainId)}/tasks/${encodeURIComponent(id)}`} onClick={onOpenConfiguration} className="text-accent underline"><VaultText value={queued?.title || id} /></a></li>;
                     })}
                   </ul>

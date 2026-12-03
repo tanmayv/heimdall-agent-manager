@@ -110,17 +110,10 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
   const vaultUnlocked = useSelector(selectIsVaultUnlocked);
   const dispatch = useDispatch();
 
-  const listTask = ctx.tasks.find((t) => t.task_id === taskId) || null;
-  const { data: detailData, isLoading: detailLoading } = useFetchChainTaskDetailQuery({ chainId, taskId }, { skip: !chainId || !taskId });
-  // The detail carries requirements history and the description; the chain list
-  // row is patched first by task events, so take whichever is newer.
-  const task: TaskWire | null = useMemo(() => {
-    const detail: TaskWire | null = detailData?.task || null;
-    if (!detail) return listTask;
-    if (!listTask) return detail;
-    const newer = Date.parse(String(listTask.updated_at || '')) > Date.parse(String(detail.updated_at || '')) ? listTask : detail;
-    return { ...detail, ...newer, requirements: { ...(listTask.requirements || {}), ...(detail.requirements || {}), ...(newer.requirements || {}) } as any };
-  }, [detailData?.task, listTask]);
+  const { currentData: detailData, isLoading: detailLoading, isFetching: detailFetching } = useFetchChainTaskDetailQuery({ chainId, taskId }, { skip: !chainId || !taskId });
+  // An opened ticket always uses the full model. List rows cannot authorize
+  // requirement edits or safely replace the detail's brief/claim metadata.
+  const task: TaskWire | null = detailData?.task || null;
 
   const actions = useTaskActions(chainId, taskId, task?.title || '', task || undefined);
   const [holdOpen, setHoldOpen] = useState(false);
@@ -199,7 +192,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
   }, [tabTitle]);
 
   if (!task) {
-    if (ctx.isLoading || detailLoading) return <TicketSkeleton />;
+    if (detailLoading || (detailFetching && !detailData)) return <TicketSkeleton />;
     return (
       <div className="p-6">
         <EmptyState

@@ -88,10 +88,10 @@ import {
   type BridgeCapability,
 } from '../../api/endpoints/bridgeSupport';
 import {
-  useFetchChainTasksQuery,
+  useFetchTaskSummariesQuery,
   useFetchTaskChainConversationQuery,
   useLazyFetchTaskChainConversationQuery,
-  useFetchTaskChainDetailQuery,
+  useFetchTaskChainSummaryQuery,
   useUpdateTaskChainMutation,
 } from '../../api/endpoints/tasks';
 import { chainTargetId } from '../../utils/paneTarget';
@@ -960,22 +960,20 @@ export function AgentChatPane({
 
   const configurationInputBlockedRef = useRef(false);
 
-  const chainTasksQuery = useFetchChainTasksQuery({ chainId }, { skip: !chainId });
-  const chainDetailQuery = useFetchTaskChainDetailQuery(
+  const chainTasksQuery = useFetchTaskSummariesQuery({ chainId }, { skip: !chainId });
+  const chainDetailQuery = useFetchTaskChainSummaryQuery(
     { chainId },
     { skip: !chainId },
   );
   const chainProgress = useMemo(() => {
-    const allTasks: TaskLike[] = (chainDetailQuery.data?.chain?.tasks ||
-      chainTasksQuery.data?.tasks ||
-      []) as TaskLike[];
+    const allTasks: TaskLike[] = (chainTasksQuery.currentData?.tasks || []) as TaskLike[];
     const tasks = allTasks.filter((t: TaskLike) => t.status !== 'cancelled');
     const total = tasks.length;
     const done = tasks.filter(
-      (t: TaskLike) => t.status === 'validated_good' || t.status === 'completed',
+      (t: TaskLike) => t.status === 'done' || t.status === 'validated_good' || t.status === 'completed',
     ).length;
     return { total, done };
-  }, [chainDetailQuery.data, chainTasksQuery.data]);
+  }, [chainTasksQuery.currentData]);
   const rawTitle = String(conversation?.title || '').trim();
   const editableTitle = rawTitle && !looksLikeInternalId(rawTitle) ? rawTitle : title;
   const chainTitle = String(
@@ -1718,7 +1716,7 @@ export function AgentChatPane({
   }), [lastTranscriptKey]);
   const liveChain = chainDetailQuery.data?.chain;
   const isChainCoordinator = Boolean(chainId) && (
-    String(liveChain?.coordinatorAgentInstanceId || liveChain?.coordinator_agent_instance_id || '') === agentInstanceId ||
+    String(liveChain?.coordinatorAgentInstanceId || '') === agentInstanceId ||
     (liveChain?.members || []).some((member: any) =>
       String(member.agentInstanceId || member.agent_instance_id || '') === agentInstanceId &&
       (member.role === 'coordinator' || member.isCoordinator === true))
@@ -3156,7 +3154,7 @@ export function AgentChatPane({
               className="mb-2 flex flex-wrap gap-2 rounded-xl border border-subtle bg-surface-raised px-3 py-2 text-xs text-secondary">
               {writeBlockReason}
               {writePolicyError && <button type="button" data-debug-id="conversation-write-policy-refresh" className="font-medium underline"
-                onClick={() => void convQuery.refetch()}>Check again</button>}
+                onClick={() => refetchIfStarted(convQuery)}>Check again</button>}
             </div>
           )}
           {writePolicy && recoveredWrite && !vaultSendBlocked && (
@@ -3489,7 +3487,7 @@ export function AgentChatPane({
         <div className="mx-auto mt-6 w-full max-w-4xl rounded-[2rem] border border-subtle bg-surface p-6">
           <h2 className="text-xl font-semibold text-primary">{verificationFailed ? 'Chat access could not be verified' : 'Conversation not found'}</h2>
           {verificationFailed ? <button type="button" data-debug-id="conversation-write-policy-refresh"
-            className="mt-4 font-medium underline" onClick={() => void convQuery.refetch()}>Check again</button> : <>
+            className="mt-4 font-medium underline" onClick={() => refetchIfStarted(convQuery)}>Check again</button> : <>
           <p className="mt-2 text-sm text-muted">
             No conversation for instance{' '}
             <span className="font-mono">{routeInstanceId}</span> for this user.

@@ -547,7 +547,7 @@ test('covered steady polls stay retired in their callers', () => {
   assert.match(appShell, /useListSidebarConversationsQuery\(\{ limit: 30 \}\);/);
   assert.match(appShell, /useGetAgentsLiveQuery\(undefined, \{ refetchOnFocus: true \}\)/);
   const pane = read('src/ui/components/workbench/AgentChatPane.tsx');
-  const paneQueries = pane.match(/use(FetchConversation|FetchConversationMessages|FetchAgentInstance|GetAgentsLive|ListBridges|FetchTaskChainDetail)Query\([^;]*?\);/gs) || [];
+  const paneQueries = pane.match(/use(FetchConversation|FetchConversationMessages|FetchAgentInstance|GetAgentsLive|ListBridges|FetchTaskChainSummary|FetchTaskSummaries)Query\([^;]*?\);/gs) || [];
   assert.ok(paneQueries.length >= 6, `found ${paneQueries.length} pane queries`);
   for (const q of paneQueries) assert.doesNotMatch(q, /pollingInterval/, `pane query still polls: ${q.slice(0, 80)}`);
   // The only pane poll left is the active-operation fallback, and it is 0 while idle.
@@ -593,4 +593,56 @@ test('extension bursts coalesce by instance without refetching ordinary instance
     assert.equal(count(net.hits, (h) => h.endsWith(`/agent-instances/${INST}`)), 1, 'session/hello refresh the native-signals badge once');
     assert.equal(net.hits.length, 1, 'only the native-signals badge refetches');
   } finally { net.restore(); }
+});
+
+test('ticket updates refresh the subscribed lean list and only opened task details', async () => {
+  const store = await makeStore();
+  const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
+  const { handleUserWsEvent, flushQueuedInvalidations } = await import('../src/ui/api/wsInvalidation.ts');
+  let parentState = 'in_progress';
+  const net = installRoutes({
+    '/task-chains/c1': { body: { data: { chain_id: 'c1', members: [], directories: [] } } },
+    '/task-chains/c1/tasks': () => ({ body: { data: [
+      { task_id: 't1', chain_id: 'c1', state: parentState },
+      { task_id: 't2', chain_id: 'c1', state: 'backlog', depends_on: ['t1'], blocked: parentState !== 'done' },
+    ] } }),
+    '/task-chains/c1/tasks/t1': () => ({ body: { data: { task_id: 't1', chain_id: 'c1', state: parentState, description: 'Full task prose' } } }),
+  });
+  const summary = store.dispatch(tasksApi.endpoints.fetchTaskChainSummary.initiate({ chainId: 'c1' }));
+  const tasks = store.dispatch(tasksApi.endpoints.fetchTaskSummaries.initiate({ chainId: 'c1' }));
+  let detail: ReturnType<typeof store.dispatch> | undefined;
+  try {
+    await Promise.all([summary.unwrap(), tasks.unwrap()]);
+    assert.deepEqual(net.hits.sort(), [
+      'GET /api/v1/task-chains/c1/tasks?view=summary',
+      'GET /api/v1/task-chains/c1?view=summary',
+    ]);
+    const event = () => handleUserWsEvent(store.dispatch, {
+      type: 'resource_changed', resource: 'task', resource_id: 't1', change: 'updated',
+      summary: { chain_id: 'c1', task_id: 't1' },
+    });
+    const flush = async () => {
+      flushQueuedInvalidations();
+      await Promise.all(store.dispatch(tasksApi.util.getRunningQueriesThunk()));
+    };
+    net.hits.length = 0;
+    parentState = 'done';
+    event(); event();
+    await flush();
+    assert.deepEqual(net.hits, ['GET /api/v1/task-chains/c1/tasks?view=summary']);
+    const list = tasksApi.endpoints.fetchTaskSummaries.select({ chainId: 'c1' })(store.getState());
+    assert.equal(list.data?.tasks.find(t => t.task_id === 't2')?.blocked, false);
+    detail = store.dispatch(tasksApi.endpoints.fetchChainTaskDetail.initiate({ chainId: 'c1', taskId: 't1' }));
+    await detail.unwrap();
+    net.hits.length = 0;
+    parentState = 'in_progress';
+    event();
+    await flush();
+    assert.deepEqual(net.hits.sort(), [
+      'GET /api/v1/task-chains/c1/tasks/t1',
+      'GET /api/v1/task-chains/c1/tasks?view=summary',
+    ]);
+  } finally {
+    summary.unsubscribe(); tasks.unsubscribe(); detail?.unsubscribe(); net.restore();
+  }
 });
