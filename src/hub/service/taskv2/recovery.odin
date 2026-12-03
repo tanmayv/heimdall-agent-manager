@@ -832,7 +832,7 @@ recovery_task_create_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_C
 		updated_at        = now,
 		published_at      = now,
 	}
-	saved, ok, err := iface.taskchain_save_task(svc.repo, recovery)
+	saved, ok, err := iface.taskchain_insert_task(svc.repo, recovery)
 	if !ok do return {}, false, err
 	p := json_begin()
 	json_raw(&p, "brief", saved.brief_json)

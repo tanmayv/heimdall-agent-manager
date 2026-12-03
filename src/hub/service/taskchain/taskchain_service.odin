@@ -1125,7 +1125,7 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 		}
 		task.published_at = now
 	}
-	saved_task, save_ok, save_err := save_task(service, task)
+	saved_task, save_ok, save_err := save_task(service, task, insert_only = true)
 	if !save_ok do return domain.Task{}, false, save_err
 
 	for dep_id in input.depends_on {

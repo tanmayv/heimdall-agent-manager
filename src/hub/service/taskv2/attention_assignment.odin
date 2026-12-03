@@ -270,7 +270,7 @@ attention_recommendation_task :: proc(svc: ^Service, u: ^Uow, chain: domain.Task
 		state=.Ready, kind=.Task, priority=.P1, publish_state=.Published, brief_json=json_end(&b),
 		generated_by_json=`{"kind":"attention_recommendation"}`, created_at=now, updated_at=now, published_at=now, ready_since=now,
 	}
-	saved, ok, err := iface.taskchain_save_task(svc.repo, task)
+	saved, ok, err := iface.taskchain_insert_task(svc.repo, task)
 	if !ok do return {}, err
 	if _, written, e := append_event(svc.repo, svc.clock, saved, hub_actor(), EV_CREATED, "{}"); !written do return {}, e
 	if _, written, e := append_event(svc.repo, svc.clock, saved, hub_actor(), EV_PUBLISHED, "{}"); !written do return {}, e

@@ -270,7 +270,7 @@ cap_pack_json_field_safe :: proc(pack_json: string, task_id: string, max_bytes: 
 	return cur
 }
 
-@(private = "file")
+@(private)
 replace_top_level_member_raw :: proc(obj_json, target_key, new_raw_val: string) -> string {
 	o := json_begin()
 	replaced := false

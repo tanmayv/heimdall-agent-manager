@@ -3174,6 +3174,7 @@ propose_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if wf_ref == "" do wf_ref = json_string(req.body, "template")
 	if wf_ref == "" do wf_ref = json_string(req.body, "workflow_ref")
 	wf_inputs, _ := jsonx.extract_raw_object(req.body, "inputs", true, context.temp_allocator)
+	task_ids_by_key := "{}"
 	updated, pok, err := taskv2.chain_propose(h.task_engine, chain_id, chain.owner_user_id, taskv2.actor_from_auth(auth_ctx), taskv2.Propose_Input{
 		chain_id             = string(chain_id),
 		tasks_json           = tasks_json,
@@ -3183,13 +3184,13 @@ propose_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		auto_approve         = auto_approve,
 		workflow_ref         = wf_ref,
 		workflow_inputs_json = wf_inputs,
-	})
+	}, &task_ids_by_key)
 	if !pok do return respond_error(err, req.request_id)
 	publish_chain_changed(h, string(updated.owner_user_id), string(chain_id), "updated")
 	prop_json := taskv2.chain_proposal_json(updated)
 	if prop_json == "" do prop_json = "{}"
 	pub_state := "published" if updated.publish_state == .Published else "draft"
-	body := with_verify_removed_warnings(fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s}}", updated.chain_id, pub_state, prop_json), task_specs_verify_removed_fields(tasks_json))
+	body := with_verify_removed_warnings(fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s,\"task_ids_by_key\":%s}}", updated.chain_id, pub_state, prop_json, task_ids_by_key), task_specs_verify_removed_fields(tasks_json))
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -3215,7 +3216,9 @@ decide_task_chain_proposal_handler :: proc(ctx: rawptr, req: Request) -> Respons
 		if i > 0 do strings.write_byte(&b, ',')
 		write_task_json(&b, t)
 	}
-	strings.write_string(&b, "]}")
+	strings.write_string(&b, "],\"task_ids_by_key\":")
+	strings.write_string(&b, taskv2.proposal_task_ids_json(created_tasks))
+	strings.write_byte(&b, '}')
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
 }
 

@@ -164,6 +164,8 @@ TASK_CHAINS_MAX_PINNED :: 10
 TASK_MAX_ATTEMPTS :: 5
 
 Task :: struct {
+	// task_key is an optional, chain-local label, not a task identity.
+	task_key:               string,
 	task_id:                Task_ID,
 	chain_id:               Task_Chain_ID,
 	owner_user_id:          User_ID,

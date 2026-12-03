@@ -726,6 +726,7 @@ agent_action_chain_propose_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	if wf_ref == "" do wf_ref = json_string(params, "template")
 	if wf_ref == "" do wf_ref = json_string(params, "workflow_ref")
 	wf_inputs, _ := jsonx.extract_raw_object(params, "inputs", true, context.temp_allocator)
+	task_ids_by_key := "{}"
 	updated_chain, pok, err := taskv2.chain_propose(h.task_engine, domain.Task_Chain_ID(chain_id), inst.owner_user_id, taskv2.actor_from_auth(auth), taskv2.Propose_Input{
 		chain_id             = chain_id,
 		tasks_json           = tasks_json,
@@ -735,14 +736,14 @@ agent_action_chain_propose_handler :: proc(ctx: rawptr, req: Request) -> Respons
 		auto_approve         = auto_approve,
 		workflow_ref         = wf_ref,
 		workflow_inputs_json = wf_inputs,
-	})
+	}, &task_ids_by_key)
 	if !pok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "chain_propose", "proposed task chain plan")
 	publish_chain_event(h.event_bus, string(inst.owner_user_id), chain_id, "updated")
 	prop_json := taskv2.chain_proposal_json(updated_chain)
 	if prop_json == "" do prop_json = "{}"
 	pub_state := "published" if updated_chain.publish_state == .Published else "draft"
-	body := with_verify_removed_warnings(fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s}}", updated_chain.chain_id, pub_state, prop_json), task_specs_verify_removed_fields(tasks_json))
+	body := with_verify_removed_warnings(fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s,\"task_ids_by_key\":%s}}", updated_chain.chain_id, pub_state, prop_json, task_ids_by_key), task_specs_verify_removed_fields(tasks_json))
 	return respond_success(body, req.request_id, auth_ctx_server_time(req), 200)
 }
 

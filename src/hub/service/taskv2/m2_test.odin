@@ -6,6 +6,7 @@ import "core:testing"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import jsonx "odin_test:lib/jsonx"
 
 // M2 tests: submit / handoff / block / review gate / facets.
 
@@ -422,6 +423,8 @@ test_m3_r1_r2_r3_end_to_end :: proc(t: ^testing.T) {
 	chain = dec_chain
 	t_base := mat_tasks[0]
 	t_indep := mat_tasks[1]
+	testing.expect(t, strings.has_prefix(string(t_base.task_id), "task_") && t_base.task_key == "t_base", "first key maps to a Hub-generated identity")
+	testing.expect(t, strings.has_prefix(string(t_indep.task_id), "task_") && t_indep.task_key == "t_indep", "dependent key maps to a Hub-generated identity")
 	for mt in mat_tasks {
 		testing.expect(t, !strings.contains(mt.brief_json, `"verify"`) && !strings.contains(mt.brief_json, "require_independent_verify") && !strings.contains(mt.brief_json, "auto_submit"), "materialized briefs carry no verify keys")
 	}
@@ -577,23 +580,27 @@ test_chain_propose_validation_and_auto_approve :: proc(t: ^testing.T) {
 	testing.expect(t, rok && rej_chain.publish_state == .Draft && strings.contains(rej_chain.defaults_json, `"custom_flag":"keep_me"`) && chain_proposal_json(rej_chain) == "", "reject clears proposal and preserves defaults_json")
 
 	// 5. auto_approve = true immediately publishes chain and tasks in one UoW
+	keys: string
 	auto_chain, pok4, perr4 := chain_propose(&fx.svc, chain.chain_id, "u1", Actor{kind = ACTOR_AGENT, id = "inst_coord"}, Propose_Input{
 		kind         = "task",
 		rationale    = "auto-approved plan",
 		auto_approve = true,
 		tasks_json   = valid_tasks,
-	})
+	}, &keys)
 	if !testing.expect(t, pok4, fmt.tprintf("auto_approve propose: %s", perr4.message)) do return
 	testing.expect_value(t, auto_chain.publish_state, domain.Publish_State.Published)
-	testing.expect_value(t, get_task(fx, "tp_1").state, domain.Task_State.Ready)
+	task_id := jsonx.extract_string(keys, "tp_1", "", true, context.temp_allocator)
+	testing.expect(t, strings.has_prefix(task_id, "task_"), keys)
+	testing.expect_value(t, get_task(fx, task_id).state, domain.Task_State.Ready)
 
 	// 6. A published mixed-work chain can propose another batch without changing its type.
+	late_tasks, _ := strings.replace_all(valid_tasks, "tp_1", "tp_2", context.temp_allocator)
 	_, pok5, perr5 := chain_propose(&fx.svc, chain.chain_id, "u1", Actor{kind = ACTOR_AGENT, id = "inst_coord"}, Propose_Input{
 		kind       = "task",
 		rationale  = "late propose",
-		tasks_json = valid_tasks,
+		tasks_json = late_tasks,
 	})
-	testing.expect(t, pok5 && perr5.code == .None, "published mixed-work chain accepts a new proposal")
+	testing.expect(t, pok5 && perr5.code == .None, "published mixed-work chain accepts a new proposal with a fresh key")
 }
 
 @(test)

@@ -16,8 +16,9 @@ set_attention_notifier :: proc(service: ^Taskchain_Service, n: ^contracts.Attent
 	service.attention = n
 }
 
-save_task :: proc(service: ^Taskchain_Service, task: domain.Task) -> (domain.Task, bool, domain.Domain_Error) {
-	saved, ok, err := iface.taskchain_save_task(service.repo, task)
+save_task :: proc(service: ^Taskchain_Service, task: domain.Task, insert_only := false) -> (domain.Task, bool, domain.Domain_Error) {
+	write_task := iface.taskchain_insert_task if insert_only else iface.taskchain_save_task
+	saved, ok, err := write_task(service.repo, task)
 	if ok do contracts.attention_notify(service.attention, string(saved.owner_user_id), contracts.ATTENTION_SOURCE_TASK, string(saved.task_id))
 	return saved, ok, err
 }

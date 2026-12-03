@@ -24,6 +24,7 @@ new_taskchain_repository :: proc(impl: ^Taskchain_Repo_SQLite, conn: ^Conn) -> i
 			search_latest_revision = taskchain_search_latest_revision_sqlite,
 			search_list_changes = taskchain_search_list_changes_sqlite,
 		save_task = task_save_sqlite,
+		insert_task = task_insert_sqlite,
 		get_task = task_get_sqlite,
 		list_tasks_by_chain = task_list_by_chain_sqlite,
 		list_placement_candidates_by_chain = taskchain_placement_candidates_sqlite,
@@ -197,13 +198,26 @@ taskchain_save_chain_sqlite :: proc(ctx: rawptr, chain: domain.Task_Chain) -> (d
 }
 
 task_save_sqlite :: proc(ctx: rawptr, task: domain.Task) -> (domain.Task, bool, domain.Domain_Error) {
+	return task_write_sqlite(ctx, task, false)
+}
+
+task_insert_sqlite :: proc(ctx: rawptr, task: domain.Task) -> (domain.Task, bool, domain.Domain_Error) {
+	return task_write_sqlite(ctx, task, true)
+}
+
+@(private = "file")
+task_write_sqlite :: proc(ctx: rawptr, task: domain.Task, insert_only: bool) -> (domain.Task, bool, domain.Domain_Error) {
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	stmt: sqlite3_stmt = nil
-	query := "INSERT INTO tasks (task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET title=excluded.title, description=excluded.description, publish_state=excluded.publish_state, state=excluded.state, kind=excluded.kind, priority=excluded.priority, attempt_no=excluded.attempt_no, brief_json=excluded.brief_json, blocked_on_json=excluded.blocked_on_json, requires_user_approval=excluded.requires_user_approval, ready_since=excluded.ready_since, bridge_id=excluded.bridge_id, stage_key=excluded.stage_key, stage_index=excluded.stage_index, generated_by_json=excluded.generated_by_json, workflow_run_id=excluded.workflow_run_id, workflow_execution_no=excluded.workflow_execution_no, updated_at=excluded.updated_at, published_at=excluded.published_at, started_at=excluded.started_at, completed_at=excluded.completed_at;"
-	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return domain.Task{}, false, domain.domain_error(.Internal_Error, "failed to prepare task save")
+	insert_sql :: "INSERT INTO tasks (task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no, task_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	update_sql :: " ON CONFLICT(task_id) DO UPDATE SET title=excluded.title, description=excluded.description, publish_state=excluded.publish_state, state=excluded.state, kind=excluded.kind, priority=excluded.priority, attempt_no=excluded.attempt_no, brief_json=excluded.brief_json, blocked_on_json=excluded.blocked_on_json, requires_user_approval=excluded.requires_user_approval, ready_since=excluded.ready_since, bridge_id=excluded.bridge_id, stage_key=excluded.stage_key, stage_index=excluded.stage_index, generated_by_json=excluded.generated_by_json, workflow_run_id=excluded.workflow_run_id, workflow_execution_no=excluded.workflow_execution_no, updated_at=excluded.updated_at, published_at=excluded.published_at, started_at=excluded.started_at, completed_at=excluded.completed_at WHERE tasks.chain_id=excluded.chain_id AND tasks.owner_user_id=excluded.owner_user_id"
+	// RETURNING lets the write itself report a no-op without connection-global
+	// change counts. No caller should proceed as though a guarded write succeeded.
+	query := (insert_sql + " RETURNING task_id;") if insert_only else (insert_sql + update_sql + " RETURNING task_id;")
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), c.int(len(query)), &stmt, nil) != SQLITE_OK do return domain.Task{}, false, domain.domain_error(.Internal_Error, "failed to prepare task save")
 	defer sqlite3_finalize(stmt)
 	bind_task(stmt, task)
 	// UPSERT: the DO UPDATE branch fires the tasks_fts AFTER UPDATE trigger, which
@@ -211,6 +225,8 @@ task_save_sqlite :: proc(ctx: rawptr, task: domain.Task) -> (domain.Task, bool, 
 	// step_write_healing re-syncs the index and retries once; report an accurate
 	// error rather than a misleading save conflict if it still fails.
 	rc := step_write_healing(impl.conn, stmt)
+	if rc == SQLITE_DONE do return {}, false, domain.domain_error(.Conflict, "task could not be saved")
+	if rc == SQLITE_ROW do rc = sqlite3_step(stmt)
 	if rc != SQLITE_DONE {
 		if rc == SQLITE_CORRUPT do return domain.Task{}, false, domain.domain_error(.Internal_Error, "task save failed: search index drift (SQLITE_CORRUPT) — run the FTS reconcile/repair")
 		return domain.Task{}, false, domain.domain_error(.Conflict, "task could not be saved")
@@ -221,7 +237,7 @@ task_save_sqlite :: proc(ctx: rawptr, task: domain.Task) -> (domain.Task, bool, 
 task_get_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID) -> (domain.Task, bool, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	stmt: sqlite3_stmt = nil
-	query := "SELECT task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no FROM tasks WHERE task_id = ?;"
+	query := "SELECT task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no, task_key FROM tasks WHERE task_id = ?;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return domain.Task{}, false, domain.domain_error(.Internal_Error, "failed to prepare task lookup")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(task_id))
@@ -247,7 +263,7 @@ taskchain_placement_candidates_sqlite :: proc(ctx: rawptr, chain_id: domain.Task
 task_list_for_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID, placement_only: bool) -> ([]domain.Task, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	stmt: sqlite3_stmt = nil
-	base :: "SELECT task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no FROM tasks WHERE chain_id = ? AND owner_user_id = ?"
+	base :: "SELECT task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no, task_key FROM tasks WHERE chain_id = ? AND owner_user_id = ?"
 	query := base + " ORDER BY created_at ASC;"
 	if placement_only do query = base + " AND state IN ('ready', 'in_review') AND publish_state = 'published' ORDER BY created_at ASC, task_id ASC;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return nil, domain.domain_error(.Internal_Error, "failed to prepare task list")
@@ -673,7 +689,7 @@ bind_task :: proc(stmt: sqlite3_stmt, task: domain.Task) {
 	sqlite3_bind_int(stmt, 10, c.int(task.attempt_no)); bind_text(stmt, 11, json_or_empty_object(task.brief_json)); bind_text(stmt, 12, task.blocked_on_json); sqlite3_bind_int(stmt, 13, 1 if task.requires_user_approval else 0); bind_text(stmt, 14, task.ready_since)
 	bind_text(stmt, 15, task.bridge_id); bind_text(stmt, 16, task.stage_key); sqlite3_bind_int(stmt, 17, c.int(task.stage_index)); bind_text(stmt, 18, task.generated_by_json)
 	bind_text(stmt, 19, task.created_at); bind_text(stmt, 20, task.updated_at); bind_text(stmt, 21, task.published_at); bind_text(stmt, 22, task.started_at); bind_text(stmt, 23, task.completed_at)
-	bind_text(stmt, 24, string(task.workflow_run_id)); sqlite3_bind_int(stmt, 25, c.int(task.workflow_execution_no))
+	bind_text(stmt, 24, string(task.workflow_run_id)); sqlite3_bind_int(stmt, 25, c.int(task.workflow_execution_no)); bind_text(stmt, 26, task.task_key)
 }
 
 bind_comment :: proc(stmt: sqlite3_stmt, comment: domain.Task_Comment) {
@@ -717,7 +733,7 @@ task_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Task {
 		attempt_no = int(sqlite3_column_int64(stmt, 9)), brief_json = column_text(stmt, 10), blocked_on_json = column_text(stmt, 11), requires_user_approval = sqlite3_column_int64(stmt, 12) != 0, ready_since = column_text(stmt, 13),
 		bridge_id = column_text(stmt, 14), stage_key = column_text(stmt, 15), stage_index = int(sqlite3_column_int64(stmt, 16)), generated_by_json = column_text(stmt, 17),
 		created_at = column_text(stmt, 18), updated_at = column_text(stmt, 19), published_at = column_text(stmt, 20), started_at = column_text(stmt, 21), completed_at = column_text(stmt, 22),
-		workflow_run_id = domain.Workflow_Run_ID(column_text(stmt, 23)), workflow_execution_no = int(sqlite3_column_int64(stmt, 24)),
+		workflow_run_id = domain.Workflow_Run_ID(column_text(stmt, 23)), workflow_execution_no = int(sqlite3_column_int64(stmt, 24)), task_key = column_text(stmt, 25),
 	}
 }
 

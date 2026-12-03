@@ -66,6 +66,7 @@ EOF
 ./bin/ham-ctl task-chain propose --file proposal.json [--auto-approve]
 ./bin/ham-ctl task-chain decide <chain-id> --decision approve|reject [--reason <text>]
 ```
+- Proposal `id` is an optional, unique key within the chain. It is not a task ID. Use keys in proposal `depends_on` and use the returned `task_ids_by_key` map to find Hub-generated IDs for subsequent task commands. To publish an existing draft, omit its spec rather than reusing its key.
 - Per-task fields: `id`, `title`, `description`, `priority`, `depends_on`, `brief`. **Put `assignee`, `reviewers`, `review_focus` and `requires_user_approval` inside `brief`**; top-level copies are ignored.
 - `assignee` is required: one durable agent id (`agt_…`). `reviewers` lists agent ids and optionally the literal `user` (the same as `requires_user_approval: true`); it may not contain the assignee (`reviewer_is_assignee`). Every listed reviewer must approve the current attempt. A task with no reviewers is done on submit. `review_focus` (`{agent id: text}`) tells each reviewer what to check; it reaches that reviewer's `TASK.md`.
 - Without `--auto-approve` the proposal waits for an explicit decision. Existing work continues.

@@ -67,6 +67,7 @@ Taskchain_Repository :: struct {
 	search_latest_revision: Task_Chain_Search_Latest_Revision_Proc,
 	search_list_changes: Task_Chain_Search_List_Changes_Proc,
 	save_task: Task_Save_Proc,
+	insert_task: Task_Save_Proc,
 	get_task: Task_Get_Proc,
 	list_tasks_by_chain: Task_List_By_Chain_Proc,
 	list_placement_candidates_by_chain: Task_List_By_Chain_Proc,
@@ -203,6 +204,12 @@ taskchain_save_chain :: proc(repo: ^Taskchain_Repository, chain: domain.Task_Cha
 taskchain_save_task :: proc(repo: ^Taskchain_Repository, task: domain.Task) -> (domain.Task, bool, domain.Domain_Error) {
 	if repo == nil || repo.save_task == nil do return domain.Task{}, false, domain.domain_error(.Internal_Error, "taskchain repository is not configured")
 	return repo.save_task(repo.ctx, task)
+}
+
+// taskchain_insert_task creates a new task and never updates an existing row.
+taskchain_insert_task :: proc(repo: ^Taskchain_Repository, task: domain.Task) -> (domain.Task, bool, domain.Domain_Error) {
+	if repo == nil || repo.insert_task == nil do return {}, false, domain.domain_error(.Internal_Error, "taskchain repository is not configured")
+	return repo.insert_task(repo.ctx, task)
 }
 
 taskchain_get_task :: proc(repo: ^Taskchain_Repository, task_id: domain.Task_ID) -> (domain.Task, bool, domain.Domain_Error) {
