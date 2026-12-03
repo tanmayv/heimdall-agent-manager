@@ -1,6 +1,8 @@
 #+private file
 package http
 
+import "base:runtime"
+import "core:c"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
@@ -229,7 +231,7 @@ test_wd_http_CX_H10_only_committed_new_tuples_notify_the_owner_coordinator :: pr
 }
 
 @(test)
-test_wd_http_coordinator_member_lookup_failure_preserves_notice_on_retry :: proc(t: ^testing.T) {
+test_wd_http_coordinator_lookup_failures_leave_notice_retryable :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	c := xc_setup(t)
 	defer xc_close(c)
@@ -273,21 +275,57 @@ test_wd_http_coordinator_member_lookup_failure_preserves_notice_on_retry :: proc
 	}`)
 	req.headers = f.agent_headers[:1]
 
-	// Fault only the member lookup and keep the real report transaction, task
-	// reads, and membership on the successful retry.
-	faulted_repo := f.tc_repo
-	faulted_repo.list_members_by_chain = proc(_: rawptr, _: domain.Task_Chain_ID, _: domain.User_ID) -> ([]domain.Task_Chain_Member, domain.Domain_Error) {
-		return nil, domain.domain_error(.Internal_Error, "member lookup unavailable")
-	}
-	c.engine.repo = &faulted_repo
-	xc_expect(t, work_delivery_report_handler(&bh, req), 500)
-	testing.expect_value(t, cap.count, 0)
+	// Interrupt the SELECT at execution time on the test-owned connection.
+	// Each variant uses a fresh event key and the exact same report on retry.
+	body := req.body
+	for variant in ([][2]string{
+		{"FROM task_chain_members WHERE chain_id = ? AND owner_user_id = ?", "conflict"},
+		{"FROM task_chains WHERE chain_id = ?;", "diverged"},
+		{"FROM agent_instances WHERE agent_instance_id = ?;", "stale_base"},
+	}) {
+		cap = {}
+		req.body, _ = strings.replace_all(body, "conflict", variant[1], context.temp_allocator)
+		fault := WD_Query_Interrupt{db=f.conn.db, query_fragment=variant[0]}
+		if !testing.expect_value(t, wd_fault_trace(f.conn.db, 1, wd_interrupt_matching_query, &fault), 0) do return
+		rejected := work_delivery_report_handler(&bh, req)
+		_ = wd_fault_trace(f.conn.db, 0, nil, nil)
+		testing.expect(t, fault.interrupted, variant[0])
+		xc_expect(t, rejected, 500)
+		testing.expect_value(t, cap.count, 0)
 
-	c.engine.repo = &f.tc_repo
-	xc_expect(t, work_delivery_report_handler(&bh, req), 200)
-	testing.expect_value(t, cap.count, 1)
-	testing.expect_value(t, cap.recipient, f.instance_id)
-	testing.expect_value(t, cap.trigger, "integration_needed")
-	xc_expect(t, work_delivery_report_handler(&bh, req), 200)
-	testing.expect_value(t, cap.count, 1)
+		xc_expect(t, work_delivery_report_handler(&bh, req), 200)
+		testing.expect_value(t, cap.count, 1)
+		testing.expect_value(t, cap.recipient, f.instance_id)
+		testing.expect_value(t, cap.trigger, "integration_needed")
+		xc_expect(t, work_delivery_report_handler(&bh, req), 200)
+		testing.expect_value(t, cap.count, 1)
+	}
+}
+
+when ODIN_OS == .Windows { foreign import wd_fault_sqlite "system:sqlite3.lib" }
+else { foreign import wd_fault_sqlite "system:sqlite3" }
+
+@(default_calling_convention="c")
+foreign wd_fault_sqlite {
+	@(link_name="sqlite3_trace_v2")
+	wd_fault_trace :: proc(db: sqlite.sqlite3, mask: c.uint, callback: proc "c" (c.uint, rawptr, rawptr, rawptr) -> c.int, ctx: rawptr) -> c.int ---
+	@(link_name="sqlite3_interrupt")
+	wd_sqlite_interrupt :: proc(db: sqlite.sqlite3) ---
+}
+
+WD_Query_Interrupt :: struct {
+	db: sqlite.sqlite3,
+	query_fragment: string,
+	interrupted: bool,
+}
+
+wd_interrupt_matching_query :: proc "c" (mask: c.uint, ctx, stmt, _: rawptr) -> c.int {
+	context = runtime.default_context()
+	if mask != 1 do return 0 // SQLITE_TRACE_STMT
+	fault := (^WD_Query_Interrupt)(ctx)
+	if !fault.interrupted && strings.contains(string(sqlite.sqlite3_sql(sqlite.sqlite3_stmt(stmt))), fault.query_fragment) {
+		fault.interrupted = true
+		wd_sqlite_interrupt(fault.db)
+	}
+	return 0
 }

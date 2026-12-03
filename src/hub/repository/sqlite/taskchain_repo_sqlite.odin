@@ -166,7 +166,9 @@ taskchain_get_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID) 
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return domain.Task_Chain{}, false, domain.domain_error(.Internal_Error, "failed to prepare chain lookup")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(chain_id))
-	if sqlite3_step(stmt) != SQLITE_ROW do return domain.Task_Chain{}, false, domain.domain_error(.Not_Found, "task chain not found")
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {}, false, domain.domain_error(.Not_Found, "task chain not found")
+	if rc != SQLITE_ROW do return {}, false, domain.domain_error(.Internal_Error, "failed to read task chain")
 	return chain_from_stmt(stmt), true, domain.Domain_Error{}
 }
 
