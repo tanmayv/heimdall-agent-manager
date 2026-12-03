@@ -20,6 +20,33 @@ elevenlabs_provider_failure :: proc(reason: string) -> bool {
 }
 
 @(private)
+elevenlabs_secret_header_echo :: proc(raw, value: string) -> bool {
+	if value == "" do return false
+	if strings.contains(raw, value) do return true
+	// A diagnostic can echo just a token from a compound value such as
+	// "Bearer <credential>" rather than the header as transmitted.
+	fields := value
+	scheme, has_scheme := strings.fields_iterator(&fields)
+	if !has_scheme do return false
+	for part in strings.fields_iterator(&fields) {
+		if strings.contains(raw, part) do return true
+		if strings.equal_fold(scheme, "Basic") {
+			// Basic diagnostics can include the encoded token, the decoded pair
+			// or either component. The latter two must not reach the caller.
+			decoded, err := base64.decode(part, allocator = context.temp_allocator)
+			if err != nil do continue
+			pair := string(decoded)
+			if pair != "" && strings.contains(raw, pair) do return true
+			if colon := strings.index_byte(pair, ':'); colon >= 0 {
+				user, password := pair[:colon], pair[colon+1:]
+				if user != "" && strings.contains(raw, user) || password != "" && strings.contains(raw, password) do return true
+			}
+		}
+	}
+	return false
+}
+
+@(private)
 elevenlabs_error_field :: proc(value: json.Value, p: Provider, req: httpc.Request, limit: int) -> string {
 	field, ok := value.(json.String)
 	if !ok do return ""
@@ -27,22 +54,28 @@ elevenlabs_error_field :: proc(value: json.Value, p: Provider, req: httpc.Reques
 	// Omit a suspect field altogether. Never truncate before checking for an
 	// echoed credential, emit a serialized error object, or include a URL.
 	if !c.voice_field_clean(raw, limit) || !utf8.valid_string(raw) do return ""
+	if p.secrets.api_key != "" && strings.contains(raw, p.secrets.api_key) do return ""
+	for header in p.secrets.secret_headers {
+		if elevenlabs_secret_header_echo(raw, header.value) do return ""
+	}
+	for header in req.headers {
+		if header.value != "" && strings.contains(raw, header.value) do return ""
+		if strings.equal_fold(header.name, "Authorization") && elevenlabs_secret_header_echo(raw, header.value) do return ""
+	}
+	for param in req.query {
+		if param.value != "" && strings.contains(raw, param.value) do return ""
+	}
+
 	text := strings.trim_space(raw)
 	lower := strings.to_lower(text, context.temp_allocator)
 	for marker in ([13]string{"xi-api-key", "x-api-key", "api_key:", "api_key=", "authorization", "cookie",
 		"bearer ", "basic ", "token ", "sk_", "://", "%", "\\"}) {
 		if strings.contains(lower, marker) do return ""
 	}
-	if p.secrets.api_key != "" && strings.contains(raw, p.secrets.api_key) do return ""
-	for header in p.secrets.secret_headers {
-		if header.value != "" && strings.contains(raw, header.value) do return ""
-	}
 	for header in req.headers {
-		if header.value != "" && strings.contains(raw, header.value) do return ""
 		if strings.contains(lower, strings.to_lower(header.name, context.temp_allocator)) do return ""
 	}
 	for param in req.query {
-		if param.value != "" && strings.contains(raw, param.value) do return ""
 		if strings.contains(lower, strings.to_lower(param.name, context.temp_allocator)) do return ""
 	}
 	return text

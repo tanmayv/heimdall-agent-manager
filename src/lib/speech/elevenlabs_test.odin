@@ -18,7 +18,7 @@ Eleven_Fake :: struct {
 	listener: net.TCP_Socket,
 	handshake, init, text, eos: bool,
 	opus, use_defaults, language_hint: bool,
-	failure: string,
+	failure, authorization: string,
 }
 
 eleven_fake_server :: proc(data: rawptr) {
@@ -36,6 +36,9 @@ eleven_fake_server :: proc(data: rawptr) {
 		strings.contains(head, "auto_mode=true") &&
 		(strings.contains(head, "language_code=hi") if fake.language_hint else !strings.contains(head, "language_code=")) && strings.contains(head, "xi-api-key: sealed-fixture") &&
 		strings.contains(head, "X-Fixture: private-header-fixture") && !strings.contains(head, "fixture-untrusted")
+	if fake.authorization != "" {
+		fake.handshake = fake.handshake && strings.contains(head, fake.authorization)
+	}
 	frame: [4096]byte
 	init := realtime_fake_frame(socket, frame[:])
 	fake.init = strings.contains(init, `"text":" "`) && strings.contains(init, `"speed":1.0` if fake.use_defaults else `"speed":1.1`) &&
@@ -66,7 +69,8 @@ eleven_fake_server :: proc(data: rawptr) {
 
 @(test)
 speech_elevenlabs_stream_input_uses_sealed_auth_and_preserves_pcm :: proc(t: ^testing.T) {
-	for mode in ([8]string{"collected", "streamed", "settings-rejected", "credential-echo", "nested", "oversize", "opus", "cancelled"}) {
+	for mode in ([10]string{"collected", "streamed", "settings-rejected", "credential-echo",
+		"compound-bearer", "compound-basic", "nested", "oversize", "opus", "cancelled"}) {
 		listener, le := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 		if !testing.expect(t, le == nil) do return
 		defer net.close(listener)
@@ -77,12 +81,22 @@ speech_elevenlabs_stream_input_uses_sealed_auth_and_preserves_pcm :: proc(t: ^te
 		expected_error: string
 		switch mode {
 		case "settings-rejected":
+			fake.authorization = "Bearer compound-token-fixture"
 			fake.failure = `{"error":"invalid_voice_settings","message":"The selected voice does not support these settings."}`
 			expected_error = ELEVEN_ERROR_CODE + ": invalid_voice_settings - The selected voice does not support these settings."
 		case "credential-echo":
 			// Cover bare echoes in both fields, not just a header prefix.
 			fake.failure = `{"error":"sealed-fixture","code":"invalid_api_key","message":"The server echoed private-header-fixture"}`
 			expected_error = ELEVEN_ERROR_CODE + ": invalid_api_key"
+		case "compound-bearer":
+			fake.authorization = "Bearer compound-token-fixture"
+			fake.failure = `{"code":"compound-token-fixture","status":"compound-token-fixture","message":"Got compound-token-fixture."}`
+			expected_error = ELEVEN_ERROR_CODE
+		case "compound-basic":
+			coded := base64.encode(transmute([]byte)string("fixture-user:fixture-pass"), allocator = context.temp_allocator)
+			fake.authorization = strings.concatenate({"Basic ", string(coded)}, context.temp_allocator)
+			fake.failure = strings.concatenate({`{"code":"fixture-user","status":"fixture-user","error":"`, string(coded), `","message":"Got fixture-pass."}`}, context.temp_allocator)
+			expected_error = ELEVEN_ERROR_CODE
 		case "nested":
 			fake.failure = `{"detail":{"code":"voice_not_found","message":"AUTHORIZATION: Bearer example"}}`
 			expected_error = ELEVEN_ERROR_CODE + ": voice_not_found"
@@ -106,6 +120,11 @@ speech_elevenlabs_stream_input_uses_sealed_auth_and_preserves_pcm :: proc(t: ^te
 			headers = {{name = "X-Fixture", secret = true}},
 			extra_json = `{"xi_api_key":"fixture-untrusted","xi-api-key":"fixture-untrusted","authorization":"fixture-untrusted","text":"fixture-untrusted","voice_settings":{"stability":0.65}}`,
 		}, secrets = {api_key = "sealed-fixture", secret_headers = {{name = "X-Fixture", value = "private-header-fixture"}}}}
+		if fake.authorization != "" {
+			provider.config.headers = {{name = "X-Fixture", secret = true}, {name = "Authorization", secret = true}}
+			provider.secrets.secret_headers = {{name = "X-Fixture", value = "private-header-fixture"},
+				{name = "Authorization", value = fake.authorization}}
+		}
 		if settings_test {
 			provider.config.kind = "tts"
 			provider.config.voice = "voice-override"
