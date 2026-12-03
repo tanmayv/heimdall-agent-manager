@@ -2,7 +2,7 @@
 // the cursor. Eligible text after the last anchor is provisional until queued.
 const omitted = 'pre, code, button, [hidden], [aria-hidden="true"], [data-code-block], [data-mermaid-code], .markdown-table';
 const block = 'br, p, li, ol, ul, blockquote, h1, h2, h3, h4, h5, h6, hr';
-type Point = { node: Text; offset: number; preview: boolean };
+type Point = { node: Text; offset: number; preview: boolean; filteredLine: boolean };
 // The live relay slices subsequent long sentences at this code-point count
 // (GROUP_CHAR_LIMIT in src/lib/speech/text.odin).
 const relayCut = 300;
@@ -45,7 +45,7 @@ export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: read
           continue;
         }
         const preview = finishLinePrefix(char);
-        const point = { node: text, offset, preview: eligible && preview };
+        const point = { node: text, offset, preview: eligible && preview, filteredLine: !preview };
         if (space) appendSpace(point);
         else {
           prose += char;
@@ -78,14 +78,38 @@ export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: read
     breakLine();
   }
 
+  // Keep exact matching for lines that only look filtered after Markdown
+  // rendering. Also match across likely omissions, retaining the original
+  // offsets so the filtered line never gets included in a bridged range.
+  let bridgedProse = '';
+  const bridgedOffsets: number[] = [];
+  if (points.some(point => point?.filteredLine)) {
+    for (let i = 0; i < prose.length; i++) {
+      const char = prose[i];
+      if (points[i]?.filteredLine || (char === ' ' && bridgedProse.endsWith(' '))) continue;
+      bridgedProse += char;
+      bridgedOffsets.push(i);
+    }
+  }
+  function bridgedPosition(offset: number) {
+    let low = 0;
+    let high = bridgedOffsets.length;
+    while (low < high) {
+      const mid = low + Math.floor((high - low) / 2);
+      if (bridgedOffsets[mid] < offset) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+
   const ranges: Range[] = [];
-  function addRanges(start: number, end: number, provisional = false) {
+  function addRanges(start: number, end: number, mode: 'exact' | 'bridged' | 'preview') {
     // A cross-element Range would also paint omitted nodes, such as inline
     // code between two words. Make ranges within each text node instead.
     let range: Range | undefined;
     for (let i = start; i < end; i++) {
       const point = points[i];
-      if (!point || (provisional && !point.preview)) {
+      if (!point || (mode === 'preview' && !point.preview) || (mode === 'bridged' && point.filteredLine)) {
         range = undefined;
         continue;
       }
@@ -110,29 +134,49 @@ export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: read
     const canSplit = Array.from(chunk).length === relayCut;
     const leftWord = word.test(needle[0]);
     const rightWord = word.test(needle.at(-1)!);
-    function find(from: number): number {
-      for (let i = prose.indexOf(needle, from); i !== -1; i = prose.indexOf(needle, i + 1)) {
-        if (leftWord && word.test(prose[i - 1] ?? '') && !(i === cursor && insideWord)) continue;
-        // Trust the relay's fixed cut only at the next expected position.
-        // A short, unrelated substring still cannot match inside a word.
-        if (rightWord && word.test(prose[i + needle.length] ?? '') && !(i === cursor && canSplit)) continue;
-        return i;
+    function match(text: string, expected: number, offsets?: readonly number[]) {
+      if (text[expected] === ' ') expected++;
+      function find(from: number): number {
+        for (let i = text.indexOf(needle, from); i !== -1; i = text.indexOf(needle, i + 1)) {
+          if (leftWord && word.test(text[i - 1] ?? '') && !(i === expected && insideWord)) continue;
+          // Trust the relay's fixed cut only at the next expected position.
+          // A short, unrelated substring still cannot match inside a word.
+          if (rightWord && word.test(text[i + needle.length] ?? '') && !(i === expected && canSplit)) continue;
+          return i;
+        }
+        return -1;
       }
-      return -1;
+      const start = find(expected);
+      if (start === -1) return undefined;
+      const end = start + needle.length;
+      return {
+        start: offsets ? offsets[start] : start,
+        end: offsets ? offsets[end - 1] + 1 : end,
+        atCursor: start === expected,
+        repeated: start !== expected && find(start + 1) !== -1,
+        insideWord: rightWord && word.test(text[end] ?? ''),
+      };
     }
 
-    const start = find(cursor);
+    const exact = match(prose, cursor);
+    const bridged = !exact?.atCursor && bridgedProse
+      ? match(bridgedProse, bridgedPosition(cursor), bridgedOffsets)
+      : undefined;
+    const useBridge = bridged !== undefined && (!exact || bridged.start < exact.start);
+    const selected = useBridge ? bridged : exact;
     // Off-cursor duplicates might be separated by prose omitted by the relay.
     // Leave them alone until a later, unambiguous chunk can anchor the match.
-    anchored = start !== -1 && (start === cursor || find(start + 1) === -1);
-    if (!anchored) {
+    const ambiguous = exact && bridged && (exact.start !== bridged.start || exact.repeated || bridged.repeated);
+    if (!selected || (!selected.atCursor && (selected.repeated || ambiguous))) {
+      anchored = false;
       insideWord = false;
       continue;
     }
-    cursor = start + needle.length;
-    insideWord = rightWord && word.test(prose[cursor] ?? '');
-    if (chunkIndex >= heard) addRanges(start, cursor);
+    anchored = true;
+    cursor = selected.end;
+    insideWord = selected.insideWord;
+    if (chunkIndex >= heard) addRanges(selected.start, cursor, useBridge ? 'bridged' : 'exact');
   }
-  if (preview && anchored) addRanges(prose[cursor] === ' ' ? cursor + 1 : cursor, prose.length, true);
+  if (preview && anchored) addRanges(prose[cursor] === ' ' ? cursor + 1 : cursor, prose.length, 'preview');
   return ranges;
 }

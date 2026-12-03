@@ -91,3 +91,36 @@ test('voice progress leaves filtered lines normal within a single rendered parag
   const ranges = pendingSpokenRanges(bodies, ['Intro.'], 1, true);
   assert.deepEqual(ranges.map(range => range.toString()), ['Next sentence.', 'Closing sentence.']);
 });
+
+test('voice progress maps confirmed audio across filtered lines before and after drain', t => {
+  const { bodies } = fixture(t, [
+    'Start here',
+    '| omitted row',
+    '    indented code',
+    'and continue.',
+    'Next sentence.',
+  ].join('\n'));
+  assert.equal(bodies[0].querySelectorAll('p > br').length, 4);
+  const chunks = ['Start here and continue.'];
+  const pending = (heard: number, preview: boolean) =>
+    pendingSpokenRanges(bodies, chunks, heard, preview).map(range => range.toString());
+  assert.deepEqual(pending(0, true), ['Start here', 'and continue.', 'Next sentence.']);
+  assert.deepEqual(pending(1, true), ['Next sentence.']);
+  assert.deepEqual(pending(0, false), ['Start here', 'and continue.']);
+  assert.deepEqual(pending(1, false), []);
+  const next = pendingSpokenRanges(bodies, [...chunks, 'Next sentence.'], 1);
+  assert.deepEqual(next.map(range => range.toString()), ['Next sentence.']);
+});
+
+test('voice progress prefers the bridged cursor match to a later exact repeat', t => {
+  const { map } = fixture(t, 'Start here\n| omitted row\nand continue.\n\nStart here and continue.');
+  const chunks = ['Start here and continue.', 'Start here and continue.'];
+  assert.deepEqual(map(chunks).map(range => range.toString()), ['Start here', 'and continue.', 'Start here and continue.']);
+  assert.deepEqual(map(chunks, 1).map(range => range.toString()), ['Start here and continue.']);
+});
+
+test('voice progress keeps an exact match when formatting makes a spoken line look pipe-led', t => {
+  const { map } = fixture(t, 'Start here\n**|** is a pipe\nand continue.');
+  assert.deepEqual(map(['Start here | is a pipe and continue.']).map(range => range.toString()),
+    ['Start here', '|', ' is a pipe', 'and continue.']);
+});
