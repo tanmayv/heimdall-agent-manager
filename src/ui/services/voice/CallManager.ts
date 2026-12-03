@@ -169,9 +169,13 @@ function durableSuffix(turn: Turn, text: string): string | undefined {
     if ((start === streamed) !== (durableStart === durable) && start !== 0) {
       if (streamed === raw.length) {
         // A closed segment at the end is still the edge of the spoken prefix.
-        // Its trailing space can disappear before punctuation, not within a word.
-        if (durable < text.length &&
-            !/^[\p{Sentence_Terminal}\p{Pe}\p{Pf},:;…]+(?:\s|$)/u.test(text.slice(durable))) return undefined;
+        // Punctuation can separate the continuation without a space. Keep it
+        // in the suffix, but don't mistake an in-word joiner (e.g. passed-off)
+        // for a boundary when it changes the word we already sent.
+        const tail = text.slice(durable);
+        if (tail && !/^\p{P}/u.test(tail)) return undefined;
+        if (/^[-‐‑'’\p{Pc}][\p{L}\p{M}\p{N}]/u.test(tail) &&
+            /[\p{L}\p{M}\p{N}]$/u.test(raw.slice(0, start))) return undefined;
       } else if (!atBoundary) return undefined;
     }
     if (streamed === raw.length) break;
