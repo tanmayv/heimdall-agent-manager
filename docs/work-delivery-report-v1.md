@@ -256,10 +256,14 @@ The report v1 JSON body is unchanged. The bridge sets the HTTP header
 watermark when it assembles a batch. Retries keep the original watermark.
 Before applying any part of a report for an automatically registered ref, the
 Hub checks that the watermark covers that ref's current membership revision.
-A stale or missing watermark for a managed ref brings a 409 with no report
-writes. The scanner's next inventory poll invalidates the stale batch and
-schedules a fresh scan. Newer unrelated inventory does not invalidate a report.
-Legacy reports without managed refs do not require the header.
+For a revision-bearing report the Hub also checks the directory inventory
+entry, even if no clone or ref has been recorded at the current path. This
+prevents a delayed report from a former checkout from creating or updating
+evidence at the new one. A stale watermark (or a missing watermark for a
+managed ref) brings a 409 with no report writes. The scanner's next inventory
+poll invalidates the stale batch and schedules a fresh scan. Newer unrelated
+inventory does not invalidate a report. Legacy reports without managed refs
+do not require the header and cannot carry directory-binding proof.
 
 Work-claim release history uses the released claim ID so distinct releases
 remain distinct at the same clock time.

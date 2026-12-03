@@ -38,7 +38,7 @@ WD_Tracked :: struct {
 
 WD_Directory :: struct {
 	id,path,destination,kind:string,
-	seen: i64,
+	seen, inventory_revision: i64,
 	refs: map[WD_Key]^WD_Tracked,
 	reporter: WD_Reporter,
 	identity: domain.Work_Repo_Identity,
@@ -204,9 +204,10 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 				d.id=strings.clone(item.directory_id)
 				e.dirs[d.id]=d
 			}
-			// A directory identity is local to the currently assigned path, but
-			// a return to the same path can revive its retained refs.
-			if d.path!=item.path || d.kind!=item.vcs_kind || (item.destination_ref!="" && d.destination!=item.destination_ref) {
+			// An unseen move away and back can preserve the path string, but
+			// not the binding revision. Never re-stamp those observations.
+			if d.inventory_revision!=item.revision || d.path!=item.path || d.kind!=item.vcs_kind ||
+			   (item.destination_ref!="" && d.destination!=item.destination_ref) {
 				if d.path!=item.path {
 					wd_release_fetch(e,d)
 					d.source_known=false
@@ -219,7 +220,7 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 				wd_string_update(&d.kind,item.vcs_kind)
 				d.needs_scan,d.all_refs,d.rebuild_watch=true,true,true
 			}
-			d.seen=e.sequence
+			d.seen,d.inventory_revision=e.sequence,item.revision
 			continue
 		}
 		if d==nil do continue

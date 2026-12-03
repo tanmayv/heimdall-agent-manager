@@ -213,6 +213,7 @@ test_wd_CX_H6_H7_H8_H12_batch_delta_recount_and_zero_replay_writes :: proc(t: ^t
 	testing.expect_value(t,wd_changes(f.conn.db)-before,i64(0))
 
 	testing.expect(t,exec(&f.conn,"UPDATE chain_work_rollup SET pending_tasks=1 WHERE chain_id='chain_a'"))
+	wd_explain(t,&f,WD_DIRECTORY,"SEARCH k USING",true)
 	wd_explain(t,&f,WD_VALIDATE_SCOPE,"SEARCH k USING INDEX wd_inventory_live_ref",true)
 	wd_explain(t,&f,WD_RECOUNT,"idx_task_work_state_chain")
 	trace: WD_Trace
@@ -1110,6 +1111,55 @@ test_wd_same_base_reopen_rejects_in_flight_landed_report :: proc(t: ^testing.T) 
 	testing.expect_value(t,task.task.refs[0].head_sha,WD_HEAD_C)
 	testing.expect_value(t,task.task.refs[0].bucket,"uncommitted")
 	testing.expect_value(t,task.task.bucket,"uncommitted")
+	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT landed FROM chain_work_rollup"),i64(0))
+}
+
+@(test)
+test_wd_directory_move_fences_in_flight_report_before_clone_or_ref_exists :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	row := wd_work()
+	row.bucket="not_landed"
+	wd_apply_ok(t,&f,wd_sample({row}))
+	view,_,read_err := wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=10})
+	if !testing.expect(t,read_err.code==.None,read_err.message) do return
+	stale_row := row
+	stale_row.bucket,stale_row.head_sha="landed",WD_HEAD_B
+	stale := wd_sample({stale_row})
+	stale.inventory_revision=view.inventory_revision
+	stale.origin_tip=domain.Work_Origin_Tip{WD_HEAD_B,"2026-12-03T17:00:00Z"}
+
+	if !testing.expect(t,exec(&f.conn,`UPDATE task_chain_directories SET path='/repo-b' WHERE directory_id='dir_a'`)) do return
+	current,_,current_err := wd_inventory(&f.conn,"alice","bridge_a",{since=stale.inventory_revision,limit=10})
+	if !testing.expect(t,current_err.code==.None && len(current.items)==2,current_err.message) do return
+	// The scanner at A has not seen the binding change or its ref tombstone.
+	// Reject it both before and after a fresh B heartbeat creates the clone.
+	for phase in 0..<2 {
+		testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM vcs_clones"),i64(phase+1))
+		before := wd_changes(f.conn.db)
+		err := delivery.apply_report(&f.service,f.bridge,stale)
+		testing.expect_value(t,err.code,domain.Error_Code.Conflict)
+		testing.expect_value(t,wd_changes(f.conn.db),before)
+		if phase==0 {
+			heartbeat := wd_sample()
+			heartbeat.kind="heartbeat"
+			heartbeat.inventory_revision=current.inventory_revision
+			wd_apply_ok(t,&f,heartbeat)
+		}
+	}
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM vcs_origin_tips"),i64(0))
+	fresh_row := row
+	fresh_row.bucket,fresh_row.head_sha="uncommitted",WD_HEAD_C
+	fresh := wd_sample({fresh_row})
+	fresh.inventory_revision=current.inventory_revision
+	wd_apply_ok(t,&f,fresh)
+	testing.expect_value(t,wd_scalar(&f,`SELECT count(*) FROM task_work_refs w JOIN vcs_clones c USING(clone_id)
+		WHERE c.path='/repo-b' AND w.head_sha='` + WD_HEAD_C + `' AND w.bucket=5`),i64(1))
+	testing.expect_value(t,wd_scalar(&f,`SELECT count(*) FROM task_work_refs w JOIN vcs_clones c USING(clone_id)
+		WHERE c.path='/repo' AND w.head_sha='` + WD_HEAD_A + `' AND w.bucket=3`),i64(1))
 	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup"),i64(1))
 	testing.expect_value(t,wd_scalar(&f,"SELECT landed FROM chain_work_rollup"),i64(0))
 }

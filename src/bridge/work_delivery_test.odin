@@ -1174,3 +1174,31 @@ test_wd_inventory_new_lifetime_discards_old_report_even_at_same_base :: proc(t: 
 	testing.expect_value(t,d.reporter.pending.kind,"")
 	testing.expect(t,d.reporter.want_full)
 }
+
+@(test)
+test_wd_directory_rebind_discards_pending_even_when_path_is_unchanged :: proc(t: ^testing.T) {
+	e := WD_Engine{dirs=make(map[string]^WD_Directory),fetches=make(map[string]^WD_Fetch)}
+	defer wd_engine_destroy(&e)
+	items := [?]domain.Work_Inventory_Item{
+		{directory_id="d",path="/fixture",destination_ref="main",vcs_kind="git",revision=2},
+		{directory_id="d",task_id="t",branch="ticket",bucket="unknown",revision=3},
+	}
+	wd_inventory_apply(&e,items[:],true)
+	d := e.dirs["d"]
+	ref := d.refs[WD_Key{"t","ticket"}]
+	if !testing.expect(t,ref!=nil) do return
+	row := domain.Work_Observation{task_id="t",branch="ticket",bucket="landed"}
+	ref.observation=wd_clone_observation(row)
+	fail_post :: proc(_: rawptr, _: domain.Work_Report) -> bool { return false }
+	header := domain.Work_Report{version=1,directory_id="d",destination_ref="main",inventory_revision=3}
+	testing.expect(t,!wd_report_tick(&d.reporter,header,{row},1000,fail_post,nil))
+	testing.expect_value(t,len(d.reporter.pending.rows),1)
+
+	// A rapid move away and back can surface only the latest key revision.
+	items[0].revision=8
+	wd_inventory_apply(&e,items[:],false)
+	testing.expect_value(t,d.path,"/fixture")
+	testing.expect_value(t,d.reporter.pending.kind,"")
+	testing.expect_value(t,ref.observation.bucket,"")
+	testing.expect(t,d.needs_scan && d.all_refs && d.reporter.want_full)
+}

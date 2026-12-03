@@ -46,9 +46,11 @@ wd_column :: proc(stmt: sqlite3_stmt, index: int) -> string {
 
 WD_DIRECTORY :: `
 SELECT d.chain_id, d.path, d.destination_ref, coalesce(c.clone_id,0),
-       coalesce(r.repo_key,''), coalesce(r.provider,'')
+       coalesce(r.repo_key,''), coalesce(r.provider,''), coalesce(k.revision,0)
 FROM task_chain_directories d
 JOIN task_chains ch ON ch.chain_id=d.chain_id AND ch.owner_user_id=d.owner_user_id
+LEFT JOIN wd_inventory_keys k ON k.owner=d.owner_user_id AND k.bridge=d.bridge_id
+  AND k.directory=d.directory_id AND k.task='' AND k.branch='' AND k.removed=0
 LEFT JOIN vcs_clones c ON c.bridge_id=d.bridge_id AND c.path=d.path
 LEFT JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=d.owner_user_id
 WHERE d.directory_id=? AND d.owner_user_id=? AND d.bridge_id=?
@@ -214,7 +216,13 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 	clone := sqlite3_column_int64(stmt,3)
 	stored_key := wd_column(stmt,4)
 	stored_provider := wd_column(stmt,5)
+	binding_revision := sqlite3_column_int64(stmt,6)
 	sqlite3_finalize(stmt)
+	// Fence the directory itself even when this checkout has not reported
+	// anything or the affected ref is absent at the new path.
+	if r.inventory_revision > 0 && r.inventory_revision < binding_revision {
+		return domain.domain_error(.Conflict, "work delivery report predates the current directory binding")
+	}
 	key := r.repo.remote_url_norm if r.repo.remote_url_norm != "" else r.repo.root_sha
 	if (destination != "" && destination != r.destination_ref) || (clone != 0 && (stored_key != key || stored_provider != r.repo.provider)) {
 		return domain.domain_error(.Conflict, "work delivery repo or destination differs from the configured directory")
