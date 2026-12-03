@@ -54,12 +54,20 @@ LEFT JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=d.owner_user_id
 WHERE d.directory_id=? AND d.owner_user_id=? AND d.bridge_id=?
 `
 
+// A report is validated before it can write anything. Use the current
+// managed ref's membership key, not the bridge-wide watermark, so unrelated
+// inventory changes do not invalidate a pending batch.
 WD_VALIDATE_SCOPE :: `
-SELECT 1 FROM json_each(?1) j
+SELECT CASE WHEN w.directory_id=?5 AND w.creation_id<>'' AND coalesce(k.revision>?6,1)
+       THEN 2 ELSE 1 END
+FROM json_each(?1) j
 LEFT JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
 LEFT JOIN task_work_refs w ON w.task_id=t.task_id AND w.clone_id=?4 AND w.branch=j.value->>'branch'
+LEFT JOIN wd_inventory_keys k ON w.creation_id<>'' AND k.owner=?2 AND k.bridge=?7
+  AND k.directory=?5 AND k.task=w.task_id AND k.branch=w.branch AND k.clone=w.clone_id AND k.removed=0
 WHERE t.task_id IS NULL OR (w.directory_id IS NOT NULL AND w.directory_id<>?5)
- OR (w.creation_id<>'' AND j.value->>'base_sha'<>'' AND w.base_sha<>j.value->>'base_sha')
+ OR (w.creation_id<>'' AND (coalesce(k.revision>?6,1)
+     OR (j.value->>'base_sha'<>'' AND w.base_sha<>j.value->>'base_sha')))
 LIMIT 1
 `
 
@@ -216,11 +224,13 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 		body, marshal_err := json.marshal(r.rows, allocator=context.temp_allocator)
 		if marshal_err != nil do return wd_error("could not encode work delivery rows")
 		rows = string(body)
-		row_args := [?]WD_Arg{rows,owner,chain,clone,r.directory_id}
+		row_args := [?]WD_Arg{rows,owner,chain,clone,r.directory_id,r.inventory_revision,bridge}
 		check, check_err := wd_prepare(conn, WD_VALIDATE_SCOPE, row_args[:])
 		if check_err.code != .None do return check_err
 		rc = sqlite3_step(check)
+		stale := rc == SQLITE_ROW && sqlite3_column_int64(check,0)==2
 		sqlite3_finalize(check)
+		if stale do return domain.domain_error(.Conflict,"work delivery report predates the current ref inventory")
 		if rc == SQLITE_ROW do return wd_missing()
 		if rc != SQLITE_DONE do return wd_error("could not validate work delivery scope")
 	}

@@ -296,9 +296,11 @@ test_wd_CX_B9_report_only_changes_retry_same_batch_and_reconnect_full :: proc(t:
 			testing.expect_value(f.t,report.kind,"full_snapshot")
 			testing.expect_value(f.t,len(report.rows),2)
 		case 2,3:
+			testing.expect_value(f.t,report.inventory_revision,i64(3))
 			testing.expect_value(f.t,report.kind,"delta")
 			if testing.expect_value(f.t,len(report.rows),1) do testing.expect_value(f.t,report.rows[0].bucket,"unpushed")
 		case 4:
+			testing.expect_value(f.t,report.inventory_revision,i64(8))
 			testing.expect_value(f.t,report.kind,"full_snapshot")
 			testing.expect_value(f.t,len(report.rows),2)
 		case: testing.expect(f.t,false,"unexpected report")
@@ -312,8 +314,10 @@ test_wd_CX_B9_report_only_changes_retry_same_batch_and_reconnect_full :: proc(t:
 	testing.expect(t,wd_report_tick(&r,header,rows[:],1000,post,&trace))
 	testing.expect(t,!wd_report_tick(&r,header,rows[:],3000,post,&trace))
 	rows[0].bucket="unpushed"
+	header.inventory_revision=3
 	testing.expect(t,!wd_report_tick(&r,header,rows[:],3100,post,&trace))
 	rows[0].bucket="uncommitted"
+	header.inventory_revision=8
 	r.want_full=true
 	testing.expect(t,!wd_report_tick(&r,header,rows[:],4000,post,&trace))
 	testing.expect(t,wd_report_tick(&r,header,rows[:],5100,post,&trace))
@@ -451,6 +455,7 @@ test_wd_inventory_driver_paginates_missing_refs_and_reconnects_full :: proc(t: ^
 		s := (^Trace)(user)
 		t := s.fixture.t
 		s.posts+=1
+		testing.expect_value(t,report.inventory_revision,i64(2))
 		testing.expect_value(t,report.kind,"full_snapshot")
 		if testing.expect_value(t,len(report.rows),1) {
 			testing.expect_value(t,report.rows[0].branch,"missing")
@@ -1149,7 +1154,7 @@ test_wd_inventory_new_lifetime_discards_old_report_even_at_same_base :: proc(t: 
 	defer wd_engine_destroy(&e)
 	items := [?]domain.Work_Inventory_Item{
 		{directory_id="d",path="/fixture",destination_ref="main",vcs_kind="git"},
-		{directory_id="d",task_id="task_t",branch="heimdall/task_t",base_sha="same",bucket="landed",creation_id="life1"},
+		{directory_id="d",task_id="task_t",branch="heimdall/task_t",base_sha="same",bucket="landed",creation_id="life1",revision=3},
 	}
 	wd_inventory_apply(&e,items[:],true)
 	d := e.dirs["d"]
@@ -1161,7 +1166,7 @@ test_wd_inventory_new_lifetime_discards_old_report_even_at_same_base :: proc(t: 
 	header := domain.Work_Report{version=1,directory_id="d",destination_ref="main"}
 	testing.expect(t,!wd_report_tick(&d.reporter,header,{row},1000,fail_post,nil))
 	testing.expect(t,len(d.reporter.pending.rows)==1)
-	items[1].creation_id,items[1].bucket="life2","unknown"
+	items[1].creation_id,items[1].bucket,items[1].revision="life2","unknown",8
 	wd_inventory_apply(&e,items[1:],false)
 	testing.expect(t,ref.needs_scan && d.needs_scan)
 	testing.expect_value(t,ref.bucket,"unknown")

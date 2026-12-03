@@ -29,6 +29,7 @@ wd_take_change :: proc(d: ^WD_Debounce, now: i64) -> bool {
 WD_Tracked :: struct {
 	key: WD_Key,
 	base, head, bucket, creation_id: string,
+	inventory_revision: i64,
 	manual, needs_scan, push_rejected: bool,
 	seen: i64,
 	observation: domain.Work_Observation,
@@ -237,9 +238,10 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 			d.refs[r.key]=r
 			r.needs_scan=true
 		}
-		if item.creation_id!="" && item.creation_id!=r.creation_id {
-			// A reopened branch may reuse its name (even its base), but
-			// neither landed evidence nor a pending batch belongs to it.
+		if item.creation_id!=r.creation_id || (item.creation_id!="" && item.revision!=r.inventory_revision) {
+			// Reopen can reuse the same name and base. A retained ref can
+			// also be re-announced after a remap. In either case the old
+			// evidence must not be sent under the new watermark.
 			wd_report_forget(&d.reporter,r.key)
 			wd_delete_observation(r.observation)
 			r.observation={}
@@ -252,7 +254,7 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 		wd_string_update(&r.base,item.base_sha)
 		wd_string_update(&r.head,item.head_sha)
 		wd_string_update(&r.bucket,item.bucket)
-		r.manual,r.seen=item.manual,e.sequence
+		r.manual,r.seen,r.inventory_revision=item.manual,e.sequence,item.revision
 		d.needs_scan=d.needs_scan || r.needs_scan
 	}
 	if !full do return
@@ -479,7 +481,7 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 		for _, r in d.refs {
 			if r.observation.task_id!="" do append(&rows,r.observation)
 		}
-		report := domain.Work_Report{version=1,directory_id=d.id,destination_ref=d.destination,repo=d.identity}
+		report := domain.Work_Report{version=1,directory_id=d.id,destination_ref=d.destination,repo=d.identity,inventory_revision=e.revision}
 		if d.tip.sha!="" do report.origin_tip=d.tip
 		retry := d.reporter.pending.kind!=""
 		_ = wd_report_tick(&d.reporter,report,rows[:],now,e.post,e.user)

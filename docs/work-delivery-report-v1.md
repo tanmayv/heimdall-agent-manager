@@ -246,7 +246,20 @@ has no identified ref, Done does not borrow evidence from an earlier attempt.
 
 Successful merge-back marks the branch lifetime retired before removing the
 checkout. Reopening fetches a fresh base and registers a new creation ID
-against the retired lifetime's ID. The scanner receives the creation ID in
-inventory so it drops the old lifetime's local observations. The report v1
-body is unchanged. Work-claim release history uses the released claim ID so
-distinct releases remain distinct at the same clock time.
+against the retired lifetime's ID. Inventory work refs expose their membership
+`revision` and automatic refs also expose their `creation_id`. On a managed
+ref revision change, the scanner drops the old local observation and any
+pending batch that contains it.
+
+The report v1 JSON body is unchanged. The bridge sets the HTTP header
+`X-Heimdall-Inventory-Revision` to its most recent fully applied inventory
+watermark when it assembles a batch. Retries keep the original watermark.
+Before applying any part of a report for an automatically registered ref, the
+Hub checks that the watermark covers that ref's current membership revision.
+A stale or missing watermark for a managed ref brings a 409 with no report
+writes. The scanner's next inventory poll invalidates the stale batch and
+schedules a fresh scan. Newer unrelated inventory does not invalidate a report.
+Legacy reports without managed refs do not require the header.
+
+Work-claim release history uses the released claim ID so distinct releases
+remain distinct at the same clock time.

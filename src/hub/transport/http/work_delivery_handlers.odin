@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:encoding/base64"
 import contracts "odin_test:contracts"
 import "core:strings"
+import "core:strconv"
 import domain "odin_test:hub/domain"
 import work_delivery "odin_test:hub/service/work_delivery"
 
@@ -14,6 +15,14 @@ work_delivery_report_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	report: domain.Work_Report
 	if json.unmarshal(transmute([]u8)req.body, &report, allocator=context.temp_allocator) != nil {
 		return respond_error(work_delivery.invalid("invalid work delivery report"), req.request_id)
+	}
+	report.inventory_revision = 0
+	if raw := header_value(req.headers, domain.WORK_REPORT_INVENTORY_HEADER); raw != "" {
+		revision, valid := strconv.parse_i64(raw, 10)
+		if !valid || revision < 0 {
+			return respond_error(work_delivery.invalid("invalid work delivery inventory revision"), req.request_id)
+		}
+		report.inventory_revision = revision
 	}
 	if err := work_delivery.apply_report(h.work_delivery, auth, report); err.code != .None {
 		return respond_error(err, req.request_id)

@@ -57,7 +57,7 @@ wd_inventory :: proc(ctx: rawptr, owner, bridge: string, q: domain.Work_Inventor
 		if len(rows)==limit { next=last; break }
 		item := domain.Work_Inventory_Item{
 			directory_id=wd_column(stmt,1),task_id=wd_column(stmt,2),branch=wd_column(stmt,3),
-			removed=sqlite3_column_int64(stmt,4)!=0,
+			removed=sqlite3_column_int64(stmt,4)!=0,revision=sqlite3_column_int64(stmt,0),
 			path=wd_column(stmt,5),destination_ref=wd_column(stmt,6),vcs_kind=wd_column(stmt,7),
 			base_sha=wd_column(stmt,8),head_sha=wd_column(stmt,9),manual=sqlite3_column_int64(stmt,11)!=0,creation_id=wd_column(stmt,12),
 		}

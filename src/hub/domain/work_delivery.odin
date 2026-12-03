@@ -9,7 +9,10 @@ Work_Cause :: enum int {
 	none, conflict, diverged, push_rejected, stale_base, wrong_base,
 }
 
+WORK_REPORT_INVENTORY_HEADER :: "X-Heimdall-Inventory-Revision"
+
 Work_Report :: struct {
+	inventory_revision: i64 `json:"-"`, // transport metadata, not a report v1 field
 	version: int,
 	kind, directory_id, destination_ref: string,
 	repo: Work_Repo_Identity,
@@ -133,6 +136,7 @@ Work_Inventory_Item :: struct {
 	directory_id, path, destination_ref, vcs_kind: string,
 	task_id, branch, base_sha, head_sha, bucket, creation_id: string,
 	manual, removed: bool,
+	revision: i64, // membership revision for this key
 }
 
 Work_Inventory :: struct {

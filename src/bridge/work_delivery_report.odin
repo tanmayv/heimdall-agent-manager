@@ -11,7 +11,7 @@ WD_Key :: struct { task_id, branch: string }
 WD_Post :: #type proc(user: rawptr, report: domain.Work_Report) -> bool
 WD_Inventory_Page :: #type proc(user: rawptr, since: i64, cursor: string) -> (domain.Work_Inventory, bool)
 
-// Buffers the exact unacknowledged body. After a failure this body is retried
+// Buffers the exact unacknowledged body and its inventory watermark. After a failure this body is retried
 // before a later observation is sent, even across a WebSocket reconnect.
 WD_Reporter :: struct {
 	sent: map[WD_Key]domain.Work_Observation,
@@ -138,7 +138,10 @@ wd_inventory_http :: proc(_: rawptr, since: i64, cursor: string) -> (domain.Work
 wd_report_http :: proc(_: rawptr, report: domain.Work_Report) -> bool {
 	token, _ := bridge_credential_peek(context.temp_allocator)
 	if token=="" do return false
-	headers := [?]httpc.Header{httpc.bearer(token)}
+	headers := [?]httpc.Header{
+		httpc.bearer(token),
+		{domain.WORK_REPORT_INVENTORY_HEADER,fmt.tprintf("%d",report.inventory_revision)},
+	}
 	response, err := bridge_hub_http_send({
 		method=.POST,url=bridge_hub_url(),path={"api","v1","bridges","work-delivery","report"},
 		headers=headers[:],body=httpc.json_body(report),timeout_ms=10_000,

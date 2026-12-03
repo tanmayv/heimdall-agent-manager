@@ -106,7 +106,7 @@ wd_explain :: proc(t: ^testing.T,f: ^WD_Fixture,sql: cstring,expected: string,re
 	}
 	plan := strings.to_string(b)
 	testing.expectf(t,strings.contains(plan,expected),"expected %q in %s",expected,plan)
-	for hot in ([]string{"SCAN task_work_refs","SCAN chain_work_rollup","SCAN tasks","SCAN t\n","SCAN w\n","SCAN r\n"}) {
+	for hot in ([]string{"SCAN task_work_refs","SCAN chain_work_rollup","SCAN tasks","SCAN t\n","SCAN w\n","SCAN r\n","SCAN wd_inventory_keys","SCAN k\n"}) {
 		testing.expectf(t,!strings.contains(plan,hot),"hot table scan: %s",plan)
 	}
 	if reject_temp do testing.expectf(t,!strings.contains(plan,"TEMP B-TREE"),"temporary sort: %s",plan)
@@ -213,6 +213,7 @@ test_wd_CX_H6_H7_H8_H12_batch_delta_recount_and_zero_replay_writes :: proc(t: ^t
 	testing.expect_value(t,wd_changes(f.conn.db)-before,i64(0))
 
 	testing.expect(t,exec(&f.conn,"UPDATE chain_work_rollup SET pending_tasks=1 WHERE chain_id='chain_a'"))
+	wd_explain(t,&f,WD_VALIDATE_SCOPE,"SEARCH k USING INDEX wd_inventory_live_ref",true)
 	wd_explain(t,&f,WD_RECOUNT,"idx_task_work_state_chain")
 	trace: WD_Trace
 	wd_trace(f.conn.db,1,wd_test_trace,&trace)
@@ -879,7 +880,11 @@ test_wd_CX_H6_lifecycle_checkpoint_is_one_indexed_statement_per_stage :: proc(t:
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs"),i64(1))
 	row:=wd_work()
 	row.branch=created.branch
-	wd_apply_ok(t,&f,wd_sample({row}))
+	inventory,_,inventory_err:=wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=10})
+	if !testing.expect(t,inventory_err.code==.None,inventory_err.message) do return
+	report:=wd_sample({row})
+	report.inventory_revision=inventory.inventory_revision
+	wd_apply_ok(t,&f,report)
 	testing.expect_value(t,wd_scalar(&f,"SELECT flags FROM task_work_refs"),i64(0))
 	testing.expect_value(t,wd_scalar(&f,"SELECT base_source FROM task_work_refs"),i64(2))
 	wd_explain(t,&f,WD_CHECKPOINT_EXACT,"SEARCH w USING PRIMARY KEY")
@@ -1015,10 +1020,12 @@ test_wd_reopen_replaces_only_the_predecessor_creation_and_revives_inventory :: p
 	if !testing.expect(t,err.code==.None,err.message) do return
 	landed := wd_work()
 	landed.branch,landed.base_sha,landed.bucket=old.branch,old.base_sha,"landed"
-	wd_apply_ok(t,&f,wd_sample({landed}))
 	view, _, read_err := wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=10})
 	testing.expect(t,read_err.code==.None,read_err.message)
 	high := view.inventory_revision
+	landed_report := wd_sample({landed})
+	landed_report.inventory_revision=high
+	wd_apply_ok(t,&f,landed_report)
 
 	fresh := old
 	fresh.creation_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -1038,10 +1045,73 @@ test_wd_reopen_replaces_only_the_predecessor_creation_and_revives_inventory :: p
 	testing.expect(t,err.code==.None,err.message)
 	err=delivery.register_created(&f.service,f.bridge,"task_0000",old)
 	testing.expect_value(t,err.code,domain.Error_Code.Conflict)
-	err=delivery.apply_report(&f.service,f.bridge,wd_sample({landed}))
-	testing.expect(t,err.code!=.None,"an old-base scanner batch cannot overwrite the reopened ref")
+	landed_report.inventory_revision=high
+	err=delivery.apply_report(&f.service,f.bridge,landed_report)
+	testing.expect(t,err.code!=.None,"an incorrect base is rejected even with the current watermark")
 	view,_,read_err=wd_inventory(&f.conn,"alice","bridge_a",{since=high,limit=10})
 	testing.expect(t,read_err.code==.None && view.inventory_revision==high && len(view.items)==0,read_err.message)
+}
+
+@(test)
+test_wd_same_base_reopen_rejects_in_flight_landed_report :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	old := domain.Work_Registration{
+		directory_id="dir_a",branch="heimdall/task_0000",base_sha=WD_HEAD_A,base_source="origin_fetched",
+		destination_ref="origin/main",repo=wd_sample().repo,creation_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+	err := delivery.register_created(&f.service,f.bridge,"task_0000",old)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	view,_,read_err := wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=10})
+	if !testing.expect(t,read_err.code==.None,read_err.message) do return
+	old_row := domain.Work_Observation{task_id="task_0000",branch=old.branch,base_sha=old.base_sha,head_sha=WD_HEAD_B,bucket="landed"}
+	stale := wd_sample({old_row})
+	stale.inventory_revision=view.inventory_revision
+	// The original report really lands the task before the branch is recreated.
+	wd_apply_ok(t,&f,stale)
+	testing.expect_value(t,wd_scalar(&f,"SELECT landed FROM chain_work_rollup"),i64(1))
+
+	fresh := old
+	fresh.creation_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	fresh.previous_creation_id=old.creation_id
+	err=delivery.register_created(&f.service,f.bridge,"task_0000",fresh)
+	if !testing.expect(t,err.code==.None,err.message) do return
+
+	// The old scanner retries before it has read the new inventory. Even a
+	// mixed batch must not persist head, origin, rollup, or integration events.
+	other := wd_work()
+	other.branch,other.bucket,other.cause,other.dest_sha="sibling","needs_integration","conflict",WD_HEAD_C
+	stale.rows={old_row,other}
+	stale.origin_tip=domain.Work_Origin_Tip{WD_HEAD_B,"2026-12-03T17:00:00Z"}
+	before := wd_changes(f.conn.db)
+	err=delivery.apply_report(&f.service,f.bridge,stale)
+	testing.expect_value(t,err.code,domain.Error_Code.Conflict)
+	testing.expect_value(t,wd_changes(f.conn.db),before)
+	task,_,task_err := wd_task_delivery(&f.conn,"alice","task_0000",{limit=10})
+	if !testing.expect(t,task_err.code==.None && len(task.task.refs)==1,task_err.message) do return
+	testing.expect_value(t,task.task.refs[0].head_sha,WD_HEAD_A)
+	testing.expect_value(t,task.task.bucket,"unknown")
+	testing.expect_value(t,wd_scalar(&f,"SELECT landed FROM chain_work_rollup"),i64(0))
+
+	view,_,read_err=wd_inventory(&f.conn,"alice","bridge_a",{since=stale.inventory_revision,limit=10})
+	if !testing.expect(t,read_err.code==.None && len(view.items)==1,read_err.message) do return
+	testing.expect_value(t,view.items[0].creation_id,fresh.creation_id)
+	scanned := old_row
+	scanned.head_sha,scanned.bucket=WD_HEAD_C,"uncommitted"
+	current := wd_sample({scanned})
+	current.inventory_revision=view.inventory_revision
+	// An unrelated inventory write must not invalidate a current batch.
+	other.bucket,other.cause,other.dest_sha="unknown","",""
+	wd_apply_ok(t,&f,wd_sample({other}))
+	wd_apply_ok(t,&f,current)
+	task,_,task_err=wd_task_delivery(&f.conn,"alice","task_0000",{limit=10})
+	if !testing.expect(t,task_err.code==.None && len(task.task.refs)==2,task_err.message) do return
+	testing.expect_value(t,task.task.refs[0].head_sha,WD_HEAD_C)
+	testing.expect_value(t,task.task.refs[0].bucket,"uncommitted")
+	testing.expect_value(t,task.task.bucket,"uncommitted")
+	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT landed FROM chain_work_rollup"),i64(0))
 }
 
 @(test)

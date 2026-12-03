@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
+import contracts "odin_test:contracts"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import work_delivery "odin_test:hub/service/work_delivery"
@@ -173,6 +174,30 @@ test_wd_http_created_ref_requires_the_bridge_and_keeps_provenance :: proc(t: ^te
 	req=wire_cookie_request(f,"POST",endpoint,retry)
 	req.headers=f.agent_headers[:1]
 	xc_expect(t,work_delivery_created_handler(&bh,req),200)
+	inventory,_,err_read:=svc.reads.inventory(svc.reads.ctx,string(f.owner),f.bridge_pin,{since=-1,limit=10})
+	if !testing.expect(t,err_read.code==.None && inventory.inventory_revision>0,err_read.message) do return
+	report := domain.Work_Report{
+		version=1,kind="delta",directory_id="dir_wd",destination_ref="origin/main",
+		repo={remote_url_norm="https://example.org/repo",provider="git"},
+		rows={{task_id="task_wd",branch="heimdall/task_wd",head_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",bucket="uncommitted"}},
+		inventory_revision=inventory.inventory_revision,
+	}
+	encoded,marshal_err := json.marshal(report,allocator=context.temp_allocator)
+	if !testing.expect(t,marshal_err==nil) do return
+	report_body := string(encoded)
+	testing.expect(t,!strings.contains(report_body,"inventory_revision"),report_body)
+	req=wire_cookie_request(f,"POST","/api/v1/bridges/work-delivery/report",report_body)
+	req.headers=f.agent_headers[:1]
+	xc_expect(t,work_delivery_report_handler(&bh,req),409)
+	copied_body := fmt.tprintf(`{{"inventory_revision":%d,%s`,inventory.inventory_revision,report_body[1:])
+	req.body=copied_body
+	xc_expect(t,work_delivery_report_handler(&bh,req),409)
+	req.body=report_body
+	headers := [?]contracts.HTTP_Header{req.headers[0],{domain.WORK_REPORT_INVENTORY_HEADER,"not-a-number"}}
+	req.headers=headers[:]
+	xc_expect(t,work_delivery_report_handler(&bh,req),400)
+	headers[1].value=fmt.tprintf("%d",inventory.inventory_revision)
+	xc_expect(t,work_delivery_report_handler(&bh,req),200)
 	read:=work_delivery_task_handler(&f.th,wire_cookie_request(f,"GET","/api/v1/tasks/task_wd/delivery",""))
 	xc_expect(t,read,200)
 	testing.expect(t,strings.contains(read.body,`"base_source":"origin_fetched"`),read.body)
