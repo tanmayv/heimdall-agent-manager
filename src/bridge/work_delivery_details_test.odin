@@ -137,17 +137,122 @@ test_wd_details_compatibility_scan_defers_fifth_call :: proc(t: ^testing.T) {
 		testing.expect_value(t,row.cause,"stale_base")
 		testing.expect_value(t,f.calls,4)
 		if mode==0 {
-			testing.expect(t,!cold.diffstat_pending)
+			testing.expect(t,cold.diffstat_retry==.none)
 			testing.expect_value(t,cold.diffstat,Maybe(domain.Work_Detail_Diffstat)(domain.Work_Detail_Diffstat{2,3,0,false}))
 		} else {
-			testing.expect(t,cold.diffstat_pending)
+			testing.expect(t,cold.diffstat_retry==.budget)
 			testing.expect_value(t,cold.diffstat,nil)
 		}
 		f.calls=0
 		after, warm := wd_scan_ref(g,sql,&repo,item,false,false)
 		testing.expect_value(t,after,row)
 		testing.expect_value(t,f.calls,0 if mode==0 else 1)
-		testing.expect(t,!warm.diffstat_pending)
+		testing.expect(t,warm.diffstat_retry==.none)
 		testing.expect_value(t,warm.diffstat,Maybe(domain.Work_Detail_Diffstat)(domain.Work_Detail_Diffstat{2,3,0,false}))
 	}
+}
+
+@(test)
+test_wd_details_orphans_unavailable_until_verified :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	cache: WD_Details_Cache
+	defer delete(cache.dirs)
+	post :: proc(_: rawptr, _: domain.Work_Report) -> bool { return true }
+	e := wd_fixture_inventory_engine(&f,post,nil)
+	e.details=&cache
+	defer wd_engine_destroy(&e)
+	items := [?]domain.Work_Inventory_Item{{directory_id="dir",path=f.path,destination_ref="missing",vcs_kind="git"}}
+	cmd := WD_Details_Command{command_id="test",directory_id="dir",root=f.path,orphans=true}
+	read :: proc(t: ^testing.T, f: ^WD_Fixture, cache: ^WD_Details_Cache, cmd: WD_Details_Command) -> domain.Work_Detail_Cache_Reply {
+		prior := f.calls
+		reply: domain.Work_Detail_Cache_Reply
+		testing.expect(t,json.unmarshal_string(wd_details_reply(cache,cmd),&reply,allocator=context.temp_allocator)==nil)
+		testing.expect_value(t,f.calls,prior)
+		return reply
+	}
+	wd_inventory_apply(&e,items[:],true)
+	stamp :: 1_799_990_000_000
+	wd_engine_tick(&e,1000,stamp)
+	missing := read(t,&f,&cache,cmd)
+	testing.expect_value(t,missing.status,"unavailable")
+	testing.expect_value(t,missing.unavailable_reason,Maybe(string)("not_cached"))
+	testing.expect_value(t,missing.as_of,nil)
+
+	items[0].destination_ref="main"
+	wd_inventory_apply(&e,items[:],true)
+	wd_engine_tick(&e,2000,stamp+1000)
+	verified := read(t,&f,&cache,cmd)
+	testing.expect_value(t,verified.status,"ok")
+	testing.expect_value(t,verified.as_of,Maybe(string)(wd_detail_stamp(stamp+1000)))
+	testing.expect_value(t,len(verified.orphans),0)
+
+	_ = wd_fixture_history(&f,base,"good-orphan",1)
+	f.fail_compare_head=wd_fixture_history(&f,base,"failed-orphan",2)
+	d := e.dirs["dir"]
+	d.needs_scan,d.scan_orphans=true,true
+	wd_engine_tick(&e,3000,stamp+2000)
+	incomplete := read(t,&f,&cache,cmd)
+	testing.expect_value(t,incomplete.status,"unavailable")
+	testing.expect_value(t,incomplete.unavailable_reason,Maybe(string)("not_cached"))
+	testing.expect_value(t,incomplete.as_of,nil)
+	testing.expect_value(t,len(incomplete.orphans),0)
+
+	f.fail_compare_head=""
+	wd_engine_tick(&e,3000+WD_INVENTORY_POLL_MS,stamp+2000+WD_INVENTORY_POLL_MS)
+	recovered := read(t,&f,&cache,cmd)
+	testing.expect_value(t,recovered.status,"ok")
+	testing.expect_value(t,len(recovered.orphans),2)
+}
+
+@(test)
+test_wd_details_diffstat_execution_failure_retries_same_pair :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","HEAD")
+	head := wd_fixture_history(&f,base,"topic",1)
+	cache: WD_Details_Cache
+	defer delete(cache.dirs)
+	post :: proc(_: rawptr, _: domain.Work_Report) -> bool { return true }
+	e := wd_fixture_inventory_engine(&f,post,nil)
+	e.details=&cache
+	defer wd_engine_destroy(&e)
+	items := [?]domain.Work_Inventory_Item{
+		{directory_id="dir",path=f.path,destination_ref="main",vcs_kind="git"},
+		{directory_id="dir",task_id="task",branch="topic",base_sha=base},
+	}
+	wd_inventory_apply(&e,items[:],true)
+	stamp :: 1_799_990_000_000
+	f.fail_diff_once=true
+	wd_engine_tick(&e,1000,stamp)
+	testing.expect_value(t,f.diffstat_calls,1)
+	d := e.dirs["dir"]
+	testing.expect_value(t,d.detail_retry_at,i64(1000+WD_INVENTORY_POLL_MS))
+	stmt := wd_cache_stmt(e.cache,"SELECT count(*) FROM wd_diffstats")
+	if !testing.expect(t,stmt!=nil) do return
+	testing.expect_value(t,sqlite3_step(stmt),TASK_CHAIN_SEARCH_SQLITE_ROW)
+	testing.expect_value(t,sqlite3_column_int64(stmt,0),i64(0))
+	_=sqlite3_finalize(stmt)
+	cmd := WD_Details_Command{command_id="test",directory_id="dir",root=f.path,task_id="task"}
+	f.calls=0
+	before: domain.Work_Detail_Cache_Reply
+	if !testing.expect(t,json.unmarshal_string(wd_details_reply(&cache,cmd),&before,allocator=context.temp_allocator)==nil && len(before.refs)==1) do return
+	testing.expect_value(t,before.refs[0].head_sha,head)
+	testing.expect_value(t,before.refs[0].diffstat,nil)
+	testing.expect_value(t,f.calls,0)
+
+	wd_engine_tick(&e,2000,stamp+1000)
+	testing.expect_value(t,f.diffstat_calls,1)
+	wd_engine_tick(&e,1000+WD_INVENTORY_POLL_MS,stamp+WD_INVENTORY_POLL_MS)
+	testing.expect_value(t,f.diffstat_calls,2)
+	testing.expect_value(t,d.detail_retry_at,i64(0))
+	f.calls=0
+	after: domain.Work_Detail_Cache_Reply
+	if !testing.expect(t,json.unmarshal_string(wd_details_reply(&cache,cmd),&after,allocator=context.temp_allocator)==nil && len(after.refs)==1) do return
+	testing.expect_value(t,after.refs[0].head_sha,head)
+	testing.expect_value(t,after.refs[0].diffstat,Maybe(domain.Work_Detail_Diffstat)(domain.Work_Detail_Diffstat{1,1,0,false}))
+	testing.expect_value(t,f.calls,0)
 }

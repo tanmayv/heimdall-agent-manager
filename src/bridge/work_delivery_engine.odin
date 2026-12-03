@@ -30,7 +30,7 @@ WD_Tracked :: struct {
 	key: WD_Key,
 	base, head, bucket: string,
 	manual, needs_scan, push_rejected: bool,
-	seen, detail_at: i64,
+	seen, detail_at, detail_retry_at: i64,
 	observation: domain.Work_Observation,
 	diagnostic: WD_Diagnostic,
 }
@@ -48,7 +48,7 @@ WD_Directory :: struct {
 	fetch: ^WD_Fetch,
 	last_fetch, last_fetch_attempt: i64,
 	orphans: []WD_Orphan,
-	orphan_detail_at: i64,
+	orphan_detail_at, orphan_retry_at, detail_retry_at: i64,
 	debounce: WD_Debounce,
 	watch: WD_Watch,
 	needs_scan, all_refs, scan_orphans, rebuild_watch, report_dirty: bool,
@@ -75,7 +75,7 @@ wd_orphans_clear :: proc(d: ^WD_Directory) {
 	}
 	delete(d.orphans)
 	d.orphans=nil
-	d.orphan_detail_at=0
+	d.orphan_detail_at,d.orphan_retry_at=0,0
 }
 
 wd_reset_identity :: proc(d: ^WD_Directory) {
@@ -136,12 +136,13 @@ wd_clear_delivery_observations :: proc(d: ^WD_Directory, new_identity := false) 
 		wd_delete_observation(r.observation)
 		r.observation={}
 		r.diagnostic={}
-		r.detail_at=0
+		r.detail_at,r.detail_retry_at=0,0
 		if new_identity {
 			wd_string_update(&r.head,"")
 			wd_string_update(&r.bucket,"")
 		}
 	}
+	d.detail_retry_at=0
 	last_attempt := d.reporter.last_attempt
 	wd_report_destroy(&d.reporter)
 	d.reporter.last_attempt=last_attempt
@@ -287,6 +288,19 @@ wd_inventory_load :: proc(e: ^WD_Engine, full: bool) -> bool {
 	return true
 }
 
+wd_retry_diffstat_at :: proc(retry: WD_Diffstat_Retry, now: i64) -> i64 {
+	switch retry {
+	case .budget: return now+WD_DEBOUNCE_MS
+	case .transient: return now+WD_INVENTORY_POLL_MS
+	case .none: return 0
+	}
+	return 0
+}
+
+wd_note_detail_retry :: proc(d: ^WD_Directory, retry_at: i64) {
+	if retry_at!=0 && (d.detail_retry_at==0 || retry_at<d.detail_retry_at) do d.detail_retry_at=retry_at
+}
+
 wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origin: WD_Origin, utc_ms: i64 = 0) {
 	f := d.fetch
 	use_remote := d.origin_verified && f!=nil
@@ -319,11 +333,29 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 			d.rebuild_watch=false
 		}
 	}
-	stats_pending := false
+	d.detail_retry_at=0
 	for _, r in d.refs {
-		if !d.all_refs && !r.needs_scan do continue
+		retry_due := r.detail_retry_at!=0 && now>=r.detail_retry_at
+		if r.bucket=="landed" || r.observation.bucket=="landed" {
+			// Complete pending stats for the last observation without reviving
+			// delivery tracking or updating the other historical diagnostics.
+			if retry_due {
+				old := r.observation
+				if observe && wd_sha(old.head_sha) && wd_sha(old.dest_sha) {
+					ref := strings.concatenate({"refs/heads/",strings.trim_prefix(r.key.branch,"refs/heads/")},context.temp_allocator)
+					slot := wd_ref_slot(d.id,ref,"dest",repo.cache_scope)
+					r.diagnostic.diffstat,r.diagnostic.diffstat_retry=wd_diffstat(e.git,e.cache,slot,repo.path,old.head_sha,old.dest_sha,true)
+					r.detail_retry_at=wd_retry_diffstat_at(r.diagnostic.diffstat_retry,now)
+				} else do r.detail_retry_at=now+WD_INVENTORY_POLL_MS
+			}
+			wd_note_detail_retry(d,r.detail_retry_at)
+			continue
+		}
+		if !d.all_refs && !r.needs_scan && !retry_due {
+			wd_note_detail_retry(d,r.detail_retry_at)
+			continue
+		}
 		r.needs_scan=false
-		if r.bucket=="landed" || r.observation.bucket=="landed" do continue
 		item := domain.Work_Inventory_Item{directory_id=d.id,task_id=r.key.task_id,branch=r.key.branch,base_sha=r.base}
 		fetch_failed := d.fetch!=nil && d.fetch.failed
 		row := domain.Work_Observation{task_id=item.task_id,branch=item.branch,base_sha=item.base_sha,bucket="unknown",stale_base_possible=fetch_failed}
@@ -344,8 +376,8 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 			d.report_dirty=true
 		}
 		r.diagnostic=diag
-		r.needs_scan=diag.diffstat_pending && e.cache.db!=nil
-		stats_pending=stats_pending || r.needs_scan
+		r.detail_retry_at=wd_retry_diffstat_at(diag.diffstat_retry,now)
+		wd_note_detail_retry(d,r.detail_retry_at)
 		r.detail_at=utc_ms if ok && row.head_sha!="" else 0
 	}
 	if observe && (d.all_refs || d.scan_orphans) {
@@ -354,24 +386,31 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 		for key, r in d.refs {
 			ref := strings.concatenate({"refs/heads/",strings.trim_prefix(key.branch,"refs/heads/")},context.temp_allocator)
 			claimed[ref]=true
-			if r.bucket!="landed" && r.observation.bucket!="landed" && ref in repo.refs {
+			if (r.detail_retry_at!=0 || (r.bucket!="landed" && r.observation.bucket!="landed")) && ref in repo.refs {
 				for role in ([]string{"dest","local","base"}) do slots[wd_ref_slot(d.id,ref,role,repo.cache_scope)]=true
 			}
 		}
-		orphans := wd_scan_orphans(e.git,e.cache,d.id,&repo,claimed,&slots)
+		orphans, complete := wd_scan_orphans(e.git,e.cache,d.id,&repo,claimed,&slots)
 		wd_orphans_clear(d)
-		d.orphan_detail_at=utc_ms
-		d.orphans=make([]WD_Orphan,len(orphans))
-		for orphan, i in orphans {
-			d.orphans[i]=orphan
-			d.orphans[i].tree.path=strings.clone(orphan.tree.path)
-			d.orphans[i].tree.branch=strings.clone(orphan.tree.branch)
-			d.orphans[i].tree.sha=strings.clone(orphan.tree.sha)
-			d.orphans[i].possible_task=strings.clone(orphan.possible_task)
+		if complete {
+			d.orphan_detail_at=utc_ms
+			d.orphans=make([]WD_Orphan,len(orphans))
+			for orphan, i in orphans {
+				d.orphans[i]=orphan
+				d.orphans[i].tree.path=strings.clone(orphan.tree.path)
+				d.orphans[i].tree.branch=strings.clone(orphan.tree.branch)
+				d.orphans[i].tree.sha=strings.clone(orphan.tree.sha)
+				d.orphans[i].possible_task=strings.clone(orphan.possible_task)
+			}
+		} else if repo.identity.provider=="git" {
+			// An empty or partial failed scan is not a verified empty inventory.
+			d.orphan_retry_at=now+WD_INVENTORY_POLL_MS
 		}
 		wd_cache_prune(e.cache,d.id,slots)
+	} else if d.scan_orphans && d.orphan_retry_at!=0 {
+		d.orphan_retry_at=now+WD_INVENTORY_POLL_MS
 	}
-	d.needs_scan,d.all_refs,d.scan_orphans=stats_pending,false,false
+	d.needs_scan,d.all_refs,d.scan_orphans=false,false,false
 	d.debounce.checked=now
 }
 
@@ -453,6 +492,8 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 		}
 		fetch_check := d.fetch!=nil && (d.fetch.attempts!=d.last_fetch_attempt ||
 			(d.identity.provider=="git" && d.identity.remote_url_norm!="" && now>=d.fetch.next))
+		if d.detail_retry_at!=0 && now>=d.detail_retry_at do d.needs_scan=true
+		if d.orphan_retry_at!=0 && now>=d.orphan_retry_at do d.needs_scan,d.scan_orphans=true,true
 		if !d.needs_scan && !fetch_check && !wd_wants_report(d,now) do continue
 		if now<d.source_retry_after do continue
 		origin, valid := wd_refresh_source(e,d,now,utc_ms)

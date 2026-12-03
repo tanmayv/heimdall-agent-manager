@@ -186,14 +186,14 @@ wd_cache_diffstat_get :: proc(cache: WD_Cache, slot, head, dest: string) -> (May
 	if !task_chain_search_bind_text(stmt,1,slot) || !task_chain_search_bind_text(stmt,2,head) ||
 		!task_chain_search_bind_text(stmt,3,dest) || sqlite3_step(stmt)!=TASK_CHAIN_SEARCH_SQLITE_ROW { return nil,false }
 	files, known := wd_cache_int(stmt,0)
-	if !known do return nil,true
+	if !known do return nil,false
 	ins, a_ok := wd_cache_int(stmt,1)
 	del, d_ok := wd_cache_int(stmt,2)
 	if !a_ok || !d_ok || files>domain.WORK_DETAILS_FILE_LIMIT do return nil,false
 	return domain.Work_Detail_Diffstat{files,ins,del,sqlite3_column_int64(stmt,3)!=0},true
 }
 
-wd_cache_diffstat_set :: proc(cache: WD_Cache, slot, head, dest: string, stats: Maybe(domain.Work_Detail_Diffstat)) {
+wd_cache_diffstat_set :: proc(cache: WD_Cache, slot, head, dest: string, stats: domain.Work_Detail_Diffstat) {
 	// Only retain stats for live pair slots so pruning remains O(tracked refs).
 	stmt := wd_cache_stmt(cache,`INSERT OR REPLACE INTO wd_diffstats
 	SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS (SELECT 1 FROM wd_pairs WHERE slot=?1)`)
@@ -201,11 +201,6 @@ wd_cache_diffstat_set :: proc(cache: WD_Cache, slot, head, dest: string, stats: 
 	defer sqlite3_finalize(stmt)
 	if !task_chain_search_bind_text(stmt,1,slot) || !task_chain_search_bind_text(stmt,2,head) ||
 		!task_chain_search_bind_text(stmt,3,dest) { return }
-	files, ins, del: i64
-	truncated: bool
-	if val, valid := stats.?; valid {
-		files,ins,del,truncated=i64(val.files),i64(val.insertions),i64(val.deletions),val.truncated
-	} else do files=-1
-	if sqlite3_bind_int64(stmt,4,files)==0 && sqlite3_bind_int64(stmt,5,ins)==0 &&
-		sqlite3_bind_int64(stmt,6,del)==0 && sqlite3_bind_int(stmt,7,c.int(truncated))==0 { _=sqlite3_step(stmt) }
+	if sqlite3_bind_int64(stmt,4,i64(stats.files))==0 && sqlite3_bind_int64(stmt,5,i64(stats.insertions))==0 &&
+		sqlite3_bind_int64(stmt,6,i64(stats.deletions))==0 && sqlite3_bind_int(stmt,7,c.int(stats.truncated))==0 { _=sqlite3_step(stmt) }
 }

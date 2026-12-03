@@ -33,15 +33,19 @@ wd_diffstat_parse :: proc(output: string) -> Maybe(domain.Work_Detail_Diffstat) 
 	return stats
 }
 
-wd_diffstat :: proc(g: WD_Git, cache: WD_Cache, slot, path, head, dest: string, allow_git: bool) -> (Maybe(domain.Work_Detail_Diffstat), bool) {
-	if head==dest do return domain.Work_Detail_Diffstat{},false
-	if stats, hit := wd_cache_diffstat_get(cache,slot,head,dest); hit do return stats,false
-	if !allow_git do return nil,true
+WD_Diffstat_Retry :: enum { none, budget, transient }
+
+wd_diffstat :: proc(g: WD_Git, cache: WD_Cache, slot, path, head, dest: string, allow_git: bool) -> (Maybe(domain.Work_Detail_Diffstat), WD_Diffstat_Retry) {
+	if head==dest do return domain.Work_Detail_Diffstat{},.none
+	if stats, hit := wd_cache_diffstat_get(cache,slot,head,dest); hit do return stats,.none
+	if !allow_git do return nil,.budget
 	pair := strings.concatenate({dest,"...",head},context.temp_allocator)
 	out, rc := wd_git_call(g,path,{"diff","--numstat","-z","--no-renames","--no-ext-diff","--no-textconv",pair,"--"})
-	stats: Maybe(domain.Work_Detail_Diffstat)
-	if rc==0 do stats=wd_diffstat_parse(out)
-	// Null is a cached observation too (e.g. unrelated histories).
+	// Nonzero exits and incomplete output don't say anything about the
+	// pair. Cache only verified stats and let the background scanner retry.
+	if rc!=0 do return nil,.transient
+	stats, known := wd_diffstat_parse(out).?
+	if !known do return nil,.transient
 	wd_cache_diffstat_set(cache,slot,head,dest,stats)
-	return stats,false
+	return stats,.none
 }

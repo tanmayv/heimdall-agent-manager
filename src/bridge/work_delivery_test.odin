@@ -12,7 +12,8 @@ WD_Fixture :: struct {
 	path, git: string,
 	calls, worktree_calls, refs_calls, fetch_calls, comparison_calls, diffstat_calls: int,
 	last_refspecs: []string,
-	fail_fetch: bool,
+	fail_fetch, fail_diff_once: bool,
+	fail_compare_head: string,
 }
 
 wd_fixture_open :: proc(f: ^WD_Fixture, t: ^testing.T) -> bool {
@@ -49,6 +50,12 @@ wd_fixture_env :: proc(f: ^WD_Fixture) -> []string {
 wd_fixture_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
 	f := (^WD_Fixture)(user)
 	f.calls+=1
+	if len(argv)>3 && argv[3]=="diff" && f.fail_diff_once {
+		f.fail_diff_once=false
+		f.diffstat_calls+=1
+		return "",-1 // the same status returned by the real runner on timeout
+	}
+	if len(argv)>5 && argv[3]=="merge-base" && argv[5]==f.fail_compare_head do return "",-1
 	for arg in argv {
 		switch arg {
 		case "for-each-ref": f.refs_calls+=1
@@ -276,7 +283,8 @@ test_wd_CX_B8_orphan_scan_two_inventory_calls_and_changed_pair_only :: proc(t: ^
 		testing.expect_value(t,f.worktree_calls,1)
 		testing.expect_value(t,f.refs_calls,1)
 		f.calls=0
-		orphans := wd_scan_orphans(g,cache,"dir",&repo,claimed)
+		orphans, complete := wd_scan_orphans(g,cache,"dir",&repo,claimed)
+		testing.expect(t,complete)
 		if testing.expect_value(t,len(orphans),1) do testing.expect_value(t,orphans[0].possible_task,"task_orphan")
 		testing.expect_value(t,f.calls,3 if pass==0 else 0)
 	}

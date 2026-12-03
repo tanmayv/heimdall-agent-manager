@@ -23,7 +23,7 @@ WD_Diagnostic :: struct {
 	counts_known, dirty_known, degraded: bool,
 	evidence: WD_Match,
 	diffstat: Maybe(domain.Work_Detail_Diffstat),
-	diffstat_pending: bool,
+	diffstat_retry: WD_Diffstat_Retry,
 }
 
 wd_normalize_remote :: proc(value: string) -> string {
@@ -279,7 +279,7 @@ wd_scan_ref :: proc(runner: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domai
 	// Compatibility Git can already spend all four calls before stats.
 	// Let the background scanner fill that slot on a warm pass instead
 	// of taking a fifth call now or doing any work on an HTTP read.
-	diag.diffstat,diag.diffstat_pending=wd_diffstat(g,cache,
+	diag.diffstat,diag.diffstat_retry=wd_diffstat(g,cache,
 		wd_ref_slot(item.directory_id,ref,"dest",repo.cache_scope),repo.path,tip.sha,dest,calls-status_calls<4)
 	return row,diag
 }
@@ -361,27 +361,32 @@ WD_Orphan :: struct {
 	possible_task: string,
 	diag: WD_Diagnostic,
 }
-wd_scan_orphans :: proc(g: WD_Git, cache: WD_Cache, dir: string, repo: ^WD_Repo, claimed: map[string]bool, keep: ^map[string]bool = nil) -> []WD_Orphan {
+wd_scan_orphans :: proc(g: WD_Git, cache: WD_Cache, dir: string, repo: ^WD_Repo, claimed: map[string]bool, keep: ^map[string]bool = nil) -> ([]WD_Orphan, bool) {
 	result := make([dynamic]WD_Orphan,context.temp_allocator)
 	dest, tree := repo.remote_sha,repo.remote_tree
 	if dest=="" { dest=repo.local_sha; tree=repo.local_tree }
-	if !wd_sha(dest) || repo.identity.provider!="git" do return result[:]
-	check := proc(g: WD_Git, cache: WD_Cache, dir: string, repo: ^WD_Repo, dest, tree: string, wt: WD_Tree, into: ^[dynamic]WD_Orphan, keep: ^map[string]bool) {
+	if !wd_sha(dest) || repo.identity.provider!="git" do return nil,false
+	complete := true
+	check := proc(g: WD_Git, cache: WD_Cache, dir: string, repo: ^WD_Repo, dest, tree: string, wt: WD_Tree, into: ^[dynamic]WD_Orphan, keep: ^map[string]bool) -> bool {
 		key := wt.branch if wt.branch!="" else wt.path
 		slot := wd_ref_slot(dir,key,"orphan",repo.cache_scope)
 		if keep!=nil do keep[slot]=true
 		pair, ok := wd_cache_pair(cache,slot,g,repo.path,wt.sha,dest,tree)
-		if !ok || wd_git_contained(pair) || pair.ahead==0 do return
+		if !ok do return false
+		if wd_git_contained(pair) || pair.ahead==0 do return true
 		lab := strings.trim_prefix(wt.branch,"refs/heads/heimdall/")
 		task := lab if lab!=wt.branch && strings.has_prefix(lab,"task_") else ""
 		append(into,WD_Orphan{wt,task,{ahead=pair.ahead,behind=pair.behind,counts_known=true,degraded=g.degraded,evidence=pair.match}})
+		return true
 	}
 	for ref, val in repo.refs {
 		if !strings.has_prefix(ref,"refs/heads/") || ref in claimed do continue
 		wt := repo.trees[ref]
 		wt.branch,wt.sha=ref,val.sha
-		check(g,cache,dir,repo,dest,tree,wt,&result,keep)
+		if !check(g,cache,dir,repo,dest,tree,wt,&result,keep) do complete=false
 	}
-	for wt in repo.detached do check(g,cache,dir,repo,dest,tree,wt,&result,keep)
-	return result[:]
+	for wt in repo.detached {
+		if !check(g,cache,dir,repo,dest,tree,wt,&result,keep) do complete=false
+	}
+	return result[:],complete
 }
