@@ -99,6 +99,7 @@ const PAUSE_GRACE_MS = 120_000;
 const PING_TIMEOUT_MS = 65_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const ACK_WINDOW = 64;
+const DEBUG_REPLY_BUFFER_UNITS = 1024 * 1024;
 const ECHO_TAIL_MS = 1500;
 const TRANSCRIPT_RESULT_MS = 5000;
 const MAX_NATIVE_HYPOTHESIS_CHARS = 4096;
@@ -224,7 +225,10 @@ interface Run {
   publishedDebugReport?: VoiceDebugReport;
   debugRelaySeq?: { stt: number; tts: number };
   debugInterruptions?: Map<string, DebugInterruption>;
-  debugInterruptedReplies?: Set<string>;
+  debugReplies?: Set<string>;
+  debugDecryptions?: WeakMap<ReplyObservation, Promise<string>>;
+  debugPendingDecryptions?: { count: number; units: number };
+  debugEarlyReplies?: ReplyObservation[];
   playback: CallPlayback;
   abort: AbortController;
   focus?: CallFocus;
@@ -644,10 +648,11 @@ export class CallManager {
     r.posting.clear();
     // Stop and the unsent replacement belong to the call, not this socket.
     r.pending = [];
+    if (r.debug) r.debugEarlyReplies = undefined;
     r.up = r.down = r.turnSeq = 0;
   }
   private settleDebug(r: Run, kind: Parameters<VoiceDebugRecorder['addSettlement']>[0], fields: DebugFields,
-    turn?: { id: string; seq: number }) {
+    turn?: { id: string; seq?: number }) {
     const published = r.publishedDebugReport;
     if (!r.debug || (this.run !== r && (!published || this.state.debugReport !== published))) return;
     r.debug.addSettlement(kind, fields, turn);
@@ -999,6 +1004,7 @@ export class CallManager {
       const post = utteranceId ? r.posting.get(utteranceId) : undefined;
       if (!post || post.interrupted || (post.deliveredInput && post.deliveredInput !== input)) return;
       post.deliveredInput = input;
+      if (r.debug) this.reportEarlyReplies(r, input);
     }
     this.noteTurn(r, input, { turnId, launchEpoch });
   }
@@ -1135,7 +1141,11 @@ export class CallManager {
   }
   discardTyped(conversationId: string, voice: VoiceInput) {
     const r = this.run;
-    if (r?.target.conversationId === conversationId) r.posting.delete(voice.utterance_id);
+    if (r?.target.conversationId === conversationId) this.dropPost(r, voice.utterance_id);
+  }
+  private dropPost(r: Run, utteranceId: string) {
+    r.posting.delete(utteranceId);
+    if (r.debugEarlyReplies && !r.posting.size) r.debugEarlyReplies = undefined;
   }
   register(conversationId: string, voice: VoiceInput, messageId: string) {
     const r = this.run;
@@ -1143,7 +1153,11 @@ export class CallManager {
     const post = r.posting.get(voice.utterance_id);
     if (voice.source === 'typed' && !post) return;
     r.posting.delete(voice.utterance_id);
-    if (!messageId || r.resolved.has(messageId)) return;
+    if (!messageId || r.resolved.has(messageId)) {
+      if (r.debug && messageId) this.reportEarlyReplies(r, messageId);
+      else if (r.debugEarlyReplies && !r.posting.size) r.debugEarlyReplies = undefined;
+      return;
+    }
     if (post?.interrupted || r.interrupted.has(messageId)) {
       if (!r.interrupted.has(messageId)) {
         r.interrupted.set(messageId, 0);
@@ -1154,12 +1168,13 @@ export class CallManager {
       r.sent.add(messageId);
       if (r.sent.size > ACK_WINDOW) r.sent.delete(r.sent.values().next().value!);
     }
+    if (r.debug) this.reportEarlyReplies(r, messageId);
     if (voice.interrupted_reply_id === r.heard?.interrupted_reply_id) r.heard = undefined;
     this.setPhase(r);
     if (r.statusTimer && !post?.interrupted) return;
     const ready = r.pending.filter(item => item.inputIds.includes(messageId));
     r.pending = r.pending.filter(item => !item.inputIds.includes(messageId));
-    for (const item of ready) this.observe(item);
+    for (const item of ready) this.observeReply(item, false);
   }
   private submit(r: Run, speech: Utterance) {
     const text = speech.final;
@@ -1200,17 +1215,19 @@ export class CallManager {
         this.error(r, 'transcript_send_failed', 'The transcript could not be sent.');
       }
     }
-    finally { r.posting.delete(voice.utterance_id); }
+    finally { this.dropPost(r, voice.utterance_id); }
   }
   private clearRetrySpeech(r: Run) {
     r.retrySpeech = undefined;
     if (this.state.error?.target === r.target && this.state.error.retrySpeech) this.update({ error: undefined });
   }
 
-  observe = (event: ReplyObservation) => {
+  observe = (event: ReplyObservation) => this.observeReply(event, true);
+
+  private observeReply(event: ReplyObservation, incoming: boolean) {
     const r = this.run;
     if (!r?.ready || r.target.conversationId !== event.conversationId || !event.inputIds.length) return;
-    if (r.debug) this.reportInterruptedReply(r, event);
+    if (incoming && r.debug) this.reportReplyObservation(r, event);
     if (r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
     const segmentSuffix = event.turnId?.match(/:s(\d+)$/);
     const root = event.turnId?.slice(0, segmentSuffix?.index) ?? '';
@@ -1242,7 +1259,6 @@ export class CallManager {
     const socket = r.socket;
     r.work = r.work.then(async () => {
       if (!socket || !this.isCurrent(r, socket)) return;
-      if (r.debug) this.reportInterruptedReply(r, event);
       if (!belongsHere() || r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
       const previous = r.turn;
       const same = previous && !previous.status &&
@@ -1253,11 +1269,6 @@ export class CallManager {
 
       if (!event.turnId) {
         if ((same && (previous.cancelled || previous.final)) || [...inputs].some(id => r.finalized.has(id))) {
-          if (r.debug) {
-            const skipReason = same && previous.cancelled ? 'playback_cancelled' : 'live_finalized';
-            const turn = same ? { id: previous.id, seq: previous.seq } : undefined;
-            void this.recordSkippedReply(r, event, skipReason, turn);
-          }
           this.finishReply(r, event.messageId, inputs);
           return;
         }
@@ -1267,11 +1278,10 @@ export class CallManager {
         return;
       }
       if (same && (previous.cancelled || previous.final)) return;
-      const text = event.sealed ? await this.env.decrypt(event.sealed) : '';
-      if (r.debug) this.reportInterruptedReply(r, event, text);
+      const diagnostic = r.debug && r.debugDecryptions?.get(event);
+      const text = diagnostic ? await diagnostic : event.sealed ? await this.env.decrypt(event.sealed) : '';
       if (!this.isCurrent(r, socket) || this.skipInterrupted(r, event) || !belongsHere()) return;
       const turn = r.turn === previous && same ? previous : this.newTurn(r, event.inputIds, event.messageId, false, root);
-      r.debug?.add('reply_observation', replyDebugFields(event, text), turn);
       if (turn.cancelled || turn.final) return;
       if (event.turnId) {
         this.streamSegment(r, turn, Number(segmentSuffix?.[1] ?? 0), event, text);
@@ -1294,7 +1304,8 @@ export class CallManager {
     }).catch(cause => {
       if (this.isCurrent(r)) this.log(r, 'warn', 'reply.processing_failed', undefined, cause);
     });
-  };
+  }
+
   private rememberDebugInterruption(r: Run, input: string, reason: string, heard: number, turn?: Turn) {
     // Keep a small diagnostic record after playback retires its own fence.
     const interruptions = r.debugInterruptions ??= new Map();
@@ -1302,32 +1313,72 @@ export class CallManager {
     if (interruptions.size > ACK_WINDOW) interruptions.delete(interruptions.keys().next().value!);
   }
 
-  private reportInterruptedReply(r: Run, event: ReplyObservation, text?: string) {
-    const interruptions = r.debugInterruptions;
-    const input = interruptions && event.inputIds.find(id => interruptions.has(id));
-    if (input === undefined) return;
-    const interruption = interruptions!.get(input)!;
-    const observations = r.debugInterruptedReplies ??= new Set();
+  private reportEarlyReplies(r: Run, input: string) {
+    if (!r.debugEarlyReplies) return;
+    const early = r.debugEarlyReplies;
+    r.debugEarlyReplies = r.posting.size ? early.filter(event => !event.inputIds.includes(input)) : undefined;
+    for (const event of early) if (event.inputIds.includes(input)) this.reportReplyObservation(r, event, input);
+  }
+
+  private reportReplyObservation(r: Run, event: ReplyObservation, confirmedInput?: string) {
+    const debug = r.debug!;
+    const interruptedInput = event.inputIds.find(input => r.debugInterruptions?.has(input));
+    const input = interruptedInput ?? confirmedInput ?? event.inputIds.find(id => r.sent.has(id) || r.resolved.has(id))
+      ?? [...r.posting.values()].find(post => post.deliveredInput && event.inputIds.includes(post.deliveredInput))?.deliveredInput;
+    if (input === undefined) {
+      // A reply may arrive before delivery identifies its input. Retain only
+      // bounded candidates and never decrypt them until ownership is confirmed.
+      if (!r.posting.size) return;
+      const early = r.debugEarlyReplies ??= [];
+      const size = (event.sealed?.length ?? 0) + early.reduce((sum, reply) => sum + (reply.sealed?.length ?? 0), 0);
+      if (early.length < ACK_WINDOW && size <= DEBUG_REPLY_BUFFER_UNITS) early.push(event);
+      else debug.addOmitted('reply_observation');
+      return;
+    }
+
+    const observations = r.debugReplies ??= new Set();
     const key = JSON.stringify([event.messageId, event.turnId, event.launchEpoch, event.revision, event.segmentComplete, event.final]);
     if (observations.has(key)) return;
     this.remember(observations, key);
-    void this.recordSkippedReply(r, event, 'interrupted', interruption.turn, {
-      interruptedInputId: input, interruptReason: interruption.reason, heard_until: interruption.heard,
-    }, text);
-  }
 
-  private async recordSkippedReply(r: Run, event: ReplyObservation, skipReason: string,
-    turn?: { id: string; seq: number }, details?: DebugFields, decrypted?: string) {
-    // This diagnostic read must never delay the playback queue or turn a
-    // previously ignored final into a speech request.
-    try {
-      const text = decrypted ?? (event.sealed ? await this.env.decrypt(event.sealed) : '');
-      this.settleDebug(r, 'reply_observation', { ...replyDebugFields(event, text), skipReason, ...details }, turn);
-    } catch (cause) {
-      this.settleDebug(r, 'warning', { code: 'reply.debug_decrypt_failed',
-        message: 'Could not decrypt the skipped reply for the report.', messageId: event.messageId,
-        skipReason, ...details, stack: debugStack(cause) }, turn);
+    const interruption = interruptedInput === undefined ? undefined : r.debugInterruptions?.get(interruptedInput);
+    const previous = r.turn;
+    const root = event.turnId?.replace(/:s\d+$/, '');
+    const same = previous && !previous.status &&
+      ((root && previous.acpTurnId === root) || previous.replyId === event.messageId ||
+        event.inputIds.some(id => previous.inputs.has(id)));
+    const turn = interruption?.turn ?? (same ? { id: previous.id, seq: previous.seq } : { id: root || input });
+    const fields = interruption
+      ? { skipReason: 'interrupted', interruptedInputId: interruptedInput, interruptReason: interruption.reason,
+        heard_until: interruption.heard }
+      : !event.turnId && (same && (previous.cancelled || previous.final) ||
+        event.inputIds.some(id => r.finalized.has(id)))
+        ? { skipReason: same && previous.cancelled ? 'playback_cancelled' : 'live_finalized' }
+        : undefined;
+
+    const units = event.sealed?.length ?? 0;
+    const pending = r.debugPendingDecryptions ??= { count: 0, units: 0 };
+    if (pending.count >= ACK_WINDOW || pending.units + units > DEBUG_REPLY_BUFFER_UNITS) {
+      debug.addOmitted('reply_observation');
+      return;
     }
+    pending.count++;
+    pending.units += units;
+    // This is independent of playback deferral/coalescing. If playback uses
+    // this same event it can reuse the read without another vault request.
+    const decrypted = Promise.resolve().then(() => event.sealed ? this.env.decrypt(event.sealed) : '');
+    (r.debugDecryptions ??= new WeakMap()).set(event, decrypted);
+    void decrypted.then(text => {
+      this.settleDebug(r, 'reply_observation', { ...replyDebugFields(event, text), ...fields }, turn);
+    }, cause => {
+      r.debugDecryptions?.delete(event);
+      this.settleDebug(r, 'warning', { code: 'reply.debug_decrypt_failed',
+        message: 'Could not decrypt the reply for the report.', messageId: event.messageId,
+        ...fields, stack: debugStack(cause) }, turn);
+    }).finally(() => {
+      pending.count--;
+      pending.units -= units;
+    });
   }
 
   private streamSegment(r: Run, turn: Turn, index: number, event: ReplyObservation, text: string) {
@@ -1377,7 +1428,7 @@ export class CallManager {
   private drainReplies(r: Run) {
     const ready = r.pending.filter(item => item.inputIds.some(input => r.sent.has(input)));
     r.pending = r.pending.filter(item => !ready.includes(item));
-    for (const item of ready) this.observe(item);
+    for (const item of ready) this.observeReply(item, false);
   }
   private remember(ids: Set<string>, id: string) {
     ids.add(id);

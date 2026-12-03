@@ -17,7 +17,7 @@ const playbackStub = () => ({
 
 async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel',
   speakStatus: CallEnvironment['speakStatus'] = () => () => {}, stop?: () => Promise<void>, postAck?: (messageId: string) => Promise<void>, vad?: Parameters<CallManager['start']>[1]['vad'], debug?: boolean,
-  hooks?: { release?: () => Promise<void>; decrypt?: (sealed: string) => Promise<string> }) {
+  hooks?: { release?: () => Promise<void>; decrypt?: (sealed: string) => Promise<string>; providerStatus?: boolean }) {
   const wire: any[] = [];
   const cancellations: any[] = [];
   const spoken: string[] = [];
@@ -54,7 +54,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   t.after(() => manager.destroy());
   await manager.start(target, { ...profile, interrupt_policy: policy, vad });
   const control = (data: object) => socket.onmessage({ data: JSON.stringify(data) });
-  control({ type: 'voice_tts_unavailable' }); // isolate reply TTS from the status line
+  if (!hooks?.providerStatus) control({ type: 'voice_tts_unavailable' }); // isolate reply TTS from the status line
   control({ type: 'voice_status', phase: 'ready' });
   control({ type: 'voice_codec', codec: 'pcm16' });
   const acknowledge = (id: string) => manager.register('chat', { utterance_id: id, source: 'call' }, id);
@@ -140,6 +140,38 @@ for (const debug of [false, true]) {
 }
 
 for (const debug of [false, true]) {
+  test('voice debug records both revisions deferred behind a status cue, enabled=' + debug, async t => {
+    const decryptions: string[] = [];
+    const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, debug, {
+      providerStatus: true,
+      async decrypt(sealed) { decryptions.push(sealed); return 'Plain ' + sealed + '.'; },
+    });
+    const [cue] = f.tts();
+    assert.ok(cue, 'the provider is playing the status cue');
+    f.acknowledge('spoken');
+    const segment = { turnId: 'acp:s0', revision: 1 };
+    f.observe('first revision', ['spoken'], segment);
+    f.observe('second revision', ['spoken'], { ...segment, revision: 2, final: true });
+    await setImmediate();
+    assert.deepEqual(f.tts(), [cue], 'reply playback still waits for the cue');
+    assert.deepEqual(decryptions, debug ? ['first revision', 'second revision'] : []);
+    f.control({ type: 'tts.turn.end', turn_id: cue.turn_id, turn_seq: cue.turn_seq });
+    await setImmediate();
+
+    assert.deepEqual(f.tts().slice(1).map(({ text, final }) => [text, final]), [['Plain second revision.', true]]);
+    assert.deepEqual(decryptions, debug ? ['first revision', 'second revision'] : ['second revision']);
+    const report = f.manager.readDebugReport();
+    if (!debug) { assert.equal(report, undefined); return; }
+    const revisions = report?.entries.filter(entry => entry.kind === 'reply_observation')
+      .map(({ fields }) => [fields.acpTurnId, fields.revision, fields.final, fields.text]);
+    assert.deepEqual(revisions, [
+      ['acp:s0', 1, false, 'Plain first revision.'],
+      ['acp:s0', 2, true, 'Plain second revision.'],
+    ]);
+  });
+}
+
+for (const debug of [false, true]) {
   test('voice debug preserves a durable final ignored after the live final, enabled=' + debug, async t => {
     const durable = Promise.withResolvers<string>();
     const decryptions: string[] = [];
@@ -162,9 +194,8 @@ for (const debug of [false, true]) {
     await setImmediate();
     const report = f.manager.snapshot().debugReport;
     if (!debug) { assert.equal(report, undefined); return; }
-    const live = report?.entries.find(entry => entry.kind === 'reply_observation' && entry.fields.acpTurnId === 'acp:s0');
     const skipped = report?.entries.find(entry => entry.kind === 'reply_observation' && entry.fields.messageId === 'durable');
-    assert.equal(skipped?.turnId, live?.turnId);
+    assert.equal(skipped?.turnId, f.tts()[0].turn_id);
     assert.equal(skipped?.fields.text, 'This is a different durable text.');
     assert.equal(skipped?.fields.skipReason, 'live_finalized');
     assert.equal(skipped?.fields.final, true);
@@ -1118,6 +1149,34 @@ test('early streamed speech triggers stop before its POST ACK or busy notificati
   assert.equal(f.manager.snapshot().heard.get('old'), 0);
   assert.equal(f.manager.snapshot().heard.get('durable-old'), 0);
 });
+
+for (const debug of [false, true]) {
+  test('voice debug only reads pre-ack revisions after call ownership is confirmed, enabled=' + debug, async t => {
+    const ack = Promise.withResolvers<void>();
+    const decryptions: string[] = [];
+    const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, () => ack.promise, undefined, debug, {
+      async decrypt(sealed) { decryptions.push(sealed); return sealed; },
+    });
+    await f.say('Start the prompt');
+    assert.deepEqual(f.spoken, ['Start the prompt']);
+    const segment = { turnId: 'acp:s0', revision: 1 };
+    f.observe('Draft answer.', ['speech_1'], segment);
+    f.observe('Unrelated history.', ['historical-input'], { messageId: 'historical', final: true });
+    f.observe('Final answer.', ['speech_1'], { ...segment, revision: 2, final: true });
+    await setImmediate();
+    assert.deepEqual(decryptions, []);
+    assert.deepEqual(f.tts(), []);
+
+    ack.resolve();
+    await setImmediate();
+    assert.deepEqual(f.tts().map(({ text, final }) => [text, final]), [['Final answer.', true]]);
+    assert.deepEqual(decryptions, debug ? ['Draft answer.', 'Final answer.'] : ['Final answer.']);
+    const report = f.manager.readDebugReport();
+    if (!debug) { assert.equal(report, undefined); return; }
+    assert.deepEqual(report?.entries.filter(entry => entry.kind === 'reply_observation')
+      .map(({ fields }) => [fields.revision, fields.text]), [[1, 'Draft answer.'], [2, 'Final answer.']]);
+  });
+}
 
 test('early streamed typing triggers stop before its POST ACK or busy notification', async t => {
   const stopAck = deferred<void>();

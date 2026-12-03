@@ -32,13 +32,18 @@ export class VoiceDebugRecorder {
   private bytes = 0;
   private endedAt?: string;
 
-  add(kind: string, fields: DebugFields, turn?: { id: string; seq: number }) {
+  add(kind: string, fields: DebugFields, turn?: { id: string; seq?: number }) {
     if (!this.endedAt) this.append(kind, fields, turn);
   }
 
   // Operations observed before hangup can settle after the call_end entry.
-  addSettlement(kind: 'reply_observation' | 'call_release' | 'warning', fields: DebugFields, turn?: { id: string; seq: number }) {
+  addSettlement(kind: 'reply_observation' | 'call_release' | 'warning', fields: DebugFields, turn?: { id: string; seq?: number }) {
     this.append(kind, fields, turn);
+  }
+
+  addOmitted(kind: string) {
+    this.counts[kind] = (this.counts[kind] ?? 0) + 1;
+    this.omit(kind);
   }
 
   private omit(kind: string) {
@@ -46,7 +51,7 @@ export class VoiceDebugRecorder {
     if (kind === 'error' || kind === 'warning') this.omittedAlerts++;
   }
 
-  private append(kind: string, fields: DebugFields, turn?: { id: string; seq: number }) {
+  private append(kind: string, fields: DebugFields, turn?: { id: string; seq?: number }) {
     this.counts[kind] = (this.counts[kind] ?? 0) + 1;
     const terminal = kind === 'call_end';
     if (!terminal && (this.entries.length >= MAX_ENTRIES - 1 ||
@@ -64,7 +69,7 @@ export class VoiceDebugRecorder {
     this.bytes += bytes;
   }
 
-  finish(fields: DebugFields, turn?: { id: string; seq: number }) {
+  finish(fields: DebugFields, turn?: { id: string; seq?: number }) {
     this.add('call_end', fields, turn);
     this.endedAt = new Date().toISOString();
     return this.snapshot();
