@@ -21,8 +21,8 @@ export function callCommand(text: string): CallCommand | undefined {
   if (first === wakeWord) return phrases.find(([phrase]) => phrase === body)?.[1];
 }
 
-// Realtime deltas can stop mid-word. Hold barge-in while the raw hypothesis
-// could still be a command, but never act until STT sees the whole utterance.
+// Realtime deltas can stop mid-word. Keep possible commands out of the
+// caption and transcript-triggered interruption until STT resolves them.
 export function couldBeCallCommand(text: string): boolean {
   const [first, ...rest] = tokens(text);
   if (!first) return false;

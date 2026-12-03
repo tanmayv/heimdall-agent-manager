@@ -119,7 +119,6 @@ interface Utterance {
   echoOutput: Map<number, string>;
   legacyEcho?: string;
   confirmed?: boolean;
-  commandCandidate?: boolean;
   diagnosticOutcome?: { state: Exclude<TranscriptCaption['state'], 'preview'>; reason?: TranscriptNotSentReason };
 }
 interface Turn {
@@ -719,13 +718,13 @@ export class CallManager {
       r.playback.duck(true);
     }
     // Count positive frames of this local VAD burst over the same reply.
-    // Neither the STT slot nor its receipt owns the VAD burst. Silence
-    // hangover and pre-roll do not contribute to the window.
+    // Neither the STT slot nor an interim command guess owns the VAD
+    // burst. Silence hangover and pre-roll do not count.
     const configured = r.profile.vad?.barge_in_ms ?? DEFAULT_BARGE_IN_MS;
     const ms = configured >= 1 && configured <= MAX_BARGE_IN_MS ? configured : DEFAULT_BARGE_IN_MS;
     const overlap = r.overlap;
     overlap.samples += speechSamples;
-    if (!speech?.commandCandidate && overlap.samples * 1000 >= ms * VAD_SAMPLE_RATE && this.interrupt(r)) {
+    if (overlap.samples * 1000 >= ms * VAD_SAMPLE_RATE && this.interrupt(r)) {
       overlap.confirmed = true;
       if (speech) speech.confirmed = true;
     }
@@ -1364,13 +1363,12 @@ export class CallManager {
           }
           const text = this.cleanSpeech(r, speech, raw);
           if (r.muted) break;
-          const commandCandidate = speech.commandCandidate = couldBeCallCommand(raw);
+          const commandCandidate = couldBeCallCommand(raw);
           if (!speech.finishing && r.transcriptUtterance === speech.id) {
             // Replace the entire hypothesis, including when filtering removes it.
             this.view(r, { transcript: text && !commandCandidate ? { state: 'preview', text } : undefined });
           }
-          if (commandCandidate) r.playback.duck(false);
-          else if (text && !snapshot) this.confirm(r, speech);
+          if (!commandCandidate && text && !snapshot) this.confirm(r, speech);
         }
         break;
       }
