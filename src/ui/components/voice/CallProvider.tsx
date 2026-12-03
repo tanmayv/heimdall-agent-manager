@@ -1,6 +1,8 @@
 import { bindUiSoundTabs, setUiSoundCallSpeaking } from '../../services/uiSounds/tabs';
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
-import { useDispatch } from 'react-redux';
+import { useDispatch, useStore } from 'react-redux';
+import { voiceCommandCuePlayer } from '../../services/uiSounds/playback';
+import { currentUiSoundPreferences, selectNotificationsState } from '../../store/notificationsSlice';
 import { ApiError, apiUrl, cookieJsonFetch, cookieMutation, errorFromResponse } from '../../api/cookieFetch';
 import { chatEndpoints, useFetchConversationMessagesQuery } from '../../api/endpoints/chats';
 import { useFetchAgentInstanceQuery } from '../../api/endpoints/agents';
@@ -84,6 +86,7 @@ function ReplyObserver({ manager, conversationId, agentId }: { manager: CallMana
 
 export function CallProvider({ children, manager: injected, userId = '' }: { children: ReactNode; manager?: CallManager; userId?: string }) {
   const dispatch = useDispatch<any>();
+  const store = useStore();
   const manager = useMemo(() => injected ?? new CallManager({
     deviceId: deviceId(),
     debugEnabled: () => voiceDebugSetting(getExpectedUserId()),
@@ -125,6 +128,11 @@ export function CallProvider({ children, manager: injected, userId = '' }: { chi
       return new WebSocket(url);
     },
     capture: openCapture,
+    playCommandCue: command => {
+      const prefs = currentUiSoundPreferences(selectNotificationsState(store.getState()).sounds);
+      voiceCommandCuePlayer.play(command, prefs);
+    },
+    capturingCommandCue: voiceCommandCuePlayer.capturingCue,
     playback: (playing, log) => openPlayback(playing, undefined, log),
     supportsOpus: supportsOggOpus,
     encodeOpus: encodeOggOpus,
@@ -206,7 +214,7 @@ export function CallProvider({ children, manager: injected, userId = '' }: { chi
       }
       return () => { if (detach()) synthesis.cancel(); };
     },
-  }), [dispatch, injected]);
+  }), [dispatch, injected, store]);
   const snapshot = useSyncExternalStore(manager.subscribe, manager.snapshot);
   const { currentData: profile } = useVoiceCallProfile();
   const readAloudProvider = !snapshot.active && profile?.enabled ? profile.tts_provider_id : '';

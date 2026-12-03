@@ -17,8 +17,8 @@ import composerContextReducer from './composerContextSlice';
 import chainViewReducer from './chainViewSlice';
 import attentionReducer from './attentionSlice';
 import toastReducer from './toastSlice';
-import notificationsReducer, { uiSoundPreferencesSynced, uiSoundsEnabledSet } from './notificationsSlice';
-import { uiSoundPlayer } from '../services/uiSounds/playback';
+import notificationsReducer, { uiSoundPreferencesSynced, uiSoundsEnabledSet, voiceCommandSoundEnabledSet } from './notificationsSlice';
+import { uiSoundPlayer, voiceCommandCuePlayer } from '../services/uiSounds/playback';
 import { clearUiSoundTabs } from '../services/uiSounds/tabs';
 import agentActivityReducer from './agentActivitySlice';
 import agentOutputReducer from './agentOutputSlice';
@@ -74,9 +74,15 @@ const uiSoundLifecycle = () => (next: (action: unknown) => unknown) => (action: 
   if (priorUserClientStateCleared.match(action)) {
     clearUiSoundTabs();
     uiSoundPlayer.reset();
+    voiceCommandCuePlayer.stop();
   }
   if ((uiSoundsEnabledSet.match(action) && !action.payload) ||
-      (uiSoundPreferencesSynced.match(action) && !action.payload.enabled)) uiSoundPlayer.stopAutomatic();
+      (uiSoundPreferencesSynced.match(action) && !action.payload.enabled)) {
+    uiSoundPlayer.stopAutomatic();
+    voiceCommandCuePlayer.stop();
+  }
+  if ((voiceCommandSoundEnabledSet.match(action) && !action.payload) ||
+      (uiSoundPreferencesSynced.match(action) && !action.payload.voiceCommandEnabled)) voiceCommandCuePlayer.stop();
   return next(action);
 };
 

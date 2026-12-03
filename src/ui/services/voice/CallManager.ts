@@ -2,7 +2,7 @@ import type { CallPlayback, Capture, CaptureEvents } from './browserAudio';
 import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS, VAD_SAMPLE_RATE, type VadSettings } from './vadSettings';
 import { buildConversationHash } from '../../utils/conversationUrl';
 import { AUDIO_RATE, audioFrame, FRAME_BYTES, pcm16 } from './pcm';
-import { callCommand, couldBeCallCommand } from './callCommands';
+import { callCommand, couldBeCallCommand, type CallCommand } from './callCommands';
 import { bridgeVoiceError, shortProviderId, shortVoiceId, VoiceDiagnostics, type VoiceLog } from './diagnostics';
 import { debugStack, VoiceDebugRecorder, type DebugFields, type VoiceDebugReport } from './debugReport';
 import { elevenLabsErrorText } from './providerError';
@@ -84,6 +84,8 @@ interface StatusSpeechEvents {
 export interface CallEnvironment {
   deviceId: string;
   debugEnabled?(): boolean;
+  playCommandCue?(command: CallCommand): void;
+  capturingCommandCue?(): boolean;
   acquire(target: CallTarget, action?: 'move' | 'replace', expected?: CallFocus): Promise<{ focus: CallFocus; conflict: boolean }>;
   release(focus: CallFocus): Promise<void>;
   follow?(focus: CallFocus): Promise<CallFocus | undefined>;
@@ -739,6 +741,7 @@ export class CallManager {
     this.publishedDebug = r.debug;
     const debugReport = this.publishedDebug?.finish({ hangup }, lastTurn);
     this.update({ active: undefined, debugging: undefined, debugReport });
+    return true;
   }
   private pause(r: Run, reason: string) {
     if (!this.isCurrent(r)) return;
@@ -810,7 +813,7 @@ export class CallManager {
     if (r) this.setMuted(r, !r.muted);
   };
   private setMuted(r: Run, muted: boolean) {
-    if (r.muted === muted) return;
+    if (!this.isCurrent(r) || r.muted === muted) return false;
     r.muted = muted;
     r.muteRevision++;
     this.log(r, 'log', 'capture.mute', { muted });
@@ -837,18 +840,37 @@ export class CallManager {
       this.showTranscript(r, speech, { state: 'not-sent', reason: 'call muted' });
     }
     this.setPhase(r);
+    return true;
   }
   private ensureCapture(r: Run) {
     if (!this.isCurrent(r) || !r.ready || !r.codec || r.captureAbort) return;
     const abort = new AbortController();
     r.captureAbort = abort;
+    // A cue is output-only, but speakers can feed it back into the mic.
+    // Do not buffer those frames as pre-roll, or let a VAD burst that began
+    // during playback open STT or barge in when the cue ends.
+    let cueBurst = false;
     const events: CaptureEvents = {
-      frame: (frame, speech) => { if (r.captureAbort === abort) this.frame(r, frame, speech); },
+      frame: (frame, speech) => {
+        if (r.captureAbort !== abort) return;
+        if (cueBurst || this.env.capturingCommandCue?.()) r.ring.length = 0;
+        else this.frame(r, frame, speech);
+      },
       debugLevels: r.debug ? (kind, probability, rms) => {
         if (r.captureAbort === abort) r.debug?.add(kind, { probability, rms, threshold: r.profile.vad?.threshold || 0.55 }, r.turn);
       } : undefined,
-      start: samples => { if (r.captureAbort === abort) this.speechStart(r, samples); },
-      end: valid => { if (r.captureAbort === abort) void this.speechEnd(r, valid); },
+      start: samples => {
+        if (r.captureAbort !== abort) return;
+        cueBurst = this.env.capturingCommandCue?.() === true;
+        if (!cueBurst) this.speechStart(r, samples);
+      },
+      end: valid => {
+        if (r.captureAbort !== abort) return;
+        // Let speech that started before a cue end normally, without the
+        // captured cue frames. Ignore the end of a suppressed VAD burst.
+        if (!cueBurst) void this.speechEnd(r, valid);
+        cueBurst = false;
+      },
       lost: () => { if (r.captureAbort === abort) this.pause(r, 'microphone_lost'); },
       log: (level, event, values) => {
         if (this.isCurrent(r) && r.captureAbort === abort) this.log(r, level, event, values);
@@ -1757,12 +1779,14 @@ export class CallManager {
           r.debug?.add('command_candidate', { result: Boolean(command), command, stage: 'final', utteranceId: speech.id }, r.turn);
           if (command && callCommand(text) === command) {
             speech.discarded = true;
-            if (command === 'hangup') this.hangup();
-            else {
-              this.setMuted(r, command === 'mute');
+            if (command === 'hangup') {
+              if (this.dispose(r, true)) this.env.playCommandCue?.(command);
+            } else {
+              const changed = this.setMuted(r, command === 'mute');
               this.clearTranscript(r);
               r.transcriptUtterance = speech.id;
               this.showTranscript(r, speech, { state: 'command', text: r.muted ? 'Muted' : 'Unmuted' });
+              if (changed) this.env.playCommandCue?.(command);
             }
             break;
           }

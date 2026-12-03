@@ -120,6 +120,10 @@ const notificationsSlice = createSlice({
       state.sounds.enabled = action.payload;
       persist(state);
     },
+    voiceCommandSoundEnabledSet(state, action: PayloadAction<boolean>) {
+      state.sounds.voiceCommandEnabled = action.payload;
+      persist(state);
+    },
     uiSoundPreferencesSynced(state, action: PayloadAction<UiSoundPreferences>) {
       state.sounds = action.payload;
     },
@@ -136,6 +140,7 @@ export const {
   notificationsEnabledSet,
   notificationCategorySet,
   uiSoundsEnabledSet,
+  voiceCommandSoundEnabledSet,
   uiSoundChoiceSet,
   uiSoundPreferencesSynced,
 } = notificationsSlice.actions;

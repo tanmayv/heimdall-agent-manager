@@ -1,4 +1,5 @@
 import { type UiSound, type UiSoundEvent, type UiSoundPreferences } from './preferences.ts';
+import { createVoiceCommandCuePlayer } from './voiceCommandCue.ts';
 
 const urls: Record<UiSound, URL> = {
   send: new URL('./send.wav', import.meta.url),
@@ -78,6 +79,9 @@ export function createUiSoundPlayer(play: Play, now = () => performance.now()) {
 }
 
 let context: AudioContext | undefined;
+// Use the gesture-unlocked UI context so the hang-up tone can play after
+// the call has closed its own playback and microphone.
+export const voiceCommandCuePlayer = createVoiceCommandCuePlayer(() => context);
 const decoded = new Map<UiSound, Promise<AudioBuffer>>();
 
 export function uiSoundUnlocked(): boolean {
@@ -131,6 +135,11 @@ export function installUiSoundUnlock(target: Document) {
 }
 
 export const uiSoundPlayer = createUiSoundPlayer(play);
+
+export function previewVoiceCommandCue(preferences: () => UiSoundPreferences) {
+  void unlock().then(() => voiceCommandCuePlayer.play('unmute', preferences()))
+    .catch(() => { /* blocked by browser */ });
+}
 
 export function previewUiSound(sound: UiSound) {
   void unlock().then(() => uiSoundPlayer.preview(sound)).catch(() => { /* blocked by browser */ });
