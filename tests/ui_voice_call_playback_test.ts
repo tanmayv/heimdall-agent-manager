@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
-import { CallManager, type CallEnvironment } from '../src/ui/services/voice/CallManager.ts';
+import { CallManager, type CallEnvironment, type VoiceInput } from '../src/ui/services/voice/CallManager.ts';
 import { deliveryObservation } from '../src/ui/services/voice/assistantObservation.ts';
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
 import { PlaybackEchoCanceller } from '../src/ui/services/voice/echoCapture.js';
@@ -15,13 +15,14 @@ const playbackStub = () => ({
 });
 
 async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel',
-  speakStatus: CallEnvironment['speakStatus'] = () => () => {}, stop?: () => Promise<void>, postAck?: (messageId: string) => Promise<void>) {
+  speakStatus: CallEnvironment['speakStatus'] = () => () => {}, stop?: () => Promise<void>, postAck?: (messageId: string) => Promise<void>, vad?: Parameters<CallManager['start']>[1]['vad']) {
   const wire: any[] = [];
   const cancellations: any[] = [];
   const spoken: string[] = [];
+  const voiceInputs: VoiceInput[] = [];
   let capture: any, playing: (value: boolean) => void;
   const socket: any = {
-    readyState: 1, bufferedAmount: 0, send(text: string) { wire.push(JSON.parse(text)); }, close() {},
+    readyState: 1, bufferedAmount: 0, send(data: string | ArrayBuffer) { if (typeof data === 'string') wire.push(JSON.parse(data)); }, close() {},
   };
   const focus = { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' };
   const env: CallEnvironment = {
@@ -31,8 +32,9 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
     playback(update) { playing = update; return playback(update); },
     async supportsOpus() { return false; }, async encodeOpus() { return []; },
-    async send(_, text) {
+    async send(_, text, voice) {
       spoken.push(text);
+      voiceInputs.push(voice);
       const messageId = 'speech_' + spoken.length;
       await postAck?.(messageId);
       return messageId;
@@ -43,7 +45,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   };
   const manager = new CallManager(env);
   t.after(() => manager.destroy());
-  await manager.start(target, { ...profile, interrupt_policy: policy });
+  await manager.start(target, { ...profile, interrupt_policy: policy, vad });
   const control = (data: object) => socket.onmessage({ data: JSON.stringify(data) });
   control({ type: 'voice_tts_unavailable' }); // isolate reply TTS from the status line
   control({ type: 'voice_status', phase: 'ready' });
@@ -65,6 +67,10 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     return wire.filter(event => event.type === 'speech.start').at(-1).utterance_id;
   };
   const endSpeech = () => capture.end(true);
+  const speechFrames = (count: number, positive = true) => {
+    const frame = new Float32Array(512); // Silero v5 uses 32 ms frames at 16 kHz.
+    for (let i = 0; i < count; i++) capture.frame(frame, positive);
+  };
   const deliverTranscript = async (utterance_id: string, text: string) => {
     control({ type: 'transcript.final', utterance_id, text });
     control({ type: 'speech.ready', utterance_id });
@@ -87,7 +93,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     socket.onmessage({ data: pcm.buffer });
   };
   return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech,
-    beginSpeech, endSpeech, deliverTranscript, say, spoken, sendPCM };
+    beginSpeech, endSpeech, speechFrames, deliverTranscript, say, spoken, voiceInputs, sendPCM };
 }
 
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
@@ -149,13 +155,14 @@ function playbackClock(t) {
   let timerId = 0;
   const timers = new Map<number, { at: number; run(): void }>();
   const blocks: Array<{ start: number; end: number; count: number; sample: number; stopped?: boolean }> = [];
+  const gains: number[] = [];
   const sources = new Map<any, (typeof blocks)[number]>();
   const context = {
     get currentTime() { return audioTime / 1000; },
     get state() { return suspended ? 'suspended' : 'running'; },
     destination: {},
     makeNode() { return { connect(next) { return next; }, disconnect() {} }; },
-    createGain() { return { ...this.makeNode(), gain: { setTargetAtTime() {} } }; },
+    createGain() { return { ...this.makeNode(), gain: { setTargetAtTime(value: number) { gains.push(value); } } }; },
     createAnalyser() { return this.makeNode(); },
     createBuffer(_channels, count, rate) {
       const data = new Float32Array(count);
@@ -206,7 +213,7 @@ function playbackClock(t) {
     }
     move(until);
   }
-  return { blocks, timers, advance, open: (playing: (value: boolean) => void) => openPlayback(playing, false) };
+  return { blocks, gains, timers, advance, open: (playing: (value: boolean) => void) => openPlayback(playing, false) };
 }
 
 async function fastReply(t) {
@@ -227,6 +234,58 @@ async function fastReply(t) {
   f.control({ type: 'tts.turn.end', turn_id: turn.turn_id, turn_seq: turn.turn_seq });
   return { ...f, ...clock, turn };
 }
+
+test('sustained VAD alone stops playback, drops queued PCM, and preserves the audible offset', async t => {
+  const f = await fastReply(t);
+  f.advance(31_000); // The first segment has drained; the second is still playing.
+  const utterance = f.beginSpeech();
+  assert.ok(f.gains.at(-1)! < 1, 'duck as soon as VAD detects speech');
+  f.speechFrames(46); // 1,472 ms of speech, still below the default window.
+  f.speechFrames(10, false); // Silence within VAD redemption does not count.
+  assert.equal(f.wire.some(event => event.type === 'barge_in'), false);
+  f.speechFrames(1); // 1,504 ms of actual speech, still no STT.
+  assert.deepEqual(f.wire.filter(event => event.type === 'barge_in'), [{
+    type: 'barge_in', stage: 'confirm', turn_id: f.turn.turn_id, turn_seq: f.turn.turn_seq,
+  }]);
+  assert.ok(f.blocks.filter(block => block.end > 31).every(block => block.stopped));
+  assert.equal(f.manager.snapshot().heard.get('reply'), 'A long response.'.length);
+
+  const scheduled = f.blocks.length;
+  f.sendPCM(FRAME_BYTES, 3); // In-flight audio from the cancelled reply.
+  await f.endSpeech();
+  await f.deliverTranscript(utterance, 'Please check another route.');
+  f.advance(16_000);
+  assert.equal(f.blocks.length, scheduled, 'neither pending nor late PCM can restart playback');
+  assert.deepEqual(f.spoken, ['Please check another route.']);
+  assert.equal(f.voiceInputs[0]?.interrupted_reply_id, 'reply');
+  assert.equal(f.voiceInputs[0]?.heard_until, 'A long response.'.length);
+  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+});
+
+test('a short VAD-only burst restores playback and a later burst uses its own configured window', async t => {
+  const clock = playbackClock(t);
+  const f = await fixture(t, clock.open, 'cancel', undefined, undefined, undefined, { barge_in_ms: 96 });
+  f.acknowledge('user-input');
+  f.observe('The results are almost ready.', ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+  await setImmediate();
+  const [turn] = f.tts();
+  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'audio' });
+  f.sendPCM(FRAME_BYTES, 1);
+  const noise = f.beginSpeech();
+  f.speechFrames(2); // 64 ms of speech.
+  f.speechFrames(10, false);
+  await f.endSpeech();
+  assert.equal(clock.gains.at(-1), 1, 'restore gain at the VAD boundary without waiting for STT');
+  f.control({ type: 'speech.ready', utterance_id: noise });
+
+  f.beginSpeech();
+  f.speechFrames(2);
+  assert.equal(f.wire.some(event => event.type === 'barge_in'), false, 'prior VAD burst is not carried over');
+  assert.equal(clock.blocks.some(block => block.stopped), false);
+  f.speechFrames(1);
+  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+  assert.deepEqual(f.cancellations, [['agent', { turnId: 'acp', launchEpoch: 'launch' }]]);
+});
 
 test('a 60-second TTS burst drains in order before the next reply takes the lane', async t => {
   const f = await fastReply(t);

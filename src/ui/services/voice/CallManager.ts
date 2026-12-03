@@ -1,4 +1,5 @@
-import type { CallPlayback, Capture, CaptureEvents, VadSettings } from './browserAudio';
+import type { CallPlayback, Capture, CaptureEvents } from './browserAudio';
+import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS, VAD_SAMPLE_RATE, type VadSettings } from './vadSettings';
 import { audioFrame, FRAME_BYTES, pcm16 } from './pcm';
 
 export interface CallTarget {
@@ -113,6 +114,7 @@ interface Utterance {
   echoOutput: Map<number, string>;
   legacyEcho?: string;
   confirmed?: boolean;
+  overlap?: { turn: Turn; samples: number };
 }
 interface Turn {
   id: string;
@@ -546,8 +548,8 @@ export class CallManager {
     const abort = new AbortController();
     r.captureAbort = abort;
     const events: CaptureEvents = {
-      frame: frame => { if (r.captureAbort === abort) this.frame(r, frame); },
-      start: () => { if (r.captureAbort === abort) this.speechStart(r); },
+      frame: (frame, speech) => { if (r.captureAbort === abort) this.frame(r, frame, speech); },
+      start: samples => { if (r.captureAbort === abort) this.speechStart(r, samples); },
       end: valid => { if (r.captureAbort === abort) void this.speechEnd(r, valid); },
       lost: () => { if (r.captureAbort === abort) this.pause(r); },
     };
@@ -561,13 +563,14 @@ export class CallManager {
       }
     });
   }
-  private frame(r: Run, frame: Float32Array) {
+  private frame(r: Run, frame: Float32Array, speech: boolean) {
     if (!this.isCurrent(r) || !r.ready || this.state.active?.muted) return;
     r.ring.push(frame);
     if (r.ring.length > PRE_ROLL) r.ring.shift();
     const current = r.speech;
     if (!current || current.finishing) return;
     this.trackEcho(r, current);
+    if (speech) this.detectOverlap(r, current, frame.length);
     if (++current.count >= MAX_UTTERANCE_FRAMES) { void this.speechEnd(r, true); return; }
     if (r.codec === 'ogg-opus') current.frames.push(frame);
     else this.sendAudio(r, pcm16(frame));
@@ -578,11 +581,31 @@ export class CallManager {
       r.up++;
     }
   }
-  private speechStart(r: Run) {
+  private playingReply(r: Run): Turn | undefined {
+    const turn = r.turn;
+    if (r.played && turn && !turn.status && !turn.cancelled && !turn.playbackDone) return turn;
+  }
+  private detectOverlap(r: Run, speech: Utterance, speechSamples: number) {
+    const turn = this.playingReply(r);
+    if (!turn || speech.confirmed) return;
+    if (speech.overlap?.turn !== turn) {
+      speech.overlap = { turn, samples: 0 };
+      r.playback.duck(true);
+    }
+    // Count only positive VAD frames of this utterance over the same reply.
+    // The silence hangover and pre-roll are not evidence of sustained speech.
+    const configured = r.profile.vad?.barge_in_ms ?? DEFAULT_BARGE_IN_MS;
+    const ms = configured >= 1 && configured <= MAX_BARGE_IN_MS ? configured : DEFAULT_BARGE_IN_MS;
+    speech.overlap.samples += speechSamples;
+    if (speech.overlap.samples * 1000 >= ms * VAD_SAMPLE_RATE) this.confirm(r, speech);
+  }
+  private speechStart(r: Run, onsetSamples = 0) {
     if (!this.isCurrent(r) || !r.ready || this.state.active?.muted) return;
     r.held = true;
-    if (r.played && r.turn && !r.turn.status) r.playback.duck(true);
-    if (r.speech) return;
+    if (r.speech) {
+      if (this.playingReply(r)) r.playback.duck(true);
+      return;
+    }
     const speech: Utterance = { id: id(), frames: [], count: 0, finishing: false, discarded: false,
       echoOutput: new Map(), legacyEcho: this.legacyEcho(r) };
     this.trackEcho(r, speech);
@@ -592,11 +615,13 @@ export class CallManager {
     r.transcriptUtterance = speech.id;
     if (r.codec === 'ogg-opus') speech.frames = [...r.ring];
     else for (const frame of r.ring) this.sendAudio(r, pcm16(frame));
+    this.detectOverlap(r, speech, onsetSamples);
   }
   private async speechEnd(r: Run, valid: boolean) {
     r.held = false;
+    r.playback.duck(false);
     const speech = r.speech;
-    if (!speech || speech.finishing) { r.playback.duck(false); return; }
+    if (!speech || speech.finishing) return;
     const capture = r.captureAbort;
     this.trackEcho(r, speech);
     speech.finishing = true;
@@ -629,7 +654,6 @@ export class CallManager {
     if (this.isCurrent(r) && r.speech === speech && !this.state.active?.muted) {
       this.send(r, { type: speech.discarded ? 'speech.discard' : 'speech.end', utterance_id: speech.id });
     }
-    if (speech.discarded) r.playback.duck(false);
   }
   private pruneEcho(r: Run) {
     const now = Date.now();

@@ -1,3 +1,4 @@
+import { DEFAULT_BARGE_IN_MS } from '../services/voice/vadSettings';
 import { ApiError, cookieJsonFetch, cookieMutation } from './cookieFetch';
 import type { AppEnvName } from './endpoints/apps';
 import { saveVoiceCredentials } from './voiceCredentials';
@@ -53,7 +54,7 @@ export type VoiceProfile = {
   tts_provider_id: string;
   language: string;
   voice_by_language: Record<string, string>;
-  vad: { threshold: number; min_speech_ms: number; silence_ms: number };
+  vad: { threshold: number; min_speech_ms: number; silence_ms: number; barge_in_ms?: number };
   interrupt_policy: 'cancel' | 'queue';
   tool_cue: boolean;
   auto_hangup_min: number;
@@ -70,7 +71,7 @@ export type VoiceTestResult = {
 
 export const defaultVoiceProfile = (): VoiceProfile => ({
   enabled: false, stt_provider_id: '', tts_provider_id: '', language: 'auto', voice_by_language: {},
-  vad: { threshold: 0.5, min_speech_ms: 250, silence_ms: 600 },
+  vad: { threshold: 0.5, min_speech_ms: 250, silence_ms: 600, barge_in_ms: DEFAULT_BARGE_IN_MS },
   interrupt_policy: 'cancel', tool_cue: false, auto_hangup_min: 30,
 });
 

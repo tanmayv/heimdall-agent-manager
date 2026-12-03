@@ -53,13 +53,16 @@ Voice_Last_Test :: struct {
 	metrics: map[string]f64,
 }
 
+DEFAULT_VOICE_BARGE_IN_MS :: 1500
+MAX_VOICE_BARGE_IN_MS :: 10000
+
 Voice_Profile :: struct {
 	enabled: bool,
 	stt_provider_id, tts_provider_id, language: string,
 	voice_by_language: map[string]string,
 	vad: struct {
 		threshold: f64,
-		min_speech_ms, silence_ms: int,
+		min_speech_ms, silence_ms, barge_in_ms: int,
 	},
 	interrupt_policy: string,
 	tool_cue: bool,

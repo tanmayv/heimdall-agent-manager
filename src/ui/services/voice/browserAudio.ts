@@ -1,9 +1,10 @@
 import type { MicVAD } from '@ricky0123/vad-web';
 import { AUDIO_RATE } from './pcm';
+import type { VadSettings } from './vadSettings';
 
 export interface CaptureEvents {
-  frame(samples: Float32Array): void;
-  start(): void;
+  frame(samples: Float32Array, speech: boolean): void;
+  start(onsetSamples?: number): void;
   end(valid: boolean): void;
   lost(): void;
 }
@@ -12,8 +13,6 @@ export interface Capture {
   mute(muted: boolean): void;
   close(): void;
 }
-
-export interface VadSettings { threshold?: number; min_speech_ms?: number; silence_ms?: number }
 
 export async function openCapture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal,
   audioContext?: AudioContext, playbackReference?: AudioNode): Promise<Capture> {
@@ -34,11 +33,13 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
     const { MicVAD } = await import('@ricky0123/vad-web');
     signal.throwIfAborted();
     const assets = new URL(import.meta.env.BASE_URL + 'voice-assets/', document.baseURI).href;
+    const threshold = settings.threshold || 0.55;
+    let latestSpeechSamples = 0;
     vad = await MicVAD.new({
       audioContext, model: 'v5', baseAssetPath: assets, onnxWASMBasePath: assets, startOnLoad: false,
       ortConfig: ort => { ort.env.wasm.numThreads = 1; },
-      positiveSpeechThreshold: settings.threshold || 0.55,
-      negativeSpeechThreshold: Math.max(0.05, (settings.threshold || 0.55) - 0.15),
+      positiveSpeechThreshold: threshold,
+      negativeSpeechThreshold: Math.max(0.05, threshold - 0.15),
       minSpeechMs: settings.min_speech_ms || 128,
       redemptionMs: settings.silence_ms || 500,
       async getStream() {
@@ -91,8 +92,13 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
         }
         return stream;
       },
-      onFrameProcessed: (_probability, frame) => events.frame(frame),
-      onSpeechStart: events.start,
+      onFrameProcessed: (probability, frame) => {
+        const speech = probability.isSpeech >= threshold;
+        latestSpeechSamples = speech ? frame.length : 0;
+        events.frame(frame, speech);
+      },
+      // The VAD reports the onset frame just before reporting speech start.
+      onSpeechStart: () => events.start(latestSpeechSamples),
       onSpeechEnd: () => events.end(true),
       onVADMisfire: () => events.end(false),
     });

@@ -27,7 +27,9 @@ For ElevenLabs, use an HTTPS engine URL, `base_path: "/v1"`, `auth_style: "heade
 
 Optional provider fields are `base_path` (default `/v1`), `auth_style` (`bearer`, `header`, `query`, or `none`), `auth_name` (for header/query), `headers` (name, value, secret), `tls_verify` (default true), `ca_pem`, `connect_timeout_ms` (5,000), `request_timeout_ms` (30,000), `model`, `voice`, `language`, `speed` (1), `sample_rate` (24,000), `response_format` (`pcm`), and `extra_json` (a JSON object encoded as text). Do not put credentials in any configuration field. A secret header's value must be empty or absent. Hop-by-hop headers, Host, and Content-Length cannot be configured.
 
-A profile accepts `enabled`, `stt_provider_id`, `tts_provider_id`, `language` (default `auto`), `voice_by_language` (map from language code to voice), `vad` (`threshold`, `min_speech_ms`, `silence_ms`), `interrupt_policy` (`cancel` or `queue`), `tool_cue`, and `auto_hangup_min` (default 30, 0 disables). The selected providers must belong to the requester and match their STT/TTS role.
+A profile accepts `enabled`, `stt_provider_id`, `tts_provider_id`, `language` (default `auto`), `voice_by_language` (map from language code to voice), `vad` (`threshold`, `min_speech_ms`, `silence_ms`, `barge_in_ms`), `interrupt_policy` (`cancel` or `queue`), `tool_cue`, and `auto_hangup_min` (default 30, 0 disables). The selected providers must belong to the requester and match their STT/TTS role.
+
+`vad.barge_in_ms` (1–10,000, default 1,500) controls how much detected speech over the reply stops playback without waiting for transcription. Brief untranscribed sounds only duck playback. A non-echo transcript can still interrupt immediately.
 
 ## Resolve on connection
 

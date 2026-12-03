@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { Input, Panel, Text, Toggle } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
 import { voiceApi, type VoiceKind, type VoiceProfile, type VoiceProvider } from '../../../api/voice';
+import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS } from '../../../services/voice/vadSettings';
 import { VoiceButton, VoiceCheckbox, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
 
 export function VoiceProfileEditor({ initial, providers, onSave }: {
@@ -110,6 +111,9 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
             <VoiceField label="End-of-speech silence (ms)"><Input width="full" type="number" required min={1} max={10000}
               value={String(profile.vad.silence_ms)} data-debug-id="voice-profile-vad-silence"
               onChange={value => patch({ vad: { ...profile.vad, silence_ms: Number(value) } })} /></VoiceField>
+            <VoiceField label="Speech to stop playback (ms)"><Input width="full" type="number" required min={1} max={MAX_BARGE_IN_MS}
+              value={String(profile.vad.barge_in_ms ?? DEFAULT_BARGE_IN_MS)} data-debug-id="voice-profile-vad-barge-in"
+              onChange={value => patch({ vad: { ...profile.vad, barge_in_ms: Number(value) } })} /></VoiceField>
             <VoiceField label="Auto-hangup (minutes, 0 disables)"><Input width="full" type="number" required min={0} max={1440}
               value={String(profile.auto_hangup_min)} onChange={value => patch({ auto_hangup_min: Number(value) })}
               data-debug-id="voice-profile-auto-hangup" /></VoiceField>

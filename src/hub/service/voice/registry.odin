@@ -31,7 +31,7 @@ provider_defaults :: proc() -> c.Voice_Provider_Config {
 }
 
 profile_defaults :: proc() -> c.Voice_Profile {
-	return {language = "auto", interrupt_policy = "cancel", auto_hangup_min = 30, vad = {threshold = 0.5, min_speech_ms = 250, silence_ms = 600}}
+	return {language = "auto", interrupt_policy = "cancel", auto_hangup_min = 30, vad = {threshold = 0.5, min_speech_ms = 250, silence_ms = 600, barge_in_ms = c.DEFAULT_VOICE_BARGE_IN_MS}}
 }
 
 normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
@@ -175,7 +175,8 @@ validate_profile :: proc(repo: ^r.Voice_Repository, owner: string, p: c.Voice_Pr
 	}
 	if p.interrupt_policy != "cancel" && p.interrupt_policy != "queue" do return invalid("invalid interrupt policy")
 	if !(p.vad.threshold >= 0 && p.vad.threshold <= 1) || p.vad.min_speech_ms < 0 || p.vad.min_speech_ms > 5000 ||
-		p.vad.silence_ms < 1 || p.vad.silence_ms > 10000 || p.auto_hangup_min < 0 || p.auto_hangup_min > 1440 {
+		p.vad.silence_ms < 1 || p.vad.silence_ms > 10000 ||
+		p.vad.barge_in_ms < 1 || p.vad.barge_in_ms > c.MAX_VOICE_BARGE_IN_MS || p.auto_hangup_min < 0 || p.auto_hangup_min > 1440 {
 		return invalid("invalid voice profile timing")
 	}
 	for id, i in ([2]string{p.stt_provider_id, p.tts_provider_id}) {
