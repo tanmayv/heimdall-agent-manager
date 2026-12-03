@@ -68,33 +68,39 @@ export function deliveryPagePath(scope: 'tasks' | 'task-chains', id: string, cur
   return `/${scope}/${encodeURIComponent(id)}/delivery${suffix}`;
 }
 
-// WD-8 relay. Cached bridge observations are separate from the saved Hub refs.
+// WD-8 v1 relay. Cached bridge observations are separate from saved Hub refs.
 export interface DeliveryDetailRef {
-  clone_id: number;
+  clone_id: string;
+  bridge_id: string;
   branch: string;
-  head_sha?: string;
-  ahead?: number | null;
-  behind?: number | null;
-  dirty_files?: number | null;
-  landed_evidence?: 'ancestor' | 'content' | 'none';
-  cross_copy?: { status: 'same' | 'diverged'; other_clone_ids: number[] };
-  diffstat?: { files: number; insertions: number; deletions: number };
-  as_of?: string;
-  device_stale?: boolean;
+  head_sha: string;
+  ahead: number | null;
+  behind: number | null;
+  dirty_files: number | null;
+  landed_evidence: 'ancestor' | 'content' | 'none' | null;
+  cross_copy: { state: 'same' | 'diverged'; other_clone_ids: string[] } | null;
+  diffstat: { files: number; insertions: number; deletions: number; truncated: boolean } | null;
+  as_of: string;
 }
 export interface DeliveryOrphan {
-  branch?: string;
-  worktree?: string;
+  clone_id: string;
+  bridge_id: string;
+  kind: 'branch' | 'worktree';
+  name: string;
+  path: string | null;
   head_sha: string;
-  ahead?: number | null;
-  as_of?: string;
+  ahead: number | null;
+  as_of: string;
 }
-export interface DeliveryDetails {
-  status?: 'ok' | 'unavailable';
-  refs?: DeliveryDetailRef[] | null;
-  orphans?: DeliveryOrphan[] | null;
-  as_of?: string;
+export type DeliveryUnavailableReason = 'bridge_offline' | 'not_cached' | 'unsupported_vcs';
+interface DeliveryDetailsEnvelope {
+  v: 1;
+  as_of: string | null;
 }
+export type DeliveryDetails =
+  | (DeliveryDetailsEnvelope & { status: 'unavailable'; unavailable_reason: DeliveryUnavailableReason | null })
+  | (DeliveryDetailsEnvelope & { status: 'ok'; unavailable_reason: null } &
+    ({ refs: DeliveryDetailRef[]; orphans?: never } | { orphans: DeliveryOrphan[]; refs?: never }));
 export type DeliveryDetailsRequest = { chainId: string; directoryId: string; taskId?: string };
 export function deliveryDetailsPath({ chainId, directoryId, taskId }: DeliveryDetailsRequest) {
   const query = taskId ? `task_id=${encodeURIComponent(taskId)}` : 'orphans=1';

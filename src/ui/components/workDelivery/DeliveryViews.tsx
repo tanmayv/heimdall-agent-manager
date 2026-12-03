@@ -4,7 +4,7 @@ import {
   useFetchChainDeliveryQuery, useFetchTaskDeliveryQuery, useFetchDeliveryDetailsQuery,
   useLazyFetchChainDeliveryQuery, useLazyFetchTaskDeliveryQuery,
 } from '../../api/endpoints/tasks';
-import type { ChainDelivery, DeliveryBucket, DeliveryDetailRef, DeliveryDetailsRequest, DeliveryDirectory, DeliveryRef, DeliveryTask, TaskDelivery } from '../../api/workDelivery';
+import type { ChainDelivery, DeliveryBucket, DeliveryDetailRef, DeliveryDetails, DeliveryDetailsRequest, DeliveryDirectory, DeliveryRef, DeliveryTask, TaskDelivery } from '../../api/workDelivery';
 import { keyFor } from '../tasks/ticketModel';
 import { VaultText } from '../vault/VaultText';
 import { DeliveryStatus, DeliveryTime } from './DeliveryStatus';
@@ -22,14 +22,15 @@ function refLabel(ref: DeliveryRef) {
   return undefined;
 }
 
-function refIdentity(ref: { clone_id: number; branch: string }) {
+function refIdentity(ref: { clone_id: number | string; branch: string }) {
   return `${ref.clone_id}:${ref.branch}`;
 }
 
-function DeviceTable({ refs, diagnostics, unavailable = false }: {
+function DeviceTable({ refs, diagnostics, unavailable, directoryId }: {
   refs: DeliveryRef[];
   diagnostics?: DeliveryDetailRef[] | null;
-  unavailable?: boolean;
+  unavailable?: Extract<DeliveryDetails, { status: 'unavailable' }>;
+  directoryId?: string;
 }) {
   if (!refs.length) return <p className="px-3 py-2 text-caption text-muted">No registered work refs.</p>;
   const byRef = new Map((diagnostics || []).map((detail) => [refIdentity(detail), detail]));
@@ -39,8 +40,9 @@ function DeviceTable({ refs, diagnostics, unavailable = false }: {
       <tbody>{refs.map((ref) => {
         const lookup = byRef.get(refIdentity(ref));
         // Don't combine measurements from a newer head with a saved older ref.
-        const detail = !ref.offline && lookup && (!lookup.head_sha || lookup.head_sha === ref.head_sha) ? lookup : undefined;
+        const detail = !ref.offline && lookup?.head_sha === ref.head_sha ? lookup : undefined;
         const evidence = detail?.landed_evidence;
+        const refUnavailable = ref.directory_id === directoryId ? unavailable : undefined;
         return <tr key={refIdentity(ref)}>
           <td>{ref.device || ref.bridge_id}</td>
           <td><DeliveryStatus status={ref.offline || ref.provider === 'jj' ? 'unknown' : ref.bucket}
@@ -48,14 +50,19 @@ function DeviceTable({ refs, diagnostics, unavailable = false }: {
             explanation={ref.offline ? 'Device offline. These are the last saved branch and head.'
               : ref.provider === 'jj' ? 'jj repositories are not supported for Git delivery tracking.' : undefined} />
             {ref.stale_base_possible && !ref.offline && <span className="block text-warning">Possible stale base</span>}
-            {detail?.device_stale && <span className="block text-warning">Device stale</span>}
             {evidence && evidence !== 'none' && <span className="block text-muted">{evidence === 'ancestor' ? 'Ancestor match' : 'Content match'}</span>}
-            {detail?.cross_copy?.status === 'diverged' && <span className="block text-warning">Copies diverged</span>}
+            {detail?.cross_copy?.state === 'diverged' && <span className="block text-warning">Copies diverged</span>}
           </td>
-          <td><code title={ref.head_sha || undefined}>{ref.branch || '—'}{ref.head_sha && ` · ${ref.head_sha.slice(0, 8)}`}</code></td>
+          <td><code title={ref.head_sha || undefined}>{ref.branch || '—'}{ref.head_sha && ` · ${ref.head_sha.slice(0, 8)}`}</code>
+            {detail?.diffstat && <span className="block text-muted">
+              {detail.diffstat.files}{detail.diffstat.truncated ? '+' : ''} files · +{detail.diffstat.insertions} / −{detail.diffstat.deletions}
+            </span>}
+          </td>
           <td className="tabular-nums">{detail?.ahead ?? '—'} / {detail?.behind ?? '—'}</td>
           <td className="tabular-nums">{detail?.dirty_files ?? '—'}</td>
-          <td>{(ref.offline || unavailable && !detail) && <span>Unavailable · </span>}<DeliveryTime value={detail?.as_of || ref.reported_at} /></td>
+          <td>{(ref.offline || refUnavailable) && <span>Unavailable · </span>}
+            <DeliveryTime value={detail?.as_of || ref.reported_at || refUnavailable?.as_of || undefined} />
+          </td>
         </tr>;
       })}</tbody>
     </table>
@@ -80,7 +87,7 @@ function useDeliveryDetails(chainId: string, directories: { id: string; label: s
     : directories.some(({ id }) => id === selection) ? selection : '';
   const args: DeliveryDetailsRequest = { chainId, directoryId, taskId };
   const query = useFetchDeliveryDetailsQuery(args, { skip: !directoryId || !chainId });
-  return { data: query.currentData, loading: query.isFetching, setSelection };
+  return { data: query.currentData, loading: query.isFetching, setSelection, directoryId };
 }
 
 function TaskDevices({ chainId, task }: { chainId: string; task: DeliveryTask }) {
@@ -90,12 +97,23 @@ function TaskDevices({ chainId, task }: { chainId: string; task: DeliveryTask })
     if (ref.directory_id && !ref.offline && ref.provider === 'git') dirs.set(ref.directory_id, ref.device || ref.directory_id);
   }
   const directories = [...dirs].map(([id, label]) => ({ id, label }));
-  const { data, loading, setSelection } = useDeliveryDetails(chainId, directories, task.task_id);
+  const { data, loading, setSelection, directoryId } = useDeliveryDetails(chainId, directories, task.task_id);
   return <>
     <DirectoryOptions directories={directories} onSelect={setSelection} />
     {loading && <p role="status" className="px-3 py-1 text-caption text-muted">Loading device observations…</p>}
-    <DeviceTable refs={refs} diagnostics={data?.refs} unavailable={data?.status === 'unavailable'} />
+    {data?.status === 'unavailable' && <p role="status" className="px-3 py-1 text-caption text-muted">{unavailableLabel(data)}</p>}
+    <DeviceTable refs={refs} directoryId={directoryId} diagnostics={data?.status === 'ok' ? data.refs : undefined}
+      unavailable={data?.status === 'unavailable' ? data : undefined} />
   </>;
+}
+
+function unavailableLabel(data: Extract<DeliveryDetails, { status: 'unavailable' }>) {
+  switch (data.unavailable_reason) {
+    case 'bridge_offline': return 'Bridge offline';
+    case 'not_cached': return 'No cached device observations';
+    case 'unsupported_vcs': return 'Unsupported repository';
+    default: return 'Device details unavailable';
+  }
 }
 
 function OrphanWorktrees({ chainId, directories }: { chainId: string; directories: DeliveryDirectory[] }) {
@@ -113,11 +131,11 @@ function OrphanDetails({ chainId, directories }: { chainId: string; directories:
     <p>Work beyond the destination with no registered ticket.</p>
     <DirectoryOptions directories={options} onSelect={setSelection} />
     {loading ? <p role="status">Loading orphan worktrees…</p> : data?.status === 'unavailable' ?
-      <p>Unavailable{data.as_of && <> · as of <DeliveryTime value={data.as_of} /></>}</p>
+      <p>{unavailableLabel(data)}{data.as_of && <> · as of <DeliveryTime value={data.as_of} /></>}</p>
       : data && (data.orphans?.length ? <ul className="grid gap-1">
-        {data.orphans.map((orphan) => <li key={`${orphan.worktree}:${orphan.branch}:${orphan.head_sha}`} className="flex flex-wrap gap-1.5">
-          <DeliveryStatus status="not_landed" label="Orphan worktree" />
-          <code>{orphan.branch || orphan.worktree || '—'} · {orphan.head_sha.slice(0, 8)}</code>
+        {data.orphans.map((orphan) => <li key={JSON.stringify([orphan.clone_id, orphan.kind, orphan.name, orphan.path])} className="flex flex-wrap gap-1.5">
+          <DeliveryStatus status="not_landed" label={orphan.kind === 'worktree' ? 'Orphan worktree' : 'Orphan branch'} />
+          <code title={orphan.path || undefined}>{orphan.name} · {orphan.head_sha.slice(0, 8)}</code>
           <span>{orphan.ahead ?? '—'} ahead · No linked ticket</span>
           <DeliveryTime value={orphan.as_of} />
         </li>)}

@@ -779,12 +779,14 @@ export const tasksApi = heimdallApi.injectEndpoints({
       queryFn: async (args, { signal }) => {
         try {
           const data = unwrapData(await cookieJsonFetch(deliveryDetailsPath(args), { signal }));
-          if (data?.status === 'unavailable') return { data };
-          if (!data || (data.refs != null && !Array.isArray(data.refs))
-            || (data.orphans != null && !Array.isArray(data.orphans))) throw new Error('Invalid delivery details');
+          if (data?.v !== 1) throw new Error('Unsupported delivery details version');
+          if (data.status === 'unavailable') return { data };
+          if (data.status !== 'ok' || !Array.isArray(args.taskId ? data.refs : data.orphans)) {
+            throw new Error('Invalid delivery details');
+          }
           return { data };
         } catch {
-          return { data: { status: 'unavailable' } };
+          return { data: { v: 1, status: 'unavailable', unavailable_reason: null, as_of: null } };
         }
       },
     }),
