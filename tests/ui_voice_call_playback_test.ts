@@ -19,14 +19,17 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   const wire: any[] = [];
   const cancellations: any[] = [];
   const spoken: string[] = [];
+  const releases: string[] = [];
   let capture: any, playing: (value: boolean) => void;
   const socket: any = {
-    readyState: 1, bufferedAmount: 0, send(text: string) { wire.push(JSON.parse(text)); }, close() {},
+    readyState: 1, bufferedAmount: 0,
+    send(value: string | Uint8Array) { wire.push(typeof value === 'string' ? JSON.parse(value) : { type: 'audio' }); },
+    close() {},
   };
   const focus = { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' };
   const env: CallEnvironment = {
     deviceId: 'tab', async acquire() { return { conflict: false, focus }; },
-    async release() {},
+    async release(selected) { releases.push(selected.session_id); },
     async connect() { return socket; },
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
     playback(update) { playing = update; return playback(update); },
@@ -65,9 +68,10 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     return wire.filter(event => event.type === 'speech.start').at(-1).utterance_id;
   };
   const endSpeech = () => capture.end(true);
+  const speechFrame = () => capture.frame(new Float32Array(512));
   const deliverTranscript = async (utterance_id: string, text: string) => {
     control({ type: 'transcript.final', utterance_id, text });
-    control({ type: 'speech.ready', utterance_id });
+    if (socket.onmessage) control({ type: 'speech.ready', utterance_id });
     await setImmediate();
   };
   const say = async (text: string) => {
@@ -87,8 +91,121 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     socket.onmessage({ data: pcm.buffer });
   };
   return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech,
-    beginSpeech, endSpeech, deliverTranscript, say, spoken, sendPCM };
+    beginSpeech, endSpeech, speechFrame, deliverTranscript, say, spoken, sendPCM, releases };
 }
+
+test('spoken mute keeps STT open without ducking or sending muted speech to the agent', async t => {
+  const ducks: boolean[] = [];
+  const f = await fixture(t, () => ({ ...playbackStub(), duck: value => ducks.push(value) }));
+  f.acknowledge('running');
+  f.observe('Still working.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
+  await setImmediate();
+  const id = f.beginSpeech();
+  for (const text of ['Nin', 'jee, call ', 'MUTE!']) {
+    f.control({ type: 'transcript.partial', utterance_id: id, text });
+    assert.equal(f.manager.snapshot().active?.muted, false, 'drafts are not commands yet');
+  }
+  assert.deepEqual(f.cancellations, []);
+  await f.endSpeech();
+  await f.deliverTranscript(id, 'NINJEE, call MUTE!');
+  assert.equal(f.manager.snapshot().active?.muted, true);
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'command', text: 'Muted' });
+  ducks.length = 0;
+
+  const mutedSpeech = f.beginSpeech();
+  f.speechFrame();
+  f.control({ type: 'transcript.partial', utterance_id: mutedSpeech, text: 'Do not post this' });
+  await f.endSpeech();
+  await f.deliverTranscript(mutedSpeech, 'Do not post this');
+  assert.ok(f.wire.some(event => event.type === 'audio'), 'muted audio still goes to the STT relay');
+  assert.ok(!ducks.includes(true));
+  assert.deepEqual(f.cancellations, []);
+  assert.ok(!f.wire.some(event => ['barge_in', 'mute', 'unmute'].includes(event.type)));
+  assert.deepEqual(f.spoken, []);
+
+  await f.say('Injy, call un-mute.');
+  assert.equal(f.manager.snapshot().active?.muted, false);
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'command', text: 'Unmuted' });
+  await f.say('Please continue.');
+  assert.deepEqual(f.spoken, ['Please continue.']);
+  assert.equal(f.cancellations.length, 1, 'ordinary speech can interrupt again');
+});
+
+test('a command-shaped interim transcript does not consume a longer final sentence', async t => {
+  const f = await fixture(t);
+  const id = f.beginSpeech();
+  f.control({ type: 'transcript.partial', stage: 'snapshot', utterance_id: id, text: 'Ninja, end the call' });
+  assert.ok(f.manager.snapshot().active);
+  await f.endSpeech();
+  await f.deliverTranscript(id, 'Ninja, end the call is the phrase I want you to explain.');
+  await f.say('What happens if I say Ninjy call mute?');
+  assert.deepEqual(f.spoken, [
+    'Ninja, end the call is the phrase I want you to explain.',
+    'What happens if I say Ninjy call mute?',
+  ]);
+  assert.equal(f.manager.snapshot().active?.muted, false);
+  assert.deepEqual(f.releases, []);
+});
+
+test('speaker echo cannot issue a spoken command or turn a longer transcript into a command', async t => {
+  const f = await fixture(t);
+  f.acknowledge('running');
+  f.observe('Ninjy end call.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
+  await setImmediate();
+  const [turn] = f.tts();
+  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq,
+    segment_id: 'echo', text: 'Ninjy end call.' });
+  f.sendPCM();
+  await f.say('Ninjy end call.');
+  assert.ok(f.manager.snapshot().active, 'the call did not hang up on its own reply');
+  assert.deepEqual(f.spoken, []);
+  await f.say('Ninjy end call. Ninjy call mute.');
+  assert.equal(f.manager.snapshot().active?.muted, false);
+  assert.deepEqual(f.spoken, ['Ninjy call mute.'], 'the raw non-command stays ordinary speech after echo removal');
+});
+
+test('the mute button discards open audio once without disabling subsequent spoken commands', async t => {
+  const f = await fixture(t);
+  const id = f.beginSpeech();
+  f.speechFrame();
+  f.manager.toggleMute();
+  await f.endSpeech();
+  assert.deepEqual(f.wire.filter(event => event.utterance_id === id).map(event => event.type), ['speech.start', 'speech.discard']);
+  await f.deliverTranscript(id, 'Speech from before the button press.');
+  await f.say('Ninjy call unmute');
+  assert.equal(f.manager.snapshot().active?.muted, false);
+  assert.deepEqual(f.spoken, []);
+});
+
+for (const command of ['Ninjy end call', 'Ninja, end the call!', 'Ninji, hang up.']) {
+  test('spoken hang-up releases the call while muted (' + command + ')', async t => {
+    const f = await fixture(t);
+    f.manager.toggleMute();
+    await f.say(command);
+    assert.equal(f.manager.snapshot().active, undefined);
+    assert.deepEqual(f.releases, ['call']);
+    assert.deepEqual(f.spoken, []);
+    assert.deepEqual(f.cancellations, []);
+  });
+}
+
+test('a mute cycle cannot release a spoken turn still waiting for a stop acknowledgement', async t => {
+  const stop = Promise.withResolvers<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, () => stop.promise);
+  f.acknowledge('running');
+  f.observe('Still working.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
+  await setImmediate();
+  await f.say('This was queued before mute');
+  assert.equal(f.cancellations.length, 1);
+  assert.deepEqual(f.spoken, []);
+  f.manager.toggleMute();
+  f.manager.toggleMute();
+  stop.resolve();
+  await setImmediate();
+  assert.deepEqual(f.spoken, []);
+  await f.say('This was recorded after unmute.');
+  assert.deepEqual(f.spoken, ['This was recorded after unmute.']);
+});
 
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
   const f = await fixture(t);
