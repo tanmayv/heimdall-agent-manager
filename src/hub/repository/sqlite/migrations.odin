@@ -871,6 +871,8 @@ MIGRATION_BUDGETS_002_ACCOUNT_USAGE :: #load("migrations/budgets_002_account_usa
 
 MIGRATION_299_EXTENSION_VERSION_SYNC :: #load("migrations/299_extension_version_sync_0_5_113.sql", string)
 
+MIGRATION_300_EXTENSION_VERSION_SYNC :: #load("migrations/300_extension_version_sync_0_5_114.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1223,6 +1225,7 @@ migration_order :: [?]string {
 	"budgets_001_quota_tables.sql",
 	"budgets_002_account_usage.sql",
 	"299_extension_version_sync_0_5_113.sql",
+	"300_extension_version_sync_0_5_114.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1843,6 +1846,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "300_extension_version_sync_0_5_114.sql" do return strings.clone(MIGRATION_300_EXTENSION_VERSION_SYNC)
 	if name == "299_extension_version_sync_0_5_113.sql" do return strings.clone(MIGRATION_299_EXTENSION_VERSION_SYNC)
 	if name == "budgets_002_account_usage.sql" do return strings.clone(MIGRATION_BUDGETS_002_ACCOUNT_USAGE)
 	if name == "budgets_001_quota_tables.sql" do return strings.clone(MIGRATION_BUDGETS_001_QUOTA_TABLES)
