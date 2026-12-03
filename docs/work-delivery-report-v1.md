@@ -87,9 +87,11 @@ integration-needed events. WD-5 consumes Delivery reads and bridge diagnostics.
 
 An authenticated agent may run `ham-ctl task branch register <task-id>
 --directory-id <id> --branch <ref> [--base-sha <sha>]`. The directory must
-already have a clone identity from a bridge report. Registration records a
-pointer with an unknown bucket until the bridge observes the branch. It
-does not run Git or change the workflow state.
+already have a clone identity from a bridge report. Registration and retries
+use the clone at the directory's current bridge and path. A registration
+retained on a previous clone cannot satisfy a retry after a move. Registration
+records a pointer with an unknown bucket until the bridge observes the branch.
+It does not run Git or change the workflow state.
 
 ## Delivery reads and chain discovery
 

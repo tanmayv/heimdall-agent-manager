@@ -260,17 +260,31 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 	return {}
 }
 
-WD_REGISTER :: `
-INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
-SELECT t.task_id,c.clone_id,d.directory_id,?5,?6,'',2,0,0,0
+// Resolve the current directory mapping identically for a registration and
+// its no-op check. Historical clones on the same bridge are not candidates.
+WD_REGISTER_SCOPE :: `
 FROM tasks t
 JOIN task_chain_directories d ON d.directory_id=?4 AND d.chain_id=t.chain_id AND d.owner_user_id=t.owner_user_id
 JOIN vcs_clones c ON c.bridge_id=d.bridge_id AND c.path=d.path
+JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=t.owner_user_id
+`
+
+WD_REGISTER :: `
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
+SELECT t.task_id,c.clone_id,d.directory_id,?5,?6,'',2,0,0,0
+` + WD_REGISTER_SCOPE + `
 LEFT JOIN task_work_state s ON s.task_id=t.task_id
 WHERE t.task_id=?3 AND t.owner_user_id=?1 AND d.bridge_id=?2
   AND (s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done')))
 ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET base_sha=excluded.base_sha
 WHERE task_work_refs.directory_id=excluded.directory_id AND task_work_refs.base_sha='' AND excluded.base_sha<>''
+`
+
+WD_REGISTER_REPLAY :: `
+SELECT ?6='' OR w.base_sha=?6
+` + WD_REGISTER_SCOPE + `
+JOIN task_work_refs w ON w.task_id=t.task_id AND w.clone_id=c.clone_id AND w.branch=?5 AND w.directory_id=d.directory_id
+WHERE t.task_id=?3 AND t.owner_user_id=?1 AND d.bridge_id=?2
 `
 
 wd_register :: proc(ctx: rawptr, owner, bridge, task: string, r: domain.Work_Registration) -> domain.Domain_Error {
@@ -280,9 +294,7 @@ wd_register :: proc(ctx: rawptr, owner, bridge, task: string, r: domain.Work_Reg
 	if err.code != .None do return err
 	if changes > 0 do return wd_refresh_task_states(conn,owner,"",[]string{task})
 	args := [?]WD_Arg{owner,bridge,task,r.directory_id,r.branch,r.base_sha}
-	stmt, check_err := wd_prepare(conn,`SELECT ?6='' OR w.base_sha=?6 FROM task_work_refs w
-	  JOIN tasks t ON t.task_id=w.task_id JOIN vcs_clones c ON c.clone_id=w.clone_id
-	  WHERE t.owner_user_id=?1 AND c.bridge_id=?2 AND w.task_id=?3 AND w.directory_id=?4 AND w.branch=?5`,args[:])
+	stmt, check_err := wd_prepare(conn,WD_REGISTER_REPLAY,args[:])
 	if check_err.code != .None do return check_err
 	defer sqlite3_finalize(stmt)
 	switch sqlite3_step(stmt) {

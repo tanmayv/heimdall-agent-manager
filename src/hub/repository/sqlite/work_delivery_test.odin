@@ -693,3 +693,88 @@ test_wd_directory_remaps_keep_ref_origin_on_original_clone :: proc(t: ^testing.T
 		}
 	}
 }
+
+wd_test_move_directory :: proc(f: ^WD_Fixture, bridge, path: string) -> (bool, domain.Domain_Error) {
+	// Directory snapshots own strings that are only needed within this test.
+	context.allocator=context.temp_allocator
+	impl: Taskchain_Repo_SQLite
+	repo := new_taskchain_repository(&impl,&f.conn)
+	dir,found,get_err := iface.taskchain_get_directory(&repo,"dir_a","chain_a","alice")
+	if !found do return false,get_err
+	dir.bridge_id,dir.path=bridge,path
+	_,saved,save_err := iface.taskchain_save_directory(&repo,dir)
+	return saved,save_err
+}
+
+@(test)
+test_wd_registration_replay_follows_current_directory_mapping :: proc(t: ^testing.T) {
+	cases := [?]struct { name, bridge, path: string }{
+		{"path only", "bridge_a", "/moved"},
+		{"bridge only", "bridge_b", "/repo"},
+		{"bridge and path", "bridge_b", "/moved"},
+	}
+	for tc, i in cases {
+		f: WD_Fixture
+		defer close(&f.conn)
+		if !wd_fixture(t,&f) do return
+		if i==0 {
+			wd_explain(t,&f,WD_REGISTER,"sqlite_autoindex_vcs_clones_1")
+			wd_explain(t,&f,WD_REGISTER_REPLAY,"sqlite_autoindex_vcs_clones_1")
+		}
+		original := wd_sample()
+		wd_apply_ok(t,&f,original)
+		reg := domain.Work_Registration{directory_id="dir_a",branch="ticket/first",base_sha=WD_HEAD_A}
+		err := delivery.register(&f.service,f.agent,"task_0000",reg)
+		if !testing.expectf(t,err.code==domain.Error_Code.None,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.None,err.code,err.message) do return
+
+		saved,save_err := wd_test_move_directory(&f,tc.bridge,tc.path)
+		if !testing.expect(t,saved,save_err.message) do return
+		agent, bridge := f.agent, f.bridge
+		agent.bridge_id,bridge.bridge_id=tc.bridge,tc.bridge
+
+		// An existing registration on the old clone is not proof of one at
+		// the new location. Only a report establishes the newly mapped clone.
+		before := wd_changes(f.conn.db)
+		err=delivery.register(&f.service,agent,"task_0000",reg)
+		testing.expectf(t,err.code==domain.Error_Code.Not_Found,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.Not_Found,err.code,err.message)
+		testing.expect_value(t,wd_changes(f.conn.db),before)
+		current := original
+		current.repo.remote_url_norm="https://example.org/moved"
+		err=delivery.apply_report(&f.service,bridge,current)
+		if !testing.expectf(t,err.code==domain.Error_Code.None,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.None,err.code,err.message) do return
+		reg.base_sha=WD_HEAD_B
+		err=delivery.register(&f.service,agent,"task_0000",reg)
+		if !testing.expectf(t,err.code==domain.Error_Code.None,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.None,err.code,err.message) do return
+
+		before=wd_changes(f.conn.db)
+		err=delivery.register(&f.service,agent,"task_0000",reg)
+		testing.expectf(t,err.code==domain.Error_Code.None,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.None,err.code,err.message)
+		reg.base_sha=WD_HEAD_A
+		err=delivery.register(&f.service,agent,"task_0000",reg)
+		testing.expectf(t,err.code==domain.Error_Code.Conflict,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.Conflict,err.code,err.message)
+		foreign_agent := agent
+		foreign_agent.user_id="bob"
+		err=delivery.register(&f.service,foreign_agent,"task_0000",reg)
+		testing.expectf(t,err.code==domain.Error_Code.Not_Found,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.Not_Found,err.code,err.message)
+		if tc.bridge!=f.agent.bridge_id {
+			err=delivery.register(&f.service,f.agent,"task_0000",reg)
+			testing.expectf(t,err.code==domain.Error_Code.Not_Found,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.Not_Found,err.code,err.message)
+		}
+		err=delivery.apply_report(&f.service,f.bridge,original)
+		want := domain.Error_Code.Conflict if tc.bridge==f.bridge.bridge_id else domain.Error_Code.Not_Found
+		testing.expectf(t,err.code==want,"%s: expected %v, got %v (%s)",tc.name,want,err.code,err.message)
+		testing.expect_value(t,wd_changes(f.conn.db),before)
+
+		saved,save_err=wd_test_move_directory(&f,f.bridge.bridge_id,"/repo")
+		if !testing.expect(t,saved,save_err.message) do return
+		before=wd_changes(f.conn.db)
+		err=delivery.register(&f.service,f.agent,"task_0000",reg)
+		testing.expectf(t,err.code==domain.Error_Code.None,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.None,err.code,err.message)
+		reg.base_sha=WD_HEAD_B
+		err=delivery.register(&f.service,f.agent,"task_0000",reg)
+		testing.expectf(t,err.code==domain.Error_Code.Conflict,"%s: expected %v, got %v (%s)",tc.name,domain.Error_Code.Conflict,err.code,err.message)
+		testing.expect_value(t,wd_changes(f.conn.db),before)
+		testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs"),i64(2))
+		testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
+	}
+}
