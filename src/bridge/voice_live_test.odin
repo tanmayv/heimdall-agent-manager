@@ -68,6 +68,24 @@ voice_bridge_streaming_text_keeps_split_code_private :: proc(t: ^testing.T) {
 }
 
 @(test)
+voice_bridge_streaming_reply_preserves_every_sentence_across_paragraphs :: proc(t: ^testing.T) {
+	first :: "Text to speech is much more expensive."
+	paragraph :: first + " ElevenLabs charges it per character, so a minute of spoken reply costs roughly 5 to 15 cents depending on your plan. Speech to text is charged per minute of audio, at about half a cent to a cent and a half per minute. Prices change, so those are rough figures."
+	second :: "Long agent replies being read aloud are probably what's using up your credits."
+	reply := paragraph + "\n\n" + second
+	for chunk_size in 1..=len(reply) {
+		entry := Bridge_Voice_Attachment{tts_command = c.Voice_Test_Command{}, start_tick = time.tick_now()}
+		defer bridge_voice_tts_destroy(&entry)
+		for start := 0; start < len(reply); start += chunk_size {
+			end := min(start+chunk_size, len(reply))
+			bridge_voice_tts_text(&entry, {turn_id = "reply", turn_seq = 1, text = reply[start:end], final = end == len(reply)})
+		}
+		got := strings.join(entry.groups[:], " ", context.temp_allocator)
+		testing.expect(t, got == paragraph + " " + second, fmt.tprintf("chunk size %d: %q", chunk_size, got))
+	}
+}
+
+@(test)
 voice_bridge_remembers_stale_cancellations_across_long_calls :: proc(t: ^testing.T) {
 	entry := Bridge_Voice_Attachment{tts_command = c.Voice_Test_Command{}}
 	defer bridge_voice_tts_destroy(&entry)

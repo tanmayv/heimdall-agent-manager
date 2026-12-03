@@ -12,6 +12,9 @@ ELEVEN_FRAME_LIMIT :: 2 * 1024 * 1024
 ELEVEN_WIRE_LIMIT :: 16 * 1024 * 1024
 
 @(private)
+ELEVEN_PCM_CHUNK_BYTES :: 8 * 1024
+
+@(private)
 elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: Synthesis_Format,
                          consume: httpc.Body_Consumer, userdata: rawptr) -> (out: Synthesis, meter: Meter, err: Speech_Error) {
 	start := time.tick_now()
@@ -88,10 +91,19 @@ elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: 
 	received, wire := 0, 0
 	pending: Maybe(byte)
 	final := false
-	deliver :: proc(consume: httpc.Body_Consumer, userdata: rawptr, audio: ^[dynamic]byte, bytes: []byte) -> bool {
+	deliver :: proc(consume: httpc.Body_Consumer, userdata: rawptr, audio: ^[dynamic]byte, bytes: []byte, format: Synthesis_Format) -> bool {
 		if len(bytes) == 0 do return true
-		if consume != nil do return consume(userdata, bytes)
-		append(audio, ..bytes)
+		if consume == nil {
+			append(audio, ..bytes)
+			return true
+		}
+		if format != .PCM do return consume(userdata, bytes)
+		// A single valid provider event can exceed the live bridge's entire
+		// PCM queue. Its boundaries are not playback boundaries. Offer
+		// sample-aligned chunks so the bridge can apply normal backpressure.
+		for i := 0; i < len(bytes); i += ELEVEN_PCM_CHUNK_BYTES {
+			if !consume(userdata, bytes[i:min(i+ELEVEN_PCM_CHUNK_BYTES, len(bytes))]) do return false
+		}
 		return true
 	}
 	for !final {
@@ -130,7 +142,7 @@ elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: 
 		if format == .PCM {
 			if carry, has_carry := pending.?; has_carry {
 				pair := [2]byte{carry, bytes[0]}
-				if !deliver(consume, userdata, &audio, pair[:]) do return out, meter, "voice_cancelled"
+				if !deliver(consume, userdata, &audio, pair[:], format) do return out, meter, "voice_cancelled"
 				pending = nil
 				bytes = bytes[1:]
 			}
@@ -139,7 +151,7 @@ elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: 
 				bytes = bytes[:len(bytes)-1]
 			}
 		}
-		if !deliver(consume, userdata, &audio, bytes) do return out, meter, "voice_cancelled"
+		if !deliver(consume, userdata, &audio, bytes, format) do return out, meter, "voice_cancelled"
 	}
 	if received == 0 do return {}, {}, "voice_empty_audio"
 	if _, odd := pending.?; odd do return out, meter, "voice_incomplete_pcm_sample"
