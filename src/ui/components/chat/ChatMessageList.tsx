@@ -1,4 +1,5 @@
-import { useCallSnapshot } from '../voice/CallProvider';
+import { useCallSnapshot, useReadAloudProvider } from '../voice/CallProvider';
+import { canReadMessage, useMessagePlayback } from './useMessagePlayback';
 import { InterruptedVoiceBody, VoiceBadge } from '../voice/VoiceMessage';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode, RefObject, UIEvent } from 'react';
@@ -6,7 +7,7 @@ import { useSelector } from 'react-redux';
 import Markdown from '../Markdown';
 import { replyPhase, settleReply, useLiveReplies, useReplyMotionVersion } from './replyMotion';
 import { useSettleWithoutReveal, type StreamRevealOptions } from './streamReveal';
-import ChatHoverCopyButton from '../ChatHoverCopyButton';
+import ChatHoverCopyButton, { chatInlineActionClass } from '../ChatHoverCopyButton';
 import { VaultText } from '../vault/VaultText';
 import {
   isVaultArmored,
@@ -304,7 +305,7 @@ function DefaultMessageBody({ body, reveal }: { body: string; reveal?: StreamRev
 // The copy text is resolved ahead of the click: iOS Safari rejects a clipboard write made
 // after an `await` in the handler, so decrypting on click would fail on mobile. Until the
 // plaintext is ready the button holds the masked body, so ciphertext is never copied.
-function MessageCopyButton({ debugId, body, className }: { debugId: string; body: string; className?: string }) {
+function MessageCopyButton({ debugId, body, className, inlineAction }: { debugId: string; body: string; className?: string; inlineAction?: boolean }) {
   const activeKey = useSelector(selectActiveVaultKey);
   const [text, setText] = useState(() => maskVaultArmored(body));
 
@@ -319,7 +320,7 @@ function MessageCopyButton({ debugId, body, className }: { debugId: string; body
     };
   }, [body, activeKey]);
 
-  return <ChatHoverCopyButton debugId={debugId} text={text} className={className} />;
+  return <ChatHoverCopyButton debugId={debugId} text={text} className={className} inlineAction={inlineAction} />;
 }
 
 export default function ChatMessageList({
@@ -424,6 +425,10 @@ export default function ChatMessageList({
   const isUnlocked = useSelector(selectIsVaultUnlocked);
   const installedKey = useSelector(selectActiveVaultKey);
   const activeKey = isUnlocked ? installedKey : null;
+  const layoutVisible = usePaneLayoutVisible();
+  const configuredReadAloudProvider = useReadAloudProvider();
+  const playbackProvider = layoutVisible ? configuredReadAloudProvider : '';
+  const playback = useMessagePlayback(playbackProvider, conversationKey, activeKey, messages);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -1066,7 +1071,6 @@ export default function ChatMessageList({
   // A pane the layout hid while staying mounted (a pager page, a tile behind a
   // maximised one, the main area under a maximised aux dock) lands on the latest
   // message again when it is shown, like a fresh open.
-  const layoutVisible = usePaneLayoutVisible();
   const wasLayoutVisibleRef = useRef(layoutVisible);
   useLayoutEffect(() => {
     const wasVisible = wasLayoutVisibleRef.current;
@@ -1284,6 +1288,9 @@ export default function ChatMessageList({
             const options = eligible || optionsPending ? visibleMessageOptions(message, Boolean(activeKey)) : [];
             const questionGroup = message.messageType === 'multi_question' ? parseQuestionGroup(message.metadata) : null;
             const replyMotion = replyPhase(message.key);
+            const canPlay = Boolean(playbackProvider && canReadMessage(message, activeKey));
+            const playing = playback.playing === message.key;
+            const playLabel = playing ? 'Stop reading message' : 'Read message aloud';
             const reveal: StreamRevealOptions | undefined = replyMotion ? {
               enabled: replyMotion === 'revealing',
               onSettled: () => settleReply(message.key),
@@ -1342,7 +1349,19 @@ export default function ChatMessageList({
                     // settles, then fades it in, with the meta line after it.
                     <div data-debug-id={`${debugPrefix}-message-actions-${message.messageId}`} data-chat-actions="" data-reply-chrome={replyMotion || undefined}
                       className={`mt-1 flex min-h-11 w-full items-center justify-end gap-1.5 text-[10px] text-faint sm:min-h-8${replyMotion === 'revealing' ? ' reply-chrome-held' : ''}`}>
-                      <MessageCopyButton debugId={`${debugPrefix}-message-copy-btn-${message.messageId}`} body={message.body} className={`rounded-full border border-subtle bg-surface/80 shadow-lg${replyMotion === 'settled' ? ' reply-chrome-in' : ''}`} />
+                      {canPlay ? (
+                        <div className={`mr-auto flex items-center gap-1.5${replyMotion === 'settled' ? ' reply-chrome-in' : ''}`}>
+                          <MessageCopyButton debugId={`${debugPrefix}-message-copy-btn-${message.messageId}`} body={message.body} inlineAction />
+                          <button type="button" aria-label={playLabel} title={playLabel}
+                            disabled={replyMotion === 'revealing'} className={chatInlineActionClass}
+                            data-debug-id={`${debugPrefix}-message-play-${message.messageId}`}
+                            onClick={() => playback.toggle(message)}>
+                            <Icon name={playing ? 'stop-outline' : 'play-outline'} size="sm" />
+                          </button>
+                        </div>
+                      ) : (
+                        <MessageCopyButton debugId={`${debugPrefix}-message-copy-btn-${message.messageId}`} body={message.body} className={`rounded-full border border-subtle bg-surface/80 shadow-lg${replyMotion === 'settled' ? ' reply-chrome-in' : ''}`} />
+                      )}
                       {(voice?.source === 'call' || voice?.source === 'typed' || voice?.reply || interrupted) && <VoiceBadge interrupted={interrupted} />}
                       {renderMessageMeta ? renderMessageMeta(message) : null}
                       {timestamp.label ? <time data-debug-id={`${debugPrefix}-message-${message.messageId}-time`} dateTime={timestamp.iso} title={timestamp.iso} className={replyMotion === 'settled' ? 'reply-meta-in' : undefined}>{timestamp.label}</time> : null}
@@ -1350,6 +1369,9 @@ export default function ChatMessageList({
                         <span data-debug-id={`${debugPrefix}-message-${message.messageId}-status`} title={delivery.label} className={delivery.tone}>{delivery.glyph} {delivery.label}</span>
                       ) : null}
                     </div>
+                  )}
+                  {playbackProvider && playback.issue?.key === message.key && (
+                    <p role="status" className="text-body-sm text-muted">{playback.issue.text}</p>
                   )}
                 </div>
               </div>

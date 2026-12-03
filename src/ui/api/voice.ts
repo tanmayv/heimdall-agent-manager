@@ -103,4 +103,10 @@ export const voiceApi = {
   },
   test: (id: string, input: VoiceTestInput): Promise<VoiceTestResult> =>
     cookieMutation(providerPath(id) + '/test', 'POST', input),
+  playback: (providerId: string, text: string, offset: number, signal: AbortSignal):
+    Promise<{ audio_b64: string; next_offset: number }> =>
+      cookieJsonFetch('/voice/playback', {
+        method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider_id: providerId, text, offset }), signal,
+      }),
 };

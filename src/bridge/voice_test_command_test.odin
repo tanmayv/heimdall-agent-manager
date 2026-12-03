@@ -78,6 +78,69 @@ test_voice_command_checks_local_app_generation_before_speech :: proc(t: ^testing
 }
 
 @(test)
+test_read_aloud_long_pcm_crosses_dispatch_without_replay_cache :: proc(t: ^testing.T) {
+	sync.mutex_guard(&bridge_test_config_mutex)
+	worker := &bridge_dispatch_workers[0]
+	old_worker := worker^
+	old_outputs, old_bytes := bridge_dispatch_outputs, bridge_dispatch_outbox_bytes
+	defer {
+		for out in bridge_dispatch_outputs do delete(out.text, runtime.default_allocator())
+		delete(bridge_dispatch_outputs)
+		delete(worker.last_result, runtime.default_allocator())
+		worker^ = old_worker
+		bridge_dispatch_outputs, bridge_dispatch_outbox_bytes = old_outputs, old_bytes
+	}
+	worker^ = {current_command_id = "cmd_playback_fixture", current_generation = 1}
+	bridge_dispatch_outputs = make([dynamic]Bridge_Dispatch_Output, runtime.default_allocator())
+	bridge_dispatch_outbox_bytes = 0
+
+	pcm := fake.wav(23, 24_000)[44:]
+	for &b, i in pcm do b = byte(i % 251)
+	engine: fake.Engine
+	if !testing.expect(t, fake.start(&engine, string(pcm))) do return
+	defer fake.destroy(&engine)
+	command := c.Voice_Test_Command{type = "voice_test", command_id = worker.current_command_id,
+		provider_id = "vp_fixture", op = "tts", text = "The final totals were 192837, 495768, 812356, 951732, 861293 and 319856.",
+		playback = true, config = {kind = "tts", protocol = "openai-speech", base_path = "/v1",
+			model = "fixture", voice = "default", speed = 1, request_timeout_ms = 3000,
+			location = {kind = "bridge", bridge_id = bridge_config.daemon_id, scheme = "http", host = "127.0.0.1", port = engine.port}}}
+	wire, err := json.marshal(command, allocator = context.temp_allocator)
+	if !testing.expect(t, err == nil) do return
+	bridge_hub_handle_voice_test(&worker.sink_conn, string(wire))
+	if !testing.expect(t, len(bridge_dispatch_outputs) == 1) do return
+	output := bridge_dispatch_outputs[0]
+	testing.expect(t, output.sensitive && !worker.output_failed && worker.last_result == "")
+	testing.expect(t, len(output.text) > BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT && len(output.text) < c.VOICE_REPLY_MAX_RESULT_BYTES)
+	frames := bridge_hub_chunk_frames_with_payload(output.text, c.BRIDGE_WS_HUB_RUNTIME_CHUNK_PAYLOAD_BYTES)
+	defer {
+		for frame in frames do delete(frame)
+		delete(frames)
+	}
+	if !testing.expect(t, len(frames) > 1) do return
+	reassemblies := make([dynamic]ws.Chunk_Reassembly)
+	defer ws.chunk_reassemblies_free(&reassemblies)
+	assembled := ""
+	defer delete(assembled)
+	for frame, i in frames {
+		testing.expect(t, len(frame) < 16*1024, "each frame fits the conservative proxy limit")
+		message, complete, valid := ws.reassemble_chunk(&reassemblies, frame)
+		if !testing.expect(t, valid && complete == (i+1 == len(frames))) do return
+		if complete do assembled = message
+	}
+	testing.expect(t, assembled == output.text, "transport reassembles the original synthesis message")
+	result: c.Voice_Test_Result
+	if !testing.expect(t, json.unmarshal_string(assembled, &result, allocator = context.temp_allocator) == nil && result.ok) do return
+	got, decode_err := base64.decode(result.audio_b64, allocator = context.temp_allocator)
+	testing.expect(t, decode_err == nil && string(got) == string(pcm), "bridge output contains the original unbroken synthesis")
+
+	// An ordinary diagnostic result does not get the larger playback budget.
+	result.playback = false
+	ordinary, _ := json.marshal(result, allocator = context.temp_allocator)
+	testing.expect(t, bridge_command_worker_capture_send(&worker.sink_conn, string(ordinary)))
+	testing.expect(t, worker.output_failed)
+}
+
+@(test)
 test_voice_command_admission_carries_full_stereo_clip_to_engine :: proc(t: ^testing.T) {
 	sync.mutex_guard(&bridge_test_config_mutex)
 	context.allocator = runtime.default_allocator()
