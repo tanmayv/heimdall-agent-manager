@@ -187,7 +187,7 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 
 	proto := json_begin()
 	json_bool(&proto, "non_expiring", true)
-	json_raw(&proto, "verbs", `["lease next","lease heartbeat","lease submit","lease handoff","lease block","lease <task-id>","lease transfer","review post","task fetch","task comment"]`)
+	json_raw(&proto, "verbs", `["lease next","lease heartbeat","lease submit","lease withdraw","lease handoff","lease block","lease <task-id>","lease transfer","review post","task fetch","task comment"]`)
 	json_raw(&proto, "rules", protocol_rules_json())
 	json_raw(&o, "protocol", json_end(&proto))
 	return cap_pack_json_field_safe(json_end(&o), string(task.task_id))
@@ -471,6 +471,7 @@ open_findings_json :: proc(svc: ^Service, task: domain.Task, lease: domain.Task_
 @(private = "file")
 pack_why :: proc(view: Task_View, lease: domain.Task_Lease, prev_outcome: string) -> string {
 	if lease.kind == domain.LEASE_KIND_REVIEW do return "review"
+	if view.last_release == .Replaced && prev_outcome == "withdrawn" do return "submission_withdrawn"
 	#partial switch view.last_release {
 	case .Expired:
 		if strings.has_prefix(prev_outcome, "expired:") do return prev_outcome

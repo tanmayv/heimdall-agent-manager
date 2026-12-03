@@ -231,6 +231,8 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 	case "agent.lease.switch":
 		// .Local: like lease.next, the response carries a pack → TASK.md + worktree.
 		return Bridge_Agent_Route{kind = .Local, local_op = "lease.switch", path = route_path("api", "v1", "agent-actions", "lease", "switch")}
+	case "agent.lease.withdraw":
+		return Bridge_Agent_Route{kind = .Local, local_op = "lease.withdraw", path = route_path("api", "v1", "agent-actions", "lease", "withdraw")}
 	case "agent.lease.block":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "lease", "block")}
 	case "agent.review.post":
@@ -450,7 +452,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.task.update", "agent.task.depend", "agent.task.comment", "agent.task.fetch",
 	     "agent.task.readiness",
 	     "agent.lease.transfer", "agent.lease.claim", "agent.lease.next", "agent.lease.heartbeat", "agent.lease.submit", "agent.lease.handoff",
-	     "agent.lease.block", "agent.lease.switch", "agent.review.post",
+	     "agent.lease.block", "agent.lease.switch", "agent.lease.withdraw", "agent.review.post",
 	     "agent.workflow.templates", "agent.workflow.define",
 	     "agent.workflow.run", "agent.workflow.status", "agent.workflow.output",
 	     "agent.workflow.retry", "agent.workflow.cancel",
@@ -616,6 +618,7 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 	if op == "lease.submit" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.submit", route_path("api", "v1", "agent-actions", "lease", "submit"), params, rec)
 	if op == "lease.handoff" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.handoff", route_path("api", "v1", "agent-actions", "lease", "handoff"), params, rec)
 	if op == "lease.switch" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.switch", route_path("api", "v1", "agent-actions", "lease", "switch"), params, rec)
+	if op == "lease.withdraw" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.withdraw", route_path("api", "v1", "agent-actions", "lease", "withdraw"), params, rec)
 	if op == "vault.status" {
 		status := bridge_vault_status()
 		status_str := bridge_vault_status_string(status)

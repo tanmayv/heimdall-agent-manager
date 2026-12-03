@@ -142,6 +142,8 @@ catalog_task_event :: proc(
 		)
 		if err.code != .None do return err
 		return catalog_resolve(repo, clock, task, "review_request", id)
+	case EV_SUBMISSION_WITHDRAWN:
+		return catalog_resolve(repo, clock, task, "review_request", event_id)
 	case EV_REVIEW_POSTED:
 		json_str(&data, "verdict", jsonx.extract_string(payload, "verdict", "", true, context.temp_allocator))
 		json_str(&data, "reviewer", jsonx.extract_string(payload, "reviewer", "", true, context.temp_allocator))

@@ -30,6 +30,7 @@ const VERBS: Record<string, string> = {
   lease_block: 'Blocking task',
   lease_handoff: 'Handing off task',
   lease_submit: 'Submitting task',
+  lease_withdraw: 'Withdrawing submission',
   lease_switch: 'Switching task',
   memory_content: 'Reading memory',
   memory_list: 'Listing memories',

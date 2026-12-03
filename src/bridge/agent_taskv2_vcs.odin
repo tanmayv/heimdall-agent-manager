@@ -243,7 +243,7 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	if !relay.ok do return bridge_local_relay_failure(request_id, "Hub relay failed", relay)
 	if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
 	if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
-	if method == "agent.lease.next" || method == "agent.lease.switch" || (method == "agent.lease.claim" && bridge_taskv2_claim_is_local(params, rec.agent_instance_id)) {
+	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.withdraw" || (method == "agent.lease.claim" && bridge_taskv2_claim_is_local(params, rec.agent_instance_id)) {
 		peek, _ := jsonx.extract_bool_literal(params, "peek", true)
 		if !peek {
 			data_obj, has_data := jsonx.extract_raw_object(relay.body, "data", true, context.temp_allocator)
@@ -644,10 +644,14 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 			strings.write_string(&rb, "Requirements changed after submission. Do not post a verdict. Reach a safe point and run `ham-ctl lease handoff --summary <review progress>`; worker rework follows.\n")
 		}
 		if lease_kind == "review" {
+			submitted_revision := jsonx.extract_int(requirements, "submitted_revision", 1, true)
+			submitted_attempt := jsonx.extract_int(requirements, "submitted_attempt_no", attempt_no, true)
+			submitted_head := jsonx.extract_string(requirements, "submitted_head", "", true, context.temp_allocator)
 			fmt.sbprintf(&rb, "Submitted revision: **%d**, attempt: **%d**, head: `%s`. Review the exact submitted work against the current requirements.\n",
-				jsonx.extract_int(requirements, "submitted_revision", 1, true),
-				jsonx.extract_int(requirements, "submitted_attempt_no", attempt_no, true),
-				jsonx.extract_string(requirements, "submitted_head", "", true, context.temp_allocator))
+				submitted_revision, submitted_attempt, submitted_head)
+			if jsonx.extract_bool(requirements, "review_binding_required", false, true) {
+				fmt.sbprintf(&rb, "Bind the verdict to this submission with `--lease %s --requirements-revision %d --expected-attempt %d` and `--expected-head` set to the submitted head above (pass an empty string for no head).\n", lease_id, submitted_revision, submitted_attempt)
+			}
 			if snapshot, has_snapshot := jsonx.extract_raw_object(requirements, "submitted_requirements", true, context.temp_allocator); has_snapshot {
 				fmt.sbprintf(&rb, "**Submitted requirements**:\n```json\n%s\n```\n", bridge_taskv2_decrypt_field(snapshot, context.temp_allocator))
 			}

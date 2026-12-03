@@ -100,6 +100,15 @@ test('legacy claim conversion events explain restoration and repair without raw 
   }
 });
 
+test('withdrawal is readable in task history with the original attempt and reason', () => {
+  const event = describeTaskEvent({
+    kind: 'submission_withdrawn',
+    actor_kind: 'user',
+    payload: { attempt_no: 2, reason: 'The rollout scope changed.' },
+  }, names);
+  assert.deepEqual(event, { known: true, text: 'You withdrew the submission (attempt 2): The rollout scope changed.' });
+});
+
 test('describeTaskEvent explains every lease-expiry reason in events.odin', () => {
   const reasons = odinConstants('EXPIRE_');
   assert.ok(reasons.length >= 11, `parsed ${reasons.length} EXPIRE_* reasons`);

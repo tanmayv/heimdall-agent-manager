@@ -7,6 +7,7 @@ package main
 // M2 wire contract:
 //
 //   agent.lease.submit   {lease_id?, summary, handoff?, output?, artifacts?, user_ask?, plan?}       (bridge adds vcs)
+//   agent.lease.withdraw {task_id, reason}
 //   agent.lease.handoff  {lease_id?, summary, handoff?}                            (bridge adds vcs)
 //   agent.lease.block    {lease_id?, waiting_on:{kind, ref?, reason}, summary?, user_ask?}
 //   agent.review.post    {task_id?, verdict: approve|request_changes, findings?}
@@ -638,6 +639,16 @@ ctl_v2_lease_block :: proc(endpoint, token: string, args: []string) {
 	if ask != "" do append(&fields, json_kv_raw("user_ask", ask))
 	if v := option_value(args, "--summary", ""); v != "" do append(&fields, json_kv("summary", v))
 	ctl_agent_call_task(endpoint, token, "agent.lease.block", json_object_from_slice(fields[:]), args)
+}
+
+ctl_v2_lease_withdraw_params :: proc(task_id: string, args: []string) -> (string, bool) {
+	input := contracts.Lease_Withdraw_Input{
+		task_id = strings.trim_space(task_id),
+		reason = strings.trim_space(option_value(args, "--reason", "")),
+	}
+	if input.task_id == "" || input.reason == "" do return "", false
+	data, err := json.marshal(input, allocator = context.temp_allocator)
+	return string(data), err == nil
 }
 
 // ---- review ---------------------------------------------------------------------

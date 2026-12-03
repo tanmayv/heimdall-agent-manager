@@ -433,6 +433,18 @@ attention_record_submission :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_L
 	return {}
 }
 
+attention_record_withdrawal :: proc(svc: ^Service, u: ^Uow, task: domain.Task, instance_id: string) -> domain.Domain_Error {
+	rows, err := iface.attention_assignment_list(svc.repo, task.owner_user_id, .Work_Task, string(task.task_id))
+	if err.code != .None || len(rows) == 0 do return err
+	a := rows[0]
+	if a.status != "returned" || a.attempt_no != task.attempt_no || a.instance_id != instance_id do return {}
+	a.status = "assigned"
+	a.attempt_no = 0
+	if err = svc.repo.assignments.update(svc.repo.ctx, a); err.code != .None do return err
+	attention_assignment_notify(svc, u, a)
+	return {}
+}
+
 attention_assignment_decision_guard :: proc(repo: ^iface.Taskchain_Repository, owner: domain.User_ID, task_id: domain.Task_ID, agent_id: string) -> domain.Domain_Error {
 	if agent_id == "" || task_id == "" do return {}
 	rows, err := iface.attention_assignment_list(repo, owner, .Agent, agent_id)

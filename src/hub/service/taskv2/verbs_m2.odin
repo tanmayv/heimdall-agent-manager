@@ -112,6 +112,13 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 		return {}, false, rerr
 	}
 	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted")
+	// With no agent verdict preceding user approval, submission itself opens
+	// the durable review request. The review gate opens it after agent reviews
+	// when those are required.
+	if rok && task.state == .In_Review && task_requires_user(task) && len(brief_reviewer_agents(task.brief_json, context.temp_allocator)) == 0 {
+		rerr = catalog_review_request(svc, task)
+		rok = rerr.code == .None
+	}
 	if rok do rok, rerr = after_chain_change(svc, &u, c.task.chain_id, c.task.owner_user_id, .Lease_Released)
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr
@@ -535,7 +542,7 @@ review_post :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Review_I
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, aerr
 	}
-	if state, rerr := requirements_read(svc.repo, task); rerr.code != .None || (state.revision > 1 && input.lease_id != lease.lease_id) {
+	if state, rerr := requirements_read(svc.repo, task); rerr.code != .None || ((state.revision > 1 || input.lease_id != "") && input.lease_id != lease.lease_id) {
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, domain.domain_error(.Conflict, "review must name the current review lease")
 	}

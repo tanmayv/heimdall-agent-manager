@@ -2078,7 +2078,7 @@ print_help_overview :: proc() {
 	fmt.println("  projects    Manage projects (list, show, create, update)")
 	fmt.println("  app         Apps and scripts (list, show, start, stop, restart, run, logs, versions, rollback)")
 	fmt.println("  vault       Report the vault key source: env override and bridge status (status)")
-	fmt.println("  lease       Durable task claims: <task-id>, next, transfer, submit, handoff, block")
+	fmt.println("  lease       Durable task claims: <task-id>, next, transfer, submit, withdraw, handoff, block")
 	fmt.println("  verify      Removed (stub for one release): prints {\"ok\":true,\"verify\":\"removed\"} and exits 0")
 	fmt.println("  review      Post a review verdict on the task you were woken to review (post)")
 	fmt.println("  context     One-shot snapshot of this instance (chain, task, unread)")
@@ -2530,6 +2530,10 @@ ctl_v2_lease :: proc(endpoint, token: string, tokens, args: []string) {
 		ctl_agent_call(endpoint, token, "agent.lease.heartbeat", ctl_v2_heartbeat_params(args))
 	case "submit":
 		ctl_v2_lease_submit(endpoint, token, args)
+	case "withdraw":
+		params, valid := ctl_v2_lease_withdraw_params(pos(tokens, 1), args)
+		if !valid do ctl_print_error_exit("lease withdraw requires <task-id> --reason <text>")
+		ctl_agent_call_task(endpoint, token, "agent.lease.withdraw", params, args)
 	case "handoff":
 		ctl_v2_lease_handoff(endpoint, token, args)
 	case "switch":
@@ -2572,6 +2576,9 @@ print_help_lease :: proc() {
 	fmt.println("                             Submit-only: --link <label=ref> and --shot <artifact-id> (repeatable),")
 	fmt.println("                             --plan-file <md> for the plan on this attempt. Resubmit if it changes.")
 	fmt.println("                             The bridge attaches your repo state (head, dirty, files).")
+	fmt.println("  withdraw <task-id> --reason <text>")
+	fmt.println("                             As the submitting instance, withdraw before any verdict.")
+	fmt.println("                             Resume work on the same ticket and resubmit for fresh review.")
 	fmt.println("  handoff --summary <s> [handoff flags]")
 	fmt.println("                             Stop without finishing; the task returns to ready with your handoff")
 	fmt.println("                             (next_steps, …) for whoever picks it up next.")
@@ -2597,7 +2604,8 @@ print_help_lease :: proc() {
 	fmt.println("  or --handoff-file <json> instead. Decisions and dead ends reach every task that waits for this one")
 	fmt.println("  and the next attempt; record what you chose and what did not work.")
 	fmt.println("")
-	fmt.println("  Every verb takes [--lease <id>] (defaults to your current lease). handoff/output/artifacts files")
+	fmt.println("  heartbeat, submit, handoff, switch and block take [--lease <id>] (defaults to your current lease).")
+	fmt.println("  Handoff, output and artifacts files")
 	fmt.println("  are JSON objects/arrays: handoff {summary?, decisions?, dead_ends?, next_steps?}; output = the")
 	fmt.println("  brief's output contract; artifacts = {items:[{kind:file|url|preview_port, ref, label}]}.")
 	fmt.println("  A 409 lease_lost means ownership was revoked or changed: stop and refresh context.")
