@@ -394,17 +394,33 @@ test('the durable suffix is spoken once despite whitespace changes at segment bo
   ]);
 });
 
-test('a rewritten durable reply falls back to chat without sending the divergent speech', async t => {
+test('trimming the streamed edge before punctuation does not drop the final sentence', async t => {
   const f = await fixture(t);
   f.acknowledge('spoken');
-  f.observe('The check passed.', ['spoken'], { turnId: 'acp', revision: 1 });
-  f.observe(' The check failed. Fix it before release.', ['spoken'], { final: true });
+  f.observe('The check passed ', ['spoken'], { turnId: 'acp', revision: 1 });
+  const final = 'The check passed. Next step is ready.';
+  f.observe(final, ['spoken'], { final: true });
+  f.observe(final, ['spoken'], { final: true });
   await setImmediate();
-  assert.match(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
   assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
-    { text: 'The check passed.', final: false }, { text: '', final: true },
+    { text: 'The check passed ', final: false }, { text: '. Next step is ready.', final: true },
   ]);
 });
+
+for (const final of [' The check failed. Fix it before release.', 'The check passed-off as genuine.']) {
+  test('a rewritten durable reply falls back to chat without divergent speech: ' + final, async t => {
+    const f = await fixture(t);
+    f.acknowledge('spoken');
+    f.observe('The check passed ', ['spoken'], { turnId: 'acp', revision: 1 });
+    f.observe(final, ['spoken'], { final: true });
+    await setImmediate();
+    assert.match(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+    assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
+      { text: 'The check passed ', final: false }, { text: '', final: true },
+    ]);
+  });
+}
 
 for (const pendingReceipt of [false, true]) {
   test('one reply resolves both batched inputs exactly once' + (pendingReceipt ? ' even before the second POST receipt' : ''), async t => {

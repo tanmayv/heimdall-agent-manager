@@ -166,8 +166,13 @@ function durableSuffix(turn: Turn, text: string): string | undefined {
       atBoundary ||= segmentBoundaries.has(streamed);
     }
     while (durable < text.length && space.test(text[durable])) durable++;
-    if ((start === streamed) !== (durableStart === durable) &&
-        !atBoundary && !(streamed === raw.length && durable === text.length)) return undefined;
+    if ((start === streamed) !== (durableStart === durable) && !atBoundary) {
+      // A terminal space can disappear before punctuation, but not inside
+      // a word (including a compound or a contraction).
+      const trimmedTrailingSpace = streamed === raw.length &&
+        (durable === text.length || /^[\p{Sentence_Terminal}\p{Pe}\p{Pf},:;…]+(?:\s|$)/u.test(text.slice(durable)));
+      if (!trimmedTrailingSpace) return undefined;
+    }
     if (streamed === raw.length) break;
     if (raw[streamed] !== text[durable]) return undefined;
     streamed++;
