@@ -528,7 +528,7 @@
             bash ${./scripts/check-http-boundary.sh} --self-test
             touch $out
           '';
-          sqlite-boundary = pkgs.runCommand "check-sqlite-boundary" { nativeBuildInputs = [ pkgs.bash pkgs.gnugrep pkgs.coreutils ]; } ''
+          sqlite-boundary = pkgs.runCommand "check-sqlite-boundary" { nativeBuildInputs = [ pkgs.bash pkgs.gnugrep pkgs.coreutils pkgs.gawk ]; } ''
             bash ${./scripts/check-sqlite-boundary.sh} ${./.}
             bash ${./scripts/check-sqlite-boundary.sh} --self-test
             touch $out
