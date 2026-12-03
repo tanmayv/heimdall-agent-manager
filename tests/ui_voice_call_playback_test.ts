@@ -68,8 +68,8 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     const start = wire.filter(event => event.type === 'speech.start').at(-1);
     control({ type: 'transcript.partial', utterance_id: start.utterance_id, text });
   };
-  const beginSpeech = () => {
-    playing(true);
+  const beginSpeech = (simulatePlayback = true) => {
+    if (simulatePlayback) playing(true);
     capture.start();
     return wire.filter(event => event.type === 'speech.start').at(-1).utterance_id;
   };
@@ -235,17 +235,18 @@ test('voice debug shows when VAD partially ducks and crosses the barge-in thresh
   f.speechFrames(1);
   f.control({ type: 'transcript.partial', utterance_id: utterance, stage: 'snapshot', text: 'Computer' });
   f.speechFrames(1);
-  f.control({ type: 'transcript.partial', utterance_id: utterance, stage: 'snapshot', text: 'Another request' });
-  f.speechFrames(1);
   f.level('vad_end', 0.12, 0.02);
   await f.endSpeech();
   const entries = f.manager.readDebugReport()?.entries ?? [];
   assert.ok(entries.some(entry => entry.kind === 'vad_start' && entry.fields.rms === 0.16));
   assert.ok(entries.some(entry => entry.kind === 'vad_end' && entry.fields.probability === 0.12));
   assert.ok(entries.some(entry => entry.kind === 'duck' && entry.fields.ducked === true && entry.fields.reason === 'vad_playback_overlap'));
-  assert.ok(entries.some(entry => entry.kind === 'duck' && entry.fields.ducked === false && entry.fields.reason === 'command_candidate'));
+  assert.ok(entries.some(entry => entry.kind === 'command_candidate' && entry.fields.stage === 'partial' && entry.fields.result === true));
+  assert.ok(!entries.some(entry => entry.kind === 'duck' && entry.fields.ducked === false && entry.fields.reason === 'command_candidate'));
+  assert.ok(entries.some(entry => entry.kind === 'barge_in_overlap' && entry.fields.overlapMs === 32 &&
+    entry.fields.bargeInMs === 64 && entry.fields.result === false));
   assert.ok(entries.some(entry => entry.kind === 'barge_in_overlap' && entry.fields.overlapMs === 64 &&
-    entry.fields.bargeInMs === 64 && entry.fields.commandCandidate === true && entry.fields.result === false));
+    entry.fields.bargeInMs === 64 && entry.fields.result === true));
   assert.ok(entries.some(entry => entry.kind === 'interrupt' && entry.fields.reason === 'vad_overlap_threshold' &&
     entry.fields.result === true && entry.fields.heard_until === 0));
   assert.ok(entries.some(entry => entry.kind === 'stt_result' && entry.fields.text === 'Computer'));
@@ -273,7 +274,7 @@ test('Computer accepts short call commands, call-prefixed forms, and the observe
   }
 });
 
-test('only a possible whole-utterance call command holds barge-in', () => {
+test('only a possible whole-utterance call command suppresses transcript confirmation', () => {
   for (const text of ['Compu', 'Computer', 'Computer mu', 'Computer un m', 'Computer end the c',
     'Computer hang u', 'Computer. call m', 'COMPUTER NE']) {
     assert.equal(couldBeCallCommand(text), true, text);
@@ -299,7 +300,8 @@ test('spoken mute keeps STT open without ducking or sending muted speech to the 
   f.acknowledge('running');
   f.observe('Still working.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
   await setImmediate();
-  const id = f.beginSpeech();
+  // This command overlaps a thinking turn, not audio playback.
+  const id = f.beginSpeech(false);
   for (const text of ['Com', 'puter. ', 'MUTE!']) {
     f.control({ type: 'transcript.partial', utterance_id: id, text });
     assert.equal(f.manager.snapshot().active?.muted, false, 'drafts are not commands yet');
@@ -312,7 +314,7 @@ test('spoken mute keeps STT open without ducking or sending muted speech to the 
   assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'command', text: 'Muted' });
   ducks.length = 0;
 
-  const mutedSpeech = f.beginSpeech();
+  const mutedSpeech = f.beginSpeech(false);
   f.speechFrames(50);
   f.control({ type: 'transcript.partial', utterance_id: mutedSpeech, text: 'Do not post this' });
   await f.endSpeech();
@@ -748,6 +750,43 @@ test('sustained VAD alone stops playback, drops queued PCM, and preserves the au
   assert.deepEqual(f.spoken, ['Please check another route.']);
   assert.equal(f.voiceInputs[0]?.interrupted_reply_id, 'reply');
   assert.equal(f.voiceInputs[0]?.heard_until, 'A long response.'.length);
+  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+});
+
+test('a stale command-shaped interim cannot undo ducking or delay the local speech cutoff', async t => {
+  const clock = playbackClock(t);
+  const f = await fixture(t, clock.open, 'cancel', undefined, undefined, undefined, { barge_in_ms: 96 });
+  f.acknowledge('user-input');
+  f.observe('The results are almost ready.', ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+  await setImmediate();
+  const [turn] = f.tts();
+  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'audio' });
+  f.sendPCM(FRAME_BYTES, 1);
+  clock.advance(46);
+  const utterance = f.beginSpeech(false);
+  assert.ok(clock.gains.at(-1)! < 1, 'local speech onset ducks audible playback immediately');
+
+  f.control({ type: 'transcript.partial', stage: 'snapshot', utterance_id: utterance, text: 'Com' });
+  const staysDucked = clock.gains.at(-1)! < 1;
+  f.speechFrames(2);
+  assert.equal(f.wire.some(event => event.type === 'barge_in'), false, '64 ms is below the configured window');
+  f.speechFrames(1);
+  assert.deepEqual({
+    staysDucked,
+    bargeIns: f.wire.filter(event => event.type === 'barge_in'),
+    playbackStopped: clock.blocks.every(block => block.stopped),
+    cancellations: f.cancellations,
+  }, {
+    staysDucked: true,
+    bargeIns: [{ type: 'barge_in', stage: 'confirm', turn_id: turn.turn_id, turn_seq: turn.turn_seq }],
+    playbackStopped: true,
+    cancellations: [['agent', { turnId: 'acp', launchEpoch: 'launch' }]],
+  }, 'a guess from STT must not override 96 ms of local speech');
+  assert.equal(clock.gains.at(-1), 1, 'restore normal gain when the interrupted audio is cleared');
+
+  await f.endSpeech();
+  await f.deliverTranscript(utterance, 'Compare the latest results.');
+  assert.deepEqual(f.spoken, ['Compare the latest results.']);
   assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
 });
 
