@@ -93,6 +93,16 @@ test_card_for_superseded_attempt_never_approves_the_new_one :: proc(t: ^testing.
 
 @(test)
 test_card_review_is_retired_on_withdrawal_and_reissued_for_resubmission :: proc(t: ^testing.T) {
+	check_card_review_after_withdrawal(t, approve = true)
+}
+
+@(test)
+test_card_request_changes_after_withdrawal_must_name_the_displayed_attempt :: proc(t: ^testing.T) {
+	check_card_review_after_withdrawal(t, approve = false)
+}
+
+@(private = "file")
+check_card_review_after_withdrawal :: proc(t: ^testing.T, approve: bool) {
 	context.allocator = context.temp_allocator
 	h: Projector_Harness
 	ph_open(t, &h, "att_withdraw_review", in_memory = true)
@@ -152,12 +162,44 @@ test_card_review_is_retired_on_withdrawal_and_reissued_for_resubmission :: proc(
 	new_card, _ := ph_card(t, &h, card_id)
 	testing.expect_value(t, new_card.status, domain.CARD_STATUS_PENDING)
 	testing.expect(t, strings.contains(new_card.guard_json, `"expected_attempt":2`), new_card.guard_json)
-	_, stale, _ = accept_card(&h.svc, ph_auth(), card_id, shown)
-	testing.expect(t, !stale, "a stale browser card cannot decide the replacement")
-	_, accepted, approve_err := accept_card(&h.svc, ph_auth(), card_id, {has_expected_attempt = true, expected_attempt_no = 2})
-	testing.expect(t, accepted, approve_err.message)
+	for decision in ([?]Card_Decision{
+		{summary = "Old feedback"},
+		{summary = "Old feedback", has_expected_attempt = true, expected_attempt_no = 1},
+	}) {
+		if approve {
+			_, accepted, ae := accept_card(&h.svc, ph_auth(), card_id, decision)
+			if !testing.expect(t, !accepted && ae.code == .Conflict, "approve must name the displayed replacement attempt") do return
+		} else {
+			_, rejected, re := reject_card(&h.svc, ph_auth(), card_id, decision)
+			if !testing.expect(t, !rejected && re.code == .Conflict, "request changes must name the displayed replacement attempt") do return
+		}
+	}
+	unreviewed, _ := ph_card(t, &h, card_id)
+	testing.expect_value(t, unreviewed.status, domain.CARD_STATUS_PENDING)
+	reviews_before, _ := iface.taskchain_list_reviews_by_task(&h.tasks, task.task_id, PH_OWNER)
+	testing.expect_value(t, len(reviews_before), 0)
+
+	current := Card_Decision{has_expected_attempt = true, expected_attempt_no = 2, summary = "Revise the replacement"}
+	if approve {
+		_, accepted, ae := accept_card(&h.svc, ph_auth(), card_id, current)
+		if !testing.expect(t, accepted, ae.message) do return
+	} else {
+		_, rejected, re := reject_card(&h.svc, ph_auth(), card_id, current)
+		if !testing.expect(t, rejected, re.message) do return
+	}
 	final, _, _ := iface.taskchain_get_task(&h.tasks, task.task_id)
-	testing.expect_value(t, final.state, domain.Task_State.Done)
+	if approve {
+		testing.expect_value(t, final.state, domain.Task_State.Done)
+	} else {
+		// The fixture has no worker dispatcher. Verify the verdict ends review
+		// without completing the work, regardless of rework placement.
+		testing.expect(t, final.state == .Ready || final.state == .Backlog)
+	}
+	reviews, _ := iface.taskchain_list_reviews_by_task(&h.tasks, task.task_id, PH_OWNER)
+	if testing.expect_value(t, len(reviews), 1) {
+		testing.expect_value(t, reviews[0].attempt_no, 2)
+		testing.expect_value(t, reviews[0].verdict, "approve" if approve else "request_changes")
+	}
 }
 
 @(test)

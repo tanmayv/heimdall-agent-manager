@@ -5,6 +5,7 @@ import {
   useDiscardCardMutation,
   formatOpLabel,
   cardErrorText,
+  displayedCardReviewAttempt,
 } from '../../api/endpoints/cards';
 import type { Card } from '../../api/endpoints/cards';
 import { useSendConversationMessageMutation } from '../../api/endpoints/chats';
@@ -77,9 +78,12 @@ export const SingleActionCard: React.FC<SingleActionCardProps> = ({
     if (!card || isCardError || isResolved || isBusy) return;
     setActionError(null);
     const approving = decision === 'approved';
-    const mutate = approving ? acceptCardMutation : discardCardMutation;
     try {
-      await mutate({ cardId: actionId, id: actionId }).unwrap();
+      if (approving) {
+        await acceptCardMutation({ cardId: actionId, expectedAttemptNo: displayedCardReviewAttempt(card) }).unwrap();
+      } else {
+        await discardCardMutation({ cardId: actionId }).unwrap();
+      }
     } catch (err) {
       setActionError(cardErrorText(err, approving ? 'Failed to approve action' : 'Failed to reject action'));
       return;

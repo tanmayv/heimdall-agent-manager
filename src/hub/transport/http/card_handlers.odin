@@ -259,6 +259,8 @@ delete_card_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 // card_decision_from_body: the optional words of a task-card decision —
 // {note} on accept (Answer), {summary, findings} on reject (Request changes).
+// Native review cards for replacements also require expected_attempt_no from
+// the displayed card on both Accept and Request changes.
 card_decision_from_body :: proc(body: string) -> card_service.Card_Decision {
 	if strings.trim_space(body) == "" do return {}
 	findings, _ := jsonx.extract_raw_array(body, "findings", true, context.temp_allocator)

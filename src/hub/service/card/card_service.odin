@@ -93,11 +93,14 @@ op_arg_int :: proc(obj: json.Object, key: string) -> (int, bool) {
 
 // bind_card_review pins a card verdict to the attempt the card was raised for, with
 // that attempt's submitted head and the current requirements revision, the same
-// context the task review UI sends. Without it, a task whose requirements were
-// amended (revision > 1) refused every card verdict as "review context is stale".
-bind_card_review :: proc(s: ^Card_Service, task: domain.Task, attempt_no: int, review: ^taskv2.Review_Input) -> domain.Domain_Error {
-	revision, head, err := taskv2.user_review_context(s.taskchains.engine, task, attempt_no)
+// context the task review UI sends. Native review cards reuse an ID, so after
+// withdrawal only the caller can say which attempt the user actually saw.
+bind_card_review :: proc(s: ^Card_Service, task: domain.Task, attempt_no: int, review: ^taskv2.Review_Input, missing_displayed_attempt := false) -> domain.Domain_Error {
+	revision, head, replaces_withdrawn, err := taskv2.user_review_context(s.taskchains.engine, task, attempt_no)
 	if err.code != .None do return err
+	if replaces_withdrawn && missing_displayed_attempt {
+		return domain.domain_error(.Conflict, "reload the review card and send the displayed attempt (expected_attempt_no)")
+	}
 	review.requirements_revision = revision
 	review.expected_attempt_no = attempt_no
 	review.expected_head = head
@@ -883,8 +886,13 @@ reject_card_decision :: proc(s: ^Card_Service, auth: contracts.Auth_Context, car
 		if s.taskchains == nil || s.taskchains.engine == nil do return domain.Card{}, false, domain.domain_error(.Internal_Error, "task engine is not configured")
 		findings := decision.findings_json if strings.trim_space(decision.findings_json) != "" else "[]"
 		review := taskv2.Review_Input{task_id = string(task.task_id), verdict = "request_changes", summary = decision.summary, findings_json = findings}
-		// The guard above matched the card's attempt to the task's current one.
-		if berr := bind_card_review(s, task, task.attempt_no, &review); berr.code != .None do return domain.Card{}, false, berr
+		// Use the card's attempt, not a newer task snapshot read after checking
+		// the guard. Legacy cards without a pin keep their existing fallback.
+		attempt, pinned := jsonx.extract_int_found(card.guard_json, "expected_attempt", true)
+		attempt_no := int(attempt) if pinned else task.attempt_no
+		if berr := bind_card_review(s, task, attempt_no, &review, missing_displayed_attempt = !decision.has_expected_attempt); berr.code != .None {
+			return domain.Card{}, false, berr
+		}
 		_, rv_ok, rv_err := taskv2.user_review(s.taskchains.engine, user_auth, task.task_id, review)
 		if !rv_ok do return domain.Card{}, false, rv_err
 	} else if card.provider == domain.CARD_PROVIDER_MEMORY_PROPOSAL {
@@ -1033,7 +1041,7 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 					t_err = domain.domain_error(.Validation_Failed, op_field_missing("attempt_no"))
 				} else if !found {
 					t_err = gerr
-				} else if berr := bind_card_review(s, task, attempt, &review); berr.code != .None {
+				} else if berr := bind_card_review(s, task, attempt, &review, missing_displayed_attempt = card.provider == domain.CARD_PROVIDER_TASK_VALIDATION && !decision.has_expected_attempt); berr.code != .None {
 					t_err = berr
 				} else {
 					// Bound to the card's attempt: a newer attempt fails the review guard.
