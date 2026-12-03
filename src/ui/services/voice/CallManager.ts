@@ -301,6 +301,12 @@ export class CallManager {
       return;
     }
     if (choice && !conflict) return;
+    // Moving the local call must not reopen a muted mic. A call claimed
+    // from another device has no local mute setting to carry forward.
+    const localFocus = this.run?.focus;
+    const muted = choice === 'move' && !!conflict && !!localFocus &&
+      localFocus.session_id === conflict.focus.session_id && localFocus.epoch === conflict.focus.epoch &&
+      !!this.state.active?.muted;
     this.statusCancel?.();
     this.update({ conflict: undefined, error: undefined });
     if (this.run) this.dispose(this.run, false);
@@ -319,7 +325,7 @@ export class CallManager {
       sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
       opus: false, profile, posting: new Map(), observed: new Map(), recentOutput: [], outputSeq: 0 };
     this.run = r;
-    this.update({ active: { target, since: Date.now(), state: 'waking', muted: false, caption: '', analyser: playback.analyser } });
+    this.update({ active: { target, since: Date.now(), state: 'waking', muted, caption: '', analyser: playback.analyser } });
     this.keepAwake(r);
     try {
       // A redial must not race a preceding Hang up, including one whose
