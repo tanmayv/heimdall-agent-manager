@@ -1,6 +1,6 @@
 ---
 name: heimdall-ctl-communication
-description: How an agent communicates through Heimdall with ham-ctl — signal readiness at startup (start-success), read your inbox and message history (`chat read`), send to the user or another agent (`chat send --to`), ask grouped questions or quick-reply options (and when those controls expire), and keep user-facing chat separate from technical task comments. Load when communicating through Heimdall: replying to the user, asking the user a question, coordinating agent-to-agent, or reacting to a new-message notification.
+description: How an agent communicates through Heimdall with ham-ctl — signal readiness at startup (start-success), read your inbox and message history (`chat read`), send to the user or another agent (`chat send --to`), ask grouped questions or quick-reply options (and when those controls expire), transfer a live voice call, and keep user-facing chat separate from technical task comments. Load when communicating through Heimdall: replying to the user, asking the user a question, coordinating agent-to-agent, or reacting to a new-message notification.
 ---
 
 # Heimdall CLI communication
@@ -91,3 +91,18 @@ Once you are initialized and ready to work, run `./bin/ham-ctl start-success` (i
 ## 5. Chat vs task comments
 - **Task comments** (`ham-ctl task comment <task-id> --body "..."`): permanent, auditable engineering log on the task: technical progress, test output, diff summaries, review handoffs.
 - **Chat** (`ham-ctl chat send --to user|<agent-instance-id> --body "..."`): conversation with the user (answers, confirming intent, milestones, acknowledgements) and peer coordination, including routing questions and blockers to the coordinator.
+
+## Live voice calls: transfer
+
+Transfer a live call when the user asks to speak with another agent or when the topic belongs to another chain's coordinator.
+
+```text
+./bin/ham-ctl voice transfer <instance-id|name> --summary <text>
+./bin/ham-ctl voice transfer --back --summary <text>
+```
+
+Only the agent currently holding the call can transfer it. The recipient must be on the same account, already running, and ready for live voice. Use an instance ID if the name is ambiguous.
+
+Quote the summary as a single argument. Include what you discussed, what is still open, and what the user wants next. The summary goes to the recipient's chat as a sealed handoff message and is not spoken. The browser announces the transfer and shows the new agent.
+
+`--back` manually transfers the call to its most recent previous holder. Only that one previous holder is remembered.

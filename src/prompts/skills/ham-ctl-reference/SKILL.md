@@ -1,6 +1,6 @@
 ---
 name: ham-ctl-reference
-description: Authoritative reference for exact ham-ctl syntax, for every agent — flags, positional ids and valid values for bridge, agents, task-chain (create, propose, publish, directory, fleet, token-usage, graph/scope/complete), task (authoring and control), lease, review, workflow, issue, automations, webhooks, extension and context. Load when you need a flag or valid value you do not remember. Chat, shell, events, claims, memory, artifact and action-card detail is owned by other skills (pointer table inside).
+description: Authoritative reference for exact ham-ctl syntax, for every agent — flags, positional ids and valid values for bridge, agents, task-chain (create, propose, publish, directory, fleet, token-usage, graph/scope/complete), task (authoring and control), lease, review, workflow, issue, automations, webhooks, extension, context and voice transfer. Load when you need a flag or valid value you do not remember. Chat, shell, events, claims, memory, artifact and action-card detail is owned by other skills (pointer table inside).
 ---
 
 # ham-ctl command reference
@@ -16,7 +16,7 @@ Conventions:
 - Each command prints a single JSON response line.
 - `./bin/ham-ctl <group> --help` is the built-in reference of any group; `./bin/ham-ctl --help` lists all groups.
 
-Groups: `bridge`, `agents`, `task-chain`, `task`, `workflow`, `lease`, `review`, `issue`, `chat`, `memory`, `artifact`, `shell`, `events`, `automations`, `extension`, `context`, `start-success`.
+Groups: `bridge`, `agents`, `task-chain`, `task`, `workflow`, `lease`, `review`, `issue`, `chat`, `memory`, `artifact`, `shell`, `events`, `automations`, `extension`, `context`, `voice`, `start-success`.
 
 Groups documented elsewhere (the owner holds every verb, flag and valid value; do not look here):
 
@@ -24,6 +24,7 @@ Groups documented elsewhere (the owner holds every verb, flag and valid value; d
 | --- | --- |
 | `chat read`/`send`, `set-title` | `heimdall-ctl-communication` "## 2. Read", "## 3. Send" |
 | `chat send --questions-file`, delivered answers | `heimdall-ctl-communication` "## 4. Asking questions" |
+| `voice transfer <instance-id\|name> --summary <text>`, `voice transfer --back --summary <text>` | `heimdall-ctl-communication` "## Live voice calls: transfer" |
 | `start-success` | `heimdall-ctl-communication` "## 1. Startup" |
 | `shell` run, serve, start, list, log, capture, signal, restart, set-port, kill | `shell-sessions` "## Commands", "## Other verbs" |
 | `/proxy/<session_id>/` from this host | `shell-sessions` "## Calling a server session from this host" |
