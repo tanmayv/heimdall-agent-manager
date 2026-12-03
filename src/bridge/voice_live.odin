@@ -85,7 +85,7 @@ Bridge_Voice_TTS :: struct {
 	text, segment_id, turn, voice: string,
 	turn_seq: u64,
 	audio: [dynamic]byte,
-	done, cancel, started: bool,
+	done, cancel, started, error_reported: bool,
 	debug_start: time.Tick,
 	debug_first: bool,
 	worker: ^thread.Thread,
@@ -330,7 +330,7 @@ bridge_voice_log_error :: proc(session_id: string, command: Maybe(c.Voice_Test_C
 		session_id, stage, cmd.provider_id, cmd.config.protocol, code, http_status, detail)
 }
 
-bridge_voice_tts_error :: proc(entry: ^Bridge_Voice_Attachment, detail: string) {
+bridge_voice_tts_error :: proc(entry: ^Bridge_Voice_Attachment, detail: string, retry := false) -> bool {
 	code := "voice_tts_failed"
 	if strings.has_prefix(detail, "voice_tts_") {
 		code = detail
@@ -339,17 +339,22 @@ bridge_voice_tts_error :: proc(entry: ^Bridge_Voice_Attachment, detail: string) 
 	} else if bridge_voice_connection_error(detail) {
 		code = "voice_tts_connection_failed"
 	}
-	bridge_voice_log_error(entry.id, entry.tts_command, "tts", code, detail)
-	_ = bridge_voice_control(entry, {type = "error", error = code})
+	control := c.Voice_Live_Control{type = "error", error = code}
+	// A completed job can defer its error until the PCM drains. Errors
+	// without a retained job instead use the required-control admission.
+	admitted := bridge_voice_control(entry, control) if retry else bridge_voice_required_control(entry, control)
+	if admitted || !retry do bridge_voice_log_error(entry.id, entry.tts_command, "tts", code, detail)
+	return admitted
 }
 
 // Completion controls are not droppable. A client must never see readiness
 // after its final transcript or terminal error failed to enter the queue.
-bridge_voice_required_control :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_Live_Control) {
+bridge_voice_required_control :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_Live_Control) -> bool {
 	wire := bridge_voice_encode(entry, {control = control})
 	sync.mutex_guard(&bridge_voice_mu)
-	if bridge_voice_enqueue_locked(entry, wire, .Control, required = true) do return
+	if bridge_voice_enqueue_locked(entry, wire, .Control, required = true) do return true
 	bridge_voice_stop_locked(entry, "voice_backpressure")
+	return false
 }
 
 bridge_voice_connection_error :: proc(detail: string) -> bool {
@@ -512,7 +517,10 @@ bridge_voice_stt_start :: proc(entry: ^Bridge_Voice_Attachment, id: string) {
 	if c.voice_realtime_stt_protocol(command.config.protocol) && !entry.stt.connected {
 		p, err := bridge_voice_provider(command)
 		if err != "" { bridge_voice_stt_error(entry, err); bridge_voice_stt_reset(entry, true); return }
-		_ = bridge_voice_control(entry, {type = "meter.stt"})
+		if !bridge_voice_required_control(entry, {type = "meter.stt"}) {
+			bridge_voice_stt_reset(entry, true)
+			return
+		}
 		if open_err := speech.realtime_open(&entry.stt, p, {language = entry.language.pinned, cancel = &entry.stop}); open_err != "" {
 			bridge_voice_stt_error(entry, string(open_err))
 			bridge_voice_stt_reset(entry, true)
@@ -616,7 +624,15 @@ bridge_voice_file_worker :: proc(data: rawptr) {
 		p.config.connect_timeout_ms = min(p.config.connect_timeout_ms, BRIDGE_VOICE_SNAPSHOT_TIMEOUT_MS)
 		p.config.request_timeout_ms = min(p.config.request_timeout_ms, BRIDGE_VOICE_SNAPSHOT_TIMEOUT_MS)
 	}
-	if sync.atomic_load(&job.cancel) || !bridge_voice_control(entry, {type = "meter.stt"}) do return
+	if sync.atomic_load(&job.cancel) do return
+	meter := c.Voice_Live_Control{type = "meter.stt"}
+	if job.advisory {
+		if !bridge_voice_control(entry, meter) do return
+	} else {
+		// A final is not an expendable preview. Clear space from PCM when
+		// needed so metering cannot silently skip the user's transcription.
+		if !bridge_voice_required_control(entry, meter) do return
+	}
 	first_byte_ms: f64
 	debug_start: time.Tick
 	debug_id: string
@@ -936,7 +952,10 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		sync.mutex_unlock(&job.mu)
 		if ready {
 			if !cancelled {
-				if err != "" do bridge_voice_tts_error(entry, string(err))
+				if err != "" && !job.error_reported {
+					if !bridge_voice_tts_error(entry, string(err), retry = true) do return
+					job.error_reported = true
+				}
 				if job.started && !bridge_voice_control(entry, {type = "tts.segment.end", turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id, text = job.text}) do return
 			}
 			thread.join(job.worker)
