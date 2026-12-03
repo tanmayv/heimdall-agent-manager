@@ -64,6 +64,42 @@ acp_chat_voice_finalize :: proc(r: ^ACP_Runtime) -> bool {
     return r.client==nil || r.client.in_frame || acp_rpc_checkpoint(r.client)
 }
 
+// Resolved once per input. For auto-save modes the inbox carries the input ID
+// into the turn journal, so finalization does not re-interpret message metadata.
+ACP_Chat_Reply_Mode :: struct {
+    instruction, prefix: string,
+    save_streamed_reply: bool,
+}
+
+acp_chat_reply_mode :: proc(voice: json.Object,reply_to: string) -> ACP_Chat_Reply_Mode {
+    switch acp_event_string(voice,"source") {
+    case contracts.CHAT_VOICE_SOURCE_NOTE:
+        return {
+            instruction="Voice reply mode: For this voice note, answer once in your normal assistant text, in the user's language. Keep the spoken part short and conversational. Do not read code or long lists aloud. Include necessary details in the same reply so they stay available in Heimdall.",
+            save_streamed_reply=true,
+        }
+    case contracts.CHAT_VOICE_SOURCE_CALL, contracts.CHAT_VOICE_SOURCE_TYPED:
+        // Typing during a live call still uses the call's spoken reply.
+        return {
+            instruction="Voice reply mode: Answer in your normal assistant text, in the user's language. It is spoken as it streams. Keep it short. Use chat send only for a separate follow-up with code or long detail.",
+            prefix=acp_chat_voice_heard_note(voice),
+            save_streamed_reply=true,
+        }
+    case:
+        // G12: plain chat requires an explicit send, even though text can stream.
+        return {instruction=fmt.tprintf("Attachments are fetchable artifact references. Inline images/resources are not supplied in this text prompt.\nReply with `./bin/ham-ctl chat send --to %s --body \"...\"`; your assistant text is not delivered as a message.",reply_to)}
+    }
+}
+
+acp_chat_sealed_voice_note_valid :: proc(raw: string) -> bool {
+    note: contracts.Voice_Note_Metadata
+    return len(raw)<=contracts.VOICE_NOTE_MAX_METADATA_BYTES &&
+           json.unmarshal_string(raw,&note,allocator=context.temp_allocator)==nil &&
+           note.source==contracts.CHAT_VOICE_SOURCE_NOTE && contracts.voice_note_channel_valid(note.channel) &&
+           note.duration_s>0 && note.duration_s<=contracts.VOICE_NOTE_MAX_SECONDS &&
+           contracts.voice_field_clean(note.language,32)
+}
+
 acp_chat_voice_heard_note :: proc(voice: json.Object) -> string {
     if acp_event_string(voice,"interrupted_reply_id")=="" do return ""
     #partial switch heard in voice["heard_until"] {
