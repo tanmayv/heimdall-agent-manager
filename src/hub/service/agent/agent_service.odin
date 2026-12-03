@@ -180,6 +180,7 @@ Run_Request :: struct {
 }
 
 List_Instances_Filter :: struct {
+	name: string,
 	agent_id: string,
 	bridge_id: string,
 	runtime_status: string,
@@ -539,7 +540,7 @@ list_instances :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, li
 list_instances_filtered :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, filter: List_Instances_Filter, limit: int = 50, cursor: string = "") -> ([]domain.Agent_Instance, domain.Domain_Error) {
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return nil, err
-	repo_filter := iface.Agent_Instance_Filter{agent_id = filter.agent_id, bridge_id = filter.bridge_id, project_id = filter.project_id}
+	repo_filter := iface.Agent_Instance_Filter{name = filter.name, agent_id = filter.agent_id, bridge_id = filter.bridge_id, project_id = filter.project_id}
 	single := [1]string{filter.runtime_status}
 	if filter.runtime_status == "live" || filter.runtime_status == "active" {
 		repo_filter.runtime_statuses = RUNTIME_EXPECTED_ACTIVE_STATUSES[:]

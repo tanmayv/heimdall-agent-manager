@@ -31,6 +31,17 @@ select the phone button in the other agent's chat and confirm the move.
 The call strip shows which agent is on the call. A reload or lost
 connection pauses the call, which you can resume within two minutes.
 
+## Hand a live call to another agent
+
+The agent currently on the call can run:
+
+```bash
+./bin/ham-ctl voice transfer 'Scout' --summary 'We reviewed the options and still need to compare costs.'
+./bin/ham-ctl voice transfer --back --summary 'The cost comparison is complete.'
+```
+
+Use an instance ID if more than one running agent matches the name. Both agents must belong to the same account. The recipient must already be running and ready for live voice. The summary goes to its chat as a sealed handoff message. The browser announces the move and updates the call recipient. Only the most recent previous holder is remembered, and switching back is manual.
+
 ## Send a voice note
 
 Send a recording in Telegram, WhatsApp or Heimdall web chat. With a voice

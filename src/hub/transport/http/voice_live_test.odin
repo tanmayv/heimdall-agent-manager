@@ -267,6 +267,15 @@ voice_relay_test_work :: proc(raw: rawptr) {
 
 @(test)
 voice_http_relay_revokes_previous_epoch_when_moved_to_another_agent :: proc(t: ^testing.T) {
+	voice_http_relay_move_scenario(t, false)
+}
+
+@(test)
+voice_http_relay_announces_agent_move_on_the_same_device :: proc(t: ^testing.T) {
+	voice_http_relay_move_scenario(t, true)
+}
+
+voice_http_relay_move_scenario :: proc(t: ^testing.T, by_agent: bool) {
 	browser, b_ok := voice_relay_test_pair(t)
 	if !b_ok do return
 	defer net.close(browser.client)
@@ -316,13 +325,19 @@ voice_http_relay_revokes_previous_epoch_when_moved_to_another_agent :: proc(t: ^
 	codec, got_codec, _ := bridge_ws_read_frame(&client, time.Second)
 	defer delete(codec)
 	testing.expect(t, got_codec && strings.contains(codec, `"codec":"pcm16"`), codec)
-	desired.agent_instance_id, desired.conversation_id, desired.device_id = "scout", "chat_scout", "phone"
-	moved, result := voice.call_select(&h.live.calls, desired, {.Move, row.id, row.epoch}, time.now())
+	desired.agent_instance_id, desired.conversation_id, desired.agent_name = "scout", "chat_scout", "Scout"
+	if !by_agent do desired.device_id = "phone"
+	moved, result := voice.call_select(&h.live.calls, desired, {.Move, row.id, row.epoch, "atlas" if by_agent else ""}, time.now())
 	testing.expect_value(t, result, voice.Call_Result.OK)
 
 	revoked, got_revoked, _ := bridge_ws_read_frame(&client, time.Second)
 	defer delete(revoked)
-	testing.expect(t, got_revoked && strings.contains(revoked, `"type":"voice_device_revoked"`), revoked)
+	if by_agent {
+		testing.expect(t, got_revoked && strings.contains(revoked, `"type":"voice_call_moved"`) &&
+			strings.contains(revoked, `"agent_name":"Scout"`) && strings.contains(revoked, `"conversation_id":"chat_scout"`), revoked)
+	} else {
+		testing.expect(t, got_revoked && strings.contains(revoked, `"type":"voice_device_revoked"`), revoked)
+	}
 	closing, got_close, _ := bridge_ws_read_frame(&stt, time.Second)
 	defer delete(closing)
 	testing.expect(t, got_close && strings.contains(closing, `"type":"voice_close"`), closing)

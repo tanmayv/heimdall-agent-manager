@@ -113,10 +113,27 @@ an explicit Hang up still pauses the call for the usual grace period.
 Connect to `GET /api/v1/voice/sessions/{session_id}?device_id=…&epoch=…&ticket=…`
 with the normal short-lived user WebSocket ticket. Obtain a fresh ticket for
 each connection. A second WebSocket cannot attach concurrently with a live one.
-After a move, the previous socket receives `voice_device_revoked` before the
+After a user-initiated move, the previous socket receives `voice_device_revoked` before the
 new socket can relay audio. If its transport is still closing, retry the new
 attachment with a fresh ticket. Reconnect with the same session ID and epoch
 within two minutes after device loss. Route changes are not detach events.
+
+An agent token can call `POST /api/v1/agent-actions/voice/transfer` with the
+agent-action envelope and params `{target, summary, back}`. The caller must hold
+the account's current call. The target is a same-owner, running and ready live
+voice instance, specified by ID or an unambiguous name. Set `back: true` with no
+target to select the previous holder. The summary is a sealed chat body, limited
+to 1,024 bytes before sealing. It is sent through ordinary agent chat before
+the same-device focus moves. This operation does not launch instances.
+
+The previous browser socket receives `voice_call_moved` with a `focus` object
+containing the new instance, conversation, name and epoch. The old attachment
+must retire before the browser can reattach. If it missed that control frame,
+the browser can post its claim to `/api/v1/voice/sessions/focus` to follow the
+latest agent handoff on the same device, or receive 204 if the claim is no
+longer valid. Hang up still works from that claim. Browser speech posts carry
+the current claim in the ephemeral `call_focus` field of the regular chat
+request. A stale claim cannot deliver speech to the previous holder.
 
 The Hub emits `voice_status` with `phase` (`waking`, `ready`, or `failed`),
 `agent`, `machine`, `provider`, `model`, and `error`. These are not chat

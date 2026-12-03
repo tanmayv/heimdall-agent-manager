@@ -724,7 +724,7 @@ voice_http_release_is_fenced_across_device_move :: proc(t: ^testing.T) {
 	if !testing.expect(t, attached) do return
 
 	desired.device_id = "laptop"
-	moved, move_result := voice.call_select(r, desired, {.Move, first.id, first.epoch}, now)
+	moved, move_result := voice.call_select(r, desired, {.Move, first.id, first.epoch, ""}, now)
 	if !testing.expect_value(t, move_result, voice.Call_Result.OK) do return
 	testing.expect_value(t, voice_send(&f, "POST", "sessions/release", `{"session_id":"call","device_id":"desktop","epoch":1}`).status, 204)
 	_, early := voice.call_attach(r, desired.owner, moved.id, moved.device_id, moved.epoch, time.now())

@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useDispatch } from 'react-redux';
-import { ApiError, apiUrl, cookieMutation, errorFromResponse } from '../../api/cookieFetch';
+import { ApiError, apiUrl, cookieJsonFetch, cookieMutation, errorFromResponse } from '../../api/cookieFetch';
 import { chatEndpoints, useFetchConversationMessagesQuery } from '../../api/endpoints/chats';
 import { useFetchAgentInstanceQuery } from '../../api/endpoints/agents';
 import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
@@ -104,6 +104,11 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
         session_id: focus.session_id, device_id: focus.device_id, epoch: focus.epoch,
       }, { keepalive: true });
     },
+    async follow(focus) {
+      return (await cookieMutation('/voice/sessions/focus', 'POST', {
+        session_id: focus.session_id, device_id: focus.device_id, epoch: focus.epoch,
+      })) || undefined;
+    },
     async connect(focus, opus, signal) {
       const { ticket } = await cookieMutation('/me/ws-ticket', 'POST');
       if (!ticket) throw new Error('Could not attach voice socket.');
@@ -119,19 +124,28 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
     playback: (playing, log) => openPlayback(playing, undefined, log),
     supportsOpus: supportsOggOpus,
     encodeOpus: encodeOggOpus,
-    async send(target, text, voice, signal) {
+    async send(target, text, voice, signal, focus) {
       signal.throwIfAborted();
       const vault = getActiveVaultKey();
       const generation = getExpectedUserGeneration();
       if (!vault) throw new Error('Vault locked.');
-      const intent = target.writeGeneration
+      let writeGeneration = target.writeGeneration;
+      if (target.transferred) {
+        const detail = await cookieJsonFetch('/chats/by-instance/' + encodeURIComponent(target.agentId), { signal });
+        const chat = detail?.data ?? detail;
+        if (chat?.conversation_id !== target.conversationId) throw new Error('The call conversation changed.');
+        writeGeneration = Number(chat.write_generation || 0);
+        signal.throwIfAborted();
+      }
+      const intent = writeGeneration
         ? await prepareChatWriteIntent(getExpectedUserId(), target.conversationId, text, [], vault, voice)
         : undefined;
       signal.throwIfAborted();
       if (getActiveVaultKey() !== vault || getExpectedUserGeneration() !== generation) throw new Error('Vault or account changed.');
       const request = dispatch(chatEndpoints.endpoints.sendConversationMessage.initiate({
         conversationId: target.conversationId, body: intent?.body ?? text, voice,
-        ...(intent ? { writeIntent: { key: intent.key, generation: target.writeGeneration } } : {}),
+        ...(focus ? { callFocus: { session_id: focus.session_id, device_id: focus.device_id, epoch: focus.epoch } } : {}),
+        ...(intent ? { writeIntent: { key: intent.key, generation: writeGeneration! } } : {}),
       }));
       const abort = () => request.abort();
       signal.addEventListener('abort', abort, { once: true });

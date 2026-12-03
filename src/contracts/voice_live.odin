@@ -37,3 +37,19 @@ Voice_Live_Control :: struct {
 	final: bool,
 	turn_seq: u64,
 }
+
+// Browser focus is stable across an agent handoff, but its epoch and routing change.
+VOICE_CALL_MOVED :: "voice_call_moved"
+VOICE_HANDOFF_MAX_BYTES :: 1024
+Voice_Call_Claim :: struct {
+	session_id, device_id: string,
+	epoch: u64,
+}
+Voice_Call_Focus :: struct {
+	session_id, device_id, agent_instance_id, conversation_id, agent_name: string,
+	epoch: u64,
+}
+Voice_Transfer_Input :: struct {
+	target, summary: string, // summary is sealed by ham-ctl
+	back: bool,
+}

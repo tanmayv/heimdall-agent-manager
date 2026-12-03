@@ -51,6 +51,7 @@ Agent_Save_Instance_Guarded_Proc :: proc(ctx: rawptr, instance: domain.Agent_Ins
 // Empty fields do not filter. runtime_statuses matches any listed status.
 // cursor is the created_at of the last row of the previous page.
 Agent_Instance_Filter :: struct {
+	name: string, // Exact instance display name or registered agent name.
 	agent_id:         string,
 	bridge_id:        string,
 	project_id:       string,

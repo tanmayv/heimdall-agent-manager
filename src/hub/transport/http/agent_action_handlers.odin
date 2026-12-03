@@ -26,6 +26,7 @@ import jsonx "odin_test:lib/jsonx"
 
 Agent_Action_Handlers :: struct {
 	chain_chat_origin: string,
+	voice_calls: ^Voice_Handlers,
 	auth: ^auth_service.Auth_Service,
  automations: ^Action_Handlers,
  webhooks: ^Event_Webhook_Handlers,

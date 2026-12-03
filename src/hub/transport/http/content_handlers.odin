@@ -6,6 +6,7 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import voice_calls "odin_test:hub/service/voice"
+import "core:sync"
 import internal_b64 "core:encoding/base64"
 
 import contracts "odin_test:contracts"
@@ -210,6 +211,38 @@ send_chat_message_handler :: proc(ctx: rawptr, req: Request) -> Response {
     auth, ok, refusal := require_auth(h.auth, req)
     if !ok do return refusal
     cid := path_part(req.path, 4)
+    // Browser call transcripts carry an ephemeral focus claim separate from
+    // durable voice metadata. Check and deliver under the transfer fence so
+    // an HTTP request already in flight cannot land on the retired holder.
+    if raw := json_object_raw(req.body, "call_focus"); raw != "" {
+        claim: contracts.Voice_Call_Claim
+        if _, valid := voice_body_with_limit(Request{body = raw}, &claim, 1024, "session_id", "device_id", "epoch");
+            h.voice_calls == nil || !valid || !voice_call_claim_valid(claim) {
+            return respond_error(domain.domain_error(.Validation_Failed, "invalid voice call focus"), req.request_id)
+        }
+        lock := voice_focus_lock(h.voice_calls, auth.user_id)
+        sync.mutex_lock(lock)
+        defer sync.mutex_unlock(lock)
+        current, found := voice_calls.call_current(&h.voice_calls.live.calls, auth.user_id, time.now())
+        if !found || current.conversation_id != cid || current.epoch != claim.epoch ||
+            !voice_calls.call_matches_device(current, claim.session_id, claim.device_id, claim.epoch) || current.socket == 0 {
+            return respond_error(domain.domain_error(.Conflict, "voice call focus changed"), req.request_id)
+        }
+        // Agent handoffs never launch a recipient, including a transcript
+        // that races with the recipient stopping after attachment.
+        if current.previous_agent_id != "" {
+            inst, live, _ := agent_service.get_instance(h.agents, auth, current.agent_instance_id)
+            defer if live do domain.agent_instance_destroy(&inst)
+            if !live || !voice_transfer_ready(h.voice_calls, inst) {
+                return respond_error(domain.domain_error(.Conflict, "the call recipient is no longer ready"), req.request_id)
+            }
+        }
+        return send_chat_message(h, req, auth, cid, allow_wake = current.previous_agent_id == "")
+    }
+    return send_chat_message(h, req, auth, cid)
+}
+
+send_chat_message :: proc(h: ^Content_Handlers, req: Request, auth: contracts.Auth_Context, cid: string, allow_wake := true) -> Response {
     policy, err := conversation_write_state(h, auth, cid)
     if err.code != .None do return respond_error(err, req.request_id)
     input := message_input(req.body)
@@ -218,11 +251,14 @@ send_chat_message_handler :: proc(ctx: rawptr, req: Request) -> Response {
     input.metadata_json = metadata
     m: domain.Chat_Message
     delivery: content_service.Message_Delivery
+    ok: bool
     created := true
     if policy.generation > 0 {
         m, delivery, created, err = send_generation_message(h, auth, cid, input, req.body)
     } else {
-        if restarted, start_err := restart_stopped_conversation_instance(h, auth, cid, .User_Message); !restarted do return respond_error(start_err, req.request_id)
+        if allow_wake {
+            if restarted, start_err := restart_stopped_conversation_instance(h, auth, cid, .User_Message); !restarted do return respond_error(start_err, req.request_id)
+        }
         m, delivery, ok, err = content_service.send_message_delivered(h.content, auth, cid, input)
         if !ok do return respond_error(err, req.request_id)
     }

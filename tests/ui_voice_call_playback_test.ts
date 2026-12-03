@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
-import { CallManager, type CallEnvironment, type VoiceInput } from '../src/ui/services/voice/CallManager.ts';
+import { CallManager, type CallEnvironment, type CallFocus, type VoiceInput } from '../src/ui/services/voice/CallManager.ts';
 import { callCommand, couldBeCallCommand } from '../src/ui/services/voice/callCommands.ts';
 import { deliveryObservation } from '../src/ui/services/voice/assistantObservation.ts';
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
@@ -1491,3 +1491,79 @@ for (const terminal of ['sent', 'not-sent'] as const) {
     }
   });
 }
+
+test('agent handoff keeps the same call but fences old playback and routes new speech to the recipient', async t => {
+  const sockets: any[] = [];
+  const connected: CallFocus[] = [];
+  const releases: CallFocus[] = [];
+  const spoken: string[] = [];
+  const inputs: Array<{ agentId: string; conversationId: string; text: string; epoch?: number }> = [];
+  const start = { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: target.agentId };
+  const returned = { ...start, epoch: 3, conversation_id: target.conversationId, agent_name: target.name };
+  let capture: any;
+  const env: CallEnvironment = {
+    deviceId: 'tab',
+    async acquire() { return { focus: start, conflict: false }; },
+    async release(focus) { releases.push(focus); },
+    async follow(focus) { return focus.epoch === 2 ? returned : undefined; },
+    async connect(focus) {
+      connected.push(focus);
+      const socket = {
+        readyState: 1, bufferedAmount: 0, wire: [] as any[],
+        send(message: string | Uint8Array) { this.wire.push(typeof message === 'string' ? JSON.parse(message) : {}); },
+        close() { this.readyState = 3; },
+      };
+      sockets.push(socket);
+      return socket as any;
+    },
+    async capture(events) { capture = events; return { mute() {}, close() {} }; },
+    playback: playbackStub, async supportsOpus() { return false; }, async encodeOpus() { return []; },
+    async send(to, text, _, _signal, focus) {
+      inputs.push({ agentId: to.agentId, conversationId: to.conversationId, text, epoch: focus?.epoch });
+      return 'recipient_input';
+    },
+    async cancel() {}, async decrypt(text) { return text; },
+    speakStatus(text, _, events) { spoken.push(text); events.start(); events.end(); return () => {}; },
+  };
+  const manager = new CallManager(env);
+  t.after(() => manager.destroy());
+  const emit = (index: number, item: object) => sockets[index].onmessage({ data: JSON.stringify(item) });
+  const ready = (index: number) => {
+    emit(index, { type: 'voice_tts_unavailable' });
+    emit(index, { type: 'voice_status', phase: 'ready' });
+    emit(index, { type: 'voice_codec', codec: 'pcm16' });
+  };
+  await manager.start(target, profile);
+  ready(0);
+  const since = manager.snapshot().active?.since;
+  const oldReceiver = sockets[0].onmessage;
+  capture.start();
+  const stale = sockets[0].wire.find(item => item.type === 'speech.start').utterance_id;
+  const next = { ...start, epoch: 2, agent_instance_id: 'inst_scout', conversation_id: 'chat_scout', agent_name: 'Scout' };
+  emit(0, { type: 'voice_call_moved', focus: next });
+  await setImmediate();
+  assert.equal(sockets[0].readyState, 3);
+  assert.deepEqual(connected, [start, next]);
+  assert.equal(manager.snapshot().active?.since, since);
+  assert.equal(manager.snapshot().active?.target.name, 'Scout');
+  for (const type of ['transcript.final', 'speech.ready']) oldReceiver({ data: JSON.stringify({ type, utterance_id: stale, text: 'Retired speech' }) });
+  ready(1);
+  assert.ok(spoken.includes('Call transferred to Scout.'));
+  capture.start();
+  const current = sockets[1].wire.find(item => item.type === 'speech.start').utterance_id;
+  await capture.end(true);
+  emit(1, { type: 'transcript.final', utterance_id: current, text: 'Please check the budget.' });
+  emit(1, { type: 'speech.ready', utterance_id: current });
+  await setImmediate();
+  assert.deepEqual(inputs, [{ agentId: 'inst_scout', conversationId: 'chat_scout', text: 'Please check the budget.', epoch: 2 }]);
+  // The socket could miss the --back frame while the tab is suspended.
+  manager.setForeground(false);
+  manager.setForeground(true);
+  await setImmediate();
+  assert.deepEqual(connected, [start, next, returned]);
+  assert.equal(manager.snapshot().active?.target.name, target.name);
+  assert.equal(manager.snapshot().active?.since, since);
+  manager.hangup();
+  await setImmediate();
+  assert.deepEqual(releases, [returned]);
+});

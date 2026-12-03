@@ -18,6 +18,8 @@ Call_Counters :: struct {
 
 Call :: struct {
 	id, owner, agent_instance_id, conversation_id, device_id: string,
+	agent_name, previous_agent_id: string,
+	device_epoch: u64, // floor for follow/hangup across agent-initiated moves only
 	stt_provider_id, tts_provider_id, stt_bridge_id, tts_bridge_id: string,
 	epoch, socket, retiring: u64,
 	state: Call_State,
@@ -35,11 +37,12 @@ Call_Registry :: struct {
 }
 
 Call_Change :: enum { Start, Move, Replace }
-Call_Result :: enum { OK, Busy, Stale, Not_Found }
+Call_Result :: enum { OK, Busy, Stale, Not_Found, Not_Holder }
 Call_Request :: struct {
 	change: Call_Change,
 	expected_id: string,
 	expected_epoch: u64,
+	expected_holder: string, // nonempty only for an authenticated agent move
 }
 
 // The registry owns only focus and numeric metrics, never speech payloads.
@@ -66,6 +69,8 @@ call_clone :: proc(c: Call, allocator: mem.Allocator) -> (out: Call) {
 	out.agent_instance_id = strings.clone(c.agent_instance_id, allocator)
 	out.conversation_id = strings.clone(c.conversation_id, allocator)
 	out.device_id = strings.clone(c.device_id, allocator)
+	out.agent_name = strings.clone(c.agent_name, allocator)
+	out.previous_agent_id = strings.clone(c.previous_agent_id, allocator)
 	out.stt_provider_id = strings.clone(c.stt_provider_id, allocator)
 	out.tts_provider_id = strings.clone(c.tts_provider_id, allocator)
 	out.stt_bridge_id = strings.clone(c.stt_bridge_id, allocator)
@@ -80,6 +85,8 @@ call_free :: proc(c: ^Call, allocator: mem.Allocator) {
 	delete(c.agent_instance_id, allocator)
 	delete(c.conversation_id, allocator)
 	delete(c.device_id, allocator)
+	delete(c.agent_name, allocator)
+	delete(c.previous_agent_id, allocator)
 	delete(c.stt_provider_id, allocator)
 	delete(c.tts_provider_id, allocator)
 	delete(c.stt_bridge_id, allocator)
@@ -131,6 +138,10 @@ call_select :: proc(r: ^Call_Registry, desired: Call, req: Call_Request, now: ti
 				}
 				return call_clone(c^, allocator), .Busy
 			}
+			if req.expected_holder != "" {
+				if req.expected_holder != c.agent_instance_id do return {}, .Not_Holder
+				if req.change != .Move || desired.device_id != c.device_id do return {}, .Stale
+			}
 			if req.expected_id != c.id || req.expected_epoch != c.epoch do return call_clone(c^, allocator), .Stale
 			if req.change == .Move {
 				// Device and routing changes share the same epoch fence. A
@@ -140,11 +151,17 @@ call_select :: proc(r: ^Call_Registry, desired: Call, req: Call_Request, now: ti
 					next_device := strings.clone(desired.device_id, r.allocator)
 					next_agent := strings.clone(desired.agent_instance_id, r.allocator)
 					next_conversation := strings.clone(desired.conversation_id, r.allocator)
+					next_name := strings.clone(desired.agent_name, r.allocator)
+					next_previous := "" if req.expected_holder == "" else strings.clone(c.agent_instance_id, r.allocator)
+					delete(c.agent_name, r.allocator)
+					delete(c.previous_agent_id, r.allocator)
+					c.agent_name, c.previous_agent_id = next_name, next_previous
 					delete(c.device_id, r.allocator)
 					delete(c.agent_instance_id, r.allocator)
 					delete(c.conversation_id, r.allocator)
 					c.device_id, c.agent_instance_id, c.conversation_id = next_device, next_agent, next_conversation
 					c.epoch += 1
+					if req.expected_holder == "" do c.device_epoch = c.epoch
 					if c.socket != 0 do c.retiring = c.socket
 					c.socket = 0
 					c.state, c.paused, c.heartbeat = .Paused, now, now
@@ -161,7 +178,7 @@ call_select :: proc(r: ^Call_Registry, desired: Call, req: Call_Request, now: ti
 		return {}, .Not_Found
 	}
 	new_call := call_clone(desired, r.allocator)
-	new_call.epoch = 1
+	new_call.epoch, new_call.device_epoch = 1, 1
 	new_call.retiring = retiring
 	new_call.state = .Active
 	new_call.created, new_call.heartbeat, new_call.activity = now, now, now
@@ -193,12 +210,13 @@ call_snapshot :: proc(r: ^Call_Registry, owner, id: string, now: time.Time, allo
 }
 
 // Explicit hang-up is fenced by the focus claim, not a socket. The same
-// owner can release before attachment or while paused, but cannot end a
-// moved call. Keep any retiring socket fenced until transport drains it.
+// owner can release before attachment, while paused or across a same-device
+// agent transfer, but cannot end a user-moved call. Keep any retiring socket
+// fenced until transport drains it.
 call_release :: proc(r: ^Call_Registry, owner, id, device: string, epoch: u64, now: time.Time) -> bool {
 	sync.mutex_guard(&r.mutex)
 	c, exists := &r.calls[owner]
-	if !exists || c.id != id || c.device_id != device || c.epoch != epoch do return false
+	if !exists || !call_matches_device(c^, id, device, epoch) do return false
 	call_expire(c, now)
 	if c.state == .Ended do return false
 	call_end_hangup(c)
@@ -282,4 +300,18 @@ call_count_message :: proc(r: ^Call_Registry, owner, conversation: string, now: 
 		c.counters.messages += 1
 		c.activity = now
 	}
+}
+
+// A device can follow only its own uninterrupted chain of focus epochs.
+call_matches_device :: proc(c: Call, id, device: string, epoch: u64) -> bool {
+	return c.id == id && c.device_id == device && epoch >= c.device_epoch && epoch <= c.epoch && epoch != 0
+}
+
+call_current :: proc(r: ^Call_Registry, owner: string, now: time.Time, allocator := context.temp_allocator) -> (Call, bool) {
+	sync.mutex_guard(&r.mutex)
+	c, exists := &r.calls[owner]
+	if !exists do return {}, false
+	call_expire(c, now)
+	if c.state == .Ended do return {}, false
+	return call_clone(c^, allocator), true
 }

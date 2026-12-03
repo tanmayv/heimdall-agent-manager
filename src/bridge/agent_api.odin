@@ -331,6 +331,9 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 	case "agent.channel.history":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "channel", "history")}
 
+	case "agent.voice.transfer":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "voice", "transfer")}
+
 	// ---- chat -------------------------------------------------------------
 	case "agent.chat.send":
 		// to == "user" -> send-to-user; else to is an agent-instance-id.
@@ -461,7 +464,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     // chat + self/misc
 	     "agent.channel.read", "agent.channel.send", "agent.channel.history",
 	     "agent.events.next", "agent.events.ack", "agent.events.watch", "agent.events.unwatch", "agent.events.subscriptions",
-	     "agent.chat.send", "agent.chat.prepare_reply", "agent.chat.read", "agent.chat.assistant_message", "agent.chat.previous_context",
+	     "agent.voice.transfer", "agent.chat.send", "agent.chat.prepare_reply", "agent.chat.read", "agent.chat.assistant_message", "agent.chat.previous_context",
 	     "agent.context.get", "agent.conversation.set_title",
 	     "agent.memory.propose", "agent.memory.list", "agent.memory.show", "agent.memory.content",
 	     "agent.search",
