@@ -488,3 +488,44 @@ test_wd_upgrade_backfills_chain_group_attributes_and_preserves_directories :: pr
 	testing.expect(t,migrated,err.message)
 	testing.expect_value(t,wd_scalar(&f,"SELECT work_live_agents FROM task_chains WHERE chain_id='old_chain'"),i64(1))
 }
+
+@(test)
+test_wd_worst_bucket_across_clones_stops_tracking_only_when_all_land :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	clone_a:=wd_work()
+	clone_b:=wd_work()
+	clone_b.bucket="needs_integration"
+	clone_b.cause="diverged"
+	clone_b.dest_sha=WD_HEAD_B
+	report_a:=wd_sample([]domain.Work_Observation{clone_a})
+	report_b:=wd_sample([]domain.Work_Observation{clone_b})
+	report_b.directory_id="dir_b"
+	bridge_b:=f.bridge
+	bridge_b.bridge_id="bridge_b"
+	wd_apply_ok(t,&f,report_a)
+	err:=delivery.apply_report(&f.service,bridge_b,report_b)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	view,_,read_err:=wd_task_delivery(&f.conn,"alice","task_0000",{limit=5})
+	if !testing.expect(t,read_err.code==.None && len(view.task.refs)==2,read_err.message) do return
+	testing.expect_value(t,view.task.bucket,"needs_integration")
+	testing.expect(t,view.task.refs[0].clone_id!=view.task.refs[1].clone_id)
+	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
+	report_a.rows[0].bucket="landed"
+	before:=wd_changes(f.conn.db)
+	wd_apply_ok(t,&f,report_a)
+	testing.expect_value(t,wd_changes(f.conn.db)-before,i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT needs_integration FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
+	report_b.rows[0].bucket="landed"
+	report_b.rows[0].cause=""
+	err=delivery.apply_report(&f.service,bridge_b,report_b)
+	testing.expect(t,err.code==.None,err.message)
+	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(0))
+	testing.expect_value(t,wd_scalar(&f,"SELECT landed FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT work_pending FROM task_chains WHERE chain_id='chain_a'"),i64(0))
+	before=wd_changes(f.conn.db)
+	report_a.rows[0].bucket="uncommitted"
+	wd_apply_ok(t,&f,report_a)
+	testing.expect_value(t,wd_changes(f.conn.db)-before,i64(0))
+}

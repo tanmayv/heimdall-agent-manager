@@ -1,6 +1,7 @@
 #+private file
 package http
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
@@ -85,8 +86,12 @@ test_wd_http_group_cursors_are_filter_and_group_scoped :: proc(t: ^testing.T) {
 	xc_expect(t,first,200)
 	testing.expect(t,strings.contains(first.body,`"group_key":"all"`))
 	testing.expect(t,strings.contains(first.body,`"total":4`))
-	cursor:=json_string(first.body,"next_cursor")
-	if !testing.expect(t,cursor!="") do return
+	Envelope :: struct { data: []domain.Work_Chain_Group }
+	envelope: Envelope
+	decode_err := json.unmarshal_string(first.body,&envelope,allocator=context.temp_allocator)
+	if !testing.expect(t,decode_err==nil && len(envelope.data)==1,first.body) do return
+	cursor,has_cursor := envelope.data[0].next_cursor.?
+	if !testing.expect(t,has_cursor && cursor!="",first.body) do return
 	req.query=fmt.tprintf("group_by=none&filter=open&per_group=2&group=all&cursor=%s",cursor)
 	next:=list_task_chains_handler(&f.th,req)
 	xc_expect(t,next,200)
