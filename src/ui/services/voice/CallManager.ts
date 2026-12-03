@@ -1040,6 +1040,8 @@ export class CallManager {
     const segment = r.segment;
     if (!segment || !turn || turn.cancelled) return;
     const scheduled = segment.hasStarted ? undefined : (hasStarted: () => boolean) => {
+      // Several PCM frames can be waiting for this segment's first schedule.
+      if (segment.hasStarted) return;
       segment.hasStarted = hasStarted;
       this.rememberOutput(r, { sequence: segment.sequence, text: segment.text, hasStarted });
     };
@@ -1053,8 +1055,8 @@ export class CallManager {
     this.clearPlayback(r);
     r.playback.duck(false);
     this.error(r, turn.status
-      ? 'Status audio playback could not keep up.'
-      : 'Audio playback could not keep up. Read the complete reply in chat.');
+      ? 'Status audio exceeded the audio buffer limit.'
+      : 'This reply exceeded the audio buffer limit. Read the complete reply in chat.');
     this.send(r, { type: 'tts.cancel', turn_id: turn.id, turn_seq: turn.seq });
     if (turn.status) this.statusNext(r);
     else { this.resolve(r, turn.inputs); this.drainReplies(r); }
@@ -1225,7 +1227,9 @@ export class CallManager {
         if (r.turn && event.turn_seq === r.turn.seq && event.turn_id === r.turn.id && r.segment?.id === event.segment_id) {
           const turn = r.turn;
           const segment = r.segment!;
-          const text = typeof event.text === 'string' ? event.text : segment.text;
+          // A pending segment's start marker may not have registered yet.
+          if (typeof event.text === 'string') segment.text = event.text;
+          const { text } = segment;
           r.segment = undefined;
           // The end control can arrive ahead of its scheduled PCM. Use
           // the playback cursor—not arrival time—to select references.

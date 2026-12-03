@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { CallManager, type CallEnvironment } from '../src/ui/services/voice/CallManager.ts';
 import { deliveryObservation } from '../src/ui/services/voice/assistantObservation.ts';
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
+import { AUDIO_RATE, FRAME_BYTES } from '../src/ui/services/voice/pcm.ts';
 
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
 const profile = { enabled: true, stt_provider_id: 'stt', tts_provider_id: 'tts', language: 'en' };
@@ -75,8 +76,9 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     await deliverTranscript(utterance, text);
   };
   let down = 0;
-  const sendPCM = () => {
-    const pcm = new Uint8Array(7);
+  const sendPCM = (bytes = 2, sample = 0) => {
+    const pcm = new Uint8Array(5 + bytes);
+    pcm[5] = sample;
     pcm[0] = 2;
     new DataView(pcm.buffer).setUint32(1, down++);
     socket.onmessage({ data: pcm.buffer });
@@ -137,55 +139,211 @@ test('segments from one batched ACP turn share a TTS sequence before its durable
   assert.equal(f.manager.snapshot().active?.state, 'listening');
 });
 
-test('fast TTS cannot clear audio and later restart mid-sentence or advance heard position', async t => {
-  const original = globalThis.AudioContext;
-  let scheduled = 0;
-  let stopped = 0;
+function playbackClock(t) {
+  let now = 0;
+  let audioTime = 0;
+  let suspended = false;
+  let timerId = 0;
+  const timers = new Map<number, { at: number; run(): void }>();
+  const blocks: Array<{ start: number; end: number; count: number; sample: number; stopped?: boolean }> = [];
+  const sources = new Map<any, (typeof blocks)[number]>();
   const context = {
-    currentTime: 0,
+    get currentTime() { return audioTime / 1000; },
+    get state() { return suspended ? 'suspended' : 'running'; },
     destination: {},
     makeNode() { return { connect(next) { return next; }, disconnect() {} }; },
     createGain() { return { ...this.makeNode(), gain: { setTargetAtTime() {} } }; },
     createAnalyser() { return this.makeNode(); },
     createBuffer(_channels, count, rate) {
       const data = new Float32Array(count);
-      return { getChannelData: () => data, duration: count / rate };
+      return { getChannelData: () => data, duration: count / rate, count };
     },
     createBufferSource() {
-      return { ...this.makeNode(), start() { scheduled++; }, stop() { stopped++; } };
+      return {
+        ...this.makeNode(),
+        buffer: undefined as ReturnType<typeof context.createBuffer> | undefined,
+        onended: null as (() => void) | null,
+        start(start: number) {
+          const buffer = this.buffer!;
+          assert.ok(start >= context.currentTime);
+          assert.ok(start + buffer.duration <= context.currentTime + 15 + 1e-9, 'Web Audio stays within the lookahead');
+          const block = { start, end: start + buffer.duration, count: buffer.count, sample: buffer.getChannelData()[0] };
+          blocks.push(block);
+          sources.set(this, block);
+        },
+        stop() { sources.get(this)!.stopped = true; sources.delete(this); },
+      };
     },
-    async resume() {}, async close() {},
+    async resume() { suspended = false; }, async suspend() { suspended = true; }, async close() {},
   };
+  const original = globalThis.AudioContext;
   globalThis.AudioContext = class { constructor() { return context; } } as any;
   t.after(() => { globalThis.AudioContext = original; });
-  const f = await fixture(t, openPlayback);
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', (run, delay) => {
+    timers.set(++timerId, { at: now + Math.max(1, delay), run });
+    return timerId;
+  });
+  t.mock.method(globalThis, 'clearTimeout', id => timers.delete(id));
+  function move(at: number) {
+    if (!suspended) audioTime += at - now;
+    now = at;
+    for (const [source, block] of sources) {
+      if (block.end <= context.currentTime) { sources.delete(source); source.onended?.(); }
+    }
+  }
+  function advance(ms: number) {
+    const until = now + ms;
+    while (true) {
+      let next: [number, { at: number; run(): void }] | undefined;
+      for (const item of timers) if (item[1].at <= until && (!next || item[1].at < next[1].at)) next = item;
+      if (!next) break;
+      move(next[1].at);
+      if (timers.delete(next[0])) next[1].run();
+    }
+    move(until);
+  }
+  return { blocks, timers, advance, open: (playing: (value: boolean) => void) => openPlayback(playing, false) };
+}
+
+async function fastReply(t) {
+  const clock = playbackClock(t);
+  const f = await fixture(t, clock.open);
+  f.acknowledge('first');
+  f.observe('A long response. The unheard ending.', ['first'], { final: true });
+  await setImmediate();
+  const [turn] = f.tts();
+  const first = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'first' };
+  const last = { ...first, segment_id: 'last' };
+  f.control({ type: 'tts.segment', ...first });
+  for (let i = 0; i < 352; i++) f.sendPCM(FRAME_BYTES, 1);
+  f.control({ type: 'tts.segment.end', ...first, text: 'A long response.' });
+  f.control({ type: 'tts.segment', ...last });
+  for (let i = 0; i < 352; i++) f.sendPCM(FRAME_BYTES, 2);
+  f.control({ type: 'tts.segment.end', ...last, text: 'The unheard ending.' });
+  f.control({ type: 'tts.turn.end', turn_id: turn.turn_id, turn_seq: turn.turn_seq });
+  return { ...f, ...clock, turn };
+}
+
+test('a 60-second TTS burst drains in order before the next reply takes the lane', async t => {
+  const f = await fastReply(t);
+  assert.equal(f.wire.some(event => event.type === 'tts.cancel'), false, 'the lookahead is not the buffer limit');
+  assert.equal(f.manager.snapshot().error, undefined);
+  assert.ok(f.blocks.length > 0 && f.blocks.length < 352);
+  f.acknowledge('next');
+  f.observe('Next reply.', ['next'], { messageId: 'next-reply', final: true });
+  f.advance(59_000);
+  await setImmediate();
+  assert.equal(f.tts().length, 1, 'turn-end waits for pending and scheduled audio');
+  f.advance(2_000);
+  await setImmediate();
+  assert.equal(f.blocks.length, 704);
+  for (const [i, block] of f.blocks.entries()) {
+    assert.equal(block.sample, (i < 352 ? 1 : 2) / 32768, 'PCM order is preserved across segments');
+    assert.equal(block.count, FRAME_BYTES / 2);
+    if (i > 0) assert.equal(block.start, f.blocks[i - 1].end, 'audio has no gap at the horizon');
+    assert.equal(block.stopped, undefined);
+  }
+  assert.ok(f.blocks.at(-1)!.end >= 60);
+  assert.equal(f.tts().at(-1)?.text, 'Next reply.');
+  assert.equal(f.manager.snapshot().error, undefined);
+});
+
+for (const action of ['typing', 'speech', 'hangup', 'unmount'] as const) {
+  test(action + ' discards pending PCM and clears scheduled sources', async t => {
+    const f = await fastReply(t);
+    assert.equal(f.manager.snapshot().error, undefined);
+    f.advance(31_000);
+    const scheduled = f.blocks.length;
+    assert.ok(scheduled > 352 && scheduled < 704);
+    if (action === 'typing') {
+      const typing = f.manager.typed('chat');
+      assert.ok(f.blocks.filter(block => block.end > 31).every(block => block.stopped), 'typing clears before awaiting the stop');
+      const result = await typing;
+      assert.equal(result?.heard_until, 'A long response.'.length);
+    } else if (action === 'speech') {
+      await f.say('The unheard ending. Please clarify');
+      assert.deepEqual(f.spoken, ['Please clarify'], 'a delayed start marker uses the final segment text');
+      assert.equal(f.manager.snapshot().heard.get('reply'), 'A long response.'.length);
+    } else if (action === 'hangup') {
+      f.manager.hangup();
+    } else {
+      f.manager.destroy();
+    }
+    assert.ok(f.blocks.filter(block => block.end > 31).every(block => block.stopped));
+    if (action === 'hangup' || action === 'unmount') assert.equal(f.timers.size, 0);
+    f.advance(31_000);
+    assert.equal(f.blocks.length, scheduled, 'cancelled PCM never resumes');
+  });
+}
+
+test('speech matching PCM that is still pending is not mistaken for echo', async t => {
+  const f = await fastReply(t);
+  f.advance(1_000);
+  await f.say('The unheard ending.');
+  assert.deepEqual(f.spoken, ['The unheard ending.']);
+  assert.equal(f.manager.snapshot().heard.get('reply'), 0);
+});
+
+test('deferred PCM joins a sample split across frames', t => {
+  const clock = playbackClock(t);
+  const player = clock.open(() => {});
+  t.after(() => player.close());
+  for (let i = 0; i < 180; i++) player.push(new Uint8Array(FRAME_BYTES));
+  player.push(Uint8Array.of(0x34));
+  player.push(Uint8Array.of(0x12, 0xff, 0xff));
+  assert.ok(clock.blocks.length < 180);
+  clock.advance(16_000);
+  assert.equal(clock.blocks.length, 181);
+  assert.equal(clock.blocks.at(-1)!.count, 2);
+  assert.equal(clock.blocks.at(-1)!.sample, 0x1234 / 32768);
+});
+
+test('clearing suspended playback removes its drain and completion timers', async t => {
+  const clock = playbackClock(t);
+  const player = clock.open(() => {});
+  t.after(() => player.close());
+  let completed = false;
+  for (let i = 0; i < 200; i++) assert.equal(player.push(new Uint8Array(FRAME_BYTES)), true);
+  player.afterQueued(() => { completed = true; });
+  player.suspend?.();
+  clock.advance(20_000);
+  assert.equal(completed, false);
+  const scheduled = clock.blocks.length;
+  player.clear();
+  assert.equal(clock.timers.size, 0);
+  await player.activate?.();
+  clock.advance(20_000);
+  assert.equal(clock.blocks.length, scheduled);
+  assert.equal(completed, false);
+});
+
+test('exceeding the PCM buffer limit stops the turn without a late restart or heard position', async t => {
+  const clock = playbackClock(t);
+  const f = await fixture(t, clock.open);
   f.acknowledge('overflow');
   f.observe('A long response. The unheard ending.', ['overflow'], { final: true });
   await setImmediate();
   const [turn] = f.tts();
   const mark = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'segment' };
-  let seq = 0;
-  const pcm = () => {
-    const wire = new Uint8Array(5 + 4096);
-    wire[0] = 2;
-    new DataView(wire.buffer).setUint32(1, seq++);
-    f.socket.onmessage({ data: wire.buffer });
-  };
+  const pcm = () => f.sendPCM(FRAME_BYTES);
   f.control({ type: 'tts.segment', ...mark });
   pcm();
-  f.control({ type: 'tts.segment.end', ...mark, text: 'A long response.' }); // a pending marker for audio not played yet
+  f.control({ type: 'tts.segment.end', ...mark, text: 'A long response.' });
   const long = { ...mark, segment_id: 'long' };
   f.control({ type: 'tts.segment', ...long });
-  for (let i = 0; i < 220; i++) pcm(); // 18.77s of audio, zero playback time advanced
-  const scheduledAtFailure = scheduled;
+  for (let i = 0; i < 2400; i++) pcm(); // more than three minutes beyond the scheduling horizon
+  const scheduledAtFailure = clock.blocks.length;
   f.control({ type: 'tts.segment.end', ...long, text: 'The unheard ending.' });
   f.control({ type: 'tts.segment', ...mark, segment_id: 'late' });
   pcm();
   f.control({ type: 'tts.turn.end', turn_id: mark.turn_id, turn_seq: mark.turn_seq });
   assert.equal(f.wire.filter(event => event.type === 'tts.cancel' && event.turn_id === turn.turn_id).length, 1);
-  assert.equal(scheduled, scheduledAtFailure, 'late audio cannot restart a failed turn');
-  assert.equal(stopped, scheduled, 'the overflowed turn was stopped explicitly');
-  assert.match(f.manager.snapshot().error?.text ?? '', /playback/i);
+  assert.ok(scheduledAtFailure > 0);
+  assert.equal(clock.blocks.length, scheduledAtFailure, 'late audio cannot restart a failed turn');
+  assert.ok(clock.blocks.every(block => block.stopped), 'the overflowed turn was stopped explicitly');
+  assert.match(f.manager.snapshot().error?.text ?? '', /audio buffer limit/i);
+  assert.ok(clock.timers.size <= 1);
   assert.equal(f.manager.snapshot().heard.size, 0);
   assert.equal(f.manager.snapshot().active?.state, 'listening');
   f.acknowledge('next');

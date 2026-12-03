@@ -73,6 +73,7 @@ export interface CallPlayback {
   suspend?(): void;
   /** False means the PCM would exceed the queue budget. No audio or marks are changed. */
   push(pcm: Uint8Array, scheduled?: (hasStarted: () => boolean) => void): boolean;
+  /** Runs once the audio already accepted (including deferred PCM) has played. */
   afterQueued(callback: () => void): void;
   duck(ducking: boolean): void;
   clear(): void;
@@ -82,6 +83,18 @@ export interface CallPlayback {
 export function phoneAudioRoute(): boolean {
   return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+const PLAYBACK_LOOKAHEAD_SECONDS = 15;
+const MAX_PENDING_PCM_BYTES = 180 * AUDIO_RATE * 2;
+const MAX_PENDING_PCM_CHUNKS = 8192; // Bound queue bookkeeping even for very small chunks.
+const MAX_BUFFER_BYTES = AUDIO_RATE * 2; // Split unusually large frames so each piece fits the horizon.
+
+interface PendingPCM {
+  pcm: Uint8Array;
+  offset: number;
+  scheduled?: (hasStarted: () => boolean) => void;
+  after?: (() => void)[];
 }
 
 export function openPlayback(onPlaying: (playing: boolean) => void, useElement = phoneAudioRoute()): CallPlayback {
@@ -102,6 +115,9 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
   } else analyser.connect(context.destination);
   const sources = new Set<AudioBufferSourceNode>();
   const marks = new Set<ReturnType<typeof setTimeout>>();
+  const pending: PendingPCM[] = [];
+  let pendingBytes = 0;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
   let nextAt = 0;
   let tail: number | undefined;
   let disposed = false;
@@ -127,6 +143,10 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
   }
   void activate().catch(() => {});
   function clear() {
+    clearTimeout(drainTimer);
+    drainTimer = undefined;
+    pending.length = 0;
+    pendingBytes = 0;
     for (const mark of marks) clearTimeout(mark);
     marks.clear();
     for (const source of sources) {
@@ -139,19 +159,40 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
     tail = undefined;
     onPlaying(false);
   }
-  return {
-    analyser, audioContext: context, activate, suspend,
-    push(pcm, scheduled) {
-      if (disposed) return false;
-      if (!pcm.length) return true;
-      const prepend = tail !== undefined ? 1 : 0;
-      const total = pcm.length + prepend;
-      const byte = (i: number) => prepend && i === 0 ? tail! : pcm[i - prepend];
+  function markAtTail(callback: () => void) {
+    const end = nextAt;
+    if (!sources.size) { callback(); return; }
+    // AudioContext time stops when suspended, unlike setTimeout.
+    const schedule = () => {
+      const timer = setTimeout(() => {
+        marks.delete(timer);
+        if (disposed) return;
+        if (context.currentTime >= end) callback();
+        else schedule();
+      }, Math.max(16, (end - context.currentTime) * 1000));
+      marks.add(timer);
+    };
+    schedule();
+  }
+  function drain() {
+    drainTimer = undefined;
+    while (pending.length) {
+      const item = pending[0];
+      const length = Math.min(item.pcm.length - item.offset, MAX_BUFFER_BYTES);
+      const prepend = tail === undefined ? 0 : 1;
+      const total = length + prepend;
       const samples = total >> 1;
       const empty = sources.size === 0;
-      const start = Math.max(context.currentTime + (empty ? 0.045 : 0.002), nextAt);
-      // Reject before decoding, scheduling, or committing a split PCM byte.
-      if (samples && start + samples / AUDIO_RATE > context.currentTime + 15) return false;
+      const now = context.currentTime;
+      const start = Math.max(now + (empty ? 0.045 : 0.002), nextAt);
+      const wait = start + samples / AUDIO_RATE - (now + PLAYBACK_LOOKAHEAD_SECONDS);
+      if (samples && wait > 0) {
+        // A single wake-up advances the FIFO as the audio clock frees space.
+        drainTimer = setTimeout(drain, Math.max(context.state === 'running' ? 16 : 250, wait * 1000));
+        return;
+      }
+
+      const byte = (i: number) => prepend && i === 0 ? tail! : item.pcm[item.offset + i - prepend];
       const buffer = samples ? context.createBuffer(1, samples, AUDIO_RATE) : undefined;
       const channel = buffer?.getChannelData(0);
       for (let i = 0; channel && i < samples; i++) {
@@ -159,36 +200,49 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
         channel[i] = ((word << 16) >> 16) / 32768;
       }
       tail = total % 2 ? byte(total - 1) : undefined;
-      if (!buffer) return true;
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      source.connect(gain);
-      sources.add(source);
-      source.start(start);
-      nextAt = start + buffer.duration;
-      scheduled?.(() => context.currentTime >= start);
-      if (empty) onPlaying(true);
-      source.onended = () => {
-        sources.delete(source);
-        source.disconnect();
-        if (!sources.size) onPlaying(false);
-      };
+      item.offset += length;
+      const finished = item.offset === item.pcm.length;
+      if (finished) {
+        pending.shift();
+        pendingBytes -= item.pcm.length;
+      }
+      if (buffer) {
+        const source = context.createBufferSource();
+        source.buffer = buffer;
+        source.connect(gain);
+        sources.add(source);
+        source.onended = () => {
+          source.onended = null;
+          sources.delete(source);
+          source.disconnect();
+          if (!sources.size && !pending.length) onPlaying(false);
+        };
+        source.start(start);
+        nextAt = start + buffer.duration;
+        const scheduled = item.scheduled;
+        item.scheduled = undefined;
+        scheduled?.(() => context.currentTime >= start);
+      }
+      if (finished) for (const callback of item.after ?? []) markAtTail(callback);
+      if (buffer && empty) onPlaying(true);
+    }
+  }
+  return {
+    analyser, audioContext: context, activate, suspend,
+    push(pcm, scheduled) {
+      if (disposed) return false;
+      if (!pcm.length) return true;
+      if (pendingBytes + pcm.length > MAX_PENDING_PCM_BYTES || pending.length >= MAX_PENDING_PCM_CHUNKS) return false;
+      pending.push({ pcm: pcm.slice(), offset: 0, scheduled });
+      pendingBytes += pcm.length;
+      if (drainTimer === undefined) drain();
       return true;
     },
     afterQueued(callback) {
-      const end = nextAt;
-      if (!sources.size) { callback(); return; }
-      // AudioContext time stops when suspended, unlike setTimeout.
-      const check = () => {
-        if (disposed) return;
-        if (context.currentTime >= end) callback();
-        else schedule();
-      };
-      const schedule = () => {
-        const timer = setTimeout(() => { marks.delete(timer); check(); }, Math.max(16, (end - context.currentTime) * 1000));
-        marks.add(timer);
-      };
-      schedule();
+      const last = pending.at(-1);
+      // Attach to the current FIFO tail, not to subsequently accepted PCM.
+      if (last) (last.after ??= []).push(callback);
+      else markAtTail(callback);
     },
     duck(on) {
       gain.gain.setTargetAtTime(on ? 0.12 : 1, context.currentTime, 0.01);
