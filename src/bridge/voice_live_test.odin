@@ -171,7 +171,8 @@ voice_bridge_playback_transport_failure_emits_a_tts_error_and_finishes_the_turn 
 	// Model a completed synthesis job whose HTTP connection failed before audio
 	// arrived. Exercise the call relay, not just the error classification.
 	job := new(Bridge_Voice_TTS)
-	job.done, job.error = true, "connect failed"
+	job.done = true
+	job.error = speech.Speech_Error(strings.clone("connect failed", runtime.heap_allocator()))
 	job.worker = thread.create_and_start_with_data(nil, proc(_: rawptr) {})
 	if !testing.expect(t, job.worker != nil) {
 		bridge_voice_tts_free_job(job)
@@ -185,6 +186,20 @@ voice_bridge_playback_transport_failure_emits_a_tts_error_and_finishes_the_turn 
 		strings.contains(entry.outbound[0], `"error":"voice_tts_connection_failed"`) &&
 		!strings.contains(entry.outbound[0], "connect failed"))
 	testing.expect(t, strings.contains(entry.outbound[1], `"type":"tts.turn.end"`))
+}
+
+@(test)
+voice_bridge_elevenlabs_tts_failure_emits_only_the_stable_code :: proc(t: ^testing.T) {
+	entry := Bridge_Voice_Attachment{id = "call", tts_command = c.Voice_Test_Command{
+		provider_id = "vp_tts_fixture", config = {protocol = "elevenlabs-stream-input"}}}
+	defer {
+		clear_voice_queue(&entry.outbound)
+		delete(entry.outbound)
+	}
+	bridge_voice_tts_error(&entry, "voice_elevenlabs_provider_error: private-provider-text")
+	if !testing.expect_value(t, len(entry.outbound), 1) do return
+	testing.expect(t, strings.contains(entry.outbound[0], `"error":"voice_elevenlabs_provider_error"`) &&
+		!strings.contains(entry.outbound[0], "private-provider-text"))
 }
 
 @(test)
@@ -339,6 +354,7 @@ voice_bridge_batch_silence_filter_keeps_real_short_answers :: proc(t: ^testing.T
 		{180, 80, `{"text":"No."}`, "No.", ""},
 		{180, 80, `{"text":"Music"}`, "Music", ""},
 		{500, 700, "data: not batch JSON", "", "voice_stt_invalid_response"},
+		{500, 700, "oversized response fixture", "", "voice_stt_response_limit"},
 	}
 	for row in cases {
 		entry := Bridge_Voice_Attachment{id = "silence_filter", codec = "pcm16"}
@@ -351,11 +367,13 @@ voice_bridge_batch_silence_filter_keeps_real_short_answers :: proc(t: ^testing.T
 			delete(entry.outbound)
 		}
 		engine: fake.Engine
-		command := c.Voice_Test_Command{config = {protocol = "openai-transcriptions", model = "whisper-1",
+		command := c.Voice_Test_Command{provider_id = "vp_stt_fixture", config = {protocol = "openai-transcriptions", model = "whisper-1",
 			base_path = "/v1", connect_timeout_ms = 1500, request_timeout_ms = 3000,
 			location = {kind = "bridge", bridge_id = bridge_config.daemon_id, scheme = "http", host = "127.0.0.1"}}}
 		if row.body != "" {
-			if !testing.expect(t, fake.start(&engine, row.body)) do return
+			body := row.body
+			if body == "oversized response fixture" do body = strings.repeat("x", 256*1024+1, context.temp_allocator)
+			if !testing.expect(t, fake.start(&engine, body)) do return
 			command.config.location.port = engine.port
 		}
 		defer if row.body != "" do fake.destroy(&engine)

@@ -3,7 +3,6 @@ import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS, VAD_SAMPLE_RATE, type VadSettings
 import { AUDIO_RATE, audioFrame, FRAME_BYTES, pcm16 } from './pcm';
 import { callCommand, couldBeCallCommand } from './callCommands';
 import { bridgeVoiceError, shortProviderId, shortVoiceId, VoiceDiagnostics, type VoiceLog } from './diagnostics';
-import { elevenLabsErrorText } from './providerError';
 
 export interface CallTarget {
   agentId: string;
@@ -225,13 +224,20 @@ function statusCaption(event: any, fallback: string, sawWake: boolean, language?
   if (event.phase === 'failed') return 'Could not start ' + name + error + '. Try again.';
   return sawWake ? 'Ready.' : 'Connected to ' + identity + '.';
 }
-function speechServiceError(code: unknown): string {
+function speechServiceError(code: string): string {
   switch (code) {
-    case 'response did not decode': // Older bridges forward the local HTTP detail.
     case 'voice_stt_invalid_response': return 'The transcription service returned an unreadable response. Affected audio was not sent.';
-    case 'timed out': return 'The speech service timed out.';
+    case 'voice_stt_response_limit': return 'The transcription response was too large. Affected audio was not sent.';
+    case 'voice_speech_invalid_response': return 'The speech service returned an unreadable response.';
+    case 'voice_speech_response_limit': return 'The speech service response was too large.';
+    case 'voice_speech_connection_failed': return 'Could not reach the speech service.';
+    case 'voice_speech_timeout': return 'The speech service timed out.';
     case 'voice_stt_timeout':
     case 'voice_realtime_timeout': return 'The transcription service timed out. Affected audio was not sent.';
+    case 'voice_realtime_commit_failed':
+    case 'voice_realtime_provider_error': return 'The transcription service could not finish processing the recording. Affected audio was not sent.';
+    case 'voice_elevenlabs_commit_throttled': return 'ElevenLabs could not finish the recording yet. Wait a moment and try again.';
+    case 'voice_elevenlabs_insufficient_audio_activity': return 'ElevenLabs did not detect enough speech. Affected audio was not sent.';
     case 'voice_stt_connection_failed': return 'Could not reach the transcription service. Affected audio was not sent.';
     case 'voice_transcript_limit': return 'The transcription was too long. Affected audio was not sent.';
     case 'voice_utterance_limit': return 'The recording was too long. Affected audio was not sent.';
@@ -246,11 +252,10 @@ function speechServiceError(code: unknown): string {
     case 'voice_stt_failed': return 'Transcription failed. Affected audio was not sent.';
     case 'voice_tts_queue_full': return 'Speech playback is backed up. Some reply audio was not played.';
     case 'voice_tts_text_limit': return 'The reply was too long for speech playback.';
+    case 'voice_elevenlabs_provider_error': return 'ElevenLabs could not process call audio.';
   }
-  // Stable bridge/Hub codes are safe to display. Never show arbitrary provider
-  // messages, which may include request data or credentials.
-  const suffix = typeof code === 'string' && /^voice_[a-z0-9_]{1,60}$/.test(code) ? ` (${code})` : '';
-  return `The speech service reported an error${suffix}.`;
+  // The caller supplies an allowlisted classification, never the wire value.
+  return `Call audio could not be processed. Try again. (${code})`;
 }
 const word = /[\p{L}\p{M}\p{N}]+/gu;
 function words(text: string) { return Array.from(text.matchAll(word)); }
@@ -1480,7 +1485,7 @@ export class CallManager {
           ...info, wireTurnId: shortVoiceId(event.turn_id),
           wireTurnSeq: Number.isSafeInteger(event.turn_seq) && event.turn_seq >= 0 ? event.turn_seq : undefined,
         });
-        this.error(r, info.code, elevenLabsErrorText(event.error) ?? speechServiceError(event.error));
+        this.error(r, info.code, speechServiceError(info.code));
         break;
       }
     }

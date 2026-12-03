@@ -101,12 +101,12 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     beginSpeech, endSpeech, speechFrame, speechFrames, deliverTranscript, say, spoken, voiceInputs, sendPCM, releases };
 }
 
-test('shows sanitized ElevenLabs diagnostics when call speech fails', async t => {
+test('shows only the stable ElevenLabs reason in a call, even for legacy error envelopes', async t => {
   const f = await fixture(t);
   f.control({ type: 'error', error: 'voice_elevenlabs_provider_error: quota_exceeded - Check your credits.' });
-  assert.equal(f.manager.snapshot().error?.text, 'ElevenLabs could not generate speech. quota_exceeded - Check your credits.');
+  assert.equal(f.manager.snapshot().error?.text, 'ElevenLabs could not process call audio.');
   f.control({ type: 'error', error: { unexpected: true } });
-  assert.equal(f.manager.snapshot().error?.text, 'The speech service reported an error.');
+  assert.match(f.manager.snapshot().error?.text ?? '', /voice_speech_failed/);
 });
 
 test('Computer accepts short call commands, call-prefixed forms, and the observed verb substitution', () => {
@@ -293,6 +293,21 @@ test('reply playback connection errors do not say the delivered speech was lost'
   assert.equal(f.manager.snapshot().error?.text, 'Could not reach the reply playback service.');
   assert.deepEqual(f.spoken, ['Please read the result.']);
   assert.equal(f.manager.snapshot().active?.transcript?.state, 'sent');
+});
+
+test('a legacy error at speech commit has a stable reason and the next utterance still sends', async t => {
+  const f = await fixture(t);
+  const utterance_id = f.beginSpeech();
+  f.control({ type: 'transcript.partial', utterance_id, text: 'Do not send this partial' });
+  await f.endSpeech();
+  assert.ok(f.wire.some(frame => frame.type === 'speech.end' && frame.utterance_id === utterance_id));
+  f.control({ type: 'error', error: 'response too large' });
+  f.control({ type: 'speech.ready', utterance_id, error: 'voice_stt_failed' });
+  assert.match(f.manager.diagnosticsText(), /relay\.error .*"code":"voice_speech_response_limit"/);
+  assert.match(f.manager.snapshot().error?.text ?? '', /response was too large/);
+  assert.deepEqual(f.spoken, []);
+  await f.say('Send the next utterance.');
+  assert.deepEqual(f.spoken, ['Send the next utterance.']);
 });
 
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
@@ -1377,6 +1392,7 @@ test('voice diagnostics retain operational events without exposing content from 
     detail: 'Authorization: Bearer fake-key', provider_url: 'https://private.service/keys',
   });
   f.control({ type: 'error', error: 'voice_sk_plausible_but_secret', turn_id: 'secret-turn-id' });
+  assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /voice_sk_plausible_but_secret/);
   f.socket.onclose({ code: 1011, reason: 'raw private close reason', wasClean: false });
 
   const copied = f.manager.diagnosticsText();
@@ -1385,7 +1401,7 @@ test('voice diagnostics retain operational events without exposing content from 
   assert.match(copied, /"sttProviderId":"vp_…beefabcd"/);
   assert.match(copied, /playback\.first_frame .*"turnSeq":\d+.*"bytes":2/);
   assert.match(copied, /relay\.error .*"code":"voice_tts_connection_failed".*"detail":"tts connection failed"/);
-  assert.match(copied, /relay\.error .*"code":"unclassified"/);
+  assert.match(copied, /relay\.error .*"code":"voice_speech_failed"/);
   assert.match(copied, /socket\.close .*"closeCode":1011/);
   assert.match(copied, /call\.phase .*"to":"paused"/);
   const consoleLines = [...logs.mock.calls, ...warnings.mock.calls].flatMap(call => call.arguments);

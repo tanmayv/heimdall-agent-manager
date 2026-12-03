@@ -674,6 +674,7 @@ voice_live_down :: proc(h: ^Voice_Handlers, call: voice.Call, socket: net.TCP_So
 	case "meter.stt": return voice.call_event(&h.live.calls, call, .STT, now)
 	case "meter.tts": return voice.call_event(&h.live.calls, call, .TTS, now)
 	case "speech.ready":
+		if control.error != "" do control.error = c.voice_live_error_code(control.error, .STT)
 		if io.pending_utterance == control.utterance_id {
 			delete(io.pending_utterance, io.allocator)
 			io.pending_utterance = ""
@@ -686,7 +687,10 @@ voice_live_down :: proc(h: ^Voice_Handlers, call: voice.Call, socket: net.TCP_So
 		return voice_live_json(socket, control)
 	case "tts.segment", "tts.segment.end", "tts.turn.end":
 		return control.turn_seq != io.turn_seq || control.turn_id != io.turn_id || io.turn_cancelled || voice_live_json(socket, control)
-	case "voice_codec", "transcript.partial", "transcript.final", "error":
+	case "error":
+		// Older bridges can still send their raw adapter error. Never relay it to the browser.
+		return voice_live_json(socket, c.Voice_Live_Control{type = "error", error = c.voice_live_error_code(control.error)})
+	case "voice_codec", "transcript.partial", "transcript.final":
 		return voice_live_json(socket, control)
 	case:
 		return true

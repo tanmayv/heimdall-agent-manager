@@ -377,6 +377,48 @@ voice_http_stt_backpressure_rejects_early_capture_and_allows_retry :: proc(t: ^t
 }
 
 @(test)
+voice_http_speech_commit_errors_normalize_legacy_bridge_envelopes :: proc(t: ^testing.T) {
+	browser, ok := voice_relay_test_pair(t)
+	if !ok do return
+	defer net.close(browser.client)
+	defer net.close(browser.server)
+	h := Voice_Handlers{}
+	voice.call_registry_init(&h.live.calls)
+	defer voice_handlers_destroy(&h)
+	io := Voice_Live_IO{allocator = context.allocator, pending_utterance = strings.clone("first")}
+	defer delete(io.pending_utterance)
+	now := time.now()
+	row, _ := voice.call_select(&h.live.calls, {id="call", owner="user", device_id="tab"}, {}, now)
+	call, attached := voice.call_attach(&h.live.calls, row.owner, row.id, row.device_id, row.epoch, now)
+	if !testing.expect(t, attached) do return
+	reader := bridge_ws_reader_make(browser.client)
+	defer bridge_ws_reader_destroy(&reader)
+	cases := [?]struct{wire, code: string}{
+		{`"response too large"`, "voice_speech_response_limit"},
+		{`"voice_realtime_commit_failed"`, "voice_realtime_commit_failed"},
+		{`"voice_elevenlabs_provider_error: private-provider-text"`, "voice_elevenlabs_provider_error"},
+		{`"voice_private_provider_text"`, "voice_speech_failed"},
+		{`""`, "voice_speech_failed"},
+	}
+	for row in cases {
+		payload := fmt.tprintf(`{{"type":"voice_data","control":{{"type":"error","error":%s}}}}`, row.wire)
+		if !testing.expect(t, voice_live_down(&h, call, browser.server, &io, payload, now)) do return
+		frame, received, _ := bridge_ws_read_frame(&reader, time.Second)
+		defer delete(frame)
+		want := fmt.tprintf(`"error":"%s"`, row.code)
+		testing.expect(t, received && strings.contains(frame, `"type":"error"`) &&
+			strings.contains(frame, want) && !strings.contains(frame, "private-provider-text"), frame)
+	}
+	testing.expect(t, voice_live_down(&h, call, browser.server, &io,
+		`{"type":"voice_data","control":{"type":"speech.ready","utterance_id":"first","error":"private-provider-text"}}`, now))
+	ready, received, _ := bridge_ws_read_frame(&reader, time.Second)
+	defer delete(ready)
+	testing.expect(t, received && strings.contains(ready, `"error":"voice_stt_failed"`) &&
+		!strings.contains(ready, "private-provider-text"), ready)
+	testing.expect_value(t, io.pending_utterance, "")
+}
+
+@(test)
 voice_http_split_bridge_roles_refuse_wrong_sender_and_close_both :: proc(t: ^testing.T) {
 	browser, b_ok := voice_relay_test_pair(t)
 	if !b_ok do return
