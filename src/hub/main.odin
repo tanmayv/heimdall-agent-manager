@@ -196,6 +196,12 @@ parse_args :: proc(config: ^app.Hub_Config) {
 	}
 	// DB telemetry is env-only (boot-time; docs/reference/db-telemetry.md).
 	config.db_lock = os.get_env_alloc("HEIMDALL_DB_LOCK", context.allocator)
+	if v := os.get_env_alloc("HEIMDALL_DB_READ_POOL_SIZE", context.allocator); v != "" {
+		config.db_read_pool_size = -1
+		if parsed, ok := strconv.parse_int(v); ok && parsed >= 1 && parsed <= 16 {
+			config.db_read_pool_size = int(parsed)
+		}
+	}
 	config.db_telemetry = os.get_env_alloc("HEIMDALL_DB_TELEMETRY", context.allocator)
 	if v := os.get_env_alloc("HEIMDALL_DB_SLOW_MS", context.allocator); v != "" {
 		if parsed, ok := strconv.parse_int(v); ok && parsed >= 0 do config.db_slow_ms = int(parsed)

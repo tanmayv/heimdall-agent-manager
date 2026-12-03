@@ -96,6 +96,7 @@ App_Graph :: struct {
 	// attention_events coalesces card writes into attention_changed hints.
 	attention_events: events.Attention_Debouncer,
 	db: sqlite.Conn,
+	read_pool: sqlite.Read_Pool,
 	oidc_identity_db: sqlite.Conn,
 	sqlite_billing: sqlite.Billing_Repo_SQLite,
 	billing_repo: iface.Billing_Repository,
@@ -351,6 +352,10 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 
 	migrations_ok, migration_err := sqlite.run_migrations(&graph.db, config.migrations_dir)
 	if !migrations_ok do return false, migration_err.message
+	pool_size := config.db_read_pool_size
+	if pool_size == 0 do pool_size = sqlite.SQLITE_READ_POOL_DEFAULT
+	if pool_size < 1 || pool_size > sqlite.SQLITE_READ_POOL_MAX do return false, "HEIMDALL_DB_READ_POOL_SIZE must be between 1 and 16"
+	if !sqlite.sqlite_read_pool_open(&graph.read_pool, &graph.db, pool_size) do return false, "failed to open SQLite read pool"
 	// DB-backed metric collectors (users/bridges/subscriptions, 60 s cache) use
 	// their own read-only connection; tables must exist first.
 	_ = db_collectors_attach(config.database_path)
@@ -880,6 +885,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	eventrelay.start(&graph.event_relay, &graph.uow_factory, {url = config.nats_url, creds_file = config.nats_creds_file, ca_file = config.nats_ca_file, timeout_ms = 1000})
 	if !delivery.start(graph.delivery) do return false, "failed to start delivery pipeline"
  if !actions_service.start(&graph.action_runtime,&graph.actions,graph.action_router,{nats_url=config.nats_url,creds_file=config.nats_creds_file,ca_file=config.nats_ca_file,max_deliver=int(graph.event_inbox.max_deliver)}) do return false,"failed to start actions runtime"
+	if !sqlite.sqlite_read_pool_start(&graph.read_pool) do return false, "failed to start SQLite checkpoint worker"
 	// Start the credit worker only after the graph has no more fallible setup.
 	appstream.relay_init(&graph.app_stream_relay, graph, app_stream_authorize, app_stream_send_text, app_stream_send_binary)
 	appstream.relay_enable_credit(&graph.app_stream_relay, graph.budgets.relay_bytes, app_stream_send_credit)
@@ -928,6 +934,7 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	sqlite.close(&graph.oidc_identity_db)
 	vault_directory_service.service_free(&graph.vault_directory)
 	sqlite.close(&graph.sqlite_vault_directory_write.conn)
+	sqlite.sqlite_read_pool_close(&graph.read_pool)
 	sqlite.close(&graph.db)
 }
 

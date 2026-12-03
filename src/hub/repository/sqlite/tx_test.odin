@@ -114,7 +114,7 @@ test_tx_uow_nested_savepoint :: proc(t: ^testing.T) {
 	outer, o_ok, _ := iface.unit_of_work_begin(&factory)
 	if !testing.expect(t, o_ok, "outer begin ok") do return
 	repo := tx_repository_enter()
-	testing.expect(t, !repo.locked, "repository work inside the UoW reuses its gate")
+	testing.expect(t, !repo.entered, "repository work inside the UoW reuses its gate")
 	tx_repository_leave(repo)
 	testing.expect(t, !tx_mutex_try_lock(), "repository leave did not release the UoW gate")
 	exec(&conn, "INSERT OR REPLACE INTO tx_probe (k, v) VALUES ('outer', 1);")

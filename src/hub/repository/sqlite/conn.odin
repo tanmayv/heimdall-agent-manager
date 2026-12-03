@@ -29,7 +29,14 @@ SQLITE_TRANSIENT :: rawptr(~uintptr(0))
 
 @(default_calling_convention="c")
 foreign sqlite3_lib {
-	sqlite3_open :: proc(filename: cstring, ppDb: [^]sqlite3) -> c.int ---
+	@(link_name="sqlite3_open")
+	sqlite3_open_raw :: proc(filename: cstring, ppDb: [^]sqlite3) -> c.int ---
+	@(link_name="sqlite3_open_v2")
+	sqlite3_open_v2_raw :: proc(filename: cstring, ppDb: [^]sqlite3, flags: c.int, vfs: cstring) -> c.int ---
+	sqlite3_stmt_readonly :: proc(stmt: sqlite3_stmt) -> c.int ---
+	sqlite3_commit_hook :: proc(db: sqlite3, hook: proc "c" (rawptr) -> c.int, data: rawptr) -> rawptr ---
+	sqlite3_wal_checkpoint_v2 :: proc(db: sqlite3, schema: cstring, mode: c.int, log_pages, checkpointed: ^c.int) -> c.int ---
+	sqlite3_close_v2 :: proc(db: sqlite3) -> c.int ---
 	sqlite3_close :: proc(db: sqlite3) -> c.int ---
 	// step/exec/prepare_v2/finalize are the choke points every query in this
 	// package passes through, so they are bound under *_raw names and wrapped
@@ -61,7 +68,8 @@ foreign sqlite3_lib {
 	// Use step_changes, which pairs it with its own step under the connection mutex.
 	sqlite3_changes :: proc(db: sqlite3) -> c.int ---
 	sqlite3_db_mutex :: proc(db: sqlite3) -> rawptr ---
-	sqlite3_mutex_enter :: proc(mutex: rawptr) ---
+	@(link_name="sqlite3_mutex_enter")
+	sqlite3_mutex_enter_raw :: proc(mutex: rawptr) ---
 	sqlite3_mutex_leave :: proc(mutex: rawptr) ---
 	// Telemetry-only (db_telemetry.odin).
 	sqlite3_mutex_try :: proc(mutex: rawptr) -> c.int ---
@@ -95,6 +103,13 @@ Conn :: struct {
 // durability (journal_mode, synchronous, checkpoints).
 MAIN_CONN_CACHE_SIZE_PRAGMA :: "PRAGMA cache_size = -8000;"
 
+@(private)
+sqlite_open_pool_handle :: proc(path: cstring, out: ^sqlite3, readonly: bool) -> c.int {
+	// FULLMUTEX plus READONLY or READWRITE, without creating a missing file.
+	flags: c.int = 0x10001 if readonly else 0x10002
+	return sqlite3_open_v2_raw(path, out, flags, nil)
+}
+
 // open opens a handle and, with DB telemetry on, tags it with `kind` for the
 // `conn` label. Production call sites pass their kind; tests keep .Other.
 open :: proc(path: string, kind := Conn_Kind.Other) -> (Conn, bool, domain.Domain_Error) {
@@ -105,7 +120,7 @@ open :: proc(path: string, kind := Conn_Kind.Other) -> (Conn, bool, domain.Domai
 	// Odin strings are not NUL-terminated, so raw_data(path) cannot be cast straight to
 	// cstring — SQLite would read past the end of the allocation. Same idiom as exec().
 	c_path := strings.clone_to_cstring(path, context.temp_allocator)
-	rc := sqlite3_open(c_path, &conn.db)
+	rc := sqlite3_open_raw(c_path, &conn.db)
 	if rc == SQLITE_OK do conn_register(conn.db, kind)
 	if rc != SQLITE_OK {
 		close(&conn)
@@ -116,6 +131,12 @@ open :: proc(path: string, kind := Conn_Kind.Other) -> (Conn, bool, domain.Domai
 		return Conn{}, false, domain.domain_error(.Internal_Error, "failed to enable foreign_keys")
 	}
 	sqlite_metrics_track_path(path)
+	if pool := sqlite_pool_for_path(path); pool != nil {
+		if !sqlite_configure_wal_writer(&conn, pool) {
+			close(&conn)
+			return Conn{}, false, domain.domain_error(.Internal_Error, "failed to configure managed WAL")
+		}
+	}
 	return conn, true, domain.Domain_Error{}
 }
 
@@ -168,14 +189,14 @@ step_changes :: proc(db: sqlite3, stmt: sqlite3_stmt, loc := #caller_location) -
 		// Unregistered handles get no mutex from conn_enter; keep the pair atomic.
 		mutex: rawptr = nil
 		if !ce.entered && ce.slot < 0 do mutex = sqlite3_db_mutex(db)
-		sqlite3_mutex_enter(mutex)
+		sqlite3_mutex_enter_raw(mutex)
 		defer sqlite3_mutex_leave(mutex)
 		rc = sqlite3_step(stmt, loc)
 		changes = int(sqlite3_changes(db))
 		return
 	}
 	mutex := sqlite3_db_mutex(db)
-	sqlite3_mutex_enter(mutex)
+	sqlite3_mutex_enter_raw(mutex)
 	defer sqlite3_mutex_leave(mutex)
 	rc = sqlite3_step(stmt, loc)
 	changes = int(sqlite3_changes(db))

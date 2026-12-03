@@ -528,6 +528,11 @@
             bash ${./scripts/check-http-boundary.sh} --self-test
             touch $out
           '';
+          sqlite-boundary = pkgs.runCommand "check-sqlite-boundary" { nativeBuildInputs = [ pkgs.bash pkgs.gnugrep pkgs.coreutils ]; } ''
+            bash ${./scripts/check-sqlite-boundary.sh} ${./.}
+            bash ${./scripts/check-sqlite-boundary.sh} --self-test
+            touch $out
+          '';
           # Shared code must not branch on provider or transport names (G9,
           # docs/adding-a-provider.md); the self-test plants violations in a copy.
           provider-branches = pkgs.runCommand "check-provider-branches" { nativeBuildInputs = [ pkgs.bash pkgs.gnugrep pkgs.gnused pkgs.gawk pkgs.coreutils ]; } ''

@@ -169,6 +169,7 @@ Hub_Config :: struct {
 	// disables threshold records) and HEIMDALL_DB_SAMPLE_N (default 1000, 0
 	// disables sampling). -1 = unset (use the default).
 	db_telemetry: string,
+	db_read_pool_size: int, // HEIMDALL_DB_READ_POOL_SIZE, 0 means default
 	db_lock: string, // HEIMDALL_DB_LOCK: mutex by default, fair to opt in
 	db_slow_ms: int,
 	db_sample_n: int,

@@ -2,6 +2,7 @@ package sqlite
 
 import "base:runtime"
 import "core:c"
+import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -36,6 +37,12 @@ import metrics "odin_test:lib/metrics"
 Sqlite_Metrics :: struct {
 	query_duration: ^metrics.Family, // {op}
 	busy_total:     ^metrics.Series,
+	pool_wait:      ^metrics.Series,
+	read_pool:      ^metrics.Series,
+	read_main:      ^metrics.Series,
+	escalation:     ^metrics.Family,
+	checkpoint_duration: ^metrics.Series,
+	checkpoint_pages: ^metrics.Series,
 }
 
 sqlite_metrics: Sqlite_Metrics
@@ -61,6 +68,17 @@ sqlite_metrics_init :: proc(reg: ^metrics.Registry) {
 		"Wall time of one sqlite3_step/sqlite3_exec call, by leading SQL keyword.", {"op"}, SQLITE_DURATION_BUCKETS[:])
 	m.busy_total = metrics.with(metrics.new_counter(reg, "heimdall_sqlite_busy_total",
 		"Statements that failed with SQLITE_BUSY or SQLITE_LOCKED after the busy_timeout retry loop."))
+	m.pool_wait = metrics.with(metrics.new_histogram_seconds(reg, "heimdall_sqlite_read_pool_wait_seconds",
+		"Time to obtain a pooled read connection, including exhausted attempts.", nil, SQLITE_DURATION_BUCKETS[:]))
+	reads := metrics.new_counter(reg, "heimdall_sqlite_routed_reads_total", "Readonly statements by connection kind.", {"conn"})
+	m.read_pool = metrics.with(reads, "read_pool")
+	m.read_main = metrics.with(reads, "main")
+	m.escalation = metrics.new_counter(reg, "heimdall_sqlite_scope_escalations_total",
+		"Read-to-write scope escalations by static call site and outcome.", {"site", "outcome"})
+	m.checkpoint_duration = metrics.with(metrics.new_histogram_seconds(reg, "heimdall_sqlite_wal_checkpoint_seconds",
+		"Background WAL checkpoint call duration.", nil, SQLITE_DURATION_BUCKETS[:]))
+	m.checkpoint_pages = metrics.with(metrics.new_counter(reg, "heimdall_sqlite_wal_checkpoint_pages_total",
+		"Pages reported checkpointed by successful PASSIVE checkpoints."))
 	if !collector_registered {
 		collector_registered = true
 		metrics.registry_add_collector(reg, nil, sqlite_size_collect)
@@ -76,14 +94,22 @@ sqlite_metrics_init :: proc(reg: ^metrics.Registry) {
 // caller (site label and slow-record file:line); call sites never pass it.
 
 sqlite3_step :: proc(pStmt: sqlite3_stmt, loc := #caller_location) -> c.int {
-	if dbt.enabled() do return telemetry_step(pStmt, loc)
+	if dbt.enabled() do return sqlite_route_result(telemetry_step(pStmt, loc), loc)
 	start := time.tick_now()
 	rc := sqlite3_step_raw(pStmt)
 	sqlite_metrics_record(sqlite3_sql(pStmt), rc, time.tick_since(start))
-	return rc
+	return sqlite_route_result(rc, loc)
 }
 
 sqlite3_exec :: proc(db: sqlite3, sql: cstring, callback: rawptr, arg: rawptr, errmsg: [^]cstring, loc := #caller_location) -> c.int {
+	if repository_scope.depth > 0 && (repository_scope.pin == nil || repository_scope.pin.db != db) {
+		if !repository_scope_write(loc) do return SQLITE_BUSY_SNAPSHOT
+	}
+	return sqlite_route_result(sqlite_exec_on(db, sql, callback, arg, errmsg, loc), loc)
+}
+
+@(private)
+sqlite_exec_on :: proc(db: sqlite3, sql: cstring, callback: rawptr, arg: rawptr, errmsg: [^]cstring, loc := #caller_location) -> c.int {
 	if dbt.enabled() do return telemetry_exec(db, sql, callback, arg, errmsg, loc)
 	start := time.tick_now()
 	rc := sqlite3_exec_raw(db, sql, callback, arg, errmsg)
@@ -92,13 +118,61 @@ sqlite3_exec :: proc(db: sqlite3, sql: cstring, callback: rawptr, arg: rawptr, e
 }
 
 sqlite3_prepare_v2 :: proc(db: sqlite3, zSql: cstring, nByte: c.int, ppStmt: [^]sqlite3_stmt, pzTail: [^]cstring, loc := #caller_location) -> c.int {
+	return sqlite_route_prepare(db, zSql, nByte, ppStmt, pzTail, loc)
+}
+
+@(private)
+sqlite_prepare_on :: proc(db: sqlite3, zSql: cstring, nByte: c.int, ppStmt: [^]sqlite3_stmt, pzTail: [^]cstring, loc := #caller_location) -> c.int {
 	if dbt.enabled() do return telemetry_prepare(db, zSql, nByte, ppStmt, pzTail, loc)
 	return sqlite3_prepare_v2_raw(db, zSql, nByte, ppStmt, pzTail)
 }
 
+@(private)
+sqlite_prepare_discard :: proc(stmt: sqlite3_stmt) -> c.int {
+	return sqlite3_finalize_raw(stmt)
+}
+
 sqlite3_finalize :: proc(pStmt: sqlite3_stmt, loc := #caller_location) -> c.int {
-	if pStmt != nil && dbt.enabled() do return telemetry_finalize(pStmt, loc)
-	return sqlite3_finalize_raw(pStmt)
+	pin: ^Read_Slot
+	if pStmt != nil do pin = sqlite_pool_statement_pin(sqlite3_db_handle(pStmt))
+	defer if pin != nil do sqlite_pool_put(pin)
+	if pStmt != nil && dbt.enabled() do return sqlite_route_result(telemetry_finalize(pStmt, loc), loc)
+	return sqlite_route_result(sqlite3_finalize_raw(pStmt), loc)
+}
+
+sqlite3_mutex_enter :: proc(mutex: rawptr, loc := #caller_location) {
+	// Explicit repository locks are acquired only after the transaction gate.
+	// Internal telemetry locks go straight to the raw binding.
+	if repository_scope.depth > 0 do _ = repository_scope_write(loc)
+	sqlite3_mutex_enter_raw(mutex)
+}
+
+@(thread_local, private)
+sqlite_expect_stale_escalation: bool
+@(thread_local, private)
+sqlite_escalation_test_site: runtime.Source_Code_Location
+
+@(private)
+sqlite_route_result :: proc(rc: c.int, loc: runtime.Source_Code_Location) -> c.int {
+	if !repository_scope.commit_veto do return rc
+	repository_scope.commit_veto = false
+	sqlite_escalation_observe(loc, true)
+	return SQLITE_BUSY_SNAPSHOT
+}
+
+@(private)
+sqlite_escalation_observe :: proc(loc: runtime.Source_Code_Location, stale: bool) {
+	when ODIN_TEST {
+		sqlite_escalation_test_site = loc
+	}
+	site := fmt.tprintf("%s:%d", file_basename(loc.file_path), loc.line)
+	metrics.counter_inc(metrics.with(sqlite_metrics.escalation, site, "stale" if stale else "ok"))
+	if stale {
+		fmt.eprintfln("SQLite refused stale read-to-write scope at %s", site)
+		when ODIN_TEST {
+			assert(sqlite_expect_stale_escalation, "mark the read-then-write repository scope .Write")
+		}
+	}
 }
 
 // sqlite_metrics_record never touches context.allocator: the metrics package
@@ -115,24 +189,28 @@ sqlite_metrics_record :: proc(sql: cstring, rc: c.int, elapsed: time.Duration) {
 // sqlite_op_from_sql classifies by the first SQL keyword, skipping leading
 // whitespace, `--` line comments and `/* */` block comments. Reads at most a
 // few dozen bytes and never past the NUL. Fixed enum: anything else is "other".
-sqlite_op_from_sql :: proc "contextless" (sql: cstring) -> string {
+sqlite_op_from_sql :: proc "contextless" (sql: cstring, bytes: c.int = -1) -> string {
 	if sql == nil do return "other"
 	p := ([^]u8)(sql)
+	limit := 4096 if bytes < 0 else min(4096, int(bytes))
+	at :: #force_inline proc "contextless" (ptr: [^]u8, i, end: int) -> u8 {
+		return ptr[i] if i < end else 0
+	}
 	i := 0
 	// Skip whitespace and comments (bounded so a pathological prefix cannot spin).
-	for i < 4096 {
-		ch := p[i]
+	for i < limit {
+		ch := at(p, i, limit)
 		if ch == 0 do return "other"
 		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { i += 1; continue }
-		if ch == '-' && p[i+1] == '-' {
+		if ch == '-' && at(p, i+1, limit) == '-' {
 			i += 2
-			for p[i] != 0 && p[i] != '\n' do i += 1
+			for at(p, i, limit) != 0 && at(p, i, limit) != '\n' do i += 1
 			continue
 		}
-		if ch == '/' && p[i+1] == '*' {
+		if ch == '/' && at(p, i+1, limit) == '*' {
 			i += 2
-			for p[i] != 0 && !(p[i] == '*' && p[i+1] == '/') do i += 1
-			if p[i] != 0 do i += 2
+			for at(p, i, limit) != 0 && !(at(p, i, limit) == '*' && at(p, i+1, limit) == '/') do i += 1
+			if at(p, i, limit) != 0 do i += 2
 			continue
 		}
 		break
@@ -141,7 +219,7 @@ sqlite_op_from_sql :: proc "contextless" (sql: cstring) -> string {
 	buf: [12]u8
 	n := 0
 	for n < len(buf) {
-		ch := p[i+n]
+		ch := at(p, i+n, limit)
 		if ch >= 'A' && ch <= 'Z' do ch += 'a' - 'A'
 		if ch < 'a' || ch > 'z' do break
 		buf[n] = ch
@@ -150,7 +228,7 @@ sqlite_op_from_sql :: proc "contextless" (sql: cstring) -> string {
 	switch string(buf[:n]) {
 	case "select", "insert", "update", "delete", "begin", "commit", "rollback", "pragma", "create":
 		return sqlite_op_intern(buf[:n])
-	case "with":
+	case "with", "values":
 		return "select"
 	case "replace":
 		return "insert"

@@ -131,7 +131,7 @@ test_push_write_survives_other_thread_rollback :: proc(t: ^testing.T) {
 // Nested repository calls retain the outer guard, even after the inner leaves.
 @(test)
 test_repository_gate_nested_writer_retains_outer_guard :: proc(t: ^testing.T) {
-    outer := tx_repository_enter()
+    outer := tx_repository_enter(.Write)
     inner := tx_repository_enter()
     testing.expect(t, !tx_mutex_try_lock())
     tx_repository_leave(inner)
