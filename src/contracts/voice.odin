@@ -3,6 +3,11 @@ package contracts
 import "core:strings"
 
 VOICE_STT_ELEVENLABS :: "elevenlabs-speech-to-text"
+VOICE_STT_DEEPGRAM :: "deepgram-live"
+
+voice_realtime_stt_protocol :: proc(protocol: string) -> bool {
+	return protocol == "openai-realtime-transcription" || protocol == VOICE_STT_DEEPGRAM
+}
 
 voice_batch_stt_protocol :: proc(protocol: string) -> bool {
 	return protocol == "openai-transcriptions" || protocol == VOICE_STT_ELEVENLABS

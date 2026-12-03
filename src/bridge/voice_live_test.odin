@@ -38,6 +38,9 @@ voice_bridge_codec_keeps_realtime_pcm_and_wraps_local_file_bytes :: proc(t: ^tes
 	cmd := c.Voice_Test_Command{}
 	cmd.config.location.kind = "url"
 	cmd.config.protocol = "openai-realtime-transcription"
+	cmd.config.protocol = c.VOICE_STT_DEEPGRAM
+	testing.expect_value(t, bridge_voice_codec(cmd, true), "pcm16")
+	cmd.config.protocol = "openai-realtime-transcription"
 	testing.expect_value(t, bridge_voice_codec(cmd, true), "pcm16")
 	cmd.config.protocol = "openai-transcriptions"
 	testing.expect_value(t, bridge_voice_codec(cmd), "pcm16")

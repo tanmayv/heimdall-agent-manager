@@ -1065,3 +1065,25 @@ test('an oversized native draft is discarded without affecting the independent f
   await f.deliverTranscript(utterance_id, 'A short final transcript');
   assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sent', text: 'A short final transcript' });
 });
+
+test('revised live captions interrupt once and only the final transcript becomes a turn', async t => {
+  const f = await fixture(t);
+  f.acknowledge('previous');
+  const previous = { turnId: 'ham:epoch:1', launchEpoch: 'epoch' };
+  f.observe('The previous reply is still running', ['previous'], previous);
+  await setImmediate();
+  const utterance_id = f.beginSpeech();
+  const replace = (text: string) => f.control({ type: 'transcript.partial', stage: 'replacement', utterance_id, text });
+
+  replace('Check the light');
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'preview', text: 'Check the light' });
+  replace('Check the logs');
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'preview', text: 'Check the logs' });
+  assert.deepEqual(f.cancellations, [['agent', previous]]);
+  assert.deepEqual(f.spoken, []);
+
+  await f.endSpeech();
+  await f.deliverTranscript(utterance_id, 'Check the logs from today.');
+  assert.deepEqual(f.spoken, ['Check the logs from today.']);
+  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+});

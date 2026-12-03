@@ -64,6 +64,7 @@ provider_request :: proc(p: Provider, method: httpc.Method, suffix: []string, ca
 		name, value := "", key
 		switch cfg.auth_style {
 		case "bearer": name, value = "Authorization", strings.concatenate({"Bearer ", key}, context.temp_allocator)
+		case "token": name, value = "Authorization", strings.concatenate({"Token ", key}, context.temp_allocator)
 		case "header": name = cfg.auth_name
 		case "query":
 			req.query = make([]httpc.Query_Param, 1, context.temp_allocator)

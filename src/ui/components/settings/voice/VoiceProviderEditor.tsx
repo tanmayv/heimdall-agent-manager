@@ -9,6 +9,7 @@ import { configWarnings, defaultConfig, prepareProvider, requiresSecret, type He
 const protocolNames: Record<VoiceProtocol, string> = {
   'openai-transcriptions': 'OpenAI-compatible transcriptions',
   'openai-realtime-transcription': 'OpenAI realtime transcription (live calls)',
+  'deepgram-live': 'Deepgram-compatible streaming (live calls)',
   'elevenlabs-speech-to-text': 'ElevenLabs speech-to-text',
   'openai-speech': 'OpenAI-compatible speech',
   'elevenlabs-stream-input': 'ElevenLabs streaming',
@@ -123,7 +124,7 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
           onChange={name => edit({ name })} placeholder="e.g. Speaches transcription" data-debug-id="voice-provider-name" /></VoiceField>
         <div className={voiceGrid}>
           <VoiceField label="Kind"><VoiceSelect value={config.kind} disabled={Boolean(provider)} data-debug-id="voice-provider-kind"
-            onChange={e => { const kind = e.target.value as VoiceKind; edit({ kind, protocol: voiceProtocols[kind][0] }); }}>
+            onChange={e => { const kind = e.target.value as VoiceKind; edit({ kind, protocol: voiceProtocols[kind][0], ...(config.auth_style === 'token' ? { auth_style: 'none' } : {}) }); }}>
             <option value="stt">Speech to text (STT)</option><option value="tts">Text to speech (TTS)</option>
           </VoiceSelect></VoiceField>
           <VoiceField label="Protocol"><VoiceSelect value={config.protocol} data-debug-id="voice-provider-protocol"
@@ -136,7 +137,12 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
                 edit({ protocol, auth_style: 'header', auth_name: 'xi-api-key',
                   ...(protocol === 'elevenlabs-speech-to-text' && !config.model ? { model: 'scribe_v2' } : {}),
                   ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.elevenlabs.io', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
-              } else edit({ protocol });
+              } else if (protocol === 'deepgram-live') {
+                setApiKey('');
+                const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
+                edit({ protocol, base_path: '/v1', sample_rate: 16000, auth_style: 'token', auth_name: '',
+                  ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.deepgram.com', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
+              } else edit({ protocol, ...(config.auth_style === 'token' ? { auth_style: 'none', auth_name: '' } : {}) });
             }}>
             {voiceProtocols[config.kind].map(protocol => <option key={protocol} value={protocol}>{protocolNames[protocol]}</option>)}
           </VoiceSelect></VoiceField>
@@ -153,6 +159,7 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
             <VoiceField label="Authentication"><VoiceSelect value={config.auth_style} data-debug-id="voice-provider-auth-style"
               onChange={e => edit({ auth_style: e.target.value as VoiceConfig['auth_style'] })}>
               <option value="none">None</option><option value="bearer">Bearer token</option>
+              {config.protocol === 'deepgram-live' && <option value="token">Deepgram Token</option>}
               <option value="header">Custom header</option><option value="query">Query parameter</option>
             </VoiceSelect></VoiceField>
             {(config.auth_style === 'header' || config.auth_style === 'query') && <VoiceField label={config.auth_style === 'header' ? 'Authentication header name' : 'Query parameter name'}>

@@ -49,7 +49,14 @@ run_provider_test :: proc(p: Provider, command: c.Voice_Test_Command) -> c.Voice
 			res.error = "voice_invalid_audio"
 			break
 		}
-		out, meter, err := transcribe(p, clip, max_seconds = c.VOICE_TEST_MAX_SECONDS)
+		out: Transcription
+		meter: Meter
+		err: Speech_Error
+		if p.config.protocol == c.VOICE_STT_DEEPGRAM {
+			out, meter, err = deepgram_test_clip(p, clip)
+		} else {
+			out, meter, err = transcribe(p, clip, max_seconds = c.VOICE_TEST_MAX_SECONDS)
+		}
 		res.error = string(err)
 		if err == "" {
 			res.text, res.language = out.text, out.language
