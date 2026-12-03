@@ -90,6 +90,20 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     beginSpeech, endSpeech, deliverTranscript, say, spoken, sendPCM };
 }
 
+test('call errors show a short reason without exposing provider detail', async t => {
+  const f = await fixture(t);
+  const utterance_id = f.beginSpeech();
+  await f.endSpeech();
+  f.control({ type: 'error', error: 'voice_stt_invalid_response' });
+  assert.match(f.manager.snapshot().error?.text ?? '', /unreadable response/);
+  f.control({ type: 'speech.ready', utterance_id, error: 'voice_stt_failed' });
+  assert.equal(f.spoken.length, 0);
+  f.control({ type: 'error', error: 'voice_provider_http_error' });
+  assert.match(f.manager.snapshot().error?.text ?? '', /voice_provider_http_error/);
+  f.control({ type: 'error', error: 'unexpected provider payload with sensitive request data' });
+  assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /sensitive request/);
+});
+
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
   const f = await fixture(t);
   f.acknowledge('spoken');

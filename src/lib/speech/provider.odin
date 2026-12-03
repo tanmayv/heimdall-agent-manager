@@ -22,6 +22,8 @@ Speech_Error :: string
 
 Transcription :: struct {
 	text, language: string,
+	// These flags require usable evidence from every returned segment.
+	weak_confidence, likely_no_speech: bool,
 }
 
 Settings :: struct {
@@ -29,6 +31,8 @@ Settings :: struct {
 	// Ask an auto-detect engine for verbose metadata on a language probe.
 	// The normal OpenAI transcription uses response_format=json.
 	detect_language: bool,
+	// Whisper verbose JSON also exposes segment confidence with a pinned language.
+	whisper_confidence: bool,
 	cancel: ^bool,
 }
 
@@ -157,7 +161,9 @@ voice_option_id :: proc(value: json.Value) -> string {
 
 // Batch STT collects a single utterance. Callers own the input buffer and
 // the cancellation flag. An unset/auto language leaves detection to the engine.
-transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seconds: f64 = 600) -> (Transcription, Meter, Speech_Error) {
+transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seconds: f64 = 600,
+	http_status: ^int = nil) -> (Transcription, Meter, Speech_Error) {
+	if http_status != nil do http_status^ = 0
 	if !c.voice_batch_stt_protocol(p.config.protocol) do return {}, {}, "voice_unsupported_protocol"
 	if len(audio) > 25*1024*1024 do return {}, {}, "voice_invalid_audio"
 	format, duration := audio_info(audio)
@@ -188,13 +194,18 @@ transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seco
 		if len(language) == 2 || len(language) == 3 do add_field(&parts, "language_code", strings.to_lower(language, context.temp_allocator))
 	} else {
 		add_field(&parts, "model", p.config.model)
-		add_field(&parts, "response_format", "verbose_json" if settings.detect_language && language == "" else "json")
+		verbose := (settings.detect_language && language == "") ||
+			(settings.whisper_confidence && strings.contains(strings.to_lower(p.config.model, context.temp_allocator), "whisper"))
+		add_field(&parts, "response_format", "verbose_json" if verbose else "json")
 		if language != "" do add_field(&parts, "language", language)
 	}
 	if p.config.extra_json != "" {
 		fields, ok := extra_fields(p.config.extra_json)
 		if !ok do return {}, {}, "voice_invalid_extra_fields"
 		for name, value in fields {
+			// A batch adapter cannot consume SSE. Leave stream absent so engines
+			// without streaming support still accept the request.
+			if strings.equal_fold(name, "stream") do continue
 			switch name {
 			case "file", "model", "response_format", "language": continue
 			}
@@ -217,19 +228,42 @@ transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seco
 		}
 	}
 	req.body = httpc.multipart_body(parts[:])
-	if scribe {
-		result: json.Object
-		meta, he := httpc.send_json(req, &result, context.temp_allocator)
-		if e := result_error(meta.status, he); e != "" do return {}, {}, e
-		text, ok := result["text"].(json.String)
-		if !ok do return {}, {}, Speech_Error(httpc.error_string(.Decode))
-		code, _ := result["language_code"].(json.String)
-		return {text = string(text), language = string(code)}, Meter{stt_seconds = duration}, ""
-	}
-	result: Transcription
-	meta, he := httpc.send_json(req, &result, context.temp_allocator)
+	body: json.Object
+	meta, he := httpc.send_json(req, &body, context.temp_allocator)
+	if http_status != nil do http_status^ = meta.status
 	if e := result_error(meta.status, he); e != "" do return {}, {}, e
+	text, ok := body["text"].(json.String)
+	if !ok do return {}, {}, Speech_Error(httpc.error_string(.Decode))
+	code, _ := body["language_code" if scribe else "language"].(json.String)
+	result := Transcription{text = string(text), language = string(code)}
+	if !scribe {
+		if segments, has_segments := body["segments"].(json.Array); has_segments && len(segments) > 0 {
+			result.weak_confidence, result.likely_no_speech = true, true
+			for raw in segments {
+				segment, is_object := raw.(json.Object)
+				if !is_object {
+					result.weak_confidence, result.likely_no_speech = false, false
+					break
+				}
+				no_speech, has_probability := transcription_number(segment["no_speech_prob"])
+				logprob, has_logprob := transcription_number(segment["avg_logprob"])
+				high_silence := has_probability && no_speech >= 0.6 && no_speech <= 1
+				low_confidence := has_logprob && logprob <= -1
+				result.weak_confidence = result.weak_confidence && (high_silence || low_confidence)
+				result.likely_no_speech = result.likely_no_speech && high_silence && low_confidence
+			}
+		}
+	}
 	return result, Meter{stt_seconds = duration}, ""
+}
+
+@(private)
+transcription_number :: proc(value: json.Value) -> (f64, bool) {
+	#partial switch n in value {
+	case json.Float: return f64(n), true
+	case json.Integer: return f64(n), true
+	}
+	return 0, false
 }
 
 File_Transcription :: struct {

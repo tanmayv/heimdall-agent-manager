@@ -75,6 +75,7 @@ test_scribe_batch_paths_use_sealed_credentials_and_return_transcripts :: proc(t:
 			entry.language.pinned = "HI-IN"
 			bridge_voice_stt_start(&entry, "scribe_utterance")
 			resize(&entry.pcm_or_ogg, BRIDGE_VOICE_SNAPSHOT_STEP)
+			voice_test_pcm(entry.pcm_or_ogg[:], 700)
 			clip = bridge_voice_wav(entry.pcm_or_ogg[:])
 			if path == .Live_Preview {
 				bridge_voice_snapshot_poll(&entry)
