@@ -33,6 +33,12 @@ new_taskchain_repository :: proc(impl: ^Taskchain_Repo_SQLite, conn: ^Conn) -> i
 		list_comments_page = task_comment_page_sqlite,
 		get_comment = task_comment_get_sqlite,
 		comment_summary_by_task = task_comment_summary_sqlite,
+		comment_rollups = taskchain_comment_rollups_sqlite,
+		read_members = taskchain_read_members_sqlite,
+		coordinator_summaries = taskchain_coordinator_summaries_sqlite,
+		list_reviews_by_chain = task_review_list_by_chain_sqlite,
+		list_task_read_events = task_read_event_list_sqlite,
+		workflow_current_states = workflow_current_states_sqlite,
 		list_recent_comments_by_task = task_comment_list_recent_sqlite,
 		save_member = taskchain_save_member_sqlite,
 		remove_member = taskchain_remove_member_sqlite,
@@ -292,16 +298,24 @@ task_counts_by_chain_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID) 
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	out := make(map[string]iface.Chain_Task_Rollup)
 	stmt: sqlite3_stmt = nil
-	q := "SELECT chain_id, COUNT(*), SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END), SUM(CASE WHEN state = 'in_review' AND requires_user_approval <> 0 THEN 1 ELSE 0 END) FROM tasks WHERE owner_user_id = ? GROUP BY chain_id;"
+	q := "SELECT chain_id, state, COUNT(*), SUM(CASE WHEN state = 'in_review' AND requires_user_approval <> 0 THEN 1 ELSE 0 END) FROM tasks WHERE owner_user_id = ? GROUP BY chain_id, state;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(q)), -1, &stmt, nil) != SQLITE_OK do return out, domain.domain_error(.Internal_Error, "failed to prepare task count rollup")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(owner_user_id))
 	for sqlite3_step(stmt) == SQLITE_ROW {
-		cid := strings.clone(column_text(stmt, 0))
-		out[cid] = iface.Chain_Task_Rollup{
-			total_count = int_v(column_text(stmt, 1)),
-			completed_count = int_v(column_text(stmt, 2)),
-			user_validation_count = int_v(column_text(stmt, 3)),
+		cid := column_text_unowned(stmt, 0)
+		rollup, found := &out[cid]
+		if !found {
+			owned := strings.clone(cid)
+			out[owned] = {}
+			rollup = &out[owned]
+		}
+		count := int(sqlite3_column_int64(stmt, 2))
+		rollup.total_count += count
+		rollup.user_validation_count += int(sqlite3_column_int64(stmt, 3))
+		if state, ok := domain.task_state_from_string(column_text_unowned(stmt, 1)); ok {
+			rollup.counts_by_state[state] = count
+			if state == .Done do rollup.completed_count = count
 		}
 	}
 	return out, domain.Domain_Error{}

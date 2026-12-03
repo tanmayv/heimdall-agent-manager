@@ -155,6 +155,8 @@ Chain_List_Item_Wire :: struct {
 	status:                        string `json:"status"`,
 	updated_at:                    string `json:"updated_at"`,
 	coordinator_agent_instance_id: string `json:"coordinator_agent_instance_id"`,
+	coordinator_name:               string         `json:"coordinator_name"`,
+	task_counts_by_state:           map[string]int `json:"task_counts_by_state"`,
 	project_id:                    string `json:"project_id"`,
 	project_name:                  string `json:"project_name"`,
 	task_count:                    int    `json:"task_count"`,
@@ -379,7 +381,7 @@ Task_Chain_Detail_Response_Wire :: struct {
 	max_parallel:                  int                         `json:"max_parallel"`,
 	review_reserve:                int                         `json:"review_reserve"`,
 	members:                       []Task_Chain_Member_Wire    `json:"members"`,
-	tasks:                         []Task_Detail_Wire          `json:"tasks"`,
+	tasks:                         Maybe([]Task_Detail_Wire)   `json:"tasks,omitempty"`,
 	directories:                   []Task_Chain_Directory_Wire `json:"directories"`,
 }
 
@@ -409,12 +411,16 @@ make_chain_wire :: proc(c: domain.Task_Chain) -> Task_Chain_Wire {
 }
 
 make_chain_list_item_wire :: proc(it: Chain_List_Item) -> Chain_List_Item_Wire {
+	counts := make(map[string]int, context.temp_allocator)
+	for state in domain.Task_State do counts[domain.task_state_string(state)] = it.task_counts_by_state[state]
 	return Chain_List_Item_Wire{
 		chain_id                      = it.chain_id,
 		title                         = it.title,
 		status                        = it.status,
 		updated_at                    = it.updated_at,
 		coordinator_agent_instance_id = it.coordinator_agent_instance_id,
+		coordinator_name              = it.coordinator_name,
+		task_counts_by_state          = counts,
 		project_id                    = it.project_id,
 		project_name                  = it.project_name,
 		task_count                    = it.task_count,
@@ -500,10 +506,14 @@ make_task_merge_wire :: proc(h: ^Taskchain_Handlers, t: domain.Task) -> Task_Mer
 }
 
 make_task_lease_wires :: proc(h: ^Taskchain_Handlers, t: domain.Task) -> []Task_Lease_Wire {
-	out := make([dynamic]Task_Lease_Wire, context.temp_allocator)
-	if h == nil || h.taskchains == nil || h.taskchains.repo == nil do return out[:]
+	if h == nil || h.taskchains == nil || h.taskchains.repo == nil do return nil
 	leases, err := iface.taskchain_list_leases_by_task(h.taskchains.repo, t.task_id)
-	if err.code != .None do return out[:]
+	if err.code != .None do return nil
+	return task_lease_wires_from_rows(leases)
+}
+
+task_lease_wires_from_rows :: proc(leases: []domain.Task_Lease) -> []Task_Lease_Wire {
+	out := make([dynamic]Task_Lease_Wire, 0, len(leases), context.temp_allocator)
 	for l in leases {
 		append(&out, Task_Lease_Wire{
 			lease_id = l.lease_id, phase = l.phase, kind = l.kind, holder_instance_id = l.holder_instance_id,
@@ -515,10 +525,14 @@ make_task_lease_wires :: proc(h: ^Taskchain_Handlers, t: domain.Task) -> []Task_
 }
 
 make_task_review_wires :: proc(h: ^Taskchain_Handlers, t: domain.Task) -> []Task_Review_Wire {
-	out := make([dynamic]Task_Review_Wire, context.temp_allocator)
-	if h == nil || h.taskchains == nil || h.taskchains.repo == nil do return out[:]
+	if h == nil || h.taskchains == nil || h.taskchains.repo == nil do return nil
 	reviews, err := iface.taskchain_list_reviews_by_task(h.taskchains.repo, t.task_id, t.owner_user_id)
-	if err.code != .None do return out[:]
+	if err.code != .None do return nil
+	return task_review_wires_from_rows(t, reviews)
+}
+
+task_review_wires_from_rows :: proc(t: domain.Task, reviews: []domain.Task_Review) -> []Task_Review_Wire {
+	out := make([dynamic]Task_Review_Wire, 0, len(reviews), context.temp_allocator)
 	for r in reviews {
 		if r.attempt_no != t.attempt_no do continue
 		// kind is agent | coordinator | user (a coordinator approving on the
@@ -547,35 +561,56 @@ task_blocked_on_wire :: proc(raw: string, with_ask_body: bool) -> json.Value {
 	return block
 }
 
-make_task_detail_wire :: proc(h: ^Taskchain_Handlers, auth_ctx: contracts.Auth_Context, t: domain.Task, deps: []domain.Task_Dependency, include_description := true) -> Task_Detail_Wire {
-	is_blocked := false
-	dep_ids := make([dynamic]string, context.temp_allocator)
-	for d in deps {
-		if d.task_id == t.task_id {
-			append(&dep_ids, string(d.depends_on_task_id))
-			if parent, p_ok, _ := taskchain_service.get_task_for_read(h.taskchains, auth_ctx, d.depends_on_task_id); p_ok {
+make_task_detail_wire :: proc(h: ^Taskchain_Handlers, auth_ctx: contracts.Auth_Context, t: domain.Task, deps: []domain.Task_Dependency, include_description := true, batch: ^Chain_Task_Read = nil) -> Task_Detail_Wire {
+	is_blocked, unblocks_dependents: bool
+	dep_ids: []string
+	comment_summary: domain.Task_Comment_Summary
+	requirement_wire: json.Value
+	lease_wires: []Task_Lease_Wire
+	review_wires: []Task_Review_Wire
+	merge_wire: Task_Merge_Wire
+	if batch != nil {
+		is_blocked = batch_task_blocked(h, batch, t)
+		dep_ids = batch_slice(batch.dependency_ids, t.task_id)
+		comment_summary = batch.comments[t.task_id]
+		leases := batch_slice(batch.leases, t.task_id)
+		requirement_wire = json_value_or_null(taskv2.requirements_projection_from_rows(t, batch_slice(batch.events, t.task_id), leases, include_description))
+		lease_wires = task_lease_wires_from_rows(leases)
+		review_wires = task_review_wires_from_rows(t, batch_slice(batch.reviews, t.task_id))
+		merge := batch.graph.merges[t.task_id]
+		unblocks_dependents = domain.task_state_unblocks_dependents(t.state)
+		merge_wire.state = "none"
+		if h.task_engine != nil {
+			unblocks_dependents = taskv2.task_unblocks_with_merge(t, merge)
+			merge_wire = {state = merge.state, detail = merge.detail, head = merge.head}
+		}
+	} else {
+		ids := make([dynamic]string, context.temp_allocator)
+		for d in deps {
+			if d.task_id != t.task_id do continue
+			append(&ids, string(d.depends_on_task_id))
+			if parent, found, _ := taskchain_service.get_task_for_read(h.taskchains, auth_ctx, d.depends_on_task_id); found {
 				if !domain.task_state_unblocks_dependents(parent.state) do is_blocked = true
 			}
 		}
+		dep_ids = ids[:]
+		// Mutation responses retain their point reads. The list endpoints
+		// above use the same readiness predicate against preloaded rows.
+		if h.task_engine != nil {
+			if ready, err := taskv2.task_dependencies_ready(h.task_engine, t); err.code == .None do is_blocked = !ready
+		}
+		comment_summary, _ = taskchain_service.task_comment_summary(h.taskchains, auth_ctx, t.task_id)
+		if raw, err := taskv2.requirements_projection_json(h.taskchains.repo, t, include_description); err.code == .None {
+			requirement_wire = json_value_or_null(raw)
+		}
+		lease_wires = make_task_lease_wires(h, t)
+		review_wires = make_task_review_wires(h, t)
+		merge_wire = make_task_merge_wire(h, t)
+		unblocks_dependents = task_wire_unblocks_dependents(h, t)
 	}
-
-	// One readiness predicate with the engine (REQ-TV2-3b): the legacy parent
-	// check above misses work-dependency edges and pending merges.
-	if h != nil && h.task_engine != nil {
-		if ready, rerr := taskv2.task_dependencies_ready(h.task_engine, t); rerr.code == .None do is_blocked = !ready
-	}
-
-	comment_summary, _ := taskchain_service.task_comment_summary(h.taskchains, auth_ctx, t.task_id)
-	summary_wire := make_task_comment_summary_wire(comment_summary)
 
 	desc_maybe: Maybe(string) = nil
-    requirement_wire: json.Value
-    if raw, err := taskv2.requirements_projection_json(h.taskchains.repo, t, include_description); err.code == .None {
-        requirement_wire = json_value_or_null(raw)
-    }
-	if include_description {
-		desc_maybe = t.description
-	}
+	if include_description do desc_maybe = t.description
 
 	return Task_Detail_Wire{
         requirements = requirement_wire,
@@ -598,12 +633,12 @@ make_task_detail_wire :: proc(h: ^Taskchain_Handlers, auth_ctx: contracts.Auth_C
 		workflow_run_id = string(t.workflow_run_id),
 		workflow_execution_no = t.workflow_execution_no,
 		blocked                = is_blocked,
-		unblocks_dependents    = task_wire_unblocks_dependents(h, t),
-		depends_on             = dep_ids[:],
-		comment_summary        = summary_wire,
-		leases                 = make_task_lease_wires(h, t),
-		reviews                = make_task_review_wires(h, t),
-		merge                  = make_task_merge_wire(h, t),
+		unblocks_dependents    = unblocks_dependents,
+		depends_on             = dep_ids,
+		comment_summary        = make_task_comment_summary_wire(comment_summary),
+		leases                 = lease_wires,
+		reviews                = review_wires,
+		merge                  = merge_wire,
 		created_at             = t.created_at,
 		updated_at             = t.updated_at,
 		started_at             = t.started_at,
@@ -727,21 +762,16 @@ make_chain_fleet_wire :: proc(
 
 make_chain_detail_response_wire :: proc(
 	h: ^Taskchain_Handlers,
-	auth_ctx: contracts.Auth_Context,
 	chain: domain.Task_Chain,
-	members: []domain.Task_Chain_Member,
-	tasks: []domain.Task,
-	deps: []domain.Task_Dependency,
+	batch: ^Chain_Task_Read,
 	dirs: []domain.Task_Chain_Directory,
 ) -> Task_Chain_Detail_Response_Wire {
-	members_wire := make([]Task_Chain_Member_Wire, len(members), context.temp_allocator)
-	for m, i in members {
-		members_wire[i] = make_chain_member_wire(h, auth_ctx, m)
-	}
-
-	tasks_wire := make([]Task_Detail_Wire, len(tasks), context.temp_allocator)
-	for t, i in tasks {
-		tasks_wire[i] = make_task_detail_wire(h, auth_ctx, t, deps, false)
+	members_wire := batch_member_wires(h, chain)
+	tasks_wire: Maybe([]Task_Detail_Wire)
+	if batch != nil {
+		rows := make([]Task_Detail_Wire, len(batch.rows), context.temp_allocator)
+		for task, i in batch.rows do rows[i] = make_task_detail_wire(h, {}, task, nil, false, batch)
+		tasks_wire = rows
 	}
 
 	dirs_wire := make([]Task_Chain_Directory_Wire, len(dirs), context.temp_allocator)
@@ -1034,6 +1064,8 @@ Chain_List_Item :: struct {
 	created_at:                    string,
 	updated_at:                    string,
 	coordinator_agent_instance_id: string,
+	coordinator_name:               string,
+	task_counts_by_state:           [domain.Task_State]int,
 	project_id:                    string,
 	project_name:                  string,
 	task_count:                    int,
@@ -1058,6 +1090,8 @@ enrich_chain_list_items :: proc(h: ^Taskchain_Handlers, auth: contracts.Auth_Con
 	// One grouped rollup for every chain, not one query per chain.
 	task_counts, counts_err := taskchain_service.task_counts_by_chain(h.taskchains, auth)
 	defer delete(task_counts)
+	coordinators, _ := iface.taskchain_coordinator_summaries(h.taskchains.repo, domain.User_ID(auth.user_id))
+	defer delete(coordinators)
 	// A failed rollup must not silently empty the list: fall back to showing every
 	// chain with an unknown (0) count rather than filtering them all away.
 	counts_ok := counts_err.code == .None
@@ -1065,7 +1099,9 @@ enrich_chain_list_items :: proc(h: ^Taskchain_Handlers, auth: contracts.Auth_Con
 		if !include_archived && c.status == .Archived do continue
 		rollup := task_counts[string(c.chain_id)] or_else iface.Chain_Task_Rollup{}
 		if only_with_tasks && counts_ok && rollup.total_count == 0 do continue
+		coord := coordinators[string(c.chain_id)]
 		coord_id := c.coordinator_agent_instance_id
+		if coord_id == "" do coord_id = coord.instance_id
 		if coord_id == "" do coord_id = proj_idx.coord_by_chain[string(c.chain_id)] or_else ""
 		project_id := proj_idx.by_instance[c.coordinator_agent_instance_id] or_else ""
 		if project_id == "" && string(c.chain_id) in proj_idx.by_chain {
@@ -1080,6 +1116,8 @@ enrich_chain_list_items :: proc(h: ^Taskchain_Handlers, auth: contracts.Auth_Con
 			created_at = c.created_at,
 			updated_at = c.updated_at,
 			coordinator_agent_instance_id = coord_id,
+			coordinator_name = coord.name,
+			task_counts_by_state = rollup.counts_by_state,
 			project_id = project_id,
 			project_name = meta.name,
 			task_count = rollup.total_count,
@@ -1548,18 +1586,17 @@ task_chain_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	chain, got, err := taskchain_service.get_chain_for_read(h.taskchains, auth_ctx, domain.Task_Chain_ID(chain_id))
 	if !got do return respond_error(err, req.request_id)
 
-	tasks, _ := taskchain_service.list_tasks(h.taskchains, auth_ctx, chain.chain_id)
-	members, _ := taskchain_service.list_chain_members(h.taskchains, auth_ctx, chain.chain_id)
-	deps, _ := taskchain_service.list_chain_dependencies(h.taskchains, auth_ctx, chain.chain_id)
-	dirs, _ := taskchain_service.list_chain_directories(h.taskchains, auth_ctx, chain.chain_id)
-
-		defer {
-		delete(tasks)
-		delete(members)
-		delete(deps)
-		delete(dirs)
+	context.allocator = context.temp_allocator
+	dirs, dir_err := iface.taskchain_list_directories_by_chain(h.taskchains.repo, chain.chain_id, chain.owner_user_id)
+	if dir_err.code != .None do return respond_error(dir_err, req.request_id)
+	batch: Chain_Task_Read
+	read: ^Chain_Task_Read
+	if query_value(req.query, "view") != "summary" {
+		batch, err = load_chain_task_read(h.taskchains.repo, chain.chain_id, chain.owner_user_id, dirs, true)
+		if err.code != .None do return respond_error(err, req.request_id)
+		read = &batch
 	}
-	resp_wire := make_chain_detail_response_wire(h, auth_ctx, chain, members, tasks, deps, dirs)
+	resp_wire := make_chain_detail_response_wire(h, chain, read, dirs)
 	data, _ := json.marshal(resp_wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	return respond_success(string(data), req.request_id, auth_ctx_server_time(req))
 }
@@ -1613,20 +1650,30 @@ list_tasks_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Taskchain_Handlers)(ctx)
 	auth_ctx, ok, auth_resp := require_auth_any(h.auth, req)
 	if !ok do return auth_resp
-	chain_id := path_part(req.path, 4)
-	tasks, err := taskchain_service.list_tasks(h.taskchains, auth_ctx, domain.Task_Chain_ID(chain_id))
-	if err.code != .None do return respond_error(err, req.request_id)
-	deps, _ := taskchain_service.list_chain_dependencies(h.taskchains, auth_ctx, domain.Task_Chain_ID(chain_id))
-	b := strings.builder_make(); strings.write_byte(&b, '[')
-	written := 0
-	for task in tasks {
-		if !task_matches_query(task, req.query) do continue
-		if written > 0 do strings.write_byte(&b, ',')
-		write_task_detail_json(&b, h, auth_ctx, task, deps, false)
-		written += 1
+	context.allocator = context.temp_allocator
+	chain_id := domain.Task_Chain_ID(path_part(req.path, 4))
+	chain, found, err := taskchain_service.get_chain_for_read(h.taskchains, auth_ctx, chain_id)
+	if !found do return respond_error(err, req.request_id)
+	dirs, dir_err := iface.taskchain_list_directories_by_chain(h.taskchains.repo, chain_id, chain.owner_user_id)
+	if dir_err.code != .None do return respond_error(dir_err, req.request_id)
+	full := query_value(req.query, "view") != "summary"
+	batch, batch_err := load_chain_task_read(h.taskchains.repo, chain_id, chain.owner_user_id, dirs, full)
+	if batch_err.code != .None do return respond_error(batch_err, req.request_id)
+	data: []u8
+	if full {
+		rows := make([dynamic]Task_Detail_Wire, 0, len(batch.rows), context.temp_allocator)
+		for task in batch.rows {
+			if task_matches_query(task, req.query) do append(&rows, make_task_detail_wire(h, auth_ctx, task, nil, false, &batch))
+		}
+		data, _ = json.marshal(rows[:], JSON_MARSHAL_OPT, allocator = context.temp_allocator)
+	} else {
+		rows := make([dynamic]Task_List_Summary_Wire, 0, len(batch.rows), context.temp_allocator)
+		for task in batch.rows {
+			if task_matches_query(task, req.query) do append(&rows, make_task_summary_wire(h, task, &batch))
+		}
+		data, _ = json.marshal(rows[:], JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	}
-	strings.write_byte(&b, ']')
-	return respond_list(strings.to_string(b), contracts.API_Page{limit = contracts.API_DEFAULT_PAGE_LIMIT, has_more = false}, req.request_id, auth_ctx_server_time(req))
+	return respond_list(string(data), contracts.API_Page{limit = contracts.API_DEFAULT_PAGE_LIMIT, has_more = false}, req.request_id, auth_ctx_server_time(req))
 }
 
 // get_task_handler returns ONE task with its comment_summary + votes (slim: no
@@ -1637,14 +1684,18 @@ get_task_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !ok do return auth_resp
 	chain_id := domain.Task_Chain_ID(path_part(req.path, 4))
 	task_id := domain.Task_ID(path_part(req.path, 6))
-	if matched, mismatch_resp := require_task_path_scope(h, auth_ctx, chain_id, task_id, req); !matched do return mismatch_resp
+	context.allocator = context.temp_allocator
 	// READ (REQ-SEC-3): owner-scoped; a same-owner non-member may view the task.
 	task, got, err := taskchain_service.get_task_for_read(h.taskchains, auth_ctx, task_id)
 	if !got do return respond_error(err, req.request_id)
-	deps, _ := taskchain_service.list_chain_dependencies(h.taskchains, auth_ctx, chain_id)
-	b := strings.builder_make()
-	write_task_detail_json(&b, h, auth_ctx, task, deps)
-	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
+	if task.chain_id != chain_id do return respond_error(domain.domain_error(.Not_Found, "task not found in chain"), req.request_id)
+	dirs, dir_err := iface.taskchain_list_directories_by_chain(h.taskchains.repo, chain_id, task.owner_user_id)
+	if dir_err.code != .None do return respond_error(dir_err, req.request_id)
+	batch, batch_err := load_chain_task_read(h.taskchains.repo, chain_id, task.owner_user_id, dirs, true, task.task_id)
+	if batch_err.code != .None do return respond_error(batch_err, req.request_id)
+	wire := make_task_detail_wire(h, auth_ctx, task, nil, true, &batch)
+	data, _ := json.marshal(wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
+	return respond_success(string(data), req.request_id, auth_ctx_server_time(req))
 }
 
 // create_priority_from_body reads an optional "priority" field for a task CREATE.

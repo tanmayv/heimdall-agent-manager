@@ -86,7 +86,7 @@ work_item_snapshot :: proc(svc: ^Service, chain_id: domain.Task_Chain_ID, owner:
 		json_str(&manifest, "output_ref", fmt.tprintf("facet:%s:%d:output", task.task_id, task.attempt_no))
 		merge := task_merge_status(svc, task)
 		return Work_Item_Snapshot{
-			generation = task.attempt_no, succeeded = task.state == .Done && (merge.state == "none" || merge.state == "merged"),
+			generation = task.attempt_no, succeeded = task_unblocks_with_merge(task, merge),
 			started = task.attempt_no > 0 || (task.state != .Backlog && task.state != .Ready),
 			terminal = domain.task_state_is_terminal(task.state), manifest = json_end(&manifest),
 		}, true, domain.Domain_Error{}
@@ -246,7 +246,8 @@ work_dependencies_ready_in_uow :: proc(svc: ^Service, chain_id: domain.Task_Chai
 // every legacy depends_on parent is Done and every active work-dependency edge
 // is satisfied (prerequisite Done with merge none|merged, or a succeeded run).
 // Read-only. Stage and gate tasks only use the legacy edges.
-task_dependencies_ready :: proc(svc: ^Service, task: domain.Task, all_tasks: []domain.Task = nil, all_deps: []domain.Task_Dependency = nil) -> (bool, domain.Domain_Error) {
+task_dependencies_ready :: proc(svc: ^Service, task: domain.Task, all_tasks: []domain.Task = nil, all_deps: []domain.Task_Dependency = nil, read_graph: ^Task_Read_Graph = nil) -> (bool, domain.Domain_Error) {
+	if read_graph != nil do return task_read_graph_ready(read_graph, task)
 	tasks, deps := all_tasks, all_deps
 	if tasks == nil {
 		parents, parent_deps, err := task_parent_rows(svc, task, deps)
@@ -272,9 +273,7 @@ task_dependencies_ready :: proc(svc: ^Service, task: domain.Task, all_tasks: []d
 			// A ticket prerequisite is read from the pass's rows (kept current
 			// by refold_chain), exactly as work_item_snapshot judges it.
 			if pre, found := ticket_in(tasks, edge.prerequisite); found {
-				if pre.state != .Done do return false, domain.Domain_Error{}
-				merge := task_merge_status(svc, pre)
-				if merge.state != "none" && merge.state != "merged" do return false, domain.Domain_Error{}
+				if !task_unblocks_dependents(svc, pre) do return false, domain.Domain_Error{}
 				continue
 			}
 			provider, pok, perr := work_item_snapshot(svc, task.chain_id, task.owner_user_id, edge.prerequisite)
@@ -330,8 +329,11 @@ ticket_in :: proc(tasks: []domain.Task, ref: domain.Work_Item_Ref) -> (domain.Ta
 // `unblocks_dependents` flag uses it so it agrees with the engine.
 task_unblocks_dependents :: proc(svc: ^Service, task: domain.Task) -> bool {
 	if task.state != .Done do return false
-	merge := task_merge_status(svc, task)
-	return merge.state == "none" || merge.state == "merged"
+	return task_unblocks_with_merge(task, task_merge_status(svc, task))
+}
+
+task_unblocks_with_merge :: proc(task: domain.Task, merge: Merge_Status) -> bool {
+	return task.state == .Done && (merge.state == "none" || merge.state == "merged")
 }
 
 // Called after starting the consumer but before committing its lease/execution.

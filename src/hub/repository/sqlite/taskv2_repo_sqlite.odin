@@ -24,7 +24,6 @@ LEASE_COLS :: "lease_id, task_id, chain_id, owner_user_id, attempt_no, holder_in
 @(private = "file")
 REVIEW_COLS :: "task_id, chain_id, owner_user_id, attempt_no, role, reviewer_kind, reviewer_agent_id, reviewer_instance_id, verdict, findings_json, created_at"
 
-@(private = "file")
 prepare :: proc(impl: ^Taskchain_Repo_SQLite, query: string, what: string) -> (sqlite3_stmt, domain.Domain_Error) {
 	stmt: sqlite3_stmt = nil
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
@@ -310,6 +309,20 @@ task_fold_event_list_by_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_
 	out := make([dynamic]domain.Task_Event)
 	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, event_from_stmt(stmt))
 	return out[:], domain.Domain_Error{}
+}
+
+task_read_event_list_sqlite :: proc(ctx: rawptr, chain: domain.Task_Chain_ID, owner: domain.User_ID, focus: domain.Task_ID) -> ([]domain.Task_Event, domain.Domain_Error) {
+	impl := (^Taskchain_Repo_SQLite)(ctx)
+	// Keep in sync with task_merge_status_from_rows and task_ran_work.
+	MERGE_EVENT_KINDS :: "kind IN ('lease_granted','submitted','approved','merge_snapshot','merged','merge_conflict','merge_failed')"
+	stmt, err := prepare(impl, "SELECT " + EVENT_COLS + " FROM task_events WHERE chain_id=? AND owner_user_id=? AND (" +
+		MERGE_EVENT_KINDS + " OR (task_id=? AND kind<>'comment')) ORDER BY event_id ASC;", "chain task read events")
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(chain)); bind_text(stmt, 2, string(owner)); bind_text(stmt, 3, string(focus))
+	out := make([dynamic]domain.Task_Event)
+	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, event_from_stmt(stmt))
+	return out[:], {}
 }
 
 // Only the two ownership-stop kinds, for tasks of the owner's chains (the same scope
@@ -633,6 +646,20 @@ task_review_list_by_task_sqlite :: proc(ctx: rawptr, task_id: domain.Task_ID, ow
 	out := make([dynamic]domain.Task_Review)
 	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, review_from_stmt(stmt))
 	return out[:], domain.Domain_Error{}
+}
+
+task_review_list_by_chain_sqlite :: proc(ctx: rawptr, chain: domain.Task_Chain_ID, owner: domain.User_ID, user_approvals_only: bool) -> ([]domain.Task_Review, domain.Domain_Error) {
+	impl := (^Taskchain_Repo_SQLite)(ctx)
+	// Use the same task/owner lookup and row ordering as the single-task read.
+	query := "SELECT " + REVIEW_COLS + " FROM task_reviews WHERE task_id IN (SELECT task_id FROM tasks WHERE chain_id=?1 AND owner_user_id=?2) AND owner_user_id=?2 ORDER BY task_id, attempt_no, created_at, role, reviewer_agent_id;"
+	if user_approvals_only do query = "SELECT " + REVIEW_COLS + " FROM task_reviews WHERE task_id IN (SELECT task_id FROM tasks WHERE chain_id=?1 AND owner_user_id=?2) AND owner_user_id=?2 AND reviewer_kind='user' AND verdict='approve';"
+	stmt, err := prepare(impl, query, "chain review list")
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(chain)); bind_text(stmt, 2, string(owner))
+	out := make([dynamic]domain.Task_Review)
+	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, review_from_stmt(stmt))
+	return out[:], {}
 }
 
 // ---- chain summaries -------------------------------------------------------

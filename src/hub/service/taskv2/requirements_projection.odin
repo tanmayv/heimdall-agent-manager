@@ -14,6 +14,10 @@ requirements_projection_json :: proc(repo: ^iface.Taskchain_Repository, task: do
     if err.code!=.None do return "",err
     leases,lerr:=iface.taskchain_list_leases_by_task(repo,task.task_id)
     if lerr.code!=.None do return "",lerr
+    return requirements_projection_from_rows(task, events, leases, include_history), {}
+}
+
+requirements_projection_from_rows :: proc(task: domain.Task, events: []domain.Task_Event, leases: []domain.Task_Lease, include_history: bool) -> string {
     state:=requirements_state(events)
     submitted:=requirements_submission(events,task.attempt_no)
     out:=json_begin()
@@ -61,5 +65,5 @@ requirements_projection_json :: proc(repo: ^iface.Taskchain_Repository, task: do
     }
     json_str(&out,"history",strings.to_string(history))
     json_bool(&out,"history_truncated",truncated)
-    return json_end(&out),{}
+    return json_end(&out)
 }
