@@ -98,7 +98,7 @@ try {
     assert.ok(returnBox && returnBox.height >= 40 && returnBox.x >= 0 && returnBox.x + returnBox.width <= width);
     const hitAreas = {};
     for (const surface of ['call', 'status']) {
-      for (const [action, label] of [['mute', 'Mute microphone'], ['hangup', 'Hang up']]) {
+      for (const [action, label] of [['mute', 'Mute speech to agent (voice commands stay on)'], ['hangup', 'Hang up']]) {
         const id = `voice-${surface}-${action}-btn`;
         hitAreas[id] = await assertCallButton(page, id, label, 44);
       }

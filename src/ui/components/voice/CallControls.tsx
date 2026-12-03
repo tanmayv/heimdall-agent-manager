@@ -5,6 +5,7 @@ import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
 import type { CallTarget, TranscriptCaption } from '../../services/voice/CallManager';
 
 const states = { waking: 'Waking', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', paused: 'Paused' };
+const muteLabel = 'Mute speech to agent (voice commands stay on)';
 const focus = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus';
 // Keep the desktop control compact and keep the touch target on narrow or touch-only screens.
 const callAction = 'window-no-drag shrink-0 max-sm:min-h-11 max-sm:min-w-11 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11';
@@ -93,10 +94,10 @@ function Waveform({ analyser, running }: { analyser?: AnalyserNode; running: boo
 }
 
 function SpeechCaption({ caption }: { caption: TranscriptCaption }) {
-  const label = caption.state === 'not-sent' ? 'Not sent: ' + caption.reason :
+  const label = caption.state === 'command' ? caption.text : caption.state === 'not-sent' ? 'Not sent: ' + caption.reason :
     caption.state === 'sending' ? 'Sending' : caption.state === 'sent' ? 'Sent' : '';
   return <p className="mt-2 flex min-w-0 flex-wrap gap-x-2 text-body-sm text-muted" data-debug-id="voice-transcript-caption">
-    {caption.state !== 'not-sent' && <span className="min-w-0 [overflow-wrap:anywhere]">
+    {caption.state !== 'not-sent' && caption.state !== 'command' && <span className="min-w-0 [overflow-wrap:anywhere]">
       <span className="font-medium text-primary">You:</span>{' '}
       <bdi dir="auto">{caption.text}</bdi>
     </span>}
@@ -124,7 +125,7 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
           onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn" />}
       <Waveform analyser={active.analyser} running={active.state === 'speaking'} />
       <div className="flex shrink-0 items-center gap-1">
-        <IconButton icon="mic" pressedIcon="mic-off" label="Mute microphone" pressed={active.muted}
+        <IconButton icon="mic" pressedIcon="mic-off" label={muteLabel} pressed={active.muted}
           size="sm" className={callAction} onClick={manager.toggleMute} data-debug-id="voice-call-mute-btn" />
         <IconButton icon="phone-hangup" label="Hang up" variant="danger" size="sm"
           className={callAction + ' bg-danger-soft'} onClick={manager.hangup} data-debug-id="voice-call-hangup-btn" />
@@ -172,7 +173,7 @@ export function CallIndicator({ compact = false }: { compact?: boolean }) {
       <time className="shrink-0 tabular-nums text-muted">{formatDuration(now - active.since)}</time>
       <span className={'shrink-0 ' + (active.state === 'paused' ? 'text-muted' : 'text-info')}>{states[active.state]}</span>
     </a>
-    <IconButton icon="mic" pressedIcon="mic-off" label="Mute microphone" pressed={active.muted}
+    <IconButton icon="mic" pressedIcon="mic-off" label={muteLabel} pressed={active.muted}
       size="sm" className={callAction} onClick={manager.toggleMute} data-debug-id="voice-status-mute-btn" />
     <IconButton icon="phone-hangup" label="Hang up" variant="danger" size="sm"
       className={callAction + ' bg-danger-soft'} onClick={manager.hangup} data-debug-id="voice-status-hangup-btn" />

@@ -132,7 +132,7 @@ try {
     if (width === 1440) {
       const hitAreas = {};
       for (const surface of ['call', 'status']) {
-        for (const [action, label] of [['mute', 'Mute microphone'], ['hangup', 'Hang up']]) {
+        for (const [action, label] of [['mute', 'Mute speech to agent (voice commands stay on)'], ['hangup', 'Hang up']]) {
           const id = `voice-${surface}-${action}-btn`;
           hitAreas[id] = await assertCallButton(page, id, label, 36);
         }
@@ -379,19 +379,31 @@ try {
   assert.equal(await evaluate(() => window.fixture.activeDevice()), 'laptop');
   const activity = await evaluate(() => window.fixture.activity);
   assert.ok(activity.indexOf('desktop:capture.close') < activity.indexOf('laptop:capture.open'));
-  await q('voice-call-mute-btn').click();
+  const beforeCommands = await evaluate(() => window.fixture.transcripts.length);
+  const speakCommand = text => evaluate(text => {
+    window.fixture.startBarge();
+    window.fixture.finishBarge(text);
+  }, text);
+  await speakCommand('Ninjy call mute');
+  await transcript.getByRole('status').getByText('Muted', { exact: true }).waitFor();
   assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'true');
-  await q('voice-call-hangup-btn').click();
+  assert.equal(await q('voice-status-mute-btn').getAttribute('aria-pressed'), 'true');
+  await speakCommand('Ninji, call unmute.');
+  await transcript.getByRole('status').getByText('Unmuted', { exact: true }).waitFor();
+  assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'false');
+  assert.equal(await q('voice-status-mute-btn').getAttribute('aria-pressed'), 'false');
+  await speakCommand('Ninja, hang up.');
   await wait(count, ['laptop:capture.close', 1]);
   await q('voice-status-indicator').waitFor({ state: 'hidden' });
   await wait(() => window.fixture.activeDevice() === undefined);
+  assert.equal(await evaluate(() => window.fixture.transcripts.length), beforeCommands, 'commands never enter the message sender');
 
   const silero = await evaluate(() => window.fixture.probeSilero());
   assert.equal(silero, true, 'the playback reference worklet feeds the local Silero capture graph');
   const opus = await evaluate(() => window.fixture.probeOpus());
   if (opus) assert.ok(opus.pages > 3 && Math.abs(opus.seconds - 0.384) < 0.025, 'native Ogg/Opus matches source duration');
   assert.deepEqual(pageErrors, []);
-  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'live caption/filter/send/discard', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'local Silero audio graph'],
+  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'live caption/filter/send/discard', 'spoken mute/unmute/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'local Silero audio graph'],
     opus, width, screenshots: 11, out: dir };
   await fs.writeFile(path.join(dir, 'results.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
