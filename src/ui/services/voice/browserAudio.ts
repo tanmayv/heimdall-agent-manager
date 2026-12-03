@@ -9,6 +9,7 @@ export interface CaptureEvents {
   end(valid: boolean): void;
   lost(): void;
   log?: VoiceLog;
+  debugLevels?(kind: 'vad_start' | 'vad_end' | 'vad_misfire', probability?: number, rms?: number): void;
 }
 
 export interface Capture {
@@ -37,6 +38,14 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
     const assets = new URL(import.meta.env.BASE_URL + 'voice-assets/', document.baseURI).href;
     const threshold = settings.threshold || 0.55;
     let latestSpeechSamples = 0;
+    let latestLevel: { probability: number; frame: Float32Array } | undefined;
+    const reportLevel = (kind: 'vad_start' | 'vad_end' | 'vad_misfire') => {
+      if (!events.debugLevels) return;
+      const frame = latestLevel?.frame;
+      let sum = 0;
+      if (frame) for (const sample of frame) sum += sample * sample;
+      events.debugLevels(kind, latestLevel?.probability, frame?.length ? Math.sqrt(sum / frame.length) : undefined);
+    };
     vad = await MicVAD.new({
       audioContext, model: 'v5', baseAssetPath: assets, onnxWASMBasePath: assets, startOnLoad: false,
       ortConfig: ort => { ort.env.wasm.numThreads = 1; },
@@ -105,12 +114,13 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
       onFrameProcessed: (probability, frame) => {
         const speech = probability.isSpeech >= threshold;
         latestSpeechSamples = speech ? frame.length : 0;
+        if (events.debugLevels) latestLevel = { probability: probability.isSpeech, frame };
         events.frame(frame, speech);
       },
       // The VAD reports the onset frame just before reporting speech start.
-      onSpeechStart: () => events.start(latestSpeechSamples),
-      onSpeechEnd: () => events.end(true),
-      onVADMisfire: () => events.end(false),
+      onSpeechStart: () => { reportLevel('vad_start'); events.start(latestSpeechSamples); },
+      onSpeechEnd: () => { reportLevel('vad_end'); events.end(true); },
+      onVADMisfire: () => { reportLevel('vad_misfire'); events.end(false); },
     });
     signal.throwIfAborted();
     await vad.start();

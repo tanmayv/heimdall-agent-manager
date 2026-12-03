@@ -210,7 +210,7 @@ discover_voices :: proc(p: Provider, timeout_ms: int) -> []string {
 // Batch STT collects a single utterance. Callers own the input buffer and
 // the cancellation flag. An unset/auto language leaves detection to the engine.
 transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seconds: f64 = 600,
-	http_status: ^int = nil) -> (Transcription, Meter, Speech_Error) {
+	http_status: ^int = nil, first_byte_ms: ^f64 = nil) -> (Transcription, Meter, Speech_Error) {
 	if http_status != nil do http_status^ = 0
 	if !c.voice_batch_stt_protocol(p.config.protocol) do return {}, {}, "voice_unsupported_protocol"
 	if len(audio) > 25*1024*1024 do return {}, {}, "voice_invalid_audio"
@@ -222,6 +222,7 @@ transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seco
 	req, err := provider_request(p, .POST, suffix, settings.cancel)
 	if err != "" do return {}, {}, err
 	req.max_response_bytes = 256*1024
+	req.first_byte_ms = first_byte_ms
 	filename, content_type := "clip.wav", "audio/wav"
 	if format == .Ogg_Opus do filename, content_type = "clip.ogg", "audio/ogg"
 	if format == .MP3 do filename, content_type = "clip.mp3", "audio/mpeg"
@@ -357,18 +358,22 @@ extra_fields :: proc(document: string) -> (json.Object, bool) {
 
 Synthesis_Format :: enum { PCM, Opus }
 
+Synthesis_Text_Observer :: #type proc(userdata: rawptr, text: string)
+
 Synthesis :: struct {
 	audio: []byte, // temp allocated; empty in streaming mode
 	first_audio_ms, duration_s: f64,
 }
 
 speak :: proc(p: Provider, text: string, settings: Settings = {}, format: Synthesis_Format = .PCM,
-              consume: httpc.Body_Consumer = nil, userdata: rawptr = nil) -> (Synthesis, Meter, Speech_Error) {
-	if p.config.protocol == "elevenlabs-stream-input" do return elevenlabs_speak(p, text, settings, format, consume, userdata)
+              consume: httpc.Body_Consumer = nil, userdata: rawptr = nil, first_byte_ms: ^f64 = nil,
+              observe_text: Synthesis_Text_Observer = nil) -> (Synthesis, Meter, Speech_Error) {
+	if p.config.protocol == "elevenlabs-stream-input" do return elevenlabs_speak(p, text, settings, format, consume, userdata, first_byte_ms, observe_text)
 	if p.config.protocol != "openai-speech" do return {}, {}, "voice_unsupported_protocol"
 	req, err := provider_request(p, .POST, {"audio", "speech"}, settings.cancel)
 	if err != "" do return {}, {}, err
 	req.max_response_bytes = 8*1024*1024
+	req.first_byte_ms = first_byte_ms
 	fields := make(json.Object, context.temp_allocator)
 	if p.config.extra_json != "" {
 		obj, ok := extra_fields(p.config.extra_json)
@@ -383,6 +388,7 @@ speak :: proc(p: Provider, text: string, settings: Settings = {}, format: Synthe
 	req.body = httpc.json_body(fields)
 	meter := Meter{tts_chars = char_count(text)}
 	result: Synthesis
+	if observe_text != nil do observe_text(userdata, text)
 	start := time.tick_now()
 	if consume == nil {
 		resp, he := httpc.send(req, context.temp_allocator)

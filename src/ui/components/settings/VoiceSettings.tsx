@@ -5,6 +5,7 @@ import { apiErrorText } from '../../api/cookieFetch';
 import { invalidateVoiceCallProfile } from '../../api/endpoints/voiceCall';
 import { voiceApi, type VoiceProfile, type VoiceProvider } from '../../api/voice';
 import { VoiceButton, VoiceIssue } from './voice/VoiceFields';
+import { VoiceDebugSetting } from './voice/VoiceDebugSetting';
 import { VoiceProfileEditor } from './voice/VoiceProfileEditor';
 import { VoiceProviderEditor } from './voice/VoiceProviderEditor';
 import { VoiceTestPanel } from './voice/VoiceTestPanel';
@@ -131,6 +132,7 @@ export function VoiceSettings({ dismissEditorRef }: { dismissEditorRef?: RefObje
       setProfile(saved);
       dispatch(invalidateVoiceCallProfile());
     }} />
+    <VoiceDebugSetting />
     <VoiceTestPanel providers={providers} profile={profile} onProbe={refreshTests} />
   </div>;
 }

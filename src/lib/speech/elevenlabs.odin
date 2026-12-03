@@ -124,7 +124,8 @@ elevenlabs_nonempty_error_field :: proc(value: json.Value) -> bool {
 
 @(private)
 elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: Synthesis_Format,
-                         consume: httpc.Body_Consumer, userdata: rawptr) -> (out: Synthesis, meter: Meter, err: Speech_Error) {
+                         consume: httpc.Body_Consumer, userdata: rawptr, first_byte_ms: ^f64,
+                         observe_text: Synthesis_Text_Observer) -> (out: Synthesis, meter: Meter, err: Speech_Error) {
 	start := time.tick_now()
 	voice := settings.voice if settings.voice != "" else p.config.voice
 	if strings.trim_space(voice) == "" do return {}, {}, "voice_missing_voice"
@@ -188,7 +189,9 @@ elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: 
 		return je == nil && httpc.websocket_send(socket, data, timeout = min(2*time.Second, remaining(start, timeout)))
 	}
 	input := make(json.Object, context.temp_allocator)
-	input["text"] = json.String(strings.concatenate({strings.trim_space(text), " "}, context.temp_allocator))
+	input_text := strings.concatenate({strings.trim_space(text), " "}, context.temp_allocator)
+	input["text"] = json.String(input_text)
+	if observe_text != nil do observe_text(userdata, input_text)
 	input["flush"] = json.Boolean(true)
 	end := make(json.Object, context.temp_allocator)
 	end["text"] = json.String("")
@@ -218,6 +221,7 @@ elevenlabs_speak :: proc(p: Provider, text: string, settings: Settings, format: 
 		if !ok || chunk.kind == .Close do return out, meter, "voice_elevenlabs_closed"
 		if chunk.kind == .Again { time.sleep(5*time.Millisecond); continue }
 		if chunk.kind != .Text do continue
+		if first_byte_ms != nil && first_byte_ms^ == 0 && n > 0 do first_byte_ms^ = time.duration_milliseconds(time.tick_since(start))
 		if n > ELEVEN_FRAME_LIMIT - len(message) do return out, meter, "voice_elevenlabs_frame_limit"
 		if n > ELEVEN_WIRE_LIMIT - wire do return out, meter, "voice_elevenlabs_wire_limit"
 		wire += n

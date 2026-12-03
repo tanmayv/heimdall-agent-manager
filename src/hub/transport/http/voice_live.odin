@@ -40,7 +40,7 @@ Voice_Live_Socket :: struct {
 	stt_generation, tts_generation: int,
 	inbox: [dynamic]string,
 	bytes: int,
-	failed: bool,
+	failed, debug_report: bool,
 	allocator: mem.Allocator,
 }
 
@@ -52,7 +52,7 @@ Voice_Live_IO :: struct {
 	down_seq: u32,
 	turn_cancelled: bool,
 	active_utterance, pending_utterance, rejected_utterance: string,
-	muted: bool,
+	muted, debug_report: bool,
 	allocator: mem.Allocator,
 }
 
@@ -189,6 +189,10 @@ voice_live_from_bridge :: proc(h: ^Voice_Handlers, bridge_id: string, generation
 	tts := bridge_id == conn.tts_bridge && generation == conn.tts_generation
 	if !voice_live_bridge_role(frame, stt, tts) do return
 	if conn.failed do return
+	if control, ok := frame.control.?; ok && (control.type == "debug.stt" || control.type == "debug.tts") {
+		// Admit diagnostics only while most of the ordinary relay queue is free.
+		if !conn.debug_report || len(text) + conn.bytes > VOICE_RELAY_CAP / 4 do return
+	}
 	if len(text) > VOICE_RELAY_CAP-conn.bytes {
 		conn.failed = true
 		return
@@ -208,9 +212,9 @@ voice_live_bridge_role :: proc(frame: c.Voice_Live_Frame, stt, tts: bool) -> boo
 	control, ok := frame.control.?
 	if !ok do return false
 	switch control.type {
-	case "voice_codec", "transcript.partial", "transcript.final", "speech.ready", "meter.stt":
+	case "voice_codec", "transcript.partial", "transcript.final", "speech.ready", "meter.stt", "debug.stt":
 		return stt
-	case "tts.segment", "tts.segment.end", "tts.turn.end", "meter.tts":
+	case "tts.segment", "tts.segment.end", "tts.turn.end", "meter.tts", "debug.tts":
 		return tts
 	case "error":
 		return true
@@ -377,6 +381,10 @@ voice_call_ws :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) {
 	defer d.agent_instance_destroy(&inst)
 	_, opens, targets, target_err := voice_call_profile(h, auth, call)
 	if target_err.code != .None { write_stream_error(socket, voice_error(req, target_err)); return }
+	if query_value(req.query, "debug_report") == "1" {
+		opens[0].debug_report = true
+		opens[1].debug_report = true
+	}
 	opens[0].browser_ogg_opus = query_value(req.query, "ogg_opus") == "1"
 	if !write_user_ws_upgrade_response(socket, user_ws_accept_key(key)) do return
 	// Budget admission (Q0 4): ws.connect and ws.voice (off until a value is chosen; the
@@ -394,9 +402,11 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 	}
 	wire := fmt.tprintf("%s_%d", call.id, call.socket)
 	conn := Voice_Live_Socket{stt_bridge = targets[0], tts_bridge = targets[1], allocator = context.allocator,
+		debug_report = frames[0].debug_report,
 		stt_generation = project.bridge_runtime_registry_generation(h.bridges, targets[0]),
 		tts_generation = project.bridge_runtime_registry_generation(h.bridges, targets[1])}
-	io := Voice_Live_IO{targets = targets, generations = {conn.stt_generation, conn.tts_generation}, allocator = context.allocator}
+	io := Voice_Live_IO{targets = targets, generations = {conn.stt_generation, conn.tts_generation}, allocator = context.allocator,
+		debug_report = conn.debug_report}
 	defer {
 		delete(io.turn_id, io.allocator)
 		delete(io.active_utterance, io.allocator)
@@ -671,6 +681,7 @@ voice_live_down :: proc(h: ^Voice_Handlers, call: voice.Call, socket: net.TCP_So
 	control, ok := frame.control.?
 	if !ok do return false
 	switch control.type {
+	case "debug.stt", "debug.tts": return !io.debug_report || voice_live_json(socket, control)
 	case "meter.stt": return voice.call_event(&h.live.calls, call, .STT, now)
 	case "meter.tts": return voice.call_event(&h.live.calls, call, .TTS, now)
 	case "speech.ready":
