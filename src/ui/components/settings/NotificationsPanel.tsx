@@ -7,8 +7,10 @@ import {
   notificationPermissionSet,
   notificationsEnabledSet,
   selectNotificationsState,
+  currentUiSoundPreferences,
   uiSoundChoiceSet,
   uiSoundsEnabledSet,
+  voiceCommandSoundEnabledSet,
 } from '../../store/notificationsSlice';
 import type { NotificationCategory } from '../../api/notificationMapper';
 import {
@@ -28,7 +30,7 @@ import {
 import { showToast } from '../../store/toastSlice';
 import { Button, IconButton, Panel, PageShell, Select, Toggle } from '@ui';
 import { isUiSoundChoice, UI_SOUND_EVENTS, UI_SOUND_LABELS, type UiSoundEvent } from '../../services/uiSounds/preferences';
-import { previewUiSound } from '../../services/uiSounds/playback';
+import { previewUiSound, previewVoiceCommandCue } from '../../services/uiSounds/playback';
 
 const SOUND_EVENTS = Object.entries(UI_SOUND_EVENTS) as [UiSoundEvent, string][];
 
@@ -320,6 +322,24 @@ export default function NotificationsPanel() {
               </div>
             );
           })}
+          <div className="grid items-center gap-1 sm:grid-cols-2 sm:gap-3">
+            <span className="text-sm font-medium text-primary">Voice command</span>
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <Toggle
+                checked={state.sounds.voiceCommandEnabled}
+                onChange={enabled => dispatch(voiceCommandSoundEnabledSet(enabled))}
+                aria-label="Voice command sound"
+                data-debug-id="settings-notifications-toggle-voice-command"
+              />
+              <IconButton
+                icon="play"
+                label="Preview sound for voice command"
+                disabled={!state.sounds.enabled || !state.sounds.voiceCommandEnabled}
+                onClick={() => previewVoiceCommandCue(() => currentUiSoundPreferences(state.sounds))}
+                data-debug-id="settings-notifications-preview-voice-command"
+              />
+            </div>
+          </div>
         </div>
       </Panel>
 

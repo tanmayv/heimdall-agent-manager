@@ -16,7 +16,7 @@ export const UI_SOUND_EVENTS = {
 } as const;
 
 export type UiSoundEvent = keyof typeof UI_SOUND_EVENTS;
-export type UiSoundPreferences = { enabled: boolean; choices: Record<UiSoundEvent, UiSoundChoice> };
+export type UiSoundPreferences = { enabled: boolean; voiceCommandEnabled: boolean; choices: Record<UiSoundEvent, UiSoundChoice> };
 
 const DEFAULT_CHOICES: Record<UiSoundEvent, UiSoundChoice> = {
   sent: 'send',
@@ -35,5 +35,5 @@ export function loadUiSoundPreferences(raw: any): UiSoundPreferences {
     const value = raw?.choices?.[event];
     if (isUiSoundChoice(value)) choices[event] = value;
   }
-  return { enabled: raw?.enabled !== false, choices };
+  return { enabled: raw?.enabled !== false, voiceCommandEnabled: raw?.voiceCommandEnabled !== false, choices };
 }

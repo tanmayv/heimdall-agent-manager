@@ -69,6 +69,22 @@ try {
     assert.ok(await picker.evaluate(el => el.getBoundingClientRect().right <= document.documentElement.clientWidth));
     await page.evaluate(() => window.soundFixtureCue('sent:after-gesture'));
     await page.waitForFunction(() => window.soundStarts.length === 5);
+    const commandToggle = page.getByRole('switch', { name: 'Voice command sound' });
+    const commandPreview = page.getByRole('button', { name: 'Preview sound for voice command' });
+    assert.equal(await commandToggle.getAttribute('aria-checked'), 'true');
+    assert.ok(await commandPreview.evaluate(el => el.getBoundingClientRect().right <= document.documentElement.clientWidth));
+    await commandPreview.click();
+    await page.waitForFunction(() => window.soundStarts.length === 6);
+    const [channels, duration] = await page.evaluate(() => window.soundStarts.at(-1));
+    assert.equal(channels, 1);
+    assert.ok(duration > 0 && duration <= 0.4);
+    await commandToggle.click();
+    assert.ok(await commandPreview.isDisabled());
+    await toggle.click();
+    await commandToggle.click();
+    assert.ok(await commandPreview.isDisabled(), 'master also gates the command preview');
+    await commandToggle.click();
+    await toggle.click();
     await picker.click();
     await page.getByRole('option', { name: 'None', exact: true }).click();
     assert.ok(await preview.isDisabled());
@@ -76,9 +92,10 @@ try {
     await page.reload();
     assert.equal(await picker.innerText(), 'None');
     assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    assert.equal(await commandToggle.getAttribute('aria-checked'), 'false');
     await page.close();
   }
-  console.log('Four WAV previews decoded and played under a nested prefix at phone and desktop widths. None and the master toggle survived reload.');
+  console.log('Four WAV previews and the generated voice command cue played under a nested prefix at phone and desktop widths. None and both sound switches survived reload.');
   const shared = await browser.newContext();
   const tabs = await Promise.all([shared.newPage(), shared.newPage()]);
   await Promise.all(tabs.map(openFixture));

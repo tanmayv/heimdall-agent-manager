@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createUiSoundPlayer } from '../src/ui/services/uiSounds/playback.ts';
+import { createVoiceCommandCuePlayer } from '../src/ui/services/uiSounds/voiceCommandCue.ts';
 import { loadUiSoundPreferences } from '../src/ui/services/uiSounds/preferences.ts';
-import { default as notifications, uiSoundChoiceSet, uiSoundsEnabledSet } from '../src/ui/store/notificationsSlice.ts';
+import { default as notifications, uiSoundChoiceSet, uiSoundsEnabledSet, voiceCommandSoundEnabledSet } from '../src/ui/store/notificationsSlice.ts';
 
 test('app sounds use their own persisted master and retain None independently of OS permissions', (t) => {
   const storage = new Map([['heimdall:notifications:v1', JSON.stringify({ enabled: true, categories: { chat: false } })]]);
@@ -20,17 +21,77 @@ test('app sounds use their own persisted master and retain None independently of
   });
   const reload = () => notifications(undefined, { type: '@@init' });
   let state = reload();
-  assert.deepEqual(state.sounds, { enabled: true, choices: {
+  assert.deepEqual(state.sounds, { enabled: true, voiceCommandEnabled: true, choices: {
     sent: 'send', received: 'receive', requestAnswer: 'request-answer', actionCard: 'action-card',
   } });
   state = notifications(state, uiSoundChoiceSet({ event: 'sent', choice: 'none' }));
   state = notifications(state, uiSoundChoiceSet({ event: 'requestAnswer', choice: 'receive' }));
+  state = notifications(state, voiceCommandSoundEnabledSet(false));
   notifications(state, uiSoundsEnabledSet(false));
-  assert.deepEqual(reload().sounds, { enabled: false, choices: {
+  assert.deepEqual(reload().sounds, { enabled: false, voiceCommandEnabled: false, choices: {
     sent: 'none', received: 'receive', requestAnswer: 'receive', actionCard: 'action-card',
   } });
   assert.equal(reload().enabled, true);
   assert.equal(reload().categories.chat, false);
+});
+
+test('voice command cues honor both switches, never overlap, and fence capture through their output tail', () => {
+  let now = 0;
+  let audible: Float32Array | undefined;
+  const heard: Float32Array[] = [];
+  let finish: () => void;
+  const destination = {};
+  const audio = {
+    state: 'running', sampleRate: 48_000, baseLatency: 0.01, outputLatency: 0.02, destination,
+    createBuffer(_channels: number, length: number) {
+      const samples = new Float32Array(length);
+      return { getChannelData: () => samples };
+    },
+    createBufferSource() {
+      return {
+        buffer: undefined as ReturnType<typeof audio.createBuffer> | undefined,
+        onended: null as (() => void) | null,
+        connect(node: unknown) { assert.equal(node, destination); },
+        disconnect() {},
+        start() {
+          assert.equal(audible, undefined, 'only one command cue can sound at once');
+          audible = this.buffer!.getChannelData();
+          heard.push(audible);
+          finish = () => { audible = undefined; this.onended?.(); };
+        },
+        stop() { audible = undefined; },
+      };
+    },
+  };
+  const player = createVoiceCommandCuePlayer(() => audio as unknown as AudioContext, () => now);
+  const defaults = loadUiSoundPreferences(undefined);
+  player.play('mute', { ...defaults, enabled: false });
+  player.play('hangup', { ...defaults, voiceCommandEnabled: false });
+  assert.equal(heard.length, 0);
+  assert.equal(player.capturingCue(), false);
+
+  for (const command of ['mute', 'unmute', 'hangup'] as const) {
+    player.play(command, defaults);
+    assert.equal(player.capturingCue(), true);
+  }
+  assert.equal(heard.length, 3);
+  // Count upward crossings over the first/second note to verify their
+  // pitch direction from the actual samples rather than the tone table.
+  const crossings = (samples: Float32Array, start: number, end: number) =>
+    samples.subarray(start, end).reduce((count, sample, i, note) => count + Number(sample > 0 && note[i - 1] <= 0), 0);
+  const [fall, rise, end] = heard.map(samples => [
+    crossings(samples, 0, 3072), crossings(samples, 4128, 7200),
+  ]);
+  assert.ok(fall[0] > fall[1] && rise[0] < rise[1]);
+  assert.equal(end[0], end[1]);
+  assert.ok(end[0] < fall[1]);
+  assert.ok(heard.every(samples => samples.length / audio.sampleRate <= 0.4));
+
+  finish!();
+  now = 125;
+  assert.equal(player.capturingCue(), true, 'include playback latency and buffered capture');
+  now = 127;
+  assert.equal(player.capturingCue(), false);
 });
 
 test('one sound per message or card, one per burst, and no delayed catch-up', () => {

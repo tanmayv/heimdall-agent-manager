@@ -17,7 +17,8 @@ const playbackStub = () => ({
 
 async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel',
   speakStatus: CallEnvironment['speakStatus'] = () => () => {}, stop?: () => Promise<void>, postAck?: (messageId: string) => Promise<void>, vad?: Parameters<CallManager['start']>[1]['vad'], debug?: boolean,
-  hooks?: { release?: () => Promise<void>; decrypt?: (sealed: string) => Promise<string>; providerStatus?: boolean }) {
+  hooks?: { release?: () => Promise<void>; decrypt?: (sealed: string) => Promise<string>; providerStatus?: boolean;
+    playCommandCue?: CallEnvironment['playCommandCue']; capturingCommandCue?: CallEnvironment['capturingCommandCue'] }) {
   const wire: any[] = [];
   const cancellations: any[] = [];
   const spoken: string[] = [];
@@ -35,6 +36,8 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     deviceId: 'tab', async acquire() { return { conflict: false, focus }; },
     async release(selected) { releases.push(selected.session_id); await hooks?.release?.(); },
     ...(debug === undefined ? {} : { debugEnabled: () => debug }),
+    playCommandCue: hooks?.playCommandCue,
+    capturingCommandCue: hooks?.capturingCommandCue,
     async connect(_focus, _opus, _signal, report) { debugRequested = Boolean(report); return socket; },
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
     playback(update) { playing = update; return playback(update); },
@@ -102,6 +105,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   };
   return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech,
     beginSpeech, endSpeech, speechFrame, speechFrames, deliverTranscript, say, spoken, voiceInputs, sendPCM, releases,
+    captureStart: (samples?: number) => capture.start(samples),
     get debugRequested() { return debugRequested; }, level: (...args: unknown[]) => capture.debugLevels?.(...args) };
 }
 
@@ -374,6 +378,71 @@ test('spoken mute keeps STT open without ducking or sending muted speech to the 
   await f.say('Please continue.');
   assert.deepEqual(f.spoken, ['Please continue.']);
   assert.equal(f.cancellations.length, 1, 'ordinary speech can interrupt again');
+});
+
+test('cues confirm applied wake-word commands once, after the state change or hang-up teardown', async t => {
+  const heard: unknown[] = [];
+  let closed = false;
+  const f = await fixture(t, () => ({ ...playbackStub(), close: () => { closed = true; } }), 'cancel',
+    undefined, undefined, undefined, undefined, undefined, {
+      playCommandCue: command => heard.push([command, f.manager.snapshot().active?.muted, closed]),
+    });
+  f.manager.toggleMute();
+  await f.say('Computer mute'); // Already muted, so no cue.
+  f.manager.toggleMute();
+  await f.say('Computer unmute'); // Already unmuted, so no cue.
+  await f.say('Computer science');
+  assert.deepEqual(heard, []);
+
+  const id = f.beginSpeech(false);
+  const final = { type: 'transcript.final', utterance_id: id, text: 'Computer mute' };
+  f.control({ ...final, type: 'transcript.partial', stage: 'snapshot' });
+  assert.deepEqual(heard, [], 'a recognized draft is not an applied command');
+  await f.endSpeech();
+  f.control(final);
+  f.control(final);
+  f.control({ type: 'speech.ready', utterance_id: id });
+  await f.say('Computer unmute');
+  await f.say('Computer mute');
+  await f.say('Computer hang up');
+  assert.deepEqual(heard, [
+    ['mute', true, false], ['unmute', false, false], ['mute', true, false], ['hangup', undefined, true],
+  ]);
+});
+
+test('looped-back command audio cannot open STT, seed pre-roll or barge in during a reply', async t => {
+  let cue = false;
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, { barge_in_ms: 128 }, undefined, {
+    playCommandCue: command => { cue = command === 'unmute'; },
+    capturingCommandCue: () => cue,
+  });
+  f.manager.toggleMute();
+  f.acknowledge('running');
+  f.observe('Still speaking.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
+  await setImmediate();
+  const [turn] = f.tts();
+  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq,
+    segment_id: 'assistant', text: 'Still speaking.' });
+  f.sendPCM();
+  await f.say('Computer unmute');
+  assert.equal(f.manager.snapshot().active?.muted, false);
+  const marker = f.wire.length;
+  f.speechFrames(2);
+  f.captureStart(512);
+  f.speechFrames(6);
+  cue = false;
+  f.speechFrames(3); // VAD still holds the same burst after output stops.
+  await f.endSpeech();
+  assert.deepEqual(f.wire.slice(marker), []);
+  assert.deepEqual(f.cancellations, []);
+
+  const genuine = f.beginSpeech(false);
+  assert.deepEqual(f.wire.slice(marker).map(event => event.type), ['speech.start'], 'no cue samples in pre-roll');
+  f.speechFrames(6);
+  await f.endSpeech();
+  await f.deliverTranscript(genuine, 'Please continue.');
+  assert.deepEqual(f.spoken, ['Please continue.']);
+  assert.equal(f.cancellations.length, 1, 'genuine speech still interrupts');
 });
 
 test('a command-shaped interim transcript does not consume a longer final sentence', async t => {

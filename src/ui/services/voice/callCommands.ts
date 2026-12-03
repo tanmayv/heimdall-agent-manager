@@ -1,4 +1,4 @@
-type CallCommand = 'mute' | 'unmute' | 'hangup';
+export type CallCommand = 'mute' | 'unmute' | 'hangup';
 
 const wakeWord = 'computer';
 const phrases: ReadonlyArray<readonly [string, CallCommand]> = [
