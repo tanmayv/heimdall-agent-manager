@@ -80,7 +80,7 @@ next one for this directory.
   integration-event deduplication. No notification or Git operation is
   requested by a report.
 
-WD-3 wires lifecycle checkpoint and branch-creation calls. WD-4 consumes
+Lifecycle checkpoint and branch-creation calls are documented below. WD-4 consumes
 integration-needed events. WD-5 consumes Delivery reads and bridge diagnostics.
 
 ## Manual registration
@@ -214,3 +214,28 @@ different repository's existing Hub mapping at the same path.
 Comparison slots include the directory's actual checkout, canonical common
 directory, destination and repository identity. A bridge restart can reuse
 matching on-disk slots. A remap or source change cannot reuse that binding.
+
+## Branch creation and lifecycle history
+
+Branch provisioning fetches the configured origin destination before creating
+a new task branch. It keeps the fetched object in a temporary Git ref without
+advancing the checkout or changing user tracking refs. If fetching fails, it
+uses the corresponding saved origin-tracking ref. If neither exists, it does
+not start from the shared checkout. A repository with no origin uses its
+named local destination. Existing task branches are not reset.
+
+The bridge registers the new ref through the separate bridge-authenticated
+registration route. `base_source` is permanent and is one of `origin_fetched`,
+`remote_tracking_fallback`, or `manual`. The scanner report retains its
+original wire fields and `stale_base_possible` remains a recoverable fetch
+indicator. For a checkout without a mapped chain directory, an agent can
+register the checked-out branch with
+`ham-ctl task branch register <task-id> --path <worktree> --branch <ref>`.
+This does not enroll the location as a chain directory.
+
+Submit and handoff prefer the task's placed worktree, then `--workdir`, then
+an unambiguous work ref registered for the task on this bridge, then the
+command's own Git toplevel. The shared launch checkout never supplies the
+head. If there is no usable worktree, the command can still be recorded and
+prints a warning. The Hub captures history at submit, done and work-claim
+release, without changing the existing merge-back operation.

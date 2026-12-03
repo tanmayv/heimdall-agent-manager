@@ -9,6 +9,7 @@ import "core:strconv"
 import base64 "core:encoding/base64"
 import json "core:encoding/json"
 import "core:strings"
+import jsonx "odin_test:lib/jsonx"
 import "core:time"
 import "core:unicode/utf8"
 import local_socket "odin_test:lib/local_socket"
@@ -557,10 +558,19 @@ ctl_v2_task :: proc(endpoint, token: string, tokens, args: []string) {
 		tid := pos(tokens, 2)
 		directory := option_value(args,"--directory-id","")
 		branch := option_value(args,"--branch","")
-		if pos(tokens,1)!="register" || tid=="" || directory=="" || branch=="" {
-			ctl_print_error_exit("usage: ham-ctl task branch register <task-id> --directory-id <id> --branch <ref> [--base-sha <sha>]")
+		path := option_value(args,"--path","")
+		if pos(tokens,1)!="register" || tid=="" || (directory=="") == (path=="") || branch=="" {
+			ctl_print_error_exit("usage: ham-ctl task branch register <task-id> (--directory-id <id> | --path <worktree>) --branch <ref> [--base-sha <sha>]")
 		}
-		body := json_object(json_kv("directory_id",directory),json_kv("branch",branch),json_kv("base_sha",option_value(args,"--base-sha","")))
+		base := option_value(args,"--base-sha","")
+		if path != "" {
+			absolute := ctl_worktree_absolute(path)
+			if absolute == "" do ctl_print_error_exit("could not resolve --path")
+			params := json_object(json_kv("task_id",tid),json_kv("path",absolute),json_kv("branch",branch),json_kv("base_sha",base))
+			ctl_agent_call_task(endpoint,token,"agent.task.branch.register_path",params,args)
+			return
+		}
+		body := json_object(json_kv("directory_id",directory),json_kv("branch",branch),json_kv("base_sha",base))
 		params := ctl_agent_rest_params_or_exit({method=.POST,path=ctl_api("tasks",tid,"branch","register"),body=httpc.json_body(body)})
 		ctl_agent_call_task(endpoint,token,"agent.rest.request",params,args)
 	case "fetch":
@@ -1773,6 +1783,13 @@ ctl_agent_call_task :: proc(endpoint, token, method, params_json: string, args: 
 		fmt.println(`{"ok":false,"message":"local Bridge endpoint is not reachable"}`)
 		os.exit(1)
 	}
+	if method == "agent.lease.submit" || method == "agent.lease.handoff" {
+		if data, has := jsonx.extract_raw_object(response, "data", true, context.temp_allocator); has {
+			if warning := jsonx.extract_string(data, "warning", "", true, context.temp_allocator); warning != "" {
+				fmt.eprintfln("ham-ctl: %s", warning)
+			}
+		}
+	}
 	keyring, key_ok := ctl_read_vault_keyring(args, context.temp_allocator)
 	input := ctl_channel_quote_previews(response, keyring) if method=="agent.chat.read" else response
 	decrypted_json := ctl_decrypt_json_string(input, keyring, key_ok)
@@ -2078,7 +2095,7 @@ print_help_overview :: proc() {
 	fmt.println("  bridge      Discover bridges + their providers (Hub-registered and configured)")
 	fmt.println("  agents      Durable identities, templates, and runtime instances")
 	fmt.println("  task-chain  Your task chains")
-	fmt.println("  task branch register <task-id> --directory-id <id> --branch <ref> [--base-sha <sha>]")
+	fmt.println("  task branch register <task-id> (--directory-id <id> | --path <worktree>) --branch <ref> [--base-sha <sha>]")
 	fmt.println("  task        Tasks within a chain (one command per action)")
 	fmt.println("  workflow    Workflow chains: templates, define, run, status, output, retry, cancel")
 	fmt.println("  channel     Read and answer Telegram and WhatsApp messages (bot only)")

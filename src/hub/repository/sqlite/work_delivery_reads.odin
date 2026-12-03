@@ -32,7 +32,7 @@ WD_REF_COLUMNS :: `
  CASE WHEN w.offline THEN w.flags & 2 ELSE w.flags END,w.offline,
  CASE WHEN w.reported_at>0 THEN strftime('%Y-%m-%dT%H:%M:%SZ',w.reported_at,'unixepoch') END,
  c.bridge_id,coalesce(nullif(b.label,''),c.bridge_id),d.destination_ref,r.provider,w.directory_id,
- tip.sha,strftime('%Y-%m-%dT%H:%M:%SZ',tip.fetched_at/1000,'unixepoch')
+ tip.sha,strftime('%Y-%m-%dT%H:%M:%SZ',tip.fetched_at/1000,'unixepoch'),w.base_source
 `
 
 // A directory can move without moving the work ref. Its saved clone owns
@@ -65,7 +65,7 @@ ORDER BY w.clone_id,w.branch LIMIT ?5
 
 WD_CHECKPOINTS :: `
 SELECT p.stage,coalesce(nullif(b.label,''),c.bridge_id),p.clone_id,p.branch,p.head_sha,p.bucket,
-       strftime('%Y-%m-%dT%H:%M:%SZ',p.recorded_at,'unixepoch')
+       strftime('%Y-%m-%dT%H:%M:%SZ',p.recorded_at/1000,'unixepoch')
 FROM task_work_checkpoints p
 JOIN tasks t ON t.task_id=p.task_id AND t.owner_user_id=?1
 JOIN vcs_clones c ON c.clone_id=p.clone_id
@@ -124,6 +124,7 @@ wd_read_ref :: proc(stmt: sqlite3_stmt, i: i32) -> domain.Work_Read_Ref {
 		reported_at=wd_column(stmt,int(i+8)),bridge_id=wd_column(stmt,int(i+9)),
 		device=wd_column(stmt,int(i+10)),destination_ref=wd_column(stmt,int(i+11)),provider=wd_column(stmt,int(i+12)),directory_id=wd_column(stmt,int(i+13)),
 		origin_sha=wd_column(stmt,int(i+14)),origin_fetched_at=wd_column(stmt,int(i+15)),
+		base_source=wd_base_source_text(sqlite3_column_int64(stmt,i+16)),
 	}
 }
 
@@ -287,4 +288,12 @@ wd_pending_tasks :: proc(ctx: rawptr, owner, chain: string, page: domain.Work_Pa
 	}
 	if rc!=SQLITE_DONE && rc!=SQLITE_ROW do return nil,{},wd_error("could not read pending tasks")
 	return rows[:],next,{}
+}
+
+wd_base_source_text :: proc(source: i64) -> string {
+	switch source {
+	case 1: return "origin_fetched"
+	case 2: return "remote_tracking_fallback"
+	}
+	return "manual"
 }

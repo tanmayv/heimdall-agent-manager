@@ -223,6 +223,8 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 		return Bridge_Agent_Route{kind = .Local, local_op = "lease.next", path = route_path("api", "v1", "agent-actions", "lease", "next")}
 	case "agent.lease.heartbeat":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "lease", "heartbeat")}
+	case "agent.task.branch.register_path":
+		return Bridge_Agent_Route{kind=.Local,local_op="task.branch.register_path"}
 	case "agent.lease.submit":
 		// .Local (M2): adds params.vcs = {head, dirty, files} then relays.
 		return Bridge_Agent_Route{kind = .Local, local_op = "lease.submit", path = route_path("api", "v1", "agent-actions", "lease", "submit")}
@@ -454,7 +456,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.task.list", "agent.task.show", "agent.task.comments", "agent.task.create",
 	     "agent.task.update", "agent.task.depend", "agent.task.comment", "agent.task.fetch",
 	     "agent.task.readiness",
-	     "agent.lease.transfer", "agent.lease.claim", "agent.lease.next", "agent.lease.heartbeat", "agent.lease.submit", "agent.lease.handoff",
+	     "agent.task.branch.register_path", "agent.lease.transfer", "agent.lease.claim", "agent.lease.next", "agent.lease.heartbeat", "agent.lease.submit", "agent.lease.handoff",
 	     "agent.lease.block", "agent.lease.switch", "agent.lease.withdraw", "agent.review.post",
 	     "agent.workflow.templates", "agent.workflow.define",
 	     "agent.workflow.run", "agent.workflow.status", "agent.workflow.output",
@@ -616,6 +618,7 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 	if op == "search" do return bridge_agent_search_rpc(request_id, params, rec)
 	// Task System v2 lease verbs: enrich with git state, then relay to the hub
 	// path the route table names (agent_taskv2_vcs.odin).
+	if op == "task.branch.register_path" do return bridge_taskv2_register_path_rpc(request_id, params, rec)
 	if op == "lease.claim" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.claim", route_path("api", "v1", "agent-actions", "lease", "claim"), params, rec)
 	if op == "lease.next" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.next", route_path("api", "v1", "agent-actions", "lease", "next"), params, rec)
 	if op == "lease.submit" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.submit", route_path("api", "v1", "agent-actions", "lease", "submit"), params, rec)

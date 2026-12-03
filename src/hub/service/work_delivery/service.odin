@@ -119,7 +119,10 @@ register :: proc(s: ^Service, auth: contracts.Auth_Context, task: string, r: dom
 	if auth.kind != .Instance_Token || auth.user_id == "" || auth.bridge_id == "" {
 		return domain.domain_error(.Forbidden, "agent authentication required")
 	}
-	if !valid_text(task, 128) || !valid_text(r.directory_id, 128) || !valid_text(r.branch, 255) || !valid_sha(r.base_sha, true) {
+	if !valid_text(task, 128) || !valid_text(r.branch, 255) || !valid_sha(r.base_sha, true) ||
+	   r.base_source != "" || r.destination_ref != "" || (r.directory_id == "") == (r.path == "") ||
+	   (r.directory_id != "" && !valid_text(r.directory_id, 128)) ||
+	   (r.path != "" && (!valid_text(r.path, 4096) || r.repo.provider != "git" || !valid_repo(r.repo))) {
 		return invalid("invalid work branch registration")
 	}
 	if s == nil do return domain.domain_error(.Internal_Error, "work delivery is not configured")
@@ -129,6 +132,31 @@ register :: proc(s: ^Service, auth: contracts.Auth_Context, task: string, r: dom
 	repo := &uow.repos.work_delivery
 	if repo.register == nil do return domain.domain_error(.Internal_Error, "work registration store is not configured")
 	if register_err := repo.register(repo.ctx, auth.user_id, auth.bridge_id, task, r); register_err.code != .None do return register_err
+	_, err = iface.unit_of_work_commit(&uow)
+	uow = {}
+	return err
+}
+
+register_created :: proc(s: ^Service, auth: contracts.Auth_Context, task: string, r: domain.Work_Registration) -> domain.Domain_Error {
+	if auth.kind != .Bridge_Token || auth.user_id == "" || auth.bridge_id == "" {
+		return domain.domain_error(.Forbidden, "bridge authentication required")
+	}
+	if !valid_text(task,128) || r.branch != strings.concatenate({"heimdall/",task},context.temp_allocator) ||
+	   !valid_text(r.branch,255) || !valid_sha(r.base_sha) || r.path != "" || r.repo.provider != "git" ||
+	   (r.base_source != "origin_fetched" && r.base_source != "remote_tracking_fallback" && r.base_source != "manual") {
+		return invalid("invalid created work branch")
+	}
+	report := domain.Work_Report{version=1,kind="heartbeat",directory_id=r.directory_id,destination_ref=r.destination_ref,repo=r.repo}
+	_, invalid_report := validate_report(report)
+	if invalid_report.code != .None do return invalid_report
+	if s == nil do return domain.domain_error(.Internal_Error, "work delivery is not configured")
+	uow, ok, err := iface.unit_of_work_begin(s.uow_factory)
+	if !ok do return err
+	defer iface.unit_of_work_rollback(&uow)
+	repo := &uow.repos.work_delivery
+	if repo.report == nil || repo.register == nil do return domain.domain_error(.Internal_Error, "work registration is not configured")
+	if err = repo.report(repo.ctx,auth.user_id,auth.bridge_id,report,0); err.code != .None do return err
+	if err = repo.register(repo.ctx,auth.user_id,auth.bridge_id,task,r); err.code != .None do return err
 	_, err = iface.unit_of_work_commit(&uow)
 	uow = {}
 	return err

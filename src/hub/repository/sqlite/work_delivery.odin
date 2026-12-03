@@ -8,6 +8,7 @@ import iface "odin_test:hub/repository/iface"
 
 new_work_delivery_repository :: proc(conn: ^Conn) -> iface.Work_Delivery_Repository {
 	return {ctx=conn, report=wd_report, register=wd_register, inventory=wd_inventory,
+		find_worktree=wd_find_worktree, checkpoint=wd_checkpoint,
 		chain_delivery=wd_chain_delivery, task_delivery=wd_task_delivery,
 		pending_chains=wd_pending_chains,pending_tasks=wd_pending_tasks,groups=wd_groups,group_page=wd_group_page}
 }
@@ -270,8 +271,8 @@ JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=t.owner_user_id
 `
 
 WD_REGISTER :: `
-INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual)
-SELECT t.task_id,c.clone_id,d.directory_id,?5,?6,'',2,0,0,0,1
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual,base_source)
+SELECT t.task_id,c.clone_id,d.directory_id,?5,?6,?7,2,0,CASE WHEN ?9=2 THEN 2 ELSE 0 END,0,?8,?9
 ` + WD_REGISTER_SCOPE + `
 LEFT JOIN task_work_state s ON s.task_id=t.task_id
 WHERE t.task_id=?3 AND t.owner_user_id=?1 AND d.bridge_id=?2
@@ -279,6 +280,7 @@ WHERE t.task_id=?3 AND t.owner_user_id=?1 AND d.bridge_id=?2
 ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET base_sha=coalesce(nullif(excluded.base_sha,''),task_work_refs.base_sha),manual=1
 WHERE task_work_refs.directory_id=excluded.directory_id
   AND (excluded.base_sha='' OR task_work_refs.base_sha IN ('',excluded.base_sha))
+  AND excluded.manual=1
   AND (task_work_refs.manual=0 OR (task_work_refs.base_sha='' AND excluded.base_sha<>''))
 `
 
@@ -292,7 +294,15 @@ WHERE t.task_id=?3 AND t.owner_user_id=?1 AND d.bridge_id=?2
 wd_register :: proc(ctx: rawptr, owner, bridge, task: string, r: domain.Work_Registration) -> domain.Domain_Error {
 	conn := (^Conn)(ctx)
 	if !outbox_uow_owns(conn) do return wd_error("work branch registration requires a unit of work")
-	changes, err := wd_exec(conn, WD_REGISTER,owner,bridge,task,r.directory_id,r.branch,r.base_sha)
+	if r.path != "" do return wd_register_path(conn, owner, bridge, task, r)
+	source: i64
+	switch r.base_source {
+	case "origin_fetched": source = 1
+	case "remote_tracking_fallback": source = 2
+	}
+	automatic := r.base_source != ""
+	head := r.base_sha if automatic else ""
+	changes, err := wd_exec(conn, WD_REGISTER,owner,bridge,task,r.directory_id,r.branch,r.base_sha,head,i64(0 if automatic else 1),source)
 	if err.code != .None do return err
 	if changes > 0 do return wd_refresh_task_states(conn,owner,"",[]string{task})
 	args := [?]WD_Arg{owner,bridge,task,r.directory_id,r.branch,r.base_sha}

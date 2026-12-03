@@ -21,6 +21,20 @@ work_delivery_report_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success(`{"accepted":true}`, req.request_id, auth_ctx_server_time(req))
 }
 
+work_delivery_created_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Bridge_Handlers)(ctx)
+	auth, ok, refusal := require_bridge_bearer(h, req)
+	if !ok do return refusal
+	wire: struct { task_id: string, registration: domain.Work_Registration }
+	if json.unmarshal(transmute([]u8)req.body, &wire, allocator=context.temp_allocator) != nil {
+		return respond_error(work_delivery.invalid("invalid created work branch"), req.request_id)
+	}
+	if err := work_delivery.register_created(h.work_delivery, auth, wire.task_id, wire.registration); err.code != .None {
+		return respond_error(err, req.request_id)
+	}
+	return respond_success(`{"registered":true}`, req.request_id, auth_ctx_server_time(req))
+}
+
 work_delivery_register_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Taskchain_Handlers)(ctx)
 	auth, ok, refusal := require_auth_any(h.auth, req)

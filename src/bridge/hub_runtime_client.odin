@@ -2765,7 +2765,7 @@ bridge_wake_nudge_live_child :: proc(instance_id, task_id, role, lease_id: strin
 	if !confirmed do return .Unavailable
 	if launch.run_dir == "" do fmt.eprintfln("agent_wake instance=%q source=bridge_wake_nudge_live_child reason=adopted_live_generation run_count=%d", instance_id, run_count)
 	if strings.has_prefix(strings.trim_space(pack_json), "{") {
-		bridge_taskv2_ensure_pack_worktree(pack_json)
+		if !bridge_taskv2_ensure_pack_worktree(pack_json) do return .Delivery_Failed
 		run_dir := launch.run_dir
 		default_dir := ""
 		if strings.trim_space(run_dir) == "" {

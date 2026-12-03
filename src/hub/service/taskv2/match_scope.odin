@@ -183,8 +183,13 @@ match_scope_take_destroy :: proc(t: ^Match_Scope_Take) {
 
 // delete_claim deletes a claim and records it as freed. Every claim delete in
 // the engine goes through here, so the matcher sees the capacity it freed.
-delete_claim :: proc(svc: ^Service, lease: domain.Task_Lease) -> (bool, domain.Domain_Error) {
+delete_claim :: proc(svc: ^Service, lease: domain.Task_Lease, vcs := "") -> (bool, domain.Domain_Error) {
 	deleted, err := iface.taskchain_delete_lease(svc.repo, lease.lease_id)
-	if deleted do match_scope_note_claim_freed(lease)
+	if deleted {
+		if lease.kind == domain.LEASE_KIND_WORK {
+			if derr := work_checkpoint(svc, lease.owner_user_id, lease.task_id, lease.bridge_id, "lease_end", vcs); derr.code != .None do return false, derr
+		}
+		match_scope_note_claim_freed(lease)
+	}
 	return deleted, err
 }

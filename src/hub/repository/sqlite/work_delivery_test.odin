@@ -50,11 +50,11 @@ WD_Fixture :: struct {
 	bridge, agent: contracts.Auth_Context,
 }
 
-wd_fixture :: proc(t: ^testing.T, f: ^WD_Fixture) -> bool {
+wd_fixture :: proc(t: ^testing.T, f: ^WD_Fixture, stop_before := "") -> bool {
 	opened: bool
 	f.conn, opened, _ = open(":memory:")
 	if !testing.expect(t, opened) do return false
-	migrated, err := run_migrations(&f.conn)
+	migrated, err := run_migrations(&f.conn,stop_before=stop_before)
 	if !testing.expect(t,migrated,err.message) do return false
 	f.repos.work_delivery=new_work_delivery_repository(&f.conn)
 	f.factory=new_unit_of_work_factory(&f.factory_impl,&f.conn,&f.repos)
@@ -859,4 +859,92 @@ test_wd_inventory_tombstones_owner_bridge_and_path_scope :: proc(t: ^testing.T) 
 	if !testing.expect_value(t,len(deleted.items),1) do return
 	testing.expect(t,deleted.items[0].removed)
 	testing.expect_value(t,deleted.items[0].task_id,"task_0000")
+}
+
+@(test)
+test_wd_CX_H6_lifecycle_checkpoint_is_one_indexed_statement_per_stage :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	created := domain.Work_Registration{
+		directory_id="dir_a", branch="heimdall/task_0000", base_sha=WD_HEAD_A,
+		base_source="remote_tracking_fallback", destination_ref="origin/main", repo=wd_sample().repo,
+	}
+	err := delivery.register_created(&f.service,f.bridge,"task_0000",created)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	testing.expect_value(t,wd_scalar(&f,"SELECT flags FROM task_work_refs"),i64(2))
+	err=delivery.register_created(&f.service,f.bridge,"task_0000",created)
+	testing.expect(t,err.code==.None,err.message)
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs"),i64(1))
+	row:=wd_work()
+	row.branch=created.branch
+	wd_apply_ok(t,&f,wd_sample({row}))
+	testing.expect_value(t,wd_scalar(&f,"SELECT flags FROM task_work_refs"),i64(0))
+	testing.expect_value(t,wd_scalar(&f,"SELECT base_source FROM task_work_refs"),i64(2))
+	wd_explain(t,&f,WD_CHECKPOINT_REF,"SEARCH w USING PRIMARY KEY")
+	wd_explain(t,&f,WD_CHECKPOINT_DONE,"idx_work_checkpoints_stage",true)
+	for scale in ([?]int{10,1000}) {
+		seed:=fmt.tprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d)
+			INSERT OR IGNORE INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
+			SELECT printf('noise_%%04d',i),'chain_a','alice','Noise','','' FROM n;
+			INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
+			SELECT t.task_id,w.clone_id,w.directory_id,w.branch,w.base_sha,w.head_sha,w.bucket,w.cause,w.flags,w.reported_at
+			FROM tasks t JOIN task_work_refs w ON w.task_id='task_0000' WHERE t.task_id GLOB 'noise_*';`,scale)
+		if !testing.expect(t,exec(&f.conn,seed)) do return
+		u, ok, begin_err := iface.unit_of_work_begin(&f.factory)
+		if !testing.expect(t,ok,begin_err.message) do return
+		defer iface.unit_of_work_rollback(&u)
+		for stage in ([?]string{"submit","done","lease_end"}) {
+			input := domain.Work_Checkpoint_Input{
+				owner="alice",task="task_0000",bridge="bridge_a",branch=created.branch,
+				head=WD_HEAD_B if stage=="submit" else "",stage=stage,at=1_800_000_000_000+i64(scale),
+			}
+			trace: WD_Trace
+			wd_trace(f.conn.db,1,wd_test_trace,&trace)
+			err=u.repos.work_delivery.checkpoint(u.repos.work_delivery.ctx,input)
+			wd_trace(f.conn.db,0,nil,nil)
+			testing.expect(t,err.code==.None,err.message)
+			testing.expect_value(t,trace.count,1)
+		}
+		_,err=iface.unit_of_work_commit(&u)
+		u={}
+		testing.expect(t,err.code==.None,err.message)
+	}
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints"),i64(6))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints WHERE stage IN ('submit','done') AND head_sha='" + WD_HEAD_B + "'"),i64(4))
+}
+
+@(test)
+test_wd_explicit_path_registers_without_placing_the_task :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	reg:=domain.Work_Registration{path="/actual/task-worktree",branch="ticket/work",base_sha=WD_HEAD_A,repo=wd_sample().repo}
+	err:=delivery.register(&f.service,f.agent,"task_0000",reg)
+	testing.expect(t,err.code==.None,err.message)
+	ref, read_err:=f.repos.work_delivery.find_worktree(f.repos.work_delivery.ctx,"alice","task_0000","bridge_a")
+	testing.expect(t,read_err.code==.None,read_err.message)
+	testing.expect_value(t,ref.path,reg.path)
+	testing.expect_value(t,ref.branch,reg.branch)
+	wrong, _:=f.repos.work_delivery.find_worktree(f.repos.work_delivery.ctx,"alice","task_0000","bridge_b")
+	testing.expect_value(t,wrong.path,"")
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_chain_directories"),i64(3))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs WHERE directory_id IS NULL AND base_source=0"),i64(1))
+}
+
+@(test)
+test_wd_lifecycle_migration_preserves_refs_and_inventory :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f,stop_before="309_work_delivery_lease.sql") do return
+	wd_apply_ok(t,&f,wd_sample({wd_work()}))
+	membership := wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE task='task_0000' AND removed=0")
+	testing.expect_value(t,membership,i64(1))
+	migrated, err := run_migrations(&f.conn)
+	if !testing.expect(t,migrated,err.message) do return
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs WHERE task_id='task_0000' AND directory_id='dir_a' AND bucket=4 AND base_source=0"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE task='task_0000' AND removed=0"),membership)
+	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
+	testing.expect(t,exec(&f.conn,"DELETE FROM task_work_refs WHERE task_id='task_0000'"))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE task='task_0000' AND removed=1"),membership)
 }

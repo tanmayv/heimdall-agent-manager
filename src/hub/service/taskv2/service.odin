@@ -29,6 +29,7 @@ Service :: struct {
 	// Unset keeps the catalog v1 legacy notices enabled during dual-run.
 	legacy_event_notices: Maybe(bool),
 	repo:                ^iface.Taskchain_Repository,
+	work_delivery:       ^iface.Work_Delivery_Repository,
 	question_content:    ^iface.Content_Repository,
 	agents:              ^iface.Agent_Repository,
 	bridges:             ^iface.Bridge_Repository,
@@ -845,6 +846,7 @@ refold_task :: proc(svc: ^Service, u: ^Uow, task: domain.Task, tasks: []domain.T
 	}
 	// Merge applicability is fixed at Done, before any later directory change.
 	if saved.state == .Done && task.state != .Done {
+		if derr := work_checkpoint(svc, saved.owner_user_id, saved.task_id, "", "done", ""); derr.code != .None do return task, view, false, derr
 		if serr := record_merge_snapshot(svc, saved); serr.code != .None do return task, view, false, serr
 	}
 	// Column-backed alerts: ready_unclaimed (ready_since) and blocked-on-human

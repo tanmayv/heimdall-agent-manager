@@ -31,7 +31,8 @@ Work_Observation :: struct {
 }
 
 Work_Registration :: struct {
-	directory_id, branch, base_sha: string,
+	directory_id, branch, base_sha, path, base_source, destination_ref: string,
+	repo: Work_Repo_Identity,
 }
 
 Work_Rollup :: struct {
@@ -39,7 +40,7 @@ Work_Rollup :: struct {
 }
 
 Work_Read_Ref :: struct {
-	branch, base_sha, head_sha, bucket, cause, device, bridge_id, directory_id, destination_ref, provider: string,
+	branch, base_sha, base_source, head_sha, bucket, cause, device, bridge_id, directory_id, destination_ref, provider: string,
 	clone_id: i64,
 	landed_local, stale_base_possible, offline: bool,
 	reported_at, origin_sha, origin_fetched_at: string,
@@ -148,4 +149,10 @@ Work_Inventory_Request :: struct {
 	since: i64, // -1 means a full inventory, zero is a valid delta watermark
 	limit: int,
 	after: Work_Inventory_Key,
+}
+
+Work_Ref_Placement :: struct { path, branch, base_sha: string }
+Work_Checkpoint_Input :: struct {
+	owner, task, bridge, path, branch, head, stage: string,
+	at: i64,
 }

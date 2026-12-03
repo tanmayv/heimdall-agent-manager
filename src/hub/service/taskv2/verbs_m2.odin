@@ -111,7 +111,12 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, rerr
 	}
-	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted")
+	bridge := c.lease.bridge_id if c.lease.bridge_id != "" else c.inst.bridge_id
+	if derr := work_checkpoint(svc, c.task.owner_user_id, c.task.task_id, bridge, "submit", input.vcs_json); derr.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return {}, false, derr
+	}
+	task, rok, rerr := release_in_uow(svc, &u, c.lease, actor, EV_SUBMITTED, json_end(&p), "submitted", vcs=input.vcs_json)
 	// With no agent verdict preceding user approval, submission itself opens
 	// the durable review request. The review gate opens it after agent reviews
 	// when those are required.
@@ -230,7 +235,7 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 	json_int(&p, "attempt_no", i64(c.lease.attempt_no))
 	// The agent asked for a fresh context window: the only voluntary release
 	// that stops the holder.
-	task, rok, rerr := release_in_uow(svc, &u, c.lease, Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}, EV_HANDOFF, json_end(&p), "handoff", stop_holder = true)
+	task, rok, rerr := release_in_uow(svc, &u, c.lease, Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}, EV_HANDOFF, json_end(&p), "handoff", stop_holder = true, vcs=input.vcs_json)
 	if rok do rok, rerr = after_chain_change(svc, &u, c.task.chain_id, c.task.owner_user_id, .Lease_Released)
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr

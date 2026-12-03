@@ -13,4 +13,6 @@ Work_Delivery_Repository :: struct {
 	group_page: proc(ctx: rawptr, owner, key: string, q: domain.Work_Group_Query, page: domain.Work_Page_Request) -> (domain.Work_Group_Result, domain.Domain_Error),
 	inventory: proc(ctx: rawptr, owner, bridge: string, q: domain.Work_Inventory_Request) -> (domain.Work_Inventory, domain.Work_Inventory_Key, domain.Domain_Error),
 	register: proc(ctx: rawptr, owner, bridge, task: string, registration: domain.Work_Registration) -> domain.Domain_Error,
+	find_worktree: proc(ctx: rawptr, owner, task, bridge: string) -> (domain.Work_Ref_Placement, domain.Domain_Error),
+	checkpoint: proc(ctx: rawptr, input: domain.Work_Checkpoint_Input) -> domain.Domain_Error,
 }

@@ -147,3 +147,35 @@ test_wd_http_inventory_requires_bridge_and_fences_cursor :: proc(t: ^testing.T) 
 	xc_expect(t,unchanged,200)
 	testing.expect(t,strings.contains(unchanged.body,`"items":[]`))
 }
+
+@(test)
+test_wd_http_created_ref_requires_the_bridge_and_keeps_provenance :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	c:=xc_setup(t)
+	defer xc_close(c)
+	f:=c.wire
+	c.repos.work_delivery=sqlite.new_work_delivery_repository(&f.conn)
+	svc:=work_delivery.Service{uow_factory=&c.uow,reads=&c.repos.work_delivery}
+	f.th.work_delivery=&svc
+	bh:=Bridge_Handlers{bridges=&f.br_svc,work_delivery=&svc}
+	_, ok, err:=iface.taskchain_save_directory(&f.tc_repo,domain.Task_Chain_Directory{
+		directory_id="dir_wd",chain_id=f.chain_id,owner_user_id=f.owner,bridge_id=f.bridge_pin,path="/work",
+	})
+	if !testing.expect(t,ok,err.message) do return
+	_ = xc_task(t,c,"task_wd")
+	endpoint :: "/api/v1/bridges/work-delivery/register"
+	body :: `{"task_id":"task_wd","registration":{"directory_id":"dir_wd","branch":"heimdall/task_wd","base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base_source":"origin_fetched","destination_ref":"origin/main","repo":{"remote_url_norm":"https://example.org/repo","provider":"git"}}}`
+	req:=wire_cookie_request(f,"POST",endpoint,body)
+	xc_expect(t,work_delivery_created_handler(&bh,req),401)
+	req.headers=f.agent_headers[:1]
+	xc_expect(t,work_delivery_created_handler(&bh,req),200)
+	retry,_:=strings.replace_all(body,"origin_fetched","remote_tracking_fallback",context.temp_allocator)
+	req=wire_cookie_request(f,"POST",endpoint,retry)
+	req.headers=f.agent_headers[:1]
+	xc_expect(t,work_delivery_created_handler(&bh,req),200)
+	read:=work_delivery_task_handler(&f.th,wire_cookie_request(f,"GET","/api/v1/tasks/task_wd/delivery",""))
+	xc_expect(t,read,200)
+	testing.expect(t,strings.contains(read.body,`"base_source":"origin_fetched"`),read.body)
+	xc_expect(t,work_delivery_register_handler(&f.th,xc_native(c,"POST","/api/v1/tasks/task_wd/branch/register",
+		`{"directory_id":"dir_wd","branch":"untrusted","base_source":"origin_fetched"}`)),400)
+}
