@@ -29,6 +29,7 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
     stopped = 0;
     closed = 0;
     buffers: Float32Array[] = [];
+    starts: number[] = [];
     constructor() { contexts.push(this); }
     createGain() { return { connect() {}, disconnect() {} }; }
     createAnalyser() { return { connect() {}, disconnect() {} }; }
@@ -40,7 +41,7 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
       return { duration, getChannelData: () => channel };
     }
     createBufferSource() {
-      return { connect() {}, disconnect() {}, start: () => this.started++, stop: () => this.stopped++ };
+      return { connect() {}, disconnect() {}, start: (at: number) => { this.started++; this.starts.push(at); }, stop: () => this.stopped++ };
     }
     async resume() {}
     async close() { this.closed++; }
@@ -159,16 +160,33 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
       for (let i = 0; i < longPcm.length / 2; i++) longPcm.writeInt16LE(sample(i), 2 * i);
       await act(async () => requests[6].reply(6, longPcm.toString('base64')));
       await act(async () => requests[7].reply());
-      assert.equal(audio.started, 1, 'prefetch does not overlap playback');
-      await act(async () => { audio.currentTime = 15; t.mock.timers.tick(15_000); });
-      assert.equal(audio.started, 2);
-      await act(async () => { audio.currentTime = 25; t.mock.timers.tick(10_000); });
-      assert.equal(audio.started, 3, 'play both pieces before advancing to the next text offset');
-      assert.deepEqual(audio.buffers.map(buffer => buffer.length), [14 * 24_000, 9 * 24_000, 1]);
-      assert.ok(audio.buffers[0].every((value, i) => value === sample(i) / 32768));
-      assert.ok(audio.buffers[1].every((value, i) => value === sample(14 * 24_000 + i) / 32768));
-      assert.equal(audio.buffers[2][0], 256 / 32768);
-      await act(async () => { audio.currentTime = 26; t.mock.timers.tick(1000); });
+      const scheduledSamples = () => audio.buffers.reduce((n, buffer) => n + buffer.length, 0);
+      const advanceAudioTo = async (seconds: number) => {
+        while (audio.currentTime < seconds) {
+          await act(async () => { audio.currentTime++; t.mock.timers.tick(1000); });
+        }
+      };
+      // The shared output can split a clip into multiple Web Audio sources.
+      // The next synthesized clip must not enter that queue until this one drains.
+      assert.ok(scheduledSamples() > 0);
+      await advanceAudioTo(22);
+      assert.equal(scheduledSamples(), longPcm.length / 2, 'prefetch has not entered the audio queue');
+      assert.equal(button('one')?.getAttribute('aria-label'), 'Stop reading message');
+      await advanceAudioTo(26);
+      assert.equal(scheduledSamples(), longPcm.length / 2 + 1);
+      let index = 0;
+      for (const [i, buffer] of audio.buffers.entries()) {
+        if (i > 0) {
+          const priorEnd = audio.starts[i - 1] + audio.buffers[i - 1].length / 24_000;
+          assert.ok(audio.starts[i] >= priorEnd - 1e-9, 'scheduled audio sources do not overlap');
+        }
+        assert.ok(buffer.every(value => {
+          const expected = index < longPcm.length / 2 ? sample(index) : 256;
+          index++;
+          return value === expected / 32768;
+        }), 'both clips preserve exact sample order');
+      }
+      assert.equal(index, longPcm.length / 2 + 1);
       assert.equal(button('one')?.getAttribute('aria-label'), 'Read message aloud');
       assert.equal(audio.closed, 1);
     } finally {
@@ -179,7 +197,7 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
     mounted = false;
     assert.ok(requests[8].signal.aborted, 'unmount stops in-flight playback');
     await act(async () => requests.slice(3).forEach(request => request.reply()));
-    assert.equal(contexts.reduce((n, audio) => n + audio.started, 0), 4);
+    assert.equal(contexts.at(-1)?.started, 0, 'unmount prevents the late response from scheduling audio');
     assert.ok(contexts.every(audio => audio.closed === 1));
   } finally {
     if (mounted) await act(async () => root.unmount());
