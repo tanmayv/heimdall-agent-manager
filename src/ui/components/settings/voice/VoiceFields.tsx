@@ -1,5 +1,6 @@
 import type { ComponentProps, ReactNode, SelectHTMLAttributes } from 'react';
-import { Button, Checkbox, Icon, Text } from '@ui';
+import { useState } from 'react';
+import { Button, Checkbox, Icon, Input, Select, Text } from '@ui';
 
 export const voiceGrid = 'grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2';
 const voiceFocus = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus';
@@ -26,6 +27,34 @@ export function VoiceSelect({ children, className, ...props }: SelectHTMLAttribu
     </select>
     <Icon name="chevron-down" size="sm" className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted peer-disabled:opacity-[.45]" />
   </span>;
+}
+
+export function VoiceChoiceField({ label, value, options, onChange, required, debugId }: {
+  label: string; value: string; options: readonly string[]; onChange: (value: string) => void;
+  required?: boolean; debugId: string;
+}) {
+  const [custom, setCustom] = useState(false);
+  const manual = custom || options.length === 0 || (value !== '' && !options.includes(value));
+  return <div className="min-w-0 space-y-2">
+    {options.length > 0 && <>
+      <Text role="label" as="div">{label}</Text>
+      <Select width="full" mobileSheet aria-label={label} aria-required={required || undefined} data-debug-id={debugId + '-select'}
+        className="min-w-0 [&>button]:min-h-11 md:[&>button]:min-h-9"
+        value={manual ? 'custom' : value ? 'value:' + value : ''}
+        onChange={next => {
+          setCustom(next === 'custom');
+          if (next !== 'custom') onChange(next === '' ? '' : next.slice(6));
+        }}>
+        <option value="" disabled={required}>Choose {label.toLowerCase()}</option>
+        {options.map(option => <option key={option} value={'value:' + option}>{option}</option>)}
+        <option value="custom">Custom</option>
+      </Select>
+    </>}
+    {manual && <VoiceField label={options.length > 0 ? 'Custom ' + label.toLowerCase() : label}>
+      <Input width="full" value={value} onChange={onChange} onFocus={() => { if (options.length === 0) setCustom(true); }}
+        required={required} maxLength={512} data-debug-id={debugId} />
+    </VoiceField>}
+  </div>;
 }
 
 export function VoiceDisclosure({ children, ...props }: ComponentProps<'summary'>) {

@@ -126,7 +126,7 @@ export function VoiceSettings({ dismissEditorRef }: { dismissEditorRef?: RefObje
         </ul>}
     </Panel>
     {edit !== undefined && <VoiceProviderEditor key={edit?.id || 'new'} initial={edit} onPersisted={onPersisted}
-      onClose={closeEditor} onProbe={refreshTests} dismissEditorRef={dismissEditorRef} />}
+      onClose={closeEditor} dismissEditorRef={dismissEditorRef} />}
     <VoiceProfileEditor initial={profile} providers={providers} onSave={saved => {
       setProfile(saved);
       dispatch(invalidateVoiceCallProfile());

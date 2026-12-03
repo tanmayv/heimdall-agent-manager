@@ -88,7 +88,7 @@ result_error :: proc(status: int, err: httpc.Error) -> Speech_Error {
 	return ""
 }
 
-health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, models: []c.Voice_Test_Model, err: Speech_Error) {
+health :: proc(p: Provider, cancel: ^bool = nil, filter_kind := false) -> (status: int, models: []c.Voice_Test_Model, err: Speech_Error) {
 	req, re := provider_request(p, .GET, {"models"}, cancel)
 	if re != "" do return 0, nil, re
 	req.max_response_bytes = 1024*1024
@@ -125,35 +125,82 @@ health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, models: []c.Vo
 		if elevenlabs {
 			if capable, known := row["can_do_text_to_speech"].(json.Boolean); known && !bool(capable) do continue
 		}
-		id := voice_option_id(row["model_id"] if elevenlabs else row["id"])
+		if filter_kind && !model_matches_kind(row, p.config.kind) do continue
+		id := voice_safe_option_id(row["model_id"] if elevenlabs else row["id"], p.secrets)
 		if id == "" || seen_models[id] do continue
 		seen_models[id] = true
-		voices := make([dynamic]string, context.temp_allocator)
-		seen_voices := make(map[string]bool, context.temp_allocator)
+		voices: []string
 		if entries, listed := row["voices"].(json.Array); listed {
-			for entry in entries {
-				if voices_left == 0 || len(voices) == 128 do break
-				value := voice_option_id(entry)
-				if obj, is_voice := entry.(json.Object); is_voice {
-					value = voice_option_id(obj["id"])
-					if value == "" do value = voice_option_id(obj["name"])
-				}
-				if value == "" || seen_voices[value] do continue
-				seen_voices[value] = true
-				append(&voices, value)
-				voices_left -= 1
-			}
+			voices = voice_options(entries, p.secrets, min(128, voices_left))
+			voices_left -= len(voices)
 		}
-		append(&models_out, c.Voice_Test_Model{id, voices[:]})
+		append(&models_out, c.Voice_Test_Model{id, voices})
 		if len(models_out) == 64 do break
 	}
 	return meta.status, models_out[:], ""
 }
 
 @(private)
-voice_option_id :: proc(value: json.Value) -> string {
+model_matches_kind :: proc(row: json.Object, kind: string) -> bool {
+	for field in ([3]string{"task", "type", "kind"}) {
+		if tag, ok := row[field].(json.String); ok {
+			switch strings.to_lower(string(tag), context.temp_allocator) {
+			case "automatic-speech-recognition", "speech-to-text", "transcription", "asr", "stt": return kind == "stt"
+			case "text-to-speech", "speech-synthesis", "tts": return kind == "tts"
+			case "voice-activity-detection", "vad": return false
+			}
+		}
+	}
+	return true // No recognized capability, so keep the provider's choice.
+}
+
+@(private)
+voice_safe_option_id :: proc(value: json.Value, secrets: c.Voice_Secrets) -> string {
 	id, ok := value.(json.String)
-	return string(id) if ok && c.voice_field_clean(string(id), 512) else ""
+	if !ok || !c.voice_field_clean(string(id), 512) do return ""
+	// Never echo a credential even if an engine includes it in a listing.
+	if secrets.api_key != "" && strings.contains(string(id), secrets.api_key) do return ""
+	for h in secrets.secret_headers do if h.value != "" && strings.contains(string(id), h.value) do return ""
+	return string(id)
+}
+
+@(private)
+voice_options :: proc(entries: json.Array, secrets: c.Voice_Secrets, limit: int) -> []string {
+	out := make([dynamic]string, context.temp_allocator)
+	seen := make(map[string]bool, context.temp_allocator)
+	for entry in entries {
+		if len(out) >= limit do break
+		value := voice_safe_option_id(entry, secrets)
+		if obj, is_voice := entry.(json.Object); is_voice {
+			id := obj["id"] if obj["id"] != nil else obj["voice_id"]
+			if id == nil do id = obj["name"]
+			value = voice_safe_option_id(id, secrets)
+		}
+		if value == "" || seen[value] do continue
+		seen[value] = true
+		append(&out, value)
+	}
+	return out[:]
+}
+
+@(private)
+discover_voices :: proc(p: Provider, timeout_ms: int) -> []string {
+	suffix := []string{"audio", "speech", "voices"}
+	if p.config.protocol == "elevenlabs-stream-input" do suffix = []string{"voices"}
+	req, re := provider_request(p, .GET, suffix, nil)
+	if re != "" do return nil
+	req.max_response_bytes = 1024*1024
+	req.timeout_ms = timeout_ms
+	req.connect_timeout_ms = min(req.connect_timeout_ms, timeout_ms)
+	listing: json.Value
+	meta, err := httpc.send_json(req, &listing, context.temp_allocator)
+	if result_error(meta.status, err) != "" do return nil // Optional endpoint.
+	if rows, ok := listing.(json.Array); ok do return voice_options(rows, p.secrets, 256)
+	if obj, ok := listing.(json.Object); ok {
+		if rows, listed := obj["voices"].(json.Array); listed do return voice_options(rows, p.secrets, 256)
+		if rows, listed := obj["data"].(json.Array); listed do return voice_options(rows, p.secrets, 256)
+	}
+	return nil
 }
 
 // Batch STT collects a single utterance. Callers own the input buffer and

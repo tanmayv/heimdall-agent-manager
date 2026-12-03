@@ -11,6 +11,11 @@ import { voiceFixtureBoot, voiceFixtureBridge, voiceFixtureProfile, voiceFixture
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://fixture.test/' });
 const actualFetch = globalThis.fetch;
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true });
+Object.defineProperty(dom.window, 'matchMedia', { value: () => ({
+  matches: false, addEventListener() {}, removeEventListener() {},
+}) });
+dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+Object.assign(globalThis, { CSS: { escape: (id: string) => id.replace(/[^\w-]/g, char => '\\' + char) } });
 after(() => dom.window.close());
 
 const { createRoot } = await import('react-dom/client');
@@ -70,7 +75,13 @@ async function setup(t: import('node:test').TestContext, seed = false, probeCall
     assert.ok(request, method + ' ' + path + ' did not run. ' + rootEl.textContent);
     return JSON.parse(request.body);
   };
-  return { ...fixture, keyring, control, click, fill, content, expectSave };
+  async function choose(id: string, label: string) {
+    await click(id);
+    const option = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).find(item => item.textContent === label);
+    assert.ok(option, 'missing option ' + label);
+    await act(async () => option.click());
+  }
+  return { ...fixture, keyring, control, click, fill, content, expectSave, choose };
 }
 
 const uiTest = (name: string, run: (t: import('node:test').TestContext) => Promise<void>) => test(name, { timeout: 5000 }, run);
@@ -95,7 +106,25 @@ uiTest('create and edit a Ninjy app without losing its environment or using a TC
   assert.deepEqual(ui.expectSave('PUT', '/voice/providers/vp_added_1').location, { kind: 'app', app_id: 'app_speech', env: 'prod', service: 'speech' });
 });
 
-uiTest('create and edit a bridge address, warn on HTTP, and keep free text beside discovered models and voices', async t => {
+uiTest('bind draft app credentials to the resolved app run without saving', async t => {
+  const ui = await setup(t);
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-location-app', 'app_speech');
+  await ui.fill('voice-location-service', 'speech');
+  await ui.fill('voice-provider-auth-style', 'bearer');
+  await ui.fill('voice-provider-api-key', 'fixture-app-key');
+
+  await act(async () => ui.whenRequest('POST', '/api/v1/voice/discovery'));
+  const draft = ui.expectSave('POST', '/voice/discovery');
+  assert.equal(ui.requests.some(r => r.path === '/api/v1/voice/providers' && r.method === 'POST'), false);
+  const operation = JSON.parse(await decryptVaultText(draft.sealed, ui.keyring));
+  const binding = 'apprun_fixture\n3\n' + draft.config_json;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(binding));
+  assert.equal(operation.version, Buffer.from(digest).toString('hex'));
+  assert.equal(operation.body.api_key, 'fixture-app-key');
+});
+
+uiTest('discover draft TTS choices without saving, select a model and voice, and keep a custom voice on edit', async t => {
   const ui = await setup(t);
   await ui.click('voice-provider-add');
   await ui.fill('voice-provider-name', 'Bridge speech');
@@ -104,19 +133,32 @@ uiTest('create and edit a bridge address, warn on HTTP, and keep free text besid
   await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
   await ui.fill('voice-location-port', '8770');
   assert.match(ui.content('voice-provider-warnings'), /Plain HTTP/);
+  await act(async () => ui.whenRequest('POST', '/api/v1/voice/discovery'));
+  assert.equal(ui.expectSave('POST', '/voice/discovery').provider_id, undefined);
+  assert.equal(ui.requests.filter(r => r.path === '/api/v1/voice/providers' && r.method === 'POST').length, 0);
+  await ui.choose('voice-provider-model-select', 'fixture-kokoro');
+  await ui.choose('voice-provider-voice-select', 'hf_alpha');
   await ui.click('voice-provider-save');
   assert.deepEqual(ui.expectSave('POST', '/voice/providers').location, { kind: 'bridge', bridge_id: voiceFixtureBridge, host: '127.0.0.1', scheme: 'http', port: 8770 });
   await ui.click('voice-provider-edit-vp_added_1');
   assert.equal(ui.control('voice-location-port').value, '8770');
-  await ui.click('voice-model-discover');
-  assert.ok(ui.control('voice-provider-model').list?.querySelector('option[value="fixture-kokoro"]'));
-  await ui.fill('voice-provider-model', 'fixture-kokoro');
-  assert.ok(ui.control('voice-provider-voice').list?.querySelector('option[value="hf_alpha"]'));
+  await act(async () => ui.whenRequest('POST', '/api/v1/voice/discovery', 2));
+  await ui.choose('voice-provider-voice-select', 'Custom');
   await ui.fill('voice-provider-voice', 'a-manual-voice');
   await ui.fill('voice-location-host', 'speech.lan');
   await ui.fill('voice-location-scheme', 'https');
   await ui.click('voice-provider-tls-verify');
   assert.match(ui.content('voice-provider-warnings'), /TLS verification is off/);
+  ui.failNextDiscovery();
+  await act(async () => ui.whenRequest('POST', '/api/v1/voice/discovery', 3));
+  const draft = ui.expectSave('POST', '/voice/discovery');
+  assert.equal(draft.provider_id, 'vp_added_1');
+  assert.equal(JSON.parse(draft.config_json).location.host, 'speech.lan');
+  assert.match(ui.content('voice-provider-editor'), /Couldn’t load choices/);
+  assert.equal(ui.control('voice-provider-voice').value, 'a-manual-voice');
+  await ui.click('voice-model-discover');
+  await act(async () => ui.whenRequest('POST', '/api/v1/voice/discovery', 4));
+  assert.doesNotMatch(ui.content('voice-provider-editor'), /Couldn’t load choices/);
   await ui.click('voice-provider-save');
   const body = ui.expectSave('PUT', '/voice/providers/vp_added_1');
   assert.equal(body.voice, 'a-manual-voice');
@@ -144,6 +186,18 @@ uiTest('create and edit a custom URL with ciphertext-only credentials, preservin
   await ui.click('voice-header-add');
   await ui.fill('voice-header-1-name', 'X-Region');
   await ui.fill('voice-header-1-value', 'local');
+  await act(async () => ui.whenRequest('POST', '/api/v1/voice/discovery'));
+  const draft = ui.expectSave('POST', '/voice/discovery');
+  assert.ok(!JSON.stringify(draft).includes(key) && !JSON.stringify(draft).includes(secret));
+  assert.equal(ui.requests.filter(r => r.path === '/api/v1/voice/providers' && r.method === 'POST').length, 0);
+  const probe = JSON.parse(await decryptVaultText(draft.sealed, ui.keyring));
+  assert.equal(probe.provider_id, 'voice_discovery');
+  assert.equal(probe.bridge_id, voiceFixtureBridge);
+  assert.equal(probe.boot_id, voiceFixtureBoot);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('\n0\n' + draft.config_json));
+  assert.equal(probe.version, Buffer.from(digest).toString('hex'));
+  assert.deepEqual(probe.body, { api_key: key, secret_headers: [{ name: 'X-Speech-Token', value: secret }] });
+
   await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
   const body = ui.expectSave('POST', '/voice/providers');
   assert.deepEqual(body.location, { kind: 'url', url: 'https://voice.example.test', run_from_bridge_id: voiceFixtureBridge, allow_plain_http: false });

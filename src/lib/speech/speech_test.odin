@@ -182,6 +182,44 @@ test_speech_auto_lock_pinned_and_voice_fallback :: proc(t: ^testing.T) {
 	testing.expect_value(t, language_voice(voices, "ja", "default"), "default")
 }
 
+
+@(test)
+test_speech_discovery_filters_speaches_tasks_without_guessing_untagged_models :: proc(t: ^testing.T) {
+	listing :: `{"data":[{"id":"whisper","task":"automatic-speech-recognition"},{"id":"kokoro","task":"text-to-speech","voices":[{"id":"af_heart"},"echo-fixture-key","echo-private-header"]},{"id":"silero","task":"voice-activity-detection"},{"id":"untagged","voices":["generic"]},{"id":"echo-fixture-key"}]}`
+	for kind in ([2]string{"stt", "tts"}) {
+		engine: fake.Engine
+		if !testing.expect(t, fake.start(&engine, listing)) do return
+		defer fake.destroy(&engine)
+		p := test_provider(&engine, "openai-transcriptions" if kind == "stt" else "openai-speech")
+		p.config.kind = kind
+		p.config.auth_style = "bearer"
+		p.secrets = {api_key = "fixture-key", secret_headers = {{"X-Private", "private-header"}}}
+		result := run_provider_test(p, {op = "discover"})
+		if testing.expect(t, result.ok) && testing.expect_value(t, len(result.models), 2) {
+			testing.expect_value(t, result.models[0].id, "whisper" if kind == "stt" else "kokoro")
+			testing.expect_value(t, result.models[1].id, "untagged")
+			if kind == "tts" && testing.expect_value(t, len(result.models[0].voices), 1) {
+				testing.expect_value(t, result.models[0].voices[0], "af_heart")
+			}
+		}
+	}
+}
+
+@(test)
+test_speech_discovery_reads_optional_voice_endpoint_without_error_on_404 :: proc(t: ^testing.T) {
+	for exists in ([2]bool{true, false}) {
+		engine: fake.Engine
+		if !testing.expect(t, fake.start(&engine, `{"voices":[{"voice_id":"af_heart"},"af_heart"]}`, status = 200 if exists else 404)) do return
+		defer fake.destroy(&engine)
+		p := test_provider(&engine, "openai-speech")
+		p.config.base_path = "/v1"
+		voices := discover_voices(p, 1000)
+		if testing.expect_value(t, len(voices), 1 if exists else 0) && exists do testing.expect_value(t, voices[0], "af_heart")
+		fake.stop(&engine)
+		testing.expect(t, strings.has_prefix(engine.request, "GET /v1/audio/speech/voices "))
+	}
+}
+
 @(test)
 test_speech_health_probe_uses_configured_base_and_sealed_headers :: proc(t: ^testing.T) {
 	engine: fake.Engine

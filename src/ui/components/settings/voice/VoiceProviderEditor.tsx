@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type RefObject } from 'react';
-import { Input, Panel, Text, Textarea } from '@ui';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { Icon, Input, Panel, Text, Textarea } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
-import { voiceApi, voiceProtocols, type VoiceConfig, type VoiceKind, type VoiceModel, type VoiceProvider, type VoiceProtocol } from '../../../api/voice';
-import { VoiceButton, VoiceCheckbox, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
+import { voiceApi, voiceProtocols, type VoiceConfig, type VoiceKind, type VoiceProvider, type VoiceProtocol } from '../../../api/voice';
+import { VoiceButton, VoiceCheckbox, VoiceChoiceField, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
 import { VoiceLocationEditor } from './VoiceLocationEditor';
+import { useVoiceChoices } from './useVoiceChoices';
 import { configWarnings, defaultConfig, prepareProvider, requiresSecret, type HeaderRow } from './voiceForm';
 
 const protocolNames: Record<VoiceProtocol, string> = {
@@ -17,9 +18,9 @@ const protocolNames: Record<VoiceProtocol, string> = {
 
 const toRows = (provider: VoiceProvider | null) => (provider?.config.headers ?? []).map((header, rowId) => ({ ...header, rowId }));
 
-export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, dismissEditorRef }: {
+export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEditorRef }: {
   initial: VoiceProvider | null; onPersisted: (provider: VoiceProvider, complete: boolean) => void;
-  onClose: () => void; onProbe: () => void;
+  onClose: () => void;
   dismissEditorRef?: RefObject<(() => boolean) | null>;
 }) {
   const [provider, setProvider] = useState(initial);
@@ -29,16 +30,12 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
   const [replace, setReplace] = useState(false);
   const [apiKey, setApiKey] = useState('');
   const [issue, setIssue] = useState('');
-  const [status, setStatus] = useState('');
-  const [operation, setOperation] = useState<'save' | 'discover'>();
-  const busy = operation !== undefined;
+  const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const [models, setModels] = useState<VoiceModel[]>([]);
   const [targetBridge, setTargetBridge] = useState('');
   const nameRef = useRef<HTMLInputElement>(null);
   useEffect(() => { nameRef.current?.focus(); }, []);
-  const modelList = useId();
-  const voiceList = useId();
+  const choices = useVoiceChoices(config, rows, apiKey, replace, provider);
   const stored = Boolean(provider?.secret_version);
   // Provider metadata can already be saved while the sealed credential write is still pending.
   const credentialsEdited = replace || apiKey !== '' ||
@@ -66,7 +63,7 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
     return () => { dismissEditorRef.current = null; };
   }, [dismiss, dismissEditorRef]);
 
-  function changed() { setDirty(true); setStatus(''); }
+  function changed() { setDirty(true); }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -76,7 +73,6 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
     );
     if (invalid) {
       const label = invalid.labels?.[0]?.querySelector('span')?.textContent;
-      setStatus('');
       setIssue(label ? label + '. ' + invalid.validationMessage : invalid.validationMessage);
       const details = invalid.closest('details');
       if (details) details.open = true;
@@ -99,9 +95,8 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
     changed();
   }
   async function save() {
-    setOperation('save');
+    setBusy(true);
     setIssue('');
-    setStatus('');
     let savedConfig: VoiceProvider | undefined;
     let savingCredentials = false;
     try {
@@ -126,26 +121,12 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
       const prefix = savedConfig ? 'Configuration was saved, but credentials were not stored. '
         : savingCredentials ? 'Couldn’t save credentials. ' : 'Couldn’t save provider. ';
       setIssue(prefix + apiErrorText(error));
-    } finally { setOperation(undefined); }
-  }
-  async function discover() {
-    if (!provider) return;
-    setOperation('discover');
-    setModels([]);
-    setIssue('');
-    setStatus('');
-    try {
-      const result = await voiceApi.test(provider.id, { op: 'health' });
-      if (!result.ok) throw new Error(result.error || 'Connection check failed.');
-      setModels(result.models ?? []);
-      setStatus(result.models?.length ? 'Choose a model or enter your own.' : 'No choices were advertised. Enter a model or voice manually.');
-    } catch (error) {
-      setIssue('Couldn’t load model choices. ' + apiErrorText(error));
-    } finally { setOperation(undefined); onProbe(); }
+    } finally { setBusy(false); }
   }
 
   const elevenLabs = config.protocol === 'elevenlabs-stream-input';
-  const voices = models.find(model => model.id === config.model)?.voices ?? [];
+  const selectedModel = config.model || (choices.models.length === 1 ? choices.models[0].id : '');
+  const voices = choices.models.find(model => model.id === selectedModel)?.voices ?? choices.voices;
   const warnings = configWarnings(config);
   return <Panel className="min-w-0 space-y-3" data-debug-id="voice-provider-editor">
     <div className="flex flex-wrap items-start justify-between gap-2">
@@ -164,7 +145,6 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
           <VoiceField label="Protocol"><VoiceSelect value={config.protocol} data-debug-id="voice-provider-protocol"
             onChange={e => {
               const protocol = e.target.value as VoiceProtocol;
-              setModels([]);
               if (protocol === 'elevenlabs-stream-input' || protocol === 'elevenlabs-speech-to-text') {
                 setApiKey('');
                 const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
@@ -181,14 +161,14 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
             {voiceProtocols[config.kind].map(protocol => <option key={protocol} value={protocol}>{protocolNames[protocol]}</option>)}
           </VoiceSelect></VoiceField>
         </div>
-        <VoiceLocationEditor value={config.location} onChange={location => { setModels([]); edit({ location }); }} />
+        <VoiceLocationEditor value={config.location} onChange={location => edit({ location })} />
         {warnings.length > 0 && <ul className="rounded-[var(--radius-lg)] border border-warning-soft bg-warning-soft p-3 text-body-sm text-warning" data-debug-id="voice-provider-warnings">
           {warnings.map(({ label, description }) => <li key={label}>{description}</li>)}
         </ul>}
         <div className="space-y-3 border-t border-subtle pt-3">
           <Text as="h4" role="heading">Connection</Text>
           <div className={voiceGrid}>
-            <VoiceField label="Base path"><Input width="full" value={config.base_path} onChange={base_path => { setModels([]); edit({ base_path }); }}
+            <VoiceField label="Base path"><Input width="full" value={config.base_path} onChange={base_path => edit({ base_path })}
               placeholder="/v1" data-debug-id="voice-provider-base-path" /></VoiceField>
             <VoiceField label="Authentication"><VoiceSelect value={config.auth_style} data-debug-id="voice-provider-auth-style"
               onChange={e => edit({ auth_style: e.target.value as VoiceConfig['auth_style'] })}>
@@ -263,19 +243,17 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
         <div className="space-y-3 border-t border-subtle pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Text as="h4" role="heading">Model and audio</Text>
-            <VoiceButton size="sm" disabled={!provider || hasChanges}
-              onClick={() => void discover()} data-debug-id="voice-model-discover">Load choices</VoiceButton>
+            <VoiceButton size="sm" disabled={!choices.ready} onClick={choices.refresh}
+              data-debug-id="voice-model-discover"><Icon name="refresh" size="sm" />Refresh choices</VoiceButton>
           </div>
-          {!provider || hasChanges ? <Text role="body-sm" tone="muted">Save the connection to load provider choices, or enter values manually.</Text> : null}
+          {choices.issue ? <VoiceIssue>{choices.issue}</VoiceIssue> :
+            <Text role="body-sm" tone="muted" aria-live="polite">{choices.status}</Text>}
           <div className={voiceGrid}>
-            <VoiceField label="Model"><Input width="full" value={config.model} onChange={model => edit({ model })}
-              list={models.length ? modelList : undefined} data-debug-id="voice-provider-model" /></VoiceField>
-            <datalist id={modelList}>{models.map(item => <option key={item.id} value={item.id} />)}</datalist>
-            {config.kind === 'tts' && <VoiceField label={elevenLabs ? 'Default voice ID (optional)' : 'Voice'}>
-              <Input width="full" value={config.voice} onChange={voice => edit({ voice })}
-                list={voices.length ? voiceList : undefined} data-debug-id="voice-provider-voice" />
-            </VoiceField>}
-            <datalist id={voiceList}>{voices.map(voice => <option key={voice} value={voice} />)}</datalist>
+            <VoiceChoiceField label="Model" value={config.model} onChange={model => edit({ model })}
+              options={choices.models.map(model => model.id)} debugId="voice-provider-model" />
+            {config.kind === 'tts' && <VoiceChoiceField label={elevenLabs ? 'Default voice ID (optional)' : 'Voice'}
+              value={config.voice} onChange={voice => edit({ voice })}
+              options={voices} debugId="voice-provider-voice" />}
             <VoiceField label="Language (optional)"><Input width="full" value={config.language} placeholder="auto, en, hi"
               onChange={language => edit({ language })} data-debug-id="voice-provider-language" /></VoiceField>
             <VoiceField label="Speed"><Input type="number" width="full" required min={0.25} max={4} step="any" value={String(config.speed)}
@@ -293,7 +271,6 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
           </details>
         </div>
         {issue && <VoiceIssue>{issue}</VoiceIssue>}
-        {status && <p role="status" className="break-words text-body-sm text-muted">{status}</p>}
         <VoiceButton type="submit" variant="primary" loading={operation === 'save'} data-debug-id="voice-provider-save">
           {operation === 'save' ? 'Saving provider…' : 'Save provider'}
         </VoiceButton>

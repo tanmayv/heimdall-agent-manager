@@ -14,6 +14,12 @@ test_input_valid :: proc(input: c.Voice_Test_Input) -> bool {
 	return false
 }
 
+// "discover" is bridge-internal, not an operation on the saved test route.
+bridge_test_input_valid :: proc(command: c.Voice_Test_Command) -> bool {
+	if command.op == "discover" do return command.audio_b64 == "" && command.text == ""
+	return test_input_valid({command.op, command.audio_b64, command.text})
+}
+
 test_clip :: proc(encoded: string) -> ([]byte, bool) {
 	if encoded == "" || len(encoded) > c.VOICE_TEST_MAX_AUDIO_B64 do return nil, false
 	audio, err := base64.decode(encoded, allocator = context.temp_allocator)
@@ -29,14 +35,21 @@ run_provider_test :: proc(p: Provider, command: c.Voice_Test_Command) -> c.Voice
 	res := c.Voice_Test_Result{type = "voice_test_result", command_id = command.command_id, playback = command.playback,
 		metrics = make(map[string]f64, context.temp_allocator)}
 	defer res.metrics["elapsed_ms"] = time.duration_milliseconds(time.tick_since(start))
-	if !test_input_valid({command.op, command.audio_b64, command.text}) {
+	if !bridge_test_input_valid(command) {
 		res.error = "voice_bad_request"
 		return res
 	}
 	switch command.op {
-	case "health":
-		status, models, err := health(p)
+	case "health", "discover":
+		start := time.tick_now()
+		status, models, err := health(p, filter_kind = command.op == "discover")
 		res.models = models
+		if command.op == "discover" && err == "" && p.config.kind == "tts" {
+			need_fallback := len(models) == 0
+			for model in models do need_fallback = need_fallback || len(model.voices) == 0
+			left := min(2000, p.config.request_timeout_ms - int(time.tick_since(start)/time.Millisecond))
+			if need_fallback && left > 0 do res.voices = discover_voices(p, left)
+		}
 		res.error = string(err)
 		if status > 0 do res.metrics["http_status"] = f64(status)
 	case "stt":
