@@ -132,6 +132,38 @@ try {
   await shared.close();
   console.log('Two same-user tabs played one shared arrival, stopped it on remote speech, and neither played while either tab was speaking.');
 
+  // With either coordination API missing, each renderer can receive its own
+  // socket delivery. Focusing the second tab before its delayed copy must
+  // still stay silent, including when the first tab is in a live reply.
+  for (const missing of ['locks', 'BroadcastChannel']) {
+    const legacy = await browser.newContext();
+    await legacy.addInitScript((api) => {
+      Object.defineProperty(api === 'locks' ? navigator : window, api, { value: undefined });
+    }, missing);
+    const legacyTabs = await Promise.all([legacy.newPage(), legacy.newPage()]);
+    await Promise.all(legacyTabs.map(openFixture));
+    const duplicate = {
+      type: 'chat_event', event: 'message_created', created: true,
+      direction: 'agent_to_user', message_id: 'msg_delayed_duplicate',
+    };
+    for (const [index, page] of legacyTabs.entries()) {
+      await page.bringToFront();
+      await page.waitForFunction(() => document.hasFocus());
+      await page.getByRole('button', { name: 'Preview sound for message sent' }).click();
+      await page.waitForFunction(() => window.soundStarts.length === 1);
+      if (index === 0) {
+        await page.evaluate(() => window.soundFixtureCue('sent:local'));
+        await page.waitForFunction(() => window.soundStarts.length === 2);
+      }
+      assert.deepEqual(await page.evaluate(payload => window.soundFixtureReceive(payload), duplicate), [false],
+        `automatic arrival must be silent with no ${missing}, even while focused`);
+      assert.equal(await page.evaluate(() => window.soundStarts.length), index === 0 ? 2 : 1);
+      if (index === 0) await page.evaluate(() => window.soundFixtureSpeaking(true));
+    }
+    await legacy.close();
+  }
+  console.log('Missing either coordination API kept delayed duplicates silent across a focus switch. Manual previews and local sends still played.');
+
 } finally {
   await browser?.close();
   await server.close();

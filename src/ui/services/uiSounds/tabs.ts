@@ -115,13 +115,10 @@ export function clearUiSoundTabs() {
 }
 
 export function playUiSoundArrival(arrival: Arrival, prefs: UiSoundPreferences): Promise<boolean> {
-  if (tabs) return tabs.arrive(arrival, prefs);
-  // Older renderers without coordination should not sound in background tabs.
-  if (typeof document !== 'undefined' && document.hasFocus() && uiSoundUnlocked()) {
-    uiSoundPlayer.cue(arrival, prefs);
-    return Promise.resolve(true);
-  }
-  return Promise.resolve(false);
+  // Focus can move between duplicate deliveries and cannot detect a spoken
+  // reply in another window. Keep automatic arrivals silent when we cannot
+  // coordinate. Explicit previews and sends don't use this path.
+  return tabs?.arrive(arrival, prefs) ?? Promise.resolve(false);
 }
 
 export function setUiSoundCallSpeaking(speaking: boolean): Promise<void> {
