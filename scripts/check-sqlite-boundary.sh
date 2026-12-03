@@ -58,13 +58,21 @@ check_repository_lock_order() (
 		}
 		return out
 	}
-	function finish(    guard, lock_at) {
+	function finish(    enter, guard, lock_at, message) {
 		if (!name || !match(body, /(^|[^[:alnum:]_])(sync[[:space:]]*\.[[:space:]]*(mutex_lock|mutex_try_lock|lock|try_lock)|dbt[[:space:]]*\.[[:space:]]*timed_lock)[[:space:]]*\(/)) return
 		lock_at = RSTART
-		if (!match(body, /(^|[^[:alnum:]_])tx_repository_enter[[:space:]]*\(/)) return
+		enter = "(^|[^[:alnum:]_])tx_repository_enter[[:space:]]*\\("
+		if (!match(body, enter)) return
 		guard = substr(body, RSTART + RLENGTH)
-		if (RSTART < lock_at && guard ~ /^[[:space:]]*\.Write[[:space:]]*[,)]/) return
-		printf "%s:%d: %s must call tx_repository_enter(.Write) before locking a repository mutex\n", file, start, name > "/dev/stderr"
+		# Textual order cannot tell which scope is active across branches.
+		if (guard ~ enter) {
+			message = "must use a single tx_repository_enter(.Write) scope when locking a repository mutex"
+		} else if (RSTART >= lock_at || guard !~ /^[[:space:]]*\.Write[[:space:]]*[,)]/) {
+			message = "must call tx_repository_enter(.Write) before locking a repository mutex"
+		} else {
+			return
+		}
+		printf "%s:%d: %s %s\n", file, start, name, message > "/dev/stderr"
 		bad = 1
 	}
 	FNR == 1 {
@@ -153,7 +161,20 @@ wrong_order :: proc() {
 }
 EOF
 	expect_violation "$fixture" 'gate acquired after repository mutex'
-	printf 'check-sqlite-boundary: all 4 raw bypasses and 5 lock-order violations detected\n'
+	cat > "$probe" <<'EOF'
+branch_writer :: proc(skip: bool) {
+	if skip {
+		guard := tx_repository_enter(.Write)
+		defer tx_repository_leave(guard)
+		return
+	}
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	sync.mutex_lock(&impl.mutex)
+}
+EOF
+	expect_violation "$fixture" 'automatic scope after a returning .Write branch'
+	printf 'check-sqlite-boundary: all 4 raw bypasses and 6 lock-order violations detected\n'
 else
 	check_all "${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 	printf 'check-sqlite-boundary: OK\n'
