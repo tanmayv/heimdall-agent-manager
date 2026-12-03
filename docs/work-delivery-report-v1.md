@@ -12,7 +12,7 @@ that bridge. A clone used by several chain directories reports once per
 directory. The Hub checks that every reported task belongs to that directory's
 chain and that the directory is assigned to the authenticated bridge. One
 invalid row rejects the entire report. An accepted report returns HTTP 200
-with `{"accepted":true}`; retry an unacknowledged report before sending the
+with `{"accepted":true}` as the API envelope’s `data`; retry an unacknowledged report before sending the
 next one for this directory.
 
 ```json
@@ -80,3 +80,11 @@ next one for this directory.
 
 WD-3 wires lifecycle checkpoint and branch-creation calls. WD-4 consumes
 integration-needed events. WD-5 consumes Delivery reads and bridge diagnostics.
+
+## Manual registration
+
+An authenticated agent may run `ham-ctl task branch register <task-id>
+--directory-id <id> --branch <ref> [--base-sha <sha>]`. The directory must
+already have a clone identity from a bridge report. Registration records a
+pointer with an unknown bucket until the bridge observes the branch. It
+does not run Git or change the workflow state.

@@ -1,5 +1,7 @@
 package http
 
+import work_delivery "odin_test:hub/service/work_delivery"
+
 import "base:runtime"
 
 import "core:crypto"
@@ -45,6 +47,7 @@ import metrics "odin_test:lib/metrics"
 import bots "odin_test:hub/service/bots"
 
 Bridge_Handlers :: struct {
+	work_delivery: ^work_delivery.Service,
 	frame_budget, tunnel_budget: ^budget.Resource,
 	secure_forms: Secure_Form_Routing,
 	streams: stream_svc.Registry,

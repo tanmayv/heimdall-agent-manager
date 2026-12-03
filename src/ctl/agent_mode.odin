@@ -553,6 +553,16 @@ ctl_v2_task :: proc(endpoint, token: string, tokens, args: []string) {
 		tid := pos(tokens, 1)
 		if tid == "" { print_agent_help([]string{"task"}); return }
 		ctl_v2_task_action(endpoint, token, tid, args, "recheck", ctl_empty_object_body())
+	case "branch":
+		tid := pos(tokens, 2)
+		directory := option_value(args,"--directory-id","")
+		branch := option_value(args,"--branch","")
+		if pos(tokens,1)!="register" || tid=="" || directory=="" || branch=="" {
+			ctl_print_error_exit("usage: ham-ctl task branch register <task-id> --directory-id <id> --branch <ref> [--base-sha <sha>]")
+		}
+		body := json_object(json_kv("directory_id",directory),json_kv("branch",branch),json_kv("base_sha",option_value(args,"--base-sha","")))
+		params := ctl_agent_rest_params_or_exit({method=.POST,path=ctl_api("tasks",tid,"branch","register"),body=httpc.json_body(body)})
+		ctl_agent_call_task(endpoint,token,"agent.rest.request",params,args)
 	case "fetch":
 		ctl_v2_task_fetch(endpoint, token, tokens, args)
 	case "readiness":
@@ -2068,6 +2078,7 @@ print_help_overview :: proc() {
 	fmt.println("  bridge      Discover bridges + their providers (Hub-registered and configured)")
 	fmt.println("  agents      Durable identities, templates, and runtime instances")
 	fmt.println("  task-chain  Your task chains")
+	fmt.println("  task branch register <task-id> --directory-id <id> --branch <ref> [--base-sha <sha>]")
 	fmt.println("  task        Tasks within a chain (one command per action)")
 	fmt.println("  workflow    Workflow chains: templates, define, run, status, output, retry, cancel")
 	fmt.println("  channel     Read and answer Telegram and WhatsApp messages (bot only)")

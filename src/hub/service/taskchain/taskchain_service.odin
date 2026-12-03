@@ -1,5 +1,7 @@
 package taskchain
 
+import work_delivery "odin_test:hub/service/work_delivery"
+
 import provider_service "odin_test:hub/service/provider"
 import fleet_settings "odin_test:hub/service/fleet_settings"
 
@@ -1868,6 +1870,7 @@ Add_Directory_Input :: struct {
 	bridge_id:     string,
 	vcs_kind:      string,
 	vcs_info_json: string,
+	destination_ref: string,
 }
 
 Update_Directory_Input :: struct {
@@ -1922,6 +1925,10 @@ add_chain_directory :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Co
 		if err = project.validate_workspace_path((service.agent_service.bridges if service.agent_service != nil else nil), service.bridge_command_sink, service.ids, chain.owner_user_id, bridge_id, trimmed_path, strings.trim_space(input.vcs_kind)); err.code != .None do return {}, false, err
 	} else if err = validate_task_bridge(service, chain.owner_user_id, bridge_id); err.code != .None do return {}, false, err
 
+	destination := strings.trim_space(input.destination_ref)
+	if destination!="" && !work_delivery.valid_text(destination,255) {
+		return {},false,domain.domain_error(.Validation_Failed,"invalid destination ref")
+	}
 	now := platform.clock_now(service.clock)
 	dir_id := platform.generate_id(service.ids, "dir_")
 	vcs_json := input.vcs_info_json
@@ -1937,6 +1944,7 @@ add_chain_directory :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Co
 		bridge_id     = bridge_id,
 		vcs_kind      = strings.trim_space(input.vcs_kind),
 		vcs_info_json = vcs_json,
+		destination_ref = destination,
 		created_at    = now,
 		updated_at    = now,
 	}
