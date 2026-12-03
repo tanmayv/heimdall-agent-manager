@@ -819,7 +819,10 @@ export const tasksApi = heimdallApi.injectEndpoints({
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
       },
-      providesTags: (_result, _error, { taskId }) => [{ type: 'Task' as const, id: taskId }],
+      providesTags: (_result, _error, { chainId, taskId }) => [
+        { type: 'Task' as const, id: taskId },
+        { type: 'ChainTaskDetail' as const, id: chainId },
+      ],
     }),
     // Cookie-auth lazy comment fetch for the live shell. The chain/task list now
     // ships only a comment_summary (count + last), so the comment thread is

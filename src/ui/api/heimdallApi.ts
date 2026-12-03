@@ -7,6 +7,7 @@ export const HEIMDALL_TAG_TYPES = [
   'Task',
   'TaskComments',
   'ChainTasks',
+  'ChainTaskDetail',
   'Chain',
   'ChainList',
   'Chat',

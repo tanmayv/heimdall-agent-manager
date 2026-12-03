@@ -88,7 +88,6 @@ import {
   type BridgeCapability,
 } from '../../api/endpoints/bridgeSupport';
 import {
-  useFetchTaskSummariesQuery,
   useFetchTaskChainConversationQuery,
   useLazyFetchTaskChainConversationQuery,
   useFetchTaskChainSummaryQuery,
@@ -178,7 +177,6 @@ import {
   type ConversationMessagesRead,
 } from '../../api/conversationMessageEvents';
 import { effectivePermissionMode, permissionToggleRequest, permissionToggleState } from './permissionToggleModel';
-import { type TaskLike } from '../chat/chainTaskInference';
 import { groupTranscriptMessages, isAgentStartMessage } from '../chat/transcriptGrouping';
 import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
@@ -960,20 +958,10 @@ export function AgentChatPane({
 
   const configurationInputBlockedRef = useRef(false);
 
-  const chainTasksQuery = useFetchTaskSummariesQuery({ chainId }, { skip: !chainId });
   const chainDetailQuery = useFetchTaskChainSummaryQuery(
     { chainId },
     { skip: !chainId },
   );
-  const chainProgress = useMemo(() => {
-    const allTasks: TaskLike[] = (chainTasksQuery.currentData?.tasks || []) as TaskLike[];
-    const tasks = allTasks.filter((t: TaskLike) => t.status !== 'cancelled');
-    const total = tasks.length;
-    const done = tasks.filter(
-      (t: TaskLike) => t.status === 'done' || t.status === 'validated_good' || t.status === 'completed',
-    ).length;
-    return { total, done };
-  }, [chainTasksQuery.currentData]);
   const rawTitle = String(conversation?.title || '').trim();
   const editableTitle = rawTitle && !looksLikeInternalId(rawTitle) ? rawTitle : title;
   const chainTitle = String(

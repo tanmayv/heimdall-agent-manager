@@ -179,3 +179,42 @@ test('ChainOverviewPanel no longer reads legacy status or assignee_ref for membe
     assert.ok(!legacy.test(src), `ChainOverviewPanel.tsx still reads ${legacy}`);
   }
 });
+
+test('ChainOverviewPanel names a durable assignee from a lean task response without a work holder', async () => {
+  const { installFetchCapture, installWindowShim, makeVaultStore } = await import('./helpers/vaultEndpointHarness.ts');
+  const React = (await import('react')).default;
+  const { Provider } = await import('react-redux');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
+  const { agentsApi } = await import('../src/ui/api/endpoints/agents.ts');
+  const ChainOverviewPanel = (await import('../src/ui/components/chat/ChainOverviewPanel.tsx')).default;
+  const previousFetch = globalThis.fetch;
+  const capture = installFetchCapture();
+  installWindowShim();
+  const store = await makeVaultStore();
+  const chainId = 'chain-1';
+  try {
+    await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskChainSummary', { chainId }, {
+      chain: { chainId, members: [] } as any,
+    }));
+    capture.setNextResponse({ data: [{ agent_id: 'agt_builder_xyz', name: 'Release Builder' }] });
+    await store.dispatch(agentsApi.endpoints.listAgentIdentities.initiate()).unwrap();
+    capture.setNextResponse({ data: [{
+      task_id: 'task_review_queue', chain_id: chainId, title: 'Release queued for review',
+      state: 'in_review', publish_state: 'published', kind: 'task', priority: 'p1',
+      assignee: 'agt_builder_xyz', reviewers: [], worker: null, review_claims: [], comment_count: 0,
+    }] });
+    await store.dispatch(tasksApi.endpoints.fetchTaskSummaries.initiate({ chainId })).unwrap();
+    capture.find(r => r.url.endsWith('/task-chains/chain-1/tasks?view=summary'));
+    const html = renderToStaticMarkup(React.createElement(Provider, {
+      store,
+      children: React.createElement(ChainOverviewPanel, { chainId, projectId: '', projectVcsEnabled: false }),
+    }));
+    assert.match(html, /data-debug-id="chain-overview-ongoing-task-task_review_queue"/);
+    assert.match(html, />Release Builder<\/strong>/);
+    assert.doesNotMatch(html, />agt_builder_xyz<\/strong>/);
+  } finally {
+    store.dispatch(tasksApi.util.resetApiState());
+    globalThis.fetch = previousFetch;
+  }
+});

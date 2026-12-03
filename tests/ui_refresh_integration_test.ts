@@ -646,3 +646,45 @@ test('ticket updates refresh the subscribed lean list and only opened task detai
     summary.unsubscribe(); tasks.unsubscribe(); detail?.unsubscribe(); net.restore();
   }
 });
+
+test('chain-only dependency changes refresh links on opened tickets without opening others', async () => {
+  const store = await makeStore();
+  const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
+  const { handleUserWsEvent, flushQueuedInvalidations } = await import('../src/ui/api/wsInvalidation.ts');
+  let dependsOn: string[] = [];
+  const net = installRoutes({
+    '/task-chains/c1/tasks': () => ({ body: { data: [
+      { task_id: 't1', chain_id: 'c1', state: 'backlog', depends_on: dependsOn },
+      { task_id: 't2', chain_id: 'c1', state: 'done' },
+    ] } }),
+    '/task-chains/c1/tasks/t1': () => ({ body: { data: {
+      task_id: 't1', chain_id: 'c1', state: 'backlog', depends_on: dependsOn,
+    } } }),
+    '/task-chains/c2/tasks/t3': { body: { data: { task_id: 't3', chain_id: 'c2', state: 'backlog' } } },
+  });
+  const taskArgs = { chainId: 'c1', taskId: 't1' };
+  const list = store.dispatch(tasksApi.endpoints.fetchTaskSummaries.initiate({ chainId: 'c1' }));
+  const detail = store.dispatch(tasksApi.endpoints.fetchChainTaskDetail.initiate(taskArgs));
+  const unrelated = store.dispatch(tasksApi.endpoints.fetchChainTaskDetail.initiate({ chainId: 'c2', taskId: 't3' }));
+  try {
+    await Promise.all([list.unwrap(), detail.unwrap(), unrelated.unwrap()]);
+    for (const change of ['work_dependency_added', 'work_dependency_removed']) {
+      dependsOn = change.endsWith('added') ? ['t2'] : [];
+      net.hits.length = 0;
+      handleUserWsEvent(store.dispatch, {
+        type: 'resource_changed', resource: 'task_chain', resource_id: 'c1', change, summary: { chain_id: 'c1' },
+      });
+      flushQueuedInvalidations();
+      await Promise.all(store.dispatch(tasksApi.util.getRunningQueriesThunk()));
+      assert.deepEqual(net.hits.sort(), [
+        'GET /api/v1/task-chains/c1/tasks/t1',
+        'GET /api/v1/task-chains/c1/tasks?view=summary',
+      ]);
+      const open = tasksApi.endpoints.fetchChainTaskDetail.select(taskArgs)(store.getState());
+      assert.deepEqual(open.data?.task?.depends_on, dependsOn);
+      assert.equal(open.data?.task?.state, 'backlog', 'links update even though no task state changed');
+    }
+  } finally {
+    list.unsubscribe(); detail.unsubscribe(); unrelated.unsubscribe(); net.restore();
+  }
+});

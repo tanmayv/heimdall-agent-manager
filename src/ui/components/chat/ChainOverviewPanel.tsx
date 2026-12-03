@@ -450,18 +450,15 @@ export default function ChainOverviewPanel({
         const reviewerUsername = String(ref.username || ref.user_id || ref.userId || username);
         return reviewerUsername ? `You (@${reviewerUsername})` : 'You';
       }
-      if (ref.displayName || ref.display_name) {
-        return ref.displayName || ref.display_name;
-      }
-      const instanceId = ref.agentInstanceId || ref.agent_instance_id;
-      if (instanceId) {
-        return memberNameMap.get(instanceId) || instanceId;
-      }
       const agentId = ref.agentId || ref.agent_id;
-      if (agentId) {
-        return formatFleetRoleName(agentId, agentIdentities);
-      }
-      return fallback;
+      const displayName = ref.displayName || ref.display_name;
+      // The task normalizer may use the durable ID as a placeholder label.
+      // In that case resolve the identity rather than render the raw ID.
+      if (displayName && displayName !== agentId) return displayName;
+      const instanceId = ref.agentInstanceId || ref.agent_instance_id;
+      if (instanceId && memberNameMap.has(instanceId)) return memberNameMap.get(instanceId);
+      if (agentId) return formatFleetRoleName(agentId, agentIdentities);
+      return instanceId || fallback;
     },
     [memberNameMap, agentIdentities, username]
   );

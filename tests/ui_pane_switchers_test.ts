@@ -56,7 +56,7 @@ function json(body: any, ok = true) {
   } as any;
 }
 
-async function withDom<T>(hash: string, fn: (dom: any) => Promise<T>): Promise<T> {
+async function withDom<T>(hash: string, fn: (dom: any, requests: string[]) => Promise<T>): Promise<T> {
   const { JSDOM } = await import('jsdom');
   const dom = new JSDOM('<!DOCTYPE html><html><body><div id="root"></div></body></html>', {
     url: `http://localhost/${hash}`,
@@ -85,8 +85,10 @@ async function withDom<T>(hash: string, fn: (dom: any) => Promise<T>): Promise<T
   (dom.window as any).requestAnimationFrame = (globalThis as any).requestAnimationFrame;
   (dom.window as any).cancelAnimationFrame = (globalThis as any).cancelAnimationFrame;
   (dom.window as any).matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+  const requests: string[] = [];
   (globalThis as any).fetch = async (input: any) => {
     const url = String(input?.url ?? input);
+    requests.push(url);
     const byInstance = url.match(/\/chats\/by-instance\/([^/?]+)/);
     if (byInstance) {
       const conv = CONVERSATIONS[decodeURIComponent(byInstance[1])];
@@ -127,7 +129,7 @@ async function withDom<T>(hash: string, fn: (dom: any) => Promise<T>): Promise<T
     return json({ data: {} });
   };
   try {
-    return await fn(dom);
+    return await fn(dom, requests);
   } finally {
     dom.window.close();
     (globalThis as any).window = prev.window;
@@ -501,7 +503,7 @@ test('per-pane agent switcher swaps THAT pane in place (deduped) and the URL/gro
 });
 
 test('s o a opens only the focused pane same-chain agent switcher and reuses in-place switching', async () => {
-  await withDom('#/conversations/a+b?focused=b', async (dom) => {
+  await withDom('#/conversations/a+b?focused=b', async (dom, requests) => {
     const { createRoot } = await import('react-dom/client');
     const { act } = await import('react');
     const { Provider } = await import('react-redux');
@@ -547,6 +549,12 @@ test('s o a opens only the focused pane same-chain agent switcher and reuses in-
         query.endpointName === 'fetchTaskChainSummary' && query.status === 'fulfilled'
       )).length === 2, act);
       await act(async () => settle());
+
+      const chatChainReads = requests.filter(url => /\/task-chains\/chain-[12](?:[/?]|$)/.test(url));
+      for (const chain of ['chain-1', 'chain-2']) {
+        assert.ok(chatChainReads.some(url => url.endsWith(`/task-chains/${chain}?view=summary`)), 'chat loads the chain header');
+      }
+      assert.ok(!chatChainReads.some(url => /\/tasks(?:[/?]|$)/.test(url)), 'chat alone never asks for task rows or detail');
 
       // Pane B starts focused, so its registration must win even though pane A
       // registered the same sequence first.

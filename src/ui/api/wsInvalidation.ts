@@ -977,27 +977,23 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
       return;
     }
     case 'task_chain': {
-      if (payload.change === 'created') {
+      const chainChange = String(payload.change || '');
+      if (chainChange === 'created') {
         announceTaskChainCreated(chainId);
         // A chain an agent created for the user (e.g. via ham-ctl) reaches the app only here.
         analytics.trackOnce('first_chain_created', {});
       }
-      // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-      const tags: any[] = [
-        { type: 'ChainList', id: 'ALL' },
-      ];
+      const edgeChanged = chainChange === 'work_dependency_added' || chainChange === 'work_dependency_removed';
+      const tags: any[] = [{ type: 'ChainList', id: 'ALL' }];
       if (chainId) {
-        tags.push(
-          { type: 'Chain', id: chainId },
-          { type: 'ChainTasks', id: chainId },
-        );
+        tags.push({ type: 'Chain', id: chainId }, { type: 'ChainTasks', id: chainId });
+        // Work-edge events name only the chain. Refetch its open ticket
+        // details without fetching any unopened ticket or unrelated chain.
+        if (edgeChanged) tags.push({ type: 'ChainTaskDetail', id: chainId });
       }
-      // Queued with the workflow tags below so one chain change refetches each mounted
-      // chain/run view once (the run list is also tagged Chain:<id>).
-      queueInvalidation(dispatch, tags);
       // Chain membership/coordinator/title feed the live tree; workflow_* changes carry
       // workflow_run_id and reach the run views.
-      const chainChange = String(payload.change || '');
+      queueInvalidation(dispatch, tags);
       if (!/^(summary_updated|work_|proposal_|workflow_)/.test(chainChange)) {
         queueInvalidation(dispatch, [{ type: 'AgentsLive', id: 'ALL' }]);
       }
