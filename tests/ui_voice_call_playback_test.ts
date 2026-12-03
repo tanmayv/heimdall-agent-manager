@@ -16,7 +16,8 @@ const playbackStub = () => ({
 });
 
 async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel',
-  speakStatus: CallEnvironment['speakStatus'] = () => () => {}, stop?: () => Promise<void>, postAck?: (messageId: string) => Promise<void>, vad?: Parameters<CallManager['start']>[1]['vad'], debug?: boolean) {
+  speakStatus: CallEnvironment['speakStatus'] = () => () => {}, stop?: () => Promise<void>, postAck?: (messageId: string) => Promise<void>, vad?: Parameters<CallManager['start']>[1]['vad'], debug?: boolean,
+  hooks?: { release?: () => Promise<void>; decrypt?: (sealed: string) => Promise<string> }) {
   const wire: any[] = [];
   const cancellations: any[] = [];
   const spoken: string[] = [];
@@ -32,7 +33,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   const focus = { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' };
   const env: CallEnvironment = {
     deviceId: 'tab', async acquire() { return { conflict: false, focus }; },
-    async release(selected) { releases.push(selected.session_id); },
+    async release(selected) { releases.push(selected.session_id); await hooks?.release?.(); },
     ...(debug === undefined ? {} : { debugEnabled: () => debug }),
     async connect(_focus, _opus, _signal, report) { debugRequested = Boolean(report); return socket; },
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
@@ -46,7 +47,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
       return messageId;
     },
     async cancel(...args) { cancellations.push(args); await stop?.(); },
-    async decrypt(text) { return text; },
+    async decrypt(text) { return hooks?.decrypt ? hooks.decrypt(text) : text; },
     speakStatus,
   };
   const manager = new CallManager(env);
@@ -137,6 +138,61 @@ for (const debug of [false, true]) {
     assert.ok(report.entries.some(entry => entry.kind === 'tts_provider' && entry.fields.stage === 'filter_after' && entry.fields.text === ''));
   });
 }
+
+for (const debug of [false, true]) {
+  test('voice debug preserves a durable final ignored after the live final, enabled=' + debug, async t => {
+    const durable = Promise.withResolvers<string>();
+    const decryptions: string[] = [];
+    const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, debug, {
+      async decrypt(text) {
+        decryptions.push(text);
+        return text === 'durable ciphertext' ? durable.promise : text;
+      },
+    });
+    f.acknowledge('spoken');
+    f.observe('The live text.', ['spoken'], { turnId: 'acp:s0', revision: 5, final: true });
+    await setImmediate();
+    f.observe('durable ciphertext', ['spoken'], { messageId: 'durable', final: true });
+    await setImmediate();
+    assert.deepEqual(decryptions, debug ? ['The live text.', 'durable ciphertext'] : ['The live text.']);
+    assert.deepEqual(f.tts().map(({ text, final }) => [text, final]), [['The live text.', true]]);
+    assert.equal(f.manager.snapshot().error, undefined);
+    f.manager.hangup();
+    durable.resolve('This is a different durable text.');
+    await setImmediate();
+    const report = f.manager.snapshot().debugReport;
+    if (!debug) { assert.equal(report, undefined); return; }
+    const live = report?.entries.find(entry => entry.kind === 'reply_observation' && entry.fields.acpTurnId === 'acp:s0');
+    const skipped = report?.entries.find(entry => entry.kind === 'reply_observation' && entry.fields.messageId === 'durable');
+    assert.equal(skipped?.turnId, live?.turnId);
+    assert.equal(skipped?.fields.text, 'This is a different durable text.');
+    assert.equal(skipped?.fields.skipReason, 'live_finalized');
+    assert.equal(skipped?.fields.final, true);
+    assert.equal(f.tts().length, 1);
+  });
+}
+
+test('a delayed hangup failure updates only the originating voice report without recording exception secrets', async t => {
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, true, {
+    release() { started.resolve(); return release.promise; },
+  });
+  f.manager.hangup();
+  await started.promise;
+  const initial = f.manager.snapshot().debugReport;
+  assert.ok(initial?.endedAt);
+  assert.ok(!initial.entries.some(entry => entry.fields.code === 'call.release_failed'));
+  release.reject(new Error('sensitive transport detail'));
+  await setImmediate();
+  const completed = f.manager.snapshot().debugReport!;
+  assert.equal(completed.startedAt, initial.startedAt);
+  assert.equal(completed.endedAt, initial.endedAt);
+  assert.match(f.manager.snapshot().error?.text ?? '', /Could not release the call/);
+  const error = completed.entries.find(entry => entry.kind === 'warning' && entry.fields.code === 'call.release_failed');
+  assert.equal(error?.fields.outcome, 'failed');
+  assert.doesNotMatch(JSON.stringify(completed), /sensitive transport detail/);
+});
 
 test('voice debug shows when VAD partially ducks and crosses the barge-in threshold', async t => {
   const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, { barge_in_ms: 64 }, true);

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { VoiceDebugAlerts } from '../src/ui/components/voice/VoiceDebugCard.tsx';
 import { downloadVoiceDebugReport, uploadVoiceDebugReport, voiceDebugFilename } from '../src/ui/services/voice/debugExport.ts';
 import { VoiceDebugRecorder, voiceDebugSetting } from '../src/ui/services/voice/debugReport.ts';
 import { keyringFromHex } from './helpers/vaultTestKeyring.ts';
@@ -31,6 +34,19 @@ test('the report caps retained transcript bytes and still reports omitted events
   assert.equal(report.omitted + report.entries.length, 3001);
   assert.ok(Buffer.byteLength(JSON.stringify(report)) < 1024 * 1024);
   assert.ok(report.endedAt);
+});
+
+test('a first failure after the recorder fills counts as an omitted alert', () => {
+  const recorder = new VoiceDebugRecorder();
+  for (let i = 0; i < 3000; i++) recorder.add('reply_observation', { text: 'Ordinary activity' });
+  recorder.add('error', { code: 'socket_failure', message: 'Connection lost' });
+  const report = recorder.finish({ hangup: true });
+  assert.equal(report.counts.error, 1);
+  assert.equal(report.omittedAlerts, 1);
+  assert.ok(!report.entries.some(entry => entry.kind === 'error'));
+  const summary = renderToStaticMarkup(createElement(VoiceDebugAlerts, { report }));
+  assert.match(summary, /1 error or warning.*omitted by the report limit/);
+  assert.doesNotMatch(summary, /No errors or warnings recorded/);
 });
 
 test('export uploads only vault-armored metadata and JSON, and can download the same report locally', async t => {

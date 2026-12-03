@@ -152,6 +152,13 @@ interface Turn {
   audioBytes: number;
 }
 
+function replyDebugFields(event: ReplyObservation, text: string): DebugFields {
+  return {
+    messageId: event.messageId, acpTurnId: event.turnId, revision: event.revision,
+    final: event.final, segmentComplete: event.segmentComplete, text,
+  };
+}
+
 function durableSuffix(turn: Turn, text: string, check?: (fields: DebugFields) => void): string | undefined {
   const { raw, segmentBoundaries } = turn;
   const prefix = text.startsWith(raw);
@@ -209,6 +216,7 @@ interface ObservedTurn {
 interface Run {
   target: CallTarget;
   debug?: VoiceDebugRecorder;
+  publishedDebugReport?: VoiceDebugReport;
   debugRelaySeq?: { stt: number; tts: number };
   playback: CallPlayback;
   abort: AbortController;
@@ -631,29 +639,48 @@ export class CallManager {
     r.pending = [];
     r.up = r.down = r.turnSeq = 0;
   }
+  private settleDebug(r: Run, kind: Parameters<VoiceDebugRecorder['addSettlement']>[0], fields: DebugFields,
+    turn?: { id: string; seq: number }) {
+    const published = r.publishedDebugReport;
+    if (!r.debug || (this.run !== r && (!published || this.state.debugReport !== published))) return;
+    r.debug.addSettlement(kind, fields, turn);
+    if (published) {
+      r.publishedDebugReport = r.debug.snapshot();
+      this.update({ debugReport: r.publishedDebugReport });
+    }
+  }
+
   private dispose(r: Run, hangup: boolean, keepStatus = false) {
     if (!this.isCurrent(r)) return;
     this.log(r, 'log', 'call.end', { from: this.state.active?.state, hangup });
+    const lastTurn = r.turn;
     if (hangup && r.acquisition) {
       const work = r.acquisition.catch(() => undefined).then(async result => {
-        if (result && !result.conflict) await this.env.release(result.focus);
+        if (result && !result.conflict) {
+          await this.env.release(result.focus);
+          if (r.debug) this.settleDebug(r, 'call_release', { outcome: 'released' }, lastTurn);
+        }
       });
       this.releasePending = work;
       const clear = () => { if (this.releasePending === work) this.releasePending = undefined; };
-      void work.then(clear, () => {
+      void work.then(clear, cause => {
         clear();
+        const message = 'Could not release the call. Try again when connected.';
         this.log(r, 'warn', 'call.release_failed');
-        if (!this.run) this.update({ error: { target: r.target, text: 'Could not release the call. Try again when connected.' } });
+        if (r.debug) this.settleDebug(r, 'warning', {
+          code: 'call.release_failed', outcome: 'failed', message, stack: debugStack(cause),
+        }, lastTurn);
+        if (!this.run) this.update({ error: { target: r.target, text: message } });
       });
     }
     this.run = undefined;
     r.abort.abort();
     clearTimeout(r.timer);
     this.releaseWakeLock(r);
-    const lastTurn = r.turn;
     this.closeAttachment(r, keepStatus);
     r.playback.close();
-    this.update({ active: undefined, debugging: undefined, debugReport: r.debug?.finish({ hangup }, lastTurn) });
+    r.publishedDebugReport = r.debug?.finish({ hangup }, lastTurn);
+    this.update({ active: undefined, debugging: undefined, debugReport: r.publishedDebugReport });
   }
   private pause(r: Run, reason: string) {
     if (!this.isCurrent(r)) return;
@@ -1209,6 +1236,11 @@ export class CallManager {
 
       if (!event.turnId) {
         if ((same && (previous.cancelled || previous.final)) || [...inputs].some(id => r.finalized.has(id))) {
+          if (r.debug) {
+            const skipReason = same && previous.cancelled ? 'playback_cancelled' : 'live_finalized';
+            const turn = same ? { id: previous.id, seq: previous.seq } : undefined;
+            void this.recordSkippedDurable(r, event, skipReason, turn);
+          }
           this.finishReply(r, event.messageId, inputs);
           return;
         }
@@ -1221,8 +1253,7 @@ export class CallManager {
       const text = event.sealed ? await this.env.decrypt(event.sealed) : '';
       if (!this.isCurrent(r, socket) || this.skipInterrupted(r, event) || !belongsHere()) return;
       const turn = r.turn === previous && same ? previous : this.newTurn(r, event.inputIds, event.messageId, false, root);
-      r.debug?.add('reply_observation', { messageId: event.messageId, acpTurnId: event.turnId,
-        revision: event.revision, final: event.final, segmentComplete: event.segmentComplete, text }, turn);
+      r.debug?.add('reply_observation', replyDebugFields(event, text), turn);
       if (turn.cancelled || turn.final) return;
       if (event.turnId) {
         this.streamSegment(r, turn, Number(segmentSuffix?.[1] ?? 0), event, text);
@@ -1246,6 +1277,19 @@ export class CallManager {
       if (this.isCurrent(r)) this.log(r, 'warn', 'reply.processing_failed', undefined, cause);
     });
   };
+  private async recordSkippedDurable(r: Run, event: ReplyObservation, skipReason: string, turn?: { id: string; seq: number }) {
+    // This diagnostic read must never delay the playback queue or turn a
+    // previously ignored final into a speech request.
+    try {
+      const text = event.sealed ? await this.env.decrypt(event.sealed) : '';
+      this.settleDebug(r, 'reply_observation', { ...replyDebugFields(event, text), skipReason }, turn);
+    } catch (cause) {
+      this.settleDebug(r, 'warning', { code: 'reply.debug_decrypt_failed',
+        message: 'Could not decrypt the skipped durable reply for the report.', messageId: event.messageId,
+        skipReason, stack: debugStack(cause) }, turn);
+    }
+  }
+
   private streamSegment(r: Run, turn: Turn, index: number, event: ReplyObservation, text: string) {
     const inOrder = Number.isSafeInteger(index) && index >= turn.nextSegment;
     r.debug?.add('consistency_check', { check: 'segment_order', index, nextSegment: turn.nextSegment, result: inOrder }, turn);

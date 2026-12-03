@@ -12,6 +12,7 @@ export interface VoiceDebugReport {
   startedAt: string;
   endedAt?: string;
   omitted: number;
+  omittedAlerts: number;
   counts: Record<string, number>;
   entries: VoiceDebugEntry[];
 }
@@ -27,16 +28,30 @@ export class VoiceDebugRecorder {
   private readonly entries: VoiceDebugEntry[] = [];
   private readonly counts: Record<string, number> = Object.create(null);
   private omitted = 0;
+  private omittedAlerts = 0;
   private bytes = 0;
   private endedAt?: string;
 
   add(kind: string, fields: DebugFields, turn?: { id: string; seq: number }) {
-    if (this.endedAt) return;
+    if (!this.endedAt) this.append(kind, fields, turn);
+  }
+
+  // Operations observed before hangup can settle after the call_end entry.
+  addSettlement(kind: 'reply_observation' | 'call_release' | 'warning', fields: DebugFields, turn?: { id: string; seq: number }) {
+    this.append(kind, fields, turn);
+  }
+
+  private omit(kind: string) {
+    this.omitted++;
+    if (kind === 'error' || kind === 'warning') this.omittedAlerts++;
+  }
+
+  private append(kind: string, fields: DebugFields, turn?: { id: string; seq: number }) {
     this.counts[kind] = (this.counts[kind] ?? 0) + 1;
     const terminal = kind === 'call_end';
     if (!terminal && (this.entries.length >= MAX_ENTRIES - 1 ||
         Object.values(fields).some(value => typeof value === 'string' && value.length > MAX_JSON_BYTES / 3))) {
-      this.omitted++;
+      this.omit(kind);
       return;
     }
     const entry: VoiceDebugEntry = {
@@ -44,7 +59,7 @@ export class VoiceDebugRecorder {
       at: new Date().toISOString(), kind, turnId: turn?.id, turnSeq: turn?.seq, fields,
     };
     const bytes = JSON.stringify(entry).length * 3 + 1;
-    if (!terminal && this.bytes + bytes > MAX_JSON_BYTES - 512) { this.omitted++; return; }
+    if (!terminal && this.bytes + bytes > MAX_JSON_BYTES - 512) { this.omit(kind); return; }
     this.entries.push(entry);
     this.bytes += bytes;
   }
@@ -57,7 +72,8 @@ export class VoiceDebugRecorder {
 
   snapshot(): VoiceDebugReport {
     return {
-      version: 1, startedAt: this.startedAt, endedAt: this.endedAt, omitted: this.omitted,
+      version: 1, startedAt: this.startedAt, endedAt: this.endedAt,
+      omitted: this.omitted, omittedAlerts: this.omittedAlerts,
       counts: { ...this.counts }, entries: this.entries.slice(),
     };
   }
