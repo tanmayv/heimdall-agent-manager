@@ -1,6 +1,7 @@
 package http
 
 import "core:fmt"
+import "core:mem/virtual"
 import "core:net"
 import "core:strings"
 import "core:testing"
@@ -16,6 +17,28 @@ import bridge "odin_test:hub/service/bridge"
 import project "odin_test:hub/service/project"
 import jsonx "odin_test:lib/jsonx"
 import ws "odin_test:lib/ws"
+
+@(test)
+voice_http_call_refuses_running_pty_agent :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	assert(virtual.arena_init_growing(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+	f := wire_setup(t, "voice_live_pty")
+	defer wire_teardown(f)
+	// Freeze the transport on the running instance. Admission must refuse it
+	// before looking up a voice profile or contacting a bridge.
+	ok := sqlite.exec(&f.conn, fmt.tprintf("UPDATE agent_instances SET runtime_transport = 'pty' WHERE agent_instance_id = '%s';", f.instance_id))
+	if !testing.expect(t, ok) do return
+
+	h := Voice_Handlers{auth = &f.auth_svc, agents = &f.ag_svc}
+	body := strings.concatenate({`{"agent_instance_id":"`, f.instance_id, `","device_id":"desktop","action":"start"}`})
+	req := wire_cookie_request(f, "POST", "/api/v1/voice/sessions", body)
+	resp := voice_call_post(&h, req)
+	testing.expectf(t, resp.status == 409, "expected HTTP Conflict for %s, got %d: %s", req.body, resp.status, resp.body)
+	testing.expect(t, strings.contains(resp.body, `"code":"conflict"`), resp.body)
+	testing.expect(t, strings.contains(resp.body, `"message":"live calls require an ACP agent"`), resp.body)
+}
 
 Voice_Wake_Fake :: struct {
 	fixture: ^Coordinator_Wake_Fixture,

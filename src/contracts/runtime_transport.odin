@@ -77,6 +77,8 @@ Runtime_Transport_Capabilities :: struct {
 	// The runtime never reads provider extension hooks, so the Hub does not
 	// sync extensions for it.
 	skips_extension_hooks: bool,
+	// The runtime can take part in an interactive live voice session.
+	supports_live_voice: bool,
 }
 
 @(private)
@@ -88,7 +90,7 @@ runtime_transport_table := [?]Runtime_Transport_Entry{
 	{"acp", {
 		send_now = .Members, requires_recipe = true, explicit_launch_epoch = true, owns_activity = true,
 		session_ready_gate = true, protocol_startup = true, pipe_hosted = true, delivers_inputs = true,
-		streams_assistant_segments = true, skips_extension_hooks = true,
+		streams_assistant_segments = true, skips_extension_hooks = true, supports_live_voice = true,
 	}},
 }
 

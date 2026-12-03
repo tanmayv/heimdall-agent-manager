@@ -147,7 +147,7 @@ voice_call_post :: proc(ctx: rawptr, req: Request) -> Response {
 		transport, inst_err = agent.resolve_launch_transport(h.agents, inst.bridge_id, inst.provider, inst.provider_profile, d.runtime_transport_override_normalize(inst.runtime_transport_override))
 		if inst_err.code != .None do return voice_error(req, inst_err)
 	}
-	if transport != "acp" do return voice_error(req, d.domain_error(.Conflict, "live calls require an ACP agent"))
+	if !c.runtime_transport_capabilities(transport).supports_live_voice do return voice_error(req, d.domain_error(.Conflict, "live calls require an ACP agent"))
 	profile, _, targets, profile_err := voice_call_profile(h, auth)
 	if profile_err.code != .None do return voice_error(req, profile_err)
 	id := platform.generate_id(h.ids, "vc_")
