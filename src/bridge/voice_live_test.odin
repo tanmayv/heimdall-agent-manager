@@ -473,3 +473,29 @@ voice_bridge_debug_batch_reports_provider_timing_and_filtered_hypothesis :: proc
 	}
 	testing.expect_value(t, next_stage, len(stages))
 }
+
+@(test)
+voice_bridge_tts_turn_end_waits_for_outbound_capacity :: proc(t: ^testing.T) {
+	entry := Bridge_Voice_Attachment{id = "call", turn = strings.clone("reply"), turn_seq = 1, turn_final = true}
+	defer {
+		bridge_voice_tts_destroy(&entry)
+		clear_voice_queue(&entry.outbound)
+		delete(entry.outbound)
+	}
+	// The final audio/segment can consume the last bytes in the outbox.
+	// Model that stage before letting the runtime writer drain it.
+	filled := strings.repeat("x", BRIDGE_VOICE_QUEUE_CAP)
+	append(&entry.outbound, filled)
+	entry.out_bytes = len(filled)
+	bridge_voice_tts_poll(&entry)
+	if !testing.expect(t, entry.turn_final && !sync.atomic_load(&entry.stop),
+		"congestion must defer the end marker, not close the attachment") { return }
+	testing.expect_value(t, entry.out_bytes, BRIDGE_VOICE_QUEUE_CAP)
+
+	clear_voice_queue(&entry.outbound)
+	entry.out_bytes = 0
+	bridge_voice_tts_poll(&entry)
+	bridge_voice_tts_poll(&entry)
+	if !testing.expect_value(t, len(entry.outbound), 1) do return
+	testing.expect(t, !entry.turn_final && strings.contains(entry.outbound[0], `"type":"tts.turn.end"`))
+}

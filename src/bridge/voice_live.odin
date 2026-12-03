@@ -918,8 +918,11 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		entry.jobs[i] = job
 	}
 	if entry.turn_final && entry.jobs[0] == nil && entry.jobs[1] == nil && len(entry.groups) == 0 {
-		entry.turn_final = false
-		bridge_voice_required_control(entry, {type = "tts.turn.end", turn_id = entry.turn, turn_seq = entry.turn_seq})
+		// Like the segment markers, retry on the next poll if the outbound
+		// writer has not drained the last audio yet. Keep the marker ordered.
+		if bridge_voice_control(entry, {type = "tts.turn.end", turn_id = entry.turn, turn_seq = entry.turn_seq}) {
+			entry.turn_final = false
+		}
 	}
 }
 
@@ -935,7 +938,13 @@ bridge_voice_tts_worker :: proc(data: rawptr) {
 	cmd, _ := entry.tts_command.?
 	p, resolve_err := bridge_voice_provider(cmd)
 	if resolve_err != "" { err = speech.Speech_Error(resolve_err); return }
-	if !bridge_voice_control(entry, {type = "meter.tts"}) { err = "voice_backpressure"; return }
+	// Count the request before starting it, but let the runtime writer
+	// drain a full outbox instead of abandoning synthesis for that segment.
+	for {
+		if sync.atomic_load(&job.cancel) || sync.atomic_load(&entry.stop) do return
+		if bridge_voice_control(entry, {type = "meter.tts"}) do break
+		time.sleep(5*time.Millisecond)
+	}
 	if entry.debug_report {
 		job.debug_start = time.tick_now()
 		_ = bridge_voice_debug_control(entry, {type = "debug.tts", stage = "request_start",
