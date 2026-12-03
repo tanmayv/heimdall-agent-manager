@@ -32,6 +32,9 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "memory_id":return json.String("mem_a")
 	case "project_id":return json.String("proj_a")
 	case "task_id":return json.String("task_a")
+	case "app_id":return json.String("app_a")
+	case "run_id":return json.String("apprun_a")
+	case "env":return json.String("prod")
 	case "action":return json.String("recheck") if tool=="tasks.control" else json.String("caps")
 	case "content_type":return json.String("text/plain")
 	case "max_parallel":return json.Integer(2)
@@ -50,6 +53,7 @@ mcp_argument_minimum :: proc(tool:MCP_Tool_Schema)->json.Object {
 	case "projects.update","agents.update","artifacts.update":extra=[]string{"name"}
 	case "chains.configure":extra=[]string{"max_parallel"}
 	case "artifacts.create":extra=[]string{"content","content_type"}
+	case "apps.runs":extra=[]string{"run_id"}
 	}
 	for field in extra do args[field]=mcp_argument_sample(tool.name,field)
 	return args

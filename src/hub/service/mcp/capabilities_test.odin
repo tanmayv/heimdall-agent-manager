@@ -31,3 +31,16 @@ capabilities_legacy_and_explicit_rights :: proc(t:^testing.T) {
 		testing.expect(t,!valid,bad)
 	}
 }
+
+@(test)
+capabilities_apps_read_is_explicit :: proc(t:^testing.T) {
+	read:="mcp:chains mcp:apps:read"
+	for tool in ([]string{"apps.list","apps.get","apps.runs"}) {
+		testing.expect(t,scope_allows_tool(read,tool),tool)
+		testing.expect(t,!scope_allows_tool("mcp:chains mcp:apps:write",tool),"write never implies read")
+		testing.expect(t,!scope_allows_tool("mcp:chains mcp:projects:read mcp:projects:write mcp:artifacts:read",tool),"existing grants gain nothing")
+	}
+	testing.expect(t,!scope_allows_tool(read,"apps.create") && !scope_allows_tool(read,"apps.delete"))
+	canonical,ok:=canonical_scopes("mcp:apps:write mcp:chains mcp:apps:read mcp:tasks:read")
+	testing.expect(t,ok && canonical=="mcp:chains mcp:tasks:read mcp:apps:read mcp:apps:write")
+}

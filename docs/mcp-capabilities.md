@@ -2,7 +2,7 @@
 
 `mcp:chains` alone gives three tools: `chains.list`, `chains.get` and
 `events.wait`. Existing connections with only that scope do not gain messaging,
-task, agent, instance, memory, project, issue or artifact permissions through a
+task, agent, instance, memory, project, issue, artifact or apps permissions through a
 refresh, deployment or hosted-decryption opt-in. `chains.message` sends to a chain's
 coordinator and has its own scope, `mcp:chains:message`. `chains.create` needs
 `mcp:instances:control`, because it launches a coordinator. External task leases are
@@ -18,10 +18,13 @@ Instance control adds `instances.create/start/stop/reconfigure`, `chains.create`
 Chain messaging adds `chains.message`. Memory and project
 read add `list/get`; their writes add `create/update/archive`. Issue read adds
 `list/get`; issue write adds `create/update/delete/comment`. Artifact read adds
-`artifacts.list/get`; artifact write adds `artifacts.create/update/delete`.
+`artifacts.list/get`; artifact write adds `artifacts.create/update/delete`. Apps read
+(`mcp:apps:read`) adds `apps.list`, `apps.get` and `apps.runs`; apps write
+(`mcp:apps:write`) is reserved for the app write and control tools and adds no tool
+yet ([Apps](#apps)).
 
 The optional scopes are `mcp:<resource>:read` and `mcp:<resource>:write` for tasks,
-agents, memories, projects, issues and artifacts. Runtime sessions use
+agents, memories, projects, issues, artifacts and apps. Runtime sessions use
 `mcp:instances:read` and `mcp:instances:control`; runtime discovery belongs to the
 read permission. Task placement configuration belongs to task write. Write does
 not imply read. Approval authority and permission-mode escalation are excluded.
@@ -37,6 +40,11 @@ Settings → Devices → AI connections lists each connection's granted permissi
 (the signed scope, returned as `scope` by `GET /api/v1/mcp/oauth/connections`).
 To add permissions, disconnect there and reconnect the connector, then select
 them on the consent page.
+
+The signed order of the capabilities is append-only: `mcp:apps:read` and
+`mcp:apps:write` come after `mcp:chains:message`, so every scope string signed
+before them stays valid with exactly the rights it listed. Existing connections do
+not gain the apps permissions; reconnect to request them.
 
 Legacy consent uses version 1 and `heimdall-mcp-consent/v1`. Expanded consent uses
 version 2 and a distinct `heimdall-mcp-consent/v2` signature domain, with the full
@@ -431,6 +439,40 @@ acceptance, including after remote preflight and on recovery. A cancellation
 after settings commit keeps that policy and prevents new target work. Already
 accepted native work continues its existing lifecycle; revocation does not undo
 the settings commit. Recovery stores public grant bindings, never raw tokens.
+
+## Apps
+
+Apps & Scripts ([apps-api.md](apps-api.md)) are readable with `mcp:apps:read`.
+Every read goes through the apps service as the owner, so `app_authorize` decides
+access exactly as for the owner's own HTTP calls: another owner's app or run answers
+like a missing one. Writes, secret values, grants, volume deletion and app deletion
+are not available over MCP.
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `apps.list` | `project_id?` | `{apps, count}`: each app with slug, state, publish rule, newest version, `checked_at`/`check_error` and both environments (`prod`, `dev`) with status, `update_available`, `url`, newest run, role bindings and `granted_on` |
+| `apps.get` | `app_id` | `{app}`: as in the list, plus up to 20 `versions` newest first (`versions_truncated` when there are more), and per environment `grants` (`bridge_id`, `granted_at`, `state`: `granted` or the code a bridge would refuse with now), `secrets`, `secrets_missing` and `package_known` |
+| `apps.runs` | `app_id` + `env`, `limit?` (default 50, max 200); or `run_id` alone | `{app_id, env, env_id, runs, count}` newest first; or `{run}` with its `processes` and the bridge of each |
+
+Secret status is what `list_secrets` shows: `name`, `set`, `version`, the reference
+source (`from`) and `changed_at`, never a value or ciphertext. `secrets_missing`
+lists the names the environment's known package (its processes and scripts)
+declares that have no value; it is empty when `package_known` is false. `apps.get`
+asks each bound or granted bridge for its grant state, as the Apps page does.
+Stored script inputs never hold a secret.
+
+An app's name and description may be vault-sealed. They are opened like project
+names, through the device or hosted read relay: only `app` records with `app_id`,
+`name`, `description` (or `name_error`/`description_error` = `field_too_large` past
+48 KiB) are relayed, and the Hub merges the opened text into the reply. A reply that
+cannot be opened is `decryption_unavailable`; a sealed value is never returned.
+`apps.runs`, and `apps.list` with no apps, relay nothing and need no decrypting party.
+
+Every apps tool first checks the owner's `apps` experiment. When it is off the tool
+returns the fixed code `apps_experiment_disabled`, without echoing any argument.
+A missing or foreign record returns `not_found: check <arguments> with <tools>`
+(`project_id` with `projects.list`, `app_id` with `apps.list`, or `app_id, env and
+run_id` with `apps.list and apps.runs`).
 
 ## Memories, projects and issues
 

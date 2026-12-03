@@ -56,6 +56,7 @@ configure_mcp_delegation :: proc(graph: ^App_Graph) -> (bool, string) {
 	graph.mcp_control_handlers.runtime=mcp_runtime_call
 	graph.mcp_control_handlers.fleet=mcp_fleet_call
 	graph.mcp_control_handlers.mutate_resource=mcp_mutate_resource
+	graph.mcp_control_handlers.apps=mcp_apps_call
 	graph.mcp_control_handlers.control.content=&graph.content
 	graph.mcp_control_handlers.control.projects=&graph.projects
 	graph.mcp_control_handlers.control.issues=&graph.issues

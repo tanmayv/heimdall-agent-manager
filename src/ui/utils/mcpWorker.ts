@@ -33,6 +33,8 @@ export function mcpJobScopeAllowed(scope: string, tool: string | undefined, oper
     if ([`${resource}.list`, `${resource}.get`].includes(tool || '')) return operation === 'read' && scope.split(' ').includes(`mcp:${resource}:read`);
   }
   if (!tool) return operation === 'read' || operation === 'seal';
+  // Only a sealed app name/description is relayed (vault.control_job_scope_ok).
+  if (['apps.list', 'apps.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:apps:read');
   if (['agents.list', 'agents.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:agents:read');
   if (['bridges.list', 'providers.list', 'instances.list', 'instances.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:instances:read');
   if (['agents.create', 'agents.update', 'agents.archive'].includes(tool)) return operation === 'seal_agent' && scope.split(' ').includes('mcp:agents:write');
@@ -68,9 +70,10 @@ const catalogFields: Record<string, { fields: string[]; text: string[] }> = {
   agent: { fields: ['agent_id', 'name', 'slug', 'template_id', 'instructions', 'instructions_error', 'state', 'permission_mode', 'created_at', 'updated_at', 'revision', 'supports'], text: ['name', 'slug', 'instructions'] },
   instance: { fields: ['agent_instance_id', 'agent_id', 'bridge_id', 'display_name', 'provider', 'provider_profile', 'model', 'runtime_status', 'startup_status', 'activity_status', 'project_id', 'chain_id', 'current_task_id', 'current_task_role', 'revision', 'configuration_revision', 'permission_mode', 'created_at', 'updated_at', 'last_seen_at'], text: ['display_name'] },
   bridge: { fields: ['bridge_id', 'label', 'status', 'machine_os', 'machine_arch', 'version', 'plan_disabled', 'enrollment_pending', 'eligible', 'created_at', 'last_seen_at'], text: ['label'] },
+  app: { fields: ['app_id', 'name', 'name_error', 'description', 'description_error'], text: ['name', 'description'] },
   provider: { fields: ['bridge_id', 'provider', 'provider_profile', 'display_name', 'label', 'enabled', 'profile_state', 'detection_state', 'models_state', 'models_source', 'models_checked_at', 'eligible', 'models', 'models_next_cursor'], text: ['display_name', 'label'] },
 };
-const catalogToolKinds: Record<string, string> = { ...resourceToolKinds, 'agents.list': 'agent', 'agents.get': 'agent', 'instances.list': 'instance', 'instances.get': 'instance', 'bridges.list': 'bridge', 'providers.list': 'provider' };
+const catalogToolKinds: Record<string, string> = { ...resourceToolKinds, 'agents.list': 'agent', 'agents.get': 'agent', 'instances.list': 'instance', 'instances.get': 'instance', 'bridges.list': 'bridge', 'providers.list': 'provider', 'apps.list': 'app', 'apps.get': 'app' };
 async function readable(raw: Record<string, unknown>, fields: string[], textFields: string[], keyring: VaultKeyring, owner: string, allowSystem = false): Promise<Record<string, unknown>> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (raw.owner_user_id !== undefined && raw.owner_user_id !== owner && !(allowSystem && raw.owner_user_id === 'system' && raw.read_only === true))) throw new Error('MCP record owner mismatch');
   const out: Record<string, unknown> = {};

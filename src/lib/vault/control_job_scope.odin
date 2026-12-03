@@ -10,6 +10,8 @@ control_job_scope_ok :: proc(scope,tool,operation:string)->bool {
 	case "memories.list","memories.get":return operation=="read" && control_scope_has(scope,"mcp:memories:read")
 	case "projects.list","projects.get":return operation=="read" && control_scope_has(scope,"mcp:projects:read")
 	case "issues.list","issues.get":return operation=="read" && control_scope_has(scope,"mcp:issues:read")
+	// Only a sealed app name/description is relayed; runs carry no sealed text.
+	case "apps.list","apps.get":return operation=="read" && control_scope_has(scope,"mcp:apps:read")
 	case "memories.create","memories.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:memories:write")
 	case "projects.create","projects.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:projects:write")
 	case "issues.create","issues.update","issues.comment":return operation=="seal_resource" && control_scope_has(scope,"mcp:issues:write")

@@ -44,7 +44,7 @@ control_text :: proc(kr:^Vault_Keyring,text:string)->(string,bool) {
 	return strings.to_string(b),true
 }
 
-Control_Record_Kind :: enum {Chain,Task,Comment,Task_Detail,Agent,Instance,Bridge,Provider,Memory,Project,Issue,Issue_Comment,Artifact}
+Control_Record_Kind :: enum {Chain,Task,Comment,Task_Detail,Agent,Instance,Bridge,Provider,Memory,Project,Issue,Issue_Comment,Artifact,App}
 // Return a request-owned JSON encoding. Callers must wipe it after forwarding or
 // on any discarded-result path; never cache it. Input metadata is not mutated.
 control_record_json :: proc(kr:^Vault_Keyring,kind:Control_Record_Kind,record:json.Object)->(string,bool) {

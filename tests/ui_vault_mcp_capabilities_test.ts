@@ -17,6 +17,11 @@ test('MCP capabilities are canonical, explicit and versioned without implicit es
   assert.equal(mcpScopeSubset(all, 'mcp:chains'), false);
   assert.throws(() => selectedMcpScopes('mcp:chains', ['mcp:tasks:write']));
   assert.throws(() => selectedMcpScopes(all, ['mcp:tasks:read', 'mcp:tasks:read']));
+  // Apps capabilities are appended: older signed scope strings keep their exact rights.
+  assert.equal(selectedMcpScopes(all, ['mcp:apps:write', 'mcp:chains:message', 'mcp:apps:read']), 'mcp:chains mcp:chains:message mcp:apps:read mcp:apps:write');
+  assert.ok(validMcpScopes('mcp:chains mcp:artifacts:write mcp:chains:message'));
+  assert.equal(validMcpScopes('mcp:chains mcp:apps:read mcp:chains:message'), false);
+  assert.equal(mcpScopeSubset('mcp:chains mcp:apps:read', 'mcp:chains mcp:apps:write'), false);
   for (const bad of ['', 'mcp:tasks:read', 'mcp:chains ', 'mcp:chains  mcp:tasks:read', 'mcp:chains mcp:tasks:read mcp:tasks:read', 'mcp:chains mcp:tasks:write mcp:tasks:read', 'mcp:chains mcp:unknown', 'mcp:chains mcp:messages:write']) {
     assert.equal(validMcpScopes(bad), false, bad);
     assert.equal(mcpConsentVersion(bad), 0, bad);
@@ -26,6 +31,7 @@ test('MCP capabilities are canonical, explicit and versioned without implicit es
 test('AI connection permissions render readable labels and survive unknown or missing scopes', () => {
   assert.deepEqual(mcpScopeLabels('mcp:chains'), ['Read chains']);
   assert.deepEqual(mcpScopeLabels('mcp:chains mcp:tasks:read mcp:issues:write'), ['Read chains', 'Read tasks', 'Manage issues']);
+  assert.deepEqual(mcpScopeLabels('mcp:chains mcp:apps:read mcp:apps:write'), ['Read chains', 'Read apps and scripts: status, runs and which secrets are set (never their values)', 'Manage apps and scripts']);
   assert.deepEqual(mcpScopeLabels('mcp:chains  mcp:legacy:thing mcp:legacy:thing'), ['Read chains', 'mcp:legacy:thing']);
   for (const missing of [undefined, null, '', 42, {}]) assert.deepEqual(mcpScopeLabels(missing), []);
   const html = renderToStaticMarkup(React.createElement(ConnectionPermissions, { grant: 'g1', scope: 'mcp:chains mcp:issues:read mcp:future:scope' }));

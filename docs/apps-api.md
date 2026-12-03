@@ -15,6 +15,9 @@ Code: [app_handlers.odin](../src/hub/transport/http/app_handlers.odin), service
   credential alone is refused.
 - The only sharing is secret links ([app-links.md](app-links.md)), which only the owner in person can make or end.
   App deletion and its preview are also limited to the owner in person.
+- AI connectors read apps over MCP with the `mcp:apps:read` permission (`apps.list`, `apps.get`, `apps.runs`):
+  see [mcp-capabilities.md](mcp-capabilities.md#apps). They act as the owner through the same service and
+  `app_authorize`; MCP never returns a secret value.
 
 ## Routes
 

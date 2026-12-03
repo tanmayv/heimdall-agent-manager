@@ -18,3 +18,22 @@ control_scopes_canonical_and_versioned :: proc(t:^testing.T) {
 	testing.expect(t,control_consent_domain(1)!=control_consent_domain(2))
 	testing.expect(t,control_consent_domain(3)=="")
 }
+
+// Apps capabilities are appended: every scope string signed before them keeps
+// exactly its rights, write never implies read, and they sort after messaging.
+@(test)
+control_scopes_apps_appended_without_implication :: proc(t:^testing.T) {
+	legacy::"mcp:chains mcp:tasks:read mcp:tasks:write mcp:agents:read mcp:agents:write mcp:instances:read mcp:instances:control mcp:memories:read mcp:memories:write mcp:projects:read mcp:projects:write mcp:issues:read mcp:issues:write mcp:artifacts:read mcp:artifacts:write mcp:chains:message"
+	testing.expect(t,control_scopes_valid(legacy) && control_consent_version(legacy)==2)
+	for capability in ([]string{"mcp:apps:read","mcp:apps:write"}) do testing.expect(t,!control_scope_has(legacy,capability),capability)
+	testing.expect(t,control_scopes_valid(legacy+" mcp:apps:read mcp:apps:write"))
+	write:="mcp:chains mcp:apps:write"
+	testing.expect(t,control_scopes_valid(write) && !control_scope_has(write,"mcp:apps:read"))
+	testing.expect(t,!control_scope_subset("mcp:chains mcp:apps:read",write))
+	for bad in ([]string{"mcp:chains mcp:apps:write mcp:apps:read","mcp:chains mcp:apps:read mcp:chains:message","mcp:chains mcp:apps:*","mcp:chains mcp:apps"}) do testing.expect(t,!control_scopes_valid(bad),bad)
+	testing.expect(t,control_job_scope_ok("mcp:chains mcp:apps:read","apps.list","read") && control_job_scope_ok("mcp:chains mcp:apps:read","apps.get","read"))
+	for denied in ([]string{"mcp:chains",write,"mcp:chains mcp:projects:read"}) do testing.expect(t,!control_job_scope_ok(denied,"apps.get","read"),denied)
+	testing.expect(t,!control_job_scope_ok("mcp:chains mcp:apps:read","apps.get","seal_resource"))
+	testing.expect(t,!control_job_scope_ok("mcp:chains mcp:apps:read","apps.runs","read"),"runs relay nothing")
+	testing.expect(t,control_catalog_tool_kind("apps.get")=="app" && control_catalog_tool_kind("apps.runs")=="")
+}
