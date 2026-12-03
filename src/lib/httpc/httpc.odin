@@ -164,6 +164,8 @@ Request :: struct {
 	max_redirects:      int,
 	// Optional: set (atomically) to true from another thread to abort => .Aborted.
 	cancel:             ^bool,
+	// Optional libcurl time to first response byte, in milliseconds (zero if none).
+	first_byte_ms: ^f64,
 	// TLS verification is on unless explicitly disabled for this request.
 	tls_skip_verify: bool,
 	// Optional exclusive trust bundle, scoped to this request.

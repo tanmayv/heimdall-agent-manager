@@ -55,8 +55,10 @@ test_speech_stream_before_completion_and_cancel :: proc(t: ^testing.T) {
 			engine: ^fake.Engine,
 			got: [dynamic]byte,
 			abort, flag: bool,
+			observed: string,
 		}
 		s := Stream{engine = &engine, got = make([dynamic]byte, context.temp_allocator), abort = abort}
+		first_byte_ms: f64
 		out, meter, err := speak(p, "नमस्ते", {voice = "hindi-voice", cancel = &s.flag}, consume = proc(ctx: rawptr, bytes: []byte) -> bool {
 			s := (^Stream)(ctx)
 			append(&s.got, ..bytes)
@@ -65,8 +67,12 @@ test_speech_stream_before_completion_and_cancel :: proc(t: ^testing.T) {
 				if s.abort do cancel(&s.flag)
 			}
 			return true
-		}, userdata = &s)
+		}, userdata = &s, first_byte_ms = &first_byte_ms, observe_text = proc(opaque: rawptr, text: string) {
+			(^Stream)(opaque).observed = text
+		})
 		fake.stop(&engine)
+		testing.expect_value(t, s.observed, "नमस्ते")
+		testing.expect(t, first_byte_ms > 0 && first_byte_ms <= out.first_audio_ms, "the first response byte must precede decoded audio")
 		testing.expect(t, engine.first_observed, "provider withheld the final bytes until the consumer saw the first")
 		testing.expect(t, out.first_audio_ms >= 0 && out.first_audio_ms < 2000)
 		if abort {

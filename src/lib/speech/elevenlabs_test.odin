@@ -160,8 +160,18 @@ speech_elevenlabs_stream_input_uses_sealed_auth_and_preserves_pcm :: proc(t: ^te
 			}
 		}
 		if mode == "cancelled" do consumer = proc(_: rawptr, _: []byte) -> bool { return false }
+		first_byte_ms: f64
+		observed: string
+		observe :: proc(opaque: rawptr, text: string) { (cast(^string)opaque)^ = text }
+		debug := mode == "collected"
 		out, meter, err := speak(provider, "नमस्ते.", {voice = "voice-override", language = "hi-IN"},
-			format = .Opus if fake.opus else .PCM, consume = consumer, userdata = &collected)
+			format = .Opus if fake.opus else .PCM, consume = consumer, userdata = rawptr(&observed) if debug else rawptr(&collected),
+			observe_text = observe if debug else nil, first_byte_ms = &first_byte_ms if debug else nil)
+		if debug {
+			// Match the fake's actual input assertion below, including the adapter's required trailing space.
+			testing.expect_value(t, observed, "नमस्ते. ")
+			testing.expect(t, first_byte_ms > 0 && first_byte_ms <= out.first_audio_ms)
+		}
 		if expected_error != "" {
 			testing.expect_value(t, err, Speech_Error(expected_error))
 			testing.expect(t, len(err) <= len(ELEVEN_ERROR_CODE) + 2 + 48 + 3 + ELEVEN_ERROR_MESSAGE_LIMIT)

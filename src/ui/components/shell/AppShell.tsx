@@ -1,4 +1,5 @@
 import { CallProvider } from '../voice/CallProvider';
+import { VoiceDebugCard } from '../voice/VoiceDebugCard';
 import { CallConflictDialog } from '../voice/CallControls';
 import { useGetBotQuery } from '../../api/endpoints/bots';
 import { filterBotConversations } from '../settings/botsView';
@@ -994,6 +995,7 @@ function AuthGate() {
             <CallProvider key={authUserId(auth.user) || 'authenticated'}>
               <AuthenticatedShell user={auth.user || {}} />
               <CallConflictDialog />
+              <VoiceDebugCard />
             </CallProvider>
           </DeviceVaultGate>
         </AuthUserProvider>

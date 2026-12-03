@@ -1,6 +1,7 @@
 package main
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
@@ -171,7 +172,9 @@ voice_bridge_playback_transport_failure_emits_a_tts_error_and_finishes_the_turn 
 	// Model a completed synthesis job whose HTTP connection failed before audio
 	// arrived. Exercise the call relay, not just the error classification.
 	job := new(Bridge_Voice_TTS)
-	job.done, job.error = true, "connect failed"
+	job.done = true
+	// Match worker-owned error storage, which the relay frees on completion.
+	job.error = speech.Speech_Error(strings.clone("connect failed", runtime.heap_allocator()))
 	job.worker = thread.create_and_start_with_data(nil, proc(_: rawptr) {})
 	if !testing.expect(t, job.worker != nil) {
 		bridge_voice_tts_free_job(job)
@@ -388,4 +391,85 @@ voice_bridge_batch_silence_filter_keeps_real_short_answers :: proc(t: ^testing.T
 		testing.expect(t, strings.contains(entry.outbound[expected-1], `"type":"speech.ready"`))
 		testing.expect(t, strings.contains(entry.outbound[expected-1], "voice_stt_failed") == (row.code != ""))
 	}
+}
+
+@(test)
+voice_bridge_debug_filter_is_opt_in_and_captures_fully_removed_code :: proc(t: ^testing.T) {
+	enabled_values := [?]bool{false, true}
+	for enabled in enabled_values {
+		entry := Bridge_Voice_Attachment{debug_report = enabled, tts_command = c.Voice_Test_Command{}}
+		defer {
+			bridge_voice_tts_destroy(&entry)
+			for raw in entry.outbound do delete(raw)
+			delete(entry.outbound)
+		}
+		text := "\x60\x60\x60odin\nprivate.call()\n\x60\x60\x60"
+		bridge_voice_tts_text(&entry, {turn_id = "reply", turn_seq = 1, text = text, final = true})
+		if !testing.expect_value(t, len(entry.outbound), 2 if enabled else 0) do return
+		testing.expect_value(t, len(entry.groups), 0)
+		if !enabled do continue
+		for raw, i in entry.outbound {
+			frame: c.Voice_Live_Frame
+			if !testing.expect(t, json.unmarshal_string(raw, &frame, allocator = context.temp_allocator) == nil) do return
+			control, ok := frame.control.?
+			if !testing.expect(t, ok) do return
+			testing.expect_value(t, control.type, "debug.tts")
+			testing.expect_value(t, control.stage, "filter_before" if i == 0 else "filter_after")
+			testing.expect_value(t, control.text, text if i == 0 else "")
+			testing.expect_value(t, control.segment_id, "1")
+			testing.expect(t, control.debug_last && control.debug_part == 1)
+		}
+	}
+}
+
+@(test)
+voice_bridge_debug_batch_reports_provider_timing_and_filtered_hypothesis :: proc(t: ^testing.T) {
+	sync.mutex_guard(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator() // Real speech worker and call loop exchange heap-owned frames.
+	entry := Bridge_Voice_Attachment{id = "debug_fixture", codec = "pcm16", debug_report = true}
+	defer {
+		bridge_voice_file_destroy(&entry.file_stt)
+		delete(entry.utterance)
+		delete(entry.pcm_or_ogg)
+		clear_voice_queue(&entry.outbound)
+		delete(entry.outbound)
+	}
+	engine: fake.Engine
+	if !testing.expect(t, fake.start(&engine, `{"text":"Thanks for watching.","segments":[{"no_speech_prob":0.9}]}`)) do return
+	defer fake.destroy(&engine)
+	entry.stt_command = c.Voice_Test_Command{config = {protocol = "openai-transcriptions", model = "whisper-1",
+		base_path = "/v1", connect_timeout_ms = 1500, request_timeout_ms = 3000,
+		location = {kind = "bridge", bridge_id = bridge_config.daemon_id, scheme = "http", host = "127.0.0.1", port = engine.port}}}
+	entry.language.pinned = "en"
+	bridge_voice_stt_start(&entry, "utterance")
+	resize(&entry.pcm_or_ogg, BRIDGE_VOICE_PCM_BYTES_PER_SECOND / 2)
+	voice_test_pcm(entry.pcm_or_ogg[:], 700)
+	bridge_voice_stt_finish(&entry)
+	if !testing.expect(t, entry.file_stt != nil) do return
+	thread.join(entry.file_stt.worker)
+	fake.stop(&engine)
+	bridge_voice_stt_poll(&entry)
+
+	stages := [?]string{"batch_start", "batch_first_byte", "batch_end", "batch_result_filtered"}
+	next_stage := 0
+	first_ms: f64
+	for raw in entry.outbound {
+		frame: c.Voice_Live_Frame
+		if !testing.expect(t, json.unmarshal_string(raw, &frame, allocator = context.temp_allocator) == nil) do return
+		control, ok := frame.control.?
+		if !testing.expect(t, ok) do return
+		testing.expect(t, control.type != "transcript.final", "filtered transcription may not become a final reply")
+		if control.type != "debug.stt" do continue
+		if !testing.expect(t, next_stage < len(stages)) do return
+		testing.expect_value(t, control.stage, stages[next_stage])
+		testing.expect_value(t, control.utterance_id, "utterance")
+		testing.expect_value(t, control.segment_id, "1")
+		testing.expect_value(t, control.debug_seq, next_stage + 1)
+		if control.stage == "batch_first_byte" do first_ms = control.debug_ms
+		if control.stage == "batch_end" do testing.expectf(t, first_ms > 0 && control.debug_ms >= first_ms,
+			"expected end >= first byte > 0, got end %v ms and first byte %v ms", control.debug_ms, first_ms)
+		if control.stage == "batch_result_filtered" do testing.expect_value(t, control.text, "Thanks for watching.")
+		next_stage += 1
+	}
+	testing.expect_value(t, next_stage, len(stages))
 }

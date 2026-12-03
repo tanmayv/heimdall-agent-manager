@@ -120,7 +120,7 @@ Realtime_Event :: struct {
 	error: Speech_Error,
 }
 
-realtime_poll :: proc(stt: ^Realtime_STT) -> (event: Realtime_Event, more: bool) {
+realtime_poll :: proc(stt: ^Realtime_STT, received_text: ^bool = nil) -> (event: Realtime_Event, more: bool) {
 	if !stt.connected do return {}, false
 	buf: [4096]byte
 	n, chunk, ok := httpc.websocket_receive(&stt.socket, buf[:])
@@ -134,6 +134,7 @@ realtime_poll :: proc(stt: ^Realtime_STT) -> (event: Realtime_Event, more: bool)
 	}
 	if chunk.kind == .Again do return {}, false
 	if chunk.kind != .Text do return {}, true
+	if received_text != nil && n > 0 do received_text^ = true
 	if n > 256*1024-len(stt.buffer) do return {error = "voice_realtime_frame_limit"}, false
 	append(&stt.buffer, ..buf[:n])
 	if chunk.bytes_left != 0 || chunk.continuation do return {}, true

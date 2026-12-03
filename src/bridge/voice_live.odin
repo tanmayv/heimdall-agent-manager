@@ -31,6 +31,7 @@ Bridge_Voice_Attachment :: struct {
 	id, open: string,
 	inbound, outbound: [dynamic]string,
 	in_bytes, out_bytes: int,
+	debug_wire_seq: [2]int,
 	stop, finished: bool,
 	// The rest belongs exclusively to the attachment worker.
 	stt: speech.Realtime_STT,
@@ -41,6 +42,10 @@ Bridge_Voice_Attachment :: struct {
 	language: speech.Language_Policy,
 	voice_by_language: map[string]string,
 	collecting, waiting, stt_failed: bool,
+	// Immutable after open. Only the attachment worker owns the counters/ticks.
+	debug_report, debug_stt_first_frame, debug_stt_first_result: bool,
+	debug_filter_seq, debug_stt_seq: int,
+	debug_stt_start: time.Tick,
 	last_speech, speech_started: time.Tick,
 	pcm_or_ogg: [dynamic]byte,
 	filter: speech.Speakable_Filter,
@@ -63,6 +68,8 @@ Bridge_Voice_File_STT :: struct {
 	cancel, done: bool,
 	text, detected, err: string,
 	http_status: int,
+	debug_utterance: string,
+	debug_id: int,
 }
 
 Bridge_Voice_TTS :: struct {
@@ -72,6 +79,8 @@ Bridge_Voice_TTS :: struct {
 	turn_seq: u64,
 	audio: [dynamic]byte,
 	done, cancel, started: bool,
+	debug_start: time.Tick,
+	debug_first: bool,
 	worker: ^thread.Thread,
 	error: speech.Speech_Error,
 }
@@ -207,14 +216,25 @@ bridge_voice_pop :: proc(entry: ^Bridge_Voice_Attachment) -> string {
 	return raw
 }
 
-bridge_voice_emit :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_Frame) -> bool {
+bridge_voice_emit :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_Frame, debug := false) -> bool {
 	frame := frame
 	frame.session_id = entry.id
 	if frame.type == "" do frame.type = c.VOICE_DATA
+	if debug do sync.mutex_lock(&bridge_voice_mu)
+	defer if debug do sync.mutex_unlock(&bridge_voice_mu)
+	if debug {
+		control, _ := frame.control.?
+		role := 0 if control.type == "debug.stt" else 1
+		entry.debug_wire_seq[role] += 1
+		control.debug_seq = entry.debug_wire_seq[role]
+		frame.control = control
+	}
 	bytes, err := json.marshal(frame, allocator = context.temp_allocator)
 	if err != nil || len(bytes) > 8192 do return false
-	sync.mutex_guard(&bridge_voice_mu)
+	if !debug do sync.mutex_lock(&bridge_voice_mu)
+	defer if !debug do sync.mutex_unlock(&bridge_voice_mu)
 	if sync.atomic_load(&entry.stop) || len(bytes) > BRIDGE_VOICE_QUEUE_CAP-entry.out_bytes do return false
+	if debug && len(bytes) + entry.out_bytes > BRIDGE_VOICE_QUEUE_CAP / 4 do return false
 	append(&entry.outbound, strings.clone(string(bytes)))
 	entry.out_bytes += len(bytes)
 	return true
@@ -222,6 +242,37 @@ bridge_voice_emit :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_F
 
 bridge_voice_control :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_Live_Control) -> bool {
 	return bridge_voice_emit(entry, {control = control})
+}
+
+bridge_voice_debug_control :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_Live_Control) -> bool {
+	return bridge_voice_emit(entry, {control = control}, debug = true)
+}
+
+// Opt-in controls are ephemeral and best effort. Use only diagnostic scalars
+// and speech-route text. Never forward provider configuration or error bodies.
+bridge_voice_debug_text :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_Live_Control, text: string) {
+	control := control
+	remaining := text
+	for part := 1; ; part += 1 {
+		n := min(1024, len(remaining))
+		// Split on UTF-8 boundaries, leaving room for worst-case JSON escaping.
+		for n < len(remaining) && (remaining[n] & 0xc0) == 0x80 do n -= 1
+		control.text = remaining[:n]
+		control.debug_part, control.debug_last = part, n == len(remaining)
+		if !bridge_voice_debug_control(entry, control) || control.debug_last do break
+		remaining = remaining[n:]
+	}
+}
+
+bridge_voice_debug_elapsed :: proc(start: time.Tick) -> f64 {
+	return f64(time.tick_since(start)) / f64(time.Millisecond)
+}
+
+bridge_voice_debug_stt_job :: proc(entry: ^Bridge_Voice_Attachment, job: ^Bridge_Voice_File_STT) {
+	if !entry.debug_report do return
+	entry.debug_stt_seq += 1
+	job.debug_id = entry.debug_stt_seq
+	job.debug_utterance = strings.clone(entry.utterance)
 }
 
 bridge_voice_log_error :: proc(session_id: string, command: Maybe(c.Voice_Test_Command),
@@ -315,6 +366,7 @@ bridge_voice_worker :: proc(data: rawptr) {
 	if json.unmarshal_string(entry.open, &input, allocator = virtual.arena_allocator(&open_arena)) != nil do return
 	entry.start_tick = time.tick_now()
 	entry.stt_command, entry.tts_command = input.stt, input.tts
+	entry.debug_report = input.debug_report
 	entry.language.pinned, entry.voice_by_language = input.language, input.voice_by_language
 	defer bridge_voice_stt_reset(entry, true)
 	defer bridge_voice_file_destroy(&entry.file_stt)
@@ -324,6 +376,10 @@ bridge_voice_worker :: proc(data: rawptr) {
 	if stt, ok := input.stt.?; ok {
 		entry.codec = bridge_voice_codec(stt, input.browser_ogg_opus)
 		if !bridge_voice_control(entry, {type = "voice_codec", codec = entry.codec}) do return
+	}
+	if entry.debug_report {
+		if stt, ok := input.stt.?; ok do bridge_voice_debug_text(entry, {type = "debug.stt", stage = "provider", language = input.language}, stt.config.name)
+		if tts, ok := input.tts.?; ok do bridge_voice_debug_text(entry, {type = "debug.tts", stage = "provider", language = input.language}, tts.config.name)
 	}
 	for !sync.atomic_load(&entry.stop) {
 		free_all(context.temp_allocator)
@@ -379,6 +435,11 @@ bridge_voice_stt_reset :: proc(entry: ^Bridge_Voice_Attachment, close: bool) {
 	entry.collecting, entry.waiting = false, false
 	if entry.snapshot_stt != nil do speech.cancel(&entry.snapshot_stt.cancel)
 	entry.snapshot_bytes = 0
+	if entry.debug_report && entry.debug_stt_start != {} {
+		_ = bridge_voice_debug_control(entry, {type = "debug.stt", stage = "realtime_end", utterance_id = entry.utterance,
+			debug_ms = bridge_voice_debug_elapsed(entry.debug_stt_start)})
+		entry.debug_stt_start = {}
+	}
 	if entry.utterance != "" do bridge_voice_required_control(entry, {type = "speech.ready",
 		utterance_id = entry.utterance, error = "voice_stt_failed" if entry.stt_failed else ""})
 	entry.stt_failed = false
@@ -396,6 +457,10 @@ bridge_voice_stt_start :: proc(entry: ^Bridge_Voice_Attachment, id: string) {
 		return
 	}
 	entry.utterance = strings.clone(id)
+	if entry.debug_report && c.voice_realtime_stt_protocol(command.config.protocol) {
+		entry.debug_stt_start, entry.debug_stt_first_frame, entry.debug_stt_first_result = time.tick_now(), false, false
+		_ = bridge_voice_debug_control(entry, {type = "debug.stt", stage = "realtime_start", utterance_id = id})
+	}
 	if c.voice_realtime_stt_protocol(command.config.protocol) && !entry.stt.connected {
 		p, err := bridge_voice_provider(command)
 		if err != "" { bridge_voice_stt_error(entry, err); bridge_voice_stt_reset(entry, true); return }
@@ -463,6 +528,7 @@ bridge_voice_stt_finish :: proc(entry: ^Bridge_Voice_Attachment) {
 	job.pcm = entry.codec == "pcm16"
 	job.language = strings.clone(speech.stt_language(entry.language.locked, entry.language.pinned))
 	entry.pcm_or_ogg = nil
+	bridge_voice_debug_stt_job(entry, job)
 	job.worker = thread.create_and_start_with_data(job, bridge_voice_file_worker)
 	if job.worker == nil {
 		bridge_voice_file_free(job)
@@ -503,18 +569,41 @@ bridge_voice_file_worker :: proc(data: rawptr) {
 		p.config.request_timeout_ms = min(p.config.request_timeout_ms, BRIDGE_VOICE_SNAPSHOT_TIMEOUT_MS)
 	}
 	if sync.atomic_load(&job.cancel) || !bridge_voice_control(entry, {type = "meter.stt"}) do return
+	first_byte_ms: f64
+	debug_start: time.Tick
+	debug_id: string
+	debug_stage := ""
+	if entry.debug_report {
+		debug_id = fmt.tprintf("%d", job.debug_id)
+		debug_stage = "snapshot" if job.advisory else "final"
+		debug_start = time.tick_now()
+		_ = bridge_voice_debug_control(entry, {type = "debug.stt", stage = "batch_start", utterance_id = job.debug_utterance,
+			segment_id = debug_id, language = job.language, codec = debug_stage})
+	}
 	result, _, stt_err := speech.transcribe(p, clip, {language = job.language,
 		detect_language = true, whisper_confidence = true, cancel = &job.cancel}, max_seconds = 60,
-		http_status = &job.http_status)
+		http_status = &job.http_status, first_byte_ms = &first_byte_ms if entry.debug_report else nil)
+	if entry.debug_report {
+		if first_byte_ms > 0 do _ = bridge_voice_debug_control(entry, {type = "debug.stt", stage = "batch_first_byte", utterance_id = job.debug_utterance,
+			segment_id = debug_id, debug_ms = first_byte_ms})
+		_ = bridge_voice_debug_control(entry, {type = "debug.stt", stage = "batch_end", utterance_id = job.debug_utterance,
+			segment_id = debug_id, debug_ms = bridge_voice_debug_elapsed(debug_start)})
+	}
 	if stt_err != "" { job.err = strings.clone(string(stt_err)); return }
 	job.recognized = true
-	if bridge_voice_filter_transcript(result, evidence) do return
-	if job.advisory && len(result.text) > BRIDGE_VOICE_TRANSCRIPT_CAP do return
+	filtered := bridge_voice_filter_transcript(result, evidence)
+	oversized := job.advisory && len(result.text) > BRIDGE_VOICE_TRANSCRIPT_CAP
+	if entry.debug_report && len(result.text) <= BRIDGE_VOICE_TRANSCRIPT_CAP {
+		bridge_voice_debug_text(entry, {type = "debug.stt", stage = "batch_result_filtered" if filtered else "batch_result",
+			utterance_id = job.debug_utterance, segment_id = debug_id, language = result.language}, result.text)
+	}
+	if filtered || oversized do return
 	job.text, job.detected = strings.clone(result.text), strings.clone(result.language)
 }
 
 bridge_voice_file_free :: proc(job: ^Bridge_Voice_File_STT) {
 	delete(job.clip)
+	delete(job.debug_utterance)
 	delete(job.language)
 	delete(job.text)
 	delete(job.detected)
@@ -565,6 +654,7 @@ bridge_voice_snapshot_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 	job.attachment, job.pcm, job.advisory = entry, true, true
 	job.language = strings.clone(language)
 	append(&job.clip, ..entry.pcm_or_ogg[:])
+	bridge_voice_debug_stt_job(entry, job)
 	job.worker = thread.create_and_start_with_data(job, bridge_voice_file_worker)
 	if job.worker == nil { bridge_voice_file_free(job); return }
 	entry.snapshot_stt = job
@@ -600,7 +690,19 @@ bridge_voice_stt_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		return
 	}
 	for _ in 0..<8 {
-		ev, more := speech.realtime_poll(&entry.stt)
+		received_text: bool
+		ev, more := speech.realtime_poll(&entry.stt, &received_text if entry.debug_report && !entry.debug_stt_first_frame else nil)
+		if received_text && entry.debug_stt_start != {} {
+			entry.debug_stt_first_frame = true
+			_ = bridge_voice_debug_control(entry, {type = "debug.stt", stage = "realtime_first_frame", utterance_id = entry.utterance,
+				debug_ms = bridge_voice_debug_elapsed(entry.debug_stt_start)})
+		}
+		if entry.debug_report && entry.debug_stt_start != {} && !entry.debug_stt_first_result &&
+			(ev.text != "" || ev.final || ev.replacement || ev.error != "") {
+			entry.debug_stt_first_result = true
+			_ = bridge_voice_debug_control(entry, {type = "debug.stt", stage = "realtime_first_result", utterance_id = entry.utterance,
+				debug_ms = bridge_voice_debug_elapsed(entry.debug_stt_start)})
+		}
 		if ev.error != "" {
 			bridge_voice_stt_error(entry, string(ev.error))
 			bridge_voice_stt_reset(entry, true)
@@ -657,6 +759,15 @@ bridge_voice_tts_text :: proc(entry: ^Bridge_Voice_Attachment, message: c.Voice_
 	delete(entry.markdown_tail)
 	entry.markdown_tail = next_markdown
 	filtered := speech.filter_lines(&entry.filter, complete)
+	if entry.debug_report {
+		entry.debug_filter_seq += 1
+		filter_id := fmt.tprintf("%d", entry.debug_filter_seq)
+		control := c.Voice_Live_Control{type = "debug.tts", stage = "filter_before", turn_id = entry.turn,
+			turn_seq = entry.turn_seq, segment_id = filter_id, final = message.final}
+		bridge_voice_debug_text(entry, control, complete)
+		control.stage = "filter_after"
+		bridge_voice_debug_text(entry, control, filtered)
+	}
 	separator := " " if entry.tail != "" && filtered != "" else ""
 	text := strings.concatenate({entry.tail, separator, filtered}, context.temp_allocator)
 	if len(text) > 16*1024 {
@@ -825,9 +936,32 @@ bridge_voice_tts_worker :: proc(data: rawptr) {
 	p, resolve_err := bridge_voice_provider(cmd)
 	if resolve_err != "" { err = speech.Speech_Error(resolve_err); return }
 	if !bridge_voice_control(entry, {type = "meter.tts"}) { err = "voice_backpressure"; return }
+	if entry.debug_report {
+		job.debug_start = time.tick_now()
+		_ = bridge_voice_debug_control(entry, {type = "debug.tts", stage = "request_start",
+			turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id})
+	}
+	first_byte_ms: f64
+	defer if entry.debug_report {
+		if first_byte_ms > 0 do _ = bridge_voice_debug_control(entry, {type = "debug.tts", stage = "request_first_byte",
+			turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id, debug_ms = first_byte_ms})
+		_ = bridge_voice_debug_control(entry, {type = "debug.tts", stage = "request_end", turn_id = job.turn,
+			turn_seq = job.turn_seq, segment_id = job.segment_id, debug_ms = bridge_voice_debug_elapsed(job.debug_start)})
+	}
+	observe_text :: proc(opaque: rawptr, text: string) {
+		j := (^Bridge_Voice_TTS)(opaque)
+		bridge_voice_debug_text(j.attachment, {type = "debug.tts", stage = "request_text",
+			turn_id = j.turn, turn_seq = j.turn_seq, segment_id = j.segment_id}, text)
+	}
 	_, _, err = speech.speak(p, job.text, {voice = job.voice, cancel = &job.cancel},
 		consume = proc(opaque: rawptr, bytes: []byte) -> bool {
 			j := (^Bridge_Voice_TTS)(opaque)
+			if j.attachment.debug_report && !j.debug_first && len(bytes) > 0 {
+				j.debug_first = true
+				_ = bridge_voice_debug_control(j.attachment, {type = "debug.tts", stage = "request_first_audio",
+					turn_id = j.turn, turn_seq = j.turn_seq, segment_id = j.segment_id,
+					debug_ms = bridge_voice_debug_elapsed(j.debug_start)})
+			}
 			for !sync.atomic_load(&j.cancel) && !sync.atomic_load(&j.attachment.stop) {
 				{
 					sync.mutex_guard(&j.mu)
@@ -840,5 +974,6 @@ bridge_voice_tts_worker :: proc(data: rawptr) {
 				time.sleep(5*time.Millisecond)
 			}
 			return false
-		}, userdata = job)
+		}, userdata = job, first_byte_ms = &first_byte_ms if entry.debug_report else nil,
+		observe_text = observe_text if entry.debug_report else nil)
 }

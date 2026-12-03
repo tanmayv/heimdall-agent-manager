@@ -23,6 +23,7 @@ const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
 const { default: vault } = await import('../src/ui/store/vaultSlice.ts');
 const { useVoiceCallProfile } = await import('../src/ui/api/endpoints/voiceCall.ts');
 const { VoiceSettings } = await import('../src/ui/components/settings/VoiceSettings.tsx');
+const { setExpectedUserId } = await import('../src/ui/utils/expectedUser.ts');
 const { decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
 const sample = new Uint8Array(readFileSync(new URL('../src/ui/components/settings/voice/voice-test-sample.ogg', import.meta.url)));
 
@@ -85,6 +86,25 @@ async function setup(t: import('node:test').TestContext, seed = false, probeCall
 }
 
 const uiTest = (name: string, run: (t: import('node:test').TestContext) => Promise<void>) => test(name, { timeout: 5000 }, run);
+
+uiTest('the voice debug toggle persists for this account without modifying its call profile', async t => {
+  setExpectedUserId('usr_voice_debug_fixture');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: dom.window.localStorage });
+  t.after(() => {
+    dom.window.localStorage.clear();
+    setExpectedUserId('');
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  });
+  const ui = await setup(t);
+  const toggle = ui.control('voice-debug-toggle');
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  await ui.click('voice-debug-toggle');
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(dom.window.localStorage.getItem('heimdall-voice-debug-report:usr_voice_debug_fixture'), '1');
+  assert.equal(ui.requests.some(item => item.method !== 'GET'), false);
+});
 
 uiTest('create and edit a Ninjy app without losing its environment or using a TCP service', async t => {
   const ui = await setup(t);

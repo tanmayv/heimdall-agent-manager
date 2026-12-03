@@ -320,6 +320,12 @@ perform :: proc(req: Request, t: ^Transfer) -> Error {
 	if !set_ok do return .Internal
 
 	rc := curl_easy_perform(easy)
+	if req.first_byte_ms != nil {
+		microseconds: i64 // curl_off_t
+		if curl_easy_getinfo(easy, CURLINFO_STARTTRANSFER_TIME_T, &microseconds) == CURLE_OK {
+			req.first_byte_ms^ = f64(microseconds) / 1000.0
+		}
+	}
 	code: c.long
 	_ = curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code)
 	if rc != CURLE_OK {

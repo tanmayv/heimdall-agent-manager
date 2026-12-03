@@ -556,3 +556,31 @@ voice_wake_tts_before_launch_scenario :: proc(t: ^testing.T, fixture: ^Coordinat
 voice_http_status_audio_runs_before_wake_and_failure_can_finish :: proc(t: ^testing.T) {
 	start_http_run(t, voice_wake_tts_before_launch_scenario)
 }
+
+@(test)
+voice_http_debug_relay_requires_opt_in_and_matching_bridge_role :: proc(t: ^testing.T) {
+	h: Voice_Handlers
+	h.live.sockets = make(map[string]^Voice_Live_Socket)
+	defer delete(h.live.sockets)
+	conn := Voice_Live_Socket{stt_bridge = "stt", tts_bridge = "tts", stt_generation = 1, tts_generation = 2,
+		allocator = context.allocator}
+	h.live.sockets["wire"] = &conn
+	defer {
+		for raw in conn.inbox do delete(raw)
+		delete(conn.inbox)
+	}
+	trace := `{"type":"voice_data","session_id":"wire","control":{"type":"debug.tts","stage":"filter_before","text":"private reply"}}`
+	voice_live_from_bridge(&h, "tts", 2, trace)
+	testing.expect_value(t, len(conn.inbox), 0)
+	conn.debug_report = true
+	voice_live_from_bridge(&h, "stt", 1, trace)
+	voice_live_from_bridge(&h, "tts", 1, trace)
+	testing.expect_value(t, len(conn.inbox), 0)
+	voice_live_from_bridge(&h, "tts", 2, trace)
+	if !testing.expect_value(t, len(conn.inbox), 1) do return
+	testing.expect_value(t, conn.inbox[0], trace)
+	conn.bytes = VOICE_RELAY_CAP / 4
+	voice_live_from_bridge(&h, "tts", 2, trace)
+	testing.expect_value(t, len(conn.inbox), 1)
+	testing.expect(t, !conn.failed, "diagnostic overflow must not end the call")
+}
