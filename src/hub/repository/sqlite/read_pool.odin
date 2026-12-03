@@ -29,6 +29,8 @@ Read_Pool :: struct {
 	available: sync.Cond,
 	mu: sync.Mutex,
 	generation: u64,
+	publishing: int,
+	test_commit_entered, test_commit_release: ^sync.Sema,
 	checkpoint_db: sqlite3,
 	wal_path: string,
 	worker: ^thread.Thread,
@@ -107,26 +109,38 @@ sqlite_pool_put :: proc(slot: ^Read_Slot) {
 	sync.unlock(&slot.pool.mu)
 }
 
-// Register each writer sharing the app file. SQLite invokes the commit hook
-// while it still holds the WAL write lock. Failed commits may conservatively
-// advance the generation too; they must never hide an intervening commit.
+// The commit hook runs under SQLite's write lock, but before the WAL commit
+// becomes visible. Keep a publication window open until the enclosing C
+// call returns. A reader pinning inside that window cannot later escalate.
 @(private)
 sqlite_configure_wal_writer :: proc(conn: ^Conn, p: ^Read_Pool) -> bool {
 	if !exec(conn, "PRAGMA wal_autocheckpoint=0; PRAGMA journal_size_limit=67108864;") do return false
 	sqlite3_commit_hook(conn.db, proc "c" (data: rawptr) -> c.int {
 		pool := (^Read_Pool)(data)
 		s := &repository_scope
-		if s.write && s.pin != nil && s.pin.pool == pool {
-			// Dedicated or unguarded writers need not take tx_gate. Check once
-			// more here, with SQLite's writer lock, before allowing this commit.
+		owns_snapshot := s.write && s.read_pool == pool
+		if owns_snapshot {
+			// Dedicated and unguarded writers can commit past tx_gate. Check
+			// again here, while SQLite holds the WAL writer lock.
 			if s.stale || sync.atomic_load(&pool.generation) != s.generation {
 				s.stale = true
 				s.commit_veto = true
 				return 1
 			}
-			s.generation = sync.atomic_add(&pool.generation, 1) + 1
-		} else {
-			sync.atomic_add(&pool.generation, 1)
+		}
+		call := sqlite_current_call
+		if call == nil do return 1 // fail closed if a new commit-capable raw call bypasses the C-call boundary
+		if call.publishing == nil {
+			call.publishing = pool
+			sync.atomic_add(&pool.publishing, 1)
+		}
+		generation := sync.atomic_add(&pool.generation, 1) + 1
+		if owns_snapshot do s.generation = generation
+		when ODIN_TEST {
+			if pool.test_commit_entered != nil {
+				sync.sema_post(pool.test_commit_entered)
+				sync.sema_wait(pool.test_commit_release)
+			}
 		}
 		return 0
 	}, p)

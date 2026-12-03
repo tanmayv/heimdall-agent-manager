@@ -94,27 +94,31 @@ sqlite_metrics_init :: proc(reg: ^metrics.Registry) {
 // caller (site label and slow-record file:line); call sites never pass it.
 
 sqlite3_step :: proc(pStmt: sqlite3_stmt, loc := #caller_location) -> c.int {
-	if dbt.enabled() do return sqlite_route_result(telemetry_step(pStmt, loc), loc)
+	call: SQLite_Call
+	sqlite_call_enter(&call)
+	if dbt.enabled() do return sqlite_route_result(&call, telemetry_step(pStmt, loc), loc)
 	start := time.tick_now()
 	rc := sqlite3_step_raw(pStmt)
 	sqlite_metrics_record(sqlite3_sql(pStmt), rc, time.tick_since(start))
-	return sqlite_route_result(rc, loc)
+	return sqlite_route_result(&call, rc, loc)
 }
 
 sqlite3_exec :: proc(db: sqlite3, sql: cstring, callback: rawptr, arg: rawptr, errmsg: [^]cstring, loc := #caller_location) -> c.int {
 	if repository_scope.depth > 0 && (repository_scope.pin == nil || repository_scope.pin.db != db) {
 		if !repository_scope_write(loc) do return SQLITE_BUSY_SNAPSHOT
 	}
-	return sqlite_route_result(sqlite_exec_on(db, sql, callback, arg, errmsg, loc), loc)
+	return sqlite_exec_on(db, sql, callback, arg, errmsg, loc)
 }
 
 @(private)
 sqlite_exec_on :: proc(db: sqlite3, sql: cstring, callback: rawptr, arg: rawptr, errmsg: [^]cstring, loc := #caller_location) -> c.int {
-	if dbt.enabled() do return telemetry_exec(db, sql, callback, arg, errmsg, loc)
+	call: SQLite_Call
+	sqlite_call_enter(&call)
+	if dbt.enabled() do return sqlite_route_result(&call, telemetry_exec(db, sql, callback, arg, errmsg, loc), loc)
 	start := time.tick_now()
 	rc := sqlite3_exec_raw(db, sql, callback, arg, errmsg)
 	sqlite_metrics_record(sql, rc, time.tick_since(start))
-	return rc
+	return sqlite_route_result(&call, rc, loc)
 }
 
 sqlite3_prepare_v2 :: proc(db: sqlite3, zSql: cstring, nByte: c.int, ppStmt: [^]sqlite3_stmt, pzTail: [^]cstring, loc := #caller_location) -> c.int {
@@ -123,8 +127,10 @@ sqlite3_prepare_v2 :: proc(db: sqlite3, zSql: cstring, nByte: c.int, ppStmt: [^]
 
 @(private)
 sqlite_prepare_on :: proc(db: sqlite3, zSql: cstring, nByte: c.int, ppStmt: [^]sqlite3_stmt, pzTail: [^]cstring, loc := #caller_location) -> c.int {
-	if dbt.enabled() do return telemetry_prepare(db, zSql, nByte, ppStmt, pzTail, loc)
-	return sqlite3_prepare_v2_raw(db, zSql, nByte, ppStmt, pzTail)
+	call: SQLite_Call
+	sqlite_call_enter(&call)
+	if dbt.enabled() do return sqlite_route_result(&call, telemetry_prepare(db, zSql, nByte, ppStmt, pzTail, loc), loc)
+	return sqlite_route_result(&call, sqlite3_prepare_v2_raw(db, zSql, nByte, ppStmt, pzTail), loc)
 }
 
 @(private)
@@ -133,11 +139,27 @@ sqlite_prepare_discard :: proc(stmt: sqlite3_stmt) -> c.int {
 }
 
 sqlite3_finalize :: proc(pStmt: sqlite3_stmt, loc := #caller_location) -> c.int {
+	call: SQLite_Call
+	sqlite_call_enter(&call)
 	pin: ^Read_Slot
 	if pStmt != nil do pin = sqlite_pool_statement_pin(sqlite3_db_handle(pStmt))
 	defer if pin != nil do sqlite_pool_put(pin)
-	if pStmt != nil && dbt.enabled() do return sqlite_route_result(telemetry_finalize(pStmt, loc), loc)
-	return sqlite_route_result(sqlite3_finalize_raw(pStmt), loc)
+	if pStmt != nil && dbt.enabled() do return sqlite_route_result(&call, telemetry_finalize(pStmt, loc), loc)
+	return sqlite_route_result(&call, sqlite3_finalize_raw(pStmt), loc)
+}
+
+sqlite3_reset :: proc(stmt: sqlite3_stmt, loc := #caller_location) -> c.int {
+	call: SQLite_Call
+	sqlite_call_enter(&call)
+	return sqlite_route_result(&call, sqlite3_reset_raw(stmt), loc)
+}
+
+@(private)
+sqlite_main_snapshot_mutex_enter :: proc(db: sqlite3) -> rawptr {
+	assert(repository_scope.locked)
+	mu := sqlite3_db_mutex(db)
+	if mu != nil do sqlite3_mutex_enter_raw(mu)
+	return mu
 }
 
 sqlite3_mutex_enter :: proc(mutex: rawptr, loc := #caller_location) {
@@ -153,7 +175,24 @@ sqlite_expect_stale_escalation: bool
 sqlite_escalation_test_site: runtime.Source_Code_Location
 
 @(private)
-sqlite_route_result :: proc(rc: c.int, loc: runtime.Source_Code_Location) -> c.int {
+SQLite_Call :: struct {
+	previous: ^SQLite_Call,
+	publishing: ^Read_Pool,
+}
+
+@(thread_local, private)
+sqlite_current_call: ^SQLite_Call
+
+@(private)
+sqlite_call_enter :: #force_inline proc(call: ^SQLite_Call) {
+	call.previous = sqlite_current_call
+	sqlite_current_call = call
+}
+
+@(private)
+sqlite_route_result :: proc(call: ^SQLite_Call, rc: c.int, loc: runtime.Source_Code_Location) -> c.int {
+	sqlite_current_call = call.previous
+	if pool := call.publishing; pool != nil do sync.atomic_sub(&pool.publishing, 1)
 	if !repository_scope.commit_veto do return rc
 	repository_scope.commit_veto = false
 	sqlite_escalation_observe(loc, true)

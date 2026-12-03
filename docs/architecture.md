@@ -495,7 +495,10 @@ The full walkthrough, with every field and the reviewer checklist (G1-G12), is
 
 The Hub routes ordinary SQLite reads automatically at the repository boundary.
 A read scope pins one query-only connection for its snapshot. Standalone
-reads hold a pin until the statement is finalized. Write units of work stay
+reads hold a pin until the statement is finalized. An exhausted scope falls
+back to a single protected read transaction on the main connection. A scope
+that crosses a write publication window can still read its snapshot, but it
+cannot promote that snapshot to a write. Write units of work stay
 on the main connection, where they can see their own writes. An explicit
 SQLite connection lock or transaction command takes the write gate first.
 WAL autocheckpoints are disabled on Hub writers. A separate worker runs

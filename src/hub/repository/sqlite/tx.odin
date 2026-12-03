@@ -372,11 +372,16 @@ Repository_Tx_Guard :: struct { entered: bool }
 Repository_Scope :: struct {
 	depth: int,
 	write: bool,
+	locked: bool,
 	stale: bool,
 	commit_veto: bool,
 	token: dbt.Lock_Token,
 	profile_acquired: i64,
 	pin: ^Read_Slot,
+	read_pool: ^Read_Pool,
+	fallback_db: sqlite3,
+	fallback_mutex: rawptr,
+	snapshot_certain: bool,
 	generation: u64,
 }
 
@@ -400,17 +405,36 @@ tx_repository_enter :: proc(mode := Repository_Tx_Mode.Auto, loc := #caller_loca
 }
 
 @(private)
-repository_scope_write :: proc(loc: runtime.Source_Code_Location) -> bool {
+repository_scope_lock :: proc() {
 	s := &repository_scope
-	if s.depth == 0 do return true
-	if s.write do return !s.stale
+	if s.locked do return
 	lockorder.assert_tx_mutex_allowed()
 	profile_t0 := dbt.profile_start()
 	s.token = tx_gate_lock(&tx_gate)
 	s.profile_acquired = dbt.profile_acquired(.Uow_Tx, profile_t0)
+	s.locked = true
+}
+
+@(private)
+repository_scope_end_fallback :: proc(loc: runtime.Source_Code_Location) {
+	s := &repository_scope
+	if s.fallback_db == nil do return
+	_ = sqlite_exec_on(s.fallback_db, "ROLLBACK;", nil, nil, nil, loc)
+	sqlite3_mutex_leave(s.fallback_mutex)
+	s.fallback_db = nil
+	s.fallback_mutex = nil
+}
+
+@(private)
+repository_scope_write :: proc(loc: runtime.Source_Code_Location) -> bool {
+	s := &repository_scope
+	if s.depth == 0 do return true
+	if s.write do return !s.stale
+	repository_scope_lock()
 	s.write = true
-	if s.pin != nil {
-		s.stale = sync.atomic_load(&s.pin.pool.generation) != s.generation
+	if s.read_pool != nil {
+		s.stale = !s.snapshot_certain || sync.atomic_load(&s.read_pool.generation) != s.generation
+		repository_scope_end_fallback(loc)
 		sqlite_escalation_observe(loc, s.stale)
 	}
 	return !s.stale
@@ -428,7 +452,8 @@ tx_repository_leave :: proc(guard: Repository_Tx_Guard) {
 		_ = sqlite3_exec(s.pin.db, "ROLLBACK;", nil, nil, nil)
 		sqlite_pool_put(s.pin)
 	}
-	if s.write {
+	repository_scope_end_fallback(#location())
+	if s.locked {
 		dbt.profile_released(.Uow_Tx, s.profile_acquired)
 		tx_gate_unlock(&tx_gate, s.token)
 	}

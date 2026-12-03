@@ -253,10 +253,16 @@ test_read_pool_exhaustion_and_connection_local_pragma :: proc(t: ^testing.T) {
 	rc := sqlite3_prepare_v2(f.main.db, "SELECT n FROM probe;", -1, &stmt, nil)
 	testing.expect(t, rc == SQLITE_OK && sqlite3_db_handle(stmt) == f.main.db, "a scoped lookup falls back after the short pool wait")
 	_ = sqlite3_finalize(stmt)
+	rc = sqlite3_prepare_v2(f.main.db, "INSERT INTO probe VALUES(3);", -1, &stmt, nil)
+	if testing.expect(t, rc == SQLITE_OK && sqlite3_db_handle(stmt) == f.main.db, "a current fallback read can escalate on main") {
+		testing.expect_value(t, sqlite3_step(stmt), c.int(SQLITE_DONE))
+		testing.expect_value(t, sqlite3_get_autocommit(f.main.db), c.int(1))
+	}
+	_ = sqlite3_finalize(stmt)
 	tx_repository_leave(guard)
 
 	n, ok := pool_test_query(f.main.db, "SELECT count(*) FROM probe;")
-	testing.expect(t, ok && n == 0, "a second unguarded lookup can finish while the first holds the only pool slot")
+	testing.expect(t, ok && n == 1, "a second unguarded lookup can finish while the first holds the only pool slot")
 	// PRAGMA query_only=OFF can take effect during prepare, so it must
 	// never be probed on the pool even though SQLite reports it readonly.
 	_ = sqlite3_finalize(pin)
@@ -265,4 +271,101 @@ test_read_pool_exhaustion_and_connection_local_pragma :: proc(t: ^testing.T) {
 	_ = sqlite3_finalize(stmt)
 	query_only, read := pool_test_query(f.pool.slots[0].db, "PRAGMA query_only;")
 	testing.expect(t, read && query_only == 1, "the pooled connection was never reconfigured by the probe")
+}
+
+@(test)
+test_read_pool_snapshot_during_commit_publication_cannot_escalate :: proc(t: ^testing.T) {
+	f: Pool_Fixture
+	defer pool_fixture_destroy(&f)
+	if !pool_fixture_init(&f, t) do return
+	writer, ok, _ := open(f.path)
+	if !testing.expect(t, ok) do return
+	defer close(&writer)
+	entered, release: sync.Sema
+	f.pool.test_commit_entered = &entered
+	f.pool.test_commit_release = &release
+	worker := thread.create_and_start_with_poly_data(&writer, proc(conn: ^Conn) {
+		_ = exec(conn, "INSERT INTO probe VALUES(7);")
+	})
+	hook_entered := sync.sema_wait_with_timeout(&entered, time.Second)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	n, read := pool_test_query(f.main.db, "SELECT count(*) FROM probe;")
+	sync.sema_post(&release)
+	thread.join(worker)
+	thread.destroy(worker)
+	f.pool.test_commit_entered = nil
+	f.pool.test_commit_release = nil
+	testing.expect(t, hook_entered && read && n == 0, "reader observed the old WAL view after the commit hook ran")
+	testing.expect_value(t, sync.atomic_load(&f.pool.publishing), 0)
+	sqlite_expect_stale_escalation = true
+	defer sqlite_expect_stale_escalation = false
+	stmt: sqlite3_stmt
+	rc := sqlite3_prepare_v2(f.main.db, "INSERT INTO probe VALUES(8);", -1, &stmt, nil)
+	testing.expect(t, rc == SQLITE_BUSY_SNAPSHOT && stmt == nil, "the old snapshot must not authorize a write after publication")
+	if stmt != nil do sqlite3_finalize(stmt)
+}
+
+@(test)
+test_read_pool_prepare_failure_cannot_read_uncommitted_schema :: proc(t: ^testing.T) {
+	check :: proc(t: ^testing.T, exhaust: bool) {
+		f: Pool_Fixture
+		defer pool_fixture_destroy(&f)
+		if !pool_fixture_init(&f, t, 1) do return
+		pin: sqlite3_stmt
+		if exhaust {
+			if !testing.expect_value(t, sqlite3_prepare_v2(f.main.db, "SELECT n FROM probe;", -1, &pin, nil), c.int(SQLITE_OK)) do return
+		}
+		defer sqlite3_finalize(pin)
+		factory_impl: SQLite_Unit_Of_Work_Factory
+		factory := new_unit_of_work_factory(&factory_impl, &f.main, nil)
+		uow, ok, _ := iface.unit_of_work_begin(&factory)
+		if !testing.expect(t, ok) do return
+		if !testing.expect(t, exec(&f.main, "CREATE TABLE private_schema(secret INTEGER); INSERT INTO private_schema VALUES(42);")) {
+			iface.unit_of_work_rollback(&uow)
+			return
+		}
+		Job :: struct { conn: ^Conn, completed: sync.Sema, rc: c.int }
+		job := Job{conn = &f.main}
+		worker := thread.create_and_start_with_poly_data(&job, proc(j: ^Job) {
+			stmt: sqlite3_stmt
+			j.rc = sqlite3_prepare_v2(j.conn.db, "SELECT secret FROM private_schema;", -1, &stmt, nil)
+			_ = sqlite3_finalize(stmt)
+			sync.sema_post(&j.completed)
+		})
+		before_rollback := sync.sema_wait_with_timeout(&job.completed, time.Second)
+		iface.unit_of_work_rollback(&uow)
+		thread.join(worker)
+		thread.destroy(worker)
+		testing.expect(t, before_rollback && job.rc == 1, "the isolated reader must report a missing table without touching main")
+	}
+	check(t, false)
+	check(t, true)
+}
+
+@(test)
+test_read_pool_exhausted_scope_keeps_main_snapshot :: proc(t: ^testing.T) {
+	f: Pool_Fixture
+	defer pool_fixture_destroy(&f)
+	if !pool_fixture_init(&f, t, 1) do return
+	writer, ok, _ := open(f.path)
+	if !testing.expect(t, ok) do return
+	defer close(&writer)
+
+	pin: sqlite3_stmt
+	if !testing.expect_value(t, sqlite3_prepare_v2(f.main.db, "SELECT n FROM probe;", -1, &pin, nil), c.int(SQLITE_OK)) do return
+	defer sqlite3_finalize(pin)
+	guard := tx_repository_enter()
+	first, first_ok := pool_test_query(f.main.db, "SELECT count(*) FROM probe;")
+	testing.expect(t, first_ok && first == 0)
+	worker := thread.create_and_start_with_poly_data(&writer, proc(conn: ^Conn) {
+		_ = exec(conn, "INSERT INTO probe VALUES(7);")
+	})
+	thread.join(worker)
+	thread.destroy(worker)
+	second, second_ok := pool_test_query(f.main.db, "SELECT count(*) FROM probe;")
+	testing.expect(t, second_ok && second == 0, "dedicated commit must not move the exhausted scope's view")
+	tx_repository_leave(guard)
+	after, after_ok := pool_test_query(f.main.db, "SELECT count(*) FROM probe;")
+	testing.expect(t, after_ok && after == 1, "leaving the guard must release the old snapshot")
 }

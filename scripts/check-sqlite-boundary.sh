@@ -7,7 +7,7 @@ check() {
 	local file line body matches failed=0
 	matches=$(
 		cd -- "$root" || exit 2
-		grep -nRE --include='*.odin' '(^|[^[:alnum:]_])sqlite3_(open(_v2)?|prepare_v2|exec|step|finalize|mutex_enter)_raw([^[:alnum:]_]|$)|link_name[[:space:]]*=[[:space:]]*"sqlite3_(open(_v2)?|prepare_v2|exec|step|finalize|mutex_enter)"' src/hub tests
+		grep -nRE --include='*.odin' '(^|[^[:alnum:]_])sqlite3_(open(_v2)?|prepare_v2|exec|step|finalize|reset|mutex_enter)_raw([^[:alnum:]_]|$)|link_name[[:space:]]*=[[:space:]]*"sqlite3_(open(_v2)?|prepare_v2|exec|step|finalize|reset|mutex_enter)"' src/hub tests
 	) || { [[ $? -eq 1 ]] && return 0; return 2; }
 	while IFS=: read -r file line body; do
 		case "$file" in
