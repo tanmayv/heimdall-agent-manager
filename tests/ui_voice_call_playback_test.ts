@@ -1189,6 +1189,23 @@ test('an oversized native draft is discarded without affecting the independent f
   assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sent', text: 'A short final transcript' });
 });
 
+test('a delayed live segment cannot submit a turn while the final commit is pending', async t => {
+  const f = await fixture(t);
+  const utterance_id = f.beginSpeech();
+  const replace = (text: string) => f.control({ type: 'transcript.partial', stage: 'replacement', utterance_id, text });
+  replace('Read the entries');
+  replace('Read the entries from Monday');
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'preview', text: 'Read the entries from Monday' });
+  await f.endSpeech();
+  assert.ok(f.wire.some(event => event.type === 'speech.end' && event.utterance_id === utterance_id));
+  // Scribe can settle an earlier segment while the browser's turn commit is pending.
+  replace('Read the entries from Monday through');
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'preview', text: 'Read the entries from Monday' });
+  assert.deepEqual(f.spoken, []);
+  await f.deliverTranscript(utterance_id, 'Read the entries from Monday through Friday.');
+  assert.deepEqual(f.spoken, ['Read the entries from Monday through Friday.']);
+});
+
 test('revised live captions interrupt once and only the final transcript becomes a turn', async t => {
   const f = await fixture(t);
   f.acknowledge('previous');

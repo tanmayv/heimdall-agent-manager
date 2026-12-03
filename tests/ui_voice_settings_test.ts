@@ -451,45 +451,52 @@ uiTest('save ElevenLabs credentials with no model or voice ID and return to the 
   assert.equal(persisted.data.providers[0].secret_version, binding.version);
 });
 
-uiTest('save a Deepgram provider with sealed Token auth and send PCM from Test STT', async t => {
-  const ui = await setup(t);
-  const key = 'fixture-deepgram-key-only';
-  await ui.click('voice-provider-add');
-  await ui.fill('voice-provider-name', 'Live transcription');
-  await ui.fill('voice-provider-protocol', 'deepgram-live');
-  assert.equal(ui.control('voice-provider-auth-style').value, 'token');
-  assert.equal(ui.control('voice-provider-base-path').value, '/v1');
-  assert.equal(ui.control('voice-location-url').value, 'https://api.deepgram.com');
-  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
-  await ui.fill('voice-provider-api-key', key);
-  await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
-  const saved = ui.expectSave('POST', '/voice/providers');
-  assert.equal(saved.protocol, 'deepgram-live');
-  assert.equal(saved.auth_style, 'token');
-  const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
-  assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
-  assert.ok(ui.requests.every(request => !request.body.includes(key)));
+for (const live of [
+  { protocol: 'deepgram-live', label: 'Deepgram', authStyle: 'token', authName: '', url: 'https://api.deepgram.com', model: '' },
+  { protocol: 'elevenlabs-realtime-stt', label: 'ElevenLabs realtime', authStyle: 'header', authName: 'xi-api-key', url: 'https://api.elevenlabs.io', model: 'scribe_v2_realtime' },
+]) {
+  uiTest(`save a ${live.label} provider with sealed auth and send PCM from Test STT`, async t => {
+    const ui = await setup(t);
+    const key = 'fixture-live-key-only';
+    await ui.click('voice-provider-add');
+    await ui.fill('voice-provider-name', 'Live transcription');
+    await ui.fill('voice-provider-protocol', live.protocol);
+    assert.equal(ui.control('voice-provider-auth-style').value, live.authStyle);
+    assert.equal(ui.control('voice-provider-base-path').value, '/v1');
+    assert.equal(ui.control('voice-location-url').value, live.url);
+    await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+    await ui.fill('voice-provider-api-key', key);
+    await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
+    const saved = ui.expectSave('POST', '/voice/providers');
+    assert.equal(saved.protocol, live.protocol);
+    assert.equal(saved.auth_style, live.authStyle);
+    assert.equal(saved.auth_name, live.authName);
+    assert.equal(saved.model, live.model);
+    const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+    assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+    assert.ok(ui.requests.every(request => !request.body.includes(key)));
 
-  // The DOM fixture has no audio decoder. Keep the conversion and actual
-  // request path real, substituting only the browser's decoded audio.
-  Object.defineProperty(globalThis, 'OfflineAudioContext', { configurable: true, value: class {
-    constructor(channels: number, _frames: number, rate: number) {
-      assert.equal(channels, 1);
-      assert.equal(rate, 16000);
-    }
-    async decodeAudioData(input: ArrayBuffer) {
-      assert.deepEqual(new Uint8Array(input), sample);
-      return { length: 2, numberOfChannels: 1, getChannelData: () => Float32Array.of(-0.5, 0.5) };
-    }
-  } });
-  t.after(() => Reflect.deleteProperty(globalThis, 'OfflineAudioContext'));
-  const path = '/voice/providers/vp_added_1/test';
-  await ui.click('voice-test-stt', ui.whenRequest('POST', '/api/v1' + path));
-  const sent = ui.expectSave('POST', path);
-  assert.equal(sent.op, 'stt');
-  const wav = Buffer.from(sent.audio_b64, 'base64');
-  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
-  assert.equal(wav.readUInt32LE(24), 16000);
-  assert.equal(wav.readInt16LE(44), -16384);
-  assert.equal(wav.readInt16LE(46), 16384);
-});
+    // The DOM fixture has no audio decoder. Keep the conversion and actual
+    // request path real, substituting only the browser's decoded audio.
+    Object.defineProperty(globalThis, 'OfflineAudioContext', { configurable: true, value: class {
+      constructor(channels: number, _frames: number, rate: number) {
+        assert.equal(channels, 1);
+        assert.equal(rate, 16000);
+      }
+      async decodeAudioData(input: ArrayBuffer) {
+        assert.deepEqual(new Uint8Array(input), sample);
+        return { length: 2, numberOfChannels: 1, getChannelData: () => Float32Array.of(-0.5, 0.5) };
+      }
+    } });
+    t.after(() => Reflect.deleteProperty(globalThis, 'OfflineAudioContext'));
+    const path = '/voice/providers/vp_added_1/test';
+    await ui.click('voice-test-stt', ui.whenRequest('POST', '/api/v1' + path));
+    const sent = ui.expectSave('POST', path);
+    assert.equal(sent.op, 'stt');
+    const wav = Buffer.from(sent.audio_b64, 'base64');
+    assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+    assert.equal(wav.readUInt32LE(24), 16000);
+    assert.equal(wav.readInt16LE(44), -16384);
+    assert.equal(wav.readInt16LE(46), 16384);
+  });
+}

@@ -12,6 +12,8 @@ Realtime_STT :: struct {
 	socket: httpc.WebSocket,
 	buffer: [dynamic]byte,
 	connected, deepgram, ending: bool,
+	elevenlabs: bool,
+	scribe: ElevenLabs_Realtime,
 	final_text: [dynamic]byte,
 	pcm_tail: [3]i16,
 	pcm_count: int,
@@ -21,6 +23,7 @@ realtime_open :: proc(stt: ^Realtime_STT, p: Provider, settings: Settings) -> Sp
 	if stt.connected || !c.voice_realtime_stt_protocol(p.config.protocol) do return "voice_unsupported_protocol"
 	persistent := context.allocator
 	context.allocator = context.temp_allocator
+	if p.config.protocol == c.VOICE_STT_ELEVENLABS_REALTIME do return elevenlabs_realtime_open(stt, p, settings, persistent)
 	deepgram := p.config.protocol == c.VOICE_STT_DEEPGRAM
 	suffix := "listen" if deepgram else "realtime"
 	req, err := provider_request(p, .GET, {suffix}, settings.cancel)
@@ -89,9 +92,9 @@ realtime_send :: proc(stt: ^Realtime_STT, payload: json.Object) -> bool {
 realtime_write :: proc(stt: ^Realtime_STT, pcm: []byte) -> bool {
 	if !stt.connected || stt.ending || len(pcm) == 0 || len(pcm)%2 != 0 do return false
 	context.allocator = context.temp_allocator
-	if stt.deepgram {
-		data := deepgram_resample(stt, pcm)
-		return len(data) == 0 || deepgram_write_pcm(stt, data)
+	if stt.deepgram || stt.elevenlabs {
+		data := realtime_resample_16k(stt, pcm)
+		return len(data) == 0 || realtime_write_linear16(stt, data)
 	}
 	audio := base64.encode(pcm, allocator = context.temp_allocator)
 	return realtime_send(stt, json.Object{"type" = json.String("input_audio_buffer.append"), "audio" = json.String(audio)})
@@ -99,7 +102,7 @@ realtime_write :: proc(stt: ^Realtime_STT, pcm: []byte) -> bool {
 
 realtime_commit :: proc(stt: ^Realtime_STT) -> bool {
 	context.allocator = context.temp_allocator
-	if stt.deepgram {
+	if stt.deepgram || stt.elevenlabs {
 		if !stt.connected || stt.ending do return false
 		// Flush a final incomplete group with its last sample, not silence.
 		if stt.pcm_count != 0 {
@@ -107,6 +110,10 @@ realtime_commit :: proc(stt: ^Realtime_STT) -> bool {
 			last := u16(stt.pcm_tail[stt.pcm_count-1])
 			pad = {byte(last), byte(last>>8), byte(last), byte(last>>8)}
 			if !realtime_write(stt, pad[:(3-stt.pcm_count)*2]) do return false
+		}
+		if stt.elevenlabs {
+			stt.ending = elevenlabs_finish_turn(stt)
+			return stt.ending
 		}
 		stt.ending = realtime_send(stt, json.Object{"type" = json.String("CloseStream")})
 		return stt.ending
@@ -122,6 +129,10 @@ Realtime_Event :: struct {
 
 realtime_poll :: proc(stt: ^Realtime_STT) -> (event: Realtime_Event, more: bool) {
 	if !stt.connected do return {}, false
+	if stt.elevenlabs && cancelled(stt.scribe.cancel) {
+		realtime_close(stt)
+		return {error = "voice_elevenlabs_cancelled"}, false
+	}
 	buf: [4096]byte
 	n, chunk, ok := httpc.websocket_receive(&stt.socket, buf[:])
 	if !ok || chunk.kind == .Close {
@@ -132,13 +143,19 @@ realtime_poll :: proc(stt: ^Realtime_STT) -> (event: Realtime_Event, more: bool)
 		}
 		return {error = "voice_realtime_closed"}, false
 	}
-	if chunk.kind == .Again do return {}, false
+	if chunk.kind == .Again {
+		if stt.elevenlabs && !elevenlabs_keepalive(stt, time.tick_since(stt.scribe.last_write)) {
+			return {error = "voice_elevenlabs_keepalive_failed"}, false
+		}
+		return {}, false
+	}
 	if chunk.kind != .Text do return {}, true
 	if n > 256*1024-len(stt.buffer) do return {error = "voice_realtime_frame_limit"}, false
 	append(&stt.buffer, ..buf[:n])
 	if chunk.bytes_left != 0 || chunk.continuation do return {}, true
 	defer clear(&stt.buffer)
 	if stt.deepgram do return deepgram_result(stt)
+	if stt.elevenlabs do return elevenlabs_realtime_result(stt)
 	body: struct{ type, delta, transcript: string }
 	if json.unmarshal(stt.buffer[:], &body, allocator = context.temp_allocator) != nil do return {error = "voice_realtime_bad_frame"}, false
 	switch body.type {
@@ -147,6 +164,17 @@ realtime_poll :: proc(stt: ^Realtime_STT) -> (event: Realtime_Event, more: bool)
 	case "error", "conversation.item.input_audio_transcription.failed": return {error = "voice_realtime_provider_error"}, false
 	}
 	return {}, true
+}
+
+// These engines use one socket per browser utterance.
+realtime_close_after_turn :: proc(stt: ^Realtime_STT) -> bool {
+	return stt.deepgram || stt.elevenlabs
+}
+
+@(private)
+realtime_write_linear16 :: proc(stt: ^Realtime_STT, pcm: []byte) -> bool {
+	if stt.elevenlabs do return elevenlabs_write_pcm(stt, pcm)
+	return deepgram_write_pcm(stt, pcm)
 }
 
 realtime_close :: proc(stt: ^Realtime_STT) {

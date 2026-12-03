@@ -113,7 +113,7 @@ export async function recordVoiceTest(signal: AbortSignal, onRecording: (stop: (
   }
 }
 
-// WhisperLiveKit's Deepgram endpoint accepts only 16 kHz mono linear16.
+// The Deepgram-compatible and ElevenLabs live adapters use 16 kHz mono linear16.
 export async function linear16VoiceTest(bytes: Uint8Array): Promise<Uint8Array> {
   const rate = 16000;
   const context = new OfflineAudioContext(1, MAX_SECONDS * rate, rate);

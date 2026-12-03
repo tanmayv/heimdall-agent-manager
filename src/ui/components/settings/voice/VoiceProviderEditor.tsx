@@ -12,6 +12,7 @@ const protocolNames: Record<VoiceProtocol, string> = {
   'openai-realtime-transcription': 'OpenAI realtime transcription (live calls)',
   'deepgram-live': 'Deepgram-compatible streaming (live calls)',
   'elevenlabs-speech-to-text': 'ElevenLabs speech-to-text',
+  'elevenlabs-realtime-stt': 'ElevenLabs Scribe realtime (live calls)',
   'openai-speech': 'OpenAI-compatible speech',
   'elevenlabs-stream-input': 'ElevenLabs streaming',
 };
@@ -124,6 +125,7 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
     } finally { setBusy(false); }
   }
 
+  const scribeRealtime = config.protocol === 'elevenlabs-realtime-stt';
   const elevenLabs = config.protocol === 'elevenlabs-stream-input';
   const selectedModel = config.model || (choices.models.length === 1 ? choices.models[0].id : '');
   const voices = choices.models.find(model => model.id === selectedModel)?.voices ?? choices.voices;
@@ -145,7 +147,13 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
           <VoiceField label="Protocol"><VoiceSelect value={config.protocol} data-debug-id="voice-provider-protocol"
             onChange={e => {
               const protocol = e.target.value as VoiceProtocol;
-              if (protocol === 'elevenlabs-stream-input' || protocol === 'elevenlabs-speech-to-text') {
+              if (protocol === 'elevenlabs-realtime-stt') {
+                setApiKey('');
+                const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
+                edit({ protocol, base_path: '/v1', model: 'scribe_v2_realtime', sample_rate: 16000,
+                  auth_style: 'header', auth_name: 'xi-api-key',
+                  ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.elevenlabs.io', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
+              } else if (protocol === 'elevenlabs-stream-input' || protocol === 'elevenlabs-speech-to-text') {
                 setApiKey('');
                 const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
                 edit({ protocol, auth_style: 'header', auth_name: 'xi-api-key',
@@ -170,14 +178,14 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
           <div className={voiceGrid}>
             <VoiceField label="Base path"><Input width="full" value={config.base_path} onChange={base_path => edit({ base_path })}
               placeholder="/v1" data-debug-id="voice-provider-base-path" /></VoiceField>
-            <VoiceField label="Authentication"><VoiceSelect value={config.auth_style} data-debug-id="voice-provider-auth-style"
+            <VoiceField label="Authentication"><VoiceSelect value={config.auth_style} disabled={scribeRealtime} data-debug-id="voice-provider-auth-style"
               onChange={e => edit({ auth_style: e.target.value as VoiceConfig['auth_style'] })}>
               <option value="none">None</option><option value="bearer">Bearer token</option>
               {config.protocol === 'deepgram-live' && <option value="token">Deepgram Token</option>}
               <option value="header">Custom header</option><option value="query">Query parameter</option>
             </VoiceSelect></VoiceField>
             {(config.auth_style === 'header' || config.auth_style === 'query') && <VoiceField label={config.auth_style === 'header' ? 'Authentication header name' : 'Query parameter name'}>
-              <Input required width="full" value={config.auth_name} onChange={auth_name => edit({ auth_name })} data-debug-id="voice-provider-auth-name" />
+              <Input required disabled={scribeRealtime} width="full" value={config.auth_name} onChange={auth_name => edit({ auth_name })} data-debug-id="voice-provider-auth-name" />
             </VoiceField>}
             {config.auth_style !== 'none' && <VoiceField label="API key"><Input width="full" type="password" autoComplete="off" value={apiKey}
               disabled={stored && !replace} placeholder={stored && !replace ? 'Stored on the bridge' : 'Enter an API key'}

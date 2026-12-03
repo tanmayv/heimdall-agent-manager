@@ -32,3 +32,24 @@ The bridge uses one WebSocket per browser utterance, resamples call audio to
 16 kHz mono PCM, and completes the user turn only after a clean stream close.
 Settings **Test STT** uses the same protocol with its own short PCM clip.
 This protocol is for live calls and Settings tests, not asynchronous voice notes.
+
+## ElevenLabs Scribe realtime
+
+Choose **ElevenLabs Scribe realtime (live calls)** in Voice settings. The
+presets are `https://api.elevenlabs.io`, base path `/v1`, `scribe_v2_realtime`
+and the `xi-api-key` header. Save the key through the existing sealed API key
+field. Settings **Test STT** converts its clip to PCM WAV (16 kHz, mono) and
+uses the same adapter as calls. Voice notes still need a batch provider.
+
+The [Realtime API reference](https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime)
+specifies the WebSocket query and JSON `input_audio_chunk` messages. The
+[commit guide](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/transcripts-and-commit-strategies)
+describes manual commit and the 15 s inactivity limit. The bridge writes a
+short PCM silence frame after 5 s without outgoing audio. It pads short clips
+to the 2 s startup buffer with silence and flushes a turn with an empty
+`input_audio_chunk` and `commit: true`. Longer utterances commit
+segments before the documented automatic commit threshold. The
+[event reference](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/event-reference)
+distinguishes replacement partials from stable segment text. Only the commit
+requested after browser `speech.end` finalizes the accumulated turn. Provider
+error codes map to bounded local identifiers, with no vendor error body.

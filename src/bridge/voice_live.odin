@@ -549,7 +549,7 @@ bridge_voice_stt_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		}
 		if ev.final && entry.waiting {
 			bridge_voice_final(entry, ev.text, "")
-			bridge_voice_stt_reset(entry, entry.stt.deepgram)
+			bridge_voice_stt_reset(entry, speech.realtime_close_after_turn(&entry.stt))
 			if !entry.stt.connected do break
 		} else if !ev.final && (ev.text != "" || ev.replacement) && entry.utterance != "" && len(ev.text) <= BRIDGE_VOICE_TRANSCRIPT_CAP {
 			_ = bridge_voice_control(entry, {type = "transcript.partial", stage = "replacement" if ev.replacement else "",
