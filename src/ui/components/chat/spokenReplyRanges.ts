@@ -19,13 +19,34 @@ export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: read
     }
   }
   let listItems = 0;
+  let indent = 0;
+  let previewLine: boolean | undefined;
+  function breakLine() {
+    appendSpace();
+    indent = 0;
+    previewLine = undefined;
+  }
+  function finishLinePrefix(first?: string) {
+    // The renderer leaves line breaks inside one paragraph as <br>. Wait for
+    // relay confirmation on a pipe-led or code-indented line, not its siblings.
+    previewLine ??= indent < 4 && first !== '|';
+    return previewLine;
+  }
   function walk(node: Node, eligible: boolean) {
     if (node.nodeType === 3) {
       const text = node as Text;
       for (let offset = 0; offset < text.length; offset++) {
         const char = text.data[offset];
-        const point = { node: text, offset, preview: eligible };
-        if (/\s/.test(char)) appendSpace(point);
+        const space = /\s/.test(char);
+        if (previewLine === undefined && space) {
+          if (char === ' ') indent++;
+          else if (char === '\t') indent += 4 - indent % 4;
+          appendSpace();
+          continue;
+        }
+        const preview = finishLinePrefix(char);
+        const point = { node: text, offset, preview: eligible && preview };
+        if (space) appendSpace(point);
         else {
           prose += char;
           points.push(point);
@@ -34,7 +55,8 @@ export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: read
     } else if (node.nodeType === 1) {
       const el = node as Element;
       if (el.matches(omitted)) {
-        if (el.matches('pre, [data-code-block], [data-mermaid-code], .markdown-table')) appendSpace();
+        if (el.matches('pre, [data-code-block], [data-mermaid-code], .markdown-table')) breakLine();
+        else if (el.matches('code, button')) finishLinePrefix();
         return;
       }
       const boundary = el.matches(block);
@@ -45,18 +67,15 @@ export function pendingSpokenRanges(bodies: readonly HTMLElement[], chunks: read
         eligible = eligible && listItems <= 3;
       } else if (el.matches('p, h1, h2, h3, h4, h5, h6, blockquote')) {
         listItems = 0;
-        // The renderer can show source indented code or pipe-led lines as
-        // prose. Wait for relay confirmation on these ambiguous blocks.
-        if (/^(?: {4}|\t| *\|)/.test(el.textContent ?? '')) eligible = false;
       }
-      if (boundary) appendSpace();
+      if (boundary) breakLine();
       for (let child = el.firstChild; child; child = child.nextSibling) walk(child, eligible);
-      if (boundary) appendSpace();
+      if (boundary) breakLine();
     }
   }
   for (const body of bodies) {
     walk(body, true);
-    appendSpace();
+    breakLine();
   }
 
   const ranges: Range[] = [];

@@ -83,3 +83,11 @@ test('voice progress accepts both sides of the relay cut inside a long word', t 
   assert.deepEqual(map(['Intro.', right]).map(r => r.toString()), ['Intro.'],
     'an orphan fragment cannot match inside a word without the preceding relay cutoff');
 });
+
+test('voice progress leaves filtered lines normal within a single rendered paragraph', t => {
+  const { bodies } = fixture(t, 'Intro.\n| filtered line\nNext sentence.\n    indented code\nClosing sentence.');
+  assert.equal(bodies[0].querySelectorAll('p').length, 1);
+  assert.equal(bodies[0].querySelectorAll('p > br').length, 4);
+  const ranges = pendingSpokenRanges(bodies, ['Intro.'], 1, true);
+  assert.deepEqual(ranges.map(range => range.toString()), ['Next sentence.', 'Closing sentence.']);
+});
