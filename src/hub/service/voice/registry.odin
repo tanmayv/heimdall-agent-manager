@@ -26,8 +26,7 @@ language_valid :: proc(s: string) -> bool {
 }
 
 provider_defaults :: proc() -> c.Voice_Provider_Config {
-	return {base_path = "/v1", auth_style = "bearer", tls_verify = true,
-		connect_timeout_ms = 5000, request_timeout_ms = 30000, speed = 1, sample_rate = 24000, response_format = "pcm", extra_json = "{}"}
+	return c.voice_provider_defaults()
 }
 
 profile_defaults :: proc() -> c.Voice_Profile {
@@ -38,7 +37,7 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 	if strings.trim_space(p.name) == "" || !c.voice_field_clean(p.name, 120) do return invalid("invalid voice provider name")
 	switch p.kind {
 	case "stt":
-		if p.protocol != "openai-transcriptions" && p.protocol != "openai-realtime-transcription" do return invalid("invalid STT protocol")
+		if !c.voice_batch_stt_protocol(p.protocol) && !c.voice_realtime_stt_protocol(p.protocol) do return invalid("invalid STT protocol")
 	case "tts":
 		if p.protocol != "openai-speech" && p.protocol != "elevenlabs-stream-input" do return invalid("invalid TTS protocol")
 	case: return invalid("invalid voice provider kind")
@@ -49,6 +48,8 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 		if !c.voice_header_name_valid(p.auth_name) do return invalid("invalid authentication header")
 	case "query":
 		if !c.voice_token_valid(p.auth_name, 128) do return invalid("invalid authentication parameter")
+	case "token":
+		if p.protocol != c.VOICE_STT_DEEPGRAM || p.auth_name != "" do return invalid("invalid Deepgram token authentication")
 	case "bearer", "none":
 		if p.auth_name != "" do return invalid("unexpected authentication name")
 	case: return invalid("invalid authentication style")
@@ -81,6 +82,14 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 	if p.protocol == "elevenlabs-stream-input" {
 		for name in fields {
 			if strings.equal_fold(name, "xi_api_key") do return invalid("credential fields must be sealed")
+		}
+	}
+	if p.protocol == c.VOICE_STT_ELEVENLABS {
+		for name in fields {
+			if strings.equal_fold(name, "xi_api_key") || strings.equal_fold(name, "xi-api-key") ||
+				strings.equal_fold(name, "api_key") || strings.equal_fold(name, "token") {
+				return invalid("credential fields must be sealed")
+			}
 		}
 	}
 	return normalize_location(&p.location)

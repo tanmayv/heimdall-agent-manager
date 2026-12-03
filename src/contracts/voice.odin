@@ -2,6 +2,17 @@ package contracts
 
 import "core:strings"
 
+VOICE_STT_ELEVENLABS :: "elevenlabs-speech-to-text"
+VOICE_STT_DEEPGRAM :: "deepgram-live"
+
+voice_realtime_stt_protocol :: proc(protocol: string) -> bool {
+	return protocol == "openai-realtime-transcription" || protocol == VOICE_STT_DEEPGRAM
+}
+
+voice_batch_stt_protocol :: proc(protocol: string) -> bool {
+	return protocol == "openai-transcriptions" || protocol == VOICE_STT_ELEVENLABS
+}
+
 Voice_Location :: struct {
 	kind: string,
 	app_id, env, service: string,
@@ -30,6 +41,24 @@ Voice_Provider_Config :: struct {
 	sample_rate: int,
 	response_format: string,
 	extra_json: string,
+}
+
+voice_provider_defaults :: proc() -> Voice_Provider_Config {
+	return {base_path = "/v1", auth_style = "bearer", tls_verify = true,
+		connect_timeout_ms = 5000, request_timeout_ms = 30000, speed = 1, sample_rate = 24000, response_format = "pcm", extra_json = "{}"}
+}
+
+// Keep discovery independent of display/audio edits. The Hub validates a copy
+// for routing; the bridge derives the same delivery config from sealed draft bytes.
+voice_discovery_config :: proc(draft: Voice_Provider_Config) -> Voice_Provider_Config {
+	config := draft
+	config.name, config.model, config.voice, config.language = "Discovery", "", "", ""
+	config.speed, config.sample_rate, config.response_format, config.extra_json = 1, 24000, "pcm", "{}"
+	if config.location.kind == "bridge" {
+		if config.location.host == "" do config.location.host = "127.0.0.1"
+		if config.location.scheme == "" do config.location.scheme = "http"
+	}
+	return config
 }
 
 Voice_Provider :: struct {
@@ -130,6 +159,10 @@ VOICE_TEST_MAX_AUDIO_B64 :: ((VOICE_TEST_MAX_AUDIO_BYTES+2)/3)*4
 // Includes the encoded clip plus the serialized provider and command envelope.
 VOICE_TEST_MAX_COMMAND_BYTES :: VOICE_TEST_MAX_AUDIO_B64 + 1024*1024
 VOICE_TEST_TIMEOUT_MS :: 60_000
+// A provider synthesis can outlast a single browser audio buffer. Bound
+// the result by bytes on the existing speech-result transport, independently
+// of the shorter pieces the browser queues for playback.
+VOICE_PLAYBACK_MAX_AUDIO_BYTES :: 4*1024*1024
 
 Voice_Test_Input :: struct {
 	op, audio_b64, text: string,
@@ -145,6 +178,10 @@ Voice_Test_Command :: struct {
 	op, audio_b64, text: string,
 	config: Voice_Provider_Config,
 	app: Maybe(Voice_Test_App) `json:"app,omitempty"`,
+	playback: bool `json:"playback,omitempty"`,
+	playback_voice: string `json:"playback_voice,omitempty"`,
+	draft_sealed: string `json:"draft_sealed,omitempty"`,
+	draft_config_json: string `json:"draft_config_json,omitempty"`,
 }
 
 Voice_Test_Model :: struct {
@@ -155,10 +192,12 @@ Voice_Test_Model :: struct {
 Voice_Test_Result :: struct {
 	type, command_id: string,
 	ok: bool,
+	playback: bool `json:"playback,omitempty"`,
 	error, text, language, audio_b64, audio_format: string,
 	sample_rate: int,
 	metrics: map[string]f64,
 	models: []Voice_Test_Model `json:"models,omitempty"`,
+	voices: []string `json:"voices,omitempty"`,
 }
 
 VOICE_NOTE_MAX_SECONDS :: 600
@@ -210,6 +249,7 @@ VOICE_REPLY_WHATSAPP_MAX_BYTES :: 512*1024
 VOICE_REPLY_MAX_SECONDS :: 90
 VOICE_REPLY_MAX_COMMAND_BYTES :: 2*1024*1024 // Owner envelope of the maximum ACP assistant text plus configuration.
 VOICE_REPLY_MAX_RESULT_BYTES :: 6*1024*1024 // One sealed and one transient base64 copy, plus framing.
+#assert(((VOICE_PLAYBACK_MAX_AUDIO_BYTES+2)/3)*4 + 4096 <= VOICE_REPLY_MAX_RESULT_BYTES)
 
 Speech_Synthesize_Command :: struct {
 	type, command_id, owner_user_id, provider_id, secret_version: string,

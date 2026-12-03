@@ -112,3 +112,20 @@ export async function recordVoiceTest(signal: AbortSignal, onRecording: (stop: (
     if (context && context.state !== 'closed') await context.close().catch(() => {});
   }
 }
+
+// WhisperLiveKit's Deepgram endpoint accepts only 16 kHz mono linear16.
+export async function linear16VoiceTest(bytes: Uint8Array): Promise<Uint8Array> {
+  const rate = 16000;
+  const context = new OfflineAudioContext(1, MAX_SECONDS * rate, rate);
+  // decodeAudioData resamples to the owning context's rate.
+  const decoded = await context.decodeAudioData(Uint8Array.from(bytes).buffer);
+  const frames = Math.min(decoded.length, MAX_SECONDS * rate);
+  const pcm = new Uint8Array(frames * 2);
+  const view = new DataView(pcm.buffer);
+  const channels = Array.from({ length: decoded.numberOfChannels }, (_, channel) => decoded.getChannelData(channel));
+  for (let i = 0; i < frames; i++) {
+    const sample = Math.max(-1, Math.min(1, channels.reduce((sum, channel) => sum + channel[i], 0) / channels.length));
+    view.setInt16(i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+  }
+  return monoWav(pcm, rate);
+}

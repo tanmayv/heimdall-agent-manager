@@ -14,6 +14,7 @@ import ws "odin_test:lib/ws"
 
 Realtime_Fake :: struct {
 	listener: net.TCP_Socket,
+	model, encoded_model: string,
 	upgrade, credentials, configured, appended, committed: bool,
 }
 
@@ -27,9 +28,9 @@ realtime_fake_exact :: proc(socket: net.TCP_Socket, bytes: []byte) -> bool {
 	return true
 }
 
-realtime_fake_frame :: proc(socket: net.TCP_Socket, body: []byte) -> string {
+realtime_fake_frame :: proc(socket: net.TCP_Socket, body: []byte, opcode: byte = 0x81) -> string {
 	hdr: [2]byte
-	if !realtime_fake_exact(socket, hdr[:]) || hdr[0] != 0x81 || hdr[1]&0x80 == 0 do return ""
+	if !realtime_fake_exact(socket, hdr[:]) || hdr[0] != opcode || hdr[1]&0x80 == 0 do return ""
 	n := int(hdr[1]&0x7f)
 	if n == 126 {
 		ext: [2]byte
@@ -68,7 +69,7 @@ speech_fake_upgrade :: proc(socket: net.TCP_Socket) -> (string, bool) {
 	reply := fmt.tprintf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
 		base64.encode(digest[:], allocator = context.temp_allocator))
 	if _, err := net.send_tcp(socket, transmute([]byte)reply); err != nil do return "", false
-	return head, true
+	return strings.clone(head, context.temp_allocator), true
 }
 
 realtime_fake_server :: proc(data: rawptr) {
@@ -80,12 +81,23 @@ realtime_fake_server :: proc(data: rawptr) {
 	_ = net.set_option(socket, .Receive_Timeout, 3*time.Second)
 	head, upgraded := speech_fake_upgrade(socket)
 	if !upgraded do return
-	fake.upgrade = strings.contains(head, "GET /v1/realtime?") && strings.contains(head, "intent=transcription")
+	request_line := strings.split_lines(head, context.temp_allocator)[0]
+	target := strings.trim_suffix(strings.trim_prefix(request_line, "GET /v1/realtime?"), " HTTP/1.1")
+	model_count := 0
+	model_matches := false
+	for param in strings.split(target, "&", context.temp_allocator) {
+		if !strings.has_prefix(param, "model=") do continue
+		model_count += 1
+		model_matches = param[6:] == fake.encoded_model
+	}
+	fake.upgrade = strings.has_prefix(request_line, "GET /v1/realtime?") &&
+		strings.contains(target, "intent=transcription") &&
+		(model_count == 0 if fake.model == "" else model_count == 1 && model_matches)
 	fake.credentials = (strings.contains(head, "key=a%20b") || strings.contains(head, "key=a+b")) &&
 		strings.contains(head, "X-Test-Key: sealed-fixture")
 	frame: [4096]byte
 	config := realtime_fake_frame(socket, frame[:])
-	fake.configured = strings.contains(config, `"type":"session.update"`) && strings.contains(config, `"model":"fake-stt"`) &&
+	fake.configured = strings.contains(config, `"type":"session.update"`) && strings.contains(config, fmt.tprintf(`"model":"%s"`, fake.model)) &&
 		strings.contains(config, `"rate":24000`) && strings.contains(config, `"turn_detection":null`) &&
 		strings.contains(config, `"language":"hi"`)
 	audio := realtime_fake_frame(socket, frame[:])
@@ -97,12 +109,21 @@ realtime_fake_server :: proc(data: rawptr) {
 
 @(test)
 speech_realtime_round_trips_pcm_and_uses_sealed_custom_auth :: proc(t: ^testing.T) {
+	realtime_round_trip(t, "fixture@stt&v#1%", "fixture%40stt%26v%231%25")
+}
+
+@(test)
+speech_realtime_omits_empty_model_from_upgrade :: proc(t: ^testing.T) {
+	realtime_round_trip(t, "", "")
+}
+
+realtime_round_trip :: proc(t: ^testing.T, model, encoded_model: string) {
 	listener, le := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if !testing.expect(t, le == nil) do return
 	defer net.close(listener)
 	endpoint, be := net.bound_endpoint(listener)
 	if !testing.expect(t, be == nil) do return
-	fake := Realtime_Fake{listener = listener}
+	fake := Realtime_Fake{listener = listener, model = model, encoded_model = encoded_model}
 	worker := thread.create_and_start_with_data(&fake, realtime_fake_server)
 	if !testing.expect(t, worker != nil) do return
 	defer {
@@ -113,7 +134,7 @@ speech_realtime_round_trips_pcm_and_uses_sealed_custom_auth :: proc(t: ^testing.
 	url, ue := httpc.url_from_parts("http", "127.0.0.1", endpoint.port)
 	if !testing.expect_value(t, ue, httpc.Error.None) do return
 	provider := Provider{url = url, config = {
-		protocol = "openai-realtime-transcription", base_path = "/v1", model = "fake-stt",
+		protocol = "openai-realtime-transcription", base_path = "/v1", model = model,
 		connect_timeout_ms = 1500, auth_style = "query", auth_name = "key",
 		headers = []c.Voice_Header{{name = "X-Test-Key", secret = true}},
 	}, secrets = {api_key = "a b", secret_headers = []c.Voice_Secret_Header{{name = "X-Test-Key", value = "sealed-fixture"}}}}

@@ -1,10 +1,10 @@
 import { ApiError, cookieJsonFetch, cookieMutation } from './cookieFetch';
 import type { AppEnvName } from './endpoints/apps';
-import { saveVoiceCredentials } from './voiceCredentials';
+import { discoverVoiceChoices, saveVoiceCredentials } from './voiceCredentials';
 
 export type VoiceKind = 'stt' | 'tts';
 export const voiceProtocols = {
-  stt: ['openai-transcriptions', 'openai-realtime-transcription'],
+  stt: ['openai-transcriptions', 'openai-realtime-transcription', 'deepgram-live', 'elevenlabs-speech-to-text'],
   tts: ['openai-speech', 'elevenlabs-stream-input'],
 } as const;
 export type VoiceProtocol = typeof voiceProtocols[VoiceKind][number];
@@ -21,7 +21,7 @@ export interface VoiceConfig {
   protocol: VoiceProtocol;
   location: VoiceLocation;
   base_path: string;
-  auth_style: 'none' | 'bearer' | 'header' | 'query';
+  auth_style: 'none' | 'bearer' | 'header' | 'query' | 'token';
   auth_name: string;
   headers: VoiceHeader[];
   tls_verify: boolean;
@@ -77,6 +77,7 @@ export const defaultVoiceProfile = (): VoiceProfile => ({
 const providersPath = '/voice/providers';
 const providerPath = (id: string) => providersPath + '/' + encodeURIComponent(id);
 export const voiceApi = {
+  discover: discoverVoiceChoices,
   list: async (signal?: AbortSignal): Promise<VoiceProvider[]> =>
     (await cookieJsonFetch(providersPath, { signal }))?.providers ?? [],
   save: (id: string | undefined, config: VoiceConfig): Promise<VoiceProvider> =>
@@ -103,4 +104,10 @@ export const voiceApi = {
   },
   test: (id: string, input: VoiceTestInput): Promise<VoiceTestResult> =>
     cookieMutation(providerPath(id) + '/test', 'POST', input),
+  playback: (providerId: string, text: string, offset: number, signal: AbortSignal):
+    Promise<{ audio_b64: string; next_offset: number }> =>
+      cookieJsonFetch('/voice/playback', {
+        method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider_id: providerId, text, offset }), signal,
+      }),
 };

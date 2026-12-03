@@ -1,5 +1,6 @@
 import type { CallPlayback, Capture, CaptureEvents, VadSettings } from './browserAudio';
 import { audioFrame, FRAME_BYTES, pcm16 } from './pcm';
+import { callCommand, couldBeCallCommand } from './callCommands';
 
 export interface CallTarget {
   agentId: string;
@@ -45,7 +46,8 @@ export interface ReplyObservation {
 type State = 'waking' | 'listening' | 'thinking' | 'speaking' | 'paused';
 export type TranscriptCaption =
   | { state: 'preview' | 'sending' | 'sent'; text: string }
-  | { state: 'not-sent'; reason: 'no speech' | 'filtered as echo' | 'microphone muted' | 'transcription failed' | 'delivery failed' };
+  | { state: 'command'; text: 'Muted' | 'Unmuted' }
+  | { state: 'not-sent'; reason: 'no speech' | 'filtered as echo' | 'call muted' | 'transcription failed' | 'delivery failed' };
 interface Active {
   target: CallTarget;
   since: number;
@@ -72,7 +74,7 @@ export interface CallEnvironment {
   acquire(target: CallTarget, action?: 'move' | 'replace', expected?: CallFocus): Promise<{ focus: CallFocus; conflict: boolean }>;
   release(focus: CallFocus): Promise<void>;
   connect(focus: CallFocus, opus: boolean, signal: AbortSignal): Promise<WebSocket>;
-  capture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal, audioContext?: AudioContext): Promise<Capture>;
+  capture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal, audioContext?: AudioContext, playbackReference?: AudioNode): Promise<Capture>;
   playback(playing: (playing: boolean) => void): CallPlayback;
   supportsOpus(): Promise<boolean>;
   encodeOpus(frames: Float32Array[], signal: AbortSignal): Promise<Uint8Array[]>;
@@ -106,6 +108,7 @@ interface Utterance {
   frames: Float32Array[];
   count: number;
   finishing: boolean;
+  endSent?: boolean;
   discarded: boolean;
   nativeHypothesis?: string | null;
   final?: string;
@@ -155,6 +158,8 @@ interface Run {
   wakeRequest?: symbol;
   codec?: string;
   ready: boolean;
+  muted: boolean;
+  muteRevision: number;
   pausedAt?: number;
   timer?: ReturnType<typeof setTimeout>;
   watchdog?: ReturnType<typeof setTimeout>;
@@ -282,13 +287,13 @@ export class CallManager {
     clearTimeout(r.transcriptTimer);
     r.transcriptTimer = undefined;
     this.view(r, { transcript });
-    if (transcript.state === 'sent' || transcript.state === 'not-sent') {
+    if (transcript.state === 'sent' || transcript.state === 'not-sent' || transcript.state === 'command') {
       r.transcriptTimer = setTimeout(() => this.clearTranscript(r), TRANSCRIPT_RESULT_MS);
     }
   }
   private setPhase(r: Run) {
     const state = r.pausedAt ? 'paused' : !r.ready ? 'waking' : r.played ? 'speaking' :
-      r.speech?.finishing || (r.sent.size > 0 || r.agentBusy && !r.stoppedBusy) ? 'thinking' : 'listening';
+      (!r.muted && r.speech?.finishing && !r.speech.discarded || r.sent.size > 0 || r.agentBusy && !r.stoppedBusy) ? 'thinking' : 'listening';
     this.view(r, { state });
   }
 
@@ -309,7 +314,7 @@ export class CallManager {
       this.update({ error: { target, text: 'Audio playback is unavailable in this browser.' } });
       return;
     }
-    r = { target, playback, abort: new AbortController(), ready: false, statusQueue: [], ttsUnavailable: false,
+    r = { target, playback, abort: new AbortController(), ready: false, muted: false, muteRevision: 0, statusQueue: [], ttsUnavailable: false,
       wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
       sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
       opus: false, profile, posting: new Map(), observed: new Map(), recentOutput: [], outputSeq: 0 };
@@ -523,24 +528,35 @@ export class CallManager {
 
   toggleMute = () => {
     const r = this.run;
-    const active = this.state.active;
-    if (!r || !active) return;
-    const muted = !active.muted;
+    if (r) this.setMuted(r, !r.muted);
+  };
+  private setMuted(r: Run, muted: boolean) {
+    if (r.muted === muted) return;
+    r.muted = muted;
+    r.muteRevision++;
     this.view(r, { muted });
-    r.capture?.mute(muted);
+    // Call mute is a delivery gate. The microphone and STT must stay
+    // available for commands, so do not send the relay's hard mute.
+    r.ring = [];
+    r.held = false;
     if (muted) {
-      r.ring = [];
-      r.held = false;
-      if (r.speech) {
-        r.speech.discarded = true;
-        r.speech.finishing = true;
-        r.speech.frames = [];
-        this.showTranscript(r, r.speech, { state: 'not-sent', reason: 'microphone muted' });
-      }
+      this.clearRetrySpeech(r);
       r.playback.duck(false);
     }
-    this.send(r, { type: muted ? 'mute' : 'unmute' });
-  };
+    const speech = r.speech;
+    if (speech && !speech.discarded) {
+      speech.discarded = speech.finishing = true;
+      speech.frames = [];
+      // Once speech.end has been sent, the relay is already preparing
+      // speech.ready and no longer accepts a discard for this utterance.
+      if (!speech.endSent) {
+        speech.endSent = true;
+        this.send(r, { type: 'speech.discard', utterance_id: speech.id });
+      }
+      this.showTranscript(r, speech, { state: 'not-sent', reason: 'call muted' });
+    }
+    this.setPhase(r);
+  }
   private ensureCapture(r: Run) {
     if (!this.isCurrent(r) || !r.ready || !r.codec || r.captureAbort) return;
     const abort = new AbortController();
@@ -551,9 +567,9 @@ export class CallManager {
       end: valid => { if (r.captureAbort === abort) void this.speechEnd(r, valid); },
       lost: () => { if (r.captureAbort === abort) this.pause(r); },
     };
-    void this.env.capture(events, r.profile.vad ?? {}, abort.signal, r.playback.audioContext).then(capture => {
+    void this.env.capture(events, r.profile.vad ?? {}, abort.signal, r.playback.audioContext, r.playback.analyser).then(capture => {
       if (!this.isCurrent(r) || r.captureAbort !== abort || abort.signal.aborted) capture.close();
-      else { r.capture = capture; capture.mute(Boolean(this.state.active?.muted)); }
+      else r.capture = capture;
     }).catch(() => {
       if (!abort.signal.aborted && this.isCurrent(r)) {
         this.error(r, 'Could not start the microphone. Check microphone permissions and try again.');
@@ -562,7 +578,7 @@ export class CallManager {
     });
   }
   private frame(r: Run, frame: Float32Array) {
-    if (!this.isCurrent(r) || !r.ready || this.state.active?.muted) return;
+    if (!this.isCurrent(r) || !r.ready) return;
     r.ring.push(frame);
     if (r.ring.length > PRE_ROLL) r.ring.shift();
     const current = r.speech;
@@ -579,17 +595,19 @@ export class CallManager {
     }
   }
   private speechStart(r: Run) {
-    if (!this.isCurrent(r) || !r.ready || this.state.active?.muted) return;
+    if (!this.isCurrent(r) || !r.ready) return;
     r.held = true;
-    if (r.played && r.turn && !r.turn.status) r.playback.duck(true);
+    if (!r.muted && r.played && r.turn && !r.turn.status) r.playback.duck(true);
     if (r.speech) return;
     const speech: Utterance = { id: id(), frames: [], count: 0, finishing: false, discarded: false,
       echoOutput: new Map(), legacyEcho: this.legacyEcho(r) };
     this.trackEcho(r, speech);
     if (!this.send(r, { type: 'speech.start', utterance_id: speech.id })) return;
     r.speech = speech;
-    this.clearTranscript(r);
-    r.transcriptUtterance = speech.id;
+    if (!r.muted) {
+      this.clearTranscript(r);
+      r.transcriptUtterance = speech.id;
+    }
     if (r.codec === 'ogg-opus') speech.frames = [...r.ring];
     else for (const frame of r.ring) this.sendAudio(r, pcm16(frame));
   }
@@ -601,7 +619,7 @@ export class CallManager {
     this.trackEcho(r, speech);
     speech.finishing = true;
     speech.discarded = !valid;
-    if (!valid) this.showTranscript(r, speech, { state: 'not-sent', reason: 'no speech' });
+    if (!valid && !r.muted) this.showTranscript(r, speech, { state: 'not-sent', reason: 'no speech' });
     this.setPhase(r);
     try {
       if (valid && speech.frames.length && capture) {
@@ -626,7 +644,8 @@ export class CallManager {
       return;
     }
     finally { speech.frames = []; }
-    if (this.isCurrent(r) && r.speech === speech && !this.state.active?.muted) {
+    if (this.isCurrent(r) && r.speech === speech && !speech.endSent) {
+      speech.endSent = true;
       this.send(r, { type: speech.discarded ? 'speech.discard' : 'speech.end', utterance_id: speech.id });
     }
     if (speech.discarded) r.playback.duck(false);
@@ -680,7 +699,7 @@ export class CallManager {
     return withoutEcho(text, references);
   }
   private confirm(r: Run, speech: Utterance) {
-    if (!speech.confirmed) speech.confirmed = this.interrupt(r);
+    if (!r.muted && !speech.confirmed) speech.confirmed = this.interrupt(r);
   }
 
   agentActivity(conversationId: string, busy: boolean) {
@@ -798,7 +817,7 @@ export class CallManager {
   retrySpeech = () => {
     const r = this.run;
     const retry = r?.retrySpeech;
-    if (!r?.ready || !retry) return;
+    if (!r?.ready || r.muted || !retry) return;
     r.retrySpeech = undefined;
     this.interrupt(r);
     void this.sendSpeech(r, retry.speech, retry.text);
@@ -856,17 +875,22 @@ export class CallManager {
   }
   private submit(r: Run, speech: Utterance) {
     const text = speech.final;
-    if (!text || speech.discarded) return;
+    if (!text || speech.discarded || r.muted) return;
     void this.sendSpeech(r, speech, text);
   }
   private async sendSpeech(r: Run, speech: Utterance, text: string) {
     const socket = r.socket;
+    const muteRevision = r.muteRevision;
     r.playback.duck(false);
     const voice: VoiceInput = { utterance_id: speech.id, source: 'call', ...r.heard,
       ...(speech.language ? { language: speech.language } : {}) };
     try {
       const acknowledged = await this.stopAcknowledged(r);
       if (!this.isCurrent(r)) return;
+      if (r.muted || muteRevision !== r.muteRevision) {
+        this.showTranscript(r, speech, { state: 'not-sent', reason: 'call muted' });
+        return;
+      }
       if (!acknowledged || !socket || !this.isCurrent(r, socket)) {
         r.retrySpeech = { speech, text };
         this.showTranscript(r, speech, { state: 'not-sent', reason: 'delivery failed' });
@@ -1040,6 +1064,8 @@ export class CallManager {
     const segment = r.segment;
     if (!segment || !turn || turn.cancelled) return;
     const scheduled = segment.hasStarted ? undefined : (hasStarted: () => boolean) => {
+      // Several PCM frames can be waiting for this segment's first schedule.
+      if (segment.hasStarted) return;
       segment.hasStarted = hasStarted;
       this.rememberOutput(r, { sequence: segment.sequence, text: segment.text, hasStarted });
     };
@@ -1053,8 +1079,8 @@ export class CallManager {
     this.clearPlayback(r);
     r.playback.duck(false);
     this.error(r, turn.status
-      ? 'Status audio playback could not keep up.'
-      : 'Audio playback could not keep up. Read the complete reply in chat.');
+      ? 'Status audio exceeded the audio buffer limit.'
+      : 'This reply exceeded the audio buffer limit. Read the complete reply in chat.');
     this.send(r, { type: 'tts.cancel', turn_id: turn.id, turn_seq: turn.seq });
     if (turn.status) this.statusNext(r);
     else { this.resolve(r, turn.inputs); this.drainReplies(r); }
@@ -1138,7 +1164,6 @@ export class CallManager {
           r.ready = true;
           r.pausedAt = undefined;
           clearTimeout(r.timer);
-          if (this.state.active?.muted) this.send(r, { type: 'mute' });
           this.setPhase(r);
           this.ensureCapture(r);
         }
@@ -1163,7 +1188,7 @@ export class CallManager {
             typeof event.text === 'string') {
           const snapshot = event.stage === 'snapshot';
           let raw = event.text;
-          if (!snapshot) {
+          if (!snapshot && event.stage !== 'replacement') {
             // Native STT sends deltas, not replacements. Keep whitespace at
             // the join and filter the whole hypothesis, including split echo.
             const prior = speech.nativeHypothesis;
@@ -1172,11 +1197,14 @@ export class CallManager {
             raw = speech.nativeHypothesis ?? '';
           }
           const text = this.cleanSpeech(r, speech, raw);
+          if (r.muted) break;
+          const commandCandidate = couldBeCallCommand(raw);
           if (!speech.finishing && r.transcriptUtterance === speech.id) {
             // Replace the entire hypothesis, including when filtering removes it.
-            this.view(r, { transcript: text ? { state: 'preview', text } : undefined });
+            this.view(r, { transcript: text && !commandCandidate ? { state: 'preview', text } : undefined });
           }
-          if (text && !snapshot) this.confirm(r, speech);
+          if (commandCandidate) r.playback.duck(false);
+          else if (text && !snapshot) this.confirm(r, speech);
         }
         break;
       }
@@ -1184,9 +1212,28 @@ export class CallManager {
         const speech = r.speech;
         if (speech && speech.id === event.utterance_id && !speech.discarded && typeof event.text === 'string') {
           speech.nativeHypothesis = undefined;
-          speech.final = this.cleanSpeech(r, speech, event.text);
+          const text = this.cleanSpeech(r, speech, event.text);
           speech.echoOutput.clear();
           speech.legacyEcho = undefined;
+          // Match the whole raw utterance and require it to survive echo
+          // filtering. Removing an echoed prefix must not create a command.
+          const command = callCommand(event.text);
+          if (command && callCommand(text) === command) {
+            speech.discarded = true;
+            if (command === 'hangup') this.hangup();
+            else {
+              this.setMuted(r, command === 'mute');
+              this.clearTranscript(r);
+              r.transcriptUtterance = speech.id;
+              this.showTranscript(r, speech, { state: 'command', text: r.muted ? 'Muted' : 'Unmuted' });
+            }
+            break;
+          }
+          if (r.muted) {
+            speech.discarded = true;
+            break;
+          }
+          speech.final = text;
           speech.language = typeof event.language === 'string' ? event.language : undefined;
           if (speech.final) {
             this.showTranscript(r, speech, { state: 'sending', text: speech.final });
@@ -1209,7 +1256,7 @@ export class CallManager {
               reason: event.error || event.type === 'speech.busy' ? 'transcription failed' : 'no speech' });
           }
           if (event.type === 'speech.ready') void this.submit(r, speech);
-          else this.send(r, { type: 'speech.discard', utterance_id: speech.id });
+          else if (!speech.endSent) this.send(r, { type: 'speech.discard', utterance_id: speech.id });
           r.playback.duck(false);
           if (r.held) this.speechStart(r);
           this.setPhase(r);
@@ -1225,7 +1272,9 @@ export class CallManager {
         if (r.turn && event.turn_seq === r.turn.seq && event.turn_id === r.turn.id && r.segment?.id === event.segment_id) {
           const turn = r.turn;
           const segment = r.segment!;
-          const text = typeof event.text === 'string' ? event.text : segment.text;
+          // A pending segment's start marker may not have registered yet.
+          if (typeof event.text === 'string') segment.text = event.text;
+          const { text } = segment;
           r.segment = undefined;
           // The end control can arrive ahead of its scheduled PCM. Use
           // the playback cursor—not arrival time—to select references.

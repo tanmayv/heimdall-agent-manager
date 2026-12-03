@@ -3,7 +3,7 @@ import { Panel, Text, Textarea } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
 import { voiceApi, type VoiceProfile, type VoiceProvider, type VoiceTestResult } from '../../../api/voice';
 import { VoiceButton, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
-import { bytesToBase64, getVoiceSample, recordVoiceTest, testAudioBlob } from './voiceTestAudio';
+import { bytesToBase64, getVoiceSample, linear16VoiceTest, recordVoiceTest, testAudioBlob } from './voiceTestAudio';
 
 function choice(id: string, preferred: string, providers: VoiceProvider[]) {
   return [id, preferred].find(candidate => providers.some(provider => provider.id === candidate)) ?? providers[0]?.id ?? '';
@@ -111,7 +111,10 @@ export function VoiceTestPanel({ providers, profile, onProbe }: {
       }
       let synthesisText = text.trim();
       if (op !== 'tts') {
-        const source = clip ?? await getVoiceSample(abort.signal);
+        let source = clip ?? await getVoiceSample(abort.signal);
+        if (stt.find(provider => provider.id === sttId)?.config.protocol === 'deepgram-live') {
+          source = await linear16VoiceTest(source);
+        }
         abort.signal.throwIfAborted();
         probed = true;
         const result = checkResult(await voiceApi.test(sttId, { op: 'stt', audio_b64: bytesToBase64(source) }));

@@ -9,6 +9,35 @@ import "core:testing"
 import c "odin_test:contracts"
 import vault "odin_test:lib/vault"
 
+
+@(test)
+test_voice_draft_seal_binds_configuration_bridge_boot_and_purpose :: proc(t: ^testing.T) {
+	kr := test_keyring_from_hex(TEST_VAULT_KEY_HEX)
+	defer vault.keyring_wipe(&kr)
+	now := bridge_now_unix_ms()
+	op := c.Voice_Secret_Op{provider_id = "voice_discovery", bridge_id = "brg_test_a", boot_id = "boot_a",
+		version = strings.repeat("a", 64, context.temp_allocator), nonce = "voice-probe-test-binding-nonce",
+		ts = now, body = {api_key = "transient-fixture-key"}}
+	body, jerr := json.marshal(op, allocator = context.temp_allocator)
+	if !testing.expect(t, jerr == nil) do return
+	sealed, ok := bridge_encrypt_vault_text(string(body), &kr, context.temp_allocator)
+	if !testing.expect(t, ok) do return
+	_, changed := voice_draft_open(sealed, strings.repeat("b", 64, context.temp_allocator), &kr, op.bridge_id, op.boot_id, now)
+	testing.expect_value(t, changed, "voice_wrong_target")
+	_, moved := voice_draft_open(sealed, op.version, &kr, "brg_test_b", op.boot_id, now)
+	testing.expect_value(t, moved, "voice_wrong_target")
+	_, rebooted := voice_draft_open(sealed, op.version, &kr, op.bridge_id, "boot_b", now)
+	testing.expect_value(t, rebooted, "voice_stale_boot")
+	secret, err := voice_draft_open(sealed, op.version, &kr, op.bridge_id, op.boot_id, now)
+	testing.expect_value(t, err, "")
+	testing.expect(t, secret.api_key == op.body.api_key)
+	_, replay := voice_draft_open(sealed, op.version, &kr, op.bridge_id, op.boot_id, now)
+	testing.expect_value(t, replay, "voice_not_fresh")
+	// It can't pass the persisted credential decoder even with the same digest.
+	_, valid := voice_secret_decode(string(body), "vp_saved", op.bridge_id, op.version)
+	testing.expect(t, !valid)
+}
+
 // An authenticated edit is only usable by the intended bridge and provider.
 // The store survives a reboot, but a different version or bridge cannot load this file.
 @(test)

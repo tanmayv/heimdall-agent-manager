@@ -35,37 +35,8 @@ voice_provider_test_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Au
 	if input.op == "stt" {
 		if _, ok := speech.test_clip(input.audio_b64); !ok do return voice_error(req, voice.invalid("expected a WAV or Ogg/Opus clip no longer than 10 seconds"))
 	}
-	start := time.tick_now()
-	result, err := voice_test_relay(h, provider, target, input, c.VOICE_TEST_TIMEOUT_MS)
+	result, err := voice_relay_resolving_app(h, auth, provider, target, input)
 	if err.code != .None do return voice_error(req, err)
-	// An app could restart or move after the first resolution. Retry once only
-	// if the owner-scoped projection supplies a different endpoint tuple;
-	// never retry a request that may have reached the engine.
-	if provider.location.kind == "app" && !result.ok &&
-		(result.error == c.APP_STREAM_REASON_STALE_GENERATION || result.error == c.APP_STREAM_REASON_SERVICE_GONE) {
-		refreshed: c.Voice_Target
-		{
-			uow, began, resolve_err := r.unit_of_work_begin(h.factory)
-			if !began do return voice_error(req, resolve_err)
-			defer r.unit_of_work_rollback(&uow)
-			repo := &uow.repos.voice
-			latest, get_err := repo.get(repo.ctx, auth.user_id, id)
-			if get_err.code != .None do return voice_error(req, get_err)
-			if voice_test_snapshot_matches(provider, latest) {
-				candidate, candidate_err := voice.resolve(uow.repos, auth, provider.location)
-				if candidate_err.code == .None do refreshed = candidate
-			}
-		}
-		remaining := c.VOICE_TEST_TIMEOUT_MS-int(time.tick_since(start)/time.Millisecond)
-		if remaining > 0 && refreshed.bridge_id != "" &&
-			(refreshed.bridge_id != target.bridge_id || refreshed.run_id != target.run_id || refreshed.generation != target.generation) {
-			if voice.needs_reseal(provider, refreshed) {
-				return voice_error(req, d.domain_error(.Conflict, "voice connection or execution bridge changed; re-enter voice credentials"))
-			}
-			result, err = voice_test_relay(h, provider, refreshed, input, remaining)
-			if err.code != .None do return voice_error(req, err)
-		}
-	}
 	// Persist only the test summary. Never write the transcript or input/output
 	// audio to the registry, and never replace settings from the old snapshot.
 	{
@@ -91,6 +62,41 @@ voice_provider_test_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Au
 	}{result.ok, result.error, result.text, result.language, result.audio_b64, result.audio_format, result.sample_rate, result.metrics, result.models})
 }
 
+voice_relay_resolving_app :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, provider: c.Voice_Provider,
+	target: c.Voice_Target, input: c.Voice_Test_Input, playback := false, playback_voice := "") -> (c.Voice_Test_Result, d.Domain_Error) {
+	start := time.tick_now()
+	result, err := voice_test_relay(h, provider, target, input, c.VOICE_TEST_TIMEOUT_MS, playback, playback_voice)
+	if err.code != .None do return {}, err
+	// An app could restart or move after the first resolution. Retry once only
+	// if the owner-scoped projection supplies a different endpoint tuple;
+	// never retry a request that may have reached the engine.
+	if provider.location.kind == "app" && !result.ok &&
+		(result.error == c.APP_STREAM_REASON_STALE_GENERATION || result.error == c.APP_STREAM_REASON_SERVICE_GONE) {
+		refreshed: c.Voice_Target
+		{
+			uow, began, resolve_err := r.unit_of_work_begin(h.factory)
+			if !began do return {}, resolve_err
+			defer r.unit_of_work_rollback(&uow)
+			repo := &uow.repos.voice
+			latest, get_err := repo.get(repo.ctx, auth.user_id, provider.id)
+			if get_err.code != .None do return {}, get_err
+			if voice_test_snapshot_matches(provider, latest) {
+				candidate, candidate_err := voice.resolve(uow.repos, auth, provider.location)
+				if candidate_err.code == .None do refreshed = candidate
+			}
+		}
+		remaining := c.VOICE_TEST_TIMEOUT_MS-int(time.tick_since(start)/time.Millisecond)
+		if remaining > 0 && refreshed.bridge_id != "" &&
+			(refreshed.bridge_id != target.bridge_id || refreshed.run_id != target.run_id || refreshed.generation != target.generation) {
+			if voice.needs_reseal(provider, refreshed) {
+				return {}, d.domain_error(.Conflict, "voice connection or execution bridge changed; re-enter voice credentials")
+			}
+			return voice_test_relay(h, provider, refreshed, input, remaining, playback, playback_voice)
+		}
+	}
+	return result, {}
+}
+
 // A running test must not overwrite a newer provider edit or credential binding.
 voice_test_snapshot_matches :: proc(a, b: c.Voice_Provider) -> bool {
 	if a.secret_version != b.secret_version || a.secret_bridge_id != b.secret_bridge_id || a.connection_revision != b.connection_revision do return false
@@ -99,11 +105,14 @@ voice_test_snapshot_matches :: proc(a, b: c.Voice_Provider) -> bool {
 	return le == nil && re == nil && string(left) == string(right)
 }
 
-voice_test_relay :: proc(h: ^Voice_Handlers, provider: c.Voice_Provider, target: c.Voice_Target, input: c.Voice_Test_Input, timeout_ms: int) -> (c.Voice_Test_Result, d.Domain_Error) {
+voice_test_relay :: proc(h: ^Voice_Handlers, provider: c.Voice_Provider, target: c.Voice_Target, input: c.Voice_Test_Input,
+	timeout_ms: int, playback := false, playback_voice := "", draft_sealed := "", draft_config_json := "") -> (c.Voice_Test_Result, d.Domain_Error) {
 	command_id := platform.generate_id(h.ids, "cmd_vt_")
 	command := c.Voice_Test_Command{
 		type = "voice_test", command_id = command_id, provider_id = provider.id, secret_version = provider.secret_version,
 		config = provider.config, op = input.op, audio_b64 = input.audio_b64, text = input.text,
+		playback = playback, playback_voice = playback_voice,
+		draft_sealed = draft_sealed, draft_config_json = draft_config_json,
 	}
 	if provider.location.kind == "app" {
 		command.app = c.Voice_Test_App{target.run_id, provider.location.service, target.generation}

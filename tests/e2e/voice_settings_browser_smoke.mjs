@@ -45,6 +45,15 @@ try {
     }).map(control => control.dataset.debugId || control.tagName);
     return bounds.width <= clientWidth && panel.scrollWidth <= panel.clientWidth + 1 && overflow.length === 0;
   });
+  async function respondToDiscard(page, confirm, action) {
+    const warning = page.waitForEvent('dialog').then(async dialog => {
+      const message = dialog.message();
+      if (confirm) await dialog.accept();
+      else await dialog.dismiss();
+      assert.match(message, /Discard unsaved voice provider changes/);
+    });
+    await Promise.all([warning, action()]);
+  }
   const captureSettings = async (page, label) => {
     const capture = async (section, suffix, block = 'start') => {
       await byId(page, section).evaluate((target, block) => target.scrollIntoView({ block }), block);
@@ -53,14 +62,15 @@ try {
     };
     await capture('voice-providers', 'providers');
     await byId(page, 'voice-profile-timing-summary').click();
-    await capture('voice-profile-interrupt', 'call-behavior', 'center');
+    await capture('voice-profile-vad-threshold', 'call-behavior', 'center');
     await byId(page, 'voice-profile-timing-summary').click();
     await capture('voice-test-panel', 'tests');
     await byId(page, 'voice-provider-add').click();
     await byId(page, 'voice-provider-kind').selectOption('tts');
     await byId(page, 'voice-provider-protocol').selectOption('elevenlabs-stream-input');
     await capture('voice-provider-protocol', 'elevenlabs', 'center');
-    await byId(page, 'voice-provider-editor-close').click();
+    await respondToDiscard(page, true, () => byId(page, 'voice-provider-editor-close').click());
+    await byId(page, 'voice-provider-editor').waitFor({ state: 'detached' });
   };
   const wide = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await locally(wide);
@@ -69,6 +79,15 @@ try {
   await wide.screenshot({ path: join(VOICE_SCREENSHOT_DIR, 'voice-settings-desktop.png') });
 
   await captureSettings(wide, '1440');
+  await byId(wide, 'voice-provider-edit-vp_tts').click();
+  const desktopModel = wide.getByRole('combobox', { name: 'Model', exact: true });
+  await desktopModel.press('ArrowDown');
+  await wide.getByRole('option', { name: 'fixture-kokoro' }).waitFor();
+  await desktopModel.press('Home');
+  await desktopModel.press('ArrowDown');
+  await desktopModel.press('Enter');
+  assert.match(await desktopModel.innerText(), /fixture-kokoro/);
+  await byId(wide, 'voice-provider-editor-close').click();
 
   const phone = await browser.newContext({
     viewport: { width: 390, height: 844 }, screen: { width: 390, height: 844 },
@@ -118,9 +137,22 @@ try {
   }), 'Voice fields use the theme’s bg-400 token, separate from the panel');
   await byId(page, 'voice-provider-edit-vp_custom').click();
   await byId(page, 'voice-location-url').scrollIntoViewIfNeeded();
+  const phoneModel = page.getByRole('combobox', { name: 'Model', exact: true });
+  await phoneModel.click();
+  await page.getByRole('option', { name: 'fixture-kokoro' }).click();
+  const phoneVoice = page.getByRole('combobox', { name: 'Voice', exact: true });
+  await phoneVoice.click();
+  await page.getByRole('option', { name: 'af_heart' }).click();
+  assert.match(await phoneVoice.innerText(), /af_heart/);
+  assert.equal(await page.evaluate(() => window.voiceFixtureRequests.some(
+    request => request.path === '/api/v1/voice/providers/vp_custom' && request.method === 'PUT')), false);
   const checkPhoneWidth = () => assertFits(page);
   assert.ok(await checkPhoneWidth(), 'voice settings and editor fit a 390px viewport');
-  await byId(page, 'voice-provider-editor-close').click();
+  await byId(page, 'voice-provider-name').fill('Unsubmitted mobile draft');
+  await respondToDiscard(page, false, () => byId(page, 'voice-settings-back').click());
+  assert.equal(await byId(page, 'voice-provider-name').inputValue(), 'Unsubmitted mobile draft');
+  await respondToDiscard(page, true, () => byId(page, 'voice-provider-editor-close').click());
+  await byId(page, 'voice-provider-editor').waitFor({ state: 'detached' });
 
   // Capture a full bounded WAV with Chromium’s fake mic. Never use a real mic or engine.
   await byId(page, 'voice-test-record').click();
@@ -152,7 +184,7 @@ try {
   await byId(page, 'voice-provider-row-vp_stt').waitFor();
   await captureSettings(page, '390');
   assert.deepEqual(pageErrors, []);
-  console.log('Chromium desktop and phone settings, fake-mic WAV, round trip, playback, microphone cleanup, and screenshots passed.');
+  console.log('Chromium desktop keyboard and phone touch selectors, settings layout, fake-mic WAV, round trip, playback, microphone cleanup, and screenshots passed.');
 } finally {
   await browser?.close();
   await server.close();

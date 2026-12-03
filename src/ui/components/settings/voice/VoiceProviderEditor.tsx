@@ -1,23 +1,27 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { Input, Panel, Text, Textarea } from '@ui';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { Icon, Input, Panel, Text, Textarea } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
-import { voiceApi, voiceProtocols, type VoiceConfig, type VoiceKind, type VoiceModel, type VoiceProvider, type VoiceProtocol } from '../../../api/voice';
-import { VoiceButton, VoiceCheckbox, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
+import { voiceApi, voiceProtocols, type VoiceConfig, type VoiceKind, type VoiceProvider, type VoiceProtocol } from '../../../api/voice';
+import { VoiceButton, VoiceCheckbox, VoiceChoiceField, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
 import { VoiceLocationEditor } from './VoiceLocationEditor';
+import { useVoiceChoices } from './useVoiceChoices';
 import { configWarnings, defaultConfig, prepareProvider, requiresSecret, type HeaderRow } from './voiceForm';
 
 const protocolNames: Record<VoiceProtocol, string> = {
   'openai-transcriptions': 'OpenAI-compatible transcriptions',
   'openai-realtime-transcription': 'OpenAI realtime transcription (live calls)',
+  'deepgram-live': 'Deepgram-compatible streaming (live calls)',
+  'elevenlabs-speech-to-text': 'ElevenLabs speech-to-text',
   'openai-speech': 'OpenAI-compatible speech',
   'elevenlabs-stream-input': 'ElevenLabs streaming',
 };
 
 const toRows = (provider: VoiceProvider | null) => (provider?.config.headers ?? []).map((header, rowId) => ({ ...header, rowId }));
 
-export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
-  initial: VoiceProvider | null; onSaved: (provider: VoiceProvider) => void;
-  onClose: () => void; onProbe: () => void;
+export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEditorRef }: {
+  initial: VoiceProvider | null; onPersisted: (provider: VoiceProvider, complete: boolean) => void;
+  onClose: () => void;
+  dismissEditorRef?: RefObject<(() => boolean) | null>;
 }) {
   const [provider, setProvider] = useState(initial);
   const [config, setConfig] = useState<VoiceConfig>(() => initial?.config ?? defaultConfig());
@@ -26,16 +30,17 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
   const [replace, setReplace] = useState(false);
   const [apiKey, setApiKey] = useState('');
   const [issue, setIssue] = useState('');
-  const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const [models, setModels] = useState<VoiceModel[]>([]);
   const [targetBridge, setTargetBridge] = useState('');
   const nameRef = useRef<HTMLInputElement>(null);
   useEffect(() => { nameRef.current?.focus(); }, []);
-  const modelList = useId();
-  const voiceList = useId();
+  const choices = useVoiceChoices(config, rows, apiKey, replace, provider);
   const stored = Boolean(provider?.secret_version);
+  // Provider metadata can already be saved while the sealed credential write is still pending.
+  const credentialsEdited = replace || apiKey !== '' ||
+    rows.some(row => row.value !== '' && (row.secret || requiresSecret(config, row.name)));
+  const hasChanges = dirty || credentialsEdited;
 
   useEffect(() => {
     if (!provider?.secret_version) return;
@@ -46,7 +51,36 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
     return () => abort.abort();
   }, [provider]);
 
-  function changed() { setDirty(true); setStatus(''); }
+  const dismiss = useCallback(() => {
+    if (busy) return false;
+    if (hasChanges && !window.confirm('Discard unsaved voice provider changes?')) return false;
+    onClose();
+    return true;
+  }, [busy, hasChanges, onClose]);
+  useEffect(() => {
+    if (!dismissEditorRef) return;
+    dismissEditorRef.current = dismiss;
+    return () => { dismissEditorRef.current = null; };
+  }, [dismiss, dismissEditorRef]);
+
+  function changed() { setDirty(true); }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const invalid = event.currentTarget.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      'input:invalid, select:invalid, textarea:invalid',
+    );
+    if (invalid) {
+      const label = invalid.labels?.[0]?.querySelector('span')?.textContent;
+      setIssue(label ? label + '. ' + invalid.validationMessage : invalid.validationMessage);
+      const details = invalid.closest('details');
+      if (details) details.open = true;
+      invalid.reportValidity();
+      return;
+    }
+    void save();
+  }
   function edit(patch: Partial<VoiceConfig>) {
     if (patch.auth_style !== undefined || patch.auth_name !== undefined) {
       const next = { ...config, ...patch };
@@ -63,94 +97,83 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
   async function save() {
     setBusy(true);
     setIssue('');
-    setStatus('');
-    let savedConfig = false;
+    let savedConfig: VoiceProvider | undefined;
+    let savingCredentials = false;
     try {
       const prepared = prepareProvider(config, rows, apiKey, replace, provider ?? undefined);
       let saved = provider;
       if (!saved || dirty) {
-        saved = await voiceApi.save(saved?.id, prepared.config);
-        savedConfig = true;
+        saved = savedConfig = await voiceApi.save(saved?.id, prepared.config);
         setProvider(saved);
-        onSaved(saved);
         setDirty(false);
       }
       if (prepared.credentials) {
+        savingCredentials = true;
         saved = await voiceApi.credentials(saved.id, saved.connection_revision, prepared.credentials);
-        setProvider(saved);
-        onSaved(saved);
-        setReplace(false);
-        setTargetBridge('');
-        setApiKey('');
-        setRows(prev => prev.map(row => ({ ...row, value: row.secret || requiresSecret(config, row.name) ? '' : row.value })));
       } else if (saved.secret_version && !saved.secret_bridge_id) {
+        if (savedConfig) onPersisted(savedConfig, false);
         setIssue('Connection saved. Replace the stored credentials before running tests.');
         return;
       }
-      setStatus('Provider saved.');
+      onPersisted(saved, true);
     } catch (error) {
-      setIssue((savedConfig ? 'Configuration was saved, but credentials were not replaced. ' : '') + apiErrorText(error));
+      if (savedConfig) onPersisted(savedConfig, false);
+      const prefix = savedConfig ? 'Configuration was saved, but credentials were not stored. '
+        : savingCredentials ? 'Couldn’t save credentials. ' : 'Couldn’t save provider. ';
+      setIssue(prefix + apiErrorText(error));
     } finally { setBusy(false); }
-  }
-  async function discover() {
-    if (!provider) return;
-    setBusy(true);
-    setModels([]);
-    setIssue('');
-    setStatus('');
-    try {
-      const result = await voiceApi.test(provider.id, { op: 'health' });
-      if (!result.ok) throw new Error(result.error || 'Connection check failed.');
-      setModels(result.models ?? []);
-      setStatus(result.models?.length ? 'Choose an advertised model or enter your own.' : 'No choices were advertised. Enter a model or voice manually.');
-    } catch (error) {
-      setIssue('Couldn’t load model choices. ' + apiErrorText(error));
-    } finally { setBusy(false); onProbe(); }
   }
 
   const elevenLabs = config.protocol === 'elevenlabs-stream-input';
-  const voices = models.find(model => model.id === config.model)?.voices ?? [];
+  const selectedModel = config.model || (choices.models.length === 1 ? choices.models[0].id : '');
+  const voices = choices.models.find(model => model.id === selectedModel)?.voices ?? choices.voices;
   const warnings = configWarnings(config);
   return <Panel className="min-w-0 space-y-3" data-debug-id="voice-provider-editor">
     <div className="flex flex-wrap items-start justify-between gap-2">
       <Text as="h3" role="heading">{initial ? 'Edit provider' : 'Add provider'}</Text>
-      <VoiceButton size="sm" variant="ghost" disabled={busy} data-debug-id="voice-provider-editor-close" onClick={onClose}>Done</VoiceButton>
+      <VoiceButton size="sm" variant="ghost" disabled={busy} data-debug-id="voice-provider-editor-close" onClick={dismiss}>{hasChanges ? 'Cancel' : 'Close'}</VoiceButton>
     </div>
-    <form data-debug-id="voice-provider-form" onSubmit={event => { event.preventDefault(); void save(); }}>
+    <form data-debug-id="voice-provider-form" noValidate onSubmit={submit}>
       <fieldset disabled={busy} className="min-w-0 space-y-4">
         <VoiceField label="Provider name"><Input ref={nameRef} required width="full" maxLength={120} value={config.name}
           onChange={name => edit({ name })} placeholder="e.g. Speaches transcription" data-debug-id="voice-provider-name" /></VoiceField>
         <div className={voiceGrid}>
           <VoiceField label="Kind"><VoiceSelect value={config.kind} disabled={Boolean(provider)} data-debug-id="voice-provider-kind"
-            onChange={e => { const kind = e.target.value as VoiceKind; edit({ kind, protocol: voiceProtocols[kind][0] }); }}>
+            onChange={e => { const kind = e.target.value as VoiceKind; edit({ kind, protocol: voiceProtocols[kind][0], ...(config.auth_style === 'token' ? { auth_style: 'none' } : {}) }); }}>
             <option value="stt">Speech to text (STT)</option><option value="tts">Text to speech (TTS)</option>
           </VoiceSelect></VoiceField>
           <VoiceField label="Protocol"><VoiceSelect value={config.protocol} data-debug-id="voice-provider-protocol"
             onChange={e => {
               const protocol = e.target.value as VoiceProtocol;
-              setModels([]);
-              if (protocol === 'elevenlabs-stream-input') {
+              if (protocol === 'elevenlabs-stream-input' || protocol === 'elevenlabs-speech-to-text') {
                 setApiKey('');
                 const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
                 edit({ protocol, auth_style: 'header', auth_name: 'xi-api-key',
+                  ...(protocol === 'elevenlabs-speech-to-text' && !config.model ? { model: 'scribe_v2' } : {}),
                   ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.elevenlabs.io', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
-              } else edit({ protocol });
+              } else if (protocol === 'deepgram-live') {
+                setApiKey('');
+                const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
+                edit({ protocol, base_path: '/v1', sample_rate: 16000, auth_style: 'token', auth_name: '',
+                  ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.deepgram.com', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
+              } else edit({ protocol, ...(config.auth_style === 'token' ? { auth_style: 'none', auth_name: '' } : {}) });
             }}>
             {voiceProtocols[config.kind].map(protocol => <option key={protocol} value={protocol}>{protocolNames[protocol]}</option>)}
           </VoiceSelect></VoiceField>
         </div>
-        <VoiceLocationEditor value={config.location} onChange={location => { setModels([]); edit({ location }); }} />
+        <VoiceLocationEditor value={config.location} onChange={location => edit({ location })} />
         {warnings.length > 0 && <ul className="rounded-[var(--radius-lg)] border border-warning-soft bg-warning-soft p-3 text-body-sm text-warning" data-debug-id="voice-provider-warnings">
           {warnings.map(({ label, description }) => <li key={label}>{description}</li>)}
         </ul>}
         <div className="space-y-3 border-t border-subtle pt-3">
           <Text as="h4" role="heading">Connection</Text>
           <div className={voiceGrid}>
-            <VoiceField label="Base path"><Input width="full" value={config.base_path} onChange={base_path => { setModels([]); edit({ base_path }); }}
+            <VoiceField label="Base path"><Input width="full" value={config.base_path} onChange={base_path => edit({ base_path })}
               placeholder="/v1" data-debug-id="voice-provider-base-path" /></VoiceField>
             <VoiceField label="Authentication"><VoiceSelect value={config.auth_style} data-debug-id="voice-provider-auth-style"
               onChange={e => edit({ auth_style: e.target.value as VoiceConfig['auth_style'] })}>
               <option value="none">None</option><option value="bearer">Bearer token</option>
+              {config.protocol === 'deepgram-live' && <option value="token">Deepgram Token</option>}
               <option value="header">Custom header</option><option value="query">Query parameter</option>
             </VoiceSelect></VoiceField>
             {(config.auth_style === 'header' || config.auth_style === 'query') && <VoiceField label={config.auth_style === 'header' ? 'Authentication header name' : 'Query parameter name'}>
@@ -220,24 +243,25 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
         <div className="space-y-3 border-t border-subtle pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Text as="h4" role="heading">Model and audio</Text>
-            <VoiceButton size="sm" disabled={!provider || dirty || replace || Boolean(apiKey)}
-              onClick={() => void discover()} data-debug-id="voice-model-discover">Load choices</VoiceButton>
+            <VoiceButton size="sm" disabled={!choices.ready} onClick={choices.refresh}
+              data-debug-id="voice-model-discover"><Icon name="refresh" size="sm" />Refresh choices</VoiceButton>
           </div>
-          {!provider || dirty || replace ? <Text role="body-sm" tone="muted">Save the connection to load provider choices, or enter values manually.</Text> : null}
+          {choices.issue ? <VoiceIssue>{choices.issue}</VoiceIssue> :
+            <Text role="body-sm" tone="muted" aria-live="polite">{choices.status}</Text>}
           <div className={voiceGrid}>
-            <VoiceField label="Model"><Input width="full" value={config.model} onChange={model => edit({ model })}
-              list={models.length ? modelList : undefined} data-debug-id="voice-provider-model" /></VoiceField>
-            <datalist id={modelList}>{models.map(item => <option key={item.id} value={item.id} />)}</datalist>
-            {config.kind === 'tts' && <VoiceField label={elevenLabs ? 'Voice ID' : 'Voice'}>
-              <Input width="full" required={elevenLabs} value={config.voice} onChange={voice => edit({ voice })}
-                list={voices.length ? voiceList : undefined} data-debug-id="voice-provider-voice" />
-            </VoiceField>}
-            <datalist id={voiceList}>{voices.map(voice => <option key={voice} value={voice} />)}</datalist>
+            <VoiceChoiceField label="Model" value={config.model} onChange={model => edit({ model })}
+              options={choices.models.map(model => model.id)} debugId="voice-provider-model" />
+            {config.kind === 'tts' && <VoiceChoiceField label={elevenLabs ? 'Default voice ID (optional)' : 'Voice'}
+              value={config.voice} onChange={voice => edit({ voice })}
+              options={voices} debugId="voice-provider-voice" />}
             <VoiceField label="Language (optional)"><Input width="full" value={config.language} placeholder="auto, en, hi"
               onChange={language => edit({ language })} data-debug-id="voice-provider-language" /></VoiceField>
             <VoiceField label="Speed"><Input type="number" width="full" required min={0.25} max={4} step="any" value={String(config.speed)}
               onChange={value => edit({ speed: Number(value) })} data-debug-id="voice-provider-speed" /></VoiceField>
           </div>
+          {elevenLabs && <Text as="p" role="body-sm" tone="muted">
+            You can save without a voice ID. Speech needs a default voice ID or a voice set in your voice profile.
+          </Text>}
           <details className="group/voice space-y-3" data-debug-id="voice-provider-advanced">
             <VoiceDisclosure data-debug-id="voice-provider-advanced-summary">Advanced audio options</VoiceDisclosure>
             <VoiceField label="Sample rate (Hz)"><Input type="number" width="full" required min={8000} max={192000} value={String(config.sample_rate)}
@@ -247,8 +271,9 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
           </details>
         </div>
         {issue && <VoiceIssue>{issue}</VoiceIssue>}
-        {status && <p role="status" className="break-words text-body-sm text-muted">{status}</p>}
-        <VoiceButton type="submit" variant="primary" loading={busy} data-debug-id="voice-provider-save">Save provider</VoiceButton>
+        <VoiceButton type="submit" variant="primary" loading={busy} data-debug-id="voice-provider-save">
+          {busy ? 'Saving provider…' : 'Save provider'}
+        </VoiceButton>
       </fieldset>
     </form>
   </Panel>;

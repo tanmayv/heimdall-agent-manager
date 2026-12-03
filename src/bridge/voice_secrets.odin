@@ -76,6 +76,26 @@ bridge_voice_load_secrets :: proc(id, version: string) -> (c.Voice_Secrets, bool
 	return voice_secret_load(bridge_voice_secret_dir(), id, bridge_config.daemon_id, version, &kr)
 }
 
+// A discovery seal opens in request memory only and cannot be used to store a secret.
+voice_draft_open :: proc(sealed, digest: string, kr: ^vault.Vault_Keyring, bridge_id, boot_id: string, now_ms: i64) -> (c.Voice_Secrets, string) {
+	if len(sealed) > VOICE_SEAL_MAX || len(digest) != 64 || !c.voice_token_valid(digest, 64) do return {}, "voice_bad_request"
+	plain, opened := bridge_open_current_epoch_token(sealed, kr, context.temp_allocator)
+	if !opened do return {}, "voice_bad_seal"
+	defer crypto.zero_explicit(raw_data(plain), len(plain))
+	op, ok := voice_secret_decode(plain, "voice_discovery", bridge_id, digest)
+	if !ok do return {}, "voice_wrong_target"
+	if op.boot_id == "" || op.boot_id != boot_id do return {}, "voice_stale_boot"
+	if fresh := bridge_enc_spec_check_fresh(op.ts, op.nonce, now_ms); fresh != "" do return {}, "voice_not_fresh"
+	return op.body, ""
+}
+
+bridge_voice_open_draft :: proc(sealed, digest: string) -> (c.Voice_Secrets, string) {
+	status, kr := bridge_vault_status_and_key()
+	defer vault.keyring_wipe(&kr)
+	if status != .Unlocked do return {}, "voice_locked"
+	return voice_draft_open(sealed, digest, &kr, bridge_config.daemon_id, bridge_unseal_boot_id(), bridge_now_unix_ms())
+}
+
 bridge_hub_handle_voice_secret_put :: proc(conn: ^ws.Connection, text: string) {
 	cmd: c.Voice_Secret_Command
 	if json.unmarshal_string(text, &cmd, allocator = context.temp_allocator) != nil || cmd.command_id == "" do return

@@ -14,6 +14,12 @@ test_input_valid :: proc(input: c.Voice_Test_Input) -> bool {
 	return false
 }
 
+// "discover" is bridge-internal, not an operation on the saved test route.
+bridge_test_input_valid :: proc(command: c.Voice_Test_Command) -> bool {
+	if command.op == "discover" do return command.audio_b64 == "" && command.text == ""
+	return test_input_valid({command.op, command.audio_b64, command.text})
+}
+
 test_clip :: proc(encoded: string) -> ([]byte, bool) {
 	if encoded == "" || len(encoded) > c.VOICE_TEST_MAX_AUDIO_B64 do return nil, false
 	audio, err := base64.decode(encoded, allocator = context.temp_allocator)
@@ -26,17 +32,24 @@ test_clip :: proc(encoded: string) -> ([]byte, bool) {
 // Bridge-only target selection and secret loading happen before this function.
 run_provider_test :: proc(p: Provider, command: c.Voice_Test_Command) -> c.Voice_Test_Result {
 	start := time.tick_now()
-	res := c.Voice_Test_Result{type = "voice_test_result", command_id = command.command_id,
+	res := c.Voice_Test_Result{type = "voice_test_result", command_id = command.command_id, playback = command.playback,
 		metrics = make(map[string]f64, context.temp_allocator)}
 	defer res.metrics["elapsed_ms"] = time.duration_milliseconds(time.tick_since(start))
-	if !test_input_valid({command.op, command.audio_b64, command.text}) {
+	if !bridge_test_input_valid(command) {
 		res.error = "voice_bad_request"
 		return res
 	}
 	switch command.op {
-	case "health":
-		status, models, err := health(p)
+	case "health", "discover":
+		start := time.tick_now()
+		status, models, err := health(p, filter_kind = command.op == "discover")
 		res.models = models
+		if command.op == "discover" && err == "" && p.config.kind == "tts" {
+			need_fallback := len(models) == 0
+			for model in models do need_fallback = need_fallback || len(model.voices) == 0
+			left := min(2000, p.config.request_timeout_ms - int(time.tick_since(start)/time.Millisecond))
+			if need_fallback && left > 0 do res.voices = discover_voices(p, left)
+		}
 		res.error = string(err)
 		if status > 0 do res.metrics["http_status"] = f64(status)
 	case "stt":
@@ -49,7 +62,14 @@ run_provider_test :: proc(p: Provider, command: c.Voice_Test_Command) -> c.Voice
 			res.error = "voice_invalid_audio"
 			break
 		}
-		out, meter, err := transcribe(p, clip, max_seconds = c.VOICE_TEST_MAX_SECONDS)
+		out: Transcription
+		meter: Meter
+		err: Speech_Error
+		if p.config.protocol == c.VOICE_STT_DEEPGRAM {
+			out, meter, err = deepgram_test_clip(p, clip)
+		} else {
+			out, meter, err = transcribe(p, clip, max_seconds = c.VOICE_TEST_MAX_SECONDS)
+		}
 		res.error = string(err)
 		if err == "" {
 			res.text, res.language = out.text, out.language
@@ -60,10 +80,11 @@ run_provider_test :: proc(p: Provider, command: c.Voice_Test_Command) -> c.Voice
 			res.error = "voice_wrong_provider_kind"
 			break
 		}
-		out, meter, err := speak(p, command.text)
+		out, meter, err := speak(p, command.text, {voice = command.playback_voice})
 		res.error = string(err)
 		if err == "" {
-			if len(out.audio)%2 != 0 || len(out.audio) > 48000*c.VOICE_TEST_MAX_SECONDS {
+			max_bytes := c.VOICE_PLAYBACK_MAX_AUDIO_BYTES if command.playback else 48000*c.VOICE_TEST_MAX_SECONDS
+			if len(out.audio)%2 != 0 || len(out.audio) > max_bytes {
 				res.error = "voice_invalid_test_audio"
 				break
 			}

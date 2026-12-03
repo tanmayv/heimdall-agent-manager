@@ -4,6 +4,8 @@ import { setImmediate } from 'node:timers/promises';
 import { CallManager, type CallEnvironment } from '../src/ui/services/voice/CallManager.ts';
 import { deliveryObservation } from '../src/ui/services/voice/assistantObservation.ts';
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
+import { PlaybackEchoCanceller } from '../src/ui/services/voice/echoCapture.js';
+import { AUDIO_RATE, FRAME_BYTES } from '../src/ui/services/voice/pcm.ts';
 
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
 const profile = { enabled: true, stt_provider_id: 'stt', tts_provider_id: 'tts', language: 'en' };
@@ -17,14 +19,17 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   const wire: any[] = [];
   const cancellations: any[] = [];
   const spoken: string[] = [];
+  const releases: string[] = [];
   let capture: any, playing: (value: boolean) => void;
   const socket: any = {
-    readyState: 1, bufferedAmount: 0, send(text: string) { wire.push(JSON.parse(text)); }, close() {},
+    readyState: 1, bufferedAmount: 0,
+    send(value: string | Uint8Array) { wire.push(typeof value === 'string' ? JSON.parse(value) : { type: 'audio' }); },
+    close() {},
   };
   const focus = { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' };
   const env: CallEnvironment = {
     deviceId: 'tab', async acquire() { return { conflict: false, focus }; },
-    async release() {},
+    async release(selected) { releases.push(selected.session_id); },
     async connect() { return socket; },
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
     playback(update) { playing = update; return playback(update); },
@@ -63,9 +68,10 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     return wire.filter(event => event.type === 'speech.start').at(-1).utterance_id;
   };
   const endSpeech = () => capture.end(true);
+  const speechFrame = () => capture.frame(new Float32Array(512));
   const deliverTranscript = async (utterance_id: string, text: string) => {
     control({ type: 'transcript.final', utterance_id, text });
-    control({ type: 'speech.ready', utterance_id });
+    if (socket.onmessage) control({ type: 'speech.ready', utterance_id });
     await setImmediate();
   };
   const say = async (text: string) => {
@@ -75,15 +81,137 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     await deliverTranscript(utterance, text);
   };
   let down = 0;
-  const sendPCM = () => {
-    const pcm = new Uint8Array(7);
+  const sendPCM = (bytesOrSamples: number | Float32Array = 2, sample = 0) => {
+    const pcm = new Uint8Array(5 + (typeof bytesOrSamples === 'number' ? bytesOrSamples : bytesOrSamples.length * 2));
     pcm[0] = 2;
-    new DataView(pcm.buffer).setUint32(1, down++);
+    const view = new DataView(pcm.buffer);
+    view.setUint32(1, down++);
+    if (typeof bytesOrSamples === 'number') pcm[5] = sample;
+    else bytesOrSamples.forEach((value, i) => view.setInt16(5 + 2 * i, Math.round(value * 32768), true));
     socket.onmessage({ data: pcm.buffer });
   };
   return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech,
-    beginSpeech, endSpeech, deliverTranscript, say, spoken, sendPCM };
+    beginSpeech, endSpeech, speechFrame, deliverTranscript, say, spoken, sendPCM, releases };
 }
+
+test('spoken mute keeps STT open without ducking or sending muted speech to the agent', async t => {
+  const ducks: boolean[] = [];
+  const f = await fixture(t, () => ({ ...playbackStub(), duck: value => ducks.push(value) }));
+  f.acknowledge('running');
+  f.observe('Still working.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
+  await setImmediate();
+  const id = f.beginSpeech();
+  for (const text of ['Nin', 'jee, call ', 'MUTE!']) {
+    f.control({ type: 'transcript.partial', utterance_id: id, text });
+    assert.equal(f.manager.snapshot().active?.muted, false, 'drafts are not commands yet');
+  }
+  assert.deepEqual(f.cancellations, []);
+  await f.endSpeech();
+  await f.deliverTranscript(id, 'NINJEE, call MUTE!');
+  assert.equal(f.manager.snapshot().active?.muted, true);
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'command', text: 'Muted' });
+  ducks.length = 0;
+
+  const mutedSpeech = f.beginSpeech();
+  f.speechFrame();
+  f.control({ type: 'transcript.partial', utterance_id: mutedSpeech, text: 'Do not post this' });
+  await f.endSpeech();
+  await f.deliverTranscript(mutedSpeech, 'Do not post this');
+  assert.ok(f.wire.some(event => event.type === 'audio'), 'muted audio still goes to the STT relay');
+  assert.ok(!ducks.includes(true));
+  assert.deepEqual(f.cancellations, []);
+  assert.ok(!f.wire.some(event => ['barge_in', 'mute', 'unmute'].includes(event.type)));
+  assert.deepEqual(f.spoken, []);
+
+  await f.say('Injy, call un-mute.');
+  assert.equal(f.manager.snapshot().active?.muted, false);
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'command', text: 'Unmuted' });
+  await f.say('Please continue.');
+  assert.deepEqual(f.spoken, ['Please continue.']);
+  assert.equal(f.cancellations.length, 1, 'ordinary speech can interrupt again');
+});
+
+test('a command-shaped interim transcript does not consume a longer final sentence', async t => {
+  const f = await fixture(t);
+  const id = f.beginSpeech();
+  f.control({ type: 'transcript.partial', stage: 'snapshot', utterance_id: id, text: 'Ninja, end the call' });
+  assert.ok(f.manager.snapshot().active);
+  await f.endSpeech();
+  await f.deliverTranscript(id, 'Ninja, end the call is the phrase I want you to explain.');
+  await f.say('What happens if I say Ninjy call mute?');
+  assert.deepEqual(f.spoken, [
+    'Ninja, end the call is the phrase I want you to explain.',
+    'What happens if I say Ninjy call mute?',
+  ]);
+  assert.equal(f.manager.snapshot().active?.muted, false);
+  assert.deepEqual(f.releases, []);
+});
+
+test('speaker echo cannot issue a spoken command or turn a longer transcript into a command', async t => {
+  const f = await fixture(t);
+  f.acknowledge('running');
+  f.observe('Ninjy end call.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
+  await setImmediate();
+  const [turn] = f.tts();
+  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq,
+    segment_id: 'echo', text: 'Ninjy end call.' });
+  f.sendPCM();
+  await f.say('Ninjy end call.');
+  assert.ok(f.manager.snapshot().active, 'the call did not hang up on its own reply');
+  assert.deepEqual(f.spoken, []);
+  await f.say('Ninjy end call. Ninjy call mute.');
+  assert.equal(f.manager.snapshot().active?.muted, false);
+  assert.deepEqual(f.spoken, ['Ninjy call mute.'], 'the raw non-command stays ordinary speech after echo removal');
+});
+
+test('the mute button discards open audio once without disabling subsequent spoken commands', async t => {
+  const f = await fixture(t);
+  const id = f.beginSpeech();
+  f.speechFrame();
+  f.manager.toggleMute();
+  await f.endSpeech();
+  assert.deepEqual(f.wire.filter(event => event.utterance_id === id).map(event => event.type), ['speech.start', 'speech.discard']);
+  await f.deliverTranscript(id, 'Speech from before the button press.');
+  await f.say('Ninjy call unmute');
+  assert.equal(f.manager.snapshot().active?.muted, false);
+  assert.deepEqual(f.spoken, []);
+});
+
+for (const command of [
+  'Ninjy end call',
+  'Ninja, end the call!',
+  'Ninji, hang up.',
+  'Ninjie, hang up.',
+  'Ninjee, hang up.',
+]) {
+  test('spoken hang-up releases the call while muted (' + command + ')', async t => {
+    const f = await fixture(t);
+    f.manager.toggleMute();
+    await f.say(command);
+    assert.equal(f.manager.snapshot().active, undefined);
+    assert.deepEqual(f.releases, ['call']);
+    assert.deepEqual(f.spoken, []);
+    assert.deepEqual(f.cancellations, []);
+  });
+}
+
+test('a mute cycle cannot release a spoken turn still waiting for a stop acknowledgement', async t => {
+  const stop = Promise.withResolvers<void>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, () => stop.promise);
+  f.acknowledge('running');
+  f.observe('Still working.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
+  await setImmediate();
+  await f.say('This was queued before mute');
+  assert.equal(f.cancellations.length, 1);
+  assert.deepEqual(f.spoken, []);
+  f.manager.toggleMute();
+  f.manager.toggleMute();
+  stop.resolve();
+  await setImmediate();
+  assert.deepEqual(f.spoken, []);
+  await f.say('This was recorded after unmute.');
+  assert.deepEqual(f.spoken, ['This was recorded after unmute.']);
+});
 
 test('a durable reply inserts the missing suffix before a late final snapshot arrives', async t => {
   const f = await fixture(t);
@@ -137,55 +265,211 @@ test('segments from one batched ACP turn share a TTS sequence before its durable
   assert.equal(f.manager.snapshot().active?.state, 'listening');
 });
 
-test('fast TTS cannot clear audio and later restart mid-sentence or advance heard position', async t => {
-  const original = globalThis.AudioContext;
-  let scheduled = 0;
-  let stopped = 0;
+function playbackClock(t) {
+  let now = 0;
+  let audioTime = 0;
+  let suspended = false;
+  let timerId = 0;
+  const timers = new Map<number, { at: number; run(): void }>();
+  const blocks: Array<{ start: number; end: number; count: number; sample: number; stopped?: boolean }> = [];
+  const sources = new Map<any, (typeof blocks)[number]>();
   const context = {
-    currentTime: 0,
+    get currentTime() { return audioTime / 1000; },
+    get state() { return suspended ? 'suspended' : 'running'; },
     destination: {},
     makeNode() { return { connect(next) { return next; }, disconnect() {} }; },
     createGain() { return { ...this.makeNode(), gain: { setTargetAtTime() {} } }; },
     createAnalyser() { return this.makeNode(); },
     createBuffer(_channels, count, rate) {
       const data = new Float32Array(count);
-      return { getChannelData: () => data, duration: count / rate };
+      return { getChannelData: () => data, duration: count / rate, count };
     },
     createBufferSource() {
-      return { ...this.makeNode(), start() { scheduled++; }, stop() { stopped++; } };
+      return {
+        ...this.makeNode(),
+        buffer: undefined as ReturnType<typeof context.createBuffer> | undefined,
+        onended: null as (() => void) | null,
+        start(start: number) {
+          const buffer = this.buffer!;
+          assert.ok(start >= context.currentTime);
+          assert.ok(start + buffer.duration <= context.currentTime + 15 + 1e-9, 'Web Audio stays within the lookahead');
+          const block = { start, end: start + buffer.duration, count: buffer.count, sample: buffer.getChannelData()[0] };
+          blocks.push(block);
+          sources.set(this, block);
+        },
+        stop() { sources.get(this)!.stopped = true; sources.delete(this); },
+      };
     },
-    async resume() {}, async close() {},
+    async resume() { suspended = false; }, async suspend() { suspended = true; }, async close() {},
   };
+  const original = globalThis.AudioContext;
   globalThis.AudioContext = class { constructor() { return context; } } as any;
   t.after(() => { globalThis.AudioContext = original; });
-  const f = await fixture(t, openPlayback);
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', (run, delay) => {
+    timers.set(++timerId, { at: now + Math.max(1, delay), run });
+    return timerId;
+  });
+  t.mock.method(globalThis, 'clearTimeout', id => timers.delete(id));
+  function move(at: number) {
+    if (!suspended) audioTime += at - now;
+    now = at;
+    for (const [source, block] of sources) {
+      if (block.end <= context.currentTime) { sources.delete(source); source.onended?.(); }
+    }
+  }
+  function advance(ms: number) {
+    const until = now + ms;
+    while (true) {
+      let next: [number, { at: number; run(): void }] | undefined;
+      for (const item of timers) if (item[1].at <= until && (!next || item[1].at < next[1].at)) next = item;
+      if (!next) break;
+      move(next[1].at);
+      if (timers.delete(next[0])) next[1].run();
+    }
+    move(until);
+  }
+  return { blocks, timers, advance, open: (playing: (value: boolean) => void) => openPlayback(playing, false) };
+}
+
+async function fastReply(t) {
+  const clock = playbackClock(t);
+  const f = await fixture(t, clock.open);
+  f.acknowledge('first');
+  f.observe('A long response. The unheard ending.', ['first'], { final: true });
+  await setImmediate();
+  const [turn] = f.tts();
+  const first = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'first' };
+  const last = { ...first, segment_id: 'last' };
+  f.control({ type: 'tts.segment', ...first });
+  for (let i = 0; i < 352; i++) f.sendPCM(FRAME_BYTES, 1);
+  f.control({ type: 'tts.segment.end', ...first, text: 'A long response.' });
+  f.control({ type: 'tts.segment', ...last });
+  for (let i = 0; i < 352; i++) f.sendPCM(FRAME_BYTES, 2);
+  f.control({ type: 'tts.segment.end', ...last, text: 'The unheard ending.' });
+  f.control({ type: 'tts.turn.end', turn_id: turn.turn_id, turn_seq: turn.turn_seq });
+  return { ...f, ...clock, turn };
+}
+
+test('a 60-second TTS burst drains in order before the next reply takes the lane', async t => {
+  const f = await fastReply(t);
+  assert.equal(f.wire.some(event => event.type === 'tts.cancel'), false, 'the lookahead is not the buffer limit');
+  assert.equal(f.manager.snapshot().error, undefined);
+  assert.ok(f.blocks.length > 0 && f.blocks.length < 352);
+  f.acknowledge('next');
+  f.observe('Next reply.', ['next'], { messageId: 'next-reply', final: true });
+  f.advance(59_000);
+  await setImmediate();
+  assert.equal(f.tts().length, 1, 'turn-end waits for pending and scheduled audio');
+  f.advance(2_000);
+  await setImmediate();
+  assert.equal(f.blocks.length, 704);
+  for (const [i, block] of f.blocks.entries()) {
+    assert.equal(block.sample, (i < 352 ? 1 : 2) / 32768, 'PCM order is preserved across segments');
+    assert.equal(block.count, FRAME_BYTES / 2);
+    if (i > 0) assert.equal(block.start, f.blocks[i - 1].end, 'audio has no gap at the horizon');
+    assert.equal(block.stopped, undefined);
+  }
+  assert.ok(f.blocks.at(-1)!.end >= 60);
+  assert.equal(f.tts().at(-1)?.text, 'Next reply.');
+  assert.equal(f.manager.snapshot().error, undefined);
+});
+
+for (const action of ['typing', 'speech', 'hangup', 'unmount'] as const) {
+  test(action + ' discards pending PCM and clears scheduled sources', async t => {
+    const f = await fastReply(t);
+    assert.equal(f.manager.snapshot().error, undefined);
+    f.advance(31_000);
+    const scheduled = f.blocks.length;
+    assert.ok(scheduled > 352 && scheduled < 704);
+    if (action === 'typing') {
+      const typing = f.manager.typed('chat');
+      assert.ok(f.blocks.filter(block => block.end > 31).every(block => block.stopped), 'typing clears before awaiting the stop');
+      const result = await typing;
+      assert.equal(result?.heard_until, 'A long response.'.length);
+    } else if (action === 'speech') {
+      await f.say('The unheard ending. Please clarify');
+      assert.deepEqual(f.spoken, ['Please clarify'], 'a delayed start marker uses the final segment text');
+      assert.equal(f.manager.snapshot().heard.get('reply'), 'A long response.'.length);
+    } else if (action === 'hangup') {
+      f.manager.hangup();
+    } else {
+      f.manager.destroy();
+    }
+    assert.ok(f.blocks.filter(block => block.end > 31).every(block => block.stopped));
+    if (action === 'hangup' || action === 'unmount') assert.equal(f.timers.size, 0);
+    f.advance(31_000);
+    assert.equal(f.blocks.length, scheduled, 'cancelled PCM never resumes');
+  });
+}
+
+test('speech matching PCM that is still pending is not mistaken for echo', async t => {
+  const f = await fastReply(t);
+  f.advance(1_000);
+  await f.say('The unheard ending.');
+  assert.deepEqual(f.spoken, ['The unheard ending.']);
+  assert.equal(f.manager.snapshot().heard.get('reply'), 0);
+});
+
+test('deferred PCM joins a sample split across frames', t => {
+  const clock = playbackClock(t);
+  const player = clock.open(() => {});
+  t.after(() => player.close());
+  for (let i = 0; i < 180; i++) player.push(new Uint8Array(FRAME_BYTES));
+  player.push(Uint8Array.of(0x34));
+  player.push(Uint8Array.of(0x12, 0xff, 0xff));
+  assert.ok(clock.blocks.length < 180);
+  clock.advance(16_000);
+  assert.equal(clock.blocks.length, 181);
+  assert.equal(clock.blocks.at(-1)!.count, 2);
+  assert.equal(clock.blocks.at(-1)!.sample, 0x1234 / 32768);
+});
+
+test('clearing suspended playback removes its drain and completion timers', async t => {
+  const clock = playbackClock(t);
+  const player = clock.open(() => {});
+  t.after(() => player.close());
+  let completed = false;
+  for (let i = 0; i < 200; i++) assert.equal(player.push(new Uint8Array(FRAME_BYTES)), true);
+  player.afterQueued(() => { completed = true; });
+  player.suspend?.();
+  clock.advance(20_000);
+  assert.equal(completed, false);
+  const scheduled = clock.blocks.length;
+  player.clear();
+  assert.equal(clock.timers.size, 0);
+  await player.activate?.();
+  clock.advance(20_000);
+  assert.equal(clock.blocks.length, scheduled);
+  assert.equal(completed, false);
+});
+
+test('exceeding the PCM buffer limit stops the turn without a late restart or heard position', async t => {
+  const clock = playbackClock(t);
+  const f = await fixture(t, clock.open);
   f.acknowledge('overflow');
   f.observe('A long response. The unheard ending.', ['overflow'], { final: true });
   await setImmediate();
   const [turn] = f.tts();
   const mark = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'segment' };
-  let seq = 0;
-  const pcm = () => {
-    const wire = new Uint8Array(5 + 4096);
-    wire[0] = 2;
-    new DataView(wire.buffer).setUint32(1, seq++);
-    f.socket.onmessage({ data: wire.buffer });
-  };
+  const pcm = () => f.sendPCM(FRAME_BYTES);
   f.control({ type: 'tts.segment', ...mark });
   pcm();
-  f.control({ type: 'tts.segment.end', ...mark, text: 'A long response.' }); // a pending marker for audio not played yet
+  f.control({ type: 'tts.segment.end', ...mark, text: 'A long response.' });
   const long = { ...mark, segment_id: 'long' };
   f.control({ type: 'tts.segment', ...long });
-  for (let i = 0; i < 220; i++) pcm(); // 18.77s of audio, zero playback time advanced
-  const scheduledAtFailure = scheduled;
+  for (let i = 0; i < 2400; i++) pcm(); // more than three minutes beyond the scheduling horizon
+  const scheduledAtFailure = clock.blocks.length;
   f.control({ type: 'tts.segment.end', ...long, text: 'The unheard ending.' });
   f.control({ type: 'tts.segment', ...mark, segment_id: 'late' });
   pcm();
   f.control({ type: 'tts.turn.end', turn_id: mark.turn_id, turn_seq: mark.turn_seq });
   assert.equal(f.wire.filter(event => event.type === 'tts.cancel' && event.turn_id === turn.turn_id).length, 1);
-  assert.equal(scheduled, scheduledAtFailure, 'late audio cannot restart a failed turn');
-  assert.equal(stopped, scheduled, 'the overflowed turn was stopped explicitly');
-  assert.match(f.manager.snapshot().error?.text ?? '', /playback/i);
+  assert.ok(scheduledAtFailure > 0);
+  assert.equal(clock.blocks.length, scheduledAtFailure, 'late audio cannot restart a failed turn');
+  assert.ok(clock.blocks.every(block => block.stopped), 'the overflowed turn was stopped explicitly');
+  assert.match(f.manager.snapshot().error?.text ?? '', /audio buffer limit/i);
+  assert.ok(clock.timers.size <= 1);
   assert.equal(f.manager.snapshot().heard.size, 0);
   assert.equal(f.manager.snapshot().active?.state, 'listening');
   f.acknowledge('next');
@@ -625,6 +909,104 @@ for (const policy of ['cancel', 'queue'] as const) {
   });
 }
 
+// Deterministic broadband, syllable-shaped audio. Keep the reference and
+// near-end speech independent so the latter cannot be inferred from playback.
+function echoTestSignal(rate: number, length: number, seed: number, gain: number) {
+  let smoothed = 0;
+  return Float32Array.from({ length }, (_, i) => {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    smoothed = 0.88 * smoothed + 0.12 * (seed / 2147483648 - 1);
+    return Math.round(smoothed * gain * (0.72 + 0.28 * Math.sin(i * 40 / rate)) * 32768) / 32768;
+  });
+}
+
+function renderCapture(filter: PlaybackEchoCanceller, mic: Float32Array, playback: Float32Array) {
+  const clean = new Float32Array(mic.length);
+  // AudioWorklet render quanta do not line up with the canceller's blocks.
+  for (let i = 0; i < mic.length; i += 128) {
+    filter.process(mic.subarray(i, i + 128), playback.subarray(i, i + 128), clean.subarray(i, i + 128));
+  }
+  return clean;
+}
+
+const rms = (pcm: Float32Array) => Math.sqrt(pcm.reduce((sum, value) => sum + value ** 2, 0) / pcm.length);
+
+test('misheard speaker playback with a room reflection cannot barge in, but overlapping near-end speech still can', async t => {
+  const rate = 48000;
+  const delay = 6185; // non-integral coarse lag; simulate the speaker and capture path
+  const size = rate / 4;
+  const playback = echoTestSignal(rate, size, 19, 0.8);
+  const user = echoTestSignal(rate, size, 101, 0.15);
+  const heard = (speech?: Float32Array) => playback.map((_, i) =>
+    0.48 * (playback[i - delay] ?? 0) + 0.16 * (playback[i - delay - 384] ?? 0) + (speech?.[i] ?? 0));
+
+  const f = await fixture(t);
+  f.acknowledge('user-input');
+  const reply = 'Give me a moment while I check the details.';
+  f.observe(reply, ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+  await setImmediate();
+  const [turn] = f.tts();
+  const segment = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'echo-sample' };
+  f.control({ type: 'tts.segment', ...segment, text: reply });
+  f.sendPCM(playback);
+
+  // Fake VAD/STT report the fixed recognition result only when audio is
+  // audible at the capture boundary. Without cancellation, the exact-text
+  // fallback cannot protect against this unrelated recognition result.
+  const report = async (audio: Float32Array, hypothesis: string) => {
+    if (rms(audio) < 0.005) return;
+    const utterance = f.beginSpeech();
+    await f.endSpeech();
+    await f.deliverTranscript(utterance, hypothesis);
+  };
+  assert.ok(rms(heard()) > 0.005, 'the mic hears the raw playback leak');
+  await report(renderCapture(new PlaybackEchoCanceller(rate), heard(), playback), 'High five.');
+  assert.deepEqual({
+    starts: f.wire.filter(event => event.type === 'speech.start').length,
+    bargeIns: f.wire.filter(event => event.type === 'barge_in').length,
+    stops: f.cancellations.length,
+    messages: f.spoken,
+  }, { starts: 0, bargeIns: 0, stops: 0, messages: [] });
+
+  await report(renderCapture(new PlaybackEchoCanceller(rate), heard(user), playback), 'Please check the logs.');
+  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+  assert.equal(f.cancellations.length, 1);
+  assert.deepEqual(f.spoken, ['Please check the logs.']);
+});
+
+test('echo subtraction preserves independent quiet speech and recognizes delayed playback after render stops', () => {
+  for (const rate of [44100, 48000]) {
+    const size = Math.round(rate * 0.55);
+    const delay = Math.round(rate * 0.244) + 1;
+    const reflection = Math.round(rate * 0.009) + 2;
+    const renderLength = Math.round(rate * 0.24);
+    const playback = echoTestSignal(rate, size, 19, 0.8);
+    playback.fill(0, renderLength);
+    const user = echoTestSignal(rate, size, 101, 0.06);
+    for (const reflectionGain of [0, 0.15]) {
+      const filter = new PlaybackEchoCanceller(rate);
+      const mic = playback.map((_, i) =>
+        user[i] - 0.52 * (playback[i - delay] ?? 0) + reflectionGain * (playback[i - delay - reflection] ?? 0));
+      const result = renderCapture(filter, mic, playback).subarray(filter.mic.length);
+      const nearEnd = user.subarray(0, result.length);
+      const end = delay + renderLength + reflection;
+      const rawEcho = mic.map((sample, i) => sample - user[i]).subarray(delay, end);
+      const residual = result.map((sample, i) => sample - nearEnd[i]).subarray(delay, end);
+      assert.ok(reflectionGain ? rms(residual) < 0.25 * rms(rawEcho) : rms(residual) < 0.005,
+        'old rendered audio is strongly reduced even after playback has ended');
+      // Measure gain of the known independent near-end signal, not just RMS.
+      // Residual echo could otherwise pass an energy check on its own.
+      const speech = nearEnd.subarray(delay, end);
+      const projection = result.subarray(delay, end).reduce((sum, sample, i) => sum + sample * speech[i], 0);
+      const speechPower = speech.reduce((sum, sample) => sum + sample ** 2, 0);
+      assert.ok(Math.abs(projection / speechPower - 1) < 0.08, 'the quiet near-end waveform retains its gain');
+    }
+    const passthrough = new PlaybackEchoCanceller(rate);
+    assert.deepEqual(renderCapture(passthrough, user, playback).subarray(passthrough.mic.length),
+      user.subarray(0, size - passthrough.mic.length), 'uncorrelated user speech passes unchanged');
+  }
+});
+
 test('the first audible segment is retained while five short segments await playback drain', async t => {
   const marks: Array<() => void> = [];
   let queued = 0;
@@ -805,4 +1187,26 @@ test('an oversized native draft is discarded without affecting the independent f
   await f.endSpeech();
   await f.deliverTranscript(utterance_id, 'A short final transcript');
   assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sent', text: 'A short final transcript' });
+});
+
+test('revised live captions interrupt once and only the final transcript becomes a turn', async t => {
+  const f = await fixture(t);
+  f.acknowledge('previous');
+  const previous = { turnId: 'ham:epoch:1', launchEpoch: 'epoch' };
+  f.observe('The previous reply is still running', ['previous'], previous);
+  await setImmediate();
+  const utterance_id = f.beginSpeech();
+  const replace = (text: string) => f.control({ type: 'transcript.partial', stage: 'replacement', utterance_id, text });
+
+  replace('Check the light');
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'preview', text: 'Check the light' });
+  replace('Check the logs');
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'preview', text: 'Check the logs' });
+  assert.deepEqual(f.cancellations, [['agent', previous]]);
+  assert.deepEqual(f.spoken, []);
+
+  await f.endSpeech();
+  await f.deliverTranscript(utterance_id, 'Check the logs from today.');
+  assert.deepEqual(f.spoken, ['Check the logs from today.']);
+  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
 });

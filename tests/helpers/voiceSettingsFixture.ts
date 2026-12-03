@@ -52,7 +52,9 @@ export function voiceSettingsFixture({
   let next = 0;
   let revision = 0;
   let secretFailure = false;
+  let secretReceipt: Promise<void> | undefined;
   let testFailure = false;
+  let discoveryFailure = false;
   type WireRequest = { path: string; method: string; body: string };
   const requests: WireRequest[] = [];
   const listeners = new Set<() => void>();
@@ -84,6 +86,21 @@ export function voiceSettingsFixture({
     listeners.forEach(listener => listener());
     const payload = body ? JSON.parse(body) : undefined;
     const route = path.slice('/api/v1'.length);
+    if (route === '/voice/discovery/target') {
+      const draft: VoiceConfig = JSON.parse(payload.config_json);
+      return reply({ bridge_id: voiceFixtureBridge,
+        ...(draft.location.kind === 'app' ? { run_id: 'apprun_fixture', generation: 3 } : {}) });
+    }
+    if (route === '/voice/discovery') {
+      if (discoveryFailure) {
+        discoveryFailure = false;
+        return reply({ ok: false, error: 'voice_provider_http_error' });
+      }
+      const draft: VoiceConfig = JSON.parse(payload.config_json);
+      return reply({ ok: true, models: draft.kind === 'tts'
+        ? [{ id: 'fixture-kokoro', voices: ['af_heart', 'hf_alpha'] }]
+        : [{ id: 'fixture-whisper' }] });
+    }
     if (route === '/voice/providers') {
       if (method === 'GET') return reply({ providers: [...providers.values()] });
       const id = 'vp_added_' + ++next;
@@ -116,6 +133,9 @@ export function voiceSettingsFixture({
     const pending = Boolean(existing.secret_version && existing.secret_bridge_id !== voiceFixtureBridge);
     if (action === 'target') return reply({ bridge_id: voiceFixtureBridge, reseal_required: pending, connection_revision: existing.connection_revision });
     if (action === 'secrets') {
+      const receipt = secretReceipt;
+      secretReceipt = undefined;
+      if (receipt) await receipt;
       if (payload.connection_revision !== existing.connection_revision) return error('Voice connection changed', 409);
       if (secretFailure) { secretFailure = false; return error('Fixture bridge is locked', 409); }
       const updated = { ...existing, secret_version: payload.version, secret_bridge_id: payload.bridge_id };
@@ -143,5 +163,5 @@ export function voiceSettingsFixture({
     }
     return reply(existing);
   };
-  return { fetchMock, requests, whenRequest, failNextSecret: () => { secretFailure = true; }, failNextTest: () => { testFailure = true; } };
+  return { fetchMock, requests, whenRequest, failNextDiscovery: () => { discoveryFailure = true; }, pauseNextSecretUntil: (receipt: Promise<void>) => { secretReceipt = receipt; }, failNextSecret: () => { secretFailure = true; }, failNextTest: () => { testFailure = true; } };
 }
