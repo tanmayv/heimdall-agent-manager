@@ -1155,3 +1155,45 @@ test('voice diagnostics explain delivered and echo-filtered utterances without l
     assert.ok(!copied.includes(secret) && consoleLines.every(line => !line.includes(secret)));
   }
 });
+
+for (const terminal of ['sent', 'not-sent'] as const) {
+  test('voice diagnostics preserve a delayed ' + terminal + ' outcome without replacing a newer caption', async t => {
+    const logs = t.mock.method(console, 'log', () => {});
+    const warnings = t.mock.method(console, 'warn', () => {});
+    const firstAck = deferred<void>();
+    const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, async id => {
+      if (id !== 'speech_1') return;
+      await firstAck.promise;
+      if (terminal === 'not-sent') throw new Error('Private failure payload');
+    });
+    const first = 'Earlier private utterance';
+    const second = 'Newer private utterance';
+    await f.say(first);
+    assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sending', text: first });
+    await f.say(second);
+    assert.deepEqual(f.spoken, [first, second]);
+    assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sent', text: second });
+
+    firstAck.resolve();
+    await setImmediate();
+    assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sent', text: second });
+
+    const [oldId, newId] = f.wire.filter(event => event.type === 'speech.start').map(event => event.utterance_id);
+    const copied = f.manager.diagnosticsText();
+    const entries = copied.split('\n').filter(line => line.includes(' speech.transcript_state '));
+    assert.deepEqual(entries.map(line => {
+      const { utteranceId, state, reason } = JSON.parse(line.split(' speech.transcript_state ')[1]);
+      return [utteranceId, state, reason];
+    }), [
+      [oldId.slice(0, 8), 'sending', undefined],
+      [newId.slice(0, 8), 'sending', undefined],
+      [newId.slice(0, 8), 'sent', undefined],
+      [oldId.slice(0, 8), terminal, terminal === 'not-sent' ? 'delivery failed' : undefined],
+    ]);
+    const consoleLines = [...logs.mock.calls, ...warnings.mock.calls].flatMap(call => call.arguments);
+    assert.ok(consoleLines.includes(entries.at(-1)));
+    for (const secret of [first, second, 'Private failure payload', oldId, newId]) {
+      assert.ok(!copied.includes(secret) && consoleLines.every(line => !line.includes(secret)));
+    }
+  });
+}

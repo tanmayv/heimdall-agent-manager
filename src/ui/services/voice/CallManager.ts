@@ -44,9 +44,10 @@ export interface ReplyObservation {
   interrupted?: boolean;
 }
 type State = 'waking' | 'listening' | 'thinking' | 'speaking' | 'paused';
+type TranscriptNotSentReason = 'no speech' | 'filtered as echo' | 'microphone muted' | 'transcription failed' | 'delivery failed';
 export type TranscriptCaption =
   | { state: 'preview' | 'sending' | 'sent'; text: string }
-  | { state: 'not-sent'; reason: 'no speech' | 'filtered as echo' | 'microphone muted' | 'transcription failed' | 'delivery failed' };
+  | { state: 'not-sent'; reason: TranscriptNotSentReason };
 interface Active {
   target: CallTarget;
   since: number;
@@ -114,6 +115,7 @@ interface Utterance {
   echoOutput: Map<number, string>;
   legacyEcho?: string;
   confirmed?: boolean;
+  diagnosticOutcome?: { state: Exclude<TranscriptCaption['state'], 'preview'>; reason?: TranscriptNotSentReason };
 }
 interface Turn {
   id: string;
@@ -299,18 +301,22 @@ export class CallManager {
     if (this.state.active?.transcript) this.view(r, { transcript: undefined });
   }
   private showTranscript(r: Run, speech: Utterance, transcript: TranscriptCaption) {
-    if (!this.isCurrent(r) || r.transcriptUtterance !== speech.id) return;
-    clearTimeout(r.transcriptTimer);
-    r.transcriptTimer = undefined;
-    const previous = this.state.active?.transcript;
+    if (!this.isCurrent(r)) return;
+    // A newer utterance can take the caption while this send is still pending.
+    // Deduplicate against the originating utterance, not the displayed caption.
+    const { state } = transcript;
     const reason = transcript.state === 'not-sent' ? transcript.reason : undefined;
-    const previousReason = previous?.state === 'not-sent' ? previous.reason : undefined;
-    if (transcript.state !== 'preview' && (transcript.state !== previous?.state || reason !== previousReason)) {
+    const previous = speech.diagnosticOutcome;
+    if (state !== 'preview' && (state !== previous?.state || reason !== previous?.reason)) {
+      speech.diagnosticOutcome = { state, reason };
       const failed = reason === 'delivery failed' || reason === 'transcription failed';
       this.log(r, failed ? 'warn' : 'log', 'speech.transcript_state', {
-        state: transcript.state, utteranceId: shortVoiceId(speech.id), reason,
+        state, utteranceId: shortVoiceId(speech.id), reason,
       });
     }
+    if (r.transcriptUtterance !== speech.id) return;
+    clearTimeout(r.transcriptTimer);
+    r.transcriptTimer = undefined;
     this.view(r, { transcript });
     if (transcript.state === 'sent' || transcript.state === 'not-sent') {
       r.transcriptTimer = setTimeout(() => this.clearTranscript(r), TRANSCRIPT_RESULT_MS);
