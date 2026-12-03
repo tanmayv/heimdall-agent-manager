@@ -1415,3 +1415,8 @@ html[data-window-chrome="win-overlay"][data-window-fullscreen] .window-gate-drag
   /* REQ-FROST-3 pattern: the colour fade alone still reads as faded history. */
   .ui-chat-pin-tail-blur, .ui-chat-top-edge-blur { display: none; }
 }
+
+/* Spoken and filtered text inherit their original Markdown colors. */
+::highlight(voice-reply-pending) {
+  color: var(--color-text-muted);
+}

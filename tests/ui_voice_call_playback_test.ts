@@ -109,6 +109,80 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     get debugRequested() { return debugRequested; }, level: (...args: unknown[]) => capture.debugLevels?.(...args) };
 }
 
+test('voice message progress follows the audio cursor and retires interrupted turns', async t => {
+  const marks: Array<() => void> = [];
+  const f = await fixture(t, () => ({ ...playbackStub(), afterQueued(done) { marks.push(done); } }));
+  const current = f.manager.spokenReplySnapshot;
+  const notifications: Array<number | undefined> = [];
+  t.after(f.manager.subscribeSpokenReply(() => notifications.push(current()?.heard)));
+  const first = 'Build is green.';
+  f.acknowledge('first');
+  f.observe(first + ' ', ['first'], { messageId: 'reply-first', turnId: 'acp:first:s0', revision: 1, segmentComplete: true });
+  f.observe(first + ' Check the logs.', ['first'], { messageId: 'reply-second', turnId: 'acp:first:s1', revision: 1, final: true });
+  await setImmediate();
+  const { turn_id, turn_seq } = f.tts()[0];
+  const play = (segment_id: string, text: string, audio = true) => {
+    const segment = { segment_id, turn_id, turn_seq, text };
+    f.control({ type: 'tts.segment', ...segment });
+    if (audio) f.sendPCM();
+    f.control({ type: 'tts.segment.end', ...segment });
+  };
+  const call = f.manager.snapshot();
+  play('empty', 'Never played.', false);
+  assert.equal(current(), undefined, 'a segment with no accepted audio does not dim the message');
+  marks.shift()!();
+  play('first', first);
+  play('second', first);
+  play('third', 'Check the logs.');
+  assert.deepEqual(current(), { conversationId: 'chat', turnId: turn_id,
+    replyIds: ['reply-first', 'reply-second'], chunks: [first, first, 'Check the logs.'], heard: 0, preview: true });
+  marks.shift()!();
+  marks.shift()!();
+  assert.equal(current()?.heard, 2, 'repeated chunks advance only when the queued samples drain');
+  assert.equal(f.manager.snapshot(), call, 'progress does not rerender other call consumers');
+  assert.ok(notifications.includes(1));
+  const replacement = await f.manager.typed('chat');
+  assert.equal(replacement?.heard_until, (first + ' ' + first).length, 'existing interrupt metadata is unchanged');
+  assert.equal(current(), undefined);
+
+  f.manager.register('chat', replacement!, 'second');
+  f.observe('Next reply.', ['second'], { messageId: 'replacement', turnId: 'acp:second:s0', revision: 1, final: true });
+  await setImmediate();
+  const next = f.tts().at(-1);
+  const segment = { turn_id: next.turn_id, turn_seq: next.turn_seq, segment_id: 'new', text: 'Next reply.' };
+  f.control({ type: 'tts.segment', ...segment });
+  f.sendPCM();
+  f.control({ type: 'tts.segment.end', ...segment });
+  marks.shift()!();
+  assert.equal(current()?.heard, 0, 'the retired callback cannot advance the new turn');
+  assert.deepEqual(current()?.replyIds, ['replacement']);
+  f.control({ type: 'tts.turn.end', ...segment });
+  assert.equal(current()?.heard, 0, 'network end is not the playback end');
+  assert.equal(current()?.preview, false, 'but it ends the preview of text without relay audio');
+  marks.shift()!();
+  assert.equal(current()?.heard, 1);
+  marks.shift()!();
+  assert.equal(current(), undefined, 'turn drain clears progress');
+});
+
+test('hanging up during a voice reply clears pending playback progress', async t => {
+  const marks: Array<() => void> = [];
+  const f = await fixture(t, () => ({ ...playbackStub(), afterQueued(done) { marks.push(done); } }));
+  f.acknowledge('input');
+  f.observe('Playing now.', ['input'], { turnId: 'acp:input:s0', revision: 1, final: true });
+  await setImmediate();
+  const { turn_id, turn_seq } = f.tts()[0];
+  const segment = { turn_id, turn_seq, segment_id: 'playing', text: 'Playing now.' };
+  f.control({ type: 'tts.segment', ...segment });
+  f.sendPCM();
+  f.control({ type: 'tts.segment.end', ...segment });
+  assert.deepEqual(f.manager.spokenReplySnapshot()?.chunks, ['Playing now.']);
+  f.manager.hangup();
+  assert.equal(f.manager.spokenReplySnapshot(), undefined);
+  marks.shift()!();
+  assert.equal(f.manager.spokenReplySnapshot(), undefined);
+});
+
 for (const debug of [false, true]) {
   test('voice debug opt-in captures a mismatch without changing speech, enabled=' + debug, async t => {
     const logs: string[] = [];
