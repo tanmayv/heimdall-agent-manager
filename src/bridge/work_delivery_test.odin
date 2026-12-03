@@ -41,7 +41,7 @@ wd_fixture_args :: proc(f: ^WD_Fixture, argv: []string) -> []string {
 
 wd_fixture_env :: proc(f: ^WD_Fixture) -> []string {
 	return bridge_app_env({fmt.tprintf("HOME=%s",f.path),"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null","GIT_TERMINAL_PROMPT=0","LC_ALL=C"})
+		"GIT_CONFIG_GLOBAL=/dev/null","GIT_TERMINAL_PROMPT=0","GIT_ALLOW_PROTOCOL=file","LC_ALL=C"})
 }
 
 wd_fixture_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
@@ -526,4 +526,166 @@ test_wd_push_rejection_is_fenced_to_attempted_head :: proc(t: ^testing.T) {
 	row, _ = wd_fixture_scan(&f,g,{},"ticket",head)
 	testing.expect_value(t,row.bucket,"unpushed")
 	testing.expect_value(t,row.cause,"")
+}
+
+WD_Origin_Trace :: struct {
+	t: ^testing.T,
+	origin_a, origin_b, sha_a, sha_b: string,
+	saw_a, saw_b, changed: bool,
+}
+
+wd_fixture_origin_alias :: proc(f: ^WD_Fixture, url, path: string) {
+	// An exact insteadOf rule makes the real Git fetch local and hermetic.
+	_ = wd_fixture_cmd(f,"config",fmt.tprintf("url.file://%s.insteadOf",path),url)
+}
+
+wd_fixture_inventory_engine :: proc(f: ^WD_Fixture, post: WD_Post, user: rawptr) -> WD_Engine {
+	return {
+		git={run=wd_fixture_run,user=f},cache=wd_cache_open(":memory:"),
+		post=post,user=user,fetch_ms=WD_FETCH_DEFAULT_MS,
+		dirs=make(map[string]^WD_Directory),fetches=make(map[string]^WD_Fetch),
+	}
+}
+
+@(test)
+test_wd_same_path_origin_change_fences_pending_report_and_tip :: proc(t: ^testing.T) {
+	f, a, b: WD_Fixture
+	defer wd_fixture_close(&f)
+	defer wd_fixture_close(&a)
+	defer wd_fixture_close(&b)
+	if !wd_fixture_open(&f,t) || !wd_fixture_open(&a,t) || !wd_fixture_open(&b,t) do return
+	wd_fixture_edit(&a,"from-a","origin A")
+	wd_fixture_edit(&b,"from-b","origin B")
+	origin_a, origin_b := "https://example.invalid/first","https://example.invalid/second"
+	trace := WD_Origin_Trace{t=t,origin_a=origin_a,origin_b=origin_b,
+		sha_a=wd_fixture_cmd(&a,"rev-parse","HEAD"),sha_b=wd_fixture_cmd(&b,"rev-parse","HEAD")}
+	wd_fixture_origin_alias(&f,origin_a,a.path)
+	wd_fixture_origin_alias(&f,origin_b,b.path)
+	_ = wd_fixture_cmd(&f,"remote","add","origin",origin_a)
+	post :: proc(user: rawptr, report: domain.Work_Report) -> bool {
+		s := (^WD_Origin_Trace)(user)
+		if s.changed {
+			testing.expect_value(s.t,report.repo.remote_url_norm,s.origin_b)
+			for row in report.rows do testing.expect(s.t,row.dest_sha!=s.sha_a)
+		}
+		if tip, set := report.origin_tip.?; set {
+			switch report.repo.remote_url_norm {
+			case s.origin_a:
+				testing.expect_value(s.t,tip.sha,s.sha_a)
+				s.saw_a=true
+				return false // leave A's exact report pending when origin changes
+			case s.origin_b:
+				testing.expect_value(s.t,tip.sha,s.sha_b)
+				s.saw_b=true
+			case: testing.expect(s.t,false,"unexpected repo")
+			}
+		}
+		return true
+	}
+	e := wd_fixture_inventory_engine(&f,post,&trace)
+	defer wd_engine_destroy(&e)
+	wd_inventory_apply(&e,{
+		{directory_id="d",path=f.path,destination_ref="origin/main",vcs_kind="git"},
+		{directory_id="d",task_id="t",branch="main",manual=true},
+	},true)
+	wd_engine_tick(&e,1000,10_000)
+	wd_engine_tick(&e,4100,13_000)
+	if !testing.expect(t,trace.saw_a && e.dirs["d"].reporter.pending.kind!="") do return
+	trace.changed=true
+	_ = wd_fixture_cmd(&f,"remote","set-url","origin",origin_b)
+	wd_engine_tick(&e,7100,16_000)
+	// A's tracking ref still exists. Neither that ref nor A's pending body
+	// should be sent while waiting for the next regular fetch.
+	testing.expect_value(t,f.fetch_calls,1)
+	testing.expect(t,!trace.saw_b)
+	wd_engine_tick(&e,310_000,319_000)
+	wd_engine_tick(&e,313_000,322_000)
+	testing.expect(t,trace.saw_b)
+	testing.expect_value(t,f.fetch_calls,2)
+}
+
+@(test)
+test_wd_CX_B7_engine_shares_fetch_across_linked_worktrees :: proc(t: ^testing.T) {
+	f, origin: WD_Fixture
+	defer wd_fixture_close(&f)
+	defer wd_fixture_close(&origin)
+	if !wd_fixture_open(&f,t) || !wd_fixture_open(&origin,t) do return
+	url := "https://example.invalid/clone"
+	wd_fixture_origin_alias(&f,url,origin.path)
+	_ = wd_fixture_cmd(&f,"remote","add","origin",url)
+	linked := fmt.tprintf("%s/linked",f.path)
+	_ = wd_fixture_cmd(&f,"worktree","add","-b","linked",linked)
+	e := wd_fixture_inventory_engine(&f,proc(_: rawptr,_: domain.Work_Report)->bool{return true},nil)
+	defer wd_engine_destroy(&e)
+	wd_inventory_apply(&e,{
+		{directory_id="primary",path=f.path,destination_ref="origin/main",vcs_kind="git"},
+		{directory_id="linked",path=linked,destination_ref="origin/main",vcs_kind="git"},
+	},true)
+	wd_engine_tick(&e,1000,10_000)
+	wd_engine_tick(&e,4100,13_000)
+	testing.expect_value(t,f.fetch_calls,1)
+	testing.expect(t,e.dirs["primary"].fetch==e.dirs["linked"].fetch)
+	head := wd_fixture_cmd(&origin,"rev-parse","HEAD")
+	testing.expect_value(t,e.dirs["primary"].tip.sha,head)
+	testing.expect_value(t,e.dirs["linked"].tip.sha,head)
+	// A remap during the interval must not reset the physical clone's cooldown.
+	wd_inventory_apply(&e,{},true)
+	wd_engine_tick(&e,10_000,19_000)
+	wd_inventory_apply(&e,{{directory_id="remapped",path=linked,destination_ref="origin/main",vcs_kind="git"}},true)
+	wd_engine_tick(&e,210_000,219_000)
+	testing.expect_value(t,f.fetch_calls,1)
+	wd_engine_tick(&e,310_000,319_000)
+	testing.expect_value(t,f.fetch_calls,2)
+}
+
+@(test)
+test_wd_origin_change_inside_fetch_discards_unbound_result :: proc(t: ^testing.T) {
+	f, a, b: WD_Fixture
+	defer wd_fixture_close(&f)
+	defer wd_fixture_close(&a)
+	defer wd_fixture_close(&b)
+	if !wd_fixture_open(&f,t) || !wd_fixture_open(&a,t) || !wd_fixture_open(&b,t) do return
+	wd_fixture_edit(&b,"only-b","target")
+	Race :: struct {
+		fixture: ^WD_Fixture,
+		next, sha: string,
+		swapped, posted_tip: bool,
+		posts: int,
+	}
+	first, second := "https://example.invalid/before","https://example.invalid/after"
+	race := Race{fixture=&f,next=second,sha=wd_fixture_cmd(&b,"rev-parse","HEAD")}
+	wd_fixture_origin_alias(&f,first,a.path)
+	wd_fixture_origin_alias(&f,second,b.path)
+	_ = wd_fixture_cmd(&f,"remote","add","origin",first)
+	run :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string,int) {
+		r := (^Race)(user)
+		if !r.swapped && len(argv)>3 && argv[3]=="fetch" {
+			r.swapped=true
+			_ = wd_fixture_cmd(r.fixture,"remote","set-url","origin",r.next)
+		}
+		return wd_fixture_run(r.fixture,argv,timeout,input)
+	}
+	post :: proc(user: rawptr, report: domain.Work_Report) -> bool {
+		r := (^Race)(user)
+		r.posts+=1
+		testing.expect_value(r.fixture.t,report.repo.remote_url_norm,r.next)
+		if tip, set := report.origin_tip.?; set {
+			testing.expect_value(r.fixture.t,tip.sha,r.sha)
+			r.posted_tip=true
+		}
+		return true
+	}
+	e := wd_fixture_inventory_engine(&f,post,&race)
+	e.git={run=run,user=&race}
+	defer wd_engine_destroy(&e)
+	wd_inventory_apply(&e,{{directory_id="d",path=f.path,destination_ref="origin/main",vcs_kind="git"}},true)
+	wd_engine_tick(&e,1000,10_000)
+	testing.expect(t,race.swapped)
+	testing.expect_value(t,f.fetch_calls,1)
+	testing.expect_value(t,race.posts,0)
+	wd_engine_tick(&e,4100,13_000)
+	testing.expect(t,!race.posted_tip)
+	wd_engine_tick(&e,310_000,319_000)
+	testing.expect_value(t,f.fetch_calls,2)
+	testing.expect(t,race.posted_tip)
 }

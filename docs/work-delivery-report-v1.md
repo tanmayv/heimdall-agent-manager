@@ -187,3 +187,11 @@ comparison invocations, excluding the single worktree status and shared
 clone inventory. No path creates commits, updates a user's branch, or
 initiates a push. The existing user push action can supply a non-fast-forward
 observation scoped to the attempted worktree head.
+
+Linked worktrees share fetch scheduling by their canonical Git common directory,
+even though they have separate report directory IDs. The bridge checks the
+configured and effective origin around fetches and before publishing observations.
+An origin change invalidates the old tip, observations and unacknowledged report.
+Tracking refs are not used for the new network origin until that clone verifies
+a fetch for it. This does not overwrite a different repository's existing
+Hub mapping at the same path.

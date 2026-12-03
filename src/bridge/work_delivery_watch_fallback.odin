@@ -44,7 +44,7 @@ when ODIN_OS != .Linux {
 			for entry in entries {
 				if item.git_meta && !item.recurse &&
 					entry.name!="HEAD" && entry.name!="index" && entry.name!="packed-refs" &&
-					entry.name!="refs" && entry.name!="worktrees" { continue }
+					entry.name!="refs" && entry.name!="worktrees" && entry.name!="config" && entry.name!="config.worktree" { continue }
 				if !item.git_meta && (entry.name==".git" || entry.name==".heimdall") do continue
 				path, join_err := filepath.join({item.path,entry.name},context.temp_allocator)
 				if join_err!=nil do continue

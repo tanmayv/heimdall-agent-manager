@@ -16,7 +16,9 @@ WD_DEBOUNCE_MS :: 2_000
 
 WD_Fetch :: struct {
 	next, fetched_at, attempts: i64,
-	failed: bool,
+	failed, verified: bool,
+	origin: [32]byte,
+	common: string,
 	users: int,
 }
 
@@ -57,13 +59,16 @@ WD_Directory :: struct {
 	reporter: WD_Reporter,
 	identity: domain.Work_Repo_Identity,
 	tip: domain.Work_Origin_Tip,
+	common: string,
+	origin: [32]byte,
+	source_known, origin_verified: bool,
 	fetch: ^WD_Fetch,
 	last_fetch, last_fetch_attempt: i64,
 	orphans: []WD_Orphan,
 	debounce: WD_Debounce,
 	watch: WD_Watch,
 	needs_scan, all_refs, scan_orphans, rebuild_watch, report_dirty: bool,
-	fallback_after: i64,
+	fallback_after, source_retry_after: i64,
 }
 
 WD_Engine :: struct {
@@ -105,19 +110,55 @@ wd_forget_ref :: proc(d: ^WD_Directory, r: ^WD_Tracked) {
 }
 
 wd_release_fetch :: proc(e: ^WD_Engine, d: ^WD_Directory) {
-	if d.fetch==nil do return
-	d.fetch.users-=1
-	if d.fetch.users==0 {
-		for path, f in e.fetches {
-			if f==d.fetch {
-				delete_key(&e.fetches,path)
-				delete(path)
-				break
-			}
-		}
-		free(d.fetch)
+	if f := d.fetch; f!=nil {
+		f.users-=1
+		d.fetch=nil
 	}
-	d.fetch=nil
+	delete(d.common)
+	d.common=""
+}
+
+wd_prune_fetches :: proc(e: ^WD_Engine, now: i64) {
+	for common, f in e.fetches {
+		if f.users!=0 || now<f.next do continue
+		delete_key(&e.fetches,common)
+		delete(f.common)
+		free(f)
+	}
+}
+
+wd_bind_fetch :: proc(e: ^WD_Engine, d: ^WD_Directory, common: string) {
+	wd_release_fetch(e,d)
+	d.common=strings.clone(common)
+	f := e.fetches[common]
+	if f==nil {
+		f=new(WD_Fetch)
+		f.common=strings.clone(common)
+		e.fetches[f.common]=f
+	}
+	f.users+=1
+	d.fetch=f
+}
+
+wd_invalidate_source_observations :: proc(e: ^WD_Engine, d: ^WD_Directory, new_identity := true) {
+	wd_reset_identity(d)
+	d.origin_verified=false
+	for _, r in d.refs {
+		wd_delete_observation(r.observation)
+		r.observation={}
+		r.diagnostic={}
+		if new_identity {
+			wd_string_update(&r.head,"")
+			wd_string_update(&r.bucket,"")
+		}
+	}
+	last_attempt := d.reporter.last_attempt
+	wd_report_destroy(&d.reporter)
+	d.reporter.last_attempt=last_attempt
+	d.reporter.want_full=true
+	wd_orphans_clear(d)
+	wd_cache_prune(e.cache,d.id,nil)
+	d.needs_scan,d.all_refs=true,true
 }
 
 wd_forget_directory :: proc(e: ^WD_Engine, d: ^WD_Directory) {
@@ -136,6 +177,7 @@ wd_forget_directory :: proc(e: ^WD_Engine, d: ^WD_Directory) {
 wd_engine_destroy :: proc(e: ^WD_Engine) {
 	for _, d in e.dirs do wd_forget_directory(e,d)
 	delete(e.dirs)
+	wd_prune_fetches(e,max(i64))
 	delete(e.fetches)
 	wd_cache_close(&e.cache)
 }
@@ -172,23 +214,9 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 			if d.path!=item.path || d.kind!=item.vcs_kind || (item.destination_ref!="" && d.destination!=item.destination_ref) {
 				if d.path!=item.path {
 					wd_release_fetch(e,d)
-					f := e.fetches[item.path]
-					if f==nil {
-						f=new(WD_Fetch)
-						e.fetches[strings.clone(item.path)]=f
-					}
-					f.users+=1
-					d.fetch=f
+					d.source_known=false
 				}
-				wd_reset_identity(d)
-				for _, r in d.refs {
-					wd_delete_observation(r.observation)
-					r.observation={}
-					r.diagnostic={}
-					wd_string_update(&r.bucket,"")
-				}
-				wd_report_destroy(&d.reporter)
-				d.reporter.want_full=true
+				wd_invalidate_source_observations(e,d)
 				wd_watch_close(&d.watch)
 				wd_string_update(&d.path,item.path)
 				wd_string_update(&d.destination,item.destination_ref)
@@ -258,16 +286,24 @@ wd_inventory_load :: proc(e: ^WD_Engine, full: bool) -> bool {
 	return true
 }
 
-wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64) {
-	repo, ok := wd_read_repo(e.git,d.path,d.destination,d.kind,d.identity)
+wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origin: WD_Origin) {
+	repo, ok := wd_read_repo(e.git,d.path,d.destination,d.kind,d.identity,d.common,origin)
+	// Tracking refs can belong to the previous remote after set-url, or to
+	// another linked worktree's worktree-specific config. Don't classify
+	// against them until this physical clone has fetched this source.
+	observe := ok && (origin.url=="" || repo.identity.provider!="git" || d.origin_verified)
+	if !d.origin_verified {
+		repo.remote_sha,repo.remote_tree="",""
+	}
 	if ok {
 		wd_string_update(&d.identity.remote_url_norm,repo.identity.remote_url_norm)
 		wd_string_update(&d.identity.root_sha,repo.identity.root_sha)
 		wd_string_update(&d.identity.provider,repo.identity.provider)
 		if d.destination=="" do wd_string_update(&d.destination,repo.destination)
-		if d.fetch!=nil && d.fetch.fetched_at>d.last_fetch {
+		if d.origin_verified && d.fetch!=nil && d.fetch.fetched_at>d.last_fetch {
 			d.last_fetch=d.fetch.fetched_at
-			if repo.remote_sha!="" && d.identity.remote_url_norm!="" {
+			if repo.remote_sha!="" && d.identity.remote_url_norm!="" &&
+				(!strings.has_prefix(repo.destination,"refs/remotes/") || strings.has_prefix(repo.destination,"refs/remotes/origin/")) {
 				wd_string_update(&d.tip.sha,repo.remote_sha)
 				stamp := platform.format_rfc3339_utc(time.unix(d.last_fetch/1000,0))
 				wd_string_update(&d.tip.fetched_at,stamp)
@@ -283,9 +319,10 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64) {
 		r.needs_scan=false
 		if r.bucket=="landed" || r.observation.bucket=="landed" do continue
 		item := domain.Work_Inventory_Item{directory_id=d.id,task_id=r.key.task_id,branch=r.key.branch,base_sha=r.base}
-		row := domain.Work_Observation{task_id=item.task_id,branch=item.branch,base_sha=item.base_sha,bucket="unknown"}
+		fetch_failed := d.fetch!=nil && d.fetch.failed
+		row := domain.Work_Observation{task_id=item.task_id,branch=item.branch,base_sha=item.base_sha,bucket="unknown",stale_base_possible=fetch_failed}
 		diag: WD_Diagnostic
-		if ok do row,diag=wd_scan_ref(e.git,e.cache,&repo,item,r.push_rejected,d.fetch!=nil && d.fetch.failed)
+		if observe do row,diag=wd_scan_ref(e.git,e.cache,&repo,item,r.push_rejected,fetch_failed)
 		if row!=r.observation {
 			next := wd_clone_observation(row)
 			wd_delete_observation(r.observation)
@@ -294,7 +331,7 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64) {
 		}
 		r.diagnostic=diag
 	}
-	if ok && (d.all_refs || d.scan_orphans) {
+	if observe && (d.all_refs || d.scan_orphans) {
 		claimed := make(map[string]bool,context.temp_allocator)
 		slots := make(map[string]bool,context.temp_allocator)
 		for key, r in d.refs {
@@ -320,17 +357,52 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64) {
 	d.debounce.checked=now
 }
 
+wd_wants_report :: proc(d: ^WD_Directory, now: i64) -> bool {
+	if d.reporter.last_attempt!=0 && now-d.reporter.last_attempt<WD_REPORT_INTERVAL_MS do return false
+	return d.reporter.last_ack==0 || now-d.reporter.last_ack>=WD_REPORT_HEARTBEAT_MS ||
+		d.report_dirty || d.reporter.want_full || d.reporter.pending.kind!=""
+}
+
+wd_refresh_source :: proc(e: ^WD_Engine, d: ^WD_Directory, now, utc_ms: i64) -> (WD_Origin,bool) {
+	path, provider := wd_git_working_path(d.path,d.kind)
+	common, located := wd_git_common_directory(e.git,path)
+	origin, read := wd_read_origin(e.git,path)
+	if !located || !read do return {},false
+	if d.source_known && (d.common!=common || d.origin!=origin.source) do wd_invalidate_source_observations(e,d)
+	if d.common!=common {
+		wd_bind_fetch(e,d,common)
+		d.rebuild_watch=true
+	}
+	d.source_known,d.origin=true,origin.source
+	can_fetch := provider!="jj" && origin.url!=""
+	f := d.fetch
+	if can_fetch && wd_fetch_tick(f,e.git,path,now,utc_ms,e.fetch_ms) {
+		// The source can change while Git runs. An unbound fetch cannot
+		// authorize any worktree in this shared clone to send those refs.
+		after, checked := wd_read_origin(e.git,path)
+		after_common, still_here := wd_git_common_directory(e.git,path)
+		if !checked || !still_here || after.source!=origin.source || after_common!=common {
+			f.verified,f.fetched_at=false,0
+			f.failed=true
+			wd_invalidate_source_observations(e,d,false)
+			return {},false
+		}
+		if !f.failed do f.verified,f.origin=true,origin.source
+	}
+	verified := can_fetch && f.verified && f.origin==origin.source
+	if d.origin_verified && !verified do wd_invalidate_source_observations(e,d,false)
+	d.origin_verified=verified
+	if f.attempts!=d.last_fetch_attempt {
+		d.last_fetch_attempt=f.attempts
+		d.needs_scan,d.all_refs=true,true
+	}
+	return origin,true
+}
+
 wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 	push_sequence := sync.atomic_load(&bridge_wd_push_sequence)
 	for _, d in e.dirs {
 		if push_sequence!=e.push_sequence do wd_changed(&d.debounce,now)
-		if d.fetch!=nil && d.identity.provider=="git" && d.identity.remote_url_norm!="" {
-			_ = wd_fetch_tick(d.fetch,e.git,d.path,now,utc_ms,e.fetch_ms)
-			if d.fetch.attempts!=d.last_fetch_attempt {
-				d.last_fetch_attempt=d.fetch.attempts
-				d.needs_scan,d.all_refs=true,true
-			}
-		}
 		changed, rebuild := wd_watch_poll(&d.watch)
 		if changed do wd_changed(&d.debounce,now)
 		d.rebuild_watch=d.rebuild_watch || rebuild
@@ -339,11 +411,30 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 			d.fallback_after=now+WD_INVENTORY_POLL_MS
 			d.needs_scan,d.all_refs,d.rebuild_watch=true,true,true
 		}
-		if d.needs_scan do wd_read_directory_state(e,d,now)
-		if d.identity.provider=="" || d.destination=="" do continue
-		if d.reporter.last_attempt!=0 && now-d.reporter.last_attempt<WD_REPORT_INTERVAL_MS do continue
-		heartbeat := d.reporter.last_ack==0 || now-d.reporter.last_ack>=WD_REPORT_HEARTBEAT_MS
-		if !(heartbeat || d.report_dirty || d.reporter.want_full || d.reporter.pending.kind!="") do continue
+		fetch_check := d.fetch!=nil && (d.fetch.attempts!=d.last_fetch_attempt ||
+			(d.identity.provider=="git" && d.identity.remote_url_norm!="" && now>=d.fetch.next))
+		if !d.needs_scan && !fetch_check && !wd_wants_report(d,now) do continue
+		if now<d.source_retry_after do continue
+		origin, valid := wd_refresh_source(e,d,now,utc_ms)
+		if !valid {
+			d.source_retry_after=now+WD_REPORT_INTERVAL_MS
+			continue
+		}
+		scan := d.needs_scan
+		if scan do wd_read_directory_state(e,d,now,origin)
+		if d.identity.provider=="" || d.destination=="" || !wd_wants_report(d,now) do continue
+		if scan {
+			// Don't publish newly read refs if the clone or its source
+			// moved during scanning.
+			path, _ := wd_git_working_path(d.path,d.kind)
+			after, checked := wd_read_origin(e.git,path)
+			common, located := wd_git_common_directory(e.git,path)
+			if !checked || !located || after.source!=origin.source || common!=d.common {
+				wd_invalidate_source_observations(e,d,false)
+				d.source_retry_after=now+WD_REPORT_INTERVAL_MS
+				continue
+			}
+		}
 		rows := make([dynamic]domain.Work_Observation,context.temp_allocator)
 		for _, r in d.refs {
 			if r.observation.task_id!="" do append(&rows,r.observation)
@@ -356,6 +447,7 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 		if !retry do d.report_dirty=false
 	}
 	e.push_sequence=push_sequence
+	wd_prune_fetches(e,now)
 }
 
 bridge_wd_generation: u64

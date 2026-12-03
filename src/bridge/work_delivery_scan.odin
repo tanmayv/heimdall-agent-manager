@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import hash "core:crypto/hash"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -88,8 +89,29 @@ wd_read_refs :: proc(g: WD_Git, path: string, repo: ^WD_Repo) -> bool {
 	return true
 }
 
-wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: domain.Work_Repo_Identity) -> (WD_Repo, bool) {
-	destination, path := configured,directory
+WD_Origin :: struct {
+	url: string,
+	source: [32]byte,
+	configured: bool,
+}
+
+wd_read_origin :: proc(g: WD_Git, path: string) -> (origin: WD_Origin, ok: bool) {
+	raw, status := wd_git_call(g,path,{"config","--get","remote.origin.url"})
+	if status==1 do return {},true // no configured origin
+	if status!=0 do return {},false
+	effective, resolved := wd_git_call(g,path,{"remote","get-url","origin"})
+	if resolved!=0 do return {},false
+	// Compare the configured and effective transport sources without retaining
+	// credentials in clone state. Only the sanitized configured URL is reported.
+	hash.hash_string_to_buffer(.SHA256,strings.concatenate({raw,"\x00",effective},context.temp_allocator),origin.source[:])
+	origin.url=wd_normalize_remote(raw)
+	origin.configured=true
+	ok=true
+	return
+}
+
+wd_git_working_path :: proc(directory, kind: string) -> (string,string) {
+	path := directory
 	provider := kind
 	if provider=="" || provider=="jj" {
 		dot_jj, err := filepath.join({directory,".jj"},context.temp_allocator)
@@ -101,14 +123,36 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 			if join_err==nil && os.is_dir(backing) do path=backing
 		}
 	}
+	return path,provider
+}
+
+wd_git_common_directory :: proc(g: WD_Git, path: string) -> (string,bool) {
+	out, status := wd_git_call(g,path,{"rev-parse","--git-common-dir"})
+	if status!=0 do return "",false
+	common := strings.trim_space(out)
+	if common=="" do return "",false
+	if !filepath.is_abs(common) {
+		joined, err := filepath.join({path,common},context.temp_allocator)
+		if err!=nil do return "",false
+		common=joined
+	}
+	return bridge_os_real_path(common)
+}
+
+wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: domain.Work_Repo_Identity,
+	resolved_common := "", source: Maybe(WD_Origin) = nil) -> (WD_Repo, bool) {
+	destination := configured
+	path, provider := wd_git_working_path(directory,kind)
 	repo := WD_Repo{
 		path=path, destination=destination, identity=known,
 		refs=make(map[string]WD_Ref,context.temp_allocator),trees=make(map[string]WD_Tree,context.temp_allocator),
 	}
 	if !wd_read_refs(g,path,&repo) || !wd_read_worktrees(g,path,&repo) do return repo,false
 	if repo.identity.provider=="" {
-		remote, remote_status := wd_git_call(g,path,{"config","--get","remote.origin.url"})
-		if remote_status==0 do repo.identity.remote_url_norm=wd_normalize_remote(remote)
+		origin, loaded := source.?
+		if !loaded do origin,loaded=wd_read_origin(g,path)
+		if !loaded do return repo,false
+		repo.identity.remote_url_norm=origin.url
 		if repo.identity.remote_url_norm=="" {
 			roots, root_status := wd_git_call(g,path,{"rev-list","--max-parents=0","HEAD"})
 			if root_status!=0 do return repo,false
@@ -120,8 +164,11 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 		repo.identity.provider="jj" if provider=="jj" else "git"
 	}
 	if destination=="" {
-		remote_head, remote_status := wd_git_call(g,path,{"symbolic-ref","-q","refs/remotes/origin/HEAD"})
-		if remote_status==0 do destination=strings.trim_prefix(strings.trim_space(remote_head),"refs/remotes/")
+		origin, explicit := source.?
+		if !explicit || origin.configured {
+			remote_head, remote_status := wd_git_call(g,path,{"symbolic-ref","-q","refs/remotes/origin/HEAD"})
+			if remote_status==0 do destination=strings.trim_prefix(strings.trim_space(remote_head),"refs/remotes/")
+		}
 		if destination=="" {
 			head, status := wd_git_call(g,path,{"symbolic-ref","-q","--short","HEAD"})
 			if status==0 do destination=strings.trim_space(head)
@@ -151,11 +198,8 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 			}
 		}
 	}
-	common, code := wd_git_call(g,path,{"rev-parse","--git-common-dir"})
-	if code==0 {
-		repo.git_common=strings.trim_space(common)
-		if !filepath.is_abs(repo.git_common) do repo.git_common, _=filepath.join({path,repo.git_common},context.temp_allocator)
-	}
+	repo.git_common=resolved_common
+	if repo.git_common=="" do repo.git_common,_=wd_git_common_directory(g,path)
 	return repo,repo.destination!=""
 }
 
