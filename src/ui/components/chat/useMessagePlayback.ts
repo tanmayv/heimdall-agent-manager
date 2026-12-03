@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { voiceApi } from '../../api/voice';
 import { openPlayback, type CallPlayback } from '../../services/voice/browserAudio';
+import { AUDIO_RATE } from '../../services/voice/pcm';
 import { getExpectedUserGeneration } from '../../utils/expectedUser';
 import { containsVaultArmored, decryptVaultLabel, getActiveVaultKey, VAULT_MASK_PLACEHOLDER } from '../../utils/vaultContent';
 import type { VaultKeyring } from '../../utils/vaultCrypto';
@@ -9,6 +10,7 @@ import type { ChatMessage } from './types';
 type PlaybackMessage = Pick<ChatMessage, 'key' | 'body'>;
 type Run = { message: PlaybackMessage; stop: (issue?: string) => void };
 let foreground: Run | undefined; // Only one transcript speaks, including across tiled panes.
+const CHUNK_BYTES = 14 * AUDIO_RATE * 2; // Leave room for the browser queue's scheduling lead.
 
 export function canReadMessage(message: ChatMessage, key: VaultKeyring | null) {
   const type = message.messageType;
@@ -96,18 +98,27 @@ export function useMessagePlayback(providerId: string, conversation: string, key
             run.stop('This message has no speakable text.');
             return;
           }
-          const pcm = Uint8Array.from(atob(clip.audio_b64), c => c.charCodeAt(0));
-          if (!pcm.length || pcm.length % 2 || !playback.push(pcm)) throw new Error('Invalid speech audio.');
+          const raw = atob(clip.audio_b64);
+          const pcm = new Uint8Array(raw.length);
+          for (let i = 0; i < raw.length; i++) pcm[i] = raw.charCodeAt(i);
+          if (!pcm.length || pcm.length % 2) throw new Error('Invalid speech audio.');
           const next = clip.next_offset;
           if (!Number.isSafeInteger(next) || (next !== 0 && next <= offset)) throw new Error('Invalid speech continuation.');
-          const ended = drained(playback, signal);
+          const output = playback;
+          const ended = (async () => {
+            for (let i = 0; i < pcm.length; i += CHUNK_BYTES) {
+              check();
+              if (!output.push(pcm.subarray(i, i + CHUNK_BYTES))) throw new Error('Speech audio exceeded the playback queue.');
+              await drained(output, signal);
+            }
+          })();
           if (!next) {
             await ended;
             run.stop();
             return;
           }
-          // At most one look-ahead clip. Do not enqueue audio until the current
-          // clip drains, so a long reply never fills the live playback queue.
+          // At most one look-ahead synthesis. Queue all pieces from this
+          // response before advancing to the next text offset.
           [clip] = await Promise.all([fetchClip(next), ended]);
           offset = next;
         }

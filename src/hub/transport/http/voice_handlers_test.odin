@@ -422,8 +422,12 @@ voice_http_playback_uses_configured_provider :: proc(t: ^testing.T) {
 	voice_setup(t, &f)
 	defer voice_down(&f)
 
+	// A short sentence does not bound synthesis duration: numbered prose
+	// can return more than one browser queue's worth of valid PCM.
+	long_pcm := fake.wav(23, 24_000)[44:]
+	for &b, i in long_pcm do b = byte(i % 251)
 	engine: fake.Engine
-	if !testing.expect(t, fake.start(&engine, "ABCD")) do return
+	if !testing.expect(t, fake.start(&engine, string(long_pcm))) do return
 	defer fake.destroy(&engine)
 	bridge_id := f.wire.bridge_pin
 	config := voice.provider_defaults()
@@ -510,7 +514,12 @@ voice_http_playback_uses_configured_provider :: proc(t: ^testing.T) {
 		testing.expectf(t, job.status == 200, "%d %s", job.status, job.response)
 		reply: struct {data: Voice_Playback_Clip}
 		testing.expect(t, json.unmarshal_string(job.response, &reply, allocator = context.temp_allocator) == nil)
-		testing.expect_value(t, reply.data.audio_b64, "QUJDRA==")
+		if i == 0 {
+			audio, decode_err := base64.decode(reply.data.audio_b64, allocator = context.temp_allocator)
+			testing.expect(t, decode_err == nil && string(audio) == string(long_pcm), "all 23 seconds must reach the browser byte-for-byte")
+		} else {
+			testing.expect_value(t, reply.data.audio_b64, "QUJDRA==")
+		}
 		testing.expect_value(t, reply.data.next_offset, len("नमस्ते!") if i == 0 else 0)
 	}
 	fake.stop(&engine)

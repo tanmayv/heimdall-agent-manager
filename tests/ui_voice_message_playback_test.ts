@@ -28,10 +28,17 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
     started = 0;
     stopped = 0;
     closed = 0;
+    buffers: Float32Array[] = [];
     constructor() { contexts.push(this); }
     createGain() { return { connect() {}, disconnect() {} }; }
     createAnalyser() { return { connect() {}, disconnect() {} }; }
-    createBuffer() { return { duration: 1, getChannelData: () => new Float32Array(1) }; }
+    createBuffer(_channels: number, samples: number, rate: number) {
+      const duration = samples / rate;
+      assert.ok(duration <= 14, 'the browser queue cannot accept a larger audio piece');
+      const channel = new Float32Array(samples);
+      this.buffers.push(channel);
+      return { duration, getChannelData: () => channel };
+    }
     createBufferSource() {
       return { connect() {}, disconnect() {}, start: () => this.started++, stop: () => this.stopped++ };
     }
@@ -42,7 +49,7 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
   const requests: Array<{
     body: { provider_id: string; text: string; offset: number };
     signal: AbortSignal;
-    reply: (next?: number) => void;
+    reply: (next?: number, audio?: string) => void;
   }> = [];
   const json = (data: unknown) => new Response(JSON.stringify({ data }));
   const fetch = async (input: string, init?: RequestInit) => {
@@ -52,7 +59,7 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
     return await new Promise<Response>(resolve => requests.push({
       body: JSON.parse(String(init?.body)), signal: init!.signal!,
       // Intentionally deliver even after abort. The UI also has to fence late responses.
-      reply: (next = 0) => resolve(json({ audio_b64: 'AAE=', next_offset: next })),
+      reply: (next = 0, audio = 'AAE=') => resolve(json({ audio_b64: audio, next_offset: next })),
     }));
   };
   const globals = {
@@ -147,12 +154,21 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
     try {
       await click('one');
       const audio = contexts.at(-1)!;
-      await act(async () => requests[6].reply(6));
+      const longPcm = Buffer.alloc(23 * 24_000 * 2);
+      const sample = (index: number) => (index % 32749) - 16374;
+      for (let i = 0; i < longPcm.length / 2; i++) longPcm.writeInt16LE(sample(i), 2 * i);
+      await act(async () => requests[6].reply(6, longPcm.toString('base64')));
       await act(async () => requests[7].reply());
       assert.equal(audio.started, 1, 'prefetch does not overlap playback');
-      await act(async () => { audio.currentTime = 2; t.mock.timers.tick(1500); });
+      await act(async () => { audio.currentTime = 15; t.mock.timers.tick(15_000); });
       assert.equal(audio.started, 2);
-      await act(async () => { audio.currentTime = 4; t.mock.timers.tick(1500); });
+      await act(async () => { audio.currentTime = 25; t.mock.timers.tick(10_000); });
+      assert.equal(audio.started, 3, 'play both pieces before advancing to the next text offset');
+      assert.deepEqual(audio.buffers.map(buffer => buffer.length), [14 * 24_000, 9 * 24_000, 1]);
+      assert.ok(audio.buffers[0].every((value, i) => value === sample(i) / 32768));
+      assert.ok(audio.buffers[1].every((value, i) => value === sample(14 * 24_000 + i) / 32768));
+      assert.equal(audio.buffers[2][0], 256 / 32768);
+      await act(async () => { audio.currentTime = 26; t.mock.timers.tick(1000); });
       assert.equal(button('one')?.getAttribute('aria-label'), 'Read message aloud');
       assert.equal(audio.closed, 1);
     } finally {
@@ -163,7 +179,7 @@ test('message read-aloud follows the profile and owns one cancellable audio rout
     mounted = false;
     assert.ok(requests[8].signal.aborted, 'unmount stops in-flight playback');
     await act(async () => requests.slice(3).forEach(request => request.reply()));
-    assert.equal(contexts.reduce((n, audio) => n + audio.started, 0), 3);
+    assert.equal(contexts.reduce((n, audio) => n + audio.started, 0), 4);
     assert.ok(contexts.every(audio => audio.closed === 1));
   } finally {
     if (mounted) await act(async () => root.unmount());

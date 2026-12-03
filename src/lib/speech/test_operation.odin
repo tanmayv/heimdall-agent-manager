@@ -63,8 +63,8 @@ run_provider_test :: proc(p: Provider, command: c.Voice_Test_Command) -> c.Voice
 		out, meter, err := speak(p, command.text, {voice = command.playback_voice})
 		res.error = string(err)
 		if err == "" {
-			max_seconds := c.VOICE_PLAYBACK_CLIP_SECONDS if command.playback else c.VOICE_TEST_MAX_SECONDS
-			if len(out.audio)%2 != 0 || len(out.audio) > 48000*max_seconds {
+			max_bytes := c.VOICE_PLAYBACK_MAX_AUDIO_BYTES if command.playback else 48000*c.VOICE_TEST_MAX_SECONDS
+			if len(out.audio)%2 != 0 || len(out.audio) > max_bytes {
 				res.error = "voice_invalid_test_audio"
 				break
 			}

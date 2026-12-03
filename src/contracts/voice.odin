@@ -130,9 +130,10 @@ VOICE_TEST_MAX_AUDIO_B64 :: ((VOICE_TEST_MAX_AUDIO_BYTES+2)/3)*4
 // Includes the encoded clip plus the serialized provider and command envelope.
 VOICE_TEST_MAX_COMMAND_BYTES :: VOICE_TEST_MAX_AUDIO_B64 + 1024*1024
 VOICE_TEST_TIMEOUT_MS :: 60_000
-// A read-aloud clip fits the ordinary 1 MiB bridge response and the
-// browser's 15-second PCM queue, including its scheduling lead.
-VOICE_PLAYBACK_CLIP_SECONDS :: 14
+// A provider synthesis can outlast a single browser audio buffer. Bound
+// the result by bytes on the existing speech-result transport, independently
+// of the shorter pieces the browser queues for playback.
+VOICE_PLAYBACK_MAX_AUDIO_BYTES :: 4*1024*1024
 
 Voice_Test_Input :: struct {
 	op, audio_b64, text: string,
@@ -216,6 +217,7 @@ VOICE_REPLY_WHATSAPP_MAX_BYTES :: 512*1024
 VOICE_REPLY_MAX_SECONDS :: 90
 VOICE_REPLY_MAX_COMMAND_BYTES :: 2*1024*1024 // Owner envelope of the maximum ACP assistant text plus configuration.
 VOICE_REPLY_MAX_RESULT_BYTES :: 6*1024*1024 // One sealed and one transient base64 copy, plus framing.
+#assert(((VOICE_PLAYBACK_MAX_AUDIO_BYTES+2)/3)*4 + 4096 <= VOICE_REPLY_MAX_RESULT_BYTES)
 
 Speech_Synthesize_Command :: struct {
 	type, command_id, owner_user_id, provider_id, secret_version: string,

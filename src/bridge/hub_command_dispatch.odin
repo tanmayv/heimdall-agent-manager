@@ -910,7 +910,10 @@ bridge_command_worker_capture_send :: proc(conn: ^ws.Connection, text: string) -
 		input_type:=extract_json_string(text,"type","")
 		voice_result:=input_type=="speech_synthesize_result"
 		defer delete(input_type)
-		limit := contracts.VOICE_REPLY_MAX_RESULT_BYTES if voice_result else BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
+		playback_result := input_type=="voice_test_result" && strings.contains(text,`"playback":true`)
+		// Reuse the bounded speech result lane. The runtime still chunks the
+		// admitted JSON into ordinary WS frames and shares the same outbox cap.
+		limit := contracts.VOICE_REPLY_MAX_RESULT_BYTES if voice_result || playback_result else BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
 		if !mcp_large && (len(text) > limit || bridge_dispatch_outbox_bytes + len(text) > BRIDGE_DISPATCH_OUTBOX_BYTES_LIMIT) {
 			// Reserve a bounded terminal answer even when a normal result cannot fit.
 			// At most one such small over-cap frame exists per worker, so the byte
@@ -923,7 +926,6 @@ bridge_command_worker_capture_send :: proc(conn: ^ws.Connection, text: string) -
 		defer delete(fallback)
 		// The ordinary test relay also carries read-aloud PCM. Do not retain
 		// synthesized chat audio in the completed command's replay cache.
-		playback_result := input_type=="voice_test_result" && strings.contains(text,`"playback":true`)
 		sensitive:=fallback=="" && (input_type=="mcp_transform_result" || voice_result || playback_result)
 		append(&bridge_dispatch_outputs, Bridge_Dispatch_Output{text = strings.clone(captured, runtime.default_allocator()), generation = worker.current_generation,sensitive=sensitive,mcp_large=mcp_large})
 		if mcp_large {bridge_dispatch_mcp_large_outbox_bytes += len(captured)} else {bridge_dispatch_outbox_bytes += len(captured)}
