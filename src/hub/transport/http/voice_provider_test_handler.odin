@@ -99,11 +99,12 @@ voice_test_snapshot_matches :: proc(a, b: c.Voice_Provider) -> bool {
 	return le == nil && re == nil && string(left) == string(right)
 }
 
-voice_test_relay :: proc(h: ^Voice_Handlers, provider: c.Voice_Provider, target: c.Voice_Target, input: c.Voice_Test_Input, timeout_ms: int) -> (c.Voice_Test_Result, d.Domain_Error) {
+voice_test_relay :: proc(h: ^Voice_Handlers, provider: c.Voice_Provider, target: c.Voice_Target, input: c.Voice_Test_Input, timeout_ms: int, draft_sealed: string = "", draft_digest: string = "") -> (c.Voice_Test_Result, d.Domain_Error) {
 	command_id := platform.generate_id(h.ids, "cmd_vt_")
 	command := c.Voice_Test_Command{
 		type = "voice_test", command_id = command_id, provider_id = provider.id, secret_version = provider.secret_version,
 		config = provider.config, op = input.op, audio_b64 = input.audio_b64, text = input.text,
+		draft_sealed = draft_sealed, draft_digest = draft_digest,
 	}
 	if provider.location.kind == "app" {
 		command.app = c.Voice_Test_App{target.run_id, provider.location.service, target.generation}

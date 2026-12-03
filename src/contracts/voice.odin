@@ -145,6 +145,8 @@ Voice_Test_Command :: struct {
 	op, audio_b64, text: string,
 	config: Voice_Provider_Config,
 	app: Maybe(Voice_Test_App) `json:"app,omitempty"`,
+	draft_sealed: string `json:"draft_sealed,omitempty"`,
+	draft_digest: string `json:"draft_digest,omitempty"`,
 }
 
 Voice_Test_Model :: struct {
@@ -159,6 +161,7 @@ Voice_Test_Result :: struct {
 	sample_rate: int,
 	metrics: map[string]f64,
 	models: []Voice_Test_Model `json:"models,omitempty"`,
+	voices: []string `json:"voices,omitempty"`,
 }
 
 VOICE_NOTE_MAX_SECONDS :: 600

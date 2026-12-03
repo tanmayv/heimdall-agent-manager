@@ -107,7 +107,7 @@ export function VoiceSettings() {
         </ul>}
     </Panel>
     {edit !== undefined && <VoiceProviderEditor key={edit?.id || 'new'} initial={edit} onSaved={onSaved}
-      onClose={() => setEdit(undefined)} onProbe={refreshTests} />}
+      onClose={() => setEdit(undefined)} />}
     <VoiceProfileEditor initial={profile} providers={providers} onSave={saved => {
       setProfile(saved);
       dispatch(invalidateVoiceCallProfile());

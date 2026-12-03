@@ -1,6 +1,6 @@
 import { ApiError, cookieJsonFetch, cookieMutation } from './cookieFetch';
 import type { AppEnvName } from './endpoints/apps';
-import { saveVoiceCredentials } from './voiceCredentials';
+import { discoverVoiceChoices, saveVoiceCredentials } from './voiceCredentials';
 
 export type VoiceKind = 'stt' | 'tts';
 export const voiceProtocols = {
@@ -77,6 +77,7 @@ export const defaultVoiceProfile = (): VoiceProfile => ({
 const providersPath = '/voice/providers';
 const providerPath = (id: string) => providersPath + '/' + encodeURIComponent(id);
 export const voiceApi = {
+  discover: discoverVoiceChoices,
   list: async (signal?: AbortSignal): Promise<VoiceProvider[]> =>
     (await cookieJsonFetch(providersPath, { signal }))?.providers ?? [],
   save: (id: string | undefined, config: VoiceConfig): Promise<VoiceProvider> =>

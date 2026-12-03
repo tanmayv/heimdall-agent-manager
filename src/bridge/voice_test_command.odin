@@ -39,12 +39,23 @@ bridge_voice_test_target :: proc(command: c.Voice_Test_Command) -> (httpc.Url, s
 
 bridge_voice_run_provider_test :: proc(command: c.Voice_Test_Command, deadline_ns: i64) -> (res: c.Voice_Test_Result) {
 	res.type, res.command_id = "voice_test_result", command.command_id
-	if !c.voice_token_valid(command.provider_id, 128) || !speech.test_input_valid({command.op, command.audio_b64, command.text}) {
+	if !c.voice_token_valid(command.provider_id, 128) || !speech.bridge_test_input_valid(command) {
 		res.error = "voice_bad_request"
 		return
 	}
 	p := speech.Provider{config = command.config}
-	if command.secret_version != "" {
+	if command.draft_sealed != "" {
+		if command.op != "discover" || command.secret_version != "" {
+			res.error = "voice_bad_request"
+			return
+		}
+		secret, err := bridge_voice_open_draft(command.draft_sealed, command.draft_digest)
+		if err != "" {
+			res.error = err
+			return
+		}
+		p.secrets = secret
+	} else if command.secret_version != "" {
 		secret, ok := bridge_voice_load_secrets(command.provider_id, command.secret_version)
 		if !ok {
 			res.error = "voice_credentials_unavailable"
