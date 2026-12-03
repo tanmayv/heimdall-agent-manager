@@ -46,7 +46,15 @@ test_wd_http_report_registration_and_owner_read_round_trip :: proc(t: ^testing.T
 	read.query="limit=1"
 	page := work_delivery_chain_handler(&f.th,read)
 	xc_expect(t,page,200)
-	cursor := json_string(page.body,"next_cursor")
+	Delivery_Envelope :: struct { data: domain.Work_Chain_Delivery }
+	envelope: Delivery_Envelope
+	decode_err := json.unmarshal_string(page.body,&envelope,allocator=context.temp_allocator)
+	if !testing.expect(t,decode_err==nil && len(envelope.data.items)==1, page.body) do return
+	refs := envelope.data.items[0].refs
+	if !testing.expect_value(t,len(refs),1) do return
+	testing.expect_value(t,refs[0].directory_id,"dir_wd")
+	testing.expect_value(t,refs[0].origin_sha,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	cursor := envelope.data.next_cursor
 	if !testing.expect(t,cursor!="") do return
 	read.query=fmt.tprintf("limit=1&cursor=%s",cursor)
 	xc_expect(t,work_delivery_chain_handler(&f.th,read),200)

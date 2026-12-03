@@ -95,8 +95,12 @@ does not run Git or change the workflow state.
 
 - `GET /api/v1/task-chains/{chain}/delivery` returns the chain rollup,
   directory destinations and origin tips, and a page of ticket work
-  refs. Each ref carries `directory_id` to join it to its exact directory
-  and origin tip, even when multiple repos use the same destination name.
+  refs. Each ref carries its `directory_id`, retained `clone_id`, and
+  `origin_sha` / `origin_fetched_at` for that clone’s repo and configured
+  destination. The directory header identifies the current clone by
+  `clone_id` and describes the current origin tip. After a directory
+  moves, use the tip on each ref for stale-device comparisons, not the
+  tip on the current directory header.
   A ticket with no refs still has a row. A ticket with many refs
   can span consecutive pages. Task IDs and creation timestamps support
   the existing ticket-key projection.

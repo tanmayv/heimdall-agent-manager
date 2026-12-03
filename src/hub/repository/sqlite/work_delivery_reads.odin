@@ -18,7 +18,7 @@ WHERE t.task_id=?2 AND t.owner_user_id=?1
 
 WD_CHAIN_DIRECTORIES :: `
 SELECT d.directory_id,d.destination_ref,tip.sha,
-       strftime('%Y-%m-%dT%H:%M:%SZ',tip.fetched_at/1000,'unixepoch')
+       strftime('%Y-%m-%dT%H:%M:%SZ',tip.fetched_at/1000,'unixepoch'),c.clone_id
 FROM task_chain_directories d
 LEFT JOIN vcs_clones c ON c.bridge_id=d.bridge_id AND c.path=d.path
 LEFT JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=d.owner_user_id
@@ -31,15 +31,20 @@ WD_REF_COLUMNS :: `
  w.clone_id,w.branch,w.base_sha,w.head_sha,w.effective_bucket,CASE WHEN NOT w.offline THEN w.cause END,
  CASE WHEN w.offline THEN w.flags & 2 ELSE w.flags END,w.offline,
  CASE WHEN w.reported_at>0 THEN strftime('%Y-%m-%dT%H:%M:%SZ',w.reported_at,'unixepoch') END,
- c.bridge_id,coalesce(nullif(b.label,''),c.bridge_id),d.destination_ref,r.provider,w.directory_id
+ c.bridge_id,coalesce(nullif(b.label,''),c.bridge_id),d.destination_ref,r.provider,w.directory_id,
+ tip.sha,strftime('%Y-%m-%dT%H:%M:%SZ',tip.fetched_at/1000,'unixepoch')
 `
 
+// A directory can move without moving the work ref. Its saved clone owns
+// the repo association for this ref; only the directory header uses the
+// current bridge/path. The configured destination survives a path/bridge move.
 WD_REF_LOOKUPS :: `
 LEFT JOIN task_work_refs w ON w.task_id=t.task_id
 LEFT JOIN vcs_clones c ON c.clone_id=w.clone_id
 LEFT JOIN bridges b ON b.bridge_id=c.bridge_id AND b.owner_user_id=t.owner_user_id
 LEFT JOIN task_chain_directories d ON d.directory_id=w.directory_id AND d.owner_user_id=t.owner_user_id AND d.chain_id=t.chain_id
 LEFT JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=t.owner_user_id
+LEFT JOIN vcs_origin_tips tip ON tip.repo_id=r.repo_id AND tip.destination_ref=d.destination_ref
 `
 
 WD_DELIVERY_ROWS :: "SELECT t.task_id,t.title,t.state,s.bucket,t.created_at,t.workflow_run_id," + WD_REF_COLUMNS + `
@@ -118,6 +123,7 @@ wd_read_ref :: proc(stmt: sqlite3_stmt, i: i32) -> domain.Work_Read_Ref {
 		landed_local=flags&1 != 0,stale_base_possible=flags&2 != 0,offline=sqlite3_column_int64(stmt,i+7)!=0,
 		reported_at=wd_column(stmt,int(i+8)),bridge_id=wd_column(stmt,int(i+9)),
 		device=wd_column(stmt,int(i+10)),destination_ref=wd_column(stmt,int(i+11)),provider=wd_column(stmt,int(i+12)),directory_id=wd_column(stmt,int(i+13)),
+		origin_sha=wd_column(stmt,int(i+14)),origin_fetched_at=wd_column(stmt,int(i+15)),
 	}
 }
 
@@ -142,7 +148,10 @@ wd_chain_delivery :: proc(ctx: rawptr, owner, chain: string, page: domain.Work_P
 	defer sqlite3_finalize(dirs)
 	directories := make([dynamic]domain.Work_Read_Directory,context.temp_allocator)
 	for rc=sqlite3_step(dirs); rc==SQLITE_ROW; rc=sqlite3_step(dirs) {
-		append(&directories,domain.Work_Read_Directory{wd_column(dirs,0),wd_column(dirs,1),wd_column(dirs,2),wd_column(dirs,3)})
+		append(&directories,domain.Work_Read_Directory{
+			directory_id=wd_column(dirs,0),destination_ref=wd_column(dirs,1),origin_sha=wd_column(dirs,2),
+			fetched_at=wd_column(dirs,3),clone_id=sqlite3_column_int64(dirs,4),
+		})
 	}
 	if rc!=SQLITE_DONE do return {},{},wd_error("could not read work delivery directories")
 	value.directories=directories[:]

@@ -629,3 +629,67 @@ test_wd_ref_directory_disambiguates_same_named_destinations_and_origin_tips :: p
 		}
 	}
 }
+
+@(test)
+test_wd_directory_remaps_keep_ref_origin_on_original_clone :: proc(t: ^testing.T) {
+	for move_bridge in ([?]bool{false,true}) {
+		f: WD_Fixture
+		defer close(&f.conn)
+		if !wd_fixture(t,&f) do return
+		second_bridge := f.bridge
+		if move_bridge {
+			second_bridge.bridge_id="bridge_b"
+		} else {
+			// Two distinct clones on one device, so changing just path is enough.
+			if !testing.expect(t,exec(&f.conn,"UPDATE task_chain_directories SET bridge_id='bridge_a',path='/other' WHERE directory_id='dir_b'")) do return
+		}
+		a:=wd_sample([]domain.Work_Observation{wd_work()})
+		a.origin_tip=domain.Work_Origin_Tip{sha=WD_HEAD_B,fetched_at="2026-12-03T17:00:00Z"}
+		wd_apply_ok(t,&f,a)
+		b:=wd_sample([]domain.Work_Observation{wd_work()})
+		b.directory_id="dir_b"
+		b.repo.remote_url_norm="https://example.org/other"
+		b.origin_tip=domain.Work_Origin_Tip{sha=WD_HEAD_C,fetched_at="2026-12-03T17:30:00Z"}
+		err:=delivery.apply_report(&f.service,second_bridge,b)
+		if !testing.expect(t,err.code==.None,err.message) do return
+
+		impl: Taskchain_Repo_SQLite
+		repo:=new_taskchain_repository(&impl,&f.conn)
+		first,ok,get_err:=iface.taskchain_get_directory(&repo,"dir_a","chain_a","alice")
+		if !testing.expect(t,ok,get_err.message) do return
+		second,ok_b,get_err_b:=iface.taskchain_get_directory(&repo,"dir_b","chain_a","alice")
+		if !testing.expect(t,ok_b,get_err_b.message) do return
+		first.path=second.path
+		first.bridge_id=second.bridge_id
+		_,saved,save_err:=iface.taskchain_save_directory(&repo,first)
+		if !testing.expect(t,saved,save_err.message) do return
+		testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
+
+		chain,_,read_err:=wd_chain_delivery(&f.conn,"alice","chain_a",{limit=5})
+		if !testing.expect(t,read_err.code==.None && len(chain.items)==1 && len(chain.directories)==2,read_err.message) do return
+		task,_,task_err:=wd_task_delivery(&f.conn,"alice","task_0000",{limit=5})
+		if !testing.expect(t,task_err.code==.None,task_err.message) do return
+		current_clone: i64
+		for directory in chain.directories {
+			testing.expect_value(t,directory.origin_sha,WD_HEAD_C)
+			testing.expect_value(t,directory.destination_ref,"origin/main")
+			if directory.directory_id=="dir_a" do current_clone=directory.clone_id
+		}
+		testing.expect(t,current_clone>0)
+		for refs in ([?][]domain.Work_Read_Ref{chain.items[0].refs,task.task.refs}) {
+			if !testing.expect_value(t,len(refs),2) do return
+			for ref in refs {
+				testing.expect_value(t,ref.destination_ref,"origin/main")
+				if ref.directory_id=="dir_a" {
+					testing.expect(t,ref.clone_id!=current_clone)
+					testing.expect_value(t,ref.origin_sha,WD_HEAD_B)
+					testing.expect_value(t,ref.origin_fetched_at,"2026-12-03T17:00:00Z")
+				} else {
+					testing.expect_value(t,ref.directory_id,"dir_b")
+					testing.expect_value(t,ref.clone_id,current_clone)
+					testing.expect_value(t,ref.origin_sha,WD_HEAD_C)
+				}
+			}
+		}
+	}
+}

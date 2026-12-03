@@ -42,12 +42,13 @@ Work_Read_Ref :: struct {
 	branch, base_sha, head_sha, bucket, cause, device, bridge_id, directory_id, destination_ref, provider: string,
 	clone_id: i64,
 	landed_local, stale_base_possible, offline: bool,
-	reported_at: string,
+	reported_at, origin_sha, origin_fetched_at: string,
 }
 
 Work_Read_Directory :: struct {
 	directory_id, destination_ref: string,
 	origin_sha, fetched_at: string,
+	clone_id: i64,
 }
 
 Work_Read_Task :: struct {
