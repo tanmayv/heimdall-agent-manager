@@ -893,6 +893,44 @@ function playbackClock(t) {
   return { blocks, gains, timers, advance, open: (playing: (value: boolean) => void) => openPlayback(playing, false) };
 }
 
+test('a streamed two-paragraph reply plays every sentence once and in order', async t => {
+  const clock = playbackClock(t);
+  const f = await fixture(t, clock.open);
+  const sentences = [
+    'Text to speech is much more expensive.',
+    'ElevenLabs charges it per character, so a minute of spoken reply costs roughly 5 to 15 cents depending on your plan.',
+    'Speech to text is charged per minute of audio, at about half a cent to a cent and a half per minute.',
+    'Prices change, so those are rough figures.',
+    "Long agent replies being read aloud are probably what's using up your credits.",
+  ];
+  f.acknowledge('speech-input');
+  let reply = '';
+  for (const [i, sentence] of sentences.entries()) {
+    reply += (i === 4 ? '\n\n' : i === 0 ? '' : ' ') + sentence;
+    f.observe(reply, ['speech-input'], { turnId: 'acp', revision: i + 1, final: i === 4 });
+    await setImmediate();
+  }
+  const chunks = f.tts();
+  assert.deepEqual(chunks.map(({ text }) => text.trim()), sentences);
+  assert.equal(new Set(chunks.map(({ turn_id }) => turn_id)).size, 1);
+  assert.equal(chunks.map(({ text }) => text).join(''), reply);
+  assert.deepEqual(chunks.map(({ final }) => final), [false, false, false, false, true]);
+  // A fake bridge turns each verified sentence into identifiable PCM.
+  for (const [i, { turn_id, turn_seq, text }] of chunks.entries()) {
+    const segment = { turn_id, turn_seq, segment_id: String(i) };
+    f.control({ type: 'tts.segment', ...segment, text: text.trim() });
+    f.sendPCM(FRAME_BYTES, i + 1);
+    f.control({ type: 'tts.segment.end', ...segment });
+  }
+  const [{ turn_id, turn_seq }] = chunks;
+  f.control({ type: 'tts.turn.end', turn_id, turn_seq });
+  clock.advance(1000);
+  assert.deepEqual(clock.blocks.filter(block => !block.stopped).map(block => block.sample),
+    sentences.map((_sentence, i) => (i + 1) / 32768));
+  assert.ok(!f.wire.some(event => ['barge_in', 'tts.cancel'].includes(event.type)));
+  assert.equal(f.manager.snapshot().error, undefined);
+});
+
 async function fastReply(t) {
   const clock = playbackClock(t);
   const f = await fixture(t, clock.open);
