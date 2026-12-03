@@ -400,7 +400,8 @@ acp_events_diff :: proc(r:^ACP_Runtime,diff:json.Object) {
             strings.write_string(&b,"-" if i==0 else "+");strings.write_string(&b,line);strings.write_byte(&b,'\n')
         }
     }
-    cut,truncated:=contracts.ext_truncate_diff(strings.to_string(b));defer delete(cut)
+    // Both the builder view and any truncated copy live until the temp arena is reset.
+    cut,truncated:=contracts.ext_truncate_diff(strings.to_string(b),context.temp_allocator)
     payload:=make(json.Object,allocator=context.temp_allocator)
     payload["path"]=json.String(path);payload["diff"]=json.String(cut);payload["diff_truncated"]=json.Boolean(truncated)
     acp_events_emit(r,"file.edit",payload)

@@ -3,6 +3,7 @@ package main
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -184,6 +185,53 @@ t5_acp_tool_partial_terminal_diff_and_replay :: proc(t:^testing.T) {
     t5_update(&f,t,9,fmt.tprintf("{{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"diff\",\"status\":\"completed\",\"content\":[%s]}}",diff))
     last:=t5_events[len(t5_events)-1]
     testing.expect(t,len(last)<=contracts.EXT_EVENT_MAX_BYTES && strings.contains(last,`"diff_truncated":true`))
+}
+
+@(test)
+test_acp_edit_diff_allocator_ownership :: proc(t: ^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex)
+    defer sync.mutex_unlock(&bridge_test_config_mutex)
+    previous_ingest := acp_events_ingest
+    acp_events_ingest = t5_ingest
+    defer { acp_events_ingest = previous_ingest; t5_reset_events() }
+
+    tracker: mem.Tracking_Allocator
+    mem.tracking_allocator_init(&tracker, context.allocator)
+    defer mem.tracking_allocator_destroy(&tracker)
+    tracker.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+
+    r := ACP_Runtime{provider = "claude", session = "edit"}
+    path :: "a.txt"
+    header :: "--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-old\n+"
+    // Place the limit between the two bytes of é.
+    prefix := strings.repeat("x", contracts.EXT_DIFF_MAX_BYTES - len(header) - 1, context.temp_allocator)
+    large := strings.concatenate({prefix, "é after limit"}, context.temp_allocator)
+    for next, i in ([]string{"new", large}) {
+        diff := make(json.Object, allocator = context.temp_allocator)
+        diff["path"] = json.String(path)
+        diff["oldText"] = json.String("old")
+        diff["newText"] = json.String(next)
+        bad_frees := len(tracker.bad_free_array)
+        {
+            context.allocator = mem.tracking_allocator(&tracker)
+            acp_events_diff(&r, diff)
+        }
+        testing.expectf(t, len(tracker.bad_free_array) == bad_frees, "edit %d freed a buffer owned by a different allocator", i)
+        testing.expectf(t, len(tracker.allocation_map) == 0, "edit %d leaked a tracked allocation", i)
+    }
+
+    testing.expect_value(t, len(t5_events), 2)
+    for raw, i in t5_events {
+        obj := acp_event_object(raw)
+        payload, _ := obj["payload"].(json.Object)
+        testing.expect_value(t, acp_event_string(obj, "event"), "file.edit")
+        testing.expect_value(t, acp_event_string(payload, "path"), path)
+        truncated, ok := payload["diff_truncated"].(json.Boolean)
+        testing.expect(t, ok && bool(truncated) == (i == 1))
+        want := header + "new\n"
+        if i == 1 do want = strings.concatenate({header, prefix, contracts.EXT_TRUNCATED_MARKER}, context.temp_allocator)
+        testing.expect(t, acp_event_string(payload, "diff") == want, "the emitted diff must preserve content up to a UTF-8 boundary")
+    }
 }
 
 @(test)

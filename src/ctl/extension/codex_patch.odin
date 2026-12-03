@@ -134,7 +134,7 @@ codex_patch_events :: proc(root: json.Object, ts: string) -> (events: [dynamic]s
 				if strings.has_prefix(line, "+") do result.additions += 1
 				if strings.has_prefix(line, "-") do result.deletions += 1
 			}
-			result.diff, result.truncated = contracts.ext_truncate_diff(strings.to_string(b))
+			result.diff, result.truncated = contracts.ext_truncate_diff(strings.to_string(b), context.allocator)
 		} else {
 			pb_str(&p, "diff_unavailable_reason", "deleted preimage absent from callback")
 		}

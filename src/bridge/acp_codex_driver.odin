@@ -469,8 +469,7 @@ acp_codex_item :: proc(r: ^ACP_Runtime,item: json.Object,completed: bool) {
             tool := r.tools.entries[id]
             if tool!=nil && tool.ended do continue
             payload := make(json.Object,allocator=context.temp_allocator)
-            cut,truncated := contracts.ext_truncate_diff(diff)
-            defer if truncated do delete(cut)
+            cut,truncated := contracts.ext_truncate_diff(diff,context.temp_allocator)
             payload["path"]=json.String(path); payload["diff"]=json.String(cut); payload["diff_truncated"]=json.Boolean(truncated)
             acp_events_emit(r,"file.edit",payload)
         }
