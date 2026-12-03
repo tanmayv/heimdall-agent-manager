@@ -78,6 +78,8 @@ App_Graph :: struct {
  webhook_handlers: http.Event_Webhook_Handlers,
 	sqlite_event_subscriptions: sqlite.Event_Subscription_Repo_SQLite,
 	mcp_runtime_mutex:sync.Mutex,
+	// One apps.control at a time: it may wait on a bridge with no transaction open.
+	mcp_apps_control_mutex:sync.Mutex,
 	mcp_spike: mcp_service.Store,
 	mcp_spike_handlers: http.MCP_Spike_Handlers,
 	mcp_repository_impl: sqlite.MCP_Repo_SQLite,

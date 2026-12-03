@@ -91,6 +91,8 @@ REASON_VOLUME_IN_USE :: "app_volume_in_use"
 REASON_VOLUME_MISSING :: "app_volume_missing"
 REASON_VOLUME_ELSEWHERE :: "volume_on_other_machine"
 REASON_SECRET_MISSING :: "secret_missing"
+// A script with a file or secret input, asked to run by a caller that cannot seal them.
+REASON_INPUTS_NEED_UI :: "inputs_need_ui"
 REASON_SECRET_LOCKED :: "secret_locked"
 REASON_SECRET_UNREADABLE :: "secret_unreadable"
 REASON_SECRETS_TOO_LARGE :: "secrets_too_large"

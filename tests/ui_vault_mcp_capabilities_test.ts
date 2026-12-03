@@ -31,7 +31,7 @@ test('MCP capabilities are canonical, explicit and versioned without implicit es
 test('AI connection permissions render readable labels and survive unknown or missing scopes', () => {
   assert.deepEqual(mcpScopeLabels('mcp:chains'), ['Read chains']);
   assert.deepEqual(mcpScopeLabels('mcp:chains mcp:tasks:read mcp:issues:write'), ['Read chains', 'Read tasks', 'Manage issues']);
-  assert.deepEqual(mcpScopeLabels('mcp:chains mcp:apps:read mcp:apps:write'), ['Read chains', 'Read apps and scripts: status, runs and which secrets are set (never their values)', 'Manage apps and scripts']);
+  assert.deepEqual(mcpScopeLabels('mcp:chains mcp:apps:read mcp:apps:write'), ['Read chains', 'Read apps and scripts: status, runs and which secrets are set (never their values)', 'Create and configure apps, start and stop them, and run scripts with plain inputs']);
   assert.deepEqual(mcpScopeLabels('mcp:chains  mcp:legacy:thing mcp:legacy:thing'), ['Read chains', 'mcp:legacy:thing']);
   for (const missing of [undefined, null, '', 42, {}]) assert.deepEqual(mcpScopeLabels(missing), []);
   const html = renderToStaticMarkup(React.createElement(ConnectionPermissions, { grant: 'g1', scope: 'mcp:chains mcp:issues:read mcp:future:scope' }));

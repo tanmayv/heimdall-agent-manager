@@ -4,7 +4,7 @@ import { skipToken } from '@reduxjs/toolkit/query';
 import { useAppPackageQuery, useAppRunsQuery, type App, type AppEnvName, type AppRun, type PackageScript } from '../../api/endpoints/apps';
 import { apiErrorText } from '../../api/cookieFetch';
 import { runScript, stopRun } from './appsClient';
-import { envOf, reasonText, runDuration, runIsOpen, scriptRunShown, shortCommit, valuesFromRun, withoutSecrets } from './appsModel';
+import { actorNote, envOf, reasonText, runDuration, runIsOpen, scriptRunShown, shortCommit, valuesFromRun, withoutSecrets } from './appsModel';
 import { EnvSelect } from './EnvSelect';
 import { defaultValues, displayValue, validateInputs } from './inputs';
 import type { InputDef, InputValue, InputValues } from './inputTypes';
@@ -119,7 +119,7 @@ function ScriptRunner({ app, env, script }: { app: App; env: AppEnvName; script:
                   <div className="flex min-w-0 flex-1 basis-48 flex-wrap items-center gap-2">
                     <ScriptRunPill run={run} />
                     <Text role="body-sm" tone="muted">
-                      {when}, {runDuration(run, now)}{typeof run.exit_code === 'number' ? `, exit code ${run.exit_code}` : ''}, <Mono>{shortCommit(run.commit)}</Mono>{run.started_by.kind === 'agent' ? ', by an agent' : ''}
+                      {when}, {runDuration(run, now)}{typeof run.exit_code === 'number' ? `, exit code ${run.exit_code}` : ''}, <Mono>{shortCommit(run.commit)}</Mono>{actorNote(run.started_by) ? `, by ${actorNote(run.started_by)}` : ''}
                     </Text>
                   </div>
                   <div className="flex flex-wrap gap-2">

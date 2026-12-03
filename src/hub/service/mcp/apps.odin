@@ -21,17 +21,27 @@ APPS_VERSIONS_MAX :: 20
 APPS_TEXT_MAX :: 48*1024
 
 apps_tool :: proc(tool:string)->bool {switch tool {case "apps.list","apps.get","apps.runs":return true};return false}
-// apps.create, apps.update and apps.configure (mcp:apps:write). Grants, secret
-// values, volumes and app deletion have no MCP tool: they stay owner-only in the UI.
-apps_write :: proc(tool:string)->bool {switch tool {case "apps.create","apps.update","apps.configure":return true};return false}
+// apps.create, apps.update, apps.configure and apps.control (mcp:apps:write).
+// Grants, secret values, volumes and app deletion have no MCP tool: they stay
+// owner-only in the UI.
+apps_write :: proc(tool:string)->bool {switch tool {case "apps.create","apps.update","apps.configure","apps.control":return true};return false}
+
+// apps.control refusals. They name no app, script or secret value.
+APPS_INPUTS_NEED_UI :: "inputs_need_ui: this script takes a file or secret input; run it from the Heimdall UI or ham-ctl"
+APPS_SECRET_MISSING :: "secret_missing: set these secrets in the Heimdall UI (app Settings), then start again"
+APPS_CONTROL_BUSY :: "busy: another apps.control call is in progress; retry with the same request_id"
 
 // fields: the plaintext name/description to seal, only those the caller sent.
 // has_release: release {kind, ref} was sent (apps.update).
+// apps.control: version (prod number) or commit (dev), script, inputs (a JSON
+// object, canonical: keys sorted) and run_id (stop_run).
 Apps_Arguments :: struct {
 	app_id,project_id,env,run_id:string,limit:int,
 	request_id,expected_revision,manifest_path,release_kind,release_ref,action,role,bridge_id:string,
 	has_release:bool,
 	fields:json.Object,
+	version:int,
+	commit,script,inputs:string,
 }
 Apps_Command :: struct {tool,digest:string,args:Apps_Arguments,sealed:json.Object,replay_only:bool}
 // Returns the tool result JSON, or a code ("receipt_missing" from a replay_only probe).
@@ -42,9 +52,10 @@ Apps_Write_Proc :: proc(ctx:rawptr,raw:string,view:Access_View,command:Apps_Comm
 // description are hashed, never stored.
 apps_write_digest :: proc(tool:string,a:Apps_Arguments)->string {
 	_,has_name:=a.fields["name"];_,has_description:=a.fields["description"]
-	encoded,_:=json.marshal(struct {v:int,tool,app_id,request_id,expected_revision,project_id,manifest_path,release_kind,release_ref,env,action,role,bridge_id,name,description:string,has_name,has_description,has_release:bool}{
+	encoded,_:=json.marshal(struct {v:int,tool,app_id,request_id,expected_revision,project_id,manifest_path,release_kind,release_ref,env,action,role,bridge_id,name,description:string,has_name,has_description,has_release:bool,version:int,commit,script,inputs,run_id:string}{
 		1,tool,a.app_id,a.request_id,a.expected_revision,a.project_id,a.manifest_path,a.release_kind,a.release_ref,a.env,a.action,a.role,a.bridge_id,
 		resource_text(a.fields,"name"),resource_text(a.fields,"description"),has_name,has_description,a.has_release,
+		a.version,a.commit,a.script,a.inputs,a.run_id,
 	},allocator=context.temp_allocator)
 	defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
 	return auth.sha256_hex(string(encoded))

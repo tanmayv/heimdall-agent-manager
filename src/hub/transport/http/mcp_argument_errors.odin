@@ -10,14 +10,14 @@ MCP_INVALID_ARGUMENTS :: "invalid_arguments"
 // Every top-level field of some tool in mcp_tools.json, plus the removed `roles`.
 MCP_FIELD_NAMES := [?]string{
 	"acceptance","action","agent_id","agent_ids","agent_instance_id","app_id","application_id","artifact_id","assignee_agent_id",
-	"body","bridge_id","bridge_ids","bridge_paths","capacity","catalog_cursor","chain_id","comment_cursor","comment_limit",
+	"body","bridge_id","bridge_ids","bridge_paths","capacity","catalog_cursor","chain_id","comment_cursor","comment_limit","commit",
 	"content","content_type","coordinator_agent_id","cursor","default_path","default_runtime","depends_on","description",
 	"entry","env","evidence","expected_operation_revision","expected_revision","expires_at","files","goal","include_comments",
-	"include_content","instructions","issue_id","limit","manifest_path","max_parallel","memory_id","model","model_cursor","model_limit",
+	"include_content","inputs","instructions","issue_id","limit","manifest_path","max_parallel","memory_id","model","model_cursor","model_limit",
 	"name","operation_tool","overrides","paused","permission_mode","priority","project_id","project_ids","provider",
 	"provider_profile","reason","release","repo_url","request_id","requires_user_approval","retry_request_id","review_reserve",
-	"reviewers","role","roles","run_id","scope_type","slug","state","status","summary","supports","target_id","task_id","template_id",
-	"template_ids","timeout_ms","title","type","vcs_kind","work_revision",
+	"reviewers","role","roles","run_id","scope_type","script","slug","state","status","summary","supports","target_id","task_id","template_id",
+	"template_ids","timeout_ms","title","type","vcs_kind","version","work_revision",
 }
 mcp_refuse :: proc(refusal:string)->(mcp.Control_Arguments,bool) {
 	return {refusal=strings.concatenate({MCP_INVALID_ARGUMENTS,": ",refusal},context.temp_allocator)},false

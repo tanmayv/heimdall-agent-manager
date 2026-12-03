@@ -12,8 +12,9 @@ import http "odin_test:hub/transport/http"
 // "Apps"). Every change goes through the apps service as the owner
 // (mcp.control_auth), so app_authorize decides access. The receipt of a
 // request_id is stored in the same transaction as the change, and a reused
-// request_id replays it. Grants, secret values, volumes and deletion are not
-// reachable from here: they stay owner-only in the UI.
+// request_id replays it. apps.control is in mcp_apps_control.odin. Grants,
+// secret values, volumes and deletion are not reachable from here: they stay
+// owner-only in the UI.
 
 // mcp_app_write_error is a fixed code for a refusal of the apps service: never
 // its message, which may name an app or a bridge.
@@ -42,7 +43,7 @@ mcp_app_revision :: proc(a:domain.App)->string {
 
 // mcp_apps_receipt answers a request_id already used: its stored result when
 // the arguments are the same, idempotency_conflict when they are not.
-@(private="file")
+@(private)
 mcp_apps_receipt :: proc(g:^App_Graph,view:mcp.Access_View,command:mcp.Apps_Command)->(result,code:string,found:bool) {
 	digest,_,seen,err:=sqlite.mcp_receipt_get(&g.db,view.owner,view.grant,command.tool,command.args.request_id)
 	if err.code!=.None do return "","request_failed",true
@@ -59,6 +60,7 @@ mcp_apps_write :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.Ap
 		if gate.code==.Forbidden do return "",mcp.APPS_EXPERIMENT_DISABLED
 		return "","request_failed"
 	}
+	if command.tool=="apps.control" do return mcp_apps_control_write(g,raw,view,command)
 	uow,begun,err:=iface.unit_of_work_begin(&g.uow_factory);if !begun || err.code!=.None do return "","request_failed"
 	finished:=false;defer if !finished do iface.unit_of_work_rollback(&uow)
 	if code:=mcp_task_write_check(g,raw,view,command.tool);code!="" do return "",code
@@ -129,7 +131,7 @@ mcp_apps_update :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Apps_Command)->(
 }
 
 // mcp_apps_env finds one environment of an owned app in its view.
-@(private="file")
+@(private)
 mcp_apps_env :: proc(g:^App_Graph,view:mcp.Access_View,app_id,env:string)->(apps.Env_View,string) {
 	v,err:=apps.get_app(&g.apps,mcp.control_auth(view.owner),app_id);if err.code!=.None do return {},mcp_app_write_error(err)
 	for e in v.envs do if domain.APP_ENV_NAMES[e.env.name]==env do return e,""

@@ -87,6 +87,12 @@ test('status: stopping, scripts, offline machines and what may be opened', () =>
   assert.equal(model.runShown(run({ desired: 'stopped', status: 'stopped', finished_at: 'x' })).label, 'Stopped');
   assert.equal(model.scriptRunShown(run({ status: 'stopped', exit_code: 0, finished_at: 'x' })).label, 'Succeeded');
   assert.equal(model.scriptRunShown(run({ status: 'stopped', finished_at: 'x', stopped_by: { kind: 'user', id: 'u' } })).label, 'Stopped');
+  // Who acted for the owner: an agent or an AI connection (MCP); the owner is not named.
+  assert.equal(model.actorNote({ kind: 'mcp', id: 'mcpgrant_1' }), 'an AI connection');
+  assert.equal(model.actorNote({ kind: 'agent', id: 'inst' }), 'an agent');
+  assert.equal(model.actorNote({ kind: 'internal', id: 'u' }), '');
+  assert.equal(model.runActorsText(run()), '');
+  assert.equal(model.runActorsText(run({ started_by: { kind: 'mcp', id: 'g' }, stopped_by: { kind: 'agent', id: 'i' } })), 'Started by an AI connection. Stopped by an agent.');
   assert.equal(model.processShown('running', false).label, 'Machine offline');
   assert.equal(model.processShown('failed', false).label, 'Failed');
   const env = (r: any, url = 'https://x/') => ({ ...app().envs[0], run: r, url });

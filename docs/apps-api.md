@@ -16,10 +16,15 @@ Code: [app_handlers.odin](../src/hub/transport/http/app_handlers.odin), service
 - The only sharing is secret links ([app-links.md](app-links.md)), which only the owner in person can make or end.
   App deletion and its preview are also limited to the owner in person.
 - AI connectors read apps over MCP with the `mcp:apps:read` permission (`apps.list`, `apps.get`, `apps.runs`)
-  and create, edit, bind roles and check for versions with `mcp:apps:write` (`apps.create`, `apps.update`,
-  `apps.configure`): see [mcp-capabilities.md](mcp-capabilities.md#apps). They act as the owner through the same
-  service and `app_authorize`; MCP never returns a secret value, and grants, secret values, volumes and app
-  deletion stay owner-only in the UI.
+  and create, edit, bind roles, check for versions, start, stop, restart, roll back and run scripts with
+  `mcp:apps:write` (`apps.create`, `apps.update`, `apps.configure`, `apps.control`): see
+  [mcp-capabilities.md](mcp-capabilities.md#apps). They act as the owner through the same service and
+  `app_authorize`, and are recorded as the AI connection: actor kind `mcp` with the connection's grant id in
+  `started_by`, `stopped_by` and the environment's `desired_changed_by`. MCP runs scripts with plain inputs only
+  (a file or secret input is `inputs_need_ui`), never returns a secret value, and grants, secret values, volumes
+  and app deletion stay owner-only in the UI.
+- Actor kinds are `user`, `agent`, `internal` and `mcp`. A refused start with `cause` `secret_missing` also
+  carries `details.secrets`, the names of the missing secrets (never a value).
 
 ## Routes
 

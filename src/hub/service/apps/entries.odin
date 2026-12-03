@@ -1,5 +1,6 @@
 package apps
 
+import "core:encoding/json"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -172,6 +173,7 @@ Start_Script :: struct {
 	inputs_json: string, // a submission (app_manifest.parse_submission); never a secret's value
 	version_id:  domain.App_Version_ID, // both "" use the running app's
 	commit_sha:  string,
+	plain_only:  bool, // refuse a script with a file or secret input (REASON_INPUTS_NEED_UI)
 }
 
 // start_script records one run of a script. It shares version and environment with the running app.
@@ -204,6 +206,11 @@ start_script :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Start_S
 		definitions, readable = app_manifest.parse_inputs_text(script.inputs, context.temp_allocator)
 		if !readable do return {}, fail_internal("the script's inputs could not be read")
 	}
+	// A caller that cannot seal (MCP) sends plain inputs only: a file or secret input it names, or one
+	// the script requires, would leave the run waiting for put_run_input.
+	if input.plain_only && !plain_inputs_only(definitions, run.inputs_json) {
+		return {}, refuse(REASON_INPUTS_NEED_UI, "this script takes a file or secret input; run it from the Heimdall UI or ham-ctl")
+	}
 	if _, problem, valid := app_manifest.check_submission(definitions, run.inputs_json, nil, context.temp_allocator); !valid {
 		message := problem.message if problem.input == "" else strings.concatenate({problem.input, ": ", problem.message}, context.temp_allocator)
 		return {}, {code = .Validation_Failed, cause = "inputs_invalid", message = message}
@@ -220,6 +227,18 @@ start_script :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Start_S
 	if err = scope_commit(svc, &s); err.code != .None do return {}, err
 	nudge(svc, run.run_id)
 	return run, {}
+}
+
+// plain_inputs_only: no file or secret input is named in the submission or required by the script.
+@(private)
+plain_inputs_only :: proc(definitions: []app_manifest.Input, inputs_json: string) -> bool {
+	parsed, perr := json.parse_string(inputs_json, allocator = context.temp_allocator)
+	given, object := parsed.(json.Object)
+	if perr != nil || !object do return true // check_submission refuses it
+	for d in definitions do if d.type == .File || d.type == .Secret {
+		if d.required || d.name in given do return false
+	}
+	return true
 }
 
 @(private)
@@ -245,7 +264,11 @@ new_run :: proc(svc: ^Service, s: ^Scope, version_id: domain.App_Version_ID, com
 check_secrets :: proc(s: ^Scope, run: domain.App_Run, p: ^Package) -> domain.Domain_Error {
 	names, err := missing_secrets(s.repo, run, p)
 	if err.code != .None || names == "" do return err
-	return refuse(REASON_SECRET_MISSING, strings.concatenate({"no value for secret ", names}, context.temp_allocator))
+	refused := refuse(REASON_SECRET_MISSING, strings.concatenate({"no value for secret ", names}, context.temp_allocator))
+	// The names, never a value, for a caller that asks the owner to set them (MCP apps.control).
+	list := strings.split(names, ", ", context.temp_allocator)
+	if details, merr := json.marshal(struct{secrets: []string}{list}, allocator = context.temp_allocator); merr == nil do refused.details_json = string(details)
+	return refused
 }
 
 // run_scope is scope_open for the environment of a run.

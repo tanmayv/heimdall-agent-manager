@@ -44,7 +44,8 @@ App_Endpoint_Protocol :: enum {HTTP, TCP}
 App_Endpoint_State :: enum {Ready, Gone}
 // Deleted is a tombstone: it records that the owner explicitly deleted the data.
 App_Volume_State :: enum {Pending, Ready, Deleted}
-App_Actor_Kind :: enum {User, Agent, Internal}
+// Mcp is an AI connection (a delegated MCP grant) acting for the owner.
+App_Actor_Kind :: enum {User, Agent, Internal, Mcp}
 
 // Stored and wire names. Stored values are never renamed.
 @(rodata) APP_STATE_NAMES := [App_State]string{.Active = "active", .Archived = "archived"}
@@ -63,7 +64,7 @@ App_Actor_Kind :: enum {User, Agent, Internal}
 @(rodata) APP_ENDPOINT_PROTOCOL_NAMES := [App_Endpoint_Protocol]string{.HTTP = "http", .TCP = "tcp"}
 @(rodata) APP_ENDPOINT_STATE_NAMES := [App_Endpoint_State]string{.Ready = "ready", .Gone = "gone"}
 @(rodata) APP_VOLUME_STATE_NAMES := [App_Volume_State]string{.Pending = "pending", .Ready = "ready", .Deleted = "deleted"}
-@(rodata) APP_ACTOR_KIND_NAMES := [App_Actor_Kind]string{.User = "user", .Agent = "agent", .Internal = "internal"}
+@(rodata) APP_ACTOR_KIND_NAMES := [App_Actor_Kind]string{.User = "user", .Agent = "agent", .Internal = "internal", .Mcp = "mcp"}
 
 // app_enum_parse maps a stored or wire name back to its enum; unknown names are refused.
 app_enum_parse :: proc(names: [$E]string, name: string) -> (value: E, ok: bool) {
@@ -73,7 +74,7 @@ app_enum_parse :: proc(names: [$E]string, name: string) -> (value: E, ok: bool) 
 }
 
 // App_Actor is the principal that acted, kept apart from the resource owner (REQ-AZ-3).
-// id is the user id (User, Internal) or the agent instance id (Agent).
+// id is the user id (User, Internal), the agent instance id (Agent) or the MCP grant id (Mcp).
 App_Actor :: struct {
 	kind: App_Actor_Kind,
 	id:   string,

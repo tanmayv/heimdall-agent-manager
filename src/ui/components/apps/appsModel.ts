@@ -1,5 +1,5 @@
 /** Names, states and choices of the Apps screens. Pure; tested in tests/ui_apps_test.ts. */
-import type { App, AppEnv, AppEnvName, AppLink, AppPackage, AppProcessStatus, AppRun, PackageProcess } from '../../api/endpoints/apps';
+import type { App, AppActor, AppEnv, AppEnvName, AppLink, AppPackage, AppProcessStatus, AppRun, PackageProcess } from '../../api/endpoints/apps';
 import { refill } from './inputs.ts';
 import type { InputDef, InputValues } from './inputTypes.ts';
 import type { Tone } from './ui';
@@ -59,6 +59,21 @@ export function runShown(run: AppRun | null | undefined): Shown {
   if (!run) return { label: 'Stopped', tone: 'neutral' };
   if (run.desired === 'stopped' && runIsOpen(run) && run.status !== 'failed') return RUN_STATUS.stopping;
   return RUN_STATUS[run.status] ?? { label: run.status, tone: 'neutral' };
+}
+
+/** Who acted for the owner, when it was not the owner: an agent or an AI connection (MCP). Empty otherwise. */
+export function actorNote(actor: AppActor | null | undefined): string {
+  if (actor?.kind === 'agent') return 'an agent';
+  if (actor?.kind === 'mcp') return 'an AI connection';
+  return '';
+}
+
+/** "Started by an AI connection. Stopped by an agent." for the app's run; empty when the owner did both. */
+export function runActorsText(run: AppRun | null | undefined): string {
+  if (!run) return '';
+  const started = actorNote(run.started_by);
+  const stopped = actorNote(run.stopped_by);
+  return [started ? `Started by ${started}.` : '', stopped ? `Stopped by ${stopped}.` : ''].filter(Boolean).join(' ');
 }
 
 /** A script that ended well is `stopped` with exit code 0. */

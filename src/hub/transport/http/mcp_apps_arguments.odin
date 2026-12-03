@@ -11,6 +11,8 @@ import vault "odin_test:lib/vault"
 // apps.create request_id, project_id, name, [description], manifest_path, release.
 // apps.update request_id, app_id, expected_revision and at least one of name, description, release.
 // apps.configure request_id, app_id, env, action bind (role, bridge_id), unbind (role) or check.
+// apps.control request_id, app_id, env, action start|restart [version|commit], stop,
+// rollback [version], run_script (script [inputs] [version|commit]) or stop_run (run_id).
 mcp_apps_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arguments,bool) {
 	obj,typed:=mcp_arguments_object(value);if !typed do return mcp_not_object()
 	args:mcp.Control_Arguments;a:=&args.apps
@@ -22,6 +24,7 @@ mcp_apps_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arguments
 	case "apps.create":allowed=[]string{"request_id","project_id","name","description","manifest_path","release"}
 	case "apps.update":allowed=[]string{"request_id","app_id","expected_revision","name","description","release"}
 	case "apps.configure":allowed=[]string{"request_id","app_id","env","action","role","bridge_id"}
+	case "apps.control":allowed=[]string{"request_id","app_id","env","action","version","commit","script","inputs","run_id"}
 	case:return {refusal="unknown_tool"},false
 	}
 	for key,v in obj {
@@ -39,7 +42,18 @@ mcp_apps_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arguments
 			s,ok:=v.(json.String);if !ok || len(s)!=64 do return mcp_bad_field(key)
 			for c in string(s) do if !(c>='a' && c<='f' || c>='0' && c<='9') do return mcp_bad_field(key)
 			a.expected_revision=string(s)
-		case "action":s,ok:=v.(json.String);if !ok || s!="bind" && s!="unbind" && s!="check" do return mcp_bad_field(key);a.action=string(s)
+		case "action":
+			s,ok:=v.(json.String);if !ok || !mcp_apps_action_ok(tool,string(s)) do return mcp_bad_field(key)
+			a.action=string(s)
+		case "version":n,ok:=v.(json.Integer);if !ok || n<1 || n>1<<31 do return mcp_bad_field(key);a.version=int(n)
+		case "commit":s,ok:=v.(json.String);if !ok || !domain.app_commit_valid(string(s)) do return mcp_bad_field(key);a.commit=string(s)
+		case "script":s,ok:=v.(json.String);if !ok || !domain.app_name_valid(string(s)) do return mcp_bad_field(key);a.script=string(s)
+		case "inputs":
+			// Plain values only; keys sorted, so the same object hashes alike.
+			obj,ok:=v.(json.Object);if !ok do return mcp_bad_field(key)
+			encoded,err:=json.marshal(obj,{sort_maps_by_key=true},context.temp_allocator)
+			if err!=nil || !domain.app_inputs_valid(string(encoded)) do return mcp_bad_field(key)
+			a.inputs=string(encoded)
 		// A manifest identifier (process, script, role): letters, digits, '-' and '_'.
 		case "role":s,ok:=v.(json.String);if !ok || !domain.app_name_valid(string(s)) do return mcp_bad_field(key);a.role=string(s)
 		case "manifest_path":
@@ -83,8 +97,40 @@ mcp_apps_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Arguments
 			if a.role!="" do return mcp_extra_field("role")
 			if a.bridge_id!="" do return mcp_extra_field("bridge_id")
 		}
+	case "apps.control":
+		if field,missing:=mcp_missing_field(obj,"request_id","app_id","env","action");missing do return mcp_need_field(obj,field)
+		// The fields each action takes besides the four required ones.
+		takes:[]string
+		switch a.action {
+		case "start","restart":takes=[]string{"version","commit"}
+		case "stop":
+		case "rollback":takes=[]string{"version"}
+		case "run_script":takes=[]string{"script","inputs","version","commit"}
+		case "stop_run":takes=[]string{"run_id"}
+		}
+		for key in obj {
+			switch key {case "request_id","app_id","env","action":continue}
+			taken:=false;for k in takes do if k==key do taken=true
+			if !taken do return mcp_extra_field(key)
+		}
+		if a.version!=0 && a.commit!="" do return mcp_extra_field("commit")
+		// Versions run in prod, commits in dev.
+		if a.version!=0 && a.env!="prod" && a.action!="rollback" do return mcp_bad_field("version")
+		if a.commit!="" && a.env!="dev" do return mcp_bad_field("commit")
+		if a.action=="rollback" && a.env!="prod" do return mcp_bad_field("env")
+		switch a.action {
+		case "run_script":if field,missing:=mcp_missing_field(obj,"script");missing do return mcp_need_field(obj,field)
+		case "stop_run":if field,missing:=mcp_missing_field(obj,"run_id");missing do return mcp_need_field(obj,field)
+		}
 	}
 	return args,true
+}
+
+@(private="file")
+mcp_apps_action_ok :: proc(tool,action:string)->bool {
+	if tool=="apps.configure" do switch action {case "bind","unbind","check":return true}
+	if tool=="apps.control" do switch action {case "start","stop","restart","rollback","run_script","stop_run":return true}
+	return false
 }
 
 // A release ref is printable ASCII without spaces (a branch name or a tag

@@ -39,7 +39,7 @@ control_scopes_apps_appended_without_implication :: proc(t:^testing.T) {
 }
 
 // apps.create/apps.update seal only name and description under mcp:apps:write;
-// apps.configure relays nothing.
+// apps.configure and apps.control relay nothing.
 @(test)
 control_job_scope_apps_write_seals_text_only :: proc(t:^testing.T) {
 	write:="mcp:chains mcp:apps:write"
@@ -50,6 +50,8 @@ control_job_scope_apps_write_seals_text_only :: proc(t:^testing.T) {
 		kind,keys:=control_resource_limits(tool)
 		testing.expect(t,kind=="app" && len(keys)==2 && keys[0]=="name" && keys[1]=="description",tool)
 	}
-	testing.expect(t,!control_job_scope_ok(write,"apps.configure","seal_resource") && !control_job_scope_ok(write,"apps.configure","read"))
-	kind,_:=control_resource_limits("apps.configure");testing.expect_value(t,kind,"")
+	for tool in ([]string{"apps.configure","apps.control"}) {
+		testing.expect(t,!control_job_scope_ok(write,tool,"seal_resource") && !control_job_scope_ok(write,tool,"read"),tool)
+		kind,_:=control_resource_limits(tool);testing.expect_value(t,kind,"")
+	}
 }

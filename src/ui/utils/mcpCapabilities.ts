@@ -10,7 +10,7 @@ export const MCP_CAPABILITIES = [
   ['mcp:chains:message', 'Send messages as you to chain coordinators and wake them on your machines'],
   // Append-only, as in vault.CONTROL_SCOPE_CAPABILITIES: the order is signed into consent.
   ['mcp:apps:read', 'Read apps and scripts: status, runs and which secrets are set (never their values)'],
-  ['mcp:apps:write', 'Manage apps and scripts'],
+  ['mcp:apps:write', 'Create and configure apps, start and stop them, and run scripts with plain inputs'],
 ] as const;
 
 /**

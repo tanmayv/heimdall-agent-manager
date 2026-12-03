@@ -457,6 +457,7 @@ Heimdall UI; no MCP tool reaches them.
 | `apps.create` | `request_id`, `project_id`, `name`, `description?`, `manifest_path`, `release: {kind: branch\|tag, ref}` | `{app_id, slug, revision, status, changed}` |
 | `apps.update` | `request_id`, `app_id`, `expected_revision`, and at least one of `name`, `description`, `release` | `{app_id, slug, revision, status, changed, regrant_required?}` |
 | `apps.configure` | `request_id`, `app_id`, `env` (`prod`\|`dev`), `action`: `bind` (`role`, `bridge_id`), `unbind` (`role`) or `check` | bind/unbind: `{app_id, env, env_id, action, role, bridge_id?, status, changed}`; check: also `found`, `version_id` (prod), `commit` or `reason` |
+| `apps.control` | `request_id`, `app_id`, `env`, `action`: `start`/`restart` (`version?` prod, `commit?` dev), `stop`, `rollback` (prod, `version?`), `run_script` (`script`, `inputs?`, `version?`\|`commit?`) or `stop_run` (`run_id`) | `{app_id, env, env_id, action, status, changed, run?, note?}` |
 
 Secret status is what `list_secrets` shows: `name`, `set`, `version`, the reference
 source (`from`) and `changed_at`, never a value or ciphertext. `secrets_missing`
@@ -515,14 +516,67 @@ change, and the same `request_id` with the same arguments returns the stored res
 (`app_exists`, `app_delete_pending`, `invalid_arguments`, `not_found: ...`), never its
 message.
 
+### App control
+
+`apps.control` runs or stops one environment through the same service calls as the
+Apps page, as the owner, with the AI connection recorded as the one that acted:
+
+| `action` | Service call | Notes |
+| --- | --- | --- |
+| `start` | `run_app` | prod: the newest published version, or `version`; dev: the newest commit of the publish rule, or `commit`. Starting what already runs returns `status: noop` with that run |
+| `restart` | `run_app` (replace) | runs anew; the old run stops in the same step |
+| `stop` | `stop_app` | stops the app; scripts go on. Already stopped is `noop`; `run` is the newest app run |
+| `rollback` | `rollback` | prod only: `version`, or the one before the version that ran last (`no_previous_version`) |
+| `run_script` | `run_script` | `script` with `inputs`, a JSON object of plain values; the running app's version unless `version`/`commit` is given |
+| `stop_run` | `stop_run` | one run of this app and environment (`run_id` from `apps.runs`); another one reads as missing; an ended run is `noop` |
+
+`version` is a published version number and runs only in prod; `commit` is a full
+commit id and runs only in dev. `run` is the run as `apps.runs` shows it. `note` is a
+reason code (such as `bridge_offline`) when the newest version could not be looked up
+and the newest known one is used instead.
+
+**Plain inputs only.** MCP cannot seal a file or a secret for a script, so
+`run_script` refuses, before anything is recorded, a script whose manifest declares a
+`file` or `secret` input that is required or named in `inputs`:
+`inputs_need_ui: this script takes a file or secret input; run it from the Heimdall
+UI or ham-ctl`. Inputs that do not match the script's definitions return
+`inputs_invalid: ...` without naming a value. Stored inputs therefore never hold a
+secret.
+
+**Missing secrets.** A start refused because the package declares secrets that have
+no value returns
+`secret_missing: set these secrets in the Heimdall UI (app Settings), then start again: API_KEY, DB_URL`:
+the names of the caller's own app's missing secrets, never a value. Ask the owner to
+set them; no MCP tool sets secret values. Other refusals pass through as their codes
+(`already_running`, `app_archived`, `no_processes`, `no_machine`, `app_volume_in_use`,
+`bridge_offline`, `vault_locked`, `not_found: check app_id, env, version and run_id
+with apps.get and apps.runs`), never the service's message.
+
+**Attribution (REQ-MCPAPP-6).** Runs started or stopped through MCP, and the
+environment's desired state, record the actor `{kind: "mcp", id: <grant id>}` in
+`started_by`, `stopped_by` and `desired_changed_by` (`App_Actor_Kind.Mcp`; the kind is
+plain text in the existing columns, so no migration). The Apps page shows "by an AI
+connection"; `apps.runs` and the HTTP API return the actor as stored. The same
+principal without an AI connection (`Internal_User` with no grant) is still recorded
+as `internal`.
+
+**Idempotency.** A start may ask a bridge for the newest version, so the action runs
+with no transaction open and its receipt is stored afterwards. One `apps.control` runs
+at a time on the Hub; a call that arrives meanwhile returns `busy: ... retry with the
+same request_id`. The same `request_id` with the same arguments returns the stored
+result; changed arguments return `idempotency_conflict`. A refusal stores no receipt,
+so retrying after fixing its cause (for example setting a secret) works with the same
+`request_id`.
+
 ### Experiment and refusals
 
 Every apps tool first checks the owner's `apps` experiment. When it is off the tool
 returns the fixed code `apps_experiment_disabled`, without echoing any argument.
 A missing or foreign record returns `not_found: check <arguments> with <tools>`
 (`project_id` with `projects.list`, `app_id` with `apps.list`, `app_id, env and
-run_id` with `apps.list and apps.runs`, or `app_id and bridge_id` with `apps.list and
-bridges.list` for `apps.configure`).
+run_id` with `apps.list and apps.runs`, `app_id and bridge_id` with `apps.list and
+bridges.list` for `apps.configure`, or `app_id, env, version and run_id` with
+`apps.get and apps.runs` for `apps.control`).
 
 ## Memories, projects and issues
 

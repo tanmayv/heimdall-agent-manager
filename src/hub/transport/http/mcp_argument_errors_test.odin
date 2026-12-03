@@ -37,6 +37,7 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "env":return json.String("prod")
 	case "action":
 		if tool=="apps.configure" do return json.String("check")
+		if tool=="apps.control" do return json.String("stop")
 		return json.String("recheck") if tool=="tasks.control" else json.String("caps")
 	case "manifest_path":return json.String(".ninjy/apps/a.json")
 	case "release":return json.Object{"kind"=json.String("branch"),"ref"=json.String("main")}

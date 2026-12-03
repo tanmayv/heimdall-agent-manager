@@ -13,7 +13,7 @@ import mcp "odin_test:hub/service/mcp"
 import shells "odin_test:hub/service/shell_session"
 import http "odin_test:hub/transport/http"
 
-// MCP apps.create, apps.update and apps.configure against a real database, with
+// MCP apps.create, apps.update, apps.configure (and apps.control) against a real database, with
 // a grant that holds mcp:apps:read and mcp:apps:write. Name and description are
 // sealed through the hosted relay; request_ids replay; refusals are fixed codes.
 @(test)
@@ -140,4 +140,6 @@ mcp_apps_write_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handle
 		{"apps.create",json.Object{"request_id"=json.String("x"),"project_id"=json.String("proj_apps"),"name"=json.String("   "),"manifest_path"=json.String(".ninjy/apps/web.json"),"release"=json.Object{"kind"=json.String("branch"),"ref"=json.String("main")}}},
 		{"apps.create",json.Object{"request_id"=json.String("x"),"project_id"=json.String("proj_apps"),"name"=json.String("n"),"manifest_path"=json.String(".ninjy/apps/web.json"),"release"=json.Object{"kind"=json.String("branch"),"ref"=json.String("main")},"secrets"=json.Object{}}},
 	}) {_,valid:=http.mcp_arguments(bad.tool,bad.args);testing.expect(t,!valid,bad.tool)}
+
+	mcp_apps_control_test(t,g,h,headers,view,app_id)
 }

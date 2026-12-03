@@ -291,6 +291,7 @@ test('apps.create/apps.update seal only the app name and description under signe
     assert.equal(mcpJobScopeAllowed('mcp:chains mcp:apps:write', tool, 'read'), false);
   }
   assert.equal(mcpJobScopeAllowed('mcp:chains mcp:apps:write', 'apps.configure', 'seal_resource'), false, 'configure relays nothing');
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:apps:write', 'apps.control', 'seal_resource'), false, 'control relays nothing');
   const f = await mcpWorkerFixture(Date.now(), 'mcp:chains mcp:apps:write');
   const seal = async (fields: Record<string, unknown>) => {
     const job = { ...f.job, tool: 'apps.create', operation: 'seal_resource' as const, payload: JSON.stringify(fields) };

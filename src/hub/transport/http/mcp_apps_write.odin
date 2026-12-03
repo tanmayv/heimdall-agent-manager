@@ -5,7 +5,7 @@ import "core:encoding/json"
 import "core:time"
 import mcp "odin_test:hub/service/mcp"
 
-// apps.create, apps.update and apps.configure (docs/mcp-capabilities.md "Apps").
+// apps.create, apps.update, apps.configure and apps.control (docs/mcp-capabilities.md "Apps").
 // A request_id already used replays its stored result before anything is sealed.
 // A name or description is sealed by the device or hosted party (seal_resource,
 // vault.CONTROL_SEAL_APP) before the apps service sees it, as for projects.

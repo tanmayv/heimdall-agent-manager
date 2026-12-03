@@ -218,7 +218,8 @@ rollback :: proc(svc: ^Service, auth: contracts.Auth_Context, env_id: domain.App
 }
 
 // run_script starts a script with the running app's version, else as run_app chooses.
-run_script :: proc(svc: ^Service, auth: contracts.Auth_Context, choice: Choice, script, inputs_json: string) -> (run: domain.App_Run, note: string, err: domain.Domain_Error) {
+// plain_only refuses a script with a file or secret input (REASON_INPUTS_NEED_UI).
+run_script :: proc(svc: ^Service, auth: contracts.Auth_Context, choice: Choice, script, inputs_json: string, plain_only := false) -> (run: domain.App_Run, note: string, err: domain.Domain_Error) {
 	context.allocator = context.temp_allocator
 	s: Scope
 	s, err = scope_open(svc, auth, .Run, choice.env_id)
@@ -230,7 +231,7 @@ run_script :: proc(svc: ^Service, auth: contracts.Auth_Context, choice: Choice, 
 		if err.code != .None do return
 	}
 	scope_close(&s)
-	run, err = start_script(svc, auth, {env_id = choice.env_id, script = script, inputs_json = inputs_json, version_id = chosen.version_id, commit_sha = chosen.commit_sha})
+	run, err = start_script(svc, auth, {env_id = choice.env_id, script = script, inputs_json = inputs_json, version_id = chosen.version_id, commit_sha = chosen.commit_sha, plain_only = plain_only})
 	return run, chosen.note, err
 }
 

@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { skipToken } from '@reduxjs/toolkit/query';
 import { useAppRunQuery, type App, type AppPackage, type AppProcessRow, type PackageProcess } from '../../api/endpoints/apps';
-import { envOf, inCallOrder, machineOfProcess, needRoutes, processShown, startMachine, type NeedRoute } from './appsModel';
+import { envOf, inCallOrder, machineOfProcess, needRoutes, processShown, runActorsText, startMachine, type NeedRoute } from './appsModel';
 import { Mono } from './parts';
 import { RunOutput } from './RunOutput';
 import { Badge, Button, EmptyState, Panel, Select, StatusPill, Text } from './ui';
@@ -74,6 +74,7 @@ export function ProcessesTab({ app, pkg }: { app: App; pkg: AppPackage | undefin
         </ul>
       </Panel>
       <Panel title="Processes">
+        {runActorsText(run) ? <Text role="body-sm" tone="muted" className="mb-3" data-debug-id="apps-run-actors">{runActorsText(run)}</Text> : null}
         <ul className="m-0 flex list-none flex-col divide-y divide-subtle p-0">
           {rows.map(({ name, definition, state }) => (
             <li key={name} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0" data-debug-id={`apps-process-${name}`}>

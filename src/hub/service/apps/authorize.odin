@@ -72,6 +72,8 @@ app_actor :: proc(principal: contracts.Auth_Context) -> (actor: domain.App_Actor
 	case .Session, .OIDC:
 		return {.User, principal.user_id}, principal.user_id != ""
 	case .Internal_User:
+		// An AI connection acts as the owner and is recorded as itself.
+		if principal.mcp_grant_id != "" do return {.Mcp, principal.mcp_grant_id}, principal.user_id != ""
 		return {.Internal, principal.user_id}, principal.user_id != ""
 	case .Instance_Token:
 		return {.Agent, principal.agent_instance_id}, principal.agent_instance_id != ""

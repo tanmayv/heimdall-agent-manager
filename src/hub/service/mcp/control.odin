@@ -21,6 +21,9 @@ Control_Service :: struct {chains:^tc.Taskchain_Service,agents:^agent.Agent_Serv
 Control_Arguments :: struct {chain_id,title,description,cursor,catalog_cursor,task_id,request_id,body,state,assignee_agent_id,comment_cursor:string,coordinator_agent_id,bridge_id,project_id,provider,provider_profile,model:string,limit,timeout_ms,comment_limit:int,task_write:Task_Tool_Arguments,catalog:Catalog_Arguments,runtime:Runtime_Arguments,fleet:Fleet_Arguments,resource:Resource_Arguments,apps:Apps_Arguments,include_configuration,include_comments:bool,refusal:string}
 Control_Data :: vault.Control_Data
 control_auth :: proc(owner:string)->contracts.Auth_Context {return {kind=.Internal_User,user_id=owner}}
+// control_auth that also names the AI connection, so the apps service records
+// it as the acting principal (App_Actor_Kind.Mcp, REQ-MCPAPP-6).
+delegated_auth :: proc(owner,grant:string)->contracts.Auth_Context {return {kind=.Internal_User,user_id=owner,mcp_grant_id=grant}}
 control_chain_status :: proc(c:domain.Task_Chain)->string {
 	switch c.status {case .Active: case .Completed:return "completed";case .Cancelled:return "cancelled";case .Archived:return "archived"}
 	return "active"

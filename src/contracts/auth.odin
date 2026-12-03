@@ -30,6 +30,10 @@ Auth_Context :: struct {
 	// Unix ms after which this principal is no longer valid (OIDC: token exp plus
 	// leeway; Session: absolute session expiry). 0 = no intrinsic bound.
 	expires_ms: i64,
+	// Set only by the Hub's MCP server for a call made through a delegated AI
+	// connection (kind Internal_User): the grant id, recorded as the acting
+	// principal of app runs (REQ-MCPAPP-6). Never from a header or token claim.
+	mcp_grant_id: string,
 }
 
 // is_user_auth reports whether the principal is a human user (as opposed to a
