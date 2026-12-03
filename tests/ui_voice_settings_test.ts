@@ -205,12 +205,22 @@ uiTest('credential retry reuses the saved provider ID and unmarking a secret dis
   ui.failNextSecret();
   await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
   assert.match(ui.content('voice-provider-editor'), /Configuration was saved, but credentials were not stored/);
+  const confirmDiscard = t.mock.method(dom.window, 'confirm', (_message?: string) => false);
+  const dismissLabel = ui.content('voice-provider-editor-close');
+  await ui.click('voice-provider-editor-close');
+  assert.equal(confirmDiscard.mock.callCount(), 1);
+  assert.match(String(confirmDiscard.mock.calls[0].arguments[0]), /Discard unsaved voice provider changes/);
+  assert.equal(dismissLabel, 'Cancel');
+  assert.equal(ui.control('voice-header-0-value').value, 'sealed-on-retry');
+
   await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets', 2));
   assert.match(ui.content('voice-provider-save-status'), /Provider saved/);
   assert.equal(ui.requests.filter(request => request.method === 'POST' && request.path === '/api/v1/voice/providers').length, 1);
   const writes = ui.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/secrets')).map(request => JSON.parse(request.body));
   assert.equal(writes.length, 2);
   assert.notEqual(writes[0].version, writes[1].version);
+  assert.deepEqual(JSON.parse(await decryptVaultText(writes[1].sealed, ui.keyring)).body.secret_headers,
+    [{ name: 'X-Internal', value: 'sealed-on-retry' }]);
   assert.ok(ui.requests.every(request => !request.body.includes('discard-me') && !request.body.includes('sealed-on-retry')));
 });
 

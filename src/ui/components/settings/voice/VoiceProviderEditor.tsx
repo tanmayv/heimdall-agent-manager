@@ -39,6 +39,10 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
   const modelList = useId();
   const voiceList = useId();
   const stored = Boolean(provider?.secret_version);
+  // Provider metadata can already be saved while the sealed credential write is still pending.
+  const credentialsEdited = replace || apiKey !== '' ||
+    rows.some(row => row.value !== '' && (row.secret || requiresSecret(config, row.name)));
+  const hasChanges = dirty || credentialsEdited;
 
   useEffect(() => {
     if (!provider?.secret_version) return;
@@ -51,10 +55,10 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
 
   const dismiss = useCallback(() => {
     if (busy) return false;
-    if ((dirty || replace || apiKey !== '') && !window.confirm('Discard unsaved voice provider changes?')) return false;
+    if (hasChanges && !window.confirm('Discard unsaved voice provider changes?')) return false;
     onClose();
     return true;
-  }, [apiKey, busy, dirty, onClose, replace]);
+  }, [busy, hasChanges, onClose]);
   useEffect(() => {
     if (!dismissEditorRef) return;
     dismissEditorRef.current = dismiss;
@@ -145,7 +149,7 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
   return <Panel className="min-w-0 space-y-3" data-debug-id="voice-provider-editor">
     <div className="flex flex-wrap items-start justify-between gap-2">
       <Text as="h3" role="heading">{initial ? 'Edit provider' : 'Add provider'}</Text>
-      <VoiceButton size="sm" variant="ghost" disabled={busy} data-debug-id="voice-provider-editor-close" onClick={dismiss}>{dirty || replace || apiKey ? 'Cancel' : 'Close'}</VoiceButton>
+      <VoiceButton size="sm" variant="ghost" disabled={busy} data-debug-id="voice-provider-editor-close" onClick={dismiss}>{hasChanges ? 'Cancel' : 'Close'}</VoiceButton>
     </div>
     <form data-debug-id="voice-provider-form" noValidate onSubmit={submit}>
       <fieldset disabled={busy} className="min-w-0 space-y-4">
@@ -252,10 +256,10 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, onProbe, di
         <div className="space-y-3 border-t border-subtle pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Text as="h4" role="heading">Model and audio</Text>
-            <VoiceButton size="sm" disabled={!provider || dirty || replace || Boolean(apiKey)}
+            <VoiceButton size="sm" disabled={!provider || hasChanges}
               onClick={() => void discover()} data-debug-id="voice-model-discover">Load choices</VoiceButton>
           </div>
-          {!provider || dirty || replace ? <Text role="body-sm" tone="muted">Save the connection to load provider choices, or enter values manually.</Text> : null}
+          {!provider || hasChanges ? <Text role="body-sm" tone="muted">Save the connection to load provider choices, or enter values manually.</Text> : null}
           <div className={voiceGrid}>
             <VoiceField label="Model"><Input width="full" value={config.model} onChange={model => edit({ model })}
               list={models.length ? modelList : undefined} data-debug-id="voice-provider-model" /></VoiceField>
