@@ -262,3 +262,67 @@ for (const mode of ['offline', 'jj'] as const) {
     });
   });
 }
+
+test('The ticket panel explains a removed destination and keeps the saved ref without a targetless callout', async () => {
+  await harness(async ({ components, container, render, expand, requests, responses }) => {
+    const list = '/api/v1/tasks/historical/delivery';
+    responses.set(list, { task: {
+      task_id: 'historical', title: 'Historical ticket', bucket: 'needs_integration',
+      refs: [{ ...ref, destination_ref: '', bucket: 'needs_integration', cause: 'conflict' }],
+    } });
+    await render(React.createElement(components.TicketDeliverySection, {
+      chainId: 'main', taskId: 'historical', bucket: 'needs_integration', onOpenTicket() {},
+    }));
+    await expand(container.querySelector('details'));
+    const headings = [...container.querySelectorAll('h3')].map((el: Element) => el.textContent);
+    assert.ok(headings.includes('No destination set'));
+    assert.ok(headings.every((heading) => !heading?.includes('Integration needed')));
+    assert.match(container.textContent, /ticket\/measure · abc12345/);
+    assert.match(container.textContent, /Saved report · 2026-12-03 17:00 UTC/);
+    assert.deepEqual(requests, [list]);
+  });
+});
+
+test('Orphan directory choices with the same destination name are distinct and request only the selected directory', async () => {
+  await harness(async ({ components, container, render, expand, click, requests, responses }) => {
+    const list = '/api/v1/task-chains/main/delivery';
+    const relay = '/api/v1/task-chains/main/directories/dir-right/vcs/delivery-details?orphans=1';
+    responses.set(list, { directories: [
+      { directory_id: 'dir-left', destination_ref: 'origin/main' },
+      { directory_id: 'dir-right', destination_ref: 'origin/main' },
+    ], items: [] });
+    responses.set(relay, { ...available, orphans: [] });
+    await render(React.createElement(components.ChainDeliveryView, { chainId: 'main', keys: new Map() }));
+    await expand(container.querySelector('details'));
+    const choices = [...container.querySelectorAll('[aria-label="Load details from a directory"] button')];
+    assert.deepEqual(choices.map((button: Element) => button.textContent), ['origin/main · dir-left', 'origin/main · dir-right']);
+    assert.deepEqual(requests, [list]);
+    await click(choices[1]);
+    assert.deepEqual(requests, [list, relay]);
+    assert.deepEqual(choices.map((button: Element) => button.getAttribute('aria-pressed')), ['false', 'true']);
+    assert.match(container.textContent, /No orphan worktrees reported/);
+  });
+});
+
+test('Ticket directories with the same device name are distinct and never fetched together', async () => {
+  await harness(async ({ components, container, render, expand, click, requests, responses }) => {
+    const list = '/api/v1/tasks/task-a/delivery';
+    const relay = '/api/v1/task-chains/main/directories/dir-secondary/vcs/delivery-details?task_id=task-a';
+    responses.set(list, { task: { task_id: 'task-a', title: 'Measure', bucket: 'unpushed', refs: [
+      { ...ref, device: 'Riverwood', directory_id: 'dir-primary' },
+      { ...ref, device: 'Riverwood', directory_id: 'dir-secondary', clone_id: 8 },
+    ] } });
+    responses.set(relay, { ...available, refs: [{ ...observation, clone_id: '8' }] });
+    await render(React.createElement(components.TicketDeliverySection, {
+      chainId: 'main', taskId: 'task-a', bucket: 'unpushed', onOpenTicket() {},
+    }));
+    await expand(container.querySelector('details'));
+    const choices = [...container.querySelectorAll('[aria-label="Load details from a directory"] button')];
+    assert.deepEqual(choices.map((button: Element) => button.textContent), ['Riverwood · dir-primary', 'Riverwood · dir-secondary']);
+    assert.deepEqual(requests, [list]);
+    await click(choices[1]);
+    assert.deepEqual(requests, [list, relay]);
+    assert.deepEqual(choices.map((button: Element) => button.getAttribute('aria-pressed')), ['false', 'true']);
+    assert.match(container.textContent, /2 \/ 0/);
+  });
+});

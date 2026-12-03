@@ -74,15 +74,20 @@ function DeviceTable({ refs, diagnostics, unavailable, directoryId, historicalRe
   </div>;
 }
 
-function DirectoryOptions({ directories, onSelect }: {
+function DirectoryOptions({ directories, directoryId, onSelect }: {
   directories: { id: string; label: string }[];
+  directoryId: string;
   onSelect: (id: string) => void;
 }) {
   if (directories.length < 2) return null;
-  return <div className="flex flex-wrap items-center gap-1.5 px-3 py-2">
+  const occurrences = new Map<string, number>();
+  for (const { label } of directories) occurrences.set(label, (occurrences.get(label) || 0) + 1);
+  return <div className="flex flex-wrap items-center gap-1.5 px-3 py-2" role="group" aria-label="Load details from a directory">
     <Text role="caption" tone="muted">Load details from a directory</Text>
-    {directories.map(({ id, label }) => <Button key={id} type="button" size="sm" variant="secondary"
-      data-debug-id={`delivery-directory-${id}`} onClick={() => onSelect(id)}>{label}</Button>)}
+    {directories.map(({ id, label }) => <Button key={id} type="button" size="sm" variant={directoryId === id ? 'primary' : 'secondary'}
+      data-debug-id={`delivery-directory-${id}`} aria-pressed={directoryId === id} onClick={() => onSelect(id)}>
+      {label}{(occurrences.get(label) || 0) > 1 ? ` · ${id}` : ''}
+    </Button>)}
   </div>;
 }
 
@@ -111,7 +116,7 @@ function TaskDevices({ chainId, task, configuredDirectories }: {
   const directories = [...dirs].map(([id, label]) => ({ id, label }));
   const { data, loading, setSelection, directoryId } = useDeliveryDetails(chainId, directories, task.task_id);
   return <>
-    <DirectoryOptions directories={directories} onSelect={setSelection} />
+    <DirectoryOptions directories={directories} directoryId={directoryId} onSelect={setSelection} />
     {loading && <p role="status" className="px-3 py-1 text-caption text-muted">Loading device observations…</p>}
     {data?.status === 'unavailable' && <p role="status" className="px-3 py-1 text-caption text-muted">{unavailableLabel(data)}</p>}
     <DeviceTable refs={refs} historicalRefs={historicalRefs} directoryId={directoryId} diagnostics={data?.status === 'ok' ? data.refs : undefined}
@@ -139,10 +144,10 @@ function OrphanWorktrees({ chainId, directories, deviceLabels }: OrphanProps) {
 
 function OrphanDetails({ chainId, directories, deviceLabels }: OrphanProps) {
   const options = directories.map((dir) => ({ id: dir.directory_id, label: dir.destination_ref }));
-  const { data, loading, setSelection } = useDeliveryDetails(chainId, options);
+  const { data, loading, setSelection, directoryId } = useDeliveryDetails(chainId, options);
   return <div className="grid gap-1 px-3 py-2 text-caption text-muted">
     <p>Work beyond the destination with no registered ticket.</p>
-    <DirectoryOptions directories={options} onSelect={setSelection} />
+    <DirectoryOptions directories={options} directoryId={directoryId} onSelect={setSelection} />
     {loading ? <p role="status">Loading orphan worktrees…</p> : data?.status === 'unavailable' ?
       <p>{unavailableLabel(data)}{data.as_of && <> · as of <DeliveryTime value={data.as_of} /></>}</p>
       : data && (data.orphans?.length ? <ul className="grid gap-1">
@@ -302,11 +307,19 @@ function TicketDeliveryBody({ chainId, taskId, onOpenTicket }: { chainId: string
   const cursor = (pages.at(-1) || data).next_cursor;
   const [task] = refsAcrossPages([data.task, ...pages.map((page) => page.task)]);
   const refs = task.refs || [];
-  const integration = refs.find((ref) => !ref.offline && ref.bucket === 'needs_integration');
+  const integration = refs.find((ref) => !ref.offline && ref.destination_ref && ref.bucket === 'needs_integration');
   const link = task.integration_task_id || task.integration_source_task_id;
   const destinations = [...new Set(refs.map((ref) => ref.destination_ref).filter(Boolean))];
   return <div className="grid min-w-0 gap-2">
     {destinations.length > 0 && <p className="px-3 text-caption text-muted">Destination <code>{destinations.join(', ')}</code></p>}
+    {refs.some((ref) => !ref.destination_ref) && <aside className="mx-3 grid gap-1 rounded-sm border border-subtle p-2">
+      <Text as="h3" role="title">No destination set</Text>
+      <Text role="caption" tone="muted">
+        {destinations.length > 0
+          ? 'Some work refs have no configured destination. Their saved reports are historical.'
+          : 'Set a destination ref to track where this work lands. The saved report below is historical.'}
+      </Text>
+    </aside>}
     {integration && <aside className="mx-3 grid gap-1 rounded-sm border-l-2 border-warning bg-warning-soft p-2">
       <Text as="h3" role="title">Integration needed{integration.cause && causes[integration.cause] ? ` · ${causes[integration.cause]}` : ''}</Text>
       <Text role="caption" tone="muted"><code>{integration.branch}</code>{integration.destination_ref && <> into <code>{integration.destination_ref}</code></>}</Text>
