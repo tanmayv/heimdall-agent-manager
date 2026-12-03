@@ -19,7 +19,7 @@ voice_call_move_revokes_before_new_device_can_attach :: proc(t: ^testing.T) {
 	busy, result2 := call_select(&r, desired, {}, now)
 	testing.expect_value(t, result2, Call_Result.Busy)
 	testing.expect_value(t, busy.device_id, "desktop")
-	moved, result3 := call_select(&r, desired, {.Move, first.id, first.epoch}, now)
+	moved, result3 := call_select(&r, desired, {.Move, first.id, first.epoch, ""}, now)
 	testing.expect_value(t, result3, Call_Result.OK)
 	testing.expect_value(t, moved.id, first.id)
 	testing.expect_value(t, moved.epoch, first.epoch+1)
@@ -31,7 +31,7 @@ voice_call_move_revokes_before_new_device_can_attach :: proc(t: ^testing.T) {
 	testing.expect(t, !old_can_attach)
 	phone, can_attach := call_attach(&r, "user", moved.id, desired.device_id, moved.epoch, now)
 	testing.expect(t, can_attach)
-	_, stale := call_select(&r, desired, {.Move, first.id, first.epoch}, now)
+	_, stale := call_select(&r, desired, {.Move, first.id, first.epoch, ""}, now)
 	testing.expect_value(t, stale, Call_Result.Stale)
 	call_socket_closed(&r, old, now)
 	testing.expect(t, call_event(&r, phone, .Heartbeat, now), "stale teardown must not pause the new socket")
@@ -52,7 +52,7 @@ voice_call_move_retargets_same_device_and_fences_old_attachment :: proc(t: ^test
 	testing.expect(t, call_event(&r, old, .Speech_Start, now))
 
 	desired.agent_instance_id, desired.conversation_id = "scout", "chat_scout"
-	moved, result := call_select(&r, desired, {.Move, first.id, first.epoch}, now)
+	moved, result := call_select(&r, desired, {.Move, first.id, first.epoch, ""}, now)
 	if !testing.expect_value(t, result, Call_Result.OK) do return
 	testing.expect_value(t, moved.id, first.id)
 	testing.expect_value(t, moved.epoch, first.epoch+1)
@@ -121,4 +121,77 @@ voice_call_silent_for_ten_minutes_keeps_zero_cost :: proc(t: ^testing.T) {
 	testing.expect(t, alive)
 	testing.expect_value(t, call.state, Call_State.Active)
 	testing.expect_value(t, call.counters, Call_Counters{})
+}
+
+@(test)
+voice_agent_handoff_reuses_move_and_allows_only_the_device_to_follow :: proc(t: ^testing.T) {
+	r: Call_Registry
+	call_registry_init(&r)
+	defer call_registry_destroy(&r)
+	now := time.time_add(time.Time{}, 1000*time.Second)
+	atlas := Call{id = "call", owner = "user", agent_instance_id = "atlas", conversation_id = "chat_atlas", device_id = "desktop"}
+	first, _ := call_select(&r, atlas, {}, now)
+	old, attached := call_attach(&r, atlas.owner, atlas.id, atlas.device_id, first.epoch, now)
+	if !testing.expect(t, attached) do return
+	testing.expect(t, call_event(&r, old, .Speech_Start, now))
+	scout := atlas
+	scout.agent_instance_id, scout.conversation_id = "scout", "chat_scout"
+	_, forbidden := call_select(&r, scout, {.Move, first.id, first.epoch, "bystander"}, now)
+	testing.expect_value(t, forbidden, Call_Result.Not_Holder)
+	next, moved := call_select(&r, scout, {.Move, first.id, first.epoch, "atlas"}, now)
+	if !testing.expect_value(t, moved, Call_Result.OK) do return
+	testing.expect_value(t, next.previous_agent_id, "atlas")
+	testing.expect_value(t, next.epoch, first.epoch + 1)
+	testing.expect(t, !call_event(&r, old, .Audio, now))
+	testing.expect(t, !call_matches_device(next, next.id, "other tab", first.epoch))
+	testing.expect(t, call_matches_device(next, next.id, first.device_id, first.epoch))
+	_, pending := call_attach(&r, next.owner, next.id, next.device_id, next.epoch, now)
+	testing.expect(t, !pending, "the recipient must not attach until the previous relay retires")
+	call_socket_closed(&r, old, now)
+	_, stale := call_select(&r, atlas, {.Move, next.id, first.epoch, "scout"}, now)
+	testing.expect_value(t, stale, Call_Result.Stale)
+	back, returned := call_select(&r, atlas, {.Move, next.id, next.epoch, "scout"}, now)
+	testing.expect_value(t, returned, Call_Result.OK)
+	testing.expect_value(t, back.previous_agent_id, "scout")
+	testing.expect(t, call_release(&r, first.owner, first.id, first.device_id, first.epoch, now), "hangup must win even if the browser missed both handoffs")
+	_, still_active := call_current(&r, first.owner, now)
+	testing.expect(t, !still_active)
+}
+
+@(test)
+voice_handoff_expiry_is_decided_at_admission_not_after_summary_is_saved :: proc(t: ^testing.T) {
+	for save_succeeds in ([]bool{true, false}) {
+		r: Call_Registry
+		call_registry_init(&r)
+		defer call_registry_destroy(&r)
+		now := time.time_add(time.Time{}, 1000*time.Second)
+		wanted := Call{id = "call", owner = "user", agent_instance_id = "atlas", device_id = "desktop"}
+		orig, _ := call_select(&r, wanted, {}, now)
+		attached, ok := call_attach(&r, orig.owner, orig.id, orig.device_id, orig.epoch, now)
+		if !testing.expect(t, ok) do return
+		call_socket_closed(&r, attached, now)
+		admitted_at := time.time_add(now, CALL_DEVICE_GRACE-time.Millisecond)
+		saved_at := time.time_add(now, CALL_DEVICE_GRACE+time.Millisecond)
+		if !testing.expect(t, call_begin_handoff(&r, orig, admitted_at)) do return
+
+		// The production reaper and reader may run while the canonical write
+		// spans the old attachment grace deadline.
+		call_reap(&r, saved_at)
+		during, found := call_snapshot(&r, orig.owner, orig.id, saved_at)
+		testing.expect(t, found && during.epoch == orig.epoch && during.agent_instance_id == orig.agent_instance_id)
+		if !save_succeeds {
+			call_cancel_handoff(&r, orig, saved_at)
+			_, live := call_current(&r, orig.owner, saved_at)
+			testing.expect(t, !live, "a failed write must release the pin and allow normal expiry")
+			testing.expect(t, !call_begin_handoff(&r, orig, saved_at), "expiry before admission must be refused")
+			continue
+		}
+		wanted.agent_instance_id = "scout"
+		moved, result := call_select(&r, wanted, {.Move, orig.id, orig.epoch, "atlas"}, saved_at)
+		if !testing.expect_value(t, result, Call_Result.OK) do return
+		testing.expect_value(t, moved.agent_instance_id, "scout")
+		testing.expect_value(t, moved.epoch, orig.epoch+1)
+		_, resumed := call_attach(&r, moved.owner, moved.id, moved.device_id, moved.epoch, saved_at)
+		testing.expect(t, resumed, "an admitted move gets a new attachment grace window")
+	}
 }

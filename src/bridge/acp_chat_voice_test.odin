@@ -241,3 +241,19 @@ test_acp_voice_note_uses_normal_answer_metadata_and_artifact_context :: proc(t: 
 	testing.expect(t,fallback_opened && !spoken && strings.contains(fallback,"not transcribed: no voice profile") &&
 		strings.contains(fallback,"art_voice (voice, audio/ogg)") && strings.has_suffix(fallback,"normal prompt text"))
 }
+
+@(test)
+voice_acp_handoff_keeps_the_summary_as_context_not_a_spoken_reply :: proc(t: ^testing.T) {
+    kr, _ := t5_keyring()
+    defer vault.keyring_wipe(&kr)
+    summary := "The user asked to compare the final two estimates."
+    sealed, ok := vault.seal_string(summary, &kr, context.temp_allocator)
+    if !testing.expect(t, ok) do return
+    row := acp_event_object(`{"message_id":"msg_handoff","direction":"agent_to_agent","sender_agent_instance_id":"inst_previous","metadata":{"voice":{"source":"handoff"}}}`)
+    row["body"] = json.String(sealed)
+    auto_reply: bool
+    prompt, opened := acp_chat_input_text(row, &kr, &auto_reply)
+    testing.expect(t, opened && !auto_reply && strings.contains(prompt, "live call handoff from inst_previous"))
+    testing.expect(t, strings.has_suffix(prompt, summary), "the recipient sees the original sealed summary")
+    testing.expect(t, !strings.contains(prompt, "chat send --to inst_previous"), "the handoff is context for the caller, not a reply to the old holder")
+}

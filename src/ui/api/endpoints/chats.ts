@@ -1,4 +1,4 @@
-import type { VoiceInput } from '../../services/voice/CallManager';
+import type { CallFocus, VoiceInput } from '../../services/voice/CallManager';
 import { buildRuntimePayload, type RuntimeSelection } from '../runtimePayload';
 import { getExpectedUserGeneration, getExpectedUserId } from '../../utils/expectedUser';
 import { guardDesktopUpdateRequest } from '../../utils/desktopUpdatePreparation';
@@ -430,8 +430,8 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
         { type: 'SidebarConversations' as const, id: 'ALL' },
       ],
     }),
-    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number }; keepalive?: boolean; voice?: VoiceInput; /** The decided action card this message reports; the hub checks it. */ actionCardId?: string }>({
-      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent, keepalive, actionCardId, voice }, api) => {
+    sendConversationMessage: build.mutation<any, { conversationId: string; body: string; artifactIds?: string[]; quoteTarget?: { chainId: string; coordinatorAgentInstanceId: string; epoch: number }; writeIntent?: { key: string; generation: number }; keepalive?: boolean; voice?: VoiceInput; callFocus?: Pick<CallFocus, "session_id" | "device_id" | "epoch">; /** The decided action card this message reports; the hub checks it. */ actionCardId?: string }>({
+      queryFn: async ({ conversationId, body, artifactIds = [], quoteTarget, writeIntent, keepalive, actionCardId, voice, callFocus }, api) => {
         if (!conversationId || !body.trim()) return { error: { status: 'CUSTOM_ERROR', error: 'Missing conversation or body' } as any };
         try {
           const state: any = api.getState();
@@ -459,6 +459,7 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           const data = await cookieMutation(`/chats/${encodeURIComponent(conversationId)}/messages`, 'POST', {
             body: encBody,
             ...(voice ? { metadata: { voice } } : {}),
+            ...(callFocus ? { call_focus: callFocus } : {}),
             artifact_ids: artifactIds,
             ...(actionCardId ? { action_card_id: actionCardId } : {}),
             ...(writeIntent ? { idempotency_key: writeIntent.key, activation_generation: writeIntent.generation } : {}),

@@ -1,5 +1,6 @@
 import type { CallPlayback, Capture, CaptureEvents } from './browserAudio';
 import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS, VAD_SAMPLE_RATE, type VadSettings } from './vadSettings';
+import { buildConversationHash } from '../../utils/conversationUrl';
 import { AUDIO_RATE, audioFrame, FRAME_BYTES, pcm16 } from './pcm';
 import { callCommand, couldBeCallCommand } from './callCommands';
 import { bridgeVoiceError, shortProviderId, shortVoiceId, VoiceDiagnostics, type VoiceLog } from './diagnostics';
@@ -12,6 +13,7 @@ export interface CallTarget {
   name: string;
   href: string;
   writeGeneration?: number;
+  transferred?: boolean;
 }
 export interface VoiceInput {
   utterance_id: string;
@@ -25,6 +27,8 @@ export interface CallFocus {
   epoch: number;
   device_id: string;
   agent_instance_id: string;
+  conversation_id?: string;
+  agent_name?: string;
 }
 export interface VoiceProfile {
   enabled: boolean;
@@ -82,12 +86,13 @@ export interface CallEnvironment {
   debugEnabled?(): boolean;
   acquire(target: CallTarget, action?: 'move' | 'replace', expected?: CallFocus): Promise<{ focus: CallFocus; conflict: boolean }>;
   release(focus: CallFocus): Promise<void>;
+  follow?(focus: CallFocus): Promise<CallFocus | undefined>;
   connect(focus: CallFocus, opus: boolean, signal: AbortSignal, debug?: boolean): Promise<WebSocket>;
   capture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal, audioContext?: AudioContext, playbackReference?: AudioNode): Promise<Capture>;
   playback(playing: (playing: boolean) => void, log: VoiceLog): CallPlayback;
   supportsOpus(): Promise<boolean>;
   encodeOpus(frames: Float32Array[], signal: AbortSignal): Promise<Uint8Array[]>;
-  send(target: CallTarget, text: string, voice: VoiceInput, signal: AbortSignal): Promise<string>;
+  send(target: CallTarget, text: string, voice: VoiceInput, signal: AbortSignal, focus?: CallFocus): Promise<string>;
   cancel(agentId: string, expected?: TurnHandle): Promise<unknown>;
   decrypt(sealed: string): Promise<string>;
   speakStatus(text: string, language: string | undefined, events: StatusSpeechEvents): () => void;
@@ -221,7 +226,6 @@ interface DebugInterruption {
 interface Run {
   target: CallTarget;
   debug?: VoiceDebugRecorder;
-  publishedDebugReport?: VoiceDebugReport;
   debugRelaySeq?: { stt: number; tts: number };
   debugInterruptions?: Map<string, DebugInterruption>;
   debugReplies?: Set<string>;
@@ -248,6 +252,7 @@ interface Run {
   watchdog?: ReturnType<typeof setTimeout>;
   statusTimer?: ReturnType<typeof setTimeout>;
   statusQueue: string[];
+  transferCue?: string;
   ttsUnavailable: boolean;
   wakeFailed: boolean;
   sawWake: boolean;
@@ -291,6 +296,9 @@ function statusCaption(event: any, fallback: string, sawWake: boolean, language?
   const model = [event.provider, event.model].filter(Boolean).join(' ');
   const error = event.error ? ' (' + event.error + ')' : '';
   const hindi = /^(?:hi)(?:-|$)/i.test(language && language !== 'auto' ? language : navigator.language);
+  if (event.error === 'transfer_target_unavailable') {
+    return hindi ? name + ' अब कॉल के लिए उपलब्ध नहीं है।' : name + ' is no longer available for the call.';
+  }
   if (hindi) {
     const identity = [name, event.machine ? '— ' + event.machine + ' पर' : '', model].filter(Boolean).join(' ');
     if (event.phase === 'waking') return identity + ' को शुरू कर रहे हैं।';
@@ -369,6 +377,7 @@ export class CallManager {
   diagnosticsText = () => this.diagnostics.text();
   private listeners = new Set<() => void>();
   private run?: Run;
+  private publishedDebug?: VoiceDebugRecorder;
   private releasePending?: Promise<void>;
   // The failed-wake cue may outlive its run while the error is shown.
   private statusCancel?: () => void;
@@ -377,7 +386,10 @@ export class CallManager {
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   snapshot = () => this.state;
   readDebugReport = () => this.run?.debug?.snapshot() ?? this.state.debugReport;
-  dismissDebugReport = () => this.update({ debugReport: undefined });
+  dismissDebugReport = () => {
+    this.publishedDebug = undefined;
+    this.update({ debugReport: undefined });
+  };
   private update(value: Partial<CallSnapshot>) {
     this.state = { ...this.state, ...value };
     for (const listener of this.listeners) listener();
@@ -469,13 +481,13 @@ export class CallManager {
     const debug = this.env.debugEnabled?.() ? new VoiceDebugRecorder() : undefined;
     debug?.add('call_start', { language: profile.language || 'auto' });
     if (this.state.debugReport) this.dismissDebugReport();
-    let r!: Run;
     let playback: CallPlayback;
     try {
       playback = this.env.playback(playing => {
-        if (this.run === r) { r.played = playing; this.setPhase(r); }
+        const active = this.run;
+        if (active && active.playback === playback) { active.played = playing; this.setPhase(active); }
       }, debug ? (level, event, values) => {
-        if (level === 'warn') debug.add('warning', { ...values, code: event, message: event.replaceAll(/[._]/g, ' ') }, r?.turn);
+        if (level === 'warn') debug.add('warning', { ...values, code: event, message: event.replaceAll(/[._]/g, ' ') }, this.run?.playback === playback ? this.run?.turn : undefined);
         this.diagnostics.log(level, event, values);
       } : this.diagnostics.log);
     } catch (cause) {
@@ -485,10 +497,7 @@ export class CallManager {
       this.update({ error: { target, text: 'Audio playback is unavailable in this browser.' } });
       return;
     }
-    r = { target, debug, playback, abort: new AbortController(), ready: false, muted, muteRevision: 0, statusQueue: [], ttsUnavailable: false,
-      wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
-      sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
-      opus: false, profile, posting: new Map(), observed: new Map(), recentOutput: [], outputSeq: 0 };
+    const r = this.newRun(target, profile, playback, muted, debug);
     this.run = r;
     this.log(r, 'log', 'call.start', { phase: 'waking',
       sttProviderKind: 'stt', ttsProviderKind: 'tts',
@@ -526,6 +535,43 @@ export class CallManager {
       this.error(r, 'start_failed', error instanceof Error ? error.message : 'Could not start the call.', false, error, 'Could not start the call.');
       this.dispose(r, Boolean(r.focus));
     }
+  }
+
+  private newRun(target: CallTarget, profile: VoiceProfile, playback: CallPlayback, muted: boolean, debug?: VoiceDebugRecorder): Run {
+    return { target, debug, playback, abort: new AbortController(), ready: false, muted, muteRevision: 0, statusQueue: [], ttsUnavailable: false,
+      wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
+      sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
+      opus: false, profile, posting: new Map(), observed: new Map(), recentOutput: [], outputSeq: 0 };
+  }
+
+  private followFocus(r: Run, next: CallFocus): boolean {
+    const old = r.focus;
+    if (!this.isCurrent(r) || !old || next?.session_id !== old.session_id || next.device_id !== old.device_id ||
+        !Number.isSafeInteger(next.epoch) || next.epoch <= old.epoch || !next.agent_instance_id || !next.conversation_id || !next.agent_name) return false;
+    // Abort the old Run, not just its socket. Encryption, HTTP delivery and
+    // playback continuations capture that Run and can never target the new one.
+    const active = this.state.active;
+    this.closeAttachment(r);
+    r.abort.abort();
+    clearTimeout(r.timer);
+    this.releaseWakeLock(r);
+    const target: CallTarget = {
+      agentId: next.agent_instance_id, conversationId: next.conversation_id, name: next.agent_name,
+      href: buildConversationHash([next.agent_instance_id]), transferred: true,
+    };
+    const moved = this.newRun(target, r.profile, r.playback, r.muted, r.debug);
+    moved.focus = next;
+    moved.opus = r.opus;
+    this.run = moved;
+    const caption = 'Call transferred to ' + target.name + '.';
+    this.update({ conflict: undefined, error: undefined, active: {
+      target, since: active?.since ?? Date.now(), state: 'waking', muted: moved.muted, caption, analyser: moved.playback.analyser,
+    } });
+    this.keepAwake(moved);
+    // Use the new attachment's existing status/echo pipeline for the cue.
+    moved.transferCue = caption;
+    void this.attach(moved);
+    return true;
   }
 
   dismiss = () => {
@@ -650,35 +696,35 @@ export class CallManager {
     if (r.debug) r.debugEarlyReplies = undefined;
     r.up = r.down = r.turnSeq = 0;
   }
-  private settleDebug(r: Run, kind: Parameters<VoiceDebugRecorder['addSettlement']>[0], fields: DebugFields,
-    turn?: { id: string; seq?: number }) {
-    const published = r.publishedDebugReport;
-    if (!r.debug || (this.run !== r && (!published || this.state.debugReport !== published))) return;
-    r.debug.addSettlement(kind, fields, turn);
-    if (published) {
-      r.publishedDebugReport = r.debug.snapshot();
-      this.update({ debugReport: r.publishedDebugReport });
-    }
+  private settleDebug(debug: VoiceDebugRecorder | undefined, kind: Parameters<VoiceDebugRecorder['addSettlement']>[0],
+    fields: DebugFields, turn?: { id: string; seq?: number }) {
+    // A transferred Run shares the recorder but retains its own playback fences.
+    // Only the active call or its still-visible report can receive settlements.
+    if (!debug || (this.run?.debug !== debug && this.publishedDebug !== debug)) return;
+    debug.addSettlement(kind, fields, turn);
+    if (this.publishedDebug === debug) this.update({ debugReport: debug.snapshot() });
   }
 
   private dispose(r: Run, hangup: boolean, keepStatus = false) {
     if (!this.isCurrent(r)) return;
     this.log(r, 'log', 'call.end', { from: this.state.active?.state, hangup });
     const lastTurn = r.turn;
-    if (hangup && r.acquisition) {
-      const work = r.acquisition.catch(() => undefined).then(async result => {
-        if (result && !result.conflict) {
-          await this.env.release(result.focus);
-          if (r.debug) this.settleDebug(r, 'call_release', { outcome: 'released' }, lastTurn);
+    if (hangup && (r.focus || r.acquisition)) {
+      const work = (async () => {
+        const result = r.focus ? undefined : await r.acquisition?.catch(() => undefined);
+        const focus = r.focus ?? (result && !result.conflict ? result.focus : undefined);
+        if (focus) {
+          await this.env.release(focus);
+          this.settleDebug(r.debug, 'call_release', { outcome: 'released' }, lastTurn);
         }
-      });
+      })();
       this.releasePending = work;
       const clear = () => { if (this.releasePending === work) this.releasePending = undefined; };
       void work.then(clear, cause => {
         clear();
         const message = 'Could not release the call. Try again when connected.';
         this.log(r, 'warn', 'call.release_failed');
-        if (r.debug) this.settleDebug(r, 'warning', {
+        this.settleDebug(r.debug, 'warning', {
           code: 'call.release_failed', outcome: 'failed', message, stack: debugStack(cause),
         }, lastTurn);
         if (!this.run) this.update({ error: { target: r.target, text: message } });
@@ -690,8 +736,9 @@ export class CallManager {
     this.releaseWakeLock(r);
     this.closeAttachment(r, keepStatus);
     r.playback.close();
-    r.publishedDebugReport = r.debug?.finish({ hangup }, lastTurn);
-    this.update({ active: undefined, debugging: undefined, debugReport: r.publishedDebugReport });
+    this.publishedDebug = r.debug;
+    const debugReport = this.publishedDebug?.finish({ hangup }, lastTurn);
+    this.update({ active: undefined, debugging: undefined, debugReport });
   }
   private pause(r: Run, reason: string) {
     if (!this.isCurrent(r)) return;
@@ -723,6 +770,11 @@ export class CallManager {
     if (r.pausedAt) r.timer = setTimeout(() => this.expirePause(r), PAUSE_GRACE_MS - (Date.now() - r.pausedAt));
     this.log(r, 'log', 'socket.connect', { reconnect: Boolean(r.pausedAt), opusSupported: r.opus });
     try {
+      if (r.pausedAt && this.env.follow) {
+        const latest = await this.env.follow(r.focus);
+        if (!this.isCurrent(r) || attachment.signal.aborted) return;
+        if (latest && this.followFocus(r, latest)) return;
+      }
       const socket = await this.env.connect(r.focus, r.opus, attachment.signal, Boolean(r.debug));
       if (!this.isCurrent(r) || attachment.signal.aborted) { socket.close(); return; }
       r.socket = socket;
@@ -1203,7 +1255,7 @@ export class CallManager {
       }
       this.clearRetrySpeech(r);
       r.posting.set(voice.utterance_id, { interrupted: false });
-      const mid = await this.env.send(r.target, text, voice, r.captureAbort?.signal ?? r.abort.signal);
+      const mid = await this.env.send(r.target, text, voice, r.captureAbort?.signal ?? r.abort.signal, r.focus);
       if (this.isCurrent(r, socket)) {
         this.register(r.target.conversationId, voice, mid);
         this.showTranscript(r, speech, { state: 'sent', text });
@@ -1368,10 +1420,10 @@ export class CallManager {
     const decrypted = Promise.resolve().then(() => event.sealed ? this.env.decrypt(event.sealed) : '');
     (r.debugDecryptions ??= new WeakMap()).set(event, decrypted);
     void decrypted.then(text => {
-      this.settleDebug(r, 'reply_observation', { ...replyDebugFields(event, text), ...fields }, turn);
+      this.settleDebug(debug, 'reply_observation', { ...replyDebugFields(event, text), ...fields }, turn);
     }, cause => {
       r.debugDecryptions?.delete(event);
-      this.settleDebug(r, 'warning', { code: 'reply.debug_decrypt_failed',
+      this.settleDebug(debug, 'warning', { code: 'reply.debug_decrypt_failed',
         message: 'Could not decrypt the reply for the report.', messageId: event.messageId,
         ...fields, stack: debugStack(cause) }, turn);
     }).finally(() => {
@@ -1602,6 +1654,10 @@ export class CallManager {
         r.sawWake ||= phase === 'waking';
         r.wakeFailed = phase === 'failed';
         this.view(r, { caption });
+        if (r.transferCue) {
+          r.statusQueue.push(r.transferCue);
+          r.transferCue = undefined;
+        }
         r.statusQueue.push(caption);
         if (!r.statusTimer || r.ttsUnavailable) this.statusNext(r);
         if (phase === 'ready' && this.isCurrent(r)) {
@@ -1619,6 +1675,9 @@ export class CallManager {
           this.log(r, 'log', 'capture.codec_selected', { captureRate: 16_000, maxFrameBytes: FRAME_BYTES });
           this.ensureCapture(r);
         } else this.log(r, 'warn', 'capture.codec_unsupported');
+        break;
+      case 'voice_call_moved':
+        this.followFocus(r, event.focus);
         break;
       case 'voice_device_revoked':
         this.error(r, 'device_revoked', 'The call moved to another device.');

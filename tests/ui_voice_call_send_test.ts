@@ -20,9 +20,10 @@ test('one normal sealed chat endpoint handles ordinary, typed-call and spoken in
   const common = { conversationId: 'chat_fixture', body: 'Use the normal message pipeline', artifactIds: ['art_fixture'] };
   const typed = { source: 'typed', utterance_id: 'typed-one' } as const;
   const spoken = { source: 'call', utterance_id: 'spoken-one', interrupted_reply_id: 'reply-before', heard_until: 7 } as const;
+  const callFocus = { session_id: 'call_fixture', device_id: 'tab_fixture', epoch: 2 };
   try {
     for (const voice of [undefined, typed, spoken]) {
-      await store.dispatch(chatEndpoints.endpoints.sendConversationMessage.initiate({ ...common, voice })).unwrap();
+      await store.dispatch(chatEndpoints.endpoints.sendConversationMessage.initiate({ ...common, voice, callFocus: voice === spoken ? callFocus : undefined })).unwrap();
     }
     assert.equal(requests.length, 3);
     for (const [i, { body, path, method, credentials }] of requests.entries()) {
@@ -33,6 +34,7 @@ test('one normal sealed chat endpoint handles ordinary, typed-call and spoken in
       assert.equal(await decryptVaultText(body.body, vault), common.body);
       assert.deepEqual(body.artifact_ids, common.artifactIds);
       assert.equal(JSON.stringify(body).includes(common.body), false);
+      assert.deepEqual(body.call_focus, i === 2 ? callFocus : undefined);
       assert.deepEqual(body.metadata, [undefined, { voice: typed }, { voice: spoken }][i]);
     }
     await lockVaultFully(store);

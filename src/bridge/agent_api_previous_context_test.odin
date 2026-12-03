@@ -20,3 +20,15 @@ bridge_chat_previous_context_is_allowlisted :: proc(t: ^testing.T) {
 	r := bridge_agent_route("agent.chat.send", `{"to":"inst_self","body":"x"}`)
 	testing.expect_value(t, bridge_agent_route_target(r), "/api/v1/agent-actions/chat/send-to-agent")
 }
+
+@(test)
+voice_agent_transfer_uses_authenticated_agent_action_relay :: proc(t: ^testing.T) {
+	route := bridge_agent_route("agent.voice.transfer", `{"target":"Scout"}`)
+	testing.expect_value(t, route.kind, Bridge_Agent_Route_Kind.Envelope)
+	testing.expect(t, bridge_agent_method_allowed("agent.voice.transfer"))
+	if testing.expect_value(t, len(route.path), 5) {
+		testing.expect_value(t, route.path[2], "agent-actions")
+		testing.expect_value(t, route.path[3], "voice")
+		testing.expect_value(t, route.path[4], "transfer")
+	}
+}

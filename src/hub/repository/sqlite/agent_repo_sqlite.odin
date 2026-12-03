@@ -458,6 +458,7 @@ agent_instances_filtered_sql :: proc(filter: iface.Agent_Instance_Filter, has_cu
 	if filter.agent_id != "" do strings.write_string(&b, " AND agent_id = ?")
 	if filter.bridge_id != "" do strings.write_string(&b, " AND bridge_id = ?")
 	if filter.project_id != "" do strings.write_string(&b, " AND project_id = ?")
+	if filter.name != "" do strings.write_string(&b, " AND (display_name = ? COLLATE NOCASE OR agent_id IN (SELECT agent_id FROM agents WHERE owner_user_id = agent_instances.owner_user_id AND name = ? COLLATE NOCASE))")
 	if len(filter.runtime_statuses) > 0 {
 		strings.write_string(&b, " AND runtime_status IN (")
 		for _, k in filter.runtime_statuses { if k > 0 do strings.write_byte(&b, ','); strings.write_byte(&b, '?') }
@@ -481,6 +482,7 @@ agent_list_instances_filtered_sqlite :: proc(ctx: rawptr, owner_user_id: domain.
 	if filter.agent_id != "" { bind_text(stmt, n, filter.agent_id); n += 1 }
 	if filter.bridge_id != "" { bind_text(stmt, n, filter.bridge_id); n += 1 }
 	if filter.project_id != "" { bind_text(stmt, n, filter.project_id); n += 1 }
+	if filter.name != "" { bind_text(stmt, n, filter.name); bind_text(stmt, n+1, filter.name); n += 2 }
 	for status in filter.runtime_statuses { bind_text(stmt, n, status); n += 1 }
 	if cursor != "" { bind_text(stmt, n, cursor); n += 1 }
 	bind_text(stmt, n, i32_to_string(effective_limit))

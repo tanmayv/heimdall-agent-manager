@@ -1322,7 +1322,9 @@ register_routes :: proc(graph: ^App_Graph) {
 		agents = &graph.agents, bridge_info = &graph.bridges, user = &graph.user_handlers, event_bus = &graph.event_bus}
 	graph.bridge_handlers.voice = &graph.voice_handlers
 	graph.content_handlers.voice_calls = &graph.voice_handlers
+	graph.agent_action_handlers.voice_calls = &graph.voice_handlers
 	http.router_add_voice(&graph.router, &graph.voice_handlers)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/voice/transfer", &graph.agent_action_handlers, http.agent_action_voice_transfer)
 	http.router_add(&graph.router, "GET", http.APP_AUTH_START_PATH, rawptr(&graph.app_gateway), http.app_auth_start_handler)
 	http.router_add_streams(&graph.router, &graph.bridge_handlers, &graph.user_handlers.ws_tickets)
 	http.router_add_upgrade(&graph.router, "GET", "/api/v1/bridge-ws", rawptr(&graph.bridge_handlers), http.bridge_ws_upgrade_handler)

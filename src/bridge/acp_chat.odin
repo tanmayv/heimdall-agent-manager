@@ -616,6 +616,11 @@ acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,voice_input:
         if provider=="telegram" || provider=="whatsapp" do origin=fmt.tprintf("\nchannel: %s",provider)
     }
     quote := acp_chat_quote_text(row,kr)
+    if opened_obj, object := opened_metadata.(json.Object); object && acp_event_string(row,"direction")=="agent_to_agent" {
+        if voice, is_voice := opened_obj["voice"].(json.Object); is_voice && acp_event_string(voice,"source")=="handoff" {
+            return fmt.tprintf("[Heimdall live call handoff from %s]\nThe agent handed you the user's call. Use this context for the next spoken turn. Wait for the user to speak.\n\n%s",sender,body),true
+        }
+    }
     if opened_obj, object := opened_metadata.(json.Object); object && sender=="user" {
         if failure:=acp_event_string(opened_obj,"voice_note_failure"); failure!="" {
             origin=fmt.tprintf("%s\nnot transcribed: %s",origin,failure)

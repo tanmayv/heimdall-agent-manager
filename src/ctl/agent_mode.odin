@@ -47,6 +47,7 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 		return
 	}
 	switch resource {
+	case "voice": ctl_agent_voice(endpoint, token, rest, args); return
 	case "stream": ctl_stream(endpoint, token, rest, args); return
 	case "automations": ctl_v2_automations(endpoint, token, rest, args); return
 	case "context":       ctl_agentmode_context(endpoint, token, args); return
@@ -2009,6 +2010,9 @@ print_agent_help :: proc(cmd: []string) {
 		}
 	}
 	switch resource {
+	case "voice":
+		fmt.println("ham-ctl voice transfer <instance-id|name> --summary <text>")
+		fmt.println("ham-ctl voice transfer --back --summary <text>")
 	case "stream": ctl_stream_usage()
 	case "secure-form":
 		fmt.println("ham-ctl secure-form run --form <form.json> --script <absolute-path> [--timeout 180] [--execution-timeout 60]")
@@ -2084,6 +2088,7 @@ print_help_overview :: proc() {
 	fmt.println("  context     One-shot snapshot of this instance (chain, task, unread)")
 	fmt.println("  events      Durable task-chain inbox (next, ack, watch, unwatch, subscriptions)")
 	fmt.println("  extension   Harness extension hooks → Bridge (hook <provider>, event --stdin, status)")
+	fmt.println("  voice          Transfer the current live voice call")
 	fmt.println("  start-success  Signal this instance is ready")
 	fmt.println("")
 	fmt.println("EXAMPLES")

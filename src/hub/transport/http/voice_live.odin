@@ -33,6 +33,7 @@ Voice_Live_Hub :: struct {
 	calls: voice.Call_Registry,
 	mutex: sync.Mutex,
 	sockets: map[string]^Voice_Live_Socket,
+	focus_locks: [32]sync.Mutex,
 }
 
 Voice_Live_Socket :: struct {
@@ -63,14 +64,17 @@ Voice_Live_Post :: struct {
 }
 
 Voice_Live_Pick :: struct {
-	session_id, state, agent_instance_id, device_id: string,
+	session_id, state, agent_instance_id, device_id, conversation_id, agent_name: string,
 	epoch: u64,
 	counters: voice.Call_Counters,
 }
 
 voice_call_view :: proc(call: voice.Call) -> Voice_Live_Pick {
-	return {call.id, strings.to_lower(fmt.tprint(call.state), context.temp_allocator), call.agent_instance_id,
-		call.device_id, call.epoch, call.counters}
+	return {
+		session_id = call.id, state = strings.to_lower(fmt.tprint(call.state), context.temp_allocator),
+		agent_instance_id = call.agent_instance_id, device_id = call.device_id,
+		conversation_id = call.conversation_id, agent_name = call.agent_name, epoch = call.epoch, counters = call.counters,
+	}
 }
 
 voice_call_profile :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, previous: voice.Call = {}) -> (
@@ -152,13 +156,14 @@ voice_call_post :: proc(ctx: rawptr, req: Request) -> Response {
 	if profile_err.code != .None do return voice_error(req, profile_err)
 	id := platform.generate_id(h.ids, "vc_")
 	defer delete(id)
+	sync.mutex_guard(voice_focus_lock(h, auth.user_id))
 	now := time.now()
 	voice.call_reap(&h.live.calls, now)
 	call, result := voice.call_select(&h.live.calls, {
-		id = id, owner = auth.user_id, agent_instance_id = input.agent_instance_id, conversation_id = inst.conversation_id, device_id = input.device_id,
+		id = id, owner = auth.user_id, agent_instance_id = input.agent_instance_id, conversation_id = inst.conversation_id, device_id = input.device_id, agent_name = inst.display_name,
 		stt_provider_id = profile.stt_provider_id, tts_provider_id = profile.tts_provider_id,
 		stt_bridge_id = targets[0], tts_bridge_id = targets[1], idle_limit = time.Duration(profile.auto_hangup_min)*time.Minute,
-	}, {change, input.expected_session_id, input.expected_epoch}, now)
+	}, {change, input.expected_session_id, input.expected_epoch, ""}, now)
 	if result == .Not_Found do return voice_error(req, d.domain_error(.Not_Found, "voice call no longer exists"))
 	return voice_reply(req, voice_call_view(call), 200 if result == .OK else 409)
 }
@@ -168,12 +173,13 @@ voice_call_release :: proc(ctx: rawptr, req: Request) -> Response {
 	auth, ok, refused := require_auth_any(h.auth, req)
 	if !ok do return refused
 	if auth.user_id == "" || (auth.kind != .Session && auth.kind != .OIDC) do return voice_error(req, d.domain_error(.Forbidden, "voice calls require a user session"))
-	input: struct {session_id, device_id: string, epoch: u64}
+	input: c.Voice_Call_Claim
 	if _, valid := voice_body_with_limit(req, &input, 1024, "session_id", "device_id", "epoch"); !valid ||
-		!c.voice_token_valid(input.session_id, 128) || !c.voice_token_valid(input.device_id, 128) || input.epoch == 0 {
+		!voice_call_claim_valid(input) {
 		return voice_error(req, voice.invalid("release requires a session ID, device ID and epoch"))
 	}
 	// Treat already-ended, unknown and superseded claims as idempotent no-ops.
+	sync.mutex_guard(voice_focus_lock(h, auth.user_id))
 	_ = voice.call_release(&h.live.calls, auth.user_id, input.session_id, input.device_id, input.epoch, time.now())
 	return Response{status = 204}
 }
@@ -397,7 +403,8 @@ voice_call_ws :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) {
 
 voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.Call, socket: net.TCP_Socket, frames: [2]c.Voice_Live_Open, targets: [2]string, inst: ^d.Agent_Instance = nil) {
 	if !voice.call_event(&h.live.calls, call, .Heartbeat, time.now()) {
-		_ = voice_live_json(socket, c.Voice_Live_Control{type = "voice_device_revoked"})
+		current, found := voice.call_snapshot(&h.live.calls, call.owner, call.id, time.now())
+		voice_live_focus_changed(socket, call, current, found)
 		return
 	}
 	wire := fmt.tprintf("%s_%d", call.id, call.socket)
@@ -455,6 +462,11 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 	failed_at: time.Time
 	if inst != nil {
 		status = voice_live_wake_status(h, auth, inst)
+		if call.previous_agent_id != "" && !voice_transfer_ready(h, inst^) {
+			// A stop between transfer and attachment must not launch it again.
+			status.phase, status.error = "failed", "transfer_target_unavailable"
+			failed_at = time.now()
+		}
 		if !voice_live_json(socket, status) do return
 		if status.phase == "waking" {
 			wake_thread = thread.create_and_start_with_data(&job, voice_live_start)
@@ -463,7 +475,7 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 				if !voice_live_json(socket, status) do return
 				failed_at = time.now()
 			}
-		} else { ready = true }
+		} else { ready = status.phase == "ready" }
 	}
 	open_stt := proc(h: ^Voice_Handlers, opened: ^[2]bool, frame: c.Voice_Live_Open, wire, target: string, generation: int, combined: bool) -> bool {
 		if combined do return opened[0]
@@ -495,7 +507,7 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 		now := time.now()
 		current, present := voice.call_snapshot(&h.live.calls, call.owner, call.id, now)
 		if !present || current.epoch != call.epoch {
-			_ = voice_live_json(socket, c.Voice_Live_Control{type = "voice_device_revoked"})
+			voice_live_focus_changed(socket, call, current, present)
 			return
 		}
 		if current.state != .Active || current.socket != call.socket {
@@ -555,7 +567,7 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 		defer delete(body)
 		owner, still_current := voice.call_snapshot(&h.live.calls, call.owner, call.id, time.now())
 		if !still_current || owner.epoch != call.epoch {
-			_ = voice_live_json(socket, c.Voice_Live_Control{type = "voice_device_revoked"})
+			voice_live_focus_changed(socket, call, owner, still_current)
 			return
 		}
 		if reader.last_opcode == 2 {
@@ -599,7 +611,8 @@ voice_live_up :: proc(h: ^Voice_Handlers, call: voice.Call, socket: net.TCP_Sock
 		return voice.call_event(&h.live.calls, call, .Heartbeat, now) &&
 			(control.type == "pong" || voice_live_json(socket, c.Voice_Live_Control{type = "pong"}))
 	case "hangup":
-		_ = voice.call_event(&h.live.calls, call, .Hangup, now)
+		sync.mutex_guard(voice_focus_lock(h, call.owner))
+		_ = voice.call_release(&h.live.calls, call.owner, call.id, call.device_id, call.epoch, now)
 		return false
 	case "speech.start":
 		if io.muted || io.active_utterance != "" || !c.voice_token_valid(control.utterance_id, 128) do return false
