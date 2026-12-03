@@ -70,6 +70,18 @@ task_save :: proc(ctx: rawptr, t: domain.Task) -> (domain.Task, bool, domain.Dom
 	for i in 0..<r.task_count { if r.tasks[i].task_id == t.task_id { r.tasks[i] = t; return t, true, domain.Domain_Error{} } }
 	r.tasks[r.task_count] = t; r.task_count += 1; return t, true, domain.Domain_Error{}
 }
+task_insert :: proc(ctx: rawptr, t: domain.Task) -> (domain.Task, bool, domain.Domain_Error) {
+	r := (^Repo)(ctx)
+	for stored in r.tasks[:r.task_count] {
+		if stored.task_id == t.task_id ||
+		   (stored.chain_id == t.chain_id && stored.task_key != "" && stored.task_key == string(t.task_id)) {
+			return {}, false, domain.domain_error(.Conflict, "task could not be saved")
+		}
+	}
+	r.tasks[r.task_count] = t
+	r.task_count += 1
+	return t, true, {}
+}
 task_get :: proc(ctx: rawptr, id: domain.Task_ID) -> (domain.Task, bool, domain.Domain_Error) {
 	r := (^Repo)(ctx)
 	for i in 0..<r.task_count { if r.tasks[i].task_id == id do return r.tasks[i], true, domain.Domain_Error{} }
@@ -108,6 +120,13 @@ chains_by_coordinator :: proc(ctx: rawptr, agent_instance_id: string, owner: dom
 dependencies_by_chain :: proc(ctx: rawptr, id: domain.Task_Chain_ID, owner: domain.User_ID) -> ([]domain.Task_Dependency, domain.Domain_Error) {
 	return nil, domain.Domain_Error{}
 }
+work_dependencies_by_chain :: proc(_: rawptr, _: domain.Task_Chain_ID, _: domain.User_ID) -> ([]domain.Work_Dependency, domain.Domain_Error) {
+	return nil, {}
+}
+agent_get :: proc(_: rawptr, id: string) -> (domain.Agent, bool, domain.Domain_Error) {
+	if id == "agt_a" do return {agent_id = id, owner_user_id = "alice", state = .Active}, true, {}
+	return {}, false, domain.domain_error(.Not_Found, "agent not found")
+}
 inst_get :: proc(ctx: rawptr, id: string) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
 	r := (^Repo)(ctx)
 	for i in 0..<r.instance_count { if r.instances[i].agent_instance_id == id do return r.instances[i], true, domain.Domain_Error{} }
@@ -138,11 +157,11 @@ main :: proc() {
 	repo := iface.Taskchain_Repository{
 		ctx = rawptr(&data),
 		get_chain = chain_get, save_chain = chain_save, list_chains_by_owner = chains_by_owner,
-		save_task = task_save, get_task = task_get, list_tasks_by_chain = tasks_by_chain,
+		save_task = task_save, insert_task = task_insert, get_task = task_get, list_tasks_by_chain = tasks_by_chain,
 		save_member = member_save, list_members_by_chain = member_list, list_chains_by_coordinator = chains_by_coordinator,
-		list_dependencies_by_chain = dependencies_by_chain,
+		list_dependencies_by_chain = dependencies_by_chain, list_work_dependencies = work_dependencies_by_chain,
 	}
-	agents := iface.Agent_Repository{ctx = rawptr(&data), get_instance = inst_get}
+	agents := iface.Agent_Repository{ctx = rawptr(&data), get = agent_get, get_instance = inst_get}
 	service := taskchain_service.new_taskchain_service(&repo, &agents, &clock, &ids)
 
 	// Owner alice: chain X (coordinated by inst_a) and chain Y (coordinated by inst_b).
@@ -205,9 +224,9 @@ main :: proc() {
 
 	// ---- 4. Member/coordinator write paths still work ----
 	auth_b := contracts.Auth_Context{kind = .Instance_Token, user_id = "alice", agent_instance_id = "inst_b"}
-	_, cby_ok, cby_err := taskchain_service.create_task(&service, auth_b, taskchain_service.Create_Task_Input{chain_id = "chain_y", title = "by coordinator"})
+	_, cby_ok, cby_err := taskchain_service.create_task(&service, auth_b, taskchain_service.Create_Task_Input{chain_id = "chain_y", title = "by coordinator", assignee_agent_id = "agt_a"})
 	check(cby_ok, fmt.tprintf("4: Y's coordinator must be able to create_task on Y: %s", cby_err.message))
-	_, cax_ok, cax_err := taskchain_service.create_task(&service, auth_a, taskchain_service.Create_Task_Input{chain_id = "chain_x", title = "own chain"})
+	_, cax_ok, cax_err := taskchain_service.create_task(&service, auth_a, taskchain_service.Create_Task_Input{chain_id = "chain_x", title = "own chain", assignee_agent_id = "agt_a"})
 	check(cax_ok, fmt.tprintf("4: a member/coordinator must be able to create_task on its own chain X: %s", cax_err.message))
 
 	fmt.println("PASS: hub read-only cross-chain access (same-owner reads ok, writes gated, cross-owner Not_Found)")
