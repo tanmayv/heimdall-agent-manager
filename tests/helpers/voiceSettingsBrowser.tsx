@@ -6,7 +6,10 @@ import { heimdallApi } from '../../src/ui/api/heimdallApi';
 import { SettingsModal } from '../../src/ui/components/settings/SettingsModal';
 import { voiceFixtureProfile, voiceFixtureProviders, voiceSettingsFixture } from './voiceSettingsFixture';
 
-const fixture = voiceSettingsFixture({ seed: voiceFixtureProviders, initialProfile: voiceFixtureProfile, fallback: window.fetch.bind(window) });
+const stt = voiceFixtureProviders[0];
+const deepgram = { ...stt, id: 'vp_deepgram', connection_revision: 'vpc_deepgram',
+  config: { ...stt.config, name: 'WhisperKit fixture', protocol: 'deepgram-live' as const } };
+const fixture = voiceSettingsFixture({ seed: [...voiceFixtureProviders, deepgram], initialProfile: voiceFixtureProfile, fallback: window.fetch.bind(window) });
 window.fetch = fixture.fetchMock;
 Object.assign(window, { voiceFixtureRequests: fixture.requests });
 const store = configureStore({

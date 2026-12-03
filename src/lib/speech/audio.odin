@@ -3,34 +3,53 @@ package speech
 
 Audio_Format :: enum { Unknown, WAV, Ogg_Opus, MP3, WebM_Opus }
 
-audio_info :: proc(data: []byte) -> (Audio_Format, f64) {
-	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE" {
-		if u64(le32(data[4:])) + 8 != u64(len(data)) do return .Unknown, 0
-		rate, align, data_size := 0, 0, 0
-		for off := 12; off < len(data); {
-			if len(data)-off < 8 do return .Unknown, 0
-			size := int(le32(data[off+4:]))
-			next := off + 8 + size + size%2
-			if next > len(data) do return .Unknown, 0
-			chunk := data[off+8:off+8+size]
-			switch string(data[off:off+4]) {
-			case "fmt ":
-				if size < 16 || rate != 0 || le16(chunk) != 1 do return .Unknown, 0
-				channels, bits := int(le16(chunk[2:])), int(le16(chunk[14:]))
-				rate, align = int(le32(chunk[4:])), int(le16(chunk[12:]))
-				if rate < 8000 || rate > 192000 || channels < 1 || channels > 8 ||
-					(bits != 8 && bits != 16 && bits != 24 && bits != 32) ||
-					align != bits/8*channels || int(le32(chunk[8:])) != rate*align {
-					return .Unknown, 0
-				}
-			case "data":
-				if data_size != 0 || size <= 0 do return .Unknown, 0
-				data_size = size
-			}
-			off = next
-		}
-		if rate > 0 && data_size > 0 && data_size%align == 0 do return .WAV, f64(data_size)/f64(rate*align)
+@(private)
+Wav_PCM :: struct {
+	bytes: []byte,
+	rate, channels, bits, align: int,
+}
+
+@(private)
+wav_pcm :: proc(data: []byte) -> (out: Wav_PCM, ok: bool) {
+	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" ||
+		u64(le32(data[4:])) + 8 != u64(len(data)) {
+		return {}, false
 	}
+	for off := 12; off < len(data); {
+		if len(data)-off < 8 do return {}, false
+		size := u64(le32(data[off+4:]))
+		start := off+8
+		if size+size%2 > u64(len(data)-start) do return {}, false
+		chunk := data[start:start+int(size)]
+		switch string(data[off:off+4]) {
+		case "fmt ":
+			if len(chunk) < 16 || out.rate != 0 || le16(chunk) != 1 do return {}, false
+			out.channels, out.bits = int(le16(chunk[2:])), int(le16(chunk[14:]))
+			rate := le32(chunk[4:])
+			out.align = int(le16(chunk[12:]))
+			if rate < 8000 || rate > 192000 || out.channels < 1 || out.channels > 8 ||
+				(out.bits != 8 && out.bits != 16 && out.bits != 24 && out.bits != 32) ||
+				out.align != out.bits/8*out.channels || le32(chunk[8:]) != rate*u32(out.align) {
+				return {}, false
+			}
+			out.rate = int(rate)
+		case "data":
+			if len(out.bytes) != 0 || len(chunk) == 0 do return {}, false
+			out.bytes = chunk
+		}
+		off = start+int(size+size%2)
+	}
+	if out.rate == 0 || len(out.bytes) == 0 || len(out.bytes)%out.align != 0 do return {}, false
+	return out, true
+}
+
+@(private)
+wav_seconds :: proc(pcm: Wav_PCM) -> f64 {
+	return f64(len(pcm.bytes))/f64(pcm.rate*pcm.align)
+}
+
+audio_info :: proc(data: []byte) -> (Audio_Format, f64) {
+	if wav, ok := wav_pcm(data); ok do return .WAV, wav_seconds(wav)
 	if d, ok := ogg_duration(data); ok do return .Ogg_Opus, d
 	if d, ok := mp3_duration(data); ok do return .MP3, d
 	if d, ok := webm_duration(data); ok do return .WebM_Opus, d
