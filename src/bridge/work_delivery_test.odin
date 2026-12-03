@@ -13,7 +13,7 @@ WD_Fixture :: struct {
 	calls, worktree_calls, refs_calls, fetch_calls, comparison_calls, diffstat_calls: int,
 	last_refspecs: []string,
 	fail_fetch, fail_diff_once: bool,
-	fail_compare_head: string,
+	fail_compare_head, fail_inventory_command: string,
 }
 
 wd_fixture_open :: proc(f: ^WD_Fixture, t: ^testing.T) -> bool {
@@ -55,6 +55,7 @@ wd_fixture_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, inp
 		f.diffstat_calls+=1
 		return "",-1 // the same status returned by the real runner on timeout
 	}
+	if len(argv)>3 && argv[3]==f.fail_inventory_command do return "",-1
 	if len(argv)>5 && argv[3]=="merge-base" && argv[5]==f.fail_compare_head do return "",-1
 	for arg in argv {
 		switch arg {

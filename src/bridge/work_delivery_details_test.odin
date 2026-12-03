@@ -205,6 +205,35 @@ test_wd_details_orphans_unavailable_until_verified :: proc(t: ^testing.T) {
 	recovered := read(t,&f,&cache,cmd)
 	testing.expect_value(t,recovered.status,"ok")
 	testing.expect_value(t,len(recovered.orphans),2)
+
+	// Both inventory reads can fail before candidate comparisons begin.
+	// Start each case with a verified nonempty snapshot and no pending retry.
+	due := i64(3000+WD_INVENTORY_POLL_MS)
+	offset := i64(2000+WD_INVENTORY_POLL_MS)
+	for command in ([]string{"for-each-ref","worktree"}) {
+		due+=1000
+		offset+=1000
+		testing.expect_value(t,d.orphan_retry_at,i64(0))
+		f.fail_inventory_command=command
+		d.needs_scan,d.all_refs=true,true
+		wd_engine_tick(&e,due,stamp+offset)
+		unreadable := read(t,&f,&cache,cmd)
+		testing.expect_value(t,unreadable.status,"unavailable")
+		testing.expect_value(t,unreadable.unavailable_reason,Maybe(string)("not_cached"))
+		testing.expect_value(t,unreadable.as_of,nil)
+		testing.expect_value(t,len(unreadable.orphans),0)
+		testing.expect_value(t,d.orphan_retry_at,due+WD_INVENTORY_POLL_MS)
+
+		f.fail_inventory_command=""
+		due+=WD_INVENTORY_POLL_MS
+		offset+=WD_INVENTORY_POLL_MS
+		wd_engine_tick(&e,due,stamp+offset)
+		again := read(t,&f,&cache,cmd)
+		testing.expect_value(t,again.status,"ok")
+		testing.expect_value(t,again.as_of,Maybe(string)(wd_detail_stamp(stamp+offset)))
+		testing.expect_value(t,len(again.orphans),2)
+	}
+
 }
 
 @(test)

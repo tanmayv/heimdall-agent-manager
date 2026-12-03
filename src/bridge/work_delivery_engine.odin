@@ -407,8 +407,11 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 			d.orphan_retry_at=now+WD_INVENTORY_POLL_MS
 		}
 		wd_cache_prune(e.cache,d.id,slots)
-	} else if d.scan_orphans && d.orphan_retry_at!=0 {
-		d.orphan_retry_at=now+WD_INVENTORY_POLL_MS
+	} else if d.all_refs || d.scan_orphans {
+		// We attempted a full/orphan scan but could not observe its inputs.
+		// Invalidate the old success even if no retry was previously pending.
+		wd_orphans_clear(d)
+		if d.kind!="jj" && d.identity.provider!="jj" do d.orphan_retry_at=now+WD_INVENTORY_POLL_MS
 	}
 	d.needs_scan,d.all_refs,d.scan_orphans=false,false,false
 	d.debounce.checked=now

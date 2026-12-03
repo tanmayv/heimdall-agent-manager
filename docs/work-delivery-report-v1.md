@@ -290,8 +290,8 @@ For orphans, `orphans` replaces `refs`. Up to 100 cached entries are returned:
 `ahead` can be null. `name` is the branch or, for a detached worktree, its
 basename. Entries that would exceed the bridge response byte cap are omitted.
 An empty inventory is `ok` with `orphans: []` only after a complete scan.
-A missing destination or a failed candidate comparison does not establish
-that there are no orphans.
+A missing destination, unreadable ref or worktree inventory, or failed
+candidate comparison does not establish that there are no orphans.
 
 `status: "unavailable"` carries `bridge_offline`, `not_cached`, or
 `unsupported_vcs` in `unavailable_reason`. Overall `as_of` is null when no
