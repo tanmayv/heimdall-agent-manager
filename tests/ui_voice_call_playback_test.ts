@@ -924,21 +924,42 @@ test('barge-in during active A cancels its observed ACP root and launch only', a
   assert.deepEqual(f.cancellations, [['agent', { turnId: 'ham:epoch:1', launchEpoch: 'epoch' }]]);
 });
 
-test('a late reply from an interrupted silent turn is all unheard and cannot take the playback lane', async t => {
-  const f = await fixture(t);
-  f.acknowledge('first');
-  await f.say('Please do something else');
-  assert.deepEqual(f.cancellations, [['agent', undefined]]);
-  assert.deepEqual(f.spoken, ['Please do something else']);
+for (const debug of [false, true]) {
+  test('a late reply from an interrupted silent turn stays unheard, debug=' + debug, async t => {
+    const decrypted: string[] = [];
+    const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, debug, {
+      async decrypt(text) { decrypted.push(text); return text; },
+    });
+    f.acknowledge('first');
+    await f.say('Please do something else');
+    assert.deepEqual(f.cancellations, [['agent', undefined]]);
+    assert.deepEqual(f.spoken, ['Please do something else']);
 
-  f.observe('Late text', ['first'], { messageId: 'late', turnId: 'ham:epoch:1', launchEpoch: 'epoch' });
-  f.observe('New answer', ['speech_1'], { messageId: 'new', turnId: 'ham:epoch:2', launchEpoch: 'epoch' });
-  f.observe('Late durable text', ['first'], { messageId: 'late-durable', final: true });
-  await setImmediate();
-  assert.deepEqual(f.tts().map(event => event.text), ['New answer']);
-  assert.equal(f.manager.snapshot().heard.get('late'), 0);
-  assert.equal(f.manager.snapshot().heard.get('late-durable'), 0);
-});
+    const live = { messageId: 'late', turnId: 'ham:epoch:1:s2', launchEpoch: 'epoch', revision: 7 };
+    const final = { messageId: 'late-durable', final: true };
+    f.observe('Late text', ['first'], live);
+    f.observe('Late text', ['first'], live); // Repeated delivery is not another revision.
+    f.observe('New answer', ['speech_1'], { messageId: 'new', turnId: 'ham:epoch:2', launchEpoch: 'epoch' });
+    f.observe('Late durable text', ['first'], final);
+    f.observe('Late durable text', ['first'], final); // Durable refresh.
+    f.observe('Late text updated', ['first'], { ...live, revision: 8 });
+    f.observe('Unrelated history', ['other'], { messageId: 'old-chat-reply', final: true });
+    await setImmediate();
+    assert.deepEqual(f.tts().map(event => event.text), ['New answer']);
+    assert.equal(f.manager.snapshot().heard.get('late'), 0);
+    assert.equal(f.manager.snapshot().heard.get('late-durable'), 0);
+    assert.deepEqual(decrypted.sort(), (debug ? ['Late text', 'Late text updated', 'Late durable text', 'New answer'] : ['New answer']).sort());
+    if (!debug) return;
+    const skipped = f.manager.readDebugReport()?.entries
+      .filter(entry => entry.kind === 'reply_observation' && entry.fields.skipReason === 'interrupted')
+      .map(({ fields }) => [fields.messageId, fields.acpTurnId, fields.revision, fields.final, fields.text, fields.interruptReason, fields.heard_until]);
+    assert.deepEqual(skipped, [
+      ['late', 'ham:epoch:1:s2', 7, false, 'Late text', 'transcript_confirmed', 0],
+      ['late-durable', undefined, undefined, true, 'Late durable text', 'transcript_confirmed', 0],
+      ['late', 'ham:epoch:1:s2', 8, false, 'Late text updated', 'transcript_confirmed', 0],
+    ]);
+  });
+}
 
 test('a call can interrupt work that was already in progress when it joined', async t => {
   const f = await fixture(t);

@@ -213,11 +213,18 @@ interface ObservedTurn {
   replyId?: string;
   final?: boolean;
 }
+interface DebugInterruption {
+  reason: string;
+  heard: number;
+  turn?: { id: string; seq: number };
+}
 interface Run {
   target: CallTarget;
   debug?: VoiceDebugRecorder;
   publishedDebugReport?: VoiceDebugReport;
   debugRelaySeq?: { stt: number; tts: number };
+  debugInterruptions?: Map<string, DebugInterruption>;
+  debugInterruptedReplies?: Set<string>;
   playback: CallPlayback;
   abort: AbortController;
   focus?: CallFocus;
@@ -268,7 +275,7 @@ interface Run {
   work: Promise<void>;
   opus: boolean;
   stop?: StopRequest;
-  posting: Map<string, { interrupted: boolean; deliveredInput?: string; earlyInputs?: readonly string[] }>;
+  posting: Map<string, { interrupted: boolean; debugInterruptionReason?: string; deliveredInput?: string; earlyInputs?: readonly string[] }>;
   retrySpeech?: { speech: Utterance; text: string };
   profile: VoiceProfile;
 }
@@ -1039,6 +1046,7 @@ export class CallManager {
     for (const input of new Set([...liveInputs, ...unplayedInputs, ...(audio?.inputs ?? [])])) {
       const offset = audio?.inputs.has(input) ? heard : 0;
       r.interrupted.set(input, offset);
+      if (r.debug) this.rememberDebugInterruption(r, input, reason, offset, audio?.inputs.has(input) ? audio : undefined);
       const observedReply = r.observed.get(input)?.replyId;
       if (observedReply && observedReply !== replyId) this.rememberHeard(observedReply, offset);
       if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
@@ -1057,7 +1065,10 @@ export class CallManager {
         ? { turnId: current.turnId, launchEpoch: current.launchEpoch } : undefined;
       // A reply can precede its POST acknowledgement. Mark existing sends
       // by utterance now, and bind the fence to the message ID at register().
-      for (const post of r.posting.values()) post.interrupted = true;
+      for (const post of r.posting.values()) {
+        if (r.debug) post.debugInterruptionReason ??= reason;
+        post.interrupted = true;
+      }
       this.requestStop(r, r.stop ??= { expected });
     } else if (r.stop) this.requestStop(r, r.stop);
     this.setPhase(r);
@@ -1134,7 +1145,10 @@ export class CallManager {
     r.posting.delete(voice.utterance_id);
     if (!messageId || r.resolved.has(messageId)) return;
     if (post?.interrupted || r.interrupted.has(messageId)) {
-      if (!r.interrupted.has(messageId)) r.interrupted.set(messageId, 0);
+      if (!r.interrupted.has(messageId)) {
+        r.interrupted.set(messageId, 0);
+        if (r.debug) this.rememberDebugInterruption(r, messageId, post?.debugInterruptionReason ?? 'interrupted_before_delivery', 0);
+      }
       if (r.interrupted.size > ACK_WINDOW) r.interrupted.delete(r.interrupted.keys().next().value!);
     } else {
       r.sent.add(messageId);
@@ -1196,6 +1210,7 @@ export class CallManager {
   observe = (event: ReplyObservation) => {
     const r = this.run;
     if (!r?.ready || r.target.conversationId !== event.conversationId || !event.inputIds.length) return;
+    if (r.debug) this.reportInterruptedReply(r, event);
     if (r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
     const segmentSuffix = event.turnId?.match(/:s(\d+)$/);
     const root = event.turnId?.slice(0, segmentSuffix?.index) ?? '';
@@ -1226,7 +1241,9 @@ export class CallManager {
     if (r.statusTimer) { this.deferReply(r, event); return; }
     const socket = r.socket;
     r.work = r.work.then(async () => {
-      if (!socket || !this.isCurrent(r, socket) || !belongsHere() || r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
+      if (!socket || !this.isCurrent(r, socket)) return;
+      if (r.debug) this.reportInterruptedReply(r, event);
+      if (!belongsHere() || r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
       const previous = r.turn;
       const same = previous && !previous.status &&
         (Boolean(root && previous.acpTurnId === root) ||
@@ -1239,7 +1256,7 @@ export class CallManager {
           if (r.debug) {
             const skipReason = same && previous.cancelled ? 'playback_cancelled' : 'live_finalized';
             const turn = same ? { id: previous.id, seq: previous.seq } : undefined;
-            void this.recordSkippedDurable(r, event, skipReason, turn);
+            void this.recordSkippedReply(r, event, skipReason, turn);
           }
           this.finishReply(r, event.messageId, inputs);
           return;
@@ -1251,6 +1268,7 @@ export class CallManager {
       }
       if (same && (previous.cancelled || previous.final)) return;
       const text = event.sealed ? await this.env.decrypt(event.sealed) : '';
+      if (r.debug) this.reportInterruptedReply(r, event, text);
       if (!this.isCurrent(r, socket) || this.skipInterrupted(r, event) || !belongsHere()) return;
       const turn = r.turn === previous && same ? previous : this.newTurn(r, event.inputIds, event.messageId, false, root);
       r.debug?.add('reply_observation', replyDebugFields(event, text), turn);
@@ -1277,16 +1295,38 @@ export class CallManager {
       if (this.isCurrent(r)) this.log(r, 'warn', 'reply.processing_failed', undefined, cause);
     });
   };
-  private async recordSkippedDurable(r: Run, event: ReplyObservation, skipReason: string, turn?: { id: string; seq: number }) {
+  private rememberDebugInterruption(r: Run, input: string, reason: string, heard: number, turn?: Turn) {
+    // Keep a small diagnostic record after playback retires its own fence.
+    const interruptions = r.debugInterruptions ??= new Map();
+    interruptions.set(input, { reason, heard, turn: turn && { id: turn.id, seq: turn.seq } });
+    if (interruptions.size > ACK_WINDOW) interruptions.delete(interruptions.keys().next().value!);
+  }
+
+  private reportInterruptedReply(r: Run, event: ReplyObservation, text?: string) {
+    const interruptions = r.debugInterruptions;
+    const input = interruptions && event.inputIds.find(id => interruptions.has(id));
+    if (input === undefined) return;
+    const interruption = interruptions!.get(input)!;
+    const observations = r.debugInterruptedReplies ??= new Set();
+    const key = JSON.stringify([event.messageId, event.turnId, event.launchEpoch, event.revision, event.segmentComplete, event.final]);
+    if (observations.has(key)) return;
+    this.remember(observations, key);
+    void this.recordSkippedReply(r, event, 'interrupted', interruption.turn, {
+      interruptedInputId: input, interruptReason: interruption.reason, heard_until: interruption.heard,
+    }, text);
+  }
+
+  private async recordSkippedReply(r: Run, event: ReplyObservation, skipReason: string,
+    turn?: { id: string; seq: number }, details?: DebugFields, decrypted?: string) {
     // This diagnostic read must never delay the playback queue or turn a
     // previously ignored final into a speech request.
     try {
-      const text = event.sealed ? await this.env.decrypt(event.sealed) : '';
-      this.settleDebug(r, 'reply_observation', { ...replyDebugFields(event, text), skipReason }, turn);
+      const text = decrypted ?? (event.sealed ? await this.env.decrypt(event.sealed) : '');
+      this.settleDebug(r, 'reply_observation', { ...replyDebugFields(event, text), skipReason, ...details }, turn);
     } catch (cause) {
       this.settleDebug(r, 'warning', { code: 'reply.debug_decrypt_failed',
-        message: 'Could not decrypt the skipped durable reply for the report.', messageId: event.messageId,
-        skipReason, stack: debugStack(cause) }, turn);
+        message: 'Could not decrypt the skipped reply for the report.', messageId: event.messageId,
+        skipReason, ...details, stack: debugStack(cause) }, turn);
     }
   }
 
