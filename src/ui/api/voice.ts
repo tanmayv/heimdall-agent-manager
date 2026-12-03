@@ -4,7 +4,7 @@ import { saveVoiceCredentials } from './voiceCredentials';
 
 export type VoiceKind = 'stt' | 'tts';
 export const voiceProtocols = {
-  stt: ['openai-transcriptions', 'openai-realtime-transcription'],
+  stt: ['openai-transcriptions', 'openai-realtime-transcription', 'elevenlabs-speech-to-text'],
   tts: ['openai-speech', 'elevenlabs-stream-input'],
 } as const;
 export type VoiceProtocol = typeof voiceProtocols[VoiceKind][number];

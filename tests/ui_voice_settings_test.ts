@@ -300,6 +300,31 @@ uiTest('save profile changes without an option to queue call interruptions', asy
   assert.equal(saved.auto_hangup_min, 15);
 });
 
+uiTest('configure ElevenLabs Scribe with a batch model and a sealed key', async t => {
+  const ui = await setup(t);
+  const key = 'fixture-scribe-key-only';
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'ElevenLabs transcription');
+  assert.match(ui.content('voice-provider-protocol'), /ElevenLabs speech-to-text/);
+  await ui.fill('voice-provider-protocol', 'elevenlabs-speech-to-text');
+  assert.equal(ui.control('voice-provider-auth-style').value, 'header');
+  assert.equal(ui.control('voice-provider-auth-name').value, 'xi-api-key');
+  assert.equal(ui.control('voice-provider-model').value, 'scribe_v2');
+  assert.equal(ui.control('voice-provider-base-path').value, '/v1');
+  assert.equal(ui.control('voice-location-url').value, 'https://api.elevenlabs.io');
+  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  await ui.fill('voice-provider-api-key', key);
+  await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
+  const saved = ui.expectSave('POST', '/voice/providers');
+  assert.equal(saved.kind, 'stt');
+  assert.equal(saved.protocol, 'elevenlabs-speech-to-text');
+  assert.equal(saved.model, 'scribe_v2');
+  assert.equal(saved.auth_name, 'xi-api-key');
+  const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+  assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+  assert.ok(ui.requests.every(request => !request.body.includes(key)));
+});
+
 uiTest('configure ElevenLabs with sealed key and the selected voice for speech tests', async t => {
   const ui = await setup(t);
   const key = 'fixture-eleven-key-only';

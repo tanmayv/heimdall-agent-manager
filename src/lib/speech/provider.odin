@@ -91,7 +91,8 @@ health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, models: []c.Vo
 	req, re := provider_request(p, .GET, {"models"}, cancel)
 	if re != "" do return 0, nil, re
 	req.max_response_bytes = 1024*1024
-	elevenlabs := p.config.protocol == "elevenlabs-stream-input"
+	scribe := p.config.protocol == c.VOICE_STT_ELEVENLABS
+	elevenlabs := scribe || p.config.protocol == "elevenlabs-stream-input"
 	listing: json.Value
 	meta, err_http := httpc.send_json(req, &listing, context.temp_allocator)
 	if e := result_error(meta.status, err_http); e != "" do return meta.status, nil, e
@@ -103,6 +104,16 @@ health :: proc(p: Provider, cancel: ^bool = nil) -> (status: int, models: []c.Vo
 		rows, ok = obj["data"].(json.Array)
 	}
 	if !ok do return meta.status, nil, "voice_invalid_model_listing"
+	// GET /v1/models has no batch STT capability in its documented schema.
+	// Offer the documented batch IDs after checking the connection, not
+	// unfiltered TTS/realtime IDs from the listing. The model field stays editable.
+	// https://elevenlabs.io/docs/overview/models/
+	if scribe {
+		models := make([]c.Voice_Test_Model, 3, context.temp_allocator)
+		models[0].id, models[1].id = "scribe_v2", "scribe_v3"
+		models[2].id = "scribe_v2_medical"
+		return meta.status, models, ""
+	}
 	// Forward only bounded identifiers, never the engine's raw JSON.
 	models_out := make([dynamic]c.Voice_Test_Model, context.temp_allocator)
 	seen_models := make(map[string]bool, context.temp_allocator)
@@ -144,14 +155,17 @@ voice_option_id :: proc(value: json.Value) -> string {
 	return string(id) if ok && c.voice_field_clean(string(id), 512) else ""
 }
 
-// OpenAI file STT collects a single utterance. Callers own the input buffer and
+// Batch STT collects a single utterance. Callers own the input buffer and
 // the cancellation flag. An unset/auto language leaves detection to the engine.
 transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seconds: f64 = 600) -> (Transcription, Meter, Speech_Error) {
-	if p.config.protocol != "openai-transcriptions" do return {}, {}, "voice_unsupported_protocol"
+	if !c.voice_batch_stt_protocol(p.config.protocol) do return {}, {}, "voice_unsupported_protocol"
 	if len(audio) > 25*1024*1024 do return {}, {}, "voice_invalid_audio"
 	format, duration := audio_info(audio)
 	if format == .Unknown || duration > max_seconds do return {}, {}, "voice_invalid_audio"
-	req, err := provider_request(p, .POST, {"audio", "transcriptions"}, settings.cancel)
+	scribe := p.config.protocol == c.VOICE_STT_ELEVENLABS
+	// https://elevenlabs.io/docs/api-reference/speech-to-text/convert
+	suffix := []string{"speech-to-text"} if scribe else []string{"audio", "transcriptions"}
+	req, err := provider_request(p, .POST, suffix, settings.cancel)
 	if err != "" do return {}, {}, err
 	req.max_response_bytes = 256*1024
 	filename, content_type := "clip.wav", "audio/wav"
@@ -163,16 +177,35 @@ transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seco
 	add_field :: proc(parts: ^[dynamic]httpc.Multipart_Part, name, value: string) {
 		append(parts, httpc.Multipart_Part{name = name, value = transmute([]byte)value})
 	}
-	add_field(&parts, "model", p.config.model)
 	language := stt_language(settings.language, p.config.language)
-	add_field(&parts, "response_format", "verbose_json" if settings.detect_language && language == "" else "json")
-	if language != "" do add_field(&parts, "language", language)
+	if scribe {
+		add_field(&parts, "model_id", p.config.model)
+		add_field(&parts, "timestamps_granularity", "none")
+		add_field(&parts, "tag_audio_events", "false")
+		// Call/profile hints can be BCP 47. Scribe accepts ISO 639-1 and
+		// ISO 639-3, so send only the primary language subtag.
+		if dash := strings.index_byte(language, '-'); dash >= 0 do language = language[:dash]
+		if len(language) == 2 || len(language) == 3 do add_field(&parts, "language_code", strings.to_lower(language, context.temp_allocator))
+	} else {
+		add_field(&parts, "model", p.config.model)
+		add_field(&parts, "response_format", "verbose_json" if settings.detect_language && language == "" else "json")
+		if language != "" do add_field(&parts, "language", language)
+	}
 	if p.config.extra_json != "" {
 		fields, ok := extra_fields(p.config.extra_json)
 		if !ok do return {}, {}, "voice_invalid_extra_fields"
 		for name, value in fields {
 			switch name {
 			case "file", "model", "response_format", "language": continue
+			}
+			if scribe {
+				switch strings.to_lower(name, context.temp_allocator) {
+				// This adapter uploads a clip and consumes one synchronous text response.
+				case "model_id", "language_code", "timestamps_granularity", "tag_audio_events", "file_format",
+					"file", "source_url", "cloud_storage_url", "webhook", "webhook_id", "webhook_metadata",
+					"use_multi_channel", "multichannel_output_style", "additional_formats",
+					"xi_api_key", "xi-api-key", "api_key", "token": continue
+				}
 			}
 			if str, ok := value.(json.String); ok {
 				add_field(&parts, name, string(str))
@@ -184,6 +217,15 @@ transcribe :: proc(p: Provider, audio: []byte, settings: Settings = {}, max_seco
 		}
 	}
 	req.body = httpc.multipart_body(parts[:])
+	if scribe {
+		result: json.Object
+		meta, he := httpc.send_json(req, &result, context.temp_allocator)
+		if e := result_error(meta.status, he); e != "" do return {}, {}, e
+		text, ok := result["text"].(json.String)
+		if !ok do return {}, {}, Speech_Error(httpc.error_string(.Decode))
+		code, _ := result["language_code"].(json.String)
+		return {text = string(text), language = string(code)}, Meter{stt_seconds = duration}, ""
+	}
 	result: Transcription
 	meta, he := httpc.send_json(req, &result, context.temp_allocator)
 	if e := result_error(meta.status, he); e != "" do return {}, {}, e

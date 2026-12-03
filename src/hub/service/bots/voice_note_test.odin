@@ -22,6 +22,7 @@ Voice_Note_Intake_Fixture :: struct {
 	v: ^Vault_Roundtrip,
 	cid, instance: string,
 	audio: []byte,
+	stt_protocol: string,
 	calls: int,
 	failure_code: string,
 	reply_fail: bool,
@@ -41,7 +42,7 @@ voice_note_fixture_wait :: proc(ctx: rawptr, cmd: project.Runtime_Command, timeo
 	inbound: c.Speech_Transcribe_Command
 	testing.expect(t,json.unmarshal_string(cmd.body_json,&inbound,allocator=context.temp_allocator)==nil)
 	testing.expect(t,inbound.type=="speech_transcribe" && inbound.owner_user_id=="alice" && inbound.provider_id=="vp_test" &&
-		cmd.bridge_id=="b" && timeout==c.VOICE_NOTE_TIMEOUT_MS)
+		cmd.bridge_id=="b" && timeout==c.VOICE_NOTE_TIMEOUT_MS && inbound.config.protocol==f.stt_protocol)
 	media, exists, _ := iface.content_get_artifact(r,inbound.artifact_id)
 	testing.expect(t,exists && media.content==inbound.artifact_sealed && strings.has_prefix(inbound.artifact_sealed,"vault:v2:"))
 	audio, opened := vault.open(inbound.artifact_sealed,&f.v.kr,context.temp_allocator)
@@ -76,6 +77,11 @@ test_voice_note_telegram_uses_normal_inbox_and_preserves_audio :: proc(t: ^testi
 }
 
 @(test)
+test_voice_note_telegram_accepts_scribe_profile :: proc(t: ^testing.T) {
+	test_voice_note_channel_case(t,"telegram",true,"",stt_protocol=c.VOICE_STT_ELEVENLABS)
+}
+
+@(test)
 test_voice_note_whatsapp_uses_normal_inbox_and_preserves_audio :: proc(t: ^testing.T) {
 	test_voice_note_channel_case(t,"whatsapp",true,"")
 }
@@ -93,7 +99,8 @@ test_voice_note_channel_fallback_keeps_original_recording :: proc(t: ^testing.T)
 	test_voice_note_channel_case(t,"whatsapp",false,"")
 }
 
-test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: bool, failure_code: string, check_reply := false, reply_fail := false) {
+test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: bool, failure_code: string,
+	check_reply := false, reply_fail := false, stt_protocol := "openai-transcriptions") {
 	arena: virtual.Arena
 	if !testing.expect(t,virtual.arena_init_growing(&arena)==nil) do return
 	defer virtual.arena_destroy(&arena)
@@ -127,7 +134,7 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: b
 		if !testing.expect(t,began,begin_err.message) do return
 		defer if uow.ctx!=nil do iface.unit_of_work_rollback(&uow)
 		r := &uow.repos.voice
-		err := r.put(r.ctx,{id="vp_test",owner_user_id="alice",kind="stt",protocol="openai-transcriptions",
+		err := r.put(r.ctx,{id="vp_test",owner_user_id="alice",kind="stt",protocol=stt_protocol,
 			location={kind="bridge",bridge_id="b",scheme="http",host="127.0.0.1",port=1}},true)
 		if !testing.expect(t,err.code==.None,err.message) do return
 		if check_reply {
@@ -144,7 +151,8 @@ test_voice_note_channel_case :: proc(t: ^testing.T, provider: string, profile: b
 	state, activation_err := set_web_activation(s,"alice",true,0)
 	if !testing.expect(t,activation_err.code==.None,activation_err.message) do return
 	if provider!="web" && !make_conversion_binding(t,af,"voice_binding",provider,1) do return
-	fx := Voice_Note_Intake_Fixture{t=t,v=&f,cid=state.conversation_id,instance=state.agent_instance_id,audio=fake.wav(2),failure_code=failure_code}
+	fx := Voice_Note_Intake_Fixture{t=t,v=&f,cid=state.conversation_id,instance=state.agent_instance_id,
+		audio=fake.wav(2),failure_code=failure_code,stt_protocol=stt_protocol}
 	svc.bridge_command_sink={ctx=&fx,send_runtime_command_wait=voice_note_fixture_wait}
 	if provider=="web" {
 		fx.audio=fake.webm()

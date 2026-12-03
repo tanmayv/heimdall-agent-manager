@@ -2,6 +2,12 @@ package contracts
 
 import "core:strings"
 
+VOICE_STT_ELEVENLABS :: "elevenlabs-speech-to-text"
+
+voice_batch_stt_protocol :: proc(protocol: string) -> bool {
+	return protocol == "openai-transcriptions" || protocol == VOICE_STT_ELEVENLABS
+}
+
 Voice_Location :: struct {
 	kind: string,
 	app_id, env, service: string,

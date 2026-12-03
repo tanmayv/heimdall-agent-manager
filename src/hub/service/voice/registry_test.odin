@@ -4,6 +4,25 @@ import "core:testing"
 import c "odin_test:contracts"
 
 @(test)
+voice_scribe_is_batch_stt_and_rejects_public_credentials :: proc(t: ^testing.T) {
+	provider := provider_defaults()
+	provider.name, provider.kind, provider.protocol = "Scribe", "stt", c.VOICE_STT_ELEVENLABS
+	provider.auth_style, provider.auth_name, provider.model = "header", "xi-api-key", "scribe_v2"
+	provider.location = {kind = "url", url = "https://api.elevenlabs.io", run_from_bridge_id = "bridge"}
+	testing.expect(t, normalize_provider(&provider).code == .None)
+	provider.kind = "tts"
+	testing.expect(t, normalize_provider(&provider).code == .Validation_Failed)
+	provider.kind = "stt"
+	provider.headers = []c.Voice_Header{{name = "Xi-Api-Key", value = "fake-key"}}
+	testing.expect(t, normalize_provider(&provider).code == .Validation_Failed)
+	provider.headers = nil
+	for input in ([2]string{`{"xi_api_key":"fake-key"}`, `{"token":"fake-key"}`}) {
+		provider.extra_json = input
+		testing.expect(t, normalize_provider(&provider).code == .Validation_Failed)
+	}
+}
+
+@(test)
 voice_elevenlabs_credentials_must_not_be_stored_in_public_config :: proc(t: ^testing.T) {
 	provider := provider_defaults()
 	provider.name, provider.kind, provider.protocol = "ElevenLabs", "tts", "elevenlabs-stream-input"

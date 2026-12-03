@@ -9,6 +9,7 @@ import { configWarnings, defaultConfig, prepareProvider, requiresSecret, type He
 const protocolNames: Record<VoiceProtocol, string> = {
   'openai-transcriptions': 'OpenAI-compatible transcriptions',
   'openai-realtime-transcription': 'OpenAI realtime transcription (live calls)',
+  'elevenlabs-speech-to-text': 'ElevenLabs speech-to-text',
   'openai-speech': 'OpenAI-compatible speech',
   'elevenlabs-stream-input': 'ElevenLabs streaming',
 };
@@ -102,7 +103,7 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
       const result = await voiceApi.test(provider.id, { op: 'health' });
       if (!result.ok) throw new Error(result.error || 'Connection check failed.');
       setModels(result.models ?? []);
-      setStatus(result.models?.length ? 'Choose an advertised model or enter your own.' : 'No choices were advertised. Enter a model or voice manually.');
+      setStatus(result.models?.length ? 'Choose a model or enter your own.' : 'No choices were advertised. Enter a model or voice manually.');
     } catch (error) {
       setIssue('Couldn’t load model choices. ' + apiErrorText(error));
     } finally { setBusy(false); onProbe(); }
@@ -129,10 +130,11 @@ export function VoiceProviderEditor({ initial, onSaved, onClose, onProbe }: {
             onChange={e => {
               const protocol = e.target.value as VoiceProtocol;
               setModels([]);
-              if (protocol === 'elevenlabs-stream-input') {
+              if (protocol === 'elevenlabs-stream-input' || protocol === 'elevenlabs-speech-to-text') {
                 setApiKey('');
                 const emptyLocation = !provider && config.location.kind === 'app' && !config.location.app_id;
                 edit({ protocol, auth_style: 'header', auth_name: 'xi-api-key',
+                  ...(protocol === 'elevenlabs-speech-to-text' && !config.model ? { model: 'scribe_v2' } : {}),
                   ...(emptyLocation ? { location: { kind: 'url', url: 'https://api.elevenlabs.io', run_from_bridge_id: '', allow_plain_http: false } } : {}) });
               } else edit({ protocol });
             }}>

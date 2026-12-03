@@ -32,7 +32,7 @@ prepare_voice_note_with_repos :: proc(repos: ^iface.Repositories, auth: contract
 	if !p.enabled do return {},"no voice profile"
 	if p.stt_provider_id=="" do return {},"no STT provider"
 	provider, lookup_err := repo.get(repo.ctx,auth.user_id,p.stt_provider_id)
-	if lookup_err.code!=.None || provider.kind!="stt" || provider.protocol!="openai-transcriptions" do return {},"STT provider unavailable"
+	if lookup_err.code!=.None || provider.kind!="stt" || !contracts.voice_batch_stt_protocol(provider.protocol) do return {},"STT provider unavailable"
 	target, resolve_err := voice.resolve(repos,auth,provider.location)
 	if resolve_err.code!=.None || voice.needs_reseal(provider,target) do return {},"STT provider unavailable"
 	cmd := contracts.Speech_Transcribe_Command{

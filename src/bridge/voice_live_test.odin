@@ -158,6 +158,7 @@ voice_bridge_tts_turn_end_follows_existing_segment_markers :: proc(t: ^testing.T
 
 @(test)
 voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^testing.T) {
+	sync.mutex_guard(&bridge_test_config_mutex)
 	// The attachment and its workers pass heap-owned strings across threads,
 	// as in production. The test thread's tracking allocator cannot free
 	// allocations independently made by these real worker threads.
