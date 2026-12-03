@@ -131,6 +131,9 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
           className={callAction + ' bg-danger-soft'} onClick={manager.hangup} data-debug-id="voice-call-hangup-btn" />
       </div>
     </div>}
+    {here && <Text as="p" role="body-sm" tone="muted" className="mt-2 break-words" data-debug-id="voice-call-command-hint">
+      Say “Computer mute”, “Computer unmute”, or “Computer end call”.
+    </Text>}
     {active?.caption && here && <p role="status" className="mt-2 break-words text-body-sm text-muted" data-debug-id="voice-call-caption">{active.caption}</p>}
     {here && active.transcript && <SpeechCaption caption={active.transcript} />}
     {issue && <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-lg)] bg-danger-soft px-3 py-2">

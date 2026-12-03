@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { CallManager, type CallEnvironment } from '../src/ui/services/voice/CallManager.ts';
+import { callCommand, couldBeCallCommand } from '../src/ui/services/voice/callCommands.ts';
 import { deliveryObservation } from '../src/ui/services/voice/assistantObservation.ts';
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
 import { PlaybackEchoCanceller } from '../src/ui/services/voice/echoCapture.js';
@@ -94,6 +95,40 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     beginSpeech, endSpeech, speechFrame, deliverTranscript, say, spoken, sendPCM, releases };
 }
 
+test('Computer accepts short call commands, call-prefixed forms, and the observed verb substitution', () => {
+  const commands = {
+    mute: ['Computer mute.', 'Computer call mute', 'computer newt'],
+    unmute: ['Computer unmute', 'Computer un mute', 'Computer, call un-mute.', 'Computer call unmute'],
+    hangup: ['Computer, end call', 'Computer end the call', 'Computer hang up'],
+  } as const;
+  for (const [command, transcripts] of Object.entries(commands)) {
+    for (const text of transcripts) {
+      assert.equal(callCommand(text), command, text);
+      assert.equal(couldBeCallCommand(text), true, text);
+    }
+  }
+});
+
+test('only a possible whole-utterance call command holds barge-in', () => {
+  for (const text of ['Compu', 'Computer', 'Computer mu', 'Computer un m', 'Computer end the c',
+    'Computer hang u', 'Computer. call m', 'COMPUTER NE']) {
+    assert.equal(couldBeCallCommand(text), true, text);
+    assert.equal(callCommand(text), undefined, text);
+  }
+  for (const text of [
+    'the computer is slow, mute it later', 'computer science', 'Please Computer mute',
+    'Computer mute it later', 'Computer unmuted', 'Computer, hang up now',
+    'Computer end call. Computer mute.', 'Computer Benji mute',
+    'newt', 'Computer call newt', 'Computer newts', 'Computer spotted a newt',
+    'Nin', 'Ninjy call mute', 'Ninja call unmute', 'Ninji end call', 'Ninjie hang up',
+    'Injy call un-mute', 'Menchi Mute', 'Benji. mute.', 'Nenji. Mute.', 'Benji Mute',
+    'Benji. call mute.', 'NINJEE NEWT', 'Nenji? Mute',
+  ]) {
+    assert.equal(couldBeCallCommand(text), false, text);
+    assert.equal(callCommand(text), undefined, text);
+  }
+});
+
 test('spoken mute keeps STT open without ducking or sending muted speech to the agent', async t => {
   const ducks: boolean[] = [];
   const f = await fixture(t, () => ({ ...playbackStub(), duck: value => ducks.push(value) }));
@@ -101,13 +136,13 @@ test('spoken mute keeps STT open without ducking or sending muted speech to the 
   f.observe('Still working.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
   await setImmediate();
   const id = f.beginSpeech();
-  for (const text of ['Nin', 'jee, call ', 'MUTE!']) {
+  for (const text of ['Com', 'puter. ', 'MUTE!']) {
     f.control({ type: 'transcript.partial', utterance_id: id, text });
     assert.equal(f.manager.snapshot().active?.muted, false, 'drafts are not commands yet');
   }
   assert.deepEqual(f.cancellations, []);
   await f.endSpeech();
-  await f.deliverTranscript(id, 'NINJEE, call MUTE!');
+  await f.deliverTranscript(id, 'Computer. MUTE!');
   assert.equal(f.manager.snapshot().active?.muted, true);
   assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'command', text: 'Muted' });
   ducks.length = 0;
@@ -123,7 +158,7 @@ test('spoken mute keeps STT open without ducking or sending muted speech to the 
   assert.ok(!f.wire.some(event => ['barge_in', 'mute', 'unmute'].includes(event.type)));
   assert.deepEqual(f.spoken, []);
 
-  await f.say('Injy, call un-mute.');
+  await f.say('Computer, un-mute.');
   assert.equal(f.manager.snapshot().active?.muted, false);
   assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'command', text: 'Unmuted' });
   await f.say('Please continue.');
@@ -134,14 +169,20 @@ test('spoken mute keeps STT open without ducking or sending muted speech to the 
 test('a command-shaped interim transcript does not consume a longer final sentence', async t => {
   const f = await fixture(t);
   const id = f.beginSpeech();
-  f.control({ type: 'transcript.partial', stage: 'snapshot', utterance_id: id, text: 'Ninja, end the call' });
+  f.control({ type: 'transcript.partial', stage: 'snapshot', utterance_id: id, text: 'Computer, end the call' });
   assert.ok(f.manager.snapshot().active);
   await f.endSpeech();
-  await f.deliverTranscript(id, 'Ninja, end the call is the phrase I want you to explain.');
-  await f.say('What happens if I say Ninjy call mute?');
+  await f.deliverTranscript(id, 'Computer, end the call is the phrase I want you to explain.');
+  await f.say('What happens if I say Computer mute?');
+  await f.say('the computer is slow, mute it later');
+  await f.say('computer science');
+  await f.say('Ninjy call mute');
   assert.deepEqual(f.spoken, [
-    'Ninja, end the call is the phrase I want you to explain.',
-    'What happens if I say Ninjy call mute?',
+    'Computer, end the call is the phrase I want you to explain.',
+    'What happens if I say Computer mute?',
+    'the computer is slow, mute it later',
+    'computer science',
+    'Ninjy call mute',
   ]);
   assert.equal(f.manager.snapshot().active?.muted, false);
   assert.deepEqual(f.releases, []);
@@ -150,18 +191,18 @@ test('a command-shaped interim transcript does not consume a longer final senten
 test('speaker echo cannot issue a spoken command or turn a longer transcript into a command', async t => {
   const f = await fixture(t);
   f.acknowledge('running');
-  f.observe('Ninjy end call.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
+  f.observe('Computer end call.', ['running'], { turnId: 'ham:epoch:1', launchEpoch: 'epoch', revision: 1 });
   await setImmediate();
   const [turn] = f.tts();
   f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq,
-    segment_id: 'echo', text: 'Ninjy end call.' });
+    segment_id: 'echo', text: 'Computer end call.' });
   f.sendPCM();
-  await f.say('Ninjy end call.');
+  await f.say('Computer end call.');
   assert.ok(f.manager.snapshot().active, 'the call did not hang up on its own reply');
   assert.deepEqual(f.spoken, []);
-  await f.say('Ninjy end call. Ninjy call mute.');
+  await f.say('Computer end call. Computer mute.');
   assert.equal(f.manager.snapshot().active?.muted, false);
-  assert.deepEqual(f.spoken, ['Ninjy call mute.'], 'the raw non-command stays ordinary speech after echo removal');
+  assert.deepEqual(f.spoken, ['Computer mute.'], 'the raw non-command stays ordinary speech after echo removal');
 });
 
 test('the mute button discards open audio once without disabling subsequent spoken commands', async t => {
@@ -172,17 +213,17 @@ test('the mute button discards open audio once without disabling subsequent spok
   await f.endSpeech();
   assert.deepEqual(f.wire.filter(event => event.utterance_id === id).map(event => event.type), ['speech.start', 'speech.discard']);
   await f.deliverTranscript(id, 'Speech from before the button press.');
-  await f.say('Ninjy call unmute');
+  await f.say('Computer call unmute');
   assert.equal(f.manager.snapshot().active?.muted, false);
   assert.deepEqual(f.spoken, []);
 });
 
 for (const command of [
-  'Ninjy end call',
-  'Ninja, end the call!',
-  'Ninji, hang up.',
-  'Ninjie, hang up.',
-  'Ninjee, hang up.',
+  'Computer end call',
+  'Computer, end the call!',
+  'Computer, hang up.',
+  'COMPUTER. HANG UP!',
+  'Computer? End call',
 ]) {
   test('spoken hang-up releases the call while muted (' + command + ')', async t => {
     const f = await fixture(t);
