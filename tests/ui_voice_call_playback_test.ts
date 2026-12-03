@@ -650,14 +650,14 @@ function renderCapture(filter: PlaybackEchoCanceller, mic: Float32Array, playbac
 
 const rms = (pcm: Float32Array) => Math.sqrt(pcm.reduce((sum, value) => sum + value ** 2, 0) / pcm.length);
 
-test('misheard speaker playback cannot barge in, but overlapping near-end speech still can', async t => {
+test('misheard speaker playback with a room reflection cannot barge in, but overlapping near-end speech still can', async t => {
   const rate = 48000;
   const delay = 6185; // non-integral coarse lag; simulate the speaker and capture path
   const size = rate / 4;
   const playback = echoTestSignal(rate, size, 19, 0.8);
   const user = echoTestSignal(rate, size, 101, 0.15);
   const heard = (speech?: Float32Array) => playback.map((_, i) =>
-    0.48 * (playback[i - delay] ?? 0) + (speech?.[i] ?? 0));
+    0.48 * (playback[i - delay] ?? 0) + 0.16 * (playback[i - delay - 384] ?? 0) + (speech?.[i] ?? 0));
 
   const f = await fixture(t);
   f.acknowledge('user-input');
@@ -697,19 +697,32 @@ test('echo subtraction preserves independent quiet speech and recognizes delayed
   for (const rate of [44100, 48000]) {
     const size = Math.round(rate * 0.55);
     const delay = Math.round(rate * 0.244) + 1;
+    const reflection = Math.round(rate * 0.009) + 2;
     const renderLength = Math.round(rate * 0.24);
     const playback = echoTestSignal(rate, size, 19, 0.8);
     playback.fill(0, renderLength);
     const user = echoTestSignal(rate, size, 101, 0.06);
-    const filter = new PlaybackEchoCanceller(rate);
-    const mic = playback.map((_, i) => user[i] - 0.52 * (playback[i - delay] ?? 0));
-    const result = renderCapture(filter, mic, playback);
-    const residual = result.subarray(filter.mic.length);
-    const nearEnd = user.subarray(0, residual.length);
-    const tailError = residual.map((sample, i) => sample - nearEnd[i]).subarray(delay, delay + renderLength);
-    assert.ok(rms(tailError) < 0.005, 'old rendered audio is removed without gating quiet speech');
-    assert.deepEqual(renderCapture(new PlaybackEchoCanceller(rate), user, playback)
-      .subarray(filter.mic.length), nearEnd, 'uncorrelated user speech passes unchanged');
+    for (const reflectionGain of [0, 0.15]) {
+      const filter = new PlaybackEchoCanceller(rate);
+      const mic = playback.map((_, i) =>
+        user[i] - 0.52 * (playback[i - delay] ?? 0) + reflectionGain * (playback[i - delay - reflection] ?? 0));
+      const result = renderCapture(filter, mic, playback).subarray(filter.mic.length);
+      const nearEnd = user.subarray(0, result.length);
+      const end = delay + renderLength + reflection;
+      const rawEcho = mic.map((sample, i) => sample - user[i]).subarray(delay, end);
+      const residual = result.map((sample, i) => sample - nearEnd[i]).subarray(delay, end);
+      assert.ok(reflectionGain ? rms(residual) < 0.25 * rms(rawEcho) : rms(residual) < 0.005,
+        'old rendered audio is strongly reduced even after playback has ended');
+      // Measure gain of the known independent near-end signal, not just RMS.
+      // Residual echo could otherwise pass an energy check on its own.
+      const speech = nearEnd.subarray(delay, end);
+      const projection = result.subarray(delay, end).reduce((sum, sample, i) => sum + sample * speech[i], 0);
+      const speechPower = speech.reduce((sum, sample) => sum + sample ** 2, 0);
+      assert.ok(Math.abs(projection / speechPower - 1) < 0.08, 'the quiet near-end waveform retains its gain');
+    }
+    const passthrough = new PlaybackEchoCanceller(rate);
+    assert.deepEqual(renderCapture(passthrough, user, playback).subarray(passthrough.mic.length),
+      user.subarray(0, size - passthrough.mic.length), 'uncorrelated user speech passes unchanged');
   }
 });
 
