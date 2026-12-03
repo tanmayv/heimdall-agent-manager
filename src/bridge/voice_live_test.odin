@@ -102,7 +102,7 @@ voice_bridge_file_completion_preserves_final_or_reports_backpressure :: proc(t: 
 		defer {
 			bridge_voice_file_destroy(&entry.file_stt)
 			delete(entry.utterance)
-			clear_voice_queue(&entry.outbound)
+			clear_voice_outbound(&entry)
 			delete(entry.outbound)
 		}
 		if congested {
@@ -110,9 +110,9 @@ voice_bridge_file_completion_preserves_final_or_reports_backpressure :: proc(t: 
 			// transcript.final. This was the silent-loss boundary.
 			testing.expect(t, bridge_voice_control(&entry, {type = "speech.ready", utterance_id = entry.utterance}))
 			free_bytes := entry.out_bytes
-			clear_voice_queue(&entry.outbound)
+			clear_voice_outbound(&entry)
 			filled := strings.repeat("x", BRIDGE_VOICE_QUEUE_CAP-free_bytes)
-			append(&entry.outbound, filled)
+			append(&entry.outbound, Bridge_Voice_Outbound{wire = filled})
 			entry.out_bytes = len(filled)
 		}
 		job := new(Bridge_Voice_File_STT)
@@ -130,13 +130,13 @@ voice_bridge_file_completion_preserves_final_or_reports_backpressure :: proc(t: 
 		if congested {
 			testing.expect(t, sync.atomic_load(&entry.stop), "do not report readiness after losing the final")
 			if !testing.expect_value(t, len(entry.outbound), 1) do continue
-			testing.expect(t, strings.contains(entry.outbound[0], `"type":"voice_close"`) &&
-				strings.contains(entry.outbound[0], `"error":"voice_backpressure"`) &&
-				!strings.contains(entry.outbound[0], "speech.ready"))
+			testing.expect(t, strings.contains(entry.outbound[0].wire, `"type":"voice_close"`) &&
+				strings.contains(entry.outbound[0].wire, `"error":"voice_backpressure"`) &&
+				!strings.contains(entry.outbound[0].wire, "speech.ready"))
 		} else {
 			if !testing.expect_value(t, len(entry.outbound), 2) do continue
-			testing.expect(t, strings.contains(entry.outbound[0], `"type":"transcript.final"`) &&
-				strings.contains(entry.outbound[1], `"type":"speech.ready"`), "queue final before readiness")
+			testing.expect(t, strings.contains(entry.outbound[0].wire, `"type":"transcript.final"`) &&
+				strings.contains(entry.outbound[1].wire, `"type":"speech.ready"`), "queue final before readiness")
 		}
 	}
 }
@@ -146,7 +146,7 @@ voice_bridge_tts_turn_end_follows_existing_segment_markers :: proc(t: ^testing.T
 	entry := Bridge_Voice_Attachment{id = "call", tts_command = c.Voice_Test_Command{}}
 	defer {
 		bridge_voice_tts_destroy(&entry)
-		clear_voice_queue(&entry.outbound)
+		clear_voice_outbound(&entry)
 		delete(entry.outbound)
 	}
 	// A finalized code-only reply has no synth job but must unlock the
@@ -155,9 +155,9 @@ voice_bridge_tts_turn_end_follows_existing_segment_markers :: proc(t: ^testing.T
 	bridge_voice_tts_poll(&entry)
 	bridge_voice_tts_poll(&entry)
 	if !testing.expect_value(t, len(entry.outbound), 1) do return
-	testing.expect(t, strings.contains(entry.outbound[0], `"type":"tts.turn.end"`) &&
-		strings.contains(entry.outbound[0], `"turn_id":"quiet"`) &&
-		!strings.contains(entry.outbound[0], "private.call"), entry.outbound[0])
+	testing.expect(t, strings.contains(entry.outbound[0].wire, `"type":"tts.turn.end"`) &&
+		strings.contains(entry.outbound[0].wire, `"turn_id":"quiet"`) &&
+		!strings.contains(entry.outbound[0].wire, "private.call"), entry.outbound[0].wire)
 }
 
 @(test)
@@ -166,7 +166,7 @@ voice_bridge_playback_transport_failure_emits_a_tts_error_and_finishes_the_turn 
 		turn_final = true, tts_command = c.Voice_Test_Command{provider_id = "vp_tts_fixture"}}
 	defer {
 		bridge_voice_tts_destroy(&entry)
-		clear_voice_queue(&entry.outbound)
+		clear_voice_outbound(&entry)
 		delete(entry.outbound)
 	}
 	// Model a completed synthesis job whose HTTP connection failed before audio
@@ -184,10 +184,10 @@ voice_bridge_playback_transport_failure_emits_a_tts_error_and_finishes_the_turn 
 	bridge_voice_tts_poll(&entry)
 
 	if !testing.expect_value(t, len(entry.outbound), 2) do return
-	testing.expect(t, strings.contains(entry.outbound[0], `"type":"error"`) &&
-		strings.contains(entry.outbound[0], `"error":"voice_tts_connection_failed"`) &&
-		!strings.contains(entry.outbound[0], "connect failed"))
-	testing.expect(t, strings.contains(entry.outbound[1], `"type":"tts.turn.end"`))
+	testing.expect(t, strings.contains(entry.outbound[0].wire, `"type":"error"`) &&
+		strings.contains(entry.outbound[0].wire, `"error":"voice_tts_connection_failed"`) &&
+		!strings.contains(entry.outbound[0].wire, "connect failed"))
+	testing.expect(t, strings.contains(entry.outbound[1].wire, `"type":"tts.turn.end"`))
 }
 
 @(test)
@@ -204,7 +204,7 @@ voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^t
 		delete(entry.language.locked)
 		delete(entry.utterance)
 		delete(entry.pcm_or_ogg)
-		clear_voice_queue(&entry.outbound)
+		clear_voice_outbound(&entry)
 		delete(entry.outbound)
 	}
 
@@ -234,9 +234,9 @@ voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^t
 	fake.stop(&detected)
 	bridge_voice_snapshot_poll(&entry)
 	if !testing.expect_value(t, len(entry.outbound), 2) do return
-	testing.expect(t, strings.contains(entry.outbound[1], "first preview") &&
-		strings.contains(entry.outbound[1], `"type":"transcript.partial"`) &&
-		strings.contains(entry.outbound[1], `"stage":"snapshot"`))
+	testing.expect(t, strings.contains(entry.outbound[1].wire, "first preview") &&
+		strings.contains(entry.outbound[1].wire, `"type":"transcript.partial"`) &&
+		strings.contains(entry.outbound[1].wire, `"stage":"snapshot"`))
 	testing.expect(t, strings.contains(detected.request, "verbose_json") && !strings.contains(detected.request, `name="language"`))
 	testing.expect_value(t, entry.language.locked, "hi")
 
@@ -265,7 +265,7 @@ voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^t
 		want := 2 if step.publishes_clear else 1
 		if !testing.expect_value(t, len(entry.outbound)-before, want) do return
 		if step.publishes_clear {
-			wire := entry.outbound[before+1]
+			wire := entry.outbound[before+1].wire
 			testing.expect(t, strings.contains(wire, `"type":"transcript.partial"`) &&
 				strings.contains(wire, `"stage":"snapshot"`) &&
 				strings.contains(wire, `"text":""`), wire)
@@ -307,10 +307,10 @@ voice_bridge_rest_snapshots_lock_auto_and_do_not_replace_the_final :: proc(t: ^t
 	testing.expect(t, strings.contains(preview.request, `name="language"`) && strings.contains(preview.request, "\r\nhi\r\n"))
 	testing.expect(t, strings.contains(final.request, `name="language"`) && strings.contains(final.request, string(full_wav)))
 	if !testing.expect_value(t, len(entry.outbound), 13) do return
-	testing.expect(t, strings.contains(entry.outbound[11], `"type":"transcript.final"`) &&
-		strings.contains(entry.outbound[11], "independent final"))
-	testing.expect(t, strings.contains(entry.outbound[12], `"type":"speech.ready"`))
-	for control in entry.outbound do testing.expect(t, !strings.contains(control, "later preview"))
+	testing.expect(t, strings.contains(entry.outbound[11].wire, `"type":"transcript.final"`) &&
+		strings.contains(entry.outbound[11].wire, "independent final"))
+	testing.expect(t, strings.contains(entry.outbound[12].wire, `"type":"speech.ready"`))
+	for control in entry.outbound do testing.expect(t, !strings.contains(control.wire, "later preview"))
 }
 
 voice_test_pcm :: proc(pcm: []byte, amplitude: i16) {
@@ -350,7 +350,7 @@ voice_bridge_batch_silence_filter_keeps_real_short_answers :: proc(t: ^testing.T
 			delete(entry.utterance)
 			delete(entry.language.locked)
 			delete(entry.pcm_or_ogg)
-			clear_voice_queue(&entry.outbound)
+			clear_voice_outbound(&entry)
 			delete(entry.outbound)
 		}
 		engine: fake.Engine
@@ -381,15 +381,15 @@ voice_bridge_batch_silence_filter_keeps_real_short_answers :: proc(t: ^testing.T
 			continue
 		}
 		if row.want != "" {
-			testing.expect(t, strings.contains(entry.outbound[1], `"type":"transcript.final"`) &&
-				strings.contains(entry.outbound[1], row.want))
+			testing.expect(t, strings.contains(entry.outbound[1].wire, `"type":"transcript.final"`) &&
+				strings.contains(entry.outbound[1].wire, row.want))
 		}
 		if row.code != "" {
-			testing.expect(t, strings.contains(entry.outbound[1], `"type":"error"`) &&
-				strings.contains(entry.outbound[1], row.code))
+			testing.expect(t, strings.contains(entry.outbound[1].wire, `"type":"error"`) &&
+				strings.contains(entry.outbound[1].wire, row.code))
 		}
-		testing.expect(t, strings.contains(entry.outbound[expected-1], `"type":"speech.ready"`))
-		testing.expect(t, strings.contains(entry.outbound[expected-1], "voice_stt_failed") == (row.code != ""))
+		testing.expect(t, strings.contains(entry.outbound[expected-1].wire, `"type":"speech.ready"`))
+		testing.expect(t, strings.contains(entry.outbound[expected-1].wire, "voice_stt_failed") == (row.code != ""))
 	}
 }
 
@@ -400,7 +400,7 @@ voice_bridge_debug_filter_is_opt_in_and_captures_fully_removed_code :: proc(t: ^
 		entry := Bridge_Voice_Attachment{debug_report = enabled, tts_command = c.Voice_Test_Command{}}
 		defer {
 			bridge_voice_tts_destroy(&entry)
-			for raw in entry.outbound do delete(raw)
+			clear_voice_outbound(&entry)
 			delete(entry.outbound)
 		}
 		text := "\x60\x60\x60odin\nprivate.call()\n\x60\x60\x60"
@@ -408,7 +408,8 @@ voice_bridge_debug_filter_is_opt_in_and_captures_fully_removed_code :: proc(t: ^
 		if !testing.expect_value(t, len(entry.outbound), 2 if enabled else 0) do return
 		testing.expect_value(t, len(entry.groups), 0)
 		if !enabled do continue
-		for raw, i in entry.outbound {
+		for frame, i in entry.outbound {
+			raw := frame.wire
 			frame: c.Voice_Live_Frame
 			if !testing.expect(t, json.unmarshal_string(raw, &frame, allocator = context.temp_allocator) == nil) do return
 			control, ok := frame.control.?
@@ -431,7 +432,7 @@ voice_bridge_debug_batch_reports_provider_timing_and_filtered_hypothesis :: proc
 		bridge_voice_file_destroy(&entry.file_stt)
 		delete(entry.utterance)
 		delete(entry.pcm_or_ogg)
-		clear_voice_queue(&entry.outbound)
+		clear_voice_outbound(&entry)
 		delete(entry.outbound)
 	}
 	engine: fake.Engine
@@ -453,7 +454,8 @@ voice_bridge_debug_batch_reports_provider_timing_and_filtered_hypothesis :: proc
 	stages := [?]string{"batch_start", "batch_first_byte", "batch_end", "batch_result_filtered"}
 	next_stage := 0
 	first_ms: f64
-	for raw in entry.outbound {
+	for frame in entry.outbound {
+		raw := frame.wire
 		frame: c.Voice_Live_Frame
 		if !testing.expect(t, json.unmarshal_string(raw, &frame, allocator = context.temp_allocator) == nil) do return
 		control, ok := frame.control.?
@@ -472,4 +474,209 @@ voice_bridge_debug_batch_reports_provider_timing_and_filtered_hypothesis :: proc
 		next_stage += 1
 	}
 	testing.expect_value(t, next_stage, len(stages))
+}
+
+@(test)
+voice_bridge_tts_turn_end_waits_for_outbound_capacity :: proc(t: ^testing.T) {
+	entry := Bridge_Voice_Attachment{id = "call", turn = strings.clone("reply"), turn_seq = 1, turn_final = true}
+	defer {
+		bridge_voice_tts_destroy(&entry)
+		clear_voice_outbound(&entry)
+		delete(entry.outbound)
+	}
+	// The final audio/segment can consume the last bytes in the outbox.
+	// Model that stage before letting the runtime writer drain it.
+	filled := strings.repeat("x", BRIDGE_VOICE_QUEUE_CAP)
+	append(&entry.outbound, Bridge_Voice_Outbound{wire = filled})
+	entry.out_bytes = len(filled)
+	bridge_voice_tts_poll(&entry)
+	if !testing.expect(t, entry.turn_final && !sync.atomic_load(&entry.stop),
+		"congestion must defer the end marker, not close the attachment") { return }
+	testing.expect_value(t, entry.out_bytes, BRIDGE_VOICE_QUEUE_CAP)
+
+	clear_voice_outbound(&entry)
+	bridge_voice_tts_poll(&entry)
+	bridge_voice_tts_poll(&entry)
+	if !testing.expect_value(t, len(entry.outbound), 1) do return
+	testing.expect(t, !entry.turn_final && strings.contains(entry.outbound[0].wire, `"type":"tts.turn.end"`))
+}
+
+// Queue full PCM frames followed by a shorter valid frame to approach
+// the exact cap without substituting fake queue entries.
+voice_bridge_test_fill_pcm :: proc(entry: ^Bridge_Voice_Attachment, limit: int) -> int {
+	pcm := strings.repeat("AAAA", 1365, context.temp_allocator)
+	audio := c.Voice_Live_Frame{stream = "down", turn_id = "reply", turn_seq = 1,
+		data_b64 = strings.concatenate({pcm, "AA=="}, context.temp_allocator)}
+	wire_bytes := len(bridge_voice_encode(entry, audio))
+	if wire_bytes <= 0 do return 0
+	count := 0
+	for wire_bytes <= limit-entry.out_bytes && bridge_voice_emit(entry, audio) do count += 1
+	tail := (limit-entry.out_bytes-(wire_bytes-len(audio.data_b64)))/4*4
+	if tail > 0 && tail < len(audio.data_b64) {
+		audio.data_b64 = audio.data_b64[:tail]
+		if bridge_voice_emit(entry, audio) do count += 1
+	}
+	return count
+}
+
+@(test)
+voice_bridge_combined_stt_completion_survives_queued_tts :: proc(t: ^testing.T) {
+	sync.mutex_guard(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	transcript := strings.repeat("spoken words ", 310, context.temp_allocator)
+	body := fmt.tprintf(`{{"text":"%s"}}`, transcript)
+	engine: fake.Engine
+	if !testing.expect(t, fake.start(&engine, body)) do return
+	defer fake.destroy(&engine)
+	entry := Bridge_Voice_Attachment{id = "combined", codec = "pcm16",
+		stt_command = c.Voice_Test_Command{config = {protocol = "openai-transcriptions", model = "fixture",
+			base_path = "/v1", connect_timeout_ms = 1500, request_timeout_ms = 3000,
+			location = {kind = "bridge", bridge_id = bridge_config.daemon_id, scheme = "http", host = "127.0.0.1", port = engine.port}}},
+		tts_command = c.Voice_Test_Command{}}
+	defer {
+		bridge_voice_file_destroy(&entry.file_stt)
+		delete(entry.utterance)
+		delete(entry.language.locked)
+		delete(entry.pcm_or_ogg)
+		clear_voice_outbound(&entry)
+		delete(entry.outbound)
+	}
+	entry.language.pinned = "en"
+	bridge_voice_stt_start(&entry, "utt")
+	resize(&entry.pcm_or_ogg, BRIDGE_VOICE_PCM_BYTES_PER_SECOND/2)
+	voice_test_pcm(entry.pcm_or_ogg[:], 700)
+	testing.expect(t, bridge_voice_control(&entry, {type = "tts.segment", turn_id = "reply", turn_seq = 1}))
+	audio_count := voice_bridge_test_fill_pcm(&entry, BRIDGE_VOICE_QUEUE_CAP)
+	meter_wire := bridge_voice_encode(&entry, {control = c.Voice_Live_Control{type = "meter.stt"}})
+	if !testing.expect(t, audio_count > 0 && len(meter_wire) > BRIDGE_VOICE_QUEUE_CAP-entry.out_bytes) do return
+	bridge_voice_stt_finish(&entry)
+	if !testing.expect(t, entry.file_stt != nil) do return
+	thread.join(entry.file_stt.worker)
+	fake.stop(&engine)
+	testing.expect(t, strings.has_prefix(engine.request, "POST /v1/audio/transcriptions "),
+		"a real non-silent request must reach the fixture")
+	bridge_voice_stt_poll(&entry)
+	if !testing.expect(t, !sync.atomic_load(&entry.stop), "queued PCM must not end the combined attachment") do return
+	testing.expect(t, entry.file_stt == nil && entry.utterance == "" && entry.out_bytes <= BRIDGE_VOICE_QUEUE_CAP)
+	frames: [dynamic]string
+	defer {
+		for raw in frames do delete(raw)
+		delete(frames)
+	}
+	before := entry.out_bytes
+	for len(entry.outbound) > 0 {
+		budget := BRIDGE_VOICE_DRAIN_BUDGET
+		start := entry.out_bytes
+		bridge_voice_take_outbound_locked(&entry, &frames, &budget)
+		if !testing.expect(t, entry.out_bytes < start) do return
+	}
+	total := 0
+	for raw in frames do total += len(raw)
+	testing.expect_value(t, total, before)
+	testing.expect_value(t, entry.out_bytes, 0)
+	last := len(frames)-1
+	if !testing.expect(t, last >= 2) do return
+	testing.expect(t, strings.contains(frames[0], `"type":"tts.segment"`))
+	if !testing.expect(t, last >= 3) do return
+	testing.expect(t, strings.contains(frames[last-2], `"type":"meter.stt"`))
+	testing.expect(t, strings.contains(frames[last-1], `"type":"transcript.final"`) &&
+		strings.contains(frames[last-1], strings.trim_space(transcript)))
+	testing.expect(t, strings.contains(frames[last], `"type":"speech.ready"`) &&
+		!strings.contains(frames[last], "voice_stt_failed"))
+	testing.expect(t, len(frames)-4 < audio_count, "room was recovered from PCM")
+}
+
+@(test)
+voice_bridge_tts_meter_retries_one_wire_frame_until_space_or_cancel :: proc(t: ^testing.T) {
+	for cancelled in ([]bool{false, true}) {
+		entry := Bridge_Voice_Attachment{id = "meter"}
+		defer {
+			clear_voice_outbound(&entry)
+			delete(entry.outbound)
+		}
+		job := Bridge_Voice_TTS{attachment = &entry}
+		wire := bridge_voice_encode(&entry, {control = c.Voice_Live_Control{type = "meter.tts"}})
+		if !testing.expect(t, strings.contains(wire, `"type":"meter.tts"`)) do return
+		filled := strings.repeat("x", BRIDGE_VOICE_QUEUE_CAP)
+		append(&entry.outbound, Bridge_Voice_Outbound{wire = filled})
+		entry.out_bytes = len(filled)
+
+		retries, temp_calls := 0, 0
+		{
+			// Reject and count any attempted scratch allocation. A blocked
+			// admission should only inspect the existing wire frame.
+			context.temp_allocator = runtime.Allocator{
+				proc(data: rawptr, _: runtime.Allocator_Mode, _, _: int, _: rawptr, _: int,
+					_ := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+					(^int)(data)^ += 1
+					return nil, .Out_Of_Memory
+				}, &temp_calls,
+			}
+			for _ in 0..<256 {
+				if bridge_voice_tts_try_meter(&job, wire) == .Retry do retries += 1
+			}
+		}
+		testing.expect_value(t, retries, 256)
+		testing.expect_value(t, temp_calls, 0)
+		testing.expect_value(t, entry.out_bytes, BRIDGE_VOICE_QUEUE_CAP)
+		testing.expect_value(t, len(entry.outbound), 1)
+
+		if cancelled {
+			speech.cancel(&job.cancel)
+			testing.expect_value(t, bridge_voice_tts_try_meter(&job, wire), Bridge_Voice_TTS_Meter_Result.Stopped)
+		}
+		clear_voice_outbound(&entry)
+		if cancelled {
+			testing.expect_value(t, bridge_voice_tts_try_meter(&job, wire), Bridge_Voice_TTS_Meter_Result.Stopped)
+			testing.expect_value(t, len(entry.outbound), 0)
+			testing.expect_value(t, entry.out_bytes, 0)
+		} else {
+			testing.expect_value(t, bridge_voice_tts_try_meter(&job, wire), Bridge_Voice_TTS_Meter_Result.Admitted)
+			if !testing.expect_value(t, len(entry.outbound), 1) do return
+			testing.expect_value(t, entry.outbound[0].wire, wire)
+			testing.expect_value(t, entry.out_bytes, len(wire))
+		}
+	}
+}
+
+@(test)
+voice_bridge_tts_error_survives_outbox_pressure_once :: proc(t: ^testing.T) {
+	entry := Bridge_Voice_Attachment{id = "call", turn = strings.clone("reply"), turn_seq = 1, turn_final = true}
+	defer {
+		bridge_voice_tts_destroy(&entry)
+		clear_voice_outbound(&entry)
+		delete(entry.outbound)
+	}
+	job := new(Bridge_Voice_TTS)
+	job.started, job.done = true, true
+	job.turn, job.turn_seq, job.segment_id, job.text = strings.clone("reply"), 1, strings.clone("segment"), strings.clone("spoken reply")
+	job.error = speech.Speech_Error(strings.clone("connect failed", runtime.heap_allocator()))
+	job.worker = thread.create_and_start_with_data(nil, proc(_: rawptr) {})
+	if !testing.expect(t, job.worker != nil) {
+		bridge_voice_tts_free_job(job)
+		return
+	}
+	entry.jobs[0] = job
+	_ = voice_bridge_test_fill_pcm(&entry, BRIDGE_VOICE_QUEUE_CAP)
+	bridge_voice_tts_poll(&entry)
+	if !testing.expect(t, entry.jobs[0] == job && !sync.atomic_load(&entry.stop)) do return
+
+	// Release just enough room for the error, not the segment completion.
+	// More than one attachment poll must not emit the error again.
+	clear_voice_outbound(&entry)
+	error_wire := bridge_voice_encode(&entry, {control = c.Voice_Live_Control{type = "error", error = "voice_tts_connection_failed"}})
+	_ = voice_bridge_test_fill_pcm(&entry, BRIDGE_VOICE_QUEUE_CAP-len(error_wire))
+	bridge_voice_tts_poll(&entry)
+	bridge_voice_tts_poll(&entry)
+	if !testing.expect(t, entry.jobs[0] == job && !sync.atomic_load(&entry.stop)) do return
+	errors := 0
+	for frame in entry.outbound do if frame.wire == error_wire do errors += 1
+	testing.expect_value(t, errors, 1)
+
+	clear_voice_outbound(&entry)
+	bridge_voice_tts_poll(&entry)
+	bridge_voice_tts_poll(&entry)
+	if !testing.expect_value(t, len(entry.outbound), 2) do return
+	testing.expect(t, strings.contains(entry.outbound[0].wire, `"type":"tts.segment.end"`))
+	testing.expect(t, strings.contains(entry.outbound[1].wire, `"type":"tts.turn.end"`))
 }

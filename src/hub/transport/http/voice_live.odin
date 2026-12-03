@@ -28,6 +28,14 @@ import budget "odin_test:lib/budget"
 
 VOICE_RELAY_CAP :: 128 * 1024
 VOICE_RELAY_POLL :: 50 * time.Millisecond
+VOICE_RELAY_BUSY_POLL :: 2 * time.Millisecond
+VOICE_RELAY_BATCH :: 8
+
+Voice_Live_Importance :: enum { Required, Audio, Optional }
+Voice_Live_Queued :: struct {
+	raw: string,
+	importance: Voice_Live_Importance,
+}
 
 Voice_Live_Hub :: struct {
 	calls: voice.Call_Registry,
@@ -39,9 +47,9 @@ Voice_Live_Hub :: struct {
 Voice_Live_Socket :: struct {
 	stt_bridge, tts_bridge: string,
 	stt_generation, tts_generation: int,
-	inbox: [dynamic]string,
+	inbox: [dynamic]Voice_Live_Queued,
 	bytes: int,
-	failed, debug_report: bool,
+	failed, debug_report, overload_logged: bool,
 	allocator: mem.Allocator,
 }
 
@@ -195,16 +203,56 @@ voice_live_from_bridge :: proc(h: ^Voice_Handlers, bridge_id: string, generation
 	tts := bridge_id == conn.tts_bridge && generation == conn.tts_generation
 	if !voice_live_bridge_role(frame, stt, tts) do return
 	if conn.failed do return
-	if control, ok := frame.control.?; ok && (control.type == "debug.stt" || control.type == "debug.tts") {
-		// Admit diagnostics only while most of the ordinary relay queue is free.
-		if !conn.debug_report || len(text) + conn.bytes > VOICE_RELAY_CAP / 4 do return
+	importance := Voice_Live_Importance.Required
+	if frame.stream == "down" {
+		importance = .Audio
+	} else if control, ok := frame.control.?; ok {
+		switch control.type {
+		case "debug.stt", "debug.tts":
+			// Diagnostics have their own, lower admission ceiling.
+			if !conn.debug_report || len(text) + conn.bytes > VOICE_RELAY_CAP / 4 do return
+			importance = .Optional
+		case "transcript.partial":
+			importance = .Optional
+		}
 	}
 	if len(text) > VOICE_RELAY_CAP-conn.bytes {
-		conn.failed = true
-		return
+		// Keep draining the shared bridge socket; blocking it on one slow
+		// browser would also stall commands and other calls. Keep required
+		// controls in FIFO order, reclaiming diagnostics before PCM.
+		if importance == .Optional do return
+		if !conn.overload_logged {
+			conn.overload_logged = true
+			fmt.eprintfln("hub voice: session=%q stage=browser_relay queued_bytes=%d incoming_bytes=%d",
+				frame.session_id, conn.bytes, len(text))
+		}
+		voice_live_reclaim(conn, len(text), .Optional)
+		if importance == .Required do voice_live_reclaim(conn, len(text), .Audio)
+		if len(text) > VOICE_RELAY_CAP-conn.bytes {
+			// PCM frames are independent. The browser gets consecutive
+			// sequence numbers for what was actually sent. Never silently
+			// discard a required control if those alone exhaust the cap.
+			if importance == .Required {
+				fmt.eprintfln("hub voice: session=%q stage=browser_relay reason=required_control_overflow", frame.session_id)
+				conn.failed = true
+			}
+			return
+		}
 	}
-	append(&conn.inbox, strings.clone(text, conn.allocator))
+	append(&conn.inbox, Voice_Live_Queued{strings.clone(text, conn.allocator), importance})
 	conn.bytes += len(text)
+}
+
+// Caller holds h.live.mutex. Trim the newest expendable records first so
+// already queued playback can continue from its oldest retained samples.
+voice_live_reclaim :: proc(conn: ^Voice_Live_Socket, incoming: int, target: Voice_Live_Importance) {
+	for i := len(conn.inbox)-1; i >= 0 && incoming > VOICE_RELAY_CAP-conn.bytes; i -= 1 {
+		if conn.inbox[i].importance != target do continue
+		raw := conn.inbox[i].raw
+		conn.bytes -= len(raw)
+		ordered_remove(&conn.inbox, i)
+		delete(raw, conn.allocator)
+	}
 }
 
 // Socket generation identifies the sender. Validate that sender's role before
@@ -232,7 +280,7 @@ voice_live_dequeue :: proc(h: ^Voice_Handlers, conn: ^Voice_Live_Socket, allocat
 	sync.mutex_guard(&h.live.mutex)
 	if conn.failed do return "", false
 	if len(conn.inbox) == 0 do return "", true
-	first := conn.inbox[0]
+	first := conn.inbox[0].raw
 	out = strings.clone(first, allocator)
 	conn.bytes -= len(first)
 	ordered_remove(&conn.inbox, 0)
@@ -420,14 +468,14 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 		delete(io.pending_utterance, io.allocator)
 		delete(io.rejected_utterance, io.allocator)
 	}
-	conn.inbox = make([dynamic]string, conn.allocator)
+	conn.inbox = make([dynamic]Voice_Live_Queued, conn.allocator)
 	sync.mutex_lock(&h.live.mutex)
 	h.live.sockets[wire] = &conn
 	sync.mutex_unlock(&h.live.mutex)
 	defer {
 		sync.mutex_lock(&h.live.mutex)
 		delete_key(&h.live.sockets, wire)
-		for frame in conn.inbox do delete(frame, conn.allocator)
+		for frame in conn.inbox do delete(frame.raw, conn.allocator)
 		delete(conn.inbox)
 		sync.mutex_unlock(&h.live.mutex)
 	}
@@ -548,7 +596,8 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 			if !voice_live_json(socket, c.Voice_Live_Control{type = "ping"}) do return
 			next_ping = time.time_add(now, voice.CALL_HEARTBEAT)
 		}
-		for _ in 0..<8 {
+		drained := 0
+		for ; drained < VOICE_RELAY_BATCH; drained += 1 {
 			raw, ok := voice_live_dequeue(h, &conn, context.temp_allocator)
 			if !ok { voice_live_error(socket, "voice_backpressure"); return }
 			if raw == "" do break
@@ -559,7 +608,11 @@ voice_call_relay :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, call: voice.C
 			}
 			if !voice_live_down(h, call, socket, &io, raw, now) do return
 		}
-		body, received, reason := bridge_ws_read_frame(&reader, VOICE_RELAY_POLL)
+		// A full batch can leave another bridge burst queued. Give browser
+		// input a chance between batches (notably barge-in), without the
+		// idle 50 ms read stalling a busy downlink.
+		poll := VOICE_RELAY_BUSY_POLL if drained == VOICE_RELAY_BATCH else VOICE_RELAY_POLL
+		body, received, reason := bridge_ws_read_frame(&reader, poll)
 		if !received {
 			if reason == .Read_Deadline do continue
 			return

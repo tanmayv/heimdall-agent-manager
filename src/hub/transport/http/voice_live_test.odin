@@ -581,7 +581,7 @@ voice_http_debug_relay_requires_opt_in_and_matching_bridge_role :: proc(t: ^test
 		allocator = context.allocator}
 	h.live.sockets["wire"] = &conn
 	defer {
-		for raw in conn.inbox do delete(raw)
+		for frame in conn.inbox do delete(frame.raw)
 		delete(conn.inbox)
 	}
 	trace := `{"type":"voice_data","session_id":"wire","control":{"type":"debug.tts","stage":"filter_before","text":"private reply"}}`
@@ -593,9 +593,92 @@ voice_http_debug_relay_requires_opt_in_and_matching_bridge_role :: proc(t: ^test
 	testing.expect_value(t, len(conn.inbox), 0)
 	voice_live_from_bridge(&h, "tts", 2, trace)
 	if !testing.expect_value(t, len(conn.inbox), 1) do return
-	testing.expect_value(t, conn.inbox[0], trace)
+	testing.expect_value(t, conn.inbox[0].raw, trace)
 	conn.bytes = VOICE_RELAY_CAP / 4
 	voice_live_from_bridge(&h, "tts", 2, trace)
 	testing.expect_value(t, len(conn.inbox), 1)
 	testing.expect(t, !conn.failed, "diagnostic overflow must not end the call")
+}
+
+voice_http_test_audio_frame :: proc(turn := "turn", turn_seq := u64(5)) -> string {
+	// One full 4 KiB PCM frame, encoded the same way as the bridge wire frame.
+	pcm := strings.repeat("AAAA", 1365, context.temp_allocator)
+	return fmt.tprintf(`{{"type":"voice_data","session_id":"wire","stream":"down","turn_id":"%s","turn_seq":%d,"data_b64":"%sAA=="}}`, turn, turn_seq, pcm)
+}
+
+@(test)
+voice_http_tts_congestion_preserves_controls_and_call :: proc(t: ^testing.T) {
+	h: Voice_Handlers
+	h.live.sockets = make(map[string]^Voice_Live_Socket)
+	defer delete(h.live.sockets)
+	conn := Voice_Live_Socket{stt_bridge = "stt", tts_bridge = "tts", stt_generation = 1, tts_generation = 2,
+		allocator = context.allocator}
+	h.live.sockets["wire"] = &conn
+	defer {
+		for frame in conn.inbox do delete(frame.raw)
+		delete(conn.inbox)
+	}
+	segment := `{"type":"voice_data","session_id":"wire","control":{"type":"tts.segment","turn_id":"turn","turn_seq":5}}`
+	transcript := strings.repeat("x", 4096, context.temp_allocator)
+	final := fmt.tprintf(`{{"type":"voice_data","session_id":"wire","control":{{"type":"transcript.final","text":"%s","utterance_id":"utt"}}}}`, transcript)
+	ready := `{"type":"voice_data","session_id":"wire","control":{"type":"speech.ready","utterance_id":"utt"}}`
+	end := `{"type":"voice_data","session_id":"wire","control":{"type":"tts.turn.end","turn_id":"turn","turn_seq":5}}`
+	audio := voice_http_test_audio_frame()
+	voice_live_from_bridge(&h, "tts", 2, segment)
+	for _ in 0..<64 do voice_live_from_bridge(&h, "tts", 2, audio)
+	voice_live_from_bridge(&h, "stt", 1, final)
+	voice_live_from_bridge(&h, "stt", 1, ready)
+	voice_live_from_bridge(&h, "tts", 2, end)
+	testing.expect(t, conn.bytes <= VOICE_RELAY_CAP, "stalled browser must not grow the queue")
+	if !testing.expect(t, !conn.failed, "PCM congestion must not fail the call") do return
+
+	expected := [?]string{segment, final, ready, end}
+	control_index, audio_count := 0, 0
+	for {
+		raw, ok := voice_live_dequeue(&h, &conn, context.temp_allocator)
+		if !testing.expect(t, ok) || raw == "" do break
+		if raw == audio {
+			testing.expect_value(t, control_index, 1)
+			audio_count += 1
+		} else {
+			if !testing.expect(t, control_index < len(expected)) do return
+			testing.expect_value(t, raw, expected[control_index])
+			control_index += 1
+		}
+	}
+	testing.expect_value(t, control_index, len(expected))
+	testing.expect_value(t, audio_count, (VOICE_RELAY_CAP-len(segment))/len(audio)-1)
+	testing.expect_value(t, conn.bytes, 0)
+
+	next_turn := voice_http_test_audio_frame("next", 6)
+	voice_live_from_bridge(&h, "tts", 2, next_turn)
+	raw, ok := voice_live_dequeue(&h, &conn, context.temp_allocator)
+	testing.expect(t, ok && raw == next_turn, "same call relays the next turn after the stall clears")
+}
+
+@(test)
+voice_http_tts_multimegabyte_bursts_stay_lossless_when_drained :: proc(t: ^testing.T) {
+	h: Voice_Handlers
+	h.live.sockets = make(map[string]^Voice_Live_Socket)
+	defer delete(h.live.sockets)
+	conn := Voice_Live_Socket{tts_bridge = "tts", tts_generation = 2, allocator = context.allocator}
+	h.live.sockets["wire"] = &conn
+	defer {
+		for frame in conn.inbox do delete(frame.raw)
+		delete(conn.inbox)
+	}
+	audio := voice_http_test_audio_frame()
+	// A 64 KiB bridge write budget fits eleven of these wire records.
+	// Two coalesced bursts fit the 128 KiB Hub cap. Repeat for >4 MiB
+	// of PCM and prove admission/dequeue does not accumulate byte debt.
+	for _ in 0..<50 {
+		for _ in 0..<22 do voice_live_from_bridge(&h, "tts", 2, audio)
+		if !testing.expect_value(t, conn.bytes, 22*len(audio)) do return
+		for _ in 0..<22 {
+			raw, ok := voice_live_dequeue(&h, &conn, context.temp_allocator)
+			if !testing.expect(t, ok && raw == audio, "full browser drain must receive every audio frame") do return
+		}
+		if !testing.expect_value(t, conn.bytes, 0) do return
+	}
+	testing.expect(t, !conn.failed && !conn.overload_logged)
 }

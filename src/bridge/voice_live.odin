@@ -25,11 +25,18 @@ BRIDGE_VOICE_TRANSCRIPT_CAP :: 4096
 BRIDGE_VOICE_TTS_CAP :: 512 * 1024
 BRIDGE_VOICE_DRAIN_BUDGET :: 64 * 1024
 
+Bridge_Voice_Outbound_Kind :: enum { Control, Audio, Optional }
+Bridge_Voice_Outbound :: struct {
+	wire: string,
+	kind: Bridge_Voice_Outbound_Kind,
+}
+
 Bridge_Voice_Attachment :: struct {
 	// Fields before the worker marker are shared under bridge_voice_mu,
 	// except stop, which is passed directly to the speech HTTP cancellation hook.
 	id, open: string,
-	inbound, outbound: [dynamic]string,
+	inbound: [dynamic]string,
+	outbound: [dynamic]Bridge_Voice_Outbound,
 	in_bytes, out_bytes: int,
 	debug_wire_seq: [2]int,
 	stop, finished: bool,
@@ -78,7 +85,7 @@ Bridge_Voice_TTS :: struct {
 	text, segment_id, turn, voice: string,
 	turn_seq: u64,
 	audio: [dynamic]byte,
-	done, cancel, started: bool,
+	done, cancel, started, error_reported: bool,
 	debug_start: time.Tick,
 	debug_first: bool,
 	worker: ^thread.Thread,
@@ -127,12 +134,12 @@ bridge_voice_receive :: proc(raw: string, conn: ^ws.Connection = nil) -> bool {
 bridge_voice_stop_locked :: proc(entry: ^Bridge_Voice_Attachment, error: string) {
 	if sync.atomic_load(&entry.stop) do return
 	clear_voice_queue(&entry.inbound)
-	clear_voice_queue(&entry.outbound)
-	entry.in_bytes, entry.out_bytes = 0, 0
+	clear_voice_outbound(entry)
+	entry.in_bytes = 0
 	if error != "" {
 		bridge_voice_log_error(entry.id, nil, "attachment", error, "attachment queue overflow")
 		if notice := bridge_voice_close_json(entry.id, error); notice != "" {
-			append(&entry.outbound, strings.clone(notice))
+			append(&entry.outbound, Bridge_Voice_Outbound{wire = strings.clone(notice)})
 			entry.out_bytes = len(notice)
 		}
 	}
@@ -156,7 +163,7 @@ bridge_voice_disconnected :: proc() {
 	sync.mutex_guard(&bridge_voice_mu)
 	for _, entry in bridge_voice_calls {
 		sync.atomic_store(&entry.stop, true)
-		clear_voice_queue(&entry.outbound)
+		clear_voice_outbound(entry)
 		clear_voice_queue(&entry.inbound)
 		entry.out_bytes, entry.in_bytes = 0, 0
 	}
@@ -165,6 +172,26 @@ bridge_voice_disconnected :: proc() {
 clear_voice_queue :: proc(queue: ^[dynamic]string) {
 	for item in queue^ do delete(item)
 	clear(queue)
+}
+
+clear_voice_outbound :: proc(entry: ^Bridge_Voice_Attachment) {
+	for item in entry.outbound do delete(item.wire)
+	clear(&entry.outbound)
+	entry.out_bytes = 0
+}
+
+// Move FIFO frames to the runtime writer's batch. The caller owns their bytes.
+bridge_voice_take_outbound_locked :: proc(entry: ^Bridge_Voice_Attachment, frames: ^[dynamic]string, budget: ^int) {
+	n := 0
+	for item in entry.outbound {
+		if len(item.wire) > budget^ do break
+		append(frames, item.wire)
+		budget^ -= len(item.wire)
+		entry.out_bytes -= len(item.wire)
+		n += 1
+	}
+	copy(entry.outbound[:], entry.outbound[n:])
+	resize(&entry.outbound, len(entry.outbound)-n)
 }
 
 bridge_voice_drain :: proc(conn: ^ws.Connection) -> bool {
@@ -177,16 +204,7 @@ bridge_voice_drain :: proc(conn: ^ws.Connection) -> bool {
 		finished: [dynamic]^Bridge_Voice_Attachment
 		finished.allocator = context.temp_allocator
 		for _, entry in bridge_voice_calls {
-			n := 0
-			for text in entry.outbound {
-				if len(text) > budget do break
-				append(&frames, text)
-				budget -= len(text)
-				entry.out_bytes -= len(text)
-				n += 1
-			}
-			copy(entry.outbound[:], entry.outbound[n:])
-			resize(&entry.outbound, len(entry.outbound)-n)
+			bridge_voice_take_outbound_locked(entry, &frames, &budget)
 			more = more || len(entry.outbound) != 0
 			if entry.finished && len(entry.outbound) == 0 do append(&finished, entry)
 		}
@@ -216,28 +234,57 @@ bridge_voice_pop :: proc(entry: ^Bridge_Voice_Attachment) -> string {
 	return raw
 }
 
-bridge_voice_emit :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_Frame, debug := false) -> bool {
+bridge_voice_encode :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_Frame) -> string {
 	frame := frame
 	frame.session_id = entry.id
 	if frame.type == "" do frame.type = c.VOICE_DATA
+	bytes, err := json.marshal(frame, allocator = context.temp_allocator)
+	return string(bytes) if err == nil && len(bytes) <= 8192 else ""
+}
+
+bridge_voice_reclaim_locked :: proc(entry: ^Bridge_Voice_Attachment, incoming: int, kind: Bridge_Voice_Outbound_Kind) {
+	for i := len(entry.outbound)-1; i >= 0 && incoming > BRIDGE_VOICE_QUEUE_CAP-entry.out_bytes; i -= 1 {
+		item := entry.outbound[i]
+		if item.kind != kind do continue
+		entry.out_bytes -= len(item.wire)
+		ordered_remove(&entry.outbound, i)
+		delete(item.wire)
+	}
+}
+
+bridge_voice_enqueue_locked :: proc(entry: ^Bridge_Voice_Attachment, wire: string, kind: Bridge_Voice_Outbound_Kind, required := false) -> bool {
+	if wire == "" || sync.atomic_load(&entry.stop) do return false
+	if required {
+		// A combined attachment must be able to publish the STT final and
+		// readiness even if TTS filled the shared queue. Preserve control order.
+		bridge_voice_reclaim_locked(entry, len(wire), .Optional)
+		bridge_voice_reclaim_locked(entry, len(wire), .Audio)
+	}
+	if len(wire) > BRIDGE_VOICE_QUEUE_CAP-entry.out_bytes do return false
+	append(&entry.outbound, Bridge_Voice_Outbound{strings.clone(wire), kind})
+	entry.out_bytes += len(wire)
+	return true
+}
+
+bridge_voice_emit :: proc(entry: ^Bridge_Voice_Attachment, frame: c.Voice_Live_Frame, debug := false) -> bool {
+	frame := frame
 	if debug do sync.mutex_lock(&bridge_voice_mu)
 	defer if debug do sync.mutex_unlock(&bridge_voice_mu)
+	control, _ := frame.control.?
 	if debug {
-		control, _ := frame.control.?
 		role := 0 if control.type == "debug.stt" else 1
 		entry.debug_wire_seq[role] += 1
 		control.debug_seq = entry.debug_wire_seq[role]
 		frame.control = control
 	}
-	bytes, err := json.marshal(frame, allocator = context.temp_allocator)
-	if err != nil || len(bytes) > 8192 do return false
+	wire := bridge_voice_encode(entry, frame)
 	if !debug do sync.mutex_lock(&bridge_voice_mu)
 	defer if !debug do sync.mutex_unlock(&bridge_voice_mu)
-	if sync.atomic_load(&entry.stop) || len(bytes) > BRIDGE_VOICE_QUEUE_CAP-entry.out_bytes do return false
-	if debug && len(bytes) + entry.out_bytes > BRIDGE_VOICE_QUEUE_CAP / 4 do return false
-	append(&entry.outbound, strings.clone(string(bytes)))
-	entry.out_bytes += len(bytes)
-	return true
+	if debug && len(wire) + entry.out_bytes > BRIDGE_VOICE_QUEUE_CAP / 4 do return false
+	kind := Bridge_Voice_Outbound_Kind.Control
+	if frame.stream == "down" do kind = .Audio
+	if debug || control.type == "transcript.partial" do kind = .Optional
+	return bridge_voice_enqueue_locked(entry, wire, kind)
 }
 
 bridge_voice_control :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_Live_Control) -> bool {
@@ -283,7 +330,7 @@ bridge_voice_log_error :: proc(session_id: string, command: Maybe(c.Voice_Test_C
 		session_id, stage, cmd.provider_id, cmd.config.protocol, code, http_status, detail)
 }
 
-bridge_voice_tts_error :: proc(entry: ^Bridge_Voice_Attachment, detail: string) {
+bridge_voice_tts_error :: proc(entry: ^Bridge_Voice_Attachment, detail: string, retry := false) -> bool {
 	code := "voice_tts_failed"
 	if strings.has_prefix(detail, "voice_tts_") {
 		code = detail
@@ -292,16 +339,22 @@ bridge_voice_tts_error :: proc(entry: ^Bridge_Voice_Attachment, detail: string) 
 	} else if bridge_voice_connection_error(detail) {
 		code = "voice_tts_connection_failed"
 	}
-	bridge_voice_log_error(entry.id, entry.tts_command, "tts", code, detail)
-	_ = bridge_voice_control(entry, {type = "error", error = code})
+	control := c.Voice_Live_Control{type = "error", error = code}
+	// A completed job can defer its error until the PCM drains. Errors
+	// without a retained job instead use the required-control admission.
+	admitted := bridge_voice_control(entry, control) if retry else bridge_voice_required_control(entry, control)
+	if admitted || !retry do bridge_voice_log_error(entry.id, entry.tts_command, "tts", code, detail)
+	return admitted
 }
 
 // Completion controls are not droppable. A client must never see readiness
 // after its final transcript or terminal error failed to enter the queue.
-bridge_voice_required_control :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_Live_Control) {
-	if bridge_voice_control(entry, control) do return
+bridge_voice_required_control :: proc(entry: ^Bridge_Voice_Attachment, control: c.Voice_Live_Control) -> bool {
+	wire := bridge_voice_encode(entry, {control = control})
 	sync.mutex_guard(&bridge_voice_mu)
+	if bridge_voice_enqueue_locked(entry, wire, .Control, required = true) do return true
 	bridge_voice_stop_locked(entry, "voice_backpressure")
+	return false
 }
 
 bridge_voice_connection_error :: proc(detail: string) -> bool {
@@ -464,7 +517,10 @@ bridge_voice_stt_start :: proc(entry: ^Bridge_Voice_Attachment, id: string) {
 	if c.voice_realtime_stt_protocol(command.config.protocol) && !entry.stt.connected {
 		p, err := bridge_voice_provider(command)
 		if err != "" { bridge_voice_stt_error(entry, err); bridge_voice_stt_reset(entry, true); return }
-		_ = bridge_voice_control(entry, {type = "meter.stt"})
+		if !bridge_voice_required_control(entry, {type = "meter.stt"}) {
+			bridge_voice_stt_reset(entry, true)
+			return
+		}
 		if open_err := speech.realtime_open(&entry.stt, p, {language = entry.language.pinned, cancel = &entry.stop}); open_err != "" {
 			bridge_voice_stt_error(entry, string(open_err))
 			bridge_voice_stt_reset(entry, true)
@@ -568,7 +624,15 @@ bridge_voice_file_worker :: proc(data: rawptr) {
 		p.config.connect_timeout_ms = min(p.config.connect_timeout_ms, BRIDGE_VOICE_SNAPSHOT_TIMEOUT_MS)
 		p.config.request_timeout_ms = min(p.config.request_timeout_ms, BRIDGE_VOICE_SNAPSHOT_TIMEOUT_MS)
 	}
-	if sync.atomic_load(&job.cancel) || !bridge_voice_control(entry, {type = "meter.stt"}) do return
+	if sync.atomic_load(&job.cancel) do return
+	meter := c.Voice_Live_Control{type = "meter.stt"}
+	if job.advisory {
+		if !bridge_voice_control(entry, meter) do return
+	} else {
+		// A final is not an expendable preview. Clear space from PCM when
+		// needed so metering cannot silently skip the user's transcription.
+		if !bridge_voice_required_control(entry, meter) do return
+	}
 	first_byte_ms: f64
 	debug_start: time.Tick
 	debug_id: string
@@ -888,7 +952,10 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		sync.mutex_unlock(&job.mu)
 		if ready {
 			if !cancelled {
-				if err != "" do bridge_voice_tts_error(entry, string(err))
+				if err != "" && !job.error_reported {
+					if !bridge_voice_tts_error(entry, string(err), retry = true) do return
+					job.error_reported = true
+				}
 				if job.started && !bridge_voice_control(entry, {type = "tts.segment.end", turn_id = job.turn, turn_seq = job.turn_seq, segment_id = job.segment_id, text = job.text}) do return
 			}
 			thread.join(job.worker)
@@ -918,9 +985,23 @@ bridge_voice_tts_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		entry.jobs[i] = job
 	}
 	if entry.turn_final && entry.jobs[0] == nil && entry.jobs[1] == nil && len(entry.groups) == 0 {
-		entry.turn_final = false
-		bridge_voice_required_control(entry, {type = "tts.turn.end", turn_id = entry.turn, turn_seq = entry.turn_seq})
+		// Like the segment markers, retry on the next poll if the outbound
+		// writer has not drained the last audio yet. Keep the marker ordered.
+		if bridge_voice_control(entry, {type = "tts.turn.end", turn_id = entry.turn, turn_seq = entry.turn_seq}) {
+			entry.turn_final = false
+		}
 	}
+}
+
+Bridge_Voice_TTS_Meter_Result :: enum { Admitted, Retry, Stopped }
+
+// The worker serializes once before its retry loop. Failed admissions do
+// not allocate, and the shared queue owns a copy only on successful admission.
+bridge_voice_tts_try_meter :: proc(job: ^Bridge_Voice_TTS, wire: string) -> Bridge_Voice_TTS_Meter_Result {
+	entry := job.attachment
+	sync.mutex_guard(&bridge_voice_mu)
+	if sync.atomic_load(&job.cancel) || sync.atomic_load(&entry.stop) do return .Stopped
+	return .Admitted if bridge_voice_enqueue_locked(entry, wire, .Control) else .Retry
 }
 
 bridge_voice_tts_worker :: proc(data: rawptr) {
@@ -935,7 +1016,14 @@ bridge_voice_tts_worker :: proc(data: rawptr) {
 	cmd, _ := entry.tts_command.?
 	p, resolve_err := bridge_voice_provider(cmd)
 	if resolve_err != "" { err = speech.Speech_Error(resolve_err); return }
-	if !bridge_voice_control(entry, {type = "meter.tts"}) { err = "voice_backpressure"; return }
+	// Count the request before starting it, but let the runtime writer
+	// drain a full outbox instead of abandoning synthesis for that segment.
+	meter := bridge_voice_encode(entry, {control = c.Voice_Live_Control{type = "meter.tts"}})
+	if meter == "" { err = "voice_tts_failed"; return }
+	for result := bridge_voice_tts_try_meter(job, meter); result != .Admitted; result = bridge_voice_tts_try_meter(job, meter) {
+		if result == .Stopped do return
+		time.sleep(5*time.Millisecond)
+	}
 	if entry.debug_report {
 		job.debug_start = time.tick_now()
 		_ = bridge_voice_debug_control(entry, {type = "debug.tts", stage = "request_start",

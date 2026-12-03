@@ -68,7 +68,7 @@ test_scribe_batch_paths_use_sealed_credentials_and_return_transcripts :: proc(t:
 				delete(entry.language.locked)
 				delete(entry.utterance)
 				delete(entry.pcm_or_ogg)
-				clear_voice_queue(&entry.outbound)
+				clear_voice_outbound(&entry)
 				delete(entry.outbound)
 			}
 			hint = "hi"
@@ -92,9 +92,9 @@ test_scribe_batch_paths_use_sealed_credentials_and_return_transcripts :: proc(t:
 			}
 			expected := "transcript.partial" if path == .Live_Preview else "transcript.final"
 			emitted := false
-			for wire in entry.outbound {
+			for queued in entry.outbound {
 				frame: c.Voice_Live_Frame
-				if !testing.expect(t, json.unmarshal_string(wire, &frame, allocator = context.temp_allocator) == nil) do continue
+				if !testing.expect(t, json.unmarshal_string(queued.wire, &frame, allocator = context.temp_allocator) == nil) do continue
 				if control, has := frame.control.?; has && control.type == expected {
 					emitted = control.text == "नमस्ते" && control.utterance_id == "scribe_utterance"
 				}
