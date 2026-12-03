@@ -88,3 +88,39 @@ An authenticated agent may run `ham-ctl task branch register <task-id>
 already have a clone identity from a bridge report. Registration records a
 pointer with an unknown bucket until the bridge observes the branch. It
 does not run Git or change the workflow state.
+
+## Delivery reads and chain discovery
+
+- `GET /api/v1/task-chains/{chain}/delivery` returns the chain rollup,
+  directory destinations and origin tips, and a page of ticket work
+  refs. A ticket with no refs still has a row. A ticket with many refs
+  can span consecutive pages. Task IDs and creation timestamps support
+  the existing ticket-key projection.
+- `GET /api/v1/tasks/{task}/delivery` returns task state, a page of refs,
+  and up to 200 recent lifecycle checkpoints. WD-3 supplies checkpoints.
+- `GET /api/v1/task-chains?pending=1` and
+  `GET /api/v1/task-chains/{chain}/tasks?pending=1` seek their partial
+  pending indexes. These list endpoints use the existing API page envelope.
+- `GET /api/v1/task-chains?group_by=none|project|pending|active_agents`
+  opts into the grouped read. Use `filter=open,pending,active_agents`
+  and/or `project=id1,id2` to narrow it. `per_group` defaults to five
+  and is capped at 200. Follow a group's cursor by keeping the filters and
+  adding `group={group_key}&cursor={next_cursor}`. The continuation carries
+  the first-page total and label, so it does not recount. Refresh the first
+  page for current totals. The list does not persist sidebar preferences.
+- The grouped active-agent filter uses live/running member lifecycle, not
+  per-turn activity. The sidebar working dot still uses its existing
+  working predicate. Project grouping prefers a project-bearing coordinator
+  conversation and falls back to a project-bearing chain conversation.
+  For a tie in candidate conversations it prefers the newest created row
+  with conversation ID as a stable tie-breaker.
+
+The first grouped page uses one exact owner-index-range aggregate and one
+bounded page statement per non-empty group. A page seeks by explicit
+project first, then by its group dimension. For the ungrouped list the
+fallback priority is pending, active agents, open, then owner order.
+Other indexed predicates in that range are residual checks. Several
+selected projects are read as bounded branches of one UNION ALL statement
+and merged by updated time and chain ID. This costs one seek per selected
+project, not one query per ticket. Reconnect recounts delivery counters
+and separately repairs the chain's indexed grouping attributes.

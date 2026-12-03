@@ -141,3 +141,136 @@ WHEN OLD.status='online' AND NEW.status<>'online' BEGIN
       WHERE s.task_id=task_work_refs.task_id AND (s.bucket=0 OR (s.bucket=1 AND t.state='done'))
     );
 END;
+
+-- Indexed list attributes are projections, not totals or preferences.
+-- A member's per-turn activity is deliberately not part of the lifecycle bit.
+ALTER TABLE task_chains ADD COLUMN work_project_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_chains ADD COLUMN work_live_agents INTEGER NOT NULL DEFAULT 0 CHECK(work_live_agents>=0);
+ALTER TABLE task_chains ADD COLUMN work_pending INTEGER NOT NULL DEFAULT 0 CHECK(work_pending IN (0,1));
+ALTER TABLE task_chains ADD COLUMN work_active_agents INTEGER GENERATED ALWAYS AS (work_live_agents>0) VIRTUAL;
+ALTER TABLE task_chains ADD COLUMN work_open INTEGER GENERATED ALWAYS AS (status='active') VIRTUAL;
+
+CREATE INDEX idx_work_conversation_by_instance ON chat_conversations(owner_user_id,agent_instance_id,created_at DESC,conversation_id DESC,project_id)
+  WHERE project_id<>'';
+CREATE INDEX idx_work_conversation_by_chain ON chat_conversations(owner_user_id,chain_id,created_at DESC,conversation_id DESC,project_id)
+  WHERE project_id<>'';
+CREATE INDEX idx_work_chains_by_coordinator ON task_chains(owner_user_id,coordinator_agent_instance_id);
+CREATE INDEX idx_work_members_by_instance ON task_chain_members(owner_user_id,agent_instance_id,chain_id);
+
+CREATE VIEW work_chain_project AS
+SELECT ch.chain_id,ch.owner_user_id,coalesce(
+  (SELECT project_id FROM chat_conversations
+   WHERE owner_user_id=ch.owner_user_id AND agent_instance_id=ch.coordinator_agent_instance_id
+     AND ch.coordinator_agent_instance_id<>'' AND project_id<>''
+   ORDER BY created_at DESC,conversation_id DESC LIMIT 1),
+  (SELECT project_id FROM chat_conversations
+   WHERE owner_user_id=ch.owner_user_id AND chain_id=ch.chain_id AND project_id<>''
+   ORDER BY created_at DESC,conversation_id DESC LIMIT 1),'') AS project_id
+FROM task_chains ch;
+CREATE VIEW work_chain_live_agents AS
+SELECT ch.chain_id,ch.owner_user_id,
+  (SELECT count(*) FROM task_chain_members m
+   JOIN agent_instances a ON a.agent_instance_id=m.agent_instance_id AND a.owner_user_id=m.owner_user_id
+   WHERE m.chain_id=ch.chain_id AND m.owner_user_id=ch.owner_user_id AND a.runtime_status IN ('running','live')) AS active_count
+FROM task_chains ch;
+
+UPDATE task_chains SET
+  work_project_id=(SELECT project_id FROM work_chain_project p WHERE p.chain_id=task_chains.chain_id),
+  work_live_agents=(SELECT active_count FROM work_chain_live_agents a WHERE a.chain_id=task_chains.chain_id),
+  work_pending=coalesce((SELECT pending_tasks>0 FROM chain_work_rollup r WHERE r.chain_id=task_chains.chain_id),0);
+
+CREATE INDEX idx_work_chain_group_cover ON task_chains(owner_user_id,work_project_id,work_pending,work_active_agents,work_open,chain_id);
+CREATE INDEX idx_work_chain_group_project ON task_chains(owner_user_id,work_project_id,updated_at DESC,chain_id DESC);
+CREATE INDEX idx_work_chain_group_pending ON task_chains(owner_user_id,work_pending,updated_at DESC,chain_id DESC);
+CREATE INDEX idx_work_chain_group_active ON task_chains(owner_user_id,work_active_agents,updated_at DESC,chain_id DESC);
+CREATE INDEX idx_work_chain_group_open ON task_chains(owner_user_id,work_open,updated_at DESC,chain_id DESC);
+
+CREATE TRIGGER wd_group_pending_insert AFTER INSERT ON chain_work_rollup
+WHEN NEW.pending_tasks>0 BEGIN
+  UPDATE task_chains SET work_pending=1 WHERE chain_id=NEW.chain_id AND owner_user_id=NEW.owner_user_id AND work_pending=0;
+END;
+CREATE TRIGGER wd_group_pending_update AFTER UPDATE OF pending_tasks ON chain_work_rollup
+WHEN (NEW.pending_tasks>0)<>(OLD.pending_tasks>0) BEGIN
+  UPDATE task_chains SET work_pending=(NEW.pending_tasks>0)
+  WHERE chain_id=NEW.chain_id AND owner_user_id=NEW.owner_user_id AND work_pending<>(NEW.pending_tasks>0);
+END;
+CREATE TRIGGER wd_group_pending_delete AFTER DELETE ON chain_work_rollup
+WHEN OLD.pending_tasks>0 BEGIN
+  UPDATE task_chains SET work_pending=0 WHERE chain_id=OLD.chain_id AND owner_user_id=OLD.owner_user_id AND work_pending=1;
+END;
+
+CREATE TRIGGER wd_group_chain_insert AFTER INSERT ON task_chains BEGIN
+  UPDATE task_chains SET work_project_id=p.project_id,work_live_agents=a.active_count
+  FROM work_chain_project p JOIN work_chain_live_agents a ON a.chain_id=p.chain_id
+  WHERE task_chains.chain_id=NEW.chain_id AND p.chain_id=NEW.chain_id
+    AND (task_chains.work_project_id<>p.project_id OR task_chains.work_live_agents<>a.active_count);
+END;
+CREATE TRIGGER wd_group_coordinator AFTER UPDATE OF coordinator_agent_instance_id ON task_chains
+WHEN OLD.coordinator_agent_instance_id<>NEW.coordinator_agent_instance_id BEGIN
+  UPDATE task_chains SET work_project_id=p.project_id FROM work_chain_project p
+  WHERE task_chains.chain_id=NEW.chain_id AND p.chain_id=NEW.chain_id AND task_chains.work_project_id<>p.project_id;
+END;
+CREATE TRIGGER wd_group_conversation_insert AFTER INSERT ON chat_conversations
+WHEN NEW.project_id<>'' BEGIN
+  UPDATE task_chains SET work_project_id=p.project_id FROM work_chain_project p
+  WHERE p.chain_id=task_chains.chain_id AND task_chains.owner_user_id=NEW.owner_user_id
+    AND task_chains.chain_id IN (
+      SELECT NEW.chain_id UNION ALL SELECT chain_id FROM task_chains
+      WHERE NEW.agent_instance_id<>'' AND owner_user_id=NEW.owner_user_id AND coordinator_agent_instance_id=NEW.agent_instance_id
+    )
+    AND task_chains.work_project_id<>p.project_id;
+END;
+CREATE TRIGGER wd_group_conversation_delete AFTER DELETE ON chat_conversations
+WHEN OLD.project_id<>'' BEGIN
+  UPDATE task_chains SET work_project_id=p.project_id FROM work_chain_project p
+  WHERE p.chain_id=task_chains.chain_id AND task_chains.owner_user_id=OLD.owner_user_id
+    AND task_chains.chain_id IN (
+      SELECT OLD.chain_id UNION ALL SELECT chain_id FROM task_chains
+      WHERE OLD.agent_instance_id<>'' AND owner_user_id=OLD.owner_user_id AND coordinator_agent_instance_id=OLD.agent_instance_id
+    )
+    AND task_chains.work_project_id<>p.project_id;
+END;
+CREATE TRIGGER wd_group_conversation_update AFTER UPDATE OF project_id,agent_instance_id,chain_id ON chat_conversations
+WHEN (NEW.project_id,NEW.agent_instance_id,NEW.chain_id)<>(OLD.project_id,OLD.agent_instance_id,OLD.chain_id) BEGIN
+  UPDATE task_chains SET work_project_id=p.project_id FROM work_chain_project p
+  WHERE p.chain_id=task_chains.chain_id AND task_chains.owner_user_id=NEW.owner_user_id
+    AND task_chains.chain_id IN (
+      SELECT OLD.chain_id UNION ALL SELECT NEW.chain_id UNION ALL SELECT chain_id FROM task_chains
+      WHERE owner_user_id=NEW.owner_user_id AND coordinator_agent_instance_id<>'' AND coordinator_agent_instance_id IN (OLD.agent_instance_id,NEW.agent_instance_id)
+    )
+    AND task_chains.work_project_id<>p.project_id;
+END;
+
+CREATE TRIGGER wd_group_member_insert AFTER INSERT ON task_chain_members
+WHEN EXISTS(SELECT 1 FROM agent_instances
+ WHERE agent_instance_id=NEW.agent_instance_id AND owner_user_id=NEW.owner_user_id AND runtime_status IN ('running','live')) BEGIN
+  UPDATE task_chains SET work_live_agents=work_live_agents+1
+  WHERE chain_id=NEW.chain_id AND owner_user_id=NEW.owner_user_id;
+END;
+CREATE TRIGGER wd_group_member_delete AFTER DELETE ON task_chain_members
+WHEN EXISTS(SELECT 1 FROM agent_instances
+ WHERE agent_instance_id=OLD.agent_instance_id AND owner_user_id=OLD.owner_user_id AND runtime_status IN ('running','live')) BEGIN
+  UPDATE task_chains SET work_live_agents=work_live_agents-1
+  WHERE chain_id=OLD.chain_id AND owner_user_id=OLD.owner_user_id;
+END;
+CREATE TRIGGER wd_group_agent_lifecycle AFTER UPDATE OF runtime_status ON agent_instances
+WHEN (NEW.runtime_status IN ('running','live'))<>(OLD.runtime_status IN ('running','live')) BEGIN
+  UPDATE task_chains SET work_live_agents=work_live_agents+(CASE WHEN NEW.runtime_status IN ('running','live') THEN 1 ELSE -1 END)
+  WHERE owner_user_id=NEW.owner_user_id AND chain_id IN (
+    SELECT chain_id FROM task_chain_members WHERE owner_user_id=NEW.owner_user_id AND agent_instance_id=NEW.agent_instance_id
+  );
+END;
+CREATE TRIGGER wd_group_agent_insert AFTER INSERT ON agent_instances
+WHEN NEW.runtime_status IN ('running','live') BEGIN
+  UPDATE task_chains SET work_live_agents=work_live_agents+1
+  WHERE owner_user_id=NEW.owner_user_id AND chain_id IN (
+    SELECT chain_id FROM task_chain_members WHERE owner_user_id=NEW.owner_user_id AND agent_instance_id=NEW.agent_instance_id
+  );
+END;
+CREATE TRIGGER wd_group_agent_delete AFTER DELETE ON agent_instances
+WHEN OLD.runtime_status IN ('running','live') BEGIN
+  UPDATE task_chains SET work_live_agents=work_live_agents-1
+  WHERE owner_user_id=OLD.owner_user_id AND chain_id IN (
+    SELECT chain_id FROM task_chain_members WHERE owner_user_id=OLD.owner_user_id AND agent_instance_id=OLD.agent_instance_id
+  );
+END;

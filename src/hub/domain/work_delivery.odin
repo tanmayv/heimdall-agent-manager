@@ -77,11 +77,15 @@ Work_Page_Request :: struct {
 	limit: int,
 	at, id, branch: string,
 	clone_id: i64,
+	total: int,
+	label: string,
 }
 
 Work_Page :: struct {
 	at, id, branch: string,
 	clone_id: i64,
+	total: int,
+	label: string,
 }
 
 Work_Pending_Chain :: struct {
@@ -115,4 +119,9 @@ Work_Group_Query :: struct {
 Work_Group_Row :: struct {
 	group_key, label: string,
 	total: int,
+}
+
+Work_Group_Result :: struct {
+	group: Work_Chain_Group,
+	next: Work_Page,
 }

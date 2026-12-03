@@ -1167,6 +1167,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains/search/relay", rawptr(&graph.bridge_handlers), http.task_chain_search_relay_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*", rawptr(&graph.taskchain_handlers), http.task_chain_detail_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/delivery", rawptr(&graph.taskchain_handlers), http.work_delivery_chain_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/tasks", rawptr(&graph.taskchain_handlers), http.work_delivery_pending_tasks_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/tasks/*/delivery", rawptr(&graph.taskchain_handlers), http.work_delivery_task_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/summary", rawptr(&graph.taskchain_handlers), http.get_task_chain_summary_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/token-usage", rawptr(&graph.taskchain_handlers), http.task_chain_token_usage_handler)

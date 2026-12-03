@@ -212,7 +212,7 @@ Task_Comment_Summary_Wire :: struct {
 }
 
 Task_Detail_Wire :: struct {
-	delivery_bucket: string `json:"delivery_bucket"`,
+	delivery_bucket: string `json:"delivery_bucket,omitempty"`,
     requirements: json.Value `json:"requirements"`,
 	task_id:                string                    `json:"task_id"`,
 	chain_id:               string                    `json:"chain_id"`,
@@ -294,7 +294,7 @@ Task_Chain_Member_Wire :: struct {
 }
 
 Task_Chain_Directory_Wire :: struct {
-	destination_ref: string `json:"destination_ref"`,
+	destination_ref: string `json:"destination_ref,omitempty"`,
 	directory_id: string     `json:"directory_id"`,
 	path:         string     `json:"path"`,
 	bridge_id:    string     `json:"bridge_id"`,
@@ -858,6 +858,10 @@ list_task_chains_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Taskchain_Handlers)(ctx)
 	auth_ctx, ok, auth_resp := require_auth_any(h.auth, req)
 	if !ok do return auth_resp
+	if has_query_key(req.query,"group_by") || has_query_key(req.query,"group") ||
+	   has_query_key(req.query,"filter") || has_query_key(req.query,"project") || has_query_key(req.query,"per_group") {
+		return work_delivery_grouped_chains(h,auth_ctx,req)
+	}
 	if query_bool(req.query,"pending",false) || query_value(req.query,"pending")=="1" do return work_delivery_pending_chains(h, auth_ctx, req)
 	// H9 R4: ?coordinated_by=<instance_id> returns the chains that agent instance
 	// coordinates (single canonical source). An empty value with an instance token

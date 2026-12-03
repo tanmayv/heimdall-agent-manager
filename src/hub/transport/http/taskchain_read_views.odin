@@ -151,7 +151,7 @@ Task_Claim_Summary_Wire :: struct {
 // The listing exposes current claims and a few scalars the board needs, but
 // never lease rows, review history, requirements, merge details or prose.
 Task_List_Summary_Wire :: struct {
-	delivery_bucket: string,
+	delivery_bucket: string `json:"delivery_bucket,omitempty"`,
 	task_id, chain_id, title, state, priority, assignee, publish_state, kind: string,
 	reviewers, depends_on: []string,
 	blocked, unblocks_dependents, requires_user_approval, user_approved: bool,

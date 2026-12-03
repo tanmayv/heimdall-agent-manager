@@ -33,7 +33,7 @@ wd_test_trace :: proc "c"(mask: c.uint, data, p, sql: rawptr) -> c.int {
 	if strings.has_prefix(s,"--") do return 0 // trigger trace, not a separate top-level statement
 	info := (^WD_Trace)(data)
 	info.count+=1
-	info.aggregate=info.aggregate || strings.contains(s,"COUNT(") || strings.contains(s,"GROUP BY")
+	info.aggregate=info.aggregate || (strings.contains(s,"COUNT(") || strings.contains(s,"count(")) || strings.contains(s,"GROUP BY")
 	return 0
 }
 
@@ -200,6 +200,7 @@ test_wd_CX_H6_H7_H8_H12_batch_delta_recount_and_zero_replay_writes :: proc(t: ^t
 		testing.expect(t,!info.aggregate)
 		counts[i]=info.count
 	}
+	testing.expect_value(t,counts[0],6)
 	testing.expect_value(t,counts[0],counts[1])
 	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(100))
 	with_changed_head := wd_work()
@@ -318,4 +319,172 @@ test_wd_offline_preserves_saved_observation_and_reconnect_recovers :: proc(t: ^t
 	wd_apply_ok(t,&f,report)
 	testing.expect_value(t,wd_scalar(&f,"SELECT unknown FROM chain_work_rollup"),i64(0))
 	testing.expect_value(t,wd_scalar(&f,"SELECT reported_at FROM task_work_refs"),before)
+}
+
+wd_seed_groups :: proc(t: ^testing.T, f: ^WD_Fixture, n: int) -> bool {
+	seed := fmt.tprintf(`
+		INSERT OR IGNORE INTO projects(project_id,owner_user_id,name,updated_at)
+		VALUES('proj_a','alice','Alpha',''),('proj_b','alice','Beta',''),('proj_foreign','bob','Secret project','');
+		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d)
+		INSERT OR IGNORE INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at)
+		SELECT printf('group_%%04d',i),'alice','Grouped','','2026-12-01T00:00:00Z' FROM n;
+		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d)
+		INSERT OR IGNORE INTO chat_conversations(conversation_id,owner_user_id,chain_id,project_id,created_at,updated_at)
+		SELECT printf('conv_%%04d',i),'alice',printf('group_%%04d',i),
+		     CASE i%%2 WHEN 0 THEN 'proj_a' ELSE 'proj_b' END,'','' FROM n;
+		INSERT OR IGNORE INTO chat_conversations(conversation_id,owner_user_id,chain_id,project_id,created_at,updated_at)
+		VALUES('conv_foreign','bob','chain_z','proj_foreign','','');
+	`,n,n)
+	return testing.expect(t,exec(&f.conn,seed))
+}
+
+@(test)
+test_wd_CX_H13_group_totals_and_initial_pages_have_G_plus_one_statements :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	query:=domain.Work_Group_Query{mode=.project,open=true}
+	for size in ([?]int{10,1000}) {
+		if !wd_seed_groups(t,&f,size) do return
+		info: WD_Trace
+		wd_trace(f.conn.db,1,wd_test_trace,&info)
+		groups,err:=wd_groups(&f.conn,"alice",query,3)
+		wd_trace(f.conn.db,0,nil,nil)
+		if !testing.expect(t,err.code==.None,err.message) do return
+		testing.expect_value(t,len(groups),3)
+		testing.expect_value(t,info.count,4)
+		for g in groups {
+			switch g.group.group_key {
+			case "project:":
+				testing.expect_value(t,g.group.total,1)
+				testing.expect_value(t,g.group.label,"Unassigned")
+			case "project:proj_a","project:proj_b":
+				testing.expect_value(t,g.group.total,size/2)
+				testing.expect_value(t,len(g.group.items),3)
+			case:
+				testing.expect(t,false,"unexpected or cross-owner group")
+			}
+		}
+	}
+	sql,_:=wd_group_totals_query("alice",query)
+	wd_explain(t,&f,strings.clone_to_cstring(sql,context.temp_allocator),"SEARCH t USING INDEX idx_work_chain_group_cover",true)
+}
+
+@(test)
+test_wd_CX_H14_H14b_group_continuations_seek_once_per_project_and_merge :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	for size in ([?]int{12,1000}) {
+		if !wd_seed_groups(t,&f,size) do return
+		for multi in ([?]bool{false,true}) {
+			q:=domain.Work_Group_Query{mode=.project,open=true}
+			key:="project:proj_a"
+			if multi {
+				q.mode=.none
+				q.projects=[]string{"proj_a","proj_b"}
+				key="all"
+			}
+			page:=domain.Work_Page_Request{limit=3,total=size}
+			first,err:=wd_group_page(&f.conn,"alice",key,q,page)
+			if !testing.expect(t,err.code==.None,err.message) do return
+			if !testing.expect(t,len(first.group.items)==3 && first.next.id!="") do return
+			page.id=first.next.id
+			page.at=first.next.at
+			info: WD_Trace
+			wd_trace(f.conn.db,1,wd_test_trace,&info)
+			next,next_err:=wd_group_page(&f.conn,"alice",key,q,page)
+			wd_trace(f.conn.db,0,nil,nil)
+			if !testing.expect(t,next_err.code==.None,next_err.message) do return
+			testing.expect_value(t,info.count,1)
+			testing.expect_value(t,len(next.group.items),3)
+			before:=first.next.id
+			for item in next.group.items {
+				testing.expect(t,item.chain_id<before)
+				before=item.chain_id
+			}
+			sql,_:=wd_group_page_query("alice",key,q,page)
+			wd_explain(t,&f,strings.clone_to_cstring(sql,context.temp_allocator),"SEARCH t USING INDEX idx_work_chain_group_project",true)
+		}
+	}
+	for test in ([?]struct{q:domain.Work_Group_Query,key,index:string}{
+		{{mode=.pending},"no_pending","idx_work_chain_group_pending"},
+		{{mode=.active_agents},"active_agents","idx_work_chain_group_active"},
+		{{mode=.none,open=true},"all","idx_work_chain_group_open"},
+	}) {
+		sql,_:=wd_group_page_query("alice",test.key,test.q,{limit=3})
+		wd_explain(t,&f,strings.clone_to_cstring(sql,context.temp_allocator),test.index,true)
+	}
+}
+
+@(test)
+test_wd_groups_follow_project_links_and_lifecycle_without_turn_writes :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	if !testing.expect(t,exec(&f.conn,`
+		INSERT INTO agent_instances(agent_instance_id,owner_user_id,agent_id,bridge_id,runtime_status,created_at,updated_at)
+		VALUES('agent_a','alice','agent','bridge_a','starting','','');
+		UPDATE task_chains SET coordinator_agent_instance_id='agent_a' WHERE chain_id='chain_a';
+		INSERT INTO task_chain_members(chain_id,agent_instance_id,owner_user_id,created_at) VALUES('chain_a','agent_a','alice','');
+		INSERT INTO chat_conversations(conversation_id,owner_user_id,agent_instance_id,project_id,created_at,updated_at)
+		VALUES('coordinator_conv','alice','agent_a','proj_a','',''),('foreign_conv','bob','agent_a','proj_foreign','','');
+	`)) { return }
+	groups,err:=wd_groups(&f.conn,"alice",{mode=.project},5)
+	if !testing.expect(t,err.code==.None && len(groups)==1,err.message) do return
+	testing.expect_value(t,groups[0].group.group_key,"project:proj_a")
+	testing.expect(t,exec(&f.conn,"UPDATE agent_instances SET runtime_status='running' WHERE agent_instance_id='agent_a'"))
+	testing.expect_value(t,wd_scalar(&f,"SELECT work_live_agents FROM task_chains WHERE chain_id='chain_a'"),i64(1))
+	testing.expect(t,exec(&f.conn,`
+		CREATE TEMP TABLE wd_projection_writes(value INTEGER);
+		CREATE TEMP TRIGGER wd_projection_probe AFTER UPDATE OF work_live_agents ON task_chains
+		BEGIN INSERT INTO wd_projection_writes VALUES(1); END;
+	`))
+	testing.expect(t,exec(&f.conn,"UPDATE agent_instances SET runtime_status='running',activity_status='working' WHERE agent_instance_id='agent_a'"))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_projection_writes"),i64(0))
+	testing.expect(t,exec(&f.conn,"UPDATE agent_instances SET runtime_status='stopped' WHERE agent_instance_id='agent_a'"))
+	testing.expect_value(t,wd_scalar(&f,"SELECT work_live_agents FROM task_chains WHERE chain_id='chain_a'"),i64(0))
+	testing.expect(t,exec(&f.conn,"UPDATE chat_conversations SET project_id='proj_b' WHERE conversation_id='coordinator_conv'"))
+	groups,err=wd_groups(&f.conn,"alice",{mode=.project},5)
+	if !testing.expect(t,err.code==.None && len(groups)==1,err.message) do return
+	testing.expect_value(t,groups[0].group.group_key,"project:proj_b")
+	testing.expect(t,exec(&f.conn,"UPDATE task_chains SET work_project_id='stale',work_live_agents=1,work_pending=1 WHERE chain_id='chain_a'"))
+	snapshot:=wd_sample()
+	snapshot.kind="full_snapshot"
+	wd_apply_ok(t,&f,snapshot)
+	groups,err=wd_groups(&f.conn,"alice",{mode=.project},5)
+	if !testing.expect(t,err.code==.None && len(groups)==1,err.message) do return
+	testing.expect_value(t,groups[0].group.group_key,"project:proj_b")
+	testing.expect_value(t,wd_scalar(&f,"SELECT work_live_agents+work_pending FROM task_chains WHERE chain_id='chain_a'"),i64(0))
+}
+
+@(test)
+test_wd_upgrade_backfills_chain_group_attributes_and_preserves_directories :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	opened: bool
+	f.conn,opened,_=open(":memory:")
+	if !testing.expect(t,opened) do return
+	defer close(&f.conn)
+	migrated,err:=run_migrations(&f.conn,stop_before="307_work_delivery.sql")
+	if !testing.expect(t,migrated,err.message) do return
+	ok:=exec(&f.conn,`
+		INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at)
+		VALUES('old_chain','owner','Existing','','');
+		INSERT INTO task_chain_directories(directory_id,chain_id,owner_user_id,path,created_at,updated_at)
+		VALUES('old_dir','old_chain','owner','/kept','','');
+		INSERT INTO agent_instances(agent_instance_id,owner_user_id,agent_id,bridge_id,runtime_status,created_at,updated_at)
+		VALUES('old_member','owner','agent','bridge','running','','');
+		INSERT INTO task_chain_members(chain_id,agent_instance_id,owner_user_id,created_at)
+		VALUES('old_chain','old_member','owner','');
+		INSERT INTO chat_conversations(conversation_id,owner_user_id,chain_id,project_id,created_at,updated_at)
+		VALUES('old_conversation','owner','old_chain','old_project','','');
+	`)
+	if !testing.expect(t,ok) do return
+	migrated,err=run_migrations(&f.conn)
+	if !testing.expect(t,migrated,err.message) do return
+	testing.expect_value(t,wd_scalar(&f,"SELECT work_live_agents FROM task_chains WHERE chain_id='old_chain' AND work_project_id='old_project'"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_chain_directories WHERE directory_id='old_dir' AND path='/kept' AND destination_ref=''"),i64(1))
+	migrated,err=run_migrations(&f.conn)
+	testing.expect(t,migrated,err.message)
+	testing.expect_value(t,wd_scalar(&f,"SELECT work_live_agents FROM task_chains WHERE chain_id='old_chain'"),i64(1))
 }

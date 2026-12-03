@@ -9,5 +9,7 @@ Work_Delivery_Repository :: struct {
 	task_delivery: proc(ctx: rawptr, owner, task: string, page: domain.Work_Page_Request) -> (domain.Work_Task_Delivery, domain.Work_Page, domain.Domain_Error),
 	pending_chains: proc(ctx: rawptr, owner: string, page: domain.Work_Page_Request) -> ([]domain.Work_Pending_Chain, domain.Work_Page, domain.Domain_Error),
 	pending_tasks: proc(ctx: rawptr, owner, chain: string, page: domain.Work_Page_Request) -> ([]domain.Work_Read_Task, domain.Work_Page, domain.Domain_Error),
+	groups: proc(ctx: rawptr, owner: string, q: domain.Work_Group_Query, limit: int) -> ([]domain.Work_Group_Result, domain.Domain_Error),
+	group_page: proc(ctx: rawptr, owner, key: string, q: domain.Work_Group_Query, page: domain.Work_Page_Request) -> (domain.Work_Group_Result, domain.Domain_Error),
 	register: proc(ctx: rawptr, owner, bridge, task: string, registration: domain.Work_Registration) -> domain.Domain_Error,
 }

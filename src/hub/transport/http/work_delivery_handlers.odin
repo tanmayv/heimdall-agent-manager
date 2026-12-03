@@ -71,7 +71,7 @@ work_delivery_page :: proc(req: Request, scope: string, default_limit := 50) -> 
 		return {},false
 	}
 	key := cursor.key
-	return {limit=limit,at=key.at,id=key.id,branch=key.branch,clone_id=key.clone_id},true
+	return {limit=limit,at=key.at,id=key.id,branch=key.branch,clone_id=key.clone_id,total=key.total,label=key.label},true
 }
 
 work_delivery_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -118,8 +118,19 @@ work_delivery_pending_chains :: proc(h: ^Taskchain_Handlers,auth: contracts.Auth
 	body,_ := json.marshal(rows,JSON_MARSHAL_OPT,allocator=context.temp_allocator)
 	return respond_list(string(body),contracts.API_Page{limit=page.limit,next_cursor=work_delivery_cursor_encode(scope,next),has_more=next.id!=""},req.request_id,auth_ctx_server_time(req))
 }
-work_delivery_pending_tasks :: proc(h: ^Taskchain_Handlers,auth: contracts.Auth_Context,req: Request) -> Response {
-	chain := path_part(req.path,4)
+work_delivery_pending_tasks_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Taskchain_Handlers)(ctx)
+	auth, ok, refusal := require_auth_any(h.auth,req)
+	if !ok do return refusal
+	chain := query_value(req.query,"chain_id")
+	if (!query_bool(req.query,"pending",false) && query_value(req.query,"pending")!="1") || chain=="" {
+		return respond_error(work_delivery.invalid("pending task listing needs pending=1 and a chain_id"),req.request_id)
+	}
+	return work_delivery_pending_tasks(h,auth,req,chain)
+}
+
+work_delivery_pending_tasks :: proc(h: ^Taskchain_Handlers,auth: contracts.Auth_Context,req: Request,chain_id: string = "") -> Response {
+	chain := chain_id if chain_id!="" else path_part(req.path,4)
 	scope := strings.concatenate({auth.user_id,"/pending_tasks/",chain},context.temp_allocator)
 	page, valid := work_delivery_page(req,scope)
 	if !valid do return respond_error(work_delivery.invalid("invalid pending task cursor"),req.request_id)

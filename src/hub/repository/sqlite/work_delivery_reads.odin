@@ -28,7 +28,8 @@ ORDER BY d.directory_id
 `
 
 WD_REF_COLUMNS :: `
- w.clone_id,w.branch,w.base_sha,w.head_sha,w.effective_bucket,w.cause,w.flags,w.offline,
+ w.clone_id,w.branch,w.base_sha,w.head_sha,w.effective_bucket,CASE WHEN NOT w.offline THEN w.cause END,
+ CASE WHEN w.offline THEN w.flags & 2 ELSE w.flags END,w.offline,
  CASE WHEN w.reported_at>0 THEN strftime('%Y-%m-%dT%H:%M:%SZ',w.reported_at,'unixepoch') END,
  c.bridge_id,coalesce(nullif(b.label,''),c.bridge_id),d.destination_ref,r.provider
 `

@@ -9,7 +9,7 @@ import iface "odin_test:hub/repository/iface"
 new_work_delivery_repository :: proc(conn: ^Conn) -> iface.Work_Delivery_Repository {
 	return {ctx=conn, report=wd_report, register=wd_register,
 		chain_delivery=wd_chain_delivery, task_delivery=wd_task_delivery,
-		pending_chains=wd_pending_chains,pending_tasks=wd_pending_tasks}
+		pending_chains=wd_pending_chains,pending_tasks=wd_pending_tasks,groups=wd_groups,group_page=wd_group_page}
 }
 
 WD_Arg :: union {string, i64}
@@ -115,13 +115,18 @@ WHERE j.value->>'bucket'='needs_integration'
 `
 
 WD_RECOUNT :: `
-SELECT coalesce(sum(bucket>1),0),coalesce(sum(bucket=6),0),coalesce(sum(bucket=2),0),coalesce(sum(bucket=0),0)
+SELECT coalesce(sum(bucket>1),0),coalesce(sum(bucket=6),0),coalesce(sum(bucket=2),0),coalesce(sum(bucket=0),0),count(*)
 FROM task_work_state WHERE owner_user_id=? AND chain_id=?
 `
 
 WD_REPAIR :: `
-UPDATE chain_work_rollup SET pending_tasks=?3,needs_integration=?4,unknown=?5,landed=?6,updated_at=unixepoch()
-WHERE owner_user_id=?1 AND chain_id=?2 AND (pending_tasks,needs_integration,unknown,landed)<>(?3,?4,?5,?6)
+INSERT INTO chain_work_rollup(owner_user_id,chain_id,pending_tasks,needs_integration,unknown,landed,updated_at)
+SELECT ?1,?2,?3,?4,?5,?6,unixepoch()
+WHERE ?7>0 OR EXISTS(SELECT 1 FROM chain_work_rollup WHERE chain_id=?2 AND owner_user_id=?1)
+ON CONFLICT(chain_id) DO UPDATE SET
+  pending_tasks=excluded.pending_tasks,needs_integration=excluded.needs_integration,
+  unknown=excluded.unknown,landed=excluded.landed,updated_at=excluded.updated_at
+WHERE owner_user_id=?1 AND (pending_tasks,needs_integration,unknown,landed)<>(?3,?4,?5,?6)
 `
 
 wd_recount :: proc(conn: ^Conn, owner, chain: string) -> domain.Domain_Error {
@@ -134,8 +139,9 @@ wd_recount :: proc(conn: ^Conn, owner, chain: string) -> domain.Domain_Error {
 	}
 	pending, integration := sqlite3_column_int64(stmt,0), sqlite3_column_int64(stmt,1)
 	unknown, landed := sqlite3_column_int64(stmt,2), sqlite3_column_int64(stmt,3)
+	tracked := sqlite3_column_int64(stmt,4)
 	sqlite3_finalize(stmt)
-	_, err = wd_exec(conn, WD_REPAIR, owner,chain,pending,integration,unknown,landed)
+	_, err = wd_exec(conn, WD_REPAIR, owner,chain,pending,integration,unknown,landed,tracked)
 	return err
 }
 
@@ -206,7 +212,10 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 		_, err = wd_exec(conn, WD_OBSERVATIONS,rows,owner,chain,clone,r.directory_id)
 		if err.code != .None do return err
 	}
-	if r.kind == "full_snapshot" do return wd_recount(conn,owner,chain)
+	if r.kind == "full_snapshot" {
+		if recount_err := wd_recount(conn,owner,chain); recount_err.code != .None do return recount_err
+		return wd_repair_group_attributes(conn,owner,chain)
+	}
 	return {}
 }
 
@@ -228,14 +237,16 @@ wd_register :: proc(ctx: rawptr, owner, bridge, task: string, r: domain.Work_Reg
 	if !outbox_uow_owns(conn) do return wd_error("work branch registration requires a unit of work")
 	changes, err := wd_exec(conn, WD_REGISTER,owner,bridge,task,r.directory_id,r.branch,r.base_sha)
 	if err.code != .None || changes > 0 do return err
-	args := [?]WD_Arg{owner,bridge,task,r.directory_id,r.branch}
-	stmt, check_err := wd_prepare(conn,`SELECT 1 FROM task_work_refs w
+	args := [?]WD_Arg{owner,bridge,task,r.directory_id,r.branch,r.base_sha}
+	stmt, check_err := wd_prepare(conn,`SELECT ?6='' OR w.base_sha=?6 FROM task_work_refs w
 	  JOIN tasks t ON t.task_id=w.task_id JOIN vcs_clones c ON c.clone_id=w.clone_id
 	  WHERE t.owner_user_id=?1 AND c.bridge_id=?2 AND w.task_id=?3 AND w.directory_id=?4 AND w.branch=?5`,args[:])
 	if check_err.code != .None do return check_err
 	defer sqlite3_finalize(stmt)
 	switch sqlite3_step(stmt) {
-	case SQLITE_ROW: return {}
+	case SQLITE_ROW:
+		if sqlite3_column_int64(stmt,0)!=0 do return {}
+		return domain.domain_error(.Conflict,"branch already has a different base")
 	case SQLITE_DONE: return wd_missing()
 	}
 	return wd_error("could not verify work branch registration")
