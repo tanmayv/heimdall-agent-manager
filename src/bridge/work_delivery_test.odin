@@ -10,7 +10,7 @@ import domain "odin_test:hub/domain"
 WD_Fixture :: struct {
 	t: ^testing.T,
 	path, git: string,
-	calls, worktree_calls, refs_calls, fetch_calls: int,
+	calls, worktree_calls, refs_calls, fetch_calls, comparison_calls: int,
 }
 
 wd_fixture_open :: proc(f: ^WD_Fixture, t: ^testing.T) -> bool {
@@ -52,6 +52,9 @@ wd_fixture_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, inp
 		case "for-each-ref": f.refs_calls+=1
 		case "worktree": f.worktree_calls+=1
 		case "fetch": f.fetch_calls+=1
+		case "merge-base","merge-tree","cherry": f.comparison_calls+=1
+		case "rev-list":
+			for flag in argv do if flag=="--left-right" do f.comparison_calls+=1
 		}
 	}
 	in_file, ok := wd_git_input(input)
@@ -541,7 +544,7 @@ wd_fixture_origin_alias :: proc(f: ^WD_Fixture, url, path: string) {
 
 wd_fixture_inventory_engine :: proc(f: ^WD_Fixture, post: WD_Post, user: rawptr) -> WD_Engine {
 	return {
-		git={run=wd_fixture_run,user=f},cache=wd_cache_open(":memory:"),
+		git={run=wd_fixture_run,user=f,fetch_porcelain=wd_git_at_least(wd_fixture_cmd(f,"version"),2,41)},cache=wd_cache_open(":memory:"),
 		post=post,user=user,fetch_ms=WD_FETCH_DEFAULT_MS,
 		dirs=make(map[string]^WD_Directory),fetches=make(map[string]^WD_Fetch),
 	}
@@ -634,8 +637,16 @@ test_wd_CX_B7_engine_shares_fetch_across_linked_worktrees :: proc(t: ^testing.T)
 	wd_inventory_apply(&e,{{directory_id="remapped",path=linked,destination_ref="origin/main",vcs_kind="git"}},true)
 	wd_engine_tick(&e,210_000,219_000)
 	testing.expect_value(t,f.fetch_calls,1)
+	wd_fixture_edit(&origin,"fast-forward","origin advanced")
+	next_head := wd_fixture_cmd(&origin,"rev-parse","HEAD")
 	wd_engine_tick(&e,310_000,319_000)
 	testing.expect_value(t,f.fetch_calls,2)
+	testing.expect_value(t,e.dirs["remapped"].tip.sha,next_head)
+	fetched_at := strings.clone(e.dirs["remapped"].tip.fetched_at,context.temp_allocator)
+	wd_engine_tick(&e,620_000,629_000)
+	testing.expect_value(t,f.fetch_calls,3)
+	testing.expect_value(t,e.dirs["remapped"].tip.sha,next_head)
+	testing.expect(t,e.dirs["remapped"].tip.fetched_at!=fetched_at)
 }
 
 @(test)
@@ -676,7 +687,7 @@ test_wd_origin_change_inside_fetch_discards_unbound_result :: proc(t: ^testing.T
 		return true
 	}
 	e := wd_fixture_inventory_engine(&f,post,&race)
-	e.git={run=run,user=&race}
+	e.git.run,e.git.user=run,&race
 	defer wd_engine_destroy(&e)
 	wd_inventory_apply(&e,{{directory_id="d",path=f.path,destination_ref="origin/main",vcs_kind="git"}},true)
 	wd_engine_tick(&e,1000,10_000)
@@ -688,4 +699,92 @@ test_wd_origin_change_inside_fetch_discards_unbound_result :: proc(t: ^testing.T
 	wd_engine_tick(&e,310_000,319_000)
 	testing.expect_value(t,f.fetch_calls,2)
 	testing.expect(t,race.posted_tip)
+}
+
+@(test)
+test_wd_successful_fetch_cannot_attest_missing_or_excluded_dest :: proc(t: ^testing.T) {
+	for mode in 0..<4 {
+		missing := mode%2==0
+		f, a, b: WD_Fixture
+		defer wd_fixture_close(&f)
+		defer wd_fixture_close(&a)
+		defer wd_fixture_close(&b)
+		if !wd_fixture_open(&f,t) || !wd_fixture_open(&a,t) || !wd_fixture_open(&b,t) do return
+		wd_fixture_edit(&a,"a","old main")
+		wd_fixture_edit(&b,"b","new origin")
+		if missing do _=wd_fixture_cmd(&b,"branch","-m","trunk")
+		else do _=wd_fixture_cmd(&b,"branch","trunk")
+		a_url,b_url := "https://example.invalid/previous","https://example.invalid/current"
+		wd_fixture_origin_alias(&f,a_url,a.path)
+		wd_fixture_origin_alias(&f,b_url,b.path)
+		_ = wd_fixture_cmd(&f,"remote","add","origin",a_url)
+		Trace :: struct { t: ^testing.T, old_url, new_url, old_sha: string, saw_old, saw_new: bool }
+		trace := Trace{t,a_url,b_url,wd_fixture_cmd(&a,"rev-parse","main"),false,false}
+		post :: proc(user: rawptr, report: domain.Work_Report) -> bool {
+			s := (^Trace)(user)
+			if report.repo.remote_url_norm==s.old_url {
+				if tip, set := report.origin_tip.?; set {
+					s.saw_old=true
+					testing.expect_value(s.t,tip.sha,s.old_sha)
+				}
+			}
+			if report.repo.remote_url_norm==s.new_url {
+				s.saw_new=true
+				testing.expect(s.t,report.origin_tip==nil,"a successful fetch alone is not evidence for origin/main")
+				if testing.expect_value(s.t,len(report.rows),1) {
+					testing.expect_value(s.t,report.rows[0].dest_sha,"")
+					testing.expect_value(s.t,report.rows[0].bucket,"unknown")
+				}
+			}
+			return true
+		}
+		e := wd_fixture_inventory_engine(&f,post,&trace)
+		defer wd_engine_destroy(&e)
+		if mode<2 do e.git.fetch_porcelain=false
+		wd_inventory_apply(&e,{
+			{directory_id="d",path=f.path,destination_ref="origin/main",vcs_kind="git"},
+			{directory_id="d",task_id="t",branch="main",manual=true},
+		},true)
+		wd_engine_tick(&e,1000,10_000)
+		if !testing.expect(t,trace.saw_old) do return
+		_ = wd_fixture_cmd(&f,"remote","set-url","origin",b_url)
+		if !missing do _=wd_fixture_cmd(&f,"config","--add","remote.origin.fetch","^refs/heads/main")
+		wd_engine_tick(&e,310_000,319_000)
+		testing.expect(t,trace.saw_new)
+		testing.expect_value(t,f.fetch_calls,2)
+		testing.expect(t,!e.dirs["d"].fetch.failed)
+		testing.expect_value(t,wd_fixture_cmd(&f,"rev-parse","refs/remotes/origin/main"),trace.old_sha)
+	}
+}
+
+@(test)
+test_wd_CX_B3_engine_startup_reopens_matching_disk_comparisons :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","main")
+	_ = wd_fixture_cmd(&f,"switch","-c","ticket")
+	wd_fixture_edit(&f,"work","delta")
+	path := fmt.tprintf("%s/.git/startup-cache.sqlite",f.path)
+	linked := fmt.tprintf("%s/linked",f.path)
+	// Keep the nested fixture checkout out of the primary worktree's status.
+	testing.expect(t,os.write_entire_file_from_string(fmt.tprintf("%s/.git/info/exclude",f.path),"/linked/\n")==nil)
+	_ = wd_fixture_cmd(&f,"worktree","add",linked,"main")
+	items := [?]domain.Work_Inventory_Item{
+		{directory_id="d",path=f.path,destination_ref="main",vcs_kind="git"},
+		{directory_id="d",task_id="t",branch="ticket",manual=true,base_sha=base},
+	}
+	post :: proc(_: rawptr, _: domain.Work_Report) -> bool { return true }
+	for generation in 0..<3 {
+		if generation==2 do items[0].path=linked
+		e := wd_fixture_inventory_engine(&f,post,nil)
+		defer wd_engine_destroy(&e)
+		wd_cache_close(&e.cache)
+		e.cache=wd_cache_open(path)
+		f.comparison_calls=0
+		wd_inventory_apply(&e,items[:],true)
+		wd_engine_tick(&e,1000,10_000)
+		testing.expect_value(t,e.dirs["d"].refs[WD_Key{"t","ticket"}].observation.bucket,"unpushed")
+		testing.expect_value(t,f.comparison_calls,0 if generation==1 else 3)
+	}
 }

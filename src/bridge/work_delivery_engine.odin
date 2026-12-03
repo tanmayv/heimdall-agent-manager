@@ -14,23 +14,6 @@ WD_FETCH_DEFAULT_MS :: 300_000
 WD_INVENTORY_POLL_MS :: 30_000
 WD_DEBOUNCE_MS :: 2_000
 
-WD_Fetch :: struct {
-	next, fetched_at, attempts: i64,
-	failed, verified: bool,
-	origin: [32]byte,
-	common: string,
-	users: int,
-}
-
-wd_fetch_tick :: proc(f: ^WD_Fetch, g: WD_Git, path: string, now, utc_ms, interval: i64) -> bool {
-	if now<f.next do return false
-	f.next=now+interval
-	f.attempts+=1
-	_, status := wd_git_call(g,path,{"fetch","--no-recurse-submodules","--no-auto-gc","origin"},30*time.Second)
-	f.failed=status!=0
-	if !f.failed do f.fetched_at=utc_ms
-	return true
-}
 
 WD_Debounce :: struct { due, checked: i64 }
 wd_changed :: proc(d: ^WD_Debounce, now: i64) {
@@ -123,6 +106,7 @@ wd_prune_fetches :: proc(e: ^WD_Engine, now: i64) {
 		if f.users!=0 || now<f.next do continue
 		delete_key(&e.fetches,common)
 		delete(f.common)
+		wd_fetch_clear_evidence(f)
 		free(f)
 	}
 }
@@ -140,9 +124,7 @@ wd_bind_fetch :: proc(e: ^WD_Engine, d: ^WD_Directory, common: string) {
 	d.fetch=f
 }
 
-wd_invalidate_source_observations :: proc(e: ^WD_Engine, d: ^WD_Directory, new_identity := true) {
-	wd_reset_identity(d)
-	d.origin_verified=false
+wd_clear_delivery_observations :: proc(d: ^WD_Directory, new_identity := false) {
 	for _, r in d.refs {
 		wd_delete_observation(r.observation)
 		r.observation={}
@@ -157,8 +139,15 @@ wd_invalidate_source_observations :: proc(e: ^WD_Engine, d: ^WD_Directory, new_i
 	d.reporter.last_attempt=last_attempt
 	d.reporter.want_full=true
 	wd_orphans_clear(d)
+	d.all_refs=true
+}
+
+wd_invalidate_source_observations :: proc(e: ^WD_Engine, d: ^WD_Directory, new_identity := true) {
+	wd_reset_identity(d)
+	d.origin_verified=false
+	wd_clear_delivery_observations(d,new_identity)
 	wd_cache_prune(e.cache,d.id,nil)
-	d.needs_scan,d.all_refs=true,true
+	d.needs_scan=true
 }
 
 wd_forget_directory :: proc(e: ^WD_Engine, d: ^WD_Directory) {
@@ -203,7 +192,8 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 				if d!=nil do wd_forget_directory(e,d)
 				continue
 			}
-			if d==nil {
+			initial_binding := d==nil
+			if initial_binding {
 				d=new(WD_Directory)
 				d.refs=make(map[WD_Key]^WD_Tracked)
 				d.id=strings.clone(item.directory_id)
@@ -216,7 +206,8 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 					wd_release_fetch(e,d)
 					d.source_known=false
 				}
-				wd_invalidate_source_observations(e,d)
+				if initial_binding do d.reporter.want_full=true
+				else do wd_invalidate_source_observations(e,d)
 				wd_watch_close(&d.watch)
 				wd_string_update(&d.path,item.path)
 				wd_string_update(&d.destination,item.destination_ref)
@@ -288,26 +279,31 @@ wd_inventory_load :: proc(e: ^WD_Engine, full: bool) -> bool {
 
 wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origin: WD_Origin) {
 	repo, ok := wd_read_repo(e.git,d.path,d.destination,d.kind,d.identity,d.common,origin)
-	// Tracking refs can belong to the previous remote after set-url, or to
-	// another linked worktree's worktree-specific config. Don't classify
-	// against them until this physical clone has fetched this source.
-	observe := ok && (origin.url=="" || repo.identity.provider!="git" || d.origin_verified)
-	if !d.origin_verified {
+	// Fetching an origin does not prove every ref in its tracking namespace.
+	// Missing and excluded refs remain in the working clone without a receipt.
+	witnessed := ok && d.origin_verified && d.fetch!=nil && repo.origin_branch!="" &&
+		repo.remote_sha!="" && d.fetch.observed[repo.origin_branch]==repo.remote_sha
+	observe := ok && (origin.url=="" || repo.identity.provider!="git" || witnessed)
+	if !witnessed {
 		repo.remote_sha,repo.remote_tree="",""
+		if d.tip.sha!="" {
+			wd_string_update(&d.tip.sha,"")
+			wd_string_update(&d.tip.fetched_at,"")
+			d.last_fetch=0
+			wd_clear_delivery_observations(d)
+		}
 	}
 	if ok {
+		repo.cache_scope=wd_cache_scope(d.path,&repo,origin)
 		wd_string_update(&d.identity.remote_url_norm,repo.identity.remote_url_norm)
 		wd_string_update(&d.identity.root_sha,repo.identity.root_sha)
 		wd_string_update(&d.identity.provider,repo.identity.provider)
 		if d.destination=="" do wd_string_update(&d.destination,repo.destination)
-		if d.origin_verified && d.fetch!=nil && d.fetch.fetched_at>d.last_fetch {
+		if witnessed && d.fetch.fetched_at>d.last_fetch {
 			d.last_fetch=d.fetch.fetched_at
-			if repo.remote_sha!="" && d.identity.remote_url_norm!="" &&
-				(!strings.has_prefix(repo.destination,"refs/remotes/") || strings.has_prefix(repo.destination,"refs/remotes/origin/")) {
-				wd_string_update(&d.tip.sha,repo.remote_sha)
-				stamp := platform.format_rfc3339_utc(time.unix(d.last_fetch/1000,0))
-				wd_string_update(&d.tip.fetched_at,stamp)
-			}
+			wd_string_update(&d.tip.sha,repo.remote_sha)
+			stamp := platform.format_rfc3339_utc(time.unix(d.last_fetch/1000,0))
+			wd_string_update(&d.tip.fetched_at,stamp)
 		}
 		if d.rebuild_watch {
 			wd_watch_reset(&d.watch,&repo)
@@ -338,7 +334,7 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 			ref := strings.concatenate({"refs/heads/",strings.trim_prefix(key.branch,"refs/heads/")},context.temp_allocator)
 			claimed[ref]=true
 			if r.bucket!="landed" && r.observation.bucket!="landed" && ref in repo.refs {
-				for role in ([]string{"dest","local","base"}) do slots[wd_ref_slot(d.id,ref,role)]=true
+				for role in ([]string{"dest","local","base"}) do slots[wd_ref_slot(d.id,ref,role,repo.cache_scope)]=true
 			}
 		}
 		orphans := wd_scan_orphans(e.git,e.cache,d.id,&repo,claimed,&slots)
@@ -376,18 +372,23 @@ wd_refresh_source :: proc(e: ^WD_Engine, d: ^WD_Directory, now, utc_ms: i64) -> 
 	d.source_known,d.origin=true,origin.source
 	can_fetch := provider!="jj" && origin.url!=""
 	f := d.fetch
-	if can_fetch && wd_fetch_tick(f,e.git,path,now,utc_ms,e.fetch_ms) {
+	fetch_output: string
+	if can_fetch && wd_fetch_tick(f,e.git,path,now,utc_ms,e.fetch_ms,&fetch_output) {
 		// The source can change while Git runs. An unbound fetch cannot
 		// authorize any worktree in this shared clone to send those refs.
 		after, checked := wd_read_origin(e.git,path)
 		after_common, still_here := wd_git_common_directory(e.git,path)
 		if !checked || !still_here || after.source!=origin.source || after_common!=common {
 			f.verified,f.fetched_at=false,0
+			wd_fetch_clear_evidence(f)
 			f.failed=true
 			wd_invalidate_source_observations(e,d,false)
 			return {},false
 		}
-		if !f.failed do f.verified,f.origin=true,origin.source
+		if !f.failed {
+			f.verified,f.origin=true,origin.source
+			wd_fetch_evidence(f,e.git,path,origin,fetch_output)
+		}
 	}
 	verified := can_fetch && f.verified && f.origin==origin.source
 	if d.origin_verified && !verified do wd_invalidate_source_observations(e,d,false)
@@ -475,6 +476,7 @@ bridge_work_delivery_worker :: proc() {
 	version, status := e.git.run(e.git.user,{"git","version"},3*time.Second,"")
 	e.git.degraded=status!=0 || !wd_git_supports_merge_tree(version)
 	e.git.single_merge=!e.git.degraded && !wd_git_at_least(version,2,39)
+	e.git.fetch_porcelain=status==0 && wd_git_at_least(version,2,41)
 	generation, observed_generation := u64(0),u64(0)
 	e.dirs=make(map[string]^WD_Directory)
 	e.fetches=make(map[string]^WD_Fetch)

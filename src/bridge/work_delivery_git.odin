@@ -10,7 +10,7 @@ WD_Git_Run :: #type proc(user: rawptr, argv: []string, timeout: time.Duration, i
 WD_Git :: struct {
 	run: WD_Git_Run,
 	user: rawptr,
-	degraded, single_merge: bool,
+	degraded, single_merge, fetch_porcelain: bool,
 }
 
 wd_git_process :: proc(_: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {

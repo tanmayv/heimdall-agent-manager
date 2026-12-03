@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import "core:encoding/hex"
 import hash "core:crypto/hash"
 import "core:os"
 import "core:path/filepath"
@@ -12,6 +13,7 @@ WD_Tree :: struct { path, branch, sha: string }
 WD_Repo :: struct {
 	path, destination, remote_sha, local_sha, remote_tree, local_tree, git_common: string,
 	identity: domain.Work_Repo_Identity,
+	cache_scope, origin_branch: string,
 	refs: map[string]WD_Ref,
 	trees: map[string]WD_Tree,
 	detached: []WD_Tree,
@@ -90,7 +92,7 @@ wd_read_refs :: proc(g: WD_Git, path: string, repo: ^WD_Repo) -> bool {
 }
 
 WD_Origin :: struct {
-	url: string,
+	url, effective: string,
 	source: [32]byte,
 	configured: bool,
 }
@@ -105,6 +107,7 @@ wd_read_origin :: proc(g: WD_Git, path: string) -> (origin: WD_Origin, ok: bool)
 	// credentials in clone state. Only the sanitized configured URL is reported.
 	hash.hash_string_to_buffer(.SHA256,strings.concatenate({raw,"\x00",effective},context.temp_allocator),origin.source[:])
 	origin.url=wd_normalize_remote(raw)
+	origin.effective=strings.trim_space(effective)
 	origin.configured=true
 	ok=true
 	return
@@ -181,8 +184,10 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 	origin_ref := strings.concatenate({"refs/remotes/origin/",local},context.temp_allocator)
 	repo.local_sha=repo.refs[local_ref].sha
 	repo.remote_sha=repo.refs[origin_ref].sha
+	repo.origin_branch=local
 	if destination!="" && !strings.has_prefix(destination,"refs/heads/") && strings.has_prefix(destination,"refs/remotes/") && !strings.has_prefix(ref,"origin/") {
 		repo.remote_sha=repo.refs[destination].sha
+		repo.origin_branch=""
 	}
 	if !g.degraded && repo.identity.provider=="git" {
 		args := make([dynamic]string,context.temp_allocator)
@@ -203,11 +208,23 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 	return repo,repo.destination!=""
 }
 
+// Keep the persisted slot beneath the directory's pruning prefix, but only
+// reuse it for the same effective binding across engine restarts.
+wd_cache_scope :: proc(directory: string, repo: ^WD_Repo, origin: WD_Origin) -> string {
+	digest: [32]byte
+	bind_source := origin.source
+	identity := strings.concatenate({directory,"\x00",repo.git_common,"\x00",repo.destination,"\x00",
+		repo.identity.provider,"\x00",repo.identity.root_sha,"\x00",string(bind_source[:])},context.temp_allocator)
+	hash.hash_string_to_buffer(.SHA256,identity,digest[:])
+	result, _ := hex.encode(digest[:],context.temp_allocator)
+	return string(result)
+}
+
 wd_directory_slot :: proc(directory: string) -> string { return fmt.tprintf("%d:%s:",len(directory),directory) }
 
-wd_ref_slot :: proc(directory, branch, role: string) -> string {
+wd_ref_slot :: proc(directory, branch, role: string, scope := "") -> string {
 	// Length prefix keeps unrelated names from sharing slots (including colons).
-	return fmt.tprintf("%s%d:%s%s",wd_directory_slot(directory),len(branch),branch,role)
+	return fmt.tprintf("%s%d:%s%s:%s",wd_directory_slot(directory),len(branch),branch,role,scope)
 }
 
 wd_scan_ref :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Work_Inventory_Item, rejected, stale: bool) -> (domain.Work_Observation, WD_Diagnostic) {
@@ -231,7 +248,7 @@ wd_scan_ref :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Wor
 	d := WD_Decision{remote=primary,local=local,local_known=local_known,has_remote=repo.remote_sha!="",dirty=dirty,push_rejected=rejected || bridge_work_delivery_push_rejected(wt.path,tip.sha),no_commits=tip.sha==item.base_sha}
 	if !wd_git_contained(primary) && !(local_known && wd_git_contained(local)) {
 		if wd_sha(item.base_sha) && item.base_sha!=dest && !d.no_commits {
-			base_rc := wd_cache_ancestor(cache,wd_ref_slot(item.directory_id,ref,"base"),g,repo.path,item.base_sha,dest)
+			base_rc := wd_cache_ancestor(cache,wd_ref_slot(item.directory_id,ref,"base",repo.cache_scope),g,repo.path,item.base_sha,dest)
 			d.base_stale=base_rc==1
 			d.base_wrong=base_rc>1
 		}
@@ -255,8 +272,8 @@ wd_scan_ref :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Wor
 // legacy path uses counts for remote ancestry and can spend two cherry calls.
 // Local counts aren't displayed and don't require another rev-list invocation.
 wd_scan_pairs :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, directory, ref, head, dest, tree: string) -> (primary, local: WD_Pair, local_known, ok: bool) {
-	dest_slot := wd_ref_slot(directory,ref,"dest")
-	local_slot := wd_ref_slot(directory,ref,"local")
+	dest_slot := wd_ref_slot(directory,ref,"dest",repo.cache_scope)
+	local_slot := wd_ref_slot(directory,ref,"local",repo.cache_scope)
 	hit: bool
 	primary,hit=wd_cache_get(cache,dest_slot,head,dest,g.degraded)
 	if !hit {
@@ -340,7 +357,7 @@ wd_scan_orphans :: proc(g: WD_Git, cache: WD_Cache, dir: string, repo: ^WD_Repo,
 	if !wd_sha(dest) || repo.identity.provider!="git" do return result[:]
 	check := proc(g: WD_Git, cache: WD_Cache, dir: string, repo: ^WD_Repo, dest, tree: string, wt: WD_Tree, into: ^[dynamic]WD_Orphan, keep: ^map[string]bool) {
 		key := wt.branch if wt.branch!="" else wt.path
-		slot := wd_ref_slot(dir,key,"orphan")
+		slot := wd_ref_slot(dir,key,"orphan",repo.cache_scope)
 		if keep!=nil do keep[slot]=true
 		pair, ok := wd_cache_pair(cache,slot,g,repo.path,wt.sha,dest,tree)
 		if !ok || wd_git_contained(pair) || pair.ahead==0 do return

@@ -195,3 +195,14 @@ An origin change invalidates the old tip, observations and unacknowledged report
 Tracking refs are not used for the new network origin until that clone verifies
 a fetch for it. This does not overwrite a different repository's existing
 Hub mapping at the same path.
+
+A successful fetch alone does not prove a destination was fetched. The bridge
+requires a receipt for the destination that matches its observed tracking OID.
+It reads the fetch's verbose porcelain records on Git 2.41 and newer. On
+older Git it uses that worktree's `FETCH_HEAD` for same-name origin tracking
+branches. An omitted or excluded destination contributes no fresh tip or
+destination SHA, even if an older tracking ref still exists locally.
+
+Comparison slots include the directory's actual checkout, canonical common
+directory, destination and repository identity. A bridge restart can reuse
+matching on-disk slots. A remap or source change cannot reuse that binding.
