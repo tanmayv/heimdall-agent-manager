@@ -66,22 +66,11 @@ deepgram_result :: proc(stt: ^Realtime_STT) -> (Realtime_Event, bool) {
 
 @(private)
 deepgram_test_clip :: proc(p: Provider, wav: []byte) -> (Transcription, Meter, Speech_Error) {
-	// test_clip has already validated RIFF lengths and audio duration.
-	// Settings converts both the built-in sample and recordings to this format.
-	format, duration := audio_info(wav)
-	if format != .WAV do return {}, {}, "voice_invalid_audio"
-	pcm: []byte
-	for off := 12; off < len(wav); {
-		size := int(le32(wav[off+4:]))
-		data := wav[off+8:off+8+size]
-		switch string(wav[off:off+4]) {
-		case "fmt ":
-			if le16(data[2:]) != 1 || le32(data[4:]) != 16000 || le16(data[14:]) != 16 do return {}, {}, "voice_invalid_audio"
-		case "data":
-			pcm = data
-		}
-		off += 8+size+size%2
-	}
+	// Use the same bounded chunk parser as test-clip admission. Settings
+	// sends 16 kHz mono linear16, with the WAV header stripped before dial.
+	parsed, ok := wav_pcm(wav)
+	if !ok || parsed.channels != 1 || parsed.rate != 16000 || parsed.bits != 16 do return {}, {}, "voice_invalid_audio"
+	pcm, duration := parsed.bytes, wav_seconds(parsed)
 	stt: Realtime_STT
 	if err := realtime_open(&stt, p, {}); err != "" do return {}, {}, err
 	defer realtime_close(&stt)

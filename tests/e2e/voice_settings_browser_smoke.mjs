@@ -45,6 +45,58 @@ try {
     }).map(control => control.dataset.debugId || control.tagName);
     return bounds.width <= clientWidth && panel.scrollWidth <= panel.clientWidth + 1 && overflow.length === 0;
   });
+  async function deepgramTests(page, source, viewport) {
+    await byId(page, 'voice-test-stt-provider').selectOption('vp_deepgram');
+    let sentClip;
+    for (const [button, status] of [
+      ['stt', 'Transcription passed.'],
+      ['roundtrip', 'Round trip passed. Play the spoken transcript below.'],
+    ]) {
+      const previous = await page.evaluate(() => window.voiceFixtureRequests.length);
+      await byId(page, 'voice-test-' + button).click();
+      const panel = byId(page, 'voice-test-panel');
+      await panel.getByText(status, { exact: true }).or(panel.getByRole('alert')).waitFor();
+      assert.equal(await panel.getByRole('alert').count(), 0, await panel.innerText());
+      const requests = await page.evaluate(start => window.voiceFixtureRequests.slice(start)
+        .filter(request => request.path.endsWith('/test')), previous);
+      assert.deepEqual(requests.map(request => request.path), button === 'stt'
+        ? ['/api/v1/voice/providers/vp_deepgram/test']
+        : ['/api/v1/voice/providers/vp_deepgram/test', '/api/v1/voice/providers/vp_tts/test']);
+      const [stt, tts] = requests.map(request => JSON.parse(request.body));
+      assert.equal(stt.op, 'stt');
+      const wav = Buffer.from(stt.audio_b64, 'base64');
+      assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+      assert.equal(wav.readUInt32LE(4), wav.length - 8);
+      assert.equal(wav.toString('ascii', 8, 16), 'WAVEfmt ');
+      assert.equal(wav.readUInt32LE(16), 16);
+      assert.equal(wav.readUInt16LE(20), 1, 'PCM');
+      assert.equal(wav.readUInt16LE(22), 1, 'mono');
+      assert.equal(wav.readUInt32LE(24), 16000);
+      assert.equal(wav.readUInt32LE(28), 32000);
+      assert.equal(wav.readUInt16LE(32), 2);
+      assert.equal(wav.readUInt16LE(34), 16, 'linear16');
+      assert.equal(wav.toString('ascii', 36, 40), 'data');
+      const pcmBytes = wav.readUInt32LE(40);
+      assert.equal(pcmBytes, wav.length - 44);
+      assert.ok(pcmBytes > 0 && pcmBytes <= 320000 && pcmBytes % 2 === 0);
+      assert.ok(wav.subarray(44).some(byte => byte !== 0), 'clip is not silent');
+      if (sentClip) assert.ok(wav.equals(sentClip), 'STT and Round trip use the same selected clip');
+      sentClip = wav;
+      if (tts) {
+        assert.deepEqual(tts, { op: 'tts', text: 'Heimdall test transcript' });
+        await page.waitForFunction(() => document.querySelector('[data-debug-id="voice-test-audio"]')?.readyState >= 2);
+      }
+      console.log(`Deepgram ${viewport} ${source} ${button}: ${pcmBytes} bytes of PCM`);
+    }
+    return sentClip;
+  }
+  async function captureClip(page) {
+    await byId(page, 'voice-test-record').click();
+    const panel = byId(page, 'voice-test-panel');
+    await page.getByText('Test clip: Recorded clip').or(panel.getByRole('alert')).waitFor({ timeout: 15000 });
+    assert.match(await panel.innerText(), /Test clip: Recorded clip/);
+  }
+
   async function respondToDiscard(page, confirm, action) {
     const warning = page.waitForEvent('dialog').then(async dialog => {
       const message = dialog.message();
@@ -154,13 +206,21 @@ try {
   await respondToDiscard(page, true, () => byId(page, 'voice-provider-editor-close').click());
   await byId(page, 'voice-provider-editor').waitFor({ state: 'detached' });
 
-  // Capture a full bounded WAV with Chromium’s fake mic. Never use a real mic or engine.
-  await byId(page, 'voice-test-record').click();
-  await page.getByText('Test clip: Recorded clip').or(byId(page, 'voice-test-panel').getByRole('alert')).waitFor({ timeout: 15000 });
-  assert.match(await byId(page, 'voice-test-panel').innerText(), /Test clip: Recorded clip/);
+  const desktopSample = await deepgramTests(wide, 'sample', 'desktop');
+  const mobileSample = await deepgramTests(page, 'sample', 'mobile');
+  // Capture a full bounded WAV, never using a real microphone or engine.
+  await Promise.all([captureClip(wide), captureClip(page)]);
+  const desktopRecording = await deepgramTests(wide, 'recording', 'desktop');
+  const mobileRecording = await deepgramTests(page, 'recording', 'mobile');
+  assert.ok(!desktopRecording.equals(desktopSample), 'desktop sends the recording instead of the built-in sample');
+  assert.ok(!mobileRecording.equals(mobileSample), 'mobile sends the recording instead of the built-in sample');
+  await byId(page, 'voice-test-stt-provider').selectOption('vp_stt');
+
+  // Keep coverage for a non-Deepgram provider using the same recorded clip.
   await byId(page, 'voice-test-roundtrip').click();
   await page.getByText('Round trip passed. Play the spoken transcript below.').waitFor();
-  const requests = await page.evaluate(() => window.voiceFixtureRequests.filter(request => request.path.endsWith('/test')));
+  const requests = await page.evaluate(() => window.voiceFixtureRequests.filter(request => request.path.endsWith('/test')).slice(-2));
+  assert.deepEqual(requests.map(request => request.path), ['/api/v1/voice/providers/vp_stt/test', '/api/v1/voice/providers/vp_tts/test']);
   const [stt, tts] = requests.map(request => JSON.parse(request.body));
   assert.equal(stt.op, 'stt');
   assert.equal(tts.text, 'Heimdall test transcript');
