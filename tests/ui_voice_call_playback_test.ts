@@ -8,7 +8,7 @@ import { PlaybackEchoCanceller } from '../src/ui/services/voice/echoCapture.js';
 import { AUDIO_RATE, FRAME_BYTES } from '../src/ui/services/voice/pcm.ts';
 
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
-const profile = { enabled: true, stt_provider_id: 'stt', tts_provider_id: 'tts', language: 'en' };
+const profile = { enabled: true, stt_provider_id: 'vp_18eda432beefabcd', tts_provider_id: 'vp_18eda432cafeabcd', language: 'en' };
 const playbackStub = () => ({
   push(_pcm: Uint8Array, scheduled?: (hasStarted: () => boolean) => void) { scheduled?.(() => true); return true; },
   afterQueued(done: () => void) { done(); }, duck() {}, clear() {}, close() {},
@@ -111,6 +111,7 @@ test('spoken mute keeps STT open without ducking or sending muted speech to the 
     f.control({ type: 'transcript.partial', utterance_id: id, text });
     assert.equal(f.manager.snapshot().active?.muted, false, 'drafts are not commands yet');
   }
+  f.speechFrames(50); // Exceeds the 1500 ms threshold while the draft is a command.
   assert.deepEqual(f.cancellations, []);
   await f.endSpeech();
   await f.deliverTranscript(id, 'NINJEE, call MUTE!');
@@ -119,7 +120,7 @@ test('spoken mute keeps STT open without ducking or sending muted speech to the 
   ducks.length = 0;
 
   const mutedSpeech = f.beginSpeech();
-  f.speechFrame();
+  f.speechFrames(50);
   f.control({ type: 'transcript.partial', utterance_id: mutedSpeech, text: 'Do not post this' });
   await f.endSpeech();
   await f.deliverTranscript(mutedSpeech, 'Do not post this');
@@ -1309,3 +1310,135 @@ test('revised live captions interrupt once and only the final transcript becomes
   assert.deepEqual(f.spoken, ['Check the logs from today.']);
   assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
 });
+
+test('voice diagnostics retain operational events without exposing content from the call or relay', async t => {
+  const logs = t.mock.method(console, 'log', () => {});
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const f = await fixture(t);
+  const utterance = f.beginSpeech();
+  f.control({ type: 'transcript.partial', utterance_id: utterance, text: 'private microphone words' });
+  f.acknowledge('voice-input');
+  f.observe('private reply words', ['voice-input'], { turnId: 'private-agent-turn', revision: 1 });
+  await setImmediate();
+  const turn = f.tts().at(-1);
+  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'segment' });
+  f.sendPCM(2);
+  f.control({
+    type: 'error', error: 'voice_tts_connection_failed', turn_id: turn.turn_id, turn_seq: turn.turn_seq,
+    detail: 'Authorization: Bearer fake-key', provider_url: 'https://private.service/keys',
+  });
+  f.control({ type: 'error', error: 'voice_sk_plausible_but_secret', turn_id: 'secret-turn-id' });
+  f.socket.onclose({ code: 1011, reason: 'raw private close reason', wasClean: false });
+
+  const copied = f.manager.diagnosticsText();
+  assert.match(copied, /call\.phase .*"to":"listening"/);
+  assert.match(copied, /capture\.codec_selected .*"codec":"pcm16".*"captureRate":16000/);
+  assert.match(copied, /"sttProviderId":"vp_…beefabcd"/);
+  assert.match(copied, /playback\.first_frame .*"turnSeq":\d+.*"bytes":2/);
+  assert.match(copied, /relay\.error .*"code":"voice_tts_connection_failed".*"detail":"tts connection failed"/);
+  assert.match(copied, /relay\.error .*"code":"unclassified"/);
+  assert.match(copied, /socket\.close .*"closeCode":1011/);
+  assert.match(copied, /call\.phase .*"to":"paused"/);
+  const consoleLines = [...logs.mock.calls, ...warnings.mock.calls].flatMap(call => call.arguments);
+  assert.ok(consoleLines.every(line => line.startsWith('[voice] ')));
+  for (const secret of ['private microphone words', 'private reply words', 'private-agent-turn', turn.turn_id,
+    'fake-key', 'private.service', 'voice_sk_plausible_but_secret', 'secret-turn-id', 'raw private close reason']) {
+    assert.ok(!copied.includes(secret) && consoleLines.every(line => !line.includes(secret)));
+  }
+});
+
+test('voice diagnostics export only the last 200 entries in chronological order', async t => {
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+  const f = await fixture(t);
+  for (let n = 0; n < 215; n++) f.sendPCM(0);
+  // Follow repeated events with a distinct transition to verify ordering.
+  f.manager.toggleMute();
+  const lines = f.manager.diagnosticsText().split('\n');
+  assert.equal(lines.length, 200);
+  assert.ok(lines.slice(0, -1).every(line => line.includes('playback.invalid_frame_size')));
+  assert.match(lines.at(-1), /capture\.mute .*"muted":true/);
+});
+
+test('voice diagnostics explain delivered and echo-filtered utterances without logging their words', async t => {
+  const logs = t.mock.method(console, 'log', () => {});
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const f = await fixture(t);
+  const sentWords = 'Private spoken request';
+  await f.say(sentWords);
+  assert.deepEqual(f.spoken, [sentWords]);
+  assert.equal(f.manager.snapshot().active?.transcript?.state, 'sent');
+
+  const echoedWords = 'Private playback sentence.';
+  f.acknowledge('voice-input');
+  f.observe(echoedWords, ['voice-input'], { turnId: 'acp', revision: 1 });
+  await setImmediate();
+  const turn = f.tts().at(-1);
+  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'echo', text: echoedWords });
+  f.sendPCM();
+  await f.say(echoedWords);
+  assert.deepEqual(f.spoken, [sentWords]);
+  assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'not-sent', reason: 'filtered as echo' });
+
+  const utteranceIds = f.wire.filter(event => event.type === 'speech.start').map(event => event.utterance_id);
+  const copied = f.manager.diagnosticsText();
+  const states = copied.split('\n').flatMap(line => {
+    const entry = line.split(' speech.transcript_state ')[1];
+    if (!entry) return [];
+    const { utteranceId, state, reason } = JSON.parse(entry);
+    return [{ utteranceId, state, reason }];
+  });
+  assert.deepEqual(states, [
+    { utteranceId: utteranceIds[0].slice(0, 8), state: 'sending', reason: undefined },
+    { utteranceId: utteranceIds[0].slice(0, 8), state: 'sent', reason: undefined },
+    { utteranceId: utteranceIds[1].slice(0, 8), state: 'not-sent', reason: 'filtered as echo' },
+  ]);
+  const consoleLines = [...logs.mock.calls, ...warnings.mock.calls].flatMap(call => call.arguments);
+  const isTranscriptState = (line: string) => line.includes(' speech.transcript_state ');
+  assert.deepEqual(consoleLines.filter(isTranscriptState), copied.split('\n').filter(isTranscriptState));
+  for (const secret of [sentWords, echoedWords, ...utteranceIds]) {
+    assert.ok(!copied.includes(secret) && consoleLines.every(line => !line.includes(secret)));
+  }
+});
+
+for (const terminal of ['sent', 'not-sent'] as const) {
+  test('voice diagnostics preserve a delayed ' + terminal + ' outcome without replacing a newer caption', async t => {
+    const logs = t.mock.method(console, 'log', () => {});
+    const warnings = t.mock.method(console, 'warn', () => {});
+    const firstAck = deferred<void>();
+    const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, async id => {
+      if (id !== 'speech_1') return;
+      await firstAck.promise;
+      if (terminal === 'not-sent') throw new Error('Private failure payload');
+    });
+    const first = 'Earlier private utterance';
+    const second = 'Newer private utterance';
+    await f.say(first);
+    assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sending', text: first });
+    await f.say(second);
+    assert.deepEqual(f.spoken, [first, second]);
+    assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sent', text: second });
+
+    firstAck.resolve();
+    await setImmediate();
+    assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sent', text: second });
+
+    const [oldId, newId] = f.wire.filter(event => event.type === 'speech.start').map(event => event.utterance_id);
+    const copied = f.manager.diagnosticsText();
+    const entries = copied.split('\n').filter(line => line.includes(' speech.transcript_state '));
+    assert.deepEqual(entries.map(line => {
+      const { utteranceId, state, reason } = JSON.parse(line.split(' speech.transcript_state ')[1]);
+      return [utteranceId, state, reason];
+    }), [
+      [oldId.slice(0, 8), 'sending', undefined],
+      [newId.slice(0, 8), 'sending', undefined],
+      [newId.slice(0, 8), 'sent', undefined],
+      [oldId.slice(0, 8), terminal, terminal === 'not-sent' ? 'delivery failed' : undefined],
+    ]);
+    const consoleLines = [...logs.mock.calls, ...warnings.mock.calls].flatMap(call => call.arguments);
+    assert.ok(consoleLines.includes(entries.at(-1)));
+    for (const secret of [first, second, 'Private failure payload', oldId, newId]) {
+      assert.ok(!copied.includes(secret) && consoleLines.every(line => !line.includes(secret)));
+    }
+  });
+}

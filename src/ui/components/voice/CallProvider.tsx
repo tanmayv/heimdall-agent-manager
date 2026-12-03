@@ -116,7 +116,7 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       return new WebSocket(url);
     },
     capture: openCapture,
-    playback: openPlayback,
+    playback: (playing, log) => openPlayback(playing, undefined, log),
     supportsOpus: supportsOggOpus,
     encodeOpus: encodeOggOpus,
     async send(target, text, voice, signal) {

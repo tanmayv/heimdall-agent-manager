@@ -86,6 +86,10 @@ try {
   await wait(count, ['desktop:capture.open', 1]);
   await wait(() => window.fixture.captions.includes('Ready.'));
   await q('voice-call-phase').getByText('Listening', { exact: true }).waitFor();
+  await page.context().grantPermissions(['clipboard-read'], { origin });
+  await q('voice-copy-diagnostics').click();
+  await q('conversation-call-strip').getByText('Voice diagnostics copied', { exact: true }).waitFor();
+  assert.match(await evaluate(() => navigator.clipboard.readText()), /call[.]phase .*"to":"listening"/);
   const idleWaveform = () => q('voice-playback-waveform').evaluate(canvas => {
     const context = canvas.getContext('2d');
     const { width, height } = canvas;

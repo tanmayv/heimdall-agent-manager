@@ -1,12 +1,14 @@
 import type { MicVAD } from '@ricky0123/vad-web';
 import { AUDIO_RATE } from './pcm';
 import type { VadSettings } from './vadSettings';
+import type { VoiceLog } from './diagnostics';
 
 export interface CaptureEvents {
   frame(samples: Float32Array, speech: boolean): void;
   start(onsetSamples?: number): void;
   end(valid: boolean): void;
   lost(): void;
+  log?: VoiceLog;
 }
 
 export interface Capture {
@@ -48,7 +50,13 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
           audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
         });
         if (signal.aborted) { for (const track of stream.getTracks()) track.stop(); signal.throwIfAborted(); }
-        for (const track of stream.getAudioTracks()) track.onended = events.lost;
+        for (const track of stream.getAudioTracks()) {
+          track.onended = events.lost;
+          if (events.log) {
+            const { sampleRate, channelCount } = track.getSettings?.() ?? {};
+            events.log('log', 'capture.track_open', { inputRate: sampleRate, channels: channelCount });
+          }
+        }
         if (audioContext?.audioWorklet && playbackReference) {
           // If a browser cannot run the extra graph, keep its native AEC
           // and the existing transcript fallback rather than losing the mic.
@@ -65,6 +73,7 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
               try { playbackReference.disconnect(echo); } catch { /* not connected */ }
             };
             const bypass = () => {
+              events.log?.('warn', 'capture.echo_processor_failed');
               // A worklet crash emits silence. Keep Silero on the same
               // stream and restore the browser-AEC mic path immediately.
               detachReference();
@@ -88,6 +97,7 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
             disconnectEcho?.();
             disconnectEcho = undefined;
             signal.throwIfAborted();
+            events.log?.('warn', 'capture.echo_setup_failed');
           }
         }
         return stream;
@@ -148,7 +158,7 @@ interface PendingPCM {
   after?: (() => void)[];
 }
 
-export function openPlayback(onPlaying: (playing: boolean) => void, useElement = phoneAudioRoute()): CallPlayback {
+export function openPlayback(onPlaying: (playing: boolean) => void, useElement = phoneAudioRoute(), log?: VoiceLog): CallPlayback {
   const context = new AudioContext();
   const gain = context.createGain();
   const analyser = context.createAnalyser();
@@ -174,6 +184,18 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
   let disposed = false;
   let activation = 0;
   let direct = !element;
+  const reportState = () => log?.('log', 'playback.context_state', {
+    state: context.state, contextRate: context.sampleRate, playbackRate: AUDIO_RATE,
+    route: direct ? 'destination' : 'media_element',
+    pendingBytes, pendingChunks: pending.length, scheduledBuffers: sources.size,
+  });
+  if (log) {
+    context.addEventListener('statechange', reportState);
+    if (element) element.onerror = () => {
+      if (!disposed) log('warn', 'playback.media_element_error', { mediaErrorCode: element.error?.code });
+    };
+    reportState();
+  }
   async function activate() {
     const revision = ++activation;
     // Both calls must start in the click stack. Keep the Web Audio route as
@@ -181,18 +203,22 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
     const audio = context.resume();
     const media = element && !direct ? element.play().catch(() => {
       if (disposed || revision !== activation || direct) return;
+      log?.('warn', 'playback.media_element_rejected');
       analyser.disconnect(sink!);
       analyser.connect(context.destination);
       direct = true;
+      reportState();
     }) : undefined;
     await Promise.all([audio, media]);
   }
   function suspend() {
     activation++;
     element?.pause();
-    void context.suspend().catch(() => {});
+    void context.suspend().catch(() => log?.('warn', 'playback.suspend_failed'));
   }
-  void activate().catch(() => {});
+  void activate().catch(() => {
+    if (!disposed) log?.('warn', 'playback.initial_resume_failed', { state: context.state });
+  });
   function clear() {
     clearTimeout(drainTimer);
     drainTimer = undefined;
@@ -226,6 +252,15 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
     schedule();
   }
   function drain() {
+    try { drainPending(); }
+    catch (error) {
+      log?.('warn', 'playback.schedule_failed', {
+        state: context.state, pendingBytes, pendingChunks: pending.length, scheduledBuffers: sources.size,
+      });
+      throw error;
+    }
+  }
+  function drainPending() {
     drainTimer = undefined;
     while (pending.length) {
       const item = pending[0];
@@ -283,7 +318,13 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
     push(pcm, scheduled) {
       if (disposed) return false;
       if (!pcm.length) return true;
-      if (pendingBytes + pcm.length > MAX_PENDING_PCM_BYTES || pending.length >= MAX_PENDING_PCM_CHUNKS) return false;
+      if (pendingBytes + pcm.length > MAX_PENDING_PCM_BYTES || pending.length >= MAX_PENDING_PCM_CHUNKS) {
+        log?.('warn', 'playback.queue_full', {
+          pendingBytes, pendingChunks: pending.length, incomingBytes: pcm.length,
+          scheduledBuffers: sources.size, maxPendingBytes: MAX_PENDING_PCM_BYTES, maxPendingChunks: MAX_PENDING_PCM_CHUNKS,
+        });
+        return false;
+      }
       pending.push({ pcm: pcm.slice(), offset: 0, scheduled });
       pendingBytes += pcm.length;
       if (drainTimer === undefined) drain();
@@ -303,12 +344,13 @@ export function openPlayback(onPlaying: (playing: boolean) => void, useElement =
       disposed = true;
       activation++;
       element?.pause();
-      if (element) { element.srcObject = null; element.remove(); }
+      if (element) { element.onerror = null; element.srcObject = null; element.remove(); }
       sink?.stream.getTracks().forEach(track => track.stop());
       clear();
       gain.disconnect();
       analyser.disconnect();
-      void context.close().catch(() => {});
+      if (log) context.removeEventListener('statechange', reportState);
+      void context.close().then(reportState, () => log?.('warn', 'playback.close_failed'));
     },
   };
 }
