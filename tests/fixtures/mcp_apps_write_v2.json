@@ -1,0 +1,60 @@
+{
+  "synthetic_fixture": true,
+  "now_ms": 1793430000000,
+  "request": {
+    "owner": "usr_mcp_task_fixture",
+    "client": "client-task-fixture",
+    "redirect": "https://client.example/callback",
+    "resource": "https://hub.example/api/v1/mcp",
+    "scope": "mcp:chains mcp:tasks:read mcp:tasks:write mcp:agents:read mcp:agents:write mcp:instances:read mcp:instances:control mcp:memories:read mcp:memories:write mcp:projects:read mcp:projects:write mcp:issues:read mcp:issues:write mcp:artifacts:read mcp:artifacts:write mcp:apps:read mcp:apps:write",
+    "grant": "grant-task-fixture",
+    "family": "family-task-fixture",
+    "revision": 1,
+    "expires_ms": 1793430300000
+  },
+  "directory": {
+    "version": 1,
+    "current_epoch": 1,
+    "root_device_id": "dev_857f27927dd0f798e94aac696bec2eff",
+    "head_hash": "1f89497780468edbc00e3a52c20665915d12620211545de7353d87be0580f27f",
+    "log": [
+      {
+        "seq": 1,
+        "statement": "heimdall-vault-statement/v2\ntype=genesis\nuser_id=usr_mcp_task_fixture\nseq=1\nprev_hash=\nissuer_device_id=dev_857f27927dd0f798e94aac696bec2eff\nissued_at_ms=1796277774748\nsubject_device_id=dev_857f27927dd0f798e94aac696bec2eff\nsubject_kind=browser\nsubject_sign_pub=04b5da086838f0d888cf5dac36ed8a482e33ccf958e58693c27301648ca3a486a0791177649ffeb3541809db69a947271fc6901ee4e2c533333659124abd3e2d5a\nsubject_ecdh_pub=04ec9743ca60bc3c2120e29df184356eaa275586f32a9f23329eb66246368bf6f5ac1e9e804568f84af30451003eca7623795beb09ada9ac3d1b65b77f90bf7b2c\nsubject_sign_alg=ecdsa-p256-sha256\nsubject_wrap_alg=ecdh-p256-hkdf-sha256-aes256gcm\nsubject_label_b64=Um9vdCBicm93c2Vy\nepoch=1\nepoch_commit=b5096fb75901a9497214ad345cad3addfaac2dc0c8967b5db1d6faf6c550bdbc\nwrap_sha256=795633b9ac6fa6c4d646233040f117f6799c6e8bac2129a121f1b17094d3e89c",
+        "signature": {
+          "alg": "ecdsa-p256-sha256",
+          "sig": "9d5d87612b62dae5cff7247d8799f0833505731511de6f2d0d97c15c7359f4b3550ada432c8bdd44e70e182498edb4f42d54968725179f63a11a424f77b1e8d0"
+        }
+      }
+    ],
+    "devices": [
+      {
+        "device_id": "dev_857f27927dd0f798e94aac696bec2eff",
+        "kind": "browser",
+        "label": "Root browser",
+        "fingerprint": "5649 c7d4 7897 2fff",
+        "status": "approved",
+        "sign_alg": "ecdsa-p256-sha256",
+        "wrap_alg": "ecdh-p256-hkdf-sha256-aes256gcm",
+        "sign_public_key": "04b5da086838f0d888cf5dac36ed8a482e33ccf958e58693c27301648ca3a486a0791177649ffeb3541809db69a947271fc6901ee4e2c533333659124abd3e2d5a",
+        "ecdh_public_key": "04ec9743ca60bc3c2120e29df184356eaa275586f32a9f23329eb66246368bf6f5ac1e9e804568f84af30451003eca7623795beb09ada9ac3d1b65b77f90bf7b2c"
+      }
+    ],
+    "retired_hints": [],
+    "reset": null
+  },
+  "hosted": {
+    "request": "ticket-task-fixture",
+    "consent": "{\"v\":2,\"owner\":\"usr_mcp_task_fixture\",\"vault_id\":\"857f27927dd0f798\",\"client\":\"client-task-fixture\",\"resource\":\"https://hub.example/api/v1/mcp\",\"scope\":\"mcp:chains mcp:tasks:read mcp:tasks:write mcp:agents:read mcp:agents:write mcp:instances:read mcp:instances:control mcp:memories:read mcp:memories:write mcp:projects:read mcp:projects:write mcp:issues:read mcp:issues:write mcp:artifacts:read mcp:artifacts:write mcp:apps:read mcp:apps:write\",\"grant\":\"grant-task-fixture\",\"family\":\"family-task-fixture\",\"revision\":1,\"mode\":\"hosted\",\"recipient\":\"mcp_576ca55b-c664-4937-b320-151a8d43f1be\",\"recipient_public_key\":\"049ee1a7099ad4faec420fabaa8acd5bf40d138a5b8fc53a67b289fb9b49bfe8e3a381f7a704935982e8b6ab53a4877bd91bea5e3392788a9e94f9facb6f620fab\",\"approver\":\"dev_857f27927dd0f798e94aac696bec2eff\",\"directory_version\":1,\"directory_head\":\"1f89497780468edbc00e3a52c20665915d12620211545de7353d87be0580f27f\",\"epoch\":1,\"issued_ms\":1793430000000,\"wrap_sha256\":\"581c6324dcb16ec7061293269afd86b090bb68a7e9878193f1a42cef350ecb41\"}",
+    "signature": "{\"alg\":\"ecdsa-p256-sha256\",\"sig\":\"bab23b5117d7a30187f049e28d9232e1b68752724245ae5b13f2426156fa0c8174340de37e60124ccde43ac61192958ae4e54aa01e1f040b1e0767440e33a5a3\"}",
+    "wrap_json": "{\"v\":1,\"alg\":\"ecdh-p256-hkdf-sha256-aes256gcm\",\"recipient_device_id\":\"mcp_576ca55b-c664-4937-b320-151a8d43f1be\",\"directory_version\":1,\"current_epoch\":1,\"ephemeral_public_key\":\"04ed4852bfd29d61be5a1c7689eb5c2bc22ce94b0755bebd5a7ccee6d803a16e45a2789e5e0c12d3a75076a1ccba733edfde9a9439ef93df048de8c76557147b52\",\"iv\":\"bffb44315f82208d433b0611\",\"ciphertext\":\"1b11d750b2bea3ba44b7237d5aedcb2994c73a489ec00313cac6205b6a26fe56746441fec69204b8abeb5830e16b0cb94b2334989a2f59d63d730bb6c4b2ad25d4a99c5e597723284a91872bf12e16a29bcab852b0dec493202b3fdf\",\"wrapped_by_device_id\":\"dev_857f27927dd0f798e94aac696bec2eff\",\"signature\":{\"alg\":\"ecdsa-p256-sha256\",\"sig\":\"d43c81e26667d4892caf94db6adf6a722b8eb97c91a15577459e5057a4e404c026d36a68fa90a677056468b417ba9d94b22d16505a8238fe108082501423a1b9\"}}",
+    "private_capability": "80a0350d8b61d6f60540893b6a1d234d324f53a1cedf55d5b6428eafcde3972d"
+  },
+  "device": {
+    "request": "ticket-task-fixture",
+    "consent": "{\"v\":2,\"owner\":\"usr_mcp_task_fixture\",\"vault_id\":\"857f27927dd0f798\",\"client\":\"client-task-fixture\",\"resource\":\"https://hub.example/api/v1/mcp\",\"scope\":\"mcp:chains mcp:tasks:read mcp:tasks:write mcp:agents:read mcp:agents:write mcp:instances:read mcp:instances:control mcp:memories:read mcp:memories:write mcp:projects:read mcp:projects:write mcp:issues:read mcp:issues:write mcp:artifacts:read mcp:artifacts:write mcp:apps:read mcp:apps:write\",\"grant\":\"grant-task-fixture\",\"family\":\"family-task-fixture\",\"revision\":1,\"mode\":\"device\",\"recipient\":\"\",\"recipient_public_key\":\"\",\"approver\":\"dev_857f27927dd0f798e94aac696bec2eff\",\"directory_version\":1,\"directory_head\":\"1f89497780468edbc00e3a52c20665915d12620211545de7353d87be0580f27f\",\"epoch\":1,\"issued_ms\":1793430000000,\"wrap_sha256\":\"\"}",
+    "signature": "{\"alg\":\"ecdsa-p256-sha256\",\"sig\":\"593dee28c2b5a52604f4c2b523dc75bc3c16d4d4c8651b85f3a4e40321a8528827a2e6a0b83e4828158a8fde33da7c26c770e868ae94db8edd6ea8904b4dd38b\"}",
+    "wrap_json": "",
+    "private_capability": ""
+  }
+}

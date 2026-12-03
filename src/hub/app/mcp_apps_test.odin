@@ -49,6 +49,11 @@ mcp_apps_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,hea
 	listed:=http.mcp_control_handler(h,{method="POST",path="/api/v1/mcp",headers=headers,body=strings.clone(`{"jsonrpc":"2.0","id":60,"method":"tools/list"}`,context.temp_allocator)})
 	for tool in ([]string{"apps.list","apps.get","apps.runs"}) do testing.expect(t,strings.contains(listed.body,strings.concatenate({`"`,tool,`"`},context.temp_allocator)),tool)
 	testing.expect(t,!mcp.scope_allows_tool("mcp:chains mcp:apps:write","apps.list") && !mcp.scope_allows_tool("mcp:chains mcp:apps:write","apps.runs"))
+	// Without mcp:apps:write the write tools are hidden and refused before any work.
+	for tool in ([]string{"apps.create","apps.update","apps.configure"}) do testing.expect(t,!strings.contains(listed.body,strings.concatenate({`"`,tool,`"`},context.temp_allocator)),tool)
+	h.mutate_apps=mcp_apps_write
+	hidden:=mcp_apps_test_error(t,mcp_task_test_call(h,headers,"apps.configure",json.Object{"request_id"=json.String("r1"),"app_id"=json.String("app_mine"),"env"=json.String("prod"),"action"=json.String("check")}))
+	testing.expect_value(t,hidden,"scope_missing")
 
 	// The experiment is off by default: one fixed code, nothing of the input echoed.
 	off:=mcp_apps_test_error(t,mcp_task_test_call(h,headers,"apps.get",json.Object{"app_id"=json.String("app_secret_probe")}))

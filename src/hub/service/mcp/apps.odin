@@ -3,6 +3,7 @@ package mcp
 import "core:crypto"
 import "core:encoding/json"
 import "core:strings"
+import auth "odin_test:hub/service/auth"
 import vault "odin_test:lib/vault"
 
 // Apps & Scripts reads (docs/mcp-capabilities.md "Apps"). The Hub builds the
@@ -20,8 +21,63 @@ APPS_VERSIONS_MAX :: 20
 APPS_TEXT_MAX :: 48*1024
 
 apps_tool :: proc(tool:string)->bool {switch tool {case "apps.list","apps.get","apps.runs":return true};return false}
+// apps.create, apps.update and apps.configure (mcp:apps:write). Grants, secret
+// values, volumes and app deletion have no MCP tool: they stay owner-only in the UI.
+apps_write :: proc(tool:string)->bool {switch tool {case "apps.create","apps.update","apps.configure":return true};return false}
 
-Apps_Arguments :: struct {app_id,project_id,env,run_id:string,limit:int}
+// fields: the plaintext name/description to seal, only those the caller sent.
+// has_release: release {kind, ref} was sent (apps.update).
+Apps_Arguments :: struct {
+	app_id,project_id,env,run_id:string,limit:int,
+	request_id,expected_revision,manifest_path,release_kind,release_ref,action,role,bridge_id:string,
+	has_release:bool,
+	fields:json.Object,
+}
+Apps_Command :: struct {tool,digest:string,args:Apps_Arguments,sealed:json.Object,replay_only:bool}
+// Returns the tool result JSON, or a code ("receipt_missing" from a replay_only probe).
+Apps_Write_Proc :: proc(ctx:rawptr,raw:string,view:Access_View,command:Apps_Command)->(string,string)
+
+// apps_write_digest binds every argument of one write, so a reused request_id
+// with different arguments is an idempotency_conflict. Plaintext name and
+// description are hashed, never stored.
+apps_write_digest :: proc(tool:string,a:Apps_Arguments)->string {
+	_,has_name:=a.fields["name"];_,has_description:=a.fields["description"]
+	encoded,_:=json.marshal(struct {v:int,tool,app_id,request_id,expected_revision,project_id,manifest_path,release_kind,release_ref,env,action,role,bridge_id,name,description:string,has_name,has_description,has_release:bool}{
+		1,tool,a.app_id,a.request_id,a.expected_revision,a.project_id,a.manifest_path,a.release_kind,a.release_ref,a.env,a.action,a.role,a.bridge_id,
+		resource_text(a.fields,"name"),resource_text(a.fields,"description"),has_name,has_description,a.has_release,
+	},allocator=context.temp_allocator)
+	defer if len(encoded)>0 do crypto.zero_explicit(raw_data(encoded),len(encoded))
+	return auth.sha256_hex(string(encoded))
+}
+
+// apps_revision is the stale-write guard of apps.update: it changes with every
+// settings write. name/description are hashed as stored (possibly sealed).
+apps_revision :: proc(app_id,name,description,manifest_path,release_kind,release_ref,updated_at:string)->string {
+	encoded,_:=json.marshal(struct {v:int,app_id,name,description,manifest_path,release_kind,release_ref,updated_at:string}{1,app_id,name,description,manifest_path,release_kind,release_ref,updated_at},allocator=context.temp_allocator)
+	return auth.sha256_hex(string(encoded))
+}
+
+// What apps.create, apps.update and apps.configure return. Never a name,
+// description or any secret: ids, codes and state only.
+Apps_Write_Result :: struct {
+	app_id:string,
+	slug:string `json:"slug,omitempty"`,
+	revision:string `json:"revision,omitempty"`,
+	env:string `json:"env,omitempty"`,
+	env_id:string `json:"env_id,omitempty"`,
+	action:string `json:"action,omitempty"`,
+	role:string `json:"role,omitempty"`,
+	bridge_id:string `json:"bridge_id,omitempty"`,
+	status:string,
+	changed:bool,
+	// apps.update: a new publish rule; machines must be granted again in the UI.
+	regrant_required:bool `json:"regrant_required,omitempty"`,
+	// apps.configure check.
+	found:Maybe(bool) `json:"found,omitempty"`,
+	version_id:string `json:"version_id,omitempty"`,
+	commit:string `json:"commit,omitempty"`,
+	reason:string `json:"reason,omitempty"`,
+}
 
 // body: the reply with each app's name and description still as stored.
 // names: the `app` records to open; empty when nothing needs a decrypting party.

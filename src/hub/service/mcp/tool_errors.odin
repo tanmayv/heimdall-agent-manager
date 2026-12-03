@@ -64,6 +64,9 @@ tool_not_found :: proc(tool:string)->(arguments,tools:string) {
 	case "apps.list":return "project_id","projects.list"
 	case "apps.get":return "app_id","apps.list"
 	case "apps.runs":return "app_id, env and run_id","apps.list and apps.runs"
+	case "apps.create":return "project_id","projects.list"
+	case "apps.update":return "app_id","apps.list"
+	case "apps.configure":return "app_id and bridge_id","apps.list and bridges.list"
 	case "fleet.status","fleet.retry":return "bridge_id and application_id","bridges.list and fleet.apply"
 	}
 	// chains.get, chains.update, chains.message and events.wait.

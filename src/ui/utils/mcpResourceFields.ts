@@ -48,9 +48,10 @@ export const resourceSpecs: Record<string, { fields: string[]; text: string[] }>
 };
 export const resourceToolKinds: Record<string, string> = { 'artifacts.list': 'artifact', 'artifacts.get': 'artifact', 'memories.list': 'memory', 'memories.get': 'memory', 'projects.list': 'project', 'projects.get': 'project', 'issues.list': 'issue', 'issues.get': 'issue' };
 export async function sealResourceFields(tool: string, input: unknown, keyring: VaultKeyring): Promise<string> {
-  const kind = ({ 'artifacts.create': 'artifact', 'artifacts.update': 'artifact', 'memories.create': 'memory', 'memories.update': 'memory', 'projects.create': 'project', 'projects.update': 'project', 'issues.create': 'issue', 'issues.update': 'issue', 'issues.comment': 'issue_comment' } as Record<string, string>)[tool];
+  const kind = ({ 'artifacts.create': 'artifact', 'artifacts.update': 'artifact', 'memories.create': 'memory', 'memories.update': 'memory', 'projects.create': 'project', 'projects.update': 'project', 'issues.create': 'issue', 'issues.update': 'issue', 'issues.comment': 'issue_comment', 'apps.create': 'app', 'apps.update': 'app' } as Record<string, string>)[tool];
   if (!kind || !input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid resource fields');
-  const allowed = kind === 'issue_comment' ? ['body'] : kind === 'project' || tool === 'artifacts.update' ? ['name', 'description'] : resourceSpecs[kind].text;
+  // Matches vault.control_resource_limits: apps seal only name and description (CONTROL_SEAL_APP).
+  const allowed = kind === 'issue_comment' ? ['body'] : kind === 'project' || kind === 'app' || tool === 'artifacts.update' ? ['name', 'description'] : resourceSpecs[kind].text;
   const output: Record<string, string> = {};
   if ('content_base64' in input) {
     if (tool !== 'artifacts.create' || 'content' in input) throw new Error('Invalid resource fields');

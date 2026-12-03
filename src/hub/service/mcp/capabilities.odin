@@ -63,8 +63,9 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	case "issues.create","issues.update","issues.delete","issues.comment":capability="mcp:issues:write"
 	case "artifacts.list","artifacts.get":capability="mcp:artifacts:read"
 	case "artifacts.create","artifacts.update","artifacts.delete":capability="mcp:artifacts:write"
-	// mcp:apps:write gates the M2/M3 write tools; it never implies these reads.
+	// Neither apps capability implies the other.
 	case "apps.list","apps.get","apps.runs":capability="mcp:apps:read"
+	case "apps.create","apps.update","apps.configure":capability="mcp:apps:write"
 	case:return false
 	}
 	return vault.control_scope_has(scope,capability)

@@ -20,8 +20,8 @@ read add `list/get`; their writes add `create/update/archive`. Issue read adds
 `list/get`; issue write adds `create/update/delete/comment`. Artifact read adds
 `artifacts.list/get`; artifact write adds `artifacts.create/update/delete`. Apps read
 (`mcp:apps:read`) adds `apps.list`, `apps.get` and `apps.runs`; apps write
-(`mcp:apps:write`) is reserved for the app write and control tools and adds no tool
-yet ([Apps](#apps)).
+(`mcp:apps:write`) adds `apps.create`, `apps.update` and `apps.configure`
+([Apps](#apps)). Neither implies the other.
 
 The optional scopes are `mcp:<resource>:read` and `mcp:<resource>:write` for tasks,
 agents, memories, projects, issues, artifacts and apps. Runtime sessions use
@@ -442,17 +442,21 @@ the settings commit. Recovery stores public grant bindings, never raw tokens.
 
 ## Apps
 
-Apps & Scripts ([apps-api.md](apps-api.md)) are readable with `mcp:apps:read`.
-Every read goes through the apps service as the owner, so `app_authorize` decides
-access exactly as for the owner's own HTTP calls: another owner's app or run answers
-like a missing one. Writes, secret values, grants, volume deletion and app deletion
-are not available over MCP.
+Apps & Scripts ([apps-api.md](apps-api.md)) are readable with `mcp:apps:read` and
+writable with `mcp:apps:write`. Every call goes through the apps service as the
+owner, so `app_authorize` decides access exactly as for the owner's own HTTP calls:
+another owner's app or run answers like a missing one. Grants (which machines may run
+an app), secret values, volume deletion and app deletion stay owner-only in the
+Heimdall UI; no MCP tool reaches them.
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `apps.list` | `project_id?` | `{apps, count}`: each app with slug, state, publish rule, newest version, `checked_at`/`check_error` and both environments (`prod`, `dev`) with status, `update_available`, `url`, newest run, role bindings and `granted_on` |
 | `apps.get` | `app_id` | `{app}`: as in the list, plus up to 20 `versions` newest first (`versions_truncated` when there are more), and per environment `grants` (`bridge_id`, `granted_at`, `state`: `granted` or the code a bridge would refuse with now), `secrets`, `secrets_missing` and `package_known` |
 | `apps.runs` | `app_id` + `env`, `limit?` (default 50, max 200); or `run_id` alone | `{app_id, env, env_id, runs, count}` newest first; or `{run}` with its `processes` and the bridge of each |
+| `apps.create` | `request_id`, `project_id`, `name`, `description?`, `manifest_path`, `release: {kind: branch\|tag, ref}` | `{app_id, slug, revision, status, changed}` |
+| `apps.update` | `request_id`, `app_id`, `expected_revision`, and at least one of `name`, `description`, `release` | `{app_id, slug, revision, status, changed, regrant_required?}` |
+| `apps.configure` | `request_id`, `app_id`, `env` (`prod`\|`dev`), `action`: `bind` (`role`, `bridge_id`), `unbind` (`role`) or `check` | bind/unbind: `{app_id, env, env_id, action, role, bridge_id?, status, changed}`; check: also `found`, `version_id` (prod), `commit` or `reason` |
 
 Secret status is what `list_secrets` shows: `name`, `set`, `version`, the reference
 source (`from`) and `changed_at`, never a value or ciphertext. `secrets_missing`
@@ -468,11 +472,57 @@ names, through the device or hosted read relay: only `app` records with `app_id`
 cannot be opened is `decryption_unavailable`; a sealed value is never returned.
 `apps.runs`, and `apps.list` with no apps, relay nothing and need no decrypting party.
 
+### App writes
+
+`apps.create` records an app and its `prod` and `dev` environments in one of the
+owner's projects. The manifest `.ninjy/apps/<slug>.json` must already be committed:
+`manifest_path` names it and gives the slug, and the Hub learns its contents later
+from a granted bridge. `release` is the prod publish rule, a branch or a tag pattern.
+A new app runs nowhere until the owner grants machines in the UI.
+
+`apps.update` changes `name`, `description` or `release`; omitted fields stay and the
+manifest path cannot change. `expected_revision` is the `revision` of `apps.get`,
+`apps.list` or the last write (a hash of the stored settings); a stale one returns
+`revision_conflict: read apps.get again ...`. A new release rule takes effect with the
+next check, and the owner must grant machines again because a grant names the rule:
+the result then says `regrant_required: true`. The same rule again is a `noop`.
+
+`name` (1-120 bytes) and `description` (at most 4000 bytes) are sealed before the apps
+service sees them, as for projects: the Hub relays only those two fields to the
+device or hosted party as a `seal_resource` job for `apps.create`/`apps.update`
+(`vault.CONTROL_SEAL_APP`), checks that each sealed value is an envelope of the
+grant's vault and epoch, and stores the ciphertext. Results carry ids and codes,
+never the name or description.
+
+`apps.configure` acts on one environment:
+
+- `bind` places `role` on one of the owner's bridges (`bridge_id`), counting from the
+  next start. Another owner's or a missing bridge returns
+  `not_found: check bridge_id with bridges.list`. Once the environment's package is
+  known, the role must be one the manifest declares for a process or script, else
+  `role_unknown: ...`; before that any manifest identifier is accepted. Binding an
+  unchanged role is a `noop`. Binding never grants.
+- `unbind` removes the binding of `role`; a role that is not bound is a `noop`.
+- `check` looks for a new version now through a bound or granted bridge, as the
+  Apps page's Check does. No transaction stays open while the bridge is asked. A
+  look that fails is a result, `found: false` with a `reason` code (`grant_missing`,
+  `bridge_offline`, `rule_changed`, ...), never the bridge's message.
+
+All three take a `request_id` (up to 128 bytes): the receipt is stored with the
+change, and the same `request_id` with the same arguments returns the stored result
+(`apps.create` adds `replayed: true`) without sealing again; changed arguments return
+`idempotency_conflict`. A refusal of the apps service is a fixed code
+(`app_exists`, `app_delete_pending`, `invalid_arguments`, `not_found: ...`), never its
+message.
+
+### Experiment and refusals
+
 Every apps tool first checks the owner's `apps` experiment. When it is off the tool
 returns the fixed code `apps_experiment_disabled`, without echoing any argument.
 A missing or foreign record returns `not_found: check <arguments> with <tools>`
-(`project_id` with `projects.list`, `app_id` with `apps.list`, or `app_id, env and
-run_id` with `apps.list and apps.runs`).
+(`project_id` with `projects.list`, `app_id` with `apps.list`, `app_id, env and
+run_id` with `apps.list and apps.runs`, or `app_id and bridge_id` with `apps.list and
+bridges.list` for `apps.configure`).
 
 ## Memories, projects and issues
 

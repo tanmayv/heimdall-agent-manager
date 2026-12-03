@@ -18,6 +18,8 @@ import jsonx "odin_test:lib/jsonx"
 MCP_App_Wire :: struct {
 	app_id, project_id, slug, name, description, state, manifest_path: string,
 	deleting:       bool,
+	// apps.update's expected_revision.
+	revision:       string,
 	release:        struct {kind, ref: string},
 	newest_version: Maybe(MCP_App_Version_Wire),
 	checked_at, check_error: string,
@@ -110,6 +112,7 @@ mcp_app_wire :: proc(hosts:domain.App_Hosts,view:apps.App_View)->(w:MCP_App_Wire
 		state=domain.APP_STATE_NAMES[a.state],deleting=a.deleting,manifest_path=a.manifest_path,
 		release={domain.APP_RELEASE_KIND_NAMES[a.release_kind],a.release_ref},
 		checked_at=a.checked_at,check_error=a.check_error,created_at=a.created_at,updated_at=a.updated_at,
+		revision=mcp_app_revision(a),
 	}
 	if newest,known:=view.newest.?;known do w.newest_version=mcp_app_version_wire(newest,newest.version_id)
 	w.envs=make([]MCP_App_Env_Wire,len(view.envs),context.temp_allocator)

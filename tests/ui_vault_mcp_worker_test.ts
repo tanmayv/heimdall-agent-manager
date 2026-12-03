@@ -283,3 +283,24 @@ test('apps reads open only the app name and description under signed mcp:apps:re
   assert.deepEqual(await read({ app_id: 'app_a', name: 'Plain', description_error: 'field_too_large' }, 'apps.list'), { app_id: 'app_a', name: 'Plain', description_error: 'field_too_large' });
   await assert.rejects(read({ app_id: 'app_a', name: `${token.slice(0, -8)}` }), 'malformed armor fails closed');
 });
+
+test('apps.create/apps.update seal only the app name and description under signed mcp:apps:write', async () => {
+  for (const tool of ['apps.create', 'apps.update']) {
+    assert.equal(mcpJobScopeAllowed('mcp:chains mcp:apps:write', tool, 'seal_resource'), true, tool);
+    assert.equal(mcpJobScopeAllowed('mcp:chains mcp:apps:read', tool, 'seal_resource'), false, 'read never implies write');
+    assert.equal(mcpJobScopeAllowed('mcp:chains mcp:apps:write', tool, 'read'), false);
+  }
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:apps:write', 'apps.configure', 'seal_resource'), false, 'configure relays nothing');
+  const f = await mcpWorkerFixture(Date.now(), 'mcp:chains mcp:apps:write');
+  const seal = async (fields: Record<string, unknown>) => {
+    const job = { ...f.job, tool: 'apps.create', operation: 'seal_resource' as const, payload: JSON.stringify(fields) };
+    job.digest = await mcpJobDigest(job);
+    await verifyMcpWorkerJob(job, f.identity, f.chain, job.resource, f.now);
+    return JSON.parse(await transformMcpWorkerJob(job, f.keyring));
+  };
+  const sealed = await seal({ name: 'My app', description: 'About it' });
+  assert.deepEqual(Object.keys(sealed).sort(), ['description', 'name']);
+  for (const value of Object.values(sealed)) assert.ok(String(value).startsWith('vault:v2:'));
+  await assert.rejects(seal({ name: 'My app', manifest_path: '.ninjy/apps/a.json' }), 'only name and description');
+  await assert.rejects(seal({ name: '  ' }), 'blank name');
+});

@@ -35,6 +35,7 @@ export function mcpJobScopeAllowed(scope: string, tool: string | undefined, oper
   if (!tool) return operation === 'read' || operation === 'seal';
   // Only a sealed app name/description is relayed (vault.control_job_scope_ok).
   if (['apps.list', 'apps.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:apps:read');
+  if (['apps.create', 'apps.update'].includes(tool)) return operation === 'seal_resource' && scope.split(' ').includes('mcp:apps:write');
   if (['agents.list', 'agents.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:agents:read');
   if (['bridges.list', 'providers.list', 'instances.list', 'instances.get'].includes(tool)) return operation === 'read' && scope.split(' ').includes('mcp:instances:read');
   if (['agents.create', 'agents.update', 'agents.archive'].includes(tool)) return operation === 'seal_agent' && scope.split(' ').includes('mcp:agents:write');
