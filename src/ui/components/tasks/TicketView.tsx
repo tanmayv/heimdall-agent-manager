@@ -100,7 +100,7 @@ function useElementWidth(el: HTMLElement | null): number {
  * a side column once the tab is wide enough. Live from WebSocket-patched caches.
  */
 export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobile = false, focus, onFocusConsumed, onShowBoard, onOpenTicket, onSwitchTicket, onOpenAgent, onTitle }) => {
-  const ctx = useChainTickets(chainId);
+  const ctx = useChainTickets(chainId, { includeAgentStatus: true });
   // A callback ref: the root mounts only once the ticket has loaded.
   const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
   const width = useElementWidth(rootEl);

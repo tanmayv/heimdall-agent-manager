@@ -2,13 +2,11 @@ import React, { useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { Alert, Button, ButtonLink, EmptyState, Icon, IconButton, Menu, Tab, Tabs, TabsList, Text } from '@ui';
 import type { TaskWire } from '../../api/taskWire';
-import type { TaskChainFleet } from '../../api/endpoints/taskChains';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { isVaultArmored } from '../../utils/vaultContent';
 import { buildRouteHash } from '../../utils/appLocation';
 import { VaultText } from '../vault/VaultText';
 import { BoardTicketCard, type TicketOpenFocus } from './BoardTicketCard';
-import { TicketFleetTable } from './TicketFleetTable';
 import { useTicketClock } from './useTicketClock';
 import type { TaskEditField } from './TaskEditModal';
 import { EMPTY_TASK_NAMES, type TaskNames } from './taskNames';
@@ -23,7 +21,6 @@ import {
   progressSegments,
   type BoardFilter,
   type FinishedOrder,
-  type FleetMachine,
 } from './ticketModel';
 
 /** Finished rows shown before "Show N more" (REQ-B6). */
@@ -37,14 +34,11 @@ export interface TicketBoardProps {
   summaryTasks?: TaskWire[];
   keys: Map<string, string>;
   names?: TaskNames;
-  machines: FleetMachine[];
-  chainFleets?: TaskChainFleet[];
   chainKind?: string;
   /** Replacement links found so far (gap G2): old task id → new task id. */
   replacedBy?: Record<string, string>;
   isMobile?: boolean;
   onOpenTicket: (taskId: string, focus?: TicketOpenFocus) => void;
-  onOpenAgent: (instanceId: string, name: string) => void;
   onEditTicket: (taskId: string, field: TaskEditField) => void;
   onNewTask?: () => void;
   onOpenStaffing?: () => void;
@@ -89,8 +83,8 @@ export function VaultLockedBanner({ debugId, editing = false }: { debugId: strin
 
 /**
  * The Tickets board in the aux pane (ticket board spec, REQ-B1..B7): a summary
- * header that leads with what needs you, the progress bar and filter, the fleet
- * table, then the ticket groups. Every value comes from cached queries patched by
+ * header that leads with what needs you, the progress bar and filter, then the
+ * ticket groups. Every value comes from cached queries patched by
  * WebSocket events; the only timer is the local clock for elapsed-time labels.
  */
 export const TicketBoard: React.FC<TicketBoardProps> = ({
@@ -99,12 +93,10 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
   summaryTasks = tasks,
   keys,
   names = EMPTY_TASK_NAMES,
-  machines,
   chainKind = '',
   replacedBy = {},
   isMobile = false,
   onOpenTicket,
-  onOpenAgent,
   onEditTicket,
   onNewTask,
   onOpenStaffing,
@@ -212,8 +204,6 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
       </header>
 
       {masked && <VaultLockedBanner debugId="ticket-board-vault-locked" />}
-
-      <TicketFleetTable machines={machines} now={now} isMobile={isMobile} onOpenStaffing={onOpenStaffing} onOpenTicket={(id) => onOpenTicket(id)} onOpenAgent={onOpenAgent} />
 
       {workSlot}
       {hasWorkflowRuns && tasks.length > 0 && <Text role="overline" tone="faint">Tickets {tasks.length}</Text>}

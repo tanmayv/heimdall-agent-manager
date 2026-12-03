@@ -46,7 +46,7 @@ export interface TaskChainOverviewProps {
    * to the board.
    */
   onOpenTicket?: (taskId: string, title: string, focus?: TicketOpenFocus) => void;
-  /** An agent row: that agent's conversation in Main. Defaults to the chat route. */
+  /** Opens a ticket agent’s conversation in Main. Defaults to the chat route. */
   onOpenAgent?: (instanceId: string, name: string) => void;
 }
 
@@ -120,7 +120,7 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
   const [publishError, setPublishError] = useState('');
 
   const ctx = useChainTickets(chainId);
-  const { chain, tasks, tickets, keys, names, fleets, machines } = ctx;
+  const { chain, tasks, tickets, keys, names, fleets } = ctx;
 
   const openTicket = React.useCallback(
     (taskId: string, focus?: TicketOpenFocus) => {
@@ -229,12 +229,9 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
             summaryTasks={currentTasks}
             keys={keys}
             names={names}
-            machines={machines}
-            chainFleets={fleets}
             chainKind={String(chain.kind || '')}
             isMobile={isMobile}
             onOpenTicket={openTicket}
-            onOpenAgent={openAgent}
             onEditTicket={editTicket}
             onNewTask={() => setShowNewTaskModal(true)}
             onOpenStaffing={() => setShowStaffing(true)}

@@ -19,24 +19,24 @@ export interface ChainTickets {
   fleets: any[];
   bridges: any[];
   machines: FleetMachine[];
-  coordinatorInstanceId: string;
   isLoading: boolean;
   error: unknown;
 }
 
 /**
- * The chain data both ticket views read (spec "Data: API calls"): chain detail,
- * fleets, live agents, agent names and bridges. All of it is RTK cache kept
+ * Both ticket views read the chain summary and lean task list, along with
+ * fleet configuration, agent names and bridges. Ticket details can also
+ * request live agent status. The RTK Query cache is kept
  * current by the user WebSocket (wsInvalidation.ts); nothing here polls.
  */
-export function useChainTickets(chainId: string): ChainTickets {
+export function useChainTickets(chainId: string, { includeAgentStatus = false } = {}): ChainTickets {
   const skip = !chainId;
   const summary = useFetchTaskChainSummaryQuery({ chainId }, { skip });
   const list = useFetchTaskSummariesQuery({ chainId }, { skip });
   const { data: fleetsData } = useGetTaskChainFleetsQuery({ chainId }, { skip });
   const { data: bridgesData } = useListBridgesQuery();
   const { data: identitiesData } = useListAgentIdentitiesQuery();
-  const { data: liveData } = useGetAgentsLiveQuery();
+  const { data: liveData } = useGetAgentsLiveQuery(undefined, { skip: skip || !includeAgentStatus });
 
   const chain: any = summary.currentData?.chain || null;
   const tasks: TaskWire[] = useMemo(() => list.currentData?.tasks || [], [list.currentData?.tasks]);
@@ -56,7 +56,7 @@ export function useChainTickets(chainId: string): ChainTickets {
   const names = useMemo(() => buildTaskNames({ tasks, members, bridges, identities }), [tasks, members, bridges, identities]);
   const machines = useMemo(
     () =>
-      buildFleetMachines({
+      includeAgentStatus ? buildFleetMachines({
         tasks,
         members,
         fleets,
@@ -65,9 +65,9 @@ export function useChainTickets(chainId: string): ChainTickets {
         coordinatorInstanceId,
         keys,
         agentName: names.agent,
-      }),
-    [tasks, members, fleets, bridges, liveChain, coordinatorInstanceId, keys, names],
+      }) : [],
+    [includeAgentStatus, tasks, members, fleets, bridges, liveChain, coordinatorInstanceId, keys, names],
   );
 
-  return { chain, tasks, tickets, keys, names, fleets, bridges, machines, coordinatorInstanceId, isLoading: summary.isLoading || list.isLoading, error: summary.error || list.error };
+  return { chain, tasks, tickets, keys, names, fleets, bridges, machines, isLoading: summary.isLoading || list.isLoading, error: summary.error || list.error };
 }
