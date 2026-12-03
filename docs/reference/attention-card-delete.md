@@ -12,8 +12,9 @@ Code: [`card_discard.odin`](../../src/hub/service/card/card_discard.odin).
 refused. `ham-ctl hub cards discard <card-id>` is the user command.
 
 An agent instance may still withdraw a pending action card it created itself
-(`ham-ctl cards discard`). It can never delete a ticket, question, memory or placement card, or
+(`ham-ctl action discard <card-id>`). It can never delete a ticket, question, memory or placement card, or
 a card someone else created, nor change the status or expiry of a card with PATCH (`403`).
+See [Recalling pending requests you sent](recall-pending-requests.md) for agent-side recall.
 
 The body is optional. A client sends back what it showed, and gets `409` when the card shows
 something newer:
