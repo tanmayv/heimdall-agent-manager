@@ -70,6 +70,9 @@ voice_playback_handler :: proc(h: ^Voice_Handlers, req: Request, auth: c.Auth_Co
 	speaker := speech.language_voice(profile.voice_by_language, language, provider.config.voice)
 	result, err := voice_relay_resolving_app(h, auth, provider, target, {op = "tts", text = clip}, true, speaker)
 	if err.code != .None do return voice_error(req, err)
+	if !result.ok && speech.elevenlabs_provider_failure(result.error) {
+		return voice_error(req, d.domain_error(.Conflict, result.error))
+	}
 	if !result.ok || result.audio_b64 == "" || result.audio_format != "pcm" || result.sample_rate != 24000 {
 		return voice_error(req, d.domain_error(.Conflict, "the provider could not read this message aloud"))
 	}

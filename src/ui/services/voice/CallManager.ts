@@ -3,6 +3,7 @@ import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS, VAD_SAMPLE_RATE, type VadSettings
 import { AUDIO_RATE, audioFrame, FRAME_BYTES, pcm16 } from './pcm';
 import { callCommand, couldBeCallCommand } from './callCommands';
 import { bridgeVoiceError, shortProviderId, shortVoiceId, VoiceDiagnostics, type VoiceLog } from './diagnostics';
+import { elevenLabsErrorText } from './providerError';
 
 export interface CallTarget {
   agentId: string;
@@ -1479,7 +1480,7 @@ export class CallManager {
           ...info, wireTurnId: shortVoiceId(event.turn_id),
           wireTurnSeq: Number.isSafeInteger(event.turn_seq) && event.turn_seq >= 0 ? event.turn_seq : undefined,
         });
-        this.error(r, info.code, speechServiceError(event.error));
+        this.error(r, info.code, elevenLabsErrorText(event.error) ?? speechServiceError(event.error));
         break;
       }
     }

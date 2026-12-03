@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
@@ -731,6 +732,7 @@ bridge_voice_tts_free_job :: proc(job: ^Bridge_Voice_TTS) {
 	delete(job.text)
 	delete(job.segment_id)
 	delete(job.turn)
+	delete(string(job.error), runtime.heap_allocator())
 	delete(job.audio)
 	free(job)
 }
@@ -815,7 +817,8 @@ bridge_voice_tts_worker :: proc(data: rawptr) {
 	err: speech.Speech_Error
 	defer {
 		sync.mutex_guard(&job.mu)
-		job.error, job.done = err, true
+		// The speech adapter can return an error backed by the worker temp arena.
+		job.error, job.done = speech.Speech_Error(strings.clone(string(err), runtime.heap_allocator())), true
 	}
 	entry := job.attachment
 	cmd, _ := entry.tts_command.?

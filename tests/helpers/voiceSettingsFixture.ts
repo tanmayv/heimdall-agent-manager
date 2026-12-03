@@ -53,7 +53,7 @@ export function voiceSettingsFixture({
   let revision = 0;
   let secretFailure = false;
   let secretReceipt: Promise<void> | undefined;
-  let testFailure = false;
+  let testFailure = '';
   let discoveryFailure = false;
   type WireRequest = { path: string; method: string; body: string };
   const requests: WireRequest[] = [];
@@ -144,9 +144,9 @@ export function voiceSettingsFixture({
     }
     if (action === 'test') {
       if (pending) return error('Voice connection changed; re-enter voice credentials', 409);
-      const result: VoiceTestResult = { ok: !testFailure, error: testFailure ? 'voice_provider_http_error' : '',
+      const result: VoiceTestResult = { ok: !testFailure, error: testFailure,
         text: '', language: '', audio_b64: '', audio_format: '', sample_rate: 0, metrics: { elapsed_ms: 27 } };
-      testFailure = false;
+      testFailure = '';
       if (result.ok) switch (payload.op) {
         case 'health': result.models = [{ id: 'fixture-kokoro', voices: ['af_heart', 'hf_alpha'] }, { id: 'fixture-whisper' }]; break;
         case 'stt': result.text = 'Heimdall test transcript'; result.language = 'en'; break;
@@ -163,5 +163,5 @@ export function voiceSettingsFixture({
     }
     return reply(existing);
   };
-  return { fetchMock, requests, whenRequest, failNextDiscovery: () => { discoveryFailure = true; }, pauseNextSecretUntil: (receipt: Promise<void>) => { secretReceipt = receipt; }, failNextSecret: () => { secretFailure = true; }, failNextTest: () => { testFailure = true; } };
+  return { fetchMock, requests, whenRequest, failNextDiscovery: () => { discoveryFailure = true; }, pauseNextSecretUntil: (receipt: Promise<void>) => { secretReceipt = receipt; }, failNextSecret: () => { secretFailure = true; }, failNextTest: (reason = 'voice_provider_http_error') => { testFailure = reason; } };
 }

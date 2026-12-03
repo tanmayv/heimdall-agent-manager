@@ -610,7 +610,7 @@ voice_http_playback_uses_configured_provider :: proc(t: ^testing.T) {
 	defer project.bridge_runtime_registry_mark_offline(&registry, bridge_id, gen)
 	reader := bridge_ws_reader_make(client)
 	defer bridge_ws_reader_destroy(&reader)
-	for spoken, i in ([2]string{"नमस्ते!", "Then continue with ."}) {
+	for spoken, i in ([3]string{"नमस्ते!", "Then continue with .", "Then continue with ."}) {
 		// Offset is a UTF-8 byte offset, not a character count.
 		request.offset = len("नमस्ते!") if i > 0 else 0
 		wire, _ := json.marshal(request, allocator = context.temp_allocator)
@@ -637,6 +637,10 @@ voice_http_playback_uses_configured_provider :: proc(t: ^testing.T) {
 				url, _ := httpc.url_from_parts("http", "127.0.0.1", command.config.location.port)
 				result = speech.run_provider_test({config = command.config, url = url}, command)
 			}
+		if i == 2 {
+				result = {type = "voice_test_result", command_id = command.command_id,
+					error = "voice_elevenlabs_provider_error: voice_not_found - Choose another voice."}
+			}
 			result_wire, _ := json.marshal(result, allocator = context.temp_allocator)
 			replied = bridge_runtime.runtime_command_result_for_connection(&registry, bridge_id, gen, command.command_id, string(result_wire))
 		}
@@ -644,6 +648,11 @@ voice_http_playback_uses_configured_provider :: proc(t: ^testing.T) {
 		thread.join(worker)
 		thread.destroy(worker)
 		defer delete(job.response, runtime.default_allocator())
+		if i == 2 {
+			testing.expect_value(t, job.status, 409)
+			testing.expect(t, strings.contains(job.response, "voice_elevenlabs_provider_error: voice_not_found - Choose another voice."))
+			continue
+		}
 		testing.expectf(t, job.status == 200, "%d %s", job.status, job.response)
 		reply: struct {data: Voice_Playback_Clip}
 		testing.expect(t, json.unmarshal_string(job.response, &reply, allocator = context.temp_allocator) == nil)

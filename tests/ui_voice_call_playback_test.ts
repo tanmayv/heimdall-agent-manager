@@ -100,6 +100,14 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     beginSpeech, endSpeech, speechFrame, speechFrames, deliverTranscript, say, spoken, voiceInputs, sendPCM, releases };
 }
 
+test('shows sanitized ElevenLabs diagnostics when call speech fails', async t => {
+  const f = await fixture(t);
+  f.control({ type: 'error', error: 'voice_elevenlabs_provider_error: quota_exceeded - Check your credits.' });
+  assert.equal(f.manager.snapshot().error?.text, 'ElevenLabs could not generate speech. quota_exceeded - Check your credits.');
+  f.control({ type: 'error', error: { unexpected: true } });
+  assert.equal(f.manager.snapshot().error?.text, 'The speech service reported an error.');
+});
+
 test('spoken mute keeps STT open without ducking or sending muted speech to the agent', async t => {
   const ducks: boolean[] = [];
   const f = await fixture(t, () => ({ ...playbackStub(), duck: value => ducks.push(value) }));
