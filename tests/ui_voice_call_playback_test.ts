@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { CallManager, type CallEnvironment, type VoiceInput } from '../src/ui/services/voice/CallManager.ts';
 import { callCommand, couldBeCallCommand } from '../src/ui/services/voice/callCommands.ts';
-import { deliveryObservation } from '../src/ui/services/voice/assistantObservation.ts';
+import { deliveryObservation, observeAssistantOutput, publishAssistantOutput } from '../src/ui/services/voice/assistantObservation.ts';
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
 import { PlaybackEchoCanceller } from '../src/ui/services/voice/echoCapture.js';
 import { AUDIO_RATE, FRAME_BYTES } from '../src/ui/services/voice/pcm.ts';
@@ -312,6 +312,100 @@ test('a durable reply inserts the missing suffix before a late final snapshot ar
   assert.equal(f.manager.snapshot().active?.state, 'listening');
 });
 
+function liveAssistantReply(t, f: Awaited<ReturnType<typeof fixture>>) {
+  t.after(observeAssistantOutput(f.manager.observe));
+  return (body: string, revision: number, tail = false, message_status = 'pending', stop_reason = '') => {
+    publishAssistantOutput({ event: 'assistant_segment', kind: 'text', conversation_id: 'chat',
+      message_id: tail ? 'tail' : 'reply', turn_id: tail ? 'acp:s1' : 'acp', input_ids: ['spoken'],
+      body, revision, message_status, stop_reason });
+  };
+}
+
+test('a tool-separated reply still speaks in order when the later snapshot arrives first', async t => {
+  const f = await fixture(t);
+  const live = liveAssistantReply(t, f);
+  f.acknowledge('spoken');
+  live('Checking. ', 1);
+  // The bridge was publishing revision 1 when the tool closed segment zero.
+  // Its replacement can move behind the new segment in the outbox.
+  live('The checks passed. ', 1, true);
+  live('Checking. Thanks for waiting. ', 2, false, 'complete');
+  await setImmediate();
+  const final = 'Checking. Thanks for waiting. The checks passed. There are no warnings.';
+  f.observe(final, ['spoken'], { final: true });
+  live('The checks passed. There are no warnings.', 2, true, 'complete', 'end_turn');
+  f.observe(final, ['spoken'], { final: true });
+  await setImmediate();
+
+  assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
+    { text: 'Checking. ', final: false },
+    { text: 'Thanks for waiting. ', final: false },
+    { text: 'The checks passed. ', final: false },
+    { text: 'There are no warnings.', final: true },
+  ]);
+  assert.equal(new Set(f.tts().map(item => item.turn_id)).size, 1);
+});
+
+test('a live terminal snapshot cannot close the turn ahead of an earlier segment', async t => {
+  const f = await fixture(t);
+  const live = liveAssistantReply(t, f);
+  f.acknowledge('spoken');
+  live('Second. ', 2, true, 'complete', 'end_turn');
+  live('First. ', 2, false, 'complete');
+  f.observe('First. Second. ', ['spoken'], { final: true });
+  await setImmediate();
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
+    { text: 'First. ', final: false }, { text: 'Second. ', final: true },
+  ]);
+  assert.equal(f.manager.snapshot().active?.state, 'listening');
+});
+
+test('the durable reply fills a missing live revision without replaying the prefix', async t => {
+  const f = await fixture(t);
+  const live = liveAssistantReply(t, f);
+  f.acknowledge('spoken');
+  live('Checking. ', 1);
+  live('Nothing failed.', 2, true, 'complete', 'end_turn');
+  await setImmediate();
+  assert.deepEqual(f.tts().map(item => item.text), ['Checking. ']);
+  f.observe('Checking. All done. Nothing failed.', ['spoken'], { final: true });
+  live('Checking. All done. ', 2, false, 'complete');
+  await setImmediate();
+  assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
+    { text: 'Checking. ', final: false }, { text: 'All done. Nothing failed.', final: true },
+  ]);
+});
+
+test('the durable suffix is spoken once despite whitespace changes at segment boundaries', async t => {
+  const f = await fixture(t);
+  const live = liveAssistantReply(t, f);
+  f.acknowledge('spoken');
+  live('  I checked.', 2, false, 'complete');
+  live('All  clear. ', 1, true);
+  f.observe('I checked.\n\nAll clear. One optional update remains.', ['spoken'], { final: true });
+  await setImmediate();
+  assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
+    { text: '  I checked.', final: false },
+    { text: 'All  clear. ', final: false },
+    { text: 'One optional update remains.', final: true },
+  ]);
+});
+
+test('a rewritten durable reply falls back to chat without sending the divergent speech', async t => {
+  const f = await fixture(t);
+  f.acknowledge('spoken');
+  f.observe('The check passed.', ['spoken'], { turnId: 'acp', revision: 1 });
+  f.observe(' The check failed. Fix it before release.', ['spoken'], { final: true });
+  await setImmediate();
+  assert.match(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
+    { text: 'The check passed.', final: false }, { text: '', final: true },
+  ]);
+});
+
 for (const pendingReceipt of [false, true]) {
   test('one reply resolves both batched inputs exactly once' + (pendingReceipt ? ' even before the second POST receipt' : ''), async t => {
     const f = await fixture(t);
@@ -334,7 +428,7 @@ test('segments from one batched ACP turn share a TTS sequence before its durable
   const f = await fixture(t);
   f.acknowledge('one');
   f.acknowledge('two');
-  f.observe('First segment. ', ['one'], { turnId: 'acp', messageId: 'root', revision: 1 });
+  f.observe('First segment. ', ['one'], { turnId: 'acp', messageId: 'root', revision: 1, segmentComplete: true });
   f.observe('Second segment.', ['two'], { turnId: 'acp:s1', messageId: 'tail', revision: 1 });
   await setImmediate();
   f.observe('First segment. Second segment.', ['one', 'two'], { messageId: 'root', final: true });

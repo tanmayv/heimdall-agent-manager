@@ -17,6 +17,7 @@ export function publishAssistantOutput(raw: any) {
     sealed: raw.body,
     inputIds: raw.input_ids.filter((id: unknown) => typeof id === 'string'),
     revision: Number(raw.revision) || 0,
+    segmentComplete: raw.message_status === 'complete',
     final: raw.message_status === 'failed' || raw.message_status === 'complete' && Boolean(raw.stop_reason),
   };
   for (const listener of listeners) listener(event);

@@ -39,10 +39,11 @@ export interface ReplyObservation {
   inputIds: string[];
   messageId: string;
   sealed: string;
-  // Durable replies omit turnId. Live snapshots supply the stable ACP root ID.
+  // Durable replies omit turnId. Live IDs use the ACP root plus an optional segment suffix.
   turnId?: string;
   launchEpoch?: string;
   revision?: number;
+  segmentComplete?: boolean;
   final: boolean;
   interrupted?: boolean;
 }
@@ -122,6 +123,13 @@ interface Utterance {
   commandCandidate?: boolean;
   diagnosticOutcome?: { state: Exclude<TranscriptCaption['state'], 'preview'>; reason?: TranscriptNotSentReason };
 }
+interface ReplySegment {
+  revision: number;
+  text: string;
+  complete: boolean;
+  final: boolean;
+  sent: number;
+}
 interface Turn {
   id: string;
   seq: number;
@@ -131,11 +139,41 @@ interface Turn {
   replyId: string;
   raw: string;
   heard: number;
-  segments: Map<string, { revision: number; text: string }>;
+  segments: Map<number, ReplySegment>;
+  nextSegment: number;
+  segmentBoundaries: Set<number>;
   cancelled: boolean;
   final: boolean;
   playbackDone: boolean;
   audioBytes: number;
+}
+
+function durableSuffix(turn: Turn, text: string): string | undefined {
+  const { raw, segmentBoundaries } = turn;
+  if (text.startsWith(raw)) return text.slice(raw.length);
+
+  // Compare whitespace runs in place to keep the cut in the original durable
+  // text. Only the edges and known ACP boundaries may add or omit a whole run.
+  const space = /\s/;
+  let streamed = 0;
+  let durable = 0;
+  while (streamed < raw.length) {
+    const start = streamed;
+    const durableStart = durable;
+    let atBoundary = start === 0 || segmentBoundaries.has(start);
+    while (streamed < raw.length && space.test(raw[streamed])) {
+      streamed++;
+      atBoundary ||= segmentBoundaries.has(streamed);
+    }
+    while (durable < text.length && space.test(text[durable])) durable++;
+    if ((start === streamed) !== (durableStart === durable) &&
+        !atBoundary && !(streamed === raw.length && durable === text.length)) return undefined;
+    if (streamed === raw.length) break;
+    if (raw[streamed] !== text[durable]) return undefined;
+    streamed++;
+    durable++;
+  }
+  return text.slice(durable);
 }
 interface TurnHandle { turnId: string; launchEpoch: string }
 interface StopRequest {
@@ -1064,11 +1102,12 @@ export class CallManager {
     const r = this.run;
     if (!r?.ready || r.target.conversationId !== event.conversationId || !event.inputIds.length) return;
     if (r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
+    const segmentSuffix = event.turnId?.match(/:s(\d+)$/);
+    const root = event.turnId?.slice(0, segmentSuffix?.index) ?? '';
     if (event.turnId) {
-      const turnId = event.turnId.replace(/:s\d+$/, '');
       for (const input of event.inputIds) {
         if (!r.resolved.has(input)) this.noteTurn(r, input, {
-          turnId, ...(event.launchEpoch ? { launchEpoch: event.launchEpoch } : {}),
+          turnId: root, ...(event.launchEpoch ? { launchEpoch: event.launchEpoch } : {}),
           replyId: event.messageId, ...(event.final ? { final: true } : {}),
         });
       }
@@ -1093,7 +1132,6 @@ export class CallManager {
     const socket = r.socket;
     r.work = r.work.then(async () => {
       if (!socket || !this.isCurrent(r, socket) || !belongsHere() || r.completedReplies.has(event.messageId) || this.skipInterrupted(r, event)) return;
-      const root = event.turnId?.replace(/:s\d+$/, '') ?? '';
       const previous = r.turn;
       const same = previous && !previous.status &&
         (Boolean(root && previous.acpTurnId === root) ||
@@ -1117,16 +1155,13 @@ export class CallManager {
       const turn = r.turn === previous && same ? previous : this.newTurn(r, event.inputIds, event.messageId, false, root);
       if (turn.cancelled || turn.final) return;
       if (event.turnId) {
-        const old = turn.segments.get(event.messageId);
-        if (old && (event.revision ?? 0) <= old.revision) return;
-        if (old && !text.startsWith(old.text)) return;
-        turn.segments.set(event.messageId, { revision: event.revision ?? 0, text });
-        this.sendText(r, turn, text.slice(old?.text.length ?? 0), event.final);
-        if (event.final) for (const id of turn.inputs) this.remember(r.finalized, id);
+        this.streamSegment(r, turn, Number(segmentSuffix?.[1] ?? 0), event, text);
       } else {
         turn.replyId = event.messageId;
-        if (text.startsWith(turn.raw)) {
-          this.sendText(r, turn, text.slice(turn.raw.length), true);
+        const suffix = durableSuffix(turn, text);
+        turn.segments.clear();
+        if (suffix !== undefined) {
+          this.sendText(r, turn, suffix, true);
         } else {
           // Without a stable overlap we cannot splice the new text into
           // already-played speech. Leave the authoritative reply in chat.
@@ -1139,6 +1174,29 @@ export class CallManager {
       if (this.isCurrent(r)) this.log(r, 'warn', 'reply.processing_failed');
     });
   };
+  private streamSegment(r: Run, turn: Turn, index: number, event: ReplyObservation, text: string) {
+    if (!Number.isSafeInteger(index) || index < turn.nextSegment) return;
+    const old = turn.segments.get(index);
+    const revision = event.revision ?? 0;
+    if (old && (revision <= old.revision || !text.startsWith(old.text))) return;
+    turn.segments.set(index, { revision, text, sent: old?.sent ?? 0,
+      complete: Boolean(event.segmentComplete), final: event.final });
+
+    // The bridge can move a superseding snapshot behind newer segments.
+    // Only a closed segment makes it safe to send the next one's text.
+    for (let segment = turn.segments.get(turn.nextSegment); segment; segment = turn.segments.get(turn.nextSegment)) {
+      this.sendText(r, turn, segment.text.slice(segment.sent), segment.final);
+      segment.sent = segment.text.length;
+      if (segment.final) {
+        turn.segments.clear();
+        for (const id of turn.inputs) this.remember(r.finalized, id);
+        return;
+      }
+      if (!segment.complete) return;
+      turn.segments.delete(turn.nextSegment++);
+      turn.segmentBoundaries.add(turn.raw.length);
+    }
+  }
   private skipInterrupted(r: Run, event: ReplyObservation): boolean {
     const heard = event.inputIds.map(input => r.interrupted.get(input)).find(value => value !== undefined);
     if (heard === undefined) return false;
@@ -1184,7 +1242,8 @@ export class CallManager {
     clearTimeout(r.statusTimer);
     r.segment = undefined;
     const turn: Turn = r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, replyId, status, raw: '', heard: 0,
-      cancelled: false, final: false, playbackDone: false, audioBytes: 0, segments: new Map() };
+      cancelled: false, final: false, playbackDone: false, audioBytes: 0, segments: new Map(),
+      nextSegment: 0, segmentBoundaries: new Set() };
     this.log(r, 'log', 'playback.turn_start', { status });
     return turn;
   }
