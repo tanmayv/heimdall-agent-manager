@@ -133,11 +133,17 @@ call_select :: proc(r: ^Call_Registry, desired: Call, req: Call_Request, now: ti
 			}
 			if req.expected_id != c.id || req.expected_epoch != c.epoch do return call_clone(c^, allocator), .Stale
 			if req.change == .Move {
-				if c.agent_instance_id != desired.agent_instance_id do return call_clone(c^, allocator), .Busy
-				if c.device_id != desired.device_id {
-					next := strings.clone(desired.device_id, r.allocator)
+				// Device and routing changes share the same epoch fence. A
+				// move on the same device must retire the old relay too.
+				if c.device_id != desired.device_id || c.agent_instance_id != desired.agent_instance_id ||
+				   c.conversation_id != desired.conversation_id {
+					next_device := strings.clone(desired.device_id, r.allocator)
+					next_agent := strings.clone(desired.agent_instance_id, r.allocator)
+					next_conversation := strings.clone(desired.conversation_id, r.allocator)
 					delete(c.device_id, r.allocator)
-					c.device_id = next
+					delete(c.agent_instance_id, r.allocator)
+					delete(c.conversation_id, r.allocator)
+					c.device_id, c.agent_instance_id, c.conversation_id = next_device, next_agent, next_conversation
 					c.epoch += 1
 					if c.socket != 0 do c.retiring = c.socket
 					c.socket = 0

@@ -79,7 +79,6 @@ export interface CallEnvironment {
   send(target: CallTarget, text: string, voice: VoiceInput, signal: AbortSignal): Promise<string>;
   cancel(agentId: string, expected?: TurnHandle): Promise<unknown>;
   decrypt(sealed: string): Promise<string>;
-  resolveTarget(focus: CallFocus): Promise<CallTarget | undefined>;
   speakStatus(text: string, language: string | undefined, events: StatusSpeechEvents): () => void;
 }
 const PRE_ROLL = 10; // 10 Silero v5 frames at 32ms, inclusive of the onset frame.
@@ -294,7 +293,13 @@ export class CallManager {
 
   async start(target: CallTarget, profile: VoiceProfile, choice?: 'move' | 'replace') {
     const conflict = this.state.conflict;
-    if (!this.foreground || this.run && !choice) return;
+    if (!this.foreground) return;
+    if (this.run && !choice) {
+      if (this.run.focus && this.run.target.agentId !== target.agentId) {
+        this.update({ conflict: { target, focus: this.run.focus }, error: undefined });
+      }
+      return;
+    }
     if (choice && !conflict) return;
     this.statusCancel?.();
     this.update({ conflict: undefined, error: undefined });
@@ -317,13 +322,6 @@ export class CallManager {
     this.update({ active: { target, since: Date.now(), state: 'waking', muted: false, caption: '', analyser: playback.analyser } });
     this.keepAwake(r);
     try {
-      if (choice === 'move' && conflict && target.agentId !== conflict.focus.agent_instance_id) {
-        const resolved = await this.env.resolveTarget(conflict.focus);
-        if (!resolved) throw new Error('The active call’s conversation is unavailable.');
-        if (!this.isCurrent(r)) return;
-        target = r.target = resolved;
-        this.view(r, { target });
-      }
       // A redial must not race a preceding Hang up, including one whose
       // focus selection is still in flight.
       if (this.releasePending) await this.releasePending;
@@ -337,9 +335,14 @@ export class CallManager {
         this.update({ conflict: { target, focus: result.focus } });
         return;
       }
+      r.focus = result.focus;
+      // Never start listening if the server selected a different agent
+      // from the conversation that will receive the transcript.
+      if (r.focus.agent_instance_id !== target.agentId) {
+        throw new Error('The call did not switch to ' + target.name + '.');
+      }
       r.opus = await opus;
       if (!this.isCurrent(r)) return;
-      r.focus = result.focus;
       await this.attach(r);
     } catch (error) {
       this.error(r, error instanceof Error ? error.message : 'Could not start the call.');
