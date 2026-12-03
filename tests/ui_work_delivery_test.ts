@@ -122,7 +122,15 @@ test('Ticket panel fetches its single Delivery read on first expand, with last r
     assert.deepEqual(requests, [route]);
     assert.ok(container.querySelector('[aria-label="Device offline"]'));
     assert.match(container.textContent, /Unavailable · 2026-12-03 17:00 UTC/);
-    assert.match(container.textContent, /Checkpoints/);
+    const checkpoints = container.querySelector('details details');
+    assert.equal(checkpoints?.firstElementChild?.tagName, 'SUMMARY');
+    assert.equal(checkpoints.firstElementChild.textContent, 'Checkpoints');
+    assert.equal(checkpoints.open, false, 'opening Delivery must leave the checkpoint history collapsed');
+    await expand(checkpoints);
+    const history = checkpoints.querySelector('ol');
+    assert.match(history.textContent, /submit · Riverwood/);
+    assert.match(history.textContent, /ticket\/measure · abc12345/);
+    assert.deepEqual(requests, [route], 'opening the checkpoint history must reuse the existing Delivery read');
     assert.doesNotMatch(container.textContent, /Open linked integration ticket/);
   });
 });
@@ -138,15 +146,16 @@ test('Relay v1 uses clone and branch together, preserves null and zero, and igno
       ] }],
     });
     responses.set(relay, { ...available, future_addition: 'ignored', refs: [
-      { ...observation, cross_copy: { state: 'diverged', other_clone_ids: ['8'] }, future_addition: 'ignored' },
-      { ...observation, clone_id: '8', ahead: null, behind: null, dirty_files: null },
+      { ...observation, cross_copy: { state: 'different', other_clone_ids: ['8'] }, future_addition: 'ignored' },
+      { ...observation, clone_id: '8', ahead: null, behind: null, dirty_files: null, cross_copy: { state: 'same', other_clone_ids: [] } },
       { ...observation, branch: 'ticket/older', head_sha: 'moved-since-report', ahead: 67 },
     ] });
     await render(React.createElement(components.ChainDeliveryView, { chainId: 'main', keys: new Map() }));
     await expand(container.querySelector('details'));
     const cells = [...container.querySelectorAll('tbody tr')].map((row: Element) => [...row.querySelectorAll('td')].map((cell) => cell.textContent));
     assert.deepEqual(cells.map((row) => [row[3], row[4]]), [['2 / 0', '0'], ['— / —', '—'], ['— / —', '—']]);
-    assert.match(cells[0][1] || '', /Copies diverged/);
+    assert.match(cells[0][1] || '', /Copies differ$/);
+    assert.doesNotMatch(cells[1][1] || '', /Copies/);
     assert.deepEqual(requests, [route, relay]);
   });
 });

@@ -56,7 +56,7 @@ function DeviceTable({ refs, diagnostics, unavailable, directoryId, historicalRe
               : ref.provider === 'jj' ? 'jj repositories are not supported for Git delivery tracking.' : undefined} />
             {ref.stale_base_possible && !ref.offline && <span className="block text-warning">Possible stale base</span>}
             {evidence && evidence !== 'none' && <span className="block text-muted">{evidence === 'ancestor' ? 'Ancestor match' : 'Content match'}</span>}
-            {detail?.cross_copy?.state === 'diverged' && <span className="block text-warning">Copies diverged</span>}
+            {detail?.cross_copy?.state === 'different' && <span className="block text-warning">Copies differ</span>}
           </td>
           <td><code title={ref.head_sha || undefined}>{ref.branch || '—'}{ref.head_sha && ` · ${ref.head_sha.slice(0, 8)}`}</code>
             {detail?.diffstat && <span className="block text-muted">
@@ -332,16 +332,16 @@ function TicketDeliveryBody({ chainId, taskId, onOpenTicket }: { chainId: string
     {cursor && <Button className="mx-3 mb-2 w-fit" size="sm" variant="secondary" disabled={nextRequest.isFetching} onClick={() => {
       void getNext({ taskId, cursor }).unwrap().then((next) => setPages((cur) => [...cur, next]), () => {});
     }}>{nextRequest.isError ? 'Retry next page' : 'More work refs'}</Button>}
-    {Boolean(data.checkpoints?.length) && <div className="grid gap-1 px-3 pb-3">
-      <Text as="h3" role="title">Checkpoints</Text>
-      <ul className="grid gap-1">
+    {Boolean(data.checkpoints?.length) && <details className="mx-3 pb-3">
+      <summary>Checkpoints</summary>
+      <ol className="grid gap-1">
         {data.checkpoints?.map((point, i) => <li className="flex flex-wrap items-center gap-1.5 text-caption text-muted"
           key={`${point.clone_id}:${point.branch}:${point.stage}:${point.recorded_at}:${i}`}>
           <DeliveryStatus status={point.bucket} /><span>{point.stage.replaceAll('_', ' ')} · {point.device}</span>
           <code title={point.head_sha}>{point.branch} · {point.head_sha.slice(0, 8)}</code><DeliveryTime value={point.recorded_at} />
         </li>)}
-      </ul>
-    </div>}
+      </ol>
+    </details>}
   </div>;
 }
 
