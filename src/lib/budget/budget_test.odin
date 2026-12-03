@@ -1,5 +1,6 @@
 package budget
 
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -546,4 +547,34 @@ test_acquire_evict_on_full_leaves_the_refusal_to_the_caller :: proc(t: ^testing.
 	release(&l1); release(&l2); release(&l3)
 	testing.expect_value(t, usage(r, a), 0)
 	testing.expect_value(t, sync.atomic_load(&r.global_used), 0)
+}
+
+// /budgets/top reports each account's effective mode (a '*' row can enforce a
+// resource the catalog declares in observe), and budget_refused names the
+// route when the charge is made inside a request scope (lp2).
+@(test)
+test_top_json_effective_mode_and_refusal_route :: proc(t: ^testing.T) {
+	reg: Registry
+	test_registry(&reg)
+	defer registry_destroy(&reg)
+	fb := Fake_Billing{rows = []Quota_Row{{.Hub, "t.cap", `{"mode":"enforce","max":1}`}}}
+	reg.lookup = {ctx = &fb, lookup = fake_lookup}
+	r := declare(&reg, {name = "t.cap", kind = .Concurrency, unit = "request", scope = .Owner, max = 8, mode = .Observe})
+	held, first := acquire(r, owner("usr_a"))
+	testing.expect(t, first.ok)
+	_, second := acquire(r, owner("usr_a"))
+	testing.expect(t, !second.ok, "the '*' row enforces max 1")
+	out := top_json(&reg, 10)
+	testing.expect(t, strings.contains(out, `"resource":"t.cap","mode":"observe"`), out)
+	testing.expect(t, strings.contains(out, `"principal":"o:usr_a","used":1,"refused":1,"current":1,"mode":"enforce"`), out)
+	release(&held)
+
+	d := Decision{resource = r, allowed = 1, current = 1, retry_after_ms = 1000}
+	line := refusal_log_line(d, "o:usr_a", .Enforce)
+	testing.expect_value(t, line, "budget_refused resource=t.cap principal=o:usr_a mode=enforce allowed=1 current=1 retry_after_ms=1000")
+	scope_begin(nil, "192.0.2.1")
+	scope_set_class(.Write, "/api/v1/agent-actions/events/next")
+	line = refusal_log_line(d, "o:usr_a", .Enforce)
+	testing.expect(t, strings.has_suffix(line, " route=/api/v1/agent-actions/events/next"), line)
+	_ = scope_end()
 }

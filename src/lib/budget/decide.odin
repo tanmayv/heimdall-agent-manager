@@ -85,9 +85,18 @@ refusal_fill :: proc(d: ^Decision, a: ^Account, c: ^Cell, t: i64, mode: Mode, re
 	// At most one log line per principal and resource per minute.
 	if c.last_log_ns == 0 || t - c.last_log_ns >= i64(LOG_INTERVAL) {
 		c.last_log_ns = t
-		fmt.eprintfln("budget_refused resource=%s principal=%s mode=%s allowed=%d current=%d retry_after_ms=%d",
-			d.resource.name, a.key, mode_name(mode), d.allowed, d.current, d.retry_after_ms)
+		fmt.eprintln(refusal_log_line(d^, a.key, mode))
 	}
+}
+
+// refusal_log_line is the budget_refused log line. Inside a request scope that
+// matched a route (HTTP dispatch), it names the route that hit the limit.
+@(private)
+refusal_log_line :: proc(d: Decision, principal: string, mode: Mode) -> string {
+	line := fmt.tprintf("budget_refused resource=%s principal=%s mode=%s allowed=%d current=%d retry_after_ms=%d",
+		d.resource.name, principal, mode_name(mode), d.allowed, d.current, d.retry_after_ms)
+	if current_scope.active && current_scope.route != "" do line = fmt.tprintf("%s route=%s", line, current_scope.route)
+	return line
 }
 
 // ---- rate -------------------------------------------------------------------

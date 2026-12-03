@@ -19,8 +19,8 @@ import metrics "odin_test:lib/metrics"
 //      signed-in traffic never spends IP budget.
 //   2. In the auth helpers (require_auth and its siblings): set the owner and
 //      take the bucket for the actor kind and route class, plus one
-//      http.inflight slot. A refusal returns through the helper's existing
-//      (ctx, false, Response) path.
+//      http.inflight slot (http.longpoll for a long-poll route). A refusal
+//      returns through the helper's existing (ctx, false, Response) path.
 //
 // Every route is metered by default (budget_routes.odin): a request that ends
 // without an owner charge and without an auth attempt, on a route that is not
@@ -165,8 +165,9 @@ budget_charge_owner :: proc(ctx: contracts.Auth_Context, req: Request) -> (bool,
 	case .Agent: bucket = c.http_agent
 	case .Bridge: bucket = c.http_bridge
 	case .User, .Visitor, .Unknown, .System:
-		// Heavy is charged in addition to the method's own class (Q0 3.2).
-		rw := budget_default_class(req.method) if class == .Heavy else class
+		// Heavy is charged in addition to the method's own class (Q0 3.2);
+		// a long-poll is charged to the method's own class.
+		rw := budget_default_class(req.method) if class == .Heavy || class == .Long_Poll else class
 		bucket = c.http_user_read if rw == .Read else c.http_user_write
 	}
 	if d := budget.take(bucket, p); !d.ok do return false, respond_error(budgets.refusal_error(d), req.request_id)
@@ -174,9 +175,12 @@ budget_charge_owner :: proc(ctx: contracts.Auth_Context, req: Request) -> (bool,
 		if d := budget.take(c.http_heavy, p); !d.ok do return false, respond_error(budgets.refusal_error(d), req.request_id)
 	}
 	// Upgraded and tunnelled connections hold their thread for hours; they are
-	// bounded by their socket resources, not by http.inflight.
+	// bounded by their socket resources, not by http.inflight. Long-poll routes
+	// wait by design: they take an http.longpoll slot instead, so they never
+	// fill the owner's http.inflight. scope_end releases either lease.
 	if !s.long_lived && !s.inflight.held {
-		lease, d := budget.acquire(c.http_inflight, p)
+		slot := c.http_longpoll if class == .Long_Poll else c.http_inflight
+		lease, d := budget.acquire(slot, p)
 		if !d.ok do return false, respond_error(budgets.refusal_error(d), req.request_id)
 		s.inflight = lease
 	}

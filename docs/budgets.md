@@ -75,7 +75,8 @@ otherwise. The auth helpers (`require_auth`, `require_auth_any`,
 `require_auth_or_bridge_token`, `require_instance_action_auth`,
 `require_bridge_bearer`, `require_turn_finalization_auth`) charge the signed-in
 owner's bucket for their actor kind (`http.user.read` / `http.user.write`,
-`http.agent`, `http.bridge`) and take one `http.inflight` slot. A request that
+`http.agent`, `http.bridge`) and take one `http.inflight` slot (`http.longpoll`
+for a `long_poll` route). A request that
 charged no owner is charged to `http.ip` when it ends; once an IP is in debt it
 is refused before the handler runs.
 
@@ -84,6 +85,24 @@ To change a route's class, add it to `ROUTE_BUDGET_OVERRIDES`:
 - `heavy`: also charged to `http.heavy` (search, file and VCS relay, uploads).
 - `public`: no sign-in; charged to the IP only.
 - `exempt`: charged to nothing; needs a `reason`.
+- `long_poll` (`.Long_Poll`): blocks by design. Charged to its rate bucket
+  like any request, but takes one `http.longpoll` slot instead of an
+  `http.inflight` one, so waiting requests never fill the owner's in-flight
+  cap. Needs a `reason`. Use it only for a route that waits on purpose (a
+  long-poll, a slow probe), not for one that is merely slow.
+
+Routes classed `long_poll`:
+
+| Route | Why |
+|---|---|
+| `POST /api/v1/agent-actions/events/next` | Event inbox long-poll: waits up to `wait_ms` (30 s) for the next event |
+| `POST /api/v1/voice/providers/*/test` | Voice provider probe: waits on the bridge's connect and request timeouts, up to 60 s |
+
+`http.longpoll` is a per-owner concurrency cap (built-in 64, `observe`),
+configured like every resource (`plan_quotas`, `account_quota_overrides`,
+`HEIMDALL_BUDGETS_JSON`). Its lease, like the `http.inflight` one, lives on the
+request scope: it is released when the request ends, and a scope left open
+(the thread unwound) is released when the thread's next request begins.
 
 A new handler that authenticates by itself (not through one of the helpers
 above) must call `budget_auth_attempted()` before it checks the credential and
@@ -263,7 +282,15 @@ On the private metrics listener:
 
 `GET /budgets/top` on the same listener returns, per resource, the ten
 principals with the most refusals (then use) in the current window: who is
-being limited, before switching a resource to `enforce`.
+being limited, before switching a resource to `enforce`. The resource's `mode`
+is the built-in default; each entry's `mode` is that account's **effective**
+mode, after quota rows (a `'*'` row can enforce a resource declared in
+`observe`).
+
+Refusals are logged at most once a minute per principal and resource:
+`budget_refused resource=… principal=… mode=… allowed=… current=…
+retry_after_ms=… route=…`. `route` is the matched route pattern, present when
+the charge is made while serving an HTTP request (or a socket's upgrade).
 
 ## Relay and tunnel traffic
 

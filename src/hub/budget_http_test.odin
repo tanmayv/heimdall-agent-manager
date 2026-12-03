@@ -11,6 +11,7 @@ import "core:sync"
 import "core:testing"
 import contracts "odin_test:contracts"
 import app "odin_test:hub/app"
+import budgets "odin_test:hub/service/budgets"
 import events "odin_test:hub/service/events"
 import api_http "odin_test:hub/transport/http"
 import budget "odin_test:lib/budget"
@@ -62,7 +63,7 @@ test_budget_route_table_every_route_is_metered :: proc(t: ^testing.T) {
 			if (entry.method == "*" || entry.method == route.method) && api_http.route_matches(entry.path, route.path) { matched = true; break }
 		}
 		testing.expectf(t, matched, "override %s %s matches no registered route", entry.method, entry.path)
-		if entry.class == .Exempt do testing.expectf(t, strings.trim_space(entry.reason) != "", "exempt route %s %s needs a reason", entry.method, entry.path)
+		if entry.class == .Exempt || entry.class == .Long_Poll do testing.expectf(t, strings.trim_space(entry.reason) != "", "%v route %s %s needs a reason", entry.class, entry.method, entry.path)
 	}
 	// Every upgrade and raw route names a declared resource.
 	for route in router.upgrade_routes {
@@ -310,4 +311,119 @@ test_budget_heavy_get_and_signed_in_device_routes :: proc(t: ^testing.T) {
 	// The anonymous device flow still pays with the IP.
 	_, _ = api_http.router_dispatch_metered(&graph.router, api_http.Request{method = "POST", path = "/api/v1/device/authorize", body = "{}", request_id = "req_authorize", remote_addr = addr})
 	testing.expect(t, !budget.peek(b.http_ip, budget.ip(addr)).ok, "device/authorize is public: charged to the IP")
+}
+
+// lp2: long-poll routes (class Long_Poll) hold an http.longpoll slot, never an
+// http.inflight one, and still pay the owner's rate bucket. A full
+// http.inflight refuses a normal request while a long-poll is still admitted.
+@(test)
+test_budget_long_poll_routes_skip_http_inflight :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, ok := budget_test_graph(t, &graph, "longpoll")
+	defer _ = os.remove(db_path)
+	if !ok do return
+	defer app.shutdown_graph(&graph)
+	b := &graph.budgets
+	testing.expect_value(t, b.http_longpoll.mode, budget.Mode.Observe)
+	testing.expect_value(t, b.http_longpoll.max, 64)
+
+	// Both long-polls are classed on the router itself.
+	long_polls := 0
+	for route in graph.router.routes {
+		is_long_poll := route.method == "POST" && (route.path == "/api/v1/agent-actions/events/next" || route.path == "/api/v1/voice/providers/*/test")
+		if is_long_poll do long_polls += 1
+		testing.expectf(t, (route.budget_class == .Long_Poll) == is_long_poll, "%s %s has budget class %v", route.method, route.path, route.budget_class)
+	}
+	testing.expect_value(t, long_polls, 2)
+
+	// Enforce small caps; one write token and no refill.
+	b.http_inflight.mode, b.http_inflight.max = .Enforce, 2
+	b.http_longpoll.mode, b.http_longpoll.max = .Enforce, 1
+	b.http_user_write.mode, b.http_user_write.rate, b.http_user_write.burst = .Enforce, 0, 1
+	addr := "198.51.100.60"
+	probe :: proc(graph: ^app.App_Graph, headers: []contracts.HTTP_Header, addr: string) -> api_http.Response {
+		resp, _ := api_http.router_dispatch_metered(&graph.router, api_http.Request{method = "POST", path = "/api/v1/voice/providers/vp_missing/test", body = "{}", request_id = "req_probe", remote_addr = addr, headers = headers})
+		return resp
+	}
+
+	// alice's http.inflight is full: a normal request is refused, a long-poll is not.
+	alice := hub_test_user_headers(&graph, "alice")
+	p := budget.owner("alice")
+	held: [2]budget.Lease
+	for &lease in held {
+		d: budget.Decision
+		lease, d = budget.acquire(b.http_inflight, p)
+		testing.expect(t, d.ok)
+	}
+	me, _ := api_http.router_dispatch_metered(&graph.router, api_http.Request{method = "GET", path = "/api/v1/me", request_id = "req_me", remote_addr = addr, headers = alice[:]})
+	testing.expect_value(t, me.status, 429)
+	testing.expect(t, strings.contains(me.body, `"limit":"http.inflight"`), me.body)
+	first := probe(&graph, alice[:], addr)
+	testing.expect(t, first.status != 429, first.body)
+	testing.expect(t, first.status >= 400, "the probe of an unknown provider fails after the charge")
+	// The slot came back on the error path; http.inflight was never touched.
+	testing.expect_value(t, budget.usage(b.http_longpoll, p), 0)
+	testing.expect_value(t, budget.usage(b.http_inflight, p), 2)
+	// The long-poll paid its rate bucket: the second one is refused by it.
+	testing.expect(t, !budget.peek(b.http_user_write, p).ok, "the long-poll took http.user.write")
+	second := probe(&graph, alice[:], addr)
+	testing.expect_value(t, second.status, 429)
+	testing.expect(t, strings.contains(second.body, `"limit":"http.user.write"`), second.body)
+	for &lease in held do budget.release(&lease)
+
+	// bob's http.longpoll is full: the long-poll is refused by it.
+	bob := hub_test_user_headers(&graph, "bob")
+	q := budget.owner("bob")
+	waiting, d := budget.acquire(b.http_longpoll, q)
+	testing.expect(t, d.ok)
+	refused := probe(&graph, bob[:], addr)
+	testing.expect_value(t, refused.status, 429)
+	testing.expect(t, strings.contains(refused.body, `"limit":"http.longpoll"`), refused.body)
+	testing.expect_value(t, budget.usage(b.http_longpoll, q), 1)
+	testing.expect_value(t, budget.usage(b.http_inflight, q), 0)
+	budget.release(&waiting)
+	testing.expect(t, !budget.scope_active())
+
+	// A request that never reaches scope_end (the thread unwound on a client
+	// disconnect) gives its slot back when the thread's next scope opens.
+	carol := contracts.Auth_Context{kind = .Session, user_id = "carol"}
+	r := budget.owner("carol")
+	req := api_http.Request{method = "POST", path = "/api/v1/agent-actions/events/next", request_id = "req_abandoned", remote_addr = addr}
+	api_http.budget_request_begin(b, req)
+	budget.scope_set_class(.Long_Poll, "/api/v1/agent-actions/events/next")
+	charged, _ := api_http.budget_charge_owner(carol, req)
+	testing.expect(t, charged)
+	testing.expect_value(t, budget.usage(b.http_longpoll, r), 1)
+	testing.expect_value(t, budget.usage(b.http_inflight, r), 0)
+	api_http.budget_request_begin(b, req)
+	testing.expect_value(t, budget.usage(b.http_longpoll, r), 0)
+	api_http.budget_request_end(b)
+	testing.expect(t, !budget.scope_active())
+}
+
+// lp2: http.longpoll is configurable like every resource: HEIMDALL_BUDGETS_JSON
+// sets the Hub default, and a plan_quotas row (through billing's lookup) the
+// account's value.
+@(test)
+test_budget_http_longpoll_is_configurable :: proc(t: ^testing.T) {
+	c: budgets.Catalog
+	budgets.catalog_init(&c)
+	defer budgets.catalog_destroy(&c)
+	ok, msg := budgets.apply_settings(&c, `{"http.longpoll": {"max": 16, "mode": "enforce"}}`)
+	testing.expect(t, ok, msg)
+	testing.expect_value(t, c.http_longpoll.max, 16)
+	testing.expect_value(t, c.http_longpoll.mode, budget.Mode.Enforce)
+
+	lookup :: proc(ctx: rawptr, owner: string) -> ([]budget.Quota_Row, string, i64, bool) {
+		rows := make([]budget.Quota_Row, 1, context.temp_allocator)
+		rows[0] = {.Hub, "http.longpoll", `{"max": 3, "mode": "enforce"}`}
+		return rows, "", 0, true
+	}
+	d: budgets.Catalog
+	budgets.catalog_init(&d, budget.Limit_Lookup{lookup = lookup})
+	defer budgets.catalog_destroy(&d)
+	limit, mode := budget.stock_limit(d.http_longpoll, budget.owner("alice"))
+	testing.expect_value(t, limit, 3)
+	testing.expect_value(t, mode, budget.Mode.Enforce)
 }

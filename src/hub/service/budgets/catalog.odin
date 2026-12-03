@@ -31,6 +31,7 @@ Catalog :: struct {
 	http_bridge:    ^budget.Resource,
 	http_heavy:     ^budget.Resource,
 	http_inflight:  ^budget.Resource,
+	http_longpoll:  ^budget.Resource,
 	http_tunnel:    ^budget.Resource,
 	// WebSockets (ws_admit, budget_tunnel_admit)
 	ws_user:        ^budget.Resource,
@@ -70,6 +71,10 @@ catalog_init :: proc(c: ^Catalog, lookup: budget.Limit_Lookup = {}) {
 	c.http_bridge = budget.declare(r, {name = "http.bridge", kind = .Rate, unit = "request", scope = .Owner, rate = 50, burst = 200, mode = .Observe})
 	c.http_heavy = budget.declare(r, {name = "http.heavy", kind = .Rate, unit = "request", scope = .Owner, rate = 2, burst = 10, mode = .Observe})
 	c.http_inflight = budget.declare(r, {name = "http.inflight", kind = .Concurrency, unit = "request", scope = .Owner, max = 32, mode = .Observe})
+	// Long-poll routes (class Long_Poll, budget_routes.odin) block by design for
+	// up to a minute; they hold this slot instead of an http.inflight one, so a
+	// few waiting agents cannot starve the owner's ordinary requests.
+	c.http_longpoll = budget.declare(r, {name = "http.longpoll", kind = .Concurrency, unit = "request", scope = .Owner, max = 64, mode = .Observe})
 	// Secret-link visitors are charged to the app owner: consider a separate
 	// visitor bucket before enforcing (reviewer note on Q0).
 	c.http_tunnel = budget.declare(r, {name = "http.tunnel", kind = .Rate, unit = "request", scope = .Owner, rate = 100, burst = 400, mode = .Observe})

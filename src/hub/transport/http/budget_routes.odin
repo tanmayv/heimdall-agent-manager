@@ -9,10 +9,13 @@ import budget "odin_test:lib/budget"
 //   heavy  - also charged to http.heavy (search relay, file and VCS relay, uploads)
 //   public - no sign-in: charged to http.ip only
 //   exempt - charged to nothing; needs a reason
+//   long_poll - blocks by design (a long-poll, a slow probe): charged to its
+//            rate bucket as usual, but holds an http.longpoll slot instead of
+//            an http.inflight one; needs a reason
 // `path` is a route pattern; a trailing "/**" covers every route below it, and
 // method "*" covers every method. The first matching entry wins. The router
 // test (test_budget_route_table_every_route_is_metered, src/hub/budget_http_test.odin) checks that every entry matches a registered route,
-// every exempt entry has a reason, and every route either authenticates or is
+// every exempt and long-poll entry has a reason, and every route either authenticates or is
 // listed here as public or exempt.
 Route_Budget :: struct {
 	method: string,
@@ -24,6 +27,10 @@ Route_Budget :: struct {
 ROUTE_BUDGET_OVERRIDES := [?]Route_Budget{
 	// Exempt: must answer when the Hub is saturated.
 	{"GET", "/api/v1/health", .Exempt, "liveness probe; must answer when the Hub is saturated"},
+
+	// Long-poll: wait by design; http.longpoll instead of http.inflight.
+	{"POST", "/api/v1/agent-actions/events/next", .Long_Poll, "event inbox long-poll: waits up to wait_ms (30 s) for the next event"},
+	{"POST", "/api/v1/voice/providers/*/test", .Long_Poll, "voice provider probe: waits on the bridge's connect and request timeouts, up to 60 s"},
 
 	// Heavy: search relay, file and VCS relay, artifact upload.
 	{"GET", "/api/v1/search", .Heavy, ""},

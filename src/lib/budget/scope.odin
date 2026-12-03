@@ -24,6 +24,10 @@ Route_Class :: enum u8 {
 	Heavy,  // declared only; charged to http.heavy as well
 	Public, // declared only; http.ip only
 	Exempt, // declared only, with a reason; nothing
+	// Declared only, with a reason: blocks by design (a long-poll, a slow
+	// probe). Charged to the method's own rate bucket like any request, but
+	// takes an http.longpoll slot instead of an http.inflight one.
+	Long_Poll,
 }
 
 SCOPE_KEY_MAX :: 128
@@ -36,7 +40,7 @@ Scope :: struct {
 	route:          string, // static route pattern or dispatch label; never request memory
 	owner_charged:  bool,   // an owner bucket was charged for this request
 	auth_attempted: bool,   // an auth helper ran (also when it failed)
-	inflight:       Lease,
+	inflight:       Lease,  // the request's concurrency slot: http.inflight, or http.longpoll for a long-poll route
 	ctx:            rawptr, // the dispatching layer's budget set
 	ip_len:         int,
 	ip_buf:         [64]u8,

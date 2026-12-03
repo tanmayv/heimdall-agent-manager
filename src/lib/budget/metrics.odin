@@ -145,11 +145,12 @@ Top_Entry :: struct {
 	used:      u64    `json:"used"`,
 	refused:   u64    `json:"refused"`,
 	current:   int    `json:"current,omitempty"`,
+	mode:      string `json:"mode"`, // this account's effective mode (quota rows applied)
 }
 
 Top_Resource :: struct {
 	resource: string      `json:"resource"`,
-	mode:     string      `json:"mode"`,
+	mode:     string      `json:"mode"`, // the catalog default; each entry carries its effective mode
 	top:      []Top_Entry `json:"top"`,
 }
 
@@ -168,7 +169,7 @@ top_json :: proc(reg: ^Registry, n: int, allocator := context.temp_allocator) ->
 				sync.mutex_lock(&a.mutex)
 				for c, i in a.cells {
 					if c.used == 0 && c.refused == 0 && c.count == 0 do continue
-					append(&all[i], Top_Entry{principal = strings.clone(a.key), used = c.used, refused = c.refused, current = c.count})
+					append(&all[i], Top_Entry{principal = strings.clone(a.key), used = c.used, refused = c.refused, current = c.count, mode = mode_name(a.modes[i])})
 				}
 				sync.mutex_unlock(&a.mutex)
 			}
