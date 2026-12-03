@@ -227,3 +227,67 @@ test_wd_http_CX_H10_only_committed_new_tuples_notify_the_owner_coordinator :: pr
 		xc_expect(t,work_delivery_link_integration_handler(&f.th,xc_native(c,"PUT",link_path,link_body)),403)
 	}
 }
+
+@(test)
+test_wd_http_coordinator_member_lookup_failure_preserves_notice_on_retry :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	c := xc_setup(t)
+	defer xc_close(c)
+	f := c.wire
+	chain, _, _ := iface.taskchain_get_chain(&f.tc_repo, f.chain_id)
+	chain.coordinator_agent_instance_id = ""
+	_, ok, err := iface.taskchain_save_chain(&f.tc_repo, chain)
+	if !testing.expect(t, ok, err.message) do return
+	inst, found, _ := iface.agent_get_instance(&f.ag_repo, f.instance_id)
+	if !testing.expect(t, found) do return
+	_, ok, err = iface.taskchain_save_member(&f.tc_repo, {
+		chain_id=f.chain_id, owner_user_id=f.owner, agent_instance_id=f.instance_id,
+		agent_id=inst.agent_id, role="coordinator",
+	})
+	if !testing.expect(t, ok, err.message) do return
+	_, ok, err = iface.taskchain_save_directory(&f.tc_repo, {
+		directory_id="dir_retry", chain_id=f.chain_id, owner_user_id=f.owner,
+		bridge_id=f.bridge_pin, path="/work",
+	})
+	if !testing.expect(t, ok, err.message) do return
+	_ = xc_task(t, c, "task_retry")
+	c.repos.work_delivery = sqlite.new_work_delivery_repository(&f.conn)
+	svc := work_delivery.Service{uow_factory=&c.uow, task_engine=&c.engine,
+		queue_integration_notices=taskv2.queue_work_integration_notices}
+	bh := Bridge_Handlers{bridges=&f.br_svc, work_delivery=&svc}
+
+	Capture :: struct { count: int, recipient, trigger: string }
+	cap: Capture
+	c.engine.notify_observer_ctx = &cap
+	c.engine.notify_observer = proc(ctx: rawptr, recipient, trigger, _: string) {
+		out := (^Capture)(ctx)
+		out.count += 1
+		out.recipient = strings.clone(recipient)
+		out.trigger = strings.clone(trigger)
+	}
+	req := wire_cookie_request(f, "POST", "/api/v1/bridges/work-delivery/report", `{
+	  "version":1,"kind":"delta","directory_id":"dir_retry","destination_ref":"origin/main",
+	  "repo":{"remote_url_norm":"https://example.org/work","provider":"git"},
+	  "rows":[{"task_id":"task_retry","branch":"topic","bucket":"needs_integration","cause":"conflict",
+	           "head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dest_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]
+	}`)
+	req.headers = f.agent_headers[:1]
+
+	// Fault only the member lookup and keep the real report transaction, task
+	// reads, and membership on the successful retry.
+	faulted_repo := f.tc_repo
+	faulted_repo.list_members_by_chain = proc(_: rawptr, _: domain.Task_Chain_ID, _: domain.User_ID) -> ([]domain.Task_Chain_Member, domain.Domain_Error) {
+		return nil, domain.domain_error(.Internal_Error, "member lookup unavailable")
+	}
+	c.engine.repo = &faulted_repo
+	xc_expect(t, work_delivery_report_handler(&bh, req), 500)
+	testing.expect_value(t, cap.count, 0)
+
+	c.engine.repo = &f.tc_repo
+	xc_expect(t, work_delivery_report_handler(&bh, req), 200)
+	testing.expect_value(t, cap.count, 1)
+	testing.expect_value(t, cap.recipient, f.instance_id)
+	testing.expect_value(t, cap.trigger, "integration_needed")
+	xc_expect(t, work_delivery_report_handler(&bh, req), 200)
+	testing.expect_value(t, cap.count, 1)
+}

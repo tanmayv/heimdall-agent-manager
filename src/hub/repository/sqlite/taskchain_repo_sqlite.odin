@@ -431,7 +431,20 @@ taskchain_list_members_by_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Tas
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(chain_id)); bind_text(stmt, 2, string(owner_user_id))
 	out := make([dynamic]domain.Task_Chain_Member)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, member_from_stmt(stmt))
+	rc := sqlite3_step(stmt)
+	for ; rc == SQLITE_ROW; rc = sqlite3_step(stmt) do append(&out, member_from_stmt(stmt))
+	if rc != SQLITE_DONE {
+		for m in out {
+			delete(string(m.chain_id))
+			delete(m.agent_instance_id)
+			delete(m.agent_id)
+			delete(string(m.owner_user_id))
+			delete(m.role)
+			delete(m.created_at)
+		}
+		delete(out)
+		return nil, domain.domain_error(.Internal_Error, "failed to read member list")
+	}
 	return out[:], domain.Domain_Error{}
 }
 

@@ -652,7 +652,10 @@ queue_work_integration_notices :: proc(ctx: rawptr, tx: ^iface.Unit_Of_Work, own
 	chain, ok, err := iface.taskchain_get_chain(svc.repo, chain_id)
 	if err.code != .None && err.code != .Not_Found do return false
 	if !ok || chain.owner_user_id != owner do return true
-	coord_id := coordinator_instance_for_chain(svc, chain)
+	coord_id, member_err := coordinator_instance_for_chain(svc, chain)
+	// A transient failure is not evidence that there is no coordinator.
+	// Abort so a retried report can still insert and notify this event key.
+	if member_err.code != .None do return false
 	if coord_id == "" do return true
 	inst, found, inst_err := iface.agent_get_instance(svc.agents, coord_id)
 	if inst_err.code != .None && inst_err.code != .Not_Found do return false
@@ -699,17 +702,19 @@ effect_notify_task :: proc(svc: ^Service, u: ^Uow, task: domain.Task, trigger, l
 chain_coordinator_instance_id :: proc(svc: ^Service, chain_id: domain.Task_Chain_ID, owner: domain.User_ID) -> string {
 	chain, cok, _ := iface.taskchain_get_chain(svc.repo, chain_id)
 	if !cok || chain.owner_user_id != owner do return ""
-	return coordinator_instance_for_chain(svc, chain)
+	coord_id, _ := coordinator_instance_for_chain(svc, chain)
+	return coord_id
 }
 
-coordinator_instance_for_chain :: proc(svc: ^Service, chain: domain.Task_Chain) -> string {
+coordinator_instance_for_chain :: proc(svc: ^Service, chain: domain.Task_Chain) -> (string, domain.Domain_Error) {
 	coord_id := strings.trim_space(chain.coordinator_agent_instance_id)
-	if coord_id == "" {
-		if members, merr := iface.taskchain_list_members_by_chain(svc.repo, chain.chain_id, chain.owner_user_id); merr.code == .None {
-			for m in members do if m.role == "coordinator" && m.agent_instance_id != "" { coord_id = m.agent_instance_id; break }
-		}
+	if coord_id != "" do return coord_id, {}
+	members, err := iface.taskchain_list_members_by_chain(svc.repo, chain.chain_id, chain.owner_user_id)
+	if err.code != .None do return "", err
+	for m in members {
+		if m.role == "coordinator" && m.agent_instance_id != "" do return m.agent_instance_id, {}
 	}
-	return coord_id
+	return "", {}
 }
 
 // notice_still_relevant (rule a) re-reads the task a notice is about AFTER
