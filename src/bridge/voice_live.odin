@@ -501,7 +501,7 @@ bridge_voice_snapshot_poll :: proc(entry: ^Bridge_Voice_Attachment) {
 		bridge_voice_file_destroy(&entry.snapshot_stt)
 	}
 	cmd, has := entry.stt_command.?
-	if !entry.collecting || !has || entry.codec != "pcm16" || cmd.config.protocol != "openai-transcriptions" do return
+	if !entry.collecting || !has || entry.codec != "pcm16" || !c.voice_batch_stt_protocol(cmd.config.protocol) do return
 	language := speech.stt_language(speech.stt_language(entry.language.locked, entry.language.pinned), cmd.config.language)
 	step := BRIDGE_VOICE_SNAPSHOT_AUTO_STEP if language == "" else BRIDGE_VOICE_SNAPSHOT_STEP
 	if len(entry.pcm_or_ogg)-entry.snapshot_bytes < step || len(entry.pcm_or_ogg)%2 != 0 do return

@@ -38,7 +38,7 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 	if strings.trim_space(p.name) == "" || !c.voice_field_clean(p.name, 120) do return invalid("invalid voice provider name")
 	switch p.kind {
 	case "stt":
-		if p.protocol != "openai-transcriptions" && p.protocol != "openai-realtime-transcription" do return invalid("invalid STT protocol")
+		if !c.voice_batch_stt_protocol(p.protocol) && p.protocol != "openai-realtime-transcription" do return invalid("invalid STT protocol")
 	case "tts":
 		if p.protocol != "openai-speech" && p.protocol != "elevenlabs-stream-input" do return invalid("invalid TTS protocol")
 	case: return invalid("invalid voice provider kind")
@@ -81,6 +81,14 @@ normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
 	if p.protocol == "elevenlabs-stream-input" {
 		for name in fields {
 			if strings.equal_fold(name, "xi_api_key") do return invalid("credential fields must be sealed")
+		}
+	}
+	if p.protocol == c.VOICE_STT_ELEVENLABS {
+		for name in fields {
+			if strings.equal_fold(name, "xi_api_key") || strings.equal_fold(name, "xi-api-key") ||
+				strings.equal_fold(name, "api_key") || strings.equal_fold(name, "token") {
+				return invalid("credential fields must be sealed")
+			}
 		}
 	}
 	return normalize_location(&p.location)

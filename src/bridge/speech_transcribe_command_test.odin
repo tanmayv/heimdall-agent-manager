@@ -37,7 +37,7 @@ test_speech_transcribe_opens_owned_artifact_and_seals_result :: proc(t: ^testing
 	testing.expect(t,strings.has_prefix(r.transcript_sealed,"vault:v2:") && !strings.contains(r.transcript_sealed,"नमस्ते"))
 	raw, meta_opened := vault.open(r.metadata_sealed,&kr,context.temp_allocator)
 	meta: c.Voice_Note_Metadata
-	testing.expect(t,meta_opened==.Ok && json.unmarshal_string(raw,&meta)==nil &&
+	testing.expect(t,meta_opened==.Ok && json.unmarshal_string(raw,&meta,allocator=context.temp_allocator)==nil &&
 		meta.language=="hi" && meta.duration_s==2 && meta.source=="voice_note" && meta.channel=="telegram")
 	wire,_:=json.marshal(r,allocator=context.temp_allocator)
 	testing.expect(t,!strings.contains(string(wire),"duration_s") && !strings.contains(string(wire),"language") &&
