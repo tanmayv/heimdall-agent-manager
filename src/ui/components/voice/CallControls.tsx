@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Icon, IconButton, StatusPill, Text } from '@ui';
+import { Button, Icon, IconButton, StatusPill, Text } from '@ui';
 import { useCallManager, useCallSnapshot } from './CallProvider';
 import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
+import { copyTextToClipboard } from '../../utils/artifactAnnotations';
 import type { CallTarget, TranscriptCaption } from '../../services/voice/CallManager';
 
 const states = { waking: 'Waking', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', paused: 'Paused' };
@@ -104,6 +105,32 @@ function SpeechCaption({ caption }: { caption: TranscriptCaption }) {
   </p>;
 }
 
+function CopyVoiceDiagnostics({ read }: { read: () => string }) {
+  const [result, setResult] = useState('');
+  const [manual, setManual] = useState('');
+  return <div className="mt-1">
+    <div className="flex flex-wrap items-center gap-x-2">
+      <Button variant="ghost" size="sm" leading="copy" className={callAction}
+        data-debug-id="voice-copy-diagnostics" onClick={() => {
+          const text = read();
+          // Start the clipboard write in the tap handler. Safari drops the
+          // transient user gesture if the app awaits before writing.
+          void copyTextToClipboard(text).then(() => {
+            setManual('');
+            setResult('Voice diagnostics copied');
+          }, () => {
+            setManual(text);
+            setResult('Could not copy automatically. Select and copy the diagnostics below.');
+          });
+        }}>Copy voice diagnostics</Button>
+      <span role="status" className="text-caption text-muted">{result}</span>
+    </div>
+    {manual && <textarea readOnly value={manual} aria-label="Voice diagnostics"
+      className="mt-1 w-full rounded-[var(--radius-md)] border border-subtle bg-surface-raised p-2 text-body-sm text-primary"
+      onFocus={event => event.currentTarget.select()} />}
+  </div>;
+}
+
 export function CallStrip({ conversationId }: { conversationId: string }) {
   const manager = useCallManager();
   const { active, error } = useCallSnapshot();
@@ -141,6 +168,7 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
       <IconButton icon="close" label="Dismiss" size="sm" className={callAction}
         onClick={manager.dismiss} data-debug-id="voice-call-dismiss-error" />
     </div>}
+    <CopyVoiceDiagnostics key={conversationId} read={manager.diagnosticsText} />
   </section>;
 }
 

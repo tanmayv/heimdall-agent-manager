@@ -205,8 +205,8 @@ function makeDevice(device: string) {
       }, { once: true });
       return { close() {}, mute(value) { activity.push(device + ':capture.muted=' + value); } };
     },
-    playback(playing) {
-      const graph = openPlayback(value => { activity.push(device + ':playing=' + value); playing(value); });
+    playback(playing, log) {
+      const graph = openPlayback(value => { activity.push(device + ':playing=' + value); playing(value); }, undefined, log);
       return { ...graph, afterQueued(cb) {
           const segment = wireSegment;
           graph.afterQueued(() => {
@@ -248,6 +248,9 @@ Object.assign(window, {
   fixture: {
     activity, captions, ducks, uplink, transcripts,
     ready: (device: keyof typeof devices) => sockets.get(device)?.ready(),
+    reportVoiceError: (device: keyof typeof devices) => sockets.get(device)?.emit({
+      type: 'error', error: 'voice_tts_connection_failed', detail: 'Bearer private-voice-fixture-token',
+    }),
     idle: () => { for (let i = 0; i < 12; i++) capture?.frame(frame); },
     speak: () => { capture?.start(); capture?.frame(frame); capture?.end(true); },
     startBarge: () => { capture?.start(); capture?.frame(frame); },

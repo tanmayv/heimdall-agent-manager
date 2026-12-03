@@ -8,7 +8,7 @@ import { PlaybackEchoCanceller } from '../src/ui/services/voice/echoCapture.js';
 import { AUDIO_RATE, FRAME_BYTES } from '../src/ui/services/voice/pcm.ts';
 
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
-const profile = { enabled: true, stt_provider_id: 'stt', tts_provider_id: 'tts', language: 'en' };
+const profile = { enabled: true, stt_provider_id: 'vp_18eda432beefabcd', tts_provider_id: 'vp_18eda432cafeabcd', language: 'en' };
 const playbackStub = () => ({
   push(_pcm: Uint8Array, scheduled?: (hasStarted: () => boolean) => void) { scheduled?.(() => true); return true; },
   afterQueued(done: () => void) { done(); }, duck() {}, clear() {}, close() {},
@@ -1064,4 +1064,53 @@ test('an oversized native draft is discarded without affecting the independent f
   await f.endSpeech();
   await f.deliverTranscript(utterance_id, 'A short final transcript');
   assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'sent', text: 'A short final transcript' });
+});
+
+test('voice diagnostics retain operational events without exposing content from the call or relay', async t => {
+  const logs = t.mock.method(console, 'log', () => {});
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const f = await fixture(t);
+  const utterance = f.beginSpeech();
+  f.control({ type: 'transcript.partial', utterance_id: utterance, text: 'private microphone words' });
+  f.acknowledge('voice-input');
+  f.observe('private reply words', ['voice-input'], { turnId: 'private-agent-turn', revision: 1 });
+  await setImmediate();
+  const turn = f.tts().at(-1);
+  f.control({ type: 'tts.segment', turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'segment' });
+  f.sendPCM(2);
+  f.control({
+    type: 'error', error: 'voice_tts_connection_failed', turn_id: turn.turn_id, turn_seq: turn.turn_seq,
+    detail: 'Authorization: Bearer fake-key', provider_url: 'https://private.service/keys',
+  });
+  f.control({ type: 'error', error: 'voice_sk_plausible_but_secret', turn_id: 'secret-turn-id' });
+  f.socket.onclose({ code: 1011, reason: 'raw private close reason', wasClean: false });
+
+  const copied = f.manager.diagnosticsText();
+  assert.match(copied, /call\.phase .*"to":"listening"/);
+  assert.match(copied, /capture\.codec_selected .*"codec":"pcm16".*"captureRate":16000/);
+  assert.match(copied, /"sttProviderId":"vp_…beefabcd"/);
+  assert.match(copied, /playback\.first_frame .*"turnSeq":\d+.*"bytes":2/);
+  assert.match(copied, /relay\.error .*"code":"voice_tts_connection_failed".*"detail":"tts connection failed"/);
+  assert.match(copied, /relay\.error .*"code":"unclassified"/);
+  assert.match(copied, /socket\.close .*"closeCode":1011/);
+  assert.match(copied, /call\.phase .*"to":"paused"/);
+  const consoleLines = [...logs.mock.calls, ...warnings.mock.calls].flatMap(call => call.arguments);
+  assert.ok(consoleLines.every(line => line.startsWith('[voice] ')));
+  for (const secret of ['private microphone words', 'private reply words', 'private-agent-turn', turn.turn_id,
+    'fake-key', 'private.service', 'voice_sk_plausible_but_secret', 'secret-turn-id', 'raw private close reason']) {
+    assert.ok(!copied.includes(secret) && consoleLines.every(line => !line.includes(secret)));
+  }
+});
+
+test('voice diagnostics export only the last 200 entries in chronological order', async t => {
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+  const f = await fixture(t);
+  for (let n = 0; n < 215; n++) f.sendPCM(0);
+  // Follow repeated events with a distinct transition to verify ordering.
+  f.manager.toggleMute();
+  const lines = f.manager.diagnosticsText().split('\n');
+  assert.equal(lines.length, 200);
+  assert.ok(lines.slice(0, -1).every(line => line.includes('playback.invalid_frame_size')));
+  assert.match(lines.at(-1), /capture\.mute .*"muted":true/);
 });

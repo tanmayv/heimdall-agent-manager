@@ -37,6 +37,24 @@ try {
       // Force capability absence on the iOS-shaped fixture. Android will
       // advertise support then hit a runtime encoder failure in the fake.
       if (navigator.userAgent.includes('iPhone')) Object.defineProperty(window, 'AudioEncoder', { value: undefined });
+      window.copiedVoiceDiagnostics = [];
+      const clipboard = navigator.userAgent.includes('iPhone') ? {
+        writeText(text) {
+          if (!navigator.userActivation.isActive || window.denyVoiceCopy) {
+            return Promise.reject(new Error('Clipboard write denied'));
+          }
+          window.copiedVoiceDiagnostics.push(text);
+          return Promise.resolve();
+        },
+      } : undefined;
+      Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
+      document.execCommand = command => {
+        const selected = document.activeElement;
+        if (command !== 'copy' || !navigator.userActivation.isActive || window.denyVoiceCopy ||
+          !(selected instanceof HTMLTextAreaElement)) return false;
+        window.copiedVoiceDiagnostics.push(selected.value.slice(selected.selectionStart, selected.selectionEnd));
+        return true;
+      };
       const resume = AudioContext.prototype.resume;
       AudioContext.prototype.resume = function () {
         if (window.requireResumeTap) {
@@ -93,6 +111,19 @@ try {
     await page.evaluate(() => window.fixture.ready('desktop'));
     await phase('Listening');
     await waitActivity('desktop:capture.open');
+
+    await page.evaluate(() => window.fixture.reportVoiceError('desktop'));
+    await q('conversation-call-strip').getByRole('alert').getByText(/speech service reported an error/).waitFor();
+    const copy = q('voice-copy-diagnostics');
+    const copyBox = await copy.boundingBox();
+    assert.ok(copyBox && copyBox.height >= 44 && copyBox.x >= 0 && copyBox.x + copyBox.width <= width);
+    await copy.tap();
+    await q('conversation-call-strip').getByText('Voice diagnostics copied', { exact: true }).waitFor();
+    const [diagnostics] = await page.evaluate(() => window.copiedVoiceDiagnostics);
+    assert.match(diagnostics, /playback[.]context_state .*"route":"media_element"/);
+    assert.match(diagnostics, /relay[.]error .*"code":"voice_tts_connection_failed"/);
+    assert.doesNotMatch(diagnostics, /private-voice-fixture-token/);
+    await q('voice-call-dismiss-error').tap();
 
     const returnBox = await q('voice-status-return-link').boundingBox();
     assert.ok(returnBox && returnBox.height >= 40 && returnBox.x >= 0 && returnBox.x + returnBox.width <= width);
@@ -194,9 +225,16 @@ try {
       assert.ok(await page.evaluate(() => window.fixture.activity.includes('desktop:barge_in')));
     }
 
+    // The diagnostic action remains available after a call with a visible error.
+    await page.evaluate(() => window.fixture.reportVoiceError('desktop'));
     await q('voice-status-hangup-btn').tap();
     await q('voice-status-indicator').waitFor({ state: 'hidden' });
     assert.equal(await page.locator('audio').count(), 0);
+    await page.evaluate(() => { window.denyVoiceCopy = true; });
+    await copy.tap();
+    const manual = page.getByRole('textbox', { name: 'Voice diagnostics' });
+    await manual.waitFor();
+    assert.match(await manual.inputValue(), /call[.]end/);
     assert.deepEqual(await page.evaluate(() => window.wakeEvents), ['request:screen', 'release', 'request:screen', 'release']);
     assert.deepEqual(errors, []);
     await page.close();
