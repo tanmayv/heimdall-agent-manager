@@ -20,6 +20,16 @@ const protocolNames: Record<VoiceProtocol, string> = {
 const deepgramUrl = 'https://api.deepgram.com';
 const elevenLabsUrl = 'https://api.elevenlabs.io';
 
+function vendorUrl(protocol: VoiceProtocol) {
+  switch (protocol) {
+    case 'deepgram-live': return deepgramUrl;
+    case 'elevenlabs-speech-to-text':
+    case 'elevenlabs-realtime-stt':
+    case 'elevenlabs-stream-input': return elevenLabsUrl;
+    default: return '';
+  }
+}
+
 function vendorLocation(current: VoiceConfig['location'], url: string): Partial<VoiceConfig> {
   if (current.kind === 'app' && !current.app_id) {
     return { location: { kind: 'url', url, run_from_bridge_id: '', allow_plain_http: false } };
@@ -100,11 +110,15 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
     }
     void save();
   }
-  function edit(patch: Partial<VoiceConfig>) {
-    if (patch.auth_style !== undefined || patch.auth_name !== undefined) {
+  function edit(patch: Partial<VoiceConfig>, resetDraftSecrets = false) {
+    if (resetDraftSecrets || patch.auth_style !== undefined || patch.auth_name !== undefined) {
       const next = { ...config, ...patch };
-      setRows(prev => prev.map(row => requiresSecret(next, row.name) ? { ...row, secret: true } : row));
-      if (next.auth_style === 'none') setApiKey('');
+      setRows(prev => prev.map(row => {
+        const secret = row.secret || requiresSecret(next, row.name) || (resetDraftSecrets && requiresSecret(config, row.name));
+        if (!secret) return row;
+        return { ...row, secret: true, value: resetDraftSecrets ? '' : row.value };
+      }));
+      if (resetDraftSecrets || next.auth_style === 'none') setApiKey('');
     }
     setConfig(prev => ({ ...prev, ...patch }));
     changed();
@@ -165,20 +179,24 @@ export function VoiceProviderEditor({ initial, onPersisted, onClose, dismissEdit
           <VoiceField label="Protocol"><VoiceSelect value={config.protocol} data-debug-id="voice-provider-protocol"
             onChange={e => {
               const protocol = e.target.value as VoiceProtocol;
+              const vendor = vendorUrl(protocol);
+              const location: Partial<VoiceConfig> = vendor ? vendorLocation(config.location, vendor) : {};
+              const resetDraftSecrets = vendor !== vendorUrl(config.protocol) || (config.location.kind === 'url' && !!location.location);
+              if (vendor) setApiKey('');
               if (protocol === 'elevenlabs-realtime-stt') {
-                setApiKey('');
                 edit({ protocol, base_path: '/v1', model: 'scribe_v2_realtime', sample_rate: 16000,
-                  auth_style: 'header', auth_name: 'xi-api-key', ...vendorLocation(config.location, elevenLabsUrl) });
+                  auth_style: 'header', auth_name: 'xi-api-key', ...location }, resetDraftSecrets);
               } else if (protocol === 'elevenlabs-stream-input' || protocol === 'elevenlabs-speech-to-text') {
-                setApiKey('');
-                edit({ protocol, auth_style: 'header', auth_name: 'xi-api-key',
-                  ...(protocol === 'elevenlabs-speech-to-text' && !config.model ? { model: 'scribe_v2' } : {}),
-                  ...vendorLocation(config.location, elevenLabsUrl) });
+                edit({ protocol, auth_style: 'header', auth_name: 'xi-api-key', ...location,
+                  ...(protocol === 'elevenlabs-speech-to-text' && (scribeRealtime || !config.model) ? { model: 'scribe_v2' } : {}),
+                }, resetDraftSecrets);
               } else if (protocol === 'deepgram-live') {
-                setApiKey('');
-                edit({ protocol, base_path: '/v1', sample_rate: 16000, auth_style: 'token', auth_name: '',
-                  ...(scribeRealtime ? { model: '' } : {}), ...vendorLocation(config.location, deepgramUrl) });
-              } else edit({ protocol, ...(config.auth_style === 'token' ? { auth_style: 'none', auth_name: '' } : {}) });
+                edit({ protocol, base_path: '/v1', sample_rate: 16000, auth_style: 'token', auth_name: '', ...location,
+                  ...(scribeRealtime ? { model: '' } : {}),
+                }, resetDraftSecrets);
+              } else {
+                edit({ protocol, ...(config.auth_style === 'token' ? { auth_style: 'none', auth_name: '' } : {}) }, resetDraftSecrets);
+              }
             }}>
             {voiceProtocols[config.kind].map(protocol => <option key={protocol} value={protocol}>{protocolNames[protocol]}</option>)}
           </VoiceSelect></VoiceField>

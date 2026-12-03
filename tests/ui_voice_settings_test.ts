@@ -483,6 +483,66 @@ for (const change of [
   });
 }
 
+for (const replacing of [false, true]) {
+  uiTest(`switching vendor draft credentials clears old secret headers when ${replacing ? 'replacing credentials' : 'adding a provider'}`, async t => {
+    const ui = await setup(t);
+    const path = '/api/v1/voice/providers/vp_added_1/secrets';
+    const priorHeader = 'fixture-old-draft-secret-header';
+    const nextHeader = 'fixture-new-draft-secret-header';
+    await ui.click('voice-provider-add');
+    await ui.fill('voice-provider-name', 'Switch custom header');
+    await ui.fill('voice-provider-protocol', 'deepgram-live');
+    await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+    await ui.click('voice-header-add');
+    await ui.fill('voice-header-0-name', 'X-Speech-Token');
+    await ui.click('voice-header-0-secret');
+    await ui.click('voice-header-add');
+    await ui.fill('voice-header-1-name', 'X-Region');
+    await ui.fill('voice-header-1-value', 'fixture-region');
+    if (replacing) {
+      await ui.fill('voice-provider-api-key', 'fixture-stored-deepgram-key');
+      await ui.fill('voice-header-0-value', 'fixture-stored-deepgram-header');
+      await ui.click('voice-provider-save', ui.whenRequest('PUT', path));
+      await ui.click('voice-provider-edit-vp_added_1');
+      await ui.click('voice-provider-replace-credentials');
+    }
+    await ui.fill('voice-header-0-value', priorHeader);
+    await ui.fill('voice-provider-protocol', 'elevenlabs-realtime-stt');
+    assert.equal(ui.control('voice-header-0-value').value, '');
+    assert.equal(ui.control('voice-header-1-value').value, 'fixture-region');
+    await ui.fill('voice-provider-api-key', 'fixture-new-scribe-key');
+    await ui.click('voice-provider-save');
+    assert.match(ui.content('voice-provider-editor'), /Enter every secret header value/);
+    assert.equal(ui.requests.filter(request => request.method === 'PUT' && request.path === path).length, replacing ? 1 : 0);
+    await ui.fill('voice-header-0-value', nextHeader);
+    await ui.click('voice-provider-save', ui.whenRequest('PUT', path, replacing ? 2 : 1));
+    const saved = ui.expectSave(replacing ? 'PUT' : 'POST', replacing ? '/voice/providers/vp_added_1' : '/voice/providers');
+    assert.equal(saved.location.url, 'https://api.elevenlabs.io');
+    assert.deepEqual(saved.headers, [
+      { name: 'X-Speech-Token', value: '', secret: true }, { name: 'X-Region', value: 'fixture-region', secret: false },
+    ]);
+    const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+    assert.deepEqual(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body, {
+      api_key: 'fixture-new-scribe-key', secret_headers: [{ name: 'X-Speech-Token', value: nextHeader }],
+    });
+    assert.ok(ui.requests.every(request => !request.body.includes(priorHeader) && !request.body.includes(nextHeader)));
+  });
+}
+
+uiTest('switching realtime to batch Scribe saves a batch model', async t => {
+  const ui = await setup(t);
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'Batch transcription');
+  await ui.fill('voice-provider-protocol', 'elevenlabs-realtime-stt');
+  assert.equal(ui.control('voice-provider-model').value, 'scribe_v2_realtime');
+  await ui.fill('voice-provider-protocol', 'elevenlabs-speech-to-text');
+  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  await ui.click('voice-provider-save');
+  const saved = ui.expectSave('POST', '/voice/providers');
+  assert.equal(saved.protocol, 'elevenlabs-speech-to-text');
+  assert.equal(saved.model, 'scribe_v2');
+});
+
 for (const live of [
   { protocol: 'deepgram-live', label: 'Deepgram', authStyle: 'token', authName: '', url: 'https://api.deepgram.com', model: '' },
   { protocol: 'elevenlabs-realtime-stt', label: 'ElevenLabs realtime', authStyle: 'header', authName: 'xi-api-key', url: 'https://api.elevenlabs.io', model: 'scribe_v2_realtime' },
