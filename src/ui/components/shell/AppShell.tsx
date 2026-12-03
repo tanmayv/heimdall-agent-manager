@@ -2120,6 +2120,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
           <SidebarTaskChains
             onChainsChange={setSidebarChains}
             scrollRoot={sidebarScrollRoot}
+            mobile={isMobile}
             active={!isEffectiveCollapsed}
             currentPath={path}
             onNavigate={isMobile ? () => setDrawerOpen(false) : undefined}
