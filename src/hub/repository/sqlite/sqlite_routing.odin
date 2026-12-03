@@ -6,12 +6,34 @@ import "core:strings"
 import "core:sync"
 import metrics "odin_test:lib/metrics"
 
+// Examine the actual statement start, without the metrics scan limit. Main
+// is selected only for known nonquery/control verbs. Anything inconclusive
+// probes the isolated handle and cannot fall through on a prepare error.
+@(private)
+sqlite_prepare_needs_main :: proc "contextless" (sql: cstring, bytes: c.int) -> bool {
+	limit := max(int) if bytes < 0 else int(bytes)
+	cursor := 0
+	word := sqlite_sql_word(sql, &cursor, limit)
+	if string(word.buf[:word.len]) == "explain" {
+		// A PRAGMA can take effect at prepare time even with EXPLAIN.
+		word = sqlite_sql_word(sql, &cursor, limit)
+		if string(word.buf[:word.len]) == "query" {
+			plan := sqlite_sql_word(sql, &cursor, limit)
+			if string(plan.buf[:plan.len]) == "plan" do word = sqlite_sql_word(sql, &cursor, limit)
+		}
+	}
+	switch string(word.buf[:word.len]) {
+	case "pragma", "begin", "commit", "end", "rollback", "savepoint", "release",
+	     "attach", "detach", "vacuum", "reindex", "analyze", "alter", "create", "drop",
+	     "insert", "update", "delete", "replace":
+		return true
+	}
+	return false
+}
+
 @(private)
 sqlite_readonly_statement :: proc(stmt: sqlite3_stmt) -> bool {
-	if stmt == nil || sqlite3_stmt_readonly(stmt) == 0 do return false
-	// SQLite also reports transaction control and other connection-local
-	// operations as readonly. Only route actual SQL queries.
-	return sqlite_op_from_sql(sqlite3_sql(stmt)) == "select"
+	return stmt != nil && sqlite3_stmt_readonly(stmt) != 0 && !sqlite_prepare_needs_main(sqlite3_sql(stmt), -1)
 }
 
 // The first read of main fixes SQLite's view. Observe both ends of that
@@ -97,9 +119,8 @@ sqlite_route_prepare :: proc(db: sqlite3, sql: cstring, bytes: c.int, out: [^]sq
 	}
 
 	pool := sqlite_pool_for_main(db)
-	// Some PRAGMAs take effect at prepare time, before sqlite3_stmt_readonly
-	// can classify them. Only probe SQL that can be an actual query.
-	if pool == nil || (s.read_pool != nil && s.read_pool != pool) || sqlite_op_from_sql(sql, bytes) != "select" {
+	// Never probe connection-local operations on a read handle.
+	if pool == nil || (s.read_pool != nil && s.read_pool != pool) || sqlite_prepare_needs_main(sql, bytes) {
 		if scoped && !repository_scope_write(loc) {
 			out[0] = nil
 			return SQLITE_BUSY_SNAPSHOT

@@ -1,6 +1,7 @@
 package sqlite
 
 import "core:c"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -267,7 +268,7 @@ test_read_pool_exhaustion_and_connection_local_pragma :: proc(t: ^testing.T) {
 	// never be probed on the pool even though SQLite reports it readonly.
 	_ = sqlite3_finalize(pin)
 	pin = nil
-	testing.expect_value(t, sqlite3_prepare_v2(f.main.db, "PRAGMA query_only=OFF;", -1, &stmt, nil), c.int(SQLITE_OK))
+	testing.expect_value(t, sqlite3_prepare_v2(f.main.db, "; /* pragma stays on main */ EXPLAIN PRAGMA query_only=OFF;", -1, &stmt, nil), c.int(SQLITE_OK))
 	_ = sqlite3_finalize(stmt)
 	query_only, read := pool_test_query(f.pool.slots[0].db, "PRAGMA query_only;")
 	testing.expect(t, read && query_only == 1, "the pooled connection was never reconfigured by the probe")
@@ -368,4 +369,46 @@ test_read_pool_exhausted_scope_keeps_main_snapshot :: proc(t: ^testing.T) {
 	tx_repository_leave(guard)
 	after, after_ok := pool_test_query(f.main.db, "SELECT count(*) FROM probe;")
 	testing.expect(t, after_ok && after == 1, "leaving the guard must release the old snapshot")
+}
+
+@(test)
+test_read_pool_prefixed_queries_do_not_read_uncommitted_rows :: proc(t: ^testing.T) {
+	f: Pool_Fixture
+	defer pool_fixture_destroy(&f)
+	if !pool_fixture_init(&f, t) do return
+	factory_impl: SQLite_Unit_Of_Work_Factory
+	factory := new_unit_of_work_factory(&factory_impl, &f.main, nil)
+	uow, ok, _ := iface.unit_of_work_begin(&factory)
+	if !testing.expect(t, ok) do return
+	if !testing.expect(t, exec(&f.main, "INSERT INTO probe VALUES(42);")) {
+		iface.unit_of_work_rollback(&uow)
+		return
+	}
+
+	padding: [4200]u8
+	for &ch in padding do ch = 'x'
+	long_sql := strings.concatenate({"/*", string(padding[:]), "*/ ; SELECT count(*) FROM probe;"}, context.temp_allocator)
+	Job :: struct { conn: ^Conn, long_sql: string, finished: sync.Sema, isolated: [4]bool }
+	job := Job{conn = &f.main, long_sql = long_sql}
+	worker := thread.create_and_start_with_poly_data(&job, proc(j: ^Job) {
+		check :: proc(db: sqlite3, sql: cstring, size: c.int) -> bool {
+			stmt: sqlite3_stmt
+			if sqlite3_prepare_v2(db, sql, size, &stmt, nil) != SQLITE_OK do return false
+			defer sqlite3_finalize(stmt)
+			return sqlite3_db_handle(stmt) != db && sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int64(stmt, 0) == 0
+		}
+		j.isolated[0] = check(j.conn.db, "; SELECT count(*) FROM probe;", -1)
+		j.isolated[1] = check(j.conn.db, "\xef\xbb\xbf; -- trivia\n\fSeLeCt count(*) FROM probe;", -1)
+		j.isolated[2] = check(j.conn.db, cstring(raw_data(j.long_sql)), c.int(len(j.long_sql)))
+		j.isolated[3] = check(j.conn.db, strings.clone_to_cstring(j.long_sql, context.temp_allocator), -1)
+		sync.sema_post(&j.finished)
+	})
+	done := sync.sema_wait_with_timeout(&job.finished, time.Second)
+	iface.unit_of_work_rollback(&uow)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, done, "reads must finish while the writer owns the gate")
+	for isolated, i in job.isolated {
+		testing.expectf(t, isolated, "query prefix case %d must read on an isolated connection", i)
+	}
 }

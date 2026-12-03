@@ -144,7 +144,15 @@ sqlite_configure_wal_writer :: proc(conn: ^Conn, p: ^Read_Pool) -> bool {
 		}
 		return 0
 	}, p)
+	conn.managed_wal = true
 	return true
+}
+
+@(private)
+sqlite_detach_wal_writer :: proc(conn: ^Conn) {
+	if !conn.managed_wal do return
+	sqlite3_commit_hook(conn.db, nil, nil)
+	conn.managed_wal = false
 }
 
 sqlite_read_pool_open :: proc(p: ^Read_Pool, main: ^Conn, count := SQLITE_READ_POOL_DEFAULT) -> bool {
@@ -220,7 +228,7 @@ sqlite_read_pool_close :: proc(p: ^Read_Pool) {
 		}
 	}
 	sync.unlock(&sqlite_pools_mu)
-	sqlite3_commit_hook(p.main.db, nil, nil)
+	sqlite_detach_wal_writer(p.main)
 	for &slot in p.slots[:p.count] {
 		assert(slot.pin == .Free)
 		if slot.db != nil do sqlite3_close(slot.db)

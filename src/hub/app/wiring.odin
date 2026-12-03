@@ -334,11 +334,24 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	if ok, message := configure_db_telemetry(config); !ok do return false, message
 	if ok, message := sqlite.configure_db_lock(config.db_lock); !ok do return false, message
 	init_metrics()
-	project_service.fleet_metrics_set_registry(&graph.bridge_runtime_registry)
 
 	db, db_ok, db_err := sqlite.open(config.database_path, .Main)
 	if !db_ok do return false, db_err.message
 	graph.db = db
+	project_service.fleet_metrics_set_registry(&graph.bridge_runtime_registry)
+	startup_ok := false
+	collectors_attached := false
+	defer if !startup_ok {
+		// Failure may occur after background producers start. Drain them before
+		// unregistering the pool or closing any handle whose hook refers to it.
+		stop_graph_db_workers(graph)
+		project_service.fleet_metrics_detach_registry(&graph.bridge_runtime_registry)
+		shell_session_svc.shell_metrics_detach_service(&graph.shell_session_service)
+		if collectors_attached do db_collectors_detach()
+		bridge_log_service.service_free(&graph.bridge_logs)
+		free_graph_db_services(graph)
+		close_graph_sqlite(graph)
+	}
 	// Billing uses its own transactional connection; tolerate brief writer contention.
 	if !sqlite.exec(&graph.db, "PRAGMA busy_timeout = 5000;") do return false, "failed to configure database busy timeout"
 	// WAL (persistent, per database file): readers on the other connections no
@@ -358,7 +371,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	if !sqlite.sqlite_read_pool_open(&graph.read_pool, &graph.db, pool_size) do return false, "failed to open SQLite read pool"
 	// DB-backed metric collectors (users/bridges/subscriptions, 60 s cache) use
 	// their own read-only connection; tables must exist first.
-	_ = db_collectors_attach(config.database_path)
+	collectors_attached = db_collectors_attach(config.database_path)
 
 	// Reconcile drifted search (fts5) indexes on boot: a prior bad manual rebuild can
 	// leave rows unindexed, which makes the external-content sync triggers' 'delete'
@@ -890,11 +903,12 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	appstream.relay_init(&graph.app_stream_relay, graph, app_stream_authorize, app_stream_send_text, app_stream_send_binary)
 	appstream.relay_enable_credit(&graph.app_stream_relay, graph.budgets.relay_bytes, app_stream_send_credit)
 	graph.bridge_handlers.app_streams = &graph.app_stream_relay
+	startup_ok = true
 	return true, ""
 }
 
-shutdown_graph :: proc(graph: ^App_Graph) {
-	provider_service.acp_redetector_destroy(&graph.acp_redetector) // the handlers die with the graph
+@(private = "file")
+stop_graph_db_workers :: proc(graph: ^App_Graph) {
 	eventrelay.stop(&graph.event_relay)
 	eventinbox.stop(&graph.event_inbox_runtime)
 	eventinbox.counters_destroy(&graph.event_inbox)
@@ -902,6 +916,11 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	delivery.stop(graph.delivery)
 	graph.delivery = nil
 	bots_service.bots_runtime_stop(&graph.bots_runtime)
+}
+
+shutdown_graph :: proc(graph: ^App_Graph) {
+	provider_service.acp_redetector_destroy(&graph.acp_redetector) // the handlers die with the graph
+	stop_graph_db_workers(graph)
 	delete(graph.actions.target_kinds,runtime.heap_allocator())
 	placement.service_destroy(&graph.placement)
 	bots_service.bots_service_destroy(&graph.bots)
@@ -926,13 +945,25 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	device_auth_service.grant_store_free(&graph.device_auth_store)
 	billing_service.service_free(&graph.billing)
 	budgets_service.catalog_destroy(&graph.budgets)
-	sqlite.close_billing_repository(&graph.sqlite_billing)
-	sqlite.close(&graph.sqlite_bridge_commit.conn)
+	free_graph_db_services(graph)
+	close_graph_sqlite(graph)
+}
+
+@(private = "file")
+free_graph_db_services :: proc(graph: ^App_Graph) {
 	if graph.config.mcp_oauth_spike || graph.config.mcp_oauth_key_file != "" do mcp_service.free(&graph.mcp_spike)
 	free_mcp_delegation(graph)
 	auth_service.oidc_free(&graph.auth)
-	sqlite.close(&graph.oidc_identity_db)
 	vault_directory_service.service_free(&graph.vault_directory)
+}
+
+@(private = "file")
+close_graph_sqlite :: proc(graph: ^App_Graph) {
+	// Dedicated connections (including MCP, closed by free_graph_db_services)
+	// must be closed before the pool that owns their commit-hook context.
+	sqlite.close_billing_repository(&graph.sqlite_billing)
+	sqlite.close(&graph.sqlite_bridge_commit.conn)
+	sqlite.close(&graph.oidc_identity_db)
 	sqlite.close(&graph.sqlite_vault_directory_write.conn)
 	sqlite.sqlite_read_pool_close(&graph.read_pool)
 	sqlite.close(&graph.db)

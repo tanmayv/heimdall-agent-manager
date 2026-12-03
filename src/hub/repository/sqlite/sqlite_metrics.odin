@@ -225,45 +225,66 @@ sqlite_metrics_record :: proc(sql: cstring, rc: c.int, elapsed: time.Duration) {
 	if code == SQLITE_BUSY || code == SQLITE_LOCKED do metrics.counter_inc(m.busy_total)
 }
 
-// sqlite_op_from_sql classifies by the first SQL keyword, skipping leading
-// whitespace, `--` line comments and `/* */` block comments. Reads at most a
-// few dozen bytes and never past the NUL. Fixed enum: anything else is "other".
-sqlite_op_from_sql :: proc "contextless" (sql: cstring, bytes: c.int = -1) -> string {
-	if sql == nil do return "other"
+@(private)
+SQLite_SQL_Word :: struct {
+	buf: [12]u8,
+	len: int,
+}
+
+@(private)
+sqlite_sql_word :: proc "contextless" (sql: cstring, cursor: ^int, limit: int) -> (word: SQLite_SQL_Word) {
+	if sql == nil do return
 	p := ([^]u8)(sql)
-	limit := 4096 if bytes < 0 else min(4096, int(bytes))
 	at :: #force_inline proc "contextless" (ptr: [^]u8, i, end: int) -> u8 {
 		return ptr[i] if i < end else 0
 	}
-	i := 0
-	// Skip whitespace and comments (bounded so a pathological prefix cannot spin).
+	i := cursor^
 	for i < limit {
 		ch := at(p, i, limit)
-		if ch == 0 do return "other"
-		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { i += 1; continue }
-		if ch == '-' && at(p, i+1, limit) == '-' {
-			i += 2
-			for at(p, i, limit) != 0 && at(p, i, limit) != '\n' do i += 1
+		switch ch {
+		case 0: return
+		case ' ', '\t', '\n', '\r', '\f', ';':
+			i += 1
 			continue
-		}
-		if ch == '/' && at(p, i+1, limit) == '*' {
-			i += 2
-			for at(p, i, limit) != 0 && !(at(p, i, limit) == '*' && at(p, i+1, limit) == '/') do i += 1
-			if at(p, i, limit) != 0 do i += 2
-			continue
+		case 0xef:
+			if at(p, i+1, limit) == 0xbb && at(p, i+2, limit) == 0xbf {
+				i += 3
+				continue
+			}
+		case '-':
+			if at(p, i+1, limit) == '-' {
+				i += 2
+				for at(p, i, limit) != 0 && at(p, i, limit) != '\n' do i += 1
+				continue
+			}
+		case '/':
+			if at(p, i+1, limit) == '*' {
+				i += 2
+				for at(p, i, limit) != 0 && !(at(p, i, limit) == '*' && at(p, i+1, limit) == '/') do i += 1
+				if at(p, i, limit) != 0 do i += 2
+				continue
+			}
 		}
 		break
 	}
-	// Copy the keyword (letters only), lower-cased, into a small buffer.
-	buf: [12]u8
-	n := 0
-	for n < len(buf) {
-		ch := at(p, i+n, limit)
+	for word.len < len(word.buf) {
+		ch := at(p, i, limit)
 		if ch >= 'A' && ch <= 'Z' do ch += 'a' - 'A'
 		if ch < 'a' || ch > 'z' do break
-		buf[n] = ch
-		n += 1
+		word.buf[word.len] = ch
+		word.len += 1
+		i += 1
 	}
+	cursor^ = i
+	return
+}
+
+// Bounded classification for a metrics label, never a routing decision.
+sqlite_op_from_sql :: proc "contextless" (sql: cstring, bytes: c.int = -1) -> string {
+	limit := 4096 if bytes < 0 else min(4096, int(bytes))
+	cursor := 0
+	word := sqlite_sql_word(sql, &cursor, limit)
+	buf, n := word.buf, word.len
 	switch string(buf[:n]) {
 	case "select", "insert", "update", "delete", "begin", "commit", "rollback", "pragma", "create":
 		return sqlite_op_intern(buf[:n])

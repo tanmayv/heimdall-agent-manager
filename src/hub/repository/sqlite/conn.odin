@@ -93,6 +93,7 @@ Conn :: struct {
 	outbox_after_commit: proc(ctx: rawptr),
 	db: sqlite3,
 	path: string,
+	managed_wal: bool,
 }
 
 // MAIN_CONN_CACHE_SIZE_PRAGMA sizes the page cache of the Hub's shared request
@@ -146,8 +147,9 @@ close :: proc(conn: ^Conn) {
 	if conn == nil do return
 	if conn.db != nil {
 		// Unregister BEFORE close so a reused pointer value never keeps the old kind.
+		sqlite_detach_wal_writer(conn)
 		conn_unregister(conn.db)
-		sqlite3_close(conn.db)
+		sqlite3_close_v2(conn.db)
 	}
 	conn.db = nil
 	if conn.path != "" {
