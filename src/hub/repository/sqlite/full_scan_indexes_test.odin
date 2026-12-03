@@ -168,3 +168,42 @@ test_m105_repository_reads_plan_onto_the_indexes :: proc(t: ^testing.T) {
 		testing.expectf(t, !strings.contains(plan, "TEMP B-TREE"), "plan must not sort: %q", plan)
 	}
 }
+
+FSI_LIVE_SCOPE_MIGRATION :: "305_bridge_tokens_live_scope.sql"
+
+@(test)
+test_m305_live_scope_fresh_and_upgrade :: proc(t: ^testing.T) {
+	for upgrade in ([]bool{false, true}) {
+		conn, path, ok := fsi_db(t, "m305_live_scope", FSI_LIVE_SCOPE_MIGRATION if upgrade else "")
+		defer tmpl_remove_db(path)
+		if !ok do return
+		defer close(&conn)
+		testing.expect_value(t, sqlite_object_exists(&conn, "bridge_tokens_live_scope"), !upgrade)
+		testing.expect(t, exec(&conn, `INSERT INTO bridge_tokens
+			(token_id,bridge_id,kind,token_hash,family_id,scope,issued_at,expires_at,revoked_at)
+			VALUES ('live','br_one','access','h1','f1','bridge:enroll','a','z',''),
+				('revoked','br_two','access','h2','f2','bridge:enroll','a','z','b'),
+				('other','br_three','access','h3','f3','bridge:runtime','a','z','');`), "seed existing scopes")
+		if upgrade {
+			applied, err := run_migrations(&conn)
+			testing.expect(t, applied, err.message)
+		}
+		testing.expect(t, migration_applied(&conn, FSI_LIVE_SCOPE_MIGRATION), "303 is registered and applied")
+		testing.expect(t, sqlite_object_exists(&conn, "bridge_tokens_live_scope"))
+		impl: Bridge_Repo_SQLite
+		_ = new_bridge_repository(&impl, &conn)
+		capture: Fsi_Capture
+		defer fsi_capture_free(&capture)
+		fsi_trace_v2(conn.db, FSI_TRACE_STMT, fsi_trace, &capture)
+		{
+			context.allocator = context.temp_allocator
+			rows, err := bridge_list_live_tokens_by_scope_sqlite(&impl, "bridge:enroll")
+			testing.expect_value(t, err.code, domain.Error_Code.None)
+			if testing.expect_value(t, len(rows), 1) do testing.expect_value(t, rows[0].token_id, "live")
+		}
+		fsi_trace_v2(conn.db, 0, nil, nil)
+		if !testing.expect_value(t, len(capture.sql), 1) do return
+		plan := fsi_plan(&conn, capture.sql[0])
+		testing.expectf(t, strings.contains(plan, "SEARCH bridge_tokens USING INDEX bridge_tokens_live_scope (scope=?)"), "live token lookup plan: %s", plan)
+	}
+}

@@ -152,14 +152,26 @@ instance_reconfiguration_advance_impl :: proc(ctx: rawptr, op: domain.Instance_R
 
 instance_reconfiguration_list_sqlite :: proc(ctx: rawptr, owner, instance_id: string, active_only: bool) -> ([]domain.Instance_Reconfiguration, domain.Domain_Error) {
 	impl := (^Agent_Repo_SQLite)(ctx)
-	query := "SELECT payload_json FROM instance_reconfigurations WHERE (?='' OR owner_user_id=?) AND (?='' OR agent_instance_id=?) AND (?='0' OR blocks_input=1) ORDER BY created_at DESC, operation_id DESC LIMIT 128;"
-	// Reconciliation must see every accepted operation, even when more than 128
-	// targets are waiting on acknowledgements. Only terminal UI history is capped.
-	if active_only do query = "SELECT payload_json FROM instance_reconfigurations WHERE (?='' OR owner_user_id=?) AND (?='' OR agent_instance_id=?) AND (?='0' OR blocks_input=1) ORDER BY created_at DESC, operation_id DESC;"
+	// Emit equality predicates only for supplied filters so SQLite can use
+	// the indexes. Reconciliation sees every active row; history alone is capped.
+	predicate := " WHERE 1=1"
+	if owner != "" do predicate = " WHERE owner_user_id=?"
+	if instance_id != "" {
+		predicate = " WHERE agent_instance_id=?" if owner == "" else " WHERE owner_user_id=? AND agent_instance_id=?"
+	}
+	active := " AND blocks_input=1" if active_only else ""
+	limit := ";" if active_only else " LIMIT 128;"
+	query := strings.concatenate({"SELECT payload_json FROM instance_reconfigurations", predicate, active,
+		" ORDER BY created_at DESC, operation_id DESC", limit}, context.temp_allocator)
 	stmt: sqlite3_stmt
-	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return nil, domain.domain_error(.Internal_Error, "failed reconfiguration list")
+	if sqlite3_prepare_v2(impl.conn.db, strings.clone_to_cstring(query, context.temp_allocator), -1, &stmt, nil) != SQLITE_OK do return nil, domain.domain_error(.Internal_Error, "failed reconfiguration list")
 	defer sqlite3_finalize(stmt)
-	bind_text(stmt, 1, owner); bind_text(stmt, 2, owner); bind_text(stmt, 3, instance_id); bind_text(stmt, 4, instance_id); bind_text(stmt, 5, "1" if active_only else "0")
+	arg := 1
+	if owner != "" {
+		bind_text(stmt, arg, owner)
+		arg += 1
+	}
+	if instance_id != "" do bind_text(stmt, arg, instance_id)
 	ops := make([dynamic]domain.Instance_Reconfiguration)
 	for sqlite3_step(stmt) == SQLITE_ROW {
 		op, found, err := instance_reconfiguration_decode(stmt)
