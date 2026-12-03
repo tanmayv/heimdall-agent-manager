@@ -68,7 +68,21 @@ Work_Chain_Delivery :: struct {
 	next_cursor: string,
 }
 
+// Integration notices are internal ingest results, never fields of report v1.
+Work_Integration_Event :: struct {
+	task_id, head_sha, dest_sha, cause: string,
+}
+Work_Integration_Batch :: struct {
+	chain_id: string,
+	events: []Work_Integration_Event,
+}
+Work_Linked_Task :: struct {
+	task_id, title, state: string,
+}
+
 Work_Task_Delivery :: struct {
+	integrate_task: Maybe(Work_Linked_Task),
+	original_task: Maybe(Work_Linked_Task),
 	task: Work_Read_Task,
 	checkpoints: []Work_Read_Checkpoint,
 	next_cursor: string,

@@ -690,7 +690,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		// state the serializer reports.
 		bridge_runtime_registry = &graph.bridge_runtime_registry,
 	}
-	graph.work_delivery = {uow_factory = &graph.uow_factory, reads = &graph.repos.work_delivery}
+	graph.work_delivery = {uow_factory = &graph.uow_factory, reads = &graph.repos.work_delivery, task_engine = &graph.task_engine,
+		queue_integration_notices = taskv2.queue_work_integration_notices,
+		authorize_integration_link = taskv2.authorize_work_integration_link}
 	graph.bridge_handlers = http.Bridge_Handlers{
 		work_delivery = &graph.work_delivery,
 		frame_budget = graph.budgets.bridge_frames,
@@ -1355,6 +1357,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/revoke", rawptr(&graph.bridge_handlers), http.revoke_bridge_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/work-delivery/report", rawptr(&graph.bridge_handlers), http.work_delivery_report_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/tasks/*/branch/register", rawptr(&graph.taskchain_handlers), http.work_delivery_register_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/tasks/*/delivery/integration", rawptr(&graph.taskchain_handlers), http.work_delivery_link_integration_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/update-catalog", rawptr(&graph.bridge_handlers), http.bridge_auto_update_catalog_handler)

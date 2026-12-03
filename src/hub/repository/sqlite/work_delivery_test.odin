@@ -778,3 +778,38 @@ test_wd_registration_replay_follows_current_directory_mapping :: proc(t: ^testin
 		testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
 	}
 }
+
+@(test)
+test_wd_CX_H10_integration_notice_keys_stay_one_indexed_statement_at_two_scales :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	wd_explain(t,&f,WD_INTEGRATION_EVENTS,"SEARCH t USING INDEX")
+	// Confirm the ignore key covers all four dimensions and is physically indexed.
+	wd_explain(t,&f,`SELECT 1 FROM work_integration_events
+	  WHERE task_id=? AND head_sha=? AND dest_sha=? AND cause=?`,"USING PRIMARY KEY")
+	rows := `[{"task_id":"task_0000","bucket":"needs_integration","cause":"conflict",
+	           "head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	           "dest_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]`
+	for size in ([]int{10,1000}) {
+		testing.expect(t,exec(&f.conn,fmt.tprintf(`
+		  DELETE FROM work_integration_events;
+		  INSERT INTO work_integration_events(task_id, head_sha, dest_sha, cause)
+		  WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM n WHERE value<%d)
+		  SELECT 'task_0000', printf('%%040x', value), '%s', 1 FROM n;
+		`,size,WD_HEAD_B)))
+		for replay in 0..=1 {
+			before := wd_changes(f.conn.db)
+			trace: WD_Trace
+			batch: domain.Work_Integration_Batch
+			wd_trace(f.conn.db,1,wd_test_trace,&trace)
+			err := wd_integration_events(&f.conn,rows,"alice","chain_a",&batch)
+			wd_trace(f.conn.db,0,nil,nil)
+			testing.expect_value(t,err.code,domain.Error_Code.None)
+			testing.expect_value(t,trace.count,1)
+			testing.expect(t,!trace.aggregate)
+			testing.expect_value(t,len(batch.events),1-replay)
+			testing.expect_value(t,wd_changes(f.conn.db)-before,i64(1-replay))
+		}
+	}
+}

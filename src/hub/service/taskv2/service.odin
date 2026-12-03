@@ -643,6 +643,51 @@ effect_notify_coordinator :: proc(svc: ^Service, u: ^Uow, chain_id: domain.Task_
 	})
 }
 
+// queue_work_integration_notices consumes only the new rows returned by the
+// report's dedup insert. Resolve the coordinator once per batch, not per row.
+queue_work_integration_notices :: proc(ctx: rawptr, tx: ^iface.Unit_Of_Work, owner: domain.User_ID, batch: domain.Work_Integration_Batch) -> bool {
+	svc := (^Service)(ctx)
+	if len(batch.events) == 0 || svc == nil || svc.repo == nil || svc.agents == nil do return true
+	chain_id := domain.Task_Chain_ID(batch.chain_id)
+	chain, ok, err := iface.taskchain_get_chain(svc.repo, chain_id)
+	if err.code != .None && err.code != .Not_Found do return false
+	if !ok || chain.owner_user_id != owner do return true
+	coord_id := coordinator_instance_for_chain(svc, chain)
+	if coord_id == "" do return true
+	inst, found, inst_err := iface.agent_get_instance(svc.agents, coord_id)
+	if inst_err.code != .None && inst_err.code != .Not_Found do return false
+	if !found || inst.owner_user_id != owner do return true
+
+	d := new(Deferred_Effects)
+	d.svc = svc
+	d.effects.notifications = make([dynamic]Coordinator_Notification, 0, len(batch.events))
+	for ev in batch.events {
+		line := fmt.tprintf("[taskv2] integration_needed: task %s, cause %s, head %s, destination %s. Suggested brief: Integrate task %s into the chain destination. Inspect the divergence, resolve conflicts or rebuild on the destination as needed, and verify that the original changes land. After creating the ticket, link it with ham-ctl task integration link %s <integrate-task-id>.",
+			ev.task_id, ev.cause, ev.head_sha, ev.dest_sha, ev.task_id, ev.task_id)
+		// Ticket state and work delivery state are independent. Do not gate this
+		// chain notice on a ticket state or perform a per-row relevance query.
+		append(&d.effects.notifications, Coordinator_Notification{
+			coordinator_instance_id = strings.clone(coord_id),
+			bridge_id = strings.clone(inst.bridge_id),
+			chain_id = strings.clone(batch.chain_id),
+			owner = strings.clone(string(owner)),
+			trigger = strings.clone("integration_needed"),
+			line = strings.clone(first_line_trimmed(line)),
+		})
+	}
+	if iface.unit_of_work_after_commit(tx, iface.After_Commit_Hook{ctx=d, run=deferred_effects_run, discard=deferred_effects_discard}) do return true
+	deferred_effects_discard(d)
+	return false
+}
+
+authorize_work_integration_link :: proc(ctx: rawptr, auth: contracts.Auth_Context, chain: domain.Task_Chain_ID) -> domain.Domain_Error {
+	svc := (^Service)(ctx)
+	actor := Actor{kind=ACTOR_USER, id=auth.user_id}
+	if auth.kind == .Instance_Token do actor = {kind=ACTOR_AGENT, id=auth.agent_instance_id}
+	_, _, err := work_control_chain(svc, domain.User_ID(auth.user_id), actor, chain)
+	return err
+}
+
 // effect_notify_task queues a notice about `task`, expecting it to still be in
 // its current state when the notice is sent.
 effect_notify_task :: proc(svc: ^Service, u: ^Uow, task: domain.Task, trigger, line: string) {
@@ -653,10 +698,14 @@ effect_notify_task :: proc(svc: ^Service, u: ^Uow, task: domain.Task, trigger, l
 // coordinator member row; "" when the chain has none.
 chain_coordinator_instance_id :: proc(svc: ^Service, chain_id: domain.Task_Chain_ID, owner: domain.User_ID) -> string {
 	chain, cok, _ := iface.taskchain_get_chain(svc.repo, chain_id)
-	if !cok do return ""
+	if !cok || chain.owner_user_id != owner do return ""
+	return coordinator_instance_for_chain(svc, chain)
+}
+
+coordinator_instance_for_chain :: proc(svc: ^Service, chain: domain.Task_Chain) -> string {
 	coord_id := strings.trim_space(chain.coordinator_agent_instance_id)
 	if coord_id == "" {
-		if members, merr := iface.taskchain_list_members_by_chain(svc.repo, chain_id, owner); merr.code == .None {
+		if members, merr := iface.taskchain_list_members_by_chain(svc.repo, chain.chain_id, chain.owner_user_id); merr.code == .None {
 			for m in members do if m.role == "coordinator" && m.agent_instance_id != "" { coord_id = m.agent_instance_id; break }
 		}
 	}
