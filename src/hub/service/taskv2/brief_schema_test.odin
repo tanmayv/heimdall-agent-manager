@@ -96,4 +96,30 @@ test_proposal_keys_unique_per_chain :: proc(t: ^testing.T) {
 	testing.expect(t, !batch_ok && batch_err.code == .Conflict && batch_err.details_json == dup_err.details_json)
 	tasks, tasks_err := iface.taskchain_list_tasks_by_chain(&fx.repo, second.chain_id, "u1")
 	testing.expect(t, tasks_err.code == .None && len(tasks) == 2, "duplicate batch leaves the chain unchanged")
+
+	// A later proposal cannot give a new ticket the name of work that already
+	// has a canonical ID, even if the earlier ticket's key was different.
+	canonical := string(build_a)
+	shadow_specs := strings.concatenate({`[{"id":"`, canonical, `","title":"Duplicate reference name","assignee":"agt_w"}]`}, context.temp_allocator)
+	for auto in ([]bool{false, true}) {
+		_, shadow_ok, shadow_err := chain_propose(&fx.svc, first.chain_id, "u1", actor, {kind = "task", tasks_json = shadow_specs, auto_approve = auto})
+		testing.expect(t, !shadow_ok && shadow_err.code == .Conflict && shadow_err.details_json == dup_err.details_json, "canonical IDs reserve the name in their chain")
+	}
+	before, before_err := iface.taskchain_list_tasks_by_chain(&fx.repo, first.chain_id, "u1")
+	testing.expect(t, before_err.code == .None && len(before) == 2, "rejected proposals inserted nothing")
+
+	later_specs := strings.concatenate({
+		`[{"id":"followup","title":"Follow up","depends_on":["`, canonical,
+		`"],"brief":{"assignee":"agt_w","goal":"Follow up","acceptance":["done"],"inputs":["output:`, canonical,
+		`","facet:`, canonical, `:1:handoff"]}}]`,
+	}, context.temp_allocator)
+	later_keys: string
+	_, later_ok, later_err := chain_propose(&fx.svc, first.chain_id, "u1", actor, {kind = "task", tasks_json = later_specs, auto_approve = true}, &later_keys)
+	if !testing.expect(t, later_ok, later_err.message) do return
+	later_id := domain.Task_ID(jsonx.extract_string(later_keys, "followup", "", true, context.temp_allocator))
+	later_edges, later_edge_err := iface.taskchain_list_work_dependencies_by_dependent(&fx.repo, first.chain_id, "u1", task_item_ref(later_id))
+	testing.expect(t, later_edge_err.code == .None && len(later_edges) == 1 && later_edges[0].prerequisite.id == canonical, "the canonical dependency still refers to the original task")
+	later_task, later_found, _ := iface.taskchain_get_task(&fx.repo, later_id)
+	later_inputs := jsonx.extract_string_array(later_task.brief_json, "inputs", true, context.temp_allocator)
+	testing.expect(t, later_found && len(later_inputs) == 2 && later_inputs[0] == fmt.tprintf("output:%s", canonical) && later_inputs[1] == fmt.tprintf("facet:%s:1:handoff", canonical), "canonical brief inputs still refer to the original task")
 }

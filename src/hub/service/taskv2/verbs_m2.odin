@@ -1033,36 +1033,42 @@ validate_brief_for_publish :: proc(svc: ^Service, chain: domain.Task_Chain, exis
 
 @(private = "file")
 proposal_key_index :: proc(existing_tasks: []domain.Task, specs: []Proposed_Task_Item) -> (map[string]domain.Task_ID, domain.Domain_Error) {
-	by_key := make(map[string]domain.Task_ID, len(existing_tasks) + len(specs), context.temp_allocator)
+	refs := make(map[string]domain.Task_ID, 2 * (len(existing_tasks) + len(specs)), context.temp_allocator)
+	// Canonical IDs reserve their names just like keys, but only in this chain.
+	// A backfilled legacy key may equal its own task ID.
+	for task in existing_tasks do refs[string(task.task_id)] = task.task_id
 	for task in existing_tasks {
-		if task.task_key != "" do by_key[task.task_key] = task.task_id
+		if task.task_key == "" do continue
+		if _, canonical := refs[task.task_key]; !canonical do refs[task.task_key] = task.task_id
 	}
 	for spec in specs {
 		if spec.key == "" do continue
-		if _, present := by_key[spec.key]; present {
-			return nil, domain.domain_error(.Conflict, "task key already in use in this chain", `{"code":"duplicate_task_key"}`)
+		if _, present := refs[spec.key]; present {
+			return nil, domain.domain_error(.Conflict, "task key matches an existing key or task ID in this chain", `{"code":"duplicate_task_key"}`)
 		}
-		by_key[spec.key] = ""
+		refs[spec.key] = ""
 	}
-	return by_key, {}
+	return refs, {}
 }
 
 // Keep symbolic output and facet inputs working without making a task key a
 // valid global identity. Canonicalize them in the proposal transaction.
 @(private = "file")
-resolve_proposal_brief_inputs :: proc(brief: string, by_key: map[string]domain.Task_ID) -> string {
+resolve_proposal_brief_inputs :: proc(brief: string, refs: map[string]domain.Task_ID) -> string {
 	inputs := jsonx.extract_string_array(brief, "inputs", true, context.temp_allocator)
 	changed := false
 	for &ref in inputs {
 		if strings.has_prefix(ref, "output:") {
-			if id := by_key[ref[len("output:"):]]; id != "" {
+			name := ref[len("output:"):]
+			if id := refs[name]; id != "" && string(id) != name {
 				ref = strings.concatenate({"output:", string(id)}, context.temp_allocator)
 				changed = true
 			}
 		} else if strings.has_prefix(ref, "facet:") {
 			parts := ref[len("facet:"):]
 			if split := strings.index_byte(parts, ':'); split >= 0 {
-				if id := by_key[parts[:split]]; id != "" {
+				name := parts[:split]
+				if id := refs[name]; id != "" && string(id) != name {
 					ref = strings.concatenate({"facet:", string(id), parts[split:]}, context.temp_allocator)
 					changed = true
 				}
@@ -1091,7 +1097,7 @@ approve_and_publish_chain_in_uow :: proc(svc: ^Service, u: ^Uow, chain_in: domai
 	chain := chain_in
 	existing_tasks, lerr := iface.taskchain_list_tasks_by_chain(svc.repo, chain.chain_id, chain.owner_user_id)
 	if lerr.code != .None do return {}, nil, false, lerr
-	id_map, key_err := proposal_key_index(existing_tasks, specs)
+	refs, key_err := proposal_key_index(existing_tasks, specs)
 	if key_err.code != .None do return {}, nil, false, key_err
 	if valid_b, berr := validate_brief_for_publish(svc, chain, existing_tasks, specs); !valid_b {
 		return {}, nil, false, berr
@@ -1130,7 +1136,13 @@ approve_and_publish_chain_in_uow :: proc(svc: ^Service, u: ^Uow, chain_in: domai
 	ids := make([]domain.Task_ID, len(specs), context.temp_allocator)
 	for spec, idx in specs {
 		ids[idx] = domain.Task_ID(platform.generate_id(svc.ids, "task_"))
-		if spec.key != "" do id_map[spec.key] = ids[idx]
+		// Even an unexpected generator collision must not shadow a pre-existing
+		// or pending key. Use the same generic conflict as an insert collision.
+		if _, occupied := refs[string(ids[idx])]; occupied {
+			return {}, nil, false, domain.domain_error(.Conflict, "task could not be saved")
+		}
+		refs[string(ids[idx])] = ids[idx]
+		if spec.key != "" do refs[spec.key] = ids[idx]
 	}
 	for spec, idx in specs {
 		t := domain.Task{
@@ -1144,7 +1156,7 @@ approve_and_publish_chain_in_uow :: proc(svc: ^Service, u: ^Uow, chain_in: domai
 			state                  = .Backlog,
 			kind                   = .Task,
 			priority               = domain.task_priority_from_string(spec.priority),
-			brief_json             = resolve_proposal_brief_inputs(spec.brief_json, id_map),
+			brief_json             = resolve_proposal_brief_inputs(spec.brief_json, refs),
 			requires_user_approval = brief_requires_user(spec.brief_json),
 			ready_since            = "",
 			created_at             = now,
@@ -1169,7 +1181,7 @@ approve_and_publish_chain_in_uow :: proc(svc: ^Service, u: ^Uow, chain_in: domai
 		if len(spec.depends_on) == 0 do continue
 		for raw_dep in spec.depends_on {
 			dep_id := raw_dep
-			if mapped, ok := id_map[string(raw_dep)]; ok do dep_id = mapped
+			if mapped, ok := refs[string(raw_dep)]; ok do dep_id = mapped
             if _, dok, derr := work_dependency_add_in_uow(svc, u, chain.owner_user_id, actor, chain.chain_id,
                 domain.Work_Item_Ref{kind = domain.WORK_ITEM_TASK, id = string(created[idx].task_id)},
                 domain.Work_Item_Ref{kind = domain.WORK_ITEM_TASK, id = string(dep_id)}); !dok {

@@ -126,7 +126,7 @@ access never substitutes for a verdict. Unpublish is unsupported.
   proposal (`kind: "task"|"workflow_run"`, `rationale`, `alternative`, `tasks` array or `workflow` + `inputs`) and its draft
   tasks in a single transaction (coordinator only). With `--auto-approve`, validates briefs and
   publishes (or runs the proposed workflow) immediately. Each proposal task's `id` is a chain-local key
-  usable in `depends_on`. Duplicate keys conflict within the chain. On approval (including auto-approval),
+  usable in `depends_on`. Keys matching existing keys or task IDs conflict within the chain. On approval (including auto-approval),
   `task_ids_by_key` maps keys to Hub-generated `task_` IDs for subsequent task commands.
 - `task-chain decide <chain-id> --decision approve|reject [--reason <text>]` — approve or reject
   a pending chain proposal (publishes all tasks or starts the proposed workflow atomically on `approve`).
