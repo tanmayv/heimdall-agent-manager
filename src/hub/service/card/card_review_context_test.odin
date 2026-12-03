@@ -162,6 +162,44 @@ check_card_review_after_withdrawal :: proc(t: ^testing.T, approve: bool) {
 	new_card, _ := ph_card(t, &h, card_id)
 	testing.expect_value(t, new_card.status, domain.CARD_STATUS_PENDING)
 	testing.expect(t, strings.contains(new_card.guard_json, `"expected_attempt":2`), new_card.guard_json)
+	// Model the interleaving without threads: the decision started from the
+	// old card read, then the replacement committed before guard evaluation.
+	// All writes, task reads, and assertions still use the real SQLite row.
+	Read_Snapshot :: struct {
+		card: domain.Card,
+		repo: ^iface.Card_Repository,
+	}
+	snapshot := Read_Snapshot{card = first, repo = &h.cards}
+	stale_read := iface.Card_Repository{
+		ctx = &snapshot,
+		get = proc(ctx: rawptr, id: domain.Card_ID) -> (domain.Card, bool, domain.Domain_Error) {
+			snap := (^Read_Snapshot)(ctx)
+			if id == snap.card.card_id do return snap.card, true, {}
+			return iface.card_get(snap.repo, id)
+		},
+		update_status = proc(ctx: rawptr, id: domain.Card_ID, status, updated_at: string) -> (bool, domain.Domain_Error) {
+			return iface.card_update_status((^Read_Snapshot)(ctx).repo, id, status, updated_at)
+		},
+	}
+	notifications_before := len(h.changed_kinds)
+	h.svc.cards = &stale_read
+	stale_decision := Card_Decision{summary = "Old feedback", has_expected_attempt = true, expected_attempt_no = 1}
+	raced: bool
+	race_err: domain.Domain_Error
+	if approve {
+		_, raced, race_err = accept_card(&h.svc, ph_auth(), card_id, stale_decision)
+	} else {
+		_, raced, race_err = reject_card(&h.svc, ph_auth(), card_id, stale_decision)
+	}
+	h.svc.cards = &h.cards
+	testing.expect(t, !raced && race_err.code == .Conflict, race_err.message)
+	after_race, _ := ph_card(t, &h, card_id)
+	if !testing.expect_value(t, after_race.status, domain.CARD_STATUS_PENDING) do return
+	testing.expect_value(t, after_race.source_marker, new_card.source_marker)
+	testing.expect_value(t, len(h.changed_kinds), notifications_before)
+	race_reviews, _ := iface.taskchain_list_reviews_by_task(&h.tasks, task.task_id, PH_OWNER)
+	testing.expect_value(t, len(race_reviews), 0)
+
 	for decision in ([?]Card_Decision{
 		{summary = "Old feedback"},
 		{summary = "Old feedback", has_expected_attempt = true, expected_attempt_no = 1},

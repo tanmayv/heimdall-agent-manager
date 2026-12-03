@@ -836,16 +836,22 @@ task_card_op :: proc(card: domain.Card) -> string {
 	return ""
 }
 
+// A failed guard may belong to a captured card whose ID now represents a
+// replacement submission. Never resolve that newer row or announce a no-op.
+@(private = "file")
+retire_stale_card_snapshot :: proc(s: ^Card_Service, seen: domain.Card) {
+	if changed, _ := iface.attention_card_resolve_if_current(s.attention_repo, seen, platform.clock_now(s.clock)); changed {
+		notify_card_changed(s, seen.owner_user_id, seen.kind, seen.card_id)
+	}
+}
+
 // check_task_card_guard re-checks a task card against the live task; a stale
 // card is retired to resolved and the caller gets a Conflict.
 check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card, retire_stale := true) -> (domain.Task, bool, domain.Domain_Error) {
 	guard_ok, guard_reason := evaluate_guard(s, card.owner_user_id, card)
 	if !guard_ok || task_card_op(card) == "" {
 		if guard_ok do guard_reason = "this legacy card is no longer supported"
-		if retire_stale {
-			now := platform.clock_now(s.clock)
-			if changed, _ := iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now); changed do notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
-		}
+		if retire_stale do retire_stale_card_snapshot(s, card)
 		return domain.Task{}, false, domain.domain_error(.Conflict, fmt.tprintf("card precondition changed: %s", guard_reason))
 	}
 	task_id := jsonx.extract_string(card.guard_json, "task_id", "", true, context.temp_allocator)
@@ -945,9 +951,7 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	// Re-check guard against live state
 	guard_ok, guard_reason := evaluate_guard(s, card.owner_user_id, card)
 	if !guard_ok {
-		now := platform.clock_now(s.clock)
-		_, _ = iface.card_update_status(s.cards, card.card_id, domain.CARD_STATUS_RESOLVED, now)
-		notify_card_changed(s, card.owner_user_id, card.kind, card.card_id)
+		retire_stale_card_snapshot(s, card)
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card precondition changed: %s", guard_reason))
 	}
 

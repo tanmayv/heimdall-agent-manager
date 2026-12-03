@@ -16,6 +16,10 @@ Attention_Card_Insert_Proc :: proc(ctx: rawptr, card: domain.Card) -> (inserted:
 // means the row moved underneath; the caller re-reads and recomputes.
 Attention_Card_CAS_Proc :: proc(ctx: rawptr, card: domain.Card, expect_status, expect_marker: string) -> (changed: bool, err: domain.Domain_Error)
 
+// Retire only the pending snapshot that failed its decision guard. Unlike the
+// projector CAS this changes status and its timestamp, not display metadata.
+Attention_Card_Resolve_Proc :: proc(ctx: rawptr, seen: domain.Card, updated_at: string) -> (changed: bool, err: domain.Domain_Error)
+
 Attention_List_Validation_Task_IDs_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domain.Task_ID, domain.Domain_Error)
 
 // Attention_Latest_Actionable_Message_Proc returns the newest unread
@@ -140,6 +144,7 @@ Attention_Repository :: struct {
 	ctx:                           rawptr,
 	card_insert_if_absent:         Attention_Card_Insert_Proc,
 	card_compare_and_set:          Attention_Card_CAS_Proc,
+	card_resolve_if_current:       Attention_Card_Resolve_Proc,
 	list_validation_task_ids:      Attention_List_Validation_Task_IDs_Proc,
 	linked_question_tasks: proc(ctx: rawptr, owner: domain.User_ID, instance: string) -> ([]domain.Task_ID, domain.Domain_Error),
 	latest_actionable_message:     Attention_Latest_Actionable_Message_Proc,
@@ -174,6 +179,11 @@ attention_card_insert_if_absent :: proc(r: ^Attention_Repository, card: domain.C
 attention_card_compare_and_set :: proc(r: ^Attention_Repository, card: domain.Card, expect_status, expect_marker: string) -> (bool, domain.Domain_Error) {
 	if r == nil || r.card_compare_and_set == nil do return false, attention_not_configured()
 	return r.card_compare_and_set(r.ctx, card, expect_status, expect_marker)
+}
+
+attention_card_resolve_if_current :: proc(r: ^Attention_Repository, seen: domain.Card, updated_at: string) -> (bool, domain.Domain_Error) {
+	if r == nil || r.card_resolve_if_current == nil do return false, attention_not_configured()
+	return r.card_resolve_if_current(r.ctx, seen, updated_at)
 }
 
 attention_list_validation_task_ids :: proc(r: ^Attention_Repository, owner: domain.User_ID) -> ([]domain.Task_ID, domain.Domain_Error) {

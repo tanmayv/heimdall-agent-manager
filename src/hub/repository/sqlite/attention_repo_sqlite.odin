@@ -16,6 +16,7 @@ new_attention_repository :: proc(impl: ^Attention_Repo_SQLite, conn: ^Conn) -> i
 		ctx                          = rawptr(impl),
 		card_insert_if_absent        = attention_card_insert_if_absent_sqlite,
 		card_compare_and_set         = attention_card_compare_and_set_sqlite,
+		card_resolve_if_current     = attention_card_resolve_if_current_sqlite,
 		list_validation_task_ids     = attention_list_validation_task_ids_sqlite,
 		latest_actionable_message    = attention_latest_actionable_message_sqlite,
 		linked_question_tasks        = attention_linked_question_tasks_sqlite,
@@ -120,6 +121,31 @@ attention_card_compare_and_set_sqlite :: proc(ctx: rawptr, card: domain.Card, ex
 		return false, domain.domain_error(.Internal_Error, "attention card update failed")
 	}
 	return row_changes > 0, domain.Domain_Error{}
+}
+
+attention_card_resolve_if_current_sqlite :: proc(ctx: rawptr, seen: domain.Card, updated_at: string) -> (bool, domain.Domain_Error) {
+	if seen.status != domain.CARD_STATUS_PENDING do return false, {}
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl, ok := attention_repo_open(ctx)
+	if !ok do return false, not_open()
+	stmt: sqlite3_stmt = nil
+	query := "UPDATE cards SET status = ?, updated_at = ? WHERE card_id = ? AND owner_user_id = ? AND" +
+		CARD_STATUS_MATCHES + "? AND source_marker = ? AND updated_at = ?;"
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return false, domain.domain_error(.Internal_Error, "failed to prepare guarded card retirement")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, domain.CARD_STATUS_RESOLVED)
+	bind_text(stmt, 2, updated_at)
+	bind_text(stmt, 3, string(seen.card_id))
+	bind_text(stmt, 4, string(seen.owner_user_id))
+	bind_text(stmt, 5, domain.CARD_STATUS_PENDING)
+	bind_text(stmt, 6, seen.source_marker)
+	bind_text(stmt, 7, seen.updated_at)
+	step_rc, row_changes := step_changes(impl.conn.db, stmt)
+	if step_rc != SQLITE_DONE do return false, domain.domain_error(.Internal_Error, "failed to retire stale card")
+	return row_changes > 0, {}
 }
 
 attention_list_validation_task_ids_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domain.Task_ID, domain.Domain_Error) {
