@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { CallManager, type CallEnvironment } from '../src/ui/services/voice/CallManager.ts';
 import { deliveryObservation } from '../src/ui/services/voice/assistantObservation.ts';
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
+import { PlaybackEchoCanceller } from '../src/ui/services/voice/echoCapture.js';
 import { AUDIO_RATE, FRAME_BYTES } from '../src/ui/services/voice/pcm.ts';
 
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
@@ -76,11 +77,13 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     await deliverTranscript(utterance, text);
   };
   let down = 0;
-  const sendPCM = (bytes = 2, sample = 0) => {
-    const pcm = new Uint8Array(5 + bytes);
-    pcm[5] = sample;
+  const sendPCM = (bytesOrSamples: number | Float32Array = 2, sample = 0) => {
+    const pcm = new Uint8Array(5 + (typeof bytesOrSamples === 'number' ? bytesOrSamples : bytesOrSamples.length * 2));
     pcm[0] = 2;
-    new DataView(pcm.buffer).setUint32(1, down++);
+    const view = new DataView(pcm.buffer);
+    view.setUint32(1, down++);
+    if (typeof bytesOrSamples === 'number') pcm[5] = sample;
+    else bytesOrSamples.forEach((value, i) => view.setInt16(5 + 2 * i, Math.round(value * 32768), true));
     socket.onmessage({ data: pcm.buffer });
   };
   return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech,
@@ -782,6 +785,104 @@ for (const policy of ['cancel', 'queue'] as const) {
     assert.deepEqual(f.spoken, ['Please check the logs.']);
   });
 }
+
+// Deterministic broadband, syllable-shaped audio. Keep the reference and
+// near-end speech independent so the latter cannot be inferred from playback.
+function echoTestSignal(rate: number, length: number, seed: number, gain: number) {
+  let smoothed = 0;
+  return Float32Array.from({ length }, (_, i) => {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    smoothed = 0.88 * smoothed + 0.12 * (seed / 2147483648 - 1);
+    return Math.round(smoothed * gain * (0.72 + 0.28 * Math.sin(i * 40 / rate)) * 32768) / 32768;
+  });
+}
+
+function renderCapture(filter: PlaybackEchoCanceller, mic: Float32Array, playback: Float32Array) {
+  const clean = new Float32Array(mic.length);
+  // AudioWorklet render quanta do not line up with the canceller's blocks.
+  for (let i = 0; i < mic.length; i += 128) {
+    filter.process(mic.subarray(i, i + 128), playback.subarray(i, i + 128), clean.subarray(i, i + 128));
+  }
+  return clean;
+}
+
+const rms = (pcm: Float32Array) => Math.sqrt(pcm.reduce((sum, value) => sum + value ** 2, 0) / pcm.length);
+
+test('misheard speaker playback with a room reflection cannot barge in, but overlapping near-end speech still can', async t => {
+  const rate = 48000;
+  const delay = 6185; // non-integral coarse lag; simulate the speaker and capture path
+  const size = rate / 4;
+  const playback = echoTestSignal(rate, size, 19, 0.8);
+  const user = echoTestSignal(rate, size, 101, 0.15);
+  const heard = (speech?: Float32Array) => playback.map((_, i) =>
+    0.48 * (playback[i - delay] ?? 0) + 0.16 * (playback[i - delay - 384] ?? 0) + (speech?.[i] ?? 0));
+
+  const f = await fixture(t);
+  f.acknowledge('user-input');
+  const reply = 'Give me a moment while I check the details.';
+  f.observe(reply, ['user-input'], { turnId: 'acp', launchEpoch: 'launch', revision: 1 });
+  await setImmediate();
+  const [turn] = f.tts();
+  const segment = { turn_id: turn.turn_id, turn_seq: turn.turn_seq, segment_id: 'echo-sample' };
+  f.control({ type: 'tts.segment', ...segment, text: reply });
+  f.sendPCM(playback);
+
+  // Fake VAD/STT report the fixed recognition result only when audio is
+  // audible at the capture boundary. Without cancellation, the exact-text
+  // fallback cannot protect against this unrelated recognition result.
+  const report = async (audio: Float32Array, hypothesis: string) => {
+    if (rms(audio) < 0.005) return;
+    const utterance = f.beginSpeech();
+    await f.endSpeech();
+    await f.deliverTranscript(utterance, hypothesis);
+  };
+  assert.ok(rms(heard()) > 0.005, 'the mic hears the raw playback leak');
+  await report(renderCapture(new PlaybackEchoCanceller(rate), heard(), playback), 'High five.');
+  assert.deepEqual({
+    starts: f.wire.filter(event => event.type === 'speech.start').length,
+    bargeIns: f.wire.filter(event => event.type === 'barge_in').length,
+    stops: f.cancellations.length,
+    messages: f.spoken,
+  }, { starts: 0, bargeIns: 0, stops: 0, messages: [] });
+
+  await report(renderCapture(new PlaybackEchoCanceller(rate), heard(user), playback), 'Please check the logs.');
+  assert.equal(f.wire.filter(event => event.type === 'barge_in').length, 1);
+  assert.equal(f.cancellations.length, 1);
+  assert.deepEqual(f.spoken, ['Please check the logs.']);
+});
+
+test('echo subtraction preserves independent quiet speech and recognizes delayed playback after render stops', () => {
+  for (const rate of [44100, 48000]) {
+    const size = Math.round(rate * 0.55);
+    const delay = Math.round(rate * 0.244) + 1;
+    const reflection = Math.round(rate * 0.009) + 2;
+    const renderLength = Math.round(rate * 0.24);
+    const playback = echoTestSignal(rate, size, 19, 0.8);
+    playback.fill(0, renderLength);
+    const user = echoTestSignal(rate, size, 101, 0.06);
+    for (const reflectionGain of [0, 0.15]) {
+      const filter = new PlaybackEchoCanceller(rate);
+      const mic = playback.map((_, i) =>
+        user[i] - 0.52 * (playback[i - delay] ?? 0) + reflectionGain * (playback[i - delay - reflection] ?? 0));
+      const result = renderCapture(filter, mic, playback).subarray(filter.mic.length);
+      const nearEnd = user.subarray(0, result.length);
+      const end = delay + renderLength + reflection;
+      const rawEcho = mic.map((sample, i) => sample - user[i]).subarray(delay, end);
+      const residual = result.map((sample, i) => sample - nearEnd[i]).subarray(delay, end);
+      assert.ok(reflectionGain ? rms(residual) < 0.25 * rms(rawEcho) : rms(residual) < 0.005,
+        'old rendered audio is strongly reduced even after playback has ended');
+      // Measure gain of the known independent near-end signal, not just RMS.
+      // Residual echo could otherwise pass an energy check on its own.
+      const speech = nearEnd.subarray(delay, end);
+      const projection = result.subarray(delay, end).reduce((sum, sample, i) => sum + sample * speech[i], 0);
+      const speechPower = speech.reduce((sum, sample) => sum + sample ** 2, 0);
+      assert.ok(Math.abs(projection / speechPower - 1) < 0.08, 'the quiet near-end waveform retains its gain');
+    }
+    const passthrough = new PlaybackEchoCanceller(rate);
+    assert.deepEqual(renderCapture(passthrough, user, playback).subarray(passthrough.mic.length),
+      user.subarray(0, size - passthrough.mic.length), 'uncorrelated user speech passes unchanged');
+  }
+});
 
 test('the first audible segment is retained while five short segments await playback drain', async t => {
   const marks: Array<() => void> = [];

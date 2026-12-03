@@ -72,7 +72,7 @@ export interface CallEnvironment {
   acquire(target: CallTarget, action?: 'move' | 'replace', expected?: CallFocus): Promise<{ focus: CallFocus; conflict: boolean }>;
   release(focus: CallFocus): Promise<void>;
   connect(focus: CallFocus, opus: boolean, signal: AbortSignal): Promise<WebSocket>;
-  capture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal, audioContext?: AudioContext): Promise<Capture>;
+  capture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal, audioContext?: AudioContext, playbackReference?: AudioNode): Promise<Capture>;
   playback(playing: (playing: boolean) => void): CallPlayback;
   supportsOpus(): Promise<boolean>;
   encodeOpus(frames: Float32Array[], signal: AbortSignal): Promise<Uint8Array[]>;
@@ -551,7 +551,7 @@ export class CallManager {
       end: valid => { if (r.captureAbort === abort) void this.speechEnd(r, valid); },
       lost: () => { if (r.captureAbort === abort) this.pause(r); },
     };
-    void this.env.capture(events, r.profile.vad ?? {}, abort.signal, r.playback.audioContext).then(capture => {
+    void this.env.capture(events, r.profile.vad ?? {}, abort.signal, r.playback.audioContext, r.playback.analyser).then(capture => {
       if (!this.isCurrent(r) || r.captureAbort !== abort || abort.signal.aborted) capture.close();
       else { r.capture = capture; capture.mute(Boolean(this.state.active?.muted)); }
     }).catch(() => {

@@ -15,10 +15,14 @@ export interface Capture {
 
 export interface VadSettings { threshold?: number; min_speech_ms?: number; silence_ms?: number }
 
-export async function openCapture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal, audioContext?: AudioContext): Promise<Capture> {
+export async function openCapture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal,
+  audioContext?: AudioContext, playbackReference?: AudioNode): Promise<Capture> {
   let vad: MicVAD | undefined;
   let stream: MediaStream | undefined;
+  let disconnectEcho: (() => void) | undefined;
   const close = () => {
+    disconnectEcho?.();
+    disconnectEcho = undefined;
     for (const track of stream?.getTracks() ?? []) { track.onended = null; track.stop(); }
     const current = vad;
     vad = undefined;
@@ -44,6 +48,47 @@ export async function openCapture(events: CaptureEvents, settings: VadSettings, 
         });
         if (signal.aborted) { for (const track of stream.getTracks()) track.stop(); signal.throwIfAborted(); }
         for (const track of stream.getAudioTracks()) track.onended = events.lost;
+        if (audioContext?.audioWorklet && playbackReference) {
+          // If a browser cannot run the extra graph, keep its native AEC
+          // and the existing transcript fallback rather than losing the mic.
+          try {
+            await audioContext.audioWorklet.addModule(new URL('./echoCapture.js', import.meta.url));
+            signal.throwIfAborted();
+            const mic = audioContext.createMediaStreamSource(stream);
+            const echo = new AudioWorkletNode(audioContext, 'heimdall-playback-echo', {
+              numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [1],
+              channelCount: 1, channelCountMode: 'explicit',
+            });
+            const clean = audioContext.createMediaStreamDestination();
+            const detachReference = () => {
+              try { playbackReference.disconnect(echo); } catch { /* not connected */ }
+            };
+            const bypass = () => {
+              // A worklet crash emits silence. Keep Silero on the same
+              // stream and restore the browser-AEC mic path immediately.
+              detachReference();
+              mic.disconnect();
+              echo.disconnect();
+              mic.connect(clean);
+            };
+            disconnectEcho = () => {
+              echo.removeEventListener('processorerror', bypass);
+              mic.disconnect();
+              detachReference();
+              echo.disconnect();
+              clean.stream.getTracks().forEach(track => track.stop());
+            };
+            echo.addEventListener('processorerror', bypass, { once: true });
+            playbackReference.connect(echo, 0, 1);
+            mic.connect(echo, 0, 0);
+            echo.connect(clean);
+            return clean.stream;
+          } catch {
+            disconnectEcho?.();
+            disconnectEcho = undefined;
+            signal.throwIfAborted();
+          }
+        }
         return stream;
       },
       onFrameProcessed: (_probability, frame) => events.frame(frame),

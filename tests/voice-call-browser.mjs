@@ -387,7 +387,7 @@ try {
   await wait(() => window.fixture.activeDevice() === undefined);
 
   const silero = await evaluate(() => window.fixture.probeSilero());
-  assert.equal(silero, true);
+  assert.equal(silero, true, 'the playback reference worklet feeds the local Silero capture graph');
   const opus = await evaluate(() => window.fixture.probeOpus());
   if (opus) assert.ok(opus.pages > 3 && Math.abs(opus.seconds - 0.384) < 0.025, 'native Ogg/Opus matches source duration');
   assert.deepEqual(pageErrors, []);

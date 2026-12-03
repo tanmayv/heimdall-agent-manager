@@ -284,9 +284,29 @@ Object.assign(window, {
     activeDevice: () => focus?.device_id,
     async probeSilero() {
       evaluateMic = new AbortController();
-      const result = await openCapture({ frame() {}, start() {}, end() {}, lost() {} }, {}, evaluateMic.signal);
-      result.close();
-      return true;
+      const playback = openPlayback(() => {});
+      const Worklet = window.AudioWorkletNode;
+      let echoNode: AudioWorkletNode | undefined;
+      window.AudioWorkletNode = class extends Worklet {
+        constructor(...args: ConstructorParameters<typeof AudioWorkletNode>) {
+          super(...args);
+          if (args[1] === 'heimdall-playback-echo') echoNode = this;
+        }
+      };
+      try {
+        await playback.activate?.();
+        let frameSeen!: () => void;
+        const frame = new Promise<void>(resolve => { frameSeen = resolve; });
+        const result = await openCapture({ frame: frameSeen, start() {}, end() {}, lost() {} }, {},
+          evaluateMic.signal, playback.audioContext, playback.analyser);
+        try {
+          await frame;
+          return Boolean(echoNode);
+        } finally { result.close(); }
+      } finally {
+        window.AudioWorkletNode = Worklet;
+        playback.close();
+      }
     },
     async probeOpus() {
       if (!await supportsOggOpus()) return null;
