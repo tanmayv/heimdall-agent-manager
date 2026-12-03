@@ -18,7 +18,7 @@ Eleven_Fake :: struct {
 	listener: net.TCP_Socket,
 	handshake, init, text, eos: bool,
 	opus, use_defaults, language_hint: bool,
-	failure, authorization: string,
+	failure, authorization, cookie: string,
 }
 
 eleven_fake_server :: proc(data: rawptr) {
@@ -39,6 +39,7 @@ eleven_fake_server :: proc(data: rawptr) {
 	if fake.authorization != "" {
 		fake.handshake = fake.handshake && strings.contains(head, fake.authorization)
 	}
+	if fake.cookie != "" do fake.handshake = fake.handshake && strings.contains(head, fake.cookie)
 	frame: [4096]byte
 	init := realtime_fake_frame(socket, frame[:])
 	fake.init = strings.contains(init, `"text":" "`) && strings.contains(init, `"speed":1.0` if fake.use_defaults else `"speed":1.1`) &&
@@ -69,8 +70,8 @@ eleven_fake_server :: proc(data: rawptr) {
 
 @(test)
 speech_elevenlabs_stream_input_uses_sealed_auth_and_preserves_pcm :: proc(t: ^testing.T) {
-	for mode in ([10]string{"collected", "streamed", "settings-rejected", "credential-echo",
-		"compound-bearer", "compound-basic", "nested", "oversize", "opus", "cancelled"}) {
+	for mode in ([11]string{"collected", "streamed", "settings-rejected", "credential-echo",
+		"compound-bearer", "compound-basic", "cookie", "nested", "oversize", "opus", "cancelled"}) {
 		listener, le := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 		if !testing.expect(t, le == nil) do return
 		defer net.close(listener)
@@ -96,6 +97,10 @@ speech_elevenlabs_stream_input_uses_sealed_auth_and_preserves_pcm :: proc(t: ^te
 			coded := base64.encode(transmute([]byte)string("fixture-user:fixture-pass"), allocator = context.temp_allocator)
 			fake.authorization = strings.concatenate({"Basic ", string(coded)}, context.temp_allocator)
 			fake.failure = strings.concatenate({`{"code":"fixture-user","status":"fixture-user","error":"`, string(coded), `","message":"Got fixture-pass."}`}, context.temp_allocator)
+			expected_error = ELEVEN_ERROR_CODE
+		case "cookie":
+			fake.cookie = "session=private-session-fixture"
+			fake.failure = `{"code":"private-session-fixture","status":"private-session-fixture","message":"Got private-session-fixture."}`
 			expected_error = ELEVEN_ERROR_CODE
 		case "nested":
 			fake.failure = `{"detail":{"code":"voice_not_found","message":"AUTHORIZATION: Bearer example"}}`
@@ -124,6 +129,11 @@ speech_elevenlabs_stream_input_uses_sealed_auth_and_preserves_pcm :: proc(t: ^te
 			provider.config.headers = {{name = "X-Fixture", secret = true}, {name = "Authorization", secret = true}}
 			provider.secrets.secret_headers = {{name = "X-Fixture", value = "private-header-fixture"},
 				{name = "Authorization", value = fake.authorization}}
+		}
+		if fake.cookie != "" {
+			provider.config.headers = {{name = "X-Fixture", secret = true}, {name = "Cookie", secret = true}}
+			provider.secrets.secret_headers = {{name = "X-Fixture", value = "private-header-fixture"},
+				{name = "Cookie", value = fake.cookie}}
 		}
 		if settings_test {
 			provider.config.kind = "tts"

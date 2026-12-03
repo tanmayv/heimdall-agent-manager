@@ -20,30 +20,34 @@ elevenlabs_provider_failure :: proc(reason: string) -> bool {
 }
 
 @(private)
-elevenlabs_secret_header_echo :: proc(raw, value: string) -> bool {
+elevenlabs_secret_header_unsafe :: proc(raw, name, value: string) -> bool {
 	if value == "" do return false
 	if strings.contains(raw, value) do return true
-	// A diagnostic can echo just a token from a compound value such as
-	// "Bearer <credential>" rather than the header as transmitted.
+	// Cookies can contain several independent credentials. Do not try to
+	// infer boundaries or transformations in an unrecognized header format.
+	if strings.equal_fold(name, "Cookie") do return true
+	if !strings.equal_fold(name, "Authorization") {
+		return !c.voice_token_valid(value, len(value)) // Only a simple opaque token can be checked as a unit.
+	}
 	fields := value
 	scheme, has_scheme := strings.fields_iterator(&fields)
-	if !has_scheme do return false
-	for part in strings.fields_iterator(&fields) {
-		if strings.contains(raw, part) do return true
-		if strings.equal_fold(scheme, "Basic") {
-			// Basic diagnostics can include the encoded token, the decoded pair
-			// or either component. The latter two must not reach the caller.
-			decoded, err := base64.decode(part, allocator = context.temp_allocator)
-			if err != nil do continue
-			pair := string(decoded)
-			if pair != "" && strings.contains(raw, pair) do return true
-			if colon := strings.index_byte(pair, ':'); colon >= 0 {
-				user, password := pair[:colon], pair[colon+1:]
-				if user != "" && strings.contains(raw, user) || password != "" && strings.contains(raw, password) do return true
-			}
-		}
-	}
-	return false
+	token, has_token := strings.fields_iterator(&fields)
+	_, has_more := strings.fields_iterator(&fields)
+	if !has_scheme || !has_token || has_more do return true
+	if strings.contains(raw, token) do return true
+	if strings.equal_fold(scheme, "Bearer") || strings.equal_fold(scheme, "Token") do return false
+	if !strings.equal_fold(scheme, "Basic") do return true
+
+	// Basic diagnostics can include the encoded token, the decoded pair or
+	// either component. Treat malformed credentials as opaque structured auth.
+	decoded, err := base64.decode(token, allocator = context.temp_allocator)
+	if err != nil do return true
+	pair := string(decoded)
+	colon := strings.index_byte(pair, ':')
+	if colon < 0 do return true
+	user, password := pair[:colon], pair[colon+1:]
+	return (user != "" && strings.contains(raw, user)) ||
+		(password != "" && strings.contains(raw, password))
 }
 
 @(private)
@@ -56,11 +60,14 @@ elevenlabs_error_field :: proc(value: json.Value, p: Provider, req: httpc.Reques
 	if !c.voice_field_clean(raw, limit) || !utf8.valid_string(raw) do return ""
 	if p.secrets.api_key != "" && strings.contains(raw, p.secrets.api_key) do return ""
 	for header in p.secrets.secret_headers {
-		if elevenlabs_secret_header_echo(raw, header.value) do return ""
+		if elevenlabs_secret_header_unsafe(raw, header.name, header.value) do return ""
 	}
 	for header in req.headers {
 		if header.value != "" && strings.contains(raw, header.value) do return ""
-		if strings.equal_fold(header.name, "Authorization") && elevenlabs_secret_header_echo(raw, header.value) do return ""
+		if (strings.equal_fold(header.name, "Authorization") || strings.equal_fold(header.name, "Cookie")) &&
+		   elevenlabs_secret_header_unsafe(raw, header.name, header.value) {
+			return ""
+		}
 	}
 	for param in req.query {
 		if param.value != "" && strings.contains(raw, param.value) do return ""
