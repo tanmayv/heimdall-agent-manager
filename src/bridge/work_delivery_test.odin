@@ -10,7 +10,7 @@ import domain "odin_test:hub/domain"
 WD_Fixture :: struct {
 	t: ^testing.T,
 	path, git: string,
-	calls, worktree_calls, refs_calls, fetch_calls, comparison_calls: int,
+	calls, worktree_calls, refs_calls, fetch_calls, comparison_calls, diffstat_calls: int,
 	last_refspecs: []string,
 	fail_fetch: bool,
 }
@@ -58,6 +58,7 @@ wd_fixture_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, inp
 			specs := make([dynamic]string,context.temp_allocator)
 			for value in argv do if strings.has_prefix(value,"+refs/heads/") do append(&specs,value)
 			f.last_refspecs=specs[:]
+		case "diff": f.diffstat_calls+=1
 		case "merge-base","merge-tree","cherry": f.comparison_calls+=1
 		case "rev-list":
 			for flag in argv do if flag=="--left-right" do f.comparison_calls+=1
@@ -529,9 +530,13 @@ test_wd_CX_B1_complete_cold_observation_four_git_calls :: proc(t: ^testing.T) {
 		testing.expect_value(t,row.cause,"diverged")
 		testing.expect_value(t,f.calls,4)
 		f.calls=0
-		again, _ := wd_scan_ref(g,cache,&repo,item,false,false)
+		again, warm := wd_scan_ref(g,cache,&repo,item,false,false)
 		testing.expect_value(t,again,row)
-		testing.expect_value(t,f.calls,0)
+		// The modes without a batched merge fill diffstat on a warm scan
+		// instead of exceeding the four-call cold classification budget.
+		testing.expect_value(t,f.calls,1 if mode<2 else 0)
+		_, stats_known := warm.diffstat.?
+		testing.expect(t,stats_known)
 	}
 }
 
@@ -819,11 +824,12 @@ test_wd_CX_B3_engine_startup_reopens_matching_disk_comparisons :: proc(t: ^testi
 		defer wd_engine_destroy(&e)
 		wd_cache_close(&e.cache)
 		e.cache=wd_cache_open(path)
-		f.comparison_calls=0
+		f.comparison_calls,f.diffstat_calls=0,0
 		wd_inventory_apply(&e,items[:],true)
 		wd_engine_tick(&e,1000,10_000)
 		testing.expect_value(t,e.dirs["d"].refs[WD_Key{"t","ticket"}].observation.bucket,"unpushed")
-		testing.expect_value(t,f.comparison_calls,0 if generation==1 else 3)
+		testing.expect_value(t,f.comparison_calls,0 if generation==1 else 2)
+		testing.expect_value(t,f.diffstat_calls,0 if generation==1 else 1)
 	}
 }
 

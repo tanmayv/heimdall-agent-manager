@@ -883,6 +883,7 @@ MIGRATION_305_BRIDGE_TOKENS_LIVE_SCOPE :: #load("migrations/305_bridge_tokens_li
 
 MIGRATION_307_WORK_DELIVERY :: #load("migrations/307_work_delivery.sql", string)
 MIGRATION_308_WORK_DELIVERY_INVENTORY :: #load("migrations/308_work_delivery_inventory.sql", string)
+MIGRATION_309_WORK_DELIVERY_DETAILS :: #load("migrations/309_work_delivery_details.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1243,6 +1244,7 @@ migration_order :: [?]string {
 	"305_bridge_tokens_live_scope.sql",
 	"307_work_delivery.sql",
 	"308_work_delivery_inventory.sql",
+	"309_work_delivery_details.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1865,6 +1867,7 @@ run_migrations :: proc(
 migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "307_work_delivery.sql" do return strings.clone(MIGRATION_307_WORK_DELIVERY)
 	if name == "308_work_delivery_inventory.sql" do return strings.clone(MIGRATION_308_WORK_DELIVERY_INVENTORY)
+	if name == "309_work_delivery_details.sql" do return strings.clone(MIGRATION_309_WORK_DELIVERY_DETAILS)
 	if name == "305_bridge_tokens_live_scope.sql" do return strings.clone(MIGRATION_305_BRIDGE_TOKENS_LIVE_SCOPE)
 	if name == "303_extension_version_sync_0_5_117.sql" do return strings.clone(MIGRATION_303_EXTENSION_VERSION_SYNC)
 	if name == "302_extension_version_sync_0_5_116.sql" do return strings.clone(MIGRATION_302_EXTENSION_VERSION_SYNC)

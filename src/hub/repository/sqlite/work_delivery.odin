@@ -8,7 +8,7 @@ import iface "odin_test:hub/repository/iface"
 
 new_work_delivery_repository :: proc(conn: ^Conn) -> iface.Work_Delivery_Repository {
 	return {ctx=conn, report=wd_report, register=wd_register, inventory=wd_inventory,
-		chain_delivery=wd_chain_delivery, task_delivery=wd_task_delivery,
+		chain_delivery=wd_chain_delivery, task_delivery=wd_task_delivery, directory_details=wd_directory_details,
 		pending_chains=wd_pending_chains,pending_tasks=wd_pending_tasks,groups=wd_groups,group_page=wd_group_page}
 }
 

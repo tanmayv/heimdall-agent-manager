@@ -30,7 +30,7 @@ WD_Tracked :: struct {
 	key: WD_Key,
 	base, head, bucket: string,
 	manual, needs_scan, push_rejected: bool,
-	seen: i64,
+	seen, detail_at: i64,
 	observation: domain.Work_Observation,
 	diagnostic: WD_Diagnostic,
 }
@@ -48,6 +48,7 @@ WD_Directory :: struct {
 	fetch: ^WD_Fetch,
 	last_fetch, last_fetch_attempt: i64,
 	orphans: []WD_Orphan,
+	orphan_detail_at: i64,
 	debounce: WD_Debounce,
 	watch: WD_Watch,
 	needs_scan, all_refs, scan_orphans, rebuild_watch, report_dirty: bool,
@@ -57,6 +58,7 @@ WD_Directory :: struct {
 WD_Engine :: struct {
 	git: WD_Git,
 	cache: WD_Cache,
+	details: ^WD_Details_Cache,
 	post: WD_Post,
 	inventory: WD_Inventory_Page,
 	user: rawptr,
@@ -73,6 +75,7 @@ wd_orphans_clear :: proc(d: ^WD_Directory) {
 	}
 	delete(d.orphans)
 	d.orphans=nil
+	d.orphan_detail_at=0
 }
 
 wd_reset_identity :: proc(d: ^WD_Directory) {
@@ -133,6 +136,7 @@ wd_clear_delivery_observations :: proc(d: ^WD_Directory, new_identity := false) 
 		wd_delete_observation(r.observation)
 		r.observation={}
 		r.diagnostic={}
+		r.detail_at=0
 		if new_identity {
 			wd_string_update(&r.head,"")
 			wd_string_update(&r.bucket,"")
@@ -147,6 +151,7 @@ wd_clear_delivery_observations :: proc(d: ^WD_Directory, new_identity := false) 
 }
 
 wd_invalidate_source_observations :: proc(e: ^WD_Engine, d: ^WD_Directory, new_identity := true) {
+	wd_details_swap(e.details,d.id,nil)
 	wd_reset_identity(d)
 	d.origin_verified=false
 	wd_clear_delivery_observations(d,new_identity)
@@ -155,6 +160,7 @@ wd_invalidate_source_observations :: proc(e: ^WD_Engine, d: ^WD_Directory, new_i
 }
 
 wd_forget_directory :: proc(e: ^WD_Engine, d: ^WD_Directory) {
+	wd_details_swap(e.details,d.id,nil)
 	delete_key(&e.dirs,d.id)
 	for _, r in d.refs do wd_forget_ref(d,r)
 	delete(d.refs)
@@ -281,7 +287,7 @@ wd_inventory_load :: proc(e: ^WD_Engine, full: bool) -> bool {
 	return true
 }
 
-wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origin: WD_Origin) {
+wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origin: WD_Origin, utc_ms: i64 = 0) {
 	f := d.fetch
 	use_remote := d.origin_verified && f!=nil
 	branch, sha: string
@@ -313,6 +319,7 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 			d.rebuild_watch=false
 		}
 	}
+	stats_pending := false
 	for _, r in d.refs {
 		if !d.all_refs && !r.needs_scan do continue
 		r.needs_scan=false
@@ -337,6 +344,9 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 			d.report_dirty=true
 		}
 		r.diagnostic=diag
+		r.needs_scan=diag.diffstat_pending && e.cache.db!=nil
+		stats_pending=stats_pending || r.needs_scan
+		r.detail_at=utc_ms if ok && row.head_sha!="" else 0
 	}
 	if observe && (d.all_refs || d.scan_orphans) {
 		claimed := make(map[string]bool,context.temp_allocator)
@@ -350,6 +360,7 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 		}
 		orphans := wd_scan_orphans(e.git,e.cache,d.id,&repo,claimed,&slots)
 		wd_orphans_clear(d)
+		d.orphan_detail_at=utc_ms
 		d.orphans=make([]WD_Orphan,len(orphans))
 		for orphan, i in orphans {
 			d.orphans[i]=orphan
@@ -360,7 +371,7 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 		}
 		wd_cache_prune(e.cache,d.id,slots)
 	}
-	d.needs_scan,d.all_refs,d.scan_orphans=false,false,false
+	d.needs_scan,d.all_refs,d.scan_orphans=stats_pending,false,false
 	d.debounce.checked=now
 }
 
@@ -450,9 +461,9 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 			continue
 		}
 		scan := d.needs_scan
-		if scan do wd_read_directory_state(e,d,now,origin)
-		if d.identity.provider=="" || d.destination=="" || !wd_wants_report(d,now) do continue
-		if scan {
+		if scan do wd_read_directory_state(e,d,now,origin,utc_ms)
+		will_report := d.identity.provider!="" && d.destination!="" && wd_wants_report(d,now)
+		if scan && (e.details!=nil || will_report) {
 			// Don't publish newly read refs if the clone or its source
 			// moved during scanning.
 			path, _ := wd_git_working_path(d.path,d.kind)
@@ -463,7 +474,9 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 				d.source_retry_after=now+WD_REPORT_INTERVAL_MS
 				continue
 			}
+			wd_details_publish(e.details,d)
 		}
+		if !will_report do continue
 		rows := make([dynamic]domain.Work_Observation,context.temp_allocator)
 		for _, r in d.refs {
 			if r.observation.task_id!="" do append(&rows,r.observation)
@@ -489,7 +502,7 @@ bridge_work_delivery_connected :: proc() {
 
 bridge_work_delivery_worker :: proc() {
 	defer sync.atomic_store(&bridge_wd_running,false)
-	e := WD_Engine{git={run=wd_git_process},post=wd_report_http,inventory=wd_inventory_http,fetch_ms=WD_FETCH_DEFAULT_MS}
+	e := WD_Engine{git={run=wd_git_process},post=wd_report_http,inventory=wd_inventory_http,details=&bridge_wd_details,fetch_ms=WD_FETCH_DEFAULT_MS}
 	defer wd_engine_destroy(&e)
 	cache_dir, found := bridge_vault_bridge_dir(bridge_config.daemon_id)
 	defer delete(cache_dir)

@@ -253,7 +253,8 @@ For a task, an example with one saved ref is:
   report time, if known, with null diagnostic fields. Null is not zero.
 - Counts target the observed destination. Diffstat is the committed change
   from merge base to head, capped at 200 files. In a truncated diffstat the
-  totals cover only those 200 files. Files without numeric line counts still
+  totals cover only those 200 files. Diffstat can be briefly null on older Git
+  until a follow-up background scan fills it. Files without numeric line counts still
   count as files. Landed evidence is `ancestor`, `content`, `none` (checked
   and not landed), or null (not checked).
 - `cross_copy` compares saved nonempty heads for the same task and exact branch
@@ -286,7 +287,8 @@ For orphans, `orphans` replaces `refs`. Up to 100 cached entries are returned:
 
 `kind` is `branch` or `worktree`. `path` is null for branch-only entries.
 `ahead` can be null. `name` is the branch or, for a detached worktree, its
-basename. An empty cached inventory is an `ok` response with `orphans: []`.
+basename. Entries that would exceed the bridge response byte cap are omitted.
+An empty cached inventory is an `ok` response with `orphans: []`.
 
 `status: "unavailable"` carries `bridge_offline`, `not_cached`, or
 `unsupported_vcs` in `unavailable_reason`. Overall `as_of` is null when no

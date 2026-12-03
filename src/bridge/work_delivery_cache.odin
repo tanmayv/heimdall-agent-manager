@@ -4,6 +4,7 @@ import "core:c"
 import "core:fmt"
 import "core:strings"
 import "core:strconv"
+import domain "odin_test:hub/domain"
 
 WD_Cache :: struct { db: Task_Chain_Search_SQLite }
 
@@ -14,6 +15,12 @@ CREATE TABLE IF NOT EXISTS wd_pairs (
   slot TEXT PRIMARY KEY, head TEXT NOT NULL, dest TEXT NOT NULL,
   legacy INTEGER NOT NULL, evidence INTEGER NOT NULL, ahead INTEGER NOT NULL, behind INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS wd_diffstats (
+  slot TEXT PRIMARY KEY, head TEXT NOT NULL, dest TEXT NOT NULL, files INTEGER NOT NULL,
+  insertions INTEGER NOT NULL, deletions INTEGER NOT NULL, truncated INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS wd_pairs_delete_diffstat AFTER DELETE ON wd_pairs
+BEGIN DELETE FROM wd_diffstats WHERE slot=old.slot; END;
 CREATE TABLE IF NOT EXISTS wd_remote_namespaces (
   clone TEXT NOT NULL, namespace TEXT NOT NULL, seen_ms INTEGER NOT NULL,
   PRIMARY KEY (clone, namespace)
@@ -169,4 +176,36 @@ wd_cache_namespace_forget :: proc(cache: WD_Cache, common, namespace: string) {
 	if stmt==nil do return
 	defer sqlite3_finalize(stmt)
 	if task_chain_search_bind_text(stmt,1,common) && task_chain_search_bind_text(stmt,2,namespace) do _=sqlite3_step(stmt)
+}
+
+wd_cache_diffstat_get :: proc(cache: WD_Cache, slot, head, dest: string) -> (Maybe(domain.Work_Detail_Diffstat), bool) {
+	stmt := wd_cache_stmt(cache,`SELECT files,insertions,deletions,truncated FROM wd_diffstats
+	WHERE slot=?1 AND head=?2 AND dest=?3`)
+	if stmt==nil do return nil,false
+	defer sqlite3_finalize(stmt)
+	if !task_chain_search_bind_text(stmt,1,slot) || !task_chain_search_bind_text(stmt,2,head) ||
+		!task_chain_search_bind_text(stmt,3,dest) || sqlite3_step(stmt)!=TASK_CHAIN_SEARCH_SQLITE_ROW { return nil,false }
+	files, known := wd_cache_int(stmt,0)
+	if !known do return nil,true
+	ins, a_ok := wd_cache_int(stmt,1)
+	del, d_ok := wd_cache_int(stmt,2)
+	if !a_ok || !d_ok || files>domain.WORK_DETAILS_FILE_LIMIT do return nil,false
+	return domain.Work_Detail_Diffstat{files,ins,del,sqlite3_column_int64(stmt,3)!=0},true
+}
+
+wd_cache_diffstat_set :: proc(cache: WD_Cache, slot, head, dest: string, stats: Maybe(domain.Work_Detail_Diffstat)) {
+	// Only retain stats for live pair slots so pruning remains O(tracked refs).
+	stmt := wd_cache_stmt(cache,`INSERT OR REPLACE INTO wd_diffstats
+	SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS (SELECT 1 FROM wd_pairs WHERE slot=?1)`)
+	if stmt==nil do return
+	defer sqlite3_finalize(stmt)
+	if !task_chain_search_bind_text(stmt,1,slot) || !task_chain_search_bind_text(stmt,2,head) ||
+		!task_chain_search_bind_text(stmt,3,dest) { return }
+	files, ins, del: i64
+	truncated: bool
+	if val, valid := stats.?; valid {
+		files,ins,del,truncated=i64(val.files),i64(val.insertions),i64(val.deletions),val.truncated
+	} else do files=-1
+	if sqlite3_bind_int64(stmt,4,files)==0 && sqlite3_bind_int64(stmt,5,ins)==0 &&
+		sqlite3_bind_int64(stmt,6,del)==0 && sqlite3_bind_int(stmt,7,c.int(truncated))==0 { _=sqlite3_step(stmt) }
 }

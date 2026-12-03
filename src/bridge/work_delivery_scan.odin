@@ -22,6 +22,8 @@ WD_Diagnostic :: struct {
 	ahead, behind, dirty: int,
 	counts_known, dirty_known, degraded: bool,
 	evidence: WD_Match,
+	diffstat: Maybe(domain.Work_Detail_Diffstat),
+	diffstat_pending: bool,
 }
 
 wd_normalize_remote :: proc(value: string) -> string {
@@ -236,7 +238,10 @@ wd_ref_slot :: proc(directory, branch, role: string, scope := "") -> string {
 	return fmt.tprintf("%s%d:%s%s:%s",wd_directory_slot(directory),len(branch),branch,role,scope)
 }
 
-wd_scan_ref :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Work_Inventory_Item, rejected, stale: bool) -> (domain.Work_Observation, WD_Diagnostic) {
+wd_scan_ref :: proc(runner: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Work_Inventory_Item, rejected, stale: bool) -> (domain.Work_Observation, WD_Diagnostic) {
+	g := runner
+	calls := 0
+	g.call_count=&calls
 	row := domain.Work_Observation{task_id=item.task_id,branch=item.branch,base_sha=item.base_sha,bucket="unknown",stale_base_possible=stale}
 	diag := WD_Diagnostic{degraded=g.degraded}
 	ref := strings.concatenate({"refs/heads/",strings.trim_prefix(item.branch,"refs/heads/")},context.temp_allocator)
@@ -250,30 +255,38 @@ wd_scan_ref :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Wor
 	primary, local, local_known, ok := wd_scan_pairs(g,cache,repo,item.directory_id,ref,tip.sha,dest,tree)
 	if !ok do return row,diag
 	diag.ahead,diag.behind,diag.counts_known,diag.evidence=primary.ahead,primary.behind,true,primary.match
+	before_status := calls
 	wt := repo.trees[ref]
 	dirty, clean_known := wd_git_dirty(g,wt.path)
+	status_calls := calls-before_status
 	diag.dirty,diag.dirty_known=dirty,clean_known && wt.path!=""
-	if !clean_known do return row,diag
-	d := WD_Decision{remote=primary,local=local,local_known=local_known,has_remote=repo.remote_sha!="",dirty=dirty,push_rejected=rejected || bridge_work_delivery_push_rejected(wt.path,tip.sha),no_commits=tip.sha==item.base_sha}
-	if !wd_git_contained(primary) && !(local_known && wd_git_contained(local)) {
-		if wd_sha(item.base_sha) && item.base_sha!=dest && !d.no_commits {
-			base_rc := wd_cache_ancestor(cache,wd_ref_slot(item.directory_id,ref,"base",repo.cache_scope),g,repo.path,item.base_sha,dest)
-			d.base_stale=base_rc==1
-			d.base_wrong=base_rc>1
+	if clean_known {
+		d := WD_Decision{remote=primary,local=local,local_known=local_known,has_remote=repo.remote_sha!="",dirty=dirty,push_rejected=rejected || bridge_work_delivery_push_rejected(wt.path,tip.sha),no_commits=tip.sha==item.base_sha}
+		if !wd_git_contained(primary) && !(local_known && wd_git_contained(local)) {
+			if wd_sha(item.base_sha) && item.base_sha!=dest && !d.no_commits {
+				base_rc := wd_cache_ancestor(cache,wd_ref_slot(item.directory_id,ref,"base",repo.cache_scope),g,repo.path,item.base_sha,dest)
+				d.base_stale=base_rc==1
+				d.base_wrong=base_rc>1
+			}
+			if repo.remote_namespace!="" {
+				origin := wd_private_ref(repo.remote_namespace,strings.trim_prefix(ref,"refs/heads/"))
+				d.pushed=repo.refs[origin].sha==tip.sha
+			}
+			d.push_rejected=d.push_rejected && !d.pushed
 		}
-		if repo.remote_namespace!="" {
-			origin := wd_private_ref(repo.remote_namespace,strings.trim_prefix(ref,"refs/heads/"))
-			d.pushed=repo.refs[origin].sha==tip.sha
-		}
-		d.push_rejected=d.push_rejected && !d.pushed
+		wd_delivery_bucket(d,&row)
 	}
-	wd_delivery_bucket(d,&row)
+	// Compatibility Git can already spend all four calls before stats.
+	// Let the background scanner fill that slot on a warm pass instead
+	// of taking a fifth call now or doing any work on an HTTP read.
+	diag.diffstat,diag.diffstat_pending=wd_diffstat(g,cache,
+		wd_ref_slot(item.directory_id,ref,"dest",repo.cache_scope),repo.path,tip.sha,dest,calls-status_calls<4)
 	return row,diag
 }
 
-// Cold tracked-branch path: one remote ancestry probe (modern Git), one count,
-// one two-pair merge batch, and at most one base probe in wd_scan_ref. The
-// legacy path uses counts for remote ancestry and can spend two cherry calls.
+// Cold tracked-branch path: one count, one two-pair merge batch,
+// one diffstat, and at most one base probe in wd_scan_ref. Legacy Git and
+// Git 2.38 can use two merge checks, but only when the local tip differs.
 // Local counts aren't displayed and don't require another rev-list invocation.
 wd_scan_pairs :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, directory, ref, head, dest, tree: string) -> (primary, local: WD_Pair, local_known, ok: bool) {
 	dest_slot := wd_ref_slot(directory,ref,"dest",repo.cache_scope)
@@ -284,16 +297,10 @@ wd_scan_pairs :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, directory, ref
 		if head==dest {
 			primary.match=.ancestor
 		} else {
-			is_ancestor := false
-			if !g.degraded && !g.single_merge {
-				_,status := wd_git_call(g,repo.path,{"merge-base","--is-ancestor",head,dest})
-				if status!=0 && status!=1 do return
-				is_ancestor=status==0
-			}
 			counts, counted := wd_git_distances(g,repo.path,head,dest)
 			if !counted do return
 			primary=counts
-			if is_ancestor || primary.ahead==0 do primary.match=.ancestor
+			if primary.ahead==0 do primary.match=.ancestor
 		}
 	}
 	need_remote := !hit && !wd_git_contained(primary)

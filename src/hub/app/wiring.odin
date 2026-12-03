@@ -1224,6 +1224,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	// Task chain directory VCS relay (resolves chain+directory -> bridge+path, relays vcs_* WS commands).
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/capabilities", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_capabilities)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/status", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_status)
+	http.router_add(&graph.router, "GET", http.WORK_DELIVERY_DETAILS_ROUTE, rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_delivery_details)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/files", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_files)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/diff", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_diff)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/log", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_log)
