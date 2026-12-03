@@ -422,6 +422,20 @@ for (const final of [' The check failed. Fix it before release.', 'The check pas
   });
 }
 
+test('closing a segment without a turn stop does not make a rewritten suffix safe to speak', async t => {
+  const f = await fixture(t);
+  const live = liveAssistantReply(t, f);
+  f.acknowledge('spoken');
+  live('The check passed ', 1);
+  live('The check passed ', 2, false, 'complete');
+  f.observe('The check passed-off as genuine.', ['spoken'], { final: true });
+  await setImmediate();
+  assert.match(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
+    { text: 'The check passed ', final: false }, { text: '', final: true },
+  ]);
+});
+
 for (const pendingReceipt of [false, true]) {
   test('one reply resolves both batched inputs exactly once' + (pendingReceipt ? ' even before the second POST receipt' : ''), async t => {
     const f = await fixture(t);

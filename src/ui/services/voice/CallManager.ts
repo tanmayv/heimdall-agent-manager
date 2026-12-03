@@ -160,18 +160,19 @@ function durableSuffix(turn: Turn, text: string): string | undefined {
   while (streamed < raw.length) {
     const start = streamed;
     const durableStart = durable;
-    let atBoundary = start === 0 || segmentBoundaries.has(start);
+    let atBoundary = segmentBoundaries.has(start);
     while (streamed < raw.length && space.test(raw[streamed])) {
       streamed++;
       atBoundary ||= segmentBoundaries.has(streamed);
     }
     while (durable < text.length && space.test(text[durable])) durable++;
-    if ((start === streamed) !== (durableStart === durable) && !atBoundary) {
-      // A terminal space can disappear before punctuation, but not inside
-      // a word (including a compound or a contraction).
-      const trimmedTrailingSpace = streamed === raw.length &&
-        (durable === text.length || /^[\p{Sentence_Terminal}\p{Pe}\p{Pf},:;…]+(?:\s|$)/u.test(text.slice(durable)));
-      if (!trimmedTrailingSpace) return undefined;
+    if ((start === streamed) !== (durableStart === durable) && start !== 0) {
+      if (streamed === raw.length) {
+        // A closed segment at the end is still the edge of the spoken prefix.
+        // Its trailing space can disappear before punctuation, not within a word.
+        if (durable < text.length &&
+            !/^[\p{Sentence_Terminal}\p{Pe}\p{Pf},:;…]+(?:\s|$)/u.test(text.slice(durable))) return undefined;
+      } else if (!atBoundary) return undefined;
     }
     if (streamed === raw.length) break;
     if (raw[streamed] !== text[durable]) return undefined;
