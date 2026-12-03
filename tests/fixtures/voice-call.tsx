@@ -136,8 +136,12 @@ const initialChat: ChatMessage = {
 const rows: Record<string, ChatMessage[]> = { chat_atlas: [initialChat], chat_scout: [] };
 const listeners = new Set<() => void>();
 function addRow(target: CallTarget, mid: string, body: string, voice: VoiceInput | { reply: boolean; interrupted?: boolean } | undefined, isUser: boolean) {
-  rows[target.conversationId] = [...(rows[target.conversationId] ?? []), { ...initialChat, key: mid, messageId: mid,
-    body, isUser, authorLabel: isUser ? 'You' : target.name, metadata: voice ? { voice } : {} }];
+  const row = { ...initialChat, key: mid, messageId: mid,
+    body, isUser, authorLabel: isUser ? 'You' : target.name, metadata: voice ? { voice } : {} };
+  const previous = rows[target.conversationId] ?? [];
+  rows[target.conversationId] = previous.some(entry => entry.messageId === mid)
+    ? previous.map(entry => entry.messageId === mid ? row : entry)
+    : [...previous, row];
   for (const listener of listeners) listener();
 }
 
@@ -157,6 +161,7 @@ function makeDevice(device: string) {
     addRow(target, mid, body, voice, true);
     if (voice && !quiet) stream(); // deliberately before POST ack
     if (goLong || quiet) {
+      if (goLong) addRow(target, reply, response, { reply: true }, false);
       pendingReply = (interrupted = true) => {
         addRow(target, reply, response, { reply: true, interrupted }, false);
         manager.observe({ conversationId: target.conversationId, inputIds: [mid], messageId: reply, sealed: response, final: true, interrupted });

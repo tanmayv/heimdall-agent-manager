@@ -67,6 +67,13 @@ interface Active {
   transcript?: TranscriptCaption;
   analyser?: AnalyserNode;
 }
+export interface SpokenReply {
+  conversationId: string;
+  turnId: string;
+  replyIds: readonly string[];
+  chunks: readonly string[];
+  heard: number;
+}
 interface Conflict { target: CallTarget; focus: CallFocus }
 export interface CallSnapshot {
   active?: Active;
@@ -148,6 +155,8 @@ interface Turn {
   replyId: string;
   raw: string;
   heard: number;
+  progress?: Pick<SpokenReply, 'chunks' | 'heard'>;
+  replyIds: Set<string>;
   segments: Map<number, ReplySegment>;
   nextSegment: number;
   segmentBoundaries: Set<number>;
@@ -260,7 +269,8 @@ interface Run {
   down: number;
   turnSeq: number;
   turn?: Turn;
-  segment?: { id: string; text: string; sequence: number; hasStarted?: () => boolean };
+  segment?: { id: string; text: string; sequence: number; hasStarted?: () => boolean;
+    receivedAudio?: boolean; progressIndex?: number };
   played: boolean;
   ring: Float32Array[];
   speech?: Utterance;
@@ -376,6 +386,9 @@ export class CallManager {
   private readonly diagnostics = new VoiceDiagnostics();
   diagnosticsText = () => this.diagnostics.text();
   private listeners = new Set<() => void>();
+  // Playback markers only repaint the message, not the call controls or list.
+  private spokenReply?: SpokenReply;
+  private spokenReplyListeners = new Set<() => void>();
   private run?: Run;
   private publishedDebug?: VoiceDebugRecorder;
   private releasePending?: Promise<void>;
@@ -385,6 +398,43 @@ export class CallManager {
   constructor(private readonly env: CallEnvironment) {}
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   snapshot = () => this.state;
+  spokenReplySnapshot = () => this.spokenReply;
+  subscribeSpokenReply = (listener: () => void) => {
+    this.spokenReplyListeners.add(listener);
+    return () => { this.spokenReplyListeners.delete(listener); };
+  };
+  private showSpokenReply(r?: Run, turn?: Turn) {
+    const previous = this.spokenReply;
+    const progress = turn?.progress;
+    if (r && turn && progress) {
+      if (previous?.turnId === turn.id && previous.chunks === progress.chunks &&
+          previous.heard === progress.heard && previous.replyIds.length === turn.replyIds.size) return;
+      this.spokenReply = { conversationId: r.target.conversationId, turnId: turn.id,
+        replyIds: [...turn.replyIds], ...progress };
+    } else {
+      if (!previous) return;
+      this.spokenReply = undefined;
+    }
+    for (const listener of this.spokenReplyListeners) listener();
+  }
+  private queueSpokenChunk(r: Run, turn: Turn, segment: NonNullable<Run['segment']>) {
+    if (turn.status || turn.cancelled || turn.playbackDone || !segment.receivedAudio) return;
+    const text = segment.text.trim();
+    const previous = turn.progress;
+    if (segment.progressIndex === undefined) {
+      if (!text) return;
+      const chunks = previous?.chunks ?? [];
+      segment.progressIndex = chunks.length;
+      turn.progress = { chunks: [...chunks, text], heard: previous?.heard ?? 0 };
+    } else {
+      if (!previous || previous.chunks[segment.progressIndex] === text) return;
+      // The end marker can provide text unavailable in the start marker.
+      const chunks = [...previous.chunks];
+      chunks[segment.progressIndex] = text;
+      turn.progress = { ...previous, chunks };
+    }
+    this.showSpokenReply(r, turn);
+  }
   readDebugReport = () => this.run?.debug?.snapshot() ?? this.state.debugReport;
   dismissDebugReport = () => {
     this.publishedDebug = undefined;
@@ -680,6 +730,7 @@ export class CallManager {
     r.statusQueue = [];
     r.segment = undefined;
     r.turn = undefined;
+    this.showSpokenReply();
     r.ready = r.held = false;
     r.overlap = undefined;
     r.speech = undefined;
@@ -1003,6 +1054,7 @@ export class CallManager {
     else r.recentOutput.push(entry);
   }
   private clearPlayback(r: Run) {
+    this.showSpokenReply();
     const until = Date.now() + ECHO_TAIL_MS;
     // Clearing the graph cancels drain markers. Keep only the real audible
     // tail, never references for segments that did not start playing.
@@ -1338,6 +1390,8 @@ export class CallManager {
         this.streamSegment(r, turn, Number(segmentSuffix?.[1] ?? 0), event, text);
       } else {
         turn.replyId = event.messageId;
+        turn.replyIds.add(event.messageId);
+        this.showSpokenReply(r, turn);
         const suffix = durableSuffix(turn, text, r.debug ? fields => r.debug?.add('consistency_check', fields, turn) : undefined);
         r.debug?.add('consistency_check', { check: 'durable_suffix', streamed: turn.raw, durable: text,
           result: suffix !== undefined, suffix, segmentBoundaries: [...turn.segmentBoundaries] }, turn);
@@ -1448,6 +1502,9 @@ export class CallManager {
     turn.segments.set(index, { revision, text, sent: old?.sent ?? 0,
       complete: Boolean(event.segmentComplete), final: event.final });
 
+    turn.replyIds.add(event.messageId);
+    this.showSpokenReply(r, turn);
+
     // The bridge can move a superseding snapshot behind newer segments.
     // Only a closed segment makes it safe to send the next one's text.
     for (let segment = turn.segments.get(turn.nextSegment); segment; segment = turn.segments.get(turn.nextSegment)) {
@@ -1508,7 +1565,7 @@ export class CallManager {
     clearTimeout(r.statusTimer);
     r.segment = undefined;
     const turn: Turn = r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, replyId, status, raw: '', heard: 0,
-      cancelled: false, final: false, playbackDone: false, audioBytes: 0, segments: new Map(),
+      cancelled: false, final: false, playbackDone: false, audioBytes: 0, replyIds: new Set([replyId]), segments: new Map(),
       nextSegment: 0, segmentBoundaries: new Set() };
     this.log(r, 'log', 'playback.turn_start', { status });
     return turn;
@@ -1552,7 +1609,13 @@ export class CallManager {
     const bytes = frame.byteLength - 5;
     if (!turn.audioBytes) this.log(r, 'log', 'playback.first_frame', { bytes });
     if (!r.playback.push(new Uint8Array(frame, 5), scheduled)) this.playbackOverflow(r, turn);
-    else turn.audioBytes += bytes;
+    else {
+      turn.audioBytes += bytes;
+      if (!segment.receivedAudio) {
+        segment.receivedAudio = true;
+        this.queueSpokenChunk(r, turn, segment);
+      }
+    }
   }
   private playbackOverflow(r: Run, turn: Turn) {
     // Fail the complete spoken turn. Never resume at a later segment, and
@@ -1820,6 +1883,7 @@ export class CallManager {
           // The end control can arrive ahead of its scheduled PCM. Use
           // the playback cursor—not arrival time—to select references.
           if (segment.hasStarted) this.rememberOutput(r, { sequence: segment.sequence, text, hasStarted: segment.hasStarted });
+          this.queueSpokenChunk(r, turn, segment);
           r.playback.afterQueued(() => {
             if (this.run !== r) return;
             const output = r.recentOutput.find(entry => entry.sequence === segment.sequence);
@@ -1829,6 +1893,13 @@ export class CallManager {
               // Conservative boundary. Do not claim filtered or transformed text was heard.
               const index = turn.raw.indexOf(text, turn.heard);
               if (index >= 0) turn.heard = index + text.length;
+            }
+            if (turn.progress && segment.progressIndex !== undefined) {
+              const heard = segment.progressIndex + 1;
+              if (heard > turn.progress.heard) {
+                turn.progress = { ...turn.progress, heard };
+                this.showSpokenReply(r, turn);
+              }
             }
           });
         }
@@ -1840,6 +1911,7 @@ export class CallManager {
           r.playback.afterQueued(() => {
             if (this.run !== r || r.turn !== turn || turn.cancelled) return;
             turn.playbackDone = true;
+            this.showSpokenReply();
             this.log(r, 'log', 'playback.turn_drained', { bytes: turn.audioBytes });
             if (turn.status) this.statusNext(r);
             else this.drainReplies(r);

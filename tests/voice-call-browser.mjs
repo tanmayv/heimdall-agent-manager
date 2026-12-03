@@ -260,6 +260,22 @@ try {
   await send('Give me a longer answer');
   await q('voice-call-phase').getByText('Speaking', { exact: true }).waitFor();
   await wait(() => window.fixture.heldPrefixDrained());
+  await wait(() => [...(CSS.highlights.get('voice-reply-pending') ?? [])]
+    .map(range => range.toString()).join('') === 'This tail was not heard.');
+  const progress = await q('fixture-message-reply_4').locator('.markdown p').evaluate(body => {
+    const pending = [...CSS.highlights.get('voice-reply-pending')];
+    return {
+      withinMessage: pending.every(range => body.contains(range.startContainer) && body.contains(range.endContainer)),
+      dimmed: pending.every(range => {
+        const element = range.startContainer.parentElement;
+        return getComputedStyle(element, '::highlight(voice-reply-pending)').color !== getComputedStyle(element).color;
+      }),
+      text: body.textContent,
+    };
+  });
+  assert.deepEqual(progress, { withinMessage: true, dimmed: true, text: 'You heard this. This tail was not heard.' });
+  assert.doesNotMatch(await q('conversation-call-strip').textContent(), /You heard this|This tail was not heard/);
+  await fits('conversation-call-strip');
   // Acoustic onset ducks synchronously. Echo / filler alone never confirms interruption.
   const ducked = await evaluate(() => {
     const cancelled = () => window.fixture.activity.includes('desktop:cancelAgent');
@@ -298,6 +314,7 @@ try {
   await transcript.getByText('Stop and let me continue', { exact: true }).waitFor();
   await wait(count, ['desktop:cancelAgent', 1]);
   await q('fixture-message-reply_4').locator('[data-debug-id=voice-message-unheard]').getByText('This tail was not heard.', { exact: true }).waitFor();
+  assert.equal(await evaluate(() => CSS.highlights.has('voice-reply-pending')), false);
   await shot('interrupted-reply');
   await evaluate(() => window.fixture.finishBarge('You heard this. Stop and let me continue'));
   await wait(() => window.fixture.transcripts.length === 5);

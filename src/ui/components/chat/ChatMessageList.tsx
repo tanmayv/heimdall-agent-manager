@@ -1,3 +1,4 @@
+import { useSpokenReplyProgress } from './useSpokenReplyProgress';
 import { useCallSnapshot, useReadAloudProvider } from '../voice/CallProvider';
 import { canReadMessage, useMessagePlayback } from './useMessagePlayback';
 import { InterruptedVoiceBody, VoiceBadge } from '../voice/VoiceMessage';
@@ -430,6 +431,7 @@ export default function ChatMessageList({
   const playbackProvider = layoutVisible ? configuredReadAloudProvider : '';
   const playback = useMessagePlayback(playbackProvider, conversationKey, activeKey, messages);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  useSpokenReplyProgress(scrollRef, conversationKey, layoutVisible);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
   const pendingBottomFrameRef = useRef(0);
@@ -1303,7 +1305,9 @@ export default function ChatMessageList({
                 className={`msg group flex min-w-0 max-w-full rounded-xl outline-none focus-visible:shadow-focus ${reduceMotion ? '' : 'transition-colors duration-500'} ${message.messageId === highlightId ? 'bg-warning-soft ring-1 ring-warning' : ''} ${message.isUser ? 'justify-end' : 'justify-start'}`}>
                 <div className={`flex min-w-0 max-w-full ${message.isUser ? 'max-w-[86%] items-end sm:max-w-[78%]' : 'w-full items-start'} flex-col text-sm`}>
                   {renderMessageTop ? renderMessageTop({ message, index, messages }) : null}
-                  <div data-chat-body="" className={`min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere] ${message.isUser ? 'rounded-[15px] border border-subtle bg-surface-raised px-[14px] py-[10px] text-primary' : 'w-full text-primary'}`}>
+                  <div data-chat-body=""
+                    data-voice-reply-id={!message.isUser && !interrupted && (!message.messageType || message.messageType === 'text') ? message.messageId : undefined}
+                    className={`min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere] ${message.isUser ? 'rounded-[15px] border border-subtle bg-surface-raised px-[14px] py-[10px] text-primary' : 'w-full text-primary'}`}>
                     {message.channelQuote && <ChannelQuotePreview quote={message.channelQuote} />}
                     {interrupted ? <InterruptedVoiceBody body={message.body} heard={heardUntil} vault={activeKey} /> :
                       renderMessageBody ? renderMessageBody({ message, onReply: reply, reveal }) : <DefaultMessageBody body={message.body} reveal={reveal} />}
