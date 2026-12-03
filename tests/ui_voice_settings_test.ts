@@ -85,7 +85,6 @@ uiTest('create and edit a Ninjy app without losing its environment or using a TC
   await ui.fill('voice-location-service', 'speech-dev');
   await ui.click('voice-provider-save');
   assert.deepEqual(ui.expectSave('POST', '/voice/providers').location, { kind: 'app', app_id: 'app_speech', env: 'dev', service: 'speech-dev' });
-  await ui.click('voice-provider-editor-close');
   await ui.click('voice-provider-edit-vp_added_1');
   assert.equal(ui.control('voice-location-service').value, 'speech-dev');
   await ui.fill('voice-location-environment', 'prod');
@@ -107,7 +106,6 @@ uiTest('create and edit a bridge address, warn on HTTP, and keep free text besid
   assert.match(ui.content('voice-provider-warnings'), /Plain HTTP/);
   await ui.click('voice-provider-save');
   assert.deepEqual(ui.expectSave('POST', '/voice/providers').location, { kind: 'bridge', bridge_id: voiceFixtureBridge, host: '127.0.0.1', scheme: 'http', port: 8770 });
-  await ui.click('voice-provider-editor-close');
   await ui.click('voice-provider-edit-vp_added_1');
   assert.equal(ui.control('voice-location-port').value, '8770');
   await ui.click('voice-model-discover');
@@ -162,7 +160,6 @@ uiTest('create and edit a custom URL with ciphertext-only credentials, preservin
   assert.equal(operation.version, sealed.version);
   assert.deepEqual(operation.body, { api_key: key, secret_headers: [{ name: 'X-Speech-Token', value: secret }] });
 
-  await ui.click('voice-provider-editor-close');
   await ui.click('voice-provider-edit-vp_added_1');
   assert.equal(ui.control('voice-provider-api-key').value, '');
   assert.equal(ui.control('voice-header-0-value').disabled, true);
@@ -207,9 +204,9 @@ uiTest('credential retry reuses the saved provider ID and unmarking a secret dis
   await ui.fill('voice-header-0-value', 'sealed-on-retry');
   ui.failNextSecret();
   await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
-  assert.match(ui.content('voice-provider-editor'), /Configuration was saved, but credentials were not replaced/);
+  assert.match(ui.content('voice-provider-editor'), /Configuration was saved, but credentials were not stored/);
   await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets', 2));
-  assert.match(ui.content('voice-provider-editor'), /Provider saved/);
+  assert.match(ui.content('voice-provider-save-status'), /Provider saved/);
   assert.equal(ui.requests.filter(request => request.method === 'POST' && request.path === '/api/v1/voice/providers').length, 1);
   const writes = ui.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/secrets')).map(request => JSON.parse(request.body));
   assert.equal(writes.length, 2);
@@ -225,7 +222,6 @@ uiTest('fence the old same-bridge credentials after an endpoint edit and a faile
   await ui.fill('voice-provider-api-key', 'old-fixture-key');
   const secretPath = '/api/v1/voice/providers/vp_custom/secrets';
   await ui.click('voice-provider-save', ui.whenRequest('PUT', secretPath));
-  await ui.click('voice-provider-editor-close');
 
   await ui.click('voice-provider-edit-vp_custom');
   await ui.fill('voice-location-url', 'http://new-voice.example.test:8080');
@@ -235,7 +231,7 @@ uiTest('fence the old same-bridge credentials after an endpoint edit and a faile
   await ui.fill('voice-provider-api-key', 'replacement-fixture-key');
   ui.failNextSecret();
   await ui.click('voice-provider-save', ui.whenRequest('PUT', secretPath, 2));
-  assert.match(ui.content('voice-provider-editor'), /Configuration was saved, but credentials were not replaced/);
+  assert.match(ui.content('voice-provider-editor'), /Configuration was saved, but credentials were not stored/);
   assert.match(ui.content('voice-provider-row-vp_custom'), /Credentials need replacement/);
   assert.equal(ui.expectSave('PUT', '/voice/providers/vp_custom').location.allow_plain_http, true);
   await ui.fill('voice-test-connection-provider', 'vp_custom');
@@ -243,7 +239,7 @@ uiTest('fence the old same-bridge credentials after an endpoint edit and a faile
   assert.match(ui.content('voice-test-panel'), /re-enter voice credentials/);
 
   await ui.click('voice-provider-save', ui.whenRequest('PUT', secretPath, 3));
-  assert.match(ui.content('voice-provider-editor'), /Provider saved/);
+  assert.match(ui.content('voice-provider-save-status'), /Provider saved/);
   assert.doesNotMatch(ui.content('voice-provider-row-vp_custom'), /Credentials need replacement/);
   const writes = ui.requests.filter(request => request.method === 'PUT' && request.path === secretPath).map(request => JSON.parse(request.body));
   assert.notEqual(writes[0].connection_revision, writes[1].connection_revision);
@@ -338,14 +334,55 @@ uiTest('configure ElevenLabs with sealed key and the selected voice for speech t
   assert.equal(ui.control('voice-provider-auth-name').value, 'xi-api-key');
   assert.equal(ui.control('voice-location-url').value, 'https://api.elevenlabs.io');
   await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  await ui.fill('voice-provider-model', 'fixture-eleven-model');
   await ui.fill('voice-provider-voice', 'fixture-voice-id');
   await ui.fill('voice-provider-api-key', key);
   await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
   const saved = ui.expectSave('POST', '/voice/providers');
   assert.equal(saved.protocol, 'elevenlabs-stream-input');
+  assert.equal(saved.model, 'fixture-eleven-model');
   assert.equal(saved.voice, 'fixture-voice-id');
   assert.equal(saved.auth_name, 'xi-api-key');
   const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
   assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
   assert.ok(ui.requests.every(request => !request.body.includes(key)));
+});
+
+uiTest('save ElevenLabs credentials with no model or voice ID and return to the list', async t => {
+  const ui = await setup(t);
+  const key = 'fixture-eleven-no-voice-key';
+  await ui.click('voice-provider-add');
+  await ui.fill('voice-provider-name', 'ElevenLabs defaults');
+  await ui.fill('voice-provider-kind', 'tts');
+  await ui.fill('voice-provider-protocol', 'elevenlabs-stream-input');
+  await ui.fill('voice-provider-api-key', key);
+  await ui.click('voice-provider-save');
+  assert.match(ui.content('voice-provider-editor'), /Run from bridge/);
+  assert.equal(ui.requests.filter(r => r.method === 'POST' && r.path === '/api/v1/voice/providers').length, 0);
+  await ui.fill('voice-location-bridge-id', voiceFixtureBridge);
+  assert.equal(ui.control('voice-provider-model').value, '');
+  assert.equal(ui.control('voice-provider-voice').value, '');
+  const form = ui.control<HTMLFormElement>('voice-provider-form');
+  assert.equal(form.checkValidity(), true, 'blank model and voice must not block native form submission');
+  const receipt = Promise.withResolvers<void>();
+  ui.pauseNextSecretUntil(receipt.promise);
+  try {
+    await ui.click('voice-provider-save', ui.whenRequest('PUT', '/api/v1/voice/providers/vp_added_1/secrets'));
+    assert.match(ui.content('voice-provider-save'), /Saving provider/);
+    assert.equal(ui.control<HTMLButtonElement>('voice-provider-editor-close').disabled, true);
+    assert.equal(ui.content('voice-provider-save-status'), '');
+  } finally {
+    await act(async () => receipt.resolve());
+  }
+  const saved = ui.expectSave('POST', '/voice/providers');
+  assert.equal(saved.model, '');
+  assert.equal(saved.voice, '');
+  const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
+  assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+  assert.match(ui.content('voice-provider-row-vp_added_1'), /ElevenLabs defaults/);
+  assert.match(ui.content('voice-provider-save-status'), /Provider saved/);
+  assert.equal(document.activeElement, ui.control('voice-provider-save-status'));
+  assert.equal(document.querySelector('[data-debug-id="voice-provider-editor"]'), null);
+  const persisted = await ui.fetchMock('/api/v1/voice/providers').then(res => res.json());
+  assert.equal(persisted.data.providers[0].secret_version, binding.version);
 });

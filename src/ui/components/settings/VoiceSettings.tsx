@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useDispatch } from 'react-redux';
 import { Badge, Panel, Spinner, StatusPill, Text } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
@@ -23,12 +23,14 @@ function ProviderLocation({ location }: { location: VoiceProvider['config']['loc
   </Text>;
 }
 
-export function VoiceSettings() {
+export function VoiceSettings({ dismissEditorRef }: { dismissEditorRef?: RefObject<(() => boolean) | null> }) {
   const dispatch = useDispatch();
   const [providers, setProviders] = useState<VoiceProvider[]>([]);
   const [profile, setProfile] = useState<VoiceProfile>();
   const [loadIssue, setLoadIssue] = useState('');
   const [testStatusIssue, setTestStatusIssue] = useState('');
+  const [saveStatus, setSaveStatus] = useState('');
+  const saveStatusRef = useRef<HTMLElement>(null);
   const [edit, setEdit] = useState<VoiceProvider | null | undefined>(undefined);
   const [reload, setReload] = useState(0);
   const refresh = useRef<AbortController | undefined>(undefined);
@@ -45,11 +47,25 @@ export function VoiceSettings() {
     return () => { abort.abort(); refresh.current?.abort(); };
   }, [reload]);
 
-  const onSaved = useCallback((provider: VoiceProvider) => {
+  useEffect(() => {
+    if (saveStatus) saveStatusRef.current?.focus();
+  }, [saveStatus]);
+
+  const closeEditor = useCallback(() => setEdit(undefined), []);
+  const onPersisted = useCallback((provider: VoiceProvider, complete: boolean) => {
     mutationVersion.current++;
     setProviders(previous => previous.some(item => item.id === provider.id)
       ? previous.map(item => item.id === provider.id ? provider : item) : [...previous, provider]);
+    if (complete) {
+      setSaveStatus('Provider saved.');
+      setEdit(undefined);
+    }
   }, []);
+
+  function openEditor(provider: VoiceProvider | null) {
+    setSaveStatus('');
+    setEdit(provider);
+  }
 
   const refreshTests = useCallback(() => {
     refresh.current?.abort();
@@ -79,8 +95,11 @@ export function VoiceSettings() {
           <Text as="h3" role="heading">Providers</Text>
           <Text role="body-sm" tone="muted">Connect a speech-to-text or text-to-speech engine.</Text>
         </div>
-        <VoiceButton size="sm" variant="primary" disabled={edit !== undefined} data-debug-id="voice-provider-add" onClick={() => setEdit(null)}>Add provider</VoiceButton>
+        <VoiceButton size="sm" variant="primary" disabled={edit !== undefined} data-debug-id="voice-provider-add" onClick={() => openEditor(null)}>Add provider</VoiceButton>
       </div>
+      <Text as="p" role="body-sm" tone="success" ref={saveStatusRef} tabIndex={-1} aria-live="polite"
+        data-debug-id="voice-provider-save-status"
+        className={saveStatus ? undefined : 'sr-only'}>{saveStatus}</Text>
       {testStatusIssue && <Text role="body-sm" tone="muted">{testStatusIssue}</Text>}
       {providers.length === 0 ? <Text role="body-sm" tone="muted">No voice providers configured yet.</Text> :
         <ul className="divide-y divide-subtle rounded-[var(--radius-lg)] border border-subtle">
@@ -101,13 +120,13 @@ export function VoiceSettings() {
                 </div>
               </div>
               <VoiceButton size="sm" disabled={edit !== undefined} aria-label={'Edit ' + provider.config.name}
-                data-debug-id={'voice-provider-edit-' + provider.id} onClick={() => setEdit(provider)}>Edit</VoiceButton>
+                data-debug-id={'voice-provider-edit-' + provider.id} onClick={() => openEditor(provider)}>Edit</VoiceButton>
             </li>;
           })}
         </ul>}
     </Panel>
-    {edit !== undefined && <VoiceProviderEditor key={edit?.id || 'new'} initial={edit} onSaved={onSaved}
-      onClose={() => setEdit(undefined)} onProbe={refreshTests} />}
+    {edit !== undefined && <VoiceProviderEditor key={edit?.id || 'new'} initial={edit} onPersisted={onPersisted}
+      onClose={closeEditor} onProbe={refreshTests} dismissEditorRef={dismissEditorRef} />}
     <VoiceProfileEditor initial={profile} providers={providers} onSave={saved => {
       setProfile(saved);
       dispatch(invalidateVoiceCallProfile());
