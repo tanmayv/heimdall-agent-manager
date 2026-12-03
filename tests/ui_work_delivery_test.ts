@@ -46,7 +46,12 @@ async function harness(run: (h: any) => Promise<void>) {
     await drain();
   };
   try {
-    await run({ container, requests, responses, render, expand, components, status });
+    const click = async (button: HTMLButtonElement) => {
+      assert.ok(button);
+      await act(async () => button.click());
+      await drain();
+    };
+    await run({ container, requests, responses, render, expand, click, components, status });
   } finally {
     await act(async () => root.unmount());
     store.dispatch(heimdallApi.util.resetApiState());
@@ -55,7 +60,7 @@ async function harness(run: (h: any) => Promise<void>) {
   }
 }
 
-const ref = { clone_id: 7, directory_id: 'dir', branch: 'ticket/measure', device: 'Riverwood', bucket: 'unpushed',
+const ref = { clone_id: 7, bridge_id: 'bridge-a', directory_id: 'dir', branch: 'ticket/measure', device: 'Riverwood', bucket: 'unpushed',
   head_sha: 'abc123456789', provider: 'git', reported_at: '2026-12-03T17:00:00Z', destination_ref: 'origin/main' };
 const observation = {
   clone_id: '7', bridge_id: 'bridge-a', branch: ref.branch, head_sha: ref.head_sha,
@@ -169,7 +174,91 @@ test('Typed relay unavailability keeps the saved ref, and orphan details load se
     assert.deepEqual(requests, [route, `${base}?task_id=task-a`]);
     await expand(orphans);
     assert.match(orphans.textContent, /experiment\/uncached/);
+    assert.match(orphans.textContent, /Riverwood/);
     assert.match(orphans.textContent, /No linked ticket/);
     assert.deepEqual(requests, [route, `${base}?task_id=task-a`, `${base}?orphans=1`]);
   });
 });
+
+test('A configured chain with no tickets can still discover orphans on demand', async () => {
+  await harness(async ({ components, container, render, expand, requests, responses }) => {
+    const list = '/api/v1/task-chains/empty/delivery';
+    const relay = '/api/v1/task-chains/empty/directories/dir/vcs/delivery-details?orphans=1';
+    responses.set(list, { directories: [{ directory_id: 'dir', destination_ref: 'origin/main' }], items: [] });
+    responses.set(relay, { ...available, orphans: [{
+      clone_id: '12', bridge_id: 'bridge-unlabelled', kind: 'worktree', name: 'experiments/local-only',
+      path: '/sample/local-only', head_sha: 'ffabc23456789', ahead: 1, as_of: ref.reported_at,
+    }, {
+      clone_id: '13', bridge_id: 'bridge-inventory', kind: 'branch', name: 'experiments/pending',
+      path: null, head_sha: 'aabc23456789', ahead: 2, as_of: ref.reported_at,
+    }] });
+    await render(React.createElement(components.ChainDeliveryView, {
+      chainId: 'empty', keys: new Map(), bridges: [{ bridge_id: 'bridge-inventory', label: 'Dawnstar' }],
+    }));
+    assert.match(container.textContent, /No tickets have been reported/);
+    const orphans = container.querySelector('details');
+    assert.match(orphans.textContent, /Orphan worktrees/);
+    assert.deepEqual(requests, [list]);
+    await expand(orphans);
+    assert.match(orphans.textContent, /experiments\/local-only/);
+    assert.match(orphans.textContent, /bridge-unlabelled/);
+    assert.match(orphans.textContent, /Dawnstar/);
+    assert.deepEqual(requests, [list, relay]);
+  });
+});
+
+test('Clearing a destination leaves historical work refs readable without a relay request', async () => {
+  await harness(async ({ components, container, render, expand, requests, responses }) => {
+    const list = '/api/v1/task-chains/no-dest/delivery';
+    responses.set(list, {
+      directories: [{ directory_id: 'dir', destination_ref: '' }],
+      items: [{ task_id: 'old-ticket', title: 'Old ticket', bucket: 'unpushed', refs: [ref] }],
+    });
+    await render(React.createElement(components.ChainDeliveryView, { chainId: 'no-dest', keys: new Map() }));
+    assert.match(container.textContent, /No destination set/);
+    assert.doesNotMatch(container.textContent, /Orphan worktrees/);
+    const ticket = container.querySelector('details');
+    assert.match(ticket.textContent, /Old ticket/);
+    await expand(ticket);
+    assert.match(ticket.textContent, /ticket\/measure · abc12345/);
+    assert.match(ticket.textContent, /Saved report · 2026-12-03 17:00 UTC/);
+    assert.deepEqual(requests, [list]);
+  });
+});
+
+for (const mode of ['offline', 'jj'] as const) {
+  test(`A first page of ${mode} refs leaves saved rows and a later online Git page reachable`, async () => {
+    await harness(async ({ components, container, render, expand, click, requests, responses }) => {
+      const list = `/api/v1/task-chains/mixed-${mode}/delivery`;
+      const continuation = `${list}?cursor=next-page`;
+      const directories = [{ directory_id: 'dir', destination_ref: 'origin/main' },
+        { directory_id: 'git-dir', destination_ref: 'origin/main' }];
+      responses.set(list, { directories, next_cursor: 'next-page', items: [{
+        task_id: 'saved', title: 'Saved ticket', bucket: 'unknown',
+        refs: [{ ...ref, offline: mode === 'offline', provider: mode === 'jj' ? 'jj' : 'git' }],
+      }] });
+      responses.set(continuation, { directories, items: [{
+        task_id: 'healthy', title: 'Online Git ticket', bucket: 'unpushed',
+        refs: [{ ...ref, clone_id: 8, directory_id: 'git-dir', device: 'Dawnstar', branch: 'ticket/online' }],
+      }] });
+      await render(React.createElement(components.ChainDeliveryView, { chainId: `mixed-${mode}`, keys: new Map() }));
+      assert.match(container.textContent, mode === 'offline' ? /Bridge offline/ : /Unsupported repository/);
+      const saved = container.querySelector('details');
+      assert.match(saved.textContent, /Saved ticket/);
+      if (mode === 'offline') {
+        await click([...container.querySelectorAll('button')].find((button: Element) => button.textContent === 'View saved report'));
+        assert.equal(saved.open, true);
+        await expand(saved);
+      } else {
+        await expand(saved);
+      }
+      assert.match(saved.textContent, /ticket\/measure · abc12345/);
+      assert.deepEqual(requests, [list]);
+      await click([...container.querySelectorAll('button')].find((button: Element) => button.textContent === 'More tickets'));
+      assert.match(container.textContent, /Online Git ticket/);
+      assert.ok(saved.isConnected && saved.open, 'pagination keeps the expanded saved row');
+      assert.match(container.textContent, /Orphan worktrees/);
+      assert.deepEqual(requests, [list, continuation]);
+    });
+  });
+}

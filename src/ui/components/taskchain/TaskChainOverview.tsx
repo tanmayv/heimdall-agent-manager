@@ -123,7 +123,7 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
   const [publishError, setPublishError] = useState('');
 
   const ctx = useChainTickets(chainId);
-  const { chain, tasks, tickets, keys, names, fleets } = ctx;
+  const { chain, tasks, tickets, keys, names, fleets, bridges } = ctx;
 
   const openTicket = React.useCallback(
     (taskId: string, focus?: TicketOpenFocus) => {
@@ -227,7 +227,7 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
 
       <ChainDeliveryStrip overview={chain.workDelivery} showDelivery={showDelivery} onDelivery={() => setShowDelivery((value) => !value)} />
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {showDelivery ? <ChainDeliveryView key={chainId} chainId={chainId} keys={keys} /> :
+        {showDelivery ? <ChainDeliveryView key={chainId} chainId={chainId} keys={keys} bridges={bridges} /> :
           <TicketBoard
             chainId={chainId}
             tasks={tickets}

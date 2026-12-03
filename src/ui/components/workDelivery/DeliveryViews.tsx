@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Button, Text } from '@ui';
 import {
   useFetchChainDeliveryQuery, useFetchTaskDeliveryQuery, useFetchDeliveryDetailsQuery,
@@ -6,6 +6,7 @@ import {
 } from '../../api/endpoints/tasks';
 import type { ChainDelivery, DeliveryBucket, DeliveryDetailRef, DeliveryDetails, DeliveryDetailsRequest, DeliveryDirectory, DeliveryRef, DeliveryTask, TaskDelivery } from '../../api/workDelivery';
 import { keyFor } from '../tasks/ticketModel';
+import type { TaskNameSources } from '../tasks/taskNames';
 import { VaultText } from '../vault/VaultText';
 import { DeliveryStatus, DeliveryTime } from './DeliveryStatus';
 
@@ -26,11 +27,12 @@ function refIdentity(ref: { clone_id: number | string; branch: string }) {
   return `${ref.clone_id}:${ref.branch}`;
 }
 
-function DeviceTable({ refs, diagnostics, unavailable, directoryId }: {
+function DeviceTable({ refs, diagnostics, unavailable, directoryId, historicalRefs }: {
   refs: DeliveryRef[];
   diagnostics?: DeliveryDetailRef[] | null;
   unavailable?: Extract<DeliveryDetails, { status: 'unavailable' }>;
   directoryId?: string;
+  historicalRefs: ReadonlySet<string>;
 }) {
   if (!refs.length) return <p className="px-3 py-2 text-caption text-muted">No registered work refs.</p>;
   const byRef = new Map((diagnostics || []).map((detail) => [refIdentity(detail), detail]));
@@ -38,16 +40,19 @@ function DeviceTable({ refs, diagnostics, unavailable, directoryId }: {
     <table className="delivery-table">
       <thead><tr><th scope="col">Device</th><th scope="col">Delivery</th><th scope="col">Branch / head</th><th scope="col" className="whitespace-nowrap">Ahead / behind</th><th scope="col">Uncommitted</th><th scope="col">As of</th></tr></thead>
       <tbody>{refs.map((ref) => {
-        const lookup = byRef.get(refIdentity(ref));
+        const identity = refIdentity(ref);
+        const historical = historicalRefs.has(identity);
+        const lookup = byRef.get(identity);
         // Don't combine measurements from a newer head with a saved older ref.
-        const detail = !ref.offline && lookup?.head_sha === ref.head_sha ? lookup : undefined;
+        const detail = !historical && !ref.offline && lookup?.head_sha === ref.head_sha ? lookup : undefined;
         const evidence = detail?.landed_evidence;
         const refUnavailable = ref.directory_id === directoryId ? unavailable : undefined;
         return <tr key={refIdentity(ref)}>
           <td>{ref.device || ref.bridge_id}</td>
           <td><DeliveryStatus status={ref.offline || ref.provider === 'jj' ? 'unknown' : ref.bucket}
             label={refLabel(ref)}
-            explanation={ref.offline ? 'Device offline. These are the last saved branch and head.'
+            explanation={historical ? 'Saved observation. This directory has no configured destination.'
+              : ref.offline ? 'Device offline. These are the last saved branch and head.'
               : ref.provider === 'jj' ? 'jj repositories are not supported for Git delivery tracking.' : undefined} />
             {ref.stale_base_possible && !ref.offline && <span className="block text-warning">Possible stale base</span>}
             {evidence && evidence !== 'none' && <span className="block text-muted">{evidence === 'ancestor' ? 'Ancestor match' : 'Content match'}</span>}
@@ -60,7 +65,7 @@ function DeviceTable({ refs, diagnostics, unavailable, directoryId }: {
           </td>
           <td className="tabular-nums">{detail?.ahead ?? '—'} / {detail?.behind ?? '—'}</td>
           <td className="tabular-nums">{detail?.dirty_files ?? '—'}</td>
-          <td>{(ref.offline || refUnavailable) && <span>Unavailable · </span>}
+          <td>{historical ? <span>Saved report · </span> : (ref.offline || refUnavailable) && <span>Unavailable · </span>}
             <DeliveryTime value={detail?.as_of || ref.reported_at || refUnavailable?.as_of || undefined} />
           </td>
         </tr>;
@@ -90,11 +95,18 @@ function useDeliveryDetails(chainId: string, directories: { id: string; label: s
   return { data: query.currentData, loading: query.isFetching, setSelection, directoryId };
 }
 
-function TaskDevices({ chainId, task }: { chainId: string; task: DeliveryTask }) {
+function TaskDevices({ chainId, task, configuredDirectories }: {
+  chainId: string;
+  task: DeliveryTask;
+  configuredDirectories?: ReadonlySet<string>;
+}) {
   const refs = task.refs || [];
   const dirs = new Map<string, string>();
+  const historicalRefs = new Set<string>();
   for (const ref of refs) {
-    if (ref.directory_id && !ref.offline && ref.provider === 'git') dirs.set(ref.directory_id, ref.device || ref.directory_id);
+    const configured = configuredDirectories ? configuredDirectories.has(ref.directory_id || '') : Boolean(ref.destination_ref);
+    if (!configured) historicalRefs.add(refIdentity(ref));
+    else if (ref.directory_id && !ref.offline && ref.provider === 'git') dirs.set(ref.directory_id, ref.device || ref.directory_id);
   }
   const directories = [...dirs].map(([id, label]) => ({ id, label }));
   const { data, loading, setSelection, directoryId } = useDeliveryDetails(chainId, directories, task.task_id);
@@ -102,7 +114,7 @@ function TaskDevices({ chainId, task }: { chainId: string; task: DeliveryTask })
     <DirectoryOptions directories={directories} onSelect={setSelection} />
     {loading && <p role="status" className="px-3 py-1 text-caption text-muted">Loading device observations…</p>}
     {data?.status === 'unavailable' && <p role="status" className="px-3 py-1 text-caption text-muted">{unavailableLabel(data)}</p>}
-    <DeviceTable refs={refs} directoryId={directoryId} diagnostics={data?.status === 'ok' ? data.refs : undefined}
+    <DeviceTable refs={refs} historicalRefs={historicalRefs} directoryId={directoryId} diagnostics={data?.status === 'ok' ? data.refs : undefined}
       unavailable={data?.status === 'unavailable' ? data : undefined} />
   </>;
 }
@@ -116,15 +128,16 @@ function unavailableLabel(data: Extract<DeliveryDetails, { status: 'unavailable'
   }
 }
 
-function OrphanWorktrees({ chainId, directories }: { chainId: string; directories: DeliveryDirectory[] }) {
+type OrphanProps = { chainId: string; directories: DeliveryDirectory[]; deviceLabels: ReadonlyMap<string, string> };
+function OrphanWorktrees({ chainId, directories, deviceLabels }: OrphanProps) {
   const [open, setOpen] = useState(false);
   return <details className="delivery-row" onToggle={(e) => setOpen(e.currentTarget.open)}>
     <summary>Orphan worktrees</summary>
-    {open && <OrphanDetails chainId={chainId} directories={directories} />}
+    {open && <OrphanDetails chainId={chainId} directories={directories} deviceLabels={deviceLabels} />}
   </details>;
 }
 
-function OrphanDetails({ chainId, directories }: { chainId: string; directories: DeliveryDirectory[] }) {
+function OrphanDetails({ chainId, directories, deviceLabels }: OrphanProps) {
   const options = directories.map((dir) => ({ id: dir.directory_id, label: dir.destination_ref }));
   const { data, loading, setSelection } = useDeliveryDetails(chainId, options);
   return <div className="grid gap-1 px-3 py-2 text-caption text-muted">
@@ -135,6 +148,7 @@ function OrphanDetails({ chainId, directories }: { chainId: string; directories:
       : data && (data.orphans?.length ? <ul className="grid gap-1">
         {data.orphans.map((orphan) => <li key={JSON.stringify([orphan.clone_id, orphan.kind, orphan.name, orphan.path])} className="flex flex-wrap gap-1.5">
           <DeliveryStatus status="not_landed" label={orphan.kind === 'worktree' ? 'Orphan worktree' : 'Orphan branch'} />
+          <span>{deviceLabels.get(orphan.bridge_id) || orphan.bridge_id}</span>
           <code title={orphan.path || undefined}>{orphan.name} · {orphan.head_sha.slice(0, 8)}</code>
           <span>{orphan.ahead ?? '—'} ahead · No linked ticket</span>
           <DeliveryTime value={orphan.as_of} />
@@ -172,35 +186,63 @@ function refsAcrossPages(rows: DeliveryTask[]) {
   return [...tasks.values()];
 }
 
-function ChainDeliveryRow({ chainId, task, keyLabel }: { chainId: string; task: DeliveryTask; keyLabel?: string }) {
+function ChainDeliveryRow({ chainId, task, keyLabel, configuredDirectories }: {
+  chainId: string;
+  task: DeliveryTask;
+  keyLabel?: string;
+  configuredDirectories: ReadonlySet<string>;
+}) {
   const [open, setOpen] = useState(false);
-  return <details className="delivery-row" onToggle={(e) => setOpen(e.currentTarget.open)}>
+  return <details className="delivery-row" data-offline-record={task.refs?.some((ref) => ref.offline) || undefined}
+    onToggle={(e) => setOpen(e.currentTarget.open)}>
     <summary><span className="delivery-line">
       <span className="min-w-0 break-words">{keyLabel && <code className="mr-1 text-caption font-normal text-muted">{keyLabel}</code>}
         <VaultText value={task.title} fallback="Untitled ticket" /></span>
       <DeliveryStatus status={task.bucket || 'no_work'} />
     </span></summary>
-    {open && <><TaskDevices chainId={chainId} task={task} /><div data-delivery-actions-slot /></>}
+    {open && <><TaskDevices chainId={chainId} task={task} configuredDirectories={configuredDirectories} /><div data-delivery-actions-slot /></>}
   </details>;
 }
 
-export function ChainDeliveryView({ chainId, keys }: { chainId: string; keys: Map<string, string> }) {
+export function ChainDeliveryView({ chainId, keys, bridges }: {
+  chainId: string;
+  keys: Map<string, string>;
+  bridges?: TaskNameSources['bridges'];
+}) {
   const query = useFetchChainDeliveryQuery({ chainId });
   const [getNext, nextRequest] = useLazyFetchChainDeliveryQuery();
   const [pages, setPages] = useState<ChainDelivery[]>([]);
-  const [showSaved, setShowSaved] = useState(false);
+  const ticketsPanel = useRef<HTMLDivElement>(null);
   const data = query.currentData;
   const cursor = (pages.at(-1) || data)?.next_cursor;
   const rows = refsAcrossPages([...(data?.items || []), ...pages.flatMap((p) => p.items || [])]);
   const refs = rows.flatMap((row) => row.refs || []);
-  const offline = refs.length > 0 && refs.every((ref) => ref.offline);
-  const unsupported = refs.length > 0 && refs.every((ref) => ref.provider === 'jj');
-  const lastKnown = refs.map((ref) => ref.reported_at).sort().at(-1);
-  const destinations = (data?.directories || []).filter((dir) => dir.destination_ref);
+  const offlineRefs = refs.filter((ref) => ref.offline);
+  const offlineDevices = [...new Set(offlineRefs.map((ref) => ref.device || ref.bridge_id))].filter(Boolean);
+  const lastOfflineReport = offlineRefs.map((ref) => ref.reported_at).sort().at(-1);
+  const unsupportedRefs = refs.filter((ref) => ref.provider === 'jj');
+  const unsupportedDevices = [...new Set(unsupportedRefs.map((ref) => ref.device || ref.bridge_id))].filter(Boolean);
+  const directories = data?.directories || [];
+  const destinations = directories.filter((dir) => dir.destination_ref);
+  const configuredDirectories = new Set(destinations.map((dir) => dir.directory_id));
+  const hasMissingDestination = !destinations.length || destinations.length < directories.length;
+  // Reuse bridge names the chain already fetched, including chains without tickets.
+  const deviceLabels = new Map(refs.filter((ref) => ref.device).map((ref) => [ref.bridge_id, ref.device]));
+  for (const bridge of bridges || []) {
+    const id = bridge.bridge_id || bridge.bridgeId || bridge.id;
+    const label = bridge.label || bridge.name || bridge.machine_hostname;
+    if (id && label) deviceLabels.set(id, label);
+  }
   const retry = () => {
     setPages([]);
-    setShowSaved(false);
     void query.refetch();
+  };
+  const openSavedReport = () => {
+    const row = ticketsPanel.current?.querySelector<HTMLDetailsElement>('details[data-offline-record]');
+    if (!row) return;
+    row.open = true;
+    row.querySelector('summary')?.focus();
+    row.scrollIntoView?.({ block: 'nearest' });
   };
 
   return <section aria-label="Delivery" className="grid min-w-0 gap-2.5 p-4">
@@ -209,31 +251,42 @@ export function ChainDeliveryView({ chainId, keys }: { chainId: string; keys: Ma
         <Text as="p" role="caption" tone="muted">Expand a ticket for device details.</Text></div>
       <div data-delivery-actions-slot className="ml-auto" />
     </header>
-    {query.isFetching && !data ? <LoadingDelivery />
-      : query.isError && !data ? <CenterState title="Could not load delivery"><Button size="sm" variant="secondary" onClick={retry}>Retry</Button></CenterState>
-      : unsupported ? <CenterState title="Unsupported repository">
-        <DeliveryStatus status="unknown" />
-        <Text role="caption" tone="muted">Delivery tracking is unavailable for jj repositories.</Text>
-      </CenterState>
-      : !destinations.length && !refs.length ? <CenterState title="No destination set">
-        <Text role="caption" tone="muted">Set a destination ref for this chain to track where work lands.</Text>
-      </CenterState>
-      : offline && !showSaved ? <CenterState title="Bridge offline">
-        <DeliveryStatus status="unknown" />
-        <Text role="caption" tone="muted">Unavailable · as of <DeliveryTime value={lastKnown} /></Text>
-        <div className="flex gap-1.5"><Button size="sm" variant="secondary" disabled={query.isFetching} onClick={retry}>Retry</Button>
-          <Button size="sm" variant="secondary" onClick={() => setShowSaved(true)}>View saved report</Button></div>
-      </CenterState>
-      : !rows.length ? <CenterState title="No delivery data"><Text role="caption" tone="muted">No tickets have been reported.</Text></CenterState>
-      : <div className="delivery-panel">{rows.map((task) => <ChainDeliveryRow key={task.task_id} chainId={chainId} task={task} keyLabel={keyFor(keys, task.task_id)} />)}
-        {destinations.length > 0 && !offline && <OrphanWorktrees chainId={chainId} directories={destinations} />}
-      </div>}
-    {cursor && (showSaved || !offline) && <div className="flex flex-wrap items-center gap-2">
-      <Button size="sm" variant="secondary" disabled={nextRequest.isFetching} onClick={() => {
-        void getNext({ chainId, cursor }).unwrap().then((next) => setPages((cur) => [...cur, next]), () => {});
-      }}>{nextRequest.isError ? 'Retry next page' : 'More tickets'}</Button>
-      {nextRequest.isError && <Text role="caption" tone="danger">Could not load the next page.</Text>}
-    </div>}
+    {!data ? query.isError
+      ? <CenterState title="Could not load delivery"><Button size="sm" variant="secondary" onClick={retry}>Retry</Button></CenterState>
+      : <LoadingDelivery />
+      : <>
+        {hasMissingDestination && <CenterState title="No destination set">
+          <Text role="caption" tone="muted">{destinations.length
+            ? 'Some directories have no destination. Their saved reports are historical.'
+            : 'Set a destination ref for this chain to track where work lands.'}</Text>
+        </CenterState>}
+        {unsupportedRefs.length > 0 && unsupportedRefs.length === refs.length && <CenterState title="Unsupported repository">
+          <DeliveryStatus status="unknown" />
+          <Text role="caption" tone="muted">Delivery tracking is unavailable for jj repositories{unsupportedDevices.length > 0 && ` on ${unsupportedDevices.join(', ')}`}. Saved ticket reports remain available below.</Text>
+        </CenterState>}
+        {offlineRefs.length > 0 && offlineRefs.length === refs.length && <CenterState title="Bridge offline">
+          <DeliveryStatus status="unknown" />
+          <Text role="caption" tone="muted">Unavailable{offlineDevices.length > 0 && ` on ${offlineDevices.join(', ')}`}
+            {lastOfflineReport && <> · Latest saved report <DeliveryTime value={lastOfflineReport} /></>}</Text>
+          <div className="flex gap-1.5"><Button size="sm" variant="secondary"
+            disabled={query.isFetching || nextRequest.isFetching} onClick={retry}>Retry</Button>
+            <Button size="sm" variant="secondary" onClick={openSavedReport}>View saved report</Button></div>
+        </CenterState>}
+        {!rows.length && destinations.length > 0 && <CenterState title="No delivery data">
+          <Text role="caption" tone="muted">No tickets have been reported.</Text>
+        </CenterState>}
+        {(rows.length > 0 || destinations.length > 0) && <div ref={ticketsPanel} className="delivery-panel">
+          {rows.map((task) => <ChainDeliveryRow key={task.task_id} chainId={chainId} task={task}
+            keyLabel={keyFor(keys, task.task_id)} configuredDirectories={configuredDirectories} />)}
+          {destinations.length > 0 && <OrphanWorktrees chainId={chainId} directories={destinations} deviceLabels={deviceLabels} />}
+        </div>}
+        {cursor && <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" disabled={nextRequest.isFetching || query.isFetching} onClick={() => {
+            void getNext({ chainId, cursor }).unwrap().then((next) => setPages((cur) => [...cur, next]), () => {});
+          }}>{nextRequest.isError ? 'Retry next page' : 'More tickets'}</Button>
+          {nextRequest.isError && <Text role="caption" tone="danger">Could not load the next page.</Text>}
+        </div>}
+      </>}
   </section>;
 }
 
