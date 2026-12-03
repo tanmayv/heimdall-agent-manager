@@ -9,6 +9,7 @@ import { decryptChainRecord, decryptChainList, decryptChainMembers } from '../..
 import { decryptTaskRecord, decryptTaskList, decryptTaskComments } from '../../utils/vaultTasks';
 import { taskCreateBridgeFields, taskPatchBridgeFields } from '../../utils/taskBridgePin';
 import { publishErrorMessage } from '../../utils/taskBrief';
+import { deliveryDetailsPath, deliveryPagePath, type DeliveryDetails, type DeliveryDetailsRequest, type ChainDelivery, type DeliveryOverview, type DeliveryRollup, type TaskDelivery } from '../workDelivery';
 import { taskCancelBody } from '../taskCancel';
 import type { TaskBriefWire, TaskLeaseWire, TaskListSummaryWire, TaskWire } from '../taskWire';
 
@@ -401,6 +402,7 @@ export function normalizeTaskChainDetail(data: any) {
     kind: data.kind || 'team_work',
     coordinatorAgentInstanceId: data.coordinator_agent_instance_id || '',
     defaultReviewerRefs: data.default_reviewer_refs || [],
+    workDelivery: data.work_delivery as DeliveryOverview | undefined,
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
     members: (data.members || []).map((m: any) => ({
       chainId: m.chain_id,
@@ -440,6 +442,7 @@ export type ChainListItem = {
   coordinatorAgentInstanceId: string;
   coordinatorName?: string;
   taskCountsByState?: Partial<Record<string, number>>;
+  deliveryRollup?: DeliveryRollup | null;
   projectId: string;
   projectName: string;
   taskCount: number;
@@ -468,6 +471,7 @@ function normalizeChainListItem(c: any): ChainListItem {
     coordinatorAgentInstanceId: String(c?.coordinator_agent_instance_id ?? c?.coordinatorAgentInstanceId ?? ''),
     coordinatorName: String(c?.coordinator_name ?? ''),
     taskCountsByState: c?.task_counts_by_state,
+    deliveryRollup: c?.delivery_rollup,
     projectId: String(c?.project_id ?? c?.projectId ?? ''),
     projectName: String(c?.project_name ?? c?.projectName ?? ''),
     taskCount: Number(c?.task_count ?? c?.taskCount ?? 0),
@@ -587,7 +591,7 @@ export const tasksApi = heimdallApi.injectEndpoints({
     fetchHomeTaskChains: build.query<{ chains: ChainListItem[] }, void>({
       queryFn: async (_arg, api) => {
         try {
-          const raw = await cookieJsonFetch('/task-chains?flat=1', { signal: api.signal });
+          const raw = await cookieJsonFetch('/task-chains?flat=1&delivery_rollup=1', { signal: api.signal });
           const data = unwrapData(raw);
           const arr = Array.isArray(data) ? data : data?.chains;
           if (!Array.isArray(arr) || arr.some((c) => !c || typeof c !== 'object'
@@ -759,6 +763,41 @@ export const tasksApi = heimdallApi.injectEndpoints({
         }
       },
       providesTags: (_result, _error, { chainId }) => [{ type: 'Chain', id: chainId }],
+    }),
+    fetchChainDelivery: build.query<ChainDelivery, { chainId: string; cursor?: string }>({
+      queryFn: async ({ chainId, cursor }, { signal }) => {
+        try {
+          const data = unwrapData(await cookieJsonFetch(deliveryPagePath('task-chains', chainId, cursor), { signal }));
+          if (!data || (data.items != null && !Array.isArray(data.items))) throw new Error('Invalid chain delivery response');
+          return { data };
+        } catch {
+          return { error: { status: 'CUSTOM_ERROR', error: 'Could not load delivery' } };
+        }
+      },
+    }),
+    fetchDeliveryDetails: build.query<DeliveryDetails, DeliveryDetailsRequest>({
+      queryFn: async (args, { signal }) => {
+        try {
+          const data = unwrapData(await cookieJsonFetch(deliveryDetailsPath(args), { signal }));
+          if (data?.status === 'unavailable') return { data };
+          if (!data || (data.refs != null && !Array.isArray(data.refs))
+            || (data.orphans != null && !Array.isArray(data.orphans))) throw new Error('Invalid delivery details');
+          return { data };
+        } catch {
+          return { data: { status: 'unavailable' } };
+        }
+      },
+    }),
+    fetchTaskDelivery: build.query<TaskDelivery, { taskId: string; cursor?: string }>({
+      queryFn: async ({ taskId, cursor }, { signal }) => {
+        try {
+          const data = unwrapData(await cookieJsonFetch(deliveryPagePath('tasks', taskId, cursor), { signal }));
+          if (data?.task?.task_id !== taskId) throw new Error('Invalid ticket delivery response');
+          return { data };
+        } catch {
+          return { error: { status: 'CUSTOM_ERROR', error: 'Could not load ticket delivery' } };
+        }
+      },
     }),
     fetchTaskSummaries: build.query<{ tasks: TaskWire[] }, { chainId: string }>({
       queryFn: async ({ chainId }, api) => {
@@ -1808,6 +1847,11 @@ export const {
   useLazyFetchTaskChainProjectPageQuery,
   useListTaskChainsQuery,
   useFetchTaskChainSummaryQuery,
+  useFetchChainDeliveryQuery,
+  useLazyFetchChainDeliveryQuery,
+  useFetchTaskDeliveryQuery,
+  useFetchDeliveryDetailsQuery,
+  useLazyFetchTaskDeliveryQuery,
   useFetchTaskSummariesQuery,
   useFetchTaskChainConversationQuery,
   useLazyFetchTaskChainConversationQuery,

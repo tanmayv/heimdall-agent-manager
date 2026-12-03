@@ -153,6 +153,7 @@ Task_Chain_Wire :: struct {
 }
 
 Chain_List_Item_Wire :: struct {
+	delivery_rollup: Maybe(domain.Work_Rollup) `json:"delivery_rollup,omitempty"`,
 	chain_id:                      string `json:"chain_id"`,
 	title:                         string `json:"title"`,
 	status:                        string `json:"status"`,
@@ -366,6 +367,7 @@ Task_Summary_Wire :: struct {
 }
 
 Task_Chain_Detail_Response_Wire :: struct {
+	work_delivery: Maybe(domain.Work_Chain_Overview) `json:"work_delivery,omitempty"`,
 	coordinator_conversation_url: string `json:"coordinator_conversation_url,omitempty"`,
 	chain_id:                      string                      `json:"chain_id"`,
 	title:                         string                      `json:"title"`,
@@ -923,6 +925,14 @@ list_task_chains_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		wires := make([]Chain_List_Item_Wire, len(items), context.temp_allocator)
 		for it, i in items {
 			wires[i] = make_chain_list_item_wire(it)
+		}
+		if query_bool(req.query,"delivery_rollup",false) && h.work_delivery != nil && h.work_delivery.reads != nil && h.work_delivery.reads.home_rollups != nil {
+			repo := h.work_delivery.reads
+			rollups, read_err := repo.home_rollups(repo.ctx,auth_ctx.user_id)
+			if read_err.code != .None do return respond_error(read_err,req.request_id)
+			for &wire in wires {
+				if rollup, found := rollups[wire.chain_id]; found do wire.delivery_rollup = rollup
+			}
 		}
 		data, _ := json.marshal(wires, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 		return respond_success(string(data), req.request_id, auth_ctx_server_time(req))
@@ -1611,6 +1621,12 @@ task_chain_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		read = &batch
 	}
 	resp_wire := make_chain_detail_response_wire(h, chain, read, dirs)
+	if query_value(req.query,"view") == "summary" && h.work_delivery != nil && h.work_delivery.reads != nil && h.work_delivery.reads.chain_overview != nil {
+		repo := h.work_delivery.reads
+		overview, read_err := repo.chain_overview(repo.ctx,auth_ctx.user_id,chain_id)
+		if read_err.code != .None do return respond_error(read_err,req.request_id)
+		resp_wire.work_delivery = overview
+	}
 	data, _ := json.marshal(resp_wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	return respond_success(string(data), req.request_id, auth_ctx_server_time(req))
 }

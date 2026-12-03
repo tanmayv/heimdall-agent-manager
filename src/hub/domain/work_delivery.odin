@@ -56,6 +56,11 @@ Work_Read_Directory :: struct {
 	clone_id: i64,
 }
 
+Work_Chain_Overview :: struct {
+	rollup: Maybe(Work_Rollup),
+	directories: []Work_Read_Directory,
+}
+
 Work_Read_Task :: struct {
 	task_id, title, state, bucket, created_at, workflow_run_id: string,
 	refs: []Work_Read_Ref,

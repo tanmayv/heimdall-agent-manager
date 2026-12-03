@@ -1192,3 +1192,26 @@ test_wd_same_second_claim_releases_keep_both_heads_and_deduplicate_replay :: pro
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(DISTINCT head_sha) FROM task_work_checkpoints WHERE recorded_at=123000"),i64(2))
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints WHERE release_id='lease_second' AND head_sha='" + WD_HEAD_B + "'"),i64(1))
 }
+
+test_wd_overview_projections_seek_owner_and_rollup :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	report:=wd_sample([]domain.Work_Observation{wd_work()})
+	report.origin_tip=domain.Work_Origin_Tip{sha=WD_HEAD_B,fetched_at="2026-12-03T17:00:00Z"}
+	wd_apply_ok(t,&f,report)
+	wd_explain(t,&f,WD_HOME_ROLLUPS,"SEARCH r USING PRIMARY KEY")
+	wd_explain(t,&f,WD_CHAIN_OVERVIEW,"SEARCH r USING PRIMARY KEY")
+	rows,err:=wd_home_rollups(&f.conn,"alice")
+	testing.expect_value(t,err.code,domain.Error_Code.None)
+	testing.expect_value(t,len(rows),1)
+	testing.expect_value(t,rows["chain_a"].pending_tasks,1)
+	overview,read_err:=wd_chain_overview(&f.conn,"alice","chain_a")
+	testing.expect_value(t,read_err.code,domain.Error_Code.None)
+	if !testing.expect_value(t,len(overview.directories),2) do return
+	testing.expect_value(t,overview.directories[0].destination_ref,"origin/main")
+	testing.expect_value(t,overview.directories[0].origin_sha,WD_HEAD_B)
+	testing.expect_value(t,overview.directories[1].origin_sha,"")
+	_,foreign_err:=wd_chain_overview(&f.conn,"alice","chain_z")
+	testing.expect_value(t,foreign_err.code,domain.Error_Code.Not_Found)
+}

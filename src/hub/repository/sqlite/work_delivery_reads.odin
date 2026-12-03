@@ -10,6 +10,65 @@ FROM task_chains ch LEFT JOIN chain_work_rollup r ON r.chain_id=ch.chain_id AND 
 WHERE ch.chain_id=?2 AND ch.owner_user_id=?1
 `
 
+WD_HOME_ROLLUPS :: `
+SELECT r.chain_id,r.pending_tasks,r.needs_integration,r.unknown,r.landed
+FROM task_chains ch JOIN chain_work_rollup r ON r.chain_id=ch.chain_id AND r.owner_user_id=ch.owner_user_id
+WHERE ch.owner_user_id=?1
+`
+
+// Start from the indexed owner-scoped chain even when it has no destinations.
+WD_CHAIN_OVERVIEW :: `
+SELECT r.chain_id,r.pending_tasks,r.needs_integration,r.unknown,r.landed,
+       d.directory_id,d.destination_ref,tip.sha,
+       strftime('%Y-%m-%dT%H:%M:%SZ',tip.fetched_at/1000,'unixepoch'),c.clone_id
+FROM task_chains ch
+LEFT JOIN chain_work_rollup r ON r.chain_id=ch.chain_id AND r.owner_user_id=ch.owner_user_id
+LEFT JOIN task_chain_directories d ON d.chain_id=ch.chain_id AND d.owner_user_id=ch.owner_user_id
+LEFT JOIN vcs_clones c ON c.bridge_id=d.bridge_id AND c.path=d.path
+LEFT JOIN vcs_repos repo ON repo.repo_id=c.repo_id AND repo.owner_user_id=ch.owner_user_id
+LEFT JOIN vcs_origin_tips tip ON tip.repo_id=repo.repo_id AND tip.destination_ref=d.destination_ref
+WHERE ch.owner_user_id=?1 AND ch.chain_id=?2
+ORDER BY d.directory_id
+`
+
+wd_home_rollups :: proc(ctx: rawptr, owner: string) -> (map[string]domain.Work_Rollup, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, err := wd_prepare((^Conn)(ctx),WD_HOME_ROLLUPS,{owner})
+	if err.code != .None do return nil,err
+	defer sqlite3_finalize(stmt)
+	rows := make(map[string]domain.Work_Rollup,context.temp_allocator)
+	rc := sqlite3_step(stmt)
+	for ; rc == SQLITE_ROW; rc = sqlite3_step(stmt) {
+		rows[wd_column(stmt,0)] = wd_read_rollup(stmt,1)
+	}
+	if rc != SQLITE_DONE do return nil,wd_error("could not read Home work rollups")
+	return rows,{}
+}
+
+wd_chain_overview :: proc(ctx: rawptr, owner, chain: string) -> (value: domain.Work_Chain_Overview, err: domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, read_err := wd_prepare((^Conn)(ctx),WD_CHAIN_OVERVIEW,{owner,chain})
+	if read_err.code != .None do return {},read_err
+	defer sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {},wd_missing()
+	dirs := make([dynamic]domain.Work_Read_Directory,context.temp_allocator)
+	if rc == SQLITE_ROW && wd_column(stmt,0) != "" do value.rollup = wd_read_rollup(stmt,1)
+	for ; rc == SQLITE_ROW; rc = sqlite3_step(stmt) {
+		id := wd_column(stmt,5)
+		if id == "" do continue
+		append(&dirs, domain.Work_Read_Directory{
+			directory_id=id, destination_ref=wd_column(stmt,6), origin_sha=wd_column(stmt,7),
+			fetched_at=wd_column(stmt,8), clone_id=sqlite3_column_int64(stmt,9),
+		})
+	}
+	if rc != SQLITE_DONE do return {},wd_error("could not read work delivery overview")
+	value.directories = dirs[:]
+	return
+}
+
 WD_TASK_STATE :: `
 SELECT t.task_id,t.title,t.state,s.bucket,t.created_at,t.workflow_run_id
 FROM tasks t LEFT JOIN task_work_state s ON s.task_id=t.task_id AND s.owner_user_id=t.owner_user_id

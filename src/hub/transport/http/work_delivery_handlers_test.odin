@@ -66,6 +66,16 @@ test_wd_http_report_registration_and_owner_read_round_trip :: proc(t: ^testing.T
 	tickets := list_tasks_handler(&f.th,read)
 	xc_expect(t,tickets,200)
 	testing.expect(t,strings.contains(tickets.body,`"delivery_bucket":"unpushed"`))
+	home := query_for_wd(wire_cookie_request(f,"GET","/api/v1/task-chains",""),"flat=1&delivery_rollup=1")
+	home_list := list_task_chains_handler(&f.th,home)
+	xc_expect(t,home_list,200)
+	testing.expect(t,strings.contains(home_list.body,`"pending_tasks":1`),home_list.body)
+	legacy := list_task_chains_handler(&f.th,query_for_wd(home,"flat=1"))
+	testing.expect(t,!strings.contains(legacy.body,`"delivery_rollup"`),legacy.body)
+	overview := task_chain_detail_handler(&f.th,query_for_wd(wire_cookie_request(f,"GET",chain_base,""),"view=summary"))
+	xc_expect(t,overview,200)
+	testing.expect(t,strings.contains(overview.body,`"work_delivery"`),overview.body)
+	testing.expect(t,strings.contains(overview.body,`"fetched_at":"2026-12-03T17:00:00Z"`),overview.body)
 }
 
 query_for_wd :: proc(req: Request, query: string) -> Request {
@@ -203,4 +213,40 @@ test_wd_http_created_ref_requires_the_bridge_and_keeps_provenance :: proc(t: ^te
 	testing.expect(t,strings.contains(read.body,`"base_source":"origin_fetched"`),read.body)
 	xc_expect(t,work_delivery_register_handler(&f.th,xc_native(c,"POST","/api/v1/tasks/task_wd/branch/register",
 		`{"directory_id":"dir_wd","branch":"untrusted","base_source":"origin_fetched"}`)),400)
+}
+
+// Count actual SQLite statements through the Home HTTP handler, so per-row
+// queries hidden inside either the list or the enrichment also fail this test.
+@(test)
+test_wd_http_home_projection_adds_one_statement_at_two_scales :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	fixture:=xc_setup(t)
+	defer xc_close(fixture)
+	f:=fixture.wire
+	fixture.repos.work_delivery=sqlite.new_work_delivery_repository(&f.conn)
+	svc:=work_delivery.Service{uow_factory=&fixture.uow,reads=&fixture.repos.work_delivery}
+	f.th.work_delivery=&svc
+	req:=wire_cookie_request(f,"GET","/api/v1/task-chains","")
+	first_count:=0
+	for scale in ([2]int{10,1000}) {
+		sql:=fmt.tprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d)
+		 INSERT OR IGNORE INTO task_chains(chain_id,owner_user_id,title,status,created_at,updated_at)
+		 SELECT printf('chain_wd_%%04d',i),'%s','Home card','active','','' FROM n;
+		 INSERT OR IGNORE INTO chain_work_rollup(chain_id,owner_user_id,pending_tasks,updated_at)
+		 SELECT chain_id,owner_user_id,1,100 FROM task_chains WHERE chain_id GLOB 'chain_wd_*';`,scale-1,f.owner)
+		if !testing.expect(t,sqlite.exec(&f.conn,sql)) do return
+		baseline, augmented: Webhook_Query_Count
+		event_webhook_trace_v2(f.conn.db,1,event_webhook_query_trace,&baseline)
+		old:=list_task_chains_handler(&f.th,query_for_wd(req,"flat=1"))
+		event_webhook_trace_v2(f.conn.db,0,nil,nil)
+		event_webhook_trace_v2(f.conn.db,1,event_webhook_query_trace,&augmented)
+		next:=list_task_chains_handler(&f.th,query_for_wd(req,"flat=1&delivery_rollup=1"))
+		event_webhook_trace_v2(f.conn.db,0,nil,nil)
+		xc_expect(t,old,200)
+		xc_expect(t,next,200)
+		testing.expect(t,baseline.total>0)
+		testing.expect_value(t,augmented.total,baseline.total+1)
+		if first_count==0 do first_count=augmented.total
+		testing.expect_value(t,augmented.total,first_count)
+	}
 }

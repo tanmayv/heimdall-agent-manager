@@ -10,6 +10,7 @@ new_work_delivery_repository :: proc(conn: ^Conn) -> iface.Work_Delivery_Reposit
 	return {ctx=conn, report=wd_report, register=wd_register, inventory=wd_inventory,
 		find_worktree=wd_find_worktree, checkpoint=wd_checkpoint,
 		chain_delivery=wd_chain_delivery, task_delivery=wd_task_delivery,
+		home_rollups=wd_home_rollups, chain_overview=wd_chain_overview,
 		pending_chains=wd_pending_chains,pending_tasks=wd_pending_tasks,groups=wd_groups,group_page=wd_group_page}
 }
 

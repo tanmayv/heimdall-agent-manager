@@ -6,6 +6,8 @@ Work_Delivery_Repository :: struct {
 	ctx: rawptr,
 	report: proc(ctx: rawptr, owner, bridge: string, report: domain.Work_Report, fetched_at: i64) -> domain.Domain_Error,
 	chain_delivery: proc(ctx: rawptr, owner, chain: string, page: domain.Work_Page_Request) -> (domain.Work_Chain_Delivery, domain.Work_Page, domain.Domain_Error),
+	home_rollups: proc(ctx: rawptr, owner: string) -> (map[string]domain.Work_Rollup, domain.Domain_Error),
+	chain_overview: proc(ctx: rawptr, owner, chain: string) -> (domain.Work_Chain_Overview, domain.Domain_Error),
 	task_delivery: proc(ctx: rawptr, owner, task: string, page: domain.Work_Page_Request) -> (domain.Work_Task_Delivery, domain.Work_Page, domain.Domain_Error),
 	pending_chains: proc(ctx: rawptr, owner: string, page: domain.Work_Page_Request) -> ([]domain.Work_Pending_Chain, domain.Work_Page, domain.Domain_Error),
 	pending_tasks: proc(ctx: rawptr, owner, chain: string, page: domain.Work_Page_Request) -> ([]domain.Work_Read_Task, domain.Work_Page, domain.Domain_Error),
