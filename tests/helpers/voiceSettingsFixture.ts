@@ -52,6 +52,7 @@ export function voiceSettingsFixture({
   let next = 0;
   let revision = 0;
   let secretFailure = false;
+  let secretReceipt: Promise<void> | undefined;
   let testFailure = false;
   type WireRequest = { path: string; method: string; body: string };
   const requests: WireRequest[] = [];
@@ -116,6 +117,9 @@ export function voiceSettingsFixture({
     const pending = Boolean(existing.secret_version && existing.secret_bridge_id !== voiceFixtureBridge);
     if (action === 'target') return reply({ bridge_id: voiceFixtureBridge, reseal_required: pending, connection_revision: existing.connection_revision });
     if (action === 'secrets') {
+      const receipt = secretReceipt;
+      secretReceipt = undefined;
+      if (receipt) await receipt;
       if (payload.connection_revision !== existing.connection_revision) return error('Voice connection changed', 409);
       if (secretFailure) { secretFailure = false; return error('Fixture bridge is locked', 409); }
       const updated = { ...existing, secret_version: payload.version, secret_bridge_id: payload.bridge_id };
@@ -143,5 +147,5 @@ export function voiceSettingsFixture({
     }
     return reply(existing);
   };
-  return { fetchMock, requests, whenRequest, failNextSecret: () => { secretFailure = true; }, failNextTest: () => { testFailure = true; } };
+  return { fetchMock, requests, whenRequest, pauseNextSecretUntil: (receipt: Promise<void>) => { secretReceipt = receipt; }, failNextSecret: () => { secretFailure = true; }, failNextTest: () => { testFailure = true; } };
 }

@@ -144,7 +144,11 @@ export function SettingsModal({
     previousSurfaceFocus.current = focusKey;
   }, [activeTab, open, surfaceHeading?.focusKey]);
 
-  const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+  const dismissVoiceEditor = useRef<(() => boolean) | null>(null);
+  const close = useCallback(() => {
+    if (dismissVoiceEditor.current?.() === false) return;
+    onOpenChange(false);
+  }, [onOpenChange]);
   useDialogA11y(open, close, panelRef);
 
   // Fetch experiments to gate LSP
@@ -211,6 +215,7 @@ export function SettingsModal({
 
   const sharedSurfaceTab = ['models', 'bridges', 'voice'].includes(normalizeSettingsTab(activeTab));
   const selectCategory = (id: string) => {
+    if (normalizeSettingsTab(id) !== 'voice' && dismissVoiceEditor.current?.() === false) return;
     setActiveTab(id);
     setMobileSection(id);
     if (normalizeSettingsTab(id) === 'models') window.location.hash = '#/settings/providers';
@@ -237,7 +242,7 @@ export function SettingsModal({
       case 'providers':
         return <ProvidersPanel onHeadingChange={setProviderHeading} />;
       case 'voice':
-        return <VoiceSettings />;
+        return <VoiceSettings dismissEditorRef={dismissVoiceEditor} />;
       case 'bridges':
         return <BridgesPanel onHeadingChange={setBridgeHeading} />;
       case 'updates':
@@ -374,6 +379,7 @@ export function SettingsModal({
             {/* Header: title, description, and Close button (X) */}
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 px-4 md:flex md:px-8 pt-4 md:pt-7 pb-4 shrink-0">
               {sharedSurfaceTab ? <button type="button" data-debug-id={headingTab === 'voice' ? 'voice-settings-back' : 'providers-settings-back'} onClick={() => {
+                if (dismissVoiceEditor.current?.() === false) return;
                 setMobileSection(null);
                 // Leaving the mobile Voice detail must unmount an active microphone test.
                 if (headingTab === 'voice') setActiveTab(normalizeSettingsTab());

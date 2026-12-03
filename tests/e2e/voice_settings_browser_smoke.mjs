@@ -45,6 +45,15 @@ try {
     }).map(control => control.dataset.debugId || control.tagName);
     return bounds.width <= clientWidth && panel.scrollWidth <= panel.clientWidth + 1 && overflow.length === 0;
   });
+  async function respondToDiscard(page, confirm, action) {
+    const warning = page.waitForEvent('dialog').then(async dialog => {
+      const message = dialog.message();
+      if (confirm) await dialog.accept();
+      else await dialog.dismiss();
+      assert.match(message, /Discard unsaved voice provider changes/);
+    });
+    await Promise.all([warning, action()]);
+  }
   const captureSettings = async (page, label) => {
     const capture = async (section, suffix, block = 'start') => {
       await byId(page, section).evaluate((target, block) => target.scrollIntoView({ block }), block);
@@ -53,14 +62,15 @@ try {
     };
     await capture('voice-providers', 'providers');
     await byId(page, 'voice-profile-timing-summary').click();
-    await capture('voice-profile-interrupt', 'call-behavior', 'center');
+    await capture('voice-profile-vad-threshold', 'call-behavior', 'center');
     await byId(page, 'voice-profile-timing-summary').click();
     await capture('voice-test-panel', 'tests');
     await byId(page, 'voice-provider-add').click();
     await byId(page, 'voice-provider-kind').selectOption('tts');
     await byId(page, 'voice-provider-protocol').selectOption('elevenlabs-stream-input');
     await capture('voice-provider-protocol', 'elevenlabs', 'center');
-    await byId(page, 'voice-provider-editor-close').click();
+    await respondToDiscard(page, true, () => byId(page, 'voice-provider-editor-close').click());
+    await byId(page, 'voice-provider-editor').waitFor({ state: 'detached' });
   };
   const wide = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await locally(wide);
@@ -120,7 +130,11 @@ try {
   await byId(page, 'voice-location-url').scrollIntoViewIfNeeded();
   const checkPhoneWidth = () => assertFits(page);
   assert.ok(await checkPhoneWidth(), 'voice settings and editor fit a 390px viewport');
-  await byId(page, 'voice-provider-editor-close').click();
+  await byId(page, 'voice-provider-name').fill('Unsubmitted mobile draft');
+  await respondToDiscard(page, false, () => byId(page, 'voice-settings-back').click());
+  assert.equal(await byId(page, 'voice-provider-name').inputValue(), 'Unsubmitted mobile draft');
+  await respondToDiscard(page, true, () => byId(page, 'voice-provider-editor-close').click());
+  await byId(page, 'voice-provider-editor').waitFor({ state: 'detached' });
 
   // Capture a full bounded WAV with Chromium’s fake mic. Never use a real mic or engine.
   await byId(page, 'voice-test-record').click();
