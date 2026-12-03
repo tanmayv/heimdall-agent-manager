@@ -82,7 +82,6 @@ export interface CallEnvironment {
   send(target: CallTarget, text: string, voice: VoiceInput, signal: AbortSignal): Promise<string>;
   cancel(agentId: string, expected?: TurnHandle): Promise<unknown>;
   decrypt(sealed: string): Promise<string>;
-  resolveTarget(focus: CallFocus): Promise<CallTarget | undefined>;
   speakStatus(text: string, language: string | undefined, events: StatusSpeechEvents): () => void;
 }
 const PRE_ROLL = 10; // 10 Silero v5 frames at 32ms, inclusive of the onset frame.
@@ -329,8 +328,20 @@ export class CallManager {
 
   async start(target: CallTarget, profile: VoiceProfile, choice?: 'move' | 'replace') {
     const conflict = this.state.conflict;
-    if (!this.foreground || this.run && !choice) return;
+    if (!this.foreground) return;
+    if (this.run && !choice) {
+      if (this.run.focus && this.run.target.agentId !== target.agentId) {
+        this.update({ conflict: { target, focus: this.run.focus }, error: undefined });
+      }
+      return;
+    }
     if (choice && !conflict) return;
+    // Moving the local call must preserve muted delivery. A call claimed
+    // from another device has no local mute setting to carry forward.
+    const localFocus = this.run?.focus;
+    const muted = choice === 'move' && !!conflict && !!localFocus &&
+      localFocus.session_id === conflict.focus.session_id && localFocus.epoch === conflict.focus.epoch &&
+      !!this.state.active?.muted;
     this.statusCancel?.();
     this.update({ conflict: undefined, error: undefined });
     if (this.run) this.dispose(this.run, false);
@@ -344,21 +355,14 @@ export class CallManager {
       this.update({ error: { target, text: 'Audio playback is unavailable in this browser.' } });
       return;
     }
-    r = { target, playback, abort: new AbortController(), ready: false, muted: false, muteRevision: 0, statusQueue: [], ttsUnavailable: false,
+    r = { target, playback, abort: new AbortController(), ready: false, muted, muteRevision: 0, statusQueue: [], ttsUnavailable: false,
       wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
       sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
       opus: false, profile, posting: new Map(), observed: new Map(), recentOutput: [], outputSeq: 0 };
     this.run = r;
-    this.update({ active: { target, since: Date.now(), state: 'waking', muted: false, caption: '', analyser: playback.analyser } });
+    this.update({ active: { target, since: Date.now(), state: 'waking', muted, caption: '', analyser: playback.analyser } });
     this.keepAwake(r);
     try {
-      if (choice === 'move' && conflict && target.agentId !== conflict.focus.agent_instance_id) {
-        const resolved = await this.env.resolveTarget(conflict.focus);
-        if (!resolved) throw new Error('The active call’s conversation is unavailable.');
-        if (!this.isCurrent(r)) return;
-        target = r.target = resolved;
-        this.view(r, { target });
-      }
       // A redial must not race a preceding Hang up, including one whose
       // focus selection is still in flight.
       if (this.releasePending) await this.releasePending;
@@ -372,9 +376,14 @@ export class CallManager {
         this.update({ conflict: { target, focus: result.focus } });
         return;
       }
+      r.focus = result.focus;
+      // Never start listening if the server selected a different agent
+      // from the conversation that will receive the transcript.
+      if (r.focus.agent_instance_id !== target.agentId) {
+        throw new Error('The call did not switch to ' + target.name + '.');
+      }
       r.opus = await opus;
       if (!this.isCurrent(r)) return;
-      r.focus = result.focus;
       await this.attach(r);
     } catch (error) {
       this.error(r, error instanceof Error ? error.message : 'Could not start the call.');

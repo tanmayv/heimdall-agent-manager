@@ -266,7 +266,7 @@ voice_relay_test_work :: proc(raw: rawptr) {
 }
 
 @(test)
-voice_http_relay_revokes_old_device_and_closes_both_directions :: proc(t: ^testing.T) {
+voice_http_relay_revokes_previous_epoch_when_moved_to_another_agent :: proc(t: ^testing.T) {
 	browser, b_ok := voice_relay_test_pair(t)
 	if !b_ok do return
 	defer net.close(browser.client)
@@ -288,7 +288,7 @@ voice_http_relay_revokes_old_device_and_closes_both_directions :: proc(t: ^testi
 	defer voice_handlers_destroy(&h)
 
 	now := time.now()
-	desired := voice.Call{id = "call", owner = "user", agent_instance_id = "agent", device_id = "desktop"}
+	desired := voice.Call{id = "call", owner = "user", agent_instance_id = "atlas", conversation_id = "chat_atlas", device_id = "desktop"}
 	row, _ := voice.call_select(&h.live.calls, desired, {}, now)
 	attached, attached_ok := voice.call_attach(&h.live.calls, row.owner, row.id, row.device_id, row.epoch, now)
 	if !testing.expect(t, attached_ok) do return
@@ -316,7 +316,7 @@ voice_http_relay_revokes_old_device_and_closes_both_directions :: proc(t: ^testi
 	codec, got_codec, _ := bridge_ws_read_frame(&client, time.Second)
 	defer delete(codec)
 	testing.expect(t, got_codec && strings.contains(codec, `"codec":"pcm16"`), codec)
-	desired.device_id = "phone"
+	desired.agent_instance_id, desired.conversation_id, desired.device_id = "scout", "chat_scout", "phone"
 	moved, result := voice.call_select(&h.live.calls, desired, {.Move, row.id, row.epoch}, time.now())
 	testing.expect_value(t, result, voice.Call_Result.OK)
 
@@ -327,8 +327,10 @@ voice_http_relay_revokes_old_device_and_closes_both_directions :: proc(t: ^testi
 	defer delete(closing)
 	testing.expect(t, got_close && strings.contains(closing, `"type":"voice_close"`), closing)
 	thread.join(worker)
-	_, accepts_phone := voice.call_attach(&h.live.calls, row.owner, row.id, moved.device_id, moved.epoch, time.now())
-	testing.expect(t, accepts_phone)
+	next, accepts_phone := voice.call_attach(&h.live.calls, row.owner, row.id, moved.device_id, moved.epoch, time.now())
+	if !testing.expect(t, accepts_phone) do return
+	testing.expect_value(t, next.agent_instance_id, "scout")
+	testing.expect_value(t, next.conversation_id, "chat_scout")
 }
 
 @(test)

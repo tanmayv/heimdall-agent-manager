@@ -40,6 +40,39 @@ voice_call_move_revokes_before_new_device_can_attach :: proc(t: ^testing.T) {
 }
 
 @(test)
+voice_call_move_retargets_same_device_and_fences_old_attachment :: proc(t: ^testing.T) {
+	r: Call_Registry
+	call_registry_init(&r)
+	defer call_registry_destroy(&r)
+	now := time.time_add(time.Time{}, 1000*time.Second)
+	desired := Call{id = "call", owner = "user", agent_instance_id = "atlas", conversation_id = "chat_atlas", device_id = "desktop"}
+	first, _ := call_select(&r, desired, {}, now)
+	old, ok := call_attach(&r, first.owner, first.id, first.device_id, first.epoch, now)
+	if !testing.expect(t, ok) do return
+	testing.expect(t, call_event(&r, old, .Speech_Start, now))
+
+	desired.agent_instance_id, desired.conversation_id = "scout", "chat_scout"
+	moved, result := call_select(&r, desired, {.Move, first.id, first.epoch}, now)
+	if !testing.expect_value(t, result, Call_Result.OK) do return
+	testing.expect_value(t, moved.id, first.id)
+	testing.expect_value(t, moved.epoch, first.epoch+1)
+	testing.expect(t, !call_event(&r, old, .Audio, now))
+	testing.expect(t, !call_event(&r, old, .TTS, now))
+	_, premature := call_attach(&r, moved.owner, moved.id, moved.device_id, moved.epoch, now)
+	testing.expect(t, !premature, "old transport must finish before the new agent can receive audio")
+	call_socket_closed(&r, old, now)
+
+	next, attached := call_attach(&r, moved.owner, moved.id, moved.device_id, moved.epoch, now)
+	if !testing.expect(t, attached) do return
+	testing.expect_value(t, next.agent_instance_id, "scout")
+	testing.expect_value(t, next.conversation_id, "chat_scout")
+	testing.expect(t, !call_event(&r, next, .Audio, now), "do not carry an old utterance to the new agent")
+	testing.expect(t, call_event(&r, next, .Speech_Start, now))
+	testing.expect(t, call_event(&r, next, .Audio, now))
+	testing.expect(t, call_event(&r, next, .TTS, now))
+}
+
+@(test)
 voice_call_resume_grace_and_missed_heartbeats :: proc(t: ^testing.T) {
 	r: Call_Registry
 	call_registry_init(&r)

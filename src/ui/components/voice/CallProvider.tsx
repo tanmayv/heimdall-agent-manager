@@ -7,7 +7,6 @@ import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
 import { authenticatedStreamUrl } from '../../api/userStreamUrl';
 import { getExpectedUserGeneration, getExpectedUserId } from '../../utils/expectedUser';
 import { prepareChatWriteIntent } from '../../utils/chatWriteIntent';
-import { buildConversationHash } from '../../utils/conversationUrl';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
 import { CallManager, EMPTY_CALL, type CallFocus, type CallSnapshot } from '../../services/voice/CallManager';
 import { observeAssistantOutput, observeInputDeliveries, deliveryObservation, durableReplyObservation } from '../../services/voice/assistantObservation';
@@ -162,16 +161,6 @@ export function CallProvider({ children, manager: injected }: { children: ReactN
       const text = await decryptVaultText(sealed, key);
       if (getActiveVaultKey() !== key) throw new Error('Vault changed.');
       return text;
-    },
-    async resolveTarget(focus) {
-      const result = await dispatch(chatEndpoints.endpoints.fetchConversation.initiate({
-        conversationId: '', agentInstanceId: focus.agent_instance_id,
-      }, { subscribe: false, forceRefetch: true })).unwrap();
-      const row = result?.conversation ?? result;
-      const conversationId = String(row?.conversation_id || '');
-      if (!conversationId || row?.writes_enabled === false) return;
-      return { agentId: focus.agent_instance_id, conversationId, href: buildConversationHash([focus.agent_instance_id]),
-        writeGeneration: Number(row.write_generation) || undefined, name: String(row.agent_name || row.display_name || 'Agent') };
     },
     speakStatus(text, language, events) {
       const synthesis = window.speechSynthesis;

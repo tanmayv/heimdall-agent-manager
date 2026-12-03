@@ -16,7 +16,8 @@ export function CallButton({ target, disabledReason }: { target: CallTarget; dis
   const { active } = useCallSnapshot();
   const profile = useVoiceCallProfile(undefined, { skip: !manager || Boolean(disabledReason), refetchOnMountOrArgChange: true });
   if (!manager) return null;
-  const reason = disabledReason || (active ? 'Hang up the current call first.' : '') ||
+  const reason = disabledReason || (active?.target.agentId === target.agentId ? 'Already in a call with ' + target.name + '.' :
+    active?.state === 'waking' ? 'Wait for the current call to connect.' : '') ||
     (profile.isFetching ? 'Checking voice settings…' : '') ||
     (profile.isError ? 'Voice settings could not be loaded.' : '') ||
     (!profile.currentData ? 'Set up a voice profile under Voice in Settings.' : !profile.currentData.enabled ? 'Voice is off under Voice in Settings.' :
@@ -113,6 +114,9 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
   if (!manager || (!here && !issue)) return null;
   return <section aria-label="Voice call" data-debug-id="conversation-call-strip"
     className="mb-2 min-w-0 rounded-[var(--radius-lg)] border border-subtle bg-surface-raised px-3 py-2">
+    {here && <Text as="p" role="caption" className="mb-1 break-words" data-debug-id="voice-call-recipient">
+      Call with <bdi>{active.target.name}</bdi>
+    </Text>}
     {here && <div className={'flex items-center gap-2' + (active.state === 'paused' ? ' max-[359px]:flex-wrap' : '')}>
       <div className={'flex shrink-0' + (active.state === 'paused' ? ' max-[359px]:basis-full' : '')}>
         <StatusPill tone={active.state === 'paused' ? 'neutral' : 'info'}>
@@ -202,7 +206,9 @@ export function CallConflictDialog() {
       className="m-auto w-[calc(100%_-_var(--space-8))] max-w-md rounded-[var(--radius-xl)] border border-subtle bg-surface-raised p-4 text-primary shadow-overlay backdrop:bg-scrim">
     <Text as="h2" role="heading" id="voice-conflict-title">A call is already active</Text>
     <Text as="p" role="body" tone="muted" id="voice-conflict-description" className="mt-2">
-      Moving the call here stops its microphone and playback on the other device.
+      {sameAgent
+        ? 'Moving the call here stops its microphone and playback on the other device.'
+        : <>Move the call to <bdi>{conflict.target.name}</bdi> to send your speech and hear replies there. The current agent will stop receiving audio from this call.</>}
     </Text>
     <div className="mt-6 flex flex-wrap justify-end gap-2">
       <IconButton autoFocus icon="close" label="Cancel" size="sm" className={callAction}
@@ -210,7 +216,8 @@ export function CallConflictDialog() {
       {!sameAgent && <IconButton icon="refresh" label="End it and start new" variant="solid" size="sm" className={callAction}
         disabled={!profile.currentData || profile.isFetching}
         onClick={() => decide('replace')} data-debug-id="voice-conflict-replace-btn" />}
-      <IconButton icon="device" label="Move call here" variant="primary" size="sm" className={callAction}
+      <IconButton icon={sameAgent ? 'device' : 'phone'} label={sameAgent ? 'Move call here' : 'Move call to ' + conflict.target.name}
+        variant="primary" size="sm" className={callAction}
         disabled={!profile.currentData || profile.isFetching}
         onClick={() => decide('move')} data-debug-id="voice-conflict-move-btn" />
     </div>

@@ -26,7 +26,9 @@ during a reply interrupts it.
 You can mute or hang up in the call strip. Switching pages leaves the call
 active. The bottom status bar takes you back to the called conversation and
 also lets you mute or hang up. Only one device can capture and play audio
-for a call. Use **Move call here** to switch devices. A reload or lost
+for a call. Use **Move call here** to switch devices. To switch agents,
+select the phone button in the other agent's chat and confirm the move.
+The call strip shows which agent is on the call. A reload or lost
 connection pauses the call, which you can resume within two minutes.
 
 ## Send a voice note

@@ -24,6 +24,9 @@ try {
   const page = await browser.newPage({ viewport: { width, height: compact ? 844 : 900 }, deviceScaleFactor: 2, permissions: ['microphone'] });
   const pageErrors = [];
   page.on('pageerror', error => { pageErrors.push(error.message); console.error(error); });
+  // Serve the UI and speech fixtures locally, without fetching fonts or
+  // any other external assets from the test browser.
+  await page.route(url => url.origin !== origin, route => route.abort());
   await page.route('**/api/v1/**', async route => {
     const pathname = new URL(route.request().url()).pathname;
     const id = pathname.match(/^\/api\/v1\/chats\/chat_atlas\/messages\/(input_\d+)$/)?.[1];
@@ -379,6 +382,50 @@ try {
   assert.equal(await evaluate(() => window.fixture.activeDevice()), 'laptop');
   const activity = await evaluate(() => window.fixture.activity);
   assert.ok(activity.indexOf('desktop:capture.close') < activity.indexOf('laptop:capture.open'));
+  await q('voice-call-recipient').getByText('Call with Atlas', { exact: true }).waitFor();
+
+  // A different agent must get the mic and reply stream without changing
+  // the local mute preference. Navigating by itself does not move the call.
+  await q('voice-call-mute-btn').click();
+  assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'true');
+  await q('fixture-route-scout').click();
+  await q('voice-call-recipient').waitFor({ state: 'hidden' });
+  await q('voice-status-return-link').getByText('Atlas', { exact: true }).waitFor();
+  await q('conversation-call-btn').click();
+  await assertCallButton(page, 'voice-conflict-move-btn', 'Move call to Scout', compact ? 44 : 36);
+  await q('voice-conflict-move-btn').click();
+  await wait(count, ['laptop:capture.open', 2]);
+  await wait(count, ['laptop:capture.close', 1]);
+  await q('voice-call-recipient').getByText('Call with Scout', { exact: true }).waitFor();
+  await fits('conversation-call-strip');
+  await q('voice-status-return-link').getByText('Scout', { exact: true }).waitFor();
+  assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'true');
+  const beforeSpeech = await evaluate(() => {
+    const before = { posts: window.fixture.transcripts.length, events: window.fixture.activity.length };
+    window.fixture.speak();
+    return before;
+  });
+  const mutedSpeech = await evaluate(({ posts, events }) => ({
+    posts: window.fixture.transcripts.length - posts,
+    speechStarts: window.fixture.activity.slice(events).filter(event => event.endsWith(':speech.start')),
+  }), beforeSpeech);
+  assert.deepEqual(mutedSpeech, { posts: 0, speechStarts: ['laptop:speech.start'] });
+  await q('voice-call-mute-btn').click();
+  assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'false');
+  await evaluate(() => {
+    window.fixture.startBarge();
+    window.fixture.finishBarge('Scout, please note the handoff');
+  });
+  await wait(count, ['laptop:tts:inst_scout:Scout has your update.', 1]);
+  await q('voice-call-phase').getByText('Listening', { exact: true }).waitFor();
+  const movedPosts = await evaluate(start => window.fixture.transcripts.slice(start), beforeSpeech.posts);
+  assert.deepEqual(movedPosts.map(({ device, conversationId, body }) => ({ device, conversationId, body })), [
+    { device: 'laptop', conversationId: 'chat_scout', body: 'Scout, please note the handoff' },
+  ]);
+  await q('fixture-route-atlas').click();
+  await q('voice-call-recipient').waitFor({ state: 'hidden' });
+  await q('fixture-route-scout').click();
+
   const beforeCommands = await evaluate(() => window.fixture.transcripts.length);
   const speakCommand = text => evaluate(text => {
     window.fixture.startBarge();
@@ -393,7 +440,7 @@ try {
   assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'false');
   assert.equal(await q('voice-status-mute-btn').getAttribute('aria-pressed'), 'false');
   await speakCommand('Ninja, hang up.');
-  await wait(count, ['laptop:capture.close', 1]);
+  await wait(count, ['laptop:capture.close', 2]);
   await q('voice-status-indicator').waitFor({ state: 'hidden' });
   await wait(() => window.fixture.activeDevice() === undefined);
   assert.equal(await evaluate(() => window.fixture.transcripts.length), beforeCommands, 'commands never enter the message sender');
@@ -403,7 +450,7 @@ try {
   const opus = await evaluate(() => window.fixture.probeOpus());
   if (opus) assert.ok(opus.pages > 3 && Math.abs(opus.seconds - 0.384) < 0.025, 'native Ogg/Opus matches source duration');
   assert.deepEqual(pageErrors, []);
-  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'live caption/filter/send/discard', 'spoken mute/unmute/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'local Silero audio graph'],
+  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'live caption/filter/send/discard', 'spoken mute/unmute/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'same-device agent move, mute and routed replies', 'local Silero audio graph'],
     opus, width, screenshots: 11, out: dir };
   await fs.writeFile(path.join(dir, 'results.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));

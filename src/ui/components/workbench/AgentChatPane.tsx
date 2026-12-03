@@ -1374,6 +1374,10 @@ export function AgentChatPane({
   const chainMemberTitle =
     chainAgentGroups[0]?.conversations.find((member) => member.agentInstanceId === agentInstanceId)?.title || '';
   const agentBreadcrumbLabel = chainMemberTitle || agentDisplayName || agentId;
+  // Use the numbered instance name so a call can distinguish agents that
+  // share a persona or an encrypted conversation title.
+  const callRecipientName = [instanceQuery.currentData?.instance?.display_name?.trim(), agentBreadcrumbLabel, agentDisplayName]
+    .find(label => label && !isVaultArmored(label)) || agentInstanceId;
   // Agent settings subtitle: "<agent> #<n>" (the instance's numbered display name).
   const agentInstanceLabel =
     chainMemberTitle || String(instance?.display_name || '').trim() || agentDisplayName || agentId;
@@ -3655,7 +3659,7 @@ export function AgentChatPane({
                 </span>
                 <Icon name="chevron-down" size={13} className="shrink-0 text-muted" />
               </button>
-              <CallButton target={{ agentId: agentInstanceId, conversationId, name: isVaultArmored(agentBreadcrumbLabel) ? 'Agent' : agentBreadcrumbLabel,
+              <CallButton target={{ agentId: agentInstanceId, conversationId, name: callRecipientName,
                 href: buildConversationHash([routeInstanceId]), writeGeneration: writeGeneration || undefined }}
                 disabledReason={writeBlockReason || vaultSendBlocked?.message || (!conversationId ? 'Conversation is unavailable.' :
                   !acpConversation ? 'Calls require an ACP agent.' : undefined)} />

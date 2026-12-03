@@ -96,8 +96,11 @@ should remain stable across reloads of the same tab. The response identifies
 `counters`. If another device or conversation holds focus, HTTP 409 returns the
 current focus in the same data shape. To move the same call, repeat the POST
 with `action: "move"` and the displayed `expected_session_id` and
-`expected_epoch`. Use `action: "replace"` with the same comparison fields to
-end it and call a different agent. A stale comparison never moves focus.
+`expected_epoch`. The requested `agent_instance_id` receives the call. Moving
+to another agent or device preserves the session ID, advances the epoch and
+retires the previous attachment. Use `action: "replace"` with the same
+comparison fields to end the old call and get a new session. A stale
+comparison never moves focus.
 
 Explicit Hang up posts to `/api/v1/voice/sessions/release` with the selected
 claim's `session_id`, `device_id` and `epoch`. It does not require an open

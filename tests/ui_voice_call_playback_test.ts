@@ -44,7 +44,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     },
     async cancel(...args) { cancellations.push(args); await stop?.(); },
     async decrypt(text) { return text; },
-    async resolveTarget() { return target; }, speakStatus,
+    speakStatus,
   };
   const manager = new CallManager(env);
   t.after(() => manager.destroy());
