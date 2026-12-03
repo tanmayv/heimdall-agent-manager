@@ -90,6 +90,9 @@ try {
   await q('voice-copy-diagnostics').click();
   await q('conversation-call-strip').getByText('Voice diagnostics copied', { exact: true }).waitFor();
   assert.match(await evaluate(() => navigator.clipboard.readText()), /call[.]phase .*"to":"listening"/);
+  await q('voice-call-command-hint').getByText('Say “Computer mute”, “Computer unmute”, or “Computer end call”.',
+    { exact: true }).waitFor();
+  await fits('conversation-call-strip', 'button, [data-debug-id="voice-call-command-hint"]');
   const idleWaveform = () => q('voice-playback-waveform').evaluate(canvas => {
     const context = canvas.getContext('2d');
     const { width, height } = canvas;
@@ -435,15 +438,15 @@ try {
     window.fixture.startBarge();
     window.fixture.finishBarge(text);
   }, text);
-  await speakCommand('Ninjy call mute');
+  await speakCommand('Computer mute.');
   await transcript.getByRole('status').getByText('Muted', { exact: true }).waitFor();
   assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'true');
   assert.equal(await q('voice-status-mute-btn').getAttribute('aria-pressed'), 'true');
-  await speakCommand('Ninji, call unmute.');
+  await speakCommand('Computer, un mute.');
   await transcript.getByRole('status').getByText('Unmuted', { exact: true }).waitFor();
   assert.equal(await q('voice-call-mute-btn').getAttribute('aria-pressed'), 'false');
   assert.equal(await q('voice-status-mute-btn').getAttribute('aria-pressed'), 'false');
-  await speakCommand('Ninja, hang up.');
+  await speakCommand('Computer, end call.');
   await wait(count, ['laptop:capture.close', 2]);
   await q('voice-status-indicator').waitFor({ state: 'hidden' });
   await wait(() => window.fixture.activeDevice() === undefined);

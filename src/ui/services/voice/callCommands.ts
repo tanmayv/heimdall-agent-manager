@@ -1,8 +1,12 @@
 type CallCommand = 'mute' | 'unmute' | 'hangup';
 
-const names = new Set(['ninjy', 'ninja', 'ninji', 'ninjie', 'ninjee', 'injy']);
+const wakeWord = 'computer';
 const phrases: ReadonlyArray<readonly [string, CallCommand]> = [
+  ['mute', 'mute'],
+  ['newt', 'mute'], // Observed STT substitution, only immediately after the wake word.
   ['call mute', 'mute'],
+  ['unmute', 'unmute'],
+  ['un mute', 'unmute'],
   ['call unmute', 'unmute'],
   ['call un mute', 'unmute'],
   ['end call', 'hangup'],
@@ -12,17 +16,17 @@ const phrases: ReadonlyArray<readonly [string, CallCommand]> = [
 const tokens = (text: string) => text.normalize('NFC').toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
 
 export function callCommand(text: string): CallCommand | undefined {
-  const [name, ...rest] = tokens(text);
+  const [first, ...rest] = tokens(text);
   const body = rest.join(' ');
-  if (names.has(name)) return phrases.find(([phrase]) => phrase === body)?.[1];
+  if (first === wakeWord) return phrases.find(([phrase]) => phrase === body)?.[1];
 }
 
 // Realtime deltas can stop mid-word. Hold barge-in while the raw hypothesis
 // could still be a command, but never act until STT sees the whole utterance.
 export function couldBeCallCommand(text: string): boolean {
-  const [name, ...rest] = tokens(text);
-  if (!name) return false;
-  if (!rest.length) return [...names].some(candidate => candidate.startsWith(name));
+  const [first, ...rest] = tokens(text);
+  if (!first) return false;
+  if (!rest.length) return wakeWord.startsWith(first);
   const body = rest.join(' ');
-  return names.has(name) && phrases.some(([phrase]) => phrase.startsWith(body));
+  return first === wakeWord && phrases.some(([phrase]) => phrase.startsWith(body));
 }
