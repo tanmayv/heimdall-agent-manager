@@ -4,14 +4,22 @@
 `agent.recall` and returns ranked excerpts with source IDs and warnings. Use
 `ham-ctl search "literal phrase" --scope task,comment` for exact-first, paged
 results. The local paths share the same ranker. Exact ID, title and phrase
-matches come first. Then reciprocal rank fusion combines FTS5 BM25 and brute-force
+matches come first. The `task` scope also includes handoffs, decisions, dead
+ends and hiccups. A qualified source ID (including a task-derived source ID)
+can be passed back as an exact query. Then reciprocal rank fusion combines FTS5 BM25 and brute-force
 cosine top lists, with bounded recency, type and optional `--near-*-id` boosts.
 Each candidate arm is capped at 256 hits. Stable IDs break ties. Search pins the ranking time and snapshot across pages.
 
 Default, mixed and local agent search scopes do not relay the query. An explicit
 selection made only of Hub scopes (conversation, message, agent, agent_instance,
 project, artifact or skill) still uses Hub lexical search and sends it the query.
-Human-mode search is unchanged. Recall never relays query text or results.
+Human-mode search is unchanged and uses Hub lexical search. Recall never
+relays query text or excerpts, and rejects Hub-only scope selections. Mixed
+requests ignore Hub-only scopes and report `hub_only_scopes_not_searched`.
+Use `--project-ids`, `--chain-ids` and `--task-ids` to restrict candidates.
+The singular `--near-project-id`, `--near-chain-id` and `--near-task-id` flags
+boost nearby hits without changing which rows are eligible. Neither IDs nor
+scores widen owner or memory-audience permissions.
 
 Vectors live beside the FTS index in Bridge RAM, under one SHA-256 model fingerprint.
 A model change clears old vectors and re-embeds in bounded background batches.
@@ -21,6 +29,50 @@ old vector in the same transaction. Usage receipts contain only the IDs of memor
 hits actually returned. Recall reserves its budget for serialized items including
 citations, charging UTF-8 bytes as a conservative estimated token bound. It stops
 at the first item that cannot fit and returns a warning.
+
+## Configure a Bridge
+
+Embeddings are off by default. In Home → Fleet, expand an online Bridge and
+open **Local search embeddings**, or use the Fleet CLI with your operator
+credentials:
+
+```sh
+ham-ctl bridge fleet embedding <bridge-id>
+ham-ctl bridge fleet embedding-set <bridge-id> --tier small --idle-only false
+ham-ctl bridge fleet embedding-set <bridge-id> --tier none
+```
+
+| Tier | Pinned model | Dimensions | Download |
+|---|---|---:|---:|
+| `none` | Lexical only | — | — |
+| `small` | `bge-small-en-v1.5` | 384 | 25 MB |
+| `medium` | `bge-base-en-v1.5` | 768 | 68 MB |
+| `large` | `bge-large-en-v1.5` | 1024 | 208 MB |
+
+The English BGE Q4_K_M weights are public. The registry pins their revision,
+size and SHA-256. The optional Linux CPU worker receives text and returns
+vectors over local pipes. With other platforms, no worker, a model still
+warming, or an active agent that keeps an idle-only Bridge busy, use the
+lexical path. A locked vault cannot serve the decrypted index at all. See the
+[worker installation and model guide](bridge-embeddings.md).
+
+## Feed, vault and restart
+
+The [Hub feed](bridge-recall-feed.md) supplies owner-scoped sealed content and
+change metadata. The Bridge opens eligible documents with its vault keyring and
+never tokenizes or embeds ciphertext. Decrypted index fields and live vectors
+stay in memory. Lock closes the index and fences in-flight operations even if
+the next unlock reuses the same key epoch.
+
+For document vectors only, warm restart or unlock can rehydrate from the
+authenticated vault-sealed cache in the local (Hub, Bridge ID) vault scope.
+An epoch-keyed HMAC of the vault identity, model fingerprint and exact inference
+input names each entry and is checked inside the seal. A miss, changed input,
+or invalid entry can be recomputed. Query vectors are never cached. A model
+switch or disable invalidates the old cache before the new setting is committed.
+Vault reset, retirement and prune remove it with the scoped vault state.
+Ordinary lock and shutdown preserve only the sealed cache on disk. No Hub-hosted
+vector index or Hub-side embedding service is involved.
 
 ## Recall in task prompts
 
@@ -105,7 +157,7 @@ From the checkout root in the dev shell:
 
 ```sh
 scripts/dev-odin.sh test src/lib/recall_eval
-scripts/dev-odin.sh test src/bridge -define:ODIN_TEST_NAMES=main.recall_eval_lexical_synthetic_floor,main.recall_small_tier_hybrid_quality_floor
+scripts/dev-odin.sh test src/bridge -define:ODIN_TEST_NAMES=main.recall_eval_baseline_chain_index,main.recall_eval_lexical_synthetic_floor,main.recall_small_tier_hybrid_quality_floor
 ```
 
 The hermetic hybrid test uses the pinned small BGE model's quantized vectors
@@ -139,3 +191,98 @@ private in-memory index, rejects vault envelope tokens in indexed content or
 queries, and closes the index before exiting. It makes no network requests and
 prints only the question count and aggregate scores. It does not use or change
 the running Bridge's index, which is still cleared on vault lock.
+
+### Run against real chains after deployment
+
+The private live fixture has only labeled questions, not a document corpus.
+Do not give it to the offline chain-only runner above. On an enrolled Bridge
+running this recall build or newer, wait for its recall feed to be ready and
+unlock the owner's vault. Use a managed agent session on that Bridge so both
+`HEIMDALL_BRIDGE_ENDPOINT` and `HEIMDALL_AGENT_TOKEN` are present. Keep the fixture
+outside the checkout at `~/.config/heimdall/recall-eval/real.json`, accessible
+only to that user. For an encrypted fixture, open it into memory through a
+local decryptor instead of creating a new plaintext copy.
+
+Run the following in the agent session. This Linux/macOS procedure accepts
+the local Unix socket or the standard IPv4 loopback endpoint. It probes
+`agent.recall` with public text before opening the fixture. It does not call
+`agent.search`, send queries as process arguments, or print questions,
+expected IDs or returned evidence.
+
+```sh
+python3 - <<'PY'
+import ipaddress
+import json
+import os
+import socket
+from collections import defaultdict
+from pathlib import Path
+
+def recall(query):
+    endpoint = os.environ["HEIMDALL_BRIDGE_ENDPOINT"]
+    if endpoint.startswith("unix:"):
+        sock = socket.socket(socket.AF_UNIX)
+        sock.settimeout(30)
+        addr = endpoint.removeprefix("unix:")
+    else:
+        transport, host, port = endpoint.split(":")
+        if transport != "tcp" or not ipaddress.IPv4Address(host).is_loopback:
+            raise ValueError("Expected a local endpoint")
+        sock = socket.socket(socket.AF_INET)
+        sock.settimeout(30)
+        addr = (host, int(port))
+    request = {
+        "v": 1, "id": "recall-eval", "token": os.environ["HEIMDALL_AGENT_TOKEN"],
+        "method": "agent.recall",
+        "params": {"query": query, "limit": 10, "token_budget": 16384},
+    }
+    with sock:
+        sock.connect(addr)
+        sock.sendall((json.dumps(request) + "\n").encode())
+        with sock.makefile("rb") as stream:
+            reply = json.loads(stream.readline(65536))
+    if not reply.get("ok"):
+        raise ValueError("Recall is not available")
+    bundle = reply["data"]
+    if set(bundle["warnings"]) - {"semantic_unavailable"}:
+        raise ValueError("Recall is incomplete")
+    if bundle["mode"] not in {"lexical", "hybrid"}:
+        raise ValueError("Unknown retrieval mode")
+    return [hit["source"]["id"] for hit in bundle["items"]], bundle["mode"]
+
+try:
+    recall("recall diagnostic probe")
+    fixture = json.loads(Path(
+        "~/.config/heimdall/recall-eval/real.json"
+    ).expanduser().read_text())
+    if fixture["version"] != 1 or not fixture["questions"]:
+        raise ValueError("Invalid fixture")
+    scores, modes = defaultdict(list), defaultdict(int)
+    for question in fixture["questions"]:
+        expected = set(question["expected"])
+        if not expected or question["category"] not in {"chain", "task", "natural"}:
+            raise ValueError("Invalid gold labels")
+        ranked, mode = recall(question["query"])
+        modes[mode] += 1
+        row = (len(expected.intersection(ranked[:5])) / len(expected),
+               len(expected.intersection(ranked[:10])) / len(expected),
+               next((1 / rank for rank, hit in enumerate(ranked, 1)
+                     if hit in expected), 0))
+        scores["overall"].append(row)
+        scores[question["category"]].append(row)
+except (OSError, ValueError, KeyError, TypeError):
+    raise SystemExit("No scores. Check fixture format and the updated, unlocked, ready Bridge.")
+
+print("| Category | n | Recall@5 | Recall@10 | MRR |")
+print("|---|---:|---:|---:|---:|")
+for category, rows in scores.items():
+    values = " | ".join(f"{sum(col) / len(rows):.3f}" for col in zip(*rows))
+    print(f"| {category} | {len(rows)} | {values} |")
+print("Modes:", dict(modes))
+PY
+```
+
+Record the Bridge build and mode counts with the scores. If modes were mixed,
+report that fact or rerun after model warmup. Do not compare the live result
+as if the historical Hub-relay path and new Bridge-only path had the same
+corpus and ranking.

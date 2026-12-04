@@ -7,6 +7,11 @@ description: Propose and read durable Heimdall memories. Pick a project or globa
 
 Use memories for long-term knowledge: project rules, habits, facts, expertise. All commands use `./bin/ham-ctl`.
 
+Use `./bin/ham-ctl recall "short question" --scope memory --limit 5` to find
+applicable active guidance and possible duplicates. Verify the cited record with
+`memory show`. A warming or locked Bridge may not have complete results; consult
+`MEMORY.md` and the memory list before deciding a record is missing.
+
 ## Scope
 Answer two questions:
 - **Where is it true?** Omit the scope flags for your current project, or select one with `--project <project-id>`. Use `--global` explicitly if it is true across projects for this owner. With no current project you must choose one of these flags.
@@ -29,11 +34,37 @@ Template is the optional role filter (`--template`), not a type.
 - Approval is a HUMAN/operator action; there is no agent `memory approve` verb. A human approves in Settings -> Memory, via `ham-ctl hub memories approve <id>` (hub/user token), or by accepting a Curator action card (`memory.approve`, see `action-cards`). Approval makes it `active`; proposals can also be edited or rejected.
 - You only propose and read (`propose`, `list`, `show`, `content`); you cannot approve your own or others' memories. System memories (`owner_user_id = 'system'`) are read-only.
 
+## Replace a memory without losing its history
+
+When new guidance replaces an active memory, add `--supersedes <memory-id>`
+to the proposal and keep the same audience. Approval activates the replacement
+and retires the old record from normal recall and bootstrap. Until approval
+the old guidance remains active. Supersession is not deletion and does not
+cascade to other records. For extra context that is still compatible with the
+old guidance, propose an addition instead.
+
+## Knowledge topics
+
+Use a topic for an evolving answer or stable named question with multiple
+sections. Read the current version with `topic list` and `topic show <topic-id>`
+while the vault is unlocked. Topics have a global or
+project scope and optional role, selected with `--role <template-id>` on
+`topic create` (memories use `--template`). The reserved
+`about-the-user` key is global.
+
+Agent `topic create` and `topic append` publish a new current version directly.
+Use `topic edit` to change or remove existing sections and `topic pin` to
+request a pin change. These agent actions return an owner approval card.
+An unapproved edit does not replace the current version.
+
 ## Commands
 ```bash
 ./bin/ham-ctl memory propose --type fact --title "Build rule" --body "Run tests before committing."
 ./bin/ham-ctl memory propose --type habit --title "Reviewer checklist" --body "..." --project <project-id> --template <template-id>
 ./bin/ham-ctl memory propose --type habit --title "General practice" --body "..." --global
+./bin/ham-ctl memory propose --type fact --title "Updated build rule" --body "..." --supersedes mem_123 --project proj_123
+./bin/ham-ctl topic list --project proj_123
+./bin/ham-ctl topic show ktop_123
 ./bin/ham-ctl memory list [--status active|pending] [--type <type>] [--agent-ids ...] [--project-ids ...] [--bridge-ids ...] [--template-ids ...] [--limit N]   # metadata only
 ./bin/ham-ctl memory show <memory-id>      # full details: body + evidence
 ./bin/ham-ctl memory content <memory-id>   # raw body

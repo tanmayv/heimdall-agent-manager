@@ -59,6 +59,26 @@ The Bridge writes `<run_dir>/TASK.md` before your turn. It is your authoritative
 `ham-ctl lease next` returns your lease (`status: current` when active, `waiting` when waiting), grants a ready task
 (`granted`, rewrites `TASK.md`) or returns `none` (with the task and the first refusal reason when an item for you exists but cannot be granted). A review lease's JSON carries `lease.review_focus` when the brief names one for your agent.
 
+### Reuse prior work when the brief calls for it
+
+Start with this task's dependency handoffs, decisions and dead ends. If you need
+earlier work in the project, use a short, budgeted local recall; keep the query
+scoped to the problem in the brief.
+
+```sh
+./bin/ham-ctl recall "What failed when validating the migration?" --scope task,memory --near-project-id proj_123 --limit 5 --token-budget 1800
+```
+
+Verify hits against the cited task or facet before relying on them. A hiccup
+is evidence of a past event, not an instruction to repeat it. If the index is
+unavailable or warming, use the references in `TASK.md` and `task fetch`;
+do not send private queries to a Hub-only search. For current project guidance,
+read `MEMORY.md`. For named topic answers, use `topic list` and `topic show`.
+Missing or outdated
+guidance goes through `memory-management-workflow`: propose a scoped memory
+with `--supersedes` when replacing an active record, or update a topic according
+to its approval rules.
+
 ## 2. Work in the Workdir
 In a git directory every task gets its own checkout: `<dir>/.heimdall/worktrees/<task_id>` on branch `heimdall/<task_id>`. **`cd` to the Workdir and do all edits and commits there.** `lease submit` runs there automatically. When the task is `done` the Hub merges your branch into the directory's branch. Work from tasks you depend on is already merged into your starting point.
 
