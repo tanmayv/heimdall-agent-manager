@@ -598,6 +598,68 @@ wd_fixture_inventory_engine :: proc(f: ^WD_Fixture, post: WD_Post, user: rawptr)
 }
 
 @(test)
+test_wd_path_scope_reports_local_worktree_head_without_false_landed :: proc(t: ^testing.T) {
+	wd_expect_head_only_path_report(t,false)
+}
+
+@(test)
+test_wd_path_scope_reports_local_head_with_empty_origin :: proc(t: ^testing.T) {
+	wd_expect_head_only_path_report(t,true)
+}
+
+wd_expect_head_only_path_report :: proc(t: ^testing.T, empty_origin: bool) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	url: string
+	if empty_origin {
+		bare := fmt.tprintf("%s/origin.git",f.path)
+		_ = wd_fixture_cmd(&f,"init","--bare","-b","main",bare)
+		url="https://example.invalid/empty"
+		wd_fixture_origin_alias(&f,url,bare)
+		_ = wd_fixture_cmd(&f,"remote","add","origin",url)
+	}
+	base := wd_fixture_cmd(&f,"rev-parse","refs/heads/main")
+	head := wd_fixture_history(&f,base,"ticket/path",1)
+	linked := fmt.tprintf("%s/linked-task",f.path)
+	_ = wd_fixture_cmd(&f,"worktree","add",linked,"ticket/path")
+	if !testing.expect(t,wd_sha(head) && head!=base) do return
+
+	Trace :: struct { t: ^testing.T, base, head, url: string, reports: int }
+	trace := Trace{t=t,base=base,head=head,url=url}
+	post :: proc(user: rawptr, report: domain.Work_Report) -> bool {
+		s := (^Trace)(user)
+		s.reports+=1
+		testing.expect_value(s.t,report.destination_ref,"")
+		testing.expect_value(s.t,report.repo.remote_url_norm,s.url)
+		testing.expect_value(s.t,report.repo.root_sha,s.base if s.url=="" else "")
+		_, has_tip := report.origin_tip.?
+		testing.expect(s.t,!has_tip)
+		if !testing.expect_value(s.t,len(report.rows),1) do return false
+		row := report.rows[0]
+		testing.expect_value(s.t,row.head_sha,s.head)
+		testing.expect_value(s.t,row.dest_sha,"")
+		testing.expect_value(s.t,row.bucket,"unknown")
+		return true
+	}
+	e := wd_fixture_inventory_engine(&f,post,&trace)
+	defer wd_engine_destroy(&e)
+	scope :: domain.WORK_PATH_SCOPE_PREFIX+"41:chain_a"
+	wd_inventory_apply(&e,{
+		{directory_id=scope,path=linked,vcs_kind="git"},
+		{directory_id=scope,task_id="task_a",branch="ticket/path",base_sha=base,manual=true},
+	},true)
+	wd_engine_tick(&e,1000,10_000)
+	testing.expect_value(t,trace.reports,1)
+	if empty_origin {
+		d := e.dirs[scope]
+		testing.expect(t,d.origin_verified)
+		testing.expect_value(t,d.fetch.attempts,1)
+	}
+	testing.expect_value(t,f.fetch_calls,0)
+}
+
+@(test)
 test_wd_same_path_origin_change_fences_pending_report_and_tip :: proc(t: ^testing.T) {
 	f, a, b: WD_Fixture
 	defer wd_fixture_close(&f)
@@ -976,10 +1038,16 @@ test_wd_proposes_only_current_private_remote_default :: proc(t: ^testing.T) {
 	_ = wd_fixture_cmd(&f,"symbolic-ref","refs/remotes/origin/HEAD","refs/remotes/origin/main")
 	e := wd_fixture_inventory_engine(&f,proc(_: rawptr,_: domain.Work_Report)->bool{return true},nil)
 	defer wd_engine_destroy(&e)
-	wd_inventory_apply(&e,{{directory_id="d",path=f.path,vcs_kind="git"}},true)
+	scope :: domain.WORK_PATH_SCOPE_PREFIX+"41:chain_a"
+	wd_inventory_apply(&e,{
+		{directory_id="d",path=f.path,vcs_kind="git"},
+		{directory_id=scope,path=f.path,vcs_kind="git"},
+	},true)
 	wd_engine_tick(&e,1000,10_000)
-	testing.expect_value(t,e.dirs["d"].destination,"origin/trunk")
-	testing.expect_value(t,e.dirs["d"].tip.sha,head)
+	for id in ([]string{"d",scope}) {
+		testing.expect_value(t,e.dirs[id].destination,"origin/trunk")
+		testing.expect_value(t,e.dirs[id].tip.sha,head)
+	}
 	testing.expect_value(t,f.fetch_calls,1)
 }
 

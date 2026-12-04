@@ -55,7 +55,11 @@ validate_report :: proc(r: domain.Work_Report) -> (i64, domain.Domain_Error) {
 	if r.version != 1 || (r.kind != "delta" && r.kind != "full_snapshot" && r.kind != "heartbeat") {
 		return 0, invalid("invalid work delivery report version or kind")
 	}
-	if !valid_text(r.directory_id, 128) || !valid_text(r.destination_ref, 255) || !valid_repo(r.repo) {
+	// An explicit-path scope may know the head without an integration destination.
+	path_scope := strings.has_prefix(r.directory_id, domain.WORK_PATH_SCOPE_PREFIX)
+	no_destination := path_scope && r.destination_ref == ""
+	if !valid_text(r.directory_id, 128) || (!no_destination && !valid_text(r.destination_ref, 255)) ||
+	   (path_scope && r.repo.remote_url_norm == "" && !no_destination) || !valid_repo(r.repo) {
 		return 0, invalid("invalid work delivery directory, destination or repo identity")
 	}
 	if r.kind == "heartbeat" && len(r.rows) > 0 do return 0, invalid("heartbeat cannot include work rows")
@@ -70,7 +74,8 @@ validate_report :: proc(r: domain.Work_Report) -> (i64, domain.Domain_Error) {
 		case "landed", "no_work", "unknown", "not_landed", "unpushed", "uncommitted", "needs_integration":
 		case: return 0, invalid("invalid work delivery bucket")
 		}
-		if (r.repo.provider == "jj" && row.bucket != "unknown") ||
+		if (no_destination && (row.bucket != "unknown" || row.dest_sha != "")) ||
+		   (r.repo.provider == "jj" && row.bucket != "unknown") ||
 		   (row.landed_local && row.bucket != "not_landed") {
 			return 0, invalid("invalid work delivery flags")
 		}
@@ -88,7 +93,7 @@ validate_report :: proc(r: domain.Work_Report) -> (i64, domain.Domain_Error) {
 		seen[key] = true
 	}
 	if tip, set := r.origin_tip.?; set {
-		if r.repo.remote_url_norm == "" || !valid_sha(tip.sha) || len(tip.fetched_at) != 20 || tip.fetched_at[19] != 'Z' {
+		if no_destination || r.repo.remote_url_norm == "" || !valid_sha(tip.sha) || len(tip.fetched_at) != 20 || tip.fetched_at[19] != 'Z' {
 			return 0, invalid("invalid origin tip or UTC fetch time")
 		}
 		t, ok := platform.parse_rfc3339_utc(tip.fetched_at)
