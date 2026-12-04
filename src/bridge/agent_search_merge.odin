@@ -56,12 +56,12 @@ bridge_agent_search_local_plan :: proc(params: json.Object, owner: string) -> Ag
 		if scope == "all" do all = true
 		switch domain.normalize_search_type(scope) {
 		case "task-chain": append(&kinds, "task-chain")
-		case "task": append(&kinds, "task", "handoff", "decision", "dead_end")
+		case "task": append(&kinds, "task", "handoff", "decision", "dead_end", "hiccup")
 		case "comment": append(&kinds, "comment")
 		case "memory": append(&kinds, "memory")
 		}
 	}
-	if all do append(&kinds, "task-chain", "task", "handoff", "decision", "dead_end", "comment", "memory")
+	if all do append(&kinds, "task-chain", "task", "handoff", "decision", "dead_end", "comment", "memory", "hiccup")
 	if len(kinds) == 0 do return plan
 	plan.filter = {
 		owner = owner, kinds = strings.join(kinds[:], ",", context.temp_allocator),
@@ -159,6 +159,15 @@ agent_search_local_hit_value :: proc(hit: Task_Chain_Search_Hit, ta := context.t
 	obj["preview"] = json.String(hit.description_snippet if strings.trim_space(hit.description_snippet) != "" else label)
 	obj["matched_field"] = json.String("body" if hit.title == "" else "label")
 	obj["source"] = json.String("bridge")
+	if hit.kind == "hiccup" {
+		evidence := make(json.Object, allocator = ta)
+		evidence["task_id"] = json.String(hit.task_id)
+		if hit.attempt_no > 0 do evidence["attempt_no"] = json.Integer(hit.attempt_no)
+		if hit.event_id > 0 do evidence["event_id"] = json.Integer(hit.event_id)
+		if hit.related_event_id > 0 do evidence["related_event_id"] = json.Integer(hit.related_event_id)
+		if hit.scope_decision_id > 0 do evidence["scope_decision_id"] = json.Integer(hit.scope_decision_id)
+		obj["evidence"] = evidence
+	}
 	return obj
 }
 

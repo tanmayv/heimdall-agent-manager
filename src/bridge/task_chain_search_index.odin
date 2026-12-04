@@ -60,6 +60,7 @@ Task_Chain_Search_Document :: struct {
 	project_id: string,
 	status: string,
 	source_revision: i64,
+	event_id, related_event_id, scope_decision_id: i64,
 	updated_at: string,
 	title: string,
 	description: string,
@@ -76,6 +77,8 @@ Task_Chain_Search_Hit :: struct {
 	title: string,
 	description_snippet: string,
 	score: f64,
+	attempt_no: int,
+	event_id, related_event_id, scope_decision_id: i64,
 }
 
 Task_Chain_Search_Change :: struct {
@@ -124,11 +127,16 @@ CREATE TABLE task_chain_search_docs (
   project_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
   source_revision INTEGER NOT NULL,
+  event_id INTEGER NOT NULL,
+  related_event_id INTEGER NOT NULL,
+  scope_decision_id INTEGER NOT NULL,
   updated_at TEXT NOT NULL,
   title TEXT NOT NULL,
   description TEXT NOT NULL,
   UNIQUE(kind, id, attempt_no, part)
 );
+CREATE INDEX task_chain_search_hiccup_parent
+ON task_chain_search_docs(owner_user_id, task_id, source_revision) WHERE kind = 'hiccup';
 CREATE VIRTUAL TABLE task_chain_search_fts USING fts5(
   title,
   description,
@@ -210,13 +218,14 @@ task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document
 	}
 	query: cstring = `INSERT INTO task_chain_search_docs
     (kind, id, attempt_no, part, owner_user_id, chain_id, task_id, agent_id, agent_ids_json, created_at,
-     project_ids_json, project_id, status, source_revision, updated_at, title, description)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     project_ids_json, project_id, status, source_revision, updated_at, title, description, event_id, related_event_id, scope_decision_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(kind, id, attempt_no, part) DO UPDATE SET
       owner_user_id=excluded.owner_user_id, chain_id=excluded.chain_id, task_id=excluded.task_id,
       agent_id=excluded.agent_id, agent_ids_json=excluded.agent_ids_json, created_at=excluded.created_at, project_ids_json=excluded.project_ids_json,
       project_id=excluded.project_id, status=excluded.status, source_revision=excluded.source_revision,
-      updated_at=excluded.updated_at, title=excluded.title, description=excluded.description
+      updated_at=excluded.updated_at, title=excluded.title, description=excluded.description,
+      event_id=excluded.event_id, related_event_id=excluded.related_event_id, scope_decision_id=excluded.scope_decision_id
     WHERE excluded.source_revision >= task_chain_search_docs.source_revision;`
 	stmt: Task_Chain_Search_Stmt
 	if sqlite3_prepare_v2(index.db, query, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return false
@@ -237,7 +246,10 @@ task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document
 	   sqlite3_bind_int64(stmt, 14, document.source_revision) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   !task_chain_search_bind_text(stmt, 15, document.updated_at) ||
 	   !task_chain_search_bind_text(stmt, 16, document.title) ||
-	   !task_chain_search_bind_text(stmt, 17, document.description) {
+	   !task_chain_search_bind_text(stmt, 17, document.description) ||
+	   sqlite3_bind_int64(stmt, 18, document.event_id) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int64(stmt, 19, document.related_event_id) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int64(stmt, 20, document.scope_decision_id) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		return false
 	}
 	return sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_DONE
@@ -304,13 +316,13 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
 	defer delete(match_query)
 	if match_query == "" do return nil, true
 	sql: cstring = `SELECT d.chain_id, d.project_id,
-      CASE WHEN d.kind IN ('comment','handoff','decision','dead_end') THEN coalesce(parent.status,'') ELSE d.status END,
+      CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END,
       d.updated_at, d.title,
       snippet(task_chain_search_fts, 1, '[', ']', '…', 12),
       -bm25(task_chain_search_fts, 6.0, 1.0), d.kind,
       CASE WHEN d.kind IN ('decision','dead_end','handoff') AND d.attempt_no <> 0
         THEN d.id || ':' || d.attempt_no || ':' || d.kind || ':' || d.part ELSE d.id END,
-      d.task_id
+      d.task_id, d.attempt_no, d.event_id, d.related_event_id, d.scope_decision_id
     FROM task_chain_search_fts
     JOIN task_chain_search_docs d ON d.rowid = task_chain_search_fts.rowid
     LEFT JOIN task_chain_search_docs chain ON chain.kind = 'task-chain' AND chain.id = d.chain_id
@@ -329,10 +341,11 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
       AND (?8 = '' OR instr(',' || ?8 || ',', ',' || d.chain_id || ',') = 0)
       AND (?9 = '' OR instr(',' || ?9 || ',', ',' || d.task_id || ',') = 0)
       AND (?10 = '' OR instr(lower(d.title || ' ' || d.description),lower(?10)) = 0)
-      AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end') THEN coalesce(parent.status,'') ELSE d.status END)
+      AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END)
       AND (?14 = '' OR d.id = ?14)
       AND (?15 = 0 OR d.kind = 'task-chain')
-    ORDER BY bm25(task_chain_search_fts, 6.0, 1.0), d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
+    ORDER BY CASE WHEN d.kind = 'hiccup' THEN 1 ELSE 0 END,
+      bm25(task_chain_search_fts, 6.0, 1.0), d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
     LIMIT ?12 OFFSET ?13;`
 	stmt: Task_Chain_Search_Stmt
 	if sqlite3_prepare_v2(index.db, sql, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return nil, false
@@ -367,6 +380,10 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
 			kind = task_chain_search_column_text(stmt, 7),
 			id = task_chain_search_column_text(stmt, 8),
 			task_id = task_chain_search_column_text(stmt, 9),
+			attempt_no = int(sqlite3_column_int64(stmt, 10)),
+			event_id = sqlite3_column_int64(stmt, 11),
+			related_event_id = sqlite3_column_int64(stmt, 12),
+			scope_decision_id = sqlite3_column_int64(stmt, 13),
 		})
 	}
 }

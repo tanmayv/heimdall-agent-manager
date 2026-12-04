@@ -58,3 +58,28 @@ decisions and dead ends. Local hits are ordered by weighted BM25, recency and
 ID before the Hub stream, and overlapping IDs are returned once. Page cursors
 track both streams and must be restarted if the local index changes during
 paging. Only memory IDs on the returned page count as retrieved.
+
+### Task-history hiccups
+
+The Bridge derives review, blocker, abandoned-approach and churn hits in
+memory. Each hit points to the task and its original event or scope decision,
+with the attempt number when available. A review followed by approval or a
+block followed by an answer links both events. Later history replaces the
+hiccups for that task as part of the same index transaction.
+
+The owner-scoped feed sends allowlisted control metadata and existing complete
+vault envelopes. It does not send legacy plaintext prose or raw event payloads.
+A historical event without sealed prose can still produce a structural hit.
+The existing source history is never modified. Matching explicit decisions and
+dead ends precede derived hiccups in lexical results. The separation of
+relevance and stable source tie-breaking follows the ranking design in Synap
+Core's `synap/cloud/application/client_api/retrieval_manager.py` at `9eb5159`.
+
+Local `agent.search` returns these hits in the `hiccup` group under the task
+scope. The `evidence` object contains `task_id` and the available
+`attempt_no`, `event_id`, `related_event_id` and `scope_decision_id`.
+Use `ham-ctl task fetch <task-id> "#<event-id>"` for the linked event.
+
+`ham-ctl lease submit` prints a nonblocking reminder on stderr when the task
+has prior blocks or review rework and the submission has no explicit decisions
+or dead ends. It does not affect JSON stdout or require additional input.

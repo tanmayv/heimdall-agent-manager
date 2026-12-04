@@ -19,6 +19,16 @@ CHAIN_SUMMARY_MAX_LINES :: 60
 // is left, and are stored in full either way (Chain_Summary.curated_body).
 CHAIN_SUMMARY_CURATED_RESERVED_LINES :: 20
 
+// A cleared block still belongs to this task's history. Review rounds in
+// the live fold can reset on reopen, so retain their history as well.
+task_history_needs_handoff_reminder :: proc(events: []domain.Task_Event, review_rounds: int) -> bool {
+	if review_rounds > 0 do return true
+	for ev in events {
+		if ev.kind == EV_BLOCKED || ev.kind == EV_CHANGES_REQUESTED do return true
+	}
+	return false
+}
+
 // build_pack_json reads the task's events once (or uses `events` when the
 // caller already holds the current list) and passes them down (spec SCHED 10.2).
 build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Task, lease: domain.Task_Lease, inst: domain.Agent_Instance, events: []domain.Task_Event = nil) -> string {
@@ -88,6 +98,7 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 	json_int(&o, "max_attempts", i64(max_attempts))
 	json_int(&o, "review_round", i64(view.review_rounds))
 	json_int(&o, "review_rounds", i64(view.review_rounds))
+	json_bool(&o, "handoff_reminder", task_history_needs_handoff_reminder(evs, view.review_rounds))
 	json_str(&o, "phase", lease.phase)
 	json_raw(&o, "placement", placement_json)
 

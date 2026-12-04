@@ -2,6 +2,7 @@ package taskv2
 
 import "core:fmt"
 import "core:strings"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import jsonx "odin_test:lib/jsonx"
 
@@ -469,7 +470,7 @@ blocked_on_without_hold :: proc(blocked_on_json: string) -> string {
 
 // OSCILLATION_ROUNDS: changes_requested count at which the task stops bouncing
 // between author and reviewer and waits for a human.
-OSCILLATION_ROUNDS :: 3
+OSCILLATION_ROUNDS :: contracts.Task_Oscillation_Rounds
 
 // apply_budget parks the task for a human once `max_attempts` counting
 // attempts have been spent, whatever ended the last one (expiry, block,

@@ -39,4 +39,27 @@ Recall_Feed_Document :: struct {
 	dead_ends: []string `json:"dead_ends,omitempty"`,
 	description: string `json:"description,omitempty"`,
 	body: string `json:"body,omitempty"`,
+	history_attempt_limit: int `json:"history_attempt_limit,omitempty"`,
+	history_complete: bool `json:"history_complete,omitempty"`,
+	history: []Recall_Feed_History_Source `json:"history,omitempty"`,
+}
+
+// Shared with the task fold so Bridge history uses the same review threshold.
+Task_Oscillation_Rounds :: 3
+
+// A task upsert carries owner-scoped inputs to bridge-local hiccup derivation.
+// Positive event IDs and scope decision IDs name different durable sources.
+// Kind and flags are structural allowlisted metadata. Prose fields carry only
+// complete vault envelopes, never the original event JSON or legacy plaintext.
+Recall_Feed_History_Source :: struct {
+	event_id: i64 `json:"event_id,omitempty"`,
+	scope_decision_id: i64 `json:"scope_decision_id,omitempty"`,
+	kind: string,
+	attempt_no: int `json:"attempt_no,omitempty"`,
+	created_at: string `json:"created_at,omitempty"`,
+	counts: bool `json:"counts,omitempty"`,
+	block_kind: string `json:"block_kind,omitempty"`,
+	reason_code: string `json:"reason_code,omitempty"`,
+	text: string `json:"text,omitempty"`,
+	findings: []string `json:"findings,omitempty"`,
 }
