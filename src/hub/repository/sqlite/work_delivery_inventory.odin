@@ -5,15 +5,18 @@ import domain "odin_test:hub/domain"
 WD_INVENTORY_CLOCK :: `SELECT revision FROM wd_inventory_clock WHERE owner=?1 AND bridge=?2`
 WD_INVENTORY_FIELDS :: `
 SELECT k.revision,k.directory,k.task,k.branch,k.removed,
-       CASE WHEN k.task='' THEN d.path END,
+       CASE WHEN k.task='' THEN coalesce(d.path,p.path) END,
        CASE WHEN k.task='' THEN d.destination_ref END,
-       CASE WHEN k.task='' THEN d.vcs_kind END,
+       CASE WHEN k.task='' THEN coalesce(d.vcs_kind,CASE WHEN p.clone_id IS NOT NULL THEN 'git' END) END,
        w.base_sha,w.head_sha,w.bucket,w.manual,w.creation_id
 FROM wd_inventory_keys k
 `
 WD_INVENTORY_SCOPE :: `
 LEFT JOIN task_chain_directories d ON k.removed=0 AND k.task=''
  AND d.directory_id=k.directory AND d.owner_user_id=k.owner AND d.bridge_id=k.bridge
+-- A path scope (314) has no directory row: its key carries the clone.
+LEFT JOIN vcs_clones p ON k.removed=0 AND k.task='' AND k.clone<>0
+ AND p.clone_id=k.clone AND p.bridge_id=k.bridge
 LEFT JOIN task_work_refs w ON k.removed=0 AND k.task<>''
  AND w.task_id=k.task AND w.clone_id=k.clone AND w.branch=k.branch
 WHERE k.owner=?1 AND k.bridge=?2 AND k.revision>?3 AND k.revision<=?4

@@ -58,6 +58,28 @@ LEFT JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=d.owner_user_id
 WHERE d.directory_id=? AND d.owner_user_id=? AND d.bridge_id=?
 `
 
+// A path scope (migration 314) reports for explicit-path registrations of one
+// chain on one clone. It has no directory row and no configured destination.
+WD_PATH_SCOPE_PREFIX :: "wdpath:"
+WD_PATH_SCOPE :: `
+SELECT ch.chain_id, c.path, '', c.clone_id, r.repo_key, r.provider, k.revision
+FROM wd_inventory_keys k
+JOIN vcs_clones c ON c.clone_id=k.clone AND c.bridge_id=k.bridge
+JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=k.owner
+JOIN task_chains ch ON ch.owner_user_id=k.owner AND ch.chain_id=substr(k.directory,length('wdpath:'||k.clone||':')+1)
+WHERE k.directory=?1 AND k.owner=?2 AND k.bridge=?3 AND k.task='' AND k.branch='' AND k.removed=0
+`
+
+// Every row must name an explicit-path registration of that chain and clone.
+WD_VALIDATE_PATH_SCOPE :: `
+SELECT 1
+FROM json_each(?1) j
+LEFT JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
+LEFT JOIN task_work_refs w ON w.task_id=t.task_id AND w.clone_id=?4 AND w.branch=j.value->>'branch'
+WHERE w.task_id IS NULL OR w.directory_id IS NOT NULL
+LIMIT 1
+`
+
 // A report is validated before it can write anything. Use the current
 // managed ref's membership key, not the bridge-wide watermark, so unrelated
 // inventory changes do not invalidate a pending batch.
@@ -101,7 +123,7 @@ WITH observed AS MATERIALIZED (
   WHERE s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done'))
 )
 INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
-SELECT task_id,?4,?5,branch,base_sha,head_sha,bucket,cause,flags,unixepoch(),(SELECT bridge_id FROM vcs_clones WHERE clone_id=?4)
+SELECT task_id,?4,nullif(?5,''),branch,base_sha,head_sha,bucket,cause,flags,unixepoch(),(SELECT bridge_id FROM vcs_clones WHERE clone_id=?4)
 FROM observed WHERE true
 ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET
   base_sha=coalesce(nullif(task_work_refs.base_sha,''),excluded.base_sha),
@@ -110,7 +132,7 @@ ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET
     task_work_refs.reported_at=0 OR (task_work_refs.base_sha='' AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
     OR task_work_refs.bucket<>excluded.bucket OR task_work_refs.cause<>excluded.cause OR task_work_refs.flags<>excluded.flags
     THEN excluded.reported_at ELSE task_work_refs.reported_at END
-WHERE task_work_refs.directory_id=excluded.directory_id AND (
+WHERE task_work_refs.directory_id IS excluded.directory_id AND (
   task_work_refs.reported_at=0 OR (task_work_refs.base_sha='' AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
   OR task_work_refs.bucket<>excluded.bucket OR task_work_refs.cause<>excluded.cause
   OR task_work_refs.flags<>excluded.flags OR task_work_refs.offline<>0)
@@ -203,8 +225,10 @@ wd_recount :: proc(conn: ^Conn, owner, chain: string) -> domain.Domain_Error {
 wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fetched_at: i64) -> domain.Domain_Error {
 	conn := (^Conn)(ctx)
 	if !outbox_uow_owns(conn) do return wd_error("work delivery report requires a unit of work")
+	path_scope := strings.has_prefix(r.directory_id, WD_PATH_SCOPE_PREFIX)
 	args := [?]WD_Arg{r.directory_id,owner,bridge}
-	stmt, err := wd_prepare(conn, WD_DIRECTORY, args[:])
+	scope: cstring = WD_PATH_SCOPE if path_scope else WD_DIRECTORY
+	stmt, err := wd_prepare(conn, scope, args[:])
 	if err.code != .None do return err
 	rc := sqlite3_step(stmt)
 	if rc != SQLITE_ROW {
@@ -235,7 +259,8 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 		if marshal_err != nil do return wd_error("could not encode work delivery rows")
 		rows = string(body)
 		row_args := [?]WD_Arg{rows,owner,chain,clone,r.directory_id,r.inventory_revision,bridge}
-		check, check_err := wd_prepare(conn, WD_VALIDATE_SCOPE, row_args[:])
+		validate: cstring = WD_VALIDATE_PATH_SCOPE if path_scope else WD_VALIDATE_SCOPE
+		check, check_err := wd_prepare(conn, validate, row_args[:4] if path_scope else row_args[:])
 		if check_err.code != .None do return check_err
 		rc = sqlite3_step(check)
 		stale := rc == SQLITE_ROW && sqlite3_column_int64(check,0)==2
@@ -261,7 +286,7 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 		sqlite3_finalize(insert)
 		if rc != SQLITE_DONE do return wd_error("could not finish work delivery clone")
 	}
-	if destination == "" {
+	if destination == "" && !path_scope {
 		_, err = wd_exec(conn,"UPDATE task_chain_directories SET destination_ref=?1 WHERE directory_id=?2 AND owner_user_id=?3 AND bridge_id=?4",r.destination_ref,r.directory_id,owner,bridge)
 		if err.code != .None do return err
 	}
@@ -272,7 +297,7 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 	if len(r.rows) > 0 {
 		_, err = wd_exec(conn, WD_INTEGRATION_EVENTS,rows,owner,chain)
 		if err.code != .None do return err
-		err = wd_apply_observations(conn,rows,owner,chain,clone,r.directory_id)
+		err = wd_apply_observations(conn,rows,owner,chain,clone,"" if path_scope else r.directory_id)
 		if err.code != .None do return err
 	}
 	if r.kind == "full_snapshot" {

@@ -1288,3 +1288,141 @@ test_wd_CX_H15_action_placement_has_no_hot_table_scan :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t,plans,6)
 }
+
+wd_path_scope :: proc(f: ^WD_Fixture, path: string, chain := "chain_a") -> string {
+	sql := fmt.tprintf("SELECT clone_id FROM vcs_clones WHERE bridge_id='bridge_a' AND path='%s'",path)
+	return fmt.tprintf("wdpath:%d:%s",wd_scalar(f,strings.clone_to_cstring(sql,context.temp_allocator)),chain)
+}
+
+@(test)
+test_wd_path_registration_is_inventoried_and_observed_through_reports :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	second_task := exec(&f.conn,`INSERT INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
+		VALUES('task_0001','chain_a','alice','Second task','','');`)
+	if !testing.expect(t,second_task) do return
+	base := wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='alice' AND bridge='bridge_a'")
+	reg := domain.Work_Registration{path="/actual/task-worktree",branch="ticket/work",base_sha=WD_HEAD_A,repo=wd_sample().repo}
+	err := delivery.register(&f.service,f.agent,"task_0000",reg)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	scope := wd_path_scope(&f,reg.path)
+	full, _, read_err := wd_inventory(&f.conn,"alice","bridge_a",{since=base,limit=10})
+	if !testing.expect(t,read_err.code==.None,read_err.message) do return
+	if !testing.expect_value(t,len(full.items),2) do return
+	dir := full.items[0]
+	testing.expect_value(t,dir.directory_id,scope)
+	testing.expect_value(t,dir.task_id,"")
+	testing.expect_value(t,dir.path,reg.path)
+	testing.expect_value(t,dir.vcs_kind,"git")
+	ref := full.items[1]
+	testing.expect_value(t,ref.directory_id,scope)
+	testing.expect_value(t,ref.task_id,"task_0000")
+	testing.expect_value(t,ref.branch,reg.branch)
+	testing.expect_value(t,ref.base_sha,WD_HEAD_A)
+	testing.expect_value(t,ref.path,"")
+	testing.expect(t,ref.manual)
+	// The chain directory on bridge_a has no ref: it is announced only by its
+	// own key, which 309 seeded and this migration leaves alone.
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE directory='dir_a' AND removed=0"),i64(1))
+
+	// A replayed registration announces nothing new.
+	err=delivery.register(&f.service,f.agent,"task_0000",reg)
+	testing.expect(t,err.code==.None,err.message)
+	same, _, _ := wd_inventory(&f.conn,"alice","bridge_a",{since=full.inventory_revision,limit=10})
+	testing.expect_value(t,len(same.items),0)
+
+	// The bridge reports under the scope key; the registered ref leaves unknown.
+	report := wd_sample({{task_id="task_0000",branch=reg.branch,base_sha=WD_HEAD_A,head_sha=WD_HEAD_B,bucket="unpushed"}})
+	report.directory_id=scope
+	report.kind="full_snapshot"
+	report.inventory_revision=full.inventory_revision
+	wd_apply_ok(t,&f,report)
+	testing.expect_value(t,wd_scalar(&f,"SELECT bucket FROM task_work_refs WHERE task_id='task_0000' AND directory_id IS NULL AND head_sha='"+WD_HEAD_B+"'"),i64(4))
+	testing.expect_value(t,wd_scalar(&f,"SELECT bucket FROM task_work_state WHERE task_id='task_0000'"),i64(4))
+	testing.expect_value(t,wd_scalar(&f,"SELECT pending_tasks FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT unknown FROM chain_work_rollup WHERE chain_id='chain_a'"),i64(0))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_chain_directories WHERE directory_id='dir_a' AND destination_ref=''"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs"),i64(1))
+
+	// Refused: a stale binding, another bridge, a row outside the scope.
+	stale := report
+	stale.inventory_revision=full.inventory_revision-1
+	testing.expect_value(t,delivery.apply_report(&f.service,f.bridge,stale).code,domain.Error_Code.Conflict)
+	other := f.bridge
+	other.bridge_id="bridge_b"
+	testing.expect_value(t,delivery.apply_report(&f.service,other,report).code,domain.Error_Code.Not_Found)
+	outside := report
+	outside.rows=[]domain.Work_Observation{{task_id="task_0001",branch=reg.branch,head_sha=WD_HEAD_C,bucket="unpushed"}}
+	testing.expect_value(t,delivery.apply_report(&f.service,f.bridge,outside).code,domain.Error_Code.Not_Found)
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs"),i64(1))
+
+	// A second ref shares the scope; the scope goes with its last ref.
+	err=delivery.register(&f.service,f.agent,"task_0001",reg)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	second, _, _ := wd_inventory(&f.conn,"alice","bridge_a",{since=full.inventory_revision,limit=10})
+	if !testing.expect_value(t,len(second.items),1) do return
+	testing.expect_value(t,second.items[0].task_id,"task_0001")
+	testing.expect(t,exec(&f.conn,`DELETE FROM tasks WHERE task_id='task_0000';`))
+	first_gone, _, _ := wd_inventory(&f.conn,"alice","bridge_a",{since=second.inventory_revision,limit=10})
+	if !testing.expect_value(t,len(first_gone.items),1) do return
+	testing.expect(t,first_gone.items[0].removed)
+	testing.expect_value(t,first_gone.items[0].task_id,"task_0000")
+	testing.expect(t,exec(&f.conn,`DELETE FROM task_work_refs WHERE task_id='task_0001';`))
+	last_gone, _, _ := wd_inventory(&f.conn,"alice","bridge_a",{since=first_gone.inventory_revision,limit=10})
+	if !testing.expect_value(t,len(last_gone.items),2) do return
+	for tombstone in last_gone.items {
+		testing.expect(t,tombstone.removed)
+		testing.expect_value(t,tombstone.directory_id,scope)
+	}
+	after, _, _ := wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=10})
+	if !testing.expect_value(t,len(after.items),1) do return
+	testing.expect_value(t,after.items[0].directory_id,"dir_a")
+
+	// Registering again revives the scope at a new revision.
+	err=delivery.register(&f.service,f.agent,"task_0001",reg)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	revived, _, _ := wd_inventory(&f.conn,"alice","bridge_a",{since=last_gone.inventory_revision,limit=10})
+	if !testing.expect_value(t,len(revived.items),2) do return
+	testing.expect(t,!revived.items[0].removed)
+	testing.expect_value(t,revived.items[0].path,reg.path)
+	testing.expect_value(t,revived.items[1].task_id,"task_0001")
+}
+
+@(test)
+test_wd_path_inventory_migration_backfills_existing_registrations :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f,stop_before="314_work_delivery_path_inventory.sql") do return
+	seeded := exec(&f.conn,`
+		INSERT INTO vcs_repos(repo_id,owner_user_id,repo_key,provider) VALUES(41,'alice','https://example.org/work','git');
+		INSERT INTO vcs_clones(clone_id,repo_id,bridge_id,path) VALUES(41,41,'bridge_a','/hamwt/task'),(42,41,'bridge_a','/repo');
+		INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual,bridge_id)
+		VALUES('task_0000',41,NULL,'ticket/path','','',2,0,0,0,1,'bridge_a'),
+		      ('task_0000',42,'dir_a','ticket/dir','','',2,0,0,0,1,'bridge_a'),
+		      ('task_z',41,NULL,'ticket/foreign','','',2,0,0,0,1,'bridge_a');
+	`)
+	if !testing.expect(t,seeded) do return
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE directory GLOB 'wdpath:*'"),i64(0))
+	before := wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='alice' AND bridge='bridge_a'")
+	migrated, err := run_migrations(&f.conn)
+	if !testing.expect(t,migrated,err.message) do return
+	testing.expect(t,migration_applied(&f.conn,"314_work_delivery_path_inventory.sql"))
+	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='alice' AND bridge='bridge_a'"),before+1)
+	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='bob' AND bridge='bridge_a'"),i64(1))
+	full, _, read_err := wd_inventory(&f.conn,"alice","bridge_a",{since=before,limit=10})
+	if !testing.expect(t,read_err.code==.None,read_err.message) do return
+	if !testing.expect_value(t,len(full.items),2) do return
+	testing.expect_value(t,full.items[0].directory_id,"wdpath:41:chain_a")
+	testing.expect_value(t,full.items[0].path,"/hamwt/task")
+	testing.expect_value(t,full.items[1].task_id,"task_0000")
+	testing.expect_value(t,full.items[1].branch,"ticket/path")
+	bob_items, _, _ := wd_inventory(&f.conn,"bob","bridge_a",{since=-1,limit=10})
+	if !testing.expect_value(t,len(bob_items.items),2) do return
+	testing.expect_value(t,bob_items.items[0].directory_id,"wdpath:41:chain_z")
+	// The directory-backed ref keeps its 309 key; nothing is duplicated.
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE task='task_0000'"),i64(2))
+	migrated, err = run_migrations(&f.conn)
+	testing.expect(t,migrated,err.message)
+	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='alice' AND bridge='bridge_a'"),before+1)
+}
