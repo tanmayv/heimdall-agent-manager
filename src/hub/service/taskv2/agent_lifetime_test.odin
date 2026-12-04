@@ -9,6 +9,7 @@ package taskv2
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import jsonx "odin_test:lib/jsonx"
@@ -410,8 +411,12 @@ test_t8_review_checkpoint_keeps_reviewer :: proc(t: ^testing.T) {
 	r_gen := run_count_of(fx, "inst_r2")
 
 	wake_log_reset(log)
-	_, checkpointed, cerr := lease_handoff(&fx.svc, inst_auth("inst_r2"), {summary = "checkpoint obsolete review"})
+	receipt: contracts.Memory_Citation_Receipt
+	checkpoint_summary := strings.concatenate({"  ", strings.repeat("a", 4095, context.temp_allocator), "é mem_truncated"}, context.temp_allocator)
+	_, checkpointed, cerr := lease_handoff(&fx.svc, inst_auth("inst_r2"),
+		{summary = checkpoint_summary, handoff_json = `{"decisions":["mem_discarded"]}`}, &receipt)
 	if !testing.expectf(t, checkpointed, "checkpoint: %s", cerr.message) do return
+	testing.expect(t, receipt.summary_trimmed && receipt.summary_bytes == 4095 && !receipt.details_saved, "receipt excludes the UTF-8 cut and generated ellipsis")
 	_, r2_held := lease_of(fx, "inst_r2")
 	testing.expect(t, !r2_held, "checkpoint released the review lease")
 	testing.expect(t, !wake_log_has_stop(log, "inst_r2"), "review checkpoint does not stop the reviewer")

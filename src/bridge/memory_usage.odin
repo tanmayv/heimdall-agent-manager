@@ -53,49 +53,66 @@ bridge_memory_citations :: proc(text: string, ids: ^[dynamic]string) {
 	}
 }
 
-bridge_memory_citation_ids :: proc(params: string, fields: []string, include_handoff: bool = false) -> []string {
+// A receipt can stop mid-token. Do not count that prefix as a different
+// memory ID. Apply the byte extent to the input before decrypting vault text.
+bridge_memory_scan_citation_field :: proc(v: json.Value, ids: ^[dynamic]string, extent: int = -1, trim: bool = false) {
+	if arr, array := v.(json.Array); array {
+		if extent == -1 {
+			for entry in arr {
+				if _, ok := entry.(json.String); ok do bridge_memory_scan_citation_field(entry, ids)
+			}
+		}
+		return
+	}
+	s, ok := v.(json.String)
+	if !ok do return
+	text := string(s)
+	if trim do text = strings.trim_space(text)
+	if extent >= 0 {
+		if extent > len(text) do return
+		cut := extent
+		if cut < len(text) && contracts.memory_usage_id_byte(text[cut]) {
+			for cut > 0 && contracts.memory_usage_id_byte(text[cut-1]) do cut -= 1
+		}
+		text = text[:cut]
+	}
+	plain := bridge_bootstrap_decrypt_owned(strings.clone(text))
+	defer delete(plain)
+	bridge_memory_citations(plain, ids)
+}
+
+// The Hub confirms which input fields survived each committed lease variant.
+// Do not infer persistence from a 2xx, or count a nested summary which the
+// Hub overwrites in all full handoff facets.
+bridge_memory_write_citation_ids :: proc(method, params: string, relay: Bridge_Local_Relay_Result) -> []string {
+	if !relay.ok || relay.status < 200 || relay.status >= 300 do return nil
+	switch method {
+	case "agent.task.comment", "agent.lease.submit", "agent.lease.handoff", "agent.lease.switch", "agent.lease.block":
+	case: return nil
+	}
 	value, err := json.parse_string(params, allocator = context.temp_allocator)
 	if err != nil do return nil
 	obj, ok := value.(json.Object)
 	if !ok do return nil
 	ids := make([dynamic]string, context.temp_allocator)
-	scan :: proc(v: json.Value, ids: ^[dynamic]string) {
-		s, ok := v.(json.String)
-		if !ok do return
-		plain := bridge_bootstrap_decrypt_owned(strings.clone(string(s)))
-		defer delete(plain)
-		bridge_memory_citations(plain, ids)
+	if method == "agent.task.comment" {
+		bridge_memory_scan_citation_field(obj["body"], &ids)
+		return ids[:]
 	}
-	scan_field :: proc(v: json.Value, ids: ^[dynamic]string) {
-		if arr, array := v.(json.Array); array {
-			for entry in arr do scan(entry, ids)
-		} else {
-			scan(v, ids)
+	envelope: struct {data: struct {memory_citation_receipt: contracts.Memory_Citation_Receipt}}
+	if json.unmarshal_string(relay.body, &envelope, allocator = context.temp_allocator) != nil do return nil
+	receipt := envelope.data.memory_citation_receipt
+	if receipt.summary_bytes > 0 {
+		bridge_memory_scan_citation_field(obj["summary"], &ids, receipt.summary_bytes, receipt.summary_trimmed)
+	}
+	if receipt.details_saved {
+		if handoff, valid := obj["handoff"].(json.Object); valid {
+			bridge_memory_scan_citation_field(handoff["decisions"], &ids)
+			bridge_memory_scan_citation_field(handoff["dead_ends"], &ids)
+			bridge_memory_scan_citation_field(handoff["next_steps"], &ids, receipt.next_steps_bytes)
 		}
-	}
-	for key in fields do scan_field(obj[key], &ids)
-	if handoff, valid := obj["handoff"].(json.Object); valid && include_handoff {
-		for key in ([]string{"summary", "decisions", "dead_ends", "next_steps"}) do scan_field(handoff[key], &ids)
 	}
 	return ids[:]
-}
-
-// Classify the committed write, not the client's attempted parameters. Block
-// may park a lease without a handoff; the Hub acknowledges it separately.
-bridge_memory_write_citation_ids :: proc(method, params: string, relay: Bridge_Local_Relay_Result) -> []string {
-	if !relay.ok || relay.status < 200 || relay.status >= 300 do return nil
-	switch method {
-	case "agent.task.comment":
-		return bridge_memory_citation_ids(params, {"body"})
-	case "agent.lease.submit", "agent.lease.handoff", "agent.lease.switch":
-		return bridge_memory_citation_ids(params, {"summary"}, include_handoff = true)
-	case "agent.lease.block":
-		reply: struct { data: struct { handoff_saved: bool } }
-		if json.unmarshal_string(relay.body, &reply, allocator = context.temp_allocator) == nil && reply.data.handoff_saved {
-			return bridge_memory_citation_ids(params, {"summary"})
-		}
-	}
-	return nil
 }
 
 bridge_report_memory_write_citations :: proc(method, params: string, relay: Bridge_Local_Relay_Result) {

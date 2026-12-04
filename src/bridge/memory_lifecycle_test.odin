@@ -7,6 +7,7 @@ import "core:time"
 import jsonx "odin_test:lib/jsonx"
 import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
+import transport "odin_test:hub/transport/http"
 import platform "odin_test:hub/platform"
 
 @(test)
@@ -75,32 +76,57 @@ bt_memory_similarity_does_not_cross_scope_owner_or_status :: proc(t: ^testing.T)
 
 @(test)
 bt_memory_citations_include_nested_handoff_decisions :: proc(t: ^testing.T) {
-	ids := bridge_memory_citation_ids(`{"summary":"Used mem_summary, not premem_false","handoff":{"decisions":["Reviewed (mem_decision)."],"next_steps":"See mem_next."},"unrelated":"mem_ignored"}`, {"summary"}, include_handoff = true)
+	params :: `{"summary":"Used mem_summary, not premem_false","handoff":{"summary":"mem_overwritten","decisions":["Reviewed (mem_decision)."],"next_steps":"See mem_next."},"unrelated":"mem_ignored"}`
+	relay := memory_citation_test_relay({summary_bytes=len("Used mem_summary, not premem_false"), details_saved=true, next_steps_bytes=len("See mem_next.")})
+	ids := bridge_memory_write_citation_ids("agent.lease.switch", params, relay)
 	if !testing.expect_value(t, len(ids), 3) do return
 	testing.expect_value(t, ids[0], "mem_summary")
 	testing.expect_value(t, ids[1], "mem_decision")
 	testing.expect_value(t, ids[2], "mem_next")
 }
 
+memory_citation_test_relay :: proc(receipt: contracts.Memory_Citation_Receipt) -> Bridge_Local_Relay_Result {
+	encoded, _ := json.marshal(struct {data: struct {memory_citation_receipt: contracts.Memory_Citation_Receipt}}{{receipt}}, allocator = context.temp_allocator)
+	return {ok=true, status=200, body=string(encoded)}
+}
+
 @(test)
 bt_memory_write_citations_require_committed_switch_or_block_handoff :: proc(t: ^testing.T) {
 	params :: `{"summary":"Used mem_summary","handoff":{"decisions":["Chose mem_decision"]},"waiting_on":{"reason":"Ignore mem_reason"}}`
-	good := Bridge_Local_Relay_Result{ok=true, status=200, body=`{"data":{"handoff_saved":true}}`}
-	bad := Bridge_Local_Relay_Result{ok=true, status=409, body=good.body}
+	full := memory_citation_test_relay({summary_bytes=len("Used mem_summary"), details_saved=true, next_steps_bytes=-1})
+	bad := Bridge_Local_Relay_Result{ok=true, status=409, body=full.body}
 	ambiguous := Bridge_Local_Relay_Result{ok=false, status=0}
-	for method in ([]string{"agent.lease.switch", "agent.lease.block"}) {
+	for method in ([]string{"agent.lease.switch", "agent.lease.block", "agent.lease.handoff"}) {
 		testing.expect_value(t, len(bridge_memory_write_citation_ids(method, params, bad)), 0)
 		testing.expect_value(t, len(bridge_memory_write_citation_ids(method, params, ambiguous)), 0)
 	}
-	switched := bridge_memory_write_citation_ids("agent.lease.switch", params, good)
+	switched := bridge_memory_write_citation_ids("agent.lease.switch", params, full)
 	if !testing.expect_value(t, len(switched), 2) do return
 	testing.expect_value(t, switched[0], "mem_summary")
 	testing.expect_value(t, switched[1], "mem_decision")
-	blocked := bridge_memory_write_citation_ids("agent.lease.block", params, good)
+	only_summary := memory_citation_test_relay({summary_bytes=len("Used mem_summary")})
+	blocked := bridge_memory_write_citation_ids("agent.lease.block", params, only_summary)
 	if !testing.expect_value(t, len(blocked), 1) do return
 	testing.expect_value(t, blocked[0], "mem_summary")
-	good.body = `{"data":{"handoff_saved":false}}`
-	testing.expect_value(t, len(bridge_memory_write_citation_ids("agent.lease.block", params, good)), 0)
+	testing.expect_value(t, len(bridge_memory_write_citation_ids("agent.lease.block", params, memory_citation_test_relay({}))), 0)
+}
+
+@(test)
+bt_memory_summary_only_handoff_never_reports_discarded_or_partial_ids :: proc(t: ^testing.T) {
+	params :: `{"summary":"  Saved mem_visible, half mem_prefix_full and mem_after","handoff":{"decisions":["mem_discarded"]}}`
+	relay := memory_citation_test_relay({summary_bytes=len("Saved mem_visible, half mem_prefix"), summary_trimmed=true})
+	ids := bridge_memory_write_citation_ids("agent.lease.handoff", params, relay)
+	if !testing.expect_value(t, len(ids), 1) do return
+	testing.expect_value(t, ids[0], "mem_visible")
+	probe :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
+		body, ok := req.body.(httpc.Json_Body)
+		if !ok do return {}, .Invalid_Body
+		got: contracts.Memory_Usage_Report
+		if json.unmarshal_string(string(body.encoded), &got, allocator=context.temp_allocator) != nil || len(got.deltas) != 1 do return {}, .Invalid_Body
+		if got.deltas[0].memory_id != "mem_visible" || got.deltas[0].cited != 1 do return {}, .Invalid_Body
+		return {status=200}, .None
+	}
+	testing.expect(t, bridge_report_memory_usage(.Cited, ids, "http://example.invalid", "fixture", probe))
 }
 
 @(test)
@@ -126,4 +152,32 @@ bt_memory_similarity_keeps_opaque_tied_page_cursor :: proc(t: ^testing.T) {
 		{instance_token="fixture", agent_instance_id="inst_fixture"}, probe)
 	testing.expect(t, strings.contains(result, `"memory_id":"mem_z"`), "only the next tied page has a match")
 	testing.expect(t, !strings.contains(result, `"memory_id":"mem_a"`))
+}
+
+// Exercise the exact receipts produced by real Hub HTTP handlers and their
+// committed SQLite writes all the way through the Bridge's ids-only POST.
+@(test)
+bt_memory_citations_follow_committed_handoff_wire_end_to_end :: proc(t: ^testing.T) {
+	probe :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
+		body, ok := req.body.(httpc.Json_Body)
+		if !ok do return {}, .Invalid_Body
+		report: contracts.Memory_Usage_Report
+		if json.unmarshal_string(string(body.encoded), &report, allocator=context.temp_allocator) != nil do return {}, .Invalid_Body
+		want := []string{"mem_summary"} if len(report.deltas) == 1 else []string{"mem_visible", "mem_decision"}
+		if len(report.deltas) != len(want) do return {}, .Invalid_Body
+		for row, i in report.deltas {
+			if row.memory_id != want[i] || row.cited != 1 || row.delivered != 0 || row.retrieved != 0 do return {}, .Invalid_Body
+		}
+		return {status=200}, .None
+	}
+	for scenario in ([]struct {method: string, fixture: proc(^testing.T) -> (string, transport.Response, bool), count: int}{
+		{"agent.lease.handoff", transport.memory_waiting_citation_fixture, 1},
+		{"agent.lease.switch", transport.memory_switch_citation_fixture, 2},
+	}) {
+		params, response, ok := scenario.fixture(t)
+		if !testing.expect(t, ok) do return
+		ids := bridge_memory_write_citation_ids(scenario.method, params, {ok=true, status=response.status, body=response.body})
+		if !testing.expect_value(t, len(ids), scenario.count) do return
+		testing.expect(t, bridge_report_memory_usage(.Cited, ids, "http://example.invalid", "fixture", probe))
+	}
 }

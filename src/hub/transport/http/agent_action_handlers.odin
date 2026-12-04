@@ -58,6 +58,7 @@ Lease_Next_Wire :: struct {
 	task:   Maybe(Simple_Task_Wire) `json:"task"`,
 	pack:   json.Value      `json:"pack"`,
 	pack_version: string    `json:"pack_version,omitempty"`,
+	memory_citation_receipt: Maybe(contracts.Memory_Citation_Receipt) `json:"memory_citation_receipt,omitempty"`,
 }
 
 make_lease_wire :: proc(l: domain.Task_Lease) -> Task_Lease_Wire {
@@ -131,7 +132,7 @@ agent_action_lease_submit_handler :: proc(ctx: rawptr, req: Request) -> Response
 	if !sok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_submit", fmt.tprintf("submitted %s (%s)", res.task.task_id, res.outcome))
 	data, _ := json.marshal(make_simple_task_wire(res.task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
-	body := with_verify_removed_warnings(fmt.tprintf("{{\"outcome\":\"%s\",\"task\":%s}}", res.outcome, string(data)), submit_verify_removed_fields(params))
+	body := with_verify_removed_warnings(fmt.tprintf("{{\"outcome\":\"%s\",\"task\":%s,\"memory_citation_receipt\":%s}}", res.outcome, string(data), citation_receipt_json(res.citation_receipt)), submit_verify_removed_fields(params))
 	return respond_success(body, req.request_id, auth_ctx_server_time(req), 200)
 }
 
@@ -162,11 +163,12 @@ agent_action_lease_handoff_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	if !ok do return resp
 	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
 	params := verbatim_params(req.body)
-	task, hok, err := taskv2.lease_handoff(h.task_engine, auth, taskv2.Handoff_Input{lease_id = json_string(params, "lease_id"), summary = json_string(params, "summary"), handoff_json = verbatim_field(params, "handoff"), vcs_json = verbatim_field(params, "vcs")})
+	receipt: contracts.Memory_Citation_Receipt
+	task, hok, err := taskv2.lease_handoff(h.task_engine, auth, taskv2.Handoff_Input{lease_id = json_string(params, "lease_id"), summary = json_string(params, "summary"), handoff_json = verbatim_field(params, "handoff"), vcs_json = verbatim_field(params, "vcs")}, &receipt)
 	if !hok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_handoff", fmt.tprintf("handed off %s", task.task_id))
 	data, _ := json.marshal(make_simple_task_wire(task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
-	return respond_success(fmt.tprintf("{{\"task\":%s}}", string(data)), req.request_id, auth_ctx_server_time(req), 200)
+	return respond_success(fmt.tprintf("{{\"task\":%s,\"memory_citation_receipt\":%s}}", string(data), citation_receipt_json(receipt)), req.request_id, auth_ctx_server_time(req), 200)
 }
 
 // POST /api/v1/agent-actions/lease/switch  params: {lease_id?, task_id, summary, handoff?}
@@ -182,7 +184,7 @@ agent_action_lease_switch_handler :: proc(ctx: rawptr, req: Request) -> Response
 	res, sok, err := taskv2.lease_switch(h.task_engine, auth, taskv2.Switch_Input{lease_id = json_string(params, "lease_id"), task_id = json_string(params, "task_id"), summary = json_string(params, "summary"), handoff_json = verbatim_field(params, "handoff")})
 	if !sok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_switch", fmt.tprintf("switched from %s to %s", res.left.task_id, res.task.task_id))
-	wire := Lease_Next_Wire{status = "granted", lease = make_lease_wire(res.lease), task = make_simple_task_wire(res.task), pack = json_value_or_null(res.pack_json)}
+	wire := Lease_Next_Wire{status = "granted", lease = make_lease_wire(res.lease), task = make_simple_task_wire(res.task), pack = json_value_or_null(res.pack_json), memory_citation_receipt = res.citation_receipt}
 	data, _ := json.marshal(wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	return respond_success(string(data), req.request_id, auth_ctx_server_time(req), 200)
 }
@@ -200,12 +202,17 @@ agent_action_lease_block_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	if source == "" && json_key_present(params, contracts.BLOCK_QUESTION_SOURCE_KEY) {
 		return respond_error(domain.domain_error(.Validation_Failed, "source_message_id must be a nonempty string"), req.request_id)
 	}
-	handoff_saved := false
-	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = json_string(params, "summary"), user_ask_json = ask, source_message_id = source}, &handoff_saved)
+	receipt: contracts.Memory_Citation_Receipt
+	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = json_string(params, "summary"), user_ask_json = ask, source_message_id = source}, &receipt)
 	if !bok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_block", fmt.tprintf("blocked %s", task.task_id))
 	data, _ := json.marshal(make_simple_task_wire(task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
-	return respond_success(fmt.tprintf("{{\"task\":%s,\"handoff_saved\":%t}}", string(data), handoff_saved), req.request_id, auth_ctx_server_time(req), 200)
+	return respond_success(fmt.tprintf("{{\"task\":%s,\"memory_citation_receipt\":%s}}", string(data), citation_receipt_json(receipt)), req.request_id, auth_ctx_server_time(req), 200)
+}
+
+citation_receipt_json :: proc(receipt: contracts.Memory_Citation_Receipt) -> string {
+	raw, err := json.marshal(receipt, allocator = context.temp_allocator)
+	return string(raw) if err == nil else "null"
 }
 
 // Read optional metadata by presence and type. The facet extractor only

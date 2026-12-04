@@ -40,3 +40,14 @@ Memory_Archive_Page :: struct {
 Memory_Archive_Suggestions :: struct {
 	memories: []Memory_Archive_Metadata,
 }
+
+// Lease write receipt. These are the byte extents in the request that survived
+// the committed write, never handoff text or IDs derived on the Hub. Details
+// live only in the stored facet and exclude the overwritten nested summary.
+Memory_Citation_Receipt :: struct {
+	summary_bytes: int,
+	summary_trimmed: bool,
+	details_saved: bool,
+	// -1 means no string extent (none, or verbatim non-string next_steps).
+	next_steps_bytes: int,
+}

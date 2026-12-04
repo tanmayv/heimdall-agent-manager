@@ -55,6 +55,7 @@ Submit_Input :: struct {
 Submit_Result :: struct {
 	task:    domain.Task,
 	outcome: string, // in_review | done
+	citation_receipt: contracts.Memory_Citation_Receipt,
 }
 
 // lease_submit validates the summary, output contract and optional submission
@@ -95,7 +96,8 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 		return {}, false, oerr
 	}
 	actor := Actor{kind = ACTOR_AGENT, id = c.inst.agent_instance_id}
-	if !write_submit_facets(svc, &u, c.task, c.lease.attempt_no, input) {
+	handoff := handoff_body_json(input.summary, input.handoff_json)
+	if !write_submit_facets(svc, &u, c.task, c.lease.attempt_no, input, handoff) {
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, domain.domain_error(.Internal_Error, "failed to store the submission facets")
 	}
@@ -125,12 +127,12 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 	if !rok do return {}, false, rerr
 	if cerr.code != .None do return {}, false, cerr
 	fresh, _, _ := iface.taskchain_get_task(svc.repo, task.task_id)
-	return Submit_Result{task = fresh, outcome = "done" if fresh.state == .Done else "in_review"}, true, domain.Domain_Error{}
+	return Submit_Result{task = fresh, outcome = "done" if fresh.state == .Done else "in_review", citation_receipt = handoff_citation_receipt(handoff)}, true, domain.Domain_Error{}
 }
 
 @(private = "file")
-write_submit_facets :: proc(svc: ^Service, u: ^Uow, task: domain.Task, attempt_no: int, input: Submit_Input) -> bool {
-	if ok, _ := save_facet_verbatim(svc, task, attempt_no, FACET_HANDOFF, handoff_body_json(input.summary, input.handoff_json), FACET_WRITER_AGENT, u); !ok do return false
+write_submit_facets :: proc(svc: ^Service, u: ^Uow, task: domain.Task, attempt_no: int, input: Submit_Input, handoff: string) -> bool {
+	if ok, _ := save_facet_verbatim(svc, task, attempt_no, FACET_HANDOFF, handoff, FACET_WRITER_AGENT, u); !ok do return false
 	if strings.has_prefix(strings.trim_space(input.vcs_json), "{") {
 		if ok, _ := save_facet_verbatim(svc, task, attempt_no, FACET_VCS, input.vcs_json, FACET_WRITER_BRIDGE, u); !ok do return false
 	}
@@ -173,7 +175,8 @@ Handoff_Input :: struct {
 
 // lease_handoff: the holder gives the attempt up for a fresh holder (same
 // attempt number; the pack carries the handoff). Summary required.
-lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handoff_Input) -> (domain.Task, bool, domain.Domain_Error) {
+lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handoff_Input, receipt: ^contracts.Memory_Citation_Receipt = nil) -> (domain.Task, bool, domain.Domain_Error) {
+	if receipt != nil do receipt^ = {}
 	if strings.trim_space(input.summary) == "" do return {}, false, domain.domain_error(.Validation_Failed, "summary is required")
 	u, uok, uerr := begin_uow(svc)
 	if !uok do return {}, false, uerr
@@ -194,7 +197,8 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 		if deleted, _ := delete_claim(svc, claim); !deleted { _, _ = end_uow(svc, &u, false); return {}, false, lease_lost_error() }
 		p := json_begin()
 		json_str(&p, "lease_id", claim.lease_id); json_str(&p, "kind", claim.kind)
-		json_str(&p, "summary", strings.trim_space(input.summary))
+		summary := strings.trim_space(input.summary)
+		json_str(&p, "summary", summary)
 		_, saved, event_err := append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_AGENT, id = inst.agent_instance_id}, EV_CLAIM_RELEASED, json_end(&p))
 		if saved {
 			mark_instance_idle(svc, &u, inst.agent_instance_id, platform.clock_now(svc.clock))
@@ -204,17 +208,27 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 		}
 		_, cerr := end_uow(svc, &u, saved)
 		if !saved do return {}, false, event_err
+		if cerr.code == .None && receipt != nil do receipt^ = {summary_bytes = len(summary), summary_trimmed = true}
 		return task, cerr.code == .None, cerr
 	}
-	if task, handled, rok, rerr := review_checkpoint_handoff(svc, &u, auth, input); handled {
+	trimmed_summary := strings.trim_space(input.summary)
+	checkpoint_summary := truncate_utf8(trimmed_summary, 4096)
+	if task, handled, rok, rerr := review_checkpoint_handoff(svc, &u, auth, input.lease_id, checkpoint_summary); handled {
 		_, cerr := end_uow(svc, &u, rok)
 		if !rok do return {}, false, rerr
 		if cerr.code != .None do return {}, false, cerr
+		if receipt != nil {
+			// The generated ellipsis is not a byte from the client's summary.
+			bytes := len(checkpoint_summary)
+			if len(trimmed_summary) > 4096 do bytes -= len("…")
+			receipt^ = {summary_bytes = bytes, summary_trimmed = true}
+		}
 		return task, true, domain.Domain_Error{}
 	}
 	c, ok, err := work_lease_caller(svc, auth, input.lease_id)
 	if !ok { _, _ = end_uow(svc, &u, false); return {}, false, err }
-	if fok, _ := save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff_body_json(input.summary, input.handoff_json), FACET_WRITER_AGENT, &u); !fok {
+	handoff := handoff_body_json(input.summary, input.handoff_json)
+	if fok, _ := save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff, FACET_WRITER_AGENT, &u); !fok {
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, domain.domain_error(.Internal_Error, "failed to store the handoff")
 	}
@@ -224,6 +238,7 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 	if task, handled, err := attention_handoff_return(svc, &u, c.lease); handled || err.code != .None {
 		_, cerr := end_uow(svc, &u, err.code == .None)
 		if err.code != .None do return {}, false, err
+		if cerr.code == .None && receipt != nil do receipt^ = handoff_citation_receipt(handoff)
 		return task, cerr.code == .None, cerr
 	}
 	p := json_begin()
@@ -236,6 +251,7 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr
 	if cerr.code != .None do return {}, false, cerr
+	if receipt != nil do receipt^ = handoff_citation_receipt(handoff)
 	fresh, _, _ := iface.taskchain_get_task(svc.repo, task.task_id)
 	return fresh, true, domain.Domain_Error{}
 }
@@ -247,12 +263,12 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 // handled=false: the caller holds no review lease (the work handoff applies).
 // A review lease on a task that is not held still ends only with review post.
 @(private = "file")
-review_checkpoint_handoff :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Context, input: Handoff_Input) -> (task: domain.Task, handled: bool, ok: bool, err: domain.Domain_Error) {
+review_checkpoint_handoff :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_Context, lease_id, summary: string) -> (task: domain.Task, handled: bool, ok: bool, err: domain.Domain_Error) {
 	inst, iok, ierr := instance_from_auth(svc, auth)
 	if !iok do return {}, false, false, ierr
 	lease, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, inst.agent_instance_id)
 	if !held || lease.kind != domain.LEASE_KIND_REVIEW do return {}, false, false, {}
-	if strings.trim_space(input.lease_id) != "" && input.lease_id != lease.lease_id do return {}, true, false, lease_lost_error()
+	if strings.trim_space(lease_id) != "" && lease_id != lease.lease_id do return {}, true, false, lease_lost_error()
 	current, tok, terr := iface.taskchain_get_task(svc.repo, lease.task_id)
 	if !tok do return {}, true, false, terr
 	if !task_is_held(current) && !requirements_stale_review(svc, current) do return {}, true, false, domain.domain_error(.Conflict, "a review lease ends with `review post`; `lease handoff` is only for a requested checkpoint")
@@ -262,7 +278,7 @@ review_checkpoint_handoff :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_C
 	json_str(&p, "lease_id", lease.lease_id)
 	json_str(&p, "kind", domain.LEASE_KIND_REVIEW)
 	json_int(&p, "attempt_no", i64(lease.attempt_no))
-	json_str(&p, "summary", truncate_utf8(strings.trim_space(input.summary), 4096))
+	json_str(&p, "summary", summary)
 	fresh, _, rok, rerr := record_event(svc, u, current, Actor{kind = ACTOR_AGENT, id = inst.agent_instance_id}, EV_HANDOFF, json_end(&p))
 	if !rok do return {}, true, false, rerr
 	now := platform.clock_now(svc.clock)
@@ -291,6 +307,7 @@ Switch_Result :: struct {
 	lease:     domain.Task_Lease,
 	task:      domain.Task,
 	pack_json: string,
+	citation_receipt: contracts.Memory_Citation_Receipt,
 }
 
 // lease_switch hands the caller's current work lease off (non-counting, summary
@@ -306,7 +323,8 @@ lease_switch :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Switch_
 	if string(c.task.task_id) == strings.trim_space(input.task_id) { _, _ = end_uow(svc, &u, false); return {}, false, domain.domain_error(.Conflict, "already working on that task") }
 	chain, cok, cerr := iface.taskchain_get_chain(svc.repo, c.task.chain_id)
 	if !cok { _, _ = end_uow(svc, &u, false); return {}, false, cerr }
-	if fok, _ := save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff_body_json(input.summary, input.handoff_json), FACET_WRITER_AGENT, &u); !fok {
+	handoff := handoff_body_json(input.summary, input.handoff_json)
+	if fok, _ := save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff, FACET_WRITER_AGENT, &u); !fok {
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, domain.domain_error(.Internal_Error, "failed to store the handoff")
 	}
@@ -336,7 +354,7 @@ lease_switch :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Switch_
 	pack := build_pack_json(svc, chain, task, lease, c.inst)
 	_, ecerr := end_uow(svc, &u, true)
 	if ecerr.code != .None do return {}, false, ecerr
-	return Switch_Result{left = left, lease = lease, task = task, pack_json = pack}, true, domain.Domain_Error{}
+	return Switch_Result{left = left, lease = lease, task = task, pack_json = pack, citation_receipt = handoff_citation_receipt(handoff)}, true, domain.Domain_Error{}
 }
 
 // ---- lease.block -----------------------------------------------------------------------
@@ -349,8 +367,8 @@ Block_Input :: struct {
 	source_message_id: string, // optional exact agent chat question
 }
 
-lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_Input, handoff_saved: ^bool = nil) -> (domain.Task, bool, domain.Domain_Error) {
-	if handoff_saved != nil do handoff_saved^ = false
+lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_Input, receipt: ^contracts.Memory_Citation_Receipt = nil) -> (domain.Task, bool, domain.Domain_Error) {
+	if receipt != nil do receipt^ = {}
 	waiting := strings.trim_space(input.waiting_on_json)
 	if !strings.has_prefix(waiting, "{") || !strings.has_suffix(waiting, "}") do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on {kind, reason} is required")
 	if jsonx.has_key(waiting, "user_ask", true) do return {}, false, domain.domain_error(.Validation_Failed, "provide user_ask next to waiting_on")
@@ -367,8 +385,10 @@ lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_In
 		return {}, false, aerr
 	}
 	stored_summary := false
+	handoff := ""
 	if strings.trim_space(input.summary) != "" {
-		stored_summary, _ = save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff_body_json(input.summary, ""), FACET_WRITER_AGENT, &u)
+		handoff = handoff_body_json(input.summary, "")
+		stored_summary, _ = save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff, FACET_WRITER_AGENT, &u)
 	}
 	p := json_begin()
 	json_str(&p, "lease_id", c.lease.lease_id)
@@ -393,7 +413,10 @@ lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_In
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr
 	if cerr.code != .None do return {}, false, cerr
-	if handoff_saved != nil do handoff_saved^ = stored_summary
+	if receipt != nil && stored_summary {
+		receipt^ = handoff_citation_receipt(handoff)
+		receipt.details_saved = false
+	}
 	fresh, _, _ := iface.taskchain_get_task(svc.repo, task.task_id)
 	return fresh, true, domain.Domain_Error{}
 }

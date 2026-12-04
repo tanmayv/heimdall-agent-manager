@@ -1,6 +1,7 @@
 package taskv2
 
 import "core:fmt"
+import contracts "odin_test:contracts"
 import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -454,4 +455,12 @@ fetch_file_at_commit :: proc(svc: ^Service, task: domain.Task, directory_id, rev
 	json_str(&o, "path", file_path)
 	json_str(&o, "content", raw)
 	return json_end(&o), true, domain.Domain_Error{}
+}
+
+// Calculate extents from the exact body passed to the successful facet write.
+// The Bridge already holds that request and can interpret the extents locally.
+handoff_citation_receipt :: proc(body: string) -> contracts.Memory_Citation_Receipt {
+	summary := jsonx.extract_string(body, "summary", "", true, context.temp_allocator)
+	next, has_next := jsonx.extract_string_found(body, "next_steps", true, context.temp_allocator)
+	return {summary_bytes = len(summary), details_saved = true, next_steps_bytes = len(next) if has_next else -1}
 }
