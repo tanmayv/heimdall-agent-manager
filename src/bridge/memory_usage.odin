@@ -60,7 +60,7 @@ bridge_topic_citations :: proc(text: string, ids: ^[dynamic]string) {
 		end := i
 		for end < len(text) && (contracts.memory_usage_id_byte(text[end]) || text[end] == ':') do end += 1
 		token := strings.trim_right(text[i:end], ":")
-		if recall_topic_citation_id(token) != "" do append(ids, strings.clone(token, context.temp_allocator))
+		if contracts.topic_id_valid(token) || recall_topic_citation_id(token) != "" do append(ids, strings.clone(token, context.temp_allocator))
 		i = end - 1
 	}
 }
@@ -138,6 +138,7 @@ bridge_report_memory_write_citations :: proc(method, params: string, relay: Brid
 	ids := bridge_memory_write_citation_ids(method, params, relay, open, &topics)
 	if len(topics) > 0 {
 		sync.rw_mutex_lock(&state.mutex)
+		generation := state.vault_generation
 		if !state.vault_locked && state.index.db != nil {
 			seen := make(map[string]bool, context.temp_allocator)
 			for token in topics {
@@ -147,6 +148,9 @@ bridge_report_memory_write_citations :: proc(method, params: string, relay: Brid
 			}
 		}
 		sync.rw_mutex_unlock(&state.mutex)
+		if state_arg == nil {
+			for token in topics do bridge_topic_health_capture(.Topic_Cited,token,generation)
+		}
 	}
 	if len(ids) == 0 do return
 	credential := bridge_credential_snapshot()

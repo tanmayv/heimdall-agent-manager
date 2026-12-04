@@ -320,6 +320,10 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 	vector: Recall_Query_Vector
 	if unlocked && plan.filter.kinds != "" && (raw_cursor == "" || cursor.model_fingerprint != "") do vector = vector_for(state, plan.query, buffer[:])
 
+	retrieved := make([dynamic]string,context.temp_allocator)
+	defer if state == &bridge_task_chain_search_state {
+		for citation in retrieved do bridge_topic_health_capture(.Topic_Retrieved,citation,initial_generation)
+	}
 	// No network under the index lock. The vault transition cannot complete
 	// while materializing a decrypted response.
 	sync.rw_mutex_lock(&state.mutex)
@@ -352,7 +356,10 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 		if !found do return bridge_local_response_error(request_id, "search_unavailable", "Bridge search index could not be queried")
 		count := min(len(hits), plan.limit)
 		for hit, i in hits[:count] {
-			if hit.kind == "topic-section" do recall_topic_record_use(&state.index, hit.id)
+			if hit.kind == "topic-section" {
+				recall_topic_record_use(&state.index,hit.id)
+				append(&retrieved,strings.clone(hit.id,context.temp_allocator))
+			}
 			value := agent_search_local_hit_value(hit)
 			hit_object := value.(json.Object)
 			hit_object["rank"] = json.Integer(cursor.offset+i+1)

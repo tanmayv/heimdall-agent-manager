@@ -73,7 +73,8 @@ bridge_recall_bundle :: proc(hits: []Task_Chain_Search_Hit, budget: int, fingerp
 }
 
 bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^Task_Chain_Search_State,
-	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience: Recall_Audience = {}) -> (string, []string) {
+	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience: Recall_Audience = {},
+	capture: ^string = nil, topic_ids: ^[dynamic]string = nil) -> (string, []string) {
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
 	object, ok := value.(json.Object)
@@ -128,6 +129,9 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 		hits, found = recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit, vector, time.now(), recall_query_closeness(object))
 		if !found do return bridge_local_response_error(request_id, "recall_unavailable", "Bridge recall index could not be queried"), nil
 	}
+	if capture != nil && !state.vault_locked && state.index.recall_ready && initial_generation == state.vault_generation {
+		capture^ = plan.query
+	}
 	bundle := bridge_recall_bundle(hits, budget, fp, notes[:])
 	wire, encode_err := json.marshal(bundle, allocator = ta)
 	if encode_err != nil do return bridge_local_response_error(request_id, "recall_unavailable", "Could not encode recall bundle"), nil
@@ -135,7 +139,10 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 	ids := make([dynamic]string, 0, len(bundle.items), ta)
 	for item in bundle.items {
 		if item.source.kind == "memory" do append(&ids, strings.clone(item.source.id, ta))
-		if item.source.kind == "topic-section" do recall_topic_record_use(&state.index, item.source.id)
+		if item.source.kind == "topic-section" {
+			recall_topic_record_use(&state.index,item.source.id)
+			if topic_ids != nil do append(topic_ids,strings.clone(item.source.id,ta))
+		}
 	}
 	return bridge_local_response_data(request_id, string(wire)), ids[:]
 }
@@ -147,7 +154,15 @@ bridge_recall_index_admission :: proc(state: ^Task_Chain_Search_State) -> (i64, 
 }
 
 bridge_agent_recall_rpc :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch) -> string {
-	reply, ids := bridge_agent_recall_rpc_via(request_id, params, bridge_enrolled_owner_user_id(bridge_config.daemon_id), &bridge_task_chain_search_state, audience = bridge_recall_audience(rec, fetch))
+	audience := bridge_recall_audience(rec,fetch)
+	query: string
+	topics := make([dynamic]string,context.temp_allocator)
+	generation, _ := bridge_task_chain_search_admission()
+	reply, ids := bridge_agent_recall_rpc_via(request_id,params,bridge_enrolled_owner_user_id(bridge_config.daemon_id),
+		&bridge_task_chain_search_state,audience=audience,capture=&query,topic_ids=&topics)
+	// Rank filters are not provenance. K2 resolves these scope IDs separately.
+	bridge_topic_query_capture(.Recall,query,"",audience.conversation_id,audience.project_id,generation)
+	for citation in topics do bridge_topic_health_capture(.Topic_Retrieved,citation,generation)
 	if len(ids) > 0 {
 		credential := bridge_credential_snapshot()
 		defer delete(credential)

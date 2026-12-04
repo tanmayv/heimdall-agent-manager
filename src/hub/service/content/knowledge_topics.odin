@@ -18,7 +18,7 @@ topic_viewer :: proc(s: ^Content_Service, auth: contracts.Auth_Context) -> (Topi
 	context.allocator = context.temp_allocator
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return {}, err
-	if contracts.is_user_auth(auth) do return {owner = owner}, {}
+	if contracts.is_user_auth(auth) || recall_completion_bridge_auth(auth) do return {owner = owner}, {}
 	if auth.kind != .Instance_Token || s.agents == nil do return {}, domain.domain_error(.Forbidden, "knowledge topics require a user or agent instance")
 	inst, found, _ := iface.agent_get_instance(s.agents, auth.agent_instance_id)
 	if !found do return {}, topic_not_found()
@@ -142,4 +142,78 @@ topic_apply :: proc(s: ^Content_Service, auth: contracts.Auth_Context, w: contra
 	if e := topic_validate_sealed(row.header, row.sections); e.code != .None do return {}, e
 	if e := s.content.update_topic(s.content.ctx, viewer.owner, row); e.code != .None do return {}, e
 	return {topic_id=row.topic_id, revision=row.revision+1}, {}
+}
+
+topic_automation_project :: proc(s: ^Content_Service, auth: contracts.Auth_Context) -> (string, domain.Domain_Error) {
+	context.allocator = context.temp_allocator
+	if !recall_completion_bridge_auth(auth) || s.projects == nil do return "", topic_not_found()
+	owner := domain.User_ID(auth.user_id)
+	// This pilot runs only on the named checkout. Resolve the possibly
+	// Bridge-specific path from owner-scoped project configuration.
+	projects, err := iface.project_list_by_owner(s.projects, owner, 10000)
+	if err.code != .None do return "", err
+	if len(projects) >= 10000 do return "", topic_not_found()
+	id := ""
+	for project in projects {
+		if project.state != .Active || project.owner_user_id != owner do continue
+		path := project.default_path
+		mapping, mapped, map_err := iface.project_get_bridge_path(s.projects, project.project_id, auth.bridge_id)
+		if map_err.code != .None && map_err.code != .Not_Found do return "", map_err
+		if mapped {
+			if mapping.owner_user_id != owner || !mapping.is_validated do continue
+			path = mapping.path
+		}
+		if path != contracts.Topic_Automation_Root do continue
+		if id != "" do return "", topic_not_found()
+		id = string(project.project_id)
+	}
+	if id == "" do return "", topic_not_found()
+	return id, {}
+}
+
+topic_automation_list :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, cursor: string) -> (contracts.Topic_Page, domain.Domain_Error) {
+	page, err := s.content.list_topics(s.content.ctx, domain.User_ID(auth.user_id), project, "", cursor, true)
+	page.project_id = project
+	return page, err
+}
+
+topic_automation_find :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, id: string) -> (contracts.Topic_Sealed, domain.Domain_Error) {
+	return topic_read(s.content, {owner=domain.User_ID(auth.user_id), project=project, agent=true}, id)
+}
+
+topic_automation_health :: proc(s: ^Content_Service, auth: contracts.Auth_Context, row: contracts.Topic_Sealed, revision: i64, sealed: string) -> domain.Domain_Error {
+	if !recall_completion_bridge_auth(auth) || len(sealed) > 1024 || !taskseal.is_sealed(sealed) || s.content.set_topic_health == nil {
+		return domain.domain_error(.Validation_Failed, "invalid sealed knowledge topic status")
+	}
+	return s.content.set_topic_health(s.content.ctx, domain.User_ID(auth.user_id), row.topic_id, revision, sealed)
+}
+
+topic_automation_memories :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project: string) -> (contracts.Topic_Automation_Memories, domain.Domain_Error) {
+	context.allocator = context.temp_allocator
+	if !recall_completion_bridge_auth(auth) do return {}, topic_not_found()
+	owner := domain.User_ID(auth.user_id)
+	rows, err := s.content.list_memories(s.content.ctx, owner)
+	if err.code != .None do return {}, err
+	eligible := make([dynamic]contracts.Topic_Automation_Memory, context.temp_allocator)
+	for m in rows {
+		if m.owner_user_id != owner || m.status != "active" || m.expires_at != "" ||
+		   (len(m.project_ids) > 0 && (len(m.project_ids) != 1 || string(m.project_ids[0]) != project)) ||
+		   len(m.agent_ids)+len(m.template_ids)+len(m.bridge_ids) != 0 ||
+		   !taskseal.is_sealed(m.body) || (m.title != "" && !taskseal.is_sealed(m.title)) { continue }
+		append(&eligible, contracts.Topic_Automation_Memory{m.memory_id,m.title,m.body})
+		if len(eligible) == 32 do break
+	}
+	return {eligible[:]}, {}
+}
+
+topic_automation_digests :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project: string, after: i64) -> (contracts.Topic_Automation_Digests, domain.Domain_Error) {
+	if !recall_completion_bridge_auth(auth) || s.content.list_topic_digests == nil do return {}, topic_not_found()
+	rows, err := s.content.list_topic_digests(s.content.ctx, domain.User_ID(auth.user_id), project, after)
+	return {rows}, err
+}
+
+topic_automation_chat :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, from_time, before_id: string) -> (contracts.Topic_Automation_Chat_Page,domain.Domain_Error) {
+	if !recall_completion_bridge_auth(auth) || s.content.list_topic_chat == nil do return {}, topic_not_found()
+	rows, err := s.content.list_topic_chat(s.content.ctx, domain.User_ID(auth.user_id), project, from_time, before_id)
+	return {rows},err
 }

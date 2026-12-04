@@ -908,6 +908,7 @@ MIGRATION_326_RECALL_TOPICS_CHAT :: #load("migrations/326_recall_topics_chat.sql
 MIGRATION_324_KNOWLEDGE_TOPICS :: #load("migrations/324_knowledge_topics.sql", string)
 MIGRATION_327_CHAIN_AUTO_ARCHIVE :: #load("migrations/327_chain_auto_archive.sql", string)
 MIGRATION_325_RECALL_COMPLETION :: #load("migrations/325_recall_completion.sql", string)
+MIGRATION_328_TOPIC_ENRICHMENT :: #load("migrations/328_topic_enrichment.sql", string)
 
 MIGRATION_322_RECALL_FILTER_METADATA :: #load("migrations/322_recall_filter_metadata.sql", string)
 MIGRATION_323_RECALL_HISTORY :: #load("migrations/323_recall_history_invalidations.sql", string)
@@ -1291,6 +1292,7 @@ migration_order :: [?]string {
 	"325_recall_completion.sql",
 	"326_recall_topics_chat.sql",
 	"327_chain_auto_archive.sql",
+	"328_topic_enrichment.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1940,6 +1942,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "324_knowledge_topics.sql" do return strings.clone(MIGRATION_324_KNOWLEDGE_TOPICS)
 	if name == "327_chain_auto_archive.sql" do return strings.clone(MIGRATION_327_CHAIN_AUTO_ARCHIVE)
 	if name == "325_recall_completion.sql" do return strings.clone(MIGRATION_325_RECALL_COMPLETION)
+	if name == "328_topic_enrichment.sql" do return strings.clone(MIGRATION_328_TOPIC_ENRICHMENT)
 	if name == "322_recall_filter_metadata.sql" do return strings.clone(MIGRATION_322_RECALL_FILTER_METADATA)
 	if name == "323_recall_history_invalidations.sql" do return strings.clone(MIGRATION_323_RECALL_HISTORY)
 	if name == "321_memory_lifecycle.sql" do return strings.clone(MIGRATION_321_MEMORY_LIFECYCLE)

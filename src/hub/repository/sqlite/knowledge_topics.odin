@@ -23,6 +23,7 @@ topic_read_columns :: proc(stmt: sqlite3_stmt) -> contracts.Topic_Sealed {
 		header = strings.clone(column_text_unowned(stmt, 4), context.temp_allocator),
 		sealed_key = strings.clone(column_text_unowned(stmt, 5), context.temp_allocator),
 		freshness = strings.clone(column_text_unowned(stmt, 6), context.temp_allocator),
+		sealed_health = strings.clone(column_text_unowned(stmt, 7), context.temp_allocator),
 	}
 }
 
@@ -30,7 +31,7 @@ content_list_topics_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, project, 
 	impl := (^Content_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness FROM knowledge_topics
+	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness, sealed_health FROM knowledge_topics
 		WHERE owner_user_id = ? AND topic_id > ? AND (project_id = '' OR project_id = ?)
 		  AND (? = 0 OR template_id = '' OR template_id = ?)
 		ORDER BY topic_id LIMIT ?;`
@@ -63,7 +64,7 @@ content_get_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: string)
 	impl := (^Content_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness, sections_json FROM knowledge_topics
+	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness, sealed_health, sections_json FROM knowledge_topics
 		WHERE owner_user_id = ? AND topic_id = ?;`
 	stmt: sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK do return {}, topic_storage_error()
@@ -74,7 +75,7 @@ content_get_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: string)
 	case SQLITE_DONE: return {}, domain.domain_error(.Not_Found, "knowledge topic not found")
 	case SQLITE_ROW:
 		topic := topic_read_columns(stmt)
-		if json.unmarshal_string(column_text_unowned(stmt, 7), &topic.sections, allocator = context.temp_allocator) != nil do return {}, topic_storage_error()
+		if json.unmarshal_string(column_text_unowned(stmt, 8), &topic.sections, allocator = context.temp_allocator) != nil do return {}, topic_storage_error()
 		return topic, {}
 	case: return {}, topic_storage_error()
 	}
@@ -128,4 +129,92 @@ content_update_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, topic: c
 	if rc != SQLITE_DONE do return topic_storage_error()
 	if count != 1 do return topic_conflict()
 	return {}
+}
+
+content_set_topic_health_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: string, revision: i64, sealed_health: string) -> domain.Domain_Error {
+	impl := (^Content_Repo_SQLite)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(impl.conn.db, "UPDATE knowledge_topics SET sealed_health=? WHERE owner_user_id=? AND topic_id=? AND revision=?;", -1, &stmt, nil) != SQLITE_OK do return topic_storage_error()
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, sealed_health)
+	bind_text(stmt, 2, string(owner))
+	bind_text(stmt, 3, id)
+	sqlite3_bind_int64(stmt, 4, revision)
+	rc, count := step_changes(impl.conn.db, stmt)
+	if rc != SQLITE_DONE do return topic_storage_error()
+	if count != 1 do return topic_conflict()
+	return {}
+}
+
+content_list_topic_digests_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, project: string, after: i64) -> ([]contracts.Topic_Automation_Digest, domain.Domain_Error) {
+	impl := (^Content_Repo_SQLite)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	sql :: `SELECT d.completion_id,c.chain_id,c.title,d.digest
+		FROM task_chains c JOIN recall_chain_digests d ON d.completion_id=(` + RECALL_CURRENT_COMPLETION + `)
+		WHERE c.owner_user_id=? AND c.work_project_id=? AND c.status IN ('completed','archived')
+		AND d.completion_id>? ORDER BY d.completion_id LIMIT 16;`
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(impl.conn.db, cstring(sql), -1, &stmt, nil) != SQLITE_OK do return nil, topic_storage_error()
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	bind_text(stmt, 2, project)
+	sqlite3_bind_int64(stmt, 3, after)
+	out := make([dynamic]contracts.Topic_Automation_Digest, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, topic_storage_error()
+		malformed := false
+		title := recall_feed_envelope(column_text_unowned(stmt,2), &malformed)
+		digest := recall_feed_envelope(column_text_unowned(stmt,3), &malformed)
+		append(&out, contracts.Topic_Automation_Digest{sqlite3_column_int64(stmt,0),recall_completion_text(stmt,1),title,digest})
+	}
+	return out[:], {}
+}
+
+content_list_topic_chat_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, project, from_time, before_id: string) -> ([]contracts.Topic_Automation_Chat_Row, domain.Domain_Error) {
+	impl := (^Content_Repo_SQLite)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	// Ordinary complete user messages only. For example, previous_context is
+	// stored inbound for delivery but is authored by the agent, not the owner.
+	// The owner binding on every join is mandatory; no caller supplies scope.
+	sql :: `SELECT msg.message_id, room.conversation_id, msg.owner_user_id,
+		CASE WHEN COALESCE(NULLIF(room.project_id,''), NULLIF(c.work_project_id,''), NULLIF(a.project_id,''),'')=?
+		      AND COALESCE(NULLIF(room.project_id,''),?)=?
+		      AND COALESCE(NULLIF(c.work_project_id,''),?)=?
+		      AND COALESCE(NULLIF(a.project_id,''),?)=? THEN ? ELSE '' END,
+		msg.created_at,msg.body,msg.direction
+		FROM chat_messages msg
+		JOIN chat_conversations room ON room.conversation_id=msg.conversation_id AND room.owner_user_id=msg.owner_user_id
+		LEFT JOIN agent_instances a ON a.agent_instance_id=room.agent_instance_id AND a.owner_user_id=msg.owner_user_id
+		LEFT JOIN task_chains c ON c.chain_id=room.chain_id AND c.owner_user_id=msg.owner_user_id
+		WHERE msg.owner_user_id=? AND msg.direction='user_to_agent' AND msg.message_type='text'
+		  AND msg.message_status='complete' AND (julianday(msg.created_at)>=julianday('now','-30 days'))
+		  AND (?='' OR (msg.created_at,msg.message_id)<(?,?))
+		ORDER BY msg.created_at DESC,msg.message_id DESC LIMIT 64;`
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(impl.conn.db, cstring(sql), -1, &stmt, nil) != SQLITE_OK do return nil, topic_storage_error()
+	defer sqlite3_finalize(stmt)
+	for i in 1..=8 do bind_text(stmt,i,project)
+	bind_text(stmt,9,string(owner))
+	bind_text(stmt,10,from_time)
+	bind_text(stmt,11,from_time)
+	bind_text(stmt,12,before_id)
+	rows := make([dynamic]contracts.Topic_Automation_Chat_Row,context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, topic_storage_error()
+		malformed := false
+		sealed := recall_feed_envelope(column_text_unowned(stmt,5),&malformed)
+		append(&rows,contracts.Topic_Automation_Chat_Row{
+			recall_completion_text(stmt,0),recall_completion_text(stmt,1),recall_completion_text(stmt,2),
+			recall_completion_text(stmt,3),recall_completion_text(stmt,4),sealed,recall_completion_text(stmt,6),
+		})
+	}
+	return rows[:],{}
 }

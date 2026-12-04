@@ -36,11 +36,11 @@ prompt_recall_destroy :: proc(selection: ^Prompt_Recall) {
 bridge_prompt_recall :: proc(pack, project: string, prose: Bridge_Task_Md_Prose, include_memory := false) -> Prompt_Recall {
 	if !bridge_config.recall_prompt_context_enabled || pack == "" do return {}
 	owner := bridge_enrolled_owner_user_id_try(bridge_config.daemon_id)
-	return bridge_prompt_recall_via(pack, project, owner, prose, include_memory, &bridge_task_chain_search_state)
+	return bridge_prompt_recall_via(pack, project, owner, prose, include_memory, &bridge_task_chain_search_state, capture=bridge_topic_query_capture)
 }
 
 bridge_prompt_recall_via :: proc(pack, project, owner: string, prose: Bridge_Task_Md_Prose, include_memory: bool,
-	state: ^Task_Chain_Search_State) -> Prompt_Recall {
+	state: ^Task_Chain_Search_State, capture: proc(Topic_Query_Kind, string, string, string, string, i64) = nil) -> Prompt_Recall {
 	// Use only the already-opened brief. Unavailable key material leaves a
 	// marker in the mandatory render and makes enrichment ineligible.
 	if owner == "" || !prompt_recall_plain(prose.title) || !prompt_recall_plain(prose.goal) do return {}
@@ -57,7 +57,9 @@ bridge_prompt_recall_via :: proc(pack, project, owner: string, prose: Bridge_Tas
 	if title == goal do title = ""
 	query := strings.concatenate({bridge_taskv2_utf8_head(title, 300), " ", bridge_taskv2_utf8_head(goal, 700)}, ta)
 	defer crypto.zero_explicit(raw_data(query), len(query))
-	return prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now())
+	selection := prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now())
+	if capture != nil && selection.available do capture(.Prior_Work, query, scope.task, "", scope.project, selection.vault_generation)
+	return selection
 }
 
 prompt_recall_plain :: proc(text: string) -> bool {

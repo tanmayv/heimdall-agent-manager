@@ -225,6 +225,7 @@ bridge_task_chain_search_refresh_once :: proc() {
 		sync.mutex_unlock(&bridge_task_chain_search_refresh_mutex)
 	}
 
+	bridge_topic_automation_tick()
 	kr, vault_generation, key_ok := bridge_task_chain_search_read_admitted_keyring()
 	defer vault.keyring_wipe(&kr)
 	if !key_ok do return

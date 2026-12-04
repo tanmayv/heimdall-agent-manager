@@ -107,3 +107,47 @@ The design borrows the idea of a single owner-scoped living document and a
 fresh-state write guard from Synap Core `synap/cloud/application/profile/store.py`
 and `synap/cloud/application/profile/updater.py` at `9eb5159`. Heimdall does not
 copy their inference or persistence code.
+
+## Automatic enrichment (pilot checkout)
+
+The Bridge only enables this sweep for the registered
+`/home/tanmay/heimdall-agent-manager` checkout. It resolves the matching
+project through Bridge authentication and uses only that project and global,
+unrestricted topics. The Hub returns sealed evidence and enforces owner,
+project, role, revision, and approval boundaries. It never ranks the evidence
+or sees the plaintext query, claim, or status.
+
+- Complete owner-authored chat text can supply preferences and explicit project
+  rules, decisions, or conventions. Project claims require a durable project
+  binding and conflicting bindings are excluded. Personal preferences go to
+  the global About the user topic. Agent messages and rollover handoffs are
+  not sources. The sealed chat page follows the recall conversation source IDs
+  and carries authorship separately from project binding.
+- Current chain-completion digests, active unrestricted memories, and the
+  repository's README, DESIGN, architecture guide, and AGENTS guide can be
+  sources. Question-only project topics get a first draft from sufficiently
+  relevant project work. The draft preserves citations and separates repeated
+  questions from answers.
+- A Bridge-local query log stores one sealed record per observation. Filename
+  metadata is limited to a retention timestamp and random suffix. The payload
+  authenticates the timestamp. Records expire after 90 days and the recurrence
+  window is 30 days. Prior-work, agent recall and message-time recall all use
+  the same capture hook, passing trusted scope and the search's vault
+  generation. The log never goes to the Hub.
+- A repeated theme needs evidence from at least three distinct durable tasks or
+  conversations. With the local model available, matching uses same-model
+  cosine similarity of at least 0.81, with a lexical fallback of 0.64
+  normalized word overlap. An existing accessible matching topic suppresses
+  a new one. The scope and the evidence check apply before creation.
+- A file source modified since the last verification (or missing) raises
+  **Possibly stale**. An updated or removed claim is a review card, never an
+  unattended overwrite. The Bridge cannot follow file references outside the
+  checkout. Successful topic reads and citations in committed task prose
+  inform **Retrieved, never cited**. Diagnostic fields are themselves sealed
+  and don't reset the content revision.
+- Creates and added sections apply directly. Replacements and removals need
+  the user's decision. Refresh cards are revision-bound and keyed to the
+  candidate, so a repeated sweep does not reopen a rejected proposal.
+
+This adapts Synap Core's living-profile update pattern and evidence-driven
+compaction at `9eb5159`, while using Heimdall's append and approval operations.

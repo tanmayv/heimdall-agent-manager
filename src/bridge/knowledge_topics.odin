@@ -64,10 +64,14 @@ bridge_topic_rpc :: proc(request_id, method, params: string, rec: Bridge_Local_A
 	kr, loaded := bridge_read_vault_keyring()
 	defer vault.keyring_wipe(&kr)
 	if !loaded do return bridge_local_response_error(request_id, "vault_locked", "Unlock the Bridge vault to read or write knowledge topics")
-	return bridge_topic_rpc_with_key(request_id, method, params, rec, fetch, &kr)
+	retrieved: string
+	generation, _ := bridge_task_chain_search_admission()
+	result := bridge_topic_rpc_with_key(request_id, method, params, rec, fetch, &kr, &retrieved)
+	if retrieved != "" do bridge_topic_health_capture(.Topic_Retrieved,retrieved,generation)
+	return result
 }
 
-bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, kr: ^vault.Vault_Keyring) -> string {
+bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, kr: ^vault.Vault_Keyring, retrieved: ^string = nil) -> string {
 	input: contracts.Topic_Input
 	if len(params) > contracts.TOPIC_CONTENT_LIMIT ||
 	   json.unmarshal_string(params, &input, allocator=context.temp_allocator) != nil {
@@ -134,7 +138,10 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 		view, opened := topicvault.open(row, kr)
 		if !opened do return bridge_topic_bad(request_id, "Could not open the knowledge topic")
 		current = view
-		if method == "agent.topic.show" do return bridge_topic_reply(request_id, current)
+		if method == "agent.topic.show" {
+			if retrieved != nil do retrieved^ = current.topic_id
+			return bridge_topic_reply(request_id, current)
+		}
 		w.write.topic_id = current.topic_id
 		w.write.expected_revision = current.revision
 	}

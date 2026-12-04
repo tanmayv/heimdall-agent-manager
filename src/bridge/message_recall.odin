@@ -51,6 +51,12 @@ bridge_message_recall :: proc(state: ^Task_Chain_Search_State, enabled: bool, ow
 		return 1 if time.tick_diff((^time.Tick)(arg)^, time.tick_now()) >= 0 else 0
 	}
 	stop := deadline
+	generation := i64(-1)
+	topics := make([dynamic]string,context.temp_allocator)
+	defer if generation >= 0 && expired(&stop) == 0 && state == &bridge_task_chain_search_state {
+		bridge_topic_query_capture(.Message_Time,query,"",audience.conversation_id,audience.project_id,generation)
+		for citation in topics do bridge_topic_health_capture(.Topic_Retrieved,citation,generation)
+	}
 	if expired(&stop) != 0 || !sync.rw_mutex_try_lock(&state.mutex) do return ""
 	defer sync.rw_mutex_unlock(&state.mutex)
 	index := &state.index
@@ -63,7 +69,9 @@ bridge_message_recall :: proc(state: ^Task_Chain_Search_State, enabled: bool, ow
 		conversation=audience.conversation_id, omit_id=omit_id, before_at=before_at, raw_excerpt=true,
 	}, RECALL_MESSAGE_ITEMS, {}, time.now(), {project=audience.project_id, chain=audience.chain_id})
 	defer task_chain_search_hits_destroy(hits)
-	if !ok || expired(&stop) != 0 || len(hits) == 0 do return ""
+	if !ok || expired(&stop) != 0 do return ""
+	generation = state.vault_generation
+	if len(hits) == 0 do return ""
 	b := strings.builder_make(context.temp_allocator)
 	for hit in hits {
 		title := bridge_taskv2_utf8_head(recall_context_line(hit.title), 120)
@@ -71,7 +79,10 @@ bridge_message_recall :: proc(state: ^Task_Chain_Search_State, enabled: bool, ow
 		if !prompt_recall_plain(title) || !prompt_recall_plain(excerpt) || (title == "" && excerpt == "") do continue
 		if len(b.buf) == 0 do strings.write_string(&b, "Context you may need\n")
 		fmt.sbprintf(&b, "- [%s %s] %s%s%s\n", hit.kind, hit.id, title, " — " if title != "" && excerpt != "" else "", excerpt)
-		if hit.kind == "topic-section" do recall_topic_record_use(index, hit.id)
+		if hit.kind == "topic-section" {
+			recall_topic_record_use(index,hit.id)
+			append(&topics,strings.clone(hit.id,context.temp_allocator))
+		}
 	}
 	if expired(&stop) != 0 do return ""
 	return strings.to_string(b)

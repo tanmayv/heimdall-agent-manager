@@ -1,6 +1,7 @@
 package card
 
 import "core:encoding/json"
+import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
@@ -21,8 +22,12 @@ Topic_Card_Operation :: struct {
 	sealed_key: string,
 }
 
-propose_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, w: contracts.Topic_Write, review_text: string) -> (contracts.Topic_Write_Result, domain.Domain_Error) {
-	if auth.kind != .Instance_Token && !(auth.kind == .Internal_User && auth.mcp_grant_id != "") do return {}, domain.domain_error(.Forbidden, "only agents propose knowledge topic changes")
+propose_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, w: contracts.Topic_Write, review_text: string, automation_tag := "") -> (contracts.Topic_Write_Result, domain.Domain_Error) {
+	automatic := content.recall_completion_bridge_auth(auth) && contracts.topic_key_tag_valid(automation_tag)
+	if auth.kind != .Instance_Token && !(auth.kind == .Internal_User && auth.mcp_grant_id != "") && !automatic {
+		return {}, domain.domain_error(.Forbidden, "only agents propose knowledge topic changes")
+	}
+	if !automatic && automation_tag != "" do return {}, domain.domain_error(.Validation_Failed, "invalid automation tag")
 	if (w.action != "replace" && w.action != "pin" && w.action != "metadata") || w.project_id != "" || w.template_id != "" || w.key_tag != "" || w.sealed_key != "" || w.freshness != "" ||
 	   (w.action != "replace" && len(w.sections) != 0) || len(review_text) > contracts.TOPIC_SECTION_LIMIT || !taskseal.is_sealed(review_text) {
 		return {}, domain.domain_error(.Validation_Failed, "invalid sealed knowledge topic proposal")
@@ -34,7 +39,18 @@ propose_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, w: 
 	ops, enc_err := json.marshal([1]Topic_Card_Operation{{"topic.change", "Apply the proposed knowledge topic change", w, row.sealed_key}}, allocator = context.temp_allocator)
 	if enc_err != nil do return {}, domain.domain_error(.Internal_Error, "could not encode knowledge topic proposal")
 	now := platform.clock_now(s.clock)
-	id := domain.Card_ID(platform.generate_id(s.ids, "crd_"))
+	id: domain.Card_ID
+	if automatic {
+		id = domain.Card_ID(strings.concatenate({"crd_ktop_",automation_tag}, context.temp_allocator))
+		if existing, found, _ := iface.card_get(s.cards, id); found {
+			if existing.owner_user_id != domain.User_ID(auth.user_id) || existing.provider != TOPIC_CHANGE_PROVIDER {
+				return {}, domain.domain_error(.Conflict, "topic proposal identity conflict")
+			}
+			return {topic_id=row.topic_id, revision=row.revision, card_id=string(id)}, {}
+		}
+	} else {
+		id = domain.Card_ID(platform.generate_id(s.ids, "crd_"))
+	}
 	c := domain.Card{
 		card_id=id, owner_user_id=domain.User_ID(auth.user_id), project_id=domain.Project_ID(row.project_id),
 		title="Review knowledge topic change", rationale=review_text, kind=domain.CARD_KIND_APPROVAL,

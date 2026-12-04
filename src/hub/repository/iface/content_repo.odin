@@ -45,6 +45,9 @@ Content_Repository :: struct {
 	get_topic: proc(ctx: rawptr, owner: domain.User_ID, id: string) -> (contracts.Topic_Sealed, domain.Domain_Error),
 	create_topic: proc(ctx: rawptr, owner: domain.User_ID, topic: contracts.Topic_Sealed, key_tag: string) -> domain.Domain_Error,
 	update_topic: proc(ctx: rawptr, owner: domain.User_ID, topic: contracts.Topic_Sealed) -> domain.Domain_Error,
+	list_topic_chat: proc(ctx: rawptr, owner: domain.User_ID, project, from_time, before_id: string) -> ([]contracts.Topic_Automation_Chat_Row, domain.Domain_Error),
+	list_topic_digests: proc(ctx: rawptr, owner: domain.User_ID, project: string, after: i64) -> ([]contracts.Topic_Automation_Digest, domain.Domain_Error),
+	set_topic_health: proc(ctx: rawptr, owner: domain.User_ID, id: string, revision: i64, sealed_health: string) -> domain.Domain_Error,
 
 	set_message_artifacts: proc(ctx: rawptr, owner: domain.User_ID, cid,id,artifact_ids: string) -> domain.Domain_Error,
 	set_transcription_generation: proc(ctx: rawptr, id: string, generation: i64) -> domain.Domain_Error,

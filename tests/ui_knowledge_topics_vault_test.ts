@@ -128,3 +128,24 @@ test('Malformed decrypted sources are unreadable and cannot be saved as a partia
     globalThis.fetch = savedFetch;
   }
 });
+
+test('Automatic diagnostics and file provenance open without treating malformed health as truth', async () => {
+  const { key: slug, ...header } = topic.header;
+  const row = {
+    topic_id: 'ktop_auto', project_id: 'proj_example', template_id: '', revision: 2,
+    header: await encryptVaultText(JSON.stringify(header), key),
+    sealed_key: await encryptVaultText(slug, key),
+    sections: [await encryptVaultText(JSON.stringify({
+      title: 'Project source', last_updated: '2026-12-04T00:00:00Z',
+      claims: [{ text: 'Check the smoke-test report', sources: [{ kind: 'file', id: 'README.md' }] }],
+    }), key)],
+  };
+  const health = await encryptVaultText(JSON.stringify({ possibly_stale: true, retrieved_never_cited: true }), key);
+  const opened = await openKnowledgeTopic({ ...row, sealed_health: health }, key);
+  assert.deepEqual(opened.health, { possibly_stale: true, retrieved_never_cited: true });
+  assert.deepEqual(opened.sections[0].claims[0].sources, [{ kind: 'file', id: 'README.md' }]);
+  const malformed = await encryptVaultText(JSON.stringify({ possibly_stale: 'true', retrieved_never_cited: 1 }), key);
+  const validAnswer = await openKnowledgeTopic({ ...row, sealed_health: malformed }, key);
+  assert.deepEqual(validAnswer.health, { possibly_stale: false, retrieved_never_cited: false });
+  assert.equal(validAnswer.sections.length, 1);
+});

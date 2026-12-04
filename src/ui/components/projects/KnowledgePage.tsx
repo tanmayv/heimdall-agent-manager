@@ -6,11 +6,11 @@ import { buildRouteHash } from '../../utils/appLocation';
 import { useProjectDetail } from './ProjectDetail';
 import { projectTitle } from './projectModel';
 import {
-  getKnowledgeTopic, listKnowledgeTopics, writeKnowledgeTopic,
+  claimSourceKinds, getKnowledgeTopic, listKnowledgeTopics, writeKnowledgeTopic,
   type ClaimSource, type KnowledgeTopic, type TopicSection,
 } from '../../api/endpoints/knowledgeTopics';
 
-const sourceKinds = ['chat_message', 'task', 'decision', 'commit'];
+
 const field = 'w-full rounded border border-current/20 bg-transparent px-2 py-1';
 const now = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 const message = (e: unknown) => e instanceof Error ? e.message : 'Could not access knowledge topics.';
@@ -72,7 +72,7 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
         sections: draft.sections.map((s) => ({ ...s, last_updated: stamp })),
       };
       if (topic.sections.some((s) => !s.title.trim() || !s.claims.length || s.claims.some((c) => !c.text.trim() ||
-          c.sources.some((ref) => !sourceKinds.includes(ref.kind) || !ref.id)))) {
+          c.sources.some((ref) => !claimSourceKinds.includes(ref.kind) || !ref.id)))) {
         throw new Error('Every section needs a title and at least one claim. Use a supported kind and an ID for each source.');
       }
       if (draft.topic_id) {
@@ -98,6 +98,7 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
       {loading && <Text>Loading topics…</Text>}
       {draft ? <form className="grid gap-3" onSubmit={(e) => { e.preventDefault(); save(); }}>
         {draft.topic_id && <Text tone="muted">Updated {draft.header.last_updated || 'unknown'} · Verified {draft.header.last_verified || 'not yet'}</Text>}
+        {draft.health?.possibly_stale && <Text tone="muted">Possibly stale. A referenced file changed after the last verification.</Text>}
         {Boolean(draft.unreadableSections) && <Alert tone="danger">Some sections could not be opened. You can edit topic metadata, but replacing the answer is disabled until every section can be opened.</Alert>}
         <label>Question <input required className={field} data-debug-id="knowledge-question" value={draft.header.title}
           onChange={(e) => setDraft({ ...draft, header: { ...draft.header, title: e.target.value } })} /></label>
@@ -126,8 +127,7 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
               return <div key={k} className="flex flex-wrap items-end gap-2">
                 <label>Source type <select className={field} data-debug-id={`knowledge-source-kind-${i}-${j}-${k}`}
                   value={source.kind} onChange={(e) => setSource({ ...source, kind: e.target.value as ClaimSource['kind'] })}>
-                  <option value="chat_message">Chat message</option><option value="task">Task</option>
-                  <option value="decision">Decision</option><option value="commit">Commit</option>
+                  {claimSourceKinds.map((kind) => <option key={kind} value={kind}>{kind.replaceAll('_', ' ')}</option>)}
                 </select></label>
                 <label>Source ID <input required className={field} data-debug-id={`knowledge-source-id-${i}-${j}-${k}`}
                   value={source.id} onChange={(e) => setSource({ ...source, id: e.target.value.trim() })} /></label>
@@ -160,7 +160,7 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
         {!loading && !sorted.length && <Text>No topics yet. Add a question your team comes back to.</Text>}
         {sorted.map(({ header, ...row }) => <article key={row.topic_id} className="grid gap-1 rounded border border-current/20 p-3">
           <h2 className="font-semibold">{header.title}</h2>
-          <Text tone="muted">{row.locked ? 'Vault key unavailable · ' : ''}{row.project_id ? 'Project' : 'Global'} · {header.key}{row.template_id ? ` · ${row.template_id}` : ''}{header.pinned ? ' · Pinned' : ''}</Text>
+          <Text tone="muted">{row.locked ? 'Vault key unavailable · ' : ''}{row.project_id ? 'Project' : 'Global'} · {header.key}{row.template_id ? ` · ${row.template_id}` : ''}{header.pinned ? ' · Pinned' : ''}{row.health?.possibly_stale ? ' · Possibly stale' : ''}{row.health?.retrieved_never_cited ? ' · Retrieved, never cited' : ''}</Text>
           <div className="flex gap-2">
             <Button variant="secondary" disabled={busy || row.locked} data-debug-id={`knowledge-open-${row.topic_id}`}
               onClick={() => void perform(async () => {

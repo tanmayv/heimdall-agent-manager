@@ -40,6 +40,13 @@ open :: proc(row: contracts.Topic_Sealed, kr: ^vault.Vault_Keyring) -> (contract
 		append(&sections, section)
 	}
 	out.sections = sections[:]
+	if row.sealed_health != "" {
+		raw, opened := vault.open(row.sealed_health, kr, context.temp_allocator)
+		if opened == .Ok {
+			health: contracts.Topic_Health
+			if json.unmarshal_string(raw, &health, allocator=context.temp_allocator) == nil do out.health = health
+		}
+	}
 
 	return out, true
 }
@@ -57,7 +64,7 @@ section_valid :: proc(section: contracts.Topic_Section) -> bool {
 		for source in claim.sources {
 			if strings.trim_space(source.id) == "" do return false
 			switch source.kind {
-			case "chat_message", "task", "decision", "commit":
+			case "chat_message", "task", "decision", "commit", "file", "memory", "chain", "conversation", "agent_instance":
 			case: return false
 			}
 		}

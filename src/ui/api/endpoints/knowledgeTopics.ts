@@ -2,12 +2,14 @@ import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
 import { decryptVaultText, encryptVaultText, parseVaultEnvelope, type VaultKeyring } from '../../utils/vaultCrypto';
 
 export type TopicHeader = { key: string; title: string; pinned: boolean; last_updated: string; last_verified: string };
-export type ClaimSource = { kind: 'chat_message' | 'task' | 'decision' | 'commit'; id: string };
+export const claimSourceKinds = ['chat_message', 'task', 'decision', 'commit', 'file', 'memory', 'chain', 'conversation', 'agent_instance'] as const;
+export type ClaimSource = { kind: typeof claimSourceKinds[number]; id: string };
+type TopicHealth = { possibly_stale: boolean; retrieved_never_cited: boolean };
 export type TopicClaim = { text: string; sources: ClaimSource[] };
 export type TopicSection = { title: string; claims: TopicClaim[]; last_updated: string };
 type TopicMeta = { topic_id: string; project_id: string; template_id: string; revision: number };
-type SealedTopic = TopicMeta & { header: string; sealed_key: string; freshness?: string; sections?: string[] };
-export type KnowledgeTopic = TopicMeta & { header: TopicHeader; sections: TopicSection[]; unreadableSections?: number; locked?: boolean };
+type SealedTopic = TopicMeta & { header: string; sealed_key: string; freshness?: string; sealed_health?: string; sections?: string[] };
+export type KnowledgeTopic = TopicMeta & { header: TopicHeader; sections: TopicSection[]; unreadableSections?: number; locked?: boolean; health?: TopicHealth };
 type TopicPage = { topics: SealedTopic[] | null; next_id: string };
 type TopicWrite =
   | { action: 'create'; topic: KnowledgeTopic }
@@ -34,7 +36,7 @@ function nonBlank(value: unknown): value is string {
 }
 
 function sourceKind(value: unknown): value is ClaimSource['kind'] {
-  return value === 'chat_message' || value === 'task' || value === 'decision' || value === 'commit';
+  return claimSourceKinds.some((kind) => kind === value);
 }
 
 function readHeader(value: unknown, slug: string): TopicHeader | undefined {
@@ -82,7 +84,11 @@ export async function openKnowledgeTopic(raw: SealedTopic, key: VaultKeyring): P
     const section = readSection(result.value);
     if (section) sections.push(section);
   }
-  return { ...raw, header, sections, unreadableSections: opened.length - sections.length };
+  const health = raw.sealed_health ? await openJson(raw.sealed_health, key).catch(() => undefined) : undefined;
+  return { ...raw, header, sections, unreadableSections: opened.length - sections.length,
+    health: isRecord(health) ? { possibly_stale: health.possibly_stale === true,
+      retrieved_never_cited: health.retrieved_never_cited === true } : undefined };
+
 }
 
 export async function listKnowledgeTopics(project: string, key: VaultKeyring, signal?: AbortSignal): Promise<KnowledgeTopic[]> {

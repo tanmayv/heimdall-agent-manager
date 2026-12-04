@@ -1218,6 +1218,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", contracts.MEMORY_USAGE_PATH, rawptr(&graph.content_handlers), http.memory_usage_handler)
 	http.register_task_prose_routes(&graph.router, &graph.task_prose_handlers)
 	http.router_add(&graph.router, "GET", contracts.Recall_Feed_Path, rawptr(&graph.taskchain_handlers), http.recall_feed_handler)
+	http.router_add(&graph.router, "GET", contracts.Topic_Automation_Path, rawptr(&graph.agent_action_handlers), http.topic_automation_handler)
+	http.router_add(&graph.router, "POST", contracts.Topic_Automation_Path, rawptr(&graph.agent_action_handlers), http.topic_automation_handler)
 	http.router_add(&graph.router, "GET", contracts.Recall_Completion_Path, rawptr(&graph.content_handlers), http.recall_completion_handler)
 	http.router_add(&graph.router, "POST", contracts.Recall_Completion_Path, rawptr(&graph.content_handlers), http.recall_completion_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains", rawptr(&graph.taskchain_handlers), http.create_task_chain_handler)

@@ -212,6 +212,7 @@ bridge_recall_feed_refresh :: proc(kr: ^vault.Vault_Keyring, generation: i64) {
 		if !decoded || !bridge_recall_feed_apply_page(page, owner, kr, generation) do return
 		if !page.has_more {
 			bridge_recall_completion_refresh(owner, kr, generation)
+			bridge_topic_automation_tick(kr,generation)
 			return
 		}
 		after = page.next_revision

@@ -34,6 +34,7 @@ Topic_Sealed :: struct {
 	topic_id, project_id, template_id: string,
 	revision: i64,
 	header, sealed_key, freshness: string,
+	sealed_health: string `json:"sealed_health,omitempty"`,
 	sections: []string `json:"sections,omitempty"`,
 }
 
@@ -90,6 +91,7 @@ Topic_View :: struct {
 	sections: []Topic_Section,
 	unreadable_sections: int,
 	locked: bool,
+	health: Topic_Health,
 }
 
 Topic_View_Page :: struct {
@@ -103,4 +105,43 @@ topic_key_tag_valid :: proc(tag: string) -> bool {
 		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') do return false
 	}
 	return true
+}
+
+Topic_Automation_Path :: "/api/v1/bridge/knowledge-enrichment"
+Topic_Automation_Root :: "/home/tanmay/heimdall-agent-manager"
+
+Topic_Automation_Request :: struct {
+	project_id: string,
+	proposal_tag: string,
+	sealed_health: string,
+	write: Topic_Write,
+	review_text: string,
+}
+
+Topic_Health :: struct {
+	possibly_stale, retrieved_never_cited, retrieved, cited: bool,
+}
+
+Topic_Automation_Memory :: struct {
+	id, title, body: string,
+}
+
+Topic_Automation_Memories :: struct {
+	rows: []Topic_Automation_Memory,
+}
+
+Topic_Automation_Digest :: struct {
+	completion_id: i64,
+	chain_id, title, digest: string,
+}
+Topic_Automation_Digests :: struct {
+	rows: []Topic_Automation_Digest,
+}
+
+Topic_Automation_Chat_Row :: struct {
+	message_id, conversation_id, owner_user_id, project_id: string,
+	created_at, body, direction: string,
+}
+Topic_Automation_Chat_Page :: struct {
+	rows: []Topic_Automation_Chat_Row,
 }

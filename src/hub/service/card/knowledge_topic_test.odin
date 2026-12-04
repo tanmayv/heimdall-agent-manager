@@ -175,3 +175,40 @@ test_knowledge_topics_same_tag_concurrent_creates_are_atomic :: proc(t: ^testing
 	page,erc:=content.list_topics(&h.content_svc,ph_auth(),"","")
 	testing.expect(t,erc.code==.None && len(page.topics)==1)
 }
+
+@(test)
+test_topic_automation_replacement_is_deduplicated_and_only_owner_applies :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	h: Projector_Harness
+	ph_open(t,&h,"kt_auto_approval",in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory=&h.factory
+	owner := ph_auth()
+	bridge := contracts.Auth_Context{kind=.Bridge_Token,user_id=string(PH_OWNER),bridge_id="brg_fixture"}
+	original := kt_seal(contracts.Topic_Header{title="Current rule"})
+	result, made := content.create_topic(&h.content_svc,bridge,
+		{action="create",key_tag=KT_TEST_TAG,sealed_key=kt_key("current-rule"),header=original})
+	if !testing.expect_value(t,made.code,domain.Error_Code.None) do return
+	updated := kt_seal(contracts.Topic_Header{title="Proposed rule"})
+	w := contracts.Topic_Write{action="replace",topic_id=result.topic_id,expected_revision=1,header=updated}
+	_, bypass := content.topic_apply(&h.content_svc,bridge,w)
+	testing.expect_value(t,bypass.code,domain.Error_Code.Forbidden)
+	reason := kt_seal("Review the sourced replacement")
+	_, unkeyed := propose_topic_change(&h.svc,bridge,w,reason)
+	testing.expect_value(t,unkeyed.code,domain.Error_Code.Forbidden)
+	tag :: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	first, queued := propose_topic_change(&h.svc,bridge,w,reason,tag)
+	if !testing.expect_value(t,queued.code,domain.Error_Code.None) do return
+	second, retried := propose_topic_change(&h.svc,bridge,w,reason,tag)
+	testing.expect(t,retried.code==.None && second.card_id==first.card_id)
+	pending, err := content.get_topic(&h.content_svc,owner,result.topic_id)
+	testing.expect(t,err.code==.None && pending.header==original && pending.revision==1)
+	id := domain.Card_ID(first.card_id)
+	_, accepted_by_bridge,_ := accept_card(&h.svc,bridge,id)
+	testing.expect(t,!accepted_by_bridge)
+	accepted, ok, decision := accept_card(&h.svc,owner,id)
+	if !testing.expect(t,ok,decision.message) do return
+	testing.expect(t,accepted.operations_json=="[]" && accepted.rationale=="")
+	live,_ := content.get_topic(&h.content_svc,owner,result.topic_id)
+	testing.expect(t,live.header==updated && live.revision==2)
+}
