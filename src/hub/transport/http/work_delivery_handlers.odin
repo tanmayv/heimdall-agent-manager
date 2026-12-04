@@ -59,6 +59,23 @@ work_delivery_register_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success(`{"registered":true}`, req.request_id, auth_ctx_server_time(req))
 }
 
+// The original ID is in the path; the coordinator creates the integrate
+// ticket with the ordinary task workflow and then supplies its ID here.
+work_delivery_link_integration_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Taskchain_Handlers)(ctx)
+	auth, ok, refusal := require_auth_any(h.auth, req)
+	if !ok do return refusal
+	original := path_part(req.path,4)
+	link: struct { integrate_task_id: string }
+	if json.unmarshal(transmute([]u8)req.body, &link, allocator=context.temp_allocator) != nil {
+		return respond_error(work_delivery.invalid("invalid work integration link"), req.request_id)
+	}
+	if err := work_delivery.link_integration(h.work_delivery, auth, original, link.integrate_task_id); err.code != .None {
+		return respond_error(err, req.request_id)
+	}
+	return respond_success(`{"linked":true}`, req.request_id, auth_ctx_server_time(req))
+}
+
 Work_Delivery_Cursor :: struct {
 	scope: string,
 	key: domain.Work_Page,

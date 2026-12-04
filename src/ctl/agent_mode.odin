@@ -573,6 +573,14 @@ ctl_v2_task :: proc(endpoint, token: string, tokens, args: []string) {
 		body := json_object(json_kv("directory_id",directory),json_kv("branch",branch),json_kv("base_sha",base))
 		params := ctl_agent_rest_params_or_exit({method=.POST,path=ctl_api("tasks",tid,"branch","register"),body=httpc.json_body(body)})
 		ctl_agent_call_task(endpoint,token,"agent.rest.request",params,args)
+	case "integration":
+		original, integrate := pos(tokens, 2), pos(tokens, 3)
+		if pos(tokens, 1) != "link" || original == "" || integrate == "" {
+			ctl_print_error_exit("usage: ham-ctl task integration link <original-task-id> <integrate-task-id>")
+		}
+		body := json_object(json_kv("integrate_task_id", integrate))
+		params := ctl_agent_rest_params_or_exit({method=.PUT,path=ctl_api("tasks",original,"delivery","integration"),body=httpc.json_body(body)})
+		ctl_agent_call_task(endpoint,token,"agent.rest.request",params,args)
 	case "fetch":
 		ctl_v2_task_fetch(endpoint, token, tokens, args)
 	case "readiness":
@@ -2095,6 +2103,7 @@ print_help_overview :: proc() {
 	fmt.println("  bridge      Discover bridges + their providers (Hub-registered and configured)")
 	fmt.println("  agents      Durable identities, templates, and runtime instances")
 	fmt.println("  task-chain  Your task chains")
+	fmt.println("  task integration link <original-task-id> <integrate-task-id>")
 	fmt.println("  task branch register <task-id> (--directory-id <id> | --path <worktree>) --branch <ref> [--base-sha <sha>]")
 	fmt.println("  task        Tasks within a chain (one command per action)")
 	fmt.println("  workflow    Workflow chains: templates, define, run, status, output, retry, cancel")

@@ -9,6 +9,9 @@ import platform "odin_test:hub/platform"
 Service :: struct {
 	uow_factory: ^iface.Unit_Of_Work_Factory,
 	reads: ^iface.Work_Delivery_Repository,
+	task_engine: rawptr,
+	queue_integration_notices: proc(ctx: rawptr, tx: ^iface.Unit_Of_Work, owner: domain.User_ID, batch: domain.Work_Integration_Batch) -> bool,
+	authorize_integration_link: proc(ctx: rawptr, auth: contracts.Auth_Context, chain: domain.Task_Chain_ID) -> domain.Domain_Error,
 }
 
 invalid :: proc(message: string) -> domain.Domain_Error {
@@ -109,7 +112,11 @@ apply_report :: proc(s: ^Service, auth: contracts.Auth_Context, r: domain.Work_R
 	defer iface.unit_of_work_rollback(&uow)
 	repo := &uow.repos.work_delivery
 	if repo.report == nil do return domain.domain_error(.Internal_Error, "work delivery report store is not configured")
-	if report_err := repo.report(repo.ctx, auth.user_id, auth.bridge_id, r, fetched_at); report_err.code != .None do return report_err
+	integration: domain.Work_Integration_Batch
+	if report_err := repo.report(repo.ctx, auth.user_id, auth.bridge_id, r, fetched_at, &integration); report_err.code != .None do return report_err
+	if s.queue_integration_notices != nil && !s.queue_integration_notices(s.task_engine, &uow, domain.User_ID(auth.user_id), integration) {
+		return domain.domain_error(.Internal_Error, "could not queue work integration notices")
+	}
 	_, err = iface.unit_of_work_commit(&uow)
 	uow = {}
 	return err
@@ -165,6 +172,32 @@ register_created :: proc(s: ^Service, auth: contracts.Auth_Context, task: string
 	if repo.report == nil || repo.register == nil do return domain.domain_error(.Internal_Error, "work registration is not configured")
 	if err = repo.report(repo.ctx,auth.user_id,auth.bridge_id,report,0); err.code != .None do return err
 	if err = repo.register(repo.ctx,auth.user_id,auth.bridge_id,task,r); err.code != .None do return err
+	_, err = iface.unit_of_work_commit(&uow)
+	uow = {}
+	return err
+}
+
+// Link two existing tasks without changing their workflow or delivery state.
+link_integration :: proc(s: ^Service, auth: contracts.Auth_Context, original, integrate: string) -> domain.Domain_Error {
+	if auth.user_id == "" || (!contracts.is_user_auth(auth) && auth.kind != .Instance_Token) {
+		return domain.domain_error(.Forbidden, "chain owner or coordinator required")
+	}
+	if !valid_text(original, 128) || !valid_text(integrate, 128) || original == integrate {
+		return invalid("integration link requires two distinct task IDs")
+	}
+	if s == nil || s.authorize_integration_link == nil do return domain.domain_error(.Internal_Error, "work integration links are not configured")
+	uow, ok, err := iface.unit_of_work_begin(s.uow_factory)
+	if !ok do return err
+	defer iface.unit_of_work_rollback(&uow)
+	repo := &uow.repos.work_delivery
+	if repo.link_integration == nil do return domain.domain_error(.Internal_Error, "work integration link store is not configured")
+
+	owner := domain.User_ID(auth.user_id)
+	source, found, lookup_err := iface.taskchain_get_task(&uow.repos.taskchains, domain.Task_ID(original))
+	if lookup_err.code != .None && lookup_err.code != .Not_Found do return lookup_err
+	if !found || source.owner_user_id != owner do return domain.domain_error(.Not_Found, "task not found")
+	if auth_err := s.authorize_integration_link(s.task_engine, auth, source.chain_id); auth_err.code != .None do return auth_err
+	if link_err := repo.link_integration(repo.ctx, auth.user_id, string(source.chain_id), original, integrate); link_err.code != .None do return link_err
 	_, err = iface.unit_of_work_commit(&uow)
 	uow = {}
 	return err

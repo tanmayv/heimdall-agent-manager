@@ -4,7 +4,8 @@ import domain "odin_test:hub/domain"
 
 Work_Delivery_Repository :: struct {
 	ctx: rawptr,
-	report: proc(ctx: rawptr, owner, bridge: string, report: domain.Work_Report, fetched_at: i64) -> domain.Domain_Error,
+	report: proc(ctx: rawptr, owner, bridge: string, report: domain.Work_Report, fetched_at: i64, integration: ^domain.Work_Integration_Batch) -> domain.Domain_Error,
+	link_integration: proc(ctx: rawptr, owner, chain, original, integrate: string) -> domain.Domain_Error,
 	chain_delivery: proc(ctx: rawptr, owner, chain: string, page: domain.Work_Page_Request) -> (domain.Work_Chain_Delivery, domain.Work_Page, domain.Domain_Error),
 	home_rollups: proc(ctx: rawptr, owner: string) -> (map[string]domain.Work_Rollup, domain.Domain_Error),
 	chain_overview: proc(ctx: rawptr, owner, chain: string) -> (domain.Work_Chain_Overview, domain.Domain_Error),

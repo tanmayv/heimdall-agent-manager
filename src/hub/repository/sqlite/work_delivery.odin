@@ -7,7 +7,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
 new_work_delivery_repository :: proc(conn: ^Conn) -> iface.Work_Delivery_Repository {
-	return {ctx=conn, report=wd_report, register=wd_register, inventory=wd_inventory,
+	return {ctx=conn, report=wd_report, register=wd_register, link_integration=wd_link_integration, inventory=wd_inventory,
 		find_worktree=wd_find_worktree, checkpoint=wd_checkpoint,
 		action_placement=wd_action_placement, action_find=wd_action_find, action_reserve=wd_action_reserve, action_finish=wd_action_finish,
 		chain_delivery=wd_chain_delivery, task_delivery=wd_task_delivery,
@@ -167,7 +167,26 @@ CROSS JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t
 LEFT JOIN task_work_state s ON s.task_id=t.task_id
 WHERE j.value->>'bucket'='needs_integration'
   AND (s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done')))
+RETURNING task_id, head_sha, dest_sha, cause
 `
+
+wd_integration_events :: proc(conn: ^Conn, rows, owner, chain: string, batch: ^domain.Work_Integration_Batch) -> domain.Domain_Error {
+	args := [?]WD_Arg{rows, owner, chain}
+	stmt, err := wd_prepare(conn, WD_INTEGRATION_EVENTS, args[:])
+	if err.code != .None do return err
+	defer sqlite3_finalize(stmt)
+	events := make([dynamic]domain.Work_Integration_Event, context.temp_allocator)
+	rc := sqlite3_step(stmt)
+	for ; rc == SQLITE_ROW; rc = sqlite3_step(stmt) {
+		append(&events, domain.Work_Integration_Event{
+			task_id=wd_column(stmt,0), head_sha=wd_column(stmt,1), dest_sha=wd_column(stmt,2),
+			cause=wd_cause_text(int(sqlite3_column_int64(stmt,3))),
+		})
+	}
+	if rc != SQLITE_DONE do return wd_error("could not record work integration events")
+	batch^ = {chain_id=chain, events=events[:]}
+	return {}
+}
 
 WD_RECOUNT :: `
 SELECT coalesce(sum(bucket>1),0),coalesce(sum(bucket=6),0),coalesce(sum(bucket=2),0),coalesce(sum(bucket=0),0),count(*)
@@ -200,7 +219,7 @@ wd_recount :: proc(conn: ^Conn, owner, chain: string) -> domain.Domain_Error {
 	return err
 }
 
-wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fetched_at: i64) -> domain.Domain_Error {
+wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fetched_at: i64, integration: ^domain.Work_Integration_Batch) -> domain.Domain_Error {
 	conn := (^Conn)(ctx)
 	if !outbox_uow_owns(conn) do return wd_error("work delivery report requires a unit of work")
 	args := [?]WD_Arg{r.directory_id,owner,bridge}
@@ -270,7 +289,7 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 		if err.code != .None do return err
 	}
 	if len(r.rows) > 0 {
-		_, err = wd_exec(conn, WD_INTEGRATION_EVENTS,rows,owner,chain)
+		err = wd_integration_events(conn,rows,owner,chain,integration)
 		if err.code != .None do return err
 		err = wd_apply_observations(conn,rows,owner,chain,clone,r.directory_id)
 		if err.code != .None do return err

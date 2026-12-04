@@ -227,7 +227,9 @@ agent_get_instance_sqlite :: proc(ctx: rawptr, instance_id: string) -> (domain.A
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return domain.Agent_Instance{}, false, domain.domain_error(.Internal_Error, "failed to prepare instance lookup")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, instance_id)
-	if sqlite3_step(stmt) != SQLITE_ROW do return domain.Agent_Instance{}, false, domain.domain_error(.Not_Found, "agent instance not found")
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {}, false, domain.domain_error(.Not_Found, "agent instance not found")
+	if rc != SQLITE_ROW do return {}, false, domain.domain_error(.Internal_Error, "failed to read agent instance")
 	return instance_from_stmt(stmt), true, domain.Domain_Error{}
 }
 

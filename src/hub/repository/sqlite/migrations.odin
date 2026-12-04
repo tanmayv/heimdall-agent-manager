@@ -893,6 +893,7 @@ MIGRATION_311_WORK_DELIVERY_OWNER_LEGACY_GUARD :: #load("migration_variants/311_
 MIGRATION_312_EXTENSION_VERSION_SYNC :: #load("migrations/312_extension_version_sync_0_5_119.sql", string)
 
 MIGRATION_313_EXTENSION_VERSION_SYNC :: #load("migrations/313_extension_version_sync_0_5_120.sql", string)
+MIGRATION_314_INTEGRATION_LINKS :: #load("migrations/314_integration_links.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1259,6 +1260,7 @@ migration_order :: [?]string {
 	"311_work_delivery_actions.sql",
 	"312_extension_version_sync_0_5_119.sql",
 	"313_extension_version_sync_0_5_120.sql",
+	"314_integration_links.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1899,6 +1901,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "314_integration_links.sql" do return strings.clone(MIGRATION_314_INTEGRATION_LINKS)
 	if name == "313_extension_version_sync_0_5_120.sql" do return strings.clone(MIGRATION_313_EXTENSION_VERSION_SYNC)
 	if name == "312_extension_version_sync_0_5_119.sql" do return strings.clone(MIGRATION_312_EXTENSION_VERSION_SYNC)
 	if name == "307_extension_version_sync_0_5_118.sql" do return strings.clone(MIGRATION_307_EXTENSION_VERSION_SYNC)

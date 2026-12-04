@@ -70,8 +70,13 @@ wd_chain_overview :: proc(ctx: rawptr, owner, chain: string) -> (value: domain.W
 }
 
 WD_TASK_STATE :: `
-SELECT t.task_id,t.title,t.state,s.bucket,t.created_at,t.workflow_run_id
+SELECT t.task_id,t.title,t.state,s.bucket,t.created_at,t.workflow_run_id,
+       i.task_id,i.title,i.state,o.task_id,o.title,o.state
 FROM tasks t LEFT JOIN task_work_state s ON s.task_id=t.task_id AND s.owner_user_id=t.owner_user_id
+LEFT JOIN work_integration_links forward ON forward.original_task_id=t.task_id
+LEFT JOIN tasks i ON i.task_id=forward.integrate_task_id AND i.owner_user_id=t.owner_user_id AND i.chain_id=t.chain_id
+LEFT JOIN work_integration_links reverse ON reverse.integrate_task_id=t.task_id
+LEFT JOIN tasks o ON o.task_id=reverse.original_task_id AND o.owner_user_id=t.owner_user_id AND o.chain_id=t.chain_id
 WHERE t.task_id=?2 AND t.owner_user_id=?1
 `
 
@@ -264,6 +269,12 @@ wd_task_delivery :: proc(ctx: rawptr, owner, task: string, page: domain.Work_Pag
 		return {},{},wd_error("could not read task work state")
 	}
 	value.task=wd_read_task(stmt)
+	if id := wd_column(stmt,6); id != "" {
+		value.integrate_task = domain.Work_Linked_Task{id, wd_column(stmt,7), wd_column(stmt,8)}
+	}
+	if id := wd_column(stmt,9); id != "" {
+		value.original_task = domain.Work_Linked_Task{id, wd_column(stmt,10), wd_column(stmt,11)}
+	}
 	sqlite3_finalize(stmt)
 	ref_args := [?]WD_Arg{owner,task,page.clone_id,page.branch,i64(page.limit+1)}
 	refs_stmt, refs_err := wd_prepare(conn,WD_TASK_REFS,ref_args[:])
