@@ -33,6 +33,8 @@ MCP_Control_Handlers :: struct {
 	runtime:mcp.Runtime_Proc,
 	fleet:mcp.Fleet_Proc,
 	mutate_resource:mcp.Resource_Mutate_Proc,
+	apps:mcp.Apps_Proc,
+	mutate_apps:mcp.Apps_Write_Proc,
 	// Optional approved enrolled-bridge transport. It receives no client token.
 	bridge_ctx:rawptr,
 	bridge_transform:proc(ctx:rawptr,job:vault.Control_Job)->(string,bool),
@@ -75,6 +77,7 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if mcp.fleet_tool(name) do return mcp_fleet_arguments(name,value)
 	if name=="chains.message" do return mcp_message_arguments(value)
 	if mcp.resource_tool(name) do return mcp_resource_arguments(name,value)
+	if mcp.apps_tool(name) || mcp.apps_write(name) do return mcp_apps_arguments(name,value)
 	if mcp.runtime_tool(name) do return mcp_runtime_arguments(name,value)
 	if mcp.catalog_tool(name) do return mcp_catalog_arguments(name,value)
 	if name=="tasks.create" || name=="tasks.update" || name=="tasks.control" || name=="chains.configure" || name=="chains.update" do return mcp_task_write_arguments(name,value)
@@ -254,6 +257,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		for text in ([]string{args.catalog.name,args.catalog.slug,args.catalog.instructions}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 		for text in ([]string{args.task_write.title,args.task_write.description,args.task_write.goal,args.task_write.reason,args.task_write.summary}) do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
 		for text in args.task_write.acceptance do if text!="" do crypto.zero_explicit(raw_data(text),len(text))
+		for _,value in args.apps.fields {if text,typed:=value.(json.String);typed && len(text)>0 do crypto.zero_explicit(raw_data(text),len(text))}
 	}
 	if !nok || !args_ok {
 		return mcp_rpc_error(id,-32602,args.refusal if nok && args.refusal!="" else "unknown_tool")
@@ -273,6 +277,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		return mcp_tool_result(id,result,false)
 	}
 	if mcp.resource_write(string(name)) do return mcp_resource_write_call(h,id,raw,view,string(name),args.resource,handle,started)
+	if mcp.apps_write(string(name)) do return mcp_apps_write_call(h,id,raw,view,string(name),args.apps,handle,started)
 	if mcp.runtime_tool(string(name)) {
 		if h.runtime==nil do return mcp_tool_result(id,"request_failed",true)
 		cancellation:=MCP_Runtime_Cancellation{h=h,handle=handle,started=started}
@@ -344,10 +349,27 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if string(name)=="tasks.get" || string(name)=="tasks.list" do op.tool=string(name)
 	if mcp.catalog_tool(string(name)) do op.tool=string(name)
 	if mcp.resource_tool(string(name)) do op.tool=string(name)
+	is_apps:=mcp.apps_tool(string(name))
+	apps_read:mcp.Apps_Read
+	if is_apps do op.tool=string(name)
 	defer if mcp.resource_kind(string(name))=="artifact" {for row in data.records {for key in ([]string{"name","description","content","content_base64"}) {if text,typed:=row[key].(json.String);typed && len(text)>0 do crypto.zero_explicit(raw_data(text),len(text))}}}
 	if !op.seal {
 		code:string
-		data,code=mcp.control_read(&h.control,view.owner,string(name),args)
+		if is_apps {
+			if h.apps==nil do return mcp_tool_result(id,"request_failed",true)
+			apps_read,code=h.apps(h.create_ctx,view,string(name),args.apps)
+			if code=="invalid_token" do return mcp_unauthorized(h)
+			if code!="" do return mcp_tool_error(id,string(name),code)
+			// Nothing sealed to open (apps.runs, or no apps): no decrypting party needed.
+			if len(apps_read.names.records)==0 {
+				encoded,eerr:=json.marshal(apps_read.body,allocator=context.temp_allocator)
+				if eerr!=nil do return mcp_tool_result(id,"request_failed",true)
+				return mcp_tool_result(id,string(encoded),false)
+			}
+			data=apps_read.names
+		} else {
+			data,code=mcp.control_read(&h.control,view.owner,string(name),args)
+		}
 		if code!="" do return mcp_tool_error(id,string(name),code)
 		op.data=data
 		if !mcp.control_payload_ok(data) do return mcp_tool_result(id,"result_too_large",true)
@@ -388,6 +410,12 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 		return mcp_tool_result(id,string(encoded),code!="")
 	}
 	if !mcp.control_result_ok(data,result.response) do return mcp_tool_result(id,"decryption_unavailable",true)
+	if is_apps {
+		merged,merged_ok:=mcp.apps_merge(apps_read,result.response)
+		if !merged_ok do return mcp_tool_result(id,"decryption_unavailable",true)
+		defer crypto.zero_explicit(raw_data(merged),len(merged))
+		return mcp_tool_result(id,merged,false)
+	}
 	if string(name)=="events.wait" {
 		state,err:=json.parse_string(result.response,parse_integers=true,allocator=context.temp_allocator)
 		defer vault.control_wipe_value(state)

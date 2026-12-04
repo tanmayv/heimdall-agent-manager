@@ -154,6 +154,30 @@ bridge_command_dispatch_mcp_large_admit :: proc(lane_bytes, incoming: int) -> bo
 }
 // Large-lane result frames waiting in the outbox (at most one LIMIT-sized frame).
 bridge_dispatch_mcp_large_outbox_bytes: int
+// A voice_test can carry a 4 MiB clip inline as base64, above both ordinary
+// budgets. Reserve one large request at a time, from admission until finish
+// or disconnect cleanup. Voice results still use the ordinary outbox.
+#assert(contracts.VOICE_NOTE_MAX_COMMAND_BYTES <= contracts.BRIDGE_WS_MAX_REASSEMBLY_BYTES)
+#assert(contracts.VOICE_NOTE_MAX_COMMAND_BYTES / contracts.BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES + 1 <= contracts.BRIDGE_WS_MAX_CHUNK_COUNT)
+#assert(contracts.VOICE_TEST_MAX_COMMAND_BYTES <= contracts.BRIDGE_WS_MAX_REASSEMBLY_BYTES)
+#assert(contracts.VOICE_TEST_MAX_COMMAND_BYTES / contracts.BRIDGE_WS_HUB_TO_BRIDGE_CHUNK_PAYLOAD_BYTES + 1 <= contracts.BRIDGE_WS_MAX_CHUNK_COUNT)
+bridge_dispatch_voice_large_bytes: int
+
+bridge_command_dispatch_is_voice_large :: proc(command_type: string, n: int) -> bool {
+	return (command_type == "voice_test" || command_type == "speech_transcribe") && n > BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
+}
+
+bridge_command_dispatch_account_job_locked :: proc(job: Bridge_Dispatch_Job, sign: int) {
+	charge := sign * job.owned_bytes
+	if job.mcp_large {
+		bridge_dispatch_mcp_large_bytes += charge
+	} else if bridge_command_dispatch_is_voice_large(job.command_type, len(job.text)) {
+		bridge_dispatch_voice_large_bytes += charge
+	} else {
+		bridge_dispatch_owned_bytes += charge
+	}
+}
+
 BRIDGE_DISPATCH_DEFAULT_TIMEOUT_MS :: 30_000
 BRIDGE_DISPATCH_CLAIM_LIMIT :: 256
 BRIDGE_DISPATCH_COST_LIMIT :: 256
@@ -232,7 +256,7 @@ bridge_command_dispatch_drop_stale_queue_locked :: proc(queue: ^[dynamic]Bridge_
 			delete(bridge_dispatch_claims[claim_i].result_json, runtime.default_allocator())
 			ordered_remove(&bridge_dispatch_claims, claim_i)
 		}
-		if job.mcp_large {bridge_dispatch_mcp_large_bytes -= job.owned_bytes} else {bridge_dispatch_owned_bytes -= job.owned_bytes}
+		bridge_command_dispatch_account_job_locked(job, -1)
 		bridge_dispatch_queued_cost -= job.cost_units
 		if job.command_type=="mcp_transform" && job.text!="" do crypto.zero_explicit(raw_data(job.text),len(job.text))
 		delete(job.text, runtime.default_allocator())
@@ -279,6 +303,8 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Interactive, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 8}, true
 	case "agent_pty_input", "agent_pty_resize":
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Interactive, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 1}, true
+	case contracts.AGENT_TURN_CANCEL_COMMAND, contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND:
+		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 1}, true
 	case "bridge_unseal", "set_telemetry", "auto_update_config":
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 2}, true
 	case "event_deliver":
@@ -288,17 +314,24 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	case "bot_delivery_report_ack":
 		return Bridge_Command_Spec{queued = false, requires_id = false}, true
 	// REQ-PROF-3: sealed provider profile edit/read from the user's browser.
-	case "provider_profile_op", "app_grant_op", "app_prepare":
+	case "provider_profile_op", "voice_secret_put", "app_grant_op", "app_prepare":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2}, true
 	case "app_prepare_status":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2, retry_safe = true}, true
+	case "speech_transcribe", "speech_synthesize":
+		return Bridge_Command_Spec{class=.General_IO,priority=.Background,queued=true,requires_id=true,timeout_ms=contracts.VOICE_NOTE_TIMEOUT_MS,cost_units=2},true
+	case "voice_test":
+		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, queued = true, requires_id = true, timeout_ms = contracts.VOICE_TEST_TIMEOUT_MS, cost_units = 2}, true
 	case "app_status":
 		// It probes the run's health checks, so it may take a while.
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 2, retry_safe = true}, true
 	case "app_release":
 		// It fetches from the app's origin. One at a time (its ordering key), so slow ones hold one worker.
 		return Bridge_Command_Spec{class = .General_IO, priority = .Background, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4, retry_safe = true}, true
-	case "app_run_input", "app_volume_delete":
+	case "app_registry":
+		// It only stores the run's snapshot; a newer one makes an older one moot.
+		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 1, retry_safe = true}, true
+	case "app_run_input", "app_volume_delete", "app_purge_log":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 2}, true
 	case "app_start":
 		return Bridge_Command_Spec{class = .Shell, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4}, true
@@ -337,6 +370,8 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .General_IO, priority = .Background, key_kind = .None, queued = true, requires_id = true, timeout_ms = 15_000, cost_units = 4, retry_safe = true}, true
 	case "fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Filesystem, queued = true, requires_id = true, timeout_ms = 20_000, cost_units = 8}, true
+	case "vcs_delivery_details":
+		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, queued = true, requires_id = true, timeout_ms = 1500, cost_units = 1, retry_safe = true}, true
 	case "vcs_capabilities", "vcs_status", "vcs_files", "vcs_diff", "vcs_log", "vcs_commit_diff", "vcs_workspaces", "vcs_show_file":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Background, key_kind = .VCS, queued = true, requires_id = true, timeout_ms = 20_000, cost_units = 8, retry_safe = true}, true
 	case "vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit":
@@ -344,7 +379,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	case "taskv2_merge_worktree":
 		// Task System v2 merge-back of a task's worktree branch; the hub waits 60s.
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .VCS, queued = true, requires_id = true, timeout_ms = 60_000, cost_units = 16}, true
-	case "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull":
+	case "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull", "work_delivery_git":
 		// Network round trips to the remote: the hub waits 120s for these
 		// (vcs_command_timeout_ms), so the bridge deadline matches it (REQ-ERR-PROTO-B).
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .VCS, queued = true, requires_id = true, timeout_ms = 120_000, cost_units = 16}, true
@@ -377,7 +412,7 @@ bridge_command_may_spawn_process :: proc(command_type: string) -> bool {
 	       command_type == "lsp_start" ||
 	       command_type == "bridge_update" ||
 	       command_type == "bridge_uninstall" ||
-	       strings.has_prefix(command_type, "vcs_")
+	       (strings.has_prefix(command_type, "vcs_") && command_type != "vcs_delivery_details")
 }
 
 bridge_command_ordering_key :: proc(command_type, text: string) -> string {
@@ -393,19 +428,20 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 	case "bridge_update", "bridge_uninstall": return strings.clone("bridge-update")
 	case "bridge_unseal", "set_telemetry", "auto_update_config": return strings.clone("bridge-control")
 	case "provider_profile_op": return strings.clone("provider-profiles")
+	case "voice_secret_put": return strings.clone("voice-secrets")
 	case "app_grant_op", "app_prepare", "app_prepare_status": return strings.clone("app-grants")
 	case "app_release": return strings.clone("app-release")
-	case "app_status", "app_run_input":
+	case "app_status", "app_run_input", "app_registry":
 		run := extract_json_string(text, "run_id", "")
 		defer delete(run)
 		return strings.concatenate({command_type, ":", run})
-	case "app_volume_delete": return strings.clone("app-volumes")
+	case "app_volume_delete", "app_purge_log": return strings.clone("app-volumes")
 	case "context_window_op": return strings.clone("context-windows")
 	case "fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete":
 		// Batch operations can touch several paths. A single filesystem mutation key
 		// is conservative but correct until canonical roots are part of the contract.
 		return strings.clone("fs-mutation")
-	case "vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull":
+	case "vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull", "work_delivery_git":
 		root := extract_json_string(text, "root", "")
 		if root == "" {
 			delete(root)
@@ -441,7 +477,7 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 		defer delete(id)
 		if id != "" do return strings.concatenate({"agent:", id})
 		return strings.clone("agent-control")
-	case "instance.probe", "event_deliver", "bot_deliver", "launch_agent", "launch_provider_test", "stop_agent", "agent_pty_input", "agent_pty_resize", "capture_agent_pane", "get_agent_pane", "notify_agent_message", "notify_task_nudge", "notify_shell_run", "notify_title_nudge", "acp_send_now_batch", "acp_inputs_read":
+	case "instance.probe", "event_deliver", "bot_deliver", "launch_agent", "launch_provider_test", "stop_agent", "agent_pty_input", "agent_pty_resize", "capture_agent_pane", "get_agent_pane", "notify_agent_message", "notify_task_nudge", "notify_shell_run", "notify_title_nudge", "acp_send_now_batch", "acp_inputs_read", contracts.AGENT_TURN_CANCEL_COMMAND, contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND:
 		id := extract_json_string(text, "agent_instance_id", "")
 		defer delete(id)
 		if id != "" do return strings.concatenate({"agent:", id})
@@ -593,7 +629,13 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 		return true
 	}
 	mcp_large := bridge_command_dispatch_is_mcp_large(command_type, len(text))
-	if len(text) > (BRIDGE_DISPATCH_MCP_LARGE_BYTES_LIMIT if mcp_large else BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT) {
+	voice_large := bridge_command_dispatch_is_voice_large(command_type, len(text))
+	limit := BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
+	if command_type=="speech_synthesize" do limit=contracts.VOICE_REPLY_MAX_COMMAND_BYTES
+	if mcp_large do limit = BRIDGE_DISPATCH_MCP_LARGE_BYTES_LIMIT
+	if voice_large do limit = contracts.VOICE_NOTE_MAX_COMMAND_BYTES if command_type=="speech_transcribe" else contracts.VOICE_TEST_MAX_COMMAND_BYTES
+	owned_bytes := len(text) + len(command_id) + len(command_type)
+	if len(text) > limit || voice_large && owned_bytes > limit {
 		protocol_error := bridge_command_dispatch_protocol_error_json(command_id, "command_too_large")
 		defer delete(protocol_error)
 		_ = bridge_hub_send(conn, protocol_error)
@@ -605,7 +647,6 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 	timeout_ms := bridge_command_budget_ms(text, spec)
 	now_ns := time.to_unix_nanoseconds(time.now())
 	deadline := now_ns + i64(time.Duration(timeout_ms) * time.Millisecond)
-	owned_bytes := len(text) + len(command_id) + len(command_type)
 
 	sync.mutex_lock(&bridge_dispatch_mu)
 	claim_index := bridge_command_dispatch_claim_index_locked(command_id)
@@ -630,8 +671,9 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 		return true
 	}
 
-	scope := bridge_command_dispatch_admission_scope(class, bridge_command_dispatch_total_locked(), bridge_command_dispatch_queue_len_locked(class), bridge_dispatch_owned_bytes, bridge_dispatch_outbox_bytes, 0 if mcp_large else owned_bytes, spec.priority == .Recovery, bridge_dispatch_queued_cost, spec.cost_units)
+	scope := bridge_command_dispatch_admission_scope(class, bridge_command_dispatch_total_locked(), bridge_command_dispatch_queue_len_locked(class), bridge_dispatch_owned_bytes, bridge_dispatch_outbox_bytes, 0 if mcp_large || voice_large else owned_bytes, spec.priority == .Recovery, bridge_dispatch_queued_cost, spec.cost_units)
 	if scope == "" && mcp_large && !bridge_command_dispatch_mcp_large_admit(bridge_dispatch_mcp_large_bytes, owned_bytes) do scope = "mcp_large"
+	if scope == "" && voice_large && bridge_dispatch_voice_large_bytes != 0 do scope = "voice_large"
 	if scope == "" && bridge_command_may_spawn_process(command_type) && bridge_process_slot_count() >= BRIDGE_PROCESS_SLOT_LIMIT do scope = "process"
 	if scope == "" && !bridge_command_dispatch_prune_claim_locked() do scope = "global"
 	if scope != "" {
@@ -658,7 +700,7 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 	}
 	bridge_command_dispatch_enqueue_locked(job)
 	append(&bridge_dispatch_claims, Bridge_Dispatch_Claim{command_id = strings.clone(command_id, runtime.default_allocator()), state = .Queued})
-	if mcp_large {bridge_dispatch_mcp_large_bytes += owned_bytes} else {bridge_dispatch_owned_bytes += owned_bytes}
+	bridge_command_dispatch_account_job_locked(job, 1)
 	bridge_dispatch_queued_cost += spec.cost_units
 	bridge_dispatch_metrics.accepted += 1
 	bridge_dispatch_metrics.queue_high_water = max(bridge_dispatch_metrics.queue_high_water, bridge_command_dispatch_total_locked())
@@ -769,7 +811,7 @@ bridge_command_dispatch_finish :: proc(worker: ^Bridge_Dispatch_Worker, job: ^Br
 		bridge_dispatch_claims[i].result_json=""
 		if job.command_type!="mcp_transform" do bridge_dispatch_claims[i].result_json = strings.clone(worker.last_result, runtime.default_allocator())
 	}
-	if job.mcp_large {bridge_dispatch_mcp_large_bytes -= job.owned_bytes} else {bridge_dispatch_owned_bytes -= job.owned_bytes}
+	bridge_command_dispatch_account_job_locked(job^, -1)
 	bridge_dispatch_queued_cost -= job.cost_units
 	bridge_dispatch_metrics.completed += 1
 	if worker.started_ns > 0 {
@@ -865,9 +907,16 @@ bridge_command_worker_capture_send :: proc(conn: ^ws.Connection, text: string) -
 		captured := text
 		fallback := ""
 		// A large mcp_transform_result (bundle seal/download) uses its own one-frame
-		// budget; every other frame keeps the 1 MiB / 8 MiB outbox caps.
+		// budget. Speech synthesis can use a larger frame inside the shared 8 MiB outbox.
 		mcp_large := bridge_command_dispatch_is_mcp_large_result(text) && bridge_command_dispatch_mcp_large_admit(bridge_dispatch_mcp_large_outbox_bytes, len(text))
-		if !mcp_large && (len(text) > BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT || bridge_dispatch_outbox_bytes + len(text) > BRIDGE_DISPATCH_OUTBOX_BYTES_LIMIT) {
+		input_type:=extract_json_string(text,"type","")
+		voice_result:=input_type=="speech_synthesize_result"
+		defer delete(input_type)
+		playback_result := input_type=="voice_test_result" && strings.contains(text,`"playback":true`)
+		// Reuse the bounded speech result lane. The runtime still chunks the
+		// admitted JSON into ordinary WS frames and shares the same outbox cap.
+		limit := contracts.VOICE_REPLY_MAX_RESULT_BYTES if voice_result || playback_result else BRIDGE_DISPATCH_COMMAND_BYTES_LIMIT
+		if !mcp_large && (len(text) > limit || bridge_dispatch_outbox_bytes + len(text) > BRIDGE_DISPATCH_OUTBOX_BYTES_LIMIT) {
 			// Reserve a bounded terminal answer even when a normal result cannot fit.
 			// At most one such small over-cap frame exists per worker, so the byte
 			// budget remains bounded and the Hub sees a failure instead of timing out.
@@ -877,9 +926,9 @@ bridge_command_worker_capture_send :: proc(conn: ^ws.Connection, text: string) -
 			bridge_dispatch_metrics.response_backpressure += 1
 		}
 		defer delete(fallback)
-		frame_type:=extract_json_string(captured,"type","")
-		sensitive:=frame_type=="mcp_transform_result"
-		delete(frame_type)
+		// The ordinary test relay also carries read-aloud PCM. Do not retain
+		// synthesized chat audio in the completed command's replay cache.
+		sensitive:=fallback=="" && (input_type=="mcp_transform_result" || voice_result || playback_result)
 		append(&bridge_dispatch_outputs, Bridge_Dispatch_Output{text = strings.clone(captured, runtime.default_allocator()), generation = worker.current_generation,sensitive=sensitive,mcp_large=mcp_large})
 		if mcp_large {bridge_dispatch_mcp_large_outbox_bytes += len(captured)} else {bridge_dispatch_outbox_bytes += len(captured)}
 		delete(worker.last_result, runtime.default_allocator())

@@ -10,8 +10,8 @@
 # <dir>/lib to scripts/windows/build.ps1 -CurlLibDir.
 #
 # Needs a VS developer environment (cl.exe, lib.exe; ilammy/msvc-dev-cmd in CI)
-# and CMake (on the GitHub windows-2022 image). The release workflow caches
-# <dir> keyed on the pin and this script.
+# plus CMake and Git (on the GitHub Windows runner image). The release workflow caches
+# <dir> keyed on the pin, the backport files and this script.
 #
 # Feature set, matching nix/libcurl.nix: HTTP/HTTPS and WebSockets only, zlib,
 # threaded resolver, proxies compiled in (httpc disables them per request); no
@@ -84,6 +84,22 @@ try {
   Get-PinnedTarball $pinData.curl $cTar
   Invoke-Checked 'tar curl' { & tar -xzf $cTar -C $WorkDir }
   $cSrc = Join-Path $WorkDir "curl-$cv"
+  if ($pinData.curl.patches) {
+    $pinDir = Split-Path -Parent (Resolve-Path -LiteralPath $Pin).Path
+    # Apply from the extracted source root even if -WorkDir is inside the repo.
+    # Otherwise Git can treat the paths in the patch as outside its cwd and skip them.
+    $previousCeiling = $env:GIT_CEILING_DIRECTORIES
+    try {
+      $env:GIT_CEILING_DIRECTORIES = Split-Path -Parent (Resolve-Path -LiteralPath $cSrc).Path
+      foreach ($patch in $pinData.curl.patches) {
+        $patchPath = Join-Path $pinDir $patch
+        Write-Host "applying curl patch $patch"
+        Invoke-Checked "git apply $patch" { & git -C $cSrc apply --whitespace=nowarn -- $patchPath }
+      }
+    } finally {
+      $env:GIT_CEILING_DIRECTORIES = $previousCeiling
+    }
+  }
   $cBuild = Join-Path $WorkDir 'curl-build'
   $cInst = Join-Path $WorkDir 'curl-install'
   $cmakeArgs = @(

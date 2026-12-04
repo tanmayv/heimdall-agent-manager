@@ -174,3 +174,37 @@ test_reconfiguration_recovery_blocks_input_and_emits_durable_events :: proc(t: ^
 	testing.expect_value(t, len(messages), 2)
 	for message in messages do testing.expect_value(t, message.message_type, "configuration_change")
 }
+
+@(test)
+test_reconfiguration_list_filter_combinations :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	conn, opened := tmpl_clone_migrated(t)
+	if !opened do return
+	defer close(&conn)
+	impl: Agent_Repo_SQLite
+	repo := new_agent_repository(&impl, &conn)
+	testing.expect(t, exec(&conn, `WITH seed(operation_id, owner, instance, phase, active) AS (
+		VALUES ('op_a1','alice','a','ready',0), ('op_a2','alice','a','prepared',1),
+		       ('op_b','alice','b','waiting_for_idle',0), ('op_c','bob','c','stopping',1)
+	)
+	INSERT INTO instance_reconfigurations (operation_id,owner_user_id,agent_instance_id,idempotency_key,revision,phase,blocks_input,payload_json,created_at,updated_at)
+	SELECT operation_id,owner,instance,operation_id,1,phase,active,json_object('operation_id',operation_id),'2026-10-10','2026-10-10' FROM seed;`))
+	cases := []struct {owner, instance: string, active: bool, ids: []string}{
+		{"", "", false, {"op_c", "op_b", "op_a2", "op_a1"}},
+		{"", "", true, {"op_c", "op_a2"}},
+		{"alice", "", false, {"op_b", "op_a2", "op_a1"}},
+		{"alice", "", true, {"op_a2"}},
+		{"", "a", false, {"op_a2", "op_a1"}},
+		{"", "a", true, {"op_a2"}},
+		{"alice", "a", false, {"op_a2", "op_a1"}},
+		{"alice", "a", true, {"op_a2"}},
+		{"bob", "a", false, {}},
+		{"alice", "b", true, {}},
+	}
+	for tc in cases {
+		rows, err := iface.instance_reconfiguration_list(&repo, tc.owner, tc.instance, tc.active)
+		testing.expect_value(t, err.code, domain.Error_Code.None)
+		if !testing.expectf(t, len(rows) == len(tc.ids), "owner=%q instance=%q active=%v: got %d rows", tc.owner, tc.instance, tc.active, len(rows)) do continue
+		for id, i in tc.ids do testing.expect_value(t, rows[i].operation_id, id)
+	}
+}

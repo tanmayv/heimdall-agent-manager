@@ -516,12 +516,12 @@ req3_concurrent_publishers_keep_each_stream_contiguous :: proc(t: ^testing.T) {
 	testing.expect_value(t, bus.sockets_removed, 0)
 }
 
-// Slot exhaustion: the 129th socket is refused (no ready), the refusal is counted, and the
+// Slot exhaustion: the socket after a full table is refused (no ready), the refusal is counted, and the
 // 1013 close frame is what reaches the peer — never a ready-deaf subscription.
 @(test)
 req3_slot_exhaustion_refuses_with_1013_not_ready :: proc(t: ^testing.T) {
 	bus: User_Event_Bus
-	for k in 0..<USER_WS_MAX_SLOTS {
+	for k in 0..<USER_WS_DEFAULT_SLOTS {
 		testing.expect_value(t, user_ws_add(&bus, OWNER, net.TCP_Socket(0)), k)
 	}
 	pair := make_pair(t)
@@ -695,4 +695,41 @@ req3_attach_detach_racing_publish_keeps_streams_clean :: proc(t: ^testing.T) {
 		close_pair(&pairs[k])
 	}
 	testing.expect_value(t, bus.sockets_removed, 0)
+}
+
+// Budgets Q0 4.4: the table size is set once, before the first attach, and a publish
+// walks the owner's own sockets (here more than the 16-entry stack snapshot, so the heap
+// path) without touching another owner's.
+@(test)
+budgets_owner_index_fan_out_and_fixed_table :: proc(t: ^testing.T) {
+	bus: User_Event_Bus
+	defer user_ws_bus_destroy(&bus)
+	testing.expect(t, user_ws_bus_configure(&bus, 24), "configurable before the first attach")
+	OWNERS :: 20
+	pairs: [OWNERS + 1]Pair
+	for k in 0..<len(pairs) do pairs[k] = make_pair(t)
+	defer for &p in pairs do close_pair(&p)
+	for k in 0..<OWNERS do testing.expect(t, user_ws_add(&bus, "alice", pairs[k].hub) >= 0)
+	testing.expect(t, user_ws_add(&bus, "bob", pairs[OWNERS].hub) >= 0)
+	testing.expect(t, !user_ws_bus_configure(&bus, 512), "the table size is fixed once allocated")
+	testing.expect_value(t, user_ws_bus_slots(&bus), 24)
+	testing.expect_value(t, user_ws_owner_count(&bus, "alice"), OWNERS)
+	publish_raw_to_user(&bus, "alice", `{"type":"probe"}`)
+	for k in 0..<OWNERS {
+		testing.expect_value(t, bus.stream_seqs[k], u64(1))
+	}
+	testing.expect_value(t, bus.stream_seqs[OWNERS], u64(0))
+	// Removing from the middle and the head keeps the list intact; the last removal
+	// drops the owner's entry.
+	user_ws_remove(&bus, 5)
+	user_ws_remove(&bus, 0)
+	testing.expect_value(t, user_ws_owner_count(&bus, "alice"), OWNERS - 2)
+	publish_raw_to_user(&bus, "alice", `{"type":"probe"}`)
+	testing.expect_value(t, bus.stream_seqs[1], u64(2))
+	testing.expect_value(t, bus.stream_seqs[OWNERS - 1], u64(2))
+	for k in 0..<OWNERS do user_ws_remove(&bus, k)
+	testing.expect_value(t, user_ws_owner_count(&bus, "alice"), 0)
+	testing.expect_value(t, len(bus.owners), 1)
+	user_ws_remove(&bus, OWNERS)
+	testing.expect_value(t, len(bus.owners), 0)
 }

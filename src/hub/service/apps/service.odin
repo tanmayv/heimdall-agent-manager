@@ -3,6 +3,7 @@ package apps
 import "core:encoding/json"
 import "core:sync"
 import "base:runtime"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
@@ -24,6 +25,8 @@ Service :: struct {
 	changed:     proc(ctx: rawptr, owner: domain.User_ID, app_id: domain.App_ID),
 	changed_ctx: rawptr,
 
+	owner_mutations_mu: sync.Mutex, // protects the lock map, never held across I/O
+	owner_mutations: map[string]^Owner_Mutation,
 	mu:   sync.Mutex,
 	due:  map[string]i64, // run id to Unix ms; a run that is absent is due. Process heap.
 	busy: map[string]bool, // bridges a worker is on. Process heap.
@@ -40,7 +43,14 @@ Machine :: struct {
 	input:          proc(ctx: rawptr, target: shells.App_Target, run_id: domain.App_Run_ID, sealed: string) -> domain.Domain_Error,
 	grant:          proc(ctx: rawptr, target: shells.App_Target, kind, sealed: string) -> domain.Domain_Error,
 	release:        proc(ctx: rawptr, target: shells.App_Target, wanted: shells.App_Release_Wanted) -> (Release, domain.Domain_Error),
+	// Checks durable enrollment without contacting the bridge. Nil assumes enrolled (fixtures).
+	enrollment:    proc(ctx: rawptr, target: shells.App_Target) -> domain.Domain_Error,
+	purge_log: proc(ctx: rawptr, target: shells.App_Target, session_id: string) -> domain.Domain_Error,
 	delete_volume:  proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error,
+	// Sends a run's registry snapshot to one bridge of it. sent is false for a bridge without app_streams_v1.
+	registry:       proc(ctx: rawptr, target: shells.App_Target, snapshot: contracts.App_Registry_Wire) -> (sent: bool, err: domain.Domain_Error),
+	// Says why a bridge cannot take part in a run on several machines (it lacks app_streams_v1), or nothing. nil checks nothing.
+	streams:        proc(ctx: rawptr, target: shells.App_Target) -> domain.Domain_Error,
 }
 
 // Release is what a publish rule names now, as a bridge reports it.
@@ -81,11 +91,12 @@ REASON_VOLUME_IN_USE :: "app_volume_in_use"
 REASON_VOLUME_MISSING :: "app_volume_missing"
 REASON_VOLUME_ELSEWHERE :: "volume_on_other_machine"
 REASON_SECRET_MISSING :: "secret_missing"
+// A script with a file or secret input, asked to run by a caller that cannot seal them.
+REASON_INPUTS_NEED_UI :: "inputs_need_ui"
 REASON_SECRET_LOCKED :: "secret_locked"
 REASON_SECRET_UNREADABLE :: "secret_unreadable"
 REASON_SECRETS_TOO_LARGE :: "secrets_too_large"
-REASON_OTHER_MACHINE :: "needs_other_machine"
-REASON_SEVERAL_MACHINES :: "several_machines"
+REASON_COMMIT_DIFFERS :: "commit_differs" // another machine of the run cannot prepare the run's commit as it is
 REASON_NEEDS_APP :: "needs_running_app"
 REASON_UNKNOWN_SCRIPT :: "unknown_script"
 REASON_MANIFEST_CHANGED :: "manifest_changed"
@@ -108,6 +119,8 @@ service_destroy :: proc(svc: ^Service) {
 	for id in svc.busy do delete(id, heap)
 	delete(svc.due)
 	delete(svc.busy)
+	delete(svc.owner_mutations)
+	svc.owner_mutations = nil
 	svc.due, svc.busy = nil, nil
 }
 
@@ -203,8 +216,20 @@ machine_over_shells :: proc(svc: ^shells.Shell_Session_Service) -> Machine {
 			w := answer.release
 			return {commit = w.commit, ref = w.ref, manifest_hash = w.manifest_hash, reported = {w.processes, w.scripts}}, {}
 		},
+		enrollment = proc(ctx: rawptr, target: shells.App_Target) -> domain.Domain_Error {
+			return shells.app_bridge_enrollment((^shells.Shell_Session_Service)(ctx), target)
+		},
+		purge_log = proc(ctx: rawptr, target: shells.App_Target, session_id: string) -> domain.Domain_Error {
+			return shells.app_purge_log((^shells.Shell_Session_Service)(ctx), target, session_id)
+		},
 		delete_volume = proc(ctx: rawptr, target: shells.App_Target, sealed: string) -> domain.Domain_Error {
 			return shells.app_volume_delete((^shells.Shell_Session_Service)(ctx), target, sealed)
+		},
+		registry = proc(ctx: rawptr, target: shells.App_Target, snapshot: contracts.App_Registry_Wire) -> (bool, domain.Domain_Error) {
+			return shells.app_registry((^shells.Shell_Session_Service)(ctx), target, snapshot)
+		},
+		streams = proc(ctx: rawptr, target: shells.App_Target) -> domain.Domain_Error {
+			return shells.app_bridge_check((^shells.Shell_Session_Service)(ctx), target, streams = true)
 		},
 	}
 }

@@ -48,7 +48,7 @@ import {
   type AgentRecord,
 } from '../../api/endpoints/agents';
 import { useListProjectsQuery } from '../../api/endpoints/projects';
-import { useFetchTaskChainDetailQuery } from '../../api/endpoints/tasks';
+import { useFetchTaskChainSummaryQuery } from '../../api/endpoints/tasks';
 import { VaultText } from '../vault/VaultText';
 import PaginatedMemoriesSection from '../shared/PaginatedMemoriesSection';
 import { buildRouteHash } from '../../utils/appLocation';
@@ -550,9 +550,9 @@ export function LiveInstanceDetailPane({
   const projectName = project?.name || projectId;
   const displayProjectPath = projectPath || project?.default_path || project?.defaultPath || '';
 
-  const chainQuery = useFetchTaskChainDetailQuery({ chainId }, { skip: !chainId });
+  const chainQuery = useFetchTaskChainSummaryQuery({ chainId }, { skip: !chainId });
   const chain = chainQuery.data?.chain;
-  const chainTitle = chain?.title || chain?.name || chainId;
+  const chainTitle = chain?.title || chainId;
 
   const agentIdentityQuery = useFetchAgentIdentityQuery({ agentId }, { skip: !agentId });
   const agentRecord = agentIdentityQuery.data?.agent ? normalizeAgent(agentIdentityQuery.data.agent) : null;

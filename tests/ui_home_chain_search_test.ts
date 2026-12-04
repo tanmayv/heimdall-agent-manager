@@ -145,7 +145,7 @@ async function withDom<T>(hash: string, fn: (dom: any) => Promise<T>, fixture: F
     const custom = await fixture.fetch?.(url, init);
     if (custom !== undefined) return custom;
     const detail = url.match(/\/task-chains\/([^/?]+)$/);
-    const body = /\/task-chains\?flat=1$/.test(url)
+    const body = /\/task-chains\?flat=1&delivery_rollup=1$/.test(url)
       ? { data: fixture.chains ?? GROUPS.flatMap((g) => g.chains.map((c) => ({ ...c, project_name: g.project_name }))) }
       : /\/task-chains(\?|$)/.test(url)
         ? { groups: GROUPS }
@@ -410,7 +410,7 @@ test('rendered full endpoint: 26 interleaved owned chains traverse 10/10/6 and r
     assert.deepEqual(ids(), expected.slice(0, 10));
     assert.deepEqual(opened, [[]], 'paging never opens a chain');
     assert.equal(listScrolls, 1, 'visible list changes never scroll the page');
-    assert.equal(requests.filter((u) => /\/task-chains\?flat=1$/.test(u)).length, 1, 'page changes use a shared local snapshot');
+    assert.equal(requests.filter((u) => /\/task-chains\?flat=1&delivery_rollup=1$/.test(u)).length, 1, 'page changes use a shared local snapshot');
     assert.equal(requests.filter((u) => /\/task-chains$/.test(u)).length, 0, 'Home never loads capped grouped previews');
     for (const button of ['home-chain-prev-btn', 'home-chain-next-btn']) {
       assert.match(el(button).className, /min-h-11/, '44px touch target');
@@ -440,7 +440,7 @@ for (const total of [0, 1, 10, 11, 20]) {
 test('rendered lifecycle: loading, initial failure/Retry, background error retain, title refresh, reorder/shrink/archive reset', async () => {
   const fixture: Fixture = { chains: manyChains(), projects: [{ project_id: 'gone', name: 'Gone', state: 'archived' }] };
   let resolve: (value: any) => void = () => {};
-  fixture.fetch = (url) => /\/task-chains\?flat=1$/.test(url) ? new Promise((r) => { resolve = r; }) : undefined;
+  fixture.fetch = (url) => /\/task-chains\?flat=1&delivery_rollup=1$/.test(url) ? new Promise((r) => { resolve = r; }) : undefined;
   await withList(fixture, async ({ el, ids, act, click, refresh, section }) => {
     assert.match(section().textContent, /Loading task chains/);
     assert.equal(el('home-chain-next-btn').disabled, true);
@@ -456,7 +456,7 @@ test('rendered lifecycle: loading, initial failure/Retry, background error retai
     await waitFor(() => ids().length === 10, act);
     await click('home-chain-next-btn');
     const page2 = ids();
-    fixture.fetch = (url) => /\/task-chains\?flat=1$/.test(url) ? new Promise((r) => { resolve = r; }) : undefined;
+    fixture.fetch = (url) => /\/task-chains\?flat=1&delivery_rollup=1$/.test(url) ? new Promise((r) => { resolve = r; }) : undefined;
     await refresh();
     assert.deepEqual(ids(), page2, 'refresh retains prior snapshot while pending');
     await waitFor(() => el('home-chain-list').getAttribute('aria-busy') === 'true', act);
@@ -512,7 +512,7 @@ test('Home instances share one request but own independent pages; rapid clicks c
     await remount();
     await waitFor(() => ids().length === 10, act);
     assert.equal(el('home-chain-page-status').textContent, 'Page 1 of 3');
-    assert.equal(requests.filter((u) => /\/task-chains\?flat=1$/.test(u)).length, 1);
+    assert.equal(requests.filter((u) => /\/task-chains\?flat=1&delivery_rollup=1$/.test(u)).length, 1);
   }, { panes: 2 });
 });
 
@@ -522,7 +522,7 @@ test('later-page rows retain list coordinator, detail fallback, invoking-pane ca
   chains[22].coordinator_agent_instance_id = '';
   await withList({
     chains,
-    fetch: (url) => url.endsWith('/task-chains/browse-21') ? jsonResponse({ data: {
+    fetch: (url) => url.endsWith('/task-chains/browse-21?view=summary') ? jsonResponse({ data: {
       chain_id: 'browse-21', members: [{ agent_instance_id: 'resolved-21', role: 'coordinator' }],
     } }) : undefined,
   }, async ({ ids, act, el, click, opened, dom }) => {
@@ -559,7 +559,7 @@ test('Home endpoint validates successful shapes instead of caching malformed lis
         request.unsubscribe();
         store.dispatch(heimdallApi.util.resetApiState());
       }
-    }, { fetch: (url) => url.endsWith('/task-chains?flat=1') ? jsonResponse({ data: body }) : undefined });
+    }, { fetch: (url) => url.endsWith('/task-chains?flat=1&delivery_rollup=1') ? jsonResponse({ data: body }) : undefined });
   }
 });
 
@@ -597,7 +597,7 @@ test('Home endpoint decrypts through installed keyring, purges on lock/unlock, a
       request.unsubscribe();
       store.dispatch(heimdallApi.util.resetApiState());
       let release: (value: any) => void = () => {};
-      fixture.fetch = (url) => url.endsWith('/task-chains?flat=1') ? new Promise((r) => { release = r; }) : undefined;
+      fixture.fetch = (url) => url.endsWith('/task-chains?flat=1&delivery_rollup=1') ? new Promise((r) => { release = r; }) : undefined;
       request = store.dispatch(endpoint.initiate());
       // Allow the queryFn to reach the controlled transport.
       await new Promise((r) => setTimeout(r, 0));
@@ -745,6 +745,6 @@ test('project archive eligibility refresh resets page without changing chain sna
     await click('home-chain-next-btn');
     assert.deepEqual(ids(), expected.slice(10));
     assert.equal(el('home-chain-next-btn').disabled, true);
-    assert.equal(fixture.requests!.filter((u) => /\/task-chains\?flat=1$/.test(u)).length, 1);
+    assert.equal(fixture.requests!.filter((u) => /\/task-chains\?flat=1&delivery_rollup=1$/.test(u)).length, 1);
   });
 });

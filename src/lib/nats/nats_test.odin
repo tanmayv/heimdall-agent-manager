@@ -2,6 +2,7 @@ package nats
 
 import server "../natstest"
 import "core:fmt"
+import "core:log"
 import "core:encoding/json"
 import "core:mem"
 import "core:os"
@@ -18,6 +19,7 @@ test_jetstream_real_server :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	context.allocator = mem.tracking_allocator(&track)
 	scenario_exact_start_time(t)
+	scenario_consumer_drift_and_update(t)
 	test_publish_and_rollup(t)
 	test_durable_delivery(t)
 	test_persisted_ack_and_advisory(t)
@@ -962,4 +964,90 @@ scenario_long_pull_local_timeouts :: proc(t: ^testing.T) {
         }
     }
     testing.expect(t, received)
+}
+
+// A durable whose stored start time differs from a re-add (the EV2 outage:
+// pre-e1ede0eb encodings stored .62 for .062) is refused with a JetStream code
+// and server text; consumer_info reads the server's config back and
+// consumer_update changes updatable fields while keeping start and ack state.
+scenario_consumer_drift_and_update :: proc(t: ^testing.T) {
+	srv, ok := server.start()
+	defer server.destroy(&srv)
+	if !testing.expect(t, ok) do return
+	conn := test_connect(t, srv.url)
+	if conn == nil do return
+	defer destroy(conn)
+	_, err := stream_add(conn, {name = "DRIFT", subjects = []string{"ev.>"}, replicas = 1})
+	if !testing.expect_value(t, err.status, i32(0)) do return
+	second := (time.to_unix_nanoseconds(time.now()) / 1_000_000_000 - 60) * 1_000_000_000
+	stored := second + 620 * 1_000_000 // what the unpatched encoder sent for .062
+	wanted := second + 62 * 1_000_000
+	for i in 0 ..< 3 {
+		_, pub_err := publish(conn, "ev.a", test_bytes("a"), fmt.tprintf("drift_%d", i))
+		if !testing.expect_value(t, pub_err.status, i32(0)) do return
+	}
+	cfg := Consumer_Config {
+		stream = "DRIFT", durable = "drifted", filter_subjects = []string{"ev.a"},
+		ack_wait_ns = i64(time.Minute), max_deliver = 10, start_time_ns = stored,
+	}
+	if !testing.expect_value(t, consumer_add(conn, cfg).status, i32(0)) do return
+	testing.expect_value(t, consumer_add(conn, cfg).status, i32(0)) // identical re-add is idempotent
+	wider := cfg
+	wider.max_deliver = 11
+	testing.expect_value(t, consumer_add(conn, wider).status, i32(0)) // updatable fields: create-or-update
+	if widened, widened_err := consumer_info(conn, "DRIFT", "drifted"); testing.expect_value(t, widened_err.status, i32(0)) {
+		testing.expect_value(t, widened.max_deliver, i64(11))
+		consumer_info_destroy(&widened)
+	}
+	testing.expect_value(t, consumer_add(conn, cfg).status, i32(0))
+	pull, bind_err := pull_bind(conn, "DRIFT", "drifted")
+	if !testing.expect_value(t, bind_err.status, i32(0)) do return
+	batch, fetch_err := fetch(pull, 1, 2000)
+	if testing.expect_value(t, fetch_err.status, i32(0)) && testing.expect_value(t, batch_count(batch), 1) {
+		testing.expect_value(t, ack(batch_message(batch, 0)).status, i32(0))
+	}
+	batch_destroy(batch)
+	pull_destroy(pull)
+
+	drift := cfg
+	drift.start_time_ns = wanted
+	refused := consumer_add(conn, drift)
+	text := strings.clone(last_error(refused), context.temp_allocator)
+	log.infof("re-add with drifted start: status=%d (%s) jetstream=%d text=%q", refused.status, error_text(refused), refused.jetstream, text)
+	testing.expect(t, refused.status != 0 && refused.jetstream != 0, "a drifted start time is refused with a JetStream code")
+	testing.expect(t, text != "", "the server's description is available")
+
+	info, info_err := consumer_info(conn, "DRIFT", "drifted")
+	defer consumer_info_destroy(&info)
+	if !testing.expect_value(t, info_err.status, i32(0)) do return
+	testing.expect_value(t, info.deliver, Deliver_Policy.By_Start_Time)
+	testing.expect_value(t, info.start_time_ns, stored)
+	testing.expect(t, info.ack_explicit)
+	testing.expect_value(t, info.ack_wait_ns, i64(time.Minute))
+	testing.expect_value(t, info.max_deliver, i64(10))
+	testing.expect(t, len(info.filter_subjects) == 1 && info.filter_subjects[0] == "ev.a")
+
+	// Updatable fields change in place; the stored start and ack floor stay.
+	update := cfg
+	update.filter_subjects = []string{"ev.a", "ev.b"}
+	update.max_deliver = 20
+	testing.expect_value(t, consumer_update(conn, update).status, i32(0))
+	updated, updated_err := consumer_info(conn, "DRIFT", "drifted")
+	defer consumer_info_destroy(&updated)
+	if testing.expect_value(t, updated_err.status, i32(0)) {
+		testing.expect_value(t, updated.start_time_ns, stored)
+		testing.expect_value(t, updated.max_deliver, i64(20))
+		testing.expect_value(t, len(updated.filter_subjects), 2)
+	}
+	state, state_err := consumer_state(conn, "DRIFT", "drifted")
+	testing.expect_value(t, state_err.status, i32(0))
+	testing.expect_value(t, state.delivered, u64(1))
+	testing.expect_value(t, state.pending, u64(2))
+	// The start time itself cannot be updated.
+	moved := update
+	moved.start_time_ns = wanted
+	moved_err := consumer_update(conn, moved)
+	testing.expect(t, moved_err.status != 0 && moved_err.jetstream != 0, "start time is not updatable")
+	_, missing_err := consumer_info(conn, "DRIFT", "missing")
+	testing.expect_value(t, missing_err.jetstream, i32(10014))
 }

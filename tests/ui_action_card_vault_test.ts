@@ -11,11 +11,38 @@ import assert from 'node:assert/strict';
 import { encryptVaultText } from '../src/ui/utils/vaultCrypto.ts';
 import { resolveCardTitle, UNTITLED_CARD } from '../src/ui/utils/vaultCardOps.ts';
 import { buildActionFeedback } from '../src/ui/components/chat/actionFeedback.ts';
-import { formatOpLabel } from '../src/ui/api/endpoints/cards.ts';
+import { cardsApi, displayedCardReviewAttempt, formatOpLabel } from '../src/ui/api/endpoints/cards.ts';
+import { installFetchCapture, installWindowShim, makeVaultStore } from './helpers/vaultEndpointHarness.ts';
 
 const KEY_HEX = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const OTHER_KEY_HEX = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 const ARMOR = 'vault:v2:';
+
+test('native card verdicts send the attempt shown on screen without fetching the current card', async (t) => {
+  const fetchBefore = globalThis.fetch;
+  const windowBefore = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => {
+    globalThis.fetch = fetchBefore;
+    if (windowBefore) Object.defineProperty(globalThis, 'window', windowBefore);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  installWindowShim();
+  const capture = installFetchCapture();
+  const store = await makeVaultStore();
+  const expectedAttemptNo = displayedCardReviewAttempt({
+    provider: 'task_validation',
+    guard: { expected_attention: 'review', expected_attempt: 3 },
+  });
+  assert.equal(expectedAttemptNo, 3);
+  await store.dispatch(cardsApi.endpoints.acceptCard.initiate({ cardId: 'crd_review', expectedAttemptNo })).unwrap();
+  await store.dispatch(cardsApi.endpoints.rejectCard.initiate({ cardId: 'crd_review', expectedAttemptNo, summary: 'Narrow the rollout' })).unwrap();
+  assert.deepEqual(capture.requests.map(({ method, url, body }) => [method, url.split('/').at(-1), body]), [
+    ['POST', 'accept', { expected_attempt_no: 3 }],
+    ['POST', 'reject', { expected_attempt_no: 3, summary: 'Narrow the rollout' }],
+  ]);
+  assert.equal(displayedCardReviewAttempt({ provider: 'agent', guard: { expected_attention: 'review', expected_attempt: 3 } }), undefined);
+  assert.equal(displayedCardReviewAttempt({ provider: 'task_validation', guard: { expected_attention: 'blocked', expected_attempt: 3 } }), undefined);
+});
 
 test('armored card title resolves to plaintext with the vault key', async () => {
   const key = await keyringFromHex(KEY_HEX);

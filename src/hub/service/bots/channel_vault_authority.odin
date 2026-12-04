@@ -15,6 +15,7 @@ Channel_Vault_Authority :: struct {
 	connection_generation: int,
 	device_id, boot_id, vault_id, directory_head: string,
 	vault_epoch: u32,
+	artifact_seal: bool,
 }
 
 channel_vault_authority :: proc(s: ^Bots_Service, owner, bridge_id: string) -> (Channel_Vault_Authority, domain.Domain_Error) {
@@ -58,5 +59,6 @@ channel_vault_authority :: proc(s: ^Bots_Service, owner, bridge_id: string) -> (
 	}
 	if !approved || vault_id == "" do return {}, bots_detail_error(.Forbidden, "channel_vault_device_not_approved")
 	if project.bridge_runtime_registry_generation(s.registry, bridge_id) != generation do return {}, bots_detail_error(.Bridge_Offline, "channel_vault_bridge_replaced")
-	return {generation, device_id, identity.unseal_boot_id, vault_id, dir.head_hash, u32(dir.current_epoch)}, {}
+	artifact_seal, _ := placement.bridge_eligible(&ps, bridge, {owner=owner, features={contracts.BRIDGE_FEATURE_BOT_CHANNEL_ARTIFACT_V1}})
+	return {generation, device_id, identity.unseal_boot_id, vault_id, dir.head_hash, u32(dir.current_epoch), artifact_seal}, {}
 }

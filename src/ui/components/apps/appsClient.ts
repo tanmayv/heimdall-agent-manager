@@ -173,6 +173,40 @@ export async function deleteVolume(app: App, env: AppEnvName, volume: AppVolume,
   await cookieMutation(envPath(app.app_id, env, 'volumes', volume.volume_id, 'delete'), 'POST', { confirm, sealed });
 }
 
+// ── App deletion ──
+
+interface DeleteItem { id: string; env_id: string; bridge_id: string; name: string; removed?: boolean }
+export interface AppDeletePreview {
+  app_id: string;
+  slug: string;
+  references: { app_id: string; slug: string; env: AppEnvName; name: string }[];
+  grants: DeleteItem[];
+  volumes: DeleteItem[];
+}
+
+export const previewAppDeletion = (appId: string, signal?: AbortSignal): Promise<AppDeletePreview> =>
+  cookieJsonFetch(`${appPath(appId)}/deletion`, { signal });
+
+export async function deleteApp(plan: AppDeletePreview, confirm: string): Promise<void> {
+  if (confirm !== plan.slug) throw new Error('Type the app slug to confirm deletion.');
+  const bootIds = new Map<string, Promise<string | null>>();
+  const orders = (items: DeleteItem[], kind: 'app_grant_remove' | 'app_volume_delete') =>
+    Promise.all(items.filter((item) => !item.removed).map(async (item) => {
+      if (!bootIds.has(item.bridge_id)) bootIds.set(item.bridge_id, fetchBridgeBootId(item.bridge_id).catch(() => null));
+      const bootId = await bootIds.get(item.bridge_id);
+      if (!bootId) return null; // let the Hub stop runs and report the exact pending machine work
+      const sealed = await seal({
+        bridge_id: item.bridge_id, session_id: item.env_id, kind, ...fresh(bootId), app_id: plan.app_id,
+        ...(kind === 'app_volume_delete' ? { name: item.name } : {}),
+      });
+      return { id: item.id, sealed };
+    }));
+  const [grants, volumes] = await Promise.all([orders(plan.grants ?? [], 'app_grant_remove'), orders(plan.volumes ?? [], 'app_volume_delete')]);
+  await cookieMutation(appPath(plan.app_id), 'DELETE', {
+    confirm, references: plan.references ?? [], grants: grants.filter(Boolean), volumes: volumes.filter(Boolean),
+  });
+}
+
 // ── Secret links ──
 
 /** The URL is in this answer and nowhere else: show it, and let go of it. */

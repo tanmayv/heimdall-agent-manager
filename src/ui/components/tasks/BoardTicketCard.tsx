@@ -1,3 +1,4 @@
+import { DeliveryStatus } from '../workDelivery/DeliveryStatus';
 import React from 'react';
 import { useDispatch } from 'react-redux';
 import { Badge, Button, Icon, IconButton, Menu, StatusPill, Text } from '@ui';
@@ -167,6 +168,7 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
           <VaultText value={task.title} fallback="Untitled ticket" className="line-clamp-2 text-title text-primary" />
         </button>
         <span className="flex shrink-0 items-center gap-1">
+          <DeliveryStatus status={task.delivery_bucket || 'no_work'} />
           {ask ? (
             <Badge tone="warning" data-debug-id={`task-card-ask-${id}`}>{ASK_LABELS[ask]}</Badge>
           ) : (

@@ -232,6 +232,12 @@ jobs:
           scripts/check-http-boundary.sh
           scripts/check-http-boundary.sh --self-test
 
+      - name: Check the Hub SQLite routing boundary
+        shell: bash
+        run: |
+          scripts/check-sqlite-boundary.sh
+          scripts/check-sqlite-boundary.sh --self-test
+
       - name: Check for provider/transport branches in shared code (G9)
         shell: bash
         run: |
@@ -715,7 +721,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/libcurl-static
-          key: libcurl-static-windows-x64-${{ hashFiles('nix/libcurl-pin.json', 'scripts/windows/build-libcurl.ps1') }}
+          key: libcurl-static-windows-x64-${{ hashFiles('nix/libcurl-pin.json', 'nix/patches/curl-*.patch', 'scripts/windows/build-libcurl.ps1') }}
 
       - name: Build the pinned static libcurl
         if: ${{ steps.curl-cache.outputs.cache-hit != 'true' }}

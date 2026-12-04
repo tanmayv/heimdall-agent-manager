@@ -73,10 +73,11 @@ const KNOB_TRANSLATE: Record<Size, { on: string; off: string }> = {
   lg: { on: 'translate-x-7', off: 'translate-x-0.5' },
 };
 
-const TRACK_BASE =
-  'group relative inline-flex shrink-0 items-center rounded-pill border border-transparent ' +
-  'transition-colors duration-fast outline-none ' +
+const BUTTON_BASE =
+  'group relative inline-flex shrink-0 items-center rounded-pill outline-none ' +
   'focus-visible:shadow-focus disabled:opacity-50 disabled:cursor-not-allowed';
+
+const TRACK_BASE = 'inline-flex items-center rounded-pill border border-transparent transition-colors duration-fast';
 
 export interface ToggleProps
   extends Omit<
@@ -91,16 +92,18 @@ export interface ToggleProps
   onChange: ChangeHandler<boolean>;
   /** Maps to spacing tokens. Default `md`. */
   size?: Size;
+  /** Expand the phone hit area to at least 44 by 44 px without growing the track. */
+  mobileTouchTarget?: boolean;
 }
 
 export const Toggle = React.forwardRef<HTMLButtonElement, ToggleProps>(function Toggle(
-  { checked, onChange, size = 'md', disabled, className, ...rest },
+  { checked, onChange, size = 'md', mobileTouchTarget = false, disabled, className, ...rest },
   ref,
 ) {
-  const trackClassName = [
-    TRACK_BASE,
-    TRACK_SIZE[size],
-    checked ? 'bg-accent' : 'bg-strong',
+  const trackClassName = [TRACK_BASE, TRACK_SIZE[size], checked ? 'bg-accent' : 'bg-strong'].join(' ');
+  const buttonClassName = [
+    BUTTON_BASE,
+    mobileTouchTarget ? 'min-h-11 min-w-11 justify-center md:min-h-0 md:min-w-0' : trackClassName,
     disabled ? '' : 'cursor-pointer',
     className ?? '',
   ]
@@ -115,6 +118,7 @@ export const Toggle = React.forwardRef<HTMLButtonElement, ToggleProps>(function 
     checked ? KNOB_TRANSLATE[size].on : KNOB_TRANSLATE[size].off,
   ].join(' ');
 
+  const knob = <span aria-hidden="true" className={knobClassName} />;
   return (
     <button
       ref={ref}
@@ -123,10 +127,12 @@ export const Toggle = React.forwardRef<HTMLButtonElement, ToggleProps>(function 
       aria-checked={checked}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={trackClassName}
+      className={buttonClassName}
       {...rest}
     >
-      <span aria-hidden="true" className={knobClassName} />
+      {mobileTouchTarget
+        ? <span aria-hidden="true" data-debug-id="toggle-track" className={trackClassName}>{knob}</span>
+        : knob}
     </button>
   );
 });

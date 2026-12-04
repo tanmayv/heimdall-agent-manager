@@ -493,6 +493,19 @@ The full walkthrough, with every field and the reviewer checklist (G1-G12), is
 
 ## 6. Storage and the vault boundary
 
+The Hub routes ordinary SQLite reads automatically at the repository boundary.
+A read scope pins one query-only connection for its snapshot. Standalone
+reads hold a pin until the statement is finalized. An exhausted scope falls
+back to a single protected read transaction on the main connection. A scope
+that crosses a write publication window can still read its snapshot, but it
+cannot promote that snapshot to a write. Write units of work stay
+on the main connection, where they can see their own writes. An explicit
+SQLite connection lock or transaction command takes the write gate first.
+WAL autocheckpoints are disabled on Hub writers. A separate worker runs
+PASSIVE checkpoints every two seconds and attempts a no-wait truncate above
+64 MiB when readers have released their WAL snapshots. Set
+`HEIMDALL_DB_READ_POOL_SIZE` to 1–16 to override the default of four connections.
+
 - **Hub database.** One SQLite file, opened by `sqlite.Conn` ([conn.odin](../src/hub/repository/sqlite/conn.odin)); schema is the ordered SQL files in
   [migrations/](../src/hub/repository/sqlite/migrations), tracked per version (`migration_applied`, `mark_migration_applied`), with a few Odin-side upgrades
   in `migrations.odin`. Reads and writes go through the `iface` repositories; writes that must be atomic use the unit of work

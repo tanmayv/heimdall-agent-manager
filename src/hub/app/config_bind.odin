@@ -11,11 +11,15 @@ import "core:strconv"
 import "core:net"
 import vault "odin_test:lib/vault"
 import auth_service "odin_test:hub/service/auth"
+import budgets_service "odin_test:hub/service/budgets"
 
 Hub_Config :: struct {
  action_filter_limits:actions.Filter_Limits,
  action_snapshot_limits:actions.Snapshot_Limits,
  webhook_limits:webhooks.Limits,
+	// HEIMDALL_BUDGETS_JSON (budgets Q0 8.3): Hub-level budget values and mode
+	// changes, validated at startup (main exits 2 on an unknown name or value).
+	budgets_json: string,
  automation_max_per_owner:int,
 	// Default on until catalog v1 staging parity is approved.
 	legacy_event_notices: Maybe(bool),
@@ -165,6 +169,8 @@ Hub_Config :: struct {
 	// disables threshold records) and HEIMDALL_DB_SAMPLE_N (default 1000, 0
 	// disables sampling). -1 = unset (use the default).
 	db_telemetry: string,
+	db_read_pool_size: int, // HEIMDALL_DB_READ_POOL_SIZE, 0 means default
+	db_lock: string, // HEIMDALL_DB_LOCK: mutex by default, fair to opt in
 	db_slow_ms: int,
 	db_sample_n: int,
 	// --pairing-hub-origins / HEIMDALL_PAIRING_HUB_ORIGINS (comma-separated): the
@@ -668,4 +674,13 @@ apply_webhook_limits_json :: proc(config:^Hub_Config,raw:string)->bool {
  if !webhooks.limits_valid(l) do return false
  config.webhook_limits=l
  return true
+}
+
+// validate_budgets_json checks HEIMDALL_BUDGETS_JSON against the real resource
+// catalog without building a Hub, so main can exit 2 before anything starts.
+validate_budgets_json :: proc(raw: string) -> (bool, string) {
+	c: budgets_service.Catalog
+	budgets_service.catalog_init(&c)
+	defer budgets_service.catalog_destroy(&c)
+	return budgets_service.apply_settings(&c, raw)
 }

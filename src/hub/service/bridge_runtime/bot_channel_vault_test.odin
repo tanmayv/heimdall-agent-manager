@@ -3,6 +3,7 @@ package bridge_runtime
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -10,6 +11,8 @@ import "core:time"
 import contracts "odin_test:contracts"
 import project "odin_test:hub/service/project"
 import ws "odin_test:lib/ws"
+import channelvault "odin_test:lib/channelvault"
+import vault "odin_test:lib/vault"
 
 Bot_Vault_Fixture :: struct {
 	registry: ^project.Bridge_Runtime_Registry,
@@ -174,4 +177,64 @@ bot_channel_vault_discards_lost_reply_and_superseded_connection :: proc(t: ^test
 		testing.expect(t, !complete_bot_channel_vault(f.registry, "brg_vault", f.generation, reply), "late or superseded reply has no active waiter")
 		bot_vault_expect_no_cache(t, f, wire.request_id)
 	}
+}
+
+@(test)
+bot_channel_vault_large_wire_keeps_scoped_result_out_of_generic_cache :: proc(t: ^testing.T) {
+	f, fixture_ok := bot_vault_fixture_open(t)
+	defer bot_vault_fixture_close(f)
+	if !fixture_ok do return
+	key_bytes: [32]byte
+	key_bytes[13]=42
+	id: vault.Vault_Id
+	id[0]=12
+	v, key_ok := vault.keyring_from_single_key("usr_vault",id,1,key_bytes[:])
+	if !testing.expect(t,key_ok) do return
+	defer vault.keyring_wipe(&v)
+	id_text: [vault.VAULT_ID_HEX_CHARS]byte
+	call := Bot_Vault_Test_Call{f=f,req=bot_vault_test_request(),timeout_ms=3_000}
+	call.req.operation=contracts.BOT_CHANNEL_ARTIFACT_OPERATION
+	call.req.input_message_id="msg_voice"
+	call.req.vault_id,call.req.vault_epoch=vault.vault_id_hex(id,id_text[:]),1
+	call.req.body=strings.repeat("raw\x00fixture",4000,context.temp_allocator)
+	rx: channelvault.Artifact_Wire
+	defer channelvault.artifact_wire_clear(&rx)
+	reader:=ws.reader_make(f.peer,allow_64bit=false)
+	defer ws.reader_destroy(&reader)
+	worker:=thread.create_and_start_with_data(&call,bot_vault_test_call)
+	if !testing.expect(t,worker!=nil) do return
+	joined:=false
+	defer {
+		if !joined do thread.join(worker)
+		thread.destroy(worker)
+		contracts.bot_channel_vault_result_destroy(&call.result)
+	}
+	for {
+		op,frame,got:=ws.read_frame(f.peer,&reader,time.Second)
+		defer {channelvault.wipe(frame); delete(frame)}
+		if !testing.expect(t,got && op==0x1 && len(frame)<=channelvault.ARTIFACT_WIRE_FRAME_BYTES) do return
+		complete, valid := channelvault.artifact_wire_accept(&rx,frame)
+		if !testing.expect(t,valid) do return
+		if complete do break
+	}
+	wire: contracts.Bot_Channel_Vault_Request
+	if !testing.expect(t,json.unmarshal(rx.body,&wire,allocator=context.temp_allocator)==nil) do return
+	conn := project.bridge_runtime_connection_acquire(f.registry,"brg_vault",f.generation)
+	defer project.bridge_runtime_connection_release(f.registry,conn)
+	testing.expect(t,bot_channel_artifact_reply_pending(f.registry,conn,wire.request_id))
+	testing.expect(t,!bot_channel_artifact_reply_pending(f.registry,conn,"unrelated"))
+	_, concurrent := exchange_bot_channel_vault_for(f.registry,f.generation,call.req,100)
+	testing.expect(t,!concurrent,"only one large seal exchange owns the volatile lane")
+	sealed, status := channelvault.convert(wire,"brg_vault",project.bridge_runtime_wall_ms(),&v,context.temp_allocator)
+	if !testing.expect(t,status=="ok") do return
+	reply := contracts.Bot_Channel_Vault_Result{type=contracts.BOT_CHANNEL_VAULT_RESULT_FRAME,request_id=wire.request_id,
+		operation=wire.operation,status=status,scope_digest=wire.scope_digest,body=sealed}
+	testing.expect(t,complete_bot_channel_vault(f.registry,"brg_vault",f.generation,reply))
+	thread.join(worker)
+	joined=true
+	if !testing.expect(t,call.ok) do return
+	plain, opened := vault.open(call.result.body,&v,context.temp_allocator)
+	testing.expect(t,opened==.Ok && plain==call.req.body)
+	testing.expect(t,!bot_channel_artifact_reply_pending(f.registry,conn,wire.request_id))
+	bot_vault_expect_no_cache(t,f,wire.request_id)
 }

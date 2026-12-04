@@ -1079,7 +1079,7 @@ materialize_single_stage_in_uow :: proc(
 			updated_at             = now,
 			published_at           = now,
 		}
-		saved_t, tok, terr := iface.taskchain_save_task(svc.repo, task)
+		saved_t, tok, terr := iface.taskchain_insert_task(svc.repo, task)
 		if !tok do return false, terr
 
 		for up_tid in upstream_task_ids {

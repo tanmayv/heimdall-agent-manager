@@ -89,28 +89,24 @@ test('updateTaskDetail patches requires_user_approval only when explicitly provi
   }
 });
 
-test('fetchTaskChainDetail normalizes requires_user_approval and requiresUserApproval into dual-cased fields', async () => {
+test('fetchTaskSummaries normalizes requires_user_approval and requiresUserApproval into dual-cased fields', async () => {
   const cap = installFetchCapture();
   installWindowShim();
   const store = await makeVaultStore();
   try {
     cap.reset();
     cap.setNextResponse({
-      data: {
-        chain_id: 'chn_1',
-        title: 'Chain',
-        tasks: [
-          { task_id: 'tsk_snake', title: 'Snake', requires_user_approval: true },
-          { task_id: 'tsk_camel', title: 'Camel', requiresUserApproval: true },
-          { task_id: 'tsk_default', title: 'Default' },
-        ],
-      },
+      data: [
+        { task_id: 'tsk_snake', title: 'Snake', requires_user_approval: true },
+        { task_id: 'tsk_camel', title: 'Camel', requiresUserApproval: true },
+        { task_id: 'tsk_default', title: 'Default' },
+      ],
     });
     const res = await store.dispatch(
-      endpoints.fetchTaskChainDetail.initiate({ chainId: 'chn_1' }, { subscribe: false, forceRefetch: true }),
+      endpoints.fetchTaskSummaries.initiate({ chainId: 'chn_1' }, { subscribe: false, forceRefetch: true }),
     );
-    assert.ok(!res?.error, `fetchTaskChainDetail failed: ${JSON.stringify(res?.error)}`);
-    const tasks = res.data?.chain?.tasks;
+    assert.ok(!res?.error, `fetchTaskSummaries failed: ${JSON.stringify(res?.error)}`);
+    const tasks = res.data?.tasks;
     assert.equal(tasks.length, 3);
     assert.equal(tasks[0].requiresUserApproval, true);
     assert.equal(tasks[0].requires_user_approval, true);

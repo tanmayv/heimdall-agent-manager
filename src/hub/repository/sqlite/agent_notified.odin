@@ -7,7 +7,7 @@ import iface "odin_test:hub/repository/iface"
 // iface/agent_notified.odin.
 
 content_note_agent_notified_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, conversation_id, message_id: string) -> (iface.Agent_Notified_Through, bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 	impl := cast(^Content_Repo_SQLite)ctx
 	// Resolve the message: a user->agent row of this conversation, or its latest.

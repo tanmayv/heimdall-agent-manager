@@ -1,5 +1,5 @@
 /** Names, states and choices of the Apps screens. Pure; tested in tests/ui_apps_test.ts. */
-import type { App, AppEnv, AppEnvName, AppLink, AppPackage, AppProcessStatus, AppRun, PackageProcess } from '../../api/endpoints/apps';
+import type { App, AppActor, AppEnv, AppEnvName, AppLink, AppPackage, AppProcessStatus, AppRun, PackageProcess } from '../../api/endpoints/apps';
 import { refill } from './inputs.ts';
 import type { InputDef, InputValues } from './inputTypes.ts';
 import type { Tone } from './ui';
@@ -61,6 +61,21 @@ export function runShown(run: AppRun | null | undefined): Shown {
   return RUN_STATUS[run.status] ?? { label: run.status, tone: 'neutral' };
 }
 
+/** Who acted for the owner, when it was not the owner: an agent or an AI connection (MCP). Empty otherwise. */
+export function actorNote(actor: AppActor | null | undefined): string {
+  if (actor?.kind === 'agent') return 'an agent';
+  if (actor?.kind === 'mcp') return 'an AI connection';
+  return '';
+}
+
+/** "Started by an AI connection. Stopped by an agent." for the app's run; empty when the owner did both. */
+export function runActorsText(run: AppRun | null | undefined): string {
+  if (!run) return '';
+  const started = actorNote(run.started_by);
+  const stopped = actorNote(run.stopped_by);
+  return [started ? `Started by ${started}.` : '', stopped ? `Stopped by ${stopped}.` : ''].filter(Boolean).join(' ');
+}
+
 /** A script that ended well is `stopped` with exit code 0. */
 export function scriptRunShown(run: AppRun): Shown {
   if (run.status === 'stopped') {
@@ -107,8 +122,8 @@ const REASONS: Record<string, string> = {
   app_volume_missing: 'The data is not on its machine any more. Restore the directory, or delete the volume to begin again.',
   app_volume_failed: 'The directory for the data could not be used.',
   volume_on_other_machine: 'The data is on another machine. Bind the role to that machine.',
-  needs_other_machine: 'Processes that call each other must run on one machine.',
-  several_machines: 'All processes must run on one machine.',
+  commit_differs: 'Another machine of this app does not have the same commit. Push or fetch it there.',
+  bridge_without_streams: 'A machine of this app is too old to reach the others. Update it.',
   needs_running_app: 'This script needs the app running.',
   inputs_missing: 'The secrets or files for this run did not arrive.',
   process_failed: 'A process failed.',
@@ -132,10 +147,36 @@ const REASONS: Record<string, string> = {
   lost: 'Nobody saw this run end. It is not run again by itself.',
 };
 
-/** A reason as words; `detail` names what it is about. Unknown codes are shown as they are. */
-export function reasonText(reason: string, detail = ''): string {
+/** How a reason reads when it is about one machine of a run on several machines; `{m}` is the machine's name. */
+const MACHINE_REASONS: Record<string, string> = {
+  preparing: '{m} is fetching and building the code.',
+  vault_locked: 'The vault is locked on {m}. Unlock it to go on.',
+  grant_missing: '{m} is not approved to run this app. Approve it under Settings.',
+  grant_mismatch: 'The approval on {m} is for other settings. Approve it again under Settings.',
+  grant_unreadable: 'The approval on {m} cannot be read. Approve it again under Settings.',
+  bridge_offline: '{m} is offline. The app goes on there when it is back.',
+  bridge_unavailable: '{m} did not answer.',
+  commit_differs: '{m} does not have the commit the other machines run. Push it, or fetch it there.',
+  bridge_without_streams: '{m} is too old to reach the other machines of this app. Update its bridge.',
+};
+
+const BRIDGE_ID = /^brg_[A-Za-z0-9_-]+$/;
+const BRIDGE_PREFIX = /^(brg_[A-Za-z0-9_-]+): /;
+
+/**
+ * A reason as words; `detail` names what it is about. Unknown codes are shown as they are. With `nameOf`, a detail
+ * that is a machine (a run on several machines names the one it is about) reads with that machine's name.
+ */
+export function reasonText(reason: string, detail = '', nameOf?: (bridgeId: string) => string): string {
   if (!reason) return '';
   const text = REASONS[reason] ?? `${reason.replace(/_/g, ' ')}.`;
+  if (nameOf && BRIDGE_ID.test(detail)) {
+    const machine = nameOf(detail);
+    const about = MACHINE_REASONS[reason];
+    return about ? about.replace('{m}', machine) : `On ${machine}: ${text}`;
+  }
+  // A build that failed on another machine: "<bridge>: <message>".
+  if (nameOf) detail = detail.replace(BRIDGE_PREFIX, (_, id: string) => `${nameOf(id)}: `);
   return detail ? `${text} (${detail})` : text;
 }
 
@@ -151,6 +192,43 @@ export function grantShown(state: string): Shown & { text: string } {
 export function machinesOf(env: AppEnv | undefined): string[] {
   if (!env) return [];
   return [...new Set([...(env.bindings ?? []).map((b) => b.bridge_id), ...(env.run && runIsOpen(env.run) ? [env.run.bridge_id] : []), ...(env.granted_on ?? [])])].filter(Boolean);
+}
+
+/**
+ * The machine a process runs on: where the run placed it, else where its role is bound, else where the app starts
+ * (`fallback`). '' when that is not known yet. As the Hub places them (docs/app-runs.md, "Several machines").
+ */
+export function machineOfProcess(name: string, role: string, placed: Array<{ name: string; bridge_id: string }>, bindings: AppEnv['bindings'], fallback: string): string {
+  return placed.find((p) => p.name === name)?.bridge_id || (bindings ?? []).find((b) => b.role === role)?.bridge_id || fallback;
+}
+
+/**
+ * Where an unbound role runs, as the Hub's choose_bridge (entries.odin) places a run: the machine the open run started
+ * on; else the binding of the package's first process's role (`firstRole`, manifest order); else the first binding
+ * (the Hub lists them by role); else the only approved machine.
+ */
+export function startMachine(env: AppEnv | undefined, firstRole = ''): string {
+  if (env?.run && runIsOpen(env.run)) return env.run.bridge_id;
+  const bindings = env?.bindings ?? [];
+  const bound = (firstRole ? bindings.find((b) => b.role === firstRole) : undefined) ?? bindings[0];
+  if (bound?.bridge_id) return bound.bridge_id;
+  return env?.granted_on?.length === 1 ? env.granted_on[0] : '';
+}
+
+export interface NeedRoute { need: string; machine: string; how: 'direct' | 'hub' | 'unknown' }
+
+/** Where each need of a process resolves: its machine, and whether the call stays on the machine or goes through the Hub. */
+export function needRoutes(needs: string[], from: string, machineOf: (name: string) => string): NeedRoute[] {
+  return needs.map((need) => {
+    const machine = machineOf(need);
+    return { need, machine, how: !machine || !from ? 'unknown' : machine === from ? 'direct' : 'hub' };
+  });
+}
+
+/** Machines an open run uses: where it started, and where its roles are bound. */
+export function runMachinesOf(env: AppEnv | undefined): string[] {
+  if (!env?.run || !runIsOpen(env.run)) return [];
+  return [...new Set([env.run.bridge_id, ...(env.bindings ?? []).map((b) => b.bridge_id)])].filter(Boolean);
 }
 
 /** Callers first, so the map reads in the direction of the calls. */

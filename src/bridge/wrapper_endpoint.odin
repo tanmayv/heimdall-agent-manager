@@ -708,7 +708,7 @@ bridge_local_relay_raw :: proc(http_method: httpc.Method, path: []string, query:
 // an HTTP method, an origin-form hub target ("/api/v1/...?...") and an optional
 // JSON body. The target is validated by httpc (relay_target) and resolved under
 // the hub base URL; it is never concatenated here.
-bridge_local_relay_rest_request :: proc(params: string, rec: Bridge_Local_Agent_Token_Record) -> Bridge_Local_Relay_Result {
+bridge_local_relay_rest_request :: proc(params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> Bridge_Local_Relay_Result {
 	http_method := bridge_local_extract_json_string(params, "http_method", "")
 	if http_method == "" do http_method = bridge_local_extract_json_string(params, "method", "POST")
 	method, method_ok := httpc.method_parse(http_method)
@@ -728,7 +728,9 @@ bridge_local_relay_rest_request :: proc(params: string, rec: Bridge_Local_Agent_
 		stall_timeout_ms = httpc.DEFAULT_STALL_TIMEOUT_MS,
 	}
 	if body != "" && method != .GET && method != .HEAD do req.body = httpc.relay_json_body(body)
-	resp, err := bridge_hub_http_send_alloc(req)
+	// Like the envelope relays: a 429 (budgets) is retried after the Hub's
+	// retry_after_ms; a POST is never repeated after it may have been applied.
+	resp, err := bridge_http_request_retry(req, fetch = fetch)
 	defer httpc.response_destroy(&resp)
 	return bridge_local_relay_result(resp, err)
 }

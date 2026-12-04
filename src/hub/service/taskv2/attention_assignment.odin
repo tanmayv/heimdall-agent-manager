@@ -270,7 +270,7 @@ attention_recommendation_task :: proc(svc: ^Service, u: ^Uow, chain: domain.Task
 		state=.Ready, kind=.Task, priority=.P1, publish_state=.Published, brief_json=json_end(&b),
 		generated_by_json=`{"kind":"attention_recommendation"}`, created_at=now, updated_at=now, published_at=now, ready_since=now,
 	}
-	saved, ok, err := iface.taskchain_save_task(svc.repo, task)
+	saved, ok, err := iface.taskchain_insert_task(svc.repo, task)
 	if !ok do return {}, err
 	if _, written, e := append_event(svc.repo, svc.clock, saved, hub_actor(), EV_CREATED, "{}"); !written do return {}, e
 	if _, written, e := append_event(svc.repo, svc.clock, saved, hub_actor(), EV_PUBLISHED, "{}"); !written do return {}, e
@@ -428,6 +428,18 @@ attention_record_submission :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_L
 	if a.instance_id != lease.holder_instance_id do return domain.domain_error(.Conflict, "only the assigned instance may submit")
 	a.status = "returned"
 	a.attempt_no = lease.attempt_no
+	if err = svc.repo.assignments.update(svc.repo.ctx, a); err.code != .None do return err
+	attention_assignment_notify(svc, u, a)
+	return {}
+}
+
+attention_record_withdrawal :: proc(svc: ^Service, u: ^Uow, task: domain.Task, instance_id: string) -> domain.Domain_Error {
+	rows, err := iface.attention_assignment_list(svc.repo, task.owner_user_id, .Work_Task, string(task.task_id))
+	if err.code != .None || len(rows) == 0 do return err
+	a := rows[0]
+	if a.status != "returned" || a.attempt_no != task.attempt_no || a.instance_id != instance_id do return {}
+	a.status = "assigned"
+	a.attempt_no = 0
 	if err = svc.repo.assignments.update(svc.repo.ctx, a); err.code != .None do return err
 	attention_assignment_notify(svc, u, a)
 	return {}

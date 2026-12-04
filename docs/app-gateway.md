@@ -33,7 +33,8 @@ flowchart LR
   changed. Names such as `www`, `auth` or `api` are not labels. The pattern may not cover the Hub's, the preview's or the
   identity provider's hosts.
 - **Target.** The newest run of the environment, its only process with `expose: true`, healthy, at the endpoint of its current
-  start. Bridge, session and port are stored state. Opening an app never starts it. An app that exposes several processes has no page.
+  start. Bridge, session and port are stored state: the tunnel goes to the bridge that process runs on, also when the
+  run is on several machines. A machine of the run that is away closes the page only when it is the exposed process's. Opening an app never starts it. An app that exposes several processes has no page.
 - **Sign-in** is the preview ticket flow with the label as audience: `<ui>/api/v1/app-auth/start`, then
   `<app host>/__ninjy/auth`. The cookie `__Host-heimdall_app` is valid on that host only. Paths under `/__ninjy/` never reach the app.
 - **Who.** `app_authorize` with `Open`: the owner. Others get the same 404 as for no app, unless they have a working
@@ -44,6 +45,11 @@ flowchart LR
   identity or `X-Forwarded-*` headers are dropped. The app's own cookies and `Authorization` pass.
 - **From the app:** `Domain` is removed from `Set-Cookie`, cookies with the Hub's names and `Clear-Site-Data` are dropped, and
   redirects to its loopback address become paths.
+- **Caching:** no shared cache (a CDN such as Cloudflare in front of the Hub) may store an app's answer, since every page is
+  the owner's or a secret link's. The final response gets one `Cache-Control` (several are merged): none becomes `private`,
+  `public` becomes `private`, and `private` is added unless `private` or `no-store` is already there. Other directives stay
+  (`public, max-age=3600` becomes `private, max-age=3600`); `private="<fields>"` becomes plain `private`. Browsers still cache as
+  the app says. Previews are not changed. Code: `_app_cache_control`.
 - **Requests** with a method that is no token, a `Content-Length` that is not plain digits, or control characters are 400. Bytes after the
   body are dropped.
 - **WebSockets:** what the visitor sends reaches the app only after its 101. Any other answer to an upgrade ends the tunnel.

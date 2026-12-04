@@ -1,3 +1,4 @@
+import { useCallSnapshot } from '../../voice/CallProvider';
 import { useRef, type ReactNode } from 'react';
 import { Icon, type IconName } from '@ui';
 import { useBottomChromeVar } from '../responsive';
@@ -21,6 +22,8 @@ export type StatusBarData = {
   runningInstances: number;
   shells: ShellCounts;
   shortcutMode: ShortcutMode;
+  /** Derived by the bar from the app-level call provider. */
+  voiceCallActive?: boolean;
   /** Shell-owned vault toggle (its handlers and modal state live in AppShell). */
   renderVaultToggle: (compact: boolean) => ReactNode;
   /**
@@ -103,7 +106,9 @@ export function StatusBar({ modules, compact, data }: { modules: readonly Status
   // Publishes the bar's height as --ui-bottom-chrome so fixed mobile action bars
   // (BulkActionBar, detail-page sticky footers) sit above it instead of under it.
   useBottomChromeVar(ref);
-  const ctx: StatusBarContext = { compact, data };
+  const { active } = useCallSnapshot();
+  const ctx: StatusBarContext = { compact, data: { ...data, voiceCallActive: Boolean(active) } };
+  const callRow = compact && Boolean(active);
   return (
     <footer
       ref={ref}
@@ -112,9 +117,9 @@ export function StatusBar({ modules, compact, data }: { modules: readonly Status
       aria-label="Status bar"
       className={`ui-safe-bottom grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 bg-canvas px-2 text-muted ${compact ? 'min-h-9' : 'min-h-7'}`}
     >
-      <Slot slot="left" modules={modules} ctx={ctx} className="justify-start" />
-      <Slot slot="center" modules={modules} ctx={ctx} className="justify-center" />
-      <Slot slot="right" modules={modules} ctx={ctx} className="justify-end" />
+      <Slot slot="left" modules={modules} ctx={ctx} className={callRow ? 'row-start-2 justify-start' : 'justify-start'} />
+      <Slot slot="center" modules={modules} ctx={ctx} className={callRow ? 'col-span-3 row-start-1 flex-wrap justify-center' : 'justify-center'} />
+      <Slot slot="right" modules={modules} ctx={ctx} className={callRow ? 'col-start-3 row-start-2 justify-end' : 'justify-end'} />
     </footer>
   );
 }

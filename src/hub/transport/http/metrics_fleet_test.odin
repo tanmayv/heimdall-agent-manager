@@ -315,6 +315,7 @@ test_fleet_frame_kind_mapping_is_closed :: proc(t: ^testing.T) {
 	testing.expect_value(t, project_service.bridge_frame_kind("shell_pty_output"), "shell_pty_output")
 	testing.expect_value(t, project_service.bridge_frame_kind("shell_start_result"), "shell")
 	testing.expect_value(t, project_service.bridge_frame_kind("bridge_ready"), "control")
+	testing.expect_value(t, project_service.bridge_frame_kind("app_stream_window"), "app_stream")
 	testing.expect_value(t, project_service.bridge_frame_kind("totally_made_up_by_a_peer"), "other")
 	testing.expect_value(t, project_service.bridge_frame_kind(""), "other")
 	testing.expect_value(t, project_service.bridge_command_error_code("Bridge_Timeout"), "Bridge_Timeout")

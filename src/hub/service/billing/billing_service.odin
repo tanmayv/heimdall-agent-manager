@@ -23,6 +23,13 @@ Service :: struct {
 	plan_change_ctx: rawptr,
 	on_entitlements: proc(ctx: rawptr, user_id: string, entitlements: domain.User_Entitlements) -> domain.Domain_Error,
 	on_plan_change: proc(ctx: rawptr) -> domain.Domain_Error,
+	// Called after every invalidate_entitlements with the same user_id ("" = all):
+	// budget accounts drop their cached quotas so a change applies at once.
+	quotas_invalidated_ctx: rawptr,
+	on_quotas_invalidated: proc(ctx: rawptr, user_id: string),
+	// Storage usage rows for the account view (budgets Q6); nil = no usage list.
+	usage_ctx: rawptr,
+	usage_rows: proc(ctx: rawptr, user_id: string) -> ([]domain.Usage_Row, domain.Domain_Error),
 	entitlements_mutex: sync.Mutex,
 	entitlements_cache: map[string]Entitlement_Cache_Entry,
 	repo: ^iface.Billing_Repository,
@@ -54,6 +61,8 @@ Account_View :: struct {
 	grace_until: string,
 	environment: string,
 	client_token: string,
+	// What the account stores against its quotas (section 8.5); allowed -1 = unlimited.
+	usage: []domain.Usage_Row,
 }
 Checkout_Result :: struct { transaction_id: string, checkout_url: string }
 Portal_Result :: struct { url: string }
@@ -78,6 +87,9 @@ account_view :: proc(service: ^Service, user_id: string) -> (Account_View, domai
 		if reconcile_err := service.on_entitlements(service.plan_change_ctx, user_id, entitlements); reconcile_err.code != .None do return {}, reconcile_err
 	}
 	label := effective_plan_label(account, plans, now)
+	// A usage read failure leaves the list empty rather than failing the view.
+	usage: []domain.Usage_Row
+	if service.usage_rows != nil do usage, _ = service.usage_rows(service.usage_ctx, user_id)
 	offers := make([dynamic]Offer, context.temp_allocator)
 	can_purchase := account.subscription_id == "" || account.status == "canceled"
 	if account.status == "custom" do can_purchase = false
@@ -92,7 +104,7 @@ account_view :: proc(service: ^Service, user_id: string) -> (Account_View, domai
 		entitlements = entitlements, offers = offers[:], checkout_enabled = is_configured(service.config),
 		manage_subscription_enabled = service.config.api_key != "" && account.customer_id != "", renews_at = account.renews_at,
 		cancels_at = account.cancels_at, grace_until = account.grace_until, environment = service.config.environment,
-		client_token = service.config.client_token, checkout_pending = account.checkout_pending}, {}
+		client_token = service.config.client_token, checkout_pending = account.checkout_pending, usage = usage}, {}
 }
 
 start_checkout :: proc(service: ^Service, user_id, offer_id: string) -> (Checkout_Result, domain.Domain_Error) {

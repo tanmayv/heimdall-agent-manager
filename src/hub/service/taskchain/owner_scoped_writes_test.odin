@@ -6,6 +6,7 @@ package taskchain
 // different owner is still refused, and the non-membership guards (draft chain,
 // `complete` for completion, valid transitions, lease-holder self-edit) stay.
 
+import "core:strings"
 import "core:testing"
 import "core:mem/virtual"
 import agent "odin_test:hub/service/agent"
@@ -128,10 +129,107 @@ test_authz_non_member_same_owner_changes_chain_status :: proc(t: ^testing.T) {
 	testing.expectf(t, xok, "non-member cancels: %s", xerr.message)
 	testing.expect_value(t, cancelled.status, domain.Task_Chain_Status.Cancelled)
 
-	// Draft chains still have no execution status, whoever asks.
+	// A draft chain cannot be reopened, whoever asks (cancel/archive: see
+	// test_draft_chain_close_cancels_open_tasks_and_starts_nothing).
 	draft := az_chain(&fx, "chain_authz_draft", .Draft)
-	_, dok, derr := change_chain_status(&fx.svc, outsider, draft.chain_id, .Cancelled)
-	testing.expect(t, !dok && derr.code == .Conflict, "draft chain guard unchanged")
+	_, dok, derr := change_chain_status(&fx.svc, outsider, draft.chain_id, .Active)
+	testing.expect(t, !dok && derr.code == .Conflict && strings.contains(derr.details_json, `"code":"chain_draft"`), "draft chain guard unchanged")
+}
+
+// az_draft_task saves a draft task in the given state with the event that
+// seeds its fold. A cancelled one has no assignee (the abandoned-draft case).
+@(private = "file")
+az_draft_task :: proc(fx: ^Az_Fx, chain_id, task_id: string, state: domain.Task_State) -> domain.Task {
+	brief := `{}` if state == .Cancelled else `{"goal":"g","acceptance":["a"],"assignee":"agt_w"}`
+	task := domain.Task{task_id = domain.Task_ID(task_id), chain_id = domain.Task_Chain_ID(chain_id), owner_user_id = AZ_OWNER,
+		title = "draft task", kind = .Task, publish_state = .Draft, state = state, brief_json = brief}
+	_, _, _ = iface.taskchain_save_task(&fx.repo, task)
+	payload := `{"state":"cancelled","published":false}` if state == .Cancelled else `{"state":"backlog","published":false}`
+	_, _, _ = iface.taskchain_append_event(&fx.repo, domain.Task_Event{task_id = task.task_id, chain_id = task.chain_id,
+		owner_user_id = AZ_OWNER, kind = taskv2.EV_MIGRATED, payload_json = payload})
+	return task
+}
+
+// H1: an abandoned draft can be closed. Publish ignores cancelled tasks' briefs;
+// cancel and archive close a draft (open draft tasks cancelled, no lease, no
+// start); complete and reopen still answer chain_draft; a closed draft stays
+// unpublishable. The PATCH status path follows the same rules.
+@(test)
+test_draft_chain_close_cancels_open_tasks_and_starts_nothing :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	fx: Az_Fx
+	if !az_make(&fx, t, "draft_close") do return
+	defer az_free(&fx)
+	repos: iface.Repositories
+	impl: sqlite.SQLite_Unit_Of_Work_Factory
+	factory: iface.Unit_Of_Work_Factory
+	az_wire_uow(&fx, &repos, &impl, &factory)
+	outsider := az_instance("inst_outsider")
+	draft_code :: `"code":"chain_draft"`
+
+	// (a) Publish skips a cancelled task that has no assignee.
+	pub := az_chain(&fx, "chain_draft_publish", .Draft)
+	ok_task := az_draft_task(&fx, string(pub.chain_id), "task_pub_ok", .Backlog)
+	gone := az_draft_task(&fx, string(pub.chain_id), "task_pub_cancelled", .Cancelled)
+	published, pok, perr := publish_chain(&fx.svc, outsider, pub.chain_id)
+	testing.expectf(t, pok, "publish with a cancelled task lacking an assignee: %s %s", perr.message, perr.details_json)
+	testing.expect_value(t, published.publish_state, domain.Publish_State.Published)
+	still_gone, _, _ := iface.taskchain_get_task(&fx.repo, gone.task_id)
+	testing.expect_value(t, still_gone.state, domain.Task_State.Cancelled)
+	live, _, _ := iface.taskchain_get_task(&fx.repo, ok_task.task_id)
+	testing.expect_value(t, live.publish_state, domain.Publish_State.Published)
+	// An open task without an assignee still blocks publish.
+	blocked := az_chain(&fx, "chain_draft_blocked", .Draft)
+	bad := az_draft_task(&fx, string(blocked.chain_id), "task_blocked", .Backlog)
+	bad.brief_json = `{"goal":"g","acceptance":["a"]}`
+	_, _, _ = iface.taskchain_save_task(&fx.repo, bad)
+	_, bok, berr := publish_chain(&fx.svc, outsider, blocked.chain_id)
+	testing.expect(t, !bok && strings.contains(berr.details_json, `"code":"assignee_required"`), "open task without an assignee still blocks publish")
+
+	// (b) Complete and reopen on a draft keep answering chain_draft.
+	cancel_me := az_chain(&fx, "chain_draft_cancel", .Draft)
+	open_task := az_draft_task(&fx, string(cancel_me.chain_id), "task_cancel_open", .Backlog)
+	_ = az_draft_task(&fx, string(cancel_me.chain_id), "task_cancel_gone", .Cancelled)
+	_, rok, rerr := change_chain_status(&fx.svc, outsider, cancel_me.chain_id, .Active)
+	testing.expect(t, !rok && rerr.code == .Conflict && strings.contains(rerr.details_json, draft_code), "reopen of a draft refused")
+	_, cok, cerr := complete_chain(&fx.svc, outsider, cancel_me.chain_id, cancel_me.work_revision, "final")
+	testing.expectf(t, !cok && cerr.code == .Conflict && strings.contains(cerr.details_json, draft_code), "complete of a draft refused: %v %s", cerr.code, cerr.details_json)
+
+	// Cancel closes the draft: open task cancelled, still a draft, nothing started.
+	cancelled, xok, xerr := change_chain_status(&fx.svc, outsider, cancel_me.chain_id, .Cancelled)
+	testing.expectf(t, xok, "cancel a draft: %s", xerr.message)
+	testing.expect(t, cancelled.status == .Cancelled && cancelled.publish_state == .Draft && cancelled.completed_at != "", "cancelled draft")
+	closed_task, _, _ := iface.taskchain_get_task(&fx.repo, open_task.task_id)
+	testing.expect(t, closed_task.state == .Cancelled && closed_task.publish_state == .Draft, "open draft task cancelled, not published")
+	leases, _ := iface.taskchain_list_leases_by_chain(&fx.repo, cancel_me.chain_id)
+	testing.expect_value(t, len(leases), 0)
+	_, ppok, pperr := publish_chain(&fx.svc, outsider, cancel_me.chain_id)
+	testing.expect(t, !ppok && strings.contains(pperr.details_json, `"code":"chain_inactive"`), "a closed draft cannot be published")
+	_, aok2, aerr2 := change_chain_status(&fx.svc, outsider, cancel_me.chain_id, .Archived)
+	testing.expectf(t, aok2, "a cancelled draft can be archived: %s", aerr2.message)
+
+	// Archive closes a draft too, and its open tasks are cancelled.
+	archive_me := az_chain(&fx, "chain_draft_archive", .Draft)
+	arch_task := az_draft_task(&fx, string(archive_me.chain_id), "task_archive_open", .Backlog)
+	archived, aok, aerr := change_chain_status(&fx.svc, outsider, archive_me.chain_id, .Archived)
+	testing.expectf(t, aok, "archive a draft: %s", aerr.message)
+	testing.expect(t, archived.status == .Archived && archived.publish_state == .Draft, "archived draft")
+	arch_after, _, _ := iface.taskchain_get_task(&fx.repo, arch_task.task_id)
+	testing.expect_value(t, arch_after.state, domain.Task_State.Cancelled)
+	_, uok, uerr := change_chain_status(&fx.svc, outsider, archive_me.chain_id, .Active)
+	testing.expect(t, !uok && strings.contains(uerr.details_json, draft_code), "an archived draft cannot be reopened")
+
+	// The PATCH status path: same rules.
+	patch := az_chain(&fx, "chain_draft_patch", .Draft)
+	patch_task := az_draft_task(&fx, string(patch.chain_id), "task_patch_open", .Backlog)
+	_, sok, serr := update_chain(&fx.svc, outsider, patch.chain_id, Update_Chain_Input{status = "active"})
+	testing.expectf(t, sok, "unchanged status on a draft is accepted: %s", serr.message)
+	patched, pcok, pcerr := update_chain(&fx.svc, outsider, patch.chain_id, Update_Chain_Input{status = "archived"})
+	testing.expectf(t, pcok && patched.status == .Archived, "PATCH archive of a draft: %s", pcerr.message)
+	patch_after, _, _ := iface.taskchain_get_task(&fx.repo, patch_task.task_id)
+	testing.expect_value(t, patch_after.state, domain.Task_State.Cancelled)
+	_, prok, prerr := update_chain(&fx.svc, outsider, patch.chain_id, Update_Chain_Input{status = "active"})
+	testing.expect(t, !prok && strings.contains(prerr.details_json, draft_code), "PATCH reopen of a draft refused")
 }
 
 @(test)

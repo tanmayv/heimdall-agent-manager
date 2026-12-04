@@ -33,8 +33,9 @@ Code: [service/apps/data.odin](../src/hub/service/apps/data.odin) (the Hub's ent
 - **Where:** `<data_dir>/apps/<app>/<env>/volumes/<name>` on one bridge, owner-only, outside every checkout. The process gets the
   path in the variable its manifest names. Nothing but a deletion touches it: not a stop, a restart, another version, a
   rollback, pruned code, a removed grant or an archived app. `prod` and `dev` have their own.
-- **Pinned:** the first run that uses a volume pins it to that run's bridge (`app_volumes`). A run on another bridge is refused
-  (`volume_on_other_machine`).
+- **Pinned:** the first run that uses a volume pins it to the bridge of the process (or script) that uses it (`app_volumes`). A
+  run in which that process is bound to another bridge is refused (`volume_on_other_machine`), and so is a run in which
+  processes on two machines use one volume. A volume never moves.
 - **Never replaced by an empty one:** the bridge may make the directory only until a process had it. After that a missing
   directory blocks the start (`app_volume_missing`): restore it, or delete the volume to begin again.
 - **One writer:** an unshared volume has one user at a time, process or script; a shared one may be used by a process and

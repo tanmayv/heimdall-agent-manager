@@ -16,6 +16,7 @@ Action :: enum {
 	Secrets,
 	Configure,
 	Share,
+	Delete,
 }
 
 // app_authorize is the only place that decides access to an app (REQ-AZ-1): handlers, streams,
@@ -34,6 +35,11 @@ app_authorize :: proc(principal: contracts.Auth_Context, action: Action, app: do
 	switch action {
 	case .View, .Open, .Run, .Stop, .Logs, .Data, .Secrets, .Configure:
 		return true, {}
+	case .Delete:
+		#partial switch principal.kind {
+		case .Session, .OIDC: return true, {}
+		}
+		return false, domain.domain_error(.Forbidden, "only the owner can delete an app")
 	case .Share:
 		#partial switch principal.kind {
 		case .Session, .OIDC: return true, {}
@@ -66,6 +72,8 @@ app_actor :: proc(principal: contracts.Auth_Context) -> (actor: domain.App_Actor
 	case .Session, .OIDC:
 		return {.User, principal.user_id}, principal.user_id != ""
 	case .Internal_User:
+		// An AI connection acts as the owner and is recorded as itself.
+		if principal.mcp_grant_id != "" do return {.Mcp, principal.mcp_grant_id}, principal.user_id != ""
 		return {.Internal, principal.user_id}, principal.user_id != ""
 	case .Instance_Token:
 		return {.Agent, principal.agent_instance_id}, principal.agent_instance_id != ""

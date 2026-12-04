@@ -56,7 +56,7 @@ open_mcp_repository :: proc(impl: ^MCP_Repo_SQLite, path: string) -> (iface.MCP_
 }
 
 mcp_transaction_sqlite :: proc(ctx: rawptr, run: iface.MCP_Transaction_Proc, run_ctx: rawptr) -> domain.Domain_Error {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^MCP_Repo_SQLite)(ctx)

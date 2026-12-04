@@ -13,6 +13,7 @@ import vault "odin_test:lib/vault"
 
 c4_chat_test :: proc(t:^testing.T,scenario:proc(t:^testing.T,f:^T4_Runtime_Test)) {
     sync.mutex_lock(&bridge_test_config_mutex);defer sync.mutex_unlock(&bridge_test_config_mutex)
+    prev_dir,dir:=inbox_test_begin("acp-chat-segments");defer inbox_test_end(prev_dir,dir)
     records:=bridge_local_token_records
     bridge_local_token_records=make([dynamic]Bridge_Local_Agent_Token_Record,allocator=runtime.heap_allocator())
     defer {delete(bridge_local_token_records);bridge_local_token_records=records}

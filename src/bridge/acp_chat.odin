@@ -27,6 +27,8 @@ ACP_Chat_Durable :: struct {
     segment_index, turn_bytes: int,
     split_pending: bool,
     deferred_text: string,
+    voice_input_id, voice_prefix: string,
+    voice_final_pending, voice_interrupted: bool,
     outbox: [dynamic]contracts.ACP_Assistant_Message_Input,
     // User inputs the current segment answers; next_input_ids apply to the
     // segment opened after an injected steer.
@@ -149,7 +151,7 @@ acp_chat_vault_ready :: proc() -> bool {
 // Delivery reports coalesce and stay small; only assistant rows count against
 // the item budget that pauses frame admission.
 acp_chat_assistant_items :: proc(chat:^ACP_Chat) -> int {
-    n:=0;for entry in chat.d.outbox do if entry.kind=="" do n+=1
+    n:=0;for entry in chat.d.outbox do if entry.kind=="" || entry.kind==ACP_OUTBOX_CHAT_SEND do n+=1
     return n
 }
 
@@ -191,11 +193,14 @@ acp_chat_append_text :: proc(chat:^ACP_Chat,text:string) {
     chat.d.text=string(chat.text_buffer[:])
 }
 
-acp_chat_prompt_started :: proc(r:^ACP_Runtime,input_id:string) {
+acp_chat_prompt_started :: proc(r:^ACP_Runtime,input_id:string,voice_input_id: string) {
     if r.chat==nil || r.d.replay_only do return
     d:=&r.chat.d
     acp_runtime_replace(&d.turn_id,fmt.tprintf("ham:%s:%d",r.epoch,r.client.state.next_rpc_id))
     d.segment_index=0;d.turn_bytes=0;d.split_pending=false
+    acp_runtime_replace(&d.voice_input_id,voice_input_id)
+    acp_chat_clear_voice_prefix(d)
+    d.voice_final_pending=false;d.voice_interrupted=false
     acp_chat_message_id(r)
     acp_chat_reset_text(r.chat)
     acp_runtime_replace(&d.flushed_status,""); acp_runtime_replace(&d.status,"pending"); acp_runtime_replace(&d.stop_reason,"")
@@ -216,10 +221,13 @@ acp_chat_wire_turn :: proc(d:^ACP_Chat_Durable) -> string {
 }
 
 acp_chat_message_id :: proc(r:^ACP_Runtime) {
-    d:=&r.chat.d
-    digest:=bridge_local_hash_token(fmt.tprintf("%s:%s",r.instance,acp_chat_wire_turn(d)));defer delete(digest)
+    acp_runtime_replace(&r.chat.d.message_id,acp_chat_id_for_turn(r.instance,acp_chat_wire_turn(&r.chat.d)))
+}
+
+acp_chat_id_for_turn :: proc(instance, turn_id: string) -> string {
+    digest:=bridge_local_hash_token(fmt.tprintf("%s:%s",instance,turn_id));defer delete(digest)
     hex:=strings.trim_prefix(digest,"sha1:")
-    acp_runtime_replace(&d.message_id,fmt.tprintf("msg_%s",hex[:16]))
+    return fmt.tprintf("msg_%s",hex[:16])
 }
 
 acp_chat_boundary :: proc(r:^ACP_Runtime) {
@@ -236,6 +244,7 @@ acp_chat_continue :: proc(r:^ACP_Runtime,text:string) -> bool {
     if d.split_pending {
         acp_runtime_replace(&d.status,"complete")
         if !acp_chat_flush(r,true,checkpoint=false) { acp_runtime_replace(&d.status,"pending");return false }
+        if d.voice_input_id!="" do acp_chat_append_voice_prefix(d)
         d.segment_index+=1;acp_chat_message_id(r)
         acp_chat_reset_text(chat);d.split_pending=false
         d.revision=0;d.flushed_bytes=0;chat.last_flush=0
@@ -293,6 +302,11 @@ acp_chat_prompt_finished :: proc(r:^ACP_Runtime,input_id,result,error:string) {
     }
     acp_chat_aux_flush(r,true)
     acp_chat_flush(r,true)
+    if d.voice_input_id!="" && (d.text!="" || d.deferred_text!="" || d.voice_prefix!="") {
+        d.voice_interrupted = r.d.cancelling || d.stop_reason=="cancelled" || d.stop_reason=="interrupted"
+        d.voice_final_pending = true
+        _ = acp_chat_voice_finalize(r)
+    }
 }
 
 acp_chat_flush :: proc(r:^ACP_Runtime,final:bool,checkpoint:=true) -> bool {
@@ -309,7 +323,7 @@ acp_chat_flush :: proc(r:^ACP_Runtime,final:bool,checkpoint:=true) -> bool {
     sealed,encrypted:=bridge_encrypt_vault_text(d.text,&kr); if !encrypted do return false
     context.allocator=runtime.heap_allocator()
     old:=-1
-    for entry,i in d.outbox do if entry.message_id==d.message_id do old=i
+    for entry,i in d.outbox do if entry.kind=="" && entry.message_id==d.message_id do old=i
     required:=acp_chat_bytes(chat)+len(sealed)
     if old>=0 do required-=len(d.outbox[old].body)
     if required>ACP_CHAT_OUTBOX_MAX || (old<0 && acp_chat_assistant_items(chat)>=ACP_CHAT_OUTBOX_ITEMS_MAX) { delete(sealed); return false }
@@ -343,10 +357,16 @@ acp_chat_prepare :: proc(r:^ACP_Runtime) -> bool {
         d.segment_index<0 || d.segment_index>d.turn_bytes || len(acp_chat_wire_turn(d))>256 || len(d.message_id)>256 ||
         len(d.outbox)>2*ACP_CHAT_OUTBOX_ITEMS_MAX || acp_chat_assistant_items(chat)>ACP_CHAT_OUTBOX_ITEMS_MAX || acp_chat_bytes(chat)>ACP_CHAT_OUTBOX_MAX || d.revision<0 ||
         len(d.input_ids)>contracts.ACP_SEND_NOW_MAX_MEMBERS+128 || len(d.next_input_ids)>contracts.ACP_SEND_NOW_MAX_MEMBERS+128 ||
-        len(d.thought_text)>ACP_CHAT_THOUGHT_MAX || len(d.plan_text)>ACP_CHAT_PLAN_MAX || d.thought_revision<0 || d.plan_revision<0 { acp_chat_destroy(r);return false }
+        len(d.thought_text)>ACP_CHAT_THOUGHT_MAX || len(d.plan_text)>ACP_CHAT_PLAN_MAX || d.thought_revision<0 || d.plan_revision<0 ||
+        len(d.voice_input_id)>128 || len(d.voice_prefix)>contracts.ACP_ASSISTANT_MAX_BYTES || (d.voice_final_pending && d.voice_input_id=="") { acp_chat_destroy(r);return false }
     for entry in d.outbox {
         if entry.kind==contracts.ACP_OUTBOX_INPUT_STATE {
             if entry.launch_epoch!=r.epoch || entry.revision<1 || entry.message_id=="" || len(entry.body)>256*1024 { acp_chat_destroy(r);return false }
+            continue
+        }
+        if entry.kind==ACP_OUTBOX_CHAT_SEND {
+            if entry.launch_epoch!=r.epoch || entry.revision!=1 || !contracts.chat_stable_reply_id(entry.message_id) || len(entry.input_ids)!=1 ||
+                !vault.is_armored(entry.body) { acp_chat_destroy(r);return false }
             continue
         }
         if !acp_chat_kind_streamed(entry.kind) || entry.launch_epoch!=r.epoch || entry.revision<1 || entry.message_id=="" || entry.turn_id=="" || len(entry.turn_id)>256 || len(entry.input_ids)>contracts.ACP_SEND_NOW_MAX_MEMBERS+128 || (entry.message_status!="pending" && entry.message_status!="complete" && entry.message_status!="failed") { acp_chat_destroy(r);return false }
@@ -365,6 +385,7 @@ acp_chat_destroy :: proc(r:^ACP_Runtime) {
     acp_chat_stop(r)
     d:=&chat.d
     delete(d.turn_id);delete(d.message_id);delete(d.status);delete(d.stop_reason);delete(d.flushed_status)
+    delete(d.voice_input_id);acp_chat_clear_voice_prefix(d)
     if d.deferred_text!="" do crypto.zero_explicit(raw_data(d.deferred_text),len(d.deferred_text))
     delete(d.deferred_text)
     if chat.text_buffer_ready { acp_chat_reset_text(chat);delete(chat.text_buffer) }
@@ -403,6 +424,7 @@ acp_chat_publication_result :: proc(reply:Bridge_Local_Relay_Result) -> ACP_Chat
 // rather than failing the runtime: evidence must never stop the agent.
 acp_chat_publish_entry :: proc(publication:string,rec:Bridge_Local_Agent_Token_Record) -> ACP_Chat_Publication_Result {
     obj:=acp_event_object(publication)
+    if acp_event_string(obj,"kind")==ACP_OUTBOX_CHAT_SEND do return acp_chat_publish_voice_reply(obj,rec)
     if acp_event_string(obj,"kind")==contracts.ACP_OUTBOX_INPUT_STATE {
         reply:=acp_chat_relay(route_path("api","v1","agent-actions","chat","input-state"),"agent.chat.input_state",acp_event_string(obj,"body"),rec,5000)
         defer delete(reply.body)
@@ -480,6 +502,7 @@ acp_chat_work :: proc(r:^ACP_Runtime,argument:string) -> bool {
         if !acp_chat_resume_deferred(r) do return false
         if !acp_chat_flush(r,false) do return false
         if !acp_chat_aux_flush(r,false) do return false
+        _ = acp_chat_voice_finalize(r)
         acp_runtime_replace(&chat.publication,"")
         if len(chat.d.outbox)>0 do acp_runtime_replace(&chat.publication,acp_event_json(chat.d.outbox[0]))
         acp_runtime_drain(r)
@@ -493,9 +516,10 @@ acp_chat_work :: proc(r:^ACP_Runtime,argument:string) -> bool {
     if strings.has_prefix(argument,"chat_saved:") {
         obj:=acp_event_object(argument[len("chat_saved:"):])
         id:=acp_event_string(obj,"message_id")
+        kind:=acp_event_string(obj,"kind")
         rev,_:=obj["revision"].(json.Float)
         for entry,i in chat.d.outbox {
-            if entry.message_id!=id do continue
+            if entry.message_id!=id || entry.kind!=kind do continue
             if entry.revision==i64(rev) { acp_chat_entry_delete(entry);ordered_remove(&chat.d.outbox,i);break }
             // A newer snapshot replaced it while this one was in flight. Move it
             // behind the other entries so a snapshot that keeps changing (live
@@ -521,7 +545,7 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
         reply:=acp_chat_relay(route_path("api","v1","agent-actions","chat","read"),"agent.chat.read",params,chat.r.rec,5000)
         defer delete(reply.body)
         if !reply.ok || reply.status!=200 do return false
-        parsed,err:=json.parse(reply.body,allocator=context.temp_allocator)
+        parsed,err:=json.parse(reply.body,allocator=context.temp_allocator,parse_integers=true)
         root,object:=parsed.(json.Object);if err!=nil || !object do return false
         data,has_data:=root["data"].(json.Object);if !has_data do return false
         rows,has_rows:=data["messages"].(json.Array);if !has_rows do return false
@@ -532,9 +556,10 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
         for value in rows {
             row,_:=value.(json.Object)
             id:=acp_event_string(row,"message_id")
-            text,opened:=acp_chat_input_text(row,&kr)
+            save_streamed_reply: bool
+            text,opened:=acp_chat_input_text(row,&kr,&save_streamed_reply)
             if !opened || id=="" { accepted=false;break }
-            raw:=acp_event_json(struct{id,text:string}{id,text})
+            raw:=acp_event_json(struct{id,text,voice_input_id:string}{id,text,id if save_streamed_reply else ""})
             queued:=acp_chat_call(chat,strings.concatenate({"chat_queue:",raw},context.temp_allocator))
             crypto.zero_explicit(raw_data(raw),len(raw));crypto.zero_explicit(raw_data(text),len(text))
             if !queued { accepted=false;break }
@@ -553,7 +578,7 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
     return false
 }
 
-acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring) -> (string,bool) {
+acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,save_streamed_reply: ^bool = nil) -> (string,bool) {
     body,opened:=bridge_vault_decrypt_field(acp_event_string(row,"body"),kr,context.temp_allocator)
     if !opened do return "",false
     defer crypto.zero_explicit(raw_data(body),len(body))
@@ -561,21 +586,46 @@ acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring) -> (string,
     // Walk JSON values so quotes/newlines in decrypted answers remain escaped.
     opened_metadata,metadata_ok:=acp_chat_open_metadata(metadata,kr)
     if !metadata_ok do return "",false
+    voice_plain: string
+    defer if len(voice_plain)>0 do crypto.zero_explicit(raw_data(voice_plain),len(voice_plain))
+    if wire, object:=metadata.(json.Object); object {
+        if token, armored:=wire["voice"].(json.String); armored && strings.has_prefix(string(token),"vault:v2:") {
+            decoded,_:=opened_metadata.(json.Object)
+            raw,_:=decoded["voice"].(json.String)
+            voice_plain=string(raw)
+            if !acp_chat_sealed_voice_note_valid(voice_plain) do return "",false
+            decoded["voice"]=acp_event_object(string(raw))
+        }
+    }
     decrypted:=acp_event_json(opened_metadata)
     defer crypto.zero_explicit(raw_data(decrypted),len(decrypted))
     sender:=acp_event_string(row,"sender_agent_instance_id")
     if acp_event_string(row,"direction")=="user_to_agent" do sender="user"
     if sender=="" do sender=acp_event_string(row,"direction")
-    // G12: assistant text is a live stream only; the reply is an explicit send.
-    reply_to:="user"
-    if from:=acp_event_string(row,"sender_agent_instance_id");acp_event_string(row,"direction")=="agent_to_agent" && from!="" do reply_to=from
     origin: string
     if channel,ok:=row["channel"].(json.Object); ok && acp_event_string(channel,"status")=="received" {
         provider:=acp_event_string(channel,"provider")
         if provider=="telegram" || provider=="whatsapp" do origin=fmt.tprintf("\nchannel: %s",provider)
     }
     quote := acp_chat_quote_text(row,kr)
-    return fmt.tprintf("[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\nAttachments are fetchable artifact references. Inline images/resources are not supplied in this text prompt.\nReply with `./bin/ham-ctl chat send --to %s --body \"...\"`; your assistant text is not delivered as a message.\n[/Heimdall message context]\n\n%s",sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),reply_to,body),true
+    if opened_obj, object := opened_metadata.(json.Object); object && acp_event_string(row,"direction")=="agent_to_agent" {
+        if voice, is_voice := opened_obj["voice"].(json.Object); is_voice && acp_event_string(voice,"source")=="handoff" {
+            return fmt.tprintf("[Heimdall live call handoff from %s]\nThe agent handed you the user's call. Use this context for the next spoken turn. Wait for the user to speak.\n\n%s",sender,body),true
+        }
+    }
+    voice: json.Object
+    if opened_obj, object := opened_metadata.(json.Object); object && sender=="user" {
+        if failure:=acp_event_string(opened_obj,"voice_note_failure"); failure!="" {
+            origin=fmt.tprintf("%s\nnot transcribed: %s",origin,failure)
+        }
+        voice,_=opened_obj["voice"].(json.Object)
+    }
+    reply_to:="user"
+    if from:=acp_event_string(row,"sender_agent_instance_id");acp_event_string(row,"direction")=="agent_to_agent" && from!="" do reply_to=from
+    mode:=acp_chat_reply_mode(voice,reply_to)
+    if save_streamed_reply!=nil do save_streamed_reply^=mode.save_streamed_reply
+    return fmt.tprintf("%s[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\n%s\n[/Heimdall message context]\n\n%s",
+        mode.prefix,sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),mode.instruction,body),true
 }
 
 // The Hub only publishes a source from the authenticated same binding.

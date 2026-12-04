@@ -122,7 +122,7 @@ bridge_list_tokens_by_family_sqlite :: proc(ctx: rawptr, family_id: string) -> (
 // than re-stamping a new timestamp over the original revocation time, which is the
 // value an audit actually wants.
 bridge_revoke_token_family_sqlite :: proc(ctx: rawptr, family_id, revoked_at: string) -> (int, bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Bridge_Repo_SQLite)(ctx)
@@ -189,7 +189,7 @@ bridge_revoke_token_family_in_scope_sqlite :: proc(ctx: rawptr, family_id, scope
 // families from an earlier enrollment of the same machine. Keyed on bridge_id, so a
 // different bridge of the same owner is untouched by construction.
 bridge_revoke_tokens_for_bridge_sqlite :: proc(ctx: rawptr, bridge_id, revoked_at: string) -> (int, bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Bridge_Repo_SQLite)(ctx)
@@ -266,7 +266,7 @@ bridge_regrant_test_hook: proc(spent_token_id: string) -> bool
 // Runs on the dedicated commit connection (see Bridge_Enroll_Commit_Conn: a BEGIN on
 // the shared connection would let other requests' statements join it).
 bridge_regrant_atomic_sqlite :: proc(ctx: rawptr, input: iface.Bridge_Regrant_Input) -> (iface.Bridge_Regrant_Outcome, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Bridge_Repo_SQLite)(ctx)
@@ -393,7 +393,7 @@ bridge_mark_token_rotated_sqlite :: proc(ctx: rawptr, token_id, rotated_at, requ
 // BEGIN IMMEDIATE takes the write lock up front, as billing_repo_sqlite does, so a
 // concurrent sweep cannot revoke the family between the read and the write.
 bridge_commit_enrollment_sqlite :: proc(ctx: rawptr, bridge_id, family_id, from_scope, to_scope: string, attach: bool, now: string) -> (iface.Enrollment_Commit_Outcome, bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Bridge_Repo_SQLite)(ctx)

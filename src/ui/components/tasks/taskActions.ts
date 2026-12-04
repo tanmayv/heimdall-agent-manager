@@ -127,7 +127,7 @@ export function sameReviewer(votes: ReviewVoteMap, key: string, id: string, name
 
 /** You already approved this attempt; the task may still wait on other reviewers. */
 export function youApproved(task: TaskWire): boolean {
-  return normalizeTaskState(task.state) === 'in_review' && reviewVotes(task).get('user') === 'approve';
+  return normalizeTaskState(task.state) === 'in_review' && (task.user_approved ?? (reviewVotes(task).get('user') === 'approve'));
 }
 
 /**

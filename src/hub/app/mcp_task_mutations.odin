@@ -327,8 +327,9 @@ mcp_mutate_task :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:mcp.C
 		case "complete":_,ok,operation_err=tc.complete_chain(&chains,principal,chain.chain_id,command.work_revision,command.summary)
 		case "cancel","archive","reopen":
 			switch command.action {case "cancel":next=.Cancelled;case "archive":next=.Archived;case:next=.Active}
-			// A published chain already in that status repeats no stop or notice.
-			if chain.publish_state==.Published && chain.status==next {ok=true;outcome.changed=false}
+			// A chain already in that status repeats no stop or notice; reopen of
+			// a draft still goes native so it gets chain_draft.
+			if chain.status==next && (chain.publish_state==.Published || next!=.Active) {ok=true;outcome.changed=false}
 			else {_,ok,operation_err=tc.change_chain_status(&chains,principal,chain.chain_id,next)}
 		case:return "","invalid_arguments"
 		}

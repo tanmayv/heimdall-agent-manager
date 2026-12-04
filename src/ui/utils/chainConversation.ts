@@ -38,7 +38,7 @@ export async function resolveChainConversationAgent(
   if (!chainId) return '';
   try {
     const result: any = await dispatch(
-      (tasksApi.endpoints.fetchTaskChainDetail as any).initiate({ chainId }, { subscribe: false }),
+      (tasksApi.endpoints.fetchTaskChainSummary as any).initiate({ chainId }, { subscribe: false }),
     );
     return coordinatorFromChainDetail(result?.data?.chain);
   } catch {

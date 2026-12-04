@@ -220,10 +220,10 @@ acp_events_activity :: proc(r: ^ACP_Runtime,state,summary: string) {
 }
 
 
-acp_events_prompt_started :: proc(r: ^ACP_Runtime,input_id: string) {
+acp_events_prompt_started :: proc(r: ^ACP_Runtime,input_id: string,voice_input_id := "") {
     if strings.has_prefix(input_id, ACP_BOT_INPUT_PREFIX) do bridge_bot_note_dispatch(r.instance, input_id, acp_rpc_now(r.client))
     acp_events_activity(r,"active","")
-    acp_chat_prompt_started(r,input_id)
+    acp_chat_prompt_started(r,input_id,voice_input_id)
 }
 acp_events_prompt_finished :: proc(r: ^ACP_Runtime,input_id,result,error: string) {
     reason:=acp_event_string(acp_event_object(result),"stopReason")
@@ -400,7 +400,8 @@ acp_events_diff :: proc(r:^ACP_Runtime,diff:json.Object) {
             strings.write_string(&b,"-" if i==0 else "+");strings.write_string(&b,line);strings.write_byte(&b,'\n')
         }
     }
-    cut,truncated:=contracts.ext_truncate_diff(strings.to_string(b));defer delete(cut)
+    // Both the builder view and any truncated copy live until the temp arena is reset.
+    cut,truncated:=contracts.ext_truncate_diff(strings.to_string(b),context.temp_allocator)
     payload:=make(json.Object,allocator=context.temp_allocator)
     payload["path"]=json.String(path);payload["diff"]=json.String(cut);payload["diff_truncated"]=json.Boolean(truncated)
     acp_events_emit(r,"file.edit",payload)

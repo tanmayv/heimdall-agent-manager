@@ -30,11 +30,12 @@ Ctl_App_Verb :: struct {
 @(rodata)
 CTL_APP_VERBS := [?]Ctl_App_Verb {
 	{"list", "[--project <id>]", "--project", "List your apps: status, update available, machines.", 0},
-	{"show", "<app>|<run-id>", "", "Show an app (by id or name) or one run with its processes.", 1},
+	{"show", "<app>|<run-id>", "", "Show an app (by id or name) with the machine of each role, or one run with its processes, the machine (bridge_id) of each and why it waits (reason, reason_detail: a bridge id names the machine it is about).", 1},
 	{"create", "--project <id> --manifest <path>/.ninjy/apps/<name>.json [--branch <branch>|--tag <pattern>] [--name <text>] [--description <text>]", "--project --manifest --branch --tag --name --description", "Create an app from a package manifest. The file is checked here; only its name, its path in the repository and the publish rule (default: branch main) are sent.", 0},
 	{"update", "<app> [--branch <branch>|--tag <pattern>] [--name <text>] [--description <text>]", "--branch --tag --name --description", "Change settings. After a new publish rule, grant the app again.", 1},
-	{"bind", "<app> <role> <bridge-id> [--env prod|dev]", "--env", "Choose the machine a role of the manifest runs on.", 3},
-	{"unbind", "<app> <role> [--env prod|dev]", "--env", "Remove a binding.", 2},
+	{"delete", "<app> --confirm <slug>", "--confirm", "Permanently remove the app and its data, but keep the repository and manifest. Review dependent secret references and retry if a machine is offline.", 1},
+	{"bind", "<app> <role> <bridge-id> [--env prod|dev]", "--env", "Choose the machine a role of the manifest runs on. Roles may be on different machines: their processes reach each other through the Hub. Each machine needs its own grant and the same commit. Counts from the next start; a role that uses a volume stays on the volume's machine.", 3},
+	{"unbind", "<app> <role> [--env prod|dev]", "--env", "Remove a binding: the role then runs where the app starts (the machine of the first process's role, else the first bound one, else the only granted one).", 2},
 	{"grants", "<app> [--env prod|dev]", "--env", "Ask each machine whether it would run this app now.", 1},
 	{"grant", "<app> --bridge <id> --path <checkout> [--env prod|dev] [--branch <branch>|--tag <pattern>]", "--bridge --path --env --branch --tag", "Let a machine prepare and run this app unattended, from the checkout at <path> (the top of the repository). Sealed here for that machine. prod uses the app's publish rule; dev may name its own.", 1},
 	{"revoke", "<app> --bridge <id> [--env prod|dev]", "--bridge --env", "Take the grant back. A running app goes on; it does not start again.", 1},
@@ -112,6 +113,7 @@ ctl_app_check_usage :: proc(tokens, args: []string) -> (verb: ^Ctl_App_Verb, pro
 	if env := option_value(args, "--from-env", "prod"); env != "prod" && env != "dev" do return nil, "--from-env is prod or dev"
 	if verb.name == "secret set" && option_value(args, "--value-file", "") == "" do return nil, usage
 	if verb.name == "secret reuse" && option_value(args, "--from", "") == "" do return nil, usage
+	if verb.name == "delete" && option_value(args, "--confirm", "") == "" do return nil, "--confirm must repeat the app's slug"
 	if verb.name == "volume delete" && option_value(args, "--confirm", "") != tokens[2] do return nil, "--confirm must repeat the volume's name: deleting its data cannot be undone"
 	if version := option_value(args, "--version", "1"); has_flag(args, "--version") {
 		n, ok := strconv.parse_int(version, 10)
@@ -225,6 +227,7 @@ ctl_app_command :: proc(cmd: []string, args: []string) {
 	switch verb.name {
 	case "create": ctl_app_create(transport, args)
 	case "update": ctl_app_update(transport, tokens[1], args)
+	case "delete": ctl_app_delete(transport, tokens[1], args)
 	case "grant": ctl_app_grant(transport, tokens[1], args)
 	case "revoke": ctl_app_revoke(transport, tokens[1], args)
 	case "run": ctl_app_run(transport, tokens[1], tokens[2], args)
@@ -709,4 +712,58 @@ ctl_app_logs :: proc(transport: Ctl_Transport, ref: string, args: []string) {
 	query := ctl_query_make()
 	for flag in ([]string{"process", "offset", "limit", "grep"}) do ctl_query_add(&query, flag, option_value(args, strings.concatenate({"--", flag}, context.temp_allocator), ""))
 	ctl_projects_request_and_decrypt(transport, {method = .GET, path = ctl_api("app-runs", run_id, "logs"), query = query[:]}, args)
+}
+
+
+// The preview is owner-authenticated; use its stable app id for machine orders and the mutation.
+ctl_app_delete :: proc(transport: Ctl_Transport, ref: string, args: []string) {
+	plan := ctl_app_fetch(transport, {method = .GET, path = ctl_api("apps", ref, "deletion")})
+	id, slug := ctl_app_text(plan, "app_id"), ctl_app_text(plan, "slug")
+	confirm := option_value(args, "--confirm", "")
+	if id == "" || slug == "" || confirm != slug do ctl_print_error_exit("--confirm must repeat the app's slug")
+	references, _ := plan["references"].(json.Array)
+	for item in references {
+		if row, ok := item.(json.Object); ok {
+			fmt.eprintfln("Will unset %s / %s / %s", ctl_app_text(row, "slug"), ctl_app_text(row, "env"), ctl_app_text(row, "name"))
+		}
+	}
+	grants := ctl_app_delete_orders(transport, plan, id, "grants", args)
+	volumes := ctl_app_delete_orders(transport, plan, id, "volumes", args)
+	body := struct {confirm: string, references: json.Array, grants, volumes: []Ctl_App_Delete_Order}{confirm, references, grants, volumes}
+	ctl_projects_request_and_decrypt(transport, {method = .DELETE, path = ctl_api("apps", id), body = httpc.json_body(body)}, args)
+}
+
+Ctl_App_Delete_Order :: struct {
+	id, sealed: string,
+}
+
+ctl_app_delete_orders :: proc(transport: Ctl_Transport, plan: json.Object, app_id, kind: string, args: []string) -> []Ctl_App_Delete_Order {
+	items, _ := plan[kind].(json.Array)
+	result := make([dynamic]Ctl_App_Delete_Order, 0, len(items), context.temp_allocator)
+	for item in items {
+		row, ok := item.(json.Object)
+		if !ok do continue
+		id, env, bridge := ctl_app_text(row, "id"), ctl_app_text(row, "env_id"), ctl_app_text(row, "bridge_id")
+		if removed, _ := row["removed"].(json.Boolean); removed {
+			if kind == "volumes" {
+				fmt.eprintfln("Volume %s on removed machine %s will be forgotten. Data on that machine will not be erased.", ctl_app_text(row, "name"), bridge)
+			} else {
+				fmt.eprintfln("Grant %s on removed machine %s will be forgotten.", id, bridge)
+			}
+			continue
+		}
+		binding, problem := ctl_app_binding(transport, bridge, args)
+		if problem != "" {
+			fmt.eprintfln("%s: %s", bridge, problem)
+			continue // report any pending work in the Hub response, preserving progress on online machines
+		}
+		sealed: string
+		if kind == "grants" {
+			sealed = ctl_app_seal(Ctl_App_Revoke_Spec{bridge, env, "app_grant_remove", binding.boot_id, binding.nonce, app_id, binding.timestamp}, args)
+		} else {
+			sealed = ctl_app_seal(ctl_app_volume_order(app_id, env, bridge, ctl_app_text(row, "name"), binding), args)
+		}
+		append(&result, Ctl_App_Delete_Order{id, sealed})
+	}
+	return result[:]
 }

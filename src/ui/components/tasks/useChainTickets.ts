@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { useFetchTaskChainDetailQuery } from '../../api/endpoints/tasks';
+import { useFetchTaskChainSummaryQuery, useFetchTaskSummariesQuery } from '../../api/endpoints/tasks';
 import { useGetTaskChainFleetsQuery } from '../../api/endpoints/taskChains';
 import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
 import { useListAgentIdentitiesQuery } from '../../api/endpoints/agents';
@@ -19,26 +19,27 @@ export interface ChainTickets {
   fleets: any[];
   bridges: any[];
   machines: FleetMachine[];
-  coordinatorInstanceId: string;
   isLoading: boolean;
   error: unknown;
 }
 
 /**
- * The chain data both ticket views read (spec "Data: API calls"): chain detail,
- * fleets, live agents, agent names and bridges. All of it is RTK cache kept
+ * Both ticket views read the chain summary and lean task list, along with
+ * fleet configuration, agent names and bridges. Ticket details can also
+ * request live agent status. The RTK Query cache is kept
  * current by the user WebSocket (wsInvalidation.ts); nothing here polls.
  */
-export function useChainTickets(chainId: string): ChainTickets {
+export function useChainTickets(chainId: string, { includeAgentStatus = false } = {}): ChainTickets {
   const skip = !chainId;
-  const { data: chainData, isLoading, error } = useFetchTaskChainDetailQuery({ chainId }, { skip });
+  const summary = useFetchTaskChainSummaryQuery({ chainId }, { skip });
+  const list = useFetchTaskSummariesQuery({ chainId }, { skip });
   const { data: fleetsData } = useGetTaskChainFleetsQuery({ chainId }, { skip });
   const { data: bridgesData } = useListBridgesQuery();
   const { data: identitiesData } = useListAgentIdentitiesQuery();
-  const { data: liveData } = useGetAgentsLiveQuery();
+  const { data: liveData } = useGetAgentsLiveQuery(undefined, { skip: skip || !includeAgentStatus });
 
-  const chain: any = chainData?.chain || null;
-  const tasks: TaskWire[] = useMemo(() => (Array.isArray(chain?.tasks) ? chain.tasks : []), [chain?.tasks]);
+  const chain: any = summary.currentData?.chain || null;
+  const tasks: TaskWire[] = useMemo(() => list.currentData?.tasks || [], [list.currentData?.tasks]);
   const fleets: any[] = useMemo(() => (Array.isArray(fleetsData) ? fleetsData : []), [fleetsData]);
   const bridges: any[] = useMemo(() => bridgesData?.bridges || [], [bridgesData]);
   const identities: any[] = useMemo(() => identitiesData?.agents || [], [identitiesData]);
@@ -55,7 +56,7 @@ export function useChainTickets(chainId: string): ChainTickets {
   const names = useMemo(() => buildTaskNames({ tasks, members, bridges, identities }), [tasks, members, bridges, identities]);
   const machines = useMemo(
     () =>
-      buildFleetMachines({
+      includeAgentStatus ? buildFleetMachines({
         tasks,
         members,
         fleets,
@@ -64,9 +65,9 @@ export function useChainTickets(chainId: string): ChainTickets {
         coordinatorInstanceId,
         keys,
         agentName: names.agent,
-      }),
-    [tasks, members, fleets, bridges, liveChain, coordinatorInstanceId, keys, names],
+      }) : [],
+    [includeAgentStatus, tasks, members, fleets, bridges, liveChain, coordinatorInstanceId, keys, names],
   );
 
-  return { chain, tasks, tickets, keys, names, fleets, bridges, machines, coordinatorInstanceId, isLoading, error };
+  return { chain, tasks, tickets, keys, names, fleets, bridges, machines, isLoading: summary.isLoading || list.isLoading, error: summary.error || list.error };
 }

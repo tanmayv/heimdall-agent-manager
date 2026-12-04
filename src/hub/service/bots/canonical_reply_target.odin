@@ -1,6 +1,7 @@
 package bots
 
 import "core:strings"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
@@ -50,7 +51,7 @@ canonical_reply_target :: proc(s: ^Bots_Service, repos: ^iface.Repositories, ins
 
 // Compute the scope before the local author seals its own plaintext. This
 // preview does not commit a reply, route, or watermark.
-prepare_canonical_reply :: proc(s: ^Bots_Service, snapshot: domain.Agent_Instance, reply_to: string) -> (channelvault.Reply_Scope, domain.Reply_Origin, domain.Domain_Error) {
+prepare_canonical_reply :: proc(s: ^Bots_Service, snapshot: domain.Agent_Instance, reply_to: string, stable_id := "") -> (channelvault.Reply_Scope, domain.Reply_Origin, domain.Domain_Error) {
 	if s==nil || s.uow_factory==nil || (!s.canonical_telegram && !canonical_channel_enabled(s,domain.CHANNEL_PROVIDER_WHATSAPP,string(snapshot.owner_user_id))) do return {},{},{}
 	context.allocator=context.temp_allocator
 	uow, begun, begin_err := iface.unit_of_work_begin(s.uow_factory)
@@ -67,7 +68,7 @@ prepare_canonical_reply :: proc(s: ^Bots_Service, snapshot: domain.Agent_Instanc
 	if !have || c.owner_user_id!=inst.owner_user_id || c.agent_instance_id!=inst.agent_instance_id do return {},{},channel_conversion_denied()
 	origin, _, _, route_err := content.reply_origin_preview(&uow.repos.content,c,reply_to)
 	if route_err.code != .None do return {},{},route_err
-	reply_id := platform.generate_id(s.ids,"msg_chreply_")
+	reply_id := stable_id if stable_id != "" else platform.generate_id(s.ids,"msg_chreply_")
 	scope, scope_err := canonical_reply_target(s,uow.repos,inst,origin,reply_id)
 	if scope_err.code == .Forbidden do return {},origin,{}
 	return scope,origin,scope_err
@@ -76,7 +77,7 @@ prepare_canonical_reply :: proc(s: ^Bots_Service, snapshot: domain.Agent_Instanc
 record_canonical_reply_proof :: proc(raw: rawptr, repos: ^iface.Repositories, m: domain.Chat_Message, origin: domain.Reply_Origin, proof: content.Reply_Source_Proof) -> domain.Domain_Error {
 	s := (^Bots_Service)(raw)
 	if (m.message_type!="text" && m.message_type!="multi_question") || proof.input_message_id=="" || len(proof.proof)!=64 || !vault.is_lower_hex(proof.proof) ||
-	   !strings.has_prefix(m.message_id,"msg_chreply_") || !channelvault.valid_id(m.message_id) {
+	   (!strings.has_prefix(m.message_id,"msg_chreply_") && !contracts.chat_stable_reply_id(m.message_id)) || !channelvault.valid_id(m.message_id) {
 		return channel_conversion_denied()
 	}
 	if _,_,_, parsed := vault.envelope_header(m.body); parsed!=.Ok do return channel_conversion_denied()

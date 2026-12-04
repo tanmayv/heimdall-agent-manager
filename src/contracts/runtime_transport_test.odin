@@ -27,7 +27,7 @@ runtime_transport_capabilities_pin_each_behaviour :: proc(t: ^testing.T) {
 	acp_expected := Runtime_Transport_Capabilities{
 		send_now = .Members, requires_recipe = true, explicit_launch_epoch = true, owns_activity = true,
 		session_ready_gate = true, protocol_startup = true, pipe_hosted = true, delivers_inputs = true,
-		streams_assistant_segments = true, skips_extension_hooks = true,
+		streams_assistant_segments = true, skips_extension_hooks = true, supports_live_voice = true,
 	}
 	testing.expect_value(t, acp, acp_expected)
 	testing.expect_value(t, runtime_transport_capabilities("pty"), Runtime_Transport_Capabilities{send_now = .Notice})

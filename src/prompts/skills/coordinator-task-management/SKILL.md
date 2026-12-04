@@ -66,6 +66,7 @@ EOF
 ./bin/ham-ctl task-chain propose --file proposal.json [--auto-approve]
 ./bin/ham-ctl task-chain decide <chain-id> --decision approve|reject [--reason <text>]
 ```
+- Proposal `id` is an optional key within the chain. It cannot match an existing key or task ID in that chain. Use keys in proposal `depends_on` and use the returned `task_ids_by_key` map to find Hub-generated IDs for subsequent task commands. To publish an existing draft, omit its spec rather than reusing its key.
 - Per-task fields: `id`, `title`, `description`, `priority`, `depends_on`, `brief`. **Put `assignee`, `reviewers`, `review_focus` and `requires_user_approval` inside `brief`**; top-level copies are ignored.
 - `assignee` is required: one durable agent id (`agt_…`). `reviewers` lists agent ids and optionally the literal `user` (the same as `requires_user_approval: true`); it may not contain the assignee (`reviewer_is_assignee`). Every listed reviewer must approve the current attempt. A task with no reviewers is done on submit. `review_focus` (`{agent id: text}`) tells each reviewer what to check; it reaches that reviewer's `TASK.md`.
 - Without `--auto-approve` the proposal waits for an explicit decision. Existing work continues.
@@ -159,6 +160,11 @@ For a worker block (`waiting_on coordinator`), read the reason and task comment,
     --summary "<the user's reason>"
   ```
   The user can also approve directly from their attention deck. Do not create or attach a `task.review` action card as a required step. Never infer task approval from a question-answer selection or silence; wait for an explicit review decision. Unrelated action-card operations, such as memory approval, remain available.
+
+### Recall a request you sent
+
+- **Your task submission, including a plan awaiting user approval.** From the instance that submitted it, run `ham-ctl lease withdraw <task-id> --reason "<what changed>"` while the submission is awaiting review and before any reviewer or user posts a verdict. This closes the pending review request, keeps the original submission in history, and gives you an active work claim on the same ticket. Read the refreshed `TASK.md`, revise the work, and submit it for fresh review. For a plan, include the revised `--plan-file` and a fresh `--headline` and `--gist` on `lease submit`. Required approvals still apply.
+- **An action card you created.** Run `ham-ctl action discard <card-id>` from the creating instance while the card is pending. No operations run. This does not withdraw a task submission, clear a task block, or remove a chat message. To take back a standalone chat question, send a follow-up telling the user it no longer needs an answer. That supersedes the old question controls (see `heimdall-ctl-communication`).
 
 ## 7. Closing and out-of-scope defects
 - Completion is explicit. Read `task-chain graph --chain <id>`, then run `task-chain complete --chain <id> --expected-work-revision <n> --summary "<final acceptance>"`. Every included ticket must be published and done; every included run must have succeeded; required merges must be resolved, and no leases or pending proposal may remain. At least one success is required. A changed revision requires a fresh inspection, not a blind retry.

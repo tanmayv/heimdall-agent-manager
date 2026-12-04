@@ -5,6 +5,7 @@ package httpc
 // and the socket. Callers never see CURL types or codes.
 
 import "core:c"
+import "core:net"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -33,6 +34,19 @@ WebSocket :: struct {
 	_aborted:   bool,
 }
 
+// Borrow the socket for a readiness wait only. The WebSocket owner must keep
+// the connection alive for the wait and must still receive through libcurl.
+websocket_active_socket :: proc(ws: ^WebSocket) -> (net.TCP_Socket, bool) {
+	if ws == nil do return 0, false
+	sync.mutex_guard(&ws._mu)
+	if ws._easy == nil || !ws._connected || sync.atomic_load(&ws._aborted) do return 0, false
+	// curl_socket_t is SOCKET on Windows and int on Unix.
+	Socket :: uintptr when ODIN_OS == .Windows else c.int
+	sock: Socket
+	if curl_easy_getinfo(ws._easy, CURLINFO_ACTIVESOCKET, &sock) != CURLE_OK || sock == ~Socket(0) do return 0, false
+	return net.TCP_Socket(sock), true
+}
+
 websocket_url :: proc(raw: string, allocator := context.temp_allocator) -> (out: string, err: Error) {
 	if ok, _ := init(); !ok do return "", .Not_Initialized
 	if !text_is_clean(raw) do return "", .Invalid_Url
@@ -58,7 +72,13 @@ websocket_url :: proc(raw: string, allocator := context.temp_allocator) -> (out:
 
 // _test_ca_file is the test-only exclusive trust anchor (as Request._test_ca_file):
 // tests run in parallel and must not set HAM_TLS_CA_FILE.
-websocket_connect :: proc(raw_url, bearer_token: string, timeout_ms := DEFAULT_TIMEOUT_MS, _test_ca_file := "") -> (WebSocket, Error, string) {
+WebSocket_Options :: struct {
+	headers: []Header,
+	tls_skip_verify: bool,
+	tls_ca_pem: string,
+}
+
+websocket_connect :: proc(raw_url, bearer_token: string, timeout_ms := DEFAULT_TIMEOUT_MS, _test_ca_file := "", options: WebSocket_Options = {}) -> (WebSocket, Error, string) {
 	url, url_err := websocket_url(raw_url, context.temp_allocator)
 	if url_err != .None do return {}, url_err, error_string(url_err)
 	if timeout_ms <= 0 do return {}, .Timeout, error_string(.Timeout)
@@ -77,6 +97,18 @@ websocket_connect :: proc(raw_url, bearer_token: string, timeout_ms := DEFAULT_T
 		if list == nil do return {}, .Internal, "libcurl could not allocate WebSocket headers"
 	}
 
+	for h in options.headers {
+		if !header_valid(h) || (bearer_token != "" && strings.equal_fold(h.name, "Authorization")) ||
+			strings.equal_fold(h.name, "Connection") || strings.equal_fold(h.name, "Upgrade") ||
+			strings.equal_fold(h.name, "Host") || strings.has_prefix(strings.to_lower(h.name, context.temp_allocator), "sec-websocket-") {
+			return {}, .Invalid_Header, error_string(.Invalid_Header)
+		}
+		line := strings.concatenate({h.name, ": ", h.value}, context.temp_allocator)
+		next := curl_slist_append(list, strings.clone_to_cstring(line, context.temp_allocator))
+		if next == nil do return {}, .Internal, "libcurl could not allocate WebSocket headers"
+		list = next
+	}
+
 	errbuf: [CURL_ERROR_SIZE]byte
 	set_ok := true
 	set_ok &= set_ptr(easy, CURLOPT_URL, rawptr(strings.clone_to_cstring(url, context.temp_allocator)))
@@ -87,15 +119,15 @@ websocket_connect :: proc(raw_url, bearer_token: string, timeout_ms := DEFAULT_T
 	set_ok &= set_long(easy, CURLOPT_CONNECT_ONLY, c.long(2))
 	set_ok &= set_long(easy, CURLOPT_TIMEOUT_MS, c.long(timeout_ms))
 	set_ok &= set_long(easy, CURLOPT_CONNECTTIMEOUT_MS, c.long(timeout_ms))
-	set_ok &= set_long(easy, CURLOPT_SSL_VERIFYPEER, c.long(1))
-	set_ok &= set_long(easy, CURLOPT_SSL_VERIFYHOST, c.long(2))
+	set_ok &= set_long(easy, CURLOPT_SSL_VERIFYPEER, c.long(0 if options.tls_skip_verify else 1))
+	set_ok &= set_long(easy, CURLOPT_SSL_VERIFYHOST, c.long(0 if options.tls_skip_verify else 2))
 	set_ok &= set_ptr(easy, CURLOPT_PROXY, rawptr(CS_EMPTY))
 	set_ok &= set_ptr(easy, CURLOPT_USERAGENT, rawptr(CS_USER_AGENT))
 	set_ok &= set_ptr(easy, CURLOPT_HTTPHEADER, rawptr(list))
 	when ODIN_OS == .Windows {
 		set_ok &= set_long(easy, CURLOPT_SSL_OPTIONS, CURLSSLOPT_REVOKE_BEST_EFFORT)
 	}
-	trust := trust_anchors(_test_ca_file)
+	trust := trust_anchors(_test_ca_file, options.tls_ca_pem)
 	if trust.cainfo != "" {
 		set_ok &= set_ptr(easy, CURLOPT_CAINFO, rawptr(strings.clone_to_cstring(trust.cainfo, context.temp_allocator)))
 	}

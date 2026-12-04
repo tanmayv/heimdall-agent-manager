@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source scripts/common.sh
+variant="${1:-gpu}"
+select_image "$variant"
+base="${NINJY_SVC_SPEACHES_URL:?Run warmup with the Speaches app running}"
+curl --noproxy '*' --fail --silent --show-error --max-time 5 "$base/health" >/dev/null
+
+# The process dependency gives us the app's loopback endpoint, never a separate installation.
+# A reload is unnecessary if the service already has a model resident (HTTP 409).
+models="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as file:
+    aliases = json.load(file)
+if sys.argv[2] == "cpu":
+    aliases.pop("tts-1", None)
+print("\n".join(dict.fromkeys(aliases.values())))
+' "$speaches_aliases" "$variant")"
+while IFS= read -r model_id; do
+  code="$(curl --noproxy '*' --silent --show-error --max-time 120 --output /dev/null \
+    --write-out '%{http_code}' --request POST "$base/api/ps/$model_id")"
+  printf 'Load %s: HTTP %s\n' "$model_id" "$code"
+  if [[ "$code" != 201 && "$code" != 409 ]]; then
+    exit 1
+  fi
+done <<< "$models"
+
+if [[ "$variant" == cpu ]]; then
+  # The CPU image's /api/ps loader only loads Whisper, not the separate Kokoro engine.
+  request="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as file:
+    model = json.load(file)["tts-1"]
+print(json.dumps(dict(model=model, voice="af_heart", input="Ready.", response_format="pcm")))
+' "$speaches_aliases")"
+  curl --noproxy '*' --fail --silent --show-error --max-time 120 --output /dev/null \
+    --header 'Content-Type: application/json' --data "$request" "$base/v1/audio/speech"
+  printf 'Synthesized audio with Kokoro\n'
+fi

@@ -143,3 +143,58 @@ test_web_activation_owner_route_and_generation_receipt :: proc(t: ^testing.T) {
 	testing.expect_value(t, send_chat_message_handler(&h, send).status, 403)
 	testing.expect_value(t, sync.atomic_load(&notified), i32(1))
 }
+
+@(test)
+test_web_voice_note_fallback_keeps_sealed_caption_and_receipt :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t,virtual.arena_init_growing(&arena)==nil) do return
+	defer virtual.arena_destroy(&arena)
+	context.allocator=virtual.arena_allocator(&arena)
+	context.temp_allocator=context.allocator
+	f := bot_http_fixture(t)
+	defer bot_http_destroy(f)
+	w := f.wire
+	repos := iface.Repositories{content=f.content_repo,bots=f.bot_repo,agents=w.ag_repo}
+	repos.voice=sqlite.new_voice_repository(&w.conn)
+	f.uow=sqlite.new_unit_of_work_factory(&f.uow_impl,&w.conn,&repos)
+	svc := content.Content_Service{content=&repos.content,agents=&repos.agents,uow_factory=&f.uow,ids=&w.ids,clock=&w.clock}
+	owner := string(w.owner)
+	cid :: "chat_voice_web_fallback"
+	h := Content_Handlers{auth=&w.auth_svc,content=&svc,voice_notes=&f.service,
+		write_policy={ctx=&f.service,read=bot_conversation_write_state}}
+	state := domain.Bot_Web_Activation{owner_user_id=owner,bot_id="bot_http_fresh",
+		agent_instance_id=w.instance_id,conversation_id=cid,enabled=true,generation=1}
+	testing.expect_value(t,iface.bot_web_activation_insert(&repos.bots,state).code,domain.Error_Code.None)
+	_, created, conv_err := iface.content_save_conversation(&repos.content,{owner_user_id=w.owner,agent_id="agt_wire_tb2",
+		agent_instance_id=w.instance_id,conversation_id=cid,created_at="now",updated_at="now"})
+	if !testing.expect(t,created,conv_err.message) do return
+	key_bytes: [32]byte
+	vid, _ := vault.vault_id_from_root_sign_pub(acp_chat_root())
+	key, valid := vault.keyring_from_single_key(owner,vid,1,key_bytes[:])
+	if !testing.expect(t,valid) do return
+	defer vault.keyring_wipe(&key)
+	caption, _ := vault.seal_string("Some context", &key)
+	audio, _ := vault.seal_string("synthetic recording", &key)
+	_, stored, art_err := iface.content_save_artifact(&repos.content,{
+		artifact_id="art_voice_fixture",owner_user_id=w.owner,kind="voice",name="recording",mime="audio/ogg",
+		content=audio,size_bytes=len(audio),created_at="now",updated_at="now",
+	})
+	if !testing.expect(t,stored,art_err.message) do return
+	input := struct {body,idempotency_key:string, activation_generation:int, artifact_ids:[]string}{
+		caption,"voice-request",1,{"art_voice_fixture"},
+	}
+	raw, _ := json.marshal(input,allocator=context.temp_allocator)
+	request := bot_http_request(f,"POST","/api/v1/chats/"+cid+"/messages",string(raw))
+	res := send_chat_message_handler(&h,request)
+	if !testing.expect(t,res.status==201 && strings.contains(res.body,`"voice_note_failure":"no voice profile"`) &&
+	   strings.contains(res.body,"art_voice_fixture") && !strings.contains(res.body,"Some context"),res.body) {return}
+	repeat := send_chat_message_handler(&h,request)
+	testing.expect_value(t,repeat.status,200)
+	input.body,_=vault.seal_string("Changed caption",&key)
+	different,_:=json.marshal(input,allocator=context.temp_allocator)
+	request.body=string(different)
+	testing.expect_value(t,send_chat_message_handler(&h,request).status,409)
+	rows, _ := iface.content_list_messages(&repos.content,cid,w.owner,10,"")
+	testing.expect(t,len(rows)==1 && rows[0].body==caption && rows[0].message_type=="text" &&
+		rows[0].message_status=="complete")
+}

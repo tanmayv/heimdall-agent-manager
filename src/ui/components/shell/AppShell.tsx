@@ -1,9 +1,13 @@
+import { CallProvider } from '../voice/CallProvider';
+import { VoiceDebugCard } from '../voice/VoiceDebugCard';
+import { CallConflictDialog } from '../voice/CallControls';
 import { useGetBotQuery } from '../../api/endpoints/bots';
 import { filterBotConversations } from '../settings/botsView';
 import { BOTS_EXPERIMENT_KEY, resolveExperimentFlag } from '../settings/experimentFlags';
 import AccountSwitcher from './AccountSwitcher';
 import { launcherIntentFromSearch, resolveShellRoute } from './shellRouting';
 import { SidebarTaskChains } from './SidebarTaskChains';
+import { mergePaletteChainGroups } from './paletteChainGroups';
 import { BOT_CHAT_ROUTE, SidebarBot } from './SidebarBot';
 import {
   LOGIN_PATH,
@@ -989,7 +993,11 @@ function AuthGate() {
       <AuthAccountsProvider value={accountSession}>
         <AuthUserProvider value={auth.user}>
           <DeviceVaultGate>
-            <AuthenticatedShell key={authUserId(auth.user) || 'authenticated'} user={auth.user || {}} />
+            <CallProvider key={authUserId(auth.user) || 'authenticated'} userId={authUserId(auth.user)}>
+              <AuthenticatedShell user={auth.user || {}} />
+              <CallConflictDialog />
+              <VoiceDebugCard />
+            </CallProvider>
           </DeviceVaultGate>
         </AuthUserProvider>
       </AuthAccountsProvider>
@@ -1566,27 +1574,11 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
   );
   // Keep the former per-project palette reach, and add every loaded sidebar
   // page. Preview fetches run only initially/after creation, never on generic
-  // task invalidation. Loaded rows override matching preview rows.
-  const chainGroups = useMemo(() => {
-    const chains = new Map<string, ChainListItem>();
-    for (const group of palettePreviewGroups) {
-      for (const chain of group.chains) chains.set(chain.chainId, {
-        ...chain, projectId: chain.projectId || group.projectId, projectName: chain.projectName || group.projectName,
-      });
-    }
-    for (const chain of sidebarChains) chains.set(chain.chainId, chain);
-    const groups = new Map<string, ChainProjectGroup>();
-    for (const chain of chains.values()) {
-      let group = groups.get(chain.projectId);
-      if (!group) {
-        group = { projectId: chain.projectId, projectName: chain.projectName || '', chains: [], chainTotal: 0, hasMore: false, nextCursor: '' };
-        groups.set(chain.projectId, group);
-      }
-      group.chains.push(chain);
-      group.chainTotal++;
-    }
-    return [...groups.values()];
-  }, [sidebarChains, palettePreviewGroups]);
+  // task invalidation.
+  const chainGroups = useMemo(
+    () => mergePaletteChainGroups(palettePreviewGroups, sidebarChains),
+    [palettePreviewGroups, sidebarChains],
+  );
   const searchChains = useSelector(selectSearchChains);
 
   // Background pre-warm decryption of task chains when groups load or vault unlocks (REQ-SEARCH-DECRYPT-RUNTIME-1)
@@ -1651,7 +1643,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
       ? decodeSegment(routePath.split('/')[2] || '')
       : '';
   }
-  const { status: wsStatus, connected: wsConnected } = useUserWebSocket(wsCtxRef);
+  const { status: wsStatus, connected: wsConnected } = useUserWebSocket(wsCtxRef, user?.user_id);
 
   // UI-13: viewport-aware shell. On mobile the sidebar is an off-canvas drawer
   // (toggled), main is full-width, and a bottom tab bar replaces sidebar chrome.
@@ -2113,6 +2105,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
           <SidebarTaskChains
             onChainsChange={setSidebarChains}
             scrollRoot={sidebarScrollRoot}
+            mobile={isMobile}
             active={!isEffectiveCollapsed}
             currentPath={path}
             onNavigate={isMobile ? () => setDrawerOpen(false) : undefined}

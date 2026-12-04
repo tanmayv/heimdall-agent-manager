@@ -27,6 +27,7 @@ package contracts
 // may know about a particular harness.
 
 import json "core:encoding/json"
+import "core:mem"
 import "core:strings"
 
 EXT_SCHEMA_V1 :: "ham.ext.v1"
@@ -362,13 +363,14 @@ ext_activity_for_event :: proc(ev: Ext_Event) -> (status: string, ok: bool) {
 	return "", false
 }
 
-// ext_truncate_diff caps a diff at EXT_DIFF_MAX_BYTES (cut on a UTF-8 boundary)
-// and appends EXT_TRUNCATED_MARKER. Returns s unchanged (not a copy) when short.
-ext_truncate_diff :: proc(s: string) -> (out: string, truncated: bool) {
+// ext_truncate_diff caps a diff at EXT_DIFF_MAX_BYTES on a UTF-8 boundary
+// and appends EXT_TRUNCATED_MARKER. If truncated is false, out borrows s and
+// must not be freed separately. Otherwise the caller owns out via allocator.
+ext_truncate_diff :: proc(s: string, allocator: mem.Allocator) -> (out: string, truncated: bool) {
 	if len(s) <= EXT_DIFF_MAX_BYTES do return s, false
 	cut := EXT_DIFF_MAX_BYTES
 	for cut > 0 && (s[cut] & 0xC0) == 0x80 do cut -= 1
-	return strings.concatenate({s[:cut], EXT_TRUNCATED_MARKER}), true
+	return strings.concatenate({s[:cut], EXT_TRUNCATED_MARKER}, allocator), true
 }
 
 // ext_split_events accepts either one event object or {"events":[...]} and
@@ -405,13 +407,18 @@ ext_normalize_value :: proc(v: ^json.Value) -> string {
 	if obj, ok := v.(json.Object); ok {
 		if payload, pok := obj["payload"].(json.Object); pok {
 			if diff, dok := payload["diff"].(json.String); dok {
-				cut, truncated := ext_truncate_diff(string(diff))
+				cut, truncated := ext_truncate_diff(string(diff), context.allocator)
 				if truncated {
 					delete(string(diff))
 					payload["diff"] = json.String(cut)
-					// Map keys are owned by the value tree; allocate ours so
-					// json.destroy_value frees it like the rest.
-					payload[strings.clone("diff_truncated")] = json.Boolean(true)
+					// Update an existing owned key in place. A new key also
+					// needs to be owned by the tree for json.destroy_value.
+					if old, exists := payload["diff_truncated"]; exists {
+						json.destroy_value(old)
+						payload["diff_truncated"] = json.Boolean(true)
+					} else {
+						payload[strings.clone("diff_truncated")] = json.Boolean(true)
+					}
 					obj["payload"] = payload
 				}
 			}

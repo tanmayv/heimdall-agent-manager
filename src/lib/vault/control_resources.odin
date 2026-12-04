@@ -61,6 +61,12 @@ CONTROL_TEXT_ISSUE := [?]string{"title","description"}
 CONTROL_FIELDS_ISSUE_COMMENT := [?]string{"comment_id","issue_id","author_id","author_name","body","body_error","created_at","updated_at"}
 CONTROL_TEXT_ISSUE_COMMENT := [?]string{"author_name","body"}
 CONTROL_SEAL_ISSUE_COMMENT := [?]string{"body"}
+// apps.list/apps.get relay only the app's id and its possibly sealed name and
+// description; the Hub merges the opened text into the rest of the reply.
+CONTROL_FIELDS_APP := [?]string{"app_id","name","name_error","description","description_error"}
+CONTROL_TEXT_APP := [?]string{"name","description"}
+// apps.create/apps.update seal only these; manifest path, rule and ids stay plain.
+CONTROL_SEAL_APP := [?]string{"name","description"}
 
 control_resource_limits :: proc(tool:string)->(kind:string,keys:[]string) {
 	switch tool {
@@ -70,6 +76,7 @@ control_resource_limits :: proc(tool:string)->(kind:string,keys:[]string) {
 	case "projects.create","projects.update":return "project",CONTROL_SEAL_PROJECT[:]
 	case "issues.create","issues.update":return "issue",CONTROL_TEXT_ISSUE[:]
 	case "issues.comment":return "issue_comment",CONTROL_SEAL_ISSUE_COMMENT[:]
+	case "apps.create","apps.update":return "app",CONTROL_SEAL_APP[:]
 	}
 	return "",nil
 }

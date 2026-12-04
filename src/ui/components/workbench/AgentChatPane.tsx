@@ -1,3 +1,6 @@
+import { CallButton, CallStrip } from '../voice/CallControls';
+import { useCallManager, voiceSentId } from '../voice/CallProvider';
+import type { VoiceInput } from '../../services/voice/CallManager';
 import { FloatingComposerDock, FloatingComposerForm, FloatingComposerCard } from '../chat/FloatingComposerDock';
 import { PlainMessageBody } from '../chat/PlainMessageBody';
 import { pendingMessageDeliveryNotice } from '../../api/messageDelivery';
@@ -85,10 +88,9 @@ import {
   type BridgeCapability,
 } from '../../api/endpoints/bridgeSupport';
 import {
-  useFetchChainTasksQuery,
   useFetchTaskChainConversationQuery,
   useLazyFetchTaskChainConversationQuery,
-  useFetchTaskChainDetailQuery,
+  useFetchTaskChainSummaryQuery,
   useUpdateTaskChainMutation,
 } from '../../api/endpoints/tasks';
 import { chainTargetId } from '../../utils/paneTarget';
@@ -175,7 +177,6 @@ import {
   type ConversationMessagesRead,
 } from '../../api/conversationMessageEvents';
 import { effectivePermissionMode, permissionToggleRequest, permissionToggleState } from './permissionToggleModel';
-import { type TaskLike } from '../chat/chainTaskInference';
 import { groupTranscriptMessages, isAgentStartMessage } from '../chat/transcriptGrouping';
 import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
@@ -826,6 +827,7 @@ export function AgentChatPane({
   const [updateTaskChain, updateChainState] = useUpdateTaskChainMutation();
   const [requestPaneCapture, requestPaneCaptureState] = useRequestPaneCaptureMutation();
   const [sendMessage] = useSendConversationMessageMutation();
+  const callManager = useCallManager();
   const writePolicyChecked = Boolean(conversationId);
   const writePolicyError = convQuery.isError;
   const writeGeneration = Number(conversation?.write_generation || 0);
@@ -853,7 +855,7 @@ export function AgentChatPane({
     setNormalSendBusy(true);
     setError('');
     try {
-      await sendMessage({ conversationId, body: attempt.body, artifactIds: attempt.artifactIds,
+      await sendMessage({ conversationId, body: attempt.body, artifactIds: attempt.artifactIds, voice: attempt.voice,
         writeIntent: { key: attempt.key, generation: writePolicy.generation } }).unwrap();
       attempt.confirm();
       setRecoveredWrite(current => current?.key === attempt.key ? null : current);
@@ -873,14 +875,16 @@ export function AgentChatPane({
     const accountGeneration = getExpectedUserGeneration();
     const vault = selectActiveVaultKey();
     if (!vault) throw new Error('Unlock Vault to send messages.');
-    const outgoing = await prepareChatWriteIntent(account, input.conversationId, input.body, input.artifactIds ?? [], vault);
+    const outgoing = await prepareChatWriteIntent(account, input.conversationId, input.body, input.artifactIds ?? [], vault, input.voice);
     if (getExpectedUserGeneration() !== accountGeneration) throw new Error('The signed-in account changed. Refresh before sending.');
     try {
       const result = await sendMessage({
         ...input,
         body: outgoing.body,
+        voice: outgoing.voice,
         writeIntent: { key: outgoing.key, generation: writePolicy.generation },
       }).unwrap();
+      if (outgoing.voice) callManager?.register(conversationId, outgoing.voice, voiceSentId(result));
       outgoing.confirm();
       setRecoveredWrite(current => current?.key === outgoing.key ? null : current);
       return result;
@@ -954,22 +958,10 @@ export function AgentChatPane({
 
   const configurationInputBlockedRef = useRef(false);
 
-  const chainTasksQuery = useFetchChainTasksQuery({ chainId }, { skip: !chainId });
-  const chainDetailQuery = useFetchTaskChainDetailQuery(
+  const chainDetailQuery = useFetchTaskChainSummaryQuery(
     { chainId },
     { skip: !chainId },
   );
-  const chainProgress = useMemo(() => {
-    const allTasks: TaskLike[] = (chainDetailQuery.data?.chain?.tasks ||
-      chainTasksQuery.data?.tasks ||
-      []) as TaskLike[];
-    const tasks = allTasks.filter((t: TaskLike) => t.status !== 'cancelled');
-    const total = tasks.length;
-    const done = tasks.filter(
-      (t: TaskLike) => t.status === 'validated_good' || t.status === 'completed',
-    ).length;
-    return { total, done };
-  }, [chainDetailQuery.data, chainTasksQuery.data]);
   const rawTitle = String(conversation?.title || '').trim();
   const editableTitle = rawTitle && !looksLikeInternalId(rawTitle) ? rawTitle : title;
   const chainTitle = String(
@@ -1368,6 +1360,10 @@ export function AgentChatPane({
   const chainMemberTitle =
     chainAgentGroups[0]?.conversations.find((member) => member.agentInstanceId === agentInstanceId)?.title || '';
   const agentBreadcrumbLabel = chainMemberTitle || agentDisplayName || agentId;
+  // Use the numbered instance name so a call can distinguish agents that
+  // share a persona or an encrypted conversation title.
+  const callRecipientName = [instanceQuery.currentData?.instance?.display_name?.trim(), agentBreadcrumbLabel, agentDisplayName]
+    .find(label => label && !isVaultArmored(label)) || agentInstanceId;
   // Agent settings subtitle: "<agent> #<n>" (the instance's numbered display name).
   const agentInstanceLabel =
     chainMemberTitle || String(instance?.display_name || '').trim() || agentDisplayName || agentId;
@@ -1708,7 +1704,7 @@ export function AgentChatPane({
   }), [lastTranscriptKey]);
   const liveChain = chainDetailQuery.data?.chain;
   const isChainCoordinator = Boolean(chainId) && (
-    String(liveChain?.coordinatorAgentInstanceId || liveChain?.coordinator_agent_instance_id || '') === agentInstanceId ||
+    String(liveChain?.coordinatorAgentInstanceId || '') === agentInstanceId ||
     (liveChain?.members || []).some((member: any) =>
       String(member.agentInstanceId || member.agent_instance_id || '') === agentInstanceId &&
       (member.role === 'coordinator' || member.isCoordinator === true))
@@ -2185,13 +2181,17 @@ export function AgentChatPane({
     // collapses with its morph while the bubble travels.
     updateDraft('');
     if (isMobile) textareaRef.current?.blur();
+    let voiceInput: VoiceInput | undefined;
     try {
+      voiceInput = await callManager?.typed(conversationId);
       const result = await sendWithPolicy({
         conversationId,
         body: sendBody,
+        voice: voiceInput,
         artifactIds: attachmentIds,
         ...(submittedQuotes.length ? { quoteTarget: { chainId, coordinatorAgentInstanceId: agentInstanceId, epoch: submittedEpoch } } : {}),
       });
+      if (voiceInput) callManager?.register(conversationId, voiceInput, voiceSentId(result));
       if (submittedQuotes.length && ((reduxStore.getState() as any).composerContext?.epoch !== submittedEpoch || selectActiveVaultKey() !== submittedKey)) return;
       dispatch(consumeComposerQuotes({ target: ownTargetId, ids: submittedQuotes.map(q => q.id), epoch: submittedEpoch }));
       if (!mountedRef.current || routeGeneration.current !== submittedGeneration || currentTargetRef.current !== submittedTarget) {
@@ -2223,6 +2223,7 @@ export function AgentChatPane({
         }),
       );
     } catch (err: any) {
+      if (voiceInput) callManager?.discardTyped(conversationId, voiceInput);
       settlePendingSend(localId, null);
       // The input was cleared at send, so every failure path puts the draft back.
       if (!mountedRef.current || routeGeneration.current !== submittedGeneration || currentTargetRef.current !== submittedTarget) {
@@ -3135,12 +3136,13 @@ export function AgentChatPane({
         data-debug-id="conversation-composer-shell"
 >
         <div className="mx-auto w-full max-w-4xl">
+          {!isAuxSubagent && <CallStrip conversationId={conversationId} />}
           {writeBlockReason && (
             <div data-debug-id="conversation-write-policy-blocked" role="status"
               className="mb-2 flex flex-wrap gap-2 rounded-xl border border-subtle bg-surface-raised px-3 py-2 text-xs text-secondary">
               {writeBlockReason}
               {writePolicyError && <button type="button" data-debug-id="conversation-write-policy-refresh" className="font-medium underline"
-                onClick={() => void convQuery.refetch()}>Check again</button>}
+                onClick={() => refetchIfStarted(convQuery)}>Check again</button>}
             </div>
           )}
           {writePolicy && recoveredWrite && !vaultSendBlocked && (
@@ -3473,7 +3475,7 @@ export function AgentChatPane({
         <div className="mx-auto mt-6 w-full max-w-4xl rounded-[2rem] border border-subtle bg-surface p-6">
           <h2 className="text-xl font-semibold text-primary">{verificationFailed ? 'Chat access could not be verified' : 'Conversation not found'}</h2>
           {verificationFailed ? <button type="button" data-debug-id="conversation-write-policy-refresh"
-            className="mt-4 font-medium underline" onClick={() => void convQuery.refetch()}>Check again</button> : <>
+            className="mt-4 font-medium underline" onClick={() => refetchIfStarted(convQuery)}>Check again</button> : <>
           <p className="mt-2 text-sm text-muted">
             No conversation for instance{' '}
             <span className="font-mono">{routeInstanceId}</span> for this user.
@@ -3643,6 +3645,10 @@ export function AgentChatPane({
                 </span>
                 <Icon name="chevron-down" size={13} className="shrink-0 text-muted" />
               </button>
+              <CallButton target={{ agentId: agentInstanceId, conversationId, name: callRecipientName,
+                href: buildConversationHash([routeInstanceId]), writeGeneration: writeGeneration || undefined }}
+                disabledReason={writeBlockReason || vaultSendBlocked?.message || (!conversationId ? 'Conversation is unavailable.' :
+                  !acpConversation ? 'Calls require an ACP agent.' : undefined)} />
             </div>
           )}
           {titleError ? (

@@ -7,6 +7,10 @@ import {
   notificationPermissionSet,
   notificationsEnabledSet,
   selectNotificationsState,
+  currentUiSoundPreferences,
+  uiSoundChoiceSet,
+  uiSoundsEnabledSet,
+  voiceCommandSoundEnabledSet,
 } from '../../store/notificationsSlice';
 import type { NotificationCategory } from '../../api/notificationMapper';
 import {
@@ -24,7 +28,11 @@ import {
   resubscribeWithCurrentKey,
 } from '../../services/pushSubscriptionService';
 import { showToast } from '../../store/toastSlice';
-import { Button, Panel, PageShell, Toggle } from '@ui';
+import { Button, IconButton, Panel, PageShell, Select, Toggle } from '@ui';
+import { isUiSoundChoice, UI_SOUND_EVENTS, UI_SOUND_LABELS, type UiSoundEvent } from '../../services/uiSounds/preferences';
+import { previewUiSound, previewVoiceCommandCue } from '../../services/uiSounds/playback';
+
+const SOUND_EVENTS = Object.entries(UI_SOUND_EVENTS) as [UiSoundEvent, string][];
 
 const CATEGORY_LABELS: Array<{ key: NotificationCategory; label: string; description: string }> = [
   { key: 'chat', label: 'Chat messages', description: 'New messages directed to you, nudges, and mentions.' },
@@ -269,6 +277,69 @@ export default function NotificationsPanel() {
               />
             </div>
           ))}
+        </div>
+      </Panel>
+
+      <Panel>
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h3 className="font-semibold text-primary">Sounds</h3>
+            <p className="mt-1 text-sm text-muted">Play sounds while the app is open. This is separate from system notifications.</p>
+          </div>
+          <Toggle
+            checked={state.sounds.enabled}
+            onChange={(enabled) => dispatch(uiSoundsEnabledSet(enabled))}
+            aria-label="Enable app sounds"
+          />
+        </div>
+        <div className="mt-4 grid gap-3">
+          {SOUND_EVENTS.map(([event, label]) => {
+            const choice = state.sounds.choices[event];
+            return (
+              <div key={event} className="grid items-center gap-1 sm:grid-cols-2 sm:gap-3">
+                <span className="text-sm font-medium text-primary">{label}</span>
+                <div className="flex min-w-0 items-center gap-2">
+                  <Select
+                    className="min-w-0 flex-1"
+                    width="full"
+                    aria-label={`${label} sound`}
+                    value={choice}
+                    onChange={(value) => {
+                      if (isUiSoundChoice(value)) dispatch(uiSoundChoiceSet({ event, choice: value }));
+                    }}
+                  >
+                    <option value="none">None</option>
+                    {Object.entries(UI_SOUND_LABELS).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+                  </Select>
+                  <IconButton
+                    className="shrink-0"
+                    icon="play"
+                    label={`Preview sound for ${label.toLowerCase()}`}
+                    disabled={choice === 'none'}
+                    onClick={() => { if (choice !== 'none') previewUiSound(choice); }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+          <div className="grid items-center gap-1 sm:grid-cols-2 sm:gap-3">
+            <span className="text-sm font-medium text-primary">Voice command</span>
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <Toggle
+                checked={state.sounds.voiceCommandEnabled}
+                onChange={enabled => dispatch(voiceCommandSoundEnabledSet(enabled))}
+                aria-label="Voice command sound"
+                data-debug-id="settings-notifications-toggle-voice-command"
+              />
+              <IconButton
+                icon="play"
+                label="Preview sound for voice command"
+                disabled={!state.sounds.enabled || !state.sounds.voiceCommandEnabled}
+                onClick={() => previewVoiceCommandCue(() => currentUiSoundPreferences(state.sounds))}
+                data-debug-id="settings-notifications-preview-voice-command"
+              />
+            </div>
+          </div>
         </div>
       </Panel>
 

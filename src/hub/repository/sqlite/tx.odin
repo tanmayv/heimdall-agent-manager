@@ -1,5 +1,6 @@
 package sqlite
 
+import "base:runtime"
 import "core:sync"
 import "core:time"
 import domain "odin_test:hub/domain"
@@ -7,8 +8,9 @@ import iface "odin_test:hub/repository/iface"
 import lockorder "odin_test:lib/lockorder"
 import metrics "odin_test:lib/metrics"
 import dbt "odin_test:hub/platform/dbtelemetry"
+import fairlock "odin_test:lib/fairlock"
 
-// tx_mutex serialises every unit of work in the process (Task System v2 §2.1).
+// The transaction gate serialises every unit of work in the process (Task System v2 §2.1).
 //
 // The hub has ONE sqlite connection shared by every request thread
 // (server.odin is thread-per-connection) and no application-level lock around
@@ -46,7 +48,56 @@ import dbt "odin_test:hub/platform/dbtelemetry"
 // the outermost COMMIT after the mutex is released, so the no-I/O rule holds
 // for nested units too (review S7).
 @(private = "file")
-tx_mutex: sync.Mutex
+tx_gate: Tx_Gate
+
+@(private)
+Tx_Gate :: struct {
+	fair: fairlock.Fair_Lock,
+	mutex: sync.Mutex,
+	use_mutex: bool,
+}
+
+// configure_db_lock runs at startup, before connections can use the gate.
+// Switching a live gate would allow both locks to be held at once.
+configure_db_lock :: proc(value: string) -> (bool, string) {
+	use_mutex, ok := parse_db_lock(value)
+	if !ok do return false, "HEIMDALL_DB_LOCK must be fair or mutex"
+	tx_gate.use_mutex = use_mutex
+	return true, ""
+}
+
+@(private)
+parse_db_lock :: proc(value: string) -> (use_mutex, ok: bool) {
+	switch value {
+	case "", "mutex": return true, true
+	case "fair": return false, true
+	}
+	return false, false
+}
+
+@(private)
+tx_gate_lock :: proc(gate: ^Tx_Gate) -> dbt.Lock_Token {
+	if gate.use_mutex do return dbt.timed_lock(&gate.mutex, .Uow_Tx)
+	return dbt.timed_fair_lock(&gate.fair, .Uow_Tx)
+}
+
+@(private)
+tx_gate_unlock :: proc(gate: ^Tx_Gate, token: dbt.Lock_Token) {
+	if gate.use_mutex do dbt.timed_unlock(&gate.mutex, .Uow_Tx, token)
+	else do dbt.timed_fair_unlock(&gate.fair, .Uow_Tx, token)
+}
+
+@(private)
+tx_gate_probe :: proc(gate: ^Tx_Gate) -> bool {
+	if gate.use_mutex {
+		if !sync.mutex_try_lock(&gate.mutex) do return false
+		sync.mutex_unlock(&gate.mutex)
+	} else {
+		if !fairlock.try_lock(&gate.fair) do return false
+		fairlock.unlock(&gate.fair)
+	}
+	return true
+}
 // tx_owner_thread / tx_depth are read before the mutex is taken (to detect
 // same-thread nesting), so they are accessed atomically (review S7).
 @(private = "file")
@@ -259,11 +310,11 @@ sqlite_uow_rollback :: proc(ctx: rawptr) {
 // tx_lock / tx_unlock take and release tx_mutex for the OUTER unit of work.
 // With DB telemetry on they observe lock wait/hold{uow_tx} and the tx duration
 // (outer BEGIN start -> COMMIT/ROLLBACK return; after-commit hooks run later,
-// outside it). Lock order and semantics are exactly sync.mutex_lock/unlock.
+// outside it). Mutual exclusion and lock order are unchanged.
 @(private = "file")
 tx_lock :: proc(conn: ^Conn) {
 	profile_t0 := dbt.profile_start()
-	tx_lock_token = dbt.timed_lock(&tx_mutex, .Uow_Tx)
+	tx_lock_token = tx_gate_lock(&tx_gate)
 	if profile_t0 != 0 do tx_profile_acquired = dbt.profile_acquired(.Uow_Tx, profile_t0)
 	if !tx_lock_token.timed do return
 	tx_started = time.tick_now()
@@ -287,7 +338,7 @@ tx_unlock :: proc(conn: ^Conn, outcome: Tx_Outcome) {
 		tl_uow_active = false
 		tl_uow_wrote = false
 	}
-	dbt.timed_unlock(&tx_mutex, .Uow_Tx, token)
+	tx_gate_unlock(&tx_gate, token)
 }
 
 // uow_oldest_hold_ns is the age of the open outer unit of work (0 if none),
@@ -303,11 +354,7 @@ uow_oldest_hold_ns :: proc() -> i64 {
 // work mutex is currently free by trying to take it (and releasing it at once on
 // success). Production code must never call it.
 tx_mutex_try_lock :: proc() -> bool {
-	if sync.mutex_try_lock(&tx_mutex) {
-		sync.mutex_unlock(&tx_mutex)
-		return true
-	}
-	return false
+	return tx_gate_probe(&tx_gate)
 }
 
 // outbox_uow_owns prevents a shared-handle relay from observing uncommitted rows.
@@ -317,40 +364,106 @@ outbox_uow_owns :: proc(conn: ^Conn) -> bool {
 
 // Short repository-owned transactions/savepoints share the UoW serialization
 // gate. Enter before taking db_mutex; leave after COMMIT/ROLLBACK and releasing
-// db_mutex. When already inside this threads UoW, its gate is already held.
-Repository_Tx_Guard :: struct {locked, entered: bool, token: dbt.Lock_Token, profile_acquired: i64}
+// db_mutex. When already inside this thread's UoW, its gate is already held.
+Repository_Tx_Mode :: enum { Auto, Write }
+Repository_Tx_Guard :: struct { entered: bool }
 
-// Repository entry points call other repository writers (for example identity
-// provisioning saves a user). Keep their outer guard across the whole operation
-// without trying to acquire the same non-recursive mutex again.
-@(thread_local)
-repository_tx_depth: int
+@(private)
+Repository_Scope :: struct {
+	depth: int,
+	write: bool,
+	locked: bool,
+	stale: bool,
+	commit_veto: bool,
+	token: dbt.Lock_Token,
+	profile_acquired: i64,
+	pin: ^Read_Slot,
+	read_pool: ^Read_Pool,
+	fallback_db: sqlite3,
+	fallback_mutex: rawptr,
+	snapshot_certain: bool,
+	generation: u64,
+}
 
-tx_repository_enter :: proc() -> Repository_Tx_Guard {
-	if sync.atomic_load(&tx_depth)>0 && sync.atomic_load(&tx_owner_thread)==sync.current_thread_id() do return {}
-	if repository_tx_depth > 0 {
-		repository_tx_depth += 1
-		return {entered=true}
+@(thread_local, private)
+repository_scope: Repository_Scope
+
+@(private)
+tx_thread_owns_uow :: proc() -> bool {
+	return sync.atomic_load(&tx_depth) > 0 && sync.atomic_load(&tx_owner_thread) == sync.current_thread_id()
+}
+
+tx_repository_enter :: proc(mode := Repository_Tx_Mode.Auto, loc := #caller_location) -> Repository_Tx_Guard {
+	if tx_thread_owns_uow() do return {}
+	// A writer can call more repositories. Only the outermost scope releases
+	// the connection and gate, including when a nested operation escalates.
+	repository_scope.depth += 1
+	if mode == .Write || (repository_scope.depth == 1 && !sqlite_pool_any()) {
+		_ = repository_scope_write(loc)
 	}
+	return {entered = true}
+}
+
+@(private)
+repository_scope_lock :: proc() {
+	s := &repository_scope
+	if s.locked do return
 	lockorder.assert_tx_mutex_allowed()
-	// The opt-in lock profile counts these acquisitions too: repository reads
-	// outside a UoW (every lease-next lookup) take tx_mutex here, not in tx_lock.
 	profile_t0 := dbt.profile_start()
-	token := dbt.timed_lock(&tx_mutex, .Uow_Tx)
-	profile_acquired := dbt.profile_acquired(.Uow_Tx, profile_t0)
-	repository_tx_depth = 1
-	return {locked=true, entered=true, token=token, profile_acquired=profile_acquired}
+	s.token = tx_gate_lock(&tx_gate)
+	s.profile_acquired = dbt.profile_acquired(.Uow_Tx, profile_t0)
+	s.locked = true
+}
+
+@(private)
+repository_scope_end_fallback :: proc(loc: runtime.Source_Code_Location) {
+	s := &repository_scope
+	if s.fallback_db == nil do return
+	_ = sqlite_exec_on(s.fallback_db, "ROLLBACK;", nil, nil, nil, loc)
+	sqlite3_mutex_leave(s.fallback_mutex)
+	s.fallback_db = nil
+	s.fallback_mutex = nil
+}
+
+@(private)
+repository_scope_write :: proc(loc: runtime.Source_Code_Location) -> bool {
+	s := &repository_scope
+	if s.depth == 0 do return true
+	if s.write do return !s.stale
+	repository_scope_lock()
+	s.write = true
+	if s.read_pool != nil {
+		s.stale = !s.snapshot_certain || sync.atomic_load(&s.read_pool.generation) != s.generation
+		repository_scope_end_fallback(loc)
+		sqlite_escalation_observe(loc, s.stale)
+	}
+	return !s.stale
 }
 
 tx_repository_leave :: proc(guard: Repository_Tx_Guard) {
 	if !guard.entered do return
-	assert(repository_tx_depth > 0)
-	repository_tx_depth -= 1
-	if guard.locked {
-		assert(repository_tx_depth == 0)
-		dbt.profile_released(.Uow_Tx, guard.profile_acquired)
-		dbt.timed_unlock(&tx_mutex, .Uow_Tx, guard.token)
+	s := &repository_scope
+	assert(s.depth > 0)
+	s.depth -= 1
+	if s.depth != 0 do return
+	if s.pin != nil {
+		// The Hub's statements must be finalized before the outer guard is
+		// released. sqlite3_next_stmt also sees SQLite-owned FTS5 caches,
+		// which may outlive this scope and must be left to SQLite.
+		when ODIN_TEST || ODIN_DEBUG {
+			assert(len(s.pin.scope_statements) == 0)
+		} else {
+			if len(s.pin.scope_statements) != 0 do sqlite_pool_finalize_scope_leaks(s.pin)
+		}
+		_ = sqlite3_exec(s.pin.db, "ROLLBACK;", nil, nil, nil)
+		sqlite_pool_put(s.pin)
 	}
+	repository_scope_end_fallback(#location())
+	if s.locked {
+		dbt.profile_released(.Uow_Tx, s.profile_acquired)
+		tx_gate_unlock(&tx_gate, s.token)
+	}
+	s^ = {}
 }
 
 // Every append-capable transaction is a UoW (outbox_prepare enforces this).

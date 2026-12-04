@@ -9,9 +9,10 @@ import { claudeMcpAcceptance } from '../helpers/claudeMcpAcceptance.ts';
 import { remoteMcpBridge } from '../helpers/remoteMcpBridge.ts';
 
 const scope = 'mcp:chains mcp:tasks:read mcp:tasks:write mcp:agents:read mcp:agents:write mcp:instances:read mcp:instances:control mcp:memories:read mcp:memories:write mcp:projects:read mcp:projects:write mcp:issues:read mcp:issues:write mcp:artifacts:read mcp:artifacts:write';
-// The catalog the Hub embeds. The expanded grant omits only chain messaging.
+// The catalog the Hub embeds. The expanded grant omits chain messaging and the
+// apps tools (mcp:apps:read is not in this grant).
 const catalog: string[] = JSON.parse(fs.readFileSync(new URL('../../src/hub/transport/http/mcp_tools.json', import.meta.url), 'utf8')).map((tool: any) => tool.name);
-const expandedTools = catalog.filter(name => name !== 'chains.message').sort();
+const expandedTools = catalog.filter(name => name !== 'chains.message' && !name.startsWith('apps.')).sort();
 const legacyTools = ['chains.get', 'chains.list', 'events.wait'];
 const names = (reply: any) => reply.json.result.tools.map((tool: any) => tool.name).sort();
 const same = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
@@ -27,7 +28,7 @@ async function main() {
     const hosted = await h.grant(scope);
     const legacy = await h.grant('mcp:chains');
     const device = await h.grant(scope, 'device');
-    const tools = await h.rpc(hosted, 'tools/list'); check(same(names(tools), expandedTools), `expanded grant exposes the whole catalog except chains.message (${expandedTools.length} tools)`);
+    const tools = await h.rpc(hosted, 'tools/list'); check(same(names(tools), expandedTools), `expanded grant exposes the whole catalog except chains.message and apps.* (${expandedTools.length} tools)`);
     const oldTools = await h.rpc(legacy, 'tools/list'); check(same(names(oldTools), legacyTools), 'legacy grant still exposes only chain reads and events');
     const denied = await h.rpc(legacy, 'tools/call', { name: 'artifacts.list', arguments: {} }); check(denied.json.result?.isError && denied.json.result.content[0].text === 'scope_missing', 'legacy grant cannot read artifacts');
     const deviceTools = await h.rpc(device, 'tools/list'); check(same(names(deviceTools), expandedTools), 'device grant retains signed scope');

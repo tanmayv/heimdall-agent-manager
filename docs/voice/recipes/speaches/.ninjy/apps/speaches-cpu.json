@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "name": "Speaches (CPU)",
+  "volumes": {
+    "hf-cache-cpu": {}
+  },
+  "processes": {
+    "speaches": {
+      "role": "speech",
+      "run": "bash scripts/run-speaches cpu",
+      "port": "http",
+      "health": {"http": "/health"},
+      "restart": "on-failure",
+      "volumes": {"hf-cache-cpu": "SPEACHES_CACHE_DIR"}
+    }
+  },
+  "scripts": {
+    "pull-models": {
+      "role": "speech",
+      "run": "bash scripts/pull-models cpu",
+      "timeout": 1800,
+      "volumes": {"hf-cache-cpu": "SPEACHES_CACHE_DIR"}
+    },
+    "warmup": {
+      "role": "speech",
+      "run": "bash scripts/warmup cpu",
+      "timeout": 300,
+      "needs": ["speaches"]
+    }
+  }
+}

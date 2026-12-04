@@ -355,3 +355,67 @@ test_preview_response_head_feed_accepts_obs_text_reason :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_prefix(result, "HTTP/1.1 200 O\xffK\r\n"))
 	testing.expect(t, strings.contains(result, "Set-Cookie: s=x; Path=/api/v1/preview/ss_1/\r\n"))
 }
+
+// App hosts (frame_ancestors set) answer only `private` or `no-store` responses, so a CDN in front of the
+// Hub never stores an owner's or a secret link's page; previews keep what their server says.
+@(test)
+test_preview_filter_response_head_app_cache_control :: proc(t: ^testing.T) {
+	APP_ANCESTORS :: "'self' https://hub.example"
+	cases := []struct {
+		headers:  string,
+		expected: string,
+	}{
+		{"", "private"},
+		{"Cache-Control: public\r\n", "private"},
+		{"Cache-Control: public, max-age=3600, immutable\r\n", "private, max-age=3600, immutable"},
+		{"cache-control: Public,s-maxage=600\r\n", "private, s-maxage=600"},
+		{"Cache-Control: no-store\r\n", "no-store"},
+		{"Cache-Control: private\r\n", "private"},
+		{"Cache-Control: private, max-age=60\r\n", "private, max-age=60"},
+		{"Cache-Control: max-age=60, must-revalidate\r\n", "private, max-age=60, must-revalidate"},
+		{"Cache-Control: no-cache\r\n", "private, no-cache"},
+		{"Cache-Control: private=\"Set-Cookie, X-A\", max-age=60\r\n", "private, max-age=60"},
+		{"Cache-Control: no-cache=\"Set-Cookie, X-A\"\r\n", "private, no-cache=\"Set-Cookie, X-A\""},
+		{"Cache-Control: public\r\nCache-Control: no-store\r\n", "no-store"},
+		{"Cache-Control: max-age=60\r\nCache-Control: public\r\n", "private, max-age=60"},
+		{"Cache-Control:\r\n", "private"},
+	}
+	for c in cases {
+		for visitor in ([]bool{false, true}) {
+			head := strings.concatenate({"HTTP/1.1 200 OK\r\n", c.headers, "Content-Length: 0\r\n\r\n"})
+			defer delete(head)
+			actual := _preview_filter_response_head(head, "", 8080, true, APP_ANCESTORS, visitor)
+			defer delete(actual, runtime.heap_allocator())
+			want := strings.concatenate({"\r\nCache-Control: ", c.expected, "\r\n"}, context.temp_allocator)
+			testing.expectf(t, strings.contains(actual, want), "%q (visitor %v) gave %q", c.headers, visitor, actual)
+			testing.expectf(t, strings.count(actual, "ache-Control:") + strings.count(actual, "ache-control:") == 1, "one Cache-Control for %q: %q", c.headers, actual)
+		}
+	}
+	// An interim head stays as it is; the final head of the same response gets the rule.
+	interim := _preview_filter_response_head("HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n", "", 8080, false, APP_ANCESTORS)
+	defer delete(interim, runtime.heap_allocator())
+	testing.expect(t, !strings.contains(interim, "Cache-Control"))
+	pending: [dynamic]byte
+	defer delete(pending)
+	stream := "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\n\r\nbody"
+	out, complete, failed, status := _preview_response_head_feed_status(&pending, transmute([]byte)stream, "", 8080, true, APP_ANCESTORS)
+	defer delete(out, runtime.heap_allocator())
+	testing.expect(t, complete && !failed && status == 200)
+	testing.expect_value(t, strings.count(out, "Cache-Control:"), 1)
+	testing.expect(t, strings.contains(out, "HTTP/1.1 200 OK\r\nReferrer-Policy: same-origin\r\nCache-Control: private, max-age=60\r\n"))
+	testing.expect(t, strings.has_suffix(out, "\r\n\r\nbody"))
+}
+
+@(test)
+test_preview_filter_response_head_preview_cache_control_unchanged :: proc(t: ^testing.T) {
+	for headers in ([]string{"", "Cache-Control: public, max-age=3600\r\n", "Cache-Control: no-store\r\n", "Cache-Control: max-age=60\r\nCache-Control: public\r\n"}) {
+		head := strings.concatenate({"HTTP/1.1 200 OK\r\n", headers, "Content-Length: 0\r\n\r\n"})
+		defer delete(head)
+		for referrer in ([]bool{false, true}) {
+			actual := _preview_filter_response_head(head, PREVIEW_TEST_PREFIX, PREVIEW_TEST_PORT, referrer)
+			defer delete(actual, runtime.heap_allocator())
+			expected := head if !referrer else strings.concatenate({"HTTP/1.1 200 OK\r\n", headers, "Content-Length: 0\r\nReferrer-Policy: same-origin\r\n\r\n"}, context.temp_allocator)
+			testing.expect_value(t, actual, expected)
+		}
+	}
+}

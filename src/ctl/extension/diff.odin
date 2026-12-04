@@ -103,7 +103,7 @@ diff_render :: proc(old_name, new_name: string, hunks: []Diff_Hunk) -> (res: Dif
 			strings.write_byte(&b, '\n')
 		}
 	}
-	res.diff, res.truncated = contracts.ext_truncate_diff(strings.to_string(b))
+	res.diff, res.truncated = contracts.ext_truncate_diff(strings.to_string(b), context.allocator)
 	return res
 }
 

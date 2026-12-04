@@ -1,14 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { Alert, Button, ButtonLink, EmptyState, Icon, IconButton, Menu, Tab, Tabs, TabsList, Text } from '@ui';
+import { hasPendingDelivery } from '../../api/workDelivery';
+import { DeliveryFilter, DeliveryStatus } from '../workDelivery/DeliveryStatus';
 import type { TaskWire } from '../../api/taskWire';
-import type { TaskChainFleet } from '../../api/endpoints/taskChains';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { isVaultArmored } from '../../utils/vaultContent';
 import { buildRouteHash } from '../../utils/appLocation';
 import { VaultText } from '../vault/VaultText';
 import { BoardTicketCard, type TicketOpenFocus } from './BoardTicketCard';
-import { TicketFleetTable } from './TicketFleetTable';
 import { useTicketClock } from './useTicketClock';
 import type { TaskEditField } from './TaskEditModal';
 import { EMPTY_TASK_NAMES, type TaskNames } from './taskNames';
@@ -23,7 +23,6 @@ import {
   progressSegments,
   type BoardFilter,
   type FinishedOrder,
-  type FleetMachine,
 } from './ticketModel';
 
 /** Finished rows shown before "Show N more" (REQ-B6). */
@@ -37,14 +36,11 @@ export interface TicketBoardProps {
   summaryTasks?: TaskWire[];
   keys: Map<string, string>;
   names?: TaskNames;
-  machines: FleetMachine[];
-  chainFleets?: TaskChainFleet[];
   chainKind?: string;
   /** Replacement links found so far (gap G2): old task id → new task id. */
   replacedBy?: Record<string, string>;
   isMobile?: boolean;
   onOpenTicket: (taskId: string, focus?: TicketOpenFocus) => void;
-  onOpenAgent: (instanceId: string, name: string) => void;
   onEditTicket: (taskId: string, field: TaskEditField) => void;
   onNewTask?: () => void;
   onOpenStaffing?: () => void;
@@ -89,8 +85,8 @@ export function VaultLockedBanner({ debugId, editing = false }: { debugId: strin
 
 /**
  * The Tickets board in the aux pane (ticket board spec, REQ-B1..B7): a summary
- * header that leads with what needs you, the progress bar and filter, the fleet
- * table, then the ticket groups. Every value comes from cached queries patched by
+ * header that leads with what needs you, the progress bar and filter, then the
+ * ticket groups. Every value comes from cached queries patched by
  * WebSocket events; the only timer is the local clock for elapsed-time labels.
  */
 export const TicketBoard: React.FC<TicketBoardProps> = ({
@@ -99,12 +95,10 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
   summaryTasks = tasks,
   keys,
   names = EMPTY_TASK_NAMES,
-  machines,
   chainKind = '',
   replacedBy = {},
   isMobile = false,
   onOpenTicket,
-  onOpenAgent,
   onEditTicket,
   onNewTask,
   onOpenStaffing,
@@ -116,13 +110,15 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
 }) => {
   // Kept per chain: the board is keyed by chain, so this state is too.
   const [filter, setFilter] = useState<BoardFilter>('open');
+  const [pendingOnly, setPendingOnly] = useState(false);
+  const filteredTasks = useMemo(() => pendingOnly ? tasks.filter((task) => hasPendingDelivery(task.delivery_bucket)) : tasks, [tasks, pendingOnly]);
   const [order, setOrder] = useState<FinishedOrder>('newest');
   const [showAllFinished, setShowAllFinished] = useState(false);
   const now = useTicketClock();
   const vaultUnlocked = useSelector(selectIsVaultUnlocked);
 
-  const counts = useMemo(() => boardFilterCounts(tasks), [tasks]);
-  const groups = useMemo(() => groupTickets(tasks, filter, order), [tasks, filter, order]);
+  const counts = useMemo(() => boardFilterCounts(filteredTasks), [filteredTasks]);
+  const groups = useMemo(() => groupTickets(filteredTasks, filter, order), [filteredTasks, filter, order]);
   const progress = useMemo(() => progressCounts(summaryTasks), [summaryTasks]);
   const segments = progressSegments(progress);
   const caption = progressCaption(progress);
@@ -172,6 +168,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
           </div>
         </div>
         {isMobile && newTicket && <div>{newTicket}</div>}
+        {tasks.length > 0 && <div className="self-end"><DeliveryFilter checked={pendingOnly} onChange={setPendingOnly} /></div>}
         {publishError && (
           <Text role="caption" tone="danger" className="break-words">
             {publishError}
@@ -213,8 +210,6 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
 
       {masked && <VaultLockedBanner debugId="ticket-board-vault-locked" />}
 
-      <TicketFleetTable machines={machines} now={now} isMobile={isMobile} onOpenStaffing={onOpenStaffing} onOpenTicket={(id) => onOpenTicket(id)} onOpenAgent={onOpenAgent} />
-
       {workSlot}
       {hasWorkflowRuns && tasks.length > 0 && <Text role="overline" tone="faint">Tickets {tasks.length}</Text>}
 
@@ -235,7 +230,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
         )
       ) : groups.length === 0 ? (
         <Text role="caption" tone="faint" data-debug-id="ticket-board-filter-empty">
-          {filter === 'open' ? 'No open tickets. Everything here is finished.' : 'Nothing finished yet.'}
+          {pendingOnly ? 'No tickets with pending work in this view.' : filter === 'open' ? 'No open tickets. Everything here is finished.' : 'Nothing finished yet.'}
         </Text>
       ) : (
         <div className="flex flex-col gap-6">
@@ -312,22 +307,21 @@ function FinishedRow({ task, keyLabel, now, isMobile, onOpen }: { task: TaskWire
   const cancelled = String(task.state || '').toLowerCase().startsWith('cancel');
   const attempts = attemptInfo(task).no;
   return (
-    <button
-      type="button"
-      data-debug-id={`ticket-board-finished-row-${task.task_id}`}
-      aria-label={`${keyLabel} ${cancelled ? 'cancelled' : 'done'}`}
-      onClick={onOpen}
-      className="flex min-h-11 w-full min-w-0 items-center gap-3 px-3 py-2 text-left hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus"
-    >
-      <Icon name={cancelled ? 'close' : 'check'} size={14} className={`shrink-0 ${cancelled ? 'text-faint' : 'text-success'}`} />
-      <VaultText value={task.title} fallback="Untitled ticket" className="min-w-0 flex-1 truncate text-body-sm text-muted" />
-      {!isMobile && (
-        <span className="shrink-0 text-caption tabular-nums text-faint">
-          {attempts} attempt{attempts === 1 ? '' : 's'}
-        </span>
-      )}
-      <span className="w-16 shrink-0 text-right text-caption tabular-nums text-faint">{formatAgo(task.completed_at || task.updated_at || task.created_at, now)}</span>
-    </button>
+    <div className="flex min-w-0 items-center gap-1.5 pr-3 hover:bg-surface-raised">
+      <button
+        type="button"
+        data-debug-id={`ticket-board-finished-row-${task.task_id}`}
+        aria-label={`${keyLabel} ${cancelled ? 'cancelled' : 'done'}`}
+        onClick={onOpen}
+        className="flex min-h-11 min-w-0 flex-1 items-center gap-3 py-2 pl-3 text-left focus-visible:outline-none focus-visible:shadow-focus"
+      >
+        <Icon name={cancelled ? 'close' : 'check'} size={14} className={`shrink-0 ${cancelled ? 'text-faint' : 'text-success'}`} />
+        <VaultText value={task.title} fallback="Untitled ticket" className="min-w-0 flex-1 truncate text-body-sm text-muted" />
+        {!isMobile && <span className="shrink-0 text-caption tabular-nums text-faint">{attempts} attempt{attempts === 1 ? '' : 's'}</span>}
+        <span className="w-16 shrink-0 text-right text-caption tabular-nums text-faint">{formatAgo(task.completed_at || task.updated_at || task.created_at, now)}</span>
+      </button>
+      <DeliveryStatus status={task.delivery_bucket || 'no_work'} />
+    </div>
   );
 }
 

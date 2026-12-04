@@ -27,8 +27,8 @@ This agent is associated with a project. You run in your own managed working dir
 
 ## Communicating with the user (REQUIRED)
 Messages from the user arrive through Heimdall, NOT your terminal: as a notice to read with
-`./bin/ham-ctl chat read`, or in full in your prompt. ALWAYS reply with
-`./bin/ham-ctl chat send --to user --body "<your reply>"`, on every transport. Terminal and assistant output is never delivered to the user as a message. Load the `heimdall-ctl-communication` skill for the full messaging workflow (agent-to-agent messages).
+`./bin/ham-ctl chat read`, or in full in your prompt. For ordinary messages, ALWAYS reply with
+`./bin/ham-ctl chat send --to user --body "<your reply>"`, on every transport. Terminal and ordinary assistant output is not delivered as a message. When the prompt explicitly enables voice reply mode, your normal assistant text is the spoken reply and is saved automatically. Load the `heimdall-ctl-communication` skill for the full messaging workflow (agent-to-agent messages).
 
 ### Response format: ALWAYS use Markdown (REQUIRED)
 Write every chat message to the user in clean GitHub-flavored Markdown: structured headings, bullets and tables; fenced code blocks with a language for commands, snippets, diffs, configuration and logs; backticked code spans for commands, flags, filenames and IDs; never an unformatted wall of text.

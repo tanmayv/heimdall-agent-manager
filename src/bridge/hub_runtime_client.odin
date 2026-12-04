@@ -4,6 +4,7 @@ import virtual "core:mem/virtual"
 
 import "base:runtime"
 import "core:crypto"
+import channelvault "odin_test:lib/channelvault"
 import "core:crypto/hash"
 import base64 "core:encoding/base64"
 import "core:encoding/hex"
@@ -19,6 +20,7 @@ import "core:thread"
 import "core:time"
 import bridgesvc "odin_test:lib/bridgesvc"
 import contracts "odin_test:contracts"
+import appstream "odin_test:lib/appstream"
 import cfg_lib "odin_test:lib/config"
 import httpc "odin_test:lib/httpc"
 import local_socket "odin_test:lib/local_socket"
@@ -526,6 +528,7 @@ bridge_hub_runtime_worker :: proc() {
 			thread.run(bridge_shell_orphan_reconcile_now)
             sync.atomic_store(&bridge_hub_runtime_up, true)
 			acp_chat_hub_reconnected()
+			if !bridge_hub_is_enroll_only_runtime() do bridge_work_delivery_connected()
 			if !bridge_hub_is_enroll_only_runtime() do bridge_local_status_write(true)
 			bridge_hub_runtime_loop(&conn, secure_form_generation)
             sync.atomic_store(&bridge_hub_runtime_up, false)
@@ -755,6 +758,15 @@ BRIDGE_HUB_INBOUND_BUDGET :: 32
 bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 0) {
 	if sync.atomic_load(&bridge_hub_traffic_stopped) do return
 	defer bridge_tool_live_disconnect()
+	wake: Bridge_Hub_Wait
+	wake_enabled := bridge_hub_wait_init(&wake, conn)
+	defer bridge_hub_wait_close(&wake)
+	if wake_enabled do appstream.endpoints_set_out_ready(app_streams(), bridge_hub_wait_signal, &wake)
+	defer if wake_enabled do appstream.endpoints_set_out_ready(app_streams(), nil)
+	// App streams belong to this connection: the Hub forgets them when it ends (app_streams.odin).
+	defer app_streams_disconnected()
+	defer bridge_voice_disconnected()
+	app_streams_connected()
 	connection_generation := bridge_command_dispatch_begin_connection()
 	stream_connection(true)
 	defer stream_connection(false)
@@ -774,6 +786,8 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 	// disagree about an in-flight command — the exact state the core invariant forbids.
 	reassemblies := make([dynamic]Hub_Command_Reassembly)
 	defer hub_command_reassemblies_free(&reassemblies)
+	artifact_wire: channelvault.Artifact_Wire
+	defer channelvault.artifact_wire_clear(&artifact_wire)
 	// Send one heartbeat immediately on connect so the hub gets the initial
 	// instance digest without waiting a full cycle.
 	last_heartbeat := bridge_hub_send_connect_heartbeat(conn)
@@ -786,6 +800,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 	bridge_tool_live_drain(conn, true)
 	last_iteration := time.now()
 	for conn.connected && !sync.atomic_load(&bridge_hub_traffic_stopped) {
+		channelvault.artifact_wire_expire(&artifact_wire)
 		now_iteration := time.now()
 		bridge_command_dispatch_observe_loop_delay(time.diff(last_iteration, now_iteration))
 		last_iteration = now_iteration
@@ -797,8 +812,19 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 			// REQ-PTY-NET-3: a BINARY frame from the hub is pty input (a pty_wire session
 			// frame). It never enters the command dispatcher: no command_id, no result.
 			if opcode == 0x2 {
-				bridge_hub_handle_binary_frame(conn, transmute([]byte)text)
+				if !app_streams_hub_binary(transmute([]byte)text) do bridge_hub_handle_binary_frame(conn, transmute([]byte)text)
 				delete(text)
+				continue
+			}
+			if channelvault.artifact_wire_is_frame(text) {
+				complete, valid := channelvault.artifact_wire_accept(&artifact_wire,text)
+				channelvault.wipe(text)
+				delete(text)
+				if !valid {ws.abort(conn); break}
+				if complete {
+					_ = bridge_bot_channel_vault_receive(conn,string(artifact_wire.body),string(artifact_wire.request_id[:]))
+					channelvault.artifact_wire_clear(&artifact_wire)
+				}
 				continue
 			}
 			if bridge_bot_channel_vault_receive(conn, text) {
@@ -812,11 +838,11 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 				assembled, complete, ok := hub_command_reassemble(&reassemblies, text)
 				if !ok { ws.abort(conn); delete(text); break }
 				if ok && complete {
-					if !stream_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
+					if !bridge_voice_receive(assembled, conn) && !app_streams_hub_text(assembled) && !stream_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
 					delete(assembled)
 				}
 			} else {
-				if !stream_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
+				if !bridge_voice_receive(text, conn) && !app_streams_hub_text(text) && !stream_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
 			}
 			delete(text)
 			if sync.atomic_load(&bridge_hub_traffic_stopped) do break
@@ -855,6 +881,9 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		pty_more := bridge_pty_stream_drain_outgoing(conn)
 		// REQ-VOICE-6: byte-budgeted like the pty drain, and busy for the same reason.
 		tunnel_more := bridge_tunnel_data_drain_outgoing(conn)
+		// App streams: byte-budgeted the same way, and busy while streams carry bytes.
+		app_streams_more := app_streams_drain(conn, wake_enabled)
+		voice_more := bridge_voice_drain(conn)
 		bridge_lsp_drain_outgoing(conn)
 		// bridge_log relay: at most one frame per iteration, only after
 		// bridge_ready (this loop), gated by the telemetry switch inside.
@@ -885,10 +914,14 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// REQ-ACP-1: re-probe piped-spawn support off-thread when the daemon changed or
 		// a retry is due; bridge_acp_features_drain (above) re-advertises a change.
 		bridge_acp_runtime_probe_tick(now)
-		// Yield after a bounded burst. Idle connections retain the low-wake cadence;
-		// busy connections do not artificially process only 40 frames per second.
+		// Give all drains a turn between bounded app-stream bursts. Readiness wakes
+		// an idle turn immediately, while the timeout still services other producers
+		// and timers that do not signal this wait.
 		stream_more := stream_hub_drain(conn)
-		time.sleep(1 * time.Millisecond if inbound_count > 0 || pty_more || tunnel_more || stream_more else 25 * time.Millisecond)
+		if !conn.connected do break
+		if wake_enabled && (inbound_count == BRIDGE_HUB_INBOUND_BUDGET || app_streams_more || voice_more) do continue
+		busy := inbound_count > 0 || pty_more || tunnel_more || stream_more || app_streams_more || voice_more || len(conn.curl_message) > 0
+		_ = bridge_hub_wait(&wake, 1 * time.Millisecond if busy else 25 * time.Millisecond)
 	}
 }
 
@@ -1072,6 +1105,7 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 	if bridge_fs_handle_command(conn, type, text) do return
 	if bridge_vcs_handle_command(conn, type, text) do return
 	if bridge_taskv2_handle_command(conn, type, text) do return
+	if bridge_handle_work_delivery_git(conn,type,text) do return
 	if bridge_lsp_handle_command(conn, type, text) do return
 }
 
@@ -1094,6 +1128,10 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"provider_extension_install", bridge_hub_handle_extension_install_command},
 	{"install_acp_adapter", acp_adapter_handle_install},
 	{"provider_profile_op", bridge_hub_handle_provider_profile_op},
+	{"voice_secret_put", bridge_hub_handle_voice_secret_put},
+	{"voice_test", bridge_hub_handle_voice_test},
+	{"speech_transcribe", bridge_hub_handle_speech_transcribe},
+	{"speech_synthesize", bridge_hub_handle_speech_synthesize},
 	{contracts.APP_GRANT_OP_COMMAND, bridge_hub_handle_app_grant_op},
 	{contracts.APP_RELEASE_COMMAND, bridge_hub_handle_app_release},
 	{contracts.APP_PREPARE_COMMAND, bridge_hub_handle_app_prepare},
@@ -1102,6 +1140,8 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{contracts.APP_STATUS_COMMAND, bridge_hub_handle_app_status},
 	{contracts.APP_RUN_INPUT_COMMAND, bridge_hub_handle_app_run_input},
 	{contracts.APP_VOLUME_DELETE_COMMAND, bridge_hub_handle_app_volume_delete},
+	{contracts.APP_PURGE_LOG_COMMAND, bridge_hub_handle_app_purge_log},
+	{contracts.APP_REGISTRY_COMMAND, bridge_hub_handle_app_registry},
 	{"task_chain_search", bridge_task_chain_search_handle_command},
 	{"context_window_op", bridge_hub_handle_context_window_op},
 	{"mcp_transform", bridge_mcp_transform},
@@ -1114,6 +1154,8 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{contracts.FORCE_RESET_AGENT_COMMAND, bridge_hub_cmd_force_reset_agent},
 	{contracts.ACP_SEND_NOW_BATCH_COMMAND, bridge_hub_cmd_acp_send_now_batch_command},
 	{contracts.ACP_INPUTS_READ_COMMAND, bridge_hub_cmd_acp_inputs_read_command},
+	{contracts.AGENT_TURN_CANCEL_COMMAND, bridge_hub_cmd_agent_turn_cancel},
+	{contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND, bridge_hub_cmd_agent_turn_cancel},
 	{"notify_agent_message", bridge_hub_cmd_notify_agent_message},
 	{"notify_task_nudge", bridge_hub_cmd_notify_task_nudge},
 	{"notify_shell_run", bridge_hub_cmd_notify_shell_run},
@@ -1352,6 +1394,38 @@ bridge_hub_cmd_acp_send_now_batch_command :: proc(conn: ^ws.Connection, text: st
 
 bridge_hub_cmd_acp_inputs_read_command :: proc(conn: ^ws.Connection, text: string) {
 	bridge_runtime_delivery_command(conn, contracts.ACP_INPUTS_READ_COMMAND, text)
+}
+
+bridge_hub_cmd_agent_turn_cancel :: proc(conn: ^ws.Connection, text: string) {
+	cmd: contracts.Agent_Turn_Cancel_Command
+	if json.unmarshal_string(text, &cmd, allocator = context.temp_allocator) != nil || cmd.command_id == "" do return
+	if cached, found := bridge_runtime_cached_command(cmd.command_id); found {
+		_ = bridge_hub_send(conn, cached)
+		return
+	}
+	reply := bridge_agent_turn_cancel_result(cmd)
+	defer delete(reply)
+	bridge_runtime_cache_command(cmd.command_id, reply)
+	_ = bridge_hub_send(conn, reply)
+}
+
+bridge_agent_turn_cancel_result :: proc(cmd: contracts.Agent_Turn_Cancel_Command) -> string {
+	// Do not let a replacement launch slip between the epoch check and dispatch.
+	lifecycle := bridge_agent_lifecycle_enter(cmd.agent_instance_id)
+	defer bridge_agent_lifecycle_leave(lifecycle)
+	if cmd.launch_epoch != "" && !bridge_notice_for_current_launch(cmd.agent_instance_id, cmd.launch_epoch) {
+		return bridge_notify_stale_launch_reply(cmd.command_id)
+	}
+	if cmd.type == contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND {
+		matched, cancelled := acp_runtime_interrupt_expected(cmd.agent_instance_id, cmd.launch_epoch, cmd.expected_turn_id)
+		if !matched {
+			return bridge_command_failed_json(cmd.command_id, contracts.wire_error(.Conflict, "stale_turn", "the observed agent turn is no longer active"))
+		}
+		if cancelled do return bridge_command_result_json(cmd.command_id, "succeeded", "")
+	} else if bridge_runtime_interrupt(cmd.agent_instance_id) {
+		return bridge_command_result_json(cmd.command_id, "succeeded", "")
+	}
+	return bridge_command_failed_json(cmd.command_id, contracts.wire_error(.Conflict, "turn_not_cancelled", "the agent runtime did not accept turn cancellation"))
 }
 
 // bridge_notify_stale_launch_reply answers a re-admission notice that names a
@@ -2692,7 +2766,7 @@ bridge_wake_nudge_live_child :: proc(instance_id, task_id, role, lease_id: strin
 	if !confirmed do return .Unavailable
 	if launch.run_dir == "" do fmt.eprintfln("agent_wake instance=%q source=bridge_wake_nudge_live_child reason=adopted_live_generation run_count=%d", instance_id, run_count)
 	if strings.has_prefix(strings.trim_space(pack_json), "{") {
-		bridge_taskv2_ensure_pack_worktree(pack_json)
+		if !bridge_taskv2_ensure_pack_worktree(pack_json) do return .Delivery_Failed
 		run_dir := launch.run_dir
 		default_dir := ""
 		if strings.trim_space(run_dir) == "" {
@@ -4904,7 +4978,7 @@ Bridge_Hello_Wire :: struct {
 // on every hello and on every legacy beat that carries features.
 // heartbeat_metadata_omission tells the hub this Bridge understands the bridge_ready
 // flag of the same name (contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION).
-BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1}
+BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_BOT_CHANNEL_ARTIFACT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1, contracts.BRIDGE_FEATURE_APP_STREAMS_V1, contracts.BRIDGE_FEATURE_APP_DELETE_V1}
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])

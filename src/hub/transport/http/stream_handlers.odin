@@ -13,6 +13,7 @@ import iface "odin_test:hub/repository/iface"
 import project "odin_test:hub/service/project"
 import stream "odin_test:hub/service/stream"
 import ws "odin_test:lib/ws"
+import budget "odin_test:lib/budget"
 
 STREAM_API_PATH :: "/api/v1/streams"
 
@@ -358,6 +359,11 @@ stream_view_handler :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) {
 	}
 	defer stream_view_leave(h, auth.user_id, id, serial)
 	if !write_user_ws_upgrade_response(socket, user_ws_accept_key(key)) do return
+	// Budget admission (Q0 4): ws.connect and ws.stream_view (per owner, across streams;
+	// the per-stream viewer limit above stays).
+	view_lease, admitted := ws_admit(.Stream_View, auth.user_id, socket)
+	if !admitted do return
+	defer budget.release(&view_lease)
 	// The HTTP request arena cannot reclaim individual frames while the upgrade lives.
 	context.allocator = runtime.heap_allocator()
 	reader := bridge_ws_reader_make(socket)

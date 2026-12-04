@@ -1,3 +1,4 @@
+import { publishAssistantOutput, publishInputDeliveries } from '../services/voice/assistantObservation';
 import { agentOutputPayloadFromEvent, agentOutputSegmentReceived, agentReplyReceived } from '../store/agentOutputSlice';
 import { secureFormChanged, secureFormEventDetail } from '../utils/secureFormCrypto';
 import { announceTaskChainCreated } from './taskChainCreationEvents';
@@ -21,7 +22,7 @@ import {
 import { patchMemoryCachesFromWs } from './endpoints/memory';
 import { bridgeSupportApi } from './endpoints/bridgeSupport';
 import { AGENT_BLOCKERS_CHANGE } from '../components/extension/blockersModel';
-import { upsertTaskInList, upsertTaskLogEvent } from './taskCache';
+import { upsertTaskLogEvent } from './taskCache';
 import { attentionEventReceived } from '../store/attentionSlice';
 import { announcePaneVaultLocked } from '../utils/vaultLockedError';
 import { runMcpWorker } from '../services/mcpWorker';
@@ -33,6 +34,9 @@ import { taskEventReceived } from '../store/taskSlice';
 import { shellSessionEventReceived } from '../store/shellSlice';
 import { agentActionReceived } from '../store/agentActivitySlice';
 import { fireNotificationForWsEvent } from '../services/notificationService';
+import { uiSoundArrivals } from '../services/uiSounds/arrivals';
+import { playUiSoundArrival } from '../services/uiSounds/tabs';
+import { selectNotificationsState } from '../store/notificationsSlice';
 import { upsertChainTitle, upsertConversationTitle } from '../store/searchTitleSlice';
 import { isVaultArmored, decryptVaultText, getActiveVaultKey } from '../utils/vaultContent';
 import { handleVaultDirectoryEvent } from '../services/deviceVaultEvents';
@@ -50,50 +54,6 @@ import { requestChainTokenUsageRefresh } from './chainTokenUsageRefresh';
 type WsCtx = {
   focusedChainId?: string;
 };
-
-// TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-function normalizeTask(task: any) {
-  // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-  const result: any = {
-    id: task.task_id,
-    taskId: task.task_id,
-    chainId: task.chain_id || '',
-    title: task.title || '',
-    priority: task.priority || 'normal',
-    // Tickets carry canonical state. Preserve it when merging into a normalized
-    // detail task, or an old state wins over this event's legacy status.
-    ...(task.state ? { state: String(task.state) } : {}),
-    status: task.status || task.state || 'pending',
-    assigneeAgentInstanceId: task.assignee_agent_instance_id || '',
-    reviewerAgentInstanceId: task.reviewer_agent_instance_id || '',
-    coordinatorAgentInstanceId: task.coordinator_agent_instance_id || '',
-    dependsOn: task.depends_on || '',
-    createdBy: task.created_by || '',
-    createdAtUnixMs: Number(task.created_at_unix_ms || 0),
-    updatedAtUnixMs: Number(task.updated_at_unix_ms || 0),
-    notActionableReason: task.not_actionable_reason || '',
-    // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    votes: (task.votes || []).map((vote: any) => ({
-      reviewerAgentInstanceId: vote.reviewer_agent_instance_id,
-      approved: Boolean(vote.approved),
-      comment: vote.comment || '',
-    })),
-    // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    participants: (task.participants || []).map((participant: any) => ({
-      agentInstanceId: participant.agent_instance_id,
-      role: participant.role,
-    })),
-    unresolvedCommentCount: Number(task.unresolved_comment_count || 0),
-    commentIds: task.comment_ids || [],
-  };
-  if (task.description !== undefined) {
-    result.description = task.description;
-  }
-  if (task.acceptance_criteria !== undefined) {
-    result.acceptanceCriteria = task.acceptance_criteria;
-  }
-  return result;
-}
 
 // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
 function normalizeTaskLogEvent(event: any) {
@@ -226,91 +186,6 @@ function applyChatMessageToCaches(dispatch: any, message: ChatMessage, rawMessag
   }
 }
 
-type InFlightTaskEntry = {
-  inFlight: boolean;
-  pending: boolean;
-};
-
-const inFlightTasks = new Map<string, InFlightTaskEntry>();
-
-// Directly patches a task into RTK Query caches (fetchTask, fetchChainTaskDetail,
-// fetchTaskChainDetail, and fetchChainTasks) so the sidebar task chain overview and
-// thread page progress update in real time without a manual page refresh.
-export function patchTaskInChainCaches(dispatch: any, normalizedTask: any, explicitChainId?: string) {
-  if (!normalizedTask?.taskId && !normalizedTask?.id) return;
-  const taskId = String(normalizedTask.taskId || normalizedTask.id);
-  const chainId = String(explicitChainId || normalizedTask.chainId || '');
-
-  // 1. Update fetchTask query
-  dispatch(tasksApi.util.upsertQueryData('fetchTask', { taskId }, { task: normalizedTask }));
-
-  if (chainId) {
-    // 2. Update fetchChainTaskDetail query (used when task detail/description is expanded)
-    dispatch(tasksApi.util.upsertQueryData('fetchChainTaskDetail', { chainId, taskId }, { task: normalizedTask }));
-
-    // 3. Patch fetchTaskChainDetail query (used by TaskChainOverview in the sidebar and thread page)
-    dispatch(tasksApi.util.updateQueryData('fetchTaskChainDetail', { chainId }, (draft: any) => {
-      if (!draft?.chain) return;
-      const list = draft.chain.tasks || (draft.chain.tasks = []);
-      const idx = list.findIndex((t: any) => String(t.taskId || t.id) === taskId);
-      if (idx >= 0) {
-        list[idx] = { ...list[idx], ...normalizedTask };
-      } else {
-        list.push(normalizedTask);
-      }
-    }));
-
-    // 4. Patch fetchChainTasks query
-    dispatch(tasksApi.util.updateQueryData('fetchChainTasks', { chainId }, (draft: any) => {
-      if (!draft) return;
-      upsertTaskInList(draft.tasks || (draft.tasks = []), normalizedTask);
-    }));
-  }
-}
-
-// Auto-loads the single corresponding task from the server with in-flight deduplication
-// and coalescing. If multiple WS events arrive for the same task in rapid succession,
-// exactly one request is in-flight at a time, followed by at most one pending re-fetch.
-export function autoLoadTaskFromWs(dispatch: any, chainId: string, taskId: string): void {
-  if (!taskId) return;
-  const key = `${chainId || ''}:${taskId}`;
-  const existing = inFlightTasks.get(key);
-  if (existing?.inFlight) {
-    existing.pending = true;
-    return;
-  }
-  inFlightTasks.set(key, { inFlight: true, pending: false });
-
-  const executeFetch = () => {
-    const fetchAction = chainId
-      ? tasksApi.endpoints.fetchChainTaskDetail.initiate({ chainId, taskId }, { subscribe: false, forceRefetch: true })
-      : tasksApi.endpoints.fetchTask.initiate({ taskId }, { subscribe: false, forceRefetch: true });
-
-    dispatch(fetchAction)
-      .unwrap()
-      .then((data: any) => {
-        const rawTask = data?.task;
-        if (!rawTask) return;
-        const normalized = rawTask.taskId ? rawTask : normalizeTask(rawTask);
-        patchTaskInChainCaches(dispatch, normalized, chainId);
-      })
-      .catch((_err: any) => {
-        /* silent catch: network failure or task was deleted */
-      })
-      .finally(() => {
-        const entry = inFlightTasks.get(key);
-        if (entry?.pending) {
-          entry.pending = false;
-          executeFetch();
-        } else {
-          inFlightTasks.delete(key);
-        }
-      });
-  };
-
-  executeFetch();
-}
-
 // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
 function handleTaskEvent(dispatch: any, payload: any) {
   dispatch(taskEventReceived(payload));
@@ -335,18 +210,13 @@ function handleTaskEvent(dispatch: any, payload: any) {
   const chainId = String(payload.chain_id || payload.chain?.chain_id || payload.task?.chain_id || '');
   dispatch(wsRefreshRequested(`task_event:${chainId || taskId || 'unknown'}`));
 
-  if (payload.task && taskId) {
-    patchTaskInChainCaches(dispatch, normalizeTask(payload.task), chainId);
-  } else if (taskId) {
-    autoLoadTaskFromWs(dispatch, chainId, taskId);
-  }
-
-  // Chain-level list count invalidation only. Do NOT invalidate { type: 'Chain', id: chainId }
-  // or { type: 'ChainTasks', id: chainId } to prevent reloading all tasks in the chain.
-  queueInvalidation(dispatch, [{ type: 'ChainList', id: 'ALL' }]);
-  if (taskId) {
-    dispatch(heimdallApi.util.invalidateTags([{ type: 'TaskLog', id: taskId }]));
-  }
+  // A task can change readiness for its dependents. Refresh the mounted lean
+  // list and only the changed detail if subscribed. Never open a task from WS.
+  queueInvalidation(dispatch, [
+    { type: 'ChainList', id: 'ALL' },
+    ...(chainId ? [{ type: 'ChainTasks' as const, id: chainId }] : []),
+    ...(taskId ? [{ type: 'Task' as const, id: taskId }, { type: 'TaskLog' as const, id: taskId }] : []),
+  ]);
 
   if (taskId) {
     const eventRecord = normalizeTaskLogEvent(payload);
@@ -608,7 +478,10 @@ function applyLegacyStatusPatch(dispatch: any, payload: any, agentId: string): v
 // Query cache entry, never a refetch, never stored.
 function handleAgentOutputEvent(dispatch: any, payload: any) {
   const segment = agentOutputPayloadFromEvent(payload);
-  if (segment) dispatch(agentOutputSegmentReceived(segment));
+  if (segment) {
+    publishAssistantOutput(payload);
+    dispatch(agentOutputSegmentReceived(segment));
+  }
 }
 
 // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
@@ -647,6 +520,7 @@ function handleChatEvent(dispatch: any, payload: any, ctx: WsCtx) {
   // changed. Only the conversation's newest page and its Send now state refetch; no new
   // message exists, so the sidebar, options and chain views stay as they are.
   if (conversationId && payload.event === 'messages_delivery') {
+    publishInputDeliveries(conversationId, payload.message_ids);
     queueInvalidation(dispatch, [{ type: 'Chat', id: conversationId }, { type: 'SendNow', id: conversationId }]);
     return;
   }
@@ -976,7 +850,7 @@ function handleInstanceChanged(dispatch: any, payload: any, ctx: WsCtx, instance
       }
     }
     const member = summary?.chain_id
-      ? tasksApi.endpoints.fetchTaskChainDetail.select({ chainId: summary.chain_id })(state).data?.chain?.members
+      ? tasksApi.endpoints.fetchTaskChainSummary.select({ chainId: summary.chain_id })(state).data?.chain?.members
         ?.find((row: any) => (row.agentInstanceId || row.agent_instance_id) === instanceId)
       : undefined;
     previousRuntime = previousInstance?.runtime_status ?? member?.runtimeStatus ?? member?.runtime_status;
@@ -1081,11 +955,6 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
           : [{ type: 'Task', id: taskId }]);
         return;
       }
-      // Auto-load the specific updated task with in-flight deduplication and patch caches:
-      if (taskId) {
-        autoLoadTaskFromWs(dispatch, chainId, taskId);
-      }
-
       // Granular tag invalidation: invalidate Task, TaskLog, TaskComments for taskId,
       // ChainList ('ALL') for chain-level task count rollups, and PINNED_LIST + GROUPED_LIST
       // so sidebar chain attention badges and rollups clear dynamically without full refresh.
@@ -1094,8 +963,8 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
         { type: 'Chain', id: 'PINNED_LIST' },
         { type: 'Chain', id: 'GROUPED_LIST' },
       ];
-      // Workflow run views show their tasks' states.
-      if (chainId) tags.push({ type: 'WorkflowRuns', id: chainId });
+      // Dependents can change readiness without appearing in this event.
+      if (chainId) tags.push({ type: 'ChainTasks', id: chainId }, { type: 'WorkflowRuns', id: chainId });
       if (taskId) {
         tags.push({ type: 'Task', id: taskId });
         tags.push({ type: 'TaskLog', id: taskId });
@@ -1108,27 +977,23 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
       return;
     }
     case 'task_chain': {
-      if (payload.change === 'created') {
+      const chainChange = String(payload.change || '');
+      if (chainChange === 'created') {
         announceTaskChainCreated(chainId);
         // A chain an agent created for the user (e.g. via ham-ctl) reaches the app only here.
         analytics.trackOnce('first_chain_created', {});
       }
-      // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-      const tags: any[] = [
-        { type: 'ChainList', id: 'ALL' },
-      ];
+      const edgeChanged = chainChange === 'work_dependency_added' || chainChange === 'work_dependency_removed';
+      const tags: any[] = [{ type: 'ChainList', id: 'ALL' }];
       if (chainId) {
-        tags.push(
-          { type: 'Chain', id: chainId },
-          { type: 'ChainTasks', id: chainId },
-        );
+        tags.push({ type: 'Chain', id: chainId }, { type: 'ChainTasks', id: chainId });
+        // Work-edge events name only the chain. Refetch its open ticket
+        // details without fetching any unopened ticket or unrelated chain.
+        if (edgeChanged) tags.push({ type: 'ChainTaskDetail', id: chainId });
       }
-      // Queued with the workflow tags below so one chain change refetches each mounted
-      // chain/run view once (the run list is also tagged Chain:<id>).
-      queueInvalidation(dispatch, tags);
       // Chain membership/coordinator/title feed the live tree; workflow_* changes carry
       // workflow_run_id and reach the run views.
-      const chainChange = String(payload.change || '');
+      queueInvalidation(dispatch, tags);
       if (!/^(summary_updated|work_|proposal_|workflow_)/.test(chainChange)) {
         queueInvalidation(dispatch, [{ type: 'AgentsLive', id: 'ALL' }]);
       }
@@ -1307,6 +1172,11 @@ export function handleUserWsEvent(dispatch: any, payload: any, ctx: WsCtx = {}) 
     dispatch((_dispatch: any, getState: any) => {
       try {
         fireNotificationForWsEvent(getState, payload);
+        const arrivals = uiSoundArrivals(payload);
+        if (arrivals.length) {
+          const prefs = selectNotificationsState(getState()).sounds;
+          for (const arrival of arrivals) void playUiSoundArrival(arrival, prefs);
+        }
       } catch (_err) {
         /* notifications must never break cache invalidation */
       }

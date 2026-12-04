@@ -77,6 +77,9 @@ let
       }).overrideAttrs (old: {
         inherit (pin.curl) version;
         src = pinnedSrc "curl";
+        # Drop both backports from the shared pin at curl 8.24.0.
+        # e84f95a601 adds test2622, context for e234f37897 in tests/data/Makefile.am.
+        patches = (old.patches or []) ++ map (patch: ./. + "/${patch}") (pin.curl.patches or []);
         # nixpkgs adds --with-ca-fallback for OpenSSL; nothing may point at the
         # build machine's (or the store's) CA locations.
         configureFlags =

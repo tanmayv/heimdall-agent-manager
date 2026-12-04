@@ -59,6 +59,8 @@ export interface TaskReviewWire {
 }
 
 export interface TaskWire {
+  delivery_bucket?: import('./workDelivery').DeliveryBucket;
+
   requirements?: {
     revision: number;
     submitted_revision: number;
@@ -83,6 +85,8 @@ export interface TaskWire {
   brief: TaskBriefWire | null;
   blocked_on: TaskBlockedOnWire | null;
   requires_user_approval: boolean;
+  /** Lean projection used to classify the user review gate without review rows. */
+  user_approved?: boolean;
   ready_since: string;
   workflow_run_id?: string;
   workflow_execution_no?: number;
@@ -122,3 +126,19 @@ export interface BriefIncompleteDetails {
   code: 'brief_incomplete';
   tasks: Array<{ task_id: string; missing: string[] }>;
 }
+
+
+// GET /task-chains/{id}/tasks?view=summary. Current claims only, not leases or
+// review history. The opened task loads those independently.
+export interface TaskListSummaryWire extends Pick<TaskWire,
+  'task_id' | 'chain_id' | 'title' | 'state' | 'priority' | 'publish_state' | 'kind' | 'depends_on' |
+  'blocked' | 'unblocks_dependents' | 'requires_user_approval' | 'user_approved' | 'attempt_no' |
+  'workflow_run_id' | 'workflow_execution_no' | 'stage_key' | 'stage_index' | 'bridge_id' | 'ready_since' | 'created_at' | 'updated_at' | 'completed_at' | 'blocked_on'> {
+  assignee: string;
+  reviewers: string[];
+  worker: TaskClaimSummaryWire | null;
+  review_claims: TaskClaimSummaryWire[];
+  comment_count: number;
+  max_attempts: number;
+}
+type TaskClaimSummaryWire = Pick<TaskLeaseWire, 'holder_instance_id' | 'bridge_id' | 'phase' | 'kind' | 'granted_at' | 'confirmed_at'>;

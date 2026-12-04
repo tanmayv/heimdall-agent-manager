@@ -14,10 +14,8 @@ import project_service "odin_test:hub/service/project"
 // Bridge credentials resolve only their own target; no user session is needed.
 bridge_auto_update_catalog_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	auth, ok, err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !ok do return respond_error(err, req.request_id)
+	auth, ok, refusal := require_bridge_bearer(h, req)
+	if !ok do return refusal
 	bridge, found, lookup_err := iface.bridge_get_bridge(h.bridges.repo, auth.bridge_id)
 	if lookup_err.code != .None do return respond_error(lookup_err, req.request_id)
 	if !found do return respond_error(domain.domain_error(.Not_Found, "bridge is not registered"), req.request_id)

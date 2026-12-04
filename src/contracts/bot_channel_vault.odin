@@ -15,6 +15,17 @@ BOT_CHANNEL_VAULT_MAX_FRAME :: 40_000
 // Oversized questions remain in the signed-in web form.
 BOT_CHANNEL_QUESTION_MAX_BYTES :: 28_000
 BOT_CHANNEL_VAULT_MAX_AGE_MS :: 5_000
+BRIDGE_FEATURE_BOT_CHANNEL_ARTIFACT_V1 :: "bot_channel_artifact_v1"
+BOT_CHANNEL_ARTIFACT_OPERATION :: "seal_media_artifact"
+BOT_CHANNEL_ARTIFACT_MAX_AGE_MS :: 30_000
+// One ordinary vault:v2 artifact. The large response carries its existing
+// base64 armor directly, without wrapping it in another base64 string.
+BOT_CHANNEL_ARTIFACT_MAX_TOKEN :: ((ARTIFACT_MAX_CONTENT_BYTES + 28 + 2) / 3) * 4 + 128
+BOT_CHANNEL_ARTIFACT_MAX_WIRE :: BOT_CHANNEL_ARTIFACT_MAX_TOKEN + 4096
+
+bot_channel_vault_max_age :: proc(operation: string) -> i64 {
+	return BOT_CHANNEL_ARTIFACT_MAX_AGE_MS if operation == BOT_CHANNEL_ARTIFACT_OPERATION else BOT_CHANNEL_VAULT_MAX_AGE_MS
+}
 
 // Body is padded standard base64. Seal accepts UTF-8 and seal_media accepts
 // bounded provider bytes. Both return ordinary vault tokens. Open requires
@@ -31,10 +42,11 @@ Bot_Channel_Vault_Request :: struct {
 }
 
 bot_channel_vault_seals :: proc(operation: string) -> bool {
-	return operation=="seal" || operation=="seal_media"
+	return operation=="seal" || operation=="seal_media" || operation==BOT_CHANNEL_ARTIFACT_OPERATION
 }
 
 bot_channel_vault_request_limit :: proc(operation: string) -> int {
+	if operation==BOT_CHANNEL_ARTIFACT_OPERATION do return ARTIFACT_MAX_CONTENT_BYTES
 	if bot_channel_vault_seals(operation) do return BOT_CHANNEL_VAULT_MAX_PLAINTEXT
 	switch operation {
 	case "open": return BOT_CHANNEL_VAULT_MAX_TOKEN
@@ -44,6 +56,7 @@ bot_channel_vault_request_limit :: proc(operation: string) -> int {
 }
 
 bot_channel_vault_result_limit :: proc(operation: string) -> int {
+	if operation==BOT_CHANNEL_ARTIFACT_OPERATION do return BOT_CHANNEL_ARTIFACT_MAX_TOKEN
 	if bot_channel_vault_seals(operation) do return BOT_CHANNEL_VAULT_MAX_TOKEN
 	if operation=="open" do return BOT_CHANNEL_VAULT_MAX_PLAINTEXT
 	if operation=="open_question" do return BOT_CHANNEL_QUESTION_MAX_BYTES

@@ -1,5 +1,7 @@
 package contracts
 
+import "core:strings"
+
 ACP_ASSISTANT_MAX_BYTES :: 1024 * 1024
 ACP_CHAT_ACK_MAX_IDS :: 100
 
@@ -56,6 +58,34 @@ ACP_Input_State_Report :: struct {
 // (cmd_sn_<batch>_a<n>) so a cached failure never blocks an explicit retry.
 ACP_SEND_NOW_BATCH_COMMAND :: "acp_send_now_batch"
 ACP_INPUTS_READ_COMMAND :: "acp_inputs_read"
+AGENT_TURN_CANCEL_COMMAND :: "agent_turn_cancel"
+// A distinct command tag makes an unupgraded bridge refuse the request
+// instead of silently interpreting it as an unfenced interrupt.
+AGENT_TURN_CANCEL_EXPECTED_COMMAND :: "agent_turn_cancel_expected"
+Agent_Turn_Cancel_Input :: struct { reason, expected_launch_epoch, expected_turn_id: string }
+Agent_Turn_Cancel_Command :: struct {
+    type, command_id, agent_instance_id, launch_epoch, reason: string,
+    expected_turn_id: string `json:",omitempty"`,
+}
+
+// Voice metadata belongs to ordinary text messages, never a message type.
+// heard_until is either vault-sealed text or a nonnegative character offset.
+VOICE_HEARD_TEXT_MAX_BYTES :: 4096
+CHAT_VOICE_SOURCE_CALL :: "call"
+CHAT_VOICE_SOURCE_TYPED :: "typed"
+CHAT_VOICE_SOURCE_NOTE :: "voice_note"
+chat_voice_input_source :: proc(source: string) -> bool {
+    return source == CHAT_VOICE_SOURCE_CALL || source == CHAT_VOICE_SOURCE_TYPED || source == CHAT_VOICE_SOURCE_NOTE
+}
+
+Chat_Voice_Reply_Metadata :: struct { reply, interrupted: bool }
+
+// Bridge-generated stable chat IDs use the stream's first segment identity.
+chat_stable_reply_id :: proc(id: string) -> bool {
+    if len(id) != 20 || !strings.has_prefix(id, "msg_") do return false
+    for ch in id[4:] do if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') do return false
+    return true
+}
 ACP_Send_Now_Batch_Command :: struct {
     type, command_id, bridge_id, agent_instance_id, launch_epoch, batch_id: string,
     attempt: i64,

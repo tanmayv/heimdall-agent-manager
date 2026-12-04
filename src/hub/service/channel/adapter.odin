@@ -157,6 +157,7 @@ Outbound_Media :: struct {
 	mime:    string, // base MIME type
 	bytes:   []byte,
 	caption: string, // "" = none; non-empty only when the rule has caption = true
+	duration_s: int, // Optional provider duration for voice notes.
 }
 
 Fetched_Media :: struct {

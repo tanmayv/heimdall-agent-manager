@@ -2,6 +2,8 @@ package sqlite
 
 import "base:runtime"
 import "core:c"
+import "core:fmt"
+import "core:log"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -36,6 +38,12 @@ import metrics "odin_test:lib/metrics"
 Sqlite_Metrics :: struct {
 	query_duration: ^metrics.Family, // {op}
 	busy_total:     ^metrics.Series,
+	pool_wait:      ^metrics.Series,
+	read_pool:      ^metrics.Series,
+	read_main:      ^metrics.Series,
+	escalation:     ^metrics.Family,
+	checkpoint_duration: ^metrics.Series,
+	checkpoint_pages: ^metrics.Series,
 }
 
 sqlite_metrics: Sqlite_Metrics
@@ -61,6 +69,17 @@ sqlite_metrics_init :: proc(reg: ^metrics.Registry) {
 		"Wall time of one sqlite3_step/sqlite3_exec call, by leading SQL keyword.", {"op"}, SQLITE_DURATION_BUCKETS[:])
 	m.busy_total = metrics.with(metrics.new_counter(reg, "heimdall_sqlite_busy_total",
 		"Statements that failed with SQLITE_BUSY or SQLITE_LOCKED after the busy_timeout retry loop."))
+	m.pool_wait = metrics.with(metrics.new_histogram_seconds(reg, "heimdall_sqlite_read_pool_wait_seconds",
+		"Time to obtain a pooled read connection, including exhausted attempts.", nil, SQLITE_DURATION_BUCKETS[:]))
+	reads := metrics.new_counter(reg, "heimdall_sqlite_routed_reads_total", "Readonly statements by connection kind.", {"conn"})
+	m.read_pool = metrics.with(reads, "read_pool")
+	m.read_main = metrics.with(reads, "main")
+	m.escalation = metrics.new_counter(reg, "heimdall_sqlite_scope_escalations_total",
+		"Read-to-write scope escalations by static call site and outcome.", {"site", "outcome"})
+	m.checkpoint_duration = metrics.with(metrics.new_histogram_seconds(reg, "heimdall_sqlite_wal_checkpoint_seconds",
+		"Background WAL checkpoint call duration.", nil, SQLITE_DURATION_BUCKETS[:]))
+	m.checkpoint_pages = metrics.with(metrics.new_counter(reg, "heimdall_sqlite_wal_checkpoint_pages_total",
+		"Pages reported checkpointed by successful PASSIVE checkpoints."))
 	if !collector_registered {
 		collector_registered = true
 		metrics.registry_add_collector(reg, nil, sqlite_size_collect)
@@ -76,29 +95,150 @@ sqlite_metrics_init :: proc(reg: ^metrics.Registry) {
 // caller (site label and slow-record file:line); call sites never pass it.
 
 sqlite3_step :: proc(pStmt: sqlite3_stmt, loc := #caller_location) -> c.int {
-	if dbt.enabled() do return telemetry_step(pStmt, loc)
+	call: SQLite_Call
+	sqlite_call_enter(&call)
+	if dbt.enabled() do return sqlite_route_result(&call, telemetry_step(pStmt, loc), loc)
 	start := time.tick_now()
 	rc := sqlite3_step_raw(pStmt)
 	sqlite_metrics_record(sqlite3_sql(pStmt), rc, time.tick_since(start))
-	return rc
+	return sqlite_route_result(&call, rc, loc)
 }
 
 sqlite3_exec :: proc(db: sqlite3, sql: cstring, callback: rawptr, arg: rawptr, errmsg: [^]cstring, loc := #caller_location) -> c.int {
-	if dbt.enabled() do return telemetry_exec(db, sql, callback, arg, errmsg, loc)
+	if repository_scope.depth > 0 && (repository_scope.pin == nil || repository_scope.pin.db != db) {
+		if !repository_scope_write(loc) do return SQLITE_BUSY_SNAPSHOT
+	}
+	return sqlite_exec_on(db, sql, callback, arg, errmsg, loc)
+}
+
+@(private)
+sqlite_exec_on :: proc(db: sqlite3, sql: cstring, callback: rawptr, arg: rawptr, errmsg: [^]cstring, loc := #caller_location) -> c.int {
+	call: SQLite_Call
+	sqlite_call_enter(&call)
+	if dbt.enabled() do return sqlite_route_result(&call, telemetry_exec(db, sql, callback, arg, errmsg, loc), loc)
 	start := time.tick_now()
 	rc := sqlite3_exec_raw(db, sql, callback, arg, errmsg)
 	sqlite_metrics_record(sql, rc, time.tick_since(start))
-	return rc
+	return sqlite_route_result(&call, rc, loc)
 }
 
 sqlite3_prepare_v2 :: proc(db: sqlite3, zSql: cstring, nByte: c.int, ppStmt: [^]sqlite3_stmt, pzTail: [^]cstring, loc := #caller_location) -> c.int {
-	if dbt.enabled() do return telemetry_prepare(db, zSql, nByte, ppStmt, pzTail, loc)
-	return sqlite3_prepare_v2_raw(db, zSql, nByte, ppStmt, pzTail)
+	return sqlite_route_prepare(db, zSql, nByte, ppStmt, pzTail, loc)
+}
+
+@(private)
+sqlite_prepare_on :: proc(db: sqlite3, zSql: cstring, nByte: c.int, ppStmt: [^]sqlite3_stmt, pzTail: [^]cstring, loc := #caller_location) -> c.int {
+	call: SQLite_Call
+	sqlite_call_enter(&call)
+	if dbt.enabled() do return sqlite_route_result(&call, telemetry_prepare(db, zSql, nByte, ppStmt, pzTail, loc), loc)
+	return sqlite_route_result(&call, sqlite3_prepare_v2_raw(db, zSql, nByte, ppStmt, pzTail), loc)
+}
+
+@(private)
+sqlite_prepare_discard :: proc(stmt: sqlite3_stmt) -> c.int {
+	return sqlite3_finalize_raw(stmt)
 }
 
 sqlite3_finalize :: proc(pStmt: sqlite3_stmt, loc := #caller_location) -> c.int {
-	if pStmt != nil && dbt.enabled() do return telemetry_finalize(pStmt, loc)
-	return sqlite3_finalize_raw(pStmt)
+	call: SQLite_Call
+	sqlite_call_enter(&call)
+	pin: ^Read_Slot
+	if pStmt != nil {
+		db := sqlite3_db_handle(pStmt)
+		scope_pin := repository_scope.pin
+		if scope_pin != nil && scope_pin.db == db {
+			// sqlite3_finalize consumes the statement even when it returns an error.
+			for stmt, i in scope_pin.scope_statements {
+				if stmt == pStmt {
+					unordered_remove(&scope_pin.scope_statements, i)
+					break
+				}
+			}
+		} else {
+			pin = sqlite_pool_statement_pin(db)
+		}
+	}
+	defer if pin != nil do sqlite_pool_put(pin)
+	if pStmt != nil && dbt.enabled() do return sqlite_route_result(&call, telemetry_finalize(pStmt, loc), loc)
+	return sqlite_route_result(&call, sqlite3_finalize_raw(pStmt), loc)
+}
+
+@(private)
+sqlite_pool_finalize_scope_leaks :: proc(slot: ^Read_Slot) {
+	// The scope still owns the slot. Do not mutate the list during traversal
+	// via the normal finalize wrapper.
+	for stmt in slot.scope_statements {
+		// Log the original SQL, never the values bound to its parameters.
+		log.errorf("SQLite reader scope leaked a statement: %q", string(sqlite3_sql(stmt)))
+		_ = sqlite3_finalize_raw(stmt)
+	}
+	clear(&slot.scope_statements)
+}
+
+sqlite3_reset :: proc(stmt: sqlite3_stmt, loc := #caller_location) -> c.int {
+	call: SQLite_Call
+	sqlite_call_enter(&call)
+	return sqlite_route_result(&call, sqlite3_reset_raw(stmt), loc)
+}
+
+@(private)
+sqlite_main_snapshot_mutex_enter :: proc(db: sqlite3) -> rawptr {
+	assert(repository_scope.locked)
+	mu := sqlite3_db_mutex(db)
+	if mu != nil do sqlite3_mutex_enter_raw(mu)
+	return mu
+}
+
+sqlite3_mutex_enter :: proc(mutex: rawptr, loc := #caller_location) {
+	// Explicit repository locks are acquired only after the transaction gate.
+	// Internal telemetry locks go straight to the raw binding.
+	if repository_scope.depth > 0 do _ = repository_scope_write(loc)
+	sqlite3_mutex_enter_raw(mutex)
+}
+
+@(thread_local, private)
+sqlite_expect_stale_escalation: bool
+@(thread_local, private)
+sqlite_escalation_test_site: runtime.Source_Code_Location
+
+@(private)
+SQLite_Call :: struct {
+	previous: ^SQLite_Call,
+	publishing: ^Read_Pool,
+}
+
+@(thread_local, private)
+sqlite_current_call: ^SQLite_Call
+
+@(private)
+sqlite_call_enter :: #force_inline proc(call: ^SQLite_Call) {
+	call.previous = sqlite_current_call
+	sqlite_current_call = call
+}
+
+@(private)
+sqlite_route_result :: proc(call: ^SQLite_Call, rc: c.int, loc: runtime.Source_Code_Location) -> c.int {
+	sqlite_current_call = call.previous
+	if pool := call.publishing; pool != nil do sync.atomic_sub(&pool.publishing, 1)
+	if !repository_scope.commit_veto do return rc
+	repository_scope.commit_veto = false
+	sqlite_escalation_observe(loc, true)
+	return SQLITE_BUSY_SNAPSHOT
+}
+
+@(private)
+sqlite_escalation_observe :: proc(loc: runtime.Source_Code_Location, stale: bool) {
+	when ODIN_TEST {
+		sqlite_escalation_test_site = loc
+	}
+	site := fmt.tprintf("%s:%d", file_basename(loc.file_path), loc.line)
+	metrics.counter_inc(metrics.with(sqlite_metrics.escalation, site, "stale" if stale else "ok"))
+	if stale {
+		fmt.eprintfln("SQLite refused stale read-to-write scope at %s", site)
+		when ODIN_TEST {
+			assert(sqlite_expect_stale_escalation, "mark the read-then-write repository scope .Write")
+		}
+	}
 }
 
 // sqlite_metrics_record never touches context.allocator: the metrics package
@@ -112,45 +252,70 @@ sqlite_metrics_record :: proc(sql: cstring, rc: c.int, elapsed: time.Duration) {
 	if code == SQLITE_BUSY || code == SQLITE_LOCKED do metrics.counter_inc(m.busy_total)
 }
 
-// sqlite_op_from_sql classifies by the first SQL keyword, skipping leading
-// whitespace, `--` line comments and `/* */` block comments. Reads at most a
-// few dozen bytes and never past the NUL. Fixed enum: anything else is "other".
-sqlite_op_from_sql :: proc "contextless" (sql: cstring) -> string {
-	if sql == nil do return "other"
+@(private)
+SQLite_SQL_Word :: struct {
+	buf: [12]u8,
+	len: int,
+}
+
+@(private)
+sqlite_sql_word :: proc "contextless" (sql: cstring, cursor: ^int, limit: int) -> (word: SQLite_SQL_Word) {
+	if sql == nil do return
 	p := ([^]u8)(sql)
-	i := 0
-	// Skip whitespace and comments (bounded so a pathological prefix cannot spin).
-	for i < 4096 {
-		ch := p[i]
-		if ch == 0 do return "other"
-		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { i += 1; continue }
-		if ch == '-' && p[i+1] == '-' {
-			i += 2
-			for p[i] != 0 && p[i] != '\n' do i += 1
+	at :: #force_inline proc "contextless" (ptr: [^]u8, i, end: int) -> u8 {
+		return ptr[i] if i < end else 0
+	}
+	i := cursor^
+	for i < limit {
+		ch := at(p, i, limit)
+		switch ch {
+		case 0: return
+		case ' ', '\t', '\n', '\r', '\f', ';':
+			i += 1
 			continue
-		}
-		if ch == '/' && p[i+1] == '*' {
-			i += 2
-			for p[i] != 0 && !(p[i] == '*' && p[i+1] == '/') do i += 1
-			if p[i] != 0 do i += 2
-			continue
+		case 0xef:
+			if at(p, i+1, limit) == 0xbb && at(p, i+2, limit) == 0xbf {
+				i += 3
+				continue
+			}
+		case '-':
+			if at(p, i+1, limit) == '-' {
+				i += 2
+				for at(p, i, limit) != 0 && at(p, i, limit) != '\n' do i += 1
+				continue
+			}
+		case '/':
+			if at(p, i+1, limit) == '*' {
+				i += 2
+				for at(p, i, limit) != 0 && !(at(p, i, limit) == '*' && at(p, i+1, limit) == '/') do i += 1
+				if at(p, i, limit) != 0 do i += 2
+				continue
+			}
 		}
 		break
 	}
-	// Copy the keyword (letters only), lower-cased, into a small buffer.
-	buf: [12]u8
-	n := 0
-	for n < len(buf) {
-		ch := p[i+n]
+	for word.len < len(word.buf) {
+		ch := at(p, i, limit)
 		if ch >= 'A' && ch <= 'Z' do ch += 'a' - 'A'
 		if ch < 'a' || ch > 'z' do break
-		buf[n] = ch
-		n += 1
+		word.buf[word.len] = ch
+		word.len += 1
+		i += 1
 	}
+	cursor^ = i
+	return
+}
+
+// Bounded classification for a metrics label, never a routing decision.
+sqlite_op_from_sql :: proc "contextless" (sql: cstring, bytes: c.int = -1) -> string {
+	limit := 4096 if bytes < 0 else min(4096, int(bytes))
+	cursor := 0
+	word := sqlite_sql_word(sql, &cursor, limit)
+	buf, n := word.buf, word.len
 	switch string(buf[:n]) {
 	case "select", "insert", "update", "delete", "begin", "commit", "rollback", "pragma", "create":
 		return sqlite_op_intern(buf[:n])
-	case "with":
+	case "with", "values":
 		return "select"
 	case "replace":
 		return "insert"

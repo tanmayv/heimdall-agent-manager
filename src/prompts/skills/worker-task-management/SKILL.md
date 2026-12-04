@@ -19,6 +19,7 @@ All commands use `./bin/ham-ctl`. Exact flags: the `ham-ctl-reference` skill or 
 | Made a choice others might re-open, or hit a dead end | note it now; pass it at submit/handoff as `--decision` / `--dead-end` |
 | Work done | run the checks the change calls for (see §4), commit everything in the Workdir |
 | Checks pass on a clean tree | `lease submit --summary "<what exists now; checks run; outcomes>" [--decision …] [--dead-end …]` |
+| Your submission needs revision before anyone posts a verdict | `lease withdraw <task-id> --reason "<why the submission changed>"` |
 | A check fails | fix, commit, re-run it; never submit a failure without saying so in the summary |
 | Context or time running out, not finished | `lease handoff --summary … --next-steps … [--dead-end …]` |
 | Need a decision or an external system | Workers use `lease block --waiting-on coordinator --reason "<question>"`. Only the coordinator or work with no coordinator blocks on the user (with ask flags below). For an external dependency use `--waiting-on <system>`. |
@@ -125,6 +126,12 @@ The tasks after yours see only their `TASK.md`. What you write here is what they
   | Undo | Minutes | A day |
   ```
 - For plan approval, submit the Markdown plan with `--plan-file` and the ask with `--headline` and `--gist`. Review the attached plan, not a plan comment. A changed plan needs a new submission and review. See `ham-ctl-reference` for exact ask flags.
+
+### Withdraw your submission before review
+
+From the instance that submitted it, run `ham-ctl lease withdraw <task-id> --reason "<what changed>"`. This works while the ticket is awaiting review, including user approval, but only before the first verdict. It replaces pending review requests with an active work claim and refreshes `TASK.md`. The original submission and withdrawal reason stay in history.
+
+Make the changes and submit again on the same ticket, with a new `--plan-file` if needed. The new attempt does not spend another attempt budget slot and still needs every required reviewer and user approval. For a replacement submission, reviewers must provide `--requirements-revision`, `--expected-attempt` and `--expected-head` from the current pack. Use `--expected-head ''` if no head was submitted.
 
 ## 6. Fetch omitted or referenced context
 `TASK.md` is capped (~8k tokens). When it overflows, resolved inputs go first, then dependency outputs, then the previous handoff summary, then the description; each is replaced by a fetch pointer. The brief, dead ends and open findings are never dropped.

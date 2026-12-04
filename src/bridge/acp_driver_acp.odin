@@ -78,7 +78,7 @@ acp_driver_acp_prompt :: proc(r: ^ACP_Runtime, input: Bridge_Inbox_Input, bootst
         append(&blocks, block)
     }
     raw, _ := json.marshal(struct{sessionId: string, prompt: []json.Value}{r.session, blocks[:]}, allocator = context.temp_allocator)
-    if acp_runtime_events.prompt_started != nil do acp_runtime_events.prompt_started(r, input.id)
+    if acp_runtime_events.prompt_started != nil do acp_runtime_events.prompt_started(r, input.id, input.voice_input_id)
     if acp_runtime_request(r, "session/prompt", string(raw)) {
         bridge_runtime_note_agent_activity(r.instance, "active", "acp")
     }

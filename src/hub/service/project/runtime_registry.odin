@@ -476,6 +476,17 @@ bridge_runtime_connection_lock_writer :: proc(c: ^Bridge_Runtime_Connection) {
 	sync.atomic_sub(&c.writer_waiters, 1)
 }
 
+// The mutex alone is not FIFO. A bulk frame that wins while a control
+// writer is queued gives the lock back before writing any bytes.
+bridge_runtime_connection_lock_bulk :: proc(c: ^Bridge_Runtime_Connection) {
+	for {
+		sync.lock(&c.writer_mutex)
+		if sync.atomic_load(&c.writer_waiters) == 0 || sync.atomic_load(&c.retired) do return
+		sync.unlock(&c.writer_mutex)
+		time.sleep(100 * time.Microsecond)
+	}
+}
+
 bridge_runtime_registry_set_command_socket :: proc(r: ^Bridge_Runtime_Registry, id: string, socket: net.TCP_Socket, generation: int = 0) {
 	c := bridge_runtime_connection_acquire(r, id, generation)
 	if c == nil do return

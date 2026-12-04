@@ -18,7 +18,7 @@ attention_placement_card_id :: proc(task: domain.Task) -> domain.Card_ID {
 
 // Called under projector_mutex with the same freshly read task as the ordinary
 // attention projection. The separate ID preserves review/question/Start cards.
-project_placement_card :: proc(s: ^Card_Service, owner: domain.User_ID, task_id: domain.Task_ID, task: domain.Task, found: bool, uow: ^iface.Unit_Of_Work = nil) -> (bool, domain.Domain_Error) {
+project_placement_card :: proc(s: ^Card_Service, owner: domain.User_ID, task_id: domain.Task_ID, task: domain.Task, found: bool, uow: ^iface.Unit_Of_Work = nil, live_arrival := false) -> (bool, domain.Domain_Error) {
 	if s.taskchains.engine == nil do return true, {}
 	failures: []taskv2.Placement_Failure
 	// A recoverable failure is the coordinator's first (taskv2/recovery.odin):
@@ -42,7 +42,7 @@ project_placement_card :: proc(s: ^Card_Service, owner: domain.User_ID, task_id:
 	if len(failures) == 0 do return true, {}
 	desired, derr := build_placement_card(s, task, failures)
 	if derr.code != .None do return false, derr
-	return apply_attention_projection(s, owner, id, desired, true, uow)
+	return apply_attention_projection(s, owner, id, desired, true, uow, live_arrival)
 }
 
 build_placement_card :: proc(s: ^Card_Service, task: domain.Task, failures: []taskv2.Placement_Failure) -> (domain.Card, domain.Domain_Error) {

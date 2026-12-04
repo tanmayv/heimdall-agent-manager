@@ -22,6 +22,7 @@ Bots_Service :: struct {
 	canonical_telegram: bool,
 	canonical_whatsapp_owner: string,
 	canonical_content: ^content.Content_Service,
+	web_voice_replies: Web_Voice_Reply_Queue,
  placement: ^placement.Service,
 	ui_origin: string,
 	media_send_budget_ms, media_min_call_ms: i64,

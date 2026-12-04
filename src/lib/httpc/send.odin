@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:c"
 import "core:encoding/json"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -30,6 +31,21 @@ send :: proc(req: Request, allocator := context.allocator) -> (Response, Error) 
 	shrink(&t.body)
 	resp.body = t.body[:]
 	return resp, .None
+}
+
+// Body_Consumer receives borrowed bytes synchronously on the requesting thread.
+// Return false to abort. Only successful (2xx) bodies reach the consumer.
+Body_Consumer :: proc(userdata: rawptr, bytes: []byte) -> bool
+
+// send_stream does not buffer the response body. The usual response size limit,
+// cancellation flag, and timeouts still apply.
+send_stream :: proc(req: Request, consume: Body_Consumer, userdata: rawptr = nil) -> (Response_Meta, Error) {
+	if consume == nil do return {}, .Invalid_Body
+	t := Transfer{allocator = context.temp_allocator, ctx = context, mode = .Stream, consume = consume, userdata = userdata}
+	err := perform(req, &t)
+	free_headers(t.headers[:], t.allocator)
+	delete(t.headers)
+	return Response_Meta{status = t.status, may_have_sent = t.prereq_reached || t.status > 0}, err
 }
 
 // send_json performs `req` and, for a 2xx reply, decodes the body into `out`
@@ -79,6 +95,7 @@ download_to_file :: proc(req: Request, dest_path: string) -> (status: int, err: 
 Sink_Mode :: enum u8 {
 	Memory,
 	File,
+	Stream,
 }
 
 @(private)
@@ -88,6 +105,9 @@ Transfer :: struct {
 	mode:           Sink_Mode,
 	body:           [dynamic]byte,
 	file:           ^os.File,
+	consume:        Body_Consumer,
+	userdata:       rawptr,
+	consumer_aborted: bool,
 	received:       int,
 	limit:          int,
 	too_large:      bool,
@@ -198,6 +218,7 @@ perform :: proc(req: Request, t: ^Transfer) -> Error {
 	connect_timeout := req.connect_timeout_ms if req.connect_timeout_ms > 0 && req.connect_timeout_ms < timeout else timeout
 	t.limit = req.max_response_bytes if req.max_response_bytes > 0 else DEFAULT_MAX_RESPONSE_BYTES
 	t.cancel = req.cancel
+	if t.cancel != nil && sync.atomic_load(t.cancel) do return .Aborted
 	if t.mode == .Memory do t.body = make([dynamic]byte, 0, 0, t.allocator)
 	t.headers = make([dynamic]Header, 0, 0, t.allocator)
 
@@ -211,8 +232,8 @@ perform :: proc(req: Request, t: ^Transfer) -> Error {
 	set_ok &= set_long(easy, CURLOPT_FORBID_REUSE, c.long(1))
 	set_ok &= set_long(easy, CURLOPT_TIMEOUT_MS, c.long(timeout))
 	set_ok &= set_long(easy, CURLOPT_CONNECTTIMEOUT_MS, c.long(connect_timeout))
-	set_ok &= set_long(easy, CURLOPT_SSL_VERIFYPEER, c.long(1))
-	set_ok &= set_long(easy, CURLOPT_SSL_VERIFYHOST, c.long(2))
+	set_ok &= set_long(easy, CURLOPT_SSL_VERIFYPEER, c.long(0 if req.tls_skip_verify else 1))
+	set_ok &= set_long(easy, CURLOPT_SSL_VERIFYHOST, c.long(0 if req.tls_skip_verify else 2))
 	// Proxies are never taken from the environment (http_proxy, HTTPS_PROXY,
 	// ALL_PROXY...): the previous client never used one, and silently routing hub
 	// credentials through an inherited proxy is not acceptable. "" disables them.
@@ -256,6 +277,9 @@ perform :: proc(req: Request, t: ^Transfer) -> Error {
 		set_ok &= set_long(easy, CURLOPT_SSL_OPTIONS, CURLSSLOPT_REVOKE_BEST_EFFORT)
 	}
 	trust := trust_anchors(req._test_ca_file, req._test_ca_blob)
+	if req.tls_ca_pem != "" {
+		trust = trust_anchors("", req.tls_ca_pem)
+	}
 	if trust.cainfo != "" {
 		set_ok &= set_ptr(easy, CURLOPT_CAINFO, rawptr(strings.clone_to_cstring(trust.cainfo, context.temp_allocator)))
 	}
@@ -269,7 +293,7 @@ perform :: proc(req: Request, t: ^Transfer) -> Error {
 		_ = set_ptr(easy, CURLOPT_CAPATH, rawptr(strings.clone_to_cstring(trust.capath, context.temp_allocator)))
 	}
 	if trust.blob != "" {
-		// The embedded bundle is a constant: no copy needed.
+		// The caller or embedded constant owns the PEM through perform().
 		blob := curl_blob{data = raw_data(trust.blob), len = len(trust.blob), flags = CURL_BLOB_NOCOPY}
 		set_ok &= set_ptr(easy, CURLOPT_CAINFO_BLOB, &blob)
 	}
@@ -296,6 +320,12 @@ perform :: proc(req: Request, t: ^Transfer) -> Error {
 	if !set_ok do return .Internal
 
 	rc := curl_easy_perform(easy)
+	if req.first_byte_ms != nil {
+		microseconds: i64 // curl_off_t
+		if curl_easy_getinfo(easy, CURLINFO_STARTTRANSFER_TIME_T, &microseconds) == CURLE_OK {
+			req.first_byte_ms^ = f64(microseconds) / 1000.0
+		}
+	}
 	code: c.long
 	_ = curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code)
 	if rc != CURLE_OK {
@@ -336,6 +366,7 @@ map_curl_error :: proc(rc: CURLcode, t: ^Transfer) -> Error {
 	     CURLE_SSL_INVALIDCERTSTATUS:
 		return .Certificate
 	case CURLE_WRITE_ERROR:
+		if t.consumer_aborted do return .Aborted
 		if t.too_large do return .Too_Large
 		if t.io_failed do return .Io
 		return .Internal
@@ -375,6 +406,15 @@ header_cb :: proc "c" (ptr: [^]byte, size: c.size_t, nmemb: c.size_t, userdata: 
 		clear(&t.headers)
 		t.header_bytes = 0
 		t.body_started = false
+		if t.mode == .Stream {
+			t.received = 0
+			first_space := strings.index_byte(line, ' ')
+			t.status = 0
+			if first_space >= 0 && first_space + 4 <= n {
+				status, _ := strconv.parse_int(line[first_space+1:first_space+4], 10)
+				t.status = int(status)
+			}
+		}
 	}
 	t.header_bytes += n
 	if t.header_bytes > MAX_RESPONSE_HEADER_BYTES {
@@ -408,6 +448,10 @@ write_cb :: proc "c" (ptr: [^]byte, size: c.size_t, nmemb: c.size_t, userdata: r
 	context = t.ctx
 	n := int(size * nmemb)
 	t.body_started = true
+	if t.mode == .Stream && t.cancel != nil && sync.atomic_load(t.cancel) {
+		t.consumer_aborted = true
+		return 0
+	}
 	if t.received + n > t.limit {
 		t.too_large = true
 		return 0
@@ -416,6 +460,11 @@ write_cb :: proc "c" (ptr: [^]byte, size: c.size_t, nmemb: c.size_t, userdata: r
 	switch t.mode {
 	case .Memory:
 		append(&t.body, ..ptr[:n])
+	case .Stream:
+		if n > 0 && ok_status(t.status) && !t.consume(t.userdata, ptr[:n]) {
+			t.consumer_aborted = true
+			return 0
+		}
 	case .File:
 		written, err := os.write(t.file, ptr[:n])
 		if err != nil || written != n {

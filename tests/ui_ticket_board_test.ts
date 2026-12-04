@@ -471,7 +471,7 @@ async function renderWith(element: (React: any) => any, seed?: (store: any) => P
   return renderToStaticMarkup(React.createElement(Provider, { store, children: element(React) }));
 }
 
-test('board render: header, filter, fleet, groups and finished rows; no rails or glows (REQ-B5)', async () => {
+test('board render: header, filter and ticket groups; no rails or glows (REQ-B5)', async () => {
   const { TicketBoard } = await import('../src/ui/components/tasks/TicketBoard.tsx');
   const keys = ticketKeys(ALL);
   const names = buildTaskNames({ tasks: ALL });
@@ -481,9 +481,7 @@ test('board render: header, filter, fleet, groups and finished rows; no rails or
       tasks: ALL,
       keys,
       names,
-      machines: [],
       onOpenTicket: () => {},
-      onOpenAgent: () => {},
       onEditTicket: () => {},
       onNewTask: () => {},
       onOpenStaffing: () => {},
@@ -492,7 +490,6 @@ test('board render: header, filter, fleet, groups and finished rows; no rails or
   assert.match(html, /data-debug-id="ticket-board-headline"[^>]*>1 ticket needs you</);
   assert.match(html, /data-debug-id="task-board-new-task-btn"/);
   assert.match(html, /data-debug-id="ticket-board-filter-open"/);
-  assert.match(html, /data-debug-id="ticket-board-fleet"/);
   assert.match(html, /data-debug-id="task-board-section-needs_you"/);
   assert.match(html, /data-debug-id="task-board-section-held"/);
   assert.doesNotMatch(html, /task-board-section-finished/, 'the Open filter hides Finished');
@@ -504,7 +501,7 @@ test('board render: header, filter, fleet, groups and finished rows; no rails or
 test('board render: empty chain offers New ticket', async () => {
   const { TicketBoard } = await import('../src/ui/components/tasks/TicketBoard.tsx');
   const html = await renderWith((React) =>
-    React.createElement(TicketBoard, { chainId: 'chain_1', tasks: [], keys: new Map(), machines: [], onOpenTicket: () => {}, onOpenAgent: () => {}, onEditTicket: () => {}, onNewTask: () => {} }),
+    React.createElement(TicketBoard, { chainId: 'chain_1', tasks: [], keys: new Map(), onOpenTicket: () => {}, onEditTicket: () => {}, onNewTask: () => {} }),
   );
   assert.match(html, /No tickets yet/);
   assert.match(html, /data-debug-id="task-board-empty-new-task-btn"/);
@@ -525,7 +522,7 @@ test('ticket tab render: toolbar, title, decision block, requirements, details a
   const html = await renderWith(
     (React) => React.createElement(TicketView, { chainId: 'chain_1', taskId: 'tsk_review', onShowBoard: () => {}, onOpenTicket: () => {}, onSwitchTicket: () => {}, onOpenAgent: () => {} }),
     async (store) => {
-      await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskChainDetail', { chainId: 'chain_1' }, { chain: { chain_id: 'chain_1', tasks: [task, working], members: [] } } as any));
+      await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskSummaries', { chainId: 'chain_1' }, { tasks: [task, working] }));
       await store.dispatch(tasksApi.util.upsertQueryData('fetchChainTaskDetail', { chainId: 'chain_1', taskId: 'tsk_review' }, { task } as any));
     },
   );
@@ -551,7 +548,7 @@ test('ticket tab render: a ticket waiting on recovery says so and links to the r
   const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
   const task = makeTask({ task_id: 'tsk_waiting', state: 'backlog', blocked_on: { kind: 'recovery', ref: 'tsk_fix', cause: 'oscillation', since_ms: NOW } as any });
   const seed = async (store: any) => {
-    await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskChainDetail', { chainId: 'chain_1' }, { chain: { chain_id: 'chain_1', tasks: [task, working], members: [] } } as any));
+    await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskSummaries', { chainId: 'chain_1' }, { tasks: [task, working] }));
     await store.dispatch(tasksApi.util.upsertQueryData('fetchChainTaskDetail', { chainId: 'chain_1', taskId: 'tsk_waiting' }, { task } as any));
   };
   const html = await renderWith(
@@ -602,20 +599,63 @@ test('ticket tab render: a ticket that left the chain says so, with Back to Tick
   const html = await renderWith(
     (React) => React.createElement(TicketView, { chainId: 'chain_1', taskId: 'tsk_gone', onShowBoard: () => {}, onOpenTicket: () => {}, onSwitchTicket: () => {}, onOpenAgent: () => {} }),
     async (store) => {
-      await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskChainDetail', { chainId: 'chain_1' }, { chain: { chain_id: 'chain_1', tasks: [working], members: [] } } as any));
+      await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskSummaries', { chainId: 'chain_1' }, { tasks: [working] }));
       await store.dispatch(tasksApi.util.upsertQueryData('fetchChainTaskDetail', { chainId: 'chain_1', taskId: 'tsk_gone' }, { task: null } as any));
     },
   );
   assert.match(html, /This ticket isn(&#x27;|')t in this chain any more/);
   assert.match(html, /data-debug-id="ticket-view-back-to-board-btn"/);
 });
+for (const isMobile of [false, true]) {
+  test(`Tickets board (${isMobile ? 'mobile' : 'desktop'}) opens Chain staffing without loading fleet status`, async () => {
+    const { JSDOM } = await import('jsdom');
+    const React = await import('react');
+    const { Provider } = await import('react-redux');
+    const { createRoot } = await import('react-dom/client');
+    const { TaskChainOverview } = await import('../src/ui/components/taskchain/TaskChainOverview.tsx');
+    const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
+    const { installFetchCapture, makeVaultStore } = await import('./helpers/vaultEndpointHarness.ts');
+    const chainId = 'chain_1';
+    const store = await makeVaultStore();
+    await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskChainSummary', { chainId }, {
+      chain: { chain_id: chainId, title: 'Test chain', members: [] },
+    } as any));
+    await store.dispatch(tasksApi.util.upsertQueryData('fetchTaskSummaries', { chainId }, { tasks: [] }));
+    const dom = new JSDOM('<div id="root"></div>', { url: 'https://test.invalid/' });
+    const previous = { window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch, IS_REACT_ACT_ENVIRONMENT: (globalThis as any).IS_REACT_ACT_ENVIRONMENT };
+    Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+    const capture = installFetchCapture();
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const get = (id: string) => dom.window.document.querySelector<HTMLButtonElement>(`[data-debug-id="${id}"]`);
+    try {
+      await React.act(async () => root.render(React.createElement(Provider, {
+        store, children: React.createElement(TaskChainOverview, { chainId, isMobile }),
+      })));
+      assert.ok(get('ticket-board-view'));
+      assert.equal(get('ticket-board-fleet'), null);
+      assert.ok(capture.requests.length > 0, 'real board queries run against the fetch fixture');
+
+      await React.act(async () => get('ticket-board-menu-btn')!.click());
+      await React.act(async () => get('task-board-staffing-btn')!.click());
+      assert.ok(get('chain-staffing-modal'));
+      await React.act(async () => get('chain-staffing-close')!.click());
+      assert.equal(get('chain-staffing-modal'), null);
+      assert.ok(get('ticket-board-view'));
+      assert.ok(!capture.requests.some(({ url }) => new URL(url, 'https://test.invalid').pathname.endsWith('/agents/live')));
+    } finally {
+      await React.act(async () => root.unmount());
+      store.dispatch(tasksApi.util.resetApiState());
+      Object.assign(globalThis, previous);
+      dom.window.close();
+    }
+  });
+}
 
 /* Quality gates ------------------------------------------------------ */
 
 const NEW_FILES = [
   'src/ui/components/tasks/TicketBoard.tsx',
   'src/ui/components/tasks/BoardTicketCard.tsx',
-  'src/ui/components/tasks/TicketFleetTable.tsx',
   'src/ui/components/tasks/TicketView.tsx',
   'src/ui/components/tasks/TicketCard.tsx',
   'src/ui/components/tasks/TicketDecisionBlock.tsx',
@@ -688,40 +728,4 @@ test('fleet waiting claim remains tied to its task without active work animation
   assert.equal(slot.taskId, task.task_id);
   assert.match(slot.detail, /Waiting · waiting to continue/);
   assert.notEqual(slot.sinceMs, null, 'grant-based elapsed time remains available');
-});
-
-test('waiting fleet row opens its owned ticket rather than the agent conversation', async () => {
-  const { JSDOM } = await import('jsdom');
-  const React = await import('react');
-  const { createRoot } = await import('react-dom/client');
-  const { TicketFleetTable } = await import('../src/ui/components/tasks/TicketFleetTable.tsx');
-  const dom = new JSDOM('<div id="root"></div>');
-  const previous = { window: globalThis.window, document: globalThis.document, act: (globalThis as any).IS_REACT_ACT_ENVIRONMENT };
-  Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
-  const root = createRoot(dom.window.document.getElementById('root')!);
-  const openedTickets: string[] = [];
-  const openedAgents: string[] = [];
-  const task = makeTask({ ...working, leases: [{ ...working.leases![0], phase: 'waiting' }] });
-  const machines = buildFleetMachines({
-    tasks: [task], members: [{ agent_instance_id: 'inst_w5', agent_id: 'agt_worker', runtime_status: 'live' }],
-    fleets: [{ agent_id: 'agt_worker', capacity: 1, bridge_id: 'brg_mac' }],
-    bridges: [{ bridge_id: 'brg_mac', status: 'online' }], coordinatorInstanceId: '',
-    keys: ticketKeys([task]), agentName: () => 'Worker',
-  });
-  try {
-    await React.act(async () => root.render(React.createElement(TicketFleetTable, {
-      machines, now: NOW, onOpenTicket: (id) => openedTickets.push(id), onOpenAgent: (id) => openedAgents.push(id),
-    })));
-    const row = dom.window.document.querySelector<HTMLButtonElement>('[data-debug-id="ticket-board-fleet-row-inst_w5"]')!;
-    assert.equal(row.title, 'Open its ticket');
-    assert.match(row.textContent || '', /Waiting/);
-    assert.equal(row.querySelector('[class*="animate-pulse"]'), null);
-    await React.act(async () => row.click());
-    assert.deepEqual(openedTickets, [task.task_id]);
-    assert.deepEqual(openedAgents, []);
-  } finally {
-    await React.act(async () => root.unmount());
-    Object.assign(globalThis, { window: previous.window, document: previous.document, IS_REACT_ACT_ENVIRONMENT: previous.act });
-    dom.window.close();
-  }
 });

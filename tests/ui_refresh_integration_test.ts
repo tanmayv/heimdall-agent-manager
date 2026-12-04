@@ -547,7 +547,7 @@ test('covered steady polls stay retired in their callers', () => {
   assert.match(appShell, /useListSidebarConversationsQuery\(\{ limit: 30 \}\);/);
   assert.match(appShell, /useGetAgentsLiveQuery\(undefined, \{ refetchOnFocus: true \}\)/);
   const pane = read('src/ui/components/workbench/AgentChatPane.tsx');
-  const paneQueries = pane.match(/use(FetchConversation|FetchConversationMessages|FetchAgentInstance|GetAgentsLive|ListBridges|FetchTaskChainDetail)Query\([^;]*?\);/gs) || [];
+  const paneQueries = pane.match(/use(FetchConversation|FetchConversationMessages|FetchAgentInstance|GetAgentsLive|ListBridges|FetchTaskChainSummary|FetchTaskSummaries)Query\([^;]*?\);/gs) || [];
   assert.ok(paneQueries.length >= 6, `found ${paneQueries.length} pane queries`);
   for (const q of paneQueries) assert.doesNotMatch(q, /pollingInterval/, `pane query still polls: ${q.slice(0, 80)}`);
   // The only pane poll left is the active-operation fallback, and it is 0 while idle.
@@ -593,4 +593,98 @@ test('extension bursts coalesce by instance without refetching ordinary instance
     assert.equal(count(net.hits, (h) => h.endsWith(`/agent-instances/${INST}`)), 1, 'session/hello refresh the native-signals badge once');
     assert.equal(net.hits.length, 1, 'only the native-signals badge refetches');
   } finally { net.restore(); }
+});
+
+test('ticket updates refresh the subscribed lean list and only opened task details', async () => {
+  const store = await makeStore();
+  const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
+  const { handleUserWsEvent, flushQueuedInvalidations } = await import('../src/ui/api/wsInvalidation.ts');
+  let parentState = 'in_progress';
+  const net = installRoutes({
+    '/task-chains/c1': { body: { data: { chain_id: 'c1', members: [], directories: [] } } },
+    '/task-chains/c1/tasks': () => ({ body: { data: [
+      { task_id: 't1', chain_id: 'c1', state: parentState },
+      { task_id: 't2', chain_id: 'c1', state: 'backlog', depends_on: ['t1'], blocked: parentState !== 'done' },
+    ] } }),
+    '/task-chains/c1/tasks/t1': () => ({ body: { data: { task_id: 't1', chain_id: 'c1', state: parentState, description: 'Full task prose' } } }),
+  });
+  const summary = store.dispatch(tasksApi.endpoints.fetchTaskChainSummary.initiate({ chainId: 'c1' }));
+  const tasks = store.dispatch(tasksApi.endpoints.fetchTaskSummaries.initiate({ chainId: 'c1' }));
+  let detail: ReturnType<typeof store.dispatch> | undefined;
+  try {
+    await Promise.all([summary.unwrap(), tasks.unwrap()]);
+    assert.deepEqual(net.hits.sort(), [
+      'GET /api/v1/task-chains/c1/tasks?view=summary',
+      'GET /api/v1/task-chains/c1?view=summary',
+    ]);
+    const event = () => handleUserWsEvent(store.dispatch, {
+      type: 'resource_changed', resource: 'task', resource_id: 't1', change: 'updated',
+      summary: { chain_id: 'c1', task_id: 't1' },
+    });
+    const flush = async () => {
+      flushQueuedInvalidations();
+      await Promise.all(store.dispatch(tasksApi.util.getRunningQueriesThunk()));
+    };
+    net.hits.length = 0;
+    parentState = 'done';
+    event(); event();
+    await flush();
+    assert.deepEqual(net.hits, ['GET /api/v1/task-chains/c1/tasks?view=summary']);
+    const list = tasksApi.endpoints.fetchTaskSummaries.select({ chainId: 'c1' })(store.getState());
+    assert.equal(list.data?.tasks.find(t => t.task_id === 't2')?.blocked, false);
+    detail = store.dispatch(tasksApi.endpoints.fetchChainTaskDetail.initiate({ chainId: 'c1', taskId: 't1' }));
+    await detail.unwrap();
+    net.hits.length = 0;
+    parentState = 'in_progress';
+    event();
+    await flush();
+    assert.deepEqual(net.hits.sort(), [
+      'GET /api/v1/task-chains/c1/tasks/t1',
+      'GET /api/v1/task-chains/c1/tasks?view=summary',
+    ]);
+  } finally {
+    summary.unsubscribe(); tasks.unsubscribe(); detail?.unsubscribe(); net.restore();
+  }
+});
+
+test('chain-only dependency changes refresh links on opened tickets without opening others', async () => {
+  const store = await makeStore();
+  const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
+  const { handleUserWsEvent, flushQueuedInvalidations } = await import('../src/ui/api/wsInvalidation.ts');
+  let dependsOn: string[] = [];
+  const net = installRoutes({
+    '/task-chains/c1/tasks': () => ({ body: { data: [
+      { task_id: 't1', chain_id: 'c1', state: 'backlog', depends_on: dependsOn },
+      { task_id: 't2', chain_id: 'c1', state: 'done' },
+    ] } }),
+    '/task-chains/c1/tasks/t1': () => ({ body: { data: {
+      task_id: 't1', chain_id: 'c1', state: 'backlog', depends_on: dependsOn,
+    } } }),
+    '/task-chains/c2/tasks/t3': { body: { data: { task_id: 't3', chain_id: 'c2', state: 'backlog' } } },
+  });
+  const taskArgs = { chainId: 'c1', taskId: 't1' };
+  const list = store.dispatch(tasksApi.endpoints.fetchTaskSummaries.initiate({ chainId: 'c1' }));
+  const detail = store.dispatch(tasksApi.endpoints.fetchChainTaskDetail.initiate(taskArgs));
+  const unrelated = store.dispatch(tasksApi.endpoints.fetchChainTaskDetail.initiate({ chainId: 'c2', taskId: 't3' }));
+  try {
+    await Promise.all([list.unwrap(), detail.unwrap(), unrelated.unwrap()]);
+    for (const change of ['work_dependency_added', 'work_dependency_removed']) {
+      dependsOn = change.endsWith('added') ? ['t2'] : [];
+      net.hits.length = 0;
+      handleUserWsEvent(store.dispatch, {
+        type: 'resource_changed', resource: 'task_chain', resource_id: 'c1', change, summary: { chain_id: 'c1' },
+      });
+      flushQueuedInvalidations();
+      await Promise.all(store.dispatch(tasksApi.util.getRunningQueriesThunk()));
+      assert.deepEqual(net.hits.sort(), [
+        'GET /api/v1/task-chains/c1/tasks/t1',
+        'GET /api/v1/task-chains/c1/tasks?view=summary',
+      ]);
+      const open = tasksApi.endpoints.fetchChainTaskDetail.select(taskArgs)(store.getState());
+      assert.deepEqual(open.data?.task?.depends_on, dependsOn);
+      assert.equal(open.data?.task?.state, 'backlog', 'links update even though no task state changed');
+    }
+  } finally {
+    list.unsubscribe(); detail.unsubscribe(); unrelated.unsubscribe(); net.restore();
+  }
 });

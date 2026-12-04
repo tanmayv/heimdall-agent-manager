@@ -1,0 +1,4 @@
+{
+  "whisper-1": "deepdml/faster-whisper-large-v3-turbo-ct2",
+  "tts-1": "speaches-ai/Kokoro-82M-v1.0-ONNX"
+}

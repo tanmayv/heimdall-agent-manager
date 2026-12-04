@@ -789,7 +789,7 @@ test_whatsapp_send_media_upload_then_message :: proc(t: ^testing.T) {
 		{.Voice, "audio", "audio/ogg", "ignored"}, {.Audio, "audio", "audio/mpeg", "ignored"},
 		{.Image, "image", "image/jpeg", ""},
 	}) {
-		id, err := whatsapp_send_media(&f.whatsapp, "15551230001", {row.kind, "file.bin", row.mime, bytes, row.caption}, 15_000)
+		id, err := whatsapp_send_media(&f.whatsapp, "15551230001", {row.kind, "file.bin", row.mime, bytes, row.caption, 0}, 15_000)
 		testing.expect(t, err.kind == .None && id != "")
 		delete(id)
 	}
@@ -816,7 +816,7 @@ test_whatsapp_send_media_window_closed :: proc(t: ^testing.T) {
 	f: WhatsApp_Test_Fixture
 	defer whatsapp_test_stop(&f)
 	if !whatsapp_test_start(t, &f) do return
-	id, err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, ""}, 15_000)
+	id, err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, "", 0}, 15_000)
 	delete(id)
 	testing.expect(t, err.kind == .Window_Closed && err.provider_code == 131047)
 }
@@ -828,7 +828,7 @@ test_whatsapp_send_media_respects_timeout :: proc(t: ^testing.T) {
 	if !whatsapp_test_start(t, &f) do return
 	whatsapp_test_control(t, &f, "fail", struct {type: string, delay_ms, count: int}{"upload", 2000, 1})
 	start := time.tick_now()
-	id, err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, ""}, 500)
+	id, err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, "", 0}, 500)
 	delete(id)
 	testing.expect(t, err.kind == .Transient && time.tick_since(start) < 1500 * time.Millisecond)
 	testing.expect(t, len(whatsapp_array(whatsapp_test_get(t, &f, "sent")["messages"])) == 0)
@@ -841,7 +841,7 @@ test_whatsapp_send_media_budget_left_after_upload :: proc(t: ^testing.T) {
 	if !whatsapp_test_start(t, &f) do return
 	// A delayed upload leaves no usable 1s message budget; never send afterward.
 	whatsapp_test_control(t, &f, "fail", struct {type: string, delay_ms, count: int}{"upload", 20, 1})
-	id, err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, ""}, 999)
+	id, err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, "", 0}, 999)
 	delete(id)
 	testing.expect(t, err.kind == .Transient)
 	testing.expect(t, len(whatsapp_array(whatsapp_test_get(t, &f, "sent")["messages"])) == 0)
@@ -925,7 +925,7 @@ test_whatsapp_media_errors_hide_secrets :: proc(t: ^testing.T) {
 	if !whatsapp_test_start(t, &f, `{"error":{"code":190,"message":"TEST-WA-TOKEN secret file bytes"}}`) do return
 	data, fetch_err := whatsapp_media_fetch(&f.whatsapp, "secret-ref", 100)
 	delete(data.bytes); delete(data.mime)
-	id, send_err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, ""}, 15000)
+	id, send_err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, "", 0}, 15000)
 	delete(id)
 	for err in ([]Channel_Error{fetch_err, send_err}) {
 		testing.expect(t, err.kind == .Unauthorized && err.message == "whatsapp request failed")
@@ -939,7 +939,7 @@ test_whatsapp_send_media_upload_failure_is_invalid_request :: proc(t: ^testing.T
 	if !whatsapp_test_start(t, &f) do return
 	for code in ([]int{100, 131053}) {
 		whatsapp_test_control(t, &f, "fail", struct {type: string, http_status, code, count: int}{"upload", 400, code, 1})
-		id, err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, ""}, 15000)
+		id, err := whatsapp_send_media(&f.whatsapp, "1", {.Image, "x.png", "image/png", {1}, "", 0}, 15000)
 		delete(id)
 		testing.expect(t, err.kind == .Invalid_Request && err.provider_code == code)
 	}

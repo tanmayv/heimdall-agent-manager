@@ -25,7 +25,7 @@ object :: proc(text: string) -> json.Object {
 test_app_usage :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	good := [][2][]string {
-		{{"list"}, {}}, {{"show", "photos"}, {"--as", "agent"}}, {{"start", "photos"}, {"--env", "prod", "--version", "3"}},
+		{{"delete", "app_1"}, {"--confirm", "photos"}}, {{"list"}, {}}, {{"show", "photos"}, {"--as", "agent"}}, {{"start", "photos"}, {"--env", "prod", "--version", "3"}},
 		{{"bind", "photos", "web", "brg"}, {"--env", "dev"}}, {{"link", "create", "photos"}, {"--expires-hours", "24"}}, {{"link", "off"}, {}}, {{"secret", "set", "photos", "API_KEY"}, {"--value-file", "x"}}, {{"secret", "reuse", "photos", "API_KEY"}, {"--from", "other"}}, {{"volumes", "photos"}, {"--env", "dev"}}, {{"volume", "delete", "photos", "db"}, {"--confirm", "db"}}, {{"run", "photos", "load"}, {"--inputs-file", "x.json"}},
 	}
 	for g in good {
@@ -33,7 +33,7 @@ test_app_usage :: proc(t: ^testing.T) {
 		testing.expect(t, verb != nil && problem == "", problem)
 	}
 	bad := [][2][]string {
-		{{"share", "photos"}, {}}, {{"link"}, {}}, {{"link", "photos"}, {}}, {{"link", "create", "photos"}, {"--expires-hours", "0"}}, {{"link", "create", "photos"}, {"--env", "dev"}}, {{"link", "revoke", "photos"}, {}}, {{"show"}, {}}, {{"show", "a", "b"}, {}}, {{"show", ""}, {}},
+		{{"delete", "photos"}, {}}, {{"delete", "photos"}, {"--confirm"}}, {{"share", "photos"}, {}}, {{"link"}, {}}, {{"link", "photos"}, {}}, {{"link", "create", "photos"}, {"--expires-hours", "0"}}, {{"link", "create", "photos"}, {"--env", "dev"}}, {{"link", "revoke", "photos"}, {}}, {{"show"}, {}}, {{"show", "a", "b"}, {}}, {{"show", ""}, {}},
 		{{"start", "photos"}, {"--env", "staging"}}, {{"start", "photos"}, {"--version", "0"}}, {{"start", "photos"}, {"--version", "x"}}, {{"start", "photos"}, {"--env"}},
 		{{"start", "photos"}, {"--version", "1", "--commit", "x"}}, {{"update", "photos"}, {"--branch", "a", "--tag", "b"}},
 		// Nothing on the command line carries a value for a script.
@@ -239,4 +239,26 @@ test_app_sends_inputs_sealed :: proc(t: ^testing.T) {
 	testing.expect(t, nonces[0] != nonces[1] && nonces[1] != nonces[2] && len(nonces[0]) == 32)
 	context.allocator = runtime.heap_allocator()
 	fake_bridge_stop(fb)
+}
+
+@(test)
+test_app_delete_seals_orders_for_each_machine :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	plan := object(`{"volumes":[{"id":"vol_a","env_id":"env_prod","bridge_id":"brg_a","name":"db"},{"id":"vol_b","env_id":"env_dev","bridge_id":"brg_b","name":"db"},{"id":"vol_removed","env_id":"env_dev","bridge_id":"brg_removed","name":"db","removed":true}],"grants":[{"id":"g_b","env_id":"env_dev","bridge_id":"brg_b"},{"id":"g_removed","env_id":"env_dev","bridge_id":"brg_removed","removed":true}]}`)
+	args := []string{"--vault-keyring", tkr_b64(KEY), "--bridge-boot-id", BOOT}
+	volumes := ctl_app_delete_orders({}, plan, "app_1", "volumes", args)
+	grants := ctl_app_delete_orders({}, plan, "app_1", "grants", args)
+	if !testing.expect(t, len(volumes) == 2 && len(grants) == 1) do return
+	want := [][4]string{{"vol_a", "env_prod", "brg_a", "app_volume_delete"}, {"vol_b", "env_dev", "brg_b", "app_volume_delete"}, {"g_b", "env_dev", "brg_b", "app_grant_remove"}}
+	sealed := []Ctl_App_Delete_Order{volumes[0], volumes[1], grants[0]}
+	nonces: [3]string
+	for order, i in sealed {
+		clear, opened := ctl_vault_open(order.sealed, tkr(KEY))
+		testing.expect(t, opened == .Ok)
+		doc := object(clear)
+		testing.expect(t, order.id == want[i][0] && ctl_app_text(doc, "session_id") == want[i][1] && ctl_app_text(doc, "bridge_id") == want[i][2] && ctl_app_text(doc, "kind") == want[i][3], clear)
+		testing.expect(t, ctl_app_text(doc, "app_id") == "app_1" && ctl_app_text(doc, "boot_id") == BOOT && ctl_app_text(doc, "name") == ("db" if i < 2 else ""))
+		nonces[i] = ctl_app_text(doc, "nonce")
+	}
+	testing.expect(t, nonces[0] != nonces[1] && nonces[1] != nonces[2] && len(nonces[0]) == 32)
 }

@@ -1,6 +1,8 @@
 package main
 
 import "core:encoding/json"
+import "core:fmt"
+import vault "odin_test:lib/vault"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -102,4 +104,36 @@ test_channel_send_action_params :: proc(t: ^testing.T) {
 	testing.expect_value(t, params, `{"text":"review"}`)
 	_, err = ctl_channel_params("send", []string{"--artifact", "art_one", "--action", "crd_one"})
 	testing.expect(t, err != "")
+}
+
+@(test)
+test_channel_text_delegates_to_chat_only_with_canonical_proof :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	key := tkr(TEST_CHAT_VAULT_KEY)
+	owner := vault.keyring_user_id(key)
+	with_scope := fmt.tprintf(`{{"ok":true,"data":{{"data":{{"scope":{{"owner_user_id":"%s","agent_instance_id":"inst_agent","conversation_id":"chat_owner","provider":"telegram","binding_id":"chb_x","binding_generation":2,"input_message_id":"msg_input","reply_message_id":"msg_chreply_x"}}}}}}}}%s`,owner,"\n")
+	no_scope :: "{\"ok\":true,\"data\":{\"data\":{\"scope\":{}}}}\n"
+	for expected in ([2]bool{true,false}) {
+		response := with_scope if expected else no_scope
+		fb := fake_bridge_start(t,{response,"{\"ok\":true,\"data\":{}}\n"})
+		if fb==nil do return
+		defer fake_bridge_stop(fb)
+		clear :: "Canonical text fixture"
+		ctl_v2_channel(fb.endpoint,"test-token",{"send"},{"--text",clear,"--vault-keyring",tkr_b64(TEST_CHAT_VAULT_KEY)})
+		pre := fake_bridge_request(fb,0)
+		testing.expect(t,strings.contains(pre,`"method":"agent.chat.prepare_reply"`) && !strings.contains(pre,clear))
+		send := fake_bridge_request(fb,1)
+		if expected {
+			testing.expect(t,strings.contains(send,`"method":"agent.chat.send"`) && !strings.contains(send,clear))
+			wire: struct {
+				params: struct {body,channel_reply_id,input_message_id,source_proof: string},
+			}
+			if !testing.expect(t,json.unmarshal_string(strings.trim_space(send),&wire)==nil) do return
+			plain, opened := vault.open(wire.params.body,key,context.temp_allocator)
+			testing.expect(t,opened==.Ok && plain==clear && wire.params.channel_reply_id=="msg_chreply_x" &&
+				wire.params.input_message_id=="msg_input" && len(wire.params.source_proof)==64)
+		} else {
+			testing.expect(t,strings.contains(send,`"method":"agent.channel.send"`) && strings.contains(send,clear))
+		}
+	}
 }

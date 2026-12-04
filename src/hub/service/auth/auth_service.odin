@@ -12,6 +12,7 @@ import vd "odin_test:hub/service/vault_directory"
 import user_service "odin_test:hub/service/user"
 import agent_service "odin_test:hub/service/agent"
 import bridge_service "odin_test:hub/service/bridge"
+import budget "odin_test:lib/budget"
 
 // Users authenticate only through OIDC: a bearer access token (native apps, with
 // the v2 device proof) or the Hub's own browser session cookie. Hub-issued user
@@ -135,6 +136,8 @@ resolve_bridge_instance_auth :: proc(service: ^Auth_Service, req: Auth_Request) 
 	bridge_token := strings.trim_space(authz[len("Bearer "):])
 	bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(service.bridges, bridge_token)
 	if !bridge_ok do return contracts.Auth_Context{}, false, bridge_err
+	old_db_owner := budget.db_owner_push(bridge_auth.user_id)
+	defer budget.db_owner_restore(old_db_owner)
 
 	instance_id := ""
 	relay_token := header_value(req.headers, "X-Heimdall-Instance-Token")

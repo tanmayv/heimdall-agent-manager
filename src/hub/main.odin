@@ -195,6 +195,13 @@ parse_args :: proc(config: ^app.Hub_Config) {
 		config.log_push_url = v
 	}
 	// DB telemetry is env-only (boot-time; docs/reference/db-telemetry.md).
+	config.db_lock = os.get_env_alloc("HEIMDALL_DB_LOCK", context.allocator)
+	if v := os.get_env_alloc("HEIMDALL_DB_READ_POOL_SIZE", context.allocator); v != "" {
+		config.db_read_pool_size = -1
+		if parsed, ok := strconv.parse_int(v); ok && parsed >= 1 && parsed <= 16 {
+			config.db_read_pool_size = int(parsed)
+		}
+	}
 	config.db_telemetry = os.get_env_alloc("HEIMDALL_DB_TELEMETRY", context.allocator)
 	if v := os.get_env_alloc("HEIMDALL_DB_SLOW_MS", context.allocator); v != "" {
 		if parsed, ok := strconv.parse_int(v); ok && parsed >= 0 do config.db_slow_ms = int(parsed)
@@ -627,6 +634,13 @@ apply_action_filter_env :: proc(config:^app.Hub_Config) {
    fmt.eprintln("HEIMDALL_ACTION_SNAPSHOT_LIMITS_JSON contains invalid snapshot limits")
    os.exit(2)
   }
+ }
+ if raw:=os.get_env_alloc("HEIMDALL_BUDGETS_JSON",context.temp_allocator);raw!="" {
+  if ok,message:=app.validate_budgets_json(raw);!ok {
+   fmt.eprintln("HEIMDALL_BUDGETS_JSON", message)
+   os.exit(2)
+  }
+  config.budgets_json=strings.clone(raw)
  }
  if raw:=os.get_env_alloc("HEIMDALL_WEBHOOK_LIMITS_JSON",context.temp_allocator);raw!="" {
   if !app.apply_webhook_limits_json(config,raw) {

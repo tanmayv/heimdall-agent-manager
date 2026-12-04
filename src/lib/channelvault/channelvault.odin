@@ -87,7 +87,7 @@ metadata_valid :: proc(r: contracts.Bot_Channel_Vault_Request) -> bool {
 	   r.activation_generation < 1 || r.binding_generation < 1 || r.vault_epoch == 0 ||
 	   (r.provider != "telegram" && r.provider != "whatsapp") {return false}
 	switch r.operation {
-	case "seal","seal_media":
+	case "seal","seal_media",contracts.BOT_CHANNEL_ARTIFACT_OPERATION:
 		return len(r.provider_event_id) > 0 && len(r.provider_event_id) <= 512 &&
 		       utf8.valid_string(r.provider_event_id) && r.reply_message_id == "" && r.source_proof == "" &&
 		       ((r.operation=="seal" && r.input_message_id=="") || valid_id(r.input_message_id))
@@ -110,7 +110,7 @@ convert :: proc(r: contracts.Bot_Channel_Vault_Request, daemon_id: string, now_m
 	digest, digest_ok := contracts.bot_channel_vault_scope_digest(r, context.temp_allocator)
 	if !digest_ok || digest != r.scope_digest do return "", "invalid_request"
 	if daemon_id == "" || r.bridge_id != daemon_id || r.expires_at_ms <= now_ms ||
-	   r.expires_at_ms > now_ms + contracts.BOT_CHANNEL_VAULT_MAX_AGE_MS + CLOCK_SKEW_MS {return "", "stale_placement"}
+	   r.expires_at_ms > now_ms + contracts.bot_channel_vault_max_age(r.operation) + CLOCK_SKEW_MS {return "", "stale_placement"}
 	vid, vid_ok := vault.vault_id_from_hex(r.vault_id)
 	if !vid_ok do return "", "invalid_request"
 	if kr == nil || !vault.keyring_validate(kr) do return "", "vault_locked"
@@ -124,7 +124,7 @@ convert :: proc(r: contracts.Bot_Channel_Vault_Request, daemon_id: string, now_m
 	if r.operation=="open_question" do return open_question(r,string(decoded),kr,allocator)
 
 	if contracts.bot_channel_vault_seals(r.operation) {
-		if len(decoded) > contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT || (r.operation=="seal" && !utf8.valid_string(string(decoded))) {
+		if len(decoded) > max_body || (r.operation=="seal" && !utf8.valid_string(string(decoded))) {
 			return "", "invalid_request"
 		}
 		sealed, ok := vault.seal(decoded, kr, allocator)

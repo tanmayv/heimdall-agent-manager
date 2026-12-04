@@ -52,7 +52,7 @@ import {
 } from '../../api/endpoints/projectFs';
 import { LOSSY_NAME_HINT } from '../../api/endpoints/bridgeFs';
 import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
-import { useFetchTaskChainDetailQuery, useAddChainDirectoryMutation, type TaskChainDirectory } from '../../api/endpoints/tasks';
+import { useFetchTaskChainSummaryQuery, useAddChainDirectoryMutation, type TaskChainDirectory } from '../../api/endpoints/tasks';
 import BridgeDirectoryPicker from '../BridgeDirectoryPicker';
 import SearchInFilesDrawer from './SearchInFilesDrawer';
 import { ProjectCommandPaletteModal } from './ProjectCommandPaletteModal';
@@ -504,7 +504,7 @@ export default function ProjectFilesPanel({
   const { theme } = useTheme();
 
   // Task Chain Directories & Bridge Resolution (REQ-UI-TASK-CHAIN-DIRECTORY-SELECTOR, REQ-UI-DIRECTORY-BRIDGE-DISPLAY)
-  const chainDetailQuery = useFetchTaskChainDetailQuery(
+  const chainDetailQuery = useFetchTaskChainSummaryQuery(
     { chainId: chainId || '' },
     { skip: !chainId, pollingInterval: 120000 }
   );

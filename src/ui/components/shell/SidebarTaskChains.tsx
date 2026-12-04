@@ -1,70 +1,78 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Icon, StatusDot, useInfiniteList } from '@ui';
-import { fetchSidebarTaskChainPage, type ChainListItem } from '../../api/endpoints/tasks';
+import { Icon } from '@ui';
+import { tasksApi, type ChainListItem, type SidebarChainQuery } from '../../api/endpoints/tasks';
 import { subscribeTaskChainCreation, taskChainCreationRevision } from '../../api/taskChainCreationEvents';
 import { selectSearchChains } from '../../store/searchTitleSlice';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { buildRouteHash } from '../../utils/appLocation';
 import { chainConversationRoute } from '../../utils/paneTarget';
 import { navigateToHash } from '../../utils/conversationUrl';
-import { resolveChainConversationAgent } from '../../utils/chainConversation';
+import type { store } from '../../store/store';
 import { searchTaskChainsEncrypted, taskChainSearchErrorMessage } from '../../utils/taskChainSearch';
 import { useAuthUser } from '../auth/AuthUserContext';
-import { chainStatusDot } from '../ui/patterns/commandPaletteLogic';
+import { readSidebarChainPreferences, sidebarChainPreferencesKey, SidebarChainFilters } from './SidebarChainFilters';
+import { useSidebarChainGroups, type SidebarGroupPage } from './useSidebarChainGroups';
 import { VaultText } from '../vault/VaultText';
 import {
-  filterHomeChains, homeChainsFromFlatList, homeChainsFromSearchHits,
+  filterHomeChains, homeChainsFromSearchHits,
   HOME_RECENT_CHAIN_LIMIT, HOME_REMOTE_SEARCH_MIN_CHARS, type HomeChainItem,
 } from '../home/homeChainSearchLogic';
 
 export interface SidebarTaskChainsProps {
   scrollRoot: HTMLElement | null;
   active: boolean;
+  mobile?: boolean;
   currentPath: string;
   onNavigate?: () => void;
   onChainsChange?: (chains: ChainListItem[]) => void;
 }
 
-/** One list inside the navigation scroller. No timer, focus/reconnect fetch,
- * RTK subscription, or per-row task fetch: only initial load, paging, retry and
- * the successful-creation signal can fetch a list page.
- */
-export function SidebarTaskChains({ scrollRoot, active, currentPath, onNavigate, onChainsChange }: SidebarTaskChainsProps) {
-  const dispatch = useDispatch();
+const EMPTY_GROUPS: SidebarGroupPage[] = [];
+
+/** Remount the sidebar's local preferences and request scope on account switch. */
+export function SidebarTaskChains(props: SidebarTaskChainsProps) {
+  const userId = useAuthUser()?.user_id ?? '';
+  return <AccountSidebarChains key={userId} userId={userId} {...props} />;
+}
+
+function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, currentPath, onNavigate, onChainsChange }:
+  SidebarTaskChainsProps & { userId: string }) {
+  const dispatch = useDispatch<typeof store.dispatch>();
   const creationRevision = useSyncExternalStore(subscribeTaskChainCreation, taskChainCreationRevision);
-  const seenCursors = useRef(new Set<string>());
-  const fetchPage = useCallback(async ({ cursor, signal }: { cursor: string; signal: AbortSignal }) => {
-    if (!cursor) seenCursors.current.clear();
-    const page = await fetchSidebarTaskChainPage({ cursor, signal });
-    signal.throwIfAborted();
-    // Reject a cyclic cursor rather than issuing repeated automatic requests.
-    if (page.has_more && seenCursors.current.has(page.next_cursor)) {
-      throw new Error('Task chain pagination did not advance');
+  const [prefs, setPrefs] = useState(() => readSidebarChainPreferences(userId));
+  const updatePrefs = (next: SidebarChainQuery) => {
+    setPrefs(current => JSON.stringify(current) === JSON.stringify(next) ? current : next);
+    if (userId) {
+      try { localStorage.setItem(sidebarChainPreferencesKey(userId), JSON.stringify(next)); } catch { /* storage can be disabled */ }
     }
-    seenCursors.current.add(cursor);
-    return page;
-  }, []);
-  const list = useInfiniteList<ChainListItem>({
-    fetchPage,
-    getItemId: chain => chain.chainId,
-    resetKey: String(creationRevision),
-    root: scrollRoot,
-    rootMargin: '120px',
-  });
-  useEffect(() => { onChainsChange?.(list.items); }, [list.items, onChainsChange]);
-  const loaded = useMemo(() => homeChainsFromFlatList(list.items), [list.items]);
+  };
+  const [collapsed, setCollapsed] = useState(() => new Set<string>());
+  const { state, load, reload } = useSidebarChainGroups(prefs, creationRevision);
+  const groups = state.status === 'ready' ? state.groups : EMPTY_GROUPS;
+  const loaded = useMemo(() => {
+    const byId = new Map<string, ChainListItem>();
+    for (const group of groups) {
+      for (const chain of group.items) if (!byId.has(chain.chainId)) byId.set(chain.chainId, chain);
+    }
+    return [...byId.values()];
+  }, [groups]);
+  useEffect(() => { onChainsChange?.(loaded); }, [loaded, onChainsChange]);
+  const filtered = prefs.filters.length > 0 || prefs.projects.length > 0;
+  // The existing encrypted search API doesn't return delivery predicates.
+  // Preserve remote search for the unfiltered flat view. A scoped search only
+  // matches loaded rows, so remote hits cannot bypass the selected filters.
+  const remoteAllowed = prefs.mode === 'none' && !filtered;
   const titles = useSelector(selectSearchChains) as Record<string, { decryptedTitle?: string }>;
   const unlocked = useSelector(selectIsVaultUnlocked);
-  const user = useAuthUser();
   const [query, setQuery] = useState('');
   const trimmed = query.trim();
-  const searchKey = JSON.stringify([user?.user_id, unlocked, trimmed]);
+  const searchKey = JSON.stringify([userId, unlocked, trimmed, remoteAllowed]);
   const [remote, setRemote] = useState<{
     key: string; rows: HomeChainItem[] | null; state: 'searching' | 'stale' | 'error' | 'idle'; error?: string;
   } | null>(null);
   useEffect(() => {
-    if (!unlocked || trimmed.length < HOME_REMOTE_SEARCH_MIN_CHARS || !user?.user_id) {
+    if (!remoteAllowed || !unlocked || trimmed.length < HOME_REMOTE_SEARCH_MIN_CHARS || !userId) {
       setRemote(null);
       return;
     }
@@ -72,7 +80,7 @@ export function SidebarTaskChains({ scrollRoot, active, currentPath, onNavigate,
     setRemote(null);
     const timer = setTimeout(() => {
       setRemote({ key: searchKey, rows: null, state: 'searching' });
-      searchTaskChainsEncrypted(trimmed, user.user_id!, { limit: HOME_RECENT_CHAIN_LIMIT })
+      searchTaskChainsEncrypted(trimmed, userId, { limit: HOME_RECENT_CHAIN_LIMIT })
         .then(response => {
           if (!cancelled) setRemote({
             key: searchKey, rows: homeChainsFromSearchHits(response.hits, loaded),
@@ -84,30 +92,53 @@ export function SidebarTaskChains({ scrollRoot, active, currentPath, onNavigate,
         });
     }, 150);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [searchKey, trimmed, unlocked, user?.user_id, loaded]);
-  const activeRemote = unlocked && remote?.key === searchKey ? remote : null;
-  const rows = trimmed ? activeRemote?.rows ?? filterHomeChains(loaded, trimmed, titles, Infinity) : loaded;
-  const canPage = active && !trimmed && list.status === 'ready' && list.hasMore && !list.isPaging && !list.pagingError;
-  // Reattach after each page: if the sentinel is still visible, IntersectionObserver
-  // emits its initial entry again. This fills tall viewports and short/duplicate pages.
-  const sentinelRef = useCallback((node: HTMLDivElement | null) => {
-    list.sentinelRef(canPage ? node : null);
-  }, [list.sentinelRef, canPage, list.pagesLoaded]);
+  }, [searchKey, trimmed, unlocked, userId, loaded, remoteAllowed]);
+  const activeRemote = remoteAllowed && unlocked && remote?.key === searchKey ? remote : null;
+  const remoteRows = activeRemote?.rows;
+  const displayed = groups.map(group => ({
+    group,
+    rows: trimmed ? remoteRows ?? filterHomeChains(group.items, trimmed, titles, Infinity) : group.items,
+  }));
+  // The flat endpoint returns no groups when empty, but encrypted search may
+  // still find an authorized hit (for example, on a bridge behind the Hub).
+  const showRemoteOnly = Boolean(remoteRows?.length && !groups.length);
 
   const open = async (event: React.MouseEvent<HTMLAnchorElement>, chain: HomeChainItem) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    const coordinator = await resolveChainConversationAgent(dispatch, chain.chainId, chain.coordinatorAgentInstanceId);
+    // Group rows do not include a coordinator. Resolve only on selection,
+    // through the same cache the destination pane uses, not the full chain detail.
+    const coordinator = chain.coordinatorAgentInstanceId || (await dispatch(
+      tasksApi.endpoints.fetchTaskChainConversation.initiate({ chainId: chain.chainId }, { subscribe: false }),
+    )).data?.coordinatorAgentInstanceId;
     navigateToHash(buildRouteHash(coordinator ? chainConversationRoute(chain.chainId) : `/chains/${encodeURIComponent(chain.chainId)}`, ''));
     onNavigate?.();
   };
+  const renderRow = (chain: HomeChainItem) => (
+    <li key={chain.chainId}>
+      <a href={buildRouteHash(chainConversationRoute(chain.chainId), '')}
+        onClick={event => void open(event, chain)}
+        data-debug-id={'sidebar-chain-row-' + chain.chainId}
+        aria-current={currentPath === chainConversationRoute(chain.chainId) ? 'page' : undefined}
+        title="Open coordinator conversation"
+        className={`flex min-h-11 min-w-0 items-center rounded-xl px-2.5 py-2 hover:bg-neutral-soft ${currentPath === chainConversationRoute(chain.chainId) ? 'bg-neutral-soft font-semibold' : ''}`}>
+        <span className="block truncate text-[13px] font-medium text-primary">
+          <VaultText value={titles[chain.chainId]?.decryptedTitle || chain.title} fallback={chain.chainId} />
+        </span>
+      </a>
+    </li>
+  );
   return (
-    <section aria-label="Task chains" data-debug-id="sidebar-task-chains" className="mt-4 min-w-0 border-t border-subtle pt-3">
-      <h2 className="mb-2 px-2.5 text-xs font-semibold text-muted">Task chains</h2>
+    <section aria-label="Task chains" data-debug-id="sidebar-task-chains" className="mt-4 min-w-0 border-t border-subtle pt-2">
+      <div className="mb-1 flex items-center justify-between gap-2 px-2">
+        <h2 className="text-sm font-medium text-primary">Task chains</h2>
+        <SidebarChainFilters active={active} mobile={mobile} query={prefs} onChange={updatePrefs} />
+      </div>
       <div className="relative mb-2">
         <Icon name="search" size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
-        <input type="search" aria-label="Search task chains" placeholder="Search task chains…"
-          data-debug-id="sidebar-chain-search" value={query} onChange={event => setQuery(event.target.value)}
+        <input type="search" aria-label={remoteAllowed ? 'Search task chains' : 'Search loaded task chains'}
+          placeholder="Search task chains…" data-debug-id="sidebar-chain-search" value={query}
+          onChange={event => setQuery(event.target.value)}
           className="min-h-11 w-full min-w-0 rounded-xl border border-subtle bg-surface pl-9 pr-3 text-base text-primary placeholder:text-muted focus:border-accent focus:outline-none sm:text-sm" />
       </div>
       {activeRemote && activeRemote.state !== 'idle' ? (
@@ -115,42 +146,104 @@ export function SidebarTaskChains({ scrollRoot, active, currentPath, onNavigate,
           {activeRemote.state === 'searching' ? 'Searching unlocked Bridges…' : activeRemote.state === 'stale' ? 'Results may be stale.' : activeRemote.error}
         </p>
       ) : null}
-      <ul aria-label="Task chains" aria-busy={list.isLoadingInitial || list.isPaging} className="space-y-0.5">
-        {(list.status === 'loading' || list.status === 'idle') && !list.items.length ? (
-          <li role="status" className="px-2.5 py-3 text-sm text-muted">Loading task chains…</li>
-        ) : list.status === 'error' && !list.items.length ? null : rows.length === 0 ? (
-          <li data-debug-id="sidebar-chain-empty" className="px-2.5 py-3 text-sm text-muted">
-            {trimmed ? 'No matching task chains.' : 'No task chains yet.'}
-          </li>
-        ) : rows.map(chain => (
-          <li key={chain.chainId}>
-            <a href={buildRouteHash(chainConversationRoute(chain.chainId), '')}
-              onClick={event => void open(event, chain)}
-              data-debug-id={`sidebar-chain-row-${chain.chainId}`}
-              aria-current={currentPath === chainConversationRoute(chain.chainId) ? 'page' : undefined}
-              title="Open coordinator conversation"
-              className={`flex min-h-11 min-w-0 items-center gap-2 rounded-xl px-2.5 py-2 hover:bg-neutral-soft ${currentPath === chainConversationRoute(chain.chainId) ? 'bg-neutral-soft font-semibold' : ''}`}>
-              <StatusDot size="sm" {...chainStatusDot(chain.status)} label={chain.status || 'unknown'} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13px] font-medium text-primary">
-                  <VaultText value={titles[chain.chainId]?.decryptedTitle || chain.title} fallback={chain.chainId} />
-                </span>
-                {chain.projectName ? <span className="block truncate text-xs text-muted"><VaultText value={chain.projectName} /></span> : null}
-              </span>
-            </a>
-          </li>
-        ))}
-      </ul>
-      {list.status === 'error' || list.pagingError ? (
+      {state.status === 'loading' ? (
+        <p role="status" className="px-2.5 py-3 text-sm text-muted">Loading task chains…</p>
+      ) : state.status === 'error' ? (
         <div role="status" className="px-2.5 py-2 text-xs text-muted">
-          <p>{list.pagingError ? 'Could not load more task chains.' : 'Could not load task chains.'}</p>
-          <button type="button" data-debug-id="sidebar-chain-retry" onClick={list.pagingError ? list.loadMore : list.reload}
-            className="min-h-11 rounded-xl px-3 text-sm text-accent hover:bg-neutral-soft">Retry</button>
+          <p>Could not load task chains.</p>
+          <Retry onClick={reload} />
         </div>
-      ) : null}
-      {list.isLoadingInitial && list.items.length > 0 ? <p role="status" className="px-2.5 py-3 text-xs text-muted">Refreshing task chains…</p> : null}
-      {list.isPaging ? <p role="status" className="px-2.5 py-3 text-xs text-muted">Loading more task chains…</p> : null}
-      <div ref={sentinelRef} data-debug-id="sidebar-chain-sentinel" aria-hidden="true" className="h-px" />
+      ) : showRemoteOnly ? (
+        <ul aria-label="Task chains">{remoteRows?.map(renderRow)}</ul>
+      ) : !displayed.some(({ rows }) => rows.length) && (trimmed || !displayed.some(({ group }) => group.nextCursor)) ? (
+        <p data-debug-id="sidebar-chain-empty" className="px-2.5 py-3 text-sm text-muted">
+          {trimmed && !remoteAllowed ? 'No matching loaded chains.' : trimmed || filtered ? 'No matching task chains.' : 'No task chains yet.'}
+        </p>
+      ) : (
+        <div className={prefs.mode === 'none' ? undefined : 'divide-y divide-subtle'}>
+          {displayed.map(({ group, rows }) => {
+            const key = prefs.mode + ':' + group.key;
+            if (trimmed && !rows.length) return null;
+            const label = prefs.mode === 'none' ? '' : group.key === 'pending' ? 'With pending work' :
+              group.key === 'active_agents' ? 'With active agents' : group.label;
+            return <ChainGroup key={key} group={group} label={label}
+              collapsed={prefs.mode !== 'none' && collapsed.has(key)}
+              toggle={() => setCollapsed(current => {
+                const next = new Set(current);
+                if (next.has(key)) next.delete(key);
+                else next.add(key);
+                return next;
+              })}
+              scrollRoot={scrollRoot} active={active && !trimmed} load={load}>
+              {rows.map(renderRow)}
+            </ChainGroup>;
+          })}
+        </div>
+      )}
     </section>
+  );
+}
+
+function Retry({ onClick }: { onClick: () => void }) {
+  return <button type="button" data-debug-id="sidebar-chain-retry" onClick={onClick}
+    className="min-h-11 rounded-xl px-3 text-sm text-accent hover:bg-neutral-soft">Retry</button>;
+}
+
+function ChainGroup({ group, label, collapsed, toggle, scrollRoot, active, load, children }: {
+  group: SidebarGroupPage;
+  label: string;
+  collapsed: boolean;
+  toggle: () => void;
+  scrollRoot: HTMLElement | null;
+  active: boolean;
+  load: (key: string, cursor: string, explicitRetry?: boolean) => void;
+  children: React.ReactNode;
+}) {
+  const bodyId = useId();
+  const sentinel = useRef<HTMLDivElement>(null);
+  const { key, nextCursor, paging, pageError } = group;
+  const scrollable = Boolean(label && (group.total > 5 || group.items.length > 5));
+  const observe = active && !collapsed && !paging && !pageError && Boolean(nextCursor);
+  useEffect(() => {
+    const node = sentinel.current;
+    if (!observe || !nextCursor || !scrollRoot || !node || typeof IntersectionObserver === 'undefined') return;
+    let observing = true;
+    const observer = new IntersectionObserver(entries => {
+      if (observing && entries.some(entry => entry.isIntersecting && entry.intersectionRatio > 0)) load(key, nextCursor);
+    }, { root: scrollRoot, threshold: 1 });
+    observer.observe(node);
+    return () => { observing = false; observer.disconnect(); };
+  }, [observe, scrollRoot, key, nextCursor, load]);
+
+  return (
+    <div data-chain-group={key}>
+      {label ? (
+        <button type="button" id={bodyId + '-label'} aria-expanded={!collapsed} aria-controls={bodyId} onClick={toggle}
+          className="flex min-h-9 w-full items-center gap-1 rounded-md px-2 text-left text-xs font-semibold text-muted hover:bg-neutral-soft">
+          <Icon name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
+          <span className="truncate"><VaultText value={label} fallback={key} /></span>
+          <span className="shrink-0 tabular-nums">· {group.total}</span>
+        </button>
+      ) : null}
+      <div id={bodyId} hidden={collapsed}
+        tabIndex={scrollable ? 0 : undefined} role={scrollable ? 'region' : undefined}
+        aria-labelledby={scrollable ? bodyId + '-label' : undefined}
+        className={scrollable ? 'max-h-[14.25rem] overflow-y-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent' : undefined}>
+        {!collapsed ? (
+          <>
+            <ul aria-labelledby={label ? bodyId + '-label' : undefined} aria-label={label ? undefined : 'Task chains'} aria-busy={paging}
+              className={label ? 'space-y-0.5 pl-2' : 'space-y-0.5'}>{children}</ul>
+            {paging ? <p role="status" className="flex items-center gap-1.5 px-2.5 py-2 text-xs text-muted"><Icon name="refresh" size={12} className="motion-safe:animate-spin" />Loading more chains…</p> : null}
+            {pageError && nextCursor ? (
+              <div role="status" className="px-2.5 py-2 text-xs text-muted">
+                <p>Could not load more task chains.</p>
+                <Retry onClick={() => load(key, nextCursor, true)} />
+              </div>
+            ) : null}
+            {observe ? <div ref={sentinel} data-debug-id="sidebar-chain-sentinel" aria-hidden="true" className="h-px" /> : null}
+          </>
+        ) : null}
+      </div>
+    </div>
   );
 }

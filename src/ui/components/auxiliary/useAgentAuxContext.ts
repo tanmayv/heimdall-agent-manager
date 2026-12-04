@@ -3,7 +3,7 @@ import { useFetchAgentInstanceQuery } from '../../api/endpoints/agents';
 import { useFetchConversationQuery } from '../../api/endpoints/chats';
 import { useFetchProjectQuery } from '../../api/endpoints/projects';
 import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
-import { useFetchTaskChainDetailQuery } from '../../api/endpoints/tasks';
+import { useFetchTaskChainSummaryQuery } from '../../api/endpoints/tasks';
 import { chainParticipantIdsFromMembers } from '../../store/auxTabGuards';
 import { resolveProjectExplorerAccess, type ProjectExplorerAccess } from '../chat/projectVcsExperiment';
 import { resolveProjectBridgeShellCwd } from '../shells/interactiveShellLaunch';
@@ -91,7 +91,7 @@ export function useAgentAuxContext(
     isFetching: isProjectFetching,
   } = useFetchProjectQuery({ projectId }, { skip: !projectId });
   const { data: experimentsData, isError: isExperimentsError } = useFetchExperimentsQuery();
-  const { data: chainData } = useFetchTaskChainDetailQuery(
+  const { data: chainData } = useFetchTaskChainSummaryQuery(
     { chainId },
     { skip: !chainId },
   );

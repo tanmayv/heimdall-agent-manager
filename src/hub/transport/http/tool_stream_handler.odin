@@ -10,6 +10,9 @@ import domain "odin_test:hub/domain"
 import agent_service "odin_test:hub/service/agent"
 import auth_service "odin_test:hub/service/auth"
 import live "odin_test:lib/tool_live"
+import events "odin_test:hub/service/events"
+import ws "odin_test:lib/ws"
+import budget "odin_test:lib/budget"
 
 tool_stream_pong :: proc(ctx: rawptr, socket: net.TCP_Socket, payload: string) -> bool {
     return agent_service.tool_stream_write((^agent_service.Agent_Service)(ctx), socket, payload, 0xA)
@@ -44,6 +47,10 @@ tool_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket) {
         return
     }
     if !write_user_ws_upgrade_response(client, user_ws_accept_key(key)) do return
+    // Budget admission (Q0 4): ws.connect and ws.tool.
+    tool_lease, admitted := ws_admit(.Tool, auth.user_id, client)
+    if !admitted do return
+    defer budget.release(&tool_lease)
     // The request arena lives for this whole upgraded socket. Reader buffers
     // use the heap; JSON/repository scratch is reclaimed after every frame.
     context.allocator = runtime.heap_allocator()
@@ -56,7 +63,12 @@ tool_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket) {
         }
     }
     viewer := agent_service.tool_stream_open(h.agents, auth.user_id, client, authorize, &authorization)
-    if viewer == nil do return
+    if viewer == nil {
+        // The global viewer table is full (or the service is stopping): say so with a
+        // close frame instead of dropping the socket silently (Q0 9).
+        tool_stream_refuse_full(client)
+        return
+    }
     // The HTTP request reader is the socket owner. Stop/join the sole writer
     // before returning to the router, which closes the descriptor.
     defer agent_service.tool_stream_close(h.agents, viewer)
@@ -104,4 +116,13 @@ tool_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket) {
             tool_stream_error(h, client, "unknown_type", "expected subscribe or ping")
         }
     }
+}
+
+// tool_stream_refuse_full closes a socket the tool-activity service could not take
+// (global viewer table full) with 1013, which the UI treats as transient.
+tool_stream_refuse_full :: proc(client: net.TCP_Socket) {
+    _ = net.set_option(client, .Send_Timeout, 5 * time.Second)
+    buf: [64]byte
+    payload := events.user_ws_close_frame_payload(buf[:], WS_CLOSE_TRY_AGAIN_LATER, "tool stream viewers full")
+    _ = ws.write_server_opcode(client, 0x8, payload, true)
 }

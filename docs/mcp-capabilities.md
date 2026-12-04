@@ -2,7 +2,7 @@
 
 `mcp:chains` alone gives three tools: `chains.list`, `chains.get` and
 `events.wait`. Existing connections with only that scope do not gain messaging,
-task, agent, instance, memory, project, issue or artifact permissions through a
+task, agent, instance, memory, project, issue, artifact or apps permissions through a
 refresh, deployment or hosted-decryption opt-in. `chains.message` sends to a chain's
 coordinator and has its own scope, `mcp:chains:message`. `chains.create` needs
 `mcp:instances:control`, because it launches a coordinator. External task leases are
@@ -18,10 +18,13 @@ Instance control adds `instances.create/start/stop/reconfigure`, `chains.create`
 Chain messaging adds `chains.message`. Memory and project
 read add `list/get`; their writes add `create/update/archive`. Issue read adds
 `list/get`; issue write adds `create/update/delete/comment`. Artifact read adds
-`artifacts.list/get`; artifact write adds `artifacts.create/update/delete`.
+`artifacts.list/get`; artifact write adds `artifacts.create/update/delete`. Apps read
+(`mcp:apps:read`) adds `apps.list`, `apps.get` and `apps.runs`; apps write
+(`mcp:apps:write`) adds `apps.create`, `apps.update` and `apps.configure`
+([Apps](#apps)). Neither implies the other.
 
 The optional scopes are `mcp:<resource>:read` and `mcp:<resource>:write` for tasks,
-agents, memories, projects, issues and artifacts. Runtime sessions use
+agents, memories, projects, issues, artifacts and apps. Runtime sessions use
 `mcp:instances:read` and `mcp:instances:control`; runtime discovery belongs to the
 read permission. Task placement configuration belongs to task write. Write does
 not imply read. Approval authority and permission-mode escalation are excluded.
@@ -33,6 +36,15 @@ OAuth request order is normalized, but unknown/duplicate scopes are rejected.
 The consent page starts all additional permissions unchecked and can select only
 a subset of the request. A client that requests only the legacy scope cannot
 receive broader rights: it must start a new authorization requesting them.
+Settings → Devices → AI connections lists each connection's granted permissions
+(the signed scope, returned as `scope` by `GET /api/v1/mcp/oauth/connections`).
+To add permissions, disconnect there and reconnect the connector, then select
+them on the consent page.
+
+The signed order of the capabilities is append-only: `mcp:apps:read` and
+`mcp:apps:write` come after `mcp:chains:message`, so every scope string signed
+before them stays valid with exactly the rights it listed. Existing connections do
+not gain the apps permissions; reconnect to request them.
 
 Legacy consent uses version 1 and `heimdall-mcp-consent/v1`. Expanded consent uses
 version 2 and a distinct `heimdall-mcp-consent/v2` signature domain, with the full
@@ -76,7 +88,7 @@ rejected. A conflict names its reason when the Hub has a code for it:
 | --- | --- |
 | `conflict: task_leased (title, reviewers)` | a worker holds the task; the listed arguments cannot change until the lease ends |
 | `conflict: task_draft` | draft tasks take no comments |
-| `conflict: chain_draft` | publish the chain first |
+| `conflict: chain_draft` | the chain is a draft: publish it first, or close it with cancel or archive |
 | `conflict: chain_inactive` | the chain is not active |
 | `conflict: already_published` | the task or chain is already published |
 | `conflict: invalid_transition` | the chain cannot go to that status from its current one |
@@ -428,6 +440,144 @@ after settings commit keeps that policy and prevents new target work. Already
 accepted native work continues its existing lifecycle; revocation does not undo
 the settings commit. Recovery stores public grant bindings, never raw tokens.
 
+## Apps
+
+Apps & Scripts ([apps-api.md](apps-api.md)) are readable with `mcp:apps:read` and
+writable with `mcp:apps:write`. Every call goes through the apps service as the
+owner, so `app_authorize` decides access exactly as for the owner's own HTTP calls:
+another owner's app or run answers like a missing one. Grants (which machines may run
+an app), secret values, volume deletion and app deletion stay owner-only in the
+Heimdall UI; no MCP tool reaches them.
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `apps.list` | `project_id?` | `{apps, count}`: each app with slug, state, publish rule, newest version, `checked_at`/`check_error` and both environments (`prod`, `dev`) with status, `update_available`, `url`, newest run, role bindings and `granted_on` |
+| `apps.get` | `app_id` | `{app}`: as in the list, plus up to 20 `versions` newest first (`versions_truncated` when there are more), and per environment `grants` (`bridge_id`, `granted_at`, `state`: `granted` or the code a bridge would refuse with now), `secrets`, `secrets_missing` and `package_known` |
+| `apps.runs` | `app_id` + `env`, `limit?` (default 50, max 200); or `run_id` alone | `{app_id, env, env_id, runs, count}` newest first; or `{run}` with its `processes` and the bridge of each |
+| `apps.create` | `request_id`, `project_id`, `name`, `description?`, `manifest_path`, `release: {kind: branch\|tag, ref}` | `{app_id, slug, revision, status, changed}` |
+| `apps.update` | `request_id`, `app_id`, `expected_revision`, and at least one of `name`, `description`, `release` | `{app_id, slug, revision, status, changed, regrant_required?}` |
+| `apps.configure` | `request_id`, `app_id`, `env` (`prod`\|`dev`), `action`: `bind` (`role`, `bridge_id`), `unbind` (`role`) or `check` | bind/unbind: `{app_id, env, env_id, action, role, bridge_id?, status, changed}`; check: also `found`, `version_id` (prod), `commit` or `reason` |
+| `apps.control` | `request_id`, `app_id`, `env`, `action`: `start`/`restart` (`version?` prod, `commit?` dev), `stop`, `rollback` (prod, `version?`), `run_script` (`script`, `inputs?`, `version?`\|`commit?`) or `stop_run` (`run_id`) | `{app_id, env, env_id, action, status, changed, run?, note?}` |
+
+Secret status is what `list_secrets` shows: `name`, `set`, `version`, the reference
+source (`from`) and `changed_at`, never a value or ciphertext. `secrets_missing`
+lists the names the environment's known package (its processes and scripts)
+declares that have no value; it is empty when `package_known` is false. `apps.get`
+asks each bound or granted bridge for its grant state, as the Apps page does.
+Stored script inputs never hold a secret.
+
+An app's name and description may be vault-sealed. They are opened like project
+names, through the device or hosted read relay: only `app` records with `app_id`,
+`name`, `description` (or `name_error`/`description_error` = `field_too_large` past
+48 KiB) are relayed, and the Hub merges the opened text into the reply. A reply that
+cannot be opened is `decryption_unavailable`; a sealed value is never returned.
+`apps.runs`, and `apps.list` with no apps, relay nothing and need no decrypting party.
+
+### App writes
+
+`apps.create` records an app and its `prod` and `dev` environments in one of the
+owner's projects. The manifest `.ninjy/apps/<slug>.json` must already be committed:
+`manifest_path` names it and gives the slug, and the Hub learns its contents later
+from a granted bridge. `release` is the prod publish rule, a branch or a tag pattern.
+A new app runs nowhere until the owner grants machines in the UI.
+
+`apps.update` changes `name`, `description` or `release`; omitted fields stay and the
+manifest path cannot change. `expected_revision` is the `revision` of `apps.get`,
+`apps.list` or the last write (a hash of the stored settings); a stale one returns
+`revision_conflict: read apps.get again ...`. A new release rule takes effect with the
+next check, and the owner must grant machines again because a grant names the rule:
+the result then says `regrant_required: true`. The same rule again is a `noop`.
+
+`name` (1-120 bytes) and `description` (at most 4000 bytes) are sealed before the apps
+service sees them, as for projects: the Hub relays only those two fields to the
+device or hosted party as a `seal_resource` job for `apps.create`/`apps.update`
+(`vault.CONTROL_SEAL_APP`), checks that each sealed value is an envelope of the
+grant's vault and epoch, and stores the ciphertext. Results carry ids and codes,
+never the name or description.
+
+`apps.configure` acts on one environment:
+
+- `bind` places `role` on one of the owner's bridges (`bridge_id`), counting from the
+  next start. Another owner's or a missing bridge returns
+  `not_found: check bridge_id with bridges.list`. Once the environment's package is
+  known, the role must be one the manifest declares for a process or script, else
+  `role_unknown: ...`; before that any manifest identifier is accepted. Binding an
+  unchanged role is a `noop`. Binding never grants.
+- `unbind` removes the binding of `role`; a role that is not bound is a `noop`.
+- `check` looks for a new version now through a bound or granted bridge, as the
+  Apps page's Check does. No transaction stays open while the bridge is asked. A
+  look that fails is a result, `found: false` with a `reason` code (`grant_missing`,
+  `bridge_offline`, `rule_changed`, ...), never the bridge's message.
+
+All three take a `request_id` (up to 128 bytes): the receipt is stored with the
+change, and the same `request_id` with the same arguments returns the stored result
+(`apps.create` adds `replayed: true`) without sealing again; changed arguments return
+`idempotency_conflict`. A refusal of the apps service is a fixed code
+(`app_exists`, `app_delete_pending`, `invalid_arguments`, `not_found: ...`), never its
+message.
+
+### App control
+
+`apps.control` runs or stops one environment through the same service calls as the
+Apps page, as the owner, with the AI connection recorded as the one that acted:
+
+| `action` | Service call | Notes |
+| --- | --- | --- |
+| `start` | `run_app` | prod: the newest published version, or `version`; dev: the newest commit of the publish rule, or `commit`. Starting what already runs returns `status: noop` with that run |
+| `restart` | `run_app` (replace) | runs anew; the old run stops in the same step |
+| `stop` | `stop_app` | stops the app; scripts go on. Already stopped is `noop`; `run` is the newest app run |
+| `rollback` | `rollback` | prod only: `version`, or the one before the version that ran last (`no_previous_version`) |
+| `run_script` | `run_script` | `script` with `inputs`, a JSON object of plain values; the running app's version unless `version`/`commit` is given |
+| `stop_run` | `stop_run` | one run of this app and environment (`run_id` from `apps.runs`); another one reads as missing; an ended run is `noop` |
+
+`version` is a published version number and runs only in prod; `commit` is a full
+commit id and runs only in dev. `run` is the run as `apps.runs` shows it. `note` is a
+reason code (such as `bridge_offline`) when the newest version could not be looked up
+and the newest known one is used instead.
+
+**Plain inputs only.** MCP cannot seal a file or a secret for a script, so
+`run_script` refuses, before anything is recorded, a script whose manifest declares a
+`file` or `secret` input that is required or named in `inputs`:
+`inputs_need_ui: this script takes a file or secret input; run it from the Heimdall
+UI or ham-ctl`. Inputs that do not match the script's definitions return
+`inputs_invalid: ...` without naming a value. Stored inputs therefore never hold a
+secret.
+
+**Missing secrets.** A start refused because the package declares secrets that have
+no value returns
+`secret_missing: set these secrets in the Heimdall UI (app Settings), then start again: API_KEY, DB_URL`:
+the names of the caller's own app's missing secrets, never a value. Ask the owner to
+set them; no MCP tool sets secret values. Other refusals pass through as their codes
+(`already_running`, `app_archived`, `no_processes`, `no_machine`, `app_volume_in_use`,
+`bridge_offline`, `vault_locked`, `not_found: check app_id, env, version and run_id
+with apps.get and apps.runs`), never the service's message.
+
+**Attribution (REQ-MCPAPP-6).** Runs started or stopped through MCP, and the
+environment's desired state, record the actor `{kind: "mcp", id: <grant id>}` in
+`started_by`, `stopped_by` and `desired_changed_by` (`App_Actor_Kind.Mcp`; the kind is
+plain text in the existing columns, so no migration). The Apps page shows "by an AI
+connection"; `apps.runs` and the HTTP API return the actor as stored. The same
+principal without an AI connection (`Internal_User` with no grant) is still recorded
+as `internal`.
+
+**Idempotency.** A start may ask a bridge for the newest version, so the action runs
+with no transaction open and its receipt is stored afterwards. One `apps.control` runs
+at a time on the Hub; a call that arrives meanwhile returns `busy: ... retry with the
+same request_id`. The same `request_id` with the same arguments returns the stored
+result; changed arguments return `idempotency_conflict`. A refusal stores no receipt,
+so retrying after fixing its cause (for example setting a secret) works with the same
+`request_id`.
+
+### Experiment and refusals
+
+Every apps tool first checks the owner's `apps` experiment. When it is off the tool
+returns the fixed code `apps_experiment_disabled`, without echoing any argument.
+A missing or foreign record returns `not_found: check <arguments> with <tools>`
+(`project_id` with `projects.list`, `app_id` with `apps.list`, `app_id, env and
+run_id` with `apps.list and apps.runs`, `app_id and bridge_id` with `apps.list and
+bridges.list` for `apps.configure`, or `app_id, env, version and run_id` with
+`apps.get and apps.runs` for `apps.control`).
+
 ## Memories, projects and issues
 
 Resource writes require a stable `request_id` (up to 128 bytes); edits, archives,
@@ -561,9 +711,16 @@ new grant: it does not authorize replaying the old grant's receipts.
 
 `tasks.update` and `tasks.control` require `expected_revision` from `tasks.get`.
 `chains.configure` requires `expected_revision` from the chain's
-`configuration_revision`. Revisions cover complete stored native records and
-fleet configuration, and a task's revision also its own active dependencies,
-including same-timestamp native edits. A conflict requires a fresh read and a
+`configuration_revision`. A task's revision covers its complete stored native
+record and its own active dependencies, including same-timestamp native edits.
+`configuration_revision` covers only chain configuration: the chain's title,
+description, status, publish state, kind, coordinator and caps (`max_parallel`,
+`review_reserve`), plus each fleet row's agent, bridge, provider, profile, model,
+capacity, warm and idle settings, pause and bridge selections. Timestamps, work
+and summary fields and task data are left out, so creating, updating or
+controlling a task does not change it. One exception: an assignee or reviewer
+without a fleet row in the chain gets one added on `tasks.create` or
+`tasks.update`, and that new row changes `configuration_revision`. A conflict requires a fresh read and a
 new intentional request ID; an identical successful retry is resolved before
 checking its now-old revision.
 
@@ -579,9 +736,9 @@ their launch reservations; a nested savepoint release does not transfer cleanup
 responsibility away from the outer transaction.
 
 `chains.update` edits or closes an owned chain. It also takes the chain's
-`configuration_revision`, which hashes the whole stored chain row (title,
-description, status and publish state included) plus its fleet. One call does one
-thing:
+`configuration_revision` (chain configuration and fleet rows, described above),
+so a concurrent title, description, status or fleet edit is a
+`revision_conflict`. One call does one thing:
 
 - `title` and/or `description`, sealed like other prose; an empty description
   clears it and is stored empty. Drafts can be edited.
@@ -590,8 +747,11 @@ thing:
   again, `chain_incomplete` means an included work item is unresolved.
 - `action` `cancel`, `archive` or `reopen`. Cancel stops leases and cancels open
   tasks, and a cancelled chain can only be archived. Archive stops leases. Reopen
-  returns a completed or archived chain to active. A draft chain returns
-  `conflict: chain_draft` and any other transition `conflict: invalid_transition`; a
+  returns a completed or archived chain to active. A draft chain can be cancelled
+  or archived: it takes that status, its open draft tasks are cancelled, and
+  nothing is started or dispatched; it stays a draft and cannot be published
+  (`conflict: chain_inactive`). Complete or reopen on a draft returns
+  `conflict: chain_draft`, and any other transition `conflict: invalid_transition`; a
   chain already in that status returns `noop`.
 
 Lease stops, the server reap and the member notice run only after the outer
@@ -600,7 +760,7 @@ needs a browser or bridge that knows `chains.update`; an older one refuses the j
 and the call returns `decryption_unavailable`.
 
 `chains.create`, `chains.get` and `chains.list` report `publish_state` (`draft` or `published`),
-since a draft chain's status is `active`. A device older than this field omits it.
+since a draft chain's status is `active` until it is cancelled or archived. A device older than this field omits it.
 
 To offload work, configure chain staffing with `chains.configure` action `fleet`,
 an owned durable `agent_id` and explicit owned online `bridge_id`. The bridge
@@ -622,9 +782,10 @@ precedence is bridge-agent override, bridge default, then legacy chain selection
 only until that bridge's first Apply, then catalog fallback for missing legacy
 values.
 Then create the task with matching
-`assignee_agent_id` and `bridge_id`. A draft chain retains draft tasks; publishing
-the chain through action `publish` validates briefs and activates native
-dispatch. Creating on a live chain publishes immediately and can dispatch.
+`assignee_agent_id` and `bridge_id`. `tasks.create` requires `assignee_agent_id`
+(`assignee_required` without it). A draft chain retains draft tasks; publishing
+the chain through action `publish` validates the briefs of tasks that are not
+cancelled and activates native dispatch. Creating on a live chain publishes immediately and can dispatch.
 The native matcher retains its capacity, eligibility, review and lease rules.
 Staffing-only configuration preserves existing legacy runtime selections.
 For an unconfigured bridge, legacy explicit provider/profile/model selections

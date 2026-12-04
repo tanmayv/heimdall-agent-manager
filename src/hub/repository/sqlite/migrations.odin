@@ -858,6 +858,47 @@ MIGRATION_293_ATTENTION_AUTOMATION_CARDS :: #load("migrations/293_attention_auto
 
 MIGRATION_294_EXTENSION_VERSION_SYNC :: #load("migrations/294_extension_version_sync_0_5_108.sql", string)
 
+MIGRATION_295_EXTENSION_VERSION_SYNC :: #load("migrations/295_extension_version_sync_0_5_109.sql", string)
+
+MIGRATION_296_EXTENSION_VERSION_SYNC :: #load("migrations/296_extension_version_sync_0_5_110.sql", string)
+
+MIGRATION_297_EXTENSION_VERSION_SYNC :: #load("migrations/297_extension_version_sync_0_5_111.sql", string)
+
+MIGRATION_298_EXTENSION_VERSION_SYNC :: #load("migrations/298_extension_version_sync_0_5_112.sql", string)
+// Per-owner budgets: plan_quotas and account_quota_overrides (key-value quotas).
+MIGRATION_BUDGETS_001_QUOTA_TABLES :: #load("migrations/budgets_001_quota_tables.sql", string)
+MIGRATION_BUDGETS_002_ACCOUNT_USAGE :: #load("migrations/budgets_002_account_usage.sql", string)
+
+MIGRATION_299_EXTENSION_VERSION_SYNC :: #load("migrations/299_extension_version_sync_0_5_113.sql", string)
+
+MIGRATION_300_EXTENSION_VERSION_SYNC :: #load("migrations/300_extension_version_sync_0_5_114.sql", string)
+
+MIGRATION_301_EXTENSION_VERSION_SYNC :: #load("migrations/301_extension_version_sync_0_5_115.sql", string)
+
+MIGRATION_302_EXTENSION_VERSION_SYNC :: #load("migrations/302_extension_version_sync_0_5_116.sql", string)
+
+MIGRATION_303_EXTENSION_VERSION_SYNC :: #load("migrations/303_extension_version_sync_0_5_117.sql", string)
+
+MIGRATION_305_BRIDGE_TOKENS_LIVE_SCOPE :: #load("migrations/305_bridge_tokens_live_scope.sql", string)
+
+MIGRATION_306_TASK_KEYS :: #load("migrations/306_task_keys.sql", string)
+
+MIGRATION_307_EXTENSION_VERSION_SYNC :: #load("migrations/307_extension_version_sync_0_5_118.sql", string)
+MIGRATION_308_WORK_DELIVERY :: #load("migrations/308_work_delivery.sql", string)
+MIGRATION_309_WORK_DELIVERY_INVENTORY :: #load("migrations/309_work_delivery_inventory.sql", string)
+MIGRATION_310_WORK_DELIVERY_LEASE :: #load("migrations/310_work_delivery_lease.sql", string)
+MIGRATION_311_WORK_DELIVERY_ACTIONS :: #load("migrations/311_work_delivery_actions.sql", string)
+MIGRATION_311_WORK_DELIVERY_OWNER_LEGACY_GUARD :: #load("migration_variants/311_work_delivery_owner_legacy_guard.sql", string)
+
+MIGRATION_312_EXTENSION_VERSION_SYNC :: #load("migrations/312_extension_version_sync_0_5_119.sql", string)
+
+MIGRATION_313_EXTENSION_VERSION_SYNC :: #load("migrations/313_extension_version_sync_0_5_120.sql", string)
+MIGRATION_314_INTEGRATION_LINKS :: #load("migrations/314_integration_links.sql", string)
+MIGRATION_315_WORK_DELIVERY_DETAILS :: #load("migrations/315_work_delivery_details.sql", string)
+MIGRATION_316_WORK_DELIVERY_PATH_INVENTORY :: #load("migrations/316_work_delivery_path_inventory.sql", string)
+
+MIGRATION_317_EXTENSION_VERSION_SYNC :: #load("migrations/317_extension_version_sync_0_5_121.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1188,6 +1229,10 @@ migration_order :: [?]string {
 	"289_attention_refresh.sql",
 	"290_extension_version_sync_0_5_105.sql",
 	"291_extension_version_sync_0_5_106.sql",
+	"292_extension_version_sync_0_5_107.sql",
+	"293_attention_automation_cards.sql",
+	"294_extension_version_sync_0_5_108.sql",
+	"295_extension_version_sync_0_5_109.sql",
 	"apps_001.sql",
 	"apps_002_grants.sql",
 	"apps_003_session_run.sql",
@@ -1195,9 +1240,34 @@ migration_order :: [?]string {
 	"apps_005_newest_version.sql",
 	"apps_005_secrets.sql",
 	"apps_006_links.sql",
-	"292_extension_version_sync_0_5_107.sql",
-	"293_attention_automation_cards.sql",
-	"294_extension_version_sync_0_5_108.sql",
+	"apps_007_registry.sql",
+	"296_extension_version_sync_0_5_110.sql",
+	"apps_008_delete.sql",
+	"voice_001.sql",
+	"voice_002_note_intake.sql",
+	"voice_003_generation_fence.sql",
+	"297_extension_version_sync_0_5_111.sql",
+	"298_extension_version_sync_0_5_112.sql",
+	"budgets_001_quota_tables.sql",
+	"budgets_002_account_usage.sql",
+	"299_extension_version_sync_0_5_113.sql",
+	"300_extension_version_sync_0_5_114.sql",
+	"301_extension_version_sync_0_5_115.sql",
+	"302_extension_version_sync_0_5_116.sql",
+	"303_extension_version_sync_0_5_117.sql",
+	"305_bridge_tokens_live_scope.sql",
+	"306_task_keys.sql",
+	"307_extension_version_sync_0_5_118.sql",
+	"308_work_delivery.sql",
+	"309_work_delivery_inventory.sql",
+	"310_work_delivery_lease.sql",
+	"311_work_delivery_actions.sql",
+	"312_extension_version_sync_0_5_119.sql",
+	"313_extension_version_sync_0_5_120.sql",
+	"314_integration_links.sql",
+	"315_work_delivery_details.sql",
+	"316_work_delivery_path_inventory.sql",
+	"317_extension_version_sync_0_5_121.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1255,6 +1325,25 @@ run_migrations :: proc(
          mark_migration_applied(conn,name)
          continue
         }
+		if name=="voice_002_note_intake.sql" && table_column_exists(conn,"conversation_message_requests","body_digest") &&
+		   sqlite_object_exists(conn,"idx_chat_transcribing_recent") && sqlite_object_exists(conn,"idx_chat_voice_note_owner_recent") {
+			mark_migration_applied(conn,name)
+			continue
+		}
+		if name=="voice_003_generation_fence.sql" && table_column_exists(conn,"chat_messages","transcription_generation") {
+			mark_migration_applied(conn,name)
+			continue
+		}
+		// The attention update trigger references the bridge_id column, which
+		// older installations may only have received via the post-loop upgrade.
+		if name == "306_task_keys.sql" && !migration_applied(conn, name) && !upgrade_task_bridge_schema(conn) {
+			return false, domain.domain_error(.Internal_Error, "task key migration prerequisite failed")
+		}
+		// The final index proves that the transactional task key backfill committed.
+		if name == "306_task_keys.sql" && !migration_applied(conn, name) && sqlite_object_exists(conn, "idx_tasks_chain_key") {
+			mark_migration_applied(conn, name)
+			continue
+		}
 		if migration_applied(conn, name) do continue
 		// The reset commits atomically before its ledger entry. Its LAST index
 		// plus the absence of the old schema proves the exec-to-mark gap; do
@@ -1757,9 +1846,19 @@ run_migrations :: proc(
 		// 260 on a database with owner legacy source fences: a fence trigger
 		// reads task_leases.review_role, so the variant that keeps that column
 		// runs under the same ledger name.
-		if name == "260_drop_fleet_roles.sql" && owner_legacy_fences_present(conn) {
-			delete(sql)
-			sql = strings.clone(MIGRATION_260_DROP_FLEET_ROLES_OWNER_LEGACY)
+		if (name == "260_drop_fleet_roles.sql" || name == "308_work_delivery.sql" || name == "311_work_delivery_actions.sql") &&
+		   owner_legacy_fences_present(conn) {
+			base_sql := sql
+			switch name {
+			case "260_drop_fleet_roles.sql":
+				sql = strings.clone(MIGRATION_260_DROP_FLEET_ROLES_OWNER_LEGACY)
+			case "308_work_delivery.sql":
+				sql, _ = strings.replace_all(base_sql, "/* writable chain */ 1",
+					"NOT EXISTS (SELECT 1 FROM owner_legacy_migrations m WHERE m.chain_id=task_chains.chain_id AND m.state IN ('frozen','imported'))")
+			case "311_work_delivery_actions.sql":
+				sql = strings.concatenate({base_sql, MIGRATION_311_WORK_DELIVERY_OWNER_LEGACY_GUARD})
+			}
+			delete(base_sql)
 		}
 		if sql == "" {
 			return false, domain.domain_error(
@@ -1809,6 +1908,30 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "317_extension_version_sync_0_5_121.sql" do return strings.clone(MIGRATION_317_EXTENSION_VERSION_SYNC)
+	if name == "316_work_delivery_path_inventory.sql" do return strings.clone(MIGRATION_316_WORK_DELIVERY_PATH_INVENTORY)
+	if name == "315_work_delivery_details.sql" do return strings.clone(MIGRATION_315_WORK_DELIVERY_DETAILS)
+	if name == "314_integration_links.sql" do return strings.clone(MIGRATION_314_INTEGRATION_LINKS)
+	if name == "313_extension_version_sync_0_5_120.sql" do return strings.clone(MIGRATION_313_EXTENSION_VERSION_SYNC)
+	if name == "312_extension_version_sync_0_5_119.sql" do return strings.clone(MIGRATION_312_EXTENSION_VERSION_SYNC)
+	if name == "307_extension_version_sync_0_5_118.sql" do return strings.clone(MIGRATION_307_EXTENSION_VERSION_SYNC)
+	if name == "306_task_keys.sql" do return strings.clone(MIGRATION_306_TASK_KEYS)
+	if name == "308_work_delivery.sql" do return strings.clone(MIGRATION_308_WORK_DELIVERY)
+	if name == "309_work_delivery_inventory.sql" do return strings.clone(MIGRATION_309_WORK_DELIVERY_INVENTORY)
+	if name == "310_work_delivery_lease.sql" do return strings.clone(MIGRATION_310_WORK_DELIVERY_LEASE)
+	if name == "311_work_delivery_actions.sql" do return strings.clone(MIGRATION_311_WORK_DELIVERY_ACTIONS)
+	if name == "305_bridge_tokens_live_scope.sql" do return strings.clone(MIGRATION_305_BRIDGE_TOKENS_LIVE_SCOPE)
+	if name == "303_extension_version_sync_0_5_117.sql" do return strings.clone(MIGRATION_303_EXTENSION_VERSION_SYNC)
+	if name == "302_extension_version_sync_0_5_116.sql" do return strings.clone(MIGRATION_302_EXTENSION_VERSION_SYNC)
+	if name == "301_extension_version_sync_0_5_115.sql" do return strings.clone(MIGRATION_301_EXTENSION_VERSION_SYNC)
+	if name == "300_extension_version_sync_0_5_114.sql" do return strings.clone(MIGRATION_300_EXTENSION_VERSION_SYNC)
+	if name == "299_extension_version_sync_0_5_113.sql" do return strings.clone(MIGRATION_299_EXTENSION_VERSION_SYNC)
+	if name == "budgets_002_account_usage.sql" do return strings.clone(MIGRATION_BUDGETS_002_ACCOUNT_USAGE)
+	if name == "budgets_001_quota_tables.sql" do return strings.clone(MIGRATION_BUDGETS_001_QUOTA_TABLES)
+	if name == "298_extension_version_sync_0_5_112.sql" do return strings.clone(MIGRATION_298_EXTENSION_VERSION_SYNC)
+	if name == "297_extension_version_sync_0_5_111.sql" do return strings.clone(MIGRATION_297_EXTENSION_VERSION_SYNC)
+	if name == "296_extension_version_sync_0_5_110.sql" do return strings.clone(MIGRATION_296_EXTENSION_VERSION_SYNC)
+	if name == "295_extension_version_sync_0_5_109.sql" do return strings.clone(MIGRATION_295_EXTENSION_VERSION_SYNC)
 	if name == "294_extension_version_sync_0_5_108.sql" do return strings.clone(MIGRATION_294_EXTENSION_VERSION_SYNC)
 	if name == "293_attention_automation_cards.sql" do return strings.clone(MIGRATION_293_ATTENTION_AUTOMATION_CARDS)
 	if name == "292_extension_version_sync_0_5_107.sql" do return strings.clone(MIGRATION_292_EXTENSION_VERSION_SYNC)
@@ -1872,6 +1995,11 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "apps_005_newest_version.sql" do return strings.clone(MIGRATION_APPS_005_NEWEST_VERSION)
 	if name == "apps_005_secrets.sql" do return strings.clone(MIGRATION_APPS_005_SECRETS)
 	if name == "apps_006_links.sql" do return strings.clone(MIGRATION_APPS_006_LINKS)
+	if name == "apps_007_registry.sql" do return strings.clone(MIGRATION_APPS_007_REGISTRY)
+	if name == "apps_008_delete.sql" do return strings.clone(MIGRATION_APPS_008_DELETE)
+	if name == "voice_001.sql" do return strings.clone(MIGRATION_VOICE_001)
+	if name == "voice_002_note_intake.sql" do return strings.clone(MIGRATION_VOICE_002_NOTE_INTAKE)
+	if name == "voice_003_generation_fence.sql" do return strings.clone(MIGRATION_VOICE_003_GENERATION_FENCE)
 	if name == "webhooks_001.sql" do return strings.clone(MIGRATION_WEBHOOKS_001)
 	if name == "actions_010_agent_automation_audit.sql" do return strings.clone(MIGRATION_ACTIONS_010_AGENT_AUTOMATION_AUDIT)
 	if name == "actions_001_reset.sql" do return strings.clone(MIGRATION_ACTIONS_001_RESET)
@@ -2793,7 +2921,13 @@ MIGRATION_APPS_005_NEWEST_VERSION :: #load("migrations/apps_005_newest_version.s
 
 MIGRATION_APPS_005_SECRETS :: #load("migrations/apps_005_secrets.sql", string)
 
+MIGRATION_VOICE_001 :: #load("migrations/voice_001.sql", string)
+MIGRATION_VOICE_002_NOTE_INTAKE :: #load("migrations/voice_002_note_intake.sql", string)
+MIGRATION_VOICE_003_GENERATION_FENCE :: #load("migrations/voice_003_generation_fence.sql", string)
 MIGRATION_APPS_006_LINKS :: #load("migrations/apps_006_links.sql", string)
+
+MIGRATION_APPS_007_REGISTRY :: #load("migrations/apps_007_registry.sql", string)
+MIGRATION_APPS_008_DELETE :: #load("migrations/apps_008_delete.sql", string)
 
 MIGRATION_WEBHOOKS_001 :: #load("migrations/webhooks_001.sql",string)
 

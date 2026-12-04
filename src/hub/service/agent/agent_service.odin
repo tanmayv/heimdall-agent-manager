@@ -180,6 +180,7 @@ Run_Request :: struct {
 }
 
 List_Instances_Filter :: struct {
+	name: string,
 	agent_id: string,
 	bridge_id: string,
 	runtime_status: string,
@@ -539,7 +540,7 @@ list_instances :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, li
 list_instances_filtered :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, filter: List_Instances_Filter, limit: int = 50, cursor: string = "") -> ([]domain.Agent_Instance, domain.Domain_Error) {
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return nil, err
-	repo_filter := iface.Agent_Instance_Filter{agent_id = filter.agent_id, bridge_id = filter.bridge_id, project_id = filter.project_id}
+	repo_filter := iface.Agent_Instance_Filter{name = filter.name, agent_id = filter.agent_id, bridge_id = filter.bridge_id, project_id = filter.project_id}
 	single := [1]string{filter.runtime_status}
 	if filter.runtime_status == "live" || filter.runtime_status == "active" {
 		repo_filter.runtime_statuses = RUNTIME_EXPECTED_ACTIVE_STATUSES[:]
@@ -1176,6 +1177,36 @@ agent_service_send_pty_input :: proc(service: ^Agent_Service, auth: contracts.Au
 }
 
 send_pty_input :: agent_service_send_pty_input
+
+cancel_turn :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: contracts.Agent_Turn_Cancel_Input) -> (bool, domain.Domain_Error) {
+	inst, ok, err := get_instance(service, auth, instance_id)
+	if !ok do return false, err
+	if strings.trim_space(input.reason) == "" || len(input.reason) > 80 {
+		return false, domain.domain_error(.Validation_Failed, "reason must be between 1 and 80 bytes")
+	}
+	kind := contracts.AGENT_TURN_CANCEL_COMMAND
+	guarded := input.expected_launch_epoch != "" || input.expected_turn_id != ""
+	if guarded {
+		if input.expected_launch_epoch == "" || input.expected_turn_id == "" ||
+			len(input.expected_launch_epoch) > 256 || len(input.expected_turn_id) > 256 {
+			return false, domain.domain_error(.Validation_Failed, "expected launch epoch and turn ID are both required")
+		}
+		if input.expected_launch_epoch != inst.launch_epoch {
+			return false, domain.domain_error_from_wire(contracts.wire_error(.Conflict, "stale_launch", "the observed agent launch has changed"))
+		}
+		kind = contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND
+	}
+	if inst.bridge_id == "" do return false, domain.domain_error(.Bridge_Offline, "agent instance has no bridge")
+	cmd_id := platform.generate_id(service.ids, "cmd_cancel_")
+	body, enc_err := json.marshal(contracts.Agent_Turn_Cancel_Command{
+		type = kind, command_id = cmd_id,
+		agent_instance_id = instance_id, launch_epoch = inst.launch_epoch, reason = input.reason, expected_turn_id = input.expected_turn_id,
+	}, allocator = context.temp_allocator)
+	if enc_err != nil do return false, domain.domain_error(.Internal_Error, "could not encode turn cancellation")
+	return project_service.bridge_command_send_runtime_checked(service.bridge_command_sink, {
+		bridge_id = inst.bridge_id, command_id = cmd_id, body_json = string(body),
+	}, true)
+}
 
 // agent_service_send_pty_input_binary is the pane-WebSocket form: one binary pty_wire
 // INPUT frame, no command_id, no ack (REQ-PTY-NET-3). Twin of

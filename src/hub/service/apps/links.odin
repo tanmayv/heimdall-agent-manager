@@ -132,7 +132,7 @@ turn_off_links :: proc(svc: ^Service, auth: contracts.Auth_Context) -> (count: i
 	return count, scope_commit(svc, &s)
 }
 
-@(private = "file")
+@(private)
 link_end :: proc(s: ^Scope, link_id: domain.App_Link_ID, now: string) -> (ended: bool, err: domain.Domain_Error) {
 	ended, err = s.repo.link_revoke(s.repo.ctx, s.owner, link_id, now)
 	if err.code == .None && ended do err = link_note(s, link_id, .Revoked, now)

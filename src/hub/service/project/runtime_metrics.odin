@@ -210,6 +210,7 @@ bridge_frame_kind :: proc(frame_type: string) -> string {
 	case strings.has_prefix(frame_type, "lsp_"):           return "lsp"
 	case strings.has_prefix(frame_type, "proxy_"):         return "proxy"
 	case strings.has_prefix(frame_type, "tunnel_"):        return "tunnel"
+	case strings.has_prefix(frame_type, "app_stream_"):    return "app_stream"
 	case strings.has_prefix(frame_type, "provider_"):      return "provider"
 	case strings.has_prefix(frame_type, "bridge_vault") || strings.has_prefix(frame_type, "bridge_unseal"): return "vault"
 	case strings.has_prefix(frame_type, "bridge_update"):  return "update"

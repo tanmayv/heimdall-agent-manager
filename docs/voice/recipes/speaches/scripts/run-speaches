@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source scripts/common.sh
+variant="${1:?Choose gpu or cpu}"
+select_image "$variant"
+: "${PORT:?Ninjy must assign an HTTP port}"
+: "${SPEACHES_CACHE_DIR:?Ninjy must mount the app model volume}"
+
+if [[ "$variant" == gpu ]]; then
+  # NVIDIA CDI device access on SELinux hosts needs label separation disabled.
+  device=(--device nvidia.com/gpu=all --security-opt label=disable)
+  compute=(--env WHISPER__INFERENCE_DEVICE=cuda --env WHISPER__COMPUTE_TYPE=float16)
+  cache_mode=rw
+  alias_mode=ro
+else
+  device=()
+  compute=(--env WHISPER__INFERENCE_DEVICE=cpu --env WHISPER__COMPUTE_TYPE=int8)
+  cache_mode=rw,Z
+  # The same checkout could serve prod/dev, so use a shared label on this read-only file.
+  alias_mode=ro,z
+fi
+
+# Keep the app private and use the assigned port for a name unique to this run on the bridge.
+exec podman run --rm --pull=never --name "$speaches_name-$PORT" \
+  --publish "127.0.0.1:$PORT:8000" --userns "$speaches_userns" \
+  "${speaches_limits[@]}" "${device[@]}" "${compute[@]}" --env-file speaches.env \
+  --volume "$SPEACHES_CACHE_DIR:$speaches_cache:$cache_mode" \
+  --volume "$PWD/$speaches_aliases:/home/ubuntu/speaches/model_aliases.json:$alias_mode" \
+  "$speaches_image"

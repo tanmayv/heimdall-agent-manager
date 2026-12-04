@@ -301,3 +301,82 @@ test_app_run_state :: proc(t: ^testing.T) {
 	testing.expect_value(t, shell_session_stop_app(&f.svc, start_input().target, "sh_1", 1).code, domain.Error_Code.None)
 	testing.expect(t, f.row.kill_requested_at != "")
 }
+
+// app_streams_v1: only a bridge with it is told of a need on another machine or sent a run's
+// registry; another owner's bridge gets neither.
+@(test)
+test_app_streams_need_the_feature :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Fixture
+	make_fixture(&f)
+	defer shell_session_service_free(&f.svc)
+	remote := start_input()
+	remote.remote_needs = {{"api", "tcp"}}
+	snapshot := contracts.App_Registry_Wire{run_id = "run_1", revision = 3, services = {{"api", "brg_2", "tcp", "ready", 1}}}
+
+	// Without the feature: the start is refused before anything is sent, the snapshot is not sent.
+	_, ok, err := shell_session_start_app(&f.svc, remote)
+	testing.expect(t, !ok && err.code == .Unprocessable_Entity && err.cause == APP_BRIDGE_NO_STREAMS && f.sent == 0 && f.row.session_id == "", err.message)
+	sent: bool
+	sent, err = app_registry(&f.svc, remote.target, snapshot)
+	testing.expect(t, !sent && err.code == .None && f.sent == 0)
+	// Without app_session_v1 either: still nothing.
+	f.bridge.capabilities_json = `{"features":["app_streams_v1"]}`
+	sent, err = app_registry(&f.svc, remote.target, snapshot)
+	testing.expect(t, !sent && err.code == .None && f.sent == 0)
+
+	// With it.
+	f.bridge.capabilities_json = `{"features":["app_session_v1","app_streams_v1"]}`
+	_, ok, err = shell_session_start_app(&f.svc, remote)
+	testing.expect(t, ok, err.message)
+	testing.expect(t, strings.contains(f.body, `"remote_needs":[{"service":"api","protocol":"tcp"}]`), f.body)
+	sent, err = app_registry(&f.svc, remote.target, snapshot)
+	testing.expect(t, sent && err.code == .None, err.message)
+	testing.expect(t, strings.contains(f.body, `"type":"app_registry"`) && strings.contains(f.body, `"run_id":"run_1","revision":3,"services":[{"service":"api","bridge_id":"brg_2","protocol":"tcp","state":"ready","generation":1}]`), f.body)
+	// A start without remote needs says nothing of them.
+	_, ok, err = shell_session_start_app(&f.svc, start_input())
+	testing.expect(t, ok && !strings.contains(f.body, "remote_needs"), f.body)
+	bad := remote
+	bad.remote_needs = {{"api", "udp"}}
+	_, ok, err = shell_session_start_app(&f.svc, bad)
+	testing.expect(t, !ok && err.code == .Validation_Failed)
+
+	// Another owner's bridge: not found, nothing sent.
+	f.bridge.owner_user_id, f.sent = "usr_2", 0
+	sent, err = app_registry(&f.svc, remote.target, snapshot)
+	testing.expect(t, !sent && err.code == .Not_Found && f.sent == 0)
+	_, ok, err = shell_session_start_app(&f.svc, remote)
+	testing.expect(t, !ok && err.code == .Not_Found && f.sent == 0)
+}
+
+@(test)
+test_app_delete_requires_bridge_that_verifies_target :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Fixture
+	make_fixture(&f)
+	defer shell_session_service_free(&f.svc)
+	target := start_input().target
+	target.volume_name = "db"
+	// Lacking a new feature is not the same as losing enrollment.
+	testing.expect(t, app_bridge_enrollment(&f.svc, target).code == .None)
+	f.bridge.revoked_at = "2026-12-01T00:00:00Z"
+	testing.expect_value(t, app_bridge_enrollment(&f.svc, target).cause, APP_BRIDGE_MISSING)
+	f.bridge.revoked_at = ""
+	other_owner := target
+	other_owner.owner_user_id = "usr_2"
+	testing.expect_value(t, app_bridge_enrollment(&f.svc, other_owner).cause, APP_BRIDGE_MISSING)
+	absent := target
+	absent.bridge_id = "brg_absent"
+	testing.expect_value(t, app_bridge_enrollment(&f.svc, absent).cause, APP_BRIDGE_MISSING)
+	testing.expect_value(t, app_volume_delete(&f.svc, target, "vault:v2:x").cause, APP_BRIDGE_TOO_OLD)
+	testing.expect_value(t, app_purge_log(&f.svc, target, "sh_1").cause, APP_BRIDGE_TOO_OLD)
+	testing.expect_value(t, f.sent, 0)
+	f.bridge.capabilities_json = `{"features":["app_session_v1","app_delete_v1"]}`
+	f.reply = `{"ok":true}`
+	testing.expect_value(t, app_volume_delete(&f.svc, target, "vault:v2:x").cause, APP_BRIDGE_TOO_OLD)
+	f.reply = `{"ok":true,"target_verified":true}`
+	testing.expect(t, app_volume_delete(&f.svc, target, "vault:v2:x").code == .None)
+	testing.expect(t, strings.contains(f.body, `"app_id":"app_1"`) && strings.contains(f.body, `"name":"db"`), f.body)
+	testing.expect(t, app_purge_log(&f.svc, target, "sh_1").code == .None)
+	testing.expect(t, strings.contains(f.body, `"type":"app_purge_log"`) && strings.contains(f.body, `"session_id":"sh_1"`), f.body)
+}

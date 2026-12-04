@@ -82,9 +82,16 @@ rejected. Timeouts are milliseconds; stream/consumer durations are nanoseconds.
    flag (a C integer, nonzero means true). It supports arbitrary repeated headers.
    Its explicit message ID overrides an arbitrary `Nats-Msg-Id` header.
 4. `consumer_add` creates an explicit-ack durable pull consumer with one or several
-   subject filters, ack wait, maximum deliveries, optional `max_ack_pending`, and\n   `deliver_new` (false preserves delivery of stored history). `pull_bind` attaches to an
+   subject filters, ack wait, maximum deliveries, optional `max_ack_pending`, and
+   `deliver_new` (false preserves delivery of stored history). Re-adding a durable
+   updates its updatable fields; a different deliver policy or start time is refused
+   with JetStream 10012. `consumer_info` copies the server's stored config (filters,
+   ack wait, max deliver, deliver policy and start time); `consumer_update` changes
+   updatable fields in place and keeps delivery state. `pull_bind` attaches to an
    existing consumer; `pull_destroy` frees only the local subscription and preserves
    the durable consumer. `consumer_delete` removes the server consumer explicitly.
+   `last_error(err)` returns nats.c's thread-local description of `err` (with the
+   server text of a JetStream error), or "" when the recorded text is for another status.
 5. `fetch` returns an owned batch, or nil on failure (including timeout). Messages,
    payload, subject and header views are borrowed from that batch; do not mutate
    or free them. Copy any data that must survive `batch_destroy`. Metadata is copied.

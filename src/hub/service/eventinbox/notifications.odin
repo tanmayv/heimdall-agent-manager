@@ -228,13 +228,20 @@ notice_live :: proc(s: ^Service, candidate: Notice_Candidate) -> (bool, domain.D
 	if !committed do return false, commit_err
 	return live, {}
 }
+// notify_detail names a notify_pending NATS failure for its log line. Call it
+// right after the failing call.
+notify_detail :: proc(err: nats.Error, what, consumer: string) -> string {
+	return nats_detail(err, fmt.tprintf("notify %s stream=HEIM_EVENTS consumer=%s", what, consumer))
+}
+// notify_pending logs and counts every failure itself (stage Reconcile, or
+// Consumer for a per-row JetStream refusal); a false result needs no second log.
 notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time.Tick, cached: bool = false) -> bool {
 	s := r.service
 	if s.notice == nil do return true
 	snapshots: []domain.Event_Notice_Snapshot
  snapshot_err: domain.Domain_Error
  if !cached do snapshots, snapshot_err = notice_snapshots(s)
-	if snapshot_err.code != .None do return false
+	if snapshot_err.code != .None do return inbox_failed(r, .Reconcile, i32(snapshot_err.code), 0, "notice snapshot")
 	defer {if !cached {for &snapshot in snapshots do domain.event_notice_snapshot_destroy(&snapshot)}; delete(snapshots)}
 	targets := make(map[string]domain.Event_Notice_Snapshot)
 	defer delete(targets)
@@ -270,7 +277,8 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 		// Keep bounded-scan cursors alive while their consumer waits for its
 		// next deadline. Otherwise every skipped pass restarts stale history.
 		subjects: []string
-		if json.unmarshal(transmute([]byte)row.filter_subjects, &subjects) != nil do return false
+		// One malformed row must not stop notices for every other row.
+		if json.unmarshal(transmute([]byte)row.filter_subjects, &subjects) != nil {filters_destroy(subjects); continue}
 		defer filters_destroy(subjects)
 		for subject in subjects do active[fmt.tprintf("scan:%s/%s",row.consumer_name,subject)] = true
 		snapshot := targets[row.subscription_id]
@@ -298,7 +306,27 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 			target.instance_id != "" && target.stopped_by == ""
 		if !eligible do continue
 		state, state_err := nats.consumer_state(r.connection, "HEIM_EVENTS", row.consumer_name)
-		if state_err.status != 0 do return false
+		if state_err.jetstream == JS_CONSUMER_NOT_FOUND {
+			// Not provisioned yet (or its provisioning failed): nothing to
+			// announce. Check again at the slow interval rather than spinning;
+			// a publication on its chain or the full reconcile marks it sooner.
+			schedule.dirty = false
+			schedule.next_check = now
+			schedule.next_check._nsec += i64(reconcile_interval(s))
+			save_notification_state(r, schedule_key, schedule)
+			continue
+		}
+		if state_err.jetstream != 0 {
+			// A JetStream refusal concerns this row only: log, count and
+			// reschedule it like a missing consumer. Transport errors stay fatal.
+			_ = inbox_failed(r, .Consumer, state_err.status, state_err.jetstream, notify_detail(state_err, "consumer state", row.consumer_name))
+			schedule.dirty = false
+			schedule.next_check = now
+			schedule.next_check._nsec += i64(reconcile_interval(s))
+			save_notification_state(r, schedule_key, schedule)
+			continue
+		}
+		if state_err.status != 0 do return inbox_failed(r, .Reconcile, state_err.status, state_err.jetstream, notify_detail(state_err, "consumer state", row.consumer_name))
 		schedule.dirty = false
 		delay := reconcile_interval(s)
 		if state.pending > 0 do delay = 30 * time.Second
@@ -330,9 +358,9 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 					msg, sequence, err := nats.stream_next(r.connection, "HEIM_EVENTS", subject, cursor)
 					if err.status == 13 {cursor = state.delivered + 1; break} 	// NATS_NOT_FOUND
 					if err.status !=
-					   0 {fmt.eprintln("events: pending snapshot", err, nats.error_text(err)); return false}
+					   0 {return inbox_failed(r, .Reconcile, err.status, err.jetstream, notify_detail(err, fmt.tprintf("pending snapshot subject=%s seq=%d", subject, cursor), row.consumer_name))}
 					if sequence <
-					   cursor {fmt.eprintln("events: invalid snapshot sequence", sequence, cursor); nats.message_destroy(msg); return false}
+					   cursor {nats.message_destroy(msg); return inbox_failed(r, .Reconcile, 0, 0, fmt.tprintf("invalid snapshot sequence %d before %d stream=HEIM_EVENTS consumer=%s", sequence, cursor, row.consumer_name))}
 					cursor = sequence + 1
 					notice_candidate(row, msg, sequence, false, &candidates)
 					nats.message_destroy(msg)
@@ -342,7 +370,7 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 		}
 		if state.ack_pending > 0 {
 			due, due_err := notice_due_snapshot(s, row)
-			if due_err.code != .None do return false
+			if due_err.code != .None do return inbox_failed(r, .Reconcile, i32(due_err.code), 0, fmt.tprintf("due deliveries consumer=%s", row.consumer_name))
 			for delivery in due {
 				// Ack subjects end with delivered/stream/consumer/time/pending.
 				// A max-delivery record has no future redelivery to announce.
@@ -358,7 +386,11 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 				if exhausted do continue
 				msg, err := nats.stream_get(r.connection, "HEIM_EVENTS", u64(delivery.stream_sequence))
 				if err.jetstream == 10037 do continue
-				if err.status != 0 {delivery_rows_destroy(due); return false}
+				if err.status != 0 {
+					detail := notify_detail(err, fmt.tprintf("redelivery seq=%d", delivery.stream_sequence), row.consumer_name)
+					delivery_rows_destroy(due)
+					return inbox_failed(r, .Reconcile, err.status, err.jetstream, detail)
+				}
 				before := len(candidates)
 				notice_candidate(row, msg, u64(delivery.stream_sequence), true, &candidates)
 				if len(candidates) > before do candidates[len(candidates) - 1].ack_reply = strings.clone(delivery.ack_reply)
@@ -375,7 +407,7 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 		if _, found := current_states[name]; found do continue
 		current, err := nats.consumer_state(r.connection, "HEIM_EVENTS", name)
 		if err.jetstream == 10014 do continue // removed watch; SQL fence below rejects it
-		if err.status != 0 do return false
+		if err.status != 0 do return inbox_failed(r, .Reconcile, err.status, err.jetstream, notify_detail(err, "candidate state", name))
 		current_states[name] = current
 	}
 	handled := make(map[string]bool)
@@ -386,7 +418,7 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 		if handled[key] do continue
 		handled[key] = true
 		target, err := notice_target_snapshot(s, row)
-		if err.code != .None do return false
+		if err.code != .None do return inbox_failed(r, .Reconcile, i32(err.code), 0, fmt.tprintf("notice target consumer=%s", row.consumer_name))
 		count := 0
 		worthy := false
 		for other in candidates {
@@ -395,7 +427,7 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 			if !found do continue
 			if !other.redelivery && other.sequence <= current.delivered do continue
 			live, live_err := notice_live(s, other)
-			if live_err.code != .None {domain.event_notice_target_destroy(&target); return false}
+			if live_err.code != .None {domain.event_notice_target_destroy(&target); return inbox_failed(r, .Reconcile, i32(live_err.code), 0, fmt.tprintf("notice freshness consumer=%s", other.row.consumer_name))}
 			if !live do continue
 			count += 1
 			obj, _ := other.value.(json.Object)

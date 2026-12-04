@@ -26,6 +26,7 @@ import jsonx "odin_test:lib/jsonx"
 
 Agent_Action_Handlers :: struct {
 	chain_chat_origin: string,
+	voice_calls: ^Voice_Handlers,
 	auth: ^auth_service.Auth_Service,
  automations: ^Action_Handlers,
  webhooks: ^Event_Webhook_Handlers,
@@ -131,6 +132,26 @@ agent_action_lease_submit_handler :: proc(ctx: rawptr, req: Request) -> Response
 	data, _ := json.marshal(make_simple_task_wire(res.task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	body := with_verify_removed_warnings(fmt.tprintf("{{\"outcome\":\"%s\",\"task\":%s}}", res.outcome, string(data)), submit_verify_removed_fields(params))
 	return respond_success(body, req.request_id, auth_ctx_server_time(req), 200)
+}
+
+// POST /api/v1/agent-actions/lease/withdraw  params: {task_id, reason}
+agent_action_lease_withdraw_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Action_Handlers)(ctx)
+	auth, inst, ok, resp := require_instance_action_auth(h, req)
+	if !ok do return resp
+	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
+	params := verbatim_params(req.body)
+	res, withdrawn, err := taskv2.lease_withdraw(h.task_engine, auth, contracts.Lease_Withdraw_Input{
+		task_id = json_string(params, "task_id"), reason = json_string(params, "reason"),
+	})
+	if !withdrawn do return respond_error(err, req.request_id)
+	publish_agent_action(h, inst, "lease_withdraw", fmt.tprintf("withdrew submission for %s", res.task.task_id))
+	wire := Lease_Next_Wire{
+		status = res.status, lease = make_lease_wire(res.lease), task = make_simple_task_wire(res.task),
+		pack = json_value_or_null(res.pack_json), pack_version = res.pack_version,
+	}
+	data, _ := json.marshal(wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
+	return respond_success(string(data), req.request_id, auth_ctx_server_time(req), 200)
 }
 
 // POST /api/v1/agent-actions/lease/handoff  params: {lease_id?, summary, handoff?, vcs?}
@@ -284,7 +305,11 @@ agent_action_chat_prepare_reply_handler :: proc(ctx: rawptr, req: Request) -> Re
 	if !ok do return resp
 	if inst.bridge_id != auth.bridge_id do return respond_error(domain.domain_error(.Conflict, "reply belongs to a superseded assignment"), req.request_id)
 	params := json_object_raw(req.body, "params")
-	scope, origin, err := bots_service.prepare_canonical_reply(h.bots, inst, strings.trim_space(json_string(params,"reply_to")))
+	stable_id := json_string(params, "reply_message_id")
+	if stable_id != "" && !contracts.chat_stable_reply_id(stable_id) {
+		return respond_error(domain.domain_error(.Validation_Failed, "invalid stable reply message ID"),req.request_id)
+	}
+	scope, origin, err := bots_service.prepare_canonical_reply(h.bots, inst, strings.trim_space(json_string(params,"reply_to")), stable_id)
 	if err.code != .None do return respond_error(err,req.request_id)
 	raw, json_err := json.marshal(struct {
 		scope: type_of(scope),
@@ -327,19 +352,35 @@ agent_action_chat_send_to_user_handler :: proc(ctx: rawptr, req: Request) -> Res
 	input := content_service.Message_Input{body = json_string(params, "body"), artifact_ids_json = json_array_optional(params, "artifact_ids"), message_type = json_string(params, "message_type"), metadata_json = metadata_json, reply_to_message_id = strings.trim_space(json_string(params, "reply_to"))}
 	proof := content_service.Reply_Source_Proof{input_message_id=json_string(params,"input_message_id"),proof=json_string(params,"source_proof")}
 	reply_id := json_string(params,"channel_reply_id")
+	stable_id := json_string(params,"reply_message_id")
 	if (reply_id!="") != (proof.input_message_id!="" && proof.proof!="") ||
 	   (proof.input_message_id!="") != (proof.proof!="") {
 		return respond_error(domain.domain_error(.Validation_Failed, "incomplete channel reply proof"),req.request_id)
 	}
+	if stable_id == "" && reply_id != "" && !strings.has_prefix(reply_id,"msg_chreply_") {
+		return respond_error(domain.domain_error(.Validation_Failed, "invalid channel reply message ID"),req.request_id)
+	}
 	msg: domain.Chat_Message
 	saved: bool
+	replayed: bool
 	err: domain.Domain_Error
-	if reply_id == "" {
+	if stable_id != "" {
+		if !contracts.chat_stable_reply_id(stable_id) || input.reply_to_message_id == "" ||
+		   (input.message_type != "" && input.message_type != "text") || (reply_id != "" && reply_id != stable_id) {
+			return respond_error(domain.domain_error(.Validation_Failed, "invalid stable text reply"),req.request_id)
+		}
+		msg,saved,err = content_service.send_agent_message_with_id(h.content,auth,inst.agent_instance_id,input,stable_id,&inst,proof,&replayed)
+	} else if reply_id == "" {
 		msg,saved,err = content_service.send_agent_message(h.content,auth,inst.agent_instance_id,input,&inst)
 	} else {
 		msg,saved,err = content_service.send_agent_message_with_id(h.content,auth,inst.agent_instance_id,input,reply_id,&inst,proof)
 	}
 	if !saved do return respond_error(err, req.request_id)
+	if replayed {
+		b := strings.builder_make(allocator=context.temp_allocator)
+		write_message_json(&b,msg,h.content)
+		return respond_success(strings.to_string(b),req.request_id,auth_ctx_server_time(req),200)
+	}
 	// Notify the human's UI so it can toast + raise an OS notification. This is a
 	// metadata event with a SHORT body preview (<=140 chars) — the full body is
 	// still fetched durably via REST (fetch_required). System messages
@@ -363,6 +404,7 @@ agent_action_chat_send_to_user_handler :: proc(ctx: rawptr, req: Request) -> Res
 	}
 	// Ephemeral activity bubble (skip non-actionable system banners).
 	if msg.message_type != "system" do publish_agent_action(h, inst, "chat_send", "sent a message")
+	bots_service.observe_web_voice_note_reply(h.bots,msg)
 	b := strings.builder_make()
 	write_message_json(&b, msg, h.content)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
@@ -385,7 +427,9 @@ agent_to_user_chat_event_json :: proc(inst: domain.Agent_Instance, m: domain.Cha
 	write_handler_json_string(&b, chat_event_preview(m.body, 140))
 	strings.write_string(&b, "\",\"fetch_required\":true,\"fetch_kind\":\"chat_message\",\"fetch_id\":\"")
 	write_handler_json_string(&b, m.message_id)
-	strings.write_string(&b, "\"}")
+	strings.write_byte(&b, '"')
+	write_live_chat_arrival(&b, m)
+	strings.write_byte(&b, '}')
 	return strings.to_string(b)
 }
 
@@ -682,6 +726,7 @@ agent_action_chain_propose_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	if wf_ref == "" do wf_ref = json_string(params, "template")
 	if wf_ref == "" do wf_ref = json_string(params, "workflow_ref")
 	wf_inputs, _ := jsonx.extract_raw_object(params, "inputs", true, context.temp_allocator)
+	task_ids_by_key := "{}"
 	updated_chain, pok, err := taskv2.chain_propose(h.task_engine, domain.Task_Chain_ID(chain_id), inst.owner_user_id, taskv2.actor_from_auth(auth), taskv2.Propose_Input{
 		chain_id             = chain_id,
 		tasks_json           = tasks_json,
@@ -691,14 +736,14 @@ agent_action_chain_propose_handler :: proc(ctx: rawptr, req: Request) -> Respons
 		auto_approve         = auto_approve,
 		workflow_ref         = wf_ref,
 		workflow_inputs_json = wf_inputs,
-	})
+	}, &task_ids_by_key)
 	if !pok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "chain_propose", "proposed task chain plan")
 	publish_chain_event(h.event_bus, string(inst.owner_user_id), chain_id, "updated")
 	prop_json := taskv2.chain_proposal_json(updated_chain)
 	if prop_json == "" do prop_json = "{}"
 	pub_state := "published" if updated_chain.publish_state == .Published else "draft"
-	body := with_verify_removed_warnings(fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s}}", updated_chain.chain_id, pub_state, prop_json), task_specs_verify_removed_fields(tasks_json))
+	body := with_verify_removed_warnings(fmt.tprintf("{{\"chain_id\":\"%s\",\"publish_state\":\"%s\",\"proposal\":%s,\"task_ids_by_key\":%s}}", updated_chain.chain_id, pub_state, prop_json, task_ids_by_key), task_specs_verify_removed_fields(tasks_json))
 	return respond_success(body, req.request_id, auth_ctx_server_time(req), 200)
 }
 
@@ -745,6 +790,7 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 	// marking its rows read would hide live input from that agent's queue.
 	if effective_instance_id != inst.agent_instance_id do mark_read = false
 
+	own_acp_inbox := contracts.runtime_transport_capabilities(inst.runtime_transport).delivers_inputs && !bridge_input && effective_instance_id == inst.agent_instance_id
 	filter := content_service.Agent_Inbox_Filter{
 		oldest_first=jsonx.extract_bool(params,"oldest_first",false),
 		agent_instance_id=effective_instance_id,
@@ -757,7 +803,7 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 		// The ACP agent's own read: bridge admission (legacy read_at) must not
 		// hide inputs it has not actually read. The bridge's input drain keeps
 		// the legacy filter so admission never loops.
-		acp_agent_unread=contracts.runtime_transport_capabilities(inst.runtime_transport).delivers_inputs && !bridge_input && target_id == "",
+		acp_agent_unread=own_acp_inbox && target_id == "",
 	}
 
 	listed, err := content_service.list_agent_inbox_messages(h.content, auth, filter)
@@ -778,25 +824,48 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 	was_legacy_unread := make([]bool, len(rows), context.temp_allocator)
 	for row, i in rows { if row.read_at == "" { legacy_unread += 1; was_legacy_unread[i] = true } }
 
+	readable := rows[:]
+	reserved_voice: []bool
+	if mark_read && own_acp_inbox && (!unread_only || !filter.acp_agent_unread) {
+		// History and explicitly targeted reads can show the transcript, but
+		// cannot acknowledge voice input and take it from the native queue.
+		reserved_voice = make([]bool, len(rows), context.temp_allocator)
+		eligible := make([dynamic]domain.Chat_Message, 0, len(rows), context.temp_allocator)
+		for row, i in rows {
+			if row.direction == "user_to_agent" {
+				voice := client_voice_metadata(row.metadata_json)
+				source, _ := voice["source"].(json.String)
+				if contracts.chat_voice_input_source(string(source)) {
+					reserved_voice[i] = true
+					continue
+				}
+			}
+			append(&eligible, row)
+		}
+		readable = eligible[:]
+	}
+
 	marked_count := 0
 	through_message_id := ""
 	through_created_at := ""
-	if mark_read && len(rows) > 0 && unread_count_before > 0 {
-		through_message_id = rows[len(rows)-1].message_id
-		through_created_at = rows[len(rows)-1].created_at
+	if mark_read && len(readable) > 0 && unread_count_before > 0 {
+		through_message_id = readable[len(readable)-1].message_id
+		through_created_at = readable[len(readable)-1].created_at
 	}
 
-	if mark_read && len(rows) > 0 && legacy_unread > 0 {
+	if mark_read && len(readable) > 0 && legacy_unread > 0 {
 		ids := make([dynamic]string)
 		defer delete(ids)
-		for row in rows { if row.read_at == "" do append(&ids, row.message_id) }
+		for row in readable { if row.read_at == "" do append(&ids, row.message_id) }
 		read_at := ""
 		mark_err: domain.Domain_Error
 		marked_count, read_at, mark_err = content_service.mark_messages_read_by_ids_at(h.content, auth, ids[:])
 		if mark_err.code != .None do return respond_error(mark_err, req.request_id)
 		// E4: the rows were listed before the mark; report the committed receipt.
 		if marked_count > 0 {
-			for &row in rows { if row.read_at == "" do row.read_at = read_at }
+			for &row, i in rows {
+				if row.read_at == "" && (reserved_voice == nil || !reserved_voice[i]) do row.read_at = read_at
+			}
 		}
 		// Notify the conversation owner (the human) that their agent read these
 		// messages, so the UI can show read receipts on the user's sent bubbles.
@@ -807,7 +876,7 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 	// An agent's own chat read is read evidence for ACP input (the bridge's
 	// input drain is admission only and never counts).
 	acp_read: []string
-	if mark_read && !bridge_input && target_id == "" do acp_read = acp_note_agent_read_rows(h, auth, inst, rows[:])
+	if mark_read && !bridge_input && target_id == "" do acp_read = acp_note_agent_read_rows(h, auth, inst, readable)
 	// Reply origin (R7): only the agent's own marking read of its unread inbox
 	// consumes input; --include-read, transcript and mark_read=false do not.
 	if mark_read && unread_only && !bridge_input && target_id == "" && len(rows) > 0 {
@@ -1722,6 +1791,7 @@ agent_action_accepted_handler :: proc(ctx: rawptr, req: Request) -> Response {
 }
 
 require_instance_action_auth :: proc(h: ^Agent_Action_Handlers, req: Request) -> (contracts.Auth_Context, domain.Agent_Instance, bool, Response) {
+	budget_auth_attempted()
 	auth, ok, err := auth_service.resolve_bridge_instance_auth(h.auth, auth_service.Auth_Request{
 		remote_addr = req.remote_addr,
 		query = req.query,
@@ -1729,6 +1799,8 @@ require_instance_action_auth :: proc(h: ^Agent_Action_Handlers, req: Request) ->
 		headers = req.headers,
 	})
 	if !ok do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, respond_error(err, req.request_id)
+	// Charged to the instance's owner (http.agent) before any work.
+	if charged, refusal := budget_charge_owner(auth, req); !charged do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, refusal
 	inst, inst_ok, inst_err := agent_service.get_instance(h.agents, contracts.Auth_Context{kind = .Bridge_Token, bridge_id = auth.bridge_id, user_id = auth.user_id}, auth.agent_instance_id)
 	if !inst_ok do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, respond_error(inst_err, req.request_id)
 	// Task System v2: every authenticated instance call is an implicit lease

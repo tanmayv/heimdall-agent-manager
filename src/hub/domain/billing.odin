@@ -59,6 +59,20 @@ Billing_Event :: struct {
 	grace_until: string,
 }
 
+// Quota_Source orders quota rows by precedence, lowest first (budgets, Q0 8.3).
+Quota_Source :: enum u8 {
+	Hub,      // plan_quotas row with plan_id '*'
+	Plan,     // plan_quotas row for the account's effective plan
+	Override, // account_quota_overrides row
+}
+
+// Quota_Row is one key-value quota (plan_quotas / account_quota_overrides).
+Quota_Row :: struct {
+	source: Quota_Source,
+	resource: string,
+	value_json: string,
+}
+
 // A zero-valued lookup is permissive for self-hosted hubs and isolated tests.
 // Feature code can depend on this seam without importing the billing service.
 Entitlement_Lookup :: struct {
@@ -82,4 +96,15 @@ lookup_entitlements :: proc(source: Entitlement_Lookup, user_id: string) -> (Use
 entitlement_limit_error :: proc(source: Entitlement_Lookup, user_id, limit: string, allowed, current: int) -> Domain_Error {
 	if source.limit_error != nil do return source.limit_error(source.ctx, user_id, limit, allowed, current)
 	return plan_limit_error(limit, allowed, current, "Current")
+}
+
+// Usage_Row is one line of "used of allowed" in GET /api/v1/account/billing
+// (budgets design Q0 section 8.5). allowed -1 = unlimited. A resource declared
+// later appears in the list without a UI change.
+Usage_Row :: struct {
+	resource: string `json:"resource"`,
+	label:    string `json:"label"`,
+	used:     int    `json:"used"`,
+	allowed:  int    `json:"allowed"`,
+	unit:     string `json:"unit"`,
 }

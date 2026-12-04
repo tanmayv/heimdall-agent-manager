@@ -1,6 +1,6 @@
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
 import { heimdallApi } from '../heimdallApi';
-import type { UserEntitlements } from '../../utils/accountEntitlements';
+import type { UsageRow, UserEntitlements } from '../../utils/accountEntitlements';
 
 export interface BillingOffer {
   offer_id: string;
@@ -22,6 +22,8 @@ export interface AccountBilling {
   grace_until: string;
   environment: 'sandbox' | 'live';
   client_token: string;
+  /** Stored data against its quotas (budgets Q6); absent on older Hubs. */
+  usage?: UsageRow[] | null;
 }
 
 export const accountBillingApi = heimdallApi.injectEndpoints({

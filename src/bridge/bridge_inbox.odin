@@ -63,6 +63,7 @@ Bridge_Inbox_Input :: struct {
     id, text: string,
     lane: Bridge_Inbox_Lane,
     key, kind: string,
+    voice_input_id: string `json:"voice_input_id,omitempty"`,
     // Relevance: deliver only while the hub task is still in expected_state
     // (task_notice_queue.odin). Empty: always relevant.
     task, expected_state: string,
@@ -84,6 +85,9 @@ Bridge_Inbox_Send_Now :: struct {
     batch_id, state: string,
     attempt: i64,
     members: [dynamic]string,
+    // A selection containing voice is dispatched in FIFO, one owned turn
+    // per member, so no combined prompt can route a reply across origins.
+    separate: bool `json:"separate,omitempty"`,
 }
 
 Bridge_Inbox :: struct {
@@ -108,13 +112,14 @@ Bridge_Inbox :: struct {
 
 bridge_inbox_input_delete :: proc(input: Bridge_Inbox_Input) {
     context.allocator = runtime.heap_allocator()
-    delete(input.id); delete(input.text); delete(input.key); delete(input.kind); delete(input.task); delete(input.expected_state)
+    delete(input.id); delete(input.text); delete(input.key); delete(input.kind); delete(input.task); delete(input.expected_state); delete(input.voice_input_id)
 }
 
 bridge_inbox_input_clone :: proc(input: Bridge_Inbox_Input, allocator := context.allocator) -> Bridge_Inbox_Input {
     context.allocator = allocator
     return {id = strings.clone(input.id), text = strings.clone(input.text), lane = input.lane, key = strings.clone(input.key),
         kind = strings.clone(input.kind), task = strings.clone(input.task), expected_state = strings.clone(input.expected_state), queued_ms = input.queued_ms,
+        voice_input_id = strings.clone(input.voice_input_id),
         seq = input.seq, msg_seq = input.msg_seq}
 }
 
@@ -140,7 +145,8 @@ bridge_inbox_delete :: proc(inbox: ^Bridge_Inbox) {
 
 bridge_inbox_input_valid :: proc(input: Bridge_Inbox_Input) -> bool {
     return input.id != "" && len(input.id) <= 1024 && len(input.text) <= BRIDGE_INBOX_TEXT_MAX && len(input.key) <= 1024 && len(input.kind) <= 256 &&
-        len(input.task) <= 1024 && len(input.expected_state) <= 64 && input.lane >= .Steer && input.lane <= .Wake
+        len(input.task) <= 1024 && len(input.expected_state) <= 64 && input.lane >= .Steer && input.lane <= .Wake &&
+        (input.voice_input_id=="" || (len(input.voice_input_id)<=128 && input.voice_input_id==input.id && input.lane==.Steer))
 }
 
 bridge_inbox_send_now_valid :: proc(s: ^Bridge_Inbox_Send_Now, max_members: int) -> bool {

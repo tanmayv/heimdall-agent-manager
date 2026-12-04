@@ -120,7 +120,12 @@ async function withRecovery(opts: Options, run: (h: any) => Promise<void>) {
     if (url.pathname.endsWith('/review-roles')) throw new Error('REQ-SCHED-8: /review-roles must never be requested');
     if (url.pathname.endsWith('/bridge-support')) return json({ entries: [] });
     if (url.pathname.endsWith('/fleets')) return json(opts.fleets || fleets);
-    if (url.pathname.endsWith('/task-chains/chain_recovery')) return json({ chain_id: 'chain_recovery', members: [], directories: opts.directories || [], tasks: [currentTask, { ...currentTask, task_id: 'task_other', title: 'Other queued ticket' }] });
+    if (url.pathname.endsWith('/task-chains/chain_recovery/tasks') && url.searchParams.get('view') === 'summary') {
+      return json([currentTask, { task_id: 'task_other', chain_id: 'chain_recovery', title: 'Other queued ticket' }]);
+    }
+    if (url.pathname.endsWith('/task-chains/chain_recovery') && url.searchParams.get('view') === 'summary') {
+      return json({ chain_id: 'chain_recovery', members: [], directories: opts.directories || [] });
+    }
     if (url.pathname.endsWith('/tasks/task_recovery')) return json(currentTask);
     return json({});
   };

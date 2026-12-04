@@ -164,6 +164,9 @@ TASK_CHAINS_MAX_PINNED :: 10
 TASK_MAX_ATTEMPTS :: 5
 
 Task :: struct {
+	// task_key is an optional, chain-local label, not a task identity.
+	task_key:               string,
+	delivery_bucket:        string, // populated by the owner-scoped chain list projection
 	task_id:                Task_ID,
 	chain_id:               Task_Chain_ID,
 	owner_user_id:          User_ID,
@@ -263,6 +266,7 @@ Task_Chain_Directory :: struct {
 	bridge_id:     string,
 	vcs_kind:      string,
 	vcs_info_json: string,
+	destination_ref: string,
 	created_at:    string,
 	updated_at:    string,
 }

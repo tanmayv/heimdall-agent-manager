@@ -206,7 +206,24 @@ stream_operation :: proc(conn: ^Connection, cfg: Stream_Config, op: c.int) -> (s
 }
 
 // Borrows config; creates a durable explicit-ack pull consumer. No C info escapes.
+// Re-adding an existing durable updates its updatable fields (filters, ack
+// wait, max deliver); a change to a non-updatable one, such as the deliver
+// policy or its start time, is refused with JetStream 10012 and nothing changes
+// (see consumer_info and consumer_update).
 consumer_add :: proc(conn: ^Connection, cfg: Consumer_Config) -> (err: Error) {
+	return consumer_write(conn, cfg, false)
+}
+
+// Borrows config; updates an existing durable in place, keeping its delivery
+// state (ack floor, pending, redeliveries). The server refuses changes to
+// non-updatable fields such as the deliver policy and its start time, so pass
+// the durable's own start time (consumer_info) when only other fields change.
+consumer_update :: proc(conn: ^Connection, cfg: Consumer_Config) -> (err: Error) {
+	return consumer_write(conn, cfg, true)
+}
+
+@(private)
+consumer_write :: proc(conn: ^Connection, cfg: Consumer_Config, update: bool) -> (err: Error) {
 	if conn == nil ||
 	   !valid_name(cfg.stream) ||
 	   !valid_name(cfg.durable) ||
@@ -223,7 +240,8 @@ consumer_add :: proc(conn: ^Connection, cfg: Consumer_Config) -> (err: Error) {
 	defer delete(durable)
 	filters := clone_cstrings(cfg.filter_subjects)
 	defer destroy_cstrings(filters)
-	err.status = ham_nats_consumer_add(
+	write := ham_nats_consumer_update if update else ham_nats_consumer_add
+	err.status = write(
 		conn,
 		stream,
 		durable,
@@ -237,6 +255,79 @@ consumer_add :: proc(conn: ^Connection, cfg: Consumer_Config) -> (err: Error) {
 		&err.jetstream,
 	)
 	return
+}
+
+Deliver_Policy :: enum c.int {All = 0, New = 1, By_Start_Time = 2, Other = 3}
+@(private)
+Consumer_Config_Raw :: struct {
+	ack_wait, max_deliver, opt_start_time, max_ack_pending: i64,
+	deliver, ack_explicit, filter_count:                    c.int,
+}
+// The server's stored config for a durable. start_time_ns is the server's
+// OptStartTime (0 unless deliver is By_Start_Time).
+Consumer_Info :: struct {
+	filter_subjects:                                      []string,
+	ack_wait_ns, max_deliver, start_time_ns, max_ack_pending: i64,
+	deliver:                                              Deliver_Policy,
+	ack_explicit:                                         bool,
+}
+CONSUMER_FILTERS_MAX :: 16 * 1024
+
+// Borrows names. The caller owns the returned filter subjects and frees them
+// with consumer_info_destroy (also safe after an error).
+consumer_info :: proc(
+	conn: ^Connection,
+	stream, durable: string,
+	allocator := context.allocator,
+) -> (
+	info: Consumer_Info,
+	err: Error,
+) {
+	if conn == nil || !valid_name(stream) || !valid_name(durable) do return {}, Error{status = INVALID}
+	s := strings.clone_to_cstring(stream)
+	defer delete(s)
+	d := strings.clone_to_cstring(durable)
+	defer delete(d)
+	buf := make([]u8, CONSUMER_FILTERS_MAX)
+	defer delete(buf)
+	raw: Consumer_Config_Raw
+	err.status = ham_nats_consumer_config(conn, s, d, &raw, raw_data(buf), c.int(len(buf)), &err.jetstream)
+	if err.status != 0 do return {}, err
+	info = Consumer_Info {
+		ack_wait_ns     = raw.ack_wait,
+		max_deliver     = raw.max_deliver,
+		start_time_ns   = raw.opt_start_time,
+		max_ack_pending = raw.max_ack_pending,
+		deliver         = Deliver_Policy(raw.deliver),
+		ack_explicit    = raw.ack_explicit != 0,
+	}
+	subjects := make([]string, int(raw.filter_count), allocator)
+	at := 0
+	for i in 0 ..< len(subjects) {
+		end := at
+		for buf[end] != 0 do end += 1
+		subjects[i] = strings.clone(string(buf[at:end]), allocator)
+		at = end + 1
+	}
+	info.filter_subjects = subjects
+	return
+}
+consumer_info_destroy :: proc(info: ^Consumer_Info, allocator := context.allocator) {
+	for subject in info.filter_subjects do delete(subject, allocator)
+	delete(info.filter_subjects, allocator)
+	info^ = {}
+}
+
+// Returns nats.c's description of err, including a JetStream API error's
+// server text, as a borrowed thread-local string valid until the thread's next
+// client call. Call it right after the failing call. nats.c does not clear
+// the text on every call, so text recorded for another status is stale and
+// is not returned; it is empty when there is none.
+last_error :: proc(err: Error) -> string {
+	status: i32
+	text := nats_GetLastError(&status)
+	if text == nil || status != err.status do return ""
+	return string(text)
 }
 
 // Borrows names; deletes the durable server consumer, not local Pull handles.

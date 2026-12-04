@@ -19,6 +19,10 @@ Canonical_Intake :: struct {
 	delivery: content.Message_Delivery,
 }
 
+// CHANNEL_MEDIA_STORAGE_FULL replaces an attachment the owner's artifact
+// storage (storage.artifacts, budgets Q6) cannot hold.
+CHANNEL_MEDIA_STORAGE_FULL :: "Attachment not stored: your artifact storage is full."
+
 // Verified providers share this admission. No raw text is committed or put in
 // a legacy queue. The caller may not advance its cursor on a Retry result.
 accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Service, provider: string, event: channel.Inbound) -> (Canonical_Intake, domain.Domain_Error) {
@@ -64,14 +68,35 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 	media: Canonical_Media_Seal
 	defer delete(media.token)
 	message := event
+	auth := contracts.Auth_Context{kind=.Internal_User,user_id=owner}
+	voice_job: Voice_Note_Job
 	if event.kind==.Media {
 		media_note: string
 		media_err: domain.Domain_Error
 		media,media_note,media_err = seal_canonical_channel_media(s,owner,binding.binding_id,id,provider,event)
 		if media_err.code!=.None do return {.Retry,"",{}},media_err
+		if media.token!="" && !content.artifact_storage_fits(svc,owner,len(media.token)) {
+			// storage.artifacts is full (budgets Q6): the message is delivered
+			// with a note in place of the attachment instead of being retried.
+			delete(media.token)
+			media.token=""
+			media_note=CHANNEL_MEDIA_STORAGE_FULL
+		}
 		message.kind=.Text
+		if event.media.kind==.Voice || event.media.kind==.Audio {
+			if media.token=="" {
+				if media_note!="not transcribed: too large" && media_note!=CHANNEL_MEDIA_STORAGE_FULL do media_note="not transcribed: audio unavailable"
+			} else if media.duration_s>contracts.VOICE_NOTE_MAX_SECONDS {
+				media_note="not transcribed: too long"
+			} else {
+				reason: string
+				voice_job, reason = prepare_voice_note(s,auth,provider)
+				if reason=="" do reason=contracts.VOICE_NOTE_GENERIC_FAILURE
+				media_note=strings.concatenate({"not transcribed: ",reason},context.temp_allocator)
+			}
+		}
 		if media_note!="" {
-			message.text=media_note if event.text=="" else strings.concatenate({event.text,"\n\n",media_note},context.temp_allocator)
+			message.text=channel_media_body(event.text,media_note)
 		} else if message.text=="" {
 			message.text="Attachment"
 		}
@@ -86,6 +111,16 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 		return {.Retry,"",{}},seal_err
 	}
 
+	rate_fallback: string
+	defer delete(rate_fallback)
+	if voice_job.bridge_id!="" {
+		rate_message := message
+		rate_message.text=channel_media_body(event.text,"not transcribed: hourly limit")
+		limited_source: Channel_Vault_Prepared
+		rate_fallback,seal_err=seal_channel_input(s,owner,binding.binding_id,id,provider,rate_message,&limited_source)
+		if seal_err.code!=.None do return {.Retry,"",{}},seal_err
+		if limited_source!=sealed_source do return {.Retry,"",{}},bots_detail_error(.Conflict,"channel_media_source_changed")
+	}
 	if media.token!="" && media.source!=sealed_source {
 		return {.Retry,"",{}},bots_detail_error(.Conflict,"channel_media_source_changed")
 	}
@@ -107,8 +142,7 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 	local := svc^
 	local.content=&uow.repos.content
 	local.agents=&uow.repos.agents
-	auth := contracts.Auth_Context{kind=.Internal_User,user_id=owner}
-	artifacts: string
+	artifacts, artifact_id: string
 	if media.token!="" {
 		kind := domain.channel_media_kind_text(domain.Channel_Media_Kind(event.media.kind))
 		art, created, art_err := content.create_artifact(&local,auth,{
@@ -117,11 +151,18 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 			agent_instance_id=activation.agent_instance_id,
 		})
 		if !created do return {.Retry,"",{}},art_err
-		raw, enc_err := json.marshal([]string{art.artifact_id},allocator=context.temp_allocator)
+		artifact_id = art.artifact_id
+		raw, enc_err := json.marshal([]string{artifact_id},allocator=context.temp_allocator)
 		if enc_err!=nil do return {.Retry,"",{}},bots_detail_error(.Internal_Error,"channel_attachment_encode_failed")
 		artifacts=string(raw)
 	}
-	m, saved, save_err := content.persist_user_message(&local,auth,activation.conversation_id,{body=token,artifact_ids_json=artifacts},id)
+	hold := false
+	body := token
+	if voice_job.bridge_id!="" {
+		hold = voice_note_rate_allowed(local.content,domain.User_ID(owner),platform.clock_now(s.clock))
+		if !hold do body=rate_fallback
+	}
+	m,saved,save_err := content.persist_user_message(&local,auth,activation.conversation_id,{body=body,artifact_ids_json=artifacts},id,activation.generation if hold else 0)
 	if !saved do return {.Retry,"",{}},save_err
 	if origin_err := iface.bot_channel_conversion_origin_insert(&uow.repos.bots,{id,binding.binding_id,event.update_key,event.external_message_id}); origin_err.code != .None {
 		return {.Retry,"",{}},origin_err
@@ -139,7 +180,19 @@ accept_canonical_channel_text :: proc(s: ^Bots_Service, svc: ^content.Content_Se
 	}
 	committed, commit_err := bots_uow_commit(&uow)
 	if !committed do return {.Retry,"",{}},commit_err
+	if hold {
+		body, metadata, reason := voice_note_transcribe(s,svc,voice_job,artifact_id,m.body)
+		// A bounded, authenticated failure may replace only the presealed
+		// fallback body. In all other cases the durable generic note survives.
+		if reason!="" do metadata=""
+		final, won, _, finish_err := content.finalize_transcribing_user_message(svc,m,body,metadata)
+		if finish_err.code!=.None || !won {
+			return {.Handled,strings.clone(id),{.Pending,"transcribing"}},{}
+		}
+		m=final
+	}
 	publish_canonical_channel_change(s,m,"message_created")
+	if m.message_status=="transcription_cancelled" do return {.Handled, strings.clone(id),{.Pending,m.message_status}},{}
 	delivery := deliver_canonical_message(s,svc,auth,m,activation.generation)
 	if delivery.state==.Pending && s.repo.channel_queue_feedback!=nil {
 		_ = s.repo.channel_queue_feedback(s.repo.ctx,id)
@@ -156,4 +209,12 @@ telegram_update_after_pairing :: proc(event, paired: string) -> bool {
 	next, ok_next := strconv.parse_u64(event[e+1:])
 	last, ok_last := strconv.parse_u64(paired[p+1:])
 	return ok_next && ok_last && next>last
+}
+
+channel_media_body :: proc(caption,note: string) -> string {
+	if caption=="" do return note
+	room := contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT - len(note) - 2
+	cut := min(len(caption),room)
+	for cut<len(caption) && cut>0 && caption[cut]&0xc0==0x80 do cut-=1
+	return strings.concatenate({caption[:cut],"\n\n",note},context.temp_allocator)
 }

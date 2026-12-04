@@ -145,6 +145,7 @@ export function describeTaskEvent(ev: TaskEventWire, names: TaskNames): Describe
     case 'heartbeat':
       return known(s(p.note) ? `${who}: ${s(p.note)}` : `${who} is still working`);
     case 'submitted':
+      if (p.owner_action === 'send_for_review') return known(`${who} sent the ticket for review on behalf of the worker${attempt(p)}`);
       if (p.gate) return known(`Gate is waiting for a decision${attempt(p)}`);
       // Legacy rows may carry auto / skip_verify_reason (D2): history only.
       if (p.auto || s(p.skip_verify_reason)) {
@@ -155,6 +156,8 @@ export function describeTaskEvent(ev: TaskEventWire, names: TaskNames): Describe
         };
       }
       return known(`${who} submitted the work for review${attempt(p)}`);
+    case 'submission_withdrawn':
+      return known(`${who} withdrew the submission${attempt(p)}${s(p.reason) ? `: ${s(p.reason)}` : ''}`);
     case 'blocked': {
       const w = p.waiting_on || {};
       const on = s(w.kind) === 'human' ? 'you' : s(w.kind) ? s(w.kind).replace(/_/g, ' ') : 'input';
@@ -185,7 +188,12 @@ export function describeTaskEvent(ev: TaskEventWire, names: TaskNames): Describe
     case 'user_review_requested':
       return known(`Waiting for your approval${attempt(p)}`);
     case 'approved':
+      if (p.owner_action === 'complete') return known(`${who} completed the ticket by overriding the review gate${attempt(p)}`);
       return known(`Approved${attempt(p)}`);
+    case 'owner_git_action': {
+      const action = s(p.action) === 'merge' ? 'merge with parent' : s(p.action);
+      return known(`${who} requested ${action}${s(p.branch) ? ` for ${s(p.branch)}` : ''}${s(p.target) ? ` → ${s(p.target)}` : ''}`);
+    }
     case 'cancelled':
       return known(`${who} cancelled the task${s(p.reason) ? `: ${s(p.reason)}` : ''}`);
     case 'reopened':

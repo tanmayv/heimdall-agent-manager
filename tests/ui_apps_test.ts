@@ -87,6 +87,12 @@ test('status: stopping, scripts, offline machines and what may be opened', () =>
   assert.equal(model.runShown(run({ desired: 'stopped', status: 'stopped', finished_at: 'x' })).label, 'Stopped');
   assert.equal(model.scriptRunShown(run({ status: 'stopped', exit_code: 0, finished_at: 'x' })).label, 'Succeeded');
   assert.equal(model.scriptRunShown(run({ status: 'stopped', finished_at: 'x', stopped_by: { kind: 'user', id: 'u' } })).label, 'Stopped');
+  // Who acted for the owner: an agent or an AI connection (MCP); the owner is not named.
+  assert.equal(model.actorNote({ kind: 'mcp', id: 'mcpgrant_1' }), 'an AI connection');
+  assert.equal(model.actorNote({ kind: 'agent', id: 'inst' }), 'an agent');
+  assert.equal(model.actorNote({ kind: 'internal', id: 'u' }), '');
+  assert.equal(model.runActorsText(run()), '');
+  assert.equal(model.runActorsText(run({ started_by: { kind: 'mcp', id: 'g' }, stopped_by: { kind: 'agent', id: 'i' } })), 'Started by an AI connection. Stopped by an agent.');
   assert.equal(model.processShown('running', false).label, 'Machine offline');
   assert.equal(model.processShown('failed', false).label, 'Failed');
   const env = (r: any, url = 'https://x/') => ({ ...app().envs[0], run: r, url });
@@ -319,6 +325,45 @@ test('a start is followed by a fresh read, and a new link is in the dialog only 
   });
 });
 
+test('app deletion previews dependent secrets, requires the slug, and can retry', async () => {
+  const { AppDetailPage } = await import(`${A}AppDetailPage.tsx`);
+  await rendered(async ({ dom, render, until, $, click, type }) => {
+    const references = [{ app_id: 'app_2', slug: 'reports', env: 'dev', name: 'API_KEY' }];
+    let attempts = 0;
+    const calls = serve({
+      'GET /apps/photos': () => ({ ...app(), deleting: attempts > 0 }), 'GET /apps/app_1/envs/prod/package': PKG,
+      'GET /apps/app_1/versions': { versions: [] }, 'GET /apps/app_1/envs/prod/links': { links: [] },
+      'GET /apps/app_1/deletion': { app_id: 'app_1', slug: 'photos', references,
+        grants: [{ id: 'grant-old', env_id: 'env_p', bridge_id: 'brg_removed', removed: true }],
+        volumes: [{ id: 'volume-old', env_id: 'env_p', bridge_id: 'brg_removed', name: 'data', removed: true }] },
+      'DELETE /apps/app_1': () => ++attempts === 1 ? new Error('Volume db on bridge B is offline. Retry deletion.') : { deleted: true },
+    });
+    await render(React.createElement(AppDetailPage, { appRef: 'photos' }));
+    await until(() => $('apps-delete'), 'Delete action');
+    await click($('apps-delete'));
+    await until(() => dom.window.document.body.textContent.includes('reports (dev) — API_KEY'), 'dependent secret list');
+    assert.match(dom.window.document.body.textContent, /Data on those machines cannot be erased/);
+    const action = () => $('apps-delete-action') as HTMLButtonElement;
+    assert.equal(action().disabled, true);
+    await type($('apps-delete-confirm'), 'Photos');
+    assert.equal(action().disabled, true);
+    assert.equal(attempts, 0);
+    await type($('apps-delete-confirm'), 'photos');
+    assert.equal(action().disabled, false);
+    await click(action());
+    await until(() => dom.window.document.body.textContent.includes('bridge B is offline'), 'retryable machine failure');
+    await until(() => action() && !action().disabled, 'refreshed preview');
+    await until(() => $('apps-delete')?.textContent === 'Resume deletion' && !$('apps-start-app_1'), 'pending app cannot start');
+    await click(action());
+    await until(() => !action() && dom.window.location.hash === '#/apps', 'return to Apps');
+    assert.ok(!calls.some((c) => c.path === '/bridges/brg_removed/public-key'));
+    assert.deepEqual(calls.filter((c) => c.method === 'DELETE').map((c) => c.body), [
+      { confirm: 'photos', references, grants: [], volumes: [] },
+      { confirm: 'photos', references, grants: [], volumes: [] },
+    ]);
+  });
+});
+
 test('typed secrets leave the form when they are used and are in no state', async () => {
   const { ScriptsTab } = await import(`${A}ScriptsTab.tsx`);
   const { SettingsTab } = await import(`${A}SettingsTab.tsx`);
@@ -355,6 +400,126 @@ test('typed secrets leave the form when they are used and are in no state', asyn
     const all = JSON.stringify(store.getState()) + JSON.stringify(store.actions) + JSON.stringify(calls) + JSON.stringify({ ...dom.window.localStorage }) + dom.window.document.body.innerHTML;
     assert.ok(!all.includes('hunter2') && !all.includes('hunter3'));
   }));
+});
+
+// ── Several machines ──
+
+const TWO = [{ bridge_id: 'brg_r', label: 'riverwood', status: 'online' }, { bridge_id: 'brg_d', label: 'dawnstar', status: 'offline' }];
+const SPLIT = {
+  known: true, commit: COMMIT, scripts: null,
+  processes: [
+    { name: 'web', role: 'web', port: 'http', health: '/', restart: 'on-failure', needs: ['api'], secrets: null, volumes: null, expose: true },
+    { name: 'api', role: 'api', port: 'http', health: '', restart: 'on-failure', needs: ['db'], secrets: null, volumes: null, expose: false },
+    { name: 'db', role: 'data', port: 'pg', health: '', restart: 'on-failure', needs: null, secrets: null, volumes: ['pg'], expose: false },
+  ],
+};
+const proc = (name: string, role: string, bridge: string) => ({ name, role, bridge_id: bridge, session_id: `s_${name}`, status: 'running', restart_count: 0, started_at: '', finished_at: '' });
+
+test('several machines: reasons name the machine, and each need resolves to a machine', () => {
+  const names: Record<string, string> = { brg_r: 'riverwood', brg_d: 'dawnstar' };
+  const nameOf = (id: string) => names[id] ?? id;
+  assert.equal(model.reasonText('bridge_offline', 'brg_d', nameOf), 'dawnstar is offline. The app goes on there when it is back.');
+  assert.equal(model.reasonText('grant_missing', 'brg_d', nameOf), 'dawnstar is not approved to run this app. Approve it under Settings.');
+  assert.equal(model.reasonText('commit_differs', 'brg_d', nameOf), 'dawnstar does not have the commit the other machines run. Push it, or fetch it there.');
+  assert.equal(model.reasonText('bridge_without_streams', 'brg_d', nameOf), 'dawnstar is too old to reach the other machines of this app. Update its bridge.');
+  assert.equal(model.reasonText('grant_expired', 'brg_d', nameOf), 'On dawnstar: The approval arrived too late or was used before. Approve it again.');
+  // A build that failed on another machine, and details that are not machines.
+  assert.equal(model.reasonText('build_failed', 'brg_d: npm ci failed', nameOf), 'build failed. (dawnstar: npm ci failed)');
+  assert.equal(model.reasonText('restarting', 'api', nameOf), 'A process ended and is started again. (api)');
+  assert.equal(model.reasonText('bridge_offline'), 'The machine is offline. It goes on when the machine is back.');
+
+  const env = { ...app().envs[0], bindings: [{ role: 'api', bridge_id: 'brg_d' }, { role: 'data', bridge_id: 'brg_d' }], granted_on: ['brg_r', 'brg_d'] };
+  // Before a start: bound roles where they are bound, the rest where the app starts (the first bound machine).
+  // Bindings come sorted by role. The first process's role wins; without one, the first binding.
+  assert.equal(model.startMachine(env), 'brg_d');
+  const sorted = { ...env, bindings: [{ role: 'api', bridge_id: 'brg_d' }, { role: 'web', bridge_id: 'brg_r' }] };
+  assert.equal(model.startMachine(sorted, 'web'), 'brg_r');
+  assert.equal(model.startMachine(sorted, 'data'), 'brg_d');
+  assert.equal(model.startMachine({ ...env, bindings: null }), '');
+  assert.equal(model.startMachine({ ...env, bindings: null, granted_on: ['brg_r'] }), 'brg_r');
+  assert.equal(model.startMachine({ ...env, run: run({ bridge_id: 'brg_r' }) }), 'brg_r');
+  // Placed processes keep their machine, whatever the bindings say now.
+  assert.equal(model.machineOfProcess('api', 'api', [proc('api', 'api', 'brg_r')], env.bindings, 'brg_r'), 'brg_r');
+  assert.equal(model.machineOfProcess('web', 'web', [], env.bindings, 'brg_r'), 'brg_r');
+  const where: Record<string, string> = { web: 'brg_r', api: 'brg_d', db: 'brg_d' };
+  assert.deepEqual(model.needRoutes(['api'], 'brg_r', (n: string) => where[n]), [{ need: 'api', machine: 'brg_d', how: 'hub' }]);
+  assert.deepEqual(model.needRoutes(['db'], 'brg_d', (n: string) => where[n]), [{ need: 'db', machine: 'brg_d', how: 'direct' }]);
+  assert.deepEqual(model.needRoutes(['cache'], 'brg_d', () => ''), [{ need: 'cache', machine: '', how: 'unknown' }]);
+  assert.deepEqual(model.runMachinesOf({ ...env, run: run({ bridge_id: 'brg_r' }) }), ['brg_r', 'brg_d']);
+  assert.deepEqual(model.runMachinesOf(env), []);
+
+  // The one-machine refusals of phase 1a are gone from the pages.
+  const dir = path.join(REPO_ROOT, 'src/ui/components/apps');
+  for (const name of fs.readdirSync(dir)) {
+    assert.doesNotMatch(fs.readFileSync(path.join(dir, name), 'utf8'), /needs_other_machine|several_machines|must be on one machine|the one machine/, name);
+  }
+});
+
+test('several machines: the processes, the service map and the reason show each machine', async () => {
+  const { ProcessesTab } = await import(`${A}ProcessesTab.tsx`);
+  const { StatusNote } = await import(`${A}AppActions.tsx`);
+  const { readPackage } = await import('../src/ui/api/endpoints/apps.ts');
+  await rendered(async ({ render, until, $ }) => {
+    const open = run({ bridge_id: 'brg_r', status: 'degraded', reason: 'bridge_offline', reason_detail: 'brg_d' });
+    const current = app({ run: open, status: 'degraded', bindings: [{ role: 'api', bridge_id: 'brg_d' }, { role: 'data', bridge_id: 'brg_d' }], granted_on: ['brg_r', 'brg_d'] });
+    serve({ 'GET /bridges': TWO, 'GET /app-runs/apprun_1': { ...open, processes: [proc('web', 'web', 'brg_r'), proc('api', 'api', 'brg_d'), proc('db', 'data', 'brg_d')] } });
+    await render(React.createElement(React.Fragment, null, React.createElement(StatusNote, { app: current }), React.createElement(ProcessesTab, { app: current, pkg: readPackage(SPLIT) })));
+    await until(() => /On riverwood/.test($('apps-service-web').textContent), 'the placed processes');
+    assert.match($('apps-service-web-needs-api').textContent, /api: on dawnstar, through the Hub/);
+    assert.match($('apps-service-api-needs-db').textContent, /db: on this machine, direct/);
+    assert.match($('apps-service-api').textContent, /On dawnstar \(offline\)/);
+    assert.match($('apps-process-api').textContent, /Machine offline/);
+    assert.match($('apps-process-web').textContent, /Healthy.*On riverwood/);
+    assert.match($('apps-service-map').parentElement.textContent, /through the Hub/);
+    const body = (globalThis as any).document.body.textContent;
+    assert.match(body, /dawnstar is offline\. The app goes on there when it is back\./);
+    assert.doesNotMatch(body, /brg_/);
+  });
+});
+
+test('several machines: a stopped app shows where the bindings would place each process', async () => {
+  const { ProcessesTab } = await import(`${A}ProcessesTab.tsx`);
+  const { readPackage } = await import('../src/ui/api/endpoints/apps.ts');
+  await rendered(async ({ render, until, $ }) => {
+    serve({ 'GET /bridges': TWO });
+    // As the Hub lists them: by role, so web's binding is not the first one.
+    const stopped = app({ bindings: [{ role: 'api', bridge_id: 'brg_d' }, { role: 'web', bridge_id: 'brg_r' }], granted_on: ['brg_r', 'brg_d'] });
+    await render(React.createElement(ProcessesTab, { app: stopped, pkg: readPackage(SPLIT) }));
+    await until(() => /Runs on riverwood/.test($('apps-service-web').textContent), 'the planned machines');
+    assert.match($('apps-service-web-needs-api').textContent, /api: on dawnstar, through the Hub/);
+    // db's role is not bound: it runs where the app starts, the machine of web (the first process), not of api.
+    assert.match($('apps-service-db').textContent, /Runs on riverwood/);
+    assert.match($('apps-service-api-needs-db').textContent, /db: on riverwood, through the Hub/);
+  });
+});
+
+test('several machines: a binding the Hub refuses, or that its data rules out, says why under the role', async () => {
+  const { SettingsTab } = await import(`${A}SettingsTab.tsx`);
+  const { readPackage } = await import('../src/ui/api/endpoints/apps.ts');
+  await rendered(async ({ render, until, $, click }) => {
+    // What the field says about its control: its hint or error, as a screen reader hears it.
+    const said = (el: any) => String(el.getAttribute('aria-describedby') ?? '').split(' ').map((id) => (globalThis as any).document.getElementById(id)?.textContent ?? '').join(' ');
+    const current = app({ bindings: [{ role: 'data', bridge_id: 'brg_r' }], granted_on: ['brg_r'] });
+    const calls = serve({
+      'GET /bridges': TWO, 'GET /apps/app_1/envs/prod/runs': { runs: [] }, 'GET /apps/app_1/envs/prod/secrets': { secrets: [] },
+      'GET /apps/app_1/envs/prod/volumes': { volumes: [{ volume_id: 'appvol_1', env_id: 'appenv_p', name: 'pg', bridge_id: 'brg_d', state: 'ready', created_at: '', updated_at: '' }] },
+      'GET /apps/app_1/envs/prod/grants': { grants: [] }, 'GET /projects/prj': { project: { project_id: 'prj', name: 'P', bridge_paths: [] } },
+      'PUT /apps/app_1/envs/prod/bindings/api': new Error('app binding bridge is not yours'),
+      'GET /apps/photos': current, 'GET /apps/app_1': current,
+    });
+    await render(React.createElement(SettingsTab, { app: current, pkg: readPackage(SPLIT) }));
+    await until(() => /Its data \(pg\) is on dawnstar\. A start is refused/.test(said($('apps-bind-data'))), 'the volume problem');
+    assert.equal($('apps-bind-data').getAttribute('aria-invalid'), 'true');
+    assert.doesNotMatch((globalThis as any).document.body.textContent, /one machine/);
+    // jsdom has neither CSS.escape nor scrollIntoView, which the open list uses to show its option.
+    (globalThis as any).CSS ??= { escape: (text: string) => text.replace(/[^\w-]/g, (c) => `\\${c}`) };
+    (globalThis as any).Element.prototype.scrollIntoView ??= () => {};
+    await click($('apps-bind-api'));
+    await until(() => $('apps-bind-api-option-2'), 'the machines');
+    await click($('apps-bind-api-option-2'));
+    await until(() => /app binding bridge is not yours/.test(said($('apps-bind-api'))), 'the refusal under the role');
+    assert.deepEqual(calls.find((c) => c.method === 'PUT')?.body, { bridge_id: 'brg_d' });
+  });
 });
 
 test('no console output, no other sharing, and no simulated store in the shipped pages', () => {

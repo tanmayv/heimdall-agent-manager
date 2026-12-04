@@ -7,6 +7,7 @@ import "core:thread"
 import "core:time"
 import contracts "odin_test:contracts"
 import metrics "odin_test:lib/metrics"
+import budget "odin_test:lib/budget"
 import http "odin_test:hub/transport/http"
 import project_service "odin_test:hub/service/project"
 import push_service "odin_test:hub/service/push"
@@ -14,6 +15,7 @@ import card_service "odin_test:hub/service/card"
 import retention_service "odin_test:hub/service/retention"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import billing_service "odin_test:hub/service/billing"
+import eventinbox "odin_test:hub/service/eventinbox"
 import dbt "odin_test:hub/platform/dbtelemetry"
 import sqlite "odin_test:hub/repository/sqlite"
 
@@ -27,6 +29,11 @@ import sqlite "odin_test:hub/repository/sqlite"
 
 METRICS_IO_TIMEOUT :: 5 * time.Second
 METRICS_MAX_REQUEST_BYTES :: 8 * 1024
+BUDGET_TOP_N :: 10
+
+// The budget registry /budgets/top reads; set once at startup, before the
+// listener starts (nil: the path answers 404).
+metrics_budget_source: ^budget.Registry
 
 Metrics_Listener :: struct {
 	registry: ^metrics.Registry,
@@ -40,6 +47,7 @@ init_metrics :: proc() -> ^metrics.Registry {
 	reg := metrics.init_global()
 	http.http_metrics_init(reg)
 	http.auth_metrics_init(reg)
+	http.budget_http_metrics_init(reg)
 	project_service.fleet_metrics_init(reg)
 	shell_session_svc.shell_metrics_init(reg)
 	http.streams_metrics_init(reg)
@@ -51,6 +59,7 @@ init_metrics :: proc() -> ^metrics.Registry {
 	db_collectors_init(reg)
 	push_service.push_metrics_init(reg)
 	billing_service.billing_metrics_init(reg)
+	eventinbox.reconcile_metrics_init(reg)
 	metrics.register_process_collector(reg)
 	build_info := metrics.new_gauge(reg, "heimdall_hub_build_info", "Hub build information (value is always 1).", {"version", "commit"})
 	metrics.gauge_set(metrics.with(build_info, contracts.APP_VERSION, contracts.GIT_COMMIT), 1)
@@ -132,6 +141,11 @@ metrics_respond :: proc(reg: ^metrics.Registry, method, path: string) -> (status
 		return 200, metrics.CONTENT_TYPE, strings.to_string(b), true
 	case "/healthz":
 		return 200, "text/plain; charset=utf-8", "ok\n", false
+	case "/budgets/top":
+		// Top principals per budget resource (design Q0 section 10). Owner ids
+		// never become metric labels; they are only served here, on loopback.
+		if metrics_budget_source == nil do return 404, "text/plain; charset=utf-8", "not found\n", false
+		return 200, "application/json", budget.top_json(metrics_budget_source, BUDGET_TOP_N, context.allocator), true
 	}
 	return 404, "text/plain; charset=utf-8", "not found\n", false
 }

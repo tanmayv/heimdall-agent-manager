@@ -134,6 +134,10 @@ acp_delivery_prompt_started :: proc(r: ^ACP_Runtime, input_id, turn_id: string) 
     batch_state := ""
     if r.inbox.send_now.batch_id != "" && input_id == acp_send_now_input_id(r) {
         acp_send_now_set_state(r, "delivered"); batch_state = "delivered"
+    } else if r.inbox.send_now.separate && acp_send_now_member(r, input_id) {
+        more := acp_send_now_queued_members(r)
+        acp_send_now_set_state(r, "waiting" if more else "delivered")
+        batch_state = "dispatching" if more else "delivered"
     }
     acp_delivery_report(r, entries[:], batch_state)
 }
@@ -146,18 +150,24 @@ acp_delivery_inputs_read :: proc(r: ^ACP_Runtime, ids: []string) -> bool {
         if !strings.has_prefix(id, "msg_") || len(id) > 1024 do continue
         for i := 0; i < len(r.inbox.queue); i += 1 {
             if r.inbox.queue[i].id != id || r.inbox.queue[i].lane != .Steer do continue
+            if r.inbox.queue[i].kind == BRIDGE_INBOX_SEND_NOW_KIND {
+                for m, j in r.inbox.send_now.members do if m == id {
+                    delete(m, runtime.heap_allocator())
+                    ordered_remove(&r.inbox.send_now.members, j)
+                    break
+                }
+            }
             bridge_inbox_input_delete(r.inbox.queue[i]); ordered_remove(&r.inbox.queue, i)
             bridge_inbox_remember(r.inbox, id); changed = true
             break
-        }
-        if acp_send_now_member(r, id) && acp_send_now_queued_members(r) {
-            for m, i in r.inbox.send_now.members do if m == id { delete(m, runtime.heap_allocator()); ordered_remove(&r.inbox.send_now.members, i); break }
-            changed = true
         }
     }
     if acp_send_now_active(r) && len(r.inbox.send_now.members) == 0 {
         acp_send_now_set_state(r, "empty")
         acp_delivery_report(r, nil, "empty")
+    } else if acp_send_now_active(r) && r.inbox.send_now.separate && !acp_send_now_queued_members(r) {
+        acp_send_now_set_state(r, "delivered")
+        acp_delivery_report(r, nil, "delivered")
     }
     return changed
 }
@@ -177,7 +187,7 @@ ACP_Send_Now_Request :: struct {
 // Runs on the dispatcher, serialized with drain, steering results and turn
 // completion. Re-validates every member against bridge truth: inputs already
 // dispatched, in a steer in flight, part of the current turn or read are left
-// out. The rest move to the queue front as one ordered batch; an empty batch
+// out. The rest move to the queue front as one ordered selection; an empty batch
 // is a no-op (never a cancel), so a stale request never interrupts later work.
 acp_send_now_apply :: proc(r: ^ACP_Runtime, req: ACP_Send_Now_Request) -> bool {
     context.allocator = runtime.heap_allocator()
@@ -198,6 +208,12 @@ acp_send_now_apply :: proc(r: ^ACP_Runtime, req: ACP_Send_Now_Request) -> bool {
             // for this attempt; never re-select (which would drop members).
             if d.state == "delivered" {
                 acp_delivery_report(r, nil, "delivered")
+            } else if d.separate {
+                // Already-dispatched members must not go backwards to queued
+                // or dispatching when retrying a partially dispatched batch.
+                pending := make([dynamic]string, context.temp_allocator)
+                for input in r.inbox.queue do if input.kind == BRIDGE_INBOX_SEND_NOW_KIND do append(&pending, input.id)
+                acp_delivery_report(r, acp_delivery_entries(r, pending[:], "queued"), "dispatching")
             } else {
                 acp_delivery_report(r, acp_delivery_entries(r, d.members[:], "dispatching"), "dispatching")
             }
@@ -217,11 +233,13 @@ acp_send_now_apply :: proc(r: ^ACP_Runtime, req: ACP_Send_Now_Request) -> bool {
         return acp_rpc_checkpoint(r.client)
     }
     // FIFO among members follows the request order, then front insertion.
+    d.separate = false
     if bridge_inbox_send_now_freeze(r.inbox, req.message_ids, ACP_BOT_KIND) == 0 {
         acp_send_now_set_state(r, "empty")
         acp_delivery_report(r, nil, "empty")
         return acp_rpc_checkpoint(r.client)
     }
+    for input in r.inbox.queue do if input.kind == BRIDGE_INBOX_SEND_NOW_KIND && input.voice_input_id != "" do d.separate = true
     acp_send_now_set_state(r, "waiting")
     acp_delivery_report(r, acp_delivery_entries(r, d.members[:], "queued"), "dispatching")
     if !acp_rpc_checkpoint(r.client) { acp_runtime_error(r, "acp_state_write_failed"); return false }
@@ -229,13 +247,13 @@ acp_send_now_apply :: proc(r: ^ACP_Runtime, req: ACP_Send_Now_Request) -> bool {
     return true
 }
 
-// The batch already left the queue as one input: a steer in flight, a cancel
-// before its prompt, or dispatched.
+// The selection is frozen: a steer is in flight, cancel is pending, it was
+// dispatched, or its owned prompts are draining separately.
 acp_send_now_in_flight :: proc(r: ^ACP_Runtime) -> bool {
     d := &r.inbox.send_now
     if d.batch_id == "" do return false
     if r.d.steering_pending && r.d.steering_input.id == acp_send_now_input_id(r) do return true
-    return d.state == "steering" || d.state == "cancelling" || d.state == "delivered"
+    return d.state == "steering" || d.state == "cancelling" || d.state == "delivered" || (d.state == "waiting" && d.separate)
 }
 
 acp_send_now_combined_index :: proc(r: ^ACP_Runtime) -> int {
@@ -245,8 +263,8 @@ acp_send_now_combined_index :: proc(r: ^ACP_Runtime) -> int {
     return -1
 }
 
-// Builds the ONE ordered input that represents the batch, removing its
-// members from the queue. Each original message keeps its own context block.
+// Text-only batches combine into one ordered input. Each original message
+// keeps its own context block. Voice selections never call this collector.
 acp_send_now_collect :: proc(r: ^ACP_Runtime) -> Bridge_Inbox_Input {
     context.allocator = runtime.heap_allocator()
     b := strings.builder_make(context.temp_allocator)

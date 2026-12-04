@@ -1,8 +1,11 @@
 package http
 
+import work_delivery "odin_test:hub/service/work_delivery"
+
 import "base:runtime"
 
 import "core:crypto"
+import channelvault "odin_test:lib/channelvault"
 import "core:crypto/legacy/sha1"
 import base64 "core:encoding/base64"
 import "core:encoding/json"
@@ -15,6 +18,8 @@ import "core:sync"
 import "core:time"
 import "core:unicode/utf8"
 import contracts "odin_test:contracts"
+import appstream "odin_test:lib/appstream"
+import budget "odin_test:lib/budget"
 import domain "odin_test:hub/domain"
 import delivery "odin_test:hub/service/delivery"
 import iface "odin_test:hub/repository/iface"
@@ -42,6 +47,8 @@ import metrics "odin_test:lib/metrics"
 import bots "odin_test:hub/service/bots"
 
 Bridge_Handlers :: struct {
+	work_delivery: ^work_delivery.Service,
+	frame_budget, tunnel_budget: ^budget.Resource,
 	secure_forms: Secure_Form_Routing,
 	streams: stream_svc.Registry,
 	stream_controls: sync.Mutex,
@@ -81,6 +88,10 @@ Bridge_Handlers :: struct {
 	// REQ-WAKE-4: where an agent_wake_stuck report goes (the automation alert,
 	// F3). nil report: the frame is accepted and ignored.
 	wake_stuck: Wake_Stuck_Port,
+	// App streams between bridges (docs/app-runs.md): the relay table. nil: app_stream_* frames
+	// are refused like any unknown frame.
+	app_streams: ^appstream.Relay,
+	voice: ^Voice_Handlers,
 }
 
 // Wake_Stuck_Port raises the user alert for a Bridge's agent_wake_stuck report.
@@ -155,8 +166,9 @@ bridge_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	auth_ctx: contracts.Auth_Context
 	if token, has_bearer := bearer_token(req); has_bearer {
 		if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-		bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-		if !bridge_ok do return respond_error(bridge_err, req.request_id)
+		_ = token
+		bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+		if !bridge_ok do return refusal
 		if bridge_auth.bridge_id != bridge_id do return respond_error(domain.domain_error(.Not_Found, "bridge not found"), req.request_id)
 		auth_ctx = bridge_auth
 	} else {
@@ -1147,6 +1159,8 @@ search_chain_directory_fs_handler :: proc(ctx: rawptr, req: Request) -> Response
 // online guards as project_fs_relay. The bridge result JSON is returned verbatim.
 
 Project_Vcs_Command :: struct {
+	directory_id, task_id: string, // delivery details only
+	orphans: bool,
 	command_type:  string, // vcs_capabilities | vcs_status | vcs_files | vcs_diff | vcs_log | vcs_commit_diff | vcs_workspaces | vcs_stage | vcs_unstage | vcs_revert
 	path:          string, // file path for diff/write commands; empty for others
 	cursor:        string,
@@ -1201,6 +1215,7 @@ fs_command_timeout_ms :: proc(command_type: string) -> int {
 
 vcs_command_timeout_ms :: proc(command_type: string) -> int {
 	switch command_type {
+	case "vcs_delivery_details": return 1500
 	case "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull":
 		return 120_000
 	}
@@ -1273,6 +1288,14 @@ project_vcs_command_json :: proc(cmd: Project_Vcs_Command, command_id, root_path
 	strings.write_string(&b, "\",\"command_id\":\""); write_handler_json_string(&b, command_id)
 	strings.write_string(&b, "\",\"root\":\""); write_handler_json_string(&b, root_path)
 	strings.write_string(&b, "\"")
+	if cmd.command_type=="vcs_delivery_details" {
+		strings.write_string(&b, ",\"directory_id\":\""); write_handler_json_string(&b,cmd.directory_id); strings.write_string(&b,"\"")
+		if cmd.orphans do strings.write_string(&b,",\"orphans\":true")
+		else {
+			strings.write_string(&b,",\"task_id\":\""); write_handler_json_string(&b,cmd.task_id); strings.write_string(&b,"\"")
+		}
+	}
+
 	if cmd.send_path {
 		strings.write_string(&b, ",\"path\":\""); write_handler_json_string(&b, cmd.path); strings.write_string(&b, "\"")
 	}
@@ -1483,6 +1506,12 @@ directory_vcs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Vcs_
 	dir, dir_ok, dir_err := taskchain_service.get_chain_directory(h.taskchains, auth_ctx, chain_id, dir_id)
 	if !dir_ok do return "", false, dir_err
 
+	// Delivery is bound to the WD inventory's directory assignment, never
+	// an alternate bridge hint or an explorer worktree override.
+	if cmd.command_type=="vcs_delivery_details" && dir.bridge_id=="" {
+		return "",false,domain.domain_error(.Validation_Failed,"directory has no bridge configured")
+	}
+
 	bridge_id := dir.bridge_id
 	if bridge_id == "" {
 		bridge_id = query_value(req.query, "bridge_id")
@@ -1508,6 +1537,11 @@ directory_vcs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Vcs_
 	bridge, bridge_ok, bridge_err := bridge_service.get_bridge(h.bridges, auth_ctx, bridge_id)
 	if !bridge_ok do return "", false, bridge_err
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
+	if cmd.command_type=="vcs_delivery_details" {
+		online := bridge.status==.Online && project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry,bridge.bridge_id)
+		return directory_delivery_details(h,req,auth_ctx,chain_id,dir,bridge,online)
+	}
+
 	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) {
 		return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
 	}
@@ -1795,6 +1829,8 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 		// which shares this upgrade endpoint and nothing after it.
 		enroll_auth, family_id, enroll_ok, _ := bridge_service.verify_enroll_access_token(h.bridges, token)
 		if enroll_ok {
+			old_db_owner := budget.db_owner_push(enroll_auth.user_id)
+			defer budget.db_owner_restore(old_db_owner)
 			if body_bridge_id != "" && body_bridge_id != enroll_auth.bridge_id { _ = write_ws_text_frame(client, bridge_ws_error_payload("bridge_id does not match bearer token")); return }
 			bridge_ws_enroll_session(h, client, &reader, enroll_auth.bridge_id, enroll_auth.user_id, family_id, hello_text, hostname, platform_os, version_str)
 			return
@@ -1804,6 +1840,8 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 	// H2: a bridge that advertises credential_refresh_on_invalid answers an
 	// unknown-token refusal with one renewal instead of a permanent park.
 	if !auth_ok { bridge_metrics_connect_result(BRIDGE_ID_UNKNOWN, "auth_failed"); bridge_ws_auth_error(client, auth_err, json_bool(hello_text, BRIDGE_HELLO_REFRESH_ON_INVALID)); return }
+	old_db_owner := budget.db_owner_push(bridge_auth.user_id)
+	defer budget.db_owner_restore(old_db_owner)
 	admitted_bridge, found, lookup_err := iface.bridge_get_bridge(h.bridges.repo, bridge_auth.bridge_id)
 	if !found { bridge_metrics_connect_result(BRIDGE_ID_UNKNOWN, "auth_failed"); _ = write_ws_text_frame(client, bridge_ws_error_payload(lookup_err.message)); return }
 	defer domain.bridge_destroy(&admitted_bridge)
@@ -1997,6 +2035,8 @@ bridge_ws_disconnect :: proc(
 	bridge_ws_log_disconnect(bridge_id, reason, connection_generation, duration_ms, still_current)
 	project_service.bridge_runtime_registry_mark_offline(h.bridge_runtime_registry, bridge_id, connection_generation)
 	stream_bridge_disconnected(h, bridge_id, connection_generation)
+	// The bridge ends its app streams with this connection; the other ends hear of it.
+	if h.app_streams != nil do appstream.relay_bridge_gone(h.app_streams, bridge_id, connection_generation)
 	// Per-bridge gauges (bridge_info with its owner/version labels, heartbeat
 	// timestamp, M3 resource gauges) are tombstoned only once NO generation is
 	// live: a replaced connection's teardown must not erase its successor's info.
@@ -2084,7 +2124,11 @@ bridge_ws_runtime_loop :: proc(
 	// buffer needs no lock; it is freed on loop return / disconnect.
 	reassemblies := make([dynamic]Bridge_Chunk_Reassembly)
 	defer bridge_chunk_reassemblies_free(&reassemblies)
+	artifact_wire: channelvault.Artifact_Wire
+	defer channelvault.artifact_wire_clear(&artifact_wire)
 	connection := (^project_service.Bridge_Runtime_Connection)(reader.control_context)
+	old_db_owner := budget.db_owner_push(connection.owner_id if connection != nil else "")
+	defer budget.db_owner_restore(old_db_owner)
 	last_frame := time.tick_now()
 	next_revalidate := time.tick_add(time.tick_now(), bridge_ws_revalidate_interval)
 	for {
@@ -2100,6 +2144,7 @@ bridge_ws_runtime_loop :: proc(
 		// The read also wakes EARLY, at the session credential's expiry and at each
 		// revocation re-check, so an idle session is ended on time. An early wake is
 		// not idleness: the 120s idle rule still counts from the last frame.
+		channelvault.artifact_wire_expire(&artifact_wire)
 		wait := BRIDGE_WS_IDLE_DEADLINE - time.tick_since(last_frame)
 		wait = min(wait, max(time.Duration(0), time.tick_diff(time.tick_now(), next_revalidate)))
 		if connection != nil {
@@ -2128,6 +2173,20 @@ bridge_ws_runtime_loop :: proc(
 			return
 		}
 		last_frame = time.tick_now()
+		if h.frame_budget != nil && connection != nil {
+			flow := Flow_Pacing{resource = h.frame_budget, owner = budget.owner(connection.owner_id), stop_ctx = connection,
+				stopped = proc(ctx: rawptr) -> bool {
+					c := (^project_service.Bridge_Runtime_Connection)(ctx)
+					return sync.atomic_load(&c.retired) || sync.atomic_load(&c.credential_revoked) || project_service.bridge_runtime_connection_auth_expired(c)
+				}}
+			if !flow_pace(flow, 1) {
+				delete(text)
+				reason = bridge_ws_session_check(h, connection, bridge_id, client, &next_revalidate)
+				if reason == .None do reason = .Connection_Replaced
+				return
+			}
+			last_frame = time.tick_now()
+		}
 		// Inbound half of the bound: a frame that arrives after the credential ran out
 		// is refused, never dispatched, so nothing slips in between timed checks.
 		if end := bridge_ws_session_check(h, connection, bridge_id, client, &next_revalidate); end != .None {
@@ -2141,6 +2200,22 @@ bridge_ws_runtime_loop :: proc(
 				reason = .Frame_Rejected
 				metrics.counter_inc(metrics.with(project_service.fleet_metrics.bridge_frames_rejected, "rejected"))
 				return
+			}
+			continue
+		}
+		if channelvault.artifact_wire_is_frame(text) {
+			check := struct {h: ^Bridge_Handlers, connection: ^project_service.Bridge_Runtime_Connection}{h,connection}
+			complete, valid := channelvault.artifact_wire_accept(&artifact_wire,text,&check,proc(ctx: rawptr, id: string) -> bool {
+				c := (^struct {h: ^Bridge_Handlers, connection: ^project_service.Bridge_Runtime_Connection})(ctx)
+				return bridge_runtime_service.bot_channel_artifact_reply_pending(c.h.bridge_runtime_registry,c.connection,id)
+			})
+			channelvault.wipe(text)
+			delete(text)
+			if !valid {
+				channelvault.artifact_wire_clear(&artifact_wire)
+			} else if complete {
+				bridge_ws_process_channel_vault_reply(h,bridge_id,connection_generation,string(artifact_wire.body),string(artifact_wire.request_id[:]))
+				channelvault.artifact_wire_clear(&artifact_wire)
 			}
 			continue
 		}
@@ -2333,6 +2408,10 @@ bridge_ws_try_reauth :: proc(h: ^Bridge_Handlers, connection: ^project_service.B
 // stream is not something to keep reading from.
 bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connection_generation: int, raw: string) -> bool {
 	defer delete(raw)
+	// The relay re-encodes into temp scratch and writes it synchronously. Reclaim
+	// it per frame without changing the allocator that owns raw and PTY buffers.
+	temp := runtime.default_temp_allocator_temp_begin()
+	defer runtime.default_temp_allocator_temp_end(temp)
 	if project_service.bridge_runtime_registry_generation(h.bridge_runtime_registry, bridge_id) != connection_generation do return false
 	kind, flags, session_id, payload, ok := contracts.pty_wire_decode_session_frame(transmute([]byte)raw)
 	if !ok {
@@ -2340,6 +2419,9 @@ bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, c
 		return false
 	}
 	switch kind {
+	case contracts.APP_STREAM_WIRE_KIND_DATA:
+		metrics.counter_inc(metrics.with(project_service.fleet_metrics.bridge_ws_frames, "rx", "app_stream"))
+		if h.app_streams != nil do _ = appstream.relay_handle_binary(h.app_streams, bridge_id, connection_generation, transmute([]byte)raw)
 	case contracts.STREAM_WIRE_KIND_PIECE:
 		stream_bridge_piece(h, bridge_id, connection_generation, transmute([]byte)raw)
 	case contracts.PTY_WIRE_KIND_OUTPUT:
@@ -2357,8 +2439,9 @@ bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, c
 // The sensitive lane borrows and scrubs the wire. Keep its JSON body out
 // of the generic parser, which materializes a DOM on the reader heap.
 @(private="file")
-bridge_ws_process_channel_vault_reply :: proc(h: ^Bridge_Handlers, bridge_id: string, generation: int, text: string) {
-	if len(text) > contracts.BOT_CHANNEL_VAULT_MAX_FRAME do return
+bridge_ws_process_channel_vault_reply :: proc(h: ^Bridge_Handlers, bridge_id: string, generation: int, text: string, artifact_id: string = "") {
+	max_wire := contracts.BOT_CHANNEL_ARTIFACT_MAX_WIRE if artifact_id!="" else contracts.BOT_CHANNEL_VAULT_MAX_FRAME
+	if len(text)>max_wire do return
 	scratch: virtual.Arena
 	if virtual.arena_init_growing(&scratch) != nil do return
 	defer virtual.arena_destroy(&scratch)
@@ -2366,6 +2449,8 @@ bridge_ws_process_channel_vault_reply :: proc(h: ^Bridge_Handlers, bridge_id: st
 	reply: contracts.Bot_Channel_Vault_Result
 	defer if len(reply.body) > 0 do crypto.zero_explicit(raw_data(reply.body), len(reply.body))
 	if json.unmarshal_string(text, &reply, .JSON, a) == nil {
+		if (reply.operation==contracts.BOT_CHANNEL_ARTIFACT_OPERATION)!=(artifact_id!="") ||
+		   (artifact_id!="" && reply.request_id!=artifact_id) {return}
 		_ = bridge_runtime_service.complete_bot_channel_vault(h.bridge_runtime_registry, bridge_id, generation, reply)
 	}
 }
@@ -2595,7 +2680,7 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		mcp_bridge_result(h,bridge_id,text,connection_generation)
 	case "provider_profiles_report":
 		if err:=bridge_provider_profiles_frame(h,bridge_id,text);err.code!=.None do fmt.eprintln("provider profiles report:",err.message)
-	case "session_projects_result", "auto_update_config_result", "provider_profile_op_result", "command_result", "project_path_validation_result", "provider_discovery_report", "provider_model_discovery_report", "fs_list_dir_result", "fs_stat_result", "fs_make_dir_result", "fs_read_file_result", "fs_create_file_result", "fs_write_file_result", "fs_batch_write_result", "fs_move_result", "fs_delete_result", "vcs_capabilities_result", "vcs_status_result", "vcs_files_result", "vcs_diff_result", "vcs_log_result", "vcs_commit_diff_result", "vcs_show_file_result", "vcs_workspaces_result", "vcs_stage_result", "vcs_unstage_result", "vcs_revert_result", "vcs_save_file_result", "vcs_commit_result", "vcs_upload_result", "vcs_sync_result", "fs_find_files_result", "fs_grep_result", "shell_start_result", "shell_restart_result", "shell_list_result", "shell_logs_result", "shell_capture_result", "shell_set_port_result", "app_grant_op_result", "app_release_result", "app_prepare_result", "app_prepare_status_result", "app_start_result", "app_status_result", "app_run_input_result", "app_volume_delete_result", "bridge_unseal_result", "task_chain_search_result", "taskv2_merge_worktree_result", "context_window_op_result":
+	case "session_projects_result", "auto_update_config_result", "provider_profile_op_result", "voice_secret_put_result", "voice_test_result", "speech_transcribe_result", "speech_synthesize_result", "command_result", "project_path_validation_result", "provider_discovery_report", "provider_model_discovery_report", "fs_list_dir_result", "fs_stat_result", "fs_make_dir_result", "fs_read_file_result", "fs_create_file_result", "fs_write_file_result", "fs_batch_write_result", "fs_move_result", "fs_delete_result", "vcs_capabilities_result", "vcs_status_result", "vcs_delivery_details_result", "vcs_files_result", "vcs_diff_result", "vcs_log_result", "vcs_commit_diff_result", "vcs_show_file_result", "vcs_workspaces_result", "vcs_stage_result", "vcs_unstage_result", "vcs_revert_result", "vcs_save_file_result", "vcs_commit_result", "vcs_upload_result", "vcs_sync_result", "fs_find_files_result", "fs_grep_result", "shell_start_result", "shell_restart_result", "shell_list_result", "shell_logs_result", "shell_capture_result", "shell_set_port_result", "app_grant_op_result", "app_release_result", "app_prepare_result", "app_prepare_status_result", "app_start_result", "app_status_result", "app_run_input_result", "app_volume_delete_result", "app_purge_log_result", "app_registry_result", "bridge_unseal_result", "task_chain_search_result", "taskv2_merge_worktree_result", "work_delivery_git_result", "context_window_op_result":
 		if ext_err := bridge_extension_frame(h, bridge_id, type, text); ext_err.code != .None do fmt.eprintln("extension command result:", ext_err.message)
 		command_id := json_string(text, "command_id")
 		if h.delivery != nil && type == "command_result" && strings.has_prefix(command_id, contracts.DELIVERY_ID_PREFIX) do delivery.on_command_result(h.delivery, bridge_id, command_id, text)
@@ -2780,6 +2865,11 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 			if stream_id != "" && data_b64 != "" {
 				decoded, decode_err := base64.decode(data_b64)
 				if decode_err == nil && len(decoded) > 0 {
+					// A bridge can't be backpressured for one download without
+					// also blocking all its other streams and control frames.
+					if h.tunnel_budget != nil && connection != nil {
+						_, _ = budget.reserve_principal(h.tunnel_budget, budget.owner(connection.owner_id), len(decoded), observe_only = true)
+					}
 					shell_session_svc.shell_session_tunnel_deliver(h.shell_sessions, stream_id, decoded)
 				}
 				delete(decoded)
@@ -2800,6 +2890,16 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 	// opposed to the tunnel_* frames above which belong to streams the hub originated
 	// toward a bridge. Deliberately separate names: the two directions have different
 	// lifecycles and sharing the names would make both harder to follow.
+	// App streams (lib/appstream, docs/app-runs.md): the connection's own bridge id and
+	// generation key every stream end, never a value from the frame.
+	case contracts.APP_STREAM_OPEN_FRAME, contracts.APP_STREAM_OPENED_FRAME, contracts.APP_STREAM_WINDOW_FRAME, contracts.APP_STREAM_EOF_FRAME, contracts.APP_STREAM_CLOSE_FRAME:
+		if h.app_streams == nil {
+			refusal := bridge_protocol_error_frame(type, contracts.wire_error(.Not_Implemented, "unknown_frame_type", "hub does not handle this frame type"))
+			_ = write_ws_text_frame_locked(h, bridge_id, client, refusal)
+			delete(refusal)
+		} else {
+			_ = appstream.relay_handle_text(h.app_streams, bridge_id, connection_generation, text)
+		}
 	case "proxy_open":
 		if h.shell_sessions != nil do bridge_proxy_handle_open(h, bridge_id, text)
 	case "proxy_data":
@@ -2812,6 +2912,8 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 			_ = write_ws_text_frame_locked(h, bridge_id, client, refusal)
 			delete(refusal)
 		}
+	case "voice_data", "voice_close":
+		voice_live_from_bridge(h.voice, bridge_id, connection_generation, text)
 	case "bot_delivery_report":
 		if h.bots != nil {
 			reply, parse_failed := bots.bots_on_report(h.bots, bridge_id, text)
@@ -3005,10 +3107,8 @@ bridge_ws_handler :: proc(ctx: rawptr, req: Request) -> Response {
 bridge_instance_bootstrap_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	// Manifest-only path: the legacy bundle response has been removed (HUB-4).
 	// The bridge always fetches the manifest and resolves fragment/skill blobs
 	// via per-hash GETs; per-instance data is injected by the bridge locally.
@@ -3021,10 +3121,8 @@ bridge_instance_bootstrap_handler :: proc(ctx: rawptr, req: Request) -> Response
 bridge_instance_start_begin_handler :: proc(ctx: rawptr, req: Request) -> Response {
  h := (^Bridge_Handlers)(ctx)
  if rejected, resp := reject_query_or_body_token(req); rejected do return resp
- token, token_ok := bearer_token(req)
- if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
- bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
- if !bridge_ok do return respond_error(bridge_err, req.request_id)
+ bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+ if !bridge_ok do return refusal
  launch, count, reused, ok, err := agent_service.start_begin_for_bridge(h.agents, domain.User_ID(bridge_auth.user_id), bridge_auth.bridge_id, path_part(req.path,5), json_string(req.body,"ref"))
  if !ok do return respond_error(err, req.request_id)
  defer delete(launch)
@@ -3042,10 +3140,8 @@ bridge_instance_start_begin_handler :: proc(ctx: rawptr, req: Request) -> Respon
 bridge_agent_manifest_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	// /api/v1/bridge/agents/{agent_id}/bootstrap-manifest -> agent_id at index 5.
 	agent_id := path_part(req.path, 5)
 	role := query_value(req.query, "role")
@@ -3096,10 +3192,8 @@ etag_unquote :: proc(value: string) -> string {
 bridge_blobs_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	_, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	_, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	result := agent_service.resolve_blobs_json(h.agents, req.body)
 	return respond_success(result, req.request_id, auth_ctx_server_time(req))
 }
@@ -3111,10 +3205,8 @@ bridge_blobs_handler :: proc(ctx: rawptr, req: Request) -> Response {
 bridge_blob_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
 	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	_, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	_, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	// /api/v1/bridge/blobs/{hash} -> hash at index 5. Hashes are url-encoded
 	// ("sha256%3A..") since they contain a colon; decode before lookup.
 	hash := query_component_decode(path_part(req.path, 5))
@@ -3152,10 +3244,8 @@ revoke_bridge_handler :: proc(ctx: rawptr, req: Request) -> Response {
 // exactly one bridge, so there is no id in the path to confuse.
 bridge_self_revoke_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
-	token, token_ok := bearer_token(req)
-	if !token_ok do return respond_error(domain.domain_error(.Unauthenticated, "bridge bearer token is required"), req.request_id)
-	bridge_auth, bridge_ok, bridge_err := bridge_service.verify_bridge_token(h.bridges, token)
-	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
 	return bridge_revoke_respond(h, bridge_auth, bridge_auth.bridge_id, req)
 }
 

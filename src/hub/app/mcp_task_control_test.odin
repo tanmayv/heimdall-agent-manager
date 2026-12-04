@@ -96,7 +96,7 @@ test_mcp_resource_native_lifecycle_approval_paging_and_retries :: proc(t:^testin
 	mcp_task_test_fixture(t,#load("../../../tests/fixtures/mcp_resources_v2.json",string),true,false,true)
 }
 
-mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bool=false,resources:bool=false,artifacts:bool=false,messages:bool=false,message_device:bool=false,chain_creation:bool=false,fleet_mode:bool=false,fleet_lifecycle:bool=false,chain_updates:bool=false,fleet_staffing:bool=false) {
+mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bool=false,resources:bool=false,artifacts:bool=false,messages:bool=false,message_device:bool=false,chain_creation:bool=false,fleet_mode:bool=false,fleet_lifecycle:bool=false,chain_updates:bool=false,fleet_staffing:bool=false,apps:bool=false,apps_write:bool=false) {
 	context.allocator=context.temp_allocator
 	g:=new(App_Graph,context.temp_allocator)
 	v:MCP_Task_Test_Vector
@@ -207,6 +207,8 @@ mcp_task_test_fixture :: proc(t:^testing.T,vector:string,catalog:bool,runtime:bo
 		if chain_creation {g.mcp_vault_view=directory;h.create=mcp_create_chain;mcp_chain_create_test(t,g,&h,headers,view,var_tokens.access_token);return}
 		if artifacts {mcp_artifact_test(t,g,&h,headers,view,var_tokens.access_token);return}
 		if resources {mcp_resource_test(t,g,&h,headers,view,var_tokens.access_token);return}
+		if apps {mcp_apps_test(t,g,&h,headers,view,var_tokens.access_token);return}
+		if apps_write {mcp_apps_write_test(t,g,&h,headers,view,var_tokens.access_token);return}
 		if runtime {h.runtime=mcp_runtime_call;mcp_runtime_test(t,g,&h,headers,view,var_tokens.access_token);return}
 		mcp_catalog_test(t,g,&h,headers,view,var_tokens.access_token)
 		return
@@ -427,13 +429,28 @@ mcp_task_test_mutations :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	now:=mcp_task_test_now(nil)
 	_,saved,_:=iface.taskchain_save_chain(&g.repos.taskchains,{chain_id="chain_mutation",owner_user_id=domain.User_ID(view.owner),title="Synthetic mutation",kind="mixed_work",status=.Active,created_at=now,updated_at=now})
 	if !testing.expect(t,saved) do return
+	// configured: the chain's configuration_revision once its fleet is set.
+	// Task writes for an assignee that has a fleet row must not change it.
+	configured:string
 	{
 		service:=mcp.Control_Service{chains=&g.taskchains}
 		draft,_,_:=iface.taskchain_get_chain(&g.repos.taskchains,"chain_mutation")
 		revision,_,_:=mcp.control_configuration(&service,draft)
 		fleet:=json.Object{"chain_id"=json.String("chain_mutation"),"request_id"=json.String("mutation_fleet"),"expected_revision"=json.String(revision),"action"=json.String("fleet"),"agent_id"=json.String("agt_placement"),"bridge_id"=json.String("brg_placement_b"),"provider"=json.String("codex"),"model"=json.String(model)}
-		if mcp_task_test_output(t,mcp_task_test_call(h,headers,"chains.configure",fleet))==nil do return
+		configured_output:=mcp_task_test_output(t,mcp_task_test_call(h,headers,"chains.configure",fleet))
+		if configured_output==nil do return
+		configured=string(configured_output["revision"].(json.String))
+		testing.expect(t,configured!=revision,"a fleet row changes configuration_revision")
+		fleet["request_id"]=json.String("mutation_fleet_stale");fleet["capacity"]=json.Integer(2)
+		mcp_reason_expect(t,mcp_task_test_call(h,headers,"chains.configure",fleet),"revision_conflict: read chains.get again and review what changed, then send its configuration_revision as expected_revision")
 	}
+	configuration_now :: proc(g:^App_Graph)->string {
+		service:=mcp.Control_Service{chains=&g.taskchains}
+		chain,_,_:=iface.taskchain_get_chain(&g.repos.taskchains,"chain_mutation")
+		revision,_,_:=mcp.control_configuration(&service,chain)
+		return revision
+	}
+	testing.expect_value(t,configuration_now(g),configured)
 	// The assignee is required and named by its fix (REQ-SCHED-3).
 	unassigned:=json.Object{"chain_id"=json.String("chain_mutation"),"request_id"=json.String("create_unassigned"),"title"=json.String("No assignee"),"goal"=json.String("No assignee"),"acceptance"=json.Array{json.String("refused")}}
 	testing.expect(t,strings.contains(mcp_task_test_call(h,headers,"tasks.create",unassigned).body,"assignee_required"),"tasks.create without an assignee is refused by name")
@@ -444,6 +461,7 @@ mcp_task_test_mutations :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	if output==nil do return
 	id,typed:=output["resource_id"].(json.String)
 	if !testing.expect(t,typed) do return
+	testing.expect_value(t,configuration_now(g),configured)
 	retry:=mcp_task_test_call(h,headers,"tasks.create",args)
 	mcp_contract_replayed(t,first,retry)
 	mcp_contract_stored(t,g,view,"tasks.create","create_retry",first)
@@ -477,12 +495,20 @@ mcp_task_test_mutations :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	task,_,_=iface.taskchain_get_task(&g.repos.taskchains,domain.Task_ID(id))
 	testing.expect(t,task.priority==.P1 && changed["applied_fields"]!=nil && changed["revision"]!=nil)
 	testing.expect(t,task.requires_user_approval && !strings.contains(task.brief_json,"Updated private goal"))
-	chain,_,_:=iface.taskchain_get_chain(&g.repos.taskchains,"chain_mutation")
+	// The revision read before the task writes is still current.
+	testing.expect_value(t,configuration_now(g),configured)
 	service:=mcp.Control_Service{chains=&g.taskchains}
-	configuration_revision,_,ok:=mcp.control_configuration(&service,chain)
-	if !testing.expect(t,ok) do return
-	publish:=json.Object{"chain_id"=json.String("chain_mutation"),"request_id"=json.String("publish_retry"),"expected_revision"=json.String(configuration_revision),"action"=json.String("publish")}
-	if mcp_task_test_output(t,mcp_task_test_call(h,headers,"chains.configure",publish))==nil do return
+	publish:=json.Object{"chain_id"=json.String("chain_mutation"),"request_id"=json.String("publish_retry"),"expected_revision"=json.String(configured),"action"=json.String("publish")}
+	published:=mcp_task_test_output(t,mcp_task_test_call(h,headers,"chains.configure",publish))
+	if published==nil do return
+	testing.expect(t,string(published["revision"].(json.String))!=configured,"publish changes configuration_revision")
+	// Caps are configuration: a stale write after a caps change conflicts.
+	caps:=json.Object{"chain_id"=json.String("chain_mutation"),"request_id"=json.String("caps_once"),"expected_revision"=published["revision"],"action"=json.String("caps"),"max_parallel"=json.Integer(3)}
+	capped:=mcp_task_test_output(t,mcp_task_test_call(h,headers,"chains.configure",caps))
+	if capped==nil do return
+	testing.expect(t,string(capped["revision"].(json.String))!=string(published["revision"].(json.String)),"caps change configuration_revision")
+	caps["request_id"]=json.String("caps_stale");caps["max_parallel"]=json.Integer(4)
+	testing.expect(t,strings.contains(mcp_task_test_call(h,headers,"chains.configure",caps).body,"revision_conflict"))
 	task,_,_=iface.taskchain_get_task(&g.repos.taskchains,domain.Task_ID(id))
 	testing.expect(t,task.publish_state==.Published)
 	rev,rev_ok:=mcp.control_task_revision(&service,task)
@@ -491,6 +517,7 @@ mcp_task_test_mutations :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	if mcp_task_test_output(t,mcp_task_test_call(h,headers,"tasks.control",hold))==nil do return
 	task,_,_=iface.taskchain_get_task(&g.repos.taskchains,domain.Task_ID(id))
 	testing.expect(t,!strings.contains(task.blocked_on_json,"Private hold reason"))
+	testing.expect_value(t,configuration_now(g),string(capped["revision"].(json.String)))
 	all,_:=tc.list_tasks(&g.taskchains,mcp.control_auth(view.owner),"chain_mutation")
 	testing.expect(t,len(all)==1)
 }

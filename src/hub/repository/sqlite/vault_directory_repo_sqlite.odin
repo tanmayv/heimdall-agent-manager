@@ -70,7 +70,7 @@ new_vault_directory_repository :: proc(impl: ^Vault_Directory_Repo_SQLite, conn:
 }
 
 vault_consume_request_nonce_sqlite :: proc(ctx: rawptr, user_id, device_id, nonce: string, now_ms, expires_ms: i64) -> (bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)
@@ -314,7 +314,7 @@ insert_log_on :: proc(conn: ^Conn, e: domain.Vault_Log_Entry) -> bool {
 // vault_mark_retired_sqlite sets the retirement hint. It never touches the version,
 // the log or the device status (see iface.Vault_Mark_Retired_Proc).
 vault_mark_retired_sqlite :: proc(ctx: rawptr, user_id, device_id, bridge_id, now: string) -> (bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)
@@ -389,7 +389,7 @@ current_version_on :: proc(conn: ^Conn, user_id: string) -> i64 {
 // ── Writes ──────────────────────────────────────────────────────────────────
 
 vault_register_pending_sqlite :: proc(ctx: rawptr, device: domain.Vault_Device, now: string) -> (domain.Vault_Device, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)
@@ -472,7 +472,7 @@ vault_register_pending_sqlite :: proc(ctx: rawptr, device: domain.Vault_Device, 
 }
 
 vault_delete_pending_sqlite :: proc(ctx: rawptr, user_id, device_id: string) -> (bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)
@@ -494,7 +494,7 @@ vault_delete_pending_sqlite :: proc(ctx: rawptr, user_id, device_id: string) -> 
 VAULT_LAST_SEEN_THROTTLE_SECONDS :: 3600
 
 vault_touch_last_seen_sqlite :: proc(ctx: rawptr, user_id, device_id, now: string) -> domain.Domain_Error {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)
@@ -548,7 +548,7 @@ upsert_wrap_on :: proc(conn: ^Conn, w: domain.Vault_Wrap_Row) -> bool {
 }
 
 vault_create_genesis_sqlite :: proc(ctx: rawptr, g: domain.Vault_Genesis) -> domain.Domain_Error {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)
@@ -609,7 +609,7 @@ vault_create_genesis_sqlite :: proc(ctx: rawptr, g: domain.Vault_Genesis) -> dom
 vault_commit_test_hook: proc(user_id: string)
 
 vault_commit_sqlite :: proc(ctx: rawptr, cm: domain.Vault_Directory_Commit) -> (i64, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)
@@ -756,7 +756,7 @@ vault_get_reset_sqlite :: proc(ctx: rawptr, user_id: string) -> (domain.Vault_Re
 }
 
 vault_schedule_reset_sqlite :: proc(ctx: rawptr, r: domain.Vault_Reset) -> (domain.Vault_Reset, bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)
@@ -791,7 +791,7 @@ vault_schedule_reset_sqlite :: proc(ctx: rawptr, r: domain.Vault_Reset) -> (doma
 }
 
 vault_cancel_reset_sqlite :: proc(ctx: rawptr, user_id: string) -> (bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)
@@ -833,7 +833,7 @@ VAULT_RESET_DELETES :: [6]string{
 }
 
 vault_execute_reset_sqlite :: proc(ctx: rawptr, user_id, now: string) -> (bool, domain.Domain_Error) {
-	guard := tx_repository_enter()
+	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 
 	impl := (^Vault_Directory_Repo_SQLite)(ctx)

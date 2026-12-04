@@ -38,6 +38,13 @@ Content_List_Conversation_Project_Links_Proc :: proc(ctx: rawptr, owner_user_id:
 Content_Conversation_By_Instance_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, agent_instance_id: string) -> (domain.Chat_Conversation, bool, domain.Domain_Error)
 
 Content_Repository :: struct {
+	set_message_artifacts: proc(ctx: rawptr, owner: domain.User_ID, cid,id,artifact_ids: string) -> domain.Domain_Error,
+	set_transcription_generation: proc(ctx: rawptr, id: string, generation: i64) -> domain.Domain_Error,
+	transcription_generation: proc(ctx: rawptr, id: string) -> (i64,domain.Domain_Error),
+	set_message_request_body_digest: proc(ctx: rawptr,id,digest: string) -> domain.Domain_Error,
+	message_request_body_digest: proc(ctx: rawptr,id: string) -> (string,domain.Domain_Error),
+	count_recent_voice_notes: proc(ctx: rawptr, owner: domain.User_ID, cutoff: string) -> (int,domain.Domain_Error),
+	list_expired_transcribing: proc(ctx: rawptr, cutoff: string, limit: int) -> ([]domain.Chat_Message,domain.Domain_Error),
 	claim_message_request: proc(ctx: rawptr, message_id: string) -> (bool, domain.Domain_Error),
 	conversation_by_instance: Content_Conversation_By_Instance_Proc,
  action_conversation: proc(ctx:rawptr,owner:domain.User_ID,instance_id:string)->(domain.Chat_Conversation,bool,domain.Domain_Error),
@@ -85,6 +92,9 @@ Content_Repository :: struct {
 	list_agent_inbox_messages: Content_List_Agent_Inbox_Messages_Proc,
 	mark_messages_read: Content_Mark_Messages_Read_Proc,
 	save_artifact: Content_Save_Artifact_Proc,
+	// save_artifact_counted: save_artifact with a storage quota check under the
+	// database lock (usage_repo.odin). nil in fakes: saves without a check.
+	save_artifact_counted: proc(ctx: rawptr, a: domain.Artifact, check: Storage_Check) -> (domain.Artifact, bool, domain.Domain_Error),
 	get_artifact: Content_Get_Artifact_Proc,
 	get_artifact_bounded: proc(ctx:rawptr,id:string,owner:domain.User_ID,cap:int)->(domain.Artifact,int,bool,domain.Domain_Error),
 	update_artifact_metadata: proc(ctx:rawptr,id:string,owner:domain.User_ID,name,description,updated_at:string)->(bool,domain.Domain_Error),

@@ -177,14 +177,9 @@ await step('REQ-B4: cards show key, title and an ask badge or state pill; depend
   assert.ok(/Starts after T-1|Draft|T-1/.test(status) || (await S(`task-card-ask-${t2}`).count()) > 0, status);
 });
 
-await step('REQ-B3: the fleet table lists the coordinator; its row opens the conversation', async () => {
-  await visible('ticket-board-fleet');
-  const rows = P('ticket-board-fleet-row-');
-  assert.ok((await rows.count()) >= 1, 'at least one fleet row');
-  const coord = rows.filter({ hasText: /Coordinat/ }).first();
-  await coord.click();
-  await until('Main shows a conversation', async () => (await page.evaluate(() => location.hash)).includes('conversations'));
-  await openTicketsTab();
+await step('the Tickets board does not show a fleet status table', async () => {
+  await visible('ticket-board-view');
+  assert.equal(await S('ticket-board-fleet').count(), 0);
 });
 
 await step('board menu: there is no Review roles item (REQ-SCHED-8)', async () => {

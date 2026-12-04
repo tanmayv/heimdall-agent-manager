@@ -8,7 +8,7 @@ import domain "odin_test:hub/domain"
 // range read bounded by `limit`; none scans the chain's tasks.
 
 @(private = "file")
-LOOKUP_TASK_COLS :: "t.task_id, t.chain_id, t.owner_user_id, t.title, t.description, t.publish_state, t.state, t.kind, t.priority, t.attempt_no, t.brief_json, t.blocked_on_json, t.requires_user_approval, t.ready_since, t.bridge_id, t.stage_key, t.stage_index, t.generated_by_json, t.created_at, t.updated_at, t.published_at, t.started_at, t.completed_at, t.workflow_run_id, t.workflow_execution_no"
+LOOKUP_TASK_COLS :: "t.task_id, t.chain_id, t.owner_user_id, t.title, t.description, t.publish_state, t.state, t.kind, t.priority, t.attempt_no, t.brief_json, t.blocked_on_json, t.requires_user_approval, t.ready_since, t.bridge_id, t.stage_key, t.stage_index, t.generated_by_json, t.created_at, t.updated_at, t.published_at, t.started_at, t.completed_at, t.workflow_run_id, t.workflow_execution_no, t.task_key"
 
 // Same order as the matcher's sorted tasks: priority, then ready_since (empty
 // last), created_at, task_id.

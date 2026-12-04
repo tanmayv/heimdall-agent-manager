@@ -5,6 +5,7 @@ import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import events "odin_test:hub/service/events"
 
 // F3 (REQ-ALERT-1..3): one attention card per (automation, target) failure
 // episode, resolved by the next delivered run.
@@ -190,3 +191,29 @@ alert_bridge_wake_stuck_scenario :: proc(t:^testing.T,f:^Action_Test) {
 @(test) test_delivery_alert_no_start_for_live_target :: proc(t:^testing.T) {action_test_case(t,alert_live_target_scenario)}
 @(test) test_delivery_alert_rollback_discards_alert :: proc(t:^testing.T) {action_test_case(t,alert_rollback_scenario)}
 @(test) test_delivery_alert_instance_stuck_entry_point :: proc(t:^testing.T) {action_test_case(t,alert_instance_stuck_scenario)}
+
+alert_live_arrival_scenario :: proc(t: ^testing.T, f: ^Action_Test) {
+	Recorder :: struct { arrivals, changes: int }
+	r: Recorder
+	f.runtime.router.attention_changed = {
+		ctx = &r,
+		changed = proc(ctx: rawptr, owner, kind, card_id: string) { (^Recorder)(ctx).changes += 1 },
+		arrived = proc(ctx: rawptr, owner, kind, card_id: string, a: events.Attention_Card_Arrival) {
+			if a.kind == "other" && a.request_id != "" && card_id == string(ALERT_TEST_CARD) do (^Recorder)(ctx).arrivals += 1
+		},
+	}
+	alert_test_instance(t, f, "stopped")
+	alert_test_tick(t, f, "failure", domain.DELIVERY_FAILED, "no_answer")
+	alert_test_tick(t, f, "same_episode", domain.DELIVERY_FAILED, "no_answer")
+	testing.expect_value(t, r.arrivals, 1)
+	alert_test_tick(t, f, "resolved", domain.DELIVERY_DONE)
+	testing.expect_value(t, r.arrivals, 1)
+	testing.expect_value(t, r.changes, 1)
+	alert_test_tick(t, f, "next_episode", domain.DELIVERY_FAILED, "no_answer")
+	testing.expect_value(t, r.arrivals, 2)
+}
+
+@(test)
+test_delivery_alert_announces_only_new_episodes :: proc(t: ^testing.T) {
+	action_test_case(t, alert_live_arrival_scenario)
+}

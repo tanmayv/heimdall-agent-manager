@@ -79,6 +79,7 @@ Task_View :: struct {
 	hold_json:          string,
 	// last_event_id is the id of the last event folded (0 for an empty list).
 	last_event_id:      i64,
+	submission_event_id: i64,
 }
 
 // Stage_View (workflow chains): derived over the materialised instances of one
@@ -140,6 +141,7 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			if v.done || v.cancelled do continue
 			v.has_work_lease = true
 			v.in_review = false
+			v.submission_event_id = 0
 			v.work_lease_id = jsonx.extract_string(ev.payload_json, "lease_id", "", true, context.temp_allocator)
 			v.holder_instance_id = jsonx.extract_string(ev.payload_json, "instance_id", "", true, context.temp_allocator)
 			if v.last_release != .Handoff {
@@ -149,10 +151,13 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			}
 			v.last_release = .None
 		case EV_SUBMITTED:
+			v.submission_event_id = ev.event_id
 			v.has_work_lease = false
 			v.last_release = .Submitted
 			is_gate := input.kind == .Gate || payload_bool(ev.payload_json, "gate")
-			if !is_gate && input.reviewers_count == 0 && !input.requires_user_approval {
+			// Explicit owner submission asks for a review even with no assigned reviewer.
+			owner_review := ev.actor_kind == ACTOR_USER && jsonx.extract_string(ev.payload_json, "owner_action", "", true, context.temp_allocator) == "send_for_review"
+			if !is_gate && !owner_review && input.reviewers_count == 0 && !input.requires_user_approval {
 				v.done = true
 				v.in_review = false
 			} else {
@@ -216,11 +221,19 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 		case EV_REQUIREMENTS_REWORK:
 			if !v.in_review do continue
 			v.in_review = false
+			v.submission_event_id = 0
 			v.last_release = .Replaced // requirement changes do not spend worker failure budget
+		case EV_SUBMISSION_WITHDRAWN:
+			if !v.in_review || jsonx.extract_int(ev.payload_json, "attempt_no", 0, true) != v.attempt_no do continue
+			v.in_review = false
+			v.submission_event_id = 0
+			v.review_lease_count = 0
+			v.last_release = .Replaced // replacement submission gets its own, non-counting attempt
 		case EV_CHANGES_REQUESTED:
 			// Verdicts only mean something while the task awaits review.
 			if !v.in_review do continue
 			v.in_review = false
+			v.submission_event_id = 0
 			if input.kind == .Gate {
 				v.cancelled = true
 				continue
@@ -277,6 +290,7 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			v.recovery_json = ""
 			v.blocked_on_json = recovery_escalated_block(v.blocked_on_json, ev.payload_json, ev.ts_ms)
 		case EV_REOPENED:
+			v.submission_event_id = 0
 			v.recovering = false
 			v.recovery_json = ""
 			v.done = false

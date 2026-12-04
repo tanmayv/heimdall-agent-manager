@@ -32,7 +32,7 @@ ACP_Runtime_Durable :: struct {
 // dispatcher and must honor replay_only. No RPC pointer escapes in a launch copy.
 ACP_Runtime_Events :: struct {
     notification: proc(r: ^ACP_Runtime, method, params: string),
-    prompt_started: proc(r: ^ACP_Runtime, input_id: string),
+    prompt_started: proc(r: ^ACP_Runtime, input_id, voice_input_id: string),
     prompt_finished: proc(r: ^ACP_Runtime, input_id, result, error: string),
 }
 acp_runtime_events := ACP_Runtime_Events{acp_events_notification, acp_events_prompt_started, acp_events_prompt_finished}
@@ -382,6 +382,30 @@ acp_runtime_command :: proc(instance, argument: string) -> bool {
     r := acp_runtimes[instance]; if r == nil do return false
     cmd := ACP_RPC_Command{kind = .Runtime, a = argument, runtime_work = acp_runtime_work, runtime_data = r}
     acp_rpc_call(r.client, &cmd); return cmd.ok
+}
+
+// The ACP dispatcher serializes this check with output, completion and
+// prompts. Checking a cached turn in Hub or before enqueuing this work
+// would allow a later prompt to slip between the check and native cancel.
+ACP_Expected_Interrupt :: struct { r: ^ACP_Runtime, launch_epoch: string, matched: bool }
+
+acp_runtime_interrupt_expected :: proc(instance, launch_epoch, turn_id: string) -> (matched, cancelled: bool) {
+    if launch_epoch == "" || turn_id == "" do return false, false
+    sync.mutex_lock(&acp_runtime_mu); defer sync.mutex_unlock(&acp_runtime_mu)
+    r := acp_runtimes[instance]
+    if r == nil do return false, false
+    request := ACP_Expected_Interrupt{r = r, launch_epoch = launch_epoch}
+    cmd := ACP_RPC_Command{kind = .Runtime, a = turn_id, runtime_data = &request,
+        runtime_work = proc(data: rawptr, c: ^ACP_RPC_Client, expected: string) -> bool {
+            req := (^ACP_Expected_Interrupt)(data)
+            r := req.r
+            if r.epoch != req.launch_epoch || r.chat == nil || r.chat.d.turn_id != expected ||
+                r.chat.d.status != "pending" || !acp_runtime_current(r) { return false }
+            req.matched = true
+            return acp_runtime_work(r, c, "interrupt")
+        }}
+    acp_rpc_call(r.client, &cmd)
+    return request.matched, cmd.ok
 }
 
 acp_runtime_deliver :: proc(instance, text: string, input_id := "", lane: Bridge_Inbox_Lane = .Steer, key := "", kind := "", task := "", expected_state := "") -> bool {

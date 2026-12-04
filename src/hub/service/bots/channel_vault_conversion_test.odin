@@ -76,7 +76,7 @@ roundtrip_recipient :: proc(ctx: rawptr, provider, address, text: string) {
 
 roundtrip_boot :: proc(t: ^testing.T, f: ^Vault_Roundtrip) -> bool {
 	activation_fixture_open(t, &f.fixture, true)
-	f.fixture.placement.bridges[0].capabilities_json = `{"features":["bot_channel_vault_v1","instance_reconfiguration_v1","bot_deliver_v1"]}`
+	f.fixture.placement.bridges[0].capabilities_json = `{"features":["bot_channel_vault_v1","bot_channel_artifact_v1","instance_reconfiguration_v1","bot_deliver_v1"]}`
 	f.repo = {ctx=f, get_directory=roundtrip_directory, list_devices=roundtrip_devices}
 	s := &f.fixture.pair.service
 	s.channel_vault_directory = &f.repo

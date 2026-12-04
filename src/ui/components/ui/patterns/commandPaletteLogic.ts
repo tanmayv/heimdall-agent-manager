@@ -102,6 +102,7 @@ export const DEFAULT_NAV: { label: string; icon: IconName; route: string }[] = [
   { label: 'Library', icon: 'device', route: '/library' },
   { label: 'Settings', icon: 'gear', route: '/settings/bridges' },
   { label: 'Appearance', icon: 'spark', route: '/settings/appearance' },
+  { label: 'Voice', icon: 'mic', route: '/settings/voice' },
 ];
 
 /**

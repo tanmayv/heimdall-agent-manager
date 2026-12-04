@@ -4,7 +4,10 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
+import "base:runtime"
 import "core:strings"
+import "core:time"
+import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
 
 // ---- hub REST requests --------------------------------------------------------
@@ -119,6 +122,19 @@ ctl_hub_make :: proc(base_url, token: string) -> Ctl_Hub {
 
 // ctl_hub_fetch sends one request. ok is false when no HTTP response arrived (or
 // the base URL / request was invalid); any HTTP status is returned with its body.
+// A 429 from the Hub (a budget refusal) is retried after the Hub's
+// retry_after_ms, at most CTL_RATE_LIMIT_RETRIES times; a longer wait is
+// returned to the caller as the 429 it is. The Hub refuses before doing
+// anything, so repeating any method is safe.
+CTL_RATE_LIMIT_RETRIES :: 3
+CTL_RETRY_AFTER_MAX_MS :: 30_000
+CTL_RETRY_AFTER_DEFAULT_MS :: 1_000
+
+// Seams for tests, per thread as tests run in parallel: the transport and the
+// wait between attempts. Nil means httpc.send and time.sleep.
+@(thread_local) ctl_hub_send: proc(req: httpc.Request, allocator: runtime.Allocator) -> (httpc.Response, httpc.Error)
+@(thread_local) ctl_retry_sleep: proc(ms: i64)
+
 ctl_hub_fetch :: proc(hub: Ctl_Hub, req: Ctl_Request, allocator := context.allocator) -> (body: string, status: int, ok: bool) {
 	if !hub.valid do return "", 0, false
 	headers: [1]httpc.Header
@@ -127,22 +143,46 @@ ctl_hub_fetch :: proc(hub: Ctl_Hub, req: Ctl_Request, allocator := context.alloc
 		headers[0] = httpc.bearer(hub.token)
 		n = 1
 	}
-	resp, err := httpc.send(httpc.Request{
-		method  = req.method,
-		url     = hub.url,
-		path    = req.path,
-		query   = req.query,
-		headers = headers[:n],
-		body    = req.body,
-		// Responses can be large (artifacts): a stall guard, not a short total,
-		// as with the deleted client's per-read timeout.
-		timeout_ms         = httpc.LONG_TRANSFER_TIMEOUT_MS,
-		connect_timeout_ms = httpc.DEFAULT_TIMEOUT_MS,
-		stall_timeout_ms   = httpc.DEFAULT_STALL_TIMEOUT_MS,
-	})
-	defer httpc.response_destroy(&resp)
-	if err != .None do return "", resp.status, false
-	return strings.clone(httpc.text(resp), allocator), resp.status, true
+	for attempt := 0; ; attempt += 1 {
+		send := ctl_hub_send if ctl_hub_send != nil else httpc.send
+		resp, err := send(httpc.Request{
+			method  = req.method,
+			url     = hub.url,
+			path    = req.path,
+			query   = req.query,
+			headers = headers[:n],
+			body    = req.body,
+			// Responses can be large (artifacts): a stall guard, not a short total,
+			// as with the deleted client's per-read timeout.
+			timeout_ms         = httpc.LONG_TRANSFER_TIMEOUT_MS,
+			connect_timeout_ms = httpc.DEFAULT_TIMEOUT_MS,
+			stall_timeout_ms   = httpc.DEFAULT_STALL_TIMEOUT_MS,
+		}, context.allocator)
+		if err != .None {
+			status = resp.status
+			httpc.response_destroy(&resp)
+			return "", status, false
+		}
+		if resp.status == 429 && attempt < CTL_RATE_LIMIT_RETRIES {
+			wait := ctl_retry_after_ms(httpc.text(resp))
+			if wait <= CTL_RETRY_AFTER_MAX_MS {
+				httpc.response_destroy(&resp)
+				if ctl_retry_sleep != nil do ctl_retry_sleep(wait)
+				else do time.sleep(time.Duration(wait) * time.Millisecond)
+				continue
+			}
+		}
+		body, status = strings.clone(httpc.text(resp), allocator), resp.status
+		httpc.response_destroy(&resp)
+		return body, status, true
+	}
+}
+
+// ctl_retry_after_ms reads error.retry_after_ms from a refusal body.
+ctl_retry_after_ms :: proc(body: string) -> i64 {
+	werr, found := contracts.wire_error_parse(body, context.temp_allocator)
+	if found && werr.retry_after_ms > 0 do return werr.retry_after_ms
+	return CTL_RETRY_AFTER_DEFAULT_MS
 }
 
 // ctl_hub_request_string returns the response body, printing the failure envelope

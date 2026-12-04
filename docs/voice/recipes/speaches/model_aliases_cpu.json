@@ -1,0 +1,4 @@
+{
+  "whisper-1": "Systran/faster-whisper-small",
+  "tts-1": "speaches-ai/Kokoro-82M-v1.0-ONNX"
+}

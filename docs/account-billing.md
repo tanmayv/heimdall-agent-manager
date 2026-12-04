@@ -139,7 +139,7 @@ In the reverse proxy, exempt **only this webhook route and POST method** from th
 
 ## API and purchase flow
 
-- `GET /api/v1/account/billing` returns the current authenticated user's plan display metadata, effective parameters, eligible offers, billing dates/state, and public checkout configuration. New users receive persisted Free defaults at provisioning; this read also initializes any missing rows.
+- `GET /api/v1/account/billing` returns the current authenticated user's plan display metadata, effective parameters, eligible offers, billing dates/state, and public checkout configuration. New users receive persisted Free defaults at provisioning; this read also initializes any missing rows. It also returns `usage`, the account's stored bytes against its storage quotas (`[{resource, label, used, allowed, unit}]`, `allowed: -1` = unlimited; see `docs/budgets.md`, "Storage quotas").
 - `POST /api/v1/account/billing/checkout` accepts only an `offer_id`. The hub resolves its approved price and creates a Paddle transaction containing a random, persisted checkout reference. It returns `transaction_id` and Paddle's `checkout_url`; the hub and the browser both require HTTPS, no embedded credentials, and exactly one `_ptxn` equal to that transaction before the browser navigates there with `window.location.assign()`. Paddle.js is not loaded on the authenticated origin. Checkout creation does not grant entitlements.
 - `POST /api/v1/account/billing/portal` creates a temporary Paddle customer portal URL from the authenticated account's persisted customer mapping. Links are not stored or cached.
 - `POST /api/v1/billing/paddle/webhook` verifies HMAC-SHA256 against original request bytes with timestamp bounds, then atomically applies subscription state, resolved parameters, and the event deduplication record.
@@ -182,6 +182,8 @@ COMMIT;
 ```
 
 Raw SQL changes become effective at the next entitlement cache miss (within 30 seconds on a subsequent request), or immediately on the next authenticated `GET /api/v1/account/billing`. Application code that writes overrides must call `invalidate_entitlements(service, user_id)` after the write. Entitlement refresh also reconciles disabled bridges; do not manually edit `plan_disabled_at`. Set an override column to `NULL` to resume catalog defaults. Add custom catalog rows and corresponding approved price mappings to support additional plans. A custom agreement without Paddle can use an arbitrary catalog plan with account billing status `custom`. An authenticated admin workflow, full audit history, override expiry, multiple price/billing interval offers, periodic reconciliation, and a durable asynchronous webhook queue remain follow-up work.
+
+Per-owner rate, socket and relay quotas (event sockets, request rates, relay bandwidth) are rows in `plan_quotas` and `account_quota_overrides`, resolved with the same cache; see [budgets.md](budgets.md).
 
 ## Verification
 

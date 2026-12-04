@@ -48,9 +48,14 @@ export type IconName =
   | 'arrow-left'
   | 'close'
   | 'stop'
+  | 'stop-outline'
   | 'play'
+  | 'play-outline'
   | 'pause'
   | 'mic'
+  | 'mic-off'
+  | 'phone'
+  | 'phone-hangup'
   | 'search'
   | 'device'
   | 'menu'
@@ -147,14 +152,21 @@ const PATHS: Record<IconName, ReactElement> = {
   'arrow-left': <path d="M19 12H5M11 6l-6 6 6 6" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />,
   close: <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" />,
   stop: <rect x={6.5} y={6.5} width={11} height={11} rx={2} fill="currentColor" />,
+  'stop-outline': <rect x={5} y={5} width={14} height={14} rx={2} fill="none" stroke="currentColor" strokeWidth={1.8} />,
   play: <path d="M8 5.5v13l11-6.5z" fill="currentColor" />,
+  'play-outline': <path d="M6.5 4.5v15l13-7.5z" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinejoin="round" />,
   pause: <g fill="currentColor"><rect x={6.5} y={5.5} width={4} height={13} rx={1.2} /><rect x={13.5} y={5.5} width={4} height={13} rx={1.2} /></g>,
+  phone: <path fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" d="M22 16.9v3a2 2 0 0 1-2.2 2A18 18 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7l.5 3a2 2 0 0 1-.5 2.1L7.8 10a15 15 0 0 0 6.2 6.2l1.2-1.3a2 2 0 0 1 2.1-.5l3 .5a2 2 0 0 1 1.7 2Z" />,
   mic: (
     <g fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
       <rect x={9} y={3} width={6} height={11} rx={3} />
       <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7" />
     </g>
   ),
+  'mic-off': <path fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round"
+    d="M3 3l18 18M9 9v2a3 3 0 0 0 5.12 2.12M9.16 5.04A3 3 0 0 1 15 6v4.2M5.5 11a6.5 6.5 0 0 0 10.91 4.77M18.5 11a6.48 6.48 0 0 1-.39 2.23M12 17.5V21M8.5 21h7" />,
+  'phone-hangup': <path fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round"
+    d="M2.2 12a1.5 1.5 0 0 0-.35 1.44l.8 2.5a1.5 1.5 0 0 0 1.86.97l3.24-.98a1.5 1.5 0 0 0 1.06-1.28l.23-2.13a11.6 11.6 0 0 1 5.92 0l.23 2.13a1.5 1.5 0 0 0 1.06 1.28l3.24.98a1.5 1.5 0 0 0 1.86-.97l.8-2.5a1.5 1.5 0 0 0-.35-1.44 14.7 14.7 0 0 0-19.6 0Z" />,
   search: (
     <g fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round">
       <circle cx={10.5} cy={10.5} r={6} />

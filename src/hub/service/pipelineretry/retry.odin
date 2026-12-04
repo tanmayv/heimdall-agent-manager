@@ -4,7 +4,9 @@ package pipelineretry
 import "core:fmt"
 import "core:sync"
 import "core:time"
-Stage :: enum { Connect, Stream, Consumer, Bind, Read, Publish, Commit, Headers, Reconcile, Advisory, Retention }
+// Advisory_Consumer is the advisory durable's setup; Advisory is its fetch/ack.
+// Fence and Delete are a consumer's ownership fence and queued deletion.
+Stage :: enum { Connect, Stream, Consumer, Bind, Read, Publish, Commit, Headers, Reconcile, Advisory, Retention, Advisory_Consumer, Fence, Delete }
 Counter :: struct { failures, suppressed: u64, last_log: time.Tick, logged: bool }
 State :: struct { mutex: sync.Mutex, stages: [Stage]Counter }
 record :: proc(s:^State,stage:Stage,now:time.Tick)->(emit:bool,total,suppressed:u64) {
@@ -17,9 +19,14 @@ record :: proc(s:^State,stage:Stage,now:time.Tick)->(emit:bool,total,suppressed:
  } else {c.suppressed+=1}
  return
 }
-failed :: proc(s:^State,component:string,stage:Stage,status:i32=0,jetstream:i32=0)->bool {
+// detail, when set, is appended verbatim (e.g. the client's error text and the
+// stream/consumer involved); only emitted lines format it.
+failed :: proc(s:^State,component:string,stage:Stage,status:i32=0,jetstream:i32=0,detail:string="")->bool {
  emit,total,suppressed:=record(s,stage,time.tick_now())
- if emit do fmt.eprintf("%s: retry stage=%v status=%d jetstream=%d failures=%d suppressed=%d\n",component,stage,status,jetstream,total,suppressed)
+ if emit {
+  if detail=="" do fmt.eprintf("%s: retry stage=%v status=%d jetstream=%d failures=%d suppressed=%d\n",component,stage,status,jetstream,total,suppressed)
+  else do fmt.eprintf("%s: retry stage=%v status=%d jetstream=%d failures=%d suppressed=%d %s\n",component,stage,status,jetstream,total,suppressed,detail)
+ }
  return false
 }
 // Equal jitter: 75%-100% of an exponentially increasing, capped delay.

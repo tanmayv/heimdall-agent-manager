@@ -1,3 +1,5 @@
+import { TicketDeliverySection } from '../workDelivery/DeliveryViews';
+import { TicketWorkflowActions } from '../workDelivery/TicketActions';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Alert, Badge, Button, EmptyState, Icon, IconButton, Menu, StatusPill, Text } from '@ui';
@@ -100,7 +102,7 @@ function useElementWidth(el: HTMLElement | null): number {
  * a side column once the tab is wide enough. Live from WebSocket-patched caches.
  */
 export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobile = false, focus, onFocusConsumed, onShowBoard, onOpenTicket, onSwitchTicket, onOpenAgent, onTitle }) => {
-  const ctx = useChainTickets(chainId);
+  const ctx = useChainTickets(chainId, { includeAgentStatus: true });
   // A callback ref: the root mounts only once the ticket has loaded.
   const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
   const width = useElementWidth(rootEl);
@@ -110,17 +112,10 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
   const vaultUnlocked = useSelector(selectIsVaultUnlocked);
   const dispatch = useDispatch();
 
-  const listTask = ctx.tasks.find((t) => t.task_id === taskId) || null;
-  const { data: detailData, isLoading: detailLoading } = useFetchChainTaskDetailQuery({ chainId, taskId }, { skip: !chainId || !taskId });
-  // The detail carries requirements history and the description; the chain list
-  // row is patched first by task events, so take whichever is newer.
-  const task: TaskWire | null = useMemo(() => {
-    const detail: TaskWire | null = detailData?.task || null;
-    if (!detail) return listTask;
-    if (!listTask) return detail;
-    const newer = Date.parse(String(listTask.updated_at || '')) > Date.parse(String(detail.updated_at || '')) ? listTask : detail;
-    return { ...detail, ...newer, requirements: { ...(listTask.requirements || {}), ...(detail.requirements || {}), ...(newer.requirements || {}) } as any };
-  }, [detailData?.task, listTask]);
+  const { currentData: detailData, isLoading: detailLoading, isFetching: detailFetching } = useFetchChainTaskDetailQuery({ chainId, taskId }, { skip: !chainId || !taskId });
+  // An opened ticket always uses the full model. List rows cannot authorize
+  // requirement edits or safely replace the detail's brief/claim metadata.
+  const task: TaskWire | null = detailData?.task || null;
 
   const actions = useTaskActions(chainId, taskId, task?.title || '', task || undefined);
   const [holdOpen, setHoldOpen] = useState(false);
@@ -199,7 +194,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
   }, [tabTitle]);
 
   if (!task) {
-    if (ctx.isLoading || detailLoading) return <TicketSkeleton />;
+    if (detailLoading || (detailFetching && !detailData)) return <TicketSkeleton />;
     return (
       <div className="p-6">
         <EmptyState
@@ -343,9 +338,12 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
 
   const header = (
     <div className="flex flex-col gap-3" data-debug-id="ticket-view-header">
-      <Text as="h2" role="heading" className="break-words font-[family-name:var(--font-display)] text-primary" data-debug-id="ticket-view-title">
-        <VaultText value={task.title} fallback="Untitled ticket" />
-      </Text>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <Text as="h2" role="heading" className="break-words font-[family-name:var(--font-display)] text-primary" data-debug-id="ticket-view-title">
+          <VaultText value={task.title} fallback="Untitled ticket" />
+        </Text>
+        <TicketWorkflowActions key={taskId} chainId={chainId} taskId={taskId} state={state} />
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <Menu
           label="Change state"
@@ -528,6 +526,8 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
         <div className={`mx-auto flex w-full flex-col gap-5 p-4 sm:p-5 ${wide ? 'max-w-6xl' : ''}`}>
           {masked && <VaultLockedBanner debugId="ticket-view-vault-locked" editing />}
           {header}
+          <TicketDeliverySection key={`delivery-${taskId}`} chainId={chainId} taskId={taskId} bucket={task.delivery_bucket} title={task.title}
+            onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />
           {!isFinishedTask(task) && !recoveryTaskId(task) && <TicketPlacement key={taskId} chainId={chainId} taskId={taskId} />}
           {wide ? (
             <div className="grid grid-cols-[minmax(0,1fr)_18rem] gap-6">

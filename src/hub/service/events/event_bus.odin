@@ -1,5 +1,6 @@
 package events
 
+import "base:runtime"
 import "core:fmt"
 import "core:net"
 import "core:strings"
@@ -7,11 +8,21 @@ import "core:sync"
 import "core:time"
 import contracts "odin_test:contracts"
 import project_service "odin_test:hub/service/project"
+import budget "odin_test:lib/budget"
 import metrics "odin_test:lib/metrics"
 import ws "odin_test:lib/ws"
 import jsonx "odin_test:lib/jsonx"
 
-USER_WS_MAX_SLOTS :: 128
+// USER_WS_DEFAULT_SLOTS is the size of the socket table when the Hub sets none
+// (user_ws_bus_configure). The Hub sizes it from the ws.user resource's "global"
+// value (budgets Q0 4.4, HEIMDALL_BUDGETS_JSON); each socket is a thread, so it
+// stays moderate. The table is allocated once, on the first attach, and never grows.
+USER_WS_DEFAULT_SLOTS :: 256
+
+// USER_WS_CLOSE_REPLACED closes an owner's oldest socket when the same owner opens one
+// more than the ws.user cap allows (budgets Q0 4.3). The UI must not reconnect on it
+// until the tab is focused again, or two old tabs would evict each other in a loop.
+USER_WS_CLOSE_REPLACED :: 4409
 
 // WS close code sent when every slot is taken (RFC 6455 1013 "Try Again Later"). The
 // handshake used to answer user_ws_ready and then never deliver an event to the 129th
@@ -34,7 +45,7 @@ USER_WS_CLOSE_TRY_AGAIN_LATER :: 1013
 // it, so another owner's traffic cannot create a false gap. The epoch is unique per
 // connection (hub boot time + connection serial), so a reconnect or a hub restart is an
 // epoch change, never a seq the client could mistake for continuity. State is two integers
-// per slot: bounded by USER_WS_MAX_SLOTS, nothing retained after detach.
+// per slot: bounded by the table size, nothing retained after detach.
 //
 // CONCURRENCY. Publishers run on request threads, the reaper and the bridge WS loop at
 // once. The table is guarded by `mutex`, which is NEVER held across socket I/O. Each slot
@@ -51,21 +62,38 @@ USER_WS_CLOSE_TRY_AGAIN_LATER :: 1013
 // upgrade handler) per AGENTS.md "Socket lifetime across threads": a publisher that gives
 // up on a peer only shutdown(.Receive)s it to wake that reader, which then closes. That is
 // safe because the reader cannot close before detach, and detach waits for write_mutex.
+//
+// TABLE AND OWNER INDEX (budgets Q0 4.4). The per-slot slices are allocated once, on the
+// first attach, with `capacity` entries (user_ws_bus_configure; USER_WS_DEFAULT_SLOTS when
+// unset) and never reallocated, so an index taken under `mutex` stays valid. Connected slots
+// of one owner form a list in attach order (owner_next/owner_prev, head in `owners`), so a
+// publish visits that owner's sockets instead of scanning the table, and the head is the
+// owner's oldest socket (the one ws.user evicts). A slot also holds the ws.user budget lease
+// of its socket: it is released whenever the slot is, or handed to the socket that evicts it.
 User_Event_Bus :: struct {
 	poll_mutex: sync.Mutex,
 	poll_slots: [64]Poll_Slot,
 	mutex: sync.Mutex,
-	write_mutexes: [USER_WS_MAX_SLOTS]sync.Mutex,
-	owner_user_ids: [USER_WS_MAX_SLOTS]string,
-	sockets: [USER_WS_MAX_SLOTS]net.TCP_Socket,
-	connected: [USER_WS_MAX_SLOTS]bool,
+	capacity: int, // set before the first attach; 0 = USER_WS_DEFAULT_SLOTS
+	write_mutexes: []sync.Mutex,
+	owner_user_ids: []string,
+	sockets: []net.TCP_Socket,
+	connected: []bool,
 	// reserved marks a slot claimed by an attach that has not finished its handshake yet,
 	// so a concurrent attach cannot take it in the window before connected is set.
-	reserved: [USER_WS_MAX_SLOTS]bool,
-	generations: [USER_WS_MAX_SLOTS]u64,
-	stream_serials: [USER_WS_MAX_SLOTS]u64,
-	stream_seqs: [USER_WS_MAX_SLOTS]u64,
+	reserved: []bool,
+	generations: []u64,
+	stream_serials: []u64,
+	stream_seqs: []u64,
+	leases: []budget.Lease,
+	owner_next: []int,
+	owner_prev: []int,
+	// owner -> that owner's connected slots; keys are heap copies owned by the bus.
+	owners: map[string]User_WS_Owner,
+	// client_count is one past the highest slot ever used (kept for tests and telemetry).
 	client_count: int,
+	// evictions counts sockets closed with USER_WS_CLOSE_REPLACED.
+	evictions: int,
 	// boot_epoch is set once, lazily, on the first registration. connection_serial
 	// numbers connections for this boot.
 	boot_epoch: i64,
@@ -101,6 +129,74 @@ User_Event_Bus :: struct {
 	desynchronised_removals: int,
 }
 
+User_WS_Owner :: struct {
+	key: string, // the map key: a heap copy owned by the bus
+	head, tail: int, // oldest and newest connected slot of the owner
+	count: int,
+}
+
+// user_ws_bus_configure sets the socket table size. Startup only: once the table exists
+// (after the first attach) its size is fixed and this returns false.
+user_ws_bus_configure :: proc(bus: ^User_Event_Bus, capacity: int) -> bool {
+	if bus == nil do return false
+	sync.mutex_lock(&bus.mutex)
+	defer sync.mutex_unlock(&bus.mutex)
+	if bus.connected != nil do return false
+	bus.capacity = max(capacity, 0)
+	return true
+}
+
+// user_ws_bus_slots is the table size (allocated or, before the first attach, planned).
+user_ws_bus_slots :: proc(bus: ^User_Event_Bus) -> int {
+	if bus == nil do return 0
+	if bus.connected != nil do return len(bus.connected)
+	return bus.capacity if bus.capacity > 0 else USER_WS_DEFAULT_SLOTS
+}
+
+// user_ws_bus_destroy frees the table. Tests and shutdown only, once no socket is attached.
+user_ws_bus_destroy :: proc(bus: ^User_Event_Bus) {
+	if bus == nil || bus.connected == nil do return
+	heap := runtime.heap_allocator()
+	for i in 0..<len(bus.leases) do budget.release(&bus.leases[i])
+	for _, entry in bus.owners do delete(entry.key, heap)
+	delete(bus.owners)
+	delete(bus.write_mutexes, heap); delete(bus.owner_user_ids, heap); delete(bus.sockets, heap)
+	delete(bus.connected, heap); delete(bus.reserved, heap); delete(bus.generations, heap)
+	delete(bus.stream_serials, heap); delete(bus.stream_seqs, heap); delete(bus.leases, heap)
+	delete(bus.owner_next, heap); delete(bus.owner_prev, heap)
+	bus.write_mutexes, bus.owner_user_ids, bus.sockets = nil, nil, nil
+	bus.connected, bus.reserved, bus.generations = nil, nil, nil
+	bus.stream_serials, bus.stream_seqs, bus.leases = nil, nil, nil
+	bus.owner_next, bus.owner_prev, bus.owners = nil, nil, nil
+	bus.client_count = 0
+}
+
+@(private = "file")
+_user_ws_table_locked :: proc(bus: ^User_Event_Bus) {
+	if bus.connected != nil do return
+	n := bus.capacity if bus.capacity > 0 else USER_WS_DEFAULT_SLOTS
+	heap := runtime.heap_allocator()
+	bus.write_mutexes = make([]sync.Mutex, n, heap)
+	bus.owner_user_ids = make([]string, n, heap)
+	bus.sockets = make([]net.TCP_Socket, n, heap)
+	bus.connected = make([]bool, n, heap)
+	bus.reserved = make([]bool, n, heap)
+	bus.generations = make([]u64, n, heap)
+	bus.stream_serials = make([]u64, n, heap)
+	bus.stream_seqs = make([]u64, n, heap)
+	bus.leases = make([]budget.Lease, n, heap)
+	bus.owner_next = make([]int, n, heap)
+	bus.owner_prev = make([]int, n, heap)
+	bus.owners = make(map[string]User_WS_Owner, heap)
+}
+
+// _user_ws_valid_idx: idx names a slot of the allocated table. Slots are only handed out
+// after the table exists, and it never shrinks, so this needs no lock.
+@(private = "file")
+_user_ws_valid_idx :: proc(bus: ^User_Event_Bus, idx: int) -> bool {
+	return idx >= 0 && idx < len(bus.connected)
+}
+
 User_WS_Attach_Result :: enum {
 	Attached,
 	Slots_Full,   // refuse with USER_WS_CLOSE_TRY_AGAIN_LATER
@@ -118,7 +214,11 @@ User_WS_Handle :: struct {
 // visible until ready is on the wire. So the client receives ready first, and every event
 // published after registration reaches it with stream_seq >= 1 — there is no window where
 // an event is published to the owner but not to this socket.
-user_ws_attach :: proc(bus: ^User_Event_Bus, owner_user_id: string, socket: net.TCP_Socket) -> (handle: User_WS_Handle, result: User_WS_Attach_Result) {
+//
+// lease, when given, is the socket's ws.user budget lease. On Attached (and on Ready_Failed,
+// where the slot already released it) the bus owns it and *lease is cleared; on Slots_Full
+// it stays with the caller, who releases it.
+user_ws_attach :: proc(bus: ^User_Event_Bus, owner_user_id: string, socket: net.TCP_Socket, lease: ^budget.Lease = nil) -> (handle: User_WS_Handle, result: User_WS_Attach_Result) {
 	if bus == nil || owner_user_id == "" do return User_WS_Handle{idx = -1}, .Ready_Failed
 	idx := _user_ws_reserve(bus, owner_user_id)
 	if idx < 0 do return User_WS_Handle{idx = -1}, .Slots_Full
@@ -126,6 +226,10 @@ user_ws_attach :: proc(bus: ^User_Event_Bus, owner_user_id: string, socket: net.
 	defer sync.mutex_unlock(&bus.write_mutexes[idx])
 	sync.mutex_lock(&bus.mutex)
 	handle = _user_ws_activate_locked(bus, idx, owner_user_id, socket)
+	if lease != nil {
+		bus.leases[idx] = lease^
+		lease^ = {}
+	}
 	epoch_buf: [48]byte
 	epoch := _stream_epoch(epoch_buf[:], bus.boot_epoch, bus.stream_serials[idx])
 	sync.mutex_unlock(&bus.mutex)
@@ -147,7 +251,7 @@ user_ws_attach :: proc(bus: ^User_Event_Bus, owner_user_id: string, socket: net.
 // the reader may close it. A stale handle (the slot was already released and possibly
 // reused) is a no-op.
 user_ws_detach :: proc(bus: ^User_Event_Bus, handle: User_WS_Handle) {
-	if bus == nil || handle.idx < 0 || handle.idx >= USER_WS_MAX_SLOTS do return
+	if bus == nil || !_user_ws_valid_idx(bus, handle.idx) do return
 	sync.mutex_lock(&bus.write_mutexes[handle.idx])
 	defer sync.mutex_unlock(&bus.write_mutexes[handle.idx])
 	sync.mutex_lock(&bus.mutex)
@@ -171,7 +275,7 @@ user_ws_add :: proc(bus: ^User_Event_Bus, owner_user_id: string, socket: net.TCP
 
 // user_ws_remove releases a slot by index regardless of generation (user_ws_add's pair).
 user_ws_remove :: proc(bus: ^User_Event_Bus, idx: int) {
-	if bus == nil || idx < 0 || idx >= USER_WS_MAX_SLOTS do return
+	if bus == nil || !_user_ws_valid_idx(bus, idx) do return
 	sync.mutex_lock(&bus.write_mutexes[idx])
 	defer sync.mutex_unlock(&bus.write_mutexes[idx])
 	sync.mutex_lock(&bus.mutex)
@@ -184,7 +288,8 @@ _user_ws_reserve :: proc(bus: ^User_Event_Bus, owner_user_id: string) -> int {
 	if bus == nil || owner_user_id == "" do return -1
 	sync.mutex_lock(&bus.mutex)
 	defer sync.mutex_unlock(&bus.mutex)
-	for i in 0..<USER_WS_MAX_SLOTS {
+	_user_ws_table_locked(bus)
+	for i in 0..<len(bus.connected) {
 		if !bus.connected[i] && !bus.reserved[i] {
 			bus.reserved[i] = true
 			bus.generations[i] += 1
@@ -206,16 +311,126 @@ _user_ws_activate_locked :: proc(bus: ^User_Event_Bus, idx: int, owner_user_id: 
 	bus.stream_serials[idx] = bus.connection_serial
 	bus.stream_seqs[idx] = 0
 	if idx >= bus.client_count do bus.client_count = idx + 1
+	_user_ws_index_add_locked(bus, idx, owner_user_id)
+	// Point at the bus-owned copy: a publisher or an eviction may release this slot
+	// after the attaching request's own strings are gone.
+	bus.owner_user_ids[idx] = bus.owners[owner_user_id].key
 	return User_WS_Handle{idx = idx, generation = bus.generations[idx]}
 }
 
 @(private = "file")
 _user_ws_release_locked :: proc(bus: ^User_Event_Bus, idx: int) {
+	if bus.connected[idx] do _user_ws_index_remove_locked(bus, idx)
 	bus.connected[idx] = false
 	bus.reserved[idx] = false
 	bus.owner_user_ids[idx] = ""
 	bus.sockets[idx] = net.TCP_Socket(0)
 	bus.stream_seqs[idx] = 0
+	// The account lock is a leaf: budget never calls back into the bus.
+	budget.release(&bus.leases[idx])
+}
+
+// _user_ws_index_add_locked appends a newly connected slot to its owner's list (newest last).
+@(private = "file")
+_user_ws_index_add_locked :: proc(bus: ^User_Event_Bus, idx: int, owner_user_id: string) {
+	bus.owner_next[idx] = -1
+	if entry, found := &bus.owners[owner_user_id]; found {
+		bus.owner_prev[idx] = entry.tail
+		bus.owner_next[entry.tail] = idx
+		entry.tail = idx
+		entry.count += 1
+		return
+	}
+	bus.owner_prev[idx] = -1
+	key := strings.clone(owner_user_id, runtime.heap_allocator())
+	bus.owners[key] = User_WS_Owner{key = key, head = idx, tail = idx, count = 1}
+}
+
+@(private = "file")
+_user_ws_index_remove_locked :: proc(bus: ^User_Event_Bus, idx: int) {
+	entry, found := &bus.owners[bus.owner_user_ids[idx]]
+	if !found do return
+	prev, next := bus.owner_prev[idx], bus.owner_next[idx]
+	if prev >= 0 { bus.owner_next[prev] = next } else { entry.head = next }
+	if next >= 0 { bus.owner_prev[next] = prev } else { entry.tail = prev }
+	bus.owner_prev[idx], bus.owner_next[idx] = -1, -1
+	entry.count -= 1
+	if entry.count <= 0 {
+		key := entry.key
+		delete_key(&bus.owners, key)
+		delete(key, runtime.heap_allocator())
+	}
+}
+
+// _user_ws_owner_targets_locked snapshots (slot, generation) of every connected socket of
+// owner into buf, or into a heap slice when buf is too small (heap=true: caller frees).
+@(private = "file")
+_user_ws_owner_targets_locked :: proc(bus: ^User_Event_Bus, owner_user_id: string, buf: []User_WS_Handle) -> (targets: []User_WS_Handle, heap: bool) {
+	entry, found := bus.owners[owner_user_id]
+	if !found || entry.count <= 0 do return nil, false
+	targets = buf
+	if entry.count > len(buf) {
+		targets = make([]User_WS_Handle, entry.count, runtime.heap_allocator())
+		heap = true
+	}
+	n := 0
+	for i := entry.head; i >= 0 && n < len(targets); i = bus.owner_next[i] {
+		targets[n] = User_WS_Handle{idx = i, generation = bus.generations[i]}
+		n += 1
+	}
+	return targets[:n], heap
+}
+
+// user_ws_owner_count answers how many sockets of owner are connected.
+user_ws_owner_count :: proc(bus: ^User_Event_Bus, owner_user_id: string) -> int {
+	if bus == nil do return 0
+	sync.mutex_lock(&bus.mutex)
+	defer sync.mutex_unlock(&bus.mutex)
+	if entry, found := bus.owners[owner_user_id]; found do return entry.count
+	return 0
+}
+
+// user_ws_evict_oldest closes owner's oldest connected socket with USER_WS_CLOSE_REPLACED
+// and hands its ws.user lease to the caller, whose new socket takes its place (budgets Q0
+// 4.3). Only that owner's sockets are ever considered. The slot is released under its
+// write_mutex, as a publisher removing a dead peer would: the close frame is the last frame
+// on that socket, and its reader (which owns the fd) wakes from shutdown(.Receive), finds
+// its handle stale and returns. false: the owner has no connected socket to replace.
+user_ws_evict_oldest :: proc(bus: ^User_Event_Bus, owner_user_id: string) -> (lease: budget.Lease, ok: bool) {
+	if bus == nil || owner_user_id == "" do return {}, false
+	// A slot can be released between the snapshot and the write_mutex; try the next oldest.
+	for _ in 0..<4 {
+		sync.mutex_lock(&bus.mutex)
+		entry, found := bus.owners[owner_user_id]
+		if !found || entry.count <= 0 || bus.connected == nil {
+			sync.mutex_unlock(&bus.mutex)
+			return {}, false
+		}
+		idx := entry.head
+		generation := bus.generations[idx]
+		sync.mutex_unlock(&bus.mutex)
+
+		sync.mutex_lock(&bus.write_mutexes[idx])
+		sync.mutex_lock(&bus.mutex)
+		if !bus.connected[idx] || bus.generations[idx] != generation || bus.owner_user_ids[idx] != owner_user_id {
+			sync.mutex_unlock(&bus.mutex)
+			sync.mutex_unlock(&bus.write_mutexes[idx])
+			continue
+		}
+		socket := bus.sockets[idx]
+		lease = bus.leases[idx]
+		bus.leases[idx] = {}
+		_user_ws_release_locked(bus, idx)
+		bus.evictions += 1
+		sync.mutex_unlock(&bus.mutex)
+		buf: [32]byte
+		payload := user_ws_close_frame_payload(buf[:], USER_WS_CLOSE_REPLACED, "replaced")
+		_ = ws.write_server_opcode(socket, 0x8, payload, true)
+		_ = net.shutdown(net.Any_Socket(socket), .Receive)
+		sync.mutex_unlock(&bus.write_mutexes[idx])
+		return lease, true
+	}
+	return {}, false
 }
 
 // _stream_epoch formats a connection's epoch into buf: "<boot ns>-<serial>".
@@ -275,17 +490,12 @@ publish_owned :: proc(bus: ^User_Event_Bus, owner_user_id, event_json: string) {
 // object; anything else cannot carry the stamp and is replaced by resync_required.
 publish_raw_to_user :: proc(bus: ^User_Event_Bus, owner_user_id, event_json: string) {
 	if bus == nil || owner_user_id == "" || event_json == "" do return
-	targets: [USER_WS_MAX_SLOTS]User_WS_Handle
-	n_targets := 0
+	buf: [16]User_WS_Handle
 	sync.mutex_lock(&bus.mutex)
-	for i in 0..<bus.client_count {
-		if bus.connected[i] && bus.owner_user_ids[i] == owner_user_id {
-			targets[n_targets] = User_WS_Handle{idx = i, generation = bus.generations[i]}
-			n_targets += 1
-		}
-	}
+	targets, on_heap := _user_ws_owner_targets_locked(bus, owner_user_id, buf[:])
 	sync.mutex_unlock(&bus.mutex)
-	for target in targets[:n_targets] {
+	defer if on_heap do delete(targets, runtime.heap_allocator())
+	for target in targets {
 		_deliver_to_slot(bus, target, event_json)
 	}
 }
@@ -296,12 +506,12 @@ publish_raw_to_user :: proc(bus: ^User_Event_Bus, owner_user_id, event_json: str
 publish_mcp_worker_hint :: proc(bus:^User_Event_Bus,owner:string) {
 	if bus==nil do return
 	started:=time.tick_now()
-	targets:[USER_WS_MAX_SLOTS]User_WS_Handle
-	count:=0
+	buf:[16]User_WS_Handle
 	sync.mutex_lock(&bus.mutex)
-	for i in 0..<bus.client_count do if bus.connected[i] && bus.owner_user_ids[i]==owner {targets[count]={i,bus.generations[i]};count+=1}
+	targets,on_heap:=_user_ws_owner_targets_locked(bus,owner,buf[:])
 	sync.mutex_unlock(&bus.mutex)
-	for target in targets[:count] {
+	defer if on_heap do delete(targets,runtime.heap_allocator())
+	for target in targets {
 		if time.tick_since(started)>=100*time.Millisecond do return
 		i:=target.idx
 		if !sync.mutex_try_lock(&bus.write_mutexes[i]) do continue
@@ -595,6 +805,6 @@ user_ws_note_write :: proc(result: ws.Text_Write_Result, payload_len: int) {
 // Send a reconnect replay/control page only to its authenticated registration.
 // Uses the same generation fence, writer lock and socket sequence as fan-out.
 user_ws_send :: proc(bus: ^User_Event_Bus, handle: User_WS_Handle, event_json: string) {
-	if bus == nil || handle.idx < 0 || handle.idx >= USER_WS_MAX_SLOTS do return
+	if bus == nil || !_user_ws_valid_idx(bus, handle.idx) do return
 	_deliver_to_slot(bus, handle, event_json)
 }

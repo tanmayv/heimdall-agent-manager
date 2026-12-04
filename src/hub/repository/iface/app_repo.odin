@@ -8,7 +8,15 @@ import domain "odin_test:hub/domain"
 //
 // Reads return caller-owned rows (domain.*_destroy, domain.app_rows_destroy).
 // There is deliberately no app, env or volume row delete. Volumes are only marked deleted.
+App_Delete_Reference :: struct {
+	app_id, slug, env, name: string,
+}
+
 App_Repository :: struct {
+	delete_references: proc(ctx: rawptr, owner: domain.User_ID, id: domain.App_ID) -> ([]App_Delete_Reference, domain.Domain_Error),
+	delete_runs: proc(ctx: rawptr, owner: domain.User_ID, id: domain.App_ID) -> ([]domain.App_Run, domain.Domain_Error),
+	delete_app: proc(ctx: rawptr, owner: domain.User_ID, id: domain.App_ID, actor: domain.App_Actor, now: string) -> domain.Domain_Error,
+
 	ctx: rawptr,
 
 	// The project must belong to the same owner. A taken slug is Conflict.
@@ -74,10 +82,16 @@ App_Repository :: struct {
 	package_put: proc(ctx: rawptr, row: domain.App_Package) -> domain.Domain_Error,
 	package_get: proc(ctx: rawptr, owner: domain.User_ID, app_id: domain.App_ID, commit_sha: string) -> (domain.App_Package, domain.Domain_Error),
 
-	// Registers or replaces an endpoint on its process's bridge. An older generation, or the
-	// same generation with a different address, is Conflict. Service is the process name.
+	// The run's service registry (docs/app-runs.md). endpoint_put records a Ready endpoint on its
+	// process's bridge. An older generation, or the same generation with a different address while
+	// Ready, is Conflict. Service is the process name. Every change raises the run's registry revision.
 	endpoint_put:    proc(ctx: rawptr, endpoint: domain.App_Endpoint) -> domain.Domain_Error,
+	// Marks a process's endpoint Gone as of `generation`. An older generation is Conflict; a process
+	// that never had an endpoint, or one already Gone at that generation, is left alone.
+	endpoint_gone:   proc(ctx: rawptr, owner: domain.User_ID, run_id: domain.App_Run_ID, process_id: domain.App_Process_ID, generation: i64, at: string) -> domain.Domain_Error,
 	endpoint_list:   proc(ctx: rawptr, owner: domain.User_ID, run_id: domain.App_Run_ID) -> ([]domain.App_Endpoint, domain.Domain_Error),
+	// The run's registry revision: it rises with every endpoint change, so a bridge can tell an older snapshot.
+	registry_revision: proc(ctx: rawptr, owner: domain.User_ID, run_id: domain.App_Run_ID) -> (i64, domain.Domain_Error),
 
 	// The bridge must belong to the same owner and never changes afterwards.
 	volume_create:    proc(ctx: rawptr, volume: domain.App_Volume) -> domain.Domain_Error,

@@ -13,6 +13,7 @@ Task_Save_Proc :: proc(ctx: rawptr, task: domain.Task) -> (domain.Task, bool, do
 Task_Get_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID) -> (domain.Task, bool, domain.Domain_Error)
 Task_List_By_Chain_Proc :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID) -> ([]domain.Task, domain.Domain_Error)
 Chain_Task_Rollup :: struct {
+	counts_by_state:       [domain.Task_State]int,
 	total_count:           int,
 	completed_count:       int,
 	user_validation_count: int,
@@ -66,6 +67,7 @@ Taskchain_Repository :: struct {
 	search_latest_revision: Task_Chain_Search_Latest_Revision_Proc,
 	search_list_changes: Task_Chain_Search_List_Changes_Proc,
 	save_task: Task_Save_Proc,
+	insert_task: Task_Save_Proc,
 	get_task: Task_Get_Proc,
 	list_tasks_by_chain: Task_List_By_Chain_Proc,
 	list_placement_candidates_by_chain: Task_List_By_Chain_Proc,
@@ -74,6 +76,12 @@ Taskchain_Repository :: struct {
 	list_comments_by_task: Task_Comment_List_By_Task_Proc,
 	list_comments_page:Task_Comment_Page_Proc,
 	get_comment:Task_Comment_Get_Proc,
+	comment_rollups: Task_Comment_Rollups_Proc,
+	read_members: Chain_Member_Read_Proc,
+	coordinator_summaries: Chain_Coordinator_Summaries_Proc,
+	list_reviews_by_chain: Task_Review_List_By_Chain_Proc,
+	list_task_read_events: Task_Read_Event_List_Proc,
+	workflow_current_states: Workflow_Current_States_Proc,
 	comment_summary_by_task: Task_Comment_Summary_Proc,
 	list_recent_comments_by_task: Task_Comment_List_Recent_Proc,
 	save_member: Task_Chain_Member_Save_Proc,
@@ -196,6 +204,12 @@ taskchain_save_chain :: proc(repo: ^Taskchain_Repository, chain: domain.Task_Cha
 taskchain_save_task :: proc(repo: ^Taskchain_Repository, task: domain.Task) -> (domain.Task, bool, domain.Domain_Error) {
 	if repo == nil || repo.save_task == nil do return domain.Task{}, false, domain.domain_error(.Internal_Error, "taskchain repository is not configured")
 	return repo.save_task(repo.ctx, task)
+}
+
+// taskchain_insert_task creates a new task and never updates an existing row.
+taskchain_insert_task :: proc(repo: ^Taskchain_Repository, task: domain.Task) -> (domain.Task, bool, domain.Domain_Error) {
+	if repo == nil || repo.insert_task == nil do return {}, false, domain.domain_error(.Internal_Error, "taskchain repository is not configured")
+	return repo.insert_task(repo.ctx, task)
 }
 
 taskchain_get_task :: proc(repo: ^Taskchain_Repository, task_id: domain.Task_ID) -> (domain.Task, bool, domain.Domain_Error) {

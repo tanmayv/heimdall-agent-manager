@@ -2,12 +2,19 @@ import { useDispatch } from 'react-redux';
 import React, { useEffect, useRef, useState } from 'react';
 import { Badge, Button } from '@ui';
 import type { SettingsUser } from './SettingsModal';
-import { describeEntitlements } from '../../utils/accountEntitlements';
+import { describeEntitlements, describeUsage } from '../../utils/accountEntitlements';
 import { accountBillingApi, useCreateAccountCheckoutMutation, useCreateAccountPortalMutation } from '../../api/endpoints/accountBilling';
 import { apiErrorText } from '../../api/cookieFetch';
 import { redirectToCheckout, validatePortalUrl } from '../../services/paddleCheckout';
 import { desktopCapabilities } from '../../bridge/desktopBridge';
 import { useAuthAccounts } from '../auth/AuthUserContext';
+
+// Literal class names so Tailwind keeps them: warn from 80%, full at 100% (budgets Q6).
+const USAGE_TONES = {
+  ok: { text: 'text-muted', bar: 'bg-accent' },
+  warn: { text: 'text-warning', bar: 'bg-warning' },
+  full: { text: 'text-danger', bar: 'bg-danger' },
+} as const;
 
 export default function AccountPanel({ user }: { user: SettingsUser | null }) {
   const { accounts, switchAccount, addAccount, signOutAccount } = useAuthAccounts();
@@ -130,6 +137,28 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
         </>}
         {error && <p className="mt-4 text-sm text-danger" role="alert">{error}</p>}
       </section>
+
+      {subscription?.usage && subscription.usage.length > 0 && <section data-debug-id="account-usage" className="rounded-xl border border-subtle bg-surface p-5">
+        <h3 className="text-sm font-semibold text-primary">Usage</h3>
+        <p className="mt-1 text-xs text-muted">What your account stores on the Hub. Sizes include encryption overhead.</p>
+        <div className="mt-4 space-y-4">
+          {subscription.usage.map((row) => {
+            const view = describeUsage(row);
+            const full = view.percent !== null && view.percent >= 100;
+            const tone = full ? USAGE_TONES.full : view.warn ? USAGE_TONES.warn : USAGE_TONES.ok;
+            return <div key={row.resource} data-debug-id={`account-usage-${row.resource}`}>
+              <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+                <span className="text-primary">{row.label}</span>
+                <span className={tone.text}>{view.text}</span>
+              </div>
+              {view.percent !== null && <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-neutral-soft" role="progressbar" aria-label={row.label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={view.percent}>
+                <div className={`h-full rounded-full ${tone.bar}`} style={{ width: `${view.percent}%` }} />
+              </div>}
+              {view.warn && <p className={`mt-1 text-xs ${tone.text}`}>{full ? 'Limit reached.' : 'Nearly full.'}</p>}
+            </div>;
+          })}
+        </div>
+      </section>}
     </div>
   );
 }

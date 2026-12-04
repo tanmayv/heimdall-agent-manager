@@ -9,6 +9,7 @@ import "core:strconv"
 import base64 "core:encoding/base64"
 import json "core:encoding/json"
 import "core:strings"
+import jsonx "odin_test:lib/jsonx"
 import "core:time"
 import "core:unicode/utf8"
 import local_socket "odin_test:lib/local_socket"
@@ -47,6 +48,7 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 		return
 	}
 	switch resource {
+	case "voice": ctl_agent_voice(endpoint, token, rest, args); return
 	case "stream": ctl_stream(endpoint, token, rest, args); return
 	case "automations": ctl_v2_automations(endpoint, token, rest, args); return
 	case "context":       ctl_agentmode_context(endpoint, token, args); return
@@ -552,6 +554,33 @@ ctl_v2_task :: proc(endpoint, token: string, tokens, args: []string) {
 		tid := pos(tokens, 1)
 		if tid == "" { print_agent_help([]string{"task"}); return }
 		ctl_v2_task_action(endpoint, token, tid, args, "recheck", ctl_empty_object_body())
+	case "branch":
+		tid := pos(tokens, 2)
+		directory := option_value(args,"--directory-id","")
+		branch := option_value(args,"--branch","")
+		path := option_value(args,"--path","")
+		if pos(tokens,1)!="register" || tid=="" || (directory=="") == (path=="") || branch=="" {
+			ctl_print_error_exit("usage: ham-ctl task branch register <task-id> (--directory-id <id> | --path <worktree>) --branch <ref> [--base-sha <sha>]")
+		}
+		base := option_value(args,"--base-sha","")
+		if path != "" {
+			absolute := ctl_worktree_absolute(path)
+			if absolute == "" do ctl_print_error_exit("could not resolve --path")
+			params := json_object(json_kv("task_id",tid),json_kv("path",absolute),json_kv("branch",branch),json_kv("base_sha",base))
+			ctl_agent_call_task(endpoint,token,"agent.task.branch.register_path",params,args)
+			return
+		}
+		body := json_object(json_kv("directory_id",directory),json_kv("branch",branch),json_kv("base_sha",base))
+		params := ctl_agent_rest_params_or_exit({method=.POST,path=ctl_api("tasks",tid,"branch","register"),body=httpc.json_body(body)})
+		ctl_agent_call_task(endpoint,token,"agent.rest.request",params,args)
+	case "integration":
+		original, integrate := pos(tokens, 2), pos(tokens, 3)
+		if pos(tokens, 1) != "link" || original == "" || integrate == "" {
+			ctl_print_error_exit("usage: ham-ctl task integration link <original-task-id> <integrate-task-id>")
+		}
+		body := json_object(json_kv("integrate_task_id", integrate))
+		params := ctl_agent_rest_params_or_exit({method=.PUT,path=ctl_api("tasks",original,"delivery","integration"),body=httpc.json_body(body)})
+		ctl_agent_call_task(endpoint,token,"agent.rest.request",params,args)
 	case "fetch":
 		ctl_v2_task_fetch(endpoint, token, tokens, args)
 	case "readiness":
@@ -1612,14 +1641,23 @@ ctl_agentmode_chat_send_params :: proc(to: string, body: string, args: []string)
 
 // Request no plaintext in the preflight. If we cannot establish a fresh
 // destination, save through ordinary chat and let R7 report the web outcome.
-ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, args: []string) -> string {
+ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, args: []string, require_channel := false) -> string {
 	reply_to, invalid := ctl_chat_send_reply_to(to,args)
 	questions := has_flag(args,"--questions-file")
 	if invalid!="" || to!="user" || (!questions && is_vault_armored(body)) {
-		return ctl_agentmode_chat_send_params(to,body,args)
+		return "" if require_channel else ctl_agentmode_chat_send_params(to,body,args)
 	}
 	request := json_object(json_kv("reply_to",reply_to))
-	raw, reachable := ctl_agent_local_call(endpoint,token,"agent.chat.prepare_reply",request)
+	raw: string
+	reachable: bool
+	if require_channel {
+		// Probe once before choosing the legacy endpoint. Its regular
+		// retry policy still applies to the send itself.
+		raw, reachable = ctl_agent_local_send(endpoint,ctl_agent_jsonl_request(token,"agent.chat.prepare_reply",request))
+	} else {
+		raw, reachable = ctl_agent_local_call(endpoint,token,"agent.chat.prepare_reply",request)
+	}
+	defer delete(raw)
 	scope, prepared := ctl_channel_reply_scope(raw)
 	if reachable && prepared {
 		kr := ctl_vault_keyring_for_write(args)
@@ -1639,7 +1677,7 @@ ctl_agentmode_channel_reply_params :: proc(endpoint, token, to, body: string, ar
 			return ctl_json_object_add_field(params,json_kv("source_proof",proof))
 		}
 	}
-	return ctl_agentmode_chat_send_params(to,body,args)
+	return "" if require_channel else ctl_agentmode_chat_send_params(to,body,args)
 }
 
 // The JSONL bridge envelope contains the Hub's API envelope as data.
@@ -1752,6 +1790,13 @@ ctl_agent_call_task :: proc(endpoint, token, method, params_json: string, args: 
 	if !ok {
 		fmt.println(`{"ok":false,"message":"local Bridge endpoint is not reachable"}`)
 		os.exit(1)
+	}
+	if method == "agent.lease.submit" || method == "agent.lease.handoff" {
+		if data, has := jsonx.extract_raw_object(response, "data", true, context.temp_allocator); has {
+			if warning := jsonx.extract_string(data, "warning", "", true, context.temp_allocator); warning != "" {
+				fmt.eprintfln("ham-ctl: %s", warning)
+			}
+		}
 	}
 	keyring, key_ok := ctl_read_vault_keyring(args, context.temp_allocator)
 	input := ctl_channel_quote_previews(response, keyring) if method=="agent.chat.read" else response
@@ -2000,6 +2045,9 @@ print_agent_help :: proc(cmd: []string) {
 		}
 	}
 	switch resource {
+	case "voice":
+		fmt.println("ham-ctl voice transfer <instance-id|name> --summary <text>")
+		fmt.println("ham-ctl voice transfer --back --summary <text>")
 	case "stream": ctl_stream_usage()
 	case "secure-form":
 		fmt.println("ham-ctl secure-form run --form <form.json> --script <absolute-path> [--timeout 180] [--execution-timeout 60]")
@@ -2055,6 +2103,8 @@ print_help_overview :: proc() {
 	fmt.println("  bridge      Discover bridges + their providers (Hub-registered and configured)")
 	fmt.println("  agents      Durable identities, templates, and runtime instances")
 	fmt.println("  task-chain  Your task chains")
+	fmt.println("  task integration link <original-task-id> <integrate-task-id>")
+	fmt.println("  task branch register <task-id> (--directory-id <id> | --path <worktree>) --branch <ref> [--base-sha <sha>]")
 	fmt.println("  task        Tasks within a chain (one command per action)")
 	fmt.println("  workflow    Workflow chains: templates, define, run, status, output, retry, cancel")
 	fmt.println("  channel     Read and answer Telegram and WhatsApp messages (bot only)")
@@ -2069,12 +2119,13 @@ print_help_overview :: proc() {
 	fmt.println("  projects    Manage projects (list, show, create, update)")
 	fmt.println("  app         Apps and scripts (list, show, start, stop, restart, run, logs, versions, rollback)")
 	fmt.println("  vault       Report the vault key source: env override and bridge status (status)")
-	fmt.println("  lease       Durable task claims: <task-id>, next, transfer, submit, handoff, block")
+	fmt.println("  lease       Durable task claims: <task-id>, next, transfer, submit, withdraw, handoff, block")
 	fmt.println("  verify      Removed (stub for one release): prints {\"ok\":true,\"verify\":\"removed\"} and exits 0")
 	fmt.println("  review      Post a review verdict on the task you were woken to review (post)")
 	fmt.println("  context     One-shot snapshot of this instance (chain, task, unread)")
 	fmt.println("  events      Durable task-chain inbox (next, ack, watch, unwatch, subscriptions)")
 	fmt.println("  extension   Harness extension hooks → Bridge (hook <provider>, event --stdin, status)")
+	fmt.println("  voice          Transfer the current live voice call")
 	fmt.println("  start-success  Signal this instance is ready")
 	fmt.println("")
 	fmt.println("EXAMPLES")
@@ -2521,6 +2572,10 @@ ctl_v2_lease :: proc(endpoint, token: string, tokens, args: []string) {
 		ctl_agent_call(endpoint, token, "agent.lease.heartbeat", ctl_v2_heartbeat_params(args))
 	case "submit":
 		ctl_v2_lease_submit(endpoint, token, args)
+	case "withdraw":
+		params, valid := ctl_v2_lease_withdraw_params(pos(tokens, 1), args)
+		if !valid do ctl_print_error_exit("lease withdraw requires <task-id> --reason <text>")
+		ctl_agent_call_task(endpoint, token, "agent.lease.withdraw", params, args)
 	case "handoff":
 		ctl_v2_lease_handoff(endpoint, token, args)
 	case "switch":
@@ -2563,6 +2618,9 @@ print_help_lease :: proc() {
 	fmt.println("                             Submit-only: --link <label=ref> and --shot <artifact-id> (repeatable),")
 	fmt.println("                             --plan-file <md> for the plan on this attempt. Resubmit if it changes.")
 	fmt.println("                             The bridge attaches your repo state (head, dirty, files).")
+	fmt.println("  withdraw <task-id> --reason <text>")
+	fmt.println("                             As the submitting instance, withdraw before any verdict.")
+	fmt.println("                             Resume work on the same ticket and resubmit for fresh review.")
 	fmt.println("  handoff --summary <s> [handoff flags]")
 	fmt.println("                             Stop without finishing; the task returns to ready with your handoff")
 	fmt.println("                             (next_steps, …) for whoever picks it up next.")
@@ -2588,7 +2646,8 @@ print_help_lease :: proc() {
 	fmt.println("  or --handoff-file <json> instead. Decisions and dead ends reach every task that waits for this one")
 	fmt.println("  and the next attempt; record what you chose and what did not work.")
 	fmt.println("")
-	fmt.println("  Every verb takes [--lease <id>] (defaults to your current lease). handoff/output/artifacts files")
+	fmt.println("  heartbeat, submit, handoff, switch and block take [--lease <id>] (defaults to your current lease).")
+	fmt.println("  Handoff, output and artifacts files")
 	fmt.println("  are JSON objects/arrays: handoff {summary?, decisions?, dead_ends?, next_steps?}; output = the")
 	fmt.println("  brief's output contract; artifacts = {items:[{kind:file|url|preview_port, ref, label}]}.")
 	fmt.println("  A 409 lease_lost means ownership was revoked or changed: stop and refresh context.")

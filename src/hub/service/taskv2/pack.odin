@@ -49,9 +49,10 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 	// The directory's path on that bridge, so the agent's checks and submit run in the
 	// task's repository even when the agent's own cwd is its instance dir.
 	dir_path := ""
-	workdir, branch := "", ""
+	workdir, branch, destination := "", "", ""
 	for d in dirs do if d.directory_id == dir_id {
 		dir_path = d.path
+		destination = d.destination_ref
 		workdir, branch = task_worktree(d, task.task_id)
 		break
 	}
@@ -61,6 +62,16 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 	if workdir != "" {
 		json_str(&placement_obj, "workdir", workdir)
 		json_str(&placement_obj, "branch", branch)
+		if destination != "" do json_str(&placement_obj, "destination_ref", destination)
+	}
+	if svc.work_delivery != nil && svc.work_delivery.find_worktree != nil && bridge_id != "" {
+		repo := svc.work_delivery
+		ref, rerr := repo.find_worktree(repo.ctx, string(task.owner_user_id), string(task.task_id), bridge_id)
+		if rerr.code == .None && ref.path != "" {
+			json_str(&placement_obj, "registered_workdir", ref.path)
+			json_str(&placement_obj, "registered_branch", ref.branch)
+			json_str(&placement_obj, "registered_base_sha", ref.base_sha)
+		}
 	}
 	json_str(&placement_obj, "provider", provider)
 	json_str(&placement_obj, "provider_profile", domain.profile_effective_id(provider, lease.provider_profile if lease.provider_profile != "" else inst.provider_profile))
@@ -187,7 +198,7 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 
 	proto := json_begin()
 	json_bool(&proto, "non_expiring", true)
-	json_raw(&proto, "verbs", `["lease next","lease heartbeat","lease submit","lease handoff","lease block","lease <task-id>","lease transfer","review post","task fetch","task comment"]`)
+	json_raw(&proto, "verbs", `["lease next","lease heartbeat","lease submit","lease withdraw","lease handoff","lease block","lease <task-id>","lease transfer","review post","task fetch","task comment"]`)
 	json_raw(&proto, "rules", protocol_rules_json())
 	json_raw(&o, "protocol", json_end(&proto))
 	return cap_pack_json_field_safe(json_end(&o), string(task.task_id))
@@ -270,7 +281,7 @@ cap_pack_json_field_safe :: proc(pack_json: string, task_id: string, max_bytes: 
 	return cur
 }
 
-@(private = "file")
+@(private)
 replace_top_level_member_raw :: proc(obj_json, target_key, new_raw_val: string) -> string {
 	o := json_begin()
 	replaced := false
@@ -471,6 +482,7 @@ open_findings_json :: proc(svc: ^Service, task: domain.Task, lease: domain.Task_
 @(private = "file")
 pack_why :: proc(view: Task_View, lease: domain.Task_Lease, prev_outcome: string) -> string {
 	if lease.kind == domain.LEASE_KIND_REVIEW do return "review"
+	if view.last_release == .Replaced && prev_outcome == "withdrawn" do return "submission_withdrawn"
 	#partial switch view.last_release {
 	case .Expired:
 		if strings.has_prefix(prev_outcome, "expired:") do return prev_outcome

@@ -37,6 +37,50 @@ Any hub boot failure (rejected mode, database open, listen failure) now exits wi
 
 Set `HEIMDALL_DB_TELEMETRY=off` in the hub environment, then restart. Unsetting it no longer disables telemetry. No schema or data change is involved, and the legacy families (`heimdall_sqlite_query_duration_seconds`, `heimdall_sqlite_busy_total`, HTTP families) keep their meaning in both modes. You can also roll back the Nix generation.
 
+### SQLite transaction-gate scheduling
+
+The Hub defaults to the plain mutex. To opt into fair scheduling, set
+`HEIMDALL_DB_LOCK=fair` and restart. With fair scheduling, waiting owners take
+turns, all anonymous HTTP requests share one turn, and system work can take up
+to four consecutive grants while owners wait. This changes scheduling, not
+SQLite capacity. Set `HEIMDALL_DB_LOCK=mutex` or unset it and restart to return
+to the default.
+An unsupported value fails boot. No schema or data changes are involved.
+
+With basic telemetry, `heimdall_db_fair_lock_wait_seconds{class="system|anonymous|owner"}`
+reports acquisition wait for the fair gate by class. These are three fixed
+labels, with no owner IDs. The existing `lock="uow_tx"` metrics remain
+comparable in either mode.
+
+#### Q4 capacity check
+
+C4 (`204d5a39`) drove equal workloads at 32 and 64 owners in an isolated Hub
+limited to two CPU cores and 3 GiB. The first column used the approved Q1
+build (`c900935b`); the other two used the same Q4 build (`3ffc254a`) with
+different lock modes. Values are milliseconds unless noted.
+
+| Owners | Measurement | Q1 mutex | Q4 mutex | Q4 fair |
+| ---: | --- | ---: | ---: | ---: |
+| 32 | Mean DB gate wait | 11.69 | 8.94 | 10.69 |
+| 32 | Apps GET p95 | 32.02 | 28.09 | 33.26 |
+| 32 | Chain write p95 | 24.11 | 19.96 | 23.23 |
+| 32 | App poll gap p95 (s) | 11.16 | 11.16 | 11.08 |
+| 32 | App status to registry p95 | 61.85 | 61.46 | 49.80 |
+| 64 | Mean DB gate wait | 56.83 | 53.55 | 45.58 |
+| 64 | Apps GET p95 | 153.31 | 149.35 | 135.05 |
+| 64 | Chain write p95 | 151.38 | 147.85 | 165.25 |
+| 64 | App poll gap p95 (s) | 11.40 | 11.62 | 12.72 |
+| 64 | App status to registry p95 | 253.25 | 297.58 | 233.98 |
+
+All runs polled every offered app (512/1,024), admitted all bridge and viewer
+connections, and recorded no SQLite BUSY or endpoint errors. The write
+transaction p95 stayed in the 1 ms bucket. At 64 owners, fair mode reduced
+mean gate wait by 15% versus the same-binary mutex, but raised p95 chain
+writes by 12% and p95 app poll gaps by 9%. This is a known tradeoff from single
+runs, not a claim that every latency improves. Q5 should run its victim
+workload in both modes and recommend the release default. If Q5 shows a
+regression, ship with the mutex setting.
+
 ## 2. Emitted metrics (`basic` only)
 
 Disjoint per-thread intervals: `app_lock_wait`, `conn_wait` and `exec` never overlap on one thread, so their **sums** may be stacked and compared with request time. Hold and tx durations **contain** the holder's waits and execution, and are never added to them.

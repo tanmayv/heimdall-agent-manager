@@ -30,6 +30,55 @@ canonical_test_send_text :: proc(raw: rawptr, chat, body: string) -> (string,cha
 }
 
 @(test)
+voice_stable_reply_uses_canonical_channel_egress_once :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t,virtual.arena_init_growing(&arena)==nil) do return
+	defer virtual.arena_destroy(&arena)
+	context.allocator=virtual.arena_allocator(&arena)
+	context.temp_allocator=context.allocator
+	f: Vault_Roundtrip
+	if !testing.expect(t,roundtrip_boot(t,&f)) do return
+	defer activation_fixture_close(&f.fixture)
+	defer vault.keyring_wipe(&f.kr)
+	af:=&f.fixture
+	s:=&af.pair.service
+	a,err:=set_web_activation(s,"alice",true,0)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	if !make_conversion_binding(t,af,"chb_fresh","telegram",1) do return
+	s.canonical_telegram=true
+	svc:=content.Content_Service{content=&af.repos.content,agents=&af.repos.agents,uow_factory=&af.pair.uow,clock=&af.pair.clock,ids=&af.ids,
+		reply_proof={ctx=s,commit=record_canonical_reply_proof}}
+	fake: Canonical_Test_Send
+	s.adapter.ctx=&fake
+	s.adapter.send_text=canonical_test_send_text
+	event:=channel.Inbound{kind=.Text,chat_is_private=true,update_key="telegram:test:201",external_chat_id="fake-recipient",
+		external_user_id="fake-sender",provider_time=CONVERSION_AT,text="speech transcript"}
+	accepted,accept_err:=accept_canonical_channel_text(s,&svc,"telegram",event)
+	if !testing.expect(t,accepted.disposition==.Handled && accepted.message_id!="" && accept_err.code==.None,accept_err.message) do return
+	inst,found,inst_err:=iface.agent_get_instance(&af.repos.agents,a.agent_instance_id)
+	if !testing.expect(t,found && inst_err.code==.None,inst_err.message) do return
+	stable_id:="msg_0123456789abcdef"
+	scope,_,prepare_err:=prepare_canonical_reply(s,inst,accepted.message_id,stable_id)
+	if !testing.expect(t,prepare_err.code==.None && scope.reply_message_id==stable_id,prepare_err.message) do return
+	auth:=contracts.Auth_Context{kind=.Instance_Token,user_id="alice",agent_instance_id=inst.agent_instance_id}
+	for attempt in 0..<2 {
+		sealed,proof,proof_ok:=channelvault.seal_authored(scope,"short spoken answer",&f.kr)
+		if !testing.expect(t,proof_ok) do return
+		replayed: bool
+		m,saved,save_err:=content.send_agent_message_with_id(&svc,auth,inst.agent_instance_id,
+			{body=sealed,reply_to_message_id=accepted.message_id,metadata_json=`{"voice":{"reply":true,"interrupted":false}}`},
+			stable_id,&inst,{accepted.message_id,proof},&replayed)
+		if !testing.expect(t,saved && save_err.code==.None,save_err.message) do return
+		testing.expect_value(t,m.message_id,stable_id)
+		testing.expect_value(t,replayed,attempt==1)
+	}
+	bots_canonical_egress_tick(s,"telegram",12345)
+	bots_canonical_egress_tick(s,"telegram",23456)
+	testing.expect_value(t,fake.calls,1)
+	testing.expect_value(t,fake.address,"fake-recipient")
+}
+
+@(test)
 test_canonical_explicit_reply_resolves_and_records_unknown_without_resending :: proc(t: ^testing.T) {
 	arena: virtual.Arena
 	if !testing.expect(t,virtual.arena_init_growing(&arena)==nil) do return

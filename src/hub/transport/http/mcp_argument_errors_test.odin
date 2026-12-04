@@ -32,7 +32,15 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "memory_id":return json.String("mem_a")
 	case "project_id":return json.String("proj_a")
 	case "task_id":return json.String("task_a")
-	case "action":return json.String("recheck") if tool=="tasks.control" else json.String("caps")
+	case "app_id":return json.String("app_a")
+	case "run_id":return json.String("apprun_a")
+	case "env":return json.String("prod")
+	case "action":
+		if tool=="apps.configure" do return json.String("check")
+		if tool=="apps.control" do return json.String("stop")
+		return json.String("recheck") if tool=="tasks.control" else json.String("caps")
+	case "manifest_path":return json.String(".ninjy/apps/a.json")
+	case "release":return json.Object{"kind"=json.String("branch"),"ref"=json.String("main")}
 	case "content_type":return json.String("text/plain")
 	case "max_parallel":return json.Integer(2)
 	case "operation_tool":return json.String("instances.start")
@@ -47,9 +55,10 @@ mcp_argument_minimum :: proc(tool:MCP_Tool_Schema)->json.Object {
 	extra:[]string
 	switch tool.name {
 	case "tasks.update","chains.update","memories.update","issues.update":extra=[]string{"title"}
-	case "projects.update","agents.update","artifacts.update":extra=[]string{"name"}
+	case "projects.update","agents.update","artifacts.update","apps.update":extra=[]string{"name"}
 	case "chains.configure":extra=[]string{"max_parallel"}
 	case "artifacts.create":extra=[]string{"content","content_type"}
+	case "apps.runs":extra=[]string{"run_id"}
 	}
 	for field in extra do args[field]=mcp_argument_sample(tool.name,field)
 	return args

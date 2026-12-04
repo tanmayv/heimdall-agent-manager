@@ -38,9 +38,15 @@ vault and a grant for that app, environment and project; a refusal has a stable 
 - **Again:** `app_start` with the same run number answers with what already runs; a higher number
   restarts the process. Everything is checked and the environment rebuilt before the old process is closed.
 - **Volumes:** one user at a time, or a process and its scripts on a shared one ([app-data.md](app-data.md)).
-- **State:** `app_status` reports a run's sessions, exits and health, and needs no grant.
+- **State:** `app_status` reports a run's sessions, exits and health, and the registry revision it holds; it needs no grant.
+- **Registry:** `app_registry` (and `remote_needs` in `app_start`) go only to a bridge with `app_streams_v1`. It stores the
+  run's snapshot and needs no grant: it starts nothing and holds no address of another machine.
+- **Streams:** `app_stream_connect` needs no grant either. The Hub authorizes every stream against the run and its
+  declared needs, and the bridge dials only a running process of that run, on loopback, on the port its own session
+  records ([app-runs.md](app-runs.md#streams-between-machines)).
 - **Environment:** `PORT`, `NINJY_SVC_<NAME>_HOST`, `_PORT` and `_URL` for each `needs` entry with a
-  port, and volume directories. Values travel only in the pty-host spawn request; the session spec
+  port (a loopback listener of this bridge when the service runs on another machine, see
+  [app-runs.md](app-runs.md#service-registry)), and volume directories. Values travel only in the pty-host spawn request; the session spec
   on disk holds ids. Declared secrets are opened for the start ([app-data.md](app-data.md)).
 - **Ports** are free loopback ports, one per process of a run, kept over a restart.
 
@@ -72,7 +78,8 @@ So run bridges only against a Hub you control or trust like the machine itself.
 - Whoever can push to the granted ref can run code on the bridge.
 - The bridge's OS user is trusted: it can edit the file and the checkout.
 - A stored grant has no expiry and stays in force after a vault rotation, a device revocation, and the end of the agent that made it.
-- Services are addressed on the same bridge only. A port is free when chosen; a program that takes
+- A run on several machines needs a grant on each of them; each bridge checks only its own.
+- A port is free when chosen; a program that takes
   it before the process binds it makes that process fail.
 - A commit stays startable under the same grant after its branch was rewritten.
 - Grants cover commits, not an uncommitted working tree.

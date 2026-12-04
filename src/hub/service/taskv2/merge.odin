@@ -360,10 +360,23 @@ Merge_Status :: struct {
 // task blocked on a merge conflict) in a chain with a git directory carry one.
 task_merge_status :: proc(svc: ^Service, task: domain.Task) -> Merge_Status {
 	st := Merge_Status{state = "none"}
-	if svc == nil || svc.repo == nil || !PER_LEASE_WORKTREES_ENABLED do return st
-	if task.state != .Done && jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator) != "merge_conflict" do return st
-	evs, eerr := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
-	if eerr.code != .None do return st
+	if svc == nil || svc.repo == nil || !task_has_merge_status(task) do return st
+	evs, err := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
+	if err.code != .None do return st
+	return task_merge_status_from_rows(svc, task, evs)
+}
+
+task_has_merge_status :: proc(task: domain.Task) -> bool {
+	return PER_LEASE_WORKTREES_ENABLED && (task.state == .Done ||
+		jsonx.extract_string(task.blocked_on_json, "reason", "", true, context.temp_allocator) == "merge_conflict")
+}
+
+// The batch reader provides the chain's directories as a known slice, even
+// when empty. Other callers keep the indexed single-task read and only look
+// up directories for legacy Done events that have no merge snapshot.
+task_merge_status_from_rows :: proc(svc: ^Service, task: domain.Task, evs: []domain.Task_Event, dirs: Maybe([]domain.Task_Chain_Directory) = nil) -> Merge_Status {
+	st := Merge_Status{state = "none"}
+	if !task_has_merge_status(task) do return st
 	// The newest merge_snapshot after the Done-making event is the
 	// immutable record of whether a git directory applied at Done.
 	snapshot_seen, snapshot_applicable := false, false
@@ -397,8 +410,12 @@ task_merge_status :: proc(svc: ^Service, task: domain.Task) -> Merge_Status {
 				// Legacy Done (before snapshots existed, not yet backfilled at
 				// boot): derive from the current directory rows. An unreadable
 				// directory list fails closed (pending), never open (none).
-				dirs, derr := git_directories_at(svc, task, ev.ts_ms)
-				applicable = derr.code != .None || len(dirs) > 0
+				if rows, loaded := dirs.?; loaded {
+					applicable = len(git_directory_ids_at(rows, ev.ts_ms)) > 0
+				} else {
+					ids, derr := git_directories_at(svc, task, ev.ts_ms)
+					applicable = derr.code != .None || len(ids) > 0
+				}
 			}
 			if applicable do st.state = "pending"
 			return st
@@ -416,9 +433,13 @@ task_ran_work :: proc(evs: []domain.Task_Event) -> bool {
 // only those created at or before it (the legacy derivation). A failed read is
 // returned, never reported as "no git directory".
 git_directories_at :: proc(svc: ^Service, task: domain.Task, before_ms: i64 = 0) -> ([dynamic]string, domain.Domain_Error) {
-	out := make([dynamic]string, context.temp_allocator)
 	dirs, derr := iface.taskchain_list_directories_by_chain(svc.repo, task.chain_id, task.owner_user_id)
-	if derr.code != .None do return out, derr
+	if derr.code != .None do return nil, derr
+	return git_directory_ids_at(dirs, before_ms), {}
+}
+
+git_directory_ids_at :: proc(dirs: []domain.Task_Chain_Directory, before_ms: i64) -> [dynamic]string {
+	out := make([dynamic]string, context.temp_allocator)
 	for d in dirs {
 		if d.vcs_kind != "git" do continue
 		if before_ms > 0 {
@@ -426,7 +447,7 @@ git_directories_at :: proc(svc: ^Service, task: domain.Task, before_ms: i64 = 0)
 		}
 		append(&out, string(d.directory_id))
 	}
-	return out, domain.Domain_Error{}
+	return out
 }
 
 // record_merge_snapshot (REQ-TV2-3b) appends the immutable Done-time record of

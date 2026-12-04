@@ -200,3 +200,36 @@ test_brief_null_clear_survives_convenience_fields :: proc(t: ^testing.T) {
 	stored, _, _ := iface.taskchain_get_task(&f.repo, task.task_id)
 	testing.expect_value(t, stored.brief_json, r.brief_json)
 }
+
+// A normal task create shares the same reference namespace as proposal keys.
+@(test)
+test_create_task_preserves_an_existing_proposal_key :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Brief_Contract_Fixture
+	if !brief_contract_open(t, &f, "reserved_proposal_key") do return
+	defer brief_contract_close(&f)
+
+	original := domain.Task{
+		task_id = "task_original_fixture", task_key = "task_reserved_fixture",
+		chain_id = f.chain.chain_id, owner_user_id = f.chain.owner_user_id,
+		title = "Earlier proposal task", brief_json = FULL_BRIEF, state = .Backlog,
+	}
+	_, seeded, seed_err := iface.taskchain_insert_task(&f.repo, original)
+	if !testing.expect(t, seeded, seed_err.message) do return
+
+	suffix := "reserved_fixture"
+	f.ids = platform.ID_Generator{ctx = &suffix, generate = proc(ctx: rawptr, prefix: string) -> string {
+		return strings.concatenate({prefix, (^string)(ctx)^}, context.temp_allocator)
+	}}
+	input := Create_Task_Input{chain_id = f.chain.chain_id, title = "New direct task", brief_json = FULL_BRIEF}
+	_, created, err := create_task(&f.svc, f.owner, input)
+	testing.expect(t, !created && err.code == .Conflict && err.message == "task could not be saved")
+	_, reserved_exists, _ := iface.taskchain_get_task(&f.repo, domain.Task_ID(original.task_key))
+	testing.expect(t, !reserved_exists, "the old key did not become a different task's canonical ID")
+	prior, prior_exists, _ := iface.taskchain_get_task(&f.repo, original.task_id)
+	testing.expect(t, prior_exists && prior.task_key == original.task_key && prior.title == original.title)
+
+	suffix = "different_fixture"
+	fresh, created_ok, fresh_err := create_task(&f.svc, f.owner, input)
+	testing.expect(t, created_ok && fresh.task_id == "task_different_fixture", fresh_err.message)
+}

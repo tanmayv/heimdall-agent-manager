@@ -1,5 +1,7 @@
 package app
 
+import work_delivery "odin_test:hub/service/work_delivery"
+
 import apps_service "odin_test:hub/service/apps"
 import webhooks "odin_test:hub/service/webhooks"
 
@@ -41,11 +43,14 @@ import taskchain_service "odin_test:hub/service/taskchain"
 import taskv2 "odin_test:hub/service/taskv2"
 import user_service "odin_test:hub/service/user"
 import billing_service "odin_test:hub/service/billing"
+import budgets_service "odin_test:hub/service/budgets"
+import metrics "odin_test:lib/metrics"
 import vault_directory_service "odin_test:hub/service/vault_directory"
 import card_service "odin_test:hub/service/card"
 import retention_service "odin_test:hub/service/retention"
 import issue_service "odin_test:hub/service/issue"
 import http "odin_test:hub/transport/http"
+import appstream "odin_test:lib/appstream"
 import platform "odin_test:hub/platform"
 
 App_Graph :: struct {
@@ -66,11 +71,17 @@ App_Graph :: struct {
 	sqlite_apps: sqlite.App_Repo_SQLite,
 	apps: apps_service.Service,
 	app_handlers: http.App_Handlers,
+	voice_handlers: http.Voice_Handlers,
 	app_gateway: http.App_Gateway,
+	// App streams between bridges (docs/app-runs.md): the relay and the sink it writes through.
+	app_stream_relay: appstream.Relay,
+	app_stream_sink: project_service.Bridge_Command_Sink,
  webhooks: webhooks.Service,
  webhook_handlers: http.Event_Webhook_Handlers,
 	sqlite_event_subscriptions: sqlite.Event_Subscription_Repo_SQLite,
 	mcp_runtime_mutex:sync.Mutex,
+	// One apps.control at a time: it may wait on a bridge with no transaction open.
+	mcp_apps_control_mutex:sync.Mutex,
 	mcp_spike: mcp_service.Store,
 	mcp_spike_handlers: http.MCP_Spike_Handlers,
 	mcp_repository_impl: sqlite.MCP_Repo_SQLite,
@@ -89,10 +100,17 @@ App_Graph :: struct {
 	// attention_events coalesces card writes into attention_changed hints.
 	attention_events: events.Attention_Debouncer,
 	db: sqlite.Conn,
+	read_pool: sqlite.Read_Pool,
 	oidc_identity_db: sqlite.Conn,
 	sqlite_billing: sqlite.Billing_Repo_SQLite,
 	billing_repo: iface.Billing_Repository,
 	billing: billing_service.Service,
+	// Per-owner budgets (design Q0): registry, declarations, quota lookup.
+	budgets: budgets_service.Catalog,
+	// Storage totals (Q6, section 8.5): account_usage reads and the reconcile job.
+	sqlite_usage: sqlite.Usage_Repo_SQLite,
+	usage_repo: iface.Usage_Repository,
+	usage_reconciler: budgets_service.Usage_Reconciler,
 	billing_handlers: http.Billing_Handlers,
 	sqlite_users: sqlite.User_Repo_SQLite,
 	sqlite_sessions: sqlite.Session_Repo_SQLite,
@@ -127,6 +145,7 @@ App_Graph :: struct {
 	bridge_log_push: bridge_log_service.Push_Client,
 	sqlite_uow_factory: sqlite.SQLite_Unit_Of_Work_Factory,
 	repos: iface.Repositories,
+	work_delivery: work_delivery.Service,
 	uow_factory: iface.Unit_Of_Work_Factory,
 	users: user_service.User_Service,
 	vault_directory: vault_directory_service.Service,
@@ -318,12 +337,26 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// DB telemetry mode must be fixed before any family is registered or any
 	// handle is opened; an unsupported mode fails boot instead of guessing.
 	if ok, message := configure_db_telemetry(config); !ok do return false, message
+	if ok, message := sqlite.configure_db_lock(config.db_lock); !ok do return false, message
 	init_metrics()
-	project_service.fleet_metrics_set_registry(&graph.bridge_runtime_registry)
 
 	db, db_ok, db_err := sqlite.open(config.database_path, .Main)
 	if !db_ok do return false, db_err.message
 	graph.db = db
+	project_service.fleet_metrics_set_registry(&graph.bridge_runtime_registry)
+	startup_ok := false
+	collectors_attached := false
+	defer if !startup_ok {
+		// Failure may occur after background producers start. Drain them before
+		// unregistering the pool or closing any handle whose hook refers to it.
+		stop_graph_db_workers(graph)
+		project_service.fleet_metrics_detach_registry(&graph.bridge_runtime_registry)
+		shell_session_svc.shell_metrics_detach_service(&graph.shell_session_service)
+		if collectors_attached do db_collectors_detach()
+		bridge_log_service.service_free(&graph.bridge_logs)
+		free_graph_db_services(graph)
+		close_graph_sqlite(graph)
+	}
 	// Billing uses its own transactional connection; tolerate brief writer contention.
 	if !sqlite.exec(&graph.db, "PRAGMA busy_timeout = 5000;") do return false, "failed to configure database busy timeout"
 	// WAL (persistent, per database file): readers on the other connections no
@@ -337,9 +370,13 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 
 	migrations_ok, migration_err := sqlite.run_migrations(&graph.db, config.migrations_dir)
 	if !migrations_ok do return false, migration_err.message
+	pool_size := config.db_read_pool_size
+	if pool_size == 0 do pool_size = sqlite.SQLITE_READ_POOL_DEFAULT
+	if pool_size < 1 || pool_size > sqlite.SQLITE_READ_POOL_MAX do return false, "HEIMDALL_DB_READ_POOL_SIZE must be between 1 and 16"
+	if !sqlite.sqlite_read_pool_open(&graph.read_pool, &graph.db, pool_size) do return false, "failed to open SQLite read pool"
 	// DB-backed metric collectors (users/bridges/subscriptions, 60 s cache) use
 	// their own read-only connection; tables must exist first.
-	_ = db_collectors_attach(config.database_path)
+	collectors_attached = db_collectors_attach(config.database_path)
 
 	// Reconcile drifted search (fts5) indexes on boot: a prior bad manual rebuild can
 	// leave rows unindexed, which makes the external-content sync triggers' 'delete'
@@ -360,9 +397,28 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	if billing_err.code != .None do return false, billing_err.message
 	graph.billing_repo = billing_repo
 	graph.billing = billing_service.Service{repo = &graph.billing_repo, clock = &graph.clock, config = billing_config}
+	// Budgets resolve quotas through the billing entitlement cache (section 8.3),
+	// and drop them whenever billing invalidates it.
+	budgets_service.catalog_init(&graph.budgets, billing_service.budget_limit_lookup(&graph.billing))
+	if ok, message := budgets_service.apply_settings(&graph.budgets, config.budgets_json); !ok do return false, strings.concatenate({"HEIMDALL_BUDGETS_JSON ", message})
+	graph.budgets.trusted_cidrs = config.forwarded_for_trusted_cidrs
+	// The user socket table is sized from ws.user's global ceiling (Q0 4.4), so the
+	// budget's global refusal and the table agree.
+	if graph.budgets.ws_user.global > 0 do events.user_ws_bus_configure(&graph.event_bus, graph.budgets.ws_user.global)
+	budgets_service.metrics_init(&graph.budgets, metrics.global())
+	graph.billing.quotas_invalidated_ctx = &graph.budgets
+	graph.billing.on_quotas_invalidated = budgets_service.invalidate_quotas
+	// Storage quotas (section 8.5): totals for the account view, hourly reconcile.
+	graph.usage_repo = sqlite.new_usage_repository(&graph.sqlite_usage, &graph.db)
+	graph.budgets.usage_repo = &graph.usage_repo
+	graph.billing.usage_ctx = &graph.budgets
+	graph.billing.usage_rows = budgets_service.usage_rows_hook
+	graph.usage_reconciler = budgets_service.Usage_Reconciler{repo = &graph.usage_repo, clock = &graph.clock}
+	budgets_service.usage_metrics_init(&graph.usage_reconciler, metrics.global())
 	graph.billing_handlers = http.Billing_Handlers{auth = &graph.auth, billing = &graph.billing, ui_origin = config.ui_origin}
 
 	graph.repos.apps = sqlite.new_app_repository(&graph.sqlite_apps, &graph.db)
+	graph.repos.voice = sqlite.new_voice_repository(&graph.db)
 	graph.repos.webhooks = sqlite.new_event_webhook_repository(&graph.sqlite_webhooks,&graph.db)
  graph.repos.event_outbox = sqlite.new_event_outbox_repository(&graph.sqlite_event_outbox, &graph.db)
 	graph.repos.event_subscriptions = sqlite.new_event_subscription_repository(&graph.sqlite_event_subscriptions, &graph.db)
@@ -386,6 +442,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.agents = sqlite.new_agent_repository(&graph.sqlite_agents, &graph.db)
 	graph.repos.projects = sqlite.new_project_repository(&graph.sqlite_projects, &graph.db)
 	graph.repos.content = sqlite.new_content_repository(&graph.sqlite_content, &graph.db)
+	graph.repos.work_delivery = sqlite.new_work_delivery_repository(&graph.db)
 	graph.repos.taskchains = sqlite.new_taskchain_repository(&graph.sqlite_taskchains, &graph.db)
 	// Inject the compiled-in skills (slug + SKILL.md contents) into the search repo
 	// so the skills provider can scan them without the repository importing the
@@ -468,6 +525,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.content = content_service.new_content_service_with_runtime(&graph.repos.content, &graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.taskchains, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.content.agent_configuration_service = &graph.agents
 	graph.content.title_nudge_cooldown_seconds = config.title_nudge_cooldown_seconds
+	graph.content.storage_check = budgets_service.storage_artifacts_check(&graph.budgets)
 	graph.taskchains = taskchain_service.new_taskchain_service_with_runtime(&graph.repos.taskchains, &graph.repos.agents, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.taskchains.agent_service = &graph.agents
 	graph.taskchains.event_bus = &graph.event_bus
@@ -476,6 +534,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// (on_tasks_changed) so the chain auto-completes when its last task is done.
 	graph.repos.taskchains.catalog = graph.repos.event_outbox
 	graph.task_engine = taskv2.new_service(&graph.repos.taskchains, &graph.repos.agents, &graph.repos.bridges, &graph.clock, &graph.ids)
+	graph.task_engine.work_delivery = &graph.repos.work_delivery
 	graph.task_engine.question_content = &graph.repos.content
 	graph.content.question_tasks = &graph.task_engine
 	graph.task_engine.legacy_event_notices = config.legacy_event_notices
@@ -616,6 +675,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// service exists, so wiring it there would store a pointer to a zero value.
 	graph.taskchains.shell_sessions = &graph.shell_session_service
 	graph.shell_session_stream_handlers = http.Shell_Session_Stream_Handlers{
+		tunnel_budget = graph.budgets.tunnel_bytes,
 		entitlements = billing_service.entitlement_lookup(&graph.billing),
 		auth                = &graph.auth,
 		ws_tickets          = &graph.user_handlers.ws_tickets,
@@ -651,7 +711,13 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		// state the serializer reports.
 		bridge_runtime_registry = &graph.bridge_runtime_registry,
 	}
+	graph.work_delivery = {uow_factory = &graph.uow_factory, reads = &graph.repos.work_delivery, task_engine = &graph.task_engine,
+		queue_integration_notices = taskv2.queue_work_integration_notices,
+		authorize_integration_link = taskv2.authorize_work_integration_link}
 	graph.bridge_handlers = http.Bridge_Handlers{
+		work_delivery = &graph.work_delivery,
+		frame_budget = graph.budgets.bridge_frames,
+		tunnel_budget = graph.budgets.tunnel_bytes,
 		uow_factory = &graph.uow_factory,
 		delivery = graph.delivery,
 		mcp_control = &graph.mcp_control_handlers,
@@ -688,11 +754,11 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	}
 	graph.agent_write_handlers = http.Agent_Write_Handlers{auth = &graph.auth, writes = &graph.agent_write_repo}
 	graph.project_handlers = http.Project_Handlers{agent_writes = &graph.agent_write_repo, auth = &graph.auth, projects = &graph.projects}
-	graph.content_handlers = http.Content_Handlers{write_policy={ctx=&graph.bots, read=http.bot_conversation_write_state, deliver=bots_service.deliver_canonical_message}, agent_writes = &graph.agent_write_repo, auth = &graph.auth, agents = &graph.agents, content = &graph.content, event_bus = &graph.event_bus}
+	graph.content_handlers = http.Content_Handlers{voice_notes=&graph.bots,write_policy={ctx=&graph.bots, read=http.bot_conversation_write_state, deliver=bots_service.deliver_canonical_message}, agent_writes = &graph.agent_write_repo, auth = &graph.auth, agents = &graph.agents, content = &graph.content, event_bus = &graph.event_bus}
 	// Use the configured web origin only. Never infer a mobile link from a
 	// request's Host or the Bridge's transport address.
 	chain_chat_origin, _, _ := normalize_preview_origin(config.ui_origin, "")
-	graph.taskchain_handlers = http.Taskchain_Handlers{chain_chat_origin = chain_chat_origin, auth = &graph.auth, taskchains = &graph.taskchains, agents = &graph.agents, content = &graph.content, projects = &graph.projects, event_bus = &graph.event_bus, task_engine = &graph.task_engine, shell_sessions = &graph.shell_session_service}
+	graph.taskchain_handlers = http.Taskchain_Handlers{bridge_runtime_registry = &graph.bridge_runtime_registry, work_delivery = &graph.work_delivery, chain_chat_origin = chain_chat_origin, auth = &graph.auth, taskchains = &graph.taskchains, agents = &graph.agents, content = &graph.content, projects = &graph.projects, event_bus = &graph.event_bus, task_engine = &graph.task_engine, shell_sessions = &graph.shell_session_service}
 	graph.search_handlers = http.Search_Handlers{auth = &graph.auth, search = &graph.search}
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
@@ -717,7 +783,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
  clock=&graph.clock,ids=&graph.ids,support=graph.actions.support,
  message_created={ctx=graph,created=service_message_created},
  // Automation delivery alerts (F3) refresh the owner's 'Needs you' deck.
- attention_changed={ctx=rawptr(&graph.attention_events),changed=attention_card_changed},
+ attention_changed={ctx=rawptr(&graph.attention_events),changed=attention_card_changed,arrived=attention_card_arrived},
  agents={ctx=graph,find=action_agent_find,create=action_agent_create,stop=action_agent_stop,instance=action_agent_instance,persist_prompt=action_persist_prompt,retire_prompt=action_retire_prompt},
  pipeline={ctx=graph.delivery,route=action_route_delivery,expire=action_expire_delivery,unread=action_unread_delivery},
  }
@@ -728,6 +794,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
  graph.action_handlers = http.Action_Handlers{auth=&graph.auth,service=&graph.actions,router=&graph.action_router,experiments=&graph.experiment_repo}
  // A Bridge's agent_wake_stuck report raises the automation alert (F4, REQ-WAKE-4).
  graph.bridge_handlers.wake_stuck = {ctx=&graph.action_router,report=actions_service.report_bridge_wake_stuck}
+	graph.app_stream_sink = bridge_command_sink
 	graph.issues = issue_service.new_issue_service(&graph.repos.issues, &graph.clock, &graph.ids)
 	graph.cards = card_service.new_card_service(
 		&graph.repos.cards,
@@ -758,7 +825,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	events.init_attention_debouncer(&graph.attention_events, &graph.event_bus)
 	// Agent blockers change the 'Needs you' deck too (kind agent_blocker).
 	graph.agents.blockers.attention = &graph.attention_events
-	graph.cards.card_changed = card_service.Card_Changed_Hook{ctx = rawptr(&graph.attention_events), changed = attention_card_changed, version = attention_card_version}
+	graph.cards.card_changed = card_service.Card_Changed_Hook{ctx = rawptr(&graph.attention_events), changed = attention_card_changed, arrived = attention_card_arrived, version = attention_card_version}
 	graph.cards.app_links = card_service.App_Link_Hook{ctx = rawptr(&graph.app_handlers), create = http.app_link_create_for_card}
 	graph.cards.message_created = content_service.Message_Created_Hook{ctx = rawptr(graph), created = service_message_created}
 	graph.experiment_handlers = http.Experiment_Rest_Handlers{auth = &graph.auth, repo = &graph.experiment_repo, clock = &graph.clock}
@@ -821,6 +888,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.issue_handlers = http.Issue_Handlers{auth = &graph.auth, issues = &graph.issues, clock = &graph.clock}
 	graph.agent_action_handlers.cards = &graph.cards
 	graph.router = http.new_router()
+	graph.router.budgets = &graph.budgets
 	if config.mcp_oauth_spike {
 		mcp_service.init(&graph.mcp_spike)
 		graph.mcp_spike_handlers = {auth = &graph.auth, store = &graph.mcp_spike, origin = strings.trim_right(config.ui_origin, "/")}
@@ -841,11 +909,17 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	eventrelay.start(&graph.event_relay, &graph.uow_factory, {url = config.nats_url, creds_file = config.nats_creds_file, ca_file = config.nats_ca_file, timeout_ms = 1000})
 	if !delivery.start(graph.delivery) do return false, "failed to start delivery pipeline"
  if !actions_service.start(&graph.action_runtime,&graph.actions,graph.action_router,{nats_url=config.nats_url,creds_file=config.nats_creds_file,ca_file=config.nats_ca_file,max_deliver=int(graph.event_inbox.max_deliver)}) do return false,"failed to start actions runtime"
+	if !sqlite.sqlite_read_pool_start(&graph.read_pool) do return false, "failed to start SQLite checkpoint worker"
+	// Start the credit worker only after the graph has no more fallible setup.
+	appstream.relay_init(&graph.app_stream_relay, graph, app_stream_authorize, app_stream_send_text, app_stream_send_binary)
+	appstream.relay_enable_credit(&graph.app_stream_relay, graph.budgets.relay_bytes, app_stream_send_credit)
+	graph.bridge_handlers.app_streams = &graph.app_stream_relay
+	startup_ok = true
 	return true, ""
 }
 
-shutdown_graph :: proc(graph: ^App_Graph) {
-	provider_service.acp_redetector_destroy(&graph.acp_redetector) // the handlers die with the graph
+@(private = "file")
+stop_graph_db_workers :: proc(graph: ^App_Graph) {
 	eventrelay.stop(&graph.event_relay)
 	eventinbox.stop(&graph.event_inbox_runtime)
 	eventinbox.counters_destroy(&graph.event_inbox)
@@ -853,6 +927,11 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	delivery.stop(graph.delivery)
 	graph.delivery = nil
 	bots_service.bots_runtime_stop(&graph.bots_runtime)
+}
+
+shutdown_graph :: proc(graph: ^App_Graph) {
+	provider_service.acp_redetector_destroy(&graph.acp_redetector) // the handlers die with the graph
+	stop_graph_db_workers(graph)
 	delete(graph.actions.target_kinds,runtime.heap_allocator())
 	placement.service_destroy(&graph.placement)
 	bots_service.bots_service_destroy(&graph.bots)
@@ -864,24 +943,40 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	db_collectors_detach()
 	// Join the bridge_log writer (final drain) while the DB is still open.
 	bridge_log_service.service_free(&graph.bridge_logs)
+	appstream.relay_destroy(&graph.app_stream_relay)
 	bridge_runtime_service.runtime_command_cache_destroy(&graph.bridge_runtime_registry)
 	http.secure_form_routing_destroy(&graph.bridge_handlers.secure_forms)
 	http.stream_routing_destroy(&graph.bridge_handlers)
 	http.router_free(&graph.router)
 	http.user_ws_ticket_store_free(&graph.user_handlers.ws_tickets)
+	http.voice_handlers_destroy(&graph.voice_handlers)
 	shell_session_svc.shell_metrics_detach_service(&graph.shell_session_service)
 	shell_session_svc.shell_session_service_free(&graph.shell_session_service)
 	agent_service.tool_live_destroy(&graph.agents.tool_live)
 	device_auth_service.grant_store_free(&graph.device_auth_store)
 	billing_service.service_free(&graph.billing)
-	sqlite.close_billing_repository(&graph.sqlite_billing)
-	sqlite.close(&graph.sqlite_bridge_commit.conn)
+	budgets_service.catalog_destroy(&graph.budgets)
+	free_graph_db_services(graph)
+	close_graph_sqlite(graph)
+}
+
+@(private = "file")
+free_graph_db_services :: proc(graph: ^App_Graph) {
 	if graph.config.mcp_oauth_spike || graph.config.mcp_oauth_key_file != "" do mcp_service.free(&graph.mcp_spike)
 	free_mcp_delegation(graph)
 	auth_service.oidc_free(&graph.auth)
-	sqlite.close(&graph.oidc_identity_db)
 	vault_directory_service.service_free(&graph.vault_directory)
+}
+
+@(private = "file")
+close_graph_sqlite :: proc(graph: ^App_Graph) {
+	// Dedicated connections (including MCP, closed by free_graph_db_services)
+	// must be closed before the pool that owns their commit-hook context.
+	sqlite.close_billing_repository(&graph.sqlite_billing)
+	sqlite.close(&graph.sqlite_bridge_commit.conn)
+	sqlite.close(&graph.oidc_identity_db)
 	sqlite.close(&graph.sqlite_vault_directory_write.conn)
+	sqlite.sqlite_read_pool_close(&graph.read_pool)
 	sqlite.close(&graph.db)
 }
 
@@ -1005,6 +1100,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/pane", rawptr(&graph.agent_handlers), http.get_agent_instance_pane_handler)
 	http.router_add_upgrade(&graph.router, "GET", "/api/v1/agent-instances/*/stream", rawptr(&graph.agent_handlers), http.agent_instance_stream_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/input", rawptr(&graph.agent_handlers), http.agent_instance_input_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/turn/cancel", rawptr(&graph.agent_handlers), http.agent_turn_cancel_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/resize", rawptr(&graph.agent_handlers), http.agent_instance_resize_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/reconfigurations/retry", rawptr(&graph.agent_handlers), http.retry_instance_reconfiguration_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/reconfigurations/cancel", rawptr(&graph.agent_handlers), http.cancel_instance_reconfiguration_handler)
@@ -1113,6 +1209,9 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains", rawptr(&graph.taskchain_handlers), http.create_task_chain_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains/search/relay", rawptr(&graph.bridge_handlers), http.task_chain_search_relay_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*", rawptr(&graph.taskchain_handlers), http.task_chain_detail_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/delivery", rawptr(&graph.taskchain_handlers), http.work_delivery_chain_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/tasks", rawptr(&graph.taskchain_handlers), http.work_delivery_pending_tasks_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/tasks/*/delivery", rawptr(&graph.taskchain_handlers), http.work_delivery_task_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/summary", rawptr(&graph.taskchain_handlers), http.get_task_chain_summary_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/token-usage", rawptr(&graph.taskchain_handlers), http.task_chain_token_usage_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/conversation", rawptr(&graph.taskchain_handlers), http.get_task_chain_conversation_handler)
@@ -1168,6 +1267,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	// Task chain directory VCS relay (resolves chain+directory -> bridge+path, relays vcs_* WS commands).
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/capabilities", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_capabilities)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/status", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_status)
+	http.router_add(&graph.router, "GET", http.WORK_DELIVERY_DETAILS_ROUTE, rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_delivery_details)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/files", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_files)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/diff", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_diff)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories/*/vcs/log", rawptr(&graph.bridge_handlers), http.chain_directory_handle_vcs_log)
@@ -1242,6 +1342,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/lease/submit", rawptr(&graph.agent_action_handlers), http.agent_action_lease_submit_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/lease/handoff", rawptr(&graph.agent_action_handlers), http.agent_action_lease_handoff_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/lease/switch", rawptr(&graph.agent_action_handlers), http.agent_action_lease_switch_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/lease/withdraw", rawptr(&graph.agent_action_handlers), http.agent_action_lease_withdraw_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/lease/block", rawptr(&graph.agent_action_handlers), http.agent_action_lease_block_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/review/post", rawptr(&graph.agent_action_handlers), http.agent_action_review_post_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/task/fetch", rawptr(&graph.agent_action_handlers), http.agent_action_task_fetch_handler)
@@ -1270,6 +1371,13 @@ register_routes :: proc(graph: ^App_Graph) {
 	// Enrollment is browser-approved only; see the /api/v1/device/* routes.
 	http.router_add_secure_forms(&graph.router, &graph.bridge_handlers)
 	http.router_add_apps(&graph.router, &graph.app_handlers)
+	graph.voice_handlers = http.Voice_Handlers{auth = &graph.auth, factory = &graph.uow_factory, bridges = &graph.bridge_runtime_registry, ids = &graph.ids, clock = &graph.clock,
+		agents = &graph.agents, bridge_info = &graph.bridges, user = &graph.user_handlers, event_bus = &graph.event_bus}
+	graph.bridge_handlers.voice = &graph.voice_handlers
+	graph.content_handlers.voice_calls = &graph.voice_handlers
+	graph.agent_action_handlers.voice_calls = &graph.voice_handlers
+	http.router_add_voice(&graph.router, &graph.voice_handlers)
+	http.router_add(&graph.router, "POST", "/api/v1/agent-actions/voice/transfer", &graph.agent_action_handlers, http.agent_action_voice_transfer)
 	http.router_add(&graph.router, "GET", http.APP_AUTH_START_PATH, rawptr(&graph.app_gateway), http.app_auth_start_handler)
 	http.router_add_streams(&graph.router, &graph.bridge_handlers, &graph.user_handlers.ws_tickets)
 	http.router_add_upgrade(&graph.router, "GET", "/api/v1/bridge-ws", rawptr(&graph.bridge_handlers), http.bridge_ws_upgrade_handler)
@@ -1289,6 +1397,12 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*", rawptr(&graph.bridge_handlers), http.bridge_detail_handler)
 	http.router_add(&graph.router, "PATCH", "/api/v1/bridges/*", rawptr(&graph.bridge_handlers), http.rename_bridge_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/revoke", rawptr(&graph.bridge_handlers), http.revoke_bridge_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/bridges/work-delivery/inventory", rawptr(&graph.bridge_handlers), http.work_delivery_inventory_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridges/work-delivery/register", rawptr(&graph.bridge_handlers), http.work_delivery_created_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridges/work-delivery/report", rawptr(&graph.bridge_handlers), http.work_delivery_report_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/tasks/*/branch/register", rawptr(&graph.taskchain_handlers), http.work_delivery_register_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/tasks/*/owner-action", rawptr(&graph.taskchain_handlers), http.work_delivery_owner_action_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/tasks/*/delivery/integration", rawptr(&graph.taskchain_handlers), http.work_delivery_link_integration_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/update-catalog", rawptr(&graph.bridge_handlers), http.bridge_auto_update_catalog_handler)
@@ -1496,6 +1610,10 @@ attention_card_changed :: proc(ctx: rawptr, owner_user_id: string, kind: string,
 	events.attention_debouncer_note((^events.Attention_Debouncer)(ctx), owner_user_id, kind, card_id)
 }
 
+attention_card_arrived :: proc(ctx: rawptr, owner_user_id, kind, card_id: string, arrival: events.Attention_Card_Arrival) {
+	events.attention_debouncer_note((^events.Attention_Debouncer)(ctx), owner_user_id, kind, card_id, arrival)
+}
+
 attention_card_version :: proc(ctx: rawptr, owner_user_id: string) -> (string, u64) {
 	return events.attention_debouncer_version((^events.Attention_Debouncer)(ctx), owner_user_id)
 }
@@ -1701,4 +1819,45 @@ delivery_messages_read :: proc(ctx:rawptr,uow:^iface.Unit_Of_Work,owner:domain.U
 // Channel text only travels on a live, generation-pinned bridge connection.
 exchange_channel_vault :: proc(ctx: rawptr, generation: int, req: contracts.Bot_Channel_Vault_Request) -> (contracts.Bot_Channel_Vault_Result, bool) {
 	return bridge_runtime_service.exchange_bot_channel_vault((^project_service.Bridge_Runtime_Registry)(ctx), generation, req)
+}
+
+// ── App streams (lib/appstream, docs/app-runs.md) ───────────────────────────
+
+// app_stream_authorize decides an open from a bridge: the run's rules (apps.stream_authorize) under
+// the asking bridge's owner, then the service's bridge must take streams and be connected.
+app_stream_authorize :: proc(ctx: rawptr, origin_bridge, run_id, service: string, generation: i64) -> (string, int, string, string) {
+	graph := (^App_Graph)(ctx)
+	bridge, found, _ := iface.bridge_get_bridge(graph.bridges.repo, origin_bridge)
+	if !found do return "", 0, "", contracts.APP_STREAM_REASON_RUN_NOT_FOUND
+	owner := domain.User_ID(strings.clone(string(bridge.owner_user_id), context.temp_allocator))
+	revoked := bridge.revoked_at != ""
+	domain.bridge_destroy(&bridge)
+	if revoked || owner == "" do return "", 0, "", contracts.APP_STREAM_REASON_RUN_NOT_FOUND
+	target, refusal := apps_service.stream_authorize(&graph.apps, owner, domain.Bridge_ID(origin_bridge), domain.App_Run_ID(run_id), service, generation)
+	if refusal != "" do return "", 0, "", refusal
+	if err := shell_session_svc.app_bridge_check(&graph.shell_session_service, {owner_user_id = owner, bridge_id = target}, streams = true); err.code != .None {
+		if err.cause == shell_session_svc.APP_BRIDGE_NO_STREAMS || err.cause == shell_session_svc.APP_BRIDGE_TOO_OLD do return "", 0, "", contracts.APP_STREAM_REASON_NO_STREAMS
+		return "", 0, "", contracts.APP_STREAM_REASON_UNAVAILABLE
+	}
+	connection := project_service.bridge_runtime_registry_generation(&graph.bridge_runtime_registry, string(target))
+	if connection == 0 do return "", 0, "", contracts.APP_STREAM_REASON_BRIDGE_OFFLINE
+	return string(target), connection, string(owner), ""
+}
+
+app_stream_send_credit :: proc(ctx: rawptr, bridge_id: string, connection: int, text: string) -> bool {
+	graph := (^App_Graph)(ctx)
+	sent, _ := bridge_runtime_service.send_runtime_command_generation(&graph.bridge_runtime_registry, {bridge_id = bridge_id, body_json = text}, connection)
+	return sent
+}
+
+app_stream_send_text :: proc(ctx: rawptr, bridge_id, text: string) -> bool {
+	graph := (^App_Graph)(ctx)
+	sent, _ := project_service.bridge_command_send_runtime(graph.app_stream_sink, {bridge_id = bridge_id, body_json = text})
+	return sent
+}
+
+app_stream_send_binary :: proc(ctx: rawptr, bridge_id: string, frame: []byte) -> bool {
+	graph := (^App_Graph)(ctx)
+	sent, _ := project_service.bridge_command_send_runtime_binary(graph.app_stream_sink, bridge_id, frame)
+	return sent
 }

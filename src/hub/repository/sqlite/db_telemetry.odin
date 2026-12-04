@@ -386,7 +386,7 @@ conn_enter :: proc "contextless" (db: sqlite3) -> (ce: Conn_Enter) {
 			t0 := dbt.now_ns()
 			if sqlite3_mutex_try(ce.mutex) != SQLITE_OK {
 				if observe_lock do dbt.begin_wait(lock)
-				sqlite3_mutex_enter(ce.mutex)
+				sqlite3_mutex_enter_raw(ce.mutex)
 				if observe_lock do dbt.end_wait(lock)
 			}
 			ce.t_start = dbt.now_ns()

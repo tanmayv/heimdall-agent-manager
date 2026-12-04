@@ -167,3 +167,13 @@ invalid empty Raw_Body. `multipart_body_with_boundary` provides deterministic
 encoding for tests and rejects collisions. The returned `Raw_Body.bytes` and
 `Raw_Body.content_type` belong to the supplied allocator; free both after send
 when using a persistent allocator. Input values remain caller-owned.
+
+For a response that cannot wait for buffering, `send_stream(req, consumer,
+userdata)` passes each successful response body chunk to a synchronous callback.
+The slice is borrowed for that callback only. Returning false or setting the
+request's atomic cancellation flag stops the transfer with `.Aborted`.
+Size limits and timeouts still apply. Non-2xx bodies do not reach the callback.
+
+Certificate and hostname verification stay on by default. A request can supply
+an exclusive PEM trust bundle in `tls_ca_pem`, or explicitly disable both
+checks with `tls_skip_verify`. Neither setting changes other requests.

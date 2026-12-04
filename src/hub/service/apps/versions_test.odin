@@ -505,3 +505,50 @@ test_grants_are_relayed_unread :: proc(t: ^testing.T) {
 	views, _ = grant_status(&w.svc, ALICE, prod)
 	testing.expect_value(t, len(views), 0)
 }
+
+// An AI connection (MCP) acts for its owner and is recorded as itself; it runs scripts with plain
+// inputs only, and a refused start names the missing secrets (never a value) in its details.
+@(test)
+test_mcp_actor_plain_scripts_and_missing_secrets :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+	_, prod, _ := granted(t, &w)
+	MCP :: contracts.Auth_Context{kind = .Internal_User, user_id = "alice", mcp_grant_id = "mcpgrant_1"}
+	INTERNAL :: contracts.Auth_Context{kind = .Internal_User, user_id = "alice"}
+	actor, _ := app_actor(INTERNAL)
+	testing.expect(t, actor == {.Internal, "alice"})
+
+	run, _, err := run_script(&w.svc, MCP, {env_id = prod}, "load", `{"title":"hi"}`, plain_only = true)
+	ok(t, err)
+	testing.expect(t, run.started_by == {.Mcp, "mcpgrant_1"} && run.inputs_json == `{"title":"hi"}`)
+	// A secret input named, even as a placeholder, is refused before anything is recorded.
+	runs_before, _ := list_runs(&w.svc, ALICE, prod, 10)
+	_, _, err = run_script(&w.svc, MCP, {env_id = prod}, "load", `{"title":"hi","token":{"secret":true}}`, plain_only = true)
+	testing.expect(t, err.code == .Conflict && err.cause == REASON_INPUTS_NEED_UI, err.cause)
+	runs_after, _ := list_runs(&w.svc, ALICE, prod, 10)
+	testing.expect_value(t, len(runs_after), len(runs_before))
+	// The UI path (not plain_only) still takes it, to be followed by put_run_input.
+	_, _, err = run_script(&w.svc, ALICE, {env_id = prod}, "load", `{"title":"hi","token":{"secret":true}}`)
+	ok(t, err)
+	ended(&w)
+
+	app_run, _, start_err := run_app(&w.svc, MCP, {env_id = prod})
+	ok(t, start_err)
+	testing.expect(t, app_run.started_by == {.Mcp, "mcpgrant_1"})
+	ok(t, stop_app(&w.svc, MCP, prod))
+	stopped, _, _ := get_run(&w.svc, ALICE, app_run.run_id)
+	testing.expect(t, stopped.stopped_by == {.Mcp, "mcpgrant_1"})
+	view, _ := get_app(&w.svc, ALICE, "photos")
+	for e in view.envs do if e.env.env_id == prod {
+		testing.expect(t, e.env.desired_state == .Stopped && e.env.desired_changed_by == {.Mcp, "mcpgrant_1"})
+	}
+	ended(&w)
+
+	// The package now declares secrets that have no value: the names come back, in the details too.
+	if !testing.expect(t, sqlite.exec(&w.conn, `UPDATE app_packages SET package_json=json_set(package_json,'$.processes[0].secrets',json('["API_KEY","DB_URL"]'));`)) do return
+	_, _, err = run_app(&w.svc, MCP, {env_id = prod, version = 1})
+	testing.expect(t, err.code == .Conflict && err.cause == REASON_SECRET_MISSING, err.cause)
+	testing.expect_value(t, err.details_json, `{"secrets":["API_KEY","DB_URL"]}`)
+}

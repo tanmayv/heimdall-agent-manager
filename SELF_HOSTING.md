@@ -704,7 +704,8 @@ the pattern is only ever answered by the app gateway; without an app it is 404. 
    Set `X-Forwarded-For` to the client's address, **replacing** what the client sent, and name the proxy with
    `--forwarded-for-trusted-cidr` (the proxy's address as the hub sees it). App hosts do not use that setting's default: without it the header is
    ignored there, and all visitors share one set of rate limits.
-4. **A tunnel or CDN in front** must accept the wildcard host and its certificate, and must not cache.
+4. **A tunnel or CDN in front** must accept the wildcard host and its certificate, and must not cache. The hub marks app
+   answers `private` ([app-gateway.md](docs/app-gateway.md), Caching), but a cache rule that ignores the origin overrides that.
 
 ```nginx
 server {

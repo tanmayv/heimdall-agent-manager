@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { SPEAKER_MODEL, SPEAKER_MODEL_SHA256 } from './src/ui/services/voice/speakerModelConfig';
 import { fileURLToPath, URL } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -21,9 +23,50 @@ const APP_VERSION = process.env.VITE_APP_VERSION
 const DEV_PROXY_URL = process.env.HEIMDALL_DEV_PROXY_URL || 'http://127.0.0.1:8080';
 const LONG_PROXY_TIMEOUT_MS = 16 * 60 * 1000;
 
+// Silero locates model/WASM/AudioWorklet assets by basename at runtime.
+const speakerAsset = SPEAKER_MODEL + '.onnx';
+const voiceAssets = {
+  'silero_vad_v5.onnx': '@ricky0123/vad-web',
+  [speakerAsset]: null,
+  'CAMPLUS-LICENSE.txt': null,
+  'vad.worklet.bundle.min.js': '@ricky0123/vad-web',
+  'ort-wasm-simd-threaded.mjs': 'onnxruntime-web',
+  'ort-wasm-simd-threaded.wasm': 'onnxruntime-web',
+};
+function assetBytes(name, pkg) {
+  const path = pkg ? './node_modules/' + pkg + '/dist/' : './assets/voice/';
+  const bytes = readFileSync(new URL(path + name, import.meta.url));
+  if (name === speakerAsset && createHash('sha256').update(bytes).digest('hex') !== SPEAKER_MODEL_SHA256) {
+    throw new Error('CAM++ ONNX asset checksum mismatch');
+  }
+  return bytes;
+}
+function localVoiceAssets() {
+  return {
+    name: 'local-voice-assets',
+    configureServer(server) {
+      server.middlewares.use('/voice-assets', (request, response, next) => {
+        const name = (request.url || '').slice(1).split('?')[0];
+        if (!Object.hasOwn(voiceAssets, name)) return next();
+        response.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' :
+          /\.m?js$/.test(name) ? 'text/javascript' : 'application/octet-stream');
+        response.end(assetBytes(name, voiceAssets[name]));
+      });
+    },
+    generateBundle() {
+      for (const [name, pkg] of Object.entries(voiceAssets)) {
+        this.emitFile({ type: 'asset', fileName: 'voice-assets/' + name, source: assetBytes(name, pkg) });
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), localVoiceAssets()],
   base: './',
+  // Discovered only when the speaker worker starts. Prebundle it in dev so
+  // Vite doesn't reload the settings page during the first enrollment.
+  optimizeDeps: { include: ['onnxruntime-web/wasm'] },
   define: {
     'import.meta.env.VITE_APP_VERSION': JSON.stringify(APP_VERSION),
   },
@@ -44,6 +87,8 @@ export default defineConfig({
     ],
   },
   build: {
+    // AudioWorklet loads a same-origin JavaScript module, not an inlined data URL.
+    assetsInlineLimit: file => /\/(?:voice-test-capture|echoCapture)\.js$/.test(file) ? false : undefined,
     rollupOptions: {
       output: {
         // React and Redux change far less often than the app, so a separate chunk

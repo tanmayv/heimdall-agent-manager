@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { Button, ButtonLink, IconButton, Link, StatusDot, StatusPill, Text } from '@ui';
-import { useFetchHomeTaskChainsQuery, useFetchTaskChainDetailQuery, type ChainListItem } from '../../api/endpoints/tasks';
-import { useGetHomeFleetQuery } from '../../api/endpoints/home';
-import { chainConversationRoute, coordinatorFromChainDetail } from '../../utils/chainConversation';
+import { ButtonLink, IconButton, Link, StatusDot, StatusPill, Text } from '@ui';
+import { useFetchHomeTaskChainsQuery, type ChainListItem } from '../../api/endpoints/tasks';
+import { chainConversationRoute } from '../../utils/chainConversation';
 import { buildRouteHash } from '../../utils/appLocation';
+import { DeliveryCounts, DeliveryFilter } from '../workDelivery/DeliveryStatus';
 import { VaultText } from '../vault/VaultText';
-import { activeWidgetChains, chainProgress, chainWidgetPage, type ChainProgress, type WidgetResource } from './widgetData';
+import { activeWidgetChains, chainWidgetPage, type ChainProgress, type WidgetResource } from './widgetData';
 import { Legend, WidgetHeading, WidgetState } from './WidgetShared';
 
 export function ChainProgressBar({ counts }: { counts: ChainProgress }) {
@@ -22,46 +22,44 @@ function updatedLabel(value: string) {
   return `${Math.floor(minutes / 1440)}d ago`;
 }
 function TaskChainCard({ chain }: { chain: ChainListItem }) {
-  // Only the visible page mounts these shared subscriptions. Task WS events patch
-  // this same detail cache; chain changes invalidate it through existing tags.
-  const detail = useFetchTaskChainDetailQuery({ chainId: chain.chainId });
-  const record = detail.currentData?.chain;
-  const unavailable = detail.isError || (detail.isSuccess && (!detail.currentData?.hasCompleteSnapshot || record?.chainId !== chain.chainId));
-  const counts = record && !unavailable ? chainProgress(record.tasks) : null;
+  const counts: ChainProgress = {
+    total: chain.taskCount,
+    done: chain.taskCountsByState?.done ?? chain.completedTaskCount,
+    review: chain.taskCountsByState?.in_review ?? 0,
+    progress: chain.taskCountsByState?.in_progress ?? 0,
+  };
   const review = chain.hasUserValidation;
-  const coordinatorId = record ? coordinatorFromChainDetail(record) : chain.coordinatorAgentInstanceId;
-  const coordinator = record?.members?.find((member: { agentInstanceId: string }) => member.agentInstanceId === coordinatorId);
-  const bridges = useGetHomeFleetQuery(undefined, { skip: !coordinator?.bridgeId || Boolean(coordinator?.bridgeLabel) });
-  const bridge = coordinator?.bridgeLabel || bridges.currentData?.find((item) => item.id === coordinator?.bridgeId)?.label;
-  const chainHref = buildRouteHash(`/chains/${encodeURIComponent(chain.chainId)}`, '');
-  // A failed lookup is not evidence of an absent coordinator. Keep the chain
-  // conversation destination until a successful detail proves there is none.
-  const href = record && !unavailable && !coordinatorId ? chainHref : buildRouteHash(chainConversationRoute(chain.chainId), '');
+  const href = chain.coordinatorAgentInstanceId
+    ? buildRouteHash(chainConversationRoute(chain.chainId), '')
+    : buildRouteHash(`/chains/${encodeURIComponent(chain.chainId)}`, '');
   return <article className="home-chain-card">
     <div className="home-row home-chain-title-row"><Link href={href} tone="muted" variant="standalone" className="home-chain-title" data-debug-id={`home-chain-open-${chain.chainId}`}><Text role="title"><VaultText value={chain.title} fallback="Task chain" /></Text></Link>
       <StatusPill tone={review ? 'warning' : 'info'}><StatusDot size="sm" tone={review ? 'warning' : 'info'} label={review ? 'Needs review' : 'Running'} />{review ? 'Needs review' : 'Running'}</StatusPill><Text role="caption" tone="muted">{updatedLabel(chain.updatedAt)}</Text>
     </div>
-    <div className="home-chain-meta"><Text role="body-sm" tone="muted"><VaultText value={chain.projectName} fallback="No project" /></Text>{coordinator?.displayName && <Text role="code-sm" tone="muted"><VaultText value={coordinator.displayName} fallback="Coordinator" />{bridge && <>@<VaultText value={bridge} fallback="Bridge" /></>}</Text>}</div>
-    {counts ? <div className="home-chain-progress-row"><ChainProgressBar counts={counts} /><Text role="caption" tone="muted">{counts.done} of {counts.total} tickets done</Text></div>
-      : <div role="status"><Text role="caption" tone="muted">{unavailable ? 'Ticket progress and coordinator unavailable' : 'Loading ticket progress…'}</Text>{unavailable && <>
-        <Button variant="ghost" size="sm" disabled={detail.isFetching} data-debug-id={`home-chain-retry-${chain.chainId}`} onClick={() => { void detail.refetch(); }}>Retry</Button>
-        <Link href={chainHref} data-debug-id={`home-chain-details-${chain.chainId}`}>Chain details</Link>
-      </>}</div>}
+    <div className="home-chain-meta"><Text role="body-sm" tone="muted"><VaultText value={chain.projectName} fallback="No project" /></Text>{chain.coordinatorName && <Text role="code-sm" tone="muted"><VaultText value={chain.coordinatorName} fallback="Coordinator" /></Text>}</div>
+    <div className="home-chain-progress-row"><ChainProgressBar counts={counts} /><Text role="caption" tone="muted">{counts.done} of {counts.total} tickets done</Text></div>
+    <div className="mt-1"><DeliveryCounts rollup={chain.deliveryRollup} /></div>
   </article>;
 }
 export function TaskChainsWidget({ resource: supplied, onRetry }: { resource?: WidgetResource<ChainListItem[]>; onRetry?: () => void } = {}) {
   const [pageIndex, setPageIndex] = useState(0);
+  const [pendingOnly, setPendingOnly] = useState(false);
   const query = useFetchHomeTaskChainsQuery(undefined, { skip: Boolean(supplied) });
   const resource: WidgetResource<ChainListItem[]> = supplied || (query.isError ? { status: 'error', message: 'Unable to load task chains' } : query.currentData ? { status: 'ready', data: query.currentData.chains } : { status: 'loading' });
-  const chains = resource.status === 'ready' ? activeWidgetChains(resource.data) : [];
+  const active = resource.status === 'ready' ? activeWidgetChains(resource.data) : [];
+  const chains = pendingOnly ? active.filter((chain) => (chain.deliveryRollup?.pending_tasks ?? 0) > 0) : active;
   const total = chains.length;
   const page = chainWidgetPage(chains, pageIndex);
   // Clamp during render so a shrinking snapshot never mounts an empty/stale page.
   if (resource.status === 'ready' && page.index !== pageIndex) setPageIndex(page.index);
   return <section data-debug-id="home-widget-chains" className="home-chains" aria-labelledby="home-chains-title">
     <WidgetHeading id="home-chains-title" title="Task chains"><Text role="body-sm" tone="muted">{total ? `${total} active` : 'None running'}</Text><Link variant="standalone" href="#/chains" data-debug-id="home-chains-all">All chains</Link></WidgetHeading>
+    {resource.status === 'ready' && <div className="mb-2">
+      <DeliveryFilter checked={pendingOnly} onChange={(checked) => { setPendingOnly(checked); setPageIndex(0); }} />
+    </div>}
     <div className="home-card">
       {resource.status !== 'ready' ? <WidgetState status={resource.status} name="Task chains" message={resource.status === 'error' ? resource.message : undefined} onRetry={onRetry || (() => { void query.refetch(); })} />
+        : pendingOnly && !chains.length ? <div className="home-widget-state"><Text role="body-sm" tone="muted">No chains with pending work</Text></div>
         : !chains.length ? <div className="home-widget-state"><Text role="body-sm" tone="muted">No active task chains</Text><Text role="body-sm" tone="muted">Nothing is running right now. Start a conversation and its chain will show up here.</Text><ButtonLink href="#/new" variant="secondary" data-debug-id="home-chains-new-conversation">New conversation</ButtonLink></div>
         : <>{page.rows.map((chain) => <TaskChainCard key={chain.chainId} chain={chain} />)}
           <footer className="home-widget-footer"><Legend items={[{ label: 'Done', tone: 'success' }, { label: 'In review', tone: 'warning' }, { label: 'In progress', tone: 'info' }]} />{total > 3 && <div className="home-chain-pagination"><Text role="caption" tone="muted" aria-live="polite">{page.start === page.end ? page.start : `${page.start}–${page.end}`} of {total}</Text>

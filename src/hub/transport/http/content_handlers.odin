@@ -1,8 +1,12 @@
 package http
 
 import "core:fmt"
+import "core:encoding/json"
 import "core:strconv"
 import "core:strings"
+import "core:time"
+import voice_calls "odin_test:hub/service/voice"
+import "core:sync"
 import internal_b64 "core:encoding/base64"
 
 import contracts "odin_test:contracts"
@@ -11,10 +15,13 @@ import domain "odin_test:hub/domain"
 import auth_service "odin_test:hub/service/auth"
 import agent_service "odin_test:hub/service/agent"
 import content_service "odin_test:hub/service/content"
+import bots_service "odin_test:hub/service/bots"
 import events "odin_test:hub/service/events"
 import jsonx "odin_test:lib/jsonx"
+import vault "odin_test:lib/vault"
 
-Content_Handlers :: struct { auth: ^auth_service.Auth_Service, agents: ^agent_service.Agent_Service, content: ^content_service.Content_Service, event_bus: ^events.User_Event_Bus, agent_writes: ^iface.Agent_Write_Repository, write_policy: Conversation_Write_Policy }
+Content_Handlers :: struct {
+    voice_calls: ^Voice_Handlers, voice_notes: ^bots_service.Bots_Service, auth: ^auth_service.Auth_Service, agents: ^agent_service.Agent_Service, content: ^content_service.Content_Service, event_bus: ^events.User_Event_Bus, agent_writes: ^iface.Agent_Write_Repository, write_policy: Conversation_Write_Policy }
 
 list_memories_handler :: proc(ctx:rawptr, req:Request)->Response{
 	h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth(h.auth,req); if !ok do return resp
@@ -204,21 +211,66 @@ send_chat_message_handler :: proc(ctx: rawptr, req: Request) -> Response {
     auth, ok, refusal := require_auth(h.auth, req)
     if !ok do return refusal
     cid := path_part(req.path, 4)
+    metadata, valid_metadata := user_message_metadata(req.body)
+    if !valid_metadata do return respond_error(domain.domain_error(.Validation_Failed, "invalid chat message metadata"), req.request_id)
+    live_transcript := metadata != "" && json_object_string(metadata, "voice", "source") == "call"
+    // Browser call transcripts carry an ephemeral focus claim separate from
+    // durable voice metadata. Check and deliver under the transfer fence so
+    // an HTTP request already in flight cannot land on the retired holder.
+    if raw := json_object_raw(req.body, "call_focus"); raw != "" {
+        claim: contracts.Voice_Call_Claim
+        if _, valid := voice_body_with_limit(Request{body = raw}, &claim, 1024, "session_id", "device_id", "epoch");
+            h.voice_calls == nil || !valid || !voice_call_claim_valid(claim) {
+            return respond_error(domain.domain_error(.Validation_Failed, "invalid voice call focus"), req.request_id)
+        }
+        lock := voice_focus_lock(h.voice_calls, auth.user_id)
+        sync.mutex_lock(lock)
+        defer sync.mutex_unlock(lock)
+        current, found := voice_calls.call_current(&h.voice_calls.live.calls, auth.user_id, time.now())
+        if !found || current.conversation_id != cid || current.epoch != claim.epoch ||
+            !voice_calls.call_matches_device(current, claim.session_id, claim.device_id, claim.epoch) || current.socket == 0 {
+            return respond_error(domain.domain_error(.Conflict, "voice call focus changed"), req.request_id)
+        }
+        // Agent handoffs never launch a recipient, including a transcript
+        // that races with the recipient stopping after attachment.
+        if current.previous_agent_id != "" {
+            inst, live, _ := agent_service.get_instance(h.agents, auth, current.agent_instance_id)
+            defer if live do domain.agent_instance_destroy(&inst)
+            if !live || !voice_transfer_ready(h.voice_calls, inst) {
+                return respond_error(domain.domain_error(.Conflict, "the call recipient is no longer ready"), req.request_id)
+            }
+        }
+        return send_chat_message(h, req, auth, cid, metadata, allow_wake = current.previous_agent_id == "")
+    }
+    if live_transcript {
+        return respond_error(domain.domain_error(.Conflict, "live call transcripts require a current voice call focus; reconnect the call"), req.request_id)
+    }
+    return send_chat_message(h, req, auth, cid, metadata)
+}
+
+send_chat_message :: proc(h: ^Content_Handlers, req: Request, auth: contracts.Auth_Context, cid, metadata: string, allow_wake := true) -> Response {
     policy, err := conversation_write_state(h, auth, cid)
     if err.code != .None do return respond_error(err, req.request_id)
     input := message_input(req.body)
+    input.metadata_json = metadata
     m: domain.Chat_Message
     delivery: content_service.Message_Delivery
+    ok: bool
     created := true
     if policy.generation > 0 {
         m, delivery, created, err = send_generation_message(h, auth, cid, input, req.body)
     } else {
-        if restarted, start_err := restart_stopped_conversation_instance(h, auth, cid, .User_Message); !restarted do return respond_error(start_err, req.request_id)
+        if allow_wake {
+            if restarted, start_err := restart_stopped_conversation_instance(h, auth, cid, .User_Message); !restarted do return respond_error(start_err, req.request_id)
+        }
         m, delivery, ok, err = content_service.send_message_delivered(h.content, auth, cid, input)
         if !ok do return respond_error(err, req.request_id)
     }
     if err.code != .None do return respond_error(err, req.request_id)
-    if created do publish_user_message_created(h, auth, cid, m)
+    if created {
+        publish_user_message_created(h, auth, cid, m)
+        if h.voice_calls != nil && metadata != "" do voice_calls.call_count_message(&h.voice_calls.live.calls, auth.user_id, cid, time.now())
+    }
     b := strings.builder_make(allocator=context.temp_allocator)
     write_message_json(&b, m, h.content)
     write_message_delivery_json(&b, delivery)
@@ -486,6 +538,51 @@ memory_update_input :: proc(body: string) -> (content_service.Memory_Update_Inpu
 }
 chat_input :: proc(body:string)->content_service.Chat_Input{ return content_service.Chat_Input{agent_id=json_string(body,"agent_id"),agent_instance_id=json_string(body,"agent_instance_id"),chain_id=json_string(body,"chain_id"),project_id=domain.Project_ID(json_string(body,"project_id")),title=json_string(body,"title"),initial_body=json_object_string(body,"initial_message","body"),artifact_ids_json=json_array_raw(body,"artifact_ids"),bridge_id=json_string(body,"bridge_id"),provider=json_string(body,"provider"),provider_profile=json_string(body,"provider_profile"),model=json_string(body,"model")} }
 message_input :: proc(body:string)->content_service.Message_Input{ return content_service.Message_Input{body=json_string(body,"body"),artifact_ids_json=json_array_raw(body,"artifact_ids"),action_card_id=jsonx.extract_string(body,"action_card_id",top_level_only=true,allocator=context.temp_allocator)} }
+
+// Keep server-authored markers (e.g. action_card_outcome and reply_origin)
+// out of browser writes. Voice routing fields are structural, like artifact
+// IDs. Playback text is supplied already vaulted, just like the body.
+user_message_metadata :: proc(body: string) -> (string, bool) {
+    parsed, err := json.parse_string(body, parse_integers = true, allocator = context.temp_allocator)
+    obj, ok := parsed.(json.Object)
+    if err != nil || !ok do return "", false
+    raw, present := obj["metadata"]
+    if !present do return "", true
+    metadata, object := raw.(json.Object)
+    if !object do return "", true // legacy clients' non-voice fields are ignored
+    voice_value, has_voice := metadata["voice"]
+    if !has_voice do return "", true
+    voice, voice_object := voice_value.(json.Object)
+    if !voice_object do return "", false
+    source, _ := voice["source"].(json.String)
+    if !contracts.chat_voice_input_source(string(source)) do return "", false
+    for name, value in voice {
+        switch name {
+        case "source":
+        case "utterance_id", "interrupted_reply_id", "channel", "language":
+            str, is_str := value.(json.String)
+            if !is_str || len(str) > 128 do return "", false
+        case "duration_s":
+            if _, integer := value.(json.Integer); !integer {
+                if _, number := value.(json.Float); !number do return "", false
+            }
+        case "heard_until":
+            #partial switch v in value {
+            case json.String:
+                if len(v) > domain.vault_armored_max_bytes(contracts.VOICE_HEARD_TEXT_MAX_BYTES) do return "", false
+                _, _, sealed, seal_result := vault.envelope_parse(string(v), context.temp_allocator)
+                defer delete(sealed, context.temp_allocator)
+                if seal_result != .Ok || len(sealed) - vault.HEADER_BYTES > contracts.VOICE_HEARD_TEXT_MAX_BYTES do return "", false
+            case json.Integer:
+                if v < 0 || v > contracts.ACP_ASSISTANT_MAX_BYTES do return "", false
+            case: return "", false
+            }
+        case: return "", false
+        }
+    }
+    encoded, merr := json.marshal(struct{voice:json.Object}{voice}, allocator = context.temp_allocator)
+    return string(encoded), merr == nil
+}
 pane_capture_input :: proc(body:string)->content_service.Pane_Capture_Input{ return content_service.Pane_Capture_Input{width=json_body_int(body,"width",80),settle_ms=json_body_int(body,"settle_ms",3000),line_limit=json_body_int(body,"line_limit",120)} }
 artifact_input :: proc(body:string)->content_service.Artifact_Input{
 	content := json_string(body,"content")

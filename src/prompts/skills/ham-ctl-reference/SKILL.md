@@ -1,6 +1,6 @@
 ---
 name: ham-ctl-reference
-description: Authoritative reference for exact ham-ctl syntax, for every agent — flags, positional ids and valid values for bridge, agents, task-chain (create, propose, publish, directory, fleet, token-usage, graph/scope/complete), task (authoring and control), lease, review, workflow, issue, automations, webhooks, extension and context. Load when you need a flag or valid value you do not remember. Chat, shell, events, claims, memory, artifact and action-card detail is owned by other skills (pointer table inside).
+description: Authoritative reference for exact ham-ctl syntax, for every agent — flags, positional ids and valid values for bridge, agents, task-chain (create, propose, publish, directory, fleet, token-usage, graph/scope/complete), task (authoring and control), lease, review, workflow, issue, automations, webhooks, extension, context and voice transfer. Load when you need a flag or valid value you do not remember. Chat, shell, events, claims, memory, artifact and action-card detail is owned by other skills (pointer table inside).
 ---
 
 # ham-ctl command reference
@@ -16,7 +16,7 @@ Conventions:
 - Each command prints a single JSON response line.
 - `./bin/ham-ctl <group> --help` is the built-in reference of any group; `./bin/ham-ctl --help` lists all groups.
 
-Groups: `bridge`, `agents`, `task-chain`, `task`, `workflow`, `lease`, `review`, `issue`, `chat`, `memory`, `artifact`, `shell`, `events`, `automations`, `extension`, `context`, `start-success`.
+Groups: `bridge`, `agents`, `task-chain`, `task`, `workflow`, `lease`, `review`, `issue`, `chat`, `memory`, `artifact`, `shell`, `events`, `automations`, `extension`, `context`, `voice`, `start-success`.
 
 Groups documented elsewhere (the owner holds every verb, flag and valid value; do not look here):
 
@@ -24,6 +24,7 @@ Groups documented elsewhere (the owner holds every verb, flag and valid value; d
 | --- | --- |
 | `chat read`/`send`, `set-title` | `heimdall-ctl-communication` "## 2. Read", "## 3. Send" |
 | `chat send --questions-file`, delivered answers | `heimdall-ctl-communication` "## 4. Asking questions" |
+| `voice transfer <instance-id\|name> --summary <text>`, `voice transfer --back --summary <text>` | `heimdall-ctl-communication` "## Live voice calls: transfer" |
 | `start-success` | `heimdall-ctl-communication` "## 1. Startup" |
 | `shell` run, serve, start, list, log, capture, signal, restart, set-port, kill | `shell-sessions` "## Commands", "## Other verbs" |
 | `/proxy/<session_id>/` from this host | `shell-sessions` "## Calling a server session from this host" |
@@ -124,7 +125,9 @@ access never substitutes for a verdict. Unpublish is unsupported.
 - `task-chain propose --file <proposal.json> [--auto-approve] [--chain <id>]` — create a chain
   proposal (`kind: "task"|"workflow_run"`, `rationale`, `alternative`, `tasks` array or `workflow` + `inputs`) and its draft
   tasks in a single transaction (coordinator only). With `--auto-approve`, validates briefs and
-  publishes (or runs the proposed workflow) immediately.
+  publishes (or runs the proposed workflow) immediately. Each proposal task's `id` is a chain-local key
+  usable in `depends_on`. Keys matching existing keys or task IDs conflict within the chain. On approval (including auto-approval),
+  `task_ids_by_key` maps keys to Hub-generated `task_` IDs for subsequent task commands.
 - `task-chain decide <chain-id> --decision approve|reject [--reason <text>]` — approve or reject
   a pending chain proposal (publishes all tasks or starts the proposed workflow atomically on `approve`).
 - `task-chain publish <chain-id>` — any authenticated agent of the owner may validate all task briefs and publish the chain (`422 brief_incomplete` lists missing fields per task; a task without an assignee is reported as `assignee_required`). `decide` and `publish` need the chain id (positional or `--chain`).
@@ -247,6 +250,7 @@ Procedure, decisions and dead ends, checks and reviewing are owned by `worker-ta
 - `lease next` · `lease heartbeat [--note <text>] [--lease <id>] [--acknowledge-requirements-revision <n>]` (on `409 lease_lost` stop at once, touch nothing)
 - `lease submit --summary <s> [handoff flags] [--output-file <json>] [--artifacts-file <json>] [--artifacts <json>] [--plan-file <md>] [ask flags] [--link <label=ref>]… [--shot <artifact-id>]… [--lease <id>] [--requirements-revision <n>]` — validates `output` against the brief's output contract (`task_list.v1`, `findings.v1`). Requires an ask (`--headline` and `--gist`) when the user must approve. `--plan-file` seals nonempty UTF-8 Markdown (at most 64 KiB) in the versioned attempt plan; resubmit to change it.
 - `lease handoff --summary <s> [handoff flags] [--lease <id>]` — stop without finishing; the task returns to `ready` and the next holder gets your handoff · `lease switch <task_id> --summary <s> [handoff flags]` — hand off the current task (attempt not counted) and take `<task_id>` (must be `ready`) in one step
+- `lease withdraw <task-id> --reason <text>` — the submitting instance may recall its in-review attempt before any verdict. The old submission and reason remain in history. Returns an active claim and a fresh `TASK.md` for a non-counting replacement attempt on the same task. Resubmit with `lease submit`. Required reviewers and user approval still apply. Reviewers of the replacement must use `--requirements-revision`, `--expected-attempt` and `--expected-head` from the new submission.
 - Handoff flags: `--decision <text>` and `--dead-end <text>` (repeatable), `--next-steps <text>`, or `--handoff-file <json>` (`{"decisions":[…],"dead_ends":[…],"next_steps":"…"}`), not both.
 - `lease block --waiting-on <kind> --reason <text> [--ref <id>] [--summary <s>] [ask flags] [--free-text] [--lease <id>]` — kinds include `coordinator`, `user`, `task`, or an external system. User blocks require an ask with options unless `--free-text` is explicit. `--plan-file`, `--link`, and `--shot` are submit-only.
 - Ask flags: `--headline <text>` (90 characters), `--gist <line>` (1–3 lines, 120 characters each), repeatable `--option <id=label>` (up to 4, labels up to 40 characters) or `--option '<JSON object with id, label and optional hint>'` (hint up to 80 characters), and `--recommended <option-id>`. Submit accepts up to three labeled links (`artifact://<id>`, `task:<id>`, or `chat:<id>`) and three screenshot artifact IDs. No Hub IDs or commit hashes in display text. `--body-file <md>` (submit and block) adds an optional Markdown body: up to 800 characters, plus at most one closed top-level `mermaid` block of up to 1,000 characters with its fence lines; `--headline` and `--gist` stay required. Use Markdown in the body when it makes the decision easier: a short list, a small table, or one small Mermaid diagram for a flow or a before/after. Leave it out when the headline and gist are enough. Never repeat the gist; long detail goes in the plan or a linked artifact.

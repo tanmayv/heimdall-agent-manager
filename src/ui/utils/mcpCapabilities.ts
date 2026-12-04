@@ -8,7 +8,20 @@ export const MCP_CAPABILITIES = [
   ['mcp:issues:read', 'Read issues'], ['mcp:issues:write', 'Manage issues'],
   ['mcp:artifacts:read', 'Read artifacts'], ['mcp:artifacts:write', 'Manage artifacts'],
   ['mcp:chains:message', 'Send messages as you to chain coordinators and wake them on your machines'],
+  // Append-only, as in vault.CONTROL_SCOPE_CAPABILITIES: the order is signed into consent.
+  ['mcp:apps:read', 'Read apps and scripts: status, runs and which secrets are set (never their values)'],
+  ['mcp:apps:write', 'Create and configure apps, start and stop them, and run scripts with plain inputs'],
 ] as const;
+
+/**
+ * Readable labels for a granted scope, in scope order. Never throws: unknown
+ * or legacy scope tokens are shown raw, and a missing scope yields no labels.
+ */
+export function mcpScopeLabels(scope: unknown): string[] {
+  if (typeof scope !== 'string') return [];
+  const tokens = [...new Set(scope.split(/\s+/).filter(Boolean))];
+  return tokens.map((token) => token === MCP_BASE_SCOPE ? 'Read chains' : MCP_CAPABILITIES.find(([value]) => value === token)?.[1] ?? token);
+}
 
 /** Fixed order and unique known scopes match the signed native representation. */
 export function validMcpScopes(scope: unknown): scope is string {
