@@ -23,8 +23,8 @@ function errMsg(e: any, fallback: string): string {
   return str(e.message || data?.error?.message || (typeof data?.error === 'string' ? data.error : '') || data?.message || e.error) || fallback;
 }
 
-type TemplateForm = { name: string; description: string; persona: string; instructions: string };
-const EMPTY: TemplateForm = { name: '', description: '', persona: '', instructions: '' };
+type TemplateForm = { name: string; description: string; persona: string; instructions: string; memoryBudgetBytes: string };
+const EMPTY: TemplateForm = { name: '', description: '', persona: '', instructions: '', memoryBudgetBytes: '' };
 
 export default function TemplatesPanel() {
   const templatesQuery = useListAgentTemplatesQuery();
@@ -44,7 +44,7 @@ export default function TemplatesPanel() {
 
   function beginCreate() { setForm(EMPTY); setEditingId('new'); }
   function beginEdit(t: any) {
-    setForm({ name: str(t.name), description: str(t.description), persona: str(t.persona), instructions: str(t.instructions) });
+    setForm({ name: str(t.name), description: str(t.description), persona: str(t.persona), instructions: str(t.instructions), memoryBudgetBytes: t.memory_budget_bytes ? String(t.memory_budget_bytes) : '' });
     setEditingId(str(t.template_id || t.templateId || t.id));
   }
   function cancel() { setEditingId(''); setForm(EMPTY); }
@@ -52,11 +52,16 @@ export default function TemplatesPanel() {
   async function save() {
     setError('');
     if (!form.name.trim()) { setError('Name is required.'); return; }
+    const memoryBudgetBytes = Number(form.memoryBudgetBytes);
+    if (!Number.isSafeInteger(memoryBudgetBytes) || (memoryBudgetBytes !== 0 && memoryBudgetBytes < 21)) {
+      setError('Enter a whole number of at least 21, or leave blank for the default memory budget.');
+      return;
+    }
     try {
       if (editingId === 'new') {
-        await createTemplate({ name: form.name.trim(), description: form.description.trim(), persona: form.persona, instructions: form.instructions }).unwrap();
+        await createTemplate({ name: form.name.trim(), description: form.description.trim(), persona: form.persona, instructions: form.instructions, memory_budget_bytes: memoryBudgetBytes }).unwrap();
       } else {
-        await updateTemplate({ templateId: editingId, name: form.name.trim(), description: form.description.trim(), persona: form.persona, instructions: form.instructions }).unwrap();
+        await updateTemplate({ templateId: editingId, name: form.name.trim(), description: form.description.trim(), persona: form.persona, instructions: form.instructions, memory_budget_bytes: memoryBudgetBytes }).unwrap();
       }
       cancel();
     } catch (e: any) {
@@ -144,6 +149,9 @@ function TemplateEditor({ form, setForm, onSave, onCancel, saving, error, title 
         </FormField>
         <FormField label="Description">
           <Input data-debug-id="settings-template-description-input" value={form.description} onChange={(value) => set({ description: value })} width="full" placeholder="Short summary shown in the picker" />
+        </FormField>
+        <FormField label="Memory budget (bytes)" hint="Blank uses 12,000 bytes. Agents can override this value.">
+          <Input type="number" min={0} data-debug-id="settings-template-memory-budget" value={form.memoryBudgetBytes} onChange={(value) => set({ memoryBudgetBytes: value })} aria-label="Memory budget (bytes)" width="full" />
         </FormField>
         <FormField label="Persona">
           <Textarea data-debug-id="settings-template-persona-input" value={form.persona} onChange={(v) => set({ persona: v })} rows={3} width="full" placeholder="Who the agent is (identity/voice)." />

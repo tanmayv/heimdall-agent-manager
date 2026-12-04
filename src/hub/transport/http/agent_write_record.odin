@@ -57,7 +57,7 @@ AGENT_WRITE_MEMORY_FIELDS :: []string {
 	"bridge_ids",
 	"template_ids",
 }
-AGENT_WRITE_AGENT_FIELDS :: []string{"name", "slug", "template_id", "instructions", "permission_mode"}
+AGENT_WRITE_AGENT_FIELDS :: []string{"name", "slug", "template_id", "instructions", "permission_mode", "memory_budget_bytes"}
 
 agent_write_memory_update_fields :: proc(input: content_service.Memory_Update_Input) -> []string {
 	fields := make([dynamic]string, 0, 10, context.temp_allocator)

@@ -101,6 +101,7 @@ interface FormState {
   instructions: string;
   templateId: string;
   requireApprovals: boolean;
+  memoryBudgetBytes: string;
 }
 
 const EMPTY_FORM: FormState = {
@@ -109,6 +110,7 @@ const EMPTY_FORM: FormState = {
   instructions: '',
   templateId: '',
   requireApprovals: false,
+  memoryBudgetBytes: "",
 };
 
 function formFromRecord(record: AgentRecord): FormState {
@@ -118,6 +120,7 @@ function formFromRecord(record: AgentRecord): FormState {
     instructions: record.instructions,
     templateId: record.templateId,
     requireApprovals: record.permissionMode === 'ask',
+    memoryBudgetBytes: record.memoryBudgetBytes ? String(record.memoryBudgetBytes) : '',
   };
 }
 
@@ -185,6 +188,10 @@ export default function AgentFormPage({ agentId }: { agentId?: string } = {}) {
     e.preventDefault();
     const errors: Partial<Record<AgentFormField, string>> = {};
     if (!form.name.trim()) errors.name = 'Name is required.';
+    const memoryBudgetBytes = Number(form.memoryBudgetBytes);
+    if (!Number.isSafeInteger(memoryBudgetBytes) || (memoryBudgetBytes !== 0 && memoryBudgetBytes < 21)) {
+      errors.memoryBudgetBytes = 'Enter a whole number of at least 21, or leave blank to inherit.';
+    }
     if (Object.keys(errors).length) {
       setFieldErrors(errors);
       return;
@@ -200,6 +207,7 @@ export default function AgentFormPage({ agentId }: { agentId?: string } = {}) {
           templateId: form.templateId || undefined,
           instructions: form.instructions,
           permissionMode: form.requireApprovals ? 'ask' : 'yolo',
+          memoryBudgetBytes,
         }).unwrap();
         navigateTo(agentViewHref(agentId!));
       } else {
@@ -209,6 +217,7 @@ export default function AgentFormPage({ agentId }: { agentId?: string } = {}) {
           templateId: form.templateId || undefined,
           instructions: form.instructions,
           permissionMode: form.requireApprovals ? 'ask' : 'yolo',
+          memoryBudgetBytes,
         }).unwrap();
         const newId = String(result?.agent_id || result?.agentId || result?.agent?.agent_id || '');
         navigateTo(newId ? agentViewHref(newId) : agentListHref(listState));
@@ -343,6 +352,9 @@ export default function AgentFormPage({ agentId }: { agentId?: string } = {}) {
                 </Select>
               </FormField>
             ) : null}
+            <FormField label="Memory budget (bytes)" hint="Blank inherits the template budget, or 12,000 bytes if the template has no override." error={fieldErrors.memoryBudgetBytes}>
+              <Input type="number" min={0} value={form.memoryBudgetBytes} onChange={(next) => setField('memoryBudgetBytes', next)} aria-label="Memory budget (bytes)" data-debug-id="agent-form-memory-budget" />
+            </FormField>
           </div>
         </Panel>
 

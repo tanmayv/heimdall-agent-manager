@@ -216,6 +216,7 @@ TEMPLATE_EMPTY_ID :: "tmpl_empty"
 TEMPLATE_CURATOR_ID :: "tmpl_curator"
 
 Template :: struct {
+	memory_budget_bytes: int, // 0 uses the Bridge default
 	template_id: string,
 	owner_user_id: User_ID,
 	is_system: bool,

@@ -164,7 +164,7 @@ test_recall_feed_migration_backfills_existing_rows_once :: proc(t: ^testing.T) {
 	impl: Taskchain_Repo_SQLite
 	repo := new_taskchain_repository(&impl, &conn)
 	for _ in 0..<2 {
-		if !testing.expect(t, exec(&conn, MIGRATION_318_RECALL_SEARCH_FEED)) do return
+		if !testing.expect(t, exec(&conn, MIGRATION_320_RECALL_SEARCH_FEED)) do return
 		page, err := iface.taskchain_recall_feed_page(&repo, "recall_a", 0, 10)
 		if !testing.expect(t, err.code == .None && len(page.documents) == 4) do return
 		seen: map[string]bool

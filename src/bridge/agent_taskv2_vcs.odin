@@ -22,6 +22,8 @@ package main
 //      repo, included so a repo-initialised run dir still works).
 
 import "core:fmt"
+import "core:encoding/json"
+import domain "odin_test:hub/domain"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -108,7 +110,7 @@ bridge_taskv2_write_file_change :: proc(b: ^strings.Builder, path, status: strin
 
 // bridge_taskv2_vcs_object_json builds the `vcs` params object for submit /
 // handoff from already-computed pieces. Pure; `files_json` is spliced raw.
-bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: string, workdir := "", branch := "", clone_path := "") -> string {
+bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: string, workdir := "", branch := "", clone_path := "", submitted_commits := "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"kind\":\"git\",\"head\":\"")
 	bridge_local_write_json_string(&b, head)
@@ -126,10 +128,43 @@ bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: str
 		bridge_local_write_json_string(&b,clone_path)
 		strings.write_byte(&b,'"')
 	}
+	if submitted_commits != "" {
+		strings.write_string(&b, ",\"submitted_commits\":")
+		strings.write_string(&b, submitted_commits)
+	}
 	strings.write_string(&b, ",\"files\":")
 	strings.write_string(&b, files_json if strings.trim_space(files_json) != "" else "[]")
 	strings.write_byte(&b, '}')
 	return strings.to_string(b)
+}
+
+// Only the recorded base contributes to delivery evidence. Use the already
+// captured OID, not HEAD (the workspace may move during submit enrichment).
+bridge_taskv2_submitted_commits :: proc(g: WD_Git, repo, base, head: string) -> (result: domain.Work_Submitted_Commits) {
+	result.commits = []string{}
+	if !wd_sha(base) {
+		result.state = "missing_base"
+		return
+	}
+	result.base_sha, result.state = base, "unavailable"
+	if !wd_sha(head) do return
+	shallow, status := wd_git_call(g, repo, {"rev-parse", "--is-shallow-repository"})
+	if status != 0 || strings.trim_space(shallow) != "false" do return
+	max_count := fmt.tprintf("--max-count=%d", domain.WORK_SUBMITTED_COMMITS_LIMIT + 1)
+	range := fmt.tprintf("%s..%s", base, head)
+	out, rc := wd_git_call(g, repo, {"--no-replace-objects", "rev-list", max_count, range, "--"})
+	if rc != 0 || len(out) >= BRIDGE_PROCESS_OUTPUT_LIMIT do return
+	items := make([dynamic]string, context.temp_allocator)
+	for sha in strings.split_lines_iterator(&out) {
+		if !wd_sha(sha) do return
+		append(&items, sha)
+	}
+	if len(items) > domain.WORK_SUBMITTED_COMMITS_LIMIT {
+		result.state = "limit"
+		return
+	}
+	result.state, result.commits = "complete", items[:]
+	return
 }
 
 // bridge_taskv2_params_inject prepends `"key":<raw_json>` to a params object.
@@ -263,7 +298,19 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 		if placed := jsonx.extract_string(params,"placement_workdir","",true,context.temp_allocator); placed != "" {
 			if canonical, found := bridge_os_real_path(placed); found && canonical == repo do checkpoint_path = placed
 		}
-		obj := bridge_taskv2_vcs_object_json(head, dirty, files, checkpoint_path, branch, clone_path)
+		submitted: string
+		if method == "agent.lease.submit" && branch != "" {
+			// Only the placed or explicitly registered checkout can carry
+			// new delivery evidence. Leave legacy review enrichment intact.
+			placed := jsonx.extract_string(params,"placement_workdir","",true,context.temp_allocator)
+			if (placed != "" && checkpoint_path == placed) || clone_path != "" {
+				recorded := taskv2_checkpoint_base(repo,branch)
+				if recorded == "" && clone_path != "" do recorded = reg_base
+				evidence := bridge_taskv2_submitted_commits(WD_Git{run=wd_git_exact_process},repo,recorded,head)
+				if body, err := json.marshal(evidence,allocator=context.temp_allocator); err == nil do submitted = string(body)
+			}
+		}
+		obj := bridge_taskv2_vcs_object_json(head, dirty, files, checkpoint_path, branch, clone_path, submitted)
 		defer delete(obj)
 		return bridge_taskv2_params_inject(params, "vcs", obj)
 	}
