@@ -470,7 +470,7 @@ test_wd_chain_lists_keep_task_keys_and_delivery_on_read_pool :: proc(t: ^testing
 	if !testing.expect(t, opened) do return
 	migrated, migration_err := run_migrations(&f.main)
 	if !testing.expect(t, migrated, migration_err.message) do return
-	if !testing.expect(t, exec(&f.main, `
+	seeded := exec(&f.main, `
 		PRAGMA journal_mode=WAL;
 		INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at)
 		VALUES('wd_chain','owner','Work delivery','','');
@@ -479,12 +479,15 @@ test_wd_chain_lists_keep_task_keys_and_delivery_on_read_pool :: proc(t: ^testing
 		      ('task_untracked','I2','wd_chain','owner','Untracked','published','done','2','');
 		INSERT INTO task_work_state(task_id,owner_user_id,chain_id,bucket)
 		VALUES('task_pending','owner','wd_chain',4);
-	`)) do return
+	`)
+	if !testing.expect(t, seeded) do return
 	if !testing.expect(t, sqlite_read_pool_open(&f.pool, &f.main, 1)) do return
 
 	writer_trace: WD_Trace
 	wd_trace(f.main.db, 1, wd_test_trace, &writer_trace)
 	defer wd_trace(f.main.db, 0, nil, nil)
+	// Request-scoped task rows and their strings live in the request arena.
+	context.allocator = context.temp_allocator
 	impl: Taskchain_Repo_SQLite
 	repo := new_taskchain_repository(&impl, &f.main)
 	rows, err := repo.list_tasks_by_chain(repo.ctx, "wd_chain", "owner")
@@ -533,7 +536,8 @@ test_wd_upgrade_backfills_chain_group_attributes_and_preserves_directories :: pr
 	if !testing.expect(t,ok) do return
 	migrated,err=run_migrations(&f.conn)
 	if !testing.expect(t,migrated,err.message) do return
-	for name in []string{"308_work_delivery.sql", "309_work_delivery_inventory.sql", "310_work_delivery_lease.sql", "311_work_delivery_actions.sql"} {
+	wd_migrations := [?]string{"308_work_delivery.sql", "309_work_delivery_inventory.sql", "310_work_delivery_lease.sql", "311_work_delivery_actions.sql"}
+	for name in wd_migrations {
 		testing.expectf(t, migration_applied(&f.conn, name), "migration %s was not applied", name)
 	}
 	testing.expect_value(t,wd_scalar(&f,"SELECT work_live_agents FROM task_chains WHERE chain_id='old_chain' AND work_project_id='old_project'"),i64(1))
