@@ -138,19 +138,14 @@ wd_action_merge :: proc(g: WD_Git, root, path, head, parent, ref: string, expect
 	worktree, parent_head, checked_out := wd_action_worktree(g,root,parent)
 	if checked_out {
 		if parent_head!=old do return "parent_changed"
-		return wd_action_merge_checkout(g,worktree,head)
+		return wd_action_merge_checked_out(g,worktree,ref,old,head)
 	}
 	// Reserve the unchecked parent through Git's normal worktree rules. Never
 	// update its branch ref behind a checkout that may have appeared since the
 	// inventory read.
-	temp, temp_err := os.temp_directory(context.temp_allocator)
-	if temp_err!=nil do return "parent_unavailable"
-	slot, slot_err := os.make_directory_temp(temp,"ham-wd-merge-*",context.temp_allocator)
-	if slot_err!=nil do return "parent_unavailable"
+	slot, checkout, made := wd_action_temp_checkout(g,path,parent,false)
+	if !made do return "parent_unavailable"
 	defer _=os.remove(slot) // never recursively delete a worktree
-	checkout, path_err := filepath.join({slot,"parent"},context.temp_allocator)
-	if path_err!=nil do return "parent_unavailable"
-	if _, code := wd_git_call(g,path,{"worktree","add","--checkout","--",checkout,parent},30*time.Second); code!=0 do return "parent_unavailable"
 	result: string
 	actual, status := wd_git_call(g,checkout,{"symbolic-ref","--quiet","HEAD"})
 	tip, valid := wd_action_tip(g,checkout,"HEAD")
@@ -163,9 +158,56 @@ wd_action_merge :: proc(g: WD_Git, root, path, head, parent, ref: string, expect
 	return result
 }
 
-wd_action_merge_checkout :: proc(g: WD_Git, worktree, head: string) -> string {
+// Git's ort strategy can overwrite ignored paths during a three-way merge
+// despite --no-overwrite-ignore. Merge in a fresh detached checkout, then
+// install the result with Git's guarded fast-forward path. This also protects
+// files that appear after the initial cleanliness check.
+wd_action_merge_checked_out :: proc(g: WD_Git, worktree, ref, old, head: string) -> string {
 	if !wd_action_clean(g,worktree) do return "parent_not_clean"
-	if _, code := wd_git_call(g,worktree,{"-c","rerere.enabled=false","merge","--ff","--no-squash","--commit","--no-edit","--no-autostash","--no-gpg-sign","--no-overwrite-ignore","--",head},30*time.Second); code==0 do return ""
+	_, ff := wd_git_call(g,worktree,{"merge-base","--is-ancestor",old,head})
+	if ff!=0 && ff!=1 do return "merge_failed"
+	result := head
+	if ff==1 {
+		_, contained := wd_git_call(g,worktree,{"merge-base","--is-ancestor",head,old})
+		if contained==0 do return ""
+		if contained!=1 do return "merge_failed"
+		slot, checkout, made := wd_action_temp_checkout(g,worktree,old,true)
+		if !made do return "parent_unavailable"
+		defer _=os.remove(slot)
+		merged := wd_action_merge_checkout(g,checkout,head)
+		observed, valid := wd_action_tip(g,checkout,"HEAD")
+		if _, code := wd_git_call(g,worktree,{"worktree","remove","--",checkout}); code!=0 do return "parent_cleanup_failed"
+		if merged!="" do return merged
+		if !valid do return "merge_failed"
+		result=observed
+	}
+	actual, code := wd_git_call(g,worktree,{"symbolic-ref","--quiet","HEAD"})
+	tip, valid := wd_action_tip(g,worktree,"HEAD")
+	if code!=0 || strings.trim_space(actual)!=ref || !valid || tip!=old do return "parent_changed"
+	return wd_action_merge_checkout(g,worktree,result,fast_forward_only=true)
+}
+
+wd_action_temp_checkout :: proc(g: WD_Git, repo, start: string, detached: bool) -> (slot, checkout: string, ok: bool) {
+	temp, temp_err := os.temp_directory(context.temp_allocator)
+	if temp_err!=nil do return
+	slot_err: os.Error
+	slot, slot_err = os.make_directory_temp(temp,"ham-wd-merge-*",context.temp_allocator)
+	if slot_err!=nil do return
+	defer if !ok do _=os.remove(slot)
+	checkout_path, path_err := filepath.join({slot,"parent"},context.temp_allocator)
+	if path_err!=nil do return
+	checkout=checkout_path
+	args := []string{"worktree","add","--checkout","--",checkout,start}
+	if detached do args={"worktree","add","--detach","--checkout","--",checkout,start}
+	_, code := wd_git_call(g,repo,args,30*time.Second)
+	ok=code==0
+	return
+}
+
+wd_action_merge_checkout :: proc(g: WD_Git, worktree, head: string, fast_forward_only := false) -> string {
+	if !wd_action_clean(g,worktree) do return "parent_not_clean"
+	ff := "--ff-only" if fast_forward_only else "--ff"
+	if _, code := wd_git_call(g,worktree,{"-c","rerere.enabled=false","merge",ff,"--no-squash","--commit","--no-edit","--no-autostash","--no-gpg-sign","--no-overwrite-ignore","--",head},30*time.Second); code==0 do return ""
 	if _, code := wd_git_call(g,worktree,{"rev-parse","--verify","--quiet","MERGE_HEAD"}); code==0 {
 		conflicts, diff_code := wd_git_call(g,worktree,{"diff","--name-only","--diff-filter=U","-z","--"})
 		if _, abort_code := wd_git_call(g,worktree,{"merge","--abort"}); abort_code!=0 do return "merge_abort_failed"
