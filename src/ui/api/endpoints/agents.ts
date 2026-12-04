@@ -191,7 +191,7 @@ export const agentsApi = heimdallApi.injectEndpoints({
       providesTags: [{ type: 'AgentTemplate' as const, id: 'LIST' }],
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    createAgentTemplate: build.mutation<any, { name: string; description?: string; persona?: string; instructions?: string }>({
+    createAgentTemplate: build.mutation<any, { name: string; description?: string; persona?: string; instructions?: string; memory_budget_bytes?: number }>({
       queryFn: async (payload) => {
         try {
           const data = await cookieMutation('/templates', 'POST', payload);
@@ -203,7 +203,7 @@ export const agentsApi = heimdallApi.injectEndpoints({
       invalidatesTags: [{ type: 'AgentTemplate' as const, id: 'LIST' }],
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    updateAgentTemplate: build.mutation<any, { templateId: string; name?: string; description?: string; persona?: string; instructions?: string }>({
+    updateAgentTemplate: build.mutation<any, { templateId: string; name?: string; description?: string; persona?: string; instructions?: string; memory_budget_bytes?: number }>({
       queryFn: async ({ templateId, ...payload }) => {
         try {
           const data = await cookieMutation(`/templates/${encodeURIComponent(templateId)}`, 'PATCH', payload);
@@ -244,8 +244,8 @@ export const agentsApi = heimdallApi.injectEndpoints({
       keepUnusedDataFor: 600,
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    updateAgentIdentity: build.mutation<any, { agentId: string; name?: string; slug?: string; templateId?: string; instructions?: string; permissionMode?: AgentPermissionMode }>({
-      queryFn: async ({ agentId, name, slug, templateId, instructions, permissionMode }) => {
+    updateAgentIdentity: build.mutation<any, { agentId: string; name?: string; slug?: string; templateId?: string; instructions?: string; permissionMode?: AgentPermissionMode; memoryBudgetBytes?: number }>({
+      queryFn: async ({ agentId, name, slug, templateId, instructions, permissionMode, memoryBudgetBytes }) => {
         try {
           // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
           const payload: any = {};
@@ -260,6 +260,7 @@ export const agentsApi = heimdallApi.injectEndpoints({
           if (instructions !== undefined) payload.instructions = instructions;
           // Omitted keeps the stored mode (the hub treats an empty value as "no change").
           if (permissionMode !== undefined) payload.permission_mode = permissionMode;
+          if (memoryBudgetBytes !== undefined) payload.memory_budget_bytes = memoryBudgetBytes;
           const data = await cookieMutation(`/agents/${encodeURIComponent(agentId)}`, 'PATCH', payload);
           return { data };
         } catch (error: any) {
@@ -428,7 +429,7 @@ export const agentsApi = heimdallApi.injectEndpoints({
       },
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    createAgent: build.mutation<any, { name: string; slug?: string; templateId?: string; instructions?: string; favorite?: boolean; permissionMode?: AgentPermissionMode }>({
+    createAgent: build.mutation<any, { name: string; slug?: string; templateId?: string; instructions?: string; favorite?: boolean; permissionMode?: AgentPermissionMode; memoryBudgetBytes?: number }>({
       queryFn: async (arg) => {
         try {
           // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
@@ -440,6 +441,7 @@ export const agentsApi = heimdallApi.injectEndpoints({
             template_id: arg.templateId || '',
             instructions: arg.instructions || '',
             ...(arg.permissionMode ? { permission_mode: arg.permissionMode } : {}),
+            ...(arg.memoryBudgetBytes !== undefined ? { memory_budget_bytes: arg.memoryBudgetBytes } : {}),
           };
           const data = await cookieMutation('/agents', 'POST', payload);
           return { data };
@@ -893,6 +895,7 @@ export type AgentRecord = {
   /** `active` | `archived` */
   state: string;
   permissionMode: AgentPermissionMode;
+  memoryBudgetBytes: number;
   supportedBridgeCount: number;
   activeInstanceCount: number;
   updatedAt: string;
@@ -915,6 +918,7 @@ export function normalizeAgent(raw: any): AgentRecord {
     instructions: String(src.instructions || ''),
     state: String(src.state || 'active'),
     permissionMode: normalizePermissionMode(src.permission_mode ?? src.permissionMode),
+    memoryBudgetBytes: Number(src.memory_budget_bytes ?? src.memoryBudgetBytes ?? 0),
     supportedBridgeCount: Number(src.supported_bridge_count ?? src.supportedBridgeCount ?? 0),
     activeInstanceCount: Number(src.active_instance_count ?? src.activeInstanceCount ?? 0),
     updatedAt: String(src.updated_at || src.updatedAt || ''),

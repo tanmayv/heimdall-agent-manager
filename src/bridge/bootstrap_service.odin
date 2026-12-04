@@ -547,7 +547,7 @@ bridge_bootstrap_collect_manifest_hashes :: proc(manifest_json: string) -> [dyna
 		file_objs := bridge_provider_json_top_level_objects(files_array)
 		defer bridge_bootstrap_free_object_slice(file_objs)
 		for f_obj in file_objs {
-			h_direct := bridge_provider_json_extract_string(f_obj, "hash", "")
+			h_direct := bridge_bootstrap_memory_hash(f_obj)
 			if h_direct != "" { append(&out, h_direct) } else { delete(h_direct) }
 			if ass_arr, got := bridge_provider_json_extract_array(f_obj, "assembly"); got {
 				ass_objs := bridge_provider_json_top_level_objects(ass_arr)
@@ -907,7 +907,7 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 					delete(rel_path)
 					rel_path = strings.clone("MEMORY.md")
 				}
-				h := bridge_provider_json_extract_string(f_obj, "hash", "")
+				h := bridge_bootstrap_memory_hash(f_obj)
 				content, found := bootstrap_cache_get(cache, h)
 				delete(h)
 				if !found {
@@ -916,7 +916,13 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 					bridge_bootstrap_free_file_set(files)
 					return nil, Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "memory blob missing from cache"}
 				}
-				content = bridge_bootstrap_decrypt_owned(content)
+				content, found = bridge_bootstrap_memory_content(f_obj, content)
+				if !found {
+					delete(kind)
+					delete(rel_path)
+					bridge_bootstrap_free_file_set(files)
+					return nil, Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "invalid memory entries blob"}
+				}
 				append(&files, Bridge_Bootstrap_File{file_id = strings.clone(rel_path), relative_path = rel_path, kind = "MEMORY_MD", content = content, mode = 0o644})
 			}
 			delete(kind)
@@ -1184,7 +1190,7 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 	for f_obj in file_objs {
 		kind := bridge_provider_json_extract_string(f_obj, "kind", "")
 		if kind == "MEMORY_MD" {
-			h := bridge_provider_json_extract_string(f_obj, "hash", "")
+			h := bridge_bootstrap_memory_hash(f_obj)
 			if h != "" {
 				append(&needed_hashes, h)
 				if cache != nil && !bootstrap_cache_has(cache, h) {
@@ -1321,7 +1327,7 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 				delete(rel_path)
 				rel_path = strings.clone("MEMORY.md")
 			}
-			h := bridge_provider_json_extract_string(f_obj, "hash", "")
+			h := bridge_bootstrap_memory_hash(f_obj)
 			content := ""
 			if cache != nil {
 				got, found := bootstrap_cache_get(cache, h)
@@ -1331,7 +1337,13 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 					delete(h)
 					return false
 				}
-				content = bridge_bootstrap_decrypt_owned(got)
+				content, found = bridge_bootstrap_memory_content(f_obj, got)
+				if !found {
+					delete(kind)
+					delete(rel_path)
+					delete(h)
+					return false
+				}
 			}
 			delete(h)
 			append(&files, Bridge_Bootstrap_File{file_id = strings.clone(rel_path), relative_path = rel_path, kind = "MEMORY_MD", content = content, mode = 0o644})

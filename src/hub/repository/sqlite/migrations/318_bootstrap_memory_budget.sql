@@ -1,0 +1,4 @@
+BEGIN;
+ALTER TABLE agents ADD COLUMN memory_budget_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE templates ADD COLUMN memory_budget_bytes INTEGER NOT NULL DEFAULT 0;
+COMMIT;

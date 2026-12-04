@@ -156,6 +156,8 @@ instance_runtime_is_terminal :: proc(runtime_status: string) -> bool {
 }
 
 Create_Agent_Input :: struct {
+	memory_budget_bytes: int,
+	has_memory_budget_bytes: bool,
 	name: string,
 	slug: string,
 	template_id: string,
@@ -233,7 +235,8 @@ create_agent :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, inpu
 	permission_mode := strings.trim_space(input.permission_mode)
 	if permission_mode == "" do permission_mode = domain.AGENT_PERMISSION_MODE_YOLO
 	if !domain.agent_permission_mode_valid(permission_mode) do return domain.Agent{}, false, domain.domain_error(.Validation_Failed, "permission_mode must be 'yolo' or 'ask'")
-	agent := domain.Agent{agent_id = platform.generate_id(service.ids, "agt_"), owner_user_id = owner, name = input.name, slug = slug, template_id = template_id, instructions = input.instructions, state = .Active, created_at = now, updated_at = now, permission_mode = domain.agent_permission_mode_normalize(permission_mode)}
+	if !contracts.bootstrap_memory_budget_valid(input.memory_budget_bytes) do return {}, false, domain.domain_error(.Validation_Failed, "memory_budget_bytes must be 0 or at least 21")
+	agent := domain.Agent{memory_budget_bytes = input.memory_budget_bytes, agent_id = platform.generate_id(service.ids, "agt_"), owner_user_id = owner, name = input.name, slug = slug, template_id = template_id, instructions = input.instructions, state = .Active, created_at = now, updated_at = now, permission_mode = domain.agent_permission_mode_normalize(permission_mode)}
 	return iface.agent_save(service.agents, agent)
 }
 
@@ -262,6 +265,10 @@ update_agent :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, agen
 		agent.template_id = template_id
 	}
 	if input.instructions != "" do agent.instructions = input.instructions
+	if input.has_memory_budget_bytes {
+		if !contracts.bootstrap_memory_budget_valid(input.memory_budget_bytes) do return {}, false, domain.domain_error(.Validation_Failed, "memory_budget_bytes must be 0 or at least 21")
+		agent.memory_budget_bytes = input.memory_budget_bytes
+	}
 	if permission_mode := strings.trim_space(input.permission_mode); permission_mode != "" {
 		if !domain.agent_permission_mode_valid(permission_mode) do return domain.Agent{}, false, domain.domain_error(.Validation_Failed, "permission_mode must be 'yolo' or 'ask'")
 		agent.permission_mode = domain.agent_permission_mode_normalize(permission_mode)
@@ -2185,62 +2192,6 @@ bootstrap_append_identity_variables :: proc(vars: ^[dynamic]Bootstrap_Variable, 
 	add(vars, "agent_instructions", agent_instructions)
 }
 
-// bootstrap_build_memory_markdown_instance builds the MEMORY.md content for
-// instance-keyed launches. Only fact and habit memories are inlined;
-// skill memories are delivered as SKILL.md files. Option A: if no applicable
-// memories exist, emits a clean empty-fallback notice.
-bootstrap_build_memory_markdown_instance :: proc(service: ^Agent_Service, owner: domain.User_ID, inst: domain.Agent_Instance) -> string {
-	b := strings.builder_make()
-	if service == nil || service.content == nil {
-		strings.write_string(&b, "# Applicable Memories\n\nNo specific memories recorded for this agent.\n")
-		return strings.to_string(b)
-	}
-	memories, err := iface.content_list_memories(service.content, owner)
-	if err.code != .None {
-		strings.write_string(&b, "# Applicable Memories\n\nNo specific memories recorded for this agent.\n")
-		return strings.to_string(b)
-	}
-	written := 0
-	for m in memories {
-		if !bootstrap_memory_applies(m, service, owner, inst) do continue
-		if m.type != .Fact && m.type != .Habit do continue
-		if written == 0 do strings.write_string(&b, "# Applicable Memories")
-		fmt.sbprintf(&b, "\n\n### %s\nType: %s\n\n%s", m.title, domain.memory_type_string(m.type), m.body)
-		written += 1
-	}
-	if written == 0 {
-		strings.write_string(&b, "# Applicable Memories\n\nNo specific memories recorded for this agent.\n")
-	}
-	return strings.to_string(b)
-}
-
-// bootstrap_build_memory_markdown_agent is the agent-keyed variant used by
-// render_agent_manifest. Same filtering rules as the instance variant.
-bootstrap_build_memory_markdown_agent :: proc(service: ^Agent_Service, owner: domain.User_ID, agent: domain.Agent, project_id: domain.Project_ID, bridge_id: string) -> string {
-	b := strings.builder_make()
-	if service == nil || service.content == nil {
-		strings.write_string(&b, "# Applicable Memories\n\nNo specific memories recorded for this agent.\n")
-		return strings.to_string(b)
-	}
-	memories, err := iface.content_list_memories(service.content, owner)
-	if err.code != .None {
-		strings.write_string(&b, "# Applicable Memories\n\nNo specific memories recorded for this agent.\n")
-		return strings.to_string(b)
-	}
-	written := 0
-	for m in memories {
-		if !bootstrap_memory_applies_agent(m, agent, owner, project_id, bridge_id) do continue
-		if m.type != .Fact && m.type != .Habit do continue
-		if written == 0 do strings.write_string(&b, "# Applicable Memories")
-		fmt.sbprintf(&b, "\n\n### %s\nType: %s\n\n%s", m.title, domain.memory_type_string(m.type), m.body)
-		written += 1
-	}
-	if written == 0 {
-		strings.write_string(&b, "# Applicable Memories\n\nNo specific memories recorded for this agent.\n")
-	}
-	return strings.to_string(b)
-}
-
 // Skill_Manifest_Item is one skill entry in the manifest skills[] array: the
 // slug (name) plus the content-addressed hash the bridge fetches + caches.
 Skill_Manifest_Item :: struct {
@@ -2463,10 +2414,9 @@ bootstrap_manifest_json_for_bridge :: proc(service: ^Agent_Service, owner: domai
 		instance_role = "reviewer"
 	}
 
-	memories_md := bootstrap_build_memory_markdown_instance(service, owner, inst)
-	defer delete(memories_md)
-	mem_hash := bootstrap_fragment_hash(memories_md)
-	hub_fragment_cache_put(mem_hash, memories_md)
+	mem_hash, mem_entries_hash := bootstrap_memory_blob_hashes(service, owner, agent, inst.project_id, inst.bridge_id, &inst)
+	defer delete(mem_hash)
+	defer delete(mem_entries_hash)
 
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"protocol\":2,\"instance\":{\"agent_instance_id\":\"")
@@ -2505,6 +2455,7 @@ bootstrap_manifest_json_for_bridge :: proc(service: ^Agent_Service, owner: domai
 	write_service_json_string(&b, header_inline)
 	strings.write_string(&b, "\"}]},{\"kind\":\"MEMORY_MD\",\"relative_path\":\"MEMORY.md\",\"hash\":\"")
 	write_service_json_string(&b, mem_hash)
+	bootstrap_write_memory_entries_hash(&b, mem_entries_hash)
 	strings.write_string(&b, "\"}]")
 
 	// BT-2/BT-2a: single-template blob + all DB-derived variables (project_* + identity).
@@ -2757,10 +2708,9 @@ render_agent_manifest :: proc(service: ^Agent_Service, owner: domain.User_ID, ag
 	variables := bootstrap_build_project_variables(project_name, project_path, project_repo, project_vcs, project_desc)
 	defer delete(variables)
 	bootstrap_append_identity_variables(&variables, template_persona, template_instructions, agent.instructions)
-	agent_memories_md := bootstrap_build_memory_markdown_agent(service, owner, agent, domain.Project_ID(project_id), bridge_id)
-	defer delete(agent_memories_md)
-	agent_mem_hash := bootstrap_fragment_hash(agent_memories_md)
-	hub_fragment_cache_put(agent_mem_hash, agent_memories_md)
+	agent_mem_hash, agent_mem_entries_hash := bootstrap_memory_blob_hashes(service, owner, agent, domain.Project_ID(project_id), bridge_id)
+	defer delete(agent_mem_hash)
+	defer delete(agent_mem_entries_hash)
 
 	// bootstrap_version = sha256(concat of input hashes) in a stable order. BT-6:
 	// the per-fragment sections are gone; the version now folds each skill
@@ -2773,6 +2723,7 @@ render_agent_manifest :: proc(service: ^Agent_Service, owner: domain.User_ID, ag
 		strings.write_string(&vb, item.hash); strings.write_byte(&vb, '\n')
 	}
 	strings.write_string(&vb, "template="); strings.write_string(&vb, template_hash); strings.write_byte(&vb, '\n')
+	strings.write_string(&vb, "memory_entries="); strings.write_string(&vb, agent_mem_entries_hash); strings.write_byte(&vb, '\n')
 	strings.write_string(&vb, "memory_md="); strings.write_string(&vb, agent_mem_hash); strings.write_byte(&vb, '\n')
 	for v in variables {
 		strings.write_string(&vb, v.name); strings.write_byte(&vb, '=')
@@ -2789,6 +2740,7 @@ render_agent_manifest :: proc(service: ^Agent_Service, owner: domain.User_ID, ag
 	strings.write_string(&b, "\",\"project_id\":\""); write_service_json_string(&b, project_id)
 	strings.write_string(&b, "\",\"files\":[{\"kind\":\"AGENTS_MD\",\"relative_path\":\"AGENTS.md\",\"assembly\":[]},{\"kind\":\"MEMORY_MD\",\"relative_path\":\"MEMORY.md\",\"hash\":\"")
 	write_service_json_string(&b, agent_mem_hash)
+	bootstrap_write_memory_entries_hash(&b, agent_mem_entries_hash)
 	strings.write_string(&b, "\"}]")
 
 	bootstrap_write_template_and_variables_json(&b, template_hash, variables[:])

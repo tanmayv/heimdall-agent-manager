@@ -1,0 +1,113 @@
+package main
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:slice"
+import "core:strings"
+import contracts "odin_test:contracts"
+
+BOOTSTRAP_MEMORY_HEADER :: "# Applicable Memories"
+BOOTSTRAP_MEMORY_EMPTY :: "# Applicable Memories\n\nNo specific memories recorded for this agent.\n"
+BOOTSTRAP_MEMORY_OVERFLOW_BYTES :: 2_000
+
+bridge_bootstrap_memory_hash :: proc(file_obj: string) -> string {
+	h := bridge_provider_json_extract_string(file_obj, "entries_hash", "")
+	if h != "" do return h
+	delete(h)
+	return bridge_provider_json_extract_string(file_obj, "hash", "")
+}
+
+bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string) -> (string, bool) {
+	h := bridge_provider_json_extract_string(file_obj, "entries_hash", "")
+	defer delete(h)
+	if h == "" do return bridge_bootstrap_decrypt_owned(owned_blob), true
+	defer delete(owned_blob)
+	blob: contracts.Bootstrap_Memory_Blob
+	if json.unmarshal_string(owned_blob, &blob, allocator = context.temp_allocator) != nil do return "", false
+	for &entry in blob.entries {
+		entry.title = bridge_bootstrap_decrypt_owned(strings.clone(entry.title))
+		entry.body = bridge_bootstrap_decrypt_owned(strings.clone(entry.body))
+	}
+	defer {
+		for entry in blob.entries {
+			delete(entry.title)
+			delete(entry.body)
+		}
+	}
+	return bridge_bootstrap_render_memory(blob), true
+}
+
+bridge_bootstrap_memory_budget :: proc(agent, template: int) -> int {
+	if agent >= contracts.BOOTSTRAP_MEMORY_MIN_BYTES do return agent
+	if template >= contracts.BOOTSTRAP_MEMORY_MIN_BYTES do return template
+	return contracts.BOOTSTRAP_MEMORY_DEFAULT_BYTES
+}
+
+bridge_bootstrap_memory_scope :: proc(e: contracts.Bootstrap_Memory_Entry) -> int {
+	if e.agent do return 4
+	if e.project do return 3
+	if e.template do return 2
+	if e.bridge do return 1
+	return 0
+}
+
+bridge_bootstrap_render_memory :: proc(blob: contracts.Bootstrap_Memory_Blob) -> string {
+	budget := bridge_bootstrap_memory_budget(blob.agent_budget_bytes, blob.template_budget_bytes)
+	if len(blob.entries) == 0 do return strings.clone(BOOTSTRAP_MEMORY_EMPTY if budget >= len(BOOTSTRAP_MEMORY_EMPTY) else BOOTSTRAP_MEMORY_HEADER)
+	slice.sort_by(blob.entries, proc(a, b: contracts.Bootstrap_Memory_Entry) -> bool {
+		if a.habit != b.habit do return a.habit
+		a_scope, b_scope := bridge_bootstrap_memory_scope(a), bridge_bootstrap_memory_scope(b)
+		if a_scope != b_scope do return a_scope > b_scope
+		if a.created_at != b.created_at do return a.created_at > b.created_at
+		return a.id < b.id
+	})
+	b := strings.builder_make()
+	strings.write_string(&b, BOOTSTRAP_MEMORY_HEADER)
+	omitted := make([dynamic]contracts.Bootstrap_Memory_Entry, context.temp_allocator)
+	defer delete(omitted)
+	for e in blob.entries {
+		type_name := "habit" if e.habit else "fact"
+		overhead := len("\n\n### \nType: \n\n") + len(type_name)
+		if overhead + len(e.title) + len(e.body) > budget - len(strings.to_string(b)) {
+			append(&omitted, e)
+			continue
+		}
+		fmt.sbprintf(&b, "\n\n### %s\nType: %s\n\n%s", e.title, type_name, e.body)
+	}
+	if len(omitted) > 0 {
+		strings.write_string(&b, "\n\n")
+		bridge_bootstrap_memory_overflow(&b, omitted[:], blob.agent_id)
+	}
+	return strings.to_string(b)
+}
+
+// Reserve the fallback suffix before appending entries, so even UTF-8 titles
+// cannot overrun the line cap. Normalize newlines to keep a single physical line.
+bridge_bootstrap_memory_overflow :: proc(b: ^strings.Builder, omitted: []contracts.Bootstrap_Memory_Entry, agent_id: string) {
+	start := len(strings.to_string(b^))
+	strings.write_string(b, "Omitted memories (use ham-ctl memory show <id>): ")
+	shown := 0
+	for e in omitted {
+		title := strings.builder_make(context.temp_allocator)
+		chars := 0
+		for r in e.title {
+			strings.write_rune(&title, ' ' if r == '\n' || r == '\r' || r == '\t' else r)
+			chars += 1
+			if chars == 80 do break
+		}
+		item := fmt.tprintf("%s (%s)", strings.to_string(title), e.id)
+		strings.builder_destroy(&title)
+		sep := ", " if shown > 0 else ""
+		remaining := len(omitted) - shown - 1
+		tail := ""
+		if remaining > 0 do tail = fmt.tprintf("; +%d more: ham-ctl memory list --agent-ids %s", remaining, agent_id)
+		if len(strings.to_string(b^)) - start + len(sep) + len(item) + len(tail) > BOOTSTRAP_MEMORY_OVERFLOW_BYTES do break
+		strings.write_string(b, sep)
+		strings.write_string(b, item)
+		shown += 1
+	}
+	if shown < len(omitted) {
+		if shown > 0 do strings.write_string(b, "; ")
+		fmt.sbprintf(b, "+%d more: ham-ctl memory list --agent-ids %s", len(omitted) - shown, agent_id)
+	}
+}
