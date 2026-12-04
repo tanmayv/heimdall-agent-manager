@@ -997,6 +997,8 @@ task_chain_search_documents_handler :: proc(ctx: rawptr, req: Request) -> Respon
 		defer delete(project_by_chain)
 		for item in items do project_by_chain[item.chain_id] = item.project_id
 		for chain in chains {
+			description, err := task_chain_search_description(h, auth_ctx, chain)
+			if err.code != .None do return respond_error(err, req.request_id)
 			append(&documents, Task_Chain_Search_Document_Wire{
 				revision = snapshot_revision,
 				operation = "upsert",
@@ -1005,7 +1007,7 @@ task_chain_search_documents_handler :: proc(ctx: rawptr, req: Request) -> Respon
 				status = chain_status_http(chain.status),
 				updated_at = chain.updated_at,
 				title = chain.title,
-				description = chain.description,
+				description = description,
 			})
 		}
 		wire := Task_Chain_Search_Feed_Wire{snapshot_revision = snapshot_revision, next_revision = snapshot_revision, has_more = false, documents = documents[:]}
@@ -1050,7 +1052,9 @@ task_chain_search_documents_handler :: proc(ctx: rawptr, req: Request) -> Respon
 			doc.status = chain_status_http(chain.status)
 			doc.updated_at = chain.updated_at
 			doc.title = chain.title
-			doc.description = chain.description
+			description, err := task_chain_search_description(h, auth_ctx, chain)
+			if err.code != .None do return respond_error(err, req.request_id)
+			doc.description = description
 		}
 		append(&documents, doc)
 	}
@@ -1062,6 +1066,13 @@ task_chain_search_documents_handler :: proc(ctx: rawptr, req: Request) -> Respon
 	}
 	data, _ := json.marshal(wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	return respond_success(string(data), req.request_id, auth_ctx_server_time(req))
+}
+
+task_chain_search_description :: proc(h: ^Taskchain_Handlers, auth: contracts.Auth_Context, chain: domain.Task_Chain) -> (string, domain.Domain_Error) {
+	if chain.status == .Completed || chain.status == .Archived {
+		if digest, err := taskchain_service.recall_completion_digest(h.taskchains, auth, string(chain.chain_id)); digest != "" || err.code != .None do return digest, err
+	}
+	return chain.description, {}
 }
 
 TASK_CHAINS_GROUP_PREVIEW_CAP :: 5

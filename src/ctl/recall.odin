@@ -23,6 +23,7 @@ ctl_recall_request :: proc(tokens, args: []string) -> (contracts.Agent_Recall_Re
 		if !strings.has_prefix(flag, "--") do continue
 		switch flag {
 		case "--agent-mode": continue
+		case "--include-archived": out.include_archived = true; continue
 		case "--agent-token", "--bridge-endpoint":
 			i += 1
 			continue
@@ -62,7 +63,7 @@ ctl_agentmode_recall :: proc(endpoint, token: string, tokens, args: []string) {
 }
 
 print_recall_help :: proc() {
-	fmt.println("ham-ctl recall <query> [--token-budget N] [--limit N] [--scope csv]")
+	fmt.println("ham-ctl recall <query> [--token-budget N] [--limit N] [--scope csv] [--include-archived]")
 	fmt.println("  Search this Bridge's unlocked index and return a ranked JSON bundle with citations and warnings.")
 	fmt.println("  Filter with --project-ids, --chain-ids or --task-ids (CSV).")
 	fmt.println("  Boost nearby hits with --near-project-id, --near-chain-id or --near-task-id.")

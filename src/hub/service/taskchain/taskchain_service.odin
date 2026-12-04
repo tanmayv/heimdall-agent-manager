@@ -2496,3 +2496,11 @@ complete_chain :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context
 }
 
 fleet_profile_on_bridge :: taskv2.fleet_profile_on_bridge
+
+recall_completion_digest :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: string) -> (string, domain.Domain_Error) {
+	owner, ok, err := ownership.owner_from_auth(auth)
+	if !ok do return "", err
+	if auth.kind != .Bridge_Token do return "", domain.domain_error(.Forbidden, "bridge authentication is required")
+	if service.repo.recall_completion_digest == nil do return "", {}
+	return service.repo.recall_completion_digest(service.repo.ctx, owner, chain_id)
+}

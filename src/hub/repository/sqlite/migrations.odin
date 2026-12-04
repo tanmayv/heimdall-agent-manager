@@ -904,6 +904,7 @@ MIGRATION_321_MEMORY_LIFECYCLE :: #load("migrations/321_memory_lifecycle.sql", s
 MIGRATION_320_RECALL_SEARCH_FEED :: #load("migrations/320_recall_search_feed.sql", string)
 
 MIGRATION_324_KNOWLEDGE_TOPICS :: #load("migrations/324_knowledge_topics.sql", string)
+MIGRATION_325_RECALL_COMPLETION :: #load("migrations/325_recall_completion.sql", string)
 
 MIGRATION_322_RECALL_FILTER_METADATA :: #load("migrations/322_recall_filter_metadata.sql", string)
 MIGRATION_323_RECALL_HISTORY :: #load("migrations/323_recall_history_invalidations.sql", string)
@@ -1284,6 +1285,7 @@ migration_order :: [?]string {
 	"322_recall_filter_metadata.sql",
 	"323_recall_history_invalidations.sql",
 	"324_knowledge_topics.sql",
+	"325_recall_completion.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1930,6 +1932,7 @@ run_migrations :: proc(
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "324_knowledge_topics.sql" do return strings.clone(MIGRATION_324_KNOWLEDGE_TOPICS)
+	if name == "325_recall_completion.sql" do return strings.clone(MIGRATION_325_RECALL_COMPLETION)
 	if name == "322_recall_filter_metadata.sql" do return strings.clone(MIGRATION_322_RECALL_FILTER_METADATA)
 	if name == "323_recall_history_invalidations.sql" do return strings.clone(MIGRATION_323_RECALL_HISTORY)
 	if name == "321_memory_lifecycle.sql" do return strings.clone(MIGRATION_321_MEMORY_LIFECYCLE)

@@ -329,12 +329,12 @@ task_chain_search_match_query :: proc(query: string) -> string {
 Task_Chain_Search_Filter :: struct {
 	kinds, owner, projects, chains, tasks: string, // exact CSV lists (IDs do not contain commas)
 	not_projects, not_chains, not_tasks, exclude, status, id: string,
-	chains_only, raw_excerpt: bool,
+	chains_only, raw_excerpt, include_archived: bool,
 	offset: int,
 }
 
 task_chain_search_index_query :: proc(index: ^Task_Chain_Search_Index, query, project_id, status: string, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
-	return task_chain_search_index_query_filtered(index, query, {kinds = "task-chain", projects = project_id, status = status}, clamp(limit if limit > 0 else 20, 1, 50))
+	return task_chain_search_index_query_filtered(index, query, {kinds = "task-chain", projects = project_id, status = status, include_archived = status == "archived"}, clamp(limit if limit > 0 else 20, 1, 50))
 }
 
 task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
@@ -409,6 +409,8 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END)
       AND (?14 = '' OR (`, RECALL_PUBLIC_ID_SQL, `) = ?14)
       AND (?15 = 0 OR d.kind = 'task-chain')
+      AND (?16 != 0 OR COALESCE(chain.status, '') <> 'archived')
+      AND NOT (d.kind = 'task' AND d.title = '' AND d.description = '' AND COALESCE(chain.status, '') IN ('completed','archived'))
     ORDER BY `, inferred_order, `7 DESC, d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
     LIMIT ?12 OFFSET ?13;`}, context.temp_allocator), context.temp_allocator)
 	stmt: Task_Chain_Search_Stmt
@@ -424,7 +426,8 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 	if sqlite3_bind_int64(stmt, 12, i64(limit)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   sqlite3_bind_int64(stmt, 13, i64(filter.offset)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   !task_chain_search_bind_text(stmt, 14, filter.id) ||
-	   sqlite3_bind_int(stmt, 15, c.int(1 if filter.chains_only else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
+	   sqlite3_bind_int(stmt, 15, c.int(1 if filter.chains_only else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int(stmt, 16, c.int(1 if filter.include_archived else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		return nil, false
 	}
 

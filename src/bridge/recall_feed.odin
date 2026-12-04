@@ -90,6 +90,14 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 	}
 	switch doc.kind {
 	case "task":
+		if doc.compacted {
+			// Keep the task as a metadata-only parent for child state filters.
+			// Derive hiccups before stripping its title from the searchable row.
+			parent := d
+			parent.title = ""
+			if !task_chain_search_index_upsert(index, parent) do return false
+			return !doc.history_complete || recall_history_index(index, d, doc.history, doc.history_attempt_limit, kr)
+		}
 		parts := make([dynamic]string, 0, len(doc.acceptance) + 2)
 		defer delete(parts)
 		append(&parts, doc.description, doc.goal)
@@ -107,7 +115,7 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 		return task_chain_search_index_upsert(index, d)
 	case "handoff":
 		d.description = doc.summary
-		if !task_chain_search_index_upsert(index, d) do return false
+		if !doc.compacted && !task_chain_search_index_upsert(index, d) do return false
 		for item, i in doc.decisions {
 			d.kind, d.part, d.description = "decision", i + 1, item
 			if !task_chain_search_index_upsert(index, d) do return false
@@ -200,7 +208,10 @@ bridge_recall_feed_refresh :: proc(kr: ^vault.Vault_Keyring, generation: i64) {
 		defer delete(body)
 		page, decoded := bridge_recall_feed_decode(body)
 		if !decoded || !bridge_recall_feed_apply_page(page, owner, kr, generation) do return
-		if !page.has_more do return
+		if !page.has_more {
+			bridge_recall_completion_refresh(owner, kr, generation)
+			return
+		}
 		after = page.next_revision
 	}
 }
