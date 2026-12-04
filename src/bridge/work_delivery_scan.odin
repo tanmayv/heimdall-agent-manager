@@ -160,7 +160,7 @@ wd_git_common_directory :: proc(g: WD_Git, path: string) -> (string,bool) {
 }
 
 wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: domain.Work_Repo_Identity,
-	resolved_common := "", source: Maybe(WD_Origin) = nil, use_remote := false, default_branch := "", default_sha := "", observed: map[string]string = nil) -> (WD_Repo, bool) {
+	resolved_common := "", source: Maybe(WD_Origin) = nil, use_remote := false, default_branch := "", default_sha := "", observed: map[string]string = nil, allow_head_fallback := true) -> (WD_Repo, bool) {
 	destination := configured
 	path, provider := wd_git_working_path(directory,kind)
 	repo := WD_Repo{
@@ -188,7 +188,7 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 		if repo.remote_namespace!="" && default_branch!="" && default_sha!="" &&
 			repo.refs[wd_private_ref(repo.remote_namespace,default_branch)].sha==default_sha {
 			destination=fmt.tprintf("origin/%s",default_branch)
-		} else {
+		} else if allow_head_fallback {
 			head, status := wd_git_call(g,path,{"symbolic-ref","-q","--short","HEAD"})
 			if status==0 do destination=strings.trim_space(head)
 		}
@@ -214,7 +214,7 @@ wd_read_repo :: proc(g: WD_Git, directory, configured, kind: string, known: doma
 	}
 	repo.git_common=resolved_common
 	if repo.git_common=="" do repo.git_common,_=wd_git_common_directory(g,path)
-	return repo,repo.destination!=""
+	return repo,repo.destination!="" || !allow_head_fallback
 }
 
 // Keep the persisted slot beneath the directory's pruning prefix, but only

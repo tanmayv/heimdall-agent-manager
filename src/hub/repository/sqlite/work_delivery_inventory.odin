@@ -15,12 +15,20 @@ WD_INVENTORY_SCOPE :: `
 LEFT JOIN task_chain_directories d ON k.removed=0 AND k.task=''
  AND d.directory_id=k.directory AND d.owner_user_id=k.owner AND d.bridge_id=k.bridge
 -- A path scope (314) has no directory row: its key carries the clone.
-LEFT JOIN vcs_clones p ON k.removed=0 AND k.task='' AND k.clone<>0
+LEFT JOIN vcs_clones p ON k.removed=0 AND k.directory GLOB 'wdpath:*'
  AND p.clone_id=k.clone AND p.bridge_id=k.bridge
+LEFT JOIN vcs_repos pr ON pr.repo_id=p.repo_id AND pr.owner_user_id=k.owner
+LEFT JOIN bridges pb ON pb.bridge_id=p.bridge_id AND pb.owner_user_id=k.owner
 LEFT JOIN task_work_refs w ON k.removed=0 AND k.task<>''
  AND w.task_id=k.task AND w.clone_id=k.clone AND w.branch=k.branch
 WHERE k.owner=?1 AND k.bridge=?2 AND k.revision>?3 AND k.revision<=?4
   AND (k.revision,k.directory,k.task,k.branch)>(?5,?6,?7,?8)
+  AND (k.removed=1 OR k.directory NOT GLOB 'wdpath:*' OR
+       (pr.repo_id IS NOT NULL AND pb.bridge_id IS NOT NULL AND
+        (k.task='' OR EXISTS (SELECT 1 FROM wd_path_ref_bindings v
+          WHERE v.task_id=k.task AND v.clone_id=k.clone AND v.branch=k.branch
+            AND v.owner_user_id=k.owner AND v.bridge_id=k.bridge
+            AND k.directory='wdpath:'||v.clone_id||':'||v.chain_id))))
 `
 WD_INVENTORY_ORDER :: ` ORDER BY k.revision,k.directory,k.task,k.branch LIMIT ?9`
 WD_INVENTORY_FULL : cstring : WD_INVENTORY_FIELDS + ` INDEXED BY wd_inventory_full ` + WD_INVENTORY_SCOPE + ` AND k.removed=0 ` + WD_INVENTORY_ORDER

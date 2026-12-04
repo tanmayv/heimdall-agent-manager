@@ -60,12 +60,12 @@ WHERE d.directory_id=? AND d.owner_user_id=? AND d.bridge_id=?
 
 // A path scope (migration 314) reports for explicit-path registrations of one
 // chain on one clone. It has no directory row and no configured destination.
-WD_PATH_SCOPE_PREFIX :: "wdpath:"
 WD_PATH_SCOPE :: `
 SELECT ch.chain_id, c.path, '', c.clone_id, r.repo_key, r.provider, k.revision
 FROM wd_inventory_keys k
 JOIN vcs_clones c ON c.clone_id=k.clone AND c.bridge_id=k.bridge
 JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=k.owner
+JOIN bridges b ON b.bridge_id=c.bridge_id AND b.owner_user_id=k.owner
 JOIN task_chains ch ON ch.owner_user_id=k.owner AND ch.chain_id=substr(k.directory,length('wdpath:'||k.clone||':')+1)
 WHERE k.directory=?1 AND k.owner=?2 AND k.bridge=?3 AND k.task='' AND k.branch='' AND k.removed=0
 `
@@ -74,9 +74,9 @@ WHERE k.directory=?1 AND k.owner=?2 AND k.bridge=?3 AND k.task='' AND k.branch='
 WD_VALIDATE_PATH_SCOPE :: `
 SELECT 1
 FROM json_each(?1) j
-LEFT JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
-LEFT JOIN task_work_refs w ON w.task_id=t.task_id AND w.clone_id=?4 AND w.branch=j.value->>'branch'
-WHERE w.task_id IS NULL OR w.directory_id IS NOT NULL
+LEFT JOIN wd_path_ref_bindings w ON w.task_id=j.value->>'task_id' AND w.owner_user_id=?2 AND w.chain_id=?3
+ AND w.clone_id=?4 AND w.branch=j.value->>'branch'
+WHERE w.task_id IS NULL
 LIMIT 1
 `
 
@@ -225,7 +225,7 @@ wd_recount :: proc(conn: ^Conn, owner, chain: string) -> domain.Domain_Error {
 wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fetched_at: i64) -> domain.Domain_Error {
 	conn := (^Conn)(ctx)
 	if !outbox_uow_owns(conn) do return wd_error("work delivery report requires a unit of work")
-	path_scope := strings.has_prefix(r.directory_id, WD_PATH_SCOPE_PREFIX)
+	path_scope := strings.has_prefix(r.directory_id, domain.WORK_PATH_SCOPE_PREFIX)
 	args := [?]WD_Arg{r.directory_id,owner,bridge}
 	scope: cstring = WD_PATH_SCOPE if path_scope else WD_DIRECTORY
 	stmt, err := wd_prepare(conn, scope, args[:])

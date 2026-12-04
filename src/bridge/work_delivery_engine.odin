@@ -301,7 +301,11 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 	branch, sha: string
 	observed: map[string]string
 	if use_remote do branch,sha,observed=f.default_branch,f.default_sha,f.observed
-	repo, ok := wd_read_repo(e.git,d.path,d.destination,d.kind,d.identity,d.common,origin,use_remote,branch,sha,observed)
+	// Path registration checks out the task branch. That HEAD is not evidence
+	// of where the work integrates. Use the verified remote default, if any.
+	path_scope := strings.has_prefix(d.id,domain.WORK_PATH_SCOPE_PREFIX)
+	configured := "" if path_scope else d.destination
+	repo, ok := wd_read_repo(e.git,d.path,configured,d.kind,d.identity,d.common,origin,use_remote,branch,sha,observed,allow_head_fallback=!path_scope)
 	witnessed := ok && use_remote && repo.remote_sha!=""
 	observe := ok && (origin.url=="" || repo.identity.provider!="git" || witnessed)
 	if !witnessed && d.tip.sha!="" {
@@ -315,7 +319,7 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 		wd_string_update(&d.identity.remote_url_norm,repo.identity.remote_url_norm)
 		wd_string_update(&d.identity.root_sha,repo.identity.root_sha)
 		wd_string_update(&d.identity.provider,repo.identity.provider)
-		if d.destination=="" do wd_string_update(&d.destination,repo.destination)
+		if path_scope || d.destination=="" do wd_string_update(&d.destination,repo.destination)
 		if witnessed && d.fetch.fetched_at>d.last_fetch {
 			d.last_fetch=d.fetch.fetched_at
 			wd_string_update(&d.tip.sha,repo.remote_sha)
@@ -402,7 +406,7 @@ wd_refresh_source :: proc(e: ^WD_Engine, d: ^WD_Directory, now, utc_ms: i64) -> 
 		want_default := false
 		for member in f.members {
 			if branch, ok := wd_destination_branch(member.destination); ok do requested[branch]=true
-			want_default=want_default || member.destination==""
+			want_default=want_default || member.destination=="" || strings.has_prefix(member.id,domain.WORK_PATH_SCOPE_PREFIX)
 			for key, tracked in member.refs {
 				if tracked.bucket=="landed" do continue
 				branch := strings.trim_prefix(key.branch,"refs/heads/")
@@ -472,7 +476,7 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 		}
 		scan := d.needs_scan
 		if scan do wd_read_directory_state(e,d,now,origin)
-		if d.identity.provider=="" || d.destination=="" || !wd_wants_report(d,now) do continue
+		if d.identity.provider=="" || (d.destination=="" && !strings.has_prefix(d.id,domain.WORK_PATH_SCOPE_PREFIX)) || !wd_wants_report(d,now) do continue
 		if scan {
 			// Don't publish newly read refs if the clone or its source
 			// moved during scanning.

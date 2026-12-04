@@ -1390,17 +1390,45 @@ test_wd_path_registration_is_inventoried_and_observed_through_reports :: proc(t:
 }
 
 @(test)
+test_wd_path_report_records_head_without_inventing_destination :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	repo := domain.Work_Repo_Identity{root_sha=WD_HEAD_A,provider="git"}
+	reg := domain.Work_Registration{path="/local-only/linked",branch="ticket/work",base_sha=WD_HEAD_A,repo=repo}
+	err := delivery.register(&f.service,f.agent,"task_0000",reg)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	rows := [?]domain.Work_Observation{{task_id="task_0000",branch=reg.branch,base_sha=WD_HEAD_A,head_sha=WD_HEAD_B,bucket="unknown"}}
+	report := domain.Work_Report{version=1,kind="full_snapshot",directory_id=wd_path_scope(&f,reg.path),repo=repo,rows=rows[:]}
+	wd_apply_ok(t,&f,report)
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs WHERE task_id='task_0000' AND directory_id IS NULL AND head_sha='"+WD_HEAD_B+"' AND bucket=2"),i64(1))
+
+	// Neither a destinationless landed row nor the old bridge's guessed
+	// destination can turn the local-only checkout into landed evidence.
+	rows[0].bucket="landed"
+	testing.expect_value(t,delivery.apply_report(&f.service,f.bridge,report).code,domain.Error_Code.Validation_Failed)
+	report.destination_ref=reg.branch
+	rows[0].dest_sha=WD_HEAD_B
+	testing.expect_value(t,delivery.apply_report(&f.service,f.bridge,report).code,domain.Error_Code.Validation_Failed)
+}
+
+@(test)
 test_wd_path_inventory_migration_backfills_existing_registrations :: proc(t: ^testing.T) {
 	f: WD_Fixture
 	defer close(&f.conn)
 	if !wd_fixture(t,&f,stop_before="314_work_delivery_path_inventory.sql") do return
 	seeded := exec(&f.conn,`
-		INSERT INTO vcs_repos(repo_id,owner_user_id,repo_key,provider) VALUES(41,'alice','https://example.org/work','git');
-		INSERT INTO vcs_clones(clone_id,repo_id,bridge_id,path) VALUES(41,41,'bridge_a','/hamwt/task'),(42,41,'bridge_a','/repo');
+		INSERT INTO vcs_repos(repo_id,owner_user_id,repo_key,provider)
+		VALUES(41,'alice','https://example.org/work','git'),(43,'bob','https://example.org/bob','git');
+		INSERT INTO vcs_clones(clone_id,repo_id,bridge_id,path)
+		VALUES(41,41,'bridge_a','/hamwt/task'),(42,41,'bridge_a','/repo'),
+		      (43,43,'bridge_z','/hamwt/bob'),(44,41,'bridge_z','/hamwt/private-alice');
 		INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual,bridge_id)
 		VALUES('task_0000',41,NULL,'ticket/path','','',2,0,0,0,1,'bridge_a'),
 		      ('task_0000',42,'dir_a','ticket/dir','','',2,0,0,0,1,'bridge_a'),
-		      ('task_z',41,NULL,'ticket/foreign','','',2,0,0,0,1,'bridge_a');
+		      ('task_z',43,NULL,'ticket/bob','','',2,0,0,0,1,'bridge_z'),
+		      ('task_z',44,NULL,'ticket/wrong-owner','','',2,0,0,0,1,'bridge_z'),
+		      ('task_z',43,NULL,'ticket/wrong-bridge','','',2,0,0,0,1,'bridge_a');
 	`)
 	if !testing.expect(t,seeded) do return
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE directory GLOB 'wdpath:*'"),i64(0))
@@ -1409,7 +1437,7 @@ test_wd_path_inventory_migration_backfills_existing_registrations :: proc(t: ^te
 	if !testing.expect(t,migrated,err.message) do return
 	testing.expect(t,migration_applied(&f.conn,"314_work_delivery_path_inventory.sql"))
 	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='alice' AND bridge='bridge_a'"),before+1)
-	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='bob' AND bridge='bridge_a'"),i64(1))
+	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='bob' AND bridge='bridge_z'"),i64(2))
 	full, _, read_err := wd_inventory(&f.conn,"alice","bridge_a",{since=before,limit=10})
 	if !testing.expect(t,read_err.code==.None,read_err.message) do return
 	if !testing.expect_value(t,len(full.items),2) do return
@@ -1417,9 +1445,32 @@ test_wd_path_inventory_migration_backfills_existing_registrations :: proc(t: ^te
 	testing.expect_value(t,full.items[0].path,"/hamwt/task")
 	testing.expect_value(t,full.items[1].task_id,"task_0000")
 	testing.expect_value(t,full.items[1].branch,"ticket/path")
-	bob_items, _, _ := wd_inventory(&f.conn,"bob","bridge_a",{since=-1,limit=10})
+	// UPDATE and post-migration INSERT must not announce invalid refs either.
+	testing.expect(t,exec(&f.conn,`UPDATE task_work_refs SET base_sha='`+WD_HEAD_A+`' WHERE branch IN ('ticket/wrong-owner','ticket/wrong-bridge');`))
+	testing.expect(t,exec(&f.conn,`
+		INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual,bridge_id)
+		VALUES('task_z',44,NULL,'ticket/new-wrong-owner','','',2,0,0,0,1,'bridge_z'),
+		      ('task_z',43,NULL,'ticket/new-wrong-bridge','','',2,0,0,0,1,'bridge_a');
+	`))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE directory GLOB 'wdpath:*' AND owner='bob'"),i64(2))
+	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='bob' AND bridge='bridge_z'"),i64(2))
+	wrong_bridge, _, _ := wd_inventory(&f.conn,"bob","bridge_a",{since=-1,limit=10})
+	testing.expect_value(t,len(wrong_bridge.items),0)
+
+	// Even a stale key pointing at the other user's clone cannot publish a
+	// scope path or ref. The genuine Bob scope/ref still make the delta.
+	testing.expect(t,exec(&f.conn,`
+		INSERT INTO wd_inventory_keys VALUES
+		  ('bob','bridge_z','wdpath:44:chain_z','','',2,44,0),
+		  ('bob','bridge_z','wdpath:44:chain_z','task_z','ticket/wrong-owner',2,44,0);
+	`))
+	bob_items, _, bob_err := wd_inventory(&f.conn,"bob","bridge_z",{since=1,limit=10})
+	if !testing.expect(t,bob_err.code==.None,bob_err.message) do return
 	if !testing.expect_value(t,len(bob_items.items),2) do return
-	testing.expect_value(t,bob_items.items[0].directory_id,"wdpath:41:chain_z")
+	testing.expect_value(t,bob_items.items[0].directory_id,"wdpath:43:chain_z")
+	testing.expect_value(t,bob_items.items[0].path,"/hamwt/bob")
+	testing.expect_value(t,bob_items.items[1].task_id,"task_z")
+	testing.expect_value(t,bob_items.items[1].branch,"ticket/bob")
 	// The directory-backed ref keeps its 309 key; nothing is duplicated.
 	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM wd_inventory_keys WHERE task='task_0000'"),i64(2))
 	migrated, err = run_migrations(&f.conn)

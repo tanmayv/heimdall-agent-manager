@@ -137,6 +137,9 @@ Work_Group_Result :: struct {
 	next: Work_Page,
 }
 
+// Synthetic inventory scope for explicit-path task refs (no chain directory).
+WORK_PATH_SCOPE_PREFIX :: "wdpath:"
+
 Work_Inventory_Item :: struct {
 	directory_id, path, destination_ref, vcs_kind: string,
 	task_id, branch, base_sha, head_sha, bucket, creation_id: string,
