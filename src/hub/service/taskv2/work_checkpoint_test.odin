@@ -23,7 +23,7 @@ test_work_delivery_checkpoints_follow_submit_done_and_claim_release :: proc(t: ^
 		INSERT INTO vcs_repos(repo_id,owner_user_id,repo_key,provider) VALUES(731,'u1','https://example.org/repo','git');
 		INSERT INTO vcs_clones(clone_id,repo_id,bridge_id,path) VALUES(731,731,'br_1','/manual/worktree');
 		INSERT INTO task_work_refs(task_id,clone_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,manual,bridge_id)
-		VALUES('task_wd3',731,'work','','1111111111111111111111111111111111111111',4,0,0,0,1,'br_1');
+		VALUES('task_wd3',731,'work','1111111111111111111111111111111111111111','1111111111111111111111111111111111111111',4,0,0,0,1,'br_1');
 	`)) {
 		return
 	}
@@ -34,7 +34,8 @@ test_work_delivery_checkpoints_follow_submit_done_and_claim_release :: proc(t: ^
 	testing.expect_value(t,len(history(&repo)),0)
 	head :: "2222222222222222222222222222222222222222"
 	submitted, sok, serr := lease_submit(&fx.svc,inst_auth("inst_wd3"),{
-		summary="done",vcs_json=`{"head":"`+head+`","workdir":"/linked/worktree","clone_path":"/manual/worktree","branch":"work"}`,
+		summary="done",vcs_json=`{"head":"`+head+`","workdir":"/linked/worktree","clone_path":"/manual/worktree","branch":"work",
+		"submitted_commits":{"state":"complete","base_sha":"1111111111111111111111111111111111111111","commits":["`+head+`"]}}`,
 	})
 	if !testing.expect(t,sok,serr.message) do return
 	testing.expect_value(t,submitted.outcome,"in_review")
@@ -42,6 +43,9 @@ test_work_delivery_checkpoints_follow_submit_done_and_claim_release :: proc(t: ^
 	if !testing.expect(t,len(rows)==1) do return
 	testing.expect_value(t,rows[0].stage,"submit")
 	testing.expect_value(t,rows[0].head_sha,head)
+	evidence, exists := rows[0].submitted_commits.?
+	if !testing.expect(t,exists && len(evidence.commits)==1) do return
+	testing.expect_value(t,evidence.commits[0],head)
 	confirm_holder(fx,"inst_review_wd3")
 	_, rok, rerr := review_post(&fx.svc,inst_auth("inst_review_wd3"),{verdict="approve"})
 	if !testing.expect(t,rok,rerr.message) do return
@@ -51,6 +55,10 @@ test_work_delivery_checkpoints_follow_submit_done_and_claim_release :: proc(t: ^
 	for row in rows do seen[row.stage]=row.head_sha
 	testing.expect_value(t,seen["done"],head)
 	testing.expect(t,"lease_end" in seen)
+	got,_,err := repo.task_delivery(repo.ctx,"u1","task_wd3",{limit=10})
+	if !testing.expect(t,err.code==.None && len(got.task.refs)==1,err.message) do return
+	testing.expect_value(t,got.task.refs[0].submitted_head_sha,head)
+	testing.expect_value(t,got.task.refs[0].bucket,"unknown")
 }
 
 @(test)

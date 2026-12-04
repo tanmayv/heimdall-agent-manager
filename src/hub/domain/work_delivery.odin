@@ -31,6 +31,9 @@ Work_Origin_Tip :: struct {
 Work_Observation :: struct {
 	task_id, branch, base_sha, head_sha, dest_sha, bucket, cause: string,
 	landed_local, stale_base_possible: bool,
+	submitted_event_id: i64 `json:"submitted_event_id,omitempty"`,
+	submitted_bucket: string `json:"submitted_bucket,omitempty"`,
+	submitted_dest_sha: string `json:"submitted_dest_sha,omitempty"`,
 }
 
 Work_Registration :: struct {
@@ -48,6 +51,8 @@ Work_Read_Ref :: struct {
 	clone_id: i64,
 	landed_local, stale_base_possible, offline: bool,
 	reported_at, origin_sha, origin_fetched_at: string,
+	submitted_head_sha: string `json:"submitted_head_sha,omitempty"`,
+	submitted_dest_sha: string `json:"submitted_dest_sha,omitempty"`,
 }
 
 Work_Read_Directory :: struct {
@@ -66,7 +71,15 @@ Work_Read_Task :: struct {
 	refs: []Work_Read_Ref,
 }
 
+// Optional immutable evidence carried by the submit VCS facet and checkpoint.
+WORK_SUBMITTED_COMMITS_LIMIT :: 256
+Work_Submitted_Commits :: struct {
+	base_sha, state: string, // complete, missing_base, unavailable, limit
+	commits: []string,
+}
+
 Work_Read_Checkpoint :: struct {
+	submitted_commits: Maybe(Work_Submitted_Commits) `json:"submitted_commits,omitempty"`,
 	stage, device, branch, head_sha, bucket, recorded_at: string,
 	clone_id: i64,
 }
@@ -158,6 +171,8 @@ Work_Inventory_Item :: struct {
 	directory_id, path, destination_ref, vcs_kind: string,
 	task_id, branch, base_sha, head_sha, bucket, creation_id: string,
 	manual, removed: bool,
+	submitted_event_id: i64 `json:"submitted_event_id,omitempty"`,
+	submitted_head_sha: string `json:"submitted_head_sha,omitempty"`,
 	revision: i64, // membership revision for this key
 }
 
@@ -182,4 +197,5 @@ Work_Ref_Placement :: struct { path, branch, base_sha: string }
 Work_Checkpoint_Input :: struct {
 	owner, task, bridge, path, branch, head, stage, release_id: string,
 	at, event_id: i64,
+	submitted_commits_json, submitted_base: string,
 }

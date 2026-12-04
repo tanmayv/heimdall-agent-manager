@@ -17,6 +17,7 @@ WD_Repo :: struct {
 	refs: map[string]WD_Ref,
 	trees: map[string]WD_Tree,
 	detached: []WD_Tree,
+	submitted_graph_checked, submitted_graph_complete: bool,
 }
 WD_Diagnostic :: struct {
 	ahead, behind, dirty: int,
@@ -236,6 +237,48 @@ wd_directory_slot :: proc(directory: string) -> string { return fmt.tprintf("%d:
 wd_ref_slot :: proc(directory, branch, role: string, scope := "") -> string {
 	// Length prefix keeps unrelated names from sharing slots (including colons).
 	return fmt.tprintf("%s%d:%s%s:%s",wd_directory_slot(directory),len(branch),branch,role,scope)
+}
+
+// Explicit local refs are never shadowed by an origin branch of the same
+// name. Unqualified destinations retain the scanner's existing convention.
+wd_submitted_remote :: proc(repo: ^WD_Repo) -> bool {
+	if strings.has_prefix(repo.destination,"refs/heads/") do return false
+	return repo.identity.remote_url_norm!="" || strings.has_prefix(repo.destination,"origin/") ||
+		strings.has_prefix(repo.destination,"refs/remotes/")
+}
+
+wd_scan_submission :: proc(runner: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Work_Inventory_Item,
+	explicit, remote_fresh: bool, row: ^domain.Work_Observation) {
+	row.submitted_event_id, row.submitted_bucket = item.submitted_event_id, "unknown"
+	g := runner
+	if g.run_exact!=nil do g.run=g.run_exact
+	head := item.submitted_head_sha
+	if !explicit || !wd_sha(head) || repo.identity.provider!="git" do return
+	dest := repo.local_sha
+	if wd_submitted_remote(repo) {
+		if !remote_fresh do return
+		dest=repo.remote_sha
+	}
+	if !wd_sha(dest) do return
+	if head!=dest {
+		// A shallow boundary can make a reachable commit look absent.
+		if !repo.submitted_graph_checked {
+			shallow, status := wd_git_call(g,repo.path,{"rev-parse","--is-shallow-repository"})
+			repo.submitted_graph_checked=true
+			repo.submitted_graph_complete=status==0 && strings.trim_space(shallow)=="false"
+		}
+		if !repo.submitted_graph_complete do return
+		slot := wd_ref_slot(item.directory_id,item.branch,"submitted",repo.cache_scope)
+		pair, hit := wd_cache_get(cache,slot,head,dest,false)
+		if !hit {
+			_, rc := wd_git_call(g,repo.path,{"--no-replace-objects","merge-base","--is-ancestor",head,dest})
+			if rc!=0 && rc!=1 do return
+			pair.match=.ancestor if rc==0 else .none
+			wd_cache_set(cache,slot,head,dest,false,pair)
+		}
+		row.submitted_bucket="landed" if pair.match==.ancestor else "not_landed"
+	} else do row.submitted_bucket="landed"
+	row.submitted_dest_sha=dest
 }
 
 wd_scan_ref :: proc(runner: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Work_Inventory_Item, rejected, stale: bool) -> (domain.Work_Observation, WD_Diagnostic) {
