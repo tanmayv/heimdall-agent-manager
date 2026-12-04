@@ -29,6 +29,7 @@ function ReportContents({ report, refresh, close }: {
       </dl>
     </details>
     {report.omitted > 0 && <Text as="p" role="body-sm" tone="muted">{report.omitted} events omitted by the report limit.</Text>}
+    <VoiceDebugSpeakerDecisions report={report} />
     <VoiceDebugAlerts report={report} />
     <div className="flex flex-wrap gap-2">
       {refresh && <Button variant="ghost" leading="refresh" className="min-h-11" onClick={refresh}>Refresh</Button>}
@@ -46,6 +47,26 @@ function ReportContents({ report, refresh, close }: {
       <Button variant="ghost" className="min-h-11" onClick={() => downloadVoiceDebugReport(report)}>Download JSON</Button>
     </div>
     {result && <Text as="p" role="body-sm" tone="muted" className="[overflow-wrap:anywhere]" aria-live="polite">{result}</Text>}
+  </>;
+}
+
+export function VoiceDebugSpeakerDecisions({ report }: { report: VoiceDebugReport }) {
+  const decisions = report.entries.filter(entry => entry.kind === 'speaker_decision');
+  if (!decisions.length) return null;
+  return <>
+    <Text as="h3" role="title">Speaker lock decisions</Text>
+    <ol className="max-h-40 space-y-2 overflow-y-auto text-body-sm">
+      {decisions.map(({ at, elapsedMs, fields }, index) => <li className="[overflow-wrap:anywhere]" key={index}>
+        <time dateTime={at} title={at} className="text-muted">+{elapsedMs} ms</time>{' '}
+        {fields.accepted ? 'Accepted' : 'Rejected'}{' '}
+        {typeof fields.score === 'number' && typeof fields.threshold === 'number'
+          ? `(score ${fields.score.toFixed(3)}, threshold ${fields.threshold.toFixed(2)})`
+          : '(no score)'}
+        {typeof fields.verificationMs === 'number' && `, ${Math.round(fields.verificationMs)} ms verification`}
+        {fields.codec === 'pcm16' && typeof fields.holdMs === 'number' && `, ${fields.holdMs} ms from onset`}
+        {typeof fields.reason === 'string' && `. ${fields.reason}`}
+      </li>)}
+    </ol>
   </>;
 }
 

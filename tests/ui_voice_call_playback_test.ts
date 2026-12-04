@@ -7,6 +7,7 @@ import { deliveryObservation, observeAssistantOutput, publishAssistantOutput } f
 import { openPlayback } from '../src/ui/services/voice/browserAudio.ts';
 import { PlaybackEchoCanceller } from '../src/ui/services/voice/echoCapture.js';
 import { AUDIO_RATE, FRAME_BYTES } from '../src/ui/services/voice/pcm.ts';
+import { SPEAKER_DIM, SPEAKER_MODEL, SPEAKER_THRESHOLD } from '../src/ui/services/voice/speakerModelConfig.ts';
 
 const target = { agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' };
 const profile = { enabled: true, stt_provider_id: 'vp_18eda432beefabcd', tts_provider_id: 'vp_18eda432cafeabcd', language: 'en' };
@@ -18,7 +19,9 @@ const playbackStub = () => ({
 async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, policy: 'cancel' | 'queue' = 'cancel',
   speakStatus: CallEnvironment['speakStatus'] = () => () => {}, stop?: () => Promise<void>, postAck?: (messageId: string) => Promise<void>, vad?: Parameters<CallManager['start']>[1]['vad'], debug?: boolean,
   hooks?: { release?: () => Promise<void>; decrypt?: (sealed: string) => Promise<string>; providerStatus?: boolean;
-    playCommandCue?: CallEnvironment['playCommandCue']; capturingCommandCue?: CallEnvironment['capturingCommandCue'] }) {
+    playCommandCue?: CallEnvironment['playCommandCue']; capturingCommandCue?: CallEnvironment['capturingCommandCue'];
+    codec?: 'pcm16' | 'ogg-opus'; speakerLock?: Parameters<CallManager['start']>[1]['speaker_lock'];
+    speakerModel?: CallEnvironment['speakerModel']; speakerHoldMs?: number }) {
   const wire: any[] = [];
   const cancellations: any[] = [];
   const spoken: string[] = [];
@@ -28,7 +31,7 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   let debugRequested = false;
   const socket: any = {
     readyState: 1, bufferedAmount: 0,
-    send(value: string | Uint8Array) { wire.push(typeof value === 'string' ? JSON.parse(value) : { type: 'audio' }); },
+    send(value: string | Uint8Array) { wire.push(typeof value === 'string' ? JSON.parse(value) : { type: 'audio', bytes: value }); },
     close() {},
   };
   const focus = { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' };
@@ -38,10 +41,13 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
     ...(debug === undefined ? {} : { debugEnabled: () => debug }),
     playCommandCue: hooks?.playCommandCue,
     capturingCommandCue: hooks?.capturingCommandCue,
+    speakerModel: hooks?.speakerModel,
+    speakerHoldMs: hooks?.speakerHoldMs,
     async connect(_focus, _opus, _signal, report) { debugRequested = Boolean(report); return socket; },
     async capture(events) { capture = events; return { mute() {}, close() {} }; },
     playback(update) { playing = update; return playback(update); },
-    async supportsOpus() { return false; }, async encodeOpus() { return []; },
+    async supportsOpus() { return hooks?.codec === 'ogg-opus'; },
+    async encodeOpus() { return [Uint8Array.of(79, 103, 103, 83)]; },
     async send(_, text, voice) {
       spoken.push(text);
       voiceInputs.push(voice);
@@ -55,11 +61,11 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   };
   const manager = new CallManager(env);
   t.after(() => manager.destroy());
-  await manager.start(target, { ...profile, interrupt_policy: policy, vad });
+  await manager.start(target, { ...profile, interrupt_policy: policy, vad, speaker_lock: hooks?.speakerLock });
   const control = (data: object) => socket.onmessage({ data: JSON.stringify(data) });
   if (!hooks?.providerStatus) control({ type: 'voice_tts_unavailable' }); // isolate reply TTS from the status line
   control({ type: 'voice_status', phase: 'ready' });
-  control({ type: 'voice_codec', codec: 'pcm16' });
+  control({ type: 'voice_codec', codec: hooks?.codec ?? 'pcm16' });
   const acknowledge = (id: string) => manager.register('chat', { utterance_id: id, source: 'call' }, id);
   const observe = (sealed: string, inputIds: string[], event: Record<string, any>) => manager.observe({
     conversationId: 'chat', final: false, messageId: 'reply', sealed, inputIds, ...event,
@@ -105,9 +111,165 @@ async function fixture(t, playback: CallEnvironment['playback'] = playbackStub, 
   };
   return { manager, acknowledge, control, observe, tts, socket, wire, cancellations, interruptSpeech,
     beginSpeech, endSpeech, speechFrame, speechFrames, deliverTranscript, say, spoken, voiceInputs, sendPCM, releases,
-    captureStart: (samples?: number) => capture.start(samples),
+    captureStart: (samples?: number) => capture.start(samples), captureFrame: (frame: Float32Array) => capture.frame(frame, true),
+    captureEnd: (valid: boolean) => capture.end(valid), setPlaying: (value: boolean) => playing(value),
     get debugRequested() { return debugRequested; }, level: (...args: unknown[]) => capture.debugLevels?.(...args) };
 }
+
+const speakerReference = (axis: number) => Float32Array.from({ length: SPEAKER_DIM }, (_, i) => Number(i === axis));
+const speakerLock = { enabled: true, threshold: SPEAKER_THRESHOLD, model: SPEAKER_MODEL,
+  dim: SPEAKER_DIM, embedding: Array.from(speakerReference(0)) };
+const voicedFrames = (f: Awaited<ReturnType<typeof fixture>>, n: number, value = 0.2) => {
+  for (let i = 0; i < n; i++) f.captureFrame(new Float32Array(512).fill(value));
+};
+const mediaEvents = (f: Awaited<ReturnType<typeof fixture>>, from: number) =>
+  f.wire.slice(from).filter(event => ['speech.start', 'audio', 'speech.end', 'speech.discard', 'barge_in', 'tts.cancel'].includes(event.type));
+
+for (const codec of ['pcm16', 'ogg-opus'] as const) {
+  test(`speaker lock on ${codec} rejects before STT and only lets the verified speaker interrupt and deliver`, async t => {
+    type Extraction = Awaited<ReturnType<NonNullable<CallEnvironment['speakerModel']>['embed']>>;
+    const checks: Array<ReturnType<typeof Promise.withResolvers<Extraction>>> = [];
+    const gains: boolean[] = [];
+    let warms = 0;
+    const f = await fixture(t, () => ({ ...playbackStub(), duck(value) { gains.push(value); } }),
+      'cancel', undefined, undefined, undefined, { barge_in_ms: 64 }, true, {
+        codec, speakerLock, speakerModel: {
+          async warm() { warms++; },
+          embed() { const check = Promise.withResolvers<Extraction>(); checks.push(check); return check.promise; },
+        },
+      });
+    assert.equal(warms, 1);
+    f.acknowledge('previous');
+    f.observe('The agent is talking.', ['previous'], { turnId: 'acp:prior:s0', launchEpoch: 'epoch', revision: 1 });
+    await setImmediate();
+    f.setPlaying(true);
+    const offset = f.wire.length;
+
+    voicedFrames(f, 1, 0.6);
+    f.captureStart(512);
+    voicedFrames(f, 36, 0.6);
+    assert.equal(checks.length, 0, '1,184 ms does not meet the 1.2 s floor');
+    voicedFrames(f, 1, 0.6);
+    if (codec === 'ogg-opus') {
+      assert.equal(checks.length, 0, 'batch scores at VAD end');
+      await f.endSpeech();
+    }
+    assert.equal(checks.length, 1);
+    assert.deepEqual(mediaEvents(f, offset), []);
+    assert.ok(!gains.includes(true));
+
+    const prior = f.wire.length;
+    checks[0].resolve({ embedding: speakerReference(1), ms: 95 });
+    await setImmediate();
+    if (codec === 'pcm16') {
+      voicedFrames(f, 3, 0.6);
+      await f.endSpeech();
+    }
+    assert.deepEqual(mediaEvents(f, prior), []);
+    assert.ok(!gains.includes(true), 'a rejected segment never ducks');
+    assert.deepEqual(f.cancellations, []);
+    assert.deepEqual(f.spoken, []);
+    assert.equal(f.manager.readDebugReport()?.entries.filter(entry => entry.kind === 'speaker_decision').length, 1);
+    const rejected = f.manager.readDebugReport()!.entries.find(entry => entry.kind === 'speaker_decision')!.fields;
+    assert.equal(rejected.score, 0);
+    assert.equal(rejected.accepted, false);
+    f.control({ type: 'transcript.partial', utterance_id: rejected.utteranceId, text: 'Unexpected partial' });
+    await f.deliverTranscript(String(rejected.utteranceId), 'Unexpected final');
+    assert.deepEqual(f.cancellations, []);
+    assert.deepEqual(f.spoken, []);
+
+    voicedFrames(f, 1);
+    f.captureStart(512);
+    voicedFrames(f, 37);
+    if (codec === 'ogg-opus') await f.endSpeech();
+    assert.equal(checks.length, 2);
+    assert.deepEqual(mediaEvents(f, offset), []);
+    checks[1].resolve({ embedding: speakerReference(0), ms: 105 });
+    await setImmediate();
+    let media = mediaEvents(f, offset);
+    assert.equal(media[0].type, 'speech.start');
+    const utterance = media[0].utterance_id;
+    assert.equal(media.filter(event => event.type === 'barge_in' && event.stage === 'confirm').length, 1);
+    assert.equal(f.cancellations.length, 1);
+    if (codec === 'pcm16') {
+      const buffered = media.filter(event => event.type === 'audio');
+      assert.equal(buffered.length, 38, 'each held frame flushes once, including onset');
+      for (const { bytes } of buffered) assert.equal(new DataView(bytes.buffer, bytes.byteOffset).getInt16(5, true), 6553);
+      assert.ok(!media.some(event => event.type === 'speech.end'));
+      voicedFrames(f, 1);
+      await f.endSpeech();
+      media = mediaEvents(f, offset);
+      assert.equal(media.filter(event => event.type === 'audio').length, 39);
+    }
+    assert.equal(media.at(-1).type, 'speech.end');
+    await f.deliverTranscript(utterance, 'Please check the build.');
+    assert.deepEqual(f.spoken, ['Please check the build.']);
+    const decisions = f.manager.readDebugReport()!.entries.filter(entry => entry.kind === 'speaker_decision');
+    assert.deepEqual(decisions.map(entry => [entry.fields.accepted, entry.fields.score]), [[false, 0], [true, 1]]);
+    assert.equal(decisions[1].fields.verificationMs, 105);
+  });
+}
+
+test('a pending PCM speaker check cannot hold the previous STT receipt or survive a mute transition', async t => {
+  const pending = Promise.withResolvers<{ embedding: Float32Array; ms: number }>();
+  let calls = 0;
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, true, {
+    speakerLock, speakerHoldMs: 1375, speakerModel: {
+      async warm() {},
+      async embed() { return ++calls === 1 ? { embedding: speakerReference(0), ms: 40 } : pending.promise; },
+    },
+  });
+  f.captureStart();
+  voicedFrames(f, 43);
+  assert.equal(calls, 0, '1360 ms is below the local 1375 ms hold override');
+  voicedFrames(f, 5);
+  await setImmediate();
+  const { utterance_id } = f.wire.find(event => event.type === 'speech.start');
+  await f.endSpeech();
+  const offset = f.wire.length;
+  f.captureStart();
+  voicedFrames(f, 48);
+  assert.equal(calls, 2);
+  assert.deepEqual(mediaEvents(f, offset), []);
+  await f.deliverTranscript(utterance_id, 'Dispatch the first request on time.');
+  assert.deepEqual(f.spoken, ['Dispatch the first request on time.']);
+  f.manager.toggleMute();
+  pending.resolve({ embedding: speakerReference(0), ms: 120 });
+  await setImmediate();
+  assert.deepEqual(mediaEvents(f, offset), [], 'an old asynchronous match cannot reopen capture after mute');
+  assert.equal(f.manager.readDebugReport()?.entries.filter(entry => entry.kind === 'speaker_decision').at(-1)?.fields.reason, 'mute changed');
+});
+
+test('speaker inference failure, short speech, and a VAD misfire while verification is pending all fail closed', async t => {
+  const pending = Promise.withResolvers<{ embedding: Float32Array; ms: number }>();
+  let calls = 0;
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, true, {
+    speakerLock, speakerModel: {
+      async warm() {},
+      async embed() {
+        if (++calls === 1) return pending.promise;
+        throw new Error('Model backend failed');
+      },
+    },
+  });
+  const offset = f.wire.length;
+  f.captureStart();
+  voicedFrames(f, 38);
+  f.captureEnd(false);
+  f.captureStart();
+  voicedFrames(f, 5);
+  await f.endSpeech();
+  assert.equal(calls, 1, 'a short segment never reaches the model');
+  f.captureStart();
+  voicedFrames(f, 38);
+  pending.resolve({ embedding: speakerReference(0), ms: 49 });
+  await setImmediate();
+  await f.endSpeech();
+  assert.equal(calls, 2);
+  assert.deepEqual(mediaEvents(f, offset), []);
+  assert.deepEqual(f.manager.readDebugReport()?.entries.filter(entry => entry.kind === 'speaker_decision')
+    .map(entry => entry.fields.reason), ['VAD misfire', 'not enough clear speech', 'speaker verification failed']);
+});
 
 test('voice message progress follows the audio cursor and retires interrupted turns', async t => {
   const marks: Array<() => void> = [];
