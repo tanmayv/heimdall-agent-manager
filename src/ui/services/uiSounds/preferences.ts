@@ -19,10 +19,10 @@ export type UiSoundEvent = keyof typeof UI_SOUND_EVENTS;
 export type UiSoundPreferences = { enabled: boolean; voiceCommandEnabled: boolean; choices: Record<UiSoundEvent, UiSoundChoice> };
 
 const DEFAULT_CHOICES: Record<UiSoundEvent, UiSoundChoice> = {
-  sent: 'send',
-  received: 'receive',
+  sent: 'receive',
+  received: 'action-card',
   requestAnswer: 'request-answer',
-  actionCard: 'action-card',
+  actionCard: 'send',
 };
 
 export function isUiSoundChoice(value: unknown): value is UiSoundChoice {

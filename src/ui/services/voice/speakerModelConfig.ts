@@ -1,0 +1,9 @@
+export const SPEAKER_MODEL = '3dspeaker_speech_campplus_sv_en_voxceleb_16k';
+export const SPEAKER_MODEL_SHA256 = '98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5';
+export const SPEAKER_DIM = 512;
+export const SPEAKER_THRESHOLD = 0.65;
+export const SPEAKER_RATE = 16000;
+export const SPEAKER_MIN_SECONDS = 1.2;
+export const SPEAKER_WINDOW_SECONDS = 4;
+export const SPEAKER_ENROLL_MIN_SECONDS = 25;
+export const SPEAKER_ENROLL_MAX_SECONDS = 60;

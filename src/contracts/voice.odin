@@ -81,6 +81,20 @@ Voice_Last_Test :: struct {
 DEFAULT_VOICE_BARGE_IN_MS :: 1500
 MAX_VOICE_BARGE_IN_MS :: 10000
 
+DEFAULT_VOICE_SPEAKER_THRESHOLD :: 0.65
+VOICE_SPEAKER_MODEL :: "3dspeaker_speech_campplus_sv_en_voxceleb_16k"
+VOICE_SPEAKER_DIM :: 512
+
+Voice_Speaker_Lock :: struct {
+	enabled: bool,
+	threshold: f64,
+	model: string,
+	dim: int,
+	embedding: []f32,
+	seconds: f64,
+	enrolled_at: string,
+}
+
 Voice_Profile :: struct {
 	enabled: bool,
 	stt_provider_id, tts_provider_id, language: string,
@@ -92,6 +106,7 @@ Voice_Profile :: struct {
 	interrupt_policy: string,
 	tool_cue: bool,
 	auto_hangup_min: int,
+	speaker_lock: Voice_Speaker_Lock,
 }
 
 Voice_Target :: struct {

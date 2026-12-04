@@ -1,6 +1,7 @@
 package http
 
 import "core:encoding/json"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import c "odin_test:contracts"
@@ -64,11 +65,17 @@ voice_body :: proc(req: Request, out: ^$T, allowed: ..string) -> (json.Object, b
 }
 
 voice_body_with_limit :: proc(req: Request, out: ^$T, limit: int, allowed: ..string) -> (json.Object, bool) {
+	obj, ok := voice_body_object(req, limit, ..allowed)
+	if !ok do return nil, false
+	return obj, json.unmarshal_string(req.body, out, .JSON, context.temp_allocator) == nil
+}
+
+voice_body_object :: proc(req: Request, limit: int, allowed: ..string) -> (json.Object, bool) {
 	if len(req.body) > limit || strings.index_byte(req.body, 0) >= 0 do return nil, false
 	value, err := json.parse_string(req.body, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
 	obj, ok := value.(json.Object)
 	if err != .None || !ok || !voice_fields(obj, ..allowed) do return nil, false
-	return obj, json.unmarshal_string(req.body, out, .JSON, context.temp_allocator) == nil
+	return obj, true
 }
 
 voice_decode_provider :: proc(req: Request, p: ^c.Voice_Provider_Config) -> bool {
@@ -90,9 +97,14 @@ voice_decode_provider :: proc(req: Request, p: ^c.Voice_Provider_Config) -> bool
 }
 
 voice_decode_profile :: proc(req: Request, p: ^c.Voice_Profile) -> bool {
-	obj, ok := voice_body(req, p, "enabled", "stt_provider_id", "tts_provider_id", "language", "voice_by_language",
-		"vad", "interrupt_policy", "tool_cue", "auto_hangup_min")
+	obj, ok := voice_body_object(req, 96*1024, "enabled", "stt_provider_id", "tts_provider_id", "language", "voice_by_language",
+		"vad", "interrupt_policy", "tool_cue", "auto_hangup_min", "speaker_lock")
 	if !ok do return false
+	if value, exists := obj["speaker_lock"]; exists {
+		lock, object := value.(json.Object)
+		if !object || !voice_profile_integer_tokens_fit(req.body) || !voice_speaker_lock_fields(lock) do return false
+	}
+	if json.unmarshal_string(req.body, p, .JSON, context.temp_allocator) != nil do return false
 	if v, exists := obj["vad"]; exists {
 		vad, object := v.(json.Object)
 		if !object || !voice_fields(vad, "threshold", "min_speech_ms", "silence_ms", "barge_in_ms") do return false
@@ -102,7 +114,58 @@ voice_decode_profile :: proc(req: Request, p: ^c.Voice_Profile) -> bool {
 			p.vad.barge_in_ms = c.DEFAULT_VOICE_BARGE_IN_MS
 		}
 	}
+	if lock, exists := obj["speaker_lock"].(json.Object); exists {
+		if _, supplied := lock["threshold"]; !supplied do p.speaker_lock.threshold = c.DEFAULT_VOICE_SPEAKER_THRESHOLD
+	}
 	return true
+}
+
+// The generic JSON tree stores integer tokens as i64 and can wrap an
+// oversized literal before a range check sees it. Check the original
+// lexemes before trusting those parsed values or the typed decoder.
+voice_profile_integer_tokens_fit :: proc(body: string) -> bool {
+	lexer := json.make_tokenizer(body, .JSON, true)
+	for {
+		token, err := json.get_token(&lexer)
+		if err == .EOF do return true
+		if err != .None do return false
+		if token.kind == .EOF do return true
+		if token.kind != .Integer || len(token.text) < 19 do continue
+		// Up to 20 characters fit safely in i128, including any sign.
+		if len(token.text) > 20 do return false
+		value, ok := strconv.parse_i128(token.text, 10)
+		if !ok || value < i128(min(i64)) || value > i128(max(i64)) do return false
+	}
+}
+
+voice_speaker_lock_fields :: proc(lock: json.Object) -> bool {
+	for key, value in lock {
+		switch key {
+		case "enabled":
+			if _, ok := value.(json.Boolean); !ok do return false
+		case "model", "enrolled_at":
+			if _, ok := value.(json.String); !ok do return false
+		case "dim":
+			dim, ok := value.(json.Integer)
+			if !ok || dim < 0 || dim > c.VOICE_SPEAKER_DIM do return false
+		case "threshold", "seconds":
+			if !voice_speaker_number(value) do return false
+		case "embedding":
+			if _, null := value.(json.Null); null do continue // Explicit null clears an enrollment.
+			embedding, array := value.(json.Array)
+			if !array || len(embedding) > c.VOICE_SPEAKER_DIM do return false
+			for component in embedding do if !voice_speaker_number(component) do return false
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+voice_speaker_number :: proc(value: json.Value) -> bool {
+	_, float := value.(json.Float)
+	_, integer := value.(json.Integer)
+	return float || integer
 }
 
 voice_wire_provider :: proc(provider: c.Voice_Provider) -> c.Voice_Provider {
@@ -211,6 +274,7 @@ voice_profile_handler :: proc(uow: ^r.Unit_Of_Work, req: Request, owner: string)
 		if err.code != .None do return voice_error(req, err)
 		// Profiles persisted before this option was introduced have no value.
 		if profile.vad.barge_in_ms == 0 do profile.vad.barge_in_ms = c.DEFAULT_VOICE_BARGE_IN_MS
+		if profile.speaker_lock.threshold == 0 do profile.speaker_lock.threshold = c.DEFAULT_VOICE_SPEAKER_THRESHOLD
 		return voice_reply(req, profile)
 	case "PUT":
 		profile := voice.profile_defaults()
