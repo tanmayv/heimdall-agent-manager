@@ -77,7 +77,6 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
       }
       if (draft.topic_id) {
         const changed = JSON.stringify(draft.sections) !== JSON.stringify(originalSections);
-        if (changed && draft.unreadableSections) throw new Error('Unlock all sections before replacing the answer.');
         await writeKnowledgeTopic({ action: changed ? 'replace' : 'metadata', topic }, key);
       } else {
         await writeKnowledgeTopic({ action: 'create', topic }, key);

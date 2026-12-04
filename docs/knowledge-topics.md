@@ -78,7 +78,10 @@ UTF-8 info `heimdall-knowledge-key/v1`. HMAC the UTF-8 fields
 project or role is an empty field. The Hub enforces one live row for this
 tag in the scope. The tag is immutable and stable across vault key rotation.
 Compute it locally from the same slug you seal in `sealed_key`. The Hub
-does not inspect that slug. Keying across distinct vault resets is not possible
+does not inspect that slug. A sealed header is a JSON object with string `title`,
+`last_updated` and `last_verified` fields and a boolean `pinned`. A
+section has string `title` and `last_updated` fields and a nonempty
+`claims` array. Claim text and source IDs must be nonempty strings. Keying across distinct vault resets is not possible
 because a new vault cannot open content from the previous vault.
 
 For append, edit and pin, send the current `expected_revision`. An append

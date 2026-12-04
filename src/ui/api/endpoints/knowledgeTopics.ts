@@ -13,30 +13,74 @@ type TopicWrite =
   | { action: 'create'; topic: KnowledgeTopic }
   | { action: 'replace' | 'pin' | 'metadata'; topic: KnowledgeTopic };
 
-async function open<T>(token: string, key: VaultKeyring): Promise<T> {
+const topicKeyPattern = /^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$/;
+
+async function openText(token: string, key: VaultKeyring): Promise<string> {
   const parsed = parseVaultEnvelope(token);
   parsed.payload.fill(0);
-  return JSON.parse(await decryptVaultText(token, key)) as T;
+  return decryptVaultText(token, key);
+}
+
+async function openJson(token: string, key: VaultKeyring): Promise<unknown> {
+  return JSON.parse(await openText(token, key));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonBlank(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function sourceKind(value: unknown): value is ClaimSource['kind'] {
+  return value === 'chat_message' || value === 'task' || value === 'decision' || value === 'commit';
+}
+
+function readHeader(value: unknown, slug: string): TopicHeader | undefined {
+  if (!topicKeyPattern.test(slug) || !isRecord(value) || !nonBlank(value.title) ||
+      typeof value.pinned !== 'boolean' || typeof value.last_updated !== 'string' ||
+      typeof value.last_verified !== 'string') return;
+  return {
+    key: slug, title: value.title, pinned: value.pinned,
+    last_updated: value.last_updated, last_verified: value.last_verified,
+  };
+}
+
+function readSection(value: unknown): TopicSection | undefined {
+  if (!isRecord(value) || !nonBlank(value.title) ||
+      typeof value.last_updated !== 'string' || !Array.isArray(value.claims) || !value.claims.length) return;
+
+  const claims: TopicClaim[] = [];
+  for (const claim of value.claims) {
+    if (!isRecord(claim) || !nonBlank(claim.text)) return;
+    // A source-free claim is valid. Native writers encode an unset slice as null.
+    const refs = claim.sources ?? [];
+    if (!Array.isArray(refs)) return;
+    const sources: ClaimSource[] = [];
+    for (const ref of refs) {
+      if (!isRecord(ref) || !sourceKind(ref.kind) || !nonBlank(ref.id)) return;
+      sources.push({ kind: ref.kind, id: ref.id });
+    }
+    claims.push({ text: claim.text, sources });
+  }
+  return { title: value.title, last_updated: value.last_updated, claims };
 }
 
 export async function openKnowledgeTopic(raw: SealedTopic, key: VaultKeyring): Promise<KnowledgeTopic> {
-  const header = await open<TopicHeader>(raw.header, key);
-  const parsedKey = parseVaultEnvelope(raw.sealed_key);
-  parsedKey.payload.fill(0);
-  header.key = await decryptVaultText(raw.sealed_key, key);
-  if (!/^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$/.test(header.key) || !header?.title) throw new Error('This topic could not be opened.');
+  const header = readHeader(await openJson(raw.header, key), await openText(raw.sealed_key, key));
+  if (!header) throw new Error('This topic could not be opened.');
   if (raw.freshness) {
-    const stamp = await open<string>(raw.freshness, key).catch(() => '');
+    const stamp = await openJson(raw.freshness, key).catch(() => '');
     if (typeof stamp === 'string' && stamp > header.last_updated) header.last_updated = stamp;
   }
-  const opened = await Promise.allSettled((raw.sections || []).map((section) => open<TopicSection>(section, key)));
+
+  const opened = await Promise.allSettled((raw.sections || []).map((section) => openJson(section, key)));
   const sections: TopicSection[] = [];
-  for (const row of opened) {
-    if (row.status === 'fulfilled' && row.value?.title && Array.isArray(row.value.claims) &&
-      row.value.claims.length > 0 && row.value.claims.every((claim) =>
-        typeof claim?.text === 'string' && (claim.sources == null || Array.isArray(claim.sources)))) {
-      sections.push({ ...row.value, claims: row.value.claims.map((claim) => ({ ...claim, sources: claim.sources || [] })) });
-    }
+  for (const result of opened) {
+    if (result.status !== 'fulfilled') continue;
+    const section = readSection(result.value);
+    if (section) sections.push(section);
   }
   return { ...raw, header, sections, unreadableSections: opened.length - sections.length };
 }
@@ -64,9 +108,10 @@ export async function getKnowledgeTopic(id: string, key: VaultKeyring, signal?: 
 
 export async function writeKnowledgeTopic(input: TopicWrite, key: VaultKeyring) {
   const { action, topic } = input;
-  if (!/^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$/.test(topic.header.key) || !topic.header.title.trim()) {
+  if (!topicKeyPattern.test(topic.header.key) || !topic.header.title.trim()) {
     throw new Error('Enter a question and a key of up to 80 lowercase letters, digits or hyphens.');
   }
+  if (action === 'replace' && topic.unreadableSections) throw new Error('Unlock all sections before replacing the answer.');
   if (topic.header.key === 'about-the-user' && topic.project_id !== '') throw new Error('About the user must be global.');
   const { key: slug, ...editable } = topic.header;
   const header = await encryptVaultText(JSON.stringify(editable), key);

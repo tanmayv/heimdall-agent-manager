@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { keyringFromHex } from './helpers/vaultTestKeyring.ts';
 import { installFetchCapture, installWindowShim } from './helpers/vaultEndpointHarness.ts';
+import { encryptVaultText } from '../src/ui/utils/vaultCrypto.ts';
 import { knowledgeKeyTag, listKnowledgeTopics, openKnowledgeTopic, writeKnowledgeTopic, type KnowledgeTopic } from '../src/ui/api/endpoints/knowledgeTopics.ts';
 
 const key = await keyringFromHex('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
@@ -19,7 +20,7 @@ test('Knowledge writes keep routing visible and seal every header and claim fiel
   const originalFetch = globalThis.fetch;
   const captured = installFetchCapture();
   try {
-    await writeKnowledgeTopic({ action: 'create', topic,  }, key);
+    await writeKnowledgeTopic({ action: 'create', topic }, key);
     assert.equal(captured.requests.length, 1);
     const req = captured.requests[0];
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
@@ -69,5 +70,61 @@ test('An unreadable header does not hide healthy topics or stop pagination', asy
     assert.equal(result[1].header.title, topic.header.title);
   } finally {
     globalThis.fetch = oldFetch;
+  }
+});
+
+test('Decryptable but ill-typed headers stay locked alongside a valid topic', async () => {
+  installWindowShim();
+  const savedFetch = globalThis.fetch;
+  try {
+    const { key: slug, ...header } = topic.header;
+    const sealed_key = await encryptVaultText(slug, key);
+    const bodies = [
+      { ...header, title: { untrusted: true } }, { ...header, title: ' ' },
+      { ...header, last_updated: 42 }, { ...header, pinned: 'yes' },
+      { ...header, last_verified: null }, header,
+    ];
+    const rows = await Promise.all(bodies.map(async (value, i) => ({
+      topic_id: `ktop_${i}`, project_id: topic.project_id, template_id: topic.template_id, revision: 1,
+      header: await encryptVaultText(JSON.stringify(value), key), sealed_key,
+    })));
+    globalThis.fetch = (async () => new Response(JSON.stringify({ data: { topics: rows, next_id: '' } }))) as typeof fetch;
+    const opened = await listKnowledgeTopics(topic.project_id, key);
+    assert.deepEqual(opened.map((row) => row.locked ?? false), [true, true, true, true, true, false]);
+    assert.ok(opened.slice(0, -1).every((row) => row.header.title === 'Encrypted topic'));
+    assert.equal(opened.at(-1)?.header.title, topic.header.title);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('Malformed decrypted sources are unreadable and cannot be saved as a partial replacement', async () => {
+  installWindowShim();
+  const savedFetch = globalThis.fetch;
+  const capture = installFetchCapture();
+  try {
+    const { key: slug, ...header } = topic.header;
+    const valid = topic.sections[0];
+    const claim = valid.claims[0];
+    const withSources = (sources: unknown) => ({ ...valid, claims: [{ ...claim, sources }] });
+    const sectionBodies = [
+      valid, withSources([null]), withSources([{ kind: 'unrecognized', id: 'abc123' }]),
+      withSources([{ kind: 'task', id: {} }]), withSources([{ kind: 'task', id: ' ' }]),
+      { ...valid, title: 15 }, { ...valid, claims: [{ ...claim, text: ' ' }] },
+      withSources(null),
+    ];
+    const opened = await openKnowledgeTopic({
+      topic_id: 'ktop_example', project_id: topic.project_id, template_id: topic.template_id, revision: 1,
+      header: await encryptVaultText(JSON.stringify(header), key), sealed_key: await encryptVaultText(slug, key),
+      sections: await Promise.all(sectionBodies.map((section) => encryptVaultText(JSON.stringify(section), key))),
+    }, key);
+    assert.equal(opened.unreadableSections, 6);
+    assert.deepEqual(opened.sections, [valid, { ...valid, claims: [{ ...claim, sources: [] }] }]);
+    await assert.rejects(writeKnowledgeTopic({ action: 'replace', topic: opened }, key), /Unlock all sections/);
+    assert.equal(capture.requests.length, 0);
+    await writeKnowledgeTopic({ action: 'metadata', topic: opened }, key);
+    assert.deepEqual(capture.requests[0].body.write.sections, []);
+  } finally {
+    globalThis.fetch = savedFetch;
   }
 });
