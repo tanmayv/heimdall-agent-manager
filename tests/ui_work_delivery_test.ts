@@ -411,3 +411,30 @@ test('Commit uses the selected dirty diagnostic on both Delivery surfaces withou
     }
   });
 });
+
+test('Saved submitted delivery labels exact proof separately from a later live head', async () => {
+  await harness(async ({ components, container, render, expand, responses }) => {
+    const route = '/api/v1/tasks/submitted/delivery';
+    const saved = { ...ref, submitted_head_sha: 'dddddddddddd' };
+    responses.set(route, { task: {
+      task_id: 'submitted', title: 'Submitted ticket', bucket: 'unknown',
+      refs: [
+        { ...saved, bucket: 'not_landed', submitted_dest_sha: 'eeeeeeeeeeee' },
+        { ...saved, clone_id: 8, head_sha: '', bucket: 'landed', submitted_dest_sha: 'ffffffffffff' },
+        { ...saved, clone_id: 9, head_sha: '', bucket: 'unknown' },
+      ],
+    } });
+    await render(React.createElement(components.TicketDeliverySection, {
+      chainId: 'main', taskId: 'submitted', bucket: 'unknown', onOpenTicket() {},
+    }));
+    await expand(container.querySelector('details'));
+    const rows = [...container.querySelectorAll('tbody tr')];
+    assert.equal(rows.length, 3);
+    assert.ok(rows[0].querySelector('[aria-label="Pending"]'));
+    assert.match(rows[0].textContent, /ticket\/measure · abc12345/);
+    assert.match(rows[0].textContent, /Submitted dddddddd · Destination eeeeeeee/);
+    assert.ok(rows[1].querySelector('[aria-label="Landed"]'));
+    assert.match(rows[1].textContent, /Ancestor match/);
+    assert.ok(rows[2].querySelector('[aria-label="Unverified"]'));
+  });
+});

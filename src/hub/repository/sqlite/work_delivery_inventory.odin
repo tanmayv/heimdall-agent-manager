@@ -8,7 +8,8 @@ SELECT k.revision,k.directory,k.task,k.branch,k.removed,
        CASE WHEN k.task='' THEN coalesce(d.path,p.path) END,
        CASE WHEN k.task='' THEN d.destination_ref END,
        CASE WHEN k.task='' THEN coalesce(d.vcs_kind,CASE WHEN p.clone_id IS NOT NULL THEN 'git' END) END,
-       w.base_sha,w.head_sha,w.bucket,w.manual,w.creation_id
+       w.base_sha,w.head_sha,w.bucket,w.manual,w.creation_id,w.submitted_event_id,
+       CASE WHEN json_extract(s.submitted_commits,'$.state')='complete' THEN s.head_sha END
 FROM wd_inventory_keys k
 `
 WD_INVENTORY_SCOPE :: `
@@ -21,6 +22,8 @@ LEFT JOIN vcs_repos pr ON pr.repo_id=p.repo_id AND pr.owner_user_id=k.owner
 LEFT JOIN bridges pb ON pb.bridge_id=p.bridge_id AND pb.owner_user_id=k.owner
 LEFT JOIN task_work_refs w ON k.removed=0 AND k.task<>''
  AND w.task_id=k.task AND w.clone_id=k.clone AND w.branch=k.branch
+LEFT JOIN task_work_checkpoints s ON s.task_id=w.task_id AND s.event_id=w.submitted_event_id
+ AND s.event_id>0 AND s.stage='done'
 WHERE k.owner=?1 AND k.bridge=?2 AND k.revision>?3 AND k.revision<=?4
   AND (k.revision,k.directory,k.task,k.branch)>(?5,?6,?7,?8)
   AND (k.removed=1 OR k.directory NOT GLOB 'wdpath:*' OR
@@ -71,6 +74,7 @@ wd_inventory :: proc(ctx: rawptr, owner, bridge: string, q: domain.Work_Inventor
 			removed=sqlite3_column_int64(stmt,4)!=0,revision=sqlite3_column_int64(stmt,0),
 			path=wd_column(stmt,5),destination_ref=wd_column(stmt,6),vcs_kind=wd_column(stmt,7),
 			base_sha=wd_column(stmt,8),head_sha=wd_column(stmt,9),manual=sqlite3_column_int64(stmt,11)!=0,creation_id=wd_column(stmt,12),
+			submitted_event_id=sqlite3_column_int64(stmt,13),submitted_head_sha=wd_column(stmt,14),
 		}
 		if !item.removed && item.task_id!="" do item.bucket=wd_bucket_text(int(sqlite3_column_int64(stmt,10)))
 		append(&rows,item)

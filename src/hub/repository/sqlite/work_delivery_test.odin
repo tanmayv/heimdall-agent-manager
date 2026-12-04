@@ -1313,7 +1313,7 @@ test_wd_CX_H10_integration_notice_keys_stay_one_indexed_statement_at_two_scales 
 			trace: WD_Trace
 			batch: domain.Work_Integration_Batch
 			wd_trace(f.conn.db,1,wd_test_trace,&trace)
-			err := wd_integration_events(&f.conn,rows,"alice","chain_a",&batch)
+			err := wd_integration_events(&f.conn,rows,"alice","chain_a",0,&batch)
 			wd_trace(f.conn.db,0,nil,nil)
 			testing.expect_value(t,err.code,domain.Error_Code.None)
 			testing.expect_value(t,trace.count,1)
@@ -1606,4 +1606,88 @@ test_wd_path_inventory_migration_backfills_existing_registrations :: proc(t: ^te
 	migrated, err = run_migrations(&f.conn)
 	testing.expect(t,migrated,err.message)
 	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='alice' AND bridge='bridge_a'"),before+1)
+}
+
+@(test)
+test_wd_submitted_delivery_report_is_fenced_by_attempt_and_destination :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	reg := domain.Work_Registration{
+		directory_id="dir_a",branch="heimdall/task_0000",base_sha=WD_HEAD_A,
+		base_source="origin_fetched",destination_ref="origin/main",repo=wd_sample().repo,
+		creation_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+	err := delivery.register_created(&f.service,f.bridge,"task_0000",reg)
+	if !testing.expect(t,err.code==.None,err.message) do return
+	baseline,_,_ := wd_inventory(&f.conn,"alice","bridge_a",{since=-1,limit=10})
+	u,ok,begin_err := iface.unit_of_work_begin(&f.factory)
+	if !testing.expect(t,ok,begin_err.message) do return
+	defer if u.ctx!=nil do iface.unit_of_work_rollback(&u)
+	for i in 0..<2 {
+		head := WD_HEAD_B if i==0 else WD_HEAD_C
+		event := i64(10+i)
+		input := domain.Work_Checkpoint_Input{
+			owner="alice",task="task_0000",bridge="bridge_a",path="/repo/.heimdall/worktrees/task_0000",branch=reg.branch,
+			head=head,stage="submit",at=100,event_id=event,submitted_base=reg.base_sha,
+			submitted_commits_json=fmt.tprintf(`{{"base_sha":"%s","state":"complete","commits":["%s"]}}`,reg.base_sha,head),
+		}
+		cp := &u.repos.work_delivery
+		err=cp.checkpoint(cp.ctx,input)
+		if !testing.expect(t,err.code==.None,err.message) do return
+	}
+	cp := &u.repos.work_delivery
+	err=cp.checkpoint(cp.ctx,{owner="alice",task="task_0000",stage="done",at=200,event_id=11})
+	if !testing.expect(t,err.code==.None,err.message) do return
+	_,err=iface.unit_of_work_commit(&u)
+	u={}
+	if !testing.expect(t,err.code==.None,err.message) do return
+	if !testing.expect(t,exec(&f.conn,"UPDATE tasks SET state='done' WHERE task_id='task_0000'")) do return
+	delta,_,derr := wd_inventory(&f.conn,"alice","bridge_a",{since=baseline.inventory_revision,limit=10})
+	if !testing.expect(t,derr.code==.None && len(delta.items)==1,derr.message) do return
+	testing.expect_value(t,delta.items[0].submitted_event_id,i64(11))
+	testing.expect_value(t,delta.items[0].submitted_head_sha,WD_HEAD_C)
+
+	legacy := wd_work()
+	legacy.branch,legacy.base_sha,legacy.bucket=reg.branch,reg.base_sha,"landed"
+	report := wd_sample({legacy})
+	report.inventory_revision=delta.inventory_revision
+	wd_apply_ok(t,&f,report)
+	testing.expect_value(t,wd_scalar(&f,"SELECT bucket FROM task_work_state"),i64(2))
+	report.rows[0].submitted_event_id=10 // rejected attempt, even with a current inventory revision
+	report.rows[0].submitted_bucket,report.rows[0].submitted_dest_sha="landed",WD_HEAD_B
+	report.origin_tip=domain.Work_Origin_Tip{sha=WD_HEAD_B,fetched_at="2026-12-04T00:00:00Z"}
+	wd_apply_ok(t,&f,report)
+	testing.expect_value(t,wd_scalar(&f,"SELECT bucket FROM task_work_state"),i64(2))
+
+	report.rows[0].submitted_event_id=11
+	report.rows[0].submitted_bucket="not_landed"
+	wd_apply_ok(t,&f,report)
+	testing.expect_value(t,wd_scalar(&f,"SELECT bucket FROM task_work_state"),i64(3))
+	report.rows[0].head_sha="" // actual workspace already retired
+	report.rows[0].submitted_bucket,report.rows[0].submitted_dest_sha="landed",WD_HEAD_C
+	report.origin_tip=domain.Work_Origin_Tip{sha=WD_HEAD_C,fetched_at="2026-12-04T00:05:00Z"}
+	wd_apply_ok(t,&f,report)
+	got,_,rerr := f.repos.work_delivery.task_delivery(&f.conn,"alice","task_0000",{limit=10})
+	if !testing.expect(t,rerr.code==.None && len(got.task.refs)==1 && len(got.checkpoints)==3,rerr.message) do return
+	testing.expect_value(t,got.task.bucket,"landed")
+	testing.expect_value(t,got.task.refs[0].head_sha,"")
+	testing.expect_value(t,got.task.refs[0].submitted_head_sha,WD_HEAD_C)
+	testing.expect_value(t,got.task.refs[0].submitted_dest_sha,WD_HEAD_C)
+	for point in got.checkpoints {
+		commits, present := point.submitted_commits.?
+		if !testing.expect(t,present && len(commits.commits)==1) do return
+		testing.expect_value(t,commits.commits[0],point.head_sha)
+	}
+	report.rows[0]=legacy
+	wd_apply_ok(t,&f,report)
+	testing.expect_value(t,wd_scalar(&f,"SELECT bucket FROM task_work_state"),i64(0))
+
+	// A target change fences the old snapshot without discarding submit facts.
+	if !testing.expect(t,exec(&f.conn,"UPDATE task_chain_directories SET destination_ref='origin/release' WHERE directory_id='dir_a'")) do return
+	testing.expect_value(t,wd_scalar(&f,"SELECT bucket FROM task_work_state"),i64(2))
+	testing.expect_value(t,delivery.apply_report(&f.service,f.bridge,report).code,domain.Error_Code.Conflict)
+	if !testing.expect(t,exec(&f.conn,"UPDATE tasks SET state='ready' WHERE task_id='task_0000'")) do return
+	testing.expect_value(t,wd_scalar(&f,"SELECT submitted_event_id FROM task_work_refs"),i64(0))
+	testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_checkpoints"),i64(3))
 }

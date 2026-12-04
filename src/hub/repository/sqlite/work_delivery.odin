@@ -84,15 +84,16 @@ LIMIT 1
 // managed ref's membership key, not the bridge-wide watermark, so unrelated
 // inventory changes do not invalidate a pending batch.
 WD_VALIDATE_SCOPE :: `
-SELECT CASE WHEN w.directory_id=?5 AND w.creation_id<>'' AND coalesce(k.revision>?6,1)
+SELECT CASE WHEN w.directory_id=?5 AND (w.creation_id<>'' OR coalesce(j.value->>'submitted_event_id',0)>0) AND coalesce(k.revision>?6,1)
        THEN 2 ELSE 1 END
 FROM json_each(?1) j
 LEFT JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
 LEFT JOIN task_work_refs w ON w.task_id=t.task_id AND w.clone_id=?4 AND w.branch=j.value->>'branch'
-LEFT JOIN wd_inventory_keys k ON w.creation_id<>'' AND k.owner=?2 AND k.bridge=?7
+LEFT JOIN wd_inventory_keys k ON (w.creation_id<>'' OR coalesce(j.value->>'submitted_event_id',0)>0)
+  AND k.owner=?2 AND k.bridge=?7
   AND k.directory=?5 AND k.task=w.task_id AND k.branch=w.branch AND k.clone=w.clone_id AND k.removed=0
 WHERE t.task_id IS NULL OR (w.directory_id IS NOT NULL AND w.directory_id<>?5)
- OR (w.creation_id<>'' AND (coalesce(k.revision>?6,1)
+ OR ((w.creation_id<>'' OR coalesce(j.value->>'submitted_event_id',0)>0) AND (coalesce(k.revision>?6,1)
      OR (j.value->>'base_sha'<>'' AND w.base_sha<>j.value->>'base_sha')))
 LIMIT 1
 `
@@ -110,32 +111,45 @@ WD_OBSERVATIONS :: `
 WITH observed AS MATERIALIZED (
   SELECT t.task_id,j.value->>'branch' AS branch,j.value->>'base_sha' AS base_sha,
          j.value->>'head_sha' AS head_sha,
-         CASE j.value->>'bucket'
+         CASE WHEN w.submitted_event_id>0 THEN
+           CASE WHEN j.value->>'submitted_bucket'='landed' THEN 0
+                WHEN j.value->>'submitted_bucket'='not_landed' THEN 3 ELSE 2 END
+         ELSE CASE j.value->>'bucket'
            WHEN 'landed' THEN 0 WHEN 'no_work' THEN 1 WHEN 'unknown' THEN 2
-           WHEN 'not_landed' THEN 3 WHEN 'unpushed' THEN 4 WHEN 'uncommitted' THEN 5 ELSE 6 END AS bucket,
-         CASE j.value->>'cause'
+           WHEN 'not_landed' THEN 3 WHEN 'unpushed' THEN 4 WHEN 'uncommitted' THEN 5 ELSE 6 END END AS bucket,
+         CASE WHEN w.submitted_event_id>0 THEN 0 ELSE CASE j.value->>'cause'
            WHEN 'conflict' THEN 1 WHEN 'diverged' THEN 2 WHEN 'push_rejected' THEN 3
-           WHEN 'stale_base' THEN 4 WHEN 'wrong_base' THEN 5 ELSE 0 END AS cause,
-         (j.value->>'landed_local')+2*(j.value->>'stale_base_possible') AS flags
+           WHEN 'stale_base' THEN 4 WHEN 'wrong_base' THEN 5 ELSE 0 END END AS cause,
+         CASE WHEN w.submitted_event_id>0 THEN 0 ELSE (j.value->>'landed_local')+2*(j.value->>'stale_base_possible') END AS flags,
+         coalesce(j.value->>'submitted_dest_sha','') AS submitted_dest_sha
   FROM json_each(?1) j
   CROSS JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
   LEFT JOIN task_work_state s ON s.task_id=t.task_id
-  WHERE s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done'))
+  LEFT JOIN task_work_refs w ON w.task_id=t.task_id AND w.clone_id=?4 AND w.branch=j.value->>'branch'
+  WHERE coalesce(w.submitted_event_id,0)=coalesce(j.value->>'submitted_event_id',0)
+  AND (w.submitted_event_id>0 OR s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done')))
+  AND (coalesce(j.value->>'submitted_dest_sha','')='' OR EXISTS (
+    SELECT 1 FROM task_work_checkpoints p
+    WHERE p.task_id=w.task_id AND p.event_id=w.submitted_event_id AND p.event_id>0 AND p.stage='done'
+      AND json_extract(p.submitted_commits,'$.state')='complete'
+  ))
 )
-INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
-SELECT task_id,?4,nullif(?5,''),branch,base_sha,head_sha,bucket,cause,flags,unixepoch(),(SELECT bridge_id FROM vcs_clones WHERE clone_id=?4)
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id,submitted_dest_sha)
+SELECT task_id,?4,nullif(?5,''),branch,base_sha,head_sha,bucket,cause,flags,unixepoch(),(SELECT bridge_id FROM vcs_clones WHERE clone_id=?4),submitted_dest_sha
 FROM observed WHERE true
 ON CONFLICT(task_id,clone_id,branch) DO UPDATE SET
   base_sha=coalesce(nullif(task_work_refs.base_sha,''),excluded.base_sha),
-  head_sha=excluded.head_sha,bucket=excluded.bucket,cause=excluded.cause,flags=excluded.flags,offline=0,
+  head_sha=excluded.head_sha,bucket=excluded.bucket,cause=excluded.cause,flags=excluded.flags,offline=0,submitted_dest_sha=excluded.submitted_dest_sha,
   reported_at=CASE WHEN
     task_work_refs.reported_at=0 OR (task_work_refs.base_sha='' AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
     OR task_work_refs.bucket<>excluded.bucket OR task_work_refs.cause<>excluded.cause OR task_work_refs.flags<>excluded.flags
+    OR task_work_refs.submitted_dest_sha<>excluded.submitted_dest_sha
     THEN excluded.reported_at ELSE task_work_refs.reported_at END
 WHERE task_work_refs.directory_id IS excluded.directory_id AND (
   task_work_refs.reported_at=0 OR (task_work_refs.base_sha='' AND excluded.base_sha<>'') OR task_work_refs.head_sha<>excluded.head_sha
   OR task_work_refs.bucket<>excluded.bucket OR task_work_refs.cause<>excluded.cause
-  OR task_work_refs.flags<>excluded.flags OR task_work_refs.offline<>0)
+  OR task_work_refs.flags<>excluded.flags OR task_work_refs.offline<>0
+  OR task_work_refs.submitted_dest_sha<>excluded.submitted_dest_sha)
 RETURNING task_id
 `
 
@@ -187,13 +201,15 @@ SELECT t.task_id,j.value->>'head_sha',j.value->>'dest_sha',
 FROM json_each(?1) j
 CROSS JOIN tasks t ON t.task_id=j.value->>'task_id' AND t.owner_user_id=?2 AND t.chain_id=?3
 LEFT JOIN task_work_state s ON s.task_id=t.task_id
-WHERE j.value->>'bucket'='needs_integration'
+WHERE j.value->>'bucket'='needs_integration' AND coalesce(j.value->>'submitted_event_id',0)=0
+  AND NOT EXISTS (SELECT 1 FROM task_work_refs w WHERE w.task_id=t.task_id AND w.clone_id=?4
+                  AND w.branch=j.value->>'branch' AND w.submitted_event_id>0)
   AND (s.bucket IS NULL OR (s.bucket<>0 AND (s.bucket<>1 OR t.state<>'done')))
 RETURNING task_id, head_sha, dest_sha, cause
 `
 
-wd_integration_events :: proc(conn: ^Conn, rows, owner, chain: string, batch: ^domain.Work_Integration_Batch) -> domain.Domain_Error {
-	args := [?]WD_Arg{rows, owner, chain}
+wd_integration_events :: proc(conn: ^Conn, rows, owner, chain: string, clone: i64, batch: ^domain.Work_Integration_Batch) -> domain.Domain_Error {
+	args := [?]WD_Arg{rows, owner, chain, clone}
 	stmt, err := wd_prepare(conn, WD_INTEGRATION_EVENTS, args[:])
 	if err.code != .None do return err
 	defer sqlite3_finalize(stmt)
@@ -314,7 +330,7 @@ wd_report :: proc(ctx: rawptr, owner, bridge: string, r: domain.Work_Report, fet
 		if err.code != .None do return err
 	}
 	if len(r.rows) > 0 {
-		err = wd_integration_events(conn,rows,owner,chain,integration)
+		err = wd_integration_events(conn,rows,owner,chain,clone,integration)
 		if err.code != .None do return err
 		err = wd_apply_observations(conn,rows,owner,chain,clone,"" if path_scope else r.directory_id)
 		if err.code != .None do return err

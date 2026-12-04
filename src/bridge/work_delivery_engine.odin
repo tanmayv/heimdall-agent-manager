@@ -28,7 +28,8 @@ wd_take_change :: proc(d: ^WD_Debounce, now: i64) -> bool {
 
 WD_Tracked :: struct {
 	key: WD_Key,
-	base, head, bucket, creation_id: string,
+	base, head, bucket, creation_id, submitted_head: string,
+	submitted_event_id: i64,
 	inventory_revision: i64,
 	manual, needs_scan, push_rejected: bool,
 	seen, detail_at, detail_retry_at: i64,
@@ -92,7 +93,7 @@ wd_forget_ref :: proc(d: ^WD_Directory, r: ^WD_Tracked) {
 	wd_report_forget(&d.reporter,r.key)
 	wd_delete_observation(r.observation)
 	delete(r.key.task_id); delete(r.key.branch)
-	delete(r.base); delete(r.head); delete(r.bucket); delete(r.creation_id)
+	delete(r.base); delete(r.head); delete(r.bucket); delete(r.creation_id); delete(r.submitted_head)
 	free(r)
 }
 
@@ -246,7 +247,8 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 			d.refs[r.key]=r
 			r.needs_scan=true
 		}
-		if item.creation_id!=r.creation_id || (item.creation_id!="" && item.revision!=r.inventory_revision) {
+		if item.creation_id!=r.creation_id || (item.creation_id!="" && item.revision!=r.inventory_revision) ||
+			r.submitted_event_id!=item.submitted_event_id || r.submitted_head!=item.submitted_head_sha {
 			// Reopen can reuse the same name and base. A retained ref can
 			// also be re-announced after a remap. In either case the old
 			// evidence must not be sent under the new watermark.
@@ -259,6 +261,8 @@ wd_inventory_apply :: proc(e: ^WD_Engine, items: []domain.Work_Inventory_Item, f
 			wd_string_update(&r.creation_id,item.creation_id)
 		}
 		if r.base!=item.base_sha || r.manual!=item.manual do r.needs_scan=true
+		r.submitted_event_id=item.submitted_event_id
+		wd_string_update(&r.submitted_head,item.submitted_head_sha)
 		wd_string_update(&r.base,item.base_sha)
 		wd_string_update(&r.head,item.head_sha)
 		wd_string_update(&r.bucket,item.bucket)
@@ -354,7 +358,7 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 	d.detail_retry_at=0
 	for _, r in d.refs {
 		retry_due := r.detail_retry_at!=0 && now>=r.detail_retry_at
-		if r.bucket=="landed" || r.observation.bucket=="landed" {
+		if r.submitted_event_id==0 && (r.bucket=="landed" || r.observation.bucket=="landed") {
 			// Complete pending stats for the last observation without reviving
 			// delivery tracking or updating the other historical diagnostics.
 			if retry_due {
@@ -374,7 +378,7 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 			continue
 		}
 		r.needs_scan=false
-		item := domain.Work_Inventory_Item{directory_id=d.id,task_id=r.key.task_id,branch=r.key.branch,base_sha=r.base}
+		item := domain.Work_Inventory_Item{directory_id=d.id,task_id=r.key.task_id,branch=r.key.branch,base_sha=r.base,submitted_event_id=r.submitted_event_id,submitted_head_sha=r.submitted_head}
 		fetch_failed := d.fetch!=nil && d.fetch.failed
 		row := domain.Work_Observation{task_id=item.task_id,branch=item.branch,base_sha=item.base_sha,bucket="unknown",stale_base_possible=fetch_failed}
 		diag: WD_Diagnostic
@@ -394,6 +398,22 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 		} else if observe && branch_checked {
 			row,diag=wd_scan_ref(e.git,e.cache,&repo,item,r.push_rejected,fetch_failed)
 		}
+		if item.submitted_event_id>0 {
+			// Exact proof neither needs a live source ref nor depends on
+			// whether the origin fetch also checked that source branch.
+			if ok {
+				ref := strings.concatenate({"refs/heads/",name},context.temp_allocator)
+				row.head_sha=repo.refs[ref].sha
+				wd_scan_submission(e.git,e.cache,&repo,item,configured!="" || (path_scope && witnessed),witnessed && !fetch_failed,&row)
+			} else {
+				row.submitted_event_id,row.submitted_bucket=item.submitted_event_id,"unknown"
+			}
+			if row.submitted_bucket!=r.observation.submitted_bucket || row.submitted_dest_sha!=r.observation.submitted_dest_sha {
+				// An unacked proof cannot be retried past a newer scan of
+				// the same submission (including a failed refresh).
+				wd_report_forget(&d.reporter,r.key)
+			}
+		}
 		if row!=r.observation {
 			next := wd_clone_observation(row)
 			wd_delete_observation(r.observation)
@@ -411,6 +431,7 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 		for key, r in d.refs {
 			ref := strings.concatenate({"refs/heads/",strings.trim_prefix(key.branch,"refs/heads/")},context.temp_allocator)
 			claimed[ref]=true
+			if r.submitted_head!="" do slots[wd_ref_slot(d.id,key.branch,"submitted",repo.cache_scope)]=true
 			if (r.detail_retry_at!=0 || (r.bucket!="landed" && r.observation.bucket!="landed")) && ref in repo.refs {
 				for role in ([]string{"dest","local","base"}) do slots[wd_ref_slot(d.id,ref,role,repo.cache_scope)]=true
 			}
@@ -578,7 +599,7 @@ bridge_work_delivery_connected :: proc() {
 
 bridge_work_delivery_worker :: proc() {
 	defer sync.atomic_store(&bridge_wd_running,false)
-	e := WD_Engine{git={run=wd_git_process},post=wd_report_http,inventory=wd_inventory_http,details=&bridge_wd_details,fetch_ms=WD_FETCH_DEFAULT_MS}
+	e := WD_Engine{git={run=wd_git_process,run_exact=wd_git_exact_process},post=wd_report_http,inventory=wd_inventory_http,details=&bridge_wd_details,fetch_ms=WD_FETCH_DEFAULT_MS}
 	defer wd_engine_destroy(&e)
 	cache_dir, found := bridge_vault_bridge_dir(bridge_config.daemon_id)
 	defer delete(cache_dir)

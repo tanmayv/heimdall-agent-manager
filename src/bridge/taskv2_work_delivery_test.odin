@@ -1,6 +1,7 @@
 package main
 
 import "core:encoding/json"
+import domain "odin_test:hub/domain"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -155,9 +156,24 @@ test_taskv2_submit_enrichment_uses_creation_base_despite_later_peek :: proc(t: ^
 	defer delete(narrow)
 	testing.expect(t,!strings.contains(narrow,"task-first.txt") && strings.contains(narrow,"task-second.txt"),narrow)
 
+	// The legacy file diff can be overridden, but immutable delivery evidence
+	// always uses the placed worktree's recorded base and captured HEAD.
+	captured: struct { vcs: struct { submitted_commits: domain.Work_Submitted_Commits } }
+	if !testing.expect(t,json.unmarshal_string(narrow,&captured,allocator=context.temp_allocator)==nil) do return
+	evidence := captured.vcs.submitted_commits
+	testing.expect_value(t,evidence.state,"complete")
+	testing.expect_value(t,evidence.base_sha,base)
+	testing.expect_value(t,len(evidence.commits),2)
+	if len(evidence.commits)==2 {
+		testing.expect_value(t,evidence.commits[0],head)
+		testing.expect_value(t,evidence.commits[1],first)
+	}
 	// Legacy/manual registration can know the clone root even when the
 	// selected task branch is checked out in a linked worktree elsewhere.
 	testing.expect(t,os.remove(taskv2_creation_path(workdir,branch))==nil)
+	missing := bridge_taskv2_enrich_lease_params("agent.lease.submit",override,{agent_instance_id="test_wd3_submit"})
+	defer delete(missing)
+	testing.expect(t,strings.contains(missing,`"state":"missing_base"`),missing)
 	registered := strings.concatenate({
 		`{"registered_workdir":"`,f.path,`","registered_branch":"`,branch,
 		`","registered_base_sha":"`,base,`","cwd":"`,f.path,`"}`,
