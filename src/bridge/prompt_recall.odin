@@ -2,6 +2,9 @@ package main
 
 import "core:c"
 import "core:crypto"
+import "core:crypto/hash"
+import "core:encoding/hex"
+import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
@@ -30,36 +33,31 @@ prompt_recall_destroy :: proc(selection: ^Prompt_Recall) {
 	selection^ = {}
 }
 
-bridge_prompt_recall :: proc(pack, project: string, include_memory := false) -> Prompt_Recall {
+bridge_prompt_recall :: proc(pack, project: string, prose: Bridge_Task_Md_Prose, include_memory := false) -> Prompt_Recall {
 	if !bridge_config.recall_prompt_context_enabled || pack == "" do return {}
 	owner := bridge_enrolled_owner_user_id_try(bridge_config.daemon_id)
-	if owner == "" do return {}
+	return bridge_prompt_recall_via(pack, project, owner, prose, include_memory, &bridge_task_chain_search_state)
+}
+
+bridge_prompt_recall_via :: proc(pack, project, owner: string, prose: Bridge_Task_Md_Prose, include_memory: bool,
+	state: ^Task_Chain_Search_State) -> Prompt_Recall {
+	// Use only the already-opened brief. Unavailable key material leaves a
+	// marker in the mandatory render and makes enrichment ineligible.
+	if owner == "" || !prompt_recall_plain(prose.title) || !prompt_recall_plain(prose.goal) do return {}
 	ta := context.temp_allocator
 	task, _ := jsonx.extract_raw_object(pack, "task", true, ta)
 	chain, _ := jsonx.extract_raw_object(pack, "chain", true, ta)
-	brief, ok := jsonx.extract_raw_object(pack, "brief", true, ta)
-	if !ok do brief, _ = jsonx.extract_raw_object(task, "brief", true, ta)
 	scope := Recall_Closeness{
 		project, jsonx.extract_string(chain, "chain_id", "", true, ta),
 		jsonx.extract_string(pack, "task_id", jsonx.extract_string(task, "task_id", "", true, ta), true, ta),
 	}
 	if scope.chain == "" || scope.task == "" do return {}
-	// Use the brief, never the completed pack (which contains history and
-	// instructions unrelated to the current retrieval intent).
-	title := bridge_taskv2_decrypt_field(jsonx.extract_string(task, "title", "", true, ta), ta)
-	raw_goal := jsonx.extract_string(brief, "goal", "", true, ta)
-	if raw_goal == "" do raw_goal = jsonx.extract_string(task, "description", "", true, ta)
-	goal := bridge_taskv2_decrypt_field(raw_goal, ta)
-	defer {
-		for text in ([?]string{title, goal}) {
-			if len(text) > 0 do crypto.zero_explicit(raw_data(text), len(text))
-		}
-	}
-	if !prompt_recall_plain(title) || !prompt_recall_plain(goal) do return {}
+	title := strings.trim_space(prose.title)
+	goal := strings.trim_space(prose.goal)
+	if title == goal do title = ""
 	query := strings.concatenate({bridge_taskv2_utf8_head(title, 300), " ", bridge_taskv2_utf8_head(goal, 700)}, ta)
 	defer crypto.zero_explicit(raw_data(query), len(query))
-	return prompt_recall_select(&bridge_task_chain_search_state, strings.trim_space(query),
-		owner, scope, include_memory, time.now())
+	return prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now())
 }
 
 prompt_recall_plain :: proc(text: string) -> bool {
@@ -114,7 +112,52 @@ prompt_recall_current :: proc(selection: ^Prompt_Recall) -> bool {
 	state := selection.state
 	if state == nil || !sync.rw_mutex_try_shared_lock(&state.mutex) do return false
 	defer sync.rw_mutex_shared_unlock(&state.mutex)
-	return !state.vault_locked && selection.vault_generation == state.vault_generation
+	return !state.vault_locked && !state.stale && selection.vault_generation == state.vault_generation
+}
+
+// This marker only authorizes keeping the already-delivered prompt. It
+// contains no pack, excerpt, or memory IDs and is never sent to the Hub.
+PROMPT_BOOTSTRAP_MARKER_PREFIX :: "local-recall:"
+
+prompt_recall_bootstrap_stamp :: proc() -> string {
+	if !bridge_config.recall_prompt_context_enabled do return ""
+	boot := bridge_unseal_boot_id_try()
+	if boot == "" do return ""
+	state := &bridge_task_chain_search_state
+	if !sync.rw_mutex_try_shared_lock(&state.mutex) do return ""
+	defer sync.rw_mutex_shared_unlock(&state.mutex)
+	if state.vault_locked || state.stale || !state.index.recall_ready do return ""
+	return fmt.tprintf("%s:%d", boot, state.vault_generation)
+}
+
+prompt_recall_pack_marker :: proc(pack, stamp: string) -> string {
+	if stamp == "" do return ""
+	ta := context.temp_allocator
+	value, err := json.parse_string(pack, .JSON, true, ta)
+	obj, ok := value.(json.Object)
+	if err != nil || !ok do return ""
+	// Bootstrap may register the worktree before the first lease read.
+	// These three decorations are not rendered in TASK.md. All other
+	// fields, including workdir, lease phase, requirements and findings, bind
+	// the marker. Canonical keys make differing wire serializations equivalent.
+	strip_registration :: proc(obj: json.Object) -> json.Object {
+		p := obj
+		for name in ([?]string{"registered_workdir", "registered_branch", "registered_base_sha"}) do delete_key(&p, name)
+		return p
+	}
+	if place, found := obj["placement"].(json.Object); found do obj["placement"] = strip_registration(place)
+	if lease, found := obj["lease"].(json.Object); found {
+		if place, exists := lease["placement"].(json.Object); exists do lease["placement"] = strip_registration(place)
+		obj["lease"] = lease
+	}
+	wire, merr := json.marshal(obj, json.Marshal_Options{sort_maps_by_key=true}, ta)
+	if merr != nil do return ""
+	data := strings.concatenate({stamp, "\n", string(wire)}, ta)
+	defer crypto.zero_explicit(raw_data(data), len(data))
+	defer crypto.zero_explicit(raw_data(wire), len(wire))
+	buf: [32]byte
+	hash.hash_string_to_buffer(.SHA256, data, buf[:])
+	return strings.concatenate({PROMPT_BOOTSTRAP_MARKER_PREFIX, string(hex.encode(buf[:], ta))}, ta)
 }
 
 prompt_recall_first_line :: proc(text: string) -> string {

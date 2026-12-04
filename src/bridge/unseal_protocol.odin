@@ -149,6 +149,15 @@ bridge_unseal_boot_id :: proc() -> string {
 	return string(g_bridge_boot_id_buf[:])
 }
 
+// The bootstrap marker is process-scoped. Reuse an already initialized ID
+// without waiting for key generation or any vault work.
+bridge_unseal_boot_id_try :: proc() -> string {
+	if !sync.mutex_try_lock(&g_bridge_ecdh_mu) do return ""
+	defer sync.mutex_unlock(&g_bridge_ecdh_mu)
+	if !g_bridge_ecdh_initialized do return ""
+	return strings.clone(string(g_bridge_boot_id_buf[:]), context.temp_allocator)
+}
+
 // ── Hub-blind pairing (plan §1 "Pairing") ──────────────────────────────────
 // `ham-bridge enroll` draws a secret pairing code, prints it for the operator and
 // keeps only the derived keys, in memory, for the life of the enrollment. The FIRST

@@ -3,6 +3,7 @@ package main
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -10,6 +11,7 @@ import "core:testing"
 import "core:time"
 import contracts "odin_test:contracts"
 import recall_eval "odin_test:lib/recall_eval"
+import vault "odin_test:lib/vault"
 
 PROMPT_TEST_PACK :: `{"task_id":"task_current","task":{"title":"Resolve FTS lock regression"},
 "brief":{"goal":"FTS timeout SQLite lock regression"},"chain":{"chain_id":"chain_current",
@@ -93,7 +95,7 @@ prompt_recall_files_share_ranked_scoped_selection :: proc(t: ^testing.T) {
 	testing.expect(t, strings.index(mem, "Habit first") < strings.index(mem, "Project first"))
 	testing.expect(t, strings.index(mem, "Project first") < strings.index(mem, "Role first"))
 	testing.expect(t, strings.index(mem, "Role first") < strings.index(mem, "FTS timeout SQLite lock regression"))
-	testing.expect(t, !strings.contains(mem, "Newest unrelated") && !strings.contains(mem, "Unapproved role memory"))
+	testing.expect(t, !strings.contains(mem, "### Newest unrelated") && !strings.contains(mem, "Unapproved role memory"))
 	testing.expect(t, len(ids) == 4 && ids[3] == "mem_ranked")
 
 	prior := make([dynamic]string)
@@ -119,6 +121,111 @@ prompt_recall_files_share_ranked_scoped_selection :: proc(t: ^testing.T) {
 	without_authority := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&selection)
 	defer delete(without_authority)
 	testing.expect(t, !strings.contains(without_authority, "mem_ranked"))
+}
+
+@(test)
+prompt_recall_ranked_memory_preserves_exact_fit_overflow_lookup :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_index_close(&state.index)
+	if !testing.expect(t, prompt_test_seed(&state)) do return
+	recall := prompt_test_retrieve(&state, 1*time.Second)
+	defer prompt_recall_destroy(&recall)
+	if !testing.expect(t, recall.available) do return
+	entry :: "\n\n### FTS rule\nType: fact\n\nOlder but pertinent"
+	blob := contracts.Bootstrap_Memory_Blob{
+		agent_id="agt_scope", agent_budget_bytes=len(BOOTSTRAP_MEMORY_HEADER)+len(entry),
+		entries={
+			{id="mem_newest", title="Newer rule", body="Newer", created_at="2026-11-26"},
+			{id="mem_ranked", title="FTS rule", body="Older but pertinent", created_at="2026-08-01"},
+		},
+	}
+	out := bridge_bootstrap_render_memory(blob, recall=&recall)
+	defer delete(out)
+	testing.expect_value(t, out, BOOTSTRAP_MEMORY_HEADER + entry +
+		"\n\nOmitted memories (use ham-ctl memory show <id>): Newer rule (mem_newest)")
+}
+
+@(test)
+prompt_recall_bootstrap_first_lease_read_keeps_only_same_pack :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_index_close(&state.index)
+	if !testing.expect(t, prompt_test_add(&state, {
+		{kind="memory", id="mem_ranked", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Scoped recovery"},
+		{kind="memory", id="mem_outside", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Other role secret"},
+	})) { return }
+	base_pack :: `{"task_id":"task_current","lease":{"lease_id":"lease_current","placement":{}},"placement":{},"chain":{"chain_id":"chain_current"},
+	 "task":{"title":"FTS timeout SQLite lock regression"},"brief":{"goal":"FTS timeout SQLite lock regression"}}`
+	registered_pack :: `{"task":{"title":"FTS timeout SQLite lock regression"},"brief":{"goal":"FTS timeout SQLite lock regression"},
+	 "task_id":"task_current","placement":{"registered_workdir":"/registered","registered_base_sha":"sha"},
+	 "chain":{"chain_id":"chain_current"},"lease":{"placement":{"registered_branch":"heimdall/x"},"lease_id":"lease_current"}}`
+	changed_pack :: `{"task_id":"task_current","lease":{"lease_id":"lease_current","placement":{}},"placement":{},"chain":{"chain_id":"chain_current"},
+	 "task":{"title":"FTS timeout SQLite lock regression"},"brief":{"goal":"Changed requirements"}}`
+	opened := bridge_taskv2_pack_prose(base_pack)
+	recall := bridge_prompt_recall_via(base_pack, "proj_1", "owner", opened, true, &state)
+	defer prompt_recall_destroy(&recall)
+	if !testing.expect(t, recall.available) do return
+	stamp :: proc() -> string { return "test-boot:42" }
+	new_stamp :: proc() -> string { return "test-boot:43" }
+	allowed := make(map[string]bool, context.temp_allocator)
+	allowed["mem_ranked"] = true
+	files := make([dynamic]Bridge_Bootstrap_File)
+	defer bridge_bootstrap_free_file_set(files)
+	append(&files, bridge_bootstrap_task_file(base_pack, &opened, &recall, allowed, stamp))
+	f := files[0]
+	if !testing.expect(t, len(f.delivered_memories)==1 && f.delivered_memories[0]=="mem_ranked") do return
+	testing.expect(t, strings.contains(f.content, "Scoped recovery") && !strings.contains(f.content, "mem_outside"))
+	if !testing.expect(t, f.task_pack_marker != "") do return
+	parent, perr := os.temp_directory(context.temp_allocator)
+	if !testing.expect(t, perr == nil) do return
+	dir, derr := os.make_directory_temp(parent, "ham-prompt-lease-*", context.temp_allocator)
+	if !testing.expect(t, derr == nil) do return
+	defer os.remove_all(dir)
+	task_path := fmt.tprintf("%s/TASK.md", dir)
+
+	for mode in 0..<4 {
+		if !testing.expect(t, os.write_entire_file_from_string(task_path, f.content) == nil) do return
+		bridge_bootstrap_store_task_marker(dir, f)
+		params, sent, injected := bridge_taskv2_inject_pack_version("{}", dir)
+		testing.expect(t, params == "{}" && sent == "" && !injected, "local marker must not go to Hub")
+		pack := changed_pack if mode == 1 else registered_pack
+		if mode == 3 do params = `{"pack_version":""}` // explicit refresh
+		reply := fmt.tprintf(`{{"data":{{"pack_version":"pv1-from-lease","pack":%s}}}}`, pack)
+		code, message := bridge_taskv2_apply_lease_pack("agent.lease.next", params, dir, sent, reply, new_stamp if mode == 2 else stamp)
+		if !testing.expect(t, code == "", message) do return
+		actual, err := os.read_entire_file(task_path, context.temp_allocator)
+		if !testing.expect(t, err == nil) do return
+		testing.expect_value(t, strings.contains(string(actual), "Scoped recovery"), mode == 0)
+		testing.expect_value(t, bridge_taskv2_stored_pack_version(dir), "pv1-from-lease")
+		if mode == 0 do testing.expect_value(t, string(actual), f.content)
+		if mode == 1 do testing.expect(t, strings.contains(string(actual), "Changed requirements"))
+	}
+}
+
+@(test)
+prompt_recall_sealed_prose_without_keys_never_opens_twice :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_index_close(&state.index)
+	if !testing.expect(t, prompt_test_seed(&state)) do return
+	token, sealed := test_encrypt_hex("FTS timeout SQLite lock regression", TEST_VAULT_KEY_HEX, context.temp_allocator)
+	if !testing.expect(t, sealed) do return
+	pack := fmt.tprintf(`{{"task_id":"task_current","chain":{{"chain_id":"chain_current"}},"task":{{"title":"%s"}},"brief":{{"goal":"%s"}}}}`, token, token)
+	calls := 0
+	context.user_ptr = &calls
+	missing_key :: proc(raw: string, allocator: mem.Allocator) -> string {
+		calls := (^int)(context.user_ptr)
+		calls^ += 1
+		return vault.replace_embedded_tokens(raw, nil, VAULT_LOCKED_MARKER, vault.FAILED_MARKER, allocator)
+	}
+	opened := bridge_taskv2_pack_prose(pack, missing_key)
+	testing.expect_value(t, calls, 3)
+	selection := bridge_prompt_recall_via(pack, "", "owner", opened, true, &state)
+	defer prompt_recall_destroy(&selection)
+	testing.expect(t, !selection.available)
+	task := bridge_taskv2_render_task_md(pack, recall=&selection, opened=&opened)
+	defer delete(task)
+	testing.expect(t, strings.contains(task, VAULT_LOCKED_MARKER))
+	testing.expect(t, !strings.contains(task, "## Relevant prior work") && !strings.contains(task, token))
+	testing.expect_value(t, calls, 3)
 }
 
 @(test)
@@ -178,13 +285,17 @@ prompt_recall_unavailable_preserves_all_original_sections :: proc(t: ^testing.T)
 	fenced := prompt_test_retrieve(&state, 1*time.Second)
 	defer prompt_recall_destroy(&fenced)
 	if !testing.expect(t, fenced.available) do return
-	state.vault_generation += 2 // lock and unlock while a pack is being prepared
-	fenced_task := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&fenced)
-	defer delete(fenced_task)
-	fenced_mem := bridge_bootstrap_render_memory(blob, recall=&fenced)
-	defer delete(fenced_mem)
-	testing.expect_value(t, fenced_task, base)
-	testing.expect_value(t, fenced_mem, mem)
+	for mode in 0..<2 {
+		state.stale = mode == 0
+		if mode == 1 do state.vault_generation += 2 // lock/unlock while the pack is being prepared
+		fenced_task := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&fenced)
+		defer delete(fenced_task)
+		fenced_mem := bridge_bootstrap_render_memory(blob, recall=&fenced)
+		defer delete(fenced_mem)
+		testing.expect_value(t, fenced_task, base)
+		testing.expect_value(t, fenced_mem, mem)
+	}
+
 	assert_fallback(t, prompt_test_retrieve(&state, -1*time.Second), base, mem, blob)
 	testing.expect(t, task_chain_search_exec(&state.index, "DROP TABLE task_chain_search_fts"))
 	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob) // query error

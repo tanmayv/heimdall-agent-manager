@@ -34,9 +34,11 @@ points back to the retained handoff history. Coordinator notes are kept intact.
 During bootstrap, the selector can also rank facts for `MEMORY.md` after
 habits and agent, project, or role guidance. Ranking cannot add an entry that
 the current bootstrap manifest did not authorize. Whole entries fit within
-the configured memory budget (12,000 bytes by default). An authorized memory
-can be cited in the launch's `TASK.md` too. A later task-only refresh, which has
-no scoped memory manifest, cites only work records.
+the configured memory budget (12,000 bytes by default). The existing bounded
+lookup line still lists omitted memories by title and ID. An authorized memory
+can be cited in the launch's `TASK.md` too. The first ordinary lease read keeps
+those citations if it receives the same pack. A changed pack or explicit
+refresh does not reuse a prior launch's memory authorization.
 
 Prompt recall never contacts the Hub or starts an embedding worker. It uses
 the index only if an immediate lock is available and skips enrichment on a

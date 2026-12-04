@@ -872,6 +872,7 @@ Bridge_Bootstrap_File :: struct {
 	content:       string,
 	mode:          int,
 	delivered_memories: [dynamic]string,
+	task_pack_marker: string,
 }
 
 // bridge_bootstrap_build_file_set assembles the complete FINISHED file set in
@@ -881,7 +882,17 @@ Bridge_Bootstrap_File :: struct {
 // (BRG-3). Caller owns the returned files (free via bridge_bootstrap_free_file_set).
 bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstrap_Descriptor, bridge_endpoint, agent_token, provider: string, cache: ^Bootstrap_Cache) -> ([dynamic]Bridge_Bootstrap_File, Bridge_Bootstrap_Result) {
 	files := make([dynamic]Bridge_Bootstrap_File)
-	recall := bridge_prompt_recall(d.pack_json, d.project_id, include_memory = true)
+	has_pack := strings.has_prefix(strings.trim_space(d.pack_json), "{")
+	prose: Bridge_Task_Md_Prose
+	recall: Prompt_Recall
+	if has_pack {
+		if !bridge_taskv2_ensure_pack_worktree(d.pack_json) {
+			bridge_bootstrap_free_file_set(files)
+			return nil, Bridge_Bootstrap_Result{ok=false,stage="worktree",detail="could not prepare or register the task worktree"}
+		}
+		prose = bridge_taskv2_pack_prose(d.pack_json)
+		recall = bridge_prompt_recall(d.pack_json, d.project_id, prose, include_memory = true)
+	}
 	defer prompt_recall_destroy(&recall)
 	allowed_memory: map[string]bool
 	if recall.available do allowed_memory = make(map[string]bool, context.temp_allocator)
@@ -973,20 +984,8 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 		append(&files, Bridge_Bootstrap_File{file_id = strings.clone(agent_runtime.CTL_SHIM_CMD_PATH), relative_path = strings.clone(agent_runtime.CTL_SHIM_CMD_PATH), kind = "CTL_WRAPPER", content = cmd_shim, mode = 0o644})
 	}
 
-	if strings.has_prefix(strings.trim_space(d.pack_json), "{") {
-		if !bridge_taskv2_ensure_pack_worktree(d.pack_json) {
-			bridge_bootstrap_free_file_set(files)
-			return nil, Bridge_Bootstrap_Result{ok=false,stage="worktree",detail="could not prepare or register the task worktree"}
-		}
-		delivered: [dynamic]string
-		task_md := bridge_taskv2_render_task_md(d.pack_json, recall = &recall, allowed_memory = allowed_memory, delivered = &delivered)
-		if strings.trim_space(task_md) != "" {
-			append(&files, Bridge_Bootstrap_File{file_id = strings.clone("TASK.md"), relative_path = strings.clone("TASK.md"), kind = "TASK_MD", content = task_md, mode = 0o644, delivered_memories = delivered})
-		} else {
-			delete(task_md)
-			for id in delivered do delete(id)
-			delete(delivered)
-		}
+	if has_pack {
+		append(&files, bridge_bootstrap_task_file(d.pack_json, &prose, &recall, allowed_memory))
 	}
 
 	// heimdall-bootstrap-manifest.json listing the managed files.
@@ -1004,6 +1003,17 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 	return files, Bridge_Bootstrap_Result{ok = true, stage = "done"}
 }
 
+bridge_bootstrap_task_file :: proc(pack: string, prose: ^Bridge_Task_Md_Prose, recall: ^Prompt_Recall,
+	allowed_memory: map[string]bool, stamp_for: proc() -> string = prompt_recall_bootstrap_stamp) -> Bridge_Bootstrap_File {
+	f := Bridge_Bootstrap_File{file_id = strings.clone("TASK.md"), relative_path = strings.clone("TASK.md"), kind = "TASK_MD", mode = 0o644}
+	stamp := stamp_for() if prompt_recall_current(recall) else ""
+	f.content = bridge_taskv2_render_task_md(pack, recall = recall, allowed_memory = allowed_memory, delivered = &f.delivered_memories, opened = prose)
+	if len(f.delivered_memories) > 0 && stamp_for() == stamp && prompt_recall_current(recall) {
+		f.task_pack_marker = strings.clone(prompt_recall_pack_marker(pack, stamp))
+	}
+	return f
+}
+
 // bridge_bootstrap_decrypt_owned decrypts embedded vault tokens in an owned
 // string, frees the original and returns the result. Tokens left undecryptable
 // because the vault is locked become VAULT_LOCKED_MARKER.
@@ -1019,6 +1029,7 @@ bridge_bootstrap_free_file_set :: proc(files: [dynamic]Bridge_Bootstrap_File) {
 		delete(f.file_id)
 		delete(f.relative_path)
 		delete(f.content)
+		delete(f.task_pack_marker)
 		for id in f.delivered_memories do delete(id)
 		delete(f.delivered_memories)
 	}
@@ -1068,6 +1079,7 @@ bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bo
 		if os.write_entire_file(full, transmute([]byte)f.content) != nil {
 			return Bridge_Bootstrap_Result{ok = false, stage = "write_run_dir", detail = strings.concatenate({"failed to write ", rel})}
 		}
+		if f.kind == "TASK_MD" do bridge_bootstrap_store_task_marker(clean, f)
 		// Executable bit for the ham-ctl shim (mode 0755): owner rwx.
 		if f.mode == 0o755 {
 			bridge_os_make_owner_executable(full)
@@ -1079,6 +1091,14 @@ bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bo
 		_ = bridge_report_memory_usage(.Delivered, delivered[:], hub_url, credential)
 	}
 	return Bridge_Bootstrap_Result{ok = true, stage = "materialized"}
+}
+
+// Marker persistence is best effort, independent of the launch result.
+bridge_bootstrap_store_task_marker :: proc(run_dir: string, f: Bridge_Bootstrap_File) {
+	if f.task_pack_marker == "" || !sync.mutex_try_lock(&bridge_taskv2_task_md_mutex) do return
+	defer sync.mutex_unlock(&bridge_taskv2_task_md_mutex)
+	path := strings.concatenate({strings.trim_right(run_dir, "/"), "/", BRIDGE_TASK_MD_VERSION_FILE}, context.temp_allocator)
+	_ = bridge_retry_atomic_write(path, transmute([]byte)f.task_pack_marker)
 }
 
 bridge_bootstrap_dir_exists :: proc(path: string) -> bool {

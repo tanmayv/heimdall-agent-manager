@@ -22,6 +22,7 @@ package main
 //      repo, included so a repo-initialised run dir still works).
 
 import "core:fmt"
+import "core:mem"
 import "core:encoding/json"
 import domain "odin_test:hub/domain"
 import "core:os"
@@ -352,27 +353,8 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	bridge_report_memory_write_citations(method, eff, relay)
 	if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
 	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.withdraw" || (method == "agent.lease.claim" && bridge_taskv2_claim_is_local(params, rec.agent_instance_id)) {
-		peek, _ := jsonx.extract_bool_literal(params, "peek", true)
-		if !peek {
-			data_obj, has_data := jsonx.extract_raw_object(relay.body, "data", true, context.temp_allocator)
-			target := data_obj if has_data else relay.body
-			version := jsonx.extract_string(target, "pack_version", "", true, context.temp_allocator)
-			if pack_obj, has_pack := jsonx.extract_raw_object(target, "pack", true, context.temp_allocator); has_pack && strings.has_prefix(strings.trim_space(pack_obj), "{") {
-				// The task's checkout must exist before the agent reads TASK.md
-				// and cds into it.
-				if !bridge_taskv2_ensure_pack_worktree(pack_obj) {
-					return bridge_local_response_error(request_id, "task_worktree_unavailable", "Could not prepare or register the task worktree; retry lease next")
-				}
-				if strings.trim_space(run_dir) != "" {
-					if !bridge_taskv2_materialize_task_md(run_dir, pack_obj, pack_version = version) {
-						return bridge_local_response_error(request_id, "task_context_unavailable", "Could not refresh TASK.md; retry lease next before acknowledging requirements")
-					}
-				}
-			} else if sent_version != "" && version != sent_version && strings.trim_space(run_dir) != "" {
-				// No pack although the version moved: never keep a version that
-				// no longer describes TASK.md; the next call gets a full pack.
-				bridge_taskv2_store_pack_version(run_dir, "")
-			}
+		if code, message := bridge_taskv2_apply_lease_pack(method, params, run_dir, sent_version, relay.body); code != "" {
+			return bridge_local_response_error(request_id, code, message)
 		}
 	}
 	if method == "agent.lease.submit" || method == "agent.lease.handoff" {
@@ -478,6 +460,33 @@ bridge_taskv2_write_dependencies :: proc(b: ^strings.Builder, deps: []Bridge_Tas
 bridge_taskv2_decrypt_field :: proc(s: string, allocator := context.temp_allocator) -> string {
 	if !bridge_has_vault_token(s) do return strings.clone(s, allocator)
 	return bridge_decrypt_embedded_vault_tokens(s, allocator = allocator, locked_marker = VAULT_LOCKED_MARKER)
+}
+
+Bridge_Task_Md_Prose :: struct {
+	title, description, goal: string,
+}
+
+// TASK.md and prompt recall share these opened fields. Optional recall must
+// never independently open a vault envelope or read a keystore.
+bridge_taskv2_open_prose :: proc(task_obj, brief_obj: string,
+	open: proc(string, mem.Allocator) -> string = bridge_taskv2_decrypt_field) -> Bridge_Task_Md_Prose {
+	ta := context.temp_allocator
+	prose := Bridge_Task_Md_Prose{
+		title = open(jsonx.extract_string(task_obj, "title", "", true, ta), ta),
+		description = open(jsonx.extract_string(task_obj, "description", "", true, ta), ta),
+		goal = open(jsonx.extract_string(brief_obj, "goal", "", true, ta), ta),
+	}
+	if strings.trim_space(prose.goal) == "" do prose.goal = prose.description
+	return prose
+}
+
+bridge_taskv2_pack_prose :: proc(pack: string,
+	open: proc(string, mem.Allocator) -> string = bridge_taskv2_decrypt_field) -> Bridge_Task_Md_Prose {
+	ta := context.temp_allocator
+	task, _ := jsonx.extract_raw_object(pack, "task", true, ta)
+	brief, ok := jsonx.extract_raw_object(pack, "brief", true, ta)
+	if !ok do brief, _ = jsonx.extract_raw_object(task, "brief", true, ta)
+	return bridge_taskv2_open_prose(task, brief, open)
 }
 
 // The least of a description the size cap keeps when it has to cut one.
@@ -661,7 +670,8 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 // preserving brief, dead_ends, and open findings intact),
 // and renders the Markdown document for <run_dir>/TASK.md.
 bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_TASK_MD_MAX_BYTES, allocator := context.allocator,
-	recall: ^Prompt_Recall = nil, allowed_memory: map[string]bool = nil, delivered: ^[dynamic]string = nil) -> string {
+	recall: ^Prompt_Recall = nil, allowed_memory: map[string]bool = nil, delivered: ^[dynamic]string = nil,
+	opened: ^Bridge_Task_Md_Prose = nil) -> string {
 	if !strings.has_prefix(strings.trim_space(pack_json), "{") {
 		return strings.clone("", allocator)
 	}
@@ -796,13 +806,8 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	if gate_feedback != "" do gate_feedback = strings.concatenate({"\n## Rejected At The Gate\n", gate_feedback}, context.temp_allocator)
 	if answer_section != "" do gate_feedback = strings.concatenate({answer_section, gate_feedback}, context.temp_allocator)
 
-	raw_title := jsonx.extract_string(task_obj, "title", "", true, context.temp_allocator)
-	raw_desc := jsonx.extract_string(task_obj, "description", "", true, context.temp_allocator)
-	title := bridge_taskv2_decrypt_field(raw_title, context.temp_allocator)
-	description := bridge_taskv2_decrypt_field(raw_desc, context.temp_allocator)
-
-	goal := bridge_taskv2_decrypt_field(jsonx.extract_string(brief_obj, "goal", "", true, context.temp_allocator), context.temp_allocator)
-	if strings.trim_space(goal) == "" do goal = description
+	prose := opened^ if opened != nil else bridge_taskv2_open_prose(task_obj, brief_obj)
+	title, description, goal := prose.title, prose.description, prose.goal
 	acc_raw := jsonx.extract_string_array(brief_obj, "acceptance", true, context.temp_allocator)
 	acceptance := make([dynamic]string, context.temp_allocator)
 	for a in acc_raw {
@@ -1001,30 +1006,77 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	return strings.clone(rendered, allocator)
 }
 
+// Apply a successful relay reply. Keep the bootstrap file only for an ordinary
+// next read, never for explicit --refresh or an operation that changes the lease.
+bridge_taskv2_apply_lease_pack :: proc(method, params, run_dir, sent_version, response: string,
+	stamp_for: proc() -> string = prompt_recall_bootstrap_stamp) -> (code, message: string) {
+	if peek, _ := jsonx.extract_bool_literal(params, "peek", true); peek do return
+	ta := context.temp_allocator
+	data_obj, has_data := jsonx.extract_raw_object(response, "data", true, ta)
+	target := data_obj if has_data else response
+	version := jsonx.extract_string(target, "pack_version", "", true, ta)
+	if pack, ok := jsonx.extract_raw_object(target, "pack", true, ta); ok && strings.has_prefix(strings.trim_space(pack), "{") {
+		if !bridge_taskv2_ensure_pack_worktree(pack) {
+			return "task_worktree_unavailable", "Could not prepare or register the task worktree; retry lease next"
+		}
+		if strings.trim_space(run_dir) != "" {
+			explicit_version, explicit := jsonx.extract_string_found(params, "pack_version", true, ta)
+			keep_bootstrap := method == "agent.lease.next" && !(explicit && explicit_version == "")
+			if !bridge_taskv2_materialize_task_md(run_dir, pack, pack_version = version, keep_bootstrap = keep_bootstrap, stamp_for = stamp_for) {
+				return "task_context_unavailable", "Could not refresh TASK.md; retry lease next before acknowledging requirements"
+			}
+		}
+	} else if sent_version != "" && version != sent_version && strings.trim_space(run_dir) != "" {
+		// No pack although the version moved: require a full pack next time.
+		bridge_taskv2_store_pack_version(run_dir, "")
+	}
+	return
+}
+
 bridge_taskv2_task_md_mutex: sync.Mutex
 
 // Publish a complete context file; a reader never sees a partially written brief.
 // pack_version is the hub's version of this pack (REQ-SCHED-39); it is stored
 // beside TASK.md, and cleared when a pack arrives without one (a wake), so the
 // stored version always describes the TASK.md on disk.
-bridge_taskv2_materialize_task_md :: proc(run_dir, pack_json: string, max_bytes: int = BRIDGE_TASK_MD_MAX_BYTES, pack_version := "") -> bool {
+bridge_taskv2_materialize_task_md :: proc(run_dir, pack_json: string, max_bytes: int = BRIDGE_TASK_MD_MAX_BYTES, pack_version := "",
+	keep_bootstrap := true, stamp_for: proc() -> string = prompt_recall_bootstrap_stamp) -> bool {
 	clean := strings.trim_right(strings.trim_space(run_dir), "/")
 	if clean == "" || !strings.has_prefix(strings.trim_space(pack_json), "{") do return false
 	_ = bridge_make_directory_all(clean)
-	selection := bridge_prompt_recall(pack_json, "")
+	path := strings.concatenate({clean, "/TASK.md"}, context.temp_allocator)
+	version_path := strings.concatenate({clean, "/", BRIDGE_TASK_MD_VERSION_FILE}, context.temp_allocator)
+	if keep_bootstrap && max_bytes == BRIDGE_TASK_MD_MAX_BYTES {
+		if bridge_taskv2_keep_bootstrap_task_md(path, version_path, pack_json, pack_version, stamp_for) do return true
+	}
+	prose := bridge_taskv2_pack_prose(pack_json)
+	selection := bridge_prompt_recall(pack_json, "", prose)
 	defer prompt_recall_destroy(&selection)
-	md := bridge_taskv2_render_task_md(pack_json, max_bytes, recall = &selection)
+	md := bridge_taskv2_render_task_md(pack_json, max_bytes, recall = &selection, opened = &prose)
 	defer delete(md)
 	if strings.trim_space(md) == "" do return false
-	path := strings.concatenate({clean, "/TASK.md"})
-	defer delete(path)
 	sync.mutex_guard(&bridge_taskv2_task_md_mutex)
 	// Drop the old version first: a crash between the two writes then costs one
 	// rebuild, never a stale TASK.md behind a matching version.
-	version_path := strings.concatenate({clean, "/", BRIDGE_TASK_MD_VERSION_FILE}, context.temp_allocator)
 	if os.exists(version_path) do _ = os.remove(version_path)
 	if !bridge_retry_atomic_write(path, transmute([]byte)md) do return false
 	if strings.trim_space(pack_version) != "" do _ = bridge_retry_atomic_write(version_path, transmute([]byte)strings.trim_space(pack_version))
+	return true
+}
+
+// The first ordinary lease read can return a full copy of the already-delivered
+// bootstrap pack. Preserve its manifest-authorized memory citations only for an
+// exact local marker match. Adopt the Hub version when it becomes available.
+bridge_taskv2_keep_bootstrap_task_md :: proc(path, version_path, pack, version: string, stamp_for: proc() -> string) -> bool {
+	stamp := stamp_for()
+	if stamp == "" do return false
+	sync.mutex_guard(&bridge_taskv2_task_md_mutex)
+	if !os.exists(path) do return false
+	raw, err := os.read_entire_file(version_path, context.temp_allocator)
+	if err != nil || !strings.has_prefix(string(raw), PROMPT_BOOTSTRAP_MARKER_PREFIX) do return false
+	marker := prompt_recall_pack_marker(pack, stamp)
+	if marker == "" || marker != string(raw) || stamp_for() != stamp do return false
+	if version != "" do _ = bridge_retry_atomic_write(version_path, transmute([]byte)version)
 	return true
 }
 
@@ -1050,7 +1102,7 @@ bridge_taskv2_stored_pack_version :: proc(run_dir: string) -> string {
 	sync.mutex_guard(&bridge_taskv2_task_md_mutex)
 	if !os.exists(strings.concatenate({clean, "/TASK.md"}, context.temp_allocator)) do return ""
 	raw, err := os.read_entire_file(strings.concatenate({clean, "/", BRIDGE_TASK_MD_VERSION_FILE}, context.temp_allocator), context.temp_allocator)
-	if err != nil do return ""
+	if err != nil || strings.has_prefix(string(raw), PROMPT_BOOTSTRAP_MARKER_PREFIX) do return ""
 	return strings.trim_space(string(raw))
 }
 
