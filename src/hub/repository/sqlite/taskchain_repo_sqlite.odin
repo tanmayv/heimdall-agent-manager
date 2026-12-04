@@ -23,6 +23,7 @@ new_taskchain_repository :: proc(impl: ^Taskchain_Repo_SQLite, conn: ^Conn) -> i
 		save_chain = taskchain_save_chain_sqlite,
 			search_latest_revision = taskchain_search_latest_revision_sqlite,
 			search_list_changes = taskchain_search_list_changes_sqlite,
+		recall_feed_page = recall_feed_page_sqlite,
 		save_task = task_save_sqlite,
 		insert_task = task_insert_sqlite,
 		get_task = task_get_sqlite,

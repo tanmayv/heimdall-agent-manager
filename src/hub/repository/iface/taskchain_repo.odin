@@ -1,5 +1,6 @@
 package iface
 
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 
 Task_Chain_Get_Proc :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID) -> (domain.Task_Chain, bool, domain.Domain_Error)
@@ -9,6 +10,7 @@ Task_Chain_List_Pinned_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) 
 Task_Chain_Save_Proc :: proc(ctx: rawptr, chain: domain.Task_Chain) -> (domain.Task_Chain, bool, domain.Domain_Error)
 Task_Chain_Search_Latest_Revision_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> (i64, domain.Domain_Error)
 Task_Chain_Search_List_Changes_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, after_revision: i64, limit: int) -> ([]domain.Task_Chain_Search_Change, domain.Domain_Error)
+Recall_Feed_Page_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, after_revision: i64, limit: int) -> (contracts.Recall_Feed_Page, domain.Domain_Error)
 Task_Save_Proc :: proc(ctx: rawptr, task: domain.Task) -> (domain.Task, bool, domain.Domain_Error)
 Task_Get_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID) -> (domain.Task, bool, domain.Domain_Error)
 Task_List_By_Chain_Proc :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID) -> ([]domain.Task, domain.Domain_Error)
@@ -66,6 +68,7 @@ Taskchain_Repository :: struct {
 	save_chain: Task_Chain_Save_Proc,
 	search_latest_revision: Task_Chain_Search_Latest_Revision_Proc,
 	search_list_changes: Task_Chain_Search_List_Changes_Proc,
+	recall_feed_page: Recall_Feed_Page_Proc,
 	save_task: Task_Save_Proc,
 	insert_task: Task_Save_Proc,
 	get_task: Task_Get_Proc,
@@ -179,6 +182,12 @@ taskchain_list_chains_by_owner :: proc(repo: ^Taskchain_Repository, owner_user_i
 taskchain_search_latest_revision :: proc(repo: ^Taskchain_Repository, owner_user_id: domain.User_ID) -> (i64, domain.Domain_Error) {
 	if repo == nil || repo.search_latest_revision == nil do return 0, domain.domain_error(.Internal_Error, "taskchain search feed is not configured")
 	return repo.search_latest_revision(repo.ctx, owner_user_id)
+}
+
+// Page and all referenced strings use the request's temp allocator.
+taskchain_recall_feed_page :: proc(repo: ^Taskchain_Repository, owner_user_id: domain.User_ID, after_revision: i64, limit: int) -> (contracts.Recall_Feed_Page, domain.Domain_Error) {
+	if repo == nil || repo.recall_feed_page == nil do return {}, domain.domain_error(.Internal_Error, "recall feed is not configured")
+	return repo.recall_feed_page(repo.ctx, owner_user_id, after_revision, limit)
 }
 
 taskchain_search_list_changes :: proc(repo: ^Taskchain_Repository, owner_user_id: domain.User_ID, after_revision: i64, limit: int) -> ([]domain.Task_Chain_Search_Change, domain.Domain_Error) {

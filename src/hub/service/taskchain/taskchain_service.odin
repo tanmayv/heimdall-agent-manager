@@ -422,6 +422,13 @@ list_chains :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context) -
 	return chains, domain.Domain_Error{}
 }
 
+recall_feed_page :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, after_revision: i64, limit: int) -> (contracts.Recall_Feed_Page, domain.Domain_Error) {
+	if auth.kind != .Bridge_Token do return {}, domain.domain_error(.Forbidden, "bridge authentication is required")
+	owner, ok, err := ownership.owner_from_auth(auth)
+	if !ok do return {}, err
+	return iface.taskchain_recall_feed_page(service.repo, owner, after_revision, limit)
+}
+
 search_feed_revision :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context) -> (i64, domain.Domain_Error) {
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return 0, err

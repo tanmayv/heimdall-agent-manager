@@ -1,0 +1,143 @@
+package sqlite
+
+import "core:encoding/json"
+import "core:strings"
+import contracts "odin_test:contracts"
+import domain "odin_test:hub/domain"
+import vault "odin_test:lib/vault"
+
+// Read the page and hydrate its canonical documents in the same SQLite
+// statement. Revisions are invalidations, not historical content versions.
+RECALL_FEED_QUERY :: `
+WITH page AS (
+  SELECT revision, owner_user_id, kind, entity_id, attempt_no, operation
+  FROM recall_search_changes
+  WHERE owner_user_id = ? AND revision > ?
+  ORDER BY revision LIMIT ?
+)
+SELECT p.revision, p.operation, p.kind, p.entity_id, p.attempt_no,
+       COALESCE(t.task_id, h.task_id, c.comment_id, m.memory_id),
+       COALESCE(t.task_id, h.task_id, c.task_id),
+       COALESCE(t.chain_id, h.chain_id, c.chain_id),
+       COALESCE(t.updated_at, h.written_at, c.updated_at, m.updated_at),
+       COALESCE(t.title, m.title), t.brief_json, h.body_json, m.description,
+       COALESCE(c.body, m.body)
+FROM page p
+LEFT JOIN tasks t ON p.kind = 'task' AND t.task_id = p.entity_id AND t.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
+LEFT JOIN task_attempt_facets h ON p.kind = 'handoff' AND h.kind = 'handoff' AND h.task_id = p.entity_id AND h.attempt_no = p.attempt_no AND h.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
+LEFT JOIN task_comments c ON p.kind = 'comment' AND c.comment_id = p.entity_id AND c.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
+LEFT JOIN memories m ON p.kind = 'memory' AND m.memory_id = p.entity_id AND m.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
+ORDER BY p.revision;
+`
+
+recall_feed_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, after_revision: i64, limit: int) -> (contracts.Recall_Feed_Page, domain.Domain_Error) {
+	if owner == "" do return {}, domain.domain_error(.Unauthenticated, "authenticated owner is required")
+	if after_revision < 0 do return {}, domain.domain_error(.Validation_Failed, "after_revision must be non-negative")
+	bounded := clamp(limit, 1, contracts.Recall_Feed_Max_Limit)
+	impl := (^Taskchain_Repo_SQLite)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(impl.conn.db, cstring(RECALL_FEED_QUERY), -1, &stmt, nil) != SQLITE_OK {
+		return {}, domain.domain_error(.Internal_Error, "failed to prepare recall feed")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	sqlite3_bind_int64(stmt, 2, after_revision)
+	sqlite3_bind_int64(stmt, 3, i64(bounded + 1))
+
+	documents := make([dynamic]contracts.Recall_Feed_Document, 0, bounded, context.temp_allocator)
+	page := contracts.Recall_Feed_Page{next_revision = after_revision}
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return {}, domain.domain_error(.Internal_Error, "failed to read recall feed")
+		if len(documents) == bounded {
+			page.has_more = true
+			break
+		}
+		document := recall_feed_document(stmt)
+		page.next_revision = document.revision
+		append(&documents, document)
+	}
+	page.documents = documents[:]
+	return page, {}
+}
+
+@(private="file")
+recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Document {
+	clone :: proc(stmt: sqlite3_stmt, col: int) -> string {
+		return strings.clone(column_text_unowned(stmt, col), context.temp_allocator)
+	}
+	doc := contracts.Recall_Feed_Document{
+		revision = sqlite3_column_int64(stmt, 0),
+		kind = clone(stmt, 2),
+		id = clone(stmt, 3),
+		attempt_no = int(sqlite3_column_int64(stmt, 4)),
+		operation = "delete",
+	}
+	// An upsert whose canonical row is now missing is also a tombstone.
+	if column_text_unowned(stmt, 1) != "upsert" || column_text_unowned(stmt, 5) == "" do return doc
+
+	doc.operation = "upsert"
+	doc.task_id = clone(stmt, 6)
+	doc.chain_id = clone(stmt, 7)
+	doc.updated_at = clone(stmt, 8)
+	switch doc.kind {
+	case "task":
+		doc.title = recall_feed_envelope(column_text_unowned(stmt, 9))
+		brief := recall_feed_object(column_text_unowned(stmt, 10))
+		doc.goal = recall_feed_string(brief, "goal")
+		doc.acceptance = recall_feed_array(brief, "acceptance")
+	case "handoff":
+		handoff := recall_feed_object(column_text_unowned(stmt, 11))
+		doc.summary = recall_feed_string(handoff, "summary")
+		doc.decisions = recall_feed_array(handoff, "decisions")
+		doc.dead_ends = recall_feed_array(handoff, "dead_ends")
+	case "comment":
+		doc.body = recall_feed_envelope(column_text_unowned(stmt, 13))
+	case "memory":
+		doc.title = recall_feed_envelope(column_text_unowned(stmt, 9))
+		doc.description = recall_feed_envelope(column_text_unowned(stmt, 12))
+		doc.body = recall_feed_envelope(column_text_unowned(stmt, 13))
+	}
+	return doc
+}
+
+@(private="file")
+recall_feed_object :: proc(raw: string) -> json.Object {
+	value, err := json.parse(transmute([]byte)raw, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	if err != nil do return nil
+	return value.(json.Object) or_else nil
+}
+
+@(private="file")
+recall_feed_string :: proc(object: json.Object, key: string) -> string {
+	value, ok := object[key].(json.String)
+	if !ok do return ""
+	return recall_feed_envelope(string(value))
+}
+
+@(private="file")
+recall_feed_array :: proc(object: json.Object, key: string) -> []string {
+	input, ok := object[key].(json.Array)
+	if !ok do return nil
+	result: [dynamic]string
+	result.allocator = context.temp_allocator
+	for item in input {
+		value, is_string := item.(json.String)
+		if !is_string do continue
+		if envelope := recall_feed_envelope(string(value)); envelope != "" do append(&result, envelope)
+	}
+	return result[:]
+}
+
+@(private="file")
+recall_feed_envelope :: proc(value: string) -> string {
+	// Validate one complete envelope, not a prefix or embedded token. The
+	// parser checks framing only and never needs a key or opens the value.
+	_, _, bytes, parsed := vault.envelope_parse(value, context.allocator)
+	if parsed != .Ok do return ""
+	delete(bytes)
+	return strings.clone(value, context.temp_allocator)
+}
