@@ -107,6 +107,11 @@ main :: proc() {
 		if !bridge_vault_prune_command(os.args) do os.exit(1)
 		return
 	}
+	if len(os.args) > 2 && os.args[1] == "vault" && os.args[2] == "reseal-task-prose" {
+		if !bridge_reseal_task_prose(os.args) do os.exit(1)
+		return
+	}
+
 	// Local lifecycle surface (bridgesvc): never needs the bridge token (F22).
 	if len(os.args) > 1 && os.args[1] == "service" {
 		if !bridge_service_command(os.args) do os.exit(1)
@@ -303,6 +308,7 @@ print_usage :: proc() {
 	fmt.println("setup:   ham-bridge setup --hub URL [--profile P] [--new-bridge | --reuse-bridge BRIDGE_ID] [--reenroll] [--version V [--allow-downgrade]] [--keep-version] [--headless] [--json-progress]   (idempotent, transactional install from this bundle; exit codes and states: docs/specs/bridge-installer-contract.md)")
 	fmt.println("list:    ham-bridge list [--json]   (every bridge profile of this OS user)")
 	fmt.println("vault:  ham-bridge vault prune [--config PATH [--bridge-token-file PATH] [--remove]] [--remove-scope BRIDGE_ID --hub URL]   (list / prune vault state of bridges whose hub rejects them; never silent)")
+	fmt.println("        ham-bridge vault reseal-task-prose --config PATH [--apply]   (dry-run by default)")
 	fmt.println("probe:  ham-bridge --probe-hub https://hub.example.com   (GET /api/v1/health through the bridge's own TLS transport; exit 0/1)")
 	fmt.println("TLS: https:// Hub URLs use HTTPS and wss:// with certificate/hostname validation; http:// tunnel URLs use ws://.")
 	fmt.println("bootstrap fetch: ham-bridge --bootstrap-fetch --daemon-url URL --bridge-token TOKEN|--bridge-token-file PATH --instance-id INST --run-dir DIR")

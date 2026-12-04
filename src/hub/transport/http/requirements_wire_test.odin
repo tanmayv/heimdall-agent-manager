@@ -43,17 +43,30 @@ test_requirements_ack_and_submission_revision_wire :: proc(t: ^testing.T) {
         `{"params":{"lease_id":"wire_req_lease","acknowledge_requirements_revision":2}}`))
     testing.expectf(t, ack.status == 200, "ack: %s", ack.body)
     stale := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit",
-        `{"params":{"lease_id":"wire_req_lease","requirements_revision":1,"summary":"old work"}}`))
+        wire_seal_task_prose(`{"params":{"lease_id":"wire_req_lease","requirements_revision":1,"summary":"old work"}}`)))
     testing.expect_value(t, stale.status, 409)
     current := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit",
-        `{"params":{"lease_id":"wire_req_lease","requirements_revision":2,"summary":"current work","vcs":{"head":"wire-head"}}}`))
+        wire_seal_task_prose(`{"params":{"lease_id":"wire_req_lease","requirements_revision":2,"summary":"current work","vcs":{"head":"wire-head"}}}`)))
     testing.expectf(t, current.status == 200, "current: %s", current.body)
     events, _ := iface.taskchain_list_events_by_task(&f.tc_repo, task.task_id, f.owner)
+    checked_submit, checked_amend := false, false
     for event in events {
+        if event.kind == taskv2.EV_REQUIREMENTS_CHANGED {
+            checked_amend = true
+            before := json_object_raw(event.payload_json, "before")
+            after := json_object_raw(event.payload_json, "after")
+            for snapshot in ([]string{before, after}) {
+                testing.expect(t, strings.contains(snapshot, `"legacy_plaintext_omitted":true`) && !strings.contains(snapshot, `"g"`) && !strings.contains(snapshot, `"g2"`) && !strings.contains(snapshot, `"a"`))
+            }
+        }
         if event.kind != taskv2.EV_SUBMITTED do continue
+        checked_submit = true
+        snapshot := json_object_raw(event.payload_json, "requirements")
+        testing.expect(t, strings.contains(snapshot, `"legacy_plaintext_omitted":true`) && !strings.contains(snapshot, `"g2"`) && !strings.contains(snapshot, `"a"`))
         testing.expect_value(t, jsonx.extract_int(event.payload_json, "requirements_revision", 0, true), 2)
         testing.expect_value(t, jsonx.extract_string(event.payload_json, "head", "", true, context.temp_allocator), "wire-head")
     }
+    testing.expect(t, checked_submit && checked_amend, "both audit records were checked")
 }
 
 @(test)

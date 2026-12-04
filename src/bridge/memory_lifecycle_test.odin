@@ -8,6 +8,7 @@ import jsonx "odin_test:lib/jsonx"
 import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
 import transport "odin_test:hub/transport/http"
+import vault "odin_test:lib/vault"
 import platform "odin_test:hub/platform"
 
 @(test)
@@ -163,7 +164,7 @@ bt_memory_citations_follow_committed_handoff_wire_end_to_end :: proc(t: ^testing
 		if !ok do return {}, .Invalid_Body
 		report: contracts.Memory_Usage_Report
 		if json.unmarshal_string(string(body.encoded), &report, allocator=context.temp_allocator) != nil do return {}, .Invalid_Body
-		want := []string{"mem_summary"} if len(report.deltas) == 1 else []string{"mem_visible", "mem_decision"}
+		want := []string{"mem_summary"} if len(report.deltas) == 1 else []string{"mem_visible", "mem_decision", "mem_next"}
 		if len(report.deltas) != len(want) do return {}, .Invalid_Body
 		for row, i in report.deltas {
 			if row.memory_id != want[i] || row.cited != 1 || row.delivered != 0 || row.retrieved != 0 do return {}, .Invalid_Body
@@ -172,11 +173,18 @@ bt_memory_citations_follow_committed_handoff_wire_end_to_end :: proc(t: ^testing
 	}
 	for scenario in ([]struct {method: string, fixture: proc(^testing.T) -> (string, transport.Response, bool), count: int}{
 		{"agent.lease.handoff", transport.memory_waiting_citation_fixture, 1},
-		{"agent.lease.switch", transport.memory_switch_citation_fixture, 2},
+		{"agent.lease.switch", transport.memory_switch_citation_fixture, 3},
 	}) {
 		params, response, ok := scenario.fixture(t)
 		if !testing.expect(t, ok) do return
-		ids := bridge_memory_write_citation_ids(scenario.method, params, {ok=true, status=response.status, body=response.body})
+		open_fixture :: proc(owned: string) -> string {
+			defer delete(owned)
+			key := transport.wire_task_prose_key()
+			defer vault.keyring_wipe(&key)
+			text, opened := vault.open(owned, &key)
+			return text if opened == .Ok else ""
+		}
+		ids := bridge_memory_write_citation_ids(scenario.method, params, {ok=true, status=response.status, body=response.body}, open_fixture)
 		if !testing.expect_value(t, len(ids), scenario.count) do return
 		testing.expect(t, bridge_report_memory_usage(.Cited, ids, "http://example.invalid", "fixture", probe))
 	}

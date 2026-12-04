@@ -368,6 +368,7 @@ ctl_task_chains_command :: proc(cmd: []string, args: []string) {
 			fmt.println(`{"ok":false,"message":"task-chains propose requires --file <proposal.json> [--auto-approve] [--chain <id>]"}`)
 			os.exit(1)
 		}
+		ctl_seal_proposal(&body, args)
 		ctl_task_chain_request_and_decrypt(transport, {method = .POST, path = ctl_api("agent-actions", "chain", "propose"), body = httpc.json_body(body)}, args)
 		return
 	}
@@ -697,7 +698,7 @@ ctl_tasks_command :: proc(cmd: []string, args: []string) {
 		}
 		body.bridge_id = option_value(args, "--bridge", "")
 		if brief, replace, ok := ctl_task_brief_value(args); ok {
-			body.brief = brief
+			body.brief = ctl_seal_create_brief(brief, keyring)
 			body.replace_brief = replace
 		}
 		resp_str, ok := ctl_tasks_request_local(transport, {method = .POST, path = ctl_api("task-chains", chain_id, "tasks"), body = httpc.json_body(body)})

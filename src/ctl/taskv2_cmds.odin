@@ -25,6 +25,7 @@ package main
 // ignores the key.
 
 import "core:encoding/json"
+import taskseal "odin_test:lib/taskseal"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -62,6 +63,15 @@ ctl_requirement_brief_sealed :: proc(value: json.Value, args: []string) -> json.
         }
     }
     return object
+}
+
+// Creation permits draft/empty criteria. Only requirement amendments use the
+// stricter editable-field limits above.
+ctl_seal_create_brief :: proc(value: json.Value, kr: ^vault.Vault_Keyring) -> json.Value {
+	obj, parsed := value.(json.Object)
+	if !parsed do ctl_print_error_exit("invalid brief")
+	if _, ok := taskseal.transform(&obj, .Brief, kr); !ok do ctl_print_error_exit("cannot seal task brief")
+	return obj
 }
 
 ctl_v2_heartbeat_params :: proc(args: []string) -> string {
@@ -894,6 +904,12 @@ ctl_v2_task_chain_propose_body :: proc(args: []string, file_text: string) -> (bo
 	return body, true
 }
 
+ctl_seal_proposal :: proc(body: ^Ctl_Chain_Propose_Body, args: []string) {
+	if body.tasks == nil do return
+	kr := ctl_vault_keyring_for_write(args)
+	if !taskseal.proposal(body.tasks, kr) do ctl_print_error_exit("cannot seal task proposal")
+}
+
 // ctl_v2_task_chain_propose_params is the proposal as agent RPC params.
 ctl_v2_task_chain_propose_params :: proc(args: []string, file_text: string) -> (string, bool) {
 	body, ok := ctl_v2_task_chain_propose_body(args, file_text)
@@ -916,12 +932,13 @@ ctl_v2_task_chain_propose :: proc(endpoint, token: string, tokens, args: []strin
 			file_text = string(data)
 		}
 	}
-	params, ok := ctl_v2_task_chain_propose_params(args, file_text)
+	body, ok := ctl_v2_task_chain_propose_body(args, file_text)
 	if !ok {
 		fmt.println(`{"ok":false,"message":"task-chain propose requires --file <proposal.json> (with tasks array) [--auto-approve] [--chain <id>]"}`)
 		os.exit(1)
 	}
-	ctl_agent_call_task(endpoint, token, "agent.task_chain.propose", params, args)
+	ctl_seal_proposal(&body, args)
+	ctl_agent_call_task(endpoint, token, "agent.task_chain.propose", ctl_json_text(body), args)
 }
 
 // Ctl_Fleet_Set_Body: PUT /api/v1/task-chains/<id>/fleets/<agent>. Placement

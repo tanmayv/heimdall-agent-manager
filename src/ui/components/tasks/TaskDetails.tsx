@@ -456,17 +456,23 @@ export const TaskDetails: React.FC<TaskDetailsProps> = ({
 
       {legacyVerify && <LegacyVerifyRecord facet={legacyVerify} skipReason={handoff?.skip_verify_reason} />}
 
-      {handoff && (handoff.summary || handoff.next_steps) && !awaitingYourReview(task) && !userApproved && (
+      {handoff && (handoff.summary || handoff.next_steps || handoff.decisions?.length || handoff.dead_ends?.length) && !awaitingYourReview(task) && !userApproved && (
         <Block title={state === 'done' ? 'Result' : 'Latest handoff'} collapsible debugId="task-details-handoff" aside={<Text role="caption" tone="faint">attempt {handoff.attempt_no || attemptNo}</Text>}>
           {handoff.summary && <AuthoredText value={handoff.summary} debugId="task-details-handoff-summary" />}
-          {handoff.next_steps && (
-            <div className="space-y-0.5">
-              <Text as="p" role="caption" tone="muted">
-                Next
-              </Text>
-              <AuthoredText value={handoff.next_steps} />
-            </div>
-          )}
+          {([
+            ['decisions', 'Decisions'],
+            ['dead_ends', 'Dead ends'],
+            ['next_steps', 'Next'],
+          ] as const).map(([key, label]) => {
+            const value = handoff[key];
+            const prose = (Array.isArray(value) ? value : [value]).filter(item => typeof item === 'string' && item.length);
+            return prose.length > 0 && (
+              <div key={key} className="space-y-0.5">
+                <Text as="p" role="caption" tone="muted">{label}</Text>
+                {prose.map((item, index) => <AuthoredText key={index} value={item} />)}
+              </div>
+            );
+          })}
         </Block>
       )}
 

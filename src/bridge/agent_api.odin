@@ -571,7 +571,7 @@ bridge_agent_rewrite_params :: proc(method, params: string) -> string {
 // Hub-registered bridges + this bridge's self row; direct bridge<->bridge peers
 // were removed in favor of the star topology), search (hub relay + local
 // decrypted task-chain hits), and the shell/vault/telemetry ops below.
-bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
+bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
 	if op == "bridge.list" {
 		scope := strings.trim_space(bridge_local_extract_json_string(params, "scope", "all"))
 		if scope == "" do scope = "all"
@@ -619,12 +619,12 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 	// Task System v2 lease verbs: enrich with git state, then relay to the hub
 	// path the route table names (agent_taskv2_vcs.odin).
 	if op == "task.branch.register_path" do return bridge_taskv2_register_path_rpc(request_id, params, rec)
-	if op == "lease.claim" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.claim", route_path("api", "v1", "agent-actions", "lease", "claim"), params, rec)
-	if op == "lease.next" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.next", route_path("api", "v1", "agent-actions", "lease", "next"), params, rec)
-	if op == "lease.submit" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.submit", route_path("api", "v1", "agent-actions", "lease", "submit"), params, rec)
-	if op == "lease.handoff" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.handoff", route_path("api", "v1", "agent-actions", "lease", "handoff"), params, rec)
-	if op == "lease.switch" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.switch", route_path("api", "v1", "agent-actions", "lease", "switch"), params, rec)
-	if op == "lease.withdraw" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.withdraw", route_path("api", "v1", "agent-actions", "lease", "withdraw"), params, rec)
+	if op == "lease.claim" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.claim", route_path("api", "v1", "agent-actions", "lease", "claim"), params, rec, fetch)
+	if op == "lease.next" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.next", route_path("api", "v1", "agent-actions", "lease", "next"), params, rec, fetch)
+	if op == "lease.submit" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.submit", route_path("api", "v1", "agent-actions", "lease", "submit"), params, rec, fetch)
+	if op == "lease.handoff" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.handoff", route_path("api", "v1", "agent-actions", "lease", "handoff"), params, rec, fetch)
+	if op == "lease.switch" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.switch", route_path("api", "v1", "agent-actions", "lease", "switch"), params, rec, fetch)
+	if op == "lease.withdraw" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.withdraw", route_path("api", "v1", "agent-actions", "lease", "withdraw"), params, rec, fetch)
 	if op == "vault.status" {
 		status := bridge_vault_status()
 		status_str := bridge_vault_status_string(status)

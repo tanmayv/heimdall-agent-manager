@@ -49,7 +49,7 @@ owner_workflow_action :: proc(svc: ^Service, auth: contracts.Auth_Context, task_
 		json_str(&payload,"lease_id",claim.lease_id)
 		json_int(&payload,"attempt_no",i64(claim.attempt_no))
 		json_int(&payload,"requirements_revision",state.revision)
-		json_raw(&payload,"requirements",requirements_snapshot(task.brief_json))
+		json_raw(&payload,"requirements",requirements_snapshot(task.brief_json, requirements_system_brief(task)))
 		if attn_err := attention_record_submission(svc,&u,claim); attn_err.code!=.None do return {},attn_err
 		fresh, released, release_err := release_in_uow(svc,&u,claim,actor,EV_SUBMITTED,json_end(&payload),"submitted",submission_bridge=claim.bridge_id)
 		if !released do return {},release_err

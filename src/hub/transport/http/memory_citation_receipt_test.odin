@@ -43,11 +43,11 @@ memory_waiting_citation_fixture :: proc(t: ^testing.T) -> (params: string, relay
 	old_body := `{"summary":"existing attempt body"}`
 	_, save_err := taskv2.save_facet_verbatim(&engine, task, 1, taskv2.FACET_HANDOFF, old_body, taskv2.FACET_WRITER_AGENT)
 	if !testing.expect(t, save_err.code == .None) do return "", {}, false
-	body := `{"params":{"summary":"  Saved mem_summary  ","handoff":{"decisions":["Use mem_discarded"]}}}`
+	body := wire_seal_task_prose(`{"params":{"summary":"  Saved mem_summary  ","handoff":{"decisions":["Use mem_discarded"]}}}`)
 	response := agent_action_lease_handoff_handler(&f.ah, wire_agent_request(f, "lease/handoff", body))
 	receipt, received := memory_test_citation_receipt(t, response)
 	if !received do return "", {}, false
-	testing.expect(t, receipt.summary_trimmed && receipt.summary_bytes == len("Saved mem_summary") && !receipt.details_saved)
+	testing.expect(t, receipt.summary_trimmed && receipt.summary_bytes == len(json_string(verbatim_params(body), "summary")) && !receipt.details_saved)
 	testing.expect(t, !strings.contains(response.body, "mem_summary") && !strings.contains(response.body, "mem_discarded"), "tracking receipt contains only metadata")
 	previous, found := taskv2.get_facet(&engine, task, 1, taskv2.FACET_HANDOFF)
 	testing.expect(t, found && previous.body_json == old_body)
@@ -90,14 +90,21 @@ memory_switch_citation_fixture :: proc(t: ^testing.T) -> (params: string, relay:
 	})
 	if !testing.expect(t, saved) do return "", {}, false
 	submitted_next := strings.repeat("x", taskv2.HANDOFF_NEXT_STEPS_MAX, context.temp_allocator)
-	body := fmt.tprintf(`{{"params":{{"task_id":"%s","summary":"Pick mem_visible","handoff":{{"summary":"Ignore mem_overwritten","decisions":["Keep mem_decision"],"next_steps":"%s mem_truncated"}}}}}}`, right.task_id, submitted_next)
+	body := wire_seal_task_prose(fmt.tprintf(`{{"params":{{"task_id":"%s","summary":"Pick mem_visible","handoff":{{"summary":"Ignore mem_overwritten","decisions":["Keep mem_decision"],"next_steps":"%s mem_next"}}}}}}`, right.task_id, submitted_next))
 	response := agent_action_lease_switch_handler(&f.ah, wire_agent_request(f, "lease/switch", body))
 	receipt, received := memory_test_citation_receipt(t, response)
 	if !received do return "", {}, false
-	testing.expect(t, receipt.details_saved && !receipt.summary_trimmed && receipt.summary_bytes == len("Pick mem_visible") && receipt.next_steps_bytes == len(submitted_next))
-	facet, has := taskv2.get_facet(&engine, left, 1, taskv2.FACET_HANDOFF)
-	if !testing.expect(t, has) do return "", {}, false
-	testing.expect_value(t, jsonx.extract_string(facet.body_json, "summary", "", true), "Pick mem_visible")
-	testing.expect(t, strings.contains(facet.body_json, "mem_decision") && !strings.contains(facet.body_json, "mem_overwritten") && !strings.contains(facet.body_json, "mem_truncated"))
+	params = verbatim_params(body)
+	top_summary := json_string(params, "summary")
+	request_handoff := verbatim_field(params, "handoff")
+	nested_summary := json_string(request_handoff, "summary")
+	next := json_string(request_handoff, "next_steps")
+	testing.expect(t, receipt.details_saved && !receipt.summary_trimmed &&
+		receipt.summary_bytes == len(top_summary) && receipt.next_steps_bytes == len(next) && len(next) > taskv2.HANDOFF_NEXT_STEPS_MAX)
+	facet, found_facet := taskv2.get_facet(&engine, left, 1, taskv2.FACET_HANDOFF)
+	testing.expect(t, found_facet && json_string(facet.body_json, "summary") == top_summary && !strings.contains(facet.body_json, nested_summary))
+	testing.expect(t, json_string(facet.body_json, "next_steps") == next && !strings.contains(facet.body_json, "mem_next"))
+	testing.expect_value(t, verbatim_field(facet.body_json, "decisions"), verbatim_field(request_handoff, "decisions"))
+
 	return verbatim_params(body), response, true
 }

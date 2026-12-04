@@ -263,3 +263,32 @@ test_task_create_and_update_bridge_pinning_params :: proc(t: ^testing.T) {
 	out_update_no_bridge := unseal_out(ctl_agentmode_task_update_params("task_123", with_kr(update_args_no_bridge)))
 	testing.expect(t, !strings.contains(out_update_no_bridge, `"bridge_id"`), "update params must omit bridge_id when --bridge absent")
 }
+
+@(test)
+test_task_brief_creation_and_handoff_facet_round_trip :: proc(t: ^testing.T) {
+	create := ctl_agentmode_task_create_params(with_kr([]string{
+		"--title", "Ticket", "--goal", "Set a private goal", "--acceptance", "Check the private result",
+	}))
+	testing.expect(t, !strings.contains(create, "private") && strings.contains(create, `"goal":"vault:v2:`))
+	opened_create := unseal_out(create)
+	defer delete(opened_create)
+	testing.expect(t, strings.contains(opened_create, "Set a private goal") && strings.contains(opened_create, "Check the private result"))
+
+	kr, ready := ctl_read_vault_keyring(with_kr(nil))
+	if !testing.expect(t, ready) do return
+	token, sealed := ctl_vault_seal("sealed pitfall", kr)
+	if !testing.expect(t, sealed) do return
+	defer delete(token)
+	facet := fmt.tprintf(`{{"data":{{"kind":"handoff","body":{{"summary":"legacy summary","dead_ends":["%s"]}}}}}}`, token)
+	opened_facet := ctl_decrypt_json_string(facet, kr, true)
+	defer delete(opened_facet)
+	testing.expect(t, strings.contains(opened_facet,"legacy summary") && strings.contains(opened_facet,"sealed pitfall") && !strings.contains(opened_facet,"vault:v2:"))
+	multiline, multisealed := ctl_vault_seal("first line\ncontinued handoff", kr)
+	if !testing.expect(t, multisealed) do return
+	defer delete(multiline)
+	pack := fmt.tprintf(`{{"chain_summary":"- [x] item: [[vault-first-line]]%s","handoff":{{"summary":"%s"}}}}`, multiline, multiline)
+	opened_pack := ctl_decrypt_json_string(pack, kr, true)
+	defer delete(opened_pack)
+	testing.expect(t, strings.contains(opened_pack,`"chain_summary":"- [x] item: first line"`) &&
+		strings.contains(opened_pack,`"summary":"first line\ncontinued handoff"`))
+}

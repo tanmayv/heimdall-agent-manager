@@ -375,3 +375,21 @@ test('requirement edits fail closed while locked and surface conflicts without a
 });
 
 
+
+test('new task briefs seal goal and acceptance before sending', async () => {
+  const tasks = await import('../src/ui/api/endpoints/tasks.ts');
+  const store = makeStore();
+  await unlock(store);
+  captured = [];
+  nextResponseBody = { data: { task_id: 'task_private' } };
+  const result = await go(store, tasks.tasksApi.endpoints.createTask.initiate({
+    chainId: 'chain_private', title: 'Private ticket',
+    brief: { goal: 'Private objective', acceptance: ['Private criterion'], inputs: ['task:upstream'] },
+  }));
+  assertNoError(result, 'create task with a private brief');
+  const wire = body(c => c.method === 'POST' && /\/tasks$/.test(c.url));
+  assert.match(wire.brief.goal, /^vault:v2:/);
+  assert.match(wire.brief.acceptance[0], /^vault:v2:/);
+  assert.deepEqual(wire.brief.inputs, ['task:upstream']);
+  assert.ok(!JSON.stringify(wire).includes('Private'));
+});

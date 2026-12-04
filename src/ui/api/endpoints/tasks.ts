@@ -1477,9 +1477,15 @@ export const tasksApi = heimdallApi.injectEndpoints({
           if (reviewerRefs !== undefined) body.reviewer_refs = reviewerRefs;
           if (requiresUserApproval !== undefined) body.requires_user_approval = requiresUserApproval;
           if (dependsOn !== undefined) body.depends_on = dependsOn;
-          // Tickets (M2): the brief travels verbatim; the hub normalises it
-          // and validates it at publish (422 brief_incomplete).
-          if (brief !== undefined) body.brief = brief;
+          if (brief !== undefined) {
+            body.brief = { ...brief };
+            if (brief.goal !== undefined || brief.acceptance?.length) {
+              if (!isUnlocked || !activeKey) throw new Error('Unlock your vault before creating requirements.');
+              const seal = (value: string) => isVaultArmored(value) ? value : encryptVaultText(value, activeKey);
+              if (brief.goal !== undefined) body.brief.goal = await seal(brief.goal);
+              if (brief.acceptance !== undefined) body.brief.acceptance = await Promise.all(brief.acceptance.map(seal));
+            }
+          }
           const data = await cookieMutation(`/task-chains/${encodeURIComponent(chainId)}/tasks`, 'POST', body);
           return { data };
         } catch (error: any) {

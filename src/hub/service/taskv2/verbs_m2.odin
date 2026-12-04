@@ -107,7 +107,7 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 	state, state_err := requirements_read(svc.repo, c.task)
 	if state_err.code != .None { _, _ = end_uow(svc, &u, false); return {}, false, state_err }
 	json_int(&p, "requirements_revision", state.revision)
-	json_raw(&p, "requirements", requirements_snapshot(c.task.brief_json))
+	json_raw(&p, "requirements", requirements_snapshot(c.task.brief_json, requirements_system_brief(c.task)))
 	json_str(&p, "head", jsonx.extract_string(input.vcs_json, "head", "", true, context.temp_allocator))
 	if rerr := attention_record_submission(svc, &u, c.lease); rerr.code != .None {
 		_, _ = end_uow(svc, &u, false)
@@ -212,7 +212,8 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 		return task, cerr.code == .None, cerr
 	}
 	trimmed_summary := strings.trim_space(input.summary)
-	checkpoint_summary := truncate_utf8(trimmed_summary, 4096)
+	checkpoint_capped := len(trimmed_summary) > 4096 && !is_vault_armored(trimmed_summary)
+	checkpoint_summary := truncate_utf8(trimmed_summary, 4096) if checkpoint_capped else trimmed_summary
 	if task, handled, rok, rerr := review_checkpoint_handoff(svc, &u, auth, input.lease_id, checkpoint_summary); handled {
 		_, cerr := end_uow(svc, &u, rok)
 		if !rok do return {}, false, rerr
@@ -220,7 +221,7 @@ lease_handoff :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Handof
 		if receipt != nil {
 			// The generated ellipsis is not a byte from the client's summary.
 			bytes := len(checkpoint_summary)
-			if len(trimmed_summary) > 4096 do bytes -= len("…")
+			if checkpoint_capped do bytes -= len("…")
 			receipt^ = {summary_bytes = bytes, summary_trimmed = true}
 		}
 		return task, true, domain.Domain_Error{}
