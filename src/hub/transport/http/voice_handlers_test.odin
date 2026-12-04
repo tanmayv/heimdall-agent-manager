@@ -240,12 +240,31 @@ test_voice_profile_speaker_lock_round_trip :: proc(t: ^testing.T) {
 	}) {
 		voice_call(t, &f, "PUT", "profile", fmt.tprintf(`{"speaker_lock":%s}`, bad), 400)
 	}
-	for invalid_value in ([]string{"3e38", "1e39", "-1e999", "null"}) {
+	for invalid_value in ([]string{"3e38", "1e39", "-1e999", "340282366920938463463374607431768211456", "null"}) {
 		// Keep the size and metadata valid so only the bad component can fail.
 		zeros := strings.repeat(",0", c.VOICE_SPEAKER_DIM - 2, context.temp_allocator)
 		voice_call(t, &f, "PUT", "profile", fmt.tprintf(
 			`{"speaker_lock":{"enabled":true,"model":"%s","dim":%d,"seconds":27.5,"enrolled_at":"2026-12-04T07:00:00Z","embedding":[0.6,%s%s]}}`,
 			c.VOICE_SPEAKER_MODEL, c.VOICE_SPEAKER_DIM, invalid_value, zeros), 400)
+	}
+
+	// The decoder must reject coercion and overflow before persistence, even
+	// when the rest of the enrollment (including all 512 components) is valid.
+	for malformed in ([]struct{from, to: string}{
+		{`"dim":512`, `"dim":"512"`},
+		{`"dim":512`, `"dim":512.0`},
+		{`"dim":512`, `"dim":4294967808`}, // 2^32 + 512
+		{`"dim":512`, `"dim":18446744073709552128`}, // 2^64 + 512
+		{`"dim":512`, `"dim":340282366920938463463374607431768211968`}, // 2^128 + 512
+		{`"threshold":0.71`, `"threshold":"0.71"`},
+		{`"seconds":27.5`, `"seconds":"27.5"`},
+	}) {
+		// Change the timestamp too so a GET catches an accidental overwrite.
+		bad, replaced := strings.replace_all(string(body), malformed.from, malformed.to, context.temp_allocator)
+		if !testing.expectf(t, replaced && bad != string(body), "fixture is missing %s", malformed.from) do return
+		bad, _ = strings.replace_all(bad, profile.speaker_lock.enrolled_at, "2026-12-04T08:00:00Z", context.temp_allocator)
+		resp := voice_send(&f, "PUT", "profile", bad)
+		testing.expectf(t, resp.status == 400, "%s: expected PUT 400, got %d", malformed.to, resp.status)
 	}
 
 	saved := voice_call(t, &f, "GET", "profile")
@@ -261,7 +280,7 @@ test_voice_profile_speaker_lock_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, abs(f64(saved_vector[1].(json.Float)) + 0.8) < 1e-6)
 	voice_call(t, &f, "GET", "profile", status = 404, other = true)
 
-	voice_call(t, &f, "PUT", "profile", `{"speaker_lock":{"enabled":false,"embedding":null}}`)
+	voice_call(t, &f, "PUT", "profile", `{"speaker_lock":{"enabled":false,"dim":0,"embedding":null,"seconds":0}}`)
 	cleared := voice_call(t, &f, "GET", "profile")
 	cleared_lock := cleared["speaker_lock"].(json.Object)
 	testing.expect_value(t, cleared_lock["enabled"].(json.Boolean), json.Boolean(false))
