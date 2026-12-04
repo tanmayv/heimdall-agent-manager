@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source scripts/common.sh
-select_image "${1:?Choose gpu or cpu}"
+variant="${1:?Choose gpu or cpu}"
+select_image "$variant"
+pull_env=()
+if [[ "$variant" == cpu ]]; then
+  # The Xet downloader can stall at completion. HTTPS resumes the same cache.
+  pull_env=(--env HF_HUB_DISABLE_XET=1)
+fi
 : "${SPEACHES_CACHE_DIR:?Ninjy must mount the app model volume}"
 
 # Use the same image and UID mapping as runtime, but no GPU or service port is needed.
 # Read the aliases so downloading and serving cannot drift when a model ID changes.
 exec podman run --rm --pull=missing --userns "$speaches_userns" \
-  "${speaches_limits[@]}" --env HF_HUB_OFFLINE=0 --env "HF_HOME=$speaches_cache" \
+  "${speaches_limits[@]}" "${pull_env[@]}" --env HF_HUB_OFFLINE=0 --env "HF_HOME=$speaches_cache" \
   --volume "$SPEACHES_CACHE_DIR:$speaches_cache:Z" \
-  --volume "$PWD/model_aliases.json:/recipe/model_aliases.json:ro,z" \
+  --volume "$PWD/$speaches_aliases:/recipe/model_aliases.json:ro,z" \
   --entrypoint python "$speaches_image" -c '
 import json
 from huggingface_hub import snapshot_download
