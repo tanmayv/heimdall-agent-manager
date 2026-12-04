@@ -1,17 +1,29 @@
 #!/usr/bin/env python3
 """Offline smoke for a built worker and an already downloaded model."""
+import hashlib
 import math
+import os
 import struct
 import subprocess
 import sys
 
 worker, model, dimensions = sys.argv[1:]
 size = int(dimensions)
+with open(model, "rb") as f:
+    digest = hashlib.file_digest(f, "sha256").hexdigest()
+length = str(os.path.getsize(model))
+
+# A valid, readable GGUF must still refuse inference under the wrong pin.
+rejected = subprocess.run(
+    [worker, model, dimensions, "0" * 64, length],
+    input=b"synthetic prompt", capture_output=True, timeout=8,
+)
+assert rejected.returncode == 3 and not rejected.stdout
 
 
 def embed(text):
     out = subprocess.run(
-        [worker, model, dimensions], input=text, capture_output=True, check=True,
+        [worker, model, dimensions, digest, length], input=text, capture_output=True, check=True,
         timeout=8,
     )
     assert not out.stderr

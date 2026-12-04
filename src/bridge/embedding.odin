@@ -23,9 +23,32 @@ Bridge_Embedding_Runtime :: struct {
 
 bridge_embedding_runtime: Bridge_Embedding_Runtime
 bridge_embedding_mu: sync.Mutex
-// This gate spans only local inference, not download or model loading. Vault
-// lock and shutdown take it before purging the key so inference cannot race it.
-bridge_embedding_vault_mu: sync.Mutex
+// The gate covers vault checks and the bounded local worker, never download
+// or disk cache setup. Lock and shutdown take it before purging the key.
+Bridge_Embedding_Vault_Gate :: struct {
+	mu: sync.Mutex,
+	generation: u64, // changes even when a lock is followed by a same-epoch unlock
+}
+
+Bridge_Embedding_Admission :: struct {
+	generation: u64,
+	epoch: u32,
+}
+
+bridge_embedding_vault_gate: Bridge_Embedding_Vault_Gate
+
+// Starts a lock boundary. The vault lifecycle caller holds gate.mu through
+// key purge and then releases it, so stale admissions can never enter.
+bridge_embedding_begin_vault_lock :: proc(gate: ^Bridge_Embedding_Vault_Gate) {
+	sync.mutex_lock(&gate.mu)
+	gate.generation += 1
+}
+
+bridge_embedding_admit :: proc(gate: ^Bridge_Embedding_Vault_Gate, epoch: proc() -> u32 = bridge_current_vault_epoch) -> Bridge_Embedding_Admission {
+	if !sync.mutex_try_lock(&gate.mu) do return {}
+	defer sync.mutex_unlock(&gate.mu)
+	return {gate.generation, epoch()}
+}
 
 bridge_embedding_dir :: proc() -> string {
 	tokens := bridge_agent_token_store_path()
@@ -95,7 +118,12 @@ bridge_embedding_prepare :: proc(rt: ^Bridge_Embedding_Runtime, dir: string, m: 
 	if !os.exists(bridge_embedding_backend_path(dir)) do return ""
 	path := bridge_app_join(dir, "/", m.sha256, ".gguf")
 	if rt.failed.id == m.id && time.diff(time.now(), rt.retry_at) > 0 do return ""
-	if rt.model.id == m.id && os.exists(path) do return path
+	if rt.model.id == m.id {
+		// Do not carry readiness across a modified or vanished cache entry.
+		if bridge_embedding_verify(path, m) do return path
+		rt^ = {}
+		return "" // fall back now; provision the pinned artifact on the next use
+	}
 	path = bridge_embedding_fetch(dir, m)
 	if path == "" {
 		rt^ = {failed = m, retry_at = time.time_add(time.now(), time.Minute)}
@@ -105,8 +133,8 @@ bridge_embedding_prepare :: proc(rt: ^Bridge_Embedding_Runtime, dir: string, m: 
 	return path
 }
 
-bridge_embedding_run :: proc(backend, weights, text: string, out: []f32) -> (ok, retry: bool) {
-	if !bridge_embedding_input_valid(text) || len(out) == 0 || len(out) > 1024 do return false, true
+bridge_embedding_run :: proc(backend, weights, text: string, out: []f32, model: contracts.Bridge_Embedding_Model) -> (ok, retry: bool) {
+	if !bridge_embedding_input_valid(text) || len(out) == 0 || len(out) != model.dims || len(out) > 1024 do return false, true
 	cwd, cwd_err := os.get_working_directory(context.temp_allocator)
 	if cwd_err != nil do return false, false
 	// Linux PIPE_BUF is at least 4096. The bounded write cannot block before
@@ -118,7 +146,7 @@ bridge_embedding_run :: proc(backend, weights, text: string, out: []f32) -> (ok,
 	os.close(w)
 	if n != len(text) || write_err != nil do return false, false
 	bytes := len(out) * size_of(f32)
-	result := bridge_app_exec({backend, weights, fmt.tprintf("%d", len(out))}, {
+	result := bridge_app_exec({backend, weights, fmt.tprintf("%d", len(out)), model.sha256, fmt.tprintf("%d", model.bytes)}, {
 		cwd = cwd, stdin = r, env = {"LANG=C"}, output_limit = bytes, timeout = 8 * time.Second,
 	})
 	defer if len(result.output) > 0 do crypto.zero_explicit(raw_data(result.output), len(result.output))
@@ -134,6 +162,25 @@ bridge_embedding_input_valid :: proc(text: string) -> bool {
 	return len(text) > 0 && len(text) <= BRIDGE_EMBEDDING_INPUT_MAX && !strings.contains(text, "vault:") && !bridge_has_vault_token(text)
 }
 
+// The admission ticket was captured before public model preparation. The
+// caller holds gate.mu through this check, sending plaintext to the worker,
+// and validating the result. Inference failure never returns a vector.
+bridge_embedding_infer_admitted :: proc(
+	gate: ^Bridge_Embedding_Vault_Gate, admission: Bridge_Embedding_Admission,
+	backend, weights, text: string, out: []f32, m: contracts.Bridge_Embedding_Model,
+	epoch: proc() -> u32 = bridge_current_vault_epoch,
+	infer: proc(string, string, string, []f32, contracts.Bridge_Embedding_Model) -> (bool, bool) = bridge_embedding_run,
+) -> (ok, retry: bool) {
+	if len(out) > 0 do crypto.zero_explicit(raw_data(out), len(out) * size_of(f32))
+	if admission.epoch == 0 || admission.generation != gate.generation || admission.epoch != epoch() do return false, true
+	inferred, again := infer(backend, weights, text, out, m)
+	if !inferred || epoch() != admission.epoch {
+		if len(out) > 0 do crypto.zero_explicit(raw_data(out), len(out) * size_of(f32))
+		return false, again || inferred
+	}
+	return true, false
+}
+
 // Bridge-local interface for hybrid retrieval. Call with authenticated,
 // decrypted text only. false means use lexical search. Fingerprint binds the
 // result to exact weights. The caller owns the RAM buffer and must neither log
@@ -141,7 +188,9 @@ bridge_embedding_input_valid :: proc(text: string) -> bool {
 // the vault-lock boundary and confirm the vault generation before publishing.
 bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string, ok: bool) {
 	if len(out) > 0 do crypto.zero_explicit(raw_data(out), len(out) * size_of(f32))
-	if !bridge_embedding_input_valid(text) || bridge_vault_status() != .Unlocked do return "", false
+	if !bridge_embedding_input_valid(text) do return "", false
+	admission := bridge_embedding_admit(&bridge_embedding_vault_gate)
+	if admission.epoch == 0 do return "", false
 	if !sync.mutex_try_lock(&bridge_embedding_mu) do return "", false
 	defer sync.mutex_unlock(&bridge_embedding_mu)
 	dir := bridge_embedding_dir()
@@ -149,17 +198,18 @@ bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string
 	if m.id == "" || len(out) != m.dims || (cfg.idle_only && !bridge_auto_update_quiet()) do return "", false
 	weights := bridge_embedding_prepare(&bridge_embedding_runtime, dir, m)
 	if weights == "" do return "", false
-	if cfg != bridge_embedding_config(dir) || (cfg.idle_only && !bridge_auto_update_quiet()) do return "", false
-	sync.mutex_lock(&bridge_embedding_vault_mu)
-	defer sync.mutex_unlock(&bridge_embedding_vault_mu)
-	epoch := bridge_current_vault_epoch()
-	if epoch == 0 do return "", false
-	inferred, retry := bridge_embedding_run(bridge_embedding_backend_path(dir), weights, text, out)
+	if cfg.idle_only && !bridge_auto_update_quiet() do return "", false
+	sync.mutex_lock(&bridge_embedding_vault_gate.mu)
+	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
+	if cfg != bridge_embedding_config(dir) do return "", false
+	inferred, retry := bridge_embedding_infer_admitted(
+		&bridge_embedding_vault_gate, admission, bridge_embedding_backend_path(dir), weights, text, out, m,
+	)
 	if !inferred {
 		if !retry do bridge_embedding_runtime = {failed = m, retry_at = time.time_add(time.now(), time.Minute)}
 		return "", false
 	}
-	if bridge_current_vault_epoch() != epoch || cfg != bridge_embedding_config(dir) {
+	if cfg != bridge_embedding_config(dir) {
 		crypto.zero_explicit(raw_data(out), len(out) * size_of(f32))
 		return "", false
 	}
@@ -173,9 +223,19 @@ bridge_embedding_status :: proc(dir: string, cfg: contracts.Bridge_Embedding_Con
 	if cfg.idle_only && !bridge_auto_update_quiet() do return "busy"
 	if !sync.mutex_try_lock(&bridge_embedding_mu) do return "busy"
 	defer sync.mutex_unlock(&bridge_embedding_mu)
-	rt := &bridge_embedding_runtime
-	if rt.model.id == cfg.model do return "ready"
-	if rt.failed.id == cfg.model do return "unavailable"
+	return bridge_embedding_cached_status(&bridge_embedding_runtime, dir, cfg.model)
+}
+
+// The runtime mutex must be held. A model does not stay ready merely because
+// this process verified weights earlier. Inference also verifies its own
+// immutable snapshot so a racing replacement cannot change its fingerprint.
+bridge_embedding_cached_status :: proc(rt: ^Bridge_Embedding_Runtime, dir, model_id: string) -> string {
+	if rt.model.id == model_id && model_id != "" {
+		path := bridge_app_join(dir, "/", rt.model.sha256, ".gguf")
+		if bridge_embedding_verify(path, rt.model) do return "ready"
+		rt^ = {}
+	}
+	if rt.failed.id == model_id && model_id != "" do return "unavailable"
 	return "pending"
 }
 

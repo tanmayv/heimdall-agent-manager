@@ -17,12 +17,15 @@ The tiers are `none`, `small` (BGE small, 384 dimensions, 25 MB), `medium`
 pins MIT-licensed English BGE v1.5 Q4_K_M model weights by repository revision,
 size, and SHA-256. Only a registry model can be selected. The configured model
 is downloaded over HTTPS only on first use, verified before publication to
-the local cache, and verified again at first use after a Bridge restart.
+the local cache, and rechecked before use. The worker verifies the exact snapshot it maps, so replacing
+or deleting cached weights cannot make it report another model under the pin.
+The sealed snapshot is temporary and uses memory roughly equal to the GGUF
+size in addition to inference working memory.
 
 ## Linux runtime
 
 Install the optional CPU-only worker once on the Linux Bridge host, as the user
-running the Bridge. It requires Git, CMake, a C/C++ compiler, and network access
+running the Bridge. It requires Git, CMake, a C/C++ compiler, OpenSSL development headers, and network access
 during installation. Use the profile directory containing `local-tokens.jsonl`.
 
 ```sh
@@ -49,6 +52,7 @@ It returns a normalized vector into caller-owned memory and supplies the weight
 digest to identify the model. The helper receives text and returns vectors on
 anonymous pipes, never in process arguments or files. It disables core dumps
 before reading text and exits after each request. Vault lock excludes in-flight
-inference before key purge and clears the existing local search index. This
+inference before key purge, invalidates requests admitted before the lock,
+and clears the existing local search index. This
 runtime does not add a vector index or persist vectors. Hybrid ranking and
 encrypted vector persistence are separate from model provisioning.

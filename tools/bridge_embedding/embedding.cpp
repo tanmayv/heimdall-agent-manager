@@ -7,6 +7,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <sys/resource.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
+#include <openssl/evp.h>
 #include <sys/prctl.h>
 #include <memory>
 #include <vector>
@@ -74,19 +81,74 @@ static int32_t infer(
     }
 }
 
+struct ScopedFd {
+    int fd;
+    ~ScopedFd() { if (fd >= 0) close(fd); }
+};
+
+// Verify the exact bytes llama.cpp will map. The cache path can be renamed,
+// overwritten, or deleted between Bridge preparation and worker load. A
+// sealed anonymous fd freezes the hashed bytes and never becomes a disk file.
+static bool snapshot_weights(const char *path, int target, long size,
+                             const char *expected) {
+    ScopedFd src{open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)};
+    struct stat st{};
+    if (src.fd < 0 || fstat(src.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != size)
+        return false;
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1)
+        return false;
+    unsigned char tmp[64 * 1024];
+    for (long remaining = size; remaining > 0;) {
+        const size_t limit = remaining < static_cast<long>(sizeof(tmp)) ? remaining : sizeof(tmp);
+        const auto n = read(src.fd, tmp, limit);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0 || EVP_DigestUpdate(hash.get(), tmp, n) != 1) return false;
+        for (ssize_t sent = 0; sent < n;) {
+            const auto w = write(target, tmp + sent, n - sent);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) return false;
+            sent += w;
+        }
+        remaining -= n;
+    }
+    unsigned char digest[32];
+    unsigned int length = 0;
+    if (EVP_DigestFinal_ex(hash.get(), digest, &length) != 1 || length != sizeof(digest))
+        return false;
+    char actual[65]{};
+    constexpr const char *hex = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        actual[2*i] = hex[digest[i] >> 4];
+        actual[2*i+1] = hex[digest[i] & 15];
+    }
+    return std::strcmp(actual, expected) == 0 &&
+        fcntl(target, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0;
+}
+
 int main(int argc, char **argv) {
     // Prevent a crash in the worker from dumping a plaintext prompt or vector.
     const struct rlimit no_core = {0, 0};
-    if (argc != 3 || setrlimit(RLIMIT_CORE, &no_core) != 0 ||
+    if (argc != 5 || setrlimit(RLIMIT_CORE, &no_core) != 0 ||
         prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return 1;
     char *end = nullptr;
     const long dims = std::strtol(argv[2], &end, 10);
     if (*end || dims < 1 || dims > 1024) return 1;
+    errno = 0;
+    const long bytes = std::strtol(argv[4], &end, 10);
+    if (errno || *end || bytes < 1 || bytes > 512L * 1024 * 1024 || std::strlen(argv[3]) != 64)
+        return 1;
+    ScopedFd snapshot{memfd_create("ham-embedding-weights", MFD_CLOEXEC | MFD_ALLOW_SEALING)};
+    if (snapshot.fd < 0 || !snapshot_weights(argv[1], snapshot.fd, bytes, argv[3]))
+        return 3;
+    char verified[64];
+    std::snprintf(verified, sizeof(verified), "/proc/self/fd/%d", snapshot.fd);
+    std::unique_ptr<void, decltype(&model_close)> model(model_open(verified, dims), model_close);
+    if (!model) return 1;
+
     char input[4097];
     const size_t size = std::fread(input, 1, sizeof(input), stdin);
     if (std::ferror(stdin) || size == 0 || size == sizeof(input)) return 1;
-    std::unique_ptr<void, decltype(&model_close)> model(model_open(argv[1], dims), model_close);
-    if (!model) return 1;
     float out[1024];
     static_assert(sizeof(float) == 4, "Bridge worker protocol uses native float32");
     const int result = infer(model.get(), input, size, out, dims);
