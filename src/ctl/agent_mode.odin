@@ -2527,19 +2527,19 @@ print_help_memory :: proc() {
 	fmt.println("VERBS")
 	fmt.println("  list [--agent-ids <id,...>] [--project-ids <id,...>] [--bridge-ids <id,...>] [--template-ids <id,...>]")
 	fmt.println("      [--status <s>] [--type <t>] [--limit <n>]")
-	fmt.println("      List memories (metadata only, no bodies).")
+	fmt.println("      List memories (metadata only, no bodies). Legacy agent and bridge filters are read-only.")
 	fmt.println("  show <memory-id>")
 	fmt.println("      Show full memory details including body and evidence.")
 	fmt.println("  content <memory-id>")
 	fmt.println("      Print the raw memory body to stdout.")
-	fmt.println("  propose --type <t> --title <t> [--description <t>] [--body <t>] [--evidence <t>]")
-	fmt.println("      [--agent-ids <id,...>] [--project-ids <id,...>] [--bridge-ids <id,...>] [--template-ids <id,...>]")
+	fmt.println("  propose --type <type> --title <title> --body <text> [--description <text>] [--evidence <text>]")
+	fmt.println("      [--supersedes <id>] [--project <id> | --global] [--template <id>]")
 	fmt.println("  create --type <type> --title <title> --body <text> [--description <text>] [--evidence <text>] [--project <id> | --global] [--template <id>]")
 	fmt.println("  update <memory-id> [--type <type>] [--title <title>] [--description <text>] [--body <text>] [--evidence <text>] [--project <id> | --global] [--template <id>]")
 	fmt.println("  archive <memory-id>")
 	fmt.println("  propose asks the user to approve; create makes an active memory at once.")
-	fmt.println("  Scope flags target LISTS: repeatable (--agent-ids a --agent-ids b) or comma-separated (--agent-ids a,b).")
-	fmt.println("  An omitted dimension applies to all; propose defaults agent to the caller's own agent. Non-empty = must match one.")
+	fmt.println("  Propose and create use your current project by default. Outside a project, choose --project <id> or --global.")
+	fmt.println("  --template <id> limits the audience to one role. Without it, the memory applies to any role in the selected scope.")
 	fmt.println("")
 	fmt.println("EXAMPLES")
 	fmt.println("  ham-ctl memory list")
@@ -2547,7 +2547,6 @@ print_help_memory :: proc() {
 	fmt.println("  ham-ctl memory show mem_123")
 	fmt.println("  ham-ctl memory content mem_123")
 	fmt.println("  ham-ctl memory propose --type fact --title 'Test command' --body 'odin check src/hub'")
-	fmt.println("  Scope defaults to your current project. Use --project <id> or --global explicitly when outside a project.")
 	fmt.println("  ham-ctl memory propose --type habit --title 'Reviewer checklist' --body '...' --template tmpl_reviewer")
 }
 
@@ -2718,12 +2717,12 @@ ctl_capability_request :: proc(req: Ctl_Request, args: []string) {
 // Keep proposal and direct-write encryption identical, including empty values.
 ctl_memory_seal_fields :: proc(args: []string, title, description, body, evidence: string) -> (string, string, string, string) {
 	context.allocator = context.temp_allocator
-	keyring := ctl_vault_keyring_for_write(args)
 	values := [4]string{title, description, body, evidence}
-	for &value, i in values {
-		if (i == 0 || value != "") && !is_vault_armored(value) {
-			value = ctl_seal_or_exit(value, keyring)
-		}
+	keyring: ^vault.Vault_Keyring
+	for &value in values {
+		if value == "" || is_vault_armored(value) do continue
+		if keyring == nil do keyring = ctl_vault_keyring_for_write(args)
+		value = ctl_seal_or_exit(value, keyring)
 	}
 	return values[0], values[1], values[2], values[3]
 }

@@ -390,12 +390,15 @@ ctl_hub_memories :: proc(hub: Ctl_Hub, tokens, args: []string) {
 		if body == "" { fmt.println("usage: ham-ctl hub memories create --body <text> [--type <type>] [--title <title>] [--description <text>] [--project <id> | --global] [--template <id>]"); return }
 		scope, msg := ctl_memory_scope_flags(args)
 		if msg != "" { fmt.println(ctl_error_json(msg)); os.exit(2) }
+		title, description, sealed_body, evidence := ctl_memory_seal_fields(args,
+			option_value(args, "--title", ""), option_value(args, "--description", ""),
+			body, option_value(args, "--evidence", ""))
 		req := Ctl_Memory_Create_Body{
-			body         = body,
+			body         = sealed_body,
 			type         = option_value(args, "--type", "fact"),
-			title        = option_value(args, "--title", ""),
-			description  = option_value(args, "--description", ""),
-			evidence     = option_value(args, "--evidence", ""),
+			title        = title,
+			description  = description,
+			evidence     = evidence,
 			scope        = scope.scope,
 			project_id   = scope.project_id,
 			template_id  = scope.template_id,
@@ -526,7 +529,7 @@ print_hub_help :: proc(cmd: []string) {
 	if resource == "task-chains" { fmt.println("ham-ctl hub task-chains <list|create|show|directory|publish|complete|pin|unpin>\nPurpose: manage Hub task chains.\nExample:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... task-chains create --title 'Fix bug'"); return }
 	if resource == "projects" { fmt.println("ham-ctl hub projects <list|create|show|update>\nPurpose: manage Hub projects.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... projects list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... projects create --name demo --repo-url https://example/repo.git"); return }
 	if resource == "artifacts" { fmt.println("ham-ctl hub artifacts <list|create|show|content|update|delete>\nPurpose: manage Hub artifacts.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts create --name notes --content 'hello'"); return }
-	if resource == "memories" || resource == "memory" { fmt.println("ham-ctl hub memories <list|create|show|content|approve|reject|archive>\nPurpose: manage Hub memories.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories show mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories content mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories create --body 'Use nix check.' --title 'Test command'"); return }
+	if resource == "memories" || resource == "memory" { fmt.println("ham-ctl hub memories <list|create|show|content|approve|reject|archive>\nPurpose: manage Hub memories.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories show mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories content mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories create --project proj_123 --body 'Use nix check.' --title 'Test command'"); return }
 	if resource == "cards" || resource == "card" {
 		fmt.println("ham-ctl hub cards — action cards (user/Hub mode)")
 		fmt.println("")

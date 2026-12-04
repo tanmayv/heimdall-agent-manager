@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("HAM_CTL_BIN", "/tmp/test-ham-ctl" if Path("/tmp/test-ham-ctl").exists() else "/tmp/ham-ctl-rte2e7/bin/ham-ctl"))
@@ -89,6 +90,54 @@ def run_agent(args, env_extra=None):
     return proc
 
 
+def verify_operator_memory_wire():
+    received = []
+
+    class Capture(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            received.append((self.path, json.loads(body)))
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data":{"memory_id":"mem_wire"}}')
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Capture) as hub:
+        worker = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.05})
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{hub.server_port}"
+            cmd = [str(BIN), "hub", "--hub-url", url, "--user-token", "fixture-oidc", "memories"]
+            fields = ["--global", "--template", "tmpl_reviewer", "--title", "private title",
+                      "--description", "private description", "--evidence", "private evidence"]
+            env = dict(os.environ, HEIMDALL_VAULT_KEYRING=fixture_vault())
+            for args, stdin in [(["create", "--body", "private argv body"], ""), (["propose", "--stdin"], "private stdin body")]:
+                proc = subprocess.run(cmd + fields + args, input=stdin, text=True, capture_output=True, timeout=15, env=env)
+                require(proc.returncode == 0, f"operator memory write failed: {proc.stdout}")
+            require(len(received) == 2, "both operator writes must reach the mock Hub")
+            for path, payload in received:
+                require(path == "/api/v1/memories", f"unexpected memory write path: {path}")
+                for field in ("title", "description", "body", "evidence"):
+                    require(payload[field].startswith("vault:v2:") and "private " not in payload[field],
+                            f"operator {field} must cross the wire sealed")
+                require(payload.get("scope") == "global" and payload.get("template_id") == "tmpl_reviewer",
+                        "scope metadata must remain clear")
+            for name in ("HEIMDALL_VAULT_KEYRING", "HEIMDALL_BRIDGE_ENDPOINT", "HEIMDALL_AGENT_TOKEN",
+                         "HEIMDALL_AGENT_INSTANCE_ID"):
+                env.pop(name, None)
+            proc = subprocess.run(cmd + fields + ["create", "--body", "locked private body"],
+                                  text=True, capture_output=True, timeout=15, env=env)
+            require(proc.returncode != 0 and "vault keyring unavailable" in proc.stdout,
+                    "operator without a key must get the local vault refusal")
+            require(len(received) == 2, "no operator request may be sent without a key")
+        finally:
+            hub.shutdown()
+            worker.join()
+
+
 def main():
     global BIN
     import shutil
@@ -150,6 +199,15 @@ def main():
             "token must be discovered from HEIMDALL_AGENT_TOKEN env")
     require(req2["method"] == "agent.start_success",
             "start-success subcommand must map to agent.start_success")
+
+    help_text = run_agent(["memory", "--help"]).stdout
+    proposal_help = help_text.split("  propose --type", 1)[-1].split("  create --type", 1)[0]
+    require("--project <id> | --global" in proposal_help and "--template <id>" in proposal_help,
+            "rendered memory proposal help must describe the supported scope")
+    require("--agent-ids" not in proposal_help and "--bridge-ids" not in proposal_help,
+            "legacy targeting belongs only in list help")
+    require("use your current project by default" in help_text and "caller's own agent" not in help_text,
+            "rendered help must explain the project default")
 
     # --- H8: memory propose forwards scope flags into params ----------------
     # Only the selected project and role cross the proposal wire.
@@ -272,7 +330,8 @@ def main():
     require(req9["method"] == "agent.cards.accept", "cards accept method must match")
     require(req9["params"].get("card_id") == "crd_abc123", "card_id must match")
 
-    print("PASS: ham-ctl agent mode integration")
+    verify_operator_memory_wire()
+    print("PASS: ham-ctl agent mode and sealed operator memory integration")
 
 
 if __name__ == "__main__":
