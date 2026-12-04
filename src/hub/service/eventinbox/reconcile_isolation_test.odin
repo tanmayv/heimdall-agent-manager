@@ -3,6 +3,7 @@ package eventinbox
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 import domain "odin_test:hub/domain"
@@ -257,9 +258,43 @@ reconcile_degraded_scenario :: proc(t: ^testing.T) {
 	testing.expect_value(t, nats.consumer_delete(f.conn, "HEIM_EVENTS", "conflict").status, i32(0))
 	testing.expect(t, sqlite.exec(&f.db, "DELETE FROM event_consumer_deletions;"))
 	f.runtime.subscriptions_ready = false // force the full reconcile
+	// The broken advisory bind is not retried before its interval, and such a
+	// pass is still not a success.
+	testing.expect(t, reconcile(&f.runtime))
+	testing.expect(t, f.runtime.advisory == nil && f.runtime.pass_failed, "advisory bind waits for its retry time")
+	testing.expect_value(t, f.runtime.diagnostics.stages[.Advisory_Consumer].failures, u64(1))
+	f.runtime.advisory_retry = {}
 	testing.expect(t, reconcile(&f.runtime))
 	testing.expect(t, f.runtime.advisory != nil, "advisory consumer retried and bound")
 	_, conflict_cached = f.runtime.provisioned["conflict"]
 	testing.expect(t, conflict_cached, "the failed row is retried")
 	testing.expect(t, metrics.gauge_value(m.last_success) > 0, "a clean pass records success")
+}
+
+@(test)
+test_reconcile_logs_notify_and_advisory_signal_failures :: proc(t: ^testing.T) {
+	reconcile_logged_failures_scenario(t)
+	testing.expect_value(t, nats.shutdown(5000).status, i32(0))
+}
+reconcile_logged_failures_scenario :: proc(t: ^testing.T) {
+	f: Reconcile_Fixture
+	defer reconcile_fixture_close(&f)
+	if !reconcile_fixture_open(t, &f) do return
+	_ = reconcile_fixture_row(t, &f, "busy", 283)
+	testing.expect(t, sqlite.exec(&f.db, "UPDATE agent_instances SET activity_status='busy' WHERE agent_instance_id='inst_busy';"))
+	testing.expect(t, reconcile(&f.runtime))
+	testing.expect(t, !f.runtime.pass_failed)
+	// A failed advisory signal worker is logged and counted, with its status.
+	sync.atomic_store(&f.runtime.advisory_failed, NATS_TIMEOUT)
+	testing.expect(t, !runtime_connect(&f.runtime))
+	testing.expect_value(t, f.runtime.diagnostics.stages[.Bind].failures, u64(1))
+	sync.atomic_store(&f.runtime.advisory_failed, 0)
+	// A notify_pending NATS failure is counted once at its own site, with the
+	// consumer named in its detail.
+	detail := notify_detail({status = NATS_TIMEOUT}, "consumer state", "busy")
+	testing.expect(t, strings.contains(detail, "notify consumer state stream=HEIM_EVENTS consumer=busy error=\"Timeout"), detail)
+	natstest.stop(&f.server)
+	published(&f.service, "ev.alice.chain.busy.task.task_1.review_verdict")
+	testing.expect(t, !reconcile(&f.runtime), "a transport failure in notify_pending ends the pass")
+	testing.expect_value(t, f.runtime.diagnostics.stages[.Reconcile].failures, u64(1))
 }

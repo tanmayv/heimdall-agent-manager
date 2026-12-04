@@ -25,7 +25,9 @@ Runtime :: struct {
  advisory_signals: ^nats.Core_Subscription,
  advisory_worker: ^thread.Thread,
  advisory_stopping: i32,
- advisory_failed: i32,
+ advisory_failed: i32, // 0, or the advisory signal worker's failing natsStatus
+	// advisory_retry: after a failed advisory bind, no new attempt before this tick.
+	advisory_retry: time.Tick,
 	provisioned:     map[string]Provisioned_Consumer,
 	cache_allocator: mem.Allocator,
 	last_prune:      time.Tick,
@@ -121,8 +123,15 @@ nats_detail :: proc(err: nats.Error, where_: string) -> string {
 // the pass continues without draining dead letters and retries it next pass.
 runtime_connect :: proc(r: ^Runtime) -> bool {
 	if r.connection != nil {
-		if sync.atomic_load(&r.advisory_failed) != 0 do return false
-		if r.advisory == nil do bind_advisory_consumer(r)
+		if failed := sync.atomic_load(&r.advisory_failed); failed != 0 {
+			// The worker's thread-local nats.c text is not readable here.
+			return inbox_failed(r, .Bind, failed, 0, fmt.tprintf("subject=%s advisory signal subscription failed error=%q", ADVISORY_SUBJECT, nats.error_text({status = failed})))
+		}
+		if r.advisory == nil {
+			// A broken advisory durable costs one request per reconcile
+			// interval, not one per wake; the pass still counts as degraded.
+			if time.tick_now()._nsec >= r.advisory_retry._nsec {bind_advisory_consumer(r)} else {r.pass_failed = true}
+		}
 		return true
 	}
 	conn, err := nats.connect(r.service.options)
@@ -154,10 +163,14 @@ bind_advisory_consumer :: proc(r: ^Runtime) {
 			max_deliver = 0x7fffffffffffffff,
 		},
 	)
-	if err.status != 0 {_ = inbox_failed(r, .Advisory_Consumer, err.status, err.jetstream, nats_detail(err, where_)); return}
-	pull, perr := nats.pull_bind(r.connection, ADVISORY_STREAM, ADVISORY_CONSUMER)
-	if perr.status != 0 {_ = inbox_failed(r, .Advisory_Consumer, perr.status, perr.jetstream, nats_detail(perr, where_)); return}
-	r.advisory = pull
+	if err.status == 0 {
+		pull, perr := nats.pull_bind(r.connection, ADVISORY_STREAM, ADVISORY_CONSUMER)
+		if perr.status == 0 {r.advisory = pull; return}
+		err = perr
+	}
+	_ = inbox_failed(r, .Advisory_Consumer, err.status, err.jetstream, nats_detail(err, where_))
+	r.advisory_retry = time.tick_now()
+	r.advisory_retry._nsec += i64(reconcile_interval(r.service))
 }
 // drop_advisory releases the advisory pull after a drain failure; the next
 // pass binds it again. Unacked advisories are redelivered by the server.
@@ -232,7 +245,9 @@ reconcile :: proc(r: ^Runtime) -> bool {
 			if prior, found := r.provisioned[row.consumer_name]; found && prior.fingerprint == fingerprint do continue
 			live, provision_err, failure := provision_consumer(s, r.connection, row)
 			if provision_err.code != .None {
-				// Not cached: retried at the next change or full reconcile.
+				// Not cached: retried at the next change or full reconcile. A
+				// conflicting durable that exists is still scanned by notify_pending,
+				// while HTTP events next answers unavailable for it until fixed.
 				stage := retry.Stage.Fence if failure.step == .Fence else retry.Stage.Consumer
 				_ = inbox_failed(r, stage, failure.err.status, failure.err.jetstream, provision_detail(row, failure))
 				continue
@@ -270,7 +285,8 @@ reconcile :: proc(r: ^Runtime) -> bool {
 		}
 		if marked, _ := iface.unit_of_work_commit(&mark); !marked do _ = inbox_failed(r, .Delete, 0, 0, fmt.tprintf("consumer=%s commit", name))
 	}
-	if !notify_pending(r, rows, time.tick_now(), true) do return inbox_failed(r, .Reconcile)
+	// notify_pending has already logged and counted its failure.
+	if !notify_pending(r, rows, time.tick_now(), true) do return false
 	if r.advisory != nil && !drain_advisories(r) do drop_advisory(r)
 	if !r.pass_failed do record_pass_success(r)
 	return true
@@ -403,7 +419,7 @@ advisory_signal_entry :: proc(data:rawptr) {
   if sync.atomic_load(&r.advisory_stopping)!=0 do return
   if err.status==NATS_TIMEOUT do continue
   if err.status!=0 {
-   sync.atomic_store(&r.advisory_failed,1)
+   sync.atomic_store(&r.advisory_failed,err.status)
    wake(r.service)
    return
   }
