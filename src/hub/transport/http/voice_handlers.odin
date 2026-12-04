@@ -91,7 +91,7 @@ voice_decode_provider :: proc(req: Request, p: ^c.Voice_Provider_Config) -> bool
 
 voice_decode_profile :: proc(req: Request, p: ^c.Voice_Profile) -> bool {
 	obj, ok := voice_body(req, p, "enabled", "stt_provider_id", "tts_provider_id", "language", "voice_by_language",
-		"vad", "interrupt_policy", "tool_cue", "auto_hangup_min")
+		"vad", "interrupt_policy", "tool_cue", "auto_hangup_min", "speaker_lock")
 	if !ok do return false
 	if v, exists := obj["vad"]; exists {
 		vad, object := v.(json.Object)
@@ -101,6 +101,27 @@ voice_decode_profile :: proc(req: Request, p: ^c.Voice_Profile) -> bool {
 		} else {
 			p.vad.barge_in_ms = c.DEFAULT_VOICE_BARGE_IN_MS
 		}
+	}
+	if value, exists := obj["speaker_lock"]; exists {
+		lock, object := value.(json.Object)
+		if !object || !voice_fields(lock, "enabled", "threshold", "model", "dim", "embedding", "seconds", "enrolled_at") do return false
+		// Explicit nulls must not silently overwrite defaults or become zero components.
+		for key, field in lock {
+			_, null := field.(json.Null)
+			if key == "embedding" {
+				if null do continue // Explicit null also clears an enrollment.
+				embedding, array := field.(json.Array)
+				if !array || len(embedding) > c.VOICE_SPEAKER_DIM do return false
+				for v in embedding {
+					_, float := v.(json.Float)
+					_, integer := v.(json.Integer)
+					if !float && !integer do return false
+				}
+			} else if null {
+				return false
+			}
+		}
+		if _, supplied := lock["threshold"]; !supplied do p.speaker_lock.threshold = c.DEFAULT_VOICE_SPEAKER_THRESHOLD
 	}
 	return true
 }
@@ -211,6 +232,7 @@ voice_profile_handler :: proc(uow: ^r.Unit_Of_Work, req: Request, owner: string)
 		if err.code != .None do return voice_error(req, err)
 		// Profiles persisted before this option was introduced have no value.
 		if profile.vad.barge_in_ms == 0 do profile.vad.barge_in_ms = c.DEFAULT_VOICE_BARGE_IN_MS
+		if profile.speaker_lock.threshold == 0 do profile.speaker_lock.threshold = c.DEFAULT_VOICE_SPEAKER_THRESHOLD
 		return voice_reply(req, profile)
 	case "PUT":
 		profile := voice.profile_defaults()

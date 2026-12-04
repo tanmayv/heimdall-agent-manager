@@ -30,7 +30,9 @@ provider_defaults :: proc() -> c.Voice_Provider_Config {
 }
 
 profile_defaults :: proc() -> c.Voice_Profile {
-	return {language = "auto", interrupt_policy = "cancel", auto_hangup_min = 30, vad = {threshold = 0.5, min_speech_ms = 250, silence_ms = 600, barge_in_ms = c.DEFAULT_VOICE_BARGE_IN_MS}}
+	return {language = "auto", interrupt_policy = "cancel", auto_hangup_min = 30,
+		vad = {threshold = 0.5, min_speech_ms = 250, silence_ms = 600, barge_in_ms = c.DEFAULT_VOICE_BARGE_IN_MS},
+		speaker_lock = {threshold = c.DEFAULT_VOICE_SPEAKER_THRESHOLD}}
 }
 
 normalize_provider :: proc(p: ^c.Voice_Provider_Config) -> d.Domain_Error {
@@ -183,12 +185,38 @@ validate_profile :: proc(repo: ^r.Voice_Repository, owner: string, p: c.Voice_Pr
 		p.vad.barge_in_ms < 1 || p.vad.barge_in_ms > c.MAX_VOICE_BARGE_IN_MS || p.auto_hangup_min < 0 || p.auto_hangup_min > 1440 {
 		return invalid("invalid voice profile timing")
 	}
+	if err := validate_speaker_lock(p.speaker_lock); err.code != .None do return err
 	for id, i in ([2]string{p.stt_provider_id, p.tts_provider_id}) {
 		if id == "" do continue
 		provider, err := repo.get(repo.ctx, owner, id)
 		if err.code != .None do return err
 		if provider.kind != ("stt" if i == 0 else "tts") do return invalid("provider kind does not match profile role")
 	}
+	return {}
+}
+
+@(private)
+validate_speaker_lock :: proc(lock: c.Voice_Speaker_Lock) -> d.Domain_Error {
+	if !(lock.threshold > 0 && lock.threshold <= 1) do return invalid("invalid speaker lock threshold")
+	if len(lock.embedding) == 0 {
+		if lock.enabled || lock.dim != 0 || lock.model != "" || lock.seconds != 0 || lock.enrolled_at != "" {
+			return invalid("speaker lock requires an enrollment")
+		}
+		return {}
+	}
+	if lock.model != c.VOICE_SPEAKER_MODEL || lock.dim != c.VOICE_SPEAKER_DIM || len(lock.embedding) != lock.dim {
+		return invalid("invalid speaker embedding model or dimension")
+	}
+	if !(lock.seconds >= 25 && lock.seconds <= 60) || lock.enrolled_at == "" || !c.voice_field_clean(lock.enrolled_at, 64) {
+		return invalid("invalid speaker enrollment metadata")
+	}
+	nonzero := false
+	for v in lock.embedding {
+		// Ordered bounds also reject NaN and both infinities.
+		if !(v >= -1 && v <= 1) do return invalid("invalid speaker embedding value")
+		nonzero = nonzero || v != 0
+	}
+	if !nonzero do return invalid("invalid zero speaker embedding")
 	return {}
 }
 

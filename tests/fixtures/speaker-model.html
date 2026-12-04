@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><base href="/"><title>Speaker model check</title></head>
+<body>
+<script type="module">
+import { embedSpeaker, enrollSpeaker, speakerCosine, warmSpeakerModel } from '../../src/ui/services/voice/speakerEmbedding';
+import { SPEAKER_THRESHOLD } from '../../src/ui/services/voice/speakerModelConfig';
+import enrollmentUrl from './speakers/enrollment.flac?url';
+import sameUrl from './speakers/same.flac?url';
+import differentUrl from './speakers/different.flac?url';
+
+window.speakerFixture = {
+  async run() {
+    const audio = new OfflineAudioContext(1, 1, 24000);
+    async function clip(url) {
+      const buffer = await audio.decodeAudioData(await (await fetch(url)).arrayBuffer());
+      return buffer.getChannelData(0);
+    }
+    const [enrollment, same, different] = await Promise.all([clip(enrollmentUrl), clip(sameUrl), clip(differentUrl)]);
+    const coldStart = performance.now();
+    await warmSpeakerModel();
+    const warmupMs = performance.now() - coldStart;
+    const profile = await enrollSpeaker(enrollment, audio.sampleRate);
+    const pcm = Int16Array.from(same, sample => Math.max(-32768, Math.min(32767, Math.round(sample * 32768))));
+    const ms = [];
+    let enrolledScore, otherScore, inputFormatScore;
+    for (let i = 0; i < 3; i++) {
+      const known = await embedSpeaker(pcm, audio.sampleRate);
+      const other = await embedSpeaker(different, audio.sampleRate);
+      const knownFloat = await embedSpeaker(same, audio.sampleRate);
+      enrolledScore = speakerCosine(profile.embedding, known.embedding);
+      otherScore = speakerCosine(profile.embedding, other.embedding);
+      inputFormatScore = speakerCosine(known.embedding, knownFloat.embedding);
+      ms.push(known.ms, other.ms, knownFloat.ms);
+    }
+    let silentRejected = false;
+    try { await embedSpeaker(new Float32Array(same.length), audio.sampleRate); }
+    catch (error) { silentRejected = error.message === 'Not enough clear speech to verify'; }
+    return { enrolledScore, otherScore, inputFormatScore, threshold: SPEAKER_THRESHOLD,
+      seconds: profile.seconds, norm: Math.hypot(...profile.embedding), silentRejected, ms, warmupMs };
+  },
+};
+</script>
+</body>
+</html>
