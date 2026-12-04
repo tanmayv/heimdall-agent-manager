@@ -15,7 +15,8 @@ LEFT JOIN task_attempts a ON a.task_id = e.task_id AND a.owner_user_id = e.owner
 WHERE e.task_id = ? AND e.owner_user_id = ? AND e.chain_id = ?
   AND e.kind IN ('review_posted', 'changes_requested', 'approved', 'blocked',
                'answered', 'cancelled', 'reopened', 'merge_conflict',
-               'lease_granted', 'lease_expired')
+               'lease_granted', 'lease_expired', 'migrated', 'recovery_opened',
+               'recovery_resolved', 'recovery_escalated')
 ORDER BY event_id;
 `
 
@@ -116,7 +117,10 @@ recall_feed_history_event :: proc(id: i64, kind, payload, timestamp: string) -> 
 		switch read(obj, "reason") {
 		case "replaced", "dep_added", "user_stopped": event.counts = false
 		}
-	case "changes_requested", "approved", "reopened":
+	case "recovery_opened":
+		event.in_review = bool(obj["in_review"].(json.Boolean) or_else false)
+	case "changes_requested", "approved", "reopened", "migrated",
+		"recovery_resolved", "recovery_escalated":
 	case: return {}, false
 	}
 	if malformed do event.text, event.findings = "", nil

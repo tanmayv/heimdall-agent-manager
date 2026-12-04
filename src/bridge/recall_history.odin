@@ -24,6 +24,7 @@ recall_history_index :: proc(index: ^Task_Chain_Search_Index, task: Task_Chain_S
 	resolutions := recall_history_resolutions(sources)
 	attempt, counted, review_rounds: int
 	oscillating, exhausted, infrastructure_block: bool
+	recovering, recovery_in_review: bool
 	for source, i in sources {
 		if source.kind == "lease_granted" {
 			if source.attempt_no <= attempt do continue
@@ -34,12 +35,16 @@ recall_history_index :: proc(index: ^Task_Chain_Search_Index, task: Task_Chain_S
 		}
 		n := source.attempt_no if source.attempt_no > 0 else attempt
 		switch source.kind {
+		case "migrated":
+			// Migration 090 is a baseline snapshot, not a new attempt.
+			attempt, counted = source.attempt_no, source.attempt_no
 		case "review_posted":
 			if !recall_history_write(index, task, source, resolutions[i], n, "review", "Review requested changes", kr) do return false
 		case "blocked":
 			infrastructure_block = source.block_kind == "agent_not_running"
 			if !recall_history_write(index, task, source, resolutions[i], n, "blocker", "Task blocked", kr) do return false
 		case "cancelled":
+			recovering, recovery_in_review = false, false
 			if !recall_history_write(index, task, source, {}, n, "abandoned", "Approach cancelled", kr) do return false
 		case "excluded":
 			// Scope decisions have no attempt number. Do not label an older
@@ -49,10 +54,25 @@ recall_history_index :: proc(index: ^Task_Chain_Search_Index, task: Task_Chain_S
 			if !recall_history_write(index, task, source, {}, n, "merge_conflict", "Merge conflict", kr) do return false
 		case "changes_requested":
 			review_rounds += 1
+			recovery_in_review = false
+		case "approved":
+			recovery_in_review = false
 		case "reopened":
 			review_rounds = 0
+			recovering, recovery_in_review = false, false
 			oscillating, exhausted, infrastructure_block = false, false, false
+		case "recovery_opened":
+			recovering, recovery_in_review = true, source.in_review
+			oscillating, exhausted, infrastructure_block = false, false, false
+		case "recovery_resolved":
+			if !recovering do continue
+			if !recovery_in_review do review_rounds = 0
+			recovering, recovery_in_review = false, false
+			oscillating, exhausted, infrastructure_block = false, false, false
+		case "recovery_escalated":
+			recovering, recovery_in_review = false, false
 		case "answered":
+			if recovering do continue
 			if !infrastructure_block do review_rounds = 0
 			oscillating, exhausted, infrastructure_block = false, false, false
 		}

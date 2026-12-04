@@ -58,6 +58,7 @@ Recall_Feed_History_Source :: struct {
 	attempt_no: int `json:"attempt_no,omitempty"`,
 	created_at: string `json:"created_at,omitempty"`,
 	counts: bool `json:"counts,omitempty"`,
+	in_review: bool `json:"in_review,omitempty"`, // recorded phase at recovery open
 	block_kind: string `json:"block_kind,omitempty"`,
 	reason_code: string `json:"reason_code,omitempty"`,
 	text: string `json:"text,omitempty"`,

@@ -7,7 +7,8 @@ CREATE TRIGGER IF NOT EXISTS recall_search_task_history_ai
 AFTER INSERT ON task_events
 WHEN new.kind IN (
   'review_posted', 'changes_requested', 'approved', 'blocked', 'answered',
-  'cancelled', 'reopened', 'merge_conflict', 'lease_granted', 'lease_expired'
+  'cancelled', 'reopened', 'merge_conflict', 'lease_granted', 'lease_expired',
+  'migrated', 'recovery_opened', 'recovery_resolved', 'recovery_escalated'
 ) AND EXISTS (
   SELECT 1 FROM tasks t WHERE t.task_id = new.task_id
     AND t.owner_user_id = new.owner_user_id AND t.chain_id = new.chain_id

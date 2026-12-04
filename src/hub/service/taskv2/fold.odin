@@ -57,6 +57,9 @@ Task_View :: struct {
 	attempt_no:         int,
 	counting_attempts:  int,
 	review_rounds:      int,
+	// Sticky history for submit guidance, even after an answer or reopen.
+	had_review_round:   bool,
+	had_block:          bool,
 	// blocked_on_json: "" when not blocked; otherwise the waiting_on object
 	// (`{"kind": "human", "reason": …, "since": …}`) exactly as recorded.
 	blocked_on_json:    string,
@@ -240,6 +243,7 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 				continue
 			}
 			v.review_rounds += 1
+			v.had_review_round = true
 			v.last_release = .Changes_Requested
 			if v.review_rounds >= OSCILLATION_ROUNDS {
 				v.oscillating = true
@@ -346,6 +350,10 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 		case:
 			// audit-only kinds
 		}
+		// Some blocks originate in the fold (budget, oscillation, merge)
+		// rather than a blocked event. Remember them before an answer clears
+		// the badge. A hold alone is not a work block.
+		if v.blocked_on_json != "" || (v.recovering && !v.done && !v.cancelled) do v.had_block = true
 	}
 
 	// A recovery is an overlay too: the ticket shows only "waiting on recovery",

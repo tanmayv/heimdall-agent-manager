@@ -141,3 +141,61 @@ recall_hiccup_answer_enriches_same_hit_and_task_tombstone_removes_it :: proc(t: 
 	defer task_chain_search_hits_destroy(remaining)
 	testing.expect(t, queried && len(remaining) == 0)
 }
+
+@(test)
+recall_hiccup_churn_respects_migrated_attempts_and_recovery_phase :: proc(t: ^testing.T) {
+	conn, opened, _ := sqlite.open(":memory:")
+	if !testing.expect(t, opened) do return
+	defer sqlite.close(&conn)
+	migrated, migration_error := sqlite.run_migrations(&conn)
+	if !testing.expect(t, migrated, migration_error.message) do return
+	impl: sqlite.Taskchain_Repo_SQLite
+	repo := sqlite.new_taskchain_repository(&impl, &conn)
+	index, index_ok := task_chain_search_index_open()
+	if !testing.expect(t, index_ok) do return
+	defer task_chain_search_index_close(&index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+
+	for stmt in ([?]string{
+		`INSERT INTO tasks(task_id,chain_id,owner_user_id,title,brief_json,created_at,updated_at)
+			VALUES('migrated','chain','owner','old','{"budget":{"max_attempts":2}}','1','1'),
+			      ('work_recovery','chain','owner','worker','{}','1','1'),
+			      ('review_recovery','chain','owner','reviewer','{}','1','1');`,
+		`INSERT INTO task_events(event_id,task_id,chain_id,owner_user_id,ts_ms,kind,payload_json) VALUES
+			(1,'migrated','chain','owner',1000,'migrated','{"state":"in_progress","attempt_no":1,"published":true}'),
+			(2,'migrated','chain','owner',2000,'lease_expired','{"attempt_no":1,"kind":"work","reason":"ttl"}'),
+			(3,'migrated','chain','owner',3000,'lease_granted','{"attempt_no":2,"kind":"work"}'),
+			(4,'migrated','chain','owner',4000,'blocked','{"attempt_no":2,"waiting_on":{"kind":"external","reason":"legacy"}}'),
+			(10,'work_recovery','chain','owner',10000,'changes_requested','{"attempt_no":1}'),
+			(11,'work_recovery','chain','owner',11000,'changes_requested','{"attempt_no":2}'),
+			(12,'work_recovery','chain','owner',12000,'recovery_opened','{"in_review":false,"previous_block":{"reason":"legacy cannot leave"}}'),
+			(13,'work_recovery','chain','owner',13000,'recovery_resolved','{}'),
+			(14,'work_recovery','chain','owner',14000,'lease_granted','{"attempt_no":3,"kind":"work"}'),
+			(15,'work_recovery','chain','owner',15000,'changes_requested','{"attempt_no":3}'),
+			(20,'review_recovery','chain','owner',20000,'changes_requested','{"attempt_no":1}'),
+			(21,'review_recovery','chain','owner',21000,'changes_requested','{"attempt_no":2}'),
+			(22,'review_recovery','chain','owner',22000,'recovery_opened','{"in_review":true}'),
+			(23,'review_recovery','chain','owner',23000,'recovery_resolved','{}'),
+			(24,'review_recovery','chain','owner',24000,'changes_requested','{"attempt_no":3}');`,
+	}) {
+		if !testing.expect(t, sqlite.exec(&conn, stmt)) do return
+	}
+	page, err := iface.taskchain_recall_feed_page(&repo, "owner", 0, 100)
+	if !testing.expect(t, err.code == .None) do return
+	raw, marshal_error := json.marshal(struct {data: contracts.Recall_Feed_Page}{page}, allocator = context.temp_allocator)
+	if !testing.expect(t, marshal_error == nil && !strings.contains(string(raw), "legacy")) do return
+	decoded, ok := bridge_recall_feed_decode(string(raw))
+	if !testing.expect(t, ok && recall_feed_apply_page(&index, decoded, "owner", &kr)) do return
+	for expected in ([?]struct {term, task: string, event_id: i64}{
+		{"exhausted", "migrated", 4},
+		{"oscillation", "review_recovery", 24},
+	}) {
+		hits, found := task_chain_search_index_query_filtered(&index, expected.term, {owner = "owner", kinds = "hiccup"}, 10)
+		defer task_chain_search_hits_destroy(hits)
+		if testing.expect(t, found && len(hits) == 1, expected.term) {
+			testing.expect_value(t, hits[0].task_id, expected.task)
+			testing.expect_value(t, hits[0].event_id, expected.event_id)
+		}
+	}
+}
