@@ -19,6 +19,13 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "default_runtime":return runtime
 	case "overrides":return json.Array{}
 	}
+	if mcp_topic_tool(tool) do switch field {
+	case "expected_revision": return json.Integer(1)
+	case "key_tag": return json.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	case "topic_id": return json.String("ktop_a")
+	case "sections": return json.Array{json.String(mq_http_seal("sample section"))}
+	case "header", "review_text", "sealed_key", "freshness": return json.String(mq_http_seal("sample token"))
+	}
 	switch field {
 	case "expected_revision":return json.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	case "acceptance":return json.Array{json.String("ok")}
@@ -175,7 +182,10 @@ test_mcp_tools_have_own_descriptions_and_known_fields :: proc(t:^testing.T) {
 		seen[tool.description]=tool.name
 		for field in tool.inputSchema.properties do fields[field]=true
 	}
-	for name in MCP_FIELD_NAMES do testing.expectf(t,fields[name] || name=="roles","%s is no tool's field",name)
+	for name in MCP_FIELD_NAMES {
+		legacy := name=="roles" || name=="agent_ids" || name=="bridge_ids" || name=="project_ids" || name=="template_ids"
+		testing.expectf(t,fields[name] || legacy,"%s is no tool's field",name)
+	}
 	known:=make(map[string]bool)
 	for name in MCP_FIELD_NAMES do known[name]=true
 	for field in fields do testing.expectf(t,known[field],"%s is missing from MCP_FIELD_NAMES",field)

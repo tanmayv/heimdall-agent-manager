@@ -367,6 +367,8 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "context")}
 	case "agent.conversation.set_title":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "conversation", "set-title")}
+	case "agent.topic.list", "agent.topic.show", "agent.topic.create", "agent.topic.append", "agent.topic.edit", "agent.topic.pin":
+		return Bridge_Agent_Route{kind = .Local, local_op = method}
 	case "agent.memory.propose":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "memory", "propose")}
 	case "agent.memory.list":
@@ -470,6 +472,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.events.next", "agent.events.ack", "agent.events.watch", "agent.events.unwatch", "agent.events.subscriptions",
 	     "agent.voice.transfer", "agent.chat.send", "agent.chat.prepare_reply", "agent.chat.read", "agent.chat.assistant_message", "agent.chat.previous_context",
 	     "agent.context.get", "agent.conversation.set_title",
+	     "agent.topic.list", "agent.topic.show", "agent.topic.create", "agent.topic.append", "agent.topic.edit", "agent.topic.pin",
 	     "agent.memory.propose", "agent.memory.list", "agent.memory.show", "agent.memory.content",
 	     "agent.search", contracts.AGENT_RECALL_METHOD,
 	     "agent.artifact.create", "agent.artifact.list", "agent.artifact.show",
@@ -574,6 +577,7 @@ bridge_agent_rewrite_params :: proc(method, params: string) -> string {
 // were removed in favor of the star topology), Bridge-local recall and search,
 // and the shell/vault/telemetry ops below.
 bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
+	if strings.has_prefix(op, "agent.topic.") do return bridge_topic_rpc(request_id, op, params, rec, fetch)
 	if op == "bridge.list" {
 		scope := strings.trim_space(bridge_local_extract_json_string(params, "scope", "all"))
 		if scope == "" do scope = "all"
@@ -746,8 +750,11 @@ bridge_agent_json_array_objects :: proc(array: string) -> []string {
 // be enrolled (approved by a human) again before it is trusted with a keyring. The
 // hub learns the new state from the next heartbeat; it has no command that reaches
 // this path.
-bridge_vault_reset_response :: proc(request_id: string) -> string {
-	bridge_vault_reset()
+bridge_vault_reset_response :: proc(request_id: string, purge_cache := bridge_vault_purge_dir) -> string {
+	if !bridge_vault_reset(purge_cache) {
+		return bridge_local_response_error(request_id, "cache_cleanup_failed",
+			"vault reset could not remove the sealed recall cache. Retry after fixing local storage access.")
+	}
 	data, _ := vault.wire_encode(Bridge_Agent_Vault_Op_Result{ok = true, status = bridge_vault_status_string()}, context.temp_allocator)
 	return bridge_local_response_data(request_id, data)
 }

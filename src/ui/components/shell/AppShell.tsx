@@ -132,6 +132,7 @@ const AppearanceSettings = lazy(() => import('../settings/AppearanceSettings'));
 const AppsRoute = lazy(() => import('../apps/AppsRoute'));
 const ProjectListPage = lazy(() => import('../projects/ProjectListPage'));
 const ProjectViewPage = lazy(() => import('../projects/ProjectViewPage'));
+const KnowledgePage = lazy(() => import('../projects/KnowledgePage'));
 const ProjectFormPage = lazy(() => import('../projects/ProjectFormPage'));
 const ActionListPage = lazy(() => import('../actions/ActionListPage'));
 const ActionViewPage = lazy(() => import('../actions/ActionViewPage'));
@@ -302,6 +303,7 @@ function routeTitle(path: string): string {
   if (path.startsWith('/issues/')) return 'Issue detail';
   if (path.startsWith('/issues')) return 'Issues';
   if (path === '/projects/new') return 'New project';
+  if (path.startsWith('/projects/') && path.endsWith('/knowledge')) return 'Knowledge';
   if (path.startsWith('/projects/') && path.endsWith('/edit')) return 'Edit project';
   if (path.startsWith('/projects/')) return 'Project detail';
   if (path === '/memory/new') return 'New memory';
@@ -1262,6 +1264,8 @@ function RouteOutlet({
           <ProjectListPage />
         ) : path === '/projects/new' ? (
           <ProjectFormPage />
+        ) : path.startsWith('/projects/') && path.endsWith('/knowledge') ? (
+          <KnowledgePage key={path} projectId={decodeURIComponent(path.slice('/projects/'.length, -'/knowledge'.length))} />
         ) : path.startsWith('/projects/') && path.endsWith('/edit') ? (
           <ProjectFormPage projectId={decodeURIComponent(path.slice('/projects/'.length, -'/edit'.length))} />
         ) : path.startsWith('/projects/') ? (

@@ -55,6 +55,8 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	case "fleet.read","fleet.status":capability="mcp:instances:read"
 	case "fleet.apply","fleet.retry":capability="mcp:instances:control"
 	case "chains.create","instances.create","instances.start","instances.stop","instances.reconfigure":capability="mcp:instances:control"
+	case "topics.list","topics.get":capability="mcp:topics:read"
+	case "topics.create","topics.append","topics.edit","topics.pin":capability="mcp:topics:write"
 	case "memories.list","memories.get":capability="mcp:memories:read"
 	case "memories.create","memories.update","memories.archive":capability="mcp:memories:write"
 	case "projects.list","projects.get":capability="mcp:projects:read"

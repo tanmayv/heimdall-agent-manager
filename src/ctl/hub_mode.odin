@@ -11,6 +11,7 @@ import httpc "odin_test:lib/httpc"
 ctl_hub_user_mode :: proc(cmd: []string, args: []string) {
 	idx := 0
 	if len(cmd) > 0 && cmd[0] == "hub" do idx = 1
+	if idx < len(cmd) && cmd[idx]=="topic" { ctl_hub_topic(cmd[idx+1:], args); return }
 	if idx >= len(cmd) || has_flag(args, "--help") || has_flag(args, "-h") || (idx < len(cmd) && cmd[idx] == "help") { print_hub_help(cmd[idx:]); return }
 	resource := cmd[idx]
 	action := ""

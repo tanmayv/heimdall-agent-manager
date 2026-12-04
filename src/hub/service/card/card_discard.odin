@@ -76,6 +76,7 @@ discard_seen_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, seen: 
 
 	expected := card.status
 	card.status = domain.CARD_STATUS_DISCARDED
+	if card.provider == TOPIC_CHANGE_PROVIDER { card.operations_json = "[]"; card.rationale = "" }
 	card.updated_at = platform.clock_now(s.clock)
 	changed, write_err := iface.attention_card_compare_and_set(s.attention_repo, card, expected, card.source_marker)
 	if write_err.code != .None do return {}, false, write_err

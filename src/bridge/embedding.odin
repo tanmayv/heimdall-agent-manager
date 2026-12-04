@@ -239,19 +239,30 @@ bridge_embedding_cached_status :: proc(rt: ^Bridge_Embedding_Runtime, dir, model
 	return "pending"
 }
 
+// Delete the old derived cache before changing the committed selection. If
+// cleanup fails, a retry still sees the old selection. If interrupted after
+// cleanup but before publishing settings, the old model can rebuild safely.
+bridge_embedding_write_config :: proc(dir, cache_dir: string, input: contracts.Bridge_Embedding_Config,
+	purge_cache := bridge_vault_purge_dir) -> bool {
+	cfg, selected, valid := contracts.bridge_embedding_selection(input)
+	if !valid do return false
+	data, err := json.marshal(cfg, allocator = context.temp_allocator)
+	if err != nil do return false
+	gate := &bridge_embedding_vault_gate
+	sync.mutex_lock(&gate.mu)
+	defer sync.mutex_unlock(&gate.mu)
+	_, previous, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
+	if (selected.sha256 == "" || selected.sha256 != previous.sha256) && !purge_cache(cache_dir) do return false
+	return bridge_retry_atomic_write(bridge_app_join(dir, "/settings.json"), data)
+}
+
 bridge_embedding_handle_config :: proc(conn: ^ws.Connection, text: string) {
 	cmd: contracts.Bridge_Embedding_Command
 	if json.unmarshal_string(text, &cmd, allocator = context.temp_allocator) != nil do return
 	dir := bridge_embedding_dir()
 	ok := true
 	if cmd.write {
-		cfg, _, valid := contracts.bridge_embedding_selection(cmd.config)
-		if !valid {
-			ok = false
-		} else {
-			data, err := json.marshal(cfg, allocator = context.temp_allocator)
-			ok = err == nil && bridge_retry_atomic_write(bridge_app_join(dir, "/settings.json"), data)
-		}
+		ok = bridge_embedding_write_config(dir, bridge_recall_cache_dir(bridge_config.daemon_id), cmd.config)
 	}
 	cfg, model, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
 	models := contracts.BRIDGE_EMBEDDING_MODELS
