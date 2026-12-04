@@ -199,3 +199,64 @@ recall_hiccup_churn_respects_migrated_attempts_and_recovery_phase :: proc(t: ^te
 		}
 	}
 }
+
+@(test)
+recall_hiccup_migrated_pause_links_the_original_event_and_sealed_answer :: proc(t: ^testing.T) {
+	conn, opened, _ := sqlite.open(":memory:")
+	if !testing.expect(t, opened) do return
+	defer sqlite.close(&conn)
+	migrated, migration_error := sqlite.run_migrations(&conn)
+	if !testing.expect(t, migrated, migration_error.message) do return
+	impl: sqlite.Taskchain_Repo_SQLite
+	repo := sqlite.new_taskchain_repository(&impl, &conn)
+	index, index_ok := task_chain_search_index_open()
+	if !testing.expect(t, index_ok) do return
+	defer task_chain_search_index_close(&index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	answer, sealed := vault.seal_string("release window confirmed", &kr)
+	if !testing.expect(t, sealed) do return
+	defer delete(answer)
+
+	for stmt in ([?]string{
+		`INSERT INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
+			VALUES('paused','chain','owner','Paused','1','1'),
+			      ('ordinary','chain','owner','Ordinary','1','1'),
+			      ('other','chain','owner','Other','1','1');`,
+		fmt.tprintf(`INSERT INTO task_events(event_id,task_id,chain_id,owner_user_id,ts_ms,kind,payload_json) VALUES
+			(1,'paused','chain','owner',1000,'migrated','{{"state":"backlog","attempt_no":0,"published":1,"blocked_on":{{"kind":"human","reason":"paused_before_v2","since":"1","private":"legacy confidential"}}}}'),
+			(2,'paused','chain','owner',2000,'answered','{{"note":"%s"}}'),
+			(3,'ordinary','chain','owner',3000,'migrated','{{"state":"ready","attempt_no":0,"published":1,"blocked_on":null}}'),
+			(4,'other','chain','owner',4000,'migrated','{{"state":"backlog","attempt_no":0,"published":1,"blocked_on":{{"kind":"human","reason":"legacy confidential"}}}}');`, answer),
+	}) {
+		if !testing.expect(t, sqlite.exec(&conn, stmt)) do return
+	}
+	page, err := iface.taskchain_recall_feed_page(&repo, "owner", 0, 100)
+	if !testing.expect(t, err.code == .None) do return
+	raw, marshal_error := json.marshal(struct {data: contracts.Recall_Feed_Page}{page}, allocator = context.temp_allocator)
+	if !testing.expect(t, marshal_error == nil && !strings.contains(string(raw), "legacy confidential") &&
+	   !strings.contains(string(raw), "release window confirmed") && strings.contains(string(raw), answer)) {
+		return
+	}
+	decoded, ok := bridge_recall_feed_decode(string(raw))
+	if !testing.expect(t, ok && recall_feed_apply_page(&index, decoded, "owner", &kr)) do return
+
+	filter := Task_Chain_Search_Filter{owner = "owner", kinds = "hiccup"}
+	hits, found := task_chain_search_index_query_filtered(&index, "confirmed", filter, 10)
+	defer task_chain_search_hits_destroy(hits)
+	if testing.expect(t, found && len(hits) == 1) {
+		testing.expect_value(t, hits[0].task_id, "paused")
+		testing.expect_value(t, hits[0].id, "paused:event:1:blocker")
+		testing.expect_value(t, hits[0].event_id, i64(1))
+		testing.expect_value(t, hits[0].related_event_id, i64(2))
+		testing.expect_value(t, hits[0].attempt_no, 0)
+	}
+	// Neither a null nor an arbitrary legacy blocked_on value is a known
+	// migrated pause. Check the indexed result set, not just wire omission.
+	for task_id in ([?]string{"ordinary", "other"}) {
+		filter.tasks = task_id
+		absent, queried := task_chain_search_index_query_filtered(&index, "block pause migration confidential", filter, 10)
+		defer task_chain_search_hits_destroy(absent)
+		testing.expect(t, queried && len(absent) == 0, task_id)
+	}
+}

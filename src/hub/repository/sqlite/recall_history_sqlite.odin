@@ -119,8 +119,15 @@ recall_feed_history_event :: proc(id: i64, kind, payload, timestamp: string) -> 
 		}
 	case "recovery_opened":
 		event.in_review = bool(obj["in_review"].(json.Boolean) or_else false)
-	case "changes_requested", "approved", "reopened", "migrated",
-		"recovery_resolved", "recovery_escalated":
+	case "migrated":
+		// Migration 090 is the only recognized producer of this block.
+		// Do not copy the legacy blocked_on object or any arbitrary reason.
+		if waiting, ok := obj["blocked_on"].(json.Object); ok &&
+		   read(waiting, "kind") == "human" && read(waiting, "reason") == "paused_before_v2" {
+			event.block_kind = "human"
+			event.reason_code = "paused_before_v2"
+		}
+	case "changes_requested", "approved", "reopened", "recovery_resolved", "recovery_escalated":
 	case: return {}, false
 	}
 	if malformed do event.text, event.findings = "", nil

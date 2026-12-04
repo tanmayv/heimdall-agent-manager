@@ -38,6 +38,10 @@ recall_history_index :: proc(index: ^Task_Chain_Search_Index, task: Task_Chain_S
 		case "migrated":
 			// Migration 090 is a baseline snapshot, not a new attempt.
 			attempt, counted = source.attempt_no, source.attempt_no
+			if recall_history_is_migrated_pause(source) &&
+			   !recall_history_write(index, task, source, resolutions[i], n, "blocker", "Task paused before migration", kr) {
+				return false
+			}
 		case "review_posted":
 			if !recall_history_write(index, task, source, resolutions[i], n, "review", "Review requested changes", kr) do return false
 		case "blocked":
@@ -90,6 +94,11 @@ recall_history_index :: proc(index: ^Task_Chain_Search_Index, task: Task_Chain_S
 }
 
 @(private="file")
+recall_history_is_migrated_pause :: proc(source: contracts.Recall_Feed_History_Source) -> bool {
+	return source.kind == "migrated" && source.block_kind == "human" && source.reason_code == "paused_before_v2"
+}
+
+@(private="file")
 recall_history_resolutions :: proc(sources: []contracts.Recall_Feed_History_Source) -> []contracts.Recall_Feed_History_Source {
 	resolutions := make([]contracts.Recall_Feed_History_Source, len(sources), context.temp_allocator)
 	approved, answered: contracts.Recall_Feed_History_Source
@@ -97,7 +106,8 @@ recall_history_resolutions :: proc(sources: []contracts.Recall_Feed_History_Sour
 		source := sources[i]
 		switch source.kind {
 		case "review_posted": resolutions[i] = approved
-		case "blocked":
+		case "blocked", "migrated":
+			if source.kind == "migrated" && !recall_history_is_migrated_pause(source) do continue
 			resolutions[i] = answered
 			answered = {}
 		case "approved": approved = source
