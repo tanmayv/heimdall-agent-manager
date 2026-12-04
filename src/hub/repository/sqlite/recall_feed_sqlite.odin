@@ -26,7 +26,7 @@ FROM page p
 LEFT JOIN tasks t ON p.kind = 'task' AND t.task_id = p.entity_id AND t.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN task_attempt_facets h ON p.kind = 'handoff' AND h.kind = 'handoff' AND h.task_id = p.entity_id AND h.attempt_no = p.attempt_no AND h.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN task_comments c ON p.kind = 'comment' AND c.comment_id = p.entity_id AND c.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
-LEFT JOIN memories m ON p.kind = 'memory' AND m.memory_id = p.entity_id AND m.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
+LEFT JOIN memories m ON p.kind = 'memory' AND m.memory_id = p.entity_id AND m.owner_user_id = p.owner_user_id AND m.status = 'active' AND p.operation = 'upsert'
 ORDER BY p.revision;
 `
 

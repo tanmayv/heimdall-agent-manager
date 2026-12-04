@@ -26,6 +26,7 @@ test_memory_propose_encryption_with_vault_key :: proc(t: ^testing.T) {
 		"--body", orig_body,
 		"--evidence", orig_evidence,
 		"--agent-ids", "agt_worker_1",
+		"--supersedes", "mem_previous",
 		"--vault-keyring", tkr_b64(TEST_MEMORY_VAULT_KEY),
 	}
 
@@ -57,6 +58,8 @@ test_memory_propose_encryption_with_vault_key :: proc(t: ^testing.T) {
 	val, err := json.parse_string(out, parse_integers = true, allocator = context.temp_allocator)
 	testing.expect(t, err == .None, "emitted params must be valid JSON")
 	obj := val.(json.Object)
+
+	testing.expect_value(t, string(obj["supersedes"].(json.String)), "mem_previous")
 
 	enc_title := string(obj["title"].(json.String))
 	dec_title, dt_ok := vault_decrypt_text_hex(enc_title, TEST_MEMORY_VAULT_KEY, context.temp_allocator)

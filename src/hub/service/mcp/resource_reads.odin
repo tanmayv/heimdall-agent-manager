@@ -27,9 +27,17 @@ resource_get :: proc(s:^Control_Service,owner,kind,id:string,detail:bool)->(json
 	case "memory":
 		m,found,err:=content.get_memory(s.content,auth,id);if !found || err.code!=.None do return nil,"",not_found("memory_id","memories.list")
 		if len(m.agent_ids)>100 || len(m.project_ids)>100 || len(m.bridge_ids)>100 || len(m.template_ids)>100 do return nil,"","result_too_large"
-		revision=resource_digest(m)
+		version := m
+		version.delivered=0; version.retrieved=0; version.cited=0; version.last_used_at=""
+		revision=resource_digest(version)
 		row=json.Object{"owner_user_id"=json.String(m.owner_user_id),"memory_id"=json.String(m.memory_id),"read_only"=json.Boolean(m.owner_user_id=="system"),"title"=json.String(m.title),"description"=json.String(m.description),"type"=json.String(domain.memory_type_string(m.type)),"status"=json.String(m.status),"expires_at"=json.String(m.expires_at),"agent_ids"=resource_strings(m.agent_ids),"project_ids"=resource_project_ids(m.project_ids),"bridge_ids"=resource_strings(m.bridge_ids),"template_ids"=resource_strings(m.template_ids),"proposed_by_instance_id"=json.String(m.proposed_by_instance_id),"proposed_in_chain_id"=json.String(m.proposed_in_chain_id),"created_at"=json.String(m.created_at),"updated_at"=json.String(m.updated_at)}
-		if detail {row["body"]=json.String(m.body);row["evidence"]=json.String(m.evidence)}
+		if m.supersedes != "" do row["supersedes"]=json.String(m.supersedes)
+		if m.superseded_by != "" do row["superseded_by"]=json.String(m.superseded_by)
+		if detail {
+			row["body"]=json.String(m.body); row["evidence"]=json.String(m.evidence)
+			row["delivered"]=json.Integer(m.delivered); row["retrieved"]=json.Integer(m.retrieved); row["cited"]=json.Integer(m.cited)
+			row["last_used_at"]=json.String(m.last_used_at)
+		}
 	case "project":
 		p,found,err:=project.get(s.projects,auth,domain.Project_ID(id));if !found || err.code!=.None do return nil,"",not_found("project_id","projects.list")
 		paths:[]domain.Project_Bridge_Path;code:string

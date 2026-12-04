@@ -559,7 +559,13 @@ project_memory_card_locked :: proc(s: ^Card_Service, owner: domain.User_ID, memo
 
 build_memory_card :: proc(s: ^Card_Service, m: domain.Memory) -> domain.Card {
 	ops := strings.builder_make(context.temp_allocator)
-	strings.write_string(&ops, `[{"op":"memory.approve","label":"Approve","args":{"memory_id":"`)
+	strings.write_string(&ops, `[{"op":"memory.approve","label":"`)
+	if m.supersedes != "" {
+		contracts.write_json_string(&ops, fmt.tprintf("Approve and supersede %s", m.supersedes))
+	} else {
+		strings.write_string(&ops, "Approve")
+	}
+	strings.write_string(&ops, `","args":{"memory_id":"`)
 	contracts.write_json_string(&ops, m.memory_id)
 	strings.write_string(&ops, `"}}]`)
 
@@ -596,6 +602,8 @@ build_memory_card :: proc(s: ^Card_Service, m: domain.Memory) -> domain.Card {
 	contracts.write_json_string(&details, m.body)
 	strings.write_string(&details, `","expires_at":"`)
 	contracts.write_json_string(&details, m.expires_at)
+	strings.write_string(&details, `","supersedes":"`)
+	contracts.write_json_string(&details, m.supersedes)
 	strings.write_string(&details, `","proposer_name":"`)
 	contracts.write_json_string(&details, attention_instance_name(s, m.proposed_by_instance_id))
 	strings.write_string(&details, `","agent_ids":`)

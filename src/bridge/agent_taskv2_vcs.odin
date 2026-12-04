@@ -369,6 +369,7 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 		}
 	}
 	if method == "agent.lease.submit" || method == "agent.lease.handoff" {
+		bridge_report_memory_citations(eff, {"summary", "decisions", "dead_ends", "next_steps"})
 		if _, has_vcs := jsonx.extract_raw_object(enriched, "vcs", true, context.temp_allocator); !has_vcs {
 			warned := bridge_taskv2_params_inject(relay.body, "warning", `"No task worktree HEAD was recorded. Pass --workdir <path>."`)
 			defer delete(warned)

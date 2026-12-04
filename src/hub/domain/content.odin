@@ -70,6 +70,13 @@ Memory :: struct {
 	// was working on ('' for user-created memories). Set once at creation.
 	proposed_by_instance_id: string,
 	proposed_in_chain_id: string,
+	supersedes: string `json:"supersedes,omitempty"`,
+	superseded_by: string `json:"superseded_by,omitempty"`,
+	archived_from: string `json:"archived_from,omitempty"`,
+	delivered: i64 `json:"delivered,omitempty"`,
+	retrieved: i64 `json:"retrieved,omitempty"`,
+	cited: i64 `json:"cited,omitempty"`,
+	last_used_at: string `json:"last_used_at,omitempty"`,
 }
 
 // CONVERSATION_TITLE_MAX_BYTES bounds the PLAINTEXT conversation title

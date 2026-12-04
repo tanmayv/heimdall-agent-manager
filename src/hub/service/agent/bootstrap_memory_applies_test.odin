@@ -187,3 +187,13 @@ test_bootstrap_skill_capability_releases_owned_bridge :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, reads, 20)
 }
+
+
+@(test)
+test_superseded_memory_is_not_applicable_to_bootstrap :: proc(t: ^testing.T) {
+	m := domain.Memory{owner_user_id="owner", type=.Fact, status="superseded"}
+	inst := domain.Agent_Instance{owner_user_id="owner", agent_id="agt_agent"}
+	agent := domain.Agent{owner_user_id="owner", agent_id="agt_agent"}
+	testing.expect(t, !bootstrap_memory_applies(m, nil, "owner", inst))
+	testing.expect(t, !bootstrap_memory_applies_agent(m, agent, "owner", "", ""))
+}

@@ -900,6 +900,7 @@ MIGRATION_316_WORK_DELIVERY_PATH_INVENTORY :: #load("migrations/316_work_deliver
 MIGRATION_317_EXTENSION_VERSION_SYNC :: #load("migrations/317_extension_version_sync_0_5_121.sql", string)
 MIGRATION_318_SUBMITTED_DELIVERY :: #load("migrations/318_submitted_delivery.sql", string)
 MIGRATION_319_BOOTSTRAP_MEMORY_BUDGET :: #load("migrations/319_bootstrap_memory_budget.sql", string)
+MIGRATION_321_MEMORY_LIFECYCLE :: #load("migrations/321_memory_lifecycle.sql", string)
 MIGRATION_320_RECALL_SEARCH_FEED :: #load("migrations/320_recall_search_feed.sql", string)
 
 migration_order :: [?]string {
@@ -1274,6 +1275,7 @@ migration_order :: [?]string {
 	"318_submitted_delivery.sql",
 	"319_bootstrap_memory_budget.sql",
 	"320_recall_search_feed.sql",
+	"321_memory_lifecycle.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1878,7 +1880,7 @@ run_migrations :: proc(
 			)
 		}
 		if !exec(conn, sql) {
-			if name == "actions_007_filter_tree.sql" || name == "actions_001_reset.sql" || name == "169_provider_profiles.sql" || name == "211_provider_transport.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "215_bots_whatsapp.sql" || name == "216_bots_media.sql" || name == "218_acp_adapter_install.sql" || name == "events_006_instance_subscriptions.sql" || name == "events_007_entity_versions.sql" || name == "260_drop_fleet_roles.sql" || name == "263_task_merge_pending.sql" || name == "266_instance_runtime_transport_override.sql" || name == "267_reconfiguration_waiting_for_idle.sql" || name == "269_profile_transport.sql" || name == "271_reply_origin.sql" || name == "319_bootstrap_memory_budget.sql" || name == "320_recall_search_feed.sql" do _ = exec(conn, "ROLLBACK;")
+			if name == "actions_007_filter_tree.sql" || name == "actions_001_reset.sql" || name == "169_provider_profiles.sql" || name == "211_provider_transport.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "215_bots_whatsapp.sql" || name == "216_bots_media.sql" || name == "218_acp_adapter_install.sql" || name == "events_006_instance_subscriptions.sql" || name == "events_007_entity_versions.sql" || name == "260_drop_fleet_roles.sql" || name == "263_task_merge_pending.sql" || name == "266_instance_runtime_transport_override.sql" || name == "267_reconfiguration_waiting_for_idle.sql" || name == "269_profile_transport.sql" || name == "271_reply_origin.sql" || name == "319_bootstrap_memory_budget.sql" || name == "320_recall_search_feed.sql" || name == "321_memory_lifecycle.sql" do _ = exec(conn, "ROLLBACK;")
 			delete(sql)
 			return false, domain.domain_error(
 				.Internal_Error,
@@ -1919,6 +1921,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "321_memory_lifecycle.sql" do return strings.clone(MIGRATION_321_MEMORY_LIFECYCLE)
 	if name == "320_recall_search_feed.sql" do return strings.clone(MIGRATION_320_RECALL_SEARCH_FEED)
 	if name == "319_bootstrap_memory_budget.sql" do return strings.clone(MIGRATION_319_BOOTSTRAP_MEMORY_BUDGET)
 	if name == "318_submitted_delivery.sql" do return strings.clone(MIGRATION_318_SUBMITTED_DELIVERY)

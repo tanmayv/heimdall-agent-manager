@@ -20,7 +20,7 @@ mcp_resource_allowed :: proc(tool,key:string)->bool {
 	case "artifacts.delete":allowed="|artifact_id|request_id|expected_revision|"
 	case "memories.list":allowed="|status|type|agent_id|project_id|bridge_id|template_id|cursor|limit|"
 	case "memories.get":allowed="|memory_id|"
-	case "memories.create":allowed="|request_id|title|description|body|evidence|type|expires_at|agent_ids|project_ids|bridge_ids|template_ids|"
+	case "memories.create":allowed="|request_id|title|description|body|evidence|type|expires_at|agent_ids|project_ids|bridge_ids|template_ids|supersedes|"
 	case "memories.update":allowed="|memory_id|request_id|expected_revision|title|description|body|evidence|type|expires_at|agent_ids|project_ids|bridge_ids|template_ids|"
 	case "memories.archive":allowed="|memory_id|request_id|expected_revision|"
 	case "projects.list":allowed="|state|cursor|limit|"
@@ -75,6 +75,7 @@ mcp_resource_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Argum
 			case "task_id":if !mcp_runtime_id(s,"task_") do return mcp_bad_field(key);a.task_id=s
 			case "agent_instance_id":if !mcp_runtime_id(s,"inst_") do return mcp_bad_field(key);a.agent_instance_id=s
 			case "content_type":if s!="text/plain" && s!="text/markdown" && s!="application/json" && s!=hb.HTML_BUNDLE_CONTENT_TYPE do return mcp_bad_field(key);a.content_type=s
+			case "supersedes":if !mcp_runtime_id(s,"mem_") do return mcp_bad_field(key);a.supersedes=s
 			case "memory_id":if !mcp_runtime_id(s,"mem_") do return mcp_bad_field(key);a.id=s
 			case "issue_id":if !mcp_runtime_id(s,"iss_") do return mcp_bad_field(key);a.id=s
 			case "project_id":if !mcp_runtime_id(s,"proj_") do return mcp_bad_field(key);if mcp.resource_kind(tool)=="project" {a.id=s} else {a.project_id=s}
@@ -84,7 +85,7 @@ mcp_resource_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Argum
 			case "cursor","comment_cursor":if len(s)>2048 do return mcp_bad_field(key);if key=="cursor" {a.cursor=s} else {a.comment_cursor=s}
 			case "status","state":
 				valid:=false;kind:=mcp.resource_kind(tool)
-				if kind=="memory" do valid=s=="pending" || s=="active" || s=="archived" || s=="rejected"
+				if kind=="memory" do valid=s=="pending" || s=="active" || s=="archived" || s=="rejected" || s=="superseded"
 				if kind=="project" do valid=s=="active" || s=="archived"
 				if kind=="issue" do valid=s=="new" || s=="fixed" || s=="obsolete"
 				if !valid do return mcp_bad_field(key);a.status=s

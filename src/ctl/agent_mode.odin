@@ -1093,7 +1093,7 @@ ctl_v2_memory :: proc(endpoint, token: string, tokens, args: []string) {
 		mem_type := option_value(args, "--type", "")
 		title := option_value(args, "--title", "")
 		if mem_type == "" || title == "" {
-			fmt.println("usage: ham-ctl memory propose --type <type> --title <title> [--description <text>] [--body <text>] [--evidence <text>] [--agent-ids <id,...>] [--project-ids <id,...>] [--bridge-ids <id,...>] [--template-ids <id,...>]\n  Scope flags target LISTS (repeatable or comma-separated); an omitted dimension applies to all (agent defaults to the caller's own).")
+			fmt.println("usage: ham-ctl memory propose --type <type> --title <title> [--description <text>] [--body <text>] [--evidence <text>] [--supersedes <memory_id>] [--agent-ids <id,...>] [--project-ids <id,...>] [--bridge-ids <id,...>] [--template-ids <id,...>]\n  Scope flags target LISTS (repeatable or comma-separated); an omitted dimension applies to all (agent defaults to the caller's own).")
 			return
 		}
 		params := ctl_agentmode_memory_propose_params(args)
@@ -1484,6 +1484,7 @@ ctl_agentmode_memory_propose_params :: proc(args: []string) -> string {
 	if desc != "" do append(&fields, json_kv("description", desc))
 	append(&fields, json_kv("body", body))
 	if ev != "" do append(&fields, json_kv("evidence", ev))
+	if id := option_value(args, "--supersedes", ""); id != "" do append(&fields, json_kv("supersedes", id))
 
 	agent_ids := collect_multi_values(args, "--agent-id", "--agent-ids", "--agent", "--agents"); defer delete(agent_ids)
 	if len(agent_ids) > 0 do append(&fields, json_string_array_field("agent_ids", agent_ids[:]))

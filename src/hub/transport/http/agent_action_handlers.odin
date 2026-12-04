@@ -1,5 +1,6 @@
 package http
 
+import vaultmem "odin_test:lib/vault"
 import "core:fmt"
 import "core:time"
 import "core:strings"
@@ -1422,6 +1423,15 @@ agent_action_memory_propose_handler :: proc(ctx: rawptr, req: Request) -> Respon
 	auth, inst, ok, resp := require_instance_action_auth(h, req)
 	if !ok do return resp
 	params := json_object_raw(req.body, "params")
+	for field in ([]string{"title", "description", "body", "evidence"}) {
+		if value := json_string(params, field); value != "" {
+			_, _, _, parsed := vaultmem.envelope_parse(value, context.temp_allocator)
+			if parsed != .Ok do return respond_error(domain.domain_error(.Validation_Failed, "memory proposal text must be vault-sealed"), req.request_id)
+		}
+	}
+	if jsonx.has_key(params, "supersedes", top_level_only = true) && !contracts.memory_usage_id_valid(json_string(params, "supersedes")) {
+		return respond_error(domain.domain_error(.Validation_Failed, "supersedes must name a memory id"), req.request_id)
+	}
 	// Targeting is read as JSON string arrays agent_ids/project_ids/template_ids/
 	// bridge_ids (empty/omitted = applies to all). When the proposer supplies no
 	// agent targeting at all, default to its own durable agent so self-proposed
@@ -1431,7 +1441,7 @@ agent_action_memory_propose_handler :: proc(ctx: rawptr, req: Request) -> Respon
 	project_ids := json_project_id_array(params, "project_ids")
 	template_ids := json_string_array(params, "template_ids")
 	bridge_ids := json_string_array(params, "bridge_ids")
-	mem, saved, err := content_service.create_memory(h.content, auth, content_service.Memory_Input{agent_ids = agent_ids, project_ids = project_ids, template_ids = template_ids, bridge_ids = bridge_ids, type = domain.memory_type_from_string(json_string(params, "type")), title = json_string(params, "title"), description = json_string(params, "description"), body = json_string(params, "body"), evidence = json_string(params, "evidence"), status = "pending", expires_at = json_string(params, "expires_at"), proposed_by_instance_id = inst.agent_instance_id, proposed_in_chain_id = inst.chain_id})
+	mem, saved, err := content_service.create_memory(h.content, auth, content_service.Memory_Input{agent_ids = agent_ids, project_ids = project_ids, template_ids = template_ids, bridge_ids = bridge_ids, type = domain.memory_type_from_string(json_string(params, "type")), title = json_string(params, "title"), description = json_string(params, "description"), body = json_string(params, "body"), evidence = json_string(params, "evidence"), status = "pending", supersedes = json_string(params, "supersedes"), expires_at = json_string(params, "expires_at"), proposed_by_instance_id = inst.agent_instance_id, proposed_in_chain_id = inst.chain_id})
 	if !saved do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "memory_propose", fmt.tprintf("proposed memory \"%s\"", mem.title))
 	b := strings.builder_make()
@@ -1504,18 +1514,19 @@ agent_action_memory_list_handler :: proc(ctx: rawptr, req: Request) -> Response 
 		bridge_id   = bridge_id,
 		template_id = template_id,
 	}
-	rows, err := content_service.list_memories(h.content, auth, filter, limit)
+	with_body, _ := jsonx.extract_bool_literal(params, "include_body", true)
+	rows, err := content_service.list_memories(h.content, auth, filter, limit, json_string(params, "cursor"))
 	if err.code != .None do return respond_error(err, req.request_id)
 	defer delete(rows)
-	publish_agent_action(h, inst, "memory_list", "listed memories")
+	if !with_body do publish_agent_action(h, inst, "memory_list", "listed memories")
 	b := strings.builder_make()
 	strings.write_byte(&b, '[')
 	for mem, i in rows {
 		if i > 0 do strings.write_byte(&b, ',')
-		write_memory_metadata_json(&b, mem)
+		if with_body { write_memory_json(&b, mem, true) } else { write_memory_metadata_json(&b, mem) }
 	}
 	strings.write_byte(&b, ']')
-	return respond_list(strings.to_string(b), contracts.API_Page{limit = limit, has_more = len(rows) >= limit}, req.request_id, auth_ctx_server_time(req))
+	return respond_list(strings.to_string(b), contracts.API_Page{limit = limit, has_more = len(rows) >= limit, next_cursor = rows[len(rows)-1].updated_at if len(rows) >= limit else ""}, req.request_id, auth_ctx_server_time(req))
 }
 
 agent_action_memory_show_handler :: proc(ctx: rawptr, req: Request) -> Response {

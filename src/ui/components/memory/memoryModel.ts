@@ -20,15 +20,16 @@ import type { Tone } from '@ui';
  * The four statuses the hub actually stores (content_service.odin:119,191-215).
  * There is no `proposed`, and no DELETE: `archived` is the soft-delete.
  */
-export type MemoryStatus = 'pending' | 'active' | 'rejected' | 'archived';
+export type MemoryStatus = 'pending' | 'active' | 'rejected' | 'archived' | 'superseded';
 
-export const MEMORY_STATUSES: MemoryStatus[] = ['pending', 'active', 'rejected', 'archived'];
+export const MEMORY_STATUSES: MemoryStatus[] = ['pending', 'active', 'rejected', 'archived', 'superseded'];
 
 const STATUS_LABEL: Record<MemoryStatus, string> = {
   pending: 'Pending',
   active: 'Active',
   rejected: 'Rejected',
   archived: 'Archived',
+  superseded: 'Superseded',
 };
 
 const STATUS_TONE: Record<MemoryStatus, Tone> = {
@@ -36,6 +37,7 @@ const STATUS_TONE: Record<MemoryStatus, Tone> = {
   active: 'success',
   rejected: 'danger',
   archived: 'neutral',
+  superseded: 'neutral',
 };
 
 export function memoryStatus(record: { status?: string } | null | undefined): MemoryStatus {
@@ -69,6 +71,12 @@ export interface Memory {
   type?: MemoryType | string;
   status?: MemoryStatus | string;
   expires_at?: string;
+  delivered?: number;
+  retrieved?: number;
+  cited?: number;
+  last_used_at?: string;
+  supersedes?: string;
+  superseded_by?: string;
   expiresAt?: string;
   created_at?: string;
   updated_at?: string;
@@ -160,6 +168,8 @@ export function verbsForStatus(status: MemoryStatus): MemoryVerb[] {
       return ['edit', 'archive'];
     case 'archived':
       return ['restore'];
+    case 'superseded':
+      return ['archive'];
     case 'rejected':
       return ['approve'];
   }
@@ -414,7 +424,7 @@ export function detailCrumbs(title: string, status: MemoryStatus, listState?: Me
 /** Which tab a memory lives under, from its own status. Total — never empty. */
 export function tabForStatus(status: MemoryStatus): MemoryTab {
   if (status === 'pending') return 'proposals';
-  if (status === 'archived' || status === 'rejected') return 'archived';
+  if (status === 'archived' || status === 'rejected' || status === 'superseded') return 'archived';
   return 'active';
 }
 

@@ -60,7 +60,7 @@ Channel_Display_Hook :: struct {
 	get: proc(ctx: rawptr,m: domain.Chat_Message) -> Channel_Display,
 }
 Content_Service :: struct { cards: ^iface.Card_Repository, question_tasks: ^taskv2.Service, channel_display: Channel_Display_Hook, channel_quote: Channel_Quote_Hook, reply_proof: Reply_Proof_Hook, messages_read: Messages_Read_Hook, uow_factory: ^iface.Unit_Of_Work_Factory, vault_directory: ^iface.Vault_Directory_Repository, agent_configuration_service: ^agent_service.Agent_Service, content: ^iface.Content_Repository, agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, projects: ^iface.Project_Repository, taskchains: ^iface.Taskchain_Repository, bridge_command_sink: project_service.Bridge_Command_Sink, clock: ^platform.Clock, ids: ^platform.ID_Generator, title_nudge_cooldown_seconds: int, audit_mode: bool, attention: ^contracts.Attention_Notifier, card_source: iface.Card_Source_Hook, user_activity: User_Activity_Hook, storage_check: iface.Storage_Check /* storage.artifacts quota (budgets Q6); empty = no check */ }
-Memory_Input :: struct { title,description,body,evidence,status,expires_at: string, proposed_by_instance_id,proposed_in_chain_id: string, agent_ids,template_ids,bridge_ids: []string, project_ids: []domain.Project_ID, type: domain.Memory_Type }
+Memory_Input :: struct { title,description,body,evidence,status,expires_at,supersedes: string, proposed_by_instance_id,proposed_in_chain_id: string, agent_ids,template_ids,bridge_ids: []string, project_ids: []domain.Project_ID, type: domain.Memory_Type }
 Memory_Update_Input :: struct {
 	title:            string,
 	description:      string,
@@ -123,6 +123,10 @@ create_memory :: proc(s:^Content_Service, auth:contracts.Auth_Context, input:Mem
 	if verr:=validate_memory_targets(s,owner,input.agent_ids,input.project_ids,input.template_ids,input.bridge_ids); verr.code!=.None do return {},false,verr;
 	now:=platform.clock_now(s.clock);
 	status:=input.status; if status=="" do status="pending";
+	if input.supersedes != "" {
+		if status != "pending" do return {}, false, domain.domain_error(.Validation_Failed, "only proposals can supersede a memory")
+		if _, e := memory_supersede_target(s.content, owner, input.supersedes); e.code != .None do return {}, false, e
+	}
 	typ:=input.type; if typ==.Unknown do typ=.Fact;
 	expires_at := input.expires_at;
 	if expires_at == "" && status == "pending" {
@@ -132,7 +136,7 @@ create_memory :: proc(s:^Content_Service, auth:contracts.Auth_Context, input:Mem
 			expires_at = platform.expires_at_after_seconds(24 * 3600)
 		}
 	}
-	m:=domain.Memory{memory_id=platform.generate_id(s.ids,"mem_"),owner_user_id=owner,agent_ids=input.agent_ids,project_ids=input.project_ids,template_ids=input.template_ids,bridge_ids=input.bridge_ids,type=typ,status=status,title=input.title,description=input.description,body=input.body,evidence=input.evidence,expires_at=expires_at,created_at=now,updated_at=now,proposed_by_instance_id=input.proposed_by_instance_id,proposed_in_chain_id=input.proposed_in_chain_id};
+	m:=domain.Memory{memory_id=platform.generate_id(s.ids,"mem_"),owner_user_id=owner,agent_ids=input.agent_ids,project_ids=input.project_ids,template_ids=input.template_ids,bridge_ids=input.bridge_ids,type=typ,status=status,title=input.title,description=input.description,body=input.body,evidence=input.evidence,expires_at=expires_at,created_at=now,updated_at=now,proposed_by_instance_id=input.proposed_by_instance_id,proposed_in_chain_id=input.proposed_in_chain_id,supersedes=input.supersedes};
 	return save_memory(s,m,auth)
 }
 
@@ -204,12 +208,12 @@ update_memory :: proc(s:^Content_Service, auth:contracts.Auth_Context, id:string
 	if input.has_bridge_ids do m.bridge_ids=input.bridge_ids
 	if input.has_template_ids do m.template_ids=input.template_ids
 	m.updated_at=platform.clock_now(s.clock)
-	return save_memory(s,m,auth)
+	return save_memory(s,m,auth, expected_status=m.status)
 }
-update_memory_status :: proc(s:^Content_Service, auth:contracts.Auth_Context, id,status:string)->(domain.Memory,bool,domain.Domain_Error){ m,ok,err:=iface.content_get_memory(s.content,id); if !ok do return {},false,err; if m.owner_user_id=="system" do return {},false,domain.domain_error(.Forbidden,"system memories are read-only"); if ok2,e:=ownership.require_owner(auth,m.owner_user_id); !ok2 do return {},false,e; m.status=status; m.updated_at=platform.clock_now(s.clock); return save_memory(s,m,auth) }
+update_memory_status :: proc(s:^Content_Service, auth:contracts.Auth_Context, id,status:string)->(domain.Memory,bool,domain.Domain_Error){ m,ok,err:=iface.content_get_memory(s.content,id); if !ok do return {},false,err; if m.owner_user_id=="system" do return {},false,domain.domain_error(.Forbidden,"system memories are read-only"); if ok2,e:=ownership.require_owner(auth,m.owner_user_id); !ok2 do return {},false,e; previous := m.status; if status == "archived" && previous != "archived" do m.archived_from = previous; m.status=status; m.updated_at=platform.clock_now(s.clock); return save_memory(s,m,auth, expected_status=previous) }
 archive_memory :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(domain.Memory,bool,domain.Domain_Error){ return update_memory_status(s,auth,id,"archived") }
 approve_memory :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string, input:Memory_Update_Input={}, has_edits:bool=false)->(domain.Memory,bool,domain.Domain_Error){
-	if !has_edits do return update_memory_status(s,auth,id,"active")
+	_ = has_edits
 	m,ok,err:=iface.content_get_memory(s.content,id); if !ok do return {},false,err
 	if m.owner_user_id=="system" do return {},false,domain.domain_error(.Forbidden,"system memories are read-only")
 	if ok2,e:=ownership.require_owner(auth,m.owner_user_id); !ok2 do return {},false,e
@@ -228,9 +232,12 @@ approve_memory :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string
 	if input.has_project_ids do m.project_ids=input.project_ids
 	if input.has_bridge_ids do m.bridge_ids=input.bridge_ids
 	if input.has_template_ids do m.template_ids=input.template_ids
+	previous := m.status
+	if previous == "archived" && !has_edits do return restore_memory(s, auth, id)
+	if previous != "pending" && previous != "rejected" && previous != "active" do return {}, false, domain.domain_error(.Conflict, "memory cannot be approved in its current state")
 	m.status="active"
 	m.updated_at=platform.clock_now(s.clock)
-	return save_memory(s,m,auth)
+	return save_memory(s,m,auth, expected_status=previous)
 }
 reject_memory :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(domain.Memory,bool,domain.Domain_Error){ return update_memory_status(s,auth,id,"rejected") }
 

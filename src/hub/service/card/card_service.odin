@@ -483,7 +483,7 @@ sync_projected_cards :: proc(s: ^Card_Service, owner: domain.User_ID) {
 
 				b_ops := strings.builder_make()
 				strings.write_string(&b_ops, `[{"op":"memory.approve","label":"`)
-				contracts.write_json_string(&b_ops, fmt.tprintf("Approve memory proposal: %s", m_title))
+				contracts.write_json_string(&b_ops, fmt.tprintf("Approve and supersede %s", m.supersedes) if m.supersedes != "" else "Approve memory proposal")
 				strings.write_string(&b_ops, `","args":{"memory_id":"`)
 				contracts.write_json_string(&b_ops, m.memory_id)
 				strings.write_string(&b_ops, `"}}]`)
@@ -586,6 +586,12 @@ evaluate_guard :: proc(s: ^Card_Service, owner: domain.User_ID, card: domain.Car
 		mem, mem_ok, _ := iface.content_get_memory(s.content.content, mem_id)
 		if !mem_ok || (mem.owner_user_id != "system" && mem.owner_user_id != owner) {
 			return false, "referenced memory does not exist"
+		}
+		if card.provider == MEMORY_ARCHIVE_PROVIDER {
+			if mem.updated_at != json_obj_string(obj, "expected_memory_updated_at") ||
+			   (mem.status != "superseded" && (mem.status != "active" || mem.retrieved != 0 || mem.cited != 0)) {
+				return false, "memory activity or state changed"
+			}
 		}
 		if expected_status != "" {
 			if mem.status != expected_status {
@@ -743,6 +749,9 @@ update_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	}
 	if card.provider == CARD_PROVIDER_TASK_PLACEMENT && (input.has_operations || input.has_guard || input.has_provider || input.has_source_refs) {
 		return {}, false, domain.domain_error(.Conflict, "placement cards are source-backed; use placement recovery")
+	}
+	if card.provider == MEMORY_ARCHIVE_PROVIDER && (input.has_operations || input.has_guard || input.has_provider || input.has_source_refs) {
+		return {}, false, domain.domain_error(.Forbidden, "memory archive suggestions are managed by the Bridge")
 	}
 	if is_automation_alert_card(card) && (input.has_operations || input.has_guard || input.has_provider || input.has_source_refs) {
 		return {}, false, domain.domain_error(.Conflict, "automation alerts are source-backed; start the agent or delete the alert")
@@ -1009,6 +1018,16 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		if has_uow do iface.unit_of_work_rollback(&uow)
 		return {}, false, denied
 	}
+	if card.provider == MEMORY_ARCHIVE_PROVIDER {
+		if !contracts.is_user_auth(auth) {
+			if has_uow do iface.unit_of_work_rollback(&uow)
+			return {}, false, domain.domain_error(.Forbidden, "only the user can accept memory archive suggestions")
+		}
+		if ok, reason := evaluate_guard(s, card.owner_user_id, card); !ok {
+			if has_uow do iface.unit_of_work_rollback(&uow)
+			return {}, false, domain.domain_error(.Conflict, reason)
+		}
+	}
 	user_auth := contracts.Auth_Context{
 		kind    = .Internal_User,
 		user_id = string(card.owner_user_id),
@@ -1082,6 +1101,10 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 			}
 
 		case "memory.approve":
+			if !contracts.is_user_auth(auth) {
+				if has_uow do iface.unit_of_work_rollback(&uow)
+				return {}, false, domain.domain_error(.Forbidden, "only the user can approve memory proposals")
+			}
 			mid := op_arg_string(op_obj, "memory_id")
 			if mid == "" do mid = op_arg_string(op_obj, "id")
 			if s.content == nil {

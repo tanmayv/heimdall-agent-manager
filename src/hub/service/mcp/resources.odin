@@ -6,7 +6,7 @@ import "core:crypto"
 import auth "odin_test:hub/service/auth"
 
 // Append-only: persisted write digests bind these field-presence bit positions.
-RESOURCE_KEYS :: [?]string{"memory_id","project_id","issue_id","request_id","expected_revision","title","description","body","evidence","type","expires_at","agent_ids","project_ids","bridge_ids","template_ids","name","slug","repo_url","vcs_kind","default_path","bridge_paths","status","state","scope_type","target_id","chain_id","agent_id","bridge_id","template_id","cursor","limit","include_comments","comment_limit","comment_cursor","artifact_id","content","content_type","task_id","agent_instance_id","include_content","entry","files"}
+RESOURCE_KEYS :: [?]string{"memory_id","project_id","issue_id","request_id","expected_revision","title","description","body","evidence","type","expires_at","agent_ids","project_ids","bridge_ids","template_ids","name","slug","repo_url","vcs_kind","default_path","bridge_paths","status","state","scope_type","target_id","chain_id","agent_id","bridge_id","template_id","cursor","limit","include_comments","comment_limit","comment_cursor","artifact_id","content","content_type","task_id","agent_instance_id","include_content","entry","files","supersedes"}
 Resource_Bridge_Path :: struct {bridge_id,path:string}
 Resource_Arguments :: struct {
 	content_type,task_id,agent_instance_id:string,
@@ -17,6 +17,7 @@ Resource_Arguments :: struct {
 	// artifacts.create html-bundle input: entry page + {path:{text|base64,type?}}.
 	entry:string,
 	files:json.Object,
+	supersedes:string,
 	present:u64,
 	limit,comment_limit:int,
 	include_comments:bool,
@@ -57,6 +58,10 @@ resource_write_digest :: proc(a:Resource_Arguments)->string {
 	// Artifact digests are independent of the established resource v1 encoding.
 	if resource_present(a,"artifact_id") || resource_present(a,"content") || resource_present(a,"content_type") {
 		return resource_digest(struct {v:int,id,request_id,expected_revision,content_type,task_id,chain_id,project_id,agent_id,agent_instance_id,name,description,content:string,present:u64}{1,a.id,a.request_id,a.expected_revision,a.content_type,a.task_id,a.chain_id,a.project_id,a.agent_id,a.agent_instance_id,resource_text(a.fields,"name"),resource_text(a.fields,"description"),resource_text(a.fields,"content"),a.present})
+	}
+	if a.supersedes != "" {
+		legacy := a; legacy.supersedes = ""
+		return resource_digest(struct {base, supersedes:string}{resource_write_digest(legacy), a.supersedes})
 	}
 	// Keep read/filter additions outside the versioned write digest.
 	text:=struct {title,description,body,evidence,name:string}{resource_text(a.fields,"title"),resource_text(a.fields,"description"),resource_text(a.fields,"body"),resource_text(a.fields,"evidence"),resource_text(a.fields,"name")}

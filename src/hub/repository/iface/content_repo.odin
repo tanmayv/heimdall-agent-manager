@@ -1,7 +1,10 @@
 package iface
 
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 
+Content_List_Memory_Archive_Proc :: proc(ctx: rawptr, owner: domain.User_ID, after_id: string) -> (contracts.Memory_Archive_Page, domain.Domain_Error)
+Content_Record_Memory_Usage_Proc :: proc(ctx: rawptr, owner: domain.User_ID, deltas: []contracts.Memory_Usage_Delta, now: string) -> domain.Domain_Error
 Content_Save_Memory_Proc :: proc(ctx: rawptr, m: domain.Memory) -> (domain.Memory, bool, domain.Domain_Error)
 Content_Get_Memory_Proc :: proc(ctx: rawptr, memory_id: string) -> (domain.Memory, bool, domain.Domain_Error)
 Content_List_Memories_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domain.Memory, domain.Domain_Error)
@@ -77,6 +80,8 @@ Content_Repository :: struct {
 	linked_question_task: proc(ctx: rawptr, owner: domain.User_ID, source: string) -> (domain.Task_ID, domain.Domain_Error),
 	// Newest durable insertion, independent of chronological history pagination.
 	latest_user_visible_message: proc(ctx: rawptr, conversation_id: string, owner: domain.User_ID) -> (domain.Chat_Message, bool, domain.Domain_Error),
+	list_memory_archive: Content_List_Memory_Archive_Proc,
+	record_memory_usage: Content_Record_Memory_Usage_Proc,
 	save_memory: Content_Save_Memory_Proc,
 	get_memory: Content_Get_Memory_Proc,
 	list_memories: Content_List_Memories_Proc,

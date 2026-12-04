@@ -13,3 +13,27 @@ Revisions are invalidations, not immutable versions of content. An `upsert` repl
 - Comments expose sealed body. Memories expose sealed title, description, and body.
 
 Only complete vault envelopes are returned in content fields, unchanged. Plaintext and malformed fields are omitted, including individual entries in lists. Omitted fields clear older values on replacement, and a document with no content has no terms to index. The Hub does not decrypt or persist another copy of the content. The Bridge must decrypt before indexing and must never index a token it cannot decrypt. Producer sealing and re-sealing are outside this feed.
+
+### Memory lifecycle and usage
+
+An approved replacement names one memory with `ham-ctl memory propose --supersedes <memory_id>`
+or MCP `memories.create` with `supersedes`. Approval retires that active memory atomically.
+It keeps both IDs for audit and never follows an older replacement link. The Bridge RPC
+returns up to three same-scope `similar_memories` hints without sending the comparison
+or its plaintext to the Hub.
+
+Apply feed `delete` operations even if a memory's content hash has not changed. A retired
+memory produces a tombstone without text, and historical upserts are also suppressed
+when the canonical row is not active.
+
+Bridge consumers call `bridge_report_memory_usage` with IDs of materialized
+`MEMORY.md` entries, returned recall or prior-work entries, or citations in written
+comments and handoffs. Report once per completed operation. Usage reports are
+best-effort and contain only IDs and count deltas. They do not change recall revisions.
+
+The Bridge scans for archive suggestions daily while connected. It suggests superseded
+memories and active memories at least 90 days old that have never been retrieved or
+cited. Delivery alone does not disqualify a memory. Set the Bridge environment variable
+`HEIMDALL_MEMORY_ARCHIVE_UNUSED_DAYS` to a whole number from 1 to 3650 to override the
+default. Accept a suggestion to archive the memory, or use Restore to undo the archive.
+Restoring a superseded memory does not reactivate it.

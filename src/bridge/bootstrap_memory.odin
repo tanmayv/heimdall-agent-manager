@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 import contracts "odin_test:contracts"
+import vault "odin_test:lib/vault"
 
 BOOTSTRAP_MEMORY_HEADER :: "# Applicable Memories"
 BOOTSTRAP_MEMORY_EMPTY :: "# Applicable Memories\n\nNo specific memories recorded for this agent.\n"
@@ -17,7 +18,7 @@ bridge_bootstrap_memory_hash :: proc(file_obj: string) -> string {
 	return bridge_provider_json_extract_string(file_obj, "hash", "")
 }
 
-bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string) -> (string, bool) {
+bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string, delivered: ^[dynamic]string = nil) -> (string, bool) {
 	h := bridge_provider_json_extract_string(file_obj, "entries_hash", "")
 	defer delete(h)
 	if h == "" do return bridge_bootstrap_decrypt_owned(owned_blob), true
@@ -34,7 +35,7 @@ bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string) -> (string
 			delete(entry.body)
 		}
 	}
-	return bridge_bootstrap_render_memory(blob), true
+	return bridge_bootstrap_render_memory(blob, delivered), true
 }
 
 bridge_bootstrap_memory_budget :: proc(agent, template: int) -> int {
@@ -51,7 +52,7 @@ bridge_bootstrap_memory_scope :: proc(e: contracts.Bootstrap_Memory_Entry) -> in
 	return 0
 }
 
-bridge_bootstrap_render_memory :: proc(blob: contracts.Bootstrap_Memory_Blob) -> string {
+bridge_bootstrap_render_memory :: proc(blob: contracts.Bootstrap_Memory_Blob, delivered: ^[dynamic]string = nil) -> string {
 	budget := bridge_bootstrap_memory_budget(blob.agent_budget_bytes, blob.template_budget_bytes)
 	if len(blob.entries) == 0 do return strings.clone(BOOTSTRAP_MEMORY_EMPTY if budget >= len(BOOTSTRAP_MEMORY_EMPTY) else BOOTSTRAP_MEMORY_HEADER)
 	slice.sort_by(blob.entries, proc(a, b: contracts.Bootstrap_Memory_Entry) -> bool {
@@ -72,6 +73,7 @@ bridge_bootstrap_render_memory :: proc(blob: contracts.Bootstrap_Memory_Blob) ->
 			append(&omitted, e)
 			continue
 		}
+		if delivered != nil && e.title != VAULT_LOCKED_MARKER && e.body != VAULT_LOCKED_MARKER && e.title != vault.FAILED_MARKER && e.body != vault.FAILED_MARKER do append(delivered, strings.clone(e.id))
 		fmt.sbprintf(&b, "\n\n### %s\nType: %s\n\n%s", e.title, type_name, e.body)
 	}
 	if len(omitted) > 0 {

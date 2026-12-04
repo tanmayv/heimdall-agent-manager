@@ -62,10 +62,12 @@ export function normalizeMemory(record: any) {
     expires_at: record.expires_at || record.expiresAt || '',
     expiresAt: record.expires_at || record.expiresAt || '',
     version: Number(record.version || 0),
-    // `updated_at` is an RFC3339 string and is the ONLY timestamp the hub
-    // serialises for a memory (`write_memory_json`, content_handlers.odin:590 —
-    // `created_at` is not emitted). It is also the list's keyset cursor and sort
-    // key (content_repo_sqlite.odin:31), so the list page cannot page without it.
+    delivered: Number(record.delivered ?? 0),
+    retrieved: Number(record.retrieved ?? 0),
+    cited: Number(record.cited ?? 0),
+    last_used_at: String(record.last_used_at || ''),
+    supersedes: String(record.supersedes || ''),
+    superseded_by: String(record.superseded_by || ''),
     updatedAt: String(record.updated_at || record.updatedAt || ''),
   };
 }

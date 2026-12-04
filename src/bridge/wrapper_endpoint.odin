@@ -602,9 +602,19 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 		if strings.trim_space(rec.instance_token) == "" do return bridge_local_response_error(request_id, "unavailable", "Bridge-held instance token is unavailable")
 		if !sync.atomic_load(&bridge_hub_runtime_up) do return bridge_local_response_error(request_id, "hub_unreachable", "Hub is unreachable; the request was not sent")
 		eff_params := bridge_agent_rewrite_params(method, params)
+		if method == "agent.memory.propose" {
+			sealed, valid := bridge_seal_memory_proposal(eff_params)
+			if !valid do return bridge_local_response_error(request_id, "memory_proposal_not_sealed", "Memory proposal fields must be strings and the Bridge vault must be available to seal them")
+			eff_params = sealed
+		}
 		relay := bridge_local_relay_agent_envelope(route.path, method, eff_params, rec)
 		if !relay.ok do return bridge_local_relay_failure(request_id, "Hub relay failed", relay)
 		if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
+		if method == "agent.memory.propose" {
+			data := bridge_memory_proposal_hints(relay.body, rec)
+			return bridge_local_response_data(request_id, data)
+		}
+		if method == "agent.task.comment" do bridge_report_memory_citations(eff_params, {"body"})
 		if method == "agent.channel.read" do bridge_bot_note_read(rec.agent_instance_id, relay.body, bridge_runtime_now_ms())
 		if method == "agent.channel.send" do bridge_bot_note_reply(rec.agent_instance_id, bridge_runtime_now_ms())
 		if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")

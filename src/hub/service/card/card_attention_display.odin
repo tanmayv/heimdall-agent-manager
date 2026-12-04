@@ -70,7 +70,13 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		title = attention_display_line(title, "Approve a memory proposal")
 		body = attention_json_field(c.details_json, "description")
 		if body == "" do body = "Review the proposed memory before saving it."
-		item.memory_group = attention_json_field(c.action_refs_json, "chain_id")
+		if target := attention_json_field(c.details_json, "supersedes"); target != "" {
+			// Keep replacements out of bulk approval; show the exact retirement
+			// on the standalone card before a user can act.
+			body = fmt.tprintf("Approving will supersede %s.", target)
+		} else {
+			item.memory_group = attention_json_field(c.action_refs_json, "chain_id")
+		}
 	case domain.CARD_KIND_AUTOMATION:
 		// Something to fix: the automation fails on every run until it is.
 		item.type = "fix"

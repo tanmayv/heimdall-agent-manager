@@ -871,6 +871,7 @@ Bridge_Bootstrap_File :: struct {
 	kind:          string, // AGENTS_MD | SKILL | CTL_WRAPPER | MANIFEST
 	content:       string,
 	mode:          int,
+	delivered_memories: [dynamic]string,
 }
 
 // bridge_bootstrap_build_file_set assembles the complete FINISHED file set in
@@ -916,14 +917,15 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 					bridge_bootstrap_free_file_set(files)
 					return nil, Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "memory blob missing from cache"}
 				}
-				content, found = bridge_bootstrap_memory_content(f_obj, content)
+				delivered: [dynamic]string
+				content, found = bridge_bootstrap_memory_content(f_obj, content, &delivered)
 				if !found {
 					delete(kind)
 					delete(rel_path)
 					bridge_bootstrap_free_file_set(files)
 					return nil, Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "invalid memory entries blob"}
 				}
-				append(&files, Bridge_Bootstrap_File{file_id = strings.clone(rel_path), relative_path = rel_path, kind = "MEMORY_MD", content = content, mode = 0o644})
+				append(&files, Bridge_Bootstrap_File{file_id = strings.clone(rel_path), relative_path = rel_path, kind = "MEMORY_MD", content = content, mode = 0o644, delivered_memories = delivered})
 			}
 			delete(kind)
 		}
@@ -1010,6 +1012,8 @@ bridge_bootstrap_free_file_set :: proc(files: [dynamic]Bridge_Bootstrap_File) {
 		delete(f.file_id)
 		delete(f.relative_path)
 		delete(f.content)
+		for id in f.delivered_memories do delete(id)
+		delete(f.delivered_memories)
 	}
 	delete(files)
 }
@@ -1033,7 +1037,7 @@ bridge_bootstrap_publish_file_set :: proc(manifest_json: string, d: Bridge_Boots
 // heimdall-bootstrap-manifest.json) directly to disk. The bridge is the sole
 // materializer here — no ham-wrapper, no bootstrap.list/.file RPC. Returns a
 // staged result so the caller can report WHERE it failed.
-bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bootstrap_Descriptor, run_dir, bridge_endpoint, agent_token, provider: string, cache: ^Bootstrap_Cache) -> Bridge_Bootstrap_Result {
+bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bootstrap_Descriptor, run_dir, bridge_endpoint, agent_token, provider: string, cache: ^Bootstrap_Cache, hub_url := "", credential := "") -> Bridge_Bootstrap_Result {
 	clean := strings.trim_right(run_dir, "/")
 	if strings.trim_space(clean) == "" do return Bridge_Bootstrap_Result{ok = false, stage = "write_run_dir", detail = "empty run_dir"}
 
@@ -1061,6 +1065,9 @@ bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bo
 		if f.mode == 0o755 {
 			bridge_os_make_owner_executable(full)
 		}
+	}
+	if credential != "" {
+		for f in files do _ = bridge_report_memory_usage(.Delivered, f.delivered_memories[:], hub_url, credential)
 	}
 	return Bridge_Bootstrap_Result{ok = true, stage = "materialized"}
 }
@@ -1123,7 +1130,7 @@ bridge_bootstrap_launch_materialize_run_dir :: proc(hub_url, bridge_token, run_d
 	defer delete(manifest_json)
 	// Also publish for any bootstrap.list/.file readers (harmless under pty-host),
 	// then write the run_dir directly.
-	return bridge_bootstrap_materialize_run_dir(manifest_json, d, run_dir, bridge_endpoint, agent_token, provider, cache)
+	return bridge_bootstrap_materialize_run_dir(manifest_json, d, run_dir, bridge_endpoint, agent_token, provider, cache, hub_url, bridge_token)
 }
 
 bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, instance_id, run_dir, bridge_endpoint, agent_token, provider: string, cache: ^Bootstrap_Cache) -> bool {

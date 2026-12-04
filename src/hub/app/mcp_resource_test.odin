@@ -75,6 +75,12 @@ mcp_resource_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers
 	mrow=mcp_resource_first(t,h,headers,"memories.get",json.Object{"memory_id"=mid});if mrow==nil do return;testing.expect(t,mrow["status"].(json.String)=="active" && mrow["body"].(json.String)=="Edited private body" && mrow["description"].(json.String)=="")
 	medit["request_id"]=json.String("resource_memory_stale");testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.update",medit).body,"revision_conflict"))
 	_,_,_=iface.content_save_memory(&g.repos.content,{memory_id="mem_resource_system",owner_user_id="system",type=.Fact,status="active",title="System memory",body="Public builtin",created_at=mcp_task_test_now(nil),updated_at=mcp_task_test_now(nil)})
+	// A replacement target survives device sealing and receipt staging as an ID.
+	replacement:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"memories.create",json.Object{"request_id"=json.String("resource_memory_replacement"),"body"=json.String("Replacement test body"),"supersedes"=mid}))
+	if replacement==nil do return
+	replacement_id:=string(replacement["resource_id"].(json.String))
+	proposed,_,_:=iface.content_get_memory(&g.repos.content,replacement_id)
+	testing.expect(t,proposed.supersedes==string(mid) && proposed.status=="pending" && strings.has_prefix(proposed.body,"vault:v2:"))
 	system:=mcp_resource_first(t,h,headers,"memories.get",json.Object{"memory_id"=json.String("mem_resource_system")});if system==nil do return
 	testing.expect(t,system["read_only"].(json.Boolean) && system["body"].(json.String)=="Public builtin")
 	testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.archive",json.Object{"memory_id"=json.String("mem_resource_system"),"request_id"=json.String("no_system"),"expected_revision"=system["revision"]}).body,"read_only"))

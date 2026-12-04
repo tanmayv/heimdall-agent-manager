@@ -487,6 +487,17 @@ export function MemoryDetailBody({
             <Text as="div" role="body-sm">{`${absoluteTime(record.updatedAt)} (${relativeTime(record.updatedAt)})`}</Text>
           </div>
           <div>
+            <Text as="div" role="label" tone="muted">Usage</Text>
+            <Text as="div" role="body-sm">
+              {record.delivered ?? 0} delivered · {record.retrieved ?? 0} retrieved · {record.cited ?? 0} cited
+            </Text>
+            <Text as="div" role="body-sm">
+              {record.last_used_at ? `Last used ${absoluteTime(record.last_used_at)}` : 'Never used'}
+            </Text>
+          </div>
+          {record.supersedes ? <Text as="div" role="body-sm">Supersedes {record.supersedes}</Text> : null}
+          {record.superseded_by ? <Text as="div" role="body-sm">Superseded by {record.superseded_by}</Text> : null}
+          <div>
             <Text as="div" role="label" tone="muted">Memory ID</Text>
             <div className="flex items-center gap-2">
               <Text as="span" role="body-sm" className="font-mono">{memoryId}</Text>
