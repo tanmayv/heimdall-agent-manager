@@ -270,7 +270,8 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 		// Keep bounded-scan cursors alive while their consumer waits for its
 		// next deadline. Otherwise every skipped pass restarts stale history.
 		subjects: []string
-		if json.unmarshal(transmute([]byte)row.filter_subjects, &subjects) != nil do return false
+		// One malformed row must not stop notices for every other row.
+		if json.unmarshal(transmute([]byte)row.filter_subjects, &subjects) != nil {filters_destroy(subjects); continue}
 		defer filters_destroy(subjects)
 		for subject in subjects do active[fmt.tprintf("scan:%s/%s",row.consumer_name,subject)] = true
 		snapshot := targets[row.subscription_id]
@@ -298,6 +299,16 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 			target.instance_id != "" && target.stopped_by == ""
 		if !eligible do continue
 		state, state_err := nats.consumer_state(r.connection, "HEIM_EVENTS", row.consumer_name)
+		if state_err.jetstream == JS_CONSUMER_NOT_FOUND {
+			// Not provisioned yet (or its provisioning failed): nothing to
+			// announce. Check again at the slow interval rather than spinning;
+			// a publication on its chain or the full reconcile marks it sooner.
+			schedule.dirty = false
+			schedule.next_check = now
+			schedule.next_check._nsec += i64(reconcile_interval(s))
+			save_notification_state(r, schedule_key, schedule)
+			continue
+		}
 		if state_err.status != 0 do return false
 		schedule.dirty = false
 		delay := reconcile_interval(s)

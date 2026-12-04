@@ -316,7 +316,7 @@ inbox_delivery_scenario :: proc(t: ^testing.T) {
 	testing.expect(t, merr.status != 0 && missing == nil, "removed default retires durable consumer")
 	nats.pull_destroy(missing)
 	if len(late_snapshot) == 1 {
-		active, fence_err := provision_consumer(&service, conn, late_snapshot[0])
+		active, fence_err, _ := provision_consumer(&service, conn, late_snapshot[0])
 		testing.expect(t, fence_err.code == .None && !active, "late request observes subscription removal")
 		orphan, orphan_err := nats.pull_bind(conn, "HEIM_EVENTS", "coord")
 		testing.expect(t, orphan_err.status != 0 && orphan == nil, "late provisioning cannot resurrect a consumer")

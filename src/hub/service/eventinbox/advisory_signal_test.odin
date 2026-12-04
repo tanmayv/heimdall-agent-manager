@@ -54,8 +54,8 @@ advisory_arrival_scenario :: proc(t:^testing.T,queued:bool=false) {
  iface.unit_of_work_commit(&uow)
  r:Runtime
  if queued {
-  testing.expect(t,prepare_advisories(conn))
-  testing.expect(t,ensure_consumer(&service,conn,{consumer_name="advisory_sub",filter_subjects=`["ev.alice.chain.advisory.task.item.state"]`,created_at="now"}))
+  testing.expect_value(t,prepare_advisories(conn).status,i32(0))
+  testing.expect_value(t,ensure_consumer(&service,conn,{consumer_name="advisory_sub",filter_subjects=`["ev.alice.chain.advisory.task.item.state"]`,created_at="now"}).step,Provision_Step.None)
  } else {start(&r,&service)}
  defer stop(&r)
  // Wait for the real consumer, keeping the busy target ineligible for notices.

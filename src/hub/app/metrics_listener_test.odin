@@ -69,6 +69,10 @@ test_metrics_respond_routes :: proc(t: ^testing.T) {
 	testing.expect_value(t, ct, metrics.CONTENT_TYPE)
 	testing.expect(t, strings.contains(body, "heimdall_hub_build_info{version=\""), "build info present")
 	testing.expect(t, strings.contains(body, "# TYPE heimdall_http_in_flight gauge\nheimdall_http_in_flight "), "http family registered")
+	// EV2: a stuck event-inbox reconcile is visible by stage, from zero.
+	testing.expect(t, strings.contains(body, "# TYPE heimdall_eventinbox_reconcile_failures_total counter\n"), "event-inbox failures family registered")
+	testing.expect(t, strings.contains(body, "heimdall_eventinbox_reconcile_failures_total{stage=\"consumer\"} "), "consumer stage pre-created")
+	testing.expect(t, strings.contains(body, "heimdall_eventinbox_reconcile_last_success_timestamp_seconds "), "event-inbox last success gauge registered")
 	if owned do delete(body)
 	status, _, body, owned = metrics_respond(reg, "GET", "/healthz")
 	testing.expect_value(t, status, 200)
