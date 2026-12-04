@@ -889,6 +889,8 @@ MIGRATION_309_WORK_DELIVERY_INVENTORY :: #load("migrations/309_work_delivery_inv
 MIGRATION_310_WORK_DELIVERY_LEASE :: #load("migrations/310_work_delivery_lease.sql", string)
 MIGRATION_311_WORK_DELIVERY_ACTIONS :: #load("migrations/311_work_delivery_actions.sql", string)
 
+MIGRATION_312_EXTENSION_VERSION_SYNC :: #load("migrations/312_extension_version_sync_0_5_119.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1252,6 +1254,7 @@ migration_order :: [?]string {
 	"309_work_delivery_inventory.sql",
 	"310_work_delivery_lease.sql",
 	"311_work_delivery_actions.sql",
+	"312_extension_version_sync_0_5_119.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1882,6 +1885,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "312_extension_version_sync_0_5_119.sql" do return strings.clone(MIGRATION_312_EXTENSION_VERSION_SYNC)
 	if name == "307_extension_version_sync_0_5_118.sql" do return strings.clone(MIGRATION_307_EXTENSION_VERSION_SYNC)
 	if name == "306_task_keys.sql" do return strings.clone(MIGRATION_306_TASK_KEYS)
 	if name == "308_work_delivery.sql" do return strings.clone(MIGRATION_308_WORK_DELIVERY)
