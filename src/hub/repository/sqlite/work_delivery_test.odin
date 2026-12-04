@@ -1323,3 +1323,89 @@ test_wd_CX_H10_integration_notice_keys_stay_one_indexed_statement_at_two_scales 
 		}
 	}
 }
+
+@(test)
+test_wd_details_saved_peer_scope_index_and_statement_count :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer close(&f.conn)
+	if !wd_fixture(t,&f) do return
+	r := wd_work()
+	wd_apply_ok(t,&f,wd_sample({r}))
+	f.bridge.bridge_id="bridge_b"
+	other := wd_sample({r})
+	other.directory_id="dir_b"
+	wd_apply_ok(t,&f,other)
+	same, err := wd_directory_details(&f.conn,"alice","chain_a","dir_a","bridge_a",r.task_id)
+	if !testing.expectf(t,err.code==.None && len(same.refs)==1,"%v, refs: %v",err,same.refs) do return
+	if peer, ok := same.refs[0].cross_copy.?; testing.expect(t,ok) {
+		testing.expect_value(t,peer.state,"same")
+		testing.expect_value(t,len(peer.other_clone_ids),0)
+	}
+	r.head_sha=WD_HEAD_B
+	other.rows={r}
+	wd_apply_ok(t,&f,other)
+	remote, err2 := wd_directory_details(&f.conn,"alice","chain_a","dir_b","bridge_b",r.task_id)
+	if !testing.expect(t,err2.code==.None && len(remote.refs)==1) do return
+	for scale in ([]int{10,1000}) {
+		testing.expect(t,exec(&f.conn,fmt.tprintf(`
+		  WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<%d)
+		  INSERT OR IGNORE INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
+		  SELECT 'noise_'||x,'chain_a','alice','noise','','' FROM n
+		`,scale)))
+		testing.expect(t,exec(&f.conn,`
+		  INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
+		  SELECT t.task_id,c.clone_id,'dir_b','ticket/first','','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',2,0,0,0
+		  FROM tasks t JOIN vcs_clones c ON c.bridge_id='bridge_b' WHERE t.task_id LIKE 'noise_%'
+		`))
+		info: WD_Trace
+		wd_trace(f.conn.db,1,wd_test_trace,&info)
+		got, read_err := wd_directory_details(&f.conn,"alice","chain_a","dir_a","bridge_a",r.task_id)
+		wd_trace(f.conn.db,0,nil,nil)
+		testing.expect_value(t,info.count,1)
+		if !testing.expect(t,read_err.code==.None && len(got.refs)==1) do return
+		if peer, ok := got.refs[0].cross_copy.?; testing.expect(t,ok) {
+			testing.expect_value(t,peer.state,"different")
+			if testing.expect_value(t,len(peer.other_clone_ids),1) do testing.expect_value(t,peer.other_clone_ids[0],remote.clone_id)
+		}
+	}
+	wd_explain(t,&f,WD_DIRECTORY_DETAILS_QUERY,"SEARCH p USING INDEX idx_work_refs_task_branch_peer (task_id=? AND branch=?)")
+	for args in ([3][4]string{{"bob","chain_a","dir_a","bridge_a"},{"alice","chain_a","dir_a","bridge_b"},{"alice","chain_a","dir_a","bridge_z"}}) {
+		_, denied := wd_directory_details(&f.conn,args[0],args[1],args[2],args[3],r.task_id)
+		testing.expect_value(t,denied.code,domain.Error_Code.Not_Found)
+	}
+	_, foreign_task := wd_directory_details(&f.conn,"alice","chain_a","dir_a","bridge_a","task_z")
+	testing.expect_value(t,foreign_task.code,domain.Error_Code.Not_Found)
+	testing.expect(t,exec(&f.conn,"UPDATE task_work_refs SET branch='ticket/other' WHERE directory_id='dir_b'"))
+	not_same_branch, branch_err := wd_directory_details(&f.conn,"alice","chain_a","dir_a","bridge_a",r.task_id)
+	if !testing.expect(t,branch_err.code==.None && len(not_same_branch.refs)==1) do return
+	_, branch_peer := not_same_branch.refs[0].cross_copy.?
+	testing.expect(t,!branch_peer)
+	testing.expect(t,exec(&f.conn,`
+	  INSERT INTO vcs_repos(owner_user_id,repo_key,provider) VALUES ('alice','https://example.org/unrelated','git');
+	  UPDATE vcs_clones SET repo_id=(SELECT repo_id FROM vcs_repos WHERE repo_key='https://example.org/unrelated') WHERE bridge_id='bridge_b';
+	  UPDATE task_work_refs SET branch='ticket/first' WHERE directory_id='dir_b' AND task_id='task_0000';
+	`))
+	not_same_repo, repo_err := wd_directory_details(&f.conn,"alice","chain_a","dir_a","bridge_a",r.task_id)
+	if !testing.expect(t,repo_err.code==.None && len(not_same_repo.refs)==1) do return
+	_, repo_peer := not_same_repo.refs[0].cross_copy.?
+	testing.expect(t,!repo_peer)
+
+	testing.expect(t,exec(&f.conn,`
+	  WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<55)
+	  INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
+	  SELECT 'task_0000',c.clone_id,'dir_a',printf('cap/%02d',n.x),'','',2,0,0,0
+	  FROM n JOIN vcs_clones c ON c.bridge_id='bridge_a'
+	`))
+	capped, capped_err := wd_directory_details(&f.conn,"alice","chain_a","dir_a","bridge_a",r.task_id)
+	if !testing.expect(t,capped_err.code==.None) do return
+	if testing.expect_value(t,len(capped.refs),50) {
+		testing.expect_value(t,capped.refs[0].branch,"cap/01")
+		testing.expect_value(t,capped.refs[49].branch,"cap/50")
+	}
+	// A path remap must not attach previous-clone refs to the new checkout.
+	testing.expect(t,exec(&f.conn,"UPDATE task_chain_directories SET path='/new' WHERE directory_id='dir_a'"))
+	moved, move_err := wd_directory_details(&f.conn,"alice","chain_a","dir_a","bridge_a",r.task_id)
+	testing.expect_value(t,move_err.code,domain.Error_Code.None)
+	testing.expect_value(t,moved.clone_id,"")
+	testing.expect_value(t,len(moved.refs),0)
+}

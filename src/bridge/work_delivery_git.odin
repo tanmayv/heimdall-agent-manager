@@ -12,6 +12,7 @@ WD_Git :: struct {
 	run: WD_Git_Run,
 	user: rawptr,
 	degraded, single_merge: bool,
+	call_count: ^int,
 }
 
 wd_git_process :: proc(_: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
@@ -77,6 +78,7 @@ wd_git_call :: proc(g: WD_Git, path: string, args: []string, timeout := 15*time.
 	argv := make([dynamic]string,0,len(args)+3,context.temp_allocator)
 	append(&argv,"git","-C",path)
 	append(&argv,..args)
+	if g.call_count!=nil do g.call_count^+=1
 	return g.run(g.user,argv[:],timeout,input)
 }
 

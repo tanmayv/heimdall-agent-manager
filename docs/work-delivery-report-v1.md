@@ -267,3 +267,87 @@ do not require the header and cannot carry directory-binding proof.
 
 Work-claim release history uses the released claim ID so distinct releases
 remain distinct at the same clock time.
+
+## Directory delivery details relay (v1.1 addition)
+
+`GET /api/v1/task-chains/{chain}/directories/{dir}/vcs/delivery-details`
+accepts exactly one selector, `task_id=<id>` or `orphans=1`. This is a
+Heavy, owner-checked directory VCS read. It uses the directory's registered
+bridge and path, not an alternate worktree. The standard API success envelope
+wraps the following `data`. Unknown fields must be ignored by clients.
+Compatible additions keep `v: 1`.
+
+For a task, an example with one saved ref is:
+
+```json
+{
+  "v": 1,
+  "status": "ok",
+  "unavailable_reason": null,
+  "as_of": "2026-12-03T20:00:00Z",
+  "refs": [{
+    "clone_id": "12",
+    "bridge_id": "brg_example",
+    "branch": "topic",
+    "head_sha": "a8cc96969cb16825398cf437afdb6327145b0477",
+    "ahead": 3,
+    "behind": 1,
+    "dirty_files": null,
+    "diffstat": {"files": 2, "insertions": 14, "deletions": 3, "truncated": false},
+    "landed_evidence": "none",
+    "cross_copy": {"state": "different", "other_clone_ids": ["19"]},
+    "as_of": "2026-12-03T20:00:00Z"
+  }]
+}
+```
+
+- Refs join saved work refs by decimal-string `clone_id` and exact `branch`,
+  with at most 50 refs. An individual uncached ref keeps its saved head and
+  report time, if known, with null diagnostic fields. Null is not zero.
+- Counts target the observed destination. Diffstat is the committed change
+  from merge base to head, capped at 200 files. In a truncated diffstat the
+  totals cover only those 200 files. Diffstat can be briefly null on older Git
+  until a follow-up background scan fills it. Failed Git invocations also leave
+  diffstat null and are retried by the background scanner. Files without numeric line counts still
+  count as files. Landed evidence is `ancestor`, `content`, `none` (checked
+  and not landed), or null (not checked).
+- `cross_copy` compares saved nonempty heads for the same task and exact branch
+  on other clones of the same remote-backed repo. It is null without a
+  comparable peer. `same` means all comparable heads match and the ID list is
+  empty. `different` lists differing clone IDs, capped at 50. Show **Copies
+  differ**, not **Copies diverged**. Unequal heads are not evidence of Git
+  ancestry or divergence.
+
+For orphans, `orphans` replaces `refs`. Up to 100 cached entries are returned:
+
+```json
+{
+  "v": 1,
+  "status": "ok",
+  "unavailable_reason": null,
+  "as_of": "2026-12-03T20:00:00Z",
+  "orphans": [{
+    "clone_id": "12",
+    "bridge_id": "brg_example",
+    "kind": "worktree",
+    "name": "topic",
+    "path": "/work/topic",
+    "head_sha": "a8cc96969cb16825398cf437afdb6327145b0477",
+    "ahead": 1,
+    "as_of": "2026-12-03T20:00:00Z"
+  }]
+}
+```
+
+`kind` is `branch` or `worktree`. `path` is null for branch-only entries.
+`ahead` can be null. `name` is the branch or, for a detached worktree, its
+basename. Entries that would exceed the bridge response byte cap are omitted.
+An empty inventory is `ok` with `orphans: []` only after a complete scan.
+A missing destination, unreadable ref or worktree inventory, or failed
+candidate comparison does not establish that there are no orphans.
+
+`status: "unavailable"` carries `bridge_offline`, `not_cached`, or
+`unsupported_vcs` in `unavailable_reason`. Overall `as_of` is null when no
+observation is available. A known offline bridge returns immediately and does
+not trigger Git, a bridge command, or a retry loop. Authorization failures
+still use the normal API error envelope. Details are not persisted at the Hub.

@@ -10,9 +10,10 @@ import domain "odin_test:hub/domain"
 WD_Fixture :: struct {
 	t: ^testing.T,
 	path, git: string,
-	calls, worktree_calls, refs_calls, fetch_calls, comparison_calls: int,
+	calls, worktree_calls, refs_calls, fetch_calls, comparison_calls, diffstat_calls: int,
 	last_refspecs: []string,
-	fail_fetch: bool,
+	fail_fetch, fail_diff_once: bool,
+	fail_compare_head, fail_inventory_command: string,
 }
 
 wd_fixture_open :: proc(f: ^WD_Fixture, t: ^testing.T) -> bool {
@@ -49,6 +50,13 @@ wd_fixture_env :: proc(f: ^WD_Fixture) -> []string {
 wd_fixture_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
 	f := (^WD_Fixture)(user)
 	f.calls+=1
+	if len(argv)>3 && argv[3]=="diff" && f.fail_diff_once {
+		f.fail_diff_once=false
+		f.diffstat_calls+=1
+		return "",-1 // the same status returned by the real runner on timeout
+	}
+	if len(argv)>3 && argv[3]==f.fail_inventory_command do return "",-1
+	if len(argv)>5 && argv[3]=="merge-base" && argv[5]==f.fail_compare_head do return "",-1
 	for arg in argv {
 		switch arg {
 		case "for-each-ref": f.refs_calls+=1
@@ -58,6 +66,7 @@ wd_fixture_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, inp
 			specs := make([dynamic]string,context.temp_allocator)
 			for value in argv do if strings.has_prefix(value,"+refs/heads/") do append(&specs,value)
 			f.last_refspecs=specs[:]
+		case "diff": f.diffstat_calls+=1
 		case "merge-base","merge-tree","cherry": f.comparison_calls+=1
 		case "rev-list":
 			for flag in argv do if flag=="--left-right" do f.comparison_calls+=1
@@ -275,7 +284,8 @@ test_wd_CX_B8_orphan_scan_two_inventory_calls_and_changed_pair_only :: proc(t: ^
 		testing.expect_value(t,f.worktree_calls,1)
 		testing.expect_value(t,f.refs_calls,1)
 		f.calls=0
-		orphans := wd_scan_orphans(g,cache,"dir",&repo,claimed)
+		orphans, complete := wd_scan_orphans(g,cache,"dir",&repo,claimed)
+		testing.expect(t,complete)
 		if testing.expect_value(t,len(orphans),1) do testing.expect_value(t,orphans[0].possible_task,"task_orphan")
 		testing.expect_value(t,f.calls,3 if pass==0 else 0)
 	}
@@ -534,9 +544,13 @@ test_wd_CX_B1_complete_cold_observation_four_git_calls :: proc(t: ^testing.T) {
 		testing.expect_value(t,row.cause,"diverged")
 		testing.expect_value(t,f.calls,4)
 		f.calls=0
-		again, _ := wd_scan_ref(g,cache,&repo,item,false,false)
+		again, warm := wd_scan_ref(g,cache,&repo,item,false,false)
 		testing.expect_value(t,again,row)
-		testing.expect_value(t,f.calls,0)
+		// The modes without a batched merge fill diffstat on a warm scan
+		// instead of exceeding the four-call cold classification budget.
+		testing.expect_value(t,f.calls,1 if mode<2 else 0)
+		_, stats_known := warm.diffstat.?
+		testing.expect(t,stats_known)
 	}
 }
 
@@ -824,11 +838,12 @@ test_wd_CX_B3_engine_startup_reopens_matching_disk_comparisons :: proc(t: ^testi
 		defer wd_engine_destroy(&e)
 		wd_cache_close(&e.cache)
 		e.cache=wd_cache_open(path)
-		f.comparison_calls=0
+		f.comparison_calls,f.diffstat_calls=0,0
 		wd_inventory_apply(&e,items[:],true)
 		wd_engine_tick(&e,1000,10_000)
 		testing.expect_value(t,e.dirs["d"].refs[WD_Key{"t","ticket"}].observation.bucket,"unpushed")
-		testing.expect_value(t,f.comparison_calls,0 if generation==1 else 3)
+		testing.expect_value(t,f.comparison_calls,0 if generation==1 else 2)
+		testing.expect_value(t,f.diffstat_calls,0 if generation==1 else 1)
 	}
 }
 
