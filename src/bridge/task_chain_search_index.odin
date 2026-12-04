@@ -5,6 +5,7 @@ import "core:c"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
+import vault "odin_test:lib/vault"
 
 // Task-chain search plaintext is deliberately confined to this in-memory SQLite
 // database. The Hub remains a ciphertext source and relay; closing this handle on
@@ -45,6 +46,16 @@ foreign task_chain_search_sqlite {
 }
 
 Task_Chain_Search_Document :: struct {
+	kind: string, // empty is the legacy task-chain document
+	id: string,
+	attempt_no: int,
+	part: int, // zero except for individual handoff decisions/dead ends
+	owner_user_id: string,
+	task_id: string,
+	agent_id: string,
+	agent_ids_json: string,
+	created_at: string,
+	project_ids_json: string,
 	chain_id: string,
 	project_id: string,
 	status: string,
@@ -55,6 +66,9 @@ Task_Chain_Search_Document :: struct {
 }
 
 Task_Chain_Search_Hit :: struct {
+	kind: string,
+	id: string,
+	task_id: string,
 	chain_id: string,
 	project_id: string,
 	status: string,
@@ -74,6 +88,8 @@ Task_Chain_Search_Change :: struct {
 Task_Chain_Search_Index :: struct {
 	db: Task_Chain_Search_SQLite,
 	indexed_revision: i64,
+	recall_revision: i64,
+	recall_ready: bool,
 }
 
 Task_Chain_Search_State :: struct {
@@ -90,22 +106,34 @@ TASK_CHAIN_SEARCH_SCHEMA :: `
 PRAGMA journal_mode=MEMORY;
 PRAGMA synchronous=OFF;
 PRAGMA temp_store=MEMORY;
+PRAGMA secure_delete=ON;
 CREATE TABLE task_chain_search_docs (
   rowid INTEGER PRIMARY KEY,
-  chain_id TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL,
+  id TEXT NOT NULL,
+  attempt_no INTEGER NOT NULL,
+  part INTEGER NOT NULL,
+  owner_user_id TEXT NOT NULL,
+  chain_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  agent_ids_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  project_ids_json TEXT NOT NULL,
   project_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
   source_revision INTEGER NOT NULL,
   updated_at TEXT NOT NULL,
   title TEXT NOT NULL,
-  description TEXT NOT NULL
+  description TEXT NOT NULL,
+  UNIQUE(kind, id, attempt_no, part)
 );
 CREATE VIRTUAL TABLE task_chain_search_fts USING fts5(
   title,
   description,
   content='task_chain_search_docs',
   content_rowid='rowid',
-  tokenize='unicode61'
+  tokenize='porter unicode61'
 );
 CREATE TRIGGER task_chain_search_docs_ai AFTER INSERT ON task_chain_search_docs BEGIN
   INSERT INTO task_chain_search_fts(rowid, title, description)
@@ -158,7 +186,7 @@ task_chain_search_index_close :: proc(index: ^Task_Chain_Search_Index) {
 }
 
 task_chain_search_bind_text :: proc(stmt: Task_Chain_Search_Stmt, index: int, value: string) -> bool {
-	c_value := strings.clone_to_cstring(value, context.temp_allocator)
+	c_value := cstring(raw_data(value)) if value != "" else cstring("")
 	return sqlite3_bind_text(stmt, c.int(index), c_value, c.int(len(value)), TASK_CHAIN_SEARCH_SQLITE_TRANSIENT) == TASK_CHAIN_SEARCH_SQLITE_OK
 }
 
@@ -172,50 +200,64 @@ task_chain_search_column_text :: proc(stmt: Task_Chain_Search_Stmt, column: int)
 }
 
 task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document: Task_Chain_Search_Document) -> bool {
-	if index == nil || index.db == nil || strings.trim_space(document.chain_id) == "" do return false
-	query := `INSERT INTO task_chain_search_docs
-    (chain_id, project_id, status, source_revision, updated_at, title, description)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(chain_id) DO UPDATE SET
-      project_id=excluded.project_id,
-      status=excluded.status,
-      source_revision=excluded.source_revision,
-      updated_at=excluded.updated_at,
-      title=excluded.title,
-      description=excluded.description
+	kind := document.kind if document.kind != "" else "task-chain"
+	id := document.id if document.id != "" else document.chain_id
+	if index == nil || index.db == nil || id == "" ||
+	   strings.contains(document.title, vault.VAULT_V2_PREFIX) ||
+	   strings.contains(document.description, vault.VAULT_V2_PREFIX) {
+		return false
+	}
+	query: cstring = `INSERT INTO task_chain_search_docs
+    (kind, id, attempt_no, part, owner_user_id, chain_id, task_id, agent_id, agent_ids_json, created_at,
+     project_ids_json, project_id, status, source_revision, updated_at, title, description)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(kind, id, attempt_no, part) DO UPDATE SET
+      owner_user_id=excluded.owner_user_id, chain_id=excluded.chain_id, task_id=excluded.task_id,
+      agent_id=excluded.agent_id, agent_ids_json=excluded.agent_ids_json, created_at=excluded.created_at, project_ids_json=excluded.project_ids_json,
+      project_id=excluded.project_id, status=excluded.status, source_revision=excluded.source_revision,
+      updated_at=excluded.updated_at, title=excluded.title, description=excluded.description
     WHERE excluded.source_revision >= task_chain_search_docs.source_revision;`
 	stmt: Task_Chain_Search_Stmt
-	c_query := strings.clone_to_cstring(query, context.temp_allocator)
-	if sqlite3_prepare_v2(index.db, c_query, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return false
+	if sqlite3_prepare_v2(index.db, query, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return false
 	defer sqlite3_finalize(stmt)
-	if !task_chain_search_bind_text(stmt, 1, document.chain_id) ||
-	   !task_chain_search_bind_text(stmt, 2, document.project_id) ||
-	   !task_chain_search_bind_text(stmt, 3, document.status) ||
-	   !task_chain_search_bind_text(stmt, 4, fmt.tprintf("%d", document.source_revision)) ||
-	   !task_chain_search_bind_text(stmt, 5, document.updated_at) ||
-	   !task_chain_search_bind_text(stmt, 6, document.title) ||
-	   !task_chain_search_bind_text(stmt, 7, document.description) {
+	if !task_chain_search_bind_text(stmt, 1, kind) ||
+	   !task_chain_search_bind_text(stmt, 2, id) ||
+	   sqlite3_bind_int64(stmt, 3, i64(document.attempt_no)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int64(stmt, 4, i64(document.part)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   !task_chain_search_bind_text(stmt, 5, document.owner_user_id) ||
+	   !task_chain_search_bind_text(stmt, 6, document.chain_id) ||
+	   !task_chain_search_bind_text(stmt, 7, document.task_id) ||
+	   !task_chain_search_bind_text(stmt, 8, document.agent_id) ||
+	   !task_chain_search_bind_text(stmt, 9, document.agent_ids_json if document.agent_ids_json != "" else "[]") ||
+	   !task_chain_search_bind_text(stmt, 10, document.created_at) ||
+	   !task_chain_search_bind_text(stmt, 11, document.project_ids_json if document.project_ids_json != "" else "[]") ||
+	   !task_chain_search_bind_text(stmt, 12, document.project_id) ||
+	   !task_chain_search_bind_text(stmt, 13, document.status) ||
+	   sqlite3_bind_int64(stmt, 14, document.source_revision) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   !task_chain_search_bind_text(stmt, 15, document.updated_at) ||
+	   !task_chain_search_bind_text(stmt, 16, document.title) ||
+	   !task_chain_search_bind_text(stmt, 17, document.description) {
 		return false
 	}
-	if sqlite3_step(stmt) != TASK_CHAIN_SEARCH_SQLITE_DONE do return false
-	if document.source_revision > index.indexed_revision do index.indexed_revision = document.source_revision
-	return true
+	return sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_DONE
 }
 
-task_chain_search_index_delete :: proc(index: ^Task_Chain_Search_Index, chain_id: string, source_revision: i64) -> bool {
-	if index == nil || index.db == nil || strings.trim_space(chain_id) == "" do return false
-	query := "DELETE FROM task_chain_search_docs WHERE chain_id = ? AND source_revision <= ?;"
+task_chain_search_index_delete :: proc(index: ^Task_Chain_Search_Index, id: string, source_revision: i64, kind := "task-chain", attempt_no := 0) -> bool {
+	if index == nil || index.db == nil || id == "" do return false
+	query: cstring = `DELETE FROM task_chain_search_docs
+    WHERE id = ? AND source_revision <= ? AND attempt_no = ?
+      AND (kind = ? OR (? = 'handoff' AND kind IN ('decision', 'dead_end')));`
 	stmt: Task_Chain_Search_Stmt
-	c_query := strings.clone_to_cstring(query, context.temp_allocator)
-	if sqlite3_prepare_v2(index.db, c_query, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return false
+	if sqlite3_prepare_v2(index.db, query, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return false
 	defer sqlite3_finalize(stmt)
-	if !task_chain_search_bind_text(stmt, 1, chain_id) ||
-	   !task_chain_search_bind_text(stmt, 2, fmt.tprintf("%d", source_revision)) {
+	if !task_chain_search_bind_text(stmt, 1, id) ||
+	   sqlite3_bind_int64(stmt, 2, source_revision) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int64(stmt, 3, i64(attempt_no)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   !task_chain_search_bind_text(stmt, 4, kind) ||
+	   !task_chain_search_bind_text(stmt, 5, kind) {
 		return false
 	}
-	if sqlite3_step(stmt) != TASK_CHAIN_SEARCH_SQLITE_DONE do return false
-	if source_revision > index.indexed_revision do index.indexed_revision = source_revision
-	return true
+	return sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_DONE
 }
 
 // Treat user text as literal prefix terms, not as FTS syntax. This both avoids
@@ -230,7 +272,8 @@ task_chain_search_match_query :: proc(query: string) -> string {
 	for part in parts {
 		term := strings.trim_space(part)
 		if term == "" do continue
-		if written > 0 do strings.write_string(&b, " AND ")
+		if written >= 64 do break
+		if written > 0 do strings.write_string(&b, " OR ")
 		strings.write_byte(&b, '"')
 		for ch in term {
 			if ch == '"' do strings.write_byte(&b, '"')
@@ -243,38 +286,70 @@ task_chain_search_match_query :: proc(query: string) -> string {
 	return strings.clone(strings.to_string(b))
 }
 
+Task_Chain_Search_Filter :: struct {
+	kinds, owner, projects, chains, tasks: string, // exact CSV lists (IDs do not contain commas)
+	not_projects, not_chains, not_tasks, exclude, status, id: string,
+	chains_only: bool,
+	offset: int,
+}
+
 task_chain_search_index_query :: proc(index: ^Task_Chain_Search_Index, query, project_id, status: string, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
-	out := make([dynamic]Task_Chain_Search_Hit, runtime.default_allocator())
-	if index == nil || index.db == nil do return out[:], false
+	return task_chain_search_index_query_filtered(index, query, {kinds = "task-chain", projects = project_id, status = status}, clamp(limit if limit > 0 else 20, 1, 50))
+}
+
+task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
+	if index == nil || index.db == nil || strings.contains(query, vault.VAULT_V2_PREFIX) do return nil, false
 	match_query := task_chain_search_match_query(query)
 	defer delete(match_query)
-	if match_query == "" do return out[:], true
-	bounded_limit := limit
-	if bounded_limit <= 0 do bounded_limit = 20
-	if bounded_limit > 50 do bounded_limit = 50
-	sql := `SELECT d.chain_id, d.project_id, d.status, d.updated_at, d.title,
+	if match_query == "" do return nil, true
+	sql: cstring = `SELECT d.chain_id, d.project_id, d.status, d.updated_at, d.title,
       snippet(task_chain_search_fts, 1, '[', ']', '…', 12),
-      -bm25(task_chain_search_fts, 10.0, 1.0)
+      -bm25(task_chain_search_fts, 6.0, 1.0), d.kind,
+      CASE WHEN d.kind IN ('decision','dead_end','handoff') AND d.attempt_no <> 0
+        THEN d.id || ':' || d.attempt_no || ':' || d.kind || ':' || d.part ELSE d.id END,
+      d.task_id
     FROM task_chain_search_fts
     JOIN task_chain_search_docs d ON d.rowid = task_chain_search_fts.rowid
-    WHERE task_chain_search_fts MATCH ?
-      AND (? = '' OR d.project_id = ?)
-      AND (? = '' OR d.status = ?)
-    ORDER BY bm25(task_chain_search_fts, 10.0, 1.0), d.updated_at DESC, d.chain_id ASC
-    LIMIT ?;`
+    LEFT JOIN task_chain_search_docs chain ON chain.kind = 'task-chain' AND chain.id = d.chain_id
+    WHERE task_chain_search_fts MATCH ?1
+      AND (?2 = '' OR instr(',' || ?2 || ',', ',' || d.kind || ',') > 0)
+      AND (?3 = '' OR d.owner_user_id = ?3 OR (d.kind = 'task-chain' AND d.owner_user_id = ''))
+      AND (?4 = '' OR instr(',' || ?4 || ',', ',' || coalesce(nullif(chain.project_id,''),d.project_id) || ',') > 0
+        OR EXISTS (SELECT 1 FROM json_each(d.project_ids_json) WHERE instr(',' || ?4 || ',', ',' || value || ',') > 0))
+      AND (?5 = '' OR instr(',' || ?5 || ',', ',' || d.chain_id || ',') > 0)
+      AND (?6 = '' OR instr(',' || ?6 || ',', ',' || d.task_id || ',') > 0)
+      AND (?7 = '' OR (instr(',' || ?7 || ',', ',' || coalesce(nullif(chain.project_id,''),d.project_id) || ',') = 0
+        AND NOT EXISTS (SELECT 1 FROM json_each(d.project_ids_json) WHERE instr(',' || ?7 || ',', ',' || value || ',') > 0)))
+      AND (?8 = '' OR instr(',' || ?8 || ',', ',' || d.chain_id || ',') = 0)
+      AND (?9 = '' OR instr(',' || ?9 || ',', ',' || d.task_id || ',') = 0)
+      AND (?10 = '' OR instr(lower(d.title || ' ' || d.description),lower(?10)) = 0)
+      AND (?11 = '' OR d.status = ?11)
+      AND (?14 = '' OR d.id = ?14)
+      AND (?15 = 0 OR d.kind = 'task-chain')
+    ORDER BY bm25(task_chain_search_fts, 6.0, 1.0), d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
+    LIMIT ?12 OFFSET ?13;`
 	stmt: Task_Chain_Search_Stmt
-	c_sql := strings.clone_to_cstring(sql, context.temp_allocator)
-	if sqlite3_prepare_v2(index.db, c_sql, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return out[:], false
+	if sqlite3_prepare_v2(index.db, sql, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return nil, false
 	defer sqlite3_finalize(stmt)
-	if !task_chain_search_bind_text(stmt, 1, match_query) ||
-	   !task_chain_search_bind_text(stmt, 2, project_id) ||
-	   !task_chain_search_bind_text(stmt, 3, project_id) ||
-	   !task_chain_search_bind_text(stmt, 4, status) ||
-	   !task_chain_search_bind_text(stmt, 5, status) ||
-	   sqlite3_bind_int(stmt, 6, c.int(bounded_limit)) != TASK_CHAIN_SEARCH_SQLITE_OK {
-		return out[:], false
+	for value, i in ([?]string{match_query, filter.kinds, filter.owner, filter.projects, filter.chains, filter.tasks,
+		filter.not_projects, filter.not_chains, filter.not_tasks, filter.exclude, filter.status}) {
+		if !task_chain_search_bind_text(stmt, i + 1, value) do return nil, false
 	}
-	for sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_ROW {
+	if sqlite3_bind_int64(stmt, 12, i64(limit)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int64(stmt, 13, i64(filter.offset)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   !task_chain_search_bind_text(stmt, 14, filter.id) ||
+	   sqlite3_bind_int(stmt, 15, c.int(1 if filter.chains_only else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
+		return nil, false
+	}
+
+	out := make([dynamic]Task_Chain_Search_Hit, runtime.default_allocator())
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == TASK_CHAIN_SEARCH_SQLITE_DONE do return out[:], true
+		if rc != TASK_CHAIN_SEARCH_SQLITE_ROW {
+			task_chain_search_hits_destroy(out[:])
+			return nil, false
+		}
 		append(&out, Task_Chain_Search_Hit{
 			chain_id = task_chain_search_column_text(stmt, 0),
 			project_id = task_chain_search_column_text(stmt, 1),
@@ -283,13 +358,18 @@ task_chain_search_index_query :: proc(index: ^Task_Chain_Search_Index, query, pr
 			title = task_chain_search_column_text(stmt, 4),
 			description_snippet = task_chain_search_column_text(stmt, 5),
 			score = f64(sqlite3_column_double(stmt, 6)),
+			kind = task_chain_search_column_text(stmt, 7),
+			id = task_chain_search_column_text(stmt, 8),
+			task_id = task_chain_search_column_text(stmt, 9),
 		})
 	}
-	return out[:], true
 }
 
 task_chain_search_hits_destroy :: proc(hits: []Task_Chain_Search_Hit) {
 	for hit in hits {
+		delete(hit.kind, runtime.default_allocator())
+		delete(hit.id, runtime.default_allocator())
+		delete(hit.task_id, runtime.default_allocator())
 		delete(hit.chain_id, runtime.default_allocator())
 		delete(hit.project_id, runtime.default_allocator())
 		delete(hit.status, runtime.default_allocator())
@@ -300,39 +380,31 @@ task_chain_search_hits_destroy :: proc(hits: []Task_Chain_Search_Hit) {
 	delete(hits, runtime.default_allocator())
 }
 
-// Rebuild off to the side and swap only after every document is indexed. A failed
-// refresh therefore cannot destroy the last valid searchable snapshot.
+// Rebuild only the chain documents. The recall feed has its own cursor and
+// may already be ready even if the initial chain fetch failed.
 bridge_task_chain_search_rebuild :: proc(documents: []Task_Chain_Search_Document, revision: i64, expected_generation: i64 = -1) -> bool {
-	next, ok := task_chain_search_index_open()
-	if !ok do return false
-	if !task_chain_search_exec(&next, "BEGIN IMMEDIATE;") {
-		task_chain_search_index_close(&next)
-		return false
+	state := &bridge_task_chain_search_state
+	sync.rw_mutex_lock(&state.mutex)
+	defer sync.rw_mutex_unlock(&state.mutex)
+	if expected_generation >= 0 && state.vault_generation != expected_generation do return false
+	if state.index.db == nil {
+		index, ok := task_chain_search_index_open()
+		if !ok do return false
+		state.index = index
 	}
+	index := &state.index
+	if !task_chain_search_exec(index, "BEGIN IMMEDIATE;") do return false
+	committed := false
+	defer if !committed do _ = task_chain_search_exec(index, "ROLLBACK;")
+	if !task_chain_search_exec(index, "DELETE FROM task_chain_search_docs WHERE kind = 'task-chain';") do return false
 	for document in documents {
-		if !task_chain_search_index_upsert(&next, document) {
-			_ = task_chain_search_exec(&next, "ROLLBACK;")
-			task_chain_search_index_close(&next)
-			return false
-		}
+		if !task_chain_search_index_upsert(index, document) do return false
 	}
-	if !task_chain_search_exec(&next, "COMMIT;") {
-		task_chain_search_index_close(&next)
-		return false
-	}
-	next.indexed_revision = revision
-	sync.rw_mutex_lock(&bridge_task_chain_search_state.mutex)
-	if expected_generation >= 0 && bridge_task_chain_search_state.vault_generation != expected_generation {
-		sync.rw_mutex_unlock(&bridge_task_chain_search_state.mutex)
-		task_chain_search_index_close(&next)
-		return false
-	}
-	old := bridge_task_chain_search_state.index
-	bridge_task_chain_search_state.index = next
-	bridge_task_chain_search_state.ready = true
-	bridge_task_chain_search_state.stale = false
-	sync.rw_mutex_unlock(&bridge_task_chain_search_state.mutex)
-	task_chain_search_index_close(&old)
+	committed = task_chain_search_exec(index, "COMMIT;")
+	if !committed do return false
+	index.indexed_revision = revision
+	state.ready = true
+	state.stale = false
 	return true
 }
 
@@ -380,6 +452,7 @@ bridge_task_chain_search_apply_changes :: proc(documents: []Task_Chain_Search_Do
 		}
 	}
 	if !task_chain_search_exec(index, "COMMIT;") {
+		_ = task_chain_search_exec(index, "ROLLBACK;")
 		bridge_task_chain_search_state.stale = true
 		return false
 	}
@@ -407,6 +480,7 @@ bridge_task_chain_search_apply_ordered_changes :: proc(changes: []Task_Chain_Sea
 		}
 	}
 	if !task_chain_search_exec(index, "COMMIT;") {
+		_ = task_chain_search_exec(index, "ROLLBACK;")
 		bridge_task_chain_search_state.stale = true
 		return false
 	}

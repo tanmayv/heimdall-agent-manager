@@ -11,20 +11,24 @@ occurrence.
 
 | Retrieval path | Questions | Recall@5 | Recall@10 | MRR |
 |---|---:|---:|---:|---:|
-| Bridge chain index, embedded synthetic fixture | 25 | 0.120 | 0.120 | 0.120 |
+| Bridge chain-only baseline, embedded synthetic fixture | 25 | 0.120 | 0.120 | 0.120 |
+| Bridge lexical index, same synthetic fixture | 25 | 0.960 | 1.000 | 0.945 |
 | Live agent search, historical private fixture | 26 | 0.269 | 0.269 | 0.269 |
 
 The synthetic fixture covers chain, task, decision, dead end, memory, comment,
-compound, and natural-language questions. The current in-memory Bridge index
-indexes only chain titles and descriptions. It found all three chain answers at
-rank one and none of the other answers. The synthetic baseline test uses the
-same index code as the Bridge and needs no network, credentials, or running vault.
+compound, and natural-language questions. The lexical test uses the production
+SQLite FTS5 schema and ranker with the full synthetic corpus. It enforces a
+Recall@10 floor of 0.70. The query combines literal prefix terms with OR,
+stems them through FTS5's Porter tokenizer, and weights title more strongly
+than body in BM25. The stop-word and stemming discussion in Synap Core
+(`synap/cloud/shared/bm25.py` and `tokenizer.py` at `9eb5159`) informed the choice
+to give inflected words a chance to match without requiring every query term.
+The implementation uses SQLite's tokenizer and scorer.
 
-The historical real-chain measurement used both Hub search and the Bridge merge.
-It is recorded for context, not as an expected score for the offline runner.
-The old search command relays query text to the Hub. The new runner uses only
-the Bridge chain index, so compare new results on the same corpus and retrieval
-path. An improvement should be measured against the corresponding baseline.
+The historical private measurement included the Hub search relay and is not a
+lexical offline target. Neither the synthetic test nor the offline runner sends
+queries to the Hub. Live `agent.search` still relays the caller's query to the
+Hub to return its other search hits.
 
 ## Running the eval
 
@@ -32,14 +36,14 @@ From the checkout root in the dev shell:
 
 ```sh
 scripts/dev-odin.sh test src/lib/recall_eval
-scripts/dev-odin.sh test src/bridge -define:ODIN_TEST_NAMES=main.recall_eval_baseline_chain_index
+scripts/dev-odin.sh test src/bridge -define:ODIN_TEST_NAMES=main.recall_eval_lexical_synthetic_floor
 ```
 
 For real work, assemble a version 1 JSON fixture with documents and questions
 using the same schema as [the synthetic fixture](../src/lib/recall_eval/testdata/synthetic.json).
 Give every document a unique ID and a kind. For chain documents, include the
-title and use the body for the description. Include labeled child documents
-even though this baseline cannot return them. Give every question a unique ID,
+title and use the body for the description. Include labeled child documents (the standalone offline runner still reports
+the chain-only baseline). Give every question a unique ID,
 a category, a query, and one or more unique expected document IDs.
 
 Keep the private fixture encrypted outside the repository. Run the tool locally

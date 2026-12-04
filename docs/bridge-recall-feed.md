@@ -8,7 +8,7 @@ The key is `(kind, id, attempt_no)`. Kinds are `task`, `handoff`, `comment`, and
 
 Revisions are invalidations, not immutable versions of content. An `upsert` replaces the entire local document using the canonical row as of the page read. A `delete` removes it, including when a queued upsert no longer has a canonical row. Replaying a page is safe when applying revisions in order.
 
-- Tasks expose sealed title, goal, and acceptance items.
+- Tasks expose sealed title, description, goal, and acceptance items.
 - Handoffs expose sealed summary, decisions, and dead ends.
 - Comments expose sealed body. Memories expose sealed title, description, and body.
 
@@ -37,3 +37,22 @@ cited. Delivery alone does not disqualify a memory. Set the Bridge environment v
 `HEIMDALL_MEMORY_ARCHIVE_UNUSED_DAYS` to a whole number from 1 to 3650 to override the
 default. Accept a suggestion to archive the memory, or use Restore to undo the archive.
 Restoring a superseded memory does not reactivate it.
+
+
+## Bridge lexical consumer
+
+The Bridge stores the chain and recall feeds in one in-memory FTS5 database,
+with independent revisions. Owner, task/chain, project and agent scope,
+timestamps, and applicable state travel as metadata. The Bridge applies each
+recall page atomically. Each handoff produces a summary and individually
+searchable decisions and dead ends, all replaced together on update or delete.
+A replacement containing an envelope that cannot be opened clears that
+document's old matches and contributes no searchable text. Vault lock clears
+the database and both cursors, and rejects pages captured before the lock.
+
+`agent.search` includes local decrypted hits in the caller's scopes and honors
+task, chain and project filters. The `task` scope also includes handoffs,
+decisions and dead ends. Local hits are ordered by weighted BM25, recency and
+ID before the Hub stream, and overlapping IDs are returned once. Page cursors
+track both streams and must be restarted if the local index changes during
+paging. Only memory IDs on the returned page count as retrieved.

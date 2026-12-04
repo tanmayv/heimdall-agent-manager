@@ -1,27 +1,11 @@
 package main
 
 import "core:encoding/json"
+import "core:fmt"
+import "core:strings"
 import "core:testing"
-
-@(private = "file")
-agent_search_test_hits := [?]Task_Chain_Search_Hit{
-	{chain_id = "chain_secret", project_id = "proj", status = "completed", title = "Preview tunnel hardening", description_snippet = "harden the [tunnel]"},
-	{chain_id = "chain_plain", project_id = "proj", status = "active", title = "Plain chain"},
-}
-
-@(private = "file")
-agent_search_test_chain_ids :: proc(t: ^testing.T, body: string) -> [dynamic]string {
-	ids := make([dynamic]string, context.temp_allocator)
-	parsed, err := json.parse(transmute([]u8)body, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
-	testing.expect_value(t, err, json.Error.None)
-	groups := parsed.(json.Object)["data"].(json.Object)["groups"].(json.Array)
-	for group in groups {
-		obj := group.(json.Object)
-		if obj["type"].(json.String) != "task-chain" do continue
-		for hit in obj["hits"].(json.Array) do append(&ids, string(hit.(json.Object)["id"].(json.String)))
-	}
-	return ids
-}
+import contracts "odin_test:contracts"
+import vault "odin_test:lib/vault"
 
 @(test)
 agent_search_routes_to_local_merge :: proc(t: ^testing.T) {
@@ -30,71 +14,118 @@ agent_search_routes_to_local_merge :: proc(t: ^testing.T) {
 	testing.expect_value(t, route.local_op, "search")
 }
 
+agent_search_test_relay :: proc(path: []string, method, params: string, rec: Bridge_Local_Agent_Token_Record, timeout_ms: int) -> Bridge_Local_Relay_Result {
+	parsed, _ := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	cursor := parsed.(json.Object)["cursor"].(json.String) or_else ""
+	if cursor == "hub-next" {
+		return {status = 200, ok = true, body = strings.clone(`{"data":{"groups":[{"type":"agent","hits":[{"id":"b"}]}]},"page":{"has_more":false,"next_cursor":null}}`)}
+	}
+	if cursor != "" do return {status = 400, ok = true}
+	return {status = 200, ok = true, body = strings.clone(`{"data":{"groups":[{"type":"task","hits":[{"id":"task_1","label":"duplicate"}]},{"type":"agent","hits":[{"id":"a"}]}]},"page":{"has_more":true,"next_cursor":"hub-next"}}`)}
+}
+
+agent_search_test_request :: proc(t: ^testing.T, state: ^Task_Chain_Search_State, params: string) -> json.Object {
+	reply := bridge_agent_search_rpc_via("request", params, {instance_token = "synthetic"}, "owner", state, agent_search_test_relay)
+	defer delete(reply)
+	value, err := json.parse(transmute([]byte)reply, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	testing.expect_value(t, err, json.Error.None)
+	object := value.(json.Object) or_else nil
+	testing.expectf(t, bool(object["ok"].(json.Boolean) or_else false), "search RPC returned %s", reply)
+	return object
+}
+
+agent_search_test_group :: proc(result: json.Object, kind: string) -> json.Array {
+	body := result["data"].(json.Object) or_else nil
+	data := body["data"].(json.Object) or_else nil
+	groups := data["groups"].(json.Array) or_else nil
+	for item in groups {
+		group := item.(json.Object)
+		if (group["type"].(json.String) or_else "") == kind do return group["hits"].(json.Array) or_else nil
+	}
+	return nil
+}
+
+agent_search_test_next :: proc(result: json.Object) -> string {
+	body := result["data"].(json.Object) or_else nil
+	page := body["page"].(json.Object) or_else nil
+	return string(page["next_cursor"].(json.String) or_else "")
+}
+
+// Both cursor streams must advance without dropping filtered decrypted hits,
+// duplicating a Hub match, or exceeding the caller's global limit.
 @(test)
-agent_search_local_plan_only_for_unfiltered_first_page_chain_searches :: proc(t: ^testing.T) {
-	Case :: struct { params: string, merge: bool, project_id: string, limit: int }
-	cases := [?]Case{
-		{`{"query":"tunnel"}`, true, "", AGENT_SEARCH_DEFAULT_LOCAL_LIMIT},
-		{`{"query":"tunnel","scopes":"task,task-chain","limit":3}`, true, "", 3},
-		{`{"query":"tunnel","limit":500}`, true, "", TASK_CHAIN_SEARCH_RPC_MAX_LIMIT},
-		{`{"query":"tunnel","project_ids":"proj_1"}`, true, "proj_1", AGENT_SEARCH_DEFAULT_LOCAL_LIMIT},
-		{`{"query":"tunnel","scopes":"task,conversation"}`, false, "", 0},
-		{`{"query":"tunnel","cursor":"Y3Vyc29y"}`, false, "", 0},
-		{`{"query":"tunnel","exclude":"draft"}`, false, "", 0},
-		{`{"query":"tunnel","not_in_chain_ids":"chain_x"}`, false, "", 0},
-		{`{"query":"tunnel","project_ids":"proj_1,proj_2"}`, false, "", 0},
-		{`{"query":"t"}`, false, "", 0},
+agent_search_merges_encrypted_recall_and_hub_through_filtered_pages :: proc(t: ^testing.T) {
+	index, opened := task_chain_search_index_open()
+	if !testing.expect(t, opened) do return
+	state := Task_Chain_Search_State{index = index}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	sealed, ok := vault.seal_string("quasar", &kr)
+	if !testing.expect(t, ok) do return
+	defer delete(sealed)
+	other, other_ok := vault.seal_string("quasar blocked", &kr)
+	if !testing.expect(t, other_ok) do return
+	defer delete(other)
+	docs := []contracts.Recall_Feed_Document{
+		{revision = 1, operation = "upsert", kind = "task", id = "task_1", task_id = "task_1", chain_id = "chain_1", project_id = "p1", owner_user_id = "owner", title = sealed},
+		{revision = 2, operation = "upsert", kind = "comment", id = "comment_1", task_id = "task_1", chain_id = "chain_1", project_id = "p1", owner_user_id = "owner", body = sealed},
+		{revision = 3, operation = "upsert", kind = "handoff", id = "task_1", attempt_no = 3, task_id = "task_1", chain_id = "chain_1", project_id = "p1", owner_user_id = "owner", decisions = []string{sealed}, dead_ends = []string{sealed}},
+		{revision = 4, operation = "upsert", kind = "memory", id = "mem_1", project_ids = []string{"p2", "p1"}, owner_user_id = "owner", title = sealed},
+		{revision = 5, operation = "upsert", kind = "task", id = "task_wrong_chain", task_id = "task_wrong_chain", chain_id = "other", project_id = "p1", owner_user_id = "owner", title = other},
+		{revision = 6, operation = "upsert", kind = "comment", id = "comment_wrong_project", task_id = "task_1", chain_id = "chain_1", project_id = "other", owner_user_id = "owner", body = other},
 	}
-	for c in cases {
-		plan := bridge_agent_search_local_plan(c.params)
-		defer agent_search_local_plan_destroy(plan)
-		testing.expectf(t, plan.merge == c.merge, "%s: merge=%v want %v", c.params, plan.merge, c.merge)
-		if !c.merge do continue
-		testing.expect_value(t, plan.query, "tunnel")
-		testing.expect_value(t, plan.project_id, c.project_id)
-		testing.expect_value(t, plan.limit, c.limit)
+	if !testing.expect(t, recall_feed_apply_page(&state.index, {next_revision = 6, documents = docs}, "owner", &kr)) do return
+	base :: `"query":"quasar","scopes":["tasks","comment","memory","agent"],"limit":2,"project_ids":["p1","p3"],"chain_ids":"chain_1"`
+	result := agent_search_test_request(t, &state, strings.concatenate({"{", base, "}"}, context.temp_allocator))
+	token := agent_search_test_next(result)
+	first_token := token
+	queued := make(map[string]int, allocator = context.temp_allocator)
+	for page_no in 0..<4 {
+		count := 0
+		for kind in ([?]string{"task", "comment", "decision", "dead_end", "agent", "memory"}) {
+			for hit in agent_search_test_group(result, kind) {
+				obj := hit.(json.Object)
+				id := string(obj["id"].(json.String))
+				queued[id] += 1
+				count += 1
+				if kind != "agent" {
+					testing.expect_value(t, obj["source"].(json.String) or_else "", json.String("bridge"))
+					testing.expect(t, strings.contains(string(obj["preview"].(json.String) or_else ""), "quasar"))
+				}
+			}
+		}
+		testing.expect(t, count <= 2)
+		if token == "" do break
+		result = agent_search_test_request(t, &state, fmt.tprintf(`{{%s,"cursor":"%s"}}`, base, token))
+		token = agent_search_test_next(result)
 	}
+	testing.expect_value(t, len(queued), 6)
+	for id in ([?]string{"task_1", "comment_1", "task_1:3:decision:1", "task_1:3:dead_end:1", "a", "b"}) do testing.expect_value(t, queued[id], 1)
+	testing.expect_value(t, token, "")
+
+	// A project-only scope can find a memory with that project in its list.
+	memory_result := agent_search_test_request(t, &state, `{"query":"quasar","scopes":"memory","project_ids":"p1"}`)
+	memory := agent_search_test_group(memory_result, "memory")
+	if testing.expect_value(t, len(memory), 1) do testing.expect_value(t, memory[0].(json.Object)["id"].(json.String), json.String("mem_1"))
+
+	// A filter change cannot consume a cursor issued for another result set.
+	reply := bridge_agent_search_rpc_via("request",
+		fmt.tprintf(`{{"query":"quasar","limit":2,"cursor":"%s"}}`, first_token),
+		{instance_token = "synthetic"}, "owner", &state, agent_search_test_relay)
+	defer delete(reply)
+	testing.expect(t, strings.contains(reply, "validation_failed"))
+	state.vault_generation += 1
+	stale := bridge_agent_search_rpc_via("request", fmt.tprintf(`{{%s,"cursor":"%s"}}`, base, first_token),
+		{instance_token = "synthetic"}, "owner", &state, agent_search_test_relay)
+	defer delete(stale)
+	testing.expect(t, strings.contains(stale, "stale_search_cursor") && !strings.contains(stale, "quasar"))
 }
 
 @(test)
-agent_search_merge_prepends_local_hits_and_dedupes :: proc(t: ^testing.T) {
-	hub := `{"data":{"groups":[{"type":"task","hits":[{"id":"task_1","label":"T","parent":null}]},{"type":"task-chain","hits":[{"id":"chain_plain","label":"Plain chain","score":0.8,"parent":null}]}]},"page":{"limit":10,"next_cursor":"","has_more":false}}`
-	merged, ok := bridge_agent_search_merge(hub, agent_search_test_hits[:])
-	defer delete(merged)
-	testing.expect(t, ok)
-	ids := agent_search_test_chain_ids(t, merged)
-	testing.expect_value(t, len(ids), 2)
-	if len(ids) == 2 {
-		testing.expect_value(t, ids[0], "chain_secret")
-		testing.expect_value(t, ids[1], "chain_plain")
-	}
-	parsed, _ := json.parse(transmute([]u8)merged, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
-	root := parsed.(json.Object)
-	testing.expect_value(t, len(root["data"].(json.Object)["groups"].(json.Array)), 2)
-	testing.expect(t, root["page"] != nil, "page must survive the merge")
-	local := root["data"].(json.Object)["groups"].(json.Array)[1].(json.Object)["hits"].(json.Array)[0].(json.Object)
-	testing.expect_value(t, local["label"].(json.String), "Preview tunnel hardening")
-	testing.expect_value(t, local["route"].(json.String), "/chains/chain_secret")
-	testing.expect_value(t, local["source"].(json.String), "bridge")
-}
-
-@(test)
-agent_search_merge_creates_missing_chain_group :: proc(t: ^testing.T) {
-	merged, ok := bridge_agent_search_merge(`{"data":{"groups":[]},"page":{"has_more":false}}`, agent_search_test_hits[:1])
-	defer delete(merged)
-	testing.expect(t, ok)
-	ids := agent_search_test_chain_ids(t, merged)
-	testing.expect_value(t, len(ids), 1)
-	if len(ids) == 1 do testing.expect_value(t, ids[0], "chain_secret")
-}
-
-@(test)
-agent_search_merge_leaves_hub_body_alone_when_nothing_to_add :: proc(t: ^testing.T) {
-	already := `{"data":{"groups":[{"type":"task-chain","hits":[{"id":"chain_secret"}]}]}}`
-	_, ok := bridge_agent_search_merge(already, agent_search_test_hits[:1])
-	testing.expect(t, !ok, "every local hit was already present")
-	_, ok = bridge_agent_search_merge(`{"data":{"groups":[]}}`, nil)
-	testing.expect(t, !ok, "no local hits")
-	_, ok = bridge_agent_search_merge(`not json`, agent_search_test_hits[:])
-	testing.expect(t, !ok, "unexpected hub shape")
+agent_search_memory_usage_only_counts_returned_memory_ids :: proc(t: ^testing.T) {
+	body := `{"ok":true,"data":{"data":{"groups":[{"type":"task","hits":[{"id":"memory_not_a_memory"}]},{"type":"memory","hits":[{"id":"mem_returned","preview":"private text"}]}]}}}`
+	ids := agent_search_returned_memory_ids(body)
+	if testing.expect_value(t, len(ids), 1) do testing.expect_value(t, ids[0], "mem_returned")
+	testing.expect_value(t, len(agent_search_returned_memory_ids(`{"ok":false,"error":{}}`)), 0)
 }

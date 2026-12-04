@@ -21,12 +21,19 @@ SELECT p.revision, p.operation, p.kind, p.entity_id, p.attempt_no,
        COALESCE(t.chain_id, h.chain_id, c.chain_id),
        COALESCE(t.updated_at, h.written_at, c.updated_at, m.updated_at),
        COALESCE(t.title, m.title), t.brief_json, h.body_json, m.description,
-       COALESCE(c.body, m.body)
+       COALESCE(c.body, m.body), p.owner_user_id,
+       chain.work_project_id, m.project_ids,
+       COALESCE(author.agent_id, t.assignee_agent_id, parent.assignee_agent_id),
+       COALESCE(t.state, parent.state, m.status),
+       COALESCE(t.created_at, h.written_at, c.created_at, m.created_at), m.agent_ids, t.description
 FROM page p
 LEFT JOIN tasks t ON p.kind = 'task' AND t.task_id = p.entity_id AND t.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN task_attempt_facets h ON p.kind = 'handoff' AND h.kind = 'handoff' AND h.task_id = p.entity_id AND h.attempt_no = p.attempt_no AND h.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN task_comments c ON p.kind = 'comment' AND c.comment_id = p.entity_id AND c.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN memories m ON p.kind = 'memory' AND m.memory_id = p.entity_id AND m.owner_user_id = p.owner_user_id AND m.status = 'active' AND p.operation = 'upsert'
+LEFT JOIN tasks parent ON parent.task_id = COALESCE(h.task_id, c.task_id) AND parent.owner_user_id = p.owner_user_id
+LEFT JOIN agent_instances author ON author.agent_instance_id = c.author_agent_instance_id AND author.owner_user_id = p.owner_user_id
+LEFT JOIN task_chains chain ON chain.chain_id = COALESCE(t.chain_id, h.chain_id, c.chain_id) AND chain.owner_user_id = p.owner_user_id
 ORDER BY p.revision;
 `
 
@@ -75,6 +82,7 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 		id = clone(stmt, 3),
 		attempt_no = int(sqlite3_column_int64(stmt, 4)),
 		operation = "delete",
+		owner_user_id = clone(stmt, 14),
 	}
 	// An upsert whose canonical row is now missing is also a tombstone.
 	if column_text_unowned(stmt, 1) != "upsert" || column_text_unowned(stmt, 5) == "" do return doc
@@ -83,10 +91,17 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 	doc.task_id = clone(stmt, 6)
 	doc.chain_id = clone(stmt, 7)
 	doc.updated_at = clone(stmt, 8)
+	doc.project_id = clone(stmt, 15)
+	doc.project_ids = recall_feed_ids(column_text_unowned(stmt, 16))
+	doc.agent_ids = recall_feed_ids(column_text_unowned(stmt, 20))
+	doc.agent_id = clone(stmt, 17)
+	doc.state = clone(stmt, 18)
+	doc.created_at = clone(stmt, 19)
 	switch doc.kind {
 	case "task":
 		doc.title = recall_feed_envelope(column_text_unowned(stmt, 9))
 		brief := recall_feed_object(column_text_unowned(stmt, 10))
+		doc.description = recall_feed_envelope(column_text_unowned(stmt, 21))
 		doc.goal = recall_feed_string(brief, "goal")
 		doc.acceptance = recall_feed_array(brief, "acceptance")
 	case "handoff":
@@ -102,6 +117,14 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 		doc.body = recall_feed_envelope(column_text_unowned(stmt, 13))
 	}
 	return doc
+}
+
+@(private="file")
+recall_feed_ids :: proc(raw: string) -> []string {
+	ids: []string
+	if raw == "" do return nil
+	if json.unmarshal_string(raw, &ids, allocator = context.temp_allocator) != nil do return nil
+	return ids
 }
 
 @(private="file")

@@ -903,6 +903,8 @@ MIGRATION_319_BOOTSTRAP_MEMORY_BUDGET :: #load("migrations/319_bootstrap_memory_
 MIGRATION_321_MEMORY_LIFECYCLE :: #load("migrations/321_memory_lifecycle.sql", string)
 MIGRATION_320_RECALL_SEARCH_FEED :: #load("migrations/320_recall_search_feed.sql", string)
 
+MIGRATION_322_RECALL_FILTER_METADATA :: #load("migrations/322_recall_filter_metadata.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1276,6 +1278,7 @@ migration_order :: [?]string {
 	"319_bootstrap_memory_budget.sql",
 	"320_recall_search_feed.sql",
 	"321_memory_lifecycle.sql",
+	"322_recall_filter_metadata.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1921,6 +1924,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "322_recall_filter_metadata.sql" do return strings.clone(MIGRATION_322_RECALL_FILTER_METADATA)
 	if name == "321_memory_lifecycle.sql" do return strings.clone(MIGRATION_321_MEMORY_LIFECYCLE)
 	if name == "320_recall_search_feed.sql" do return strings.clone(MIGRATION_320_RECALL_SEARCH_FEED)
 	if name == "319_bootstrap_memory_budget.sql" do return strings.clone(MIGRATION_319_BOOTSTRAP_MEMORY_BUDGET)

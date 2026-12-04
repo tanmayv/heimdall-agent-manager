@@ -79,7 +79,7 @@ task_chain_search_rebuild_is_atomic_and_lock_drops_plaintext :: proc(t: ^testing
 task_chain_search_query_treats_fts_syntax_as_text :: proc(t: ^testing.T) {
 	query := task_chain_search_match_query(`release OR "private"`)
 	defer delete(query)
-	testing.expect_value(t, query, `"release"* AND "OR"* AND """private"""*`)
+	testing.expect_value(t, query, `"release"* OR "OR"* OR """private"""*`)
 }
 
 @(test)

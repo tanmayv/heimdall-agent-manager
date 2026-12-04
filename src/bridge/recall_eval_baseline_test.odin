@@ -24,6 +24,17 @@ recall_eval_baseline_chain_index :: proc(t: ^testing.T) {
 }
 
 @(test)
+recall_eval_lexical_synthetic_floor :: proc(t: ^testing.T) {
+	fixture, ok := recall_eval.fixture_parse(recall_eval.SYNTHETIC_FIXTURE, context.temp_allocator)
+	if !testing.expect(t, ok) do return
+	rep, scored := recall_eval_lexical(fixture)
+	if !testing.expect(t, scored) do return
+	defer recall_eval.report_destroy(rep)
+	log.info(recall_eval.report_markdown(rep, "Bridge lexical index (synthetic fixture)", context.temp_allocator))
+	testing.expectf(t, rep.recall_at_10 >= 0.70, "Recall@10 %.3f is below 0.70", rep.recall_at_10)
+}
+
+@(test)
 recall_eval_baseline_refuses_envelopes_in_documents_and_queries :: proc(t: ^testing.T) {
 	docs := []recall_eval.Doc{{id = "chain", kind = "chain", title = "launch checklist"}}
 	questions := []recall_eval.Question{{

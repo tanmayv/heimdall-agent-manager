@@ -212,10 +212,14 @@ bridge_task_chain_search_refresh_once :: proc() {
 		sync.mutex_unlock(&bridge_task_chain_search_refresh_mutex)
 	}
 
+	// Take the snapshot under the vault-lock gate, but never hold it over I/O.
+	sync.mutex_lock(&bridge_embedding_vault_gate.mu)
+	vault_generation := bridge_task_chain_search_generation()
 	kr, key_ok := bridge_read_vault_keyring()
+	sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 	defer vault.keyring_wipe(&kr)
 	if !key_ok do return
-	vault_generation := bridge_task_chain_search_generation()
+	defer bridge_recall_feed_refresh(&kr, vault_generation)
 
 	ready, _, indexed_revision := bridge_task_chain_search_status()
 	after_revision := indexed_revision if ready else 0

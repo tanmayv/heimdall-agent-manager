@@ -177,3 +177,47 @@ test_recall_feed_migration_backfills_existing_rows_once :: proc(t: ^testing.T) {
 		for id in ([]string{"task/task_existing", "handoff/task_existing", "comment/comment_existing", "memory/memory_existing"}) do testing.expect(t, seen[id])
 	}
 }
+
+@(test)
+test_recall_feed_refreshes_metadata_without_resealing :: proc(t: ^testing.T) {
+	conn, ok := tmpl_clone_migrated(t)
+	if !ok do return
+	defer close(&conn)
+	impl: Taskchain_Repo_SQLite
+	repo := new_taskchain_repository(&impl, &conn)
+	token := recall_fixture_envelope("sealed content")
+	for sql in ([]string{
+		`INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at)
+		  VALUES('chain_a','recall_a','legacy','1','1');`,
+		`UPDATE task_chains SET work_project_id='project_old' WHERE chain_id='chain_a';`,
+		fmt.tprintf(`INSERT INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
+		  VALUES('task_a','chain_a','recall_a','%s','1','1');`, token),
+		fmt.tprintf(`INSERT INTO memories(memory_id,owner_user_id,status,title,body,created_at,updated_at)
+		  VALUES('memory_a','recall_a','active','%s','%s','1','1');`, token, token),
+	}) {
+		if !testing.expect(t, exec(&conn, sql)) do return
+	}
+	initial, err := iface.taskchain_recall_feed_page(&repo, "recall_a", 0, 10)
+	if !testing.expect(t, err.code == .None && len(initial.documents) == 2) do return
+	testing.expect_value(t, initial.documents[0].project_id, "project_old")
+	for sql in ([]string{
+		`UPDATE task_chains SET work_project_id='project_new' WHERE chain_id='chain_a';`,
+		`UPDATE tasks SET state='done', updated_at='2' WHERE task_id='task_a';`,
+		`UPDATE memories SET project_ids='["one","two"]', agent_ids='["agt_1"]' WHERE memory_id='memory_a';`,
+	}) {
+		if !testing.expect(t, exec(&conn, sql)) do return
+	}
+	delta, delta_err := iface.taskchain_recall_feed_page(&repo, "recall_a", initial.next_revision, 10)
+	if !testing.expect(t, delta_err.code == .None && len(delta.documents) == 3) do return
+	task, memory := delta.documents[1], delta.documents[2]
+	testing.expect_value(t, task.title, token)
+	testing.expect_value(t, task.project_id, "project_new")
+	testing.expect_value(t, task.state, "done")
+	testing.expect_value(t, task.updated_at, "2")
+	testing.expect_value(t, task.created_at, "1")
+	testing.expect_value(t, task.owner_user_id, "recall_a")
+	if testing.expect_value(t, len(memory.agent_ids), 1) do testing.expect_value(t, memory.agent_ids[0], "agt_1")
+	if testing.expect_value(t, len(memory.project_ids), 2) {
+		testing.expect_value(t, memory.project_ids[1], "two")
+	}
+}
