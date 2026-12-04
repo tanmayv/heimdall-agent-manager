@@ -43,7 +43,7 @@ Content_Conversation_By_Instance_Proc :: proc(ctx: rawptr, owner_user_id: domain
 Content_Repository :: struct {
 	list_topics: proc(ctx: rawptr, owner: domain.User_ID, project, role, after: string, agent: bool) -> (contracts.Topic_Page, domain.Domain_Error),
 	get_topic: proc(ctx: rawptr, owner: domain.User_ID, id: string) -> (contracts.Topic_Sealed, domain.Domain_Error),
-	create_topic: proc(ctx: rawptr, owner: domain.User_ID, topic: contracts.Topic_Sealed, scope_count: int) -> domain.Domain_Error,
+	create_topic: proc(ctx: rawptr, owner: domain.User_ID, topic: contracts.Topic_Sealed, key_tag: string) -> domain.Domain_Error,
 	update_topic: proc(ctx: rawptr, owner: domain.User_ID, topic: contracts.Topic_Sealed) -> domain.Domain_Error,
 
 	set_message_artifacts: proc(ctx: rawptr, owner: domain.User_ID, cid,id,artifact_ids: string) -> domain.Domain_Error,

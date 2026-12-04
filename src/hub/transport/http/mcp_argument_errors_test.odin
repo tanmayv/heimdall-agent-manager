@@ -21,10 +21,10 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	}
 	if mcp_topic_tool(tool) do switch field {
 	case "expected_revision": return json.Integer(1)
-	case "scope_count": return json.Integer(0)
+	case "key_tag": return json.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	case "topic_id": return json.String("ktop_a")
 	case "sections": return json.Array{json.String(mq_http_seal("sample section"))}
-	case "header", "review_text": return json.String(mq_http_seal("sample header"))
+	case "header", "review_text", "sealed_key", "freshness": return json.String(mq_http_seal("sample token"))
 	}
 	switch field {
 	case "expected_revision":return json.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")

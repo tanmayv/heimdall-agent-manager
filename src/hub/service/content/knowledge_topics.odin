@@ -92,18 +92,18 @@ topic_validate_sections :: proc(sections: []string) -> domain.Domain_Error {
 create_topic :: proc(s: ^Content_Service, auth: contracts.Auth_Context, w: contracts.Topic_Write) -> (contracts.Topic_Write_Result, domain.Domain_Error) {
 	viewer, err := topic_viewer(s, auth)
 	if err.code != .None do return {}, err
-	if w.topic_id != "" || w.expected_revision != 0 || w.scope_count < 0 {
+	if w.topic_id != "" || w.expected_revision != 0 || !contracts.topic_key_tag_valid(w.key_tag) || len(w.sealed_key)>1024 || !taskseal.is_sealed(w.sealed_key) || w.freshness!="" {
 		return {}, domain.domain_error(.Validation_Failed, "invalid topic creation")
 	}
 	row := contracts.Topic_Sealed{
 		topic_id = platform.generate_id(s.ids, "ktop_"), project_id = w.project_id,
-		template_id = w.template_id, header = w.header, sections = w.sections, revision = 1,
+		template_id = w.template_id, header = w.header, sealed_key=w.sealed_key, sections = w.sections, revision = 1,
 	}
 	if !topic_applies(viewer, row) do return {}, topic_not_found()
 	if row.project_id != "" && !project_owned(s, viewer.owner, domain.Project_ID(row.project_id)) do return {}, topic_not_found()
 	if row.template_id != "" && !template_available(s, viewer.owner, row.template_id) do return {}, topic_not_found()
 	if e := topic_validate_sealed(row.header, row.sections); e.code != .None do return {}, e
-	if e := s.content.create_topic(s.content.ctx, viewer.owner, row, w.scope_count); e.code != .None do return {}, e
+	if e := s.content.create_topic(s.content.ctx, viewer.owner, row, w.key_tag); e.code != .None do return {}, e
 	return {topic_id=row.topic_id, revision=row.revision}, {}
 }
 
@@ -113,25 +113,29 @@ topic_apply :: proc(s: ^Content_Service, auth: contracts.Auth_Context, w: contra
 	viewer, err := topic_viewer(s, auth)
 	if err.code != .None do return {}, err
 	if w.action != "append" && (!contracts.is_user_auth(auth) || auth.mcp_grant_id != "") do return {}, domain.domain_error(.Forbidden, "existing topic content requires user approval")
-	if w.project_id != "" || w.template_id != "" || w.scope_count != 0 {
+	if w.project_id != "" || w.template_id != "" || w.key_tag != "" || w.sealed_key != "" {
 		return {}, domain.domain_error(.Validation_Failed, "topic updates cannot change scope")
 	}
 	row, lookup_err := topic_read(s.content, viewer, w.topic_id)
 	if lookup_err.code != .None do return {}, lookup_err
 	if row.revision != w.expected_revision do return {}, domain.domain_error(.Conflict, "knowledge topic changed; reload and try again")
+	if w.action != "append" && w.freshness != "" do return {}, domain.domain_error(.Validation_Failed, "freshness is only valid for a section append")
 	switch w.action {
 	case "append":
-		if w.header != "" || len(w.sections) == 0 do return {}, domain.domain_error(.Validation_Failed, "an append can only add sections")
+		if w.header != "" || len(w.sections) == 0 || len(w.freshness)>1024 || !taskseal.is_sealed(w.freshness) do return {}, domain.domain_error(.Validation_Failed, "an append can only add sections")
 		sections := make([]string, len(row.sections)+len(w.sections), context.temp_allocator)
 		copy(sections, row.sections)
 		copy(sections[len(row.sections):], w.sections)
 		row.sections = sections
+		row.freshness = w.freshness
 	case "replace":
 		row.header = w.header
 		row.sections = w.sections
-	case "pin":
-		if len(w.sections) != 0 do return {}, domain.domain_error(.Validation_Failed, "a pin update cannot replace sections")
+		row.freshness = ""
+	case "pin", "metadata":
+		if len(w.sections) != 0 do return {}, domain.domain_error(.Validation_Failed, "a metadata update cannot replace sections")
 		row.header = w.header
+		row.freshness = ""
 	case:
 		return {}, domain.domain_error(.Validation_Failed, "unknown knowledge topic update")
 	}

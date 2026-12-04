@@ -88,8 +88,7 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 		if !bridge_topic_decode(relay.body, &page) do return bridge_topic_bad(request_id, "Invalid topic page from Hub")
 		rows := make([]contracts.Topic_View, len(page.topics), context.temp_allocator)
 		for row, i in page.topics {
-			view, ok := topicvault.open(row, kr)
-			if !ok do return bridge_topic_bad(request_id, "Could not open a sealed knowledge topic")
+			view, _ := topicvault.open(row, kr)
 			rows[i] = view
 		}
 		return bridge_topic_reply(request_id, contracts.Topic_View_Page{topics=rows, next_id=page.next_id, project_id=page.project_id})
@@ -107,28 +106,21 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 		w.write.action = "create"
 		w.write.project_id = input.project_id
 		w.write.template_id = input.role
-		after := ""
-		for {
-			relay := bridge_topics_fetch(rec, fetch, {{"project_id", input.project_id}, {"after_id", after}})
+		if input.scope == "project" && w.write.project_id == "" {
+			relay := bridge_topics_fetch(rec, fetch, nil)
 			defer delete(relay.body)
 			if !relay.ok || relay.status != 200 do return bridge_topic_fail(request_id, relay)
 			page: contracts.Topic_Page
 			if !bridge_topic_decode(relay.body, &page) do return bridge_topic_bad(request_id, "Invalid knowledge topic page from Hub")
-			if input.scope == "project" {
-				w.write.project_id = page.project_id
-				if page.project_id == "" do return bridge_topic_bad(request_id, "The agent does not have a current project")
-			}
-			for row in page.topics {
-				if row.project_id != w.write.project_id || row.template_id != w.write.template_id do continue
-				w.write.scope_count += 1
-				view, ok := topicvault.open(row, kr)
-				if !ok do return bridge_topic_bad(request_id, "Could not open an existing topic to validate uniqueness")
-				if view.header.key == input.key do return bridge_topic_bad(request_id, "This scope already has a topic with that key")
-			}
-			if page.next_id == "" do break
-			if page.next_id <= after do return bridge_topic_bad(request_id, "Invalid knowledge topic cursor")
-			after = page.next_id
+			w.write.project_id = page.project_id
+			if page.project_id == "" do return bridge_topic_bad(request_id, "The agent does not have a current project")
 		}
+		tag, tag_ok := topicvault.key_tag(input.key, w.write.project_id, input.role, kr)
+		key_sealed, key_ok := vault.seal_string(input.key,kr,context.temp_allocator)
+		if !tag_ok || !key_ok do return bridge_topic_bad(request_id,"Could not derive and seal the knowledge topic key")
+		w.write.key_tag = tag
+		w.write.sealed_key = key_sealed
+
 		current.header.key = input.key
 		current.header.title = input.title
 		current.header.pinned = input.pinned
@@ -161,6 +153,9 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 		case "agent.topic.create":
 		case "agent.topic.append":
 			w.write.action = "append"
+			stamp, stamp_ok := topicvault.seal(max_topic_timestamp(now,current.header.last_updated),kr)
+			if !stamp_ok do return bridge_topic_bad(request_id,"Could not seal topic timestamp")
+			w.write.freshness = stamp
 			if len(sections) == 0 do return bridge_topic_bad(request_id, "At least one section is required")
 		case "agent.topic.edit":
 			w.write.action = "replace"
@@ -168,7 +163,7 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 				if strings.trim_space(input.title)=="" do return bridge_topic_bad(request_id,"Topic title cannot be blank")
 				current.header.title = input.title
 			}
-			if !input.clear_sections && len(input.sections)==0 && input.content=="" do sections = current.sections
+			if !input.clear_sections && len(input.sections)==0 && input.content=="" do w.write.action = "metadata"
 		case "agent.topic.pin":
 			w.write.action = "pin"
 			current.header.pinned = input.pinned
@@ -177,9 +172,9 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 			return bridge_topic_bad(request_id, "Unknown knowledge topic command")
 		}
 		if w.write.action != "append" {
-			current.header.last_updated = now
+			current.header.last_updated = max_topic_timestamp(now,current.header.last_updated)
 			if input.verify do current.header.last_verified = now
-			header, ok := topicvault.seal(current.header, kr)
+			header, ok := topicvault.seal_header(current.header, kr)
 			if !ok do return bridge_topic_bad(request_id, "Could not seal topic header")
 			w.write.header = header
 		}
@@ -192,8 +187,9 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 			if !ok do return bridge_topic_bad(request_id, "Could not seal topic section")
 			w.write.sections[i] = sealed
 		}
-		if w.write.action == "replace" || w.write.action == "pin" {
+		if w.write.action == "replace" || w.write.action == "metadata" || w.write.action == "pin" {
 			description := fmt.tprintf("Review the proposed replacement for %q (%s). It contains %d sections.", current.header.title, current.header.key, len(sections))
+			if w.write.action == "metadata" do description = fmt.tprintf("Update the question or verification for %q (%s) without changing its answer.", current.header.title, current.header.key)
 			if w.write.action == "pin" do description = fmt.tprintf("Set the always-show pin for %q (%s) to %v.", current.header.title, current.header.key, current.header.pinned)
 			sealed, ok := vault.seal_string(description, kr, context.temp_allocator)
 			if !ok do return bridge_topic_bad(request_id, "Could not seal topic review text")
@@ -208,4 +204,8 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 
 bridge_topic_time :: proc() -> string {
 	return bridge_format_rfc3339_utc_ms(time.to_unix_nanoseconds(time.now()) / 1_000_000)
+}
+
+max_topic_timestamp :: proc(a,b: string) -> string {
+	return a if a >= b else b
 }

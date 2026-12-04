@@ -21,6 +21,8 @@ topic_read_columns :: proc(stmt: sqlite3_stmt) -> contracts.Topic_Sealed {
 		template_id = strings.clone(column_text_unowned(stmt, 2), context.temp_allocator),
 		revision = sqlite3_column_int64(stmt, 3),
 		header = strings.clone(column_text_unowned(stmt, 4), context.temp_allocator),
+		sealed_key = strings.clone(column_text_unowned(stmt, 5), context.temp_allocator),
+		freshness = strings.clone(column_text_unowned(stmt, 6), context.temp_allocator),
 	}
 }
 
@@ -28,7 +30,7 @@ content_list_topics_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, project, 
 	impl := (^Content_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	query :: `SELECT topic_id, project_id, template_id, revision, header FROM knowledge_topics
+	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness FROM knowledge_topics
 		WHERE owner_user_id = ? AND topic_id > ? AND (project_id = '' OR project_id = ?)
 		  AND (? = 0 OR template_id = '' OR template_id = ?)
 		ORDER BY topic_id LIMIT ?;`
@@ -61,7 +63,7 @@ content_get_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: string)
 	impl := (^Content_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	query :: `SELECT topic_id, project_id, template_id, revision, header, sections_json FROM knowledge_topics
+	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness, sections_json FROM knowledge_topics
 		WHERE owner_user_id = ? AND topic_id = ?;`
 	stmt: sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK do return {}, topic_storage_error()
@@ -72,22 +74,20 @@ content_get_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: string)
 	case SQLITE_DONE: return {}, domain.domain_error(.Not_Found, "knowledge topic not found")
 	case SQLITE_ROW:
 		topic := topic_read_columns(stmt)
-		if json.unmarshal_string(column_text_unowned(stmt, 5), &topic.sections, allocator = context.temp_allocator) != nil do return {}, topic_storage_error()
+		if json.unmarshal_string(column_text_unowned(stmt, 7), &topic.sections, allocator = context.temp_allocator) != nil do return {}, topic_storage_error()
 		return topic, {}
 	case: return {}, topic_storage_error()
 	}
 }
 
-// The count is an optimistic namespace guard. Topics are never deleted in
-// KT-1, so it cannot return to a former value. Trusted clients inspect the
-// same namespace's decrypted keys before inserting, including after conflicts.
-content_create_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, topic: contracts.Topic_Sealed, scope_count: int) -> domain.Domain_Error {
+// The tag is an HMAC from the calling device, not a hash of the public slug.
+// The unique index enforces retries and races without opening the sealed key.
+content_create_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, topic: contracts.Topic_Sealed, key_tag: string) -> domain.Domain_Error {
 	impl := (^Content_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	query :: `INSERT INTO knowledge_topics (topic_id, owner_user_id, project_id, template_id, header, sections_json)
-		SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM knowledge_topics
-		WHERE owner_user_id=? AND project_id=? AND template_id=?) = ?;`
+	query :: `INSERT INTO knowledge_topics (topic_id, owner_user_id, project_id, template_id, key_tag, sealed_key, header, sections_json)
+		VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(owner_user_id, project_id, template_id, key_tag) DO NOTHING;`
 	stmt: sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK do return topic_storage_error()
 	defer sqlite3_finalize(stmt)
@@ -97,15 +97,13 @@ content_create_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, topic: c
 	bind_text(stmt, 2, string(owner))
 	bind_text(stmt, 3, topic.project_id)
 	bind_text(stmt, 4, topic.template_id)
-	bind_text(stmt, 5, topic.header)
-	bind_text(stmt, 6, string(sections))
-	bind_text(stmt, 7, string(owner))
-	bind_text(stmt, 8, topic.project_id)
-	bind_text(stmt, 9, topic.template_id)
-	sqlite3_bind_int64(stmt, 10, i64(scope_count))
+	bind_text(stmt, 5, key_tag)
+	bind_text(stmt, 6, topic.sealed_key)
+	bind_text(stmt, 7, topic.header)
+	bind_text(stmt, 8, string(sections))
 	rc, count := step_changes(impl.conn.db, stmt)
 	if rc != SQLITE_DONE do return topic_storage_error()
-	if count != 1 do return topic_conflict()
+	if count != 1 do return domain.domain_error(.Conflict, "a knowledge topic already has that scoped key")
 	return {}
 }
 
@@ -113,7 +111,7 @@ content_update_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, topic: c
 	impl := (^Content_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	query :: `UPDATE knowledge_topics SET header=?, sections_json=?, revision=revision+1
+	query :: `UPDATE knowledge_topics SET header=?, sections_json=?, freshness=?, revision=revision+1
 		WHERE owner_user_id=? AND topic_id=? AND revision=?;`
 	stmt: sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK do return topic_storage_error()
@@ -122,9 +120,10 @@ content_update_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, topic: c
 	if err != nil do return topic_storage_error()
 	bind_text(stmt, 1, topic.header)
 	bind_text(stmt, 2, string(sections))
-	bind_text(stmt, 3, string(owner))
-	bind_text(stmt, 4, topic.topic_id)
-	sqlite3_bind_int64(stmt, 5, topic.revision)
+	bind_text(stmt, 3, topic.freshness)
+	bind_text(stmt, 4, string(owner))
+	bind_text(stmt, 5, topic.topic_id)
+	sqlite3_bind_int64(stmt, 6, topic.revision)
 	rc, count := step_changes(impl.conn.db, stmt)
 	if rc != SQLITE_DONE do return topic_storage_error()
 	if count != 1 do return topic_conflict()

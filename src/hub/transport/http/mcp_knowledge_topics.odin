@@ -40,14 +40,14 @@ mcp_topic_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Arg
 		allowed = {"topic_id"}
 		required = allowed
 	case "topics.create":
-		allowed = {"project_id", "template_id", "scope_count", "header", "sections"}
-		required = {"scope_count", "header"}
+		allowed = {"project_id", "template_id", "key_tag", "sealed_key", "header", "sections"}
+		required = {"key_tag", "sealed_key", "header"}
 	case "topics.append":
-		allowed = {"topic_id", "expected_revision", "sections"}
+		allowed = {"topic_id", "expected_revision", "sections", "freshness"}
 		required = allowed
 	case "topics.edit":
 		allowed = {"topic_id", "expected_revision", "header", "sections", "review_text"}
-		required = allowed
+		required = {"topic_id", "expected_revision", "header", "review_text"}
 	case "topics.pin":
 		allowed = {"topic_id", "expected_revision", "header", "review_text"}
 		required = allowed
@@ -61,10 +61,10 @@ mcp_topic_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Arg
 		for k in allowed do if field == k do found = true
 		if !found do return mcp_extra_field(field)
 		switch field {
-		case "expected_revision", "scope_count":
+		case "expected_revision":
 			n, typed := v.(json.Integer)
-			if !typed || n < 0 || n > 9007199254740991 || (n == 0 && field == "expected_revision") do return mcp_bad_field(field)
-			if field == "scope_count" { args.topic.write.scope_count = int(n) } else { args.topic.write.expected_revision = i64(n) }
+			if !typed || n <= 0 || n > 9007199254740991 do return mcp_bad_field(field)
+			args.topic.write.expected_revision = i64(n)
 		case "sections":
 			rows, typed := v.(json.Array)
 			if !typed || len(rows) > contracts.TOPIC_SECTIONS_LIMIT || (tool == "topics.append" && len(rows) == 0) do return mcp_bad_field(field)
@@ -76,6 +76,7 @@ mcp_topic_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Arg
 			}
 			if content.topic_validate_sections(sections).code != .None do return mcp_bad_field(field)
 			args.topic.write.sections = sections
+			args.topic.write.action = "replace"
 		case:
 			str, typed := v.(json.String)
 			if !typed do return mcp_bad_field(field)
@@ -87,6 +88,12 @@ mcp_topic_arguments :: proc(tool: string, value: json.Value) -> (mcp.Control_Arg
 			case "project_id", "template_id":
 				if len(s)>100 || (s!="" && !vault.valid_id_value(s)) do return mcp_bad_field(field)
 				if field == "project_id" { args.topic.write.project_id = s } else { args.topic.write.template_id = s }
+			case "key_tag":
+				if !contracts.topic_key_tag_valid(s) do return mcp_bad_field(field)
+				args.topic.write.key_tag = s
+			case "sealed_key", "freshness":
+				if len(s)>1024 || !taskseal.is_sealed(s) do return mcp_bad_field(field)
+				if field == "sealed_key" { args.topic.write.sealed_key = s } else { args.topic.write.freshness = s }
 			case "header":
 				if len(s)>contracts.TOPIC_HEADER_LIMIT || !taskseal.is_sealed(s) do return mcp_bad_field(field)
 				args.topic.write.header = s
@@ -127,7 +134,7 @@ mcp_topic_call :: proc(h: ^MCP_Control_Handlers, id: json.Value, raw: string, vi
 		result, err = content.topic_apply(h.control.content,principal,w)
 	case "topics.edit", "topics.pin":
 		if h.topic_cards==nil do return mcp_tool_result(id,"request_failed",true)
-		w.action = "replace" if tool == "topics.edit" else "pin"
+		w.action = ("replace" if w.action == "replace" else "metadata") if tool == "topics.edit" else "pin"
 		result, err = card.propose_topic_change(h.topic_cards,principal,w,args.topic.review_text)
 	}
 	return mcp_topic_json(id,result,err)

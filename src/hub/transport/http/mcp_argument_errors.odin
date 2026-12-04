@@ -18,7 +18,7 @@ MCP_FIELD_NAMES := [?]string{
 	"provider_profile","reason","release","repo_url","request_id","requires_user_approval","retry_request_id","review_reserve",
 	"reviewers","role","roles","run_id","scope","scope_type","script","slug","state","status","summary","supports","target_id","task_id","template_id",
 	"template_ids","timeout_ms","title","type","vcs_kind","version","work_revision",
-	"after_id","header","review_text","scope_count","sections","topic_id","supersedes",
+	"after_id","header","review_text","key_tag","sealed_key","freshness","sections","topic_id","supersedes",
 }
 mcp_refuse :: proc(refusal:string)->(mcp.Control_Arguments,bool) {
 	return {refusal=strings.concatenate({MCP_INVALID_ARGUMENTS,": ",refusal},context.temp_allocator)},false

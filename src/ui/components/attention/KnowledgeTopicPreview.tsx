@@ -6,7 +6,8 @@ import { selectActiveVaultKey } from '../../store/vaultSlice';
 
 export default function KnowledgeTopicPreview({ card }: { card: Card }) {
   const key = useSelector(selectActiveVaultKey);
-  const change = card.operations.find((op) => op.op === 'topic.change')?.write;
+  const op = card.operations.find((op) => op.op === 'topic.change');
+  const change = op?.write;
   const [read, setRead] = React.useState<{ key: typeof key; change: typeof change; topic?: KnowledgeTopic }>();
   React.useEffect(() => {
     if (!key || !change) return;
@@ -17,6 +18,7 @@ export default function KnowledgeTopicPreview({ card }: { card: Card }) {
       template_id: '',
       revision: change.expected_revision,
       header: change.header,
+      sealed_key: op?.sealed_key,
       sections: change.sections,
     }, key).then((topic) => {
       if (!stale) setRead({ key, change, topic });
@@ -24,7 +26,7 @@ export default function KnowledgeTopicPreview({ card }: { card: Card }) {
       if (!stale) setRead({ key, change });
     });
     return () => { stale = true; };
-  }, [key, change, card.project_id]);
+  }, [key, change, card.project_id, op?.sealed_key]);
   if (!change) return null;
   if (!key) return <p>Unlock the vault to read the proposed change.</p>;
   if (read?.change !== change || read?.key !== key) return <p>Opening proposed change…</p>;
@@ -34,7 +36,7 @@ export default function KnowledgeTopicPreview({ card }: { card: Card }) {
     <p className="font-semibold">{topic.header.title}</p>
     <p className="text-muted">{topic.header.key} · {topic.header.pinned ? 'Pinned' : 'Not pinned'}</p>
     <p>{change.action === 'pin' ? (topic.header.pinned ? 'Pin this topic.' : 'Unpin this topic.') :
-      'This replaces the current answer with the sections below.'}</p>
+      change.action === 'metadata' ? 'This updates topic metadata without changing the answer.' : 'This replaces the current answer with the sections below.'}</p>
     {change.action === 'replace' && (topic.sections.length ? topic.sections.map((section, i) =>
       <section key={i} className="grid gap-1">
         <h4 className="font-semibold">{section.title}</h4>

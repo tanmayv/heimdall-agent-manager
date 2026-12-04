@@ -135,7 +135,7 @@ main :: proc() {
 	}
 
 	if cmd[0]=="topic" {
-		ctl_hub_user_mode(cmd[:],os.args)
+		ctl_hub_topic(cmd[1:],os.args)
 		return
 	}
 

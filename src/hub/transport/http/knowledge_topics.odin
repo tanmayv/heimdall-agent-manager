@@ -40,7 +40,7 @@ knowledge_topics_write_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		result, err = content.create_topic(h.content, auth, w.write)
 	case "append":
 		result, err = content.topic_apply(h.content, auth, w.write)
-	case "replace", "pin":
+	case "replace", "metadata", "pin":
 		if auth.kind == .Instance_Token {
 			result, err = card.propose_topic_change(h.cards, auth, w.write, w.review_text)
 		} else {

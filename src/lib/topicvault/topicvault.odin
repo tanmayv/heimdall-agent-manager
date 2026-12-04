@@ -2,16 +2,32 @@ package topicvault
 
 import "core:encoding/json"
 import "core:strings"
+import "core:crypto"
+import "core:crypto/hkdf"
+import "core:crypto/hmac"
+import "core:encoding/hex"
 import contracts "odin_test:contracts"
 import vault "odin_test:lib/vault"
 
 open :: proc(row: contracts.Topic_Sealed, kr: ^vault.Vault_Keyring) -> (contracts.Topic_View, bool) {
 	out := contracts.Topic_View{topic_id=row.topic_id, project_id=row.project_id, template_id=row.template_id, revision=row.revision}
 	header, ok := vault.open(row.header, kr, context.temp_allocator)
-	if ok != .Ok || json.unmarshal_string(header, &out.header, allocator=context.temp_allocator) != nil ||
-	   !contracts.topic_key_valid(out.header.key) || strings.trim_space(out.header.title) == "" {
-		return {}, false
+	key, key_result := vault.open(row.sealed_key, kr, context.temp_allocator)
+	if ok != .Ok || key_result != .Ok || !contracts.topic_key_valid(key) ||
+	   json.unmarshal_string(header, &out.header, allocator=context.temp_allocator) != nil ||
+	   strings.trim_space(out.header.title) == "" {
+		out.locked = true
+		return out, false
 	}
+	out.header.key = key
+	if row.freshness != "" {
+		raw, result := vault.open(row.freshness, kr, context.temp_allocator)
+		stamp: string
+		if result == .Ok && json.unmarshal_string(raw, &stamp, allocator=context.temp_allocator) == nil && stamp > out.header.last_updated {
+			out.header.last_updated = stamp
+		}
+	}
+
 	sections := make([dynamic]contracts.Topic_Section, 0, len(row.sections), context.temp_allocator)
 	for raw in row.sections {
 		clear, opened := vault.open(raw, kr, context.temp_allocator)
@@ -22,7 +38,6 @@ open :: proc(row: contracts.Topic_Sealed, kr: ^vault.Vault_Keyring) -> (contract
 			continue
 		}
 		append(&sections, section)
-		if section.last_updated > out.header.last_updated do out.header.last_updated = section.last_updated
 	}
 	out.sections = sections[:]
 
@@ -48,4 +63,27 @@ section_valid :: proc(section: contracts.Topic_Section) -> bool {
 		}
 	}
 	return true
+}
+
+// Domain-separated opaque identifier. Epoch 1 is retained across rotation;
+// a reset starts a distinct vault and cannot read the former vault's slugs.
+key_tag :: proc(key, project, role: string, kr: ^vault.Vault_Keyring) -> (string, bool) {
+	epoch, ok := vault.keyring_key_for_epoch(kr, 1)
+	if !ok || !contracts.topic_key_valid(key) do return "", false
+	salt: [32]byte
+	mac_key, tag: [32]byte
+	defer crypto.zero_explicit(raw_data(mac_key[:]), len(mac_key))
+	info :: "heimdall-knowledge-key/v1"
+	hkdf.extract_and_expand(.SHA256, salt[:], epoch, transmute([]byte)string(info), mac_key[:])
+	msg := strings.join({vault.keyring_user_id(kr), project, role, key}, "\x00", context.temp_allocator)
+	hmac.sum(.SHA256, tag[:], transmute([]byte)msg, mac_key[:])
+	out := hex.encode(tag[:], context.temp_allocator)
+	return string(out), true
+}
+
+seal_header :: proc(header: contracts.Topic_Header, kr: ^vault.Vault_Keyring) -> (string, bool) {
+	// The key has a separate, immutable sealed field on the wire.
+	value := header
+	value.key = ""
+	return seal(value, kr)
 }

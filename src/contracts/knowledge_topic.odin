@@ -9,7 +9,8 @@ TOPIC_SECTIONS_LIMIT :: 48
 TOPIC_CONTENT_LIMIT :: 262144
 
 Topic_Header :: struct {
-	key, title: string,
+	key: string `json:"key,omitempty"`,
+	title: string,
 	pinned: bool,
 	last_updated, last_verified: string,
 }
@@ -32,7 +33,7 @@ Topic_Section :: struct {
 Topic_Sealed :: struct {
 	topic_id, project_id, template_id: string,
 	revision: i64,
-	header: string,
+	header, sealed_key, freshness: string,
 	sections: []string `json:"sections,omitempty"`,
 }
 
@@ -44,8 +45,7 @@ Topic_Page :: struct {
 Topic_Write :: struct {
 	action, topic_id, project_id, template_id: string,
 	expected_revision: i64,
-	scope_count: int,
-	header: string,
+	key_tag, sealed_key, freshness, header: string,
 	sections: []string,
 }
 
@@ -89,9 +89,18 @@ Topic_View :: struct {
 	header: Topic_Header,
 	sections: []Topic_Section,
 	unreadable_sections: int,
+	locked: bool,
 }
 
 Topic_View_Page :: struct {
 	topics: []Topic_View,
 	next_id, project_id: string,
+}
+
+topic_key_tag_valid :: proc(tag: string) -> bool {
+	if len(tag) != 64 do return false
+	for c in transmute([]u8)tag {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') do return false
+	}
+	return true
 }

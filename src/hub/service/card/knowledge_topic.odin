@@ -18,19 +18,20 @@ topic_card_owner_auth :: proc(auth: contracts.Auth_Context) -> bool {
 Topic_Card_Operation :: struct {
 	op, label: string,
 	write: contracts.Topic_Write,
+	sealed_key: string,
 }
 
 propose_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, w: contracts.Topic_Write, review_text: string) -> (contracts.Topic_Write_Result, domain.Domain_Error) {
 	if auth.kind != .Instance_Token && !(auth.kind == .Internal_User && auth.mcp_grant_id != "") do return {}, domain.domain_error(.Forbidden, "only agents propose knowledge topic changes")
-	if (w.action != "replace" && w.action != "pin") || w.project_id != "" || w.template_id != "" || w.scope_count != 0 ||
-	   (w.action == "pin" && len(w.sections) != 0) || len(review_text) > contracts.TOPIC_SECTION_LIMIT || !taskseal.is_sealed(review_text) {
+	if (w.action != "replace" && w.action != "pin" && w.action != "metadata") || w.project_id != "" || w.template_id != "" || w.key_tag != "" || w.sealed_key != "" || w.freshness != "" ||
+	   (w.action != "replace" && len(w.sections) != 0) || len(review_text) > contracts.TOPIC_SECTION_LIMIT || !taskseal.is_sealed(review_text) {
 		return {}, domain.domain_error(.Validation_Failed, "invalid sealed knowledge topic proposal")
 	}
 	if e := content.topic_validate_sealed(w.header, w.sections); e.code != .None do return {}, e
 	row, err := content.get_topic(s.content, auth, w.topic_id)
 	if err.code != .None do return {}, err
 	if row.revision != w.expected_revision do return {}, domain.domain_error(.Conflict, "knowledge topic changed; reload and try again")
-	ops, enc_err := json.marshal([1]Topic_Card_Operation{{"topic.change", "Apply the proposed knowledge topic change", w}}, allocator = context.temp_allocator)
+	ops, enc_err := json.marshal([1]Topic_Card_Operation{{"topic.change", "Apply the proposed knowledge topic change", w, row.sealed_key}}, allocator = context.temp_allocator)
 	if enc_err != nil do return {}, domain.domain_error(.Internal_Error, "could not encode knowledge topic proposal")
 	now := platform.clock_now(s.clock)
 	id := domain.Card_ID(platform.generate_id(s.ids, "crd_"))

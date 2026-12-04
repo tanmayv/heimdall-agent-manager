@@ -1,6 +1,8 @@
 package card
 
 import "core:strings"
+import "core:sync"
+import "core:thread"
 import "core:testing"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -17,6 +19,17 @@ kt_seal :: proc(value: $T) -> string {
 	defer vault.keyring_wipe(&kr)
 	sealed, _ := topicvault.seal(value,&kr)
 	return sealed
+}
+
+KT_TEST_TAG :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+kt_key :: proc(value: string) -> string {
+	key: [32]byte
+	key[3]=31
+	kr,_:=vault.keyring_from_single_key(string(PH_OWNER),{8,7,6,5,4,3,2,1},1,key[:])
+	defer vault.keyring_wipe(&kr)
+	token,_:=vault.seal_string(value,&kr,context.temp_allocator)
+	return token
 }
 
 kt_agent :: proc(t: ^testing.T, h: ^Projector_Harness, id, role: string, project: domain.Project_ID, owner := PH_OWNER) -> contracts.Auth_Context {
@@ -44,7 +57,7 @@ test_knowledge_topic_role_project_and_owner_isolation :: proc(t: ^testing.T) {
 	reviewer:=kt_agent(t,&h,"agt_review",domain.TEMPLATE_REVIEWER_ID,"proj_a")
 	outside:=kt_agent(t,&h,"agt_other",domain.TEMPLATE_WORKER_ID,"proj_b")
 	other_account:=kt_agent(t,&h,"agt_foreign",domain.TEMPLATE_WORKER_ID,"","foreign_owner")
-	w:=contracts.Topic_Write{action="create",header=kt_seal(contracts.Topic_Header{key="deploy",title="How is this deployed?"}),project_id="proj_a",template_id=domain.TEMPLATE_WORKER_ID}
+	w:=contracts.Topic_Write{action="create",key_tag=KT_TEST_TAG,sealed_key=kt_key("deploy"),header=kt_seal(contracts.Topic_Header{key="deploy",title="How is this deployed?"}),project_id="proj_a",template_id=domain.TEMPLATE_WORKER_ID}
 	r, made:=content.create_topic(&h.content_svc,worker,w)
 	if !testing.expect_value(t,made.code,domain.Error_Code.None) do return
 	testing.expect_value(t,r.revision,i64(1))
@@ -66,7 +79,7 @@ test_knowledge_topic_role_project_and_owner_isolation :: proc(t: ^testing.T) {
 	q, err:=content.get_topic(&h.content_svc,ph_auth(),r.topic_id)
 	testing.expect_value(t,err.code,domain.Error_Code.None)
 	testing.expect(t,q.header==w.header && len(q.sections)==0,"question-only topic stays sealed")
-	g, global_err:=content.create_topic(&h.content_svc,worker,{action="create",header=kt_seal(contracts.Topic_Header{key="about-the-user",title="About the user"})})
+	g, global_err:=content.create_topic(&h.content_svc,worker,{action="create",key_tag=KT_TEST_TAG,sealed_key=kt_key("deploy"),header=kt_seal(contracts.Topic_Header{key="about-the-user",title="About the user"})})
 	testing.expect_value(t,global_err.code,domain.Error_Code.None)
 	page, _:=content.list_topics(&h.content_svc,reviewer,"","")
 	if testing.expect_value(t,len(page.topics),1) do testing.expect_value(t,page.topics[0].topic_id,g.topic_id)
@@ -85,13 +98,13 @@ test_knowledge_topic_approval_is_revision_bound_and_consumes_candidate :: proc(t
 	new:=kt_seal(contracts.Topic_Header{key="deploy",title="How do we roll out?",last_verified="2026-11-02T00:00:00Z"})
 	section:=kt_seal(contracts.Topic_Section{title="Rollout",claims={{text="Promote staged cut",sources={{kind="commit",id="private abcd"}}}}})
 	review:=kt_seal("Review the deployment change")
-	_, bad:=content.create_topic(&h.content_svc,agent,{action="create",header=strings.concatenate({old," plaintext"},context.temp_allocator)})
+	_, bad:=content.create_topic(&h.content_svc,agent,{action="create",key_tag=KT_TEST_TAG,sealed_key=kt_key("deploy"),header=strings.concatenate({old," plaintext"},context.temp_allocator)})
 	testing.expect_value(t,bad.code,domain.Error_Code.Validation_Failed)
-	r, made:=content.create_topic(&h.content_svc,agent,{action="create",header=old})
+	r, made:=content.create_topic(&h.content_svc,agent,{action="create",key_tag=KT_TEST_TAG,sealed_key=kt_key("deploy"),header=old})
 	if !testing.expect_value(t,made.code,domain.Error_Code.None) do return
 	_, bad_append:=content.topic_apply(&h.content_svc,agent,{action="append",topic_id=r.topic_id,expected_revision=1,header=new,sections={section}})
 	testing.expect_value(t,bad_append.code,domain.Error_Code.Validation_Failed)
-	next, appended:=content.topic_apply(&h.content_svc,agent,{action="append",topic_id=r.topic_id,expected_revision=1,sections={section}})
+	next, appended:=content.topic_apply(&h.content_svc,agent,{action="append",topic_id=r.topic_id,expected_revision=1,sections={section},freshness=kt_seal("2026-11-04T00:00:00Z")})
 	if !testing.expect_value(t,appended.code,domain.Error_Code.None) do return
 	testing.expect_value(t,next.revision,i64(2))
 	w:=contracts.Topic_Write{action="replace",topic_id=r.topic_id,expected_revision=next.revision,header=new}
@@ -120,10 +133,45 @@ test_knowledge_topic_approval_is_revision_bound_and_consumes_candidate :: proc(t
 	if !testing.expect(t,accepted,decision.message) do return
 	testing.expect(t,saved.operations_json=="[]" && saved.rationale=="","decided card does not retain proposed content")
 	latest,_:=content.get_topic(&h.content_svc,owner,r.topic_id)
-	testing.expect(t,latest.revision==3 && latest.header==new && len(latest.sections)==0)
+	testing.expect(t,latest.revision==3 && latest.header==new && len(latest.sections)==0 && latest.sealed_key==pending.sealed_key)
 	_, accepted_stale, conflict:=accept_card(&h.svc,owner,domain.Card_ID(stale.card_id))
 	testing.expect(t,!accepted_stale)
 	testing.expect_value(t,conflict.code,domain.Error_Code.Conflict)
 	rejected, ok,_:=reject_card(&h.svc,owner,domain.Card_ID(stale.card_id))
 	testing.expect(t,ok && rejected.operations_json=="[]" && rejected.rationale=="")
+}
+
+
+@(test)
+test_knowledge_topics_same_tag_concurrent_creates_are_atomic :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	h: Projector_Harness
+	ph_open(t,&h,"kt_concurrent",in_memory=true)
+	defer ph_close(&h)
+	Create :: struct {
+		repo: ^iface.Content_Repository,
+		row: contracts.Topic_Sealed,
+		start: ^sync.Sema,
+		result: domain.Error_Code,
+	}
+	create :: proc(j: ^Create) {
+		sync.sema_wait(j.start)
+		j.result = j.repo.create_topic(j.repo.ctx,PH_OWNER,j.row,KT_TEST_TAG).code
+	}
+	start: sync.Sema
+	key:=kt_key("same")
+	header:=kt_seal(contracts.Topic_Header{title="The same question"})
+	one := Create{repo=&h.content,row={topic_id="ktop_parallel1",header=header,sealed_key=key},start=&start}
+	two := Create{repo=&h.content,row={topic_id="ktop_parallel2",header=header,sealed_key=key},start=&start}
+	a:=thread.create_and_start_with_poly_data(&one,create)
+	b:=thread.create_and_start_with_poly_data(&two,create)
+	sync.sema_post(&start)
+	sync.sema_post(&start)
+	thread.join(a)
+	thread.join(b)
+	thread.destroy(a)
+	thread.destroy(b)
+	testing.expect(t,(one.result==.None && two.result==.Conflict) || (two.result==.None && one.result==.Conflict))
+	page,erc:=content.list_topics(&h.content_svc,ph_auth(),"","")
+	testing.expect(t,erc.code==.None && len(page.topics)==1)
 }

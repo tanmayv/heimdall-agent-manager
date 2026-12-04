@@ -26,7 +26,9 @@ ham-ctl topic pin ktop_123
 ```
 
 An agent with no current project must choose global scope. In operator mode,
-pass `--project proj_…` for a project topic. `--content-file` creates one
+pass `--project proj_…` for a project topic. Owner CLI requests use an
+existing OIDC session cookie file (`--session-cookie-file`) and the
+HTTPS `--hub-url`. Use the local vault keyring for that same account. `--content-file` creates one
 answer section. Use `--sections-file` for a JSON array such as:
 
 ```json
@@ -68,24 +70,34 @@ those values on its own device. `topics.create`, `topics.append`, `topics.edit`
 and `topics.pin` accept complete vault v2 tokens from the calling device. The
 Hub does not run hosted decryption or accept topic plaintext for sealing.
 
-For create, list the exact project/template scope, check decrypted headers
-for the requested key, and send the count of matching-scope topics as
-`scope_count`. A concurrent insertion invalidates that count, so repeat the
-read before retrying. For append, edit and pin, send the current
-`expected_revision`. An append sends only new sections. Edit sends the
-proposed current header and replacement section list, including an empty list
-to remove all answer content. Pin sends only the updated header. Both edit
-and pin return a pending card.
+For create, put the slug in a separate `sealed_key` envelope. Send the
+`key_tag` (lowercase 64-digit hex) computed using the vault owner's epoch-1
+key. Derive a 256-bit HMAC key with HKDF-SHA256, with a 32-byte zero salt and
+UTF-8 info `heimdall-knowledge-key/v1`. HMAC the UTF-8 fields
+`owner ID, project ID, role template ID, slug`, joined by NUL. A missing
+project or role is an empty field. The Hub enforces one live row for this
+tag in the scope. The tag is immutable and stable across vault key rotation.
+Compute it locally from the same slug you seal in `sealed_key`. The Hub
+does not inspect that slug. Keying across distinct vault resets is not possible
+because a new vault cannot open content from the previous vault.
+
+For append, edit and pin, send the current `expected_revision`. An append
+sends only new sections plus `freshness`, a sealed UTC RFC3339 timestamp
+encoded as a JSON string. For edit, omit sections to preserve the entire
+current answer (including ciphertext the current keyring cannot open),
+or send a replacement list, including an empty list to remove it. Pin
+sends only the updated header. Edit and pin both return a pending card.
 
 ## Storage boundary
 
 The Hub is responsible for scope, owner, revision and approval enforcement,
 not for interpreting topic content. It stores one live row per topic. Only
-owner/project/template IDs, the opaque topic ID and the revision are clear.
+owner/project/template IDs, the opaque topic ID/revision and keyed uniqueness tag are clear.
 The key, title, pin, timestamps, sections and sources are vault sealed. A
 section appended by an agent cannot replace the header or any existing
-section. Its sealed update timestamp contributes to the effective topic
-timestamp after decryption. Decided proposals do not retain their candidate
+section. The sealed append freshness is available on list and show, so they agree
+on `last_updated`. Rows from an unavailable key epoch stay visible as locked
+without hiding healthy topics or breaking pagination. Decided proposals do not retain their candidate
 content in the card.
 
 The design borrows the idea of a single owner-scoped living document and a

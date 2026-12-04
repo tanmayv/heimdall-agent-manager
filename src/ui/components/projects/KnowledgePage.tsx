@@ -28,6 +28,7 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
   const key = useSelector(selectActiveVaultKey);
   const [rows, setRows] = React.useState<KnowledgeTopic[]>([]);
   const [draft, setDraft] = React.useState<KnowledgeTopic>();
+  const [originalSections, setOriginalSections] = React.useState<TopicSection[]>([]);
   const [error, setError] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
@@ -75,14 +76,11 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
         throw new Error('Every section needs a title and at least one claim. Use a supported kind and an ID for each source.');
       }
       if (draft.topic_id) {
-        await writeKnowledgeTopic({ action: 'replace', topic }, key);
+        const changed = JSON.stringify(draft.sections) !== JSON.stringify(originalSections);
+        if (changed && draft.unreadableSections) throw new Error('Unlock all sections before replacing the answer.');
+        await writeKnowledgeTopic({ action: changed ? 'replace' : 'metadata', topic }, key);
       } else {
-        // Read a fresh namespace snapshot before testing the encrypted key.
-        const latest = await listKnowledgeTopics(projectId, key);
-        const sameScope = latest.filter((r) => r.project_id === topic.project_id && r.template_id === topic.template_id);
-        if (sameScope.some((r) => r.header.key === topic.header.key)) throw new Error('That scope already has a topic with this key.');
-        if (activeKey.current !== key) return;
-        await writeKnowledgeTopic({ action: 'create', topic, scopeCount: sameScope.length }, key);
+        await writeKnowledgeTopic({ action: 'create', topic }, key);
       }
       if (activeKey.current === key) setRevision((r) => r + 1);
     });
@@ -101,7 +99,7 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
       {loading && <Text>Loading topics…</Text>}
       {draft ? <form className="grid gap-3" onSubmit={(e) => { e.preventDefault(); save(); }}>
         {draft.topic_id && <Text tone="muted">Updated {draft.header.last_updated || 'unknown'} · Verified {draft.header.last_verified || 'not yet'}</Text>}
-        {Boolean(draft.unreadableSections) && <Alert tone="danger">Some sections could not be opened. Replacing this topic will remove those sections.</Alert>}
+        {Boolean(draft.unreadableSections) && <Alert tone="danger">Some sections could not be opened. You can edit topic metadata, but replacing the answer is disabled until every section can be opened.</Alert>}
         <label>Question <input required className={field} data-debug-id="knowledge-question" value={draft.header.title}
           onChange={(e) => setDraft({ ...draft, header: { ...draft.header, title: e.target.value } })} /></label>
         <label>Key <input required className={field} data-debug-id="knowledge-key" value={draft.header.key} readOnly={Boolean(draft.topic_id)}
@@ -163,14 +161,14 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
         {!loading && !sorted.length && <Text>No topics yet. Add a question your team comes back to.</Text>}
         {sorted.map(({ header, ...row }) => <article key={row.topic_id} className="grid gap-1 rounded border border-current/20 p-3">
           <h2 className="font-semibold">{header.title}</h2>
-          <Text tone="muted">{row.project_id ? 'Project' : 'Global'} · {header.key}{row.template_id ? ` · ${row.template_id}` : ''}{header.pinned ? ' · Pinned' : ''}</Text>
+          <Text tone="muted">{row.locked ? 'Vault key unavailable · ' : ''}{row.project_id ? 'Project' : 'Global'} · {header.key}{row.template_id ? ` · ${row.template_id}` : ''}{header.pinned ? ' · Pinned' : ''}</Text>
           <div className="flex gap-2">
-            <Button variant="secondary" disabled={busy} data-debug-id={`knowledge-open-${row.topic_id}`}
+            <Button variant="secondary" disabled={busy || row.locked} data-debug-id={`knowledge-open-${row.topic_id}`}
               onClick={() => void perform(async () => {
                 const latest = await getKnowledgeTopic(row.topic_id, key);
-                if (activeKey.current === key) setDraft(latest);
+                if (activeKey.current === key) { setOriginalSections(latest.sections); setDraft(latest); }
               })}>View / edit</Button>
-            <Button variant="secondary" disabled={busy} data-debug-id={`knowledge-toggle-pin-${row.topic_id}`}
+            <Button variant="secondary" disabled={busy || row.locked} data-debug-id={`knowledge-toggle-pin-${row.topic_id}`}
               onClick={() => void perform(async () => {
                 await writeKnowledgeTopic({ action: 'pin', topic: { ...row, header: { ...header, pinned: !header.pinned, last_updated: now() } } }, key);
                 if (activeKey.current === key) setRevision((r) => r + 1);

@@ -1,5 +1,6 @@
 package main
 
+import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -9,6 +10,14 @@ import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
 import schedule "odin_test:lib/schedule"
 import topicvault "odin_test:lib/topicvault"
+import vault "odin_test:lib/vault"
+
+ctl_topic_value_flag :: proc(flag: string) -> bool {
+	switch flag {
+	case "--key", "--content-file", "--sections-file", "--session-cookie-file": return true
+	}
+	return false
+}
 
 print_help_topic :: proc() {
 	fmt.println(`ham-ctl topic create --key <slug> --scope global|project --title <question>
@@ -21,7 +30,11 @@ ham-ctl topic pin <topic-id> [--unpin]
 
 The vault must be unlocked. Agents use their current project if --project is
 omitted. Operator-mode project creation requires --project. An unanswered
-question needs no content file. Agent edits and pin changes return a card ID.`)
+question needs no content file. Agent edits and pin changes return a card ID.
+
+For owner edits outside agent mode, use an existing OIDC browser session:
+  ham-ctl topic list --hub-url https://hub.example --session-cookie-file <file>
+The file holds only the session cookie value, not a legacy or bearer token.`)
 }
 
 ctl_topic_failure :: proc(why: string) {
@@ -80,25 +93,70 @@ ctl_topic_read_body :: proc(body: string, out: ^$T) -> bool {
 	return true
 }
 
-ctl_hub_topic :: proc(hub: Ctl_Hub, rest, args: []string) {
-	verb, input := ctl_topic_params(rest, args)
-	kr, ready := ctl_read_vault_keyring(args, context.temp_allocator)
-	if !ready do ctl_topic_failure("unlock the local vault keyring to read or write knowledge topics")
+Ctl_Topic_Hub :: struct {
+	url: httpc.Url,
+	headers: [3]httpc.Header,
+}
+
+ctl_topic_hub_make :: proc(base, session, user: string) -> (Ctl_Topic_Hub, bool) {
+	raw := strings.trim_space(session)
+	raw = strings.trim_prefix(raw,"__Host-heimdall_session=")
+	if len(raw)<32 || len(raw)>128 || user=="" do return {},false
+	for c in transmute([]u8)raw {
+		if !(c>='a' && c<='z') && !(c>='A' && c<='Z') && !(c>='0' && c<='9') && c!='-' && c!='_' do return {},false
+	}
+	url, err := httpc.parse_url(base)
+	if err!=.None do return {},false
+	canonical, build_err := httpc.build_url(url, allocator=context.temp_allocator)
+	if build_err!=.None || !strings.has_prefix(canonical,"https://") do return {},false
+	end := strings.index_any(canonical[len("https://"):],"/?#")
+	origin := canonical if end<0 else canonical[:len("https://")+end]
+	return {url=url,headers={
+		{name="Cookie",value=strings.concatenate({"__Host-heimdall_session=",raw},context.temp_allocator)},
+		{name="Origin",value=origin},
+		{name="X-Heimdall-Expected-User",value=user},
+	}},true
+}
+
+// Unlike legacy ctl_hub_request_string, never decode a non-2xx response as
+// data. Return the refusal to the command so all failures have a nonzero exit.
+ctl_topic_fetch :: proc(hub: Ctl_Topic_Hub, req: Ctl_Request) -> (body, failure: string) {
+	send := ctl_hub_send if ctl_hub_send!=nil else httpc.send
+	headers := hub.headers
+	resp,err := send({
+		method=req.method,url=hub.url,path=req.path,query=req.query,body=req.body,
+		headers=headers[:],timeout_ms=httpc.DEFAULT_TIMEOUT_MS,
+	},context.allocator)
+	defer httpc.response_destroy(&resp)
+	if err!=.None do return "", "could not reach the Hub"
+	if resp.status<200 || resp.status>=300 {
+		// Do not echo a server response body into a shell error.
+		if api, ok := contracts.wire_error_parse(httpc.text(resp),context.temp_allocator); ok {
+			return "",fmt.tprintf("Hub refused knowledge topic request (HTTP %d, %s)",resp.status,api.code)
+		}
+		return "",fmt.tprintf("Hub refused knowledge topic request (HTTP %d)",resp.status)
+	}
+	return strings.clone(httpc.text(resp),context.temp_allocator),""
+}
+
+ctl_topic_encode :: proc(value: $T) -> (string,string) {
+	data,err := json.marshal(value,allocator=context.temp_allocator)
+	if err!=nil do return "", "could not encode topic output"
+	return string(data),""
+}
+
+ctl_hub_topic_run :: proc(hub: Ctl_Topic_Hub, verb: string, input: contracts.Topic_Input, kr: ^vault.Vault_Keyring) -> (string,string) {
 	path := ctl_api("knowledge-topics")
 	if verb=="list" {
-		body, ok := ctl_hub_request_string(hub, {method=.GET,path=path,query={{"project_id",input.project_id},{"after_id",input.after_id}}})
-		if !ok do os.exit(1)
+		body, failure := ctl_topic_fetch(hub, {method=.GET,path=path,query={{"project_id",input.project_id},{"after_id",input.after_id}}})
+		if failure!="" do return "",failure
 		page: contracts.Topic_Page
-		if !ctl_topic_read_body(body,&page) do ctl_topic_failure("invalid topic page from Hub")
+		if !ctl_topic_read_body(body,&page) do return "","invalid topic page from Hub"
 		views:=make([]contracts.Topic_View,len(page.topics),context.temp_allocator)
 		for row,i in page.topics {
-			v, opened:=topicvault.open(row,kr)
-			if !opened do ctl_topic_failure("could not open the sealed knowledge topic")
-			views[i]=v
+			views[i],_=topicvault.open(row,kr)
 		}
-		out,_:=json.marshal(contracts.Topic_View_Page{topics=views,next_id=page.next_id,project_id=page.project_id},allocator=context.temp_allocator)
-		fmt.println(string(out))
-		return
+		return ctl_topic_encode(contracts.Topic_View_Page{topics=views,next_id=page.next_id,project_id=page.project_id})
 	}
 	w: contracts.Topic_Wire_Write
 	view: contracts.Topic_View
@@ -106,75 +164,82 @@ ctl_hub_topic :: proc(hub: Ctl_Hub, rest, args: []string) {
 		if !contracts.topic_key_valid(input.key) || strings.trim_space(input.title)=="" ||
 		   (input.scope!="global" && input.scope!="project") || (input.scope=="global" && input.project_id!="") ||
 		   (input.scope=="project" && (input.project_id=="" || input.key=="about-the-user")) {
-			ctl_topic_failure("creation requires a slug key, question, and global or explicit project scope")
+			return "","creation requires a slug key, question, and global or explicit project scope"
 		}
 		w.write.action="create"
 		w.write.project_id=input.project_id
 		w.write.template_id=input.role
-		after:=""
-		for {
-			body, ok:=ctl_hub_request_string(hub,{method=.GET,path=path,query={{"project_id",input.project_id},{"after_id",after}}})
-			if !ok do os.exit(1)
-			page: contracts.Topic_Page
-			if !ctl_topic_read_body(body,&page) do ctl_topic_failure("invalid topic page from Hub")
-			for row in page.topics {
-				if row.project_id!=input.project_id || row.template_id!=input.role do continue
-				w.write.scope_count+=1
-				current, opened:=topicvault.open(row,kr)
-				if !opened do ctl_topic_failure("could not check an existing sealed topic")
-				if current.header.key==input.key do ctl_topic_failure("that scope already has a topic with this key")
-			}
-			if page.next_id=="" do break
-			if page.next_id<=after do ctl_topic_failure("invalid topic page cursor")
-			after=page.next_id
-		}
+		tag, tag_ok:=topicvault.key_tag(input.key,input.project_id,input.role,kr)
+		sealed_key,key_ok:=vault.seal_string(input.key,kr,context.temp_allocator)
+		if !tag_ok || !key_ok do return "","could not derive and seal the knowledge topic key"
+		w.write.key_tag=tag
+		w.write.sealed_key=sealed_key
 		view.header={key=input.key,title=input.title,pinned=input.pinned}
 	} else {
-		body, ok:=ctl_hub_request_string(hub,{method=.GET,path=path,query={{"topic_id",input.topic_id}}})
-		if !ok do os.exit(1)
+		body, failure:=ctl_topic_fetch(hub,{method=.GET,path=path,query={{"topic_id",input.topic_id}}})
+		if failure!="" do return "",failure
 		row: contracts.Topic_Sealed
-		if !ctl_topic_read_body(body,&row) do ctl_topic_failure("invalid topic from Hub")
+		if !ctl_topic_read_body(body,&row) || row.topic_id!=input.topic_id do return "","invalid topic from Hub"
 		opened: bool
 		view,opened=topicvault.open(row,kr)
-		if !opened do ctl_topic_failure("could not open the sealed knowledge topic")
-		if verb=="show" {
-			out,_:=json.marshal(view,allocator=context.temp_allocator)
-			fmt.println(string(out))
-			return
-		}
+		if !opened do return "","could not open the sealed knowledge topic"
+		if verb=="show" do return ctl_topic_encode(view)
 		w.write.topic_id=row.topic_id
 		w.write.expected_revision=row.revision
 		w.write.action="replace" if verb=="edit" else verb
 		if input.title!="" {
-			if strings.trim_space(input.title)=="" do ctl_topic_failure("topic title cannot be blank")
+			if strings.trim_space(input.title)=="" do return "","topic title cannot be blank"
 			view.header.title=input.title
 		}
 		if verb=="pin" do view.header.pinned=input.pinned
 	}
 	now:=schedule.format_rfc3339_utc(time.to_unix_nanoseconds(time.now())/1_000_000)
+	defer delete(now)
+	stamp:=now if now>=view.header.last_updated else view.header.last_updated
 	if verb!="append" {
-		view.header.last_updated=now
+		view.header.last_updated=stamp
 		if input.verify do view.header.last_verified=now
-		sealed,ok:=topicvault.seal(view.header,kr)
-		if !ok do ctl_topic_failure("could not seal knowledge topic header")
+		sealed,ok:=topicvault.seal_header(view.header,kr)
+		if !ok do return "","could not seal knowledge topic header"
 		w.write.header=sealed
+	} else {
+		sealed,ok:=topicvault.seal(stamp,kr)
+		if !ok do return "","could not seal knowledge topic timestamp"
+		w.write.freshness=sealed
 	}
 	sections:=input.sections
 	if input.content!="" {
 		sections=make([]contracts.Topic_Section,1,context.temp_allocator)
 		sections[0]={title="Answer",claims={contracts.Topic_Claim{text=input.content}}}
 	}
-	if verb=="edit" && !input.clear_sections && len(input.sections)==0 && input.content=="" do sections=view.sections
-	if verb=="append" && len(sections)==0 do ctl_topic_failure("append requires content or sections")
+	if verb=="edit" && !input.clear_sections && len(input.sections)==0 && input.content=="" do w.write.action="metadata"
+	if verb=="append" && len(sections)==0 do return "","append requires content or sections"
 	if verb=="pin" do sections=nil
 	w.write.sections=make([]string,len(sections),context.temp_allocator)
 	for original,i in sections {
-		if !topicvault.section_valid(original) do ctl_topic_failure("invalid topic section: each needs a title and claims with valid sources")
+		if !topicvault.section_valid(original) do return "","invalid topic section: each needs a title and claims with valid sources"
 		section:=original
 		section.last_updated=now
 		sealed,ok:=topicvault.seal(section,kr)
-		if !ok do ctl_topic_failure("could not seal knowledge topic section")
+		if !ok do return "","could not seal knowledge topic section"
 		w.write.sections[i]=sealed
 	}
-	ctl_hub_request(hub,{method=.POST,path=path,body=httpc.json_body(w)})
+	return ctl_topic_fetch(hub,{method=.POST,path=path,body=httpc.json_body(w)})
+}
+
+ctl_hub_topic :: proc(rest,args: []string) {
+	if has_flag(args,"--help") || has_flag(args,"-h") || (len(rest)>0 && rest[0]=="help") { print_help_topic(); return }
+	verb, input := ctl_topic_params(rest, args)
+	kr, ready := ctl_read_vault_keyring(args, context.temp_allocator)
+	if !ready do ctl_topic_failure("unlock the local vault keyring to read or write knowledge topics")
+	file := option_value(args,"--session-cookie-file","")
+	if file=="" do ctl_topic_failure("owner topic mode requires --session-cookie-file with an active Hub session cookie")
+	raw,err := os.read_entire_file(file,context.temp_allocator)
+	if err!=nil do ctl_topic_failure("could not read the Hub session cookie file")
+	hub,ok := ctl_topic_hub_make(hub_user_mode_url(args),string(raw),vault.keyring_user_id(kr))
+	if len(raw)>0 do crypto.zero_explicit(raw_data(raw),len(raw))
+	if !ok do ctl_topic_failure("expected an HTTPS Hub URL and a valid session cookie")
+	body, failure := ctl_hub_topic_run(hub,verb,input,kr)
+	if failure!="" do ctl_topic_failure(failure)
+	fmt.println(body)
 }
