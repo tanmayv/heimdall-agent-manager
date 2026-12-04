@@ -109,6 +109,10 @@ ol_seed_rows :: proc(t: ^testing.T, conn: ^Conn, with_paused: bool) -> bool {
 // frozen its rows cannot be written, not even by a fixture.
 ol_install_fences :: proc(t: ^testing.T, conn: ^Conn) -> bool {
 	if !testing.expect(t, exec(conn, OWNER_LEGACY_FENCES_SQL), "install owner legacy fences") do return false
+	return ol_seed_fence_state(t, conn)
+}
+
+ol_seed_fence_state :: proc(t: ^testing.T, conn: ^Conn) -> bool {
 	d := OL_DIGEST
 	return testing.expect(t, exec(conn, fmt.tprintf(`INSERT INTO owner_legacy_source_generations (chain_id, account_id, generation) VALUES ('chain_drain', 'acct', 1), ('chain_frozen', 'acct', 1), ('chain_imported', 'acct', 1);
 INSERT INTO owner_legacy_migrations (migration_id, chain_id, account_id, owner_bridge_id, owner_key_id, selection_digest, state, revision, frozen_generation, quiescence_digest, manifest_digest, receipt_digest) VALUES
@@ -119,6 +123,82 @@ INSERT INTO owner_legacy_migrations (migration_id, chain_id, account_id, owner_b
 
 ol_fences_digest :: proc(conn: ^Conn) -> string {
 	return s0b_text(conn, "SELECT count(*) || ':' || group_concat(name || '=' || sql, ';') FROM (SELECT name, sql FROM sqlite_master WHERE name LIKE 'owner_legacy%' ORDER BY name);")
+}
+
+@(test)
+test_owner_legacy_fences_preserve_sources_during_task_keys_and_work_delivery_upgrade :: proc(t: ^testing.T) {
+	conn, path, ok := tmpl_open_file_prod(t, "ol_task_keys_wd")
+	if !ok do return
+	defer tmpl_remove_db(path)
+	defer close(&conn)
+
+	// Install the fence schema before 260 so the production variant keeps
+	// task_leases.review_role, which the deployed fixture references.
+	migrated, err := run_migrations(&conn, stop_before = S0B_DROP)
+	if !testing.expect(t, migrated, err.message) do return
+	if !testing.expect(t, exec(&conn, OWNER_LEGACY_FENCES_SQL), "install owner legacy fences") do return
+	migrated, err = run_migrations(&conn, stop_before = "306_task_keys.sql")
+	if !testing.expect(t, migrated, err.message) do return
+	testing.expect(t, migration_applied(&conn, "305_bridge_tokens_live_scope.sql"))
+
+	if !testing.expect(t, exec(&conn, `
+INSERT INTO users(user_id,name,display_name,status,created_at,updated_at)
+VALUES ('ol_wd_owner','Owner','Owner','active','t','t');
+INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at) VALUES
+ ('chain_live','ol_wd_owner','Live','t','t'), ('chain_drain','ol_wd_owner','Draining','t','t'),
+ ('chain_frozen','ol_wd_owner','Frozen','t','t'), ('chain_imported','ol_wd_owner','Imported','t','t');
+INSERT INTO tasks(task_id,chain_id,owner_user_id,title,publish_state,state,kind,created_at,updated_at) VALUES
+ ('legacy_live','chain_live','ol_wd_owner','Live task','published','backlog','task','t','t'),
+ ('legacy_drain','chain_drain','ol_wd_owner','Draining task','published','backlog','task','t','t'),
+ ('legacy_frozen','chain_frozen','ol_wd_owner','Frozen task','published','backlog','task','t','t'),
+ ('legacy_imported','chain_imported','ol_wd_owner','Imported task','published','backlog','task','t','t');
+INSERT INTO chat_conversations(conversation_id,owner_user_id,chain_id,project_id,created_at,updated_at)
+SELECT 'chat_'||chain_id,owner_user_id,chain_id,'old_project','t','t' FROM task_chains;
+`), "seed the pre-306 chains and tasks before freezing them") {
+		return
+	}
+	if !ol_seed_fence_state(t, &conn) do return
+	fences := ol_fences_digest(&conn)
+
+	migrated, err = run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	testing.expect(t, migration_applied(&conn, "312_extension_version_sync_0_5_119.sql"))
+	testing.expect_value(t, s0b_text(&conn, "SELECT count(*) FROM tasks WHERE task_id IN ('legacy_live','legacy_drain') AND task_key=task_id;"), "2")
+	testing.expect_value(t, s0b_text(&conn, "SELECT count(*) FROM tasks WHERE task_id IN ('legacy_frozen','legacy_imported') AND task_key='';"), "2")
+	testing.expect_value(t, s0b_text(&conn, "SELECT work_project_id FROM task_chains WHERE chain_id='chain_live';"), "old_project")
+	testing.expect_value(t, s0b_text(&conn, "SELECT count(*) FROM task_chains WHERE chain_id IN ('chain_frozen','chain_imported') AND work_project_id='';"), "2")
+
+	// Reopen to ensure the persistent triggers do not depend on a temp view.
+	close(&conn)
+	conn, ok, err = open(path)
+	if !testing.expect(t, ok, err.message) do return
+	if !testing.expect(t, exec(&conn, `
+UPDATE chat_conversations SET project_id='new_project' WHERE owner_user_id='ol_wd_owner';
+INSERT INTO agent_instances(agent_instance_id,owner_user_id,agent_id,bridge_id,runtime_status,created_at,updated_at)
+VALUES ('ol_wd_agent','ol_wd_owner','agent','bridge','running','t','t');
+INSERT INTO task_chain_members(chain_id,agent_instance_id,owner_user_id,created_at)
+SELECT chain_id,'ol_wd_agent',owner_user_id,'t' FROM task_chains;
+INSERT INTO chain_work_rollup(chain_id,owner_user_id,pending_tasks,updated_at)
+SELECT chain_id,owner_user_id,1,1 FROM task_chains;
+`), "project, member, and rollup writes do not hit the fence") {
+		return
+	}
+	testing.expect_value(t, s0b_text(&conn, "SELECT count(*) FROM task_chains WHERE chain_id='chain_live' AND work_project_id='new_project' AND work_live_agents=1 AND work_pending=1;"), "1")
+	testing.expect_value(t, s0b_text(&conn, "SELECT count(*) FROM task_chains WHERE chain_id IN ('chain_frozen','chain_imported') AND work_project_id='' AND work_live_agents=0 AND work_pending=0;"), "2")
+
+	if !testing.expect(t, exec(&conn, "UPDATE agent_instances SET runtime_status='stopped' WHERE agent_instance_id='ol_wd_agent';"), "one lifecycle write can target fenced and normal chains") do return
+	testing.expect_value(t, s0b_text(&conn, "SELECT work_live_agents FROM task_chains WHERE chain_id='chain_live';"), "0")
+	for suffix in ([]string{"frozen", "imported", "live"}) {
+		testing.expectf(t, exec(&conn, fmt.tprintf(`
+INSERT INTO task_owner_actions(task_id,owner_user_id,request_id,action,fingerprint,bridge_id,branch,target,requested_at)
+VALUES ('legacy_%s','ol_wd_owner','req','commit','%s','bridge','main','',1);
+`, suffix, OL_DIGEST)), "reservation statement for %s does not hit the task_events fence", suffix)
+	}
+	testing.expect_value(t, s0b_text(&conn, "SELECT group_concat(task_id) FROM task_owner_actions;"), "legacy_live")
+	testing.expect_value(t, s0b_text(&conn, "SELECT group_concat(task_id) FROM task_events WHERE kind='owner_git_action';"), "legacy_live")
+	testing.expect(t, !exec(&conn, "UPDATE tasks SET title='Must not change' WHERE task_id='legacy_frozen';"), "direct canonical writes are still rejected")
+	testing.expect_value(t, s0b_text(&conn, "SELECT count(*) FROM owner_legacy_source_generations WHERE chain_id IN ('chain_frozen','chain_imported') AND generation=1;"), "2")
+	testing.expect_value(t, ol_fences_digest(&conn), fences)
 }
 
 ol_expect_migrated :: proc(t: ^testing.T, conn: ^Conn, pass, fences_before: string) {

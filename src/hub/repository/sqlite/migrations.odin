@@ -888,6 +888,7 @@ MIGRATION_308_WORK_DELIVERY :: #load("migrations/308_work_delivery.sql", string)
 MIGRATION_309_WORK_DELIVERY_INVENTORY :: #load("migrations/309_work_delivery_inventory.sql", string)
 MIGRATION_310_WORK_DELIVERY_LEASE :: #load("migrations/310_work_delivery_lease.sql", string)
 MIGRATION_311_WORK_DELIVERY_ACTIONS :: #load("migrations/311_work_delivery_actions.sql", string)
+MIGRATION_311_WORK_DELIVERY_OWNER_LEGACY_GUARD :: #load("migration_variants/311_work_delivery_owner_legacy_guard.sql", string)
 
 MIGRATION_312_EXTENSION_VERSION_SYNC :: #load("migrations/312_extension_version_sync_0_5_119.sql", string)
 
@@ -1833,9 +1834,19 @@ run_migrations :: proc(
 		// 260 on a database with owner legacy source fences: a fence trigger
 		// reads task_leases.review_role, so the variant that keeps that column
 		// runs under the same ledger name.
-		if name == "260_drop_fleet_roles.sql" && owner_legacy_fences_present(conn) {
-			delete(sql)
-			sql = strings.clone(MIGRATION_260_DROP_FLEET_ROLES_OWNER_LEGACY)
+		if (name == "260_drop_fleet_roles.sql" || name == "308_work_delivery.sql" || name == "311_work_delivery_actions.sql") &&
+		   owner_legacy_fences_present(conn) {
+			base_sql := sql
+			switch name {
+			case "260_drop_fleet_roles.sql":
+				sql = strings.clone(MIGRATION_260_DROP_FLEET_ROLES_OWNER_LEGACY)
+			case "308_work_delivery.sql":
+				sql, _ = strings.replace_all(base_sql, "/* writable chain */ 1",
+					"NOT EXISTS (SELECT 1 FROM owner_legacy_migrations m WHERE m.chain_id=task_chains.chain_id AND m.state IN ('frozen','imported'))")
+			case "311_work_delivery_actions.sql":
+				sql = strings.concatenate({base_sql, MIGRATION_311_WORK_DELIVERY_OWNER_LEGACY_GUARD})
+			}
+			delete(base_sql)
 		}
 		if sql == "" {
 			return false, domain.domain_error(
