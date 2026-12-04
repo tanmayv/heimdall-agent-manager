@@ -360,8 +360,13 @@ export function memoryEditHref(memoryId: string): string {
   return buildRouteHash(`${MEMORY_LIST_PATH}/${encodeURIComponent(memoryId)}/edit`, '');
 }
 
-export function memoryNewHref(): string {
-  return buildRouteHash(`${MEMORY_LIST_PATH}/new`, '');
+export function hasLegacyMemoryScope(targeting: { agentIds: string[]; bridgeIds: string[]; projectIds: string[]; templateIds: string[] }): boolean {
+  return targeting.agentIds.length > 0 || targeting.bridgeIds.length > 0
+    || targeting.projectIds.length > 1 || targeting.templateIds.length > 1;
+}
+
+export function memoryNewHref(projectId?: string): string {
+  return buildRouteHash(`${MEMORY_LIST_PATH}/new`, projectId ? new URLSearchParams({ project: projectId }).toString() : '');
 }
 
 /** Push a route (a new history entry — back returns to where the user was). */

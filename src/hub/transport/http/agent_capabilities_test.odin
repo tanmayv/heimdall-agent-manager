@@ -1,6 +1,8 @@
+#+feature dynamic-literals
 package http
 
 import "core:fmt"
+import "core:encoding/json"
 import "core:log"
 import "core:strings"
 import "core:testing"
@@ -111,7 +113,7 @@ cap_memory :: proc(t: ^testing.T, f: ^Capabilities_Fixture, status := "active", 
 		{
 			`{"type":"fact","title":"Memory","body":"secret","status":"`,
 			status,
-			`","proposed_by_instance_id":"forged"}`,
+			`","scope":"global","proposed_by_instance_id":"forged"}`,
 		},
 	)
 	resp := create_memory_handler(&f.ch, cap_req(f, "POST", "/api/v1/memories", body, user))
@@ -260,7 +262,7 @@ test_agent_creates_active_memory_without_approval :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.proposed_by_instance_id, f.wire.instance_id)
 	rows := cap_rows(t, f); testing.expect_value(t, len(rows), 1)
 	if len(rows) >
-	   0 {testing.expect_value(t, rows[0].resource_kind, "memory"); testing.expect_value(t, rows[0].action, "create"); testing.expect_value(t, strings.join(rows[0].fields, ","), "type,title,body,status")}
+	   0 {testing.expect_value(t, rows[0].resource_kind, "memory"); testing.expect_value(t, rows[0].action, "create"); testing.expect_value(t, strings.join(rows[0].fields, ","), "type,title,body,status,scope")}
 }
 @(test)
 test_agent_memory_create_status_validation :: proc(t: ^testing.T) {
@@ -291,7 +293,7 @@ test_agent_updates_and_archives_active_memory :: proc(t: ^testing.T) {
 	path := fmt.tprintf("/api/v1/memories/%s", id)
 	cap_status(
 		t,
-		patch_memory_handler(&f.ch, cap_req(f, "PATCH", path, `{"title":"","body":"changed","project_ids":[]}`)),
+		patch_memory_handler(&f.ch, cap_req(f, "PATCH", path, `{"title":"","body":"changed","scope":"global"}`)),
 		200,
 	)
 	m, _, _ := iface.content_get_memory(
@@ -302,7 +304,7 @@ test_agent_updates_and_archives_active_memory :: proc(t: ^testing.T) {
 	m, _, _ = iface.content_get_memory(&f.content_repo, id); testing.expect_value(t, m.status, "archived")
 	rows := cap_rows(t, f); testing.expect_value(t, len(rows), 3)
 	if len(rows) ==
-	   3 {testing.expect_value(t, rows[0].action, "archive"); testing.expect_value(t, len(rows[0].fields), 0); testing.expect_value(t, rows[1].action, "update"); testing.expect_value(t, strings.join(rows[1].fields, ","), "title,body,project_ids")}
+	   3 {testing.expect_value(t, rows[0].action, "archive"); testing.expect_value(t, len(rows[0].fields), 0); testing.expect_value(t, rows[1].action, "update"); testing.expect_value(t, strings.join(rows[1].fields, ","), "title,body,scope")}
 }
 @(test)
 test_agent_archive_refuses_pending_memory :: proc(t: ^testing.T) {
@@ -346,7 +348,7 @@ test_agent_memory_routes_refuse_other_owner :: proc(t: ^testing.T) {
 	cap_status(t, patch_memory_handler(&f.ch, cap_req(f, "PATCH", path, `{"body":"attack"}`)), 404)
 	cap_status(t, memory_action_handler(&f.ch, cap_req(f, "POST", fmt.tprintf("%s/archive", path), "")), 404)
 	p, _, _ := project_service.create(&f.projects, auth, {name = "Foreign", default_path = "/foreign"})
-	body := strings.concatenate({`{"type":"fact","body":"attack","project_ids":["`, string(p.project_id), `"]}`})
+	body := strings.concatenate({`{"type":"fact","body":"attack","project_id":"`, string(p.project_id), `"}`})
 	resp := create_memory_handler(
 		&f.ch,
 		cap_req(f, "POST", "/api/v1/memories", body),
@@ -572,4 +574,42 @@ test_user_memory_and_project_routes_unchanged :: proc(t: ^testing.T) {
 		200,
 	)
 	testing.expect_value(t, len(cap_rows(t, f)), 0)
+}
+
+@(test)
+test_agent_memory_uses_current_project_and_optional_role :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := cap_setup(t)
+	defer cap_destroy(f)
+	h := Agent_Action_Handlers{auth=&f.wire.auth_svc, agents=&f.wire.ag_svc, content=&f.content}
+	body := mq_http_seal("Sealed memory scope fixture")
+	call := proc(h: ^Agent_Action_Handlers, f: ^Capabilities_Fixture, body: string, fields: json.Object = nil) -> Response {
+		params := make(json.Object, context.temp_allocator)
+		params["type"] = json.String("fact")
+		params["body"] = json.String(body)
+		for key, val in fields do params[key] = val
+		payload, _ := json.marshal(json.Object{"params"=params}, allocator=context.temp_allocator)
+		return agent_action_memory_propose_handler(h, cap_req(f, "POST", "/api/v1/agent-actions/memory/propose", string(payload)))
+	}
+	missing := call(&h, f, body)
+	cap_status(t, missing, 400)
+	testing.expect(t, strings.contains(missing.body, "--global"))
+	global := call(&h, f, body, json.Object{"scope"=json.String("global")})
+	cap_status(t, global, 201)
+	m, found, _ := iface.content_get_memory(&f.content_repo, json_string(global.body, "memory_id"))
+	testing.expect(t, found && len(m.project_ids) == 0 && m.body == body)
+	project := cap_project(t, f)
+	if !testing.expect(t, project != "") do return
+	testing.expect(t, sqlite.exec(&f.wire.conn, fmt.tprintf("UPDATE agent_instances SET project_id='%s' WHERE agent_instance_id='%s'", project, f.wire.instance_id)))
+	proposed := call(&h, f, body, json.Object{"template_id"=json.String("tmpl_reviewer")})
+	cap_status(t, proposed, 201)
+	m, found, _ = iface.content_get_memory(&f.content_repo, json_string(proposed.body, "memory_id"))
+	if !testing.expect(t, found && len(m.project_ids) == 1 && len(m.template_ids) == 1) do return
+	testing.expect(t, string(m.project_ids[0]) == project && m.template_ids[0] == "tmpl_reviewer")
+	testing.expect(t, m.status == "pending" && m.body == body && len(m.agent_ids) == 0 && len(m.bridge_ids) == 0)
+	cap_status(t, call(&h, f, body, json.Object{"agent_ids"=json.Array{}}), 400)
+	cap_status(t, call(&h, f, body, json.Object{"bridge_id"=json.String("brg_x")}), 400)
+	testing.expect(t, sqlite.exec(&f.wire.conn, `INSERT INTO projects (project_id,owner_user_id,name,slug,default_path,state,created_at,updated_at)
+		VALUES ('proj_scope_foreign','another-owner','Foreign','foreign','/repo','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`))
+	cap_status(t, call(&h, f, body, json.Object{"project_id"=json.String("proj_scope_foreign")}), 404)
 }

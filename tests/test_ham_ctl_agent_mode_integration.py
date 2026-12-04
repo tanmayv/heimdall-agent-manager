@@ -7,7 +7,9 @@ Builds ham-ctl, stands up a mock JSONL v1 TCP endpoint, and drives the real
 - success response passthrough,
 - clear offline error when the endpoint is unreachable.
 """
+import base64
 import json
+import struct
 import os
 import socket
 import subprocess
@@ -68,8 +70,16 @@ class MockEndpoint:
         self.listener.close()
 
 
+def fixture_vault():
+    # HKR2 with one synthetic epoch. Never use a developer's real keyring.
+    user = b"cli-scope-test"
+    raw = b"HKR2" + struct.pack(">H", len(user)) + user + bytes(range(1, 9))
+    raw += struct.pack(">IHI", 1, 1, 1) + bytes(range(32))
+    return base64.b64encode(raw).decode("ascii")
+
+
 def run_agent(args, env_extra=None):
-    env = dict(os.environ)
+    env = dict(os.environ, HEIMDALL_VAULT_KEYRING=fixture_vault())
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(
@@ -142,8 +152,7 @@ def main():
             "start-success subcommand must map to agent.start_success")
 
     # --- H8: memory propose forwards scope flags into params ----------------
-    # The hub already honors template_id/project_id/bridge_id/agent_id; this
-    # asserts the CLI actually sends them (previously it dropped every scope).
+    # Only the selected project and role cross the proposal wire.
     mock3 = MockEndpoint()
     t3 = threading.Thread(target=mock3.serve_once)
     t3.start()
@@ -151,8 +160,7 @@ def main():
         "--bridge-endpoint", f"tcp:127.0.0.1:{mock3.port}",
         "--agent-token", "hlat_mem", "memory", "propose",
         "--type", "habit", "--title", "Reviewer checklist", "--body", "do X",
-        "--template-id", "tmpl_rev", "--project-id", "proj_1",
-        "--bridge-id", "brg_1", "--agent-id", "agt_9",
+        "--template", "tmpl_rev", "--project", "proj_1",
     ])
     t3.join(timeout=10)
     mock3.close()
@@ -161,15 +169,15 @@ def main():
     require(req3["method"] == "agent.memory.propose",
             "memory propose must map to agent.memory.propose")
     p3 = req3["params"]
-    require(p3.get("type") == "habit" and p3.get("title") == "Reviewer checklist",
-            "type/title must be forwarded")
-    require(p3.get("template_ids") == ["tmpl_rev"], "--template-id must forward template_ids")
-    require(p3.get("project_ids") == ["proj_1"], "--project-id must forward project_ids")
-    require(p3.get("bridge_ids") == ["brg_1"], "--bridge-id must forward bridge_ids")
-    require(p3.get("agent_ids") == ["agt_9"], "--agent-id must forward agent_ids")
+    require(p3.get("type") == "habit" and p3.get("title", "").startswith("vault:v2:"),
+            "type is readable but title must be sealed")
+    require(p3.get("scope") == "project" and p3.get("project_id") == "proj_1",
+            "--project must select one project")
+    require(p3.get("template_id") == "tmpl_rev", "--template must select one role")
+    require(not {"agent_ids", "bridge_ids", "project_ids", "template_ids"}.intersection(p3),
+            "legacy targeting fields must not cross the wire")
 
-    # --- H8: omitting scope flags must NOT emit empty scope keys ------------
-    # (so the hub's defaults apply: agent -> caller's own, others -> global).
+    # No scope flags lets the Hub use the current project.
     mock4 = MockEndpoint()
     t4 = threading.Thread(target=mock4.serve_once)
     t4.start()
@@ -182,6 +190,8 @@ def main():
     mock4.close()
     req4 = json.loads(mock4.captured)
     p4 = req4["params"]
+    require(not {"scope", "project_id", "template_id"}.intersection(p4),
+            "omitted scope must not broaden the audience or opt out of the server default")
     # --- cards create ------------------------------------------------------
     mock5 = MockEndpoint()
     t5 = threading.Thread(target=mock5.serve_once)
@@ -199,8 +209,8 @@ def main():
     req5 = json.loads(mock5.captured)
     require(req5["method"] == "agent.cards.create", "cards create method must match")
     p5 = req5["params"]
-    require(p5.get("title") == "Review PR", "title must match")
-    require(p5.get("rationale") == "Needs audit", "rationale must match")
+    require(p5.get("title", "").startswith("vault:v2:"), "card title must be sealed")
+    require(p5.get("rationale", "").startswith("vault:v2:"), "card rationale must be sealed")
     require(p5.get("operations") == [{"type": "task.create"}], "operations must match")
     require(p5.get("guard") == {"chain_idle": True}, "guard must match")
 

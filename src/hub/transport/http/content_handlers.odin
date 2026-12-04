@@ -69,6 +69,10 @@ create_memory_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		}
 		input.proposed_by_instance_id = auth.agent_instance_id
 	}
+	project_ids, template_ids, scope_err := memory_request_scope(req.body, content_service.memory_scope_instance_project(h.content, auth))
+	if scope_err.code != .None do return respond_error(scope_err, req.request_id)
+	input.project_ids = project_ids
+	input.template_ids = template_ids
 	m, saved, err := content_service.create_memory(h.content, auth, input)
 	if !saved do return respond_error(err, req.request_id)
 	record_agent_write(
@@ -90,7 +94,8 @@ patch_memory_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	auth, ok, resp := require_auth_any(h.auth, req)
 	if !ok do return resp
 	id := path_part(req.path, 4)
-	input, _ := memory_update_input(req.body)
+	input, _, scope_err := memory_request_update(req.body)
+	if scope_err.code != .None do return respond_error(scope_err, req.request_id)
 	m, updated, err := content_service.update_memory(h.content, auth, id, input)
 	if !updated do return respond_error(err, req.request_id)
 	record_agent_write(
@@ -121,7 +126,8 @@ memory_action_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	}
 	m: domain.Memory; good := false; err: domain.Domain_Error
 	if action == "approve" {
-		input, has_edits := memory_update_input(req.body)
+		input, has_edits, scope_err := memory_request_update(req.body)
+		if scope_err.code != .None do return respond_error(scope_err, req.request_id)
 		m, good, err = content_service.approve_memory(h.content, auth, id, input, has_edits)
 	} else if action == "reject" {
 		m, good, err = content_service.reject_memory(h.content, auth, id)
@@ -473,30 +479,49 @@ restart_stopped_conversation_instance :: proc(h:^Content_Handlers, auth:contract
  return true, {}
 }
 
-// memory_input reads the memory targeting lists as JSON string arrays:
-// agent_ids/project_ids/template_ids/bridge_ids. An omitted or empty array means
-// "applies to all" for that dimension.
-memory_input :: proc(body:string)->content_service.Memory_Input{
-	return content_service.Memory_Input{agent_ids=json_string_array(body,"agent_ids"),project_ids=json_project_id_array(body,"project_ids"),template_ids=json_string_array(body,"template_ids"),bridge_ids=json_string_array(body,"bridge_ids"),type=domain.memory_type_from_string(json_string(body,"type")),title=json_string(body,"title"),description=json_string(body,"description"),body=json_string(body,"body"),evidence=json_string(body,"evidence"),status=json_string(body,"status"),expires_at=json_string(body,"expires_at")}
+memory_input :: proc(body: string) -> content_service.Memory_Input {
+	return {type=domain.memory_type_from_string(json_string(body,"type")),title=json_string(body,"title"),description=json_string(body,"description"),body=json_string(body,"body"),evidence=json_string(body,"evidence"),status=json_string(body,"status"),expires_at=json_string(body,"expires_at")}
 }
-// json_project_id_array reads a JSON string array and maps it to Project_IDs.
-json_project_id_array :: proc(body, key: string) -> []domain.Project_ID {
-	ids := json_string_array(body, key)
-	out := make([]domain.Project_ID, len(ids))
-	for id, i in ids do out[i] = domain.Project_ID(id)
-	return out
+
+memory_legacy_scope_present :: proc(body: string) -> bool {
+	for key in ([]string{"agent_id", "bridge_id", "agent_ids", "bridge_ids", "project_ids", "template_ids"}) {
+		if jsonx.has_key(body, key, top_level_only = true) do return true
+	}
+	return false
 }
-// json_array_present reports whether key appears as a JSON array in body,
-// returning its string elements. Used for PATCH semantics where presence of the
-// key (even as an empty array) means "replace this dimension".
-json_array_present :: proc(body, key: string) -> ([]string, bool) {
-	needle := strings.concatenate({"\"", key, "\""}); defer delete(needle)
-	idx := strings.index(body, needle); if idx < 0 do return nil, false
-	rest := body[idx + len(needle):]
-	colon := strings.index_byte(rest, ':'); if colon < 0 do return nil, false
-	rest = strings.trim_space(rest[colon + 1:])
-	if len(rest) == 0 || rest[0] != '[' do return nil, false
-	return json_string_array(body, key), true
+
+memory_request_scope :: proc(body: string, current_project: domain.Project_ID = "") -> ([]domain.Project_ID, []string, domain.Domain_Error) {
+	if memory_legacy_scope_present(body) do return nil, nil, domain.domain_error(.Validation_Failed, "Use scope, project_id and template_id; legacy targeting cannot be written")
+	parsed, parse_err := json.parse_string(body, allocator = context.temp_allocator)
+	obj, is_object := parsed.(json.Object)
+	if parse_err != nil || !is_object do return nil, nil, domain.domain_error(.Validation_Failed, "memory input must be a JSON object")
+	for key in ([]string{"scope", "project_id", "template_id"}) {
+		if value, present := obj[key]; present {
+			t, is_text := value.(json.String)
+			if !is_text || (key == "scope" && t == "") || (key == "project_id" && t == "") {
+				return nil, nil, domain.domain_error(.Validation_Failed, strings.concatenate({"invalid memory ", key}, context.temp_allocator))
+			}
+		}
+	}
+	scope, _ := obj["scope"].(json.String)
+	project_id, _ := obj["project_id"].(json.String)
+	template_id, _ := obj["template_id"].(json.String)
+	return content_service.memory_scope_targets({scope=string(scope), project_id=string(project_id), template_id=string(template_id)}, current_project)
+}
+
+memory_request_update :: proc(body: string) -> (input: content_service.Memory_Update_Input, has_edits: bool, err: domain.Domain_Error) {
+	input, has_edits = memory_update_input(body)
+	if memory_legacy_scope_present(body) do return {}, false, domain.domain_error(.Validation_Failed, "Use scope, project_id and template_id; legacy targeting cannot be written")
+	for key in ([]string{"scope", "project_id", "template_id"}) {
+		if jsonx.has_key(body, key, top_level_only = true) {
+			input.project_ids, input.template_ids, err = memory_request_scope(body)
+			input.has_project_ids = true
+			input.has_template_ids = true
+			input.simplified_scope = true
+			return input, true, err
+		}
+	}
+	return
 }
 
 // json_property reports whether `key` is present in `body` and returns its value DECODED.
@@ -517,24 +542,6 @@ memory_update_input :: proc(body: string) -> (content_service.Memory_Update_Inpu
 	if val, ok := json_property(body, "evidence"); ok { input.evidence = val; input.has_evidence = true; has_any = true }
 	if val, ok := json_property(body, "type"); ok { input.type = domain.memory_type_from_string(val); input.has_type = true; has_any = true }
 	if val, ok := json_property(body, "expires_at"); ok { input.expires_at = val; input.has_expires_at = true; has_any = true }
-
-	// Targeting is replaced by dimension: the presence of an agent_ids /
-	// project_ids / template_ids / bridge_ids array (even empty) means "set this
-	// dimension to exactly these ids" (empty array = applies to all).
-	if vals, ok := json_array_present(body, "agent_ids"); ok {
-		input.agent_ids = vals; input.has_agent_ids = true; has_any = true
-	}
-	if vals, ok := json_array_present(body, "project_ids"); ok {
-		out := make([]domain.Project_ID, len(vals))
-		for id, i in vals do out[i] = domain.Project_ID(id)
-		input.project_ids = out; input.has_project_ids = true; has_any = true
-	}
-	if vals, ok := json_array_present(body, "bridge_ids"); ok {
-		input.bridge_ids = vals; input.has_bridge_ids = true; has_any = true
-	}
-	if vals, ok := json_array_present(body, "template_ids"); ok {
-		input.template_ids = vals; input.has_template_ids = true; has_any = true
-	}
 
 	return input, has_any
 }

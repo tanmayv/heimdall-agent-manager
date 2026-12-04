@@ -44,7 +44,7 @@ function memoryItem(id: string, extra: any = {}): any {
     operations: [{ op: 'memory.approve', label: 'Approve' }],
     details: { type: 'expertise', title: `Remember ${id}`, description: '', body: '## Rule\n\nUse **CAS** writes.', expires_at: '2026-10-16T16:00:00Z', proposer_name: 'soloist #21', agent_ids: ['agt_secret'], project_ids: [], bridge_ids: [], template_ids: [] },
     action_refs: { memory_id: `mem_secret_${id}`, agent_instance_id: 'inst_secret', chain_id: 'chain_secret_id' },
-    context: { chain_title: 'Attention deck rollout', agent_name: 'soloist #21', project_name: '', scope: { agents: ['codex-reviewer', 'soloist'], projects: [], bridges: [], templates: [] } },
+    context: { chain_title: 'Attention deck rollout', agent_name: 'soloist #21', project_name: '', scope: { legacy: true, projects: [], templates: [] } },
     ...extra,
   };
 }
@@ -1254,9 +1254,12 @@ test('a chat question, a memory and an action card show their own Markdown; perm
     assert.equal(h.q('[id$="-gist"]'), null, 'the line taken from the message is not repeated');
     assert.ok(button(h, 'Yes'));
   }, { unlocked: true });
-  await withDeck([memoryItem('one')], async (h) => {
+  const memory = memoryItem('one');
+  memory.context.scope = { legacy: false, projects: ['Platform'], templates: ['Reviewer'] };
+  await withDeck([memory], async (h) => {
     await settle(h);
     assert.equal(h.q('[data-debug-id$="-body"] strong').textContent, 'CAS');
+    assert.match(h.q('article').textContent, /Project Platform · Role Reviewer/);
   }, { unlocked: true, routes: { '/memories/mem_secret_one': { memory_id: 'mem_secret_one', title: 't', body: '## Rule\n\nUse **CAS** writes.' } } });
   const proposal = { card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Archive chains', gist: ['Review it.'], operation_labels: [], action_refs: {}, context: {}, reason: 'approval' };
   await withDeck([proposal], async (h) => {

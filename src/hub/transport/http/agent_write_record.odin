@@ -52,10 +52,9 @@ AGENT_WRITE_MEMORY_FIELDS :: []string {
 	"evidence",
 	"status",
 	"expires_at",
-	"agent_ids",
-	"project_ids",
-	"bridge_ids",
-	"template_ids",
+	"scope",
+	"project_id",
+	"template_id",
 }
 AGENT_WRITE_AGENT_FIELDS :: []string{"name", "slug", "template_id", "instructions", "permission_mode", "memory_budget_bytes"}
 
@@ -67,9 +66,6 @@ agent_write_memory_update_fields :: proc(input: content_service.Memory_Update_In
 	if input.has_body do append(&fields, "body")
 	if input.has_evidence do append(&fields, "evidence")
 	if input.has_expires_at do append(&fields, "expires_at")
-	if input.has_agent_ids do append(&fields, "agent_ids")
-	if input.has_project_ids do append(&fields, "project_ids")
-	if input.has_bridge_ids do append(&fields, "bridge_ids")
-	if input.has_template_ids do append(&fields, "template_ids")
+	if input.simplified_scope do append(&fields, "scope")
 	return fields[:]
 }

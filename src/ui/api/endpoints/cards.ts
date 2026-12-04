@@ -297,7 +297,7 @@ export const cardsApi = heimdallApi.injectEndpoints({
       invalidatesTags: (_result, _error, arg) => [
         { type: 'Cards' as const, id: 'LIST' },
         { type: 'Card' as const, id: arg.cardId || arg.id || '' },
-        { type: 'Memory' as const, id: 'LIST' },
+        { type: 'Memory' as const },
         { type: 'Chain' as const, id: 'LIST' },
         { type: 'Task' as const, id: 'LIST' },
       ],
@@ -360,6 +360,7 @@ export const cardsApi = heimdallApi.injectEndpoints({
 export const {
   useListCardsQuery,
   useGetCardQuery,
+  useCreateCardMutation,
   useAcceptCardMutation,
   useRejectCardMutation,
   useDiscardCardMutation,

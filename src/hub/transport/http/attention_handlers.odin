@@ -258,13 +258,10 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 	write_handler_json_string(b, item.ctx.project_name)
 	strings.write_byte(b, '"')
 	if item.ctx.has_scope {
-		// Memory proposals: who/what it applies to, by name; [] = all.
-		strings.write_string(b, `,"scope":{"agents":`)
-		write_attention_name_list(b, item.ctx.scope_agents)
+		strings.write_string(b, `,"scope":{"legacy":`)
+		strings.write_string(b, "true" if item.ctx.legacy_scope else "false")
 		strings.write_string(b, `,"projects":`)
 		write_attention_name_list(b, item.ctx.scope_projects)
-		strings.write_string(b, `,"bridges":`)
-		write_attention_name_list(b, item.ctx.scope_bridges)
 		strings.write_string(b, `,"templates":`)
 		write_attention_name_list(b, item.ctx.scope_templates)
 		strings.write_byte(b, '}')

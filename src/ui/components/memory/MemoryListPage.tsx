@@ -624,7 +624,7 @@ export default function MemoryListPage({ selectedId = '' }: { selectedId?: strin
         icon="spark"
         title="No memories yet"
         description="Memories are durable facts, habits and skills your agents carry between sessions. Create one, or let an agent propose it."
-        action={<Button variant="primary" onClick={() => navigateTo(memoryNewHref())}>New memory</Button>}
+        action={<Button variant="primary" onClick={() => navigateTo(memoryNewHref(urlState.project))}>New memory</Button>}
       />
     );
   }
@@ -1014,7 +1014,7 @@ export default function MemoryListPage({ selectedId = '' }: { selectedId?: strin
           variant="primary"
           data-debug-id="memory-new-btn"
           leading={<Icon name="plus" size="sm" />}
-          onClick={() => navigateTo(memoryNewHref())}
+          onClick={() => navigateTo(memoryNewHref(urlState.project))}
         >
           New memory
         </Button>

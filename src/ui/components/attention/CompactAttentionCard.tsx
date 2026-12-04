@@ -161,6 +161,17 @@ function DetailsFailed({ debug, retry, busy }: { debug: string; retry: () => voi
 }
 
 /** A proposed memory's own words. */
+function MemoryAudience({ scope }: { scope: NonNullable<AttentionItem['context']['scope']> }) {
+  if (scope.legacy) return <p className="text-sm text-muted">Legacy audience. Review its scope in Memory settings.</p>;
+  return (
+    <p className="text-sm text-muted">
+      {scope.projects[0] ? <>Project <CardName value={scope.projects[0]} fallback="selected project" /></> : 'Global'}
+      {' · '}
+      {scope.templates[0] ? <>Role <CardName value={scope.templates[0]} fallback="selected role" /></> : 'Any role'}
+    </p>
+  );
+}
+
 function memoryText(memory: any): string {
   return [memory?.description, memory?.body].filter((part, i, all) => typeof part === 'string' && part.trim() && all.indexOf(part) === i).join('\n\n');
 }
@@ -379,6 +390,10 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
         const results = await Promise.allSettled(sent.map((row) => operation(row)));
         failed = sent.filter((_, i) => results[i].status === 'rejected').map(hideKey);
         invalidate(sent.length > 1 && failed.length > 0);
+        if (sent.some((row, i) => results[i].status === 'fulfilled' &&
+            (row.kind === 'memory' || row.provider === 'memory_scope_migration'))) {
+          dispatch(heimdallApi.util.invalidateTags(['Memory']));
+        }
         const rejected = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
         if (rejected) throw rejected.reason;
       },
@@ -740,6 +755,9 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
             {(item.plan_count ?? 0) > 1 ? <span className="text-xs text-muted">{item.plan_count} plans{item.plan_count! > 3 ? ' · More in the ticket' : ''}</span> : null}
           </div>
         ) : null}
+        {item.kind === 'memory' && !grouped && item.context.scope && (
+          <MemoryAudience scope={item.context.scope} />
+        )}
         {item.kind === 'approval' && item.operation_labels?.length ? (
           <div data-debug-id={`${debug}-operations`} className="text-sm">
             <p className="text-muted">Approving will:</p>

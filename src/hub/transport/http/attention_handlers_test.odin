@@ -65,11 +65,11 @@ test_attention_item_json_memory_golden :: proc(t: ^testing.T) {
 			action_refs_json = `{"memory_id":"mem_1","agent_instance_id":"inst_1","chain_id":"chain_1"}`,
 		},
 		reason = "memory_proposal", urgency = "info", primary_op = "memory.approve",
-		ctx = card_service.Attention_Item_Context{chain_title = "vault:v2:c==", agent_name = "soloist #21", has_scope = true, scope_agents = []string{"codex-reviewer"}, scope_projects = []string{"vault:v2:p=="}},
+		ctx = card_service.Attention_Item_Context{chain_title = "vault:v2:c==", agent_name = "soloist #21", has_scope = true, legacy_scope = true, scope_projects = []string{"vault:v2:p=="}},
 	}
 	b := strings.builder_make(context.temp_allocator)
 	write_attention_item_json(&b, item)
-	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_mem_mem_1","kind":"memory","provider":"memory_proposal","reason":"memory_proposal","urgency":"info","status":"pending","snoozed":false,"snooze_until":"","attention_since":"2026-10-01T03:00:00Z","title":"vault:v2:t==","rationale":"Waiting on your approval","primary_op":"memory.approve","operations":[{"op":"memory.approve","label":"Approve","args":{"memory_id":"mem_1"}}],"details":{"type":"fact","title":"vault:v2:t==","description":"","body":"vault:v2:b==","expires_at":"2026-10-02T03:00:00Z","proposer_name":"soloist #21","agent_ids":["agt_1"],"project_ids":[],"bridge_ids":[],"template_ids":[]},"action_refs":{"memory_id":"mem_1","agent_instance_id":"inst_1","chain_id":"chain_1"},"context":{"chain_id":"","chain_title":"vault:v2:c==","agent_name":"soloist #21","project_name":"","scope":{"agents":["codex-reviewer"],"projects":["vault:v2:p=="],"bridges":[],"templates":[]}}}`)
+	testing.expect_value(t, strings.to_string(b), `{"card_id":"crd_mem_mem_1","kind":"memory","provider":"memory_proposal","reason":"memory_proposal","urgency":"info","status":"pending","snoozed":false,"snooze_until":"","attention_since":"2026-10-01T03:00:00Z","title":"vault:v2:t==","rationale":"Waiting on your approval","primary_op":"memory.approve","operations":[{"op":"memory.approve","label":"Approve","args":{"memory_id":"mem_1"}}],"details":{"type":"fact","title":"vault:v2:t==","description":"","body":"vault:v2:b==","expires_at":"2026-10-02T03:00:00Z","proposer_name":"soloist #21","agent_ids":["agt_1"],"project_ids":[],"bridge_ids":[],"template_ids":[]},"action_refs":{"memory_id":"mem_1","agent_instance_id":"inst_1","chain_id":"chain_1"},"context":{"chain_id":"","chain_title":"vault:v2:c==","agent_name":"soloist #21","project_name":"","scope":{"legacy":true,"projects":["vault:v2:p=="],"templates":[]}}}`)
 }
 
 @(test)

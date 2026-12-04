@@ -16,7 +16,7 @@ MCP_FIELD_NAMES := [?]string{
 	"include_content","inputs","instructions","issue_id","limit","manifest_path","max_parallel","memory_id","model","model_cursor","model_limit",
 	"name","operation_tool","overrides","paused","permission_mode","priority","project_id","project_ids","provider",
 	"provider_profile","reason","release","repo_url","request_id","requires_user_approval","retry_request_id","review_reserve",
-	"reviewers","role","roles","run_id","scope_type","script","slug","state","status","summary","supports","target_id","task_id","template_id",
+	"reviewers","role","roles","run_id","scope","scope_type","script","slug","state","status","summary","supports","target_id","task_id","template_id",
 	"template_ids","timeout_ms","title","type","vcs_kind","version","work_revision",
 }
 mcp_refuse :: proc(refusal:string)->(mcp.Control_Arguments,bool) {

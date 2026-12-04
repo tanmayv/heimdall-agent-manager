@@ -98,7 +98,7 @@ export type AttentionMemoryDetails = {
 };
 
 /** Who/what a memory applies to, by name (names may be ciphertext). [] = all. */
-export type AttentionScope = { agents: string[]; projects: string[]; bridges: string[]; templates: string[] };
+export type AttentionScope = { legacy: boolean; projects: string[]; templates: string[] };
 
 /** A live agent blocker (never stored). input is the capped tool input object. */
 export type AttentionBlockerDetails = {

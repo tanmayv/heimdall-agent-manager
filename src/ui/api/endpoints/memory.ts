@@ -5,25 +5,13 @@ import { encryptVaultText, decryptVaultText, isVaultArmored, getActiveVaultKey }
 import { encryptMemoryFields, decryptMemoryRecord } from "../../utils/vaultMemories";
 export { type Memory, isMemoryExpired } from "../../components/memory/memoryModel";
 
-// Memory targeting is a LIST per dimension (T1 contract): agent_ids/project_ids/
-// bridge_ids/template_ids as JSON string arrays where empty = applies to all.
-// The TS API exposes these as camelCase string[] (agentIds/projectIds/
-// bridgeIds/templateIds) and sends the snake_case arrays on the wire. The old
-// scalar/target_* single-value fields are gone (no back-compat).
-export type MemoryTargeting = {
-  agentIds?: string[];
-  projectIds?: string[];
-  bridgeIds?: string[];
-  templateIds?: string[];
+// New and edited audiences use a singleton project and optional role.
+export type MemoryScopeInput = {
+  scope?: "project" | "global";
+  projectId?: string;
+  templateId?: string;
 };
 
-// List FILTERS are one id per dimension, deliberately — and deliberately NOT
-// `MemoryTargeting`. The hub's `memory_filter_query` (content_handlers.odin:690-698)
-// splits a dimension's value on the first comma and uses ONLY that token, so a
-// multi-value filter is silently truncated: sending three ids filters by one. A
-// single id per dimension is the honest match to the endpoint. (Writes are a
-// different matter — POST/PATCH really do take lists, so `MemoryTargeting` stays
-// on the mutation inputs.)
 export type MemoryListFilter = {
   status?: string;
   type?: string;
@@ -156,7 +144,7 @@ export type CreateMemoryInput = {
   status?: string;
   proposalAction?: string;
   memoryId?: string;
-} & MemoryTargeting;
+} & MemoryScopeInput;
 
 export type UpdateMemoryInput = {
   memoryId: string;
@@ -166,7 +154,7 @@ export type UpdateMemoryInput = {
   evidence?: string;
   type?: string;
   expectedVersion?: number;
-} & MemoryTargeting;
+} & MemoryScopeInput;
 
 export type ApproveMemoryInput = {
   memoryId?: string;
@@ -178,19 +166,10 @@ export type ApproveMemoryInput = {
   body?: string;
   evidence?: string;
   type?: string;
-} & MemoryTargeting;
+} & MemoryScopeInput;
 
-// buildTargetingBody maps the camelCase targeting lists to the wire field names,
-// emitting an array (possibly empty) only for dimensions the caller provided.
-// Empty/blank ids are dropped. Omitting a dimension lets the hub default apply.
-function buildTargetingBody(input: MemoryTargeting): Record<string, string[]> {
-  const clean = (ids?: string[]) => (ids || []).map((id) => String(id || "").trim()).filter(Boolean);
-  const out: Record<string, string[]> = {};
-  if (input.agentIds !== undefined) out.agent_ids = clean(input.agentIds);
-  if (input.projectIds !== undefined) out.project_ids = clean(input.projectIds);
-  if (input.bridgeIds !== undefined) out.bridge_ids = clean(input.bridgeIds);
-  if (input.templateIds !== undefined) out.template_ids = clean(input.templateIds);
-  return out;
+function buildScopeBody({ scope, projectId, templateId }: MemoryScopeInput) {
+  return { scope, project_id: projectId, template_id: templateId };
 }
 
 // memoryErrorText is the shared `apiErrorText` under the name memory's callers
@@ -308,14 +287,14 @@ export const memoryApi = heimdallApi.injectEndpoints({
             }
           }
 
-          const { agentIds, projectIds, bridgeIds, templateIds, ...rest } = payload;
+          const { scope, projectId, templateId, ...rest } = payload;
           const data = await cookieMutation("/memories", "POST", {
             ...rest,
             ...(title !== undefined ? { title } : {}),
             ...(description !== undefined ? { description } : {}),
             ...(body !== undefined ? { body } : {}),
             ...(evidence !== undefined ? { evidence } : {}),
-            ...buildTargetingBody({ agentIds, projectIds, bridgeIds, templateIds }),
+            ...buildScopeBody({ scope, projectId, templateId }),
           });
           return { data };
         } catch (error: any) {
@@ -351,14 +330,14 @@ export const memoryApi = heimdallApi.injectEndpoints({
             }
           }
 
-          const { agentIds, projectIds, bridgeIds, templateIds, ...rest } = payload;
+          const { scope, projectId, templateId, ...rest } = payload;
           const data = await cookieMutation("/memories", "POST", {
             ...rest,
             ...(title !== undefined ? { title } : {}),
             ...(description !== undefined ? { description } : {}),
             ...(body !== undefined ? { body } : {}),
             ...(evidence !== undefined ? { evidence } : {}),
-            ...buildTargetingBody({ agentIds, projectIds, bridgeIds, templateIds }),
+            ...buildScopeBody({ scope, projectId, templateId }),
           });
           return { data };
         } catch (error: any) {
@@ -374,7 +353,7 @@ export const memoryApi = heimdallApi.injectEndpoints({
           const isUnlocked = Boolean(state?.vault?.isUnlocked);
           const activeKey = getActiveVaultKey();
 
-          const { agentIds, projectIds, bridgeIds, templateIds, ...rest } = payload;
+          const { scope, projectId, templateId, ...rest } = payload;
           const body: Record<string, any> = { ...rest };
           if (payload.title !== undefined) {
             body.title =
@@ -401,7 +380,7 @@ export const memoryApi = heimdallApi.injectEndpoints({
                 : payload.evidence;
           }
 
-          const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}`, "PATCH", { ...body, ...buildTargetingBody({ agentIds, projectIds, bridgeIds, templateIds }) });
+          const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}`, "PATCH", { ...body, ...buildScopeBody({ scope, projectId, templateId }) });
           return { data };
         } catch (error: any) {
           return { error: { status: "CUSTOM_ERROR", error: String(error?.message || error) } as any };
@@ -424,7 +403,7 @@ export const memoryApi = heimdallApi.injectEndpoints({
           const isUnlocked = Boolean(state?.vault?.isUnlocked);
           const activeKey = getActiveVaultKey();
 
-          const { memoryId: _m, proposalId: _p, decision: _d, agentIds, projectIds, bridgeIds, templateIds, ...edits } = arg;
+          const { memoryId: _m, proposalId: _p, decision: _d, scope, projectId, templateId, ...edits } = arg;
           const body: Record<string, any> = { ...edits };
           if (edits.title !== undefined) {
             body.title =
@@ -451,7 +430,7 @@ export const memoryApi = heimdallApi.injectEndpoints({
                 : edits.evidence;
           }
 
-          const postBody = { ...body, ...buildTargetingBody({ agentIds, projectIds, bridgeIds, templateIds }) };
+          const postBody = { ...body, ...buildScopeBody({ scope, projectId, templateId }) };
           const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}/approve`, "POST", postBody);
           return { data };
         } catch (error: any) {

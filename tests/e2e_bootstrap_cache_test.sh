@@ -88,9 +88,9 @@ echo "$OUT2" | grep -q "manifest HIT (304)" || fail "warm: expected manifest HIT
 [ "$(echo "$OUT2" | grep -c "blob FETCH (hub)")" -eq 0 ] || fail "warm: expected ZERO blob fetches"
 [ "$(echo "$OUT2" | grep -c "blob HIT (disk)")" -ge 4 ] || fail "warm: expected disk HITs"
 
-echo "[e2e] adding an agent-scoped memory"
+echo "[e2e] adding a global memory"
 curl -sf -m5 "${U[@]}" -X POST "http://$H/api/v1/memories" -H 'Content-Type: application/json' \
-  -d "{\"type\":\"fact\",\"title\":\"E2E Rule\",\"body\":\"Always cite the run id.\",\"agent_id\":\"$AID\",\"status\":\"active\"}" >/dev/null
+  -d "{\"type\":\"fact\",\"title\":\"E2E Rule\",\"body\":\"Always cite the run id.\",\"scope\":\"global\",\"status\":\"active\"}" >/dev/null
 
 echo "######## (3) AFTER_MEMORY ########"
 OUT3=$("$HARNESS" "http://$H" "$BT" "$AID" "$CACHE" after_memory 2>&1); echo "$OUT3"

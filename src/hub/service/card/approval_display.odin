@@ -57,6 +57,7 @@ approval_operation_fallback :: proc(op: string) -> string {
 	case "memory.approve": return "Approve the memory"
 	case "memory.reject": return "Reject the memory"
 	case "memory.update": return "Update the memory"
+	case "memory.rescope": return "Move the memory to the selected project and role scope"
 	case "memory.delete": return "Delete the memory"
 	case "memory.archive": return "Archive the memory"
 	case "memory.create": return "Create a memory"
