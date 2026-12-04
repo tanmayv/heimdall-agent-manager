@@ -115,6 +115,7 @@ export interface CallEnvironment {
 }
 const PRE_ROLL = 10; // 10 Silero v5 frames at 32ms, inclusive of the onset frame.
 const MAX_UTTERANCE_FRAMES = 1750; // 56s, below the relay cap.
+const MAX_ENDED_SPEAKER_SEGMENTS = 3; // Keep one additional slot for live capture.
 const BUFFER_LIMIT = 256 * 1024;
 const PAUSE_GRACE_MS = 120_000;
 const PING_TIMEOUT_MS = 65_000;
@@ -297,6 +298,7 @@ interface Run {
   ring: Float32Array[];
   speech?: Utterance;
   speakerCandidate?: SpeakerCandidate;
+  endedSpeakerSegments?: SpeakerCandidate[];
   transcriptUtterance?: string;
   transcriptTimer?: ReturnType<typeof setTimeout>;
   recentOutput: EchoOutput[];
@@ -745,7 +747,7 @@ export class CallManager {
     catch { this.pause(r, 'socket_send_failed'); return false; }
   }
   private closeAttachment(r: Run, keepStatus = false) {
-    this.dropSpeaker(r, 'capture closed');
+    this.clearSpeaker(r, 'capture closed');
     this.clearTranscript(r);
     clearTimeout(r.watchdog);
     clearTimeout(r.statusTimer);
@@ -907,7 +909,7 @@ export class CallManager {
     // available for commands, so do not send the relay's hard mute.
     r.ring = [];
     r.held = false;
-    this.dropSpeaker(r, 'mute changed');
+    this.clearSpeaker(r, 'mute changed');
     if (muted) {
       this.clearRetrySpeech(r);
       r.overlap = undefined;
@@ -982,7 +984,7 @@ export class CallManager {
       r.ring.push(frame);
       if (r.ring.length > PRE_ROLL) r.ring.shift();
     }
-    if (locked && r.speakerCandidate && !r.speakerCandidate.ended) {
+    if (locked && r.speakerCandidate) {
       const candidate = r.speakerCandidate;
       candidate.speech.frames.push(frame);
       candidate.totalSamples += frame.length;
@@ -1046,7 +1048,7 @@ export class CallManager {
     if (!this.isCurrent(r) || !r.ready) return;
     r.held = true;
     if (r.profile.speaker_lock?.enabled) {
-      this.dropSpeaker(r, 'superseded by new speech');
+      if (r.speakerCandidate) this.dropSpeaker(r, r.speakerCandidate, 'superseded by new speech');
       const frames = r.ring;
       r.ring = [];
       const onset = Math.min(onsetSamples, frames.at(-1)?.length ?? 0);
@@ -1103,12 +1105,21 @@ export class CallManager {
       ...fields,
     }, r.turn);
   }
-  private dropSpeaker(r: Run, reason: string) {
-    const candidate = r.speakerCandidate;
-    if (!candidate) return;
-    r.speakerCandidate = undefined;
+  private unlinkSpeaker(r: Run, candidate: SpeakerCandidate) {
+    if (r.speakerCandidate === candidate) r.speakerCandidate = undefined;
+    const ended = r.endedSpeakerSegments;
+    if (!ended) return;
+    const index = ended.indexOf(candidate);
+    if (index >= 0) ended.splice(index, 1);
+  }
+  private dropSpeaker(r: Run, candidate: SpeakerCandidate, reason?: string) {
+    this.unlinkSpeaker(r, candidate);
     candidate.speech.frames = [];
-    if (!candidate.speech.speakerVerified) this.reportSpeaker(r, candidate, { accepted: false, reason });
+    if (reason && !candidate.speech.speakerVerified) this.reportSpeaker(r, candidate, { accepted: false, reason });
+  }
+  private clearSpeaker(r: Run, reason: string) {
+    if (r.speakerCandidate) this.dropSpeaker(r, r.speakerCandidate, reason);
+    while (r.endedSpeakerSegments?.length) this.dropSpeaker(r, r.endedSpeakerSegments[0], reason);
   }
   private checkSpeaker(r: Run, candidate: SpeakerCandidate) {
     if (candidate.speech.speakerVerified || candidate.checking ||
@@ -1142,9 +1153,9 @@ export class CallManager {
       skip = 0;
     }
     const active = activeSeconds(audio);
-    const minimum = opus || candidate.ended ? SPEAKER_MIN_SECONDS : this.speakerHoldSamples() / VAD_SAMPLE_RATE;
+    const minimum = opus ? SPEAKER_MIN_SECONDS : this.speakerHoldSamples() / VAD_SAMPLE_RATE;
     if (active < minimum) {
-      if (candidate.ended) this.dropSpeaker(r, 'not enough clear speech');
+      if (candidate.ended) this.dropSpeaker(r, candidate, 'not enough clear speech');
       else candidate.nextCheck = candidate.totalSamples + VAD_SAMPLE_RATE / 10;
       return;
     }
@@ -1152,34 +1163,35 @@ export class CallManager {
     const threshold = lock?.threshold ?? SPEAKER_THRESHOLD;
     if (lock?.model !== SPEAKER_MODEL || lock.dim !== SPEAKER_DIM || !lock.embedding ||
         !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
-      this.dropSpeaker(r, 'speaker enrollment unavailable');
+      this.dropSpeaker(r, candidate, 'speaker enrollment unavailable');
       return;
     }
     const enrollment = lock.embedding;
     candidate.checking = true;
-    const current = () => this.isCurrent(r) && r.ready && r.speakerCandidate === candidate;
+    const current = () => this.isCurrent(r) && r.ready &&
+      (r.speakerCandidate === candidate || r.endedSpeakerSegments?.includes(candidate));
     void this.speakerModel().embed(audio, VAD_SAMPLE_RATE).then(({ embedding, ms }) => {
       if (!current()) return;
       const score = speakerCosine(enrollment, embedding);
       const accepted = score >= threshold;
       this.reportSpeaker(r, candidate, { accepted, score, verificationMs: ms, activeMs: active * 1000,
         reason: accepted ? undefined : 'below threshold' });
-      if (!accepted) {
-        r.speakerCandidate = undefined;
-        candidate.speech.frames = [];
-        return;
-      }
-      candidate.speech.speakerVerified = true;
+      if (accepted) candidate.speech.speakerVerified = true;
+      else this.dropSpeaker(r, candidate);
       this.admitSpeaker(r);
     }).catch(() => {
-      if (current()) this.dropSpeaker(r, 'speaker verification failed');
+      if (!current()) return;
+      this.dropSpeaker(r, candidate, 'speaker verification failed');
+      this.admitSpeaker(r);
     });
   }
   private admitSpeaker(r: Run) {
-    const candidate = r.speakerCandidate;
-    if (!candidate?.speech.speakerVerified || r.speech) return;
+    // A completed VAD segment stays queued while the next physical burst is
+    // captured. Admit in capture order, not asynchronous inference order.
+    const candidate = r.endedSpeakerSegments?.[0] ?? r.speakerCandidate;
+    if (!candidate?.speech.speakerVerified || r.speech || !r.ready || !this.isCurrent(r)) return;
     const { speech, overlap } = candidate;
-    r.speakerCandidate = undefined;
+    this.unlinkSpeaker(r, candidate);
     if (!this.openSpeech(r, speech, candidate.onsetSamples, candidate.preRoll)) return;
     if (overlap && this.playingReply(r) === overlap.turn) this.detectOverlap(r, overlap.samples, speech, true);
     if (r.codec !== 'ogg-opus') {
@@ -1189,22 +1201,31 @@ export class CallManager {
       }
       speech.frames = [];
     }
-    if (candidate.ended) void this.speechEnd(r, true);
+    if (candidate.ended) void this.finishSpeech(r, true);
   }
   private async speechEnd(r: Run, valid: boolean) {
     r.held = false;
     if (r.profile.speaker_lock?.enabled) {
       r.ring = [];
       const candidate = r.speakerCandidate;
-      if (candidate && !candidate.ended) {
+      if (candidate) {
         candidate.ended = true;
-        if (!valid) this.dropSpeaker(r, 'VAD misfire');
-        else if (candidate.speech.speakerVerified) this.admitSpeaker(r);
-        else this.checkSpeaker(r, candidate);
+        if (!valid) this.dropSpeaker(r, candidate, 'VAD misfire');
+        else if ((r.endedSpeakerSegments?.length ?? 0) >= MAX_ENDED_SPEAKER_SEGMENTS) {
+          this.dropSpeaker(r, candidate, 'speaker queue full');
+        } else {
+          r.speakerCandidate = undefined;
+          (r.endedSpeakerSegments ??= []).push(candidate);
+          this.checkSpeaker(r, candidate);
+        }
+        this.admitSpeaker(r);
         return;
       }
       if (!r.speech || r.speech.finishing) return;
     }
+    return this.finishSpeech(r, valid);
+  }
+  private async finishSpeech(r: Run, valid: boolean) {
     r.overlap = undefined;
     r.debug?.add('speech_end', { valid, utteranceId: r.speech?.id }, r.turn);
     this.duck(r, false, 'speech_ended');
@@ -2081,7 +2102,11 @@ export class CallManager {
           }
           if (event.type === 'speech.ready') void this.submit(r, speech);
           else if (!speech.endSent) this.send(r, { type: 'speech.discard', utterance_id: speech.id });
-          if (r.profile.speaker_lock?.enabled) this.admitSpeaker(r);
+          if (r.profile.speaker_lock?.enabled) {
+            r.overlap = undefined;
+            this.duck(r, false, 'stt_ready');
+            this.admitSpeaker(r);
+          }
           else if (r.held) this.speechStart(r);
           else this.duck(r, false, 'stt_ready');
           this.setPhase(r);

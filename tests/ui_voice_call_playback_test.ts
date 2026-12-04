@@ -271,6 +271,117 @@ test('speaker inference failure, short speech, and a VAD misfire while verificat
     .map(entry => entry.fields.reason), ['VAD misfire', 'not enough clear speech', 'speaker verification failed']);
 });
 
+test('an ended Opus segment survives the next onset and misfire during verification', async t => {
+  const pending = Promise.withResolvers<{ embedding: Float32Array; ms: number }>();
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, true, {
+    codec: 'ogg-opus', speakerLock,
+    speakerModel: { async warm() {}, embed: () => pending.promise },
+  });
+  f.captureStart();
+  voicedFrames(f, 42);
+  await f.endSpeech();
+  f.captureStart();
+  voicedFrames(f, 2);
+  f.captureEnd(false);
+  pending.resolve({ embedding: speakerReference(0), ms: 100 });
+  await setImmediate();
+  assert.deepEqual(mediaEvents(f, 0).map(event => event.type), ['speech.start', 'audio', 'speech.end']);
+  await f.deliverTranscript(f.wire.find(event => event.type === 'speech.start').utterance_id, 'Keep the earlier request.');
+  assert.deepEqual(f.spoken, ['Keep the earlier request.']);
+});
+
+test('completed speaker segments admit in VAD order even if a newer match resolves first', async t => {
+  const first = Promise.withResolvers<{ embedding: Float32Array; ms: number }>();
+  const second = Promise.withResolvers<{ embedding: Float32Array; ms: number }>();
+  let checks = 0;
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, true, {
+    codec: 'ogg-opus', speakerLock,
+    speakerModel: { async warm() {}, embed: () => (++checks === 1 ? first : second).promise },
+  });
+  for (let i = 0; i < 2; i++) {
+    f.captureStart();
+    voicedFrames(f, 42);
+    await f.endSpeech();
+  }
+  const match = { embedding: speakerReference(0), ms: 100 };
+  second.resolve(match);
+  await setImmediate();
+  assert.deepEqual(mediaEvents(f, 0), [], 'the second result must wait for the earlier decision');
+  first.resolve(match);
+  await setImmediate();
+  const firstId = f.wire.find(event => event.type === 'speech.end').utterance_id;
+  await f.deliverTranscript(firstId, 'First request.');
+  const ends = f.wire.filter(event => event.type === 'speech.end');
+  assert.equal(ends.length, 2);
+  await f.deliverTranscript(ends[1].utterance_id, 'Second request.');
+  assert.deepEqual(f.spoken, ['First request.', 'Second request.']);
+});
+
+for (const action of ['toggleMute', 'hangup'] as const) {
+  test(`${action} invalidates an ended speaker segment before its pending score returns`, async t => {
+    const pending = Promise.withResolvers<{ embedding: Float32Array; ms: number }>();
+    const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, true, {
+      codec: 'ogg-opus', speakerLock, speakerModel: { async warm() {}, embed: () => pending.promise },
+    });
+    f.captureStart();
+    voicedFrames(f, 42);
+    await f.endSpeech();
+    f.manager[action]();
+    pending.resolve({ embedding: speakerReference(0), ms: 100 });
+    await setImmediate();
+    assert.deepEqual(mediaEvents(f, 0), []);
+    const [decision] = f.manager.readDebugReport()!.entries.filter(entry => entry.kind === 'speaker_decision');
+    assert.equal(decision.fields.accepted, false);
+    assert.equal(decision.fields.reason, action === 'toggleMute' ? 'mute changed' : 'capture closed');
+  });
+}
+
+for (const receipt of ['speech.ready', 'speech.busy']) {
+  test(`verified PCM restores playback gain after early ${receipt} and resets VAD overlap`, async t => {
+    const gains: boolean[] = [];
+    const f = await fixture(t, () => ({ ...playbackStub(), duck(value) { gains.push(value); } }),
+      'cancel', undefined, undefined, undefined, { barge_in_ms: 1500 }, true, {
+        speakerLock,
+        speakerModel: { async warm() {}, async embed() { return { embedding: speakerReference(0), ms: 70 }; } },
+      });
+    f.acknowledge('prior');
+    f.observe('Reply still playing.', ['prior'], { turnId: 'acp:prior:s0', revision: 1 });
+    await setImmediate();
+    f.setPlaying(true);
+    f.captureStart();
+    voicedFrames(f, 38);
+    await setImmediate();
+    assert.equal(gains.at(-1), true, 'verified overlap may duck before the barge-in threshold');
+    const { utterance_id } = f.wire.find(event => event.type === 'speech.start');
+    f.control({ type: receipt, utterance_id, error: 'voice_stt_busy' });
+    assert.equal(gains.at(-1), false, 'retiring the relay slot immediately restores playback');
+    await f.endSpeech();
+    f.captureStart();
+    voicedFrames(f, 38);
+    await setImmediate();
+    assert.equal(gains.at(-1), true);
+    assert.ok(!f.wire.some(event => event.type === 'barge_in'), 'the previous overlap cannot count toward the next one');
+  });
+}
+
+test('an ended PCM segment below the configured hold never opens STT', async t => {
+  let checks = 0;
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, true, {
+    speakerLock, speakerHoldMs: 2000, speakerModel: {
+      async warm() {},
+      async embed() { checks++; return { embedding: speakerReference(0), ms: 70 }; },
+    },
+  });
+  f.captureStart();
+  voicedFrames(f, 40);
+  await f.endSpeech();
+  await setImmediate();
+  assert.equal(checks, 0);
+  assert.deepEqual(mediaEvents(f, 0), []);
+  assert.equal(f.manager.readDebugReport()?.entries.filter(entry => entry.kind === 'speaker_decision').at(-1)?.fields.reason,
+    'not enough clear speech');
+});
+
 test('voice message progress follows the audio cursor and retires interrupted turns', async t => {
   const marks: Array<() => void> = [];
   const f = await fixture(t, () => ({ ...playbackStub(), afterQueued(done) { marks.push(done); } }));
