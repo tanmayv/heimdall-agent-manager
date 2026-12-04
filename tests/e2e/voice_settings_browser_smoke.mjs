@@ -5,6 +5,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'vite';
+import { checkSpeakerLock } from '../helpers/speakerLockBrowser.mjs';
 
 const { PLAYWRIGHT_MODULE, CHROMIUM, VOICE_SCREENSHOT_DIR } = process.env;
 assert.ok(PLAYWRIGHT_MODULE && CHROMIUM && VOICE_SCREENSHOT_DIR, 'Set PLAYWRIGHT_MODULE, CHROMIUM and VOICE_SCREENSHOT_DIR');
@@ -12,6 +13,7 @@ const { chromium } = await import(pathToFileURL(PLAYWRIGHT_MODULE).href);
 await mkdir(VOICE_SCREENSHOT_DIR, { recursive: true });
 const fixturePath = '/__voice-fixture';
 const server = await createServer({
+  cacheDir: join(VOICE_SCREENSHOT_DIR, 'vite-cache'),
   server: { host: '127.0.0.1', port: 0, hmr: false, open: false },
   plugins: [{
     name: 'voice-settings-browser-fixture',
@@ -253,6 +255,7 @@ try {
   await captureSettings(page, '390');
   assert.deepEqual(pageErrors, []);
   console.log('Chromium desktop keyboard and phone touch selectors, settings layout, fake-mic WAV, round trip, playback, microphone cleanup, and screenshots passed.');
+  await checkSpeakerLock(browser, url, VOICE_SCREENSHOT_DIR, locally, assertFits);
 } finally {
   await browser?.close();
   await server.close();

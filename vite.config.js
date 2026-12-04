@@ -64,6 +64,9 @@ function localVoiceAssets() {
 export default defineConfig({
   plugins: [react(), localVoiceAssets()],
   base: './',
+  // Discovered only when the speaker worker starts. Prebundle it in dev so
+  // Vite doesn't reload the settings page during the first enrollment.
+  optimizeDeps: { include: ['onnxruntime-web/wasm'] },
   define: {
     'import.meta.env.VITE_APP_VERSION': JSON.stringify(APP_VERSION),
   },

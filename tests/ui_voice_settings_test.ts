@@ -407,6 +407,36 @@ uiTest('preserve an enrolled speaker lock when saving an unrelated voice setting
   assert.deepEqual(saved.speaker_lock, speakerLock);
 });
 
+uiTest('an unenrolled profile cannot enable speaker lock but can save an advanced threshold', async t => {
+  const ui = await setup(t);
+  const toggle = ui.control<HTMLButtonElement>('speaker-lock-toggle');
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  assert.equal(toggle.disabled, true);
+  assert.match(ui.content('speaker-lock-status'), /Not enrolled/);
+  await ui.click('speaker-lock-enroll');
+  assert.match(ui.content('speaker-lock-recorder'), /4, 7, 12, 25, 38/);
+  await ui.click('speaker-lock-advanced');
+  assert.equal(ui.control('speaker-lock-threshold').value, '0.65');
+  await ui.fill('speaker-lock-threshold', '0.71');
+  await ui.click('voice-profile-save');
+  assert.deepEqual(ui.expectSave('PUT', '/voice/profile').speaker_lock, { enabled: false, threshold: 0.71 });
+});
+
+uiTest('delete enrollment disables the lock and saves no embedding or enrollment metadata', async t => {
+  const ui = await setup(t, true, false, false, {
+    enabled: true, threshold: 0.72, model: SPEAKER_MODEL, dim: SPEAKER_DIM,
+    embedding: [1, ...Array(SPEAKER_DIM - 1).fill(0)], seconds: 29, enrolled_at: '2026-12-04T07:00:00Z',
+  });
+  const toggle = ui.control<HTMLButtonElement>('speaker-lock-toggle');
+  assert.equal(toggle.disabled, false);
+  assert.match(ui.content('speaker-lock-status'), /Enrolled on.*\(29 s\)/);
+  await ui.click('speaker-lock-delete');
+  assert.equal(toggle.disabled, true);
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  await ui.click('voice-profile-save');
+  assert.deepEqual(ui.expectSave('PUT', '/voice/profile').speaker_lock, { enabled: false, threshold: 0.72 });
+});
+
 uiTest('configure ElevenLabs Scribe with a batch model and a sealed key', async t => {
   const ui = await setup(t);
   const key = 'fixture-scribe-key-only';

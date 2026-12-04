@@ -3,6 +3,7 @@ import { Input, Panel, Text, Toggle } from '@ui';
 import { apiErrorText } from '../../../api/cookieFetch';
 import { voiceApi, type VoiceKind, type VoiceProfile, type VoiceProvider } from '../../../api/voice';
 import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS } from '../../../services/voice/vadSettings';
+import { SpeakerLockSettings } from './SpeakerLockSettings';
 import { VoiceButton, VoiceCheckbox, VoiceDisclosure, VoiceField, VoiceIssue, VoiceSelect, voiceGrid } from './VoiceFields';
 
 export function VoiceProfileEditor({ initial, providers, onSave }: {
@@ -15,6 +16,7 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
   const nextId = useRef(voices.length);
   const [issue, setIssue] = useState('');
   const [busy, setBusy] = useState(false);
+  const [speakerBusy, setSpeakerBusy] = useState(false);
   const [saved, setSaved] = useState(false);
 
   function patch(value: Partial<VoiceProfile>) {
@@ -26,6 +28,7 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
     setSaved(false);
   }
   async function save() {
+    if (speakerBusy) return;
     setIssue('');
     setSaved(false);
     setBusy(true);
@@ -121,9 +124,11 @@ export function VoiceProfileEditor({ initial, providers, onSave }: {
           <VoiceCheckbox checked={profile.tool_cue} onChange={tool_cue => patch({ tool_cue })}
             data-debug-id="voice-profile-tool-cue">Play a cue when the agent uses a tool</VoiceCheckbox>
         </details>
+        <SpeakerLockSettings value={profile.speaker_lock} vad={profile.vad} onActivity={setSpeakerBusy}
+          onChange={speaker_lock => patch({ speaker_lock })} />
         {issue && <VoiceIssue>{issue}</VoiceIssue>}
         {saved && <p role="status" className="break-words text-body-sm text-muted">Profile saved.</p>}
-        <VoiceButton type="submit" variant="primary" loading={busy} data-debug-id="voice-profile-save">Save profile</VoiceButton>
+        <VoiceButton type="submit" variant="primary" loading={busy} disabled={speakerBusy} data-debug-id="voice-profile-save">Save profile</VoiceButton>
       </fieldset>
     </form>
   </Panel>;
