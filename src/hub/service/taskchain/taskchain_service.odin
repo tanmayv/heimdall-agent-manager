@@ -22,6 +22,7 @@ import shell_session "odin_test:hub/service/shell_session"
 import taskv2 "odin_test:hub/service/taskv2"
 import eventinbox "odin_test:hub/service/eventinbox"
 import jsonx "odin_test:lib/jsonx"
+import taskseal "odin_test:lib/taskseal"
 import json "core:encoding/json"
 
 // Taskchain_Service owns chains, members, directories, fleets and the task ROWS
@@ -2488,6 +2489,12 @@ cancel_task :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, t
 complete_chain :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: domain.Task_Chain_ID, revision: i64, summary: string) -> (domain.Task_Chain, bool, domain.Domain_Error) {
 	if err := require_orchestration_actor(service, auth); err.code != .None do return {}, false, err
 	if service.engine == nil do return {},false,domain.domain_error(.Internal_Error,"task engine unavailable")
+	current, owned, ownership_err := get_chain_for_owner_write(service, auth, chain_id)
+	if !owned do return {}, false, ownership_err
+	if !taskseal.is_sealed(summary) {
+		if current.publish_state != .Published do return {}, false, domain.domain_error(.Conflict, "draft chain has no execution status", `{"code":"chain_draft"}`)
+		return {}, false, domain.domain_error(.Validation_Failed, "final acceptance summary must be one complete vault envelope")
+	}
 	chain,ok,err := taskv2.work_chain_complete(service.engine,domain.User_ID(auth.user_id),engine_actor(auth),chain_id,revision,summary)
 	if !ok do return {},false,err
 	engine_chain_closed(service,auth,chain,.Completed)
@@ -2496,3 +2503,11 @@ complete_chain :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context
 }
 
 fleet_profile_on_bridge :: taskv2.fleet_profile_on_bridge
+
+recall_completion_digest :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: string) -> (string, domain.Domain_Error) {
+	owner, ok, err := ownership.owner_from_auth(auth)
+	if !ok do return "", err
+	if auth.kind != .Bridge_Token do return "", domain.domain_error(.Forbidden, "bridge authentication is required")
+	if service.repo.recall_completion_digest == nil do return "", {}
+	return service.repo.recall_completion_digest(service.repo.ctx, owner, chain_id)
+}

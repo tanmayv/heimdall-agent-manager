@@ -7,7 +7,7 @@ import taskseal "odin_test:lib/taskseal"
 bridge_task_prose_method :: proc(method: string) -> bool {
 	switch method {
 	case "agent.lease.submit", "agent.lease.handoff", "agent.lease.switch", "agent.lease.block",
-		"agent.task.create", "agent.task.update", "agent.task_chain.propose", "agent.chain.propose":
+		"agent.task.create", "agent.task.update", "agent.task_chain.propose", "agent.chain.propose", "agent.work.complete":
 		return true
 	}
 	return false
@@ -22,6 +22,9 @@ bridge_task_prose_sealed :: proc(method: string, params: json.Value) -> bool {
 	switch method {
 	case "agent.lease.submit", "agent.lease.handoff", "agent.lease.switch", "agent.lease.block":
 		return taskseal.lease(&obj, nil)
+	case "agent.work.complete":
+		summary, typed := obj["summary"].(json.String)
+		return typed && taskseal.is_sealed(string(summary))
 	case "agent.task_chain.propose", "agent.chain.propose":
 		tasks, present := obj["tasks"]
 		return !present || taskseal.proposal(tasks, nil)
@@ -54,6 +57,7 @@ bridge_task_prose_rest_sealed :: proc(target, body: string) -> bool {
 		case "agent-actions":
 			wrapped = true
 			switch parts[4] {
+			case "work": if parts[5] == "complete" do verb = "agent.work.complete"
 			case "lease": verb = strings.concatenate({"agent.lease.", parts[5]}, context.temp_allocator)
 			case "tasks": verb = strings.concatenate({"agent.task.", parts[5]}, context.temp_allocator)
 			case "chain": verb = strings.concatenate({"agent.task_chain.", parts[5]}, context.temp_allocator)
@@ -62,6 +66,8 @@ bridge_task_prose_rest_sealed :: proc(target, body: string) -> bool {
 			if parts[5] == "propose" do verb = "agent.task_chain.propose"
 			if parts[5] == "tasks" do verb = "agent.task.create"
 		}
+	} else if len(parts) == 7 && parts[1] == "api" && parts[2] == "v1" && parts[3] == "task-chains" && parts[5] == "work" && parts[6] == "complete" {
+		verb = "agent.work.complete"
 	} else if len(parts) == 7 && parts[1] == "api" && parts[2] == "v1" && parts[3] == "task-chains" && parts[5] == "tasks" {
 		verb = "agent.task.update"
 	}

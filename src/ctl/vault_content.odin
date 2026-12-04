@@ -99,7 +99,7 @@ ctl_decrypt_json_value :: proc(v: ^json.Value, kr: ^vault.Vault_Keyring, key_con
 		defer delete(updates)
 		for k, sub_v in val {
 			switch k {
-			case "goal", "summary", "chain_summary", "handoff_summary", "latest_attempt_summary", "next_steps", "dead_ends", "requirements_reason", "reason", "title", "description", "description_preview", "body", "evidence", "last_comment_preview", "last_message_preview", "name", "content", "text", "label", "custom_text":
+			case "goal", "summary", "completion_summary", "chain_summary", "handoff_summary", "latest_attempt_summary", "next_steps", "dead_ends", "requirements_reason", "reason", "title", "description", "description_preview", "body", "evidence", "last_comment_preview", "last_message_preview", "name", "content", "text", "label", "custom_text":
 				if items, is_arr := sub_v.(json.Array); is_arr && (k == "next_steps" || k == "dead_ends") {
 					ctl_open_task_items(items, kr, key_configured, allocator)
 				} else if s, is_str := sub_v.(json.String); is_str {

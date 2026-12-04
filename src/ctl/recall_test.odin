@@ -33,3 +33,11 @@ ctl_recall_rejects_invalid_budgets_and_unknown_flags :: proc(t: ^testing.T) {
 		testing.expect(t, err != "")
 	}
 }
+
+@(test)
+ctl_recall_include_archived_is_an_opt_in_switch :: proc(t: ^testing.T) {
+	default_request, default_error := ctl_recall_request({"quartz"}, {"ham-ctl","recall","quartz"})
+	archived_request, archived_error := ctl_recall_request({"quartz"}, {"ham-ctl","recall","--include-archived","quartz"})
+	testing.expect(t, default_error=="" && !default_request.include_archived)
+	testing.expect(t, archived_error=="" && archived_request.include_archived)
+}

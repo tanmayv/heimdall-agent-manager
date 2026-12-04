@@ -86,11 +86,19 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 		kind = doc.kind, id = doc.id, attempt_no = doc.attempt_no,
 		owner_user_id = doc.owner_user_id, chain_id = doc.chain_id, task_id = doc.task_id,
 		project_id = doc.project_id, project_ids_json = string(projects), agent_id = doc.agent_id, agent_ids_json = string(agents),
-		created_at = doc.created_at, updated_at = doc.updated_at, status = doc.state,
+		created_at = doc.created_at, updated_at = doc.updated_at, status = doc.state, chain_status = doc.chain_state,
 		source_revision = doc.revision, title = doc.title,
 	}
 	switch doc.kind {
 	case "task":
+		if doc.compacted {
+			// Keep the task as a metadata-only parent for child state filters.
+			// Derive hiccups before stripping its title from the searchable row.
+			parent := d
+			parent.title = ""
+			if !task_chain_search_index_upsert(index, parent) do return false
+			return !doc.history_complete || recall_history_index(index, d, doc.history, doc.history_attempt_limit, kr)
+		}
 		parts := make([dynamic]string, 0, len(doc.acceptance) + 2)
 		defer delete(parts)
 		append(&parts, doc.description, doc.goal)
@@ -109,7 +117,7 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 		return task_chain_search_index_upsert(index, d)
 	case "handoff":
 		d.description = doc.summary
-		if !task_chain_search_index_upsert(index, d) do return false
+		if !doc.compacted && !task_chain_search_index_upsert(index, d) do return false
 		for item, i in doc.decisions {
 			d.kind, d.part, d.description = "decision", i + 1, item
 			if !task_chain_search_index_upsert(index, d) do return false
@@ -202,7 +210,10 @@ bridge_recall_feed_refresh :: proc(kr: ^vault.Vault_Keyring, generation: i64) {
 		defer delete(body)
 		page, decoded := bridge_recall_feed_decode(body)
 		if !decoded || !bridge_recall_feed_apply_page(page, owner, kr, generation) do return
-		if !page.has_more do return
+		if !page.has_more {
+			bridge_recall_completion_refresh(owner, kr, generation)
+			return
+		}
 		after = page.next_revision
 	}
 }

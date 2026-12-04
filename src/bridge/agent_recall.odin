@@ -84,6 +84,8 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 			n, integer := field.(json.Integer)
 			cap := contracts.AGENT_RECALL_MAX_BUDGET if key == "token_budget" else contracts.AGENT_RECALL_MAX_LIMIT
 			if !integer || n < 1 || n > json.Integer(cap) do return bridge_local_response_error(request_id, "validation_failed", "Recall budget or limit is out of range"), nil
+		case "include_archived":
+			if _, is_bool := field.(json.Boolean); !is_bool do return bridge_local_response_error(request_id, "validation_failed", "include_archived must be a boolean"), nil
 		case "query", "scopes", "project_ids", "chain_ids", "task_ids", "near_project_id", "near_chain_id", "near_task_id":
 			if _, is_string := field.(json.String); !is_string do return bridge_local_response_error(request_id, "validation_failed", "Recall query and scopes must be strings"), nil
 		case:
@@ -121,6 +123,7 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 		plan.filter.viewer_project = audience.project_id
 		plan.filter.viewer_template = audience.template_id
 		plan.filter.conversation = audience.conversation_id
+		plan.filter.include_archived = bool(object["include_archived"].(json.Boolean) or_else false)
 		found: bool
 		hits, found = recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit, vector, time.now(), recall_query_closeness(object))
 		if !found do return bridge_local_response_error(request_id, "recall_unavailable", "Bridge recall index could not be queried"), nil

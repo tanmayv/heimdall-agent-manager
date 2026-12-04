@@ -13,6 +13,7 @@ Agent_Recall_Request :: struct {
 	project_ids, chain_ids, task_ids: string,
 	near_project_id, near_chain_id, near_task_id: string,
 	token_budget, limit: int,
+	include_archived: bool `json:"include_archived,omitempty"`,
 }
 
 Agent_Recall_Provenance :: struct {

@@ -28,7 +28,14 @@ SELECT p.revision, p.operation, p.kind, p.entity_id, p.attempt_no,
        COALESCE(author.agent_id, t.assignee_agent_id, parent.assignee_agent_id),
        COALESCE(t.state, parent.state, m.status),
        COALESCE(t.created_at, h.written_at, c.created_at, m.created_at, msg.created_at), m.agent_ids, t.description,
-       room.conversation_id, topic.template_id, topic.header, topic.sections_json, topic.freshness, topic.sealed_key
+       room.conversation_id, topic.template_id, topic.header, topic.sections_json, topic.freshness, topic.sealed_key,
+       chain.status = 'archived' OR (chain.status = 'completed' AND EXISTS (
+         SELECT 1 FROM recall_chain_digests d WHERE d.completion_id = (
+           SELECT w.completion_id FROM work_chain_completions w
+           WHERE w.owner_user_id=p.owner_user_id AND w.chain_id=chain.chain_id
+             AND w.completed_at=chain.completed_at ORDER BY w.completion_id DESC LIMIT 1
+         )
+       )), chain.status
 FROM page p
 LEFT JOIN tasks t ON p.kind = 'task' AND t.task_id = p.entity_id AND t.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN task_attempt_facets h ON p.kind = 'handoff' AND h.kind = 'handoff' AND h.task_id = p.entity_id AND h.attempt_no = p.attempt_no AND h.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
@@ -121,6 +128,9 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 	doc.agent_id = clone(stmt, 17)
 	doc.state = clone(stmt, 18)
 	doc.created_at = clone(stmt, 19)
+	doc.chain_state = clone(stmt, 29)
+	doc.compacted = sqlite3_column_int64(stmt, 28) != 0
+	if doc.kind == "comment" && doc.compacted do return tombstone
 	switch doc.kind {
 	case "task":
 		doc.title = recall_feed_envelope(column_text_unowned(stmt, 9), &malformed)
@@ -129,12 +139,14 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 		budget, _ := jsonx.extract_raw_object(brief_raw, "budget", true, context.temp_allocator)
 		limit := jsonx.extract_int(budget, "max_attempts", 0, true)
 		doc.history_attempt_limit = limit if limit > 0 else domain.TASK_MAX_ATTEMPTS
-		doc.description = recall_feed_envelope(column_text_unowned(stmt, 21), &malformed)
-		doc.goal = recall_feed_string(brief, "goal", &malformed)
-		doc.acceptance = recall_feed_array(brief, "acceptance", &malformed)
+		if !doc.compacted {
+			doc.description = recall_feed_envelope(column_text_unowned(stmt, 21), &malformed)
+			doc.goal = recall_feed_string(brief, "goal", &malformed)
+			doc.acceptance = recall_feed_array(brief, "acceptance", &malformed)
+		}
 	case "handoff":
 		handoff := recall_feed_object(column_text_unowned(stmt, 11))
-		doc.summary = recall_feed_string(handoff, "summary", &malformed)
+		if !doc.compacted do doc.summary = recall_feed_string(handoff, "summary", &malformed)
 		doc.decisions = recall_feed_array(handoff, "decisions", &malformed)
 		doc.dead_ends = recall_feed_array(handoff, "dead_ends", &malformed)
 	case "message":

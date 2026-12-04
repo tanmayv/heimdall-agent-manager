@@ -28,6 +28,9 @@ DROP TRIGGER recall_search_chain_project_au;
 DROP TRIGGER recall_search_task_history_ai;
 DROP TRIGGER recall_search_task_scope_ai;
 
+DROP TRIGGER recall_digest_publish;
+DROP TRIGGER recall_chain_tier_change;
+DROP TRIGGER recall_completion_memory_scope_au;
 DROP INDEX idx_recall_search_changes_owner_revision;
 ALTER TABLE recall_search_changes RENAME TO recall_search_changes_previous;
 CREATE TABLE IF NOT EXISTS recall_search_changes (
@@ -47,6 +50,8 @@ UPDATE sqlite_sequence SET seq = max(seq, coalesce(
   (SELECT seq FROM sqlite_sequence WHERE name = 'recall_search_changes_previous'), 0))
 WHERE name = 'recall_search_changes';
 DROP TABLE recall_search_changes_previous;
+CREATE INDEX idx_recall_completion_memory_revision
+  ON recall_search_changes(owner_user_id,revision) WHERE kind='memory';
 CREATE INDEX idx_recall_search_changes_backfill ON recall_search_changes(owner_user_id, kind, entity_id);
 
 CREATE TRIGGER IF NOT EXISTS recall_search_task_ai
@@ -193,6 +198,58 @@ WHEN new.item_kind = 'task' AND new.action = 'exclude' AND EXISTS (
 BEGIN
   INSERT INTO recall_search_changes(owner_user_id, kind, entity_id, attempt_no, operation)
   VALUES (new.owner_user_id, 'task', new.item_id, 0, 'upsert');
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_digest_publish
+AFTER INSERT ON recall_chain_digests BEGIN
+  INSERT INTO task_chain_search_changes(owner_user_id,chain_id,operation)
+    SELECT owner_user_id,chain_id,'upsert' FROM work_chain_completions WHERE completion_id=new.completion_id;
+  INSERT INTO recall_search_changes(owner_user_id,kind,entity_id,attempt_no,operation)
+    SELECT x.owner_user_id,'task',t.task_id,0,'upsert' FROM work_chain_completions x
+    JOIN tasks t ON t.owner_user_id=x.owner_user_id AND t.chain_id=x.chain_id
+    WHERE x.completion_id=new.completion_id
+    UNION ALL
+    SELECT x.owner_user_id,'handoff',f.task_id,f.attempt_no,'upsert' FROM work_chain_completions x
+    JOIN task_attempt_facets f ON f.owner_user_id=x.owner_user_id AND f.chain_id=x.chain_id AND f.kind='handoff'
+    WHERE x.completion_id=new.completion_id
+    UNION ALL
+    SELECT x.owner_user_id,'comment',c.comment_id,0,'upsert' FROM work_chain_completions x
+    JOIN task_comments c ON c.owner_user_id=x.owner_user_id AND c.chain_id=x.chain_id
+    WHERE x.completion_id=new.completion_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_chain_tier_change
+AFTER UPDATE OF status ON task_chains
+WHEN old.status IS NOT new.status
+ AND (old.status IN ('completed','archived') OR new.status IN ('completed','archived'))
+BEGIN
+  INSERT INTO recall_search_changes(owner_user_id,kind,entity_id,attempt_no,operation)
+    SELECT new.owner_user_id,'task',task_id,0,'upsert' FROM tasks
+     WHERE owner_user_id=new.owner_user_id AND chain_id=new.chain_id
+    UNION ALL
+    SELECT new.owner_user_id,'handoff',task_id,attempt_no,'upsert' FROM task_attempt_facets
+     WHERE owner_user_id=new.owner_user_id AND chain_id=new.chain_id AND kind='handoff'
+    UNION ALL
+    SELECT new.owner_user_id,'comment',comment_id,0,'upsert' FROM task_comments
+     WHERE owner_user_id=new.owner_user_id AND chain_id=new.chain_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS recall_completion_memory_scope_au
+AFTER UPDATE OF project_ids,agent_ids,template_ids,bridge_ids ON memories
+WHEN old.status IS new.status AND old.title IS new.title AND old.description IS new.description AND old.body IS new.body
+  AND (
+    (new.status='pending' AND (
+      old.project_ids IS NOT new.project_ids OR old.agent_ids IS NOT new.agent_ids
+      OR old.template_ids IS NOT new.template_ids OR old.bridge_ids IS NOT new.bridge_ids
+    ))
+    OR (new.status='active'
+      AND old.project_ids IS new.project_ids AND old.agent_ids IS new.agent_ids AND old.updated_at IS new.updated_at
+      AND (old.template_ids IS NOT new.template_ids OR old.bridge_ids IS NOT new.bridge_ids))
+  )
+BEGIN
+  INSERT INTO recall_search_changes(owner_user_id,kind,entity_id,attempt_no,operation)
+  VALUES(new.owner_user_id,'memory',new.memory_id,0,
+    CASE WHEN new.status='active' THEN 'upsert' ELSE 'delete' END);
 END;
 
 CREATE TRIGGER recall_search_message_ai

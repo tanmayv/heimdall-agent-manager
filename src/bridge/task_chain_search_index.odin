@@ -67,7 +67,7 @@ Task_Chain_Search_Document :: struct {
 	project_ids_json: string,
 	chain_id: string,
 	project_id: string,
-	status: string,
+	status, chain_status: string,
 	source_revision: i64,
 	event_id, related_event_id, scope_decision_id: i64,
 	updated_at: string,
@@ -141,6 +141,7 @@ CREATE TABLE task_chain_search_docs (
   project_ids_json TEXT NOT NULL,
   project_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
+  chain_status TEXT NOT NULL,
   source_revision INTEGER NOT NULL,
   event_id INTEGER NOT NULL,
   related_event_id INTEGER NOT NULL,
@@ -255,12 +256,12 @@ task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document
 	}
 	query: cstring = `INSERT INTO task_chain_search_docs
     (kind, id, attempt_no, part, owner_user_id, chain_id, task_id, agent_id, agent_ids_json, created_at,
-     project_ids_json, project_id, status, source_revision, updated_at, title, description, event_id, related_event_id, scope_decision_id, conversation_id, template_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     project_ids_json, project_id, status, source_revision, updated_at, title, description, event_id, related_event_id, scope_decision_id, conversation_id, template_id, chain_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(kind, id, attempt_no, part) DO UPDATE SET
       owner_user_id=excluded.owner_user_id, chain_id=excluded.chain_id, task_id=excluded.task_id,
       agent_id=excluded.agent_id, agent_ids_json=excluded.agent_ids_json, created_at=excluded.created_at, project_ids_json=excluded.project_ids_json,
-      project_id=excluded.project_id, status=excluded.status, source_revision=excluded.source_revision,
+      project_id=excluded.project_id, status=excluded.status, chain_status=excluded.chain_status, source_revision=excluded.source_revision,
       updated_at=excluded.updated_at, title=excluded.title, description=excluded.description,
       event_id=excluded.event_id, related_event_id=excluded.related_event_id, scope_decision_id=excluded.scope_decision_id,
       conversation_id=excluded.conversation_id, template_id=excluded.template_id
@@ -289,7 +290,8 @@ task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document
 	   sqlite3_bind_int64(stmt, 19, document.related_event_id) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   sqlite3_bind_int64(stmt, 20, document.scope_decision_id) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   !task_chain_search_bind_text(stmt, 21, document.conversation_id) ||
-	   !task_chain_search_bind_text(stmt, 22, document.template_id) {
+	   !task_chain_search_bind_text(stmt, 22, document.template_id) ||
+	   !task_chain_search_bind_text(stmt, 23, document.chain_status) {
 		return false
 	}
 	return sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_DONE
@@ -342,13 +344,13 @@ task_chain_search_match_query :: proc(query: string) -> string {
 Task_Chain_Search_Filter :: struct {
 	kinds, owner, projects, chains, tasks: string, // exact CSV lists (IDs do not contain commas)
 	not_projects, not_chains, not_tasks, exclude, status, id: string,
-	chains_only, raw_excerpt: bool,
+	chains_only, raw_excerpt, include_archived: bool,
 	offset: int,
 	viewer_project, viewer_template, conversation, omit_id, before_at: string,
 }
 
 task_chain_search_index_query :: proc(index: ^Task_Chain_Search_Index, query, project_id, status: string, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
-	return task_chain_search_index_query_filtered(index, query, {kinds = "task-chain", projects = project_id, status = status}, clamp(limit if limit > 0 else 20, 1, 50))
+	return task_chain_search_index_query_filtered(index, query, {kinds = "task-chain", projects = project_id, status = status, include_archived = status == "archived"}, clamp(limit if limit > 0 else 20, 1, 50))
 }
 
 task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
@@ -428,6 +430,8 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       AND (d.kind <> 'message' OR (?18 <> '' AND d.conversation_id = ?18))
       AND (?19 = '' OR d.id <> ?19)
       AND (d.kind <> 'message' OR ?20 = '' OR d.updated_at < ?20)
+      AND (?21 != 0 OR (d.chain_status <> 'archived' AND COALESCE(chain.status, '') <> 'archived'))
+      AND NOT (d.kind = 'task' AND d.title = '' AND d.description = '' AND COALESCE(NULLIF(d.chain_status,''),chain.status,'') IN ('completed','archived'))
     ORDER BY `, inferred_order, `7 DESC, d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
     LIMIT ?12 OFFSET ?13;`}, context.temp_allocator), context.temp_allocator)
 	stmt: Task_Chain_Search_Stmt
@@ -443,7 +447,8 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 	if sqlite3_bind_int64(stmt, 12, i64(limit)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   sqlite3_bind_int64(stmt, 13, i64(filter.offset)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   !task_chain_search_bind_text(stmt, 14, filter.id) ||
-	   sqlite3_bind_int(stmt, 15, c.int(1 if filter.chains_only else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
+	   sqlite3_bind_int(stmt, 15, c.int(1 if filter.chains_only else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int(stmt, 21, c.int(1 if filter.include_archived else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		return nil, false
 	}
 
