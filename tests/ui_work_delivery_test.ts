@@ -158,7 +158,7 @@ test('Relay v1 uses clone and branch together, preserves null and zero, and igno
     assert.deepEqual(cells.map((row) => [row[3], row[4]]), [['2 / 0', '0'], ['— / —', '—'], ['— / —', '—']]);
     assert.match(cells[0][1] || '', /Copies differ$/);
     assert.doesNotMatch(cells[1][1] || '', /Copies/);
-    assert.equal(container.querySelectorAll('tbody tr')[1]?.querySelector('time')?.getAttribute('datetime'), ref.reported_at);
+    assert.equal(container.querySelectorAll('tbody tr')[1]?.querySelector('time')?.getAttribute('datetime'), new Date(ref.reported_at).toISOString());
     assert.deepEqual(requests, [route, relay]);
   });
 });
