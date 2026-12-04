@@ -150,3 +150,70 @@ agent_search_explicit_hub_only_keeps_legacy_query_and_cursor :: proc(t: ^testing
 	testing.expect_value(t, len(agent_search_test_group(private, "agent")), 0)
 	testing.expect_value(t, agent_search_test_next(private), "")
 }
+
+
+// IDs emitted by either front door must be re-queryable without a vector
+// worker. The task's storage key is not a child citation's exact identifier.
+@(test)
+recall_citation_ids_round_trip_in_lexical_search_and_recall :: proc(t: ^testing.T) {
+	index, opened := task_chain_search_index_open()
+	if !testing.expect(t, opened) do return
+	state := Task_Chain_Search_State{index = index}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	plain := [?]string{"orbital rollout", "orbital summary referencing task_ref", "orbital approval", "orbital rollback"}
+	sealed: [len(plain)]string
+	for text, i in plain {
+		armor, ok := vault.seal_string(text, &kr)
+		if !testing.expect(t, ok) do return
+		defer delete(armor)
+		// The defer belongs to the loop iteration. Keep an owned copy for the page.
+		sealed[i] = strings.clone(armor, context.temp_allocator)
+	}
+	documents := []contracts.Recall_Feed_Document{
+		{revision = 1, operation = "upsert", kind = "task", id = "task_ref", task_id = "task_ref", owner_user_id = "owner", title = sealed[0]},
+		{revision = 2, operation = "upsert", kind = "handoff", id = "task_ref", attempt_no = 2, task_id = "task_ref", owner_user_id = "owner",
+			summary = sealed[1], decisions = sealed[2:3], dead_ends = sealed[3:4]},
+	}
+	if !testing.expect(t, recall_feed_apply_page(&state.index, {next_revision = 2, documents = documents}, "owner", &kr)) do return
+
+	bundle_for :: proc(t: ^testing.T, state: ^Task_Chain_Search_State, params: string) -> contracts.Agent_Recall_Bundle {
+		reply, _ := bridge_agent_recall_rpc_via("recall", params, "owner", state)
+		defer delete(reply)
+		typed: struct {ok: bool, data: contracts.Agent_Recall_Bundle}
+		err := json.unmarshal_string(reply, &typed, allocator = context.temp_allocator)
+		testing.expectf(t, err == nil && typed.ok, "recall reply: %s", reply)
+		testing.expect_value(t, typed.data.mode, "lexical")
+		return typed.data
+	}
+	initial := agent_search_test_request(t, &state, `{"query":"orbital","scopes":"task"}`)
+	for kind in ([?]string{"handoff", "decision", "dead_end"}) {
+		citations := agent_search_test_group(initial, kind)
+		if !testing.expect_value(t, len(citations), 1) do continue
+		id := citations[0].(json.Object)["id"].(json.String)
+		testing.expect(t, string(id) != "task_ref")
+		params := fmt.tprintf(`{{"query":"%s","scopes":"task"}}`, id)
+		round_trip := agent_search_test_request(t, &state, params)
+		found := agent_search_test_group(round_trip, kind)
+		if testing.expect_value(t, len(found), 1) do testing.expect_value(t, found[0].(json.Object)["id"].(json.String), id)
+		testing.expect_value(t, len(agent_search_test_group(round_trip, "task")), 0)
+		bundle := bundle_for(t, &state, params)
+		if testing.expect_value(t, len(bundle.items), 1) {
+			testing.expect_value(t, bundle.items[0].source.id, string(id))
+			testing.expect_value(t, bundle.items[0].source.kind, kind)
+		}
+	}
+
+	task_params :: `{"query":"task_ref","scopes":"task","limit":1}`
+	task_page := agent_search_test_request(t, &state, task_params)
+	hits := agent_search_test_group(task_page, "task")
+	if testing.expect_value(t, len(hits), 1) do testing.expect_value(t, hits[0].(json.Object)["id"].(json.String), json.String("task_ref"))
+	task := bundle_for(t, &state, `{"query":"task_ref","scopes":"task"}`)
+	// The handoff legitimately mentions the task ID in prose. It remains a
+	// phrase match, behind the task itself. Its children do not mention the ID.
+	if testing.expect_value(t, len(task.items), 2) {
+		testing.expect_value(t, task.items[0].source.id, "task_ref")
+		testing.expect_value(t, task.items[1].source.kind, "handoff")
+	}
+}

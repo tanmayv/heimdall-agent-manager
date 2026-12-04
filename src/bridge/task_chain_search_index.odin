@@ -330,6 +330,12 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
 
 Recall_Index_Arm :: enum { Lexical, Exact, Vector }
 
+// The storage key is shared by an attempt's handoff and evidence rows.
+// Use the emitted citation ID for projection, matching and exact priority.
+RECALL_PUBLIC_ID_SQL :: `CASE WHEN d.kind IN ('decision','dead_end','handoff') AND d.attempt_no <> 0
+    THEN d.id || ':' || d.attempt_no || ':' || d.kind || ':' || d.part ELSE d.id END`
+
+
 recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter, limit: int,
 	arm: Recall_Index_Arm, vector: []f32 = nil) -> ([]Task_Chain_Search_Hit, bool) {
 	if index == nil || index.db == nil || strings.contains(query, "vault:") do return nil, false
@@ -344,8 +350,8 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 		snippet = "snippet(task_chain_search_fts, 1, '[', ']', '…', 12)"
 	case .Exact:
 		source = "task_chain_search_docs d"
-		score = "CASE WHEN d.id = ?1 THEN 3 WHEN lower(d.title) = lower(?1) THEN 2 ELSE 1 END"
-		predicate = "(d.id = ?1 OR instr(lower(d.title),lower(?1)) > 0 OR instr(lower(d.description),lower(?1)) > 0)"
+		score = "CASE WHEN (" + RECALL_PUBLIC_ID_SQL + ") = ?1 THEN 3 WHEN lower(d.title) = lower(?1) THEN 2 ELSE 1 END"
+		predicate = "((" + RECALL_PUBLIC_ID_SQL + ") = ?1 OR instr(lower(d.title),lower(?1)) > 0 OR instr(lower(d.description),lower(?1)) > 0)"
 		snippet = "substr(d.description,1,240)"
 	case .Vector:
 		if len(vector) == 0 do return nil, true
@@ -361,8 +367,7 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       d.updated_at, d.title,
       `, snippet, `,
       `, score, `, d.kind,
-      CASE WHEN d.kind IN ('decision','dead_end','handoff') AND d.attempt_no <> 0
-        THEN d.id || ':' || d.attempt_no || ':' || d.kind || ':' || d.part ELSE d.id END,
+      `, RECALL_PUBLIC_ID_SQL, `,
       d.task_id, d.rowid
     FROM `, source, `
     LEFT JOIN task_chain_search_docs chain ON chain.kind = 'task-chain' AND chain.id = d.chain_id AND (chain.owner_user_id = d.owner_user_id OR chain.owner_user_id = '')
@@ -382,7 +387,7 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       AND (?9 = '' OR instr(',' || ?9 || ',', ',' || d.task_id || ',') = 0)
       AND (?10 = '' OR instr(lower(d.title || ' ' || d.description),lower(?10)) = 0)
       AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end') THEN coalesce(parent.status,'') ELSE d.status END)
-      AND (?14 = '' OR d.id = ?14)
+      AND (?14 = '' OR (`, RECALL_PUBLIC_ID_SQL, `) = ?14)
       AND (?15 = 0 OR d.kind = 'task-chain')
     ORDER BY 7 DESC, d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
     LIMIT ?12 OFFSET ?13;`}, context.temp_allocator), context.temp_allocator)
