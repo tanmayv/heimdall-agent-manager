@@ -20,7 +20,7 @@
       "run": "node apps/board/scene.mjs",
       "timeout": 90,
       "inputs": [
-        {"name": "action", "type": "choice", "label": "Action", "options": ["read", "edit", "watch"], "default": "read"},
+        {"name": "action", "type": "choice", "label": "Action", "options": ["read", "edit", "watch", "compact"], "default": "read"},
         {"name": "edit", "type": "file", "label": "Scene edit JSON", "accept": [".json"], "maxSizeMb": 1}
       ]
     }

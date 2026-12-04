@@ -47,3 +47,38 @@ The prototype does not sync image files or embeds and does not support offline
 edits. It limits the whole scene to 1 MiB. A disconnected browser is view-only
 until it has resynced. Each environment has one board, with no separate board
 per agent.
+
+## Compact Board operations
+
+Send one JSON operation to the private app's `POST /api/board` endpoint, or
+use `ham-ctl app run board scene --env dev --inputs-file inputs.json` and read
+the script log. The inputs file is `{"action":"compact","edit":"/path/to/request.json"}`.
+The request file contains the operation itself. Keep agent input small by
+reusing the element IDs returned by a find or snapshot.
+
+| Request body | Result |
+| --- | --- |
+| `{"op":"find","section":"Onboarding","type":"ellipse"}` | IDs, types, names when present, and direct frame memberships. Optional `name`, `bounds`, `limit`, and `offset`. |
+| `{"op":"snapshot","frame":"frame-id"}` | The frame and its live members, including stable IDs, names, bounds, and useful style information. Add `"format":"raw"` for complete Excalidraw records scoped to that frame. |
+| `{"op":"set","ids":["shape-id"],"frame":"frame-id","fill":"#bfdbfe"}` | The updated count and revision. Use `stroke` for outlines or `label` for a stable name. Names assigned with `label` are API names, not new text drawn on the canvas. |
+| `{"op":"watch","frame":"frame-id","after":126}` | Compact change batches and the latest revision. The Apps script repeats the watch for about a minute. |
+
+`frame` accepts a stable frame ID or unique name, and `section` accepts a unique
+name. A snapshot uses actual frame relationships and omits other frames,
+including shapes that only overlap the target visually. Compact bounds are
+rounded to two decimals. Raw snapshots include full points and rendering data.
+Use the original raw read for the full canvas.
+
+An ID is board-wide and unchanged by moving the shape. Include `frame` on a
+write if the edit should fail when the target moves out of that frame. An
+optional `rev` rejects a stale read, snapshot, or write rather than applying it
+to a newer scene. To edit several shapes without enumerating IDs, supply an
+explicit frame or type, optionally narrowed by name. Edits are atomic and
+limited to 64 targets. A no-op doesn't increment the scene revision.
+
+Start a watch without `after` to get a current cursor. Scoped watches report
+both entering and leaving the frame. When there are no matching changes,
+advance the cursor without processing any scene content. Changes are retained
+in bounded memory, not across a restart. If Board replies `"reset":true`, read
+a fresh frame snapshot and restart from its revision. No scene snapshot is
+silently sent on reset.

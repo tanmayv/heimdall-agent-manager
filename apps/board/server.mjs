@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { WebSocket, WebSocketServer } from "ws";
+import { BoardError, createCompactBoard } from "./compact.mjs";
 
 const maxBytes = 1024 * 1024;
 const dir = resolve(process.env.BOARD_DATA ?? ".board-data");
@@ -28,6 +29,7 @@ const sockets = new WebSocketServer({ noServer: true, maxPayload: maxBytes });
 const waiting = new Set();
 const elementId = /^[A-Za-z0-9_-]{1,128}$/;
 const unsupported = new Set(["image", "embeddable", "iframe"]);
+const compact = createCompactBoard({ readScene: () => scene, editScene: (patches) => commit(patches, true) });
 
 server.on("upgrade", (request, socket, head) => {
   if (request.url !== "/api/live") return socket.destroy();
@@ -84,7 +86,9 @@ function commit(changes, fromAgent = false) {
   if (Buffer.byteLength(saved) > maxBytes) throw new Error("Board is full");
   writeFileSync(path + ".tmp", saved, { mode: 0o600 });
   renameSync(path + ".tmp", path);
+  const previous = scene;
   scene = next;
+  compact.remember(previous, next, applied);
   const message = JSON.stringify({ type: "change", revision: scene.revision, elements: applied });
   for (const peer of sockets.clients) send(peer, message);
   for (const notify of waiting) notify();
@@ -118,13 +122,10 @@ app.use("/api", (_request, response, next) => {
   response.set("Cache-Control", "no-store");
   next();
 });
-app.get("/api/scene", (request, response) => {
-  const after = Number(request.query.after ?? -1);
-  if (after !== scene.revision) return response.json(scene);
-
+function waitForChange(response, value) {
   const notify = () => {
     cleanup();
-    response.json(scene);
+    response.json(value());
   };
   const cleanup = () => {
     clearTimeout(timer);
@@ -133,6 +134,27 @@ app.get("/api/scene", (request, response) => {
   const timer = setTimeout(notify, 15_000);
   waiting.add(notify);
   response.once("close", cleanup);
+}
+app.get("/api/scene", (request, response) => {
+  const after = Number(request.query.after ?? -1);
+  if (after !== scene.revision) return response.json(scene);
+  waitForChange(response, () => scene);
+});
+app.post("/api/board", express.json({ limit: 16 * 1024 }), (request, response, next) => {
+  try {
+    if (request.body?.op !== "watch") return response.json(compact.operate(request.body));
+    const watch = compact.normalizeWatch(request.body);
+    const changes = compact.getChanges(watch);
+    if (watch.after === undefined || watch.after !== changes.rev || changes.reset) {
+      return response.json(changes);
+    }
+    waitForChange(response, () => compact.getChanges(watch));
+  } catch (error) {
+    if (error instanceof BoardError) {
+      return response.status(error.status).json({ error: error.message, ...error.details });
+    }
+    next(error);
+  }
 });
 app.post("/api/scene", express.json({ limit: maxBytes }), (request, response) => {
   try {
@@ -140,6 +162,12 @@ app.post("/api/scene", express.json({ limit: maxBytes }), (request, response) =>
   } catch (error) {
     response.status(400).json({ error: error.message });
   }
+});
+app.use("/api/board", (error, _request, response, _next) => {
+  if (error.type === "entity.too.large") return response.status(413).json({ error: "Board request is too large" });
+  if (error.type === "entity.parse.failed") return response.status(400).json({ error: "Invalid JSON" });
+  console.error("Board operation failed:", error);
+  return response.status(500).json({ error: "Board operation failed" });
 });
 const fontDir = new URL("./node_modules/@excalidraw/excalidraw/dist/prod/fonts/", import.meta.url);
 app.use("/excalidraw-assets/fonts", express.static(fileURLToPath(fontDir)));
