@@ -1,3 +1,4 @@
+import { SPEAKER_THRESHOLD } from '../services/voice/speakerModelConfig';
 import { DEFAULT_BARGE_IN_MS } from '../services/voice/vadSettings';
 import { ApiError, cookieJsonFetch, cookieMutation } from './cookieFetch';
 import type { AppEnvName } from './endpoints/apps';
@@ -48,6 +49,16 @@ export type VoiceProvider = {
   last_test?: VoiceLastTest;
 };
 
+export type VoiceSpeakerLock = {
+  enabled: boolean;
+  threshold: number;
+  model?: string;
+  dim?: number;
+  embedding?: number[] | null;
+  seconds?: number;
+  enrolled_at?: string;
+};
+
 export type VoiceProfile = {
   enabled: boolean;
   stt_provider_id: string;
@@ -58,6 +69,7 @@ export type VoiceProfile = {
   interrupt_policy: 'cancel' | 'queue';
   tool_cue: boolean;
   auto_hangup_min: number;
+  speaker_lock?: VoiceSpeakerLock;
 };
 
 export type VoiceModel = { id: string; voices?: string[] };
@@ -73,6 +85,7 @@ export const defaultVoiceProfile = (): VoiceProfile => ({
   enabled: false, stt_provider_id: '', tts_provider_id: '', language: 'auto', voice_by_language: {},
   vad: { threshold: 0.5, min_speech_ms: 250, silence_ms: 600, barge_in_ms: DEFAULT_BARGE_IN_MS },
   interrupt_policy: 'cancel', tool_cue: false, auto_hangup_min: 30,
+  speaker_lock: { enabled: false, threshold: SPEAKER_THRESHOLD },
 });
 
 const providersPath = '/voice/providers';
@@ -93,7 +106,11 @@ export const voiceApi = {
   async profile(signal?: AbortSignal): Promise<VoiceProfile> {
     try {
       const data = await cookieJsonFetch('/voice/profile', { signal });
-      return { ...data, voice_by_language: data.voice_by_language ?? {} };
+      return {
+        ...data,
+        voice_by_language: data.voice_by_language ?? {},
+        speaker_lock: data.speaker_lock ?? defaultVoiceProfile().speaker_lock,
+      };
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) return defaultVoiceProfile();
       throw error;

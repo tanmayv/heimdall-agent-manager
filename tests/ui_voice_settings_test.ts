@@ -6,6 +6,8 @@ import { JSDOM } from 'jsdom';
 import { createElement as h, act } from 'react';
 import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
+import type { VoiceSpeakerLock } from '../src/ui/api/voice.ts';
+import { SPEAKER_DIM, SPEAKER_MODEL } from '../src/ui/services/voice/speakerModelConfig.ts';
 import { voiceFixtureBoot, voiceFixtureBridge, voiceFixtureProfile, voiceFixtureProviders, voiceSettingsFixture } from './helpers/voiceSettingsFixture.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://fixture.test/' });
@@ -32,8 +34,11 @@ function CallProfileProbe() {
   return h('output', { 'data-debug-id': 'fixture-cached-call-policy' }, result.currentData?.interrupt_policy);
 }
 
-async function setup(t: import('node:test').TestContext, seed = false, probeCall = false, legacyQueue = false) {
-  const fixture = voiceSettingsFixture({ sample, ...(seed ? { seed: voiceFixtureProviders, initialProfile: { ...voiceFixtureProfile, interrupt_policy: legacyQueue ? 'queue' : 'cancel' } } : {}) });
+async function setup(t: import('node:test').TestContext, seed = false, probeCall = false, legacyQueue = false, speakerLock?: VoiceSpeakerLock) {
+  const fixture = voiceSettingsFixture({ sample, ...(seed ? {
+    seed: voiceFixtureProviders,
+    initialProfile: { ...voiceFixtureProfile, interrupt_policy: legacyQueue ? 'queue' : 'cancel', speaker_lock: speakerLock },
+  } : {}) });
   const store = configureStore({
     reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer, vault },
     middleware: defaults => defaults().concat(heimdallApi.middleware),
@@ -387,6 +392,49 @@ uiTest('save profile changes without an option to queue call interruptions', asy
   assert.equal(saved.interrupt_policy, 'cancel');
   assert.equal(ui.content('fixture-cached-call-policy'), 'cancel');
   assert.equal(saved.auto_hangup_min, 15);
+});
+
+uiTest('preserve an enrolled speaker lock when saving an unrelated voice setting', async t => {
+  const speakerLock: VoiceSpeakerLock = {
+    enabled: true, threshold: 0.72, model: SPEAKER_MODEL, dim: SPEAKER_DIM,
+    embedding: [1, ...Array(SPEAKER_DIM - 1).fill(0)], seconds: 29, enrolled_at: '2026-12-04T07:00:00Z',
+  };
+  const ui = await setup(t, true, false, false, speakerLock);
+  await ui.fill('voice-profile-auto-hangup', '15');
+  await ui.click('voice-profile-save');
+  const saved = ui.expectSave('PUT', '/voice/profile');
+  assert.equal(saved.auto_hangup_min, 15);
+  assert.deepEqual(saved.speaker_lock, speakerLock);
+});
+
+uiTest('an unenrolled profile cannot enable speaker lock but can save an advanced threshold', async t => {
+  const ui = await setup(t);
+  const toggle = ui.control<HTMLButtonElement>('speaker-lock-toggle');
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  assert.equal(toggle.disabled, true);
+  assert.match(ui.content('speaker-lock-status'), /Not enrolled/);
+  await ui.click('speaker-lock-enroll');
+  assert.match(ui.content('speaker-lock-recorder'), /4, 7, 12, 25, 38/);
+  await ui.click('speaker-lock-advanced');
+  assert.equal(ui.control('speaker-lock-threshold').value, '0.65');
+  await ui.fill('speaker-lock-threshold', '0.71');
+  await ui.click('voice-profile-save');
+  assert.deepEqual(ui.expectSave('PUT', '/voice/profile').speaker_lock, { enabled: false, threshold: 0.71 });
+});
+
+uiTest('delete enrollment disables the lock and saves no embedding or enrollment metadata', async t => {
+  const ui = await setup(t, true, false, false, {
+    enabled: true, threshold: 0.72, model: SPEAKER_MODEL, dim: SPEAKER_DIM,
+    embedding: [1, ...Array(SPEAKER_DIM - 1).fill(0)], seconds: 29, enrolled_at: '2026-12-04T07:00:00Z',
+  });
+  const toggle = ui.control<HTMLButtonElement>('speaker-lock-toggle');
+  assert.equal(toggle.disabled, false);
+  assert.match(ui.content('speaker-lock-status'), /Enrolled on.*\(29 s\)/);
+  await ui.click('speaker-lock-delete');
+  assert.equal(toggle.disabled, true);
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  await ui.click('voice-profile-save');
+  assert.deepEqual(ui.expectSave('PUT', '/voice/profile').speaker_lock, { enabled: false, threshold: 0.72 });
 });
 
 uiTest('configure ElevenLabs Scribe with a batch model and a sealed key', async t => {

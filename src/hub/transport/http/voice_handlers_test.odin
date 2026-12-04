@@ -201,6 +201,94 @@ test_voice_profile_barge_in_window_round_trip :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_voice_profile_speaker_lock_round_trip :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Voice_Fixture
+	voice_setup(t, &f)
+	defer voice_down(&f)
+
+	voice_call(t, &f, "PUT", "profile", `{"language":"en"}`)
+	// Recreate a row written before the speaker_lock field existed.
+	testing.expect(t, sqlite.exec(&f.wire.conn,
+		"UPDATE voice_profiles SET record_json=json_remove(record_json,'$.speaker_lock');"))
+	legacy := voice_call(t, &f, "GET", "profile")
+	defaults := legacy["speaker_lock"].(json.Object)
+	testing.expect_value(t, legacy["language"].(json.String), json.String("en"))
+	testing.expect_value(t, defaults["enabled"].(json.Boolean), json.Boolean(false))
+	testing.expect_value(t, defaults["threshold"].(json.Float), json.Float(0.65))
+
+	vector := make([]f32, c.VOICE_SPEAKER_DIM)
+	vector[0], vector[1] = 0.6, -0.8
+	profile := voice.profile_defaults()
+	profile.speaker_lock = {enabled = true, threshold = 0.71, model = c.VOICE_SPEAKER_MODEL,
+		dim = c.VOICE_SPEAKER_DIM, embedding = vector, seconds = 27.5, enrolled_at = "2026-12-04T07:00:00Z"}
+	body, err := json.marshal(profile, allocator = context.temp_allocator)
+	if !testing.expect(t, err == nil) do return
+	voice_call(t, &f, "PUT", "profile", string(body))
+
+	for bad in ([]string{
+		`{"enabled":true}`,
+		`{"threshold":0}`,
+		`{"threshold":null}`,
+		`{"audio":[1,2]}`,
+		`{"dim":1,"embedding":[1]}`,
+		`{"dim":512,"embedding":[1]}`,
+		`{"embedding":[null]}`,
+		`{"embedding":[1e999]}`,
+		`{"embedding":[NaN]}`,
+		fmt.tprintf(`{"embedding":[%s0]}`, strings.repeat("0,", c.VOICE_SPEAKER_DIM, context.temp_allocator)),
+	}) {
+		voice_call(t, &f, "PUT", "profile", fmt.tprintf(`{"speaker_lock":%s}`, bad), 400)
+	}
+	for invalid_value in ([]string{"3e38", "1e39", "-1e999", "340282366920938463463374607431768211456", "null"}) {
+		// Keep the size and metadata valid so only the bad component can fail.
+		zeros := strings.repeat(",0", c.VOICE_SPEAKER_DIM - 2, context.temp_allocator)
+		voice_call(t, &f, "PUT", "profile", fmt.tprintf(
+			`{"speaker_lock":{"enabled":true,"model":"%s","dim":%d,"seconds":27.5,"enrolled_at":"2026-12-04T07:00:00Z","embedding":[0.6,%s%s]}}`,
+			c.VOICE_SPEAKER_MODEL, c.VOICE_SPEAKER_DIM, invalid_value, zeros), 400)
+	}
+
+	// The decoder must reject coercion and overflow before persistence, even
+	// when the rest of the enrollment (including all 512 components) is valid.
+	for malformed in ([]struct{from, to: string}{
+		{`"dim":512`, `"dim":"512"`},
+		{`"dim":512`, `"dim":512.0`},
+		{`"dim":512`, `"dim":4294967808`}, // 2^32 + 512
+		{`"dim":512`, `"dim":18446744073709552128`}, // 2^64 + 512
+		{`"dim":512`, `"dim":340282366920938463463374607431768211968`}, // 2^128 + 512
+		{`"threshold":0.71`, `"threshold":"0.71"`},
+		{`"seconds":27.5`, `"seconds":"27.5"`},
+	}) {
+		// Change the timestamp too so a GET catches an accidental overwrite.
+		bad, replaced := strings.replace_all(string(body), malformed.from, malformed.to, context.temp_allocator)
+		if !testing.expectf(t, replaced && bad != string(body), "fixture is missing %s", malformed.from) do return
+		bad, _ = strings.replace_all(bad, profile.speaker_lock.enrolled_at, "2026-12-04T08:00:00Z", context.temp_allocator)
+		resp := voice_send(&f, "PUT", "profile", bad)
+		testing.expectf(t, resp.status == 400, "%s: expected PUT 400, got %d", malformed.to, resp.status)
+	}
+
+	saved := voice_call(t, &f, "GET", "profile")
+	lock := saved["speaker_lock"].(json.Object)
+	testing.expect_value(t, lock["enabled"].(json.Boolean), json.Boolean(true))
+	testing.expect_value(t, lock["threshold"].(json.Float), json.Float(0.71))
+	testing.expect_value(t, lock["model"].(json.String), json.String(c.VOICE_SPEAKER_MODEL))
+	testing.expect_value(t, lock["dim"].(json.Float), json.Float(c.VOICE_SPEAKER_DIM))
+	testing.expect_value(t, lock["seconds"].(json.Float), json.Float(27.5))
+	testing.expect_value(t, lock["enrolled_at"].(json.String), json.String("2026-12-04T07:00:00Z"))
+	saved_vector := lock["embedding"].(json.Array)
+	if !testing.expect(t, len(saved_vector) == c.VOICE_SPEAKER_DIM) do return
+	testing.expect(t, abs(f64(saved_vector[1].(json.Float)) + 0.8) < 1e-6)
+	voice_call(t, &f, "GET", "profile", status = 404, other = true)
+
+	voice_call(t, &f, "PUT", "profile", `{"speaker_lock":{"enabled":false,"dim":0,"embedding":null,"seconds":0}}`)
+	cleared := voice_call(t, &f, "GET", "profile")
+	cleared_lock := cleared["speaker_lock"].(json.Object)
+	testing.expect_value(t, cleared_lock["enabled"].(json.Boolean), json.Boolean(false))
+	testing.expect_value(t, cleared_lock["threshold"].(json.Float), json.Float(0.65))
+	testing.expect_value(t, len(cleared_lock["embedding"].(json.Array)), 0)
+}
+
+@(test)
 test_voice_registry_crud_and_owner_scope :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	f: Voice_Fixture

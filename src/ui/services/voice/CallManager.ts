@@ -1,3 +1,4 @@
+import type { VoiceSpeakerLock } from '../../api/voice';
 import type { CallPlayback, Capture, CaptureEvents } from './browserAudio';
 import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS, VAD_SAMPLE_RATE, type VadSettings } from './vadSettings';
 import { buildConversationHash } from '../../utils/conversationUrl';
@@ -37,6 +38,7 @@ export interface VoiceProfile {
   // Older saved profiles can still carry this value. Calls always interrupt.
   interrupt_policy?: 'cancel' | 'queue';
   vad?: VadSettings;
+  speaker_lock?: VoiceSpeakerLock;
 }
 export interface ReplyObservation {
   conversationId: string;
