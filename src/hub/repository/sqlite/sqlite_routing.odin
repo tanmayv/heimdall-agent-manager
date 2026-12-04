@@ -160,6 +160,12 @@ sqlite_route_prepare :: proc(db: sqlite3, sql: cstring, bytes: c.int, out: [^]sq
 			}
 			s.pin = slot
 		}
+		if scoped {
+			if slot.scope_statements == nil {
+				slot.scope_statements = make([dynamic]sqlite3_stmt, 0, 4, runtime.heap_allocator())
+			}
+			append(&slot.scope_statements, out[0])
+		}
 		metrics.counter_inc(sqlite_metrics.read_pool)
 		return SQLITE_OK
 	}

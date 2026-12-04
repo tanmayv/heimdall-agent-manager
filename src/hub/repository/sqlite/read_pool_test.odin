@@ -1,6 +1,7 @@
 package sqlite
 
 import "core:c"
+import "core:log"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -73,6 +74,70 @@ test_read_pool_isolates_token_and_session :: proc(t: ^testing.T) {
 	thread.join(worker)
 	thread.destroy(worker)
 	testing.expect(t, completed_under_writer && job.isolated, "both auth lookups must finish without waiting for the UoW or reading its rows")
+}
+
+// A pooled handle may retain SQLite-owned FTS statements after a search.
+// Reusing that handle for an unrelated guarded authorization read must work.
+@(test)
+test_read_pool_fts_then_bridge_token_lookup :: proc(t: ^testing.T) {
+	f: Pool_Fixture
+	defer pool_fixture_destroy(&f)
+	if !pool_fixture_init(&f, t, 1) do return
+	if !testing.expect(t, exec(&f.main, `CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+		INSERT INTO docs_fts VALUES ('needle');
+		CREATE TABLE bridge_tokens(token_id,bridge_id,kind,token_hash,family_id,generation,scope,issued_at,expires_at,family_expires_at,rotated_at,revoked_at,rotation_request_hash,first_used_at,regrant_claim);
+		INSERT INTO bridge_tokens(token_id,bridge_id) VALUES('known','bridge');`)) {
+		return
+	}
+
+	// A one-slot pool makes reuse deterministic, without relying on timing.
+	for _ in 0..<2 {
+		count, counted := pool_test_query(f.main.db, "SELECT count(*) FROM docs_fts WHERE docs_fts MATCH 'needle';")
+		if !testing.expect(t, counted && count == 1, "full-text search on the reader succeeds") do return
+		impl := Bridge_Repo_SQLite{conn = &f.main}
+		token, found, err := bridge_get_token_sqlite(&impl, "known")
+		defer delete(token.token_id)
+		defer delete(token.bridge_id)
+		testing.expect(t, found && err.code == .None && token.bridge_id == "bridge", "the next guarded lookup can reuse the reader")
+	}
+}
+
+@(test)
+test_read_pool_scope_recovers_owned_leaks :: proc(t: ^testing.T) {
+	f: Pool_Fixture
+	defer pool_fixture_destroy(&f)
+	if !pool_fixture_init(&f, t, 1) do return
+	if !testing.expect(t, exec(&f.main, "INSERT INTO probe VALUES (7), (8);")) do return
+
+	Capture :: struct { outer: log.Logger, active, idle: bool }
+	capture := Capture{outer = context.logger}
+	{
+		guard := tx_repository_enter()
+		defer tx_repository_leave(guard)
+		// Exercise the release recovery below the test-build assertion.
+		defer if repository_scope.pin != nil {
+			context.logger = {data = &capture, lowest_level = .Error, procedure = proc(data: rawptr, level: log.Level, msg: string, opts: log.Options, loc := #caller_location) {
+				c := (^Capture)(data)
+				switch msg {
+				case `SQLite reader scope leaked a statement: "SELECT n FROM probe ORDER BY n;"`: c.active = true
+				case `SQLite reader scope leaked a statement: "SELECT count(*) FROM probe;"`: c.idle = true
+				case: c.outer.procedure(c.outer.data, level, msg, opts, loc)
+				}
+			}}
+			sqlite_pool_finalize_scope_leaks(repository_scope.pin)
+			context.logger = capture.outer
+		}
+		active, idle: sqlite3_stmt
+		if !testing.expect_value(t, sqlite3_prepare_v2(f.main.db, "SELECT n FROM probe ORDER BY n;", -1, &active, nil), c.int(SQLITE_OK)) do return
+		if !testing.expect_value(t, sqlite3_step(active), c.int(SQLITE_ROW)) do return
+		testing.expect_value(t, sqlite3_prepare_v2(f.main.db, "SELECT count(*) FROM probe;", -1, &idle, nil), c.int(SQLITE_OK))
+	}
+	testing.expect(t, capture.active && capture.idle, "recovery logs the SQL for both leaks")
+	reader := f.pool.slots[0].db
+	testing.expect(t, sqlite3_next_stmt(reader, nil) == nil, "both active and unstepped leaked statements were finalized")
+	testing.expect_value(t, sqlite3_get_autocommit(reader), c.int(1))
+	count, counted := pool_test_query(f.main.db, "SELECT count(*) FROM probe;")
+	testing.expect(t, counted && count == 2, "the slot serves a subsequent lookup")
 }
 
 @(test)
