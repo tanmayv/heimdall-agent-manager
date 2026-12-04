@@ -175,7 +175,7 @@ register_created :: proc(s: ^Service, auth: contracts.Auth_Context, task: string
 	defer iface.unit_of_work_rollback(&uow)
 	repo := &uow.repos.work_delivery
 	if repo.report == nil || repo.register == nil do return domain.domain_error(.Internal_Error, "work registration is not configured")
-	if err = repo.report(repo.ctx,auth.user_id,auth.bridge_id,report,0); err.code != .None do return err
+	if err = repo.report(repo.ctx,auth.user_id,auth.bridge_id,report,0,nil); err.code != .None do return err
 	if err = repo.register(repo.ctx,auth.user_id,auth.bridge_id,task,r); err.code != .None do return err
 	_, err = iface.unit_of_work_commit(&uow)
 	uow = {}

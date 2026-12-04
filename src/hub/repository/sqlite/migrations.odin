@@ -895,7 +895,6 @@ MIGRATION_312_EXTENSION_VERSION_SYNC :: #load("migrations/312_extension_version_
 MIGRATION_313_EXTENSION_VERSION_SYNC :: #load("migrations/313_extension_version_sync_0_5_120.sql", string)
 MIGRATION_314_INTEGRATION_LINKS :: #load("migrations/314_integration_links.sql", string)
 MIGRATION_315_WORK_DELIVERY_DETAILS :: #load("migrations/315_work_delivery_details.sql", string)
-
 MIGRATION_316_WORK_DELIVERY_PATH_INVENTORY :: #load("migrations/316_work_delivery_path_inventory.sql", string)
 
 migration_order :: [?]string {
@@ -1906,9 +1905,9 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "316_work_delivery_path_inventory.sql" do return strings.clone(MIGRATION_316_WORK_DELIVERY_PATH_INVENTORY)
 	if name == "315_work_delivery_details.sql" do return strings.clone(MIGRATION_315_WORK_DELIVERY_DETAILS)
 	if name == "314_integration_links.sql" do return strings.clone(MIGRATION_314_INTEGRATION_LINKS)
-	if name == "316_work_delivery_path_inventory.sql" do return strings.clone(MIGRATION_316_WORK_DELIVERY_PATH_INVENTORY)
 	if name == "313_extension_version_sync_0_5_120.sql" do return strings.clone(MIGRATION_313_EXTENSION_VERSION_SYNC)
 	if name == "312_extension_version_sync_0_5_119.sql" do return strings.clone(MIGRATION_312_EXTENSION_VERSION_SYNC)
 	if name == "307_extension_version_sync_0_5_118.sql" do return strings.clone(MIGRATION_307_EXTENSION_VERSION_SYNC)

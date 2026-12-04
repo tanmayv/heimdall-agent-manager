@@ -1537,7 +1537,11 @@ test_wd_path_report_records_head_without_inventing_destination :: proc(t: ^testi
 test_wd_path_inventory_migration_backfills_existing_registrations :: proc(t: ^testing.T) {
 	f: WD_Fixture
 	defer close(&f.conn)
-	if !wd_fixture(t,&f,stop_before="316_work_delivery_path_inventory.sql") do return
+	// Start at the shipped v0.5.120 schema before any I5 migration.
+	if !wd_fixture(t,&f,stop_before="314_integration_links.sql") do return
+	if !testing.expect(t,migration_applied(&f.conn,"313_extension_version_sync_0_5_120.sql")) do return
+	if !testing.expect(t,!sqlite_object_exists(&f.conn,"work_integration_links")) do return
+	if !testing.expect(t,!sqlite_object_exists(&f.conn,"idx_work_refs_task_branch_peer")) do return
 	seeded := exec(&f.conn,`
 		INSERT INTO vcs_repos(repo_id,owner_user_id,repo_key,provider)
 		VALUES(41,'alice','https://example.org/work','git'),(43,'bob','https://example.org/bob','git');
@@ -1556,7 +1560,11 @@ test_wd_path_inventory_migration_backfills_existing_registrations :: proc(t: ^te
 	before := wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='alice' AND bridge='bridge_a'")
 	migrated, err := run_migrations(&f.conn)
 	if !testing.expect(t,migrated,err.message) do return
-	testing.expect(t,migration_applied(&f.conn,"316_work_delivery_path_inventory.sql"))
+	for name in ([]string{"314_integration_links.sql","315_work_delivery_details.sql","316_work_delivery_path_inventory.sql"}) {
+		testing.expectf(t,migration_applied(&f.conn,name),"missing migration %s",name)
+	}
+	testing.expect(t,sqlite_object_exists(&f.conn,"work_integration_links"))
+	testing.expect(t,sqlite_object_exists(&f.conn,"idx_work_refs_task_branch_peer"))
 	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='alice' AND bridge='bridge_a'"),before+1)
 	testing.expect_value(t,wd_scalar(&f,"SELECT revision FROM wd_inventory_clock WHERE owner='bob' AND bridge='bridge_z'"),i64(2))
 	full, _, read_err := wd_inventory(&f.conn,"alice","bridge_a",{since=before,limit=10})
