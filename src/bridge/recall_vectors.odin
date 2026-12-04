@@ -9,6 +9,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import contracts "odin_test:contracts"
+import vault "odin_test:lib/vault"
 
 RECALL_BATCH_ROWS :: 64
 // Leave headroom in the bounded vault-gated child on the largest tier.
@@ -160,36 +161,42 @@ recall_index_store_batch :: proc(index: ^Task_Chain_Search_Index, batch: ^Recall
 	return committed
 }
 
-// Each batch takes the vault gate only after public weights are prepared.
-// The index mutex is never held across inference. Lexical reads can continue
-// while the child works, and lock waits only for one bounded, wiped batch.
+Recall_Embed_Step :: enum { Stop, Progress, Needs_Worker }
+
+// Each bounded, wiped batch takes the vault gate. The index mutex is released
+// for cache I/O and inference so lexical reads can continue. Public weight
+// preparation, if needed, runs outside both locks.
 bridge_recall_embed_step :: proc(cfg: contracts.Bridge_Embedding_Config, model: contracts.Bridge_Embedding_Model,
-	backend, weights: string, admission: Bridge_Embedding_Admission) -> bool {
+	backend, weights: string, admission: Bridge_Embedding_Admission) -> Recall_Embed_Step {
 	gate := &bridge_embedding_vault_gate
 	sync.mutex_lock(&gate.mu)
 	defer sync.mutex_unlock(&gate.mu)
 	if gate.generation != admission.generation || admission.epoch == 0 ||
-	   bridge_current_vault_epoch() != admission.epoch || cfg != bridge_embedding_config(bridge_embedding_dir()) { return false }
+	   cfg != bridge_embedding_config(bridge_embedding_dir()) { return .Stop }
+	kr, unlocked := bridge_read_vault_keyring()
+	defer vault.keyring_wipe(&kr)
+	if !unlocked || kr.current_epoch != admission.epoch do return .Stop
 	state := &bridge_task_chain_search_state
 	batch: Recall_Embedding_Batch
 	defer crypto.zero_explicit(&batch.data, size_of(batch.data))
 	sync.rw_mutex_lock(&state.mutex)
 	if state.vault_locked || state.index.db == nil || !recall_index_set_model(&state.index, model.sha256) {
 		sync.rw_mutex_unlock(&state.mutex)
-		return false
+		return .Stop
 	}
 	snapshot := agent_search_snapshot(state)
 	got_batch := recall_index_next_batch(&state.index, &batch, recall_model_batch_rows(model))
 	state.index.vector_pending = !got_batch || batch.count > 0
 	sync.rw_mutex_unlock(&state.mutex)
-	if !got_batch || batch.count == 0 do return false
-	result, ok := bridge_embedding_run_batch(backend, weights, model, &batch)
+	if !got_batch || batch.count == 0 do return .Stop
+	result, status := recall_resolve_embedding_batch(&batch, model, bridge_recall_cache_dir(bridge_config.daemon_id), &kr, backend, weights)
 	defer if len(result) != 0 do crypto.zero_explicit(raw_data(result), len(result))
-	if !ok || cfg != bridge_embedding_config(bridge_embedding_dir()) do return false
+	if status == .Needs_Worker do return .Needs_Worker
+	if status != .Ready || cfg != bridge_embedding_config(bridge_embedding_dir()) do return .Stop
 	sync.rw_mutex_lock(&state.mutex)
 	defer sync.rw_mutex_unlock(&state.mutex)
-	if snapshot != agent_search_snapshot(state) do return false
-	return recall_index_store_batch(&state.index, &batch, result, model.dims)
+	if snapshot != agent_search_snapshot(state) do return .Stop
+	return .Progress if recall_index_store_batch(&state.index, &batch, result, model.dims) else .Stop
 }
 
 bridge_recall_embedding_worker :: proc() {
@@ -212,16 +219,24 @@ bridge_recall_embed_run :: proc() {
 	if !admitted || model.id == "" || (cfg.idle_only && !bridge_auto_update_quiet()) do return
 
 	admission := bridge_embedding_admit(&bridge_embedding_vault_gate)
-	if admission.epoch == 0 || !sync.mutex_try_lock(&bridge_embedding_mu) do return
-	weights := strings.clone(bridge_embedding_prepare(&bridge_embedding_runtime, dir, model))
+	if admission.epoch == 0 do return
+	weights, backend: string
 	defer delete(weights)
-	sync.mutex_unlock(&bridge_embedding_mu)
-	if weights == "" do return
-	backend := strings.clone(bridge_embedding_backend_path(dir))
 	defer delete(backend)
 	for !sync.atomic_load(&bridge_hub_traffic_stopped) && (!cfg.idle_only || bridge_auto_update_quiet()) {
-		more := bridge_recall_embed_step(cfg, model, backend, weights, admission)
+		outcome := bridge_recall_embed_step(cfg, model, backend, weights, admission)
 		mem.free_all(context.temp_allocator)
-		if !more do break
+		switch outcome {
+		case .Stop: return
+		case .Progress: continue
+		case .Needs_Worker:
+			// A warm cache needs neither the executable nor the public weights
+			// verified or downloaded. Prepare lazily, outside the vault gate.
+			if !sync.mutex_try_lock(&bridge_embedding_mu) do return
+			weights = strings.clone(bridge_embedding_prepare(&bridge_embedding_runtime, bridge_embedding_dir(), model))
+			backend = strings.clone(bridge_embedding_backend_path(bridge_embedding_dir()))
+			sync.mutex_unlock(&bridge_embedding_mu)
+			if weights == "" || backend == "" do return
+		}
 	}
 }

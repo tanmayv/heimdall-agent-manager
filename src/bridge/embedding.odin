@@ -245,12 +245,19 @@ bridge_embedding_handle_config :: proc(conn: ^ws.Connection, text: string) {
 	dir := bridge_embedding_dir()
 	ok := true
 	if cmd.write {
-		cfg, _, valid := contracts.bridge_embedding_selection(cmd.config)
+		cfg, selected, valid := contracts.bridge_embedding_selection(cmd.config)
 		if !valid {
 			ok = false
 		} else {
 			data, err := json.marshal(cfg, allocator = context.temp_allocator)
+			gate := &bridge_embedding_vault_gate
+			sync.mutex_lock(&gate.mu)
+			_, previous, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
 			ok = err == nil && bridge_retry_atomic_write(bridge_app_join(dir, "/settings.json"), data)
+			if ok && selected.sha256 != previous.sha256 {
+				_ = recall_cache_purge(bridge_recall_cache_dir(bridge_config.daemon_id))
+			}
+			sync.mutex_unlock(&gate.mu)
 		}
 	}
 	cfg, model, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
