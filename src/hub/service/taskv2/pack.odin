@@ -920,7 +920,7 @@ dependency_entry_json :: proc(svc: ^Service, dep: domain.Task, input_refs: []str
 	json_str(&o, "state", domain.task_state_string(dep.state))
 	json_int(&o, "attempt_no", i64(max(handoff_at, output_at, vcs_at, dep.attempt_no)))
 	summary := jsonx.extract_string(handoff, "summary", "", true, context.temp_allocator)
-	json_str(&o, "summary", truncate_utf8(summary, DEP_SUMMARY_MAX_BYTES))
+	json_str(&o, "summary", summary if is_vault_armored(summary) else truncate_utf8(summary, DEP_SUMMARY_MAX_BYTES))
 	for key in ([]string{"decisions", "dead_ends", "next_steps"}) {
 		json_raw(&o, key, string_list_json(handoff, key))
 	}

@@ -50,9 +50,16 @@ test_bridge_taskv2_render_task_md_description_decrypted :: proc(t: ^testing.T) {
 	_ = os.set_env("HEIMDALL_VAULT_KEYRING", test_keyring_env_value(key))
 
 	token := test_vault_seal("SECRET_DESCRIPTION_PLAINTEXT", key, allocator = context.temp_allocator)
-	md := bridge_taskv2_render_task_md(desc_pack(token), 32_000)
+	decision := test_vault_seal("OPENED_DECISION", key, allocator=context.temp_allocator)
+	dead_end := test_vault_seal("OPENED_DEAD_END", key, allocator=context.temp_allocator)
+	goal := test_vault_seal("OPENED_GOAL", key, allocator=context.temp_allocator)
+	extra := strings.concatenate({`,"previous_attempt":{"handoff":{"summary":"legacy summary","decisions":["`,decision,`"],"dead_ends":["`,dead_end,`"]}}`}, context.temp_allocator)
+	md := bridge_taskv2_render_task_md(desc_pack(token, goal, extra), 32_000)
 	defer delete(md)
 	testing.expect(t, strings.contains(md, "\n## Description\nSECRET_DESCRIPTION_PLAINTEXT\n"), md)
+	for snippet in ([]string{"OPENED_GOAL","OPENED_DECISION","OPENED_DEAD_END","legacy summary","KEEP_ACCEPTANCE_TWO"}) {
+		testing.expectf(t, strings.contains(md, snippet), "missing %s", snippet)
+	}
 	testing.expect(t, !strings.contains(md, "vault:v2"), "no ciphertext in TASK.md")
 }
 

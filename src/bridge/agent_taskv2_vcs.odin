@@ -836,6 +836,10 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		}
 	}
 
+	for &item in handoff_decisions do item = bridge_taskv2_decrypt_field(item, context.temp_allocator)
+	for &item in handoff_dead_ends do item = bridge_taskv2_decrypt_field(item, context.temp_allocator)
+	for &item in handoff_next_steps do item = bridge_taskv2_decrypt_field(item, context.temp_allocator)
+
 	// Open Findings (never dropped)
 	findings_lines := make([dynamic]string, context.temp_allocator)
 	if findings_arr, has_f := bridge_provider_json_extract_array(pack_json, "findings", context.temp_allocator); has_f {

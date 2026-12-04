@@ -20,6 +20,7 @@ import taskv2 "odin_test:hub/service/taskv2"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import events "odin_test:hub/service/events"
 import "core:encoding/json"
+import taskseal "odin_test:lib/taskseal"
 import jsonx "odin_test:lib/jsonx"
 
 Taskchain_Handlers :: struct {
@@ -1776,6 +1777,7 @@ create_task_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if actor_err.code != .None do return respond_error(actor_err, req.request_id)
 	brief_json, brief_err := task_brief_from_body(req.body)
 	if brief_err.code != .None do return respond_error(brief_err, req.request_id)
+	if !task_prose_create_fallback_sealed(req.body, brief_json) do return respond_error(task_prose_seal_error(), req.request_id)
 	task, created, err := taskchain_service.create_task(h.taskchains, auth_ctx, taskchain_service.Create_Task_Input{
 		chain_id = domain.Task_Chain_ID(chain_id), title = json_string(req.body, "title"), description = json_string(req.body, "description"), owner_user_id = json_string(req.body, "owner_user_id"),
 		brief_json = brief_json, assignee_agent_id = assignee, reviewer_agent_ids = reviewers,
@@ -3033,6 +3035,14 @@ task_actor_fields_from_body :: proc(body: string) -> (assignee: string, reviewer
 // own review_focus. The brief schema validates the value.
 task_brief_from_body :: proc(body: string) -> (brief: string, err: domain.Domain_Error) {
 	brief, _ = jsonx.extract_raw_object(body, "brief", top_level_only = true, allocator = context.temp_allocator)
+	if json_key_present(body, "brief") {
+		obj, parsed := taskseal.object(brief)
+		if !parsed do return "", domain.domain_error(.Validation_Failed, "brief must be an object")
+		if _, sealed := taskseal.transform(&obj, .Brief, nil); !sealed do return "", task_prose_seal_error()
+		encoded, err := json.marshal(obj, allocator=context.temp_allocator)
+		if err != nil do return "", domain.domain_error(.Internal_Error, "encode brief")
+		brief = string(encoded)
+	}
 	if !jsonx.has_key(body, "review_focus", top_level_only = true) do return brief, {}
 	focus, ok := jsonx.extract_raw_object(body, "review_focus", top_level_only = true, allocator = context.temp_allocator)
 	if !ok do return "", domain.domain_error(.Validation_Failed, "review_focus must be an object of agent id → text")
@@ -3198,7 +3208,8 @@ propose_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	chain_id := domain.Task_Chain_ID(path_part(req.path, 4))
 	chain, got, cerr := taskchain_service.get_chain_for_read(h.taskchains, auth_ctx, chain_id)
 	if !got do return respond_error(cerr, req.request_id)
-	tasks_json := verbatim_field(req.body, "tasks")
+	tasks_json, sealed := task_proposal_from_wire(req.body)
+	if !sealed do return respond_error(task_prose_seal_error(), req.request_id)
 	kind := json_string(req.body, "kind")
 	rationale := json_string(req.body, "rationale")
 	if rationale == "" do rationale = json_string(req.body, "summary")
@@ -3237,6 +3248,9 @@ decide_task_chain_proposal_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	chain_id := domain.Task_Chain_ID(path_part(req.path, 4))
 	chain_pre, got, cerr := taskchain_service.get_chain_for_read(h.taskchains, auth_ctx, chain_id)
 	if !got do return respond_error(cerr, req.request_id)
+	if strings.equal_fold(strings.trim_space(json_string(req.body, "decision")), "approve") {
+		if _, sealed := task_proposal_from_wire(taskv2.chain_proposal_json(chain_pre)); !sealed do return respond_error(task_prose_seal_error(), req.request_id)
+	}
 	chain, created_tasks, dok, err := taskv2.chain_proposal_decide(h.task_engine, chain_id, chain_pre.owner_user_id, taskv2.actor_from_auth(auth_ctx), json_string(req.body, "decision"), json_string(req.body, "note"))
 	if !dok do return respond_error(err, req.request_id)
 	publish_chain_changed(h, string(chain.owner_user_id), string(chain.chain_id), "updated")

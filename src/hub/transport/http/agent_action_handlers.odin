@@ -118,12 +118,14 @@ agent_action_lease_submit_handler :: proc(ctx: rawptr, req: Request) -> Response
 	// Facet bodies are stored VERBATIM: slice them out of the raw request
 	// (never through a parse → marshal round trip).
 	params := verbatim_params(req.body)
+	summary, handoff, sealed := task_handoff_from_wire(params)
+	if !sealed do return respond_error(task_prose_seal_error(), req.request_id)
 	ask, plan, ask_err := lease_ask_metadata_wire(params, true)
 	if ask_err.code != .None do return respond_error(ask_err, req.request_id)
 	res, sok, err := taskv2.lease_submit(h.task_engine, auth, taskv2.Submit_Input{
 		requirements_revision = i64(jsonx.extract_int(params, "requirements_revision", 0, true)),
-		lease_id = json_string(params, "lease_id"), summary = json_string(params, "summary"),
-		handoff_json = verbatim_field(params, "handoff"), output_json = verbatim_field(params, "output"),
+		lease_id = json_string(params, "lease_id"), summary = summary,
+		handoff_json = handoff, output_json = verbatim_field(params, "output"),
 		vcs_json = verbatim_field(params, "vcs"), artifacts_json = verbatim_field(params, "artifacts"),
 		user_ask_json = ask, plan = plan,
 	})
@@ -161,7 +163,9 @@ agent_action_lease_handoff_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	if !ok do return resp
 	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
 	params := verbatim_params(req.body)
-	task, hok, err := taskv2.lease_handoff(h.task_engine, auth, taskv2.Handoff_Input{lease_id = json_string(params, "lease_id"), summary = json_string(params, "summary"), handoff_json = verbatim_field(params, "handoff"), vcs_json = verbatim_field(params, "vcs")})
+	summary, handoff, sealed := task_handoff_from_wire(params)
+	if !sealed do return respond_error(task_prose_seal_error(), req.request_id)
+	task, hok, err := taskv2.lease_handoff(h.task_engine, auth, taskv2.Handoff_Input{lease_id = json_string(params, "lease_id"), summary = summary, handoff_json = handoff, vcs_json = verbatim_field(params, "vcs")})
 	if !hok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_handoff", fmt.tprintf("handed off %s", task.task_id))
 	data, _ := json.marshal(make_simple_task_wire(task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
@@ -178,7 +182,9 @@ agent_action_lease_switch_handler :: proc(ctx: rawptr, req: Request) -> Response
 	if !ok do return resp
 	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
 	params := verbatim_params(req.body)
-	res, sok, err := taskv2.lease_switch(h.task_engine, auth, taskv2.Switch_Input{lease_id = json_string(params, "lease_id"), task_id = json_string(params, "task_id"), summary = json_string(params, "summary"), handoff_json = verbatim_field(params, "handoff")})
+	summary, handoff, sealed := task_handoff_from_wire(params)
+	if !sealed do return respond_error(task_prose_seal_error(), req.request_id)
+	res, sok, err := taskv2.lease_switch(h.task_engine, auth, taskv2.Switch_Input{lease_id = json_string(params, "lease_id"), task_id = json_string(params, "task_id"), summary = summary, handoff_json = handoff})
 	if !sok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_switch", fmt.tprintf("switched from %s to %s", res.left.task_id, res.task.task_id))
 	wire := Lease_Next_Wire{status = "granted", lease = make_lease_wire(res.lease), task = make_simple_task_wire(res.task), pack = json_value_or_null(res.pack_json)}
@@ -193,13 +199,15 @@ agent_action_lease_block_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	if !ok do return resp
 	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
 	params := verbatim_params(req.body)
+	summary, _, sealed := task_handoff_from_wire(params)
+	if !sealed do return respond_error(task_prose_seal_error(), req.request_id)
 	ask, _, ask_err := lease_ask_metadata_wire(params, false)
 	if ask_err.code != .None do return respond_error(ask_err, req.request_id)
 	source := json_string(params, contracts.BLOCK_QUESTION_SOURCE_KEY)
 	if source == "" && json_key_present(params, contracts.BLOCK_QUESTION_SOURCE_KEY) {
 		return respond_error(domain.domain_error(.Validation_Failed, "source_message_id must be a nonempty string"), req.request_id)
 	}
-	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = json_string(params, "summary"), user_ask_json = ask, source_message_id = source})
+	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = summary, user_ask_json = ask, source_message_id = source})
 	if !bok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_block", fmt.tprintf("blocked %s", task.task_id))
 	data, _ := json.marshal(make_simple_task_wire(task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
@@ -716,7 +724,8 @@ agent_action_chain_propose_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	chain_id := strings.trim_space(json_string(params, "chain_id"))
 	if chain_id == "" do chain_id = inst.chain_id
 	if chain_id == "" do return respond_error(domain.domain_error(.Validation_Failed, "chain_id is required"), req.request_id)
-	tasks_json := verbatim_field(params, "tasks")
+	tasks_json, sealed := task_proposal_from_wire(params)
+	if !sealed do return respond_error(task_prose_seal_error(), req.request_id)
 	kind := json_string(params, "kind")
 	rationale := json_string(params, "rationale")
 	if rationale == "" do rationale = json_string(params, "summary")
@@ -1137,6 +1146,7 @@ agent_action_task_create_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	if actor_err.code != .None do return respond_error(actor_err, req.request_id)
 	brief_json, brief_err := task_brief_from_body(params)
 	if brief_err.code != .None do return respond_error(brief_err, req.request_id)
+	if !task_prose_create_fallback_sealed(params, brief_json) do return respond_error(task_prose_seal_error(), req.request_id)
 	task, created, err := taskchain_service.create_task(h.taskchains, auth, taskchain_service.Create_Task_Input{
 		chain_id = domain.Task_Chain_ID(chain_id),
 		title = json_string(params, "title"),

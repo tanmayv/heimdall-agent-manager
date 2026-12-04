@@ -262,7 +262,8 @@ review_checkpoint_handoff :: proc(svc: ^Service, u: ^Uow, auth: contracts.Auth_C
 	json_str(&p, "lease_id", lease.lease_id)
 	json_str(&p, "kind", domain.LEASE_KIND_REVIEW)
 	json_int(&p, "attempt_no", i64(lease.attempt_no))
-	json_str(&p, "summary", truncate_utf8(strings.trim_space(input.summary), 4096))
+	summary := strings.trim_space(input.summary)
+	json_str(&p, "summary", summary if is_vault_armored(summary) else truncate_utf8(summary, 4096))
 	fresh, _, rok, rerr := record_event(svc, u, current, Actor{kind = ACTOR_AGENT, id = inst.agent_instance_id}, EV_HANDOFF, json_end(&p))
 	if !rok do return {}, true, false, rerr
 	now := platform.clock_now(svc.clock)

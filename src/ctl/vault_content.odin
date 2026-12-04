@@ -3,6 +3,7 @@ package main
 import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import jsonx "odin_test:lib/jsonx"
@@ -96,15 +97,22 @@ ctl_decrypt_json_value :: proc(v: ^json.Value, kr: ^vault.Vault_Keyring, key_con
 		defer delete(updates)
 		for k, sub_v in val {
 			switch k {
-			case "goal", "requirements_reason", "reason", "title", "description", "description_preview", "body", "evidence", "last_comment_preview", "last_message_preview", "name", "content", "text", "label", "custom_text":
-				if s, is_str := sub_v.(json.String); is_str {
+			case "goal", "summary", "handoff_summary", "latest_attempt_summary", "next_steps", "dead_ends", "requirements_reason", "reason", "title", "description", "description_preview", "body", "evidence", "last_comment_preview", "last_message_preview", "name", "content", "text", "label", "custom_text":
+				if items, is_arr := sub_v.(json.Array); is_arr && (k == "next_steps" || k == "dead_ends") {
+					ctl_open_task_items(items, kr, key_configured, allocator)
+				} else if k == "summary" {
+					if s, typed := sub_v.(json.String); typed {
+						opened := vault.replace_embedded_tokens(string(s), kr, "[Encrypted]", vault.FAILED_MARKER, allocator)
+						append(&updates, Json_Field_Update{k = k, v = json.String(opened)})
+					}
+				} else if s, is_str := sub_v.(json.String); is_str {
 					str_val := string(s)
 					if vault.is_armored(str_val) {
 						new_str := ctl_decrypt_or_fallback_armored(str_val, kr, key_configured, allocator)
 						append(&updates, Json_Field_Update{k = k, v = json.String(new_str)})
 					}
-				} else if facet_kind, ok := val["kind"].(json.String); k == "body" && ok && facet_kind == "plan" {
-					// facet:<task>:<attempt>:plan wraps the sealed content in body.
+				} else if facet_kind, ok := val["kind"].(json.String); k == "body" && ok && (facet_kind == "plan" || facet_kind == "handoff") {
+					// Facet fetches wrap sealed handoff/plan prose in body.
 					body := sub_v
 					ctl_decrypt_json_value(&body, kr, key_configured, allocator)
 					append(&updates, Json_Field_Update{k = k, v = body})
@@ -114,14 +122,9 @@ ctl_decrypt_json_value :: proc(v: ^json.Value, kr: ^vault.Vault_Keyring, key_con
                     opened:=vault.replace_embedded_tokens(string(text),kr,"[Encrypted requirements history]",vault.FAILED_MARKER,allocator)
                     append(&updates,Json_Field_Update{k=k,v=json.String(opened)})
                 }
-            case "acceptance":
+            case "acceptance", "decisions":
                 if items,ok:=sub_v.(json.Array);ok {
-                    for item,i in items {
-                        if text,typed:=item.(json.String);typed && vault.is_armored(string(text)) {
-                            items[i]=json.String(ctl_decrypt_or_fallback_armored(string(text),kr,key_configured,allocator))
-                        }
-                    }
-                    append(&updates,Json_Field_Update{k=k,v=items})
+                    ctl_open_task_items(items, kr, key_configured, allocator)
                 }
 			case:
 				#partial switch _ in sub_v {
@@ -275,3 +278,11 @@ ctl_json_escape_bytes :: proc(value: string, allocator := context.allocator) -> 
 	return strings.to_string(b)
 }
 
+
+ctl_open_task_items :: proc(items: json.Array, kr: ^vault.Vault_Keyring, configured: bool, allocator: mem.Allocator) {
+	for item, i in items {
+		if s, ok := item.(json.String); ok && vault.is_armored(string(s)) {
+			items[i] = json.String(ctl_decrypt_or_fallback_armored(string(s), kr, configured, allocator))
+		}
+	}
+}

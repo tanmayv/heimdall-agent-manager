@@ -43,10 +43,10 @@ test_requirements_ack_and_submission_revision_wire :: proc(t: ^testing.T) {
         `{"params":{"lease_id":"wire_req_lease","acknowledge_requirements_revision":2}}`))
     testing.expectf(t, ack.status == 200, "ack: %s", ack.body)
     stale := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit",
-        `{"params":{"lease_id":"wire_req_lease","requirements_revision":1,"summary":"old work"}}`))
+        wire_seal_task_prose(`{"params":{"lease_id":"wire_req_lease","requirements_revision":1,"summary":"old work"}}`)))
     testing.expect_value(t, stale.status, 409)
     current := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit",
-        `{"params":{"lease_id":"wire_req_lease","requirements_revision":2,"summary":"current work","vcs":{"head":"wire-head"}}}`))
+        wire_seal_task_prose(`{"params":{"lease_id":"wire_req_lease","requirements_revision":2,"summary":"current work","vcs":{"head":"wire-head"}}}`)))
     testing.expectf(t, current.status == 200, "current: %s", current.body)
     events, _ := iface.taskchain_list_events_by_task(&f.tc_repo, task.task_id, f.owner)
     for event in events {

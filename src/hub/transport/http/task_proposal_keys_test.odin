@@ -25,18 +25,19 @@ test_proposal_publication_returns_task_key_mapping :: proc(t: ^testing.T) {
 	propose := fmt.tprintf("/api/v1/task-chains/%s/propose", f.chain_id)
 	decide := fmt.tprintf("/api/v1/task-chains/%s/proposal/decide", f.chain_id)
 	plan :: `{"kind":"task","tasks":[{"id":"review","title":"Review plan","assignee":"agt_wire_tb2"}]}`
-	pending := propose_task_chain_handler(&f.th, wire_cookie_request(f, "POST", propose, plan))
+	pending := propose_task_chain_handler(&f.th, wire_cookie_request(f, "POST", propose, wire_seal_task_prose(plan)))
 	if !testing.expectf(t, pending.status == 200, "%s", pending.body) do return
 	approved := decide_task_chain_proposal_handler(&f.th, wire_cookie_request(f, "POST", decide, `{"decision":"approve"}`))
 	if !testing.expectf(t, approved.status == 200, "%s", approved.body) do return
 	mapped := json_string(json_object_raw(json_object_raw(approved.body, "data"), "task_ids_by_key"), "review")
 	row, found, _ := iface.taskchain_get_task(&f.tc_repo, domain.Task_ID(mapped))
 	testing.expect(t, strings.has_prefix(mapped, "task_") && found && row.task_key == "review", approved.body)
+	testing.expect(t, !strings.contains(row.brief_json, "Review plan") && strings.contains(row.brief_json, "vault:v2:"), "derived goal and acceptance are stored only as armor")
 
-	duplicate := propose_task_chain_handler(&f.th, wire_cookie_request(f, "POST", propose, plan))
+	duplicate := propose_task_chain_handler(&f.th, wire_cookie_request(f, "POST", propose, wire_seal_task_prose(plan)))
 	testing.expect(t, duplicate.status == 409 && strings.contains(duplicate.body, "duplicate_task_key"), duplicate.body)
 
-	req := wire_agent_request(f, "propose", `{"params":{"kind":"task","auto_approve":true,"tasks":[{"id":"ship","title":"Ship plan","assignee":"agt_wire_tb2"}]}}`)
+	req := wire_agent_request(f, "propose", wire_seal_task_prose(`{"params":{"kind":"task","auto_approve":true,"tasks":[{"id":"ship","title":"Ship plan","assignee":"agt_wire_tb2"}]}}`))
 	req.path = "/api/v1/agent-actions/chain/propose"
 	auto := agent_action_chain_propose_handler(&f.ah, req)
 	if !testing.expectf(t, auto.status == 200, "%s", auto.body) do return

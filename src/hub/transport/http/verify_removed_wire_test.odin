@@ -1,6 +1,7 @@
 package http
 
 import "core:strings"
+import "core:fmt"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -19,7 +20,12 @@ test_legacy_submit_verify_params_are_dropped_with_warning :: proc(t: ^testing.T)
 	task := domain.Task{task_id = "wire_legacy", chain_id = f.chain_id, owner_user_id = f.owner, title = "work", publish_state = .Published, state = .In_Progress, attempt_no = 1, brief_json = `{"goal":"g","acceptance":["a"]}`, created_at = "2026-10-01T00:00:00Z", updated_at = "2026-10-01T00:00:00Z"}
 	_, _, _ = iface.taskchain_save_task(&f.tc_repo, task)
 	_, _, _ = iface.taskchain_save_lease(&f.tc_repo, domain.Task_Lease{lease_id = "wire_legacy_lease", task_id = task.task_id, chain_id = f.chain_id, owner_user_id = f.owner, attempt_no = 1, holder_instance_id = f.instance_id, kind = domain.LEASE_KIND_WORK, confirmed_at = "2026-10-01T00:00:00Z", expires_at = "2099-01-01T00:00:00Z"})
-	resp := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", `{"params":{"summary":"done; ran the unit tests","verify":"none","skip_verify":true,"skip_verify_reason":"  ","auto":true}}`))
+	plaintext := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", `{"params":{"summary":"private summary","handoff":{"decisions":["private decision"]}}}`))
+	testing.expect(t, plaintext.status == 400 && strings.contains(plaintext.body, "task_prose_unsealed"))
+	_, persisted_plaintext := taskv2.get_facet(&engine, task, 1, taskv2.FACET_HANDOFF)
+	testing.expect(t, !persisted_plaintext, "rejected request did not persist a handoff")
+
+	resp := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", wire_seal_task_prose(`{"params":{"summary":"done; ran the unit tests","handoff":{"decisions":["private decision"],"dead_ends":["private dead end"]},"verify":"none","skip_verify":true,"skip_verify_reason":"  ","auto":true}}`)))
 	if !testing.expectf(t, resp.status == 200, "legacy submit accepted: %s", resp.body) do return
 	data, _ := jsonx.extract_raw_object(resp.body, "data", true, context.temp_allocator)
 	warnings, has_warnings := jsonx.extract_raw_array(data, "warnings", true, context.temp_allocator)
@@ -28,7 +34,9 @@ test_legacy_submit_verify_params_are_dropped_with_warning :: proc(t: ^testing.T)
 		testing.expectf(t, strings.contains(warnings, strings.concatenate({`"`, field, `"`}, context.temp_allocator)), "warning names %s", field)
 	}
 	handoff, ok := taskv2.get_facet(&engine, task, 1, taskv2.FACET_HANDOFF)
-	testing.expect(t, ok && strings.contains(handoff.body_json, "ran the unit tests") && !strings.contains(handoff.body_json, "skip_verify"), "summary stored; no skip reason recorded")
+	testing.expect(t, ok && task_handoff_sealed(fmt.tprintf(`{{"handoff":%s}}`, handoff.body_json)) &&
+		!strings.contains(handoff.body_json, "ran the unit tests") && !strings.contains(handoff.body_json, "private") &&
+		!strings.contains(handoff.body_json, "skip_verify"), "encrypted summary, decisions and dead ends stored; no skip reason recorded")
 	_, has_verify := taskv2.get_facet(&engine, task, 1, taskv2.FACET_VERIFY)
 	testing.expect(t, !has_verify, "no verify facet")
 }

@@ -68,6 +68,7 @@ Groups:
 - [mcp-capabilities.md](mcp-capabilities.md): the permission-filtered MCP capability catalog.
 - [mcp-delegated-oauth.md](mcp-delegated-oauth.md): delegated MCP OAuth (U1): device-signed consent and sealed credentials.
 - [mcp-hosted-vault.md](mcp-hosted-vault.md): hosted vault reads and epoch delivery (U2) for opted-in MCP grants.
+- [task-prose-vault.md](task-prose-vault.md): sealed task briefs and handoffs, and the Bridge re-seal command for legacy rows.
 - [mcp-remote-control.md](mcp-remote-control.md): the remote MCP chain-control tools.
 - [mcp-oauth-spike.md](mcp-oauth-spike.md): the synthetic-data remote MCP OAuth interoperability probe (U0).
 - [mcp-control-poc.md](mcp-control-poc.md): the local-stdio MCP chain control-plane proof of concept and its four tools.

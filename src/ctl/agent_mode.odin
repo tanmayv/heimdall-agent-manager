@@ -8,6 +8,7 @@ import "core:os"
 import "core:strconv"
 import base64 "core:encoding/base64"
 import json "core:encoding/json"
+import taskseal "odin_test:lib/taskseal"
 import "core:strings"
 import jsonx "odin_test:lib/jsonx"
 import "core:time"
@@ -1557,7 +1558,10 @@ ctl_agentmode_task_create_params :: proc(args: []string) -> string {
 	if b := option_value(args, "--bridge", ""); b != "" do append(&fields, json_kv("bridge_id", b))
 	// Task System v2 brief: --goal/--acceptance/--input/--review-focus over an
 	// optional --brief-file base (taskv2_cmds.odin).
-	if brief, ok := ctl_task_brief_field(args); ok do append(&fields, brief)
+	if brief, replace, ok := ctl_task_brief_value(args); ok {
+		append(&fields, json_kv_raw("brief", ctl_json_text(ctl_seal_create_brief(brief, keyring))))
+		if replace == true do append(&fields, `"replace_brief":true`)
+	}
 	return json_object_from_slice(fields[:])
 }
 
@@ -1786,7 +1790,18 @@ ctl_agent_call_and_decrypt :: proc(endpoint, token, method, params_json: string,
 }
 
 ctl_agent_call_task :: proc(endpoint, token, method, params_json: string, args: []string = nil) {
-	response, ok := ctl_agent_local_call(endpoint, token, method, params_json)
+	wire := params_json
+	switch method {
+	case "agent.lease.submit", "agent.lease.handoff", "agent.lease.switch", "agent.lease.block":
+		params, parsed := taskseal.object(params_json)
+		if !parsed do ctl_print_error_exit("invalid lease arguments")
+		if !taskseal.lease(&params, nil) {
+			kr := ctl_vault_keyring_for_write(args)
+			if !taskseal.lease(&params, kr) do ctl_print_error_exit("cannot seal handoff fields")
+			wire = ctl_json_text(params)
+		}
+	}
+	response, ok := ctl_agent_local_call(endpoint, token, method, wire)
 	if !ok {
 		fmt.println(`{"ok":false,"message":"local Bridge endpoint is not reachable"}`)
 		os.exit(1)

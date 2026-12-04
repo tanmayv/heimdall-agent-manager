@@ -31,9 +31,9 @@ test_user_ask_submit_wire_rejects_invalid_and_stores_valid_ask :: proc(t: ^testi
 		confirmed_at = "2026-10-01T00:00:00Z", expires_at = "2099-01-01T00:00:00Z"})
 	if !testing.expect(t, leased) do return
 
-	null_ask := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", `{"params":{"summary":"Ready","user_ask":null}}`))
+	null_ask := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", wire_seal_task_prose(`{"params":{"summary":"Ready","user_ask":null}}`)))
 	testing.expectf(t, null_ask.status == 400 && strings.contains(null_ask.body, "user_ask"), "null ask: %s", null_ask.body)
-	bad_plan := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", `{"params":{"summary":"Ready","plan":{"content":"Unsealed plan"}}}`))
+	bad_plan := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", wire_seal_task_prose(`{"params":{"summary":"Ready","plan":{"content":"Unsealed plan"}}}`)))
 	testing.expectf(t, bad_plan.status == 400 && strings.contains(bad_plan.body, "sealed Markdown"), "invalid plan: %s", bad_plan.body)
 
 	key: [32]byte
@@ -43,7 +43,7 @@ test_user_ask_submit_wire_rejects_invalid_and_stores_valid_ask :: proc(t: ^testi
 	plan, sealed := vault.seal(transmute([]byte)string("# Private wire plan"), &keyring, context.temp_allocator)
 	if !testing.expect(t, sealed) do return
 	body := fmt.tprintf(`{{"params":{{"summary":"Ready","user_ask":{{"v":1,"headline":"Approve the rollout","gist":["The changes are ready."]}},"plan":"%s"}}}}`, plan)
-	valid := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", body))
+	valid := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", wire_seal_task_prose(body)))
 	if !testing.expectf(t, valid.status == 200, "valid submit: %s", valid.body) do return
 	facet, found := taskv2.get_facet(&engine, task, 1, taskv2.FACET_USER_ASK)
 	testing.expect(t, found && strings.contains(facet.body_json, "Approve the rollout"))

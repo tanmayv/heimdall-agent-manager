@@ -1,0 +1,42 @@
+# Vault-sealed task prose
+
+The task API stores authored brief goals and acceptance items, and lease handoff
+summaries, decisions, dead ends and next steps as existing vault v2 envelopes.
+The CLI and browser seal the text before submission. Raw REST or local agent RPC
+writers must supply envelopes for these fields. Ownership, counters, facet
+structure and unrelated metadata retain their current wire formats.
+
+MCP keeps its existing opt-in device or hosted transform and trust model. The
+request can carry plaintext transiently, and the Hub validates the transform's
+envelopes before persisting the task. Device and hosted detail reads open allowed
+fields using the same transform as existing task text.
+See [the hosted vault trust model](mcp-hosted-vault.md).
+
+Hub-generated workflow and attention brief prose is exempt and is not claimed
+to be ciphertext-only. Native Hub-generated recovery instructions are also
+system-authored, not authored prose. Readers continue to support legacy
+plaintext alongside vault envelopes while owners re-seal existing content.
+
+## Re-seal existing rows
+
+Run the command on the enrolled Bridge machine with that Bridge's vault
+unlocked and its matching config and credential available. Start with a dry run.
+
+```sh
+ham-bridge vault reseal-task-prose --config /path/to/bridge.toml --dry-run
+ham-bridge vault reseal-task-prose --config /path/to/bridge.toml --apply
+```
+
+The command defaults to dry run. It prints only the numbers of scanned rows,
+eligible rows, changed rows and conflicts. It reads owner-scoped pages of
+legacy prose, encrypts on the Bridge and submits only sealed replacements.
+It covers task briefs, handoff facets, stored proposal briefs and the scoped
+copies in task audit events. Generated workflow and attention briefs are
+not rewritten, nor are native recovery briefs. It does not change task state, requirement revisions or
+attempt numbering.
+
+A concurrent edit can cause a row to be skipped. The command reports that
+as a conflict and exits nonzero. Rerun after the writer finishes. Previously
+sealed values are preserved, so normal repeat runs report no eligible rows.
+The tool works on logical records. It does not rewrite historical backups
+or manage database retention.

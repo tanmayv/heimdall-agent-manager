@@ -430,6 +430,6 @@ test_task_create_refuses_review_roles :: proc(t: ^testing.T) {
 	c := coordinator_wake_fixture(t); defer coordinator_wake_fixture_destroy(c)
 	f := c.f
 	path := fmt.tprintf("/api/v1/task-chains/%s/tasks", f.chain_id)
-	resp := create_task_handler(&f.th, wire_cookie_request(f, "POST", path, `{"title":"t","assignee":"agt_wake","review_roles":["reviewer"]}`))
+	resp := create_task_handler(&f.th, wire_cookie_request(f, "POST", path, wire_seal_task_prose(`{"title":"t","assignee":"agt_wake","review_roles":["reviewer"]}`)))
 	testing.expectf(t, resp.status == 400 && strings.contains(resp.body, "review_roles_removed"), "create review_roles: %d %s", resp.status, resp.body)
 }

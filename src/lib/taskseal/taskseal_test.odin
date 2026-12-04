@@ -1,0 +1,35 @@
+package taskseal
+
+import "core:encoding/json"
+import "core:strings"
+import "core:testing"
+import vault "odin_test:lib/vault"
+
+@(test)
+test_task_prose_seals_all_write_shapes_and_preserves_metadata :: proc(t: ^testing.T) {
+	key: [32]byte
+	key[0] = 1
+	kr, key_ok := vault.keyring_from_single_key("owner", vault.Vault_Id{1,2,3,4,5,6,7,8}, 1, key[:])
+	defer vault.keyring_wipe(&kr)
+	if !testing.expect(t, key_ok) do return
+	wire, parsed := object(`{"summary":"private handoff","handoff":{"decisions":["private choice"],"dead_ends":"private pitfall","next_steps":["private follow-up"],"metadata":{"status":"keep"}}}`)
+	if !testing.expect(t, parsed) do return
+	testing.expect(t, !lease(&wire, nil), "Hub must reject legacy plaintext on new writes")
+	testing.expect(t, lease(&wire, &kr) && lease(&wire, nil))
+	raw, err := json.marshal(wire, allocator=context.temp_allocator)
+	testing.expect(t, err == nil && !strings.contains(string(raw), "private ") && strings.contains(string(raw), "keep"))
+	summary, _ := wire["summary"].(json.String)
+	plain, status := vault.open(string(summary), &kr, context.temp_allocator)
+	testing.expect(t, status == .Ok && plain == "private handoff")
+
+	raw_value, _ := json.parse_string(`[{"title":"title only"},{"title":"different title","goal":"top-level private","acceptance":["another private"],"brief":{"goal":"nested private","acceptance":["item private"]}}]`, allocator=context.temp_allocator)
+	testing.expect(t, !proposal(raw_value, nil))
+	testing.expect(t, proposal(raw_value, &kr) && proposal(raw_value, nil))
+	body, marshal_err := json.marshal(raw_value, allocator=context.temp_allocator)
+	testing.expect(t, marshal_err == nil && !strings.contains(string(body), " private"))
+	items, _ := raw_value.(json.Array)
+	first, _ := items[0].(json.Object)
+	goal, _ := first["goal"].(json.String)
+	read, opened := vault.open(string(goal), &kr, context.temp_allocator)
+	testing.expect(t, opened == .Ok && read == "title only")
+}

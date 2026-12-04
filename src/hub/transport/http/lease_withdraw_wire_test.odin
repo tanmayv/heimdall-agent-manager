@@ -49,7 +49,7 @@ test_lease_withdraw_wire_returns_active_replacement_pack :: proc(t: ^testing.T) 
 		phase = domain.LEASE_PHASE_ACTIVE, confirmed_at = "2026-10-01T00:00:00Z",
 	})
 	if !testing.expect(t, claimed, le.message) do return
-	submit := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", `{"params":{"summary":"Ready for approval"}}`))
+	submit := agent_action_lease_submit_handler(&f.ah, wire_agent_request(f, "lease/submit", wire_seal_task_prose(`{"params":{"summary":"Ready for approval"}}`)))
 	if !testing.expect(t, submit.status == 200, submit.body) do return
 
 	path := "/api/v1/agent-actions/lease/withdraw"
