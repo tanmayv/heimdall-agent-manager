@@ -55,6 +55,7 @@ wd_action_upstream :: proc(g: WD_Git, path,branch: string) -> (remote, ref, targ
 wd_action_execute :: proc(g: WD_Git, cmd: contracts.Work_Delivery_Git_Command) -> (r: contracts.Work_Delivery_Git_Result) {
 	r.type="work_delivery_git_result"
 	r.command_id=cmd.command_id
+	defer if !cmd.preview do bridge_wd_note_action(cmd.root,cmd.action=="push" && r.ok)
 	path,head,found := wd_action_worktree(g,cmd.root,cmd.branch)
 	if !found { r.code="worktree_unavailable"; return }
 	switch cmd.action {
@@ -99,12 +100,12 @@ wd_action_execute :: proc(g: WD_Git, cmd: contracts.Work_Delivery_Git_Command) -
 		if code!=0 {
 			r.code="push_failed"
 			if wd_git_push_non_ff(out) {
-				bridge_work_delivery_note_push(path,head,true)
+				bridge_work_delivery_note_push(path,head,true,scoped=true)
 				r.code="push_rejected"
 			}
 			return
 		}
-		bridge_work_delivery_note_push(path,head,false)
+		bridge_work_delivery_note_push(path,head,false,scoped=true)
 	case:
 		r.code="invalid_action"; return
 	}
@@ -164,7 +165,7 @@ wd_action_merge :: proc(g: WD_Git, root, path, head, parent, ref: string, expect
 
 wd_action_merge_checkout :: proc(g: WD_Git, worktree, head: string) -> string {
 	if !wd_action_clean(g,worktree) do return "parent_not_clean"
-	if _, code := wd_git_call(g,worktree,{"-c","rerere.enabled=false","merge","--ff","--no-squash","--commit","--no-edit","--no-autostash","--no-gpg-sign","--",head},30*time.Second); code==0 do return ""
+	if _, code := wd_git_call(g,worktree,{"-c","rerere.enabled=false","merge","--ff","--no-squash","--commit","--no-edit","--no-autostash","--no-gpg-sign","--no-overwrite-ignore","--",head},30*time.Second); code==0 do return ""
 	if _, code := wd_git_call(g,worktree,{"rev-parse","--verify","--quiet","MERGE_HEAD"}); code==0 {
 		conflicts, diff_code := wd_git_call(g,worktree,{"diff","--name-only","--diff-filter=U","-z","--"})
 		if _, abort_code := wd_git_call(g,worktree,{"merge","--abort"}); abort_code!=0 do return "merge_abort_failed"
@@ -247,7 +248,6 @@ bridge_handle_work_delivery_git :: proc(conn: ^ws.Connection, kind,text: string)
 		return true
 	}
 	result := wd_action_execute(WD_Git{run=wd_git_process},cmd)
-	if !cmd.preview do bridge_wd_note_action(cmd.root,cmd.action=="push" && result.ok)
 	if body,err := json.marshal(result,allocator=context.temp_allocator); err==nil {
 		bridge_runtime_cache_command(cmd.command_id,string(body))
 		_ = bridge_hub_send(conn,string(body))

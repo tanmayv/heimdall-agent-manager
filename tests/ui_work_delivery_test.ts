@@ -376,3 +376,37 @@ test('Push and Merge preview the exact branch and target before a mutation', asy
     }
   });
 });
+
+test('Commit uses the selected dirty diagnostic on both Delivery surfaces without extra reads', async () => {
+  await harness(async ({ components, container, render, expand, requests, responses }) => {
+    for (const surface of ['ticket', 'chain']) {
+      const chainId = `dirty-${surface}`;
+      const taskId = `task-${surface}`;
+      const task = { task_id: taskId, title: 'Dirty conflict', bucket: 'needs_integration', refs: [
+        { ...ref, bucket: 'needs_integration', cause: 'diverged' },
+      ] };
+      const page = surface === 'ticket' ? `/api/v1/tasks/${taskId}/delivery` : `/api/v1/task-chains/${chainId}/delivery`;
+      const relay = `/api/v1/task-chains/${chainId}/directories/dir/vcs/delivery-details?task_id=${taskId}`;
+      responses.set(page, surface === 'ticket' ? { task } : {
+        items: [task], directories: [{ directory_id: 'dir', destination_ref: 'origin/main' }],
+      });
+      responses.set(relay, { ...available, refs: [
+        { ...observation, dirty_files: 2 },
+      ] });
+      const before = requests.length;
+      if (surface === 'ticket') {
+        await render(React.createElement(components.TicketDeliverySection, {
+          key: taskId, chainId, taskId, bucket: task.bucket, onOpenTicket: () => {},
+        }));
+      } else {
+        await render(React.createElement(components.ChainDeliveryView, { key: chainId, chainId, keys: new Map() }));
+      }
+      await expand(container.querySelector('details'));
+      const commit = [...container.querySelectorAll<HTMLButtonElement>('[data-delivery-actions-slot] button')]
+        .find((button) => button.textContent === 'Commit');
+      assert.ok(commit && !commit.disabled, `Commit is available in the ${surface} view despite needs_integration`);
+      assert.equal(container.querySelector('tbody tr td:nth-child(5)').textContent, '2');
+      assert.deepEqual(requests.slice(before), [page, relay]);
+    }
+  });
+});

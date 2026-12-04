@@ -3,7 +3,7 @@ import { Button, Modal } from '@ui';
 import { decryptEmbeddedVaultTokens } from '../../utils/vaultContent';
 import { containsVaultArmored } from '../../utils/vaultCrypto';
 import { useTicketOwnerActionMutation } from '../../api/endpoints/tasks';
-import type { DeliveryRef, TicketAction, TicketActionResult } from '../../api/workDelivery';
+import type { DeliveryRef, DeliveryDetailRef, TicketAction, TicketActionResult } from '../../api/workDelivery';
 
 type GitAction = 'commit' | 'push' | 'merge';
 type Scope = { chainId: string; taskId: string };
@@ -78,18 +78,26 @@ export function TicketWorkflowActions({ state, ...scope }: Scope & { state: stri
   </div>;
 }
 
-export function ticketGitDisabled(action: GitAction, refs: DeliveryRef[], partial: boolean) {
+export function ticketGitDisabled(action: GitAction, refs: DeliveryRef[], partial: boolean, diagnostics?: DeliveryDetailRef[], directoryId?: string) {
   const current = refs.filter((ref) => Boolean(ref.destination_ref) && ref.provider === 'git');
   if (partial || current.length > 1) return 'No single ticket worktree is known.';
   const ref = current[0];
   if (!ref || !ref.head_sha || ref.offline) return 'No online ticket worktree is reported.';
-  if (action === 'commit' && ref.bucket !== 'uncommitted') return 'No uncommitted work is reported.';
+  if (action === 'commit') {
+    const dirty = directoryId && ref.directory_id === directoryId ? diagnostics?.find((detail) =>
+      detail.clone_id === String(ref.clone_id) && detail.bridge_id === ref.bridge_id &&
+      detail.branch === ref.branch && detail.head_sha === ref.head_sha)?.dirty_files : undefined;
+    if (typeof dirty !== 'number') return 'The selected worktree’s uncommitted file count is unavailable.';
+    if (dirty <= 0) return 'No uncommitted work is reported.';
+  }
   if (action === 'push' && ref.bucket !== 'unpushed') return 'No unpushed work is reported.';
   if (action === 'merge' && (ref.bucket !== 'not_landed' || ref.landed_local)) return 'No work is ready to merge into the local parent.';
   return '';
 }
 
-export function TicketGitActions({ refs, partial = false, title, ...scope }: Scope & { refs: DeliveryRef[]; partial?: boolean; title: string }) {
+export function TicketGitActions({ refs, partial = false, title, diagnostics, directoryId, ...scope }: Scope & {
+  refs: DeliveryRef[]; partial?: boolean; title: string; diagnostics?: DeliveryDetailRef[]; directoryId?: string;
+}) {
   const io = useTicketAction(scope);
   const [dialog, setDialog] = useState<{ action: GitAction; id: string; confirmation?: TicketActionResult }>();
   const [message, setMessage] = useState('');
@@ -134,7 +142,7 @@ export function TicketGitActions({ refs, partial = false, title, ...scope }: Sco
   }
   return <span className="ml-auto inline-flex flex-wrap justify-end gap-1" data-delivery-actions-slot>
     {(['commit', 'push', 'merge'] as const).map((action) => {
-      const reason = ticketGitDisabled(action, refs, partial);
+      const reason = ticketGitDisabled(action, refs, partial, diagnostics, directoryId);
       return <Button key={action} type="button" size="sm" variant="secondary"
         disabled={Boolean(reason) || openingCommit || io.pending || Boolean(dialog)} title={reason || undefined}
         onClick={(event) => { event.preventDefault(); event.stopPropagation(); void open(action); }}>{labels[action]}</Button>;

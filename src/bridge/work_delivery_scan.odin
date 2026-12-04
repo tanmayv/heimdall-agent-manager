@@ -249,6 +249,7 @@ wd_scan_ref :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Wor
 	if repo.identity.provider!="git" || tip.sha=="" do return row,diag
 	wt := repo.trees[ref]
 	if bridge_wd_has_merge_conflict(wt.path,tip.sha,repo.local_sha) {
+		diag.dirty,diag.dirty_known=wd_git_dirty(g,wt.path)
 		row.dest_sha,row.bucket,row.cause=repo.local_sha,"needs_integration","conflict"
 		return row,diag
 	}

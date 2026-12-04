@@ -101,12 +101,8 @@ function useDeliveryDetails(chainId: string, directories: { id: string; label: s
   return { data: query.currentData, loading: query.isFetching, setSelection, directoryId };
 }
 
-function TaskDevices({ chainId, task, configuredDirectories }: {
-  chainId: string;
-  task: DeliveryTask;
-  configuredDirectories?: ReadonlySet<string>;
-}) {
-  const refs = task.refs || [];
+function useTaskDeviceDetails(chainId: string, task?: DeliveryTask, configuredDirectories?: ReadonlySet<string>) {
+  const refs = task?.refs || [];
   const dirs = new Map<string, string>();
   const historicalRefs = new Set<string>();
   for (const ref of refs) {
@@ -115,7 +111,11 @@ function TaskDevices({ chainId, task, configuredDirectories }: {
     else if (ref.directory_id && !ref.offline && ref.provider === 'git') dirs.set(ref.directory_id, ref.device || ref.directory_id);
   }
   const directories = [...dirs].map(([id, label]) => ({ id, label }));
-  const { data, loading, setSelection, directoryId } = useDeliveryDetails(chainId, directories, task.task_id);
+  return { refs, directories, historicalRefs, ...useDeliveryDetails(chainId, directories, task?.task_id) };
+}
+
+function TaskDevices({ details }: { details: ReturnType<typeof useTaskDeviceDetails> }) {
+  const { refs, directories, historicalRefs, data, loading, setSelection, directoryId } = details;
   return <>
     <DirectoryOptions directories={directories} directoryId={directoryId} onSelect={setSelection} />
     {loading && <p role="status" className="px-3 py-1 text-caption text-muted">Loading device observations…</p>}
@@ -123,6 +123,14 @@ function TaskDevices({ chainId, task, configuredDirectories }: {
     <DeviceTable refs={refs} historicalRefs={historicalRefs} directoryId={directoryId} diagnostics={data?.status === 'ok' ? data.refs : undefined}
       unavailable={data?.status === 'unavailable' ? data : undefined} />
   </>;
+}
+
+function actionObservations(details: ReturnType<typeof useTaskDeviceDetails>) {
+  return {
+    refs: details.refs.filter((ref) => !details.historicalRefs.has(refIdentity(ref))),
+    diagnostics: details.data?.status === 'ok' ? details.data.refs : undefined,
+    directoryId: details.directoryId,
+  };
 }
 
 function unavailableLabel(data: Extract<DeliveryDetails, { status: 'unavailable' }>) {
@@ -199,6 +207,7 @@ function ChainDeliveryRow({ chainId, task, keyLabel, configuredDirectories }: {
   configuredDirectories: ReadonlySet<string>;
 }) {
   const [open, setOpen] = useState(false);
+  const details = useTaskDeviceDetails(chainId, open ? task : undefined, configuredDirectories);
   return <details className="delivery-row" data-offline-record={task.refs?.some((ref) => ref.offline) || undefined}
     onToggle={(e) => setOpen(e.currentTarget.open)}>
     <summary><span className="delivery-line">
@@ -208,9 +217,9 @@ function ChainDeliveryRow({ chainId, task, keyLabel, configuredDirectories }: {
     </span></summary>
     {open && <>
       <div className="flex justify-end px-3 pb-2"><TicketGitActions chainId={chainId} taskId={task.task_id}
-        refs={(task.refs || []).filter((ref) => configuredDirectories.has(ref.directory_id || ''))}
+        {...actionObservations(details)}
         title={task.title} /></div>
-      <TaskDevices chainId={chainId} task={task} configuredDirectories={configuredDirectories} />
+      <TaskDevices details={details} />
     </>}
   </details>;
 }
@@ -301,17 +310,15 @@ export function ChainDeliveryView({ chainId, keys, bridges }: {
   </section>;
 }
 
-function TicketDeliveryBody({ chainId, taskId, onOpenTicket }: { chainId: string; taskId: string; onOpenTicket: (id: string) => void }) {
-  const query = useFetchTaskDeliveryQuery({ taskId });
-  const [getNext, nextRequest] = useLazyFetchTaskDeliveryQuery();
-  const [pages, setPages] = useState<TaskDelivery[]>([]);
-  const data = query.currentData;
-  if (!data) return query.isError
-    ? <div className="flex items-center gap-2 px-3 pb-3"><Text role="caption" tone="danger">Could not load delivery.</Text>
-        <Button size="sm" variant="secondary" onClick={() => void query.refetch()}>Retry</Button></div>
-    : <LoadingDelivery />;
-  const cursor = (pages.at(-1) || data).next_cursor;
-  const [task] = refsAcrossPages([data.task, ...pages.map((page) => page.task)]);
+function TicketDeliveryBody({ task, details, data, cursor, more, nextRequest, onOpenTicket }: {
+  task: DeliveryTask;
+  details: ReturnType<typeof useTaskDeviceDetails>;
+  data: TaskDelivery;
+  cursor?: string;
+  more: (cursor: string) => void;
+  nextRequest: { isFetching: boolean; isError: boolean };
+  onOpenTicket: (id: string) => void;
+}) {
   const refs = task.refs || [];
   const integration = refs.find((ref) => !ref.offline && ref.destination_ref && ref.bucket === 'needs_integration');
   const link = task.integration_task_id || task.integration_source_task_id;
@@ -334,9 +341,9 @@ function TicketDeliveryBody({ chainId, taskId, onOpenTicket }: { chainId: string
       data-debug-id="delivery-linked-ticket" onClick={() => onOpenTicket(link)}>
       {task.integration_task_id ? 'Open linked integration ticket' : 'Open original ticket'}
     </button>}
-    <TaskDevices chainId={chainId} task={task} />
+    <TaskDevices details={details} />
     {cursor && <Button className="mx-3 mb-2 w-fit" size="sm" variant="secondary" disabled={nextRequest.isFetching} onClick={() => {
-      void getNext({ taskId, cursor }).unwrap().then((next) => setPages((cur) => [...cur, next]), () => {});
+      more(cursor);
     }}>{nextRequest.isError ? 'Retry next page' : 'More work refs'}</Button>}
     {Boolean(data.checkpoints?.length) && <details className="mx-3 pb-3">
       <summary>Checkpoints</summary>
@@ -359,13 +366,26 @@ export function TicketDeliverySection({ chainId, taskId, bucket, title = '', onO
   onOpenTicket: (id: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const { currentData } = useFetchTaskDeliveryQuery({ taskId }, { skip: !open });
+  const query = useFetchTaskDeliveryQuery({ taskId }, { skip: !open });
+  const [getNext, nextRequest] = useLazyFetchTaskDeliveryQuery();
+  const [pages, setPages] = useState<TaskDelivery[]>([]);
+  const data = query.currentData;
+  const [task] = data ? refsAcrossPages([data.task, ...pages.map((page) => page.task)]) : [];
+  const cursor = (pages.at(-1) || data)?.next_cursor;
+  const details = useTaskDeviceDetails(chainId, open ? task : undefined);
+  const more = (cursor: string) => {
+    void getNext({ taskId, cursor }).unwrap().then((next) => setPages((cur) => [...cur, next]), () => {});
+  };
   return <details className="delivery-panel delivery-row" aria-label="Ticket delivery" onToggle={(e) => setOpen(e.currentTarget.open)}>
     <summary><span className="delivery-line"><span>Delivery</span>
       <span className="ml-auto inline-flex items-center gap-1.5"><DeliveryStatus status={bucket || 'no_work'} />
-        <TicketGitActions chainId={chainId} taskId={taskId} refs={currentData?.task.refs || []}
-          partial={Boolean(currentData?.next_cursor)} title={title} /></span>
+        <TicketGitActions chainId={chainId} taskId={taskId} {...actionObservations(details)}
+          partial={Boolean(cursor)} title={title} /></span>
     </span></summary>
-    {open && <TicketDeliveryBody chainId={chainId} taskId={taskId} onOpenTicket={onOpenTicket} />}
+    {open && (data && task ? <TicketDeliveryBody task={task} data={data} details={details} cursor={cursor}
+      more={more} nextRequest={nextRequest} onOpenTicket={onOpenTicket} /> : query.isError
+      ? <div className="flex items-center gap-2 px-3 pb-3"><Text role="caption" tone="danger">Could not load delivery.</Text>
+          <Button size="sm" variant="secondary" onClick={() => void query.refetch()}>Retry</Button></div>
+      : <LoadingDelivery />)}
   </details>;
 }

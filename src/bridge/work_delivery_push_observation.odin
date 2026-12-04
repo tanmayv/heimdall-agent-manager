@@ -7,6 +7,7 @@ import "core:sync"
 WD_Push_Rejection :: struct { head: string, sequence: u64 }
 bridge_wd_push_mutex: sync.Mutex
 bridge_wd_push_sequence: u64
+bridge_wd_push_rejection_order: u64
 bridge_wd_rejections: map[string]WD_Push_Rejection
 WD_MAX_REJECTIONS :: 1024
 
@@ -22,7 +23,7 @@ wd_git_push_non_ff :: proc(message: string) -> bool {
 
 // Observe only an existing owner action. The worker never initiates a push.
 // The head check fences a rejection from later commits to the same branch.
-bridge_work_delivery_note_push :: proc(path, head: string, rejected: bool) {
+bridge_work_delivery_note_push :: proc(path, head: string, rejected: bool, scoped := false) {
 	if path=="" || (rejected && !wd_sha(head)) do return
 	context.allocator=runtime.heap_allocator()
 	sync.mutex_guard(&bridge_wd_push_mutex)
@@ -41,7 +42,11 @@ bridge_work_delivery_note_push :: proc(path, head: string, rejected: bool) {
 			}
 		}
 	}
-	seq := sync.atomic_add(&bridge_wd_push_sequence,1)+1
+	// Ticket actions schedule a root-scoped refresh themselves. Only legacy
+	// callers without a resolved ticket root use the bridge-wide signal.
+	if !scoped do _ = sync.atomic_add(&bridge_wd_push_sequence,1)
+	bridge_wd_push_rejection_order+=1
+	seq := bridge_wd_push_rejection_order
 	if !rejected do return
 	if bridge_wd_rejections==nil do bridge_wd_rejections=make(map[string]WD_Push_Rejection)
 	if found {
