@@ -32,6 +32,18 @@ during installation. Use the profile directory containing `local-tokens.jsonl`.
 ./scripts/build-bridge-embedding.sh /absolute/profile/state/directory/embedding
 ```
 
+The worker build defaults to the Linux host's native CPU instructions (including
+SIMD when supported). Build on the host where it will run. Set
+`HEIMDALL_EMBEDDING_NATIVE=OFF` to build a portable baseline worker instead.
+Rebuild an existing worker to enable the bounded batch protocol. In the meantime
+lexical retrieval still works.
+
+To measure throughput with the verified public GGUFs in the worker directory:
+
+```sh
+python3 tools/bridge_embedding/benchmark.py /path/to/embedding
+```
+
 The profile state directory is `<bridge data_dir>/bridge/<profile namespace>`.
 The helper and its public model cache are in its `embedding/` subdirectory.
 This keeps separate Bridge profiles independently configurable and leaves
@@ -43,16 +55,16 @@ same way. Model weights are not shipped in Bridge release bundles.
 Idle-only uses the Bridge's active or starting agent check. While busy, embeddings
 are skipped and retrieval can use lexical results. A missing or unavailable
 model, locked vault, or a document over the worker's input limit also falls back.
-Input is capped at 4096 bytes and 512 model tokens. The first use can wait on a
-bounded download, and concurrent requests fall back while setup is busy. A load
+Input is capped at 4096 bytes per pipe request and 512 tokens per document.
+Public model preparation happens in the background and concurrent queries
+fall back to lexical ranking during setup or inference contention. A load
 failure has a one-minute retry cooldown.
 
 The local `bridge_embed_plaintext` interface takes only already-decrypted text.
 It returns a normalized vector into caller-owned memory and supplies the weight
 digest to identify the model. The helper receives text and returns vectors on
 anonymous pipes, never in process arguments or files. It disables core dumps
-before reading text and exits after each request. Vault lock excludes in-flight
-inference before key purge, invalidates requests admitted before the lock,
-and clears the existing local search index. This
-runtime does not add a vector index or persist vectors. Hybrid ranking and
-encrypted vector persistence are separate from model provisioning.
+before reading text and exits after a single query or bounded document batch.
+Vault lock excludes in-flight inference before key purge, invalidates requests
+admitted before the lock and clears the lexical and vector index. Vectors in
+the retrieval engine are in RAM. See [Bridge-local recall](recall.md).

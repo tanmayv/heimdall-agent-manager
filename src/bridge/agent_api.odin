@@ -19,6 +19,7 @@ package main
 // forwards to hub with the bridge token + X-Heimdall-Instance-Token. Agents
 // never see a hub URL or hub token.
 
+import contracts "odin_test:contracts"
 import "core:crypto"
 import "core:encoding/base64"
 import "core:strconv"
@@ -374,10 +375,11 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "memory", "show")}
 	case "agent.memory.content":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "memory", "content")}
+	case contracts.AGENT_RECALL_METHOD:
+		return Bridge_Agent_Route{kind = .Local, local_op = "recall"}
 	case "agent.search":
-		// Global entity search (SEARCH-7): same owner scoping + hit shape as REST.
-		// Local because the bridge relays it to the hub, then merges its decrypted
-		// task-chain hits that the hub's ciphertext FTS cannot match (SRCH-2).
+		// Default, mixed and local scopes share the Bridge recall ranker.
+		// Only explicitly Hub-only metadata scopes use the lexical Hub relay.
 		return Bridge_Agent_Route{kind = .Local, local_op = "search"}
 	case "agent.artifact.create":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "create")}
@@ -469,7 +471,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.voice.transfer", "agent.chat.send", "agent.chat.prepare_reply", "agent.chat.read", "agent.chat.assistant_message", "agent.chat.previous_context",
 	     "agent.context.get", "agent.conversation.set_title",
 	     "agent.memory.propose", "agent.memory.list", "agent.memory.show", "agent.memory.content",
-	     "agent.search",
+	     "agent.search", contracts.AGENT_RECALL_METHOD,
 	     "agent.artifact.create", "agent.artifact.list", "agent.artifact.show",
 	     "agent.artifact.content",
 	     // automations
@@ -569,8 +571,8 @@ bridge_agent_rewrite_params :: proc(method, params: string) -> string {
 
 // bridge_local_handle_agent_local_op fulfils .Local routes: bridge.list (merges
 // Hub-registered bridges + this bridge's self row; direct bridge<->bridge peers
-// were removed in favor of the star topology), search (hub relay + local
-// decrypted task-chain hits), and the shell/vault/telemetry ops below.
+// were removed in favor of the star topology), Bridge-local recall and search,
+// and the shell/vault/telemetry ops below.
 bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
 	if op == "bridge.list" {
 		scope := strings.trim_space(bridge_local_extract_json_string(params, "scope", "all"))
@@ -615,6 +617,7 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 		return bridge_local_response_data(request_id, strings.to_string(b))
 	}
 	if op == "shell.wait" do return bridge_shell_wait_rpc(request_id, params, rec)
+	if op == "recall" do return bridge_agent_recall_rpc(request_id, params)
 	if op == "search" do return bridge_agent_search_rpc(request_id, params, rec)
 	// Task System v2 lease verbs: enrich with git state, then relay to the hub
 	// path the route table names (agent_taskv2_vcs.odin).

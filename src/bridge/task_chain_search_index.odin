@@ -2,10 +2,10 @@ package main
 
 import "base:runtime"
 import "core:c"
+import "core:crypto"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
-import vault "odin_test:lib/vault"
 
 // Task-chain search plaintext is deliberately confined to this in-memory SQLite
 // database. The Hub remains a ciphertext source and relay; closing this handle on
@@ -24,6 +24,8 @@ Task_Chain_Search_Stmt :: distinct rawptr
 TASK_CHAIN_SEARCH_SQLITE_OK :: 0
 TASK_CHAIN_SEARCH_SQLITE_ROW :: 100
 TASK_CHAIN_SEARCH_SQLITE_DONE :: 101
+TASK_CHAIN_SEARCH_SQLITE_UTF8 :: 1
+TASK_CHAIN_SEARCH_SQLITE_DETERMINISTIC :: 0x800
 TASK_CHAIN_SEARCH_SQLITE_TRANSIENT :: rawptr(~uintptr(0))
 
 @(default_calling_convention="c")
@@ -37,6 +39,11 @@ foreign task_chain_search_sqlite {
 	sqlite3_finalize :: proc(stmt: Task_Chain_Search_Stmt) -> c.int ---
 	sqlite3_step :: proc(stmt: Task_Chain_Search_Stmt) -> c.int ---
 	sqlite3_bind_text :: proc(stmt: Task_Chain_Search_Stmt, index: c.int, value: cstring, bytes: c.int, destructor: rawptr) -> c.int ---
+	sqlite3_bind_blob :: proc(stmt: Task_Chain_Search_Stmt, index: c.int, value: rawptr, bytes: c.int, destructor: rawptr) -> c.int ---
+	sqlite3_create_function_v2 :: proc(db: Task_Chain_Search_SQLite, name: cstring, argc, flags: c.int, user: rawptr, scalar: proc "c" (ctx: rawptr, argc: c.int, argv: [^]rawptr), step, final, destroy: rawptr) -> c.int ---
+	sqlite3_value_blob :: proc(value: rawptr) -> [^]byte ---
+	sqlite3_value_bytes :: proc(value: rawptr) -> c.int ---
+	sqlite3_result_double :: proc(ctx: rawptr, value: c.double) ---
 	sqlite3_bind_int :: proc(stmt: Task_Chain_Search_Stmt, index: c.int, value: c.int) -> c.int ---
 	sqlite3_bind_int64 :: proc(stmt: Task_Chain_Search_Stmt, index: c.int, value: i64) -> c.int ---
 	sqlite3_column_text :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> cstring ---
@@ -66,6 +73,7 @@ Task_Chain_Search_Document :: struct {
 }
 
 Task_Chain_Search_Hit :: struct {
+	rowid: i64, // internal stable identity of one indexed document
 	kind: string,
 	id: string,
 	task_id: string,
@@ -90,6 +98,9 @@ Task_Chain_Search_Index :: struct {
 	indexed_revision: i64,
 	recall_revision: i64,
 	recall_ready: bool,
+	vector_fingerprint: string, // points at the compiled model registry
+	vector_revision: i64,
+	vector_pending: bool,
 }
 
 Task_Chain_Search_State :: struct {
@@ -129,6 +140,16 @@ CREATE TABLE task_chain_search_docs (
   description TEXT NOT NULL,
   UNIQUE(kind, id, attempt_no, part)
 );
+CREATE TABLE recall_vectors (
+  rowid INTEGER PRIMARY KEY,
+  embedding BLOB NOT NULL
+);
+CREATE TRIGGER recall_vector_update AFTER UPDATE ON task_chain_search_docs BEGIN
+  DELETE FROM recall_vectors WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER recall_vector_delete AFTER DELETE ON task_chain_search_docs BEGIN
+  DELETE FROM recall_vectors WHERE rowid = old.rowid;
+END;
 CREATE VIRTUAL TABLE task_chain_search_fts USING fts5(
   title,
   description,
@@ -173,7 +194,8 @@ task_chain_search_index_open :: proc() -> (Task_Chain_Search_Index, bool) {
 		task_chain_search_index_close(&index)
 		return Task_Chain_Search_Index{}, false
 	}
-	if !task_chain_search_exec(&index, TASK_CHAIN_SEARCH_SCHEMA) {
+	if !task_chain_search_exec(&index, TASK_CHAIN_SEARCH_SCHEMA) ||
+	   sqlite3_create_function_v2(index.db, "recall_cosine", 2, TASK_CHAIN_SEARCH_SQLITE_UTF8 | TASK_CHAIN_SEARCH_SQLITE_DETERMINISTIC, nil, recall_sql_cosine, nil, nil, nil) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		task_chain_search_index_close(&index)
 		return Task_Chain_Search_Index{}, false
 	}
@@ -182,7 +204,11 @@ task_chain_search_index_open :: proc() -> (Task_Chain_Search_Index, bool) {
 
 task_chain_search_index_close :: proc(index: ^Task_Chain_Search_Index) {
 	if index == nil do return
-	if index.db != nil do _ = sqlite3_close(index.db)
+	if index.db != nil {
+		// secure_delete overwrites vector records before releasing the RAM DB.
+		if index.vector_fingerprint != "" do _ = task_chain_search_exec(index, "DELETE FROM recall_vectors")
+		_ = sqlite3_close(index.db)
+	}
 	index^ = Task_Chain_Search_Index{}
 }
 
@@ -204,8 +230,8 @@ task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document
 	kind := document.kind if document.kind != "" else "task-chain"
 	id := document.id if document.id != "" else document.chain_id
 	if index == nil || index.db == nil || id == "" ||
-	   strings.contains(document.title, vault.VAULT_V2_PREFIX) ||
-	   strings.contains(document.description, vault.VAULT_V2_PREFIX) {
+	   strings.contains(document.title, "vault:") ||
+	   strings.contains(document.description, "vault:") {
 		return false
 	}
 	query: cstring = `INSERT INTO task_chain_search_docs
@@ -299,25 +325,51 @@ task_chain_search_index_query :: proc(index: ^Task_Chain_Search_Index, query, pr
 }
 
 task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
-	if index == nil || index.db == nil || strings.contains(query, vault.VAULT_V2_PREFIX) do return nil, false
-	match_query := task_chain_search_match_query(query)
-	defer delete(match_query)
+	return recall_index_arm(index, query, filter, limit, .Lexical)
+}
+
+Recall_Index_Arm :: enum { Lexical, Exact, Vector }
+
+recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter, limit: int,
+	arm: Recall_Index_Arm, vector: []f32 = nil) -> ([]Task_Chain_Search_Hit, bool) {
+	if index == nil || index.db == nil || strings.contains(query, "vault:") do return nil, false
+	match_query := query
+	source, score, predicate, snippet: string
+	switch arm {
+	case .Lexical:
+		match_query = task_chain_search_match_query(query)
+		source = "task_chain_search_fts JOIN task_chain_search_docs d ON d.rowid = task_chain_search_fts.rowid"
+		score = "-bm25(task_chain_search_fts, 6.0, 1.0)"
+		predicate = "task_chain_search_fts MATCH ?1"
+		snippet = "snippet(task_chain_search_fts, 1, '[', ']', '…', 12)"
+	case .Exact:
+		source = "task_chain_search_docs d"
+		score = "CASE WHEN d.id = ?1 THEN 3 WHEN lower(d.title) = lower(?1) THEN 2 ELSE 1 END"
+		predicate = "(d.id = ?1 OR instr(lower(d.title),lower(?1)) > 0 OR instr(lower(d.description),lower(?1)) > 0)"
+		snippet = "substr(d.description,1,240)"
+	case .Vector:
+		if len(vector) == 0 do return nil, true
+		source = "recall_vectors v JOIN task_chain_search_docs d ON d.rowid = v.rowid"
+		score = "recall_cosine(v.embedding, ?1)"
+		predicate = "length(v.embedding) = length(?1)"
+		snippet = "substr(d.description,1,240)"
+	}
+	defer if arm == .Lexical do delete(match_query)
 	if match_query == "" do return nil, true
-	sql: cstring = `SELECT d.chain_id, d.project_id,
+	sql := strings.clone_to_cstring(strings.concatenate({`SELECT d.chain_id, coalesce(nullif(chain.project_id,''),d.project_id),
       CASE WHEN d.kind IN ('comment','handoff','decision','dead_end') THEN coalesce(parent.status,'') ELSE d.status END,
       d.updated_at, d.title,
-      snippet(task_chain_search_fts, 1, '[', ']', '…', 12),
-      -bm25(task_chain_search_fts, 6.0, 1.0), d.kind,
+      `, snippet, `,
+      `, score, `, d.kind,
       CASE WHEN d.kind IN ('decision','dead_end','handoff') AND d.attempt_no <> 0
         THEN d.id || ':' || d.attempt_no || ':' || d.kind || ':' || d.part ELSE d.id END,
-      d.task_id
-    FROM task_chain_search_fts
-    JOIN task_chain_search_docs d ON d.rowid = task_chain_search_fts.rowid
-    LEFT JOIN task_chain_search_docs chain ON chain.kind = 'task-chain' AND chain.id = d.chain_id
+      d.task_id, d.rowid
+    FROM `, source, `
+    LEFT JOIN task_chain_search_docs chain ON chain.kind = 'task-chain' AND chain.id = d.chain_id AND (chain.owner_user_id = d.owner_user_id OR chain.owner_user_id = '')
     LEFT JOIN task_chain_search_docs parent
       ON parent.kind = 'task' AND parent.id = d.task_id AND parent.owner_user_id = d.owner_user_id
       AND parent.attempt_no = 0 AND parent.part = 0
-    WHERE task_chain_search_fts MATCH ?1
+    WHERE `, predicate, `
       AND (?2 = '' OR instr(',' || ?2 || ',', ',' || d.kind || ',') > 0)
       AND (?3 = '' OR d.owner_user_id = ?3 OR (d.kind = 'task-chain' AND d.owner_user_id = ''))
       AND (?4 = '' OR instr(',' || ?4 || ',', ',' || coalesce(nullif(chain.project_id,''),d.project_id) || ',') > 0
@@ -332,14 +384,17 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
       AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end') THEN coalesce(parent.status,'') ELSE d.status END)
       AND (?14 = '' OR d.id = ?14)
       AND (?15 = 0 OR d.kind = 'task-chain')
-    ORDER BY bm25(task_chain_search_fts, 6.0, 1.0), d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
-    LIMIT ?12 OFFSET ?13;`
+    ORDER BY 7 DESC, d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
+    LIMIT ?12 OFFSET ?13;`}, context.temp_allocator), context.temp_allocator)
 	stmt: Task_Chain_Search_Stmt
 	if sqlite3_prepare_v2(index.db, sql, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return nil, false
 	defer sqlite3_finalize(stmt)
-	for value, i in ([?]string{match_query, filter.kinds, filter.owner, filter.projects, filter.chains, filter.tasks,
+	if arm == .Vector {
+		if !recall_bind_vector(stmt, 1, vector) do return nil, false
+	} else if !task_chain_search_bind_text(stmt, 1, match_query) do return nil, false
+	for value, i in ([?]string{filter.kinds, filter.owner, filter.projects, filter.chains, filter.tasks,
 		filter.not_projects, filter.not_chains, filter.not_tasks, filter.exclude, filter.status}) {
-		if !task_chain_search_bind_text(stmt, i + 1, value) do return nil, false
+		if !task_chain_search_bind_text(stmt, i + 2, value) do return nil, false
 	}
 	if sqlite3_bind_int64(stmt, 12, i64(limit)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   sqlite3_bind_int64(stmt, 13, i64(filter.offset)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
@@ -367,12 +422,16 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
 			kind = task_chain_search_column_text(stmt, 7),
 			id = task_chain_search_column_text(stmt, 8),
 			task_id = task_chain_search_column_text(stmt, 9),
+			rowid = i64(sqlite3_column_int64(stmt, 10)),
 		})
 	}
 }
 
 task_chain_search_hits_destroy :: proc(hits: []Task_Chain_Search_Hit) {
 	for hit in hits {
+		for text in ([?]string{hit.title, hit.description_snippet}) {
+			if len(text) != 0 do crypto.zero_explicit(raw_data(text), len(text))
+		}
 		delete(hit.kind, runtime.default_allocator())
 		delete(hit.id, runtime.default_allocator())
 		delete(hit.task_id, runtime.default_allocator())
@@ -409,6 +468,7 @@ bridge_task_chain_search_rebuild :: proc(documents: []Task_Chain_Search_Document
 	committed = task_chain_search_exec(index, "COMMIT;")
 	if !committed do return false
 	index.indexed_revision = revision
+	if index.vector_fingerprint != "" do index.vector_pending = true
 	state.ready = true
 	state.stale = false
 	return true
@@ -464,6 +524,7 @@ bridge_task_chain_search_apply_changes :: proc(documents: []Task_Chain_Search_Do
 		return false
 	}
 	index.indexed_revision = revision
+	if index.vector_fingerprint != "" && (len(documents) > 0 || len(deleted_chain_ids) > 0) do index.vector_pending = true
 	bridge_task_chain_search_state.stale = false
 	return true
 }
@@ -492,6 +553,7 @@ bridge_task_chain_search_apply_ordered_changes :: proc(changes: []Task_Chain_Sea
 		return false
 	}
 	index.indexed_revision = revision
+	if index.vector_fingerprint != "" && len(changes) > 0 do index.vector_pending = true
 	bridge_task_chain_search_state.stale = false
 	return true
 }

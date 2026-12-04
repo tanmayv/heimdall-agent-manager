@@ -289,4 +289,5 @@ bridge_task_chain_search_start :: proc() {
 	bridge_task_chain_search_refresh_started = true
 	sync.mutex_unlock(&bridge_task_chain_search_refresh_mutex)
 	thread.run(bridge_task_chain_search_refresh_worker)
+	thread.run(bridge_recall_embedding_worker)
 }

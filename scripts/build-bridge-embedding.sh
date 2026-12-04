@@ -16,7 +16,8 @@ trap 'rm -rf -- "$temp"' EXIT
 umask 077
 git clone --quiet --depth 1 --branch b6620 https://github.com/ggml-org/llama.cpp.git "$temp/llama"
 test "$(git -C "$temp/llama" rev-parse HEAD)" = b887d2f3413ac231e3cb5925260c39902af4a70c
-cmake -S "$root/tools/bridge_embedding" -B "$temp/build" -DLLAMA_SOURCE="$temp/llama" -DCMAKE_BUILD_TYPE=Release
+cmake -S "$root/tools/bridge_embedding" -B "$temp/build" -DLLAMA_SOURCE="$temp/llama" -DCMAKE_BUILD_TYPE=Release \
+  -DHEIMDALL_EMBEDDING_NATIVE="${HEIMDALL_EMBEDDING_NATIVE:-ON}"
 cmake --build "$temp/build" --target ham-embedding --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 mkdir -p -m 700 -- "$dest"
 new=$(mktemp "$dest/.ham-embedding.XXXXXX")

@@ -69,6 +69,7 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 	case "artifact", "artifacts": ctl_v2_artifact(endpoint, token, rest, args); return
 	case "cards", "card":         ctl_v2_cards(endpoint, token, rest, args); return
 	case "action", "actions":     ctl_v2_action(endpoint, token, rest, args); return
+	case "recall":        ctl_agentmode_recall(endpoint, token, rest, args); return
 	case "search":        ctl_agentmode_search(endpoint, token, rest, args); return
 	case "shell":         ctl_agentmode_shell(endpoint, token, rest, args); return
 	case "issue", "issues": ctl_issues_command(cmd[idx:], args); return
@@ -80,11 +81,9 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 }
 
 // ---- search -------------------------------------------------------------
-// Agent-mode search routes through the agent.search RPC (POST
-// /api/v1/agent-actions/search), which accepts an agent token and scopes hits
-// to the caller's owner. Output is the raw JSON envelope (curators consume it
-// programmatically — the human pagination view of ctl_search_command is not
-// used here). The non-agent user-mode path (ctl_search_command) is untouched.
+// Agent mode calls the Bridge's agent.search RPC. Default, mixed and local
+// scopes stay local. Only explicit Hub-only scopes use the legacy lexical relay.
+// Output is one page in the raw JSON envelope. User-mode search is unchanged.
 ctl_agentmode_search :: proc(endpoint, token: string, tokens, args: []string) {
 	// REQ-CLI-4: reject unrecognised flags before searching. Agent mode shares the
 	// validator with user mode (src/ctl/search.odin) so the two accepted surfaces
@@ -2086,6 +2085,7 @@ print_agent_help :: proc(cmd: []string) {
 		}
 	}
 	switch resource {
+	case "recall": print_recall_help(); return
 	case "voice":
 		fmt.println("ham-ctl voice transfer <instance-id|name> --summary <text>")
 		fmt.println("ham-ctl voice transfer --back --summary <text>")

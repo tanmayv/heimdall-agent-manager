@@ -1,0 +1,160 @@
+package main
+
+import "base:runtime"
+import "core:c"
+import "core:math"
+import "core:slice"
+import "core:strings"
+import "core:time"
+
+// The reciprocal-rank arms compare positions, not unlike score scales.
+// Stable identity, recency and budgeted output are adapted from Synap Core
+// retrieval_manager.py and scope_closeness.py (9eb5159).
+RECALL_ARM_DEPTH :: 256
+RECALL_RRF_K :: 60.0
+
+Recall_Query_Vector :: struct {
+	values: []f32,
+	fingerprint: string,
+}
+
+Recall_Closeness :: struct {
+	project, chain, task: string,
+}
+
+Recall_Ranked_Hit :: struct {
+	hit: Task_Chain_Search_Hit,
+	exact, lexical, semantic: int,
+}
+
+recall_bind_vector :: proc(stmt: Task_Chain_Search_Stmt, col: int, vector: []f32) -> bool {
+	return sqlite3_bind_blob(stmt, c.int(col), raw_data(vector), c.int(len(vector) * size_of(f32)), TASK_CHAIN_SEARCH_SQLITE_TRANSIENT) == TASK_CHAIN_SEARCH_SQLITE_OK
+}
+
+// SQLite does not promise that blob addresses are aligned for float32. Copy
+// elements into aligned locals and normalize both inputs for true cosine.
+recall_sql_cosine :: proc "c" (ctx: rawptr, argc: c.int, argv: [^]rawptr) {
+	n := int(sqlite3_value_bytes(argv[0]))
+	ap := sqlite3_value_blob(argv[0])
+	bp := sqlite3_value_blob(argv[1])
+	if n <= 0 || n > 4096 || n % 4 != 0 || n != int(sqlite3_value_bytes(argv[1])) || ap == nil || bp == nil {
+		sqlite3_result_double(ctx, -2)
+		return
+	}
+	ab, aa, bb: f64
+	for i := 0; i < n; i += 4 {
+		a, b: f32
+		for j in 0..<4 {
+			(cast(^[4]byte)&a)[j] = ap[i+j]
+			(cast(^[4]byte)&b)[j] = bp[i+j]
+		}
+		x, y := f64(a), f64(b)
+		ab += x*y
+		aa += x*x
+		bb += y*y
+	}
+	result := -2.0
+	if aa > 0 && bb > 0 {
+		d := ab / math.sqrt(aa * bb)
+		if d >= -1.000001 && d <= 1.000001 do result = clamp(d, -1.0, 1.0)
+	}
+	sqlite3_result_double(ctx, c.double(result))
+}
+
+recall_rrf :: proc(rank: int) -> f64 {
+	return 1.0 / (RECALL_RRF_K + f64(rank)) if rank > 0 else 0
+}
+
+recall_rank_score :: proc(row: Recall_Ranked_Hit, now: time.Time, scope: Recall_Closeness) -> f64 {
+	h := row.hit
+	// Keep metadata boosts bounded so they refine relevance, not replace it.
+	recency, kind, close: f64
+	stamp, consumed := time.rfc3339_to_time_utc(h.updated_at)
+	if consumed > 0 && consumed == len(h.updated_at) {
+		days := max(0.0, f64(time.diff(stamp, now)) / f64(24 * time.Hour))
+		recency = 0.08 / (1.0 + days / 30.0)
+	}
+	switch h.kind {
+	case "decision", "dead_end": kind = 0.06
+	case "task", "memory": kind = 0.04
+	}
+	if scope.task != "" && h.task_id == scope.task do close = 0.10
+	else if scope.chain != "" && h.chain_id == scope.chain do close = 0.07
+	else if scope.project != "" && h.project_id == scope.project do close = 0.04
+	return (recall_rrf(row.lexical) + recall_rrf(row.semantic) + recall_rrf(row.exact)) * (1.0 + recency + kind + close)
+}
+
+Recall_Scored_Hit :: struct {
+	row: Recall_Ranked_Hit,
+	score: f64,
+}
+
+recall_order_less :: proc(a, b: Recall_Scored_Hit) -> bool {
+	ax, bx := a.row.exact != 0, b.row.exact != 0
+	if ax != bx do return ax
+	// Exact arm score is identifier > title equality > literal phrase.
+	if ax && a.row.hit.score != b.row.hit.score do return a.row.hit.score > b.row.hit.score
+	if a.score != b.score do return a.score > b.score
+	if a.row.hit.id != b.row.hit.id do return strings.compare(a.row.hit.id, b.row.hit.id) < 0
+	return strings.compare(a.row.hit.kind, b.row.hit.kind) < 0
+}
+
+// Borrow the best presentation of a row (exact, then lexical, then semantic).
+// The caller owns the arm slices until it has serialized or taken its page.
+recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
+	now: time.Time, scope: Recall_Closeness) -> []Recall_Scored_Hit {
+	ta := context.temp_allocator
+	rows := make([dynamic]Recall_Scored_Hit, 0, len(exact)+len(lexical)+len(semantic), ta)
+	positions := make(map[i64]int, cap(rows), ta)
+	for hits, arm in ([?][]Task_Chain_Search_Hit{exact, lexical, semantic}) {
+		for hit, i in hits {
+			if arm == 2 && hit.score <= 0 do continue
+			at, exists := positions[hit.rowid]
+			if !exists {
+				at = len(rows)
+				positions[hit.rowid] = at
+				append(&rows, Recall_Scored_Hit{row = {hit = hit}})
+			}
+			switch arm {
+			case 0: rows[at].row.exact = i+1
+			case 1: rows[at].row.lexical = i+1
+			case 2: rows[at].row.semantic = i+1
+			}
+		}
+	}
+	for &row in rows do row.score = recall_rank_score(row.row, now, scope)
+	slice.sort_by(rows[:], recall_order_less)
+	return rows[:]
+}
+
+recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
+	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness) -> ([]Task_Chain_Search_Hit, bool) {
+	arm_filter := filter
+	arm_filter.offset = 0
+	exact, exact_ok := recall_index_arm(index, query, arm_filter, RECALL_ARM_DEPTH, .Exact)
+	defer task_chain_search_hits_destroy(exact)
+	if !exact_ok do return nil, false
+	lexical, lexical_ok := recall_index_arm(index, query, arm_filter, RECALL_ARM_DEPTH, .Lexical)
+	defer task_chain_search_hits_destroy(lexical)
+	if !lexical_ok do return nil, false
+	semantic: []Task_Chain_Search_Hit
+	if vector.fingerprint != "" && vector.fingerprint == index.vector_fingerprint {
+		ok: bool
+		semantic, ok = recall_index_arm(index, query, arm_filter, RECALL_ARM_DEPTH, .Vector, vector.values)
+		if !ok do return nil, false
+	}
+	defer task_chain_search_hits_destroy(semantic)
+	ranked := recall_rank(exact, lexical, semantic, now, scope)
+	lo := clamp(filter.offset, 0, len(ranked))
+	out := make([]Task_Chain_Search_Hit, min(limit, len(ranked)-lo), runtime.default_allocator())
+	for &dst, i in out {
+		r := ranked[lo+i]
+		dst = r.row.hit
+		dst.score = r.score
+		for field in ([?]^string{&dst.kind, &dst.id, &dst.task_id, &dst.chain_id, &dst.project_id,
+			&dst.status, &dst.updated_at, &dst.title, &dst.description_snippet}) {
+			field^ = strings.clone(field^, runtime.default_allocator())
+		}
+	}
+	return out, true
+}

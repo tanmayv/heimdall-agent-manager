@@ -63,7 +63,7 @@ search_help_text :: proc(agent_mode: bool) -> string {
 
 	if agent_mode {
 		append(&lines, "ham-ctl search <query> [--scope csv] [typed id filters] [--exclude text] [--limit n] [--cursor c]")
-		append(&lines, "Purpose: global entity search across the Hub (agent.search RPC, relayed by your Bridge).")
+		append(&lines, "Purpose: exact-first search on this Bridge. Only explicitly Hub-only scopes send the query to the Hub.")
 	} else {
 		append(&lines, "ham-ctl search <query> [--scope csv] [typed id filters] [--exclude text] [--limit n] [--json]")
 		append(&lines, "Purpose: global entity search across the Hub (GET /api/v1/search).")
@@ -71,7 +71,8 @@ search_help_text :: proc(agent_mode: bool) -> string {
 
 	// Shared flag surface (SEARCH_COMMON_VALUE_FLAGS) — identical in both modes.
 	append(&lines, "Flags:")
-	append(&lines, "  --scope             CSV of scopes (default: all). Eleven names:")
+	append(&lines, "  --scope             CSV of scopes (default: Bridge-local)." if agent_mode else "  --scope             CSV of scopes (default: all).")
+	append(&lines, "                      Supported scope names:")
 	append(&lines, "                      conversation, message, agent, agent_instance, task-chain,")
 	append(&lines, "                      task, comment, project, artifact, memory, skill")
 	append(&lines, "  Typed parent-id filters (CSV; keep only rows under the named parent):")

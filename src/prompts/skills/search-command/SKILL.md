@@ -1,15 +1,24 @@
 ---
 name: search-command
-description: How to search the Hub for text matches and non-matches — the `ham-ctl search` CLI and the `agent.search` RPC, with scopes, typed parent-id filters, negation/exclusion, previews and cursor paging — across conversations, tasks, comments, chains, memories, artifacts, agents and skills. Load before searching the Hub, or when authoring tasks that need prior context.
+description: How to search the Bridge and Hub for text matches and non-matches — the `ham-ctl search` CLI and the `agent.search` RPC, with scopes, typed parent-id filters, negation/exclusion, previews and cursor paging — across conversations, tasks, comments, chains, memories, artifacts, agents and skills. Load before searching Heimdall or authoring tasks that need prior context.
 ---
 
-# Searching the Hub
+# Searching Heimdall
 
-Global entity search covers every text-bearing scope: conversations, agents, agent instances, task-chains, tasks, comments, projects, artifacts, memories and skills. Queries are tokenized and multi-word (`memory leak` matches `leak in memory`). Results are relevance-ranked (title/name matches above body/description matches) and paged with a cursor.
+In agent mode, `ham-ctl search` calls `agent.search` through the local Bridge. Use it
+for a paged, exact-first list of chains, tasks, comments and memories. Task results
+also include handoffs, decisions and dead ends. Default, `all`, and mixed scopes
+stay on the Bridge. A mixed request does not search its Hub-only scopes.
 
-Two surfaces run the SAME engine (identical scoping and result shape):
-- **`ham-ctl search`**: user-mode CLI (needs a user token); use it from a shell.
-- **`agent.search`**: the agent RPC over your instance token; the owner is derived from the token, never from the request.
+An **explicitly Hub-only** scope (conversations, messages, agents, agent instances,
+projects, artifacts or skills) uses the legacy lexical path and **sends the query
+to the Hub**. Use only a non-private query on that path. Human CLI mode uses the
+Hub API and a user token, not the Bridge-local index.
+
+Use `ham-ctl recall "query" --token-budget 1800` for a Bridge-local bundle
+with source IDs and warnings, instead of search pages. The Bridge uses hybrid
+ranking when embeddings are available and lexical ranking otherwise. Neither a
+recall query nor its excerpts go to the Hub.
 
 **Owner isolation and skills.** Every result is scoped to the caller's owner; you cannot reach another owner's data by naming its ids. **Skills are global** (owner-independent) and have no task/chain/project/conversation parent, so typed parent-id filters do NOT apply to them: a positive parent-id filter excludes skills, while a query with only negation filters still returns them.
 
@@ -17,7 +26,7 @@ Two surfaces run the SAME engine (identical scoping and result shape):
 | CLI | RPC | Meaning |
 |---|---|---|
 | `<query>` | `query` | text to match |
-| `--scope csv` | `scopes` (CSV or array) | scopes to search, default all: `conversation,agent,agent_instance,task-chain,task,comment,project,artifact,memory,skill` |
+| `--scope csv` | `scopes` (CSV or array) | available scopes (agent default: local only): `conversation,message,agent,agent_instance,task-chain,task,comment,project,artifact,memory,skill` |
 | `--task-ids` `--chain-ids` `--project-ids` `--conversation-ids` | `task_ids` `chain_ids` `project_ids` `conversation_ids` | KEEP only rows under the named parent, owner-AND-ed (CSV; RPC accepts a JSON string array or a CSV string) |
 | `--not-in-task-ids` `--not-in-chain-ids` `--not-in-project-ids` `--not-in-conversation-ids` | `not_in_task_ids` `not_in_chain_ids` `not_in_project_ids` `not_in_conversation_ids` | DROP rows under the named parent (also owner-AND-ed) |
 | `--exclude text` | `exclude` | drop hits whose matched text contains this substring |
@@ -27,13 +36,14 @@ Two surfaces run the SAME engine (identical scoping and result shape):
 
 There is NO `--scope-ids` / `scope_ids`: use the typed per-parent filters.
 
-- CLI usage: `ham-ctl search <query> [--scope csv] [typed id filters] [--exclude text] [--limit n] [--json]`. Auth: `--hub-url` + `--user-token` (or `HAM_HUB_URL` / `HAM_HUB_USER_TOKEN`). Human mode auto-pages and aggregates; `--json` prints the raw first-page envelope (with `next_cursor` / `has_more`) for scripted paging.
+- CLI usage: `ham-ctl search <query> [--scope csv] [typed id filters] [--exclude text] [--limit n] [--json]`. Auth: `--hub-url` + `--user-token` (or `HAM_HUB_URL` / `HAM_HUB_USER_TOKEN`). Human mode auto-pages and aggregates; `--json` prints the raw first-page envelope (with `next_cursor` / `has_more`) for scripted paging. Agent mode prints one page and takes `--cursor` to continue.
 - RPC: `{"method": "agent.search", "params": {"query": "memory leak", "scopes": "task,comment,memory", "task_ids": ["task_1"], "chain_ids": "chain_123", "not_in_chain_ids": ["chain_9"], "exclude": "retry", "limit": 50, "cursor": ""}}`. Omit or leave empty the fields you do not need: the handler reads each missing key as empty (`agent_action_csv_field` in `src/hub/transport/http/agent_action_handlers.odin` falls back to empty), and `ham-ctl` itself sends only the non-empty ones (`src/ctl/agent_mode.odin`).
 
 ## Examples (CLI; the RPC takes the same values)
 ```bash
-ham-ctl search "memory leak"                                              # all scopes
-ham-ctl search "deploy runbook" --scope task,comment,skill                # restrict scopes
+ham-ctl search "memory leak"                                              # local scopes in agent mode
+ham-ctl search "deploy runbook" --scope task,comment                      # Bridge only
+ham-ctl search "public formatter" --scope skill                            # sends query to the Hub
 ham-ctl search zebra --scope task,comment --chain-ids chain_123 --limit 20   # only under a chain
 ham-ctl search zebra --project-ids proj_1 --not-in-chain-ids chain_9      # under a project but NOT a chain
 ham-ctl search timeout --exclude retry                                    # text non-match
@@ -41,6 +51,10 @@ ham-ctl search zebra --limit 50 --json    # read next_cursor/has_more, then pass
 ```
 
 ## Results
+
+Local hits carry a one-based `rank` across groups. Keep the query, filters and limit
+when advancing a cursor. If the index changes, restart without a cursor.
+
 Each hit carries `type`, `id`, `label`, `sublabel`, `route`, `score`, `matched_field`, `preview` (the match bracketed, e.g. `…fix the memory [leak] before…`) and `parent` (`{id,type}` or null, e.g. a comment's parent task), inside a page envelope (`next_cursor`, `has_more`). `matched_field` is `label` (any primary title/name match: a title-vs-name distinction is NOT exposed), a secondary column such as `description`, `slug` or `instructions`, `body` (a comment body), `name` or `content` (a skill), or `id`.
 
 ## Non-matching cheat-sheet

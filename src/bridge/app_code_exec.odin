@@ -7,6 +7,7 @@ package main
 // wrong one. Here every child leads its own process group, the whole group is killed at the end,
 // and too much output is an error.
 
+import "core:crypto"
 import "core:os"
 import "core:strings"
 import "core:time"
@@ -26,6 +27,7 @@ Bridge_App_Exec_Options :: struct {
 	timeout:      time.Duration,
 	output_limit: int, // more than this ends the child
 	tail:         int, // > 0 keeps only the last bytes instead of everything
+	sensitive:    bool, // bounded fixed capture, caller wipes returned bytes
 }
 
 // bridge_app_exec runs argv (argv[0] is an absolute path) with no input. The result lives in the
@@ -54,11 +56,12 @@ bridge_app_exec :: proc(argv: []string, opts: Bridge_App_Exec_Options) -> (resul
 	os.close(out_w)
 	if !started do return
 
-	kept := make([dynamic]byte, context.temp_allocator)
+	kept := make([dynamic]byte, 0, opts.output_limit if opts.sensitive else 0, context.temp_allocator)
 	total := 0
 	// drain empties the pipe; it returns false once the output limit is passed.
 	drain :: proc(pipe: ^os.File, kept: ^[dynamic]byte, total: ^int, opts: Bridge_App_Exec_Options) -> (read_any, ok: bool) {
 		buf: [16 * 1024]byte
+		defer if opts.sensitive do crypto.zero_explicit(&buf, size_of(buf))
 		for {
 			ready, ready_err := os.pipe_has_data(pipe)
 			if ready_err != nil || !ready do return read_any, true

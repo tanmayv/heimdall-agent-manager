@@ -15,13 +15,17 @@ agent_search_routes_to_local_merge :: proc(t: ^testing.T) {
 }
 
 agent_search_test_relay :: proc(path: []string, method, params: string, rec: Bridge_Local_Agent_Token_Record, timeout_ms: int) -> Bridge_Local_Relay_Result {
-	parsed, _ := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
-	cursor := parsed.(json.Object)["cursor"].(json.String) or_else ""
+	if method != "agent.search" || len(path) != 4 || path[3] != "search" do return {}
+	parsed, _ := json.parse_string(params, allocator = context.temp_allocator)
+	object := parsed.(json.Object) or_else nil
+	query := object["query"].(json.String) or_else ""
+	cursor := object["cursor"].(json.String) or_else ""
+	if query != "public catalog term" || object["scopes"].(json.String) != "agents" do return {}
 	if cursor == "hub-next" {
 		return {status = 200, ok = true, body = strings.clone(`{"data":{"groups":[{"type":"agent","hits":[{"id":"b"}]}]},"page":{"has_more":false,"next_cursor":null}}`)}
 	}
 	if cursor != "" do return {status = 400, ok = true}
-	return {status = 200, ok = true, body = strings.clone(`{"data":{"groups":[{"type":"task","hits":[{"id":"task_1","label":"duplicate"}]},{"type":"agent","hits":[{"id":"a"}]}]},"page":{"has_more":true,"next_cursor":"hub-next"}}`)}
+	return {status = 200, ok = true, body = strings.clone(`{"data":{"groups":[{"type":"agent","hits":[{"id":"a"}]}]},"page":{"has_more":true,"next_cursor":"hub-next"}}`)}
 }
 
 agent_search_test_request :: proc(t: ^testing.T, state: ^Task_Chain_Search_State, params: string) -> json.Object {
@@ -54,7 +58,7 @@ agent_search_test_next :: proc(result: json.Object) -> string {
 // Both cursor streams must advance without dropping filtered decrypted hits,
 // duplicating a Hub match, or exceeding the caller's global limit.
 @(test)
-agent_search_merges_encrypted_recall_and_hub_through_filtered_pages :: proc(t: ^testing.T) {
+agent_search_pages_mixed_scopes_locally_without_relay :: proc(t: ^testing.T) {
 	index, opened := task_chain_search_index_open()
 	if !testing.expect(t, opened) do return
 	state := Task_Chain_Search_State{index = index}
@@ -89,7 +93,7 @@ agent_search_merges_encrypted_recall_and_hub_through_filtered_pages :: proc(t: ^
 				id := string(obj["id"].(json.String))
 				queued[id] += 1
 				count += 1
-				if kind != "agent" {
+				{
 					testing.expect_value(t, obj["source"].(json.String) or_else "", json.String("bridge"))
 					testing.expect(t, strings.contains(string(obj["preview"].(json.String) or_else ""), "quasar"))
 				}
@@ -100,8 +104,8 @@ agent_search_merges_encrypted_recall_and_hub_through_filtered_pages :: proc(t: ^
 		result = agent_search_test_request(t, &state, fmt.tprintf(`{{%s,"cursor":"%s"}}`, base, token))
 		token = agent_search_test_next(result)
 	}
-	testing.expect_value(t, len(queued), 6)
-	for id in ([?]string{"task_1", "comment_1", "task_1:3:decision:1", "task_1:3:dead_end:1", "a", "b"}) do testing.expect_value(t, queued[id], 1)
+	testing.expect_value(t, len(queued), 4)
+	for id in ([?]string{"task_1", "comment_1", "task_1:3:decision:1", "task_1:3:dead_end:1"}) do testing.expect_value(t, queued[id], 1)
 	testing.expect_value(t, token, "")
 
 	// A project-only scope can find a memory with that project in its list.
@@ -128,4 +132,21 @@ agent_search_memory_usage_only_counts_returned_memory_ids :: proc(t: ^testing.T)
 	ids := agent_search_returned_memory_ids(body)
 	if testing.expect_value(t, len(ids), 1) do testing.expect_value(t, ids[0], "mem_returned")
 	testing.expect_value(t, len(agent_search_returned_memory_ids(`{"ok":false,"error":{}}`)), 0)
+}
+
+@(test)
+agent_search_explicit_hub_only_keeps_legacy_query_and_cursor :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{vault_locked = true}
+	first := agent_search_test_request(t, &state, `{"query":"public catalog term","scopes":"agents"}`)
+	page := agent_search_test_group(first, "agent")
+	if testing.expect_value(t, len(page), 1) do testing.expect_value(t, page[0].(json.Object)["id"].(json.String), json.String("a"))
+	cursor := agent_search_test_next(first)
+	testing.expect_value(t, cursor, "hub-next")
+	second := agent_search_test_request(t, &state, fmt.tprintf(`{{"query":"public catalog term","scopes":"agents","cursor":"%s"}}`, cursor))
+	page = agent_search_test_group(second, "agent")
+	if testing.expect_value(t, len(page), 1) do testing.expect_value(t, page[0].(json.Object)["id"].(json.String), json.String("b"))
+	testing.expect_value(t, agent_search_test_next(second), "")
+	private := agent_search_test_request(t, &state, `{"query":"query must not leave the bridge"}`)
+	testing.expect_value(t, len(agent_search_test_group(private, "agent")), 0)
+	testing.expect_value(t, agent_search_test_next(private), "")
 }

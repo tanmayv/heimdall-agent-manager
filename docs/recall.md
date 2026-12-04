@@ -1,4 +1,28 @@
-# Recall evaluation
+# Bridge-local search and recall
+
+`ham-ctl recall "why did we reject that timeout?" --token-budget 1800` calls
+`agent.recall` and returns ranked excerpts with source IDs and warnings. Use
+`ham-ctl search "literal phrase" --scope task,comment` for exact-first, paged
+results. The local paths share the same ranker. Exact ID, title and phrase
+matches come first. Then reciprocal rank fusion combines FTS5 BM25 and brute-force
+cosine top lists, with bounded recency, type and optional `--near-*-id` boosts.
+Each candidate arm is capped at 256 hits. Stable IDs break ties. Search pins the ranking time and snapshot across pages.
+
+Default, mixed and local agent search scopes do not relay the query. An explicit
+selection made only of Hub scopes (conversation, message, agent, agent_instance,
+project, artifact or skill) still uses Hub lexical search and sends it the query.
+Human-mode search is unchanged. Recall never relays query text or results.
+
+Vectors live beside the FTS index in Bridge RAM, under one SHA-256 model fingerprint.
+A model change clears old vectors and re-embeds in bounded background batches.
+Lexical search stays available while embeddings are disabled, rebuilding, or
+unavailable. Vault lock drops both indexes. Feed updates and tombstones remove the
+old vector in the same transaction. Usage receipts contain only the IDs of memory
+hits actually returned. Recall reserves its budget for serialized items including
+citations, charging UTF-8 bytes as a conservative estimated token bound. It stops
+at the first item that cannot fit and returns a warning.
+
+## Recall evaluation
 
 The recall harness measures whether a retriever returns the evidence an agent needs.
 Recall@5 and Recall@10 are the fractions of expected IDs found by those ranks.
@@ -27,8 +51,7 @@ The implementation uses SQLite's tokenizer and scorer.
 
 The historical private measurement included the Hub search relay and is not a
 lexical offline target. Neither the synthetic test nor the offline runner sends
-queries to the Hub. Live `agent.search` still relays the caller's query to the
-Hub to return its other search hits.
+queries to the Hub. See the explicit Hub-only search exception above.
 
 ## Running the eval
 
@@ -36,7 +59,16 @@ From the checkout root in the dev shell:
 
 ```sh
 scripts/dev-odin.sh test src/lib/recall_eval
-scripts/dev-odin.sh test src/bridge -define:ODIN_TEST_NAMES=main.recall_eval_lexical_synthetic_floor
+scripts/dev-odin.sh test src/bridge -define:ODIN_TEST_NAMES=main.recall_eval_lexical_synthetic_floor,main.recall_small_tier_hybrid_quality_floor
+```
+
+The hermetic hybrid test uses the pinned small BGE model's quantized vectors
+for this synthetic fixture. It enforces Recall@10 of at least 0.85 overall and 0.50
+for the natural-language subset. To regenerate the vectors with the worker and
+SHA-256-pinned small weights installed together:
+
+```sh
+python3 tools/bridge_embedding/eval_vectors.py /path/to/embedding > src/lib/recall_eval/testdata/small_vectors.json
 ```
 
 For real work, assemble a version 1 JSON fixture with documents and questions

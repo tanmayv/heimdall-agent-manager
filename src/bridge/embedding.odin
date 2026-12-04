@@ -147,7 +147,7 @@ bridge_embedding_run :: proc(backend, weights, text: string, out: []f32, model: 
 	if n != len(text) || write_err != nil do return false, false
 	bytes := len(out) * size_of(f32)
 	result := bridge_app_exec({backend, weights, fmt.tprintf("%d", len(out)), model.sha256, fmt.tprintf("%d", model.bytes)}, {
-		cwd = cwd, stdin = r, env = {"LANG=C"}, output_limit = bytes, timeout = 8 * time.Second,
+		cwd = cwd, stdin = r, env = {"LANG=C"}, output_limit = bytes, sensitive = true, timeout = 8 * time.Second,
 	})
 	defer if len(result.output) > 0 do crypto.zero_explicit(raw_data(result.output), len(result.output))
 	if result.end == .Busy || (result.end == .Exited && result.exit_code == 2) do return false, true

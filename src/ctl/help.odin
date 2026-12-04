@@ -25,7 +25,7 @@ ctl_help :: proc(cmd: []string) {
 		switch cmd[1] {
 		case "bridge", "bridges", "agents", "task-chain", "task-chains",
 		     "task", "tasks", "events", "channel", "channels", "chat", "chats", "artifact", "artifacts",
-		     "automations", "memory", "context", "start-success", "issue", "issues", "lease", "review", "verify",
+		     "automations", "memory", "recall", "context", "start-success", "issue", "issues", "lease", "review", "verify",
 		     "workflow", "workflows":
 			print_agent_help(cmd[1:]); return
 		case "vault":
@@ -50,9 +50,10 @@ print_usage :: proc(config_path, daemon_url: string) {
 	// the single most useful retrieval command they have. The `hub` line below was
 	// checked too and is CORRECT as written: hub_mode.odin hard-gates on
 	// --hub-url + --user-token and has no agent-mode route, so it is left alone.
-	fmt.println("  search Global entity search across the Hub; works on your agent token in")
-	fmt.println("         agent mode (--hub-url + --user-token are for user mode only)")
+	fmt.println("  search Paged search. Defaults to the Bridge locally in agent mode and the Hub in")
+	fmt.println("         user mode (--hub-url + --user-token)")
 	fmt.println("         Run `ham-ctl search --help` for the flags your mode accepts")
+	fmt.println("  recall Ranked Bridge-local excerpts with provenance and a token budget")
 	fmt.println("  hub    Hub /api/v1 user commands (needs --hub-url + --user-token)")
 	fmt.println("  help   ham-ctl <group> --help | ham-ctl help hub | ham-ctl help work-guide")
 }

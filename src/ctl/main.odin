@@ -83,6 +83,11 @@ main :: proc() {
 		return
 	}
 
+	if cmd[0] == "recall" {
+		ctl_agent_mode(cmd[:], os.args)
+		return
+	}
+
 	if cmd[0] == "vault" {
 		ctl_vault_command(cmd[:], os.args)
 		return

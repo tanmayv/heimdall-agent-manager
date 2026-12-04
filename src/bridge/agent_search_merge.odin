@@ -1,17 +1,19 @@
 package main
 
+import "core:crypto"
 import "core:crypto/hash"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
+import "core:time"
 import domain "odin_test:hub/domain"
 import httpc "odin_test:lib/httpc"
 import vault "odin_test:lib/vault"
 
 AGENT_SEARCH_DEFAULT_LOCAL_LIMIT :: 20
-AGENT_SEARCH_CURSOR_PREFIX :: "bridge-search-v1."
+AGENT_SEARCH_CURSOR_PREFIX :: "bridge-search-v2."
 
 Agent_Search_Local_Plan :: struct {
 	query: string,
@@ -81,9 +83,10 @@ Agent_Search_Snapshot :: struct {
 Agent_Search_Cursor :: struct {
 	snapshot: Agent_Search_Snapshot,
 	fingerprint: string,
-	local_offset, hub_offset: int,
-	local_done: bool,
-	hub_cursor: string,
+	offset: int,
+	rank_time: i64,
+	vector_revision: i64,
+	model_fingerprint: string,
 }
 
 agent_search_snapshot :: proc(state: ^Task_Chain_Search_State) -> Agent_Search_Snapshot {
@@ -99,9 +102,14 @@ agent_search_request_fingerprint :: proc(plan: Agent_Search_Local_Plan, object: 
 	encoded, err := json.marshal([?]string{
 		agent_instance_id, plan.query, f.owner, f.projects, f.chains, f.tasks, f.not_projects, f.not_chains, f.not_tasks,
 		f.exclude, agent_search_csv(object, "scopes"), agent_search_csv(object, "not_in_conversation_ids"),
+		agent_search_csv(object, "conversation_ids"),
+		string(object["near_project_id"].(json.String) or_else ""),
+		string(object["near_chain_id"].(json.String) or_else ""),
+		string(object["near_task_id"].(json.String) or_else ""),
 		fmt.tprintf("%d", plan.limit),
 	}, allocator = ta)
 	if err != nil do return ""
+	defer if len(encoded) != 0 do crypto.zero_explicit(raw_data(encoded), len(encoded))
 	ctx: hash.Context
 	hash.init(&ctx, .SHA256)
 	hash.update(&ctx, encoded)
@@ -124,7 +132,7 @@ agent_search_cursor_decode :: proc(raw: string) -> (Agent_Search_Cursor, bool) {
 	if len(raw) > 8192 || !strings.has_prefix(raw, AGENT_SEARCH_CURSOR_PREFIX) do return {}, false
 	b, err := base64.decode(raw[len(AGENT_SEARCH_CURSOR_PREFIX):], allocator = context.temp_allocator)
 	if err != nil || json.unmarshal(b, &cursor, allocator = context.temp_allocator) != nil ||
-	   cursor.local_offset < 0 || cursor.hub_offset < 0 || cursor.hub_offset > TASK_CHAIN_SEARCH_RPC_MAX_LIMIT {
+	   cursor.offset < 1 || cursor.offset > 3 * RECALL_ARM_DEPTH || cursor.rank_time < 1 {
 		return {}, false
 	}
 	return cursor, true
@@ -179,82 +187,24 @@ agent_search_group_append :: proc(groups: ^json.Array, kind: json.String, hit: j
 	append(groups, obj)
 }
 
-// Local BM25 hits precede the Hub list. The two stores' scores are not
-// comparable. Resume in the exact local offset and Hub page/slot, and suppress
-// duplicate Hub IDs by testing membership in the same filtered local result.
-agent_search_merge_page :: proc(root: json.Object, local_hits: []Task_Chain_Search_Hit, cursor: ^Agent_Search_Cursor,
-	index: ^Task_Chain_Search_Index, plan: Agent_Search_Local_Plan) -> bool {
-	data, ok := root["data"].(json.Object)
-	if !ok do return false
-	hub_groups, groups_ok := data["groups"].(json.Array)
-	page, page_ok := root["page"].(json.Object)
-	if !groups_ok || !page_ok do return false
-	groups := make(json.Array, context.temp_allocator)
-	local_count := min(len(local_hits), plan.limit)
-	for hit in local_hits[:local_count] do agent_search_group_append(&groups, json.String(hit.kind), agent_search_local_hit_value(hit))
-	cursor.local_offset += local_count
-	cursor.local_done = len(local_hits) <= local_count
-	emitted := local_count
-	position := 0
-	pending := !cursor.local_done
-	if !pending {
-		hub_page: for group in hub_groups {
-			entry, group_ok := group.(json.Object)
-			if !group_ok do return false
-			kind, kind_ok := entry["type"].(json.String)
-			hits, hits_ok := entry["hits"].(json.Array)
-			if !kind_ok || !hits_ok do return false
-			for hit in hits {
-				position += 1
-				if position <= cursor.hub_offset do continue
-				value, hit_ok := hit.(json.Object)
-				id, id_ok := value["id"].(json.String)
-				if !hit_ok || !id_ok do return false
-				if agent_search_hit_is_local(index, plan, string(kind), string(id)) do continue
-				if emitted == plan.limit {
-					pending = true
-					break hub_page
-				}
-				agent_search_group_append(&groups, kind, hit)
-				emitted += 1
-			}
+// Only an explicit selection made entirely of Hub-only scopes may send a
+// plaintext query to the legacy search service. A wildcard or any local scope
+// keeps the entire query local, even when a second scope is Hub-only.
+agent_search_scope_route :: proc(raw: string) -> (hub_only, ignored_hub, valid: bool) {
+	if raw == "" do return false, false, true
+	local, hub := false, false
+	for token in strings.split(raw, ",", context.temp_allocator) {
+		if token == "all" {
+			local = true
+			continue
 		}
-		if pending {
-			cursor.hub_offset = position - 1
-		} else {
-			next, _ := page["next_cursor"].(json.String)
-			more, _ := page["has_more"].(json.Boolean)
-			pending = bool(more) && next != ""
-			if pending {
-				cursor.hub_cursor = string(next)
-				cursor.hub_offset = 0
-			}
+		if !domain.search_type_is_valid(token) do return false, false, false
+		switch domain.normalize_search_type(token) {
+		case "task-chain", "task", "comment", "memory": local = true
+		case: hub = true
 		}
 	}
-	page["limit"] = json.Integer(plan.limit)
-	page["has_more"] = json.Boolean(pending)
-	page["next_cursor"] = json.Null{}
-	if pending {
-		token, encoded := agent_search_cursor_encode(cursor^)
-		if !encoded do return false
-		page["next_cursor"] = json.String(token)
-	}
-	data["groups"] = groups
-	return true
-}
-
-agent_search_hit_is_local :: proc(index: ^Task_Chain_Search_Index, plan: Agent_Search_Local_Plan, kind, id: string) -> bool {
-	filter := plan.filter
-	if id == "" do return false
-	in_scope := false
-	for candidate in strings.split(filter.kinds, ",", context.temp_allocator) {
-		if kind == candidate { in_scope = true; break }
-	}
-	if !in_scope do return false
-	filter.kinds, filter.id, filter.offset = kind, id, 0
-	hits, ok := task_chain_search_index_query_filtered(index, plan.query, filter, 1)
-	defer task_chain_search_hits_destroy(hits)
-	return ok && len(hits) > 0
+	return hub && !local, hub && local, true
 }
 
 Bridge_Agent_Search_Relay :: #type proc(path: []string, method, params: string, rec: Bridge_Local_Agent_Token_Record, timeout_ms: int) -> Bridge_Local_Relay_Result
@@ -289,66 +239,105 @@ agent_search_returned_memory_ids :: proc(reply: string) -> []string {
 }
 
 bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, owner: string,
-	state: ^Task_Chain_Search_State, relay_search: Bridge_Agent_Search_Relay) -> string {
+	state: ^Task_Chain_Search_State, relay_search: Bridge_Agent_Search_Relay,
+	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector) -> string {
 	params := params if strings.trim_space(params) != "" else "{}"
-	if strings.trim_space(rec.instance_token) == "" do return bridge_local_response_error(request_id, "unavailable", "Bridge-held instance token is unavailable")
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
 	object, object_ok := value.(json.Object)
 	if err != .None || !object_ok do return bridge_local_response_error(request_id, "validation_failed", "Search params must be a JSON object")
 	plan := bridge_agent_search_local_plan(object, owner)
-	if strings.contains(plan.query, vault.VAULT_V2_PREFIX) do return bridge_local_response_error(request_id, "validation_failed", "Search query contains a vault envelope")
-
+	if !recall_query_input_valid(plan.query) do return bridge_local_response_error(request_id, "validation_failed", "Search needs a plaintext query")
+	hub_only, ignored_hub, known := agent_search_scope_route(agent_search_csv(object, "scopes"))
+	if !known do return bridge_local_response_error(request_id, "validation_failed", "Unknown search scope")
 	raw_cursor := string(object["cursor"].(json.String) or_else "")
-	bridge_cursor := strings.has_prefix(raw_cursor, AGENT_SEARCH_CURSOR_PREFIX)
-	cursor: Agent_Search_Cursor
-	fingerprint := agent_search_request_fingerprint(plan, object, rec.agent_instance_id) if plan.filter.kinds != "" else ""
-	if bridge_cursor {
+	if hub_only {
+		if strings.has_prefix(raw_cursor, "bridge-search-") do return bridge_local_response_error(request_id, "validation_failed", "Bridge search cursors cannot be used for Hub scopes")
+		if strings.trim_space(rec.instance_token) == "" do return bridge_local_response_error(request_id, "unavailable", "Bridge-held instance token is unavailable")
+		relay := relay_search(route_path("api", "v1", "agent-actions", "search"), "agent.search", params, rec, httpc.LONG_TRANSFER_TIMEOUT_MS)
+		defer delete(relay.body)
+		if !relay.ok do return bridge_local_relay_failure(request_id, "Hub relay failed", relay)
+		if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
+		return bridge_local_response_data(request_id, relay.body)
+	}
+	if owner == "" do return bridge_local_response_error(request_id, "search_unavailable", "Bridge owner is unavailable")
+
+	fingerprint := agent_search_request_fingerprint(plan, object, rec.agent_instance_id)
+	if fingerprint == "" do return bridge_local_response_error(request_id, "search_unavailable", "Could not bind search cursor")
+	cursor := Agent_Search_Cursor{fingerprint = fingerprint, rank_time = time.to_unix_seconds(time.now())}
+	if raw_cursor != "" {
 		valid: bool
 		cursor, valid = agent_search_cursor_decode(raw_cursor)
-		if !valid || fingerprint == "" || fingerprint != cursor.fingerprint {
+		if !valid || cursor.fingerprint != fingerprint {
 			return bridge_local_response_error(request_id, "validation_failed", "Invalid bridge search cursor")
 		}
-		object["cursor"] = json.String(cursor.hub_cursor)
 	}
-	wire := params
-	if bridge_cursor {
-		encoded, enc_err := json.marshal(value, allocator = ta)
-		if enc_err != nil do return bridge_local_response_error(request_id, "validation_failed", "Invalid search parameters")
-		wire = string(encoded)
-	}
-	relay := relay_search(route_path("api", "v1", "agent-actions", "search"), "agent.search", wire, rec, httpc.LONG_TRANSFER_TIMEOUT_MS)
-	defer delete(relay.body)
-	if !relay.ok do return bridge_local_relay_failure(request_id, "Hub relay failed", relay)
-	if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
-	if plan.filter.kinds == "" || (raw_cursor != "" && !bridge_cursor) do return bridge_local_response_data(request_id, relay.body)
+	initial_generation, unlocked := bridge_recall_index_admission(state)
+	buffer: [1024]f32
+	defer crypto.zero_explicit(&buffer, size_of(buffer))
+	vector: Recall_Query_Vector
+	if unlocked && plan.filter.kinds != "" && (raw_cursor == "" || cursor.model_fingerprint != "") do vector = vector_for(state, plan.query, buffer[:])
 
-	// Hold the read lock through serialization, so vault lock cannot complete
-	// during materialization of a decrypted response. No network I/O under lock.
+	// No network under the index lock. The vault transition cannot complete
+	// while materializing a decrypted response.
 	sync.rw_mutex_shared_lock(&state.mutex)
 	defer sync.rw_mutex_shared_unlock(&state.mutex)
 	snapshot := agent_search_snapshot(state)
-	if bridge_cursor && snapshot != cursor.snapshot do return bridge_local_response_error(request_id, "stale_search_cursor", "Search index changed. Restart without a cursor.")
-	if !snapshot.chain_ready && !snapshot.recall_ready do return bridge_local_response_data(request_id, relay.body)
+	if raw_cursor != "" && (snapshot != cursor.snapshot ||
+	   (cursor.model_fingerprint != "" && (cursor.model_fingerprint != vector.fingerprint ||
+	   cursor.vector_revision != state.index.vector_revision || state.index.vector_pending))) {
+		return bridge_local_response_error(request_id, "stale_search_cursor", "Search index changed. Restart without a cursor.")
+	}
 	cursor.snapshot = snapshot
-	cursor.fingerprint = fingerprint
-	plan.filter.chains_only = !snapshot.recall_ready
-	plan.filter.offset = cursor.local_offset
+	notes := make(json.Array, ta)
+	if ignored_hub do append(&notes, json.String("hub_only_scopes_not_searched"))
+	if state.vault_locked do append(&notes, json.String("vault_locked"))
+	else if initial_generation != state.vault_generation || state.index.db == nil do append(&notes, json.String("index_unavailable"))
+	groups := make(json.Array, ta)
+	more := false
+	if !state.vault_locked && initial_generation == state.vault_generation && state.index.db != nil && plan.filter.kinds != "" {
+		if !state.index.recall_ready do append(&notes, json.String("index_warming"))
+		if state.stale do append(&notes, json.String("index_stale"))
+		if vector.fingerprint != state.index.vector_fingerprint || state.index.vector_pending do vector = {}
+		if vector.fingerprint == "" do append(&notes, json.String("semantic_unavailable"))
+		cursor.model_fingerprint = vector.fingerprint
+		if vector.fingerprint != "" do cursor.vector_revision = state.index.vector_revision
+		plan.filter.chains_only = !snapshot.recall_ready
+		plan.filter.offset = cursor.offset
+		hits, found := recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit+1,
+			vector, time.unix(cursor.rank_time, 0), recall_query_closeness(object))
+		defer task_chain_search_hits_destroy(hits)
+		if !found do return bridge_local_response_error(request_id, "search_unavailable", "Bridge search index could not be queried")
+		count := min(len(hits), plan.limit)
+		for hit, i in hits[:count] {
+			value := agent_search_local_hit_value(hit)
+			hit_object := value.(json.Object)
+			hit_object["rank"] = json.Integer(cursor.offset+i+1)
+			agent_search_group_append(&groups, json.String(hit.kind), value)
+		}
+		cursor.offset += count
+		more = len(hits) > count
+		// The group values borrow hit strings through serialization below.
+		return agent_search_local_response(request_id, groups, notes, cursor, more, plan.limit)
+	}
+	return agent_search_local_response(request_id, groups, notes, cursor, more, plan.limit)
+}
 
-	local_hits: []Task_Chain_Search_Hit
-	if !cursor.local_done {
-		queried: bool
-		local_hits, queried = task_chain_search_index_query_filtered(&state.index, plan.query, plan.filter, plan.limit + 1)
-		if !queried do return bridge_local_response_error(request_id, "search_unavailable", "Bridge search index could not be queried")
+agent_search_local_response :: proc(request_id: string, groups, notes: json.Array, cursor: Agent_Search_Cursor, more: bool, limit: int) -> string {
+	ta := context.temp_allocator
+	page := make(json.Object, allocator = ta)
+	page["limit"], page["has_more"], page["next_cursor"] = json.Integer(limit), json.Boolean(more), json.Null{}
+	if more {
+		token, ok := agent_search_cursor_encode(cursor)
+		if !ok do return bridge_local_response_error(request_id, "search_unavailable", "Could not encode search cursor")
+		page["next_cursor"] = json.String(token)
 	}
-	defer task_chain_search_hits_destroy(local_hits)
-	if len(local_hits) == 0 && !bridge_cursor do return bridge_local_response_data(request_id, relay.body)
-	hub, parse_err := json.parse(transmute([]byte)relay.body, json.DEFAULT_SPECIFICATION, true, ta)
-	root, root_ok := hub.(json.Object)
-	if parse_err != .None || !root_ok || !agent_search_merge_page(root, local_hits, &cursor, &state.index, plan) {
-		return bridge_local_response_error(request_id, "hub_error", "Unexpected search response from Hub")
-	}
-	merged, merr := json.marshal(hub, allocator = ta)
-	if merr != nil do return bridge_local_response_error(request_id, "search_unavailable", "Could not encode search response")
-	return bridge_local_response_data(request_id, string(merged))
+	data := make(json.Object, allocator = ta)
+	data["groups"], data["warnings"] = groups, notes
+	root := make(json.Object, allocator = ta)
+	root["data"], root["page"] = data, page
+	wire, err := json.marshal(root, allocator = ta)
+	if err != nil do return bridge_local_response_error(request_id, "search_unavailable", "Could not encode search response")
+	defer if len(wire) > 0 do crypto.zero_explicit(raw_data(wire), len(wire))
+	return bridge_local_response_data(request_id, string(wire))
 }

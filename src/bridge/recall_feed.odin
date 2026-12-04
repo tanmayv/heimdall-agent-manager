@@ -61,7 +61,7 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 		if !ok do return false
 		append(owned, plain)
 		field^ = plain
-		return !strings.contains(plain, vault.VAULT_V2_PREFIX)
+		return !strings.contains(plain, "vault:")
 	}
 	for field in ([?]^string{&doc.title, &doc.goal, &doc.summary, &doc.description, &doc.body}) {
 		if !open(field, kr, &owned) do return true // retain only the delete
@@ -157,6 +157,7 @@ recall_feed_apply_page :: proc(index: ^Task_Chain_Search_Index, page: contracts.
 	committed = task_chain_search_exec(index, "COMMIT;")
 	if !committed do return false
 	index.recall_revision = page.next_revision
+	if index.vector_fingerprint != "" do index.vector_pending = true
 	index.recall_ready = true
 	return true
 }

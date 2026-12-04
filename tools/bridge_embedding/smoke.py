@@ -42,3 +42,19 @@ related = dot(anchor, embed(b"Resetting a forgotten account password"))
 unrelated = dot(anchor, embed(b"Tomatoes grow in warm, sunny weather"))
 assert related > unrelated, (related, unrelated)
 print(f"{size} normalized dimensions, related {related:.3f}, unrelated {unrelated:.3f}")
+
+
+# The batch arm must preserve row identity and semantic direction even with
+# a rejected item between two distinct prompts.
+prompts = [b"How do I reset my password?", b"x " * 600, b"Tomatoes grow in warm, sunny weather"]
+packet = b"".join(struct.pack("<H", len(text)) + text for text in prompts)
+batch = subprocess.run([worker, model, dimensions, digest, length, "--batch-v1"],
+                       input=packet, capture_output=True, check=True, timeout=8)
+stride = 1 + size * 4
+assert not batch.stderr and len(batch.stdout) == 3 * stride
+assert batch.stdout[::stride] == bytes([1, 0, 1])
+assert batch.stdout[stride+1:2*stride] == bytes(size*4)
+for i in (0,2):
+    vector = struct.unpack_from(f"={size}f", batch.stdout, i * stride + 1)
+    assert math.isclose(sum(x*x for x in vector), 1, abs_tol=1e-5)
+    assert dot(vector, embed(prompts[i])) >= 0.995
