@@ -7,7 +7,10 @@ import express from "express";
 import { WebSocket, WebSocketServer } from "ws";
 import { BoardError, createCompactBoard } from "./compact.mjs";
 
-const maxBytes = 1024 * 1024;
+const maxEditBytes = 1024 * 1024;
+const maxSceneBytes = 4 * 1024 * 1024;
+// A freshly connected peer may need one full snapshot plus queued deltas.
+const maxBufferedBytes = maxSceneBytes + maxEditBytes;
 const dir = resolve(process.env.BOARD_DATA ?? ".board-data");
 const path = resolve(dir, "scene.json");
 mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -25,7 +28,7 @@ try {
 const app = express();
 app.disable("x-powered-by");
 const server = createServer(app);
-const sockets = new WebSocketServer({ noServer: true, maxPayload: maxBytes });
+const sockets = new WebSocketServer({ noServer: true, maxPayload: maxEditBytes });
 const waiting = new Set();
 const elementId = /^[A-Za-z0-9_-]{1,128}$/;
 const unsupported = new Set(["image", "embeddable", "iframe"]);
@@ -38,7 +41,7 @@ server.on("upgrade", (request, socket, head) => {
 
 function send(peer, message) {
   if (peer.readyState !== WebSocket.OPEN) return;
-  if (peer.bufferedAmount > maxBytes) {
+  if (peer.bufferedAmount + Buffer.byteLength(message) > maxBufferedBytes) {
     peer.terminate();
     return;
   }
@@ -83,7 +86,7 @@ function commit(changes, fromAgent = false) {
 
   const next = { revision: scene.revision + 1, elements: [...elements.values()] };
   const saved = JSON.stringify(next);
-  if (Buffer.byteLength(saved) > maxBytes) throw new Error("Board is full");
+  if (Buffer.byteLength(saved) > maxSceneBytes) throw new Error("Board is full");
   writeFileSync(path + ".tmp", saved, { mode: 0o600 });
   renameSync(path + ".tmp", path);
   const previous = scene;
@@ -156,7 +159,7 @@ app.post("/api/board", express.json({ limit: 16 * 1024 }), (request, response, n
     next(error);
   }
 });
-app.post("/api/scene", express.json({ limit: maxBytes }), (request, response) => {
+app.post("/api/scene", express.json({ limit: maxEditBytes }), (request, response) => {
   try {
     response.json(commit(request.body?.elements, true));
   } catch (error) {

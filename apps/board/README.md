@@ -44,7 +44,8 @@ then start the loopback-only service using `npm start`. It defaults to port
 agent script uses the same service over the Apps runtime.
 
 The prototype does not sync image files or embeds and does not support offline
-edits. It limits the whole scene to 1 MiB. A disconnected browser is view-only
+edits. The saved scene is limited to 4 MiB, including deletion records. An
+individual HTTP or WebSocket edit is limited to 1 MiB. A disconnected browser is view-only
 until it has resynced. Each environment has one board, with no separate board
 per agent.
 
