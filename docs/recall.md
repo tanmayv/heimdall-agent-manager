@@ -143,7 +143,9 @@ dead ends. Its paged equality check covers the chain and eligible active and
 pending memories in the same project. Proposed memories include evidence links
 and, where relevant, a supersede hint.
 Proposals stay pending until a user or curator approves them. Neither a
-completion retry nor an archive approves or recreates a proposal.
+completion retry nor an archive approves or recreates a proposal. A completion
+stays pending if the Bridge cannot read any of its stored outcome evidence or
+cannot determine whether a proposed memory already exists.
 
 ## Recall evaluation
 

@@ -23,6 +23,8 @@ recall_completion_round_trip_compacts_and_restores :: proc(t: ^testing.T) {
 	defer task_chain_search_index_close(&index)
 	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
 	defer vault.keyring_wipe(&kr)
+	recovered := test_keyring_two_epochs(TEST_ENC_VAULT_KEY,TEST_VAULT_KEY_HEX)
+	defer vault.keyring_wipe(&recovered)
 	seal :: proc(text: string, kr: ^vault.Vault_Keyring) -> string {
 		s, _ := vault.seal_string(text,kr,context.temp_allocator)
 		return s
@@ -94,16 +96,19 @@ recall_completion_round_trip_compacts_and_restores :: proc(t: ^testing.T) {
 	testing.expect_value(t,len(built.proposals),2)
 	unrelated := seal("unrelated fixture memory",&kr)
 	for i in 0..<64 {
+		sealed_body := seal("different memory with old access unavailable",&recovered) if i==0 else unrelated
 		if !testing.expect(t,sqlite.exec(&conn,fmt.tprintf(`INSERT INTO memories(memory_id,owner_user_id,project_ids,status,title,body,created_at,updated_at)
-		  VALUES('mem_a%03d','owner','["proj_compact"]','pending','fixture','%s','1','1');`,i,unrelated))) { return }
+		  VALUES('mem_a%03d','owner','["proj_compact"]','pending','fixture','%s','1','1');`,i,sealed_body))) { return }
 	}
 	related := seal("Avoid cobalt global scratch directory",&kr)
+	sealed_duplicate := seal("Use zirconium revision checkpoints",&recovered)
 	if !testing.expect(t,sqlite.exec(&conn,fmt.tprintf(`INSERT INTO memories(memory_id,owner_user_id,project_ids,status,title,body,created_at,updated_at)
 	  VALUES('mem_zduplicate','owner','["proj_compact"]','active','fixture','%s','1','1'),
-	  ('mem_zrelated','owner','["proj_compact"]','active','fixture','%s','1','1');`,decision,related))) { return }
+	  ('mem_zrelated','owner','["proj_compact"]','active','fixture','%s','1','1');`,sealed_duplicate,related))) { return }
 	refresh, revision_err := repo.recall_completion_pending(repo.ctx,"owner","bridge",0)
 	if !testing.expect(t,revision_err.code==.None && len(refresh)==1) do return
-	source.memory_revision = refresh[0].memory_revision
+	source = refresh[0]
+	if !apply(t,&repo,&index,&kr) do return
 	matches := make(map[string]Recall_Completion_Hint,context.temp_allocator)
 	page1, err1 := repo.recall_completion_memories(repo.ctx,"owner",source.completion_id,source.memory_revision,"")
 	if !testing.expect(t,err1.code==.None && page1.next_after!="" && len(page1.memories)==64,err1.message) do return
@@ -112,16 +117,27 @@ recall_completion_round_trip_compacts_and_restores :: proc(t: ^testing.T) {
 	for page in ([]contracts.Recall_Completion_Memory_Page{page1,page2}) {
 		if !testing.expect(t,recall_completion_update_matches(&index,"owner",source.chain_id,page.memories,&kr,&matches,context.temp_allocator)) do return
 	}
-	filtered, filtered_ok := recall_completion_build(&index,"owner",source,nil,&kr,matches)
+	deferred, deferred_ok := recall_completion_build(&index,"owner",source,files,&kr,matches)
+	if !testing.expect(t,!deferred_ok && deferred.digest=="" && len(deferred.proposals)==0,
+		"an unreadable candidate stays inconclusive across pages, even with a later readable hint") { return }
+	retry_source, retry_source_err := repo.recall_completion_pending(repo.ctx,"owner","bridge",0)
+	if !testing.expect(t,retry_source_err.code==.None && len(retry_source)==1 && retry_source[0].completion_id==source.completion_id) do return
+	if !apply(t,&repo,&index,&recovered) do return
+	clear(&matches)
+	for page in ([]contracts.Recall_Completion_Memory_Page{page1,page2}) {
+		if !testing.expect(t,recall_completion_update_matches(&index,"owner",source.chain_id,page.memories,&recovered,&matches,context.temp_allocator)) do return
+	}
+	filtered, filtered_ok := recall_completion_build(&index,"owner",retry_source[0],files,&recovered,matches)
 	if !testing.expect(t,filtered_ok && len(filtered.proposals)==1) do return
 	testing.expect_value(t,filtered.proposals[0].supersedes,"mem_zrelated")
+	built = filtered
 	if !testing.expect(t,sqlite.exec(&conn,`DELETE FROM memories WHERE owner_user_id='owner';`)) do return
 	for p in built.proposals {
-		evidence, opened_evidence := bridge_decrypt_vault_token(p.evidence,&kr)
+		evidence, opened_evidence := bridge_decrypt_vault_token(p.evidence,&recovered)
 		defer recall_feed_destroy_plain(evidence)
 		testing.expect(t,opened_evidence && strings.contains(evidence,"/tasks/task_compact/attempts/1/facets/handoff"))
 	}
-	plain, opened_digest := bridge_decrypt_vault_token(built.digest,&kr)
+	plain, opened_digest := bridge_decrypt_vault_token(built.digest,&recovered)
 	defer recall_feed_destroy_plain(plain)
 	testing.expect(t,opened_digest)
 	for term in ([]string{"Quartz completion","zirconium","cobalt","src/checkpoint.odin",source.commits[0].head}) {
@@ -200,7 +216,9 @@ recall_completion_offline_archive_and_unavailable_epoch_do_not_starve :: proc(t:
 		  VALUES('chain_wait_%d','owner','chain','1','1');
 		  UPDATE task_chains SET status='completed',completed_at='2',completion_summary='%s' WHERE chain_id='chain_wait_%d';`,i,unknown,i))) { return }
 	}
-	summary, _ := vault.seal_string("sealed legacy outcome only in handoff",&kr,context.temp_allocator)
+	recovered := test_keyring_two_epochs(TEST_ENC_VAULT_KEY,TEST_VAULT_KEY_HEX)
+	defer vault.keyring_wipe(&recovered)
+	summary, _ := vault.seal_string("sealed legacy outcome only in handoff",&recovered,context.temp_allocator)
 	decision, _ := vault.seal_string("vanadium archival decision",&kr,context.temp_allocator)
 	for q in ([]string{
 		`INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at) VALUES('chain_cold','owner','cold','1','1');`,
@@ -234,12 +252,20 @@ recall_completion_offline_archive_and_unavailable_epoch_do_not_starve :: proc(t:
 	if !testing.expect(t,e2.code==.None && len(next)==1,e2.message) do return
 	source := next[0]
 	testing.expect(t,source.chain_id=="chain_cold" && source.outcome=="" && len(source.outcome_fallbacks)==1)
-	built, built_ok := recall_completion_build(&index,"owner",source,nil,&kr)
+	deferred, deferred_ok := recall_completion_build(&index,"owner",source,nil,&kr)
+	if !testing.expect(t,!deferred_ok && deferred.digest=="","the only fallback is not yet readable") do return
+	recovering, recover_err := repo.recall_completion_pending(repo.ctx,"owner","bridge",recall_completion_next_cursor(first))
+	if !testing.expect(t,recover_err.code==.None && len(recovering)==1 && recovering[0].completion_id==source.completion_id) do return
+	built, built_ok := recall_completion_build(&index,"owner",recovering[0],nil,&recovered)
 	if !testing.expect(t,built_ok) do return
-	opened_digest, digest_ok := bridge_decrypt_vault_token(built.digest,&kr)
+	opened_digest, digest_ok := bridge_decrypt_vault_token(built.digest,&recovered)
 	defer recall_feed_destroy_plain(opened_digest)
 	testing.expect(t,digest_ok && strings.contains(opened_digest,"sealed legacy outcome only in handoff"))
 	testing.expect(t,!strings.contains(opened_digest,"old unsealed acceptance"))
+	inserted, _, _, stored := repo.recall_completion_insert(repo.ctx,"owner",built.completion_id,built.digest,source.memory_revision)
+	if !testing.expect(t,inserted && stored.code==.None,stored.message) do return
+	still_pending, _ := repo.recall_completion_pending(repo.ctx,"owner","bridge",recall_completion_next_cursor(first))
+	testing.expect_value(t,len(still_pending),0)
 	retry, e3 := repo.recall_completion_pending(repo.ctx,"owner","bridge",recall_completion_next_cursor(next))
 	testing.expect(t,e3.code==.None && len(retry)==len(first) && retry[0].completion_id==first[0].completion_id)
 }

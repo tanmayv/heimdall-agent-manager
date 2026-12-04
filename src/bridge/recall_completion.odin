@@ -83,16 +83,20 @@ recall_completion_words :: proc(text: string) -> map[string]bool {
 Recall_Completion_Hint :: struct {
 	id: string,
 	score: f64,
-	duplicate: bool,
+	duplicate, incomplete: bool,
 }
 
 recall_completion_hint :: proc(candidates: []contracts.Recall_Completion_Memory, normalized: string, kr: ^vault.Vault_Keyring) -> Recall_Completion_Hint {
 	terms := recall_completion_words(normalized)
 	hint := ""
 	best := 0.0
+	incomplete := false
 	for candidate in candidates {
 		body, ok := bridge_decrypt_vault_token(candidate.body,kr)
-		if !ok do continue
+		if !ok {
+			incomplete = true
+			continue
+		}
 		defer recall_feed_destroy_plain(body)
 		if strings.contains(body,"vault:") do continue
 		other := recall_completion_compact_text(body)
@@ -108,7 +112,7 @@ recall_completion_hint :: proc(candidates: []contracts.Recall_Completion_Memory,
 			hint,best = candidate.id,score
 		}
 	}
-	return {id=hint,score=best}
+	return {id=hint,score=best,incomplete=incomplete}
 }
 
 recall_completion_files :: proc(refs: []contracts.Recall_Completion_Commit, git := WD_Git{run=wd_git_exact_process}) -> []string {
@@ -161,14 +165,18 @@ recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 		strings.write_byte(&builder,'\n')
 		strings.write_string(&builder,recall_completion_clip(outcome,1200))
 	}
-	if outcome == "" {
+	if outcome == "" && len(source.outcome_fallbacks)>0 {
+		found_fallback := false
 		for token in source.outcome_fallbacks[:min(len(source.outcome_fallbacks),2)] {
 			fallback, opened := bridge_decrypt_vault_token(token,kr)
 			defer recall_feed_destroy_plain(fallback)
-			if !opened || strings.contains(fallback,"vault:") do continue
+			if !opened || strings.trim_space(fallback)=="" || strings.contains(fallback,"vault:") do continue
+			found_fallback = true
 			strings.write_string(&builder,"\n- ")
 			strings.write_string(&builder,recall_completion_clip(fallback,600))
 		}
+		// Do not consume this completion before recovering its only outcome evidence.
+		if !found_fallback do return {},false
 	}
 	section := ""
 	proposals := make([dynamic]contracts.Recall_Completion_Proposal, context.temp_allocator)
@@ -200,6 +208,7 @@ recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 		seen[key] = true
 		hint := matches[row.id]
 		if hint.duplicate do continue
+		if hint.incomplete do return {},false
 		title, a := bridge_encrypt_vault_text(recall_completion_clip(row.text,120),kr,context.temp_allocator)
 		body, b := bridge_encrypt_vault_text(row.text,kr,context.temp_allocator)
 		citation := fmt.tprintf("[%s](/api/v1/task-chains/%s/tasks/%s/attempts/%d/facets/handoff)",row.id,source.chain_id,row.task_id,row.attempt)
@@ -334,12 +343,19 @@ recall_completion_update_matches :: proc(index: ^Task_Chain_Search_Index, owner,
 		term := recall_completion_compact_text(row.text)
 		defer if len(term)>0 do crypto.zero_explicit(raw_data(term),len(term))
 		candidate := recall_completion_hint(candidates,term,kr)
-		if candidate.duplicate || candidate.score>prior.score ||
-		   (candidate.score>0 && candidate.score==prior.score && candidate.id<prior.id) {
-			// Do not retain key or hint slices from the page's scratch arena.
-			key := strings.clone(row.id,persist)
-			candidate.id=strings.clone(candidate.id,persist)
-			matches^[key]=candidate
+		// A readable exact match is conclusive. Otherwise, an unreadable
+		// candidate on any page still leaves equality undecidable.
+		replaces_hint := candidate.duplicate || candidate.score>prior.score ||
+			(candidate.score>0 && candidate.score==prior.score && candidate.id<prior.id)
+		incomplete := !candidate.duplicate && (prior.incomplete || candidate.incomplete)
+		if replaces_hint {
+			prior.id = strings.clone(candidate.id,persist)
+			prior.score, prior.duplicate = candidate.score, candidate.duplicate
+		}
+		if replaces_hint || prior.incomplete != incomplete {
+			prior.incomplete = incomplete
+			// Do not retain a key slice from the page's scratch arena.
+			matches^[strings.clone(row.id,persist)] = prior
 		}
 	}
 	return true
