@@ -881,6 +881,10 @@ Bridge_Bootstrap_File :: struct {
 // (BRG-3). Caller owns the returned files (free via bridge_bootstrap_free_file_set).
 bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstrap_Descriptor, bridge_endpoint, agent_token, provider: string, cache: ^Bootstrap_Cache) -> ([dynamic]Bridge_Bootstrap_File, Bridge_Bootstrap_Result) {
 	files := make([dynamic]Bridge_Bootstrap_File)
+	recall := bridge_prompt_recall(d.pack_json, d.project_id, include_memory = true)
+	defer prompt_recall_destroy(&recall)
+	allowed_memory: map[string]bool
+	if recall.available do allowed_memory = make(map[string]bool, context.temp_allocator)
 
 	agents_md, asm_ok := bridge_bootstrap_assemble_agents_md(manifest_json, d, cache)
 	if !asm_ok {
@@ -918,7 +922,7 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 					return nil, Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "memory blob missing from cache"}
 				}
 				delivered: [dynamic]string
-				content, found = bridge_bootstrap_memory_content(f_obj, content, &delivered)
+				content, found = bridge_bootstrap_memory_content(f_obj, content, &delivered, &recall, &allowed_memory if recall.available else nil)
 				if !found {
 					delete(kind)
 					delete(rel_path)
@@ -974,11 +978,14 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 			bridge_bootstrap_free_file_set(files)
 			return nil, Bridge_Bootstrap_Result{ok=false,stage="worktree",detail="could not prepare or register the task worktree"}
 		}
-		task_md := bridge_taskv2_render_task_md(d.pack_json)
+		delivered: [dynamic]string
+		task_md := bridge_taskv2_render_task_md(d.pack_json, recall = &recall, allowed_memory = allowed_memory, delivered = &delivered)
 		if strings.trim_space(task_md) != "" {
-			append(&files, Bridge_Bootstrap_File{file_id = strings.clone("TASK.md"), relative_path = strings.clone("TASK.md"), kind = "TASK_MD", content = task_md, mode = 0o644})
+			append(&files, Bridge_Bootstrap_File{file_id = strings.clone("TASK.md"), relative_path = strings.clone("TASK.md"), kind = "TASK_MD", content = task_md, mode = 0o644, delivered_memories = delivered})
 		} else {
 			delete(task_md)
+			for id in delivered do delete(id)
+			delete(delivered)
 		}
 	}
 
@@ -1067,7 +1074,9 @@ bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bo
 		}
 	}
 	if credential != "" {
-		for f in files do _ = bridge_report_memory_usage(.Delivered, f.delivered_memories[:], hub_url, credential)
+		delivered := make([dynamic]string, context.temp_allocator)
+		for f in files do append(&delivered, ..f.delivered_memories[:])
+		_ = bridge_report_memory_usage(.Delivered, delivered[:], hub_url, credential)
 	}
 	return Bridge_Bootstrap_Result{ok = true, stage = "materialized"}
 }

@@ -35,6 +35,7 @@ foreign task_chain_search_sqlite {
 	sqlite3_exec :: proc(db: Task_Chain_Search_SQLite, sql: cstring, callback, arg: rawptr, errmsg: [^]cstring) -> c.int ---
 	sqlite3_free :: proc(ptr: rawptr) ---
 	sqlite3_prepare_v2 :: proc(db: Task_Chain_Search_SQLite, sql: cstring, bytes: c.int, stmt: [^]Task_Chain_Search_Stmt, tail: [^]cstring) -> c.int ---
+	sqlite3_progress_handler :: proc(db: Task_Chain_Search_SQLite, instructions: c.int, callback: proc "c" (arg: rawptr) -> c.int, arg: rawptr) ---
 	sqlite3_reset :: proc(stmt: Task_Chain_Search_Stmt) -> c.int ---
 	sqlite3_finalize :: proc(stmt: Task_Chain_Search_Stmt) -> c.int ---
 	sqlite3_step :: proc(stmt: Task_Chain_Search_Stmt) -> c.int ---
@@ -328,7 +329,7 @@ task_chain_search_match_query :: proc(query: string) -> string {
 Task_Chain_Search_Filter :: struct {
 	kinds, owner, projects, chains, tasks: string, // exact CSV lists (IDs do not contain commas)
 	not_projects, not_chains, not_tasks, exclude, status, id: string,
-	chains_only: bool,
+	chains_only, raw_excerpt: bool,
 	offset: int,
 }
 
@@ -340,7 +341,7 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
 	return recall_index_arm(index, query, filter, limit, .Lexical)
 }
 
-Recall_Index_Arm :: enum { Lexical, Exact, Vector }
+Recall_Index_Arm :: enum { Lexical, Exact, Vector, Recent }
 
 // The storage key is shared by an attempt's handoff and evidence rows.
 // Use the emitted citation ID for projection, matching and exact priority.
@@ -360,7 +361,7 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 		score = "-bm25(task_chain_search_fts, 6.0, 1.0)"
 		predicate = "task_chain_search_fts MATCH ?1"
 		inferred_order = "CASE WHEN d.kind = 'hiccup' THEN 1 ELSE 0 END, "
-		snippet = "snippet(task_chain_search_fts, 1, '[', ']', '…', 12)"
+		snippet = "substr(d.description,1,240)" if filter.raw_excerpt else "snippet(task_chain_search_fts, 1, '[', ']', '…', 12)"
 	case .Exact:
 		source = "task_chain_search_docs d"
 		score = "CASE WHEN (" + RECALL_PUBLIC_ID_SQL + ") = ?1 THEN 3 WHEN lower(d.title) = lower(?1) THEN 2 ELSE 1 END"
@@ -371,6 +372,12 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 		source = "recall_vectors v JOIN task_chain_search_docs d ON d.rowid = v.rowid"
 		score = "recall_cosine(v.embedding, ?1)"
 		predicate = "length(v.embedding) = length(?1)"
+		snippet = "substr(d.description,1,240)"
+	case .Recent:
+		match_query = "recent"
+		source = "task_chain_search_docs d"
+		score = "0.0"
+		predicate = "?1 = 'recent'"
 		snippet = "substr(d.description,1,240)"
 	}
 	defer if arm == .Lexical do delete(match_query)

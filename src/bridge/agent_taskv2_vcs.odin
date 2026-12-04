@@ -494,7 +494,7 @@ Bridge_Task_Md_Doc :: struct {
 	acceptance:                                                                   []string,
 	description:                                                                  string,
 	description_truncated:                                                        bool,
-	chain_summary:                                                                string,
+	chain_summary, prior_work:                                                    string,
 	inputs:                                                                       []Bridge_Task_Md_Input,
 	deps:                                                                         []Bridge_Task_Md_Dependency,
 	vcs_head:                                                                     string,
@@ -563,6 +563,7 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 		if d.description_truncated do strings.write_string(&b, bridge_taskv2_description_trailer(d.task_id))
 	}
 
+	strings.write_string(&b, d.prior_work)
 	strings.write_string(&b, "\n## Chain Summary\n")
 	if strings.trim_space(d.chain_summary) != "" {
 		strings.write_string(&b, d.chain_summary)
@@ -659,7 +660,8 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 // -> 2. previous handoff summary -> 3. task description cut to a head with a trailer;
 // preserving brief, dead_ends, and open findings intact),
 // and renders the Markdown document for <run_dir>/TASK.md.
-bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_TASK_MD_MAX_BYTES, allocator := context.allocator) -> string {
+bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_TASK_MD_MAX_BYTES, allocator := context.allocator,
+	recall: ^Prompt_Recall = nil, allowed_memory: map[string]bool = nil, delivered: ^[dynamic]string = nil) -> string {
 	if !strings.has_prefix(strings.trim_space(pack_json), "{") {
 		return strings.clone("", allocator)
 	}
@@ -926,6 +928,8 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	// don't repeat it under its own heading.
 	if goal == description do description = ""
 
+	// Keep optional excerpts out if the vault generation moved during pack preparation.
+	current_recall := recall if prompt_recall_current(recall) else nil
 	doc := Bridge_Task_Md_Doc{
 		task_id = task_id, title = title, kind_label = kind_label, lease_id = lease_id,
 		phase = phase,
@@ -934,7 +938,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		attempt_no = attempt_no, max_attempts = max_attempts, review_rounds = review_rounds,
 		goal = goal, review_focus = review_focus, acceptance = acceptance[:],
 		description = description,
-		chain_summary = chain_summary,
+		chain_summary = prompt_recall_dead_summary(current_recall, chain_summary),
 		inputs = inputs[:],
 		deps = deps[:],
 		vcs_head = vcs_head, vcs_has_dirty = vcs_has_dirty, vcs_dirty = vcs_dirty, vcs_files_arr = vcs_files_arr,
@@ -946,6 +950,11 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	}
 
 	rendered := bridge_taskv2_build_task_md(&doc)
+	// Optional evidence may not force a core pack field out of the budget.
+	if max_bytes > 0 && len(rendered) > max_bytes && len(doc.chain_summary) > len(chain_summary) {
+		doc.chain_summary = chain_summary
+		rendered = bridge_taskv2_build_task_md(&doc)
+	}
 
 	// Step 1 of field-safe cap: drop resolved input bodies (from last to first)
 	if max_bytes > 0 && len(rendered) > max_bytes {
@@ -986,6 +995,9 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		}
 	}
 
+	prior_budget := 2_400 if max_bytes <= 0 else min(2_400, max_bytes - len(rendered))
+	doc.prior_work = prompt_recall_prior(current_recall, allowed_memory, prior_budget, delivered)
+	if doc.prior_work != "" do rendered = bridge_taskv2_build_task_md(&doc)
 	return strings.clone(rendered, allocator)
 }
 
@@ -999,7 +1011,9 @@ bridge_taskv2_materialize_task_md :: proc(run_dir, pack_json: string, max_bytes:
 	clean := strings.trim_right(strings.trim_space(run_dir), "/")
 	if clean == "" || !strings.has_prefix(strings.trim_space(pack_json), "{") do return false
 	_ = bridge_make_directory_all(clean)
-	md := bridge_taskv2_render_task_md(pack_json, max_bytes)
+	selection := bridge_prompt_recall(pack_json, "")
+	defer prompt_recall_destroy(&selection)
+	md := bridge_taskv2_render_task_md(pack_json, max_bytes, recall = &selection)
 	defer delete(md)
 	if strings.trim_space(md) == "" do return false
 	path := strings.concatenate({clean, "/TASK.md"})

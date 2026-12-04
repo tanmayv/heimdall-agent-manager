@@ -41,6 +41,7 @@ Bridge_Config :: struct {
 	// or [bridge] local_proxy_enabled=false turns it off. This is an off switch, not an
 	// opt-in: a deployment that sets nothing gets the proxy.
 	local_proxy_enabled: bool,
+	recall_prompt_context_enabled: bool,
 	browser_cdp_port: u16,
 	fs_root: string,
 	fs_read_page_bytes: i64,
@@ -593,6 +594,7 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		local_endpoint_port = 0,
 		local_endpoint_run_dir = bridge_scratch_local_default(),
 		local_proxy_enabled = true,
+		recall_prompt_context_enabled = true,
 	}
 
 	config_path := cfg_lib.config_path_from_args(args)
@@ -612,6 +614,9 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		// REQ-XM-4: only an explicitly present [bridge].local_proxy_enabled key
 		// overrides the enabled-by-default. --no-local-proxy is applied after the
 		// config load below, so the CLI flag still wins over the file.
+		if loaded.config.bridge.recall_prompt_context_configured {
+			cfg.recall_prompt_context_enabled = loaded.config.bridge.recall_prompt_context_enabled
+		}
 		if loaded.config.bridge.local_proxy_configured {
 			cfg.local_proxy_enabled = loaded.config.bridge.local_proxy_enabled
 		}

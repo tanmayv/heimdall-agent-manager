@@ -18,7 +18,8 @@ bridge_bootstrap_memory_hash :: proc(file_obj: string) -> string {
 	return bridge_provider_json_extract_string(file_obj, "hash", "")
 }
 
-bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string, delivered: ^[dynamic]string = nil) -> (string, bool) {
+bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string, delivered: ^[dynamic]string = nil,
+	recall: ^Prompt_Recall = nil, allowed_memory: ^map[string]bool = nil) -> (string, bool) {
 	h := bridge_provider_json_extract_string(file_obj, "entries_hash", "")
 	defer delete(h)
 	if h == "" do return bridge_bootstrap_decrypt_owned(owned_blob), true
@@ -35,7 +36,12 @@ bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string, delivered:
 			delete(entry.body)
 		}
 	}
-	return bridge_bootstrap_render_memory(blob, delivered), true
+	if allowed_memory != nil {
+		for entry in blob.entries {
+			if prompt_recall_plain(entry.title) && prompt_recall_plain(entry.body) do allowed_memory^[entry.id] = true
+		}
+	}
+	return bridge_bootstrap_render_memory(blob, delivered, recall), true
 }
 
 bridge_bootstrap_memory_budget :: proc(agent, template: int) -> int {
@@ -52,7 +58,7 @@ bridge_bootstrap_memory_scope :: proc(e: contracts.Bootstrap_Memory_Entry) -> in
 	return 0
 }
 
-bridge_bootstrap_render_memory :: proc(blob: contracts.Bootstrap_Memory_Blob, delivered: ^[dynamic]string = nil) -> string {
+bridge_bootstrap_render_memory :: proc(blob: contracts.Bootstrap_Memory_Blob, delivered: ^[dynamic]string = nil, recall: ^Prompt_Recall = nil) -> string {
 	budget := bridge_bootstrap_memory_budget(blob.agent_budget_bytes, blob.template_budget_bytes)
 	if len(blob.entries) == 0 do return strings.clone(BOOTSTRAP_MEMORY_EMPTY if budget >= len(BOOTSTRAP_MEMORY_EMPTY) else BOOTSTRAP_MEMORY_HEADER)
 	slice.sort_by(blob.entries, proc(a, b: contracts.Bootstrap_Memory_Entry) -> bool {
@@ -62,6 +68,7 @@ bridge_bootstrap_render_memory :: proc(blob: contracts.Bootstrap_Memory_Blob, de
 		if a.created_at != b.created_at do return a.created_at > b.created_at
 		return a.id < b.id
 	})
+	enhanced := bridge_bootstrap_order_recall_memory(blob.entries, recall)
 	b := strings.builder_make()
 	strings.write_string(&b, BOOTSTRAP_MEMORY_HEADER)
 	omitted := make([dynamic]contracts.Bootstrap_Memory_Entry, context.temp_allocator)
@@ -77,8 +84,14 @@ bridge_bootstrap_render_memory :: proc(blob: contracts.Bootstrap_Memory_Blob, de
 		fmt.sbprintf(&b, "\n\n### %s\nType: %s\n\n%s", e.title, type_name, e.body)
 	}
 	if len(omitted) > 0 {
-		strings.write_string(&b, "\n\n")
-		bridge_bootstrap_memory_overflow(&b, omitted[:], blob.agent_id)
+		if enhanced {
+			// In the recall path the pointer also fits inside the byte budget.
+			pointer := fmt.tprintf("\n\n%d omitted memories: ham-ctl memory list --agent-ids %s", len(omitted), blob.agent_id)
+			if len(pointer) <= budget - len(strings.to_string(b)) do strings.write_string(&b, pointer)
+		} else {
+			strings.write_string(&b, "\n\n")
+			bridge_bootstrap_memory_overflow(&b, omitted[:], blob.agent_id)
+		}
 	}
 	return strings.to_string(b)
 }
@@ -112,4 +125,39 @@ bridge_bootstrap_memory_overflow :: proc(b: ^strings.Builder, omitted: []contrac
 		if shown > 0 do strings.write_string(b, "; ")
 		fmt.sbprintf(b, "+%d more: ham-ctl memory list --agent-ids %s", len(omitted) - shown, agent_id)
 	}
+}
+
+// The existing Hub-scoped manifest is the authority. Recall supplies scores,
+// never new entries. Habits and role/project/agent guidance are pinned in
+// their existing order. Unindexed or unscored facts keep their recency order.
+bridge_bootstrap_order_recall_memory :: proc(entries: []contracts.Bootstrap_Memory_Entry, recall: ^Prompt_Recall) -> bool {
+	if !prompt_recall_current(recall) || len(recall.memory) == 0 do return false
+	score := make(map[string]f64, len(recall.memory), context.temp_allocator)
+	for hit in recall.memory do score[hit.id] = hit.score
+	start := len(entries)
+	for e, i in entries {
+		if !e.habit && !e.agent && !e.project && !e.template {
+			start = i
+			break
+		}
+	}
+	Ranked :: struct {
+		entry: contracts.Bootstrap_Memory_Entry,
+		score: f64,
+		original: int,
+	}
+	ranked := make([]Ranked, len(entries)-start, context.temp_allocator)
+	matched := false
+	for e, i in entries[start:] {
+		relevance := score[e.id] if prompt_recall_plain(e.title) && prompt_recall_plain(e.body) else 0
+		ranked[i] = {e, relevance, i}
+		matched ||= relevance > 0
+	}
+	if !matched do return false
+	slice.sort_by(ranked, proc(a, b: Ranked) -> bool {
+		if a.score != b.score do return a.score > b.score
+		return a.original < b.original
+	})
+	for r, i in ranked do entries[start+i] = r.entry
+	return true
 }

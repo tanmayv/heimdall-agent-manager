@@ -426,6 +426,16 @@ bridge_enrolled_owner_user_id :: proc(bridge_id: string) -> string {
 	return strings.clone(string(g_bridge_identity_user_buf[:g_bridge_identity_user_len]), context.temp_allocator)
 }
 
+// Prompt enrichment is optional: reuse the loaded identity that admitted the
+// feed, without waiting for identity IO or attempting enrollment.
+bridge_enrolled_owner_user_id_try :: proc(bridge_id: string) -> string {
+	if !sync.mutex_try_lock(&g_bridge_identity_mu) do return ""
+	defer sync.mutex_unlock(&g_bridge_identity_mu)
+	if bridge_id == "" || !g_bridge_identity_loaded || g_bridge_identity_state != .Ready ||
+	   string(g_bridge_identity_owner_buf[:g_bridge_identity_owner_len]) != bridge_id { return "" }
+	return strings.clone(string(g_bridge_identity_user_buf[:g_bridge_identity_user_len]), context.temp_allocator)
+}
+
 // bridge_identity_public_key_hex returns bridge_id's identity public key, or "".
 // Temp-allocated.
 bridge_identity_public_key_hex :: proc(bridge_id: string) -> string {

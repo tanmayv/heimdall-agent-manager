@@ -22,6 +22,50 @@ hits actually returned. Recall reserves its budget for serialized items includin
 citations, charging UTF-8 bytes as a conservative estimated token bound. It stops
 at the first item that cannot fit and returns a warning.
 
+## Recall in task prompts
+
+On a Bridge with a ready recall index, task delivery can add up to five cited
+items to `TASK.md` under **Relevant prior work**. The selector uses the current
+title and goal, searches the same local exact and lexical recall arms, and
+excludes the current chain and task. It also keeps the most relevant chain
+dead ends, reserves two slots for recent ones, merges near-duplicates, and
+points back to the retained handoff history. Coordinator notes are kept intact.
+
+During bootstrap, the selector can also rank facts for `MEMORY.md` after
+habits and agent, project, or role guidance. Ranking cannot add an entry that
+the current bootstrap manifest did not authorize. Whole entries fit within
+the configured memory budget (12,000 bytes by default). An authorized memory
+can be cited in the launch's `TASK.md` too. A later task-only refresh, which has
+no scoped memory manifest, cites only work records.
+
+Prompt recall never contacts the Hub or starts an embedding worker. It uses
+the index only if an immediate lock is available and skips enrichment on a
+query error or a 15 ms SQLite deadline. A busy, locked, stale, or warming
+index leaves the legacy prompt rendering in place. To disable all three
+prompt changes without disabling search or the recall command:
+
+```toml
+[bridge]
+recall_prompt_context_enabled = false
+```
+
+The prior-work score cutoff (0.0174) was selected on the existing synthetic
+recall fixture. These results use the production prior-work kinds and the
+five-item limit. Chain and comment labels are ineligible, leaving 24 labeled
+items across 20 of the full 25 questions. Questions without eligible labels
+still count against precision if they produce citations.
+
+| Score cutoff | Precision | Evidence recall | Questions with a relevant citation |
+|---:|---:|---:|---:|
+| None | 24/65 (36.9%) | 24/24 (100%) | 20/20 |
+| 0.0170 | 24/60 (40.0%) | 24/24 (100%) | 20/20 |
+| 0.0174 | 20/39 (51.3%) | 20/24 (83.3%) | 18/20 |
+| 0.0176 | 19/33 (57.6%) | 19/24 (79.2%) | 17/20 |
+| 0.0180 | 11/15 (73.3%) | 11/24 (45.8%) | 11/20 |
+
+Run the sweep with
+`scripts/dev-odin.sh test src/bridge -define:ODIN_TEST_NAMES=main.prompt_recall_eval_threshold`.
+
 ## Recall evaluation
 
 The recall harness measures whether a retriever returns the evidence an agent needs.
