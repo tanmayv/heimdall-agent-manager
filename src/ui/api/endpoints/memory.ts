@@ -2,6 +2,7 @@ import { apiErrorText, cookieJsonFetch, cookieJsonFetchEnvelope, cookieMutation 
 import { heimdallApi } from "../heimdallApi";
 import { normalizeMemory } from "../memoryCatalog";
 import { decryptVaultText, isVaultArmored, getActiveVaultKey } from "../../utils/vaultContent";
+import { parseVaultEnvelope } from "../../utils/vaultCrypto";
 import { encryptMemoryFields, decryptMemoryRecord } from "../../utils/vaultMemories";
 export { type Memory, isMemoryExpired } from "../../components/memory/memoryModel";
 
@@ -177,8 +178,23 @@ function buildScopeBody({ scope, projectId, templateId }: MemoryScopeInput) {
 async function sealMemoryWrite<T extends Pick<CreateMemoryInput, "title" | "description" | "body" | "evidence">>(
   payload: T, unlocked: boolean,
 ): Promise<T> {
-  const text = [payload.title, payload.description, payload.body, payload.evidence];
-  if (!text.some((value) => value && !isVaultArmored(value))) return payload;
+  let needsKey = false;
+  for (const value of [payload.title, payload.description, payload.body, payload.evidence]) {
+    if (!value) continue;
+    if (!isVaultArmored(value)) {
+      needsKey = true;
+      continue;
+    }
+    // A prefix is not proof of ciphertext. Only a single canonical envelope
+    // may bypass sealing, including while the vault is locked.
+    try {
+      if (value !== value.trim()) throw new Error();
+      parseVaultEnvelope(value).payload.fill(0);
+    } catch {
+      throw new Error("Memory text contains malformed or mixed vault ciphertext.");
+    }
+  }
+  if (!needsKey) return payload;
   const key = unlocked ? getActiveVaultKey() : null;
   if (!key) throw new Error("Unlock the vault to save memory text.");
   return encryptMemoryFields(payload, key);

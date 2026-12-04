@@ -204,3 +204,35 @@ test('memory mutations seal all prose or refuse before fetch, but metadata-only 
     globalThis.fetch = previousFetch;
   }
 });
+
+test('memory writes refuse malformed or mixed armor before fetch, with or without the key', async () => {
+  installWindowShim();
+  const { memoryApi } = await import('../src/ui/api/endpoints/memory.ts');
+  const store = await makeVaultStore();
+  const previousFetch = globalThis.fetch;
+  const capture = installFetchCapture();
+  const refusal = (error: any) => error?.error === 'Memory text contains malformed or mixed vault ciphertext.';
+  const update = (body: string) => store.dispatch(memoryApi.endpoints.updateMemory.initiate({ memoryId: 'mem_test', body })).unwrap();
+  try {
+    const key = await unlockVault(store, TEST_KEY_HEX_RAW);
+    const sealed = await encryptVaultText('known ciphertext fixture', key);
+    const malformed = 'vault:v2:7e57000000000001:e1:YWJj';
+    const mixed = sealed + ' private plaintext suffix';
+    const trailingWhitespace = sealed + '\n';
+    for (const value of [malformed, mixed, trailingWhitespace]) await assert.rejects(update(value), refusal);
+
+    await lockVaultFully(store);
+    for (const value of [malformed, mixed, trailingWhitespace]) {
+      await assert.rejects(store.dispatch(memoryApi.endpoints.createMemory.initiate({ scope: 'global', title: value })).unwrap(), refusal);
+      await assert.rejects(store.dispatch(memoryApi.endpoints.proposeMemory.initiate({ scope: 'global', description: value })).unwrap(), refusal);
+      await assert.rejects(update(value), refusal);
+      await assert.rejects(store.dispatch(memoryApi.endpoints.approveMemory.initiate({ memoryId: 'mem_test', evidence: value })).unwrap(), refusal);
+    }
+    assert.equal(capture.requests.length, 0);
+    await update(sealed);
+    assert.deepEqual(capture.requests.map(({ body }) => body), [{ body: sealed }]);
+  } finally {
+    await lockVaultFully(store);
+    globalThis.fetch = previousFetch;
+  }
+});
