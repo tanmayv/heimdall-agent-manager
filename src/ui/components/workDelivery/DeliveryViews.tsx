@@ -9,6 +9,7 @@ import { keyFor } from '../tasks/ticketModel';
 import type { TaskNameSources } from '../tasks/taskNames';
 import { VaultText } from '../vault/VaultText';
 import { DeliveryStatus, DeliveryTime } from './DeliveryStatus';
+import { TicketGitActions } from './TicketActions';
 
 const causes: Record<string, string> = {
   conflict: 'Conflict', diverged: 'Diverged', push_rejected: 'Push rejected',
@@ -205,7 +206,12 @@ function ChainDeliveryRow({ chainId, task, keyLabel, configuredDirectories }: {
         <VaultText value={task.title} fallback="Untitled ticket" /></span>
       <DeliveryStatus status={task.bucket || 'no_work'} />
     </span></summary>
-    {open && <><TaskDevices chainId={chainId} task={task} configuredDirectories={configuredDirectories} /><div data-delivery-actions-slot /></>}
+    {open && <>
+      <div className="flex justify-end px-3 pb-2"><TicketGitActions chainId={chainId} taskId={task.task_id}
+        refs={(task.refs || []).filter((ref) => configuredDirectories.has(ref.directory_id || ''))}
+        title={task.title} /></div>
+      <TaskDevices chainId={chainId} task={task} configuredDirectories={configuredDirectories} />
+    </>}
   </details>;
 }
 
@@ -345,16 +351,20 @@ function TicketDeliveryBody({ chainId, taskId, onOpenTicket }: { chainId: string
   </div>;
 }
 
-export function TicketDeliverySection({ chainId, taskId, bucket, onOpenTicket }: {
+export function TicketDeliverySection({ chainId, taskId, bucket, title = '', onOpenTicket }: {
   chainId: string;
   taskId: string;
   bucket?: DeliveryBucket;
+  title?: string;
   onOpenTicket: (id: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const { currentData } = useFetchTaskDeliveryQuery({ taskId }, { skip: !open });
   return <details className="delivery-panel delivery-row" aria-label="Ticket delivery" onToggle={(e) => setOpen(e.currentTarget.open)}>
     <summary><span className="delivery-line"><span>Delivery</span>
-      <span className="ml-auto inline-flex items-center gap-1.5"><DeliveryStatus status={bucket || 'no_work'} /><span data-delivery-actions-slot /></span>
+      <span className="ml-auto inline-flex items-center gap-1.5"><DeliveryStatus status={bucket || 'no_work'} />
+        <TicketGitActions chainId={chainId} taskId={taskId} refs={currentData?.task.refs || []}
+          partial={Boolean(currentData?.next_cursor)} title={title} /></span>
     </span></summary>
     {open && <TicketDeliveryBody chainId={chainId} taskId={taskId} onOpenTicket={onOpenTicket} />}
   </details>;

@@ -16,5 +16,9 @@ Work_Delivery_Repository :: struct {
 	inventory: proc(ctx: rawptr, owner, bridge: string, q: domain.Work_Inventory_Request) -> (domain.Work_Inventory, domain.Work_Inventory_Key, domain.Domain_Error),
 	register: proc(ctx: rawptr, owner, bridge, task: string, registration: domain.Work_Registration) -> domain.Domain_Error,
 	find_worktree: proc(ctx: rawptr, owner, task, bridge: string) -> (domain.Work_Ref_Placement, domain.Domain_Error),
+	action_placement: proc(ctx: rawptr, owner, task: string) -> (domain.Work_Action_Placement, domain.Domain_Error),
+	action_find: proc(ctx: rawptr, key: domain.Work_Action_Receipt) -> (domain.Work_Action_Receipt, bool, domain.Domain_Error),
+	action_reserve: proc(ctx: rawptr, receipt: domain.Work_Action_Receipt) -> (bool, domain.Domain_Error),
+	action_finish: proc(ctx: rawptr, receipt: domain.Work_Action_Receipt, result: string) -> domain.Domain_Error,
 	checkpoint: proc(ctx: rawptr, input: domain.Work_Checkpoint_Input) -> domain.Domain_Error,
 }

@@ -155,7 +155,9 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 			v.has_work_lease = false
 			v.last_release = .Submitted
 			is_gate := input.kind == .Gate || payload_bool(ev.payload_json, "gate")
-			if !is_gate && input.reviewers_count == 0 && !input.requires_user_approval {
+			// Explicit owner submission asks for a review even with no assigned reviewer.
+			owner_review := ev.actor_kind == ACTOR_USER && jsonx.extract_string(ev.payload_json, "owner_action", "", true, context.temp_allocator) == "send_for_review"
+			if !is_gate && !owner_review && input.reviewers_count == 0 && !input.requires_user_approval {
 				v.done = true
 				v.in_review = false
 			} else {

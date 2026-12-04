@@ -1215,3 +1215,20 @@ test_wd_overview_projections_seek_owner_and_rollup :: proc(t: ^testing.T) {
 	_,foreign_err:=wd_chain_overview(&f.conn,"alice","chain_z")
 	testing.expect_value(t,foreign_err.code,domain.Error_Code.Not_Found)
 }
+
+@(test)
+test_wd_CX_H15_action_placement_has_no_hot_table_scan :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	if !wd_fixture(t,&f) do return
+	defer close(&f.conn)
+	stmt, err := wd_prepare(&f.conn,"EXPLAIN QUERY PLAN " + WD_ACTION_PLACEMENT,{"alice","task_0000"})
+	if !testing.expect(t,err.code==.None,err.message) do return
+	defer sqlite3_finalize(stmt)
+	plans := 0
+	for sqlite3_step(stmt)==SQLITE_ROW {
+		detail := wd_column(stmt,3)
+		testing.expectf(t,strings.has_prefix(detail,"SEARCH "),"%s",detail)
+		plans+=1
+	}
+	testing.expect_value(t,plans,6)
+}

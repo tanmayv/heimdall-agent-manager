@@ -8,15 +8,17 @@ async function harness(run: (h: any) => Promise<void>) {
   const dom = new JSDOM('<div id="root"></div>', { url: 'https://delivery.test/' });
   const saved = Object.fromEntries(['window', 'document', 'fetch', 'IS_REACT_ACT_ENVIRONMENT'].map((k) => [k, (globalThis as any)[k]]));
   const requests: string[] = [];
+  const actions: unknown[] = [];
   const responses = new Map<string, unknown>();
   Object.assign(globalThis, {
     window: dom.window,
     document: dom.window.document,
     IS_REACT_ACT_ENVIRONMENT: true,
-    fetch: async (input: string) => {
+    fetch: async (input: string, init?: RequestInit) => {
       const url = new URL(input, dom.window.location.href);
       const path = url.pathname + url.search;
       requests.push(path);
+      if (init?.method === 'POST') actions.push(JSON.parse(String(init.body)));
       return Response.json({ data: responses.get(path) }, { status: responses.has(path) ? 200 : 404 });
     },
   });
@@ -30,7 +32,7 @@ async function harness(run: (h: any) => Promise<void>) {
   const root = createRoot(container);
   const drain = async () => act(async () => {
     const queries = store.dispatch(heimdallApi.util.getRunningQueriesThunk());
-    await Promise.all(queries);
+    await Promise.all([...queries, ...store.dispatch(heimdallApi.util.getRunningMutationsThunk())]);
     // Flush RTK auto-batched completion notifications before asserting DOM.
     store.dispatch({ type: 'test/flushDeliveryQueries' });
   });
@@ -51,7 +53,7 @@ async function harness(run: (h: any) => Promise<void>) {
       await act(async () => button.click());
       await drain();
     };
-    await run({ container, requests, responses, render, expand, click, components, status });
+    await run({ container, requests, actions, document: dom.window.document, responses, render, expand, click, components, status });
   } finally {
     await act(async () => root.unmount());
     store.dispatch(heimdallApi.util.resetApiState());
@@ -333,5 +335,44 @@ test('Ticket directories with the same device name are distinct and never fetche
     assert.deepEqual(requests, [list, relay]);
     assert.deepEqual(choices.map((button: Element) => button.getAttribute('aria-pressed')), ['false', 'true']);
     assert.match(container.textContent, /2 \/ 0/);
+  });
+});
+
+test('Push and Merge preview the exact branch and target before a mutation', async () => {
+  await harness(async ({ components, container, document, render, expand, click, requests, actions, responses }) => {
+    const route = '/api/v1/tasks/task-a/delivery';
+    const actionRoute = '/api/v1/tasks/task-a/owner-action';
+    for (const [action, label, bucket, target] of [
+      ['push', 'Push', 'unpushed', 'origin/topic'],
+      ['merge', 'Merge with parent', 'not_landed', 'refs/heads/main'],
+    ]) {
+      responses.set(route, { task: { task_id: 'task-a', title: 'Measure', refs: [{ ...ref, bucket }] } });
+      // Mount a distinct ticket so each scenario reads a fresh Delivery row.
+      const taskId = action === 'push' ? 'task-a' : 'task-b';
+      const delivery = route.replace('task-a', taskId);
+      const endpoint = actionRoute.replace('task-a', taskId);
+      responses.set(delivery, { task: { task_id: taskId, title: 'Measure', refs: [{ ...ref, bucket }] } });
+      responses.set(endpoint, { ok: true, code: '', branch: ref.branch, target, bridge: 'verified-placement' });
+      await render(React.createElement(components.TicketDeliverySection, {
+        key: taskId, chainId: 'main', taskId, bucket, title: 'Measure', onOpenTicket: () => {},
+      }));
+      await expand(container.querySelector('details'));
+      const control = [...container.querySelectorAll('summary button')].find((el) => el.textContent === label);
+      assert.ok(control && !control.disabled);
+      await click(control);
+      const modal = document.querySelector('[role="dialog"]');
+      assert.ok(modal);
+      assert.deepEqual([...modal.querySelectorAll('code')].map((el) => el.textContent), [ref.branch, target]);
+      assert.deepEqual(actions.at(-1), { action, preview: true });
+      assert.equal(requests.filter((path) => path === endpoint).length, 1);
+      if (action === 'merge') assert.match(modal.textContent, /does not push/i);
+      await click([...modal.querySelectorAll('button')].find((el) => el.textContent === label));
+      assert.equal(requests.filter((path) => path === endpoint).length, 2);
+      assert.match(actions.at(-1).request_id, /^[a-f0-9-]{36}$/);
+      assert.deepEqual({ ...actions.at(-1), request_id: undefined }, {
+        action, request_id: undefined, bridge: 'verified-placement', branch: ref.branch, target,
+      });
+      assert.equal(document.querySelector('[role="dialog"]'), null);
+    }
   });
 });

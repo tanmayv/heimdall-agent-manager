@@ -246,11 +246,16 @@ wd_scan_ref :: proc(g: WD_Git, cache: WD_Cache, repo: ^WD_Repo, item: domain.Wor
 	remote_expected := repo.identity.remote_url_norm!="" || strings.has_prefix(repo.destination,"origin/") || strings.has_prefix(repo.destination,"refs/remotes/")
 	if dest=="" && !remote_expected { dest=repo.local_sha; tree=repo.local_tree }
 	row.dest_sha=dest
-	if repo.identity.provider!="git" || tip.sha=="" || dest=="" do return row,diag
+	if repo.identity.provider!="git" || tip.sha=="" do return row,diag
+	wt := repo.trees[ref]
+	if bridge_wd_has_merge_conflict(wt.path,tip.sha,repo.local_sha) {
+		row.dest_sha,row.bucket,row.cause=repo.local_sha,"needs_integration","conflict"
+		return row,diag
+	}
+	if dest=="" do return row,diag
 	primary, local, local_known, ok := wd_scan_pairs(g,cache,repo,item.directory_id,ref,tip.sha,dest,tree)
 	if !ok do return row,diag
 	diag.ahead,diag.behind,diag.counts_known,diag.evidence=primary.ahead,primary.behind,true,primary.match
-	wt := repo.trees[ref]
 	dirty, clean_known := wd_git_dirty(g,wt.path)
 	diag.dirty,diag.dirty_known=dirty,clean_known && wt.path!=""
 	if !clean_known do return row,diag

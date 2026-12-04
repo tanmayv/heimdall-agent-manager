@@ -437,6 +437,7 @@ wd_refresh_source :: proc(e: ^WD_Engine, d: ^WD_Directory, now, utc_ms: i64) -> 
 
 wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 	push_sequence := sync.atomic_load(&bridge_wd_push_sequence)
+	refresh := bridge_wd_take_actions()
 	// Register all new worktrees before the first one can fetch. The shared
 	// fetch can then include every linked directory's inventory in one batch.
 	for _, d in e.dirs {
@@ -446,6 +447,12 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 	}
 	for _, d in e.dirs {
 		if push_sequence!=e.push_sequence do wd_changed(&d.debounce,now)
+		if fetch, requested := refresh[d.path]; requested {
+			wd_changed(&d.debounce,now)
+			// A confirmed push can make the last verified origin snapshot stale.
+			// Use the shared clone fetch slot, not a second fetch per worktree.
+			if fetch && d.fetch!=nil do d.fetch.next=0
+		}
 		changed, rebuild := wd_watch_poll(&d.watch)
 		if changed do wd_changed(&d.debounce,now)
 		d.rebuild_watch=d.rebuild_watch || rebuild

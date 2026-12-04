@@ -9,7 +9,7 @@ import { decryptChainRecord, decryptChainList, decryptChainMembers } from '../..
 import { decryptTaskRecord, decryptTaskList, decryptTaskComments } from '../../utils/vaultTasks';
 import { taskCreateBridgeFields, taskPatchBridgeFields } from '../../utils/taskBridgePin';
 import { publishErrorMessage } from '../../utils/taskBrief';
-import { deliveryDetailsPath, deliveryPagePath, type DeliveryDetails, type DeliveryDetailsRequest, type ChainDelivery, type DeliveryOverview, type DeliveryRollup, type TaskDelivery } from '../workDelivery';
+import { deliveryDetailsPath, deliveryPagePath, type DeliveryDetails, type DeliveryDetailsRequest, type TicketActionInput, type TicketActionResult, type ChainDelivery, type DeliveryOverview, type DeliveryRollup, type TaskDelivery } from '../workDelivery';
 import { taskCancelBody } from '../taskCancel';
 import type { TaskBriefWire, TaskLeaseWire, TaskListSummaryWire, TaskWire } from '../taskWire';
 
@@ -800,6 +800,21 @@ export const tasksApi = heimdallApi.injectEndpoints({
           return { error: { status: 'CUSTOM_ERROR', error: 'Could not load ticket delivery' } };
         }
       },
+    }),
+    ticketOwnerAction: build.mutation<TicketActionResult, { chainId: string; taskId: string; input: TicketActionInput }>({
+      queryFn: async ({ taskId, input }, { signal }) => {
+        try {
+          const data = unwrapData(await cookieJsonFetch(`/tasks/${encodeURIComponent(taskId)}/owner-action`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input), signal,
+          }));
+          if (typeof data?.ok !== 'boolean') throw new Error('Invalid ticket action response');
+          return { data };
+        } catch (error: unknown) {
+          return { error: { status: 'CUSTOM_ERROR', error: error instanceof Error ? error.message : 'Could not run ticket action' } };
+        }
+      },
+      invalidatesTags: (_result, error, { chainId, taskId, input }) => !input.preview && !error
+        && (input.action === 'send_for_review' || input.action === 'complete') ? preciseTaskTags(taskId, chainId, true) : [],
     }),
     fetchTaskSummaries: build.query<{ tasks: TaskWire[] }, { chainId: string }>({
       queryFn: async ({ chainId }, api) => {
@@ -1852,6 +1867,7 @@ export const {
   useFetchChainDeliveryQuery,
   useLazyFetchChainDeliveryQuery,
   useFetchTaskDeliveryQuery,
+  useTicketOwnerActionMutation,
   useFetchDeliveryDetailsQuery,
   useLazyFetchTaskDeliveryQuery,
   useFetchTaskSummariesQuery,

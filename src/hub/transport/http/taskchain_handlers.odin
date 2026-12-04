@@ -23,6 +23,8 @@ import "core:encoding/json"
 import jsonx "odin_test:lib/jsonx"
 
 Taskchain_Handlers :: struct {
+	bridge_runtime_registry: ^project_service.Bridge_Runtime_Registry,
+	ticket_git_relay: Ticket_Git_Relay,
 	work_delivery: ^work_delivery.Service,
 	chain_chat_origin: string, // validated configured UI origin; empty means no absolute link
 	auth: ^auth_service.Auth_Service,

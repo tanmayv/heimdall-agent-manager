@@ -106,3 +106,21 @@ export function deliveryDetailsPath({ chainId, directoryId, taskId }: DeliveryDe
   const query = taskId ? `task_id=${encodeURIComponent(taskId)}` : 'orphans=1';
   return `/task-chains/${encodeURIComponent(chainId)}/directories/${encodeURIComponent(directoryId)}/vcs/delivery-details?${query}`;
 }
+
+export type TicketAction = 'send_for_review' | 'complete' | 'commit' | 'push' | 'merge';
+export interface TicketActionInput {
+  action: TicketAction;
+  request_id?: string;
+  preview?: boolean;
+  bridge?: string;
+  branch?: string;
+  target?: string;
+  message?: string;
+}
+export interface TicketActionResult {
+  ok: boolean;
+  code: string;
+  bridge: string;
+  branch: string;
+  target: string;
+}

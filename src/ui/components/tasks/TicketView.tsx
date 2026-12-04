@@ -1,4 +1,5 @@
 import { TicketDeliverySection } from '../workDelivery/DeliveryViews';
+import { TicketWorkflowActions } from '../workDelivery/TicketActions';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Alert, Badge, Button, EmptyState, Icon, IconButton, Menu, StatusPill, Text } from '@ui';
@@ -337,9 +338,12 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
 
   const header = (
     <div className="flex flex-col gap-3" data-debug-id="ticket-view-header">
-      <Text as="h2" role="heading" className="break-words font-[family-name:var(--font-display)] text-primary" data-debug-id="ticket-view-title">
-        <VaultText value={task.title} fallback="Untitled ticket" />
-      </Text>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <Text as="h2" role="heading" className="break-words font-[family-name:var(--font-display)] text-primary" data-debug-id="ticket-view-title">
+          <VaultText value={task.title} fallback="Untitled ticket" />
+        </Text>
+        <TicketWorkflowActions key={taskId} chainId={chainId} taskId={taskId} state={state} />
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <Menu
           label="Change state"
@@ -522,7 +526,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
         <div className={`mx-auto flex w-full flex-col gap-5 p-4 sm:p-5 ${wide ? 'max-w-6xl' : ''}`}>
           {masked && <VaultLockedBanner debugId="ticket-view-vault-locked" editing />}
           {header}
-          <TicketDeliverySection key={`delivery-${taskId}`} chainId={chainId} taskId={taskId} bucket={task.delivery_bucket}
+          <TicketDeliverySection key={`delivery-${taskId}`} chainId={chainId} taskId={taskId} bucket={task.delivery_bucket} title={task.title}
             onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />
           {!isFinishedTask(task) && !recoveryTaskId(task) && <TicketPlacement key={taskId} chainId={chainId} taskId={taskId} />}
           {wide ? (
