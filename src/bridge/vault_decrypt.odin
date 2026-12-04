@@ -76,26 +76,29 @@ bridge_decrypt_embedded_vault_tokens :: proc(text: string, allocator := context.
 // / Keychain / Credential Manager / Termux sealed file and RAM; other bridges' keys
 // are untouched (REQ-T5-3). The identity key stays: a locked bridge is still the
 // same, enrolled bridge and keeps reporting "locked".
-bridge_vault_lock :: proc() {
+bridge_vault_lock :: proc(purge_cache: proc(dir: string) -> bool = nil) -> bool {
 	bridge_embedding_begin_vault_lock(&bridge_embedding_vault_gate)
 	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 	bridge_task_chain_search_set_vault_locked(true)
 	bridge_forget_captured_env_keyring()
 	keystore_lock_and_purge(bridge_config.daemon_id)
+	return purge_cache == nil || purge_cache(bridge_recall_cache_dir(bridge_config.daemon_id))
 }
 
 // Purges the keyring like a lock and deletes the identity key, so a human must
 // approve a new enrollment before this bridge is trusted with a keyring again
 // (purge-on-revoke). Bridge-local only (agent vault.reset op); the hub never
 // triggers it. Under Termux it also deletes this bridge's Android Keystore key.
-bridge_vault_reset :: proc() {
-	bridge_vault_lock()
+bridge_vault_reset :: proc(purge_cache := bridge_vault_purge_dir) -> bool {
+	cache_purged := bridge_vault_lock(purge_cache)
+	// An I/O failure must not prevent revoking the bridge's keys.
 	_ = keystore_delete_identity_key(bridge_config.daemon_id)
 	_ = keystore_identity_backup_drop(bridge_config.daemon_id)
 	bridge_unseal_forget_identity()
 	when ODIN_OS == .Linux {
 		if keystore_android_selected() do _ = keystore_android_delete_keystore_key(bridge_config.daemon_id)
 	}
+	return cache_purged
 }
 
 // Explicitly wipe unsealed vault key material on bridge shutdown

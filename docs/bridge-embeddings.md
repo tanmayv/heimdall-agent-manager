@@ -66,5 +66,16 @@ digest to identify the model. The helper receives text and returns vectors on
 anonymous pipes, never in process arguments or files. It disables core dumps
 before reading text and exits after a single query or bounded document batch.
 Vault lock excludes in-flight inference before key purge, invalidates requests
-admitted before the lock and clears the lexical and vector index. Vectors in
-the retrieval engine are in RAM. See [Bridge-local recall](recall.md).
+admitted before the lock and clears the lexical and vector index. The live retrieval vectors are in RAM.
+
+Document vectors can be reused when the Bridge rebuilds the index after a
+restart or unlock. The Bridge saves only authenticated vault ciphertext in the
+same local vault scope as the enrolled Bridge identity. An epoch-keyed digest of
+the model fingerprint and exact inference input indexes each entry, so neither
+document text nor unsealed vectors are written to disk. Warm batches can load
+without starting the worker. Corrupt or missing entries are ordinary cache misses.
+
+Lock and shutdown wipe the live index but preserve the sealed cache. Changing or
+disabling the model invalidates the previous cache, while vault reset, retirement,
+and prune remove it with the Bridge vault state. Queries are not cached. See
+[Bridge-local recall](recall.md).

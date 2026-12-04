@@ -59,8 +59,17 @@ bridge_prune_list_scope_dirs :: proc(allocator := context.allocator) -> []string
 	return names[:]
 }
 
+bridge_vault_purge_dir :: proc(dir: string) -> bool {
+	if dir == "" do return true
+	info, err := os.lstat(dir, context.temp_allocator)
+	if err == .Not_Exist do return true
+	if err != nil do return false
+	if info.type != .Directory do return os.remove(dir) == nil
+	return os.remove_all(dir) == nil
+}
+
 // bridge_prune_remove deletes bridge_id's vault state under the hub currently bound.
-bridge_prune_remove :: proc(bridge_id: string) -> bool {
+bridge_prune_remove :: proc(bridge_id: string, purge_scope := bridge_vault_purge_dir) -> bool {
 	scope, scoped := keystore_scope_name(bridge_id)
 	if !scoped do return false
 	keystore_lock_and_purge(bridge_id)
@@ -69,11 +78,15 @@ bridge_prune_remove :: proc(bridge_id: string) -> bool {
 	when ODIN_OS == .Linux {
 		if keystore_android_selected() do _ = keystore_android_delete_keystore_key(bridge_id)
 	}
-	if dir, dir_ok := bridge_vault_bridge_dir(scope, context.temp_allocator); dir_ok && os.exists(dir) {
-		_ = os.remove_all(dir)
+	dir, dir_ok := bridge_vault_bridge_dir(scope, context.temp_allocator)
+	scope_purged := dir_ok && purge_scope(dir)
+	if !ok || !scope_purged {
+		fmt.eprintfln("could not remove all vault state of %s (scope %s). After fixing local storage access, retry with --remove-scope %s --hub %q.",
+			bridge_id, scope, bridge_id, bridge_keystore_hub())
+		return false
 	}
 	fmt.printfln("removed vault state of %s for hub %s (scope %s)", bridge_id, bridge_keystore_hub(), scope)
-	return ok
+	return true
 }
 
 bridge_vault_prune_command :: proc(args: []string) -> bool {

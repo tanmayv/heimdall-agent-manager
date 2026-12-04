@@ -750,8 +750,11 @@ bridge_agent_json_array_objects :: proc(array: string) -> []string {
 // be enrolled (approved by a human) again before it is trusted with a keyring. The
 // hub learns the new state from the next heartbeat; it has no command that reaches
 // this path.
-bridge_vault_reset_response :: proc(request_id: string) -> string {
-	bridge_vault_reset()
+bridge_vault_reset_response :: proc(request_id: string, purge_cache := bridge_vault_purge_dir) -> string {
+	if !bridge_vault_reset(purge_cache) {
+		return bridge_local_response_error(request_id, "cache_cleanup_failed",
+			"vault reset could not remove the sealed recall cache. Retry after fixing local storage access.")
+	}
 	data, _ := vault.wire_encode(Bridge_Agent_Vault_Op_Result{ok = true, status = bridge_vault_status_string()}, context.temp_allocator)
 	return bridge_local_response_data(request_id, data)
 }
