@@ -7,7 +7,7 @@ description: How to search the Bridge and Hub for text matches and non-matches â
 
 In agent mode, `ham-ctl search` calls `agent.search` through the local Bridge. Use it
 for a paged, exact-first list of chains, tasks, comments and memories. Task results
-also include handoffs, decisions and dead ends. Default, `all`, and mixed scopes
+also include handoffs, decisions, dead ends and task-history hiccups. Default, `all`, and mixed scopes
 stay on the Bridge. A mixed request does not search its Hub-only scopes.
 
 An **explicitly Hub-only** scope (conversations, messages, agents, agent instances,
@@ -18,7 +18,22 @@ Hub API and a user token, not the Bridge-local index.
 Use `ham-ctl recall "query" --token-budget 1800` for a Bridge-local bundle
 with source IDs and warnings, instead of search pages. The Bridge uses hybrid
 ranking when embeddings are available and lexical ranking otherwise. Neither a
-recall query nor its excerpts go to the Hub.
+recall query nor its excerpts go to the Hub. An explicit Hub-only recall is
+rejected. Treat warnings such as `index_warming`, `index_stale`,
+`semantic_unavailable` and `token_budget_reached` as limits on what the bundle
+can prove. A locked vault has no decrypted index to query.
+
+```sh
+ham-ctl recall "Why did the previous deployment retry fail?" --scope task --near-project-id proj_123 --limit 5 --token-budget 1800
+```
+
+Use the item's `source.id` as a citation or exact lookup. Use the plural
+`--project-ids`, `--chain-ids` and `--task-ids` flags for hard filters, and
+the singular `--near-*-id` flags for rank boosts. For durable knowledge, recall
+active memories with `--scope memory`; read named knowledge topics separately
+with `ham-ctl topic list` and `ham-ctl topic show <topic-id>`. Check
+`memory-management-workflow` before proposing a replacement or choosing a
+project/global audience and optional role.
 
 **Owner isolation and skills.** Every result is scoped to the caller's owner; you cannot reach another owner's data by naming its ids. **Skills are global** (owner-independent) and have no task/chain/project/conversation parent, so typed parent-id filters do NOT apply to them: a positive parent-id filter excludes skills, while a query with only negation filters still returns them.
 
@@ -26,7 +41,7 @@ recall query nor its excerpts go to the Hub.
 | CLI | RPC | Meaning |
 |---|---|---|
 | `<query>` | `query` | text to match |
-| `--scope csv` | `scopes` (CSV or array) | available scopes (agent default: local only): `conversation,message,agent,agent_instance,task-chain,task,comment,project,artifact,memory,skill` |
+| `--scope csv` | `scopes` (CSV or array) | examples of scopes (agent default: local only): `conversation,message,agent,agent_instance,task-chain,task,comment,project,artifact,memory,skill` |
 | `--task-ids` `--chain-ids` `--project-ids` `--conversation-ids` | `task_ids` `chain_ids` `project_ids` `conversation_ids` | KEEP only rows under the named parent, owner-AND-ed (CSV; RPC accepts a JSON string array or a CSV string) |
 | `--not-in-task-ids` `--not-in-chain-ids` `--not-in-project-ids` `--not-in-conversation-ids` | `not_in_task_ids` `not_in_chain_ids` `not_in_project_ids` `not_in_conversation_ids` | DROP rows under the named parent (also owner-AND-ed) |
 | `--exclude text` | `exclude` | drop hits whose matched text contains this substring |
