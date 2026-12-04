@@ -559,7 +559,12 @@ lease_list :: proc(impl: ^Taskchain_Repo_SQLite, query: string, key: string, wha
 	defer sqlite3_finalize(stmt)
 	if key != "" do bind_text(stmt, 1, key)
 	out := make([dynamic]domain.Task_Lease)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, lease_from_stmt(stmt))
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return out[:], domain.domain_error(.Internal_Error, strings.concatenate({"failed to read ", what}, context.temp_allocator))
+		append(&out, lease_from_stmt(stmt))
+	}
 	return out[:], domain.Domain_Error{}
 }
 

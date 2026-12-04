@@ -285,7 +285,10 @@ task_list_for_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, 
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(chain_id)); bind_text(stmt, 2, string(owner_user_id))
 	out := make([dynamic]domain.Task)
-	for sqlite3_step(stmt) == SQLITE_ROW {
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return out[:], domain.domain_error(.Internal_Error, "failed to read task list")
 		task := task_from_stmt(stmt)
 		// task_from_stmt consumes the shared task fields (columns 0–25).
 		if !placement_only && column_text_unowned(stmt, 26) != "" {
@@ -579,7 +582,12 @@ taskchain_list_directories_by_chain_sqlite :: proc(ctx: rawptr, chain_id: domain
 	bind_text(stmt, 1, string(chain_id))
 	bind_text(stmt, 2, string(owner_user_id))
 	out := make([dynamic]domain.Task_Chain_Directory)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, directory_from_stmt(stmt))
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return out[:], domain.domain_error(.Internal_Error, "failed to read directory list")
+		append(&out, directory_from_stmt(stmt))
+	}
 	return out[:], domain.Domain_Error{}
 }
 

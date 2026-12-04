@@ -231,3 +231,54 @@ test_auto_archive_transition_rolls_back_without_durable_report_record :: proc(t:
 	_, retry, retry_err := chain_archive_sweep(&f.service,"")
 	testing.expect(t,retry_err.code==.None && len(retry)==1,retry_err.message)
 }
+
+
+@(test)
+test_auto_archive_fails_closed_on_sqlite_step_errors :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Archive_Test
+	if !archive_test_open(t,&f) do return
+	defer sqlite.close(&f.conn)
+	f.now = "2026-03-20T10:00:00Z"
+	repo := f.service.repo
+	cases := [?]struct {
+		id, state, reason, source, fault_field: string,
+		seed: string,
+	}{
+		{"chain_fault_tasks","ready","tasks_not_done_or_excluded","tasks","title",""},
+		{"chain_fault_lease","done","leases_remaining","task_leases","attempt_no",
+		 `INSERT INTO task_leases(lease_id,task_id,chain_id,owner_user_id,attempt_no,holder_instance_id,kind,granted_at,expires_at,hard_deadline_at,delivery,phase)
+		   VALUES('lease_fault','task_chain_fault_lease','chain_fault_lease','archive_owner',1,'fault_holder','review','','','','wake','waiting');`},
+		{"chain_fault_dirs","done","merges_unresolved","task_chain_directories","path",
+		 `INSERT INTO task_chain_directories(directory_id,chain_id,owner_user_id,path,vcs_kind,created_at,updated_at)
+		   VALUES('dir_fault','chain_fault_dirs','archive_owner','/fixture/git','git','2026-03-01T10:00:00Z','2026-03-01T10:00:00Z');
+		   INSERT INTO task_events(task_id,chain_id,owner_user_id,ts_ms,kind)
+		   VALUES('task_chain_fault_dirs','chain_fault_dirs','archive_owner',0,'lease_granted'),
+		         ('task_chain_fault_dirs','chain_fault_dirs','archive_owner',1772359200000,'submitted');`},
+	}
+	for c in cases {
+		if !archive_test_chain(t,&f,c.id,c.state) do return
+		id, _ := archive_test_digest(t,&f,c.id,ack=true)
+		if id==0 || c.seed!="" && !archive_test_sql(t,&f,c.seed) do return
+		archive_test_expect(t,&f,c.id,c.reason)
+
+		// A TEMP view shadows the production SELECT's table on this private
+		// connection only. The same statement prepares, then fails at step
+		// when projecting a real blocker row. No persisted schema is changed
+		// and the SQLite transaction is still able to commit writes.
+		if !archive_test_sql(t,&f,fmt.tprintf(`CREATE TEMP VIEW %s AS
+		  SELECT CASE WHEN chain_id='%s' THEN abs(-9223372036854775808) ELSE underlying.%s END AS %s,
+		  underlying.* FROM main.%s underlying;`,c.source,c.id,c.fault_field,c.fault_field,c.source)) { return }
+		_, read_err := chain_archive_check(&f.service,ARCHIVE_TEST_AUTH,c.id)
+		testing.expectf(t,read_err.code==.Internal_Error,"expected %s to propagate a sqlite step error, got %v",c.source,read_err.code)
+		_, archived, sweep_err := chain_archive_sweep(&f.service,"")
+		testing.expectf(t,sweep_err.code==.Internal_Error && len(archived)==0,"%s fault must not become a successful archive",c.source)
+		chain, found, chain_err := iface.taskchain_get_chain(repo,domain.Task_Chain_ID(c.id))
+		testing.expect(t,found && chain_err.code==.None && chain.status==.Completed,c.id)
+		facts, facts_err := repo.chain_archive_facts(repo.ctx,ARCHIVE_TEST_OWNER,c.id)
+		testing.expect(t,facts_err.code==.None && facts.auto_archived_at=="",c.id)
+
+		if !archive_test_sql(t,&f,fmt.tprintf("DROP VIEW temp.%s;",c.source)) do return
+		archive_test_expect(t,&f,c.id,c.reason)
+	}
+}
