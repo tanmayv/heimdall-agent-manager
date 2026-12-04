@@ -36,4 +36,8 @@ and Chromium available. Set PLAYWRIGHT_MODULE or CHROMIUM_EXECUTABLE if using
 an existing installation outside the repo. The test uses a production Vite
 build, blocks external requests, and measures warmed verification separately
 from model initialization. It checks score ordering and PCM16/Float32 parity
-without imposing a machine-dependent timing assertion.
+without imposing a machine-dependent timing assertion. It also runs both
+fixture voices through the real browser capture, VAD, and CallManager for each
+codec, substituting a fixture stream for the mic and recording the relay wire.
+The report separates PCM hold from worker time and compares post-VAD upload
+completion to the lock-off baseline.
