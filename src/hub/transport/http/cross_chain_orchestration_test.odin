@@ -83,7 +83,7 @@ test_cross_chain_http_graph_dependency_scope_and_completion :: proc(t: ^testing.
 	// Completion requires an explicit id and rejects unfinished included work.
 	xc_expect(t,agent_action_work_handler(&f.ah,xc_agent(c,"/api/v1/agent-actions/work/complete",`{"summary":"done"}`)),400)
 	chain,_,_:=iface.taskchain_get_chain(&f.tc_repo,f.chain_id)
-	incomplete:=fmt.tprintf(`{{"expected_work_revision":%d,"summary":"done"}}`,chain.work_revision)
+	incomplete:=fmt.tprintf(`{{"expected_work_revision":%d,"summary":"%s"}}`,chain.work_revision,mq_http_seal("done"))
 	xc_expect(t,mixed_work_handler(&f.th,xc_native(c,"POST",strings.concatenate({base,"/work/complete"},context.temp_allocator),incomplete)),409)
 	for id in ([]string{"xc_a","xc_b"}) {
 		task,_,_:=iface.taskchain_get_task(&f.tc_repo,domain.Task_ID(id))
@@ -92,13 +92,20 @@ test_cross_chain_http_graph_dependency_scope_and_completion :: proc(t: ^testing.
 		testing.expect(t,ok,err.message)
 	}
 	chain,_,_=iface.taskchain_get_chain(&f.tc_repo,f.chain_id)
-	complete:=fmt.tprintf(`{{"chain_id":"%s","expected_work_revision":%d,"summary":"Both tickets accepted"}}`,f.chain_id,chain.work_revision)
+	clear := fmt.tprintf(`{{"chain_id":"%s","expected_work_revision":%d,"summary":"Both tickets accepted"}}`,f.chain_id,chain.work_revision)
+	xc_expect(t,agent_action_work_handler(&f.ah,xc_agent(c,"/api/v1/agent-actions/work/complete",clear)),400)
+	sealed := mq_http_seal("Both tickets accepted")
+	complete:=fmt.tprintf(`{{"chain_id":"%s","expected_work_revision":%d,"summary":"%s"}}`,f.chain_id,chain.work_revision,sealed)
 	xc_expect(t,agent_action_work_handler(&f.ah,xc_agent(c,"/api/v1/agent-actions/work/complete",complete)),200)
 	done,_,_:=iface.taskchain_get_chain(&f.tc_repo,f.chain_id)
 	testing.expect_value(t,done.status,domain.Task_Chain_Status.Completed)
+	testing.expect_value(t,done.completion_summary,sealed)
+	completions, outcome_err := f.tc_repo.recall_completion_pending(f.tc_repo.ctx,f.owner,"bridge",0)
+	if !testing.expect(t,outcome_err.code==.None && len(completions)==1,outcome_err.message) do return
+	testing.expect_value(t,completions[0].outcome,sealed)
 	xc_expect(t,patch_task_chain_handler(&f.th,xc_native(c,"PATCH",base,`{"status":"active"}`)),200)
 	reopened,_,_:=iface.taskchain_get_chain(&f.tc_repo,f.chain_id)
-	native_complete:=fmt.tprintf(`{{"expected_work_revision":%d,"summary":"Native acceptance after explicit reopen"}}`,reopened.work_revision)
+	native_complete:=fmt.tprintf(`{{"expected_work_revision":%d,"summary":"%s"}}`,reopened.work_revision,mq_http_seal("Native acceptance after explicit reopen"))
 	xc_expect(t,mixed_work_handler(&f.th,xc_native(c,"POST",strings.concatenate({base,"/work/complete"},context.temp_allocator),native_complete)),200)
 	// Cross-owner targets fail on both independent transport gates without changes.
 	foreign_chain:=done;foreign_chain.chain_id="xc_foreign";foreign_chain.owner_user_id="foreign_chain";foreign_chain.status=.Active

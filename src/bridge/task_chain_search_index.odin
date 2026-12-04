@@ -66,7 +66,7 @@ Task_Chain_Search_Document :: struct {
 	project_ids_json: string,
 	chain_id: string,
 	project_id: string,
-	status: string,
+	status, chain_status: string,
 	source_revision: i64,
 	event_id, related_event_id, scope_decision_id: i64,
 	updated_at: string,
@@ -138,6 +138,7 @@ CREATE TABLE task_chain_search_docs (
   project_ids_json TEXT NOT NULL,
   project_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
+  chain_status TEXT NOT NULL,
   source_revision INTEGER NOT NULL,
   event_id INTEGER NOT NULL,
   related_event_id INTEGER NOT NULL,
@@ -245,12 +246,12 @@ task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document
 	}
 	query: cstring = `INSERT INTO task_chain_search_docs
     (kind, id, attempt_no, part, owner_user_id, chain_id, task_id, agent_id, agent_ids_json, created_at,
-     project_ids_json, project_id, status, source_revision, updated_at, title, description, event_id, related_event_id, scope_decision_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     project_ids_json, project_id, status, source_revision, updated_at, title, description, event_id, related_event_id, scope_decision_id, chain_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(kind, id, attempt_no, part) DO UPDATE SET
       owner_user_id=excluded.owner_user_id, chain_id=excluded.chain_id, task_id=excluded.task_id,
       agent_id=excluded.agent_id, agent_ids_json=excluded.agent_ids_json, created_at=excluded.created_at, project_ids_json=excluded.project_ids_json,
-      project_id=excluded.project_id, status=excluded.status, source_revision=excluded.source_revision,
+      project_id=excluded.project_id, status=excluded.status, chain_status=excluded.chain_status, source_revision=excluded.source_revision,
       updated_at=excluded.updated_at, title=excluded.title, description=excluded.description,
       event_id=excluded.event_id, related_event_id=excluded.related_event_id, scope_decision_id=excluded.scope_decision_id
     WHERE excluded.source_revision >= task_chain_search_docs.source_revision;`
@@ -276,7 +277,8 @@ task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document
 	   !task_chain_search_bind_text(stmt, 17, document.description) ||
 	   sqlite3_bind_int64(stmt, 18, document.event_id) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   sqlite3_bind_int64(stmt, 19, document.related_event_id) != TASK_CHAIN_SEARCH_SQLITE_OK ||
-	   sqlite3_bind_int64(stmt, 20, document.scope_decision_id) != TASK_CHAIN_SEARCH_SQLITE_OK {
+	   sqlite3_bind_int64(stmt, 20, document.scope_decision_id) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   !task_chain_search_bind_text(stmt, 21, document.chain_status) {
 		return false
 	}
 	return sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_DONE
@@ -409,8 +411,8 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END)
       AND (?14 = '' OR (`, RECALL_PUBLIC_ID_SQL, `) = ?14)
       AND (?15 = 0 OR d.kind = 'task-chain')
-      AND (?16 != 0 OR COALESCE(chain.status, '') <> 'archived')
-      AND NOT (d.kind = 'task' AND d.title = '' AND d.description = '' AND COALESCE(chain.status, '') IN ('completed','archived'))
+      AND (?16 != 0 OR (d.chain_status <> 'archived' AND COALESCE(chain.status, '') <> 'archived'))
+      AND NOT (d.kind = 'task' AND d.title = '' AND d.description = '' AND COALESCE(NULLIF(d.chain_status,''),chain.status,'') IN ('completed','archived'))
     ORDER BY `, inferred_order, `7 DESC, d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
     LIMIT ?12 OFFSET ?13;`}, context.temp_allocator), context.temp_allocator)
 	stmt: Task_Chain_Search_Stmt

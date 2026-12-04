@@ -85,7 +85,7 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 		kind = doc.kind, id = doc.id, attempt_no = doc.attempt_no,
 		owner_user_id = doc.owner_user_id, chain_id = doc.chain_id, task_id = doc.task_id,
 		project_id = doc.project_id, project_ids_json = string(projects), agent_id = doc.agent_id, agent_ids_json = string(agents),
-		created_at = doc.created_at, updated_at = doc.updated_at, status = doc.state,
+		created_at = doc.created_at, updated_at = doc.updated_at, status = doc.state, chain_status = doc.chain_state,
 		source_revision = doc.revision, title = doc.title,
 	}
 	switch doc.kind {

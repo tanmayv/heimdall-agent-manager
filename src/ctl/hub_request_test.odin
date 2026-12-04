@@ -218,3 +218,19 @@ test_agent_transport_relays_structured_request :: proc(t: ^testing.T) {
 	fetch := fake_bridge_request(fb, 1)
 	testing.expectf(t, strings.contains(fetch, `"http_method":"GET"`) && strings.contains(fetch, `"path":"/api/v1/task-chains/ch_1/tasks/t_1/fetch?ref=src%2Fa`) && strings.contains(fetch, `"body":""`), "fetch: %s", fetch)
 }
+
+@(test)
+test_user_completion_seals_the_native_request :: proc(t: ^testing.T) {
+	reply := `{"ok":true}`
+	fh := fake_hub_start(t,fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",len(reply),reply))
+	if fh==nil do return
+	defer fake_hub_stop(fh)
+	transport := ctl_user_transport(fmt.tprintf("http://127.0.0.1:%d",fh.port),"fake")
+	ctl_mixed_work_command(transport,"complete",{"--expected-work-revision","4","--summary","synthetic acceptance","--vault-keyring",tkr_b64(CTL_TEST_WRITE_KEY)},"chain_g")
+	sent := string(fh.request[:fh.req_len])
+	testing.expect(t,strings.has_prefix(sent,"POST /api/v1/task-chains/chain_g/work/complete "))
+	testing.expect(t,!strings.contains(sent,"synthetic acceptance"))
+	n := strings.index(sent,"\r\n\r\n")
+	if !testing.expect(t,n>=0) do return
+	testing.expect(t,strings.contains(unseal_out(sent[n+4:]),`"summary":"synthetic acceptance"`))
+}

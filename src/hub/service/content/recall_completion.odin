@@ -9,10 +9,10 @@ recall_completion_bridge_auth :: proc(auth: contracts.Auth_Context) -> bool {
 	return auth.kind == .Bridge_Token && auth.user_id != "" && auth.user_id != "system" && auth.bridge_id != ""
 }
 
-recall_completion_pending :: proc(s: ^Content_Service, auth: contracts.Auth_Context) -> ([]contracts.Recall_Completion_Source, domain.Domain_Error) {
+recall_completion_pending :: proc(s: ^Content_Service, auth: contracts.Auth_Context, after: i64 = 0) -> ([]contracts.Recall_Completion_Source, domain.Domain_Error) {
 	if !recall_completion_bridge_auth(auth) do return nil, domain.domain_error(.Forbidden, "bridge authentication is required")
 	if s.taskchains == nil || s.taskchains.recall_completion_pending == nil do return nil, domain.domain_error(.Internal_Error, "completion repository is not configured")
-	return s.taskchains.recall_completion_pending(s.taskchains.ctx, domain.User_ID(auth.user_id), auth.bridge_id)
+	return s.taskchains.recall_completion_pending(s.taskchains.ctx, domain.User_ID(auth.user_id), auth.bridge_id, after)
 }
 
 recall_completion_envelope :: proc(value: string, max_plain: int) -> bool {
@@ -44,9 +44,9 @@ recall_completion_save :: proc(s: ^Content_Service, auth: contracts.Auth_Context
 	owner := domain.User_ID(auth.user_id)
 	repo := &uow.repos.taskchains
 	if repo.recall_completion_insert == nil do return domain.domain_error(.Internal_Error, "completion repository is not configured")
-	inserted, chain, project, insert_err := repo.recall_completion_insert(repo.ctx, owner, input.completion_id, input.digest, input.memory_revision if len(input.proposals)>0 else -1)
+	inserted, chain, project, insert_err := repo.recall_completion_insert(repo.ctx, owner, input.completion_id, input.digest, input.memory_revision)
 	if insert_err.code != .None || !inserted do return insert_err
-	if len(input.proposals) > 0 && project != input.project_id {
+	if project != input.project_id {
 		return domain.domain_error(.Conflict, "chain project changed; refresh completion inputs")
 	}
 	if project != "" && project_owned(s, owner, domain.Project_ID(project)) {
@@ -69,4 +69,10 @@ recall_completion_save :: proc(s: ^Content_Service, auth: contracts.Auth_Context
 	_, commit_err := iface.unit_of_work_commit(&uow)
 	uow.ctx = nil
 	return commit_err
+}
+
+recall_completion_memory_page :: proc(s: ^Content_Service, auth: contracts.Auth_Context, id, revision: i64, after: string) -> (contracts.Recall_Completion_Memory_Page, domain.Domain_Error) {
+	if !recall_completion_bridge_auth(auth) do return {},domain.domain_error(.Forbidden,"bridge authentication is required")
+	if s.taskchains==nil || s.taskchains.recall_completion_memories==nil do return {},domain.domain_error(.Internal_Error,"completion repository is not configured")
+	return s.taskchains.recall_completion_memories(s.taskchains.ctx,domain.User_ID(auth.user_id),id,revision,after)
 }

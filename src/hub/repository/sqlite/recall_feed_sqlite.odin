@@ -33,7 +33,7 @@ SELECT p.revision, p.operation, p.kind, p.entity_id, p.attempt_no,
            WHERE w.owner_user_id=p.owner_user_id AND w.chain_id=chain.chain_id
              AND w.completed_at=chain.completed_at ORDER BY w.completion_id DESC LIMIT 1
          )
-       ))
+       )), chain.status
 FROM page p
 LEFT JOIN tasks t ON p.kind = 'task' AND t.task_id = p.entity_id AND t.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN task_attempt_facets h ON p.kind = 'handoff' AND h.kind = 'handoff' AND h.task_id = p.entity_id AND h.attempt_no = p.attempt_no AND h.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
@@ -119,6 +119,7 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 	doc.agent_id = clone(stmt, 17)
 	doc.state = clone(stmt, 18)
 	doc.created_at = clone(stmt, 19)
+	doc.chain_state = clone(stmt, 23)
 	doc.compacted = sqlite3_column_int64(stmt, 22) != 0
 	if doc.kind == "comment" && doc.compacted do return tombstone
 	switch doc.kind {

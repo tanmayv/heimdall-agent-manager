@@ -12,6 +12,7 @@ import iface "odin_test:hub/repository/iface"
 import repo_sqlite "odin_test:hub/repository/sqlite"
 import taskchain_service "odin_test:hub/service/taskchain"
 import hub_http "odin_test:hub/transport/http"
+import vault "odin_test:lib/vault"
 
 @(private = "file")
 open_sync_test_graph :: proc(t: ^testing.T, graph: ^app.App_Graph, tag: string) -> string {
@@ -260,7 +261,11 @@ test_chain_status_sync_publishes_websocket_resource_changed :: proc(t: ^testing.
 
     testing.expect_value(t, graph.event_bus.event_seq, seq_before)
     current, _, _ := iface.taskchain_get_chain(graph.taskchains.repo, chain_id)
-    accepted, complete, err := taskchain_service.complete_chain(&graph.taskchains, contracts.Auth_Context{kind = .Session, user_id = owner}, chain_id, current.work_revision, "All included work accepted")
+    key: [32]byte
+    kr, _ := vault.keyring_from_single_key(owner,{1,2,3,4,5,6,7,8},1,key[:])
+    defer vault.keyring_wipe(&kr)
+    summary, _ := vault.seal_string("All included work accepted",&kr,context.temp_allocator)
+    accepted, complete, err := taskchain_service.complete_chain(&graph.taskchains, contracts.Auth_Context{kind = .Session, user_id = owner}, chain_id, current.work_revision, summary)
     testing.expect(t, complete, err.message)
     testing.expect_value(t, accepted.status, domain.Task_Chain_Status.Completed)
     testing.expect(t, graph.event_bus.event_seq > seq_before, "explicit acceptance publishes a chain update")

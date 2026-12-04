@@ -6,6 +6,9 @@ CREATE INDEX IF NOT EXISTS idx_work_chain_completions_latest
 CREATE INDEX IF NOT EXISTS idx_recall_completion_memory_revision
   ON recall_search_changes(owner_user_id,revision) WHERE kind='memory';
 
+CREATE INDEX IF NOT EXISTS idx_recall_completion_memory_pages
+  ON memories(owner_user_id,memory_id) WHERE status IN ('active','pending');
+
 CREATE TABLE IF NOT EXISTS recall_chain_digests (
   completion_id INTEGER PRIMARY KEY REFERENCES work_chain_completions(completion_id),
   digest TEXT NOT NULL
@@ -46,6 +49,26 @@ BEGIN
     UNION ALL
     SELECT new.owner_user_id,'comment',comment_id,0,'upsert' FROM task_comments
      WHERE owner_user_id=new.owner_user_id AND chain_id=new.chain_id;
+END;
+
+-- Pending and active candidates participate in completion deduplication.
+-- Existing recall metadata triggers only cover a subset of scope changes.
+CREATE TRIGGER IF NOT EXISTS recall_completion_memory_scope_au
+AFTER UPDATE OF project_ids,agent_ids,template_ids,bridge_ids ON memories
+WHEN old.status IS new.status AND old.title IS new.title AND old.description IS new.description AND old.body IS new.body
+  AND (
+    (new.status='pending' AND (
+      old.project_ids IS NOT new.project_ids OR old.agent_ids IS NOT new.agent_ids
+      OR old.template_ids IS NOT new.template_ids OR old.bridge_ids IS NOT new.bridge_ids
+    ))
+    OR (new.status='active'
+      AND old.project_ids IS new.project_ids AND old.agent_ids IS new.agent_ids AND old.updated_at IS new.updated_at
+      AND (old.template_ids IS NOT new.template_ids OR old.bridge_ids IS NOT new.bridge_ids))
+  )
+BEGIN
+  INSERT INTO recall_search_changes(owner_user_id,kind,entity_id,attempt_no,operation)
+  VALUES(new.owner_user_id,'memory',new.memory_id,0,
+    CASE WHEN new.status='active' THEN 'upsert' ELSE 'delete' END);
 END;
 
 COMMIT;

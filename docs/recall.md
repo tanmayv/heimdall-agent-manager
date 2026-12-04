@@ -127,9 +127,10 @@ After completion, the unlocked Bridge builds a sealed digest from indexed
 evidence. The warm tier retains the digest, decisions, dead ends and hiccups.
 Individual comments and full handoffs are removed from the local index, not
 from the Hub. The digest cites recorded commits and includes key files when
-their Git objects are available on the Bridge. Legacy unsealed completion
-summaries are not sent through this pipeline. The digest uses sealed handoffs
-as outcome evidence when the completion summary is unavailable.
+their Git objects are available on the Bridge. The CLI seals completion
+summaries before either native or agent transport. Recall does not fetch legacy
+plaintext outcomes. It can use saved sealed handoffs as outcome evidence, even
+if the chain was archived before the Bridge fetched it.
 
 Archived chains are cold and excluded by default. Use
 `ham-ctl recall "checkpoint" --include-archived` to consult their compact
@@ -138,8 +139,9 @@ The synthetic compaction test reduced indexed prose from 7,469 to 473 UTF-8
 bytes (94%). This measures the retained text payload, not process RSS.
 
 The Bridge can propose up to four project-scoped memories from decisions and
-dead ends. It deduplicates them against the chain and recent memories in the
-same project and includes evidence links and, where relevant, a supersede hint.
+dead ends. Its paged equality check covers the chain and eligible active and
+pending memories in the same project. Proposed memories include evidence links
+and, where relevant, a supersede hint.
 Proposals stay pending until a user or curator approves them. Neither a
 completion retry nor an archive approves or recreates a proposal.
 

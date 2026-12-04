@@ -28,6 +28,7 @@ Recall_Feed_Document :: struct {
 	project_ids: []string `json:"project_ids,omitempty"`,
 	agent_id: string `json:"agent_id,omitempty"`,
 	agent_ids: []string `json:"agent_ids,omitempty"`,
+	chain_state: string `json:"chain_state,omitempty"`,
 	state: string `json:"state,omitempty"`,
 	created_at: string `json:"created_at,omitempty"`,
 	updated_at: string `json:"updated_at,omitempty"`,

@@ -29,6 +29,8 @@ test_bridge_local_rpc_rejects_plain_task_prose_before_transport :: proc(t: ^test
 	for c in ([]struct {method, params: string}{
 		{"agent.lease.submit", `{"summary":"private decision"}`},
 		{"agent.lease.handoff", `{"summary":"private decision"}`},
+		{"agent.work.complete", `{"chain_id":"chain_a","expected_work_revision":4,"summary":"private outcome"}`},
+		{"agent.rest.request", `{"http_method":"POST","path":"/api/v1/task-chains/chain_a/work/complete","body":{"summary":"private outcome"}}`},
 		{"agent.lease.switch", `{"task_id":"task_other","summary":"private decision"}`},
 		{"agent.lease.block", `{"summary":"private decision"}`},
 		{"agent.task.create", `{"title":"title","brief":{"goal":"private goal"}}`},

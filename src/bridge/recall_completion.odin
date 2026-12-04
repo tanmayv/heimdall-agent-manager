@@ -3,7 +3,9 @@ package main
 import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -78,7 +80,13 @@ recall_completion_words :: proc(text: string) -> map[string]bool {
 	return words
 }
 
-recall_completion_hint :: proc(candidates: []contracts.Recall_Completion_Memory, normalized: string, kr: ^vault.Vault_Keyring) -> (string,bool) {
+Recall_Completion_Hint :: struct {
+	id: string,
+	score: f64,
+	duplicate: bool,
+}
+
+recall_completion_hint :: proc(candidates: []contracts.Recall_Completion_Memory, normalized: string, kr: ^vault.Vault_Keyring) -> Recall_Completion_Hint {
 	terms := recall_completion_words(normalized)
 	hint := ""
 	best := 0.0
@@ -87,9 +95,9 @@ recall_completion_hint :: proc(candidates: []contracts.Recall_Completion_Memory,
 		if !ok do continue
 		defer recall_feed_destroy_plain(body)
 		if strings.contains(body,"vault:") do continue
-		other := recall_completion_compact_text(recall_completion_clip(body,1000))
+		other := recall_completion_compact_text(body)
 		defer if len(other)>0 do crypto.zero_explicit(raw_data(other),len(other))
-		if other == normalized do return "",true
+		if other == normalized do return {duplicate=true}
 		if !candidate.active do continue
 		words := recall_completion_words(other)
 		shared := 0
@@ -100,7 +108,7 @@ recall_completion_hint :: proc(candidates: []contracts.Recall_Completion_Memory,
 			hint,best = candidate.id,score
 		}
 	}
-	return hint,false
+	return {id=hint,score=best}
 }
 
 recall_completion_files :: proc(refs: []contracts.Recall_Completion_Commit, git := WD_Git{run=wd_git_exact_process}) -> []string {
@@ -128,6 +136,7 @@ recall_completion_files :: proc(refs: []contracts.Recall_Completion_Commit, git 
 
 recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 	source: contracts.Recall_Completion_Source, files: []string, kr: ^vault.Vault_Keyring,
+	matches: map[string]Recall_Completion_Hint = nil,
 ) -> (contracts.Recall_Completion_Write, bool) {
 	if owner == "" || index.db == nil || !index.recall_ready || source.recall_revision > index.recall_revision do return {},false
 	rows, ok := recall_completion_evidence(index,owner,source.chain_id)
@@ -152,6 +161,15 @@ recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 		strings.write_byte(&builder,'\n')
 		strings.write_string(&builder,recall_completion_clip(outcome,1200))
 	}
+	if outcome == "" {
+		for token in source.outcome_fallbacks[:min(len(source.outcome_fallbacks),2)] {
+			fallback, opened := bridge_decrypt_vault_token(token,kr)
+			defer recall_feed_destroy_plain(fallback)
+			if !opened || strings.contains(fallback,"vault:") do continue
+			strings.write_string(&builder,"\n- ")
+			strings.write_string(&builder,recall_completion_clip(fallback,600))
+		}
+	}
 	section := ""
 	proposals := make([dynamic]contracts.Recall_Completion_Proposal, context.temp_allocator)
 	seen := make(map[string]bool,context.temp_allocator)
@@ -164,7 +182,7 @@ recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 		case "hiccup": header = "Top hiccups"
 		case "handoff": header, cap = "Outcome evidence",300
 		}
-		if row.kind == "handoff" && outcome != "" do continue
+		if row.kind == "handoff" && (outcome != "" || len(source.outcome_fallbacks)>0) do continue
 		if section != header {
 			fmt.sbprintf(&builder,"\n\n%s",header)
 			section = header
@@ -180,14 +198,14 @@ recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 			continue
 		}
 		seen[key] = true
-		hint, duplicate := recall_completion_hint(source.memories,key,kr)
-		if duplicate do continue
+		hint := matches[row.id]
+		if hint.duplicate do continue
 		title, a := bridge_encrypt_vault_text(recall_completion_clip(row.text,120),kr,context.temp_allocator)
 		body, b := bridge_encrypt_vault_text(row.text,kr,context.temp_allocator)
 		citation := fmt.tprintf("[%s](/api/v1/task-chains/%s/tasks/%s/attempts/%d/facets/handoff)",row.id,source.chain_id,row.task_id,row.attempt)
 		evidence, c := bridge_encrypt_vault_text(citation,kr,context.temp_allocator)
 		if !(a && b && c) do return {},false
-		append(&proposals,contracts.Recall_Completion_Proposal{title,body,evidence,hint})
+		append(&proposals,contracts.Recall_Completion_Proposal{title,body,evidence,hint.id})
 	}
 	for name, i in files {
 		if i == 0 do strings.write_string(&builder,"\n\nKey files")
@@ -213,7 +231,12 @@ bridge_recall_completion_refresh :: proc(owner: string, kr: ^vault.Vault_Keyring
 	if credential == "" do return
 	headers := [?]httpc.Header{httpc.bearer(credential)}
 	path := []string{"api","v1","bridge","recall","completions"}
-	resp, err := bridge_http_request_retry({method=.GET,url=bridge_hub_url(),path=path,headers=headers[:]})
+	// Refreshes are serialized by the chain search worker. Rotate past unreadable
+	// completions, but revisit them on the next sweep or after a restart.
+	@(static) after_completion: i64
+	cursor_buf: [32]byte
+	resp, err := bridge_http_request_retry({method=.GET,url=bridge_hub_url(),path=path,headers=headers[:],
+		query={{"after_completion_id",strconv.write_int(cursor_buf[:],after_completion,10)}}})
 	defer httpc.response_destroy(&resp)
 	if err != .None || resp.status != 200 do return
 	scratch: virtual.Arena
@@ -224,17 +247,20 @@ bridge_recall_completion_refresh :: proc(owner: string, kr: ^vault.Vault_Keyring
 	if !found do return
 	page: struct{completions: []contracts.Recall_Completion_Source}
 	if json.unmarshal_string(data,&page,allocator=context.temp_allocator) != nil do return
+	after_completion = recall_completion_next_cursor(page.completions)
 	for source in page.completions[:min(len(page.completions),contracts.Recall_Completion_Batch)] {
 		state := &bridge_task_chain_search_state
 		gen, open := bridge_task_chain_search_admission()
 		if !open || gen != generation do return
+		matches, matched := bridge_recall_completion_matches(owner,source,kr,generation,headers[:],path)
+		if !matched do continue
 		files := recall_completion_files(source.commits)
 		defer for file in files do crypto.zero_explicit(raw_data(file),len(file))
 		sync.rw_mutex_shared_lock(&state.mutex)
 		input: contracts.Recall_Completion_Write
 		ok := false
 		if !state.vault_locked && state.vault_generation == generation {
-			input, ok = recall_completion_build(&state.index,owner,source,files,kr)
+			input, ok = recall_completion_build(&state.index,owner,source,files,kr,matches)
 		}
 		sync.rw_mutex_shared_unlock(&state.mutex)
 		if !ok do continue
@@ -244,4 +270,77 @@ bridge_recall_completion_refresh :: proc(owner: string, kr: ^vault.Vault_Keyring
 		httpc.response_destroy(&write)
 		if write_err != .None do return
 	}
+}
+
+recall_completion_next_cursor :: proc(rows: []contracts.Recall_Completion_Source) -> i64 {
+	return rows[contracts.Recall_Completion_Batch-1].completion_id if len(rows)>=contracts.Recall_Completion_Batch else 0
+}
+
+bridge_recall_completion_matches :: proc(owner: string, source: contracts.Recall_Completion_Source,
+	kr: ^vault.Vault_Keyring, generation: i64, headers: []httpc.Header, path: []string,
+) -> (map[string]Recall_Completion_Hint,bool) {
+	if source.project_id=="" do return nil,true
+	matches := make(map[string]Recall_Completion_Hint,context.temp_allocator)
+	after := ""
+	id_buf, rev_buf: [32]byte
+	id := strconv.write_int(id_buf[:],source.completion_id,10)
+	revision := strconv.write_int(rev_buf[:],source.memory_revision,10)
+	state := &bridge_task_chain_search_state
+	for {
+		gen, open := bridge_task_chain_search_admission()
+		if !open || gen!=generation do return nil,false
+		more := ""
+		{
+			scratch: virtual.Arena
+			if virtual.arena_init_growing(&scratch)!=nil do return nil,false
+			defer virtual.arena_destroy(&scratch)
+			persist := context.temp_allocator
+			context.temp_allocator=virtual.arena_allocator(&scratch)
+			defer context.temp_allocator=persist
+			resp, err := bridge_http_request_retry({method=.GET,url=bridge_hub_url(),path=path,headers=headers,
+				query={{"completion_id",id},{"memory_revision",revision},{"after_memory_id",after}}})
+			defer httpc.response_destroy(&resp)
+			if err!=.None || resp.status!=200 do return nil,false
+			raw, found := jsonx.extract_raw_object(httpc.text(resp),"data",true,context.temp_allocator)
+			page: contracts.Recall_Completion_Memory_Page
+			if !found || json.unmarshal_string(raw,&page,allocator=context.temp_allocator)!=nil do return nil,false
+
+			sync.rw_mutex_shared_lock(&state.mutex)
+			defer sync.rw_mutex_shared_unlock(&state.mutex)
+			if state.vault_locked || state.vault_generation!=generation || state.index.db==nil ||
+			   source.recall_revision>state.index.recall_revision { return nil,false }
+			if !recall_completion_update_matches(&state.index,owner,source.chain_id,page.memories,kr,&matches,persist) do return nil,false
+			more=strings.clone(page.next_after,persist)
+		}
+		if more=="" do return matches,true
+		if more<=after do return nil,false
+		after=more
+	}
+}
+
+recall_completion_update_matches :: proc(index: ^Task_Chain_Search_Index, owner, chain: string,
+	candidates: []contracts.Recall_Completion_Memory, kr: ^vault.Vault_Keyring,
+	matches: ^map[string]Recall_Completion_Hint, persist: mem.Allocator,
+) -> bool {
+	rows, ok := recall_completion_evidence(index,owner,chain)
+	defer for row in rows {
+		if len(row.text)>0 do crypto.zero_explicit(raw_data(row.text),len(row.text))
+	}
+	if !ok do return false
+	for row in rows {
+		if row.kind!="decision" && row.kind!="dead_end" do continue
+		prior := matches^[row.id]
+		if prior.duplicate do continue
+		term := recall_completion_compact_text(row.text)
+		defer if len(term)>0 do crypto.zero_explicit(raw_data(term),len(term))
+		candidate := recall_completion_hint(candidates,term,kr)
+		if candidate.duplicate || candidate.score>prior.score ||
+		   (candidate.score>0 && candidate.score==prior.score && candidate.id<prior.id) {
+			// Do not retain key or hint slices from the page's scratch arena.
+			key := strings.clone(row.id,persist)
+			candidate.id=strings.clone(candidate.id,persist)
+			matches^[key]=candidate
+		}
+	}
+	return true
 }

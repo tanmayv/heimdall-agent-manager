@@ -25,7 +25,6 @@ test_recall_completion_proposes_once_pending_and_project_scoped :: proc(t: ^test
 	if !testing.expect(t,created,project_err.message) do return
 	for query in ([]string{
 		fmt.tprintf(`INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at) VALUES('chain_compact','%s','chain','1','1');`,PH_OWNER),
-		`UPDATE task_chains SET work_project_id='proj_compact' WHERE chain_id='chain_compact';`,
 		fmt.tprintf(`UPDATE task_chains SET status='completed',completed_at='2',completion_summary='%s' WHERE chain_id='chain_compact';`,kt_key("sealed outcome")),
 	}) {
 		if !testing.expect(t,sqlite.exec(&h.conn,query),query) do return
@@ -34,13 +33,32 @@ test_recall_completion_proposes_once_pending_and_project_scoped :: proc(t: ^test
 	other_owner := contracts.Auth_Context{kind=.Bridge_Token,user_id="usr_foreign",bridge_id="brg_foreign"}
 	items, get_err := content.recall_completion_pending(&h.content_svc,auth)
 	if !testing.expect(t,get_err.code==.None && len(items)==1,get_err.message) do return
-	testing.expect_value(t,items[0].project_id,"proj_compact")
+	testing.expect_value(t,items[0].project_id,"")
+	stale_project := contracts.Recall_Completion_Write{
+		completion_id=items[0].completion_id,memory_revision=items[0].memory_revision,digest=kt_key("draft digest"),
+	}
+	if !testing.expect(t,sqlite.exec(&h.conn,`UPDATE task_chains SET work_project_id='proj_compact' WHERE chain_id='chain_compact';`)) do return
+	testing.expect_value(t,content.recall_completion_save(&h.content_svc,auth,stale_project).code,domain.Error_Code.Conflict)
 	old, seeded, old_err := content.create_memory(&h.content_svc,ph_auth(),{
 		type=.Fact,body=kt_key("previous decision"),status="active",project_ids={"proj_compact"},
 	})
 	if !testing.expect(t,seeded,old_err.message) do return
+	pending, seeded_pending, pending_err := content.create_memory(&h.content_svc,ph_auth(),{
+		type=.Fact,body=kt_key("new decision"),status="pending",project_ids={"proj_compact"},
+	})
+	if !testing.expect(t,seeded_pending,pending_err.message) do return
 	items, get_err = content.recall_completion_pending(&h.content_svc,auth)
 	if !testing.expect(t,get_err.code==.None && len(items)==1,get_err.message) do return
+	stale_memory := contracts.Recall_Completion_Write{
+		completion_id=items[0].completion_id,memory_revision=items[0].memory_revision,
+		project_id=items[0].project_id,digest=kt_key("draft digest"),
+	}
+	_, rejected, rejected_err := content.reject_memory(&h.content_svc,ph_auth(),pending.memory_id)
+	if !testing.expect(t,rejected,rejected_err.message) do return
+	testing.expect_value(t,content.recall_completion_save(&h.content_svc,auth,stale_memory).code,domain.Error_Code.Conflict)
+	items, get_err = content.recall_completion_pending(&h.content_svc,auth)
+	if !testing.expect(t,get_err.code==.None && len(items)==1,get_err.message) do return
+	testing.expect_value(t,items[0].project_id,"proj_compact")
 	payload := contracts.Recall_Completion_Write{
 		completion_id=items[0].completion_id,memory_revision=items[0].memory_revision,project_id=items[0].project_id,digest=kt_key("completed digest"),
 		proposals={contracts.Recall_Completion_Proposal{
@@ -56,6 +74,11 @@ test_recall_completion_proposes_once_pending_and_project_scoped :: proc(t: ^test
 	stale.memory_revision -= 1
 	testing.expect_value(t,content.recall_completion_save(&h.content_svc,auth,stale).code,domain.Error_Code.Conflict)
 	stale = payload
+	stale.proposals = nil
+	stale.memory_revision -= 1
+	testing.expect_value(t,content.recall_completion_save(&h.content_svc,auth,stale).code,domain.Error_Code.Conflict)
+	stale = payload
+	stale.proposals = nil
 	stale.project_id = "proj_changed"
 	testing.expect_value(t,content.recall_completion_save(&h.content_svc,auth,stale).code,domain.Error_Code.Conflict)
 	for i in 0..<2 {
@@ -63,10 +86,12 @@ test_recall_completion_proposes_once_pending_and_project_scoped :: proc(t: ^test
 		if !testing.expect(t,err.code==.None,err.message) do return
 	}
 	rows, err := iface.content_list_memories(&h.content,PH_OWNER)
-	if !testing.expect(t,err.code==.None && len(rows)==2,err.message) do return
+	if !testing.expect(t,err.code==.None && len(rows)==3,err.message) do return
 	for row in rows {
 		if row.memory_id == old.memory_id {
 			testing.expect_value(t,row.status,"active")
+		} else if row.memory_id == pending.memory_id {
+			testing.expect_value(t,row.status,"rejected")
 		} else {
 			testing.expect_value(t,row.status,"pending")
 			testing.expect_value(t,row.supersedes,old.memory_id)

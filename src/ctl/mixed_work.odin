@@ -65,12 +65,6 @@ ctl_mixed_work_body :: proc(action, chain_id: string, args: []string) -> (p: Ctl
 	return p, true
 }
 
-ctl_mixed_work_params :: proc(action, chain_id: string, args: []string) -> (string, bool) {
-	body, ok := ctl_mixed_work_body(action, chain_id, args)
-	if !ok do return "", false
-	return ctl_json_text(body, context.temp_allocator), true
-}
-
 CTL_MIXED_WORK_USAGE :: "usage: task-chain graph [<chain-id>]; depend [<chain-id>] --item task:ID|workflow_run:ID --on task:ID|workflow_run:ID; remove-dependency [<chain-id>] --dependency ID --reason TEXT; scope [<chain-id>] --item task:ID|workflow_run:ID --action include|exclude --reason TEXT; complete <chain-id> --expected-work-revision N --summary TEXT. graph/depend/remove-dependency/scope default to your chain; complete needs an explicit chain id (read work_revision from graph). Any authenticated agent of the chain owner may read/change the graph, scope and completion without membership/coordinator status; active-chain, same-chain endpoint, DAG, started-input and completion guards still apply."
 
 // ctl_is_mixed_work_verb names the chain-level work-graph verbs shared by the
@@ -95,17 +89,19 @@ ctl_mixed_work_agent_method :: proc(action: string) -> string {
 ctl_mixed_work_command :: proc(transport: Ctl_Transport, action: string, args: []string, positional_chain := "") {
 	cid := option_value(args, "--chain", option_value(args, "--chain-id", positional_chain))
 	if cid == "" && action != "complete" do cid = resolve_chain_id(transport, args)
-	params, ok := ctl_mixed_work_params(action, cid, args)
+	body, ok := ctl_mixed_work_body(action, cid, args)
 	if !ok || cid == "" do ctl_print_error_exit(CTL_MIXED_WORK_USAGE)
+	if action == "complete" && !is_vault_armored(body.summary) {
+		body.summary = ctl_seal_or_exit(body.summary, ctl_vault_keyring_for_write(args))
+	}
 	if transport.kind == .Agent {
-		ctl_agent_call_task(transport.agent_endpoint, transport.agent_token, ctl_mixed_work_agent_method(action), params, args)
+		ctl_agent_call_task(transport.agent_endpoint, transport.agent_token, ctl_mixed_work_agent_method(action), ctl_json_text(body, context.temp_allocator), args)
 		return
 	}
 	if action == "graph" {
 		ctl_tasks_request_and_decrypt(transport, {method = .GET, path = ctl_api("task-chains", cid, "work", action)}, args)
 		return
 	}
-	body, _ := ctl_mixed_work_body(action, cid, args)
 	ctl_tasks_request_and_decrypt(transport, {method = .POST, path = ctl_api("task-chains", cid, "work", action), body = httpc.json_body(body)}, args)
 }
 
