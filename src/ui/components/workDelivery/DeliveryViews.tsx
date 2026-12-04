@@ -17,6 +17,10 @@ const causes: Record<string, string> = {
 };
 
 function refLabel(ref: DeliveryRef) {
+  if (ref.submitted_head_sha) {
+    if (ref.offline || ref.bucket === 'unknown') return 'Unverified';
+    if (ref.bucket === 'not_landed') return 'Pending';
+  }
   if (ref.offline) return 'Device offline';
   if (ref.provider === 'jj') return 'Unsupported repository';
   if (ref.landed_local && ref.bucket === 'not_landed') return 'Landed locally only';
@@ -46,7 +50,7 @@ function DeviceTable({ refs, diagnostics, unavailable, directoryId, historicalRe
         const lookup = byRef.get(identity);
         // Don't combine measurements from a newer head with a saved older ref.
         const detail = !historical && !ref.offline && lookup?.head_sha === ref.head_sha ? lookup : undefined;
-        const evidence = detail?.landed_evidence;
+        const evidence = ref.submitted_head_sha ? (ref.bucket === 'landed' && !ref.offline ? 'ancestor' : null) : detail?.landed_evidence;
         const refUnavailable = ref.directory_id === directoryId ? unavailable : undefined;
         return <tr key={refIdentity(ref)}>
           <td>{ref.device || ref.bridge_id}</td>
@@ -54,12 +58,17 @@ function DeviceTable({ refs, diagnostics, unavailable, directoryId, historicalRe
             label={refLabel(ref)}
             explanation={historical ? 'Saved observation. This directory has no configured destination.'
               : ref.offline ? 'Device offline. These are the last saved branch and head.'
-              : ref.provider === 'jj' ? 'jj repositories are not supported for Git delivery tracking.' : undefined} />
+              : ref.provider === 'jj' ? 'jj repositories are not supported for Git delivery tracking.'
+              : ref.submitted_head_sha ? 'Checks whether the configured destination contains the accepted commit.' : undefined} />
             {ref.stale_base_possible && !ref.offline && <span className="block text-warning">Possible stale base</span>}
             {evidence && evidence !== 'none' && <span className="block text-muted">{evidence === 'ancestor' ? 'Ancestor match' : 'Content match'}</span>}
             {detail?.cross_copy?.state === 'different' && <span className="block text-warning">Copies differ</span>}
           </td>
           <td><code title={ref.head_sha || undefined}>{ref.branch || '—'}{ref.head_sha && ` · ${ref.head_sha.slice(0, 8)}`}</code>
+            {ref.submitted_head_sha && <span className="block text-muted">
+              Submitted <code title={ref.submitted_head_sha}>{ref.submitted_head_sha.slice(0, 8)}</code>
+              {ref.submitted_dest_sha && <> · Destination <code title={ref.submitted_dest_sha}>{ref.submitted_dest_sha.slice(0, 8)}</code></>}
+            </span>}
             {detail?.diffstat && <span className="block text-muted">
               {detail.diffstat.files}{detail.diffstat.truncated ? '+' : ''} files · +{detail.diffstat.insertions} / −{detail.diffstat.deletions}
             </span>}

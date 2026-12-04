@@ -102,8 +102,11 @@ WD_CHECKPOINT_PREFIX :: "WITH eligible AS MATERIALIZED ("
 WD_CHECKPOINT_SUFFIX :: `
   LIMIT 2
 )
-INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket,event_id,release_id)
-SELECT candidate.task_id,candidate.clone_id,candidate.branch,?6,?7,coalesce(nullif(?8,''),candidate.head_sha),candidate.effective_bucket,?10,?11
+INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket,event_id,release_id,submitted_commits,creation_id)
+SELECT candidate.task_id,candidate.clone_id,candidate.branch,?6,?7,coalesce(nullif(?8,''),candidate.head_sha),candidate.effective_bucket,?10,?11,
+       CASE WHEN ?12='' THEN NULL WHEN ?13=candidate.base_sha OR ?13='' THEN ?12
+            ELSE '{"state":"unavailable","base_sha":"","commits":[]}' END,
+       candidate.creation_id
 FROM eligible candidate
 JOIN tasks t ON t.task_id=candidate.task_id AND t.owner_user_id=?1
 JOIN vcs_clones c ON c.clone_id=candidate.clone_id AND c.bridge_id=?3
@@ -121,13 +124,24 @@ WD_CHECKPOINT_BRIDGE :: WD_CHECKPOINT_PREFIX + WD_CHECKPOINT_PROBE_BRIDGE + WD_C
 // Missing evidence for the approved event is intentionally missing history,
 // never evidence inherited from an earlier submission.
 WD_CHECKPOINT_DONE :: `
-INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket,event_id)
-SELECT p.task_id,p.clone_id,p.branch,'done',?3,p.head_sha,coalesce(w.effective_bucket,p.bucket),p.event_id
+INSERT INTO task_work_checkpoints(task_id,clone_id,branch,stage,recorded_at,head_sha,bucket,event_id,submitted_commits,creation_id)
+SELECT p.task_id,p.clone_id,p.branch,'done',?3,p.head_sha,coalesce(w.effective_bucket,p.bucket),p.event_id,
+       p.submitted_commits,p.creation_id
 FROM task_work_checkpoints p
 JOIN tasks t ON t.task_id=p.task_id AND t.owner_user_id=?1
 LEFT JOIN task_work_refs w ON w.task_id=p.task_id AND w.clone_id=p.clone_id AND w.branch=p.branch
 WHERE p.task_id=?2 AND p.stage='submit' AND p.event_id=?4 AND p.event_id>0
 ON CONFLICT DO NOTHING
+RETURNING submitted_commits IS NOT NULL
+`
+
+WD_ACCEPT_SUBMISSION :: `
+UPDATE task_work_refs AS w
+SET submitted_event_id=?2,submitted_dest_sha='',bucket=2,cause=0,flags=0,reported_at=0
+FROM task_work_checkpoints p
+WHERE p.task_id=?1 AND p.event_id=?2 AND p.stage='done' AND p.submitted_commits IS NOT NULL
+  AND w.task_id=p.task_id AND w.clone_id=p.clone_id AND w.branch=p.branch AND w.creation_id=p.creation_id
+  AND w.submitted_event_id<>?2
 `
 
 wd_checkpoint :: proc(ctx: rawptr, input: domain.Work_Checkpoint_Input) -> domain.Domain_Error {
@@ -135,8 +149,17 @@ wd_checkpoint :: proc(ctx: rawptr, input: domain.Work_Checkpoint_Input) -> domai
 	if !outbox_uow_owns(conn) do return wd_error("work checkpoint requires a unit of work")
 	if input.stage == "done" {
 		if input.event_id<=0 do return {}
-		_,err := wd_exec(conn,WD_CHECKPOINT_DONE,input.owner,input.task,input.at,input.event_id)
-		return err
+		stmt,err := wd_prepare(conn,WD_CHECKPOINT_DONE,{input.owner,input.task,input.at,input.event_id})
+		if err.code!=.None do return err
+		rc := sqlite3_step(stmt)
+		has_evidence := rc==SQLITE_ROW && sqlite3_column_int64(stmt,0)!=0
+		if rc==SQLITE_ROW do rc=sqlite3_step(stmt)
+		sqlite3_finalize(stmt)
+		if rc!=SQLITE_DONE do return wd_error("could not record accepted delivery checkpoint")
+		if !has_evidence do return {}
+		accepted,accept_err := wd_exec(conn,WD_ACCEPT_SUBMISSION,input.task,input.event_id)
+		if accept_err.code!=.None || accepted==0 do return accept_err
+		return wd_refresh_task_states(conn,input.owner,"",{input.task})
 	}
 	if input.stage=="lease_end" && input.release_id=="" do return wd_error("work-claim release requires its claim ID")
 	branch := strings.trim_prefix(input.branch,"refs/heads/")
@@ -154,6 +177,6 @@ wd_checkpoint :: proc(ctx: rawptr, input: domain.Work_Checkpoint_Input) -> domai
 	} else {
 		sql=WD_CHECKPOINT_BRANCH_ONLY if branch!="" else WD_CHECKPOINT_BRIDGE
 	}
-	_,err := wd_exec(conn,sql,input.owner,input.task,input.bridge,input.path,branch,input.stage,input.at,input.head,alternate,input.event_id,input.release_id)
+	_,err := wd_exec(conn,sql,input.owner,input.task,input.bridge,input.path,branch,input.stage,input.at,input.head,alternate,input.event_id,input.release_id,input.submitted_commits_json,input.submitted_base)
 	return err
 }

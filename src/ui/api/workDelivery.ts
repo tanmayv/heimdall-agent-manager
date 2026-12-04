@@ -20,6 +20,8 @@ export interface DeliveryRef {
   directory_id?: string;
   branch: string;
   head_sha: string;
+  submitted_head_sha?: string;
+  submitted_dest_sha?: string;
   bucket: DeliveryBucket;
   cause?: string;
   device: string;
@@ -41,6 +43,7 @@ export interface DeliveryTask {
   integration_source_task_id?: string;
 }
 export interface DeliveryCheckpoint {
+  submitted_commits?: { base_sha: string; state: 'complete' | 'missing_base' | 'unavailable' | 'limit'; commits: string[] };
   clone_id: number;
   stage: string;
   device: string;

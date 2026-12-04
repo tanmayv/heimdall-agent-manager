@@ -3,6 +3,33 @@
 The Hub stores Git pointers and delivery state. The bridge computes Git status.
 Neither a report nor a response grants permission to execute Git mutations.
 
+## Exact submitted delivery
+
+A successful Git submission may add `vcs.submitted_commits` with its
+recorded `base_sha`, the capture `state`, and the exact commit OIDs reachable
+from the submitted `head` but not the base. The list is bounded at 256 OIDs.
+Only `complete` carries the list. `missing_base`, `unavailable`, and `limit`
+record why a complete list could not be captured. There is no inferred base.
+The Hub binds this immutable evidence to the submission event and promotes
+only the accepted event to Delivery. The original submit/done history stays
+available independently of branch and worktree retirement.
+
+Inventory may include `submitted_event_id` and, for complete evidence,
+`submitted_head_sha` on a task row. A supporting Bridge adds
+`submitted_event_id`, `submitted_bucket`, and (if verified)
+`submitted_dest_sha` to observations for that event. It checks exact Git
+ancestry against the named target using the background scan, independently of
+`head_sha`, which still describes the current workspace. A fresh observed
+target yields `landed` or `not_landed` (Pending). Missing or stale targets and
+incomplete evidence yield `unknown` (Unverified). Explicit `refs/heads/` names
+use the local ref. Remote targets require the scanner's observed origin tip.
+No content-equivalence test can satisfy the submitted check.
+
+All fields are optional additions. Legacy submissions keep their existing
+classification. An observation without the accepted event cannot establish
+or overwrite exact delivery for a newer submission. Reports for an older
+directory binding cannot establish delivery for its replacement.
+
 ## Transport and scope
 
 `POST /api/v1/bridges/work-delivery/report`, JSON, authenticated with the
