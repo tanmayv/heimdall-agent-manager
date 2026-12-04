@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><base href="/"><title>Speaker model check</title></head>
+<body>
+<script type="module">
+import { embedSpeaker, enrollSpeaker, speakerCosine, warmSpeakerModel } from '../../src/ui/services/voice/speakerEmbedding';
+import { SPEAKER_THRESHOLD } from '../../src/ui/services/voice/speakerModelConfig';
+import { CallManager } from '../../src/ui/services/voice/CallManager';
+import { openCapture } from '../../src/ui/services/voice/browserAudio';
+import { encodeOggOpus } from '../../src/ui/services/voice/oggOpus';
+import enrollmentUrl from './speakers/enrollment.flac?url';
+import sameUrl from './speakers/same.flac?url';
+import differentUrl from './speakers/different.flac?url';
+
+window.speakerFixture = {
+  async call(codec, voice, enabled) {
+    // The stream stands in for the physical mic. The actual browser capture
+    // graph, Silero VAD, worker/model and (for batch) WebCodecs all run.
+    const context = new AudioContext();
+    const input = context.createMediaStreamDestination();
+    const stream = input.stream;
+    const original = navigator.mediaDevices.getUserMedia;
+    navigator.mediaDevices.getUserMedia = async () => stream;
+    const source = context.createBufferSource();
+    const decode = async url => context.decodeAudioData(await (await fetch(url)).arrayBuffer());
+    const wire = [];
+    const prompts = [];
+    const vadEnds = [];
+    const captureOpened = Promise.withResolvers();
+    const focus = { session_id: 'fixture', device_id: 'tab', epoch: 1, agent_instance_id: 'agent' };
+    const socket = {
+      readyState: 1, bufferedAmount: 0, close() {},
+      send(value) {
+        const event = typeof value === 'string' ? JSON.parse(value) : { type: 'audio', size: value.length };
+        wire.push({ ...event, at: performance.now() });
+        if (event.type === 'speech.end') queueMicrotask(() => {
+          emit({ type: 'transcript.final', utterance_id: event.utterance_id, text: 'Five red birds.' });
+          emit({ type: 'speech.ready', utterance_id: event.utterance_id });
+        });
+      },
+    };
+    const emit = event => socket.onmessage?.({ data: JSON.stringify(event) });
+    const manager = new CallManager({
+      deviceId: 'tab', debugEnabled: () => true,
+      async acquire() { return { focus, conflict: false }; },
+      async release() {}, async connect() { return socket; },
+      async capture(events, settings, signal) {
+        try {
+          const capture = await openCapture({ ...events,
+            end(valid) { if (valid) vadEnds.push(performance.now()); events.end(valid); },
+          }, settings, signal, context);
+          captureOpened.resolve();
+          return capture;
+        } catch (error) { captureOpened.reject(error); throw error; }
+      },
+      playback: () => ({
+        audioContext: context, push: () => true, duck() {}, clear() {}, close() {}, afterQueued(done) { done(); },
+      }),
+      async supportsOpus() { return codec === 'ogg-opus'; }, encodeOpus: encodeOggOpus,
+      async send(_target, text) { prompts.push(text); return 'message'; },
+      async cancel() {}, async decrypt(text) { return text; }, speakStatus: () => () => {},
+    });
+    try {
+      await context.resume();
+      const [enrollment, clip] = await Promise.all([decode(enrollmentUrl), decode(voice === 'same' ? sameUrl : differentUrl)]);
+      const speaker = await enrollSpeaker(enrollment.getChannelData(0), enrollment.sampleRate);
+      await manager.start({ agentId: 'agent', conversationId: 'chat', name: 'Agent', href: '#chat' }, {
+        enabled: true, stt_provider_id: 'stt', tts_provider_id: 'tts',
+        vad: { threshold: 0.5, silence_ms: 600, min_speech_ms: 250 },
+        speaker_lock: { ...speaker, enabled, threshold: SPEAKER_THRESHOLD },
+      });
+      emit({ type: 'voice_tts_unavailable' });
+      emit({ type: 'voice_status', phase: 'ready' });
+      emit({ type: 'voice_codec', codec });
+      await captureOpened.promise;
+      // Silence on both sides primes the VAD and lets its hangover complete.
+      const lead = Math.round(context.sampleRate * 0.3);
+      const recording = context.createBuffer(1, lead + clip.length + context.sampleRate * 1.2, context.sampleRate);
+      recording.getChannelData(0).set(clip.getChannelData(0), lead);
+      source.buffer = recording;
+      // Route through the track returned by the fake microphone.
+      source.connect(input);
+      await new Promise(resolve => { source.onended = resolve; source.start(); });
+      const decisions = manager.readDebugReport().entries.filter(entry => entry.kind === 'speaker_decision').map(entry => entry.fields);
+      const start = wire.find(event => event.type === 'speech.start');
+      const end = wire.find(event => event.type === 'speech.end');
+      return { codec, voice, enabled, decisions, prompts, vadSegments: vadEnds.length,
+        afterVadMs: end && Math.round(end.at - vadEnds[0]),
+        types: [...new Set(wire.map(event => event.type))], audioFrames: wire.filter(event => event.type === 'audio').length,
+        firstAudioMs: start && Math.round((wire.find(event => event.type === 'audio')?.at ?? start.at) - start.at),
+      };
+    } finally {
+      manager.destroy();
+      navigator.mediaDevices.getUserMedia = original;
+      stream.getTracks().forEach(track => track.stop());
+      await context.close();
+    }
+  },
+  async run() {
+    const audio = new OfflineAudioContext(1, 1, 24000);
+    async function clip(url) {
+      const buffer = await audio.decodeAudioData(await (await fetch(url)).arrayBuffer());
+      return buffer.getChannelData(0);
+    }
+    const [enrollment, same, different] = await Promise.all([clip(enrollmentUrl), clip(sameUrl), clip(differentUrl)]);
+    const coldStart = performance.now();
+    await warmSpeakerModel();
+    const warmupMs = performance.now() - coldStart;
+    const profile = await enrollSpeaker(enrollment, audio.sampleRate);
+    const pcm = Int16Array.from(same, sample => Math.max(-32768, Math.min(32767, Math.round(sample * 32768))));
+    const ms = [];
+    let enrolledScore, otherScore, inputFormatScore;
+    for (let i = 0; i < 3; i++) {
+      const known = await embedSpeaker(pcm, audio.sampleRate);
+      const other = await embedSpeaker(different, audio.sampleRate);
+      const knownFloat = await embedSpeaker(same, audio.sampleRate);
+      enrolledScore = speakerCosine(profile.embedding, known.embedding);
+      otherScore = speakerCosine(profile.embedding, other.embedding);
+      inputFormatScore = speakerCosine(known.embedding, knownFloat.embedding);
+      ms.push(known.ms, other.ms, knownFloat.ms);
+    }
+    let silentRejected = false;
+    try { await embedSpeaker(new Float32Array(same.length), audio.sampleRate); }
+    catch (error) { silentRejected = error.message === 'Not enough clear speech to verify'; }
+    return { enrolledScore, otherScore, inputFormatScore, threshold: SPEAKER_THRESHOLD,
+      seconds: profile.seconds, norm: Math.hypot(...profile.embedding), silentRejected, ms, warmupMs };
+  },
+};
+</script>
+</body>
+</html>

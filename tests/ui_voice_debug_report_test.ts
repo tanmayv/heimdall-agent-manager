@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { VoiceDebugAlerts } from '../src/ui/components/voice/VoiceDebugCard.tsx';
+import { VoiceDebugAlerts, VoiceDebugSpeakerDecisions } from '../src/ui/components/voice/VoiceDebugCard.tsx';
 import { downloadVoiceDebugReport, uploadVoiceDebugReport, voiceDebugFilename } from '../src/ui/services/voice/debugExport.ts';
 import { VoiceDebugRecorder, voiceDebugSetting } from '../src/ui/services/voice/debugReport.ts';
 import { keyringFromHex } from './helpers/vaultTestKeyring.ts';
@@ -47,6 +47,17 @@ test('a first failure after the recorder fills counts as an omitted alert', () =
   const summary = renderToStaticMarkup(createElement(VoiceDebugAlerts, { report }));
   assert.match(summary, /1 error or warning.*omitted by the report limit/);
   assert.doesNotMatch(summary, /No errors or warnings recorded/);
+});
+
+test('the voice debug card shows individual matches and distinguishes rejection from unavailable scores', () => {
+  const recorder = new VoiceDebugRecorder();
+  recorder.add('speaker_decision', { accepted: true, score: 0.838, threshold: 0.65, verificationMs: 105.2 });
+  recorder.add('speaker_decision', { accepted: false, score: 0, threshold: 0.65, reason: 'below threshold' });
+  recorder.add('speaker_decision', { accepted: false, reason: 'not enough clear speech' });
+  const markup = renderToStaticMarkup(createElement(VoiceDebugSpeakerDecisions, { report: recorder.snapshot() }));
+  assert.match(markup, /Accepted \(score 0\.838, threshold 0\.65\).*105 ms verification/);
+  assert.match(markup, /Rejected \(score 0\.000, threshold 0\.65\).*below threshold/);
+  assert.match(markup, /Rejected \(no score\).*not enough clear speech/);
 });
 
 test('export uploads only vault-armored metadata and JSON, and can download the same report locally', async t => {
