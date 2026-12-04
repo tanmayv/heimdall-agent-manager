@@ -6,6 +6,7 @@ package main
 
 import "core:crypto"
 import "core:strings"
+import "core:sync"
 import vault "odin_test:lib/vault"
 
 Secure_Key :: struct {
@@ -76,6 +77,8 @@ bridge_decrypt_embedded_vault_tokens :: proc(text: string, allocator := context.
 // are untouched (REQ-T5-3). The identity key stays: a locked bridge is still the
 // same, enrolled bridge and keeps reporting "locked".
 bridge_vault_lock :: proc() {
+	bridge_embedding_begin_vault_lock(&bridge_embedding_vault_gate)
+	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 	bridge_task_chain_search_lock()
 	keystore_lock_and_purge(bridge_config.daemon_id)
 }
@@ -96,6 +99,8 @@ bridge_vault_reset :: proc() {
 
 // Explicitly wipe unsealed vault key material on bridge shutdown
 bridge_vault_shutdown :: proc() {
+	bridge_embedding_begin_vault_lock(&bridge_embedding_vault_gate)
+	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 	bridge_task_chain_search_lock()
 	keystore_lock_and_purge(bridge_config.daemon_id)
 }

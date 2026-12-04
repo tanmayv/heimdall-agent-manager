@@ -79,6 +79,7 @@ test('Live Fleet: stale previews, conflict preservation, duplicate/lost Apply, r
   const runtime = (model: string) => ({ provider: 'codex', provider_profile: 'work', model });
   let settings = { bridge_id: 'b1', revision: 1, default_runtime: runtime('m1'), overrides: [{ agent_id: 'a', runtime: runtime('m2') }] };
   let application: any;
+  let embedding = { tier: "none", model: "", idle_only: false };
   const calls: { path: string; body: any }[] = [];
   let holdPreview = true;
   let instanceListFails = false;
@@ -105,6 +106,13 @@ test('Live Fleet: stale previews, conflict preservation, duplicate/lost Apply, r
     if (path.includes('/b2/')) return new Response(JSON.stringify({ error: { message: 'Bridge choices unavailable' } }), { status: 503 });
     if (path.endsWith('/provider-status')) return response({ providers: [{ provider: 'codex', profile_id: 'work', label: 'Work', enabled: true, state: 'present', catalog_state: 'active', models: [{ model_id: 'm1', state: 'active' }, { model_id: 'm2', state: 'active' }] }] });
     if (path.endsWith('/launch-defaults')) return response(settings);
+    if (path === '/api/v1/bridges/b1/fleet/embedding') {
+      if (init?.method === 'PUT') embedding = body;
+      return response({
+        config: embedding, status: embedding.model ? 'pending' : 'disabled',
+        models: [{ tier: 'small', id: 'bge-small-en-v1.5', dims: 384, bytes: 24808576 }],
+      });
+    }
     if (path.endsWith('/fleet/preview')) {
       if (holdPreview) return new Promise<Response>((resolve) => previews.push({ body, resolve }));
       return response({ bridge_id: 'b1', expected_revision: body.expected_revision, affected_instances: 1, stopped_instances: 2 });
@@ -162,6 +170,13 @@ test('Live Fleet: stale previews, conflict preservation, duplicate/lost Apply, r
     assert.equal(countCalls('/agents'), 1, 'all bridges share the owner identity query');
     assert.equal((get('home-fleet-apply-b1') as HTMLButtonElement).disabled, true);
     assert.match(get('home-fleet-scope-b1').textContent!, /Checking/);
+    assert.match(get('home-fleet-embedding-b1').textContent!, /Uses lexical search/);
+    await choose('home-fleet-embedding-b1-model', 'small · bge-small-en-v1.5 · 25 MB');
+    await click('home-fleet-embedding-b1-idle-only');
+    await click('home-fleet-embedding-b1-save');
+    assert.deepEqual(embedding, { tier: 'small', model: 'bge-small-en-v1.5', idle_only: true });
+    assert.match(get('home-fleet-embedding-b1').textContent!, /verified and loaded on first use/);
+    assert.equal(countCalls('/fleet/apply'), 0, 'embedding settings never apply the agent runtime draft');
     await choose('home-fleet-default-b1-model', 'm2');
     assert.equal(previews.length, 2);
     await act(async () => previews[1].resolve(response({ bridge_id: 'b1', expected_revision: 1, affected_instances: 0 })));
