@@ -20,6 +20,9 @@ Read_Slot :: struct {
 	db: sqlite3,
 	pool: ^Read_Pool,
 	pin: Read_Pin,
+	// Only Hub statements on a .Scope pin. SQLite's own virtual table
+	// statements can remain cached across users of this connection.
+	scope_statements: [dynamic]sqlite3_stmt,
 }
 
 Read_Pool :: struct {
@@ -232,6 +235,7 @@ sqlite_read_pool_close :: proc(p: ^Read_Pool) {
 	for &slot in p.slots[:p.count] {
 		assert(slot.pin == .Free)
 		if slot.db != nil do sqlite3_close(slot.db)
+		delete(slot.scope_statements)
 	}
 	if p.checkpoint_db != nil do sqlite3_close(p.checkpoint_db)
 	delete(p.wal_path)

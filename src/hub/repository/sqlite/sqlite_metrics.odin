@@ -3,6 +3,7 @@ package sqlite
 import "base:runtime"
 import "core:c"
 import "core:fmt"
+import "core:log"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -142,10 +143,36 @@ sqlite3_finalize :: proc(pStmt: sqlite3_stmt, loc := #caller_location) -> c.int 
 	call: SQLite_Call
 	sqlite_call_enter(&call)
 	pin: ^Read_Slot
-	if pStmt != nil do pin = sqlite_pool_statement_pin(sqlite3_db_handle(pStmt))
+	if pStmt != nil {
+		db := sqlite3_db_handle(pStmt)
+		scope_pin := repository_scope.pin
+		if scope_pin != nil && scope_pin.db == db {
+			// sqlite3_finalize consumes the statement even when it returns an error.
+			for stmt, i in scope_pin.scope_statements {
+				if stmt == pStmt {
+					unordered_remove(&scope_pin.scope_statements, i)
+					break
+				}
+			}
+		} else {
+			pin = sqlite_pool_statement_pin(db)
+		}
+	}
 	defer if pin != nil do sqlite_pool_put(pin)
 	if pStmt != nil && dbt.enabled() do return sqlite_route_result(&call, telemetry_finalize(pStmt, loc), loc)
 	return sqlite_route_result(&call, sqlite3_finalize_raw(pStmt), loc)
+}
+
+@(private)
+sqlite_pool_finalize_scope_leaks :: proc(slot: ^Read_Slot) {
+	// The scope still owns the slot. Do not mutate the list during traversal
+	// via the normal finalize wrapper.
+	for stmt in slot.scope_statements {
+		// Log the original SQL, never the values bound to its parameters.
+		log.errorf("SQLite reader scope leaked a statement: %q", string(sqlite3_sql(stmt)))
+		_ = sqlite3_finalize_raw(stmt)
+	}
+	clear(&slot.scope_statements)
 }
 
 sqlite3_reset :: proc(stmt: sqlite3_stmt, loc := #caller_location) -> c.int {

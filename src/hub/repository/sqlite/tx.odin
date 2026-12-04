@@ -447,8 +447,14 @@ tx_repository_leave :: proc(guard: Repository_Tx_Guard) {
 	s.depth -= 1
 	if s.depth != 0 do return
 	if s.pin != nil {
-		// Statements must be finalized before the outer guard is released.
-		assert(sqlite3_next_stmt(s.pin.db, nil) == nil)
+		// The Hub's statements must be finalized before the outer guard is
+		// released. sqlite3_next_stmt also sees SQLite-owned FTS5 caches,
+		// which may outlive this scope and must be left to SQLite.
+		when ODIN_TEST || ODIN_DEBUG {
+			assert(len(s.pin.scope_statements) == 0)
+		} else {
+			if len(s.pin.scope_statements) != 0 do sqlite_pool_finalize_scope_leaks(s.pin)
+		}
 		_ = sqlite3_exec(s.pin.db, "ROLLBACK;", nil, nil, nil)
 		sqlite_pool_put(s.pin)
 	}
