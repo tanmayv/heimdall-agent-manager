@@ -594,6 +594,26 @@ ctl_v2_lease_submit_params :: proc(args: []string, handoff_json := "", output_js
 	return json_object_from_slice(fields[:]), true
 }
 
+ctl_lease_submit_reminder :: proc(lease: Ctl_Lease_Peek, found: bool, handoff, explicit_lease: string) -> string {
+	if !found || !lease.handoff_reminder || lease.status == "waiting" ||
+	   (explicit_lease != "" && explicit_lease != lease.lease_id) {
+		return ""
+	}
+	if handoff != "" {
+		fields, err := json.parse(transmute([]byte)handoff, json.DEFAULT_SPECIFICATION, false, context.temp_allocator)
+		if obj, ok := fields.(json.Object); err == nil && ok {
+			for key in ([?]string{"decisions", "dead_ends"}) {
+				if items, has := obj[key].(json.Array); has {
+					for item in items {
+						if value, is_string := item.(json.String); is_string && strings.trim_space(string(value)) != "" do return ""
+					}
+				}
+			}
+		}
+	}
+	return "ham-ctl: this task had review rounds or blocks. If applicable, record what changed with --decision and what did not work with --dead-end."
+}
+
 ctl_v2_lease_submit :: proc(endpoint, token: string, args: []string) {
 	summary := strings.trim_space(option_value(args, "--summary", ""))
 	if summary == "" { fmt.println(`{"ok":false,"message":"lease submit requires --summary <text>"}`); os.exit(1) }
@@ -618,6 +638,7 @@ ctl_v2_lease_submit :: proc(endpoint, token: string, args: []string) {
 	}
 	params, ok := ctl_v2_lease_submit_params(args, h, o, a, cwd, ask, plan, lease.lease_id, lease)
 	if !ok { fmt.println(`{"ok":false,"message":"lease submit requires --summary <text>"}`); os.exit(1) }
+	if reminder := ctl_lease_submit_reminder(lease, found, h, option_value(args, "--lease", "")); reminder != "" do fmt.eprintln(reminder)
 	ctl_agent_call_task(endpoint, token, "agent.lease.submit", params, args)
 }
 
@@ -1012,6 +1033,7 @@ Ctl_Lease_Peek :: struct {
 	task_id:    string,
 	attempt_no: int,
 	requires_user_approval: bool,
+	handoff_reminder: bool,
 	// placement.workdir (the task's own git worktree) when the hub names one,
 	// else placement.directory_path.
 	directory_path, workdir, registered_workdir, registered_branch, registered_base_sha: string,
@@ -1082,6 +1104,7 @@ ctl_lease_peek_parse :: proc(response: string) -> (Ctl_Lease_Peek, bool) {
 	}
 	placement_dir(&out, node)
 	if pack, pok := node["pack"].(json.Object); pok {
+		if reminder, has := pack["handoff_reminder"].(json.Boolean); has do out.handoff_reminder = bool(reminder)
 		// lease.next returns {status, lease, task, pack}; the placement (with the
 		// chain directory's path) lives in the pack, at its top level and under
 		// pack.lease.

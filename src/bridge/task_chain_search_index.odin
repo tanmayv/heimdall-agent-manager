@@ -67,6 +67,7 @@ Task_Chain_Search_Document :: struct {
 	project_id: string,
 	status: string,
 	source_revision: i64,
+	event_id, related_event_id, scope_decision_id: i64,
 	updated_at: string,
 	title: string,
 	description: string,
@@ -84,6 +85,8 @@ Task_Chain_Search_Hit :: struct {
 	title: string,
 	description_snippet: string,
 	score: f64,
+	attempt_no: int,
+	event_id, related_event_id, scope_decision_id: i64,
 }
 
 Task_Chain_Search_Change :: struct {
@@ -135,11 +138,16 @@ CREATE TABLE task_chain_search_docs (
   project_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
   source_revision INTEGER NOT NULL,
+  event_id INTEGER NOT NULL,
+  related_event_id INTEGER NOT NULL,
+  scope_decision_id INTEGER NOT NULL,
   updated_at TEXT NOT NULL,
   title TEXT NOT NULL,
   description TEXT NOT NULL,
   UNIQUE(kind, id, attempt_no, part)
 );
+CREATE INDEX task_chain_search_hiccup_parent
+ON task_chain_search_docs(owner_user_id, task_id, source_revision) WHERE kind = 'hiccup';
 CREATE TABLE recall_vectors (
   rowid INTEGER PRIMARY KEY,
   embedding BLOB NOT NULL
@@ -236,13 +244,14 @@ task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document
 	}
 	query: cstring = `INSERT INTO task_chain_search_docs
     (kind, id, attempt_no, part, owner_user_id, chain_id, task_id, agent_id, agent_ids_json, created_at,
-     project_ids_json, project_id, status, source_revision, updated_at, title, description)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     project_ids_json, project_id, status, source_revision, updated_at, title, description, event_id, related_event_id, scope_decision_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(kind, id, attempt_no, part) DO UPDATE SET
       owner_user_id=excluded.owner_user_id, chain_id=excluded.chain_id, task_id=excluded.task_id,
       agent_id=excluded.agent_id, agent_ids_json=excluded.agent_ids_json, created_at=excluded.created_at, project_ids_json=excluded.project_ids_json,
       project_id=excluded.project_id, status=excluded.status, source_revision=excluded.source_revision,
-      updated_at=excluded.updated_at, title=excluded.title, description=excluded.description
+      updated_at=excluded.updated_at, title=excluded.title, description=excluded.description,
+      event_id=excluded.event_id, related_event_id=excluded.related_event_id, scope_decision_id=excluded.scope_decision_id
     WHERE excluded.source_revision >= task_chain_search_docs.source_revision;`
 	stmt: Task_Chain_Search_Stmt
 	if sqlite3_prepare_v2(index.db, query, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return false
@@ -263,7 +272,10 @@ task_chain_search_index_upsert :: proc(index: ^Task_Chain_Search_Index, document
 	   sqlite3_bind_int64(stmt, 14, document.source_revision) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   !task_chain_search_bind_text(stmt, 15, document.updated_at) ||
 	   !task_chain_search_bind_text(stmt, 16, document.title) ||
-	   !task_chain_search_bind_text(stmt, 17, document.description) {
+	   !task_chain_search_bind_text(stmt, 17, document.description) ||
+	   sqlite3_bind_int64(stmt, 18, document.event_id) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int64(stmt, 19, document.related_event_id) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int64(stmt, 20, document.scope_decision_id) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		return false
 	}
 	return sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_DONE
@@ -340,13 +352,14 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 	arm: Recall_Index_Arm, vector: []f32 = nil) -> ([]Task_Chain_Search_Hit, bool) {
 	if index == nil || index.db == nil || strings.contains(query, "vault:") do return nil, false
 	match_query := query
-	source, score, predicate, snippet: string
+	source, score, predicate, snippet, inferred_order: string
 	switch arm {
 	case .Lexical:
 		match_query = task_chain_search_match_query(query)
 		source = "task_chain_search_fts JOIN task_chain_search_docs d ON d.rowid = task_chain_search_fts.rowid"
 		score = "-bm25(task_chain_search_fts, 6.0, 1.0)"
 		predicate = "task_chain_search_fts MATCH ?1"
+		inferred_order = "CASE WHEN d.kind = 'hiccup' THEN 1 ELSE 0 END, "
 		snippet = "snippet(task_chain_search_fts, 1, '[', ']', '…', 12)"
 	case .Exact:
 		source = "task_chain_search_docs d"
@@ -363,12 +376,12 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 	defer if arm == .Lexical do delete(match_query)
 	if match_query == "" do return nil, true
 	sql := strings.clone_to_cstring(strings.concatenate({`SELECT d.chain_id, coalesce(nullif(chain.project_id,''),d.project_id),
-      CASE WHEN d.kind IN ('comment','handoff','decision','dead_end') THEN coalesce(parent.status,'') ELSE d.status END,
+      CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END,
       d.updated_at, d.title,
       `, snippet, `,
       `, score, `, d.kind,
       `, RECALL_PUBLIC_ID_SQL, `,
-      d.task_id, d.rowid
+      d.task_id, d.rowid, d.attempt_no, d.event_id, d.related_event_id, d.scope_decision_id
     FROM `, source, `
     LEFT JOIN task_chain_search_docs chain ON chain.kind = 'task-chain' AND chain.id = d.chain_id AND (chain.owner_user_id = d.owner_user_id OR chain.owner_user_id = '')
     LEFT JOIN task_chain_search_docs parent
@@ -386,10 +399,10 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       AND (?8 = '' OR instr(',' || ?8 || ',', ',' || d.chain_id || ',') = 0)
       AND (?9 = '' OR instr(',' || ?9 || ',', ',' || d.task_id || ',') = 0)
       AND (?10 = '' OR instr(lower(d.title || ' ' || d.description),lower(?10)) = 0)
-      AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end') THEN coalesce(parent.status,'') ELSE d.status END)
+      AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END)
       AND (?14 = '' OR (`, RECALL_PUBLIC_ID_SQL, `) = ?14)
       AND (?15 = 0 OR d.kind = 'task-chain')
-    ORDER BY 7 DESC, d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
+    ORDER BY `, inferred_order, `7 DESC, d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
     LIMIT ?12 OFFSET ?13;`}, context.temp_allocator), context.temp_allocator)
 	stmt: Task_Chain_Search_Stmt
 	if sqlite3_prepare_v2(index.db, sql, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return nil, false
@@ -428,6 +441,10 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 			id = task_chain_search_column_text(stmt, 8),
 			task_id = task_chain_search_column_text(stmt, 9),
 			rowid = i64(sqlite3_column_int64(stmt, 10)),
+			attempt_no = int(sqlite3_column_int64(stmt, 11)),
+			event_id = sqlite3_column_int64(stmt, 12),
+			related_event_id = sqlite3_column_int64(stmt, 13),
+			scope_decision_id = sqlite3_column_int64(stmt, 14),
 		})
 	}
 }

@@ -94,6 +94,9 @@ recall_order_less :: proc(a, b: Recall_Scored_Hit) -> bool {
 	if ax != bx do return ax
 	// Exact arm score is identifier > title equality > literal phrase.
 	if ax && a.row.hit.score != b.row.hit.score do return a.row.hit.score > b.row.hit.score
+	// At the same match tier keep explicit evidence ahead of derived hiccups.
+	ah, bh := a.row.hit.kind == "hiccup", b.row.hit.kind == "hiccup"
+	if ah != bh do return !ah
 	if a.score != b.score do return a.score > b.score
 	if a.row.hit.id != b.row.hit.id do return strings.compare(a.row.hit.id, b.row.hit.id) < 0
 	return strings.compare(a.row.hit.kind, b.row.hit.kind) < 0

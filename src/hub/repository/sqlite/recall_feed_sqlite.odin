@@ -2,6 +2,7 @@ package sqlite
 
 import "core:encoding/json"
 import "core:strings"
+import jsonx "odin_test:lib/jsonx"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import vault "odin_test:lib/vault"
@@ -67,6 +68,18 @@ recall_feed_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, after_revisi
 		page.next_revision = document.revision
 		append(&documents, document)
 	}
+	// Invalidations in the same page may repeat a task. Hydrate its full
+	// history only once, on the final revision for that task in this page.
+	seen := make(map[string]bool, context.temp_allocator)
+	for i := len(documents) - 1; i >= 0; i -= 1 {
+		doc := &documents[i]
+		if doc.kind != "task" || seen[doc.id] do continue
+		seen[doc.id] = true
+		if doc.operation != "upsert" do continue
+		history, ok := recall_feed_task_history(impl.conn.db, doc^)
+		if !ok do return {}, domain.domain_error(.Internal_Error, "failed to read task recall history")
+		doc.history, doc.history_complete = history, true
+	}
 	page.documents = documents[:]
 	return page, {}
 }
@@ -102,7 +115,11 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 	switch doc.kind {
 	case "task":
 		doc.title = recall_feed_envelope(column_text_unowned(stmt, 9), &malformed)
-		brief := recall_feed_object(column_text_unowned(stmt, 10))
+		brief_raw := column_text_unowned(stmt, 10)
+		brief := recall_feed_object(brief_raw)
+		budget, _ := jsonx.extract_raw_object(brief_raw, "budget", true, context.temp_allocator)
+		limit := jsonx.extract_int(budget, "max_attempts", 0, true)
+		doc.history_attempt_limit = limit if limit > 0 else domain.TASK_MAX_ATTEMPTS
 		doc.description = recall_feed_envelope(column_text_unowned(stmt, 21), &malformed)
 		doc.goal = recall_feed_string(brief, "goal", &malformed)
 		doc.acceptance = recall_feed_array(brief, "acceptance", &malformed)
@@ -131,14 +148,12 @@ recall_feed_ids :: proc(raw: string) -> []string {
 	return ids
 }
 
-@(private="file")
 recall_feed_object :: proc(raw: string) -> json.Object {
 	value, err := json.parse(transmute([]byte)raw, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
 	if err != nil do return nil
 	return value.(json.Object) or_else nil
 }
 
-@(private="file")
 recall_feed_string :: proc(object: json.Object, key: string, malformed: ^bool) -> string {
 	value, ok := object[key].(json.String)
 	if !ok do return ""
@@ -159,7 +174,6 @@ recall_feed_array :: proc(object: json.Object, key: string, malformed: ^bool) ->
 	return result[:]
 }
 
-@(private="file")
 recall_feed_envelope :: proc(value: string, malformed: ^bool) -> string {
 	// Validate one complete envelope, not a prefix or embedded token. The
 	// parser checks framing only and never needs a key or opens the value.

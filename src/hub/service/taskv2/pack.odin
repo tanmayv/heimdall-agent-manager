@@ -88,6 +88,7 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 	json_int(&o, "max_attempts", i64(max_attempts))
 	json_int(&o, "review_round", i64(view.review_rounds))
 	json_int(&o, "review_rounds", i64(view.review_rounds))
+	json_bool(&o, "handoff_reminder", view.had_block || view.had_review_round)
 	json_str(&o, "phase", lease.phase)
 	json_raw(&o, "placement", placement_json)
 

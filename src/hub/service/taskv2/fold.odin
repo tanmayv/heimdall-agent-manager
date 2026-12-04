@@ -2,6 +2,7 @@ package taskv2
 
 import "core:fmt"
 import "core:strings"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import jsonx "odin_test:lib/jsonx"
 
@@ -56,6 +57,9 @@ Task_View :: struct {
 	attempt_no:         int,
 	counting_attempts:  int,
 	review_rounds:      int,
+	// Sticky history for submit guidance, even after an answer or reopen.
+	had_review_round:   bool,
+	had_block:          bool,
 	// blocked_on_json: "" when not blocked; otherwise the waiting_on object
 	// (`{"kind": "human", "reason": …, "since": …}`) exactly as recorded.
 	blocked_on_json:    string,
@@ -239,6 +243,7 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 				continue
 			}
 			v.review_rounds += 1
+			v.had_review_round = true
 			v.last_release = .Changes_Requested
 			if v.review_rounds >= OSCILLATION_ROUNDS {
 				v.oscillating = true
@@ -345,6 +350,10 @@ fold_task :: proc(events: []domain.Task_Event, input: Fold_Input) -> Task_View {
 		case:
 			// audit-only kinds
 		}
+		// Some blocks originate in the fold (budget, oscillation, merge)
+		// rather than a blocked event. Remember them before an answer clears
+		// the badge. A hold alone is not a work block.
+		if v.blocked_on_json != "" || (v.recovering && !v.done && !v.cancelled) do v.had_block = true
 	}
 
 	// A recovery is an overlay too: the ticket shows only "waiting on recovery",
@@ -469,7 +478,7 @@ blocked_on_without_hold :: proc(blocked_on_json: string) -> string {
 
 // OSCILLATION_ROUNDS: changes_requested count at which the task stops bouncing
 // between author and reviewer and waits for a human.
-OSCILLATION_ROUNDS :: 3
+OSCILLATION_ROUNDS :: contracts.Task_Oscillation_Rounds
 
 // apply_budget parks the task for a human once `max_attempts` counting
 // attempts have been spent, whatever ended the last one (expiry, block,

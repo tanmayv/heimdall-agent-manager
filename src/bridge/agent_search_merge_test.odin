@@ -72,7 +72,8 @@ agent_search_pages_mixed_scopes_locally_without_relay :: proc(t: ^testing.T) {
 	if !testing.expect(t, other_ok) do return
 	defer delete(other)
 	docs := []contracts.Recall_Feed_Document{
-		{revision = 1, operation = "upsert", kind = "task", id = "task_1", task_id = "task_1", chain_id = "chain_1", project_id = "p1", owner_user_id = "owner", title = sealed},
+		{revision = 1, operation = "upsert", kind = "task", id = "task_1", task_id = "task_1", chain_id = "chain_1", project_id = "p1", owner_user_id = "owner", title = sealed, history_complete = true,
+			history = []contracts.Recall_Feed_History_Source{{kind = "blocked", event_id = 8, attempt_no = 1, text = sealed}}},
 		{revision = 2, operation = "upsert", kind = "comment", id = "comment_1", task_id = "task_1", chain_id = "chain_1", project_id = "p1", owner_user_id = "owner", body = sealed},
 		{revision = 3, operation = "upsert", kind = "handoff", id = "task_1", attempt_no = 3, task_id = "task_1", chain_id = "chain_1", project_id = "p1", owner_user_id = "owner", decisions = []string{sealed}, dead_ends = []string{sealed}},
 		{revision = 4, operation = "upsert", kind = "memory", id = "mem_1", project_ids = []string{"p2", "p1"}, owner_user_id = "owner", title = sealed},
@@ -87,16 +88,20 @@ agent_search_pages_mixed_scopes_locally_without_relay :: proc(t: ^testing.T) {
 	queued := make(map[string]int, allocator = context.temp_allocator)
 	for page_no in 0..<4 {
 		count := 0
-		for kind in ([?]string{"task", "comment", "decision", "dead_end", "agent", "memory"}) {
+		for kind in ([?]string{"task", "comment", "decision", "dead_end", "hiccup", "agent", "memory"}) {
 			for hit in agent_search_test_group(result, kind) {
 				obj := hit.(json.Object)
 				id := string(obj["id"].(json.String))
 				queued[id] += 1
 				count += 1
-				{
-					testing.expect_value(t, obj["source"].(json.String) or_else "", json.String("bridge"))
-					testing.expect(t, strings.contains(string(obj["preview"].(json.String) or_else ""), "quasar"))
+				if kind == "hiccup" {
+					evidence := obj["evidence"].(json.Object) or_else nil
+					testing.expect_value(t, evidence["task_id"].(json.String) or_else "", "task_1")
+					testing.expect_value(t, evidence["event_id"].(json.Integer) or_else 0, json.Integer(8))
+					testing.expect_value(t, evidence["attempt_no"].(json.Integer) or_else 0, json.Integer(1))
 				}
+				testing.expect_value(t, obj["source"].(json.String) or_else "", json.String("bridge"))
+				testing.expect(t, strings.contains(string(obj["preview"].(json.String) or_else ""), "quasar"))
 			}
 		}
 		testing.expect(t, count <= 2)
@@ -104,8 +109,8 @@ agent_search_pages_mixed_scopes_locally_without_relay :: proc(t: ^testing.T) {
 		result = agent_search_test_request(t, &state, fmt.tprintf(`{{%s,"cursor":"%s"}}`, base, token))
 		token = agent_search_test_next(result)
 	}
-	testing.expect_value(t, len(queued), 4)
-	for id in ([?]string{"task_1", "comment_1", "task_1:3:decision:1", "task_1:3:dead_end:1"}) do testing.expect_value(t, queued[id], 1)
+	testing.expect_value(t, len(queued), 5)
+	for id in ([?]string{"task_1", "comment_1", "task_1:3:decision:1", "task_1:3:dead_end:1", "task_1:event:8:blocker"}) do testing.expect_value(t, queued[id], 1)
 	testing.expect_value(t, token, "")
 
 	// A project-only scope can find a memory with that project in its list.
@@ -172,7 +177,8 @@ recall_citation_ids_round_trip_in_lexical_search_and_recall :: proc(t: ^testing.
 		sealed[i] = strings.clone(armor, context.temp_allocator)
 	}
 	documents := []contracts.Recall_Feed_Document{
-		{revision = 1, operation = "upsert", kind = "task", id = "task_ref", task_id = "task_ref", owner_user_id = "owner", title = sealed[0]},
+		{revision = 1, operation = "upsert", kind = "task", id = "task_ref", task_id = "task_ref", owner_user_id = "owner", title = sealed[0], history_complete = true,
+			history = []contracts.Recall_Feed_History_Source{{kind = "blocked", event_id = 9, attempt_no = 2, text = sealed[2]}}},
 		{revision = 2, operation = "upsert", kind = "handoff", id = "task_ref", attempt_no = 2, task_id = "task_ref", owner_user_id = "owner",
 			summary = sealed[1], decisions = sealed[2:3], dead_ends = sealed[3:4]},
 	}
@@ -188,7 +194,7 @@ recall_citation_ids_round_trip_in_lexical_search_and_recall :: proc(t: ^testing.
 		return typed.data
 	}
 	initial := agent_search_test_request(t, &state, `{"query":"orbital","scopes":"task"}`)
-	for kind in ([?]string{"handoff", "decision", "dead_end"}) {
+	for kind in ([?]string{"handoff", "decision", "dead_end", "hiccup"}) {
 		citations := agent_search_test_group(initial, kind)
 		if !testing.expect_value(t, len(citations), 1) do continue
 		id := citations[0].(json.Object)["id"].(json.String)

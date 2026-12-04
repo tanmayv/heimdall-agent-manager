@@ -42,6 +42,9 @@ bridge_recall_feed_fetch :: proc(after: i64) -> (string, bool) {
 // keyring resets the index and replays from zero.
 recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Recall_Feed_Document, kr: ^vault.Vault_Keyring) -> bool {
 	if !task_chain_search_index_delete(index, wire.id, wire.revision, wire.kind, wire.attempt_no) do return false
+	if wire.kind == "task" && (wire.operation == "delete" || wire.history_complete) {
+		if !recall_history_delete(index, wire) do return false
+	}
 	if wire.operation == "delete" do return true
 	doc := wire
 	doc.acceptance = slice.clone(wire.acceptance, context.temp_allocator)
@@ -93,7 +96,8 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 		for item in doc.acceptance do append(&parts, item)
 		d.description = strings.join(parts[:], "\n")
 		defer recall_feed_destroy_plain(d.description)
-		return task_chain_search_index_upsert(index, d)
+		if !task_chain_search_index_upsert(index, d) do return false
+		return !doc.history_complete || recall_history_index(index, d, doc.history, doc.history_attempt_limit, kr)
 	case "memory":
 		d.description = strings.join({doc.description, doc.body}, "\n")
 		defer recall_feed_destroy_plain(d.description)
@@ -117,7 +121,6 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 	return false
 }
 
-@(private="file")
 recall_feed_destroy_plain :: proc(value: string) {
 	if value != "" do crypto.zero_explicit(raw_data(value), len(value))
 	delete(value)
@@ -138,6 +141,7 @@ recall_feed_apply_page :: proc(index: ^Task_Chain_Search_Index, page: contracts.
 		case "task", "comment", "memory": if doc.attempt_no != 0 do return false
 		case: return false
 		}
+		if (doc.history_complete || len(doc.history) > 0) && (doc.kind != "task" || doc.operation != "upsert") do return false
 		last = doc.revision
 	}
 	if len(page.documents) == 0 {
