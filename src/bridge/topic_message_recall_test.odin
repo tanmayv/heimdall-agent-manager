@@ -268,3 +268,17 @@ topic_bootstrap_cold_feed_reads_sealed_topic_pages :: proc(t: ^testing.T) {
 	defer delete(locked)
 	testing.expect_value(t, locked, "Ordinary memories")
 }
+
+@(test)
+topic_bootstrap_publication_drops_only_the_revoked_suffix :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{vault_generation=7}
+	base :: "ordinary memory"
+	suffix :: "\n## About the user\nUseful profile"
+	file := Bridge_Bootstrap_File{content=base+suffix, topic_bytes=len(suffix), topic_generation=7}
+	testing.expect_value(t, bridge_bootstrap_topic_visible(file, &state), base+suffix)
+	state.vault_generation = 8
+	testing.expect_value(t, bridge_bootstrap_topic_visible(file, &state), base)
+	file.topic_generation = 8
+	state.vault_locked = true
+	testing.expect_value(t, bridge_bootstrap_topic_visible(file, &state), base)
+}

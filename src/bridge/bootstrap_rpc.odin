@@ -48,12 +48,8 @@ bridge_bootstrap_fileset_store_put :: proc(instance_id, provider: string, files:
 	}
 	cloned := make([dynamic]Bridge_Bootstrap_File)
 	for f in files {
-		content := f.content
-		topic_bytes := f.topic_bytes
-		if topic_bytes > 0 && !bridge_bootstrap_topic_generation_current(f.topic_generation) {
-			content = content[:len(content)-f.topic_bytes]
-			topic_bytes = 0
-		}
+		content := bridge_bootstrap_topic_visible(f)
+		topic_bytes := f.topic_bytes if len(content) == len(f.content) else 0
 		append(&cloned, Bridge_Bootstrap_File{
 			file_id       = strings.clone(f.file_id),
 			relative_path = strings.clone(f.relative_path),
@@ -67,11 +63,29 @@ bridge_bootstrap_fileset_store_put :: proc(instance_id, provider: string, files:
 	bridge_bootstrap_filesets[strings.clone(instance_id)] = Bridge_Bootstrap_Fileset_Entry{instance_id = strings.clone(instance_id), provider = strings.clone(provider), files = cloned}
 }
 
-bridge_bootstrap_topic_generation_current :: proc(generation: i64) -> bool {
-	state := &bridge_task_chain_search_state
-	if !sync.rw_mutex_try_shared_lock(&state.mutex) do return false
+bridge_bootstrap_topic_visible_locked :: proc(file: Bridge_Bootstrap_File, state: ^Task_Chain_Search_State) -> string {
+	if file.topic_bytes > 0 && (state.vault_locked || state.vault_generation != file.topic_generation) {
+		return file.content[:len(file.content)-file.topic_bytes]
+	}
+	return file.content
+}
+
+bridge_bootstrap_topic_visible :: proc(file: Bridge_Bootstrap_File, state_arg: ^Task_Chain_Search_State = nil) -> string {
+	if file.topic_bytes == 0 do return file.content
+	state := state_arg if state_arg != nil else &bridge_task_chain_search_state
+	// A temporary writer is not a vault transition. Wait for the short
+	// verification section instead of throwing away a still-current suffix.
+	sync.rw_mutex_shared_lock(&state.mutex)
 	defer sync.rw_mutex_shared_unlock(&state.mutex)
-	return !state.vault_locked && state.vault_generation == generation
+	return bridge_bootstrap_topic_visible_locked(file, state)
+}
+
+bridge_bootstrap_write_file :: proc(path: string, file: Bridge_Bootstrap_File) -> os.Error {
+	if file.topic_bytes == 0 do return os.write_entire_file(path, transmute([]byte)file.content)
+	state := &bridge_task_chain_search_state
+	sync.rw_mutex_shared_lock(&state.mutex)
+	defer sync.rw_mutex_shared_unlock(&state.mutex)
+	return os.write_entire_file(path, transmute([]byte)bridge_bootstrap_topic_visible_locked(file, state))
 }
 
 // Already materialized run-directory files are outside the index. Scrub any
@@ -81,8 +95,9 @@ bridge_bootstrap_forget_topic_context :: proc() {
 	defer sync.mutex_unlock(&bridge_bootstrap_fileset_mutex)
 	for _, entry in bridge_bootstrap_filesets {
 		for &file in entry.files {
-			if file.topic_bytes == 0 || bridge_bootstrap_topic_generation_current(file.topic_generation) do continue
-			base := strings.clone(file.content[:len(file.content)-file.topic_bytes])
+			visible := bridge_bootstrap_topic_visible(file)
+			if len(visible) == len(file.content) do continue
+			base := strings.clone(visible)
 			recall_feed_destroy_plain(file.content)
 			file.content = base
 			file.topic_bytes = 0
@@ -143,7 +158,7 @@ bridge_bootstrap_fileset_store_write_run_dir :: proc(instance_id, run_dir: strin
 			parent := full[:slash]
 			_ = bridge_make_directory_all(parent)
 		}
-		write_err := os.write_entire_file(full, transmute([]byte)f.content)
+		write_err := bridge_bootstrap_write_file(full, f)
 		if f.mode == 0o755 && write_err == nil {
 			bridge_os_make_owner_executable(full)
 		}
@@ -167,7 +182,7 @@ bridge_bootstrap_fileset_file_json :: proc(instance_id, file_id: string) -> (str
 		strings.write_string(&b, "\",\"kind\":\""); bridge_local_write_json_string(&b, f.kind)
 		strings.write_string(&b, "\",\"relative_path\":\""); bridge_local_write_json_string(&b, f.relative_path)
 		strings.write_string(&b, "\",\"mode\":"); fmt.sbprintf(&b, "%d", f.mode)
-		strings.write_string(&b, ",\"content\":\""); bridge_local_write_json_string(&b, f.content)
+		strings.write_string(&b, ",\"content\":\""); bridge_local_write_json_string(&b, bridge_bootstrap_topic_visible(f))
 		strings.write_string(&b, "\"}")
 		return strings.to_string(b), true
 	}

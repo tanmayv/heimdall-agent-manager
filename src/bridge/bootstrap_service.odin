@@ -1088,7 +1088,7 @@ bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bo
 			parent := full[:slash]
 			_ = bridge_make_directory_all(parent)
 		}
-		if os.write_entire_file(full, transmute([]byte)f.content) != nil {
+		if bridge_bootstrap_write_file(full, f) != nil {
 			return Bridge_Bootstrap_Result{ok = false, stage = "write_run_dir", detail = strings.concatenate({"failed to write ", rel})}
 		}
 		if f.kind == "TASK_MD" do bridge_bootstrap_store_task_marker(clean, f)
