@@ -65,7 +65,7 @@ The prompt is what you (or another agent) will read later with no memory of this
 
 ### Hygiene sweep
 - The recurring check for stale chains and things needing attention. What it looks for and what it may do: `ninjy-chain-hygiene`, “The sweep”. Offer it once as described there; create it only after a yes:
-  `./bin/ham-ctl automations create --name "Hygiene sweep" --target bot --trigger "cron:0 9 * * *@<user timezone>" --prompt "Run the sweep in ninjy-chain-hygiene and send its one message. Send nothing if nothing needs the user."`
+  `./bin/ham-ctl automations create --name "Hygiene sweep" --target bot --trigger "cron:0 9 * * *@<user timezone>" --prompt "Run the sweep in ninjy-chain-hygiene and send its one report, including any new automatic archives. Send nothing if the sweep has no findings."`
 
 ### Failure alert for one chain
 - `./bin/ham-ctl automations create --name "Failure alert: <chain title>" --target bot --trigger "event:chain.state,state=eq:failed" --entity <chain_id> --prompt "Chain {{event.entity.id}} failed. Fetch its title and the failed task, and tell the user what failed and the options."`

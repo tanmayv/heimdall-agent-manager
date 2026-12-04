@@ -129,6 +129,7 @@ bridge_task_chain_search_parse_changes :: proc(body: string, kr: ^vault.Vault_Ke
 				chain_id = strings.clone(chain_id), project_id = bridge_provider_json_extract_string(object, "project_id", ""),
 				status = bridge_provider_json_extract_string(object, "status", ""), source_revision = i64(revision),
 				updated_at = bridge_provider_json_extract_string(object, "updated_at", ""), title = title, description = description,
+				digest_completion_id = bridge_chain_digest_receipt_id(object, description_ciphertext, description),
 			}
 		}
 		append(&out, change)
@@ -192,6 +193,7 @@ bridge_task_chain_search_parse_feed :: proc(body: string, kr: ^vault.Vault_Keyri
 			updated_at = bridge_provider_json_extract_string(object, "updated_at", ""),
 			title = title,
 			description = description,
+			digest_completion_id = bridge_chain_digest_receipt_id(object, description_ciphertext, description),
 		})
 	}
 	return documents_out[:], deleted_out[:], i64(next_int), has_more, true
@@ -242,7 +244,7 @@ bridge_task_chain_search_refresh_once :: proc() {
 		changes: []Task_Chain_Search_Change
 		next_revision: i64
 		has_more, parsed := false, false
-		if !ready {
+		if after_revision == 0 {
 			documents, deleted, next_revision, has_more, parsed = bridge_task_chain_search_parse_feed(body, &kr)
 		} else {
 			changes, next_revision, has_more, parsed = bridge_task_chain_search_parse_changes(body, &kr)
@@ -252,13 +254,8 @@ bridge_task_chain_search_refresh_once :: proc() {
 			if ready do bridge_task_chain_search_mark_stale()
 			return
 		}
-		applied := false
-		if !ready {
-			applied = bridge_task_chain_search_rebuild(documents, next_revision, vault_generation)
-			ready = applied
-		} else {
-			applied = bridge_task_chain_search_apply_ordered_changes(changes, next_revision, vault_generation)
-		}
+		applied := bridge_chain_search_publish_page(documents, changes, after_revision, next_revision, vault_generation)
+		ready = true if applied else ready
 		bridge_task_chain_search_documents_destroy(documents)
 		bridge_task_chain_search_strings_destroy(deleted)
 		bridge_task_chain_search_changes_destroy(changes)

@@ -135,6 +135,7 @@ access never substitutes for a verdict. Unpublish is unsupported.
   the chain status. Any agent instance of the chain's owner may do this; chain membership
   and the coordinator role are not required. Cancel with `task-chain set-status cancelled --chain <id>` (there is no standalone chain cancel verb). Completion uses `task-chain complete` with a work revision and final summary.
 - `task-chain archive [<chain-id>]` / `unarchive [<chain-id>]` — archive or restore a chain (any agent instance of the chain's owner).
+- `task-chain archive-readiness [<chain-id>] [--after <cursor>]` — explain why a chain cannot auto-archive, or list completed and automatically archived chains for the owner. Follow `next_after` for more rows.
 - `task-chain pin <chain-id>` / `unpin <chain-id>` — pin a chain to the top of the sidebar.
 
 

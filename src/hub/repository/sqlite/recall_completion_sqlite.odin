@@ -109,7 +109,7 @@ recall_completion_insert_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: 
 	}
 	chain, project := recall_completion_text(stmt,0), recall_completion_text(stmt,1)
 	insert: sqlite3_stmt
-	if sqlite3_prepare_v2(impl.conn.db, "INSERT INTO recall_chain_digests(completion_id,digest) VALUES (?,?);", -1, &insert, nil) != SQLITE_OK do return false,"","",recall_completion_sql_error()
+	if sqlite3_prepare_v2(impl.conn.db, "INSERT INTO recall_chain_digests(completion_id,digest,tracks_proposals) VALUES (?,?,1);", -1, &insert, nil) != SQLITE_OK do return false,"","",recall_completion_sql_error()
 	defer sqlite3_finalize(insert)
 	sqlite3_bind_int64(insert, 1, id)
 	bind_text(insert, 2, digest)
@@ -117,21 +117,21 @@ recall_completion_insert_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: 
 	return true,chain,project,{}
 }
 
-recall_completion_digest_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, chain_id: string) -> (string, domain.Domain_Error) {
+recall_completion_digest_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, chain_id: string) -> (string, i64, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	stmt: sqlite3_stmt
-	sql :: `SELECT d.digest FROM task_chains c JOIN recall_chain_digests d ON d.completion_id=(` + RECALL_CURRENT_COMPLETION + `)
+	sql :: `SELECT d.digest,d.completion_id FROM task_chains c JOIN recall_chain_digests d ON d.completion_id=(` + RECALL_CURRENT_COMPLETION + `)
 	WHERE c.owner_user_id=? AND c.chain_id=? AND c.status IN ('completed','archived');`
-	if sqlite3_prepare_v2(impl.conn.db, cstring(sql), -1, &stmt, nil) != SQLITE_OK do return "",recall_completion_sql_error()
+	if sqlite3_prepare_v2(impl.conn.db, cstring(sql), -1, &stmt, nil) != SQLITE_OK do return "",0,recall_completion_sql_error()
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(owner))
 	bind_text(stmt, 2, chain_id)
 	rc := sqlite3_step(stmt)
-	if rc == SQLITE_DONE do return "",{}
-	if rc != SQLITE_ROW do return "",recall_completion_sql_error()
-	return strings.clone(column_text_unowned(stmt,0),context.temp_allocator),{}
+	if rc == SQLITE_DONE do return "",0,{}
+	if rc != SQLITE_ROW do return "",0,recall_completion_sql_error()
+	return recall_completion_text(stmt,0),sqlite3_column_int64(stmt,1),{}
 }
 
 recall_completion_sql_error :: proc() -> domain.Domain_Error {

@@ -134,3 +134,27 @@ is a separate operation that needs its own approval.
 Write a `retention.Policy` (name, days, list, may-delete check, batch delete) and call
 `retention.register` in `src/hub/app/wiring.odin`. `list` must page by `(settled time, id)`
 on an index. `may_delete` must return an error, never "yes", when it cannot read the source.
+
+
+## Automatic chain archive
+
+The Hub's reaper archives completed chains after 14 idle days by default.
+Set `--chain-archive-idle-days N` on the Hub to override the threshold or `0`
+to disable automatic archive. Idle time starts at the latest of completion,
+chain and conversation activity, task updates, and task comments. Finishing
+a digest or deciding its proposals does not restart the idle clock.
+
+The Hub checks that work is done or excluded, there are no leases or unresolved
+merges, an unlocked Bridge committed the sealed digest to its local index,
+and the digest's pending memory proposals have been decided. The receipt holds
+only a completion ID and records that indexing succeeded at least once. It
+does not imply that a Bridge is online or has an unlocked vault now.
+
+Run `ham-ctl task-chain archive-readiness <chain-id>` to see the blockers for
+one chain. Omit the ID for the owner-scoped hygiene report, which includes
+the timestamps of current automatic archives, and pass `--after <next_after>`
+for the next page. The HTTP equivalent is
+`GET /api/v1/task-chains/archive-readiness?chain_id=<id>` or
+`GET /api/v1/task-chains/archive-readiness?after=<cursor>`. Archive preserves
+source material. `ham-ctl task-chain unarchive <chain-id>` restores it to
+active with the normal unarchive behavior.

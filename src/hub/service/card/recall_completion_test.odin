@@ -85,6 +85,8 @@ test_recall_completion_proposes_once_pending_and_project_scoped :: proc(t: ^test
 		err := content.recall_completion_save(&h.content_svc,auth,payload)
 		if !testing.expect(t,err.code==.None,err.message) do return
 	}
+	archive, archive_err := h.tasks.chain_archive_facts(h.tasks.ctx, PH_OWNER, "chain_compact")
+	testing.expect(t,archive_err.code==.None && archive.proposals_pending,archive_err.message)
 	rows, err := iface.content_list_memories(&h.content,PH_OWNER)
 	if !testing.expect(t,err.code==.None && len(rows)==3,err.message) do return
 	for row in rows {

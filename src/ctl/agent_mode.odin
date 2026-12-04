@@ -336,6 +336,9 @@ ctl_v2_task_chain :: proc(endpoint, token: string, tokens, args: []string) {
 		append(&fields, json_kv("status", status))
 		if v := option_value(args, "--chain", ""); v != "" do append(&fields, json_kv("chain_id", v))
 		ctl_agent_call(endpoint, token, "agent.task_chain.set_status", json_object_from_slice(fields[:]))
+	case "archive-readiness":
+		id, after := chain_archive_cli_params(args,pos(tokens,1))
+		ctl_agent_call_and_decrypt(endpoint,token,"agent.task_chain.archive_readiness",json_object(json_kv("chain_id",id),json_kv("after",after)),args)
 	case "archive":
 		cid := option_value(args, "--chain", pos(tokens, 1))
 		fields := make([dynamic]string)
@@ -2294,6 +2297,7 @@ print_help_task_chain :: proc() {
 	fmt.println("                                      instances occupied (n >= 2; 0 removes the cap), review-reserve")
 	fmt.println("                                      of them never taken by work (default 1, at most n - 1).")
 	fmt.println("  archive [<chain-id>]                Archive a task chain (any agent of the owner).")
+	fmt.println("  archive-readiness [<chain-id>] [--after <cursor>]  Check one chain or list the owner hygiene report.")
 	fmt.println("  unarchive [<chain-id>]              Restore an archived task chain to active (any agent of the owner).")
 	fmt.println("  publish <chain-id>                  Publish a DRAFT chain of your owner. Validates briefs; cascades")
 	fmt.println("                                      published to its tasks — until then nothing in the")

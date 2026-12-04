@@ -157,6 +157,11 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 			return Bridge_Agent_Route{kind = .Raw, http_method = .GET, path = route_path("api", "v1", "task-chains"), query = route_query({"project_id", pid})}
 		}
 		return Bridge_Agent_Route{kind = .Raw, http_method = .GET, path = route_path("api", "v1", "task-chains")}
+	case "agent.task_chain.archive_readiness":
+		id := bridge_local_extract_json_string(params, "chain_id", "", context.temp_allocator)
+		after := bridge_local_extract_json_string(params, "after", "", context.temp_allocator)
+		return Bridge_Agent_Route{kind=.Raw, http_method=.GET, path=route_path("api","v1","task-chains","archive-readiness"),
+			query=route_query({"chain_id",id},{"after",after})}
 	case "agent.task_chain.show":
 		// chain_id is optional: the hub defaults to the caller instance's own chain
 		// and returns the full chain (incl. description). No context-snapshot fallback.
@@ -452,7 +457,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.agents.instance_reconfigure", "agent.agents.instance_reconfigurations",
 	     "agent.agents.instance_reconfiguration_cancel",
 	     // task-chain + task
-	     "agent.task_chain.create", "agent.task_chain.list", "agent.task_chain.show", "agent.task_chain.set_title",
+	     "agent.task_chain.create", "agent.task_chain.list", "agent.task_chain.show", "agent.task_chain.archive_readiness", "agent.task_chain.set_title",
 	     "agent.task_chain.set_description", "agent.task_chain.set_status", "agent.task_chain.update",
 	     "agent.task_chain.set_summary", "agent.chain.summary", "agent.task_chain.get_summary",
 	     "agent.task_chain.propose", "agent.chain.propose",

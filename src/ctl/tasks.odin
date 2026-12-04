@@ -185,10 +185,11 @@ resolve_task_id :: proc(transport: Ctl_Transport, args: []string) -> string {
 
 print_task_chains_help :: proc(action: string) {
 	_ = action
-	fmt.println("usage: ham-ctl task-chains <list|coordinated|create|show|update|members|summary|fleet|token-usage|directory|add-agent|publish|graph|depend|remove-dependency|scope|complete|reopen|archive|unarchive|pin|unpin>")
+	fmt.println("usage: ham-ctl task-chains <list|coordinated|create|show|update|members|summary|fleet|token-usage|directory|add-agent|publish|graph|depend|remove-dependency|scope|complete|reopen|archive|unarchive|archive-readiness|pin|unpin>")
 	fmt.println("  summary get [<chain-id>]                read the stored chain summary and its metadata (read-only)")
 	fmt.println("  summary set <text> | --stdin --chain ID replace the curated summary notes (<=60 lines)")
 	fmt.println("  coordinated [--agent-id <instance_id>]  list chains an agent coordinates (default: your own instance)")
+	fmt.println("  archive-readiness [<chain-id>] [--after <cursor>]  check one chain or list the owner hygiene report")
 	fmt.println("  fleet <list|set>                        manage chain fleet capacities")
 	fmt.println("  token-usage [<chain-id>]                per-agent + chain total token usage (JSON)")
     fmt.println("  graph [<chain-id>]                     read dependencies (with ids), scope and current work_revision")
@@ -289,6 +290,12 @@ ctl_task_chain_request_and_decrypt :: proc(transport: Ctl_Transport, req: Ctl_Re
 	ctl_tasks_request_and_decrypt(transport, req, args)
 }
 
+chain_archive_cli_params :: proc(args: []string, positional: string) -> (id, after: string) {
+	id = option_value(args, "--chain-id", option_value(args, "--chain", positional))
+	after = option_value(args, "--after", "")
+	return
+}
+
 ctl_task_chains_command :: proc(cmd: []string, args: []string) {
 	idx := 0
 	if len(cmd) > 0 && (cmd[0] == "task-chains" || cmd[0] == "task-chain" || cmd[0] == "chains" || cmd[0] == "chain") do idx = 1
@@ -301,6 +308,13 @@ ctl_task_chains_command :: proc(cmd: []string, args: []string) {
 
 	transport, ok := resolve_ctl_transport(args)
 	if !ok do return
+
+	if action == "archive-readiness" {
+		id, after := chain_archive_cli_params(args, pos(cmd[idx:],1))
+		ctl_task_chain_request_and_decrypt(transport, {method=.GET,path=ctl_api("task-chains","archive-readiness"),
+			query={{"chain_id",id},{"after",after}}}, args)
+		return
+	}
 
 	if ctl_is_mixed_work_verb(action) {
 		ctl_mixed_work_command(transport, action, args, pos(cmd[idx:], 1))

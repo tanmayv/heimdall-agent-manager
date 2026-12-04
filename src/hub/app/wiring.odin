@@ -167,6 +167,7 @@ App_Graph :: struct {
 	projects: project_service.Project_Service,
 	content: content_service.Content_Service,
 	taskchains: taskchain_service.Taskchain_Service,
+	chain_archive_sweep_cursor: string,
 	task_engine: taskv2.Service,
 	search: search_service.Search_Service,
 	push: push_service.Push_Service,
@@ -528,6 +529,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.content.title_nudge_cooldown_seconds = config.title_nudge_cooldown_seconds
 	graph.content.storage_check = budgets_service.storage_artifacts_check(&graph.budgets)
 	graph.taskchains = taskchain_service.new_taskchain_service_with_runtime(&graph.repos.taskchains, &graph.repos.agents, bridge_command_sink, &graph.clock, &graph.ids)
+	graph.taskchains.archive_idle_days = config.chain_archive_idle_days
 	graph.taskchains.agent_service = &graph.agents
 	graph.taskchains.event_bus = &graph.event_bus
 	// Task System v2 engine: events + fold + leases + timers + matcher. Every
@@ -935,6 +937,7 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	provider_service.acp_redetector_destroy(&graph.acp_redetector) // the handlers die with the graph
 	stop_graph_db_workers(graph)
 	delete(graph.actions.target_kinds,runtime.heap_allocator())
+	delete(graph.chain_archive_sweep_cursor,runtime.heap_allocator())
 	placement.service_destroy(&graph.placement)
 	bots_service.bots_service_destroy(&graph.bots)
 	channel.telegram_destroy(&graph.telegram)
@@ -1219,6 +1222,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", contracts.Recall_Completion_Path, rawptr(&graph.content_handlers), http.recall_completion_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains", rawptr(&graph.taskchain_handlers), http.create_task_chain_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains/search/relay", rawptr(&graph.bridge_handlers), http.task_chain_search_relay_handler)
+	http.router_add(&graph.router, "GET", contracts.Chain_Archive_Readiness_Path, rawptr(&graph.taskchain_handlers), http.chain_archive_readiness_handler)
+	http.router_add(&graph.router, "POST", contracts.Recall_Completion_Index_Path, rawptr(&graph.taskchain_handlers), http.recall_completion_index_receipt_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*", rawptr(&graph.taskchain_handlers), http.task_chain_detail_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/delivery", rawptr(&graph.taskchain_handlers), http.work_delivery_chain_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/tasks", rawptr(&graph.taskchain_handlers), http.work_delivery_pending_tasks_handler)

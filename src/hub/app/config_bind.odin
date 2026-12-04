@@ -3,6 +3,7 @@ package app
 import webhooks "odin_test:hub/service/webhooks"
 
 import "core:strings"
+import contracts "odin_test:contracts"
 import "core:encoding/json"
 import domain "odin_test:hub/domain"
 import actions "odin_test:hub/service/actions"
@@ -117,6 +118,7 @@ Hub_Config :: struct {
 	// bridge, a lost WS close, or a hub restart with a persisted DB). <=0 falls back
 	// to the default; it never blocks startup.
 	reaper_interval_seconds: int,
+	chain_archive_idle_days: int,
 	// Retention modes, "<policy>=off|dry-run|delete[,...]" (--retention /
 	// HEIMDALL_RETENTION). A policy not named here stays in dry run, which deletes
 	// nothing. An unknown policy or mode fails boot. See docs/retention.md.
@@ -226,6 +228,7 @@ default_config :: proc() -> Hub_Config {
 		device_auth_rate_limit = 10,
 		device_auth_rate_window = 60,
 		reaper_interval_seconds = 20,
+		chain_archive_idle_days = contracts.Chain_Archive_Default_Idle_Days,
 		title_nudge_cooldown_seconds = 3600,
 		coordinator_idle_completed_seconds = DEFAULT_COORDINATOR_IDLE_COMPLETED_SECONDS,
 		coordinator_idle_seconds = DEFAULT_COORDINATOR_IDLE_SECONDS,

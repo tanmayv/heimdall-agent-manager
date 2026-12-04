@@ -69,6 +69,7 @@ Task_Chain_Search_Document :: struct {
 	project_id: string,
 	status, chain_status: string,
 	source_revision: i64,
+	digest_completion_id: i64, // transport metadata only, never stored in the local index
 	event_id, related_event_id, scope_decision_id: i64,
 	updated_at: string,
 	title: string,

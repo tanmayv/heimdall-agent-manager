@@ -1,6 +1,13 @@
 package contracts
 
 Recall_Completion_Path :: "/api/v1/bridge/recall/completions"
+Recall_Completion_Index_Path :: "/api/v1/bridge/recall/completions/indexed"
+Recall_Completion_Index_Batch :: 500
+
+Recall_Completion_Index_Receipt :: struct {
+	completion_ids: []i64,
+}
+
 Recall_Completion_Batch :: 16
 Recall_Completion_Max_Proposals :: 4
 Recall_Completion_Memory_Page_Size :: 64

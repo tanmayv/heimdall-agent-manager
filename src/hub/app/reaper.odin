@@ -3,6 +3,8 @@ package app
 import "core:fmt"
 import "core:mem/virtual"
 import "core:time"
+import "core:strings"
+import "base:runtime"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import agent_service "odin_test:hub/service/agent"
@@ -18,6 +20,7 @@ import provider_service "odin_test:hub/service/provider"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import shell_session_svc "odin_test:hub/service/shell_session"
+import taskchain_service "odin_test:hub/service/taskchain"
 import vault_directory_service "odin_test:hub/service/vault_directory"
 
 // Former instance staleness threshold, retained for shell-retention comparisons.
@@ -97,6 +100,7 @@ reaper_loop :: proc(graph: ^App_Graph) {
 		// REQ-EA-3: once at startup, before the first interval, so an enrollment that
 		// was pending when the hub stopped is rolled back as soon as the hub is back.
 		reaper_sweep_pending_enrollments(graph)
+		reaper_auto_archive(graph)
 		// REQ-2: startup recovery for reconfigurations left mid-flight by a restart.
 		agent_service.reconcile_active_reconfigurations(&graph.agents)
 		fleet_application.reconcile(&graph.fleet)
@@ -172,6 +176,19 @@ attention_reconcile_report :: proc(what: string, stats: card_service.Attention_R
 	return false
 }
 
+// The cursor outlives the per-tick allocator. Revisit blocked chains on the next
+// round without allowing an early run of blocked candidates to starve later ones.
+reaper_auto_archive :: proc(graph: ^App_Graph) -> bool {
+	next, archived, err := taskchain_service.chain_archive_sweep(&graph.taskchains, graph.chain_archive_sweep_cursor)
+	if next != graph.chain_archive_sweep_cursor {
+		delete(graph.chain_archive_sweep_cursor, runtime.heap_allocator())
+		graph.chain_archive_sweep_cursor = strings.clone(next, runtime.heap_allocator())
+	}
+	for row in archived do http.publish_chain_event(&graph.event_bus,string(row.owner),string(row.id),"archived")
+	if err.code != .None do fmt.eprintfln("hub: chain auto-archive sweep failed: %s",err.message)
+	return err.code == .None
+}
+
 // reaper_sweep_once performs a single stale-instance sweep + event fan-out. Split
 // out from the loop so it stays trivially callable/testable and so app.run can
 // launch reaper_loop as a thread entry point.
@@ -202,6 +219,8 @@ reaper_sweep_once :: proc(graph: ^App_Graph) {
 	if _, retention_err := shell_session_svc.shell_session_sweep_terminal_rows(&graph.shell_session_service); retention_err.code != .None {
 		sweep_ok = false
 	}
+
+	if !reaper_auto_archive(graph) do sweep_ok = false
 
 	// REQ-SHELL-14: sessions on a bridge that is never coming back. Rides THIS sweep
 	// for the same reason the retention pass above does — the loop already runs, and a

@@ -12,7 +12,8 @@ Approval rules are in CLAUDE.md/AGENTS.md (“Confirm first”). Picking and mes
 |---|---|
 | Stop idle agents of a completed or stale chain | Without asking. Report it in the same message as the finding |
 | Ask a coordinator to complete a chain whose work is done | Without asking |
-| Archive or cancel a chain | Propose it, ask “Go ahead?”, wait for a yes |
+| Manually archive or cancel a chain | Propose it, ask “Go ahead?”, wait for a yes |
+| Report an automatic archive | No approval needed. The Hub only archives completed, archive-ready chains after the idle threshold |
 | Stop an agent that is working | Ask first (“Confirm first”) |
 | Complete another agent's chain yourself | Never. Completion belongs to its coordinator |
 
@@ -40,6 +41,13 @@ For each stale chain:
 3. Propose one of: archive (`./bin/ham-ctl task-chain archive <chain_id>`, reversible with `unarchive`), cancel (`./bin/ham-ctl task-chain set-status cancelled --chain <chain_id>`, for work the user abandoned), nudge the coordinator, or leave it. Ask “Go ahead?” per chain or for the listed set, and act only on the chains the user's yes covers.
 4. **Raise each stale chain once.** Before reporting, check `./bin/ham-ctl channel history --limit 50` for an earlier report of the same chain. Raise it again only when its state changed since, or the user asked to be reminded. A “leave it” answer is final for that chain until it changes.
 
+## Completed chains and automatic archives
+
+- Run `./bin/ham-ctl task-chain archive-readiness` during the sweep. Follow `next_after` with `--after <cursor>` until empty. Use `archive-readiness <chain_id>` to inspect one chain.
+- The Hub archives a completed chain after 14 idle days by default, only when its work is done or excluded, no claims or unresolved merges remain, a Bridge has indexed its sealed digest, and the distilled memory proposals are decided. The configured threshold is in `idle_days`. Hub operators can set `--chain-archive-idle-days N`, with `0` disabling automatic archive.
+- Put completed chains with `missing` items under “Waiting to archive”. Explain the returned reasons in plain language. For undecided memory proposals, point the user to approval or rejection even if a proposal expired from the attention deck. For a missing or unindexed digest, let an unlocked Bridge finish the index pass. Do not manually archive a blocked chain as part of the sweep.
+- Put newly auto-archived chains under “Cleaned up” with their titles and `auto_archived_at`, using recent channel history to avoid reporting the same archive twice. An auto-archive never deletes the chain. `./bin/ham-ctl task-chain unarchive <chain_id>` restores it to active when the user requests it.
+
 ## Needs your attention
 What the user must act on, across chains. Read `task-chain list`, then `task list --chain <chain_id>` and `task show <task_id>` for chains that qualify:
 - A task waiting for the user's review (`user_validation_count` above zero): task title and its chain; the verdict is theirs.
@@ -59,12 +67,13 @@ Do not repeat a suggestion the user declined; record the decline as a memory whe
 ## The sweep
 One pass over all chains, run when the user asks “what needs me?” or “clean up”, or when the hygiene automation fires.
 1. `./bin/ham-ctl task-chain list`. Classify each active chain: needs the user, stale, or fine.
-2. Do the actions that need no approval (complete requests, idle-agent stops).
+2. Read the completed-chain archive report and do the actions that need no approval (complete requests, idle-agent stops).
 3. Send ONE plain-text message (worded as in “Writing replies” in `ninjy-channel-communication`; split it by section if it is long), in this order, omitting empty sections:
    - Needs you: one line per item, by chain title.
    - Stale: one line per chain with where it stopped and the proposed action, then “Go ahead?”.
-   - Cleaned up: instances stopped, by chain.
+   - Waiting to archive: completed chains with missing items.
+   - Cleaned up: instances stopped and newly auto-archived chains, by title.
    - Worth improving: at most three suggestions.
 4. When every section is empty, send nothing if an automation triggered the sweep; answer “Nothing needs you.” if the user asked.
 
-**Offering the recurring sweep.** You wake only on messages, events and automations, so a recurring sweep needs a rule. Offer it once, the first time a sweep finds something or the user asks about cleanup: say it runs daily at a time they choose and sends a message only when something needs them. Create it only after a yes, as in `ninjy-automations`, “Hygiene sweep”. Record the answer as a memory so you never offer it twice.
+**Offering the recurring sweep.** You wake only on messages, events and automations, so a recurring sweep needs a rule. Offer it once, the first time a sweep finds something or the user asks about cleanup: say it runs daily at a time they choose and sends a message only when the sweep has something to report, such as a new automatic archive or an item that needs them. Create it only after a yes, as in `ninjy-automations`, “Hygiene sweep”. Record the answer as a memory so you never offer it twice.

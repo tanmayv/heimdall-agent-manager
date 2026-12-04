@@ -321,8 +321,12 @@ task_read_event_list_sqlite :: proc(ctx: rawptr, chain: domain.Task_Chain_ID, ow
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(chain)); bind_text(stmt, 2, string(owner)); bind_text(stmt, 3, string(focus))
 	out := make([dynamic]domain.Task_Event)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, event_from_stmt(stmt))
-	return out[:], {}
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do return out[:], {}
+		if rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "could not read chain task events")
+		append(&out, event_from_stmt(stmt))
+	}
 }
 
 // Only the two ownership-stop kinds, for tasks of the owner's chains (the same scope

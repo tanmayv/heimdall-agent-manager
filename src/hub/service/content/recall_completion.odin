@@ -59,11 +59,12 @@ recall_completion_save :: proc(s: ^Content_Service, auth: contracts.Auth_Context
 					target_id = ""
 				}
 			}
-			_, saved, save_err := create_memory(s, auth, {
+			memory, saved, save_err := create_memory(s, auth, {
 				body=p.body, title=p.title, evidence=p.evidence, type=.Fact, status="pending",
 				project_ids={domain.Project_ID(project)}, proposed_in_chain_id=chain, supersedes=target_id,
 			})
 			if !saved do return save_err
+			if link_err := repo.recall_completion_link_proposal(repo.ctx, input.completion_id, memory.memory_id); link_err.code != .None do return link_err
 		}
 	}
 	_, commit_err := iface.unit_of_work_commit(&uow)

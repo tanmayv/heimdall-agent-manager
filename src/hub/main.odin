@@ -5,6 +5,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import app "odin_test:hub/app"
+import contracts "odin_test:contracts"
 import bots "odin_test:hub/service/bots"
 import crashlog "odin_test:lib/crashlog"
 import platform "odin_test:hub/platform"
@@ -340,6 +341,15 @@ parse_args :: proc(config: ^app.Hub_Config) {
 				os.exit(2)
 			}
 			config.retention_modes = strings.clone(os.args[i + 1]); i += 1
+		} else if arg == "--chain-archive-idle-days" {
+			parsed, ok := 0, false
+			if i + 1 < len(os.args) do parsed, ok = strconv.parse_int(os.args[i + 1])
+			if !ok || parsed < 0 || parsed > contracts.Chain_Archive_Max_Idle_Days {
+				fmt.eprintfln("--chain-archive-idle-days requires an integer from 0 (off) through %d", contracts.Chain_Archive_Max_Idle_Days)
+				os.exit(2)
+			}
+			config.chain_archive_idle_days = parsed
+			i += 1
 		} else if arg == "--reaper-interval-seconds" && i + 1 < len(os.args) {
 			if parsed, ok := strconv.parse_int(os.args[i + 1]); ok do config.reaper_interval_seconds = int(parsed)
 			i += 1

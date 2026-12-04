@@ -58,6 +58,7 @@ Taskchain_Service :: struct {
 	// card_source removes a chain's cards when it is archived and brings them
 	// back when it is restored. Optional: empty in bare test services.
 	card_source: iface.Card_Source_Hook,
+	archive_idle_days: int,
 }
 
 // verb_begin / verb_end wrap a mutating taskchain verb in one unit of work.
@@ -837,7 +838,7 @@ engine_chain_closed :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Co
 // reopened chain with a human-readable [Chain Closed]/[Chain Reopened] notice.
 // Current chain/lease state is authoritative; the actor is not woken. MEM-6 spec
 // §4 #10. Call it only after commit (chain_status_effects_after_commit).
-broadcast_chain_status_notice :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status) {
+broadcast_chain_status_notice :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain: domain.Task_Chain, next: domain.Task_Chain_Status, automatic := false) {
 	if service.bridge_command_sink.send_runtime_command == nil || service.agents == nil do return
 	actor := auth.agent_instance_id if auth.kind == .Instance_Token else ""
 	members, merr := iface.taskchain_list_members_by_chain(service.repo, chain.chain_id, chain.owner_user_id)
@@ -849,11 +850,12 @@ broadcast_chain_status_notice :: proc(service: ^Taskchain_Service, auth: contrac
 	verb := "reopened" if reopened else "completed" if next == .Completed else ("cancelled" if next == .Cancelled else "archived")
 	actor_display := resolve_actor_display(service, actor)
 	defer delete(actor_display)
+	actor_label := "the automatic archive policy" if automatic else actor_display
 	title := strings.trim_space(chain.title)
 	if title == "" do title = string(chain.chain_id)
 	title_disp := truncate_runes(title, NOTICE_TITLE_MAX_RUNES)
 	defer delete(title_disp)
-	human_message := strings.concatenate({label, ` Task chain "`, title_disp, `" (`, string(chain.chain_id), ") was marked ", verb, " by ", actor_display, ". This notice may be stale. Run ham-ctl task-chain show ", string(chain.chain_id), " and ham-ctl lease next; current chain status and lease state are authoritative. Halt task activities only while the chain is closed; if active, continue according to your current lease."})
+	human_message := strings.concatenate({label, ` Task chain "`, title_disp, `" (`, string(chain.chain_id), ") was marked ", verb, " by ", actor_label, ". This notice may be stale. Run ham-ctl task-chain show ", string(chain.chain_id), " and ham-ctl lease next; current chain status and lease state are authoritative. Halt task activities only while the chain is closed; if active, continue according to your current lease."})
 	defer delete(human_message)
 
 	seen := make(map[string]bool)
@@ -2504,10 +2506,10 @@ complete_chain :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context
 
 fleet_profile_on_bridge :: taskv2.fleet_profile_on_bridge
 
-recall_completion_digest :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: string) -> (string, domain.Domain_Error) {
+recall_completion_digest :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: string) -> (string, i64, domain.Domain_Error) {
 	owner, ok, err := ownership.owner_from_auth(auth)
-	if !ok do return "", err
-	if auth.kind != .Bridge_Token do return "", domain.domain_error(.Forbidden, "bridge authentication is required")
-	if service.repo.recall_completion_digest == nil do return "", {}
+	if !ok do return "", 0, err
+	if auth.kind != .Bridge_Token do return "", 0, domain.domain_error(.Forbidden, "bridge authentication is required")
+	if service.repo.recall_completion_digest == nil do return "", 0, {}
 	return service.repo.recall_completion_digest(service.repo.ctx, owner, chain_id)
 }

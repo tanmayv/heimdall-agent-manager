@@ -3,6 +3,16 @@ package iface
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 
+Chain_Archive_Facts :: struct {
+	completion_id: i64,
+	indexed, proposals_pending: bool,
+	latest_comment_at, auto_archived_at: string,
+}
+Chain_Archive_Candidate :: struct {
+	owner: domain.User_ID,
+	id: domain.Task_Chain_ID,
+}
+
 Task_Chain_Get_Proc :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID) -> (domain.Task_Chain, bool, domain.Domain_Error)
 Task_Chain_List_By_Owner_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domain.Task_Chain, domain.Domain_Error)
 Task_Chain_Count_Pinned_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> (int, domain.Domain_Error)
@@ -72,7 +82,12 @@ Taskchain_Repository :: struct {
 	recall_completion_pending: proc(rawptr, domain.User_ID, string, i64) -> ([]contracts.Recall_Completion_Source, domain.Domain_Error),
 	recall_completion_memories: proc(rawptr, domain.User_ID, i64, i64, string) -> (contracts.Recall_Completion_Memory_Page, domain.Domain_Error),
 	recall_completion_insert: proc(rawptr, domain.User_ID, i64, string, i64) -> (bool, string, string, domain.Domain_Error),
-	recall_completion_digest: proc(rawptr, domain.User_ID, string) -> (string, domain.Domain_Error),
+	recall_completion_digest: proc(rawptr, domain.User_ID, string) -> (string, i64, domain.Domain_Error),
+	recall_completion_link_proposal: proc(rawptr, i64, string) -> domain.Domain_Error,
+	recall_completion_index_receipt: proc(rawptr, domain.User_ID, []i64) -> domain.Domain_Error,
+	chain_archive_facts: proc(rawptr, domain.User_ID, string) -> (Chain_Archive_Facts, domain.Domain_Error),
+	chain_archive_candidates: proc(rawptr, domain.User_ID, string, string, int) -> ([]Chain_Archive_Candidate, domain.Domain_Error),
+	chain_archive_record: proc(rawptr, domain.User_ID, i64, string) -> domain.Domain_Error,
 	save_task: Task_Save_Proc,
 	insert_task: Task_Save_Proc,
 	get_task: Task_Get_Proc,

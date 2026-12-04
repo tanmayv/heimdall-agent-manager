@@ -154,7 +154,7 @@ recall_completion_round_trip_compacts_and_restores :: proc(t: ^testing.T) {
 	if !apply(t,&repo,&index,&kr) do return
 	testing.expect_value(t,search(t,&index,"indium"),0)
 	testing.expect(t,search(t,&index,"zirconium") > 0)
-	digest, _ := repo.recall_completion_digest(repo.ctx,"owner",source.chain_id)
+	digest, _, _ := repo.recall_completion_digest(repo.ctx,"owner",source.chain_id)
 	testing.expect_value(t,digest,built.digest)
 	testing.expect(t,task_chain_search_index_upsert(&index,{chain_id=source.chain_id, owner_user_id="owner",status="completed",description=plain,source_revision=1}))
 	warm := usage(&index)
@@ -170,7 +170,7 @@ recall_completion_round_trip_compacts_and_restores :: proc(t: ^testing.T) {
 	testing.expect(t,task_chain_search_index_upsert(&index,{chain_id=source.chain_id,owner_user_id="owner",status="active",source_revision=3}))
 	if !apply(t,&repo,&index,&kr) do return
 	testing.expect_value(t,search(t,&index,"indium"),1)
-	absent, _ := repo.recall_completion_digest(repo.ctx,"owner",source.chain_id)
+	absent, _, _ := repo.recall_completion_digest(repo.ctx,"owner",source.chain_id)
 	testing.expect_value(t,absent,"")
 	if !testing.expect(t,sqlite.exec(&conn,fmt.tprintf(`UPDATE task_chains SET status='completed',completed_at='3',completion_summary='%s' WHERE chain_id='chain_compact';`,outcome))) do return
 	next, next_err := repo.recall_completion_pending(repo.ctx,"owner","bridge",0)
