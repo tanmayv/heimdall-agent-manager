@@ -1,0 +1,12 @@
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+.board { display: flex; flex-direction: column; height: 100%; font: 14px system-ui, sans-serif; }
+.board-bar { display: flex; min-height: 46px; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 0 18px; background: #171c20; color: #f7faf9; }
+.board-name { font-weight: 750; letter-spacing: .02em; }
+.board-name span { color: #abb8b5; font-weight: 400; margin-left: .7rem; }
+.status { color: #cbd2d0; white-space: nowrap; font-size: .82rem; }
+.status.live::before { content: ""; display: inline-block; margin-right: .5rem; margin-bottom: 1px;
+  width: .45rem; height: .45rem; border-radius: 50%; background-color: #63d3ac; }
+.notice { background: #fff5df; color: #523a12; padding: 6px 18px; }
+.canvas { position: relative; flex: 1; min-height: 0; }
