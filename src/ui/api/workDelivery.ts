@@ -80,7 +80,7 @@ export interface DeliveryDetailRef {
   landed_evidence: 'ancestor' | 'content' | 'none' | null;
   cross_copy: { state: 'same' | 'different'; other_clone_ids: string[] } | null;
   diffstat: { files: number; insertions: number; deletions: number; truncated: boolean } | null;
-  as_of: string;
+  as_of: string | null;
 }
 export interface DeliveryOrphan {
   clone_id: string;

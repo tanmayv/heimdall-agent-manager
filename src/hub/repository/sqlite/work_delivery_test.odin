@@ -1353,10 +1353,11 @@ test_wd_details_saved_peer_scope_index_and_statement_count :: proc(t: ^testing.T
 		  SELECT 'noise_'||x,'chain_a','alice','noise','','' FROM n
 		`,scale)))
 		testing.expect(t,exec(&f.conn,`
-		  INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
-		  SELECT t.task_id,c.clone_id,'dir_b','ticket/first','','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',2,0,0,0
+		  INSERT OR IGNORE INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
+		  SELECT t.task_id,c.clone_id,'dir_b','ticket/first','','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',2,0,0,0,c.bridge_id
 		  FROM tasks t JOIN vcs_clones c ON c.bridge_id='bridge_b' WHERE t.task_id LIKE 'noise_%'
 		`))
+		testing.expect_value(t,wd_scalar(&f,"SELECT count(*) FROM task_work_refs WHERE task_id GLOB 'noise_*'"),i64(scale))
 		info: WD_Trace
 		wd_trace(f.conn.db,1,wd_test_trace,&info)
 		got, read_err := wd_directory_details(&f.conn,"alice","chain_a","dir_a","bridge_a",r.task_id)
@@ -1392,8 +1393,8 @@ test_wd_details_saved_peer_scope_index_and_statement_count :: proc(t: ^testing.T
 
 	testing.expect(t,exec(&f.conn,`
 	  WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<55)
-	  INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at)
-	  SELECT 'task_0000',c.clone_id,'dir_a',printf('cap/%02d',n.x),'','',2,0,0,0
+	  INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
+	  SELECT 'task_0000',c.clone_id,'dir_a',printf('cap/%02d',n.x),'','',2,0,0,0,c.bridge_id
 	  FROM n JOIN vcs_clones c ON c.bridge_id='bridge_a'
 	`))
 	capped, capped_err := wd_directory_details(&f.conn,"alice","chain_a","dir_a","bridge_a",r.task_id)

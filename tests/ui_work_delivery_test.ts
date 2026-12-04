@@ -149,7 +149,7 @@ test('Relay v1 uses clone and branch together, preserves null and zero, and igno
     });
     responses.set(relay, { ...available, future_addition: 'ignored', refs: [
       { ...observation, cross_copy: { state: 'different', other_clone_ids: ['8'] }, future_addition: 'ignored' },
-      { ...observation, clone_id: '8', ahead: null, behind: null, dirty_files: null, cross_copy: { state: 'same', other_clone_ids: [] } },
+      { ...observation, clone_id: '8', ahead: null, behind: null, dirty_files: null, as_of: null, cross_copy: { state: 'same', other_clone_ids: [] } },
       { ...observation, branch: 'ticket/older', head_sha: 'moved-since-report', ahead: 67 },
     ] });
     await render(React.createElement(components.ChainDeliveryView, { chainId: 'main', keys: new Map() }));
@@ -158,6 +158,7 @@ test('Relay v1 uses clone and branch together, preserves null and zero, and igno
     assert.deepEqual(cells.map((row) => [row[3], row[4]]), [['2 / 0', '0'], ['— / —', '—'], ['— / —', '—']]);
     assert.match(cells[0][1] || '', /Copies differ$/);
     assert.doesNotMatch(cells[1][1] || '', /Copies/);
+    assert.equal(container.querySelectorAll('tbody tr')[1]?.querySelector('time')?.getAttribute('datetime'), ref.reported_at);
     assert.deepEqual(requests, [route, relay]);
   });
 });
