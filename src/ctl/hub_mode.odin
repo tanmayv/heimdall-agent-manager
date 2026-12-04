@@ -13,6 +13,7 @@ ctl_hub_user_mode :: proc(cmd: []string, args: []string) {
 	if len(cmd) > 0 && cmd[0] == "hub" do idx = 1
 	if idx >= len(cmd) || has_flag(args, "--help") || has_flag(args, "-h") || (idx < len(cmd) && cmd[idx] == "help") { print_hub_help(cmd[idx:]); return }
 	resource := cmd[idx]
+	if resource == "topic" && idx+1 < len(cmd) && cmd[idx+1] == "help" { print_help_topic(); return }
 	action := ""
 	if idx + 1 < len(cmd) do action = cmd[idx + 1]
 	if action == "help" { print_hub_help(cmd[idx:]); return }
@@ -39,6 +40,7 @@ ctl_hub_user_mode :: proc(cmd: []string, args: []string) {
 	}
 	if resource == "projects" || resource == "project" { ctl_hub_projects(hub, action, args); return }
 	if resource == "artifacts" || resource == "artifact" { ctl_hub_artifacts(hub, cmd[idx + 1:], args); return }
+	if resource == "topic" { ctl_hub_topic(hub, cmd[idx+1:], args); return }
 	if resource == "memories" || resource == "memory" { ctl_hub_memories(hub, cmd[idx + 1:], args); return }
 	if resource == "cards" || resource == "card" { ctl_hub_cards(hub, cmd[idx + 1:], args); return }
 	if resource == "issues" || resource == "issue" { ctl_issues_command(cmd[idx:], args); return }

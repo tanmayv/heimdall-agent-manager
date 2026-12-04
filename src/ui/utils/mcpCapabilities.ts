@@ -11,6 +11,8 @@ export const MCP_CAPABILITIES = [
   // Append-only, as in vault.CONTROL_SCOPE_CAPABILITIES: the order is signed into consent.
   ['mcp:apps:read', 'Read apps and scripts: status, runs and which secrets are set (never their values)'],
   ['mcp:apps:write', 'Create and configure apps, start and stop them, and run scripts with plain inputs'],
+  ['mcp:topics:read', 'Read sealed knowledge topics'],
+  ['mcp:topics:write', 'Create sealed topics, add sections and propose topic changes'],
 ] as const;
 
 /**

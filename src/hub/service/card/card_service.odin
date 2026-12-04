@@ -360,6 +360,7 @@ new_card_service :: proc(
 }
 
 create_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, input: Card_Input) -> (domain.Card, bool, domain.Domain_Error) {
+	if input.provider == TOPIC_CHANGE_PROVIDER do return {}, false, domain.domain_error(.Forbidden, "knowledge topic cards are created by topic proposals")
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return domain.Card{}, false, err
 
@@ -668,6 +669,9 @@ get_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card
 	if ok2, e := ownership.require_owner(auth, c.owner_user_id); !ok2 {
 		return domain.Card{}, false, e
 	}
+	if c.provider == TOPIC_CHANGE_PROVIDER && !topic_card_owner_auth(auth) {
+		return {}, false, domain.domain_error(.Not_Found, "card not found")
+	}
 	return c, true, domain.Domain_Error{}
 }
 
@@ -690,6 +694,7 @@ list_cards :: proc(s: ^Card_Service, auth: contracts.Auth_Context, filter: Card_
 	now := platform.clock_now(s.clock)
 
 	for c in all {
+		if c.provider == TOPIC_CHANGE_PROVIDER && !topic_card_owner_auth(auth) do continue
 		card := c
 		if card.status == domain.CARD_STATUS_PENDING {
 			guard_ok, _ := evaluate_guard(s, owner, card)
@@ -741,6 +746,9 @@ update_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	// Both can take a card off the user's lists, which is a delete.
 	if (input.has_status || input.has_ttl_at) && !contracts.is_user_auth(auth) {
 		return {}, false, domain.domain_error(.Forbidden, "only the owner may change a card's status or expiry")
+	}
+	if card.provider == TOPIC_CHANGE_PROVIDER || (input.has_provider && input.provider == TOPIC_CHANGE_PROVIDER) {
+		return {}, false, domain.domain_error(.Forbidden, "knowledge topic proposal cards are immutable")
 	}
 	if card.provider == CARD_PROVIDER_TASK_PLACEMENT && (input.has_operations || input.has_guard || input.has_provider || input.has_source_refs) {
 		return {}, false, domain.domain_error(.Conflict, "placement cards are source-backed; use placement recovery")
@@ -870,6 +878,7 @@ check_task_card_guard :: proc(s: ^Card_Service, card: domain.Card, retire_stale 
 reject_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, decision := Card_Decision{}) -> (domain.Card, bool, domain.Domain_Error) {
 	card, ok, err := get_card(s, auth, id)
 	if !ok do return domain.Card{}, false, err
+	if card.provider == TOPIC_CHANGE_PROVIDER do return decide_topic_change(s, auth, id, false)
 	return card_assignment_mutate(s, auth, card, decision, reject_card_decision)
 }
 
@@ -949,6 +958,7 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 	// An automation delivery alert's Start agent starts its target instance;
 	// it is handled before generic operations (agent.start is task-bound there).
 	if is_automation_alert_card(card) do return accept_automation_alert(s, auth, card)
+	if card.provider == TOPIC_CHANGE_PROVIDER do return decide_topic_change(s, auth, id, true)
 	// Defense-in-depth: validate operations before doing any work (also guards rows
 	// created before create-time validation existed).
 	if ops_ok, ops_reason := validate_card_operations(card.operations_json, card.project_id); !ops_ok {

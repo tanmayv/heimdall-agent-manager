@@ -65,6 +65,7 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 	case "events": ctl_v2_events(endpoint, token, rest, args); return
 	case "channel", "channels": ctl_v2_channel(endpoint, token, rest, args); return
 	case "chat", "chats", "conversation", "conversations": ctl_v2_chat(endpoint, token, rest, args); return
+	case "topic":         ctl_v2_topic(endpoint, token, rest, args); return
 	case "memory":        ctl_v2_memory(endpoint, token, rest, args); return
 	case "artifact", "artifacts": ctl_v2_artifact(endpoint, token, rest, args); return
 	case "cards", "card":         ctl_v2_cards(endpoint, token, rest, args); return
@@ -2118,6 +2119,7 @@ print_agent_help :: proc(cmd: []string) {
 	case "channel", "channels": print_help_channel(); return
 	case "chat", "chats", "conversation", "conversations": print_help_chat(); return
 	case "artifact", "artifacts": print_help_artifact(); return
+	case "topic": print_help_topic(); return
 	case "memory": print_help_memory(); return
 	case "cards", "card", "action", "actions": print_help_cards(); return
 	case "shell":     print_help_shell(); return

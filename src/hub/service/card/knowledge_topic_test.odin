@@ -1,0 +1,129 @@
+package card
+
+import "core:strings"
+import "core:testing"
+import contracts "odin_test:contracts"
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
+import content "odin_test:hub/service/content"
+import topicvault "odin_test:lib/topicvault"
+import vault "odin_test:lib/vault"
+
+kt_seal :: proc(value: $T) -> string {
+	key: [32]byte
+	key[3] = 31
+	kr, _ := vault.keyring_from_single_key(string(PH_OWNER), {8,7,6,5,4,3,2,1}, 1, key[:])
+	defer vault.keyring_wipe(&kr)
+	sealed, _ := topicvault.seal(value,&kr)
+	return sealed
+}
+
+kt_agent :: proc(t: ^testing.T, h: ^Projector_Harness, id, role: string, project: domain.Project_ID, owner := PH_OWNER) -> contracts.Auth_Context {
+	_, made, err := iface.agent_save(&h.agents,{agent_id=id, owner_user_id=owner, name=id, slug=id, template_id=role})
+	testing.expect(t,made,err.message)
+	_, living, inst_err := iface.agent_save_instance(&h.agents,{agent_instance_id=id, agent_id=id, project_id=project, owner_user_id=owner})
+	testing.expect(t,living,inst_err.message)
+	return {kind=.Instance_Token,user_id=string(owner),agent_instance_id=id}
+}
+
+@(test)
+test_knowledge_topic_role_project_and_owner_isolation :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	h: Projector_Harness
+	ph_open(t,&h,"kt_scope",in_memory=true)
+	defer ph_close(&h)
+	impl: sqlite.Project_Repo_SQLite
+	projects := sqlite.new_project_repository(&impl,&h.conn)
+	h.content_svc.projects=&projects
+	for name in ([]domain.Project_ID{"proj_a","proj_b"}) {
+		_, saved, err:=iface.project_save(&projects,{project_id=name,owner_user_id=PH_OWNER,name=string(name),slug=string(name)})
+		if !testing.expect(t,saved,err.message) do return
+	}
+	worker:=kt_agent(t,&h,"agt_work",domain.TEMPLATE_WORKER_ID,"proj_a")
+	reviewer:=kt_agent(t,&h,"agt_review",domain.TEMPLATE_REVIEWER_ID,"proj_a")
+	outside:=kt_agent(t,&h,"agt_other",domain.TEMPLATE_WORKER_ID,"proj_b")
+	other_account:=kt_agent(t,&h,"agt_foreign",domain.TEMPLATE_WORKER_ID,"","foreign_owner")
+	w:=contracts.Topic_Write{action="create",header=kt_seal(contracts.Topic_Header{key="deploy",title="How is this deployed?"}),project_id="proj_a",template_id=domain.TEMPLATE_WORKER_ID}
+	r, made:=content.create_topic(&h.content_svc,worker,w)
+	if !testing.expect_value(t,made.code,domain.Error_Code.None) do return
+	testing.expect_value(t,r.revision,i64(1))
+	for auth in ([]contracts.Auth_Context{reviewer,outside,other_account}) {
+		_, get_err:=content.get_topic(&h.content_svc,auth,r.topic_id)
+		testing.expect_value(t,get_err.code,domain.Error_Code.Not_Found)
+		page, list_err:=content.list_topics(&h.content_svc,auth,"","")
+		testing.expect_value(t,list_err.code,domain.Error_Code.None)
+		testing.expect_value(t,len(page.topics),0)
+		_, append_err:=content.topic_apply(&h.content_svc,auth,{action="append",topic_id=r.topic_id,expected_revision=1,sections={w.header}})
+		testing.expect_value(t,append_err.code,domain.Error_Code.Not_Found)
+	}
+	_, spoofed:=content.list_topics(&h.content_svc,outside,"proj_a","")
+	testing.expect_value(t,spoofed.code,domain.Error_Code.Not_Found)
+	_, cross_create:=content.create_topic(&h.content_svc,outside,w)
+	testing.expect_value(t,cross_create.code,domain.Error_Code.Not_Found)
+	_, concurrent:=content.create_topic(&h.content_svc,worker,w)
+	testing.expect_value(t,concurrent.code,domain.Error_Code.Conflict)
+	q, err:=content.get_topic(&h.content_svc,ph_auth(),r.topic_id)
+	testing.expect_value(t,err.code,domain.Error_Code.None)
+	testing.expect(t,q.header==w.header && len(q.sections)==0,"question-only topic stays sealed")
+	g, global_err:=content.create_topic(&h.content_svc,worker,{action="create",header=kt_seal(contracts.Topic_Header{key="about-the-user",title="About the user"})})
+	testing.expect_value(t,global_err.code,domain.Error_Code.None)
+	page, _:=content.list_topics(&h.content_svc,reviewer,"","")
+	if testing.expect_value(t,len(page.topics),1) do testing.expect_value(t,page.topics[0].topic_id,g.topic_id)
+}
+
+@(test)
+test_knowledge_topic_approval_is_revision_bound_and_consumes_candidate :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	h: Projector_Harness
+	ph_open(t,&h,"kt_approval",in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory=&h.factory
+	agent:=kt_agent(t,&h,"agt_proposer",domain.TEMPLATE_WORKER_ID,"")
+	owner:=ph_auth()
+	old:=kt_seal(contracts.Topic_Header{key="deploy",title="How do we deploy?",pinned=true,last_updated="2026-11-01T00:00:00Z"})
+	new:=kt_seal(contracts.Topic_Header{key="deploy",title="How do we roll out?",last_verified="2026-11-02T00:00:00Z"})
+	section:=kt_seal(contracts.Topic_Section{title="Rollout",claims={{text="Promote staged cut",sources={{kind="commit",id="private abcd"}}}}})
+	review:=kt_seal("Review the deployment change")
+	_, bad:=content.create_topic(&h.content_svc,agent,{action="create",header=strings.concatenate({old," plaintext"},context.temp_allocator)})
+	testing.expect_value(t,bad.code,domain.Error_Code.Validation_Failed)
+	r, made:=content.create_topic(&h.content_svc,agent,{action="create",header=old})
+	if !testing.expect_value(t,made.code,domain.Error_Code.None) do return
+	_, bad_append:=content.topic_apply(&h.content_svc,agent,{action="append",topic_id=r.topic_id,expected_revision=1,header=new,sections={section}})
+	testing.expect_value(t,bad_append.code,domain.Error_Code.Validation_Failed)
+	next, appended:=content.topic_apply(&h.content_svc,agent,{action="append",topic_id=r.topic_id,expected_revision=1,sections={section}})
+	if !testing.expect_value(t,appended.code,domain.Error_Code.None) do return
+	testing.expect_value(t,next.revision,i64(2))
+	w:=contracts.Topic_Write{action="replace",topic_id=r.topic_id,expected_revision=next.revision,header=new}
+	_, bypass:=content.topic_apply(&h.content_svc,agent,w)
+	testing.expect_value(t,bypass.code,domain.Error_Code.Forbidden)
+	first, proposed:=propose_topic_change(&h.svc,agent,w,review)
+	if !testing.expect_value(t,proposed.code,domain.Error_Code.None) do return
+	stale, competing:=propose_topic_change(&h.svc,agent,w,review)
+	if !testing.expect_value(t,competing.code,domain.Error_Code.None) do return
+	pending, _:=content.get_topic(&h.content_svc,owner,r.topic_id)
+	testing.expect(t,pending.header==old && len(pending.sections)==1 && pending.sections[0]==section)
+	id:=domain.Card_ID(first.card_id)
+	card, shown:=ph_card(t,&h,id)
+	testing.expect(t,shown && card.rationale==review && !strings.contains(card.operations_json,"private abcd"))
+	_, visible_to_agent, get_err := get_card(&h.svc,agent,id)
+	testing.expect(t,!visible_to_agent && get_err.code==.Not_Found)
+	agent_cards, _ := list_cards(&h.svc,agent,{provider=TOPIC_CHANGE_PROVIDER})
+	testing.expect_value(t,len(agent_cards),0)
+	_, forged, _:=create_card(&h.svc,agent,{title="fake approval",provider=TOPIC_CHANGE_PROVIDER})
+	testing.expect(t,!forged)
+	for principal in ([]contracts.Auth_Context{agent,ph_auth("other_account")}) {
+		_, accepted,_:=accept_card(&h.svc,principal,id)
+		testing.expect(t,!accepted)
+	}
+	saved, accepted, decision:=accept_card(&h.svc,owner,id)
+	if !testing.expect(t,accepted,decision.message) do return
+	testing.expect(t,saved.operations_json=="[]" && saved.rationale=="","decided card does not retain proposed content")
+	latest,_:=content.get_topic(&h.content_svc,owner,r.topic_id)
+	testing.expect(t,latest.revision==3 && latest.header==new && len(latest.sections)==0)
+	_, accepted_stale, conflict:=accept_card(&h.svc,owner,domain.Card_ID(stale.card_id))
+	testing.expect(t,!accepted_stale)
+	testing.expect_value(t,conflict.code,domain.Error_Code.Conflict)
+	rejected, ok,_:=reject_card(&h.svc,owner,domain.Card_ID(stale.card_id))
+	testing.expect(t,ok && rejected.operations_json=="[]" && rejected.rationale=="")
+}

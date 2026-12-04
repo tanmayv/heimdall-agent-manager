@@ -165,6 +165,8 @@ export function ProjectDetailActions({
 
   return (
     <>
+      <a href={buildRouteHash(`/projects/${encodeURIComponent(record.projectId)}/knowledge`, '')}
+        className="self-center px-2" data-debug-id="project-view-knowledge">Knowledge</a>
       {verbs.includes('edit') ? (
         <span className="hidden md:contents">
           <ActionButton

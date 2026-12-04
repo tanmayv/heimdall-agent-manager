@@ -51,6 +51,7 @@ ctl_removed_role_flag :: proc(cmd: []string, args: []string) -> (flag: string, c
 	if has_flag(args, "--role") {
 		membership := false
 		for c in cmd do if c == "members" { membership = true; break }
+		if len(cmd) > 0 && (cmd[0] == "topic" || (len(cmd)>1 && (cmd[0]=="hub" || cmd[0]=="agent") && cmd[1]=="topic")) do membership = true
 		if !membership do return "--role", "fleet_roles_removed", fleet_msg, true
 	}
 	for f in ([?]string{"--target-role", "--role-key", "--role-keys"}) {

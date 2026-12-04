@@ -28,6 +28,7 @@ import { BLOCKER_RESOLVE_CONFIRM_MS } from './AgentBlockerCard';
 import { AttentionComposer, type AttentionComposerDraft, type ComposerSubmit } from './AttentionComposer';
 import { hideKey, isAssigned, requestHideKey } from './attentionModel';
 import { CardBody, followCardLink } from './CardBody';
+import KnowledgeTopicPreview from './KnowledgeTopicPreview';
 import { cardChainId, cardGist, cardText, chatLead, linkedSource, linksTo, namedLinks, type CompactLink } from './compactCardModel';
 import { AssignDialog } from './AssignDialog';
 
@@ -703,7 +704,8 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
     item.kind === 'memory' ? memoryText(memory.currentData) : item.kind === 'approval' ? proposal.currentData?.card?.rationale ?? '' : '';
   // A card without details and one whose details failed must not look the same.
   const failed = [ask, memory, proposal].find((read) => show && read.isError);
-  const body = own || (show ? ask.currentData ?? '' : '');
+  const topicProposal = proposal.currentData?.card?.provider === 'knowledge_topic_change' ? proposal.currentData.card : undefined;
+  const body = topicProposal ? '' : own || (show ? ask.currentData ?? '' : '');
   const gist = own ? [] : cardGist(item);
   // The hub seals a chat question's whole message as its title.
   const sealedChat = item.kind === 'message' || (item.kind === 'task' && item.action_refs.message_id) ? item.sealed_title ?? '' : '';
@@ -746,6 +748,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
           With <CardName value={item.assignment.agent_name} fallback="an agent" max={40} refs={refs} />{task && card.kind === 'fix' ? ', who took over this ticket' : ', who will report back'}</p> : null}
         {card.visible && item.assignment?.status === 'returned' ? <Recommendation assignment={item.assignment} unlocked={unlocked} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {failed && !body ? <DetailsFailed debug={debug} retry={failed.refetch} busy={failed.isFetching} /> : null}
+        {show && topicProposal ? <KnowledgeTopicPreview card={topicProposal} /> : null}
         {body.trim() && !grouped ? <CardBody key={body} source={body} afterLead={Boolean(sealedChat) && body === sealedChat} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {item.plan_stale ? <p role="status" className="text-sm text-warning">The plan changed. Ask for a new plan review before approving.</p> : null}
         {card.visible && shots.length ? <div aria-label="Screenshots" className="flex flex-wrap gap-1.5">{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} />)}</div> : null}

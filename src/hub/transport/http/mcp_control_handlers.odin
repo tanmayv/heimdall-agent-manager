@@ -9,6 +9,7 @@ import "core:unicode/utf8"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import auth "odin_test:hub/service/auth"
+import card "odin_test:hub/service/card"
 import events "odin_test:hub/service/events"
 import eventinbox "odin_test:hub/service/eventinbox"
 import nats "odin_test:lib/nats"
@@ -18,6 +19,7 @@ import vault "odin_test:lib/vault"
 
 MCP_Control_Handlers :: struct {
 	delegation:^MCP_Delegation_Handlers,
+	topic_cards:^card.Card_Service,
 	control:mcp.Control_Service,
 	bus:^events.User_Event_Bus,
 	inbox:^eventinbox.Service,
@@ -74,6 +76,7 @@ mcp_id_ok :: proc(id:json.Value)->bool {
 	return false
 }
 mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool) {
+	if mcp_topic_tool(name) do return mcp_topic_arguments(name,value)
 	if mcp.fleet_tool(name) do return mcp_fleet_arguments(name,value)
 	if name=="chains.message" do return mcp_message_arguments(value)
 	if mcp.resource_tool(name) do return mcp_resource_arguments(name,value)
@@ -268,6 +271,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	handle,admitted:=mcp.request_begin(&h.requests,key,string(encoded_id))
 	if !admitted do return mcp_tool_result(id,"busy: request is already active or capacity is exhausted",true)
 	defer mcp.request_end(&h.requests,handle)
+	if mcp_topic_tool(string(name)) do return mcp_topic_call(h,id,raw,view,string(name),args,handle)
 	if mcp.fleet_tool(string(name)) {
 		if h.fleet==nil do return mcp_tool_result(id,"request_failed",true)
 		cancellation:=MCP_Runtime_Cancellation{h=h,handle=handle,started=started}
