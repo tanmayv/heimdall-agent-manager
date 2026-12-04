@@ -2161,6 +2161,8 @@ print_help_bridge :: proc() {
 	fmt.println("                                      (whether ACP can run there and why not).")
 	fmt.println("  fleet show|defaults|overrides <bridge-id>   Read the complete revisioned Fleet snapshot.")
 	fmt.println("  fleet apply <bridge-id> --draft-file <json> Save snapshot and restart changed running task agents.")
+	fmt.println("  fleet embedding <bridge-id>          Read embedding selection, registry and live status.")
+	fmt.println("  fleet embedding-set <bridge-id> --tier none|small|medium|large [--model <id>] [--idle-only true|false]")
 	fmt.println("  fleet status|retry <bridge-id> <application-id>   Inspect/retry durable restart outcomes.")
 	fmt.println("")
 	fmt.println("EXAMPLES")

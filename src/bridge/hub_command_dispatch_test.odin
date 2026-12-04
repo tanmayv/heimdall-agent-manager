@@ -3,6 +3,7 @@ package main
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import contracts "odin_test:contracts"
 import vault "odin_test:lib/vault"
 import ws "odin_test:lib/ws"
 
@@ -311,7 +312,7 @@ HUB_TO_BRIDGE_RUNTIME_FRAME_TYPES := []string{
 	// REQ-EXT-PERM-1: user permission decision (extension_permission.odin)
 	"permission_decision",
 	// bridge lifecycle
-	"bridge_unseal", "set_telemetry", "auto_update_config", "bridge_update", "provider_discover", "provider_models_discover", "provider_extension_install",
+	"bridge_unseal", "set_telemetry", "auto_update_config", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND, "bridge_update", "provider_discover", "provider_models_discover", "provider_extension_install",
 	"app_grant_op", "app_release", "app_prepare", "app_prepare_status", "app_start", "app_status", "app_run_input", "app_volume_delete", "app_registry",
 	// agents
 	"launch_agent", "launch_provider_test", "stop_agent", "force_reset_agent", "wake_agent",

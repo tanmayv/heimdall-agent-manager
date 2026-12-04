@@ -42,3 +42,17 @@ test_ctl_bridge_fleet_apply_draft_is_json_object :: proc(t:^testing.T) {
 	testing.expect_value(t,body["request_id"].(json.String),json.String("stable"))
 	testing.expect_value(t,body["expected_revision"].(json.Integer),json.Integer(7))
 }
+
+@(test)
+test_ctl_fleet_embedding_selection_and_status :: proc(t: ^testing.T) {
+	read, ok, _ := ctl_bridge_fleet_request("embedding", "brg_one", "", nil)
+	testing.expect(t, ok)
+	testing.expect_value(t, ctl_test_target(t, read), "/api/v1/bridges/brg_one/fleet/embedding")
+	testing.expect(t, read.method == .GET)
+	write, valid, _ := ctl_bridge_fleet_request("embedding-set", "brg_one", "", {"--tier", "medium", "--idle-only", "true"})
+	testing.expect(t, valid)
+	testing.expect_value(t, ctl_test_target(t, write), "/api/v1/bridges/brg_one/fleet/embedding")
+	testing.expect(t, write.method == .PUT)
+	_, mismatch, _ := ctl_bridge_fleet_request("embedding-set", "brg_one", "", {"--tier", "small", "--model", "bge-base-en-v1.5"})
+	testing.expect(t, !mismatch)
+}

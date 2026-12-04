@@ -305,7 +305,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Interactive, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 1}, true
 	case contracts.AGENT_TURN_CANCEL_COMMAND, contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND:
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 1}, true
-	case "bridge_unseal", "set_telemetry", "auto_update_config":
+	case "bridge_unseal", "set_telemetry", "auto_update_config", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND:
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 2}, true
 	case "event_deliver":
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Interactive, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = contracts.DELIVERY_HANDLER_BUDGET_MS, cost_units = 8, retry_safe = true}, true
@@ -426,7 +426,7 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 		if prov != "" do return strings.concatenate({"provider-ext-install:", prov})
 		return strings.clone("provider-ext-install")
 	case "bridge_update", "bridge_uninstall": return strings.clone("bridge-update")
-	case "bridge_unseal", "set_telemetry", "auto_update_config": return strings.clone("bridge-control")
+	case "bridge_unseal", "set_telemetry", "auto_update_config", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND: return strings.clone("bridge-control")
 	case "provider_profile_op": return strings.clone("provider-profiles")
 	case "voice_secret_put": return strings.clone("voice-secrets")
 	case "app_grant_op", "app_prepare", "app_prepare_status": return strings.clone("app-grants")
