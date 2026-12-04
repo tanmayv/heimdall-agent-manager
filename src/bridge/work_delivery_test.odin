@@ -585,22 +585,42 @@ wd_fixture_inventory_engine :: proc(f: ^WD_Fixture, post: WD_Post, user: rawptr)
 
 @(test)
 test_wd_path_scope_reports_local_worktree_head_without_false_landed :: proc(t: ^testing.T) {
+	wd_expect_head_only_path_report(t,false)
+}
+
+@(test)
+test_wd_path_scope_reports_local_head_with_empty_origin :: proc(t: ^testing.T) {
+	wd_expect_head_only_path_report(t,true)
+}
+
+wd_expect_head_only_path_report :: proc(t: ^testing.T, empty_origin: bool) {
 	f: WD_Fixture
 	defer wd_fixture_close(&f)
 	if !wd_fixture_open(&f,t) do return
+	url: string
+	if empty_origin {
+		bare := fmt.tprintf("%s/origin.git",f.path)
+		_ = wd_fixture_cmd(&f,"init","--bare","-b","main",bare)
+		url="https://example.invalid/empty"
+		wd_fixture_origin_alias(&f,url,bare)
+		_ = wd_fixture_cmd(&f,"remote","add","origin",url)
+	}
 	base := wd_fixture_cmd(&f,"rev-parse","refs/heads/main")
 	head := wd_fixture_history(&f,base,"ticket/path",1)
 	linked := fmt.tprintf("%s/linked-task",f.path)
 	_ = wd_fixture_cmd(&f,"worktree","add",linked,"ticket/path")
 	if !testing.expect(t,wd_sha(head) && head!=base) do return
 
-	Trace :: struct { t: ^testing.T, base, head: string, reports: int }
-	trace := Trace{t=t,base=base,head=head}
+	Trace :: struct { t: ^testing.T, base, head, url: string, reports: int }
+	trace := Trace{t=t,base=base,head=head,url=url}
 	post :: proc(user: rawptr, report: domain.Work_Report) -> bool {
 		s := (^Trace)(user)
 		s.reports+=1
 		testing.expect_value(s.t,report.destination_ref,"")
-		testing.expect_value(s.t,report.repo.root_sha,s.base)
+		testing.expect_value(s.t,report.repo.remote_url_norm,s.url)
+		testing.expect_value(s.t,report.repo.root_sha,s.base if s.url=="" else "")
+		_, has_tip := report.origin_tip.?
+		testing.expect(s.t,!has_tip)
 		if !testing.expect_value(s.t,len(report.rows),1) do return false
 		row := report.rows[0]
 		testing.expect_value(s.t,row.head_sha,s.head)
@@ -617,6 +637,11 @@ test_wd_path_scope_reports_local_worktree_head_without_false_landed :: proc(t: ^
 	},true)
 	wd_engine_tick(&e,1000,10_000)
 	testing.expect_value(t,trace.reports,1)
+	if empty_origin {
+		d := e.dirs[scope]
+		testing.expect(t,d.origin_verified)
+		testing.expect_value(t,d.fetch.attempts,1)
+	}
 	testing.expect_value(t,f.fetch_calls,0)
 }
 

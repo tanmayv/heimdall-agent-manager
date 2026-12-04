@@ -347,7 +347,14 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 			oid := f.observed[name]
 			branch_checked=oid=="" || repo.refs[wd_private_ref(repo.remote_namespace,name)].sha==oid
 		}
-		if observe && branch_checked do row,diag=wd_scan_ref(e.git,e.cache,&repo,item,r.push_rejected,fetch_failed)
+		if ok && path_scope && !witnessed {
+			// Local ref evidence does not depend on a verified remote default.
+			// Keep the destination unset and do not classify delivery.
+			ref := strings.concatenate({"refs/heads/",name},context.temp_allocator)
+			row.head_sha=repo.refs[ref].sha
+		} else if observe && branch_checked {
+			row,diag=wd_scan_ref(e.git,e.cache,&repo,item,r.push_rejected,fetch_failed)
+		}
 		if row!=r.observation {
 			next := wd_clone_observation(row)
 			wd_delete_observation(r.observation)
