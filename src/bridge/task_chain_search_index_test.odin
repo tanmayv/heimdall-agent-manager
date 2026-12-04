@@ -48,8 +48,8 @@ task_chain_search_index_upsert_query_filter_and_delete :: proc(t: ^testing.T) {
 task_chain_search_rebuild_is_atomic_and_lock_drops_plaintext :: proc(t: ^testing.T) {
 	sync.mutex_lock(&task_chain_search_global_test_mutex)
 	defer sync.mutex_unlock(&task_chain_search_global_test_mutex)
-	bridge_task_chain_search_lock()
-	defer bridge_task_chain_search_lock()
+	bridge_task_chain_search_set_vault_locked(false)
+	defer bridge_task_chain_search_set_vault_locked(false)
 	documents := [?]Task_Chain_Search_Document{{
 		chain_id = "chain_atomic", project_id = "proj", status = "active",
 		source_revision = 7, updated_at = "2026-10-14T02:00:00Z",
@@ -68,7 +68,7 @@ task_chain_search_rebuild_is_atomic_and_lock_drops_plaintext :: proc(t: ^testing
 	testing.expect(t, stale_ok && is_stale, "last valid index should remain queryable while stale")
 	task_chain_search_hits_destroy(stale_hits)
 
-	bridge_task_chain_search_lock()
+	bridge_task_chain_search_set_vault_locked(true)
 	locked_hits, locked_ok, _, locked_revision := bridge_task_chain_search_query("atomic", "", "", 20)
 	testing.expect(t, !locked_ok, "locked vault must not expose an index")
 	testing.expect_value(t, len(locked_hits), 0)
@@ -120,8 +120,8 @@ task_chain_search_feed_decrypts_documents_and_preserves_tombstones :: proc(t: ^t
 task_chain_search_delta_preserves_delete_recreate_order :: proc(t: ^testing.T) {
 	sync.mutex_lock(&task_chain_search_global_test_mutex)
 	defer sync.mutex_unlock(&task_chain_search_global_test_mutex)
-	bridge_task_chain_search_lock()
-	defer bridge_task_chain_search_lock()
+	bridge_task_chain_search_set_vault_locked(false)
+	defer bridge_task_chain_search_set_vault_locked(false)
 	seed := [?]Task_Chain_Search_Document{{chain_id = "chain_recreated", project_id = "proj", status = "active", source_revision = 1, title = "Old title"}}
 	testing.expect(t, bridge_task_chain_search_rebuild(seed[:], 1), "seed index should build")
 	changes := [?]Task_Chain_Search_Change{
@@ -142,10 +142,10 @@ task_chain_search_delta_preserves_delete_recreate_order :: proc(t: ^testing.T) {
 task_chain_search_lock_generation_prevents_late_refresh_swap :: proc(t: ^testing.T) {
 	sync.mutex_lock(&task_chain_search_global_test_mutex)
 	defer sync.mutex_unlock(&task_chain_search_global_test_mutex)
-	bridge_task_chain_search_lock()
-	defer bridge_task_chain_search_lock()
-	generation := bridge_task_chain_search_generation()
-	bridge_task_chain_search_lock()
+	bridge_task_chain_search_set_vault_locked(false)
+	defer bridge_task_chain_search_set_vault_locked(false)
+	generation, _ := bridge_task_chain_search_admission()
+	bridge_task_chain_search_set_vault_locked(true)
 	documents := [?]Task_Chain_Search_Document{{chain_id = "chain_late", source_revision = 1, title = "Must stay locked"}}
 	testing.expect(t, !bridge_task_chain_search_rebuild(documents[:], 1, generation), "refresh captured before lock must not swap plaintext back in")
 	_, ready, _, _ := bridge_task_chain_search_query("locked", "", "", 20)

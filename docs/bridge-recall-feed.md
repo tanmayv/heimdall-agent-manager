@@ -12,7 +12,7 @@ Revisions are invalidations, not immutable versions of content. An `upsert` repl
 - Handoffs expose sealed summary, decisions, and dead ends.
 - Comments expose sealed body. Memories expose sealed title, description, and body.
 
-Only complete vault envelopes are returned in content fields, unchanged. Plaintext and malformed fields are omitted, including individual entries in lists. Omitted fields clear older values on replacement, and a document with no content has no terms to index. The Hub does not decrypt or persist another copy of the content. The Bridge must decrypt before indexing and must never index a token it cannot decrypt. Producer sealing and re-sealing are outside this feed.
+Only complete vault envelopes are returned in content fields, unchanged. Absent fields and legacy plaintext are omitted, including individual entries in lists. A present armored field with invalid framing instead makes the replacement a tombstone with no content, even when a sibling field has a complete envelope. The Hub does not decrypt or persist another copy of the content. The Bridge must decrypt before indexing and must never index a token it cannot decrypt. Producer sealing and re-sealing are outside this feed.
 
 ### Memory lifecycle and usage
 
@@ -48,7 +48,9 @@ recall page atomically. Each handoff produces a summary and individually
 searchable decisions and dead ends, all replaced together on update or delete.
 A replacement containing an envelope that cannot be opened clears that
 document's old matches and contributes no searchable text. Vault lock clears
-the database and both cursors, and rejects pages captured before the lock.
+the database and both cursors. Refreshes cannot run after an explicit lock
+until authorized unseal, and late pages from before the lock are rejected.
+Child hits read the current parent task state from the index.
 
 `agent.search` includes local decrypted hits in the caller's scopes and honors
 task, chain and project filters. The `task` scope also includes handoffs,

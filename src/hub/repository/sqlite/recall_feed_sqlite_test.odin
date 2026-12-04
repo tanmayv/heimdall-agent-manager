@@ -109,8 +109,8 @@ test_recall_feed_upsert_only_delivers_complete_envelopes :: proc(t: ^testing.T) 
 	if !testing.expect(t, token != "") do return
 
 	for query in ([]string{
-		fmt.tprintf(`INSERT INTO tasks(task_id,chain_id,owner_user_id,title,brief_json,created_at,updated_at) VALUES('task_a','chain_a','recall_a','%s','{{"goal":"legacy goal private","acceptance":["legacy acceptance private","%s","%s:legacy-suffix",{{"unknown":"private"}}],"other":"legacy unknown private"}}','1','1');`, token, token, token),
-		fmt.tprintf(`INSERT INTO task_attempt_facets(task_id,attempt_no,chain_id,owner_user_id,kind,body_json,writer,written_at) VALUES('task_a',1,'chain_a','recall_a','handoff','{{"summary":"legacy summary private","decisions":["%s","legacy decision private","vault:v2:0123456789abcdef:e1:AA=="],"dead_ends":["legacy dead end private","%s"],"next_steps":"legacy next private"}}','agent','1');`, token, token),
+		fmt.tprintf(`INSERT INTO tasks(task_id,chain_id,owner_user_id,title,brief_json,created_at,updated_at) VALUES('task_a','chain_a','recall_a','%s','{{"goal":"legacy goal private","acceptance":["legacy acceptance private","%s",{{"unknown":"private"}}],"other":"legacy unknown private"}}','1','1');`, token, token),
+		fmt.tprintf(`INSERT INTO task_attempt_facets(task_id,attempt_no,chain_id,owner_user_id,kind,body_json,writer,written_at) VALUES('task_a',1,'chain_a','recall_a','handoff','{{"summary":"legacy summary private","decisions":["%s","legacy decision private"],"dead_ends":["legacy dead end private","%s"],"next_steps":"legacy next private"}}','agent','1');`, token, token),
 	}) {
 		if !testing.expect(t, exec(&conn, query)) do return
 	}

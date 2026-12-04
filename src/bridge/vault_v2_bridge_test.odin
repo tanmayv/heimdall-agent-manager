@@ -651,6 +651,9 @@ test_v2_epoch_floor_survives_lock :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	sync.mutex_lock(&keystore_test_mutex)
 	defer sync.mutex_unlock(&keystore_test_mutex)
+	sync.mutex_lock(&task_chain_search_global_test_mutex)
+	defer sync.mutex_unlock(&task_chain_search_global_test_mutex)
+	defer bridge_task_chain_search_set_vault_locked(false)
 	f := v2_open()
 	defer v2_close(&f)
 	now := v2_now()
@@ -666,7 +669,9 @@ test_v2_epoch_floor_survives_lock :: proc(t: ^testing.T) {
 	testing.expect(t, unseal(f.id_a, &two, now, "n_floor_two"), "{1,2} accepted")
 
 	// A lock deletes the keyring; the floor stays.
-	keystore_lock_and_purge(f.id_a)
+	bridge_vault_lock()
+	_, admitted_after_lock := bridge_task_chain_search_admission()
+	testing.expect(t, !admitted_after_lock)
 	one := test_keyring_from_hex(TEST_VAULT_KEY_HEX, 1)
 	defer vault.keyring_wipe(&one)
 	testing.expect(t, !unseal(f.id_a, &one, now, "n_floor_rollback"), "rollback below the floor refused after a lock")
@@ -685,12 +690,17 @@ test_v2_epoch_floor_survives_lock :: proc(t: ^testing.T) {
 	defer vault.keyring_wipe(&fresh)
 	testing.expect(t, !unseal(f.id_a, &fresh, now, "n_floor_fresh_only"), "keyring without the newest accepted epoch refused after a lock")
 
+	_, admitted_after_rejection := bridge_task_chain_search_admission()
+	testing.expect(t, !admitted_after_rejection, "failed unseals cannot reopen search")
+
 	// A genuine rotation {1,2,3} is accepted and raises the floor.
 	three := two
 	defer vault.keyring_wipe(&three)
 	three.entries[2] = Keyring_Entry_For_Test(3, 0x33)
 	three.count, three.current_epoch = 3, 3
 	testing.expect(t, unseal(f.id_a, &three, now, "n_floor_three"), "rotation accepted")
+	_, admitted_after_unseal := bridge_task_chain_search_admission()
+	testing.expect(t, admitted_after_unseal, "authorized unseal also reopens search")
 	floor, st := keystore_read_epoch_floor(f.id_a)
 	testing.expect(t, st == .Found && floor.floor_epoch == 3 && floor.count == 3, "floor raised to 3 with three commitments")
 
@@ -829,4 +839,45 @@ test_vault_prune_verdict :: proc(t: ^testing.T) {
 	testing.expect_value(t, bridge_prune_verdict(true, 500), Prune_Verdict.Unknown)
 	testing.expect_value(t, bridge_prune_verdict(true, 404), Prune_Verdict.Unknown)
 	testing.expect_value(t, bridge_prune_verdict(false, 0), Prune_Verdict.Unknown)
+}
+
+// A job that starts after lock sees the new generation. A generation check
+// alone is therefore insufficient when the environment override is readable.
+@(test)
+test_v2_search_refresh_rejects_captured_override_after_explicit_lock :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&keystore_test_mutex)
+	defer sync.mutex_unlock(&keystore_test_mutex)
+	sync.mutex_lock(&task_chain_search_global_test_mutex)
+	defer sync.mutex_unlock(&task_chain_search_global_test_mutex)
+	f := v2_open()
+	defer v2_close(&f)
+	bridge_task_chain_search_set_vault_locked(false)
+	defer bridge_task_chain_search_set_vault_locked(false)
+
+	encoded := test_keyring_env_value(TEST_VAULT_KEY_HEX)
+	env := test_env_set("HEIMDALL_VAULT_KEYRING", encoded)
+	defer test_env_restore(&env)
+	defer bridge_forget_captured_env_keyring()
+	if !testing.expect(t, bridge_capture_keyring_env_override()) do return
+	kr, before_generation, before_ok := bridge_task_chain_search_read_admitted_keyring()
+	defer vault.keyring_wipe(&kr)
+	if !testing.expect(t, before_ok) do return
+	seed := []Task_Chain_Search_Document{{chain_id = "chain", title = "locked terms", source_revision = 1}}
+	if !testing.expect(t, bridge_task_chain_search_rebuild(seed, 1, before_generation)) do return
+
+	bridge_vault_lock()
+	captured, present, _ := bridge_captured_env_keyring()
+	defer vault.keyring_wipe(&captured)
+	testing.expect(t, !present, "explicit lock clears the captured process key")
+	// Even a readable override is not a substitute for authorized unseal.
+	_ = os.set_env("HEIMDALL_VAULT_KEYRING", encoded)
+	if !testing.expect(t, bridge_capture_keyring_env_override()) do return
+	after, after_generation, after_ok := bridge_task_chain_search_read_admitted_keyring()
+	defer vault.keyring_wipe(&after)
+	testing.expect(t, !after_ok && after_generation != before_generation)
+	testing.expect(t, !bridge_task_chain_search_rebuild(seed, 1, after_generation))
+	_, ready, _, _ := bridge_task_chain_search_query("locked", "", "", 5)
+	testing.expect(t, !ready, "no refresh that starts while locked can recreate the index")
 }

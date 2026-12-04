@@ -87,6 +87,8 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 	// An upsert whose canonical row is now missing is also a tombstone.
 	if column_text_unowned(stmt, 1) != "upsert" || column_text_unowned(stmt, 5) == "" do return doc
 
+	tombstone := doc
+	malformed := false
 	doc.operation = "upsert"
 	doc.task_id = clone(stmt, 6)
 	doc.chain_id = clone(stmt, 7)
@@ -99,24 +101,26 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 	doc.created_at = clone(stmt, 19)
 	switch doc.kind {
 	case "task":
-		doc.title = recall_feed_envelope(column_text_unowned(stmt, 9))
+		doc.title = recall_feed_envelope(column_text_unowned(stmt, 9), &malformed)
 		brief := recall_feed_object(column_text_unowned(stmt, 10))
-		doc.description = recall_feed_envelope(column_text_unowned(stmt, 21))
-		doc.goal = recall_feed_string(brief, "goal")
-		doc.acceptance = recall_feed_array(brief, "acceptance")
+		doc.description = recall_feed_envelope(column_text_unowned(stmt, 21), &malformed)
+		doc.goal = recall_feed_string(brief, "goal", &malformed)
+		doc.acceptance = recall_feed_array(brief, "acceptance", &malformed)
 	case "handoff":
 		handoff := recall_feed_object(column_text_unowned(stmt, 11))
-		doc.summary = recall_feed_string(handoff, "summary")
-		doc.decisions = recall_feed_array(handoff, "decisions")
-		doc.dead_ends = recall_feed_array(handoff, "dead_ends")
+		doc.summary = recall_feed_string(handoff, "summary", &malformed)
+		doc.decisions = recall_feed_array(handoff, "decisions", &malformed)
+		doc.dead_ends = recall_feed_array(handoff, "dead_ends", &malformed)
 	case "comment":
-		doc.body = recall_feed_envelope(column_text_unowned(stmt, 13))
+		doc.body = recall_feed_envelope(column_text_unowned(stmt, 13), &malformed)
 	case "memory":
-		doc.title = recall_feed_envelope(column_text_unowned(stmt, 9))
-		doc.description = recall_feed_envelope(column_text_unowned(stmt, 12))
-		doc.body = recall_feed_envelope(column_text_unowned(stmt, 13))
+		doc.title = recall_feed_envelope(column_text_unowned(stmt, 9), &malformed)
+		doc.description = recall_feed_envelope(column_text_unowned(stmt, 12), &malformed)
+		doc.body = recall_feed_envelope(column_text_unowned(stmt, 13), &malformed)
 	}
-	return doc
+	// Do not return a partial document when a present armored field cannot
+	// be parsed. The bridge must evict previously indexed terms for this key.
+	return tombstone if malformed else doc
 }
 
 @(private="file")
@@ -135,14 +139,14 @@ recall_feed_object :: proc(raw: string) -> json.Object {
 }
 
 @(private="file")
-recall_feed_string :: proc(object: json.Object, key: string) -> string {
+recall_feed_string :: proc(object: json.Object, key: string, malformed: ^bool) -> string {
 	value, ok := object[key].(json.String)
 	if !ok do return ""
-	return recall_feed_envelope(string(value))
+	return recall_feed_envelope(string(value), malformed)
 }
 
 @(private="file")
-recall_feed_array :: proc(object: json.Object, key: string) -> []string {
+recall_feed_array :: proc(object: json.Object, key: string, malformed: ^bool) -> []string {
 	input, ok := object[key].(json.Array)
 	if !ok do return nil
 	result: [dynamic]string
@@ -150,17 +154,20 @@ recall_feed_array :: proc(object: json.Object, key: string) -> []string {
 	for item in input {
 		value, is_string := item.(json.String)
 		if !is_string do continue
-		if envelope := recall_feed_envelope(string(value)); envelope != "" do append(&result, envelope)
+		if envelope := recall_feed_envelope(string(value), malformed); envelope != "" do append(&result, envelope)
 	}
 	return result[:]
 }
 
 @(private="file")
-recall_feed_envelope :: proc(value: string) -> string {
+recall_feed_envelope :: proc(value: string, malformed: ^bool) -> string {
 	// Validate one complete envelope, not a prefix or embedded token. The
 	// parser checks framing only and never needs a key or opens the value.
 	_, _, bytes, parsed := vault.envelope_parse(value, context.allocator)
-	if parsed != .Ok do return ""
+	if parsed != .Ok {
+		if vault.is_armored(value) do malformed^ = true
+		return ""
+	}
 	delete(bytes)
 	return strings.clone(value, context.temp_allocator)
 }

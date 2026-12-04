@@ -79,7 +79,8 @@ bridge_decrypt_embedded_vault_tokens :: proc(text: string, allocator := context.
 bridge_vault_lock :: proc() {
 	bridge_embedding_begin_vault_lock(&bridge_embedding_vault_gate)
 	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
-	bridge_task_chain_search_lock()
+	bridge_task_chain_search_set_vault_locked(true)
+	bridge_forget_captured_env_keyring()
 	keystore_lock_and_purge(bridge_config.daemon_id)
 }
 
@@ -101,7 +102,8 @@ bridge_vault_reset :: proc() {
 bridge_vault_shutdown :: proc() {
 	bridge_embedding_begin_vault_lock(&bridge_embedding_vault_gate)
 	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
-	bridge_task_chain_search_lock()
+	bridge_task_chain_search_set_vault_locked(true)
+	bridge_forget_captured_env_keyring()
 	keystore_lock_and_purge(bridge_config.daemon_id)
 }
 

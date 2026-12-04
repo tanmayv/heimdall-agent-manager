@@ -98,6 +98,7 @@ Task_Chain_Search_State :: struct {
 	ready: bool,
 	stale: bool,
 	vault_generation: i64,
+	vault_locked: bool,
 }
 
 bridge_task_chain_search_state: Task_Chain_Search_State
@@ -302,7 +303,9 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
 	match_query := task_chain_search_match_query(query)
 	defer delete(match_query)
 	if match_query == "" do return nil, true
-	sql: cstring = `SELECT d.chain_id, d.project_id, d.status, d.updated_at, d.title,
+	sql: cstring = `SELECT d.chain_id, d.project_id,
+      CASE WHEN d.kind IN ('comment','handoff','decision','dead_end') THEN coalesce(parent.status,'') ELSE d.status END,
+      d.updated_at, d.title,
       snippet(task_chain_search_fts, 1, '[', ']', '…', 12),
       -bm25(task_chain_search_fts, 6.0, 1.0), d.kind,
       CASE WHEN d.kind IN ('decision','dead_end','handoff') AND d.attempt_no <> 0
@@ -311,6 +314,9 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
     FROM task_chain_search_fts
     JOIN task_chain_search_docs d ON d.rowid = task_chain_search_fts.rowid
     LEFT JOIN task_chain_search_docs chain ON chain.kind = 'task-chain' AND chain.id = d.chain_id
+    LEFT JOIN task_chain_search_docs parent
+      ON parent.kind = 'task' AND parent.id = d.task_id AND parent.owner_user_id = d.owner_user_id
+      AND parent.attempt_no = 0 AND parent.part = 0
     WHERE task_chain_search_fts MATCH ?1
       AND (?2 = '' OR instr(',' || ?2 || ',', ',' || d.kind || ',') > 0)
       AND (?3 = '' OR d.owner_user_id = ?3 OR (d.kind = 'task-chain' AND d.owner_user_id = ''))
@@ -323,7 +329,7 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
       AND (?8 = '' OR instr(',' || ?8 || ',', ',' || d.chain_id || ',') = 0)
       AND (?9 = '' OR instr(',' || ?9 || ',', ',' || d.task_id || ',') = 0)
       AND (?10 = '' OR instr(lower(d.title || ' ' || d.description),lower(?10)) = 0)
-      AND (?11 = '' OR d.status = ?11)
+      AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end') THEN coalesce(parent.status,'') ELSE d.status END)
       AND (?14 = '' OR d.id = ?14)
       AND (?15 = 0 OR d.kind = 'task-chain')
     ORDER BY bm25(task_chain_search_fts, 6.0, 1.0), d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
@@ -386,7 +392,7 @@ bridge_task_chain_search_rebuild :: proc(documents: []Task_Chain_Search_Document
 	state := &bridge_task_chain_search_state
 	sync.rw_mutex_lock(&state.mutex)
 	defer sync.rw_mutex_unlock(&state.mutex)
-	if expected_generation >= 0 && state.vault_generation != expected_generation do return false
+	if state.vault_locked || (expected_generation >= 0 && state.vault_generation != expected_generation) do return false
 	if state.index.db == nil {
 		index, ok := task_chain_search_index_open()
 		if !ok do return false
@@ -408,9 +414,10 @@ bridge_task_chain_search_rebuild :: proc(documents: []Task_Chain_Search_Document
 	return true
 }
 
-bridge_task_chain_search_lock :: proc() {
+bridge_task_chain_search_set_vault_locked :: proc(locked: bool) {
 	sync.rw_mutex_lock(&bridge_task_chain_search_state.mutex)
 	bridge_task_chain_search_state.vault_generation += 1
+	bridge_task_chain_search_state.vault_locked = locked
 	old := bridge_task_chain_search_state.index
 	bridge_task_chain_search_state.index = Task_Chain_Search_Index{}
 	bridge_task_chain_search_state.ready = false
@@ -419,10 +426,10 @@ bridge_task_chain_search_lock :: proc() {
 	task_chain_search_index_close(&old)
 }
 
-bridge_task_chain_search_generation :: proc() -> i64 {
+bridge_task_chain_search_admission :: proc() -> (generation: i64, unlocked: bool) {
 	sync.rw_mutex_shared_lock(&bridge_task_chain_search_state.mutex)
 	defer sync.rw_mutex_shared_unlock(&bridge_task_chain_search_state.mutex)
-	return bridge_task_chain_search_state.vault_generation
+	return bridge_task_chain_search_state.vault_generation, !bridge_task_chain_search_state.vault_locked
 }
 
 bridge_task_chain_search_mark_stale :: proc() {

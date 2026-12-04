@@ -128,8 +128,8 @@ test_connect_heartbeat_is_immediate_single_and_carries_repair_tuples :: proc(t: 
 	defer bridge_heartbeat_stats_set_enabled(true)
 
 	// Search projection the hub must learn on connect, not 45s later.
-	bridge_task_chain_search_lock()
-	defer bridge_task_chain_search_lock()
+	bridge_task_chain_search_set_vault_locked(false)
+	defer bridge_task_chain_search_set_vault_locked(false)
 	documents := [?]Task_Chain_Search_Document{{
 		chain_id = "chain_connect_beat", project_id = "proj", status = "active",
 		source_revision = 11, updated_at = "2026-10-26T13:00:00Z",

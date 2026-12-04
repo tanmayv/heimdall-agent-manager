@@ -165,7 +165,7 @@ bridge_recall_feed_apply_page :: proc(page: contracts.Recall_Feed_Page, owner: s
 	state := &bridge_task_chain_search_state
 	sync.rw_mutex_lock(&state.mutex)
 	defer sync.rw_mutex_unlock(&state.mutex)
-	if state.vault_generation != generation do return false
+	if state.vault_locked || state.vault_generation != generation do return false
 	if state.index.db == nil {
 		index, ok := task_chain_search_index_open()
 		if !ok do return false

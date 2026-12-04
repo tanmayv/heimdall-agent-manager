@@ -834,11 +834,15 @@ bridge_unseal_decrypt_and_verify :: proc(
 			fmt.printfln("vault: pinned account root %s (fingerprint %s)", vault.root_pin_device_id(&floor.root), fp)
 		}
 	}
+	// Publish the installed keyring and open search admission in the same
+	// order as explicit lock (vault gate, then search state).
+	sync.mutex_lock(&bridge_embedding_vault_gate.mu)
 	store_ok, _ := keystore_store_vault_keyring(local_bridge_id, bytes)
+	if store_ok do bridge_task_chain_search_set_vault_locked(false)
+	sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 	if !store_ok do return false, "failed to store unsealed vault keyring in secure keystore"
 
-	// A new keyring: rebuild the search index under it and re-salt every PTY stream.
-	bridge_task_chain_search_lock()
+	// The new keyring also re-salts every PTY stream.
 	bridge_pty_stream_resalt_all()
 	bridge_enrollment_unseal_mark_received()
 	return true, ""

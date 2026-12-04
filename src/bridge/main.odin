@@ -1243,7 +1243,7 @@ bridge_captured_env_keyring :: proc() -> (kr: vault.Vault_Keyring, present: bool
 	return g_bridge_env_keyring, true, true
 }
 
-// bridge_forget_captured_env_keyring drops the captured override (tests).
+// bridge_forget_captured_env_keyring drops the captured override on vault lock or shutdown.
 bridge_forget_captured_env_keyring :: proc() {
 	sync.mutex_lock(&g_bridge_env_keyring_mu)
 	defer sync.mutex_unlock(&g_bridge_env_keyring_mu)

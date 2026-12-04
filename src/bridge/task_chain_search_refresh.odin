@@ -197,6 +197,17 @@ bridge_task_chain_search_parse_feed :: proc(body: string, kr: ^vault.Vault_Keyri
 	return documents_out[:], deleted_out[:], i64(next_int), has_more, true
 }
 
+// Read keys only for an admitted refresh. Explicit lock closes admission
+// before the purge, even if another development key source could answer.
+bridge_task_chain_search_read_admitted_keyring :: proc() -> (vault.Vault_Keyring, i64, bool) {
+	sync.mutex_lock(&bridge_embedding_vault_gate.mu)
+	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
+	generation, admitted := bridge_task_chain_search_admission()
+	if !admitted do return {}, generation, false
+	kr, ok := bridge_read_vault_keyring()
+	return kr, generation, ok
+}
+
 bridge_task_chain_search_refresh_once :: proc() {
 	if sync.atomic_load(&bridge_hub_traffic_stopped) do return
 	sync.mutex_lock(&bridge_task_chain_search_refresh_mutex)
@@ -212,11 +223,7 @@ bridge_task_chain_search_refresh_once :: proc() {
 		sync.mutex_unlock(&bridge_task_chain_search_refresh_mutex)
 	}
 
-	// Take the snapshot under the vault-lock gate, but never hold it over I/O.
-	sync.mutex_lock(&bridge_embedding_vault_gate.mu)
-	vault_generation := bridge_task_chain_search_generation()
-	kr, key_ok := bridge_read_vault_keyring()
-	sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
+	kr, vault_generation, key_ok := bridge_task_chain_search_read_admitted_keyring()
 	defer vault.keyring_wipe(&kr)
 	if !key_ok do return
 	defer bridge_recall_feed_refresh(&kr, vault_generation)
