@@ -49,9 +49,10 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 	// The directory's path on that bridge, so the agent's checks and submit run in the
 	// task's repository even when the agent's own cwd is its instance dir.
 	dir_path := ""
-	workdir, branch := "", ""
+	workdir, branch, destination := "", "", ""
 	for d in dirs do if d.directory_id == dir_id {
 		dir_path = d.path
+		destination = d.destination_ref
 		workdir, branch = task_worktree(d, task.task_id)
 		break
 	}
@@ -61,6 +62,16 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 	if workdir != "" {
 		json_str(&placement_obj, "workdir", workdir)
 		json_str(&placement_obj, "branch", branch)
+		if destination != "" do json_str(&placement_obj, "destination_ref", destination)
+	}
+	if svc.work_delivery != nil && svc.work_delivery.find_worktree != nil && bridge_id != "" {
+		repo := svc.work_delivery
+		ref, rerr := repo.find_worktree(repo.ctx, string(task.owner_user_id), string(task.task_id), bridge_id)
+		if rerr.code == .None && ref.path != "" {
+			json_str(&placement_obj, "registered_workdir", ref.path)
+			json_str(&placement_obj, "registered_branch", ref.branch)
+			json_str(&placement_obj, "registered_base_sha", ref.base_sha)
+		}
 	}
 	json_str(&placement_obj, "provider", provider)
 	json_str(&placement_obj, "provider_profile", domain.profile_effective_id(provider, lease.provider_profile if lease.provider_profile != "" else inst.provider_profile))

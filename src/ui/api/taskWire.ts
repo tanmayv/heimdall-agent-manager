@@ -59,6 +59,8 @@ export interface TaskReviewWire {
 }
 
 export interface TaskWire {
+  delivery_bucket?: import('./workDelivery').DeliveryBucket;
+
   requirements?: {
     revision: number;
     submitted_revision: number;

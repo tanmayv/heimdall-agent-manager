@@ -1,5 +1,7 @@
 package http
 
+import work_delivery "odin_test:hub/service/work_delivery"
+
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -21,6 +23,9 @@ import "core:encoding/json"
 import jsonx "odin_test:lib/jsonx"
 
 Taskchain_Handlers :: struct {
+	bridge_runtime_registry: ^project_service.Bridge_Runtime_Registry,
+	ticket_git_relay: Ticket_Git_Relay,
+	work_delivery: ^work_delivery.Service,
 	chain_chat_origin: string, // validated configured UI origin; empty means no absolute link
 	auth: ^auth_service.Auth_Service,
 	taskchains: ^taskchain_service.Taskchain_Service,
@@ -150,6 +155,7 @@ Task_Chain_Wire :: struct {
 }
 
 Chain_List_Item_Wire :: struct {
+	delivery_rollup: Maybe(domain.Work_Rollup) `json:"delivery_rollup,omitempty"`,
 	chain_id:                      string `json:"chain_id"`,
 	title:                         string `json:"title"`,
 	status:                        string `json:"status"`,
@@ -209,6 +215,7 @@ Task_Comment_Summary_Wire :: struct {
 }
 
 Task_Detail_Wire :: struct {
+	delivery_bucket: string `json:"delivery_bucket,omitempty"`,
     requirements: json.Value `json:"requirements"`,
 	task_id:                string                    `json:"task_id"`,
 	chain_id:               string                    `json:"chain_id"`,
@@ -290,6 +297,7 @@ Task_Chain_Member_Wire :: struct {
 }
 
 Task_Chain_Directory_Wire :: struct {
+	destination_ref: string `json:"destination_ref,omitempty"`,
 	directory_id: string     `json:"directory_id"`,
 	path:         string     `json:"path"`,
 	bridge_id:    string     `json:"bridge_id"`,
@@ -361,6 +369,7 @@ Task_Summary_Wire :: struct {
 }
 
 Task_Chain_Detail_Response_Wire :: struct {
+	work_delivery: Maybe(domain.Work_Chain_Overview) `json:"work_delivery,omitempty"`,
 	coordinator_conversation_url: string `json:"coordinator_conversation_url,omitempty"`,
 	chain_id:                      string                      `json:"chain_id"`,
 	title:                         string                      `json:"title"`,
@@ -612,7 +621,10 @@ make_task_detail_wire :: proc(h: ^Taskchain_Handlers, auth_ctx: contracts.Auth_C
 	desc_maybe: Maybe(string) = nil
 	if include_description do desc_maybe = t.description
 
+	bucket := t.delivery_bucket
+	if batch != nil do bucket = batch.graph.tasks[t.task_id].delivery_bucket
 	return Task_Detail_Wire{
+		delivery_bucket = bucket,
         requirements = requirement_wire,
 		task_id                = string(t.task_id),
 		chain_id               = string(t.chain_id),
@@ -717,6 +729,7 @@ make_task_comment_response_wire :: proc(c: domain.Task_Comment, author_display_n
 make_chain_directory_wire :: proc(dir: domain.Task_Chain_Directory) -> Task_Chain_Directory_Wire {
 	return Task_Chain_Directory_Wire{
 		directory_id = dir.directory_id,
+		destination_ref = dir.destination_ref,
 		path         = dir.path,
 		bridge_id    = dir.bridge_id,
 		vcs_kind     = dir.vcs_kind,
@@ -849,6 +862,11 @@ list_task_chains_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Taskchain_Handlers)(ctx)
 	auth_ctx, ok, auth_resp := require_auth_any(h.auth, req)
 	if !ok do return auth_resp
+	if has_query_key(req.query,"group_by") || has_query_key(req.query,"group") ||
+	   has_query_key(req.query,"filter") || has_query_key(req.query,"project") || has_query_key(req.query,"per_group") {
+		return work_delivery_grouped_chains(h,auth_ctx,req)
+	}
+	if query_bool(req.query,"pending",false) || query_value(req.query,"pending")=="1" do return work_delivery_pending_chains(h, auth_ctx, req)
 	// H9 R4: ?coordinated_by=<instance_id> returns the chains that agent instance
 	// coordinates (single canonical source). An empty value with an instance token
 	// defaults to the caller's own instance. Owner-scoped in the service.
@@ -909,6 +927,14 @@ list_task_chains_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		wires := make([]Chain_List_Item_Wire, len(items), context.temp_allocator)
 		for it, i in items {
 			wires[i] = make_chain_list_item_wire(it)
+		}
+		if query_bool(req.query,"delivery_rollup",false) && h.work_delivery != nil && h.work_delivery.reads != nil && h.work_delivery.reads.home_rollups != nil {
+			repo := h.work_delivery.reads
+			rollups, read_err := repo.home_rollups(repo.ctx,auth_ctx.user_id)
+			if read_err.code != .None do return respond_error(read_err,req.request_id)
+			for &wire in wires {
+				if rollup, found := rollups[wire.chain_id]; found do wire.delivery_rollup = rollup
+			}
 		}
 		data, _ := json.marshal(wires, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 		return respond_success(string(data), req.request_id, auth_ctx_server_time(req))
@@ -1597,6 +1623,12 @@ task_chain_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		read = &batch
 	}
 	resp_wire := make_chain_detail_response_wire(h, chain, read, dirs)
+	if query_value(req.query,"view") == "summary" && h.work_delivery != nil && h.work_delivery.reads != nil && h.work_delivery.reads.chain_overview != nil {
+		repo := h.work_delivery.reads
+		overview, read_err := repo.chain_overview(repo.ctx,auth_ctx.user_id,chain_id)
+		if read_err.code != .None do return respond_error(read_err,req.request_id)
+		resp_wire.work_delivery = overview
+	}
 	data, _ := json.marshal(resp_wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	return respond_success(string(data), req.request_id, auth_ctx_server_time(req))
 }
@@ -1650,6 +1682,7 @@ list_tasks_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Taskchain_Handlers)(ctx)
 	auth_ctx, ok, auth_resp := require_auth_any(h.auth, req)
 	if !ok do return auth_resp
+	if query_bool(req.query,"pending",false) || query_value(req.query,"pending")=="1" do return work_delivery_pending_tasks(h, auth_ctx, req)
 	context.allocator = context.temp_allocator
 	chain_id := domain.Task_Chain_ID(path_part(req.path, 4))
 	chain, found, err := taskchain_service.get_chain_for_read(h.taskchains, auth_ctx, chain_id)
@@ -2199,6 +2232,7 @@ add_chain_directory_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		bridge_id     = bridge_id,
 		vcs_kind      = vcs_kind,
 		vcs_info_json = vcs_info_json,
+		destination_ref = json_string(req.body,"destination_ref"),
 	})
 	if !added do return respond_error(err, req.request_id)
 	// Refold the chain and requeue its pending merges (REQ-TV2-3b). The

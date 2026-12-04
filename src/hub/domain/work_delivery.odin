@@ -1,0 +1,168 @@
+package domain
+
+// Numeric values are the severity order used by SQLite's worst-bucket index.
+Work_Bucket :: enum int {
+	landed, no_work, unknown, not_landed, unpushed, uncommitted, needs_integration,
+}
+
+Work_Cause :: enum int {
+	none, conflict, diverged, push_rejected, stale_base, wrong_base,
+}
+
+WORK_REPORT_INVENTORY_HEADER :: "X-Heimdall-Inventory-Revision"
+
+Work_Report :: struct {
+	inventory_revision: i64 `json:"-"`, // transport metadata, not a report v1 field
+	version: int,
+	kind, directory_id, destination_ref: string,
+	repo: Work_Repo_Identity,
+	origin_tip: Maybe(Work_Origin_Tip),
+	rows: []Work_Observation,
+}
+
+Work_Repo_Identity :: struct {
+	remote_url_norm, root_sha, provider: string,
+}
+
+Work_Origin_Tip :: struct {
+	sha, fetched_at: string,
+}
+
+Work_Observation :: struct {
+	task_id, branch, base_sha, head_sha, dest_sha, bucket, cause: string,
+	landed_local, stale_base_possible: bool,
+}
+
+Work_Registration :: struct {
+	directory_id, branch, base_sha, path, base_source, destination_ref: string,
+	creation_id, previous_creation_id: string,
+	repo: Work_Repo_Identity,
+}
+
+Work_Rollup :: struct {
+	pending_tasks, needs_integration, unknown, landed: int,
+}
+
+Work_Read_Ref :: struct {
+	branch, base_sha, base_source, head_sha, bucket, cause, device, bridge_id, directory_id, destination_ref, provider: string,
+	clone_id: i64,
+	landed_local, stale_base_possible, offline: bool,
+	reported_at, origin_sha, origin_fetched_at: string,
+}
+
+Work_Read_Directory :: struct {
+	directory_id, destination_ref: string,
+	origin_sha, fetched_at: string,
+	clone_id: i64,
+}
+
+Work_Chain_Overview :: struct {
+	rollup: Maybe(Work_Rollup),
+	directories: []Work_Read_Directory,
+}
+
+Work_Read_Task :: struct {
+	task_id, title, state, bucket, created_at, workflow_run_id: string,
+	refs: []Work_Read_Ref,
+}
+
+Work_Read_Checkpoint :: struct {
+	stage, device, branch, head_sha, bucket, recorded_at: string,
+	clone_id: i64,
+}
+
+Work_Chain_Delivery :: struct {
+	rollup: Maybe(Work_Rollup),
+	directories: []Work_Read_Directory,
+	items: []Work_Read_Task,
+	next_cursor: string,
+}
+
+Work_Task_Delivery :: struct {
+	task: Work_Read_Task,
+	checkpoints: []Work_Read_Checkpoint,
+	next_cursor: string,
+}
+
+Work_Page_Request :: struct {
+	limit: int,
+	at, id, branch: string,
+	clone_id: i64,
+	total: int,
+	label: string,
+}
+
+Work_Page :: struct {
+	at, id, branch: string,
+	clone_id: i64,
+	total: int,
+	label: string,
+}
+
+Work_Pending_Chain :: struct {
+	chain_id, title, status, updated_at: string,
+	rollup: Work_Rollup,
+}
+
+Work_Chain_Group :: struct {
+	group_key, label: string,
+	total: int,
+	items: []Work_Chain_Item,
+	next_cursor: Maybe(string),
+}
+
+Work_Chain_Item :: struct {
+	chain_id, title, status, created_at, updated_at, project_id, project_name: string,
+	active_agents: bool,
+	rollup: Maybe(Work_Rollup),
+}
+
+Work_Group_Mode :: enum {
+	none, project, pending, active_agents,
+}
+
+Work_Group_Query :: struct {
+	mode: Work_Group_Mode,
+	open, pending, active_agents: bool,
+	projects: []string,
+}
+
+Work_Group_Row :: struct {
+	group_key, label: string,
+	total: int,
+}
+
+Work_Group_Result :: struct {
+	group: Work_Chain_Group,
+	next: Work_Page,
+}
+
+Work_Inventory_Item :: struct {
+	directory_id, path, destination_ref, vcs_kind: string,
+	task_id, branch, base_sha, head_sha, bucket, creation_id: string,
+	manual, removed: bool,
+	revision: i64, // membership revision for this key
+}
+
+Work_Inventory :: struct {
+	inventory_revision: i64,
+	items: []Work_Inventory_Item,
+	next_cursor: string,
+}
+
+Work_Inventory_Key :: struct {
+	revision, through: i64,
+	directory_id, task_id, branch: string,
+}
+
+Work_Inventory_Request :: struct {
+	since: i64, // -1 means a full inventory, zero is a valid delta watermark
+	limit: int,
+	after: Work_Inventory_Key,
+}
+
+Work_Ref_Placement :: struct { path, branch, base_sha: string }
+Work_Checkpoint_Input :: struct {
+	owner, task, bridge, path, branch, head, stage, release_id: string,
+	at, event_id: i64,
+}

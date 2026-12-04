@@ -884,6 +884,10 @@ MIGRATION_305_BRIDGE_TOKENS_LIVE_SCOPE :: #load("migrations/305_bridge_tokens_li
 MIGRATION_306_TASK_KEYS :: #load("migrations/306_task_keys.sql", string)
 
 MIGRATION_307_EXTENSION_VERSION_SYNC :: #load("migrations/307_extension_version_sync_0_5_118.sql", string)
+MIGRATION_308_WORK_DELIVERY :: #load("migrations/308_work_delivery.sql", string)
+MIGRATION_309_WORK_DELIVERY_INVENTORY :: #load("migrations/309_work_delivery_inventory.sql", string)
+MIGRATION_310_WORK_DELIVERY_LEASE :: #load("migrations/310_work_delivery_lease.sql", string)
+MIGRATION_311_WORK_DELIVERY_ACTIONS :: #load("migrations/311_work_delivery_actions.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1244,6 +1248,10 @@ migration_order :: [?]string {
 	"305_bridge_tokens_live_scope.sql",
 	"306_task_keys.sql",
 	"307_extension_version_sync_0_5_118.sql",
+	"308_work_delivery.sql",
+	"309_work_delivery_inventory.sql",
+	"310_work_delivery_lease.sql",
+	"311_work_delivery_actions.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1876,6 +1884,10 @@ run_migrations :: proc(
 migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "307_extension_version_sync_0_5_118.sql" do return strings.clone(MIGRATION_307_EXTENSION_VERSION_SYNC)
 	if name == "306_task_keys.sql" do return strings.clone(MIGRATION_306_TASK_KEYS)
+	if name == "308_work_delivery.sql" do return strings.clone(MIGRATION_308_WORK_DELIVERY)
+	if name == "309_work_delivery_inventory.sql" do return strings.clone(MIGRATION_309_WORK_DELIVERY_INVENTORY)
+	if name == "310_work_delivery_lease.sql" do return strings.clone(MIGRATION_310_WORK_DELIVERY_LEASE)
+	if name == "311_work_delivery_actions.sql" do return strings.clone(MIGRATION_311_WORK_DELIVERY_ACTIONS)
 	if name == "305_bridge_tokens_live_scope.sql" do return strings.clone(MIGRATION_305_BRIDGE_TOKENS_LIVE_SCOPE)
 	if name == "303_extension_version_sync_0_5_117.sql" do return strings.clone(MIGRATION_303_EXTENSION_VERSION_SYNC)
 	if name == "302_extension_version_sync_0_5_116.sql" do return strings.clone(MIGRATION_302_EXTENSION_VERSION_SYNC)

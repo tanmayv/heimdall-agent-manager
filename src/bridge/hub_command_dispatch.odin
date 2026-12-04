@@ -377,7 +377,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	case "taskv2_merge_worktree":
 		// Task System v2 merge-back of a task's worktree branch; the hub waits 60s.
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .VCS, queued = true, requires_id = true, timeout_ms = 60_000, cost_units = 16}, true
-	case "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull":
+	case "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull", "work_delivery_git":
 		// Network round trips to the remote: the hub waits 120s for these
 		// (vcs_command_timeout_ms), so the bridge deadline matches it (REQ-ERR-PROTO-B).
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .VCS, queued = true, requires_id = true, timeout_ms = 120_000, cost_units = 16}, true
@@ -439,7 +439,7 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 		// Batch operations can touch several paths. A single filesystem mutation key
 		// is conservative but correct until canonical roots are part of the contract.
 		return strings.clone("fs-mutation")
-	case "vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull":
+	case "vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull", "work_delivery_git":
 		root := extract_json_string(text, "root", "")
 		if root == "" {
 			delete(root)

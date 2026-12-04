@@ -27,6 +27,7 @@ package main
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -505,6 +506,28 @@ ctl_lease_work_dir :: proc(endpoint, token: string) -> string {
 	return ctl_lease_dir_or(lease.directory_path, cwd)
 }
 
+ctl_worktree_absolute :: proc(path: string) -> string {
+	if filepath.is_abs(path) do return path
+	cwd := ctl_agent_cwd()
+	if cwd == "" do return ""
+	absolute, err := filepath.join({cwd,path},context.temp_allocator)
+	return absolute if err == nil else ""
+}
+
+ctl_lease_workdir_fields :: proc(args: []string, lease: Ctl_Lease_Peek, fields: ^[dynamic]string) {
+	if lease.workdir != "" do append(fields, json_kv("placement_workdir", lease.workdir))
+	if path := strings.trim_space(option_value(args, "--workdir", "")); path != "" {
+		absolute := ctl_worktree_absolute(path)
+		if absolute == "" do ctl_print_error_exit("could not resolve --workdir")
+		append(fields, json_kv("workdir", absolute))
+	}
+	if lease.registered_workdir != "" {
+		append(fields, json_kv("registered_workdir", lease.registered_workdir))
+		append(fields, json_kv("registered_branch", lease.registered_branch))
+		if lease.registered_base_sha != "" do append(fields,json_kv("registered_base_sha",lease.registered_base_sha))
+	}
+}
+
 ctl_peek_current_lease :: proc(endpoint, token, cwd: string) -> (Ctl_Lease_Peek, bool) {
 	resp, ok := ctl_agent_local_call(endpoint, token, "agent.lease.next", json_object(json_kv("cwd", cwd), json_kv_raw("peek", "true")))
 	if !ok do return {}, false
@@ -541,7 +564,7 @@ ctl_lease_submit_removed_flags :: proc(args: []string) -> []string {
 	return out[:]
 }
 
-ctl_v2_lease_submit_params :: proc(args: []string, handoff_json := "", output_json := "", artifacts_json := "", cwd_override := "", user_ask_json := "", plan := "", peeked_lease_id := "") -> (string, bool) {
+ctl_v2_lease_submit_params :: proc(args: []string, handoff_json := "", output_json := "", artifacts_json := "", cwd_override := "", user_ask_json := "", plan := "", peeked_lease_id := "", placement := Ctl_Lease_Peek{}) -> (string, bool) {
 	summary := strings.trim_space(option_value(args, "--summary", ""))
 	if summary == "" do return "", false
 	fields := make([dynamic]string)
@@ -557,6 +580,7 @@ ctl_v2_lease_submit_params :: proc(args: []string, handoff_json := "", output_js
 	if v := option_value(args, "--vcs-base", ""); v != "" do append(&fields, json_kv("vcs_base", v))
 	cwd := cwd_override if cwd_override != "" else ctl_agent_cwd()
 	append(&fields, json_kv("cwd", cwd))
+	ctl_lease_workdir_fields(args, placement, &fields)
 	return json_object_from_slice(fields[:]), true
 }
 
@@ -582,7 +606,7 @@ ctl_v2_lease_submit :: proc(endpoint, token: string, args: []string) {
 			a = raw_a
 		}
 	}
-	params, ok := ctl_v2_lease_submit_params(args, h, o, a, ctl_lease_dir_or(lease.directory_path, cwd), ask, plan, lease.lease_id)
+	params, ok := ctl_v2_lease_submit_params(args, h, o, a, cwd, ask, plan, lease.lease_id, lease)
 	if !ok { fmt.println(`{"ok":false,"message":"lease submit requires --summary <text>"}`); os.exit(1) }
 	ctl_agent_call_task(endpoint, token, "agent.lease.submit", params, args)
 }
@@ -596,7 +620,10 @@ ctl_v2_lease_handoff :: proc(endpoint, token: string, args: []string) {
 	if v := option_value(args, "--lease", ""); v != "" do append(&fields, json_kv("lease_id", v))
 	if h, ok := ctl_handoff_flags(args); ok do append(&fields, json_kv_raw("handoff", h))
 	if v := option_value(args, "--vcs-base", ""); v != "" do append(&fields, json_kv("vcs_base", v))
-	append(&fields, json_kv("cwd", ctl_lease_work_dir(endpoint, token)))
+	cwd := ctl_agent_cwd()
+	lease, _ := ctl_peek_current_lease(endpoint, token, cwd)
+	append(&fields, json_kv("cwd", cwd))
+	ctl_lease_workdir_fields(args, lease, &fields)
 	ctl_agent_call_task(endpoint, token, "agent.lease.handoff", json_object_from_slice(fields[:]), args)
 }
 
@@ -970,7 +997,7 @@ Ctl_Lease_Peek :: struct {
 	requires_user_approval: bool,
 	// placement.workdir (the task's own git worktree) when the hub names one,
 	// else placement.directory_path.
-	directory_path: string,
+	directory_path, workdir, registered_workdir, registered_branch, registered_base_sha: string,
 }
 
 // ctl_lease_peek_parse reads a lease.next (or task.show) response. The
@@ -990,19 +1017,28 @@ ctl_lease_peek_parse :: proc(response: string) -> (Ctl_Lease_Peek, bool) {
 		node = inner
 	}
 	placement_dir :: proc(out: ^Ctl_Lease_Peek, holder: json.Object) {
-		if out.directory_path != "" do return
 		pl, ok := holder["placement"].(json.Object)
 		if !ok do return
-		if dp, dok := pl["directory_path"].(json.String); dok do out.directory_path = strings.clone(string(dp))
-		if wd, wok := pl["workdir"].(json.String); wok && string(wd) != "" do out.directory_path = strings.clone(string(wd))
+		if out.directory_path == "" {
+			if dp, dok := pl["directory_path"].(json.String); dok do out.directory_path = string(dp)
+		}
+		if wd, wok := pl["workdir"].(json.String); wok && string(wd) != "" && out.workdir == "" {
+			out.workdir = string(wd)
+			out.directory_path = out.workdir
+		}
+		if path, has := pl["registered_workdir"].(json.String); has && out.registered_workdir == "" {
+			out.registered_workdir = string(path)
+			if branch, typed := pl["registered_branch"].(json.String); typed do out.registered_branch = string(branch)
+			if base, typed := pl["registered_base_sha"].(json.String); typed do out.registered_base_sha=string(base)
+		}
 	}
 	out: Ctl_Lease_Peek
-	if v, ok := node["status"].(json.String); ok do out.status = strings.clone(string(v))
+	if v, ok := node["status"].(json.String); ok do out.status = string(v)
 	if lease, ok := node["lease"].(json.Object); ok {
-		if l, lok := lease["lease_id"].(json.String); lok do out.lease_id = strings.clone(string(l))
+		if l, lok := lease["lease_id"].(json.String); lok do out.lease_id = string(l)
 		if n, nok := lease["attempt_no"].(json.Float); nok do out.attempt_no = int(n)
 		if n, nok := lease["attempt_no"].(json.Integer); nok do out.attempt_no = int(n)
-		if t, tok := lease["task_id"].(json.String); tok do out.task_id = strings.clone(string(t))
+		if t, tok := lease["task_id"].(json.String); tok do out.task_id = string(t)
 		placement_dir(&out, lease)
 	}
 	task_obj, has_task := node["task"].(json.Object)
@@ -1021,7 +1057,7 @@ ctl_lease_peek_parse :: proc(response: string) -> (Ctl_Lease_Peek, bool) {
 				}
 			}
 		}
-		if t, tok := task_obj["task_id"].(json.String); tok && out.task_id == "" do out.task_id = strings.clone(string(t))
+		if t, tok := task_obj["task_id"].(json.String); tok && out.task_id == "" do out.task_id = string(t)
 		if out.attempt_no == 0 {
 			if n, nok := task_obj["attempt_no"].(json.Float); nok do out.attempt_no = int(n)
 			if n, nok := task_obj["attempt_no"].(json.Integer); nok do out.attempt_no = int(n)

@@ -528,6 +528,7 @@ bridge_hub_runtime_worker :: proc() {
 			thread.run(bridge_shell_orphan_reconcile_now)
             sync.atomic_store(&bridge_hub_runtime_up, true)
 			acp_chat_hub_reconnected()
+			if !bridge_hub_is_enroll_only_runtime() do bridge_work_delivery_connected()
 			if !bridge_hub_is_enroll_only_runtime() do bridge_local_status_write(true)
 			bridge_hub_runtime_loop(&conn, secure_form_generation)
             sync.atomic_store(&bridge_hub_runtime_up, false)
@@ -1104,6 +1105,7 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 	if bridge_fs_handle_command(conn, type, text) do return
 	if bridge_vcs_handle_command(conn, type, text) do return
 	if bridge_taskv2_handle_command(conn, type, text) do return
+	if bridge_handle_work_delivery_git(conn,type,text) do return
 	if bridge_lsp_handle_command(conn, type, text) do return
 }
 
@@ -2764,7 +2766,7 @@ bridge_wake_nudge_live_child :: proc(instance_id, task_id, role, lease_id: strin
 	if !confirmed do return .Unavailable
 	if launch.run_dir == "" do fmt.eprintfln("agent_wake instance=%q source=bridge_wake_nudge_live_child reason=adopted_live_generation run_count=%d", instance_id, run_count)
 	if strings.has_prefix(strings.trim_space(pack_json), "{") {
-		bridge_taskv2_ensure_pack_worktree(pack_json)
+		if !bridge_taskv2_ensure_pack_worktree(pack_json) do return .Delivery_Failed
 		run_dir := launch.run_dir
 		default_dir := ""
 		if strings.trim_space(run_dir) == "" {

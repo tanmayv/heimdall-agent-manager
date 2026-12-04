@@ -83,7 +83,7 @@ test('Live widget: Home paginates one cookie-auth count snapshot with no per-car
     assert.match(h.text(), /1 of 3 tickets done/);
     await h.click('home-chains-next'); await h.click('home-chains-next');
     assert.match(h.text(), /7 of 7/);
-    assert.deepEqual(h.requests, [{ path: '/api/v1/task-chains?flat=1', credentials: 'include' }]);
+    assert.deepEqual(h.requests, [{ path: '/api/v1/task-chains?flat=1&delivery_rollup=1', credentials: 'include' }]);
     h.state.rows = [row('b'), row('a')]; await h.invalidate();
     assert.match(h.text(), /2 active/); assert.equal(h.get('home-chains-next'), null);
     assert.equal(h.win.document.querySelectorAll('.home-chain-card').length, 2);
@@ -115,7 +115,7 @@ test('Live widget: chain-addressed links keep their destination on coordinator r
     await h.event({ type: 'resource_changed', resource: 'task_chain', resource_id: 'a', change: 'coordinator_changed' });
     await h.act(async () => h.ws.flushQueuedInvalidations()); await h.settle();
     assert.match(h.text(), /Replacement/); assert.equal(h.get('home-chain-open-a').getAttribute('href'), href);
-    assert.deepEqual(h.requests.map((r: any) => r.path), ['/api/v1/task-chains?flat=1', '/api/v1/task-chains?flat=1']);
+    assert.deepEqual(h.requests.map((r: any) => r.path), ['/api/v1/task-chains?flat=1&delivery_rollup=1', '/api/v1/task-chains?flat=1&delivery_rollup=1']);
   });
 });
 
@@ -128,7 +128,7 @@ test('Live widget: task WS bursts refresh rollups without opening tasks', async 
     await h.act(async () => h.ws.flushQueuedInvalidations()); await h.settle();
     assert.match(h.text(), /2 of 3 tickets done/);
     assert.match(h.text(), /Needs review/);
-    assert.deepEqual(h.requests.map((r: any) => r.path), ['/api/v1/task-chains?flat=1', '/api/v1/task-chains?flat=1']);
+    assert.deepEqual(h.requests.map((r: any) => r.path), ['/api/v1/task-chains?flat=1&delivery_rollup=1', '/api/v1/task-chains?flat=1&delivery_rollup=1']);
   });
 });
 
@@ -146,5 +146,22 @@ test('Live widget: vault-safe labels and account cache reset never expose old-ow
     await h.act(async () => { await lockVaultFully(h.store); });
     assert.doesNotMatch(h.text(), /Private/);
     await h.settle(); assert.match(h.text(), /Chain new-owner/); assert.doesNotMatch(h.text(), /Private|vault:v/);
+  });
+});
+
+test('Pending Home cards use the same snapshot and label counts without probing chains', async () => {
+  await withWidget(async (h) => {
+    h.state.rows = [
+      row('a', { delivery_rollup: { pending_tasks: 1, needs_integration: 1, unknown: 0, landed: 2 } }),
+      row('b', { delivery_rollup: { pending_tasks: 0, needs_integration: 0, unknown: 0, landed: 3 } }),
+      row('c'),
+    ];
+    await h.render();
+    const widget = h.get('home-widget-chains');
+    assert.ok(widget.querySelector('[aria-label="1 ticket · Pending"]'));
+    assert.ok(widget.querySelector('[aria-label="0 tracked tickets · No delivery data"]'));
+    await h.act(async () => widget.querySelector('input[type=checkbox]').click());
+    assert.deepEqual([...widget.querySelectorAll('.home-chain-title')].map((el: any) => el.textContent), ['Chain a']);
+    assert.equal(h.requests.length, 1);
   });
 });

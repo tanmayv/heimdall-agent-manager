@@ -21,6 +21,7 @@ Bridge_App_Exec :: struct {
 
 Bridge_App_Exec_Options :: struct {
 	cwd:          string,
+	stdin:        ^os.File, // optional caller-owned input
 	env:          []string,
 	timeout:      time.Duration,
 	output_limit: int, // more than this ends the child
@@ -38,9 +39,14 @@ bridge_app_exec :: proc(argv: []string, opts: Bridge_App_Exec_Options) -> (resul
 	}
 	defer bridge_process_slot_release()
 
-	input, input_err := os.open("NUL" when ODIN_OS == .Windows else "/dev/null")
-	if input_err != nil do return
-	defer os.close(input)
+	input := opts.stdin
+	is_default_input := input==nil
+	if is_default_input {
+		var_err: os.Error
+		input,var_err=os.open("NUL" when ODIN_OS == .Windows else "/dev/null")
+		if var_err!=nil do return
+	}
+	defer if is_default_input do os.close(input)
 	out_r, out_w, pipe_err := os.pipe()
 	if pipe_err != nil do return
 	defer os.close(out_r)

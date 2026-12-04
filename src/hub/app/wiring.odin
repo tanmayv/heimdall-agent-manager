@@ -1,5 +1,7 @@
 package app
 
+import work_delivery "odin_test:hub/service/work_delivery"
+
 import apps_service "odin_test:hub/service/apps"
 import webhooks "odin_test:hub/service/webhooks"
 
@@ -143,6 +145,7 @@ App_Graph :: struct {
 	bridge_log_push: bridge_log_service.Push_Client,
 	sqlite_uow_factory: sqlite.SQLite_Unit_Of_Work_Factory,
 	repos: iface.Repositories,
+	work_delivery: work_delivery.Service,
 	uow_factory: iface.Unit_Of_Work_Factory,
 	users: user_service.User_Service,
 	vault_directory: vault_directory_service.Service,
@@ -439,6 +442,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.agents = sqlite.new_agent_repository(&graph.sqlite_agents, &graph.db)
 	graph.repos.projects = sqlite.new_project_repository(&graph.sqlite_projects, &graph.db)
 	graph.repos.content = sqlite.new_content_repository(&graph.sqlite_content, &graph.db)
+	graph.repos.work_delivery = sqlite.new_work_delivery_repository(&graph.db)
 	graph.repos.taskchains = sqlite.new_taskchain_repository(&graph.sqlite_taskchains, &graph.db)
 	// Inject the compiled-in skills (slug + SKILL.md contents) into the search repo
 	// so the skills provider can scan them without the repository importing the
@@ -530,6 +534,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// (on_tasks_changed) so the chain auto-completes when its last task is done.
 	graph.repos.taskchains.catalog = graph.repos.event_outbox
 	graph.task_engine = taskv2.new_service(&graph.repos.taskchains, &graph.repos.agents, &graph.repos.bridges, &graph.clock, &graph.ids)
+	graph.task_engine.work_delivery = &graph.repos.work_delivery
 	graph.task_engine.question_content = &graph.repos.content
 	graph.content.question_tasks = &graph.task_engine
 	graph.task_engine.legacy_event_notices = config.legacy_event_notices
@@ -706,7 +711,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		// state the serializer reports.
 		bridge_runtime_registry = &graph.bridge_runtime_registry,
 	}
+	graph.work_delivery = {uow_factory = &graph.uow_factory, reads = &graph.repos.work_delivery}
 	graph.bridge_handlers = http.Bridge_Handlers{
+		work_delivery = &graph.work_delivery,
 		frame_budget = graph.budgets.bridge_frames,
 		tunnel_budget = graph.budgets.tunnel_bytes,
 		uow_factory = &graph.uow_factory,
@@ -749,7 +756,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// Use the configured web origin only. Never infer a mobile link from a
 	// request's Host or the Bridge's transport address.
 	chain_chat_origin, _, _ := normalize_preview_origin(config.ui_origin, "")
-	graph.taskchain_handlers = http.Taskchain_Handlers{chain_chat_origin = chain_chat_origin, auth = &graph.auth, taskchains = &graph.taskchains, agents = &graph.agents, content = &graph.content, projects = &graph.projects, event_bus = &graph.event_bus, task_engine = &graph.task_engine, shell_sessions = &graph.shell_session_service}
+	graph.taskchain_handlers = http.Taskchain_Handlers{bridge_runtime_registry = &graph.bridge_runtime_registry, work_delivery = &graph.work_delivery, chain_chat_origin = chain_chat_origin, auth = &graph.auth, taskchains = &graph.taskchains, agents = &graph.agents, content = &graph.content, projects = &graph.projects, event_bus = &graph.event_bus, task_engine = &graph.task_engine, shell_sessions = &graph.shell_session_service}
 	graph.search_handlers = http.Search_Handlers{auth = &graph.auth, search = &graph.search}
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
@@ -1200,6 +1207,9 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains", rawptr(&graph.taskchain_handlers), http.create_task_chain_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains/search/relay", rawptr(&graph.bridge_handlers), http.task_chain_search_relay_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*", rawptr(&graph.taskchain_handlers), http.task_chain_detail_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/delivery", rawptr(&graph.taskchain_handlers), http.work_delivery_chain_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/tasks", rawptr(&graph.taskchain_handlers), http.work_delivery_pending_tasks_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/tasks/*/delivery", rawptr(&graph.taskchain_handlers), http.work_delivery_task_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/summary", rawptr(&graph.taskchain_handlers), http.get_task_chain_summary_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/token-usage", rawptr(&graph.taskchain_handlers), http.task_chain_token_usage_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/conversation", rawptr(&graph.taskchain_handlers), http.get_task_chain_conversation_handler)
@@ -1384,6 +1394,11 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*", rawptr(&graph.bridge_handlers), http.bridge_detail_handler)
 	http.router_add(&graph.router, "PATCH", "/api/v1/bridges/*", rawptr(&graph.bridge_handlers), http.rename_bridge_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/revoke", rawptr(&graph.bridge_handlers), http.revoke_bridge_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/bridges/work-delivery/inventory", rawptr(&graph.bridge_handlers), http.work_delivery_inventory_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridges/work-delivery/register", rawptr(&graph.bridge_handlers), http.work_delivery_created_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridges/work-delivery/report", rawptr(&graph.bridge_handlers), http.work_delivery_report_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/tasks/*/branch/register", rawptr(&graph.taskchain_handlers), http.work_delivery_register_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/tasks/*/owner-action", rawptr(&graph.taskchain_handlers), http.work_delivery_owner_action_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/update-catalog", rawptr(&graph.bridge_handlers), http.bridge_auto_update_catalog_handler)

@@ -314,7 +314,7 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 // or cancelled (clear_task_claims_in_uow) or its context rolls over on the
 // bridge. stop_holder=true is for the agent's own `lease handoff` (it asked for
 // a fresh context window) and for a dispatch failure on a live-but-broken child.
-release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: Actor, event_kind: string, payload_json: string, outcome: string, stop_holder := false) -> (domain.Task, bool, domain.Domain_Error) {
+release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: Actor, event_kind: string, payload_json: string, outcome: string, stop_holder := false, vcs := "", submission_bridge := "") -> (domain.Task, bool, domain.Domain_Error) {
 	task, tok, terr := iface.taskchain_get_task(svc.repo, lease.task_id)
 	if !tok do return {}, false, terr
 	// Submission and blocking pause execution while preserving responsibility.
@@ -326,16 +326,16 @@ release_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor: 
 		waiting := lease; waiting.phase = domain.LEASE_PHASE_WAITING
 		if _, saved, err := iface.taskchain_save_lease(svc.repo, waiting); !saved do return {}, false, err
 		match_scope_note_claim_freed(lease)
-		refolded, _, ok, err := record_event(svc, u, task, actor, event_kind, payload_json)
+		refolded, _, ok, err := record_event(svc, u, task, actor, event_kind, payload_json, submission_bridge=submission_bridge, submission_vcs=vcs)
 		if ok do close_attempt(svc, u, lease, outcome)
 		return refolded, ok, err
 	}
-	if deleted, derr := delete_claim(svc, lease); !deleted {
+	if deleted, derr := delete_claim(svc, lease, vcs); !deleted {
 		if derr.code != .None do return {}, false, derr
 		return {}, false, domain.domain_error(.Conflict, "lease_lost")
 	}
 	metric_lease_released(lease.kind)
-	refolded, _, rok, rerr := record_event(svc, u, task, actor, event_kind, payload_json)
+	refolded, _, rok, rerr := record_event(svc, u, task, actor, event_kind, payload_json, submission_bridge=submission_bridge, submission_vcs=vcs)
 	if !rok do return {}, false, rerr
 	close_attempt(svc, u, lease, outcome)
 	now := platform.clock_now(svc.clock)

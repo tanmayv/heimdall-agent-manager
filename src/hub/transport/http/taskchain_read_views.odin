@@ -151,6 +151,7 @@ Task_Claim_Summary_Wire :: struct {
 // The listing exposes current claims and a few scalars the board needs, but
 // never lease rows, review history, requirements, merge details or prose.
 Task_List_Summary_Wire :: struct {
+	delivery_bucket: string `json:"delivery_bucket,omitempty"`,
 	task_id, chain_id, title, state, priority, assignee, publish_state, kind: string,
 	reviewers, depends_on: []string,
 	blocked, unblocks_dependents, requires_user_approval, user_approved: bool,
@@ -178,6 +179,7 @@ make_task_summary_wire :: proc(h: ^Taskchain_Handlers, task: domain.Task, batch:
 	merge := batch.graph.merges[task.task_id]
 	return Task_List_Summary_Wire{
 		task_id = string(task.task_id), chain_id = string(task.chain_id), title = task.title,
+		delivery_bucket = task.delivery_bucket,
 		state = domain.task_state_string(task.state), priority = domain.task_priority_string(task.priority),
 		assignee = taskv2.brief_assignee(task.brief_json), reviewers = reviewers[:],
 		publish_state = publish_state_http(task.publish_state), kind = domain.task_kind_string(task.kind),

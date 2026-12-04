@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Badge, Button, IconButton, Modal, ModalBody, ModalFooter, Text } from '@ui';
 import { useFetchChainTaskDetailQuery, usePublishTaskChainMutation } from '../../api/endpoints/tasks';
+import { ChainDeliveryStrip } from '../workDelivery/DeliveryStatus';
+import { ChainDeliveryView } from '../workDelivery/DeliveryViews';
 import { TicketBoard } from '../tasks/TicketBoard';
 import { TicketView } from '../tasks/TicketView';
 import { RequirementsEditorModal } from '../tasks/RequirementsEditorModal';
@@ -109,6 +111,7 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
 }) => {
   // Without an aux pane the ticket opens in place; a deep link opens it too.
   const [inlineTicket, setInlineTicket] = useState<{ taskId: string; focus?: TicketOpenFocus } | null>(focusTaskId && !onOpenTicket ? { taskId: focusTaskId } : null);
+  const [showDelivery, setShowDelivery] = useState(false);
   const [showNewTaskModal, setShowNewTaskModal] = useState(false);
   const [showStaffing, setShowStaffing] = useState(false);
   const [editing, setEditing] = useState<{ taskId: string; field: TaskEditField } | null>(null);
@@ -120,7 +123,7 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
   const [publishError, setPublishError] = useState('');
 
   const ctx = useChainTickets(chainId);
-  const { chain, tasks, tickets, keys, names, fleets } = ctx;
+  const { chain, tasks, tickets, keys, names, fleets, bridges } = ctx;
 
   const openTicket = React.useCallback(
     (taskId: string, focus?: TicketOpenFocus) => {
@@ -222,7 +225,9 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
         </header>
       )}
 
+      <ChainDeliveryStrip overview={chain.workDelivery} showDelivery={showDelivery} onDelivery={() => setShowDelivery((value) => !value)} />
       <div className="min-h-0 flex-1 overflow-y-auto">
+        {showDelivery ? <ChainDeliveryView key={chainId} chainId={chainId} keys={keys} bridges={bridges} /> :
           <TicketBoard
             chainId={chainId}
             tasks={tickets}
@@ -255,7 +260,7 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
                 ))}
               </div>
             }
-          />
+          />}
       </div>
 
       {/* Create Task Modal */}
