@@ -53,7 +53,7 @@ bridge_memory_citations :: proc(text: string, ids: ^[dynamic]string) {
 	}
 }
 
-bridge_memory_citation_ids :: proc(params: string, fields: []string) -> []string {
+bridge_memory_citation_ids :: proc(params: string, fields: []string, include_handoff: bool = false) -> []string {
 	value, err := json.parse_string(params, allocator = context.temp_allocator)
 	if err != nil do return nil
 	obj, ok := value.(json.Object)
@@ -74,14 +74,32 @@ bridge_memory_citation_ids :: proc(params: string, fields: []string) -> []string
 		}
 	}
 	for key in fields do scan_field(obj[key], &ids)
-	if handoff, valid := obj["handoff"].(json.Object); valid {
+	if handoff, valid := obj["handoff"].(json.Object); valid && include_handoff {
 		for key in ([]string{"summary", "decisions", "dead_ends", "next_steps"}) do scan_field(handoff[key], &ids)
 	}
 	return ids[:]
 }
 
-bridge_report_memory_citations :: proc(params: string, fields: []string) {
-	ids := bridge_memory_citation_ids(params, fields)
+// Classify the committed write, not the client's attempted parameters. Block
+// may park a lease without a handoff; the Hub acknowledges it separately.
+bridge_memory_write_citation_ids :: proc(method, params: string, relay: Bridge_Local_Relay_Result) -> []string {
+	if !relay.ok || relay.status < 200 || relay.status >= 300 do return nil
+	switch method {
+	case "agent.task.comment":
+		return bridge_memory_citation_ids(params, {"body"})
+	case "agent.lease.submit", "agent.lease.handoff", "agent.lease.switch":
+		return bridge_memory_citation_ids(params, {"summary"}, include_handoff = true)
+	case "agent.lease.block":
+		reply: struct { data: struct { handoff_saved: bool } }
+		if json.unmarshal_string(relay.body, &reply, allocator = context.temp_allocator) == nil && reply.data.handoff_saved {
+			return bridge_memory_citation_ids(params, {"summary"})
+		}
+	}
+	return nil
+}
+
+bridge_report_memory_write_citations :: proc(method, params: string, relay: Bridge_Local_Relay_Result) {
+	ids := bridge_memory_write_citation_ids(method, params, relay)
 	if len(ids) == 0 do return
 	credential := bridge_credential_snapshot()
 	defer delete(credential)

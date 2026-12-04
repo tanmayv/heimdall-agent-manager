@@ -150,7 +150,7 @@ validate_memory_targets :: proc(s:^Content_Service, owner:domain.User_ID, agent_
 	for id in bridge_ids { if id!="" && !bridge_owned(s,owner,id) do return domain.domain_error(.Not_Found,"bridge not found") }
 	return {}
 }
-list_memories :: proc(s:^Content_Service, auth:contracts.Auth_Context, filter:Memory_Filter={}, limit:int=50, cursor:string="")->([]domain.Memory,domain.Domain_Error){
+list_memories :: proc(s:^Content_Service, auth:contracts.Auth_Context, filter:Memory_Filter={}, limit:int=50, cursor:string="", cursor_id:string="")->([]domain.Memory,domain.Domain_Error){
 	owner,ok,err:=ownership.owner_from_auth(auth); if !ok do return nil,err
 	all,list_err:=iface.content_list_memories(s.content,owner); if list_err.code!=.None do return nil,list_err
 	eff_limit:=limit; if eff_limit<=0 do eff_limit=50; if eff_limit>200 do eff_limit=200
@@ -167,14 +167,12 @@ list_memories :: proc(s:^Content_Service, auth:contracts.Auth_Context, filter:Me
 		append(&filtered,m)
 	}
 	out:=make([dynamic]domain.Memory)
-	seeking:=cursor!=""
 	for m in filtered {
-		if seeking {
-			if m.updated_at < cursor {
-				seeking=false
-			} else {
-				continue
-			}
+		// updated_at DESC, memory_id ASC. Existing timestamp-only callers
+		// retain the old strict-before behavior.
+		if cursor != "" && (m.updated_at > cursor ||
+		    (m.updated_at == cursor && (cursor_id == "" || m.memory_id <= cursor_id))) {
+			continue
 		}
 		if len(out)>=eff_limit do break
 		append(&out,m)

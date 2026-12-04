@@ -63,3 +63,46 @@ test_mcp_replacement_target_is_create_only_and_bound_to_receipt :: proc(t: ^test
 	_, can_update := mcp_resource_arguments("memories.update", args(`{"supersedes":"mem_other"}`))
 	testing.expect(t, !can_update)
 }
+
+@(test)
+test_memory_candidate_pages_do_not_skip_timestamp_ties :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: MQ_HTTP_Fixture
+	mq_http_open(t, &f, "memory_candidate_ties")
+	defer mq_http_base_close(f.base)
+	stamp :: "2026-01-01T00:00:00Z"
+	match := mq_http_seal("Rolling cache checkpoint")
+	// Insert out of order to require explicit tie-breaking. The only
+	// potential match must be on the next page, although the timestamp ties.
+	for id in ([]string{"mem_z", "mem_b", "mem_a"}) {
+		_, saved, err := iface.content_save_memory(&f.repo, {
+			memory_id=id, owner_user_id=domain.User_ID(f.base.owner_user_id), type=.Fact,
+			status="active", title=match if id == "mem_z" else mq_http_seal("unrelated"), created_at=stamp, updated_at=stamp,
+		})
+		if !testing.expect(t, saved, err.message) do return
+	}
+	req := mq_http_req(f.base, "/api/v1/agent-actions/memory/list",
+		`{"agent_instance_id":"inst_mq","params":{"include_body":true,"status":"active","limit":2}}`)
+	req.headers = {{name="Authorization", value=strings.concatenate({"Bearer ", f.base.bridge_token}, context.temp_allocator)}}
+	read_page :: proc(t: ^testing.T, h: ^Agent_Action_Handlers, req: Request) -> (rows: []struct {memory_id, title: string}, page: contracts.API_Page) {
+		resp := agent_action_memory_list_handler(h, req)
+		if !testing.expect(t, resp.status == 200, resp.body) do return
+		payload: struct {data: []struct {memory_id, title: string}, page: contracts.API_Page}
+		if !testing.expect(t, json.unmarshal_string(resp.body, &payload, allocator=context.temp_allocator) == nil) do return
+		return payload.data, payload.page
+	}
+	first, paging := read_page(t, &f.agent_handlers, req)
+	if !testing.expect_value(t, len(first), 2) do return
+	testing.expect_value(t, first[0].memory_id, "mem_a")
+	testing.expect_value(t, first[1].memory_id, "mem_b")
+	testing.expect_value(t, paging.next_cursor, stamp + "|mem_b")
+	req.body = strings.concatenate({
+		`{"agent_instance_id":"inst_mq","params":{"include_body":true,"status":"active","limit":2,"cursor":"`,
+		paging.next_cursor, `"}}`,
+	}, context.temp_allocator)
+	second, last := read_page(t, &f.agent_handlers, req)
+	if !testing.expect_value(t, len(second), 1) do return
+	testing.expect_value(t, second[0].memory_id, "mem_z")
+	testing.expect_value(t, second[0].title, match)
+	testing.expect_value(t, last.next_cursor, "")
+}

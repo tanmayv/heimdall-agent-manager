@@ -58,7 +58,8 @@ bridge_memory_hint :: proc(proposal, candidate: json.Object, terms: map[string]b
 
 // The proposal and candidate content are decrypted only here. Only IDs and
 // scores are appended, to the local RPC response (never to a Hub request).
-bridge_memory_proposal_hints :: proc(body: string, rec: Bridge_Local_Agent_Token_Record) -> string {
+bridge_memory_proposal_hints :: proc(body: string, rec: Bridge_Local_Agent_Token_Record,
+	fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
 	root_value, err := json.parse_string(body, allocator = context.temp_allocator)
 	if err != nil do return body
 	root, ok := root_value.(json.Object)
@@ -72,9 +73,9 @@ bridge_memory_proposal_hints :: proc(body: string, rec: Bridge_Local_Agent_Token
 	for {
 		cursor_json, cursor_err := json.marshal(cursor, allocator = context.temp_allocator)
 		if cursor_err != nil do break
-		page := bridge_local_relay_agent_envelope(route_path("api", "v1", "agent-actions", "memory", "list"),
+		page := bridge_local_relay_agent_envelope_via(route_path("api", "v1", "agent-actions", "memory", "list"),
 			"agent.memory.list", bridge_taskv2_params_inject(`{"status":"active","limit":100,"include_body":true}`, "cursor",
-				string(cursor_json)), rec, 3_000)
+				string(cursor_json)), rec, 3_000, fetch)
 		if !page.ok || page.status != 200 {
 			delete(page.body)
 			break

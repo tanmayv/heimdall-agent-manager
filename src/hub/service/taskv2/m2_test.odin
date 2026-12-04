@@ -252,15 +252,21 @@ test_handoff_keeps_attempt_and_block_parks :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(pack, `"why":"handoff"`) && strings.contains(pack, "finish b"), "pack: why=handoff + previous handoff")
 	// block → backlog with the waiting_on badge; the attempt is closed
 	confirm_holder(fx, holder)
-	_, bok, berr2 := lease_block(&fx.svc, inst_auth(holder), Block_Input{waiting_on_json = `{"kind":"external","ref":"INC-42","reason":"staging down"}`, summary = "waiting"})
+	handoff_saved := false
+	_, bok, berr2 := lease_block(&fx.svc, inst_auth(holder), Block_Input{waiting_on_json = `{"kind":"external","ref":"INC-42","reason":"staging down"}`, summary = "waiting"}, &handoff_saved)
 	if !testing.expect(t, bok, fmt.tprintf("block: %s", berr2.message)) do return
+	testing.expect(t, handoff_saved, "a committed block that stores the summary acknowledges the handoff")
+	stored, found := get_facet(&fx.svc, task, lease.attempt_no, FACET_HANDOFF)
+	testing.expect(t, found && strings.contains(stored.body_json, "waiting"), "receipt corresponds to persisted summary")
+
 	row := get_task(fx, "task_1")
 	testing.expect_value(t, row.state, domain.Task_State.Backlog)
 	testing.expect(t, strings.contains(row.blocked_on_json, "INC-42") && strings.contains(row.blocked_on_json, "since_ms"), "waiting_on badge with since")
 	waiting, still := lease_of(fx, holder)
 	testing.expect(t, still && waiting.phase == domain.LEASE_PHASE_WAITING, "block retains waiting ownership")
 	// bad waiting_on → 422 (and nothing changes)
-	_, wbad, werr := lease_block(&fx.svc, inst_auth(holder), Block_Input{waiting_on_json = `{"reason":"no kind"}`})
+	_, wbad, werr := lease_block(&fx.svc, inst_auth(holder), Block_Input{waiting_on_json = `{"reason":"no kind"}`}, &handoff_saved)
+	testing.expect(t, !handoff_saved, "failed block cannot acknowledge the summary")
 	testing.expect(t, !wbad && werr.code == .Validation_Failed, "waiting_on.kind required")
 	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "handoff/block")
 }

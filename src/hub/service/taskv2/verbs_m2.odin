@@ -349,7 +349,8 @@ Block_Input :: struct {
 	source_message_id: string, // optional exact agent chat question
 }
 
-lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_Input) -> (domain.Task, bool, domain.Domain_Error) {
+lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_Input, handoff_saved: ^bool = nil) -> (domain.Task, bool, domain.Domain_Error) {
+	if handoff_saved != nil do handoff_saved^ = false
 	waiting := strings.trim_space(input.waiting_on_json)
 	if !strings.has_prefix(waiting, "{") || !strings.has_suffix(waiting, "}") do return {}, false, domain.domain_error(.Validation_Failed, "waiting_on {kind, reason} is required")
 	if jsonx.has_key(waiting, "user_ask", true) do return {}, false, domain.domain_error(.Validation_Failed, "provide user_ask next to waiting_on")
@@ -365,8 +366,9 @@ lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_In
 		_, _ = end_uow(svc, &u, false)
 		return {}, false, aerr
 	}
+	stored_summary := false
 	if strings.trim_space(input.summary) != "" {
-		_, _ = save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff_body_json(input.summary, ""), FACET_WRITER_AGENT, &u)
+		stored_summary, _ = save_facet_verbatim(svc, c.task, c.lease.attempt_no, FACET_HANDOFF, handoff_body_json(input.summary, ""), FACET_WRITER_AGENT, &u)
 	}
 	p := json_begin()
 	json_str(&p, "lease_id", c.lease.lease_id)
@@ -391,6 +393,7 @@ lease_block :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Block_In
 	_, cerr := end_uow(svc, &u, rok)
 	if !rok do return {}, false, rerr
 	if cerr.code != .None do return {}, false, cerr
+	if handoff_saved != nil do handoff_saved^ = stored_summary
 	fresh, _, _ := iface.taskchain_get_task(svc.repo, task.task_id)
 	return fresh, true, domain.Domain_Error{}
 }

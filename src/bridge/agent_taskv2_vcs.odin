@@ -343,6 +343,9 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	relay := bridge_local_relay_agent_envelope(hub_path, method, eff, rec)
 	if !relay.ok do return bridge_local_relay_failure(request_id, "Hub relay failed", relay)
 	if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
+	// Switch has already committed the handoff before this Bridge installs the
+	// next task's pack. A local checkout/materialization failure cannot undo it.
+	bridge_report_memory_write_citations(method, eff, relay)
 	if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
 	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.withdraw" || (method == "agent.lease.claim" && bridge_taskv2_claim_is_local(params, rec.agent_instance_id)) {
 		peek, _ := jsonx.extract_bool_literal(params, "peek", true)
@@ -369,7 +372,6 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 		}
 	}
 	if method == "agent.lease.submit" || method == "agent.lease.handoff" {
-		bridge_report_memory_citations(eff, {"summary", "decisions", "dead_ends", "next_steps"})
 		if _, has_vcs := jsonx.extract_raw_object(enriched, "vcs", true, context.temp_allocator); !has_vcs {
 			warned := bridge_taskv2_params_inject(relay.body, "warning", `"No task worktree HEAD was recorded. Pass --workdir <path>."`)
 			defer delete(warned)

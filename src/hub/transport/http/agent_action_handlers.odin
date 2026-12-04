@@ -200,11 +200,12 @@ agent_action_lease_block_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	if source == "" && json_key_present(params, contracts.BLOCK_QUESTION_SOURCE_KEY) {
 		return respond_error(domain.domain_error(.Validation_Failed, "source_message_id must be a nonempty string"), req.request_id)
 	}
-	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = json_string(params, "summary"), user_ask_json = ask, source_message_id = source})
+	handoff_saved := false
+	task, bok, err := taskv2.lease_block(h.task_engine, auth, taskv2.Block_Input{lease_id = json_string(params, "lease_id"), waiting_on_json = verbatim_field(params, "waiting_on"), summary = json_string(params, "summary"), user_ask_json = ask, source_message_id = source}, &handoff_saved)
 	if !bok do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "lease_block", fmt.tprintf("blocked %s", task.task_id))
 	data, _ := json.marshal(make_simple_task_wire(task), JSON_MARSHAL_OPT, allocator = context.temp_allocator)
-	return respond_success(fmt.tprintf("{{\"task\":%s}}", string(data)), req.request_id, auth_ctx_server_time(req), 200)
+	return respond_success(fmt.tprintf("{{\"task\":%s,\"handoff_saved\":%t}}", string(data), handoff_saved), req.request_id, auth_ctx_server_time(req), 200)
 }
 
 // Read optional metadata by presence and type. The facet extractor only
@@ -1515,7 +1516,15 @@ agent_action_memory_list_handler :: proc(ctx: rawptr, req: Request) -> Response 
 		template_id = template_id,
 	}
 	with_body, _ := jsonx.extract_bool_literal(params, "include_body", true)
-	rows, err := content_service.list_memories(h.content, auth, filter, limit, json_string(params, "cursor"))
+	cursor := json_string(params, "cursor")
+	cursor_id := ""
+	if with_body {
+		if sep := strings.index_byte(cursor, '|'); sep >= 0 {
+			cursor_id = cursor[sep+1:]
+			cursor = cursor[:sep]
+		}
+	}
+	rows, err := content_service.list_memories(h.content, auth, filter, limit, cursor, cursor_id)
 	if err.code != .None do return respond_error(err, req.request_id)
 	defer delete(rows)
 	if !with_body do publish_agent_action(h, inst, "memory_list", "listed memories")
@@ -1526,7 +1535,13 @@ agent_action_memory_list_handler :: proc(ctx: rawptr, req: Request) -> Response 
 		if with_body { write_memory_json(&b, mem, true) } else { write_memory_metadata_json(&b, mem) }
 	}
 	strings.write_byte(&b, ']')
-	return respond_list(strings.to_string(b), contracts.API_Page{limit = limit, has_more = len(rows) >= limit, next_cursor = rows[len(rows)-1].updated_at if len(rows) >= limit else ""}, req.request_id, auth_ctx_server_time(req))
+	next := ""
+	if len(rows) >= limit {
+		last := rows[len(rows)-1]
+		next = last.updated_at
+		if with_body do next = fmt.tprintf("%s|%s", last.updated_at, last.memory_id)
+	}
+	return respond_list(strings.to_string(b), contracts.API_Page{limit = limit, has_more = next != "", next_cursor = next}, req.request_id, auth_ctx_server_time(req))
 }
 
 agent_action_memory_show_handler :: proc(ctx: rawptr, req: Request) -> Response {
