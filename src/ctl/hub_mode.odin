@@ -24,6 +24,7 @@ ctl_hub_user_mode :: proc(cmd: []string, args: []string) {
 	if resource == "me" { ctl_hub_request(hub, {method = .GET, path = ctl_api("me")}); return }
 	if resource == "health" { ctl_hub_request(hub, {method = .GET, path = ctl_api("health")}); return }
 	if resource == "agents" { ctl_hub_agents(hub, action, args); return }
+	if resource == "templates" { ctl_hub_templates(hub, action, args); return }
 	if resource == "launch" { ctl_hub_launch(hub, args); return }
 	if resource == "chats" { ctl_hub_chats(hub, action, args); return }
 	if resource == "tasks" {
@@ -41,10 +42,11 @@ ctl_hub_user_mode :: proc(cmd: []string, args: []string) {
 	if resource == "memories" || resource == "memory" { ctl_hub_memories(hub, cmd[idx + 1:], args); return }
 	if resource == "cards" || resource == "card" { ctl_hub_cards(hub, cmd[idx + 1:], args); return }
 	if resource == "issues" || resource == "issue" { ctl_issues_command(cmd[idx:], args); return }
-	fmt.println("usage: ham-ctl hub <me|health|agents|launch|chats|tasks|task-chains|projects|artifacts|memories|cards|issues> ...")
+	fmt.println("usage: ham-ctl hub <me|health|agents|templates|launch|chats|tasks|task-chains|projects|artifacts|memories|cards|issues> ...")
 }
 
 Ctl_Agent_Create_Body :: struct {
+	memory_budget_bytes: int `json:"memory_budget_bytes,omitempty"`,
 	name:         string `json:"name"`,
 	slug:         string `json:"slug"`,
 	template_id:  string `json:"template_id"`,
@@ -61,8 +63,11 @@ ctl_hub_agents :: proc(hub: Ctl_Hub, action: string, args: []string) {
 	}
 	if action == "create" {
 		name := option_value(args, "--name", "")
-		if name == "" { fmt.println("usage: ham-ctl hub agents create --name <name> [--slug <slug>] [--template <id>]"); return }
+		if name == "" { fmt.println("usage: ham-ctl hub agents create --name <name> [--slug <slug>] [--template <id>] [--memory-budget-bytes <n>]"); return }
+		budget, _, valid := ctl_memory_budget_flag(args)
+		if !valid { fmt.println(CTL_MEMORY_BUDGET_ERROR); return }
 		body := Ctl_Agent_Create_Body{
+			memory_budget_bytes = budget,
 			name         = name,
 			slug         = option_value(args, "--slug", name),
 			template_id  = option_value(args, "--template", ""),
@@ -84,30 +89,25 @@ ctl_hub_agents :: proc(hub: Ctl_Hub, action: string, args: []string) {
 	fmt.println("usage: ham-ctl hub agents <list|instances|running|live|create|update>")
 }
 
-CTL_HUB_AGENTS_UPDATE_USAGE :: "usage: ham-ctl hub agents update --agent-id <agt_id> [--name <n>] [--slug <s>] [--template <id>] [--instructions <t>] [--permission-mode yolo|ask]"
+CTL_HUB_AGENTS_UPDATE_USAGE :: "usage: ham-ctl hub agents update --agent-id <agt_id> [--name <n>] [--slug <s>] [--template <id>] [--instructions <t>] [--permission-mode yolo|ask] [--memory-budget-bytes <n>]"
 
-// Ctl_Agent_Update_Body is the PATCH /api/v1/agents/<id> body: only the fields
-// passed are sent (the hub keeps the rest).
-Ctl_Agent_Update_Body :: struct {
-	name:            string `json:"name,omitempty"`,
-	slug:            string `json:"slug,omitempty"`,
-	template_id:     string `json:"template_id,omitempty"`,
-	instructions:    string `json:"instructions,omitempty"`,
-	permission_mode: string `json:"permission_mode,omitempty"`,
-}
-
-// ctl_agents_update_body builds the PATCH body. --permission-mode is checked
-// here so a typo fails locally instead of as a hub validation error.
-ctl_agents_update_body :: proc(args: []string) -> (body: Ctl_Agent_Update_Body, ok: bool, msg: string) {
-	body.name = option_value(args, "--name", "")
-	body.slug = option_value(args, "--slug", "")
-	body.template_id = option_value(args, "--template", "")
-	body.instructions = option_value(args, "--instructions", "")
-	if v := option_value(args, "--permission-mode", ""); v != "" {
-		if v != "yolo" && v != "ask" do return {}, false, "--permission-mode must be 'yolo' or 'ask'"
-		body.permission_mode = v
+// PATCH omits unset fields. Use a JSON object to distinguish an explicit budget
+// reset (0) from a missing key.
+ctl_agents_update_body :: proc(args: []string) -> (body: json.Object, ok: bool, msg: string) {
+	body = make(json.Object, context.temp_allocator)
+	for field in ([]string{"name", "slug", "template", "instructions"}) {
+		if value := option_value(args, fmt.tprintf("--%s", field), ""); value != "" {
+			body["template_id" if field == "template" else field] = value
+		}
 	}
-	if body == {} do return {}, false, "agents update needs at least one of --name, --slug, --template, --instructions, --permission-mode"
+	if value := option_value(args, "--permission-mode", ""); value != "" {
+		if value != "yolo" && value != "ask" do return nil, false, "--permission-mode must be 'yolo' or 'ask'"
+		body["permission_mode"] = value
+	}
+	budget, present, valid := ctl_memory_budget_flag(args)
+	if !valid do return nil, false, CTL_MEMORY_BUDGET_ERROR
+	if present do body["memory_budget_bytes"] = json.Integer(budget)
+	if len(body) == 0 do return nil, false, "agents update needs at least one of --name, --slug, --template, --instructions, --permission-mode, --memory-budget-bytes"
 	return body, true, ""
 }
 
@@ -525,7 +525,8 @@ print_hub_help :: proc(cmd: []string) {
 	if len(cmd) > 0 {
 		if cmd[0] == "hub" || cmd[0] == "help" { if len(cmd) > 1 do resource = cmd[1] } else { resource = cmd[0] }
 	}
-	if resource == "agents" { fmt.println("ham-ctl hub agents <list|create|update>\nPurpose: manage durable Hub agent identities.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... agents list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... agents create --name reviewer --model normal\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... agents update --agent-id agt_123 --permission-mode ask"); return }
+	if resource == "agents" { fmt.println("ham-ctl hub agents <list|create|update>\nPurpose: manage durable Hub agent identities.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... agents list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... agents create --name reviewer --model normal\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... agents update --agent-id agt_123 --permission-mode ask\n  Add --memory-budget-bytes <n> to create/update (0 inherits the template)."); return }
+	if resource == "templates" { fmt.println(CTL_HUB_TEMPLATES_USAGE); return }
 	if resource == "launch" { fmt.println("ham-ctl hub launch --agent-id <id> [--bridge-id <id>] [--model <model>]\nPurpose: start a new agent instance through Hub/Bridge.\nExample:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... launch --agent-id reviewer --model normal"); return }
 	if resource == "chats" { fmt.println("ham-ctl hub chats <list|create|send|messages>\nPurpose: read/write user chat conversations.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... chats list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... chats send --conversation-id chat_123 --body 'Hello'"); return }
 	if resource == "tasks" { fmt.println("ham-ctl hub tasks <list|create|update|publish|cancel|depend|comments> --chain-id <id>\nPurpose: manage Hub task records.\nUser approval:\n  create ... --require-user-approval\n  update ... --require-user-approval | --no-require-user-approval\n  --assignee/--reviewer take durable agent ids (agt_...) only.\nExample:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... tasks list --chain-id chain_123"); return }

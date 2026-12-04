@@ -66,12 +66,15 @@ test_task_prose_maintenance_requires_bridge_and_seals_owner_row :: proc(t: ^test
 	if !testing.expect(t, saved) do return
 
 	h := Task_Prose_Handlers{auth=&f.auth_svc,db=&f.conn}
+	router := new_router()
+	defer router_free(&router)
+	register_task_prose_routes(&router, &h)
 	path := "/api/v1/bridge/task-prose/brief"
-	cookie := task_prose_maintenance_handler(&h, wire_cookie_request(f,"GET",path,""))
+	cookie := router_dispatch(&router, wire_cookie_request(f,"GET",path,""))
 	testing.expect(t, cookie.status == 403 && !strings.contains(cookie.body,"legacy owner objective"))
 	req := wire_agent_request(f,"","")
 	req.path, req.method, req.headers = path, "GET", f.agent_headers[:1]
-	page := task_prose_maintenance_handler(&h, req)
+	page := router_dispatch(&router, req)
 	if !testing.expectf(t, page.status == 200, "%d %s", page.status, page.body) do return
 	testing.expect(t, page.sensitive && header_value(page.headers,"Cache-Control") == "no-store")
 	out: struct {data: struct {owner: string, rows: []contracts.Task_Prose_Row}}
@@ -88,7 +91,7 @@ test_task_prose_maintenance_requires_bridge_and_seals_owner_row :: proc(t: ^test
 	fields, _ := json.marshal(prose, allocator=context.temp_allocator)
 	patch, _ := json.marshal(contracts.Task_Prose_Patch{row.row,row.version,string(fields)}, allocator=context.temp_allocator)
 	req.method, req.body = "POST", string(patch)
-	reply := task_prose_maintenance_handler(&h, req)
+	reply := router_dispatch(&router, req)
 	testing.expectf(t, reply.status == 200 && strings.contains(reply.body,`"changed":true`), "%s", reply.body)
 	current, found, _ := iface.taskchain_get_task(&f.tc_repo, task.task_id)
 	testing.expect(t, found && !strings.contains(current.brief_json,"legacy owner objective") && strings.contains(current.brief_json,"vault:v2:"))

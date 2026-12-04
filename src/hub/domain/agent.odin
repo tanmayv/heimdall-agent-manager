@@ -18,6 +18,7 @@ Current_Task_Role :: enum {
 }
 
 Agent :: struct {
+	memory_budget_bytes: int, // 0 inherits from the template
 	agent_id: string,
 	owner_user_id: User_ID,
 	name: string,

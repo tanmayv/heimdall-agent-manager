@@ -570,6 +570,7 @@ export default function AgentListPage({ selectedId = '' }: { selectedId?: string
                   instructions: hit.preview,
                   state: 'active',
                   permissionMode: 'yolo',
+                  memoryBudgetBytes: 0,
                   supportedBridgeCount: 0,
                   activeInstanceCount: 0,
                   updatedAt: '',

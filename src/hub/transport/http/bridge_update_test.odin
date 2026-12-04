@@ -958,3 +958,21 @@ test_update_catalog_probe_status_codes :: proc(t: ^testing.T) {
     response := bridge_auto_update_catalog_handler(rawptr(&f.bh), req)
     testing.expectf(t, response.status == 401 || response.status == 403, "revoked token: %d %s", response.status, response.body)
 }
+
+@(test)
+test_bridge_fleet_embedding_rejects_cross_owner_and_invalid_selection :: proc(t: ^testing.T) {
+	f := setup_update_test_fixture(t, "fleet-embedding")
+	defer teardown_update_test_fixture(f)
+	req := Request{
+		method = "PUT", path = fmt.tprintf("/api/v1/bridges/%s/fleet/embedding", f.bridge_id),
+		request_id = "fleet-embedding", remote_addr = "192.0.2.1:1234",
+		body = `{"tier":"small","idle_only":true}`,
+	}
+	testing.expect_value(t, bridge_embedding_config_handler(rawptr(&f.bh), req).status, 401)
+	req.headers = http_test_login(t, &f.auth_svc, "embedding_other_owner")
+	status := bridge_embedding_config_handler(rawptr(&f.bh), req).status
+	testing.expect(t, status == 403 || status == 404)
+	req.headers = f.user_headers
+	req.body = `{"tier":"large","model":"bge-small-en-v1.5","idle_only":true}`
+	testing.expect_value(t, bridge_embedding_config_handler(rawptr(&f.bh), req).status, 400)
+}

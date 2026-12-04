@@ -898,6 +898,9 @@ MIGRATION_315_WORK_DELIVERY_DETAILS :: #load("migrations/315_work_delivery_detai
 MIGRATION_316_WORK_DELIVERY_PATH_INVENTORY :: #load("migrations/316_work_delivery_path_inventory.sql", string)
 
 MIGRATION_317_EXTENSION_VERSION_SYNC :: #load("migrations/317_extension_version_sync_0_5_121.sql", string)
+MIGRATION_318_SUBMITTED_DELIVERY :: #load("migrations/318_submitted_delivery.sql", string)
+MIGRATION_319_BOOTSTRAP_MEMORY_BUDGET :: #load("migrations/319_bootstrap_memory_budget.sql", string)
+MIGRATION_320_RECALL_SEARCH_FEED :: #load("migrations/320_recall_search_feed.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1268,6 +1271,9 @@ migration_order :: [?]string {
 	"315_work_delivery_details.sql",
 	"316_work_delivery_path_inventory.sql",
 	"317_extension_version_sync_0_5_121.sql",
+	"318_submitted_delivery.sql",
+	"319_bootstrap_memory_budget.sql",
+	"320_recall_search_feed.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1807,6 +1813,11 @@ run_migrations :: proc(
 			mark_migration_applied(conn, name)
 			continue
 		}
+		// Both ALTERs commit together, before the migration ledger is marked.
+		if name == "319_bootstrap_memory_budget.sql" && table_column_exists(conn, "agents", "memory_budget_bytes") && table_column_exists(conn, "templates", "memory_budget_bytes") {
+			mark_migration_applied(conn, name)
+			continue
+		}
 		// 269 rebuilds bridge_provider_settings inside its own BEGIN/COMMIT; the
 		// rebuilt table's named per-profile transport CHECK proves completion.
 		if name == "269_profile_transport.sql" && sqlite_table_sql_mentions(conn, "bridge_provider_settings", "profile_transport") {
@@ -1867,7 +1878,7 @@ run_migrations :: proc(
 			)
 		}
 		if !exec(conn, sql) {
-			if name == "actions_007_filter_tree.sql" || name == "actions_001_reset.sql" || name == "169_provider_profiles.sql" || name == "211_provider_transport.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "215_bots_whatsapp.sql" || name == "216_bots_media.sql" || name == "218_acp_adapter_install.sql" || name == "events_006_instance_subscriptions.sql" || name == "events_007_entity_versions.sql" || name == "260_drop_fleet_roles.sql" || name == "263_task_merge_pending.sql" || name == "266_instance_runtime_transport_override.sql" || name == "267_reconfiguration_waiting_for_idle.sql" || name == "269_profile_transport.sql" || name == "271_reply_origin.sql" do _ = exec(conn, "ROLLBACK;")
+			if name == "actions_007_filter_tree.sql" || name == "actions_001_reset.sql" || name == "169_provider_profiles.sql" || name == "211_provider_transport.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "215_bots_whatsapp.sql" || name == "216_bots_media.sql" || name == "218_acp_adapter_install.sql" || name == "events_006_instance_subscriptions.sql" || name == "events_007_entity_versions.sql" || name == "260_drop_fleet_roles.sql" || name == "263_task_merge_pending.sql" || name == "266_instance_runtime_transport_override.sql" || name == "267_reconfiguration_waiting_for_idle.sql" || name == "269_profile_transport.sql" || name == "271_reply_origin.sql" || name == "319_bootstrap_memory_budget.sql" || name == "320_recall_search_feed.sql" do _ = exec(conn, "ROLLBACK;")
 			delete(sql)
 			return false, domain.domain_error(
 				.Internal_Error,
@@ -1908,6 +1919,9 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "320_recall_search_feed.sql" do return strings.clone(MIGRATION_320_RECALL_SEARCH_FEED)
+	if name == "319_bootstrap_memory_budget.sql" do return strings.clone(MIGRATION_319_BOOTSTRAP_MEMORY_BUDGET)
+	if name == "318_submitted_delivery.sql" do return strings.clone(MIGRATION_318_SUBMITTED_DELIVERY)
 	if name == "317_extension_version_sync_0_5_121.sql" do return strings.clone(MIGRATION_317_EXTENSION_VERSION_SYNC)
 	if name == "316_work_delivery_path_inventory.sql" do return strings.clone(MIGRATION_316_WORK_DELIVERY_PATH_INVENTORY)
 	if name == "315_work_delivery_details.sql" do return strings.clone(MIGRATION_315_WORK_DELIVERY_DETAILS)

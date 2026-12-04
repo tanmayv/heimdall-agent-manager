@@ -15,6 +15,12 @@ Task_Prose_Handlers :: struct {
 	engine: ^taskv2.Service,
 }
 
+// The Hub router matches wildcard path segments with *, not named parameters.
+register_task_prose_routes :: proc(router: ^Router, handlers: ^Task_Prose_Handlers) {
+	router_add(router, "GET", "/api/v1/bridge/task-prose/*", rawptr(handlers), task_prose_maintenance_handler)
+	router_add(router, "POST", "/api/v1/bridge/task-prose/*", rawptr(handlers), task_prose_maintenance_handler)
+}
+
 task_prose_maintenance_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Task_Prose_Handlers)(ctx)
 	principal, authenticated, refusal := require_auth_or_bridge_token(h.auth, req)

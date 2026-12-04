@@ -1,6 +1,7 @@
 package sqlite
 
 import "core:strconv"
+import "core:encoding/json"
 
 import domain "odin_test:hub/domain"
 
@@ -96,7 +97,7 @@ WD_REF_COLUMNS :: `
  CASE WHEN w.offline THEN w.flags & 2 ELSE w.flags END,w.offline,
  CASE WHEN w.reported_at>0 THEN strftime('%Y-%m-%dT%H:%M:%SZ',w.reported_at,'unixepoch') END,
  c.bridge_id,coalesce(nullif(b.label,''),c.bridge_id),d.destination_ref,r.provider,w.directory_id,
- tip.sha,strftime('%Y-%m-%dT%H:%M:%SZ',tip.fetched_at/1000,'unixepoch'),w.base_source
+ tip.sha,strftime('%Y-%m-%dT%H:%M:%SZ',tip.fetched_at/1000,'unixepoch'),w.base_source,p.head_sha,w.submitted_dest_sha
 `
 
 // A directory can move without moving the work ref. Its saved clone owns
@@ -109,6 +110,8 @@ LEFT JOIN bridges b ON b.bridge_id=c.bridge_id AND b.owner_user_id=t.owner_user_
 LEFT JOIN task_chain_directories d ON d.directory_id=w.directory_id AND d.owner_user_id=t.owner_user_id AND d.chain_id=t.chain_id
 LEFT JOIN vcs_repos r ON r.repo_id=c.repo_id AND r.owner_user_id=t.owner_user_id
 LEFT JOIN vcs_origin_tips tip ON tip.repo_id=r.repo_id AND tip.destination_ref=d.destination_ref
+LEFT JOIN task_work_checkpoints p ON p.task_id=w.task_id AND p.event_id=w.submitted_event_id
+ AND p.event_id>0 AND p.stage='done'
 `
 
 WD_DELIVERY_ROWS :: "SELECT t.task_id,t.title,t.state,s.bucket,t.created_at,t.workflow_run_id," + WD_REF_COLUMNS + `
@@ -129,7 +132,7 @@ ORDER BY w.clone_id,w.branch LIMIT ?5
 
 WD_CHECKPOINTS :: `
 SELECT p.stage,coalesce(nullif(b.label,''),c.bridge_id),p.clone_id,p.branch,p.head_sha,p.bucket,
-       strftime('%Y-%m-%dT%H:%M:%SZ',p.recorded_at/1000,'unixepoch')
+       strftime('%Y-%m-%dT%H:%M:%SZ',p.recorded_at/1000,'unixepoch'),p.submitted_commits
 FROM task_work_checkpoints p
 JOIN tasks t ON t.task_id=p.task_id AND t.owner_user_id=?1
 JOIN vcs_clones c ON c.clone_id=p.clone_id
@@ -189,6 +192,7 @@ wd_read_ref :: proc(stmt: sqlite3_stmt, i: i32) -> domain.Work_Read_Ref {
 		device=wd_column(stmt,int(i+10)),destination_ref=wd_column(stmt,int(i+11)),provider=wd_column(stmt,int(i+12)),directory_id=wd_column(stmt,int(i+13)),
 		origin_sha=wd_column(stmt,int(i+14)),origin_fetched_at=wd_column(stmt,int(i+15)),
 		base_source=wd_base_source_text(sqlite3_column_int64(stmt,i+16)),
+		submitted_head_sha=wd_column(stmt,int(i+17)),submitted_dest_sha=wd_column(stmt,int(i+18)),
 	}
 }
 
@@ -297,7 +301,13 @@ wd_task_delivery :: proc(ctx: rawptr, owner, task: string, page: domain.Work_Pag
 	defer sqlite3_finalize(history_stmt)
 	history := make([dynamic]domain.Work_Read_Checkpoint,context.temp_allocator)
 	for rc=sqlite3_step(history_stmt); rc==SQLITE_ROW; rc=sqlite3_step(history_stmt) {
+		evidence: Maybe(domain.Work_Submitted_Commits)
+		if raw := wd_column(history_stmt,7); raw!="" {
+			parsed: domain.Work_Submitted_Commits
+			if json.unmarshal_string(raw,&parsed,allocator=context.temp_allocator)==nil do evidence=parsed
+		}
 		append(&history,domain.Work_Read_Checkpoint{
+			submitted_commits=evidence,
 			stage=wd_column(history_stmt,0),device=wd_column(history_stmt,1),clone_id=sqlite3_column_int64(history_stmt,2),
 			branch=wd_column(history_stmt,3),head_sha=wd_column(history_stmt,4),
 			bucket=wd_bucket_text(int(sqlite3_column_int64(history_stmt,5))),recorded_at=wd_column(history_stmt,6),

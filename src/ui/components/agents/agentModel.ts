@@ -266,7 +266,7 @@ export function takeRememberedRow(): string {
  * The form
  * ------------------------------------------------------------------ */
 
-export type AgentFormField = 'name' | 'slug' | 'instructions' | 'templateId' | 'form';
+export type AgentFormField = 'name' | 'slug' | 'instructions' | 'templateId' | 'memoryBudgetBytes' | 'form';
 
 export interface MappedServerError {
   field: AgentFormField;

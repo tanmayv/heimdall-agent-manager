@@ -2,12 +2,14 @@ package main
 
 import "core:crypto/hash"
 import "core:encoding/hex"
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
 import vault "odin_test:lib/vault"
+import contracts "odin_test:contracts"
 
 // BT-3: unit tests for the single-template substitution + role-conditional engine
 // (bridge_bootstrap_eval_role_sections + bridge_bootstrap_substitute_scalars).
@@ -330,23 +332,39 @@ bt_file_set_decrypts_vault_tokens :: proc(t: ^testing.T) {
 		return a
 	}
 	tpl_body := "Project: {project_name}\n"
-	mem_body := strings.concatenate({"# Applicable Memories\n\n### ", enc("Memory Title"), "\nType: fact\n\n", enc("Memory body"), "\n"}, context.temp_allocator)
+	legacy_mem := "Legacy fallback must not be selected when entries_hash is present."
+	mem_wire, marshal_err := json.marshal(contracts.Bootstrap_Memory_Blob{
+		agent_id = "agt_1",
+		entries = {{id="mem_1", title=enc("Memory Title"), body=enc("Memory body")}},
+	}, allocator = context.temp_allocator)
+	if !testing.expect(t, marshal_err == nil) do return
+	mem_body := string(mem_wire)
 	skill_body := strings.concatenate({"# ", enc("Skill body"), "\n"}, context.temp_allocator)
 
 	tpl_hash := test_bootstrap_sha256(tpl_body)
 	defer delete(tpl_hash)
 	mem_hash := test_bootstrap_sha256(mem_body)
 	defer delete(mem_hash)
+	legacy_mem_hash := test_bootstrap_sha256(legacy_mem)
+	defer delete(legacy_mem_hash)
 	skill_hash := test_bootstrap_sha256(skill_body)
 	defer delete(skill_hash)
 
 	manifest := strings.concatenate({
-		`{"protocol":2,"version":"v1","agent_id":"agt_1","files":[{"kind":"AGENTS_MD","relative_path":"AGENTS.md","assembly":[]},{"kind":"MEMORY_MD","relative_path":"MEMORY.md","hash":"`, mem_hash,
+		`{"protocol":2,"version":"v1","agent_id":"agt_1","files":[{"kind":"AGENTS_MD","relative_path":"AGENTS.md","assembly":[]},{"kind":"MEMORY_MD","relative_path":"MEMORY.md","hash":"`, legacy_mem_hash, `","entries_hash":"`, mem_hash,
 		`"}],"skills":[{"name":"`, enc("Secret Skill"), `","hash":"`, skill_hash,
 		`"}],"template":{"kind":"AGENTS_TEMPLATE","hash":"`, tpl_hash,
 		`"},"variables":[{"name":"project_name","value":"`, enc("My Project"), `"}]}`,
 	})
 	defer delete(manifest)
+	hashes := bridge_bootstrap_collect_manifest_hashes(manifest)
+	defer { for h in hashes do delete(h); delete(hashes) }
+	have_entries, have_legacy := false, false
+	for h in hashes {
+		have_entries ||= h == mem_hash
+		have_legacy ||= h == legacy_mem_hash
+	}
+	testing.expect(t, have_entries && !have_legacy, "upgraded Bridge should fetch only the structured memory blob")
 
 	prev, had := os.lookup_env("HEIMDALL_HAM_CTL_BIN", context.allocator)
 	defer {

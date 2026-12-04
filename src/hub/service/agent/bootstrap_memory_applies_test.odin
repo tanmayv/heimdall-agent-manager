@@ -132,16 +132,18 @@ test_bootstrap_manifest_cache_key_includes_bridge :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_bootstrap_build_memory_markdown_option_a_empty :: proc(t: ^testing.T) {
+test_bootstrap_memory_blob_preserves_empty_legacy_fallback :: proc(t: ^testing.T) {
 	agent := domain.Agent{agent_id = "agt_1", owner_user_id = "user_1"}
-	out := bootstrap_build_memory_markdown_agent(nil, "user_1", agent, domain.Project_ID("proj_1"), "brg_1")
-	defer delete(out)
-	testing.expect_value(t, out, "# Applicable Memories\n\nNo specific memories recorded for this agent.\n")
-
 	inst := domain.Agent_Instance{agent_id = "agt_1", owner_user_id = "user_1"}
-	inst_out := bootstrap_build_memory_markdown_instance(nil, "user_1", inst)
-	defer delete(inst_out)
-	testing.expect_value(t, inst_out, "# Applicable Memories\n\nNo specific memories recorded for this agent.\n")
+	for instance in ([]^domain.Agent_Instance{nil, &inst}) {
+		legacy_hash, entries_hash := bootstrap_memory_blob_hashes(nil, "user_1", agent, "", "", instance)
+		defer delete(legacy_hash)
+		defer delete(entries_hash)
+		expected := bootstrap_fragment_hash("# Applicable Memories\n\nNo specific memories recorded for this agent.\n")
+		defer delete(expected)
+		testing.expect_value(t, legacy_hash, expected)
+		testing.expect(t, entries_hash != "")
+	}
 }
 
 @(test)
@@ -152,6 +154,7 @@ test_bootstrap_render_agent_manifest_includes_memory_md :: proc(t: ^testing.T) {
 	defer delete(version)
 
 	testing.expect(t, strings.contains(manifest, `{"kind":"MEMORY_MD","relative_path":"MEMORY.md","hash":"`))
+	testing.expect(t, strings.contains(manifest, `"entries_hash":"`))
 	testing.expect(t, version != "")
 }
 

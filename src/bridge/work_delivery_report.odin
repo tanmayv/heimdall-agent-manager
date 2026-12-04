@@ -32,6 +32,8 @@ wd_clone_observation :: proc(r: domain.Work_Observation, allocator := context.al
 	v.base_sha=strings.clone(r.base_sha,allocator)
 	v.head_sha=strings.clone(r.head_sha,allocator)
 	v.dest_sha=strings.clone(r.dest_sha,allocator)
+	v.submitted_bucket=strings.clone(r.submitted_bucket,allocator)
+	v.submitted_dest_sha=strings.clone(r.submitted_dest_sha,allocator)
 	// Bucket and cause may come from JSON too.
 	v.bucket=strings.clone(r.bucket,allocator)
 	v.cause=strings.clone(r.cause,allocator)
@@ -41,6 +43,7 @@ wd_clone_observation :: proc(r: domain.Work_Observation, allocator := context.al
 wd_delete_observation :: proc(r: domain.Work_Observation) {
 	delete(r.task_id); delete(r.branch); delete(r.base_sha); delete(r.head_sha)
 	delete(r.dest_sha); delete(r.bucket); delete(r.cause)
+	delete(r.submitted_bucket); delete(r.submitted_dest_sha)
 }
 
 wd_report_forget :: proc(r: ^WD_Reporter, key: WD_Key) {

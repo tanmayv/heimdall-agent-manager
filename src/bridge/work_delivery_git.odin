@@ -9,13 +9,23 @@ import domain "odin_test:hub/domain"
 
 WD_Git_Run :: #type proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int)
 WD_Git :: struct {
-	run: WD_Git_Run,
+	run, run_exact: WD_Git_Run,
 	user: rawptr,
 	degraded, single_merge: bool,
 	call_count: ^int,
 }
 
 wd_git_process :: proc(_: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
+	return wd_git_process_run(argv,timeout,input)
+}
+
+wd_git_exact_process :: proc(_: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
+	// Ignore deprecated grafts as well as replacement refs. A partial
+	// clone's missing objects must not cause an implicit network fetch.
+	return wd_git_process_run(argv,timeout,input,exact=true)
+}
+
+wd_git_process_run :: proc(argv: []string, timeout: time.Duration, input: string, exact := false) -> (string, int) {
 	git := bridge_runtime_find_on_path("git")
 	defer delete(git)
 	if git=="" do return "",-1
@@ -33,9 +43,12 @@ wd_git_process :: proc(_: rawptr, argv: []string, timeout: time.Duration, input:
 	in_file, input_dir, ok := wd_git_input(input)
 	if !ok do return "",-1
 	defer wd_git_input_close(in_file,input_dir)
+	env := make([dynamic]string,context.temp_allocator)
+	append(&env,"LC_ALL=C","GIT_TERMINAL_PROMPT=0","GIT_OPTIONAL_LOCKS=0")
+	if exact do append(&env,"GIT_GRAFT_FILE=/dev/null","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1")
 	result := bridge_app_exec(args[:],{
 		cwd=cwd,stdin=in_file,
-		env=bridge_app_env({"LC_ALL=C","GIT_TERMINAL_PROMPT=0","GIT_OPTIONAL_LOCKS=0"}),
+		env=bridge_app_env(env[:]),
 		timeout=timeout,output_limit=BRIDGE_PROCESS_OUTPUT_LIMIT,
 	})
 	return result.output,result.exit_code if result.end==.Exited else -1

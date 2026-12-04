@@ -1285,3 +1285,96 @@ test_wd_directory_rebind_discards_pending_even_when_path_is_unchanged :: proc(t:
 	testing.expect_value(t,ref.observation.bucket,"")
 	testing.expect(t,d.needs_scan && d.all_refs && d.reporter.want_full)
 }
+
+@(test)
+test_wd_submitted_delivery_survives_retired_worktree_and_ignores_later_commits :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	base := wd_fixture_cmd(&f,"rev-parse","main")
+	linked := fmt.tprintf("%s/.git/delivery-linked",f.path)
+	_ = wd_fixture_cmd(&f,"worktree","add","-b","ticket",linked,"main")
+	testing.expect(t,os.write_entire_file_from_string(fmt.tprintf("%s/change",linked),"submitted")==nil)
+	_ = wd_fixture_cmd(&f,"-C",linked,"add","change")
+	_ = wd_fixture_cmd(&f,"-C",linked,"commit","-m","submitted")
+	head := wd_fixture_cmd(&f,"rev-parse","ticket")
+	_ = wd_fixture_cmd(&f,"-C",linked,"commit","--allow-empty","-m","later")
+	live := wd_fixture_cmd(&f,"rev-parse","ticket")
+
+	post :: proc(_: rawptr, _: domain.Work_Report) -> bool { return true }
+	e := wd_fixture_inventory_engine(&f,post,nil)
+	defer wd_engine_destroy(&e)
+	item := domain.Work_Inventory_Item{directory_id="d",task_id="t",branch="ticket",base_sha=base,
+		submitted_event_id=7,submitted_head_sha=head}
+	wd_inventory_apply(&e,{{directory_id="d",path=f.path,destination_ref="refs/heads/main",vcs_kind="git"},item},true)
+	d := e.dirs["d"]
+	r := d.refs[WD_Key{"t","ticket"}]
+	wd_engine_tick(&e,1000,10_000)
+	testing.expect_value(t,r.observation.submitted_bucket,"not_landed")
+	testing.expect_value(t,r.observation.head_sha,live)
+
+	// Equivalent content on the wrong commit is not exact ancestry.
+	_ = wd_fixture_cmd(&f,"cherry-pick","-x",head)
+	d.needs_scan,d.all_refs=true,true
+	wd_engine_tick(&e,5000,14_000)
+	testing.expect_value(t,r.observation.submitted_bucket,"not_landed")
+	_ = wd_fixture_cmd(&f,"worktree","remove",linked)
+	_ = wd_fixture_cmd(&f,"branch","-D","ticket")
+	_ = wd_fixture_cmd(&f,"reset","--hard",head)
+	_ = wd_fixture_cmd(&f,"commit","--allow-empty","-m","destination advanced")
+	tip := wd_fixture_cmd(&f,"rev-parse","main")
+	d.needs_scan,d.all_refs=true,true
+	wd_engine_tick(&e,9000,18_000)
+	testing.expect_value(t,r.observation.submitted_bucket,"landed")
+	testing.expect_value(t,r.observation.submitted_dest_sha,tip)
+	testing.expect_value(t,r.observation.head_sha,"")
+}
+
+@(test)
+test_wd_submitted_remote_target_requires_fresh_witness :: proc(t: ^testing.T) {
+	f, origin: WD_Fixture
+	defer wd_fixture_close(&f)
+	defer wd_fixture_close(&origin)
+	if !wd_fixture_open(&f,t) || !wd_fixture_open(&origin,t) do return
+	url := "https://example.invalid/submitted"
+	wd_fixture_origin_alias(&f,url,origin.path)
+	_ = wd_fixture_cmd(&f,"remote","add","origin",url)
+	_ = wd_fixture_cmd(&f,"fetch","origin")
+	_ = wd_fixture_cmd(&f,"reset","--hard","origin/main")
+	base := wd_fixture_cmd(&f,"rev-parse","main")
+	_ = wd_fixture_cmd(&f,"switch","-c","ticket")
+	wd_fixture_edit(&f,"change","submitted")
+	head := wd_fixture_cmd(&f,"rev-parse","ticket")
+	_ = wd_fixture_cmd(&f,"switch","main")
+	// Local main containing HEAD isn't evidence for origin/main.
+	_ = wd_fixture_cmd(&f,"merge","--ff-only","ticket")
+	post :: proc(_: rawptr, _: domain.Work_Report) -> bool { return true }
+	e := wd_fixture_inventory_engine(&f,post,nil)
+	defer wd_engine_destroy(&e)
+	wd_inventory_apply(&e,{
+		{directory_id="d",path=f.path,destination_ref="origin/main",vcs_kind="git"},
+		{directory_id="d",task_id="t",branch="ticket",base_sha=base,submitted_event_id=3,submitted_head_sha=head},
+	},true)
+	r := e.dirs["d"].refs[WD_Key{"t","ticket"}]
+	wd_engine_tick(&e,1000,10_000)
+	testing.expect_value(t,r.observation.submitted_bucket,"not_landed")
+	// Use a different checked-out branch in the owned remote fixture.
+	_ = wd_fixture_cmd(&origin,"switch","-c","other")
+	_ = wd_fixture_cmd(&f,"push","origin","main")
+	_ = wd_fixture_cmd(&f,"branch","-d","ticket")
+	wd_engine_tick(&e,310_000,319_000)
+	testing.expect_value(t,r.observation.submitted_bucket,"landed")
+	testing.expect_value(t,r.observation.head_sha,"")
+	f.fail_fetch=true
+	wd_engine_tick(&e,620_000,629_000)
+	testing.expect_value(t,r.observation.submitted_bucket,"unknown")
+	testing.expect_value(t,r.observation.submitted_dest_sha,"")
+	f.fail_fetch=false
+	_ = wd_fixture_cmd(&origin,"branch","-D","main")
+	wd_engine_tick(&e,930_000,939_000)
+	testing.expect_value(t,r.observation.submitted_bucket,"unknown")
+	// An explicit local ref remains verifiable even with that origin missing.
+	wd_inventory_apply(&e,{{directory_id="d",path=f.path,destination_ref="refs/heads/main",vcs_kind="git",revision=2}},false)
+	wd_engine_tick(&e,934_000,943_000)
+	testing.expect_value(t,r.observation.submitted_bucket,"landed")
+}

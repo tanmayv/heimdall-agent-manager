@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "name": "Board",
+  "volumes": {"scene": {}},
+  "processes": {
+    "board": {
+      "role": "board",
+      "port": "http",
+      "expose": true,
+      "health": {"http": "/healthz"},
+      "volumes": {"scene": "BOARD_DATA"},
+      "build": "npm --prefix apps/board ci && npm --prefix apps/board run build",
+      "run": "node apps/board/server.mjs"
+    }
+  },
+  "scripts": {
+    "scene": {
+      "role": "board",
+      "needs": ["board"],
+      "run": "node apps/board/scene.mjs",
+      "timeout": 90,
+      "inputs": [
+        {"name": "action", "type": "choice", "label": "Action", "options": ["read", "edit", "watch", "compact"], "default": "read"},
+        {"name": "edit", "type": "file", "label": "Scene edit JSON", "accept": [".json"], "maxSizeMb": 1}
+      ]
+    }
+  }
+}

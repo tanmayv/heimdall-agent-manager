@@ -70,6 +70,25 @@ validate_report :: proc(r: domain.Work_Report) -> (i64, domain.Domain_Error) {
 		   !valid_sha(row.base_sha, true) || !valid_sha(row.head_sha, true) || !valid_sha(row.dest_sha, true) {
 			return 0, invalid("invalid work delivery row identifiers")
 		}
+		if row.submitted_event_id!=0 || row.submitted_bucket!="" || row.submitted_dest_sha!="" {
+			if row.submitted_event_id<=0 || r.inventory_revision<=0 || r.repo.provider!="git" {
+				return 0, invalid("submitted delivery requires a Git submission and inventory revision")
+			}
+			switch row.submitted_bucket {
+			case "unknown":
+				if row.submitted_dest_sha!="" do return 0, invalid("unverified submission cannot claim a destination tip")
+			case "landed", "not_landed":
+				if no_destination || !valid_sha(row.submitted_dest_sha) do return 0, invalid("submitted delivery requires a destination tip")
+				remote := !strings.has_prefix(r.destination_ref,"refs/heads/") &&
+					(r.repo.remote_url_norm!="" || strings.has_prefix(r.destination_ref,"origin/") || strings.has_prefix(r.destination_ref,"refs/remotes/"))
+				if remote {
+					tip, set := r.origin_tip.?
+					if !set || tip.sha!=row.submitted_dest_sha do return 0, invalid("submitted delivery requires the observed origin tip")
+				}
+			case:
+				return 0, invalid("invalid submitted delivery bucket")
+			}
+		}
 		switch row.bucket {
 		case "landed", "no_work", "unknown", "not_landed", "unpushed", "uncommitted", "needs_integration":
 		case: return 0, invalid("invalid work delivery bucket")

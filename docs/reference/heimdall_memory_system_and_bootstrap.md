@@ -76,8 +76,8 @@ Heimdall categorizes durable knowledge into five distinct memory types (`src/hub
 
 | Memory Type | Primary Purpose | Lifecycle & Prompt Materialization |
 | :--- | :--- | :--- |
-| **`fact`** | Environmental facts, platform quirks, build commands, hardware invariants, and codebase architecture. | Inlined directly into the agent's bootstrap markdown (`AGENTS.md`) under `## Applicable Memories`. |
-| **`habit`** | Operational behaviors, coding standards, verification checklists, communication norms, and workflows. | Inlined directly into the agent's bootstrap markdown (`AGENTS.md`) under `## Applicable Memories`. |
+| **`fact`** | Environmental facts, platform quirks, build commands, hardware invariants, and codebase architecture. | Included in the agent's `MEMORY.md` when applicable and within budget. |
+| **`habit`** | Operational behaviors, coding standards, verification checklists, communication norms, and workflows. | Included in the agent's `MEMORY.md` when applicable and within budget. |
 | **`episode`** | Structured narrative records of past task completions, incident post-mortems, or debugging sessions. | Excluded from inline bootstrap prompts to prevent prompt bloat. Retained in DB for query-time retrieval via `ham-ctl memory list/show`. |
 | **`expertise`** | In-depth domain knowledge, algorithm explanations, or subsystem designs. | Excluded from inline bootstrap prompts to prevent prompt bloat. Retained in DB for on-demand inspection. |
 | **`skill`** | Executable, procedural capabilities formatted as markdown workflows with YAML frontmatter. | Filtered out of inline prompt text; materialized by the Bridge into distinct files at `.agents/skills/<name>/SKILL.md`. |
@@ -332,18 +332,32 @@ The Hub handler (`bridge_instance_bootstrap_handler` in `src/hub/transport/http/
 Inside `src/hub/service/agent/agent_service.odin:1900-1988`:
 
 #### 1. Inlined Memories (Facts & Habits)
-The Hub compiles prompt-level memories via `write_bootstrap_memory_markdown` (`agent_service.odin:480-498`):
-- Only memories of type `.Fact` and `.Habit` that satisfy `bootstrap_memory_applies` are included.
-- They are rendered into the primary markdown prompt under `## Applicable Memories`:
-  ```markdown
-  ## Applicable Memories
 
-  ### Odin collection build flag
-  Type: fact
+The Hub selects active, applicable facts and habits. The content-addressed
+`MEMORY_MD` manifest entry includes an `entries_hash` for structured metadata and
+sealed title/body fields. Older Bridges still use its legacy Markdown `hash`.
 
-  Always specify -collection:odin_test=src when running odin test.
-  ```
-- **Prompt Token Protection**: Memories of type `skill`, `episode`, and `expertise` are explicitly excluded from the markdown body. This prevents context exhaustion and model confusion.
+The Bridge decrypts the entries, then renders habits before facts. Within each
+type it uses the most specific matching scope (agent, project, template,
+Bridge, global), then newest creation time first, then memory ID. Whole entries
+that fit are included. The default is 12,000 bytes for the heading and rendered
+entries, measured as UTF-8 after decryption.
+
+The final overflow line is outside that budget and appears only if there are
+omissions. It shows titles (up to 80 characters) and IDs, plus
+`ham-ctl memory show <id>`. If the line would exceed 2,000 bytes, it ends with
+the remaining count and `ham-ctl memory list --agent-ids <agent>`.
+
+Set `memory_budget_bytes` in the agent or editable template settings, or through
+their create/PATCH APIs. A positive value must be at least 21 bytes. An agent
+override takes precedence over its template's value. Zero resets an agent to
+inheritance or a template to the default. Omitting the field in PATCH preserves
+the stored value. The change takes effect on subsequent bootstrap.
+
+```bash
+ham-ctl hub agents update --agent-id agt_123 --memory-budget-bytes 8000
+ham-ctl hub templates update --template-id tmpl_123 --memory-budget-bytes 10000
+```
 
 #### 2. Skill Payloads & Content-Addressed Manifests
 - Static system skills (`STATIC_SKILLS`, generated from `src/prompts/skills/`) and dynamic active `.Skill` memories are processed into individual skill items.
@@ -468,8 +482,8 @@ From within any active agent run directory:
 # Verify the generated manifest
 cat heimdall-bootstrap-manifest.json | jq .
 
-# Verify inlined memories in AGENTS.md
-grep -A 20 "## Applicable Memories" AGENTS.md
+# Verify inlined memories
+head -n 20 MEMORY.md
 
 # Verify materialized skills
 ls -la .agents/skills/

@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
 
 // One REST contract for user and instance-token transports. A draft file is the
@@ -11,6 +12,18 @@ ctl_bridge_fleet_request :: proc(verb, bridge_id, application_id: string, args: 
 	switch verb {
 	case "show", "defaults", "":
 		return {method=.GET,path=ctl_api("bridges",bridge_id,"launch-defaults")},true,""
+	case "embedding", "embedding-set":
+		path := ctl_api("bridges", bridge_id, "fleet", "embedding")
+		if verb == "embedding" do return {method = .GET, path = path}, true, ""
+		idle := option_value(args, "--idle-only", "false")
+		if idle != "true" && idle != "false" do return {}, false, "--idle-only must be true or false"
+		cfg, _, valid := contracts.bridge_embedding_selection({
+			tier = option_value(args, "--tier", ""),
+			model = option_value(args, "--model", ""),
+			idle_only = idle == "true",
+		})
+		if !valid do return {}, false, "select --tier none|small|medium|large and, optionally, its registered --model"
+		return {method = .PUT, path = path, body = httpc.json_body(cfg)}, true, ""
 	case "overrides":
 		return {method=.GET,path=ctl_api("bridges",bridge_id,"agent-overrides")},true,""
 	case "status":
@@ -27,7 +40,7 @@ ctl_bridge_fleet_request :: proc(verb, bridge_id, application_id: string, args: 
 		if !valid do return {},false,"invalid Fleet draft JSON"
 		return {method=.POST,path=ctl_api("bridges",bridge_id,"fleet","apply"),body=httpc.json_body(draft)},true,""
 	}
-	return {},false,"usage: ham-ctl bridge fleet show|defaults|overrides|apply|status|retry <bridge-id> [application-id] [--draft-file file]"
+	return {},false,"usage: ham-ctl bridge fleet show|defaults|overrides|apply|status|retry|embedding|embedding-set <bridge-id> [application-id] [--draft-file file]"
 }
 ctl_bridge_fleet :: proc(verb, bridge_id, application_id: string, args: []string) {
 	req, ok, message := ctl_bridge_fleet_request(verb,bridge_id,application_id,args)

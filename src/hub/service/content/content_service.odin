@@ -111,7 +111,7 @@ Artifact_Input :: struct { kind,name,description,content_type,content,mime,ext,s
 // three and returned 200. Same presence-flag convention as Memory_Update_Input
 // just above, and Update_Task_Input in taskchain_service.
 // create_template ignores the flags and reads the values directly.
-Template_Input :: struct { name,description,persona,instructions: string, has_name,has_description,has_persona,has_instructions: bool }
+Template_Input :: struct { memory_budget_bytes: int, has_memory_budget_bytes: bool, name,description,persona,instructions: string, has_name,has_description,has_persona,has_instructions: bool }
 
 new_content_service :: proc(content: ^iface.Content_Repository, agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, projects: ^iface.Project_Repository, taskchains: ^iface.Taskchain_Repository, clock: ^platform.Clock, ids: ^platform.ID_Generator) -> Content_Service { return Content_Service{content=content, agents=agents, bridges=bridges, projects=projects, taskchains=taskchains, clock=clock, ids=ids} }
 new_content_service_with_runtime :: proc(content: ^iface.Content_Repository, agents: ^iface.Agent_Repository, bridges: ^iface.Bridge_Repository, projects: ^iface.Project_Repository, taskchains: ^iface.Taskchain_Repository, sink: project_service.Bridge_Command_Sink, clock: ^platform.Clock, ids: ^platform.ID_Generator) -> Content_Service { return Content_Service{content=content, agents=agents, bridges=bridges, projects=projects, taskchains=taskchains, bridge_command_sink=sink, clock=clock, ids=ids} }
@@ -519,7 +519,7 @@ get_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)-
 update_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id,name,description:string)->(domain.Artifact,bool,domain.Domain_Error){ a,ok,err:=get_artifact(s,auth,id); if !ok do return {},false,err; if name!="" do a.name=name; if description!="" do a.description=description; a.updated_at=platform.clock_now(s.clock); return iface.content_save_artifact(s.content,a) }
 delete_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(bool,domain.Domain_Error){ a,ok,err:=get_artifact(s,auth,id); if !ok do return false,err; return iface.content_delete_artifact(s.content,a.artifact_id,a.owner_user_id) }
 
-create_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,input:Template_Input)->(domain.Template,bool,domain.Domain_Error){ owner,ok,err:=ownership.owner_from_auth(auth); if !ok do return {},false,err; if input.name=="" do return {},false,domain.domain_error(.Validation_Failed,"template name is required"); now:=platform.clock_now(s.clock); t:=domain.Template{template_id=platform.generate_id(s.ids,"tmpl_"),owner_user_id=owner,name=input.name,description=input.description,persona=input.persona,instructions=input.instructions,created_at=now,updated_at=now}; return iface.content_save_template(s.content,t) }
+create_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,input:Template_Input)->(domain.Template,bool,domain.Domain_Error){ owner,ok,err:=ownership.owner_from_auth(auth); if !ok do return {},false,err; if input.name=="" do return {},false,domain.domain_error(.Validation_Failed,"template name is required"); if !contracts.bootstrap_memory_budget_valid(input.memory_budget_bytes) do return {},false,domain.domain_error(.Validation_Failed,"memory_budget_bytes must be 0 or at least 21"); now:=platform.clock_now(s.clock); t:=domain.Template{memory_budget_bytes=input.memory_budget_bytes,template_id=platform.generate_id(s.ids,"tmpl_"),owner_user_id=owner,name=input.name,description=input.description,persona=input.persona,instructions=input.instructions,created_at=now,updated_at=now}; return iface.content_save_template(s.content,t) }
 get_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(domain.Template,bool,domain.Domain_Error){
 	owner,ok,err:=ownership.owner_from_auth(auth); if !ok do return {},false,err;
 	if builtin, is_builtin := domain.builtin_template(id); is_builtin do return builtin, true, {}
@@ -549,6 +549,10 @@ update_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:strin
 	if input.has_description do t.description=input.description;
 	if input.has_persona do t.persona=input.persona;
 	if input.has_instructions do t.instructions=input.instructions;
+	if input.has_memory_budget_bytes {
+		if !contracts.bootstrap_memory_budget_valid(input.memory_budget_bytes) do return {},false,domain.domain_error(.Validation_Failed,"memory_budget_bytes must be 0 or at least 21")
+		t.memory_budget_bytes=input.memory_budget_bytes
+	}
 	t.updated_at=platform.clock_now(s.clock);
 	return iface.content_save_template(s.content,t)
 }

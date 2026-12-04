@@ -1125,6 +1125,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"bridge_uninstall", bridge_hub_handle_uninstall_command},
 	{"bridge_update", bridge_hub_handle_update_command},
 	{"auto_update_config", bridge_auto_update_handle_config},
+	{contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND, bridge_embedding_handle_config},
 	{"provider_extension_install", bridge_hub_handle_extension_install_command},
 	{"install_acp_adapter", acp_adapter_handle_install},
 	{"provider_profile_op", bridge_hub_handle_provider_profile_op},
