@@ -1,5 +1,6 @@
 package main
 
+import "core:crypto"
 import "core:crypto/legacy/sha1"
 import "core:fmt"
 import "core:os"
@@ -226,10 +227,14 @@ bridge_agent_token_store_load :: proc() {
 
 // bridge_agent_token_store_load_file merges records from one jsonl file into the
 // in-memory set, skipping any whose token_hash we already hold.
-bridge_agent_token_store_load_file :: proc(path: string) {
+bridge_agent_token_store_load_file :: proc(path: string, target: ^[dynamic]Bridge_Local_Agent_Token_Record = nil) {
+	records := target if target != nil else &bridge_local_token_records
 	raw, err := os.read_entire_file(path, context.allocator)
 	if err != nil do return
-	defer delete(raw)
+	defer {
+		if len(raw) > 0 do crypto.zero_explicit(raw_data(raw), len(raw))
+		delete(raw)
+	}
 	lines := strings.split(string(raw), "\n")
 	defer delete(lines)
 	for line in lines {
@@ -254,8 +259,8 @@ bridge_agent_token_store_load_file :: proc(path: string) {
 		}
 		if strings.trim_space(rec.token_hash) == "" || strings.trim_space(rec.agent_instance_id) == "" do continue
 		already := false
-		for existing in bridge_local_token_records { if existing.token_hash == rec.token_hash { already = true; break } }
-		if !already do append(&bridge_local_token_records, rec)
+		for existing in records^ { if existing.token_hash == rec.token_hash { already = true; break } }
+		if !already do append(records, rec)
 	}
 }
 
@@ -372,6 +377,32 @@ bridge_agent_instance_assertion :: proc(instance_id: string) -> string {
 	for i := len(bridge_local_token_records) - 1; i >= 0; i -= 1 {
 		rec := bridge_local_token_records[i]
 		if rec.agent_instance_id == instance_id && rec.invalidated_at_unix_ms == 0 do return strings.clone(rec.instance_token)
+	}
+	return ""
+}
+
+// Standalone bootstrap runs before the daemon loads its namespaced records.
+// Read a bounded-lifetime snapshot without migrating or rewriting the live store.
+bridge_agent_instance_saved_assertion :: proc(path, instance: string) -> string {
+	if path == "" || instance == "" do return ""
+	out := context.allocator
+	context.allocator = context.temp_allocator
+	records := make([dynamic]Bridge_Local_Agent_Token_Record, context.temp_allocator)
+	bridge_agent_token_store_load_file(path, &records)
+	defer {
+		for record in records {
+			value := record.instance_token
+			if value != "" do crypto.zero_explicit(raw_data(value), len(value))
+		}
+	}
+	fence := 0
+	for record in records do if record.agent_instance_id == instance do fence = max(fence, record.revoked_through)
+	for i := len(records)-1; i >= 0; i -= 1 {
+		record := records[i]
+		if record.agent_instance_id == instance && record.invalidated_at_unix_ms == 0 &&
+		   record.instance_token != "" && (fence == 0 || record.run_count > fence) {
+			return strings.clone(record.instance_token, out)
+		}
 	}
 	return ""
 }

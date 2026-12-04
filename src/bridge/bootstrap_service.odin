@@ -1402,7 +1402,8 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 				conversation := bridge_provider_json_extract_string(instance, "conversation_id", "")
 				defer { delete(project); delete(template); delete(conversation) }
 				content = bridge_bootstrap_topics(content, bridge_enrolled_owner_user_id(bridge_config.daemon_id), "",
-					{project_id=project, template_id=template, conversation_id=conversation}, &bridge_task_chain_search_state, &generation, instance_id)
+					{project_id=project, template_id=template, conversation_id=conversation}, &bridge_task_chain_search_state,
+					&generation, instance_id, bridge_bootstrap_topic_load_persisted)
 			}
 			append(&files, Bridge_Bootstrap_File{file_id = strings.clone(rel_path), relative_path = rel_path, kind = "MEMORY_MD", content = content, mode = 0o644, topic_bytes = len(content)-original_size, topic_generation = generation})
 		}

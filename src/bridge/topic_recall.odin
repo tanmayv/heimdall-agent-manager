@@ -207,6 +207,23 @@ bridge_bootstrap_topic_load :: proc(index: ^Task_Chain_Search_Index, owner, inst
 	return bridge_bootstrap_topic_load_via(index, owner, {agent_instance_id=instance, instance_token=assertion}, &kr, bridge_hub_http_send)
 }
 
+bridge_bootstrap_topic_load_persisted :: proc(index: ^Task_Chain_Search_Index, owner, instance: string) -> bool {
+	kr, unlocked := bridge_read_vault_keyring()
+	defer vault.keyring_wipe(&kr)
+	if !unlocked do return false
+	path := bridge_agent_token_store_path()
+	defer delete(path)
+	return bridge_bootstrap_topic_load_persisted_via(index, owner, instance, path, &kr, bridge_hub_http_send)
+}
+
+bridge_bootstrap_topic_load_persisted_via :: proc(index: ^Task_Chain_Search_Index, owner, instance, path: string,
+	kr: ^vault.Vault_Keyring, fetch: Bridge_Hub_Fetch) -> bool {
+	assertion := bridge_agent_instance_saved_assertion(path, instance)
+	defer recall_feed_destroy_plain(assertion)
+	if assertion == "" do return false
+	return bridge_bootstrap_topic_load_via(index, owner, {agent_instance_id=instance, instance_token=assertion}, kr, fetch)
+}
+
 bridge_bootstrap_topic_load_via :: proc(index: ^Task_Chain_Search_Index, owner: string, rec: Bridge_Local_Agent_Token_Record,
 	kr: ^vault.Vault_Keyring, fetch: Bridge_Hub_Fetch) -> bool {
 	// Use the existing agent-authenticated topic list, not a whole-feed

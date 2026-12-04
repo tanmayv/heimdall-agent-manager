@@ -2,6 +2,7 @@ package main
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -281,4 +282,60 @@ topic_bootstrap_publication_drops_only_the_revoked_suffix :: proc(t: ^testing.T)
 	file.topic_generation = 8
 	state.vault_locked = true
 	testing.expect_value(t, bridge_bootstrap_topic_visible(file, &state), base)
+}
+
+@(test)
+topic_bootstrap_standalone_recovers_only_a_current_saved_assertion :: proc(t: ^testing.T) {
+	ta := context.temp_allocator
+	parent, parent_err := os.temp_directory(ta)
+	if !testing.expect(t, parent_err == nil) do return
+	dir, dir_err := os.make_directory_temp(parent, "ham-kt-standalone-*", ta)
+	if !testing.expect(t, dir_err == nil) do return
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/local-tokens.jsonl", dir)
+	key := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&key)
+	fetch :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
+		if req.method != .GET || len(req.path) != 3 || req.path[2] != "knowledge-topics" do return {}, .Invalid_Body
+		match := false
+		for header in req.headers do if header.name == "X-Heimdall-Instance-Token" &&
+		   header.value == "hit_inst_saved~fixture_epoch" { match = true }
+		if !match do return {}, .Invalid_Header
+		kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+		defer vault.keyring_wipe(&kr)
+		profile := recall_topic_fixture(&kr, "ktop_profile", "about-the-user", "Profile", "Saved preference")
+		topic := recall_topic_fixture(&kr, "ktop_project", "reference", "Scoped runbook", "Scoped answer")
+		topic.project_id, topic.template_id = "proj_saved", "tmpl_saved"
+		encoded, err := json.marshal(struct{data: contracts.Topic_Page}{{topics=[]contracts.Topic_Sealed{profile, topic}}})
+		return {status=200, body=encoded}, .None if err == nil else .Invalid_Body
+	}
+	active :: `{"token_hash":"sha1:fixture","agent_instance_id":"inst_saved","instance_token":"hit_inst_saved~fixture_epoch","run_count":8,"invalidated_at_unix_ms":0}`
+	revoked :: `{"token_hash":"sha1:fixture","agent_instance_id":"inst_saved","instance_token":"hit_inst_saved~fixture_epoch","run_count":8,"invalidated_at_unix_ms":10}`
+	fenced := strings.join({active, `{"token_hash":"revoked:inst_saved","agent_instance_id":"inst_saved","instance_token":"","revoked_through":8,"invalidated_at_unix_ms":11}`}, "\n", ta)
+	for fixture, i in ([]string{"", active, revoked, fenced}) {
+		if fixture != "" {
+			if !testing.expect(t, os.write_entire_file_from_string(path, fixture) == nil) do return
+		}
+		index, opened := task_chain_search_index_open()
+		if !testing.expect(t, opened) do return
+		defer task_chain_search_index_close(&index)
+		// No initialized daemon token records or pre-seeded topics.
+		loaded := bridge_bootstrap_topic_load_persisted_via(&index, "owner", "inst_saved", path, &key, fetch)
+		suffix := recall_bootstrap_topic_suffix(&index, "owner", "", {project_id="proj_saved", template_id="tmpl_saved"})
+		defer delete(suffix)
+		testing.expect_value(t, loaded, i == 1)
+		if i == 1 {
+			testing.expect(t, strings.contains(suffix, "About the user") && strings.contains(suffix, "Saved preference") &&
+				strings.contains(suffix, "Scoped runbook"), suffix)
+			out_of_scope := recall_bootstrap_topic_suffix(&index, "owner", "", {project_id="proj_other", template_id="tmpl_saved"})
+			defer delete(out_of_scope)
+			testing.expect(t, !strings.contains(out_of_scope, "Scoped runbook"), out_of_scope)
+		} else {
+			testing.expect_value(t, suffix, "")
+		}
+		if fixture != "" {
+			data, err := os.read_entire_file(path, ta)
+			testing.expect(t, err == nil && string(data) == fixture, "one-shot bootstrap must not rewrite the token store")
+		}
+	}
 }

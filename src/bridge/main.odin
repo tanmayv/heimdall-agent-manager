@@ -245,7 +245,10 @@ main :: proc() {
 		provider := option_value(os.args, "--provider", "")
 		credential_snapshot_146 := bridge_credential_snapshot()
 		defer delete(credential_snapshot_146)
-		if !bridge_bootstrap_fetch_manifest_and_materialize(bridge_config.daemon_url, credential_snapshot_146, instance_id, run_dir, bridge_endpoint, agent_token, provider, &bootstrap_global_cache) {
+		// The protocol-2 fetch stages a wrapper fileset. This one-shot
+		// process must place it before exit because no wrapper will read it.
+		assembled := bridge_bootstrap_fetch_manifest_and_materialize(bridge_config.daemon_url, credential_snapshot_146, instance_id, run_dir, bridge_endpoint, agent_token, provider, &bootstrap_global_cache)
+		if !assembled || !bridge_bootstrap_fileset_store_write_run_dir(instance_id, run_dir) {
 			credential_snapshot_147 := bridge_credential_snapshot()
 			defer delete(credential_snapshot_147)
 			if !bridge_bootstrap_fetch_and_materialize(bridge_config.daemon_url, credential_snapshot_147, instance_id, run_dir, bridge_endpoint, agent_token, provider) {
