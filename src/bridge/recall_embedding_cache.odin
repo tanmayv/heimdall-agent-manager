@@ -20,15 +20,6 @@ bridge_recall_cache_dir :: proc(bridge_id: string) -> string {
 	return strings.concatenate({root, "recall-embeddings"}, context.temp_allocator)
 }
 
-recall_cache_purge :: proc(dir: string) -> bool {
-	if dir == "" do return true
-	info, err := os.lstat(dir, context.temp_allocator)
-	if err == .Not_Exist do return true
-	if err != nil do return false
-	if info.type != .Directory do return os.remove(dir) == nil
-	return os.remove_all(dir) == nil
-}
-
 // Use a keyed content digest so somebody inspecting the cache cannot test
 // guesses about private document text against filenames. Always hash the
 // exact input to inference (after trimming and truncation), not a row ID.
@@ -68,7 +59,7 @@ recall_cache_read :: proc(path: string, buf: []byte) -> (data: []byte, ok: bool)
 recall_cache_select :: proc(dir, fingerprint: string, kr: ^vault.Vault_Keyring) -> bool {
 	if dir == "" do return false
 	if fingerprint == "" {
-		_ = recall_cache_purge(dir)
+		_ = bridge_vault_purge_dir(dir)
 		return false
 	}
 	if kr == nil || len(fingerprint) != 64 do return false
@@ -79,7 +70,7 @@ recall_cache_select :: proc(dir, fingerprint: string, kr: ^vault.Vault_Keyring) 
 	if info, err := os.lstat(dir, context.temp_allocator); err == nil && info.type == .Directory {
 		if data, ok := recall_cache_read(marker, buf[:]); ok && len(data) == len(expected) && buf == expected do return true
 	}
-	return recall_cache_purge(dir) && bridge_retry_atomic_write(marker, expected[:])
+	return bridge_vault_purge_dir(dir) && bridge_retry_atomic_write(marker, expected[:])
 }
 
 recall_cache_path :: proc(dir: string, identity: [32]byte) -> string {

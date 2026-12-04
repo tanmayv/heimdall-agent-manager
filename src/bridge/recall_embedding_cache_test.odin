@@ -1,6 +1,7 @@
 package main
 
 import "core:crypto"
+import "core:encoding/json"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -109,7 +110,7 @@ recall_cache_model_switch_and_vault_purge_remove_stale_entries :: proc(t: ^testi
 	testing.expect(t, !os.exists(recall_cache_path(dir, key)) && !os.exists(recall_cache_path(dir, new_id)), "switching back cannot resurrect the discarded generation")
 	recall_cache_store(dir, key, &kr, vector[:])
 	testing.expect(t, os.exists(recall_cache_path(dir, key)))
-	testing.expect(t, recall_cache_purge(dir) && !os.exists(dir))
+	testing.expect(t, bridge_vault_purge_dir(dir) && !os.exists(dir))
 }
 
 @(test)
@@ -144,8 +145,31 @@ recall_cache_survives_lock_but_vault_reset_removes_the_bridge_scope_cache :: pro
 	bridge_vault_lock()
 	_, admitted := bridge_task_chain_search_admission()
 	testing.expect(t, !admitted && os.exists(recall_cache_path(dir, id)), "lock closes admission but leaves only sealed entries")
-	bridge_vault_reset()
-	testing.expect(t, !os.exists(dir) && os.exists(recall_cache_path(peer, id)), "reset physically removes this bridge's cache, not its peer's")
+	defer bridge_pairing_disarm()
+	if !testing.expect(t, test_provision_identity(bridge_id) && test_store_keyring(bridge_id, TEST_ENC_VAULT_KEY)) do return
+	defer keystore_lock_and_purge(bridge_id)
+	defer keystore_delete_identity_key(bridge_id)
+	defer bridge_unseal_forget_identity()
+
+	reject_delete :: proc(path: string) -> bool { return false }
+	Result :: struct { ok: bool, error: struct { code: string } }
+	failed := bridge_vault_reset_response("reset", reject_delete)
+	defer delete(failed)
+	result: Result
+	testing.expect(t, json.unmarshal_string(failed, &result, allocator = context.temp_allocator) == nil &&
+		!result.ok && result.error.code == "cache_cleanup_failed")
+	testing.expect(t, os.exists(recall_cache_path(dir, id)))
+	purged_key, key_remains := keystore_read_vault_keyring(bridge_id)
+	defer vault.keyring_wipe(&purged_key)
+	identity: Bridge_Identity_Record
+	defer crypto.zero_explicit(&identity, size_of(identity))
+	testing.expect(t, !key_remains && keystore_read_identity(bridge_id, &identity) == .Not_Found, "key and identity are revoked even if the cache cannot be deleted")
+
+	retried := bridge_vault_reset_response("reset")
+	defer delete(retried)
+	result = {}
+	testing.expect(t, json.unmarshal_string(retried, &result, allocator = context.temp_allocator) == nil && result.ok)
+	testing.expect(t, !os.exists(dir) && os.exists(recall_cache_path(peer, id)), "retry physically removes this bridge's cache, not its peer's")
 }
 
 @(test)
@@ -182,4 +206,66 @@ recall_cache_mixed_batch_embeds_only_changed_content :: proc(t: ^testing.T) {
 	warm, warm_status := recall_resolve_embedding_batch(&batch, model, dir, &kr, "", "")
 	defer if len(warm) > 0 do crypto.zero_explicit(raw_data(warm), len(warm))
 	testing.expect(t, warm_status == .Ready && warm == out, "the newly computed miss is persisted")
+}
+
+@(test)
+recall_cache_config_rejects_failed_invalidation_and_retries :: proc(t: ^testing.T) {
+	root, err := os.mkdir_temp("", "ham-recall-cache-config-", context.temp_allocator)
+	if !testing.expect(t, err == nil) do return
+	defer os.remove_all(root)
+	settings := bridge_app_join(root, "/embedding")
+	cache := bridge_app_join(root, "/recall-embeddings")
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+
+	for change in ([?]string{"medium", "none"}) {
+		if !testing.expect(t, bridge_embedding_write_config(settings, cache, {tier = "small"})) do return
+		model := contracts.BRIDGE_EMBEDDING_MODELS[0]
+		id := recall_cache_identity(model.sha256, "previous model document", &kr)
+		vector: [4]byte
+		if !testing.expect(t, recall_cache_select(cache, model.sha256, &kr)) do return
+		recall_cache_store(cache, id, &kr, vector[:])
+		old_file := recall_cache_path(cache, id)
+		if !testing.expect(t, os.exists(old_file)) do return
+		reject_delete :: proc(path: string) -> bool { return false }
+
+		testing.expect(t, !bridge_embedding_write_config(settings, cache, {tier = change}, reject_delete),
+			"a failed purge cannot be acknowledged as a settings change")
+		testing.expect(t, os.exists(old_file) && bridge_embedding_config(settings).tier == "small",
+			"the old setting remains committed so a retry still performs invalidation")
+		testing.expect(t, bridge_embedding_write_config(settings, cache, {tier = change}))
+		testing.expect(t, !os.exists(cache) && bridge_embedding_config(settings).tier == change)
+	}
+}
+
+@(test)
+recall_cache_prune_reports_cleanup_failure_and_retries :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&keystore_test_mutex)
+	defer sync.mutex_unlock(&keystore_test_mutex)
+	sandbox, ready := bridge_vault_test_sandbox_open(t, "recall-prune")
+	if !ready do return
+	defer bridge_vault_test_sandbox_close(&sandbox)
+	bridge_id, _ := keystore_test_bridge_ids()
+	dir := bridge_recall_cache_dir(bridge_id)
+	if !testing.expect(t, strings.has_prefix(dir, sandbox.dir)) do return
+	if !testing.expect(t, test_store_keyring(bridge_id, TEST_ENC_VAULT_KEY)) do return
+	defer keystore_lock_and_purge(bridge_id)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	fingerprint := contracts.BRIDGE_EMBEDDING_MODELS[0].sha256
+	id := recall_cache_identity(fingerprint, "prunable document", &kr)
+	vector: [4]byte
+	if !testing.expect(t, recall_cache_select(dir, fingerprint, &kr)) do return
+	recall_cache_store(dir, id, &kr, vector[:])
+	old_file := recall_cache_path(dir, id)
+	if !testing.expect(t, os.exists(old_file)) do return
+
+	reject_delete :: proc(path: string) -> bool { return false }
+	testing.expect(t, !bridge_prune_remove(bridge_id, reject_delete), "prune reports incomplete local cleanup")
+	key, key_remains := keystore_read_vault_keyring(bridge_id)
+	defer vault.keyring_wipe(&key)
+	testing.expect(t, !key_remains && os.exists(old_file), "prune still revokes the key")
+	testing.expect(t, bridge_prune_remove(bridge_id) && !os.exists(dir), "retry removes the scoped sealed cache")
 }
