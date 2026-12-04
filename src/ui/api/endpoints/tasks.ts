@@ -562,26 +562,59 @@ export async function fetchSidebarTaskChainGroups(signal: AbortSignal): Promise<
   return groups.map(normalizeChainProjectGroup);
 }
 
-/** Sidebar pages are request-driven, outside RTK subscriptions/WS invalidation.
- * Keep ciphertext here: VaultText reacts to key installation without refetching.
- */
-export async function fetchSidebarTaskChainPage({ cursor, signal }: { cursor: string; signal: AbortSignal }) {
-  const params = new URLSearchParams({ flat: '1', limit: '20' });
-  if (cursor) params.set('cursor', cursor);
-  const raw = await cookieJsonFetchEnvelope(`/task-chains?${params}`, { signal });
-  const chains = raw?.data;
-  const page = raw?.page;
-  if (!Array.isArray(chains) || chains.some(c => !c || typeof c !== 'object'
-    || typeof (c.chain_id ?? c.chainId) !== 'string' || !(c.chain_id ?? c.chainId).trim())
-    || typeof page?.has_more !== 'boolean' || !(page?.next_cursor === null || typeof page?.next_cursor === 'string')
-    || (page.has_more && (!page.next_cursor || page.next_cursor === cursor))) {
-    throw new Error('Invalid task chain page response');
+export type SidebarChainGroupMode = 'none' | 'project' | 'pending' | 'active_agents';
+export type SidebarChainFilter = 'open' | 'pending' | 'active_agents';
+export type SidebarChainQuery = {
+  mode: SidebarChainGroupMode;
+  filters: SidebarChainFilter[];
+  projects: string[];
+};
+export type SidebarChainGroup = {
+  key: string;
+  label: string;
+  total: number;
+  items: ChainListItem[];
+  nextCursor: string | null;
+};
+
+function normalizeSidebarChainGroup(raw: any): SidebarChainGroup {
+  if (typeof raw?.group_key !== 'string' || !raw.group_key || typeof raw.label !== 'string'
+    || !Number.isSafeInteger(raw.total) || raw.total < 0
+    || !Array.isArray(raw.items) || raw.items.some((row: any) => typeof row?.chain_id !== 'string' || !row.chain_id)
+    || !(raw.next_cursor === null || (typeof raw.next_cursor === 'string' && raw.next_cursor))) {
+    throw new Error('Invalid task chain group response');
   }
   return {
-    items: chains.map(normalizeChainListItem),
-    next_cursor: (page.next_cursor || '') as string,
-    has_more: page.has_more as boolean,
+    key: raw.group_key, label: raw.label, total: raw.total,
+    items: raw.items.map(normalizeChainListItem), nextCursor: raw.next_cursor,
   };
+}
+
+/** First pages share one request. A continuation reuses the exact filter scope
+ * and returns only the named group. Keep encrypted labels reactive via VaultText.
+ */
+export async function fetchSidebarChainGroups(
+  query: SidebarChainQuery, signal: AbortSignal, page?: { key: string; cursor: string },
+): Promise<SidebarChainGroup[]> {
+  const params = new URLSearchParams({ group_by: query.mode, per_group: '5' });
+  if (query.filters.length) params.set('filter', query.filters.join(','));
+  if (query.projects.length) params.set('project', query.projects.join(','));
+  if (page) {
+    params.set('group', page.key);
+    params.set('cursor', page.cursor);
+  }
+  const data = await cookieJsonFetch('/task-chains?' + params, { signal });
+  if (page) {
+    const group = normalizeSidebarChainGroup(data);
+    if (group.key !== page.key) throw new Error('Unexpected task chain group');
+    return [group];
+  }
+  if (!Array.isArray(data)) throw new Error('Invalid task chain groups response');
+  const groups = data.map(normalizeSidebarChainGroup);
+  if (new Set(groups.map(group => group.key)).size !== groups.length) {
+    throw new Error('Duplicate task chain groups');
+  }
+  return groups;
 }
 
 export const tasksApi = heimdallApi.injectEndpoints({
