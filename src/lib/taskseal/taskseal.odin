@@ -79,16 +79,23 @@ proposal :: proc(value: json.Value, kr: ^vault.Vault_Keyring) -> bool {
 			nested, ok := brief.(json.Object)
 			if !ok do return false
 			if _, good := transform(&nested, .Brief, kr); !good do return false
-		} else if _, has_goal := item["goal"]; !has_goal {
-			// The shorthand defaults goal (and then acceptance) to title.
+		} else if proposal_uses_title(item) {
+			// Null is also missing to the Hub's shorthand parser.
 			title, ok := item["title"].(json.String)
 			if !ok || strings.trim_space(string(title)) == "" do return false
-			item["goal"] = title
+			item["goal"] = json.String(strings.trim_space(string(title)))
 			if _, good := transform(&item, .Brief, kr); !good do return false
 		}
 		task = item
 	}
 	return true
+}
+
+@(private)
+proposal_uses_title :: proc(item: json.Object) -> bool {
+	value, present := item["goal"]
+	_, is_null := value.(json.Null)
+	return !present || is_null
 }
 
 lease :: proc(obj: ^json.Object, kr: ^vault.Vault_Keyring) -> bool {
@@ -128,9 +135,9 @@ project :: proc(obj: json.Object, kind: Kind) -> json.Object {
 					if typed {
 						if brief, has := task["brief"].(json.Object); has {
 							row["brief"] = project(brief, .Brief)
-						} else if _, explicit := task["goal"]; !explicit {
+						} else if proposal_uses_title(task) {
 							// Match the shorthand parser's implicit goal.
-							if title, present := task["title"].(json.String); present do row["goal"] = title
+							if title, present := task["title"].(json.String); present do row["goal"] = json.String(strings.trim_space(string(title)))
 						}
 					}
 					append(&items, row)
@@ -214,4 +221,47 @@ merge_projection :: proc(target, patch: json.Value) -> json.Value {
 		return dst
 	}
 	return patch
+}
+
+// A complete sealed handoff occupies one mechanical summary line. The marker
+// tells a reader to project the plaintext after opening, not cut the envelope.
+SUMMARY_FIRST_LINE :: "[[vault-first-line]]"
+
+summary_excerpt :: proc(text: string, allocator := context.temp_allocator) -> string {
+	trimmed := strings.trim_space(text)
+	if is_sealed(trimmed) do return strings.concatenate({SUMMARY_FIRST_LINE, trimmed}, allocator)
+	return first_line(trimmed)
+}
+
+@(private)
+first_line :: proc(text: string) -> string {
+	end := len(text)
+	for ch, i in text {
+		if ch == '\r' || ch == '\n' {
+			end = i
+			break
+		}
+	}
+	return strings.trim_space(text[:end])
+}
+
+open_chain_summary :: proc(text: string, kr: ^vault.Vault_Keyring, locked_marker: string, allocator := context.allocator) -> string {
+	if !strings.contains(text, SUMMARY_FIRST_LINE) do return vault.replace_embedded_tokens(text, kr, locked_marker, vault.FAILED_MARKER, allocator)
+	out := strings.builder_make(allocator)
+	for line, i in strings.split(text, "\n", context.temp_allocator) {
+		if i > 0 do strings.write_byte(&out, '\n')
+		mark := strings.index(line, SUMMARY_FIRST_LINE)
+		if mark >= 0 {
+			token := line[mark+len(SUMMARY_FIRST_LINE):]
+			if is_sealed(token) {
+				prefix := vault.replace_embedded_tokens(line[:mark], kr, locked_marker, vault.FAILED_MARKER, context.temp_allocator)
+				opened := vault.replace_embedded_tokens(token, kr, locked_marker, vault.FAILED_MARKER, context.temp_allocator)
+				strings.write_string(&out, prefix)
+				strings.write_string(&out, first_line(opened))
+				continue
+			}
+		}
+		strings.write_string(&out, vault.replace_embedded_tokens(line, kr, locked_marker, vault.FAILED_MARKER, context.temp_allocator))
+	}
+	return strings.to_string(out)
 }

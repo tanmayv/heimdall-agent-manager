@@ -1,5 +1,7 @@
 package taskv2
 
+import "core:encoding/json"
+import taskseal "odin_test:lib/taskseal"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
@@ -37,16 +39,41 @@ requirements_read :: proc(repo: ^iface.Taskchain_Repository, task: domain.Task) 
 	return requirements_state(events), {}
 }
 
-// Only requirement fields belong in history. In production their values are
-// already vault envelopes; never decrypt or copy other brief fields here.
-requirements_snapshot :: proc(brief: string) -> string {
+// Legacy fields remain readable on their original rows and on old history.
+// A new audit event must never create another plaintext copy. Retain any
+// sealed values and explicitly mark when this snapshot omitted legacy prose.
+requirements_snapshot :: proc(brief: string, system_brief := false) -> string {
 	out := json_begin()
-	members := jsonx_top_level_members(brief)
-	for key in ([]string{"goal", "acceptance"}) {
-		raw, present := members[key]
-		json_raw(&out, key, raw if present else "null")
+	obj, parsed := taskseal.object(brief)
+	omitted := false
+	goal, typed := obj["goal"].(json.String)
+	if parsed && typed && (system_brief || taskseal.is_sealed(string(goal))) {
+		json_str(&out, "goal", string(goal))
+	} else {
+		json_raw(&out, "goal", "null")
+		omitted = typed && goal != ""
 	}
+	if values, has := obj["acceptance"].(json.Array); parsed && has {
+		items := make([dynamic]string, context.temp_allocator)
+		for value in values {
+			text, valid := value.(json.String)
+			if valid && (system_brief || taskseal.is_sealed(string(text))) {
+				append(&items, string(text))
+			} else {
+				omitted = true
+			}
+		}
+		json_str_array(&out, "acceptance", items[:])
+	} else {
+		json_raw(&out, "acceptance", "null")
+	}
+	if omitted do json_bool(&out, "legacy_plaintext_omitted", true)
 	return json_end(&out)
+}
+
+requirements_system_brief :: proc(task: domain.Task) -> bool {
+	kind := jsonx.extract_string(task.generated_by_json, "kind", "", true, context.temp_allocator)
+	return task.workflow_run_id != "" || kind == "attention_recommendation" || kind == RECOVERY_BLOCK_KIND
 }
 
 requirements_differ :: proc(before, after: string) -> bool {
@@ -84,8 +111,8 @@ requirements_record :: proc(repo: ^iface.Taskchain_Repository, clock: ^platform.
 	payload := json_begin()
 	json_int(&payload, "revision", state.revision + 1)
 	json_int(&payload, "previous_revision", state.revision)
-	json_raw(&payload, "before", requirements_snapshot(before.brief_json))
-	json_raw(&payload, "after", requirements_snapshot(after_brief))
+	json_raw(&payload, "before", requirements_snapshot(before.brief_json, requirements_system_brief(before)))
+	json_raw(&payload, "after", requirements_snapshot(after_brief, requirements_system_brief(before)))
 	json_str(&payload, "reason", reason)
 	json_str(&payload, "request_id", request_id)
 	_, ok, append_err := append_event(repo, clock, before, actor, EV_REQUIREMENTS_CHANGED, json_end(&payload))

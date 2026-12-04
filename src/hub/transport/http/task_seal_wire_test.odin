@@ -7,6 +7,8 @@ import taskseal "odin_test:lib/taskseal"
 import "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
+import taskv2 "odin_test:hub/service/taskv2"
 import vault "odin_test:lib/vault"
 
 // The wire fixture uses real vault envelopes. Legacy rows seeded directly in
@@ -90,4 +92,55 @@ test_task_prose_maintenance_requires_bridge_and_seals_owner_row :: proc(t: ^test
 	testing.expectf(t, reply.status == 200 && strings.contains(reply.body,`"changed":true`), "%s", reply.body)
 	current, found, _ := iface.taskchain_get_task(&f.tc_repo, task.task_id)
 	testing.expect(t, found && !strings.contains(current.brief_json,"legacy owner objective") && strings.contains(current.brief_json,"vault:v2:"))
+}
+
+@(test)
+test_task_prose_reseal_refreshes_mechanical_summary_atomically :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := wire_setup(t, "prose-summary")
+	defer wire_teardown(f)
+	engine := taskv2.new_service(&f.tc_repo, &f.ag_repo, &f.br_repo, &f.clock, &f.ids)
+	repos := iface.Repositories{taskchains=f.tc_repo, agents=f.ag_repo, bridges=f.br_repo}
+	uow_impl: sqlite.SQLite_Unit_Of_Work_Factory
+	uow := sqlite.new_unit_of_work_factory(&uow_impl, &f.conn, &repos)
+	engine.uow_factory = &uow
+	h := Task_Prose_Handlers{auth=&f.auth_svc, db=&f.conn, engine=&engine}
+	task_id: domain.Task_ID = "task_old_summary"
+	_, saved, _ := iface.taskchain_save_task(&f.tc_repo, {
+		task_id=task_id, chain_id=f.chain_id, owner_user_id=f.owner, title="Legacy ticket", state=.Done, attempt_no=1,
+	})
+	if !testing.expect(t, saved) do return
+	facet_ok, _ := iface.taskchain_save_facet(&f.tc_repo, {
+		task_id=task_id, chain_id=f.chain_id, owner_user_id=f.owner, attempt_no=1, kind="handoff", writer="agent",
+		body_json=`{"summary":"private first line\nprivate continuation","dead_ends":["private pitfall\nprivate second pitfall"]}`,
+	})
+	if !testing.expect(t, facet_ok) do return
+	legacy_body := "Curated note left by the owner\n## Completed\n- [x] task_old_summary (Legacy ticket): private first line\n## Dead Ends\n- [task_old_summary#1] private pitfall"
+	_, summary_saved, _ := iface.taskchain_save_chain_summary(&f.tc_repo, {
+		chain_id=f.chain_id, owner_user_id=f.owner, body=legacy_body, version=4,
+	})
+	if !testing.expect(t, summary_saved) do return
+
+	rows, _, read_err := sqlite.task_prose_page(&f.conn, string(f.owner), .Handoff, 0)
+	if !testing.expect(t, read_err.code == .None && len(rows) == 1) do return
+	row := rows[0]
+	prose, _ := taskseal.object(row.fields)
+	kr := wire_task_prose_key()
+	defer vault.keyring_wipe(&kr)
+	n, sealed := taskseal.transform(&prose, .Handoff, &kr)
+	if !testing.expect(t, n == 2 && sealed) do return
+	fields, _ := json.marshal(prose, allocator=context.temp_allocator)
+	patch := contracts.Task_Prose_Patch{row.row,row.version,string(fields)}
+	changed, write_err := task_prose_apply_and_refresh(&h, string(f.owner), .Handoff, patch)
+	if !testing.expect(t, changed && write_err.code == .None, write_err.message) do return
+	summary, found, _ := iface.taskchain_get_chain_summary(&f.tc_repo, f.chain_id, f.owner)
+	testing.expect(t, found && summary.curated_stored && summary.curated_body == "Curated note left by the owner")
+	testing.expect(t, !strings.contains(summary.body,"private") && strings.contains(summary.body,taskseal.SUMMARY_FIRST_LINE))
+	opened := taskseal.open_chain_summary(summary.body, &kr, "[Encrypted]", context.temp_allocator)
+	testing.expect(t, strings.contains(opened, "private first line") && strings.contains(opened, "private pitfall") &&
+		!strings.contains(opened, "private continuation") && !strings.contains(opened, "private second pitfall"))
+	again, retry_err := task_prose_apply_and_refresh(&h, string(f.owner), .Handoff, patch)
+	testing.expect(t, !again && retry_err.code == .None)
+	after, after_found, _ := iface.taskchain_get_chain_summary(&f.tc_repo, f.chain_id, f.owner)
+	testing.expect(t, after_found && after.version == summary.version && after.body == summary.body)
 }

@@ -16,6 +16,10 @@ Hub-generated workflow and attention brief prose is exempt and is not claimed
 to be ciphertext-only. Native Hub-generated recovery instructions are also
 system-authored, not authored prose. Readers continue to support legacy
 plaintext alongside vault envelopes while owners re-seal existing content.
+New audit snapshots omit unsealed historical requirement prose with an
+explicit `legacy_plaintext_omitted` marker. Existing historical snapshots are
+still readable. Mechanical chain summaries display the first line of sealed
+handoff prose after opening it, while the original handoff retains every line.
 
 ## Re-seal existing rows
 
@@ -31,7 +35,9 @@ The command defaults to dry run. It prints only the numbers of scanned rows,
 eligible rows, changed rows and conflicts. It reads owner-scoped pages of
 legacy prose, encrypts on the Bridge and submits only sealed replacements.
 It covers task briefs, handoff facets, stored proposal briefs and the scoped
-copies in task audit events. Generated workflow and attention briefs are
+copies in task audit events. Re-sealing a handoff also refreshes its chain's
+stored mechanical summary in the same transaction, preserving curated notes.
+Generated workflow and attention briefs are
 not rewritten, nor are native recovery briefs. It does not change task state, requirement revisions or
 attempt numbering.
 

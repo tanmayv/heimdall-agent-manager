@@ -105,7 +105,7 @@ lease_submit :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Submit_
 	state, state_err := requirements_read(svc.repo, c.task)
 	if state_err.code != .None { _, _ = end_uow(svc, &u, false); return {}, false, state_err }
 	json_int(&p, "requirements_revision", state.revision)
-	json_raw(&p, "requirements", requirements_snapshot(c.task.brief_json))
+	json_raw(&p, "requirements", requirements_snapshot(c.task.brief_json, requirements_system_brief(c.task)))
 	json_str(&p, "head", jsonx.extract_string(input.vcs_json, "head", "", true, context.temp_allocator))
 	if rerr := attention_record_submission(svc, &u, c.lease); rerr.code != .None {
 		_, _ = end_uow(svc, &u, false)

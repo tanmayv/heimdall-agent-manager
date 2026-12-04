@@ -54,12 +54,20 @@ test_bridge_taskv2_render_task_md_description_decrypted :: proc(t: ^testing.T) {
 	dead_end := test_vault_seal("OPENED_DEAD_END", key, allocator=context.temp_allocator)
 	goal := test_vault_seal("OPENED_GOAL", key, allocator=context.temp_allocator)
 	extra := strings.concatenate({`,"previous_attempt":{"handoff":{"summary":"legacy summary","decisions":["`,decision,`"],"dead_ends":["`,dead_end,`"]}}`}, context.temp_allocator)
-	md := bridge_taskv2_render_task_md(desc_pack(token, goal, extra), 32_000)
+	overview_token := test_vault_seal("MECHANICAL_EXCERPT\nMUST_NOT_EXPAND_SUMMARY", key, allocator=context.temp_allocator)
+	dead_end_token := test_vault_seal("MECHANICAL_DEAD_END\r\nMUST_NOT_EXPAND_DEAD_END", key, allocator=context.temp_allocator)
+	extra = strings.concatenate({extra, `,"chain_summary":"## Completed\n- [x] task_a: [[vault-first-line]]`, overview_token,
+		`\n## Dead Ends\n- [task_a#1] [[vault-first-line]]`, dead_end_token, `"`}, context.temp_allocator)
+
+	pack := desc_pack(token, goal, extra)
+	pack = strings.replace_all(pack, `"chain":{"summary":"CHAIN_SUMMARY_TEXT"}`, `"chain":{}`, context.temp_allocator) or_else pack
+	md := bridge_taskv2_render_task_md(pack, 32_000)
 	defer delete(md)
 	testing.expect(t, strings.contains(md, "\n## Description\nSECRET_DESCRIPTION_PLAINTEXT\n"), md)
-	for snippet in ([]string{"OPENED_GOAL","OPENED_DECISION","OPENED_DEAD_END","legacy summary","KEEP_ACCEPTANCE_TWO"}) {
+	for snippet in ([]string{"OPENED_GOAL","OPENED_DECISION","OPENED_DEAD_END","legacy summary","KEEP_ACCEPTANCE_TWO","- [x] task_a: MECHANICAL_EXCERPT","- [task_a#1] MECHANICAL_DEAD_END"}) {
 		testing.expectf(t, strings.contains(md, snippet), "missing %s", snippet)
 	}
+	testing.expect(t, !strings.contains(md, "MUST_NOT_EXPAND") && !strings.contains(md, "[[vault-first-line]]"))
 	testing.expect(t, !strings.contains(md, "vault:v2"), "no ciphertext in TASK.md")
 }
 

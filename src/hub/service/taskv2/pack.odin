@@ -2,6 +2,7 @@ package taskv2
 
 import "core:fmt"
 import "core:strings"
+import taskseal "odin_test:lib/taskseal"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -555,7 +556,7 @@ build_mechanical_chain_summary :: proc(svc: ^Service, chain: domain.Task_Chain, 
 				}
 				if f.kind != FACET_HANDOFF do continue
 				if f.attempt_no >= latest_attempt {
-					if s := first_line_trimmed(jsonx.extract_string(f.body_json, "summary", "", true, context.temp_allocator)); s != "" {
+					if s := taskseal.summary_excerpt(jsonx.extract_string(f.body_json, "summary", "", true, context.temp_allocator)); s != "" {
 						latest_summary = s
 						latest_attempt = f.attempt_no
 					}
@@ -563,13 +564,13 @@ build_mechanical_chain_summary :: proc(svc: ^Service, chain: domain.Task_Chain, 
 				// Collect dead_ends from every attempt's handoff facet
 				de_arr := jsonx.extract_string_array(f.body_json, "dead_ends", true, context.temp_allocator)
 				for de in de_arr {
-					clean := first_line_trimmed(de)
+					clean := taskseal.summary_excerpt(de)
 					if clean != "" {
 						append(&dead_end_lines, fmt.tprintf("- [%s#%d] %s", t.task_id, f.attempt_no, clean))
 					}
 				}
 				if len(de_arr) == 0 {
-					if de_str := first_line_trimmed(jsonx.extract_string(f.body_json, "dead_ends", "", true, context.temp_allocator)); de_str != "" {
+					if de_str := taskseal.summary_excerpt(jsonx.extract_string(f.body_json, "dead_ends", "", true, context.temp_allocator)); de_str != "" {
 						append(&dead_end_lines, fmt.tprintf("- [%s#%d] %s", t.task_id, f.attempt_no, de_str))
 					}
 				}
@@ -696,10 +697,12 @@ extract_coordinator_summary_lines :: proc(svc: ^Service, chain: domain.Task_Chai
 
 // rebuild_chain_summary_in_uow refreshes the mechanical summary inside the
 // caller's unit of work, keeping the stored curated notes.
-rebuild_chain_summary_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain) {
-	if svc == nil || svc.repo == nil do return
+rebuild_chain_summary_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain) -> domain.Domain_Error {
+	if svc == nil || svc.repo == nil do return {}
 	curated := ""
-	if prev, pok, _ := iface.taskchain_get_chain_summary(svc.repo, chain.chain_id, chain.owner_user_id); pok {
+	prev, pok, read_err := iface.taskchain_get_chain_summary(svc.repo, chain.chain_id, chain.owner_user_id)
+	if read_err.code != .None && read_err.code != .Not_Found do return read_err
+	if pok {
 		if prev.curated_stored {
 			curated = prev.curated_body
 		} else {
@@ -707,7 +710,8 @@ rebuild_chain_summary_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_
 			curated = strings.join(extract_coordinator_summary_lines(svc, chain, prev.body), "\n", context.temp_allocator)
 		}
 	}
-	_, _, _ = render_chain_summary_in_uow(svc, u, chain, curated)
+	_, _, err := render_chain_summary_in_uow(svc, u, chain, curated)
+	return err
 }
 
 // render_chain_summary_in_uow renders the bounded summary from the chain's

@@ -509,7 +509,7 @@ bridge_local_handle_wrapper_method :: proc(request_id, method, params: string, r
 	return bridge_local_response_error(request_id, "forbidden", "wrapper method is not allowlisted")
 }
 
-bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
+bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
 	if stream_local_method(method) do return stream_local_call(request_id, method, params, rec)
 	if secure_form_local_method(method) do return secure_form_local_call(request_id, method, params, rec)
 	bridge_runtime_touch_liveness(rec.agent_instance_id)
@@ -567,7 +567,8 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 	}
 	if method == "agent.rest.request" {
 		if strings.trim_space(rec.instance_token) == "" do return bridge_local_response_error(request_id, "unavailable", "Bridge-held instance token is unavailable")
-		relay := bridge_local_relay_rest_request(params, rec)
+		relay := bridge_local_relay_rest_request(params, rec, fetch)
+		defer delete(relay.body)
 		if !relay.ok do return bridge_local_relay_failure(request_id, "Hub REST relay failed", relay)
 		if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
 		if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
@@ -596,13 +597,14 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 	// Agent API v2: everything else resolves through the single route table.
 	route := bridge_agent_route(method, params)
 	if route.kind == .Local {
-		return bridge_local_handle_agent_local_op(request_id, route.local_op, params, rec)
+		return bridge_local_handle_agent_local_op(request_id, route.local_op, params, rec, fetch)
 	}
 	if route.kind == .Envelope {
 		if strings.trim_space(rec.instance_token) == "" do return bridge_local_response_error(request_id, "unavailable", "Bridge-held instance token is unavailable")
 		if !sync.atomic_load(&bridge_hub_runtime_up) do return bridge_local_response_error(request_id, "hub_unreachable", "Hub is unreachable; the request was not sent")
 		eff_params := bridge_agent_rewrite_params(method, params)
-		relay := bridge_local_relay_agent_envelope(route.path, method, eff_params, rec)
+		relay := bridge_local_relay_agent_envelope_via(route.path, method, eff_params, rec, httpc.LONG_TRANSFER_TIMEOUT_MS, fetch)
+		defer delete(relay.body)
 		if !relay.ok do return bridge_local_relay_failure(request_id, "Hub relay failed", relay)
 		if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
 		if method == "agent.channel.read" do bridge_bot_note_read(rec.agent_instance_id, relay.body, bridge_runtime_now_ms())
@@ -674,6 +676,7 @@ bridge_local_relay_agent_envelope :: proc(path: []string, method, params: string
 bridge_local_relay_agent_envelope_via :: proc(path: []string, method, params: string, rec: Bridge_Local_Agent_Token_Record, timeout_ms: int, fetch: Bridge_Hub_Fetch) -> Bridge_Local_Relay_Result {
 	envelope, valid := bridge_local_agent_relay_envelope(method, params, rec.agent_instance_id)
 	if !valid do return bridge_local_relay_invalid_params()
+	if !bridge_task_prose_sealed(method, envelope.params) do return bridge_task_prose_relay_refusal()
 	credential := bridge_credential_snapshot()
 	defer delete(credential)
 	headers := [?]httpc.Header{httpc.bearer(credential), {name = "X-Heimdall-Instance-Token", value = rec.instance_token}}
@@ -718,6 +721,7 @@ bridge_local_relay_rest_request :: proc(params: string, rec: Bridge_Local_Agent_
 	body := bridge_local_extract_json_string(params, "body", "")
 	if body == "" do body = bridge_local_extract_json_object(params, "body")
 	if body == "{}" && !strings.contains(params, "\"body\"") do body = ""
+	if method != .GET && method != .HEAD && !bridge_task_prose_rest_sealed(path, body) do return bridge_task_prose_relay_refusal()
 
 	credential := bridge_credential_snapshot()
 	defer delete(credential)

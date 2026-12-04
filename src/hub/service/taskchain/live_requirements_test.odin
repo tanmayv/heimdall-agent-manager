@@ -1,5 +1,7 @@
 package taskchain
 
+import "core:fmt"
+import vault "odin_test:lib/vault"
 import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
@@ -102,10 +104,18 @@ test_live_requirements_history_conflict_noop_and_rollback :: proc(t: ^testing.T)
 @(test)
 test_requirements_snapshot_preserves_vault_envelopes :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
-	before := `{"goal":"vault:v2:old","acceptance":["vault:v2:accept"],"assignee":"secret-placement"}`
+	key: [32]byte
+	key[0] = 8
+	kr, ok := vault.keyring_from_single_key("fixture", {1,2,3,4,5,6,7,8}, 1, key[:])
+	defer vault.keyring_wipe(&kr)
+	if !testing.expect(t, ok) do return
+	goal, _ := vault.seal_string("sealed goal", &kr, context.temp_allocator)
+	criterion, _ := vault.seal_string("sealed criterion", &kr, context.temp_allocator)
+	before := fmt.tprintf(`{{"goal":"%s","acceptance":["%s","plaintext criterion"],"assignee":"secret-placement"}}`, goal, criterion)
 	snapshot := taskv2.requirements_snapshot(before)
-	testing.expect(t, strings.contains(snapshot, "vault:v2:old") && strings.contains(snapshot, "vault:v2:accept"))
-	testing.expect(t, !strings.contains(snapshot, "secret-placement"), "unrelated fields excluded")
+	testing.expect(t, strings.contains(snapshot, goal) && strings.contains(snapshot, criterion))
+	testing.expect(t, strings.contains(snapshot, `"legacy_plaintext_omitted":true`))
+	testing.expect(t, !strings.contains(snapshot, "secret-placement") && !strings.contains(snapshot, "plaintext criterion"))
 	testing.expect(t, !taskv2.requirements_differ(before,
-		`{"acceptance": [ "vault:v2:accept" ], "goal": "vault:v2:old"}`), "decoded equality")
+		fmt.tprintf(`{{"acceptance": [ "%s", "plaintext criterion" ], "goal": "%s"}}`, criterion, goal)))
 }

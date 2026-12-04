@@ -24,8 +24,11 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import taskseal "odin_test:lib/taskseal"
+import vault "odin_test:lib/vault"
 import "core:sync"
 import jsonx "odin_test:lib/jsonx"
+import httpc "odin_test:lib/httpc"
 import ws "odin_test:lib/ws"
 
 // bridge_taskv2_git_head returns HEAD's sha for `dir`, or ("", false) when the
@@ -275,7 +278,7 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 // with identical error mapping (mirrors the .Envelope branch of the dispatcher).
 // On a non-peek `agent.lease.next` (or `agent.lease.switch`) that returns a
 // `pack`, materializes `<run_dir>/TASK.md`.
-bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []string, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
+bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []string, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
 	if strings.trim_space(rec.instance_token) == "" do return bridge_local_response_error(request_id, "unavailable", "Bridge-held instance token is unavailable")
 	// The hub is down (no runtime session): nothing is sent, so the caller can
 	// safely retry. A relay failure after sending stays retryable_unavailable —
@@ -293,7 +296,8 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 		eff, sent_version, injected = bridge_taskv2_inject_pack_version(enriched, run_dir)
 	}
 	defer if injected do delete(eff)
-	relay := bridge_local_relay_agent_envelope(hub_path, method, eff, rec)
+	relay := bridge_local_relay_agent_envelope_via(hub_path, method, eff, rec, httpc.LONG_TRANSFER_TIMEOUT_MS, fetch)
+	defer delete(relay.body)
 	if !relay.ok do return bridge_local_relay_failure(request_id, "Hub relay failed", relay)
 	if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
 	if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
@@ -754,7 +758,12 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	}
 
 	raw_chain_summary := jsonx.extract_string(chain_obj, "summary", jsonx.extract_string(pack_json, "chain_summary", "", true, context.temp_allocator), true, context.temp_allocator)
-	chain_summary := bridge_taskv2_decrypt_field(raw_chain_summary, context.temp_allocator)
+	chain_summary := raw_chain_summary
+	if bridge_has_vault_token(raw_chain_summary) {
+		kr, ready := bridge_read_vault_keyring()
+		defer vault.keyring_wipe(&kr)
+		chain_summary = taskseal.open_chain_summary(raw_chain_summary, &kr if ready else nil, VAULT_LOCKED_MARKER, context.temp_allocator)
+	}
 
 	// Resolved inputs
 	inputs := make([dynamic]Bridge_Task_Md_Input, context.temp_allocator)

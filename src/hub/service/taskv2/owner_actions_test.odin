@@ -47,6 +47,9 @@ test_wd_owner_workflow_submission_complete_override_and_replay :: proc(t: ^testi
 	submits, overrides: int
 	for ev in events {
 		if ev.kind==EV_SUBMITTED && strings.contains(ev.payload_json,"submit-ticket") {
+			testing.expect(t, strings.contains(ev.payload_json, `"legacy_plaintext_omitted":true`) &&
+				!strings.contains(ev.payload_json, `"g"`) && !strings.contains(ev.payload_json, `"a"`))
+
 			testing.expect_value(t,ev.actor_kind,ACTOR_USER)
 			testing.expect_value(t,ev.actor_id,"u1")
 			submits+=1

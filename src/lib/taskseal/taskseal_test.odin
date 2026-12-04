@@ -22,7 +22,7 @@ test_task_prose_seals_all_write_shapes_and_preserves_metadata :: proc(t: ^testin
 	plain, status := vault.open(string(summary), &kr, context.temp_allocator)
 	testing.expect(t, status == .Ok && plain == "private handoff")
 
-	raw_value, _ := json.parse_string(`[{"title":"title only"},{"title":"different title","goal":"top-level private","acceptance":["another private"],"brief":{"goal":"nested private","acceptance":["item private"]}}]`, allocator=context.temp_allocator)
+	raw_value, _ := json.parse_string(`[{"title":"title only","goal":null},{"title":"different title","goal":"top-level private","acceptance":["another private"],"brief":{"goal":"nested private","acceptance":["item private"]}}]`, allocator=context.temp_allocator)
 	testing.expect(t, !proposal(raw_value, nil))
 	testing.expect(t, proposal(raw_value, &kr) && proposal(raw_value, nil))
 	body, marshal_err := json.marshal(raw_value, allocator=context.temp_allocator)

@@ -283,4 +283,12 @@ test_task_brief_creation_and_handoff_facet_round_trip :: proc(t: ^testing.T) {
 	opened_facet := ctl_decrypt_json_string(facet, kr, true)
 	defer delete(opened_facet)
 	testing.expect(t, strings.contains(opened_facet,"legacy summary") && strings.contains(opened_facet,"sealed pitfall") && !strings.contains(opened_facet,"vault:v2:"))
+	multiline, multisealed := ctl_vault_seal("first line\ncontinued handoff", kr)
+	if !testing.expect(t, multisealed) do return
+	defer delete(multiline)
+	pack := fmt.tprintf(`{{"chain_summary":"- [x] item: [[vault-first-line]]%s","handoff":{{"summary":"%s"}}}}`, multiline, multiline)
+	opened_pack := ctl_decrypt_json_string(pack, kr, true)
+	defer delete(opened_pack)
+	testing.expect(t, strings.contains(opened_pack,`"chain_summary":"- [x] item: first line"`) &&
+		strings.contains(opened_pack,`"summary":"first line\ncontinued handoff"`))
 }

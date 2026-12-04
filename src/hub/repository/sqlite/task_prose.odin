@@ -74,7 +74,7 @@ task_prose_page :: proc(conn: ^Conn, owner: string, kind: taskseal.Kind, after: 
 	return out[:], next, {}
 }
 
-task_prose_apply :: proc(conn: ^Conn, owner: string, kind: taskseal.Kind, patch: contracts.Task_Prose_Patch) -> (changed: bool, err: domain.Domain_Error) {
+task_prose_apply :: proc(conn: ^Conn, owner: string, kind: taskseal.Kind, patch: contracts.Task_Prose_Patch, affected_chain: ^domain.Task_Chain_ID = nil) -> (changed: bool, err: domain.Domain_Error) {
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	storage := task_prose_storage(kind)
@@ -102,8 +102,8 @@ task_prose_apply :: proc(conn: ^Conn, owner: string, kind: taskseal.Kind, patch:
 	// Compare the logical identity too. A rowid is a pagination cursor and may
 	// point to a different record after deletes or a database rebuild.
 	w, wrote := task_prose_prepare(conn, fmt.tprintf(
-		"UPDATE %s SET %s=? WHERE owner_user_id=? AND rowid=? AND %s=? AND (%s)=? AND (%s) RETURNING rowid",
-		storage.table, storage.column, storage.column, storage.identity, storage.eligible))
+		"UPDATE %s SET %s=? WHERE owner_user_id=? AND rowid=? AND %s=? AND (%s)=? AND (%s) RETURNING %s",
+		storage.table, storage.column, storage.column, storage.identity, storage.eligible, "chain_id" if kind == .Handoff else "rowid"))
 	if !wrote do return false, task_prose_err()
 	defer sqlite3_finalize(w)
 	encoded, encode_err := json.marshal(taskseal.merge_projection(old, incoming), allocator=context.temp_allocator)
@@ -115,6 +115,7 @@ task_prose_apply :: proc(conn: ^Conn, owner: string, kind: taskseal.Kind, patch:
 	bind_text(w, 5, identity)
 	switch sqlite3_step(w) {
 	case SQLITE_ROW:
+		if affected_chain != nil && kind == .Handoff do affected_chain^ = domain.Task_Chain_ID(strings.clone(column_text_unowned(w, 0), context.temp_allocator))
 		if sqlite3_step(w) == SQLITE_DONE do return true, {}
 	case SQLITE_DONE:
 		return false, {}
