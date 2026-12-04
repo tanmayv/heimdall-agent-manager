@@ -8,7 +8,9 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 import contracts "odin_test:contracts"
+import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import transport "odin_test:hub/transport/http"
 import httpc "odin_test:lib/httpc"
 import sqlite "odin_test:hub/repository/sqlite"
 import topicvault "odin_test:lib/topicvault"
@@ -229,11 +231,85 @@ topic_bootstrap_uses_usage_before_freshness_for_text_ties :: proc(t: ^testing.T)
 }
 
 @(test)
-topic_bootstrap_cold_feed_reads_sealed_topic_pages :: proc(t: ^testing.T) {
+topic_bootstrap_cold_renders_sections_from_hub_sqlite :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: transport.Knowledge_CLI_Fixture
+	transport.knowledge_cli_fixture_open(&f, t)
+	defer transport.knowledge_cli_fixture_close(&f)
+	owner := domain.User_ID(f.owner)
+	base := f.http.base
+	instance :: "inst_topic_bootstrap"
+	_, saved, err := iface.agent_save(&base.ag_repo, domain.Agent{
+		agent_id="agt_topic_bootstrap", owner_user_id=owner, name="Topic reader", slug="topic-reader",
+		template_id=domain.TEMPLATE_EMPTY_ID, state=.Active,
+	})
+	if !testing.expect(t, saved, err.message) do return
+	_, saved, err = iface.agent_save_instance(&base.ag_repo, domain.Agent_Instance{
+		agent_instance_id=instance, agent_id="agt_topic_bootstrap", owner_user_id=owner,
+		bridge_id=base.bridge_id, runtime_status="running", startup_status="ready",
+	})
+	if !testing.expect(t, saved, err.message) do return
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	for seed in ([]struct{id, key, title, claim, updated, project: string}{
+		{"ktop_profile", "about-the-user", "Profile", "Prefers small reversible releases", "2026-07-21T00:00:00Z", ""},
+		{"ktop_old", "rollback", "Recovery plan", "Use the tungsten fallback", "2026-07-19T00:00:00Z", ""},
+		{"ktop_new", "checklist", "Release checklist", "Verify the metrics first", "2026-07-22T00:00:00Z", ""},
+		{"ktop_hidden", "private-plan", "Other project", "Use the tungsten fallback", "2026-07-23T00:00:00Z", "proj_hidden"},
+	}) {
+		row := recall_topic_fixture(&kr, seed.id, seed.key, seed.title, seed.claim)
+		row.project_id = seed.project
+		row.header, _ = topicvault.seal_header({key=seed.key, title=seed.title, last_updated=seed.updated}, &kr)
+		tag, _ := topicvault.key_tag(seed.key, row.project_id, "", &kr)
+		result := f.http.repo.create_topic(f.http.repo.ctx, owner, row, tag)
+		if !testing.expect(t, result.code == .None, result.message) do return
+	}
+
+	// Only the network is substituted. The router, instance authentication,
+	// scope checks, HTTP codec and SQLite projections are the production ones.
+	topic_bootstrap_http_fixture = &f
+	defer topic_bootstrap_http_fixture = nil
+	load_topics :: proc(index: ^Task_Chain_Search_Index, owner, instance: string) -> bool {
+		key := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+		defer vault.keyring_wipe(&key)
+		return bridge_bootstrap_topic_load_via(index, owner,
+			{agent_instance_id=instance, instance_token=fmt.tprintf("hit_%s", instance)}, &key, topic_bootstrap_http_fetch)
+	}
+	state: Task_Chain_Search_State
+	rendered := bridge_bootstrap_topics(strings.clone("Ordinary memories"), f.owner, "tungsten", {},
+		&state, instance=instance, load_topics=load_topics)
+	defer recall_feed_destroy_plain(rendered)
+	testing.expect(t, strings.contains(rendered, "## About the user\n\n- Prefers small reversible releases"), rendered)
+	testing.expect(t, strings.contains(rendered, "Recovery plan | global | 2026-07-19T00:00:00Z | Use the tungsten fallback"), rendered)
+	older := strings.index(rendered, "- Recovery plan |")
+	newer := strings.index(rendered, "- Release checklist |")
+	testing.expect(t, older >= 0 && newer > older, "an older topic matching only in its section must rank above a newer nonmatch")
+	testing.expect(t, !strings.contains(rendered, "Other project"), rendered)
+}
+
+@(thread_local) topic_bootstrap_http_fixture: ^transport.Knowledge_CLI_Fixture
+
+topic_bootstrap_http_fetch :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
+	f := topic_bootstrap_http_fixture
+	if req.method != .GET || len(req.query) != 1 do return {}, .Invalid_Body
+	headers := [?]contracts.HTTP_Header{
+		{name="Authorization", value=fmt.tprintf("Bearer %s", f.http.base.bridge_token)},
+		{name="X-Heimdall-Instance-Token"},
+	}
+	for header in req.headers do if header.name == headers[1].name do headers[1].value = header.value
+	response := transport.router_dispatch(&f.router, {
+		method=httpc.method_name(req.method), path=fmt.tprintf("/%s", strings.join(req.path, "/", context.temp_allocator)),
+		query=fmt.tprintf("%s=%s", req.query[0].name, req.query[0].value),
+		headers=headers[:], remote_addr="127.0.0.1:4444",
+	})
+	return {status=response.status, body=transmute([]byte)strings.clone(response.body)}, .None
+}
+
+@(test)
+topic_bootstrap_cold_hydrates_pages_and_skips_disappeared_topics :: proc(t: ^testing.T) {
 	state := Task_Chain_Search_State{}
 	fetch :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
-		if req.method != .GET || len(req.path) != 3 || req.path[2] != "knowledge-topics" ||
-		   len(req.query) != 1 || req.query[0].name != "after_id" {
+		if req.method != .GET || len(req.path) != 3 || req.path[2] != "knowledge-topics" || len(req.query) != 1 {
 			return {}, .Invalid_Body
 		}
 		assertion := false
@@ -241,13 +317,28 @@ topic_bootstrap_cold_feed_reads_sealed_topic_pages :: proc(t: ^testing.T) {
 		if !assertion do return {}, .Invalid_Header
 		kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
 		defer vault.keyring_wipe(&kr)
+		profile := recall_topic_fixture(&kr, "ktop_profile", "about-the-user", "Profile", "Writes with a cold vault index")
+		reference := recall_topic_fixture(&kr, "ktop_reference", "reference", "Tungsten reference", "Use the new fix")
+		if req.query[0].name == "topic_id" {
+			row: contracts.Topic_Sealed
+			switch req.query[0].value {
+			case profile.topic_id: row = profile
+			case reference.topic_id: row = reference
+			case "ktop_gone": return {status=404}, .None
+			case: return {}, .Invalid_Body
+			}
+			encoded, err := json.marshal(struct{data: contracts.Topic_Sealed}{row})
+			return {status=200, body=encoded}, .None if err == nil else .Invalid_Body
+		}
+		if req.query[0].name != "after_id" do return {}, .Invalid_Body
+		profile.sections, reference.sections = nil, nil
 		page: contracts.Topic_Page
 		switch req.query[0].value {
 		case "":
-			page.topics = []contracts.Topic_Sealed{recall_topic_fixture(&kr, "ktop_profile", "about-the-user", "Profile", "Writes with a cold vault index")}
-			page.next_id = "ktop_profile"
-		case "ktop_profile":
-			page.topics = []contracts.Topic_Sealed{recall_topic_fixture(&kr, "ktop_reference", "reference", "Tungsten reference", "Use the new fix")}
+			page.topics = []contracts.Topic_Sealed{{topic_id="ktop_gone"}, profile}
+			page.next_id = profile.topic_id
+		case profile.topic_id:
+			page.topics = []contracts.Topic_Sealed{reference}
 		case: return {}, .Invalid_Body
 		}
 		encoded, err := json.marshal(struct{data: contracts.Topic_Page}{page})
@@ -262,7 +353,7 @@ topic_bootstrap_cold_feed_reads_sealed_topic_pages :: proc(t: ^testing.T) {
 	rendered := bridge_bootstrap_topics(strings.clone("Ordinary memories"), "owner", "tungsten", {}, &state, instance="inst_cold", load_topics=load_scoped)
 	defer delete(rendered)
 	testing.expect(t, strings.contains(rendered, "About the user") && strings.contains(rendered, "cold vault index") &&
-		strings.contains(rendered, "Tungsten reference"), rendered)
+		strings.contains(rendered, "Tungsten reference") && !strings.contains(rendered, "ktop_gone"), rendered)
 	testing.expect(t, state.index.db == nil, "cold bootstrap must not replace the shared feed")
 	state.vault_locked = true
 	locked := bridge_bootstrap_topics(strings.clone("Ordinary memories"), "owner", "tungsten", {}, &state, instance="inst_cold", load_topics=load_scoped)
@@ -296,7 +387,7 @@ topic_bootstrap_standalone_recovers_only_a_current_saved_assertion :: proc(t: ^t
 	key := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
 	defer vault.keyring_wipe(&key)
 	fetch :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
-		if req.method != .GET || len(req.path) != 3 || req.path[2] != "knowledge-topics" do return {}, .Invalid_Body
+		if req.method != .GET || len(req.path) != 3 || req.path[2] != "knowledge-topics" || len(req.query) != 1 do return {}, .Invalid_Body
 		match := false
 		for header in req.headers do if header.name == "X-Heimdall-Instance-Token" &&
 		   header.value == "hit_inst_saved~fixture_epoch" { match = true }
@@ -306,6 +397,14 @@ topic_bootstrap_standalone_recovers_only_a_current_saved_assertion :: proc(t: ^t
 		profile := recall_topic_fixture(&kr, "ktop_profile", "about-the-user", "Profile", "Saved preference")
 		topic := recall_topic_fixture(&kr, "ktop_project", "reference", "Scoped runbook", "Scoped answer")
 		topic.project_id, topic.template_id = "proj_saved", "tmpl_saved"
+		if req.query[0].name == "topic_id" {
+			row := profile if req.query[0].value == profile.topic_id else topic
+			if row.topic_id != req.query[0].value do return {}, .Invalid_Body
+			encoded, err := json.marshal(struct{data: contracts.Topic_Sealed}{row})
+			return {status=200, body=encoded}, .None if err == nil else .Invalid_Body
+		}
+		if req.query[0].name != "after_id" || req.query[0].value != "" do return {}, .Invalid_Body
+		profile.sections, topic.sections = nil, nil
 		encoded, err := json.marshal(struct{data: contracts.Topic_Page}{{topics=[]contracts.Topic_Sealed{profile, topic}}})
 		return {status=200, body=encoded}, .None if err == nil else .Invalid_Body
 	}

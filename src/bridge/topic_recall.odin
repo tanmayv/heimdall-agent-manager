@@ -237,7 +237,17 @@ bridge_bootstrap_topic_load_via :: proc(index: ^Task_Chain_Search_Index, owner: 
 		defer delete(reply.body)
 		page: contracts.Topic_Page
 		if !reply.ok || reply.status != 200 || !bridge_topic_decode(reply.body, &page) do return false
-		for row in page.topics {
+		// The list projects headers only. Re-read each ID under the same
+		// scoped assertion and share the deadline across list and detail.
+		for listed in page.topics {
+			if !contracts.topic_id_valid(listed.topic_id) do return false
+			remaining = time.tick_diff(time.tick_now(), deadline)
+			if remaining <= 0 do return false
+			detail := bridge_topics_fetch(rec, fetch, {{"topic_id", listed.topic_id}}, timeout_ms=max(1,int(remaining/time.Millisecond)))
+			defer delete(detail.body)
+			if detail.ok && detail.status == 404 do continue // Removed or no longer visible since listing.
+			row: contracts.Topic_Sealed
+			if !detail.ok || detail.status != 200 || !bridge_topic_decode(detail.body, &row) || row.topic_id != listed.topic_id do return false
 			if !recall_topic_replace(index, {id=row.topic_id, kind="topic", owner_user_id=owner, operation="upsert", topic=row}, kr) do return false
 		}
 		if page.next_id == "" do return true
