@@ -22,17 +22,24 @@ test('app sounds use their own persisted master and retain None independently of
   const reload = () => notifications(undefined, { type: '@@init' });
   let state = reload();
   assert.deepEqual(state.sounds, { enabled: true, voiceCommandEnabled: true, choices: {
-    sent: 'send', received: 'receive', requestAnswer: 'request-answer', actionCard: 'action-card',
+    sent: 'receive', received: 'action-card', requestAnswer: 'request-answer', actionCard: 'send',
   } });
   state = notifications(state, uiSoundChoiceSet({ event: 'sent', choice: 'none' }));
   state = notifications(state, uiSoundChoiceSet({ event: 'requestAnswer', choice: 'receive' }));
   state = notifications(state, voiceCommandSoundEnabledSet(false));
   notifications(state, uiSoundsEnabledSet(false));
   assert.deepEqual(reload().sounds, { enabled: false, voiceCommandEnabled: false, choices: {
-    sent: 'none', received: 'receive', requestAnswer: 'receive', actionCard: 'action-card',
+    sent: 'none', received: 'action-card', requestAnswer: 'receive', actionCard: 'send',
   } });
   assert.equal(reload().enabled, true);
   assert.equal(reload().categories.chat, false);
+});
+
+test('saved defaults still win over new defaults when a notification setting was persisted', () => {
+  const savedChoices = {
+    sent: 'send', received: 'receive', requestAnswer: 'request-answer', actionCard: 'action-card',
+  };
+  assert.deepEqual(loadUiSoundPreferences({ choices: savedChoices }).choices, savedChoices);
 });
 
 test('voice command cues honor both switches, never overlap, and fence capture through their output tail', () => {
@@ -98,7 +105,7 @@ test('one sound per message or card, one per burst, and no delayed catch-up', ()
   let now = 0;
   const heard: string[] = [];
   const player = createUiSoundPlayer(async (sound) => { heard.push(sound); return undefined; }, () => now);
-  const prefs = loadUiSoundPreferences({ choices: { sent: 'none', received: 'action-card' } });
+  const prefs = loadUiSoundPreferences({ choices: { sent: 'none', received: 'send' } });
   player.cue({ event: 'requestAnswer', id: 'question-1' }, prefs);
   player.cue({ event: 'received', id: 'message-1' }, prefs);
   player.cue({ event: 'sent', id: 'sent:1' }, prefs);
@@ -106,7 +113,7 @@ test('one sound per message or card, one per burst, and no delayed catch-up', ()
   player.cue({ event: 'requestAnswer', id: 'question-1' }, prefs);
   player.cue({ event: 'received', id: 'message-1' }, prefs);
   player.cue({ event: 'received', id: 'message-2' }, prefs);
-  assert.deepEqual(heard, ['request-answer', 'action-card']);
+  assert.deepEqual(heard, ['request-answer', 'send']);
 });
 
 test('speech stops an arrival already playing and cancels one still loading', async () => {
@@ -120,7 +127,7 @@ test('speech stops an arrival already playing and cancels one still loading', as
     heard.push(sound);
     return () => { stopped.push(sound); };
   }, () => now);
-  const prefs = loadUiSoundPreferences(undefined);
+  const prefs = loadUiSoundPreferences({ choices: { sent: 'send', received: 'receive', actionCard: 'action-card' } });
   player.cue({ event: 'received', id: 'message-1' }, prefs);
   await Promise.resolve();
   player.setCallSpeaking(true);

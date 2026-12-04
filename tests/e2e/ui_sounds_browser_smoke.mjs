@@ -58,10 +58,15 @@ try {
     const picker = page.getByRole('combobox', { name: 'Message sent sound' });
     const preview = page.getByRole('button', { name: 'Preview sound for message sent' });
     await picker.waitFor();
-    assert.equal(await picker.innerText(), 'Click');
     await page.evaluate(() => window.soundFixtureCue('sent:before-gesture'));
-    const rows = ['Message sent', 'Message received', 'Question or options card', 'Other action card'];
-    for (const [index, name] of rows.entries()) {
+    const rows = [
+      ['Message sent', 'Pop'],
+      ['Message received', 'Chime'],
+      ['Question or options card', 'Alert'],
+      ['Other action card', 'Click'],
+    ];
+    for (const [index, [name, label]] of rows.entries()) {
+      assert.equal(await page.getByRole('combobox', { name: name + ' sound' }).innerText(), label);
       await page.getByRole('button', { name: 'Preview sound for ' + name.toLowerCase() }).click();
       await page.waitForFunction(count => window.soundStarts.length === count, index + 1);
     }
