@@ -174,7 +174,8 @@ FROM task_chains ch;
 UPDATE task_chains SET
   work_project_id=(SELECT project_id FROM work_chain_project p WHERE p.chain_id=task_chains.chain_id),
   work_live_agents=(SELECT active_count FROM work_chain_live_agents a WHERE a.chain_id=task_chains.chain_id),
-  work_pending=coalesce((SELECT pending_tasks>0 FROM chain_work_rollup r WHERE r.chain_id=task_chains.chain_id),0);
+  work_pending=coalesce((SELECT pending_tasks>0 FROM chain_work_rollup r WHERE r.chain_id=task_chains.chain_id),0)
+WHERE chain_id NOT IN (SELECT chain_id FROM owner_legacy_frozen_chains);
 
 CREATE INDEX idx_work_chain_group_cover ON task_chains(owner_user_id,work_project_id,work_pending,work_active_agents,work_open,chain_id);
 CREATE INDEX idx_work_chain_group_project ON task_chains(owner_user_id,work_project_id,updated_at DESC,chain_id DESC);
@@ -182,30 +183,38 @@ CREATE INDEX idx_work_chain_group_pending ON task_chains(owner_user_id,work_pend
 CREATE INDEX idx_work_chain_group_active ON task_chains(owner_user_id,work_active_agents,updated_at DESC,chain_id DESC);
 CREATE INDEX idx_work_chain_group_open ON task_chains(owner_user_id,work_open,updated_at DESC,chain_id DESC);
 
+-- run_migrations substitutes each writable-chain predicate only on fenced
+-- schemas. Filter the target row, since one source write can affect both
+-- writable and frozen chains. Persistent triggers cannot use the TEMP view.
 CREATE TRIGGER wd_group_pending_insert AFTER INSERT ON chain_work_rollup
 WHEN NEW.pending_tasks>0 BEGIN
-  UPDATE task_chains SET work_pending=1 WHERE chain_id=NEW.chain_id AND owner_user_id=NEW.owner_user_id AND work_pending=0;
+  UPDATE task_chains SET work_pending=1 WHERE chain_id=NEW.chain_id AND owner_user_id=NEW.owner_user_id AND work_pending=0
+    AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_pending_update AFTER UPDATE OF pending_tasks ON chain_work_rollup
 WHEN (NEW.pending_tasks>0)<>(OLD.pending_tasks>0) BEGIN
   UPDATE task_chains SET work_pending=(NEW.pending_tasks>0)
-  WHERE chain_id=NEW.chain_id AND owner_user_id=NEW.owner_user_id AND work_pending<>(NEW.pending_tasks>0);
+  WHERE chain_id=NEW.chain_id AND owner_user_id=NEW.owner_user_id AND work_pending<>(NEW.pending_tasks>0)
+    AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_pending_delete AFTER DELETE ON chain_work_rollup
 WHEN OLD.pending_tasks>0 BEGIN
-  UPDATE task_chains SET work_pending=0 WHERE chain_id=OLD.chain_id AND owner_user_id=OLD.owner_user_id AND work_pending=1;
+  UPDATE task_chains SET work_pending=0 WHERE chain_id=OLD.chain_id AND owner_user_id=OLD.owner_user_id AND work_pending=1
+    AND /* writable chain */ 1;
 END;
 
 CREATE TRIGGER wd_group_chain_insert AFTER INSERT ON task_chains BEGIN
   UPDATE task_chains SET work_project_id=p.project_id,work_live_agents=a.active_count
   FROM work_chain_project p JOIN work_chain_live_agents a ON a.chain_id=p.chain_id
   WHERE task_chains.chain_id=NEW.chain_id AND p.chain_id=NEW.chain_id
-    AND (task_chains.work_project_id<>p.project_id OR task_chains.work_live_agents<>a.active_count);
+    AND (task_chains.work_project_id<>p.project_id OR task_chains.work_live_agents<>a.active_count)
+    AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_coordinator AFTER UPDATE OF coordinator_agent_instance_id ON task_chains
 WHEN OLD.coordinator_agent_instance_id<>NEW.coordinator_agent_instance_id BEGIN
   UPDATE task_chains SET work_project_id=p.project_id FROM work_chain_project p
-  WHERE task_chains.chain_id=NEW.chain_id AND p.chain_id=NEW.chain_id AND task_chains.work_project_id<>p.project_id;
+  WHERE task_chains.chain_id=NEW.chain_id AND p.chain_id=NEW.chain_id AND task_chains.work_project_id<>p.project_id
+    AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_conversation_insert AFTER INSERT ON chat_conversations
 WHEN NEW.project_id<>'' BEGIN
@@ -215,7 +224,8 @@ WHEN NEW.project_id<>'' BEGIN
       SELECT NEW.chain_id UNION ALL SELECT chain_id FROM task_chains
       WHERE NEW.agent_instance_id<>'' AND owner_user_id=NEW.owner_user_id AND coordinator_agent_instance_id=NEW.agent_instance_id
     )
-    AND task_chains.work_project_id<>p.project_id;
+    AND task_chains.work_project_id<>p.project_id
+    AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_conversation_delete AFTER DELETE ON chat_conversations
 WHEN OLD.project_id<>'' BEGIN
@@ -225,7 +235,8 @@ WHEN OLD.project_id<>'' BEGIN
       SELECT OLD.chain_id UNION ALL SELECT chain_id FROM task_chains
       WHERE OLD.agent_instance_id<>'' AND owner_user_id=OLD.owner_user_id AND coordinator_agent_instance_id=OLD.agent_instance_id
     )
-    AND task_chains.work_project_id<>p.project_id;
+    AND task_chains.work_project_id<>p.project_id
+    AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_conversation_update AFTER UPDATE OF project_id,agent_instance_id,chain_id ON chat_conversations
 WHEN (NEW.project_id,NEW.agent_instance_id,NEW.chain_id)<>(OLD.project_id,OLD.agent_instance_id,OLD.chain_id) BEGIN
@@ -235,39 +246,42 @@ WHEN (NEW.project_id,NEW.agent_instance_id,NEW.chain_id)<>(OLD.project_id,OLD.ag
       SELECT OLD.chain_id UNION ALL SELECT NEW.chain_id UNION ALL SELECT chain_id FROM task_chains
       WHERE owner_user_id=NEW.owner_user_id AND coordinator_agent_instance_id<>'' AND coordinator_agent_instance_id IN (OLD.agent_instance_id,NEW.agent_instance_id)
     )
-    AND task_chains.work_project_id<>p.project_id;
+    AND task_chains.work_project_id<>p.project_id
+    AND /* writable chain */ 1;
 END;
 
 CREATE TRIGGER wd_group_member_insert AFTER INSERT ON task_chain_members
 WHEN EXISTS(SELECT 1 FROM agent_instances
  WHERE agent_instance_id=NEW.agent_instance_id AND owner_user_id=NEW.owner_user_id AND runtime_status IN ('running','live')) BEGIN
   UPDATE task_chains SET work_live_agents=work_live_agents+1
-  WHERE chain_id=NEW.chain_id AND owner_user_id=NEW.owner_user_id;
+  WHERE chain_id=NEW.chain_id AND owner_user_id=NEW.owner_user_id
+    AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_member_delete AFTER DELETE ON task_chain_members
 WHEN EXISTS(SELECT 1 FROM agent_instances
  WHERE agent_instance_id=OLD.agent_instance_id AND owner_user_id=OLD.owner_user_id AND runtime_status IN ('running','live')) BEGIN
   UPDATE task_chains SET work_live_agents=work_live_agents-1
-  WHERE chain_id=OLD.chain_id AND owner_user_id=OLD.owner_user_id;
+  WHERE chain_id=OLD.chain_id AND owner_user_id=OLD.owner_user_id
+    AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_agent_lifecycle AFTER UPDATE OF runtime_status ON agent_instances
 WHEN (NEW.runtime_status IN ('running','live'))<>(OLD.runtime_status IN ('running','live')) BEGIN
   UPDATE task_chains SET work_live_agents=work_live_agents+(CASE WHEN NEW.runtime_status IN ('running','live') THEN 1 ELSE -1 END)
   WHERE owner_user_id=NEW.owner_user_id AND chain_id IN (
     SELECT chain_id FROM task_chain_members WHERE owner_user_id=NEW.owner_user_id AND agent_instance_id=NEW.agent_instance_id
-  );
+  ) AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_agent_insert AFTER INSERT ON agent_instances
 WHEN NEW.runtime_status IN ('running','live') BEGIN
   UPDATE task_chains SET work_live_agents=work_live_agents+1
   WHERE owner_user_id=NEW.owner_user_id AND chain_id IN (
     SELECT chain_id FROM task_chain_members WHERE owner_user_id=NEW.owner_user_id AND agent_instance_id=NEW.agent_instance_id
-  );
+  ) AND /* writable chain */ 1;
 END;
 CREATE TRIGGER wd_group_agent_delete AFTER DELETE ON agent_instances
 WHEN OLD.runtime_status IN ('running','live') BEGIN
   UPDATE task_chains SET work_live_agents=work_live_agents-1
   WHERE owner_user_id=OLD.owner_user_id AND chain_id IN (
     SELECT chain_id FROM task_chain_members WHERE owner_user_id=OLD.owner_user_id AND agent_instance_id=OLD.agent_instance_id
-  );
+  ) AND /* writable chain */ 1;
 END;
