@@ -45,7 +45,7 @@ fixture_validate_rejects_bad_fixtures :: proc(t: ^testing.T) {
 @(test)
 score_question_recall_and_reciprocal_rank :: proc(t: ^testing.T) {
 	q := Question{id = "q", category = "c", query = "x", expected = []string{"a", "b"}}
-	// a at rank 2, b at rank 7, duplicates ignored.
+	// a at rank 2, b at rank 8. The duplicate a earns no credit at rank 3.
 	r := score_question(q, []string{"z", "a", "a", "y", "x", "w", "v", "b"})
 	testing.expect(t, near(r.reciprocal_rank, 0.5), "first relevant at rank 2")
 	testing.expect(t, near(r.recall_at_5, 0.5), "only a is in the top 5")
@@ -103,4 +103,13 @@ run_does_not_turn_retriever_errors_into_misses :: proc(t: ^testing.T) {
 	}
 	rep, ok := run(f, failing, nil)
 	testing.expect(t, !ok && rep.count == 0, "failed search should invalidate the report")
+}
+
+@(test)
+score_question_preserves_positions_after_duplicates :: proc(t: ^testing.T) {
+	q := Question{expected = []string{"target"}}
+	r := score_question(q, []string{"a", "a", "b", "c", "d", "target", "target"})
+	testing.expect_value(t, r.recall_at_5, 0.0)
+	testing.expect_value(t, r.recall_at_10, 1.0)
+	testing.expect(t, near(r.reciprocal_rank, 1.0 / 6.0), "first hit is at returned position six")
 }

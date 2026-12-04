@@ -8,8 +8,8 @@
 // Metrics, per question, averaged over questions:
 //   - Recall@k: share of the question's expected ids found in the top k.
 //   - MRR: 1 / rank of the first expected id in the returned top 10.
-// A retriever that returns ids outside the fixture is not penalised beyond the
-// rank they take up; duplicate ids count once, at their first rank.
+// Every result occupies its original rank. Repeated relevant ids earn credit
+// once, at their first occurrence.
 package recall_eval
 
 import "core:encoding/json"
@@ -114,14 +114,12 @@ score_question :: proc(q: Question, ranked: []string) -> Question_Result {
 	r := Question_Result{question_id = q.id, category = q.category}
 	if len(q.expected) == 0 do return r
 	found5, found10 := 0, 0
-	rank := 0
 	for id, i in ranked[:min(len(ranked), 10)] {
-		if slice.contains(ranked[:i], id) do continue
-		rank += 1
-		if !slice.contains(q.expected, id) do continue
+		if !slice.contains(q.expected, id) || slice.contains(ranked[:i], id) do continue
+		rank := i + 1
 		if r.reciprocal_rank == 0 do r.reciprocal_rank = 1.0 / f64(rank)
 		if rank <= 5 do found5 += 1
-		if rank <= 10 do found10 += 1
+		found10 += 1
 	}
 	r.recall_at_5 = f64(found5) / f64(len(q.expected))
 	r.recall_at_10 = f64(found10) / f64(len(q.expected))

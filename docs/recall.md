@@ -3,8 +3,9 @@
 The recall harness measures whether a retriever returns the evidence an agent needs.
 Recall@5 and Recall@10 are the fractions of expected IDs found by those ranks.
 MRR is the reciprocal rank of the first expected ID in the returned top ten,
-or zero for a miss. The metrics are averaged across questions. Within the ten
-returned slots, only the first occurrence of each ID occupies a rank.
+or zero for a miss. The metrics are averaged across questions. Each result
+occupies its original rank, and a relevant ID earns credit only at its first
+occurrence.
 
 ## Baselines
 
