@@ -278,46 +278,20 @@ main :: proc() {
 	check(user_show.status == 200, "user show memory status 200")
 	check(strings.contains(user_show.body, "odin check src/hub"), "user show has body")
 
-	// --- MEM-PATCH-1: PATCH /api/v1/memories/{id} (memory scope edits) ---
-	// Regression guard: before the PATCH route was registered in wiring.odin this
-	// 404'd with "route not found". These assert the route is wired to
-	// patch_memory_handler AND the update semantics/guards behave: owner-only;
-	// key-present = replace that dimension, empty array = applies to all; an
-	// omitted dimension is left unchanged.
-
-	// A second owner-owned agent to use as a replacement scope target.
-	agent_id2 := "agent_memory_test_2"
-	_, agent2_saved, agent2_err := iface.agent_save(&graph.repos.agents, domain.Agent{
-		agent_id = agent_id2,
-		owner_user_id = owner,
-		name = "Memory Test Agent 2",
-		slug = "mem-agent-2",
-		state = .Active,
-		created_at = now,
-		updated_at = now,
-	})
-	check(agent2_saved, agent2_err.message)
-
+	// The PATCH route must preserve legacy scope on content-only edits and
+	// reject attempts to bypass owner-approved migration.
 	// Test 7: route is registered (NOT 404) + an omitted dimension is unchanged.
 	patch_title := request(&graph, "PATCH", fmt.tprintf("/api/v1/memories/%s", mem1.memory_id), "{\"title\":\"Build Command v2\"}", user_headers[:])
 	check(patch_title.status == 200, fmt.tprintf("PATCH memory (route registered?) expected 200, got %d: %s", patch_title.status, patch_title.body))
 	check(strings.contains(patch_title.body, "\"title\":\"Build Command v2\""), "PATCH updated the title")
 	check(strings.contains(patch_title.body, "\"agent_ids\":[\"agent_memory_test\"]"), "omitted agent_ids dimension left unchanged")
 
-	// Test 8: scope replace — agent_ids set to exactly the new agent.
-	patch_replace := request(&graph, "PATCH", fmt.tprintf("/api/v1/memories/%s", mem1.memory_id), strings.concatenate({"{\"agent_ids\":[\"", agent_id2, "\"]}"}), user_headers[:])
-	check(patch_replace.status == 200, patch_replace.body)
-	check(strings.contains(patch_replace.body, strings.concatenate({"\"agent_ids\":[\"", agent_id2, "\"]"})), "agent scope replaced with the new agent")
-
-	// Test 9: empty array clears the dimension (applies to all).
-	patch_clear := request(&graph, "PATCH", fmt.tprintf("/api/v1/memories/%s", mem1.memory_id), "{\"agent_ids\":[]}", user_headers[:])
-	check(patch_clear.status == 200, patch_clear.body)
-	check(strings.contains(patch_clear.body, "\"agent_ids\":[]"), "empty agent_ids array clears the agent scope")
-
-	// Test 10: a foreign/unknown referenced agent id is rejected (not saved).
-	patch_foreign := request(&graph, "PATCH", fmt.tprintf("/api/v1/memories/%s", mem1.memory_id), "{\"agent_ids\":[\"nonexistent_agent_zzz\"]}", user_headers[:])
-	check(patch_foreign.status != 200, fmt.tprintf("PATCH with unknown agent id must be rejected, got %d", patch_foreign.status))
-	check(strings.contains(patch_foreign.body, "agent not found"), "unknown agent id rejected with a clear error")
+	patch_legacy := request(&graph, "PATCH", fmt.tprintf("/api/v1/memories/%s", mem1.memory_id), `{"agent_ids":[]}`, user_headers[:])
+	check(patch_legacy.status == 400, "old agent targeting cannot be written")
+	patch_scope := request(&graph, "PATCH", fmt.tprintf("/api/v1/memories/%s", mem1.memory_id), `{"scope":"global"}`, user_headers[:])
+	check(patch_scope.status == 409, "legacy audience requires a migration card")
+	patch_foreign := request(&graph, "POST", "/api/v1/memories", `{"body":"fixture","project_id":"proj_nonexistent"}`, user_headers[:])
+	check(patch_foreign.status == 404 && strings.contains(patch_foreign.body, "project not found"), "unknown project id rejected")
 
 	// Test 11: a non-owner cannot patch someone else's memory. Ownership guards
 	// return Not_Found (404, anti-enumeration — see ownership.require_owner), the

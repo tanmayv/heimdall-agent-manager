@@ -61,7 +61,7 @@ mcp_resource_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers
 	patch["expected_revision"]=prow["revision"];patch["request_id"]=json.String("resource_foreign_path");patch["bridge_paths"]=json.Array{json.Object{"bridge_id"=json.String("brg_placement_foreign"),"path"=json.String("/no")}}
 	testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"projects.update",patch).body,"not_found"))
 	unchanged:=mcp_resource_first(t,h,headers,"projects.get",json.Object{"project_id"=pid});testing.expect(t,unchanged!=nil && unchanged["revision"].(json.String)==prow["revision"].(json.String))
-	mcreate:=json.Object{"request_id"=json.String("resource_memory"),"title"=json.String("Private memory"),"body"=json.String("Private body"),"description"=json.String("Private summary"),"evidence"=json.String("Private evidence"),"type"=json.String("fact"),"agent_ids"=json.Array{json.String("agt_placement")},"project_ids"=json.Array{pid},"bridge_ids"=json.Array{json.String("brg_placement_a")},"template_ids"=json.Array{json.String(domain.TEMPLATE_EMPTY_ID)}}
+	mcreate:=json.Object{"request_id"=json.String("resource_memory"),"title"=json.String("Private memory"),"body"=json.String("Private body"),"description"=json.String("Private summary"),"evidence"=json.String("Private evidence"),"type"=json.String("fact"),"project_id"=pid,"template_id"=json.String(domain.TEMPLATE_EMPTY_ID)}
 	memory:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"memories.create",mcreate));if memory==nil do return
 	mid:=memory["resource_id"].(json.String);testing.expect(t,memory["state"].(json.String)=="pending" && probe.notices==1 && !probe.inside_transaction)
 	m,_,_:=iface.content_get_memory(&g.repos.content,string(mid));testing.expect(t,m.status=="pending" && strings.has_prefix(m.body,"vault:v2:") && strings.has_prefix(m.evidence,"vault:v2:") && len(m.project_ids)==1 && m.expires_at!="")
@@ -70,13 +70,13 @@ mcp_resource_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers
 	// approved row preserves its status under explicit memory-write consent.
 	_,approved,_:=content.approve_memory(&g.content,mcp.control_auth(view.owner),string(mid));testing.expect(t,approved)
 	mrow=mcp_resource_first(t,h,headers,"memories.get",json.Object{"memory_id"=mid});if mrow==nil do return
-	medit:=json.Object{"memory_id"=mid,"request_id"=json.String("resource_memory_patch"),"expected_revision"=mrow["revision"],"body"=json.String("Edited private body"),"description"=json.String(""),"agent_ids"=json.Array{}}
+	medit:=json.Object{"memory_id"=mid,"request_id"=json.String("resource_memory_patch"),"expected_revision"=mrow["revision"],"body"=json.String("Edited private body"),"description"=json.String("")}
 	if mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"memories.update",medit))==nil do return
 	mrow=mcp_resource_first(t,h,headers,"memories.get",json.Object{"memory_id"=mid});if mrow==nil do return;testing.expect(t,mrow["status"].(json.String)=="active" && mrow["body"].(json.String)=="Edited private body" && mrow["description"].(json.String)=="")
 	medit["request_id"]=json.String("resource_memory_stale");testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.update",medit).body,"revision_conflict"))
 	_,_,_=iface.content_save_memory(&g.repos.content,{memory_id="mem_resource_system",owner_user_id="system",type=.Fact,status="active",title="System memory",body="Public builtin",created_at=mcp_task_test_now(nil),updated_at=mcp_task_test_now(nil)})
 	// A replacement target survives device sealing and receipt staging as an ID.
-	replacement:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"memories.create",json.Object{"request_id"=json.String("resource_memory_replacement"),"body"=json.String("Replacement test body"),"supersedes"=mid}))
+	replacement:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"memories.create",json.Object{"request_id"=json.String("resource_memory_replacement"),"body"=json.String("Replacement test body"),"supersedes"=mid,"project_id"=pid}))
 	if replacement==nil do return
 	replacement_id:=string(replacement["resource_id"].(json.String))
 	proposed,_,_:=iface.content_get_memory(&g.repos.content,replacement_id)

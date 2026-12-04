@@ -1,8 +1,12 @@
 package card
 
 import "core:fmt"
+import "core:encoding/json"
 import "core:testing"
+import "core:strings"
 import "core:time"
+import contracts "odin_test:contracts"
+import iface "odin_test:hub/repository/iface"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import sqlite "odin_test:hub/repository/sqlite"
@@ -62,8 +66,7 @@ test_memory_proposal_card_lifecycle :: proc(t: ^testing.T) {
 		testing.expect_value(t, it.ctx.agent_name, "soloist #21")
 		testing.expect_value(t, it.ctx.chain_title, "vault:v2:chain-title")
 		testing.expect(t, it.ctx.has_scope, "memory items carry a named scope")
-		testing.expect_value(t, len(it.ctx.scope_agents), 1)
-		if len(it.ctx.scope_agents) == 1 do testing.expect_value(t, it.ctx.scope_agents[0], "codex-reviewer")
+		testing.expect(t, it.ctx.legacy_scope)
 		testing.expect_value(t, len(it.ctx.scope_projects), 0) // [] = all projects
 		testing.expect_value(t, len(it.ctx.scope_templates), 1)
 		if len(it.ctx.scope_templates) == 1 do testing.expect_value(t, it.ctx.scope_templates[0], "reviewer") // built-in, named in code
@@ -129,6 +132,53 @@ test_memory_proposal_expiry_and_reconcile :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(ra.items), 1)
 	if len(ra.items) == 1 {
 		testing.expect_value(t, ra.items[0].ctx.agent_name, "")
-		testing.expect_value(t, len(ra.items[0].ctx.scope_agents), 0)
+		testing.expect(t, !ra.items[0].ctx.legacy_scope)
 	}
+}
+
+@(test)
+test_legacy_memory_scope_card_needs_owner_approval_and_keeps_sealed_text :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_memory_scope")
+	defer ph_close(&h)
+	pm_seed_memory_fixtures(t, &h)
+	legacy := pm_propose(t, &h, "vault:v2:scope-fixture", templates = []string{"tmpl_reviewer"})
+	// Seed the retired bridge dimension directly, as a pre-existing row.
+	seed_bridge := fmt.aprintf(`UPDATE memories SET bridge_ids = '["brg_legacy"]' WHERE memory_id = '%s'`, legacy.memory_id)
+	defer delete(seed_bridge)
+	if !testing.expect(t, sqlite.exec(&h.conn, seed_bridge)) do return
+	auth := ph_auth()
+	ops, encode_err := json.marshal([]struct {op, label, memory_id, scope, template_id, expected_updated_at: string}{
+		{"memory.rescope", "Apply globally to reviewer role", legacy.memory_id, "global", "tmpl_reviewer", legacy.updated_at},
+	}, allocator=context.temp_allocator)
+	if !testing.expect(t, encode_err == nil) do return
+	card, saved, err := create_card(&h.svc, auth, {
+		title="Migrate memory scope", scope=domain.CARD_SCOPE_MEMORY, provider="memory_scope_migration",
+		operations_json=string(ops),
+	})
+	if !testing.expectf(t, saved, "%s: %s", err.message, string(ops)) do return
+	current, _, _ := iface.content_get_memory(h.content_svc.content, legacy.memory_id)
+	testing.expect(t, len(current.agent_ids) == 1 && current.agent_ids[0] == "agt_rev" && len(current.bridge_ids) == 1)
+	_, bypassed, denied := accept_card(&h.svc, contracts.Auth_Context{kind=.Instance_Token, user_id=string(PH_OWNER), agent_instance_id="inst_prop"}, card.card_id)
+	testing.expect(t, !bypassed && denied.code == .Forbidden)
+	_, crossed, _ := accept_card(&h.svc, contracts.Auth_Context{kind=.Session, user_id="another-owner"}, card.card_id)
+	testing.expect(t, !crossed)
+	_, approved, approval_err := accept_card(&h.svc, auth, card.card_id)
+	if !testing.expectf(t, approved, "%s", approval_err.message) do return
+	current, _, _ = iface.content_get_memory(h.content_svc.content, legacy.memory_id)
+	testing.expect(t, len(current.agent_ids) == 0 && len(current.bridge_ids) == 0 && len(current.project_ids) == 0)
+	testing.expect(t, len(current.template_ids) == 1 && current.template_ids[0] == "tmpl_reviewer")
+	testing.expect(t, current.title == legacy.title && current.body == legacy.body && current.status == "pending")
+}
+
+@(test)
+test_memory_create_card_requires_project_or_global :: proc(t: ^testing.T) {
+	unknown :: `[{"op":"memory.create","label":"Create memory","title":"fixture","body":"fixture"}]`
+	_, missing_message := validate_card_operations(unknown)
+	testing.expect(t, strings.contains(missing_message, "No current project"))
+	ok, _ := validate_card_operations(unknown, "proj_current")
+	testing.expect(t, ok)
+	global :: `[{"op":"memory.create","label":"Create global memory","title":"fixture","body":"fixture","scope":"global"}]`
+	ok, _ = validate_card_operations(global)
+	testing.expect(t, ok)
 }

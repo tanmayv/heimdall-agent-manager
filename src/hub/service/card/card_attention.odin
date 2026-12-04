@@ -60,9 +60,8 @@ Attention_Item_Context :: struct {
 	// vault ciphertext). An empty list means "all" for that dimension; an id
 	// that no longer resolves gets a neutral fallback name.
 	has_scope:      bool,
-	scope_agents:   []string,
+	legacy_scope:   bool,
 	scope_projects: []string,
-	scope_bridges:  []string,
 	scope_templates: []string,
 }
 
@@ -515,24 +514,20 @@ attention_json_list :: proc(raw: string, key: string) -> []string {
 }
 
 // attention_attach_scope_names names every memory item's scope (who/what it
-// applies to) with one batched lookup per dimension.
+// applies to) with batched lookups for project and role.
 attention_attach_scope_names :: proc(s: ^Card_Service, owner: domain.User_ID, items: []Attention_Item) {
-	agents := make([dynamic]string, context.temp_allocator)
 	projects := make([dynamic]string, context.temp_allocator)
-	bridges := make([dynamic]string, context.temp_allocator)
 	templates := make([dynamic]string, context.temp_allocator)
 	any_memory := false
 	for item in items {
 		if item.card.kind != domain.CARD_KIND_MEMORY do continue
 		any_memory = true
 		d := item.card.details_json
-		append(&agents, ..attention_json_list(d, "agent_ids"))
 		append(&projects, ..attention_json_list(d, "project_ids"))
-		append(&bridges, ..attention_json_list(d, "bridge_ids"))
 		append(&templates, ..attention_json_list(d, "template_ids"))
 	}
 	if !any_memory do return
-	names, err := iface.attention_resolve_scope_names(s.attention_repo, owner, agents[:], projects[:], bridges[:], templates[:])
+	names, err := iface.attention_resolve_scope_names(s.attention_repo, owner, nil, projects[:], nil, templates[:])
 	defer {
 		delete(names.agents); delete(names.projects); delete(names.bridges); delete(names.templates)
 	}
@@ -554,9 +549,12 @@ attention_attach_scope_names :: proc(s: ^Card_Service, owner: domain.User_ID, it
 		if item.card.kind != domain.CARD_KIND_MEMORY do continue
 		d := item.card.details_json
 		item.ctx.has_scope = true
-		item.ctx.scope_agents = name_all(attention_json_list(d, "agent_ids"), names.agents, "an unknown agent")
-		item.ctx.scope_projects = name_all(attention_json_list(d, "project_ids"), names.projects, "an unknown project")
-		item.ctx.scope_bridges = name_all(attention_json_list(d, "bridge_ids"), names.bridges, "an unknown machine")
-		item.ctx.scope_templates = name_all(attention_json_list(d, "template_ids"), names.templates, "an unknown template", true)
+		projects := attention_json_list(d, "project_ids")
+		templates := attention_json_list(d, "template_ids")
+		item.ctx.legacy_scope = strings.contains(d, `"legacy_scope":true`) ||
+			len(attention_json_list(d, "agent_ids")) > 0 || len(attention_json_list(d, "bridge_ids")) > 0 ||
+			len(projects) > 1 || len(templates) > 1
+		item.ctx.scope_projects = name_all(projects, names.projects, "an unknown project")
+		item.ctx.scope_templates = name_all(templates, names.templates, "an unknown template", true)
 	}
 }

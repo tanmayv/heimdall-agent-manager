@@ -10,6 +10,7 @@ import "core:sync"
 import contracts "odin_test:contracts"
 import events "odin_test:hub/service/events"
 import dbt "odin_test:hub/platform/dbtelemetry"
+import content "odin_test:hub/service/content"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
@@ -606,14 +607,12 @@ build_memory_card :: proc(s: ^Card_Service, m: domain.Memory) -> domain.Card {
 	contracts.write_json_string(&details, m.supersedes)
 	strings.write_string(&details, `","proposer_name":"`)
 	contracts.write_json_string(&details, attention_instance_name(s, m.proposed_by_instance_id))
-	strings.write_string(&details, `","agent_ids":`)
-	write_json_string_list(&details, m.agent_ids)
+	strings.write_string(&details, `","legacy_scope":`)
+	strings.write_string(&details, "true" if content.memory_scope_is_legacy(m) else "false")
 	strings.write_string(&details, `,"project_ids":`)
 	project_ids := make([]string, len(m.project_ids), context.temp_allocator)
 	for p, i in m.project_ids do project_ids[i] = string(p)
 	write_json_string_list(&details, project_ids)
-	strings.write_string(&details, `,"bridge_ids":`)
-	write_json_string_list(&details, m.bridge_ids)
 	strings.write_string(&details, `,"template_ids":`)
 	write_json_string_list(&details, m.template_ids)
 	strings.write_byte(&details, '}')

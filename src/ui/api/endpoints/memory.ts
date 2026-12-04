@@ -1,29 +1,18 @@
 import { apiErrorText, cookieJsonFetch, cookieJsonFetchEnvelope, cookieMutation } from "../cookieFetch";
 import { heimdallApi } from "../heimdallApi";
 import { normalizeMemory } from "../memoryCatalog";
-import { encryptVaultText, decryptVaultText, isVaultArmored, getActiveVaultKey } from "../../utils/vaultContent";
+import { decryptVaultText, isVaultArmored, getActiveVaultKey } from "../../utils/vaultContent";
+import { parseVaultEnvelope } from "../../utils/vaultCrypto";
 import { encryptMemoryFields, decryptMemoryRecord } from "../../utils/vaultMemories";
 export { type Memory, isMemoryExpired } from "../../components/memory/memoryModel";
 
-// Memory targeting is a LIST per dimension (T1 contract): agent_ids/project_ids/
-// bridge_ids/template_ids as JSON string arrays where empty = applies to all.
-// The TS API exposes these as camelCase string[] (agentIds/projectIds/
-// bridgeIds/templateIds) and sends the snake_case arrays on the wire. The old
-// scalar/target_* single-value fields are gone (no back-compat).
-export type MemoryTargeting = {
-  agentIds?: string[];
-  projectIds?: string[];
-  bridgeIds?: string[];
-  templateIds?: string[];
+// New and edited audiences use a singleton project and optional role.
+export type MemoryScopeInput = {
+  scope?: "project" | "global";
+  projectId?: string;
+  templateId?: string;
 };
 
-// List FILTERS are one id per dimension, deliberately — and deliberately NOT
-// `MemoryTargeting`. The hub's `memory_filter_query` (content_handlers.odin:690-698)
-// splits a dimension's value on the first comma and uses ONLY that token, so a
-// multi-value filter is silently truncated: sending three ids filters by one. A
-// single id per dimension is the honest match to the endpoint. (Writes are a
-// different matter — POST/PATCH really do take lists, so `MemoryTargeting` stays
-// on the mutation inputs.)
 export type MemoryListFilter = {
   status?: string;
   type?: string;
@@ -156,7 +145,7 @@ export type CreateMemoryInput = {
   status?: string;
   proposalAction?: string;
   memoryId?: string;
-} & MemoryTargeting;
+} & MemoryScopeInput;
 
 export type UpdateMemoryInput = {
   memoryId: string;
@@ -166,7 +155,7 @@ export type UpdateMemoryInput = {
   evidence?: string;
   type?: string;
   expectedVersion?: number;
-} & MemoryTargeting;
+} & MemoryScopeInput;
 
 export type ApproveMemoryInput = {
   memoryId?: string;
@@ -178,19 +167,37 @@ export type ApproveMemoryInput = {
   body?: string;
   evidence?: string;
   type?: string;
-} & MemoryTargeting;
+} & MemoryScopeInput;
 
-// buildTargetingBody maps the camelCase targeting lists to the wire field names,
-// emitting an array (possibly empty) only for dimensions the caller provided.
-// Empty/blank ids are dropped. Omitting a dimension lets the hub default apply.
-function buildTargetingBody(input: MemoryTargeting): Record<string, string[]> {
-  const clean = (ids?: string[]) => (ids || []).map((id) => String(id || "").trim()).filter(Boolean);
-  const out: Record<string, string[]> = {};
-  if (input.agentIds !== undefined) out.agent_ids = clean(input.agentIds);
-  if (input.projectIds !== undefined) out.project_ids = clean(input.projectIds);
-  if (input.bridgeIds !== undefined) out.bridge_ids = clean(input.bridgeIds);
-  if (input.templateIds !== undefined) out.template_ids = clean(input.templateIds);
-  return out;
+function buildScopeBody({ scope, projectId, templateId }: MemoryScopeInput) {
+  return { scope, project_id: projectId, template_id: templateId };
+}
+
+// The low-level transformer also serves legacy readers and may leave fields
+// untouched. Writes refuse before fetch when there is any new text to seal.
+async function sealMemoryWrite<T extends Pick<CreateMemoryInput, "title" | "description" | "body" | "evidence">>(
+  payload: T, unlocked: boolean,
+): Promise<T> {
+  let needsKey = false;
+  for (const value of [payload.title, payload.description, payload.body, payload.evidence]) {
+    if (!value) continue;
+    if (!isVaultArmored(value)) {
+      needsKey = true;
+      continue;
+    }
+    // A prefix is not proof of ciphertext. Only a single canonical envelope
+    // may bypass sealing, including while the vault is locked.
+    try {
+      if (value !== value.trim()) throw new Error();
+      parseVaultEnvelope(value).payload.fill(0);
+    } catch {
+      throw new Error("Memory text contains malformed or mixed vault ciphertext.");
+    }
+  }
+  if (!needsKey) return payload;
+  const key = unlocked ? getActiveVaultKey() : null;
+  if (!key) throw new Error("Unlock the vault to save memory text.");
+  return encryptMemoryFields(payload, key);
 }
 
 // memoryErrorText is the shared `apiErrorText` under the name memory's callers
@@ -284,38 +291,10 @@ export const memoryApi = heimdallApi.injectEndpoints({
     createMemory: build.mutation<any, CreateMemoryInput>({
       queryFn: async (payload, api) => {
         try {
-          const state: any = api.getState();
-          const isUnlocked = Boolean(state?.vault?.isUnlocked);
-          const activeKey = getActiveVaultKey();
-
-          let title = payload.title;
-          let description = payload.description;
-          let body = payload.body;
-          let evidence = payload.evidence;
-
-          if (isUnlocked && activeKey) {
-            if (title && !isVaultArmored(title)) {
-              title = await encryptVaultText(title, activeKey);
-            }
-            if (description && !isVaultArmored(description)) {
-              description = await encryptVaultText(description, activeKey);
-            }
-            if (body && !isVaultArmored(body)) {
-              body = await encryptVaultText(body, activeKey);
-            }
-            if (evidence && !isVaultArmored(evidence)) {
-              evidence = await encryptVaultText(evidence, activeKey);
-            }
-          }
-
-          const { agentIds, projectIds, bridgeIds, templateIds, ...rest } = payload;
+          const { scope, projectId, templateId, ...rest } = payload;
+          const sealed = await sealMemoryWrite(rest, Boolean((api.getState() as any)?.vault?.isUnlocked));
           const data = await cookieMutation("/memories", "POST", {
-            ...rest,
-            ...(title !== undefined ? { title } : {}),
-            ...(description !== undefined ? { description } : {}),
-            ...(body !== undefined ? { body } : {}),
-            ...(evidence !== undefined ? { evidence } : {}),
-            ...buildTargetingBody({ agentIds, projectIds, bridgeIds, templateIds }),
+            ...sealed, ...buildScopeBody({ scope, projectId, templateId }),
           });
           return { data };
         } catch (error: any) {
@@ -327,38 +306,10 @@ export const memoryApi = heimdallApi.injectEndpoints({
     proposeMemory: build.mutation<any, CreateMemoryInput>({
       queryFn: async (payload, api) => {
         try {
-          const state: any = api.getState();
-          const isUnlocked = Boolean(state?.vault?.isUnlocked);
-          const activeKey = getActiveVaultKey();
-
-          let title = payload.title;
-          let description = payload.description;
-          let body = payload.body;
-          let evidence = payload.evidence;
-
-          if (isUnlocked && activeKey) {
-            if (title && !isVaultArmored(title)) {
-              title = await encryptVaultText(title, activeKey);
-            }
-            if (description && !isVaultArmored(description)) {
-              description = await encryptVaultText(description, activeKey);
-            }
-            if (body && !isVaultArmored(body)) {
-              body = await encryptVaultText(body, activeKey);
-            }
-            if (evidence && !isVaultArmored(evidence)) {
-              evidence = await encryptVaultText(evidence, activeKey);
-            }
-          }
-
-          const { agentIds, projectIds, bridgeIds, templateIds, ...rest } = payload;
+          const { scope, projectId, templateId, ...rest } = payload;
+          const sealed = await sealMemoryWrite(rest, Boolean((api.getState() as any)?.vault?.isUnlocked));
           const data = await cookieMutation("/memories", "POST", {
-            ...rest,
-            ...(title !== undefined ? { title } : {}),
-            ...(description !== undefined ? { description } : {}),
-            ...(body !== undefined ? { body } : {}),
-            ...(evidence !== undefined ? { evidence } : {}),
-            ...buildTargetingBody({ agentIds, projectIds, bridgeIds, templateIds }),
+            ...sealed, ...buildScopeBody({ scope, projectId, templateId }),
           });
           return { data };
         } catch (error: any) {
@@ -370,38 +321,11 @@ export const memoryApi = heimdallApi.injectEndpoints({
     updateMemory: build.mutation<any, UpdateMemoryInput>({
       queryFn: async ({ memoryId, ...payload }, api) => {
         try {
-          const state: any = api.getState();
-          const isUnlocked = Boolean(state?.vault?.isUnlocked);
-          const activeKey = getActiveVaultKey();
-
-          const { agentIds, projectIds, bridgeIds, templateIds, ...rest } = payload;
-          const body: Record<string, any> = { ...rest };
-          if (payload.title !== undefined) {
-            body.title =
-              isUnlocked && activeKey && payload.title && !isVaultArmored(payload.title)
-                ? await encryptVaultText(payload.title, activeKey)
-                : payload.title;
-          }
-          if (payload.description !== undefined) {
-            body.description =
-              isUnlocked && activeKey && payload.description && !isVaultArmored(payload.description)
-                ? await encryptVaultText(payload.description, activeKey)
-                : payload.description;
-          }
-          if (payload.body !== undefined) {
-            body.body =
-              isUnlocked && activeKey && payload.body && !isVaultArmored(payload.body)
-                ? await encryptVaultText(payload.body, activeKey)
-                : payload.body;
-          }
-          if (payload.evidence !== undefined) {
-            body.evidence =
-              isUnlocked && activeKey && payload.evidence && !isVaultArmored(payload.evidence)
-                ? await encryptVaultText(payload.evidence, activeKey)
-                : payload.evidence;
-          }
-
-          const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}`, "PATCH", { ...body, ...buildTargetingBody({ agentIds, projectIds, bridgeIds, templateIds }) });
+          const { scope, projectId, templateId, ...rest } = payload;
+          const sealed = await sealMemoryWrite(rest, Boolean((api.getState() as any)?.vault?.isUnlocked));
+          const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}`, "PATCH", {
+            ...sealed, ...buildScopeBody({ scope, projectId, templateId }),
+          });
           return { data };
         } catch (error: any) {
           return { error: { status: "CUSTOM_ERROR", error: String(error?.message || error) } as any };
@@ -420,39 +344,11 @@ export const memoryApi = heimdallApi.injectEndpoints({
             const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}/reject`, "POST", { reason: arg.reason });
             return { data };
           }
-          const state: any = api.getState();
-          const isUnlocked = Boolean(state?.vault?.isUnlocked);
-          const activeKey = getActiveVaultKey();
-
-          const { memoryId: _m, proposalId: _p, decision: _d, agentIds, projectIds, bridgeIds, templateIds, ...edits } = arg;
-          const body: Record<string, any> = { ...edits };
-          if (edits.title !== undefined) {
-            body.title =
-              isUnlocked && activeKey && edits.title && !isVaultArmored(edits.title)
-                ? await encryptVaultText(edits.title, activeKey)
-                : edits.title;
-          }
-          if (edits.description !== undefined) {
-            body.description =
-              isUnlocked && activeKey && edits.description && !isVaultArmored(edits.description)
-                ? await encryptVaultText(edits.description, activeKey)
-                : edits.description;
-          }
-          if (edits.body !== undefined) {
-            body.body =
-              isUnlocked && activeKey && edits.body && !isVaultArmored(edits.body)
-                ? await encryptVaultText(edits.body, activeKey)
-                : edits.body;
-          }
-          if (edits.evidence !== undefined) {
-            body.evidence =
-              isUnlocked && activeKey && edits.evidence && !isVaultArmored(edits.evidence)
-                ? await encryptVaultText(edits.evidence, activeKey)
-                : edits.evidence;
-          }
-
-          const postBody = { ...body, ...buildTargetingBody({ agentIds, projectIds, bridgeIds, templateIds }) };
-          const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}/approve`, "POST", postBody);
+          const { memoryId: _m, proposalId: _p, decision: _d, scope, projectId, templateId, ...edits } = arg;
+          const sealed = await sealMemoryWrite(edits, Boolean((api.getState() as any)?.vault?.isUnlocked));
+          const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}/approve`, "POST", {
+            ...sealed, ...buildScopeBody({ scope, projectId, templateId }),
+          });
           return { data };
         } catch (error: any) {
           return { error: { status: "CUSTOM_ERROR", error: String(error?.message || error) } as any };

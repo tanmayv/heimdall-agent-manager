@@ -55,6 +55,8 @@ import { buildRouteHash } from '../../utils/appLocation';
 import {
   VERB_LABEL,
   absoluteTime,
+  hasLegacyMemoryScope,
+  isEditable,
   memoryEditHref,
   memoryStatus,
   memoryTitle,
@@ -277,44 +279,38 @@ function Card({
   );
 }
 
-/** The four scope rows, as a key/value list. Chips, or a muted "All <dimension>". */
+/** Current audience, with legacy dimensions retained only as read-only detail. */
 function ScopeRows({ record, catalog }: { record: any; catalog: ScopeCatalog }) {
   const targeting = targetingFromRecord(record);
-  const allEmpty = SCOPE_DIMS.every((dim) => targeting[dim.key].length === 0);
-
-  if (allEmpty) {
-    // One line, not four "All …" rows: the fact worth stating is that it applies
-    // everywhere, and the way to change that is right next to it.
-    return (
-      <div className="flex flex-wrap items-center gap-2" data-debug-id="memory-view-scope-global">
-        <Text as="span" role="body-sm">
-          <strong>Global:</strong> applies everywhere
-        </Text>
-        <a
-          href={memoryEditHref(String(record.memoryId || ''))}
-          className="rounded-[var(--radius-sm)] text-body-sm text-accent underline focus-visible:shadow-focus focus-visible:outline-none"
-          data-debug-id="memory-view-scope-edit"
-        >
-          Edit scope
-        </a>
-      </div>
-    );
-  }
+  const legacy = hasLegacyMemoryScope(targeting);
+  const dims = legacy ? SCOPE_DIMS : SCOPE_DIMS.filter(({ key }) => key === 'projectIds' || key === 'templateIds');
 
   return (
     <dl className="flex flex-col gap-2">
-      {SCOPE_DIMS.map((dim) => {
+      {legacy && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Text as="span" role="body-sm" tone="muted">
+            {targeting.projectIds.length === 1 ? 'Legacy audience' : 'Legacy audience needs a destination'}
+          </Text>
+          {isEditable(memoryStatus(record)) && (
+            <a href={memoryEditHref(String(record.memoryId || ''))}
+              className="rounded-[var(--radius-sm)] text-body-sm text-accent underline focus-visible:shadow-focus focus-visible:outline-none"
+              data-debug-id="memory-view-scope-migrate">Review migration</a>
+          )}
+        </div>
+      )}
+      {dims.map((dim) => {
         const ids = targeting[dim.key];
         return (
           <div key={dim.key} data-debug-id={`memory-view-linked-${dim.debug}`} className="flex flex-wrap items-center gap-2">
             <dt className="w-24 shrink-0">
-              <Text as="span" role="label" tone="muted">{dim.label}</Text>
+              <Text as="span" role="label" tone="muted">{legacy ? dim.label : dim.key === 'projectIds' ? 'Where' : 'For whom'}</Text>
             </dt>
             <dd className="m-0 flex min-w-0 flex-wrap items-center gap-2">
               {ids.length === 0 ? (
                 // "Applies to everything" is the one thing about a memory a user can
                 // misread destructively, so an empty dimension states itself.
-                <Text as="span" role="body-sm" tone="muted">{dim.allLabel}</Text>
+                <Text as="span" role="body-sm" tone="muted">{legacy ? dim.allLabel : dim.key === 'projectIds' ? 'Global' : 'Any role'}</Text>
               ) : (
                 ids.map((id) => {
                   const name = catalog[dim.key].byId.get(id);

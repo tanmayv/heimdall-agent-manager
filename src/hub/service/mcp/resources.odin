@@ -6,7 +6,7 @@ import "core:crypto"
 import auth "odin_test:hub/service/auth"
 
 // Append-only: persisted write digests bind these field-presence bit positions.
-RESOURCE_KEYS :: [?]string{"memory_id","project_id","issue_id","request_id","expected_revision","title","description","body","evidence","type","expires_at","agent_ids","project_ids","bridge_ids","template_ids","name","slug","repo_url","vcs_kind","default_path","bridge_paths","status","state","scope_type","target_id","chain_id","agent_id","bridge_id","template_id","cursor","limit","include_comments","comment_limit","comment_cursor","artifact_id","content","content_type","task_id","agent_instance_id","include_content","entry","files","supersedes"}
+RESOURCE_KEYS :: [?]string{"memory_id","project_id","issue_id","request_id","expected_revision","title","description","body","evidence","type","expires_at","agent_ids","project_ids","bridge_ids","template_ids","name","slug","repo_url","vcs_kind","default_path","bridge_paths","status","state","scope_type","target_id","chain_id","agent_id","bridge_id","template_id","cursor","limit","include_comments","comment_limit","comment_cursor","artifact_id","content","content_type","task_id","agent_instance_id","include_content","entry","files","supersedes","scope"}
 Resource_Bridge_Path :: struct {bridge_id,path:string}
 Resource_Arguments :: struct {
 	content_type,task_id,agent_instance_id:string,
@@ -17,7 +17,7 @@ Resource_Arguments :: struct {
 	// artifacts.create html-bundle input: entry page + {path:{text|base64,type?}}.
 	entry:string,
 	files:json.Object,
-	supersedes:string,
+	supersedes,memory_scope:string,
 	present:u64,
 	limit,comment_limit:int,
 	include_comments:bool,
@@ -62,6 +62,13 @@ resource_write_digest :: proc(a:Resource_Arguments)->string {
 	if a.supersedes != "" {
 		legacy := a; legacy.supersedes = ""
 		return resource_digest(struct {base, supersedes:string}{resource_write_digest(legacy), a.supersedes})
+	}
+	if a.memory_scope != "" || a.project_id != "" || a.template_id != "" {
+		base := a
+		base.memory_scope = ""
+		base.project_id = ""
+		base.template_id = ""
+		return resource_digest(struct {base, scope, project_id, template_id: string}{resource_write_digest(base), a.memory_scope, a.project_id, a.template_id})
 	}
 	// Keep read/filter additions outside the versioned write digest.
 	text:=struct {title,description,body,evidence,name:string}{resource_text(a.fields,"title"),resource_text(a.fields,"description"),resource_text(a.fields,"body"),resource_text(a.fields,"evidence"),resource_text(a.fields,"name")}

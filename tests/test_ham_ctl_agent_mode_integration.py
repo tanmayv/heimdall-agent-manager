@@ -7,7 +7,9 @@ Builds ham-ctl, stands up a mock JSONL v1 TCP endpoint, and drives the real
 - success response passthrough,
 - clear offline error when the endpoint is unreachable.
 """
+import base64
 import json
+import struct
 import os
 import socket
 import subprocess
@@ -15,6 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("HAM_CTL_BIN", "/tmp/test-ham-ctl" if Path("/tmp/test-ham-ctl").exists() else "/tmp/ham-ctl-rte2e7/bin/ham-ctl"))
@@ -68,8 +71,16 @@ class MockEndpoint:
         self.listener.close()
 
 
+def fixture_vault():
+    # HKR2 with one synthetic epoch. Never use a developer's real keyring.
+    user = b"cli-scope-test"
+    raw = b"HKR2" + struct.pack(">H", len(user)) + user + bytes(range(1, 9))
+    raw += struct.pack(">IHI", 1, 1, 1) + bytes(range(32))
+    return base64.b64encode(raw).decode("ascii")
+
+
 def run_agent(args, env_extra=None):
-    env = dict(os.environ)
+    env = dict(os.environ, HEIMDALL_VAULT_KEYRING=fixture_vault())
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(
@@ -77,6 +88,54 @@ def run_agent(args, env_extra=None):
         capture_output=True, text=True, timeout=15, env=env,
     )
     return proc
+
+
+def verify_operator_memory_wire():
+    received = []
+
+    class Capture(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            received.append((self.path, json.loads(body)))
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data":{"memory_id":"mem_wire"}}')
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Capture) as hub:
+        worker = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.05})
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{hub.server_port}"
+            cmd = [str(BIN), "hub", "--hub-url", url, "--user-token", "fixture-oidc", "memories"]
+            fields = ["--global", "--template", "tmpl_reviewer", "--title", "private title",
+                      "--description", "private description", "--evidence", "private evidence"]
+            env = dict(os.environ, HEIMDALL_VAULT_KEYRING=fixture_vault())
+            for args, stdin in [(["create", "--body", "private argv body"], ""), (["propose", "--stdin"], "private stdin body")]:
+                proc = subprocess.run(cmd + fields + args, input=stdin, text=True, capture_output=True, timeout=15, env=env)
+                require(proc.returncode == 0, f"operator memory write failed: {proc.stdout}")
+            require(len(received) == 2, "both operator writes must reach the mock Hub")
+            for path, payload in received:
+                require(path == "/api/v1/memories", f"unexpected memory write path: {path}")
+                for field in ("title", "description", "body", "evidence"):
+                    require(payload[field].startswith("vault:v2:") and "private " not in payload[field],
+                            f"operator {field} must cross the wire sealed")
+                require(payload.get("scope") == "global" and payload.get("template_id") == "tmpl_reviewer",
+                        "scope metadata must remain clear")
+            for name in ("HEIMDALL_VAULT_KEYRING", "HEIMDALL_BRIDGE_ENDPOINT", "HEIMDALL_AGENT_TOKEN",
+                         "HEIMDALL_AGENT_INSTANCE_ID"):
+                env.pop(name, None)
+            proc = subprocess.run(cmd + fields + ["create", "--body", "locked private body"],
+                                  text=True, capture_output=True, timeout=15, env=env)
+            require(proc.returncode != 0 and "vault keyring unavailable" in proc.stdout,
+                    "operator without a key must get the local vault refusal")
+            require(len(received) == 2, "no operator request may be sent without a key")
+        finally:
+            hub.shutdown()
+            worker.join()
 
 
 def main():
@@ -141,9 +200,17 @@ def main():
     require(req2["method"] == "agent.start_success",
             "start-success subcommand must map to agent.start_success")
 
+    help_text = run_agent(["memory", "--help"]).stdout
+    proposal_help = help_text.split("  propose --type", 1)[-1].split("  create --type", 1)[0]
+    require("--project <id> | --global" in proposal_help and "--template <id>" in proposal_help,
+            "rendered memory proposal help must describe the supported scope")
+    require("--agent-ids" not in proposal_help and "--bridge-ids" not in proposal_help,
+            "legacy targeting belongs only in list help")
+    require("use your current project by default" in help_text and "caller's own agent" not in help_text,
+            "rendered help must explain the project default")
+
     # --- H8: memory propose forwards scope flags into params ----------------
-    # The hub already honors template_id/project_id/bridge_id/agent_id; this
-    # asserts the CLI actually sends them (previously it dropped every scope).
+    # Only the selected project and role cross the proposal wire.
     mock3 = MockEndpoint()
     t3 = threading.Thread(target=mock3.serve_once)
     t3.start()
@@ -151,8 +218,7 @@ def main():
         "--bridge-endpoint", f"tcp:127.0.0.1:{mock3.port}",
         "--agent-token", "hlat_mem", "memory", "propose",
         "--type", "habit", "--title", "Reviewer checklist", "--body", "do X",
-        "--template-id", "tmpl_rev", "--project-id", "proj_1",
-        "--bridge-id", "brg_1", "--agent-id", "agt_9",
+        "--template", "tmpl_rev", "--project", "proj_1",
     ])
     t3.join(timeout=10)
     mock3.close()
@@ -161,15 +227,15 @@ def main():
     require(req3["method"] == "agent.memory.propose",
             "memory propose must map to agent.memory.propose")
     p3 = req3["params"]
-    require(p3.get("type") == "habit" and p3.get("title") == "Reviewer checklist",
-            "type/title must be forwarded")
-    require(p3.get("template_ids") == ["tmpl_rev"], "--template-id must forward template_ids")
-    require(p3.get("project_ids") == ["proj_1"], "--project-id must forward project_ids")
-    require(p3.get("bridge_ids") == ["brg_1"], "--bridge-id must forward bridge_ids")
-    require(p3.get("agent_ids") == ["agt_9"], "--agent-id must forward agent_ids")
+    require(p3.get("type") == "habit" and p3.get("title", "").startswith("vault:v2:"),
+            "type is readable but title must be sealed")
+    require(p3.get("scope") == "project" and p3.get("project_id") == "proj_1",
+            "--project must select one project")
+    require(p3.get("template_id") == "tmpl_rev", "--template must select one role")
+    require(not {"agent_ids", "bridge_ids", "project_ids", "template_ids"}.intersection(p3),
+            "legacy targeting fields must not cross the wire")
 
-    # --- H8: omitting scope flags must NOT emit empty scope keys ------------
-    # (so the hub's defaults apply: agent -> caller's own, others -> global).
+    # No scope flags lets the Hub use the current project.
     mock4 = MockEndpoint()
     t4 = threading.Thread(target=mock4.serve_once)
     t4.start()
@@ -182,6 +248,8 @@ def main():
     mock4.close()
     req4 = json.loads(mock4.captured)
     p4 = req4["params"]
+    require(not {"scope", "project_id", "template_id"}.intersection(p4),
+            "omitted scope must not broaden the audience or opt out of the server default")
     # --- cards create ------------------------------------------------------
     mock5 = MockEndpoint()
     t5 = threading.Thread(target=mock5.serve_once)
@@ -199,8 +267,8 @@ def main():
     req5 = json.loads(mock5.captured)
     require(req5["method"] == "agent.cards.create", "cards create method must match")
     p5 = req5["params"]
-    require(p5.get("title") == "Review PR", "title must match")
-    require(p5.get("rationale") == "Needs audit", "rationale must match")
+    require(p5.get("title", "").startswith("vault:v2:"), "card title must be sealed")
+    require(p5.get("rationale", "").startswith("vault:v2:"), "card rationale must be sealed")
     require(p5.get("operations") == [{"type": "task.create"}], "operations must match")
     require(p5.get("guard") == {"chain_idle": True}, "guard must match")
 
@@ -262,7 +330,8 @@ def main():
     require(req9["method"] == "agent.cards.accept", "cards accept method must match")
     require(req9["params"].get("card_id") == "crd_abc123", "card_id must match")
 
-    print("PASS: ham-ctl agent mode integration")
+    verify_operator_memory_wire()
+    print("PASS: ham-ctl agent mode and sealed operator memory integration")
 
 
 if __name__ == "__main__":

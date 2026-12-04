@@ -4,12 +4,14 @@
 // RUN: node --test tests/ui_memories_vault_test.ts
 
 import { keyringFromHex } from './helpers/vaultTestKeyring.ts';
+import { installFetchCapture, installWindowShim, lockVaultFully, makeVaultStore, unlockVault } from './helpers/vaultEndpointHarness.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
   isVaultArmored,
   encryptVaultText,
+  decryptVaultText,
   VAULT_ARMOR_PREFIX,
 } from '../src/ui/utils/vaultContent.ts';
 import {
@@ -153,4 +155,84 @@ test('encryptMemoryFields handles partial payloads with omitted fields', async (
   const decrypted = await decryptMemoryRecord(encrypted, TEST_KEY_HEX);
   assert.equal(decrypted.title, 'Only updating title');
   assert.equal(decrypted.body, undefined);
+});
+
+test('memory mutations seal all prose or refuse before fetch, but metadata-only changes still work locked', async () => {
+  installWindowShim();
+  const { memoryApi } = await import('../src/ui/api/endpoints/memory.ts');
+  const store = await makeVaultStore();
+  const previousFetch = globalThis.fetch;
+  const capture = installFetchCapture();
+  const text = { title: 'private title', description: 'private description', body: 'private body', evidence: 'private evidence' };
+  const audience = { scope: 'project', projectId: 'proj_test', templateId: 'tmpl_reviewer' } as const;
+  const scoped = { ...text, ...audience };
+  const writes = [
+    () => store.dispatch(memoryApi.endpoints.createMemory.initiate(scoped)),
+    () => store.dispatch(memoryApi.endpoints.proposeMemory.initiate(scoped)),
+    () => store.dispatch(memoryApi.endpoints.updateMemory.initiate({ memoryId: 'mem_test', ...scoped })),
+    () => store.dispatch(memoryApi.endpoints.approveMemory.initiate({ memoryId: 'mem_test', ...scoped })),
+  ];
+  try {
+    await lockVaultFully(store);
+    for (const write of writes) {
+      await assert.rejects(write().unwrap(), (error: any) => error?.error === "Unlock the vault to save memory text.");
+    }
+    assert.equal(capture.requests.length, 0, 'locked plaintext never reaches fetch');
+
+    const key = await unlockVault(store, TEST_KEY_HEX_RAW);
+    for (const write of writes) await write().unwrap();
+    assert.deepEqual(capture.requests.map(({ method }) => method), ['POST', 'POST', 'PATCH', 'POST']);
+    for (const { body } of capture.requests) {
+      for (const field of Object.keys(text) as (keyof typeof text)[]) {
+        assert.ok(isVaultArmored(body[field]), field);
+        assert.equal(await decryptVaultText(body[field], key), text[field]);
+      }
+      assert.equal(body.scope, 'project');
+      assert.equal(body.project_id, 'proj_test');
+      assert.equal(body.template_id, 'tmpl_reviewer');
+    }
+    const sealedBody = capture.requests[0].body.body;
+
+    await lockVaultFully(store);
+    capture.reset();
+    await store.dispatch(memoryApi.endpoints.approveMemory.initiate({ memoryId: 'mem_test' })).unwrap();
+    await store.dispatch(memoryApi.endpoints.updateMemory.initiate({ memoryId: 'mem_test', scope: 'global', title: '' })).unwrap();
+    await store.dispatch(memoryApi.endpoints.updateMemory.initiate({ memoryId: 'mem_test', body: sealedBody })).unwrap();
+    assert.deepEqual(capture.requests.map(({ body }) => body), [{}, { scope: 'global', title: '' }, { body: sealedBody }]);
+  } finally {
+    await lockVaultFully(store);
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('memory writes refuse malformed or mixed armor before fetch, with or without the key', async () => {
+  installWindowShim();
+  const { memoryApi } = await import('../src/ui/api/endpoints/memory.ts');
+  const store = await makeVaultStore();
+  const previousFetch = globalThis.fetch;
+  const capture = installFetchCapture();
+  const refusal = (error: any) => error?.error === 'Memory text contains malformed or mixed vault ciphertext.';
+  const update = (body: string) => store.dispatch(memoryApi.endpoints.updateMemory.initiate({ memoryId: 'mem_test', body })).unwrap();
+  try {
+    const key = await unlockVault(store, TEST_KEY_HEX_RAW);
+    const sealed = await encryptVaultText('known ciphertext fixture', key);
+    const malformed = 'vault:v2:7e57000000000001:e1:YWJj';
+    const mixed = sealed + ' private plaintext suffix';
+    const trailingWhitespace = sealed + '\n';
+    for (const value of [malformed, mixed, trailingWhitespace]) await assert.rejects(update(value), refusal);
+
+    await lockVaultFully(store);
+    for (const value of [malformed, mixed, trailingWhitespace]) {
+      await assert.rejects(store.dispatch(memoryApi.endpoints.createMemory.initiate({ scope: 'global', title: value })).unwrap(), refusal);
+      await assert.rejects(store.dispatch(memoryApi.endpoints.proposeMemory.initiate({ scope: 'global', description: value })).unwrap(), refusal);
+      await assert.rejects(update(value), refusal);
+      await assert.rejects(store.dispatch(memoryApi.endpoints.approveMemory.initiate({ memoryId: 'mem_test', evidence: value })).unwrap(), refusal);
+    }
+    assert.equal(capture.requests.length, 0);
+    await update(sealed);
+    assert.deepEqual(capture.requests.map(({ body }) => body), [{ body: sealed }]);
+  } finally {
+    await lockVaultFully(store);
+    globalThis.fetch = previousFetch;
+  }
 });

@@ -151,7 +151,7 @@ card_assignment_targets :: proc(c: domain.Card) -> []domain.Attention_Assignment
 		switch name {
 		case "task.review", "task.answer", "agent.start":
 			if id := op_arg_string(op, "task_id"); id != "" do append(&targets, domain.Attention_Assignment_Target{kind="task", id=id, review=name == "task.review"})
-		case "memory.approve", "memory.reject", "memory.update", "memory.archive", "memory.delete":
+		case "memory.approve", "memory.reject", "memory.update", "memory.rescope", "memory.archive", "memory.delete":
 			id := op_arg_string(op, "memory_id")
 			if id == "" do id = op_arg_string(op, "id")
 			if id != "" do append(&targets, domain.Attention_Assignment_Target{kind="memory", id=id})

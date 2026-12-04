@@ -56,7 +56,7 @@ mcp_resource_issue_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 }
 mcp_resource_paging_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,view:mcp.Access_View,pid:json.String) {
 	for i in 0..<5 {
-		create:=json.Object{"request_id"=json.String(fmt.tprintf("resource_page_%d",i)),"body"=json.String("Paged private body"),"type"=json.String("episode"),"project_ids"=json.Array{pid}}
+		create:=json.Object{"request_id"=json.String(fmt.tprintf("resource_page_%d",i)),"body"=json.String("Paged private body"),"type"=json.String("episode"),"project_id"=pid}
 		if mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"memories.create",create))==nil do return
 	}
 	a:=json.Object{"status"=json.String("pending"),"type"=json.String("episode"),"project_id"=pid,"limit"=json.Integer(2)};count:=0;previous:="";first_cursor:json.String

@@ -41,13 +41,14 @@ Every operation object MUST carry a top-level `"label"`: a concise, plain-Englis
 {"op": "memory.create", "label": "Create consolidated memory for nix develop build flags",
  "title": "Nix build environment and develop flags",
  "body": "Use nix develop -c odin build ... with collection:odin_test=src.",
- "type": "fact", "evidence": "Verified across task_001 and task_002 comments"}
+ "type": "fact", "scope": "global", "evidence": "Verified across task_001 and task_002 comments"}
 ```
 
 ## Operation catalog
-- `memory.create`: `title`, `body`, `type`, `description`, `evidence`
+- `memory.create`: `title`, `body`, `type`, `description`, `evidence`; defaults to the card project. Without a card project, specify a `project_id` or explicitly set `scope` to `global`. Optional `template_id` selects a role.
 - `memory.delete` / `memory.archive`: `memory_id`
-- `memory.update`: `memory_id`, `title`, `body`, `description`, `evidence`
+- `memory.update`: `memory_id`, `title`, `body`, `description`, `evidence`; optional replacement audience uses `scope`, `project_id` and `template_id`
+- `memory.rescope`: `memory_id`, `expected_updated_at`, `scope` (`project` or `global`), `project_id` for project scope, optional `template_id`. The owner must accept; existing scope stays in force until then.
 - `memory.approve`: `memory_id`
 - `memory.reject`: `memory_id`
 - `task.vote`: `task_id`, `result` (`"lgtm"` / `"ngtm"`), `comment`
@@ -59,7 +60,7 @@ Every operation object MUST carry a top-level `"label"`: a concise, plain-Englis
 Common card types, what to detect and the operations they use:
 - **Memory consolidation:** detect duplicate or fragmented memories covering the same topic. One atomic card, `memory.delete` for each duplicate plus one `memory.create` for the single synthesized, comprehensive memory.
 - **Stale memory archival:** detect outdated instructions, obsolete tool versions or superseded conventions. `memory.delete` or `memory.archive`, with rationale citing newer activity.
-- **Memory re-scoping:** detect memories assigned to inappropriate scopes, for example a repository build rule scoped globally instead of to `project_id`, or an agent-specific habit attached to a project. `memory.update` with corrected scope arrays (`agent_ids`, `project_ids`, `template_ids`, `bridge_ids`).
+- **Memory re-scoping:** propose an explicit project or global destination with an optional role template. Use `memory.rescope` for legacy-targeted memories and leave ambiguous destinations for the owner to choose in Memory settings.
 - **Chain status sync:** detect completed chains where every task is validated and merged but the chain is still `active`; `task_chain.set_status` with `status: "completed"`.
 - **Project metadata:** `project.update` for description, conventions or guidelines, based on accumulated tasks.
 - **Agent identity and prompt optimization:** `agent.prompt` for prompt refinement or durable agent configuration adjustments.

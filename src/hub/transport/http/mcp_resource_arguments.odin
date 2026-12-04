@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:crypto"
 import "core:strings"
 import "core:unicode/utf8"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import mcp "odin_test:hub/service/mcp"
@@ -20,8 +21,8 @@ mcp_resource_allowed :: proc(tool,key:string)->bool {
 	case "artifacts.delete":allowed="|artifact_id|request_id|expected_revision|"
 	case "memories.list":allowed="|status|type|agent_id|project_id|bridge_id|template_id|cursor|limit|"
 	case "memories.get":allowed="|memory_id|"
-	case "memories.create":allowed="|request_id|title|description|body|evidence|type|expires_at|agent_ids|project_ids|bridge_ids|template_ids|supersedes|"
-	case "memories.update":allowed="|memory_id|request_id|expected_revision|title|description|body|evidence|type|expires_at|agent_ids|project_ids|bridge_ids|template_ids|"
+	case "memories.create":allowed="|request_id|title|description|body|evidence|type|expires_at|scope|project_id|template_id|supersedes|"
+	case "memories.update":allowed="|memory_id|request_id|expected_revision|title|description|body|evidence|type|expires_at|scope|project_id|template_id|"
 	case "memories.archive":allowed="|memory_id|request_id|expected_revision|"
 	case "projects.list":allowed="|state|cursor|limit|"
 	case "projects.get":allowed="|project_id|"
@@ -58,12 +59,6 @@ mcp_resource_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Argum
 			items,ok:=value.(json.Array);if !ok || len(items)>20 do return mcp_bad_field(key)
 			paths:=make([dynamic]mcp.Resource_Bridge_Path,context.temp_allocator);seen:=make(map[string]bool,context.temp_allocator)
 			for item in items {row,ok:=item.(json.Object);if !ok || len(row)!=2 do return mcp_bad_field(key);id,id_ok:=row["bridge_id"].(json.String);path,path_ok:=row["path"].(json.String);if !id_ok || !path_ok || !mcp_runtime_id(string(id),"brg_") || len(path)>4096 || seen[string(id)] do return mcp_bad_field(key);seen[string(id)]=true;append(&paths,mcp.Resource_Bridge_Path{string(id),string(path)})};a.bridge_paths=paths[:]
-		case "agent_ids","project_ids","bridge_ids","template_ids":
-			items,ok:=value.(json.Array);if !ok || len(items)>100 do return mcp_bad_field(key)
-			prefix:="agt_";if key=="project_ids" do prefix="proj_";if key=="bridge_ids" do prefix="brg_";if key=="template_ids" do prefix="tmpl_"
-			ids:=make([dynamic]string,context.temp_allocator);seen:=make(map[string]bool,context.temp_allocator)
-			for item in items {text,ok:=item.(json.String);if !ok || !mcp_runtime_id(string(text),prefix) || seen[string(text)] do return mcp_bad_field(key);seen[string(text)]=true;append(&ids,string(text))}
-			if key=="agent_ids" {a.agent_ids=ids[:]} else if key=="project_ids" {a.project_ids=ids[:]} else if key=="bridge_ids" {a.bridge_ids=ids[:]} else {a.template_ids=ids[:]}
 		case:
 			text,ok:=value.(json.String);if !ok do return mcp_bad_field(key);s:=string(text)
 			switch key {
@@ -94,6 +89,7 @@ mcp_resource_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Argum
 			case "slug":if len(s)<1 || len(s)>500 || strings.trim_space(s)=="" do return mcp_bad_field(key);a.slug=s
 			case "repo_url","default_path":if len(s)>4096 || key=="default_path" && strings.trim_space(s)=="" do return mcp_bad_field(key);if key=="repo_url" {a.repo_url=s} else {a.default_path=s}
 			case "vcs_kind":if s!="" && s!="git" && s!="jj" && s!="none" do return mcp_bad_field(key);a.vcs_kind=s
+			case "scope":if !contracts.memory_scope_valid(s) do return mcp_bad_field(key);a.memory_scope=s
 			case "scope_type":if s!="global" && s!="project" && s!="agent_id" && s!="bridge_id" do return mcp_bad_field(key);a.scope_type=s
 			case "target_id":if s!="" && (len(s)>256 || !vault.valid_id_value(s)) do return mcp_bad_field(key);a.target_id=s
 			case "chain_id":if s!="" && !mcp.control_id_ok(s) do return mcp_bad_field(key);a.chain_id=s

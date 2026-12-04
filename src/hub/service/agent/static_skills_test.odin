@@ -214,7 +214,7 @@ SKILL_OWNED_TOPICS := []Skill_Owned_Topic{
 		{"chat read", "chat send", "--questions-file", "multi_question_answer", "question_stale", "start-success"}},
 	{"memory-management-workflow",
 		{"## Scope", "## Types", "## Propose, review, approve"},
-		{"memory propose", "--project-ids", "--template-ids"}},
+		{"memory propose", "--project", "--global", "--template"}},
 	{"artifact-authoring",
 		{"## 3. Upload", "## 5. Deliver it"},
 		{"artifact create", "--kind html-bundle", "artifact download", "artifact://"}},

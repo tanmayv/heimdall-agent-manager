@@ -25,7 +25,7 @@ test_memory_propose_encryption_with_vault_key :: proc(t: ^testing.T) {
 		"--description", orig_desc,
 		"--body", orig_body,
 		"--evidence", orig_evidence,
-		"--agent-ids", "agt_worker_1",
+		"--project", "proj_worker_1",
 		"--supersedes", "mem_previous",
 		"--vault-keyring", tkr_b64(TEST_MEMORY_VAULT_KEY),
 	}
@@ -52,7 +52,7 @@ test_memory_propose_encryption_with_vault_key :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(out, `"evidence":"vault:v2:`), "evidence must be armored with vault:v2:")
 
 	// Targeting is preserved
-	testing.expect(t, strings.contains(out, `"agent_ids":["agt_worker_1"]`), "agent_ids must be preserved")
+	testing.expect(t, strings.contains(out, `"project_id":"proj_worker_1"`), "project scope must be preserved")
 
 	// Parse JSON to extract encrypted fields and test round-trip decryption
 	val, err := json.parse_string(out, parse_integers = true, allocator = context.temp_allocator)
@@ -215,54 +215,41 @@ test_memory_params_zero_ids_omits_target_arrays :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_memory_params_single_id_per_dimension :: proc(t: ^testing.T) {
+test_memory_params_project_role_and_explicit_global :: proc(t: ^testing.T) {
 	sync.mutex_lock(&vault_test_mutex)
 	defer sync.mutex_unlock(&vault_test_mutex)
-	sb := ctl_vault_test_sandbox_open("memory-params-single-id-per-dimension")
+	sb := ctl_vault_test_sandbox_open("memory-params-project-role-and-global")
 	defer ctl_vault_test_sandbox_close(&sb)
-	args := []string{
-		"--type", "fact", "--title", "T", "--body", "B",
-		"--agent-id", "agt_a", "--project-id", "proj_1",
-		"--bridge-id", "brg_1", "--template-id", "tmpl_1",
+	args := []string{"--type", "fact", "--title", "T", "--body", "B", "--project", "proj_1", "--template", "tmpl_1"}
+	out := unseal_out(ctl_agentmode_memory_propose_params(with_kr(args)))
+	defer delete(out)
+	testing.expect(t, strings.contains(out, `"scope":"project"`), out)
+	testing.expect(t, strings.contains(out, `"project_id":"proj_1"`), out)
+	testing.expect(t, strings.contains(out, `"template_id":"tmpl_1"`), out)
+	global := unseal_out(ctl_agentmode_memory_propose_params(with_kr([]string{"--type", "fact", "--title", "T", "--body", "B", "--global"})))
+	defer delete(global)
+	testing.expect(t, strings.contains(global, `"scope":"global"`) && !strings.contains(global, "project_id"), global)
+}
+
+@(test)
+test_memory_propose_rejects_legacy_and_ambiguous_scope_flags :: proc(t: ^testing.T) {
+	for args in ([][]string{
+		{"--agent-ids", "agt_a,agt_b"},
+		{"--bridge", "brg_a"},
+		{"--project", "proj_1,proj_2"},
+		{"--project", "proj_1", "--project", "proj_2"},
+		{"--project", "proj_1", "--global"},
+		{"--template", "--global"},
+	}) {
+		_, err := ctl_memory_scope_flags(args)
+		testing.expect(t, err != "")
 	}
-	out := unseal_out(ctl_agentmode_memory_propose_params(with_kr(args)))
-	testing.expect(t, strings.contains(out, `"agent_ids":["agt_a"]`), out)
-	testing.expect(t, strings.contains(out, `"project_ids":["proj_1"]`), out)
-	testing.expect(t, strings.contains(out, `"bridge_ids":["brg_1"]`), out)
-	testing.expect(t, strings.contains(out, `"template_ids":["tmpl_1"]`), out)
-}
-
-@(test)
-test_memory_params_two_ids_via_csv :: proc(t: ^testing.T) {
-	sync.mutex_lock(&vault_test_mutex)
-	defer sync.mutex_unlock(&vault_test_mutex)
-	sb := ctl_vault_test_sandbox_open("memory-params-two-ids-via-csv")
-	defer ctl_vault_test_sandbox_close(&sb)
-	args := []string{"--type", "fact", "--title", "T", "--body", "B", "--agent-ids", "agt_a,agt_b"}
-	out := unseal_out(ctl_agentmode_memory_propose_params(with_kr(args)))
-	testing.expect(t, strings.contains(out, `"agent_ids":["agt_a","agt_b"]`), out)
-}
-
-@(test)
-test_memory_params_two_ids_via_repeated_flags :: proc(t: ^testing.T) {
-	sync.mutex_lock(&vault_test_mutex)
-	defer sync.mutex_unlock(&vault_test_mutex)
-	sb := ctl_vault_test_sandbox_open("memory-params-two-ids-via-repeated-flags")
-	defer ctl_vault_test_sandbox_close(&sb)
-	args := []string{"--type", "fact", "--title", "T", "--body", "B", "--agent", "agt_a", "--agent", "agt_b"}
-	out := unseal_out(ctl_agentmode_memory_propose_params(with_kr(args)))
-	testing.expect(t, strings.contains(out, `"agent_ids":["agt_a","agt_b"]`), out)
-}
-
-@(test)
-test_memory_params_csv_and_repeated_combine_and_trim :: proc(t: ^testing.T) {
-	sync.mutex_lock(&vault_test_mutex)
-	defer sync.mutex_unlock(&vault_test_mutex)
-	sb := ctl_vault_test_sandbox_open("memory-params-csv-and-repeated-combine-and-trim")
-	defer ctl_vault_test_sandbox_close(&sb)
-	args := []string{"--type", "fact", "--title", "T", "--body", "B", "--project-ids", "proj_1, proj_2", "--project", "proj_3", "--project-ids", ""}
-	out := unseal_out(ctl_agentmode_memory_propose_params(with_kr(args)))
-	testing.expect(t, strings.contains(out, `"project_ids":["proj_1","proj_2","proj_3"]`), out)
+	scope, err := ctl_memory_scope_flags([]string{"--global", "--template", "tmpl_1"})
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, scope.scope, "global")
+	scope, err = ctl_memory_scope_flags([]string{"--body", "--global"})
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, scope.scope, "")
 }
 
 @(test)

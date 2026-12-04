@@ -6,21 +6,15 @@
  * says "starts as a proposal", and "Save & approve" appears only when editing an
  * existing `pending` proposal an AGENT raised.
  *
- * Two things this page exists to get right:
- *  - **Empty scope means "applies to all", not "nothing".** Three reinforcing
- *    signals, no new control: the placeholders say "All projects", a live sentence
- *    restates the whole selection in English, and clearing the last chip announces
- *    its own consequence.
- *  - **Server errors land on the field that caused them**, not in a banner.
+ * Content edits leave an untouched audience alone. Legacy targets can only be
+ * replaced by a separate, explicitly approved action card.
  */
 import React from 'react';
 import {
   Alert,
   Button,
-  Combobox,
   FormField,
   Icon,
-  IconButton,
   Input,
   Modal,
   ModalBody,
@@ -31,15 +25,13 @@ import {
   Textarea,
 } from '@ui';
 import {
-  SCOPE_DIMS,
   ScopeCatalogNote,
-  emptyTargeting,
-  scopeCatalogEmptyLabel,
   targetingFromRecord,
   useMemoryScopeCatalog,
-  type Targeting,
 } from '@ui';
 import { useSelector } from 'react-redux';
+import { cardErrorText, useCreateCardMutation } from '../../api/endpoints/cards';
+import { getRouteSearch } from '../../utils/appLocation';
 import { selectActiveVaultKey } from '../../store/vaultSlice';
 import { isVaultArmored, decryptVaultText } from '../../utils/vaultContent';
 import {
@@ -54,6 +46,7 @@ import {
   TITLE_MAX_LENGTH,
   editCrumbs,
   editGateMessage,
+  hasLegacyMemoryScope,
   isEditable,
   mapServerError,
   memoryListHref,
@@ -71,7 +64,9 @@ interface FormState {
   description: string;
   body: string;
   evidence: string;
-  targeting: Targeting;
+  scope: '' | 'project' | 'global';
+  projectId: string;
+  templateId: string;
 }
 
 const EMPTY_FORM: FormState = {
@@ -80,7 +75,9 @@ const EMPTY_FORM: FormState = {
   description: '',
   body: '',
   evidence: '',
-  targeting: emptyTargeting(),
+  scope: '',
+  projectId: '',
+  templateId: '',
 };
 
 /* ------------------------------------------------------------------ *
@@ -170,14 +167,19 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
   const memoryQuery = useGetMemoryQuery({ memoryId: memoryId || '' }, { skip: !memoryId });
   const record = memoryQuery.data;
   const recordStatus = memoryStatus(record);
+  const targeting = targetingFromRecord(record || {});
+  const legacy = hasLegacyMemoryScope(targeting);
+  const contextProject = new URLSearchParams(getRouteSearch()).get('project') || '';
   // Only pending/active records may be edited — a RECORD-level gate, not a
   // field-level one (content_service.odin:168-188).
   const gated = editing && Boolean(record) && !isEditable(recordStatus);
 
-  const [form, setForm] = React.useState<FormState>(EMPTY_FORM);
+  const [form, setForm] = React.useState<FormState>(() => ({ ...EMPTY_FORM, scope: contextProject ? 'project' : '', projectId: contextProject }));
   const [dirty, setDirty] = React.useState(false);
   const [errors, setErrors] = React.useState<Partial<Record<MemoryFormField, string>>>({});
-  const [errorDimension, setErrorDimension] = React.useState('');
+  const [scopeDirty, setScopeDirty] = React.useState(false);
+  const [migrationRequested, setMigrationRequested] = React.useState(false);
+  const [createCard, migration] = useCreateCardMutation();
   const [saving, setSaving] = React.useState<'save' | 'approve' | ''>('');
 
   const titleRef = React.useRef<HTMLInputElement | null>(null);
@@ -228,9 +230,12 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
           description,
           body,
           evidence,
-          targeting: targetingFromRecord(record),
+          scope: legacy ? (targeting.projectIds.length === 1 ? 'project' : '') : (targeting.projectIds.length === 1 ? 'project' : 'global'),
+          projectId: targeting.projectIds.length === 1 ? targeting.projectIds[0] : '',
+          templateId: targeting.templateIds.length === 1 ? targeting.templateIds[0] : '',
         });
         setDirty(false);
+        setScopeDirty(false);
       }
     };
 
@@ -259,6 +264,9 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
     if (!form.body.trim()) {
       next.body = 'Body is required — this is the text your agents will read.';
     }
+    if ((!editing || (scopeDirty && !legacy)) && !scopeSelected()) {
+      next.scope = 'Choose a project or explicitly choose global scope.';
+    }
     setErrors(next);
     // The first failing field is focused and scrolled into view.
     if (next.title) titleRef.current?.focus();
@@ -270,7 +278,6 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
   function applyServerError(err: unknown) {
     const mapped = mapServerError(memoryErrorText(err));
     setErrors({ [mapped.field]: mapped.message });
-    setErrorDimension(mapped.dimension || '');
     if (mapped.field === 'body') bodyRef.current?.focus();
     else if (mapped.field === 'type') typeRef.current?.focus();
     else if (mapped.field === 'title') titleRef.current?.focus();
@@ -280,14 +287,17 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
   async function save(mode: 'save' | 'approve') {
     if (!validate()) return;
     setSaving(mode);
-    setErrorDimension('');
     const payload = {
       title: form.title.trim(),
       description: form.description.trim(),
       body: form.body,
       evidence: form.evidence.trim(),
       type: form.type,
-      ...form.targeting,
+      ...(!legacy && (!editing || scopeDirty) && form.scope ? {
+        scope: form.scope,
+        projectId: form.scope === 'project' ? form.projectId : undefined,
+        templateId: form.templateId || undefined,
+      } : {}),
     };
     try {
       if (!editing) {
@@ -326,17 +336,46 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
     ? editCrumbs(form.title || memoryTitle(record), memoryId || '')
     : newCrumbs();
 
-  /* ---------------- The scope sentence (§7) ----------------
-   * The AND is carried by the sentence's grammar — one sentence, four clauses, all
-   * of which must hold — which is exactly what the backend does. */
-  const scopeClauses = SCOPE_DIMS.map((dim) => {
-    const ids = form.targeting[dim.key];
-    if (ids.length === 0) return dim.allLabel.toLowerCase();
-    const names = ids.map((id) => catalog[dim.key].byId.get(id) || id).join(', ');
-    return `${dim.label.toLowerCase()} ${names}`;
-  });
-  const scopeSentence = `This memory applies to ${scopeClauses.slice(0, -1).join(', ')}, and ${scopeClauses[scopeClauses.length - 1]}.`;
-  const scopeIsGlobal = SCOPE_DIMS.every((dim) => form.targeting[dim.key].length === 0);
+  function scopeSelected() {
+    return form.scope === 'global' || (form.scope === 'project' && Boolean(form.projectId));
+  }
+
+  function setScope<K extends 'scope' | 'projectId' | 'templateId'>(key: K, value: FormState[K]) {
+    setForm((prev) => ({ ...prev, [key]: value }));
+    setScopeDirty(true);
+    if (!legacy) setDirty(true);
+    setMigrationRequested(false);
+  }
+
+  async function suggestMigration() {
+    if (!record || !memoryId || !scopeSelected()) return;
+    const updatedAt = record.updatedAt || record.updated_at;
+    if (!updatedAt) return;
+    const projectId = form.scope === 'project' ? form.projectId : undefined;
+    const place = projectId ? `project ${projectId}` : 'all projects';
+    const role = form.templateId ? `role ${form.templateId}` : 'any role';
+    try {
+      await createCard({
+        title: 'Migrate legacy memory ' + memoryId,
+        rationale: 'The existing audience remains in effect until you approve this migration.',
+        scope: 'memory',
+        provider: 'memory_scope_migration',
+        source_refs: [memoryId],
+        operations: [{
+          op: 'memory.rescope',
+          label: `Apply this memory to ${place} for ${role}`,
+          memory_id: memoryId,
+          expected_updated_at: updatedAt,
+          scope: form.scope,
+          project_id: projectId,
+          template_id: form.templateId || undefined,
+        }],
+      }).unwrap();
+      setMigrationRequested(true);
+    } catch (error) {
+      setErrors({ scope: cardErrorText(error) });
+    }
+  }
 
   return (
     <PageShell
@@ -443,63 +482,47 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
           <Text as="div" role="title">Scope</Text>
           {errors.scope ? <Alert tone="danger" title="Check this memory's scope">{errors.scope}</Alert> : null}
 
+          {legacy && (
+            <Alert tone="warning" title={scopeSelected() ? 'Legacy targeting' : 'Legacy targeting needs a destination'}>
+              This memory keeps its existing audience until you approve a migration card.
+            </Alert>
+          )}
+
           <div className="grid gap-3 sm:grid-cols-2">
-            {SCOPE_DIMS.map((dim) => {
-              const ids = form.targeting[dim.key];
-              return (
-                <div key={dim.key}>
-                  <div className="mb-1 flex items-center justify-between gap-2">
-                    <Text as="div" role="label" tone="muted">{dim.label}</Text>
-                    {ids.length ? (
-                      // Removing the last chip changes the meaning to "everything",
-                      // so the control that does it says so at the moment it happens.
-                      <IconButton
-                        icon="close"
-                        size="sm"
-                        label={`Clear — applies to ${dim.allLabel.toLowerCase()}`}
-                        data-debug-id={`memory-form-scope-clear-${dim.debug}`}
-                        onClick={() => update('targeting', { ...form.targeting, [dim.key]: [] })}
-                      />
-                    ) : null}
-                  </div>
-                  <Combobox
-                    multiple
-                    options={catalog[dim.key].options}
-                    value={ids}
-                    onChange={(next) => update('targeting', { ...form.targeting, [dim.key]: next })}
-                    // The empty-state placeholder IS the meaning. Never "None", and
-                    // never "Select projects…".
-                    placeholder={dim.allLabel}
-                    chipClassName={dim.chip}
-                    loading={catalog[dim.key].loading}
-                    disabled={gated}
-                    invalid={errorDimension === dim.key}
-                    // Three states, one wording, shared with every other scope
-                    // surface: loading / empty ("No bridges available") / failed.
-                    // An empty list behind an "All bridges" placeholder is what made
-                    // a hub with zero bridges read as a broken selector.
-                    emptyLabel={scopeCatalogEmptyLabel(catalog[dim.key], dim.label.toLowerCase())}
-                    searchPlaceholder={`Search ${dim.label.toLowerCase()}…`}
-                    debugId={`memory-form-scope-${dim.debug}`}
-                  />
-                  <ScopeCatalogNote
-                    entry={catalog[dim.key]}
-                    noun={dim.label.toLowerCase()}
-                    debugId={`memory-form-scope-${dim.debug}-state`}
-                  />
-                </div>
-              );
-            })}
+            <FormField label="Where is it true?">
+              <Select width="full" value={form.scope} onChange={(value) => setScope('scope', value as FormState['scope'])}
+                placeholder="Choose a scope" disabled={gated} data-debug-id="memory-form-scope-where">
+                <option value="project">A project</option>
+                <option value="global">Global</option>
+              </Select>
+            </FormField>
+            {form.scope === 'project' && (
+              <div>
+                <FormField label="Project">
+                  <Select width="full" value={form.projectId} onChange={(id) => setScope('projectId', id)}
+                    options={catalog.projectIds.options} placeholder="Choose a project" disabled={gated}
+                    data-debug-id="memory-form-scope-project" />
+                </FormField>
+                <ScopeCatalogNote entry={catalog.projectIds} noun="projects" debugId="memory-form-scope-project-state" />
+              </div>
+            )}
+            <div>
+              <FormField label="Who is it for?">
+                <Select width="full" value={form.templateId} onChange={(id) => setScope('templateId', id)}
+                  options={[{ value: '', label: 'Any role' }, ...catalog.templateIds.options]}
+                  placeholder="Any role" disabled={gated} data-debug-id="memory-form-scope-role" />
+              </FormField>
+              <ScopeCatalogNote entry={catalog.templateIds} noun="roles" debugId="memory-form-scope-role-state" />
+            </div>
           </div>
 
-          {scopeIsGlobal ? (
-            <Alert tone="warning" title="This memory applies to every agent, on every project, bridge and template.">
-              Narrow it below if that&apos;s not what you want.
-            </Alert>
-          ) : (
-            <Text role="body-sm" tone="muted" data-debug-id="memory-form-scope-sentence">
-              {scopeSentence}
-            </Text>
+          {legacy && (
+            <div>
+              <Button variant="secondary" loading={migration.isLoading}
+                disabled={gated || !scopeSelected() || migrationRequested || migration.isLoading}
+                data-debug-id="memory-form-scope-create-migration" onClick={() => void suggestMigration()}>Create migration approval card</Button>
+              {migrationRequested && <Text as="div" role="body-sm">Card created. Review it in Attention to apply the change.</Text>}
+            </div>
           )}
         </section>
 

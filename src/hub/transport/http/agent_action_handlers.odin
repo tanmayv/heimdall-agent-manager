@@ -1450,16 +1450,9 @@ agent_action_memory_propose_handler :: proc(ctx: rawptr, req: Request) -> Respon
 	if jsonx.has_key(params, "supersedes", top_level_only = true) && !contracts.memory_usage_id_valid(json_string(params, "supersedes")) {
 		return respond_error(domain.domain_error(.Validation_Failed, "supersedes must name a memory id"), req.request_id)
 	}
-	// Targeting is read as JSON string arrays agent_ids/project_ids/template_ids/
-	// bridge_ids (empty/omitted = applies to all). When the proposer supplies no
-	// agent targeting at all, default to its own durable agent so self-proposed
-	// memories stay scoped to that agent (matching the prior scalar behavior).
-	agent_ids := json_string_array(params, "agent_ids")
-	if len(agent_ids) == 0 do agent_ids = []string{inst.agent_id}
-	project_ids := json_project_id_array(params, "project_ids")
-	template_ids := json_string_array(params, "template_ids")
-	bridge_ids := json_string_array(params, "bridge_ids")
-	mem, saved, err := content_service.create_memory(h.content, auth, content_service.Memory_Input{agent_ids = agent_ids, project_ids = project_ids, template_ids = template_ids, bridge_ids = bridge_ids, type = domain.memory_type_from_string(json_string(params, "type")), title = json_string(params, "title"), description = json_string(params, "description"), body = json_string(params, "body"), evidence = json_string(params, "evidence"), status = "pending", supersedes = json_string(params, "supersedes"), expires_at = json_string(params, "expires_at"), proposed_by_instance_id = inst.agent_instance_id, proposed_in_chain_id = inst.chain_id})
+	project_ids, template_ids, scope_err := memory_request_scope(params, inst.project_id)
+	if scope_err.code != .None do return respond_error(scope_err, req.request_id)
+	mem, saved, err := content_service.create_memory(h.content, auth, content_service.Memory_Input{project_ids = project_ids, template_ids = template_ids, type = domain.memory_type_from_string(json_string(params, "type")), title = json_string(params, "title"), description = json_string(params, "description"), body = json_string(params, "body"), evidence = json_string(params, "evidence"), status = "pending", supersedes = json_string(params, "supersedes"), expires_at = json_string(params, "expires_at"), proposed_by_instance_id = inst.agent_instance_id, proposed_in_chain_id = inst.chain_id})
 	if !saved do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "memory_propose", fmt.tprintf("proposed memory \"%s\"", mem.title))
 	b := strings.builder_make()

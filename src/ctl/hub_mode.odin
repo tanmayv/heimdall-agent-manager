@@ -361,19 +361,11 @@ ctl_hub_artifacts :: proc(hub: Ctl_Hub, tokens, args: []string) {
 	fmt.println("usage: ham-ctl hub artifacts <list|create|show|content|update|delete>")
 }
 
-// Ctl_Memory_Create_Body: targeting lists match the T1 contract
-// (agent_ids/project_ids/bridge_ids/template_ids); an omitted dimension is sent
-// as an empty array (applies to all).
 Ctl_Memory_Create_Body :: struct {
-	body:         string   `json:"body"`,
-	type:         string   `json:"type"`,
-	title:        string   `json:"title"`,
-	description:  string   `json:"description"`,
-	evidence:     string   `json:"evidence"`,
-	agent_ids:    []string `json:"agent_ids"`,
-	project_ids:  []string `json:"project_ids"`,
-	bridge_ids:   []string `json:"bridge_ids"`,
-	template_ids: []string `json:"template_ids"`,
+	body, type, title, description, evidence: string,
+	scope: string `json:"scope,omitempty"`,
+	project_id: string `json:"project_id,omitempty"`,
+	template_id: string `json:"template_id,omitempty"`,
 }
 
 ctl_hub_memories :: proc(hub: Ctl_Hub, tokens, args: []string) {
@@ -395,17 +387,21 @@ ctl_hub_memories :: proc(hub: Ctl_Hub, tokens, args: []string) {
 	if action == "create" || action == "propose" {
 		body := option_value(args, "--body", "")
 		if has_flag(args, "--stdin") { data, err := os.read_entire_file("/dev/stdin", context.allocator); if err == nil do body = string(data) }
-		if body == "" { fmt.println("usage: ham-ctl hub memories create --body <text> [--type <type>] [--title <title>] [--description <text>] [--agent-ids <id,...>] [--project-ids <id,...>] [--bridge-ids <id,...>] [--template-ids <id,...>]"); return }
+		if body == "" { fmt.println("usage: ham-ctl hub memories create --body <text> [--type <type>] [--title <title>] [--description <text>] [--project <id> | --global] [--template <id>]"); return }
+		scope, msg := ctl_memory_scope_flags(args)
+		if msg != "" { fmt.println(ctl_error_json(msg)); os.exit(2) }
+		title, description, sealed_body, evidence := ctl_memory_seal_fields(args,
+			option_value(args, "--title", ""), option_value(args, "--description", ""),
+			body, option_value(args, "--evidence", ""))
 		req := Ctl_Memory_Create_Body{
-			body         = body,
+			body         = sealed_body,
 			type         = option_value(args, "--type", "fact"),
-			title        = option_value(args, "--title", ""),
-			description  = option_value(args, "--description", ""),
-			evidence     = option_value(args, "--evidence", ""),
-			agent_ids    = ctl_multi_values(args, "--agent-id", "--agent-ids", "--agent", "--agents"),
-			project_ids  = ctl_multi_values(args, "--project-id", "--project-ids", "--project", "--projects"),
-			bridge_ids   = ctl_multi_values(args, "--bridge-id", "--bridge-ids", "--bridge", "--bridges"),
-			template_ids = ctl_multi_values(args, "--template-id", "--template-ids", "--template", "--templates"),
+			title        = title,
+			description  = description,
+			evidence     = evidence,
+			scope        = scope.scope,
+			project_id   = scope.project_id,
+			template_id  = scope.template_id,
 		}
 		ctl_hub_request(hub, {method = .POST, path = ctl_api("memories"), body = httpc.json_body(req)})
 		return
@@ -533,7 +529,7 @@ print_hub_help :: proc(cmd: []string) {
 	if resource == "task-chains" { fmt.println("ham-ctl hub task-chains <list|create|show|directory|publish|complete|pin|unpin>\nPurpose: manage Hub task chains.\nExample:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... task-chains create --title 'Fix bug'"); return }
 	if resource == "projects" { fmt.println("ham-ctl hub projects <list|create|show|update>\nPurpose: manage Hub projects.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... projects list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... projects create --name demo --repo-url https://example/repo.git"); return }
 	if resource == "artifacts" { fmt.println("ham-ctl hub artifacts <list|create|show|content|update|delete>\nPurpose: manage Hub artifacts.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts create --name notes --content 'hello'"); return }
-	if resource == "memories" || resource == "memory" { fmt.println("ham-ctl hub memories <list|create|show|content|approve|reject|archive>\nPurpose: manage Hub memories.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories show mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories content mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories create --body 'Use nix check.' --title 'Test command'"); return }
+	if resource == "memories" || resource == "memory" { fmt.println("ham-ctl hub memories <list|create|show|content|approve|reject|archive>\nPurpose: manage Hub memories.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories show mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories content mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories create --project proj_123 --body 'Use nix check.' --title 'Test command'"); return }
 	if resource == "cards" || resource == "card" {
 		fmt.println("ham-ctl hub cards — action cards (user/Hub mode)")
 		fmt.println("")
@@ -556,7 +552,7 @@ print_hub_help :: proc(cmd: []string) {
 		fmt.println("  memory.approve          Approve a pending memory proposal.")
 		fmt.println("  memory.reject           Reject a pending memory proposal.")
 		fmt.println("  memory.create           Create a new durable memory.")
-		fmt.println("  memory.update           Edit an existing memory's fields (incl. scope: agent/project/bridge/template ids).")
+		fmt.println("  memory.update           Edit an existing memory's fields or project/role scope.")
 		fmt.println("  memory.delete           Archive (soft-delete) a memory.  (alias: memory.archive)")
 		fmt.println("  project.update          Edit a project's name/description.")
 		fmt.println("  project.delete          Archive (soft-delete) a project.")

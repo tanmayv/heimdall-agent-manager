@@ -63,15 +63,18 @@ test_ctl_memory_update_sends_only_given_fields :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&vault_test_mutex)
 	sb := ctl_vault_test_sandbox_open("capabilities-update")
 	defer ctl_vault_test_sandbox_close(&sb)
-	req, ok, _ := ctl_memory_write_request("update", "mem_1", with_kr([]string{"--description", "", "--agent-ids", "", "--project-ids", "proj_a,proj_b"}))
+	req, ok, _ := ctl_memory_write_request("update", "mem_1", with_kr([]string{"--description", "", "--project", "proj_a", "--template", "tmpl_reviewer"}))
 	testing.expect(t, ok)
 	testing.expect_value(t, req.method, httpc.Method.PATCH)
 	testing.expect_value(t, ctl_test_target(t, req), "/api/v1/memories/mem_1")
 	obj := capability_body(t, req)
-	testing.expect_value(t, len(obj), 3)
+	testing.expect_value(t, len(obj), 4)
 	testing.expect_value(t, string(obj["description"].(json.String)), "")
-	testing.expect_value(t, len(obj["agent_ids"].(json.Array)), 0)
-	testing.expect_value(t, len(obj["project_ids"].(json.Array)), 2)
+	testing.expect_value(t, string(obj["scope"].(json.String)), "project")
+	testing.expect_value(t, string(obj["project_id"].(json.String)), "proj_a")
+	testing.expect_value(t, string(obj["template_id"].(json.String)), "tmpl_reviewer")
+	_, legacy_ok, _ := ctl_memory_write_request("update", "mem_1", []string{"--agent-ids", "agt_a"})
+	testing.expect(t, !legacy_ok)
 }
 
 @(test)
@@ -85,12 +88,12 @@ test_ctl_memory_archive_request :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_ctl_memory_propose_unchanged :: proc(t: ^testing.T) {
+test_ctl_memory_proposal_keeps_vault_payload :: proc(t: ^testing.T) {
 	sync.mutex_lock(&vault_test_mutex)
 	defer sync.mutex_unlock(&vault_test_mutex)
 	sb := ctl_vault_test_sandbox_open("capabilities-propose")
 	defer ctl_vault_test_sandbox_close(&sb)
-	params := ctl_agentmode_memory_propose_params(with_kr([]string{"--type", "fact", "--title", "Title", "--body", "Body", "--agent-ids", "agt_a,agt_b"}))
+	params := ctl_agentmode_memory_propose_params(with_kr([]string{"--type", "fact", "--title", "Title", "--body", "Body", "--project", "proj_a"}))
 	decrypted := unseal_out(params)
 	defer delete(decrypted)
 	obj_value, ok := ctl_parse_json_document(decrypted)
@@ -98,7 +101,7 @@ test_ctl_memory_propose_unchanged :: proc(t: ^testing.T) {
 	obj := obj_value.(json.Object)
 	testing.expect_value(t, string(obj["title"].(json.String)), "Title")
 	testing.expect_value(t, string(obj["body"].(json.String)), "Body")
-	testing.expect_value(t, len(obj["agent_ids"].(json.Array)), 2)
+	testing.expect_value(t, string(obj["project_id"].(json.String)), "proj_a")
 	testing.expect(t, "status" not_in obj && "params" not_in obj)
 }
 

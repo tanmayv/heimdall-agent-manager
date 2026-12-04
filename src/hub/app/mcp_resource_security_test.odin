@@ -38,8 +38,12 @@ mcp_resource_security_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control
 			_,_,exists,_:=sqlite.mcp_receipt_get(&g.db,view.owner,view.grant,tool,"resource_foreign_denied");testing.expect(t,!exists)
 		}
 	}
-	bad_target:=json.Object{"request_id"=json.String("resource_foreign_target"),"body"=json.String("Do not save"),"project_ids"=json.Array{json.String("proj_resource_foreign")}}
+	bad_target:=json.Object{"request_id"=json.String("resource_foreign_target"),"body"=json.String("Do not save"),"project_id"=json.String("proj_resource_foreign")}
 	testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.create",bad_target).body,"not_found"))
+	missing_scope := json.Object{"request_id"=json.String("resource_missing_scope"),"body"=json.String("Do not save")}
+	testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.create",missing_scope).body,"No current project"))
+	missing_scope["bridge_ids"] = json.Array{json.String("brg_placement_a")}
+	testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.create",missing_scope).body,"bridge_ids is not accepted"))
 	// Same-timestamp native edits still conflict, including targeting changes.
 	saved,_,_:=iface.content_get_memory(&g.repos.content,string(memory_id));old:=saved
 	row:=mcp_resource_first(t,h,headers,"memories.get",json.Object{"memory_id"=memory_id});if row==nil do return
@@ -50,7 +54,7 @@ mcp_resource_security_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control
 	// Exercise native receipt concurrency, independently of ingress request-ID
 	// throttling and with exactly one post-commit attention notification.
 	sealed:=json.Object{"title"=json.String(saved.title),"body"=json.String(saved.body)}
-	command:=mcp.Resource_Command{tool="memories.create",digest="resource_concurrency_digest",args={request_id="resource_concurrent",type="fact"},sealed=sealed}
+	command:=mcp.Resource_Command{tool="memories.create",digest="resource_concurrency_digest",args={request_id="resource_concurrent",type="fact",memory_scope="global"},sealed=sealed}
 	jobs:[4]MCP_Resource_Race;threads:[4]^thread.Thread
 	allocator:=context.allocator;context.allocator=runtime.heap_allocator()
 	for i in 0..<len(jobs) {jobs[i]={g=g,raw=raw,view=view,command=command};threads[i]=thread.create_and_start_with_poly_data(&jobs[i],mcp_resource_race)}
