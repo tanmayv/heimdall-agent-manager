@@ -15,6 +15,7 @@ import card_service "odin_test:hub/service/card"
 import retention_service "odin_test:hub/service/retention"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import billing_service "odin_test:hub/service/billing"
+import eventinbox "odin_test:hub/service/eventinbox"
 import dbt "odin_test:hub/platform/dbtelemetry"
 import sqlite "odin_test:hub/repository/sqlite"
 
@@ -58,6 +59,7 @@ init_metrics :: proc() -> ^metrics.Registry {
 	db_collectors_init(reg)
 	push_service.push_metrics_init(reg)
 	billing_service.billing_metrics_init(reg)
+	eventinbox.reconcile_metrics_init(reg)
 	metrics.register_process_collector(reg)
 	build_info := metrics.new_gauge(reg, "heimdall_hub_build_info", "Hub build information (value is always 1).", {"version", "commit"})
 	metrics.gauge_set(metrics.with(build_info, contracts.APP_VERSION, contracts.GIT_COMMIT), 1)

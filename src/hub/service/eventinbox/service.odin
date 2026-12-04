@@ -67,6 +67,8 @@ NEXT_RESCAN_INTERVAL :: time.Second
 NATS_NOT_FOUND :: i32(13)
 // NATS_TIMEOUT is natsStatus NATS_TIMEOUT: a fetch found nothing in time.
 NATS_TIMEOUT :: i32(26)
+// NATS_INVALID_ARG is natsStatus NATS_INVALID_ARG.
+NATS_INVALID_ARG :: i32(16)
 // JS_CONSUMER_NOT_FOUND is the JetStream error code for a missing consumer.
 JS_CONSUMER_NOT_FOUND :: i32(10014)
 
@@ -203,26 +205,89 @@ subscription_start_ns :: proc(row: domain.Event_Subscription) -> i64 {
 	if !ok do return 0
 	return max(i64(0), time.to_unix_nanoseconds(created))
 }
-ensure_consumer :: proc(s: ^Service, conn: ^nats.Connection, row: domain.Event_Subscription) -> bool {
+// Provision_Failure names the provisioning step that failed with the client's
+// error, for logs; text is temp-allocated and captured right after the call.
+Provision_Step :: enum {None, Filters, Ensure, Inspect, Update, Fence}
+Provision_Failure :: struct {
+	step:  Provision_Step,
+	err:   nats.Error,
+	text:  string,
+}
+provision_failure :: proc(step: Provision_Step, err: nats.Error) -> Provision_Failure {
+	return {step, err, nats_error_text(err)}
+}
+// nats_error_text is the status text plus nats.c's description (with the
+// server's text for a JetStream error), temp-allocated. Call it right after
+// the failing call.
+nats_error_text :: proc(err: nats.Error) -> string {
+	text := nats.last_error(err)
+	if text == "" do return nats.error_text(err)
+	return fmt.tprintf("%s: %s", nats.error_text(err), text)
+}
+// provision_detail formats a failure for a retry log line.
+provision_detail :: proc(row: domain.Event_Subscription, f: Provision_Failure) -> string {
+	return fmt.tprintf("step=%v stream=HEIM_EVENTS consumer=%s subscription=%s error=%q", f.step, row.consumer_name, row.subscription_id, f.text)
+}
+same_subjects :: proc(a, b: []string) -> bool {
+	if len(a) != len(b) do return false
+	for x in a {
+		found := false
+		for y in b do if x == y {found = true; break}
+		if !found do return false
+	}
+	return true
+}
+// ensure_consumer creates the row's durable, or accepts or updates an existing
+// one, so provisioning is idempotent across restarts and config changes.
+// consumer_add already updates filters, ack wait and max deliver, but a
+// durable's deliver policy and start time cannot change, and a re-add that
+// differs there is refused whole (JetStream 10012). Durables created before
+// e1ede0eb stored a .0NN ms start as .NN0, so every cold provisioning of them
+// was refused: that stopped every reconcile pass from 2026-11-26 (EV1/EV2).
+// On a refusal the server's config is read back. A start time that alone
+// differs is accepted as is; other updatable differences are updated in place
+// with the server's own start time. Both keep the ack floor and pending acks
+// (recreating would replay up to 14 days and orphan stored ack receipts). A
+// different deliver or ack policy is a genuine conflict and is returned.
+ensure_consumer :: proc(s: ^Service, conn: ^nats.Connection, row: domain.Event_Subscription) -> (failure: Provision_Failure) {
 	subjects: []string
 	defer filters_destroy(subjects)
-	if json.unmarshal(transmute([]byte)row.filter_subjects, &subjects) != nil do return false
+	if json.unmarshal(transmute([]byte)row.filter_subjects, &subjects) != nil do return {step = .Filters, err = {status = NATS_INVALID_ARG}, text = "invalid filter_subjects"}
 	ack_wait := s.ack_wait
 	if ack_wait <= 0 do ack_wait = 5 * time.Minute
 	max_deliver := s.max_deliver
 	if max_deliver <= 0 do max_deliver = 10
-	err := nats.consumer_add(
-		conn,
-		{
-			stream = "HEIM_EVENTS",
-			durable = row.consumer_name,
-			filter_subjects = subjects,
-			ack_wait_ns = i64(ack_wait),
-			max_deliver = max_deliver,
-			start_time_ns = subscription_start_ns(row),
-		},
-	)
-	return err.status == 0
+	cfg := nats.Consumer_Config {
+		stream = "HEIM_EVENTS",
+		durable = row.consumer_name,
+		filter_subjects = subjects,
+		ack_wait_ns = i64(ack_wait),
+		max_deliver = max_deliver,
+		start_time_ns = subscription_start_ns(row),
+	}
+	err := nats.consumer_add(conn, cfg)
+	if err.status == 0 do return {}
+	failure = provision_failure(.Ensure, err)
+	// Only a server refusal (a JetStream code) may mean an existing durable.
+	if err.jetstream == 0 do return
+	info, info_err := nats.consumer_info(conn, cfg.stream, cfg.durable)
+	defer nats.consumer_info_destroy(&info)
+	if info_err.status != 0 {
+		failure.text = fmt.tprintf("%s; inspect: %s", failure.text, nats_error_text(info_err))
+		return
+	}
+	wanted := nats.Deliver_Policy.By_Start_Time if cfg.start_time_ns > 0 else nats.Deliver_Policy.All
+	if info.deliver != wanted || !info.ack_explicit do return
+	if same_subjects(info.filter_subjects, subjects) && info.ack_wait_ns == cfg.ack_wait_ns && info.max_deliver == cfg.max_deliver {
+		if info.start_time_ns != cfg.start_time_ns {
+			fmt.eprintf("eventinbox: consumer=%s stream=HEIM_EVENTS kept server start time %d (requested %d)\n", cfg.durable, info.start_time_ns, cfg.start_time_ns)
+		}
+		return {}
+	}
+	cfg.start_time_ns = info.start_time_ns
+	if uerr := nats.consumer_update(conn, cfg); uerr.status != 0 do return provision_failure(.Update, uerr)
+	fmt.eprintf("eventinbox: consumer=%s stream=HEIM_EVENTS updated in place\n", cfg.durable)
+	return {}
 }
 
 ack_snapshot :: proc(
@@ -336,31 +401,36 @@ fence_consumer :: proc(
 ) -> (
 	bool,
 	domain.Domain_Error,
+	Provision_Failure,
 ) {
 	uow, began, begin_err := iface.unit_of_work_begin(s.factory)
-	if !began do return false, begin_err
+	if !began do return false, begin_err, {step = .Fence, text = "begin unit of work"}
 	repo := uow.repos.event_subscriptions
 	live, err := repo.exists(repo.ctx, row.owner_user_id, row.subscriber_instance_id, row.subscription_id)
 	if err.code == .None && !live do err = repo.queue_delete(repo.ctx, row.consumer_name)
-	if err.code != .None {iface.unit_of_work_rollback(&uow); return false, err}
+	if err.code != .None {iface.unit_of_work_rollback(&uow); return false, err, {step = .Fence, text = fmt.tprintf("repository: %v %s", err.code, err.message)}}
 	committed, commit_err := iface.unit_of_work_commit(&uow)
-	if !committed do return false, commit_err
-	if live do return true, {}
+	if !committed do return false, commit_err, {step = .Fence, text = "commit"}
+	if live do return true, {}, {}
 	forget_consumer(s, row.consumer_name)
 	nerr := nats.consumer_delete(conn, "HEIM_EVENTS", row.consumer_name)
-	if nerr.status != 0 && nerr.jetstream != JS_CONSUMER_NOT_FOUND do return false, unavailable()
-	return false, {}
+	if nerr.status != 0 && nerr.jetstream != JS_CONSUMER_NOT_FOUND do return false, unavailable(), provision_failure(.Fence, nerr)
+	return false, {}, {}
 }
+// provision_consumer makes the row's durable current and fences it. On error,
+// failure says which step failed and carries the client's error for logs.
 provision_consumer :: proc(
 	s: ^Service,
 	conn: ^nats.Connection,
 	row: domain.Event_Subscription,
 ) -> (
-	bool,
-	domain.Domain_Error,
+	live: bool,
+	err: domain.Domain_Error,
+	failure: Provision_Failure,
 ) {
 	sync.atomic_add(&s.provision_calls, 1)
-	if !ensure_consumer(s, conn, row) do return false, unavailable()
+	failure = ensure_consumer(s, conn, row)
+	if failure.step != .None do return false, unavailable(), failure
 	return fence_consumer(s, conn, row)
 }
 Bound_Pull :: struct {
@@ -401,7 +471,7 @@ ready_consumer :: proc(
 ) {
 	fingerprint := consumer_fingerprint(s, row)
 	if consumer_known(s, row.consumer_name, fingerprint) do return true, {}
-	live, err = provision_consumer(s, conn, row)
+	live, err, _ = provision_consumer(s, conn, row)
 	if err.code == .None && live do remember_consumer(s, row.consumer_name, fingerprint)
 	return
 }
@@ -592,7 +662,7 @@ next :: proc(
 	conn, nerr := nats.connect(s.options)
 	if nerr.status != 0 {delete(events); return nil, unavailable()}
 	defer nats.destroy(conn)
-	if !prepare_advisories(conn) {err = unavailable(); return}
+	if prepare_advisories(conn).status != 0 {err = unavailable(); return}
 	if err = collect_resolutions(s, conn, owner, instance, &events, limit, started, deadline); err.code != .None do return
 	if len(events) >= limit do return events[:], {}
 	rows, rerr := subscriptions(s, owner, instance)

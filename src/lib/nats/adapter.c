@@ -102,27 +102,92 @@ int ham_nats_stream(ham_nats *h, int operation, const char *name,
     jsStreamInfo_Destroy(info);
     return s;
 }
+// One config builder for create and update, so both send identical settings.
+static natsStatus ham_consumer_config_init(jsConsumerConfig *cfg, const char *durable,
+                                           const char **filters, int count, int64_t ack_wait_ns,
+                                           int64_t max_deliver, int64_t start_time_ns,
+                                           int deliver_new, int64_t max_ack_pending) {
+    natsStatus s = jsConsumerConfig_Init(cfg);
+    if (s != NATS_OK) return s;
+    cfg->Durable = durable;
+    cfg->AckPolicy = js_AckExplicit;
+    cfg->DeliverPolicy = deliver_new ? js_DeliverNew : js_DeliverAll;
+    if (start_time_ns > 0) {
+        cfg->DeliverPolicy = js_DeliverByStartTime;
+        cfg->OptStartTime = start_time_ns;
+    }
+    cfg->AckWait = ack_wait_ns;
+    cfg->MaxDeliver = max_deliver;
+    if (max_ack_pending > 0) cfg->MaxAckPending = max_ack_pending;
+    if (count == 1) cfg->FilterSubject = filters[0];
+    else { cfg->FilterSubjects = filters; cfg->FilterSubjectsLen = count; }
+    return NATS_OK;
+}
 int ham_nats_consumer_add(ham_nats *h, const char *stream, const char *durable,
                           const char **filters, int count, int64_t ack_wait_ns,
                           int64_t max_deliver, int64_t start_time_ns, int deliver_new,
                           int64_t max_ack_pending, jsErrCode *err) {
     jsConsumerInfo *info = NULL;
     jsConsumerConfig cfg;
-    natsStatus s = jsConsumerConfig_Init(&cfg);
+    natsStatus s = ham_consumer_config_init(&cfg, durable, filters, count, ack_wait_ns,
+                                            max_deliver, start_time_ns, deliver_new, max_ack_pending);
     if (s != NATS_OK) return s;
-    cfg.Durable = durable;
-    cfg.AckPolicy = js_AckExplicit;
-    cfg.DeliverPolicy = deliver_new ? js_DeliverNew : js_DeliverAll;
-    if (start_time_ns > 0) {
-        cfg.DeliverPolicy = js_DeliverByStartTime;
-        cfg.OptStartTime = start_time_ns;
-    }
-    cfg.AckWait = ack_wait_ns;
-    cfg.MaxDeliver = max_deliver;
-    if (max_ack_pending > 0) cfg.MaxAckPending = max_ack_pending;
-    if (count == 1) cfg.FilterSubject = filters[0];
-    else { cfg.FilterSubjects = filters; cfg.FilterSubjectsLen = count; }
     s = js_AddConsumer(&info, h->js, stream, &cfg, NULL, err);
+    jsConsumerInfo_Destroy(info);
+    return s;
+}
+int ham_nats_consumer_update(ham_nats *h, const char *stream, const char *durable,
+                             const char **filters, int count, int64_t ack_wait_ns,
+                             int64_t max_deliver, int64_t start_time_ns, int deliver_new,
+                             int64_t max_ack_pending, jsErrCode *err) {
+    jsConsumerInfo *info = NULL;
+    jsConsumerConfig cfg;
+    natsStatus s = ham_consumer_config_init(&cfg, durable, filters, count, ack_wait_ns,
+                                            max_deliver, start_time_ns, deliver_new, max_ack_pending);
+    if (s != NATS_OK) return s;
+    s = js_UpdateConsumer(&info, h->js, stream, &cfg, NULL, err);
+    jsConsumerInfo_Destroy(info);
+    return s;
+}
+// deliver: 0 all, 1 new, 2 by start time, 3 any other policy. Filters are
+// copied NUL-separated into the caller's buffer; no C info escapes.
+typedef struct {
+    int64_t ack_wait, max_deliver, opt_start_time, max_ack_pending;
+    int deliver, ack_explicit, filter_count;
+} ham_consumer_config;
+int ham_nats_consumer_config(ham_nats *h, const char *stream, const char *name,
+                             ham_consumer_config *out, char *filters, int size, jsErrCode *err) {
+    jsConsumerInfo *info = NULL;
+    memset(out, 0, sizeof(*out));
+    natsStatus s = js_GetConsumerInfo(&info, h->js, stream, name, NULL, err);
+    if (s == NATS_OK && info->Config == NULL) s = NATS_ERR;
+    if (s == NATS_OK) {
+        jsConsumerConfig *cfg = info->Config;
+        out->ack_wait = cfg->AckWait;
+        out->max_deliver = cfg->MaxDeliver;
+        out->opt_start_time = cfg->OptStartTime;
+        out->max_ack_pending = cfg->MaxAckPending;
+        out->ack_explicit = cfg->AckPolicy == js_AckExplicit;
+        switch (cfg->DeliverPolicy) {
+        case js_DeliverAll: out->deliver = 0; break;
+        case js_DeliverNew: out->deliver = 1; break;
+        case js_DeliverByStartTime: out->deliver = 2; break;
+        default: out->deliver = 3; break;
+        }
+        const char *single[1];
+        single[0] = cfg->FilterSubject;
+        const char **list = cfg->FilterSubjects;
+        int count = cfg->FilterSubjectsLen;
+        if (count == 0 && cfg->FilterSubject && *cfg->FilterSubject) { list = single; count = 1; }
+        int used = 0;
+        for (int i = 0; s == NATS_OK && i < count; i++) {
+            size_t n = strlen(list[i]) + 1;
+            if ((size_t)(size - used) < n) { s = NATS_INSUFFICIENT_BUFFER; break; }
+            memcpy(filters + used, list[i], n);
+            used += (int)n;
+        }
+        if (s == NATS_OK) out->filter_count = count;
+    }
     jsConsumerInfo_Destroy(info);
     return s;
 }
