@@ -2,6 +2,7 @@
 package http
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import contracts "odin_test:contracts"
@@ -57,6 +58,21 @@ test_recall_feed_http_requires_bridge_and_returns_owner_ciphertext :: proc(t: ^t
 	testing.expect_value(t, doc.goal, "")
 	testing.expect(t, !strings.contains(resp.body, "\"goal\""))
 	testing.expect_value(t, body.data.next_revision, doc.revision)
+
+	if !testing.expect(t, sqlite.exec(&f.conn, fmt.tprintf(
+		`INSERT INTO chat_conversations(conversation_id,owner_user_id,created_at,updated_at)
+		VALUES('chat_feed','%s','1','1')`, owner))) { return }
+	chat := mq_http_seal("sealed chat words")
+	if !testing.expect(t, sqlite.exec(&f.conn, fmt.tprintf(
+		`INSERT INTO chat_messages(message_id,conversation_id,owner_user_id,body,created_at)
+		VALUES('msg_feed','chat_feed','%s','%s','1')`, owner, chat))) { return }
+	req.query = fmt.tprintf("after_revision=%d", doc.revision)
+	legacy := recall_feed_handler(&handlers, req)
+	testing.expect(t, legacy.status == 200 && !strings.contains(legacy.body, "msg_feed"))
+	req.query = fmt.tprintf("extended=1&after_revision=%d", doc.revision)
+	extended := recall_feed_handler(&handlers, req)
+	testing.expect(t, extended.status == 200 && strings.contains(extended.body, "msg_feed") &&
+		strings.contains(extended.body, chat) && !strings.contains(extended.body, "sealed chat words"), extended.body)
 
 	req.query = "after_revision=-1"
 	testing.expect_value(t, recall_feed_handler(&handlers, req).status, 400)

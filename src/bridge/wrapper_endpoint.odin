@@ -616,6 +616,10 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 			data := bridge_memory_proposal_hints(relay.body, rec, fetch)
 			return bridge_local_response_data(request_id, data)
 		}
+		if method == "agent.chat.read" && relay.body != "" {
+			return bridge_local_response_data(request_id, bridge_chat_attach_recall(relay.body, rec.agent_instance_id,
+				bridge_enrolled_owner_user_id_try(bridge_config.daemon_id)))
+		}
 		bridge_report_memory_write_citations(method, eff_params, relay)
 		if method == "agent.channel.read" do bridge_bot_note_read(rec.agent_instance_id, relay.body, bridge_runtime_now_ms())
 		if method == "agent.channel.send" do bridge_bot_note_reply(rec.agent_instance_id, bridge_runtime_now_ms())

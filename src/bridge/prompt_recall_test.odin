@@ -313,10 +313,11 @@ prompt_recall_config_switch_defaults_on_and_can_be_disabled :: proc(t: ^testing.
 	token_path := fmt.tprintf("%s/token", dir)
 	if !testing.expect(t, os.write_entire_file_from_string(token_path, "fixture-token") == nil) do return
 	args := []string{"ham-bridge", "--config", path, "--data-dir", dir, "--bridge-token-file", token_path}
-	for text, i in ([?]string{"[bridge]\n", "[bridge]\nrecall_prompt_context_enabled = false\n", "[bridge]\nrecall_prompt_context_enabled = true\n"}) {
+	for text, i in ([?]string{"[bridge]\n", "[bridge]\nrecall_prompt_context_enabled = false\nrecall_message_context_enabled = false\n", "[bridge]\nrecall_prompt_context_enabled = true\nrecall_message_context_enabled = true\n"}) {
 		if !testing.expect(t, os.write_entire_file(path, transmute([]byte)text) == nil) do return
 		cfg := bridge_config_from_args(args)
 		testing.expect_value(t, cfg.recall_prompt_context_enabled, i != 1)
+		testing.expect_value(t, cfg.recall_message_context_enabled, i != 1)
 	}
 }
 

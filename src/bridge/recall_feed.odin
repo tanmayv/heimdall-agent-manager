@@ -30,7 +30,7 @@ bridge_recall_feed_fetch :: proc(after: i64) -> (string, bool) {
 	buf: [32]byte
 	resp, err := bridge_http_request_retry({
 		method = .GET, url = bridge_hub_url(), path = {"api", "v1", "bridge", "recall", "documents"},
-		query = {{"after_revision", strconv.write_int(buf[:], after, 10)}}, headers = headers[:],
+		query = {{"after_revision", strconv.write_int(buf[:], after, 10)}, {"extended", "1"}}, headers = headers[:],
 	})
 	defer httpc.response_destroy(&resp)
 	if err != .None || resp.status != 200 do return "", false
@@ -42,6 +42,7 @@ bridge_recall_feed_fetch :: proc(after: i64) -> (string, bool) {
 // keyring resets the index and replays from zero.
 recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Recall_Feed_Document, kr: ^vault.Vault_Keyring) -> bool {
 	if !task_chain_search_index_delete(index, wire.id, wire.revision, wire.kind, wire.attempt_no) do return false
+	if wire.kind == "topic" do return recall_topic_replace(index, wire, kr)
 	if wire.kind == "task" && (wire.operation == "delete" || wire.history_complete) {
 		if !recall_history_delete(index, wire) do return false
 	}
@@ -102,7 +103,8 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 		d.description = strings.join({doc.description, doc.body}, "\n")
 		defer recall_feed_destroy_plain(d.description)
 		return task_chain_search_index_upsert(index, d)
-	case "comment":
+	case "comment", "message":
+		d.conversation_id = doc.conversation_id
 		d.description = doc.body
 		return task_chain_search_index_upsert(index, d)
 	case "handoff":
@@ -138,7 +140,7 @@ recall_feed_apply_page :: proc(index: ^Task_Chain_Search_Index, page: contracts.
 		}
 		switch doc.kind {
 		case "handoff": if doc.attempt_no < 1 do return false
-		case "task", "comment", "memory": if doc.attempt_no != 0 do return false
+		case "task", "comment", "memory", "topic", "message": if doc.attempt_no != 0 do return false
 		case: return false
 		}
 		if (doc.history_complete || len(doc.history) > 0) && (doc.kind != "task" || doc.operation != "upsert") do return false

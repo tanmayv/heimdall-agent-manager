@@ -926,7 +926,19 @@ process_agent_chat_fetch_or_read :: proc(ctx: rawptr, req: Request, default_mark
 	next := ""
 	for msg, i in rows { if i > 0 do strings.write_byte(&b, ','); write_message_json(&b, msg, h.content); next = msg.created_at }
 	
-	fmt.sbprintf(&b, "],\"page\":{{\"limit\":%d,\"next_cursor\":\"%s\",\"has_more\":%t}}", limit, next, len(listed) >= limit)
+
+	strings.write_byte(&b, ']')
+	if effective_instance_id == inst.agent_instance_id && unread_only {
+		if viewer, scope_err := content_service.topic_viewer(h.content, auth); scope_err.code == .None && viewer.agent {
+			strings.write_string(&b, ",\"recall_scope\":{\"conversation_id\":\"")
+			write_handler_json_string(&b, conv.conversation_id)
+			strings.write_string(&b, "\",\"project_id\":\""); write_handler_json_string(&b, viewer.project)
+			strings.write_string(&b, "\",\"template_id\":\""); write_handler_json_string(&b, viewer.role)
+			strings.write_string(&b, "\",\"chain_id\":\""); write_handler_json_string(&b, conv.chain_id)
+			strings.write_string(&b, "\"}")
+		}
+	}
+	fmt.sbprintf(&b, ",\"page\":{{\"limit\":%d,\"next_cursor\":\"%s\",\"has_more\":%t}}", limit, next, len(listed) >= limit)
 	
 	fmt.sbprintf(&b, ",\"read\":{{\"marked\":%t,\"marked_count\":%d,\"through_message_id\":\"%s\",\"through_created_at\":\"%s\"}}}}",
 	    mark_read, marked_count, through_message_id, through_created_at)
@@ -1011,6 +1023,14 @@ agent_action_context_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	auth, inst, ok, resp := require_instance_action_auth(h, req)
 	if !ok do return resp
 	conv, conv_ok, _ := content_service.get_conversation_by_instance(h.content, auth, inst.agent_instance_id)
+	if jsonx.extract_bool(json_object_raw(req.body, "params"), "recall_audience_only", false) {
+		viewer, err := content_service.topic_viewer(h.content, auth)
+		if err.code != .None do return respond_error(err, req.request_id)
+		wire := struct {agent_instance_id, project_id, template_id, conversation_id, chain_id: string}{
+			inst.agent_instance_id, viewer.project, viewer.role, conv.conversation_id if conv_ok else "", inst.chain_id,
+		}
+		return respond_success_typed(wire, req.request_id, auth_ctx_server_time(req))
+	}
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"agent_instance_id\":\""); write_handler_json_string(&b, inst.agent_instance_id)
 	strings.write_string(&b, "\",\"agent_id\":\""); write_handler_json_string(&b, inst.agent_id)

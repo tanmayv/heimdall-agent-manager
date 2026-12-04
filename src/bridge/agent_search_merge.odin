@@ -5,6 +5,7 @@ import "core:crypto/hash"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -50,12 +51,14 @@ bridge_agent_search_local_plan :: proc(params: json.Object, owner: string) -> Ag
 	if limit, ok := params["limit"].(json.Integer); ok && limit > 0 {
 		plan.limit = int(min(limit, TASK_CHAIN_SEARCH_RPC_MAX_LIMIT))
 	}
-	if owner == "" || plan.query == "" || agent_search_csv(params, "conversation_ids") != "" do return plan
+	if owner == "" || plan.query == "" do return plan
 	scopes := agent_search_csv(params, "scopes")
 	kinds := make([dynamic]string, context.temp_allocator)
 	all := scopes == ""
 	for scope in strings.split(scopes, ",", context.temp_allocator) {
 		if scope == "all" do all = true
+		if scope == "message" || scope == "chat-message" { append(&kinds, "message"); continue }
+		if scope == "topic" || scope == "topic-section" { append(&kinds, "topic-section"); continue }
 		switch domain.normalize_search_type(scope) {
 		case "task-chain": append(&kinds, "task-chain")
 		case "task": append(&kinds, "task", "handoff", "decision", "dead_end", "hiccup")
@@ -63,7 +66,14 @@ bridge_agent_search_local_plan :: proc(params: json.Object, owner: string) -> Ag
 		case "memory": append(&kinds, "memory")
 		}
 	}
-	if all do append(&kinds, "task-chain", "task", "handoff", "decision", "dead_end", "comment", "memory", "hiccup")
+	if all do append(&kinds, "task-chain", "task", "handoff", "decision", "dead_end", "comment", "memory", "hiccup", "message", "topic-section")
+	if agent_search_csv(params, "conversation_ids") != "" {
+		// A positive conversation filter selects chat only, never tasks or
+		// topics that happen to share the conversation's project.
+		if !slice.contains(kinds[:], "message") do return plan
+		resize(&kinds, 0)
+		append(&kinds, "message")
+	}
 	if len(kinds) == 0 do return plan
 	plan.filter = {
 		owner = owner, kinds = strings.join(kinds[:], ",", context.temp_allocator),
@@ -101,7 +111,7 @@ agent_search_request_fingerprint :: proc(plan: Agent_Search_Local_Plan, object: 
 	f := plan.filter
 	encoded, err := json.marshal([?]string{
 		agent_instance_id, plan.query, f.owner, f.projects, f.chains, f.tasks, f.not_projects, f.not_chains, f.not_tasks,
-		f.exclude, agent_search_csv(object, "scopes"), agent_search_csv(object, "not_in_conversation_ids"),
+		f.viewer_project, f.viewer_template, f.conversation, f.exclude, agent_search_csv(object, "scopes"), agent_search_csv(object, "not_in_conversation_ids"),
 		agent_search_csv(object, "conversation_ids"),
 		string(object["near_project_id"].(json.String) or_else ""),
 		string(object["near_chain_id"].(json.String) or_else ""),
@@ -203,7 +213,7 @@ agent_search_scope_route :: proc(raw: string) -> (hub_only, ignored_hub, valid: 
 	if raw == "" do return false, false, true
 	local, hub := false, false
 	for token in strings.split(raw, ",", context.temp_allocator) {
-		if token == "all" {
+		if token == "all" || token == "topic" || token == "topic-section" || token == "message" || token == "chat-message" {
 			local = true
 			continue
 		}
@@ -218,9 +228,9 @@ agent_search_scope_route :: proc(raw: string) -> (hub_only, ignored_hub, valid: 
 
 Bridge_Agent_Search_Relay :: #type proc(path: []string, method, params: string, rec: Bridge_Local_Agent_Token_Record, timeout_ms: int) -> Bridge_Local_Relay_Result
 
-bridge_agent_search_rpc :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
+bridge_agent_search_rpc :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
 	reply := bridge_agent_search_rpc_via(request_id, params, rec, bridge_enrolled_owner_user_id(bridge_config.daemon_id),
-		&bridge_task_chain_search_state, bridge_local_relay_agent_envelope)
+		&bridge_task_chain_search_state, bridge_local_relay_agent_envelope, audience_for = fetch)
 	ids := agent_search_returned_memory_ids(reply)
 	if len(ids) != 0 {
 		credential := bridge_credential_snapshot()
@@ -249,7 +259,7 @@ agent_search_returned_memory_ids :: proc(reply: string) -> []string {
 
 bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, owner: string,
 	state: ^Task_Chain_Search_State, relay_search: Bridge_Agent_Search_Relay,
-	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector) -> string {
+	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience_for: Bridge_Hub_Fetch = nil) -> string {
 	params := params if strings.trim_space(params) != "" else "{}"
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
@@ -270,6 +280,19 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 		return bridge_local_response_data(request_id, relay.body)
 	}
 	if owner == "" do return bridge_local_response_error(request_id, "search_unavailable", "Bridge owner is unavailable")
+	if audience_for != nil && (strings.contains(plan.filter.kinds, "topic-section") || strings.contains(plan.filter.kinds, "message")) {
+		audience := bridge_recall_audience(rec, audience_for)
+		plan.filter.viewer_project = audience.project_id
+		plan.filter.viewer_template = audience.template_id
+		plan.filter.conversation = audience.conversation_id
+		includes := agent_search_csv(object, "conversation_ids")
+		excludes := agent_search_csv(object, "not_in_conversation_ids")
+		ta := context.temp_allocator
+		if (includes != "" && !slice.contains(strings.split(includes, ",", ta), audience.conversation_id)) ||
+		   (excludes != "" && slice.contains(strings.split(excludes, ",", ta), audience.conversation_id)) {
+			plan.filter.conversation = ""
+		}
+	}
 
 	fingerprint := agent_search_request_fingerprint(plan, object, rec.agent_instance_id)
 	if fingerprint == "" do return bridge_local_response_error(request_id, "search_unavailable", "Could not bind search cursor")

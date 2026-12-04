@@ -221,3 +221,45 @@ test_recall_feed_refreshes_metadata_without_resealing :: proc(t: ^testing.T) {
 		testing.expect_value(t, memory.project_ids[1], "two")
 	}
 }
+
+@(test)
+test_recall_extended_feed_backfill_survives_retry_without_resetting_cursor :: proc(t: ^testing.T) {
+	conn, ok := tmpl_clone_migrated(t)
+	if !ok do return
+	defer close(&conn)
+	impl: Taskchain_Repo_SQLite
+	repo := new_taskchain_repository(&impl, &conn)
+	token := recall_fixture_envelope("cannot appear as plaintext in the feed")
+	for sql in ([]string{
+		`INSERT INTO chat_conversations(conversation_id,owner_user_id,created_at,updated_at) VALUES('chat_old','recall_a','1','1');`,
+		fmt.tprintf(`INSERT INTO chat_messages(message_id,conversation_id,owner_user_id,body,created_at)
+			VALUES('msg_old','chat_old','recall_a','%s','1');`, token),
+		fmt.tprintf(`INSERT INTO knowledge_topics(topic_id,owner_user_id,key_tag,sealed_key,header,sections_json)
+			VALUES('ktop_old','recall_a','tag','%s','%s','["%s"]');`, token, token, token),
+		fmt.tprintf(`INSERT INTO memories(memory_id,owner_user_id,status,title,body,created_at,updated_at)
+			VALUES('mem_old','recall_a','active','%s','%s','1','1');`, token, token),
+		`DELETE FROM recall_search_changes WHERE kind IN ('message','topic');`,
+	}) {
+		if !testing.expect(t, exec(&conn, sql)) do return
+	}
+	before, err := iface.taskchain_recall_feed_page(&repo, "recall_a", 0, 10)
+	if !testing.expect(t, err.code == .None && len(before.documents) == 1) do return
+	for _ in 0..<2 {
+		if !testing.expect(t, exec(&conn, MIGRATION_325_RECALL_TOPICS_CHAT)) do return
+	}
+	tail, tail_err := iface.taskchain_recall_feed_page(&repo, "recall_a", before.next_revision, 10)
+	if !testing.expect(t, tail_err.code == .None && len(tail.documents) == 2) do return
+	testing.expect(t, tail.documents[0].revision > before.next_revision && tail.documents[1].revision > tail.documents[0].revision)
+	testing.expect_value(t, tail.documents[0].body, token)
+	testing.expect_value(t, tail.documents[0].conversation_id, "chat_old")
+	testing.expect_value(t, tail.documents[1].topic.header, token)
+	if testing.expect(t, len(tail.documents[1].topic.sections) == 1) do testing.expect_value(t, tail.documents[1].topic.sections[0], token)
+	old_client, old_err := iface.taskchain_recall_feed_page(&repo, "recall_a", before.next_revision, 10, false)
+	testing.expect(t, old_err.code == .None && len(old_client.documents) == 0 && old_client.next_revision == before.next_revision)
+	if !testing.expect(t, exec(&conn, "UPDATE chat_messages SET body='legacy replacement' WHERE message_id='msg_old';")) do return
+	delta, delta_err := iface.taskchain_recall_feed_page(&repo, "recall_a", tail.next_revision, 10)
+	if testing.expect(t, delta_err.code == .None && len(delta.documents) == 1) {
+		testing.expect_value(t, delta.documents[0].operation, "delete")
+		testing.expect_value(t, delta.documents[0].body, "")
+	}
+}

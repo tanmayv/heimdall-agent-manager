@@ -553,15 +553,27 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
         kr,unlocked:=acp_chat_keyring();if !unlocked do return false
         ids:=make([dynamic]string,allocator=context.temp_allocator)
         accepted:=true
+        audience, own:=recall_chat_audience(data,chat.r.rec.agent_instance_id)
+        recall_deadline:=time.tick_add(time.tick_now(),RECALL_MESSAGE_BUDGET)
+        owner:=bridge_enrolled_owner_user_id_try(bridge_config.daemon_id)
         for value in rows {
             row,_:=value.(json.Object)
             id:=acp_event_string(row,"message_id")
             save_streamed_reply: bool
             text,opened:=acp_chat_input_text(row,&kr,&save_streamed_reply)
             if !opened || id=="" { accepted=false;break }
-            raw:=acp_event_json(struct{id,text,voice_input_id:string}{id,text,id if save_streamed_reply else ""})
-            queued:=acp_chat_call(chat,strings.concatenate({"chat_queue:",raw},context.temp_allocator))
-            crypto.zero_explicit(raw_data(raw),len(raw));crypto.zero_explicit(raw_data(text),len(text))
+            queued:=false
+            if own && recall_chat_message(row) {
+                block:=bridge_message_recall(&bridge_task_chain_search_state,bridge_config.recall_message_context_enabled,
+                    owner,text,id,acp_event_string(row,"created_at"),audience,recall_deadline)
+                if block!="" && len(text)+len(block)+2<=BRIDGE_INBOX_TEXT_MAX {
+                    enriched:=strings.concatenate({text,"\n\n",block},context.temp_allocator)
+                    queued=acp_chat_queue_input(chat,id,enriched,save_streamed_reply)
+                    crypto.zero_explicit(raw_data(enriched),len(enriched))
+                }
+            }
+            if !queued do queued=acp_chat_queue_input(chat,id,text,save_streamed_reply)
+            crypto.zero_explicit(raw_data(text),len(text))
             if !queued { accepted=false;break }
             append(&ids,id)
         }
@@ -576,6 +588,16 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
         if !acp_chat_call(chat,strings.concatenate({"chat_ack:",ack},context.temp_allocator)) do return false
     }
     return false
+}
+
+acp_chat_queue_input :: proc(chat:^ACP_Chat,id,text:string,save_streamed_reply:bool) -> bool {
+    raw:=acp_event_json(struct{id,text,voice_input_id:string}{id,text,id if save_streamed_reply else ""})
+    arg:=strings.concatenate({"chat_queue:",raw},context.temp_allocator)
+    defer {
+        crypto.zero_explicit(raw_data(raw),len(raw))
+        crypto.zero_explicit(raw_data(arg),len(arg))
+    }
+    return acp_chat_call(chat,arg)
 }
 
 acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,save_streamed_reply: ^bool = nil) -> (string,bool) {

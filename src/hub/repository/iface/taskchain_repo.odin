@@ -10,7 +10,7 @@ Task_Chain_List_Pinned_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) 
 Task_Chain_Save_Proc :: proc(ctx: rawptr, chain: domain.Task_Chain) -> (domain.Task_Chain, bool, domain.Domain_Error)
 Task_Chain_Search_Latest_Revision_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> (i64, domain.Domain_Error)
 Task_Chain_Search_List_Changes_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, after_revision: i64, limit: int) -> ([]domain.Task_Chain_Search_Change, domain.Domain_Error)
-Recall_Feed_Page_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, after_revision: i64, limit: int) -> (contracts.Recall_Feed_Page, domain.Domain_Error)
+Recall_Feed_Page_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, after_revision: i64, limit: int, extended: bool) -> (contracts.Recall_Feed_Page, domain.Domain_Error)
 Task_Save_Proc :: proc(ctx: rawptr, task: domain.Task) -> (domain.Task, bool, domain.Domain_Error)
 Task_Get_Proc :: proc(ctx: rawptr, task_id: domain.Task_ID) -> (domain.Task, bool, domain.Domain_Error)
 Task_List_By_Chain_Proc :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, owner_user_id: domain.User_ID) -> ([]domain.Task, domain.Domain_Error)
@@ -185,9 +185,9 @@ taskchain_search_latest_revision :: proc(repo: ^Taskchain_Repository, owner_user
 }
 
 // Page and all referenced strings use the request's temp allocator.
-taskchain_recall_feed_page :: proc(repo: ^Taskchain_Repository, owner_user_id: domain.User_ID, after_revision: i64, limit: int) -> (contracts.Recall_Feed_Page, domain.Domain_Error) {
+taskchain_recall_feed_page :: proc(repo: ^Taskchain_Repository, owner_user_id: domain.User_ID, after_revision: i64, limit: int, extended := true) -> (contracts.Recall_Feed_Page, domain.Domain_Error) {
 	if repo == nil || repo.recall_feed_page == nil do return {}, domain.domain_error(.Internal_Error, "recall feed is not configured")
-	return repo.recall_feed_page(repo.ctx, owner_user_id, after_revision, limit)
+	return repo.recall_feed_page(repo.ctx, owner_user_id, after_revision, limit, extended)
 }
 
 taskchain_search_list_changes :: proc(repo: ^Taskchain_Repository, owner_user_id: domain.User_ID, after_revision: i64, limit: int) -> ([]domain.Task_Chain_Search_Change, domain.Domain_Error) {

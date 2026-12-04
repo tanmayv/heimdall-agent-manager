@@ -76,6 +76,7 @@ Bridge_Config :: struct {
 	// enabled-by-default.
 	local_proxy_configured: bool,
 	local_proxy_enabled: bool,
+	recall_message_context_configured, recall_message_context_enabled: bool,
 	recall_prompt_context_configured: bool,
 	recall_prompt_context_enabled: bool,
 	browser_cdp_port: u16,
@@ -417,6 +418,9 @@ parse_bridge_key :: proc(key, value: string, cfg: ^Bridge_Config) {
 		if port, ok := strconv.parse_int(value); ok && port > 0 && port <= 65535 do cfg.browser_cdp_port = u16(port)
 	case "local_proxy_enabled":
 		cfg.local_proxy_enabled = parse_bool(value); cfg.local_proxy_configured = true
+	case "recall_message_context_enabled":
+		cfg.recall_message_context_enabled = parse_bool(value)
+		cfg.recall_message_context_configured = true
 	case "recall_prompt_context_enabled":
 		cfg.recall_prompt_context_enabled = parse_bool(value)
 		cfg.recall_prompt_context_configured = true

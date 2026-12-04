@@ -2423,11 +2423,13 @@ bootstrap_manifest_json_for_bridge :: proc(service: ^Agent_Service, owner: domai
 	write_service_json_string(&b, inst.agent_instance_id)
 	strings.write_string(&b, "\",\"agent_id\":\""); write_service_json_string(&b, agent.agent_id)
 	strings.write_string(&b, "\",\"agent_name\":\""); write_service_json_string(&b, agent.name)
+	strings.write_string(&b, "\",\"template_id\":\""); write_service_json_string(&b, agent.template_id)
 	strings.write_string(&b, "\",\"role\":\""); write_service_json_string(&b, instance_role)
 	strings.write_string(&b, "\",\"chain_id\":\""); write_service_json_string(&b, inst.chain_id)
 	strings.write_string(&b, "\",\"chain_title\":\""); write_service_json_string(&b, chain.title)
 	strings.write_string(&b, "\",\"coordinator_agent_instance_id\":\""); write_service_json_string(&b, chain.coordinator_agent_instance_id)
 	strings.write_string(&b, "\",\"project_id\":\""); write_service_json_string(&b, string(inst.project_id))
+	strings.write_string(&b, "\",\"conversation_id\":\""); write_service_json_string(&b, inst.conversation_id)
 	strings.write_string(&b, "\",\"project_path\":\""); write_service_json_string(&b, inst.project_path)
 	// The scheduler wake builds its launch from this descriptor alone, so it must
 	// carry the instance's provider/model; without them every wake failed at spawn
@@ -2715,7 +2717,8 @@ render_agent_manifest :: proc(service: ^Agent_Service, owner: domain.User_ID, ag
 	// bootstrap_version = sha256(concat of input hashes) in a stable order. BT-6:
 	// the per-fragment sections are gone; the version now folds each skill
 	// (name=hash), the single template hash, the memory_md hash, and each variable (name=hash), so the
-	// ETag changes iff the template, a variable value, the memory set, or the skill set changes.
+	// The ETag also binds the template ID, since identical template text can
+	// confer different topic scope.
 	vb := strings.builder_make()
 	defer strings.builder_destroy(&vb)
 	for item in skills_list {
@@ -2723,6 +2726,7 @@ render_agent_manifest :: proc(service: ^Agent_Service, owner: domain.User_ID, ag
 		strings.write_string(&vb, item.hash); strings.write_byte(&vb, '\n')
 	}
 	strings.write_string(&vb, "template="); strings.write_string(&vb, template_hash); strings.write_byte(&vb, '\n')
+	strings.write_string(&vb, "template_id="); strings.write_string(&vb, agent.template_id); strings.write_byte(&vb, '\n')
 	strings.write_string(&vb, "memory_entries="); strings.write_string(&vb, agent_mem_entries_hash); strings.write_byte(&vb, '\n')
 	strings.write_string(&vb, "memory_md="); strings.write_string(&vb, agent_mem_hash); strings.write_byte(&vb, '\n')
 	for v in variables {
@@ -2735,6 +2739,7 @@ render_agent_manifest :: proc(service: ^Agent_Service, owner: domain.User_ID, ag
 	strings.write_string(&b, "{\"protocol\":2,\"version\":\"")
 	write_service_json_string(&b, version)
 	strings.write_string(&b, "\",\"agent_id\":\""); write_service_json_string(&b, agent.agent_id)
+	strings.write_string(&b, "\",\"template_id\":\""); write_service_json_string(&b, agent.template_id)
 	strings.write_string(&b, "\",\"role\":\""); write_service_json_string(&b, "coordinator" if is_coordinator else "worker")
 	strings.write_string(&b, "\",\"provider\":\""); write_service_json_string(&b, provider)
 	strings.write_string(&b, "\",\"project_id\":\""); write_service_json_string(&b, project_id)

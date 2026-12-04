@@ -158,6 +158,21 @@ test_bootstrap_render_agent_manifest_includes_memory_md :: proc(t: ^testing.T) {
 	testing.expect(t, version != "")
 }
 
+@(test)
+test_bootstrap_manifest_version_binds_topic_role_even_for_same_template_text :: proc(t: ^testing.T) {
+	agent := domain.Agent{agent_id="agt_topic", name="Worker", owner_user_id="user_1", template_id="tmpl_scope_a"}
+	hash_a := bootstrap_template_hash(agent.template_id)
+	a, av := render_agent_manifest(nil, "user_1", agent, false, "claude", "proj_1", "brg_1")
+	defer { delete(a); delete(av) }
+	agent.template_id = "tmpl_scope_b"
+	testing.expect_value(t, bootstrap_template_hash(agent.template_id), hash_a)
+	b, bv := render_agent_manifest(nil, "user_1", agent, false, "claude", "proj_1", "brg_1")
+	defer { delete(b); delete(bv) }
+	testing.expect(t, av != bv && strings.contains(a, `"template_id":"tmpl_scope_a"`) &&
+		strings.contains(b, `"template_id":"tmpl_scope_b"`))
+}
+
+
 // Repository reads own every text column, including fields the capability probe
 // never inspects. Repeated warm polls must release the entire row.
 @(test)

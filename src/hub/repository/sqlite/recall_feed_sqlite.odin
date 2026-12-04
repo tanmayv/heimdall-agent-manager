@@ -13,32 +13,40 @@ RECALL_FEED_QUERY :: `
 WITH page AS (
   SELECT revision, owner_user_id, kind, entity_id, attempt_no, operation
   FROM recall_search_changes
-  WHERE owner_user_id = ? AND revision > ?
-  ORDER BY revision LIMIT ?
+  WHERE owner_user_id = ?1 AND revision > ?2
+    AND (?4 <> 0 OR kind NOT IN ('message', 'topic'))
+  ORDER BY revision LIMIT ?3
 )
 SELECT p.revision, p.operation, p.kind, p.entity_id, p.attempt_no,
-       COALESCE(t.task_id, h.task_id, c.comment_id, m.memory_id),
+       COALESCE(t.task_id, h.task_id, c.comment_id, m.memory_id, room.conversation_id, topic.topic_id),
        COALESCE(t.task_id, h.task_id, c.task_id),
-       COALESCE(t.chain_id, h.chain_id, c.chain_id),
-       COALESCE(t.updated_at, h.written_at, c.updated_at, m.updated_at),
+       COALESCE(t.chain_id, h.chain_id, c.chain_id, room.chain_id),
+       COALESCE(t.updated_at, h.written_at, c.updated_at, m.updated_at, msg.created_at),
        COALESCE(t.title, m.title), t.brief_json, h.body_json, m.description,
-       COALESCE(c.body, m.body), p.owner_user_id,
-       chain.work_project_id, m.project_ids,
+       COALESCE(c.body, m.body, msg.body), p.owner_user_id,
+       COALESCE(room.project_id, topic.project_id, chain.work_project_id), m.project_ids,
        COALESCE(author.agent_id, t.assignee_agent_id, parent.assignee_agent_id),
        COALESCE(t.state, parent.state, m.status),
-       COALESCE(t.created_at, h.written_at, c.created_at, m.created_at), m.agent_ids, t.description
+       COALESCE(t.created_at, h.written_at, c.created_at, m.created_at, msg.created_at), m.agent_ids, t.description,
+       room.conversation_id, topic.template_id, topic.header, topic.sections_json, topic.freshness, topic.sealed_key
 FROM page p
 LEFT JOIN tasks t ON p.kind = 'task' AND t.task_id = p.entity_id AND t.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN task_attempt_facets h ON p.kind = 'handoff' AND h.kind = 'handoff' AND h.task_id = p.entity_id AND h.attempt_no = p.attempt_no AND h.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN task_comments c ON p.kind = 'comment' AND c.comment_id = p.entity_id AND c.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN memories m ON p.kind = 'memory' AND m.memory_id = p.entity_id AND m.owner_user_id = p.owner_user_id AND m.status = 'active' AND p.operation = 'upsert'
+LEFT JOIN chat_messages msg ON p.kind = 'message' AND msg.message_id = p.entity_id
+  AND msg.owner_user_id = p.owner_user_id AND msg.message_status = 'complete'
+  AND msg.direction IN ('user_to_agent', 'agent_to_user') AND p.operation = 'upsert'
+LEFT JOIN chat_conversations room ON room.conversation_id = msg.conversation_id AND room.owner_user_id = p.owner_user_id
+LEFT JOIN knowledge_topics topic ON p.kind = 'topic' AND topic.topic_id = p.entity_id
+  AND topic.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
 LEFT JOIN tasks parent ON parent.task_id = COALESCE(h.task_id, c.task_id) AND parent.owner_user_id = p.owner_user_id
 LEFT JOIN agent_instances author ON author.agent_instance_id = c.author_agent_instance_id AND author.owner_user_id = p.owner_user_id
 LEFT JOIN task_chains chain ON chain.chain_id = COALESCE(t.chain_id, h.chain_id, c.chain_id) AND chain.owner_user_id = p.owner_user_id
 ORDER BY p.revision;
 `
 
-recall_feed_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, after_revision: i64, limit: int) -> (contracts.Recall_Feed_Page, domain.Domain_Error) {
+recall_feed_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, after_revision: i64, limit: int, extended: bool) -> (contracts.Recall_Feed_Page, domain.Domain_Error) {
 	if owner == "" do return {}, domain.domain_error(.Unauthenticated, "authenticated owner is required")
 	if after_revision < 0 do return {}, domain.domain_error(.Validation_Failed, "after_revision must be non-negative")
 	bounded := clamp(limit, 1, contracts.Recall_Feed_Max_Limit)
@@ -53,6 +61,7 @@ recall_feed_page_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, after_revisi
 	bind_text(stmt, 1, string(owner))
 	sqlite3_bind_int64(stmt, 2, after_revision)
 	sqlite3_bind_int64(stmt, 3, i64(bounded + 1))
+	sqlite3_bind_int64(stmt, 4, 1 if extended else 0)
 
 	documents := make([dynamic]contracts.Recall_Feed_Document, 0, bounded, context.temp_allocator)
 	page := contracts.Recall_Feed_Page{next_revision = after_revision}
@@ -128,6 +137,26 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 		doc.summary = recall_feed_string(handoff, "summary", &malformed)
 		doc.decisions = recall_feed_array(handoff, "decisions", &malformed)
 		doc.dead_ends = recall_feed_array(handoff, "dead_ends", &malformed)
+	case "message":
+		doc.conversation_id = clone(stmt, 22)
+		doc.body = recall_feed_envelope(column_text_unowned(stmt, 13), &malformed)
+		if doc.body == "" do return tombstone
+	case "topic":
+		doc.topic = {
+			topic_id = doc.id, project_id = doc.project_id, template_id = clone(stmt, 23),
+			header = recall_feed_envelope(column_text_unowned(stmt, 24), &malformed),
+			freshness = recall_feed_envelope(column_text_unowned(stmt, 26), &malformed),
+			sealed_key = recall_feed_envelope(column_text_unowned(stmt, 27), &malformed),
+		}
+		sections: []string
+		if doc.topic.header == "" || doc.topic.sealed_key == "" || json.unmarshal_string(column_text_unowned(stmt, 25), &sections, allocator = context.temp_allocator) != nil {
+			return tombstone
+		}
+		for &section in sections {
+			section = recall_feed_envelope(section, &malformed)
+			if section == "" do return tombstone
+		}
+		doc.topic.sections = sections
 	case "comment":
 		doc.body = recall_feed_envelope(column_text_unowned(stmt, 13), &malformed)
 	case "memory":

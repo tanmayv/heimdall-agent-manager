@@ -40,7 +40,7 @@ bridge_bootstrap_fileset_store_put :: proc(instance_id, provider: string, files:
 	if bridge_bootstrap_filesets == nil do bridge_bootstrap_filesets = make(map[string]Bridge_Bootstrap_Fileset_Entry)
 	// Free any prior set for this instance.
 	if existing, ok := bridge_bootstrap_filesets[instance_id]; ok {
-		for f in existing.files { delete(f.file_id); delete(f.relative_path); delete(f.content) }
+		for f in existing.files { delete(f.file_id); delete(f.relative_path); recall_feed_destroy_plain(f.content) }
 		delete(existing.files)
 		delete(existing.instance_id)
 		delete(existing.provider)
@@ -48,15 +48,46 @@ bridge_bootstrap_fileset_store_put :: proc(instance_id, provider: string, files:
 	}
 	cloned := make([dynamic]Bridge_Bootstrap_File)
 	for f in files {
+		content := f.content
+		topic_bytes := f.topic_bytes
+		if topic_bytes > 0 && !bridge_bootstrap_topic_generation_current(f.topic_generation) {
+			content = content[:len(content)-f.topic_bytes]
+			topic_bytes = 0
+		}
 		append(&cloned, Bridge_Bootstrap_File{
 			file_id       = strings.clone(f.file_id),
 			relative_path = strings.clone(f.relative_path),
 			kind          = f.kind, // string literal, not owned
-			content       = strings.clone(f.content),
+			content       = strings.clone(content),
+			topic_bytes   = topic_bytes,
+			topic_generation = f.topic_generation,
 			mode          = f.mode,
 		})
 	}
 	bridge_bootstrap_filesets[strings.clone(instance_id)] = Bridge_Bootstrap_Fileset_Entry{instance_id = strings.clone(instance_id), provider = strings.clone(provider), files = cloned}
+}
+
+bridge_bootstrap_topic_generation_current :: proc(generation: i64) -> bool {
+	state := &bridge_task_chain_search_state
+	if !sync.rw_mutex_try_shared_lock(&state.mutex) do return false
+	defer sync.rw_mutex_shared_unlock(&state.mutex)
+	return !state.vault_locked && state.vault_generation == generation
+}
+
+// Already materialized run-directory files are outside the index. Scrub any
+// unpublished topic suffix kept in the in-memory wrapper bootstrap store.
+bridge_bootstrap_forget_topic_context :: proc() {
+	sync.mutex_lock(&bridge_bootstrap_fileset_mutex)
+	defer sync.mutex_unlock(&bridge_bootstrap_fileset_mutex)
+	for _, entry in bridge_bootstrap_filesets {
+		for &file in entry.files {
+			if file.topic_bytes == 0 || bridge_bootstrap_topic_generation_current(file.topic_generation) do continue
+			base := strings.clone(file.content[:len(file.content)-file.topic_bytes])
+			recall_feed_destroy_plain(file.content)
+			file.content = base
+			file.topic_bytes = 0
+		}
+	}
 }
 
 // bridge_bootstrap_fileset_list returns the file metadata (no content) for an

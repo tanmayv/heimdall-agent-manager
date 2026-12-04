@@ -80,8 +80,12 @@ keystore_store_in_memory_vault_keyring :: proc(bridge_id: string, data: []byte) 
 
 // keystore_read_in_memory_vault_keyring returns the cached keyring only when it
 // was stored for bridge_id. The caller wipes the result.
-keystore_read_in_memory_vault_keyring :: proc(bridge_id: string) -> (kr: vault.Vault_Keyring, ok: bool) {
-	sync.mutex_lock(&g_keystore_mu)
+keystore_read_in_memory_vault_keyring :: proc(bridge_id: string, optional := false) -> (kr: vault.Vault_Keyring, ok: bool) {
+	if optional {
+		if !sync.mutex_try_lock(&g_keystore_mu) do return {}, false
+	} else {
+		sync.mutex_lock(&g_keystore_mu)
+	}
 	defer sync.mutex_unlock(&g_keystore_mu)
 	if !g_keystore_in_memory_set || g_keystore_in_memory_buffer.ptr == nil do return {}, false
 	if string(g_keystore_in_memory_owner_buf[:g_keystore_in_memory_owner_len]) != bridge_id do return {}, false

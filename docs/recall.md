@@ -3,15 +3,15 @@
 `ham-ctl recall "why did we reject that timeout?" --token-budget 1800` calls
 `agent.recall` and returns ranked excerpts with source IDs and warnings. Use
 `ham-ctl search "literal phrase" --scope task,comment` for exact-first, paged
-results. The local paths share the same ranker. Exact ID, title and phrase
-matches come first. The `task` scope also includes handoffs, decisions, dead
+results. The local paths share the same ranker. Exact IDs come first, then
+text-matching topic sections, then ordinary title and phrase matches. The `task` scope also includes handoffs, decisions, dead
 ends and hiccups. A qualified source ID (including a task-derived source ID)
 can be passed back as an exact query. Then reciprocal rank fusion combines FTS5 BM25 and brute-force
 cosine top lists, with bounded recency, type and optional `--near-*-id` boosts.
 Each candidate arm is capped at 256 hits. Stable IDs break ties. Search pins the ranking time and snapshot across pages.
 
 Default, mixed and local agent search scopes do not relay the query. An explicit
-selection made only of Hub scopes (conversation, message, agent, agent_instance,
+selection made only of Hub scopes (conversation, agent, agent_instance,
 project, artifact or skill) still uses Hub lexical search and sends it the query.
 Human-mode search is unchanged and uses Hub lexical search. Recall never
 relays query text or excerpts, and rejects Hub-only scope selections. Mixed
@@ -73,6 +73,40 @@ switch or disable invalidates the old cache before the new setting is committed.
 Vault reset, retirement and prune remove it with the scoped vault state.
 Ordinary lock and shutdown preserve only the sealed cache on disk. No Hub-hosted
 vector index or Hub-side embedding service is involved.
+
+## Knowledge topics and message context
+
+When the local feed is ready, the Bridge adds an **About the user** block
+from the global `about-the-user` topic (up to 2,048 UTF-8 bytes) and a
+**Knowledge topics** index (up to 1,536 bytes) to `MEMORY.md`. Neither
+uses the ordinary memory budget. Topics follow the agent's project and
+template scope. Pinned topics come first, followed by matches to the task
+or latest conversation message, topics used during this Bridge session,
+and most recently updated topics. Each entry has a `ham-ctl topic show`
+command. If the list overflows, `ham-ctl topic list` shows the rest.
+
+Recall gives text-matching sections priority over ordinary results, while
+a copied citation ID still opens its exact source first. For example,
+`ham-ctl recall "How do we recover the WAL?" --scope topic` searches
+topic sections. The Bridge resolves audience metadata from the Hub
+without sending the query, and falls back to global topics if routing
+metadata is unavailable. Chat citations are limited to the agent's own
+conversation. Topic usage ordering resets with the vault index.
+
+New user messages can also include **Context you may need**, with up to
+five cited topic sections or earlier conversation messages. The Bridge
+does not fetch or run a model on this delivery path. If the vault, scope,
+index or short query window is unavailable, the original message still
+arrives unchanged. The Hub feed transmits only sealed content, and older
+Bridges continue receiving the original feed kinds. Set
+`recall_message_context_enabled = false` under `[bridge]` to disable the
+attachment without disabling explicit recall or topic delivery.
+
+The separation between a pinned profile and a compact discovery index was
+adapted from Synap Core's profile overview and compaction design
+(`synap/cloud/application/profile`, `synap/cloud/application/compaction`,
+revision `9eb5159`). Heimdall reads current, user-controlled topics
+locally instead of generating or maintaining profile versions.
 
 ## Recall in task prompts
 

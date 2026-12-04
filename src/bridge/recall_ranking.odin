@@ -91,8 +91,15 @@ Recall_Scored_Hit :: struct {
 
 recall_order_less :: proc(a, b: Recall_Scored_Hit) -> bool {
 	ax, bx := a.row.exact != 0, b.row.exact != 0
+	// An exact copied citation is authoritative, even over a matching topic.
+	ai, bi := ax && a.row.hit.score == 3, bx && b.row.hit.score == 3
+	if ai != bi do return ai
+	// Text-matching topics answer questions directly. Vector-only topics
+	// stay in the normal ranker and cannot swamp phrase or title matches.
+	at := a.row.hit.kind == "topic-section" && (ax || a.row.lexical != 0)
+	bt := b.row.hit.kind == "topic-section" && (bx || b.row.lexical != 0)
+	if at != bt do return at
 	if ax != bx do return ax
-	// Exact arm score is identifier > title equality > literal phrase.
 	if ax && a.row.hit.score != b.row.hit.score do return a.row.hit.score > b.row.hit.score
 	// At the same match tier keep explicit evidence ahead of derived hiccups.
 	ah, bh := a.row.hit.kind == "hiccup", b.row.hit.kind == "hiccup"

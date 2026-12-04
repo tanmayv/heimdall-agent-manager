@@ -39,6 +39,8 @@ Recall_Feed_Document :: struct {
 	dead_ends: []string `json:"dead_ends,omitempty"`,
 	description: string `json:"description,omitempty"`,
 	body: string `json:"body,omitempty"`,
+	conversation_id: string `json:"conversation_id,omitempty"`,
+	topic: Topic_Sealed `json:"topic,omitempty"`,
 	history_attempt_limit: int `json:"history_attempt_limit,omitempty"`,
 	history_complete: bool `json:"history_complete,omitempty"`,
 	history: []Recall_Feed_History_Source `json:"history,omitempty"`,

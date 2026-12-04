@@ -73,7 +73,7 @@ bridge_recall_bundle :: proc(hits: []Task_Chain_Search_Hit, budget: int, fingerp
 }
 
 bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^Task_Chain_Search_State,
-	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector) -> (string, []string) {
+	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience: Recall_Audience = {}) -> (string, []string) {
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
 	object, ok := value.(json.Object)
@@ -100,8 +100,8 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 	initial_generation, unlocked := bridge_recall_index_admission(state)
 	vector: Recall_Query_Vector
 	if unlocked do vector = vector_for(state, plan.query, buffer[:])
-	sync.rw_mutex_shared_lock(&state.mutex)
-	defer sync.rw_mutex_shared_unlock(&state.mutex)
+	sync.rw_mutex_lock(&state.mutex)
+	defer sync.rw_mutex_unlock(&state.mutex)
 	notes := make([dynamic]string, 0, 4, ta)
 	if ignored_hub do append(&notes, "hub_only_scopes_not_searched")
 	hits: []Task_Chain_Search_Hit
@@ -118,6 +118,9 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 		if vector.fingerprint == "" do append(&notes, "semantic_unavailable")
 		fp = vector.fingerprint
 		plan.filter.chains_only = !state.index.recall_ready
+		plan.filter.viewer_project = audience.project_id
+		plan.filter.viewer_template = audience.template_id
+		plan.filter.conversation = audience.conversation_id
 		found: bool
 		hits, found = recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit, vector, time.now(), recall_query_closeness(object))
 		if !found do return bridge_local_response_error(request_id, "recall_unavailable", "Bridge recall index could not be queried"), nil
@@ -129,6 +132,7 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 	ids := make([dynamic]string, 0, len(bundle.items), ta)
 	for item in bundle.items {
 		if item.source.kind == "memory" do append(&ids, strings.clone(item.source.id, ta))
+		if item.source.kind == "topic-section" do recall_topic_record_use(&state.index, item.source.id)
 	}
 	return bridge_local_response_data(request_id, string(wire)), ids[:]
 }
@@ -139,8 +143,8 @@ bridge_recall_index_admission :: proc(state: ^Task_Chain_Search_State) -> (i64, 
 	return state.vault_generation, !state.vault_locked
 }
 
-bridge_agent_recall_rpc :: proc(request_id, params: string) -> string {
-	reply, ids := bridge_agent_recall_rpc_via(request_id, params, bridge_enrolled_owner_user_id(bridge_config.daemon_id), &bridge_task_chain_search_state)
+bridge_agent_recall_rpc :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch) -> string {
+	reply, ids := bridge_agent_recall_rpc_via(request_id, params, bridge_enrolled_owner_user_id(bridge_config.daemon_id), &bridge_task_chain_search_state, audience = bridge_recall_audience(rec, fetch))
 	if len(ids) > 0 {
 		credential := bridge_credential_snapshot()
 		defer delete(credential)

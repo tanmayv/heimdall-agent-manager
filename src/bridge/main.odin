@@ -41,7 +41,7 @@ Bridge_Config :: struct {
 	// or [bridge] local_proxy_enabled=false turns it off. This is an off switch, not an
 	// opt-in: a deployment that sets nothing gets the proxy.
 	local_proxy_enabled: bool,
-	recall_prompt_context_enabled: bool,
+	recall_prompt_context_enabled, recall_message_context_enabled: bool,
 	browser_cdp_port: u16,
 	fs_root: string,
 	fs_read_page_bytes: i64,
@@ -595,6 +595,7 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		local_endpoint_run_dir = bridge_scratch_local_default(),
 		local_proxy_enabled = true,
 		recall_prompt_context_enabled = true,
+		recall_message_context_enabled = true,
 	}
 
 	config_path := cfg_lib.config_path_from_args(args)
@@ -614,6 +615,9 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		// REQ-XM-4: only an explicitly present [bridge].local_proxy_enabled key
 		// overrides the enabled-by-default. --no-local-proxy is applied after the
 		// config load below, so the CLI flag still wins over the file.
+		if loaded.config.bridge.recall_message_context_configured {
+			cfg.recall_message_context_enabled = loaded.config.bridge.recall_message_context_enabled
+		}
 		if loaded.config.bridge.recall_prompt_context_configured {
 			cfg.recall_prompt_context_enabled = loaded.config.bridge.recall_prompt_context_enabled
 		}
@@ -1240,8 +1244,13 @@ bridge_capture_keyring_env_override :: proc() -> bool {
 }
 
 // bridge_captured_env_keyring returns a copy of the captured override (wipe it).
-bridge_captured_env_keyring :: proc() -> (kr: vault.Vault_Keyring, present: bool, ok: bool) {
-	sync.mutex_lock(&g_bridge_env_keyring_mu)
+bridge_captured_env_keyring :: proc(optional := false) -> (kr: vault.Vault_Keyring, present: bool, ok: bool) {
+	if optional {
+		// A contended override must not fall through to another keyring.
+		if !sync.mutex_try_lock(&g_bridge_env_keyring_mu) do return {}, true, false
+	} else {
+		sync.mutex_lock(&g_bridge_env_keyring_mu)
+	}
 	defer sync.mutex_unlock(&g_bridge_env_keyring_mu)
 	if !g_bridge_env_keyring_present do return {}, false, false
 	if !g_bridge_env_keyring_ok do return {}, true, false

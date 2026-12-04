@@ -23,7 +23,7 @@ recall_feed_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	limit := query_int(req.query, "limit", contracts.Recall_Feed_Default_Limit)
 	if limit <= 0 do limit = contracts.Recall_Feed_Default_Limit
 
-	page, err := taskchain_service.recall_feed_page(h.taskchains, auth, after_revision, limit)
+	page, err := taskchain_service.recall_feed_page(h.taskchains, auth, after_revision, limit, query_value(req.query, "extended") == "1")
 	if err.code != .None do return respond_error(err, req.request_id)
 	resp := respond_success_typed(page, req.request_id, auth_ctx_server_time(req))
 	headers := make([]contracts.HTTP_Header, len(resp.headers) + 1, context.temp_allocator)
