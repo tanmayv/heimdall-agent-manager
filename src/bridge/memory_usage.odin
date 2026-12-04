@@ -2,6 +2,7 @@ package main
 
 import "core:encoding/json"
 import "core:strings"
+import "core:sync"
 import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
 
@@ -53,15 +54,26 @@ bridge_memory_citations :: proc(text: string, ids: ^[dynamic]string) {
 	}
 }
 
+bridge_topic_citations :: proc(text: string, ids: ^[dynamic]string) {
+	for i := 0; i < len(text); i += 1 {
+		if !strings.has_prefix(text[i:], "ktop_") || (i > 0 && contracts.memory_usage_id_byte(text[i-1])) do continue
+		end := i
+		for end < len(text) && (contracts.memory_usage_id_byte(text[end]) || text[end] == ':') do end += 1
+		token := strings.trim_right(text[i:end], ":")
+		if recall_topic_citation_id(token) != "" do append(ids, strings.clone(token, context.temp_allocator))
+		i = end - 1
+	}
+}
+
 // A receipt can stop mid-token. Do not count that prefix as a different
 // memory ID. Apply the byte extent to the input before decrypting vault text.
 Bridge_Memory_Citation_Open :: #type proc(owned: string) -> string
 
-bridge_memory_scan_citation_field :: proc(v: json.Value, ids: ^[dynamic]string, open: Bridge_Memory_Citation_Open, extent: int = -1, trim: bool = false) {
+bridge_memory_scan_citation_field :: proc(v: json.Value, ids: ^[dynamic]string, open: Bridge_Memory_Citation_Open, extent: int = -1, trim: bool = false, topics: ^[dynamic]string = nil) {
 	if arr, array := v.(json.Array); array {
 		if extent == -1 {
 			for entry in arr {
-				if _, ok := entry.(json.String); ok do bridge_memory_scan_citation_field(entry, ids, open)
+				if _, ok := entry.(json.String); ok do bridge_memory_scan_citation_field(entry, ids, open, topics=topics)
 			}
 		}
 		return
@@ -81,12 +93,13 @@ bridge_memory_scan_citation_field :: proc(v: json.Value, ids: ^[dynamic]string, 
 	plain := open(strings.clone(text))
 	defer delete(plain)
 	bridge_memory_citations(plain, ids)
+	if topics != nil do bridge_topic_citations(plain, topics)
 }
 
 // The Hub confirms which input fields survived each committed lease variant.
 // Do not infer persistence from a 2xx, or count a nested summary which the
 // Hub overwrites in all full handoff facets.
-bridge_memory_write_citation_ids :: proc(method, params: string, relay: Bridge_Local_Relay_Result, open: Bridge_Memory_Citation_Open = bridge_bootstrap_decrypt_owned) -> []string {
+bridge_memory_write_citation_ids :: proc(method, params: string, relay: Bridge_Local_Relay_Result, open: Bridge_Memory_Citation_Open = bridge_bootstrap_decrypt_owned, topics: ^[dynamic]string = nil) -> []string {
 	if !relay.ok || relay.status < 200 || relay.status >= 300 do return nil
 	switch method {
 	case "agent.task.comment", "agent.lease.submit", "agent.lease.handoff", "agent.lease.switch", "agent.lease.block":
@@ -98,27 +111,43 @@ bridge_memory_write_citation_ids :: proc(method, params: string, relay: Bridge_L
 	if !ok do return nil
 	ids := make([dynamic]string, context.temp_allocator)
 	if method == "agent.task.comment" {
-		bridge_memory_scan_citation_field(obj["body"], &ids, open)
+		bridge_memory_scan_citation_field(obj["body"], &ids, open, topics=topics)
 		return ids[:]
 	}
 	envelope: struct {data: struct {memory_citation_receipt: contracts.Memory_Citation_Receipt}}
 	if json.unmarshal_string(relay.body, &envelope, allocator = context.temp_allocator) != nil do return nil
 	receipt := envelope.data.memory_citation_receipt
 	if receipt.summary_bytes > 0 {
-		bridge_memory_scan_citation_field(obj["summary"], &ids, open, receipt.summary_bytes, receipt.summary_trimmed)
+		bridge_memory_scan_citation_field(obj["summary"], &ids, open, receipt.summary_bytes, receipt.summary_trimmed, topics)
 	}
 	if receipt.details_saved {
 		if handoff, valid := obj["handoff"].(json.Object); valid {
-			bridge_memory_scan_citation_field(handoff["decisions"], &ids, open)
-			bridge_memory_scan_citation_field(handoff["dead_ends"], &ids, open)
-			bridge_memory_scan_citation_field(handoff["next_steps"], &ids, open, receipt.next_steps_bytes)
+			bridge_memory_scan_citation_field(handoff["decisions"], &ids, open, topics=topics)
+			bridge_memory_scan_citation_field(handoff["dead_ends"], &ids, open, topics=topics)
+			bridge_memory_scan_citation_field(handoff["next_steps"], &ids, open, receipt.next_steps_bytes, topics=topics)
 		}
 	}
 	return ids[:]
 }
 
-bridge_report_memory_write_citations :: proc(method, params: string, relay: Bridge_Local_Relay_Result) {
-	ids := bridge_memory_write_citation_ids(method, params, relay)
+bridge_report_memory_write_citations :: proc(method, params: string, relay: Bridge_Local_Relay_Result,
+	state_arg: ^Task_Chain_Search_State = nil,
+	open: Bridge_Memory_Citation_Open = bridge_bootstrap_decrypt_owned) {
+	state := state_arg if state_arg != nil else &bridge_task_chain_search_state
+	topics := make([dynamic]string, context.temp_allocator)
+	ids := bridge_memory_write_citation_ids(method, params, relay, open, &topics)
+	if len(topics) > 0 {
+		sync.rw_mutex_lock(&state.mutex)
+		if !state.vault_locked && state.index.db != nil {
+			seen := make(map[string]bool, context.temp_allocator)
+			for token in topics {
+				if seen[token] do continue
+				seen[token] = true
+				recall_topic_record_use(&state.index, token)
+			}
+		}
+		sync.rw_mutex_unlock(&state.mutex)
+	}
 	if len(ids) == 0 do return
 	credential := bridge_credential_snapshot()
 	defer delete(credential)

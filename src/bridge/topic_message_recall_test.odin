@@ -8,6 +8,7 @@ import "core:testing"
 import "core:time"
 import contracts "odin_test:contracts"
 import iface "odin_test:hub/repository/iface"
+import httpc "odin_test:lib/httpc"
 import sqlite "odin_test:hub/repository/sqlite"
 import topicvault "odin_test:lib/topicvault"
 import vault "odin_test:lib/vault"
@@ -50,7 +51,13 @@ topic_recall_bootstrap_keeps_profile_and_index_outside_memory_budget :: proc(t: 
 			}},
 		}, "owner", &kr)) { return }
 	}
-	recall_topic_record_use(&state.index, "ktop_5:section:1")
+	reply := bridge_agent_search_rpc_via("req", `{"query":"ktop_5:section:1","scopes":"topic","limit":1}`,
+		{}, "owner", &state, agent_search_test_relay)
+	defer delete(reply)
+	if !testing.expect(t, strings.contains(reply, "ktop_5:section:1"), reply) do return
+	// A simultaneous reader used to prevent the bootstrap from rendering at all.
+	sync.rw_mutex_shared_lock(&state.mutex)
+	defer sync.rw_mutex_shared_unlock(&state.mutex)
 	base := strings.repeat("m", 12000)
 	result := bridge_bootstrap_topics(base, "owner", "Tungsten WAL", {}, &state)
 	defer delete(result)
@@ -177,4 +184,87 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 	if !testing.expect(t, recall_feed_apply_page(&state.index, delta, owner, &kr)) do return
 	after := bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "", audience, deadline)
 	testing.expect(t, strings.contains(after, "[message") && !strings.contains(after, cite))
+}
+
+@(test)
+topic_bootstrap_uses_usage_before_freshness_for_text_ties :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	opened: bool
+	state.index, opened = task_chain_search_index_open()
+	if !testing.expect(t, opened) do return
+	defer task_chain_search_index_close(&state.index)
+	key := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&key)
+	for date, i in ([?]string{"2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z"}) {
+		id := fmt.tprintf("ktop_tie%d", i)
+		row := recall_topic_fixture(&key, id, "tie", "Same tungsten runbook", "Same tungsten repair")
+		row.header, _ = topicvault.seal_header({title="Same tungsten runbook", last_updated=date}, &key)
+		if !testing.expect(t, recall_feed_apply_page(&state.index, {
+			next_revision=i64(i+1), documents=[]contracts.Recall_Feed_Document{{
+				revision=i64(i+1), operation="upsert", owner_user_id="owner", kind="topic", id=id, topic=row,
+			}},
+		}, "owner", &key)) { return }
+	}
+	order :: proc(t: ^testing.T, state: ^Task_Chain_Search_State, first, second: string) {
+		doc := bridge_bootstrap_topics(strings.clone("Ordinary memories"), "owner", "tungsten repair", {}, state)
+		defer delete(doc)
+		a, b := strings.index(doc, first), strings.index(doc, second)
+		testing.expect(t, a >= 0 && b > a, doc)
+	}
+	order(t, &state, "ktop_tie1", "ktop_tie0")
+	params :: `{"body":"Used ktop_tie0:section:1 in the fix (see ktop_tie0:section:1)."}`
+	passthrough :: proc(owned: string) -> string { return owned }
+	bridge_report_memory_write_citations("agent.task.comment", params, {status=409,ok=true}, &state, passthrough)
+	order(t, &state, "ktop_tie1", "ktop_tie0")
+	bridge_report_memory_write_citations("agent.task.comment", params, {status=200,ok=true}, &state, passthrough)
+	order(t, &state, "ktop_tie0", "ktop_tie1")
+	response := bridge_agent_search_rpc_via("req", `{"query":"ktop_tie1:section:1","scopes":"topic","limit":1}`,
+		{}, "owner", &state, agent_search_test_relay)
+	defer delete(response)
+	testing.expect(t, strings.contains(response, "ktop_tie1:section:1"), response)
+	// The duplicate citation was counted once. Search ties the counter, and
+	// only then may the fresher of the two identical text matches win.
+	order(t, &state, "ktop_tie1", "ktop_tie0")
+}
+
+@(test)
+topic_bootstrap_cold_feed_reads_sealed_topic_pages :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	fetch :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
+		if req.method != .GET || len(req.path) != 3 || req.path[2] != "knowledge-topics" ||
+		   len(req.query) != 1 || req.query[0].name != "after_id" {
+			return {}, .Invalid_Body
+		}
+		assertion := false
+		for header in req.headers do if header.name == "X-Heimdall-Instance-Token" && header.value == "test_assertion" do assertion = true
+		if !assertion do return {}, .Invalid_Header
+		kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+		defer vault.keyring_wipe(&kr)
+		page: contracts.Topic_Page
+		switch req.query[0].value {
+		case "":
+			page.topics = []contracts.Topic_Sealed{recall_topic_fixture(&kr, "ktop_profile", "about-the-user", "Profile", "Writes with a cold vault index")}
+			page.next_id = "ktop_profile"
+		case "ktop_profile":
+			page.topics = []contracts.Topic_Sealed{recall_topic_fixture(&kr, "ktop_reference", "reference", "Tungsten reference", "Use the new fix")}
+		case: return {}, .Invalid_Body
+		}
+		encoded, err := json.marshal(struct{data: contracts.Topic_Page}{page})
+		return {status=200, body=encoded}, .None if err == nil else .Invalid_Body
+	}
+	load_scoped :: proc(index: ^Task_Chain_Search_Index, owner, instance: string) -> bool {
+		if instance != "inst_cold" do return false
+		kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+		defer vault.keyring_wipe(&kr)
+		return bridge_bootstrap_topic_load_via(index, owner, {agent_instance_id=instance, instance_token="test_assertion"}, &kr, fetch)
+	}
+	rendered := bridge_bootstrap_topics(strings.clone("Ordinary memories"), "owner", "tungsten", {}, &state, instance="inst_cold", load_topics=load_scoped)
+	defer delete(rendered)
+	testing.expect(t, strings.contains(rendered, "About the user") && strings.contains(rendered, "cold vault index") &&
+		strings.contains(rendered, "Tungsten reference"), rendered)
+	testing.expect(t, state.index.db == nil, "cold bootstrap must not replace the shared feed")
+	state.vault_locked = true
+	locked := bridge_bootstrap_topics(strings.clone("Ordinary memories"), "owner", "tungsten", {}, &state, instance="inst_cold", load_topics=load_scoped)
+	defer delete(locked)
+	testing.expect_value(t, locked, "Ordinary memories")
 }

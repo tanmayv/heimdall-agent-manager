@@ -951,7 +951,7 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 				generation: i64
 				content = bridge_bootstrap_topics(content, owner, query, {
 					project_id=d.project_id, template_id=template, conversation_id=d.conversation_id, chain_id=d.chain_id,
-				}, &bridge_task_chain_search_state, &generation)
+				}, &bridge_task_chain_search_state, &generation, d.instance_id)
 				append(&files, Bridge_Bootstrap_File{file_id = strings.clone(rel_path), relative_path = rel_path, kind = "MEMORY_MD", content = content, mode = 0o644, delivered_memories = delivered, topic_bytes = len(content)-original_size, topic_generation = generation})
 			}
 			delete(kind)
@@ -1402,7 +1402,7 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 				conversation := bridge_provider_json_extract_string(instance, "conversation_id", "")
 				defer { delete(project); delete(template); delete(conversation) }
 				content = bridge_bootstrap_topics(content, bridge_enrolled_owner_user_id(bridge_config.daemon_id), "",
-					{project_id=project, template_id=template, conversation_id=conversation}, &bridge_task_chain_search_state, &generation)
+					{project_id=project, template_id=template, conversation_id=conversation}, &bridge_task_chain_search_state, &generation, instance_id)
 			}
 			append(&files, Bridge_Bootstrap_File{file_id = strings.clone(rel_path), relative_path = rel_path, kind = "MEMORY_MD", content = content, mode = 0o644, topic_bytes = len(content)-original_size, topic_generation = generation})
 		}

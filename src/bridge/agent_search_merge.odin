@@ -55,11 +55,12 @@ bridge_agent_search_local_plan :: proc(params: json.Object, owner: string) -> Ag
 	scopes := agent_search_csv(params, "scopes")
 	kinds := make([dynamic]string, context.temp_allocator)
 	all := scopes == ""
-	for scope in strings.split(scopes, ",", context.temp_allocator) {
+	for raw_scope in strings.split(scopes, ",", context.temp_allocator) {
+		scope := agent_search_canonical_scope(raw_scope)
 		if scope == "all" do all = true
-		if scope == "message" || scope == "chat-message" { append(&kinds, "message"); continue }
-		if scope == "topic" || scope == "topic-section" { append(&kinds, "topic-section"); continue }
-		switch domain.normalize_search_type(scope) {
+		if scope == "message" { append(&kinds, "message"); continue }
+		if scope == "topic-section" { append(&kinds, "topic-section"); continue }
+		switch scope {
 		case "task-chain": append(&kinds, "task-chain")
 		case "task": append(&kinds, "task", "handoff", "decision", "dead_end", "hiccup")
 		case "comment": append(&kinds, "comment")
@@ -209,17 +210,26 @@ agent_search_group_append :: proc(groups: ^json.Array, kind: json.String, hit: j
 // Only an explicit selection made entirely of Hub-only scopes may send a
 // plaintext query to the legacy search service. A wildcard or any local scope
 // keeps the entire query local, even when a second scope is Hub-only.
+agent_search_canonical_scope :: proc(token: string) -> string {
+	switch token {
+	case "chat-message": return "message"
+	case "topic": return "topic-section"
+	case: return domain.normalize_search_type(token)
+	}
+}
+
 agent_search_scope_route :: proc(raw: string) -> (hub_only, ignored_hub, valid: bool) {
 	if raw == "" do return false, false, true
 	local, hub := false, false
-	for token in strings.split(raw, ",", context.temp_allocator) {
-		if token == "all" || token == "topic" || token == "topic-section" || token == "message" || token == "chat-message" {
+	for raw_token in strings.split(raw, ",", context.temp_allocator) {
+		token := agent_search_canonical_scope(raw_token)
+		if token == "all" || token == "topic-section" {
 			local = true
 			continue
 		}
 		if !domain.search_type_is_valid(token) do return false, false, false
-		switch domain.normalize_search_type(token) {
-		case "task-chain", "task", "comment", "memory": local = true
+		switch token {
+		case "task-chain", "task", "comment", "memory", "message": local = true
 		case: hub = true
 		}
 	}
@@ -312,8 +322,8 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 
 	// No network under the index lock. The vault transition cannot complete
 	// while materializing a decrypted response.
-	sync.rw_mutex_shared_lock(&state.mutex)
-	defer sync.rw_mutex_shared_unlock(&state.mutex)
+	sync.rw_mutex_lock(&state.mutex)
+	defer sync.rw_mutex_unlock(&state.mutex)
 	snapshot := agent_search_snapshot(state)
 	if raw_cursor != "" && (snapshot != cursor.snapshot ||
 	   (cursor.model_fingerprint != "" && (cursor.model_fingerprint != vector.fingerprint ||
@@ -342,6 +352,7 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 		if !found do return bridge_local_response_error(request_id, "search_unavailable", "Bridge search index could not be queried")
 		count := min(len(hits), plan.limit)
 		for hit, i in hits[:count] {
+			if hit.kind == "topic-section" do recall_topic_record_use(&state.index, hit.id)
 			value := agent_search_local_hit_value(hit)
 			hit_object := value.(json.Object)
 			hit_object["rank"] = json.Integer(cursor.offset+i+1)

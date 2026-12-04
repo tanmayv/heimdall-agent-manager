@@ -76,7 +76,7 @@ vector index or Hub-side embedding service is involved.
 
 ## Knowledge topics and message context
 
-When the local feed is ready, the Bridge adds an **About the user** block
+At launch, the Bridge adds an **About the user** block
 from the global `about-the-user` topic (up to 2,048 UTF-8 bytes) and a
 **Knowledge topics** index (up to 1,536 bytes) to `MEMORY.md`. Neither
 uses the ordinary memory budget. Topics follow the agent's project and
@@ -84,6 +84,8 @@ template scope. Pinned topics come first, followed by matches to the task
 or latest conversation message, topics used during this Bridge session,
 and most recently updated topics. Each entry has a `ham-ctl topic show`
 command. If the list overflows, `ham-ctl topic list` shows the rest.
+If the feed is still warming, bootstrap reads the agent's sealed topic
+pages directly. This fallback does not run during chat delivery.
 
 Recall gives text-matching sections priority over ordinary results, while
 a copied citation ID still opens its exact source first. For example,

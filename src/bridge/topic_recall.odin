@@ -80,14 +80,25 @@ recall_context_line :: proc(value: string) -> string {
 	return strings.trim_space(strings.to_string(b))
 }
 
-recall_topic_record_use :: proc(index: ^Task_Chain_Search_Index, citation: string) {
+recall_topic_citation_id :: proc(citation: string) -> string {
 	end := strings.index(citation, ":section:")
-	if end <= 0 || !contracts.topic_id_valid(citation[:end]) do return
+	if end <= 0 || !contracts.topic_id_valid(citation[:end]) do return ""
+	part := citation[end+len(":section:"):]
+	if len(part) == 0 || len(part) > 2 || part[0] == '0' do return ""
+	for c in transmute([]u8)part do if c < '0' || c > '9' do return ""
+	return citation[:end]
+}
+
+recall_topic_record_use :: proc(index: ^Task_Chain_Search_Index, citation: string) {
+	id := recall_topic_citation_id(citation)
+	if id == "" || index.db == nil do return
 	stmt: Task_Chain_Search_Stmt
-	if sqlite3_prepare_v2(index.db, `INSERT INTO recall_topic_usage VALUES (?, 1)
+	if sqlite3_prepare_v2(index.db, `INSERT INTO recall_topic_usage
+		SELECT id, 1 FROM task_chain_search_docs
+		WHERE kind='topic-section' AND id=? AND (id || ':section:' || part)=?
 		ON CONFLICT(topic_id) DO UPDATE SET hits = min(hits + 1, 2147483647)`, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK { return }
 	defer sqlite3_finalize(stmt)
-	if task_chain_search_bind_text(stmt, 1, citation[:end]) do _ = sqlite3_step(stmt)
+	if task_chain_search_bind_text(stmt, 1, id) && task_chain_search_bind_text(stmt, 2, citation) do _ = sqlite3_step(stmt)
 }
 
 Recall_Topic_Row :: struct {
@@ -109,8 +120,10 @@ recall_topic_scoped_rows :: proc(index: ^Task_Chain_Search_Index, owner, query: 
 	ta := context.temp_allocator
 	relevance := make(map[string]f64, ta)
 	if recall_query_input_valid(query) {
-		hits, ok := recall_hybrid_query(index, query, {owner=owner, kinds="topic-section",
-			viewer_project=audience.project_id, viewer_template=audience.template_id}, RECALL_ARM_DEPTH, {}, time.now(), {})
+		// Keep the lexical text score, not the fused rank. FTS score ties
+		// must reach usage ordering unchanged, regardless of timestamps.
+		hits, ok := recall_index_arm(index, query, {owner=owner, kinds="topic-section",
+			viewer_project=audience.project_id, viewer_template=audience.template_id}, max(int), .Lexical)
 		defer task_chain_search_hits_destroy(hits)
 		if !ok do return
 		for hit in hits {
@@ -182,20 +195,75 @@ recall_topic_render :: proc(rows: []Recall_Topic_Row, profile: string) -> string
 	return strings.to_string(b)
 }
 
-bridge_bootstrap_topics :: proc(content, owner, task_query: string, audience: Recall_Audience, state: ^Task_Chain_Search_State, generation: ^i64 = nil) -> string {
-	if owner == "" || !sync.rw_mutex_try_lock(&state.mutex) do return content
-	defer sync.rw_mutex_unlock(&state.mutex)
-	if state.vault_locked || state.stale || state.index.db == nil || !state.index.recall_ready do return content
+Bridge_Bootstrap_Topic_Load :: #type proc(index: ^Task_Chain_Search_Index, owner, instance: string) -> bool
 
-	recent, ok := recall_index_arm(&state.index, "", {owner=owner, kinds="message", conversation=audience.conversation_id}, 1, .Recent)
+bridge_bootstrap_topic_load :: proc(index: ^Task_Chain_Search_Index, owner, instance: string) -> bool {
+	assertion := bridge_agent_instance_assertion(instance)
+	defer delete(assertion)
+	if assertion == "" do return false
+	kr, unlocked := bridge_read_vault_keyring()
+	defer vault.keyring_wipe(&kr)
+	if !unlocked do return false
+	return bridge_bootstrap_topic_load_via(index, owner, {agent_instance_id=instance, instance_token=assertion}, &kr, bridge_hub_http_send)
+}
+
+bridge_bootstrap_topic_load_via :: proc(index: ^Task_Chain_Search_Index, owner: string, rec: Bridge_Local_Agent_Token_Record,
+	kr: ^vault.Vault_Keyring, fetch: Bridge_Hub_Fetch) -> bool {
+	// Use the existing agent-authenticated topic list, not a whole-feed
+	// catch-up that scales with the owner's chat and work history.
+	deadline := time.tick_add(time.tick_now(), 5*time.Second)
+	after := ""
+	for {
+		remaining := time.tick_diff(time.tick_now(), deadline)
+		if remaining <= 0 do return false
+		reply := bridge_topics_fetch(rec, fetch, {{"after_id", after}}, timeout_ms=max(1,int(remaining/time.Millisecond)))
+		defer delete(reply.body)
+		page: contracts.Topic_Page
+		if !reply.ok || reply.status != 200 || !bridge_topic_decode(reply.body, &page) do return false
+		for row in page.topics {
+			if !recall_topic_replace(index, {id=row.topic_id, kind="topic", owner_user_id=owner, operation="upsert", topic=row}, kr) do return false
+		}
+		if page.next_id == "" do return true
+		if page.next_id <= after || !contracts.topic_id_valid(page.next_id) do return false
+		after = page.next_id
+	}
+}
+
+recall_bootstrap_topic_suffix :: proc(index: ^Task_Chain_Search_Index, owner, task_query: string, audience: Recall_Audience) -> string {
+	recent, ok := recall_index_arm(index, "", {owner=owner, kinds="message", conversation=audience.conversation_id}, 1, .Recent)
 	defer task_chain_search_hits_destroy(recent)
 	query := task_query
 	if ok && len(recent) != 0 do query = strings.join({task_query, recent[0].description_snippet}, " ", context.temp_allocator)
-	rows, profile := recall_topic_scoped_rows(&state.index, owner, bridge_taskv2_utf8_head(query, 2048), audience)
-	suffix := recall_topic_render(rows, profile)
+	rows, profile := recall_topic_scoped_rows(index, owner, bridge_taskv2_utf8_head(query, 2048), audience)
+	return recall_topic_render(rows, profile)
+}
+
+bridge_bootstrap_topics :: proc(content, owner, task_query: string, audience: Recall_Audience, state: ^Task_Chain_Search_State,
+	generation: ^i64 = nil, instance := "", load_topics: Bridge_Bootstrap_Topic_Load = bridge_bootstrap_topic_load) -> string {
+	if owner == "" do return content
+	// Bootstrap may share a ready index with concurrent readers and waits for
+	// a writer to finish. Message-time recall keeps its strict try-lock.
+	sync.rw_mutex_shared_lock(&state.mutex)
+	if state.vault_locked {
+		sync.rw_mutex_shared_unlock(&state.mutex)
+		return content
+	}
+	stamp := state.vault_generation
+	warm := !state.stale && state.index.db != nil && state.index.recall_ready
+	suffix := recall_bootstrap_topic_suffix(&state.index, owner, task_query, audience) if warm else ""
+	sync.rw_mutex_shared_unlock(&state.mutex)
+	if !warm && instance != "" {
+		scratch, opened := task_chain_search_index_open()
+		if !opened do return content
+		defer task_chain_search_index_close(&scratch)
+		if load_topics(&scratch, owner, instance) do suffix = recall_bootstrap_topic_suffix(&scratch, owner, task_query, audience)
+	}
 	defer recall_feed_destroy_plain(suffix)
 	if suffix == "" do return content
-	if generation != nil do generation^ = state.vault_generation
+	sync.rw_mutex_shared_lock(&state.mutex)
+	defer sync.rw_mutex_shared_unlock(&state.mutex)
+	if state.vault_locked || state.vault_generation != stamp do return content
+	if generation != nil do generation^ = stamp
 	combined := strings.concatenate({content, suffix})
 	delete(content)
 	return combined

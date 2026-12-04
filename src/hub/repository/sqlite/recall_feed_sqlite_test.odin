@@ -245,7 +245,7 @@ test_recall_extended_feed_backfill_survives_retry_without_resetting_cursor :: pr
 	before, err := iface.taskchain_recall_feed_page(&repo, "recall_a", 0, 10)
 	if !testing.expect(t, err.code == .None && len(before.documents) == 1) do return
 	for _ in 0..<2 {
-		if !testing.expect(t, exec(&conn, MIGRATION_325_RECALL_TOPICS_CHAT)) do return
+		if !testing.expect(t, exec(&conn, MIGRATION_326_RECALL_TOPICS_CHAT)) do return
 	}
 	tail, tail_err := iface.taskchain_recall_feed_page(&repo, "recall_a", before.next_revision, 10)
 	if !testing.expect(t, tail_err.code == .None && len(tail.documents) == 2) do return

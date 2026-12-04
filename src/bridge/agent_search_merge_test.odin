@@ -223,3 +223,25 @@ recall_citation_ids_round_trip_in_lexical_search_and_recall :: proc(t: ^testing.
 		testing.expect_value(t, task.items[1].source.kind, "handoff")
 	}
 }
+
+@(test)
+agent_search_message_aliases_never_relay_queries :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	opened: bool
+	state.index, opened = task_chain_search_index_open()
+	if !testing.expect(t, opened) do return
+	defer task_chain_search_index_close(&state.index)
+	state.index.recall_ready = true
+	relay_spy :: proc(path: []string, method, params: string, rec: Bridge_Local_Agent_Token_Record, timeout_ms: int) -> Bridge_Local_Relay_Result {
+		return {ok=true, status=200, body=strings.clone(`{"data":{"relay_invoked_for_private_query":true}}`)}
+	}
+	for scope in ([?]string{"message", "messages", "msg", "chat-message", "msg,agent"}) {
+		params := fmt.tprintf(`{{"query":"synthetic secret quasar","scopes":"%s"}}`, scope)
+		reply := bridge_agent_search_rpc_via("req", params, {instance_token="test"}, "owner", &state, relay_spy)
+		defer delete(reply)
+		testing.expect(t, strings.contains(reply, `"ok":true`) && !strings.contains(reply, "relay_invoked_for_private_query"), reply)
+		parsed, _ := json.parse_string(params, allocator=context.temp_allocator)
+		plan := bridge_agent_search_local_plan(parsed.(json.Object), "owner")
+		testing.expect_value(t, plan.filter.kinds, "message")
+	}
+}

@@ -9,13 +9,13 @@ import httpc "odin_test:lib/httpc"
 import topicvault "odin_test:lib/topicvault"
 import vault "odin_test:lib/vault"
 
-bridge_topics_fetch :: proc(rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, query: []httpc.Query_Param, w: ^contracts.Topic_Wire_Write = nil) -> Bridge_Local_Relay_Result {
+bridge_topics_fetch :: proc(rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, query: []httpc.Query_Param, w: ^contracts.Topic_Wire_Write = nil, timeout_ms := httpc.DEFAULT_TIMEOUT_MS) -> Bridge_Local_Relay_Result {
 	credential := bridge_credential_snapshot()
 	defer delete(credential)
 	headers := [?]httpc.Header{httpc.bearer(credential), {name="X-Heimdall-Instance-Token", value=rec.instance_token}}
 	req := httpc.Request{
 		method=.GET, url=bridge_hub_url(), path={"api", "v1", "knowledge-topics"},
-		query=query, headers=headers[:], timeout_ms=httpc.DEFAULT_TIMEOUT_MS,
+		query=query, headers=headers[:], timeout_ms=timeout_ms,
 	}
 	if w != nil {
 		req.method = .POST
