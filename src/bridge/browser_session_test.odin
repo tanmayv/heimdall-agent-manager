@@ -1,0 +1,455 @@
+#+build !windows
+package main
+
+import "base:runtime"
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import contracts "odin_test:contracts"
+import httpc "odin_test:lib/httpc"
+import ws "odin_test:lib/ws"
+
+@(private = "file")
+TEST_SESSION :: "0123456789abcdef0123456789abcdef"
+
+@(private = "file")
+browser_test_touch :: proc(path: string) -> bool {
+	return os.write_entire_file(path, transmute([]byte)string("#!/bin/sh\n")) == nil
+}
+
+@(private = "file")
+browser_test_no_path :: proc(_: string) -> string { return "" }
+
+@(private = "file")
+browser_test_path_chromium :: proc(name: string) -> string {
+	return strings.clone("/usr/bin/chromium") if name == "chromium" else ""
+}
+
+@(test)
+test_browser_binary_resolution_order :: proc(t: ^testing.T) {
+	root, root_err := bridge_browser_test_root()
+	if !testing.expect(t, root_err == nil) do return
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	cache := fmt.tprintf("%s/ms-playwright", root)
+	dirs := [?]string{
+		"ms-playwright", "ms-playwright/chromium-1100", "ms-playwright/chromium-1100/chrome-linux",
+		"ms-playwright/chromium-1255", "ms-playwright/chromium-1255/chrome-linux64",
+		"ms-playwright/chromium-1300", // Newest revision, but no binary inside.
+		"ms-playwright/chromium_headless_shell-1400", "ms-playwright/chromium_headless_shell-1400/chrome-linux",
+		"ms-playwright/chromium-tip", "ms-playwright/chromium-tip/chrome-linux",
+	}
+	for dir in dirs do testing.expect(t, os.make_directory(fmt.tprintf("%s/%s", root, dir)) == nil, dir)
+	for file in ([?]string{"chromium-1100/chrome-linux/chrome", "chromium-1255/chrome-linux64/chrome",
+		"chromium_headless_shell-1400/chrome-linux/chrome", "chromium-tip/chrome-linux/chrome"}) {
+		testing.expect(t, browser_test_touch(fmt.tprintf("%s/%s", cache, file)), file)
+	}
+	configured := fmt.tprintf("%s/my-chrome", root)
+	testing.expect(t, browser_test_touch(configured))
+
+	binary, problem := browser_binary_resolve(configured, cache, browser_test_path_chromium, context.temp_allocator)
+	testing.expect_value(t, binary, configured)
+	testing.expect_value(t, problem, "")
+
+	binary, problem = browser_binary_resolve(fmt.tprintf("%s/missing", root), cache, browser_test_path_chromium, context.temp_allocator)
+	testing.expect_value(t, binary, "")
+	testing.expect(t, strings.contains(problem, "browser_binary"), "a missing configured binary is an error, not a fallback")
+
+	binary, problem = browser_binary_resolve("", cache, browser_test_path_chromium, context.temp_allocator)
+	testing.expect_value(t, binary, "/usr/bin/chromium")
+
+	binary, problem = browser_binary_resolve("", cache, browser_test_no_path, context.temp_allocator)
+	testing.expect_value(t, binary, fmt.tprintf("%s/chromium-1255/chrome-linux64/chrome", cache))
+
+	binary, problem = browser_binary_resolve("", fmt.tprintf("%s/none", root), browser_test_no_path, context.temp_allocator)
+	testing.expect_value(t, binary, "")
+	testing.expect(t, strings.contains(problem, "no Chromium found"), problem)
+}
+
+@(test)
+test_browser_launch_args :: proc(t: ^testing.T) {
+	args := browser_launch_args("/opt/chrome", "/data/profile", 23456)
+	want := [?]string{"/opt/chrome", "--headless=new", "--enable-automation", "--remote-debugging-address=127.0.0.1",
+		"--remote-debugging-port=23456", "--user-data-dir=/data/profile", "about:blank"}
+	for w in want {
+		found := false
+		for a in args do if a == w do found = true
+		testing.expect(t, found, w)
+	}
+	testing.expect_value(t, args[0], "/opt/chrome")
+}
+
+@(test)
+test_browser_report_sanitizes_url_and_title :: proc(t: ^testing.T) {
+	testing.expect_value(t, browser_report_url("https://example.com/a?b"), "https://example.com/a?b")
+	testing.expect_value(t, browser_report_url("data:text/html,<p>private page</p>"), "data:")
+	testing.expect_value(t, browser_report_url(strings.concatenate({"https://example.com/", strings.repeat("a", 3000, context.temp_allocator)}, context.temp_allocator)), "https:")
+	testing.expect_value(t, browser_report_url("ünicode"), "")
+	testing.expect_value(t, browser_report_title("  Hello  "), "Hello")
+	testing.expect_value(t, browser_report_title("Visible\nhidden"), "Visible")
+	long := browser_report_title(strings.repeat("漢", 100, context.temp_allocator))
+	testing.expect(t, len(long) <= contracts.BROWSER_MAX_TITLE_BYTES && contracts.browser_title_valid(long))
+	testing.expect_value(t, browser_report_title("\xff"), "")
+}
+
+@(private = "file")
+browser_test_event :: proc(raw: string) -> Browser_CDP_Message {
+	m: Browser_CDP_Message
+	_ = json.unmarshal_string(raw, &m, allocator = context.temp_allocator)
+	return m
+}
+
+@(test)
+test_browser_tab_state_from_cdp_events :: proc(t: ^testing.T) {
+	tab: Browser_Tab_Live
+	defer browser_tab_live_destroy(&tab)
+	e := browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Target.targetInfoChanged","params":{"targetInfo":{"targetId":"T1","url":"https://a.test/","title":"A"}}}`))
+	testing.expect(t, e.changed && tab.url == "https://a.test/" && tab.title == "A")
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Target.targetInfoChanged","params":{"targetInfo":{"targetId":"T2","url":"https://b.test/","title":"B"}}}`))
+	testing.expect(t, !e.changed && tab.url == "https://a.test/", "other tabs are ignored")
+
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Page.frameStartedLoading","sessionId":"S1","params":{"frameId":"T1"}}`))
+	testing.expect(t, e.changed && tab.loading && !e.refresh_history)
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Page.frameStartedLoading","sessionId":"S1","params":{"frameId":"child"}}`))
+	testing.expect(t, !e.changed, "subframes do not change loading")
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Page.frameStoppedLoading","sessionId":"S1","params":{"frameId":"T1"}}`))
+	testing.expect(t, e.changed && !tab.loading && e.refresh_history)
+
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"T1","url":"https://c.test/"}}}`))
+	testing.expect(t, e.changed && e.refresh_history && tab.url == "https://c.test/")
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"T1","parentId":"P","url":"https://iframe.test/"}}}`))
+	testing.expect(t, !e.changed && tab.url == "https://c.test/")
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Page.navigatedWithinDocument","sessionId":"S1","params":{"frameId":"T1","url":"https://c.test/#x"}}`))
+	testing.expect(t, e.changed && e.refresh_history && tab.url == "https://c.test/#x")
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Page.frameNavigated","sessionId":"S2","params":{"frame":{"id":"T1","url":"https://d.test/"}}}`))
+	testing.expect(t, !e.changed, "events from another session are ignored")
+
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Target.targetDestroyed","params":{"targetId":"T2"}}`))
+	testing.expect_value(t, e.ended, "")
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Target.targetDestroyed","params":{"targetId":"T1"}}`))
+	testing.expect_value(t, e.ended, "tab_closed")
+	e = browser_tab_apply_event(&tab, "T1", "S1", browser_test_event(`{"method":"Target.detachedFromTarget","params":{"sessionId":"S1"}}`))
+	testing.expect_value(t, e.ended, "tab_closed")
+}
+
+@(test)
+test_browser_history_navigation_targets :: proc(t: ^testing.T) {
+	tab: Browser_Tab_Live
+	defer browser_tab_live_destroy(&tab)
+	testing.expect(t, !browser_tab_can_go_back(tab) && !browser_tab_can_go_forward(tab))
+	testing.expect_value(t, browser_tab_history_target(tab, "back"), -1)
+	entries := [?]Browser_History_Entry{{11, "https://a.test/", "A"}, {12, "https://b.test/", " B\n"}, {13, "https://c.test/", "C"}}
+	testing.expect(t, browser_tab_apply_history(&tab, 1, entries[:]))
+	testing.expect(t, browser_tab_can_go_back(tab) && browser_tab_can_go_forward(tab) && tab.url == "https://b.test/" && tab.title == "B")
+	testing.expect_value(t, browser_tab_history_target(tab, "back"), 11)
+	testing.expect_value(t, browser_tab_history_target(tab, "forward"), 13)
+	testing.expect_value(t, browser_tab_history_target(tab, "reload"), -1)
+	testing.expect(t, browser_tab_apply_history(&tab, 2, entries[:]))
+	testing.expect(t, !browser_tab_can_go_forward(tab))
+	testing.expect_value(t, browser_tab_history_target(tab, "forward"), -1)
+	testing.expect(t, !browser_tab_apply_history(&tab, 2, entries[:]), "unchanged history reports no change")
+	_ = browser_tab_apply_history(&tab, 7, entries[:])
+	testing.expect(t, !browser_tab_can_go_back(tab) && !browser_tab_can_go_forward(tab), "an out-of-range index disables history")
+}
+
+// ---- Hub receive / drain -------------------------------------------------
+
+@(private = "file")
+browser_test_sent: [dynamic]string
+
+@(private = "file")
+browser_test_record :: proc(_: ^ws.Connection, message: contracts.Browser_Message) -> bool {
+	encoded := contracts.browser_encode(message, runtime.heap_allocator())
+	if encoded == nil do return false
+	append(&browser_test_sent, string(encoded))
+	return true
+}
+
+@(private = "file")
+browser_test_owner :: proc(_: string) -> string { return "owner_1" }
+
+@(private = "file")
+browser_test_idle :: proc() {}
+
+@(private = "file")
+browser_test_start :: proc(_: ^Browser_Session) -> ^thread.Thread {
+	return thread.create_and_start(browser_test_idle)
+}
+
+@(private = "file")
+browser_test_reset :: proc() {
+	sync.mutex_lock(&browser_mu)
+	for &slot in browser_sessions {
+		if slot == nil do continue
+		if slot.worker != nil {
+			thread.join(slot.worker)
+			thread.destroy(slot.worker)
+		}
+		browser_session_free(slot)
+		slot = nil
+	}
+	sync.mutex_unlock(&browser_mu)
+	for s in browser_test_sent do delete(s, runtime.heap_allocator())
+	delete(browser_test_sent)
+	browser_test_sent = nil
+}
+
+@(private = "file")
+browser_test_cmd :: proc(kind, payload: string) -> string {
+	// fmt treats braces as format syntax, so concatenate.
+	return strings.concatenate({`{"type":"`, kind, `","protocol_version":1,"payload":`, payload, "}"}, context.temp_allocator)
+}
+
+// Receive/drain share package globals; keep them in one test.
+@(test)
+test_browser_hub_receive_routes_and_drains :: proc(t: ^testing.T) {
+	defer browser_test_reset()
+	open := browser_test_cmd("browser_open", `{"session_id":"0123456789abcdef0123456789abcdef","command_id":"c1","owner":"owner_1","instance":"","url":"https://example.com/"}`)
+	testing.expect(t, !browser_hub_receive(`{"type":"stream_attach"}`, browser_test_start, browser_test_owner), "non-browser text passes through")
+	testing.expect(t, browser_hub_receive(`{"type":"browser_open","protocol_version":9}`, browser_test_start, browser_test_owner), "malformed browser_* is swallowed")
+
+	wrong, _ := strings.replace_all(open, "owner_1", "owner_2", context.temp_allocator)
+	testing.expect(t, browser_hub_receive(wrong, browser_test_start, browser_test_owner))
+	testing.expect(t, browser_hub_receive(open, browser_test_start, browser_test_owner))
+	testing.expect(t, browser_hub_receive(open, browser_test_start, browser_test_owner), "duplicate open")
+	nav := browser_test_cmd("browser_navigate", `{"session_id":"0123456789abcdef0123456789abcdef","command_id":"c2","url":"https://example.org/"}`)
+	testing.expect(t, browser_hub_receive(nav, browser_test_start, browser_test_owner))
+	missing := browser_test_cmd("browser_history", `{"session_id":"ffffffffffffffffffffffffffffffff","command_id":"c3","action":"back"}`)
+	testing.expect(t, browser_hub_receive(missing, browser_test_start, browser_test_owner))
+	ack := browser_test_cmd("browser_frame_ack", `{"session_id":"0123456789abcdef0123456789abcdef","frame_seq":3}`)
+	testing.expect(t, browser_hub_receive(ack, browser_test_start, browser_test_owner), "frame acks are accepted")
+
+	sync.mutex_lock(&browser_mu)
+	s := browser_find_locked(TEST_SESSION)
+	queued := len(s.commands) if s != nil else -1
+	sync.mutex_unlock(&browser_mu)
+	testing.expect_value(t, queued, 2) // open + navigate, for the worker
+	if s == nil do return
+
+	browser_hub_drain(nil, browser_test_record)
+	want := [?]string{
+		`"command_id":"c1","ok":false,"code":"unauthorized"`,
+		`"command_id":"c1","ok":false,"code":"duplicate"`,
+		`"command_id":"c3","ok":false,"code":"not_found"`,
+	}
+	testing.expect_value(t, len(browser_test_sent), len(want))
+	for w, i in want {
+		if i < len(browser_test_sent) do testing.expect(t, strings.contains(browser_test_sent[i], w), browser_test_sent[i])
+	}
+
+	// A worker reports an opened tab, then state, then the end.
+	sync.mutex_lock(&browser_mu)
+	s.opened, s.announce_pending = true, true
+	s.state = {s.id, strings.clone("https://example.com/", runtime.heap_allocator()), strings.clone("Example", runtime.heap_allocator()), false, true, false}
+	s.state_dirty = true
+	append(&s.results, contracts.Browser_Command_Result{s.id, strings.clone("c1", runtime.heap_allocator()), true, ""})
+	sync.mutex_unlock(&browser_mu)
+	browser_hub_drain(nil, browser_test_record)
+	testing.expect_value(t, len(browser_test_sent), 6)
+	if len(browser_test_sent) == 6 {
+		testing.expect(t, strings.contains(browser_test_sent[3], `"type":"browser_command_result"`) && strings.contains(browser_test_sent[3], `"ok":true`))
+		testing.expect(t, strings.contains(browser_test_sent[4], `"type":"browser_session_announce"`) && strings.contains(browser_test_sent[4], `"owner":"owner_1"`))
+		testing.expect(t, strings.contains(browser_test_sent[5], `"type":"browser_tab_state"`) && strings.contains(browser_test_sent[5], `"can_go_back":true`))
+	}
+	browser_hub_drain(nil, browser_test_record)
+	testing.expect_value(t, len(browser_test_sent), 6) // Nothing new.
+
+	// Reconnect re-announces and resends state.
+	browser_connection(false)
+	browser_connection(true)
+	browser_hub_drain(nil, browser_test_record)
+	testing.expect_value(t, len(browser_test_sent), 8)
+
+	sync.mutex_lock(&browser_mu)
+	s.ended, s.end_reason = true, "tab_closed"
+	worker := s.worker
+	sync.mutex_unlock(&browser_mu)
+	thread.join(worker)
+	browser_hub_drain(nil, browser_test_record)
+	testing.expect_value(t, len(browser_test_sent), 9)
+	if len(browser_test_sent) == 9 do testing.expect(t, strings.contains(browser_test_sent[8], `"reason":"tab_closed"`))
+	sync.mutex_lock(&browser_mu)
+	testing.expect(t, browser_find_locked(TEST_SESSION) == nil, "ended session is freed after its end is sent")
+	sync.mutex_unlock(&browser_mu)
+	after := browser_test_cmd("browser_close", `{"session_id":"0123456789abcdef0123456789abcdef","command_id":"c9"}`)
+	testing.expect(t, browser_hub_receive(after, browser_test_start, browser_test_owner))
+	browser_hub_drain(nil, browser_test_record)
+	testing.expect(t, len(browser_test_sent) == 10 && strings.contains(browser_test_sent[9], `"code":"not_found"`))
+}
+
+// ---- Real Chromium (opt-in: HEIMDALL_TEST_CHROMIUM=/path/to/chrome) ------
+
+@(private = "file")
+browser_test_wait_for :: proc(s: ^Browser_Session, pred: proc(s: ^Browser_Session) -> bool, timeout := 10 * time.Second) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < timeout {
+		sync.mutex_lock(&browser_mu)
+		ok := pred(s)
+		sync.mutex_unlock(&browser_mu)
+		if ok do return true
+		time.sleep(20 * time.Millisecond)
+	}
+	return false
+}
+
+@(private = "file")
+browser_test_result :: proc(s: ^Browser_Session, command_id: string) -> (found, ok: bool, code: string) {
+	sync.mutex_lock(&browser_mu)
+	defer sync.mutex_unlock(&browser_mu)
+	for r, i in s.results {
+		if r.command_id != command_id do continue
+		found, ok, code = true, r.ok, r.code
+		delete(r.command_id, runtime.heap_allocator())
+		ordered_remove(&s.results, i)
+		return
+	}
+	return
+}
+
+@(private = "file")
+browser_test_await_result :: proc(s: ^Browser_Session, command_id: string) -> (ok: bool, code: string) {
+	start := time.tick_now()
+	for time.tick_since(start) < 15 * time.Second {
+		found: bool
+		found, ok, code = browser_test_result(s, command_id)
+		if found do return
+		time.sleep(20 * time.Millisecond)
+	}
+	return false, "timeout"
+}
+
+@(private = "file")
+browser_test_enqueue :: proc(s: ^Browser_Session, command_id, action, url: string) {
+	sync.mutex_lock(&browser_mu)
+	append(&s.commands, Browser_Command{strings.clone(command_id, runtime.heap_allocator()), action, strings.clone(url, runtime.heap_allocator())})
+	sync.mutex_unlock(&browser_mu)
+}
+
+@(test)
+test_browser_session_real_chromium :: proc(t: ^testing.T) {
+	binary := os.get_env("HEIMDALL_TEST_CHROMIUM", context.temp_allocator)
+	if binary == "" do return
+	root, root_err := bridge_browser_test_root()
+	if !testing.expect(t, root_err == nil) do return
+	profile := fmt.tprintf("%s/profile", root)
+	port := stream_profile_port(profile, 0)
+	defer {
+		// Close the launched browser before removing its profile.
+		if conn, identity := stream_cdp_verified(port, profile); identity == .Verified {
+			_ = stream_cdp_command(&conn, 99, "", "Browser.close", struct {}{})
+			httpc.websocket_close(&conn)
+			start := time.tick_now()
+			for time.tick_since(start) < 5 * time.Second {
+				if _, again := stream_cdp_verified(port, profile); again == .Absent do break
+				time.sleep(50 * time.Millisecond)
+			}
+		}
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	page_a := fmt.tprintf("%s/a.html", root)
+	page_b := fmt.tprintf("%s/b.html", root)
+	testing.expect(t, os.write_entire_file(page_a, transmute([]byte)string(`<!doctype html><title>Page A</title><p>A`)) == nil)
+	testing.expect(t, os.write_entire_file(page_b, transmute([]byte)string(`<!doctype html><title>Page B</title><p>B`)) == nil)
+
+	s := new(Browser_Session, runtime.heap_allocator())
+	s.id = strings.clone(TEST_SESSION, runtime.heap_allocator())
+	s.owner = strings.clone("owner_1", runtime.heap_allocator())
+	s.state.session_id = s.id
+	s.profile, s.port, s.binary = profile, port, binary
+	browser_test_enqueue(s, "open", "open", fmt.tprintf("file://%s", page_a))
+	worker := thread.create_and_start_with_data(s, browser_session_worker)
+	defer {
+		thread.join(worker)
+		thread.destroy(worker)
+		s.profile, s.binary = "", ""
+		browser_session_free(s)
+	}
+
+	ok, code := browser_test_await_result(s, "open")
+	if !testing.expectf(t, ok, "open failed: %s", code) do return
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool {
+		return s.state.title == "Page A" && !s.state.loading && strings.has_suffix(s.state.url, "/a.html")
+	}), "tab state for page A")
+
+	browser_test_enqueue(s, "nav", "navigate", fmt.tprintf("file://%s", page_b))
+	ok, code = browser_test_await_result(s, "nav")
+	testing.expectf(t, ok, "navigate: %s", code)
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool {
+		return s.state.title == "Page B" && s.state.can_go_back && !s.state.can_go_forward
+	}), "tab state for page B with history")
+
+	browser_test_enqueue(s, "back", "back", "")
+	ok, code = browser_test_await_result(s, "back")
+	testing.expectf(t, ok, "back: %s", code)
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool {
+		return s.state.title == "Page A" && s.state.can_go_forward && !s.state.can_go_back
+	}), "back to page A, the first history entry")
+
+	browser_test_enqueue(s, "back2", "back", "")
+	ok, code = browser_test_await_result(s, "back2")
+	testing.expect(t, !ok && code == "no_history", code)
+
+	browser_test_enqueue(s, "fwd", "forward", "")
+	ok, code = browser_test_await_result(s, "fwd")
+	testing.expectf(t, ok, "forward: %s", code)
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool { return s.state.title == "Page B" }), "forward to page B")
+
+	browser_test_enqueue(s, "reload", "reload", "")
+	ok, code = browser_test_await_result(s, "reload")
+	testing.expectf(t, ok, "reload: %s", code)
+
+	browser_test_enqueue(s, "close", "close", "")
+	ok, code = browser_test_await_result(s, "close")
+	testing.expectf(t, ok, "close: %s", code)
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool { return s.ended }), "session ends after close")
+	testing.expect_value(t, s.end_reason, "closed")
+
+	browser_test_error_exit_closes_tab(t, profile, port, binary, page_a)
+}
+
+@(private = "file")
+browser_test_page_count :: proc(profile: string, port: u16) -> int {
+	conn, identity := stream_cdp_verified(port, profile)
+	if identity != .Verified do return -1
+	defer httpc.websocket_close(&conn)
+	tabs, ok := stream_cdp_tabs(&conn)
+	return len(tabs) if ok else -1
+}
+
+// A session that fails after its tab exists must close the tab. An event
+// larger than the CDP read cap (a ~2 MB URL) breaks the session connection,
+// so this also covers closing over a fresh connection.
+@(private = "file")
+browser_test_error_exit_closes_tab :: proc(t: ^testing.T, profile: string, port: u16, binary, page: string) {
+	before := browser_test_page_count(profile, port)
+	if !testing.expect(t, before >= 0, "page count before") do return
+	s := new(Browser_Session, runtime.heap_allocator())
+	s.id = strings.clone(TEST_SESSION, runtime.heap_allocator())
+	s.owner = strings.clone("owner_1", runtime.heap_allocator())
+	s.state.session_id = s.id
+	s.profile, s.port, s.binary = profile, port, binary
+	browser_test_enqueue(s, "open2", "open", fmt.tprintf("file://%s", page))
+	worker := thread.create_and_start_with_data(s, browser_session_worker)
+	defer {
+		thread.join(worker)
+		thread.destroy(worker)
+		browser_session_free(s)
+	}
+	ok, code := browser_test_await_result(s, "open2")
+	if !testing.expectf(t, ok, "second open failed: %s", code) do return
+	testing.expect_value(t, browser_test_page_count(profile, port), before + 1)
+	huge := strings.concatenate({"data:text/html,", strings.repeat("a", 2_050_000, context.temp_allocator)}, context.temp_allocator)
+	browser_test_enqueue(s, "huge", "navigate", huge)
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool { return s.ended }, 20 * time.Second), "session ends on the oversize event")
+	testing.expect(t, s.end_reason != "closed" && s.end_reason != "tab_closed", s.end_reason)
+	testing.expect_value(t, browser_test_page_count(profile, port), before)
+}

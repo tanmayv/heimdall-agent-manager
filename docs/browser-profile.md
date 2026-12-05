@@ -60,6 +60,12 @@ assume a common port such as 9222. The endpoint must stay local to the bridge.
    as its next argument. Expand the bridge port in the configuration. No
    launcher helper or global install is needed.
 
+The bridge itself starts or attaches to the same browser the same way when
+the Heimdall UI opens a shared browser session; see
+[shared-browser.md](shared-browser.md). It uses `[bridge] browser_binary` when
+set, otherwise Chromium on `PATH`, otherwise the newest Playwright Chromium
+under `~/.cache/ms-playwright` (Linux).
+
 Use only your own tab. Leave the shared browser running, including when you
 launched it. Never close another tab or the shared browser. For confidential
 input, use the secure-form script in the [credential and browser skill](../src/prompts/skills/credential-and-browser-use/SKILL.md).

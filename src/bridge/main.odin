@@ -43,6 +43,7 @@ Bridge_Config :: struct {
 	local_proxy_enabled: bool,
 	recall_prompt_context_enabled, recall_message_context_enabled: bool,
 	browser_cdp_port: u16,
+	browser_binary: string, // [bridge].browser_binary; see browser_session.odin.
 	fs_root: string,
 	fs_read_page_bytes: i64,
 	// BR-2: when true the bridge drives agents through ham-pty-host instead of
@@ -615,6 +616,7 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		}
 		cfg.pty_host_runtime = loaded.config.bridge.pty_host_runtime
 		cfg.browser_cdp_port = loaded.config.bridge.browser_cdp_port
+		cfg.browser_binary = loaded.config.bridge.browser_binary
 		// REQ-XM-4: only an explicitly present [bridge].local_proxy_enabled key
 		// overrides the enabled-by-default. --no-local-proxy is applied after the
 		// config load below, so the CLI flag still wins over the file.
