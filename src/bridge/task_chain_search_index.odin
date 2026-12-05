@@ -117,6 +117,7 @@ Task_Chain_Search_State :: struct {
 	stale: bool,
 	vault_generation: i64,
 	vault_locked: bool,
+	message_recall_seen_mu: sync.Mutex,
 	message_recall_seen: map[string]^Recall_Message_IDs, // conversation → rendered citation IDs
 }
 
@@ -217,6 +218,7 @@ task_chain_search_index_open :: proc() -> (Task_Chain_Search_Index, bool) {
 		task_chain_search_index_close(&index)
 		return Task_Chain_Search_Index{}, false
 	}
+	sqlite3_progress_handler(index.db, 250, recall_delivery_expired, nil)
 	if !task_chain_search_exec(&index, TASK_CHAIN_SEARCH_SCHEMA) ||
 	   sqlite3_create_function_v2(index.db, "recall_cosine", 2, TASK_CHAIN_SEARCH_SQLITE_UTF8 | TASK_CHAIN_SEARCH_SQLITE_DETERMINISTIC, nil, recall_sql_cosine, nil, nil, nil) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		task_chain_search_index_close(&index)
@@ -555,8 +557,10 @@ task_chain_search_set_vault_locked :: proc(state: ^Task_Chain_Search_State, lock
 	// hints already shown. Only a vault lock ends that history.
 	seen: map[string]^Recall_Message_IDs
 	if locked {
+		sync.mutex_lock(&state.message_recall_seen_mu)
 		seen = state.message_recall_seen
 		state.message_recall_seen = nil
+		sync.mutex_unlock(&state.message_recall_seen_mu)
 	}
 	state.ready = false
 	state.stale = false
@@ -566,7 +570,9 @@ task_chain_search_set_vault_locked :: proc(state: ^Task_Chain_Search_State, lock
 }
 
 bridge_task_chain_search_set_vault_locked :: proc(locked: bool) {
+	if locked do bridge_hint_wipe(&bridge_hint_queue, false)
 	task_chain_search_set_vault_locked(&bridge_task_chain_search_state, locked)
+	if !locked do bridge_hint_wipe(&bridge_hint_queue, true)
 	bridge_bootstrap_forget_topic_context()
 }
 

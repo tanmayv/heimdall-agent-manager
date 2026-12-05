@@ -99,7 +99,7 @@ replay_canonical_unread :: proc(s: ^Bots_Service, svc: ^content.Content_Service,
 		delivery, delivered, delivery_err := iface.content_get_input_delivery(svc.content,m.message_id)
 		if delivery_err.code != .None do return
 		if delivered && (delivery.state=="delivered" || delivery.state=="discarded" || delivery.state=="dispatching" || delivery.agent_read_at!="") do continue
-		_, _ = content.notify_agent_message_checked(svc,c,"user_to_agent","user",m.message_id,"User",&inst)
+		_, _ = content.notify_agent_message_checked(svc,c,"user_to_agent","user",m.message_id,"User",&inst,m.created_at)
 		break
 	}
 }

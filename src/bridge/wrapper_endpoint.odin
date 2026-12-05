@@ -626,10 +626,7 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 			data := bridge_memory_proposal_hints(relay.body, rec, fetch)
 			return bridge_local_response_data(request_id, data)
 		}
-		if method == "agent.chat.read" && relay.body != "" {
-			return bridge_local_response_data(request_id, bridge_chat_attach_recall(relay.body, rec.agent_instance_id,
-				bridge_enrolled_owner_user_id_try(bridge_config.daemon_id)))
-		}
+		if method == "agent.chat.send" && route.path[len(route.path)-1] == "send-to-user" do bridge_hint_note_reply(rec.agent_instance_id)
 		bridge_report_memory_write_citations(method, eff_params, relay)
 		if method == "agent.channel.read" do bridge_bot_note_read(rec.agent_instance_id, relay.body, bridge_runtime_now_ms())
 		if method == "agent.channel.send" do bridge_bot_note_reply(rec.agent_instance_id, bridge_runtime_now_ms())
@@ -697,7 +694,7 @@ bridge_local_relay_agent_envelope :: proc(path: []string, method, params: string
 
 // bridge_local_relay_agent_envelope_via is the envelope relay over an
 // injectable transport (tests fake the hub with it).
-bridge_local_relay_agent_envelope_via :: proc(path: []string, method, params: string, rec: Bridge_Local_Agent_Token_Record, timeout_ms: int, fetch: Bridge_Hub_Fetch) -> Bridge_Local_Relay_Result {
+bridge_local_relay_agent_envelope_via :: proc(path: []string, method, params: string, rec: Bridge_Local_Agent_Token_Record, timeout_ms: int, fetch: Bridge_Hub_Fetch, attempts := BRIDGE_RETRY_MAX_ATTEMPTS) -> Bridge_Local_Relay_Result {
 	envelope, valid := bridge_local_agent_relay_envelope(method, params, rec.agent_instance_id)
 	if !valid do return bridge_local_relay_invalid_params()
 	if !bridge_task_prose_sealed(method, envelope.params) do return bridge_task_prose_relay_refusal()
@@ -708,7 +705,7 @@ bridge_local_relay_agent_envelope_via :: proc(path: []string, method, params: st
 		method = .POST, url = bridge_hub_url(), path = path, headers = headers[:],
 		body = httpc.json_body(envelope), timeout_ms = timeout_ms,
 		connect_timeout_ms = httpc.DEFAULT_TIMEOUT_MS, stall_timeout_ms = bridge_agent_relay_stall_ms(method),
-	}, fetch = fetch)
+	}, max_attempts = attempts, fetch = fetch)
 	defer httpc.response_destroy(&resp)
 	return bridge_local_relay_result(resp, err)
 }

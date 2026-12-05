@@ -56,6 +56,7 @@ Bridge_Auto_Update_Force_Hooks :: struct {
 }
 
 bridge_auto_update_mutex: sync.Mutex
+bridge_auto_update_quiet_until: time.Tick // guarded by bridge_auto_update_mutex
 bridge_auto_update_launches: int
 bridge_auto_update_reserved_until: i64
 // Why the last quiet check failed (set under bridge_auto_update_mutex), for the log.
@@ -211,6 +212,7 @@ bridge_auto_update_quiet_with_host :: proc(
 ) -> bool {
 	sync.mutex_lock(&bridge_auto_update_mutex)
 	defer sync.mutex_unlock(&bridge_auto_update_mutex)
+	bridge_auto_update_quiet_until = {}
 	bridge_auto_update_busy, bridge_auto_update_busy_count = .None, 0
 	// Reset on every call so no busy reason other than Recorded_Launches shows stale ids.
 	delete(bridge_auto_update_busy_ids, runtime.heap_allocator())
@@ -252,6 +254,7 @@ bridge_auto_update_quiet_with_host :: proc(
 		bridge_auto_update_busy, bridge_auto_update_busy_count = .Running_On_Host, running
 		return false
 	}
+	bridge_auto_update_quiet_until = time.tick_add(time.tick_now(), 2*time.Second)
 	if reserve do bridge_auto_update_reserved_until = bridge_runtime_now_ms() + 30 * 60_000
 	return true
 }

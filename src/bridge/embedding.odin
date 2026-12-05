@@ -336,3 +336,45 @@ bridge_embedding_handle_config :: proc(conn: ^ws.Connection, text: string) {
 	data, _ := json.marshal(reply, allocator = context.temp_allocator)
 	_ = bridge_hub_send(conn, string(data))
 }
+
+// Hint queries never start a model, wait for a worker lock or fall back to a
+// one-shot inference. A contended or cold embedder simply leaves lexical recall.
+bridge_hint_query_vector :: proc(state: ^Task_Chain_Search_State, query: string, buffer: []f32,
+	deadline: time.Tick) -> Recall_Query_Vector {
+	if !sync.rw_mutex_try_shared_lock(&state.mutex) do return {}
+	fingerprint := state.index.vector_fingerprint
+	usable := !state.vault_locked && recall_vectors_usable(&state.index)
+	sync.rw_mutex_shared_unlock(&state.mutex)
+	if !usable || recall_delivery_deadline_passed(deadline) do return {}
+	gate := &bridge_embedding_vault_gate
+	if !sync.mutex_try_lock(&gate.mu) do return {}
+	defer sync.mutex_unlock(&gate.mu)
+	w := &bridge_embedding_query_worker
+	if !w.live || !w.answered do return {}
+	epoch := bridge_current_vault_epoch()
+	if epoch == 0 do return {}
+	dir := bridge_embedding_dir()
+	cfg, model, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
+	if model.sha256 != fingerprint || len(buffer) < model.dims || (cfg.idle_only && !bridge_hint_idle_embedding_ready(deadline)) do return {}
+	text := strings.concatenate({"Represent this sentence for searching relevant passages: ", query}, context.temp_allocator)
+	defer crypto.zero_explicit(raw_data(text), len(text))
+	values := buffer[:model.dims]
+	ok, _ := bridge_embedding_query_infer(w, bridge_embedding_backend_path(dir),
+		bridge_app_join(dir, "/", model.sha256, ".gguf"), text, values, model, warm_only=true, deadline=deadline)
+	if !ok || epoch != bridge_current_vault_epoch() || cfg != bridge_embedding_config(dir) do return {}
+	return {values, fingerprint}
+}
+
+// Never query the PTY host or wait for a launch/refresh from the hint budget.
+// A missing or stale quiet sample leaves the optional semantic arm cold.
+bridge_hint_idle_embedding_ready :: proc(deadline: time.Tick) -> bool {
+	mu := &bridge_auto_update_mutex
+	if recall_delivery_deadline_passed(deadline) || !sync.mutex_try_lock(mu) do return false
+	defer sync.mutex_unlock(mu)
+	until := bridge_auto_update_quiet_until
+	if until._nsec == 0 || recall_delivery_deadline_passed(until) || bridge_auto_update_launches > 0 do return false
+	if !sync.mutex_try_lock(&bridge_runtime_mutex) do return false
+	defer sync.mutex_unlock(&bridge_runtime_mutex)
+	if len(bridge_runtime_launches) != 0 do return false
+	return !recall_delivery_deadline_passed(deadline)
+}

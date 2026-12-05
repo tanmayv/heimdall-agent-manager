@@ -7,9 +7,9 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
-// Delivery cannot wait for an embedding worker. One high-ranked lexical
-// match can suffice, but RRF rank alone cannot distinguish a strong match
-// from the best result for a stray term in an OR query.
+// Delivery uses bounded lexical evidence. Message hints may also use an
+// already warm model, but ranks alone cannot distinguish a strong match
+// from the best result for an incidental term.
 RECALL_DELIVERY_MIN_SCORE :: 0.014
 RECALL_DELIVERY_MIN_BM25 :: 2.0
 RECALL_DELIVERY_RELATIVE_BM25 :: 0.45
@@ -119,8 +119,13 @@ recall_delivery_log :: proc(surface: string, trace: Recall_Delivery_Trace) {
 		trace.duplicate, trace.limit, trace.scope, trace.prose, trace.bytes)
 }
 
-recall_delivery_expired :: proc "c" (arg: rawptr) -> c.int {
-	return 1 if time.tick_diff((^time.Tick)(arg)^, time.tick_now()) >= 0 else 0
+// One handler per connection, one deadline per calling thread. SQLite
+// serializes calls internally, but readers can interleave statements and
+// cannot replace one another's progress callback or deadline.
+@(thread_local) recall_delivery_deadline: time.Tick
+
+recall_delivery_expired :: proc "c" (_: rawptr) -> c.int {
+	return 1 if recall_delivery_deadline._nsec != 0 && time.tick_diff(recall_delivery_deadline, time.tick_now()) >= 0 else 0
 }
 
 recall_delivery_deadline_passed :: proc(deadline: time.Tick) -> bool {
@@ -131,23 +136,23 @@ recall_delivery_pause :: proc(_: ^Task_Chain_Search_State, delay: time.Duration)
 	time.sleep(delay)
 }
 
-// Exclusive access is required for a connection-local SQLite progress
-// handler. Never wait under the lock for readiness, the model or the Hub.
+// A read-only selector can wait briefly for a refresh, but never waits
+// under the shared lock for readiness, the model or the Hub.
 recall_delivery_lock :: proc(state: ^Task_Chain_Search_State, deadline: time.Tick,
 	pause: proc(^Task_Chain_Search_State, time.Duration) = recall_delivery_pause) -> Recall_Delivery_Status {
 	status := Recall_Delivery_Status.Deadline
 	for !recall_delivery_deadline_passed(deadline) {
-		if sync.rw_mutex_try_lock(&state.mutex) {
+		if sync.rw_mutex_try_shared_lock(&state.mutex) {
 			if state.vault_locked {
-				sync.rw_mutex_unlock(&state.mutex)
+				sync.rw_mutex_shared_unlock(&state.mutex)
 				return .Vault_Locked
 			}
 			if state.stale {
-				sync.rw_mutex_unlock(&state.mutex)
+				sync.rw_mutex_shared_unlock(&state.mutex)
 				return .Stale
 			}
 			if state.index.db != nil && state.index.recall_ready do return .Ready
-			sync.rw_mutex_unlock(&state.mutex)
+			sync.rw_mutex_shared_unlock(&state.mutex)
 			status = .Cold
 		} else {
 			status = .Busy
@@ -155,4 +160,101 @@ recall_delivery_lock :: proc(state: ^Task_Chain_Search_State, deadline: time.Tic
 		pause(state, min(time.Millisecond, max(0, time.tick_diff(time.tick_now(), deadline))))
 	}
 	return status
+}
+
+// Production task, memory and topic identifiers come from platform.time_id_generate.
+// A few message producers deliberately use a SHA-256 key instead. Validate the
+// exact public citation shape, not merely a lookalike prefix.
+recall_delivery_typed_id :: proc(id, prefix: string, size := 16) -> bool {
+	if len(id) != len(prefix)+size || !strings.has_prefix(id, prefix) do return false
+	for c in id[len(prefix):] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') do return false
+	}
+	return true
+}
+
+recall_delivery_decimal :: proc(s: string) -> bool {
+	if len(s) == 0 || len(s) > 19 do return false
+	for c in s do if c < '0' || c > '9' do return false
+	return true
+}
+
+recall_delivery_valid_hit :: proc(hit: Task_Chain_Search_Hit) -> bool {
+	id := hit.id
+	switch hit.kind {
+	case "task": return recall_delivery_typed_id(id, "task_")
+	case "memory": return recall_delivery_typed_id(id, "mem_")
+	case "message":
+		return recall_delivery_typed_id(id, "msg_") ||
+		       recall_delivery_typed_id(id, "msg_channel_", 64) ||
+		       recall_delivery_typed_id(id, "msg_pctx_", 64) ||
+		       recall_delivery_typed_id(id, "msg_", 64)
+	case "topic-section":
+		at := strings.index(id, ":section:")
+		return at > 0 && recall_delivery_typed_id(id[:at], "ktop_") && recall_delivery_decimal(id[at+len(":section:"):])
+	case "decision", "dead_end", "handoff", "hiccup":
+		parts := strings.split(id, ":", context.temp_allocator)
+		if len(parts) != 4 || !recall_delivery_typed_id(parts[0], "task_") do return false
+		if hit.kind == "hiccup" {
+			if (parts[1] != "event" && parts[1] != "scope") || !recall_delivery_decimal(parts[2]) || parts[3] == "" do return false
+			for c in parts[3] do if !(c >= 'a' && c <= 'z' || c == '_') do return false
+			return true
+		}
+		return recall_delivery_decimal(parts[1]) && parts[2] == hit.kind && recall_delivery_decimal(parts[3])
+	}
+	return false
+}
+
+// Quoted browser context is appended as structured JSON to the sealed
+// body. It remains available in normal chat, but its metadata and selected
+// quotes are not evidence of what the user is asking us to recall now.
+recall_delivery_message_text :: proc(text: string) -> string {
+	marker :: "\n\nQuoted context (source material):\n"
+	if at := strings.index(text, marker); at >= 0 do return strings.trim_space(text[:at])
+	return text
+}
+
+recall_delivery_terms :: proc(text: string) -> map[string]bool {
+	terms := prompt_recall_dead_tokens(text)
+	stop :: "|about|after|again|agent|agents|approved|before|being|both|branch|bridge|build|change|check|commit|context|could|done|each|first|from|head|have|here|into|just|live|make|more|need|next|only|other|over|page|plan|quick|same|show|should|some|task|tasks|test|tests|than|that|their|them|then|there|these|they|thing|this|through|time|using|user|users|want|were|what|when|where|which|will|with|work|would|your|"
+	acronyms :: "|acp|fts|nas|png|pty|rpc|ssh|tag|tls|vcs|wal|"
+	for term in terms {
+		key := fmt.tprintf("|%s|", term)
+		if (len(term) < 4 && !strings.contains(acronyms, key)) || strings.contains(stop, key) do terms[term] = false
+	}
+	return terms
+}
+
+recall_delivery_focus_terms :: proc(title: string) -> map[string]bool {
+	terms := recall_delivery_terms(title)
+	// An exact git operation is not evidence for the feature being operated on.
+	procedural :: "|integrate|integration|main|merge|merged|onto|origin|push|"
+	for term in terms {
+		if strings.contains(procedural, fmt.tprintf("|%s|", term)) do terms[term] = false
+	}
+	return terms
+}
+
+recall_delivery_evidence :: proc(row: Recall_Ranked_Hit, query_terms, focus_terms: map[string]bool, min_terms, min_focus: int, lexical_peak: f64, citation: bool) -> bool {
+	if !recall_delivery_valid_hit(row.hit) do return false
+	if citation do return row.exact != 0
+	title := recall_delivery_terms(row.hit.title)
+	excerpt_text := row.hit.description_snippet
+	if row.hit.kind == "message" do excerpt_text = recall_delivery_message_text(excerpt_text)
+	excerpt := recall_delivery_terms(excerpt_text)
+	focused := 0
+	for f, useful in focus_terms {
+		if useful && (title[f] || excerpt[f]) do focused += 1
+	}
+	if focused < min_focus do return false
+	matches := 0
+	for q, useful in query_terms {
+		if useful && (title[q] || excerpt[q]) do matches += 1
+	}
+	lexical := row.lexical_score >= max(RECALL_DELIVERY_MIN_BM25, lexical_peak*RECALL_DELIVERY_RELATIVE_BM25)
+	// Rank fusion and recency are not relevance signals. Require multiple distinct
+	// terms, with stronger evidence for a multi-clue query, or agreement from
+	// the warm model in addition to a lexical match.
+	return (matches >= min_terms && (lexical || row.exact != 0)) ||
+	       (matches >= 2 && lexical && row.semantic_score >= 0.80)
 }

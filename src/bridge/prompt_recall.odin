@@ -13,7 +13,7 @@ import vault "odin_test:lib/vault"
 
 PROMPT_RECALL_KINDS :: "decision,dead_end,hiccup,handoff,task,topic-section"
 PROMPT_RECALL_MIN_SCORE :: RECALL_DELIVERY_MIN_SCORE
-PROMPT_RECALL_PRIOR_LIMIT :: 5
+PROMPT_RECALL_PRIOR_LIMIT :: 3
 PROMPT_RECALL_DEAD_LIMIT :: 7
 PROMPT_RECALL_DEAD_RECENT :: 2
 PROMPT_RECALL_SQL_BUDGET :: 45 * time.Millisecond
@@ -58,7 +58,7 @@ bridge_prompt_recall_via :: proc(pack, project, owner: string, prose: Bridge_Tas
 	if title == goal do title = ""
 	query := strings.concatenate({bridge_taskv2_utf8_head(title, 300), " ", bridge_taskv2_utf8_head(goal, 700)}, ta)
 	defer crypto.zero_explicit(raw_data(query), len(query))
-	selection := prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now(), template=template)
+	selection := prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now(), template=template, focus=prose.title)
 	if capture != nil && selection.available do capture(.Prior_Work, query, scope.task, "", scope.project, selection.vault_generation)
 	return selection
 }
@@ -78,23 +78,25 @@ prompt_recall_recent_dead :: proc(index: ^Task_Chain_Search_Index, filter: Task_
 prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: string, scope: Recall_Closeness,
 	include_memory: bool, now: time.Time, budget := PROMPT_RECALL_SQL_BUDGET, template := "",
 	delivery := true,
-	recent_dead: proc(^Task_Chain_Search_Index, Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool) = prompt_recall_recent_dead) -> (selection: Prompt_Recall) {
+	recent_dead: proc(^Task_Chain_Search_Index, Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool) = prompt_recall_recent_dead,
+	focus := "") -> (selection: Prompt_Recall) {
 	if owner == "" { selection.trace.status = .No_Owner; return }
 	if !recall_query_input_valid(query) { selection.trace.status = .Invalid_Query; return }
 	deadline := time.tick_add(time.tick_now(), budget)
 	selection.trace.status = recall_delivery_lock(state, deadline)
 	if selection.trace.status != .Ready do return
-	defer sync.rw_mutex_unlock(&state.mutex)
+	defer sync.rw_mutex_shared_unlock(&state.mutex)
 	index := &state.index
-	sqlite3_progress_handler(index.db, 100, recall_delivery_expired, &deadline)
-	defer sqlite3_progress_handler(index.db, 0, nil, nil)
+	previous := recall_delivery_deadline
+	recall_delivery_deadline = deadline
+	defer recall_delivery_deadline = previous
 
 	ok: bool
 	selection.prior, ok = recall_hybrid_query(index, query, {
 		owner = owner, kinds = PROMPT_RECALL_KINDS + ",memory" if include_memory else PROMPT_RECALL_KINDS,
 		not_chains = scope.chain, not_tasks = scope.task,
 		viewer_project = scope.project, viewer_template = template,
-	}, 64, {}, now, scope, min_score=PROMPT_RECALL_MIN_SCORE if delivery else 0, delivery=&selection.trace if delivery else nil)
+	}, 64, {}, now, scope, min_score=PROMPT_RECALL_MIN_SCORE if delivery else 0, delivery=&selection.trace if delivery else nil, focus=focus)
 	if !ok || recall_delivery_deadline_passed(deadline) {
 		task_chain_search_hits_destroy(selection.prior)
 		selection.prior = nil
@@ -189,7 +191,7 @@ prompt_recall_first_line :: proc(text: string) -> string {
 }
 
 prompt_recall_prior_eligible :: proc(hit: Task_Chain_Search_Hit, allowed_memory: map[string]bool, min_score: f64) -> bool {
-	return hit.score >= min_score && (allowed_memory[hit.id] if hit.kind == "memory" else hit.kind == "topic-section" || hit.chain_id != "")
+	return recall_delivery_valid_hit(hit) && hit.score >= min_score && (allowed_memory[hit.id] if hit.kind == "memory" else hit.kind == "topic-section" || hit.chain_id != "")
 }
 
 prompt_recall_prior :: proc(selection: ^Prompt_Recall, allowed_memory: map[string]bool, max_bytes: int,

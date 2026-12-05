@@ -58,6 +58,7 @@ ACP_Runtime :: struct {
     inbox_unreadable: bool,
     notice_interval_ms: i64,
     inbox_started: bool, // dispatcher enables ticks only after begin/restore
+    hint_dispatch_pending: []string, // borrowed within one synchronous prompt call
 }
 
 // The ownership mutex quiesces external producers before closing a client.
@@ -285,6 +286,10 @@ acp_runtime_request :: proc(r: ^ACP_Runtime, method, params: string) -> bool {
     if !acp_runtime_current(r) || r.d.error != "" do return false
     id, sent := acp_rpc_request(r.client, method, params, 0, {acp_runtime_result, r})
     delete(string(id), runtime.heap_allocator())
+    if sent && (method == "session/prompt" || method == "turn/start") {
+        for notice_id in r.hint_dispatch_pending do bridge_hint_notice_resolved(r.instance,notice_id,true)
+        r.hint_dispatch_pending = nil
+    }
     if !sent do acp_runtime_error(r, "acp_pipe_write_failed")
     return sent
 }
