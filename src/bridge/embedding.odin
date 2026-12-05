@@ -121,6 +121,8 @@ bridge_embedding_fetch :: proc(dir: string, m: contracts.Bridge_Embedding_Model)
 	path := bridge_app_join(dir, "/", m.sha256, ".gguf")
 	if bridge_embedding_verify(path, m) do return path
 	stage := bridge_app_join(path, ".download")
+	bridge_embedding_download_begin(stage)
+	defer bridge_embedding_download_end()
 	defer os.remove(stage)
 	url, url_err := httpc.parse_url("https://huggingface.co")
 	if url_err != .None do return ""
@@ -130,18 +132,24 @@ bridge_embedding_fetch :: proc(dir: string, m: contracts.Bridge_Embedding_Model)
 		max_redirects = 5, timeout_ms = 180_000, stall_timeout_ms = 15_000,
 		max_response_bytes = int(m.bytes),
 	}, stage)
-	if err != .None || status != 200 || !bridge_embedding_verify(stage, m) do return ""
-	if os.rename(stage, path) != nil do return ""
+	if err != .None || status != 200 {
+		bridge_embedding_note_error(BRIDGE_EMBEDDING_DOWNLOAD_FAILED)
+		return ""
+	}
+	if !bridge_embedding_verify(stage, m) {
+		bridge_embedding_note_error(BRIDGE_EMBEDDING_PIN_MISMATCH)
+		return ""
+	}
+	if os.rename(stage, path) != nil {
+		bridge_embedding_note_error(BRIDGE_EMBEDDING_DOWNLOAD_FAILED)
+		return ""
+	}
+	bridge_embedding_clear_error()
 	return path
 }
 
-bridge_embedding_backend_path :: proc(dir: string) -> string {
-	return bridge_app_join(dir, "/ham-embedding")
-}
-
 bridge_embedding_prepare :: proc(rt: ^Bridge_Embedding_Runtime, dir: string, m: contracts.Bridge_Embedding_Model) -> string {
-	when ODIN_OS != .Linux do return ""
-	if !os.exists(bridge_embedding_backend_path(dir)) do return ""
+	if bridge_embedding_backend_path(dir) == "" do return ""
 	path := bridge_app_join(dir, "/", m.sha256, ".gguf")
 	if rt.failed.id == m.id && time.diff(time.now(), rt.retry_at) > 0 do return ""
 	if rt.model.id == m.id {
@@ -161,10 +169,12 @@ bridge_embedding_prepare :: proc(rt: ^Bridge_Embedding_Runtime, dir: string, m: 
 
 bridge_embedding_run :: proc(backend, weights, text: string, out: []f32, model: contracts.Bridge_Embedding_Model) -> (ok, retry: bool) {
 	if !bridge_embedding_input_valid(text) || len(out) == 0 || len(out) != model.dims || len(out) > 1024 do return false, true
+	if !bridge_embedding_worker_supports(backend, .Single) do return false, false
 	cwd, cwd_err := os.get_working_directory(context.temp_allocator)
 	if cwd_err != nil do return false, false
-	// Linux PIPE_BUF is at least 4096. The bounded write cannot block before
-	// the child starts reading. No prompt material is in argv or the environment.
+	// The input is at most 4 KiB, within the default pipe capacity on Linux
+	// (64 KiB) and macOS (16 KiB), so the write cannot block before the child
+	// starts reading. No prompt material is in argv or the environment.
 	r, w, err := os.pipe()
 	if err != nil do return false, false
 	defer os.close(r)
@@ -223,6 +233,7 @@ bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string
 	cfg, m, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
 	if m.id == "" || len(out) != m.dims || (cfg.idle_only && !bridge_auto_update_quiet()) do return "", false
 	backend := bridge_embedding_backend_path(dir)
+	if backend == "" do return "", false
 	// A live worker already owns a hash-verified, sealed snapshot of these
 	// weights. Check its key and configuration before cold preparation. Worker
 	// start and one-shot fallback still verify the full artifact.
@@ -251,13 +262,17 @@ bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string
 		infer = bridge_embedding_run_query,
 	)
 	if !inferred {
-		if !retry && has_runtime do bridge_embedding_runtime = {failed = m, retry_at = time.time_add(time.now(), time.Minute)}
+		if !retry && has_runtime {
+			bridge_embedding_runtime = {failed = m, retry_at = time.time_add(time.now(), time.Minute)}
+			bridge_embedding_note_error(BRIDGE_EMBEDDING_WORKER_FAILED)
+		}
 		return "", false
 	}
 	if cfg != bridge_embedding_config(dir) {
 		crypto.zero_explicit(raw_data(out), len(out) * size_of(f32))
 		return "", false
 	}
+	bridge_embedding_clear_error()
 	return m.sha256, true
 }
 
@@ -279,7 +294,7 @@ bridge_embedding_try_warm_query :: proc(gate: ^Bridge_Embedding_Vault_Gate, admi
 
 bridge_embedding_status :: proc(dir: string, cfg: contracts.Bridge_Embedding_Config) -> string {
 	if cfg.tier == "none" do return "disabled"
-	if ODIN_OS != .Linux || !os.exists(bridge_embedding_backend_path(dir)) do return "unsupported"
+	if bridge_embedding_backend_path(dir) == "" do return "unsupported"
 	if bridge_vault_status() != .Unlocked do return "locked"
 	if cfg.idle_only && !bridge_auto_update_quiet() do return "busy"
 	if !sync.mutex_try_lock(&bridge_embedding_mu) do return "busy"
@@ -331,8 +346,9 @@ bridge_embedding_handle_config :: proc(conn: ^ws.Connection, text: string) {
 	models := contracts.BRIDGE_EMBEDDING_MODELS
 	reply := contracts.Bridge_Embedding_Result{
 		type = contracts.BRIDGE_EMBEDDING_CONFIG_RESULT, command_id = cmd.command_id, ok = ok,
-		config = cfg, status = bridge_embedding_status(dir, cfg), fingerprint = model.sha256, models = models[:],
+		config = cfg, fingerprint = model.sha256, models = models[:],
 	}
+	bridge_embedding_fill_status(&reply, dir, cfg, model)
 	data, _ := json.marshal(reply, allocator = context.temp_allocator)
 	_ = bridge_hub_send(conn, string(data))
 }
@@ -359,7 +375,10 @@ bridge_hint_query_vector :: proc(state: ^Task_Chain_Search_State, query: string,
 	text := strings.concatenate({"Represent this sentence for searching relevant passages: ", query}, context.temp_allocator)
 	defer crypto.zero_explicit(raw_data(text), len(text))
 	values := buffer[:model.dims]
-	ok, _ := bridge_embedding_query_infer(w, bridge_embedding_backend_path(dir),
+	// Only a worker already answered for this file; never probe from a hint.
+	backend := bridge_embedding_backend_path(dir, probe = false)
+	if backend == "" do return {}
+	ok, _ := bridge_embedding_query_infer(w, backend,
 		bridge_app_join(dir, "/", model.sha256, ".gguf"), text, values, model, warm_only=true, deadline=deadline)
 	if !ok || epoch != bridge_current_vault_epoch() || cfg != bridge_embedding_config(dir) do return {}
 	return {values, fingerprint}

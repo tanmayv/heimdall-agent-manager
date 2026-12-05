@@ -67,11 +67,13 @@ recall_batch_text :: proc(title, body: string, scratch: []byte) -> string {
 	return string(scratch[:n])
 }
 
-// Both pipes are bounded. Write at most Linux PIPE_BUF before launching a
-// worker, then read its bounded reply via the existing job supervisor.
+// Both pipes are bounded. Write at most 4 KiB, within the default pipe
+// capacity on Linux and macOS, before launching a worker, then read its
+// bounded reply via the existing job supervisor.
 bridge_embedding_run_batch :: proc(backend, weights: string, model: contracts.Bridge_Embedding_Model,
 	batch: ^Recall_Embedding_Batch) -> (string, bool) {
 	if batch.encoded == 0 do return "", true
+	if !bridge_embedding_worker_supports(backend, .Batch) do return "", false
 	cwd, cwd_err := os.get_working_directory(context.temp_allocator)
 	if cwd_err != nil do return "", false
 	r, w, err := os.pipe()
@@ -194,11 +196,14 @@ bridge_recall_embed_step :: proc(cfg: contracts.Bridge_Embedding_Config, model: 
 	result, status := recall_resolve_embedding_batch(&batch, model, bridge_recall_cache_dir(bridge_config.daemon_id), &kr, backend, weights)
 	defer if len(result) != 0 do crypto.zero_explicit(raw_data(result), len(result))
 	if status == .Needs_Worker do return .Needs_Worker
+	if status == .Failed do bridge_embedding_note_error(BRIDGE_EMBEDDING_BATCH_FAILED)
 	if status != .Ready || cfg != bridge_embedding_config(bridge_embedding_dir()) do return .Stop
 	sync.rw_mutex_lock(&state.mutex)
 	defer sync.rw_mutex_unlock(&state.mutex)
 	if snapshot != agent_search_snapshot(state) do return .Stop
-	return .Progress if recall_index_store_batch(&state.index, &batch, result, model.dims) else .Stop
+	if !recall_index_store_batch(&state.index, &batch, result, model.dims) do return .Stop
+	bridge_embedding_clear_error()
+	return .Progress
 }
 
 bridge_recall_embedding_worker :: proc() {

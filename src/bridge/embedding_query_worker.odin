@@ -11,15 +11,19 @@ import contracts "odin_test:contracts"
 // A warm query worker keeps the verified model loaded between recall
 // queries instead of paying the hash, snapshot and model load for each one.
 // Plaintext still crosses only an unnamed local socket. The worker is stopped after
-// an idle period, on vault lock, on any protocol error and when the model or
-// backend changes. All worker state is serialized by the vault gate.
+// an idle period, on vault lock, on any protocol error and when the model,
+// the worker binary or its reported version changes (a bridge update replaces
+// the bundled binary). All worker state is serialized by the vault gate.
 BRIDGE_EMBEDDING_QUERY_IDLE :: 5 * time.Minute
 BRIDGE_EMBEDDING_QUERY_REPLY_TIMEOUT :: 8 * time.Second
 
 Bridge_Embedding_Query_Worker :: struct {
 	process: os.Process,
 	channel: ^os.File,
-	key: string, // backend, weights, sha256, dims; heap owned
+	key: string, // backend, weights, sha256, dims, file identities, version; heap owned
+	backend: string, // heap owned
+	version: string, // the binary's --version line; heap owned
+	executable: Bridge_Embedding_Query_Backend, // the binary this process was started from
 	last_used: time.Time,
 	live: bool,
 	answered: bool, // served at least one query
@@ -46,11 +50,15 @@ bridge_embedding_query_stop :: proc(w: ^Bridge_Embedding_Query_Worker, wait := t
 	bridge_model_process_kill(w.process)
 	_, _ = os.process_wait(w.process, 2*time.Second if wait else 10*time.Millisecond)
 	delete(w.key)
+	delete(w.backend)
+	delete(w.version)
 	w^ = {retry_at = w.retry_at, retry_backend = w.retry_backend}
 }
 
 bridge_embedding_query_start :: proc(w: ^Bridge_Embedding_Query_Worker, backend, weights: string,
-	key: string, model: contracts.Bridge_Embedding_Model) -> bool {
+	key: string, model: contracts.Bridge_Embedding_Model, executable: Bridge_Embedding_Query_Backend = {}) -> bool {
+	info, known := bridge_embedding_worker_info(backend)
+	if !known || !info.ok || .Serve not_in info.modes do return false
 	cwd, cwd_err := os.get_working_directory(context.temp_allocator)
 	if cwd_err != nil do return false
 	channel, peer := bridge_embedding_query_channel()
@@ -63,7 +71,8 @@ bridge_embedding_query_start :: proc(w: ^Bridge_Embedding_Query_Worker, backend,
 		os.close(channel)
 		return false
 	}
-	w^ = {process = process, channel = channel, key = strings.clone(key), live = true, last_used = time.now()}
+	w^ = {process = process, channel = channel, key = strings.clone(key), backend = strings.clone(backend),
+		version = strings.clone(info.version), executable = executable, live = true, last_used = time.now()}
 	return true
 }
 
@@ -86,7 +95,21 @@ bridge_embedding_query_infer :: proc(w: ^Bridge_Embedding_Query_Worker, backend,
 		return false, false
 	}
 	artifact := Bridge_Embedding_Query_Backend{weights_info.inode, weights_info.size, weights_info.modification_time}
-	key := fmt.tprintf("%s\x00%s\x00%s\x00%d\x00%v\x00%v", backend, weights, model.sha256, model.dims, executable, artifact)
+	// A hint never spawns the --version probe. The live worker's own binary
+	// is unchanged only if path and file identity still match, and then so is
+	// its version; anything else means an update replaced it.
+	version: string
+	if warm_only {
+		if !w.live || w.backend != backend || w.executable != executable {
+			bridge_embedding_query_stop(w, wait = deadline._nsec == 0)
+			return false, false
+		}
+		version = w.version
+	} else {
+		worker, _ := bridge_embedding_worker_info(backend)
+		version = worker.version
+	}
+	key := fmt.tprintf("%s\x00%s\x00%s\x00%d\x00%v\x00%v\x00%s", backend, weights, model.sha256, model.dims, executable, artifact, version)
 	now := time.now()
 	if w.live && (w.key != key || bridge_app_process_exited(w.process) ||
 		time.diff(w.last_used, now) >= BRIDGE_EMBEDDING_QUERY_IDLE) {
@@ -95,7 +118,7 @@ bridge_embedding_query_infer :: proc(w: ^Bridge_Embedding_Query_Worker, backend,
 	if !w.live {
 		if warm_only do return false, false
 		if w.retry_backend == executable && time.diff(now, w.retry_at) > 0 do return false, false
-		if !bridge_embedding_query_start(w, backend, weights, key, model) {
+		if !bridge_embedding_query_start(w, backend, weights, key, model, executable) {
 			bridge_embedding_query_backoff(w, executable)
 			return false, false
 		}
@@ -142,7 +165,16 @@ bridge_embedding_run_query :: proc(backend, weights, text: string, out: []f32, m
 bridge_embedding_query_reap :: proc(now: time.Time, w: ^Bridge_Embedding_Query_Worker, gate: ^Bridge_Embedding_Vault_Gate) {
 	if !sync.mutex_try_lock(&gate.mu) do return
 	defer sync.mutex_unlock(&gate.mu)
-	if w.live && (time.diff(w.last_used, now) >= BRIDGE_EMBEDDING_QUERY_IDLE || bridge_app_process_exited(w.process)) {
+	if w.live && (time.diff(w.last_used, now) >= BRIDGE_EMBEDDING_QUERY_IDLE || bridge_app_process_exited(w.process) ||
+	   bridge_embedding_query_binary_changed(w)) {
 		bridge_embedding_query_stop(w)
 	}
+}
+
+// True when the file the worker was started from was replaced or removed,
+// as a bridge update does. The next query starts the new binary.
+bridge_embedding_query_binary_changed :: proc(w: ^Bridge_Embedding_Query_Worker) -> bool {
+	if !w.live || w.backend == "" do return false
+	identity, exists := bridge_embedding_worker_identity(w.backend)
+	return !exists || identity != w.executable
 }
