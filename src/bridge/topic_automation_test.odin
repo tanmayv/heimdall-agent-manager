@@ -64,9 +64,9 @@ topic_enrichment_requires_three_distinct_recent_sources_and_no_topic_match :: pr
 	testing.expect(t,plans[0].kind==.Create && plans[0].project=="proj_a" && len(plans[0].sections[0].claims)==3)
 	testing.expect_value(t,plans[0].sections[0].claims[0].sources[0].id,"msg_2")
 	current := [?]contracts.Topic_View{{project_id="proj_a",header={title="Deploy the canary"}}}
-	testing.expect_value(t,len(topic_recurrence(e[:],current[:],now)),0)
+	testing.expect_value(t,len(topic_recurrence(e[:],topic_coverage_collect(current[:]),now)),0)
 	current[0].project_id="proj_b"
-	testing.expect_value(t,len(topic_recurrence(e[:],current[:],now)),1)
+	testing.expect_value(t,len(topic_recurrence(e[:],topic_coverage_collect(current[:]),now)),1)
 
 	// A meaning match need not share words, but only same-model vectors can vote.
 	a := [?]f32{1,0}
@@ -265,9 +265,9 @@ topic_enrichment_coverage_reads_answers_and_clusters_after_first_batch :: proc(t
 	if !testing.expect(t,len(plans)==1 && len(plans[0].sections[0].claims)==3) do return
 	runbook := contracts.Topic_View{project_id="proj_a",header={title="General operations"},
 		sections={topic_section("Rotate the TLS certificate","Follow the quarterly procedure.",{"task","task_old"})}}
-	testing.expect_value(t,len(topic_recurrence(unique,{runbook},now)),0)
+	testing.expect_value(t,len(topic_recurrence(unique,topic_coverage_collect({runbook}),now)),0)
 	runbook.project_id="proj_other"
-	testing.expect_value(t,len(topic_recurrence(unique,{runbook},now)),1)
+	testing.expect_value(t,len(topic_recurrence(unique,topic_coverage_collect({runbook}),now)),1)
 }
 
 @(test)
@@ -314,4 +314,73 @@ topic_enrichment_query_writer_rejects_unresolved_and_unrelated_projects :: proc(
 	if !testing.expect(t,okay && topic_query_log_store(dir,token,row.at_ns)) do return
 	files,_ = os.read_directory_by_path(dir,-1,context.temp_allocator)
 	testing.expect_value(t,len(files),1)
+}
+
+@(test)
+topic_enrichment_resolves_chain_citation_after_a_rename :: proc(t: ^testing.T) {
+	old_title :: "Canary rollout"
+	new_title :: "Emergency ledger rotation"
+	digest :: "Outcome — completed. Initial result."
+	base := topic_automation_digest_plan("proj_a",nil,"chain_rename",8,old_title,digest,"2026-12-01T00:00:00Z")
+	if !testing.expect_value(t,base.kind,Topic_Plan_Kind.Create) do return
+	extra := topic_claim("Keep the operator-authored checklist.",{"task","task_checklist"})
+	original := base.sections[0]
+	original.claims = {original.claims[0],extra}
+	legacy := contracts.Topic_View{topic_id="ktop_original",project_id="proj_a",revision=4,
+		header={key=base.key,title=base.title},sections={original}}
+	// The new title matches another eligible topic exactly. This must not
+	// win over the original citation, even if returned first.
+	unrelated := contracts.Topic_View{topic_id="ktop_other",project_id="proj_a",revision=9,
+		header={key=topic_key_for("completion-",new_title),title=new_title}}
+	views := [?]contracts.Topic_View{unrelated,legacy}
+	duplicate := topic_automation_digest_plan("proj_a",views[:],"chain_rename",8,new_title,digest,"2026-12-01T00:00:00Z")
+	testing.expect_value(t,duplicate.kind,Topic_Plan_Kind.None)
+	fresh := topic_automation_digest_plan("proj_a",views[:],"chain_rename",9,new_title,
+		"Outcome — completed. Approve the replacement.","2026-12-02T00:00:00Z")
+	if !testing.expect(t,fresh.kind==.Replace && fresh.topic.topic_id=="ktop_original" && len(fresh.sections)==1) do return
+	testing.expect_value(t,fresh.sections[0].claims[0].sources[0].id,"chain_rename#9")
+	testing.expect_value(t,fresh.sections[0].claims[1].text,extra.text)
+	testing.expect_value(t,legacy.sections[0].claims[0].sources[0].id,"chain_rename#8")
+}
+
+@(test)
+topic_enrichment_embeds_section_titles_and_claims_for_scoped_coverage :: proc(t: ^testing.T) {
+	answer :: "Issue fresh credentials before quarter end"
+	heading :: "Transport security rotation"
+	now := time.unix(1_800_000_000,0)
+	ns := time.to_unix_nanoseconds(now)
+	queries := [?]Topic_Evidence{
+		{project="proj_a",task="task_first",text="How can I renew the service certificate?",source={"task","task_first"},at_ns=ns},
+		{project="proj_a",task="task_second",text="Replace aging HTTPS keys",source={"task","task_second"},at_ns=ns},
+		{project="proj_a",conversation="chat_third",text="When is the next TLS refresh?",source={"conversation","chat_third"},at_ns=ns},
+	}
+	env := Topic_Automation{project="proj_a",now=now}
+	check :: proc(t: ^testing.T, env: ^Topic_Automation, queries: []Topic_Evidence,
+		scope_project, role, section_title, claim: string, want: int) {
+		topic := contracts.Topic_View{project_id=scope_project,template_id=role,
+			header={title="General reference"},sections={topic_section(section_title,claim,{"task","task_prior"})}}
+		covers := topic_coverage_collect({topic})
+		embed :: proc(env: ^Topic_Automation, texts: []string, vectors: []Recall_Query_Vector) {
+			for text,i in texts {
+				vec := make([]f32,2,context.temp_allocator)
+				if text == "General reference" || text == "Authentication" || text == "An unrelated procedural note" do vec[1] = 1
+				else do vec[0] = 1
+				vectors[i] = {vec,"fixture-model"}
+			}
+		}
+		_ = topic_automation_recurrence_vectors(env,queries,covers,embed)
+		if role == "" {
+			if !testing.expect(t,len(covers)==3 && covers[1].vector.fingerprint=="fixture-model" &&
+				covers[2].vector.fingerprint=="fixture-model") { return }
+		}
+		testing.expect_value(t,len(topic_recurrence(queries,covers,env.now)),want)
+	}
+	for q in queries {
+		testing.expect_value(t,topic_similarity(q.text,answer),Topic_Similarity.None)
+		testing.expect_value(t,topic_similarity(q.text,heading),Topic_Similarity.None)
+	}
+	check(t,&env,queries[:],"proj_a","","Authentication",answer,0)
+	check(t,&env,queries[:],"proj_a","",heading,"An unrelated procedural note",0)
+	check(t,&env,queries[:],"proj_other","","Authentication",answer,1)
+	check(t,&env,queries[:],"proj_a","tmpl_private","Authentication",answer,1)
 }

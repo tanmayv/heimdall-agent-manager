@@ -141,7 +141,8 @@ or sees the plaintext query, claim, or status.
   conversations. With the local model available, matching uses same-model
   cosine similarity of at least 0.81, with a lexical fallback of 0.64
   normalized word overlap. An existing accessible matching topic suppresses
-  a new one. Coverage includes readable answer sections, not just topic titles.
+  a new one. The local semantic pass covers readable section headings and
+  claims as well as topic titles.
   Keyset pages scan the whole chat and memory source windows, and recurrence
   checks all eligible, deduplicated observations in the 30-day window.
 - A file source modified since the last verification (or missing) raises

@@ -317,13 +317,56 @@ topic_automation_digests :: proc(env: ^Topic_Automation, topics: []contracts.Top
 	if len(page.rows) < 16 do after^ = 0
 }
 
+Topic_Digest_Anchor :: struct {
+	topic: contracts.Topic_View,
+	section, claim, ref: int,
+	completion: i64,
+}
+
+topic_automation_digest_anchor :: proc(topics: []contracts.Topic_View, project, chain: string) -> Topic_Digest_Anchor {
+	anchor: Topic_Digest_Anchor
+	for topic in topics {
+		if topic.locked || topic.project_id != project || topic.template_id != "" do continue
+		for section, si in topic.sections {
+			for claim, ci in section.claims {
+				for ref, ri in claim.sources {
+					if ref.kind != "chain" || len(ref.id) <= len(chain) || ref.id[len(chain)] != '#' ||
+					   !strings.has_prefix(ref.id,chain) { continue }
+					id, parsed := strconv.parse_i64(ref.id[len(chain)+1:],10)
+					if !parsed || id <= 0 do continue
+					if id > anchor.completion || (id == anchor.completion && topic.topic_id < anchor.topic.topic_id) {
+						anchor = {topic,si,ci,ri,id}
+					}
+				}
+			}
+		}
+	}
+	return anchor
+}
+
 topic_automation_digest_plan :: proc(project: string, topics: []contracts.Topic_View, chain: string,
 	completion: i64, title, digest, completed_at: string) -> Topic_Plan {
 	if project == "" || !strings.has_prefix(chain,"chain_") || completion <= 0 ||
-	   !strings.has_prefix(digest,"Outcome — completed") || !prompt_recall_plain(digest) ||
-	   strings.trim_space(title)=="" || !prompt_recall_plain(title) { return {} }
+	   !strings.has_prefix(digest,"Outcome — completed") || !prompt_recall_plain(digest) { return {} }
 	text := recall_completion_clip(digest,900)
 	source := contracts.Topic_Source{"chain",fmt.tprintf("%s#%d",chain,completion)}
+	// The title may have changed since this chain last completed. Resolve
+	// durable provenance before considering titles or deriving a new key.
+	anchor := topic_automation_digest_anchor(topics,project,chain)
+	if anchor.completion > 0 {
+		topic := anchor.topic
+		if completion <= anchor.completion || topic.unreadable_sections != 0 do return {}
+		original := topic.sections[anchor.section]
+		if original.claims[anchor.claim].text == text do return {}
+		sections := slice.clone(topic.sections,context.temp_allocator)
+		claims := slice.clone(original.claims,context.temp_allocator)
+		refs := slice.clone(claims[anchor.claim].sources,context.temp_allocator)
+		refs[anchor.ref] = source
+		claims[anchor.claim] = {text=text,sources=refs}
+		sections[anchor.section] = {title=original.title,claims=claims,last_updated=completed_at}
+		return {kind=.Replace,project=project,topic=topic,sections=sections}
+	}
+	if strings.trim_space(title)=="" || !prompt_recall_plain(title) do return {}
 	key := topic_key_for("completion-",title)
 	existing, found := topic_automation_by_key(topics,project,key)
 	if !found {
@@ -332,22 +375,8 @@ topic_automation_digest_plan :: proc(project: string, topics: []contracts.Topic_
 			   topic_similarity(title,topic.header.title) != .None { existing,found=topic,true; break }
 		}
 	}
-	// A shared chain title is not the identity of an outcome. Separate
-	// chains append distinct sections; a reopened chain uses completion time
-	// to avoid proposing an older outcome over its newer accepted answer.
 	label := fmt.tprintf("Completion evidence · %s",chain)
-	if found {
-		for section in existing.sections {
-			if section.title != label do continue
-			for claim in section.claims {
-				for ref in claim.sources {
-					if ref.kind != "chain" || !strings.has_prefix(ref.id,chain) || len(ref.id) <= len(chain) || ref.id[len(chain)] != '#' do continue
-					if prior,valid := strconv.parse_i64(ref.id[len(chain)+1:],10); valid && prior >= completion do return {}
-				}
-			}
-		}
-		return topic_origin_plan(existing,label,text,source,completed_at)
-	}
+	if found do return topic_origin_plan(existing,label,text,source,completed_at)
 	if key == "completion" do return {}
 	section := topic_section(label,text,source)
 	section.last_updated = completed_at
@@ -473,6 +502,18 @@ topic_automation_embed :: proc(env: ^Topic_Automation, inputs: []string, vectors
 	}
 }
 
+topic_automation_recurrence_vectors :: proc(env: ^Topic_Automation, rows: []Topic_Evidence, covers: []Topic_Coverage,
+	embed: proc(^Topic_Automation,[]string,[]Recall_Query_Vector) = topic_automation_embed) -> []Recall_Query_Vector {
+	inputs := make([]string,len(rows)+len(covers),context.temp_allocator)
+	for row,i in rows do inputs[i] = row.text
+	for entry,i in covers do inputs[len(rows)+i] = entry.text
+	vectors := make([]Recall_Query_Vector,len(inputs),context.temp_allocator)
+	embed(env,inputs,vectors)
+	for &row,i in rows do row.vector = vectors[i]
+	for &entry,i in covers do entry.vector = vectors[len(rows)+i]
+	return vectors
+}
+
 topic_automation_sweep :: proc(env: ^Topic_Automation, after: ^i64) -> bool {
 	topics, fetched := topic_automation_list(env)
 	if !fetched do return false
@@ -515,14 +556,10 @@ topic_automation_sweep :: proc(env: ^Topic_Automation, after: ^i64) -> bool {
 		}
 	}
 	unique := topic_recurrence_unique(evidence[:])
-	inputs := make([dynamic]string,0,len(unique)+len(topics),context.temp_allocator)
-	for row in unique do append(&inputs,row.text)
-	for topic in topics do append(&inputs,topic.header.title)
-	vectors := make([]Recall_Query_Vector,len(inputs),context.temp_allocator)
+	covers := topic_coverage_collect(topics)
+	vectors := topic_automation_recurrence_vectors(env,unique,covers)
 	defer for v in vectors do if len(v.values) != 0 do crypto.zero_explicit(raw_data(v.values),len(v.values)*size_of(f32))
-	topic_automation_embed(env,inputs[:],vectors)
-	for &row,i in unique do row.vector = vectors[i]
-	for plan in topic_recurrence(unique,topics,env.now,vectors[len(unique):]) {
+	for plan in topic_recurrence(unique,covers,env.now) {
 		if !topic_automation_snapshot_ok(env) do return false
 		write := plan
 		if draft, found := topic_scoped_draft(env,plan.title); found {

@@ -113,9 +113,22 @@ Topic_Coverage :: struct {
 	words: map[string]bool,
 }
 
-topic_coverage_add :: proc(covers: ^[dynamic]Topic_Coverage, project,text: string, vector: Recall_Query_Vector) {
+topic_coverage_add :: proc(covers: ^[dynamic]Topic_Coverage, project,text: string) {
 	if strings.trim_space(text) == "" || !prompt_recall_plain(text) do return
-	append(covers,Topic_Coverage{project,text,vector,topic_words(text)})
+	append(covers,Topic_Coverage{project,text,{},topic_words(text)})
+}
+
+topic_coverage_collect :: proc(topics: []contracts.Topic_View) -> []Topic_Coverage {
+	covers := make([dynamic]Topic_Coverage,context.temp_allocator)
+	for topic in topics {
+		if topic.locked || topic.template_id != "" do continue
+		topic_coverage_add(&covers,topic.project_id,topic.header.title)
+		for section in topic.sections {
+			topic_coverage_add(&covers,topic.project_id,section.title)
+			for claim in section.claims do topic_coverage_add(&covers,topic.project_id,claim.text)
+		}
+	}
+	return covers[:]
 }
 
 topic_bucket_add :: proc(buckets: ^map[[2]string][dynamic]int, key: [2]string, i: int) {
@@ -133,7 +146,7 @@ topic_add_neighbors :: proc(out: ^[dynamic]int, marks: []int, anchor: int, rows:
 	}
 }
 
-topic_recurrence :: proc(rows: []Topic_Evidence, topics: []contracts.Topic_View, now: time.Time, topic_vectors: []Recall_Query_Vector = nil) -> []Topic_Plan {
+topic_recurrence :: proc(rows: []Topic_Evidence, covers: []Topic_Coverage, now: time.Time) -> []Topic_Plan {
 	// Fixed representatives avoid merging unrelated A and C through B.
 	ordered := slice.clone(rows, context.temp_allocator)
 	slice.sort_by(ordered, topic_evidence_less)
@@ -154,16 +167,6 @@ topic_recurrence :: proc(rows: []Topic_Evidence, topics: []contracts.Topic_View,
 	}
 	neighbors := make([dynamic]int,0,128,context.temp_allocator)
 	marks := make([]int,len(ordered),context.temp_allocator)
-	covers := make([dynamic]Topic_Coverage,context.temp_allocator)
-	for topic,i in topics {
-		if topic.locked || topic.template_id != "" do continue
-		vector := topic_vectors[i] if i < len(topic_vectors) else {}
-		topic_coverage_add(&covers,topic.project_id,topic.header.title,vector)
-		for section in topic.sections {
-			topic_coverage_add(&covers,topic.project_id,section.title,{})
-			for claim in section.claims do topic_coverage_add(&covers,topic.project_id,claim.text,{})
-		}
-	}
 	plans := make([dynamic]Topic_Plan, context.temp_allocator)
 	now_ns := time.to_unix_nanoseconds(now)
 	for e,i in ordered {
