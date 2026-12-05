@@ -225,7 +225,7 @@ Stream_Input_Event :: union {
 }
 Stream_Input :: struct {stream_id: string, events: []Stream_Input_Event}
 
-@(private = "file")
+@(private)
 stream_input_event_valid :: proc(event: Stream_Input_Event) -> bool {
 	switch e in event {
 	case Stream_Input_Pointer:
@@ -249,7 +249,7 @@ stream_input_event_valid :: proc(event: Stream_Input_Event) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private)
 stream_input_event_object :: proc(event: Stream_Input_Event) -> json.Object {
 	switch e in event {
 	case Stream_Input_Pointer:
@@ -296,7 +296,7 @@ stream_encode_input :: proc(input: Stream_Input, allocator := context.allocator)
 	return transmute([]byte)raw
 }
 
-@(private = "file")
+@(private)
 stream_input_number :: proc(v: json.Value) -> (f64, bool) {
 	#partial switch n in v {
 	case json.Integer: return f64(n), true
@@ -305,7 +305,7 @@ stream_input_number :: proc(v: json.Value) -> (f64, bool) {
 	return 0, false
 }
 
-@(private = "file")
+@(private)
 stream_input_parse_event :: proc(o: json.Object) -> (Stream_Input_Event, bool) {
 	switch mq_string(o, "kind") {
 	case "pointer":
@@ -407,7 +407,7 @@ STREAM_PIECE_HEADER_BYTES :: 13
 STREAM_MAX_PIECE_WIRE_BYTES :: PTY_WIRE_SESSION_HEADER_BYTES + STREAM_ID_BYTES +
 	STREAM_PIECE_HEADER_BYTES + STREAM_MAX_MIME_BYTES + STREAM_MAX_PIECE_BYTES
 
-@(private = "file")
+@(private)
 stream_mime_valid :: proc(mime: string) -> bool {
 	if len(mime) < 3 || len(mime) > STREAM_MAX_MIME_BYTES do return false
 	slash := false
@@ -432,10 +432,16 @@ stream_piece_valid :: proc(p: Stream_Piece) -> bool {
 
 // Caller owns the encoded bytes. Nil denotes an invalid piece.
 stream_encode_piece :: proc(p: Stream_Piece, allocator := context.allocator) -> []byte {
+	return stream_encode_piece_kind(p, STREAM_WIRE_KIND_PIECE, allocator)
+}
+
+// Shared by browser-session frames, which use the same layout under another kind.
+@(private)
+stream_encode_piece_kind :: proc(p: Stream_Piece, kind: u8, allocator := context.allocator) -> []byte {
 	if !stream_piece_valid(p) do return nil
 	header := PTY_WIRE_SESSION_HEADER_BYTES + STREAM_ID_BYTES
 	out := make([]byte, header + STREAM_PIECE_HEADER_BYTES + len(p.mime) + len(p.data), allocator)
-	out[0] = STREAM_WIRE_KIND_PIECE
+	out[0] = kind
 	out[1] = 0
 	out[2] = 0
 	out[3] = STREAM_ID_BYTES
@@ -452,9 +458,14 @@ stream_encode_piece :: proc(p: Stream_Piece, allocator := context.allocator) -> 
 }
 
 stream_decode_piece :: proc(frame: []byte) -> (Stream_Piece, bool) {
+	return stream_decode_piece_kind(frame, STREAM_WIRE_KIND_PIECE)
+}
+
+@(private)
+stream_decode_piece_kind :: proc(frame: []byte, want: u8) -> (Stream_Piece, bool) {
 	if len(frame) > STREAM_MAX_PIECE_WIRE_BYTES do return {}, false
 	kind, flags, id, body, ok := pty_wire_decode_session_frame(frame)
-	if !ok || kind != STREAM_WIRE_KIND_PIECE || flags != 0 || len(body) < STREAM_PIECE_HEADER_BYTES do return {}, false
+	if !ok || kind != want || flags != 0 || len(body) < STREAM_PIECE_HEADER_BYTES do return {}, false
 	end := STREAM_PIECE_HEADER_BYTES + int(body[12])
 	if end > len(body) do return {}, false
 	seq: u64
