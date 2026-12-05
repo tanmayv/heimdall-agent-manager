@@ -21,7 +21,8 @@ let
     inherit version;
     src = ../tools/bridge_embedding;
     strictDeps = true;
-    nativeBuildInputs = [ target.cmake target.ninja ];
+    # These run on the builder. Only the worker and its link inputs need musl.
+    nativeBuildInputs = [ pkgs.buildPackages.cmake pkgs.buildPackages.ninja ];
     buildInputs = [ openssl ];
     cmakeFlags = [
       "-DLLAMA_SOURCE=${llamaSource}"
