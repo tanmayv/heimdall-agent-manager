@@ -76,6 +76,7 @@ await add('legacy', 'How did we use the legacy release train?', [section('Retire
 
 const respond = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
 const actions: string[] = [];
+let knowledgeReads = 0;
 const originalFetch = window.fetch;
 window.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
@@ -111,6 +112,7 @@ window.fetch = async (input, init) => {
       row!.revision += 1;
       return respond({ data: { topic_id: row!.topic_id, revision: row!.revision } });
     }
+    knowledgeReads += 1;
     const id = params.get('topic_id');
     const includeArchived = params.get('include_archived') === 'true';
     if (id) {
@@ -130,6 +132,7 @@ window.fetch = async (input, init) => {
 Object.assign(window, {
   knowledgeFixture: {
     actions,
+    get knowledgeReads() { return knowledgeReads; },
     async changeTitle(id: string, title: string) {
       const row = rows.get(id)!;
       const header = JSON.parse(await decryptVaultText(row.header, key));
