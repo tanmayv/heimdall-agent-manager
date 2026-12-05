@@ -88,7 +88,8 @@ recall_message_candidates :: proc(index: ^Task_Chain_Search_Index, owner, query,
 }
 
 bridge_message_recall :: proc(state: ^Task_Chain_Search_State, enabled: bool, owner, query, omit_id, before_at: string,
-	audience: Recall_Audience, deadline: time.Tick, max_bytes: int = max(int), trace: ^Recall_Delivery_Trace = nil) -> string {
+	audience: Recall_Audience, deadline: time.Tick, max_bytes: int = max(int), trace: ^Recall_Delivery_Trace = nil,
+	pause: proc(^Task_Chain_Search_State, time.Duration) = recall_delivery_pause) -> string {
 	local_trace: Recall_Delivery_Trace
 	d := trace if trace != nil else &local_trace
 	switch {
@@ -105,7 +106,7 @@ bridge_message_recall :: proc(state: ^Task_Chain_Search_State, enabled: bool, ow
 		bridge_topic_query_capture(.Message_Time,query,"",audience.conversation_id,audience.project_id,generation)
 		for citation in topics do bridge_topic_health_capture(.Topic_Retrieved,citation,generation)
 	}
-	d.status = recall_delivery_lock(state, stop)
+	d.status = recall_delivery_lock(state, stop, pause)
 	if d.status != .Ready do return ""
 	defer sync.rw_mutex_unlock(&state.mutex)
 	index := &state.index

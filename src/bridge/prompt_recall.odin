@@ -68,12 +68,17 @@ prompt_recall_plain :: proc(text: string) -> bool {
 	       !strings.contains(text, vault.FAILED_MARKER) && !strings.contains(text, vault.OTHER_VAULT_MARKER)
 }
 
+prompt_recall_recent_dead :: proc(index: ^Task_Chain_Search_Index, filter: Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool) {
+	return recall_index_arm(index, "", filter, 32, .Recent)
+}
+
 // The lock wait and SQLite statements share one budget. They never wait for
 // a model worker or network, and a failure in auxiliary ranking must not
 // discard a completed, generation-bound prior-work result.
 prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: string, scope: Recall_Closeness,
 	include_memory: bool, now: time.Time, budget := PROMPT_RECALL_SQL_BUDGET, template := "",
-	delivery := true) -> (selection: Prompt_Recall) {
+	delivery := true,
+	recent_dead: proc(^Task_Chain_Search_Index, Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool) = prompt_recall_recent_dead) -> (selection: Prompt_Recall) {
 	if owner == "" { selection.trace.status = .No_Owner; return }
 	if !recall_query_input_valid(query) { selection.trace.status = .Invalid_Query; return }
 	deadline := time.tick_add(time.tick_now(), budget)
@@ -104,8 +109,18 @@ prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: stri
 	}
 	if scope.chain != "" && !recall_delivery_deadline_passed(deadline) {
 		filter := Task_Chain_Search_Filter{owner = owner, kinds = "dead_end", chains = scope.chain, raw_excerpt = true}
-		selection.dead, _ = recall_hybrid_query(index, query, filter, 24, {}, now, scope)
-		if !recall_delivery_deadline_passed(deadline) do selection.recent, _ = recall_index_arm(index, "", filter, 32, .Recent)
+		ranked, ranked_ok := recall_hybrid_query(index, query, filter, 24, {}, now, scope)
+		recent: []Task_Chain_Search_Hit
+		recent_ok: bool
+		if ranked_ok && !recall_delivery_deadline_passed(deadline) do recent, recent_ok = recent_dead(index, filter)
+		if ranked_ok && recent_ok && !recall_delivery_deadline_passed(deadline) {
+			selection.dead, selection.recent = ranked, recent
+		} else {
+			// Never rewrite a summary with only half its evidence. In
+			// particular, an overflowing pack may omit the newest failures.
+			task_chain_search_hits_destroy(ranked)
+			task_chain_search_hits_destroy(recent)
+		}
 	}
 	return
 }

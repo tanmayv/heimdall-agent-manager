@@ -25,6 +25,29 @@ recall_delivery_source :: proc(kind: string) -> Recall_Delivery_Source {
 	return .Evidence
 }
 
+// A copied citation should not need its ID to appear in indexed prose.
+// Identify the indexed (kind, id) key without putting input into SQL.
+recall_delivery_citation_key :: proc(query: string) -> (kind, id: string) {
+	if len(query) > 128 do return
+	for ch in query {
+		if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '_' || ch == ':' || ch == '-') do return
+	}
+	parts := strings.split(query, ":", context.temp_allocator)
+	switch {
+	case len(parts) == 3 && strings.has_prefix(parts[0], "ktop_") && parts[1] == "section":
+		return "topic-section", parts[0]
+	case len(parts) == 1 && strings.has_prefix(query, "msg_"):
+		return "message", query
+	case len(parts) == 1 && strings.has_prefix(query, "mem_"):
+		return "memory", query
+	case len(parts) == 1 && strings.has_prefix(query, "task_"):
+		return "task", query
+	case len(parts) == 4 && strings.has_prefix(parts[0], "task_"):
+		if parts[2] == "handoff" || parts[2] == "decision" || parts[2] == "dead_end" do return parts[2], parts[0]
+	}
+	return
+}
+
 // Long briefs otherwise expand up to 64 prefix terms, including common
 // words. Delivery uses a smaller, distinct-token, whole-term query with
 // FTS's normal stemming. Explicit Search and Recall keep prefix behavior.
@@ -104,9 +127,14 @@ recall_delivery_deadline_passed :: proc(deadline: time.Tick) -> bool {
 	return time.tick_diff(deadline, time.tick_now()) >= 0
 }
 
+recall_delivery_pause :: proc(_: ^Task_Chain_Search_State, delay: time.Duration) {
+	time.sleep(delay)
+}
+
 // Exclusive access is required for a connection-local SQLite progress
 // handler. Never wait under the lock for readiness, the model or the Hub.
-recall_delivery_lock :: proc(state: ^Task_Chain_Search_State, deadline: time.Tick) -> Recall_Delivery_Status {
+recall_delivery_lock :: proc(state: ^Task_Chain_Search_State, deadline: time.Tick,
+	pause: proc(^Task_Chain_Search_State, time.Duration) = recall_delivery_pause) -> Recall_Delivery_Status {
 	status := Recall_Delivery_Status.Deadline
 	for !recall_delivery_deadline_passed(deadline) {
 		if sync.rw_mutex_try_lock(&state.mutex) {
@@ -124,7 +152,7 @@ recall_delivery_lock :: proc(state: ^Task_Chain_Search_State, deadline: time.Tic
 		} else {
 			status = .Busy
 		}
-		time.sleep(min(time.Millisecond, max(0, time.tick_diff(time.tick_now(), deadline))))
+		pause(state, min(time.Millisecond, max(0, time.tick_diff(time.tick_now(), deadline))))
 	}
 	return status
 }

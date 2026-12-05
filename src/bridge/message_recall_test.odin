@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:encoding/json"
 import vault "odin_test:lib/vault"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 
@@ -138,4 +139,54 @@ message_recall_pty_and_acp_attach_to_realistic_unread_inputs :: proc(t: ^testing
 	audience := Recall_Audience{conversation_id="chat_acp",project_id="proj_here",template_id="tmpl_here"}
 	testing.expect(t, acp_chat_queue_recalled_input(nil, row, opened, query, false, &state, true, "owner", audience, deadline, check_queue))
 	testing.expect_value(t, bridge_message_recall(&state, true, "owner", "Go ahead, thanks.", "", "", audience, deadline), "")
+}
+
+@(test)
+message_recall_copied_topic_citation_uses_scoped_key :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	if !testing.expect(t, prompt_test_add(&state, {
+		{kind="topic-section",id="ktop_lookuponly",part=1,owner_user_id="owner",project_id="project_a",template_id="role_a",
+		 title="Locking the checkpoint handle",description="Warm the schema before a passive checkpoint."},
+		{kind="topic-section",id="ktop_lookuponly",part=2,owner_user_id="owner",project_id="project_a",template_id="role_b",
+		 title="Other role",description="Never show this to role A."},
+	})) { return }
+	cite :: "ktop_lookuponly:section:1"
+	lex, ok := recall_index_arm(&state.index, cite, {owner="owner",kinds="topic-section",viewer_project="project_a",viewer_template="role_a"}, 1, .Lexical)
+	defer task_chain_search_hits_destroy(lex)
+	testing.expect(t, ok && len(lex) == 0, "fixture citation must not match indexed prose")
+	deadline := time.tick_add(time.tick_now(), time.Second)
+	viewer := Recall_Audience{project_id="project_a",template_id="role_a",conversation_id="chat_own"}
+	block := bridge_message_recall(&state, true, "owner", cite, "", "", viewer, deadline)
+	testing.expect(t, strings.contains(block, cite) && strings.contains(block, "Warm the schema"))
+	testing.expect(t, !strings.contains(block, "Other role"))
+	testing.expect_value(t, bridge_message_recall(&state, true, "owner", cite, "", "", viewer, deadline), "")
+	viewer.conversation_id = "chat_new"
+	testing.expect_value(t, bridge_message_recall(&state, true, "owner", "ktop_lookuponly:section:2", "", "", viewer, deadline), "")
+	viewer.project_id = "project_other"
+	testing.expect_value(t, bridge_message_recall(&state, true, "owner", cite, "", "", viewer, deadline), "")
+}
+
+@(test)
+message_recall_attaches_when_busy_index_releases_within_budget :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	if !testing.expect(t, prompt_test_add(&state, {
+		{kind="topic-section",id="ktop_busy",part=1,owner_user_id="owner",title="Tungsten recovery",description="Use the alternate drain."},
+	})) { return }
+	// Simulate the current writer releasing during the first retry interval.
+	// No threads or wall-clock sleep are needed to order that release.
+	state.ready = false
+	sync.rw_mutex_lock(&state.mutex)
+	defer if !state.ready do sync.rw_mutex_unlock(&state.mutex)
+	release :: proc(s: ^Task_Chain_Search_State, _: time.Duration) {
+		if !s.ready {
+			s.ready = true
+			sync.rw_mutex_unlock(&s.mutex)
+		}
+	}
+	trace: Recall_Delivery_Trace
+	block := bridge_message_recall(&state, true, "owner", "tungsten", "", "", {conversation_id="chat_ready"},
+		time.tick_add(time.tick_now(), RECALL_MESSAGE_BUDGET), trace=&trace, pause=release)
+	testing.expect(t, state.ready && trace.attached == 1 && strings.contains(block, "ktop_busy:section:1"))
 }

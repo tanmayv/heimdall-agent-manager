@@ -150,6 +150,7 @@ recall_prompt_context_enabled = false
 
 Unlike explicit Search and Recall, prompt and message delivery use a bounded
 whole-term BM25 query with exact-title and phrase boosts over its shortlist.
+A copied citation resolves directly by its indexed key within the same scope.
 The fused score must exceed 0.014. A candidate without an exact match must
 also clear a raw BM25 floor of 2.0 or 45% of the strongest lexical match
 of its source type, whichever is higher. This lets a well-supported lexical

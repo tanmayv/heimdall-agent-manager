@@ -432,3 +432,28 @@ prompt_recall_brief_admits_scoped_topics_and_lexical_work :: proc(t: ^testing.T)
 	defer delete(irrelevant)
 	testing.expect(t, !strings.contains(irrelevant, "\n## Relevant prior work\n"))
 }
+
+@(test)
+prompt_recall_preserves_overflow_on_incomplete_dead_end_selection :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_index_close(&state.index)
+	if !testing.expect(t, prompt_test_seed(&state)) do return
+	full := prompt_test_retrieve(&state, time.Second)
+	defer prompt_recall_destroy(&full)
+	if !testing.expect(t, full.available && len(full.dead) > 0 && len(full.recent) > 0) do return
+	no_recent :: proc(_: ^Task_Chain_Search_Index, _: Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool) {
+		return nil, false // SQLite can interrupt the second lookup at its deadline.
+	}
+	partial := prompt_recall_select(&state, "FTS timeout SQLite lock regression", "owner",
+		{chain="chain_current", task="task_current"}, false, prompt_test_now(), time.Second, recent_dead=no_recent)
+	defer prompt_recall_destroy(&partial)
+	if !testing.expect(t, partial.available && len(partial.prior) > 0) do return
+	testing.expect(t, len(partial.dead) == 0 && len(partial.recent) == 0)
+	base := bridge_taskv2_render_task_md(PROMPT_TEST_PACK)
+	defer delete(base)
+	rendered := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&partial)
+	defer delete(rendered)
+	testing.expect(t, strings.has_prefix(rendered, base))
+	testing.expect(t, strings.contains(rendered, "\n## Relevant prior work\n") && strings.contains(rendered, "task_prior"))
+	testing.expect(t, !strings.contains(rendered, "More dead ends and merged variants"))
+}

@@ -153,27 +153,36 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 	arm_filter.offset = 0
 	depth := RECALL_ARM_DEPTH
 	match: string
+	citation: bool
 	if delivery != nil {
-		match = recall_delivery_match(query)
-		if match == "" do return nil, true
+		kind, _ := recall_delivery_citation_key(query)
+		citation = kind != ""
+		if !citation {
+			match = recall_delivery_match(query)
+			if match == "" do return nil, true
+		}
 		depth = RECALL_DELIVERY_ARM_DEPTH
 	}
 	exact: []Task_Chain_Search_Hit
-	defer if delivery == nil do task_chain_search_hits_destroy(exact)
-	if delivery == nil {
+	defer if delivery == nil || citation do task_chain_search_hits_destroy(exact)
+	if delivery == nil || citation {
 		exact_start := recall_timing_start(timing)
 		exact_ok: bool
-		exact, exact_ok = recall_index_arm(index, query, arm_filter, depth, .Exact)
+		exact, exact_ok = recall_index_arm(index, query, arm_filter, 1 if citation else depth, .Citation if citation else .Exact)
 		if timing != nil do timing.exact = time.tick_since(exact_start)
 		if !exact_ok do return nil, false
 	}
 	bm25_start := recall_timing_start(timing)
-	lexical, lexical_ok := recall_index_arm(index, query, arm_filter, depth, .Lexical, delivery_match=match)
-	if timing != nil do timing.bm25 = time.tick_since(bm25_start)
+	lexical: []Task_Chain_Search_Hit
 	defer task_chain_search_hits_destroy(lexical)
-	if !lexical_ok do return nil, false
+	if !citation {
+		lexical_ok: bool
+		lexical, lexical_ok = recall_index_arm(index, query, arm_filter, depth, .Lexical, delivery_match=match)
+		if timing != nil do timing.bm25 = time.tick_since(bm25_start)
+		if !lexical_ok do return nil, false
+	}
 	bm25_peaks: [Recall_Delivery_Source]f64
-	if delivery != nil {
+	if delivery != nil && !citation {
 		exact = recall_delivery_exact(query, lexical)
 		// For a multi-clue brief, weak incidental terms should not fill the
 		// block just because results with stronger evidence already ranked.
