@@ -1,0 +1,815 @@
+package main
+
+import "base:runtime"
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:slice"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "core:thread"
+import "core:time"
+import "core:unicode/utf8"
+import cfg_lib "odin_test:lib/config"
+import contracts "odin_test:contracts"
+import httpc "odin_test:lib/httpc"
+import ws "odin_test:lib/ws"
+
+// Shared browser sessions: the bridge owns one tab per session in the shared
+// headless Chromium on the bridge profile, driven over CDP. The Hub sends
+// browser_* commands (contracts/browser_session.odin); the bridge replies with
+// command results, session announcements, tab state and session end. Frames,
+// control and viewer input are carried by the same contracts and are wired by
+// later work; this file does not touch the agent.stream.* share path.
+
+// ---- Browser binary and launch ------------------------------------------
+
+BROWSER_PATH_NAMES :: [?]string{"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"}
+
+Browser_Binary_Lookup :: proc(name: string) -> string // Owned result; "" when absent.
+
+browser_file_exists :: proc(path: string) -> bool {
+	info, err := os.stat(path, context.temp_allocator)
+	return err == nil && info.type == .Regular
+}
+
+// The newest <cache>/chromium-<n>/chrome-linux*/chrome, by revision number.
+// Other Playwright browsers (chromium_headless_shell-*, firefox-*) are skipped.
+browser_playwright_chrome :: proc(cache: string, allocator := context.allocator) -> string {
+	dir, err := os.open(cache)
+	if err != nil do return ""
+	infos, read_err := os.read_dir(dir, -1, context.temp_allocator)
+	os.close(dir)
+	if read_err != nil do return ""
+	Candidate :: struct {revision: int, name: string}
+	candidates := make([dynamic]Candidate, context.temp_allocator)
+	for info in infos {
+		if info.type != .Directory || !strings.has_prefix(info.name, "chromium-") do continue
+		digits := info.name[len("chromium-"):]
+		revision, ok := strconv.parse_int(digits, 10)
+		if !ok || len(digits) == 0 || revision < 0 do continue
+		append(&candidates, Candidate{revision, info.name})
+	}
+	slice.sort_by(candidates[:], proc(a, b: Candidate) -> bool { return a.revision > b.revision })
+	for candidate in candidates {
+		root := filepath.join({cache, candidate.name}, context.temp_allocator) or_continue
+		sub, open_err := os.open(root)
+		if open_err != nil do continue
+		entries, entries_err := os.read_dir(sub, -1, context.temp_allocator)
+		os.close(sub)
+		if entries_err != nil do continue
+		names := make([dynamic]string, context.temp_allocator)
+		for entry in entries {
+			if entry.type == .Directory && strings.has_prefix(entry.name, "chrome-linux") do append(&names, entry.name)
+		}
+		slice.sort(names[:])
+		for name in names {
+			chrome := filepath.join({root, name, "chrome"}, context.temp_allocator) or_continue
+			if browser_file_exists(chrome) do return strings.clone(chrome, allocator)
+		}
+	}
+	return ""
+}
+
+// Resolution order: [bridge].browser_binary, then PATH, then the newest
+// Playwright Chromium (Linux). A configured binary that does not exist is an
+// error rather than a reason to fall back to something else.
+browser_binary_resolve :: proc(configured, playwright_cache: string, lookup: Browser_Binary_Lookup = bridge_runtime_find_on_path,
+	allocator := context.allocator) -> (binary: string, problem: string) {
+	if configured != "" {
+		expanded := bridge_expand_home(configured)
+		defer if raw_data(expanded) != raw_data(configured) do delete(expanded)
+		if !browser_file_exists(expanded) do return "", "browser_binary is set but is not an existing file"
+		return strings.clone(expanded, allocator), ""
+	}
+	for name in BROWSER_PATH_NAMES {
+		found := lookup(name)
+		if found != "" {
+			defer delete(found)
+			return strings.clone(found, allocator), ""
+		}
+	}
+	if playwright_cache != "" {
+		if chrome := browser_playwright_chrome(playwright_cache, allocator); chrome != "" do return chrome, ""
+	}
+	return "", "no Chromium found: set [bridge] browser_binary, or put chromium or google-chrome on PATH"
+}
+
+browser_playwright_cache :: proc(allocator := context.allocator) -> string {
+	when ODIN_OS == .Linux {
+		home := cfg_lib.home_dir()
+		defer delete(home)
+		if home == "" do return ""
+		joined, err := filepath.join({home, ".cache", "ms-playwright"}, allocator)
+		if err != nil do return ""
+		return joined
+	} else {
+		return ""
+	}
+}
+
+// The documented shared-browser launch (docs/browser-profile.md).
+browser_launch_args :: proc(binary, profile: string, port: u16, allocator := context.temp_allocator) -> []string {
+	args := make([dynamic]string, allocator)
+	append(&args, binary, "--headless=new", "--enable-automation", "--no-first-run", "--no-default-browser-check",
+		"--remote-debugging-address=127.0.0.1",
+		fmt.aprintf("--remote-debugging-port=%d", port, allocator = allocator),
+		strings.concatenate({"--user-data-dir=", profile}, allocator),
+		"about:blank")
+	return args[:]
+}
+
+Browser_Ensure :: enum {Ready, Foreign, No_Binary, Launch_Failed}
+
+// Reap the launched process so it does not linger as a zombie. The browser
+// stays running when the bridge stops; it is shared with agents.
+@(private = "file")
+browser_reap :: proc(data: rawptr) {
+	process := (cast(^os.Process)data)^
+	free(data, runtime.heap_allocator())
+	_, _ = os.process_wait(process)
+}
+
+// Attach to the shared browser on the profile port after the identity check,
+// or launch it when nothing listens there. The caller closes the connection.
+browser_ensure :: proc(profile: string, port: u16, configured_binary: string) -> (httpc.WebSocket, Browser_Ensure, string) {
+	conn, identity := stream_cdp_verified(port, profile)
+	switch identity {
+	case .Verified: return conn, .Ready, ""
+	case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port"
+	case .Absent:
+	}
+	cache := browser_playwright_cache(context.temp_allocator)
+	binary, problem := browser_binary_resolve(configured_binary, cache, allocator = context.temp_allocator)
+	if binary == "" do return {}, .No_Binary, problem
+	null_path := "NUL" when ODIN_OS == .Windows else "/dev/null"
+	null, null_err := os.open(null_path, os.O_WRONLY)
+	if null_err != nil do return {}, .Launch_Failed, "could not open the null device"
+	defer os.close(null)
+	process, start_err := os.process_start({command = browser_launch_args(binary, profile, port), stdout = null, stderr = null})
+	if start_err != nil do return {}, .Launch_Failed, "could not start the browser binary"
+	fmt.eprintln("bridge browser: launched the shared browser")
+	held := new(os.Process, runtime.heap_allocator())
+	held^ = process
+	if reaper := thread.create_and_start_with_data(held, browser_reap, self_cleanup = true); reaper == nil {
+		free(held, runtime.heap_allocator())
+	}
+	// Chromium may hand off to an already-running instance on the profile;
+	// only the verified endpoint establishes ownership.
+	start := time.tick_now()
+	for time.tick_since(start) < 15 * time.Second {
+		time.sleep(250 * time.Millisecond)
+		conn, identity = stream_cdp_verified(port, profile)
+		switch identity {
+		case .Verified: return conn, .Ready, ""
+		case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port"
+		case .Absent:
+		}
+	}
+	return {}, .Launch_Failed, "the browser did not open its debugging port"
+}
+
+// ---- Tab state from CDP --------------------------------------------------
+
+Browser_History_Entry :: struct {id: int, url, title: string}
+
+Browser_CDP_Message :: struct {
+	id: int,
+	method, sessionId: string,
+	result: struct {
+		targetId, sessionId, errorText: string,
+		currentIndex: int,
+		entries: []Browser_History_Entry,
+	},
+	params: json.Object,
+	error: struct {code: int, message: string},
+}
+
+// Tab state as the bridge tracks it. Strings are heap-owned.
+Browser_Tab_Live :: struct {
+	url, title: string,
+	loading: bool,
+	history_index: int,
+	history_ids: [dynamic]int,
+}
+
+browser_tab_live_destroy :: proc(tab: ^Browser_Tab_Live) {
+	delete(tab.url, runtime.heap_allocator())
+	delete(tab.title, runtime.heap_allocator())
+	delete(tab.history_ids)
+	tab^ = {}
+}
+
+@(private = "file")
+browser_set_string :: proc(dst: ^string, value: string) -> bool {
+	if dst^ == value do return false
+	delete(dst^, runtime.heap_allocator())
+	dst^ = strings.clone(value, runtime.heap_allocator())
+	return true
+}
+
+// Reported URLs are printable ASCII and bounded. Anything else (a huge data:
+// URL, raw non-ASCII) is reduced to its scheme so no page content leaks.
+browser_report_url :: proc(url: string) -> string {
+	if contracts.browser_reported_url_valid(url) do return url
+	colon := strings.index_byte(url, ':')
+	if colon > 0 && colon < 32 && contracts.browser_reported_url_valid(url[:colon + 1]) do return url[:colon + 1]
+	return ""
+}
+
+// Titles are trimmed, cut at the first control character and capped at the
+// contract limit on a character boundary.
+browser_report_title :: proc(raw: string) -> string {
+	if !utf8.valid_string(raw) do return ""
+	title := strings.trim_space(raw)
+	end := 0
+	for ch, offset in title {
+		if ch < 0x20 || ch >= 0x7f && ch <= 0x9f do break
+		size := utf8.rune_size(ch)
+		if offset + size > contracts.BROWSER_MAX_TITLE_BYTES do break
+		end = offset + size
+	}
+	return strings.trim_space(title[:end])
+}
+
+browser_tab_can_go_back :: proc(tab: Browser_Tab_Live) -> bool {
+	return tab.history_index > 0 && tab.history_index < len(tab.history_ids)
+}
+
+browser_tab_can_go_forward :: proc(tab: Browser_Tab_Live) -> bool {
+	return tab.history_index >= 0 && tab.history_index + 1 < len(tab.history_ids)
+}
+
+// Applies a Page.getNavigationHistory result. Returns whether state changed.
+// The current entry also carries the page title: Chromium reports
+// Target.targetInfoChanged on navigation, before <title> is parsed, and not
+// when the title changes later.
+browser_tab_apply_history :: proc(tab: ^Browser_Tab_Live, index: int, entries: []Browser_History_Entry) -> bool {
+	back, forward := browser_tab_can_go_back(tab^), browser_tab_can_go_forward(tab^)
+	clear(&tab.history_ids)
+	for entry in entries do append(&tab.history_ids, entry.id)
+	tab.history_index = index if index >= 0 && index < len(entries) else -1
+	changed := back != browser_tab_can_go_back(tab^) || forward != browser_tab_can_go_forward(tab^)
+	if tab.history_index >= 0 {
+		current := entries[tab.history_index]
+		if browser_set_string(&tab.url, browser_report_url(current.url)) do changed = true
+		if browser_set_string(&tab.title, browser_report_title(current.title)) do changed = true
+	}
+	return changed
+}
+
+// The entry to navigate to for back or forward, or -1 when there is none.
+browser_tab_history_target :: proc(tab: Browser_Tab_Live, action: string) -> int {
+	switch action {
+	case contracts.BROWSER_HISTORY_BACK:
+		if browser_tab_can_go_back(tab) do return tab.history_ids[tab.history_index - 1]
+	case contracts.BROWSER_HISTORY_FORWARD:
+		if browser_tab_can_go_forward(tab) do return tab.history_ids[tab.history_index + 1]
+	}
+	return -1
+}
+
+Browser_Event_Effect :: struct {
+	changed, refresh_history: bool,
+	ended: string, // An end reason when the tab is gone.
+}
+
+@(private = "file")
+browser_param_string :: proc(o: json.Object, key: string) -> string {
+	s, _ := o[key].(json.String)
+	return string(s)
+}
+
+// Folds one CDP event into the tab state. target is the tab's target ID, which
+// is also its main frame ID; session is the flattened page session.
+browser_tab_apply_event :: proc(tab: ^Browser_Tab_Live, target, session: string, message: Browser_CDP_Message) -> (effect: Browser_Event_Effect) {
+	switch message.method {
+	case "Target.targetDestroyed", "Target.targetCrashed":
+		if browser_param_string(message.params, "targetId") == target do effect.ended = "tab_closed"
+	case "Target.detachedFromTarget":
+		if browser_param_string(message.params, "sessionId") == session do effect.ended = "tab_closed"
+	case "Inspector.detached":
+		if message.sessionId == session do effect.ended = "tab_closed"
+	case "Target.targetInfoChanged":
+		info, _ := message.params["targetInfo"].(json.Object)
+		if browser_param_string(info, "targetId") != target do return
+		if browser_set_string(&tab.title, browser_report_title(browser_param_string(info, "title"))) do effect.changed = true
+		if browser_set_string(&tab.url, browser_report_url(browser_param_string(info, "url"))) do effect.changed = true
+	case "Page.frameStartedLoading", "Page.frameStoppedLoading":
+		if message.sessionId != session || browser_param_string(message.params, "frameId") != target do return
+		loading := message.method == "Page.frameStartedLoading"
+		effect.changed = tab.loading != loading
+		tab.loading = loading
+		effect.refresh_history = !loading
+	case "Page.frameNavigated":
+		frame, _ := message.params["frame"].(json.Object)
+		if message.sessionId != session || browser_param_string(frame, "id") != target do return
+		if _, has_parent := frame["parentId"]; has_parent do return
+		effect.changed = browser_set_string(&tab.url, browser_report_url(browser_param_string(frame, "url")))
+		effect.refresh_history = true
+	case "Page.navigatedWithinDocument":
+		if message.sessionId != session || browser_param_string(message.params, "frameId") != target do return
+		effect.changed = browser_set_string(&tab.url, browser_report_url(browser_param_string(message.params, "url")))
+		effect.refresh_history = true
+	}
+	return
+}
+
+// ---- Session registry ----------------------------------------------------
+
+Browser_Command :: struct {
+	command_id, action, url: string, // action: open|navigate|back|forward|reload|close
+}
+
+Browser_Session :: struct {
+	id, owner, instance: string,
+	commands: [dynamic]Browser_Command, // Hub -> worker, under browser_mu.
+	results: [dynamic]contracts.Browser_Command_Result, // Worker -> hub, under browser_mu.
+	state: contracts.Browser_Tab_State, // Latest snapshot, heap strings, under browser_mu.
+	opened, announce_pending, state_dirty: bool,
+	ended, end_sent: bool,
+	end_reason: string,
+	worker: ^thread.Thread,
+	// Browser endpoint. Empty profile means the bridge profile, port and
+	// [bridge].browser_binary; tests point these at a private fixture.
+	profile, binary: string,
+	port: u16,
+}
+
+browser_mu: sync.Mutex
+browser_sessions: [contracts.BROWSER_MAX_SESSIONS_PER_BRIDGE]^Browser_Session
+
+@(private = "file")
+browser_clone :: proc(s: string) -> string { return strings.clone(s, runtime.heap_allocator()) }
+
+@(private = "file")
+browser_command_free :: proc(c: Browser_Command) {
+	delete(c.command_id, runtime.heap_allocator())
+	delete(c.url, runtime.heap_allocator())
+}
+
+@(private = "file")
+browser_result_free :: proc(r: contracts.Browser_Command_Result) {
+	delete(r.command_id, runtime.heap_allocator())
+}
+
+browser_session_free :: proc(s: ^Browser_Session) {
+	delete(s.id, runtime.heap_allocator())
+	delete(s.owner, runtime.heap_allocator())
+	delete(s.instance, runtime.heap_allocator())
+	for c in s.commands do browser_command_free(c)
+	delete(s.commands)
+	for r in s.results do browser_result_free(r)
+	delete(s.results)
+	delete(s.state.url, runtime.heap_allocator())
+	delete(s.state.title, runtime.heap_allocator())
+	free(s, runtime.heap_allocator())
+}
+
+browser_find_locked :: proc(id: string) -> ^Browser_Session {
+	for s in browser_sessions {
+		if s != nil && s.id == id do return s
+	}
+	return nil
+}
+
+@(private = "file")
+browser_push_result_locked :: proc(s: ^Browser_Session, command_id: string, ok: bool, code: string) {
+	append(&s.results, contracts.Browser_Command_Result{s.id, browser_clone(command_id), ok, "" if ok else code})
+}
+
+@(private = "file")
+browser_enqueue_locked :: proc(s: ^Browser_Session, command_id, action, url: string) {
+	append(&s.commands, Browser_Command{browser_clone(command_id), action, browser_clone(url)})
+}
+
+// Results for commands that never reach a session (unknown session, limits).
+browser_orphan_results: [dynamic]contracts.Browser_Command_Result
+
+@(private = "file")
+browser_orphan_result_locked :: proc(session_id, command_id, code: string) {
+	if len(browser_orphan_results) >= 64 do return // Bounded; the Hub times out instead.
+	if browser_orphan_results.allocator.procedure == nil {
+		browser_orphan_results = make([dynamic]contracts.Browser_Command_Result, runtime.heap_allocator())
+	}
+	append(&browser_orphan_results, contracts.Browser_Command_Result{browser_clone(session_id), browser_clone(command_id), false, code})
+}
+
+Browser_Session_Start :: proc(s: ^Browser_Session) -> ^thread.Thread
+
+browser_session_start_worker :: proc(s: ^Browser_Session) -> ^thread.Thread {
+	return thread.create_and_start_with_data(s, browser_session_worker)
+}
+
+// Handles hub text that is a browser_* message. Returns false for anything
+// else so the caller's dispatch chain continues.
+browser_hub_receive :: proc(raw: string, start: Browser_Session_Start = browser_session_start_worker,
+	owner := bridge_enrolled_owner_user_id) -> bool {
+	if !strings.contains(raw, `"browser_`) do return false
+	message, ok := contracts.browser_decode(raw)
+	// Swallow malformed browser_* traffic rather than passing it on as a command.
+	if !ok do return strings.has_prefix(strings.trim_left_space(raw), `{"type":"browser_`)
+	enrolled := ""
+	if _, is_open := message.(contracts.Browser_Open); is_open do enrolled = owner(bridge_config.daemon_id)
+	sync.mutex_lock(&browser_mu)
+	defer sync.mutex_unlock(&browser_mu)
+	#partial switch m in message {
+	case contracts.Browser_Open:
+		if browser_find_locked(m.session_id) != nil {
+			browser_orphan_result_locked(m.session_id, m.command_id, "duplicate")
+			return true
+		}
+		if enrolled == "" || m.owner != enrolled {
+			browser_orphan_result_locked(m.session_id, m.command_id, "unauthorized")
+			return true
+		}
+		slot := -1
+		for s, i in browser_sessions {
+			if s == nil { slot = i; break }
+		}
+		if slot < 0 {
+			browser_orphan_result_locked(m.session_id, m.command_id, "limit")
+			return true
+		}
+		s := new(Browser_Session, runtime.heap_allocator())
+		s.id, s.owner, s.instance = browser_clone(m.session_id), browser_clone(m.owner), browser_clone(m.instance)
+		s.commands = make([dynamic]Browser_Command, runtime.heap_allocator())
+		s.results = make([dynamic]contracts.Browser_Command_Result, runtime.heap_allocator())
+		s.state.session_id = s.id
+		browser_enqueue_locked(s, m.command_id, "open", m.url)
+		s.worker = start(s)
+		if s.worker == nil {
+			browser_orphan_result_locked(m.session_id, m.command_id, "source_error")
+			browser_session_free(s)
+			return true
+		}
+		browser_sessions[slot] = s
+	case contracts.Browser_Navigate:
+		browser_route_locked(m.session_id, m.command_id, "navigate", m.url)
+	case contracts.Browser_History:
+		browser_route_locked(m.session_id, m.command_id, m.action, "")
+	case contracts.Browser_Close:
+		browser_route_locked(m.session_id, m.command_id, "close", "")
+	case:
+		// Attach/detach, frame acks, control and viewer input belong to the
+		// frame and control work built on this protocol; accept and ignore.
+	}
+	return true
+}
+
+@(private = "file")
+browser_route_locked :: proc(session_id, command_id, action, url: string) {
+	s := browser_find_locked(session_id)
+	if s == nil || s.ended {
+		browser_orphan_result_locked(session_id, command_id, "not_found")
+		return
+	}
+	if len(s.commands) >= 16 {
+		browser_push_result_locked(s, command_id, false, "limit")
+		return
+	}
+	browser_enqueue_locked(s, command_id, action, url)
+}
+
+// Sessions survive a Hub reconnect: announce them again with fresh state.
+browser_connection :: proc(connected: bool) {
+	sync.mutex_lock(&browser_mu)
+	defer sync.mutex_unlock(&browser_mu)
+	for s in browser_sessions {
+		if s == nil do continue
+		if connected && s.opened {
+			s.announce_pending = true
+			s.state_dirty = true
+		}
+		if !connected {
+			for r in s.results do browser_result_free(r)
+			clear(&s.results)
+		}
+	}
+	if !connected {
+		for r in browser_orphan_results do browser_result_free_owned(r)
+		clear(&browser_orphan_results)
+	}
+}
+
+@(private = "file")
+browser_result_free_owned :: proc(r: contracts.Browser_Command_Result) {
+	delete(r.session_id, runtime.heap_allocator())
+	delete(r.command_id, runtime.heap_allocator())
+}
+
+Browser_Send :: proc(conn: ^ws.Connection, message: contracts.Browser_Message) -> bool
+
+browser_send_message :: proc(conn: ^ws.Connection, message: contracts.Browser_Message) -> bool {
+	encoded := contracts.browser_encode(message)
+	defer delete(encoded)
+	return len(encoded) != 0 && ws.send_text(conn, string(encoded))
+}
+
+// Called from the hub loop. Sends queued results, announcements, tab state and
+// session ends; frees sessions whose worker finished and whose end was sent.
+browser_hub_drain :: proc(conn: ^ws.Connection, send: Browser_Send = browser_send_message) {
+	sync.mutex_lock(&browser_mu)
+	defer sync.mutex_unlock(&browser_mu)
+	for r in browser_orphan_results {
+		_ = send(conn, r)
+		browser_result_free_owned(r)
+	}
+	clear(&browser_orphan_results)
+	for &slot in browser_sessions {
+		s := slot
+		if s == nil do continue
+		for r in s.results {
+			_ = send(conn, r)
+			browser_result_free(r)
+		}
+		clear(&s.results)
+		if s.opened && !s.end_sent {
+			if s.announce_pending {
+				s.announce_pending = !send(conn, contracts.Browser_Session_Announce{s.id, s.owner, s.instance})
+			}
+			if s.state_dirty && !s.announce_pending {
+				s.state_dirty = !send(conn, s.state)
+			}
+		}
+		if s.ended && !s.end_sent {
+			s.end_sent = !s.opened || send(conn, contracts.Browser_Session_Ended{s.id, s.end_reason})
+		}
+		if s.ended && s.end_sent && (s.worker == nil || thread.is_done(s.worker)) {
+			if s.worker != nil do thread.destroy(s.worker)
+			browser_session_free(s)
+			slot = nil
+		}
+	}
+}
+
+// ---- Worker --------------------------------------------------------------
+
+@(private = "file")
+Browser_Worker :: struct {
+	session: ^Browser_Session,
+	conn: ^httpc.WebSocket,
+	target, cdp_session: string,
+	tab: Browser_Tab_Live,
+	next_id: int,
+	pending: [dynamic]Browser_Pending, // CDP request id -> command.
+	history_request: int,
+	history_at: time.Tick, // Last history request, for the periodic title refresh.
+	close_requested: bool,
+}
+
+BROWSER_TITLE_REFRESH :: 2 * time.Second
+
+@(private = "file")
+Browser_Pending :: struct {id: int, command: Browser_Command}
+
+@(private = "file")
+browser_next_id :: proc(w: ^Browser_Worker) -> int {
+	w.next_id += 1
+	return w.next_id
+}
+
+// Waits for a reply to one setup request, folding events into the tab state.
+@(private = "file")
+browser_worker_wait :: proc(w: ^Browser_Worker, id: int, buf: ^[dynamic]byte) -> (Browser_CDP_Message, bool) {
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		complete, ok := stream_cdp_read(w.conn, buf)
+		if !ok do return {}, false
+		if !complete { time.sleep(2 * time.Millisecond); continue }
+		message: Browser_CDP_Message
+		err := json.unmarshal(buf[:], &message, allocator = context.temp_allocator)
+		clear(buf)
+		if err != nil do continue
+		if message.id == id do return message, message.error.code == 0
+	}
+	return {}, false
+}
+
+@(private = "file")
+browser_publish_locked :: proc(w: ^Browser_Worker) {
+	s := w.session
+	url := browser_report_url(w.tab.url)
+	title := browser_report_title(w.tab.title)
+	next := contracts.Browser_Tab_State{s.id, url, title, w.tab.loading, browser_tab_can_go_back(w.tab), browser_tab_can_go_forward(w.tab)}
+	if next.url == s.state.url && next.title == s.state.title && next.loading == s.state.loading &&
+	   next.can_go_back == s.state.can_go_back && next.can_go_forward == s.state.can_go_forward {
+		return
+	}
+	if next.url != s.state.url {
+		delete(s.state.url, runtime.heap_allocator())
+		s.state.url = browser_clone(url)
+	}
+	if next.title != s.state.title {
+		delete(s.state.title, runtime.heap_allocator())
+		s.state.title = browser_clone(title)
+	}
+	s.state.loading, s.state.can_go_back, s.state.can_go_forward = next.loading, next.can_go_back, next.can_go_forward
+	s.state_dirty = true
+}
+
+@(private = "file")
+browser_worker_publish :: proc(w: ^Browser_Worker) {
+	sync.mutex_lock(&browser_mu)
+	browser_publish_locked(w)
+	sync.mutex_unlock(&browser_mu)
+}
+
+@(private = "file")
+browser_worker_result :: proc(w: ^Browser_Worker, command_id: string, ok: bool, code: string) {
+	sync.mutex_lock(&browser_mu)
+	browser_push_result_locked(w.session, command_id, ok, code)
+	sync.mutex_unlock(&browser_mu)
+}
+
+@(private = "file")
+browser_request_history :: proc(w: ^Browser_Worker) -> bool {
+	if w.history_request != 0 do return true
+	w.history_request = browser_next_id(w)
+	w.history_at = time.tick_now()
+	return stream_cdp_command(w.conn, w.history_request, w.cdp_session, "Page.getNavigationHistory", struct {}{})
+}
+
+// Sends the CDP request for a queued command. Returns false on transport failure.
+@(private = "file")
+browser_worker_dispatch :: proc(w: ^Browser_Worker, command: Browser_Command) -> bool {
+	id := browser_next_id(w)
+	sent := true
+	switch command.action {
+	case "navigate":
+		sent = stream_cdp_command(w.conn, id, w.cdp_session, "Page.navigate", struct {url: string}{command.url})
+	case contracts.BROWSER_HISTORY_RELOAD:
+		sent = stream_cdp_command(w.conn, id, w.cdp_session, "Page.reload", struct {}{})
+	case contracts.BROWSER_HISTORY_BACK, contracts.BROWSER_HISTORY_FORWARD:
+		entry := browser_tab_history_target(w.tab, command.action)
+		if entry < 0 {
+			browser_worker_result(w, command.command_id, false, "no_history")
+			browser_command_free(command)
+			return true
+		}
+		sent = stream_cdp_command(w.conn, id, w.cdp_session, "Page.navigateToHistoryEntry", struct {entryId: int}{entry})
+	case "close":
+		w.close_requested = true
+		sent = stream_cdp_command(w.conn, id, "", "Target.closeTarget", struct {targetId: string}{w.target})
+	case:
+		browser_worker_result(w, command.command_id, false, "invalid")
+		browser_command_free(command)
+		return true
+	}
+	append(&w.pending, Browser_Pending{id, command})
+	return sent
+}
+
+@(private = "file")
+browser_worker_reply :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -> (ended: string) {
+	if message.id == w.history_request {
+		w.history_request = 0
+		if message.error.code == 0 && browser_tab_apply_history(&w.tab, message.result.currentIndex, message.result.entries) {
+			browser_worker_publish(w)
+		}
+		return
+	}
+	for p, i in w.pending {
+		if p.id != message.id do continue
+		ordered_remove(&w.pending, i)
+		defer browser_command_free(p.command)
+		ok := message.error.code == 0 && message.result.errorText == ""
+		code := "source_error"
+		switch p.command.action {
+		case "open", "navigate", contracts.BROWSER_HISTORY_BACK, contracts.BROWSER_HISTORY_FORWARD:
+			code = "navigation_failed"
+		}
+		browser_worker_result(w, p.command.command_id, ok, code)
+		if p.command.action == "close" && ok do return "closed"
+		_ = browser_request_history(w)
+		return
+	}
+	return
+}
+
+browser_session_worker :: proc(data: rawptr) {
+	s := cast(^Browser_Session)data
+	w := Browser_Worker{session = s}
+	reason := "source_error"
+	open_command: Browser_Command
+	sync.mutex_lock(&browser_mu)
+	if len(s.commands) > 0 && s.commands[0].action == "open" {
+		open_command = s.commands[0]
+		ordered_remove(&s.commands, 0)
+	}
+	sync.mutex_unlock(&browser_mu)
+	defer {
+		sync.mutex_lock(&browser_mu)
+		if !s.opened && open_command.command_id != "" {
+			browser_push_result_locked(s, open_command.command_id, false, reason)
+		}
+		for p in w.pending {
+			if p.command.command_id != "" do browser_push_result_locked(s, p.command.command_id, p.command.action == "close" && reason == "closed", "source_error")
+			browser_command_free(p.command)
+		}
+		for c in s.commands {
+			browser_push_result_locked(s, c.command_id, false, "not_found")
+			browser_command_free(c)
+		}
+		clear(&s.commands)
+		s.ended = true
+		if s.end_reason == "" do s.end_reason = reason
+		sync.mutex_unlock(&browser_mu)
+		browser_command_free(open_command)
+		delete(w.pending)
+		browser_tab_live_destroy(&w.tab)
+		delete(w.target, runtime.heap_allocator())
+		delete(w.cdp_session, runtime.heap_allocator())
+	}
+
+	profile, port, binary := s.profile, s.port, s.binary
+	if profile == "" {
+		profile = bridge_browser_profile_dir(bridge_config.data_dir, bridge_config.daemon_id)
+		port = stream_profile_port(profile, bridge_config.browser_cdp_port)
+		binary = bridge_config.browser_binary
+	}
+	defer if raw_data(profile) != raw_data(s.profile) do delete(profile)
+	if profile == "" || port == 0 { reason = "browser_unavailable"; return }
+	conn, ensured, problem := browser_ensure(profile, port, binary)
+	if ensured != .Ready {
+		fmt.eprintfln("bridge browser: shared browser unavailable: %s", problem)
+		reason = "browser_unavailable"
+		return
+	}
+	defer httpc.websocket_close(&conn)
+	w.conn = &conn
+	buf := make([dynamic]byte)
+	defer delete(buf)
+
+	// Target events (title/url changes, the tab closing) need discovery on.
+	id := browser_next_id(&w)
+	if !stream_cdp_command(w.conn, id, "", "Target.setDiscoverTargets", struct {discover: bool}{true}) do return
+	if _, ok := browser_worker_wait(&w, id, &buf); !ok do return
+	id = browser_next_id(&w)
+	// Open at the requested URL so history has no leading blank entry.
+	// Chromium sizes only new windows, so each session gets its own window.
+	if !stream_cdp_command(w.conn, id, "", "Target.createTarget",
+		struct {url: string, width, height: int, newWindow: bool}{open_command.url, contracts.BROWSER_MAX_WIDTH, contracts.BROWSER_MAX_HEIGHT, true}) { return }
+	created, created_ok := browser_worker_wait(&w, id, &buf)
+	if !created_ok || !stream_cdp_target_valid(created.result.targetId) do return
+	w.target = browser_clone(created.result.targetId)
+	id = browser_next_id(&w)
+	if !stream_cdp_command(w.conn, id, "", "Target.attachToTarget", struct {targetId: string, flatten: bool}{w.target, true}) do return
+	attached, attached_ok := browser_worker_wait(&w, id, &buf)
+	if !attached_ok || !stream_cdp_target_valid(attached.result.sessionId) do return
+	w.cdp_session = browser_clone(attached.result.sessionId)
+	id = browser_next_id(&w)
+	if !stream_cdp_command(w.conn, id, w.cdp_session, "Page.enable", struct {}{}) do return
+	if _, ok := browser_worker_wait(&w, id, &buf); !ok do return
+	free_all(context.temp_allocator)
+
+	sync.mutex_lock(&browser_mu)
+	s.opened = true
+	s.announce_pending = true
+	browser_push_result_locked(s, open_command.command_id, true, "")
+	sync.mutex_unlock(&browser_mu)
+	fmt.eprintln("bridge browser: session opened")
+	// The open result reports the tab; the navigation shows in tab state.
+	if !browser_request_history(&w) do return
+	browser_worker_publish(&w)
+
+	reason = "browser_exited"
+	for {
+		// Take one queued command per turn; the rest stay queued (and get a
+		// result) if the transport fails.
+		sync.mutex_lock(&browser_mu)
+		command: Browser_Command
+		has_command := len(s.commands) > 0
+		if has_command do command = pop_front(&s.commands)
+		sync.mutex_unlock(&browser_mu)
+		if has_command && !browser_worker_dispatch(&w, command) do return
+		// Pages may change their title at any time; refresh it while idle.
+		if time.tick_since(w.history_at) >= BROWSER_TITLE_REFRESH && !browser_request_history(&w) do return
+		complete, read_ok := stream_cdp_read(w.conn, &buf)
+		if !read_ok do return
+		if !complete {
+			free_all(context.temp_allocator)
+			time.sleep(5 * time.Millisecond)
+			continue
+		}
+		message: Browser_CDP_Message
+		parse_err := json.unmarshal(buf[:], &message, allocator = context.temp_allocator)
+		clear(&buf)
+		if parse_err != nil { reason = "source_error"; return }
+		if message.id != 0 {
+			if ended := browser_worker_reply(&w, message); ended != "" { reason = ended; return }
+		} else if message.method != "" {
+			effect := browser_tab_apply_event(&w.tab, w.target, w.cdp_session, message)
+			if effect.ended != "" {
+				reason = "closed" if w.close_requested else effect.ended
+				return
+			}
+			if effect.refresh_history && !browser_request_history(&w) do return
+			if effect.changed do browser_worker_publish(&w)
+		}
+		free_all(context.temp_allocator)
+	}
+}

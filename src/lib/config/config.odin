@@ -80,6 +80,10 @@ Bridge_Config :: struct {
 	recall_prompt_context_configured: bool,
 	recall_prompt_context_enabled: bool,
 	browser_cdp_port: u16,
+	// Chromium-family binary the bridge launches for the shared browser when
+	// nothing listens on the profile port. Empty means search PATH, then the
+	// newest Playwright Chromium under ~/.cache/ms-playwright.
+	browser_binary: string,
 	auto_update_enabled: bool,
 	auto_update_configured: bool,
 	// REQ-AUP-3: hours an overdue automatic update may wait for a quiet window
@@ -416,6 +420,8 @@ parse_bridge_key :: proc(key, value: string, cfg: ^Bridge_Config) {
 		cfg.pty_host_runtime = parse_bool(value)
 	case "browser_cdp_port":
 		if port, ok := strconv.parse_int(value); ok && port > 0 && port <= 65535 do cfg.browser_cdp_port = u16(port)
+	case "browser_binary":
+		cfg.browser_binary = parse_string(value)
 	case "local_proxy_enabled":
 		cfg.local_proxy_enabled = parse_bool(value); cfg.local_proxy_configured = true
 	case "recall_message_context_enabled":
