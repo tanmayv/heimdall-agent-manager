@@ -3235,7 +3235,22 @@ bridge_runtime_stop_idle_bot_unlocked :: proc(instance_id: string, force: bool =
 	return bridge_runtime_stop_agent_process(instance_id, force, bot_idle = true)
 }
 
+// The daemon operations a stop uses, replaceable in tests.
+Bridge_Stop_Ops :: struct {
+	roster: proc(socket: string) -> Pty_Host_Reply,
+	close: proc(socket, id: string) -> bool,
+	force: Bridge_Force_Reset_Ops,
+}
+
+bridge_stop_ops_default :: proc() -> Bridge_Stop_Ops {
+	return {roster = bridge_pty_liveness_roster_at, close = bridge_pty_host_close, force = BRIDGE_FORCE_RESET_OPS}
+}
+
 bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_idle := false) -> bool {
+	return bridge_runtime_stop_agent_process_with(instance_id, force, bot_idle, bridge_stop_ops_default())
+}
+
+bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool, bot_idle: bool, ops: Bridge_Stop_Ops) -> bool {
 	if strings.trim_space(instance_id) == "" do return false
 	// Record the operator's intent to stop, so a late/duplicate wrapper signal that
 	// races the ~1s self-reap window cannot resurrect the instance back to
@@ -3243,6 +3258,14 @@ bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_
 	bridge_runtime_mark_stop_intent(instance_id)
 	bridge_runtime_set_status(instance_id, "stopping", "idle")
 	bridge_runtime_stop(instance_id)
+	// Force always recovers the instance: kill whatever can be found, then
+	// clear every local marker and end stopped (see agent_force_reset.odin).
+	if force {
+		result := bridge_agent_force_reset_process(instance_id, ops.force)
+		if result.warning != "" do fmt.println("bridge force stop: instance", instance_id, "cleared with warning:", result.warning)
+		bridge_agent_force_clear(instance_id, bot_idle)
+		return true
+	}
 	// Wrapper-free: the bridge closes the instance on the ham-pty-host daemon
 	// directly (SIGTERM->SIGKILL + unregister). Token invalidation below is still
 	// done for defense-in-depth.
@@ -3250,18 +3273,16 @@ bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_
 	// take the new daemon's empty roster as a receipt for the old process.
 	socket := bridge_pty_liveness_socket()
 	defer delete(socket)
-	reply := bridge_pty_liveness_roster_at(socket)
-	if reply.kind != .Agent_List do return false
-	registered, alive := false, false
-	for agent in reply.agents do if agent.instance_id == instance_id { registered = true; alive = agent.alive; break }
+	reply := ops.roster(socket)
+	if reply.kind != .Agent_List { pty_host_reply_delete(reply); return false }
+	registered := false
+	for agent in reply.agents do if agent.instance_id == instance_id { registered = true; break }
 	pty_host_reply_delete(reply)
-	if force && registered && alive {
-		client := Pty_Host_Client{socket = socket}
-		// An instance that exited between the list and the SIGKILL is already stopped.
-		if result, _ := bridge_pty_host_signal_detailed(&client, instance_id, 9); result == .Refused do return false
-	}
-	if registered && !bridge_pty_host_close(socket, instance_id) do return false
-	if !registered && !bridge_agent_roster_loss_confirmed(instance_id, bridge_agent_instance_run_count(instance_id), reap = true) do return false
+	if registered && !ops.close(socket, instance_id) do return false
+	// Not on the daemon: a recorded process must be gone (reaped if needed). With
+	// no recorded identity (the launch failed before spawn, or an earlier build
+	// launched it), no live process carrying the instance id means nothing runs.
+	if !registered && !bridge_agent_launch_absent_confirmed(instance_id, bridge_agent_instance_run_count(instance_id), reap = true) do return false
 
 	// Invalidate every local token for this instance (persisted to disk).
 	invalidated := bridge_agent_token_invalidate_instance(instance_id, bot_idle)

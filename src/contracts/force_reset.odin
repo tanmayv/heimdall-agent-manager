@@ -1,13 +1,16 @@
 package contracts
 
 // force_reset_agent kills an instance's process by instance id, whatever run it
-// belongs to, proves it is gone and clears the Bridge's records of it. Unlike
-// stop_agent it needs no probe, pid or run fence, so it also works on the
-// mismatched process those fences refuse. A receipt is sent only with proof.
+// belongs to, and always clears the Bridge's records of it, ending stopped.
+// Unlike stop_agent it needs no probe, pid or run fence, so it also works on the
+// mismatched process those fences refuse. The outcome says what was proven:
+// killed or already_absent, or cleared_unverified when some process could not
+// be enumerated or stopped (the records are cleared regardless).
 BRIDGE_FEATURE_FORCE_RESET_AGENT_V1 :: "force_reset_agent_v1"
 FORCE_RESET_AGENT_COMMAND :: "force_reset_agent"
 FORCE_RESET_KILLED :: "killed"
 FORCE_RESET_ALREADY_ABSENT :: "already_absent"
+FORCE_RESET_CLEARED_UNVERIFIED :: "cleared_unverified"
 
 Force_Reset_Agent_Command :: struct {
 	type:             string `json:"type"`,

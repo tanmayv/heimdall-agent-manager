@@ -63,7 +63,7 @@ fake_ops :: proc() -> Bridge_Force_Reset_Ops {
 		scan = proc(_: string) -> (bool, Bridge_Agent_Process_View, bool) {
 			fake.scans += 1
 			if fake.scan_fails do return false, {}, false
-			if fake.scan_found do return true, {state = .Alive, identity = {900, 9, 1}}, true
+			if fake.scan_found do for p in fake.live do if p.pid == 900 do return true, {state = .Alive, identity = p, group = 900}, true
 			return false, {}, true
 		},
 	}
@@ -102,11 +102,17 @@ force_reset_case :: proc(t: ^testing.T, host: Fake_Host, records: []Bridge_Local
 	sync.mutex_unlock(&bridge_local_token_mutex)
 	status, _, _ = bridge_runtime_status_snapshot(id)
 	_, launch_kept = bridge_runtime_get_launch(id)
+	sync.mutex_lock(&bridge_runtime_mutex)
+	intent := bridge_runtime_stop_intent_active_locked(id, bridge_runtime_now_ms())
+	sync.mutex_unlock(&bridge_runtime_mutex)
+	testing.expect(t, !intent, "force reset clears the stop intent")
 	return
 }
 
+// Force always recovers: it kills what it can find and then, whatever it could
+// verify, clears every record and ends stopped. The outcome says what was proven.
 @(test)
-test_force_reset_needs_proof_and_then_clears_every_record :: proc(t: ^testing.T) {
+test_force_reset_kills_what_it_finds_and_always_clears_every_record :: proc(t: ^testing.T) {
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	context.allocator = runtime.heap_allocator()
@@ -121,48 +127,49 @@ test_force_reset_needs_proof_and_then_clears_every_record :: proc(t: ^testing.T)
 	unrecorded := Bridge_Local_Agent_Token_Record{token_hash = "k7", run_count = 7}
 	old := Bridge_Local_Agent_Token_Record{token_hash = "k5", run_count = 5, process_identity = run5}
 	reused := Bridge_Agent_Process_Identity{101, 99, 1} // same pid, another process
+	stray := Bridge_Agent_Process_Identity{900, 9, 1}  // carries the instance id, never recorded
+	KILLED :: contracts.FORCE_RESET_KILLED
+	ABSENT :: contracts.FORCE_RESET_ALREADY_ABSENT
+	UNVERIFIED :: contracts.FORCE_RESET_CLEARED_UNVERIFIED
 	Case :: struct {
 		name: string,
 		host: Fake_Host,
 		records: []Bridge_Local_Agent_Token_Record,
 		live: []Bridge_Agent_Process_Identity,
-		ok: bool, outcome, cause: string,
+		outcome: string,
 		survivors: int,
 	}
 	cases := []Case{
 		// The Hub's and the Bridge's runs disagree: the child is still the instance's.
-		{"listed, unknown generation", {listed = true, alive = true, listed_pid = 777}, {unrecorded}, {{777, 7, 1}}, true, contracts.FORCE_RESET_KILLED, "", 0},
-		{"listed, no local record", {listed = true, alive = true, listed_pid = 777}, {}, {{777, 7, 1}}, true, contracts.FORCE_RESET_KILLED, "", 0},
-		{"listed, already exited", {listed = true, listed_pid = 101}, {recorded}, {}, true, contracts.FORCE_RESET_ALREADY_ABSENT, "", 0},
-		{"listed, older run also alive", {listed = true, alive = true, listed_pid = 101}, {old, recorded}, {run5, run7}, true, contracts.FORCE_RESET_KILLED, "", 0},
-		{"kill refused, close still ends it", {listed = true, alive = true, listed_pid = 101, kill_refused = true}, {recorded}, {run7}, true, contracts.FORCE_RESET_KILLED, "", 0},
-		{"close acknowledged but process survives, reaped", {listed = true, alive = true, listed_pid = 101, sticky = true}, {recorded}, {run7}, true, contracts.FORCE_RESET_KILLED, "", 0},
-		{"process cannot be killed", {listed = true, alive = true, listed_pid = 101, sticky = true, reap_fails = true}, {recorded}, {run7}, false, "", "force_stop_failed", 1},
-		{"daemon keeps the entry", {listed = true, alive = true, listed_pid = 101, close_fails = true}, {recorded}, {run7}, false, "", "force_stop_failed", 0},
-		{"unlisted orphan of the recorded run", {}, {recorded}, {run7}, true, contracts.FORCE_RESET_KILLED, "", 0},
-		{"unlisted, recorded process gone", {}, {recorded}, {}, true, contracts.FORCE_RESET_ALREADY_ABSENT, "", 0},
-		{"unlisted, recorded pid reused", {}, {recorded}, {reused}, true, contracts.FORCE_RESET_ALREADY_ABSENT, "", 1},
-		{"unlisted, reap fails", {reap_fails = true}, {recorded}, {run7}, false, "", "force_stop_failed", 1},
-		{"unlisted, nothing recorded, host clean", {}, {unrecorded}, {}, true, contracts.FORCE_RESET_ALREADY_ABSENT, "", 0},
-		{"unlisted, only an older run recorded, host clean", {}, {old, unrecorded}, {}, true, contracts.FORCE_RESET_ALREADY_ABSENT, "", 0},
-		{"unlisted, scan match is reported not killed", {scan_found = true}, {unrecorded}, {{900, 9, 1}}, false, "", "force_stop_unverified", 1},
-		{"unlisted, host cannot be scanned", {scan_fails = true}, {unrecorded}, {}, false, "", "force_stop_unverified", 0},
-		{"daemon down, recorded process reaped", {daemon_down = true}, {recorded}, {run7}, true, contracts.FORCE_RESET_KILLED, "", 0},
-		{"daemon down, recorded process gone but another child carries the id", {daemon_down = true, scan_found = true}, {recorded}, {{900, 9, 1}}, false, "", "force_stop_unverified", 1},
-		{"daemon down, recorded process gone, host cannot be scanned", {daemon_down = true, scan_fails = true}, {recorded}, {}, false, "", "pty_host_unreachable", 0},
-		{"daemon down, nothing to verify with", {daemon_down = true, scan_fails = true}, {unrecorded}, {}, false, "", "pty_host_unreachable", 0},
+		{"listed, unknown generation", {listed = true, alive = true, listed_pid = 777}, {unrecorded}, {{777, 7, 1}}, KILLED, 0},
+		{"listed, no local record", {listed = true, alive = true, listed_pid = 777}, {}, {{777, 7, 1}}, KILLED, 0},
+		{"listed, already exited", {listed = true, listed_pid = 101}, {recorded}, {}, ABSENT, 0},
+		{"listed, older run also alive", {listed = true, alive = true, listed_pid = 101}, {old, recorded}, {run5, run7}, KILLED, 0},
+		{"kill refused, close still ends it", {listed = true, alive = true, listed_pid = 101, kill_refused = true}, {recorded}, {run7}, KILLED, 0},
+		{"close acknowledged but process survives, reaped", {listed = true, alive = true, listed_pid = 101, sticky = true}, {recorded}, {run7}, KILLED, 0},
+		{"process cannot be killed: cleared anyway", {listed = true, alive = true, listed_pid = 101, sticky = true, reap_fails = true}, {recorded}, {run7}, UNVERIFIED, 1},
+		{"daemon keeps the entry: cleared anyway", {listed = true, alive = true, listed_pid = 101, close_fails = true}, {recorded}, {run7}, UNVERIFIED, 0},
+		{"unlisted orphan of the recorded run", {}, {recorded}, {run7}, KILLED, 0},
+		{"unlisted, recorded process gone", {}, {recorded}, {}, ABSENT, 0},
+		{"unlisted, recorded pid reused by another process", {}, {recorded}, {reused}, ABSENT, 1},
+		{"unlisted, reap fails: cleared anyway", {reap_fails = true}, {recorded}, {run7}, UNVERIFIED, 1},
+		{"unlisted, nothing recorded, host clean", {}, {unrecorded}, {}, ABSENT, 0},
+		{"unlisted, only an older run recorded, host clean", {}, {old, unrecorded}, {}, ABSENT, 0},
+		{"unlisted, process carrying the id is killed", {scan_found = true}, {unrecorded}, {stray}, KILLED, 0},
+		{"unlisted, host cannot be scanned: cleared anyway", {scan_fails = true}, {unrecorded}, {}, UNVERIFIED, 0},
+		{"daemon down, recorded process reaped", {daemon_down = true}, {recorded}, {run7}, KILLED, 0},
+		{"daemon down, another child carries the id and is killed", {daemon_down = true, scan_found = true}, {recorded}, {stray}, KILLED, 0},
+		{"daemon down, host cannot be scanned: cleared anyway", {daemon_down = true, scan_fails = true}, {recorded}, {}, UNVERIFIED, 0},
+		{"daemon down, nothing to verify with: cleared anyway", {daemon_down = true, scan_fails = true}, {unrecorded}, {}, UNVERIFIED, 0},
 	}
 	for c in cases {
 		result, valid, status, launch_kept := force_reset_case(t, c.host, c.records, c.live)
-		testing.expectf(t, result.ok == c.ok, "%s: ok=%v cause=%s %s", c.name, result.ok, result.cause, result.message)
-		testing.expectf(t, result.outcome == c.outcome && result.cause == c.cause, "%s: outcome=%q cause=%q", c.name, result.outcome, result.cause)
+		testing.expectf(t, result.ok, "%s: ok=%v cause=%s %s", c.name, result.ok, result.cause, result.message)
+		testing.expectf(t, result.outcome == c.outcome, "%s: outcome=%q warning=%q", c.name, result.outcome, result.warning)
+		testing.expectf(t, (result.warning != "") == (c.outcome == UNVERIFIED), "%s: warning=%q", c.name, result.warning)
 		testing.expectf(t, len(fake.live) == c.survivors, "%s: %d processes left", c.name, len(fake.live))
-		if c.ok {
-			testing.expectf(t, valid == 0 && !launch_kept && status == "stopped", "%s: tokens=%d launch=%v status=%s", c.name, valid, launch_kept, status)
-		} else {
-			testing.expectf(t, valid == len(c.records) && launch_kept && status == "running", "%s: an unproven reset keeps its records: tokens=%d launch=%v status=%s", c.name, valid, launch_kept, status)
-		}
-		newest := 7 if c.ok else 0 // proven: the Hub's run 7 is revoked too
+		testing.expectf(t, valid == 0 && !launch_kept && status == "stopped", "%s: every record is cleared: tokens=%d launch=%v status=%s", c.name, valid, launch_kept, status)
+		newest := 7 // the Hub's run 7 is revoked too
 		for rec in c.records do newest = max(newest, rec.run_count)
 		testing.expectf(t, result.local_run_count == newest, "%s: the run fence stays (%d)", c.name, result.local_run_count)
 		delete(status)
@@ -173,6 +180,59 @@ test_force_reset_needs_proof_and_then_clears_every_record :: proc(t: ^testing.T)
 	testing.expect(t, result.ok && result.outcome == contracts.FORCE_RESET_ALREADY_ABSENT)
 	delete(status); delete(fake.live)
 	testing.expect(t, !bridge_agent_force_reset_with("", 7, fake_ops()).ok, "an empty id is refused")
+}
+
+// A stop of an instance the daemon does not list, whose launch never recorded
+// a process (it failed before spawn), is confirmed: no stop_unconfirmed_restore.
+// A force stop through stop_agent ends stopped even with the daemon down.
+@(test)
+test_stop_of_processless_instance_is_confirmed_and_force_always_clears :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	saved_config := bridge_config
+	defer bridge_config = saved_config
+	bridge_config.data_dir = "/tmp/ham-force-reset-test"
+	bridge_config.local_endpoint_run_dir = "/tmp/ham-force-reset-test"
+
+	Case :: struct { name: string, force: bool, host: Fake_Host }
+	cases := []Case{
+		{"normal stop, not on the daemon, no recorded process", false, {}},
+		{"force stop, daemon down, host cannot be scanned", true, {daemon_down = true, scan_fails = true}},
+	}
+	for c in cases {
+		id := "inst_stop_processless_case"
+		fake = c.host
+		fake.id = id
+		fake.live = make([dynamic]Bridge_Agent_Process_Identity)
+		sync.mutex_lock(&bridge_local_token_mutex)
+		saved := bridge_local_token_records
+		bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record)
+		// run 3 was opened but its launch failed before a process existed.
+		append(&bridge_local_token_records, Bridge_Local_Agent_Token_Record{agent_instance_id = id, role = .Agent, token_hash = "k3", run_count = 3})
+		sync.mutex_unlock(&bridge_local_token_mutex)
+		bridge_runtime_set_status(id, "failed", "idle")
+		bridge_runtime_record_launch({agent_instance_id = strings.clone(id)})
+
+		ok, restored := bridge_runtime_stop_or_restore(id, c.force, proc(id: string, force: bool) -> bool {
+			return bridge_runtime_stop_agent_process_with(id, force, false, Bridge_Stop_Ops{roster = fake_ops().roster, close = proc(_, _: string) -> bool { return false }, force = fake_ops()})
+		})
+		testing.expectf(t, ok && restored == "", "%s: ok=%v restored=%q", c.name, ok, restored)
+		status, _, _ := bridge_runtime_status_snapshot(id)
+		testing.expectf(t, status == "stopped", "%s: status=%s", c.name, status)
+		_, launch_kept := bridge_runtime_get_launch(id)
+		testing.expectf(t, !launch_kept, "%s: launch record cleared", c.name)
+		valid := 0
+		sync.mutex_lock(&bridge_local_token_mutex)
+		for rec in bridge_local_token_records do if rec.invalidated_at_unix_ms == 0 do valid += 1
+		bridge_local_token_records = saved
+		sync.mutex_unlock(&bridge_local_token_mutex)
+		testing.expectf(t, valid == 0, "%s: tokens invalidated (%d left)", c.name, valid)
+		delete(status)
+		delete(fake.live)
+		bridge_runtime_remove_launch(id)
+		bridge_runtime_clear_stop_intent(id)
+	}
 }
 
 @(test)

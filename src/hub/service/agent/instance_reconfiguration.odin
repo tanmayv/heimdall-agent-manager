@@ -1,6 +1,7 @@
 package agent
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:strings"
 import "core:sync"
 import contracts "odin_test:contracts"
@@ -194,6 +195,7 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	next.runtime_transport_override = transport_override
 	resolved_provider, provider_ok, provider_err := validate_pinned_provider_model(service, auth, next, input.provider, input.model)
 	if !provider_ok do return {}, false, provider_err
+	if offered_err := reconfiguration_require_offered_model(input.model, resolved_provider.model, next.provider_profile); offered_err.code != .None do return {}, false, offered_err
 	if err:=freeze_runtime_transport(service,&next);err.code!=.None do return {},false,err
 	if input.project_id != "" {
 		project, project_ok, project_err := iface.project_get(service.projects, next.project_id)
@@ -312,7 +314,20 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	// Check the runtime registry at the last possible point because project-path
 	// preflight may have waited while the source disconnected.
 	if !project_service.bridge_runtime_registry_has_live(service.bridge_runtime_registry, stored.source.bridge_id) do return reconfiguration_fence_source_and_launch(service, stored)
+	// A source the Bridge already confirmed stopped (a plain or force stop)
+	// has nothing left to stop: asking again could only fail and lock settings.
+	if reconfiguration_source_confirmed_stopped(service, instance_id) do return reconfiguration_fence_source_and_launch(service, stored)
 	return reconfiguration_start_stop(service, stored)
+}
+
+// reconfiguration_source_confirmed_stopped reads the current row: the Bridge
+// acknowledged closing its process (the same durable fact agent_liveness
+// treats as Exited without a probe).
+reconfiguration_source_confirmed_stopped :: proc(service: ^Agent_Service, instance_id: string) -> bool {
+	inst, found, _ := iface.agent_get_instance(service.agents, instance_id)
+	if !found do return false
+	defer domain.agent_instance_destroy(&inst)
+	return inst.runtime_status == "stopped" && inst.status_message == "pty_stop_confirmed" && inst.stopped_at != ""
 }
 
 reconfiguration_advance :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration, phase: domain.Instance_Reconfiguration_Phase, stopped, committed: bool, failure_code: string = "", failure_message: string = "", notify := true) -> (domain.Instance_Reconfiguration, bool, domain.Domain_Error) {
@@ -815,6 +830,16 @@ validate_instance_message_configuration :: proc(service: ^Agent_Service, owner: 
 	return valid, validation_err
 }
 
+// reconfiguration_require_offered_model refuses a destination model that the
+// destination profile does not list by its exact id. The catalog also matches a
+// model through an alias's resolved model (e.g. 'default' -> 'claude-opus-5-5'),
+// but the Bridge launches only listed ids, so committing such a model would make
+// every launch fail with provider_missing.
+reconfiguration_require_offered_model :: proc(requested, canonical, profile: string) -> domain.Domain_Error {
+	if requested == canonical do return {}
+	return domain.domain_error(.Validation_Failed, fmt.tprintf("model '%s' is not offered by provider profile '%s' on the destination bridge (its '%s' entry resolves to it); choose a model the profile lists", requested, profile, canonical))
+}
+
 // DB/runtime-projection checks only: safe on the WS reader after stop confirmation.
 reconfiguration_validate_live_destination :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration) -> (bool, domain.Domain_Error) {
 	bridge, found, err := iface.bridge_get_bridge(service.bridges, op.destination.bridge_id)
@@ -845,6 +870,7 @@ reconfiguration_validate_live_destination :: proc(service: ^Agent_Service, op: d
  defer domain.agent_instance_destroy(&inst)
 	resolved, valid, validation_err := agent_launchable(&ps,inst.agent_id,op.destination.bridge_id,op.destination.provider,op.destination.model,op.destination.provider_profile)
 	if !valid do return false, validation_err
+	if offered_err := reconfiguration_require_offered_model(op.destination.model, resolved.model, domain.profile_effective_id(op.destination.provider, op.destination.provider_profile)); offered_err.code != .None do return false, offered_err
 	if denied := validate_runtime_policy(service, inst, op.destination.bridge_id, op.destination.provider, op.destination.model, resolved.model); denied.code != .None do return false, denied
 	return true, {}
 }
