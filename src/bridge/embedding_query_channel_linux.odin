@@ -21,18 +21,18 @@ bridge_embedding_query_channel :: proc() -> (channel, peer: ^os.File) {
 	return os.new_file(uintptr(fds[0]), ""), os.new_file(uintptr(fds[1]), "")
 }
 
-bridge_embedding_query_exchange :: proc(channel: ^os.File, frame, reply: []byte) -> bool {
+bridge_embedding_query_exchange :: proc(channel: ^os.File, frame, reply: []byte, deadline := time.Tick{}) -> bool {
 	fd := linux.Fd(os.fd(channel))
-	start := time.tick_now()
-	return bridge_embedding_query_transfer(fd, frame, true, start) &&
-		bridge_embedding_query_transfer(fd, reply, false, start)
+	stop := deadline if deadline._nsec != 0 else time.tick_add(time.tick_now(), BRIDGE_EMBEDDING_QUERY_REPLY_TIMEOUT)
+	return bridge_embedding_query_transfer(fd, frame, true, stop) &&
+		bridge_embedding_query_transfer(fd, reply, false, stop)
 }
 
 @(private="file")
-bridge_embedding_query_transfer :: proc(fd: linux.Fd, bytes: []byte, writing: bool, start: time.Tick) -> bool {
+bridge_embedding_query_transfer :: proc(fd: linux.Fd, bytes: []byte, writing: bool, deadline: time.Tick) -> bool {
 	offset := 0
 	for offset < len(bytes) {
-		if time.tick_since(start) >= BRIDGE_EMBEDDING_QUERY_REPLY_TIMEOUT do return false
+		if recall_delivery_deadline_passed(deadline) do return false
 		n: int
 		err: linux.Errno
 		if writing {

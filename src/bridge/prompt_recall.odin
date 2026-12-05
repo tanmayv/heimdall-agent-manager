@@ -13,7 +13,7 @@ import vault "odin_test:lib/vault"
 
 PROMPT_RECALL_KINDS :: "decision,dead_end,hiccup,handoff,task,topic-section"
 PROMPT_RECALL_MIN_SCORE :: RECALL_DELIVERY_MIN_SCORE
-PROMPT_RECALL_PRIOR_LIMIT :: 5
+PROMPT_RECALL_PRIOR_LIMIT :: 3
 PROMPT_RECALL_DEAD_LIMIT :: 7
 PROMPT_RECALL_DEAD_RECENT :: 2
 PROMPT_RECALL_SQL_BUDGET :: 45 * time.Millisecond
@@ -84,10 +84,11 @@ prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: stri
 	deadline := time.tick_add(time.tick_now(), budget)
 	selection.trace.status = recall_delivery_lock(state, deadline)
 	if selection.trace.status != .Ready do return
-	defer sync.rw_mutex_unlock(&state.mutex)
+	defer sync.rw_mutex_shared_unlock(&state.mutex)
 	index := &state.index
-	sqlite3_progress_handler(index.db, 100, recall_delivery_expired, &deadline)
-	defer sqlite3_progress_handler(index.db, 0, nil, nil)
+	previous := recall_delivery_deadline
+	recall_delivery_deadline = deadline
+	defer recall_delivery_deadline = previous
 
 	ok: bool
 	selection.prior, ok = recall_hybrid_query(index, query, {
@@ -189,7 +190,7 @@ prompt_recall_first_line :: proc(text: string) -> string {
 }
 
 prompt_recall_prior_eligible :: proc(hit: Task_Chain_Search_Hit, allowed_memory: map[string]bool, min_score: f64) -> bool {
-	return hit.score >= min_score && (allowed_memory[hit.id] if hit.kind == "memory" else hit.kind == "topic-section" || hit.chain_id != "")
+	return recall_delivery_valid_hit(hit) && hit.score >= min_score && (allowed_memory[hit.id] if hit.kind == "memory" else hit.kind == "topic-section" || hit.chain_id != "")
 }
 
 prompt_recall_prior :: proc(selection: ^Prompt_Recall, allowed_memory: map[string]bool, max_bytes: int,

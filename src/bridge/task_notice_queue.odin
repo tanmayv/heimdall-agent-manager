@@ -99,6 +99,7 @@ bridge_task_states_mu: sync.Mutex
 // now. Leaf lock only: it runs on runtime dispatchers. A state the hub could
 // not report keeps the notice deliverable, as a failed read always did.
 bridge_inbox_relevance :: proc(instance: string, input: Bridge_Inbox_Input, _now: i64 = 0) -> Bridge_Inbox_Relevance {
+    if input.kind == RECALL_HINT_NOTICE do return .Deliver if bridge_hint_notice_current(instance, input.id) else .Drop
     if input.task == "" || input.expected_state == "" do return .Deliver
     heap := runtime.heap_allocator()
     now := bridge_runtime_now_ms()

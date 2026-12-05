@@ -1,6 +1,7 @@
 package main
 
 import "base:runtime"
+import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -187,6 +188,7 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     else { primary.id = strings.clone(fmt.tprintf("digest_%d", r.client.state.next_rpc_id), runtime.heap_allocator()) }
     defer bridge_inbox_input_delete(primary)
     b := strings.builder_make(); defer strings.builder_destroy(&b)
+    defer if len(b.buf)>0 do crypto.zero_explicit(raw_data(b.buf),len(b.buf))
     strings.write_string(&b, primary.text)
     has_notices := false
     digest_bytes := len(primary.text)
@@ -198,13 +200,24 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
             // never fail restoration, evict text, or create N autonomous turns.
             r.inbox.queue[i].lane = .Digest; i += 1; continue
         }
-        digest_bytes += len(input.text)
+        text := input.text
+        if input.kind == RECALL_HINT_NOTICE {
+            text = bridge_decrypt_embedded_vault_tokens(input.text)
+            defer { crypto.zero_explicit(raw_data(text),len(text)); delete(text) }
+            if text=="" || !prompt_recall_plain(text) || !bridge_hint_notice_current(r.instance,input.id) {
+                bridge_inbox_remove(r.inbox,input.id)
+                pruned = true
+                continue
+            }
+        }
+        digest_bytes += len(text)
         if !has_notices { strings.write_string(&b, "\n\n<heimdall_notice_digest>\n"); has_notices = true }
-        strings.write_string(&b, input.text); strings.write_string(&b, "\n")
+        strings.write_string(&b, text); strings.write_string(&b, "\n")
         bridge_inbox_remember(r.inbox, input.id)
         acp_inbox_dispatched(r, input.id)
         ordered_remove(&r.inbox.queue, i); bridge_inbox_input_delete(input)
     }
+    if steer < 0 && !has_notices { acp_inbox_commit_pruned(r, pruned); return }
     if has_notices do strings.write_string(&b, "</heimdall_notice_digest>")
     bridge_inbox_window_reset(r.inbox)
     acp_runtime_prompt(r, {id = primary.id, text = strings.to_string(b), voice_input_id = primary.voice_input_id})

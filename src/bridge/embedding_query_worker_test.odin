@@ -160,3 +160,19 @@ embedding_warm_query_only_uses_the_matching_loaded_snapshot :: proc(t: ^testing.
 	inferred, retry = bridge_embedding_query_infer(&w, backend, weights, "ab", out[:], FAKE_MODEL, warm_only = true)
 	testing.expect(t, !inferred && !retry && !w.live, "a replaced artifact requires cold verification")
 }
+
+@(test)
+embedding_query_channel_honors_short_hint_deadline :: proc(t: ^testing.T) {
+	channel, peer := bridge_embedding_query_channel()
+	if !testing.expect(t, channel != nil && peer != nil) do return
+	defer os.close(channel)
+	defer os.close(peer)
+	// The peer remains connected but never answers, so the only reason to
+	// return is the short per-request deadline, not EOF or worker cleanup.
+	frame := [4]byte{2, 0, 'a', 'b'}
+	reply: [5]byte
+	start := time.tick_now()
+	testing.expect(t, !bridge_embedding_query_exchange(channel, frame[:], reply[:],
+		time.tick_add(start, 15*time.Millisecond)))
+	testing.expect(t, time.tick_since(start) < RECALL_MESSAGE_BUDGET)
+}

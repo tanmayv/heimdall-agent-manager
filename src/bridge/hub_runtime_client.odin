@@ -367,6 +367,8 @@ bridge_hub_runtime_worker :: proc() {
     defer bridge_wake_retry_stop(retry_worker)
 	notice_worker := bridge_task_notice_start()
 	defer bridge_task_notice_stop(notice_worker)
+	hint_workers := bridge_hint_start()
+	defer bridge_hint_stop(hint_workers)
 	// Only log each distinct failure the FIRST time (and periodically) so a down
 	// proxy/tunnel doesn't spam the log on every reconnect, but the operator still sees
 	// exactly which step is failing.
@@ -1491,6 +1493,18 @@ bridge_hub_cmd_notify_agent_message :: proc(conn: ^ws.Connection, text: string) 
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
+		// ACP schedules after queuing the original input. A PTY notice only
+		// carries identity, so the background worker verifies the complete row.
+		if bridge_config.recall_message_context_enabled && ok && !bridge_runtime_is_acp(instance_id) {
+			direction := extract_json_string(text, "direction", "")
+			defer delete(direction)
+			if direction == "user_to_agent" {
+				conversation := extract_json_string(text, "conversation_id", "")
+				defer delete(conversation)
+				bridge_hint_enqueue(instance_id, conversation, message_id, "")
+			}
+		}
+
 }
 
 bridge_hub_cmd_notify_task_nudge :: proc(conn: ^ws.Connection, text: string) {

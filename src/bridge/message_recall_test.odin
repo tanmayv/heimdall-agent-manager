@@ -1,42 +1,27 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
-import "core:encoding/json"
-import vault "odin_test:lib/vault"
+import "core:log"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import "core:thread"
+import "core:encoding/json"
 
-@(test)
-message_recall_filters_fused_scores_before_capping :: proc(t: ^testing.T) {
-	state: Task_Chain_Search_State
-	opened: bool
-	state.index, opened = task_chain_search_index_open()
-	if !testing.expect(t, opened) do return
-	defer task_chain_search_set_vault_locked(&state, true)
-	state.index.recall_ready = true
-	audience := Recall_Audience{conversation_id="chat_here", chain_id="chain_here"}
-	rows := [?]Task_Chain_Search_Document{
-		{kind="message", id="msg_weak", description="chalcedony", owner_user_id="owner", conversation_id="chat_here"},
-		{kind="message", id="msg_current", description="hematite", owner_user_id="owner", conversation_id="chat_here",
-			chain_id="chain_here", updated_at="2099-01-01T00:00:00Z"},
-	}
-	for row in rows {
-		if !testing.expect(t, task_chain_search_index_upsert(&state.index, row)) do return
-	}
-	now := time.now()
-	unfiltered, ok := recall_message_candidates(&state.index, "owner", "chalcedony unavailable", "", "", audience, now, 0, nil)
-	defer task_chain_search_hits_destroy(unfiltered)
-	if !testing.expect(t, ok && len(unfiltered) == 1) do return
-	at_boundary, found := recall_message_candidates(&state.index, "owner", "chalcedony unavailable", "", "",
-		audience, now, unfiltered[0].score, nil)
-	defer task_chain_search_hits_destroy(at_boundary)
-	testing.expect(t, found && len(at_boundary) == 0, "equal fused scores do not qualify")
-	deadline := time.tick_add(time.tick_now(), time.Second)
-	testing.expect_value(t, bridge_message_recall(&state, true, "owner", "chalcedony unavailable", "", "", audience, deadline), "")
-	got := bridge_message_recall(&state, true, "owner", "hematite", "", "", audience, deadline)
-	testing.expect(t, strings.contains(got, "msg_current"))
+test_message_recall :: proc(s: ^Task_Chain_Search_State, owner, query, omit_id, before_at: string, audience: Recall_Audience,
+	deadline := time.Tick{}) -> string {
+	stop := time.tick_add(time.tick_now(), RECALL_MESSAGE_BUDGET) if deadline._nsec == 0 else deadline
+	trace: Recall_Delivery_Trace
+	hits := recall_message_query(s, owner, query, omit_id, before_at, audience, s.vault_generation, stop, &trace)
+	defer task_chain_search_hits_destroy(hits)
+	count := 0
+	shown: [RECALL_MESSAGE_ITEMS]Task_Chain_Search_Hit
+	block := recall_message_render(s, audience.conversation_id, hits, &shown, &count)
+	if count > 0 do recall_message_remember(s, audience.conversation_id, shown[:count])
+	return block
 }
 
 @(test)
@@ -50,7 +35,7 @@ message_recall_caps_and_dedupes_by_conversation_until_vault_lock :: proc(t: ^tes
 		s.index.recall_ready = true
 		for i in 0..<5 {
 			if !task_chain_search_index_upsert(&s.index, {
-				kind="topic-section", id=fmt.tprintf("ktop_%d", i), part=1,
+				kind="topic-section", id=fmt.tprintf("ktop_%016x", i), part=1,
 				title="Hematite recovery", description="Always check the drain.",
 				owner_user_id="owner", project_id="proj_shared", updated_at="2099-01-01T00:00:00Z",
 			}) { return false }
@@ -60,19 +45,18 @@ message_recall_caps_and_dedupes_by_conversation_until_vault_lock :: proc(t: ^tes
 	if !testing.expect(t, open_fixture(&state)) do return
 	first_audience := Recall_Audience{project_id="proj_shared", conversation_id="chat_first"}
 	second_audience := Recall_Audience{project_id="proj_shared", conversation_id="chat_second"}
-	deliver :: proc(s: ^Task_Chain_Search_State, a: Recall_Audience, max_bytes: int = max(int)) -> string {
-		return bridge_message_recall(s, true, "owner", "hematite", "", "", a, time.tick_add(time.tick_now(), time.Second), max_bytes)
+	deliver :: proc(s: ^Task_Chain_Search_State, a: Recall_Audience) -> string {
+		return test_message_recall(s, "owner", "hematite recovery", "", "", a)
 	}
-	testing.expect_value(t, deliver(&state, first_audience, 1), "")
 	first := deliver(&state, first_audience)
 	testing.expect_value(t, strings.count(first, "\n- "), RECALL_MESSAGE_ITEMS)
-	testing.expect(t, strings.contains(first, "ktop_0:section:1"))
+	testing.expect(t, strings.contains(first, "ktop_0000000000000000:section:1"))
 	testing.expect_value(t, deliver(&state, second_audience), first)
 	second := deliver(&state, first_audience)
 	testing.expect_value(t, strings.count(second, "\n- "), 2)
-	testing.expect(t, !strings.contains(second, "ktop_0:section:1"))
+	testing.expect(t, !strings.contains(second, "ktop_0000000000000000:section:1"))
 	for i in 0..<5 {
-		cite := fmt.tprintf("ktop_%d:section:1", i)
+		cite := fmt.tprintf("ktop_%016x:section:1", i)
 		testing.expect(t, !(strings.contains(first, cite) && strings.contains(second, cite)))
 	}
 
@@ -91,102 +75,192 @@ message_recall_caps_and_dedupes_by_conversation_until_vault_lock :: proc(t: ^tes
 }
 
 @(test)
-message_recall_pty_and_acp_attach_to_realistic_unread_inputs :: proc(t: ^testing.T) {
-	state: Task_Chain_Search_State
-	defer task_chain_search_set_vault_locked(&state, true)
-	question :: "Before we retry the zircon multiplexer handshake, how should we verify the transport generation?"
-	topic :: "ktop_recovery:section:1"
-	if !testing.expect(t, prompt_test_add(&state, {
-		{kind="topic-section",id="ktop_recovery",part=1,owner_user_id="owner",project_id="proj_here",template_id="tmpl_here",
-		 title="Zircon multiplexer handshake",description="Verify the transport generation before retrying."},
-		{kind="topic-section",id="ktop_other",part=1,owner_user_id="owner",project_id="proj_other", title="Zircon multiplexer handshake"},
-		{kind="task",id="task_a",owner_user_id="owner",title="Normalizing manifest keys"},
-		{kind="task",id="task_b",owner_user_id="owner",title="Locating the test fixtures"},
-		{kind="task",id="task_c",owner_user_id="owner",title="Rendering attachment cards"},
-		{kind="task",id="task_d",owner_user_id="owner",title="Measuring clip boundaries"},
-		{kind="task",id="task_e",owner_user_id="owner",title="Updating package metadata"},
-	})) { return }
-	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
-	defer vault.keyring_wipe(&kr)
-	sealed, sealed_ok := vault.seal_string(question, &kr, context.temp_allocator)
-	if !testing.expect(t, sealed_ok) do return
-	wire := fmt.tprintf(`{{"data":{{"mode":"inbox_unread","conversation":{{"conversation_id":"chat_pty","agent_instance_id":"inst_pty"}},
-		"recall_scope":{{"conversation_id":"chat_pty","project_id":"proj_here","template_id":"tmpl_here"}},
-		"messages":[{{"message_id":"msg_pty","direction":"user_to_agent","message_status":"complete","metadata":{{}},"body":"%s"}}]}}}}`, sealed)
-	deadline := time.tick_add(time.tick_now(), time.Second)
-	pty := bridge_chat_attach_recall_via(wire, "inst_pty", "owner", &kr, &state, deadline)
-	data, _ := acp_event_object(pty)["data"].(json.Object)
-	rows, _ := data["messages"].(json.Array)
-	if !testing.expect(t, len(rows) == 1) do return
-	row, _ := rows[0].(json.Object)
-	testing.expect_value(t, acp_event_string(row, "body"), sealed)
-	hint := acp_event_string(row, "context_you_may_need")
-	testing.expect(t, strings.contains(hint, topic) && !strings.contains(hint, "ktop_other"))
-	testing.expect_value(t, bridge_chat_attach_recall_via(wire, "inst_pty", "owner", &kr, &state, deadline), wire)
-	testing.expect_value(t, bridge_chat_attach_recall_via(wire, "inst_wrong", "owner", &kr, &state, deadline), wire)
-
-	row["message_id"] = json.String("msg_acp")
-	query: string
-	opened, ok := acp_chat_input_text(row, &kr, recall_body=&query)
-	if !testing.expect(t, ok) do return
-	testing.expect_value(t, query, question)
-	testing.expect(t, strings.contains(opened, question))
-	check_queue :: proc(chat: ^ACP_Chat, id, text: string, voice: bool) -> bool {
-		return id == "msg_acp" && strings.contains(text, question) &&
-			strings.contains(text, "\n\nContext you may need\n") && strings.contains(text, topic) &&
-			!strings.contains(text, "ktop_other")
-	}
-	audience := Recall_Audience{conversation_id="chat_acp",project_id="proj_here",template_id="tmpl_here"}
-	testing.expect(t, acp_chat_queue_recalled_input(nil, row, opened, query, false, &state, true, "owner", audience, deadline, check_queue))
-	testing.expect_value(t, bridge_message_recall(&state, true, "owner", "Go ahead, thanks.", "", "", audience, deadline), "")
-}
-
-@(test)
 message_recall_copied_topic_citation_uses_scoped_key :: proc(t: ^testing.T) {
 	state: Task_Chain_Search_State
 	defer task_chain_search_set_vault_locked(&state, true)
 	if !testing.expect(t, prompt_test_add(&state, {
-		{kind="topic-section",id="ktop_lookuponly",part=1,owner_user_id="owner",project_id="project_a",template_id="role_a",
+		{kind="topic-section",id="ktop_18ee000000000011",part=1,owner_user_id="owner",project_id="project_a",template_id="role_a",
 		 title="Locking the checkpoint handle",description="Warm the schema before a passive checkpoint."},
-		{kind="topic-section",id="ktop_lookuponly",part=2,owner_user_id="owner",project_id="project_a",template_id="role_b",
+		{kind="topic-section",id="ktop_18ee000000000011",part=2,owner_user_id="owner",project_id="project_a",template_id="role_b",
 		 title="Other role",description="Never show this to role A."},
 	})) { return }
-	cite :: "ktop_lookuponly:section:1"
+	cite :: "ktop_18ee000000000011:section:1"
 	lex, ok := recall_index_arm(&state.index, cite, {owner="owner",kinds="topic-section",viewer_project="project_a",viewer_template="role_a"}, 1, .Lexical)
 	defer task_chain_search_hits_destroy(lex)
 	testing.expect(t, ok && len(lex) == 0, "fixture citation must not match indexed prose")
-	deadline := time.tick_add(time.tick_now(), time.Second)
 	viewer := Recall_Audience{project_id="project_a",template_id="role_a",conversation_id="chat_own"}
-	block := bridge_message_recall(&state, true, "owner", cite, "", "", viewer, deadline)
+	block := test_message_recall(&state, "owner", cite, "", "", viewer)
 	testing.expect(t, strings.contains(block, cite) && strings.contains(block, "Warm the schema"))
 	testing.expect(t, !strings.contains(block, "Other role"))
-	testing.expect_value(t, bridge_message_recall(&state, true, "owner", cite, "", "", viewer, deadline), "")
+	testing.expect_value(t, test_message_recall(&state, "owner", cite, "", "", viewer), "")
 	viewer.conversation_id = "chat_new"
-	testing.expect_value(t, bridge_message_recall(&state, true, "owner", "ktop_lookuponly:section:2", "", "", viewer, deadline), "")
+	testing.expect_value(t, test_message_recall(&state, "owner", "ktop_18ee000000000011:section:2", "", "", viewer), "")
 	viewer.project_id = "project_other"
-	testing.expect_value(t, bridge_message_recall(&state, true, "owner", cite, "", "", viewer, deadline), "")
+	testing.expect_value(t, test_message_recall(&state, "owner", cite, "", "", viewer), "")
 }
 
+
 @(test)
-message_recall_attaches_when_busy_index_releases_within_budget :: proc(t: ^testing.T) {
+message_recall_relevance_rejects_incidental_and_legacy_hits :: proc(t: ^testing.T) {
 	state: Task_Chain_Search_State
 	defer task_chain_search_set_vault_locked(&state, true)
 	if !testing.expect(t, prompt_test_add(&state, {
-		{kind="topic-section",id="ktop_busy",part=1,owner_user_id="owner",title="Tungsten recovery",description="Use the alternate drain."},
+		{kind="topic-section",id="ktop_18ee000000000001",part=1,owner_user_id="owner",title="Zircon multiplexer handshake"},
+		{kind="topic-section",id="ktop_18ee000000000002",part=1,owner_user_id="owner",title="Zircon gem grading"},
+		{kind="topic-section",id="ktop_legacy",part=1,owner_user_id="owner",title="Zircon multiplexer handshake"},
+		{kind="task",id="r10",owner_user_id="owner",chain_id="chain_old",title="Zircon multiplexer handshake"},
+		{kind="task",id="ac_assign",owner_user_id="owner",chain_id="chain_old",title="Zircon multiplexer handshake"},
+		{kind="task",id="t_rca",owner_user_id="owner",chain_id="chain_old",title="Zircon multiplexer handshake"},
 	})) { return }
-	// Simulate the current writer releasing during the first retry interval.
-	// No threads or wall-clock sleep are needed to order that release.
-	state.ready = false
-	sync.rw_mutex_lock(&state.mutex)
-	defer if !state.ready do sync.rw_mutex_unlock(&state.mutex)
-	release :: proc(s: ^Task_Chain_Search_State, _: time.Duration) {
-		if !s.ready {
-			s.ready = true
-			sync.rw_mutex_unlock(&s.mutex)
-		}
+	audience := Recall_Audience{conversation_id="chat_here"}
+	block := test_message_recall(&state, "owner", "Zircon multiplexer handshake", "", "", audience)
+	testing.expect(t, strings.contains(block, "ktop_18ee000000000001:section:1"))
+	testing.expect_value(t, strings.count(block, "\n- "), 1)
+	testing.expect_value(t, test_message_recall(&state, "owner", "Zircon sapphire", "", "", audience), "")
+	selection := prompt_recall_select(&state, "Zircon multiplexer handshake", "owner", {chain="chain_here",task="task_here"},
+			false, time.now(), time.Second)
+	defer prompt_recall_destroy(&selection)
+	testing.expect(t, selection.available && len(selection.prior) == 1 && selection.prior[0].id == "ktop_18ee000000000001:section:1")
+}
+
+@(test)
+message_recall_hint_queue_expires_and_keeps_agents_independent :: proc(t: ^testing.T) {
+	q := Recall_Hint_Queue{accepting=true, entries=make([dynamic]Recall_Hint_Entry, 0, RECALL_HINT_CAPACITY, runtime.default_allocator())}
+	defer delete(q.entries)
+	defer bridge_hint_wipe(&q, false)
+	tick := time.tick_now()
+	now, _ := time.rfc3339_to_time_utc("2026-07-22T00:00:30Z")
+	make_req :: proc(instance, message: string, tick: time.Tick, stamp := "2026-07-22T00:00:29Z") -> Recall_Hint_Request {
+		return {instance, instance, message, stamp, tick, 0}
 	}
+	_, a := bridge_hint_offer(&q, make_req("inst_a", "msg_expired", tick, "2026-07-22T00:00:00Z"))
+	_, b := bridge_hint_offer(&q, make_req("inst_a", "msg_elapsed", time.tick_add(tick,-RECALL_HINT_MAX_AGE)))
+	_, c := bridge_hint_offer(&q, make_req("inst_a", "msg_1", tick))
+	_, d := bridge_hint_offer(&q, make_req("inst_a", "msg_2", tick))
+	_, e := bridge_hint_offer(&q, make_req("inst_b", "msg_3", tick))
+	duplicate, again := bridge_hint_offer(&q, make_req("inst_a", "msg_1", tick))
+	testing.expect(t, a && b && c && d && e && !again && duplicate == .Duplicate)
+	one, first := bridge_hint_take(&q, now, tick)
+	two, second := bridge_hint_take(&q, now, tick)
+	testing.expect(t, first && second && one.message == "msg_1" && two.message == "msg_3")
+	_, third := bridge_hint_take(&q, now, tick)
+	testing.expect(t, !third)
+	bridge_hint_finish(&q, one.serial)
+	three, after := bridge_hint_take(&q, now, tick)
+	testing.expect(t, after && three.message == "msg_2")
+}
+
+@(test)
+message_recall_reply_and_vault_lock_cancel_volatile_delivery :: proc(t: ^testing.T) {
+	q := Recall_Hint_Queue{accepting=true, entries=make([dynamic]Recall_Hint_Entry, 0, RECALL_HINT_CAPACITY, runtime.default_allocator())}
+	defer delete(q.entries)
+	defer bridge_hint_wipe(&q, false)
+	tick := time.tick_now()
+	_, accepted := bridge_hint_offer(&q, {"inst_a", "chat_a", "msg_a", "", tick, 0})
+	req, took := bridge_hint_take(&q, time.now(), tick)
+	testing.expect(t, accepted && took && bridge_hint_ticket(&q, req.serial, authorize=true))
+	bridge_hint_note_reply("inst_b", &q)
+	testing.expect(t, bridge_hint_ticket(&q, req.serial))
+	bridge_hint_note_reply("inst_a", &q)
+	testing.expect(t, !bridge_hint_ticket(&q, req.serial))
+	_, accepted = bridge_hint_offer(&q, {"inst_b", "chat_b", "msg_b", "", tick, 0})
+	req, took = bridge_hint_take(&q, time.now(), tick)
+	testing.expect(t, accepted && took && bridge_hint_ticket(&q, req.serial, authorize=true))
+	bridge_hint_wipe(&q, false)
+	testing.expect(t, !bridge_hint_ticket(&q, req.serial) && len(q.entries) == 0)
+}
+
+@(test)
+message_recall_authoritative_reply_and_non_user_rows_are_ignored :: proc(t: ^testing.T) {
+	wire :: `{"conversation":{"conversation_id":"chat_a","agent_instance_id":"inst_a"},"messages":[
+	{"direction":"agent_to_user","message_status":"complete","message_id":"msg_reply","created_at":"2026-07-22T00:00:01Z"},
+	{"direction":"agent_to_agent","message_status":"complete","message_id":"msg_peer","created_at":"2026-07-22T00:00:00Z"},
+	{"direction":"system","message_status":"complete","message_id":"msg_system","created_at":"2026-07-22T00:00:00Z"},
+	{"direction":"user_to_agent","message_status":"transcribing","message_id":"msg_pending","created_at":"2026-07-22T00:00:00Z"},
+	{"direction":"user_to_agent","message_status":"complete","message_type":"previous_context","message_id":"msg_handoff","created_at":"2026-07-22T00:00:00Z"},
+	{"direction":"user_to_agent","message_status":"complete","message_id":"msg_user","body":"sealed","created_at":"2026-07-22T00:00:00Z"}]}`
+	data := acp_event_object(wire)
+	req := Recall_Hint_Request{instance="inst_a", conversation="chat_a", message="msg_user"}
+	row, replied := bridge_hint_find_message(data, req)
+	testing.expect(t, row == nil && replied == .Replied)
+	for id in ([?]string{"msg_peer","msg_system","msg_pending","msg_handoff"}) {
+		req.message = id
+		row, reason := bridge_hint_find_message(data, req)
+		testing.expect(t, row == nil && reason == .Missing_Message)
+	}
+	rows := data["messages"].(json.Array)
+	ordered_remove(&rows, 0)
+	data["messages"] = rows
+	req.message = "msg_user"
+	after, found := bridge_hint_find_message(data, req)
+	testing.expect(t, found == .Sent && acp_event_string(after, "body") == "sealed")
+}
+
+@(test)
+message_recall_shared_index_allows_another_reader_and_deadline_is_local :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	if !testing.expect(t, prompt_test_add(&state, {
+		{kind="topic-section",id="ktop_18ee000000000001",part=1,owner_user_id="owner",title="Hematite recovery"},
+	})) { return }
+	Run :: struct {
+		state: ^Task_Chain_Search_State,
+		found: int,
+	}
+	job := Run{state=&state}
+	sync.rw_mutex_shared_lock(&state.mutex)
+	worker := thread.create_and_start_with_poly_data(&job, proc(job: ^Run) {
+		trace: Recall_Delivery_Trace
+		hits := recall_message_query(job.state, "owner", "Hematite recovery", "", "", {conversation_id="chat_a"},
+			0, time.tick_add(time.tick_now(), time.Second), &trace)
+		job.found = len(hits)
+		task_chain_search_hits_destroy(hits)
+	})
+	thread.join(worker)
+	thread.destroy(worker)
+	sync.rw_mutex_shared_unlock(&state.mutex)
+	testing.expect_value(t, job.found, 1)
 	trace: Recall_Delivery_Trace
-	block := bridge_message_recall(&state, true, "owner", "tungsten", "", "", {conversation_id="chat_ready"},
-		time.tick_add(time.tick_now(), RECALL_MESSAGE_BUDGET), trace=&trace, pause=release)
-	testing.expect(t, state.ready && trace.attached == 1 && strings.contains(block, "ktop_busy:section:1"))
+	mock_embed :: proc(_: ^Task_Chain_Search_State, _: string, _: []f32, _: time.Tick) -> Recall_Query_Vector {
+		panic("expired query must not invoke embedding")
+	}
+	hits := recall_message_query(&state, "owner", "Hematite recovery", "", "", {conversation_id="chat_a"}, 0, time.tick_now(), &trace, mock_embed)
+	defer task_chain_search_hits_destroy(hits)
+	testing.expect(t, len(hits) == 0 && trace.status == .Deadline)
+}
+
+@(test)
+message_recall_enqueue_does_not_wait_for_busy_worker :: proc(t: ^testing.T) {
+	q := Recall_Hint_Queue{accepting=true, entries=make([dynamic]Recall_Hint_Entry, 0, RECALL_HINT_CAPACITY, runtime.default_allocator())}
+	defer delete(q.entries)
+	defer bridge_hint_wipe(&q, false)
+	req := Recall_Hint_Request{instance="inst_a",conversation="chat_a",message="msg_a",queued=time.tick_now()}
+	// This lock would deadlock a synchronous admission, just as a worker
+	// waiting on recall would stall input delivery if it were inline.
+	sync.mutex_lock(&q.mu)
+	result, accepted := bridge_hint_offer(&q, req)
+	sync.mutex_unlock(&q.mu)
+	testing.expect(t, !accepted && result == .Not_Ready)
+}
+
+@(test)
+message_recall_ingress_overhead_probe :: proc(t: ^testing.T) {
+	q := Recall_Hint_Queue{accepting=true, entries=make([dynamic]Recall_Hint_Entry, 0, RECALL_HINT_CAPACITY, runtime.default_allocator())}
+	defer delete(q.entries)
+	defer bridge_hint_wipe(&q, false)
+	base, admitted: [2000]time.Duration
+	for i in 0..<len(base) {
+		start := time.tick_now()
+		req := Recall_Hint_Request{instance="inst_a",conversation="chat_a",message="msg_18ee000000000000",queued=start}
+		base[i] = time.tick_since(start)
+		_, accepted := bridge_hint_offer(&q, req)
+		admitted[i] = time.tick_since(start)
+		if !testing.expect(t, accepted) do return
+		bridge_hint_delete(q.entries[0].req)
+		clear(&q.entries)
+	}
+	slice.sort(base[:])
+	slice.sort(admitted[:])
+	log.infof("Hint admission microprobe ns, baseline p50=%d p95=%d, enabled p50=%d p95=%d",
+		i64(base[1000]), i64(base[1900]), i64(admitted[1000]), i64(admitted[1900]))
 }
