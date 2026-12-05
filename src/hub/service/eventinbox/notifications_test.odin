@@ -127,7 +127,7 @@ notification_scenario :: proc(t: ^testing.T) {
 	for i in 0 ..< 20 do inbox_test_publish(t, conn, "ev.alice.chain.chain_1.task.task_1.review_verdict", fmt.tprintf("burst_%d", i), "task.review_verdict", "", 0, "", false)
 	now := time.tick_now()
 	testing.expect(t, notify_pending_full(&runtime, rows, now))
-	testing.expect(t, recorder.nudges == 0, "busy agents are left alone")
+	testing.expect_value(t, recorder.nudges, 1)
 	testing.expect(
 		t,
 		sqlite.exec(&db, "UPDATE agent_instances SET activity_status='idle' WHERE agent_instance_id='inst_coord';"),
@@ -291,8 +291,8 @@ notification_scenario :: proc(t: ^testing.T) {
 	obj["data"] = data
 	defer delete(obj["data"].(json.Object))
 	defer delete(obj)
-	testing.expect(t, notice_wake_worthy(obj, true))
-	testing.expect(t, !notice_wake_worthy(obj, false), "chain completion wakes only bots")
+	testing.expect(t, notice_wake_worthy(rows[0], obj, true))
+	testing.expect(t, !notice_wake_worthy(rows[0], obj, false), "chain completion wakes only bots")
 }
 
 // Fence scenarios explicitly request a reconciliation after direct external
@@ -304,6 +304,6 @@ notify_pending_full :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now:
 
 notice_test_process :: proc(_: rawptr, _: string, target: domain.Event_Notice_Target) -> Notice_Process {
     if target.runtime_status == "stopped" do return .Exited
-    if target.runtime_status == "running" || target.runtime_status == "idle" do return .Ready
+    if target.runtime_status == "running" || target.runtime_status == "idle" do return .Running
     return .Unknown
 }

@@ -11,7 +11,7 @@ import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import nats "odin_test:lib/nats"
 
-Notice_Process :: enum {Unknown, Ready, Exited}
+Notice_Process :: enum {Unknown, Running, Exited}
 
 Service :: struct {
 	factory:     ^iface.Unit_Of_Work_Factory,

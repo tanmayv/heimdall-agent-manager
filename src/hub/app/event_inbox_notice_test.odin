@@ -6,6 +6,7 @@ import "core:mem"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import eventinbox "odin_test:hub/service/eventinbox"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import project "odin_test:hub/service/project"
@@ -43,6 +44,7 @@ event_notice_wire_get :: proc(ctx: rawptr, id: string) -> (domain.Agent_Instance
 event_notice_fixture_process :: proc(inst: domain.Agent_Instance) -> agent.Agent_Liveness {
 	switch inst.runtime_status {
 	case "running": return {state = .Alive, reason = .pty_child_alive, pid = 42, ready = true}
+	case "running_unready": return {state = .Alive, reason = .pty_child_alive, pid = 42}
 	case "stopped": return {state = .Exited, reason = .missing_from_pty_roster}
 	case: return {reason = .probe_timed_out}
 	}
@@ -67,7 +69,7 @@ event_notice_wire_send :: proc(ctx: rawptr, command: project.Runtime_Command) ->
 	return true, {}
 }
 @(test)
-test_event_inbox_notice_uses_existing_command_and_rechecks_idle :: proc(t: ^testing.T) {
+test_event_inbox_notice_dispatches_to_running_idle_busy_and_unready :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
@@ -94,8 +96,13 @@ test_event_inbox_notice_uses_existing_command_and_rechecks_idle :: proc(t: ^test
 	testing.expect(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
 	testing.expect_value(t, f.sent, 1)
 	f.activity = "busy"
+	testing.expect(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
+	f.runtime = "running_unready"
+	testing.expect_value(t, event_inbox_notice_process(&graph, "alice", target), eventinbox.Notice_Process.Running)
+	testing.expect(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
+	f.runtime = "unknown"
 	testing.expect(t, !event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
-	f.activity = "idle"
+	f.runtime = "running"
 	f.stopped_by = "user"
 	testing.expect(t, !event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
 	f.stopped_by = ""
@@ -107,7 +114,7 @@ test_event_inbox_notice_uses_existing_command_and_rechecks_idle :: proc(t: ^test
 		!event_inbox_notice(&graph, "alice", "inst_coord", target, 20, true),
 		"never restart a live instance",
 	)
-	testing.expect_value(t, f.sent, 1)
+	testing.expect_value(t, f.sent, 3)
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
 

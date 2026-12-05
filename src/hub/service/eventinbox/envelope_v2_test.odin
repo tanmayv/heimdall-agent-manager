@@ -7,7 +7,8 @@ import "core:testing"
 Inbox_Test_Envelope :: struct {
 	event_id, type, owner_user_id: string,
 	entity: struct {kind, id: string},
-	data: struct {chain_id, state: string},
+	data: struct {chain_id, state, verdict: string},
+	actor: string,
 	topic_key: string,
 	topic_generation: i64,
 }
@@ -15,7 +16,7 @@ inbox_v2 :: proc(id, typ, owner, chain, task: string, topic := "", generation: i
 	is_task := strings.has_prefix(typ, "task.")
 	return {event_id=id, type=typ, owner_user_id=owner,
 		entity={"task" if is_task else "chain", task if is_task else chain},
-		data={chain if is_task else "", state}, topic_key=topic, topic_generation=generation}
+		data={chain if is_task else "", state, ""}, topic_key=topic, topic_generation=generation}
 }
 @(test)
 test_v2_catalog_parent_decoder :: proc(t: ^testing.T) {

@@ -1668,7 +1668,7 @@ event_inbox_notice_process :: proc(ctx: rawptr, owner: string, target: domain.Ev
 	if !found || string(inst.owner_user_id) != owner || inst.stopped_by != "" do return .Unknown
 	fact := agent_service.agent_liveness(&graph.agents, inst)
 	if fact.state == .Exited || fact.reason == .never_started do return .Exited
-	if fact.state == .Alive && fact.ready do return .Ready
+	if fact.state == .Alive do return .Running
 	return .Unknown
 }
 
@@ -1704,7 +1704,8 @@ event_inbox_notice :: proc(
 		defer domain.agent_instance_destroy(&started_row)
 		return started
 	}
-	if fact.state != .Alive || !fact.ready || inst.activity_status != "idle" do return false
+	if fact.state != .Alive do return false
+	// Admit the line to the existing Bridge notice path even during a turn.
 	id := platform.generate_id(&graph.ids, "cmd_events_")
 	if id == "" do return false
 	// ID generator returns temporary allocator storage.
