@@ -125,7 +125,9 @@ recall_completion_files :: proc(refs: []contracts.Recall_Completion_Commit, git 
 			args = {"diff","--name-only","--no-ext-diff","--no-textconv","-z",ref.base,ref.head,"--"}
 		}
 		names, rc := wd_git_call(git,ref.directory,args, 2*time.Second)
-		defer recall_feed_destroy_plain(names)
+		// The runner's output lives on context.temp_allocator (bridge_app_exec);
+		// wipe it but never free it here.
+		defer if len(names) > 0 do crypto.zero_explicit(raw_data(names), len(names))
 		if rc != 0 || !strings.has_suffix(names,"\x00") do continue
 		for name in strings.split(names,"\x00",context.temp_allocator) {
 			if name == "" || seen[name] || strings.contains(name,"vault:") || len(name) > 400 do continue

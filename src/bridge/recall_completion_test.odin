@@ -86,7 +86,8 @@ recall_completion_round_trip_compacts_and_restores :: proc(t: ^testing.T) {
 	if !testing.expect(t,len(source.commits)==1 && source.commits[0].directory=="/fixture/repo") do return
 	fake_git :: proc(_: rawptr, args: []string, _: time.Duration, _: string) -> (string,int) {
 		if len(args)>5 && args[2]=="/fixture/repo" && args[3]=="diff-tree" && args[len(args)-2]=="0123456789012345678901234567890123456789" {
-			return strings.clone("src/checkpoint.odin\x00"),0
+			// Match production: bridge_app_exec returns temp-allocated output.
+			return strings.clone("src/checkpoint.odin\x00", context.temp_allocator),0
 		}
 		return "",1
 	}
