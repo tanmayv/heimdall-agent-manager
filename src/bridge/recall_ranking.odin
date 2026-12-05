@@ -138,7 +138,8 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 }
 
 recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
-	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness) -> ([]Task_Chain_Search_Hit, bool) {
+	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness,
+	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil) -> ([]Task_Chain_Search_Hit, bool) {
 	arm_filter := filter
 	arm_filter.offset = 0
 	exact, exact_ok := recall_index_arm(index, query, arm_filter, RECALL_ARM_DEPTH, .Exact)
@@ -155,6 +156,17 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 	}
 	defer task_chain_search_hits_destroy(semantic)
 	ranked := recall_rank(exact, lexical, semantic, now, scope)
+	if min_score != 0 || excluded_ids != nil {
+		// Select before paging so prior hints don't consume the small message-time
+		// window. Rank tiers can precede score, so a low score does not end the scan.
+		n := 0
+		for r in ranked {
+			if r.score <= min_score || r.row.hit.id in excluded_ids do continue
+			ranked[n] = r
+			n += 1
+		}
+		ranked = ranked[:n]
+	}
 	lo := clamp(filter.offset, 0, len(ranked))
 	out := make([]Task_Chain_Search_Hit, min(limit, len(ranked)-lo), runtime.default_allocator())
 	for &dst, i in out {
