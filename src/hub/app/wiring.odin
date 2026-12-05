@@ -192,6 +192,7 @@ App_Graph :: struct {
 	cards: card_service.Card_Service,
 	// Shared retention worker (one policy per data type); started by run().
 	retention: retention_service.Worker,
+	telemetry_last_prune_ms: i64,
 	shell_session_repo: iface.Shell_Session_Repository,
 	experiment_repo: iface.Experiment_Repository,
 	agent_write_repo: iface.Agent_Write_Repository,
@@ -719,6 +720,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		authorize_integration_link = taskv2.authorize_work_integration_link}
 	graph.bridge_handlers = http.Bridge_Handlers{
 		work_delivery = &graph.work_delivery,
+		telemetry = sqlite.telemetry_create_store(&graph.db),
 		frame_budget = graph.budgets.bridge_frames,
 		tunnel_budget = graph.budgets.tunnel_bytes,
 		uow_factory = &graph.uow_factory,
@@ -1131,6 +1133,11 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/me/conversation-launch", rawptr(&graph.user_handlers), http.get_conversation_launch_preferences_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/me/home-layout", rawptr(&graph.user_handlers), http.home_layout_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/me/home-layout", rawptr(&graph.user_handlers), http.home_layout_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/me/telemetry-default", rawptr(&graph.bridge_handlers), http.bridge_telemetry_default_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/me/telemetry-default", rawptr(&graph.bridge_handlers), http.bridge_telemetry_default_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/me/widgets/activity", rawptr(&graph.bridge_handlers), http.telemetry_activity_widget_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/me/widgets/uptime", rawptr(&graph.bridge_handlers), http.telemetry_uptime_widget_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/me/widgets/recall", rawptr(&graph.bridge_handlers), http.telemetry_recall_widget_handler)
 	http.router_add(&graph.router, "PATCH", "/api/v1/me/conversation-launch", rawptr(&graph.user_handlers), http.patch_conversation_launch_preferences_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/agents/*/favorite", rawptr(&graph.user_handlers), http.set_agent_favorite_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agents", rawptr(&graph.agent_handlers), http.list_agents_handler)

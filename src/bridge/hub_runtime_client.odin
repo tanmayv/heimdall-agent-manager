@@ -655,8 +655,14 @@ bridge_hub_set_heartbeat_interval :: proc(seconds: int) {
 // bridge_hub_apply_ready_settings applies the session-tuning members of bridge_ready.
 // Every one is optional: an older hub omits them and the bridge keeps the default.
 bridge_hub_apply_ready_settings :: proc(text: string) {
-	// Absent -> keep the default (on).
-	bridge_heartbeat_stats_set_enabled(extract_json_bool(text, "heartbeat_stats", true))
+	// Older Hubs' heartbeat_stats=true also meant inherited default-on.
+	// Only the new capability makes this field an unambiguous opt-in.
+	telemetry_window := extract_json_bool(text, contracts.BRIDGE_TELEMETRY_FRAME, false)
+	sync.atomic_store(&bridge_hub_telemetry_window_v1, telemetry_window)
+	was_enabled := bridge_heartbeat_stats_enabled()
+	enabled := telemetry_window && extract_json_bool(text, "heartbeat_stats", false)
+	bridge_heartbeat_stats_set_enabled(enabled)
+	if was_enabled && !enabled do _ = bridge_telemetry_stop()
 	// Absent -> the 45s default.
 	bridge_hub_set_heartbeat_interval(extract_json_int(text, "heartbeat_interval_seconds", 0))
 	// Absent on older hubs, which neither bound the session by its credential nor
@@ -699,6 +705,7 @@ bridge_hub_diagnostics_frame_v1: bool
 BRIDGE_DIAGNOSTICS_SENDER_AVAILABLE :: true
 
 bridge_hub_reset_heartbeat_negotiation :: proc() {
+	sync.atomic_store(&bridge_hub_telemetry_window_v1, false)
 	sync.atomic_store(&bridge_hub_heartbeat_metadata_omission, false)
 	sync.atomic_store(&bridge_hub_diagnostics_frame_v1, false)
 	sync.atomic_store(&bridge_hub_features_update_supported, false)
@@ -720,7 +727,7 @@ Bridge_Heartbeat_Shape :: struct {
 bridge_hub_heartbeat_shape :: proc() -> Bridge_Heartbeat_Shape {
 	return Bridge_Heartbeat_Shape{
 		omit_metadata    = sync.atomic_load(&bridge_hub_heartbeat_metadata_omission),
-		omit_diagnostics = bridge_diagnostics_negotiated(),
+		omit_diagnostics = !bridge_heartbeat_stats_enabled() || bridge_diagnostics_negotiated(),
 	}
 }
 
@@ -913,6 +920,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 			if !bridge_hub_is_enroll_only_runtime() do bridge_local_status_write(true)
 		}
 		bridge_diagnostics_tick(conn, &diagnostics_cadence, now, sync.atomic_load(&bridge_hub_heartbeat_interval_ns))
+		bridge_telemetry_tick(conn, now)
 		// REQ-ACP-1: re-probe piped-spawn support off-thread when the daemon changed or
 		// a retry is due; bridge_acp_features_drain (above) re-advertises a change.
 		bridge_acp_runtime_probe_tick(now)
@@ -1263,14 +1271,9 @@ bridge_hub_cmd_set_telemetry :: proc(conn: ^ws.Connection, text: string) {
 		enabled_str := extract_json_string(text, "enabled", "")
 		defer delete(enabled_str)
 		enabled := enabled_str == "true" || bridge_local_extract_json_bool(text, "enabled", false)
-		// Two switches ride this command. `enabled` is the local Telegraf
-		// exporter (true only for telemetry_enabled=enabled). `heartbeat_stats`
-		// governs the heartbeat resource stats AND bridge_log shipping and is
-		// true unless the owner chose "disabled" — the same rule as
-		// bridge_ready.heartbeat_stats, so "inherit" means stats ON / Telegraf
-		// OFF at PATCH time exactly as it does at hello time. An old hub sends
-		// only `enabled`; then it is the switch for both (legacy semantics).
-		bridge_heartbeat_stats_set_enabled(extract_json_bool(text, "heartbeat_stats", enabled))
+		// On older Hubs only enabled=true denotes an explicit opt-in. Never
+		// grant permission based on their inherited heartbeat_stats flag.
+		bridge_heartbeat_stats_set_enabled(enabled)
 		if enabled {
 			if !bridge_telemetry_status() {
 				_ = bridge_telemetry_start()
@@ -4150,17 +4153,14 @@ bridge_hub_heartbeat_json :: proc() -> string {
 bridge_hub_heartbeat_json_shaped :: proc(shape: Bridge_Heartbeat_Shape, roster: []Pty_Host_Agent_Info = nil) -> string {
 	frame: Bridge_Heartbeat_Frame
 	if !shape.omit_metadata do frame.features = bridge_runtime_features_json()
-	// Diagnostics are collected only when sent, and BEFORE bridge_runtime_mutex is
-	// taken: stats fork `ps` and read /proc, none of which belongs inside that lock.
+	// Resource samples never ride the heartbeat or run on the socket loop.
 	if !shape.omit_diagnostics {
-		frame.stats = bridge_heartbeat_stats_json()
 		frame.command_dispatch = bridge_command_dispatch_metrics_json()
 		frame.dependency_breakers = bridge_dependency_breaker_metrics_json()
 		frame.operation_recovery = bridge_recovery_status_json()
 		frame.http_retries = bridge_http_retry_metrics_json()
 	}
 	defer if !shape.omit_diagnostics {
-		delete(frame.stats)
 		delete(frame.command_dispatch)
 		delete(frame.dependency_breakers)
 		delete(frame.operation_recovery)
@@ -4223,7 +4223,6 @@ Bridge_Heartbeat_Frame :: struct {
 	dependency_breakers: string,
 	http_retries:        string,
 	operation_recovery:  string,
-	stats:               string, // "" when resource stats are off: member omitted
 	instances:           []Bridge_Heartbeat_Instance,
 	adopted_active_ids:  []string, // positive liveness only, no readiness/sequence inferred
 }
@@ -4233,7 +4232,7 @@ Bridge_Heartbeat_Frame :: struct {
 // to hello's negotiated version), vault_status, the task_chain_search tuple,
 // active_instance_ids and instances, both arrays even when empty. shape.omit_metadata
 // drops only capabilities/features; shape.omit_diagnostics drops only
-// command_dispatch, dependency_breakers, http_retries, operation_recovery and stats.
+// command_dispatch, dependency_breakers, http_retries and operation_recovery.
 //
 // active_instance_ids lists the instances with an active runtime status; instances[]
 // holds compatibility observations at connection setup only. An empty list is
@@ -4261,10 +4260,6 @@ bridge_heartbeat_frame_json :: proc(frame: Bridge_Heartbeat_Frame, shape: Bridge
 		strings.write_string(&b, frame.http_retries)
 		strings.write_string(&b, `,"operation_recovery":`)
 		strings.write_string(&b, frame.operation_recovery)
-		if frame.stats != "" {
-			strings.write_string(&b, `,"stats":`)
-			strings.write_string(&b, frame.stats)
-		}
 	}
 	strings.write_string(&b, `,"active_instance_ids":[`)
 	first_active := true

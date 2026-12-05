@@ -217,6 +217,10 @@ bridge_absence_marker :: proc(service: ^Bridge_Service, bridge_id: string) -> (l
 	return strings.clone(bridge.last_seen_at), true
 }
 
+telemetry_effective :: proc(setting: string, account_default: bool) -> bool {
+	return setting == "enabled" || ((setting == "" || setting == "inherit") && account_default)
+}
+
 patch_bridge :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, bridge_id: string, label: string, has_label: bool, telemetry_enabled: string, has_telemetry: bool) -> (domain.Bridge, bool, domain.Domain_Error) {
 	bridge, ok, err := get_bridge(service, auth, bridge_id)
 	if !ok do return domain.Bridge{}, false, err

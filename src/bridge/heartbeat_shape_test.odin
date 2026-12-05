@@ -39,8 +39,6 @@ GOLDEN_BREAKERS :: `{"open":0,"opened":0}`
 GOLDEN_RETRIES :: `{"retry":0,"recovered":0,"gave_up":0,"deferred":0}`
 @(private = "file")
 GOLDEN_RECOVERY :: `{"rows":[]}`
-@(private = "file")
-GOLDEN_STATS :: `{"rss":1}`
 
 @(private = "file")
 golden_frame :: proc(vault: string, ready, stale: bool, revision: i64, instances: []Bridge_Heartbeat_Instance) -> Bridge_Heartbeat_Frame {
@@ -48,7 +46,7 @@ golden_frame :: proc(vault: string, ready, stale: bool, revision: i64, instances
 		vault_status = vault, search_ready = ready, search_stale = stale, search_revision = revision,
 		features = GOLDEN_FEATURES,
 		command_dispatch = GOLDEN_DISPATCH, dependency_breakers = GOLDEN_BREAKERS,
-		http_retries = GOLDEN_RETRIES, operation_recovery = GOLDEN_RECOVERY, stats = GOLDEN_STATS,
+		http_retries = GOLDEN_RETRIES, operation_recovery = GOLDEN_RECOVERY,
 		instances = instances,
 	}
 }
@@ -106,7 +104,7 @@ test_heartbeat_golden_each_flag_is_independent :: proc(t: ^testing.T) {
 	frame := golden_frame("unlocked", true, false, 9, instances)
 	HEAD :: `{"type":"bridge_heartbeat","protocol_version":1,"vault_status":"unlocked","task_chain_search_ready":true,"task_chain_search_stale":false,"task_chain_search_revision":9`
 	METADATA :: `,"capabilities":[],"features":` + GOLDEN_FEATURES
-	DIAGNOSTICS :: `,"command_dispatch":` + GOLDEN_DISPATCH + `,"dependency_breakers":` + GOLDEN_BREAKERS + `,"http_retries":` + GOLDEN_RETRIES + `,"operation_recovery":` + GOLDEN_RECOVERY + `,"stats":` + GOLDEN_STATS
+	DIAGNOSTICS :: `,"command_dispatch":` + GOLDEN_DISPATCH + `,"dependency_breakers":` + GOLDEN_BREAKERS + `,"http_retries":` + GOLDEN_RETRIES + `,"operation_recovery":` + GOLDEN_RECOVERY
 	TAIL :: `,"active_instance_ids":["inst_a"],"instances":[{"agent_instance_id":"inst_a","launch_epoch":"ep_a","state_seq":7,"runtime_status":"running","activity_status":"busy"}]}`
 
 	// No flags: the legacy frame, complete feature list and every diagnostic member.
@@ -117,10 +115,6 @@ test_heartbeat_golden_each_flag_is_independent :: proc(t: ^testing.T) {
 	expect_golden(t, frame, SHAPE_DIAGNOSTICS, HEAD + METADATA + TAIL)
 	// Both: the eight-member core.
 	expect_golden(t, frame, SHAPE_CORE, HEAD + TAIL)
-
-	// Resource stats switched off: legacy frame simply lacks the optional member.
-	frame.stats = ""
-	expect_golden(t, frame, SHAPE_LEGACY, HEAD + METADATA + `,"command_dispatch":` + GOLDEN_DISPATCH + `,"dependency_breakers":` + GOLDEN_BREAKERS + `,"http_retries":` + GOLDEN_RETRIES + `,"operation_recovery":` + GOLDEN_RECOVERY + TAIL)
 
 	// The core has exactly eight top-level members.
 	core := bridge_heartbeat_frame_json(frame, SHAPE_CORE)
@@ -203,15 +197,15 @@ test_heartbeat_live_shape_follows_each_connection_ready :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&keystore_test_mutex)
 	defer bridge_hub_reset_heartbeat_negotiation()
 	defer bridge_hub_set_heartbeat_interval(0)
-	defer bridge_heartbeat_stats_set_enabled(true)
+	defer bridge_heartbeat_stats_set_enabled(false)
 	defer sync.atomic_store(&bridge_hub_credential_reauth_supported, false)
 
 	shared := bridge_runtime_features_json()
 	check :: proc(t: ^testing.T, ready: string, metadata: bool, shared: string, loc := #caller_location) {
 		bridge_hub_reset_heartbeat_negotiation()
 		bridge_hub_apply_ready_settings(ready)
-		// Stats off after ready, which would otherwise re-enable them.
-		bridge_heartbeat_stats_set_enabled(false)
+		// Exercise compatibility shaping for an explicitly opted-in bridge.
+		bridge_heartbeat_stats_set_enabled(true)
 		hb := bridge_hub_heartbeat_json()
 		defer delete(hb)
 		obj := shape_test_parse(t, hb, loc)
@@ -243,7 +237,7 @@ test_heartbeat_live_shape_follows_each_connection_ready :: proc(t: ^testing.T) {
 	// before (or without) its own bridge_ready.
 	bridge_hub_apply_ready_settings(`{"type":"bridge_ready","payload":{"heartbeat_metadata_omission":true,"diagnostics_frame_v1":true}}`)
 	bridge_hub_reset_heartbeat_negotiation()
-	testing.expect_value(t, bridge_hub_heartbeat_shape(), SHAPE_LEGACY)
+	testing.expect_value(t, bridge_hub_heartbeat_shape(), SHAPE_DIAGNOSTICS)
 }
 
 @(test)

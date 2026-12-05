@@ -52,47 +52,21 @@ export const settingsApi = heimdallApi.injectEndpoints({
       ],
     }),
     fetchTelemetryDefaultEnabled: build.query<{ enabled: boolean }, void>({
-      queryFn: async (_arg, api) => {
+      queryFn: async () => {
         try {
-          const state = api.getState() as any;
-          const session = state?.chat?.session;
-          if (session?.clientToken && session?.daemonUrl) {
-            try {
-              const data = await daemonApi.fetchPreferences(auth(session));
-              const match = (data?.preferences || []).find((p: any) => (p?.key || p?.id) === TELEMETRY_DEFAULT_ENABLED_PREFERENCE_KEY);
-              if (match) {
-                return { data: { enabled: String(match.value).toLowerCase() === 'true' || match.value === true } };
-              }
-            } catch {}
-          }
-          if (typeof window !== 'undefined') {
-            const stored = window.localStorage.getItem(`heimdall:preference:${TELEMETRY_DEFAULT_ENABLED_PREFERENCE_KEY}`);
-            if (stored !== null) {
-              return { data: { enabled: stored === 'true' } };
-            }
-          }
-          return { data: { enabled: true } };
+          const data = await cookieJsonFetch('/me/telemetry-default');
+          return { data: { enabled: data?.enabled === true } };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
       },
       providesTags: [{ type: 'Preferences' as const, id: TELEMETRY_DEFAULT_ENABLED_PREFERENCE_KEY }],
     }),
-    saveTelemetryDefaultEnabled: build.mutation<{ enabled: boolean }, { enabled: boolean }>({
-      queryFn: async ({ enabled }, api) => {
+    saveTelemetryDefaultEnabled: build.mutation<{ enabled: boolean }, { enabled: boolean; confirmDelete?: boolean }>({
+      queryFn: async ({ enabled, confirmDelete }) => {
         try {
-          const strVal = enabled ? 'true' : 'false';
-          const state = api.getState() as any;
-          const session = state?.chat?.session;
-          if (session?.clientToken && session?.daemonUrl) {
-            try {
-              await daemonApi.savePreference({ ...auth(session), key: TELEMETRY_DEFAULT_ENABLED_PREFERENCE_KEY, value: strVal, interrupt: false });
-            } catch {}
-          }
-          if (typeof window !== 'undefined') {
-            window.localStorage.setItem(`heimdall:preference:${TELEMETRY_DEFAULT_ENABLED_PREFERENCE_KEY}`, strVal);
-          }
-          return { data: { enabled } };
+          const data = await cookieMutation('/me/telemetry-default', 'PUT', { enabled, confirm_delete: confirmDelete === true });
+          return { data: { enabled: data?.enabled === true } };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
