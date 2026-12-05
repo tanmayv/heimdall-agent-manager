@@ -245,6 +245,7 @@ bridge_inbox_remove :: proc(inbox: ^Bridge_Inbox, id: string, remember := true) 
     if i < 0 do return false
     // id may be the entry's own string: record it before freeing the entry.
     if remember do bridge_inbox_remember(inbox, id)
+    if inbox.queue[i].kind == RECALL_HINT_NOTICE do bridge_hint_notice_resolved(inbox.instance,id,false)
     bridge_inbox_input_delete(inbox.queue[i]); ordered_remove(&inbox.queue, i)
     return true
 }
@@ -265,6 +266,7 @@ bridge_inbox_typed_entry :: proc(input: Bridge_Inbox_Input) -> Bridge_Inbox_Type
 // stays as exactly one fresh notice.
 bridge_inbox_commit_typed :: proc(inbox: ^Bridge_Inbox, typed: []Bridge_Inbox_Typed, from: i64) {
     for t in typed {
+        if t.kind == RECALL_HINT_NOTICE do bridge_hint_notice_resolved(inbox.instance,t.id,true)
         if bridge_inbox_remove(inbox, t.id) || t.key == "" do continue
         for input in inbox.queue {
             if input.key != t.key || input.kind != t.kind || input.seq <= from do continue

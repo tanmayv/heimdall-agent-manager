@@ -192,6 +192,7 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     strings.write_string(&b, primary.text)
     has_notices := false
     digest_bytes := len(primary.text)
+    hints := make([dynamic]string,context.temp_allocator)
     for i := 0; i < len(r.inbox.queue); {
         input := r.inbox.queue[i]
         if input.lane == .Steer || bridge_inbox_relevance(r.instance, input, now) != .Deliver { i += 1; continue }
@@ -200,19 +201,20 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
             // never fail restoration, evict text, or create N autonomous turns.
             r.inbox.queue[i].lane = .Digest; i += 1; continue
         }
-        text := input.text
-        if input.kind == RECALL_HINT_NOTICE {
-            text = bridge_decrypt_embedded_vault_tokens(input.text)
-            defer { crypto.zero_explicit(raw_data(text),len(text)); delete(text) }
-            if text=="" || !prompt_recall_plain(text) || !bridge_hint_notice_current(r.instance,input.id) {
-                bridge_inbox_remove(r.inbox,input.id)
-                pruned = true
-                continue
-            }
+        is_hint := input.kind == RECALL_HINT_NOTICE
+        text := bridge_decrypt_embedded_vault_tokens(input.text) if is_hint else input.text
+        // Keep the opened hint alive until the prompt builder has copied
+        // it. A defer inside a narrower branch would wipe it before use.
+        defer if is_hint { crypto.zero_explicit(raw_data(text),len(text)); delete(text) }
+        if is_hint && (text=="" || !prompt_recall_plain(text) || !bridge_hint_notice_current(r.instance,input.id,dispatch=true)) {
+            bridge_inbox_remove(r.inbox,input.id)
+            pruned = true
+            continue
         }
         digest_bytes += len(text)
         if !has_notices { strings.write_string(&b, "\n\n<heimdall_notice_digest>\n"); has_notices = true }
         strings.write_string(&b, text); strings.write_string(&b, "\n")
+        if is_hint do append(&hints, strings.clone(input.id,context.temp_allocator))
         bridge_inbox_remember(r.inbox, input.id)
         acp_inbox_dispatched(r, input.id)
         ordered_remove(&r.inbox.queue, i); bridge_inbox_input_delete(input)
@@ -220,7 +222,12 @@ acp_runtime_drain :: proc(r: ^ACP_Runtime) {
     if steer < 0 && !has_notices { acp_inbox_commit_pruned(r, pruned); return }
     if has_notices do strings.write_string(&b, "</heimdall_notice_digest>")
     bridge_inbox_window_reset(r.inbox)
+    r.hint_dispatch_pending = hints[:]
     acp_runtime_prompt(r, {id = primary.id, text = strings.to_string(b), voice_input_id = primary.voice_input_id})
+    // A successful provider request resolves and clears this list. Anything
+    // left never reached the outbound dispatcher and must be rediscoverable.
+    for id in r.hint_dispatch_pending do bridge_hint_notice_resolved(r.instance,id,false)
+    r.hint_dispatch_pending = nil
 }
 
 // Stale notices were dropped without a prompt: commit their removal.

@@ -322,10 +322,25 @@ bridge_inbox_drain_shared :: proc(instance: string, now: i64) {
     }
     if len(batch) > 0 { slot.busy = true; slot.typing_from = slot.inbox.next_seq }
     sync.mutex_unlock(&bridge_inbox_mu)
+    // Test the hint ticket again immediately before typing. Keep its
+    // reservation alive across the potentially slower PTY delivery itself.
+    selected := 0
+    for entry,i in batch {
+        if entry.kind == RECALL_HINT_NOTICE && !bridge_hint_notice_current(instance, entry.id, dispatch=true) {
+            append(&dropped,entry.id)
+            continue
+        }
+        batch[selected], texts[selected] = entry, texts[i]
+        selected += 1
+    }
+    resize(&batch, selected); resize(&texts, selected)
     delivered := false
     if len(batch) > 0 {
         text := bridge_task_notice_join(texts[:]); defer delete(text)
         delivered = target.deliver(instance, text)
+        if !delivered {
+            for entry in batch do if entry.kind == RECALL_HINT_NOTICE do bridge_hint_notice_retry(instance,entry.id)
+        }
     }
     sync.mutex_lock(&bridge_inbox_mu); defer sync.mutex_unlock(&bridge_inbox_mu)
     slot = bridge_inbox_slots[instance]

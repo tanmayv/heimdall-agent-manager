@@ -118,7 +118,7 @@ recall_message_query :: proc(state: ^Task_Chain_Search_State, owner, input, omit
 }
 
 recall_message_render :: proc(state: ^Task_Chain_Search_State, conversation: string, hits: []Task_Chain_Search_Hit,
-	shown: ^[RECALL_MESSAGE_ITEMS]Task_Chain_Search_Hit, count: ^int) -> string {
+	shown: ^[RECALL_MESSAGE_ITEMS]Task_Chain_Search_Hit, count: ^int, pending: []string = nil) -> string {
 	// Narrow lock. No model, SQLite, transport, or scope lookup runs under it.
 	skip: [RECALL_MESSAGE_CANDIDATES]bool
 	sync.mutex_lock(&state.message_recall_seen_mu)
@@ -131,6 +131,9 @@ recall_message_render :: proc(state: ^Task_Chain_Search_State, conversation: str
 	for hit, i in hits[:min(len(hits),len(skip))] {
 		if count^ >= len(shown^) do break
 		if skip[i] do continue
+		reserved := false
+		for id in pending do if hit.id == id do reserved = true
+		if reserved do continue
 		title := bridge_taskv2_utf8_head(recall_context_line(hit.title), 120)
 		excerpt_text := hit.description_snippet
 		if hit.kind == "message" do excerpt_text = recall_delivery_message_text(excerpt_text)

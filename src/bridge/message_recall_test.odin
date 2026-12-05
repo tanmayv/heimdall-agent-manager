@@ -2,13 +2,12 @@ package main
 
 import "base:runtime"
 import "core:fmt"
-import "core:log"
-import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:time"
 import "core:thread"
+import platform "odin_test:hub/platform"
 import "core:encoding/json"
 
 test_message_recall :: proc(s: ^Task_Chain_Search_State, owner, query, omit_id, before_at: string, audience: Recall_Audience,
@@ -156,16 +155,17 @@ message_recall_reply_and_vault_lock_cancel_volatile_delivery :: proc(t: ^testing
 	defer delete(q.entries)
 	defer bridge_hint_wipe(&q, false)
 	tick := time.tick_now()
-	_, accepted := bridge_hint_offer(&q, {"inst_a", "chat_a", "msg_a", "", tick, 0})
+	stamp := platform.format_rfc3339_utc(time.now())
+	_, accepted := bridge_hint_offer(&q, {"inst_a", "chat_a", "msg_a", stamp, tick, 0})
 	req, took := bridge_hint_take(&q, time.now(), tick)
-	testing.expect(t, accepted && took && bridge_hint_ticket(&q, req.serial, authorize=true))
+	testing.expect(t, accepted && took && bridge_hint_reserve(&q, req.serial, {{id="memory_example"}}))
 	bridge_hint_note_reply("inst_b", &q)
 	testing.expect(t, bridge_hint_ticket(&q, req.serial))
 	bridge_hint_note_reply("inst_a", &q)
 	testing.expect(t, !bridge_hint_ticket(&q, req.serial))
-	_, accepted = bridge_hint_offer(&q, {"inst_b", "chat_b", "msg_b", "", tick, 0})
+	_, accepted = bridge_hint_offer(&q, {"inst_b", "chat_b", "msg_b", stamp, tick, 0})
 	req, took = bridge_hint_take(&q, time.now(), tick)
-	testing.expect(t, accepted && took && bridge_hint_ticket(&q, req.serial, authorize=true))
+	testing.expect(t, accepted && took && bridge_hint_reserve(&q, req.serial, {{id="memory_example"}}))
 	bridge_hint_wipe(&q, false)
 	testing.expect(t, !bridge_hint_ticket(&q, req.serial) && len(q.entries) == 0)
 }
@@ -240,29 +240,7 @@ message_recall_enqueue_does_not_wait_for_busy_worker :: proc(t: ^testing.T) {
 	sync.mutex_lock(&q.mu)
 	result, accepted := bridge_hint_offer(&q, req)
 	sync.mutex_unlock(&q.mu)
-	testing.expect(t, !accepted && result == .Not_Ready)
-}
-
-@(test)
-message_recall_ingress_overhead_probe :: proc(t: ^testing.T) {
-	q := Recall_Hint_Queue{accepting=true, entries=make([dynamic]Recall_Hint_Entry, 0, RECALL_HINT_CAPACITY, runtime.default_allocator())}
-	defer delete(q.entries)
-	defer bridge_hint_wipe(&q, false)
-	base, admitted: [2000]time.Duration
-	for i in 0..<len(base) {
-		start := time.tick_now()
-		req := Recall_Hint_Request{instance="inst_a",conversation="chat_a",message="msg_18ee000000000000",queued=start}
-		base[i] = time.tick_since(start)
-		_, accepted := bridge_hint_offer(&q, req)
-		admitted[i] = time.tick_since(start)
-		if !testing.expect(t, accepted) do return
-		bridge_hint_delete(q.entries[0].req)
-		clear(&q.entries)
-	}
-	slice.sort(base[:])
-	slice.sort(admitted[:])
-	log.infof("Hint admission microprobe ns, baseline p50=%d p95=%d, enabled p50=%d p95=%d",
-		i64(base[1000]), i64(base[1900]), i64(admitted[1000]), i64(admitted[1900]))
+	testing.expect(t, !accepted && result == .Contended)
 }
 
 
@@ -278,4 +256,79 @@ message_recall_quote_json_is_not_the_users_recall_query :: proc(t: ^testing.T) {
 	testing.expect_value(t, test_message_recall(&state,"owner","Plan approved." + wrapped_tail,"","",audience), "")
 	positive := test_message_recall(&state,"owner","Zircon multiplexer handshake" + wrapped_tail,"","",audience)
 	testing.expect(t, strings.contains(positive,"ktop_18ee000000000010:section:1"))
+}
+
+@(test)
+message_recall_pty_notification_age_precedes_every_worker_fetch :: proc(t: ^testing.T) {
+	q := Recall_Hint_Queue{accepting=true, entries=make([dynamic]Recall_Hint_Entry, 0, RECALL_HINT_CAPACITY, runtime.default_allocator())}
+	defer delete(q.entries)
+	defer bridge_hint_wipe(&q,false)
+	now := time.now()
+	tick := time.tick_now()
+	for stamp, i in ([?]string{platform.format_rfc3339_utc(time.time_add(now,-40*time.Second)), "", "2026-07-22T00:00:00Z extra"}) {
+		req := Recall_Hint_Request{"inst_late","chat_late",fmt.tprintf("msg_%d",i),stamp,tick,0}
+		_, admitted := bridge_hint_offer(&q, req)
+		testing.expect(t, admitted)
+		_, picked := bridge_hint_take(&q,now,tick)
+		testing.expect(t, !picked,"re-admitting an old message cannot reset its clock")
+		never_fetch :: proc(_: Recall_Hint_Request, _: Bridge_Local_Agent_Token_Record) -> (json.Object, Recall_Hint_Result) {
+			panic("expired notice made a history fetch")
+		}
+		query_ms:time.Duration
+		trace:Recall_Delivery_Trace
+		testing.expect_value(t,bridge_hint_process(req,&query_ms,&trace,never_fetch),Recall_Hint_Result.Expired)
+	}
+}
+
+@(thread_local) hint_test_drop_counts: [Recall_Hint_Result]u64
+
+@(test)
+message_recall_admission_rejections_are_emitted_by_the_worker :: proc(t: ^testing.T) {
+	q := Recall_Hint_Queue{accepting=true, trace_rejections=true,
+		entries=make([dynamic]Recall_Hint_Entry,0,RECALL_HINT_CAPACITY,runtime.default_allocator())}
+	defer delete(q.entries)
+	defer bridge_hint_wipe(&q,false)
+	tick := time.tick_now()
+	for i in 0..<RECALL_HINT_CAPACITY {
+		_, accepted := bridge_hint_offer(&q,{"inst","chat",fmt.tprintf("msg_%d",i),"",tick,0})
+		if !testing.expect(t,accepted) do return
+	}
+	dup, _ := bridge_hint_offer(&q,{"inst","chat","msg_0","",tick,0})
+	full, _ := bridge_hint_offer(&q,{"inst","chat","msg_new","",tick,0})
+	sync.mutex_lock(&q.mu)
+	busy, _ := bridge_hint_offer(&q,{"inst","chat","msg_busy","",tick,0})
+	sync.mutex_unlock(&q.mu)
+	testing.expect(t,dup==.Duplicate && full==.Full && busy==.Contended)
+	sink :: proc(req: Recall_Hint_Request, queued, query_time: time.Duration, candidates: int, reason: Recall_Hint_Result) {
+		if req.serial > 0 && req.message == "" && queued == 0 && query_time == 0 && candidates == 0 do hint_test_drop_counts[reason] += 1
+	}
+	hint_test_drop_counts = {}
+	bridge_hint_drain_rejections(&q,sink)
+	bridge_hint_drain_rejections(&q,sink)
+	testing.expect_value(t,hint_test_drop_counts[.Duplicate],u64(1))
+	testing.expect_value(t,hint_test_drop_counts[.Full],u64(1))
+	testing.expect_value(t,hint_test_drop_counts[.Contended],u64(1))
+}
+
+@(test)
+message_recall_idle_only_check_returns_while_quiet_lock_is_held :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state,true)
+	if !testing.expect(t,prompt_test_add(&state,{
+		{kind="topic-section",id="ktop_18ee000000000011",part=1,owner_user_id="owner",title="Hematite recovery"},
+	})) { return }
+	contended_embed :: proc(_: ^Task_Chain_Search_State,_: string,_: []f32,deadline: time.Tick) -> Recall_Query_Vector {
+		assert(!bridge_hint_idle_embedding_ready(deadline))
+		return {}
+	}
+	sync.mutex_lock(&bridge_auto_update_mutex)
+	start := time.tick_now()
+	trace: Recall_Delivery_Trace
+	hits := recall_message_query(&state,"owner","Hematite recovery","","",{conversation_id="chat_busy"},
+		0,time.tick_add(start,time.Second),&trace,contended_embed)
+	sync.mutex_unlock(&bridge_auto_update_mutex)
+	defer task_chain_search_hits_destroy(hits)
+	testing.expect(t,len(hits)==1 && time.tick_since(start)<time.Second,"contended quiet check must leave time for lexical retrieval")
 }

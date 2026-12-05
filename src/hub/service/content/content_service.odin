@@ -757,8 +757,8 @@ pane_capture_json_int :: proc(body,key:string,fallback:int)->int{
 	return jsonx.extract_int(body,key,fallback)
 }
 
-notify_agent_message :: proc(s:^Content_Service,c:domain.Chat_Conversation,direction,sender_instance_id,message_id:string,sender_display_name:string="") {
- _,_=notify_agent_message_checked(s,c,direction,sender_instance_id,message_id,sender_display_name)
+notify_agent_message :: proc(s:^Content_Service,c:domain.Chat_Conversation,direction,sender_instance_id,message_id:string,sender_display_name:string="",created_at:string="") {
+ _,_=notify_agent_message_checked(s,c,direction,sender_instance_id,message_id,sender_display_name,created_at=created_at)
 }
 // Compare durable assignment identity, not mutable activity or last-seen data.
 message_delivery_assignment_matches :: proc(a,b: domain.Agent_Instance) -> bool {
@@ -766,7 +766,7 @@ message_delivery_assignment_matches :: proc(a,b: domain.Agent_Instance) -> bool 
 		a.bridge_id==b.bridge_id && a.launch_epoch==b.launch_epoch && a.run_count==b.run_count && a.configuration_revision==b.configuration_revision
 }
 
-notify_agent_message_checked :: proc(s:^Content_Service, c:domain.Chat_Conversation, direction,sender_instance_id,message_id:string, sender_display_name:string="", expected:^domain.Agent_Instance=nil)->(bool,domain.Domain_Error) {
+notify_agent_message_checked :: proc(s:^Content_Service, c:domain.Chat_Conversation, direction,sender_instance_id,message_id:string, sender_display_name:string="", expected:^domain.Agent_Instance=nil, created_at:string="")->(bool,domain.Domain_Error) {
 	if s==nil || s.agents==nil || s.bridge_command_sink.send_runtime_command==nil do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
 	inst,ok,_:=iface.agent_get_instance(s.agents,c.agent_instance_id)
 	if !ok || inst.bridge_id=="" do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
@@ -784,9 +784,10 @@ notify_agent_message_checked :: proc(s:^Content_Service, c:domain.Chat_Conversat
 		type, command_id, bridge_id, agent_instance_id, conversation_id, message_id, direction, sender, sender_agent_instance_id: string,
 		sender_display_name: string `json:"sender_display_name,omitempty"`,
 		expected_launch_epoch: string `json:"expected_launch_epoch,omitempty"`,
+		created_at: string `json:"created_at,omitempty"`,
 		unread_count: int,
 	}{"notify_agent_message",command_id,inst.bridge_id,c.agent_instance_id,c.conversation_id,message_id,direction,
-		sender_instance_id,sender_instance_id,sndr_dn,inst.launch_epoch if expected!=nil else "",c.unread_count}
+		sender_instance_id,sender_instance_id,sndr_dn,inst.launch_epoch if expected!=nil else "",created_at,c.unread_count}
 	body, encode_err := json.marshal(frame,allocator=context.temp_allocator)
 	if encode_err != nil do return false,domain.domain_error(.Internal_Error,"could not encode message notice")
 	return project_service.bridge_command_send_runtime(s.bridge_command_sink,project_service.Runtime_Command{bridge_id=inst.bridge_id,command_id=command_id,body_json=string(body)})

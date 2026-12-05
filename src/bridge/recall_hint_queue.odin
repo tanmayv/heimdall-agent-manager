@@ -9,7 +9,6 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import vm "core:mem/virtual"
-import platform "odin_test:hub/platform"
 import vault "odin_test:lib/vault"
 
 RECALL_HINT_MAX_AGE :: 30*time.Second
@@ -25,19 +24,22 @@ Recall_Hint_Request :: struct {
 Recall_Hint_Entry :: struct {
 	req: Recall_Hint_Request,
 	phase: enum { Pending, Running, Finished },
-	replied, deliverable: bool,
+	replied, deliverable, dispatching: bool,
+	citations: [RECALL_MESSAGE_ITEMS]string,
 }
 Recall_Hint_Queue :: struct {
 	mu: sync.Mutex,
 	stop, accepting: bool,
 	serial: u64,
+	trace_rejections: bool,
+	rejected: [Recall_Hint_Result]u64,
 	entries: [dynamic]Recall_Hint_Entry,
 }
 bridge_hint_queue: Recall_Hint_Queue
 
 Recall_Hint_Result :: enum {
 	Sent, Expired, Duplicate, Full, Not_Ready, Missing_Message, Replied,
-	Missing_Scope, Vault_Locked, Invalid_Body, No_Relevant_Hit, Deadline, Queue_Failed, Query_Error,
+	Missing_Scope, Vault_Locked, Invalid_Body, No_Relevant_Hit, Deadline, Queue_Failed, Query_Error, Contended,
 }
 
 bridge_hint_log :: proc(req: Recall_Hint_Request, queued, query_time: time.Duration,
@@ -66,9 +68,9 @@ bridge_hint_copy :: proc(req: Recall_Hint_Request, a: runtime.Allocator) -> Reca
 
 bridge_hint_remaining :: proc(req: Recall_Hint_Request, at: time.Time, tick: time.Tick) -> time.Duration {
 	remaining := RECALL_HINT_MAX_AGE - time.tick_diff(req.queued, tick)
-	if req.created_at == "" do return remaining // PTY edge does not carry a timestamp
-	created, valid := platform.parse_rfc3339_utc(req.created_at)
-	return min(remaining, RECALL_HINT_MAX_AGE - time.diff(created, at)) if valid else 0
+	created, n := time.rfc3339_to_time_utc(req.created_at)
+	if n == 0 || n != len(req.created_at) || time.diff(created, at) < -time.Second do return 0
+	return min(remaining, RECALL_HINT_MAX_AGE - time.diff(created, at))
 }
 
 bridge_hint_expired :: proc(req: Recall_Hint_Request, at: time.Time, tick: time.Tick) -> bool {
@@ -81,9 +83,10 @@ bridge_hint_enqueue :: proc(instance, conversation, message, created_at: string)
 	_, _ = bridge_hint_offer(&bridge_hint_queue, req)
 }
 
-bridge_hint_offer :: proc(q: ^Recall_Hint_Queue, req: Recall_Hint_Request) -> (Recall_Hint_Result, bool) {
+bridge_hint_offer :: proc(q: ^Recall_Hint_Queue, req: Recall_Hint_Request) -> (result: Recall_Hint_Result, accepted: bool) {
+	defer if !accepted && sync.atomic_load(&q.trace_rejections) do sync.atomic_add(&q.rejected[result], 1)
 	// Best effort: never block ingress behind a worker or vault transition.
-	if !sync.mutex_try_lock(&q.mu) do return .Not_Ready, false
+	if !sync.mutex_try_lock(&q.mu) do return .Contended, false
 	defer sync.mutex_unlock(&q.mu)
 	if !q.accepting do return .Not_Ready, false
 	for entry in q.entries {
@@ -92,20 +95,27 @@ bridge_hint_offer :: proc(q: ^Recall_Hint_Queue, req: Recall_Hint_Request) -> (R
 	}
 	if len(q.entries) >= RECALL_HINT_CAPACITY do return .Full, false
 	copy := bridge_hint_copy(req, runtime.default_allocator())
-	q.serial += 1
-	copy.serial = q.serial
+	copy.serial = sync.atomic_add(&q.serial, 1)+1
 	append(&q.entries, Recall_Hint_Entry{req=copy})
 	return .Sent, true
 }
 
 bridge_hint_take :: proc(q: ^Recall_Hint_Queue, now: time.Time, tick: time.Tick) -> (Recall_Hint_Request, bool) {
+	expired: [RECALL_HINT_CAPACITY]Recall_Hint_Request
+	count := 0
+	defer for req in expired[:count] {
+		bridge_hint_log(req, time.tick_diff(req.queued, tick), 0, 0, .Expired)
+	}
 	sync.mutex_lock(&q.mu)
 	defer sync.mutex_unlock(&q.mu)
 	for i := len(q.entries)-1; i >= 0; i -= 1 {
 		entry := q.entries[i]
-		if entry.phase != .Running && bridge_hint_expired(entry.req, now, tick) {
-			if entry.phase == .Pending do bridge_hint_log(entry.req, time.tick_diff(entry.req.queued, tick), 0, 0, .Expired)
-			bridge_hint_delete(entry.req)
+		if entry.phase != .Running && !entry.dispatching && bridge_hint_expired(entry.req, now, tick) {
+			if entry.phase == .Pending {
+				expired[count] = {queued=entry.req.queued,serial=entry.req.serial}
+				count += 1
+			}
+			bridge_hint_entry_delete(entry)
 			ordered_remove(&q.entries, i)
 		}
 	}
@@ -132,13 +142,12 @@ bridge_hint_finish :: proc(q: ^Recall_Hint_Queue, serial: u64) {
 	}
 }
 
-bridge_hint_ticket :: proc(q: ^Recall_Hint_Queue, serial: u64, authorize := false) -> bool {
+bridge_hint_ticket :: proc(q: ^Recall_Hint_Queue, serial: u64) -> bool {
 	now, tick := time.now(), time.tick_now()
 	sync.mutex_lock(&q.mu)
 	defer sync.mutex_unlock(&q.mu)
 	for &entry in q.entries {
 		if entry.req.serial != serial || entry.replied || bridge_hint_expired(entry.req, now, tick) do continue
-		if authorize do entry.deliverable = true
 		return entry.deliverable || entry.phase == .Running
 	}
 	return false
@@ -154,15 +163,17 @@ bridge_hint_note_reply :: proc(instance: string, queue: ^Recall_Hint_Queue = nil
 	}
 }
 
-bridge_hint_notice_current :: proc(instance, id: string) -> bool {
+bridge_hint_notice_current :: proc(instance, id: string, dispatch := false) -> bool {
 	q := &bridge_hint_queue
 	now, tick := time.now(), time.tick_now()
 	sync.mutex_lock(&q.mu)
 	defer sync.mutex_unlock(&q.mu)
-	for entry in q.entries {
+	for &entry in q.entries {
 		if entry.req.instance == instance && entry.deliverable && !entry.replied &&
 		   id == bridge_hint_notice_id(entry.req) {
-			return !bridge_hint_expired(entry.req, now, tick)
+			if bridge_hint_expired(entry.req, now, tick) do return false
+			if dispatch do entry.dispatching = true
+			return true
 		}
 	}
 	return false
@@ -172,7 +183,7 @@ bridge_hint_wipe :: proc(q: ^Recall_Hint_Queue, accepting: bool) {
 	sync.mutex_lock(&q.mu)
 	defer sync.mutex_unlock(&q.mu)
 	q.accepting = accepting && q.entries.allocator.procedure != nil && !sync.atomic_load(&q.stop)
-	for entry in q.entries do bridge_hint_delete(entry.req)
+	for entry in q.entries do bridge_hint_entry_delete(entry)
 	clear(&q.entries)
 }
 
@@ -213,7 +224,8 @@ bridge_hint_fetch :: proc(req: Recall_Hint_Request, rec: Bridge_Local_Agent_Toke
 	return bridge_hint_find_message(data, req)
 }
 
-bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration, trace: ^Recall_Delivery_Trace) -> Recall_Hint_Result {
+bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration, trace: ^Recall_Delivery_Trace,
+	fetch: proc(Recall_Hint_Request, Bridge_Local_Agent_Token_Record) -> (json.Object, Recall_Hint_Result) = bridge_hint_fetch) -> Recall_Hint_Result {
 	q := &bridge_hint_queue
 	if bridge_hint_expired(req, time.now(), time.tick_now()) do return .Expired
 	if !bridge_hint_ticket(q, req.serial) do return .Replied
@@ -223,12 +235,11 @@ bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration
 	rec, found := acp_runtime_current_record(req.instance)
 	if !found do return .Not_Ready
 	defer { delete(rec.token_hash); delete(rec.agent_instance_id); delete(rec.instance_token) }
-	row, status := bridge_hint_fetch(req, rec)
+	row, status := fetch(req, rec)
 	if status != .Sent do return status
 	source := req
-	source.created_at = acp_event_string(row, "created_at")
+	if acp_event_string(row, "created_at") != source.created_at do return .Missing_Message
 	if bridge_hint_expired(source, time.now(), time.tick_now()) do return .Expired
-	if !bridge_hint_set_created(q, req.serial, source.created_at) do return .Vault_Locked
 	audience := bridge_recall_audience(rec, bridge_hub_http_send, attempts=1)
 	if audience.conversation_id != source.conversation do return .Missing_Scope
 	owner := bridge_enrolled_owner_user_id_try(bridge_config.daemon_id)
@@ -265,7 +276,7 @@ bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration
 	if len(hits) == 0 do return .No_Relevant_Hit
 	// A reply could have arrived during inference. No payload leaves the
 	// bridge, and a failed freshness check suppresses the advisory hint.
-	if _, result := bridge_hint_fetch(source, rec); result != .Sent do return result
+	if _, result := fetch(source, rec); result != .Sent do return result
 	if bridge_hint_expired(source, time.now(), time.tick_now()) do return .Expired
 	if !sync.rw_mutex_try_shared_lock(&state.mutex) do return .Not_Ready
 	if state.vault_locked || state.vault_generation != generation {
@@ -274,7 +285,8 @@ bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration
 	}
 	shown: [RECALL_MESSAGE_ITEMS]Task_Chain_Search_Hit
 	count := 0
-	block := recall_message_render(state, source.conversation, hits, &shown, &count)
+	pending := bridge_hint_pending_citations(q, source.conversation)
+	block := recall_message_render(state, source.conversation, hits, &shown, &count, pending)
 	sync.rw_mutex_shared_unlock(&state.mutex)
 	if count == 0 do return .No_Relevant_Hit
 	defer crypto.zero_explicit(raw_data(block), len(block))
@@ -291,25 +303,13 @@ bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration
 		armor, encrypted = bridge_encrypt_vault_text(advisory, &kr, context.temp_allocator)
 		if !encrypted do return .Vault_Locked
 	}
-	if !bridge_hint_ticket(q, req.serial, authorize=true) do return .Replied
-	id := bridge_hint_notice_id(req)
-	if !bridge_runtime_submit(req.instance, {kind=.Notification, id=id, text=armor, origin=RECALL_HINT_NOTICE}) do return .Queue_Failed
-	// Remember only hints admitted to the runtime. Serialize the short
-	// publication with vault generation change, not other agents' searches.
-	sync.rw_mutex_shared_lock(&state.mutex)
-	if !state.vault_locked && state.vault_generation == generation {
-		sync.mutex_lock(&state.message_recall_seen_mu)
-		recall_message_remember(state, source.conversation, shown[:count])
-		sync.mutex_unlock(&state.message_recall_seen_mu)
+	if !bridge_hint_reserve(q, req.serial, shown[:count]) {
+		return .Duplicate if bridge_hint_ticket(q, req.serial) else .Replied
 	}
-	sync.rw_mutex_shared_unlock(&state.mutex)
-	if sync.rw_mutex_try_lock(&state.mutex) {
-		if !state.vault_locked && state.vault_generation == generation {
-			for hit in shown[:count] {
-				if hit.kind == "topic-section" do recall_topic_record_use(&state.index,hit.id)
-			}
-		}
-		sync.rw_mutex_unlock(&state.mutex)
+	id := bridge_hint_notice_id(req)
+	if !bridge_runtime_submit(req.instance, {kind=.Notification, id=id, text=armor, origin=RECALL_HINT_NOTICE}) {
+		bridge_hint_notice_resolved(req.instance,id,false)
+		return .Queue_Failed
 	}
 	for hit in shown[:count] {
 		if hit.kind == "topic-section" do bridge_topic_health_capture(.Topic_Retrieved,hit.id,generation)
@@ -325,6 +325,7 @@ bridge_hint_worker :: proc() {
 	context.temp_allocator = vm.arena_allocator(&arena)
 	q := &bridge_hint_queue
 	for !sync.atomic_load(&q.stop) {
+		bridge_hint_drain_rejections(q)
 		req, ok := bridge_hint_take(q, time.now(), time.tick_now())
 		if !ok { time.sleep(25*time.Millisecond); continue }
 		queued := time.tick_since(req.queued)
@@ -343,6 +344,7 @@ bridge_hint_start :: proc() -> (workers: [RECALL_HINT_WORKERS]^thread.Thread) {
 	sync.mutex_lock(&q.mu)
 	q.entries = make([dynamic]Recall_Hint_Entry, 0, RECALL_HINT_CAPACITY, runtime.default_allocator())
 	q.accepting = true
+	sync.atomic_store(&q.trace_rejections, recall_timing_enabled())
 	sync.atomic_store(&q.stop, false)
 	sync.mutex_unlock(&q.mu)
 	for &worker in workers do worker = thread.create_and_start(bridge_hint_worker)
@@ -351,6 +353,7 @@ bridge_hint_start :: proc() -> (workers: [RECALL_HINT_WORKERS]^thread.Thread) {
 
 bridge_hint_stop :: proc(workers: [RECALL_HINT_WORKERS]^thread.Thread) {
 	q := &bridge_hint_queue
+	sync.atomic_store(&q.trace_rejections, false)
 	sync.atomic_store(&q.stop, true)
 	bridge_hint_wipe(q, false)
 	for worker in workers {
@@ -358,6 +361,7 @@ bridge_hint_stop :: proc(workers: [RECALL_HINT_WORKERS]^thread.Thread) {
 		thread.join(worker)
 		thread.destroy(worker)
 	}
+	bridge_hint_drain_rejections(q)
 	sync.mutex_lock(&q.mu)
 	delete(q.entries)
 	q.entries = nil
@@ -368,22 +372,110 @@ bridge_hint_notice_id :: proc(req: Recall_Hint_Request) -> string {
 	return fmt.tprintf("recall_hint_%d_%d", req.queued._nsec, req.serial)
 }
 
-bridge_hint_set_created :: proc(q: ^Recall_Hint_Queue, serial: u64, stamp: string) -> bool {
+bridge_hint_keyring :: proc() -> (vault.Vault_Keyring, bool) {
+	kr, present, opened := bridge_captured_env_keyring(optional=true)
+	if !present do kr, opened = keystore_read_in_memory_vault_keyring(bridge_config.daemon_id, optional=true)
+	return kr, opened
+}
+
+// Store no prose here. Releasing a pending notice never modifies the seen set.
+bridge_hint_entry_delete :: proc(entry: Recall_Hint_Entry) {
+	bridge_hint_delete(entry.req)
+	for id in entry.citations do delete(id, runtime.default_allocator())
+}
+
+bridge_hint_pending_citations :: proc(q: ^Recall_Hint_Queue, conversation: string) -> []string {
 	sync.mutex_lock(&q.mu)
 	defer sync.mutex_unlock(&q.mu)
-	a := runtime.default_allocator()
-	for &entry in q.entries {
-		if entry.req.serial != serial do continue
-		if entry.req.created_at == stamp do return true
-		delete(entry.req.created_at, a)
-		entry.req.created_at = strings.clone(stamp, a)
+	out := make([dynamic]string, context.temp_allocator)
+	for row in q.entries {
+		if !row.deliverable || row.replied || row.req.conversation != conversation do continue
+		for id in row.citations do if id != "" do append(&out, strings.clone(id, context.temp_allocator))
+	}
+	return out[:]
+}
+
+bridge_hint_reserve :: proc(q: ^Recall_Hint_Queue, serial: u64, hits: []Task_Chain_Search_Hit, index_state: ^Task_Chain_Search_State = nil) -> bool {
+	sync.mutex_lock(&q.mu)
+	defer sync.mutex_unlock(&q.mu)
+	now, tick := time.now(), time.tick_now()
+	for &row in q.entries {
+		if row.req.serial != serial || row.replied || row.deliverable || row.phase != .Running ||
+		   bridge_hint_expired(row.req, now, tick) { continue }
+		for other in q.entries {
+			if !other.deliverable || other.replied || other.req.conversation != row.req.conversation do continue
+			for id in other.citations do if id != "" do for hit in hits do if hit.id == id do return false
+		}
+		// A different dispatch might have committed since the render snapshot.
+		// Same lock order as the dispatch path: ticket, then seen set.
+		state := index_state if index_state != nil else &bridge_task_chain_search_state
+		sync.mutex_lock(&state.message_recall_seen_mu)
+		defer sync.mutex_unlock(&state.message_recall_seen_mu)
+		seen := state.message_recall_seen[row.req.conversation]
+		if seen != nil do for hit in hits do if hit.id in seen^ do return false
+		for hit, i in hits[:min(len(hits),len(row.citations))] {
+			row.citations[i] = strings.clone(hit.id,runtime.default_allocator())
+		}
+		row.deliverable = true
 		return true
 	}
 	return false
 }
 
-bridge_hint_keyring :: proc() -> (vault.Vault_Keyring, bool) {
-	kr, present, opened := bridge_captured_env_keyring(optional=true)
-	if !present do kr, opened = keystore_read_in_memory_vault_keyring(bridge_config.daemon_id, optional=true)
-	return kr, opened
+// PTY calls after successful typing, ACP after its driver accepts the prompt.
+// Drops share the same ticket resolution and never enter the seen set.
+bridge_hint_notice_resolved :: proc(instance, notice_id: string, delivered: bool, queue: ^Recall_Hint_Queue = nil, index_state: ^Task_Chain_Search_State = nil) {
+	q := queue if queue != nil else &bridge_hint_queue
+	state := index_state if index_state != nil else &bridge_task_chain_search_state
+	sync.mutex_lock(&q.mu)
+	defer sync.mutex_unlock(&q.mu)
+	for &row in q.entries {
+		if !row.deliverable || row.req.instance != instance || bridge_hint_notice_id(row.req) != notice_id do continue
+		row.deliverable, row.dispatching = false, false
+		hits: [RECALL_MESSAGE_ITEMS]Task_Chain_Search_Hit
+		num := 0
+		for id in row.citations {
+			if id == "" do continue
+			hits[num].id = id
+			num += 1
+		}
+		if delivered && num > 0 {
+			sync.mutex_lock(&state.message_recall_seen_mu)
+			recall_message_remember(state,row.req.conversation,hits[:num])
+			sync.mutex_unlock(&state.message_recall_seen_mu)
+		}
+		for &id in row.citations {
+			delete(id,runtime.default_allocator())
+			id = ""
+		}
+		return
+	}
+}
+
+// Rejected attempts have no queue residence. Atomic counts keep them visible
+// even if admission cannot take the queue lock, without I/O on either ingress.
+bridge_hint_drain_rejections :: proc(q: ^Recall_Hint_Queue,
+	emit: proc(Recall_Hint_Request,time.Duration,time.Duration,int,Recall_Hint_Result) = bridge_hint_log) {
+	for reason in Recall_Hint_Result {
+		count := sync.atomic_exchange(&q.rejected[reason], 0)
+		for _ in 0..<count {
+			req: Recall_Hint_Request
+			req.serial = sync.atomic_add(&q.serial, 1)+1
+			emit(req,0,0,0,reason)
+		}
+	}
+}
+
+// A failed PTY write retains pending input for a retry. Only successful
+// typing or a definitive drop resolves the citation reservation.
+bridge_hint_notice_retry :: proc(instance, notice_id: string) {
+	q := &bridge_hint_queue
+	sync.mutex_lock(&q.mu)
+	defer sync.mutex_unlock(&q.mu)
+	for &row in q.entries {
+		if row.dispatching && row.req.instance == instance && bridge_hint_notice_id(row.req) == notice_id {
+			row.dispatching = false
+			return
+		}
+	}
 }

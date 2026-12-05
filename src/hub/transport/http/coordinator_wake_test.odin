@@ -251,6 +251,29 @@ coordinator_wake_startup_case :: proc(t: ^testing.T, read: bool, message_type :=
 }
 
 @(test)
+test_start_success_preserves_original_user_message_timestamp :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	c := coordinator_wake_fixture(t); defer coordinator_wake_fixture_destroy(c)
+	original :: "2026-07-22T00:00:00Z"
+	_, saved, _ := iface.content_save_conversation(&c.content_repo, {conversation_id="chat_sender",owner_user_id=c.f.owner,
+		agent_id="agt_wire_tb2",agent_instance_id=c.f.instance_id,title="Sender",created_at=original,updated_at=original})
+	if !testing.expect(t,saved) do return
+	_, saved, _ = iface.content_save_message(&c.content_repo,{message_id="msg_user_old",conversation_id="chat_sender",
+		owner_user_id=c.f.owner,direction="user_to_agent",body="previous request",message_type="text",message_status="complete",created_at=original})
+	if !testing.expect(t,saved) do return
+	body := strings.concatenate({`{"agent_instance_id":"`,c.f.instance_id,`","params":{}}`})
+	resp := agent_action_start_success_handler(&c.f.ah,wire_agent_request(c.f,"start-success",body))
+	testing.expect_value(t,resp.status,200)
+	hits := 0
+	for raw in c.commands {
+		if !strings.contains(raw,`"message_id":"msg_user_old"`) do continue
+		hits += 1
+		testing.expect(t,strings.contains(raw,`"created_at":"` + original + `"`),"re-admission preserves the durable timestamp")
+	}
+	testing.expect_value(t,hits,1)
+}
+
+@(test)
 test_start_success_renotifies_unread_agent_message :: proc(t: ^testing.T) {
 	coordinator_wake_startup_case(t, false)
 }

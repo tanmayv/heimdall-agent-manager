@@ -100,14 +100,18 @@ with up to three cited topic sections or earlier messages in that
 conversation. The Bridge delivers the original message unchanged. A
 bounded Bridge-local queue processes complete user inputs in the background,
 with at most one active query per agent. It skips requests older than 30
-seconds and those the agent has already answered. The one-second recall
+seconds from the original Hub timestamp, messages with no verified timestamp,
+and messages the agent has already answered. Older Hubs without the timestamp
+still deliver PTY messages normally. They do not trigger PTY hints.
+The one-second recall
 budget covers lexical lookup and opportunistic use of an already warm local
 embedding worker. No model starts as a result of a hint. A contended,
 unavailable or low-confidence lookup can produce no follow-up. Structured
 quote metadata stays with the original chat message and does not seed a hint.
 
-The Bridge deduplicates citations per conversation and clears this history
-and pending hints on vault lock. Notice queues carry only sealed hint text.
+The Bridge reserves citations while a hint is pending and remembers them
+only at dispatch. It releases the reservation for a dropped hint and clears
+this history and pending hints on vault lock. Notice queues carry only sealed hint text.
 The optional recall debug output records a request number, queue and query
 time, candidate count and numeric outcome. Set
 `recall_message_context_enabled = false` under `[bridge]` to disable
