@@ -9,7 +9,7 @@
       "expose": true,
       "health": {"http": "/healthz"},
       "volumes": {"scene": "BOARD_DATA"},
-      "build": "npm --prefix apps/board ci && npm --prefix apps/board run build",
+      "build": "npm --prefix apps/board ci && npm --prefix apps/board run browser:install && npm --prefix apps/board run build",
       "run": "node apps/board/server.mjs"
     }
   },

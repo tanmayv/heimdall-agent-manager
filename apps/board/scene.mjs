@@ -7,8 +7,8 @@ const inputs = JSON.parse(await readFile(process.env.NINJY_INPUTS, "utf8"));
 const action = inputs.action ?? "read";
 const endpoint = new URL("/api/scene", service);
 
-async function request(url, options) {
-  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(20_000) });
+async function request(url, options, timeoutMs = 20_000) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
   const result = await response.json();
   if (!response.ok) {
     const { error, ...details } = result;
@@ -38,7 +38,7 @@ if (action === "compact") {
   const body = await inputDocument();
   const board = new URL("/api/board", service);
   if (body.op !== "watch") {
-    console.log(JSON.stringify(await request(board, post(body))));
+    console.log(JSON.stringify(await request(board, post(body), body.op === "export" ? 35_000 : 20_000)));
   } else {
     const deadline = Date.now() + 60_000;
     let printedCursor = false;
