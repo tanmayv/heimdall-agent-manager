@@ -116,6 +116,7 @@ Task_Chain_Search_State :: struct {
 	stale: bool,
 	vault_generation: i64,
 	vault_locked: bool,
+	message_recall_seen: map[string]^Recall_Message_IDs, // conversation → rendered citation IDs
 }
 
 bridge_task_chain_search_state: Task_Chain_Search_State
@@ -532,16 +533,28 @@ bridge_task_chain_search_rebuild :: proc(documents: []Task_Chain_Search_Document
 	return true
 }
 
-bridge_task_chain_search_set_vault_locked :: proc(locked: bool) {
-	sync.rw_mutex_lock(&bridge_task_chain_search_state.mutex)
-	bridge_task_chain_search_state.vault_generation += 1
-	bridge_task_chain_search_state.vault_locked = locked
-	old := bridge_task_chain_search_state.index
-	bridge_task_chain_search_state.index = Task_Chain_Search_Index{}
-	bridge_task_chain_search_state.ready = false
-	bridge_task_chain_search_state.stale = false
-	sync.rw_mutex_unlock(&bridge_task_chain_search_state.mutex)
+task_chain_search_set_vault_locked :: proc(state: ^Task_Chain_Search_State, locked: bool) {
+	sync.rw_mutex_lock(&state.mutex)
+	state.vault_generation += 1
+	state.vault_locked = locked
+	old := state.index
+	state.index = {}
+	// An unlocked keyring refresh invalidates the index, not the history of
+	// hints already shown. Only a vault lock ends that history.
+	seen: map[string]^Recall_Message_IDs
+	if locked {
+		seen = state.message_recall_seen
+		state.message_recall_seen = nil
+	}
+	state.ready = false
+	state.stale = false
+	sync.rw_mutex_unlock(&state.mutex)
 	task_chain_search_index_close(&old)
+	recall_message_seen_destroy(seen)
+}
+
+bridge_task_chain_search_set_vault_locked :: proc(locked: bool) {
+	task_chain_search_set_vault_locked(&bridge_task_chain_search_state, locked)
 	bridge_bootstrap_forget_topic_context()
 }
 

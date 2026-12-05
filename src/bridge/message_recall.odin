@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:c"
 import "core:crypto"
 import "core:encoding/json"
@@ -10,7 +11,38 @@ import "core:time"
 import vault "odin_test:lib/vault"
 
 RECALL_MESSAGE_BUDGET :: 15 * time.Millisecond
-RECALL_MESSAGE_ITEMS :: 5
+RECALL_MESSAGE_ITEMS :: 3
+RECALL_MESSAGE_CANDIDATES :: 5
+RECALL_MESSAGE_MIN_SCORE :: 0.0175
+
+Recall_Message_IDs :: map[string]struct{}
+
+recall_message_seen_destroy :: proc(seen: map[string]^Recall_Message_IDs) {
+	a := runtime.default_allocator()
+	for conversation, ids in seen {
+		for id in ids^ do delete(id, a)
+		delete(ids^)
+		free(ids, a)
+		delete(conversation, a)
+	}
+	delete(seen)
+}
+
+// Caller holds the index lock. Only persistent identifiers are retained, not
+// queries, excerpts or scores. Vault transitions detach and destroy the map.
+recall_message_remember :: proc(state: ^Task_Chain_Search_State, conversation: string, hits: []Task_Chain_Search_Hit) {
+	a := runtime.default_allocator()
+	if state.message_recall_seen == nil {
+		state.message_recall_seen = make(map[string]^Recall_Message_IDs, a)
+	}
+	ids := state.message_recall_seen[conversation]
+	if ids == nil {
+		ids = new(Recall_Message_IDs, a)
+		ids^ = make(Recall_Message_IDs, a)
+		state.message_recall_seen[strings.clone(conversation, a)] = ids
+	}
+	for hit in hits do ids^[strings.clone(hit.id, a)] = {}
+}
 
 recall_audience_from_json :: proc(object: json.Object) -> Recall_Audience {
 	return {acp_event_string(object, "project_id"), acp_event_string(object, "template_id"),
@@ -44,9 +76,19 @@ recall_chat_message :: proc(row: json.Object) -> bool {
 		acp_event_string(row, "message_status") == "complete" && acp_event_string(row, "message_id") != ""
 }
 
+// The delivery path intentionally has no semantic arm or worker startup.
+recall_message_candidates :: proc(index: ^Task_Chain_Search_Index, owner, query, omit_id, before_at: string,
+	audience: Recall_Audience, now: time.Time, min_score: f64, seen: Recall_Message_IDs) -> ([]Task_Chain_Search_Hit, bool) {
+	return recall_hybrid_query(index, query, {
+		owner=owner, kinds="topic-section,message",
+		viewer_project=audience.project_id, viewer_template=audience.template_id,
+		conversation=audience.conversation_id, omit_id=omit_id, before_at=before_at, raw_excerpt=true,
+	}, RECALL_MESSAGE_CANDIDATES, {}, now, {project=audience.project_id, chain=audience.chain_id}, min_score, seen)
+}
+
 bridge_message_recall :: proc(state: ^Task_Chain_Search_State, enabled: bool, owner, query, omit_id, before_at: string,
-	audience: Recall_Audience, deadline: time.Tick) -> string {
-	if !enabled || owner == "" || audience.conversation_id == "" || !recall_query_input_valid(query) do return ""
+	audience: Recall_Audience, deadline: time.Tick, max_bytes: int = max(int)) -> string {
+	if !enabled || owner == "" || audience.conversation_id == "" || max_bytes <= 0 || !recall_query_input_valid(query) do return ""
 	expired :: proc "c" (arg: rawptr) -> c.int {
 		return 1 if time.tick_diff((^time.Tick)(arg)^, time.tick_now()) >= 0 else 0
 	}
@@ -63,29 +105,44 @@ bridge_message_recall :: proc(state: ^Task_Chain_Search_State, enabled: bool, ow
 	if state.vault_locked || state.stale || index.db == nil || !index.recall_ready do return ""
 	sqlite3_progress_handler(index.db, 100, expired, &stop)
 	defer sqlite3_progress_handler(index.db, 0, nil, nil)
-	hits, ok := recall_hybrid_query(index, query, {
-		owner=owner, kinds="topic-section,message",
-		viewer_project=audience.project_id, viewer_template=audience.template_id,
-		conversation=audience.conversation_id, omit_id=omit_id, before_at=before_at, raw_excerpt=true,
-	}, RECALL_MESSAGE_ITEMS, {}, time.now(), {project=audience.project_id, chain=audience.chain_id})
+	ids := state.message_recall_seen[audience.conversation_id]
+	hits, ok := recall_message_candidates(index, owner, query, omit_id, before_at, audience,
+		time.now(), RECALL_MESSAGE_MIN_SCORE, ids^ if ids != nil else nil)
 	defer task_chain_search_hits_destroy(hits)
 	if !ok || expired(&stop) != 0 do return ""
 	generation = state.vault_generation
 	if len(hits) == 0 do return ""
 	b := strings.builder_make(context.temp_allocator)
+	shown: [RECALL_MESSAGE_ITEMS]Task_Chain_Search_Hit
+	count := 0
 	for hit in hits {
+		if expired(&stop) != 0 do return ""
 		title := bridge_taskv2_utf8_head(recall_context_line(hit.title), 120)
 		excerpt := bridge_taskv2_utf8_head(recall_context_line(hit.description_snippet), 220)
 		if !prompt_recall_plain(title) || !prompt_recall_plain(excerpt) || (title == "" && excerpt == "") do continue
-		if len(b.buf) == 0 do strings.write_string(&b, "Context you may need\n")
+		start := len(b.buf)
+		if start == 0 do strings.write_string(&b, "Context you may need\n")
 		fmt.sbprintf(&b, "- [%s %s] %s%s%s\n", hit.kind, hit.id, title, " — " if title != "" && excerpt != "" else "", excerpt)
+		if len(b.buf) > max_bytes {
+			resize(&b.buf, start)
+			continue
+		}
+		shown[count] = hit
+		count += 1
+		if count == len(shown) do break
+	}
+	if count == 0 || expired(&stop) != 0 do return ""
+	for hit in shown[:count] {
 		if hit.kind == "topic-section" {
 			recall_topic_record_use(index,hit.id)
 			append(&topics,strings.clone(hit.id,context.temp_allocator))
 		}
 	}
 	if expired(&stop) != 0 do return ""
-	return strings.to_string(b)
+	// Reserve only the rendered IDs before releasing the lock so concurrent
+	// readers cannot attach the same hint. A failed handoff stays fail-closed.
+	recall_message_remember(state, audience.conversation_id, shown[:count])
+	return strings.to_string(b) if expired(&stop) == 0 else ""
 }
 
 // PTY/wrapper reads retain the original sealed body and add a local field to

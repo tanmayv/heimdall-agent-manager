@@ -565,8 +565,8 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
             queued:=false
             if own && recall_chat_message(row) {
                 block:=bridge_message_recall(&bridge_task_chain_search_state,bridge_config.recall_message_context_enabled,
-                    owner,text,id,acp_event_string(row,"created_at"),audience,recall_deadline)
-                if block!="" && len(text)+len(block)+2<=BRIDGE_INBOX_TEXT_MAX {
+                    owner,text,id,acp_event_string(row,"created_at"),audience,recall_deadline,BRIDGE_INBOX_TEXT_MAX-len(text)-2)
+                if block!="" {
                     enriched:=strings.concatenate({text,"\n\n",block},context.temp_allocator)
                     queued=acp_chat_queue_input(chat,id,enriched,save_streamed_reply)
                     crypto.zero_explicit(raw_data(enriched),len(enriched))
