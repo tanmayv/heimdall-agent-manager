@@ -1,4 +1,4 @@
-import { randomInt } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
@@ -31,6 +31,40 @@ app.disable("x-powered-by");
 const server = createServer(app);
 const sockets = new WebSocketServer({ noServer: true, maxPayload: maxEditBytes });
 const waiting = new Set();
+const focusWaiting = new Set();
+const focusEpoch = randomUUID();
+let focusSequence = 0;
+let focus = null;
+let focusTimer;
+const focusCursor = () => `${focusEpoch}:${focusSequence}`;
+const focusState = () => ({ cursor: focusCursor(), focus });
+function publishFocus(value) {
+  clearTimeout(focusTimer);
+  focus = value;
+  focusSequence++;
+  const message = JSON.stringify({ type: "focus", ...focusState() });
+  for (const peer of sockets.clients) send(peer, message);
+  for (const notify of focusWaiting) notify();
+  if (value) focusTimer = setTimeout(() => publishFocus(null), value.expires - Date.now());
+}
+function focusOperation(input) {
+  const target = compact.resolveTarget(input);
+  publishFocus({ source: "agent", kind: input.op, target, expires: Date.now() + 5000 });
+  return { ok: true };
+}
+function userFocus(input) {
+  if (Object.keys(input).some((key) => !["type", "ids"].includes(key)) ||
+      !Array.isArray(input.ids) || input.ids.length > 8 ||
+      input.ids.some((id) => typeof id !== "string" || !elementId.test(id)) ||
+      new Set(input.ids).size !== input.ids.length) {
+    throw new BoardError(400, "Expected up to eight distinct focus IDs");
+  }
+  const targets = input.ids.map((id) => compact.resolveTarget({ id }));
+  publishFocus(targets.length ? {
+    source: "user", kind: "circle", expires: Date.now() + 15000,
+    ...(targets.length === 1 ? { target: targets[0] } : { choices: targets }),
+  } : null);
+}
 const elementId = /^[A-Za-z0-9_-]{1,128}$/;
 const unsupported = new Set(["image", "embeddable", "iframe"]);
 const compact = createCompactBoard({ readScene: () => scene, editScene: (patches) => commit(patches, true) });
@@ -124,6 +158,8 @@ function commit(changes, fromAgent = false) {
   const previous = scene;
   scene = next;
   compact.remember(previous, next, applied);
+  if (focus?.target && !scene.elements.some((element) =>
+      element.id === focus.target.id && !element.isDeleted)) publishFocus(null);
   const message = JSON.stringify({ type: "change", revision: scene.revision, elements: applied });
   for (const peer of sockets.clients) send(peer, message);
   for (const notify of waiting) notify();
@@ -133,10 +169,21 @@ function commit(changes, fromAgent = false) {
 sockets.on("connection", (peer) => {
   peer.on("error", () => peer.terminate());
   send(peer, JSON.stringify({ type: "snapshot", ...scene }));
+  send(peer, JSON.stringify({ type: "focus", ...focusState() }));
   peer.on("message", (data, binary) => {
     if (binary) return peer.close(1003, "Expected JSON");
     try {
-      const { elements } = JSON.parse(data);
+      const input = JSON.parse(data);
+      if (input?.type === "focus") {
+        try {
+          userFocus(input);
+        } catch (error) {
+          publishFocus(null);
+          throw error;
+        }
+        return;
+      }
+      const { elements } = input;
       commit(elements);
       // The sender also gets the authoritative form when its update loses a race.
       const ids = new Set(elements.map((element) => element.id));
@@ -157,17 +204,17 @@ app.use("/api", (_request, response, next) => {
   response.set("Cache-Control", "no-store");
   next();
 });
-function waitForChange(response, value) {
+function waitForChange(response, value, listeners = waiting) {
   const notify = () => {
     cleanup();
     response.json(value());
   };
   const cleanup = () => {
     clearTimeout(timer);
-    waiting.delete(notify);
+    listeners.delete(notify);
   };
   const timer = setTimeout(notify, 15_000);
-  waiting.add(notify);
+  listeners.add(notify);
   response.once("close", cleanup);
 }
 app.get("/api/scene", (request, response) => {
@@ -178,6 +225,18 @@ app.get("/api/scene", (request, response) => {
 app.post("/api/board", express.json({ limit: 16 * 1024 }), async (request, response, next) => {
   try {
     if (request.body?.op === "export") return response.json(await exporter.exportPng(request.body));
+    const input = request.body;
+    if (input?.op === "point" || input?.op === "circle") {
+      return response.json(focusOperation(input));
+    }
+    if (input?.op === "focus") {
+      if (Object.keys(input).some((key) => !["op", "after"].includes(key)) ||
+          (input.after !== undefined && (typeof input.after !== "string" || input.after.length > 80))) {
+        throw new BoardError(400, "Expected focus with an optional cursor");
+      }
+      if (input.after !== focusCursor()) return response.json(focusState());
+      return waitForChange(response, focusState, focusWaiting);
+    }
     if (request.body?.op !== "watch") return response.json(compact.operate(request.body));
     const watch = compact.normalizeWatch(request.body);
     const changes = compact.getChanges(watch);

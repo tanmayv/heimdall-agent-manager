@@ -271,5 +271,39 @@ export function createCompactBoard({ readScene, editScene }) {
     return { updated: patches.length, rev: next.revision };
   }
 
-  return { operate, remember, normalizeWatch, getChanges };
+  function resolveTarget(input) {
+    const allowed = ["op", "id", "name", "frame", "section"];
+    const unexpected = Object.keys(input).find((key) => !allowed.includes(key));
+    if (unexpected) throw new BoardError(400, `Unknown focus field: ${unexpected}`);
+    const byId = liveElements(readScene());
+    const frame = frameSelector(input, byId);
+    let target;
+    if (input.id !== undefined) {
+      requireString(input.id, "id");
+      if (!idPattern.test(input.id) || input.name !== undefined) {
+        throw new BoardError(400, "Use a valid ID or name, not both");
+      }
+      target = byId.get(input.id);
+      if (!target) throw new BoardError(404, "Element not found");
+      if (frame && target.id !== frame.id && !membersOf(target, byId).has(frame.id)) {
+        throw new BoardError(409, "Element is outside the requested frame");
+      }
+    } else if (input.name !== undefined) {
+      const name = requireString(input.name, "name", 256);
+      const candidates = [...byId.values()].filter((element) =>
+        (!frame || membersOf(element, byId).has(frame.id)) && elementName(element, byId) === name);
+      if (!candidates.length) throw new BoardError(404, "Element not found");
+      if (candidates.length > 1) throw new BoardError(409, "Element name is ambiguous",
+        { ids: candidates.slice(0, 8).map(({ id }) => id) });
+      [target] = candidates;
+    } else {
+      target = frame;
+      if (!target) throw new BoardError(400, "Focus requires an ID, name, or frame");
+    }
+    const result = summary(target, byId);
+    if (result.name?.length > 80) result.name = result.name.slice(0, 79) + "…";
+    return result;
+  }
+
+  return { operate, remember, normalizeWatch, getChanges, resolveTarget };
 }

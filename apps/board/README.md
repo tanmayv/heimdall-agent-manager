@@ -133,3 +133,60 @@ The host needs Chromium's system libraries. `BOARD_BROWSER_EXECUTABLE` can point
 to a compatible installed Chromium binary when using a managed host runtime.
 A missing browser does not stop drawing or scene synchronization; export
 returns a clear unavailable error. The browser's native export menu is unchanged.
+
+## Point, circle, and temporary focus
+
+Use the same compact Apps script for these operations:
+
+| Request body | Result |
+| --- | --- |
+| `{"op":"point","id":"shape-id"}` | `{"ok":true}`; a pointer marks the target for 5 seconds. |
+| `{"op":"circle","section":"Onboarding","name":"Review"}` | A circle surrounds the uniquely named shape for 5 seconds. |
+| `{"op":"circle","frame":"frame-id"}` | Marks the frame itself. |
+| `{"op":"focus"}` | Current transient focus and an opaque cursor. |
+| `{"op":"focus","after":"returned-cursor"}` | Waits up to 15 seconds for a focus change, independently of scene changes. |
+
+Use an ID or a name; supplying both is rejected. A name matches exactly and must be unique within
+the requested frame, or across the board if no frame is supplied. Use compact
+`set` with `label` to give a shape an explicit API name. Duplicate names return
+HTTP 409 with up to eight candidate IDs; missing or deleted targets return 404.
+An ID outside an explicitly requested frame returns 409. No geometry is needed
+or accepted in point/circle requests.
+
+Choose **Annotate**, then drag an ellipse around a single shape or frame.
+The ellipse is a separate interaction layer: ordinary drawing remains available
+after the gesture, and Escape cancels. A target must be fully enclosed, including
+its rotated bounding box. An enclosed frame represents its children, and an
+enclosed shape represents its bound text. Several unrelated enclosed objects
+produce `choices`, with no selected target; an empty gesture or more than eight
+candidates clears focus. Small or cancelled drags do not choose a target.
+This is conservative enclosure, rather than recognition of freehand strokes.
+
+A successful gesture sends just the target IDs through the live connection.
+For example a focus response contains
+`{"cursor":"opaque","focus":{"source":"user","kind":"circle","target":{"id":"shape-id","type":"rectangle","frame":"frame-id"},"expires":1796400000000}}`.
+Names, when present, are limited to 80 characters. Ambiguity replaces `target`
+with `choices`; expired or cleared focus is `null`. Treat focus as a short-lived
+reference, never as authorization to edit. Use an explicit ID and a revision or
+frame guard for a later write.
+
+The compact Apps script follows focus changes for about a minute, printing only
+cursor changes. User focus expires after 15 seconds; agent markers expire after
+5 seconds. The latest focus replaces the previous one, across viewers and agents.
+Expiry and reconnects use the current state, with no event replay. Focus is
+in memory and disappears on server restart. A new server changes the cursor.
+Markers follow current element bounds, pan, and zoom; they do not move the view.
+Deleting the selected target clears focus.
+
+Focus uses neither scene storage nor scene revisions, and creates no drawing
+elements or undo entries. Existing scene watches continue to report only drawing
+edits. The private app gateway and same-owner Apps authorization are unchanged.
+
+For a manual Dev check, record the scene revision, point and circle a known ID,
+and check that each marker disappears. Repeat a name in two frames: an unscoped
+name must fail and a scoped name must identify the correct shape. Annotate one
+shape, a whole frame, several unrelated shapes, and empty space while watching
+`focus`. Check the returned target, choices, and clear event respectively, then
+confirm the scene revision is unchanged. Pan or zoom while a marker is active
+to check anchoring. A signed-in app browser is needed to verify the private
+gateway; an Apps script can independently verify the compact operations.
