@@ -48,6 +48,7 @@ import bots "odin_test:hub/service/bots"
 
 Bridge_Handlers :: struct {
 	work_delivery: ^work_delivery.Service,
+	telemetry: iface.Telemetry_Store,
 	frame_budget, tunnel_budget: ^budget.Resource,
 	secure_forms: Secure_Form_Routing,
 	streams: stream_svc.Registry,
@@ -201,21 +202,7 @@ rename_bridge_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	bridge, patch_ok, err := bridge_service.patch_bridge(h.bridges, auth_ctx, bridge_id, label, has_label, telemetry_enabled, has_telemetry)
 	if !patch_ok do return respond_error(err, req.request_id)
 	publish_bridge_changed(h.event_bus, bridge, "updated")
-	if has_telemetry && h.bridge_runtime_registry != nil {
-		// Hub-side opt-out for bridge_log frames follows the row, live or not.
-		project_service.bridge_runtime_registry_set_telemetry_enabled(h.bridge_runtime_registry, bridge.bridge_id, bridge.telemetry_enabled != "disabled")
-		if project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) {
-			enabled := bridge.telemetry_enabled == "enabled"
-			cmd_id := fmt.tprintf("cmd_tel_%d", time.to_unix_nanoseconds(time.now()))
-			cmd_payload := bridge_set_telemetry_payload(cmd_id, enabled, bridge.telemetry_enabled != "disabled")
-			defer delete(cmd_payload)
-			_, _ = bridge_runtime_service.send_runtime_command(h.bridge_runtime_registry, project_service.Runtime_Command{
-				bridge_id = bridge.bridge_id,
-				command_id = cmd_id,
-				body_json = cmd_payload,
-			})
-		}
-	}
+	if has_telemetry do bridge_telemetry_apply_preference(h, bridge.bridge_id, bridge_telemetry_effective(h, bridge))
 	b := strings.builder_make()
 	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
@@ -1910,14 +1897,15 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 	defer delete(catalog_etag)
 	// Cache the owner's switch on the connection BEFORE bridge_ready goes out: a
 	// bridge may flush its bridge_log ring in the very next frame.
-	project_service.bridge_runtime_registry_set_telemetry_enabled(h.bridge_runtime_registry, bridge.bridge_id, bridge.telemetry_enabled != "disabled")
-	_ = write_ws_text_frame_locked(h, bridge.bridge_id, client, bridge_ready_payload(bridge.bridge_id, hello.generation, hello.replaced_existing, catalog_etag, bridge.telemetry_enabled != "disabled", BRIDGE_HUB_HEARTBEAT_METADATA_OMISSION, BRIDGE_HUB_DIAGNOSTICS_FRAME_V1))
+	telemetry_enabled := bridge_telemetry_effective(h, bridge)
+	project_service.bridge_runtime_registry_set_telemetry_enabled(h.bridge_runtime_registry, bridge.bridge_id, telemetry_enabled)
+	_ = write_ws_text_frame_locked(h, bridge.bridge_id, client, bridge_ready_payload(bridge.bridge_id, hello.generation, hello.replaced_existing, catalog_etag, telemetry_enabled, BRIDGE_HUB_HEARTBEAT_METADATA_OMISSION, BRIDGE_HUB_DIAGNOSTICS_FRAME_V1, h.telemetry.ingest != nil))
 	// REQ-ENR-1: the disconnect path publishes offline; this is its counterpart, so
 	// the UI learns a bridge came (back) online — e.g. right after enrollment commit
 	// and service restart. The enroll-only socket returned long before this point.
 	bridge_publish_online_status(h, bridge)
 	if ext_err := bridge_extension_reconnected(h, bridge); ext_err.code != .None do fmt.eprintfln("extension reconnect failed bridge=%s: %s", bridge.bridge_id, ext_err.message)
-	if bridge.telemetry_enabled == "enabled" {
+	if telemetry_enabled {
 		cmd_id := fmt.tprintf("cmd_tel_%d", time.to_unix_nanoseconds(time.now()))
 		payload := bridge_set_telemetry_payload(cmd_id, true)
 		defer delete(payload)
@@ -2566,8 +2554,8 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		// Legacy diagnostic members are still ingested from Bridges that do not send
 		// bridge_diagnostics. Once this connection has delivered a snapshot, that frame
 		// owns the series and a stray legacy member must not overwrite it.
-		if !project_service.bridge_diagnostics_owns_generation(bridge_id, connection_generation) {
-			_ = bridge_apply_heartbeat_stats(bridge_id, text, connection)
+		if connection != nil && sync.atomic_load(&connection.telemetry_enabled) &&
+		   !project_service.bridge_diagnostics_owns_generation(bridge_id, connection_generation) {
 			bridge_apply_heartbeat_reliability(bridge_id, text)
 		}
 		project_service.bridge_runtime_registry_set_task_chain_search_status(
@@ -2606,7 +2594,11 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 	case "bridge_diagnostics":
 		// Plan §4.3: same socket auth and generation as heartbeat (checked on entry and
 		// again under the commit lock). Rejections are counted, never fatal.
-		_ = bridge_apply_diagnostics_frame(h.bridge_runtime_registry, bridge_id, connection_generation, text, connection)
+		if connection != nil && sync.atomic_load(&connection.telemetry_enabled) {
+			_ = bridge_apply_diagnostics_frame(h.bridge_runtime_registry, bridge_id, connection_generation, text, connection)
+		}
+	case contracts.BRIDGE_TELEMETRY_FRAME:
+		_ = bridge_telemetry_receive(h, connection, bridge_id, text, time.now()._nsec / 1_000_000)
 	case "agent_instance_status":
 		instance_id := json_string(text, "agent_instance_id")
 		state_seq := json_int(text, "state_seq", 0)
@@ -3568,15 +3560,15 @@ BRIDGE_HEARTBEAT_INTERVAL_SECONDS :: 45
 // connection (T3), so it may advertise heartbeat_metadata_omission to runtime sockets.
 BRIDGE_HUB_HEARTBEAT_METADATA_OMISSION :: true
 
-// heartbeat_stats tells the bridge whether to attach resource stats to its
-// heartbeats (plan 4.3): false only when the owner set telemetry_enabled=disabled.
+// heartbeat_stats carries the effective opt-in using the compatibility key
+// older bridges understand. New bridges never attach resource stats to beats.
 // heartbeat_metadata_omission is an ADVERTISEMENT only (contracts
 // BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION): it takes effect on a connection only when
 // that connection's hello also listed the feature. diagnostics_frame_v1 tells the Bridge
 // this hub accepts bridge_diagnostics (plan §4.3/§4.4); old Bridges ignore it, and a
 // Bridge that sees it may move its diagnostics out of the heartbeat. The enroll-only
 // socket, which never heartbeats, leaves both false.
-bridge_ready_payload :: proc(bridge_id: string, generation: int, replaced: bool, catalog_etag: string = "", heartbeat_stats := true, heartbeat_metadata_omission := false, diagnostics_frame_v1 := false) -> string {
+bridge_ready_payload :: proc(bridge_id: string, generation: int, replaced: bool, catalog_etag: string = "", heartbeat_stats := false, heartbeat_metadata_omission := false, diagnostics_frame_v1 := false, telemetry_window_v1 := false) -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"bridge_ready\",\"protocol_version\":1,\"payload\":{\"bridge_id\":\"")
 	write_handler_json_string(&b, bridge_id)
@@ -3593,6 +3585,7 @@ bridge_ready_payload :: proc(bridge_id: string, generation: int, replaced: bool,
 	strings.write_string(&b, "true" if heartbeat_metadata_omission else "false")
 	strings.write_string(&b, ",\"diagnostics_frame_v1\":")
 	strings.write_string(&b, "true" if diagnostics_frame_v1 else "false")
+	if telemetry_window_v1 do strings.write_string(&b, ",\"" + contracts.BRIDGE_TELEMETRY_FRAME + "\":true")
 	// This hub bounds the session by its credential and accepts in-band
 	// bridge_reauth after a refresh (bridge_ws_try_reauth).
 	strings.write_string(&b, ",\"credential_reauth\":true")
@@ -3631,14 +3624,9 @@ bridge_provider_catalog_version_payload :: proc(catalog_etag: string) -> string 
 	return strings.to_string(b)
 }
 
-// bridge_set_telemetry_payload carries TWO explicit switches so "inherit" means
-// the same thing at PATCH time as at hello time:
-//   enabled         — the local Telegraf exporter; true only for "enabled".
-//   heartbeat_stats — heartbeat resource stats AND bridge_log shipping; true
-//                     unless the owner chose "disabled" (same rule as
-//                     bridge_ready.heartbeat_stats).
-// Old bridges read only `enabled`; new bridges prefer `heartbeat_stats` and
-// fall back to `enabled` when the key is absent (old hubs).
+// Emit the effective setting in both fields for compatibility. Older bridges
+// may consult heartbeat_stats, while newer bridges use enabled as explicit
+// consent and keep resource statistics out of the heartbeat.
 bridge_set_telemetry_payload :: proc(command_id: string, enabled: bool, heartbeat_stats := true) -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"set_telemetry\",\"command_id\":\"")

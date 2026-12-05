@@ -18,6 +18,7 @@ import bridge_log_service "odin_test:hub/service/bridge_log"
 import project_service "odin_test:hub/service/project"
 import provider_service "odin_test:hub/service/provider"
 import iface "odin_test:hub/repository/iface"
+import sqlite "odin_test:hub/repository/sqlite"
 import platform "odin_test:hub/platform"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import taskchain_service "odin_test:hub/service/taskchain"
@@ -221,6 +222,20 @@ reaper_sweep_once :: proc(graph: ^App_Graph) {
 	}
 
 	if !reaper_auto_archive(graph) do sweep_ok = false
+
+	// Telemetry consent promises expiry, rather than the optional operator
+	// policy used for durable user-authored records. Retry on the next sweep
+	// after a failed pass.
+	if graph.bridge_handlers.telemetry.ingest != nil {
+		now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
+		if now_ms - graph.telemetry_last_prune_ms >= 60 * 60 * 1000 {
+			if sqlite.telemetry_prune(&graph.db, now_ms) {
+				graph.telemetry_last_prune_ms = now_ms
+			} else {
+				sweep_ok = false
+			}
+		}
+	}
 
 	// REQ-SHELL-14: sessions on a bridge that is never coming back. Rides THIS sweep
 	// for the same reason the retention pass above does — the loop already runs, and a
