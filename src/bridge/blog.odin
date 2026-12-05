@@ -100,14 +100,15 @@ blog_emit :: proc(level: Blog_Level, code: Blog_Code, fields: []Blog_Field, now_
 	}
 	line := blog_render_line(e, context.temp_allocator)
 	fmt.eprintln(line)
-	blog_enqueue(&blog_ring, e)
+	blog_enqueue(&blog_ring, e, require_opt_in = true)
 }
 
 // blog_enqueue merges into a matching pending entry or appends; overflow drops
 // the oldest and counts it.
-blog_enqueue :: proc(r: ^Blog_Ring, entry: Blog_Entry) {
+blog_enqueue :: proc(r: ^Blog_Ring, entry: Blog_Entry, require_opt_in := false) {
 	sync.mutex_lock(&r.mu)
 	defer sync.mutex_unlock(&r.mu)
+	if require_opt_in && !bridge_heartbeat_stats_enabled() do return
 	for i in 0 ..< r.len {
 		s := &r.slots[(r.head + i) % BLOG_RING_SLOTS]
 		if blog_entry_same_shape(s^, entry) {
@@ -127,6 +128,14 @@ blog_enqueue :: proc(r: ^Blog_Ring, entry: Blog_Entry) {
 	r.slots[(r.head + r.len) % BLOG_RING_SLOTS] = e
 	r.len += 1
 	if e.level == .Error do r.error_pending = true
+}
+
+blog_discard_pending :: proc() {
+	sync.mutex_lock(&blog_ring.mu)
+	defer sync.mutex_unlock(&blog_ring.mu)
+	blog_ring.slots = {}
+	blog_ring.head, blog_ring.len, blog_ring.dropped = 0, 0, 0
+	blog_ring.error_pending = false
 }
 
 blog_entry_same_shape :: proc(a, b: Blog_Entry) -> bool {

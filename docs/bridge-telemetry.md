@@ -1,0 +1,39 @@
+# Bridge telemetry
+
+Telemetry is off by default, including for existing accounts. A bridge's
+`inherit` setting follows its account setting. An explicit bridge override
+takes precedence. The old browser-local default is not imported as consent.
+Settings → Bridges shows the effective setting and asks for confirmation
+before switching off and deleting stored metrics.
+
+The resource sampler runs off the liveness loop. A consenting bridge sends
+at most one `bridge_telemetry_v1` frame for each completed 30-minute UTC
+window on the authenticated runtime WebSocket. The Hub advertises support
+in `bridge_ready`, accepts the completed window up to two minutes late,
+and checks current consent and window uniqueness in the same write as
+the rollups. The heartbeat does not carry the resource statistics. No
+queries, messages, paths, or free-form labels enter the metric store.
+Rollups expire after 90 days and are purged on opt-out or revoke. Uptime
+uses Hub-observed connection transitions and does not require consent.
+
+## Consumer contract
+
+- `GET /api/v1/me/widgets/activity` returns UTC dates in the existing
+  `ActivityWire` shape. `metric` can be `tasks_completed`, `active_chains`,
+  `agent_instances`, or `bridges_connected`. `days` defaults to 371.
+- `GET /api/v1/me/widgets/uptime` returns `UptimeWire` from Hub transitions.
+  `days` defaults to 30 and accepts 1–90. Unknown dates have state `none`
+  and do not count as downtime or uptime.
+- `GET /api/v1/me/widgets/recall` returns
+  `{ window_ms, bridges: [{ bridge_id, telemetry_enabled, windows }] }`.
+  A window entry contains `{ window_start_ms, row }`, where `row` contains
+  `metric`, `count`, `sum`, `min`, `max`, and histogram `buckets` when
+  applicable. Filter with `bridge_id` and/or `days` (1–7, default 1).
+  A bridge with telemetry off has no windows.
+
+The registry is in `src/contracts/bridge_telemetry.odin`. Recall latency
+histograms use non-cumulative buckets with inclusive upper bounds of
+1, 5, 20, 50, 100, 250, and 1,000 ms, plus overflow. Worker states are
+0 (off), 1 (warming), 2 (ready), and 3 (unavailable). Do not use average
+worker state as a status indicator. Recall event producers and widgets
+land as separate tasks.

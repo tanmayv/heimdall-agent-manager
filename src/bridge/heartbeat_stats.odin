@@ -7,11 +7,7 @@ import "core:sync"
 import "core:time"
 import contracts "odin_test:contracts"
 
-// Heartbeat resource stats (hub telemetry plan 4.3). Piggybacked on the existing
-// 45 s bridge_heartbeat as a `stats` object; the hub turns it into per-bridge
-// gauges. Nothing here opens a listener and nothing runs on its own cadence:
-// one `ps -A` fork per heartbeat (the same shape Telegraf's procstat does),
-// plus /proc reads on Linux.
+// Resource sampler for the separate opt-in telemetry window collector.
 //
 // Shape (all numbers are integers except cpu_s/load1; any field may be absent):
 //   {"rss":N,"pty_host_rss":N,"cpu_s":F,"host_mem_total":N,"host_mem_avail":N,
@@ -19,13 +15,18 @@ import contracts "odin_test:contracts"
 //
 // Governed by the hub's telemetry_enabled switch: bridge_ready carries
 // heartbeat_stats:false for a bridge whose owner opted out, and set_telemetry
-// toggles it at runtime. Default is ON so old hubs (no field) still get stats.
+// toggles it at runtime. Before permission is negotiated the default is off.
 
 @(private = "file")
-heartbeat_stats_enabled: bool = true
+heartbeat_stats_enabled: bool
 
 bridge_heartbeat_stats_set_enabled :: proc(enabled: bool) {
 	sync.atomic_store(&heartbeat_stats_enabled, enabled)
+	if !enabled {
+		bridge_telemetry_discard()
+		blog_discard_pending()
+		bridge_diagnostics_discard()
+	}
 }
 
 bridge_heartbeat_stats_enabled :: proc() -> bool {

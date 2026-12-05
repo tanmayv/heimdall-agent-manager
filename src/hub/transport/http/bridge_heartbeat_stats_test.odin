@@ -182,10 +182,10 @@ test_heartbeat_stats_number_parsing :: proc(t: ^testing.T) {
 
 @(test)
 test_bridge_ready_payload_carries_heartbeat_stats_flag :: proc(t: ^testing.T) {
-	on := bridge_ready_payload("brg_x", 1, false, "etag")
+	on := bridge_ready_payload("brg_x", 1, false, "etag", true)
 	defer delete(on)
-	off := bridge_ready_payload("brg_x", 1, false, "etag", false)
+	off := bridge_ready_payload("brg_x", 1, false, "etag")
 	defer delete(off)
-	testing.expect(t, strings.contains(on, `"heartbeat_stats":true`), "default on")
-	testing.expect(t, strings.contains(off, `"heartbeat_stats":false`), "off when telemetry disabled")
+	testing.expect(t, strings.contains(on, `"heartbeat_stats":true`), "effective opt-in")
+	testing.expect(t, strings.contains(off, `"heartbeat_stats":false`), "default off")
 }

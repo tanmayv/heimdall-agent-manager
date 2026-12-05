@@ -282,7 +282,7 @@ test_ready_settings_tolerate_older_hub_payloads :: proc(t: ^testing.T) {
 	// setting falls back to its default instead of keeping the previous session's.
 	bridge_hub_apply_ready_settings(`{"type":"bridge_ready","bridge_id":"brg_x","catalog_etag":"e1"}`)
 	testing.expect_value(t, sync.atomic_load(&bridge_hub_heartbeat_interval_ns), i64(BRIDGE_HUB_HEARTBEAT_INTERVAL))
-	testing.expect(t, bridge_heartbeat_stats_enabled(), "stats default on")
+	testing.expect(t, !bridge_heartbeat_stats_enabled(), "no consent inferred from an older Hub")
 	testing.expect(t, !sync.atomic_load(&bridge_hub_credential_reauth_supported), "reauth off without the flag")
 
 	testing.expect(t, !sync.atomic_load(&bridge_hub_heartbeat_metadata_omission), "metadata omission off without the flag")
