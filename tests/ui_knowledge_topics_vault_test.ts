@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { keyringFromHex } from './helpers/vaultTestKeyring.ts';
 import { installFetchCapture, installWindowShim } from './helpers/vaultEndpointHarness.ts';
 import { encryptVaultText } from '../src/ui/utils/vaultCrypto.ts';
-import { knowledgeKeyTag, listKnowledgeTopics, openKnowledgeTopic, writeKnowledgeTopic, type KnowledgeTopic } from '../src/ui/api/endpoints/knowledgeTopics.ts';
+import { knowledgeKeyTag, listKnowledgeTopics, openKnowledgeTopic, setKnowledgeTopicArchived, writeKnowledgeTopic, type KnowledgeTopic } from '../src/ui/api/endpoints/knowledgeTopics.ts';
 
 const key = await keyringFromHex('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
 const topic: KnowledgeTopic = {
@@ -148,4 +148,39 @@ test('Automatic diagnostics and file provenance open without treating malformed 
   const validAnswer = await openKnowledgeTopic({ ...row, sealed_health: malformed }, key);
   assert.deepEqual(validAnswer.health, { possibly_stale: false, retrieved_never_cited: false });
   assert.equal(validAnswer.sections.length, 1);
+});
+
+test('Knowledge hides archived topics by default and restores them with a revision-bound write', async () => {
+  installWindowShim();
+  const savedFetch = globalThis.fetch;
+  try {
+    const { key: slug, ...header } = topic.header;
+    const archived = {
+      topic_id: 'ktop_archived', project_id: 'proj_example', template_id: '', revision: 3, archived: true,
+      header: await encryptVaultText(JSON.stringify(header), key), sealed_key: await encryptVaultText(slug, key),
+    };
+    const queries: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      queries.push(url);
+      return new Response(JSON.stringify({ data: { topics: [archived, {
+        ...archived, topic_id: 'ktop_active', archived: false,
+      }], next_id: '' } }));
+    }) as typeof fetch;
+    const active = await listKnowledgeTopics('proj_example', key);
+    assert.deepEqual(active.map((row) => row.topic_id), ['ktop_active']);
+    const both = await listKnowledgeTopics('proj_example', key, undefined, true);
+    assert.deepEqual(both.map((row) => [row.topic_id, row.archived]), [['ktop_archived', true], ['ktop_active', false]]);
+    assert.doesNotMatch(queries[0], /include_archived/);
+    assert.match(queries[1], /include_archived=true/);
+
+    const capture = installFetchCapture();
+    await setKnowledgeTopicArchived(both[0], false);
+    await setKnowledgeTopicArchived(both[1], true);
+    assert.deepEqual(capture.requests.map((req) => req.body.write), [
+      { action: 'unarchive', topic_id: 'ktop_archived', expected_revision: 3 },
+      { action: 'archive', topic_id: 'ktop_active', expected_revision: 3 },
+    ]);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
 });

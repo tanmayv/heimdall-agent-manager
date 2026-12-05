@@ -1,12 +1,40 @@
 import React from 'react';
 import { useSelector } from 'react-redux';
-import type { Card } from '../../api/endpoints/cards';
+import type { Card, CardOperation } from '../../api/endpoints/cards';
 import { openKnowledgeTopic, type KnowledgeTopic } from '../../api/endpoints/knowledgeTopics';
+import { decryptVaultText, type VaultKeyring } from '../../utils/vaultCrypto';
 import { selectActiveVaultKey } from '../../store/vaultSlice';
 
 export default function KnowledgeTopicPreview({ card }: { card: Card }) {
   const key = useSelector(selectActiveVaultKey);
-  const op = card.operations.find((op) => op.op === 'topic.change');
+  const ops = card.operations.filter((op) => op.op === 'topic.change' && op.write);
+  const archiveAction = ops[0]?.write?.action;
+  const lifecycle = archiveAction === 'archive' || archiveAction === 'unarchive';
+  return <div className="grid gap-2 text-sm">
+    {lifecycle && <p>{archiveAction === 'archive'
+      ? 'Archived topics are hidden from the default topic list and from recall. You can restore them later.'
+      : 'Unarchiving returns this topic to topic lists and recall.'}</p>}
+    {lifecycle && card.rationale && key && <ArchiveReason reason={card.rationale} vaultKey={key} />}
+    {ops.map((op) => <TopicChange key={op.write.topic_id} op={op} project={card.project_id} vaultKey={key} />)}
+  </div>;
+}
+
+function ArchiveReason({ reason, vaultKey }: { reason: string; vaultKey: VaultKeyring }) {
+  const [value, setValue] = React.useState<{ reason: string; vaultKey: VaultKeyring; text?: string }>();
+  React.useEffect(() => {
+    let stale = false;
+    decryptVaultText(reason, vaultKey).then((text) => {
+      if (!stale) setValue({ reason, vaultKey, text });
+    }).catch(() => {
+      if (!stale) setValue({ reason, vaultKey });
+    });
+    return () => { stale = true; };
+  }, [reason, vaultKey]);
+  if (value?.reason !== reason || value.vaultKey !== vaultKey) return null;
+  return value.text ? <p className="whitespace-pre-wrap">{value.text}</p> : <p>The archive reason could not be opened.</p>;
+}
+
+function TopicChange({ op, project, vaultKey: key }: { op: CardOperation; project: string; vaultKey?: VaultKeyring | null }) {
   const change = op?.write;
   const [read, setRead] = React.useState<{ key: typeof key; change: typeof change; topic?: KnowledgeTopic }>();
   React.useEffect(() => {
@@ -14,10 +42,10 @@ export default function KnowledgeTopicPreview({ card }: { card: Card }) {
     let stale = false;
     openKnowledgeTopic({
       topic_id: change.topic_id,
-      project_id: card.project_id,
+      project_id: project,
       template_id: '',
       revision: change.expected_revision,
-      header: change.header,
+      header: op.preview_header || change.header,
       sealed_key: op?.sealed_key,
       sections: change.sections,
     }, key).then((topic) => {
@@ -26,12 +54,18 @@ export default function KnowledgeTopicPreview({ card }: { card: Card }) {
       if (!stale) setRead({ key, change });
     });
     return () => { stale = true; };
-  }, [key, change, card.project_id, op?.sealed_key]);
+  }, [key, change, project, op.preview_header, op.sealed_key]);
   if (!change) return null;
-  if (!key) return <p>Unlock the vault to read the proposed change.</p>;
+  if (!key) return <p>Unlock the vault to read the proposed change for {change.topic_id}.</p>;
   if (read?.change !== change || read?.key !== key) return <p>Opening proposed change…</p>;
   const topic = read.topic;
-  if (!topic || topic.unreadableSections) return <p>The full proposal could not be opened.</p>;
+  if (!topic || topic.unreadableSections) return <p>The full proposal for {change.topic_id} could not be opened.</p>;
+  if (change.action === 'archive' || change.action === 'unarchive') {
+    return <div>
+      <p className="font-semibold">{topic.header.title}</p>
+      <p className="text-muted">{topic.header.key}</p>
+    </div>;
+  }
   return <section className="grid gap-2 text-sm">
     <p className="font-semibold">{topic.header.title}</p>
     <p className="text-muted">{topic.header.key} · {topic.header.pinned ? 'Pinned' : 'Not pinned'}</p>

@@ -8,6 +8,7 @@ import "core:testing"
 import contracts "odin_test:contracts"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import topicvault "odin_test:lib/topicvault"
 import vault "odin_test:lib/vault"
 
 // An update with no usable envelope must suppress the old terms, not index
@@ -185,4 +186,60 @@ recall_feed_indexed_children_follow_current_parent_state :: proc(t: ^testing.T) 
 	defer task_chain_search_hits_destroy(current)
 	testing.expect(t, current_ok && len(current) == 4)
 	for hit in current do testing.expect_value(t, hit.status, "done")
+}
+
+@(test)
+recall_feed_topic_archive_removes_search_and_bootstrap_then_restores :: proc(t: ^testing.T) {
+	conn, opened, _ := sqlite.open(":memory:")
+	if !testing.expect(t, opened) do return
+	defer sqlite.close(&conn)
+	migrated, migrate_err := sqlite.run_migrations(&conn)
+	if !testing.expect(t, migrated, migrate_err.message) do return
+	content_impl: sqlite.Content_Repo_SQLite
+	topics := sqlite.new_content_repository(&content_impl, &conn)
+	feed_impl: sqlite.Taskchain_Repo_SQLite
+	feed := sqlite.new_taskchain_repository(&feed_impl, &conn)
+	index, ready := task_chain_search_index_open()
+	if !testing.expect(t, ready) do return
+	defer task_chain_search_index_close(&index)
+	kr := kt_bridge_test_key()
+	defer vault.keyring_wipe(&kr)
+	header, _ := topicvault.seal_header({title="Canary rotation",pinned=true}, &kr)
+	key, _ := vault.seal_string("canary-rotation", &kr, context.temp_allocator)
+	section, _ := topicvault.seal(contracts.Topic_Section{title="Rollout",claims={{text="Tantalum canary"}}}, &kr)
+	id :: "ktop_canary"
+	row := contracts.Topic_Sealed{topic_id=id, header=header, sealed_key=key, sections={section}}
+	tag :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if !testing.expect(t, topics.create_topic(topics.ctx,"owner",row,tag).code == .None) do return
+
+	cursor: i64
+	for phase in 0..<3 {
+		page, err := iface.taskchain_recall_feed_page(&feed, "owner", cursor, 10, true)
+		if !testing.expect(t, err.code == .None && len(page.documents) == 1, err.message) do return
+		doc := page.documents[0]
+		archived := phase == 1
+		testing.expect(t, doc.id == id && doc.operation == ("delete" if archived else "upsert"))
+		if archived {
+			testing.expect(t, doc.topic.header == "" && doc.topic.sealed_key == "" && len(doc.topic.sections) == 0)
+			// An already archived row must not hydrate even from a historical upsert.
+			replay, replay_err := iface.taskchain_recall_feed_page(&feed, "owner", 0, 10, true)
+			testing.expect(t, replay_err.code == .None && len(replay.documents) == 2 &&
+				replay.documents[0].operation == "delete" && replay.documents[0].topic.header == "")
+		}
+		raw, enc := json.marshal(struct{data: contracts.Recall_Feed_Page}{page}, allocator=context.temp_allocator)
+		if !testing.expect(t, enc == nil) do return
+		wire, ok := bridge_recall_feed_decode(string(raw))
+		if !testing.expect(t, ok && recall_feed_apply_page(&index, wire, "owner", &kr)) do return
+		hits, queried := task_chain_search_index_query_filtered(&index, "tantalum", {owner="owner",kinds="topic-section"}, 5)
+		testing.expect(t, queried && len(hits) == (0 if archived else 1))
+		task_chain_search_hits_destroy(hits)
+		suffix := recall_bootstrap_topic_suffix(&index, "owner", "tantalum", {})
+		testing.expect(t, strings.contains(suffix, "Canary rotation") == !archived)
+		recall_feed_destroy_plain(suffix)
+		cursor = page.next_revision
+		if phase < 2 {
+			change := topics.set_topic_archived(topics.ctx, "owner", id, i64(phase+1), !archived, "")
+			if !testing.expect(t, change.code == .None, change.message) do return
+		}
+	}
 }

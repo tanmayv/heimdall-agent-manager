@@ -69,7 +69,8 @@ topic_automation_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		if lookup.code != .None do return respond_error(lookup, req.request_id)
 		if w.action == "health" {
 			if w.header != "" || len(w.sections) != 0 || w.freshness != "" || w.sealed_key != "" || w.key_tag != "" ||
-			   w.project_id != "" || w.template_id != "" || input.review_text != "" || input.proposal_tag != "" {
+			   w.project_id != "" || w.template_id != "" || len(w.topic_ids) != 0 || w.sealed_reason != "" ||
+			   input.review_text != "" || input.proposal_tag != "" {
 				return respond_error(domain.domain_error(.Validation_Failed, "invalid sealed knowledge topic status"), req.request_id)
 			}
 			err := content.topic_automation_health(h.content, auth, row, w.expected_revision, input.sealed_health)

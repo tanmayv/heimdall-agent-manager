@@ -84,8 +84,20 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 		return bridge_topic_bad(request_id, "Invalid knowledge topic routing ID")
 	}
 
+	if method == "agent.topic.archive" || method == "agent.topic.unarchive" {
+		action := strings.trim_prefix(method, "agent.topic.")
+		wire, failure := topicvault.archive_write(action, input, kr)
+		if failure != "" do return bridge_topic_bad(request_id, failure)
+		relay := bridge_topics_fetch(rec, fetch, nil, &wire)
+		defer delete(relay.body)
+		if !relay.ok || relay.status != 200 do return bridge_topic_fail(request_id, relay)
+		result: contracts.Topic_Write_Result
+		if !bridge_topic_decode(relay.body, &result) || result.card_id == "" do return bridge_topic_bad(request_id, "Invalid topic archive proposal from Hub")
+		return bridge_topic_reply(request_id, result)
+	}
+	include := "true" if input.include_archived else ""
 	if method == "agent.topic.list" {
-		relay := bridge_topics_fetch(rec, fetch, {{"project_id", input.project_id}, {"after_id", input.after_id}})
+		relay := bridge_topics_fetch(rec, fetch, {{"project_id", input.project_id}, {"after_id", input.after_id}, {"include_archived", include}})
 		defer delete(relay.body)
 		if !relay.ok || relay.status != 200 do return bridge_topic_fail(request_id, relay)
 		page: contracts.Topic_Page
@@ -130,7 +142,7 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 		current.header.pinned = input.pinned
 	} else {
 		if input.topic_id == "" do return bridge_topic_bad(request_id, "A topic ID is required")
-		relay := bridge_topics_fetch(rec, fetch, {{"topic_id", input.topic_id}})
+		relay := bridge_topics_fetch(rec, fetch, {{"topic_id", input.topic_id}, {"include_archived", include if method == "agent.topic.show" else ""}})
 		defer delete(relay.body)
 		if !relay.ok || relay.status != 200 do return bridge_topic_fail(request_id, relay)
 		row: contracts.Topic_Sealed
@@ -139,7 +151,7 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 		if !opened do return bridge_topic_bad(request_id, "Could not open the knowledge topic")
 		current = view
 		if method == "agent.topic.show" {
-			if retrieved != nil do retrieved^ = current.topic_id
+			if retrieved != nil && !current.archived do retrieved^ = current.topic_id
 			return bridge_topic_reply(request_id, current)
 		}
 		w.write.topic_id = current.topic_id

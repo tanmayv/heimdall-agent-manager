@@ -1,6 +1,7 @@
 package card
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -20,6 +21,7 @@ Topic_Card_Operation :: struct {
 	op, label: string,
 	write: contracts.Topic_Write,
 	sealed_key: string,
+	preview_header: string `json:"preview_header,omitempty"`,
 }
 
 propose_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, w: contracts.Topic_Write, review_text: string, automation_tag := "") -> (contracts.Topic_Write_Result, domain.Domain_Error) {
@@ -28,7 +30,13 @@ propose_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, w: 
 		return {}, domain.domain_error(.Forbidden, "only agents propose knowledge topic changes")
 	}
 	if !automatic && automation_tag != "" do return {}, domain.domain_error(.Validation_Failed, "invalid automation tag")
-	if (w.action != "replace" && w.action != "pin" && w.action != "metadata") || w.project_id != "" || w.template_id != "" || w.key_tag != "" || w.sealed_key != "" || w.freshness != "" ||
+	if contracts.topic_archive_action(w.action) {
+		if automatic || auth.kind != .Instance_Token || review_text != "" {
+			return {}, domain.domain_error(.Forbidden, "only agent instances can propose knowledge topic archiving")
+		}
+		return propose_topic_archive(s, auth, w)
+	}
+	if len(w.topic_ids) != 0 || w.sealed_reason != "" || (w.action != "replace" && w.action != "pin" && w.action != "metadata") || w.project_id != "" || w.template_id != "" || w.key_tag != "" || w.sealed_key != "" || w.freshness != "" ||
 	   (w.action != "replace" && len(w.sections) != 0) || len(review_text) > contracts.TOPIC_SECTION_LIMIT || !taskseal.is_sealed(review_text) {
 		return {}, domain.domain_error(.Validation_Failed, "invalid sealed knowledge topic proposal")
 	}
@@ -36,7 +44,7 @@ propose_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, w: 
 	row, err := content.get_topic(s.content, auth, w.topic_id)
 	if err.code != .None do return {}, err
 	if row.revision != w.expected_revision do return {}, domain.domain_error(.Conflict, "knowledge topic changed; reload and try again")
-	ops, enc_err := json.marshal([1]Topic_Card_Operation{{"topic.change", "Apply the proposed knowledge topic change", w, row.sealed_key}}, allocator = context.temp_allocator)
+	ops, enc_err := json.marshal([1]Topic_Card_Operation{{op="topic.change", label="Apply the proposed knowledge topic change", write=w, sealed_key=row.sealed_key}}, allocator = context.temp_allocator)
 	if enc_err != nil do return {}, domain.domain_error(.Internal_Error, "could not encode knowledge topic proposal")
 	now := platform.clock_now(s.clock)
 	id: domain.Card_ID
@@ -62,6 +70,39 @@ propose_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, w: 
 	return {topic_id=row.topic_id, revision=row.revision, card_id=string(id)}, {}
 }
 
+propose_topic_archive :: proc(s: ^Card_Service, auth: contracts.Auth_Context, w: contracts.Topic_Write) -> (contracts.Topic_Write_Result, domain.Domain_Error) {
+	rows, err := content.topic_archive_targets(s.content, auth, w)
+	if err.code != .None do return {}, err
+	ops := make([]Topic_Card_Operation, len(rows), context.temp_allocator)
+	ids := make([]string, len(rows), context.temp_allocator)
+	archive := w.action == "archive"
+	label := "Archive knowledge topic" if archive else "Unarchive knowledge topic"
+	title := label
+	if len(rows) > 1 do title = fmt.tprintf("Archive %d knowledge topics", len(rows))
+	project := rows[0].project_id
+	for row, i in rows {
+		ids[i] = row.topic_id
+		if project != row.project_id do project = ""
+		ops[i] = {
+			op="topic.change", label=label,
+			write={action=w.action, topic_id=row.topic_id, expected_revision=row.revision, sealed_reason=w.sealed_reason},
+			sealed_key=row.sealed_key, preview_header=row.header,
+		}
+	}
+	raw, enc_err := json.marshal(ops, allocator=context.temp_allocator)
+	if enc_err != nil do return {}, domain.domain_error(.Internal_Error, "could not encode knowledge topic proposal")
+	now := platform.clock_now(s.clock)
+	c := domain.Card{
+		card_id=domain.Card_ID(platform.generate_id(s.ids, "crd_")), owner_user_id=domain.User_ID(auth.user_id),
+		project_id=domain.Project_ID(project), title=title, rationale=w.sealed_reason, kind=domain.CARD_KIND_APPROVAL,
+		scope=domain.CARD_SCOPE_PROJECT, provider=TOPIC_CHANGE_PROVIDER, status=domain.CARD_STATUS_PENDING,
+		operations_json=string(raw), created_at=now, updated_at=now, confidence=1,
+	}
+	if _, saved, save_err := iface.card_create(s.cards, c); !saved do return {}, save_err
+	notify_card_changed(s, c.owner_user_id, c.kind, c.card_id)
+	return {topic_id=ids[0], revision=rows[0].revision, topic_ids=ids if len(ids)>1 else nil, card_id=string(c.card_id)}, {}
+}
+
 // Commit topic update and consume the proposal together. Neither accepted
 // nor rejected cards retain a copy of the candidate topic.
 decide_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.Card_ID, accept: bool) -> (domain.Card, bool, domain.Domain_Error) {
@@ -78,10 +119,23 @@ decide_topic_change :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: 
 	if accept {
 		ops: []Topic_Card_Operation
 		if json.unmarshal_string(c.operations_json, &ops, allocator=context.temp_allocator) != nil ||
-		   len(ops) != 1 || ops[0].op != "topic.change" {
+		   len(ops) == 0 || len(ops) > contracts.TOPIC_ARCHIVE_BATCH_LIMIT {
 			return {}, false, domain.domain_error(.Validation_Failed, "invalid knowledge topic proposal")
 		}
-		if _, apply_err := content.topic_apply(s.content, auth, ops[0].write); apply_err.code != .None do return {}, false, apply_err
+		action := ops[0].write.action
+		for op in ops {
+			if op.op != "topic.change" || op.write.action != action || (len(ops) > 1 && action != "archive") ||
+			   op.write.topic_id == "" || len(op.write.topic_ids) != 0 {
+				return {}, false, domain.domain_error(.Validation_Failed, "invalid knowledge topic proposal")
+			}
+			apply_err: domain.Domain_Error
+			if contracts.topic_archive_action(action) {
+				_, apply_err = content.topic_archive_in_uow(s.content, &uow, auth, op.write)
+			} else {
+				_, apply_err = content.topic_apply(s.content, auth, op.write)
+			}
+			if apply_err.code != .None do return {}, false, apply_err
+		}
 	}
 	c.status = domain.CARD_STATUS_ACCEPTED if accept else domain.CARD_STATUS_REJECTED
 	c.updated_at = platform.clock_now(s.clock)

@@ -10,8 +10,12 @@ knowledge_topics_read_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Agent_Action_Handlers)(ctx)
 	auth, ok, resp := require_auth_any(h.auth, req)
 	if !ok do return resp
+	include := query_value(req.query, "include_archived")
+	if include != "" && include != "true" && include != "false" {
+		return respond_error(domain.domain_error(.Validation_Failed, "invalid include_archived flag"), req.request_id)
+	}
 	if id := query_value(req.query, "topic_id"); id != "" {
-		row, err := content.get_topic(h.content, auth, id)
+		row, err := content.get_topic(h.content, auth, id, include == "true")
 		if err.code != .None do return respond_error(err, req.request_id)
 		return respond_success_typed(row, req.request_id, auth_ctx_server_time(req))
 	}
@@ -19,7 +23,7 @@ knowledge_topics_read_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if after != "" && !contracts.topic_id_valid(after) {
 		return respond_error(domain.domain_error(.Validation_Failed, "invalid topic cursor"), req.request_id)
 	}
-	page, err := content.list_topics(h.content, auth, query_value(req.query, "project_id"), after)
+	page, err := content.list_topics(h.content, auth, query_value(req.query, "project_id"), after, include == "true")
 	if err.code != .None do return respond_error(err, req.request_id)
 	return respond_success_typed(page, req.request_id, auth_ctx_server_time(req))
 }
@@ -40,6 +44,14 @@ knowledge_topics_write_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		result, err = content.create_topic(h.content, auth, w.write)
 	case "append":
 		result, err = content.topic_apply(h.content, auth, w.write)
+	case "archive", "unarchive":
+		if w.review_text != "" {
+			err = domain.domain_error(.Validation_Failed, "set sealed_reason for a topic archive request")
+		} else if auth.kind == .Instance_Token {
+			result, err = card.propose_topic_change(h.cards, auth, w.write, "")
+		} else {
+			result, err = content.topic_archive(h.content, auth, w.write)
+		}
 	case "replace", "metadata", "pin":
 		if auth.kind == .Instance_Token {
 			result, err = card.propose_topic_change(h.cards, auth, w.write, w.review_text)

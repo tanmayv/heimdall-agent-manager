@@ -908,6 +908,7 @@ MIGRATION_326_RECALL_TOPICS_CHAT :: #load("migrations/326_recall_topics_chat.sql
 MIGRATION_324_KNOWLEDGE_TOPICS :: #load("migrations/324_knowledge_topics.sql", string)
 MIGRATION_327_CHAIN_AUTO_ARCHIVE :: #load("migrations/327_chain_auto_archive.sql", string)
 MIGRATION_325_RECALL_COMPLETION :: #load("migrations/325_recall_completion.sql", string)
+MIGRATION_329_KNOWLEDGE_TOPIC_ARCHIVE :: #load("migrations/329_knowledge_topic_archive.sql", string)
 MIGRATION_328_TOPIC_ENRICHMENT :: #load("migrations/328_topic_enrichment.sql", string)
 
 MIGRATION_322_RECALL_FILTER_METADATA :: #load("migrations/322_recall_filter_metadata.sql", string)
@@ -1293,6 +1294,7 @@ migration_order :: [?]string {
 	"326_recall_topics_chat.sql",
 	"327_chain_auto_archive.sql",
 	"328_topic_enrichment.sql",
+	"329_knowledge_topic_archive.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1897,7 +1899,7 @@ run_migrations :: proc(
 			)
 		}
 		if !exec(conn, sql) {
-			if name == "actions_007_filter_tree.sql" || name == "actions_001_reset.sql" || name == "169_provider_profiles.sql" || name == "211_provider_transport.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "215_bots_whatsapp.sql" || name == "216_bots_media.sql" || name == "218_acp_adapter_install.sql" || name == "events_006_instance_subscriptions.sql" || name == "events_007_entity_versions.sql" || name == "260_drop_fleet_roles.sql" || name == "263_task_merge_pending.sql" || name == "266_instance_runtime_transport_override.sql" || name == "267_reconfiguration_waiting_for_idle.sql" || name == "269_profile_transport.sql" || name == "271_reply_origin.sql" || name == "319_bootstrap_memory_budget.sql" || name == "320_recall_search_feed.sql" || name == "321_memory_lifecycle.sql" do _ = exec(conn, "ROLLBACK;")
+			if name == "actions_007_filter_tree.sql" || name == "actions_001_reset.sql" || name == "169_provider_profiles.sql" || name == "211_provider_transport.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "215_bots_whatsapp.sql" || name == "216_bots_media.sql" || name == "218_acp_adapter_install.sql" || name == "events_006_instance_subscriptions.sql" || name == "events_007_entity_versions.sql" || name == "260_drop_fleet_roles.sql" || name == "263_task_merge_pending.sql" || name == "266_instance_runtime_transport_override.sql" || name == "267_reconfiguration_waiting_for_idle.sql" || name == "269_profile_transport.sql" || name == "271_reply_origin.sql" || name == "319_bootstrap_memory_budget.sql" || name == "320_recall_search_feed.sql" || name == "321_memory_lifecycle.sql" || name == "329_knowledge_topic_archive.sql" do _ = exec(conn, "ROLLBACK;")
 			delete(sql)
 			return false, domain.domain_error(
 				.Internal_Error,
@@ -1942,6 +1944,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "324_knowledge_topics.sql" do return strings.clone(MIGRATION_324_KNOWLEDGE_TOPICS)
 	if name == "327_chain_auto_archive.sql" do return strings.clone(MIGRATION_327_CHAIN_AUTO_ARCHIVE)
 	if name == "325_recall_completion.sql" do return strings.clone(MIGRATION_325_RECALL_COMPLETION)
+	if name == "329_knowledge_topic_archive.sql" do return strings.clone(MIGRATION_329_KNOWLEDGE_TOPIC_ARCHIVE)
 	if name == "328_topic_enrichment.sql" do return strings.clone(MIGRATION_328_TOPIC_ENRICHMENT)
 	if name == "322_recall_filter_metadata.sql" do return strings.clone(MIGRATION_322_RECALL_FILTER_METADATA)
 	if name == "323_recall_history_invalidations.sql" do return strings.clone(MIGRATION_323_RECALL_HISTORY)

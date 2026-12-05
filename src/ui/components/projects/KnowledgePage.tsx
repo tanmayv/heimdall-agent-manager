@@ -1,12 +1,12 @@
 import React from 'react';
 import { useSelector } from 'react-redux';
-import { Alert, Button, PageShell, Text } from '@ui';
+import { Alert, Button, Checkbox, PageShell, Text } from '@ui';
 import { selectActiveVaultKey } from '../../store/vaultSlice';
 import { buildRouteHash } from '../../utils/appLocation';
 import { useProjectDetail } from './ProjectDetail';
 import { projectTitle } from './projectModel';
 import {
-  claimSourceKinds, getKnowledgeTopic, listKnowledgeTopics, writeKnowledgeTopic,
+  claimSourceKinds, getKnowledgeTopic, listKnowledgeTopics, setKnowledgeTopicArchived, writeKnowledgeTopic,
   type ClaimSource, type KnowledgeTopic, type TopicSection,
 } from '../../api/endpoints/knowledgeTopics';
 
@@ -33,6 +33,7 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
   const [busy, setBusy] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
   const [revision, setRevision] = React.useState(0);
+  const [showArchived, setShowArchived] = React.useState(false);
   const activeKey = React.useRef(key);
   activeKey.current = key;
 
@@ -43,7 +44,7 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
     setError('');
     if (!key) { setLoading(false); return () => abort.abort(); }
     setLoading(true);
-    listKnowledgeTopics(projectId, key, abort.signal).then((data) => {
+    listKnowledgeTopics(projectId, key, abort.signal, showArchived).then((data) => {
       if (!abort.signal.aborted) setRows(data);
     }).catch((e) => {
       if (!abort.signal.aborted) setError(message(e));
@@ -51,7 +52,7 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
       if (!abort.signal.aborted) setLoading(false);
     });
     return () => abort.abort();
-  }, [key, projectId, revision]);
+  }, [key, projectId, revision, showArchived]);
 
   const perform = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -85,7 +86,9 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
     });
   };
   const project = record ? projectTitle(record) : 'Project';
-  const sorted = [...rows].sort((a, b) => Number(b.header.pinned) - Number(a.header.pinned) || a.header.title.localeCompare(b.header.title));
+  const sorted = rows.filter((row) => showArchived || !row.archived).sort((a, b) =>
+    Number(Boolean(a.archived)) - Number(Boolean(b.archived)) ||
+    Number(b.header.pinned) - Number(a.header.pinned) || a.header.title.localeCompare(b.header.title));
 
   return <PageShell rhythm="banded" width="content" title="Knowledge"
     description={`Current answers and their sources for ${project}, plus global topics.`}
@@ -157,21 +160,31 @@ export default function KnowledgePage({ projectId }: { projectId: string }) {
         </div>
         {draft.sections.length === 0 && <Text tone="muted">You can save the question now and add an answer later.</Text>}
       </form> : <div className="grid gap-3">
+        <Checkbox size="sm" label="Show archived" checked={showArchived} onChange={setShowArchived} disabled={busy}
+          data-debug-id="knowledge-show-archived" />
         {!loading && !sorted.length && <Text>No topics yet. Add a question your team comes back to.</Text>}
         {sorted.map(({ header, ...row }) => <article key={row.topic_id} className="grid gap-1 rounded border border-current/20 p-3">
           <h2 className="font-semibold">{header.title}</h2>
-          <Text tone="muted">{row.locked ? 'Vault key unavailable · ' : ''}{row.project_id ? 'Project' : 'Global'} · {header.key}{row.template_id ? ` · ${row.template_id}` : ''}{header.pinned ? ' · Pinned' : ''}{row.health?.possibly_stale ? ' · Possibly stale' : ''}{row.health?.retrieved_never_cited ? ' · Retrieved, never cited' : ''}</Text>
-          <div className="flex gap-2">
-            <Button variant="secondary" disabled={busy || row.locked} data-debug-id={`knowledge-open-${row.topic_id}`}
+          <Text tone="muted">{row.archived ? 'Archived · ' : ''}{row.locked ? 'Vault key unavailable · ' : ''}{row.project_id ? 'Project' : 'Global'} · {header.key}{row.template_id ? ` · ${row.template_id}` : ''}{header.pinned ? ' · Pinned' : ''}{row.health?.possibly_stale ? ' · Possibly stale' : ''}{row.health?.retrieved_never_cited ? ' · Retrieved, never cited' : ''}</Text>
+          <div className="flex flex-wrap gap-2">
+            {!row.archived && <>
+              <Button variant="secondary" disabled={busy || loading || row.locked} data-debug-id={`knowledge-open-${row.topic_id}`}
+                onClick={() => void perform(async () => {
+                  const latest = await getKnowledgeTopic(row.topic_id, key);
+                  if (activeKey.current === key) { setOriginalSections(latest.sections); setDraft(latest); }
+                })}>View / edit</Button>
+              <Button variant="secondary" disabled={busy || loading || row.locked} data-debug-id={`knowledge-toggle-pin-${row.topic_id}`}
+                onClick={() => void perform(async () => {
+                  await writeKnowledgeTopic({ action: 'pin', topic: { ...row, header: { ...header, pinned: !header.pinned, last_updated: now() } } }, key);
+                  if (activeKey.current === key) setRevision((r) => r + 1);
+                })}>{header.pinned ? 'Unpin' : 'Pin'}</Button>
+            </>}
+            <Button size="sm" variant="secondary" disabled={busy || loading}
+              data-debug-id={`knowledge-${row.archived ? 'unarchive' : 'archive'}-${row.topic_id}`}
               onClick={() => void perform(async () => {
-                const latest = await getKnowledgeTopic(row.topic_id, key);
-                if (activeKey.current === key) { setOriginalSections(latest.sections); setDraft(latest); }
-              })}>View / edit</Button>
-            <Button variant="secondary" disabled={busy || row.locked} data-debug-id={`knowledge-toggle-pin-${row.topic_id}`}
-              onClick={() => void perform(async () => {
-                await writeKnowledgeTopic({ action: 'pin', topic: { ...row, header: { ...header, pinned: !header.pinned, last_updated: now() } } }, key);
+                await setKnowledgeTopicArchived(row, !row.archived);
                 if (activeKey.current === key) setRevision((r) => r + 1);
-              })}>{header.pinned ? 'Unpin' : 'Pin'}</Button>
+              })}>{row.archived ? 'Unarchive' : 'Archive'}</Button>
           </div>
         </article>)}
       </div>}

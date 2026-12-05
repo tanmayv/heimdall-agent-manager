@@ -94,3 +94,41 @@ test_ctl_owner_topic_auth_status_and_metadata_preserves_opaque_sections :: proc(
 	_, stale:=ctl.ctl_hub_topic_run(hub,"pin",{topic_id=id},&kr)
 	testing.expect(t,strings.contains(stale,"HTTP 409"),stale)
 }
+
+@(test)
+test_ctl_owner_topic_archive_round_trip_keeps_answer_and_reserves_key :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: http.Knowledge_CLI_Fixture
+	http.knowledge_cli_fixture_open(&f,t)
+	defer http.knowledge_cli_fixture_close(&f)
+	kt_cli_fixture = &f
+	defer kt_cli_fixture = nil
+	ctl.ctl_hub_send = kt_cli_transport
+	defer ctl.ctl_hub_send = nil
+	key: [32]byte
+	key[1] = 57
+	kr, _ := vault.keyring_from_single_key(f.owner, {1,2,3,4,5,6,7,9}, 1, key[:])
+	defer vault.keyring_wipe(&kr)
+	hub, ok := ctl.ctl_topic_hub_make("https://hub.example", f.cookie, f.owner)
+	if !testing.expect(t, ok) do return
+	create := contracts.Topic_Input{scope="global",key="rotation",title="How to rotate?",content="Run the staged rotation."}
+	raw, created := ctl.ctl_hub_topic_run(hub, "create", create, &kr)
+	result: contracts.Topic_Write_Result
+	if !testing.expect(t, created == "" && ctl.ctl_topic_read_body(raw, &result) && result.topic_id != "", created) do return
+	id := result.topic_id
+	_, archived := ctl.ctl_hub_topic_run(hub, "archive", {topic_ids={id},reason="Old but useful"}, &kr)
+	if !testing.expect(t, archived == "", archived) do return
+	hidden, hide_err := ctl.ctl_hub_topic_run(hub, "list", {}, &kr)
+	page: contracts.Topic_View_Page
+	testing.expect(t, hide_err == "" && json.unmarshal_string(hidden, &page) == nil && len(page.topics) == 0)
+	all, list_err := ctl.ctl_hub_topic_run(hub, "list", {include_archived=true}, &kr)
+	testing.expect(t, list_err == "" && json.unmarshal_string(all, &page) == nil && len(page.topics) == 1 && page.topics[0].archived)
+	_, duplicate := ctl.ctl_hub_topic_run(hub, "create", create, &kr)
+	testing.expect(t, strings.contains(duplicate, "HTTP 409"), duplicate)
+	_, restored := ctl.ctl_hub_topic_run(hub, "unarchive", {topic_ids={id}}, &kr)
+	if !testing.expect(t, restored == "", restored) do return
+	shown, show_err := ctl.ctl_hub_topic_run(hub, "show", {topic_id=id}, &kr)
+	view: contracts.Topic_View
+	if !testing.expect(t, show_err == "" && json.unmarshal_string(shown, &view) == nil, show_err) do return
+	testing.expect(t, !view.archived && view.revision == 3 && len(view.sections) == 1 && view.sections[0].claims[0].text == create.content)
+}

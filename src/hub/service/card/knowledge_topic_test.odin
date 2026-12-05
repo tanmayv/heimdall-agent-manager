@@ -220,3 +220,66 @@ test_topic_automation_replacement_is_deduplicated_and_only_owner_applies :: proc
 	live,_ := content.get_topic(&h.content_svc,owner,result.topic_id)
 	testing.expect(t,live.header==header && live.revision==2 && len(live.sections)==1 && live.sections[0]==updated)
 }
+
+@(test)
+test_knowledge_topic_archive_card_is_atomic_and_revision_bound :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	h: Projector_Harness
+	ph_open(t, &h, "kt_archive", in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory = &h.factory
+	agent := kt_agent(t, &h, "agt_archive", domain.TEMPLATE_WORKER_ID, "")
+	owner := ph_auth()
+	header := kt_seal(contracts.Topic_Header{title="How do we rotate the canary?", pinned=true})
+	section := kt_seal(contracts.Topic_Section{title="Canary",claims={{text="Rotate after verification"}}})
+	create := contracts.Topic_Write{action="create", key_tag=KT_TEST_TAG, sealed_key=kt_key("canary"), header=header, sections={section}}
+	a, ea := content.create_topic(&h.content_svc, agent, create)
+	other_create := create
+	other_create.key_tag = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	b, eb := content.create_topic(&h.content_svc, agent, other_create)
+	if !testing.expect(t, ea.code == .None && eb.code == .None) do return
+	w := contracts.Topic_Write{action="archive", topic_ids={a.topic_id,b.topic_id}, sealed_reason=kt_key("Cleanup rationale")}
+	_, bypass := content.topic_archive(&h.content_svc, agent, w)
+	testing.expect_value(t, bypass.code, domain.Error_Code.Forbidden)
+	bad := w
+	bad.sealed_reason = "unsealed private reason"
+	_, refused := propose_topic_change(&h.svc, agent, bad, "")
+	testing.expect_value(t, refused.code, domain.Error_Code.Validation_Failed)
+	bad = w
+	bad.topic_ids = {a.topic_id,"ktop_outside"}
+	_, none := propose_topic_change(&h.svc, agent, bad, "")
+	testing.expect_value(t, none.code, domain.Error_Code.Not_Found)
+	first, proposed := propose_topic_change(&h.svc, agent, w, "")
+	if !testing.expect(t, proposed.code == .None && first.card_id != "" && len(first.topic_ids) == 2) do return
+	pending, shown := ph_card(t,&h,domain.Card_ID(first.card_id))
+	testing.expect(t, shown && pending.title == "Archive 2 knowledge topics" && pending.rationale == w.sealed_reason)
+	page, _ := content.list_topics(&h.content_svc, owner, "", "")
+	testing.expect_value(t, len(page.topics), 2)
+	_, changed := content.topic_apply(&h.content_svc, owner, {action="pin",topic_id=b.topic_id,expected_revision=b.revision,header=header})
+	if !testing.expect_value(t, changed.code, domain.Error_Code.None) do return
+	_, accepted_stale, conflict := accept_card(&h.svc, owner, domain.Card_ID(first.card_id))
+	testing.expect(t, !accepted_stale && conflict.code == .Conflict)
+	unchanged, check := content.get_topic(&h.content_svc, owner, a.topic_id)
+	testing.expect(t, check.code == .None && !unchanged.archived && unchanged.revision == a.revision, "a stale second topic must roll back the first")
+	second, proposed_again := propose_topic_change(&h.svc, agent, w, "")
+	if !testing.expect_value(t, proposed_again.code, domain.Error_Code.None) do return
+	decided, accepted, accept_err := accept_card(&h.svc, owner, domain.Card_ID(second.card_id))
+	if !testing.expect(t, accepted, accept_err.message) do return
+	testing.expect(t, decided.operations_json == "[]" && decided.rationale == "")
+	for viewer in ([]contracts.Auth_Context{owner,agent}) {
+		hidden, _ := content.list_topics(&h.content_svc, viewer, "", "")
+		testing.expect_value(t, len(hidden.topics), 0)
+		all, err := content.list_topics(&h.content_svc, viewer, "", "", true)
+		testing.expect(t, err.code == .None && len(all.topics) == 2 && all.topics[0].archived && all.topics[1].archived)
+	}
+	protected, _ := content.get_topic(&h.content_svc, owner, a.topic_id, true)
+	testing.expect(t, protected.archived && protected.sealed_status_reason == w.sealed_reason)
+	_, duplicate := content.create_topic(&h.content_svc, agent, create)
+	testing.expect_value(t, duplicate.code, domain.Error_Code.Conflict)
+	restore, requested := propose_topic_change(&h.svc, agent, {action="unarchive",topic_ids={a.topic_id}}, "")
+	if !testing.expect_value(t, requested.code, domain.Error_Code.None) do return
+	_, restored, restore_err := accept_card(&h.svc, owner, domain.Card_ID(restore.card_id))
+	if !testing.expect(t, restored, restore_err.message) do return
+	row, get_err := content.get_topic(&h.content_svc, agent, a.topic_id)
+	testing.expect(t, get_err.code == .None && !row.archived && row.header == header && len(row.sections) == 1 && row.sections[0] == section)
+}
