@@ -7,6 +7,7 @@
 //
 // The next card appears where the user just tapped, so acting is refused for a
 // moment after each action (guarded): a double tap or repeated key never reaches it.
+import { topicBatchIssues, type TopicBatchIssue } from '../../api/topicBatchError.ts';
 import { apiErrorText } from '../../api/cookieFetch';
 import type { AttentionComposerDraft } from '../../components/attention/AttentionComposer';
 import { cardText } from '../../components/attention/compactCardModel';
@@ -14,7 +15,7 @@ import { cardText } from '../../components/attention/compactCardModel';
 /** Longer than the usual 500 ms double-click setting. */
 export const ACTION_GUARD_MS = 600;
 
-export type CardFailure = { message: string; draft?: AttentionComposerDraft };
+export type CardFailure = { message: string; draft?: AttentionComposerDraft; topicIssues?: TopicBatchIssue[] };
 
 export type CardSend = {
   /** The requests this action resolves (hideKey); hidden while sending and after success. */
@@ -70,7 +71,8 @@ export function createHiddenCards({ timers = realTimers, guardMs = ACTION_GUARD_
   const isHidden = (key: string) => sending.has(key) || settled.has(key);
   const record = (keys: readonly string[], label: string, cause: unknown, draft?: AttentionComposerDraft) => {
     const message = `${label} failed: ${describe(cause)}`;
-    for (const key of keys) failures.set(key, { message, draft });
+    const topicIssues = topicBatchIssues(cause);
+    for (const key of keys) failures.set(key, { message, draft, ...(topicIssues?.length ? { topicIssues } : {}) });
     error = message;
   };
 

@@ -95,19 +95,27 @@ topic_validate_sections :: proc(sections: []string) -> domain.Domain_Error {
 create_topic :: proc(s: ^Content_Service, auth: contracts.Auth_Context, w: contracts.Topic_Write) -> (contracts.Topic_Write_Result, domain.Domain_Error) {
 	viewer, err := topic_viewer(s, auth)
 	if err.code != .None do return {}, err
+	row, validate_err := topic_prepare_create(s, viewer, w)
+	if validate_err.code != .None do return {}, validate_err
+	row.topic_id = platform.generate_id(s.ids, "ktop_")
+	if e := s.content.create_topic(s.content.ctx, viewer.owner, row, w.key_tag); e.code != .None do return {}, e
+	return {topic_id=row.topic_id, revision=row.revision}, {}
+}
+
+@(private="package")
+topic_prepare_create :: proc(s: ^Content_Service, viewer: Topic_Viewer, w: contracts.Topic_Write) -> (contracts.Topic_Sealed, domain.Domain_Error) {
 	if len(w.topic_ids) != 0 || w.sealed_reason != "" || w.topic_id != "" || w.expected_revision != 0 || !contracts.topic_key_tag_valid(w.key_tag) || len(w.sealed_key)>1024 || !taskseal.is_sealed(w.sealed_key) || w.freshness!="" {
 		return {}, domain.domain_error(.Validation_Failed, "invalid topic creation")
 	}
 	row := contracts.Topic_Sealed{
-		topic_id = platform.generate_id(s.ids, "ktop_"), project_id = w.project_id,
+		project_id = w.project_id,
 		template_id = w.template_id, header = w.header, sealed_key=w.sealed_key, sections = w.sections, revision = 1,
 	}
 	if !topic_applies(viewer, row) do return {}, topic_not_found()
 	if row.project_id != "" && !project_owned(s, viewer.owner, domain.Project_ID(row.project_id)) do return {}, topic_not_found()
 	if row.template_id != "" && !template_available(s, viewer.owner, row.template_id) do return {}, topic_not_found()
 	if e := topic_validate_sealed(row.header, row.sections); e.code != .None do return {}, e
-	if e := s.content.create_topic(s.content.ctx, viewer.owner, row, w.key_tag); e.code != .None do return {}, e
-	return {topic_id=row.topic_id, revision=row.revision}, {}
+	return row, {}
 }
 
 // This authorization check lives at the mutation boundary, not just in a UI.

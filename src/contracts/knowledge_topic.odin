@@ -168,3 +168,42 @@ Topic_Automation_Chat_Row :: struct {
 Topic_Automation_Chat_Page :: struct {
 	rows: []Topic_Automation_Chat_Row,
 }
+
+// One batch is one transaction (and, for an instance token, one approval).
+TOPIC_BATCH_LIMIT :: 64
+TOPIC_BATCH_BODY_LIMIT :: 8 * 1024 * 1024
+
+Topic_Batch_Input :: struct {
+	entries: []Topic_Batch_Entry,
+	reason: string,
+}
+
+Topic_Batch_Entry :: struct {
+	action, topic_id, scope, project_id, role, key, title, content: string,
+	expected_revision: i64,
+	pinned, verify, clear_sections: bool,
+	sections: []Topic_Section,
+}
+
+Topic_Batch_Write :: struct {
+	writes: []Topic_Write,
+	sealed_reason: string `json:"sealed_reason,omitempty"`,
+}
+
+Topic_Batch_Result :: struct {
+	results: []Topic_Write_Result `json:"results,omitempty"`,
+	card_id: string `json:"card_id,omitempty"`,
+}
+
+Topic_Batch_Item_Error :: struct {
+	index: int,
+	topic_id: string `json:"topic_id,omitempty"`,
+	code, message: string,
+	expected_revision: i64 `json:"expected_revision,omitempty"`,
+	current_revision: i64 `json:"current_revision,omitempty"`,
+}
+
+Topic_Batch_Error_Details :: struct {
+	kind: string,
+	topics: []Topic_Batch_Item_Error,
+}

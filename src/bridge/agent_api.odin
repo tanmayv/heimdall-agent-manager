@@ -372,7 +372,7 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "context")}
 	case "agent.conversation.set_title":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "conversation", "set-title")}
-	case "agent.topic.list", "agent.topic.show", "agent.topic.create", "agent.topic.append", "agent.topic.edit", "agent.topic.pin", "agent.topic.archive", "agent.topic.unarchive":
+	case "agent.topic.list", "agent.topic.show", "agent.topic.create", "agent.topic.append", "agent.topic.edit", "agent.topic.pin", "agent.topic.archive", "agent.topic.unarchive", "agent.topic.batch":
 		return Bridge_Agent_Route{kind = .Local, local_op = method}
 	case "agent.memory.propose":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "memory", "propose")}
@@ -477,7 +477,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.events.next", "agent.events.ack", "agent.events.watch", "agent.events.unwatch", "agent.events.subscriptions",
 	     "agent.voice.transfer", "agent.chat.send", "agent.chat.prepare_reply", "agent.chat.read", "agent.chat.assistant_message", "agent.chat.previous_context",
 	     "agent.context.get", "agent.conversation.set_title",
-	     "agent.topic.list", "agent.topic.show", "agent.topic.create", "agent.topic.append", "agent.topic.edit", "agent.topic.pin", "agent.topic.archive", "agent.topic.unarchive",
+	     "agent.topic.list", "agent.topic.show", "agent.topic.create", "agent.topic.append", "agent.topic.edit", "agent.topic.pin", "agent.topic.archive", "agent.topic.unarchive", "agent.topic.batch",
 	     "agent.memory.propose", "agent.memory.list", "agent.memory.show", "agent.memory.content",
 	     "agent.search", contracts.AGENT_RECALL_METHOD,
 	     "agent.artifact.create", "agent.artifact.list", "agent.artifact.show",

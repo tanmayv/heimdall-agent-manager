@@ -9,7 +9,7 @@ import httpc "odin_test:lib/httpc"
 import topicvault "odin_test:lib/topicvault"
 import vault "odin_test:lib/vault"
 
-bridge_topics_fetch :: proc(rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, query: []httpc.Query_Param, w: ^contracts.Topic_Wire_Write = nil, timeout_ms := httpc.DEFAULT_TIMEOUT_MS) -> Bridge_Local_Relay_Result {
+bridge_topics_fetch :: proc(rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, query: []httpc.Query_Param, w: ^contracts.Topic_Wire_Write = nil, timeout_ms := httpc.DEFAULT_TIMEOUT_MS, batch_body: []byte = nil) -> Bridge_Local_Relay_Result {
 	credential := bridge_credential_snapshot()
 	defer delete(credential)
 	headers := [?]httpc.Header{httpc.bearer(credential), {name="X-Heimdall-Instance-Token", value=rec.instance_token}}
@@ -17,7 +17,11 @@ bridge_topics_fetch :: proc(rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_
 		method=.GET, url=bridge_hub_url(), path={"api", "v1", "knowledge-topics"},
 		query=query, headers=headers[:], timeout_ms=timeout_ms,
 	}
-	if w != nil {
+	if batch_body != nil {
+		req.method = .POST
+		req.path = {"api", "v1", "knowledge-topics", "batch"}
+		req.body = httpc.Json_Body{encoded=batch_body}
+	} else if w != nil {
 		req.method = .POST
 		req.body = httpc.json_body(w^)
 	}
@@ -72,6 +76,7 @@ bridge_topic_rpc :: proc(request_id, method, params: string, rec: Bridge_Local_A
 }
 
 bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, kr: ^vault.Vault_Keyring, retrieved: ^string = nil) -> string {
+	if method == "agent.topic.batch" do return bridge_topic_batch_rpc(request_id, params, rec, fetch, kr)
 	input: contracts.Topic_Input
 	if len(params) > contracts.TOPIC_CONTENT_LIMIT ||
 	   json.unmarshal_string(params, &input, allocator=context.temp_allocator) != nil {
@@ -227,4 +232,57 @@ bridge_topic_time :: proc() -> string {
 
 max_topic_timestamp :: proc(a,b: string) -> string {
 	return a if a >= b else b
+}
+
+Bridge_Topic_Batch_Source :: struct {
+	rec: Bridge_Local_Agent_Token_Record,
+	fetch: Bridge_Hub_Fetch,
+}
+
+bridge_topic_batch_load :: proc(ctx: rawptr, id: string) -> (contracts.Topic_Sealed, string) {
+	source := (^Bridge_Topic_Batch_Source)(ctx)
+	relay := bridge_topics_fetch(source.rec, source.fetch, {{"topic_id", id}})
+	defer delete(relay.body)
+	row: contracts.Topic_Sealed
+	if !relay.ok || relay.status != 200 do return {}, "could not read the current topic from Hub"
+	if !bridge_topic_decode(relay.body, &row) do return {}, "invalid topic from Hub"
+	return row, ""
+}
+
+bridge_topic_batch_project :: proc(ctx: rawptr) -> (string, string) {
+	source := (^Bridge_Topic_Batch_Source)(ctx)
+	relay := bridge_topics_fetch(source.rec, source.fetch, nil)
+	defer delete(relay.body)
+	page: contracts.Topic_Page
+	if !relay.ok || relay.status != 200 || !bridge_topic_decode(relay.body, &page) do return "", "could not resolve the current project"
+	if page.project_id == "" do return "", "the agent does not have a current project"
+	return page.project_id, ""
+}
+
+bridge_topic_batch_rpc :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, kr: ^vault.Vault_Keyring) -> string {
+	input: contracts.Topic_Batch_Input
+	if !topicvault.batch_input_decode(params, &input) {
+		return bridge_topic_bad(request_id, "Invalid knowledge topic batch parameters")
+	}
+	for entry in input.entries {
+		if !bridge_topic_project_id_valid(entry.project_id, "proj_") || !bridge_topic_project_id_valid(entry.role, "tmpl_") {
+			return bridge_topic_bad(request_id, "Invalid knowledge topic batch routing ID")
+		}
+	}
+	source := Bridge_Topic_Batch_Source{rec, fetch}
+	w, failure := topicvault.batch_write(input, bridge_topic_time(), kr, &source, bridge_topic_batch_load, bridge_topic_batch_project)
+	if failure != "" do return bridge_topic_bad(request_id, failure)
+	encoded, err := json.marshal(w, allocator=context.temp_allocator)
+	if err != nil || len(encoded) > contracts.TOPIC_BATCH_BODY_LIMIT do return bridge_topic_bad(request_id, "Sealed knowledge topic batch exceeds its size limit")
+	relay := bridge_topics_fetch(rec, fetch, nil, batch_body=encoded)
+	defer delete(relay.body)
+	if relay.ok && relay.status != 200 {
+		if message := topicvault.batch_error_message(relay.body); message != "" {
+			return bridge_local_response_error(request_id, "topic_batch_refused", message)
+		}
+	}
+	if !relay.ok || relay.status != 200 do return bridge_topic_fail(request_id, relay)
+	result: contracts.Topic_Batch_Result
+	if !bridge_topic_decode(relay.body, &result) || result.card_id == "" do return bridge_topic_bad(request_id, "Invalid topic batch proposal from Hub")
+	return bridge_topic_reply(request_id, result)
 }

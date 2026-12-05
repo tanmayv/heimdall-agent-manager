@@ -79,6 +79,7 @@ knowledge_cli_fixture_open :: proc(f: ^Knowledge_CLI_Fixture, t: ^testing.T) {
 	f.cookie=http_test_login_cookie(t,&f.http.base.auth_svc,f.owner).value
 	router_add(&f.router,"GET","/api/v1/knowledge-topics",&f.http.agent_handlers,knowledge_topics_read_handler)
 	router_add(&f.router,"POST","/api/v1/knowledge-topics",&f.http.agent_handlers,knowledge_topics_write_handler)
+	router_add(&f.router,"POST","/api/v1/knowledge-topics/batch",&f.http.agent_handlers,knowledge_topics_batch_handler)
 }
 
 knowledge_cli_fixture_close :: proc(f: ^Knowledge_CLI_Fixture) {
@@ -138,4 +139,143 @@ test_knowledge_topic_agent_archive_route_proposes_one_card :: proc(t: ^testing.T
 	opted := router_dispatch(&router, read)
 	testing.expect(t, opted.status == 200 && json.unmarshal_string(opted.body,&page,allocator=context.temp_allocator)==nil &&
 		len(page.data.topics) == 2 && page.data.topics[0].archived && page.data.topics[1].archived)
+}
+
+@(test)
+test_knowledge_topic_batch_card_apply_stale_and_storage_rollback :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := wire_setup(t, "kt_batch_card")
+	defer wire_teardown(f)
+	_, seeded, seed_err := iface.agent_save(&f.ag_repo, {agent_id="agt_wire_tb2",owner_user_id=f.owner,name="Wire agent",slug="wire-agent"})
+	if !testing.expect(t, seeded, seed_err.message) do return
+	topic_impl: sqlite.Content_Repo_SQLite
+	card_impl: sqlite.Card_Repo_SQLite
+	topics := sqlite.new_content_repository(&topic_impl, &f.conn)
+	cards := sqlite.new_card_repository(&card_impl, &f.conn)
+	repos := iface.Repositories{content=topics,cards=cards}
+	factory_impl: sqlite.SQLite_Unit_Of_Work_Factory
+	factory := sqlite.new_unit_of_work_factory(&factory_impl, &f.conn, &repos)
+	ids := platform.real_id_generator()
+	content := content_service.Content_Service{content=&topics,agents=&f.ag_repo,clock=&f.clock,ids=&ids,uow_factory=&factory}
+	card_svc := card_service.new_card_service(cards=&cards,projects=nil,taskchains=nil,content=&content,clock=&f.clock,ids=&f.ids)
+	card_svc.uow_factory = &factory
+	handlers := Agent_Action_Handlers{auth=&f.auth_svc,cards=&card_svc,content=&content}
+	path :: "/api/v1/knowledge-topics/batch"
+	router: Router
+	router_add(&router, "POST", path, &handlers, knowledge_topics_batch_handler)
+	card_handlers := Card_Handlers{auth=&f.auth_svc, cards=&card_svc, clock=&f.clock}
+	router_add(&router, "POST", "/api/v1/cards/*/*", &card_handlers, card_action_handler)
+	owner := contracts.Auth_Context{kind=.Session,user_id=string(f.owner)}
+	original := mq_http_seal("original title")
+	old_section := mq_http_seal("old section")
+	new_header := mq_http_seal("new title")
+	new_section := mq_http_seal("new section")
+	tags := [4]string{
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+	}
+	seed := contracts.Topic_Write{action="create",header=original,sealed_key=mq_http_seal("key"),sections={old_section}}
+	created: [3]contracts.Topic_Write_Result
+	for &row, i in created {
+		seed.key_tag = tags[i]
+		result, err := content_service.create_topic(&content, owner, seed)
+		if !testing.expect(t, err.code == .None, err.message) do return
+		row = result
+	}
+	add := seed
+	add.key_tag = tags[3]
+	add.header = new_header
+	writes := [4]contracts.Topic_Write{
+		{action="replace",topic_id=created[0].topic_id,expected_revision=1,header=new_header,sections={new_section,new_section}},
+		{action="metadata",topic_id=created[1].topic_id,expected_revision=1,header=new_header},
+		{action="metadata",topic_id=created[2].topic_id,expected_revision=1,header=new_header},
+		add,
+	}
+	batch := contracts.Topic_Batch_Write{writes=writes[:],sealed_reason=mq_http_seal("review the sweep")}
+	raw, _ := json.marshal(batch)
+	req := wire_agent_request(f, "", string(raw))
+	req.path = path
+	resp := router_dispatch(&router, req)
+	envelope: struct {data: contracts.Topic_Batch_Result}
+	if !testing.expect(t, resp.status == 200 && json.unmarshal_string(resp.body, &envelope) == nil && envelope.data.card_id != "" &&
+		len(envelope.data.results) == 0, resp.body) {
+		return
+	}
+	card_id := domain.Card_ID(envelope.data.card_id)
+	pending, _ := card_service.list_cards(&card_svc, owner, {provider=card_service.TOPIC_CHANGE_PROVIDER})
+	if !testing.expect_value(t, len(pending), 1) do return
+	preview: []card_service.Topic_Card_Operation
+	if !testing.expect(t, json.unmarshal_string(pending[0].operations_json, &preview) == nil && len(preview) == 4) do return
+	testing.expect_value(t, preview[0].previous_header, original)
+	testing.expect_value(t, preview[0].section_count, 2)
+	testing.expect_value(t, preview[1].section_count, 1)
+	testing.expect_value(t, preview[3].previous_header, "")
+	testing.expect_value(t, preview[3].write.action, "create")
+	testing.expect_value(t, pending[0].rationale, batch.sealed_reason)
+	before, _ := content_service.list_topics(&content, owner, "", "")
+	testing.expect_value(t, len(before.topics), 3)
+	for row in before.topics do testing.expect_value(t, row.revision, 1)
+
+	// An owner write updates two proposed targets while the card is pending.
+	owner_writes := [2]contracts.Topic_Write{writes[1],writes[2]}
+	direct, _ := json.marshal(contracts.Topic_Batch_Write{writes=owner_writes[:]})
+	owner_req := wire_cookie_request(f, "POST", path, string(direct))
+	direct_resp := router_dispatch(&router, owner_req)
+	direct_result: struct {data: contracts.Topic_Batch_Result}
+	if !testing.expect(t, direct_resp.status == 200 && json.unmarshal_string(direct_resp.body, &direct_result) == nil &&
+		direct_result.data.card_id == "" && len(direct_result.data.results) == 2, direct_resp.body) {
+		return
+	}
+	testing.expect_value(t, direct_result.data.results[0].revision, 2)
+
+	// The HTTP accept handler must expose all conflicts and leave the card
+	// pending, with neither the fresh replacement nor the create applied.
+	accept := wire_cookie_request(f, "POST", strings.concatenate({"/api/v1/cards/",string(card_id),"/accept"}), "{}")
+	denied := router_dispatch(&router, accept)
+	failure: struct {error: struct {details: contracts.Topic_Batch_Error_Details}}
+	if !testing.expect(t, denied.status == 409 && json.unmarshal_string(denied.body, &failure) == nil &&
+		len(failure.error.details.topics) == 2, denied.body) {
+		return
+	}
+	for issue, i in failure.error.details.topics {
+		testing.expect_value(t, issue.index, i+1)
+		testing.expect_value(t, issue.topic_id, created[i+1].topic_id)
+		testing.expect_value(t, issue.current_revision, 2)
+	}
+	unchanged, _ := content_service.get_topic(&content, owner, created[0].topic_id)
+	testing.expect_value(t, unchanged.revision, 1)
+
+	// Now propose a fresh card. A conflicting scoped create after earlier
+	// successful writes must roll back those writes as well.
+	writes[1].expected_revision = 2
+	writes[2].expected_revision = 2
+	writes[3].key_tag = tags[0]
+	duplicate_payload, _ := json.marshal(batch)
+	req.body = string(duplicate_payload)
+	duplicate := router_dispatch(&router, req)
+	retry: struct {data: contracts.Topic_Batch_Result}
+	if !testing.expect(t, duplicate.status == 200 && json.unmarshal_string(duplicate.body, &retry) == nil && retry.data.card_id != "", duplicate.body) do return
+	_, accepted_duplicate, duplicate_err := card_service.accept_card(&card_svc, owner, domain.Card_ID(retry.data.card_id))
+	testing.expect(t, !accepted_duplicate && duplicate_err.code == .Conflict, duplicate_err.message)
+	rollback, _ := content_service.get_topic(&content, owner, created[0].topic_id)
+	testing.expect_value(t, rollback.revision, 1)
+	testing.expect_value(t, rollback.header, original)
+	c_after, found, _ := card_service.get_card(&card_svc, owner, card_id)
+	testing.expect(t, found && c_after.status == domain.CARD_STATUS_PENDING)
+
+	writes[3].key_tag = tags[3]
+	valid, _ := json.marshal(batch)
+	req.body = string(valid)
+	fresh := router_dispatch(&router, req)
+	if !testing.expect(t, fresh.status == 200 && json.unmarshal_string(fresh.body, &retry) == nil && retry.data.card_id != "", fresh.body) do return
+	saved, accepted, accept_err := card_service.accept_card(&card_svc, owner, domain.Card_ID(retry.data.card_id))
+	if !testing.expect(t, accepted && saved.operations_json == "[]" && saved.rationale == "", accept_err.message) do return
+	after, _ := content_service.list_topics(&content, owner, "", "")
+	testing.expect_value(t, len(after.topics), 4)
+	updated, _ := content_service.get_topic(&content, owner, created[0].topic_id)
+	testing.expect(t, updated.revision == 2 && updated.header == new_header && len(updated.sections) == 2)
+	meta, _ := content_service.get_topic(&content, owner, created[1].topic_id)
+	testing.expect(t, meta.revision == 3 && meta.header == new_header && len(meta.sections) == 1 && meta.sections[0] == old_section)
 }

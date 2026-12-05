@@ -1072,6 +1072,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/skills/*", rawptr(&graph.skills_handlers), http.skill_detail_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/knowledge-topics", rawptr(&graph.agent_action_handlers), http.knowledge_topics_read_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/knowledge-topics", rawptr(&graph.agent_action_handlers), http.knowledge_topics_write_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/knowledge-topics/batch", rawptr(&graph.agent_action_handlers), http.knowledge_topics_batch_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/memories", rawptr(&graph.content_handlers), http.list_memories_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/memories", rawptr(&graph.content_handlers), http.create_memory_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/memories/*", rawptr(&graph.content_handlers), http.memory_detail_handler)

@@ -64,3 +64,26 @@ knowledge_topics_write_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if err.code != .None do return respond_error(err, req.request_id)
 	return respond_success_typed(result, req.request_id, auth_ctx_server_time(req))
 }
+
+knowledge_topics_batch_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Action_Handlers)(ctx)
+	auth, ok, resp := require_auth_any(h.auth, req)
+	if !ok do return resp
+	if auth.kind != .Instance_Token && !card.topic_card_owner_auth(auth) {
+		return respond_error(domain.domain_error(.Forbidden, "knowledge topic batches require an owner session or agent instance"), req.request_id)
+	}
+	batch: contracts.Topic_Batch_Write
+	if len(req.body) > contracts.TOPIC_BATCH_BODY_LIMIT ||
+	   json.unmarshal_string(req.body, &batch, allocator=context.temp_allocator) != nil {
+		return respond_error(domain.domain_error(.Validation_Failed, "invalid sealed knowledge topic batch"), req.request_id)
+	}
+	result: contracts.Topic_Batch_Result
+	err: domain.Domain_Error
+	if auth.kind == .Instance_Token {
+		result, err = card.propose_topic_batch(h.cards, auth, batch)
+	} else {
+		result, err = content.topic_batch_apply(h.content, auth, batch)
+	}
+	if err.code != .None do return respond_error(err, req.request_id)
+	return respond_success_typed(result, req.request_id, auth_ctx_server_time(req))
+}

@@ -26,6 +26,7 @@ ham-ctl topic list [--project <id>] [--cursor <id>] [--include-archived]
 ham-ctl topic show <topic-id> [--include-archived]
 ham-ctl topic append <topic-id> (--content-file <text> | --sections-file <json>)
 ham-ctl topic edit <topic-id> [--title <question>] [--sections-file <json> | --content-file <text> | --clear-sections] [--mark-verified]
+ham-ctl topic batch --file <json> [--reason <text>]
 ham-ctl topic pin <topic-id> [--unpin]
 ham-ctl topic archive <topic-id>... [--reason <text>]
 ham-ctl topic unarchive <topic-id> [--reason <text>]
@@ -34,6 +35,15 @@ The vault must be unlocked. Agents use their current project if --project is
 omitted. Operator-mode project creation requires --project. An unanswered
 question needs no content file. Agent edits, pin and archive changes return a card ID. An archive batch
 (up to 64 topics) returns one card. Archived topics can be restored.
+
+Batch files are JSON arrays of 1–64 entries. Actions:
+  {"action":"replace","topic_id":"ktop_123","expected_revision":2,"content":"New answer"}
+  {"action":"metadata","topic_id":"ktop_456","expected_revision":1,"title":"New question","verify":true}
+  {"action":"create","scope":"global","key":"new-question","title":"New question"}
+Replace also accepts "sections" (the same shape as --sections-file) or
+"clear_sections":true. Create accepts "content", "sections", "pinned", "role",
+and "project_id" when applicable. Get revisions with topic show. An agent batch
+creates one approval card. Owners apply directly. Any failed entry rejects the whole batch.
 
 For owner edits outside agent mode, use an existing OIDC browser session:
   ham-ctl topic list --hub-url https://hub.example --session-cookie-file <file>
@@ -91,6 +101,13 @@ ctl_topic_params :: proc(rest, args: []string) -> (string, contracts.Topic_Input
 }
 
 ctl_v2_topic :: proc(endpoint, token: string, rest, args: []string) {
+	if len(rest) > 0 && rest[0] == "batch" {
+		input := ctl_topic_batch_params(rest, args)
+		raw, err := json.marshal(input, allocator=context.temp_allocator)
+		if err != nil || len(raw) > contracts.TOPIC_BATCH_BODY_LIMIT do ctl_topic_failure("could not encode topic batch within its size limit")
+		ctl_agent_call_exit(endpoint, token, "agent.topic.batch", string(raw))
+		return
+	}
 	verb, row := ctl_topic_params(rest, args)
 	raw, err := json.marshal(row, allocator=context.temp_allocator)
 	if err!=nil do ctl_topic_failure("could not encode topic input")
@@ -131,7 +148,7 @@ ctl_topic_hub_make :: proc(base, session, user: string) -> (Ctl_Topic_Hub, bool)
 
 // Unlike legacy ctl_hub_request_string, never decode a non-2xx response as
 // data. Return the refusal to the command so all failures have a nonzero exit.
-ctl_topic_fetch :: proc(hub: Ctl_Topic_Hub, req: Ctl_Request) -> (body, failure: string) {
+ctl_topic_fetch :: proc(hub: Ctl_Topic_Hub, req: Ctl_Request, batch := false) -> (body, failure: string) {
 	send := ctl_hub_send if ctl_hub_send!=nil else httpc.send
 	headers := hub.headers
 	resp,err := send({
@@ -141,6 +158,10 @@ ctl_topic_fetch :: proc(hub: Ctl_Topic_Hub, req: Ctl_Request) -> (body, failure:
 	defer httpc.response_destroy(&resp)
 	if err!=.None do return "", "could not reach the Hub"
 	if resp.status<200 || resp.status>=300 {
+		// Only format the batch's typed, non-content error fields.
+		if batch {
+			if why := topicvault.batch_error_message(httpc.text(resp)); why != "" do return "", why
+		}
 		// Do not echo a server response body into a shell error.
 		if api, ok := contracts.wire_error_parse(httpc.text(resp),context.temp_allocator); ok {
 			return "",fmt.tprintf("Hub refused knowledge topic request (HTTP %d, %s)",resp.status,api.code)
@@ -246,7 +267,15 @@ ctl_hub_topic_run :: proc(hub: Ctl_Topic_Hub, verb: string, input: contracts.Top
 
 ctl_hub_topic :: proc(rest,args: []string) {
 	if has_flag(args,"--help") || has_flag(args,"-h") || (len(rest)>0 && rest[0]=="help") { print_help_topic(); return }
-	verb, input := ctl_topic_params(rest, args)
+	verb: string
+	input: contracts.Topic_Input
+	batch: contracts.Topic_Batch_Input
+	if len(rest) > 0 && rest[0] == "batch" {
+		verb = "batch"
+		batch = ctl_topic_batch_params(rest, args)
+	} else {
+		verb, input = ctl_topic_params(rest, args)
+	}
 	kr, ready := ctl_read_vault_keyring(args, context.temp_allocator)
 	if !ready do ctl_topic_failure("unlock the local vault keyring to read or write knowledge topics")
 	file := option_value(args,"--session-cookie-file","")
@@ -256,7 +285,51 @@ ctl_hub_topic :: proc(rest,args: []string) {
 	hub,ok := ctl_topic_hub_make(hub_user_mode_url(args),string(raw),vault.keyring_user_id(kr))
 	if len(raw)>0 do crypto.zero_explicit(raw_data(raw),len(raw))
 	if !ok do ctl_topic_failure("expected an HTTPS Hub URL and a valid session cookie")
-	body, failure := ctl_hub_topic_run(hub,verb,input,kr)
+	body, failure: string
+	if verb == "batch" {
+		body, failure = ctl_hub_topic_batch_run(hub, batch, kr)
+	} else {
+		body, failure = ctl_hub_topic_run(hub,verb,input,kr)
+	}
 	if failure!="" do ctl_topic_failure(failure)
 	fmt.println(body)
+}
+
+ctl_topic_batch_params :: proc(rest, args: []string) -> contracts.Topic_Batch_Input {
+	file := option_value(args, "--file", "")
+	reason := option_value(args, "--reason", "")
+	if len(rest) != 1 || file == "" || strings.has_prefix(file, "--") do ctl_topic_failure("topic batch requires --file <json>")
+	if has_flag(args, "--reason") && (strings.trim_space(reason) == "" || strings.has_prefix(reason, "--")) do ctl_topic_failure("missing topic batch reason")
+	data, err := os.read_entire_file(file, context.temp_allocator)
+	input := contracts.Topic_Batch_Input{reason=reason}
+	if err != nil || !topicvault.batch_entries_decode(string(data), &input.entries) {
+		ctl_topic_failure("batch file must be a JSON array of 1–64 topic entries within the size limit (see ham-ctl topic help)")
+	}
+	return input
+}
+
+ctl_topic_batch_load :: proc(ctx: rawptr, id: string) -> (contracts.Topic_Sealed, string) {
+	hub := (^Ctl_Topic_Hub)(ctx)
+	body, failure := ctl_topic_fetch(hub^, {method=.GET,path=ctl_api("knowledge-topics"),query={{"topic_id",id}}})
+	if failure != "" do return {}, failure
+	row: contracts.Topic_Sealed
+	if !ctl_topic_read_body(body, &row) do return {}, "invalid topic from Hub"
+	return row, ""
+}
+
+ctl_hub_topic_batch_run :: proc(hub: Ctl_Topic_Hub, input: contracts.Topic_Batch_Input, kr: ^vault.Vault_Keyring) -> (string, string) {
+	source := hub
+	now := schedule.format_rfc3339_utc(time.to_unix_nanoseconds(time.now())/1_000_000)
+	defer delete(now)
+	w, failure := topicvault.batch_write(input, now, kr, &source, ctl_topic_batch_load)
+	if failure != "" do return "", failure
+	raw, err := json.marshal(w, allocator=context.temp_allocator)
+	if err != nil || len(raw) > contracts.TOPIC_BATCH_BODY_LIMIT do return "", "sealed knowledge topic batch exceeds its size limit"
+	body, why := ctl_topic_fetch(hub, {method=.POST,path=ctl_api("knowledge-topics", "batch"),body=httpc.Json_Body{encoded=raw}}, batch=true)
+	if why != "" do return "", why
+	result: contracts.Topic_Batch_Result
+	if !ctl_topic_read_body(body, &result) || result.card_id != "" || len(result.results) != len(input.entries) {
+		return "", "invalid topic batch result from Hub"
+	}
+	return body, ""
 }
