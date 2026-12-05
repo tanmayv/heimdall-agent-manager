@@ -8,6 +8,7 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import "core:encoding/json"
 import httpc "odin_test:lib/httpc"
 import jsonx "odin_test:lib/jsonx"
@@ -296,6 +297,7 @@ bridge_local_endpoint_client_thread :: proc(client: net.TCP_Socket) {
 }
 
 bridge_local_endpoint_handle_jsonl_line :: proc(line: string) -> string {
+	started := time.tick_now()
 	// The four request fields are owned here and freed on return: every handler answers
 	// synchronously and builds its response in a fresh buffer. (They used to leak on every
 	// local request; the supervisor's gate polls this endpoint every second while it waits.)
@@ -316,7 +318,15 @@ bridge_local_endpoint_handle_jsonl_line :: proc(line: string) -> string {
 	if !ok do return bridge_local_response_error(request_id, "unauthenticated", "local agent token is invalid or rotated")
 	if !bridge_local_method_allowed(method, rec.role) do return bridge_local_response_error(request_id, "forbidden", "method is not allowed for this local token role")
 	if strings.has_prefix(method, "wrapper.") do return bridge_local_handle_wrapper_method(request_id, method, params, rec)
-	if strings.has_prefix(method, "agent.") do return bridge_local_handle_agent_method(request_id, method, params, rec)
+	if strings.has_prefix(method, "agent.") {
+		if (method == "agent.recall" || method == "agent.search") && recall_timing_enabled() {
+			trace := Recall_Timing{endpoint = time.tick_since(started)}
+			reply := bridge_local_handle_agent_method(request_id, method, params, rec, timing = &trace)
+			recall_timing_log(trace, method, time.tick_since(started))
+			return reply
+		}
+		return bridge_local_handle_agent_method(request_id, method, params, rec)
+	}
 	return bridge_local_response_error(request_id, "forbidden", "method is not allowlisted")
 }
 
@@ -509,7 +519,7 @@ bridge_local_handle_wrapper_method :: proc(request_id, method, params: string, r
 	return bridge_local_response_error(request_id, "forbidden", "wrapper method is not allowlisted")
 }
 
-bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
+bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send, timing: ^Recall_Timing = nil) -> string {
 	if stream_local_method(method) do return stream_local_call(request_id, method, params, rec)
 	if secure_form_local_method(method) do return secure_form_local_call(request_id, method, params, rec)
 	bridge_runtime_touch_liveness(rec.agent_instance_id)
@@ -597,7 +607,7 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 	// Agent API v2: everything else resolves through the single route table.
 	route := bridge_agent_route(method, params)
 	if route.kind == .Local {
-		return bridge_local_handle_agent_local_op(request_id, route.local_op, params, rec, fetch)
+		return bridge_local_handle_agent_local_op(request_id, route.local_op, params, rec, fetch, timing)
 	}
 	if route.kind == .Envelope {
 		if strings.trim_space(rec.instance_token) == "" do return bridge_local_response_error(request_id, "unavailable", "Bridge-held instance token is unavailable")

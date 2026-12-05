@@ -14,6 +14,22 @@ export type CardOperation = {
   [key: string]: any;
 };
 
+export type TopicBatchCardOperation = CardOperation & {
+  op: 'topic.batch-change';
+  write: {
+    action: 'replace' | 'metadata' | 'create';
+    topic_id: string;
+    project_id: string;
+    template_id: string;
+    expected_revision: number;
+    header: string;
+    sections?: string[] | null;
+  };
+  sealed_key: string;
+  previous_header?: string;
+  section_count: number;
+};
+
 /**
  * A source reference / evidence pointer on a card. The hub serializes these as
  * structured objects (e.g. {"type":"task","id":"task_..."}), but older/other

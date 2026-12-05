@@ -55,7 +55,16 @@ project scope and optional role, selected with `--role <template-id>` on
 Agent `topic create` and `topic append` publish a new current version directly.
 Use `topic edit` to change or remove existing sections and `topic pin` to
 request a pin change. These agent actions return an owner approval card.
-An unapproved edit does not replace the current version.
+An unapproved edit does not replace the current version. For a maintenance
+sweep, use `topic batch --file <json> [--reason <text>]` to propose one card for
+all edits and any new topics. Read each edit's revision with `topic show` and
+put it in the file as `expected_revision`. Entries use `replace`, `metadata`,
+or `create` (see `ham-ctl topic help` for fields). A stale revision or failed
+entry leaves all topics unchanged. Use `topic archive`
+with one or more topic IDs to propose retiring them in a single card. Approved
+archives hide the topics from normal listings, bootstrap and recall but reserve
+their keys and keep their content. Use `topic list --include-archived` to find
+them or `topic unarchive` to propose restoring a topic.
 
 ## Commands
 ```bash
@@ -65,6 +74,9 @@ An unapproved edit does not replace the current version.
 ./bin/ham-ctl memory propose --type fact --title "Updated build rule" --body "..." --supersedes mem_123 --project proj_123
 ./bin/ham-ctl topic list --project proj_123
 ./bin/ham-ctl topic show ktop_123
+./bin/ham-ctl topic batch --file sweep.json --reason "Consolidate the runbooks"
+./bin/ham-ctl topic archive ktop_123 ktop_456 --reason "Superseded drafts"
+./bin/ham-ctl topic unarchive ktop_123
 ./bin/ham-ctl memory list [--status active|pending] [--type <type>] [--agent-ids ...] [--project-ids ...] [--bridge-ids ...] [--template-ids ...] [--limit N]   # metadata only
 ./bin/ham-ctl memory show <memory-id>      # full details: body + evidence
 ./bin/ham-ctl memory content <memory-id>   # raw body

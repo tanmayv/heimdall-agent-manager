@@ -45,22 +45,24 @@ topic_applies :: proc(viewer: Topic_Viewer, row: contracts.Topic_Sealed) -> bool
 }
 
 // The same paged, sealed read is available to Bridge consumers like K2.
-list_topics :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, after: string) -> (contracts.Topic_Page, domain.Domain_Error) {
+list_topics :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, after: string, include_archived := false) -> (contracts.Topic_Page, domain.Domain_Error) {
 	viewer, err := topic_viewer(s, auth)
 	if err.code != .None do return {}, err
 	if project != "" && ((viewer.agent && project != viewer.project) || !project_owned(s, viewer.owner, domain.Project_ID(project))) {
 		return {}, topic_not_found()
 	}
 	effective := viewer.project if viewer.agent else project
-	page, list_err := s.content.list_topics(s.content.ctx, viewer.owner, effective, viewer.role, after, viewer.agent)
+	page, list_err := s.content.list_topics(s.content.ctx, viewer.owner, effective, viewer.role, after, viewer.agent, include_archived)
 	page.project_id = effective
 	return page, list_err
 }
 
-get_topic :: proc(s: ^Content_Service, auth: contracts.Auth_Context, id: string) -> (contracts.Topic_Sealed, domain.Domain_Error) {
+get_topic :: proc(s: ^Content_Service, auth: contracts.Auth_Context, id: string, include_archived := false) -> (contracts.Topic_Sealed, domain.Domain_Error) {
 	viewer, err := topic_viewer(s, auth)
 	if err.code != .None do return {}, err
-	return topic_read(s.content, viewer, id)
+	row, read_err := topic_read(s.content, viewer, id)
+	if read_err.code == .None && row.archived && !include_archived do return {}, topic_not_found()
+	return row, read_err
 }
 
 topic_read :: proc(repo: ^iface.Content_Repository, viewer: Topic_Viewer, id: string) -> (contracts.Topic_Sealed, domain.Domain_Error) {
@@ -93,19 +95,27 @@ topic_validate_sections :: proc(sections: []string) -> domain.Domain_Error {
 create_topic :: proc(s: ^Content_Service, auth: contracts.Auth_Context, w: contracts.Topic_Write) -> (contracts.Topic_Write_Result, domain.Domain_Error) {
 	viewer, err := topic_viewer(s, auth)
 	if err.code != .None do return {}, err
-	if w.topic_id != "" || w.expected_revision != 0 || !contracts.topic_key_tag_valid(w.key_tag) || len(w.sealed_key)>1024 || !taskseal.is_sealed(w.sealed_key) || w.freshness!="" {
+	row, validate_err := topic_prepare_create(s, viewer, w)
+	if validate_err.code != .None do return {}, validate_err
+	row.topic_id = platform.generate_id(s.ids, "ktop_")
+	if e := s.content.create_topic(s.content.ctx, viewer.owner, row, w.key_tag); e.code != .None do return {}, e
+	return {topic_id=row.topic_id, revision=row.revision}, {}
+}
+
+@(private="package")
+topic_prepare_create :: proc(s: ^Content_Service, viewer: Topic_Viewer, w: contracts.Topic_Write) -> (contracts.Topic_Sealed, domain.Domain_Error) {
+	if len(w.topic_ids) != 0 || w.sealed_reason != "" || w.topic_id != "" || w.expected_revision != 0 || !contracts.topic_key_tag_valid(w.key_tag) || len(w.sealed_key)>1024 || !taskseal.is_sealed(w.sealed_key) || w.freshness!="" {
 		return {}, domain.domain_error(.Validation_Failed, "invalid topic creation")
 	}
 	row := contracts.Topic_Sealed{
-		topic_id = platform.generate_id(s.ids, "ktop_"), project_id = w.project_id,
+		project_id = w.project_id,
 		template_id = w.template_id, header = w.header, sealed_key=w.sealed_key, sections = w.sections, revision = 1,
 	}
 	if !topic_applies(viewer, row) do return {}, topic_not_found()
 	if row.project_id != "" && !project_owned(s, viewer.owner, domain.Project_ID(row.project_id)) do return {}, topic_not_found()
 	if row.template_id != "" && !template_available(s, viewer.owner, row.template_id) do return {}, topic_not_found()
 	if e := topic_validate_sealed(row.header, row.sections); e.code != .None do return {}, e
-	if e := s.content.create_topic(s.content.ctx, viewer.owner, row, w.key_tag); e.code != .None do return {}, e
-	return {topic_id=row.topic_id, revision=row.revision}, {}
+	return row, {}
 }
 
 // This authorization check lives at the mutation boundary, not just in a UI.
@@ -114,12 +124,12 @@ topic_apply :: proc(s: ^Content_Service, auth: contracts.Auth_Context, w: contra
 	viewer, err := topic_viewer(s, auth)
 	if err.code != .None do return {}, err
 	if w.action != "append" && (!contracts.is_user_auth(auth) || auth.mcp_grant_id != "") do return {}, domain.domain_error(.Forbidden, "existing topic content requires user approval")
-	if w.project_id != "" || w.template_id != "" || w.key_tag != "" || w.sealed_key != "" {
+	if len(w.topic_ids) != 0 || w.sealed_reason != "" || w.project_id != "" || w.template_id != "" || w.key_tag != "" || w.sealed_key != "" {
 		return {}, domain.domain_error(.Validation_Failed, "topic updates cannot change scope")
 	}
 	row, lookup_err := topic_read(s.content, viewer, w.topic_id)
 	if lookup_err.code != .None do return {}, lookup_err
-	if row.revision != w.expected_revision do return {}, domain.domain_error(.Conflict, "knowledge topic changed; reload and try again")
+	if row.archived || row.revision != w.expected_revision do return {}, domain.domain_error(.Conflict, "knowledge topic archived or changed; reload and try again")
 	if w.action != "append" && w.freshness != "" do return {}, domain.domain_error(.Validation_Failed, "freshness is only valid for a section append")
 	switch w.action {
 	case "append":
@@ -173,13 +183,15 @@ topic_automation_project :: proc(s: ^Content_Service, auth: contracts.Auth_Conte
 }
 
 topic_automation_list :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, cursor: string) -> (contracts.Topic_Page, domain.Domain_Error) {
-	page, err := s.content.list_topics(s.content.ctx, domain.User_ID(auth.user_id), project, "", cursor, true)
+	page, err := s.content.list_topics(s.content.ctx, domain.User_ID(auth.user_id), project, "", cursor, true, false)
 	page.project_id = project
 	return page, err
 }
 
 topic_automation_find :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, id: string) -> (contracts.Topic_Sealed, domain.Domain_Error) {
-	return topic_read(s.content, {owner=domain.User_ID(auth.user_id), project=project, agent=true}, id)
+	row, err := topic_read(s.content, {owner=domain.User_ID(auth.user_id), project=project, agent=true}, id)
+	if err.code == .None && row.archived do return {}, topic_not_found()
+	return row, err
 }
 
 topic_automation_health :: proc(s: ^Content_Service, auth: contracts.Auth_Context, row: contracts.Topic_Sealed, revision: i64, sealed: string) -> domain.Domain_Error {

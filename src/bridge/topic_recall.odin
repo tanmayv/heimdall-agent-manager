@@ -24,7 +24,7 @@ recall_topic_replace :: proc(index: ^Task_Chain_Search_Index, doc: contracts.Rec
 	if sqlite3_prepare_v2(index.db, "DELETE FROM recall_topic_headers WHERE topic_id = ?", -1, &remove, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return false
 	defer sqlite3_finalize(remove)
 	if !task_chain_search_bind_text(remove, 1, doc.id) || sqlite3_step(remove) != TASK_CHAIN_SEARCH_SQLITE_DONE do return false
-	if doc.operation == "delete" do return true
+	if doc.operation == "delete" || doc.topic.archived do return true
 	view, ok := topicvault.open(doc.topic, kr)
 	if !ok || !contracts.topic_id_valid(doc.id) || view.topic_id != doc.id || !prompt_recall_plain(view.header.title) do return true
 
@@ -269,7 +269,7 @@ bridge_bootstrap_topics :: proc(content, owner, task_query: string, audience: Re
 	generation: ^i64 = nil, instance := "", load_topics: Bridge_Bootstrap_Topic_Load = bridge_bootstrap_topic_load) -> string {
 	if owner == "" do return content
 	// Bootstrap may share a ready index with concurrent readers and waits for
-	// a writer to finish. Message-time recall keeps its strict try-lock.
+	// a writer to finish. Message-time recall only waits within its deadline.
 	sync.rw_mutex_shared_lock(&state.mutex)
 	if state.vault_locked {
 		sync.rw_mutex_shared_unlock(&state.mutex)

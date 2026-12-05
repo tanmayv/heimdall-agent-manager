@@ -46,7 +46,7 @@ LEFT JOIN chat_messages msg ON p.kind = 'message' AND msg.message_id = p.entity_
   AND msg.direction IN ('user_to_agent', 'agent_to_user') AND p.operation = 'upsert'
 LEFT JOIN chat_conversations room ON room.conversation_id = msg.conversation_id AND room.owner_user_id = p.owner_user_id
 LEFT JOIN knowledge_topics topic ON p.kind = 'topic' AND topic.topic_id = p.entity_id
-  AND topic.owner_user_id = p.owner_user_id AND p.operation = 'upsert'
+  AND topic.owner_user_id = p.owner_user_id AND topic.archived = 0 AND p.operation = 'upsert'
 LEFT JOIN tasks parent ON parent.task_id = COALESCE(h.task_id, c.task_id) AND parent.owner_user_id = p.owner_user_id
 LEFT JOIN agent_instances author ON author.agent_instance_id = c.author_agent_instance_id AND author.owner_user_id = p.owner_user_id
 LEFT JOIN task_chains chain ON chain.chain_id = COALESCE(t.chain_id, h.chain_id, c.chain_id) AND chain.owner_user_id = p.owner_user_id

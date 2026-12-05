@@ -1,6 +1,7 @@
 package main
 
 import "core:encoding/json"
+import "core:os"
 import "core:strings"
 import "core:testing"
 import contracts "odin_test:contracts"
@@ -109,4 +110,110 @@ bt_knowledge_agent_list_preserves_healthy_rows_after_a_locked_header :: proc(t: 
 	if !testing.expect(t,bridge_topic_decode(result,&page) && len(page.topics)==2,result) do return
 	testing.expect(t,page.topics[0].topic_id=="ktop_locked" && page.topics[0].locked)
 	testing.expect(t,page.topics[1].header.title=="Healthy topic" && !page.topics[1].locked && page.next_id=="ktop_healthy")
+}
+
+@(test)
+bt_knowledge_archive_sends_one_sealed_request_for_the_batch :: proc(t: ^testing.T) {
+	probe :: proc(req: httpc.Request) -> (httpc.Response,httpc.Error) {
+		if req.method != .POST do return {},.Invalid_Body
+		b, ok := req.body.(httpc.Json_Body)
+		if !ok || strings.contains(string(b.encoded), "Private cleanup reason") do return {},.Invalid_Body
+		input: contracts.Topic_Wire_Write
+		if json.unmarshal(b.encoded,&input,allocator=context.temp_allocator)!=nil do return {},.Invalid_Body
+		w := input.write
+		if w.action != "archive" || len(w.topic_ids) != 2 || w.topic_ids[0] != "ktop_a" || w.topic_ids[1] != "ktop_b" do return {},.Invalid_Body
+		kr := kt_bridge_test_key()
+		defer vault.keyring_wipe(&kr)
+		reason, opened := vault.open(w.sealed_reason, &kr, context.temp_allocator)
+		if opened != .Ok || reason != "Private cleanup reason" do return {},.Invalid_Body
+		return {status=200,body=transmute([]byte)strings.clone(`{"data":{"card_id":"crd_batch","topic_ids":["ktop_a","ktop_b"]}}`)},.None
+	}
+	kr := kt_bridge_test_key()
+	defer vault.keyring_wipe(&kr)
+	result := bridge_topic_rpc_with_key("req_topic", "agent.topic.archive",
+		`{"topic_ids":["ktop_a","ktop_b"],"reason":"Private cleanup reason"}`, {instance_token="fixture"}, probe, &kr)
+	defer delete(result)
+	response: contracts.Topic_Write_Result
+	testing.expect(t, bridge_topic_decode(result,&response) && response.card_id == "crd_batch" && len(response.topic_ids) == 2, result)
+}
+
+@(thread_local) kt_batch_posts: int
+
+@(test)
+bt_knowledge_batch_posts_one_sealed_proposal :: proc(t: ^testing.T) {
+	probe :: proc(req: httpc.Request) -> (httpc.Response,httpc.Error) {
+		kr := kt_bridge_test_key()
+		defer vault.keyring_wipe(&kr)
+		header, _ := topicvault.seal_header({title="Existing title"}, &kr)
+		key, _ := vault.seal_string("existing", &kr, context.temp_allocator)
+		if req.method == .GET {
+			if len(req.query) != 1 do return {}, .Invalid_Body
+			row := contracts.Topic_Sealed{topic_id=req.query[0].value,header=header,sealed_key=key,revision=4,sections={header}}
+			raw, _ := json.marshal(struct {data: contracts.Topic_Sealed}{row})
+			return {status=200,body=raw}, .None
+		}
+		kt_batch_posts += 1
+		b, ok := req.body.(httpc.Json_Body)
+		if !ok || len(req.path) != 4 || req.path[3] != "batch" do return {}, .Invalid_Body
+		for plaintext in ([]string{"Confidential title","Confidential answer","secret-slug","Confidential reason"}) {
+			if strings.contains(string(b.encoded),plaintext) do return {}, .Invalid_Body
+		}
+		batch: contracts.Topic_Batch_Write
+		if json.unmarshal(b.encoded,&batch,allocator=context.temp_allocator) != nil || len(batch.writes) != 5 do return {}, .Invalid_Body
+		reason, opened := vault.open(batch.sealed_reason, &kr, context.temp_allocator)
+		replace, meta, create := batch.writes[0], batch.writes[1], batch.writes[2]
+		clear, empty := batch.writes[3], batch.writes[4]
+		if opened != .Ok || reason != "Confidential reason" || replace.action != "replace" || replace.expected_revision != 4 || len(replace.sections) != 1 ||
+		   meta.action != "metadata" || meta.expected_revision != 3 || len(meta.sections) != 0 || create.action != "create" ||
+		   clear.action != "replace" || len(clear.sections) != 0 || empty.action != "replace" || len(empty.sections) != 0 {
+			return {}, .Invalid_Body
+		}
+		edited, unlocked := topicvault.open({header=replace.header,sealed_key=key,sections=replace.sections}, &kr)
+		new, new_ok := topicvault.open({header=create.header,sealed_key=create.sealed_key}, &kr)
+		if !unlocked || edited.header.title != "Confidential title" || len(edited.sections) != 1 || edited.sections[0].claims[0].text != "Confidential answer" ||
+		   !new_ok || new.header.key != "secret-slug" {
+			return {}, .Invalid_Body
+		}
+		return {status=200,body=transmute([]byte)strings.clone(`{"data":{"card_id":"crd_edit_batch"}}`)}, .None
+	}
+	kt_batch_posts = 0
+	kr := kt_bridge_test_key()
+	defer vault.keyring_wipe(&kr)
+	// Exercise the actual CLI's file reader and RPC encoding, not hand-written
+	// local parameters. Odin previously emitted sections:[] for omitted fields.
+	dir, err := os.mkdir_temp("", "ham-topic-batch-", context.temp_allocator)
+	if !testing.expect(t, err == nil) do return
+	defer os.remove_all(dir)
+	path := strings.concatenate({dir,"/sweep.json"}, context.temp_allocator)
+	file :: `[
+		{"action":"replace","topic_id":"ktop_one","expected_revision":4,"title":"Confidential title","content":"Confidential answer"},
+		{"action":"metadata","topic_id":"ktop_two","expected_revision":3,"verify":true},
+		{"action":"create","scope":"global","key":"secret-slug","title":"Confidential title"},
+		{"action":"replace","topic_id":"ktop_three","expected_revision":4,"clear_sections":true},
+		{"action":"replace","topic_id":"ktop_four","expected_revision":4,"sections":[]}
+	]`
+	if !testing.expect(t, os.write_entire_file(path, file + "\n") == nil) do return
+	input, read := topicvault.batch_read_file(path, "Confidential reason")
+	if !testing.expect(t, read) do return
+	params, encoded := topicvault.batch_rpc_payload(input)
+	if !testing.expect(t, encoded) do return
+	testing.expect(t, !strings.contains(params, `"sections"`), params)
+	rec := Bridge_Local_Agent_Token_Record{instance_token="fixture"}
+	for suffix in ([]string{`{"second":true}`, "\x00", "\v"}) {
+		bad_file := strings.concatenate({file,suffix}, context.temp_allocator)
+		if !testing.expect(t, os.write_entire_file(path, bad_file) == nil) do return
+		_, accepted := topicvault.batch_read_file(path, "")
+		testing.expect(t, !accepted, "CLI must refuse data after its batch array")
+		bad_params := strings.concatenate({params,suffix}, context.temp_allocator)
+		rejected := bridge_topic_rpc_with_key("req_batch", "agent.topic.batch", bad_params, rec, probe, &kr)
+		testing.expect(t, strings.contains(rejected, "topic_bad_request"), rejected)
+		delete(rejected)
+	}
+	testing.expect_value(t, kt_batch_posts, 0)
+	whitespace := strings.concatenate({params," \t\r\n"}, context.temp_allocator)
+	reply := bridge_topic_rpc_with_key("req_batch", "agent.topic.batch", whitespace, rec, probe, &kr)
+	defer delete(reply)
+	result: contracts.Topic_Batch_Result
+	testing.expect(t, bridge_topic_decode(reply,&result) && result.card_id == "crd_edit_batch", reply)
+	testing.expect_value(t, kt_batch_posts, 1)
 }

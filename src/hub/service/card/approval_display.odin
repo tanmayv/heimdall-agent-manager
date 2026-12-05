@@ -38,6 +38,8 @@ approval_operation_labels :: proc(raw: string) -> []string {
 	for op in ops {
 		obj, is_object := op.(json.Object)
 		if !is_object do continue
+		// The batch preview lists each topic once, with its decrypted titles.
+		if json_obj_string(obj, "op") == "topic.batch-change" do continue
 		label := json_obj_string(obj, "label")
 		if domain.is_vault_armored(label) do label = ""
 		label = attention_display_line(label, approval_operation_fallback(json_obj_string(obj, "op")))

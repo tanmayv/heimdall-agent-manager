@@ -3,6 +3,8 @@ package main
 import "core:os"
 import "core:sync"
 import "core:testing"
+import "core:thread"
+import "core:time"
 import contracts "odin_test:contracts"
 
 @(test)
@@ -125,4 +127,45 @@ test_embedding_lock_and_same_epoch_unlock_invalidates_request_during_prepare :: 
 	testing.expect(t, !ok && out == [2]f32{}, "no vector from the old vault session")
 	ok, _ = bridge_embedding_infer_admitted(&gate, fresh, "worker", "weights", "new session", out[:], {}, same_epoch, record_inference)
 	testing.expect(t, ok && out == [2]f32{1, 0}, "the new admission may infer")
+}
+
+
+@(test)
+test_embedding_foreground_is_admitted_ahead_of_next_backfill_batch :: proc(t: ^testing.T) {
+	State :: struct {
+		gate: Bridge_Embedding_Vault_Gate,
+		admission: Bridge_Embedding_Admission,
+		admitted, finish: sync.Sema,
+	}
+	state: State
+	if !testing.expect(t, bridge_embedding_background_enter(&state.gate)) do return
+	worker := thread.create_and_start_with_poly_data(&state, proc(s: ^State) {
+		epoch :: proc() -> u32 { return 7 }
+		s.admission = bridge_embedding_foreground_admit(&s.gate, epoch)
+		sync.sema_post(&s.admitted)
+		sync.sema_wait(&s.finish)
+		bridge_embedding_foreground_leave(&s.gate)
+	})
+	if !testing.expect(t, worker != nil) {
+		sync.mutex_unlock(&state.gate.mu)
+		return
+	}
+	defer {
+		sync.sema_post(&state.finish)
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+	// Wait for the ticket, while deterministically holding the currently
+	// running batch. No sleep or scheduler timing assumption.
+	start := time.tick_now()
+	for sync.atomic_load(&state.gate.foreground) == 0 && time.tick_since(start) < time.Second do thread.yield()
+	queued := sync.atomic_load(&state.gate.foreground)
+	sync.mutex_unlock(&state.gate.mu)
+	testing.expect_value(t, queued, 1)
+	sync.sema_wait(&state.admitted)
+	testing.expect_value(t, state.admission.epoch, u32(7))
+	if next_batch := bridge_embedding_background_enter(&state.gate); next_batch {
+		sync.mutex_unlock(&state.gate.mu)
+		testing.expect(t, !next_batch, "a queued/running query must have priority over the next batch")
+	}
 }

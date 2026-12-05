@@ -226,6 +226,7 @@ bridge_task_chain_search_refresh_once :: proc() {
 	}
 
 	bridge_topic_automation_tick()
+	bridge_embedding_query_reap(time.now(), &bridge_embedding_query_worker, &bridge_embedding_vault_gate)
 	kr, vault_generation, key_ok := bridge_task_chain_search_read_admitted_keyring()
 	defer vault.keyring_wipe(&kr)
 	if !key_ok do return

@@ -24,16 +24,17 @@ topic_read_columns :: proc(stmt: sqlite3_stmt) -> contracts.Topic_Sealed {
 		sealed_key = strings.clone(column_text_unowned(stmt, 5), context.temp_allocator),
 		freshness = strings.clone(column_text_unowned(stmt, 6), context.temp_allocator),
 		sealed_health = strings.clone(column_text_unowned(stmt, 7), context.temp_allocator),
+		archived = sqlite3_column_int64(stmt, 8) != 0,
 	}
 }
 
-content_list_topics_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, project, role, after: string, agent: bool) -> (contracts.Topic_Page, domain.Domain_Error) {
+content_list_topics_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, project, role, after: string, agent, include_archived: bool) -> (contracts.Topic_Page, domain.Domain_Error) {
 	impl := (^Content_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness, sealed_health FROM knowledge_topics
+	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness, sealed_health, archived FROM knowledge_topics
 		WHERE owner_user_id = ? AND topic_id > ? AND (project_id = '' OR project_id = ?)
-		  AND (? = 0 OR template_id = '' OR template_id = ?)
+		  AND (? = 0 OR template_id = '' OR template_id = ?) AND (? OR archived = 0)
 		ORDER BY topic_id LIMIT ?;`
 	stmt: sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK do return {}, topic_storage_error()
@@ -43,7 +44,8 @@ content_list_topics_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, project, 
 	bind_text(stmt, 3, project)
 	sqlite3_bind_int(stmt, 4, c.int(agent))
 	bind_text(stmt, 5, role)
-	sqlite3_bind_int(stmt, 6, contracts.TOPIC_PAGE_SIZE + 1)
+	sqlite3_bind_int(stmt, 6, c.int(include_archived))
+	sqlite3_bind_int(stmt, 7, contracts.TOPIC_PAGE_SIZE + 1)
 	rows := make([dynamic]contracts.Topic_Sealed, 0, contracts.TOPIC_PAGE_SIZE, context.temp_allocator)
 	page: contracts.Topic_Page
 	for {
@@ -64,7 +66,7 @@ content_get_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: string)
 	impl := (^Content_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness, sealed_health, sections_json FROM knowledge_topics
+	query :: `SELECT topic_id, project_id, template_id, revision, header, sealed_key, freshness, sealed_health, archived, sealed_status_reason, sections_json FROM knowledge_topics
 		WHERE owner_user_id = ? AND topic_id = ?;`
 	stmt: sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK do return {}, topic_storage_error()
@@ -75,7 +77,8 @@ content_get_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: string)
 	case SQLITE_DONE: return {}, domain.domain_error(.Not_Found, "knowledge topic not found")
 	case SQLITE_ROW:
 		topic := topic_read_columns(stmt)
-		if json.unmarshal_string(column_text_unowned(stmt, 8), &topic.sections, allocator = context.temp_allocator) != nil do return {}, topic_storage_error()
+		topic.sealed_status_reason = strings.clone(column_text_unowned(stmt, 9), context.temp_allocator)
+		if json.unmarshal_string(column_text_unowned(stmt, 10), &topic.sections, allocator = context.temp_allocator) != nil do return {}, topic_storage_error()
 		return topic, {}
 	case: return {}, topic_storage_error()
 	}
@@ -113,7 +116,7 @@ content_update_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, topic: c
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	query :: `UPDATE knowledge_topics SET header=?, sections_json=?, freshness=?, revision=revision+1
-		WHERE owner_user_id=? AND topic_id=? AND revision=?;`
+		WHERE owner_user_id=? AND topic_id=? AND revision=? AND archived=0;`
 	stmt: sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK do return topic_storage_error()
 	defer sqlite3_finalize(stmt)
@@ -131,12 +134,32 @@ content_update_topic_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, topic: c
 	return {}
 }
 
+content_set_topic_archived_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: string, revision: i64, archived: bool, sealed_reason: string) -> domain.Domain_Error {
+	impl := (^Content_Repo_SQLite)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt: sqlite3_stmt
+	query :: `UPDATE knowledge_topics SET archived=?1, sealed_status_reason=?2, revision=revision+1
+		WHERE owner_user_id=?3 AND topic_id=?4 AND revision=?5 AND archived<>?1;`
+	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK do return topic_storage_error()
+	defer sqlite3_finalize(stmt)
+	sqlite3_bind_int(stmt, 1, c.int(archived))
+	bind_text(stmt, 2, sealed_reason)
+	bind_text(stmt, 3, string(owner))
+	bind_text(stmt, 4, id)
+	sqlite3_bind_int64(stmt, 5, revision)
+	rc, count := step_changes(impl.conn.db, stmt)
+	if rc != SQLITE_DONE do return topic_storage_error()
+	if count != 1 do return topic_conflict()
+	return {}
+}
+
 content_set_topic_health_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: string, revision: i64, sealed_health: string) -> domain.Domain_Error {
 	impl := (^Content_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	stmt: sqlite3_stmt
-	if sqlite3_prepare_v2(impl.conn.db, "UPDATE knowledge_topics SET sealed_health=? WHERE owner_user_id=? AND topic_id=? AND revision=?;", -1, &stmt, nil) != SQLITE_OK do return topic_storage_error()
+	if sqlite3_prepare_v2(impl.conn.db, "UPDATE knowledge_topics SET sealed_health=? WHERE owner_user_id=? AND topic_id=? AND revision=? AND archived=0;", -1, &stmt, nil) != SQLITE_OK do return topic_storage_error()
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, sealed_health)
 	bind_text(stmt, 2, string(owner))

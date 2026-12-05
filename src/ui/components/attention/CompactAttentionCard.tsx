@@ -390,7 +390,9 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
       run: async () => {
         const results = await Promise.allSettled(sent.map((row) => operation(row)));
         failed = sent.filter((_, i) => results[i].status === 'rejected').map(hideKey);
-        invalidate(sent.length > 1 && failed.length > 0);
+        // The Hub can retire a stale topic proposal while returning a refusal.
+        // Refresh the deck now, but keep showing the error through hiddenCards.
+        invalidate(sent.some((row) => row.provider === 'knowledge_topic_change') || (sent.length > 1 && failed.length > 0));
         if (sent.some((row, i) => results[i].status === 'fulfilled' &&
             (row.kind === 'memory' || row.provider === 'memory_scope_migration'))) {
           dispatch(heimdallApi.util.invalidateTags(['Memory']));
@@ -748,7 +750,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
           With <CardName value={item.assignment.agent_name} fallback="an agent" max={40} refs={refs} />{task && card.kind === 'fix' ? ', who took over this ticket' : ', who will report back'}</p> : null}
         {card.visible && item.assignment?.status === 'returned' ? <Recommendation assignment={item.assignment} unlocked={unlocked} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {failed && !body ? <DetailsFailed debug={debug} retry={failed.refetch} busy={failed.isFetching} /> : null}
-        {show && topicProposal ? <KnowledgeTopicPreview card={topicProposal} /> : null}
+        {show && topicProposal ? <KnowledgeTopicPreview card={topicProposal} issues={card.failures.get(hideKey(item))?.topicIssues} /> : null}
         {body.trim() && !grouped ? <CardBody key={body} source={body} afterLead={Boolean(sealedChat) && body === sealedChat} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {item.plan_stale ? <p role="status" className="text-sm text-warning">The plan changed. Ask for a new plan review before approving.</p> : null}
         {card.visible && shots.length ? <div aria-label="Screenshots" className="flex flex-wrap gap-1.5">{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} />)}</div> : null}

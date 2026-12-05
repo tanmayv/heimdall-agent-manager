@@ -19,6 +19,14 @@ import httpc "odin_test:lib/httpc"
 import topicvault "odin_test:lib/topicvault"
 import vault "odin_test:lib/vault"
 
+// Bridge-generated topics (recurring questions, completion digests, document and
+// memory seeds) are off: their deterministic text read as snippet dumps and the
+// recurrence detector clustered task briefs and hiccup boilerplate as questions.
+// Agents and the topic maintainer create topics instead. Health updates, file
+// refreshes and drafts for empty agent-created topics still run.
+// Build with -define:HAM_TOPIC_AUTO_CREATE=true to restore.
+TOPIC_AUTO_CREATE :: #config(HAM_TOPIC_AUTO_CREATE, false)
+
 Topic_Automation :: struct {
 	owner, project, root, credential: string,
 	generation: i64,
@@ -146,8 +154,13 @@ topic_automation_encode :: proc(env: ^Topic_Automation, plan: Topic_Plan) -> (co
 	return out,true
 }
 
+topic_automation_allows :: proc(plan: Topic_Plan, auto_create := TOPIC_AUTO_CREATE) -> bool {
+	return plan.kind != .Create || auto_create
+}
+
 topic_automation_publish :: proc(env: ^Topic_Automation, plan: Topic_Plan) -> bool {
-	if plan.kind == .None do return true
+	// A refused creation is not a failure: the sweep must not retry it.
+	if plan.kind == .None || !topic_automation_allows(plan) do return true
 	input, sealed := topic_automation_encode(env,plan)
 	if !sealed do return false
 	relay := topic_automation_http(env,nil,&input)
@@ -476,7 +489,7 @@ topic_automation_embed :: proc(env: ^Topic_Automation, inputs: []string, vectors
 			i += 1
 		}
 		if i == start do return
-		sync.mutex_lock(&bridge_embedding_vault_gate.mu)
+		if !bridge_embedding_background_enter(&bridge_embedding_vault_gate) do return
 		if admission.generation != bridge_embedding_vault_gate.generation ||
 		   cfg != bridge_embedding_config(dir) {
 			sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
@@ -556,6 +569,7 @@ topic_automation_sweep :: proc(env: ^Topic_Automation, after: ^i64) -> bool {
 			}
 		}
 	}
+	if !TOPIC_AUTO_CREATE do return true
 	unique := topic_recurrence_unique(evidence[:])
 	covers := topic_coverage_collect(topics)
 	vectors := topic_automation_recurrence_vectors(env,unique,covers)

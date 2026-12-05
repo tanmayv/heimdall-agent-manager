@@ -211,8 +211,14 @@ recall_and_search_return_the_same_top_local_evidence :: proc(t: ^testing.T) {
 		title = "reflection", source_revision = 2, owner_user_id = "owner"}))
 	testing.expect(t, recall_index_set_model(&state.index, "model"))
 	testing.expect(t, recall_test_store_vector(&state.index, 2, 2, 1, 0))
-	state.index.vector_pending = false
 	params :: `{"query":"mirror","scopes":"memory"}`
+	warming, _ := bridge_agent_recall_rpc_via("recall", params, "owner", &state, recall_test_fixed_query_vector)
+	defer delete(warming)
+	testing.expect(t, strings.contains(warming, "semantic_unavailable") && !strings.contains(warming, "reflection"),
+		"initial or model-change backfill must not expose a partial semantic arm")
+	// An already usable index keeps serving matching-revision vectors while
+	// incremental work fills in missing or changed documents.
+	state.index.vector_ready = true
 	recall, ids := bridge_agent_recall_rpc_via("recall", params, "owner", &state, recall_test_fixed_query_vector)
 	defer delete(recall)
 	if testing.expect_value(t, len(ids), 2) {

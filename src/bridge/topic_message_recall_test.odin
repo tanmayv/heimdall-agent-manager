@@ -91,7 +91,7 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 	state := Task_Chain_Search_State{}
 	state.index, opened = task_chain_search_index_open()
 	if !testing.expect(t, opened) do return
-	defer task_chain_search_index_close(&state.index)
+	defer task_chain_search_set_vault_locked(&state, true)
 	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
 	defer vault.keyring_wipe(&kr)
 
@@ -109,12 +109,12 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 		conversation := room
 		author := owner
 		body := fmt.tprintf("tungsten repair step %d", i)
-		stamp := "2026-07-20T00:00:00Z"
+		stamp := "2099-07-20T00:00:00Z"
 		switch i {
 		case 5: conversation, body = "chat_other", "tungsten other conversation"
 		case 6: conversation, author, body = "chat_foreign", "foreign_owner", "tungsten foreign owner"
 		case 7: body = "tungsten current question"
-		case 8: body, stamp = "tungsten future message", "2026-07-23T00:00:00Z"
+		case 8: body, stamp = "tungsten future message", "2099-07-23T00:00:00Z"
 		}
 		sealed, _ := vault.seal_string(body, &kr, context.temp_allocator)
 		if !testing.expect(t, sqlite.exec(&conn, fmt.tprintf(
@@ -127,6 +127,7 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 		if i == 1 do project, title = "proj_other", "Private project"
 		if i == 2 do role, title = "tmpl_other", "Private role"
 		row := recall_topic_fixture(&kr, id, fmt.tprintf("topic-%d",i), title, "tungsten is the approved repair")
+		row.header, _ = topicvault.seal_header({key=fmt.tprintf("topic-%d",i), title=title, last_updated="2099-07-20T00:00:00Z"}, &kr)
 		if !testing.expect(t, sqlite.exec(&conn, fmt.tprintf(
 			`INSERT INTO knowledge_topics(topic_id,owner_user_id,project_id,template_id,key_tag,sealed_key,header,sections_json)
 			VALUES('%s','%s','%s','%s','tag_%d','%s','%s','["%s"]')`,
@@ -153,20 +154,23 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 	testing.expect(t, strings.contains(by_id, cite))
 
 	deadline := time.tick_add(time.tick_now(), time.Second)
-	block := bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "2026-07-22T00:00:00Z", audience, deadline)
+	block := bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "2099-07-22T00:00:00Z", audience, deadline)
 	testing.expect(t, strings.has_prefix(block, "Context you may need\n- [topic-section ktop_0:section:1]"))
-	testing.expect_value(t, strings.count(block, "\n- "), 5)
+	testing.expect_value(t, strings.count(block, "\n- "), RECALL_MESSAGE_ITEMS)
 	for hidden in ([?]string{"msg_5", "msg_6", "msg_7", "msg_8", "legacy", "Private"}) {
 		testing.expect(t, !strings.contains(block, hidden))
 	}
 	testing.expect_value(t, bridge_message_recall(&state, false, owner, "tungsten", "msg_7", "", audience, deadline), "")
 	testing.expect_value(t, bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "", audience, time.tick_now()), "")
 	sync.rw_mutex_lock(&state.mutex)
-	testing.expect_value(t, bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "", audience, deadline), "")
+	testing.expect_value(t, bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "", audience,
+		time.tick_add(time.tick_now(), RECALL_MESSAGE_BUDGET)), "")
 	sync.rw_mutex_unlock(&state.mutex)
-	state.vault_locked = true
+	task_chain_search_set_vault_locked(&state, true)
 	testing.expect_value(t, bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "", audience, deadline), "")
-	state.vault_locked = false
+	task_chain_search_set_vault_locked(&state, false)
+	state.index, opened = task_chain_search_index_open()
+	if !testing.expect(t, opened && recall_feed_apply_page(&state.index, decoded, owner, &kr)) do return
 
 	// The PTY read gets its own annotated response. Production keeps the
 	// ciphertext body unchanged for the CLI's normal vault-open operation.
@@ -174,7 +178,7 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 	chat_wire := fmt.tprintf(`{{"data":{{"mode":"inbox_unread",
 		"conversation":{{"agent_instance_id":"inst_self","conversation_id":"chat_current"}},
 		"recall_scope":{{"project_id":"proj_current","template_id":"tmpl_current","conversation_id":"chat_current"}},
-		"messages":[{{"direction":"user_to_agent","message_status":"complete","message_id":"msg_7","body":"%s","created_at":"2026-07-22T00:00:00Z"}}]}}}}`,
+		"messages":[{{"direction":"user_to_agent","message_status":"complete","message_id":"msg_7","body":"%s","created_at":"2099-07-22T00:00:00Z"}}]}}}}`,
 		sealed_question)
 	enriched := bridge_chat_attach_recall_via(chat_wire, "inst_self", owner, &kr, &state, deadline)
 	testing.expect(t, strings.contains(enriched, "context_you_may_need") && strings.contains(enriched, sealed_question) && strings.contains(enriched, cite))

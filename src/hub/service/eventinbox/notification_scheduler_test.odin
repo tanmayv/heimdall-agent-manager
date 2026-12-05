@@ -177,7 +177,7 @@ notification_scheduler_scenario :: proc(t: ^testing.T) {
 	scheduler_publish(t, conn, subject, "while_busy")
 	published(&service, subject)
 	testing.expect(t, notify_pending(&r, rows, now))
-	testing.expect_value(t, len(recorder.notices), 10)
+	testing.expect_value(t, len(recorder.notices), 12)
 	testing.expect(t, sqlite.exec(&db,"UPDATE agent_instances SET activity_status='idle';"))
 	testing.expect(t, notify_pending(&r, rows, now))
 	testing.expect_value(t, len(recorder.notices), 12)

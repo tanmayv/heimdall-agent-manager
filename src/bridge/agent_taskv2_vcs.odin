@@ -572,7 +572,6 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 		if d.description_truncated do strings.write_string(&b, bridge_taskv2_description_trailer(d.task_id))
 	}
 
-	strings.write_string(&b, d.prior_work)
 	strings.write_string(&b, "\n## Chain Summary\n")
 	if strings.trim_space(d.chain_summary) != "" {
 		strings.write_string(&b, d.chain_summary)
@@ -660,6 +659,8 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 	} else {
 		strings.write_string(&b, "1. Inspect your durable claim with `ham-ctl lease next`. Active permits work; waiting retains this task and your claim. After submit or block, stay with this task while waiting; do not pull unrelated work.\n2. Choose and run checks appropriate to the change; report the commands and their outcomes in `ham-ctl lease submit --summary \"...\"` when done.\n3. `ham-ctl lease heartbeat` reports progress and acknowledges requirements revisions; no periodic renewal is required. The coordinator can use `lease <task-id> --instance <id>` and `lease transfer` to change ownership explicitly.\n")
 	}
+	// Keep optional recall as a suffix so bootstrap can strip it on vault lock.
+	strings.write_string(&b, d.prior_work)
 	return strings.to_string(b)
 }
 
@@ -671,7 +672,7 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 // and renders the Markdown document for <run_dir>/TASK.md.
 bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_TASK_MD_MAX_BYTES, allocator := context.allocator,
 	recall: ^Prompt_Recall = nil, allowed_memory: map[string]bool = nil, delivered: ^[dynamic]string = nil,
-	opened: ^Bridge_Task_Md_Prose = nil) -> string {
+	opened: ^Bridge_Task_Md_Prose = nil, prior_bytes: ^int = nil) -> string {
 	if !strings.has_prefix(strings.trim_space(pack_json), "{") {
 		return strings.clone("", allocator)
 	}
@@ -935,6 +936,9 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 
 	// Keep optional excerpts out if the vault generation moved during pack preparation.
 	current_recall := recall if prompt_recall_current(recall) else nil
+	trace := recall.trace if recall != nil else Recall_Delivery_Trace{status=.Disabled}
+	if recall != nil && recall.available && current_recall == nil do trace.status = .Fenced
+	defer recall_delivery_log("task", trace)
 	doc := Bridge_Task_Md_Doc{
 		task_id = task_id, title = title, kind_label = kind_label, lease_id = lease_id,
 		phase = phase,
@@ -1001,7 +1005,8 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	}
 
 	prior_budget := 2_400 if max_bytes <= 0 else min(2_400, max_bytes - len(rendered))
-	doc.prior_work = prompt_recall_prior(current_recall, allowed_memory, prior_budget, delivered)
+	doc.prior_work = prompt_recall_prior(current_recall, allowed_memory, prior_budget, delivered, &trace)
+	if prior_bytes != nil do prior_bytes^ = len(doc.prior_work)
 	if doc.prior_work != "" do rendered = bridge_taskv2_build_task_md(&doc)
 	return strings.clone(rendered, allocator)
 }

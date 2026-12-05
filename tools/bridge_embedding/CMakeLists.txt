@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 project(heimdall_bridge_embedding LANGUAGES C CXX)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-# This optional worker is built on the Linux host that runs it. Operators
+# This optional worker is built on the host that runs it. Operators
 # distributing it across machines may explicitly choose the portable build.
 option(HEIMDALL_EMBEDDING_NATIVE "Use the target Bridge CPU instruction set" ON)
 option(HEIMDALL_EMBEDDING_AVX2 "Require the fixed x86 AVX2 feature set selected by the release launcher" OFF)
@@ -13,6 +13,9 @@ if(NOT HEIMDALL_EMBEDDING_NATIVE)
   endforeach()
 endif()
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+if(APPLE)
+  set(GGML_METAL OFF CACHE BOOL "" FORCE)
+endif()
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
@@ -23,3 +26,10 @@ add_executable(ham-embedding embedding.cpp)
 target_compile_features(ham-embedding PRIVATE cxx_std_17)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 target_link_libraries(ham-embedding PRIVATE llama OpenSSL::Crypto)
+
+# Opt-in integration fixture. The installed worker always uses five minutes;
+# this binary exercises identical serve code without making tests wait that long.
+add_executable(ham-embedding-idle-test EXCLUDE_FROM_ALL embedding.cpp)
+target_compile_features(ham-embedding-idle-test PRIVATE cxx_std_17)
+target_compile_definitions(ham-embedding-idle-test PRIVATE HAM_EMBEDDING_QUERY_IDLE_MS=250)
+target_link_libraries(ham-embedding-idle-test PRIVATE llama OpenSSL::Crypto)

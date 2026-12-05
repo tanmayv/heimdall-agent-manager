@@ -72,7 +72,7 @@ function jsonResponse(body: any) {
 
 type DeckHarness = { dom: any; store: any; hiddenCards: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; ranges: string[]; hits: string[]; /** As requested, before any origin is added. */ urls: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; later: () => void; inits: any[]; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
 
-async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; tray?: boolean; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean; brokenImages?: boolean } = {}) {
+async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; tray?: boolean; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean; brokenImages?: boolean; decide?: (verb: string) => { remaining: any[]; response: Response } } = {}) {
   let items = initialItems;
   // hold() makes /attention responses wait until release(), to observe the deck mid-refetch.
   let gate: Promise<void> | null = null;
@@ -136,6 +136,12 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
     hits.push(`${String(init?.method || 'GET').toUpperCase()} ${url.pathname}${url.search}`);
     if (init.body) writes.push(JSON.parse(init.body));
     if (init.method === 'POST') inits.push(init);
+    const verb = url.pathname.match(/\/cards\/[^/]+\/(accept|reject)$/)?.[1];
+    if (verb && init.method === 'POST' && opts.decide) {
+      const { remaining, response } = opts.decide(verb);
+      items = remaining;
+      return response;
+    }
     if (init.method === 'POST' && opts.refuse?.test(url.pathname)) {
       if (routeGate) await routeGate;
       return { ok: false, status: 409, text: async () => JSON.stringify({ error: { message: 'task_secret_gone changed' } }) };
@@ -1121,6 +1127,39 @@ test('an action card names each operation, approves, rejects and keeps its conte
     assert.ok(h.q('[data-attention-card]'), 'a card whose guard refuses comes back');
     assert.match(h.q('[data-debug-id$="-failure"]').textContent, /Approve failed: changed/);
   }, { refuse: /\/accept$/ });
+});
+
+test('topic decisions refresh retired cards and keep the refusal visible', async () => {
+  const stale = actionCard({
+    card_id: 'crd_topic_archive', provider: 'knowledge_topic_change', headline: 'Archive knowledge topic',
+    action_refs: {}, context: {}, operation_labels: ['Archive knowledge topic'],
+  });
+  // The Hub has already removed the legacy duplicates when this response arrives.
+  await withDeck([stale, { ...stale, card_id: 'crd_topic_duplicate' }], async (h) => {
+    await click(h, 'Approve');
+    await settle(h);
+    assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_topic_archive/accept']);
+    assert.match(h.q('[data-debug-id="attention-deck-error-notice"]').textContent, /This proposal was removed because a knowledge topic changed/);
+    assert.ok(!h.q('[data-attention-card]'), 'the deck reloads and does not keep either legacy card');
+  }, { decide: () => ({
+    remaining: [],
+    response: new Response(JSON.stringify({ error: { message: 'This proposal was removed because a knowledge topic changed.' } }), { status: 409 }),
+  }) });
+  // A true failure on an otherwise pending proposal must leave Reject available.
+  await withDeck([stale], async (h) => {
+    await click(h, 'Approve');
+    await settle(h);
+    assert.match(h.q('[data-debug-id="attention-deck-error-notice"]').textContent, /Could not save the topic/);
+    h.later();
+    await click(h, 'Reject');
+    await settle(h);
+    assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_topic_archive/accept', 'POST /api/v1/cards/crd_topic_archive/reject']);
+    assert.equal(h.q('[data-attention-card]'), null);
+    assert.match(h.text(), /Rejected/);
+  }, { decide: (verb) => verb === 'accept' ? {
+    remaining: [stale],
+    response: new Response(JSON.stringify({ error: { message: 'Could not save the topic.' } }), { status: 500 }),
+  } : { remaining: [], response: new Response('{}') } });
 });
 
 test('Reject and Approve tell the agent that sent the action card; Delete and a refusal do not', async () => {
