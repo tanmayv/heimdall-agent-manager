@@ -120,9 +120,6 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return {}, err
 	if s == nil || s.attention_repo == nil do return {}, domain.domain_error(.Internal_Error, "attention is not configured")
-	// Before any read: a change these reads miss takes a later version.
-	epoch, version := attention_version(s, owner)
-
 	range_label := since if since != "" else "24h"
 	window, all_time, range_ok := attention_range_duration(range_label)
 	if !range_ok do return {}, domain.domain_error(.Validation_Failed, "since must be one of 6h, 24h, 7d, all")
@@ -159,6 +156,9 @@ list_attention :: proc(s: ^Card_Service, auth: contracts.Auth_Context, since: st
 		query.limit = 0 if filters.legacy_unpaged else limit + 1
 		query.legacy_per_kind = ATTENTION_ITEMS_PER_KIND if filters.legacy_unpaged else 0
 	}
+	if topic_err := retire_stale_topic_cards(s, auth); topic_err.code != .None do return {}, topic_err
+	// A change this page misses takes a later version.
+	epoch, version := attention_version(s, owner)
 	rows, counts, revision, needs_restart, error := iface.attention_read_page(s.attention_repo, owner, query)
 	if error.code != .None do return {}, error
 

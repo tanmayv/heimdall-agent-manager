@@ -1,5 +1,8 @@
 package card
 
+import "base:runtime"
+import "core:c"
+import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -282,4 +285,145 @@ test_knowledge_topic_archive_card_is_atomic_and_revision_bound :: proc(t: ^testi
 	if !testing.expect(t, restored, restore_err.message) do return
 	row, get_err := content.get_topic(&h.content_svc, agent, a.topic_id)
 	testing.expect(t, get_err.code == .None && !row.archived && row.header == header && len(row.sections) == 1 && row.sections[0] == section)
+}
+
+@(test)
+test_topic_archive_duplicate_cards_retire_on_accept_and_attention_reload :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	h: Projector_Harness
+	ph_open(t, &h, "kt_stale_duplicates", in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory = &h.factory
+	agent := kt_agent(t, &h, "agt_cleanup", domain.TEMPLATE_WORKER_ID, "")
+	owner := ph_auth()
+	create := contracts.Topic_Write{
+		action="create", key_tag=KT_TEST_TAG, sealed_key=kt_key("old-rule"),
+		header=kt_seal(contracts.Topic_Header{title="An obsolete rule"}),
+	}
+	target, created := content.create_topic(&h.content_svc, agent, create)
+	if !testing.expect_value(t, created.code, domain.Error_Code.None) do return
+	create.key_tag = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	other, created_other := content.create_topic(&h.content_svc, agent, create)
+	if !testing.expect_value(t, created_other.code, domain.Error_Code.None) do return
+	write := contracts.Topic_Write{
+		action="archive", topic_id=target.topic_id, expected_revision=target.revision, sealed_reason=kt_key("Obsolete"),
+	}
+	first, proposed := propose_topic_change(&h.svc, agent, write, "")
+	if !testing.expect_value(t, proposed.code, domain.Error_Code.None) do return
+	retry, retried := propose_topic_change(&h.svc, agent, write, "")
+	testing.expect(t, retried.code == .None && retry.card_id == first.card_id, "an identical proposal must reuse its pending card")
+	a := domain.Card_ID(first.card_id)
+	// Seed a pre-fix duplicate even when new proposals are deduplicated.
+	duplicate, found := ph_card(t, &h, a)
+	if !testing.expect(t, found) do return
+	b := domain.Card_ID("crd_legacy_archive_duplicate")
+	duplicate.card_id = b
+	_, inserted, insert_err := iface.card_create(&h.cards, duplicate)
+	if !testing.expect(t, inserted, insert_err.message) do return
+	batch, proposed_batch := propose_topic_change(&h.svc, agent, {action="archive", topic_ids={target.topic_id, other.topic_id}}, "")
+	if !testing.expect_value(t, proposed_batch.code, domain.Error_Code.None) do return
+	_, archived, archive_err := accept_card(&h.svc, owner, domain.Card_ID(batch.card_id))
+	if !testing.expect(t, archived, archive_err.message) do return
+
+	_, accepted, decision := accept_card(&h.svc, owner, a)
+	testing.expect(t, !accepted && decision.code == .Conflict, "stale Accept must not apply a second archive")
+	retired, _ := ph_card(t, &h, a)
+	testing.expect(t, retired.status == domain.CARD_STATUS_RESOLVED && retired.operations_json == "[]" && retired.rationale == "",
+		"stale Accept retires the card and consumes its candidate")
+	for _ in 0..<2 {
+		deck, list_err := list_attention(&h.svc, owner, "all", "approval", true, {light=true})
+		testing.expect(t, list_err.code == .None && deck.counts.approval == 0 && len(deck.items) == 0,
+			"the other legacy duplicate must not survive the attention reload")
+	}
+	retired, _ = ph_card(t, &h, b)
+	testing.expect(t, retired.status == domain.CARD_STATUS_RESOLVED && retired.operations_json == "[]" && retired.rationale == "")
+	already_gone, rejected, reject_err := reject_card(&h.svc, owner, b)
+	testing.expect(t, rejected && reject_err.code == .None && already_gone.status == domain.CARD_STATUS_RESOLVED,
+		"a Reject racing automatic retirement must still succeed")
+}
+
+@(test)
+test_topic_card_can_be_rejected_after_unarchive :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	h: Projector_Harness
+	ph_open(t, &h, "kt_stale_reject", in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory = &h.factory
+	agent := kt_agent(t, &h, "agt_restore", domain.TEMPLATE_WORKER_ID, "")
+	owner := ph_auth()
+	target, created := content.create_topic(&h.content_svc, agent, {
+		action="create", key_tag=KT_TEST_TAG, sealed_key=kt_key("restore"),
+		header=kt_seal(contracts.Topic_Header{title="A restorable rule"}),
+	})
+	if !testing.expect_value(t, created.code, domain.Error_Code.None) do return
+	archived, archive_err := content.topic_archive(&h.content_svc, owner, {action="archive", topic_id=target.topic_id, expected_revision=target.revision})
+	if !testing.expect_value(t, archive_err.code, domain.Error_Code.None) do return
+	write := contracts.Topic_Write{action="unarchive", topic_id=target.topic_id, expected_revision=archived.revision}
+	first, proposed := propose_topic_change(&h.svc, agent, write, "")
+	second, also_proposed := propose_topic_change(&h.svc, agent, write, "")
+	if !testing.expect(t, proposed.code == .None && also_proposed.code == .None && first.card_id != second.card_id) do return
+	_, restore_err := content.topic_archive(&h.content_svc, owner, write)
+	if !testing.expect_value(t, restore_err.code, domain.Error_Code.None) do return
+	rejected, ok, err := reject_card(&h.svc, owner, domain.Card_ID(first.card_id))
+	testing.expect(t, ok && err.code == .None && rejected.status == domain.CARD_STATUS_REJECTED && rejected.operations_json == "[]")
+	deck, list_err := list_attention(&h.svc, owner, "all", "approval", true, {light=true})
+	testing.expect(t, list_err.code == .None && len(deck.items) == 0)
+	stale, _ := ph_card(t, &h, domain.Card_ID(second.card_id))
+	testing.expect_value(t, stale.status, domain.CARD_STATUS_RESOLVED)
+}
+
+when ODIN_OS == .Windows { foreign import kt_test_sqlite "system:sqlite3.lib" }
+else { foreign import kt_test_sqlite "system:sqlite3" }
+@(default_calling_convention="c")
+foreign kt_test_sqlite {
+	@(link_name="sqlite3_trace_v2")
+	kt_sql_trace :: proc(db: sqlite.sqlite3, mask: c.uint, cb: proc "c"(c.uint, rawptr, rawptr, rawptr) -> c.int, data: rawptr) -> c.int ---
+}
+
+KT_Topic_Reads :: struct {
+	statements, content_statements: int,
+}
+kt_trace_topic_reads :: proc "c"(mask: c.uint, data, _, sql: rawptr) -> c.int {
+	if mask != 1 do return 0
+	context = runtime.default_context()
+	query := string(cstring(sql))
+	if strings.contains(query, "knowledge_topics") {
+		counts := (^KT_Topic_Reads)(data)
+		counts.statements += 1
+		if strings.contains(query, "sections_json") do counts.content_statements += 1
+	}
+	return 0
+}
+
+@(test)
+test_topic_attention_counts_check_a_full_batch_with_one_metadata_statement :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	h: Projector_Harness
+	ph_open(t, &h, "kt_counts_batch", in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory = &h.factory
+	agent := kt_agent(t, &h, "agt_batch", domain.TEMPLATE_WORKER_ID, "")
+	ids: [contracts.TOPIC_ARCHIVE_BATCH_LIMIT]string
+	header := kt_seal(contracts.Topic_Header{title="Rule in a batch"})
+	section := kt_seal(contracts.Topic_Section{title="Example", claims={{text="A stored section is not needed for counts"}}})
+	key := kt_key("batch")
+	for &id, i in ids {
+		created, err := content.create_topic(&h.content_svc, agent, {
+			action="create", key_tag=fmt.tprintf("%064x", i+1), header=header, sealed_key=key, sections={section},
+		})
+		if !testing.expect_value(t, err.code, domain.Error_Code.None) do return
+		id = created.topic_id
+	}
+	proposal, proposed := propose_topic_change(&h.svc, agent, {action="archive", topic_ids=ids[:]}, "")
+	if !testing.expect_value(t, proposed.code, domain.Error_Code.None) do return
+
+	reads: KT_Topic_Reads
+	if !testing.expect_value(t, kt_sql_trace(h.conn.db, 1, kt_trace_topic_reads, &reads), c.int(0)) do return
+	defer kt_sql_trace(h.conn.db, 0, nil, nil)
+	deck, err := list_attention(&h.svc, ph_auth(), "all", "", false)
+	testing.expect(t, err.code == .None && deck.counts.approval == 1 && len(deck.items) == 0)
+	pending, found := ph_card(t, &h, domain.Card_ID(proposal.card_id))
+	testing.expect(t, found && pending.status == domain.CARD_STATUS_PENDING, "counts preserve a valid batch")
+	testing.expect_value(t, reads.content_statements, 0)
+	testing.expect_value(t, reads.statements, 1)
 }

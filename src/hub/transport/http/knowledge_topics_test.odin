@@ -159,6 +159,9 @@ test_knowledge_topic_batch_card_apply_stale_and_storage_rollback :: proc(t: ^tes
 	content := content_service.Content_Service{content=&topics,agents=&f.ag_repo,clock=&f.clock,ids=&ids,uow_factory=&factory}
 	card_svc := card_service.new_card_service(cards=&cards,projects=nil,taskchains=nil,content=&content,clock=&f.clock,ids=&f.ids)
 	card_svc.uow_factory = &factory
+	attention_impl: sqlite.Attention_Repo_SQLite
+	attention := sqlite.new_attention_repository(&attention_impl, &f.conn)
+	card_svc.attention_repo = &attention
 	handlers := Agent_Action_Handlers{auth=&f.auth_svc,cards=&card_svc,content=&content}
 	path :: "/api/v1/knowledge-topics/batch"
 	router: Router
@@ -224,6 +227,22 @@ test_knowledge_topic_batch_card_apply_stale_and_storage_rollback :: proc(t: ^tes
 	testing.expect_value(t, len(before.topics), 3)
 	for row in before.topics do testing.expect_value(t, row.revision, 1)
 
+	// The legacy proposal for the same topic should be retired by the
+	// attention sweep. The batch must survive to explain all its conflicts.
+	legacy := contracts.Topic_Wire_Write{
+		write=writes[1], review_text=mq_http_seal("legacy single-topic proposal"),
+	}
+	legacy_raw, _ := json.marshal(legacy)
+	legacy_req := wire_agent_request(f, "", string(legacy_raw))
+	legacy_req.path = "/api/v1/knowledge-topics"
+	router_add(&router, "POST", legacy_req.path, &handlers, knowledge_topics_write_handler)
+	legacy_resp := router_dispatch(&router, legacy_req)
+	legacy_result: struct {data: contracts.Topic_Write_Result}
+	if !testing.expect(t, legacy_resp.status == 200 && json.unmarshal_string(legacy_resp.body, &legacy_result) == nil &&
+		legacy_result.data.card_id != "", legacy_resp.body) {
+		return
+	}
+
 	// An owner write updates two proposed targets while the card is pending.
 	owner_writes := [2]contracts.Topic_Write{writes[1],writes[2]}
 	direct, _ := json.marshal(contracts.Topic_Batch_Write{writes=owner_writes[:]})
@@ -235,6 +254,13 @@ test_knowledge_topic_batch_card_apply_stale_and_storage_rollback :: proc(t: ^tes
 		return
 	}
 	testing.expect_value(t, direct_result.data.results[0].revision, 2)
+
+	sweep_err := card_service.retire_stale_topic_cards(&card_svc, owner)
+	if !testing.expect(t, sweep_err.code == .None, sweep_err.message) do return
+	retired, retired_found, _ := card_service.get_card(&card_svc, owner, domain.Card_ID(legacy_result.data.card_id))
+	testing.expect(t, retired_found && retired.status == domain.CARD_STATUS_RESOLVED && retired.operations_json == "[]")
+	still_pending, batch_found, _ := card_service.get_card(&card_svc, owner, card_id)
+	testing.expect(t, batch_found && still_pending.status == domain.CARD_STATUS_PENDING)
 
 	// The HTTP accept handler must expose all conflicts and leave the card
 	// pending, with neither the fresh replacement nor the create applied.
