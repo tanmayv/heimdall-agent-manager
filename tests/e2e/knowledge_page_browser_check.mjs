@@ -92,19 +92,62 @@ try {
     }
 
     await by('knowledge-edit').click();
+    await by('knowledge-editor').waitFor();
     assert.equal(await by('knowledge-details').getAttribute('open'), null);
     assert.equal(await by('knowledge-editor').locator('textarea').count(), 4);
     await shot('edit');
+    const answer = by('knowledge-section-answer-0');
+    const originalText = await answer.inputValue();
+    await answer.fill('- Replace the section with a different answer.');
+    const unassigned = by('knowledge-unassigned-0-0');
+    await unassigned.getByText('task · task_release_checklist', { exact: true }).waitFor();
+    assert.ok(await by('knowledge-save').isDisabled(), 'ambiguous changes cannot silently drop citations');
+    await unassigned.scrollIntoViewIfNeeded();
+    await shot('unassigned');
+    await unassigned.getByRole('button', { name: 'Attach references' }).click();
+    await by('knowledge-unassigned-0-0').getByText('file · runbooks/release.md', { exact: true }).waitFor();
+    assert.ok(await by('knowledge-save').isDisabled(), 'attaching one group does not discard remaining groups');
+    await by('knowledge-unassigned-0-0-remove').click();
+    await by('knowledge-unassigned-0-0-remove').click();
+    assert.ok(await by('knowledge-save').isEnabled(), 'explicitly placing or removing every reference allows a save');
+    await by('knowledge-cancel').click();
+    await by('knowledge-edit').click();
+    await answer.waitFor();
+    assert.equal(await answer.inputValue(), originalText);
+
     await by('knowledge-source-picker-0').locator('summary').click();
     await by('knowledge-source-id-0').fill('task_review_checkpoint');
     await by('knowledge-add-source-0').click();
     await by('knowledge-remove-source-0-0-2').waitFor();
-    const answer = by('knowledge-section-answer-0');
-    await answer.fill((await answer.inputValue()).replace('30 minutes', '45 minutes'));
+    await answer.fill((await answer.inputValue()).replace('30 minutes', '45 minutes').replace('a noisy region', 'a regional spike'));
     await by('knowledge-save').click();
     await reader.getByText('45 minutes.', { exact: false }).waitFor();
     assert.match(await by('knowledge-source-mark-lead-1').getAttribute('aria-label'), /source 1/);
     await reader.getByText('task · task_review_checkpoint', { exact: true }).waitFor();
+    const saved = await page.evaluate(() => window.knowledgeFixture.readSections('ktop_canary'));
+    assert.match(saved[0].claims[0].text, /45 minutes/);
+    assert.match(saved[0].claims[1].text, /a regional spike/);
+    assert.deepEqual(saved[0].claims[0].sources.map(({ id }) => id), ['task_release_checklist', 'runbooks/release.md', 'task_review_checkpoint']);
+    assert.deepEqual(saved[0].claims[1].sources.map(({ id }) => id), ['runbooks/release.md']);
+
+    await page.evaluate(() => window.knowledgeFixture.changeTitle('ktop_canary', 'Canary checks before promotion'));
+    await by('knowledge-edit').click();
+    const question = by('knowledge-question');
+    await question.waitFor();
+    assert.equal(await question.inputValue(), 'Canary checks before promotion', 'Edit opens a fresh detail revision');
+    await question.fill('Local draft for the canary');
+    await page.evaluate(() => window.knowledgeFixture.changeTitle('ktop_canary', 'Canary review before promotion'));
+    await by('knowledge-save').click();
+    await reader.getByRole('alert').getByText(/Your draft is still here/).waitFor();
+    assert.equal(await question.inputValue(), 'Local draft for the canary', 'conflict does not throw away the draft');
+    await shot('conflict');
+    await by('knowledge-cancel').click();
+    await by('knowledge-edit').click();
+    await question.waitFor();
+    assert.equal(await question.inputValue(), 'Canary review before promotion', 'Cancel and Edit obtains the newer revision');
+    await question.fill('How do we verify the canary before rollout?');
+    await by('knowledge-save').click();
+    await reader.getByRole('heading', { name: 'How do we verify the canary before rollout?' }).waitFor();
 
     await by('knowledge-actions').click();
     await by('knowledge-copy-link').click();
@@ -142,14 +185,14 @@ try {
     await by('knowledge-section-answer-0').fill('- Compare the release notes.');
     await by('knowledge-save').click();
     await reader.getByRole('heading', { name: 'How do we check version changes?' }).waitFor();
-    assert.deepEqual(await page.evaluate(() => window.knowledgeFixture.actions), ['replace', 'pin', 'archive', 'unarchive', 'create']);
+    assert.deepEqual(await page.evaluate(() => window.knowledgeFixture.actions), ['replace', 'metadata', 'metadata', 'pin', 'archive', 'unarchive', 'create']);
 
     await page.evaluate(() => window.knowledgeFixture.lock());
     await by('knowledge-page').getByText('Unlock the vault to view or edit knowledge topics.').waitFor();
     assert.doesNotMatch(await by('knowledge-page').innerText(), /version changes|release notes/);
     assert.deepEqual(errors, []);
     await page.close();
-    console.log(`PASS ${width}x${height} project/sidebar routes, filtering, reader, source marks, edit, pin, deep link, archive, unarchive, create and lock`);
+    console.log(`PASS ${width}x${height} project/sidebar routes, filtering, reader, source marks, citation preservation, ambiguity, conflict recovery, pin, deep link, archive, unarchive, create and lock`);
   }
   console.log(`Screenshots in ${evidence}`);
 } catch (error) {

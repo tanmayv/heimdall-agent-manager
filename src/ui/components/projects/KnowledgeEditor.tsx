@@ -1,10 +1,16 @@
 import React from 'react';
 import { Alert, Button, Icon, IconButton, Input, Select, Text, Textarea } from '@ui';
-import { claimSourceKinds, type ClaimSource, type KnowledgeTopic, type TopicSection } from '../../api/endpoints/knowledgeTopics';
-import { formatClaims, parseClaims, sourceKey, topicSlug } from './knowledgeModel';
+import { claimSourceKinds, type ClaimSource, type KnowledgeTopic, type TopicClaim, type TopicSection } from '../../api/endpoints/knowledgeTopics';
+import { formatClaims, reconcileClaims, sourceKey, topicSlug } from './knowledgeModel';
 
 export type TopicProject = { id: string; label: string };
-type SectionDraft = { id: number; title: string; text: string; basis: TopicSection };
+type SectionDraft = { id: number; title: string; text: string; basis: TopicClaim[]; pending: TopicClaim[] };
+const readSection = ({ text, basis, pending }: SectionDraft) => {
+  const { claims, unresolved } = reconcileClaims(text, basis);
+  return { claims, unresolved: [...pending, ...unresolved] };
+};
+const addSources = (sources: ClaimSource[], added: ClaimSource[]) =>
+  [...new Map([...sources, ...added].map((ref) => [sourceKey(ref), ref])).values()];
 const sourceKinds = claimSourceKinds.map((kind) => ({ value: kind, label: kind.replaceAll('_', ' ') }));
 
 export const topicTimestamp = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -18,9 +24,9 @@ export function newKnowledgeTopic(projectId: string): KnowledgeTopic {
 
 function SourcePicker({ index, claims, known, change }: {
   index: number;
-  claims: ReturnType<typeof parseClaims>;
+  claims: TopicClaim[];
   known: ClaimSource[];
-  change: (claims: ReturnType<typeof parseClaims>) => void;
+  change: (claims: TopicClaim[]) => void;
 }) {
   const [bullet, setBullet] = React.useState(0);
   const [kind, setKind] = React.useState<ClaimSource['kind']>('task');
@@ -66,6 +72,36 @@ function SourcePicker({ index, claims, known, change }: {
   </details>;
 }
 
+function SourceResolution({ original, claims, debugId, onResolve }: {
+  original: TopicClaim;
+  claims: TopicClaim[];
+  debugId: string;
+  onResolve: (target: number | null) => void;
+}) {
+  const [picked, setPicked] = React.useState('');
+  const target = claims.length === 1 ? '0' : picked;
+  return <div data-debug-id={debugId} className="grid min-w-0 gap-2">
+    <Text role="body-sm" className="break-words">{original.text}</Text>
+    <ul className="flex flex-wrap gap-2">
+      {original.sources.map((source, i) => <li key={i} className="max-w-full">
+        <Text as="span" role="code-sm" tone="muted" className="inline-block break-all rounded-[var(--radius-sm)] bg-neutral-soft px-2 py-1">
+          {source.kind} · {source.id}
+        </Text>
+      </li>)}
+    </ul>
+    <div className="flex flex-wrap items-center gap-2">
+      {claims.length > 1 && <Select aria-label="Attach references to a bullet" size="sm" value={target} onChange={setPicked}
+        data-debug-id={`${debugId}-target`} options={[
+          { value: '', label: 'Choose a bullet' },
+          ...claims.map((claim, i) => ({ value: String(i), label: `${i + 1}. ${claim.text.slice(0, 48)}` })),
+        ]} />}
+      <Button size="sm" variant="secondary" disabled={!target || !claims[Number(target)]}
+        data-debug-id={`${debugId}-attach`} onClick={() => onResolve(Number(target))}>Attach references</Button>
+      <Button size="sm" variant="ghost" data-debug-id={`${debugId}-remove`} onClick={() => onResolve(null)}>Remove references</Button>
+    </div>
+  </div>;
+}
+
 export default function KnowledgeEditor({ topic, projects, busy, onCancel, onSave }: {
   topic: KnowledgeTopic;
   projects: TopicProject[];
@@ -76,9 +112,11 @@ export default function KnowledgeEditor({ topic, projects, busy, onCancel, onSav
   const [draft, setDraft] = React.useState(topic);
   const nextSection = React.useRef(topic.sections.length);
   const [sections, setSections] = React.useState<SectionDraft[]>(() => topic.sections.map((section, id) => ({
-    id, title: section.title, text: formatClaims(section.claims), basis: section,
+    id, title: section.title, text: formatClaims(section.claims), basis: section.claims, pending: [],
   })));
   const [validation, setValidation] = React.useState('');
+  const resolvedSections = React.useMemo(() => sections.map(readSection), [sections]);
+  const hasUnresolved = !topic.unreadableSections && resolvedSections.some(({ unresolved }) => unresolved.length > 0);
   const creating = !draft.topic_id;
   const unreadable = !!draft.unreadableSections;
   const patch = (id: number, fields: Partial<SectionDraft>) =>
@@ -87,9 +125,10 @@ export default function KnowledgeEditor({ topic, projects, busy, onCancel, onSav
     ? projects : [...projects, { id: draft.project_id, label: 'This project' }];
   function save(e: React.FormEvent) {
     e.preventDefault();
+    if (hasUnresolved) return;
     const stamp = topicTimestamp();
-    const updatedSections = unreadable ? topic.sections : sections.map(({ id, title, text, basis }) => {
-      const claims = parseClaims(text, basis.claims);
+    const updatedSections = unreadable ? topic.sections : sections.map(({ id, title }, index) => {
+      const { claims } = resolvedSections[index];
       const original = topic.sections[id];
       return original && title === original.title && JSON.stringify(claims) === JSON.stringify(original.claims)
         ? original : { title: title.trim(), claims, last_updated: stamp };
@@ -110,8 +149,7 @@ export default function KnowledgeEditor({ topic, projects, busy, onCancel, onSav
     }, JSON.stringify(updatedSections) !== JSON.stringify(topic.sections));
   }
 
-  const knownSources = [...new Map(sections.flatMap(({ text, basis }) => parseClaims(text, basis.claims))
-    .flatMap(({ sources }) => sources.map((ref) => [sourceKey(ref), ref] as const))).values()];
+  const knownSources = addSources([], resolvedSections.flatMap(({ claims }) => claims.flatMap(({ sources }) => sources)));
   return <form onSubmit={save} data-debug-id="knowledge-editor" className="grid gap-5">
     <Text as="h2" role="display">{creating ? 'New topic' : 'Edit topic'}</Text>
     {unreadable && <Alert tone="warning">Some sections could not be opened. You can edit the question or mark it verified, but the answer is read-only.</Alert>}
@@ -122,7 +160,7 @@ export default function KnowledgeEditor({ topic, projects, busy, onCancel, onSav
         onChange={(title) => setDraft((current) => ({ ...current, header: { ...current.header, title } }))} placeholder="What question does this answer?" />
     </label>
     {!unreadable && sections.map((section, i) => {
-      const claims = parseClaims(section.text, section.basis.claims);
+      const { claims, unresolved } = resolvedSections[i];
       return <fieldset key={section.id} className="grid min-w-0 gap-3 rounded-[var(--radius-lg)] border border-subtle bg-surface p-4">
         <legend className="sr-only">Section {i + 1}</legend>
         <div className="flex items-end gap-2">
@@ -140,13 +178,24 @@ export default function KnowledgeEditor({ topic, projects, busy, onCancel, onSav
             onChange={(text) => patch(section.id, { text })} placeholder="- Start each bullet with a dash" />
           <Text as="span" role="caption" tone="muted">Start a new bullet with a dash and a space.</Text>
         </label>
-        <SourcePicker index={i} claims={claims} known={knownSources} change={(next) => patch(section.id, { basis: { ...section.basis, claims: next } })} />
+        <SourcePicker index={i} claims={claims} known={knownSources} change={(basis) => patch(section.id, { basis, pending: unresolved })} />
+        {unresolved.length > 0 && <Alert tone="warning" title="Review unassigned references">
+          <div className="grid gap-3">
+            <Text role="body-sm">Attach these original references to a bullet or remove them before saving.</Text>
+            {unresolved.map((original, n) => <SourceResolution key={n + original.text} original={original} claims={claims}
+              debugId={`knowledge-unassigned-${i}-${n}`} onResolve={(target) => {
+                const basis = claims.map((claim, index) => index === target
+                  ? { ...claim, sources: addSources(claim.sources, original.sources) } : claim);
+                patch(section.id, { basis, pending: unresolved.filter((_, index) => index !== n) });
+              }} />)}
+          </div>
+        </Alert>}
       </fieldset>;
     })}
     {!unreadable && <div>
       <Button size="sm" variant="secondary" leading={<Icon name="plus" size="sm" />} data-debug-id="knowledge-add-section" onClick={() => {
         const id = nextSection.current++;
-        setSections((items) => [...items, { id, title: '', text: '', basis: { title: '', claims: [], last_updated: '' } }]);
+        setSections((items) => [...items, { id, title: '', text: '', basis: [], pending: [] }]);
       }}>Add section</Button>
     </div>}
     <details data-debug-id="knowledge-details" className="rounded-[var(--radius-lg)] border border-subtle bg-surface p-4">
@@ -171,8 +220,9 @@ export default function KnowledgeEditor({ topic, projects, busy, onCancel, onSav
         </label>
       </div>
     </details>
+    {hasUnresolved && <Text role="body-sm" tone="warning">Resolve unassigned references before saving.</Text>}
     <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-4">
-      <Button type="submit" variant="secondary" loading={busy} data-debug-id="knowledge-save">Save topic</Button>
+      <Button type="submit" variant="secondary" loading={busy} disabled={hasUnresolved} data-debug-id="knowledge-save">Save topic</Button>
       <Button variant="ghost" disabled={busy} onClick={onCancel} data-debug-id="knowledge-cancel">Cancel</Button>
       {!creating && <Button variant="ghost" disabled={busy} data-debug-id="knowledge-verify"
         onClick={() => setDraft({ ...draft, header: { ...draft.header, last_verified: topicTimestamp() } })}>

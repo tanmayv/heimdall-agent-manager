@@ -214,13 +214,34 @@ test('archived topic detail opts into the archive without changing the default r
 });
 
 test('section editor keeps citations on the right bullet across edits and reordering', async () => {
-  const { formatClaims, parseClaims } = await import('../src/ui/components/projects/knowledgeModel.ts');
+  const { formatClaims, reconcileClaims } = await import('../src/ui/components/projects/knowledgeModel.ts');
   const first = { text: 'First bullet\n- This line stays inside the bullet.\n\nSecond paragraph.', sources: [{ kind: 'task', id: 'task_a' }] } as const;
   const second = { text: 'Another bullet', sources: [{ kind: 'file', id: 'runbook.md' }] } as const;
   const earlier = [{ ...first, sources: [...first.sources] }, { ...second, sources: [...second.sources] }];
   const text = formatClaims(earlier);
-  assert.deepEqual(parseClaims(text, earlier), earlier);
+  assert.deepEqual(reconcileClaims(text, earlier), { claims: earlier, unresolved: [] });
   const reordered = formatClaims([...earlier].reverse()).replace('Another bullet', 'Edited bullet');
-  assert.deepEqual(parseClaims(reordered, earlier), [{ ...earlier[1], text: 'Edited bullet' }, earlier[0]]);
-  assert.deepEqual(parseClaims('- Unrelated one\n- Unrelated two', earlier).flatMap(({ sources }) => sources), []);
+  assert.deepEqual(reconcileClaims(reordered, earlier), {
+    claims: [{ ...earlier[1], text: 'Edited bullet' }, earlier[0]], unresolved: [],
+  });
+  const pasted = reconcileClaims('- Unrelated one\n- Unrelated two', earlier);
+  assert.deepEqual(pasted.claims.flatMap(({ sources }) => sources), []);
+  assert.deepEqual(pasted.unresolved, earlier);
+});
+
+test('multiple recognizable edits keep their own citations, while ambiguous duplicates stay unresolved', async () => {
+  const { reconcileClaims } = await import('../src/ui/components/projects/knowledgeModel.ts');
+  const task = { kind: 'task', id: 'task_canary' } as const;
+  const file = { kind: 'file', id: 'runbooks/deploy.md' } as const;
+  const original = [
+    { text: 'Hold the canary for 30 minutes.', sources: [task] },
+    { text: 'Compare the error rate with the regional baseline.', sources: [file] },
+  ];
+  const edited = reconcileClaims('- Hold the canary for 45 minutes.\n- Compare the latency with the regional baseline.', original);
+  assert.deepEqual(edited.claims.map(({ sources }) => sources), [[task], [file]]);
+  assert.deepEqual(edited.unresolved, []);
+  const repeated = original.map((claim) => ({ ...claim, text: 'Check telemetry.' }));
+  assert.deepEqual(reconcileClaims('- Check telemetry.', repeated), {
+    claims: [{ text: 'Check telemetry.', sources: [] }], unresolved: repeated,
+  });
 });

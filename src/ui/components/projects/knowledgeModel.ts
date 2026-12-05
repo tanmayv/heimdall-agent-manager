@@ -51,7 +51,8 @@ export function formatClaims(claims: TopicClaim[]) {
   return claims.map(({ text }) => '- ' + text.replaceAll('\n', '\n  ')).join('\n');
 }
 
-export function parseClaims(input: string, previous: TopicClaim[]): TopicClaim[] {
+
+function parseBulletText(input: string): string[] {
   const bullets: string[] = [];
   for (const line of input.split('\n')) {
     if (/^-\s/.test(line) || line === '-') {
@@ -62,15 +63,94 @@ export function parseClaims(input: string, previous: TopicClaim[]): TopicClaim[]
       bullets.push(line);
     }
   }
-  const texts = bullets.map((text) => text.trim()).filter(Boolean);
-  // Keep sources on unchanged bullets, even if reordered. A changed bullet
-  // keeps its sources only when it is the sole unmatched bullet on both sides.
-  const remaining = [...previous];
-  const pairs = texts.map((text) => {
-    const index = remaining.findIndex((claim) => claim.text.trim() === text);
-    return { text, before: index >= 0 ? remaining.splice(index, 1)[0] : undefined };
+  return bullets.map((text) => text.trim()).filter(Boolean);
+}
+
+function groupByText(texts: string[]) {
+  const groups = new Map<string, number[]>();
+  texts.forEach((text, index) => {
+    const prior = groups.get(text);
+    if (prior) prior.push(index);
+    else groups.set(text, [index]);
   });
-  const singleEdit = remaining.length === 1 && pairs.filter((pair) => !pair.before).length === 1;
-  return pairs.map(({ text, before }) =>
-    before || { text, sources: singleEdit ? remaining[0].sources : [] });
+  return groups;
+}
+
+function words(text: string) {
+  return new Set(text.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
+}
+
+function similarity(existing: Set<string>, edited: Set<string>) {
+  let shared = 0;
+  let substantial = false;
+  for (const word of existing) {
+    if (!edited.has(word)) continue;
+    shared += 1;
+    substantial ||= word.length >= 3;
+  }
+  return substantial ? 2 * shared / (existing.size + edited.size) : 0;
+}
+
+export function reconcileClaims(input: string, previous: TopicClaim[]): { claims: TopicClaim[]; unresolved: TopicClaim[] } {
+  const texts = parseBulletText(input);
+  const edits = texts.map((text): TopicClaim => ({ text, sources: [] }));
+  const used = new Set<number>();
+  const matched = new Set<number>();
+  const pair = (before: number, after: number) => {
+    used.add(before);
+    matched.add(after);
+    const original = previous[before];
+    edits[after] = original.text.trim() === texts[after]
+      ? original : { text: texts[after], sources: original.sources };
+  };
+
+  const oldGroups = groupByText(previous.map((claim) => claim.text.trim()));
+  const newGroups = groupByText(texts);
+  const ambiguousText = new Set<string>();
+  for (const [text, oldIndices] of oldGroups) {
+    const newIndices = newGroups.get(text);
+    if (!newIndices) continue;
+    if (oldIndices.length === newIndices.length) {
+      // Unchanged bullets may move. If repeated text has unchanged multiplicity,
+      // preserve relative order within that group.
+      oldIndices.forEach((index, n) => pair(index, newIndices[n]));
+    } else {
+      // Inserting/deleting one copy of identical text cannot identify whose
+      // sources belong to the surviving copies.
+      ambiguousText.add(text);
+    }
+  }
+
+  const oldRemaining = previous.flatMap((claim, index) => !used.has(index) && !ambiguousText.has(claim.text.trim())
+    ? [{ index, terms: words(claim.text) }] : []);
+  const newRemaining = texts.flatMap((text, index) => !matched.has(index) && !ambiguousText.has(text)
+    ? [{ index, terms: words(text) }] : []);
+
+  // Match recognizable rewrites only if each side clearly prefers the other.
+  // Exact matches above remove unchanged and moved lines first. Keep this
+  // bounded for very large pastes, where manual resolution is safer anyway.
+  if (oldRemaining.length * newRemaining.length <= 4096) {
+    type Match = { index: number; score: number; nextScore: number };
+    const oldBest = new Map<number, Match>();
+    const newBest = new Map<number, Match>();
+    const consider = (best: Map<number, Match>, from: number, to: number, score: number) => {
+      const current = best.get(from);
+      if (!current || score > current.score) best.set(from, { index: to, score, nextScore: current?.score || 0 });
+      else current.nextScore = Math.max(current.nextScore, score);
+    };
+    for (const old of oldRemaining) for (const edit of newRemaining) {
+      const score = similarity(old.terms, edit.terms);
+      consider(oldBest, old.index, edit.index, score);
+      consider(newBest, edit.index, old.index, score);
+    }
+    const clear = (match: Match) => match.score >= 0.5 && match.score - match.nextScore >= 0.1;
+    for (const [index, candidate] of oldBest) {
+      const reverse = newBest.get(candidate.index);
+      if (reverse?.index === index && clear(candidate) && clear(reverse)) pair(index, candidate.index);
+    }
+  }
+  return {
+    claims: edits,
+    unresolved: previous.filter((claim, index) => !used.has(index) && claim.sources.length > 0),
+  };
 }

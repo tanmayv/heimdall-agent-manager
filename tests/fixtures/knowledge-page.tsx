@@ -6,7 +6,7 @@ import { ShortcutProvider } from '../../src/ui/services/shortcuts/ShortcutContex
 import { store } from '../../src/ui/store/store';
 import { deviceVaultStatusChanged } from '../../src/ui/store/deviceVaultSlice';
 import { keyringInstalled, keyringCleared } from '../../src/ui/store/vaultSlice';
-import { encryptVaultText, setActiveVaultKey } from '../../src/ui/utils/vaultCrypto';
+import { decryptVaultText, encryptVaultText, setActiveVaultKey } from '../../src/ui/utils/vaultCrypto';
 import { importKeyring, serializeKeyringBytes } from '../../src/ui/utils/vaultKeyring';
 import type { ClaimSource } from '../../src/ui/api/endpoints/knowledgeTopics';
 import '../../src/ui/styles.css';
@@ -130,6 +130,15 @@ window.fetch = async (input, init) => {
 Object.assign(window, {
   knowledgeFixture: {
     actions,
+    async changeTitle(id: string, title: string) {
+      const row = rows.get(id)!;
+      const header = JSON.parse(await decryptVaultText(row.header, key));
+      row.header = await encryptVaultText(JSON.stringify({ ...header, title }), key);
+      row.revision += 1;
+    },
+    async readSections(id: string) {
+      return Promise.all(rows.get(id)!.sections.map(async (section) => JSON.parse(await decryptVaultText(section, key))));
+    },
     lock() { setActiveVaultKey(null); store.dispatch(keyringCleared()); },
   },
 });

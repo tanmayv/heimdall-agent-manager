@@ -1,6 +1,7 @@
 import React from 'react';
 import { useSelector } from 'react-redux';
 import { Alert, Button, ButtonLink, Icon, IconButton, Input, Menu, MenuItem, Text } from '@ui';
+import { ApiError } from '../../api/cookieFetch';
 import { getKnowledgeTopic, setKnowledgeTopicArchived, writeKnowledgeTopic, type KnowledgeTopic } from '../../api/endpoints/knowledgeTopics';
 import { useListProjectsQuery } from '../../api/endpoints/projects';
 import { selectActiveVaultKey } from '../../store/vaultSlice';
@@ -128,6 +129,7 @@ function UnlockedKnowledge({ projectId, topicId = '', vaultKey }: PageProps & { 
   const [notice, setNotice] = React.useState('');
   const [detail, setDetail] = React.useState<{ id: string; revision: number; topic?: KnowledgeTopic; error?: string }>();
   const pane = React.useRef<HTMLElement>(null);
+  const errorRegion = React.useRef<HTMLDivElement>(null);
   const listScroll = React.useRef<HTMLDivElement>(null);
   const projectIds = projectId ? [projectId] : ['', ...projects.map(({ id }) => id).sort()];
   const { rows, hydrated, unavailable, error: listError, loading } = useKnowledgeTopics(vaultKey, projectIds, false, revision, showArchived);
@@ -137,6 +139,8 @@ function UnlockedKnowledge({ projectId, topicId = '', vaultKey }: PageProps & { 
   const viewingArchive = showArchived || !!picked?.archived;
   const visible = scoped.filter((row) => !row.archived || viewingArchive);
   const selected = topicId || visible[0]?.topic_id || '';
+  const selectedRef = React.useRef(selected);
+  selectedRef.current = selected;
   const header = rows.find((row) => row.topic_id === selected);
   const currentDetail = detail?.id === selected && detail.revision === revision ? detail : undefined;
   const entry = currentDetail?.topic || hydrated?.[selected] || header;
@@ -165,6 +169,7 @@ function UnlockedKnowledge({ projectId, topicId = '', vaultKey }: PageProps & { 
     setNotice('');
   }, [topicId]);
   React.useEffect(() => { pane.current?.scrollTo({ top: 0 }); }, [selected, mode]);
+  React.useEffect(() => { if (error) errorRegion.current?.focus(); }, [error]);
   React.useEffect(() => {
     if (showArchived) listScroll.current?.querySelector('[data-archived="true"]')?.scrollIntoView({ block: 'nearest' });
   }, [showArchived]);
@@ -181,10 +186,26 @@ function UnlockedKnowledge({ projectId, topicId = '', vaultKey }: PageProps & { 
     finally { performing.current = false; setBusy(false); }
   }
 
+  function edit(topic: KnowledgeTopic) {
+    void perform(async () => {
+      // The reader is a snapshot. Capture the latest revision at the point
+      // where editing begins, including after a rejected write and Cancel.
+      const latest = await getKnowledgeTopic(topic.topic_id, vaultKey);
+      if (getActiveVaultKey() !== vaultKey || selectedRef.current !== topic.topic_id) return;
+      setDetail({ id: latest.topic_id, revision, topic: latest });
+      setEditorTopic(latest);
+    });
+  }
+
   function save(topic: KnowledgeTopic, changed: boolean) {
     void perform(async () => {
       const action = !topic.topic_id ? 'create' : changed ? 'replace' : 'metadata';
-      const result = await writeKnowledgeTopic({ action, topic }, vaultKey);
+      const result = await writeKnowledgeTopic({ action, topic }, vaultKey).catch((failure) => {
+        if (topic.topic_id && failure instanceof ApiError && failure.status === 409) {
+          throw new Error('This topic changed while you were editing. Your draft is still here. Copy any changes you want to keep, then cancel and reopen Edit to load the latest topic.');
+        }
+        throw failure;
+      });
       if (getActiveVaultKey() !== vaultKey) return;
       if (!topic.topic_id) {
         setScope('All');
@@ -259,7 +280,7 @@ function UnlockedKnowledge({ projectId, topicId = '', vaultKey }: PageProps & { 
               data-debug-id="knowledge-back" aria-disabled={busy || undefined}
               onClick={(e) => { if (busy) e.preventDefault(); else if (mode) setEditorTopic(undefined); }}>Topics</ButtonLink>
           </div>}
-          {error && <Alert tone="danger">{error}</Alert>}
+          {error && <div ref={errorRegion} tabIndex={-1}><Alert tone="danger">{error}</Alert></div>}
           {notice && <Text as="div" role="caption" aria-live="polite" tone="muted">{notice}</Text>}
           {editorTopic ? <KnowledgeEditor key={editorTopic.topic_id || 'new'}
             topic={editorTopic} projects={projects} busy={busy}
@@ -271,7 +292,7 @@ function UnlockedKnowledge({ projectId, topicId = '', vaultKey }: PageProps & { 
                 <div className="flex shrink-0 items-center gap-2">
                   {entry.archived ? <Button size="sm" variant="secondary" disabled={busy || loading} onClick={() => toggleArchive(entry)}
                     data-debug-id={`knowledge-unarchive-${entry.topic_id}`}>Unarchive</Button> : <>
-                    <Button size="sm" variant="secondary" disabled={busy || loading || !ready || !!entry.locked} onClick={() => setEditorTopic(entry)}
+                    <Button size="sm" variant="secondary" disabled={busy || loading || !ready || !!entry.locked} onClick={() => edit(entry)}
                       data-debug-id="knowledge-edit">Edit</Button>
                     <Menu label="Topic actions" align="end" trigger={<IconButton icon="more-horizontal" label="Topic actions"
                       variant="ghost" disabled={busy || loading} data-debug-id="knowledge-actions" />}>
