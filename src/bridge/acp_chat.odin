@@ -550,7 +550,14 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
         data,has_data:=root["data"].(json.Object);if !has_data do return false
         rows,has_rows:=data["messages"].(json.Array);if !has_rows do return false
         if len(rows)==0 do return true
-        kr,unlocked:=acp_chat_keyring();if !unlocked do return false
+        kr,unlocked:=acp_chat_keyring()
+        if !unlocked {
+            for value in rows {
+                row,_:=value.(json.Object)
+                if recall_chat_message(row) do recall_delivery_log("acp",{status=.Key_Unavailable})
+            }
+            return false
+        }
         ids:=make([dynamic]string,allocator=context.temp_allocator)
         accepted:=true
         audience, own:=recall_chat_audience(data,chat.r.rec.agent_instance_id)
@@ -560,19 +567,17 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
             row,_:=value.(json.Object)
             id:=acp_event_string(row,"message_id")
             save_streamed_reply: bool
-            text,opened:=acp_chat_input_text(row,&kr,&save_streamed_reply)
-            if !opened || id=="" { accepted=false;break }
-            queued:=false
-            if own && recall_chat_message(row) {
-                block:=bridge_message_recall(&bridge_task_chain_search_state,bridge_config.recall_message_context_enabled,
-                    owner,text,id,acp_event_string(row,"created_at"),audience,recall_deadline,BRIDGE_INBOX_TEXT_MAX-len(text)-2)
-                if block!="" {
-                    enriched:=strings.concatenate({text,"\n\n",block},context.temp_allocator)
-                    queued=acp_chat_queue_input(chat,id,enriched,save_streamed_reply)
-                    crypto.zero_explicit(raw_data(enriched),len(enriched))
-                }
+            query:string
+            want_recall:=own && bridge_config.recall_message_context_enabled && recall_chat_message(row)
+            text,opened:=acp_chat_input_text(row,&kr,&save_streamed_reply,&query if want_recall else nil)
+            defer if query!="" do crypto.zero_explicit(raw_data(query),len(query))
+            if !opened || id=="" {
+                if recall_chat_message(row) do recall_delivery_log("acp",{status=.Unseal_Failed})
+                accepted=false
+                break
             }
-            if !queued do queued=acp_chat_queue_input(chat,id,text,save_streamed_reply)
+            queued:=acp_chat_queue_recalled_input(chat,row,text,query,save_streamed_reply,&bridge_task_chain_search_state,
+                bridge_config.recall_message_context_enabled,owner,audience if own else {},recall_deadline)
             crypto.zero_explicit(raw_data(text),len(text))
             if !queued { accepted=false;break }
             append(&ids,id)
@@ -590,6 +595,26 @@ acp_chat_fetch_inputs :: proc(chat:^ACP_Chat) -> bool {
     return false
 }
 
+// Queue the rendered input through the same path used by ordinary ACP input.
+acp_chat_queue_recalled_input :: proc(chat:^ACP_Chat,row:json.Object,text,query:string,save_streamed_reply:bool,
+    state:^Task_Chain_Search_State,enabled:bool,owner:string,audience:Recall_Audience,deadline:time.Tick,
+    queue:proc(^ACP_Chat,string,string,bool)->bool=acp_chat_queue_input) -> bool {
+    id:=acp_event_string(row,"message_id")
+    if !recall_chat_message(row) do return queue(chat,id,text,save_streamed_reply)
+    trace:Recall_Delivery_Trace
+    defer recall_delivery_log("acp",trace)
+    block:=bridge_message_recall(state,enabled,owner,query,id,acp_event_string(row,"created_at"),audience,deadline,
+        BRIDGE_INBOX_TEXT_MAX-len(text)-2,&trace)
+    if block!="" {
+        enriched:=strings.concatenate({text,"\n\n",block},context.temp_allocator)
+        defer crypto.zero_explicit(raw_data(enriched),len(enriched))
+        if queue(chat,id,enriched,save_streamed_reply) do return true
+        trace.status=.Queue_Failed
+        trace.attached=0
+    }
+    return queue(chat,id,text,save_streamed_reply)
+}
+
 acp_chat_queue_input :: proc(chat:^ACP_Chat,id,text:string,save_streamed_reply:bool) -> bool {
     raw:=acp_event_json(struct{id,text,voice_input_id:string}{id,text,id if save_streamed_reply else ""})
     arg:=strings.concatenate({"chat_queue:",raw},context.temp_allocator)
@@ -600,7 +625,7 @@ acp_chat_queue_input :: proc(chat:^ACP_Chat,id,text:string,save_streamed_reply:b
     return acp_chat_call(chat,arg)
 }
 
-acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,save_streamed_reply: ^bool = nil) -> (string,bool) {
+acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,save_streamed_reply: ^bool = nil, recall_body: ^string = nil) -> (string,bool) {
     body,opened:=bridge_vault_decrypt_field(acp_event_string(row,"body"),kr,context.temp_allocator)
     if !opened do return "",false
     defer crypto.zero_explicit(raw_data(body),len(body))
@@ -646,6 +671,7 @@ acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,save_streame
     if from:=acp_event_string(row,"sender_agent_instance_id");acp_event_string(row,"direction")=="agent_to_agent" && from!="" do reply_to=from
     mode:=acp_chat_reply_mode(voice,reply_to)
     if save_streamed_reply!=nil do save_streamed_reply^=mode.save_streamed_reply
+    if recall_body!=nil do recall_body^=strings.clone(body,context.temp_allocator)
     return fmt.tprintf("%s[Heimdall message context]\nsender: %s\nmessage_id: %s%s%s\nanswer_metadata: %s\nartifact_refs: %s\n%s\n[/Heimdall message context]\n\n%s",
         mode.prefix,sender,acp_event_string(row,"message_id"),origin,quote,decrypted,acp_chat_artifact_refs_text(row),mode.instruction,body),true
 }

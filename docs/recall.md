@@ -96,9 +96,13 @@ metadata is unavailable. Chat citations are limited to the agent's own
 conversation. Topic usage ordering resets with the vault index.
 
 New user messages can also include **Context you may need**, with up to
-five cited topic sections or earlier conversation messages. The Bridge
-does not fetch or run a model on this delivery path. If the vault, scope,
-index or short query window is unavailable, the original message still
+three cited topic sections or earlier conversation messages. PTY inbox reads
+expose a local `context_you_may_need` field without replacing the sealed
+body. ACP appends the block to the queued input. Both query the opened user
+body, not transport framing, and deduplicate citations per conversation.
+The Bridge does not fetch or run a model on this delivery path. Lock
+admission and querying share a 40 ms budget across the inbox batch. If the
+vault, scope, index or deadline is unavailable, the original input still
 arrives unchanged. The Hub feed transmits only sealed content, and older
 Bridges continue receiving the original feed kinds. Set
 `recall_message_context_enabled = false` under `[bridge]` to disable the
@@ -114,8 +118,11 @@ locally instead of generating or maintaining profile versions.
 
 On a Bridge with a ready recall index, task delivery can add up to five cited
 items to `TASK.md` under **Relevant prior work**. The selector uses the current
-title and goal, searches the same local exact and lexical recall arms, and
-excludes the current chain and task. It also keeps the most relevant chain
+title and goal, searches local lexical evidence, and excludes the current
+chain and task from the prior-work section. Topic sections respect global,
+project and role scope when known from the current bootstrap. Without
+trusted scoped metadata, only global, unfiltered topics qualify. The
+selector also keeps the most relevant chain
 dead ends, reserves two slots for recent ones, merges near-duplicates, and
 points back to the retained handoff history. Coordinator notes are kept intact.
 
@@ -125,36 +132,41 @@ the current bootstrap manifest did not authorize. Whole entries fit within
 the configured memory budget (12,000 bytes by default). The existing bounded
 lookup line still lists omitted memories by title and ID. An authorized memory
 can be cited in the launch's `TASK.md` too. The first ordinary lease read keeps
-those citations if it receives the same pack. A changed pack or explicit
-refresh does not reuse a prior launch's memory authorization.
+the prior-work section if it receives the same pack in the same vault
+generation. A changed pack or explicit refresh does not reuse a prior
+launch's memory authorization.
 
-Prompt recall never contacts the Hub or starts an embedding worker. It uses
-the index only if an immediate lock is available and skips enrichment on a
-query error or a 15 ms SQLite deadline. A busy, locked, stale, or warming
-index leaves the legacy prompt rendering in place. To disable all three
-prompt changes without disabling search or the recall command:
+Prompt recall never contacts the Hub or starts an embedding worker. It waits
+briefly for a usable index and shares a 45 ms deadline across lock admission
+and SQLite queries. A locked or stale index fails closed. If only auxiliary
+memory or dead-end ranking times out, the completed prior-work result can
+still be shown. To disable prompt enrichment without disabling search or
+explicit recall:
 
 ```toml
 [bridge]
 recall_prompt_context_enabled = false
 ```
 
-The prior-work score cutoff (0.0174) was selected on the existing synthetic
-recall fixture. These results use the production prior-work kinds and the
-five-item limit. Chain and comment labels are ineligible, leaving 24 labeled
-items across 20 of the full 25 questions. Questions without eligible labels
-still count against precision if they produce citations.
+Unlike explicit Search and Recall, prompt and message delivery use a bounded
+whole-term BM25 query with exact-title and phrase boosts over its shortlist.
+The fused score must exceed 0.014. A candidate without an exact match must
+also clear a raw BM25 floor of 2.0 or 45% of the strongest lexical match
+of its source type, whichever is higher. This lets a well-supported lexical
+match through without a vector and avoids treating lexical rank alone as
+proof of relevance. A render with no admitted result has no prior-work heading.
 
-| Score cutoff | Precision | Evidence recall | Questions with a relevant citation |
-|---:|---:|---:|---:|
-| None | 24/65 (36.9%) | 24/24 (100%) | 20/20 |
-| 0.0170 | 24/60 (40.0%) | 24/24 (100%) | 20/20 |
-| 0.0174 | 20/39 (51.3%) | 20/24 (83.3%) | 18/20 |
-| 0.0176 | 19/33 (57.6%) | 19/24 (79.2%) | 17/20 |
-| 0.0180 | 11/15 (73.3%) | 11/24 (45.8%) | 11/20 |
+Set `HAM_RECALL_TIMING=1` on a diagnostic Bridge to log one
+`recall_delivery` line for each task render or eligible unread input. The
+surface label, counts and terminal status contain no query, input body,
+titles or excerpts. Status codes are in
+`src/bridge/recall_delivery.odin`. For example, 0 means selection ran, 5
+means contention exhausted the deadline, 6 means a cold index exhausted the
+deadline, and 9 means the deadline expired during delivery.
 
-Run the sweep with
+The historical rank-only score sweep still runs with
 `scripts/dev-odin.sh test src/bridge -define:ODIN_TEST_NAMES=main.prompt_recall_eval_threshold`.
+It does not measure the delivery shortlist or the BM25 evidence floor.
 
 ## Completed and archived chains
 

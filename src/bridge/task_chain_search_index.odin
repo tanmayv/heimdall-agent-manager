@@ -369,13 +369,13 @@ RECALL_PUBLIC_ID_SQL :: `CASE WHEN d.kind IN ('decision','dead_end','handoff') A
 
 
 recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter, limit: int,
-	arm: Recall_Index_Arm, vector: []f32 = nil) -> ([]Task_Chain_Search_Hit, bool) {
+	arm: Recall_Index_Arm, vector: []f32 = nil, delivery_match := "") -> ([]Task_Chain_Search_Hit, bool) {
 	if index == nil || index.db == nil || strings.contains(query, "vault:") do return nil, false
 	match_query := query
 	source, score, predicate, snippet, inferred_order: string
 	switch arm {
 	case .Lexical:
-		match_query = task_chain_search_match_query(query)
+		match_query = delivery_match if delivery_match != "" else task_chain_search_match_query(query)
 		source = "task_chain_search_fts JOIN task_chain_search_docs d ON d.rowid = task_chain_search_fts.rowid"
 		score = "-bm25(task_chain_search_fts, 6.0, 1.0)"
 		predicate = "task_chain_search_fts MATCH ?1"
@@ -399,7 +399,7 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 		predicate = "?1 = 'recent'"
 		snippet = "substr(d.description,1,240)"
 	}
-	defer if arm == .Lexical do delete(match_query)
+	defer if arm == .Lexical && delivery_match == "" do delete(match_query)
 	if match_query == "" do return nil, true
 	sql := strings.clone_to_cstring(strings.concatenate({`SELECT d.chain_id, coalesce(nullif(chain.project_id,''),d.project_id),
       CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END,

@@ -1,6 +1,5 @@
 package main
 
-import "core:c"
 import "core:crypto"
 import "core:crypto/hash"
 import "core:encoding/hex"
@@ -12,18 +11,19 @@ import "core:time"
 import jsonx "odin_test:lib/jsonx"
 import vault "odin_test:lib/vault"
 
-PROMPT_RECALL_KINDS :: "decision,dead_end,hiccup,handoff,task,memory"
-PROMPT_RECALL_MIN_SCORE :: 0.0174
+PROMPT_RECALL_KINDS :: "decision,dead_end,hiccup,handoff,task,topic-section"
+PROMPT_RECALL_MIN_SCORE :: RECALL_DELIVERY_MIN_SCORE
 PROMPT_RECALL_PRIOR_LIMIT :: 5
 PROMPT_RECALL_DEAD_LIMIT :: 7
 PROMPT_RECALL_DEAD_RECENT :: 2
-PROMPT_RECALL_SQL_BUDGET :: 15 * time.Millisecond
+PROMPT_RECALL_SQL_BUDGET :: 45 * time.Millisecond
 
 Prompt_Recall :: struct {
 	prior, memory, dead, recent: []Task_Chain_Search_Hit,
 	state: ^Task_Chain_Search_State,
 	vault_generation: i64,
 	available: bool,
+	trace: Recall_Delivery_Trace,
 }
 
 prompt_recall_destroy :: proc(selection: ^Prompt_Recall) {
@@ -33,17 +33,18 @@ prompt_recall_destroy :: proc(selection: ^Prompt_Recall) {
 	selection^ = {}
 }
 
-bridge_prompt_recall :: proc(pack, project: string, prose: Bridge_Task_Md_Prose, include_memory := false) -> Prompt_Recall {
-	if !bridge_config.recall_prompt_context_enabled || pack == "" do return {}
+bridge_prompt_recall :: proc(pack, project: string, prose: Bridge_Task_Md_Prose, include_memory := false, template := "") -> Prompt_Recall {
+	if !bridge_config.recall_prompt_context_enabled do return {trace={status=.Disabled}}
 	owner := bridge_enrolled_owner_user_id_try(bridge_config.daemon_id)
-	return bridge_prompt_recall_via(pack, project, owner, prose, include_memory, &bridge_task_chain_search_state, capture=bridge_topic_query_capture)
+	return bridge_prompt_recall_via(pack, project, owner, prose, include_memory, &bridge_task_chain_search_state, capture=bridge_topic_query_capture, template=template)
 }
 
 bridge_prompt_recall_via :: proc(pack, project, owner: string, prose: Bridge_Task_Md_Prose, include_memory: bool,
-	state: ^Task_Chain_Search_State, capture: proc(Topic_Query_Kind, string, string, string, string, i64) = nil) -> Prompt_Recall {
+	state: ^Task_Chain_Search_State, capture: proc(Topic_Query_Kind, string, string, string, string, i64) = nil, template := "") -> Prompt_Recall {
 	// Use only the already-opened brief. Unavailable key material leaves a
 	// marker in the mandatory render and makes enrichment ineligible.
-	if owner == "" || !prompt_recall_plain(prose.title) || !prompt_recall_plain(prose.goal) do return {}
+	if owner == "" do return {trace={status=.No_Owner}}
+	if !prompt_recall_plain(prose.title) || !prompt_recall_plain(prose.goal) do return {trace={status=.Invalid_Query}}
 	ta := context.temp_allocator
 	task, _ := jsonx.extract_raw_object(pack, "task", true, ta)
 	chain, _ := jsonx.extract_raw_object(pack, "chain", true, ta)
@@ -51,13 +52,13 @@ bridge_prompt_recall_via :: proc(pack, project, owner: string, prose: Bridge_Tas
 		project, jsonx.extract_string(chain, "chain_id", "", true, ta),
 		jsonx.extract_string(pack, "task_id", jsonx.extract_string(task, "task_id", "", true, ta), true, ta),
 	}
-	if scope.chain == "" || scope.task == "" do return {}
+	if scope.chain == "" || scope.task == "" do return {trace={status=.Missing_Scope}}
 	title := strings.trim_space(prose.title)
 	goal := strings.trim_space(prose.goal)
 	if title == goal do title = ""
 	query := strings.concatenate({bridge_taskv2_utf8_head(title, 300), " ", bridge_taskv2_utf8_head(goal, 700)}, ta)
 	defer crypto.zero_explicit(raw_data(query), len(query))
-	selection := prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now())
+	selection := prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now(), template=template)
 	if capture != nil && selection.available do capture(.Prior_Work, query, scope.task, "", scope.project, selection.vault_generation)
 	return selection
 }
@@ -67,43 +68,45 @@ prompt_recall_plain :: proc(text: string) -> bool {
 	       !strings.contains(text, vault.FAILED_MARKER) && !strings.contains(text, vault.OTHER_VAULT_MARKER)
 }
 
-// Deliveries never wait for a refresh, a search reader, a model worker or the
-// network. Exclusive try-lock lets us install a connection-local SQLite
-// deadline without interrupting regular searches on the same handle.
+// The lock wait and SQLite statements share one budget. They never wait for
+// a model worker or network, and a failure in auxiliary ranking must not
+// discard a completed, generation-bound prior-work result.
 prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: string, scope: Recall_Closeness,
-	include_memory: bool, now: time.Time, budget := PROMPT_RECALL_SQL_BUDGET) -> (selection: Prompt_Recall) {
-	if owner == "" || !recall_query_input_valid(query) || !sync.rw_mutex_try_lock(&state.mutex) do return
-	defer sync.rw_mutex_unlock(&state.mutex)
-	if state.vault_locked || state.stale || state.index.db == nil || !state.index.recall_ready do return
-	index := &state.index
+	include_memory: bool, now: time.Time, budget := PROMPT_RECALL_SQL_BUDGET, template := "",
+	delivery := true) -> (selection: Prompt_Recall) {
+	if owner == "" { selection.trace.status = .No_Owner; return }
+	if !recall_query_input_valid(query) { selection.trace.status = .Invalid_Query; return }
 	deadline := time.tick_add(time.tick_now(), budget)
-	expired :: proc "c" (arg: rawptr) -> c.int {
-		return 1 if time.tick_diff((^time.Tick)(arg)^, time.tick_now()) >= 0 else 0
-	}
-	sqlite3_progress_handler(index.db, 100, expired, &deadline)
+	selection.trace.status = recall_delivery_lock(state, deadline)
+	if selection.trace.status != .Ready do return
+	defer sync.rw_mutex_unlock(&state.mutex)
+	index := &state.index
+	sqlite3_progress_handler(index.db, 100, recall_delivery_expired, &deadline)
 	defer sqlite3_progress_handler(index.db, 0, nil, nil)
-	defer if !selection.available do prompt_recall_destroy(&selection)
 
 	ok: bool
 	selection.prior, ok = recall_hybrid_query(index, query, {
-		owner = owner, kinds = PROMPT_RECALL_KINDS if include_memory else "decision,dead_end,hiccup,handoff,task",
+		owner = owner, kinds = PROMPT_RECALL_KINDS + ",memory" if include_memory else PROMPT_RECALL_KINDS,
 		not_chains = scope.chain, not_tasks = scope.task,
-	}, 64, {}, now, scope)
-	if !ok do return
-	if include_memory {
-		selection.memory, ok = recall_hybrid_query(index, query, {owner = owner, kinds = "memory"}, RECALL_ARM_DEPTH, {}, now, scope)
-		if !ok do return
-	}
-	if scope.chain != "" {
-		filter := Task_Chain_Search_Filter{owner = owner, kinds = "dead_end", chains = scope.chain, raw_excerpt = true}
-		selection.dead, ok = recall_hybrid_query(index, query, filter, 24, {}, now, scope)
-		if !ok do return
-		selection.recent, ok = recall_index_arm(index, "", filter, 32, .Recent)
-		if !ok do return
+		viewer_project = scope.project, viewer_template = template,
+	}, 64, {}, now, scope, min_score=PROMPT_RECALL_MIN_SCORE if delivery else 0, delivery=&selection.trace if delivery else nil)
+	if !ok || recall_delivery_deadline_passed(deadline) {
+		task_chain_search_hits_destroy(selection.prior)
+		selection.prior = nil
+		selection.trace.status = .Deadline if recall_delivery_deadline_passed(deadline) else .Query_Error
+		return
 	}
 	selection.state = state
 	selection.vault_generation = state.vault_generation
-	selection.available = expired(&deadline) == 0
+	selection.available = true
+	if include_memory && !recall_delivery_deadline_passed(deadline) {
+		selection.memory, _ = recall_hybrid_query(index, query, {owner = owner, kinds = "memory"}, RECALL_ARM_DEPTH, {}, now, scope)
+	}
+	if scope.chain != "" && !recall_delivery_deadline_passed(deadline) {
+		filter := Task_Chain_Search_Filter{owner = owner, kinds = "dead_end", chains = scope.chain, raw_excerpt = true}
+		selection.dead, _ = recall_hybrid_query(index, query, filter, 24, {}, now, scope)
+		if !recall_delivery_deadline_passed(deadline) do selection.recent, _ = recall_index_arm(index, "", filter, 32, .Recent)
+	}
 	return
 }
 
@@ -171,29 +174,47 @@ prompt_recall_first_line :: proc(text: string) -> string {
 }
 
 prompt_recall_prior_eligible :: proc(hit: Task_Chain_Search_Hit, allowed_memory: map[string]bool, min_score: f64) -> bool {
-	return hit.score >= min_score && (allowed_memory[hit.id] if hit.kind == "memory" else hit.chain_id != "")
+	return hit.score >= min_score && (allowed_memory[hit.id] if hit.kind == "memory" else hit.kind == "topic-section" || hit.chain_id != "")
 }
 
 prompt_recall_prior :: proc(selection: ^Prompt_Recall, allowed_memory: map[string]bool, max_bytes: int,
-	delivered: ^[dynamic]string) -> string {
-	if selection == nil || !selection.available || max_bytes <= 0 do return ""
+	delivered: ^[dynamic]string, trace: ^Recall_Delivery_Trace) -> string {
+	if selection == nil || !selection.available do return ""
+	if max_bytes <= 0 {
+		trace.bytes = len(selection.prior)
+		return ""
+	}
 	heading :: "\n## Relevant prior work\n"
 	b := strings.builder_make(context.temp_allocator)
 	count := 0
-	for hit in selection.prior {
-		if count == PROMPT_RECALL_PRIOR_LIMIT do break
-		if !prompt_recall_prior_eligible(hit, allowed_memory, PROMPT_RECALL_MIN_SCORE) do continue
+	for hit, i in selection.prior {
+		if count == PROMPT_RECALL_PRIOR_LIMIT {
+			trace.limit += len(selection.prior)-i
+			break
+		}
+		if !prompt_recall_prior_eligible(hit, allowed_memory, PROMPT_RECALL_MIN_SCORE) {
+			if hit.score < PROMPT_RECALL_MIN_SCORE do trace.score += 1
+			else do trace.scope += 1
+			continue
+		}
 		title := bridge_taskv2_utf8_head(prompt_recall_first_line(hit.title), 140)
 		body := bridge_taskv2_utf8_head(prompt_recall_first_line(hit.description_snippet), 240)
-		if !prompt_recall_plain(title) || !prompt_recall_plain(body) || (title == "" && body == "") do continue
+		if !prompt_recall_plain(title) || !prompt_recall_plain(body) || (title == "" && body == "") {
+			trace.prose += 1
+			continue
+		}
 		line := fmt.tprintf("- [%s `%s`] %s%s%s\n", hit.kind, hit.id, title, " — " if title != "" && body != "" else "", body)
 		cost := len(line) + (len(heading) if count == 0 else 0)
-		if len(strings.to_string(b)) + cost > max_bytes do continue
+		if len(b.buf) + cost > max_bytes {
+			trace.bytes += 1
+			continue
+		}
 		if count == 0 do strings.write_string(&b, heading)
 		strings.write_string(&b, line)
 		count += 1
 		if delivered != nil && hit.kind == "memory" do append(delivered, strings.clone(hit.id))
 	}
+	trace.attached = count
 	return strings.to_string(b)
 }
 
