@@ -172,14 +172,10 @@ retire_stale_topic_cards :: proc(s: ^Card_Service, auth: contracts.Auth_Context)
 	if !topic_card_owner_auth(auth) || s.content == nil || s.attention_repo == nil || s.cards == nil do return {}
 	context.allocator = context.temp_allocator
 	owner := domain.User_ID(auth.user_id)
-	cards, list_err := iface.card_list_pending(s.cards, owner, TOPIC_CHANGE_PROVIDER)
+	cards, list_err := iface.card_list_stale_topic_proposals(s.cards, owner)
 	if list_err.code != .None do return list_err
 	for c in cards {
-		ops, decoded := decode_topic_card(c)
-		if !decoded do continue // an invalid payload can still be explicitly rejected
-		stale, read_err := topic_card_stale(s.content, auth, ops)
-		if read_err.code != .None do return read_err
-		if !stale do continue
+		if _, decoded := decode_topic_card(c); !decoded do continue // invalid payloads remain explicitly rejectable
 		next := settled_topic_card(s, c, domain.CARD_STATUS_RESOLVED)
 		changed, write_err := iface.attention_card_compare_and_set(s.attention_repo, next, c.status, c.source_marker)
 		if write_err.code != .None do return write_err

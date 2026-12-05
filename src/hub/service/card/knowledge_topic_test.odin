@@ -1,5 +1,8 @@
 package card
 
+import "base:runtime"
+import "core:c"
+import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -367,4 +370,60 @@ test_topic_card_can_be_rejected_after_unarchive :: proc(t: ^testing.T) {
 	testing.expect(t, list_err.code == .None && len(deck.items) == 0)
 	stale, _ := ph_card(t, &h, domain.Card_ID(second.card_id))
 	testing.expect_value(t, stale.status, domain.CARD_STATUS_RESOLVED)
+}
+
+when ODIN_OS == .Windows { foreign import kt_test_sqlite "system:sqlite3.lib" }
+else { foreign import kt_test_sqlite "system:sqlite3" }
+@(default_calling_convention="c")
+foreign kt_test_sqlite {
+	@(link_name="sqlite3_trace_v2")
+	kt_sql_trace :: proc(db: sqlite.sqlite3, mask: c.uint, cb: proc "c"(c.uint, rawptr, rawptr, rawptr) -> c.int, data: rawptr) -> c.int ---
+}
+
+KT_Topic_Reads :: struct {
+	statements, content_statements: int,
+}
+kt_trace_topic_reads :: proc "c"(mask: c.uint, data, _, sql: rawptr) -> c.int {
+	if mask != 1 do return 0
+	context = runtime.default_context()
+	query := string(cstring(sql))
+	if strings.contains(query, "knowledge_topics") {
+		counts := (^KT_Topic_Reads)(data)
+		counts.statements += 1
+		if strings.contains(query, "sections_json") do counts.content_statements += 1
+	}
+	return 0
+}
+
+@(test)
+test_topic_attention_counts_check_a_full_batch_with_one_metadata_statement :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	h: Projector_Harness
+	ph_open(t, &h, "kt_counts_batch", in_memory=true)
+	defer ph_close(&h)
+	h.svc.uow_factory = &h.factory
+	agent := kt_agent(t, &h, "agt_batch", domain.TEMPLATE_WORKER_ID, "")
+	ids: [contracts.TOPIC_ARCHIVE_BATCH_LIMIT]string
+	header := kt_seal(contracts.Topic_Header{title="Rule in a batch"})
+	section := kt_seal(contracts.Topic_Section{title="Example", claims={{text="A stored section is not needed for counts"}}})
+	key := kt_key("batch")
+	for &id, i in ids {
+		created, err := content.create_topic(&h.content_svc, agent, {
+			action="create", key_tag=fmt.tprintf("%064x", i+1), header=header, sealed_key=key, sections={section},
+		})
+		if !testing.expect_value(t, err.code, domain.Error_Code.None) do return
+		id = created.topic_id
+	}
+	proposal, proposed := propose_topic_change(&h.svc, agent, {action="archive", topic_ids=ids[:]}, "")
+	if !testing.expect_value(t, proposed.code, domain.Error_Code.None) do return
+
+	reads: KT_Topic_Reads
+	if !testing.expect_value(t, kt_sql_trace(h.conn.db, 1, kt_trace_topic_reads, &reads), c.int(0)) do return
+	defer kt_sql_trace(h.conn.db, 0, nil, nil)
+	deck, err := list_attention(&h.svc, ph_auth(), "all", "", false)
+	testing.expect(t, err.code == .None && deck.counts.approval == 1 && len(deck.items) == 0)
+	pending, found := ph_card(t, &h, domain.Card_ID(proposal.card_id))
+	testing.expect(t, found && pending.status == domain.CARD_STATUS_PENDING, "counts preserve a valid batch")
+	testing.expect_value(t, reads.content_statements, 0)
+	testing.expect_value(t, reads.statements, 1)
 }

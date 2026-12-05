@@ -21,6 +21,7 @@ new_card_repository :: proc(impl: ^Card_Repo_SQLite, conn: ^Conn) -> iface.Card_
 		get = card_get_sqlite,
 		list = card_list_sqlite,
 		list_pending = card_list_pending_sqlite,
+		list_stale_topic_proposals = card_list_stale_topic_proposals_sqlite,
 		list_by_project = card_list_by_project_sqlite,
 		update_status = card_update_status_sqlite,
 		update = card_update_sqlite,
@@ -178,7 +179,34 @@ card_list_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domai
 	return items[:], domain.Domain_Error{}
 }
 
+CARD_PENDING_BY_PROVIDER_SQL :: "SELECT " + CARD_COLUMNS + " FROM cards WHERE owner_user_id = ?1 AND status IN ('pending','snoozed') AND provider = ?2"
+
 card_list_pending_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, provider: string) -> ([]domain.Card, domain.Domain_Error) {
+	return card_list_pending_query(ctx, owner, provider, CARD_PENDING_BY_PROVIDER_SQL + " ORDER BY created_at, card_id;")
+}
+
+card_list_stale_topic_proposals_sqlite :: proc(ctx: rawptr, owner: domain.User_ID) -> ([]domain.Card, domain.Domain_Error) {
+	// Match the stored topic.change write without reading a topic envelope or
+	// issuing a separate statement for every target. EXISTS returns each card
+	// once, even if several targets became stale. Bad JSON is not a stale guard.
+	query :: CARD_PENDING_BY_PROVIDER_SQL + `
+		AND EXISTS (
+			SELECT 1
+			FROM json_each(CASE WHEN json_valid(cards.operations_json) THEN cards.operations_json ELSE '[]' END) op
+			LEFT JOIN knowledge_topics topic ON topic.owner_user_id = cards.owner_user_id
+				AND topic.topic_id = CASE WHEN op.type = 'object' THEN json_extract(op.value, '$.write.topic_id') END
+			WHERE CASE WHEN op.type = 'object' THEN
+				json_extract(op.value, '$.op') = 'topic.change'
+				AND (topic.topic_id IS NULL
+					OR topic.revision IS NOT json_extract(op.value, '$.write.expected_revision')
+					OR topic.archived IS NOT (json_extract(op.value, '$.write.action') IS 'unarchive'))
+			END
+		);`
+	return card_list_pending_query(ctx, owner, "knowledge_topic_change", query)
+}
+
+@(private="file")
+card_list_pending_query :: proc(ctx: rawptr, owner: domain.User_ID, provider, query: string) -> ([]domain.Card, domain.Domain_Error) {
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 
@@ -187,7 +215,6 @@ card_list_pending_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, provider: s
 		return nil, domain.domain_error(.Internal_Error, "sqlite repository is not open")
 	}
 	stmt: sqlite3_stmt
-	query := "SELECT " + CARD_COLUMNS + " FROM cards WHERE owner_user_id = ? AND status IN ('pending','snoozed') AND provider = ? ORDER BY created_at, card_id;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
 		return nil, domain.domain_error(.Internal_Error, "failed to prepare pending card list")
 	}
