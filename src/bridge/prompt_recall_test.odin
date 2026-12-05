@@ -495,3 +495,35 @@ prompt_recall_preserves_overflow_on_incomplete_dead_end_selection :: proc(t: ^te
 	testing.expect(t, strings.contains(rendered, "\n## Relevant prior work\n") && strings.contains(rendered, "task_18ee000000000001"))
 	testing.expect(t, !strings.contains(rendered, "More dead ends and merged variants"))
 }
+
+
+@(test)
+prompt_recall_prior_work_requires_task_title_evidence :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_index_close(&state.index)
+	goal :: "Merge approved changes into origin/main and confirm release telemetry rollout using the existing Hub workflow."
+	if !testing.expect(t, prompt_test_add(&state, {
+		{kind="task",id="task_18ee000000000051",chain_id="chain_before",owner_user_id="owner",
+		 title="Merge approved changes into origin/main",description="Confirm Hub release telemetry rollout."},
+		{kind="task",id="task_18ee000000000052",chain_id="chain_before",owner_user_id="owner",
+		 title="Repair speaker lock and sound defaults",description="Release telemetry confirmed the speaker lock rollout."},
+		{kind="task",id="task_18ee000000000061",chain_id="chain_before",owner_user_id="owner",title="Choose profile colors"},
+		{kind="task",id="task_18ee000000000062",chain_id="chain_before",owner_user_id="owner",title="Separate artifact attachment previews"},
+		{kind="task",id="task_18ee000000000063",chain_id="chain_before",owner_user_id="owner",title="Group timeline annotations"},
+		{kind="task",id="task_18ee000000000064",chain_id="chain_before",owner_user_id="owner",title="Make card keyboard navigation predictable"},
+		{kind="task",id="task_18ee000000000065",chain_id="chain_before",owner_user_id="owner",title="Use a dedicated SQLite checkpoint handle"},
+		{kind="task",id="task_18ee000000000066",chain_id="chain_before",owner_user_id="owner",title="Render empty dashboard states"},
+	})) { return }
+	pack :: `{"task_id":"task_here","chain":{"chain_id":"chain_here"}}`
+	title :: "Merge speaker lock and sound defaults into origin/main"
+	ungrounded := prompt_recall_select(&state,title+" "+goal,"owner",{chain="chain_here",task="task_here"},false,time.now(),time.Second)
+	defer prompt_recall_destroy(&ungrounded)
+	ungrounded_block := prompt_recall_prior(&ungrounded,nil,2048,nil,&ungrounded.trace)
+	testing.expect(t, strings.contains(ungrounded_block,"task_18ee000000000051"),
+		"the procedural match must otherwise qualify, or the fixture does not exercise the title gate")
+	r := bridge_prompt_recall_via(pack,"","owner",{title=title,goal=goal},
+		false,&state)
+	defer prompt_recall_destroy(&r)
+	block := prompt_recall_prior(&r,nil,2048,nil,&r.trace)
+	testing.expect(t, strings.contains(block,"task_18ee000000000052") && !strings.contains(block,"task_18ee000000000051"))
+}

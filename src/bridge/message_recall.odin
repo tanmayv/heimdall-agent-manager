@@ -78,9 +78,10 @@ recall_chat_message :: proc(row: json.Object) -> bool {
 		acp_event_string(row, "message_type") != "previous_context"
 }
 
-recall_message_query :: proc(state: ^Task_Chain_Search_State, owner, query, omit_id, before_at: string,
+recall_message_query :: proc(state: ^Task_Chain_Search_State, owner, input, omit_id, before_at: string,
 	audience: Recall_Audience, generation: i64, deadline: time.Tick, trace: ^Recall_Delivery_Trace,
 	embed: proc(^Task_Chain_Search_State, string, []f32, time.Tick) -> Recall_Query_Vector = bridge_hint_query_vector) -> []Task_Chain_Search_Hit {
+	query := recall_delivery_message_text(input)
 	if owner == "" || audience.conversation_id == "" || !recall_query_input_valid(query) || !prompt_recall_plain(query) {
 		trace.status = .Invalid_Query
 		return nil
@@ -131,7 +132,9 @@ recall_message_render :: proc(state: ^Task_Chain_Search_State, conversation: str
 		if count^ >= len(shown^) do break
 		if skip[i] do continue
 		title := bridge_taskv2_utf8_head(recall_context_line(hit.title), 120)
-		excerpt := bridge_taskv2_utf8_head(recall_context_line(hit.description_snippet), 220)
+		excerpt_text := hit.description_snippet
+		if hit.kind == "message" do excerpt_text = recall_delivery_message_text(excerpt_text)
+		excerpt := bridge_taskv2_utf8_head(recall_context_line(excerpt_text), 220)
 		if !prompt_recall_plain(title) || !prompt_recall_plain(excerpt) || (title == "" && excerpt == "") do continue
 		if count^ == 0 do strings.write_string(&b, "Context you may need\n")
 		fmt.sbprintf(&b, "- [%s %s] %s%s%s\n", hit.kind, hit.id, title, " — " if title != "" && excerpt != "" else "", excerpt)

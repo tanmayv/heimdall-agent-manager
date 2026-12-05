@@ -148,7 +148,7 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
 	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness,
 	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil, timing: ^Recall_Timing = nil,
-	delivery: ^Recall_Delivery_Trace = nil) -> ([]Task_Chain_Search_Hit, bool) {
+	delivery: ^Recall_Delivery_Trace = nil, focus := "") -> ([]Task_Chain_Search_Hit, bool) {
 	arm_filter := filter
 	arm_filter.offset = 0
 	depth := RECALL_ARM_DEPTH
@@ -209,11 +209,15 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 		// Select before paging so prior hints don't consume the small message-time
 		// window. Rank tiers can precede score, so a low score does not end the scan.
 		n := 0
-		query_terms: map[string]bool
-		terms := 0
+		query_terms, focus_terms: map[string]bool
+		terms, focused := 0, 0
 		if delivery != nil && !citation {
 			query_terms = recall_delivery_terms(query)
 			for _, useful in query_terms do if useful do terms += 1
+			if focus != "" {
+				focus_terms = recall_delivery_focus_terms(focus)
+				for _, useful in focus_terms do if useful do focused += 1
+			}
 		}
 		min_terms := clamp(terms, 2, 3)
 		for r in ranked {
@@ -221,7 +225,7 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 				if delivery != nil do delivery.score += 1
 				continue
 			}
-			if delivery != nil && !recall_delivery_evidence(r.row, query_terms, min_terms, bm25_peaks[recall_delivery_source(r.row.hit.kind)], citation) {
+			if delivery != nil && !recall_delivery_evidence(r.row, query_terms, focus_terms, min_terms, min(2,focused), bm25_peaks[recall_delivery_source(r.row.hit.kind)], citation) {
 				if delivery != nil do delivery.score += 1
 				continue
 			}

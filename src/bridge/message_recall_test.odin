@@ -264,3 +264,18 @@ message_recall_ingress_overhead_probe :: proc(t: ^testing.T) {
 	log.infof("Hint admission microprobe ns, baseline p50=%d p95=%d, enabled p50=%d p95=%d",
 		i64(base[1000]), i64(base[1900]), i64(admitted[1000]), i64(admitted[1900]))
 }
+
+
+@(test)
+message_recall_quote_json_is_not_the_users_recall_query :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	if !testing.expect(t, prompt_test_add(&state, {
+		{kind="topic-section",id="ktop_18ee000000000010",part=1,owner_user_id="owner",title="Zircon multiplexer handshake"},
+	})) { return }
+	audience := Recall_Audience{conversation_id="chat_current"}
+	wrapped_tail :: "\n\nQuoted context (source material):\n```json\n{\"selectedText\":\"Zircon multiplexer handshake\"}\n```"
+	testing.expect_value(t, test_message_recall(&state,"owner","Plan approved." + wrapped_tail,"","",audience), "")
+	positive := test_message_recall(&state,"owner","Zircon multiplexer handshake" + wrapped_tail,"","",audience)
+	testing.expect(t, strings.contains(positive,"ktop_18ee000000000010:section:1"))
+}

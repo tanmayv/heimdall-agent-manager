@@ -103,7 +103,8 @@ with at most one active query per agent. It skips requests older than 30
 seconds and those the agent has already answered. The one-second recall
 budget covers lexical lookup and opportunistic use of an already warm local
 embedding worker. No model starts as a result of a hint. A contended,
-unavailable or low-confidence lookup can produce no follow-up.
+unavailable or low-confidence lookup can produce no follow-up. Structured
+quote metadata stays with the original chat message and does not seed a hint.
 
 The Bridge deduplicates citations per conversation and clears this history
 and pending hints on vault lock. Notice queues carry only sealed hint text.
@@ -125,6 +126,8 @@ items to `TASK.md` under **Relevant prior work**. The selector uses the current
 title and goal, searches local lexical evidence, and excludes the current
 chain and task from the prior-work section. Both hints and prior work require
 matching evidence above the delivery relevance bar and a valid typed citation.
+Prior work also has to match the task title's subject, so procedural details
+in a long goal do not qualify a task about a different feature.
 Topic sections respect global,
 project and role scope when known from the current bootstrap. Without
 trusted scoped metadata, only global, unfiltered topics qualify. The

@@ -58,7 +58,7 @@ bridge_prompt_recall_via :: proc(pack, project, owner: string, prose: Bridge_Tas
 	if title == goal do title = ""
 	query := strings.concatenate({bridge_taskv2_utf8_head(title, 300), " ", bridge_taskv2_utf8_head(goal, 700)}, ta)
 	defer crypto.zero_explicit(raw_data(query), len(query))
-	selection := prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now(), template=template)
+	selection := prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now(), template=template, focus=prose.title)
 	if capture != nil && selection.available do capture(.Prior_Work, query, scope.task, "", scope.project, selection.vault_generation)
 	return selection
 }
@@ -78,7 +78,8 @@ prompt_recall_recent_dead :: proc(index: ^Task_Chain_Search_Index, filter: Task_
 prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: string, scope: Recall_Closeness,
 	include_memory: bool, now: time.Time, budget := PROMPT_RECALL_SQL_BUDGET, template := "",
 	delivery := true,
-	recent_dead: proc(^Task_Chain_Search_Index, Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool) = prompt_recall_recent_dead) -> (selection: Prompt_Recall) {
+	recent_dead: proc(^Task_Chain_Search_Index, Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool) = prompt_recall_recent_dead,
+	focus := "") -> (selection: Prompt_Recall) {
 	if owner == "" { selection.trace.status = .No_Owner; return }
 	if !recall_query_input_valid(query) { selection.trace.status = .Invalid_Query; return }
 	deadline := time.tick_add(time.tick_now(), budget)
@@ -95,7 +96,7 @@ prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: stri
 		owner = owner, kinds = PROMPT_RECALL_KINDS + ",memory" if include_memory else PROMPT_RECALL_KINDS,
 		not_chains = scope.chain, not_tasks = scope.task,
 		viewer_project = scope.project, viewer_template = template,
-	}, 64, {}, now, scope, min_score=PROMPT_RECALL_MIN_SCORE if delivery else 0, delivery=&selection.trace if delivery else nil)
+	}, 64, {}, now, scope, min_score=PROMPT_RECALL_MIN_SCORE if delivery else 0, delivery=&selection.trace if delivery else nil, focus=focus)
 	if !ok || recall_delivery_deadline_passed(deadline) {
 		task_chain_search_hits_destroy(selection.prior)
 		selection.prior = nil

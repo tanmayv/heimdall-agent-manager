@@ -205,20 +205,48 @@ recall_delivery_valid_hit :: proc(hit: Task_Chain_Search_Hit) -> bool {
 	return false
 }
 
+// Quoted browser context is appended as structured JSON to the sealed
+// body. It remains available in normal chat, but its metadata and selected
+// quotes are not evidence of what the user is asking us to recall now.
+recall_delivery_message_text :: proc(text: string) -> string {
+	marker :: "\n\nQuoted context (source material):\n"
+	if at := strings.index(text, marker); at >= 0 do return strings.trim_space(text[:at])
+	return text
+}
+
 recall_delivery_terms :: proc(text: string) -> map[string]bool {
 	terms := prompt_recall_dead_tokens(text)
-	stop :: "|about|after|again|agent|agents|before|being|both|change|check|context|could|done|each|first|from|have|here|into|just|make|more|need|next|only|other|over|same|should|some|task|tasks|test|tests|than|that|their|them|then|there|these|they|thing|this|through|time|using|want|were|what|when|where|which|will|with|work|would|your|"
+	stop :: "|about|after|again|agent|agents|approved|before|being|both|branch|bridge|build|change|check|commit|context|could|done|each|first|from|head|have|here|into|just|live|make|more|need|next|only|other|over|page|plan|quick|same|show|should|some|task|tasks|test|tests|than|that|their|them|then|there|these|they|thing|this|through|time|using|user|users|want|were|what|when|where|which|will|with|work|would|your|"
+	acronyms :: "|acp|fts|nas|png|pty|rpc|ssh|tag|tls|vcs|wal|"
 	for term in terms {
-		if len(term) < 4 || strings.contains(stop, fmt.tprintf("|%s|", term)) do terms[term] = false
+		key := fmt.tprintf("|%s|", term)
+		if (len(term) < 4 && !strings.contains(acronyms, key)) || strings.contains(stop, key) do terms[term] = false
 	}
 	return terms
 }
 
-recall_delivery_evidence :: proc(row: Recall_Ranked_Hit, query_terms: map[string]bool, min_terms: int, lexical_peak: f64, citation: bool) -> bool {
+recall_delivery_focus_terms :: proc(title: string) -> map[string]bool {
+	terms := recall_delivery_terms(title)
+	// An exact git operation is not evidence for the feature being operated on.
+	procedural :: "|integrate|integration|main|merge|merged|onto|origin|push|"
+	for term in terms {
+		if strings.contains(procedural, fmt.tprintf("|%s|", term)) do terms[term] = false
+	}
+	return terms
+}
+
+recall_delivery_evidence :: proc(row: Recall_Ranked_Hit, query_terms, focus_terms: map[string]bool, min_terms, min_focus: int, lexical_peak: f64, citation: bool) -> bool {
 	if !recall_delivery_valid_hit(row.hit) do return false
 	if citation do return row.exact != 0
 	title := recall_delivery_terms(row.hit.title)
-	excerpt := recall_delivery_terms(row.hit.description_snippet)
+	excerpt_text := row.hit.description_snippet
+	if row.hit.kind == "message" do excerpt_text = recall_delivery_message_text(excerpt_text)
+	excerpt := recall_delivery_terms(excerpt_text)
+	focused := 0
+	for f, useful in focus_terms {
+		if useful && (title[f] || excerpt[f]) do focused += 1
+	}
+	if focused < min_focus do return false
 	matches := 0
 	for q, useful in query_terms {
 		if useful && (title[q] || excerpt[q]) do matches += 1
@@ -228,5 +256,5 @@ recall_delivery_evidence :: proc(row: Recall_Ranked_Hit, query_terms: map[string
 	// terms, with stronger evidence for a multi-clue query, or agreement from
 	// the warm model in addition to a lexical match.
 	return (matches >= min_terms && (lexical || row.exact != 0)) ||
-	       (matches >= 1 && lexical && row.semantic_score >= 0.80)
+	       (matches >= 2 && lexical && row.semantic_score >= 0.80)
 }
