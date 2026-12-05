@@ -80,7 +80,7 @@ deliver_user_message :: proc(s:^Content_Service,auth:contracts.Auth_Context,cid:
 	notify_message_attention(s,m)
 	notified: bool
 	nerr: domain.Domain_Error
-	if pending==nil do notified,nerr=notify_agent_message_checked(s,c,"user_to_agent","user",m.message_id,"User",expected)
+	if pending==nil do notified,nerr=notify_agent_message_checked(s,c,"user_to_agent","user",m.message_id,"User",expected,m.created_at)
 	record_activity_and_maybe_nudge(s,cid,m.created_at)
 	note_user_activity(s,c.agent_instance_id)
 	if waiting, has_wait := pending.?; has_wait do return waiting, {}

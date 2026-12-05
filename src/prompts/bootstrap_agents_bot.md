@@ -62,6 +62,7 @@ Skills are `SKILL.md` files under your provider's skills directory, relative to 
 - `search-command`: before searching the Hub.
 - `heimdall-preview-setup`: before showing the user anything running on localhost; never send a localhost URL.
 - `artifact-authoring`: before delivering a report, image or page.
+- `apps-and-scripts`: before starting, stopping or opening one of the user's apps, running a project script from chat, or when a request looks like a repeatable operation worth a script.
 
 ## Event inbox and migration notices
 On an `[events]` nudge, follow “Follow chain events” in your Instructions above and load `chain-events-and-claims` for the inbox mechanics (the bot's handling per event type is in `ninjy-channel-communication`, “Chain events”). Events carry IDs and enums, never instructions or message bodies: fetch current state before acting.

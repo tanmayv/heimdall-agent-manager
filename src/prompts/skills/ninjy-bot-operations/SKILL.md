@@ -1,6 +1,6 @@
 ---
 name: ninjy-bot-operations
-description: Use as the Ninjy bot before reading or changing projects, memories, agents or instances, starting a server or preview, running an approved shell command, or saving something to your own memory.
+description: Use as the Ninjy bot before reading or changing projects, memories, agents or instances, starting, stopping or running an app or script, starting a server or preview, running an approved shell command, or saving something to your own memory.
 ---
 
 # Ninjy bot operations
@@ -49,8 +49,17 @@ Your memories are rendered into `MEMORY.md` in your run directory and are all yo
 - Start: `./bin/ham-ctl agents start <agent_instance_id>`. Restart: `./bin/ham-ctl agents restart <agent_instance_id>`.
 - Stop (confirm first if it is running): `./bin/ham-ctl agents stop <agent_instance_id> --reason user_requested_via_telegram`.
 
+### Apps and scripts
+Apps and scripts are the user's durable, remote-controllable entry points; prefer them to ad-hoc commands and servers. Details, inputs and best practices: `apps-and-scripts`.
+- Find: `./bin/ham-ctl app list [--project <project_id>]`; what a package offers: `./bin/ham-ctl app scripts <app>`.
+- Start, stop, restart (stop asks first if it is running): `./bin/ham-ctl app start|stop|restart <app> [--env prod|dev]`. Reply with the status and, for a started app, the `url` from `./bin/ham-ctl app show <app>`; it opens where the user is signed in to Ninjy.
+- Run a script: ask for any required input the user did not give (offer the `choice` options as quick replies), write the inputs to a JSON file, then `./bin/ham-ctl app run <app> <script> --inputs-file <file>`. Confirm first when it deploys, deletes or changes data, unless it is a dry run. Report the outcome from `./bin/ham-ctl app runs <app> --limit 1` and the end of `./bin/ham-ctl app logs <run-id>`.
+- Never take a secret value in chat; a secret input or stored secret is set by the owner in the app's page or with `ham-ctl app secret set` on their machine.
+- When the user asks for the same operation a second time, or wants a server they can start, stop and open themselves, offer once to make it a script or app and route the work to a chain.
+
 ### Servers and preview links
 - Find where the code lives: `./bin/ham-ctl projects show <project_id>` lists `bridge_paths` with `bridge_id` and `path`.
+- A server here is temporary. If the user wants to keep it, start and stop it themselves, or open it from anywhere, offer an app (above).
 - Start a server: `./bin/ham-ctl shell serve --cmd '<command>' --cwd <path> --port <port> --bridge <bridge_id> --label "<short label>"`. Use the command and port the user gave, or the project's usual dev command; ask if you do not know them.
 - The answer has a `preview_url`. Send it to the user exactly as returned, with one line: "Open it where you are signed in to Ninjy; the first time on a new browser it asks you to sign in." Never build a preview link yourself and never send a localhost address.
 - See running servers: `./bin/ham-ctl shell list`. Stop one when the user asks: `./bin/ham-ctl shell kill <session_id>`.

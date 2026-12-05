@@ -99,6 +99,7 @@ bridge_task_states_mu: sync.Mutex
 // now. Leaf lock only: it runs on runtime dispatchers. A state the hub could
 // not report keeps the notice deliverable, as a failed read always did.
 bridge_inbox_relevance :: proc(instance: string, input: Bridge_Inbox_Input, _now: i64 = 0) -> Bridge_Inbox_Relevance {
+    if input.kind == RECALL_HINT_NOTICE do return .Deliver if bridge_hint_notice_current(instance, input.id) else .Drop
     if input.task == "" || input.expected_state == "" do return .Deliver
     heap := runtime.heap_allocator()
     now := bridge_runtime_now_ms()
@@ -321,10 +322,25 @@ bridge_inbox_drain_shared :: proc(instance: string, now: i64) {
     }
     if len(batch) > 0 { slot.busy = true; slot.typing_from = slot.inbox.next_seq }
     sync.mutex_unlock(&bridge_inbox_mu)
+    // Test the hint ticket again immediately before typing. Keep its
+    // reservation alive across the potentially slower PTY delivery itself.
+    selected := 0
+    for entry,i in batch {
+        if entry.kind == RECALL_HINT_NOTICE && !bridge_hint_notice_current(instance, entry.id, dispatch=true) {
+            append(&dropped,entry.id)
+            continue
+        }
+        batch[selected], texts[selected] = entry, texts[i]
+        selected += 1
+    }
+    resize(&batch, selected); resize(&texts, selected)
     delivered := false
     if len(batch) > 0 {
         text := bridge_task_notice_join(texts[:]); defer delete(text)
         delivered = target.deliver(instance, text)
+        if !delivered {
+            for entry in batch do if entry.kind == RECALL_HINT_NOTICE do bridge_hint_notice_retry(instance,entry.id)
+        }
     }
     sync.mutex_lock(&bridge_inbox_mu); defer sync.mutex_unlock(&bridge_inbox_mu)
     slot = bridge_inbox_slots[instance]

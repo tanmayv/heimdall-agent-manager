@@ -36,11 +36,11 @@ prompt_test_now :: proc() -> time.Time {
 
 prompt_test_seed :: proc(state: ^Task_Chain_Search_State) -> bool {
 	return prompt_test_add(state, {
-		{kind="task", id="task_prior", task_id="task_prior", chain_id="chain_previous", owner_user_id="owner",
+		{kind="task", id="task_18ee000000000001", task_id="task_18ee000000000001", chain_id="chain_previous", owner_user_id="owner",
 		 title="FTS timeout SQLite lock regression", description="Use a dedicated handle", updated_at="2026-11-12T00:00:00Z"},
-		{kind="task", id="task_foreign", task_id="task_foreign", chain_id="chain_previous", owner_user_id="other",
+		{kind="task", id="task_18ee000000000002", task_id="task_18ee000000000002", chain_id="chain_previous", owner_user_id="other",
 		 title="FTS timeout SQLite lock regression", description="Other account secret"},
-		{kind="task", id="task_same", task_id="task_same", chain_id="chain_current", owner_user_id="owner",
+		{kind="task", id="task_18ee000000000003", task_id="task_18ee000000000003", chain_id="chain_current", owner_user_id="owner",
 		 title="FTS timeout SQLite lock regression", description="Same chain evidence"},
 		{kind="dead_end", id="task_old", task_id="task_old", attempt_no=1, part=1, chain_id="chain_current", owner_user_id="owner",
 		 description="SQLite FTS lock contention caused timeout on search restart", updated_at="2026-10-01T00:00:00Z"},
@@ -52,8 +52,8 @@ prompt_test_seed :: proc(state: ^Task_Chain_Search_State) -> bool {
 		 description="Logo padding was wrong", updated_at="2026-11-29T00:00:00Z"},
 		{kind="dead_end", id="task_capped", task_id="task_capped", attempt_no=2, part=1, chain_id="chain_current", owner_user_id="owner",
 		 description="A manifest was not in the archive", updated_at="2026-11-30T00:00:00Z"},
-		{kind="memory", id="mem_ranked", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Older but pertinent"},
-		{kind="memory", id="mem_outside", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Unapproved role memory"},
+		{kind="memory", id="mem_18ee000000000004", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Older but pertinent"},
+		{kind="memory", id="mem_18ee000000000005", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Unapproved role memory"},
 	})
 }
 
@@ -78,7 +78,7 @@ prompt_recall_files_share_ranked_scoped_selection :: proc(t: ^testing.T) {
 		{id="mem_project", title="Project first", body="Private project rule", project=true},
 		{id="mem_role", title="Role first", body="Private role rule", template=true},
 		{id="mem_newest", title="Newest unrelated", body=long, created_at="2026-11-26T00:00:00Z"},
-		{id="mem_ranked", title="FTS timeout SQLite lock regression", body=long, created_at="2026-08-01T00:00:00Z"},
+		{id="mem_18ee000000000004", title="FTS timeout SQLite lock regression", body=long, created_at="2026-08-01T00:00:00Z"},
 	}
 	wire, err := json.marshal(contracts.Bootstrap_Memory_Blob{entries=entries, agent_id="agt_scope"}, allocator=context.temp_allocator)
 	if !testing.expect(t, err == nil) do return
@@ -96,7 +96,7 @@ prompt_recall_files_share_ranked_scoped_selection :: proc(t: ^testing.T) {
 	testing.expect(t, strings.index(mem, "Project first") < strings.index(mem, "Role first"))
 	testing.expect(t, strings.index(mem, "Role first") < strings.index(mem, "FTS timeout SQLite lock regression"))
 	testing.expect(t, !strings.contains(mem, "### Newest unrelated") && !strings.contains(mem, "Unapproved role memory"))
-	testing.expect(t, len(ids) == 4 && ids[3] == "mem_ranked")
+	testing.expect(t, len(ids) == 4 && ids[3] == "mem_18ee000000000004")
 
 	prior := make([dynamic]string)
 	defer {
@@ -106,10 +106,10 @@ prompt_recall_files_share_ranked_scoped_selection :: proc(t: ^testing.T) {
 	task := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&selection, allowed_memory=authorized, delivered=&prior)
 	defer delete(task)
 	testing.expect(t, strings.contains(task, "## Relevant prior work"))
-	testing.expect(t, strings.contains(task, "[task `task_prior`]") && strings.contains(task, "Use a dedicated handle"))
-	testing.expect(t, strings.contains(task, "[memory `mem_ranked`]") && !strings.contains(task, "mem_outside"))
-	testing.expect(t, !strings.contains(task, "task_foreign") && !strings.contains(task, "task_same"))
-	testing.expect(t, len(prior) == 1 && prior[0] == "mem_ranked")
+	testing.expect(t, strings.contains(task, "[task `task_18ee000000000001`]") && strings.contains(task, "Use a dedicated handle"))
+	testing.expect(t, strings.contains(task, "[memory `mem_18ee000000000004`]") && !strings.contains(task, "mem_18ee000000000005"))
+	testing.expect(t, !strings.contains(task, "task_18ee000000000002") && !strings.contains(task, "task_18ee000000000003"))
+	testing.expect(t, len(prior) == 1 && prior[0] == "mem_18ee000000000004")
 	testing.expect(t, strings.contains(task, "Curated coordinator note"))
 	testing.expect(t, strings.count(task, "SQLite FTS lock contention") == 1)
 	testing.expect(t, strings.index(task, "SQLite FTS lock contention") < strings.index(task, "A manifest was not in the archive"))
@@ -120,7 +120,7 @@ prompt_recall_files_share_ranked_scoped_selection :: proc(t: ^testing.T) {
 
 	without_authority := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&selection)
 	defer delete(without_authority)
-	testing.expect(t, !strings.contains(without_authority, "mem_ranked"))
+	testing.expect(t, !strings.contains(without_authority, "mem_18ee000000000004"))
 }
 
 @(test)
@@ -136,7 +136,7 @@ prompt_recall_ranked_memory_preserves_exact_fit_overflow_lookup :: proc(t: ^test
 		agent_id="agt_scope", agent_budget_bytes=len(BOOTSTRAP_MEMORY_HEADER)+len(entry),
 		entries={
 			{id="mem_newest", title="Newer rule", body="Newer", created_at="2026-11-26"},
-			{id="mem_ranked", title="FTS rule", body="Older but pertinent", created_at="2026-08-01"},
+			{id="mem_18ee000000000004", title="FTS rule", body="Older but pertinent", created_at="2026-08-01"},
 		},
 	}
 	out := bridge_bootstrap_render_memory(blob, recall=&recall)
@@ -150,8 +150,8 @@ prompt_recall_bootstrap_first_lease_read_keeps_only_same_pack :: proc(t: ^testin
 	state: Task_Chain_Search_State
 	defer task_chain_search_index_close(&state.index)
 	if !testing.expect(t, prompt_test_add(&state, {
-		{kind="memory", id="mem_ranked", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Scoped recovery"},
-		{kind="memory", id="mem_outside", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Other role secret"},
+		{kind="memory", id="mem_18ee000000000004", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Scoped recovery"},
+		{kind="memory", id="mem_18ee000000000005", owner_user_id="owner", title="FTS timeout SQLite lock regression", description="Other role secret"},
 	})) { return }
 	base_pack :: `{"task_id":"task_current","lease":{"lease_id":"lease_current","placement":{}},"placement":{},"chain":{"chain_id":"chain_current"},
 	 "task":{"title":"FTS timeout SQLite lock regression"},"brief":{"goal":"FTS timeout SQLite lock regression"}}`
@@ -167,13 +167,13 @@ prompt_recall_bootstrap_first_lease_read_keeps_only_same_pack :: proc(t: ^testin
 	stamp :: proc() -> string { return "test-boot:42" }
 	new_stamp :: proc() -> string { return "test-boot:43" }
 	allowed := make(map[string]bool, context.temp_allocator)
-	allowed["mem_ranked"] = true
+	allowed["mem_18ee000000000004"] = true
 	files := make([dynamic]Bridge_Bootstrap_File)
 	defer bridge_bootstrap_free_file_set(files)
 	append(&files, bridge_bootstrap_task_file(base_pack, &opened, &recall, allowed, stamp))
 	f := files[0]
-	if !testing.expect(t, len(f.delivered_memories)==1 && f.delivered_memories[0]=="mem_ranked") do return
-	testing.expect(t, strings.contains(f.content, "Scoped recovery") && !strings.contains(f.content, "mem_outside"))
+	if !testing.expect(t, len(f.delivered_memories)==1 && f.delivered_memories[0]=="mem_18ee000000000004") do return
+	testing.expect(t, strings.contains(f.content, "Scoped recovery") && !strings.contains(f.content, "mem_18ee000000000005"))
 	if !testing.expect(t, f.task_pack_marker != "") do return
 	// Bootstrap files held locally cannot serve this suffix after vault lock.
 	state.vault_generation += 1
@@ -238,7 +238,7 @@ prompt_recall_sealed_prose_without_keys_never_opens_twice :: proc(t: ^testing.T)
 prompt_recall_prior_respects_item_and_pack_budgets :: proc(t: ^testing.T) {
 	hits: [8]Task_Chain_Search_Hit
 	for &h, i in hits {
-		h = {kind="task", id=fmt.tprintf("task_%d", i), chain_id="chain_previous",
+		h = {kind="task", id=fmt.tprintf("task_%016x", i), chain_id="chain_previous",
 			score=0.022, title="A complete citation", description_snippet="An intact excerpt"}
 	}
 	state: Task_Chain_Search_State
@@ -262,7 +262,7 @@ prompt_recall_unavailable_preserves_all_original_sections :: proc(t: ^testing.T)
 	defer delete(base)
 	blob := contracts.Bootstrap_Memory_Blob{entries={
 		{id="mem_new", title="Unrelated newest", body="new", created_at="2026-10-10"},
-		{id="mem_ranked", title="Relevant older", body="old", created_at="2026-09-09"},
+		{id="mem_18ee000000000004", title="Relevant older", body="old", created_at="2026-09-09"},
 	}}
 	mem := bridge_bootstrap_render_memory(blob)
 	defer delete(mem)
@@ -280,8 +280,13 @@ prompt_recall_unavailable_preserves_all_original_sections :: proc(t: ^testing.T)
 	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob) // cold
 	if !testing.expect(t, prompt_test_seed(&state)) do return
 	sync.rw_mutex_shared_lock(&state.mutex)
-	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob) // busy reader
+	alongside_reader := prompt_test_retrieve(&state, time.Second)
 	sync.rw_mutex_shared_unlock(&state.mutex)
+	testing.expect(t, alongside_reader.available)
+	prompt_recall_destroy(&alongside_reader)
+	sync.rw_mutex_lock(&state.mutex)
+	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob) // active writer
+	sync.rw_mutex_unlock(&state.mutex)
 	state.vault_locked = true
 	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob)
 	state.vault_locked = false
@@ -337,16 +342,26 @@ prompt_recall_eval_threshold :: proc(t: ^testing.T) {
 	defer task_chain_search_index_close(&state.index)
 	docs := make([]Task_Chain_Search_Document, len(f.docs), context.temp_allocator)
 	eligible := make(map[string]bool, context.temp_allocator)
+	ids := make(map[string]string, context.temp_allocator)
 	for d, i in f.docs {
-		docs[i] = {kind=d.kind if d.kind != "chain" else "task-chain", id=d.id, chain_id=d.chain_id,
+		prefix := "mem" if d.kind == "memory" else "task"
+		id := fmt.tprintf("%s_%016x", prefix, i)
+		docs[i] = {kind=d.kind if d.kind != "chain" else "task-chain", id=id, chain_id=d.chain_id,
 			project_id=d.project_id, owner_user_id="synthetic", updated_at=d.updated_at, title=d.title, description=d.body}
-		eligible[d.id] = d.kind != "chain" && d.kind != "comment"
+		if d.kind == "decision" || d.kind == "dead_end" || d.kind == "handoff" {
+			docs[i].attempt_no, docs[i].part = 1, 1
+			id = fmt.tprintf("%s:1:%s:1", id, d.kind)
+		}
+		ids[d.id] = id
+		eligible[id] = d.kind != "chain" && d.kind != "comment"
 	}
 	if !testing.expect(t, prompt_test_add(&state, docs)) do return
 	thresholds := []f64{0, PROMPT_RECALL_MIN_SCORE, 0.016, 0.017, 0.0172, 0.0174, 0.0176, 0.018, 0.020}
 	Counts :: struct {emitted, relevant, queries_hit: int}
 	totals := make([]Counts, len(thresholds), context.temp_allocator)
 	expected, queries := 0, 0
+	gated := Counts{}
+	below_bar := 0
 	for q in f.questions {
 		r := prompt_recall_select(&state, q.query, "synthetic", {chain="chain_current", task="task_current"},
 			true, prompt_test_now(), 1*time.Second, delivery=false)
@@ -354,10 +369,29 @@ prompt_recall_eval_threshold :: proc(t: ^testing.T) {
 		if !testing.expect(t, r.available) do return
 		want := make(map[string]bool, context.temp_allocator)
 		for id in q.expected {
-			if eligible[id] do want[id] = true
+			if eligible[ids[id]] do want[ids[id]] = true
 		}
 		expected += len(want)
 		if len(want) > 0 do queries += 1
+		selected := prompt_recall_select(&state, q.query, "synthetic", {chain="chain_current", task="task_current"},
+			true, prompt_test_now(), time.Second)
+		n, relevant := 0, 0
+		for h in selected.prior {
+			if !prompt_recall_prior_eligible(h, eligible, PROMPT_RECALL_MIN_SCORE) do continue
+			n += 1
+			if want[h.id] do relevant += 1
+			if n == PROMPT_RECALL_PRIOR_LIMIT do break
+		}
+		prompt_recall_destroy(&selected)
+		if n > 0 {
+			gated.queries_hit += 1
+			if 3*relevant < 2*n {
+				below_bar += 1
+				log.infof("Synthetic below relevance target: %s relevant %d/%d", q.id, relevant, n)
+			}
+		}
+		gated.emitted += n
+		gated.relevant += relevant
 		for score, i in thresholds {
 			n, relevant := 0, 0
 			for h in r.prior {
@@ -371,6 +405,10 @@ prompt_recall_eval_threshold :: proc(t: ^testing.T) {
 			if relevant > 0 do totals[i].queries_hit += 1
 		}
 	}
+	log.infof("Production relevance bar (synthetic): fire %d/%d, relevant %d/%d, blocks below 2/3 %d",
+		gated.queries_hit, len(f.questions), gated.relevant, gated.emitted, below_bar)
+	testing.expect_value(t, below_bar, 0)
+	testing.expect(t, gated.queries_hit >= 12, "the gate must not pass by suppressing nearly every result")
 	for score, i in thresholds {
 		c := totals[i]
 		log.infof("Prompt prior-work threshold %.4f: precision %d/%d (%.3f), evidence recall %d/%d (%.3f), queries hit %d/%d",
@@ -393,13 +431,13 @@ prompt_recall_brief_admits_scoped_topics_and_lexical_work :: proc(t: ^testing.T)
 	pack :: `{"task_id":"task_here","chain":{"chain_id":"chain_here"},"task":{"title":"Recover the zircon multiplexer after handshake retries"},
 		"brief":{"goal":"Diagnose zircon multiplexer handshake recovery on a clean launch."}}`
 	if !testing.expect(t, prompt_test_add(&state, {
-		{kind="topic-section",id="ktop_here",part=1,owner_user_id="owner",project_id="proj_here",template_id="tmpl_here",
+		{kind="topic-section",id="ktop_18ee000000000007",part=1,owner_user_id="owner",project_id="proj_here",template_id="tmpl_here",
 		 title="Zircon multiplexer handshake",description="Verify the transport generation before retrying."},
-		{kind="topic-section",id="ktop_wrong_role",part=1,owner_user_id="owner",project_id="proj_here",template_id="tmpl_other",
+		{kind="topic-section",id="ktop_18ee000000000008",part=1,owner_user_id="owner",project_id="proj_here",template_id="tmpl_other",
 		 title="Zircon multiplexer handshake",description="Wrong role."},
-		{kind="topic-section",id="ktop_wrong_project",part=1,owner_user_id="owner",project_id="proj_other",
+		{kind="topic-section",id="ktop_18ee000000000009",part=1,owner_user_id="owner",project_id="proj_other",
 		 title="Zircon multiplexer handshake",description="Wrong project."},
-		{kind="task",id="task_recovery",task_id="task_recovery",owner_user_id="owner",chain_id="chain_previous",
+		{kind="task",id="task_18ee000000000006",task_id="task_18ee000000000006",owner_user_id="owner",chain_id="chain_previous",
 		 title="Zircon multiplexer handshake recovery",description="Retry only after the transport generation advances."},
 		{kind="task",id="task_current",task_id="task_here",owner_user_id="owner",chain_id="chain_here",
 		 title="Zircon multiplexer handshake"},
@@ -423,11 +461,11 @@ prompt_recall_brief_admits_scoped_topics_and_lexical_work :: proc(t: ^testing.T)
 	scoped := as_text(t, &state, "proj_here", "tmpl_here", query)
 	defer delete(scoped)
 	testing.expect(t, strings.contains(scoped, "\n## Relevant prior work\n"))
-	testing.expect(t, strings.contains(scoped, "ktop_here:section:1") && strings.contains(scoped, "task_recovery"))
-	testing.expect(t, !strings.contains(scoped, "ktop_wrong") && !strings.contains(scoped, "task_current"))
+	testing.expect(t, strings.contains(scoped, "ktop_18ee000000000007:section:1") && strings.contains(scoped, "task_18ee000000000006"))
+	testing.expect(t, !strings.contains(scoped, "Wrong role") && !strings.contains(scoped, "Wrong project") && !strings.contains(scoped, "task_current"))
 	unscoped := as_text(t, &state, "", "", query)
 	defer delete(unscoped)
-	testing.expect(t, strings.contains(unscoped, "task_recovery") && !strings.contains(unscoped, "ktop_"))
+	testing.expect(t, strings.contains(unscoped, "task_18ee000000000006") && !strings.contains(unscoped, "ktop_"))
 	irrelevant := as_text(t, &state, "proj_here", "tmpl_here", "Please go ahead with the chrysanthemum")
 	defer delete(irrelevant)
 	testing.expect(t, !strings.contains(irrelevant, "\n## Relevant prior work\n"))
@@ -454,6 +492,38 @@ prompt_recall_preserves_overflow_on_incomplete_dead_end_selection :: proc(t: ^te
 	rendered := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&partial)
 	defer delete(rendered)
 	testing.expect(t, strings.has_prefix(rendered, base))
-	testing.expect(t, strings.contains(rendered, "\n## Relevant prior work\n") && strings.contains(rendered, "task_prior"))
+	testing.expect(t, strings.contains(rendered, "\n## Relevant prior work\n") && strings.contains(rendered, "task_18ee000000000001"))
 	testing.expect(t, !strings.contains(rendered, "More dead ends and merged variants"))
+}
+
+
+@(test)
+prompt_recall_prior_work_requires_task_title_evidence :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_index_close(&state.index)
+	goal :: "Merge approved changes into origin/main and confirm release telemetry rollout using the existing Hub workflow."
+	if !testing.expect(t, prompt_test_add(&state, {
+		{kind="task",id="task_18ee000000000051",chain_id="chain_before",owner_user_id="owner",
+		 title="Merge approved changes into origin/main",description="Confirm Hub release telemetry rollout."},
+		{kind="task",id="task_18ee000000000052",chain_id="chain_before",owner_user_id="owner",
+		 title="Repair speaker lock and sound defaults",description="Release telemetry confirmed the speaker lock rollout."},
+		{kind="task",id="task_18ee000000000061",chain_id="chain_before",owner_user_id="owner",title="Choose profile colors"},
+		{kind="task",id="task_18ee000000000062",chain_id="chain_before",owner_user_id="owner",title="Separate artifact attachment previews"},
+		{kind="task",id="task_18ee000000000063",chain_id="chain_before",owner_user_id="owner",title="Group timeline annotations"},
+		{kind="task",id="task_18ee000000000064",chain_id="chain_before",owner_user_id="owner",title="Make card keyboard navigation predictable"},
+		{kind="task",id="task_18ee000000000065",chain_id="chain_before",owner_user_id="owner",title="Use a dedicated SQLite checkpoint handle"},
+		{kind="task",id="task_18ee000000000066",chain_id="chain_before",owner_user_id="owner",title="Render empty dashboard states"},
+	})) { return }
+	pack :: `{"task_id":"task_here","chain":{"chain_id":"chain_here"}}`
+	title :: "Merge speaker lock and sound defaults into origin/main"
+	ungrounded := prompt_recall_select(&state,title+" "+goal,"owner",{chain="chain_here",task="task_here"},false,time.now(),time.Second)
+	defer prompt_recall_destroy(&ungrounded)
+	ungrounded_block := prompt_recall_prior(&ungrounded,nil,2048,nil,&ungrounded.trace)
+	testing.expect(t, strings.contains(ungrounded_block,"task_18ee000000000051"),
+		"the procedural match must otherwise qualify, or the fixture does not exercise the title gate")
+	r := bridge_prompt_recall_via(pack,"","owner",{title=title,goal=goal},
+		false,&state)
+	defer prompt_recall_destroy(&r)
+	block := prompt_recall_prior(&r,nil,2048,nil,&r.trace)
+	testing.expect(t, strings.contains(block,"task_18ee000000000052") && !strings.contains(block,"task_18ee000000000051"))
 }

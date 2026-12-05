@@ -3,13 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "scripts": {"build": "vite build --base=./", "start": "node server.mjs"},
+  "scripts": {
+    "build": "vite build --base=./",
+    "start": "node server.mjs",
+    "browser:install": "playwright-core install chromium"
+  },
   "dependencies": {
     "@excalidraw/excalidraw": "0.18.0",
     "express": "5.2.1",
+    "playwright-core": "1.65.2",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "ws": "8.20.0"
   },
-  "devDependencies": {"vite": "7.3.3"}
+  "devDependencies": {
+    "vite": "7.3.3"
+  }
 }

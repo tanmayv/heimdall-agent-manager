@@ -108,8 +108,9 @@ export async function listKnowledgeTopics(project: string, key: VaultKeyring, si
   return rows;
 }
 
-export async function getKnowledgeTopic(id: string, key: VaultKeyring, signal?: AbortSignal): Promise<KnowledgeTopic> {
+export async function getKnowledgeTopic(id: string, key: VaultKeyring, signal?: AbortSignal, includeArchived = false): Promise<KnowledgeTopic> {
   const params = new URLSearchParams({ topic_id: id });
+  if (includeArchived) params.set('include_archived', 'true');
   return openKnowledgeTopic(await cookieJsonFetch(`/knowledge-topics?${params}`, { signal }), key);
 }
 

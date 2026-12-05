@@ -200,6 +200,9 @@ Skill_Owned_Topic :: struct {
 }
 
 SKILL_OWNED_TOPICS := []Skill_Owned_Topic{
+	{"apps-and-scripts",
+		{"## 1. Use what exists before you improvise", "## 4. Writing a good script", "## 5. From manifest to something people can run"},
+		{"app list", "app scripts", "app run", "--inputs-file", "INPUT_", "NINJY_RUN_DIR", "dry_run", "app.link.create"}},
 	{"chain-events-and-claims",
 		{"## Event inbox and migration notices", "## Subscriptions, watches and limits", "## Requirement revisions: acknowledging on your own claim", "## Durable claims, cancellation and transfer"},
 		{"events next", "events ack", "events watch", "events subscriptions", "lease transfer", "task cancel", "--acknowledge-requirements-revision", "--legacy-event-notices"}},
@@ -261,7 +264,7 @@ find_static_skill :: proc(slug: string) -> (content: string, ok: bool) {
 @(test)
 test_static_skills_contains_all_shipped_skills :: proc(t: ^testing.T) {
 	want := []string{
-		"action-cards", "artifact-authoring", "chain-events-and-claims", "coordinator-task-management",
+		"action-cards", "apps-and-scripts", "artifact-authoring", "chain-events-and-claims", "coordinator-task-management",
 		"credential-and-browser-use", "ham-ctl-reference", "heimdall-ctl-communication", "heimdall-preview-setup", "memory-management-workflow",
 		"ninjy-automations", "ninjy-bot-operations", "ninjy-chain-hygiene", "ninjy-chain-routing", "ninjy-channel-communication",
 		"search-command", "shell-sessions", "worker-task-management",

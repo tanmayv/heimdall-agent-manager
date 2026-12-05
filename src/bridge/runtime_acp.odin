@@ -42,6 +42,11 @@ acp_agent_submit :: proc(instance: string, input: Runtime_Input, mode: Runtime_M
 	// The ACP runtime reads hub conversation messages itself; their delivery
 	// mode is the hub's (queued rows, Send now batches).
 	if input.hub_message do return acp_chat_notify(instance)
+	// Preserve hint armor until the dispatcher has verified its volatile
+	// delivery ticket. It must not live as plaintext in a pending inbox.
+	if input.kind == .Notification && input.origin == RECALL_HINT_NOTICE {
+		return acp_runtime_deliver(instance, input.text, input.id, .Batch, kind=input.origin)
+	}
 	text := bridge_decrypt_embedded_vault_tokens(input.text)
 	defer delete(text)
 	if input.kind == .Notification {

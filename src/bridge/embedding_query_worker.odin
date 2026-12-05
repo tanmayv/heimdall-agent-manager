@@ -39,12 +39,12 @@ Bridge_Embedding_Query_Backend :: struct {
 	modified: time.Time,
 }
 
-bridge_embedding_query_stop :: proc(w: ^Bridge_Embedding_Query_Worker) {
+bridge_embedding_query_stop :: proc(w: ^Bridge_Embedding_Query_Worker, wait := true) {
 	if !w.live do return
 	// Closing the channel ends the serve loop; the kill covers a stuck worker.
 	os.close(w.channel)
 	bridge_model_process_kill(w.process)
-	_, _ = os.process_wait(w.process, 2 * time.Second)
+	_, _ = os.process_wait(w.process, 2*time.Second if wait else 10*time.Millisecond)
 	delete(w.key)
 	w^ = {retry_at = w.retry_at, retry_backend = w.retry_backend}
 }
@@ -71,17 +71,18 @@ bridge_embedding_query_start :: proc(w: ^Bridge_Embedding_Query_Worker, backend,
 // text is not embeddable; ok=false with retry=false means the worker failed
 // and was stopped, so the caller may fall back to a one-shot run.
 bridge_embedding_query_infer :: proc(w: ^Bridge_Embedding_Query_Worker, backend, weights, text: string,
-	out: []f32, model: contracts.Bridge_Embedding_Model, warm_only: bool = false) -> (ok, retry: bool) {
+	out: []f32, model: contracts.Bridge_Embedding_Model, warm_only: bool = false, deadline := time.Tick{}) -> (ok, retry: bool) {
+	if deadline._nsec != 0 && recall_delivery_deadline_passed(deadline) do return false, true
 	if !bridge_embedding_input_valid(text) || len(out) == 0 || len(out) != model.dims || len(out) > 1024 do return false, true
 	info, err := os.stat(backend, context.temp_allocator)
 	if err != nil || info.type != .Regular {
-		bridge_embedding_query_stop(w)
+		bridge_embedding_query_stop(w, wait = deadline._nsec == 0)
 		return false, false
 	}
 	executable := Bridge_Embedding_Query_Backend{info.inode, info.size, info.modification_time}
 	weights_info, weights_err := os.stat(weights, context.temp_allocator)
 	if warm_only && (weights_err != nil || weights_info.type != .Regular || weights_info.size != model.bytes) {
-		bridge_embedding_query_stop(w)
+		bridge_embedding_query_stop(w, wait = deadline._nsec == 0)
 		return false, false
 	}
 	artifact := Bridge_Embedding_Query_Backend{weights_info.inode, weights_info.size, weights_info.modification_time}
@@ -89,7 +90,7 @@ bridge_embedding_query_infer :: proc(w: ^Bridge_Embedding_Query_Worker, backend,
 	now := time.now()
 	if w.live && (w.key != key || bridge_app_process_exited(w.process) ||
 		time.diff(w.last_used, now) >= BRIDGE_EMBEDDING_QUERY_IDLE) {
-		bridge_embedding_query_stop(w)
+		bridge_embedding_query_stop(w, wait = deadline._nsec == 0)
 	}
 	if !w.live {
 		if warm_only do return false, false
@@ -106,10 +107,10 @@ bridge_embedding_query_infer :: proc(w: ^Bridge_Embedding_Query_Worker, backend,
 	copy(frame[2:], text)
 	reply := make([]byte, 1 + len(out) * size_of(f32), context.temp_allocator)
 	defer crypto.zero_explicit(raw_data(reply), len(reply))
-	if !bridge_embedding_query_exchange(w.channel, frame, reply) || reply[0] > 1 {
+	if !bridge_embedding_query_exchange(w.channel, frame, reply, deadline) || reply[0] > 1 {
 		// A worker that never answered its first query is treated as unsupported.
 		if first do bridge_embedding_query_backoff(w, executable)
-		bridge_embedding_query_stop(w)
+		bridge_embedding_query_stop(w, wait = deadline._nsec == 0)
 		return false, false
 	}
 	w.last_used = time.now()

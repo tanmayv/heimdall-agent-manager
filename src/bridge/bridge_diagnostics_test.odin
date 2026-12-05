@@ -43,8 +43,8 @@ diag_test_lock :: proc() {
 
 @(private = "file")
 diag_test_unlock :: proc() {
-	bridge_diagnostics_sample_stats = bridge_diagnostics_sample_stats_default
-	bridge_heartbeat_stats_set_enabled(true)
+	bridge_diagnostics_before_snapshot = nil
+	bridge_heartbeat_stats_set_enabled(false)
 	bridge_hub_reset_heartbeat_negotiation()
 	bridge_hub_set_heartbeat_interval(0)
 	sync.mutex_unlock(&keystore_test_mutex)
@@ -81,13 +81,12 @@ diag_test_family :: proc(obj: json.Object, key: string) -> json.Object {
 test_diagnostics_frame_carries_only_consumed_members :: proc(t: ^testing.T) {
 	diag_test_lock()
 	defer diag_test_unlock()
-	bridge_diagnostics_sample_stats = diag_test_stats
 	bridge_heartbeat_stats_set_enabled(true)
 
 	text := bridge_diagnostics_snapshot_json()
 	defer delete(text)
 	obj := diag_test_parse(t, text)
-	diag_test_expect_keys(t, obj, {"type", "schema", "process_epoch", "sample_seq", "collected_at_ms", "command_dispatch", "dependency_breakers", "http_retries", "operation_recovery", "stats", "unavailable"})
+	diag_test_expect_keys(t, obj, {"type", "schema", "process_epoch", "sample_seq", "collected_at_ms", "command_dispatch", "dependency_breakers", "http_retries", "operation_recovery"})
 	kind, _ := obj["type"].(json.String)
 	testing.expect_value(t, string(kind), "bridge_diagnostics")
 	schema, _ := obj["schema"].(json.Integer)
@@ -99,15 +98,12 @@ test_diagnostics_frame_carries_only_consumed_members :: proc(t: ^testing.T) {
 	rows, _ := diag_test_family(obj, "operation_recovery")["rows"].(json.Array)
 	for row in rows do diag_test_expect_keys(t, row.(json.Object), {"operation", "state", "code", "class", "receipts"})
 
-	// load1 was not sampled: absent from stats AND named unavailable, never both.
-	stats := diag_test_family(obj, "stats")
-	diag_test_expect_keys(t, stats, {"rss", "pty_host_rss", "cpu_s", "host_mem_total", "host_mem_avail", "disk_free", "instances"})
-	unavailable, _ := obj["unavailable"].(json.Array)
-	testing.expect_value(t, len(unavailable), 1)
-	if len(unavailable) == 1 do testing.expect_value(t, string(unavailable[0].(json.String)), "load1")
-	providers, _ := stats["instances"].(json.Array)
-	testing.expect_value(t, len(providers), 1)
-	if len(providers) == 1 do diag_test_expect_keys(t, providers[0].(json.Object), {"provider", "rss", "cpu_s"})
+	window: Bridge_Telemetry_Window
+	bridge_telemetry_add_resources(&window, diag_test_stats(context.temp_allocator))
+	// A missing load sample stays absent from telemetry. The other six
+	// resource metrics and the known provider's two aggregates still land.
+	testing.expect_value(t, window.length, 8)
+	for row in window.rows[:window.length] do testing.expect(t, row.metric != "resource.load1")
 }
 
 @(test)
@@ -133,39 +129,29 @@ test_diagnostics_unavailable_pairs_host_memory_and_is_omitted_when_complete :: p
 }
 
 @(test)
-test_diagnostics_stats_follow_telemetry_switch_reliability_does_not :: proc(t: ^testing.T) {
+test_diagnostics_never_carries_resource_samples_when_telemetry_switch_changes :: proc(t: ^testing.T) {
 	diag_test_lock()
 	defer diag_test_unlock()
-	bridge_diagnostics_sample_stats = diag_test_stats
 
 	bridge_heartbeat_stats_set_enabled(false)
 	off := bridge_diagnostics_snapshot_json()
 	defer delete(off)
 	diag_test_expect_keys(t, diag_test_parse(t, off), {"type", "schema", "process_epoch", "sample_seq", "collected_at_ms", "command_dispatch", "dependency_breakers", "http_retries", "operation_recovery"})
 
-	// set_telemetry re-enables stats from the next snapshot.
+	// Opt-in is for the separate window and must never restore legacy samples.
 	bridge_heartbeat_stats_set_enabled(true)
 	on := bridge_diagnostics_snapshot_json()
 	defer delete(on)
 	on_obj := diag_test_parse(t, on)
 	_, has_stats := on_obj["stats"]
-	testing.expect(t, has_stats, "stats back after re-enable")
-
-	// A failed `ps` sample omits stats (and unavailable) rather than inventing zeros.
-	bridge_diagnostics_sample_stats = proc(allocator: runtime.Allocator) -> Heartbeat_Stats { return {} }
-	failed := bridge_diagnostics_snapshot_json()
-	defer delete(failed)
-	failed_obj := diag_test_parse(t, failed)
-	_, failed_stats := failed_obj["stats"]
-	_, failed_unavailable := failed_obj["unavailable"]
-	testing.expect(t, !failed_stats && !failed_unavailable, "no stats family on a failed sample")
+	_, has_unavailable := on_obj["unavailable"]
+	testing.expect(t, !has_stats && !has_unavailable, "resource telemetry belongs to its own frame")
 }
 
 @(test)
 test_diagnostics_epoch_constant_and_sample_seq_monotonic_across_reconnect :: proc(t: ^testing.T) {
 	diag_test_lock()
 	defer diag_test_unlock()
-	bridge_diagnostics_sample_stats = diag_test_stats
 
 	epoch := bridge_diagnostics_process_epoch()
 	testing.expect(t, strings.has_prefix(epoch, "pe_") && len(epoch) <= 64, "opaque bounded epoch")
@@ -253,11 +239,10 @@ test_diagnostics_stalled_collection_never_delays_heartbeat :: proc(t: ^testing.T
 	defer diag_test_unlock()
 	bridge_diagnostics_discard()
 	bridge_heartbeat_stats_set_enabled(true)
-	// The sampler parks until released: a `ps` that hangs.
-	bridge_diagnostics_sample_stats = proc(allocator: runtime.Allocator) -> Heartbeat_Stats {
+	// The collector parks until released.
+	bridge_diagnostics_before_snapshot = proc() {
 		sync.sema_post(&diag_test_entered)
 		sync.sema_wait(&diag_test_gate)
-		return diag_test_stats(allocator)
 	}
 
 	pair: Diag_Test_Pair
@@ -333,7 +318,6 @@ test_diagnostics_stalled_collection_never_delays_heartbeat :: proc(t: ^testing.T
 test_diagnostics_not_sent_without_flag :: proc(t: ^testing.T) {
 	diag_test_lock()
 	defer diag_test_unlock()
-	bridge_diagnostics_sample_stats = diag_test_stats
 	pair: Diag_Test_Pair
 	diag_test_pair_open(t, &pair)
 	defer diag_test_pair_close(&pair)
@@ -342,7 +326,7 @@ test_diagnostics_not_sent_without_flag :: proc(t: ^testing.T) {
 	for ready in ([]string{`{"type":"bridge_ready","payload":{"heartbeat_metadata_omission":true}}`, `{"type":"bridge_ready","payload":{}}`}) {
 		bridge_hub_reset_heartbeat_negotiation()
 		bridge_hub_apply_ready_settings(ready)
-		bridge_heartbeat_stats_set_enabled(false)
+		bridge_heartbeat_stats_set_enabled(true)
 		now := time.to_unix_nanoseconds(time.now())
 		cadence: Bridge_Diagnostics_Cadence
 		bridge_diagnostics_connect(&cadence, now)

@@ -76,8 +76,8 @@ when #config(HEIMDALL_PTY_LIVENESS_LIVE_TEST, false) {
 			testing.expectf(t, respawned && second != pid, "%s: a new run starts", id)
 			testing.expect(t, bridge_agent_force_reset(id, 5).ok)
 		}
-		// 2. Daemon killed, children survive it. A recorded one is reaped; an
-		// unrecorded one is reported with its pid and left alone.
+		// 2. Daemon killed, children survive it. A recorded one is reaped, and so
+		// is an unrecorded one that still carries the instance id.
 		known, stray := "inst_force_live_orphan", "inst_force_live_stray"
 		known_pid, known_ok := start_child(t, socket, dir, known, true)
 		stray_pid, stray_ok := start_child(t, socket, dir, stray, true)
@@ -96,8 +96,9 @@ when #config(HEIMDALL_PTY_LIVENESS_LIVE_TEST, false) {
 		orphan := bridge_agent_force_reset(known, 6)
 		testing.expectf(t, orphan.ok && orphan.outcome == contracts.FORCE_RESET_KILLED, "orphan: %s %s", orphan.cause, orphan.message)
 		testing.expect_value(t, bridge_agent_process_match(known_identity, bridge_agent_process_os_read(known_pid)), Bridge_Agent_Process_State.Gone)
-		refused := bridge_agent_force_reset(stray, 6)
-		testing.expectf(t, !refused.ok && refused.cause == "force_stop_unverified" && strings.contains(refused.message, "still carries"), "stray: ok=%v %s %s", refused.ok, refused.cause, refused.message)
-		testing.expect_value(t, bridge_agent_process_match(stray_identity, bridge_agent_process_os_read(stray_pid)), Bridge_Agent_Process_State.Alive)
+		// Force ends a process carrying the instance id even when no run recorded it.
+		stray_reset := bridge_agent_force_reset(stray, 6)
+		testing.expectf(t, stray_reset.ok && stray_reset.outcome == contracts.FORCE_RESET_KILLED && stray_reset.pid == stray_pid, "stray: ok=%v outcome=%s pid=%d warning=%s", stray_reset.ok, stray_reset.outcome, stray_reset.pid, stray_reset.warning)
+		testing.expect_value(t, bridge_agent_process_match(stray_identity, bridge_agent_process_os_read(stray_pid)), Bridge_Agent_Process_State.Gone)
 	}
 }

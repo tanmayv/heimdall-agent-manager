@@ -1674,7 +1674,7 @@ agent_action_start_success_handler :: proc(ctx: rawptr, req: Request) -> Respons
 				// A previous_context handoff is the agent's own note, read via the
 				// rollover prompt; announcing it as "from User" would be false.
 				if msg.direction == "user_to_agent" && msg.read_at == "" && msg.message_type != content_service.MESSAGE_TYPE_PREVIOUS_CONTEXT {
-					content_service.notify_agent_message(h.content, conv, "user_to_agent", "user", msg.message_id)
+					content_service.notify_agent_message(h.content, conv, "user_to_agent", "user", msg.message_id, created_at=msg.created_at)
 					break
 				}
 				if msg.direction == "agent_to_agent" && msg.read_at == "" && msg.message_type != content_service.MESSAGE_TYPE_PREVIOUS_CONTEXT {

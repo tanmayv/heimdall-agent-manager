@@ -141,15 +141,18 @@ export default function BridgesPanel({ onHeadingChange }: { onHeadingChange?: (h
   }
 
   async function handleToggleGlobalTelemetry(enabled: boolean) {
+    if (!enabled && !window.confirm('Turn off telemetry and delete stored metrics for bridges that inherit the global setting?')) return;
     setActionError('');
     try {
-      await saveGlobalTelemetry({ enabled }).unwrap();
+      await saveGlobalTelemetry({ enabled, confirmDelete: !enabled }).unwrap();
     } catch (err: any) {
       setActionError(String(err?.message || 'Failed to update global telemetry setting'));
     }
   }
 
   async function handleUpdateBridgeTelemetry(bridgeId: string, telemetry: 'inherit' | 'enabled' | 'disabled') {
+    const willBeOff = telemetry === 'disabled' || (telemetry === 'inherit' && globalTelemetryData?.enabled !== true);
+    if (willBeOff && !window.confirm('Turn off telemetry and delete stored metrics for this bridge?')) return;
     try {
       await updateBridgeTelemetry({ bridgeId, telemetry_enabled: telemetry }).unwrap();
     } catch (err: any) {
@@ -361,7 +364,7 @@ export default function BridgesPanel({ onHeadingChange }: { onHeadingChange?: (h
                             }`}
                             onClick={() => void handleUpdateBridgeTelemetry(id, 'inherit')}
                           >
-                            Inherit Global ({(globalTelemetryData?.enabled ?? true) ? 'Enabled' : 'Disabled'})
+                            Inherit global ({globalTelemetryData?.enabled ? 'On' : 'Off'})
                           </button>
                           <button
                             type="button"
@@ -388,6 +391,9 @@ export default function BridgesPanel({ onHeadingChange }: { onHeadingChange?: (h
                             Disabled
                           </button>
                         </div>
+                        <span className="text-muted">
+                          Effective: {bridge?.telemetry_enabled === 'enabled' || (bridge?.telemetry_enabled !== 'disabled' && globalTelemetryData?.enabled) ? 'On' : 'Off'}
+                        </span>
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0 sm:justify-end">
@@ -456,6 +462,12 @@ export default function BridgesPanel({ onHeadingChange }: { onHeadingChange?: (h
           <div className="min-w-0">
             <label htmlFor="settings-global-telemetry" className="text-sm font-medium text-primary">Enable telemetry</label>
             <p id="settings-global-telemetry-help" className="mt-1 text-xs text-muted">Applies to bridges using the global default. Individual bridge overrides remain in effect.</p>
+            <p className="mt-2 text-xs text-muted">What is collected when telemetry is on:</p>
+            <ul className="list-disc pl-4 text-xs text-muted">
+              <li>CPU, memory and disk usage</li>
+              <li>Recall and search counts and timings, without query text</li>
+              <li>Bridge diagnostic logs</li>
+            </ul>
           </div>
           <Toggle id="settings-global-telemetry" aria-label="Enable telemetry" aria-describedby="settings-global-telemetry-help" data-debug-id="settings-global-telemetry-toggle"
             disabled={!globalTelemetryData || globalTelemetryQuery.isError || globalTelemetrySave.isLoading}

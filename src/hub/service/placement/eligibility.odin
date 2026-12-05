@@ -107,7 +107,9 @@ launchable :: proc(
 	if err := provider_service.apply_effective_models(s.providers.repo, bridge_id, &entry, profile); err.code != .None do return {}, err
 	model_ok := false
 	resolved_model := model
-	for candidate in entry.models {if (candidate.model_id == model || (candidate.resolved_model != "" && candidate.resolved_model == model)) && candidate.state == "active" {model_ok = true; resolved_model = candidate.model_id; break}}
+	// An exact model id wins over an alias whose resolved model happens to match.
+	for candidate in entry.models {if candidate.model_id == model && candidate.state == "active" {model_ok = true; break}}
+	if !model_ok do for candidate in entry.models {if candidate.resolved_model != "" && candidate.resolved_model == model && candidate.state == "active" {model_ok = true; resolved_model = candidate.model_id; break}}
 	if !model_ok do return {}, domain.domain_error(.Unprocessable_Entity, "model is unknown or deprecated for provider")
 	// Single source of truth with the provider list/profile views (profile enabled AND bridge setting, default-on when present).
 	view_service := provider_service.Provider_Service {

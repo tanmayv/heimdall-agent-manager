@@ -367,6 +367,8 @@ bridge_hub_runtime_worker :: proc() {
     defer bridge_wake_retry_stop(retry_worker)
 	notice_worker := bridge_task_notice_start()
 	defer bridge_task_notice_stop(notice_worker)
+	hint_workers := bridge_hint_start()
+	defer bridge_hint_stop(hint_workers)
 	// Only log each distinct failure the FIRST time (and periodically) so a down
 	// proxy/tunnel doesn't spam the log on every reconnect, but the operator still sees
 	// exactly which step is failing.
@@ -653,8 +655,14 @@ bridge_hub_set_heartbeat_interval :: proc(seconds: int) {
 // bridge_hub_apply_ready_settings applies the session-tuning members of bridge_ready.
 // Every one is optional: an older hub omits them and the bridge keeps the default.
 bridge_hub_apply_ready_settings :: proc(text: string) {
-	// Absent -> keep the default (on).
-	bridge_heartbeat_stats_set_enabled(extract_json_bool(text, "heartbeat_stats", true))
+	// Older Hubs' heartbeat_stats=true also meant inherited default-on.
+	// Only the new capability makes this field an unambiguous opt-in.
+	telemetry_window := extract_json_bool(text, contracts.BRIDGE_TELEMETRY_FRAME, false)
+	sync.atomic_store(&bridge_hub_telemetry_window_v1, telemetry_window)
+	was_enabled := bridge_heartbeat_stats_enabled()
+	enabled := telemetry_window && extract_json_bool(text, "heartbeat_stats", false)
+	bridge_heartbeat_stats_set_enabled(enabled)
+	if was_enabled && !enabled do _ = bridge_telemetry_stop()
 	// Absent -> the 45s default.
 	bridge_hub_set_heartbeat_interval(extract_json_int(text, "heartbeat_interval_seconds", 0))
 	// Absent on older hubs, which neither bound the session by its credential nor
@@ -697,6 +705,7 @@ bridge_hub_diagnostics_frame_v1: bool
 BRIDGE_DIAGNOSTICS_SENDER_AVAILABLE :: true
 
 bridge_hub_reset_heartbeat_negotiation :: proc() {
+	sync.atomic_store(&bridge_hub_telemetry_window_v1, false)
 	sync.atomic_store(&bridge_hub_heartbeat_metadata_omission, false)
 	sync.atomic_store(&bridge_hub_diagnostics_frame_v1, false)
 	sync.atomic_store(&bridge_hub_features_update_supported, false)
@@ -718,7 +727,7 @@ Bridge_Heartbeat_Shape :: struct {
 bridge_hub_heartbeat_shape :: proc() -> Bridge_Heartbeat_Shape {
 	return Bridge_Heartbeat_Shape{
 		omit_metadata    = sync.atomic_load(&bridge_hub_heartbeat_metadata_omission),
-		omit_diagnostics = bridge_diagnostics_negotiated(),
+		omit_diagnostics = !bridge_heartbeat_stats_enabled() || bridge_diagnostics_negotiated(),
 	}
 }
 
@@ -911,6 +920,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 			if !bridge_hub_is_enroll_only_runtime() do bridge_local_status_write(true)
 		}
 		bridge_diagnostics_tick(conn, &diagnostics_cadence, now, sync.atomic_load(&bridge_hub_heartbeat_interval_ns))
+		bridge_telemetry_tick(conn, now)
 		// REQ-ACP-1: re-probe piped-spawn support off-thread when the daemon changed or
 		// a retry is due; bridge_acp_features_drain (above) re-advertises a change.
 		bridge_acp_runtime_probe_tick(now)
@@ -1261,14 +1271,9 @@ bridge_hub_cmd_set_telemetry :: proc(conn: ^ws.Connection, text: string) {
 		enabled_str := extract_json_string(text, "enabled", "")
 		defer delete(enabled_str)
 		enabled := enabled_str == "true" || bridge_local_extract_json_bool(text, "enabled", false)
-		// Two switches ride this command. `enabled` is the local Telegraf
-		// exporter (true only for telemetry_enabled=enabled). `heartbeat_stats`
-		// governs the heartbeat resource stats AND bridge_log shipping and is
-		// true unless the owner chose "disabled" — the same rule as
-		// bridge_ready.heartbeat_stats, so "inherit" means stats ON / Telegraf
-		// OFF at PATCH time exactly as it does at hello time. An old hub sends
-		// only `enabled`; then it is the switch for both (legacy semantics).
-		bridge_heartbeat_stats_set_enabled(extract_json_bool(text, "heartbeat_stats", enabled))
+		// On older Hubs only enabled=true denotes an explicit opt-in. Never
+		// grant permission based on their inherited heartbeat_stats flag.
+		bridge_heartbeat_stats_set_enabled(enabled)
 		if enabled {
 			if !bridge_telemetry_status() {
 				_ = bridge_telemetry_start()
@@ -1491,6 +1496,20 @@ bridge_hub_cmd_notify_agent_message :: proc(conn: ^ws.Connection, text: string) 
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
+		// ACP schedules after queuing the original input. A PTY edge carries
+		// the durable creation time, never the re-admission time.
+		if bridge_config.recall_message_context_enabled && ok && !bridge_runtime_is_acp(instance_id) {
+			direction := extract_json_string(text, "direction", "")
+			defer delete(direction)
+			if direction == "user_to_agent" {
+				conversation := extract_json_string(text, "conversation_id", "")
+				defer delete(conversation)
+				created_at := extract_json_string(text, "created_at", "")
+				defer delete(created_at)
+				bridge_hint_enqueue(instance_id, conversation, message_id, created_at)
+			}
+		}
+
 }
 
 bridge_hub_cmd_notify_task_nudge :: proc(conn: ^ws.Connection, text: string) {
@@ -3219,7 +3238,22 @@ bridge_runtime_stop_idle_bot_unlocked :: proc(instance_id: string, force: bool =
 	return bridge_runtime_stop_agent_process(instance_id, force, bot_idle = true)
 }
 
+// The daemon operations a stop uses, replaceable in tests.
+Bridge_Stop_Ops :: struct {
+	roster: proc(socket: string) -> Pty_Host_Reply,
+	close: proc(socket, id: string) -> bool,
+	force: Bridge_Force_Reset_Ops,
+}
+
+bridge_stop_ops_default :: proc() -> Bridge_Stop_Ops {
+	return {roster = bridge_pty_liveness_roster_at, close = bridge_pty_host_close, force = BRIDGE_FORCE_RESET_OPS}
+}
+
 bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_idle := false) -> bool {
+	return bridge_runtime_stop_agent_process_with(instance_id, force, bot_idle, bridge_stop_ops_default())
+}
+
+bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool, bot_idle: bool, ops: Bridge_Stop_Ops) -> bool {
 	if strings.trim_space(instance_id) == "" do return false
 	// Record the operator's intent to stop, so a late/duplicate wrapper signal that
 	// races the ~1s self-reap window cannot resurrect the instance back to
@@ -3227,6 +3261,14 @@ bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_
 	bridge_runtime_mark_stop_intent(instance_id)
 	bridge_runtime_set_status(instance_id, "stopping", "idle")
 	bridge_runtime_stop(instance_id)
+	// Force always recovers the instance: kill whatever can be found, then
+	// clear every local marker and end stopped (see agent_force_reset.odin).
+	if force {
+		result := bridge_agent_force_reset_process(instance_id, ops.force)
+		if result.warning != "" do fmt.println("bridge force stop: instance", instance_id, "cleared with warning:", result.warning)
+		bridge_agent_force_clear(instance_id, bot_idle)
+		return true
+	}
 	// Wrapper-free: the bridge closes the instance on the ham-pty-host daemon
 	// directly (SIGTERM->SIGKILL + unregister). Token invalidation below is still
 	// done for defense-in-depth.
@@ -3234,18 +3276,16 @@ bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_
 	// take the new daemon's empty roster as a receipt for the old process.
 	socket := bridge_pty_liveness_socket()
 	defer delete(socket)
-	reply := bridge_pty_liveness_roster_at(socket)
-	if reply.kind != .Agent_List do return false
-	registered, alive := false, false
-	for agent in reply.agents do if agent.instance_id == instance_id { registered = true; alive = agent.alive; break }
+	reply := ops.roster(socket)
+	if reply.kind != .Agent_List { pty_host_reply_delete(reply); return false }
+	registered := false
+	for agent in reply.agents do if agent.instance_id == instance_id { registered = true; break }
 	pty_host_reply_delete(reply)
-	if force && registered && alive {
-		client := Pty_Host_Client{socket = socket}
-		// An instance that exited between the list and the SIGKILL is already stopped.
-		if result, _ := bridge_pty_host_signal_detailed(&client, instance_id, 9); result == .Refused do return false
-	}
-	if registered && !bridge_pty_host_close(socket, instance_id) do return false
-	if !registered && !bridge_agent_roster_loss_confirmed(instance_id, bridge_agent_instance_run_count(instance_id), reap = true) do return false
+	if registered && !ops.close(socket, instance_id) do return false
+	// Not on the daemon: a recorded process must be gone (reaped if needed). With
+	// no recorded identity (the launch failed before spawn, or an earlier build
+	// launched it), no live process carrying the instance id means nothing runs.
+	if !registered && !bridge_agent_launch_absent_confirmed(instance_id, bridge_agent_instance_run_count(instance_id), reap = true) do return false
 
 	// Invalidate every local token for this instance (persisted to disk).
 	invalidated := bridge_agent_token_invalidate_instance(instance_id, bot_idle)
@@ -4113,17 +4153,14 @@ bridge_hub_heartbeat_json :: proc() -> string {
 bridge_hub_heartbeat_json_shaped :: proc(shape: Bridge_Heartbeat_Shape, roster: []Pty_Host_Agent_Info = nil) -> string {
 	frame: Bridge_Heartbeat_Frame
 	if !shape.omit_metadata do frame.features = bridge_runtime_features_json()
-	// Diagnostics are collected only when sent, and BEFORE bridge_runtime_mutex is
-	// taken: stats fork `ps` and read /proc, none of which belongs inside that lock.
+	// Resource samples never ride the heartbeat or run on the socket loop.
 	if !shape.omit_diagnostics {
-		frame.stats = bridge_heartbeat_stats_json()
 		frame.command_dispatch = bridge_command_dispatch_metrics_json()
 		frame.dependency_breakers = bridge_dependency_breaker_metrics_json()
 		frame.operation_recovery = bridge_recovery_status_json()
 		frame.http_retries = bridge_http_retry_metrics_json()
 	}
 	defer if !shape.omit_diagnostics {
-		delete(frame.stats)
 		delete(frame.command_dispatch)
 		delete(frame.dependency_breakers)
 		delete(frame.operation_recovery)
@@ -4186,7 +4223,6 @@ Bridge_Heartbeat_Frame :: struct {
 	dependency_breakers: string,
 	http_retries:        string,
 	operation_recovery:  string,
-	stats:               string, // "" when resource stats are off: member omitted
 	instances:           []Bridge_Heartbeat_Instance,
 	adopted_active_ids:  []string, // positive liveness only, no readiness/sequence inferred
 }
@@ -4196,7 +4232,7 @@ Bridge_Heartbeat_Frame :: struct {
 // to hello's negotiated version), vault_status, the task_chain_search tuple,
 // active_instance_ids and instances, both arrays even when empty. shape.omit_metadata
 // drops only capabilities/features; shape.omit_diagnostics drops only
-// command_dispatch, dependency_breakers, http_retries, operation_recovery and stats.
+// command_dispatch, dependency_breakers, http_retries and operation_recovery.
 //
 // active_instance_ids lists the instances with an active runtime status; instances[]
 // holds compatibility observations at connection setup only. An empty list is
@@ -4224,10 +4260,6 @@ bridge_heartbeat_frame_json :: proc(frame: Bridge_Heartbeat_Frame, shape: Bridge
 		strings.write_string(&b, frame.http_retries)
 		strings.write_string(&b, `,"operation_recovery":`)
 		strings.write_string(&b, frame.operation_recovery)
-		if frame.stats != "" {
-			strings.write_string(&b, `,"stats":`)
-			strings.write_string(&b, frame.stats)
-		}
 	}
 	strings.write_string(&b, `,"active_instance_ids":[`)
 	first_active := true

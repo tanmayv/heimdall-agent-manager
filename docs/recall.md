@@ -95,18 +95,27 @@ without sending the query, and falls back to global topics if routing
 metadata is unavailable. Chat citations are limited to the agent's own
 conversation. Topic usage ordering resets with the vault index.
 
-New user messages can also include **Context you may need**, with up to
-three cited topic sections or earlier conversation messages. PTY inbox reads
-expose a local `context_you_may_need` field without replacing the sealed
-body. ACP appends the block to the queued input. Both query the opened user
-body, not transport framing, and deduplicate citations per conversation.
-The Bridge does not fetch or run a model on this delivery path. Lock
-admission and querying share a 40 ms budget across the inbox batch. If the
-vault, scope, index or deadline is unavailable, the original input still
-arrives unchanged. The Hub feed transmits only sealed content, and older
-Bridges continue receiving the original feed kinds. Set
-`recall_message_context_enabled = false` under `[bridge]` to disable the
-attachment without disabling explicit recall or topic delivery.
+New user messages can get a separate **Context you may need** follow-up,
+with up to three cited topic sections or earlier messages in that
+conversation. The Bridge delivers the original message unchanged. A
+bounded Bridge-local queue processes complete user inputs in the background,
+with at most one active query per agent. It skips requests older than 30
+seconds from the original Hub timestamp, messages with no verified timestamp,
+and messages the agent has already answered. Older Hubs without the timestamp
+still deliver PTY messages normally. They do not trigger PTY hints.
+The one-second recall
+budget covers lexical lookup and opportunistic use of an already warm local
+embedding worker. No model starts as a result of a hint. A contended,
+unavailable or low-confidence lookup can produce no follow-up. Structured
+quote metadata stays with the original chat message and does not seed a hint.
+
+The Bridge reserves citations while a hint is pending and remembers them
+only at dispatch. It releases the reservation for a dropped hint and clears
+this history and pending hints on vault lock. Notice queues carry only sealed hint text.
+The optional recall debug output records a request number, queue and query
+time, candidate count and numeric outcome. Set
+`recall_message_context_enabled = false` under `[bridge]` to disable
+follow-ups without disabling explicit recall or topic delivery.
 
 The separation between a pinned profile and a compact discovery index was
 adapted from Synap Core's profile overview and compaction design
@@ -116,10 +125,14 @@ locally instead of generating or maintaining profile versions.
 
 ## Recall in task prompts
 
-On a Bridge with a ready recall index, task delivery can add up to five cited
+On a Bridge with a ready recall index, task delivery can add up to three cited
 items to `TASK.md` under **Relevant prior work**. The selector uses the current
 title and goal, searches local lexical evidence, and excludes the current
-chain and task from the prior-work section. Topic sections respect global,
+chain and task from the prior-work section. Both hints and prior work require
+matching evidence above the delivery relevance bar and a valid typed citation.
+Prior work also has to match the task title's subject, so procedural details
+in a long goal do not qualify a task about a different feature.
+Topic sections respect global,
 project and role scope when known from the current bootstrap. Without
 trusted scoped metadata, only global, unfiltered topics qualify. The
 selector also keeps the most relevant chain

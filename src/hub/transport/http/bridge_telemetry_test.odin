@@ -120,6 +120,7 @@ setup_telemetry_test_fixture :: proc(t: ^testing.T, tag: string) -> ^telemetry_h
 
 	f.bh = Bridge_Handlers{
 		auth = &f.auth_svc,
+		telemetry = sqlite.telemetry_create_store(&f.conn),
 		bridges = &f.br_svc,
 		agents = &f.ag_svc,
 		bridge_runtime_registry = &f.registry,
@@ -149,6 +150,83 @@ setup_telemetry_test_fixture :: proc(t: ^testing.T, tag: string) -> ^telemetry_h
 	f.bridge_token = strings.clone(enrolled.bridge_token)
 
 	return f
+}
+
+@(test)
+test_telemetry_window_decode_and_hub_gate :: proc(t: ^testing.T) {
+	f := setup_telemetry_test_fixture(t, "telemetry_window")
+	defer teardown_telemetry_test_fixture(f)
+	start := contracts.telemetry_window_start(time.to_unix_nanoseconds(time.now()) / 1_000_000)
+	completed_at := start + contracts.BRIDGE_TELEMETRY_WINDOW_MS
+	text := fmt.tprintf(`{{"type":"bridge_telemetry_v1","window_start_ms":%d,"rows":[{{"metric":"recall.query_count","count":2,"sum":2,"min":1,"max":1}}]}}`, start)
+	_, decoded := bridge_telemetry_decode(text, completed_at)
+	testing.expect(t, decoded, text)
+	// A bridge clock slightly ahead of the Hub's (review scenario: 200 ms ahead,
+	// 30 ms network) still delivers its window.
+	_, skewed := bridge_telemetry_decode(text, completed_at - 170)
+	testing.expect(t, skewed, "batch slightly before the Hub's boundary is accepted")
+	_, skew_edge := bridge_telemetry_decode(text, completed_at - contracts.BRIDGE_TELEMETRY_EARLY_SKEW_MS)
+	testing.expect(t, skew_edge, "batch at the early-skew bound is accepted")
+	_, early := bridge_telemetry_decode(text, completed_at - contracts.BRIDGE_TELEMETRY_EARLY_SKEW_MS - 1)
+	_, expired := bridge_telemetry_decode(text, completed_at + contracts.BRIDGE_TELEMETRY_GRACE_MS + 1)
+	padding := strings.repeat(" ", contracts.BRIDGE_TELEMETRY_MAX_BYTES, context.temp_allocator)
+	_, too_long := bridge_telemetry_decode(strings.concatenate({text, padding}, context.temp_allocator), completed_at)
+	_, unknown := bridge_telemetry_decode(fmt.tprintf(`{{"type":"bridge_telemetry_v1","window_start_ms":%d,"rows":[{{"metric":"activity.tasks_completed","count":1,"sum":1,"min":1,"max":1}}]}}`, start), completed_at)
+	testing.expect(t, !early && !expired && !too_long && !unknown)
+	conn: project_service.Bridge_Runtime_Connection
+	testing.expect(t, !bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at), "off connection drops the batch before parsing")
+	// A stale in-memory flag must not override the durable gate.
+	conn.telemetry_enabled = true
+	testing.expect(t, bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at))
+	store := f.bh.telemetry
+	before, before_ok := store.recall(store.ctx, f.owner_user_id, f.bridge_id, start)
+	testing.expect(t, before_ok && len(before) == 0)
+	testing.expect(t, store.set_default(store.ctx, f.owner_user_id, true))
+	testing.expect(t, bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at))
+	after, after_ok := store.recall(store.ctx, f.owner_user_id, f.bridge_id, start)
+	testing.expect(t, after_ok && len(after) == 1)
+}
+
+@(test)
+test_telemetry_widget_endpoint_shapes_and_confirmed_account_default :: proc(t: ^testing.T) {
+	f := setup_telemetry_test_fixture(t, "telemetry_widget")
+	defer teardown_telemetry_test_fixture(f)
+	req := Request{method = "GET", headers = f.user_headers, remote_addr = "127.0.0.1:4444"}
+	resp := bridge_telemetry_default_handler(&f.bh, req)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"enabled":false`))
+	req.query = "days=2"
+	resp = telemetry_activity_widget_handler(&f.bh, req)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"metric":"tasks_completed"`) && strings.contains(resp.body, `"summary"`), resp.body)
+	resp = telemetry_uptime_widget_handler(&f.bh, req)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"window_days":2`) && strings.contains(resp.body, `"fleet"`), resp.body)
+	resp = telemetry_recall_widget_handler(&f.bh, req)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"telemetry_enabled":false`) && strings.contains(resp.body, `"window_ms":1800000`), resp.body)
+	req.method, req.body = "PUT", `{"enabled":true}`
+	resp = bridge_telemetry_default_handler(&f.bh, req)
+	testing.expect_value(t, resp.status, 200)
+	req.body = `{"enabled":false}`
+	resp = bridge_telemetry_default_handler(&f.bh, req)
+	testing.expect(t, resp.status >= 400)
+	req.body = `{"enabled":false,"confirm_delete":true}`
+	resp = bridge_telemetry_default_handler(&f.bh, req)
+	testing.expect_value(t, resp.status, 200)
+}
+
+@(test)
+test_telemetry_uptime_preserves_unobserved_time :: proc(t: ^testing.T) {
+	start := TELEMETRY_DAY_MS * 20000
+	hour := TELEMETRY_DAY_MS / 24
+	day: [2]Telemetry_Uptime_Day
+	transitions := []iface.Telemetry_Uptime_Transition{
+		{start + hour, true}, {start + 3 * hour, false}, {start + 4 * hour, true},
+	}
+	known, down, connected_at, incidents := telemetry_uptime_days(transitions, start, start + TELEMETRY_DAY_MS + hour, day[:])
+	testing.expect_value(t, known, 24 * hour)
+	testing.expect_value(t, down, hour)
+	testing.expect_value(t, incidents, 1)
+	testing.expect_value(t, connected_at, start + 4 * hour)
+	testing.expect_value(t, day[0].state, "partial")
+	testing.expect_value(t, day[1].state, "up")
 }
 
 @(private = "file")

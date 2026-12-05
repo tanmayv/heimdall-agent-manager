@@ -214,7 +214,8 @@ function handleTaskEvent(dispatch: any, payload: any) {
   // list and only the changed detail if subscribed. Never open a task from WS.
   queueInvalidation(dispatch, [
     { type: 'ChainList', id: 'ALL' },
-    ...(chainId ? [{ type: 'ChainTasks' as const, id: chainId }] : []),
+    ...(chainId ? [{ type: 'ChainTasks' as const, id: chainId }, { type: 'Delivery' as const, id: `chain:${chainId}` }] : []),
+    ...(taskId ? [{ type: 'Delivery' as const, id: `task:${taskId}` }] : []),
     ...(taskId ? [{ type: 'Task' as const, id: taskId }, { type: 'TaskLog' as const, id: taskId }] : []),
   ]);
 
@@ -964,8 +965,9 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
         { type: 'Chain', id: 'GROUPED_LIST' },
       ];
       // Dependents can change readiness without appearing in this event.
-      if (chainId) tags.push({ type: 'ChainTasks', id: chainId }, { type: 'WorkflowRuns', id: chainId });
+      if (chainId) tags.push({ type: 'ChainTasks', id: chainId }, { type: 'WorkflowRuns', id: chainId }, { type: 'Delivery', id: `chain:${chainId}` });
       if (taskId) {
+        tags.push({ type: 'Delivery', id: `task:${taskId}` });
         tags.push({ type: 'Task', id: taskId });
         tags.push({ type: 'TaskLog', id: taskId });
         tags.push({ type: 'TaskComments', id: taskId });
@@ -987,6 +989,7 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
       const tags: any[] = [{ type: 'ChainList', id: 'ALL' }];
       if (chainId) {
         tags.push({ type: 'Chain', id: chainId }, { type: 'ChainTasks', id: chainId });
+        tags.push({ type: 'Delivery', id: `chain:${chainId}` }, { type: 'Delivery', id: `chain-tasks:${chainId}` });
         // Work-edge events name only the chain. Refetch its open ticket
         // details without fetching any unopened ticket or unrelated chain.
         if (edgeChanged) tags.push({ type: 'ChainTaskDetail', id: chainId });
@@ -1119,6 +1122,7 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
         { type: 'Bridges', id: 'LIST' },
         { type: 'Bridges', id: resourceId },
       ];
+      if (change === 'status_changed') tags.push({ type: 'Delivery', id: `bridge:${resourceId}` });
       // Provider discovery/enable announce provider_status_changed/capabilities_changed;
       // a bridge coming online may also have rediscovered them. Only mounted
       // provider-status entries for THIS bridge refetch.

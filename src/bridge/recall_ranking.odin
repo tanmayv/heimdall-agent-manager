@@ -27,7 +27,7 @@ Recall_Closeness :: struct {
 Recall_Ranked_Hit :: struct {
 	hit: Task_Chain_Search_Hit,
 	exact, lexical, semantic: int,
-	lexical_score: f64,
+	lexical_score, semantic_score: f64,
 }
 
 recall_bind_vector :: proc(stmt: Task_Chain_Search_Stmt, col: int, vector: []f32) -> bool {
@@ -136,7 +136,7 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 			case 1:
 				rows[at].row.lexical = i+1
 				rows[at].row.lexical_score = hit.score
-			case 2: rows[at].row.semantic = i+1
+			case 2: rows[at].row.semantic, rows[at].row.semantic_score = i+1, hit.score
 			}
 		}
 	}
@@ -148,7 +148,7 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
 	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness,
 	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil, timing: ^Recall_Timing = nil,
-	delivery: ^Recall_Delivery_Trace = nil) -> ([]Task_Chain_Search_Hit, bool) {
+	delivery: ^Recall_Delivery_Trace = nil, focus := "") -> ([]Task_Chain_Search_Hit, bool) {
 	arm_filter := filter
 	arm_filter.offset = 0
 	depth := RECALL_ARM_DEPTH
@@ -187,6 +187,7 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 		// For a multi-clue brief, weak incidental terms should not fill the
 		// block just because results with stronger evidence already ranked.
 		for hit in lexical {
+			if !recall_delivery_valid_hit(hit) do continue
 			source := recall_delivery_source(hit.kind)
 			bm25_peaks[source] = max(bm25_peaks[source], hit.score)
 		}
@@ -208,13 +209,23 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 		// Select before paging so prior hints don't consume the small message-time
 		// window. Rank tiers can precede score, so a low score does not end the scan.
 		n := 0
+		query_terms, focus_terms: map[string]bool
+		terms, focused := 0, 0
+		if delivery != nil && !citation {
+			query_terms = recall_delivery_terms(query)
+			for _, useful in query_terms do if useful do terms += 1
+			if focus != "" {
+				focus_terms = recall_delivery_focus_terms(focus)
+				for _, useful in focus_terms do if useful do focused += 1
+			}
+		}
+		min_terms := clamp(terms, 2, 3)
 		for r in ranked {
 			if r.score <= min_score {
 				if delivery != nil do delivery.score += 1
 				continue
 			}
-			if delivery != nil && r.row.exact == 0 &&
-			   r.row.lexical_score < max(RECALL_DELIVERY_MIN_BM25, bm25_peaks[recall_delivery_source(r.row.hit.kind)] * RECALL_DELIVERY_RELATIVE_BM25) {
+			if delivery != nil && !recall_delivery_evidence(r.row, query_terms, focus_terms, min_terms, min(2,focused), bm25_peaks[recall_delivery_source(r.row.hit.kind)], citation) {
 				if delivery != nil do delivery.score += 1
 				continue
 			}

@@ -245,7 +245,7 @@ blog_fake_ws :: proc() -> (conn: ws.Connection, read_fd: posix.FD, ok: bool) {
 	return ws.Connection{connected = true, socket = net.TCP_Socket(fds[1])}, fds[0], true
 }
 
-// Drain: gated by the telemetry switch (buffering continues while off), sends
+// Drain: gated by the telemetry switch (nothing buffered while off), sends
 // exactly one frame per call on the live connection, and nothing is lost on a
 // dead socket (the batch goes back to the ring for the next ready connection).
 @(test)
@@ -265,10 +265,12 @@ test_blog_drain_respects_opt_out_and_sends_frame :: proc(t: ^testing.T) {
 	bridge_heartbeat_stats_set_enabled(false)
 	blog_emit(.Error, .provider_missing, {blog_sym(.provider, .kiro)}, now_ms = 1700000000000)
 	testing.expect(t, !bridge_log_drain_outgoing_at(&conn, now), "opt-out: nothing is shipped")
-	testing.expect(t, blog_pending_count(&blog_ring) >= 1, "opt-out: the ring still buffers")
+	testing.expect_value(t, blog_pending_count(&blog_ring), 0)
 	testing.expect(t, conn.connected, "opt-out: connection untouched")
 
 	bridge_heartbeat_stats_set_enabled(true)
+	testing.expect(t, !bridge_log_drain_outgoing_at(&conn, now), "enabling cannot flush opted-out records")
+	blog_emit(.Error, .provider_missing, {blog_sym(.provider, .kiro)}, now_ms = 1700000000000)
 	testing.expect(t, bridge_log_drain_outgoing_at(&conn, now), "enabled: one frame goes out")
 	buf: [8192]byte
 	n := posix.read(read_fd, &buf[0], len(buf))
@@ -310,7 +312,7 @@ test_blog_set_telemetry_two_flags_govern_shipping :: proc(t: ^testing.T) {
 	defer bridge_heartbeat_stats_set_enabled(prev)
 
 	bridge_hub_handle_command(nil, `{"type":"set_telemetry","command_id":"","enabled":false,"heartbeat_stats":true}`)
-	testing.expect(t, bridge_heartbeat_stats_enabled(), "inherit: stats/log shipping stay ON while Telegraf is off")
+	testing.expect(t, !bridge_heartbeat_stats_enabled(), "a legacy inherited on flag is not an explicit opt-in")
 	testing.expect(t, !bridge_telemetry_status(), "inherit: Telegraf off")
 
 	bridge_hub_handle_command(nil, `{"type":"set_telemetry","command_id":"","enabled":false,"heartbeat_stats":false}`)

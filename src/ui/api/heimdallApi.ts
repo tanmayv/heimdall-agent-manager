@@ -5,6 +5,7 @@ export const HEIMDALL_TAG_TYPES = [
   'Bot',
   'TaskLog',
   'Task',
+  'Delivery',
   'TaskComments',
   'ChainTasks',
   'ChainTaskDetail',
