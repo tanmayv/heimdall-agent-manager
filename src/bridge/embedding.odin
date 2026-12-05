@@ -39,9 +39,11 @@ bridge_embedding_vault_gate: Bridge_Embedding_Vault_Gate
 
 // Starts a lock boundary. The vault lifecycle caller holds gate.mu through
 // key purge and then releases it, so stale admissions can never enter.
-bridge_embedding_begin_vault_lock :: proc(gate: ^Bridge_Embedding_Vault_Gate) {
+bridge_embedding_begin_vault_lock :: proc(gate: ^Bridge_Embedding_Vault_Gate, worker: ^Bridge_Embedding_Query_Worker = nil) {
 	sync.mutex_lock(&gate.mu)
 	gate.generation += 1
+	// The warm query worker handles plaintext; it ends with the key.
+	bridge_embedding_query_stop(worker if worker != nil else &bridge_embedding_query_worker)
 }
 
 bridge_embedding_admit :: proc(gate: ^Bridge_Embedding_Vault_Gate, epoch: proc() -> u32 = bridge_current_vault_epoch) -> Bridge_Embedding_Admission {
@@ -204,6 +206,7 @@ bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string
 	if cfg != bridge_embedding_config(dir) do return "", false
 	inferred, retry := bridge_embedding_infer_admitted(
 		&bridge_embedding_vault_gate, admission, bridge_embedding_backend_path(dir), weights, text, out, m,
+		infer = bridge_embedding_run_query,
 	)
 	if !inferred {
 		if !retry do bridge_embedding_runtime = {failed = m, retry_at = time.time_add(time.now(), time.Minute)}
@@ -253,7 +256,9 @@ bridge_embedding_write_config :: proc(dir, cache_dir: string, input: contracts.B
 	defer sync.mutex_unlock(&gate.mu)
 	_, previous, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
 	if (selected.sha256 == "" || selected.sha256 != previous.sha256) && !purge_cache(cache_dir) do return false
-	return bridge_retry_atomic_write(bridge_app_join(dir, "/settings.json"), data)
+	if !bridge_retry_atomic_write(bridge_app_join(dir, "/settings.json"), data) do return false
+	if selected.sha256 != previous.sha256 do bridge_embedding_query_stop(&bridge_embedding_query_worker)
+	return true
 }
 
 bridge_embedding_handle_config :: proc(conn: ^ws.Connection, text: string) {

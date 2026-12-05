@@ -1,7 +1,10 @@
 // Bridge-local llama.cpp worker. Only public model metadata is in argv.
-// Text and vectors pass through anonymous pipes. A bounded batch shares the
+// Text and vectors pass through anonymous local IPC. A bounded batch shares the
 // verified model and context, then the process exits before vault lock proceeds.
+// --serve-v1 keeps the verified model loaded for query embeddings until the
+// idle deadline expires, the Bridge closes its channel, or the process is killed.
 #include "llama.h"
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <cerrno>
 #include <cstring>
@@ -67,14 +71,23 @@ static int32_t normalize(const float *pooled, float *out, int32_t dims) {
     return 1;
 }
 
+// Own and wipe the buffers under this worker's control on every exit path.
+struct Wipe {
+    void *data;
+    size_t bytes;
+    ~Wipe() { if (bytes) explicit_bzero(data, bytes); }
+};
+
 static std::vector<llama_token> tokenize(llama_model *model, const char *text, size_t size) {
     if (std::string_view(text, size).find("vault:") != std::string_view::npos) return {};
     const auto *vocab = llama_model_get_vocab(model);
     const auto count = llama_tokenize(vocab, text, size, nullptr, 0, true, false);
     if (count >= 0 || count < -512) return {};
     std::vector<llama_token> tokens(-count);
-    if (llama_tokenize(vocab, text, size, tokens.data(), tokens.size(), true, false) != -count)
+    if (llama_tokenize(vocab, text, size, tokens.data(), tokens.size(), true, false) != -count) {
+        explicit_bzero(tokens.data(), tokens.size() * sizeof(llama_token));
         return {};
+    }
     return tokens;
 }
 
@@ -82,6 +95,7 @@ static int32_t infer(llama_model *model, llama_context *ctx, const char *text,
                      int32_t size, float *out, int32_t dims) {
     auto tokens = tokenize(model, text, size);
     if (tokens.empty()) return -1;
+    const Wipe wipe_tokens{tokens.data(), tokens.size() * sizeof(llama_token)};
     if (llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size())) != 0) return 0;
     return normalize(llama_get_embeddings_seq(ctx, 0), out, dims);
 }
@@ -190,11 +204,75 @@ static bool snapshot_weights(const char *path, int target, long size,
         fcntl(target, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0;
 }
 
+using QueryClock = std::chrono::steady_clock;
+#ifndef HAM_EMBEDDING_QUERY_IDLE_MS
+#define HAM_EMBEDDING_QUERY_IDLE_MS 300000
+#endif
+static constexpr auto query_idle = std::chrono::milliseconds(HAM_EMBEDDING_QUERY_IDLE_MS);
+
+static bool read_exact(void *buffer, size_t size, QueryClock::time_point deadline) {
+    auto *p = static_cast<unsigned char *>(buffer);
+    for (size_t got = 0; got < size;) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - QueryClock::now());
+        if (left.count() <= 0) return false;
+        struct pollfd input{STDIN_FILENO, POLLIN, 0};
+        const int ready = poll(&input, 1, static_cast<int>(left.count()));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0 || !(input.revents & POLLIN)) return false;
+        const auto n = read(STDIN_FILENO, p + got, size - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool write_exact(const void *buffer, size_t size) {
+    const auto *p = static_cast<const unsigned char *>(buffer);
+    for (size_t sent = 0; sent < size;) {
+        const auto n = write(STDOUT_FILENO, p + sent, size - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// Little-endian uint16 length then raw text per query; length 0 or EOF ends
+// the session. Each reply is one status byte (1=embedded, 0=not embeddable)
+// and dims native float32s. Retain the model only, never a live query context.
+static int serve(llama_model *model, int32_t dims) {
+    for (;;) {
+        // The parent may be parked with the channel open. Neither that nor
+        // a partial frame can keep the resident worker waiting indefinitely.
+        const auto deadline = QueryClock::now() + query_idle;
+        unsigned char header[2];
+        if (!read_exact(header, sizeof(header), deadline)) return 0;
+        const size_t length = size_t(header[0]) | (size_t(header[1]) << 8);
+        if (length == 0) return 0;
+        char text[4096];
+        float out[1024]{};
+        const Wipe wipe_out{out, sizeof(out)};
+        int result;
+        {
+            const Wipe wipe_text{text, sizeof(text)};
+            if (length > sizeof(text) || !read_exact(text, length, deadline)) return 1;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(context_open(model, false), llama_free);
+            if (!ctx) return 1;
+            result = infer(model, ctx.get(), text, static_cast<int32_t>(length), out, dims);
+        }
+        if (result == 0) return 1;
+        const unsigned char status = result == 1 ? 1 : 0;
+        if (!write_exact(&status, sizeof(status)) || !write_exact(out, dims * sizeof(float))) return 1;
+    }
+}
+
 int main(int argc, char **argv) try {
     // Prevent a crash in the worker from dumping a plaintext prompt or vector.
     const struct rlimit no_core = {0, 0};
     const bool batch = argc == 6 && std::strcmp(argv[5], "--batch-v1") == 0;
-    if ((argc != 5 && !batch) || setrlimit(RLIMIT_CORE, &no_core) != 0 ||
+    const bool serving = argc == 6 && std::strcmp(argv[5], "--serve-v1") == 0;
+    if ((argc != 5 && !batch && !serving) || setrlimit(RLIMIT_CORE, &no_core) != 0 ||
         prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return 1;
     char *end = nullptr;
     const long dims = std::strtol(argv[2], &end, 10);
@@ -211,6 +289,7 @@ int main(int argc, char **argv) try {
     std::unique_ptr<void, decltype(&model_close)> model(model_open(verified, dims), model_close);
     if (!model) return 1;
 
+    if (serving) return serve(static_cast<llama_model *>(model.get()), dims);
     char input[4097];
     const size_t size = std::fread(input, 1, sizeof(input), stdin);
     if (std::ferror(stdin) || size == 0 || size == sizeof(input)) return 1;
