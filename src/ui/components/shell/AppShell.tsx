@@ -227,6 +227,7 @@ const NAV_ROUTES: ShellRoute[] = [
   { path: '/projects', label: 'Projects', icon: 'grid', description: 'Projects, their agents, memory and bridge paths', group: 'primary' },
   { path: '/agents', label: 'Agents', icon: 'bot', description: 'Agent identities and sessions', group: 'primary' },
   { path: '/memory', label: 'Memory', icon: 'spark', description: 'Durable facts, habits & skills for your agents', group: 'primary' },
+  { path: '/knowledge', label: 'Knowledge', icon: 'layers', description: 'Current answers and the sources behind them', group: 'primary' },
   { path: '/shells', label: 'Shells', icon: 'terminal', description: 'Every shell session your bridges are running', group: 'primary' },
   { path: '/issues', label: 'Issues', icon: 'alert', description: 'Reported issues across projects, agents, and bridges', group: 'primary' },
 ];
@@ -303,7 +304,7 @@ function routeTitle(path: string): string {
   if (path.startsWith('/issues/')) return 'Issue detail';
   if (path.startsWith('/issues')) return 'Issues';
   if (path === '/projects/new') return 'New project';
-  if (path.startsWith('/projects/') && path.endsWith('/knowledge')) return 'Knowledge';
+  if (path === '/knowledge' || (path.startsWith('/projects/') && path.endsWith('/knowledge'))) return 'Knowledge';
   if (path.startsWith('/projects/') && path.endsWith('/edit')) return 'Edit project';
   if (path.startsWith('/projects/')) return 'Project detail';
   if (path === '/memory/new') return 'New memory';
@@ -1143,7 +1144,7 @@ function RouteOutlet({
   const lspFlagPending = isLspRoute && experimentsQuery.data === undefined && !experimentsQuery.isError;
   const isMappedRoute = useMemo(() => {
     return [
-      '/home', '/new', '/cards', '/conversations', '/conversations/new', '/actions', '/apps', '/projects', '/chains', '/chains/new', '/agents', '/agents/new', '/library', '/memory', '/shells', '/settings', '/issues',
+      '/home', '/new', '/cards', '/conversations', '/conversations/new', '/actions', '/apps', '/projects', '/chains', '/chains/new', '/agents', '/agents/new', '/library', '/memory', '/knowledge', '/shells', '/settings', '/issues',
     ].some((known) => path === known || path.startsWith(`${known}/`)) ||
       path.startsWith('/c/') ||
       path === BOT_CHAT_ROUTE ||
@@ -1204,7 +1205,9 @@ function RouteOutlet({
     ) &&
     !path.endsWith('/new') &&
     !path.endsWith('/edit');
-  const isFullHeightRoute = isDesktopTwoPaneRoute;
+  const isProjectKnowledge = path.startsWith('/projects/') && path.endsWith('/knowledge');
+  const isKnowledge = path === '/knowledge' || isProjectKnowledge;
+  const isFullHeightRoute = isDesktopTwoPaneRoute || isKnowledge;
 
   return (
     <main
@@ -1264,8 +1267,9 @@ function RouteOutlet({
           <ProjectListPage />
         ) : path === '/projects/new' ? (
           <ProjectFormPage />
-        ) : path.startsWith('/projects/') && path.endsWith('/knowledge') ? (
-          <KnowledgePage key={path} projectId={decodeURIComponent(path.slice('/projects/'.length, -'/knowledge'.length))} />
+        ) : isKnowledge ? (
+          <KnowledgePage key={path} projectId={isProjectKnowledge ? decodeSegment(path.slice('/projects/'.length, -'/knowledge'.length)) : undefined}
+            topicId={new URLSearchParams(routeSearch).get('topic') || ''} />
         ) : path.startsWith('/projects/') && path.endsWith('/edit') ? (
           <ProjectFormPage projectId={decodeURIComponent(path.slice('/projects/'.length, -'/edit'.length))} />
         ) : path.startsWith('/projects/') ? (

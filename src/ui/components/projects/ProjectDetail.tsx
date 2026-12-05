@@ -61,6 +61,7 @@ import {
 import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
 import { useListTaskChainsQuery } from '../../api/endpoints/tasks';
 import PaginatedMemoriesSection from '../shared/PaginatedMemoriesSection';
+import ProjectKnowledgeSection from './ProjectKnowledgeSection';
 import { buildRouteHash } from '../../utils/appLocation';
 import {
   VERB_LABEL,
@@ -165,8 +166,6 @@ export function ProjectDetailActions({
 
   return (
     <>
-      <a href={buildRouteHash(`/projects/${encodeURIComponent(record.projectId)}/knowledge`, '')}
-        className="self-center px-2" data-debug-id="project-view-knowledge">Knowledge</a>
       {verbs.includes('edit') ? (
         <span className="hidden md:contents">
           <ActionButton
@@ -628,6 +627,7 @@ export function ProjectDetailBody({
       )}
       {/* Full-width below the layout so the intersection-observer sentinel lives in
           the page's main scroll flow — never a nested scroller. */}
+      <ProjectKnowledgeSection projectId={record.projectId} />
       <PaginatedMemoriesSection projectId={record.projectId} debugPrefix="project-view-memories" />
     </div>
   );

@@ -184,3 +184,43 @@ test('Knowledge hides archived topics by default and restores them with a revisi
     globalThis.fetch = savedFetch;
   }
 });
+
+test('archived topic detail opts into the archive without changing the default read', async () => {
+  const { getKnowledgeTopic } = await import('../src/ui/api/endpoints/knowledgeTopics.ts');
+  installWindowShim();
+  const originalFetch = globalThis.fetch;
+  const readUrls: URL[] = [];
+  const archived = {
+    topic_id: 'ktop_archived', project_id: '', template_id: '', revision: 4, archived: true,
+    header: await encryptVaultText(JSON.stringify(topic.header), key),
+    sealed_key: await encryptVaultText(topic.header.key, key),
+    sections: await Promise.all(topic.sections.map((s) => encryptVaultText(JSON.stringify(s), key))),
+  };
+  try {
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input), 'https://fixture.invalid');
+      readUrls.push(url);
+      return new Response(JSON.stringify({ data: archived }), { headers: { 'Content-Type': 'application/json' } });
+    };
+    const opened = await getKnowledgeTopic(archived.topic_id, key, undefined, true);
+    await getKnowledgeTopic(archived.topic_id, key);
+    assert.equal(opened.archived, true);
+    assert.deepEqual(opened.sections, topic.sections);
+    assert.equal(readUrls[0].searchParams.get('include_archived'), 'true');
+    assert.equal(readUrls[1].searchParams.has('include_archived'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('section editor keeps citations on the right bullet across edits and reordering', async () => {
+  const { formatClaims, parseClaims } = await import('../src/ui/components/projects/knowledgeModel.ts');
+  const first = { text: 'First bullet\n- This line stays inside the bullet.\n\nSecond paragraph.', sources: [{ kind: 'task', id: 'task_a' }] } as const;
+  const second = { text: 'Another bullet', sources: [{ kind: 'file', id: 'runbook.md' }] } as const;
+  const earlier = [{ ...first, sources: [...first.sources] }, { ...second, sources: [...second.sources] }];
+  const text = formatClaims(earlier);
+  assert.deepEqual(parseClaims(text, earlier), earlier);
+  const reordered = formatClaims([...earlier].reverse()).replace('Another bullet', 'Edited bullet');
+  assert.deepEqual(parseClaims(reordered, earlier), [{ ...earlier[1], text: 'Edited bullet' }, earlier[0]]);
+  assert.deepEqual(parseClaims('- Unrelated one\n- Unrelated two', earlier).flatMap(({ sources }) => sources), []);
+});

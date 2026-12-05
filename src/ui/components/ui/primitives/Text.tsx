@@ -44,6 +44,7 @@ export type TextRole =
   | 'display'
   | 'headline'
   | 'heading'
+  | 'reading'
   | 'title'
   | 'body'
   | 'body-sm'
@@ -85,6 +86,7 @@ const ROLE_CLASS: Record<TextRole, string> = {
   // Responsive: 22/36 below md (768px, the app's mobile breakpoint), 32/52 from md.
   headline: 'text-headline-sm md:text-headline',
   heading: 'text-heading',
+  reading: 'text-reading font-[family-name:var(--font-display)]',
   title: 'text-title',
   body: 'text-body',
   'body-sm': 'text-body-sm',
@@ -115,6 +117,7 @@ const DEFAULT_AS: Record<TextRole, TextElement> = {
   display: 'div',
   headline: 'div',
   heading: 'div',
+  reading: 'p',
   title: 'div',
   body: 'p',
   'body-sm': 'p',
