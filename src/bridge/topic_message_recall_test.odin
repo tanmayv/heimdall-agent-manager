@@ -163,7 +163,8 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 	testing.expect_value(t, bridge_message_recall(&state, false, owner, "tungsten", "msg_7", "", audience, deadline), "")
 	testing.expect_value(t, bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "", audience, time.tick_now()), "")
 	sync.rw_mutex_lock(&state.mutex)
-	testing.expect_value(t, bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "", audience, deadline), "")
+	testing.expect_value(t, bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "", audience,
+		time.tick_add(time.tick_now(), RECALL_MESSAGE_BUDGET)), "")
 	sync.rw_mutex_unlock(&state.mutex)
 	task_chain_search_set_vault_locked(&state, true)
 	testing.expect_value(t, bridge_message_recall(&state, true, owner, "tungsten", "msg_7", "", audience, deadline), "")

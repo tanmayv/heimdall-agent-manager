@@ -874,7 +874,7 @@ Bridge_Bootstrap_File :: struct {
 	mode:          int,
 	delivered_memories: [dynamic]string,
 	task_pack_marker: string,
-	topic_bytes: int,
+	topic_bytes: int, // optional, generation-bound recall suffix on MEMORY.md or TASK.md
 	topic_generation: i64,
 }
 
@@ -894,7 +894,9 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 			return nil, Bridge_Bootstrap_Result{ok=false,stage="worktree",detail="could not prepare or register the task worktree"}
 		}
 		prose = bridge_taskv2_pack_prose(d.pack_json)
-		recall = bridge_prompt_recall(d.pack_json, d.project_id, prose, include_memory = true)
+		template := bridge_provider_json_extract_string(manifest_json, "template_id", "")
+		defer delete(template)
+		recall = bridge_prompt_recall(d.pack_json, d.project_id, prose, include_memory = true, template=template)
 	}
 	defer prompt_recall_destroy(&recall)
 	allowed_memory: map[string]bool
@@ -1019,9 +1021,13 @@ bridge_bootstrap_task_file :: proc(pack: string, prose: ^Bridge_Task_Md_Prose, r
 	allowed_memory: map[string]bool, stamp_for: proc() -> string = prompt_recall_bootstrap_stamp) -> Bridge_Bootstrap_File {
 	f := Bridge_Bootstrap_File{file_id = strings.clone("TASK.md"), relative_path = strings.clone("TASK.md"), kind = "TASK_MD", mode = 0o644}
 	stamp := stamp_for() if prompt_recall_current(recall) else ""
-	f.content = bridge_taskv2_render_task_md(pack, recall = recall, allowed_memory = allowed_memory, delivered = &f.delivered_memories, opened = prose)
-	if len(f.delivered_memories) > 0 && stamp_for() == stamp && prompt_recall_current(recall) {
-		f.task_pack_marker = strings.clone(prompt_recall_pack_marker(pack, stamp))
+	f.content = bridge_taskv2_render_task_md(pack, recall = recall, allowed_memory = allowed_memory,
+		delivered = &f.delivered_memories, opened = prose, prior_bytes = &f.topic_bytes)
+	if f.topic_bytes > 0 {
+		f.topic_generation = recall.vault_generation
+		if stamp_for() == stamp && prompt_recall_current(recall) {
+			f.task_pack_marker = strings.clone(prompt_recall_pack_marker(pack, stamp))
+		}
 	}
 	return f
 }

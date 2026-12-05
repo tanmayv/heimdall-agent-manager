@@ -27,6 +27,7 @@ Recall_Closeness :: struct {
 Recall_Ranked_Hit :: struct {
 	hit: Task_Chain_Search_Hit,
 	exact, lexical, semantic: int,
+	lexical_score: f64,
 }
 
 recall_bind_vector :: proc(stmt: Task_Chain_Search_Stmt, col: int, vector: []f32) -> bool {
@@ -132,7 +133,9 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 			}
 			switch arm {
 			case 0: rows[at].row.exact = i+1
-			case 1: rows[at].row.lexical = i+1
+			case 1:
+				rows[at].row.lexical = i+1
+				rows[at].row.lexical_score = hit.score
 			case 2: rows[at].row.semantic = i+1
 			}
 		}
@@ -144,19 +147,50 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 
 recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
 	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness,
-	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil, timing: ^Recall_Timing = nil) -> ([]Task_Chain_Search_Hit, bool) {
+	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil, timing: ^Recall_Timing = nil,
+	delivery: ^Recall_Delivery_Trace = nil) -> ([]Task_Chain_Search_Hit, bool) {
 	arm_filter := filter
 	arm_filter.offset = 0
-	exact_start := recall_timing_start(timing)
-	exact, exact_ok := recall_index_arm(index, query, arm_filter, RECALL_ARM_DEPTH, .Exact)
-	if timing != nil do timing.exact = time.tick_since(exact_start)
-	defer task_chain_search_hits_destroy(exact)
-	if !exact_ok do return nil, false
+	depth := RECALL_ARM_DEPTH
+	match: string
+	citation: bool
+	if delivery != nil {
+		kind, _ := recall_delivery_citation_key(query)
+		citation = kind != ""
+		if !citation {
+			match = recall_delivery_match(query)
+			if match == "" do return nil, true
+		}
+		depth = RECALL_DELIVERY_ARM_DEPTH
+	}
+	exact: []Task_Chain_Search_Hit
+	defer if delivery == nil || citation do task_chain_search_hits_destroy(exact)
+	if delivery == nil || citation {
+		exact_start := recall_timing_start(timing)
+		exact_ok: bool
+		exact, exact_ok = recall_index_arm(index, query, arm_filter, 1 if citation else depth, .Citation if citation else .Exact)
+		if timing != nil do timing.exact = time.tick_since(exact_start)
+		if !exact_ok do return nil, false
+	}
 	bm25_start := recall_timing_start(timing)
-	lexical, lexical_ok := recall_index_arm(index, query, arm_filter, RECALL_ARM_DEPTH, .Lexical)
-	if timing != nil do timing.bm25 = time.tick_since(bm25_start)
+	lexical: []Task_Chain_Search_Hit
 	defer task_chain_search_hits_destroy(lexical)
-	if !lexical_ok do return nil, false
+	if !citation {
+		lexical_ok: bool
+		lexical, lexical_ok = recall_index_arm(index, query, arm_filter, depth, .Lexical, delivery_match=match)
+		if timing != nil do timing.bm25 = time.tick_since(bm25_start)
+		if !lexical_ok do return nil, false
+	}
+	bm25_peaks: [Recall_Delivery_Source]f64
+	if delivery != nil && !citation {
+		exact = recall_delivery_exact(query, lexical)
+		// For a multi-clue brief, weak incidental terms should not fill the
+		// block just because results with stronger evidence already ranked.
+		for hit in lexical {
+			source := recall_delivery_source(hit.kind)
+			bm25_peaks[source] = max(bm25_peaks[source], hit.score)
+		}
+	}
 	semantic: []Task_Chain_Search_Hit
 	if vector.fingerprint != "" && vector.fingerprint == index.vector_fingerprint {
 		ok: bool
@@ -169,18 +203,32 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 	fusion_start := recall_timing_start(timing)
 	defer if timing != nil do timing.fusion = time.tick_since(fusion_start)
 	ranked := recall_rank(exact, lexical, semantic, now, scope)
-	if min_score != 0 || excluded_ids != nil {
+	if delivery != nil do delivery.candidates = len(ranked)
+	if min_score != 0 || excluded_ids != nil || delivery != nil {
 		// Select before paging so prior hints don't consume the small message-time
 		// window. Rank tiers can precede score, so a low score does not end the scan.
 		n := 0
 		for r in ranked {
-			if r.score <= min_score || r.row.hit.id in excluded_ids do continue
+			if r.score <= min_score {
+				if delivery != nil do delivery.score += 1
+				continue
+			}
+			if delivery != nil && r.row.exact == 0 &&
+			   r.row.lexical_score < max(RECALL_DELIVERY_MIN_BM25, bm25_peaks[recall_delivery_source(r.row.hit.kind)] * RECALL_DELIVERY_RELATIVE_BM25) {
+				if delivery != nil do delivery.score += 1
+				continue
+			}
+			if r.row.hit.id in excluded_ids {
+				if delivery != nil do delivery.duplicate += 1
+				continue
+			}
 			ranked[n] = r
 			n += 1
 		}
 		ranked = ranked[:n]
 	}
 	lo := clamp(filter.offset, 0, len(ranked))
+	if delivery != nil do delivery.limit = max(0, len(ranked)-lo-limit)
 	out := make([]Task_Chain_Search_Hit, min(limit, len(ranked)-lo), runtime.default_allocator())
 	for &dst, i in out {
 		r := ranked[lo+i]

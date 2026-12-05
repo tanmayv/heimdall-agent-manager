@@ -360,7 +360,7 @@ task_chain_search_index_query_filtered :: proc(index: ^Task_Chain_Search_Index, 
 	return recall_index_arm(index, query, filter, limit, .Lexical)
 }
 
-Recall_Index_Arm :: enum { Lexical, Exact, Vector, Recent }
+Recall_Index_Arm :: enum { Lexical, Exact, Vector, Recent, Citation }
 
 // The storage key is shared by an attempt's handoff and evidence rows.
 // Use the emitted citation ID for projection, matching and exact priority.
@@ -369,13 +369,13 @@ RECALL_PUBLIC_ID_SQL :: `CASE WHEN d.kind IN ('decision','dead_end','handoff') A
 
 
 recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter, limit: int,
-	arm: Recall_Index_Arm, vector: []f32 = nil) -> ([]Task_Chain_Search_Hit, bool) {
+	arm: Recall_Index_Arm, vector: []f32 = nil, delivery_match := "") -> ([]Task_Chain_Search_Hit, bool) {
 	if index == nil || index.db == nil || strings.contains(query, "vault:") do return nil, false
 	match_query := query
-	source, score, predicate, snippet, inferred_order: string
+	source, score, predicate, snippet, inferred_order, citation_kind: string
 	switch arm {
 	case .Lexical:
-		match_query = task_chain_search_match_query(query)
+		match_query = delivery_match if delivery_match != "" else task_chain_search_match_query(query)
 		source = "task_chain_search_fts JOIN task_chain_search_docs d ON d.rowid = task_chain_search_fts.rowid"
 		score = "-bm25(task_chain_search_fts, 6.0, 1.0)"
 		predicate = "task_chain_search_fts MATCH ?1"
@@ -385,6 +385,15 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 		source = "task_chain_search_docs d"
 		score = "CASE WHEN (" + RECALL_PUBLIC_ID_SQL + ") = ?1 THEN 3 WHEN lower(d.title) = lower(?1) THEN 2 ELSE 1 END"
 		predicate = "((" + RECALL_PUBLIC_ID_SQL + ") = ?1 OR instr(lower(d.title),lower(?1)) > 0 OR instr(lower(d.description),lower(?1)) > 0)"
+		snippet = "substr(d.description,1,240)"
+	case .Citation:
+		citation_kind, match_query = recall_delivery_citation_key(query)
+		if citation_kind == "" || (filter.id != "" && filter.id != query) do return nil, true
+		source = "task_chain_search_docs d"
+		score = "3.0"
+		// The UNIQUE index starts with (kind, id). Compare the complete
+		// public citation only within that storage key.
+		predicate = "d.kind = ?22 AND d.id = ?1 AND (" + RECALL_PUBLIC_ID_SQL + ") = ?14"
 		snippet = "substr(d.description,1,240)"
 	case .Vector:
 		if len(vector) == 0 do return nil, true
@@ -399,7 +408,7 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 		predicate = "?1 = 'recent'"
 		snippet = "substr(d.description,1,240)"
 	}
-	defer if arm == .Lexical do delete(match_query)
+	defer if arm == .Lexical && delivery_match == "" do delete(match_query)
 	if match_query == "" do return nil, true
 	sql := strings.clone_to_cstring(strings.concatenate({`SELECT d.chain_id, coalesce(nullif(chain.project_id,''),d.project_id),
       CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END,
@@ -449,11 +458,13 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 	}
 	if sqlite3_bind_int64(stmt, 12, i64(limit)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   sqlite3_bind_int64(stmt, 13, i64(filter.offset)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
-	   !task_chain_search_bind_text(stmt, 14, filter.id) ||
+	   !task_chain_search_bind_text(stmt, 14, query if arm == .Citation else filter.id) ||
 	   sqlite3_bind_int(stmt, 15, c.int(1 if filter.chains_only else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   sqlite3_bind_int(stmt, 21, c.int(1 if filter.include_archived else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		return nil, false
 	}
+
+	if arm == .Citation && !task_chain_search_bind_text(stmt, 22, citation_kind) do return nil, false
 
 	for value, i in ([?]string{filter.viewer_project, filter.viewer_template, filter.conversation, filter.omit_id, filter.before_at}) {
 		if !task_chain_search_bind_text(stmt, 16 + i, value) do return nil, false

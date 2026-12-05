@@ -269,7 +269,7 @@ bridge_bootstrap_topics :: proc(content, owner, task_query: string, audience: Re
 	generation: ^i64 = nil, instance := "", load_topics: Bridge_Bootstrap_Topic_Load = bridge_bootstrap_topic_load) -> string {
 	if owner == "" do return content
 	// Bootstrap may share a ready index with concurrent readers and waits for
-	// a writer to finish. Message-time recall keeps its strict try-lock.
+	// a writer to finish. Message-time recall only waits within its deadline.
 	sync.rw_mutex_shared_lock(&state.mutex)
 	if state.vault_locked {
 		sync.rw_mutex_shared_unlock(&state.mutex)
