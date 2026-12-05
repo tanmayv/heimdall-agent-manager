@@ -407,6 +407,7 @@
           release-ham-bridge = mkReleaseOdinPackage pkgs odin "ham-bridge" "src/bridge";
           release-ham-ctl = mkReleaseOdinPackage pkgs odin "ham-ctl" "src/ctl";
           release-ham-pty-host = mkReleasePtyHost pkgs;
+          ham-embedding = import ./nix/ham-embedding.nix { inherit pkgs; version = appVersion; };
           # T15 (Phase 1, report §7): the launcher and supervisor ship in every
           # linux/darwin bundle (bin/ham-launcher, bin/ham-supervisor) but are NOT
           # the service entry point yet (Phase 2 switches the service to the

@@ -265,6 +265,35 @@ def test_termux_tarball_target(ctx):
     assert metadata['target'] == 'termux-arm64', metadata['target']
 
 
+def test_embedding_tarball_targets(ctx):
+    """Ship just the target's worker files, never model weights or a partial dispatcher."""
+    base = ctx['work'] / 'embedding'
+    peers = [make_stub_input(base, name, [name]) for name in
+             ('ham-bridge', 'ham-ctl', 'ham-pty-host', 'ham-launcher', 'ham-supervisor')]
+    payload = {'ham-embedding', 'ham-embedding-baseline', 'ham-embedding-avx2'}
+    worker = make_stub_input(base, 'embedding-out', sorted(payload))
+    (worker / 'bin' / 'model.gguf').write_bytes(b'not for distribution')
+    for target in ('linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64'):
+        args = ['bash', PACKAGE_SCRIPT, target, 'v0.1.0', base / 'dist', *peers, worker]
+        res = run(args, cwd=ROOT)
+        assert res.returncode == 0, res.stderr
+        tarball = Path(res.stdout.strip())
+        names, modes, metadata = read_tarball(tarball)
+        want = payload if target == 'linux-amd64' else {'ham-embedding'}
+        assert {name for name in names if name.startswith('bin/ham-embedding')} == {
+            f'bin/{name}' for name in want}
+        assert all(modes[f'bin/{name}'] == 0o755 for name in want)
+        assert set(metadata['binaries']) & payload == want
+        assert not any(name.endswith('.gguf') for name in names)
+    args = ['bash', PACKAGE_SCRIPT, 'termux-arm64', 'v0.1.0', base / 'dist', *peers, worker]
+    res = run(args, cwd=ROOT)
+    assert res.returncode == 2 and 'not supported in Termux' in res.stderr
+    (worker / 'bin' / 'ham-embedding-avx2').unlink()
+    args[2] = 'linux-amd64'
+    res = run(args, cwd=ROOT)
+    assert res.returncode != 0 and 'ham-embedding-avx2' in res.stderr
+
+
 def test_packaging_error_cases(ctx):
     base = ctx['work'] / 'errors'
     base.mkdir()
@@ -4925,6 +4954,7 @@ def main() -> int:
         ('tarball structure + METADATA.json schema', test_tarball_structure_and_metadata),
         ('tarball without pty-host (5-arg variant)', test_tarball_without_pty_host),
         ('packaging error cases', test_packaging_error_cases),
+        ('embedding tarball targets and dispatch completeness', test_embedding_tarball_targets),
         ('SHA256SUMS validation + tamper fail-closed', test_sha256sums_validation),
         ('install.sh syntax (bash -n)', test_install_sh_syntax),
         ('release build skips when Nix is absent (REQ-INST-16)',

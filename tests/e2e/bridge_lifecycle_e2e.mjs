@@ -112,6 +112,11 @@ let SERVICE_FILE = '';
 const ELECTRON_PROFILE_NAME = `${PROFILE_NAME}-app`;
 let EL = null;
 const LINUX_SERVICE = !WIN && !MAC && WITH_SERVICE;
+const EMBEDDING_FILES = process.env.HEIMDALL_E2E_EMBEDDING === '1'
+  ? ['ham-embedding', ...(!WIN && !MAC && process.arch === 'x64' ? ['ham-embedding-baseline', 'ham-embedding-avx2'] : [])]
+  : [];
+const fileDigest = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const installedEmbedding = (name) => path.join(PROFILE.data, 'bin', name);
 
 // bridgesvc.canonical_hub + service_name: heimdall-bridge-<host with . -> ->-<port>_<profile>.
 function profileLayout(hub, name) {
@@ -440,6 +445,9 @@ async function main() {
     expect(setup.status === 0, `ham-bridge setup --profile ${PROFILE_NAME} exits 0 (exit ${setup.status})\n${setup.stdout}${setup.stderr}`);
     const events = setup.stdout.split('\n').filter((l) => l.startsWith('{')).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
     expect(events.some((e) => e.step === 'enroll' && (e.state === 'skipped' || e.message === 'skipped')), 'setup skipped enroll for the already enrolled profile');
+    for (const name of EMBEDDING_FILES) {
+      expect(fileDigest(installedEmbedding(name)) === fileDigest(path.join(bundle, name)), `setup installed the bundled ${name}`);
+    }
     if (SERVICE_FILE) expect(fs.existsSync(SERVICE_FILE), `setup wrote the service unit of this profile (${SERVICE_FILE})`);
     if (WIN) expect(spawnSync('schtasks', ['/Query', '/TN', SERVICE], { encoding: 'utf8' }).status === 0, 'setup registered the scheduled task');
     for (const deadline = Date.now() + 60_000; !(await online(B, S.b.bridgeId)()); await sleep(500)) {
@@ -491,6 +499,11 @@ async function main() {
     fs.writeFileSync(path.join(ROOT, 'hub', 'update-manifest.json'), JSON.stringify({ version: bridge.version, commit_sha: '', targets: { [bridge.target]: { tarball_url: tarball, sha256 } } }));
     const offered = (await bridgesOf(B)).find((b) => b.bridge_id === S.b.bridgeId);
     expect(offered?.update_artifact_available === true && offered?.latest_source === 'manifest', `the hub offers the manifest bundle (${JSON.stringify(offered)})`);
+    // Change just the installed fixture so this same-version update must
+    // replace the worker, not merely leave an existing file in place.
+    for (const name of EMBEDDING_FILES) {
+      fs.appendFileSync(installedEmbedding(name), 'stale lifecycle test worker');
+    }
     const before = JSON.parse(fs.readFileSync(path.join(PROFILE.dir, 'runtime-status.json'), 'utf8'));
     const res = await http(B, 'POST', `/api/v1/bridges/${S.b.bridgeId}/update`, { body: { target_version: 'latest', force: true, drain_timeout_seconds: 30 } });
     expect(res.status === 202, `hub dispatched the update (HTTP ${res.status}) ${res.raw}`);
@@ -506,6 +519,9 @@ async function main() {
     }
     const active = (await bridgesOf(B)).filter(isActive);
     expect(active.length === 1 && active[0].bridge_id === S.b.bridgeId, 'the hub update kept the same enrolled Bridge identity');
+    for (const name of EMBEDDING_FILES) {
+      expect(fileDigest(installedEmbedding(name)) === fileDigest(path.join(work, 'pkg', 'bin', name)), `the hub update replaced ${name} with the bundle's bytes`);
+    }
   }, { skip: WITH_SERVICE ? '' : 'needs a service manager; set HEIMDALL_E2E_SERVICE=1 (CI runners)' });
   await step('6 uninstall --purge leaves no files, secrets or service; the hub row is kept', async () => {
     const un = spawnSync(BRIDGE_BIN, ['uninstall', '--service', SERVICE, '--purge', '--yes', '--headless', '--json-progress'], { env: ENV, encoding: 'utf8', timeout: 120_000 });
