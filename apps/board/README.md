@@ -83,3 +83,53 @@ advance the cursor without processing any scene content. Changes are retained
 in bounded memory, not across a restart. If Board replies `"reset":true`, read
 a fresh frame snapshot and restart from its revision. No scene snapshot is
 silently sent on reset.
+
+## Private PNG export
+
+Send a compact operation through the existing scene script:
+
+| Request body | Result |
+| --- | --- |
+| `{"op":"export","format":"png"}` | PNG of all live drawing content, fitted to drawing bounds with 10px padding. |
+| `{"op":"export","frame":"frame-id","format":"png","rev":655}` | PNG clipped to that frame at the captured revision. Only actual frame members are included. |
+
+The response contains `rev`, pixel `width` and `height`, `expires` (Unix
+milliseconds), and a relative `file` such as `api/exports/opaque-id.png`.
+A frame response also includes its stable `frame` ID. Resolve the file path
+against the private Board app URL to retrieve the image. The script logs only
+this small JSON response, never image bytes or base64. It allows up to 35 seconds
+for an export. An optional revision precondition returns 409 if it is stale.
+
+Exports capture a read-only scene snapshot before rendering, so concurrent edits
+cannot change the image's reported revision. Export does not write the scene,
+add drawing elements, or include pointers, selection handles, and collaboration
+overlays. Frame export accepts a stable ID, uses actual membership, and clips at
+the frame bounds; a visually overlapping element from another frame is excluded.
+Empty boards return 404. Frames must have positive dimensions and no rotation.
+
+The image is served through the same owner-authenticated private app gateway.
+Do not create a public app access link. Files are kept in bounded process memory
+for at most two minutes, with up to eight files and 32 MiB total; older files can
+be evicted earlier. Restarting the service clears them. Missing or expired files
+return 404. File responses disable caching.
+
+PNG rendering uses Excalidraw's own export renderer in an isolated headless
+Chromium process. It never attaches to a user's browser or account session.
+Only local app assets and bundled fonts can be fetched. Each worker closes after
+rendering; one export runs at a time (another receives 429). Launch is limited
+to eight seconds and page/render work to twenty more. Output is fitted to at
+most 4096px per side and limited to 15 MiB; excessive scene coordinates fail
+validation. Browser/render failures return 503 rather than a partial image.
+
+The app build installs a pinned Playwright Chromium runtime. For local setup:
+
+```bash
+npm --prefix apps/board ci
+npm --prefix apps/board run browser:install
+npm --prefix apps/board run build
+```
+
+The host needs Chromium's system libraries. `BOARD_BROWSER_EXECUTABLE` can point
+to a compatible installed Chromium binary when using a managed host runtime.
+A missing browser does not stop drawing or scene synchronization; export
+returns a clear unavailable error. The browser's native export menu is unchanged.

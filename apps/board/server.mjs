@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import { WebSocket, WebSocketServer } from "ws";
 import { BoardError, createCompactBoard } from "./compact.mjs";
+import { createBoardExporter } from "./export.mjs";
 
 const maxEditBytes = 1024 * 1024;
 const maxSceneBytes = 4 * 1024 * 1024;
@@ -33,6 +34,37 @@ const waiting = new Set();
 const elementId = /^[A-Za-z0-9_-]{1,128}$/;
 const unsupported = new Set(["image", "embeddable", "iframe"]);
 const compact = createCompactBoard({ readScene: () => scene, editScene: (patches) => commit(patches, true) });
+const exporter = createBoardExporter({
+  origin: () => `http://127.0.0.1:${server.address().port}`,
+  snapshot: (input) => {
+    if (input.rev !== undefined && (!Number.isSafeInteger(input.rev) || input.rev < 0)) {
+      throw new BoardError(400, "Invalid revision");
+    }
+    if (input.rev !== undefined && input.rev !== scene.revision) {
+      throw new BoardError(409, "Board revision changed", { rev: scene.revision });
+    }
+    let elements = scene.elements.filter((element) => !element.isDeleted);
+    if (input.frame !== undefined) {
+      if (typeof input.frame !== "string" || !elementId.test(input.frame)) {
+        throw new BoardError(400, "Export frame must be a stable ID");
+      }
+      const frame = elements.find((element) => element.id === input.frame &&
+        ["frame", "magicframe"].includes(element.type));
+      if (!frame) throw new BoardError(404, "Frame not found");
+      if (frame.width <= 0 || frame.height <= 0 || frame.angle) {
+        throw new BoardError(400, "Export requires an unrotated frame with positive dimensions");
+      }
+      const scoped = compact.operate({ op: "snapshot", frame: frame.id, format: "raw" });
+      elements = [frame, ...scoped.elements];
+    }
+    if (elements.some((element) => ![element.x, element.y, element.width, element.height]
+      .every((value) => Number.isFinite(value) && Math.abs(value) <= 10_000_000))) {
+      throw new BoardError(400, "Drawing bounds exceed export limits");
+    }
+    // Freeze the revision before any asynchronous browser work.
+    return JSON.parse(JSON.stringify({ rev: scene.revision, frame: input.frame, elements }));
+  },
+});
 
 server.on("upgrade", (request, socket, head) => {
   if (request.url !== "/api/live") return socket.destroy();
@@ -143,8 +175,9 @@ app.get("/api/scene", (request, response) => {
   if (after !== scene.revision) return response.json(scene);
   waitForChange(response, () => scene);
 });
-app.post("/api/board", express.json({ limit: 16 * 1024 }), (request, response, next) => {
+app.post("/api/board", express.json({ limit: 16 * 1024 }), async (request, response, next) => {
   try {
+    if (request.body?.op === "export") return response.json(await exporter.exportPng(request.body));
     if (request.body?.op !== "watch") return response.json(compact.operate(request.body));
     const watch = compact.normalizeWatch(request.body);
     const changes = compact.getChanges(watch);
@@ -158,6 +191,17 @@ app.post("/api/board", express.json({ limit: 16 * 1024 }), (request, response, n
     }
     next(error);
   }
+});
+app.get("/api/exports/:file", (request, response) => {
+  const match = /^([a-f0-9]{48})\.png$/.exec(request.params.file);
+  const file = match && exporter.get(match[1]);
+  if (!file) return response.status(404).json({ error: "Export not found or expired" });
+  response.set({
+    "Content-Type": "image/png",
+    "Content-Disposition": `inline; filename="board-${file.rev}.png"`,
+    "X-Content-Type-Options": "nosniff",
+  });
+  response.send(file.data);
 });
 app.post("/api/scene", express.json({ limit: maxEditBytes }), (request, response) => {
   try {
