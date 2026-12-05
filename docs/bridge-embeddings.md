@@ -35,8 +35,8 @@ during installation. Use the profile directory containing `local-tokens.jsonl`.
 The worker build defaults to the Linux host's native CPU instructions (including
 SIMD when supported). Build on the host where it will run. Set
 `HEIMDALL_EMBEDDING_NATIVE=OFF` to build a portable baseline worker instead.
-Rebuild an existing worker to enable the bounded batch protocol. In the meantime
-lexical retrieval still works.
+Rebuild an existing worker to enable bounded document batches and resident query
+inference. An older worker can still embed queries in one-shot mode.
 
 To measure throughput with the verified public GGUFs in the worker directory:
 
@@ -55,18 +55,44 @@ same way. Model weights are not shipped in Bridge release bundles.
 Idle-only uses the Bridge's active or starting agent check. While busy, embeddings
 are skipped and retrieval can use lexical results. A missing or unavailable
 model, locked vault, or a document over the worker's input limit also falls back.
-Input is capped at 4096 bytes per pipe request and 512 tokens per document.
+Input is capped at 4096 bytes and 512 tokens per input.
 Public model preparation happens in the background and concurrent queries
 fall back to lexical ranking during setup or inference contention. A load
 failure has a one-minute retry cooldown.
 
 The local `bridge_embed_plaintext` interface takes only already-decrypted text.
 It returns a normalized vector into caller-owned memory and supplies the weight
-digest to identify the model. The helper receives text and returns vectors on
-anonymous pipes, never in process arguments or files. It disables core dumps
-before reading text and exits after a single query or bounded document batch.
-Vault lock excludes in-flight inference before key purge, invalidates requests
-admitted before the lock and clears the lexical and vector index. The live retrieval vectors are in RAM.
+digest to identify the model. The helper receives text and returns vectors over
+unnamed local IPC, never in process arguments or files. It disables core dumps
+before reading text. Document batches and fallback queries use one-shot
+processes. Recall queries normally reuse one Linux worker per Bridge process
+and its verified, sealed model snapshot. The Bridge still rechecks the cached
+model file independently.
+
+The resident worker creates and frees an inference context for each query. The
+Bridge and helper wipe their own query and reply buffers, and the helper wipes
+its token buffer. The close-on-exec socket endpoints are not inherited by
+unrelated programs. The worker keeps no query history or result cache, but
+llama.cpp and its allocator do not guarantee erasure of freed scratch memory,
+and the Bridge does not prevent OS swapping. The resident process therefore
+has a longer RAM lifetime than a one-shot process.
+
+The Bridge reaps the worker on a refresh tick after five minutes idle and checks
+the idle cutoff before reusing it. A model change or disable stops the worker
+when the configuration is saved. A replaced worker executable is detected on
+the next query. A protocol failure stops the worker and falls back to the
+one-shot path. First-reply failures suppress warm starts for that executable
+for ten minutes. Vault lock takes the inference gate, terminates the resident
+worker before key purge, invalidates older admissions, and clears the lexical
+and vector index.
+
+To compare worker latency and vectors using 20 synthetic queries and the pinned
+BGE-small GGUF, run the following command. This excludes Bridge-side model
+checks and retrieval.
+
+```sh
+python3 tools/bridge_embedding/benchmark_query.py /path/to/ham-embedding /path/to/bge-small.gguf
+```
 
 Document vectors can be reused when the Bridge rebuilds the index after a
 restart or unlock. The Bridge saves only authenticated vault ciphertext in the

@@ -1,5 +1,5 @@
 // Bridge-local llama.cpp worker. Only public model metadata is in argv.
-// Text and vectors pass through anonymous pipes. A bounded batch shares the
+// Text and vectors pass through anonymous local IPC. A bounded batch shares the
 // verified model and context, then the process exits before vault lock proceeds.
 // --serve-v1 keeps the verified model loaded for query embeddings until the
 // Bridge closes stdin (idle timeout, vault lock or model change) or kills it.
@@ -69,14 +69,23 @@ static int32_t normalize(const float *pooled, float *out, int32_t dims) {
     return 1;
 }
 
+// Own and wipe the buffers under this worker's control on every exit path.
+struct Wipe {
+    void *data;
+    size_t bytes;
+    ~Wipe() { if (bytes) explicit_bzero(data, bytes); }
+};
+
 static std::vector<llama_token> tokenize(llama_model *model, const char *text, size_t size) {
     if (std::string_view(text, size).find("vault:") != std::string_view::npos) return {};
     const auto *vocab = llama_model_get_vocab(model);
     const auto count = llama_tokenize(vocab, text, size, nullptr, 0, true, false);
     if (count >= 0 || count < -512) return {};
     std::vector<llama_token> tokens(-count);
-    if (llama_tokenize(vocab, text, size, tokens.data(), tokens.size(), true, false) != -count)
+    if (llama_tokenize(vocab, text, size, tokens.data(), tokens.size(), true, false) != -count) {
+        explicit_bzero(tokens.data(), tokens.size() * sizeof(llama_token));
         return {};
+    }
     return tokens;
 }
 
@@ -84,6 +93,7 @@ static int32_t infer(llama_model *model, llama_context *ctx, const char *text,
                      int32_t size, float *out, int32_t dims) {
     auto tokens = tokenize(model, text, size);
     if (tokens.empty()) return -1;
+    const Wipe wipe_tokens{tokens.data(), tokens.size() * sizeof(llama_token)};
     if (llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size())) != 0) return 0;
     return normalize(llama_get_embeddings_seq(ctx, 0), out, dims);
 }
@@ -203,28 +213,40 @@ static bool read_exact(void *buffer, size_t size) {
     return true;
 }
 
+static bool write_exact(const void *buffer, size_t size) {
+    const auto *p = static_cast<const unsigned char *>(buffer);
+    for (size_t sent = 0; sent < size;) {
+        const auto n = write(STDOUT_FILENO, p + sent, size - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
 // Little-endian uint16 length then raw text per query; length 0 or EOF ends
 // the session. Each reply is one status byte (1=embedded, 0=not embeddable)
-// and dims float32s. Text and vectors are wiped after every reply.
-static int serve(llama_model *model, llama_context *ctx, int32_t dims) {
-    char text[4096];
-    float out[1024];
+// and dims native float32s. Retain the model only, never a live query context.
+static int serve(llama_model *model, int32_t dims) {
     for (;;) {
         unsigned char header[2];
         if (!read_exact(header, sizeof(header))) return 0;
         const size_t length = size_t(header[0]) | (size_t(header[1]) << 8);
         if (length == 0) return 0;
-        if (length > sizeof(text) || !read_exact(text, length)) return 1;
-        if (auto memory = llama_get_memory(ctx)) llama_memory_clear(memory, false);
-        std::memset(out, 0, sizeof(out));
-        const int result = infer(model, ctx, text, static_cast<int32_t>(length), out, dims);
-        explicit_bzero(text, length);
+        char text[4096];
+        float out[1024]{};
+        const Wipe wipe_out{out, sizeof(out)};
+        int result;
+        {
+            const Wipe wipe_text{text, sizeof(text)};
+            if (length > sizeof(text) || !read_exact(text, length)) return 1;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(context_open(model, false), llama_free);
+            if (!ctx) return 1;
+            result = infer(model, ctx.get(), text, static_cast<int32_t>(length), out, dims);
+        }
         if (result == 0) return 1;
-        const bool ok = std::fputc(result == 1 ? 1 : 0, stdout) != EOF &&
-            std::fwrite(out, sizeof(float), dims, stdout) == static_cast<size_t>(dims) &&
-            std::fflush(stdout) == 0;
-        explicit_bzero(out, sizeof(out));
-        if (!ok) return 1;
+        const unsigned char status = result == 1 ? 1 : 0;
+        if (!write_exact(&status, sizeof(status)) || !write_exact(out, dims * sizeof(float))) return 1;
     }
 }
 
@@ -250,12 +272,7 @@ int main(int argc, char **argv) try {
     std::unique_ptr<void, decltype(&model_close)> model(model_open(verified, dims), model_close);
     if (!model) return 1;
 
-    if (serving) {
-        auto *loaded = static_cast<llama_model *>(model.get());
-        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(context_open(loaded, false), llama_free);
-        if (!ctx) return 1;
-        return serve(loaded, ctx.get(), dims);
-    }
+    if (serving) return serve(static_cast<llama_model *>(model.get()), dims);
     char input[4097];
     const size_t size = std::fread(input, 1, sizeof(input), stdin);
     if (std::ferror(stdin) || size == 0 || size == sizeof(input)) return 1;

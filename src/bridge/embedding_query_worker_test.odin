@@ -1,9 +1,10 @@
-#+build !windows
+#+build linux
 package main
 
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import contracts "odin_test:contracts"
@@ -49,7 +50,7 @@ embedding_query_worker_serves_queries_and_stops_when_idle :: proc(t: ^testing.T)
 	bridge_embedding_query_reap(time.time_add(time.now(), 30 * time.Second), &w, &gate)
 	testing.expect(t, w.live)
 	bridge_embedding_query_reap(time.time_add(time.now(), BRIDGE_EMBEDDING_QUERY_IDLE + time.Second), &w, &gate)
-	testing.expect(t, !w.live && w.to_worker == nil && w.key == "")
+	testing.expect(t, !w.live && w.channel == nil && w.key == "")
 }
 
 @(test)
@@ -95,4 +96,41 @@ embedding_query_worker_backs_off_when_the_worker_cannot_serve :: proc(t: ^testin
 	// Text that must never reach a worker is refused before any start.
 	inferred, retry = bridge_embedding_query_infer(&w, backend, "weights", "vault:abc", out[:], FAKE_MODEL)
 	testing.expect(t, !inferred && retry)
+}
+
+@(test)
+embedding_query_worker_dead_peer_write_is_contained :: proc(t: ^testing.T) {
+	channel, peer := bridge_embedding_query_channel()
+	if !testing.expect(t, channel != nil && peer != nil) do return
+	defer os.close(channel)
+	endpoints := [?]^os.File{channel, peer}
+	for endpoint in endpoints {
+		flags := posix.fcntl(posix.FD(os.fd(endpoint)), .GETFD)
+		testing.expect(t, flags >= 0 && flags & i32(posix.FD_CLOEXEC) != 0)
+	}
+	// A synchronously closed peer forces the real send path to fail, without
+	// racing a child's exit against the inference liveness check.
+	os.close(peer)
+	frame := [4]byte{2, 0, 'a', 'b'}
+	reply: [5]byte
+	testing.expect(t, !bridge_embedding_query_exchange(channel, frame[:], reply[:]))
+}
+
+@(test)
+embedding_query_worker_replacement_bypasses_old_binary_backoff :: proc(t: ^testing.T) {
+	dir, backend, ok := fake_worker(t, "#!/bin/sh\nexit 1\n")
+	if !ok do return
+	defer os.remove_all(dir)
+	w: Bridge_Embedding_Query_Worker
+	defer bridge_embedding_query_stop(&w)
+	out: [1]f32
+	inferred, _ := bridge_embedding_query_infer(&w, backend, "weights", "ab", out[:], FAKE_MODEL)
+	if !testing.expect(t, !inferred && time.diff(time.now(), w.retry_at) > 0) do return
+
+	replacement := strings.concatenate({dir, "/replacement"}, context.temp_allocator)
+	if !testing.expect(t, os.write_entire_file_from_string(replacement, FAKE_SERVE) == nil) do return
+	if !testing.expect(t, os.chmod(replacement, {.Read_User, .Write_User, .Execute_User}) == nil) do return
+	if !testing.expect(t, os.rename(replacement, backend) == nil) do return
+	inferred, _ = bridge_embedding_query_infer(&w, backend, "weights", "ab", out[:], FAKE_MODEL)
+	testing.expect(t, inferred && w.live && out[0] == 1)
 }

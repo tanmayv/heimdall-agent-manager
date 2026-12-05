@@ -256,7 +256,9 @@ bridge_embedding_write_config :: proc(dir, cache_dir: string, input: contracts.B
 	defer sync.mutex_unlock(&gate.mu)
 	_, previous, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
 	if (selected.sha256 == "" || selected.sha256 != previous.sha256) && !purge_cache(cache_dir) do return false
-	return bridge_retry_atomic_write(bridge_app_join(dir, "/settings.json"), data)
+	if !bridge_retry_atomic_write(bridge_app_join(dir, "/settings.json"), data) do return false
+	if selected.sha256 != previous.sha256 do bridge_embedding_query_stop(&bridge_embedding_query_worker)
+	return true
 }
 
 bridge_embedding_handle_config :: proc(conn: ^ws.Connection, text: string) {
