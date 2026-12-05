@@ -1,5 +1,5 @@
 import { makeVaultStore } from './helpers/vaultEndpointHarness.ts';
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
 
@@ -19,6 +19,7 @@ async function harness(run: (h: any) => Promise<void>) {
       const path = url.pathname + url.search;
       requests.push(path);
       if (init?.method === 'POST') actions.push(JSON.parse(String(init.body)));
+      if (responses.get(path) instanceof Response) return (responses.get(path) as Response).clone();
       return Response.json({ data: responses.get(path) }, { status: responses.has(path) ? 200 : 404 });
     },
   });
@@ -53,7 +54,7 @@ async function harness(run: (h: any) => Promise<void>) {
       await act(async () => button.click());
       await drain();
     };
-    await run({ container, requests, actions, document: dom.window.document, responses, render, expand, click, components, status });
+    await run({ container, requests, actions, document: dom.window.document, window: dom.window, responses, render, expand, click, components, status, store, drain });
   } finally {
     await act(async () => root.unmount());
     store.dispatch(heimdallApi.util.resetApiState());
@@ -437,4 +438,231 @@ test('Saved submitted delivery labels exact proof separately from a later live h
     assert.match(rows[1].textContent, /Ancestor match/);
     assert.ok(rows[2].querySelector('[aria-label="Unverified"]'));
   });
+});
+
+// Advance the real RTK subscription timers without wall-clock sleeps. Drain query
+// completions between steps so the next interval sees the latest Bridge evidence.
+async function advanceDelivery(ms: number, drain: () => Promise<void>) {
+  for (let elapsed = 0; elapsed < ms; elapsed += 500) {
+    await act(async () => { mock.timers.tick(Math.min(500, ms - elapsed)); });
+    await drain();
+  }
+}
+
+test('Mounted duplicate tickets share convergence and show retired submitted proof without reload', async () => {
+  try {
+    await harness(async ({ components, container, responses, requests, render, expand, drain }) => {
+      mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+      const route = '/api/v1/tasks/retired/delivery';
+      const saved = { ...ref, head_sha: '', submitted_head_sha: 'accepted1234', submitted_dest_sha: 'old12345', bucket: 'unknown' };
+      responses.set(route, { task: { task_id: 'retired', bucket: 'unknown', refs: [saved] } });
+      const ticket = (key: string) => React.createElement(components.TicketDeliverySection, {
+        key, chainId: 'main', taskId: 'retired', bucket: 'unknown', onOpenTicket() {},
+      });
+      await render(React.createElement(React.Fragment, {}, ticket('one'), ticket('two')));
+      await act(async () => {
+        for (const details of container.querySelectorAll('details[aria-label="Ticket delivery"]')) {
+          details.open = true;
+          details.dispatchEvent(new window.Event('toggle'));
+        }
+      });
+      await drain();
+      assert.equal(requests.filter((path: string) => path === route).length, 1);
+      // Approval precedes a settled observation: a first poll can still be Unknown.
+      await advanceDelivery(3500, drain);
+      assert.equal(requests.filter((path: string) => path === route).length, 2);
+      responses.set(route, { task: { task_id: 'retired', bucket: 'landed', refs: [
+        { ...saved, bucket: 'landed', submitted_dest_sha: 'accepted1234' },
+      ] } });
+      await advanceDelivery(3500, drain);
+      assert.equal(requests.filter((path: string) => path === route).length, 3, 'one request per shared cache key');
+      for (const details of container.querySelectorAll('details[aria-label="Ticket delivery"]')) {
+        assert.ok(details.querySelector('summary [aria-label="Landed"]'));
+        assert.ok(details.querySelector('tbody [aria-label="Landed"]'));
+        assert.match(details.textContent, /Submitted accepted · Destination accepted/);
+        assert.match(details.textContent, /Ancestor match/);
+      }
+      const settled = requests.length;
+      await advanceDelivery(9000, drain);
+      assert.equal(requests.length, settled, 'resolved views stop polling');
+    });
+  } finally { mock.timers.reset(); }
+});
+
+test('Delivery catches up after close, hidden pane, hidden document and browser offline, then cleans up', async () => {
+  try {
+    await harness(async ({ components, container, responses, requests, render, expand, drain, document, window }) => {
+      const { PaneVisibilityProvider } = await import('../src/ui/components/workbench/paneVisibility.tsx');
+      mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+      const route = '/api/v1/tasks/lifecycle/delivery';
+      responses.set(route, { task: { task_id: 'lifecycle', bucket: 'unknown', refs: [{ ...ref, bucket: 'unknown' }] } });
+      const view = (visible: boolean) => React.createElement(PaneVisibilityProvider, { visible },
+        React.createElement(components.TicketDeliverySection, { chainId: 'main', taskId: 'lifecycle', bucket: 'unknown', onOpenTicket() {} }));
+      await render(view(true));
+      const details = container.querySelector('details');
+      await expand(details);
+      const pause = async (hide: () => Promise<void>, show: () => Promise<void>) => {
+        await hide();
+        const count = requests.length;
+        await advanceDelivery(7000, drain);
+        assert.equal(requests.length, count, 'inactive views do not poll');
+        const beforeMain = requests.filter((path: string) => path === route).length;
+        await show();
+        await drain();
+        assert.equal(requests.filter((path: string) => path === route).length, beforeMain + 1, 'showing the view reads fresh evidence');
+      };
+      await pause(async () => {
+        await act(async () => { details.open = false; details.dispatchEvent(new window.Event('toggle')); });
+      }, () => expand(details));
+      await pause(() => render(view(false)), () => render(view(true)));
+      const visibility = async (value: string) => {
+        await act(async () => {
+          Object.defineProperty(document, 'visibilityState', { configurable: true, value });
+          document.dispatchEvent(new window.Event('visibilitychange'));
+        });
+      };
+      await pause(() => visibility('hidden'), () => visibility('visible'));
+      const connectivity = async (value: boolean) => {
+        await act(async () => {
+          Object.defineProperty(window.navigator, 'onLine', { configurable: true, value });
+          window.dispatchEvent(new window.Event(value ? 'online' : 'offline'));
+        });
+      };
+      await pause(() => connectivity(false), () => connectivity(true));
+      responses.set(route, { task: { task_id: 'lifecycle', bucket: 'landed', refs: [{ ...ref, bucket: 'landed' }] } });
+      await act(async () => window.dispatchEvent(new window.Event('focus')));
+      await drain();
+      assert.ok(container.querySelector('summary [aria-label="Landed"]'));
+      responses.set(route, { task: { task_id: 'lifecycle', bucket: 'unknown', refs: [{ ...ref, bucket: 'unknown' }] } });
+      await act(async () => window.dispatchEvent(new window.Event('focus')));
+      await drain();
+      assert.ok(container.querySelector('summary [aria-label="Unknown"]'));
+      await render(null);
+      const end = requests.length;
+      await advanceDelivery(9000, drain);
+      await act(async () => window.dispatchEvent(new window.Event('focus')));
+      await drain();
+      assert.equal(requests.length, end, 'unmount releases the subscriptions');
+    });
+  } finally { mock.timers.reset(); }
+});
+
+test('Loaded Delivery pages converge without dropping rows and transient failures recover', async () => {
+  try {
+    await harness(async ({ components, container, responses, requests, render, expand, click, drain }) => {
+      mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+      const route = '/api/v1/tasks/pages/delivery';
+      const next = route + '?cursor=page2';
+      const task = { task_id: 'pages', bucket: 'unknown', refs: [{ ...ref, bucket: 'unknown' }] };
+      responses.set(route, { task, next_cursor: 'page2' });
+      responses.set(next, { task: { ...task, refs: [{ ...ref, clone_id: 8, bucket: 'unknown' }] } });
+      await render(React.createElement(components.TicketDeliverySection, {
+        chainId: 'main', taskId: 'pages', bucket: 'unknown', onOpenTicket() {},
+      }));
+      await expand(container.querySelector('details'));
+      await click([...container.querySelectorAll('button')].find((el) => el.textContent === 'More work refs'));
+      assert.equal(container.querySelectorAll('tbody tr').length, 2);
+      assert.equal(requests.filter((p: string) => p === route).length, 1, 'More keeps the first subscription');
+      responses.set(route, Response.json({ error: { message: 'Temporary failure' } }, { status: 503 }));
+      await advanceDelivery(3500, drain);
+      assert.ok(container.querySelector('summary [aria-label="Unknown"]'), 'failure never claims landing');
+      assert.equal(container.querySelectorAll('tbody tr').length, 2, 'last saved rows remain available');
+      responses.set(route, { task: { ...task, bucket: 'landed', refs: [{ ...ref, bucket: 'landed' }] }, next_cursor: 'page2' });
+      responses.set(next, { task: { ...task, bucket: 'landed', refs: [{ ...ref, clone_id: 8, bucket: 'landed' }] } });
+      await advanceDelivery(3500, drain);
+      assert.equal(container.querySelectorAll('tbody [aria-label="Landed"]').length, 2);
+      assert.ok(container.querySelector('summary [aria-label="Landed"]'));
+      const end = requests.length;
+      await advanceDelivery(7000, drain);
+      assert.equal(requests.length, end);
+    });
+  } finally { mock.timers.reset(); }
+});
+
+test('Task and chain events invalidate only corresponding subscribed Delivery reads', async () => {
+  await harness(async ({ components, responses, requests, render, expand, container, store, drain }) => {
+    const { handleUserWsEvent, flushQueuedInvalidations, resetQueuedInvalidations } = await import('../src/ui/api/wsInvalidation.ts');
+    const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
+    const route = '/api/v1/tasks/events/delivery';
+    const chainRoute = '/api/v1/task-chains/main/delivery';
+    const otherRoute = '/api/v1/task-chains/other/delivery';
+    const siblingRoute = '/api/v1/tasks/sibling/delivery';
+    const task = { task_id: 'events', bucket: 'landed', refs: [{ ...ref, bucket: 'landed' }] };
+    responses.set(route, { task });
+    responses.set(chainRoute, { items: [task] });
+    responses.set(otherRoute, { items: [] });
+    responses.set(siblingRoute, { task: { ...task, task_id: 'sibling' } });
+    await render(React.createElement(components.TicketDeliverySection, { chainId: 'main', taskId: 'events', bucket: 'unknown', onOpenTicket() {} }));
+    await expand(container.querySelector('details'));
+    const main = store.dispatch(tasksApi.endpoints.fetchChainDelivery.initiate({ chainId: 'main' }));
+    const other = store.dispatch(tasksApi.endpoints.fetchChainDelivery.initiate({ chainId: 'other' }));
+    const sibling = store.dispatch(tasksApi.endpoints.fetchTaskDelivery.initiate({ taskId: 'sibling', chainId: 'main' }));
+    await drain();
+    try {
+      for (const event of [
+        { type: 'task_event', chain_id: 'main', task_id: 'events' },
+        { type: 'resource_changed', resource: 'task', resource_id: 'events', change: 'updated', summary: { chain_id: 'main' } },
+        { type: 'resource_changed', resource: 'task_chain', resource_id: 'main', change: 'updated' },
+        { type: 'resource_changed', resource: 'bridge', resource_id: 'bridge-a', change: 'status_changed', summary: { status: 'online' } },
+      ]) {
+        const before = requests.length;
+        await act(async () => { handleUserWsEvent(store.dispatch, event); flushQueuedInvalidations(); });
+        await drain();
+        assert.ok(requests.slice(before).includes(route));
+        assert.ok(requests.slice(before).includes(chainRoute));
+        assert.ok(!requests.slice(before).includes(otherRoute));
+        assert.equal(requests.slice(before).includes(siblingRoute), event.resource === 'task_chain' || event.resource === 'bridge',
+          'a changed task does not refetch unrelated tickets in the same chain');
+      }
+    } finally { main.unsubscribe(); other.unsubscribe(); sibling.unsubscribe(); resetQueuedInvalidations(); }
+  });
+});
+
+test('Offline evidence and permission failures do not generate convergence traffic', async () => {
+  try {
+    await harness(async ({ components, responses, requests, render, expand, container, drain }) => {
+      mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+      for (const mode of ['offline', 'forbidden']) {
+        const route = `/api/v1/tasks/${mode}/delivery`;
+        responses.set(route, mode === 'offline'
+          ? { task: { task_id: mode, bucket: 'unknown', refs: [{ ...ref, offline: true }] } }
+          : Response.json({ error: { message: 'Forbidden' } }, { status: 403 }));
+        await render(React.createElement(components.TicketDeliverySection, {
+          key: mode, chainId: 'main', taskId: mode, bucket: 'unknown', onOpenTicket() {},
+        }));
+        await expand(container.querySelector('details'));
+        const before = requests.length;
+        await advanceDelivery(9000, drain);
+        assert.equal(requests.length, before);
+        assert.ok(!container.querySelector('[aria-label="Landed"]'));
+      }
+    });
+  } finally { mock.timers.reset(); }
+});
+
+test('Chain pages keep refreshing online pending work beside offline reports and resume after API reset', async () => {
+  try {
+    await harness(async ({ components, responses, requests, render, container, click, drain, store }) => {
+      const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+      mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+      const route = '/api/v1/task-chains/converge/delivery';
+      const next = route + '?cursor=more';
+      const offline = { task_id: 'offline', bucket: 'unknown', refs: [{ ...ref, offline: true }] };
+      const pending = { task_id: 'pending', bucket: 'not_landed', refs: [{ ...ref, bucket: 'not_landed' }] };
+      responses.set(route, { items: [offline], next_cursor: 'more' });
+      responses.set(next, { items: [pending] });
+      await render(React.createElement(components.ChainDeliveryView, { chainId: 'converge', keys: new Map() }));
+      await click([...container.querySelectorAll('button')].find((el) => el.textContent === 'More tickets'));
+      const initial = requests.filter((path: string) => path === route).length;
+      responses.set(next, { items: [{ ...pending, bucket: 'landed', refs: [{ ...ref, bucket: 'landed' }] }] });
+      await advanceDelivery(3500, drain);
+      assert.ok(container.querySelector('summary [aria-label="Landed"]'));
+      assert.equal(container.querySelectorAll('details.delivery-row').length, 2);
+      assert.equal(requests.filter((path: string) => path === route).length, initial, 'offline page does not poll');
+      await act(async () => store.dispatch(heimdallApi.util.resetApiState()));
+      await drain();
+      assert.equal(requests.filter((path: string) => path === route).length, initial + 1);
+      assert.ok(container.querySelector('summary [aria-label="Landed"]'), 'loaded pages are re-subscribed after reset');
+    });
+  } finally { mock.timers.reset(); }
 });

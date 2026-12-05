@@ -1,15 +1,14 @@
 import { useRef, useState } from 'react';
 import { Button, Text } from '@ui';
-import {
-  useFetchChainDeliveryQuery, useFetchTaskDeliveryQuery, useFetchDeliveryDetailsQuery,
-  useLazyFetchChainDeliveryQuery, useLazyFetchTaskDeliveryQuery,
-} from '../../api/endpoints/tasks';
-import type { ChainDelivery, DeliveryBucket, DeliveryDetailRef, DeliveryDetails, DeliveryDetailsRequest, DeliveryDirectory, DeliveryRef, DeliveryTask, TaskDelivery } from '../../api/workDelivery';
+import { useFetchDeliveryDetailsQuery } from '../../api/endpoints/tasks';
+import type { DeliveryBucket, DeliveryDetailRef, DeliveryDetails, DeliveryDetailsRequest, DeliveryDirectory, DeliveryRef, DeliveryTask, TaskDelivery } from '../../api/workDelivery';
 import { keyFor } from '../tasks/ticketModel';
 import type { TaskNameSources } from '../tasks/taskNames';
 import { VaultText } from '../vault/VaultText';
 import { DeliveryStatus, DeliveryTime } from './DeliveryStatus';
 import { TicketGitActions } from './TicketActions';
+import { useDeliveryPages } from './useDeliveryPages';
+import { usePaneVisible } from '../workbench/paneVisibility';
 
 const causes: Record<string, string> = {
   conflict: 'Conflict', diverged: 'Diverged', push_rejected: 'Push rejected',
@@ -106,7 +105,10 @@ function useDeliveryDetails(chainId: string, directories: { id: string; label: s
   const directoryId = directories.length === 1 ? directories[0].id
     : directories.some(({ id }) => id === selection) ? selection : '';
   const args: DeliveryDetailsRequest = { chainId, directoryId, taskId };
-  const query = useFetchDeliveryDetailsQuery(args, { skip: !directoryId || !chainId });
+  const visible = usePaneVisible();
+  const query = useFetchDeliveryDetailsQuery(args, {
+    skip: !directoryId || !chainId || !visible, refetchOnMountOrArgChange: true, refetchOnFocus: true,
+  });
   return { data: query.currentData, loading: query.isFetching, setSelection, directoryId };
 }
 
@@ -238,11 +240,10 @@ export function ChainDeliveryView({ chainId, keys, bridges }: {
   keys: Map<string, string>;
   bridges?: TaskNameSources['bridges'];
 }) {
-  const query = useFetchChainDeliveryQuery({ chainId });
-  const [getNext, nextRequest] = useLazyFetchChainDeliveryQuery();
-  const [pages, setPages] = useState<ChainDelivery[]>([]);
+  const query = useDeliveryPages('chain', chainId);
+  const { pages, nextRequest } = query;
   const ticketsPanel = useRef<HTMLDivElement>(null);
-  const data = query.currentData;
+  const data = query.data;
   const cursor = (pages.at(-1) || data)?.next_cursor;
   const rows = refsAcrossPages([...(data?.items || []), ...pages.flatMap((p) => p.items || [])]);
   const refs = rows.flatMap((row) => row.refs || []);
@@ -263,7 +264,6 @@ export function ChainDeliveryView({ chainId, keys, bridges }: {
     if (id && label) deviceLabels.set(id, label);
   }
   const retry = () => {
-    setPages([]);
     void query.refetch();
   };
   const openSavedReport = () => {
@@ -311,7 +311,7 @@ export function ChainDeliveryView({ chainId, keys, bridges }: {
         </div>}
         {cursor && <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="secondary" disabled={nextRequest.isFetching || query.isFetching} onClick={() => {
-            void getNext({ chainId, cursor }).unwrap().then((next) => setPages((cur) => [...cur, next]), () => {});
+            query.more(cursor);
           }}>{nextRequest.isError ? 'Retry next page' : 'More tickets'}</Button>
           {nextRequest.isError && <Text role="caption" tone="danger">Could not load the next page.</Text>}
         </div>}
@@ -375,19 +375,18 @@ export function TicketDeliverySection({ chainId, taskId, bucket, title = '', onO
   onOpenTicket: (id: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const query = useFetchTaskDeliveryQuery({ taskId }, { skip: !open });
-  const [getNext, nextRequest] = useLazyFetchTaskDeliveryQuery();
-  const [pages, setPages] = useState<TaskDelivery[]>([]);
-  const data = query.currentData;
+  const query = useDeliveryPages('task', taskId, open, chainId);
+  const { pages, nextRequest } = query;
+  const data = query.data;
   const [task] = data ? refsAcrossPages([data.task, ...pages.map((page) => page.task)]) : [];
   const cursor = (pages.at(-1) || data)?.next_cursor;
   const details = useTaskDeviceDetails(chainId, open ? task : undefined);
   const more = (cursor: string) => {
-    void getNext({ taskId, cursor }).unwrap().then((next) => setPages((cur) => [...cur, next]), () => {});
+    query.more(cursor);
   };
   return <details className="delivery-panel delivery-row" aria-label="Ticket delivery" onToggle={(e) => setOpen(e.currentTarget.open)}>
     <summary><span className="delivery-line"><span>Delivery</span>
-      <span className="ml-auto inline-flex items-center gap-1.5"><DeliveryStatus status={bucket || 'no_work'} />
+      <span className="ml-auto inline-flex items-center gap-1.5"><DeliveryStatus status={task?.bucket || bucket || 'no_work'} />
         <TicketGitActions chainId={chainId} taskId={taskId} {...actionObservations(details)}
           partial={Boolean(cursor)} title={title} /></span>
     </span></summary>

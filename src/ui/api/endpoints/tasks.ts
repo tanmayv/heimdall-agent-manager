@@ -3,7 +3,7 @@ import type { VaultKeyring } from '../../utils/vaultKeyring';
 import * as daemonApi from '../daemonApi';
 import { upsertTaskLogEvent } from '../taskCache';
 import { heimdallApi, withSessionQuery } from '../heimdallApi';
-import { cookieJsonFetch, cookieJsonFetchEnvelope, cookieMutation } from '../cookieFetch';
+import { cookieJsonFetch, cookieJsonFetchEnvelope, cookieMutation, customQueryError } from '../cookieFetch';
 import { isVaultArmored, encryptVaultText, decryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
 import { decryptChainRecord, decryptChainList, decryptChainMembers } from '../../utils/vaultChains';
 import { decryptTaskRecord, decryptTaskList, decryptTaskComments } from '../../utils/vaultTasks';
@@ -307,13 +307,15 @@ function taskMutationAuth(session: any, agentToken?: string) {
 }
 
 function preciseTaskTags(taskId?: string, chainId?: string, includeComments = true) {
-  const tags: Array<{ type: 'TaskLog' | 'Task' | 'TaskComments' | 'ChainTasks' | 'Chain' | 'ChainList'; id: string }> = [];
+  const tags: Array<{ type: 'TaskLog' | 'Task' | 'TaskComments' | 'ChainTasks' | 'Chain' | 'ChainList' | 'Delivery'; id: string }> = [];
   if (taskId) {
+    tags.push({ type: 'Delivery', id: `task:${taskId}` });
     tags.push({ type: 'Task', id: taskId });
     tags.push({ type: 'TaskLog', id: taskId });
     if (includeComments) tags.push({ type: 'TaskComments', id: taskId });
   }
   if (chainId) {
+    tags.push({ type: 'Delivery', id: `chain:${chainId}` });
     tags.push({ type: 'ChainTasks', id: chainId });
     tags.push({ type: 'Chain', id: chainId });
   }
@@ -803,10 +805,15 @@ export const tasksApi = heimdallApi.injectEndpoints({
           const data = unwrapData(await cookieJsonFetch(deliveryPagePath('task-chains', chainId, cursor), { signal }));
           if (!data || (data.items != null && !Array.isArray(data.items))) throw new Error('Invalid chain delivery response');
           return { data };
-        } catch {
-          return { error: { status: 'CUSTOM_ERROR', error: 'Could not load delivery' } };
+        } catch (error) {
+          return { error: customQueryError(error) };
         }
       },
+      providesTags: (result, _error, { chainId }) => [
+        { type: 'Delivery', id: `chain:${chainId}` },
+        ...[...new Set(result?.items?.flatMap((task) => task.refs?.map((ref) => ref.bridge_id) || []))]
+          .map((id) => ({ type: 'Delivery' as const, id: `bridge:${id}` })),
+      ],
     }),
     fetchDeliveryDetails: build.query<DeliveryDetails, DeliveryDetailsRequest>({
       queryFn: async (args, { signal }) => {
@@ -822,17 +829,27 @@ export const tasksApi = heimdallApi.injectEndpoints({
           return { data: { v: 1, status: 'unavailable', unavailable_reason: null, as_of: null } };
         }
       },
+      providesTags: (_result, _error, { chainId, taskId }) => [
+        { type: 'Delivery', id: `${taskId ? 'chain-tasks' : 'chain'}:${chainId}` },
+        ...(taskId ? [{ type: 'Delivery' as const, id: `task:${taskId}` }] : []),
+      ],
     }),
-    fetchTaskDelivery: build.query<TaskDelivery, { taskId: string; cursor?: string }>({
+    fetchTaskDelivery: build.query<TaskDelivery, { taskId: string; chainId?: string; cursor?: string }>({
       queryFn: async ({ taskId, cursor }, { signal }) => {
         try {
           const data = unwrapData(await cookieJsonFetch(deliveryPagePath('tasks', taskId, cursor), { signal }));
           if (data?.task?.task_id !== taskId) throw new Error('Invalid ticket delivery response');
           return { data };
-        } catch {
-          return { error: { status: 'CUSTOM_ERROR', error: 'Could not load ticket delivery' } };
+        } catch (error) {
+          return { error: customQueryError(error) };
         }
       },
+      providesTags: (result, _error, { taskId, chainId }) => [
+        { type: 'Delivery', id: `task:${taskId}` },
+        ...(chainId ? [{ type: 'Delivery' as const, id: `chain-tasks:${chainId}` }] : []),
+        ...[...new Set(result?.task.refs?.map((ref) => ref.bridge_id))]
+          .map((id) => ({ type: 'Delivery' as const, id: `bridge:${id}` })),
+      ],
     }),
     ticketOwnerAction: build.mutation<TicketActionResult, { chainId: string; taskId: string; input: TicketActionInput }>({
       queryFn: async ({ taskId, input }, { signal }) => {
