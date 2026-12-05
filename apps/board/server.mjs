@@ -7,6 +7,7 @@ import express from "express";
 import { WebSocket, WebSocketServer } from "ws";
 import { BoardError, createCompactBoard } from "./compact.mjs";
 import { createBoardExporter } from "./export.mjs";
+import { createCheckpoint, deletionTimes, idleMs } from "./checkpoint.mjs";
 
 const maxEditBytes = 1024 * 1024;
 const maxSceneBytes = 4 * 1024 * 1024;
@@ -25,6 +26,12 @@ try {
 } catch (error) {
   if (error.code !== "ENOENT") throw error;
 }
+
+scene.generation ??= 0;
+if (!Number.isSafeInteger(scene.generation) || scene.generation < 0) throw new Error("Invalid Board generation");
+scene.deletedAt = deletionTimes(scene.elements, scene.deletedAt);
+const sceneView = () => ({ revision: scene.revision, generation: scene.generation, elements: scene.elements });
+let lastEdit = Date.now();
 
 const app = express();
 app.disable("x-powered-by");
@@ -67,7 +74,7 @@ function userFocus(input) {
 }
 const elementId = /^[A-Za-z0-9_-]{1,128}$/;
 const unsupported = new Set(["image", "embeddable", "iframe"]);
-const compact = createCompactBoard({ readScene: () => scene, editScene: (patches) => commit(patches, true) });
+const compact = createCompactBoard({ readScene: () => scene, editScene: (patches) => commit(patches, true, scene.generation) });
 const exporter = createBoardExporter({
   origin: () => `http://127.0.0.1:${server.address().port}`,
   snapshot: (input) => {
@@ -114,10 +121,43 @@ function send(peer, message) {
   peer.send(message);
 }
 
-function commit(changes, fromAgent = false) {
+function save(next) {
+  const saved = JSON.stringify(next);
+  if (Buffer.byteLength(saved) > maxSceneBytes) throw new Error("Board is full");
+  writeFileSync(path + ".tmp", saved, { mode: 0o600 });
+  renameSync(path + ".tmp", path);
+}
+
+function compactIfIdle() {
+  if (Date.now() - lastEdit < idleMs) return;
+  try {
+    const checkpoint = createCheckpoint(scene);
+    if (!checkpoint) return;
+    save(checkpoint.next);
+    scene = checkpoint.next;
+    compact.resetHistory();
+    const message = JSON.stringify({ type: "snapshot", checkpoint: true, ...sceneView() });
+    for (const peer of sockets.clients) send(peer, message);
+    for (const notify of waiting) notify();
+    console.log(JSON.stringify({ event: "checkpoint", revision: scene.revision,
+      generation: scene.generation, removed: checkpoint.removed, reclaimedBytes: checkpoint.reclaimedBytes }));
+  } catch (error) {
+    console.error("Board checkpoint failed:", error.message);
+  }
+}
+// Also discovers tombstones that age out while nobody is editing.
+setInterval(compactIfIdle, 30_000).unref();
+setTimeout(compactIfIdle, idleMs).unref();
+
+function commit(changes, fromAgent = false, generation) {
+  if ((generation !== undefined || scene.generation > 0) && generation !== scene.generation) {
+    throw new BoardError(409, "Board checkpoint changed. Read the scene again before editing.",
+      { reset: true, generation: scene.generation });
+  }
   if (!Array.isArray(changes)) throw new Error("elements must be an array");
   const elements = new Map(scene.elements.map((element) => [element.id, element]));
   const applied = [];
+  const deletedAt = new Map(Object.entries(scene.deletedAt));
   for (let element of changes) {
     if (!element || !elementId.test(element.id ?? "") ||
         typeof element.type !== "string" || unsupported.has(element.type)) {
@@ -145,22 +185,24 @@ function commit(changes, fromAgent = false) {
     }
     if (current && (element.version < current.version ||
         (element.version === current.version && element.versionNonce >= current.versionNonce))) continue;
+    if (element.isDeleted) {
+      if (!current?.isDeleted) deletedAt.set(element.id, Date.now());
+    } else deletedAt.delete(element.id);
     elements.set(element.id, element);
     applied.push(element);
   }
   if (applied.length === 0) return scene;
 
-  const next = { revision: scene.revision + 1, elements: [...elements.values()] };
-  const saved = JSON.stringify(next);
-  if (Buffer.byteLength(saved) > maxSceneBytes) throw new Error("Board is full");
-  writeFileSync(path + ".tmp", saved, { mode: 0o600 });
-  renameSync(path + ".tmp", path);
+  const next = { revision: scene.revision + 1, generation: scene.generation,
+    elements: [...elements.values()], deletedAt: Object.fromEntries(deletedAt) };
+  save(next);
+  lastEdit = Date.now();
   const previous = scene;
   scene = next;
   compact.remember(previous, next, applied);
   if (focus?.target && !scene.elements.some((element) =>
       element.id === focus.target.id && !element.isDeleted)) publishFocus(null);
-  const message = JSON.stringify({ type: "change", revision: scene.revision, elements: applied });
+  const message = JSON.stringify({ type: "change", revision: scene.revision, generation: scene.generation, elements: applied });
   for (const peer of sockets.clients) send(peer, message);
   for (const notify of waiting) notify();
   return scene;
@@ -168,7 +210,7 @@ function commit(changes, fromAgent = false) {
 
 sockets.on("connection", (peer) => {
   peer.on("error", () => peer.terminate());
-  send(peer, JSON.stringify({ type: "snapshot", ...scene }));
+  send(peer, JSON.stringify({ type: "snapshot", ...sceneView() }));
   send(peer, JSON.stringify({ type: "focus", ...focusState() }));
   peer.on("message", (data, binary) => {
     if (binary) return peer.close(1003, "Expected JSON");
@@ -183,18 +225,19 @@ sockets.on("connection", (peer) => {
         }
         return;
       }
-      const { elements } = input;
-      commit(elements);
+      const { elements, generation } = input;
+      commit(elements, false, generation);
       // The sender also gets the authoritative form when its update loses a race.
       const ids = new Set(elements.map((element) => element.id));
       send(peer, JSON.stringify({
         type: "ack",
         revision: scene.revision,
+        generation: scene.generation,
         elements: scene.elements.filter((element) => ids.has(element.id)),
       }));
     } catch (error) {
-      send(peer, JSON.stringify({ type: "error", message: error.message }));
-      send(peer, JSON.stringify({ type: "snapshot", ...scene }));
+      send(peer, JSON.stringify({ type: "error", message: error.message, ...(error.details ?? {}) }));
+      send(peer, JSON.stringify({ type: "snapshot", ...sceneView() }));
     }
   });
 });
@@ -219,8 +262,8 @@ function waitForChange(response, value, listeners = waiting) {
 }
 app.get("/api/scene", (request, response) => {
   const after = Number(request.query.after ?? -1);
-  if (after !== scene.revision) return response.json(scene);
-  waitForChange(response, () => scene);
+  if (after !== scene.revision) return response.json(sceneView());
+  waitForChange(response, sceneView);
 });
 app.post("/api/board", express.json({ limit: 16 * 1024 }), async (request, response, next) => {
   try {
@@ -264,9 +307,10 @@ app.get("/api/exports/:file", (request, response) => {
 });
 app.post("/api/scene", express.json({ limit: maxEditBytes }), (request, response) => {
   try {
-    response.json(commit(request.body?.elements, true));
+    commit(request.body?.elements, true, request.body?.generation);
+    response.json(sceneView());
   } catch (error) {
-    response.status(400).json({ error: error.message });
+    response.status(error.status ?? 400).json({ error: error.message, ...(error.details ?? {}) });
   }
 });
 app.use("/api/board", (error, _request, response, _next) => {

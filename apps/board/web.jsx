@@ -73,6 +73,7 @@ function Annotation({ api, onComplete }) {
 
 function Board() {
   const [api, setApi] = useState(null);
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
   const [status, setStatus] = useState("Connecting…");
   const [ready, setReady] = useState(false);
   const [notice, setNotice] = useState("");
@@ -83,6 +84,7 @@ function Board() {
   const socket = useRef(null);
   const observed = useRef(new Map());
   const hydrated = useRef(false);
+  const generation = useRef(null);
 
   useEffect(() => {
     if (!api) return;
@@ -121,13 +123,32 @@ function Board() {
           return;
         }
         if (message.type === "snapshot") {
+          hydrated.current = false;
+          const nextGeneration = message.generation ?? 0;
+          if (generation.current !== null && generation.current !== nextGeneration) {
+            generation.current = nextGeneration;
+            setReady(false);
+            setApi(null);
+            setCanvasEpoch((value) => value + 1);
+            setNotice("Board cleanup checkpoint: undo history and active gestures have been reset.");
+            peer.close();
+            return;
+          }
+          generation.current = nextGeneration;
+          api.history.clear();
           render(message.elements);
+          api.history.clear();
           hydrated.current = true;
           setReady(true);
           setStatus("Live");
           return;
         }
         if (message.type !== "change" && message.type !== "ack") return;
+        if ((message.generation ?? 0) !== generation.current) {
+          hydrated.current = false;
+          peer.close();
+          return;
+        }
         const elements = new Map(api.getSceneElementsIncludingDeleted()
           .filter(supported).map((element) => [element.id, element]));
         let changed = false;
@@ -203,7 +224,7 @@ function Board() {
       clock(element) !== observed.current.get(element.id));
     if (!edited.length) return;
     for (const element of edited) observed.current.set(element.id, clock(element));
-    peer.send(JSON.stringify({ elements: edited }));
+    peer.send(JSON.stringify({ elements: edited, generation: generation.current }));
   }
 
   return (
@@ -222,6 +243,7 @@ function Board() {
       {notice && <div role="status" className="notice">{notice}</div>}
       <section className="canvas" ref={canvas} aria-label="Shared Excalidraw canvas">
         <Excalidraw
+          key={canvasEpoch}
           excalidrawAPI={setApi}
           onChange={publish}
           viewModeEnabled={!ready}

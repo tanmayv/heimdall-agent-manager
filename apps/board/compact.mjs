@@ -24,7 +24,7 @@ function validateFields(input, op) {
   if (!allowed || !Array.isArray(allowed)) {
     throw new BoardError(400, "Expected find, snapshot, set, or watch");
   }
-  const unexpected = Object.keys(input).find((key) => key !== "op" && !allowed.includes(key));
+  const unexpected = Object.keys(input).find((key) => key !== "op" && key !== "generation" && !allowed.includes(key));
   if (unexpected) throw new BoardError(400, `Unknown ${op} field: ${unexpected}`);
 }
 
@@ -153,24 +153,29 @@ export function createCompactBoard({ readScene, editScene }) {
 
   function getChanges(request) {
     const scene = readScene();
-    if (request.after === undefined) return { rev: scene.revision };
+    const generation = scene.generation ?? 0;
+    if (request.after === undefined) return { rev: scene.revision, generation };
+    if ((request.generation !== undefined || generation > 0) && request.generation !== generation) {
+      return { rev: scene.revision, generation, reset: true };
+    }
     const after = integer(request.after, "cursor", 0);
     if (after > scene.revision ||
         (after < scene.revision && (history.length === 0 || history[0].rev > after + 1))) {
-      return { rev: scene.revision, reset: true };
+      return { rev: scene.revision, generation, reset: true };
     }
     const batches = history.filter(({ rev }) => rev > after).map(({ rev, changes }) => ({
       rev, changes: changes.filter(({ frames }) => !request.frame || frames.includes(request.frame))
         .map(({ event }) => event),
     })).filter(({ changes }) => changes.length);
-    return { rev: scene.revision, batches };
+    return { rev: scene.revision, generation, batches };
   }
 
   function normalizeWatch(input) {
     validateFields(input, "watch");
     const { id } = frameSelector(input, liveElements(readScene())) ?? {};
     if (input.after !== undefined) integer(input.after, "cursor", 0);
-    return { after: input.after, frame: id };
+    if (input.generation !== undefined) integer(input.generation, "generation", 0);
+    return { after: input.after, frame: id, generation: input.generation };
   }
 
   function operate(input) {
@@ -179,6 +184,9 @@ export function createCompactBoard({ readScene, editScene }) {
     }
     validateFields(input, input.op);
     const scene = readScene();
+    if (input.generation !== undefined && integer(input.generation, "generation", 0) !== (scene.generation ?? 0)) {
+      throw new BoardError(409, "Board checkpoint changed", { generation: scene.generation ?? 0, reset: true });
+    }
     if (input.rev !== undefined && integer(input.rev, "revision", 0) !== scene.revision) {
       throw new BoardError(409, "Board revision changed", { rev: scene.revision });
     }
@@ -201,7 +209,7 @@ export function createCompactBoard({ readScene, editScene }) {
       const items = [...byId.values()].filter(matches);
       const found = items.slice(offset, offset + limit).map((element) => summary(element, byId, input.bounds === true));
       return {
-        rev: scene.revision, ...(frameInfo ? { frame: frameInfo } : {}), elements: found,
+        rev: scene.revision, generation: scene.generation ?? 0, ...(frameInfo ? { frame: frameInfo } : {}), elements: found,
         ...(offset + limit < items.length ? { next: offset + limit } : {}),
       };
     }
@@ -211,8 +219,8 @@ export function createCompactBoard({ readScene, editScene }) {
       }
       const elements = [...byId.values()].filter(inScope);
       return input.format === "raw"
-        ? { rev: scene.revision, frame, elements }
-        : { rev: scene.revision, frame: summary(frame, byId, true), elements: elements.map((e) => summary(e, byId, true)) };
+        ? { rev: scene.revision, generation: scene.generation ?? 0, frame, elements }
+        : { rev: scene.revision, generation: scene.generation ?? 0, frame: summary(frame, byId, true), elements: elements.map((e) => summary(e, byId, true)) };
     }
     if (input.op !== "set") throw new BoardError(400, "Expected find, snapshot, or set");
 
@@ -268,7 +276,7 @@ export function createCompactBoard({ readScene, editScene }) {
         baseNonce: element.versionNonce, ...fields }];
     });
     const next = patches.length ? editScene(patches) : scene;
-    return { updated: patches.length, rev: next.revision };
+    return { updated: patches.length, rev: next.revision, generation: next.generation ?? 0 };
   }
 
   function resolveTarget(input) {
@@ -305,5 +313,6 @@ export function createCompactBoard({ readScene, editScene }) {
     return result;
   }
 
-  return { operate, remember, normalizeWatch, getChanges, resolveTarget };
+  return { operate, remember, normalizeWatch, getChanges, resolveTarget,
+    resetHistory: () => { history.length = 0; historyBytes = 0; } };
 }

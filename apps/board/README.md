@@ -190,3 +190,65 @@ shape, a whole frame, several unrelated shapes, and empty space while watching
 confirm the scene revision is unchanged. Pan or zoom while a marker is active
 to check anchoring. A signed-in app browser is needed to verify the private
 gateway; an Apps script can independently verify the compact operations.
+
+## Deleted-element cleanup and generations
+
+Board keeps deletion records for at least ten minutes. Once editing has been
+idle for five seconds, cleanup can replace the saved scene atomically if expired
+records total at least 256 KiB, or at least 64 KiB while the saved scene is
+3 MiB or larger. Eligibility is checked five seconds after startup and every
+30 seconds thereafter. Active editing defers cleanup. Live records and recent
+deletions are retained verbatim.
+
+Deletion age uses server-owned timestamps, persisted separately from elements.
+Existing legacy deletion records use their saved update time on first load;
+missing, invalid, or future timestamps start their retention window at load.
+New browser/agent deletes are timed by the server, so a supplied element update
+time cannot age a new deletion prematurely. Logs report checkpoint revision,
+generation, deleted-record count, and reclaimed bytes without element contents.
+
+A checkpoint increments both the scene revision and its persisted `generation`.
+Connected browsers replace their canvas instance and resync before editing,
+discarding active gestures and undo/replay history. Recent deletes support normal
+undo before that checkpoint; their records survive it, but the browser's old undo
+stack does not. Pruned records cannot be recovered through Board undo. Reloading
+or reconnecting also clears stale undo history. An older app tab must reload
+after rollout before it can edit a compacted board.
+
+Raw reads now return `generation` with `revision` and `elements`. For every raw
+edit, send the generation from the scene used to prepare the patch:
+
+```json
+{
+  "generation": 1,
+  "elements": [
+    {
+      "id": "shape-id",
+      "type": "rectangle",
+      "baseVersion": 4,
+      "baseNonce": 123456,
+      "strokeColor": "#1d4ed8"
+    }
+  ]
+}
+```
+
+Before the first checkpoint (generation zero), legacy edits remain compatible.
+After it, an omitted or stale generation returns HTTP 409 with `reset: true`
+and the current generation, without any partial write. Read the scene again
+and reconsider the edit; never stamp an old patch with a newly read generation
+without reconciling its target. The Apps scene script passes the supplied edit
+unchanged and does not silently add a generation. The live browser write path
+uses the same fence.
+
+Compact reads and edits return the generation. A compact operation can include
+it as a precondition. An unbound compact `set` still works because it resolves
+only existing live targets and cannot add or resurrect an element. Compact
+watches carry `generation` alongside `after`; an old or missing generation on
+a post-checkpoint cursor returns `reset: true`. Read a fresh snapshot after a
+reset. The Apps compact watch carries the returned generation automatically.
+Raw scene watches receive the new full checkpoint through its new revision.
+
+The 4 MiB scene and 1 MiB edit limits remain in force. Cleanup affects only the
+active saved scene; exported copies and separate backup/history systems are
+unchanged.

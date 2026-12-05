@@ -50,6 +50,7 @@ if (action === "compact") {
       }
       if (result.reset) break;
       body.after = body.op === "focus" ? result.cursor : result.rev;
+      if (body.op !== "focus") body.generation = result.generation;
     } while (Date.now() < deadline);
   }
 } else if (action === "edit") {
