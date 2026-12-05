@@ -26,13 +26,13 @@ hint_route_test_end :: proc(previous: bool) {
 	delete(bridge_hint_queue.entries)
 	bridge_hint_queue.entries = nil
 }
-hint_route_test_reserve :: proc(t: ^testing.T, instance, conversation, msg, citation: string) -> string {
+hint_route_test_reserve :: proc(t: ^testing.T, instance, conversation, msg, citation: string, generation := i64(-1)) -> string {
 	now := time.now()
 	tick := time.tick_now()
 	_, admitted := bridge_hint_offer(&bridge_hint_queue,{instance,conversation,msg,platform.format_rfc3339_utc(now),tick,0})
 	req,picked := bridge_hint_take(&bridge_hint_queue,now,tick)
 	if !testing.expect(t,admitted && picked && req.message == msg) do return ""
-	if !testing.expect(t,bridge_hint_reserve(&bridge_hint_queue,req.serial,{{id=citation}})) do return ""
+	if !testing.expect(t,bridge_hint_reserve(&bridge_hint_queue,req.serial,{{id=citation}},generation=generation)) do return ""
 	bridge_hint_finish(&bridge_hint_queue,req.serial)
 	return bridge_hint_notice_id(req)
 }
@@ -66,11 +66,18 @@ message_recall_pty_dropped_hint_can_be_discovered_again :: proc(t:^testing.T) {
 	env:=pty_test_begin("hint-pty-dispatch");defer pty_test_end(&env)
 	instance :: "inst_pty_hint_dispatch"
 	room :: "chat_hint_pty_dispatch"
-	citation :: "ktop_18ee000000000123:section:1"
+	topic :: "ktop_18ee000000000123"
+	citation :: topic + ":section:1"
+	state: Task_Chain_Search_State
+	defer task_chain_search_index_close(&state.index)
+	if !testing.expect(t,prompt_test_add(&state,{
+		{kind="topic-section",id=topic,part=1,title="Older repair",owner_user_id="owner"},
+	})) { return }
+	state.vault_generation = 8
 	defer bridge_runtime_set_status(instance,"stopped","idle")
 	defer hint_route_test_forget(room)
 	pty_test_activity(instance,"idle","pane_diff")
-	one:=hint_route_test_reserve(t,instance,room,"msg_first",citation)
+	one:=hint_route_test_reserve(t,instance,room,"msg_first",citation,state.vault_generation)
 	if one=="" do return
 	testing.expect(t,bridge_runtime_submit(instance,{kind=.Notification,id=one,text="Context you may need",origin=RECALL_HINT_NOTICE}))
 	testing.expect_value(t,len(bridge_hint_pending_citations(&bridge_hint_queue,room)),1)
@@ -80,13 +87,19 @@ message_recall_pty_dropped_hint_can_be_discovered_again :: proc(t:^testing.T) {
 	testing.expect_value(t,len(pty_test_queued(instance)),0)
 	testing.expect_value(t,len(pty_test_ops),0)
 	testing.expect(t,!hint_route_test_seen(room,citation))
-	two:=hint_route_test_reserve(t,instance,room,"msg_second",citation)
+	bridge_hint_flush_topic_usage(&bridge_hint_queue,&state)
+	testing.expect_value(t,hint_test_topic_uses(&state.index,topic),i64(0))
+	two:=hint_route_test_reserve(t,instance,room,"msg_second",citation,state.vault_generation)
 	if two=="" do return
 	testing.expect(t,bridge_runtime_submit(instance,{kind=.Notification,id=two,text="Context you may need",origin=RECALL_HINT_NOTICE}))
 	bridge_inbox_drain_shared(instance,bridge_runtime_now_ms()+10_000)
 	testing.expect(t,strings.contains(pty_test_trace(),"Context you may need"))
 	testing.expect(t,hint_route_test_seen(room,citation))
 	testing.expect_value(t,len(bridge_hint_pending_citations(&bridge_hint_queue,room)),0)
+	testing.expect(t,hint_test_topic_uses(&state.index,topic)==0,"the dispatcher does not write to the index")
+	bridge_hint_flush_topic_usage(&bridge_hint_queue,&state)
+	bridge_hint_flush_topic_usage(&bridge_hint_queue,&state)
+	testing.expect(t,hint_test_topic_uses(&state.index,topic)==1,"only the dispatched hint counts, exactly once")
 }
 
 @(test)
@@ -243,4 +256,40 @@ message_recall_acp_primary_delivery_ignores_blocked_hint_worker :: proc(t:^testi
 	for &sample in samples do slice.sort(sample[:])
 	log.infof("ACP real fetch, input queue and ack median us disabled=%d enabled-blocked=%d",
 		i64(samples[0][4])/1000,i64(samples[1][4])/1000)
+}
+
+hint_test_topic_uses :: proc(index: ^Task_Chain_Search_Index, topic: string) -> i64 {
+	stmt: Task_Chain_Search_Stmt
+	if sqlite3_prepare_v2(index.db,"SELECT hits FROM recall_topic_usage WHERE topic_id=?",-1,&stmt,nil)!=TASK_CHAIN_SEARCH_SQLITE_OK do return -1
+	defer sqlite3_finalize(stmt)
+	if !task_chain_search_bind_text(stmt,1,topic) do return -1
+	rc:=sqlite3_step(stmt)
+	if rc==TASK_CHAIN_SEARCH_SQLITE_DONE do return 0
+	return sqlite3_column_int64(stmt,0) if rc==TASK_CHAIN_SEARCH_SQLITE_ROW else -1
+}
+
+@(test)
+message_recall_dispatched_topic_receipt_respects_vault_generation :: proc(t:^testing.T) {
+	q:=Recall_Hint_Queue{accepting=true,entries=make([dynamic]Recall_Hint_Entry,0,RECALL_HINT_CAPACITY,runtime.default_allocator())}
+	defer delete(q.entries)
+	defer bridge_hint_wipe(&q,false)
+	state:Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state,true)
+	topic :: "ktop_18ee000000000987"
+	citation :: topic + ":section:1"
+	if !testing.expect(t,prompt_test_add(&state,{
+		{kind="topic-section",id=topic,part=1,title="Repair",owner_user_id="owner"},
+	})) { return }
+	now,tick:=time.now(),time.tick_now()
+	state.vault_generation=7
+	_,admitted:=bridge_hint_offer(&q,{"inst_old","chat_old","msg_old",platform.format_rfc3339_utc(now),tick,0})
+	req,picked:=bridge_hint_take(&q,now,tick)
+	if !testing.expect(t,admitted && picked && bridge_hint_reserve(&q,req.serial,{{id=citation}},&state,generation=7)) do return
+	bridge_hint_notice_resolved(req.instance,bridge_hint_notice_id(req),true,&q,&state)
+	testing.expect(t,q.entries[0].topic_usage_pending)
+	// The receipt may sit with a worker while the vault epoch advances.
+	state.vault_generation=8
+	bridge_hint_flush_topic_usage(&q,&state)
+	testing.expect_value(t,hint_test_topic_uses(&state.index,topic),i64(0))
+	testing.expect(t,!q.entries[0].topic_usage_pending)
 }

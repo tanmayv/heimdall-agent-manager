@@ -24,7 +24,8 @@ Recall_Hint_Request :: struct {
 Recall_Hint_Entry :: struct {
 	req: Recall_Hint_Request,
 	phase: enum { Pending, Running, Finished },
-	replied, deliverable, dispatching: bool,
+	replied, deliverable, dispatching, topic_usage_pending: bool,
+	vault_generation: i64,
 	citations: [RECALL_MESSAGE_ITEMS]string,
 }
 Recall_Hint_Queue :: struct {
@@ -110,7 +111,7 @@ bridge_hint_take :: proc(q: ^Recall_Hint_Queue, now: time.Time, tick: time.Tick)
 	defer sync.mutex_unlock(&q.mu)
 	for i := len(q.entries)-1; i >= 0; i -= 1 {
 		entry := q.entries[i]
-		if entry.phase != .Running && !entry.dispatching && bridge_hint_expired(entry.req, now, tick) {
+		if entry.phase != .Running && !entry.dispatching && !entry.topic_usage_pending && bridge_hint_expired(entry.req, now, tick) {
 			if entry.phase == .Pending {
 				expired[count] = {queued=entry.req.queued,serial=entry.req.serial}
 				count += 1
@@ -303,7 +304,7 @@ bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration
 		armor, encrypted = bridge_encrypt_vault_text(advisory, &kr, context.temp_allocator)
 		if !encrypted do return .Vault_Locked
 	}
-	if !bridge_hint_reserve(q, req.serial, shown[:count]) {
+	if !bridge_hint_reserve(q, req.serial, shown[:count], generation=generation) {
 		return .Duplicate if bridge_hint_ticket(q, req.serial) else .Replied
 	}
 	id := bridge_hint_notice_id(req)
@@ -326,6 +327,7 @@ bridge_hint_worker :: proc() {
 	q := &bridge_hint_queue
 	for !sync.atomic_load(&q.stop) {
 		bridge_hint_drain_rejections(q)
+		bridge_hint_flush_topic_usage(q, &bridge_task_chain_search_state)
 		req, ok := bridge_hint_take(q, time.now(), time.tick_now())
 		if !ok { time.sleep(25*time.Millisecond); continue }
 		queued := time.tick_since(req.queued)
@@ -395,7 +397,7 @@ bridge_hint_pending_citations :: proc(q: ^Recall_Hint_Queue, conversation: strin
 	return out[:]
 }
 
-bridge_hint_reserve :: proc(q: ^Recall_Hint_Queue, serial: u64, hits: []Task_Chain_Search_Hit, index_state: ^Task_Chain_Search_State = nil) -> bool {
+bridge_hint_reserve :: proc(q: ^Recall_Hint_Queue, serial: u64, hits: []Task_Chain_Search_Hit, index_state: ^Task_Chain_Search_State = nil, generation := i64(-1)) -> bool {
 	sync.mutex_lock(&q.mu)
 	defer sync.mutex_unlock(&q.mu)
 	now, tick := time.now(), time.tick_now()
@@ -416,6 +418,7 @@ bridge_hint_reserve :: proc(q: ^Recall_Hint_Queue, serial: u64, hits: []Task_Cha
 		for hit, i in hits[:min(len(hits),len(row.citations))] {
 			row.citations[i] = strings.clone(hit.id,runtime.default_allocator())
 		}
+		row.vault_generation = generation
 		row.deliverable = true
 		return true
 	}
@@ -445,6 +448,12 @@ bridge_hint_notice_resolved :: proc(instance, notice_id: string, delivered: bool
 			sync.mutex_unlock(&state.message_recall_seen_mu)
 		}
 		for &id in row.citations {
+			// Keep only the delivered topic IDs for a worker to account for.
+			// Never take the index write lock from a runtime dispatcher.
+			if delivered && row.vault_generation >= 0 && recall_topic_citation_id(id) != "" {
+				row.topic_usage_pending = true
+				continue
+			}
 			delete(id,runtime.default_allocator())
 			id = ""
 		}
@@ -477,5 +486,38 @@ bridge_hint_notice_retry :: proc(instance, notice_id: string) {
 			row.dispatching = false
 			return
 		}
+	}
+}
+
+Recall_Hint_Topic_Usage :: struct {
+	generation: i64,
+	citations: [RECALL_MESSAGE_ITEMS]string,
+}
+
+// Transfer a receipt once. The worker owns the heap IDs after dropping the
+// queue lock, so the index write cannot block a notice dispatcher.
+bridge_hint_take_topic_usage :: proc(q: ^Recall_Hint_Queue) -> (Recall_Hint_Topic_Usage, bool) {
+	sync.mutex_lock(&q.mu)
+	defer sync.mutex_unlock(&q.mu)
+	for &row in q.entries {
+		if !row.topic_usage_pending do continue
+		receipt := Recall_Hint_Topic_Usage{row.vault_generation, row.citations}
+		row.topic_usage_pending = false
+		row.citations = {}
+		return receipt, true
+	}
+	return {}, false
+}
+
+bridge_hint_flush_topic_usage :: proc(q: ^Recall_Hint_Queue, state: ^Task_Chain_Search_State) {
+	// Bound a worker pass so it returns to waiting hint queries.
+	for _ in 0..<RECALL_HINT_CAPACITY {
+		receipt, ok := bridge_hint_take_topic_usage(q)
+		if !ok do return
+		defer for id in receipt.citations do delete(id, runtime.default_allocator())
+		sync.rw_mutex_lock(&state.mutex)
+		defer sync.rw_mutex_unlock(&state.mutex)
+		if state.vault_locked || state.vault_generation != receipt.generation do continue
+		for id in receipt.citations do if id != "" do recall_topic_record_use(&state.index, id)
 	}
 }
