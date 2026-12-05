@@ -1,9 +1,14 @@
 # Bridge-local embedding model
 
-Each Bridge starts with embeddings off. Home → Fleet → expand a Bridge → Local
-search embeddings shows the selection, current state, and idle-only control.
-The selection is separate from Fleet Apply for agent runtimes. The Bridge must
-be online to read or save it.
+Each Bridge starts with embeddings off. Settings → Bridges → <bridge> →
+Semantic search has one On / Off switch: On selects the `small` tier. Idle-only
+is suggested from the host type (on for macOS and the desktop app's own Bridge,
+off for other hosts) and can be changed under Details. The section shows the
+state in words (Downloading model 12 MB / 25 MB, Building vectors 1,240 /
+8,000, Ready, or the failure reason) and is disabled with the reason on Windows
+and Termux/Android Bridges. Home → Fleet links to this page; the setting is
+separate from Fleet Apply for agent runtimes. The Bridge must be online to read
+or save it. The CLI below sets any tier, including `medium` and `large`.
 
 ```sh
 ham-ctl bridge fleet embedding <bridge-id>

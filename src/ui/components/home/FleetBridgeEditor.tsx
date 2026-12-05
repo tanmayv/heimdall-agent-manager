@@ -140,9 +140,11 @@ export function FleetBridgeEditor({ bridge, settings, catalog, agents, initially
           <Button size="sm" variant="secondary" leading={<Icon name="plus" size="sm" />} disabled={disabled || !available.length} data-debug-id={`home-fleet-add-override-${bridge.id}`} onClick={() => change({ ...draft, overrides: [...draft.overrides, { agent_id: available[0].agent_id, runtime: { ...draft.default_runtime } }] })}>Add override</Button>
         </div>
         {/* EMB-5: semantic search is set on the bridge's settings page, not here. */}
-        <Text as="p" role="body-sm" tone="muted" className="home-fleet-semantic-link">
-          <Link href={buildRouteHash('/settings/bridges', `bridge=${encodeURIComponent(bridge.id)}`)} data-debug-id={`home-fleet-semantic-link-${bridge.id}`}>Semantic search settings</Link> for this bridge
-        </Text>
+        <div className="home-fleet-overrides">
+          <Text as="p" role="body-sm" tone="muted">
+            <Link href={buildRouteHash('/settings/bridges', `bridge=${encodeURIComponent(bridge.id)}`)} data-debug-id={`home-fleet-semantic-link-${bridge.id}`}>Semantic search settings</Link> for this bridge
+          </Text>
+        </div>
         {onApply && <div className="home-fleet-footer">
           {!settings.revision && <Text role="caption" tone="muted">Not configured yet. Existing chain settings stay in use until the first Apply.</Text>}
           {stale && <Text role="caption" tone="warning" data-debug-id={`home-fleet-conflict-${bridge.id}`}>Settings changed elsewhere. Your draft is kept. Reset to load the latest saved settings.</Text>}

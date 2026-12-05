@@ -7,7 +7,7 @@ import "core:strings"
 import "core:sync"
 import contracts "odin_test:contracts"
 
-// Live progress the Fleet UI shows: model download, vector backfill and the
+// Live progress the bridge settings page shows: model download, vector backfill and the
 // last failure. Reasons are fixed text, never prompt or index content.
 
 BRIDGE_EMBEDDING_DOWNLOAD_FAILED :: "The model download failed. It is retried in a minute."

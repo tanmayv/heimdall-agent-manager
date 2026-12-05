@@ -89,7 +89,7 @@ export function semanticStatus(reply: EmbeddingReply): SemanticStatus {
       return { state, tone: 'info', text: reply.status === 'locked' ? `${base}. Waiting for the vault to unlock.` : base, progress: pct(built, total) };
     }
     case 'ready':
-      return { state, tone: 'success', text: 'Ready' };
+      return { state, tone: 'success', text: 'Ready. Search ranks results by meaning and keywords.' };
     case 'unsupported':
       return { state, tone: 'warning', text: reply.last_error || 'Not available on this bridge. Search uses keywords only.' };
     case 'error':

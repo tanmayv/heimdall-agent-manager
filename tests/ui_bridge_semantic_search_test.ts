@@ -47,7 +47,7 @@ test('status reads as words from the EMB-4 fields', () => {
   assert.equal(build.text, 'Building vectors 1,240 / 8,000');
   assert.equal(build.progress, 16);
   assert.equal(semanticStatus(reply({ state: 'building', status: 'locked', vectors_total: 0 })).text, 'Building vectors. Waiting for the vault to unlock.');
-  assert.deepEqual(semanticStatus(reply({ state: 'ready', status: 'ready' })), { state: 'ready', tone: 'success', text: 'Ready' });
+  assert.deepEqual(semanticStatus(reply({ state: 'ready', status: 'ready' })), { state: 'ready', tone: 'success', text: 'Ready. Search ranks results by meaning and keywords.' });
   const failed = semanticStatus(reply({ state: 'error', last_error: 'The model download failed. It is retried in a minute.' }));
   assert.equal(failed.tone, 'danger');
   assert.equal(failed.text, 'The model download failed. It is retried in a minute.');
@@ -129,7 +129,7 @@ test('turning On saves the small tier with the suggested idle-only and shows pro
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
     assert.equal(view.q('-status').textContent, 'Building vectors 1,240 / 8,000');
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
-    assert.equal(view.q('-status').textContent, 'Ready');
+    assert.match(view.q('-status').textContent!, /^Ready\. /);
     assert.equal(view.container.querySelector('[role="progressbar"]'), null, 'no progress once Ready');
     assert.equal(view.q('').dataset.state, 'ready');
     const settled = view.requests.length;
@@ -182,7 +182,7 @@ test('a failure shows its reason and Check again re-reads; offline bridges are n
     assert.match(view.q('-pill').textContent!, /Failed/);
     fail = false;
     await click(view.q('-retry'));
-    assert.equal(view.q('-status').textContent, 'Ready');
+    assert.match(view.q('-status').textContent!, /^Ready\. /);
   } finally { view.close(); }
   const offline = await render({ online: false }, () => { throw new Error('must not fetch'); });
   try {
