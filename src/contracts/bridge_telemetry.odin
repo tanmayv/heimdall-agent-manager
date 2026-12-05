@@ -6,6 +6,13 @@ import "core:strings"
 BRIDGE_TELEMETRY_FRAME :: "bridge_telemetry_v1"
 BRIDGE_TELEMETRY_WINDOW_MS :: i64(30 * 60 * 1000)
 BRIDGE_TELEMETRY_GRACE_MS :: i64(2 * 60 * 1000)
+// Bridge and Hub wall clocks differ. The bridge holds a closed window for
+// SEND_DELAY past its own boundary, and the Hub accepts a window up to
+// EARLY_SKEW before its own boundary. Together with GRACE this tolerates a
+// bridge clock from about SEND_DELAY - GRACE (behind) to SEND_DELAY +
+// EARLY_SKEW (ahead) of the Hub's. Receipts keep one write per window.
+BRIDGE_TELEMETRY_SEND_DELAY_MS :: i64(60 * 1000)
+BRIDGE_TELEMETRY_EARLY_SKEW_MS :: i64(60 * 1000)
 BRIDGE_TELEMETRY_RETENTION_MS :: i64(90 * 24 * 60 * 60 * 1000)
 BRIDGE_TELEMETRY_MAX_BYTES :: 16 * 1024
 BRIDGE_TELEMETRY_MAX_ROWS :: 64
@@ -73,8 +80,15 @@ telemetry_window_start :: proc(unix_ms: i64) -> i64 {
 telemetry_batch_window_valid :: proc(start, now_ms: i64) -> bool {
 	if start < 0 || start % BRIDGE_TELEMETRY_WINDOW_MS != 0 do return false
 	// Subtract first so hostile timestamp input cannot overflow a window end.
-	if start > now_ms || now_ms - start < BRIDGE_TELEMETRY_WINDOW_MS do return false
+	if start > now_ms || now_ms - start < BRIDGE_TELEMETRY_WINDOW_MS - BRIDGE_TELEMETRY_EARLY_SKEW_MS do return false
 	return now_ms - start <= BRIDGE_TELEMETRY_WINDOW_MS + BRIDGE_TELEMETRY_GRACE_MS
+}
+
+// telemetry_batch_send_due reports whether the bridge may send a closed window
+// by its own clock: after SEND_DELAY past the window end, so a bridge clock
+// slightly ahead of the Hub's still lands inside the Hub's accepted range.
+telemetry_batch_send_due :: proc(start, now_ms: i64) -> bool {
+	return now_ms - start >= BRIDGE_TELEMETRY_WINDOW_MS + BRIDGE_TELEMETRY_SEND_DELAY_MS
 }
 
 telemetry_metric :: proc(name: string) -> (Telemetry_Metric, bool) {

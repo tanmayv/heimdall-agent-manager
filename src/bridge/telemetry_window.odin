@@ -123,7 +123,9 @@ bridge_telemetry_tick :: proc(conn: ^ws.Connection, now_ns: i64) {
 		s.requested = true
 		sync.cond_signal(&s.ready)
 	}
-	if s.pending.length == 0 {
+	// Hold a closed window past the boundary so a bridge clock that runs
+	// ahead of the Hub's does not send before the Hub considers it closed.
+	if s.pending.length == 0 || !contracts.telemetry_batch_send_due(s.pending.start, now_ns / 1_000_000) {
 		sync.mutex_unlock(&s.mutex)
 		return
 	}

@@ -161,7 +161,13 @@ test_telemetry_window_decode_and_hub_gate :: proc(t: ^testing.T) {
 	text := fmt.tprintf(`{{"type":"bridge_telemetry_v1","window_start_ms":%d,"rows":[{{"metric":"recall.query_count","count":2,"sum":2,"min":1,"max":1}}]}}`, start)
 	_, decoded := bridge_telemetry_decode(text, completed_at)
 	testing.expect(t, decoded, text)
-	_, early := bridge_telemetry_decode(text, completed_at - 1)
+	// A bridge clock slightly ahead of the Hub's (review scenario: 200 ms ahead,
+	// 30 ms network) still delivers its window.
+	_, skewed := bridge_telemetry_decode(text, completed_at - 170)
+	testing.expect(t, skewed, "batch slightly before the Hub's boundary is accepted")
+	_, skew_edge := bridge_telemetry_decode(text, completed_at - contracts.BRIDGE_TELEMETRY_EARLY_SKEW_MS)
+	testing.expect(t, skew_edge, "batch at the early-skew bound is accepted")
+	_, early := bridge_telemetry_decode(text, completed_at - contracts.BRIDGE_TELEMETRY_EARLY_SKEW_MS - 1)
 	_, expired := bridge_telemetry_decode(text, completed_at + contracts.BRIDGE_TELEMETRY_GRACE_MS + 1)
 	padding := strings.repeat(" ", contracts.BRIDGE_TELEMETRY_MAX_BYTES, context.temp_allocator)
 	_, too_long := bridge_telemetry_decode(strings.concatenate({text, padding}, context.temp_allocator), completed_at)

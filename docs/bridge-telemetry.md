@@ -9,9 +9,11 @@ before switching off and deleting stored metrics.
 The resource sampler runs off the liveness loop. A consenting bridge sends
 at most one `bridge_telemetry_v1` frame for each completed 30-minute UTC
 window on the authenticated runtime WebSocket. The Hub advertises support
-in `bridge_ready`, accepts the completed window up to two minutes late,
-and checks current consent and window uniqueness in the same write as
-the rollups. The heartbeat does not carry the resource statistics. No
+in `bridge_ready`. The Bridge sends a closed window one minute after its
+own boundary, and the Hub accepts it from one minute before its own
+boundary to two minutes after it, so small clock differences between the
+two do not drop windows. The Hub checks current consent and window
+uniqueness in the same write as the rollups. The heartbeat does not carry the resource statistics. No
 queries, messages, paths, or free-form labels enter the metric store.
 Rollups expire after 90 days and are purged on opt-out or revoke. Uptime
 uses Hub-observed connection transitions and does not require consent.
