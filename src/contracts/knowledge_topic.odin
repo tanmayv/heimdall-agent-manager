@@ -1,5 +1,8 @@
 package contracts
 
+import "core:encoding/json"
+import "core:unicode/utf8"
+
 // The Hub observes only routing metadata, the revision, and vault envelopes.
 // An append never supplies a replacement header or any existing section.
 TOPIC_PAGE_SIZE :: 32
@@ -182,7 +185,7 @@ Topic_Batch_Entry :: struct {
 	action, topic_id, scope, project_id, role, key, title, content: string,
 	expected_revision: i64,
 	pinned, verify, clear_sections: bool,
-	sections: []Topic_Section,
+	sections: []Topic_Section `json:"sections,omitempty"`,
 }
 
 Topic_Batch_Write :: struct {
@@ -206,4 +209,21 @@ Topic_Batch_Item_Error :: struct {
 Topic_Batch_Error_Details :: struct {
 	kind: string,
 	topics: []Topic_Batch_Item_Error,
+}
+
+// The native JSON convenience decoders stop at the first value. Also, the
+// tokenizer interprets a raw NUL as EOF. Mutation inputs must consume the
+// whole document, allowing only ordinary JSON whitespace after it.
+topic_batch_parse_document :: proc(raw: string) -> (json.Value, bool) {
+	if len(raw) == 0 || len(raw) > TOPIC_BATCH_BODY_LIMIT || !utf8.valid_string(raw) do return nil, false
+	for b in transmute([]byte)raw do if b == 0 do return nil, false
+	context.allocator = context.temp_allocator
+	p := json.make_parser_from_string(raw, .JSON, true, context.temp_allocator)
+	value, err := json.parse_value(&p)
+	if err != nil || p.curr_token.kind != .EOF do return nil, false
+	end := json.token_end_pos(p.prev_token).offset
+	for b in transmute([]byte)raw[end:] {
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' do return nil, false
+	}
+	return value, true
 }

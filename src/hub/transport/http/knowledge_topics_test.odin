@@ -197,6 +197,12 @@ test_knowledge_topic_batch_card_apply_stale_and_storage_rollback :: proc(t: ^tes
 	raw, _ := json.marshal(batch)
 	req := wire_agent_request(f, "", string(raw))
 	req.path = path
+	for suffix in ([]string{`{"second":true}`, "\x00", "\v"}) {
+		malformed := wire_cookie_request(f, "POST", path, strings.concatenate({string(raw),suffix}, context.temp_allocator))
+		refused := router_dispatch(&router, malformed)
+		testing.expect_value(t, refused.status, 400)
+	}
+	req.body = strings.concatenate({string(raw)," \t\r\n"}, context.temp_allocator)
 	resp := router_dispatch(&router, req)
 	envelope: struct {data: contracts.Topic_Batch_Result}
 	if !testing.expect(t, resp.status == 200 && json.unmarshal_string(resp.body, &envelope) == nil && envelope.data.card_id != "" &&

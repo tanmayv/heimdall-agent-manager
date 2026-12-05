@@ -103,9 +103,9 @@ ctl_topic_params :: proc(rest, args: []string) -> (string, contracts.Topic_Input
 ctl_v2_topic :: proc(endpoint, token: string, rest, args: []string) {
 	if len(rest) > 0 && rest[0] == "batch" {
 		input := ctl_topic_batch_params(rest, args)
-		raw, err := json.marshal(input, allocator=context.temp_allocator)
-		if err != nil || len(raw) > contracts.TOPIC_BATCH_BODY_LIMIT do ctl_topic_failure("could not encode topic batch within its size limit")
-		ctl_agent_call_exit(endpoint, token, "agent.topic.batch", string(raw))
+		raw, ok := topicvault.batch_rpc_payload(input)
+		if !ok do ctl_topic_failure("could not encode topic batch within its size limit")
+		ctl_agent_call_exit(endpoint, token, "agent.topic.batch", raw)
 		return
 	}
 	verb, row := ctl_topic_params(rest, args)
@@ -300,9 +300,8 @@ ctl_topic_batch_params :: proc(rest, args: []string) -> contracts.Topic_Batch_In
 	reason := option_value(args, "--reason", "")
 	if len(rest) != 1 || file == "" || strings.has_prefix(file, "--") do ctl_topic_failure("topic batch requires --file <json>")
 	if has_flag(args, "--reason") && (strings.trim_space(reason) == "" || strings.has_prefix(reason, "--")) do ctl_topic_failure("missing topic batch reason")
-	data, err := os.read_entire_file(file, context.temp_allocator)
-	input := contracts.Topic_Batch_Input{reason=reason}
-	if err != nil || !topicvault.batch_entries_decode(string(data), &input.entries) {
+	input, ok := topicvault.batch_read_file(file, reason)
+	if !ok {
 		ctl_topic_failure("batch file must be a JSON array of 1–64 topic entries within the size limit (see ham-ctl topic help)")
 	}
 	return input

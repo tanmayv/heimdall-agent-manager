@@ -73,8 +73,8 @@ knowledge_topics_batch_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		return respond_error(domain.domain_error(.Forbidden, "knowledge topic batches require an owner session or agent instance"), req.request_id)
 	}
 	batch: contracts.Topic_Batch_Write
-	if len(req.body) > contracts.TOPIC_BATCH_BODY_LIMIT ||
-	   json.unmarshal_string(req.body, &batch, allocator=context.temp_allocator) != nil {
+	root, valid := contracts.topic_batch_parse_document(req.body)
+	if _, object := root.(json.Object); !valid || !object || json.unmarshal_string(req.body, &batch, allocator=context.temp_allocator) != nil {
 		return respond_error(domain.domain_error(.Validation_Failed, "invalid sealed knowledge topic batch"), req.request_id)
 	}
 	result: contracts.Topic_Batch_Result

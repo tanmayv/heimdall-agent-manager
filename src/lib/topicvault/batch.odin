@@ -2,26 +2,39 @@ package topicvault
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import contracts "odin_test:contracts"
 import vault "odin_test:lib/vault"
 
+// These are the CLI's file and local RPC boundaries. The Bridge round-trip
+// test uses the same reader and encoder without launching a live agent.
+batch_read_file :: proc(file, reason: string) -> (contracts.Topic_Batch_Input, bool) {
+	data, err := os.read_entire_file(file, context.temp_allocator)
+	input := contracts.Topic_Batch_Input{reason=reason}
+	if err != nil || !batch_entries_decode(string(data), &input.entries) do return {}, false
+	return input, true
+}
+
+batch_rpc_payload :: proc(input: contracts.Topic_Batch_Input) -> (string, bool) {
+	raw, err := json.marshal(input, allocator=context.temp_allocator)
+	return string(raw), err == nil && len(raw) <= contracts.TOPIC_BATCH_BODY_LIMIT
+}
+
 // Decode the CLI file and the local RPC through the same strict entry schema.
 // Unrecognized edit fields must not silently turn a replacement into metadata.
 batch_entries_decode :: proc(raw: string, out: ^[]contracts.Topic_Batch_Entry) -> bool {
-	if len(raw) > contracts.TOPIC_BATCH_BODY_LIMIT do return false
-	root, err := json.parse_string(raw, .JSON, true, context.temp_allocator)
-	if err != .None || !batch_entries_shape_valid(root) do return false
+	root, valid := contracts.topic_batch_parse_document(raw)
+	if !valid || !batch_entries_shape_valid(root) do return false
 	if json.unmarshal_string(raw, out, allocator=context.temp_allocator) != nil do return false
 	batch_normalize_empty_sections(root.(json.Array), out^)
 	return true
 }
 
 batch_input_decode :: proc(raw: string, out: ^contracts.Topic_Batch_Input) -> bool {
-	if len(raw) > contracts.TOPIC_BATCH_BODY_LIMIT do return false
-	root, err := json.parse_string(raw, .JSON, true, context.temp_allocator)
+	root, valid := contracts.topic_batch_parse_document(raw)
 	obj, object := root.(json.Object)
-	if err != .None || !object || !batch_entries_shape_valid(obj["entries"]) do return false
+	if !valid || !object || !batch_entries_shape_valid(obj["entries"]) do return false
 	for name, value in obj {
 		switch name {
 		case "entries":
@@ -57,8 +70,7 @@ batch_entries_shape_valid :: proc(root: json.Value) -> bool {
 			case "pinned", "verify", "clear_sections":
 				if _, ok := value.(json.Boolean); !ok do return false
 			case "sections":
-				// The local RPC marshals an omitted slice as null.
-				if _, ok := value.(json.Array); !ok && value != nil do return false
+				if _, ok := value.(json.Array); !ok do return false
 			case: return false
 			}
 		}

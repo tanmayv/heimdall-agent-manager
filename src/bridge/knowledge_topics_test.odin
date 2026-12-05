@@ -1,6 +1,7 @@
 package main
 
 import "core:encoding/json"
+import "core:os"
 import "core:strings"
 import "core:testing"
 import contracts "odin_test:contracts"
@@ -158,11 +159,13 @@ bt_knowledge_batch_posts_one_sealed_proposal :: proc(t: ^testing.T) {
 			if strings.contains(string(b.encoded),plaintext) do return {}, .Invalid_Body
 		}
 		batch: contracts.Topic_Batch_Write
-		if json.unmarshal(b.encoded,&batch,allocator=context.temp_allocator) != nil || len(batch.writes) != 3 do return {}, .Invalid_Body
+		if json.unmarshal(b.encoded,&batch,allocator=context.temp_allocator) != nil || len(batch.writes) != 5 do return {}, .Invalid_Body
 		reason, opened := vault.open(batch.sealed_reason, &kr, context.temp_allocator)
 		replace, meta, create := batch.writes[0], batch.writes[1], batch.writes[2]
+		clear, empty := batch.writes[3], batch.writes[4]
 		if opened != .Ok || reason != "Confidential reason" || replace.action != "replace" || replace.expected_revision != 4 || len(replace.sections) != 1 ||
-		   meta.action != "metadata" || meta.expected_revision != 3 || len(meta.sections) != 0 || create.action != "create" {
+		   meta.action != "metadata" || meta.expected_revision != 3 || len(meta.sections) != 0 || create.action != "create" ||
+		   clear.action != "replace" || len(clear.sections) != 0 || empty.action != "replace" || len(empty.sections) != 0 {
 			return {}, .Invalid_Body
 		}
 		edited, unlocked := topicvault.open({header=replace.header,sealed_key=key,sections=replace.sections}, &kr)
@@ -176,11 +179,39 @@ bt_knowledge_batch_posts_one_sealed_proposal :: proc(t: ^testing.T) {
 	kt_batch_posts = 0
 	kr := kt_bridge_test_key()
 	defer vault.keyring_wipe(&kr)
-	reply := bridge_topic_rpc_with_key("req_batch","agent.topic.batch",`{"reason":"Confidential reason","entries":[
+	// Exercise the actual CLI's file reader and RPC encoding, not hand-written
+	// local parameters. Odin previously emitted sections:[] for omitted fields.
+	dir, err := os.mkdir_temp("", "ham-topic-batch-", context.temp_allocator)
+	if !testing.expect(t, err == nil) do return
+	defer os.remove_all(dir)
+	path := strings.concatenate({dir,"/sweep.json"}, context.temp_allocator)
+	file :: `[
 		{"action":"replace","topic_id":"ktop_one","expected_revision":4,"title":"Confidential title","content":"Confidential answer"},
 		{"action":"metadata","topic_id":"ktop_two","expected_revision":3,"verify":true},
-		{"action":"create","scope":"global","key":"secret-slug","title":"Confidential title"}
-	]}`,{instance_token="fixture"},probe,&kr)
+		{"action":"create","scope":"global","key":"secret-slug","title":"Confidential title"},
+		{"action":"replace","topic_id":"ktop_three","expected_revision":4,"clear_sections":true},
+		{"action":"replace","topic_id":"ktop_four","expected_revision":4,"sections":[]}
+	]`
+	if !testing.expect(t, os.write_entire_file(path, file + "\n") == nil) do return
+	input, read := topicvault.batch_read_file(path, "Confidential reason")
+	if !testing.expect(t, read) do return
+	params, encoded := topicvault.batch_rpc_payload(input)
+	if !testing.expect(t, encoded) do return
+	testing.expect(t, !strings.contains(params, `"sections"`), params)
+	rec := Bridge_Local_Agent_Token_Record{instance_token="fixture"}
+	for suffix in ([]string{`{"second":true}`, "\x00", "\v"}) {
+		bad_file := strings.concatenate({file,suffix}, context.temp_allocator)
+		if !testing.expect(t, os.write_entire_file(path, bad_file) == nil) do return
+		_, accepted := topicvault.batch_read_file(path, "")
+		testing.expect(t, !accepted, "CLI must refuse data after its batch array")
+		bad_params := strings.concatenate({params,suffix}, context.temp_allocator)
+		rejected := bridge_topic_rpc_with_key("req_batch", "agent.topic.batch", bad_params, rec, probe, &kr)
+		testing.expect(t, strings.contains(rejected, "topic_bad_request"), rejected)
+		delete(rejected)
+	}
+	testing.expect_value(t, kt_batch_posts, 0)
+	whitespace := strings.concatenate({params," \t\r\n"}, context.temp_allocator)
+	reply := bridge_topic_rpc_with_key("req_batch", "agent.topic.batch", whitespace, rec, probe, &kr)
 	defer delete(reply)
 	result: contracts.Topic_Batch_Result
 	testing.expect(t, bridge_topic_decode(reply,&result) && result.card_id == "crd_edit_batch", reply)
