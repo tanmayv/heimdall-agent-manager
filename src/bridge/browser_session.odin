@@ -340,6 +340,7 @@ Browser_Session :: struct {
 }
 
 browser_mu: sync.Mutex
+browser_launch_mu: sync.Mutex
 browser_sessions: [contracts.BROWSER_MAX_SESSIONS_PER_BRIDGE]^Browser_Session
 
 @(private = "file")
@@ -559,6 +560,7 @@ Browser_Worker :: struct {
 	history_request: int,
 	history_at: time.Tick, // Last history request, for the periodic title refresh.
 	close_requested: bool,
+	target_gone: bool, // Chromium confirmed the tab is closed.
 }
 
 BROWSER_TITLE_REFRESH :: 2 * time.Second
@@ -572,12 +574,12 @@ browser_next_id :: proc(w: ^Browser_Worker) -> int {
 	return w.next_id
 }
 
-// Waits for a reply to one setup request, folding events into the tab state.
+// Waits for the reply to one request; events in between are dropped.
 @(private = "file")
-browser_worker_wait :: proc(w: ^Browser_Worker, id: int, buf: ^[dynamic]byte) -> (Browser_CDP_Message, bool) {
+browser_cdp_wait_reply :: proc(conn: ^httpc.WebSocket, id: int, buf: ^[dynamic]byte, timeout := 10 * time.Second) -> (Browser_CDP_Message, bool) {
 	start := time.tick_now()
-	for time.tick_since(start) < 10 * time.Second {
-		complete, ok := stream_cdp_read(w.conn, buf)
+	for time.tick_since(start) < timeout {
+		complete, ok := stream_cdp_read(conn, buf)
 		if !ok do return {}, false
 		if !complete { time.sleep(2 * time.Millisecond); continue }
 		message: Browser_CDP_Message
@@ -587,6 +589,42 @@ browser_worker_wait :: proc(w: ^Browser_Worker, id: int, buf: ^[dynamic]byte) ->
 		if message.id == id do return message, message.error.code == 0
 	}
 	return {}, false
+}
+
+@(private = "file")
+browser_worker_wait :: proc(w: ^Browser_Worker, id: int, buf: ^[dynamic]byte) -> (Browser_CDP_Message, bool) {
+	return browser_cdp_wait_reply(w.conn, id, buf)
+}
+
+// A session that ends for any reason other than its tab closing must not
+// leave the tab behind: nothing in Heimdall would own it any more. Close it on
+// the session connection, or on a fresh verified one when that is broken (a
+// failed read leaves it mid-message).
+@(private = "file")
+browser_worker_release_target :: proc(w: ^Browser_Worker, profile: string, port: u16) {
+	if w.target == "" || w.target_gone do return
+	buf := make([dynamic]byte, context.temp_allocator)
+	id := browser_next_id(w)
+	if stream_cdp_command(w.conn, id, "", "Target.closeTarget", struct {targetId: string}{w.target}) {
+		if _, ok := browser_cdp_wait_reply(w.conn, id, &buf, 2 * time.Second); ok do return
+	}
+	conn, identity := stream_cdp_verified(port, profile)
+	if identity != .Verified {
+		fmt.eprintln("bridge browser: could not close an ended session's tab: browser unreachable")
+		return
+	}
+	defer httpc.websocket_close(&conn)
+	clear(&buf)
+	if !stream_cdp_command(&conn, 1, "", "Target.closeTarget", struct {targetId: string}{w.target}) ||
+	   !browser_close_reply_ok(&conn, &buf) {
+		fmt.eprintln("bridge browser: could not close an ended session's tab")
+	}
+}
+
+@(private = "file")
+browser_close_reply_ok :: proc(conn: ^httpc.WebSocket, buf: ^[dynamic]byte) -> bool {
+	_, ok := browser_cdp_wait_reply(conn, 1, buf, 2 * time.Second)
+	return ok
 }
 
 @(private = "file")
@@ -683,7 +721,10 @@ browser_worker_reply :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -
 			code = "navigation_failed"
 		}
 		browser_worker_result(w, p.command.command_id, ok, code)
-		if p.command.action == "close" && ok do return "closed"
+		if p.command.action == "close" && ok {
+			w.target_gone = true
+			return "closed"
+		}
 		_ = browser_request_history(w)
 		return
 	}
@@ -733,7 +774,10 @@ browser_session_worker :: proc(data: rawptr) {
 	}
 	defer if raw_data(profile) != raw_data(s.profile) do delete(profile)
 	if profile == "" || port == 0 { reason = "browser_unavailable"; return }
+	// Serialize so two first opens do not both launch Chromium.
+	sync.mutex_lock(&browser_launch_mu)
 	conn, ensured, problem := browser_ensure(profile, port, binary)
+	sync.mutex_unlock(&browser_launch_mu)
 	if ensured != .Ready {
 		fmt.eprintfln("bridge browser: shared browser unavailable: %s", problem)
 		reason = "browser_unavailable"
@@ -741,6 +785,7 @@ browser_session_worker :: proc(data: rawptr) {
 	}
 	defer httpc.websocket_close(&conn)
 	w.conn = &conn
+	defer browser_worker_release_target(&w, profile, port) // Runs before the close above.
 	buf := make([dynamic]byte)
 	defer delete(buf)
 
@@ -804,6 +849,8 @@ browser_session_worker :: proc(data: rawptr) {
 		} else if message.method != "" {
 			effect := browser_tab_apply_event(&w.tab, w.target, w.cdp_session, message)
 			if effect.ended != "" {
+				// Detach alone leaves the tab open; only destruction means it is gone.
+				if message.method == "Target.targetDestroyed" do w.target_gone = true
 				reason = "closed" if w.close_requested else effect.ended
 				return
 			}

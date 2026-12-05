@@ -412,4 +412,44 @@ test_browser_session_real_chromium :: proc(t: ^testing.T) {
 	testing.expectf(t, ok, "close: %s", code)
 	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool { return s.ended }), "session ends after close")
 	testing.expect_value(t, s.end_reason, "closed")
+
+	browser_test_error_exit_closes_tab(t, profile, port, binary, page_a)
+}
+
+@(private = "file")
+browser_test_page_count :: proc(profile: string, port: u16) -> int {
+	conn, identity := stream_cdp_verified(port, profile)
+	if identity != .Verified do return -1
+	defer httpc.websocket_close(&conn)
+	tabs, ok := stream_cdp_tabs(&conn)
+	return len(tabs) if ok else -1
+}
+
+// A session that fails after its tab exists must close the tab. An event
+// larger than the CDP read cap (a ~2 MB URL) breaks the session connection,
+// so this also covers closing over a fresh connection.
+@(private = "file")
+browser_test_error_exit_closes_tab :: proc(t: ^testing.T, profile: string, port: u16, binary, page: string) {
+	before := browser_test_page_count(profile, port)
+	if !testing.expect(t, before >= 0, "page count before") do return
+	s := new(Browser_Session, runtime.heap_allocator())
+	s.id = strings.clone(TEST_SESSION, runtime.heap_allocator())
+	s.owner = strings.clone("owner_1", runtime.heap_allocator())
+	s.state.session_id = s.id
+	s.profile, s.port, s.binary = profile, port, binary
+	browser_test_enqueue(s, "open2", "open", fmt.tprintf("file://%s", page))
+	worker := thread.create_and_start_with_data(s, browser_session_worker)
+	defer {
+		thread.join(worker)
+		thread.destroy(worker)
+		browser_session_free(s)
+	}
+	ok, code := browser_test_await_result(s, "open2")
+	if !testing.expectf(t, ok, "second open failed: %s", code) do return
+	testing.expect_value(t, browser_test_page_count(profile, port), before + 1)
+	huge := strings.concatenate({"data:text/html,", strings.repeat("a", 2_050_000, context.temp_allocator)}, context.temp_allocator)
+	browser_test_enqueue(s, "huge", "navigate", huge)
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool { return s.ended }, 20 * time.Second), "session ends on the oversize event")
+	testing.expect(t, s.end_reason != "closed" && s.end_reason != "tab_closed", s.end_reason)
+	testing.expect_value(t, browser_test_page_count(profile, port), before)
 }

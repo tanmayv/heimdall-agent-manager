@@ -37,13 +37,20 @@ sequenceDiagram
 - The bridge accepts `browser_open` only for its enrolled owner and at most
   `BROWSER_MAX_SESSIONS_PER_BRIDGE` (8) sessions.
 - Sessions survive a Hub reconnect. After each connect the bridge sends
-  `browser_session_announce` and the current `browser_tab_state` for every
-  live session, so the Hub can rebuild its registry.
+  `browser_session_announce`, the current `browser_tab_state` and the current
+  `browser_control_state` for every live session, so the Hub can rebuild its
+  registry. A viewer holder of control does not survive the disconnect (see
+  Control).
+- Sessions do not survive a bridge restart. Their tabs stay in the shared
+  browser, unowned; a restarted bridge does not adopt them.
 - A session ends with `browser_session_ended` when it is closed, its tab is
   closed outside Heimdall (`tab_closed`), the browser goes away
   (`browser_exited`) or CDP fails (`source_error`). `instance_ended` is
   reserved for agent sessions whose instance stops, which the agent control
   work wires up. A failed open ends with its failed result only.
+- When a session ends for any reason other than its tab closing, the bridge
+  closes the tab, over a fresh verified connection if the session's own
+  connection broke, so no unowned tabs pile up in the shared browser.
 
 ## Starting the shared browser
 
@@ -65,7 +72,9 @@ Binary order:
 
 With no binary the open fails with `browser_unavailable` and the bridge log
 says what to set. The launched browser keeps running after the session ends
-and after the bridge stops; agents share it.
+and, outside a service manager that stops the bridge's whole process group,
+after the bridge stops; agents share it. Launches are serialized, so two
+first opens do not start two browsers.
 
 ## Messages
 
@@ -120,7 +129,14 @@ slot. A JPEG frame is split into pieces of at most 12 KiB. `frame_seq` starts
 at 1 and increases by one per frame, up to 2^53 - 1 so it stays exact in
 JavaScript. The bridge keeps at most `BROWSER_MAX_FRAMES_IN_FLIGHT` (2)
 unacknowledged frames per session and stays within 30 fps and 4 MB/s.
-Viewers acknowledge each whole frame with `browser_frame_ack`.
+
+Acknowledgements are cumulative: `browser_frame_ack` with `frame_seq` N
+acknowledges every frame up to N. The Hub aggregates its viewers and forwards
+an ack only when the newest `frame_seq` acknowledged by any attached viewer
+advances, so a slow viewer never stalls the others and lost or duplicate acks
+cannot wedge pacing (a slow viewer simply skips frames). `browser_attach`
+resets the in-flight window to zero outstanding frames, so a reconnecting
+viewer always restarts the flow. Frames for a detached session are dropped.
 
 ## Control
 
@@ -132,6 +148,14 @@ One controller at a time (`browser_control_apply`):
   it never preempts a person.
 - Only the holder can release.
 - Reading (frames, tab state) never needs control.
+- Control never outlives its holder's presence:
+  - when the viewer holding control disconnects, the Hub sends `release` on
+    its behalf;
+  - when the last viewer detaches (`browser_detach`) or the Hub connection
+    drops, the bridge resets a viewer holder to `none` itself (an agent
+    holder keeps control);
+  - every change is reported with `browser_control_state`, including after a
+    reconnect.
 
 The bridge dispatches viewer input only from the viewer that holds control
 (`browser_input_allowed`). Each viewer sees control as `you`,
@@ -140,9 +164,11 @@ The bridge dispatches viewer input only from the viewer that holds control
 ## Implementation status
 
 The bridge implements open, navigate, history, reload, close, tab state,
-announce, results and session end. Attach/detach, frame acks, control and
-viewer input are decoded and accepted, and are wired by the follow-up frame,
-control and Hub work, which extend the bridge through these contracts.
+announce, results, session end and closing the tab of a failed session.
+Attach/detach, frame acks, control (including `browser_control_state` on
+reconnect and the holder resets above) and viewer input are decoded and
+accepted, and are wired by the follow-up frame, control and Hub work, which
+extend the bridge through these contracts.
 
 ## Tests
 

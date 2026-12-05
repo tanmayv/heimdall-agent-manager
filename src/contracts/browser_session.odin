@@ -66,12 +66,22 @@ Browser_Navigate :: struct {session_id, command_id, url: string}
 Browser_History :: struct {session_id, command_id, action: string}
 Browser_Close :: struct {session_id, command_id: string}
 // The Hub sends attach when the first viewer connects and detach after the
-// last one leaves. Frames flow only while attached.
+// last one leaves. Frames flow only while attached. Attach resets the
+// in-flight window (no frames outstanding). On detach the bridge clears a
+// viewer holder of control (an agent keeps it) and reports control state.
 Browser_Attach :: struct {session_id: string}
 Browser_Detach :: struct {session_id: string}
+// Cumulative: acknowledges every frame with frame_seq <= this value. The Hub
+// aggregates its viewers and forwards an ack only when the newest frame_seq
+// acked by any attached viewer advances, so a slow viewer never stalls the
+// rest and a lost or duplicate ack cannot wedge pacing.
 Browser_Frame_Ack :: struct {session_id: string, frame_seq: i64}
 Browser_Holder :: struct {kind, id: string}
 Browser_Control :: struct {session_id: string, holder: Browser_Holder, action: string}
+// When a viewer holding control disconnects, the Hub sends release on its
+// behalf. The bridge drops a viewer holder on its own when the last viewer
+// detaches or the Hub connection drops, so a vanished viewer never locks the
+// agent out.
 // Viewer input reuses the stream input events. viewer is the Hub-assigned
 // viewer ID; the bridge drops input from anyone but the controlling viewer.
 Browser_Input :: struct {session_id, viewer: string, events: []Stream_Input_Event}
@@ -81,7 +91,8 @@ Browser_Input :: struct {session_id, viewer: string, events: []Stream_Input_Even
 // code is empty when ok; otherwise one of the BROWSER_CODE_* values.
 Browser_Command_Result :: struct {session_id, command_id: string, ok: bool, code: string}
 // Sent after a successful open and again for every live session after each
-// (re)connect, so the Hub can rebuild its registry.
+// (re)connect, followed by browser_tab_state and browser_control_state, so
+// the Hub can rebuild its registry.
 Browser_Session_Announce :: struct {session_id, owner, instance: string}
 Browser_Tab_State :: struct {
 	session_id, url, title: string,
