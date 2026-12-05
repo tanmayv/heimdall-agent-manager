@@ -489,7 +489,7 @@ topic_automation_embed :: proc(env: ^Topic_Automation, inputs: []string, vectors
 			i += 1
 		}
 		if i == start do return
-		sync.mutex_lock(&bridge_embedding_vault_gate.mu)
+		if !bridge_embedding_background_enter(&bridge_embedding_vault_gate) do return
 		if admission.generation != bridge_embedding_vault_gate.generation ||
 		   cfg != bridge_embedding_config(dir) {
 			sync.mutex_unlock(&bridge_embedding_vault_gate.mu)

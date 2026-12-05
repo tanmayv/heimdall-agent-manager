@@ -57,7 +57,7 @@ are skipped and retrieval can use lexical results. A missing or unavailable
 model, locked vault, or a document over the worker's input limit also falls back.
 Input is capped at 4096 bytes and 512 tokens per input.
 Public model preparation happens in the background and concurrent queries
-fall back to lexical ranking during setup or inference contention. A load
+fall back to lexical ranking during initial setup or inference failure. A load
 failure has a one-minute retry cooldown.
 
 The local `bridge_embed_plaintext` interface takes only already-decrypted text.
@@ -66,8 +66,9 @@ digest to identify the model. The helper receives text and returns vectors over
 unnamed local IPC, never in process arguments or files. It disables core dumps
 before reading text. Document batches and fallback queries use one-shot
 processes. Recall queries normally reuse one Linux worker per Bridge process
-and its verified, sealed model snapshot. The Bridge still rechecks the cached
-model file independently.
+and its verified, sealed model snapshot. Warm queries check file and executable
+identity but reuse the verified snapshot without hashing the entire file again.
+Cold starts and one-shot inference still validate the pinned digest.
 
 The resident worker creates and frees an inference context for each query. The
 Bridge and helper wipe their own query and reply buffers, and the helper wipes
@@ -86,7 +87,11 @@ worker and falls back to the
 one-shot path. First-reply failures suppress warm starts for that executable
 for ten minutes. Vault lock takes the inference gate, terminates the resident
 worker before key purge, invalidates older admissions, and clears the lexical
-and vector index.
+and vector index. Foreground queries wait for an already-started batch rather
+than dropping the semantic arm. Background inference yields between batches
+when a query is queued. An incremental backfill uses only the surviving vectors
+for the current model and document revisions, while an initial or new-model
+backfill still warms before serving semantic results.
 
 To compare worker latency and vectors using 20 synthetic queries and the pinned
 BGE-small GGUF, run the following command. This excludes Bridge-side model
@@ -112,3 +117,12 @@ Lock and shutdown wipe the live index but preserve the sealed cache. Changing or
 disabling the model invalidates the previous cache, while vault reset, retirement,
 and prune remove it with the Bridge vault state. Queries are not cached. See
 [Bridge-local recall](recall.md).
+
+
+For request profiling, start a benchmark Bridge with `HAM_RECALL_TIMING=1`.
+Each authenticated local agent recall or search logs one `recall_timing` line
+with integer microseconds and a fixed operation label. No request IDs, query
+text, audience metadata or results are included. `total_us` covers JSONL
+request handling through response generation. Use CLI wall time separately
+to include process startup and socket I/O. Zero stage values indicate a stage
+that was skipped or took less than a microsecond.

@@ -107,6 +107,7 @@ Task_Chain_Search_Index :: struct {
 	vector_fingerprint: string, // points at the compiled model registry
 	vector_revision: i64,
 	vector_pending: bool,
+	vector_ready: bool, // has completed a full pass for the current fingerprint
 }
 
 Task_Chain_Search_State :: struct {

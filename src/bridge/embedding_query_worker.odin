@@ -71,7 +71,7 @@ bridge_embedding_query_start :: proc(w: ^Bridge_Embedding_Query_Worker, backend,
 // text is not embeddable; ok=false with retry=false means the worker failed
 // and was stopped, so the caller may fall back to a one-shot run.
 bridge_embedding_query_infer :: proc(w: ^Bridge_Embedding_Query_Worker, backend, weights, text: string,
-	out: []f32, model: contracts.Bridge_Embedding_Model) -> (ok, retry: bool) {
+	out: []f32, model: contracts.Bridge_Embedding_Model, warm_only: bool = false) -> (ok, retry: bool) {
 	if !bridge_embedding_input_valid(text) || len(out) == 0 || len(out) != model.dims || len(out) > 1024 do return false, true
 	info, err := os.stat(backend, context.temp_allocator)
 	if err != nil || info.type != .Regular {
@@ -79,13 +79,20 @@ bridge_embedding_query_infer :: proc(w: ^Bridge_Embedding_Query_Worker, backend,
 		return false, false
 	}
 	executable := Bridge_Embedding_Query_Backend{info.inode, info.size, info.modification_time}
-	key := fmt.tprintf("%s\x00%s\x00%s\x00%d\x00%v", backend, weights, model.sha256, model.dims, executable)
+	weights_info, weights_err := os.stat(weights, context.temp_allocator)
+	if warm_only && (weights_err != nil || weights_info.type != .Regular || weights_info.size != model.bytes) {
+		bridge_embedding_query_stop(w)
+		return false, false
+	}
+	artifact := Bridge_Embedding_Query_Backend{weights_info.inode, weights_info.size, weights_info.modification_time}
+	key := fmt.tprintf("%s\x00%s\x00%s\x00%d\x00%v\x00%v", backend, weights, model.sha256, model.dims, executable, artifact)
 	now := time.now()
 	if w.live && (w.key != key || bridge_app_process_exited(w.process) ||
 		time.diff(w.last_used, now) >= BRIDGE_EMBEDDING_QUERY_IDLE) {
 		bridge_embedding_query_stop(w)
 	}
 	if !w.live {
+		if warm_only do return false, false
 		if w.retry_backend == executable && time.diff(now, w.retry_at) > 0 do return false, false
 		if !bridge_embedding_query_start(w, backend, weights, key, model) {
 			bridge_embedding_query_backoff(w, executable)
@@ -115,6 +122,11 @@ bridge_embedding_query_infer :: proc(w: ^Bridge_Embedding_Query_Worker, backend,
 bridge_embedding_query_backoff :: proc(w: ^Bridge_Embedding_Query_Worker, executable: Bridge_Embedding_Query_Backend) {
 	w.retry_at = time.time_add(time.now(), BRIDGE_EMBEDDING_QUERY_START_BACKOFF)
 	w.retry_backend = executable
+}
+
+bridge_embedding_run_warm_query :: proc(backend, weights, text: string, out: []f32,
+	model: contracts.Bridge_Embedding_Model) -> (bool, bool) {
+	return bridge_embedding_query_infer(&bridge_embedding_query_worker, backend, weights, text, out, model, warm_only = true)
 }
 
 // Default query inference: the warm worker, then the original one-shot run if

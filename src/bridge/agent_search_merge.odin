@@ -238,15 +238,17 @@ agent_search_scope_route :: proc(raw: string) -> (hub_only, ignored_hub, valid: 
 
 Bridge_Agent_Search_Relay :: #type proc(path: []string, method, params: string, rec: Bridge_Local_Agent_Token_Record, timeout_ms: int) -> Bridge_Local_Relay_Result
 
-bridge_agent_search_rpc :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
+bridge_agent_search_rpc :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send, timing: ^Recall_Timing = nil) -> string {
 	reply := bridge_agent_search_rpc_via(request_id, params, rec, bridge_enrolled_owner_user_id(bridge_config.daemon_id),
-		&bridge_task_chain_search_state, bridge_local_relay_agent_envelope, audience_for = fetch)
+		&bridge_task_chain_search_state, bridge_local_relay_agent_envelope, audience_for = fetch, timing = timing)
+	usage_start := recall_timing_start(timing)
 	ids := agent_search_returned_memory_ids(reply)
 	if len(ids) != 0 {
 		credential := bridge_credential_snapshot()
 		defer delete(credential)
 		_ = bridge_report_memory_usage(.Retrieved, ids, "", credential)
 	}
+	if timing != nil do timing.usage = time.tick_since(usage_start)
 	return reply
 }
 
@@ -269,7 +271,7 @@ agent_search_returned_memory_ids :: proc(reply: string) -> []string {
 
 bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, owner: string,
 	state: ^Task_Chain_Search_State, relay_search: Bridge_Agent_Search_Relay,
-	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience_for: Bridge_Hub_Fetch = nil) -> string {
+	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience_for: Bridge_Hub_Fetch = nil, timing: ^Recall_Timing = nil) -> string {
 	params := params if strings.trim_space(params) != "" else "{}"
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
@@ -291,7 +293,7 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 	}
 	if owner == "" do return bridge_local_response_error(request_id, "search_unavailable", "Bridge owner is unavailable")
 	if audience_for != nil && (strings.contains(plan.filter.kinds, "topic-section") || strings.contains(plan.filter.kinds, "message")) {
-		audience := bridge_recall_audience(rec, audience_for)
+		audience := bridge_recall_audience(rec, audience_for, timing)
 		plan.filter.viewer_project = audience.project_id
 		plan.filter.viewer_template = audience.template_id
 		plan.filter.conversation = audience.conversation_id
@@ -318,20 +320,24 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 	buffer: [1024]f32
 	defer crypto.zero_explicit(&buffer, size_of(buffer))
 	vector: Recall_Query_Vector
+	embed_start := recall_timing_start(timing)
 	if unlocked && plan.filter.kinds != "" && (raw_cursor == "" || cursor.model_fingerprint != "") do vector = vector_for(state, plan.query, buffer[:])
 
+	if timing != nil do timing.embedding = time.tick_since(embed_start)
 	retrieved := make([dynamic]string,context.temp_allocator)
 	defer if state == &bridge_task_chain_search_state {
 		for citation in retrieved do bridge_topic_health_capture(.Topic_Retrieved,citation,initial_generation)
 	}
 	// No network under the index lock. The vault transition cannot complete
 	// while materializing a decrypted response.
+	lock_start := recall_timing_start(timing)
 	sync.rw_mutex_lock(&state.mutex)
+	if timing != nil do timing.index_lock = time.tick_since(lock_start)
 	defer sync.rw_mutex_unlock(&state.mutex)
 	snapshot := agent_search_snapshot(state)
 	if raw_cursor != "" && (snapshot != cursor.snapshot ||
 	   (cursor.model_fingerprint != "" && (cursor.model_fingerprint != vector.fingerprint ||
-	   cursor.vector_revision != state.index.vector_revision || state.index.vector_pending))) {
+	   cursor.vector_revision != state.index.vector_revision || !recall_vectors_usable(&state.index)))) {
 		return bridge_local_response_error(request_id, "stale_search_cursor", "Search index changed. Restart without a cursor.")
 	}
 	cursor.snapshot = snapshot
@@ -344,16 +350,17 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 	if !state.vault_locked && initial_generation == state.vault_generation && state.index.db != nil && plan.filter.kinds != "" {
 		if !state.index.recall_ready do append(&notes, json.String("index_warming"))
 		if state.stale do append(&notes, json.String("index_stale"))
-		if vector.fingerprint != state.index.vector_fingerprint || state.index.vector_pending do vector = {}
+		if vector.fingerprint != state.index.vector_fingerprint || !recall_vectors_usable(&state.index) do vector = {}
 		if vector.fingerprint == "" do append(&notes, json.String("semantic_unavailable"))
 		cursor.model_fingerprint = vector.fingerprint
 		if vector.fingerprint != "" do cursor.vector_revision = state.index.vector_revision
 		plan.filter.chains_only = !snapshot.recall_ready
 		plan.filter.offset = cursor.offset
 		hits, found := recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit+1,
-			vector, time.unix(cursor.rank_time, 0), recall_query_closeness(object))
+			vector, time.unix(cursor.rank_time, 0), recall_query_closeness(object), timing = timing)
 		defer task_chain_search_hits_destroy(hits)
 		if !found do return bridge_local_response_error(request_id, "search_unavailable", "Bridge search index could not be queried")
+		render_start := recall_timing_start(timing)
 		count := min(len(hits), plan.limit)
 		for hit, i in hits[:count] {
 			if hit.kind == "topic-section" {
@@ -368,12 +375,15 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 		cursor.offset += count
 		more = len(hits) > count
 		// The group values borrow hit strings through serialization below.
-		return agent_search_local_response(request_id, groups, notes, cursor, more, plan.limit)
+		if timing != nil do timing.render = time.tick_since(render_start)
+		return agent_search_local_response(request_id, groups, notes, cursor, more, plan.limit, timing)
 	}
-	return agent_search_local_response(request_id, groups, notes, cursor, more, plan.limit)
+	return agent_search_local_response(request_id, groups, notes, cursor, more, plan.limit, timing)
 }
 
-agent_search_local_response :: proc(request_id: string, groups, notes: json.Array, cursor: Agent_Search_Cursor, more: bool, limit: int) -> string {
+agent_search_local_response :: proc(request_id: string, groups, notes: json.Array, cursor: Agent_Search_Cursor, more: bool, limit: int, timing: ^Recall_Timing = nil) -> string {
+	started := recall_timing_start(timing)
+	defer if timing != nil do timing.response = time.tick_since(started)
 	ta := context.temp_allocator
 	page := make(json.Object, allocator = ta)
 	page["limit"], page["has_more"], page["next_cursor"] = json.Integer(limit), json.Boolean(more), json.Null{}

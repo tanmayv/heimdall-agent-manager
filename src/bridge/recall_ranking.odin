@@ -2,6 +2,8 @@ package main
 
 import "base:runtime"
 import "core:c"
+import "core:crypto"
+import "core:mem"
 import "core:math"
 import "core:slice"
 import "core:strings"
@@ -31,8 +33,8 @@ recall_bind_vector :: proc(stmt: Task_Chain_Search_Stmt, col: int, vector: []f32
 	return sqlite3_bind_blob(stmt, c.int(col), raw_data(vector), c.int(len(vector) * size_of(f32)), TASK_CHAIN_SEARCH_SQLITE_TRANSIENT) == TASK_CHAIN_SEARCH_SQLITE_OK
 }
 
-// SQLite does not promise that blob addresses are aligned for float32. Copy
-// elements into aligned locals and normalize both inputs for true cosine.
+// SQLite does not promise float32 alignment. Copy each BLOB once into
+// aligned storage, then accumulate in the original order and precision.
 recall_sql_cosine :: proc "c" (ctx: rawptr, argc: c.int, argv: [^]rawptr) {
 	n := int(sqlite3_value_bytes(argv[0]))
 	ap := sqlite3_value_blob(argv[0])
@@ -41,14 +43,17 @@ recall_sql_cosine :: proc "c" (ctx: rawptr, argc: c.int, argv: [^]rawptr) {
 		sqlite3_result_double(ctx, -2)
 		return
 	}
+	a: [1024]f32 = ---
+	b: [1024]f32 = ---
+	mem.copy(&a, ap, n)
+	mem.copy(&b, bp, n)
+	defer {
+		crypto.zero_explicit(&a, n)
+		crypto.zero_explicit(&b, n)
+	}
 	ab, aa, bb: f64
-	for i := 0; i < n; i += 4 {
-		a, b: f32
-		for j in 0..<4 {
-			(cast(^[4]byte)&a)[j] = ap[i+j]
-			(cast(^[4]byte)&b)[j] = bp[i+j]
-		}
-		x, y := f64(a), f64(b)
+	for i in 0..<n/size_of(f32) {
+		x, y := f64(a[i]), f64(b[i])
 		ab += x*y
 		aa += x*x
 		bb += y*y
@@ -139,22 +144,30 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 
 recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
 	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness,
-	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil) -> ([]Task_Chain_Search_Hit, bool) {
+	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil, timing: ^Recall_Timing = nil) -> ([]Task_Chain_Search_Hit, bool) {
 	arm_filter := filter
 	arm_filter.offset = 0
+	exact_start := recall_timing_start(timing)
 	exact, exact_ok := recall_index_arm(index, query, arm_filter, RECALL_ARM_DEPTH, .Exact)
+	if timing != nil do timing.exact = time.tick_since(exact_start)
 	defer task_chain_search_hits_destroy(exact)
 	if !exact_ok do return nil, false
+	bm25_start := recall_timing_start(timing)
 	lexical, lexical_ok := recall_index_arm(index, query, arm_filter, RECALL_ARM_DEPTH, .Lexical)
+	if timing != nil do timing.bm25 = time.tick_since(bm25_start)
 	defer task_chain_search_hits_destroy(lexical)
 	if !lexical_ok do return nil, false
 	semantic: []Task_Chain_Search_Hit
 	if vector.fingerprint != "" && vector.fingerprint == index.vector_fingerprint {
 		ok: bool
+		vector_start := recall_timing_start(timing)
 		semantic, ok = recall_index_arm(index, query, arm_filter, RECALL_ARM_DEPTH, .Vector, vector.values)
+		if timing != nil do timing.vector = time.tick_since(vector_start)
 		if !ok do return nil, false
 	}
 	defer task_chain_search_hits_destroy(semantic)
+	fusion_start := recall_timing_start(timing)
+	defer if timing != nil do timing.fusion = time.tick_since(fusion_start)
 	ranked := recall_rank(exact, lexical, semantic, now, scope)
 	if min_score != 0 || excluded_ids != nil {
 		// Select before paging so prior hints don't consume the small message-time

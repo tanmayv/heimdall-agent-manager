@@ -581,7 +581,7 @@ bridge_agent_rewrite_params :: proc(method, params: string) -> string {
 // Hub-registered bridges + this bridge's self row; direct bridge<->bridge peers
 // were removed in favor of the star topology), Bridge-local recall and search,
 // and the shell/vault/telemetry ops below.
-bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> string {
+bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch = bridge_hub_http_send, timing: ^Recall_Timing = nil) -> string {
 	if strings.has_prefix(op, "agent.topic.") do return bridge_topic_rpc(request_id, op, params, rec, fetch)
 	if op == "bridge.list" {
 		scope := strings.trim_space(bridge_local_extract_json_string(params, "scope", "all"))
@@ -626,8 +626,8 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 		return bridge_local_response_data(request_id, strings.to_string(b))
 	}
 	if op == "shell.wait" do return bridge_shell_wait_rpc(request_id, params, rec)
-	if op == "recall" do return bridge_agent_recall_rpc(request_id, params, rec, fetch)
-	if op == "search" do return bridge_agent_search_rpc(request_id, params, rec, fetch)
+	if op == "recall" do return bridge_agent_recall_rpc(request_id, params, rec, fetch, timing)
+	if op == "search" do return bridge_agent_search_rpc(request_id, params, rec, fetch, timing)
 	// Task System v2 lease verbs: enrich with git state, then relay to the hub
 	// path the route table names (agent_taskv2_vcs.odin).
 	if op == "task.branch.register_path" do return bridge_taskv2_register_path_rpc(request_id, params, rec)

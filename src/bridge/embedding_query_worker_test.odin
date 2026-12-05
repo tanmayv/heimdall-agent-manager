@@ -134,3 +134,29 @@ embedding_query_worker_replacement_bypasses_old_binary_backoff :: proc(t: ^testi
 	inferred, _ = bridge_embedding_query_infer(&w, backend, "weights", "ab", out[:], FAKE_MODEL)
 	testing.expect(t, inferred && w.live && out[0] == 1)
 }
+
+
+@(test)
+embedding_warm_query_only_uses_the_matching_loaded_snapshot :: proc(t: ^testing.T) {
+	dir, backend, ok := fake_worker(t, FAKE_SERVE)
+	if !ok do return
+	defer os.remove_all(dir)
+	weights := bridge_app_join(dir, "/weights")
+	if !testing.expect(t, os.write_entire_file_from_string(weights, "a") == nil) do return
+	w: Bridge_Embedding_Query_Worker
+	defer bridge_embedding_query_stop(&w)
+	out: [1]f32
+	inferred, _ := bridge_embedding_query_infer(&w, backend, weights, "ab", out[:], FAKE_MODEL, warm_only = true)
+	testing.expect(t, !inferred && !w.live, "warm-only lookup must not start a worker")
+	inferred, _ = bridge_embedding_query_infer(&w, backend, weights, "ab", out[:], FAKE_MODEL)
+	if !testing.expect(t, inferred && w.live && out[0] == 1) do return
+	first_pid := w.process.pid
+	retry: bool
+	inferred, retry = bridge_embedding_query_infer(&w, backend, weights, "cd", out[:], FAKE_MODEL, warm_only = true)
+	testing.expect(t, !inferred && retry && w.live && w.process.pid == first_pid,
+		"the warm path reaches the already loaded worker")
+	replacement := bridge_app_join(dir, "/replacement")
+	if !testing.expect(t, os.write_entire_file_from_string(replacement, "b") == nil && os.rename(replacement, weights) == nil) do return
+	inferred, retry = bridge_embedding_query_infer(&w, backend, weights, "ab", out[:], FAKE_MODEL, warm_only = true)
+	testing.expect(t, !inferred && !retry && !w.live, "a replaced artifact requires cold verification")
+}

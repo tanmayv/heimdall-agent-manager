@@ -19,14 +19,21 @@ recall_query_closeness :: proc(object: json.Object) -> Recall_Closeness {
 	}
 }
 
+// An initial/model-change rebuild must finish before semantic queries.
+// Incremental batches can leave holes, but each surviving vector still binds
+// to the current document revision and model.
+recall_vectors_usable :: proc(index: ^Task_Chain_Search_Index) -> bool {
+	return index.vector_fingerprint != "" && (!index.vector_pending || index.vector_ready)
+}
+
 // Only submit query text to a local worker when a completed index exists.
-// Search remains available without waiting on setup, batch inference or a model
-// change. The snapshot must be revalidated before publishing any result.
+// A query may wait for the one bounded inference batch already in flight.
+// The snapshot must be revalidated before publishing any result.
 bridge_recall_query_vector :: proc(state: ^Task_Chain_Search_State, query: string, buffer: []f32) -> Recall_Query_Vector {
 	if state != &bridge_task_chain_search_state do return {}
 	sync.rw_mutex_shared_lock(&state.mutex)
 	fp := state.index.vector_fingerprint
-	can_embed := !state.vault_locked && fp != "" && !state.index.vector_pending
+	can_embed := !state.vault_locked && recall_vectors_usable(&state.index)
 	sync.rw_mutex_shared_unlock(&state.mutex)
 	if !can_embed do return {}
 	for model in contracts.BRIDGE_EMBEDDING_MODELS {
@@ -74,7 +81,7 @@ bridge_recall_bundle :: proc(hits: []Task_Chain_Search_Hit, budget: int, fingerp
 
 bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^Task_Chain_Search_State,
 	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience: Recall_Audience = {},
-	capture: ^string = nil, topic_ids: ^[dynamic]string = nil) -> (string, []string) {
+	capture: ^string = nil, topic_ids: ^[dynamic]string = nil, timing: ^Recall_Timing = nil) -> (string, []string) {
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
 	object, ok := value.(json.Object)
@@ -102,8 +109,12 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 	defer crypto.zero_explicit(&buffer, size_of(buffer))
 	initial_generation, unlocked := bridge_recall_index_admission(state)
 	vector: Recall_Query_Vector
+	embed_start := recall_timing_start(timing)
 	if unlocked do vector = vector_for(state, plan.query, buffer[:])
+	if timing != nil do timing.embedding = time.tick_since(embed_start)
+	lock_start := recall_timing_start(timing)
 	sync.rw_mutex_lock(&state.mutex)
+	if timing != nil do timing.index_lock = time.tick_since(lock_start)
 	defer sync.rw_mutex_unlock(&state.mutex)
 	notes := make([dynamic]string, 0, 4, ta)
 	if ignored_hub do append(&notes, "hub_only_scopes_not_searched")
@@ -117,7 +128,7 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 	} else {
 		if !state.index.recall_ready do append(&notes, "index_warming")
 		if state.stale do append(&notes, "index_stale")
-		if vector.fingerprint != state.index.vector_fingerprint || state.index.vector_pending do vector = {}
+		if vector.fingerprint != state.index.vector_fingerprint || !recall_vectors_usable(&state.index) do vector = {}
 		if vector.fingerprint == "" do append(&notes, "semantic_unavailable")
 		fp = vector.fingerprint
 		plan.filter.chains_only = !state.index.recall_ready
@@ -126,12 +137,13 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 		plan.filter.conversation = audience.conversation_id
 		plan.filter.include_archived = bool(object["include_archived"].(json.Boolean) or_else false)
 		found: bool
-		hits, found = recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit, vector, time.now(), recall_query_closeness(object))
+		hits, found = recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit, vector, time.now(), recall_query_closeness(object), timing = timing)
 		if !found do return bridge_local_response_error(request_id, "recall_unavailable", "Bridge recall index could not be queried"), nil
 	}
 	if capture != nil && !state.vault_locked && state.index.recall_ready && initial_generation == state.vault_generation {
 		capture^ = plan.query
 	}
+	render_start := recall_timing_start(timing)
 	bundle := bridge_recall_bundle(hits, budget, fp, notes[:])
 	wire, encode_err := json.marshal(bundle, allocator = ta)
 	if encode_err != nil do return bridge_local_response_error(request_id, "recall_unavailable", "Could not encode recall bundle"), nil
@@ -144,6 +156,9 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 			if topic_ids != nil do append(topic_ids,strings.clone(item.source.id,ta))
 		}
 	}
+	if timing != nil do timing.render = time.tick_since(render_start)
+	response_start := recall_timing_start(timing)
+	defer if timing != nil do timing.response = time.tick_since(response_start)
 	return bridge_local_response_data(request_id, string(wire)), ids[:]
 }
 
@@ -153,20 +168,22 @@ bridge_recall_index_admission :: proc(state: ^Task_Chain_Search_State) -> (i64, 
 	return state.vault_generation, !state.vault_locked
 }
 
-bridge_agent_recall_rpc :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch) -> string {
-	audience := bridge_recall_audience(rec,fetch)
+bridge_agent_recall_rpc :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, timing: ^Recall_Timing = nil) -> string {
+	audience := bridge_recall_audience(rec, fetch, timing)
 	query: string
 	topics := make([dynamic]string,context.temp_allocator)
 	generation, _ := bridge_task_chain_search_admission()
 	reply, ids := bridge_agent_recall_rpc_via(request_id,params,bridge_enrolled_owner_user_id(bridge_config.daemon_id),
-		&bridge_task_chain_search_state,audience=audience,capture=&query,topic_ids=&topics)
+		&bridge_task_chain_search_state,audience=audience,capture=&query,topic_ids=&topics,timing=timing)
 	// Rank filters are not provenance. K2 resolves these scope IDs separately.
 	bridge_topic_query_capture(.Recall,query,"",audience.conversation_id,audience.project_id,generation)
 	for citation in topics do bridge_topic_health_capture(.Topic_Retrieved,citation,generation)
+	usage_start := recall_timing_start(timing)
 	if len(ids) > 0 {
 		credential := bridge_credential_snapshot()
 		defer delete(credential)
 		_ = bridge_report_memory_usage(.Retrieved, ids, "", credential)
 	}
+	if timing != nil do timing.usage = time.tick_since(usage_start)
 	return reply
 }

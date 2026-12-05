@@ -124,6 +124,7 @@ recall_index_set_model :: proc(index: ^Task_Chain_Search_Index, fingerprint: str
 	index.vector_fingerprint = fingerprint
 	index.vector_revision += 1
 	index.vector_pending = fingerprint != ""
+	index.vector_ready = false
 	return true
 }
 
@@ -169,7 +170,7 @@ Recall_Embed_Step :: enum { Stop, Progress, Needs_Worker }
 bridge_recall_embed_step :: proc(cfg: contracts.Bridge_Embedding_Config, model: contracts.Bridge_Embedding_Model,
 	backend, weights: string, admission: Bridge_Embedding_Admission) -> Recall_Embed_Step {
 	gate := &bridge_embedding_vault_gate
-	sync.mutex_lock(&gate.mu)
+	if !bridge_embedding_background_enter(gate) do return .Stop
 	defer sync.mutex_unlock(&gate.mu)
 	if gate.generation != admission.generation || admission.epoch == 0 ||
 	   cfg != bridge_embedding_config(bridge_embedding_dir()) { return .Stop }
@@ -187,6 +188,7 @@ bridge_recall_embed_step :: proc(cfg: contracts.Bridge_Embedding_Config, model: 
 	snapshot := agent_search_snapshot(state)
 	got_batch := recall_index_next_batch(&state.index, &batch, recall_model_batch_rows(model))
 	state.index.vector_pending = !got_batch || batch.count > 0
+	if !state.index.vector_pending do state.index.vector_ready = true
 	sync.rw_mutex_unlock(&state.mutex)
 	if !got_batch || batch.count == 0 do return .Stop
 	result, status := recall_resolve_embedding_batch(&batch, model, bridge_recall_cache_dir(bridge_config.daemon_id), &kr, backend, weights)
@@ -232,7 +234,7 @@ bridge_recall_embed_run :: proc() {
 		case .Needs_Worker:
 			// A warm cache needs neither the executable nor the public weights
 			// verified or downloaded. Prepare lazily, outside the vault gate.
-			if !sync.mutex_try_lock(&bridge_embedding_mu) do return
+			if sync.atomic_load(&bridge_embedding_vault_gate.foreground) != 0 || !sync.mutex_try_lock(&bridge_embedding_mu) do return
 			weights = strings.clone(bridge_embedding_prepare(&bridge_embedding_runtime, bridge_embedding_dir(), model))
 			backend = strings.clone(bridge_embedding_backend_path(bridge_embedding_dir()))
 			sync.mutex_unlock(&bridge_embedding_mu)

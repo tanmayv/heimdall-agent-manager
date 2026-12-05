@@ -51,7 +51,9 @@ recall_audience_from_json :: proc(object: json.Object) -> Recall_Audience {
 
 // The request transmits identity only, never the query or a candidate. Loss
 // of scoped metadata fails closed to global topics and excludes chat text.
-bridge_recall_audience :: proc(rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch) -> Recall_Audience {
+bridge_recall_audience :: proc(rec: Bridge_Local_Agent_Token_Record, fetch: Bridge_Hub_Fetch, timing: ^Recall_Timing = nil) -> Recall_Audience {
+	started := recall_timing_start(timing)
+	defer if timing != nil do timing.audience = time.tick_since(started)
 	if rec.instance_token == "" || !sync.atomic_load(&bridge_hub_runtime_up) do return {}
 	reply := bridge_local_relay_agent_envelope_via(
 		route_path("api", "v1", "agent-actions", "context"), "agent.context.get", `{"recall_audience_only":true}`, rec, 1000, fetch)

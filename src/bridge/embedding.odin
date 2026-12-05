@@ -28,6 +28,7 @@ bridge_embedding_mu: sync.Mutex
 Bridge_Embedding_Vault_Gate :: struct {
 	mu: sync.Mutex,
 	generation: u64, // changes even when a lock is followed by a same-epoch unlock
+	foreground: int, // atomic; queued plus running query embedding work
 }
 
 Bridge_Embedding_Admission :: struct {
@@ -46,10 +47,33 @@ bridge_embedding_begin_vault_lock :: proc(gate: ^Bridge_Embedding_Vault_Gate, wo
 	bridge_embedding_query_stop(worker if worker != nil else &bridge_embedding_query_worker)
 }
 
-bridge_embedding_admit :: proc(gate: ^Bridge_Embedding_Vault_Gate, epoch: proc() -> u32 = bridge_current_vault_epoch) -> Bridge_Embedding_Admission {
-	if !sync.mutex_try_lock(&gate.mu) do return {}
+bridge_embedding_admit :: proc(gate: ^Bridge_Embedding_Vault_Gate, epoch: proc() -> u32 = bridge_current_vault_epoch, wait: bool = false) -> Bridge_Embedding_Admission {
+	if wait do sync.mutex_lock(&gate.mu)
+	else if !sync.mutex_try_lock(&gate.mu) do return {}
 	defer sync.mutex_unlock(&gate.mu)
 	return {gate.generation, epoch()}
+}
+
+// An admitted query may wait for the one bounded batch already in flight.
+// While a query is queued or preparing, no new background batch takes the
+// gate ahead of it. Vault lock/config changes still take the gate normally.
+bridge_embedding_background_enter :: proc(gate: ^Bridge_Embedding_Vault_Gate) -> bool {
+	if sync.atomic_load(&gate.foreground) != 0 || !sync.mutex_try_lock(&gate.mu) do return false
+	if sync.atomic_load(&gate.foreground) != 0 {
+		sync.mutex_unlock(&gate.mu)
+		return false
+	}
+	return true
+}
+
+bridge_embedding_foreground_admit :: proc(gate: ^Bridge_Embedding_Vault_Gate,
+	epoch: proc() -> u32 = bridge_current_vault_epoch) -> Bridge_Embedding_Admission {
+	sync.atomic_add(&gate.foreground, 1)
+	return bridge_embedding_admit(gate, epoch, wait = true)
+}
+
+bridge_embedding_foreground_leave :: proc(gate: ^Bridge_Embedding_Vault_Gate) {
+	sync.atomic_sub(&gate.foreground, 1)
 }
 
 bridge_embedding_dir :: proc() -> string {
@@ -191,25 +215,43 @@ bridge_embedding_infer_admitted :: proc(
 bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string, ok: bool) {
 	if len(out) > 0 do crypto.zero_explicit(raw_data(out), len(out) * size_of(f32))
 	if !bridge_embedding_input_valid(text) do return "", false
-	admission := bridge_embedding_admit(&bridge_embedding_vault_gate)
+	gate := &bridge_embedding_vault_gate
+	admission := bridge_embedding_foreground_admit(gate)
+	defer bridge_embedding_foreground_leave(gate)
 	if admission.epoch == 0 do return "", false
-	if !sync.mutex_try_lock(&bridge_embedding_mu) do return "", false
-	defer sync.mutex_unlock(&bridge_embedding_mu)
 	dir := bridge_embedding_dir()
 	cfg, m, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
 	if m.id == "" || len(out) != m.dims || (cfg.idle_only && !bridge_auto_update_quiet()) do return "", false
-	weights := bridge_embedding_prepare(&bridge_embedding_runtime, dir, m)
-	if weights == "" do return "", false
+	backend := bridge_embedding_backend_path(dir)
+	// A live worker already owns a hash-verified, sealed snapshot of these
+	// weights. Check its key and configuration before cold preparation. Worker
+	// start and one-shot fallback still verify the full artifact.
+	if inferred, stop := bridge_embedding_try_warm_query(gate, admission, dir, cfg, backend,
+		bridge_app_join(dir, "/", m.sha256, ".gguf"), text, out, m); stop {
+		return m.sha256 if inferred else "", inferred
+	}
+	has_runtime := sync.mutex_try_lock(&bridge_embedding_mu)
+	defer if has_runtime do sync.mutex_unlock(&bridge_embedding_mu)
+	weights := bridge_app_join(dir, "/", m.sha256, ".gguf")
+	if has_runtime {
+		weights = bridge_embedding_prepare(&bridge_embedding_runtime, dir, m)
+		if weights == "" do return "", false
+	} else {
+		// Public-weight preparation may already be running. If the file is
+		// present, the query worker still independently verifies its snapshot.
+		info, err := os.stat(weights, context.temp_allocator)
+		if err != nil || info.type != .Regular || info.size != m.bytes do return "", false
+	}
 	if cfg.idle_only && !bridge_auto_update_quiet() do return "", false
 	sync.mutex_lock(&bridge_embedding_vault_gate.mu)
 	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 	if cfg != bridge_embedding_config(dir) do return "", false
 	inferred, retry := bridge_embedding_infer_admitted(
-		&bridge_embedding_vault_gate, admission, bridge_embedding_backend_path(dir), weights, text, out, m,
+		gate, admission, backend, weights, text, out, m,
 		infer = bridge_embedding_run_query,
 	)
 	if !inferred {
-		if !retry do bridge_embedding_runtime = {failed = m, retry_at = time.time_add(time.now(), time.Minute)}
+		if !retry && has_runtime do bridge_embedding_runtime = {failed = m, retry_at = time.time_add(time.now(), time.Minute)}
 		return "", false
 	}
 	if cfg != bridge_embedding_config(dir) {
@@ -217,6 +259,22 @@ bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string
 		return "", false
 	}
 	return m.sha256, true
+}
+
+bridge_embedding_try_warm_query :: proc(gate: ^Bridge_Embedding_Vault_Gate, admission: Bridge_Embedding_Admission,
+	dir: string, cfg: contracts.Bridge_Embedding_Config, backend, weights, text: string,
+	out: []f32, model: contracts.Bridge_Embedding_Model) -> (ok, stop: bool) {
+	sync.mutex_lock(&gate.mu)
+	defer sync.mutex_unlock(&gate.mu)
+	if admission.generation != gate.generation || cfg != bridge_embedding_config(dir) do return false, true
+	if !bridge_embedding_query_worker.live do return false, false
+	inferred, retry := bridge_embedding_infer_admitted(gate, admission, backend, weights, text, out, model,
+		infer = bridge_embedding_run_warm_query)
+	if cfg != bridge_embedding_config(dir) {
+		crypto.zero_explicit(raw_data(out), len(out)*size_of(f32))
+		return false, true
+	}
+	return inferred, inferred || retry
 }
 
 bridge_embedding_status :: proc(dir: string, cfg: contracts.Bridge_Embedding_Config) -> string {
