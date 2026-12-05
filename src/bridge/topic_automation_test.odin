@@ -8,6 +8,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import contracts "odin_test:contracts"
+import httpc "odin_test:lib/httpc"
 import topicvault "odin_test:lib/topicvault"
 import vault "odin_test:lib/vault"
 
@@ -445,4 +446,40 @@ topic_enrichment_approves_new_provenance_without_changing_displayed_digest :: pr
 		testing.expect_value(t,topic_automation_digest_plan(project,{approved},chain,9,title,digest,new_at).kind,
 			Topic_Plan_Kind.None)
 	}
+}
+
+topic_auto_create_fetches: int
+
+topic_auto_create_fake_fetch :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
+	topic_auto_create_fetches += 1
+	return {}, nil
+}
+
+// Hiccup boilerplate from three tasks used to become a "recurring" topic titled
+// "user / Block answered" (task_18ee425f5b98658c). Creation is now refused
+// before any Hub request; non-creating plans keep their old path.
+@(test)
+topic_automation_refuses_generated_topic_creation :: proc(t: ^testing.T) {
+	now := time.unix(1_800_000_000,0)
+	ns := time.to_unix_nanoseconds(now)
+	boilerplate := [?]Topic_Evidence{
+		{project="proj_a",task="task_1",text="user\nBlock answered",source={"task","task_1"},at_ns=ns},
+		{project="proj_a",task="task_2",text="user\nBlock answered",source={"task","task_2"},at_ns=ns-1},
+		{project="proj_a",task="task_3",text="user\nBlock answered",source={"task","task_3"},at_ns=ns-2},
+	}
+	plans := topic_recurrence(boilerplate[:],nil,now)
+	if !testing.expect_value(t,len(plans),1) do return
+	testing.expect_value(t,TOPIC_AUTO_CREATE,false)
+	testing.expect(t,!topic_automation_allows(plans[0]))
+	testing.expect(t,topic_automation_allows(plans[0],auto_create=true))
+	testing.expect(t,topic_automation_allows({kind=.Append}))
+	testing.expect(t,topic_automation_allows({kind=.Replace}))
+
+	topic_auto_create_fetches = 0
+	env := Topic_Automation{owner="tanmay",project="proj_a",now=now,fetch=topic_auto_create_fake_fetch}
+	seed := topic_automation_seed_doc("/nonexistent","proj_a","README.md",nil)
+	testing.expect(t,topic_automation_publish(&env,plans[0]))
+	testing.expect(t,topic_automation_publish(&env,{kind=.Create,project="proj_a",key="doc-readme-md",title="What does README.md cover?"}))
+	testing.expect(t,topic_automation_publish(&env,seed))
+	testing.expect_value(t,topic_auto_create_fetches,0)
 }
