@@ -384,3 +384,65 @@ topic_enrichment_embeds_section_titles_and_claims_for_scoped_coverage :: proc(t:
 	check(t,&env,queries[:],"proj_other","","Authentication",answer,1)
 	check(t,&env,queries[:],"proj_a","tmpl_private","Authentication",answer,1)
 }
+
+@(test)
+topic_enrichment_updates_generated_completion_not_ordinary_citations :: proc(t: ^testing.T) {
+	title :: "Canary rollout"
+	base := topic_automation_digest_plan("proj_a",nil,"chain_a",8,title,
+		"Outcome — completed. Initial result.","2026-12-01T00:00:00Z")
+	if !testing.expect_value(t,base.kind,Topic_Plan_Kind.Create) do return
+	ordinary := contracts.Topic_View{topic_id="ktop_a",project_id="proj_a",revision=2,
+		header={title="Rollout runbook"},
+		sections={topic_section("Rollout procedure","Verify the load balancer.",{"chain","chain_a#8"})}}
+	generated := contracts.Topic_View{topic_id="ktop_z",project_id="proj_a",revision=4,
+		header={key=base.key,title=base.title},sections=base.sections}
+	// The exact label alone also isn't enough. A section for this chain
+	// carrying a different chain's completion must stay untouched.
+	unrelated := topic_section(base.sections[0].title,"Keep this context.",{"chain","chain_ab#99"})
+	ordinary.sections = {ordinary.sections[0],unrelated}
+	plan := topic_automation_digest_plan("proj_a",{ordinary,generated},"chain_a",9,title,
+		"Outcome — completed. Confirmed result.","2026-12-02T00:00:00Z")
+	if !testing.expect_value(t,plan.kind,Topic_Plan_Kind.Replace) do return
+	if !testing.expect_value(t,plan.topic.topic_id,generated.topic_id) do return
+	if !testing.expect_value(t,len(plan.sections),1) do return
+	testing.expect_value(t,plan.sections[0].claims[0].sources[0].id,"chain_a#9")
+	testing.expect_value(t,ordinary.sections[0].claims[0].sources[0].id,"chain_a#8")
+}
+
+@(test)
+topic_enrichment_approves_new_provenance_without_changing_displayed_digest :: proc(t: ^testing.T) {
+	title :: "Canary rollout"
+	project :: "proj_a"
+	chain :: "chain_a"
+	new_at :: "2026-12-02T00:00:00Z"
+	shown := fmt.tprintf("Outcome — completed. %s",strings.repeat("a",900,context.temp_allocator))
+	old_digest := fmt.tprintf("%s old details",shown)
+	new_digest := fmt.tprintf("%s amended details",shown)
+	base := topic_automation_digest_plan(project,nil,chain,8,title,old_digest,"2026-12-01T00:00:00Z")
+	if !testing.expect_value(t,base.kind,Topic_Plan_Kind.Create) do return
+	current := contracts.Topic_View{topic_id="ktop_outcome",project_id=project,revision=4,
+		header={key=base.key,title=base.title},sections=base.sections}
+	kr := kt_bridge_test_key()
+	defer vault.keyring_wipe(&kr)
+	env := Topic_Automation{project=project,kr=&kr,now=time.unix(1_800_000_000,0)}
+	for digest in ([]string{old_digest,new_digest}) {
+		plan := topic_automation_digest_plan(project,{current},chain,9,title,digest,new_at)
+		if !testing.expect_value(t,plan.kind,Topic_Plan_Kind.Replace) do continue
+		request, encoded := topic_automation_encode(&env,plan)
+		if !testing.expect(t,encoded && request.write.action=="replace" &&
+			request.write.expected_revision==current.revision && request.write.topic_id==current.topic_id &&
+			contracts.topic_key_tag_valid(request.proposal_tag) &&
+			strings.has_prefix(request.review_text,"vault:v2:")) { return }
+		testing.expect_value(t,current.sections[0].claims[0].sources[0].id,"chain_a#8")
+		// Read the sealed replacement that the Hub keeps after approval.
+		approved, ok := topicvault.open({topic_id=current.topic_id,project_id=current.project_id,
+			revision=current.revision+1,header=request.write.header,sealed_key=kt_topic_slug(&kr,base.key),
+			sections=request.write.sections},&kr)
+		if !testing.expect(t,ok && len(approved.sections)==1 && len(approved.sections[0].claims)==1) do return
+		testing.expect_value(t,approved.sections[0].claims[0].text,current.sections[0].claims[0].text)
+		testing.expect_value(t,approved.sections[0].claims[0].sources[0].id,"chain_a#9")
+		testing.expect_value(t,approved.sections[0].last_updated,new_at)
+		testing.expect_value(t,topic_automation_digest_plan(project,{approved},chain,9,title,digest,new_at).kind,
+			Topic_Plan_Kind.None)
+	}
+}

@@ -185,12 +185,19 @@ test_topic_automation_replacement_is_deduplicated_and_only_owner_applies :: proc
 	h.svc.uow_factory=&h.factory
 	owner := ph_auth()
 	bridge := contracts.Auth_Context{kind=.Bridge_Token,user_id=string(PH_OWNER),bridge_id="brg_fixture"}
-	original := kt_seal(contracts.Topic_Header{title="Current rule"})
+	header := kt_seal(contracts.Topic_Header{title="Canary rollout"})
+	section := contracts.Topic_Section{title="Completion evidence · chain_a",
+		claims={{text="Outcome — completed. Verified.",sources={{kind="chain",id="chain_a#8"}}}},
+		last_updated="2026-12-01T00:00:00Z"}
+	original := kt_seal(section)
+	section.claims[0].sources[0].id = "chain_a#9"
+	section.last_updated = "2026-12-02T00:00:00Z"
+	updated := kt_seal(section)
 	result, made := content.create_topic(&h.content_svc,bridge,
-		{action="create",key_tag=KT_TEST_TAG,sealed_key=kt_key("current-rule"),header=original})
+		{action="create",key_tag=KT_TEST_TAG,sealed_key=kt_key("current-rule"),header=header,sections={original}})
 	if !testing.expect_value(t,made.code,domain.Error_Code.None) do return
-	updated := kt_seal(contracts.Topic_Header{title="Proposed rule"})
-	w := contracts.Topic_Write{action="replace",topic_id=result.topic_id,expected_revision=1,header=updated}
+	w := contracts.Topic_Write{action="replace",topic_id=result.topic_id,expected_revision=1,
+		header=header,sections={updated}}
 	_, bypass := content.topic_apply(&h.content_svc,bridge,w)
 	testing.expect_value(t,bypass.code,domain.Error_Code.Forbidden)
 	reason := kt_seal("Review the sourced replacement")
@@ -202,7 +209,8 @@ test_topic_automation_replacement_is_deduplicated_and_only_owner_applies :: proc
 	second, retried := propose_topic_change(&h.svc,bridge,w,reason,tag)
 	testing.expect(t,retried.code==.None && second.card_id==first.card_id)
 	pending, err := content.get_topic(&h.content_svc,owner,result.topic_id)
-	testing.expect(t,err.code==.None && pending.header==original && pending.revision==1)
+	testing.expect(t,err.code==.None && pending.header==header && pending.revision==1 &&
+		len(pending.sections)==1 && pending.sections[0]==original)
 	id := domain.Card_ID(first.card_id)
 	_, accepted_by_bridge,_ := accept_card(&h.svc,bridge,id)
 	testing.expect(t,!accepted_by_bridge)
@@ -210,5 +218,5 @@ test_topic_automation_replacement_is_deduplicated_and_only_owner_applies :: proc
 	if !testing.expect(t,ok,decision.message) do return
 	testing.expect(t,accepted.operations_json=="[]" && accepted.rationale=="")
 	live,_ := content.get_topic(&h.content_svc,owner,result.topic_id)
-	testing.expect(t,live.header==updated && live.revision==2)
+	testing.expect(t,live.header==header && live.revision==2 && len(live.sections)==1 && live.sections[0]==updated)
 }

@@ -323,11 +323,12 @@ Topic_Digest_Anchor :: struct {
 	completion: i64,
 }
 
-topic_automation_digest_anchor :: proc(topics: []contracts.Topic_View, project, chain: string) -> Topic_Digest_Anchor {
+topic_automation_digest_anchor :: proc(topics: []contracts.Topic_View, project, chain, label: string) -> Topic_Digest_Anchor {
 	anchor: Topic_Digest_Anchor
 	for topic in topics {
 		if topic.locked || topic.project_id != project || topic.template_id != "" do continue
 		for section, si in topic.sections {
+			if section.title != label do continue
 			for claim, ci in section.claims {
 				for ref, ri in claim.sources {
 					if ref.kind != "chain" || len(ref.id) <= len(chain) || ref.id[len(chain)] != '#' ||
@@ -350,14 +351,15 @@ topic_automation_digest_plan :: proc(project: string, topics: []contracts.Topic_
 	   !strings.has_prefix(digest,"Outcome — completed") || !prompt_recall_plain(digest) { return {} }
 	text := recall_completion_clip(digest,900)
 	source := contracts.Topic_Source{"chain",fmt.tprintf("%s#%d",chain,completion)}
-	// The title may have changed since this chain last completed. Resolve
-	// durable provenance before considering titles or deriving a new key.
-	anchor := topic_automation_digest_anchor(topics,project,chain)
+	label := fmt.tprintf("Completion evidence · %s",chain)
+	// The chain title may have changed. Require the generated section identity
+	// and an exact chain citation: ordinary claims can cite the same completion.
+	anchor := topic_automation_digest_anchor(topics,project,chain,label)
 	if anchor.completion > 0 {
 		topic := anchor.topic
 		if completion <= anchor.completion || topic.unreadable_sections != 0 do return {}
 		original := topic.sections[anchor.section]
-		if original.claims[anchor.claim].text == text do return {}
+		// Equal excerpts still need approval to advance the cited completion.
 		sections := slice.clone(topic.sections,context.temp_allocator)
 		claims := slice.clone(original.claims,context.temp_allocator)
 		refs := slice.clone(claims[anchor.claim].sources,context.temp_allocator)
@@ -375,7 +377,6 @@ topic_automation_digest_plan :: proc(project: string, topics: []contracts.Topic_
 			   topic_similarity(title,topic.header.title) != .None { existing,found=topic,true; break }
 		}
 	}
-	label := fmt.tprintf("Completion evidence · %s",chain)
 	if found do return topic_origin_plan(existing,label,text,source,completed_at)
 	if key == "completion" do return {}
 	section := topic_section(label,text,source)
