@@ -26,7 +26,7 @@ are copied. The snapshot takes roughly the size of the GGUF in addition to
 inference working memory.
 
 The worker can report its protocol and supported modes without a model or any
-input. The output is one line on stdout:
+input. `ham-embedding --version` prints one line on stdout and exits 0:
 
 ```text
 ham-embedding protocol=1 modes=single,--batch-v1,--serve-v1
@@ -61,8 +61,10 @@ The profile state directory is `<bridge data_dir>/bridge/<profile namespace>`.
 The helper and its public model cache are in its `embedding/` subdirectory.
 This keeps separate Bridge profiles independently configurable and leaves
 the existing static Linux Bridge build unchanged. The worker has no network API.
-The macOS worker can be built from source, but the macOS Bridge still uses
-lexical search until worker integration lands. Windows, Android/Termux and
+The macOS worker path is **macOS unverified**: its source compiles for arm64
+and x86_64 macOS 13 targets, but it has not been built, run or checked for
+vector parity on a Mac. The macOS Bridge still uses lexical search until worker
+integration lands. Windows, Android/Termux and
 Linux profiles without the worker also use lexical search. Model weights are
 not shipped in Bridge release bundles.
 
