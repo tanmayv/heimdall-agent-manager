@@ -149,12 +149,19 @@ function compactIfIdle() {
 setInterval(compactIfIdle, 30_000).unref();
 setTimeout(compactIfIdle, idleMs).unref();
 
-function commit(changes, fromAgent = false, generation) {
+// `fits` maps element IDs to the "version:nonce" a browser text-size correction
+// was measured from. Such a correction applies only on top of exactly that
+// version, so it can never replace a newer or concurrent edit.
+function commit(changes, fromAgent = false, generation, fits) {
   if ((generation !== undefined || scene.generation > 0) && generation !== scene.generation) {
     throw new BoardError(409, "Board checkpoint changed. Read the scene again before editing.",
       { reset: true, generation: scene.generation });
   }
   if (!Array.isArray(changes)) throw new Error("elements must be an array");
+  if (fits !== undefined && (fits === null || typeof fits !== "object" || Array.isArray(fits) ||
+      Object.values(fits).some((value) => typeof value !== "string" || value.length > 40))) {
+    throw new Error("Expected text corrections as element versions");
+  }
   const elements = new Map(scene.elements.map((element) => [element.id, element]));
   const applied = [];
   const deletedAt = new Map(Object.entries(scene.deletedAt));
@@ -164,6 +171,8 @@ function commit(changes, fromAgent = false, generation) {
       throw new Error("Expected supported Excalidraw elements with stable IDs");
     }
     const current = elements.get(element.id);
+    if (!fromAgent && fits && Object.hasOwn(fits, element.id) &&
+        fits[element.id] !== `${current?.version}:${current?.versionNonce}`) continue;
     if (fromAgent) {
       if (element.baseVersion !== (current?.version ?? 0) ||
           (current && element.baseNonce !== current.versionNonce)) {
@@ -202,7 +211,8 @@ function commit(changes, fromAgent = false, generation) {
   compact.remember(previous, next, applied);
   if (focus?.target && !scene.elements.some((element) =>
       element.id === focus.target.id && !element.isDeleted)) publishFocus(null);
-  const message = JSON.stringify({ type: "change", revision: scene.revision, generation: scene.generation, elements: applied });
+  const message = JSON.stringify({ type: "change", revision: scene.revision, generation: scene.generation,
+    ...(fromAgent ? { origin: "agent" } : {}), elements: applied });
   for (const peer of sockets.clients) send(peer, message);
   for (const notify of waiting) notify();
   return scene;
@@ -225,8 +235,8 @@ sockets.on("connection", (peer) => {
         }
         return;
       }
-      const { elements, generation } = input;
-      commit(elements, false, generation);
+      const { elements, generation, fits } = input;
+      commit(elements, false, generation, fits);
       // The sender also gets the authoritative form when its update loses a race.
       const ids = new Set(elements.map((element) => element.id));
       send(peer, JSON.stringify({

@@ -252,3 +252,33 @@ Raw scene watches receive the new full checkpoint through its new revision.
 The 4 MiB scene and 1 MiB edit limits remain in force. Cleanup affects only the
 active saved scene; exported copies and separate backup/history systems are
 unchanged.
+
+## Text sizing
+
+Agents don't need to measure text. Send `text`, `originalText`, `fontSize`,
+`fontFamily` and a rough `width` and `height`; an open Board browser fits them
+with Excalidraw's own font measurement once that font has loaded.
+
+- **Free text** (`autoResize: true`) grows to its measured lines. The left, center
+  or right anchor and the top edge stay where they were placed.
+- **Fixed-width text** (`autoResize: false`) keeps its width, wraps from
+  `originalText`, and grows downwards.
+- **Bound labels** (`containerId`) wrap to their shape's width. The shape itself
+  is never resized or moved. If a label needs more height than its shape, the
+  browser shows a notice; resize the shape to show all of it.
+- Fonts are never shrunk, and bounds that are already big enough are left alone,
+  so viewers with slightly different font rendering can't trade corrections.
+
+A viewer saves a correction only for text that arrived from an agent edit, once
+per element version, as a normal versioned change. The server applies it only on
+top of the exact version it was measured from, so it can never replace a newer
+edit, a move or a deletion. An agent edit that races a correction fails like any
+other stale edit; read again and retry. Text loaded from a saved scene, or
+received from another browser, is only corrected on screen and is not written
+back. Connecting, reloading, panning and zooming never write the scene.
+
+Limits: measuring needs a connected browser. Until one has fitted an agent's
+text, a raw read returns the geometry the agent sent. Existing saved drawings
+are not migrated in bulk; their text is fitted on screen only. Elements sent
+without an Excalidraw `index` are given one by the first browser, which is an
+ordinary write.

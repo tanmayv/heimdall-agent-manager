@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { Excalidraw, MainMenu, CaptureUpdateAction, getCommonBounds } from "@excalidraw/excalidraw";
 import "@excalidraw/excalidraw/index.css";
 import "./board.css";
+import { fitText, fontsReady, isText } from "./text.mjs";
 
 const supported = (element) => !["image", "iframe", "embeddable"].includes(element.type);
 const clock = (element) => `${element.version}:${element.versionNonce}`;
@@ -85,6 +86,11 @@ function Board() {
   const observed = useRef(new Map());
   const hydrated = useRef(false);
   const generation = useRef(null);
+  // Persisted text corrections awaiting send: ID -> { clock, base }.
+  const fitBases = useRef(new Map());
+  // Corrections this viewer sent: ID -> clock. The server may refuse one that lost
+  // a race, so an incoming same-version edit must replace it.
+  const sentFits = useRef(new Map());
 
   useEffect(() => {
     if (!api) return;
@@ -97,6 +103,47 @@ function Board() {
       observed.current = new Map(ordered.map((element) => [element.id, clock(element)]));
       api.updateScene({ elements: ordered, captureUpdate: CaptureUpdateAction.NEVER });
     };
+    // Fits incoming text to Excalidraw's measured bounds once its fonts are usable.
+    // Display-only corrections keep the element's version, so they are never sent.
+    // Agent-authored text is corrected once per version with a normal versioned
+    // edit, which the server accepts only if nothing newer has landed.
+    const persisted = new Set();
+    function scheduleFit(ids, persist, peer, attempt = 0) {
+      const byId = new Map(api.getSceneElementsIncludingDeleted().map((element) => [element.id, element]));
+      const texts = ids.map((id) => byId.get(id)).filter(isText);
+      if (!texts.length) return;
+      const clocks = new Map(texts.map((element) => [element.id, clock(element)]));
+      const expected = generation.current;
+      fontsReady(texts).then((usable) => {
+        if (stopped || socket.current !== peer || generation.current !== expected) return;
+        if (!usable) {
+          if (attempt < 3) setTimeout(() => scheduleFit(ids, persist, peer, attempt + 1), 500 * (attempt + 1));
+          return;
+        }
+        const scene = new Map(api.getSceneElementsIncludingDeleted().map((element) => [element.id, element]));
+        // Discard work for text that was edited, moved or deleted while fonts loaded.
+        const current = [...clocks.keys()].map((id) => scene.get(id))
+          .filter((element) => isText(element) && clocks.get(element.id) === clock(element));
+        const { corrections, overflowing } = fitText(current, scene);
+        if (overflowing.length) {
+          setNotice(`${overflowing.length === 1 ? "A label is" : `${overflowing.length} labels are`} taller than ${overflowing.length === 1 ? "its shape" : "their shapes"}. Resize the shape to show all text.`);
+        }
+        if (!corrections.length) return;
+        const fixed = corrections.map((element) => {
+          const key = `${element.id}:${clock(element)}`;
+          if (!persist || !hydrated.current || persisted.has(key)) return element;
+          persisted.add(key);
+          const saved = { ...element, version: element.version + 1,
+            versionNonce: Math.floor(Math.random() * 2 ** 31), updated: Date.now() };
+          fitBases.current.set(element.id, { clock: clock(saved), base: clock(element) });
+          return saved;
+        });
+        for (const element of fixed) scene.set(element.id, element);
+        // Display-only copies keep their clock in `observed`; persisted ones differ
+        // from it, so the normal change handler sends exactly those.
+        api.updateScene({ elements: [...scene.values()], captureUpdate: CaptureUpdateAction.NEVER });
+      });
+    }
     function connect() {
       const url = new URL("api/live", window.location.href);
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -138,6 +185,7 @@ function Board() {
           api.history.clear();
           render(message.elements);
           api.history.clear();
+          scheduleFit(message.elements.filter(isText).map(({ id }) => id), false, peer);
           hydrated.current = true;
           setReady(true);
           setStatus("Live");
@@ -153,12 +201,20 @@ function Board() {
           .filter(supported).map((element) => [element.id, element]));
         let changed = false;
         for (const element of message.elements) {
-          if (newer(element, elements.get(element.id))) {
+          const local = elements.get(element.id);
+          const lostRace = local && sentFits.current.get(element.id) === clock(local) &&
+            element.version >= local.version && clock(element) !== clock(local);
+          if (lostRace) sentFits.current.delete(element.id);
+          if (lostRace || newer(element, local)) {
             elements.set(element.id, element);
             changed = true;
           }
         }
-        if (changed) render(elements.values());
+        if (changed) {
+          render(elements.values());
+          scheduleFit(message.elements.filter(isText).map(({ id }) => id),
+            message.origin === "agent", peer);
+        }
       };
       peer.onclose = () => {
         if (stopped) return;
@@ -223,8 +279,18 @@ function Board() {
     const edited = elements.filter((element) => supported(element) &&
       clock(element) !== observed.current.get(element.id));
     if (!edited.length) return;
-    for (const element of edited) observed.current.set(element.id, clock(element));
-    peer.send(JSON.stringify({ elements: edited, generation: generation.current }));
+    const fits = {};
+    for (const element of edited) {
+      observed.current.set(element.id, clock(element));
+      const fit = fitBases.current.get(element.id);
+      fitBases.current.delete(element.id);
+      if (fit?.clock === clock(element)) {
+        fits[element.id] = fit.base;
+        sentFits.current.set(element.id, fit.clock);
+      }
+    }
+    peer.send(JSON.stringify({ elements: edited, generation: generation.current,
+      ...(Object.keys(fits).length ? { fits } : {}) }));
   }
 
   return (
