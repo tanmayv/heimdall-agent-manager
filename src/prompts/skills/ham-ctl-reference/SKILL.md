@@ -1,6 +1,6 @@
 ---
 name: ham-ctl-reference
-description: Authoritative reference for exact ham-ctl syntax, for every agent — flags, positional ids and valid values for bridge, agents, task-chain (create, propose, publish, directory, fleet, token-usage, graph/scope/complete), task (authoring and control), lease, review, workflow, issue, automations, webhooks, extension, context and voice transfer. Load when you need a flag or valid value you do not remember. Chat, shell, events, claims, memory, artifact and action-card detail is owned by other skills (pointer table inside).
+description: Authoritative reference for exact ham-ctl syntax, for every agent — flags, positional ids and valid values for bridge, agents, task-chain (create, propose, publish, directory, fleet, token-usage, graph/scope/complete), task (authoring and control), lease, review, workflow, issue, automations, webhooks, extension, context and voice transfer. Load when you need a flag or valid value you do not remember. Chat, shell, events, claims, memory, artifact, app and action-card detail is owned by other skills (pointer table inside).
 ---
 
 # ham-ctl command reference
@@ -16,7 +16,7 @@ Conventions:
 - Each command prints a single JSON response line.
 - `./bin/ham-ctl <group> --help` is the built-in reference of any group; `./bin/ham-ctl --help` lists all groups.
 
-Groups: `bridge`, `agents`, `task-chain`, `task`, `workflow`, `lease`, `review`, `issue`, `chat`, `memory`, `artifact`, `shell`, `events`, `automations`, `extension`, `context`, `voice`, `start-success`.
+Groups: `bridge`, `agents`, `task-chain`, `task`, `workflow`, `lease`, `review`, `issue`, `chat`, `memory`, `artifact`, `app`, `shell`, `events`, `automations`, `extension`, `context`, `voice`, `start-success`.
 
 Groups documented elsewhere (the owner holds every verb, flag and valid value; do not look here):
 
@@ -37,6 +37,7 @@ Groups documented elsewhere (the owner holds every verb, flag and valid value; d
 | `memory` list, show, content, propose, scope flags | `memory-management-workflow` "## Scope", "## Commands" |
 | `action create` and card payloads | `action-cards` "## From an agent: `ham-ctl action create`" |
 | `search` | `search-command` "## Parameters (CLI flag / RPC field)" |
+| `app` (apps and scripts) | `apps-and-scripts` "## 1. Use what exists before you improvise"; flags: `ham-ctl app --help` |
 | lease and review procedure, `task fetch` | `worker-task-management` "## 5. Submit, hand off, or block — and share what you learned", "## 6. Fetch omitted or referenced context", "## 7. Reviewing" (signatures below) |
 
 ---
@@ -150,7 +151,7 @@ Associate one or more working directories (local checkouts, CitC workspaces, rep
 - `task-chain directory remove <directory-id> [--chain <id>]` — disassociate a directory from the chain.
 
 #### Directory JSON shape (lean payload)
-Directory objects use a lean payload shape containing only operational fields. To keep coordination lightweight, metadata like timestamps (`created_at`, `updated_at`) and authorship/owner fields are intentionally omitted:
+Directory objects carry only operational fields; timestamps (`created_at`, `updated_at`) and owner fields are omitted:
 
 ```json
 {

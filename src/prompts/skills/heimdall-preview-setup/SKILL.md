@@ -18,6 +18,8 @@ The user, often on a phone or another machine, cannot open `http://localhost:<po
    `--port` is optional for a server session but required to make it previewable. The Hub exposes the session to its owner without opening an inbound port on the machine, and it works with the Hub on a different host.
 4. Send the user the link the Hub gives you, **verbatim**. `shell serve` (and `ham-ctl shell show <sid>`, any time later) prints `Preview: https://heimdall-preview.example.com/p/sh_18dd.../`; it is also the `preview_url` field of the session JSON. The Hub builds it from its own `--preview-origin` configuration, so never build a URL from `server_port` or the session id, and never send a localhost URL. No `Preview:` line means the session has no declared port: start it with `--port` (or `shell set-port`). The user also sees the session's captured **Stdout** in the session pane.
 
+A preview lives as long as its session. If the user wants to keep it running, start and stop it themselves, or open it from anywhere without you, offer to package it as an app (`apps-and-scripts`).
+
 The URL has one of two forms; both keep a session path prefix, so every rule below applies to both:
 - **Preview origin configured:** `<preview_origin>/p/<sid>/`. Isolated from the Hub origin and protected by its own sign-in: the Hub mints a host-only `__Host-heimdall_preview` cookie for the user's Hub session (an unauthenticated navigation bounces through the Hub and back). If the iframe asks for authentication, tell the user to click **Sign in / open in new tab** once.
 - **Legacy mode:** `<ui_origin>/api/v1/preview/<sid>/`. Shares the Hub origin, so JavaScript runs with the user's Hub-origin privileges: preview only trusted code.

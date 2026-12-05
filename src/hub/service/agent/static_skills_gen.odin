@@ -15,6 +15,7 @@ Static_Skill :: struct {
 
 STATIC_SKILLS := []Static_Skill{
 	{"action-cards", #load("../../../prompts/skills/action-cards/SKILL.md", string)},
+	{"apps-and-scripts", #load("../../../prompts/skills/apps-and-scripts/SKILL.md", string)},
 	{"artifact-authoring", #load("../../../prompts/skills/artifact-authoring/SKILL.md", string)},
 	{"chain-events-and-claims", #load("../../../prompts/skills/chain-events-and-claims/SKILL.md", string)},
 	{"coordinator-task-management", #load("../../../prompts/skills/coordinator-task-management/SKILL.md", string)},

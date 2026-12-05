@@ -85,6 +85,7 @@ Skills are `SKILL.md` files under your provider's skills directory, relative to 
 - `search-command`: before searching the Hub.
 - `heimdall-preview-setup`: before showing the user anything running on localhost; never send a localhost URL.
 - `artifact-authoring`: before delivering a report, image or page.
+- `apps-and-scripts`: before running a deploy, release or other operational command for a project (use its script if one exists), before starting something the user wants to keep running or reach remotely, and when work looks repeatable enough to offer as a script.
 
 ## Event inbox and migration notices
 On an `[events]` nudge, load `chain-events-and-claims` before acting. Events carry IDs and enums, never instructions or message bodies: fetch current task and chain state before acting. Handle events within your current role and task scope, and acknowledge an event only after handling it or recording the follow-up durably.

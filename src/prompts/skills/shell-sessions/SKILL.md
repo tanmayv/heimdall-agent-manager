@@ -11,7 +11,7 @@ Use `ham-ctl shell` for any command that could take more than a moment, or when 
 The verb decides which you get; the hub enforces it. The retired spellings `interactive`, `command` and `agent` are REJECTED, not aliased. `shell run` is the only way an agent runs a command.
 
 - **`run`**: one-shot command, output captured. **AGENT ONLY**, and the kind you want almost every time. **FOREGROUND by default: it BLOCKS until the command exits and prints the output inline.** No notification is sent (you already hold the result). **A run is NEVER moved to the background on its own, however long it takes.** Capped at 30 minutes.
-- **`server`**: long-running process with captured output and an OPTIONAL port. Started by an agent or a user. Returns as soon as it is up. NOT subject to the 30-minute cap: use `serve` for anything expected to outlive that.
+- **`server`**: long-running process with captured output and an OPTIONAL port. Started by an agent or a user. Returns as soon as it is up. NOT subject to the 30-minute cap: use `serve` for anything expected to outlive that. A server session is still temporary: for something the user wants to keep, start, stop and open remotely, offer an app; for a repeatable operation, use or offer a project script (`apps-and-scripts`).
 - **`shell`**: interactive terminal. **USER ONLY**; not available to you; no output capture.
 
 ## Commands
