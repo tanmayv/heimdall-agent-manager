@@ -22,7 +22,7 @@ type TopicSnapshot = {
 };
 
 export function useKnowledgeTopics(
-  key: VaultKeyring | null, projectIds: string[], projectOnly: boolean, revision = 0, showArchived = false,
+  key: VaultKeyring | null, projectIds: string[], revision = 0, showArchived = false,
 ) {
   const scope = JSON.stringify(projectIds);
   const [snapshot, setSnapshot] = React.useState<TopicSnapshot>();
@@ -39,11 +39,11 @@ export function useKnowledgeTopics(
       const errors: string[] = [];
       await mapTopics(projects, signal, async (id) => {
         try {
-          const topics = await listKnowledgeTopics(id, key, signal, !projectOnly);
+          const topics = await listKnowledgeTopics(id, key, signal, true);
           for (const topic of topics) {
             // A project list includes global topics. Only the dedicated global
             // request owns those rows on the account-wide page.
-            if (topic.project_id === id || (!projectOnly && projects.length === 1)) rows.set(topic.topic_id, topic);
+            if (topic.project_id === id || projects.length === 1) rows.set(topic.topic_id, topic);
           }
         } catch (e) {
           if (!signal.aborted) errors.push(knowledgeError(e));
@@ -56,17 +56,16 @@ export function useKnowledgeTopics(
     };
     void load();
     return () => controller.abort();
-  }, [key, scope, projectOnly, revision]);
+  }, [key, scope, revision]);
 
   const headers = current?.rows;
   React.useEffect(() => {
     if (!key || !headers) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const topics = projectOnly ? headers.slice(0, 5) : headers;
     // Detail reads use the same sealed API. Bound concurrency, skip locked rows,
     // and leave archived answers unopened until that view is requested.
-    void mapTopics(topics.filter((topic) => !topic.locked && (!topic.archived || showArchived)), signal, async (topic) => {
+    void mapTopics(headers.filter((topic) => !topic.locked && (!topic.archived || showArchived)), signal, async (topic) => {
       try {
         const detail = await getKnowledgeTopic(topic.topic_id, key, signal, !!topic.archived);
         if (!signal.aborted) setSnapshot((state) => state?.rows === headers
@@ -77,7 +76,7 @@ export function useKnowledgeTopics(
       }
     });
     return () => controller.abort();
-  }, [key, headers, projectOnly, showArchived]);
+  }, [key, headers, showArchived]);
 
   return {
     rows: current?.rows.map((row) => current.hydrated[row.topic_id] || row) || [],

@@ -35,18 +35,17 @@ try {
       await page.screenshot({ path: path.join(evidence, `${width}x${height}-${view}.png`) });
     };
     await page.goto(`${origin}/tests/fixtures/knowledge-page.html#/projects/proj_release`);
-    await by('project-knowledge-section').getByText('Knowledge · 10 topics').waitFor();
-    await by('project-knowledge-section').getByText('Hold the canary', { exact: false }).waitFor();
-    assert.equal(await by('project-knowledge-section').getByRole('listitem').count(), 5);
-    assert.match(await by('project-knowledge-section').getByRole('listitem').first().innerText(), /verify the canary/);
-    const projectAndMemoryShareFlow = await by('project-knowledge-section').evaluate((node) =>
-      node.nextElementSibling?.getAttribute('data-debug-id') === 'project-view-memories-card');
-    assert.ok(projectAndMemoryShareFlow, 'Knowledge immediately precedes Memory in Project detail');
-    const y = await by('project-knowledge-section').evaluate((node) => node.getBoundingClientRect().top);
-    if (y > height / 2) await by('project-knowledge-section').evaluate((node) => node.scrollIntoView({ block: 'start' }));
+    const projectDetail = by('project-view-page');
+    await projectDetail.getByText('Release checks, handoffs, and operating notes.').waitFor();
+    const memories = by('project-view-memories-card');
+    await memories.waitFor();
+    assert.equal(await projectDetail.getByRole('heading', { name: /knowledge/i }).count(), 0);
+    assert.equal(await page.evaluate(() => window.knowledgeFixture.knowledgeReads), 0);
+    await shot('project-overview');
+    await memories.scrollIntoViewIfNeeded();
     await shot('project');
 
-    await by('project-view-knowledge').click();
+    await page.goto(`${origin}/tests/fixtures/knowledge-page.html#/projects/proj_release/knowledge`);
     await list.getByText('How do we verify the canary before rollout?', { exact: true }).waitFor();
     assert.equal(await by('knowledge-filter-project').getAttribute('aria-pressed'), 'true');
     const nav = by('shell-nav-knowledge');

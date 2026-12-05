@@ -132,7 +132,7 @@ function UnlockedKnowledge({ projectId, topicId = '', vaultKey }: PageProps & { 
   const errorRegion = React.useRef<HTMLDivElement>(null);
   const listScroll = React.useRef<HTMLDivElement>(null);
   const projectIds = projectId ? [projectId] : ['', ...projects.map(({ id }) => id).sort()];
-  const { rows, hydrated, unavailable, error: listError, loading } = useKnowledgeTopics(vaultKey, projectIds, false, revision, showArchived);
+  const { rows, hydrated, unavailable, error: listError, loading } = useKnowledgeTopics(vaultKey, projectIds, revision, showArchived);
   const scoped = filterTopics(rows, scope, query);
   const archived = scoped.filter((row) => row.archived);
   const picked = rows.find((row) => row.topic_id === topicId);
