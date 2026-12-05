@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 project(heimdall_bridge_embedding LANGUAGES C CXX)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-# This optional worker is built on the Linux host that runs it. Operators
+# This optional worker is built on the host that runs it. Operators
 # distributing it across machines may explicitly choose the portable build.
 option(HEIMDALL_EMBEDDING_NATIVE "Use the target Bridge CPU instruction set" ON)
 set(GGML_NATIVE ${HEIMDALL_EMBEDDING_NATIVE} CACHE BOOL "" FORCE)
@@ -12,6 +12,9 @@ if(NOT HEIMDALL_EMBEDDING_NATIVE)
   endforeach()
 endif()
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+if(APPLE)
+  set(GGML_METAL OFF CACHE BOOL "" FORCE)
+endif()
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
