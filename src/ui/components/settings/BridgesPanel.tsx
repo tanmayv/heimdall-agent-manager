@@ -14,6 +14,8 @@ import { desktopCapabilities } from '../../bridge/desktopBridge';
 import BridgeOperationRail from '../bridge/BridgeOperationRail';
 import ThisMachineCard from './ThisMachineCard';
 import BridgeAutoUpdateToggle from './BridgeAutoUpdateToggle';
+import BridgeSemanticSearch from './BridgeSemanticSearch';
+import { getRouteSearch } from '../../utils/appLocation';
 import {
   useFetchTelemetryDefaultEnabledQuery,
   useSaveTelemetryDefaultEnabledMutation,
@@ -46,7 +48,8 @@ export interface BridgeSettingsHeading { title: string; description: string; bre
 export default function BridgesPanel({ onHeadingChange }: { onHeadingChange?: (heading: BridgeSettingsHeading) => void } = {}) {
   const desktop = useMemo(() => desktopCapabilities(), []);
   const manager = desktop.bridgeManager;
-  const [selectedId, setSelectedId] = useState('');
+  // `?bridge=<id>` opens that bridge's page (the Fleet widget links here).
+  const [selectedId, setSelectedId] = useState(() => new URLSearchParams(getRouteSearch()).get('bridge') || '');
   const [localBridgeId, setLocalBridgeId] = useState('');
   const [uninstallBridge] = useUninstallBridgeMutation();
   const [uninstallConfirmId, setUninstallConfirmId] = useState('');
@@ -183,7 +186,7 @@ export default function BridgesPanel({ onHeadingChange }: { onHeadingChange?: (h
   }
 
   const title = selectedBridge ? nameOf(selectedBridge) : 'Bridges';
-  const description = selectedBridge ? 'Updates, provider availability and connection settings for this bridge.'
+  const description = selectedBridge ? 'Updates, provider availability, semantic search and connection settings for this bridge.'
     : 'Manage the machines that run your agents. Open a bridge for updates, provider availability and connection settings.';
   useLayoutEffect(() => { onHeadingChange?.({ title, description, breadcrumb: selectedId ? 'Settings / Bridges' : '', focusKey: selectedId || 'overview' }); },
     [onHeadingChange, title, description, selectedId]);
@@ -446,6 +449,7 @@ export default function BridgesPanel({ onHeadingChange }: { onHeadingChange?: (h
                       </div>
                       <Text role="body-sm" tone="muted">Bridge-wide defaults cannot be saved yet. Configure provider profiles and their runtime settings from Providers.</Text>
                     </section>
+                    <BridgeSemanticSearch bridgeId={id} bridge={bridge} online={online} thisMachine={id === localBridgeId} />
                     <BridgeRecentErrorsCard bridgeId={id} />
                   </div>
                 </div>

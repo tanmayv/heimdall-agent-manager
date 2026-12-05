@@ -12,7 +12,6 @@ import {
 import { queryErrorStatus } from '../../api/cookieFetch';
 import { getExpectedUserId } from '../../utils/expectedUser';
 import { fleetApplyInput, fleetExcludedCounts, type FleetSettingsSnapshot } from './fleetDraft';
-import { BridgeEmbeddingSettings } from './BridgeEmbeddingSettings';
 import { FleetBridgeEditor } from './FleetBridgeEditor';
 import { type FleetBridge, type WidgetLoader, type WidgetResource } from './widgetData';
 import { useWidgetData, WidgetHeading, WidgetState } from './WidgetShared';
@@ -48,7 +47,6 @@ function LiveFleetBridge({ bridge, initiallyExpanded }: { bridge: FleetBridge; i
   }
   const agents = (identities.data.agents || []).filter((a: any) => !a.archived_at && (!a.state || String(a.state).toLowerCase() === 'active')).map((a: any) => ({ agent_id: String(a.agent_id || a.id), name: String(a.name || a.display_name || a.agent_id) }));
   return <FleetBridgeEditor bridge={bridge} settings={settings.data} catalog={normalizeBridgeCapabilities(providers.data)} agents={agents} initiallyExpanded={initiallyExpanded}
-    embeddingSettings={<BridgeEmbeddingSettings bridgeId={bridge.id} online={bridge.online} />}
     excludedCounts={application && !instances.isError && instances.currentData ? fleetExcludedCounts(instances.currentData.instances, settings.data, application, tracked.applied) : undefined}
     excludedCountsUnavailable={!!application && instances.isError}
     restoredInput={tracked.input} replay={!!tracked.input} application={application}
