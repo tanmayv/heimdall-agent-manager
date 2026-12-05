@@ -61,6 +61,7 @@ test_embedding_worker_input_and_output_use_pipes :: proc(t: ^testing.T) {
 		// Permit only the public arguments. Print one native float32 (1.0) in
 		// each supported byte order to make sure all bytes cross the pipe.
 		worker := `#!/bin/sh
+[ "$1" = --version ] && { echo 'ham-embedding protocol=1 modes=single'; exit 0; }
 [ "$#" = 4 ] && [ "$1" = public.gguf ] && [ "$2" = 2 ] && [ "$3" = synthetic-pin ] && [ "$4" = 3 ] || exit 1
 IFS= read -r text
 [ "$text" = "synthetic prompt" ] || exit 1
@@ -84,7 +85,9 @@ test_embedding_replaced_or_deleted_prepared_weights_are_not_ready :: proc(t: ^te
 		}
 		path := bridge_app_join(dir, "/", spec.sha256, ".gguf")
 		replacement := bridge_app_join(dir, "/replacement")
-		testing.expect(t, os.write_entire_file(bridge_embedding_backend_path(dir), "not launched in this test") == nil)
+		// Answers only the handshake; inference is not launched in this test.
+		testing.expect(t, os.write_entire_file(bridge_app_join(dir, "/ham-embedding"),
+			"#!/bin/sh\necho 'ham-embedding protocol=1 modes=single,--batch-v1'\n", {.Read_User, .Write_User, .Execute_User}) == nil)
 		rt: Bridge_Embedding_Runtime
 		for replace in ([?]bool{true, false}) {
 			testing.expect(t, os.write_entire_file(path, "abc") == nil)
