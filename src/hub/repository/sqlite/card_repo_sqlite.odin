@@ -20,6 +20,7 @@ new_card_repository :: proc(impl: ^Card_Repo_SQLite, conn: ^Conn) -> iface.Card_
 		create = card_create_sqlite,
 		get = card_get_sqlite,
 		list = card_list_sqlite,
+		list_pending = card_list_pending_sqlite,
 		list_by_project = card_list_by_project_sqlite,
 		update_status = card_update_status_sqlite,
 		update = card_update_sqlite,
@@ -175,6 +176,31 @@ card_list_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domai
 		append(&items, card_from_stmt(stmt))
 	}
 	return items[:], domain.Domain_Error{}
+}
+
+card_list_pending_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, provider: string) -> ([]domain.Card, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+
+	impl := (^Card_Repo_SQLite)(ctx)
+	if impl == nil || impl.conn == nil || impl.conn.db == nil {
+		return nil, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	}
+	stmt: sqlite3_stmt
+	query := "SELECT " + CARD_COLUMNS + " FROM cards WHERE owner_user_id = ? AND status IN ('pending','snoozed') AND provider = ? ORDER BY created_at, card_id;"
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK {
+		return nil, domain.domain_error(.Internal_Error, "failed to prepare pending card list")
+	}
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, string(owner))
+	bind_text(stmt, 2, provider)
+	items := make([dynamic]domain.Card, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do return items[:], {}
+		if rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "failed to read pending cards")
+		append(&items, card_from_stmt(stmt))
+	}
 }
 
 card_list_by_project_sqlite :: proc(ctx: rawptr, project_id: domain.Project_ID) -> ([]domain.Card, domain.Domain_Error) {

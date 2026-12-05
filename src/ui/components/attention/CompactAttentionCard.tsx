@@ -390,7 +390,9 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
       run: async () => {
         const results = await Promise.allSettled(sent.map((row) => operation(row)));
         failed = sent.filter((_, i) => results[i].status === 'rejected').map(hideKey);
-        invalidate(sent.length > 1 && failed.length > 0);
+        // The Hub can retire a stale topic proposal while returning a refusal.
+        // Refresh the deck now, but keep showing the error through hiddenCards.
+        invalidate(sent.some((row) => row.provider === 'knowledge_topic_change') || (sent.length > 1 && failed.length > 0));
         if (sent.some((row, i) => results[i].status === 'fulfilled' &&
             (row.kind === 'memory' || row.provider === 'memory_scope_migration'))) {
           dispatch(heimdallApi.util.invalidateTags(['Memory']));

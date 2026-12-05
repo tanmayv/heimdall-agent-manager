@@ -680,6 +680,7 @@ list_cards :: proc(s: ^Card_Service, auth: contracts.Auth_Context, filter: Card_
 	if !ok do return nil, err
 
 	sync_projected_cards(s, owner)
+	if topic_err := retire_stale_topic_cards(s, auth); topic_err.code != .None do return nil, topic_err
 
 	all, list_err := iface.card_list(s.cards, owner)
 	if list_err.code != .None do return nil, list_err
@@ -952,13 +953,13 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 		return {}, false, domain.domain_error(.Validation_Failed, "this card does not accept an option")
 	}
 
+	if card.provider == TOPIC_CHANGE_PROVIDER do return decide_topic_change(s, auth, id, true)
 	if card.status != domain.CARD_STATUS_PENDING {
 		return domain.Card{}, false, domain.domain_error(.Conflict, fmt.tprintf("card cannot be accepted in status '%s'", card.status))
 	}
 	// An automation delivery alert's Start agent starts its target instance;
 	// it is handled before generic operations (agent.start is task-bound there).
 	if is_automation_alert_card(card) do return accept_automation_alert(s, auth, card)
-	if card.provider == TOPIC_CHANGE_PROVIDER do return decide_topic_change(s, auth, id, true)
 	// Defense-in-depth: validate operations before doing any work (also guards rows
 	// created before create-time validation existed).
 	if ops_ok, ops_reason := validate_card_operations(card.operations_json, card.project_id); !ops_ok {
