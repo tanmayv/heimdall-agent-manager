@@ -1,0 +1,98 @@
+#+build !windows
+package main
+
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import "core:time"
+import contracts "odin_test:contracts"
+
+// A stand-in for ham-embedding --serve-v1 with dims=1: the first query
+// ("ab", frame of 4 bytes) embeds to 1.0, the second is not embeddable, then
+// it waits for stdin to close.
+@(private="file")
+FAKE_SERVE :: "#!/bin/sh\nhead -c 4 >/dev/null; printf '\\001\\000\\000\\200\\077'\nhead -c 4 >/dev/null; printf '\\000\\000\\000\\000\\000'\ncat >/dev/null\n"
+
+@(private="file")
+fake_worker :: proc(t: ^testing.T, script: string) -> (dir, backend: string, ok: bool) {
+	err: os.Error
+	dir, err = os.mkdir_temp("", "ham-embed-serve-", context.temp_allocator)
+	if !testing.expect(t, err == nil) do return
+	backend = strings.concatenate({dir, "/ham-embedding"}, context.temp_allocator)
+	if !testing.expect(t, os.write_entire_file_from_string(backend, script) == nil) do return
+	if !testing.expect(t, os.chmod(backend, {.Read_User, .Write_User, .Execute_User}) == nil) do return
+	return dir, backend, true
+}
+
+@(private="file")
+FAKE_MODEL :: contracts.Bridge_Embedding_Model{id = "fake", dims = 1, bytes = 1,
+	sha256 = "0000000000000000000000000000000000000000000000000000000000000000"}
+
+@(test)
+embedding_query_worker_serves_queries_and_stops_when_idle :: proc(t: ^testing.T) {
+	dir, backend, ok := fake_worker(t, FAKE_SERVE)
+	if !ok do return
+	defer os.remove_all(dir)
+	w: Bridge_Embedding_Query_Worker
+	defer bridge_embedding_query_stop(&w)
+	out: [1]f32
+	inferred, retry := bridge_embedding_query_infer(&w, backend, "weights", "ab", out[:], FAKE_MODEL)
+	if !testing.expect(t, inferred && !retry && w.live) do return
+	testing.expect_value(t, out[0], f32(1))
+	first_pid := w.process.pid
+	// Same worker answers again; "not embeddable" keeps it alive.
+	inferred, retry = bridge_embedding_query_infer(&w, backend, "weights", "cd", out[:], FAKE_MODEL)
+	testing.expect(t, !inferred && retry && w.live && w.process.pid == first_pid)
+
+	gate: Bridge_Embedding_Vault_Gate
+	bridge_embedding_query_reap(time.time_add(time.now(), 30 * time.Second), &w, &gate)
+	testing.expect(t, w.live)
+	bridge_embedding_query_reap(time.time_add(time.now(), BRIDGE_EMBEDDING_QUERY_IDLE + time.Second), &w, &gate)
+	testing.expect(t, !w.live && w.to_worker == nil && w.key == "")
+}
+
+@(test)
+embedding_query_worker_stops_on_vault_lock_and_model_change :: proc(t: ^testing.T) {
+	dir, backend, ok := fake_worker(t, FAKE_SERVE)
+	if !ok do return
+	defer os.remove_all(dir)
+	w: Bridge_Embedding_Query_Worker
+	defer bridge_embedding_query_stop(&w)
+	out: [1]f32
+	inferred, _ := bridge_embedding_query_infer(&w, backend, "weights", "ab", out[:], FAKE_MODEL)
+	if !testing.expect(t, inferred && w.live) do return
+	gate: Bridge_Embedding_Vault_Gate
+	bridge_embedding_begin_vault_lock(&gate, &w)
+	sync.mutex_unlock(&gate.mu)
+	testing.expect(t, !w.live)
+
+	// A different model key replaces the running worker.
+	inferred, _ = bridge_embedding_query_infer(&w, backend, "weights", "ab", out[:], FAKE_MODEL)
+	if !testing.expect(t, inferred) do return
+	old_pid := w.process.pid
+	other := FAKE_MODEL
+	other.sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+	inferred, _ = bridge_embedding_query_infer(&w, backend, "weights", "ab", out[:], other)
+	testing.expect(t, inferred && w.live && w.process.pid != old_pid)
+}
+
+@(test)
+embedding_query_worker_backs_off_when_the_worker_cannot_serve :: proc(t: ^testing.T) {
+	// An older worker rejects --serve-v1 and exits at once.
+	dir, backend, ok := fake_worker(t, "#!/bin/sh\nexit 1\n")
+	if !ok do return
+	defer os.remove_all(dir)
+	w: Bridge_Embedding_Query_Worker
+	defer bridge_embedding_query_stop(&w)
+	out: [1]f32
+	inferred, retry := bridge_embedding_query_infer(&w, backend, "weights", "ab", out[:], FAKE_MODEL)
+	testing.expect(t, !inferred && !retry && !w.live)
+	testing.expect(t, time.diff(time.now(), w.retry_at) > 0)
+	// Within the backoff no process is started.
+	inferred, retry = bridge_embedding_query_infer(&w, backend, "weights", "ab", out[:], FAKE_MODEL)
+	testing.expect(t, !inferred && !retry && !w.live && w.process.pid == 0)
+	// Text that must never reach a worker is refused before any start.
+	inferred, retry = bridge_embedding_query_infer(&w, backend, "weights", "vault:abc", out[:], FAKE_MODEL)
+	testing.expect(t, !inferred && retry)
+}
