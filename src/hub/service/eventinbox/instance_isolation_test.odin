@@ -29,14 +29,14 @@ isolation_record :: proc(
 	target: domain.Event_Notice_Target,
 	count: int,
 	wake: bool,
-) -> bool {
+) -> Notice_Dispatch {
 	r := (^Isolation_Recorder)(ctx)
 	testing.expect_value(r.t, owner, "alice")
 	testing.expect_value(r.t, target.instance_id, instance)
 	testing.expect(r.t, !wake)
-	if r.reject do return false
+	if r.reject do return .Rejected
 	append(&r.notices, Isolation_Notice{instance, count})
-	return true
+	return .Sent
 }
 isolation_publish :: proc(t: ^testing.T, conn: ^nats.Connection, chain, id: string) {
 	envelope := inbox_v2(id, "task.review_verdict", "alice", chain, "task_1")
@@ -146,22 +146,20 @@ isolation_scenario :: proc(t: ^testing.T) {
 	}
 	defer subscription_rows_destroy(all)
 	now := time.tick_now()
-	// REQ-EVP-4a/b: only inst_b is notified, counting only chain_b's events.
+	// REQ-EVP-4a/b: both instances receive independent notices with only
+	// their own chain's events, even when one instance is busy.
 	testing.expect(t, notify_pending_full(&runtime, all, now))
-	testing.expect_value(t, len(recorder.notices), 1)
-	if len(recorder.notices) == 1 {
-		testing.expect_value(t, recorder.notices[0].instance, "inst_b")
-		testing.expect_value(t, recorder.notices[0].count, 2)
+	testing.expect_value(t, len(recorder.notices), 2)
+	got_a, got_b := false, false
+	for notice in recorder.notices {
+		got_a = got_a || (notice.instance == "inst_a" && notice.count == 1)
+		got_b = got_b || (notice.instance == "inst_b" && notice.count == 2)
 	}
-	// The 30 s rate limit is per instance: inst_b's notice does not hold back
-	// inst_a once it is idle, and inst_b is not notified again.
+	testing.expect(t, got_a && got_b)
+	// Finishing a turn does not bypass the recipient's cooldown.
 	testing.expect(t, sqlite.exec(&db, "UPDATE agent_instances SET activity_status='idle' WHERE agent_instance_id='inst_a';"))
 	testing.expect(t, notify_pending_full(&runtime, all, now))
 	testing.expect_value(t, len(recorder.notices), 2)
-	if len(recorder.notices) == 2 {
-		testing.expect_value(t, recorder.notices[1].instance, "inst_a")
-		testing.expect_value(t, recorder.notices[1].count, 1)
-	}
 	// REQ-EVP-4c: next reads only the caller's subscriptions.
 	events, err := next(&service, "alice", "inst_a", 0, 20)
 	testing.expect_value(t, err.code, domain.Error_Code.None)

@@ -874,6 +874,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
  reconcile_interval = time.Duration(config.event_inbox_reconcile_seconds)*time.Second,
 		factory = &graph.uow_factory, ids = &graph.ids,
 		notice_ctx = graph, notice = event_inbox_notice, notice_process = event_inbox_notice_process,
+		notice_user_stop = event_inbox_notice_user_stop,
 		options = {url = config.nats_url, creds_file = config.nats_creds_file, ca_file = config.nats_ca_file, timeout_ms = 1000},
 	}
 	graph.mcp_control_handlers.inbox = &graph.event_inbox
@@ -1665,11 +1666,19 @@ event_inbox_notice_process :: proc(ctx: rawptr, owner: string, target: domain.Ev
 	graph := (^App_Graph)(ctx)
 	inst, found, _ := iface.agent_get_instance(&graph.repos.agents, target.instance_id)
 	defer domain.agent_instance_destroy(&inst)
-	if !found || string(inst.owner_user_id) != owner || inst.stopped_by != "" do return .Unknown
+	if !found || string(inst.owner_user_id) != owner do return .Unknown
+	if inst.stopped_by != "" do return .Stopped_By_User
 	fact := agent_service.agent_liveness(&graph.agents, inst)
 	if fact.state == .Exited || fact.reason == .never_started do return .Exited
-	if fact.state == .Alive && fact.ready do return .Ready
+	if fact.state == .Alive do return .Running
 	return .Unknown
+}
+
+event_inbox_notice_user_stop :: proc(ctx: rawptr, owner, instance: string) -> bool {
+	graph := (^App_Graph)(ctx)
+	inst, found, _ := iface.agent_get_instance(&graph.repos.agents, instance)
+	defer domain.agent_instance_destroy(&inst)
+	return found && string(inst.owner_user_id) == owner && inst.stopped_by != ""
 }
 
 event_inbox_notice :: proc(
@@ -1678,16 +1687,17 @@ event_inbox_notice :: proc(
 	target: domain.Event_Notice_Target,
 	count: int,
 	wake: bool,
-) -> bool {
+) -> eventinbox.Notice_Dispatch {
 	graph := (^App_Graph)(ctx)
 	// Only the subscription's own instance is ever notified (REQ-EVP-4a).
-	if target.instance_id != instance do return false
+	if target.instance_id != instance do return .Rejected
 	inst, found, _ := iface.agent_get_instance(&graph.repos.agents, target.instance_id)
 	defer domain.agent_instance_destroy(&inst)
-	if !found || string(inst.owner_user_id) != owner || inst.stopped_by != "" do return false
+	if !found || string(inst.owner_user_id) != owner do return .Rejected
+	if inst.stopped_by != "" do return .Stopped_By_User
 	fact := agent_service.agent_liveness(&graph.agents, inst)
 	if wake {
-		if fact.state != .Exited && fact.reason != .never_started do return false
+		if fact.state != .Exited && fact.reason != .never_started do return .Rejected
 		guard := Event_Inbox_Wake_Guard {
 			graph       = graph,
 			owner       = owner,
@@ -1702,11 +1712,13 @@ event_inbox_notice :: proc(
 			 guard_ctx = &guard, guard = event_inbox_wake_guard},
 		)
 		defer domain.agent_instance_destroy(&started_row)
-		return started
+		if guard.stopped_by_user do return .Stopped_By_User
+		return .Sent if started else .Rejected
 	}
-	if fact.state != .Alive || !fact.ready || inst.activity_status != "idle" do return false
+	if fact.state != .Alive do return .Rejected
+	// Admit the line to the existing Bridge notice path even during a turn.
 	id := platform.generate_id(&graph.ids, "cmd_events_")
-	if id == "" do return false
+	if id == "" do return .Rejected
 	// ID generator returns temporary allocator storage.
 	line := fmt.tprintf("[events] %d new event(s) — run ham-ctl events next", count)
 	body := taskv2.agent_notice_command_json(id, inst.agent_instance_id, "", "events", line)
@@ -1715,7 +1727,7 @@ event_inbox_notice :: proc(
 		graph.agents.bridge_command_sink,
 		{bridge_id = inst.bridge_id, command_id = id, body_json = body},
 	)
-	return accepted
+	return .Sent if accepted else .Rejected
 }
 
 // start_instance invokes this while holding reconfiguration_mutex, the same
@@ -1725,6 +1737,7 @@ Event_Inbox_Wake_Guard :: struct {
 	graph:              ^App_Graph,
 	owner, instance_id: string,
 	expected:           ^domain.Agent_Instance,
+	stopped_by_user:    bool,
 }
 event_inbox_wake_guard :: proc(ctx: rawptr) -> domain.Domain_Error {
 	guard := (^Event_Inbox_Wake_Guard)(ctx)
@@ -1732,8 +1745,9 @@ event_inbox_wake_guard :: proc(ctx: rawptr) -> domain.Domain_Error {
 	defer domain.agent_instance_destroy(&inst)
 	if err.code != .None do return err
 	if !found || string(inst.owner_user_id) != guard.owner do return domain.domain_error(.Not_Found, "event wake instance no longer belongs to subscriber")
+	guard.stopped_by_user = inst.stopped_by != ""
 	expected := guard.expected
-	if inst.stopped_by != "" || inst.run_count != expected.run_count || inst.launch_epoch != expected.launch_epoch ||
+	if guard.stopped_by_user || inst.run_count != expected.run_count || inst.launch_epoch != expected.launch_epoch ||
 	   inst.bridge_id != expected.bridge_id || inst.last_applied_seq != expected.last_applied_seq || inst.stop_reason != expected.stop_reason {
 		return domain.domain_error(.Conflict, "event wake was superseded by a runtime action")
 	}

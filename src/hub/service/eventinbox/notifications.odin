@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:sync"
 import "core:encoding/json"
 import "core:fmt"
+import "core:log"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -107,7 +108,16 @@ notice_string :: proc(obj: json.Object, key: string) -> string {
 	value, _ := obj[key].(json.String)
 	return string(value)
 }
-notice_wake_worthy :: proc(obj: json.Object, bot: bool) -> bool {
+notice_coordinator_approval :: proc(row: domain.Event_Subscription, obj: json.Object) -> bool {
+	if row.wake_policy != "catalog" || row.source != "role_default" || row.task_id != "" ||
+	   notice_string(obj, "type") != "task.review_verdict" || catalog_chain(obj) != row.chain_id {
+		return false
+	}
+	data, _ := obj["data"].(json.Object)
+	return notice_string(data, "verdict") == "approve"
+}
+notice_wake_worthy :: proc(row: domain.Event_Subscription, obj: json.Object, bot: bool) -> bool {
+	if row.wake_policy != "catalog" do return false
 	switch notice_string(obj, "type") {
 	case "task.review_requested_from_user",
 	     "task.blocked_on_human",
@@ -115,6 +125,8 @@ notice_wake_worthy :: proc(obj: json.Object, bot: bool) -> bool {
 	     "task.merge_conflict",
 	     "chain.work_finished":
 		return true
+	case "task.review_verdict":
+		return notice_coordinator_approval(row, obj)
 	case "chain.state":
 		data, _ := obj["data"].(json.Object)
 		state := notice_string(data, "state")
@@ -169,6 +181,7 @@ notice_candidate :: proc(
 	sequence: u64,
 	redelivery: bool,
 	candidates: ^[dynamic]Notice_Candidate,
+	ack_reply := "",
 ) {
 	value, err := json.parse(nats.message_data(msg), parse_integers = true)
 	if err != nil {json.destroy_value(value); return}
@@ -180,16 +193,24 @@ notice_candidate :: proc(
 	   notice_string(obj, "type") == "task.state" {
 		json.destroy_value(value); return
 	}
-	// Multiple explicit/default subscriptions may overlap.
-	for prior in candidates^ {
+	// Multiple explicit/default subscriptions may overlap. Keep the role
+	// default for an approval so dedupe cannot strip its wake permission.
+	for &prior in candidates^ {
 		prior_obj, _ := prior.value.(json.Object)
 		if prior.row.owner_user_id == row.owner_user_id &&
 		   prior.row.subscriber_instance_id == row.subscriber_instance_id &&
 		   notice_string(prior_obj, "event_id") == notice_string(obj, "event_id") {
-			json.destroy_value(value); return
+			if notice_coordinator_approval(row, obj) && !notice_coordinator_approval(prior.row, prior_obj) {
+				json.destroy_value(prior.value)
+				delete(prior.ack_reply)
+				prior = {row = row, value = value, sequence = sequence, redelivery = redelivery, ack_reply = strings.clone(ack_reply)}
+			} else {
+				json.destroy_value(value)
+			}
+			return
 		}
 	}
-	append(candidates, Notice_Candidate{row = row, value = value, sequence = sequence, redelivery = redelivery})
+	append(candidates, Notice_Candidate{row = row, value = value, sequence = sequence, redelivery = redelivery, ack_reply = strings.clone(ack_reply)})
 }
 // Revalidate freshness and subscription existence together immediately before
 // deciding. Nothing below this transaction invokes a network operation.
@@ -227,6 +248,26 @@ notice_live :: proc(s: ^Service, candidate: Notice_Candidate) -> (bool, domain.D
 	committed, commit_err := iface.unit_of_work_commit(&uow)
 	if !committed do return false, commit_err
 	return live, {}
+}
+notice_decision :: proc(row: domain.Event_Subscription, outcome: string, reason: string = "") {
+	// The standalone Hub normally has Odin's no-op logger. Use the
+	// Hub's standard stderr log stream with journald's debug priority.
+	line := fmt.tprintf("eventinbox: nudge decision instance=%q subscription=%q outcome=%s reason=%q",
+		row.subscriber_instance_id, row.subscription_id, outcome, reason)
+	if context.logger.procedure == runtime.default_logger_proc {
+		fmt.eprintf("<7>%s\n", line)
+	} else {
+		log.debug(line)
+	}
+}
+// Only use the instance lookup to explain a missing target, never to
+// authorize delivery after the subscription was removed.
+notice_log_missing_target :: proc(s: ^Service, row: domain.Event_Subscription) {
+	if s.notice_user_stop != nil && s.notice_user_stop(s.notice_ctx, row.owner_user_id, row.subscriber_instance_id) {
+		notice_decision(row, "stopped_by_user")
+	} else {
+		notice_decision(row, "not_eligible", "missing_target")
+	}
 }
 // notify_detail names a notify_pending NATS failure for its log line. Call it
 // right after the failing call.
@@ -300,11 +341,22 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 		}
 		if !schedule.dirty && now._nsec < schedule.next_check._nsec do continue
 		prior := r.notifications[subscriber_key]
-		if prior.last_sent._nsec != 0 && now._nsec - prior.last_sent._nsec < i64(30 * time.Second) do continue
-		if prior.last_rejected._nsec != 0 && now._nsec - prior.last_rejected._nsec < i64(5 * time.Second) do continue
-		eligible :=
-			target.instance_id != "" && target.stopped_by == ""
-		if !eligible do continue
+		if target.stopped_by != "" {
+			notice_decision(row, "stopped_by_user")
+			continue
+		}
+		if target.instance_id == "" {
+			notice_log_missing_target(s, row)
+			continue
+		}
+		if prior.last_sent._nsec != 0 && now._nsec - prior.last_sent._nsec < i64(30 * time.Second) {
+			notice_decision(row, "cooldown")
+			continue
+		}
+		if prior.last_rejected._nsec != 0 && now._nsec - prior.last_rejected._nsec < i64(5 * time.Second) {
+			notice_decision(row, "not_eligible", "retry_backoff")
+			continue
+		}
 		state, state_err := nats.consumer_state(r.connection, "HEIM_EVENTS", row.consumer_name)
 		if state_err.jetstream == JS_CONSUMER_NOT_FOUND {
 			// Not provisioned yet (or its provisioning failed): nothing to
@@ -391,9 +443,7 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 					delivery_rows_destroy(due)
 					return inbox_failed(r, .Reconcile, err.status, err.jetstream, detail)
 				}
-				before := len(candidates)
-				notice_candidate(row, msg, u64(delivery.stream_sequence), true, &candidates)
-				if len(candidates) > before do candidates[len(candidates) - 1].ack_reply = strings.clone(delivery.ack_reply)
+				notice_candidate(row, msg, u64(delivery.stream_sequence), true, &candidates, delivery.ack_reply)
 				nats.message_destroy(msg)
 			}
 			delivery_rows_destroy(due)
@@ -421,6 +471,7 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 		if err.code != .None do return inbox_failed(r, .Reconcile, i32(err.code), 0, fmt.tprintf("notice target consumer=%s", row.consumer_name))
 		count := 0
 		worthy := false
+		wake_row := row
 		for other in candidates {
 			if other.row.owner_user_id != row.owner_user_id || other.row.subscriber_instance_id != row.subscriber_instance_id do continue
 			current, found := current_states[other.row.consumer_name]
@@ -431,19 +482,27 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 			if !live do continue
 			count += 1
 			obj, _ := other.value.(json.Object)
-			if other.row.wake_policy == "catalog" && notice_wake_worthy(obj, target.is_bot) do worthy = true
+			if !worthy && notice_wake_worthy(other.row, obj, target.is_bot) {
+				worthy = true
+				wake_row = other.row
+			}
 		}
 		process: Notice_Process
 		if count > 0 && target.instance_id != "" && target.stopped_by == "" && s.notice_process != nil {
 			process = s.notice_process(s.notice_ctx, row.owner_user_id, target)
 		}
 		stopped := process == .Exited
-		idle := process == .Ready && target.activity_status == "idle"
-		if idle || stopped && worthy {
-			if s.notice(s.notice_ctx, row.owner_user_id, row.subscriber_instance_id, target, count, stopped) {
+		if process == .Running || (stopped && worthy) {
+			decision_row := wake_row if stopped else row
+			switch s.notice(s.notice_ctx, row.owner_user_id, row.subscriber_instance_id, target, count, stopped) {
+			case .Sent:
+				notice_decision(decision_row, "sent", "wake" if stopped else "running")
 				save_notification_state(r, key, {last_sent = now})
 				record_notice(s, row.owner_user_id, stopped)
-			} else {
+			case .Stopped_By_User:
+				notice_decision(decision_row, "stopped_by_user")
+			case .Rejected:
+				notice_decision(decision_row, "not_eligible", "dispatch_rejected")
 				save_notification_state(r, key, {last_rejected = now})
 				// A rejected dispatch retries after the existing five-second
 				// backoff, even if the pending scan's next deadline is later.
@@ -455,6 +514,13 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 					save_notification_state(r,schedule_key,schedule)
 				}
 			}
+		} else if target.stopped_by != "" || process == .Stopped_By_User {
+			notice_decision(row, "stopped_by_user")
+		} else if target.instance_id == "" {
+			notice_log_missing_target(s, row)
+		} else {
+			reason := "no_live_candidate" if count == 0 else "no_wake_candidate" if stopped else "unknown_process"
+			notice_decision(row, "not_eligible", reason)
 		}
 		domain.event_notice_target_destroy(&target)
 	}
