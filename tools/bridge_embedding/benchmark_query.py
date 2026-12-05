@@ -28,7 +28,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("worker", type=Path)
     parser.add_argument("weights", type=Path)
+    parser.add_argument("--expect-idle-exit-within", type=float, metavar="SECONDS",
+                        help="check that a worker exits idle with its channel still open")
     args = parser.parse_args()
+    if args.expect_idle_exit_within is not None and (
+        not math.isfinite(args.expect_idle_exit_within) or args.expect_idle_exit_within <= 0
+    ):
+        parser.error("idle exit timeout must be positive and finite")
     registry = (Path(__file__).resolve().parents[2] / "src/contracts/bridge_embedding.odin").read_text()
     sha, dims, weights_size = re.search(
         r'\{"small",[^\n]+?"([a-f\d]{64})", (\d+), (\d+),', registry
@@ -52,6 +58,16 @@ def main():
             start = time.perf_counter()
             warm_query(parent, b"Warmup with a synthetic query.", floats.size)
             first_ms = 1e3 * (time.perf_counter() - start)
+            if args.expect_idle_exit_within is not None:
+                start = time.perf_counter()
+                try:
+                    status = worker.wait(timeout=args.expect_idle_exit_within)
+                except subprocess.TimeoutExpired:
+                    raise SystemExit("warm worker stayed alive with its idle channel open") from None
+                if status != 0 or parent.recv(1) != b"":
+                    raise SystemExit("idle worker failed to exit cleanly")
+                print(f"warm worker exited with its idle channel open after {time.perf_counter() - start:.3f} s")
+                return
 
             for query in queries:
                 start = time.perf_counter()

@@ -77,10 +77,12 @@ llama.cpp and its allocator do not guarantee erasure of freed scratch memory,
 and the Bridge does not prevent OS swapping. The resident process therefore
 has a longer RAM lifetime than a one-shot process.
 
-The Bridge reaps the worker on a refresh tick after five minutes idle and checks
-the idle cutoff before reusing it. A model change or disable stops the worker
-when the configuration is saved. A replaced worker executable is detected on
-the next query. A protocol failure stops the worker and falls back to the
+The worker exits after five minutes without another request, even if the Bridge
+is parked and leaves the channel open. The Bridge reaps exited workers on a
+refresh tick when available, or before reusing the channel. Changing or
+disabling the model stops the worker when the configuration is saved. A replaced
+worker executable is detected on the next query. A protocol failure stops the
+worker and falls back to the
 one-shot path. First-reply failures suppress warm starts for that executable
 for ten minutes. Vault lock takes the inference gate, terminates the resident
 worker before key purge, invalidates older admissions, and clears the lexical
@@ -93,6 +95,11 @@ checks and retrieval.
 ```sh
 python3 tools/bridge_embedding/benchmark_query.py /path/to/ham-embedding /path/to/bge-small.gguf
 ```
+
+To check idle exit without waiting five minutes, build the opt-in
+`ham-embedding-idle-test` CMake target, then pass that binary and
+`--expect-idle-exit-within 3` to the same script. The test keeps the socket
+open after a successful reply and waits for the worker to exit on its own.
 
 Document vectors can be reused when the Bridge rebuilds the index after a
 restart or unlock. The Bridge saves only authenticated vault ciphertext in the

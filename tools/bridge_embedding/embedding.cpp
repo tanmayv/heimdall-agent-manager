@@ -2,8 +2,9 @@
 // Text and vectors pass through anonymous local IPC. A bounded batch shares the
 // verified model and context, then the process exits before vault lock proceeds.
 // --serve-v1 keeps the verified model loaded for query embeddings until the
-// Bridge closes stdin (idle timeout, vault lock or model change) or kills it.
+// idle deadline expires, the Bridge closes its channel, or the process is killed.
 #include "llama.h"
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <cerrno>
 #include <cstring>
@@ -202,9 +204,21 @@ static bool snapshot_weights(const char *path, int target, long size,
         fcntl(target, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0;
 }
 
-static bool read_exact(void *buffer, size_t size) {
+using QueryClock = std::chrono::steady_clock;
+#ifndef HAM_EMBEDDING_QUERY_IDLE_MS
+#define HAM_EMBEDDING_QUERY_IDLE_MS 300000
+#endif
+static constexpr auto query_idle = std::chrono::milliseconds(HAM_EMBEDDING_QUERY_IDLE_MS);
+
+static bool read_exact(void *buffer, size_t size, QueryClock::time_point deadline) {
     auto *p = static_cast<unsigned char *>(buffer);
     for (size_t got = 0; got < size;) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - QueryClock::now());
+        if (left.count() <= 0) return false;
+        struct pollfd input{STDIN_FILENO, POLLIN, 0};
+        const int ready = poll(&input, 1, static_cast<int>(left.count()));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0 || !(input.revents & POLLIN)) return false;
         const auto n = read(STDIN_FILENO, p + got, size - got);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
@@ -229,8 +243,11 @@ static bool write_exact(const void *buffer, size_t size) {
 // and dims native float32s. Retain the model only, never a live query context.
 static int serve(llama_model *model, int32_t dims) {
     for (;;) {
+        // The parent may be parked with the channel open. Neither that nor
+        // a partial frame can keep the resident worker waiting indefinitely.
+        const auto deadline = QueryClock::now() + query_idle;
         unsigned char header[2];
-        if (!read_exact(header, sizeof(header))) return 0;
+        if (!read_exact(header, sizeof(header), deadline)) return 0;
         const size_t length = size_t(header[0]) | (size_t(header[1]) << 8);
         if (length == 0) return 0;
         char text[4096];
@@ -239,7 +256,7 @@ static int serve(llama_model *model, int32_t dims) {
         int result;
         {
             const Wipe wipe_text{text, sizeof(text)};
-            if (length > sizeof(text) || !read_exact(text, length)) return 1;
+            if (length > sizeof(text) || !read_exact(text, length, deadline)) return 1;
             std::unique_ptr<llama_context, decltype(&llama_free)> ctx(context_open(model, false), llama_free);
             if (!ctx) return 1;
             result = infer(model, ctx.get(), text, static_cast<int32_t>(length), out, dims);

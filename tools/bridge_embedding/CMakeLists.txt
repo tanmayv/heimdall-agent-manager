@@ -22,3 +22,10 @@ add_executable(ham-embedding embedding.cpp)
 target_compile_features(ham-embedding PRIVATE cxx_std_17)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 target_link_libraries(ham-embedding PRIVATE llama OpenSSL::Crypto)
+
+# Opt-in integration fixture. The installed worker always uses five minutes;
+# this binary exercises identical serve code without making tests wait that long.
+add_executable(ham-embedding-idle-test EXCLUDE_FROM_ALL embedding.cpp)
+target_compile_features(ham-embedding-idle-test PRIVATE cxx_std_17)
+target_compile_definitions(ham-embedding-idle-test PRIVATE HAM_EMBEDDING_QUERY_IDLE_MS=250)
+target_link_libraries(ham-embedding-idle-test PRIVATE llama OpenSSL::Crypto)
