@@ -538,9 +538,14 @@ task_chain_search_set_vault_locked :: proc(state: ^Task_Chain_Search_State, lock
 	state.vault_generation += 1
 	state.vault_locked = locked
 	old := state.index
-	seen := state.message_recall_seen
 	state.index = {}
-	state.message_recall_seen = nil
+	// An unlocked keyring refresh invalidates the index, not the history of
+	// hints already shown. Only a vault lock ends that history.
+	seen: map[string]^Recall_Message_IDs
+	if locked {
+		seen = state.message_recall_seen
+		state.message_recall_seen = nil
+	}
 	state.ready = false
 	state.stale = false
 	sync.rw_mutex_unlock(&state.mutex)

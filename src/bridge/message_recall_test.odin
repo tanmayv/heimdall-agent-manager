@@ -73,6 +73,12 @@ message_recall_caps_and_dedupes_by_conversation_until_vault_lock :: proc(t: ^tes
 		testing.expect(t, !(strings.contains(first, cite) && strings.contains(second, cite)))
 	}
 
+	// An unlocked keyring refresh invalidates the index but does not end the
+	// conversation's dedupe history. A rebuilt index must still skip old IDs.
+	task_chain_search_set_vault_locked(&state, false)
+	if !testing.expect(t, open_fixture(&state)) do return
+	testing.expect_value(t, deliver(&state, first_audience), "")
+
 	task_chain_search_set_vault_locked(&state, true)
 	testing.expect(t, state.message_recall_seen == nil)
 	testing.expect_value(t, deliver(&state, first_audience), "")
