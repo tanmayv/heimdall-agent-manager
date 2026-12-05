@@ -1,5 +1,7 @@
 package main
 
+import "base:runtime"
+
 import "core:c"
 import "core:crypto"
 import "core:crypto/hash"
@@ -8,6 +10,7 @@ import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -53,6 +56,7 @@ topic_automation_list :: proc(env: ^Topic_Automation) -> ([]contracts.Topic_View
 		if !relay.ok || relay.status != 200 || !bridge_topic_decode(relay.body,&page) ||
 		   page.project_id == "" || (env.project != "" && env.project != page.project_id) { return nil,false }
 		env.project = page.project_id
+		topic_query_pilot_set(env.project,env.generation,env.now)
 		for row in page.topics {
 			if row.template_id != "" || (row.project_id != "" && row.project_id != env.project) do return nil,false
 			relay_detail := topic_automation_http(env, {{"topic_id",row.topic_id}})
@@ -186,28 +190,23 @@ topic_file_relative :: proc(path: string) -> bool {
 }
 
 Topic_File_Status :: enum { Unknown, Missing, Present }
+when ODIN_OS == .Windows {
+	// The current pilot checkout is POSIX-only. Do not fall back to a
+	// path-based check/open pair on a platform without this bound reader.
+	topic_read_bound_file :: proc(root, relative: string, bytes: []byte) -> (int,time.Time,Topic_File_Status) {
+		return 0,{},.Unknown
+	}
+}
+
 topic_file_snapshot :: proc(root, relative: string) -> (string,time.Time,Topic_File_Status) {
 	if !topic_file_relative(relative) do return "",{},.Unknown
-	path, contained := bridge_fs_resolve_within(relative,root)
-	defer delete(path)
-	// Do not dereference a symlink, even one pointing within the project.
-	canonical_root, root_ok := bridge_fs_resolve_within(".", root)
-	defer delete(canonical_root)
-	if !root_ok do return "",{},.Unknown
-	expected := strings.concatenate({canonical_root,"/",relative},context.temp_allocator)
-	if !contained || path != expected do return "",{},.Unknown
-	info, err := os.lstat(path,context.temp_allocator)
-	if err == .Not_Exist do return "",{},.Missing
-	if err != nil || info.type != .Regular do return "",{},.Unknown
-	f, open_err := os.open(path)
-	if open_err != nil do return "",{},.Unknown
-	defer os.close(f)
-	bytes := make([]byte,4096,context.temp_allocator)
-	n, read_err := os.read_full(f,bytes)
-	if (read_err != nil && read_err != .EOF) || n == 0 do return "",info.modification_time,.Present
+	bytes: [4096]byte
+	defer crypto.zero_explicit(raw_data(bytes[:]),len(bytes))
+	n,modified,status := topic_read_bound_file(root,relative,bytes[:])
+	if status != .Present || n == 0 do return "",modified,status
 	text := recall_completion_clip(strings.trim_space(string(bytes[:n])),900)
 	if !prompt_recall_plain(text) || strings.contains(text,"\x00") do text = ""
-	return text,info.modification_time,.Present
+	return strings.clone(text,context.temp_allocator),modified,.Present
 }
 
 topic_automation_file_plan :: proc(topic: contracts.Topic_View, root: string) -> (bool,Topic_Plan) {
@@ -266,32 +265,37 @@ topic_automation_seed_doc :: proc(root,project,path: string, topics: []contracts
 
 topic_automation_seeds :: proc(env: ^Topic_Automation, topics: []contracts.Topic_View) {
 	for path in TOPIC_SEED_DOCS do _ = topic_automation_publish(env,topic_automation_seed_doc(env.root,env.project,path,topics))
-	relay := topic_automation_http(env,{{"seed_memories","true"}})
-	defer delete(relay.body)
-	page: contracts.Topic_Automation_Memories
-	if !relay.ok || relay.status != 200 || !bridge_topic_decode(relay.body,&page) do return
-	for row in page.rows {
-		key := topic_key_for("seed-",row.id)
-		if _, exists := topic_automation_by_key(topics,env.project,key); exists do continue
-		text,opened := bridge_decrypt_vault_token(row.body,env.kr)
-		defer recall_feed_destroy_plain(text)
-		if !opened || !topic_evidence_valid({text=text,source={"memory",row.id}}) do continue
-		title := ""
-		if row.title != "" {
-			title, opened = bridge_decrypt_vault_token(row.title,env.kr)
-			if !opened || !prompt_recall_plain(title) do continue
+	cursor := ""
+	for topic_automation_snapshot_ok(env) {
+		relay := topic_automation_http(env,{{"seed_memories","true"},{"after_memory",cursor}})
+		defer delete(relay.body)
+		page: contracts.Topic_Automation_Memories
+		if !relay.ok || relay.status != 200 || !bridge_topic_decode(relay.body,&page) do return
+		for row in page.rows {
+			_ = topic_automation_publish(env,topic_automation_seed_memory(env,topics,row))
 		}
-		defer recall_feed_destroy_plain(title)
-		if strings.trim_space(title) == "" {
-			plan := Topic_Plan{kind=.Create,project=env.project,key=key,title="Project memory",
-				sections={topic_section("Seed from active memory",recall_completion_clip(text,700),{"memory",row.id})}}
-			_ = topic_automation_publish(env,plan)
-		} else {
-			plan := Topic_Plan{kind=.Create,project=env.project,key=key,title=recall_completion_clip(title,120),
-				sections={topic_section("Seed from active memory",recall_completion_clip(text,700),{"memory",row.id})}}
-			_ = topic_automation_publish(env,plan)
-		}
+		if page.next_id == "" || page.next_id <= cursor do return
+		cursor = page.next_id
 	}
+}
+
+topic_automation_seed_memory :: proc(env: ^Topic_Automation, topics: []contracts.Topic_View,
+	row: contracts.Topic_Automation_Memory) -> Topic_Plan {
+	key := topic_key_for("seed-",row.id)
+	if _, exists := topic_automation_by_key(topics,env.project,key); exists do return {}
+	text,opened := bridge_decrypt_vault_token(row.body,env.kr)
+	defer recall_feed_destroy_plain(text)
+	if !opened || !topic_evidence_valid({text=text,source={"memory",row.id}}) do return {}
+	title := ""
+	if row.title != "" {
+		title, opened = bridge_decrypt_vault_token(row.title,env.kr)
+		if !opened || !prompt_recall_plain(title) do return {}
+	}
+	defer recall_feed_destroy_plain(title)
+	heading := "Project memory" if strings.trim_space(title) == "" else strings.clone(recall_completion_clip(title,120),context.temp_allocator)
+	excerpt := strings.clone(recall_completion_clip(text,700),context.temp_allocator)
+	sections := slice.clone([]contracts.Topic_Section{topic_section("Seed from active memory",excerpt,{"memory",row.id})},context.temp_allocator)
+	return {kind=.Create,project=env.project,key=key,title=heading,sections=sections}
 }
 
 topic_automation_digests :: proc(env: ^Topic_Automation, topics: []contracts.Topic_View, after: ^i64) {
@@ -304,40 +308,70 @@ topic_automation_digests :: proc(env: ^Topic_Automation, topics: []contracts.Top
 		after^ = row.completion_id
 		digest, opened := bridge_decrypt_vault_token(row.digest,env.kr)
 		defer recall_feed_destroy_plain(digest)
-		if !opened || !strings.has_prefix(digest,"Outcome — completed") || !prompt_recall_plain(digest) do continue
+		if !opened do continue
 		title, title_ok := bridge_decrypt_vault_token(row.title,env.kr)
 		defer recall_feed_destroy_plain(title)
-		if !title_ok || strings.trim_space(title)=="" || !prompt_recall_plain(title) do continue
-		text := recall_completion_clip(digest,900)
-		source := contracts.Topic_Source{"chain",fmt.tprintf("%s#%d",row.chain_id,row.completion_id)}
-		key := topic_key_for("completion-",title)
-		existing, found := topic_automation_by_key(topics,env.project,key)
-		if !found {
-			for topic in topics {
-				if topic.project_id == env.project && !topic.locked && topic.template_id == "" &&
-				   topic_similarity(title,topic.header.title) != .None { existing,found=topic,true; break }
-			}
-		}
-		label := fmt.tprintf("Completion evidence for %s",recall_completion_clip(title,120))
-		if found {
-			_ = topic_automation_publish(env,topic_origin_plan(existing,label,text,source))
-		} else if key != "completion" {
-			plan := Topic_Plan{kind=.Create,project=env.project,key=key,title=recall_completion_clip(title,160),
-				sections={topic_section(label,text,source)}}
-			_ = topic_automation_publish(env,plan)
-		}
+		if !title_ok do continue
+		_ = topic_automation_publish(env,topic_automation_digest_plan(env.project,topics,row.chain_id,row.completion_id,title,digest,row.completed_at))
 	}
 	if len(page.rows) < 16 do after^ = 0
 }
 
-// Called by K2 as it opens durable messages. The bridge accepts only already
-// verified origin and scope metadata and never sends the input record to Hub.
+topic_automation_digest_plan :: proc(project: string, topics: []contracts.Topic_View, chain: string,
+	completion: i64, title, digest, completed_at: string) -> Topic_Plan {
+	if project == "" || !strings.has_prefix(chain,"chain_") || completion <= 0 ||
+	   !strings.has_prefix(digest,"Outcome — completed") || !prompt_recall_plain(digest) ||
+	   strings.trim_space(title)=="" || !prompt_recall_plain(title) { return {} }
+	text := recall_completion_clip(digest,900)
+	source := contracts.Topic_Source{"chain",fmt.tprintf("%s#%d",chain,completion)}
+	key := topic_key_for("completion-",title)
+	existing, found := topic_automation_by_key(topics,project,key)
+	if !found {
+		for topic in topics {
+			if topic.project_id == project && !topic.locked && topic.template_id == "" &&
+			   topic_similarity(title,topic.header.title) != .None { existing,found=topic,true; break }
+		}
+	}
+	// A shared chain title is not the identity of an outcome. Separate
+	// chains append distinct sections; a reopened chain uses completion time
+	// to avoid proposing an older outcome over its newer accepted answer.
+	label := fmt.tprintf("Completion evidence · %s",chain)
+	if found {
+		for section in existing.sections {
+			if section.title != label do continue
+			for claim in section.claims {
+				for ref in claim.sources {
+					if ref.kind != "chain" || !strings.has_prefix(ref.id,chain) || len(ref.id) <= len(chain) || ref.id[len(chain)] != '#' do continue
+					if prior,valid := strconv.parse_i64(ref.id[len(chain)+1:],10); valid && prior >= completion do return {}
+				}
+			}
+		}
+		return topic_origin_plan(existing,label,text,source,completed_at)
+	}
+	if key == "completion" do return {}
+	section := topic_section(label,text,source)
+	section.last_updated = completed_at
+	return {kind=.Create,project=project,key=key,title=recall_completion_clip(title,160),
+		sections=slice.clone([]contracts.Topic_Section{section},context.temp_allocator)}
+}
+
 topic_automation_chat_plan :: proc(env: ^Topic_Automation, wire: Topic_Chat_Statement,
-	topics: []contracts.Topic_View) -> Topic_Plan {
+	topics: []contracts.Topic_View, seen: ^map[[2]string]bool = nil,
+	key_allocator: runtime.Allocator = context.temp_allocator) -> Topic_Plan {
 	statement := topic_chat_statement(wire,env.owner,env.project)
 	if statement.subject == "" do return {}
 	key := "about-the-user" if statement.personal else topic_key_for("project-",statement.subject)
 	project := "" if statement.personal else env.project
+	if seen != nil {
+		canonical := strings.clone(strings.to_lower(statement.subject,context.temp_allocator),key_allocator)
+		slot := [2]string{project,canonical}
+		if seen^[slot] {
+			crypto.zero_explicit(raw_data(canonical),len(canonical))
+			return {}
+		}
+		// Own the normalized key. wire.text is wiped after each record.
+		seen^[slot] = true
+	}
 	topic, found := topic_automation_by_key(topics,project,key)
 	observed := bridge_format_rfc3339_utc_ms(wire.at_ns/1_000_000) if wire.at_ns > 0 else ""
 	if found do return topic_origin_plan(topic,statement.subject,statement.value,statement.evidence.source,observed)
@@ -357,11 +391,14 @@ topic_automation_recent_work :: proc(env: ^Topic_Automation) -> []Topic_Evidence
 		d.event_id FROM task_chain_search_docs d
 		LEFT JOIN task_chain_search_docs c ON c.kind='task-chain' AND c.id=d.chain_id
 		WHERE d.owner_user_id=? AND COALESCE(NULLIF(c.project_id,''),d.project_id)=?
-		AND d.kind IN ('task','hiccup') ORDER BY d.updated_at DESC,d.rowid DESC LIMIT 256;`
+		AND d.kind IN ('task','hiccup') AND datetime(d.updated_at)>=datetime(?)
+		ORDER BY d.updated_at DESC,d.rowid DESC;`
 	stmt: Task_Chain_Search_Stmt
 	if sqlite3_prepare_v2(state.index.db,sql,-1,&stmt,nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return nil
 	defer sqlite3_finalize(stmt)
-	if !task_chain_search_bind_text(stmt,1,env.owner) || !task_chain_search_bind_text(stmt,2,env.project) do return nil
+	start := bridge_format_rfc3339_utc_ms(time.to_unix_nanoseconds(time.time_add(env.now,-TOPIC_QUERY_WINDOW))/1_000_000)
+	if !task_chain_search_bind_text(stmt,1,env.owner) || !task_chain_search_bind_text(stmt,2,env.project) ||
+	   !task_chain_search_bind_text(stmt,3,start) { return nil }
 	out := make([dynamic]Topic_Evidence,context.temp_allocator)
 	for sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_ROW {
 		hiccup := recall_borrow_column(stmt,0) == "hiccup"
@@ -415,11 +452,15 @@ topic_automation_embed :: proc(env: ^Topic_Automation, inputs: []string, vectors
 			sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 			return
 		}
-		result, status := recall_resolve_embedding_batch(&batch,model,
-			bridge_recall_cache_dir(bridge_config.daemon_id),env.kr,bridge_embedding_backend_path(dir),weights)
+		// Recurrence vectors are ephemeral. Do not retain a second cache of
+		// query-derived data beyond the query log's retention boundary.
+		result, embedded := bridge_embedding_run_batch(bridge_embedding_backend_path(dir),weights,model,&batch)
 		sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
-		defer if len(result) > 0 do crypto.zero_explicit(raw_data(result),len(result))
-		if status != .Ready do return
+		defer if len(result) > 0 {
+			crypto.zero_explicit(raw_data(result),len(result))
+			delete(result)
+		}
+		if !embedded do return
 		stride := 1+model.dims*size_of(f32)
 		for row in batch.rows[:batch.count] {
 			if row.encoded_at < 0 do continue
@@ -473,18 +514,7 @@ topic_automation_sweep :: proc(env: ^Topic_Automation, after: ^i64) -> bool {
 			}
 		}
 	}
-	// Keep one copy of each exact question per origin before model inference.
-	slice.sort_by(evidence[:],topic_evidence_less)
-	dedup := make(map[[3]string]bool,context.temp_allocator)
-	unique := make([dynamic]Topic_Evidence,0,min(len(evidence),512),context.temp_allocator)
-	for i := len(evidence)-1; i >= 0; i -= 1 {
-		row := evidence[i]
-		key := [3]string{row.task,row.conversation,row.text}
-		if dedup[key] do continue
-		dedup[key] = true
-		append(&unique,row)
-		if len(unique) == 512 do break
-	}
+	unique := topic_recurrence_unique(evidence[:])
 	inputs := make([dynamic]string,0,len(unique)+len(topics),context.temp_allocator)
 	for row in unique do append(&inputs,row.text)
 	for topic in topics do append(&inputs,topic.header.title)
@@ -492,7 +522,7 @@ topic_automation_sweep :: proc(env: ^Topic_Automation, after: ^i64) -> bool {
 	defer for v in vectors do if len(v.values) != 0 do crypto.zero_explicit(raw_data(v.values),len(v.values)*size_of(f32))
 	topic_automation_embed(env,inputs[:],vectors)
 	for &row,i in unique do row.vector = vectors[i]
-	for plan in topic_recurrence(unique[:],topics,env.now,vectors[len(unique):]) {
+	for plan in topic_recurrence(unique,topics,env.now,vectors[len(unique):]) {
 		if !topic_automation_snapshot_ok(env) do return false
 		write := plan
 		if draft, found := topic_scoped_draft(env,plan.title); found {
@@ -533,7 +563,9 @@ bridge_topic_automation_tick :: proc(kr: ^vault.Vault_Keyring = nil, generation:
 }
 
 topic_open_chat_source :: proc(row: contracts.Topic_Automation_Chat_Row, env: ^Topic_Automation) -> (Topic_Chat_Statement,bool) {
-	if row.owner_user_id != env.owner || row.direction != "user_to_agent" || row.conversation_id == "" ||
+	eligible := (row.project_binding == "pilot" && row.project_id == env.project && env.project != "") ||
+		(row.project_binding == "unbound" && row.project_id == "")
+	if !eligible || row.owner_user_id != env.owner || row.direction != "user_to_agent" || row.conversation_id == "" ||
 	   row.message_id == "" || len(row.body) > 8192 { return {},false }
 	at, parsed := time.rfc3339_to_time_utc(row.created_at)
 	if parsed == 0 || parsed != len(row.created_at) || time.diff(at,env.now) < 0 do return {},false
@@ -545,10 +577,19 @@ topic_open_chat_source :: proc(row: contracts.Topic_Automation_Chat_Row, env: ^T
 }
 
 topic_automation_chat :: proc(env: ^Topic_Automation, topics: []contracts.Topic_View) -> []Topic_Evidence {
-	out := make([dynamic]Topic_Evidence,context.temp_allocator)
-	seen_subject := make(map[[2]string]bool,context.temp_allocator)
+	work_allocator := context.temp_allocator
+	out := make([dynamic]Topic_Evidence,work_allocator)
+	seen_subject := make(map[[2]string]bool,work_allocator)
 	before_at,before_id := "",""
-	for page_count in 0..<8 {
+	defer for slot in seen_subject do crypto.zero_explicit(raw_data(slot[1]),len(slot[1]))
+	// A logical sweep scans the whole 30-day window with bounded keyset
+	// pages, preserving newest-first authority across page boundaries.
+	for topic_automation_snapshot_ok(env) {
+		scratch: virtual.Arena
+		if virtual.arena_init_growing(&scratch) != nil do break
+		defer virtual.arena_destroy(&scratch)
+		context.temp_allocator = virtual.arena_allocator(&scratch)
+		defer context.temp_allocator = work_allocator
 		relay := topic_automation_http(env,{{"chat_sources","true"},{"before_at",before_at},{"before_id",before_id}})
 		defer delete(relay.body)
 		page: contracts.Topic_Automation_Chat_Page
@@ -561,15 +602,13 @@ topic_automation_chat :: proc(env: ^Topic_Automation, topics: []contracts.Topic_
 				crypto.zero_explicit(raw_data(wire.text),len(wire.text))
 				continue
 			}
-			scope := "" if statement.personal else wire.project
-			key := [2]string{scope,statement.subject}
-			if !seen_subject[key] {
-				seen_subject[key] = true
-				_ = topic_automation_publish(env,topic_automation_chat_plan(env,wire,topics))
-			}
+			_ = topic_automation_publish(env,topic_automation_chat_plan(env,wire,topics,&seen_subject,key_allocator=work_allocator))
 			if wire.project_bound && !statement.personal {
 				e := statement.evidence
-				e.text = strings.clone(e.text,context.temp_allocator)
+				e.text = strings.clone(e.text,work_allocator)
+				e.source.id = strings.clone(e.source.id,work_allocator)
+				e.conversation = strings.clone(e.conversation,work_allocator)
+				e.project = env.project
 				append(&out,e)
 			}
 			crypto.zero_explicit(raw_data(wire.text),len(wire.text))
@@ -577,7 +616,7 @@ topic_automation_chat :: proc(env: ^Topic_Automation, topics: []contracts.Topic_
 		if len(page.rows) < 64 do break
 		last := page.rows[len(page.rows)-1]
 		if last.created_at > before_at && before_at != "" || (last.created_at == before_at && last.message_id >= before_id) do break
-		before_at,before_id = last.created_at,last.message_id
+		before_at,before_id = strings.clone(last.created_at,work_allocator),strings.clone(last.message_id,work_allocator)
 	}
 	return out[:]
 }

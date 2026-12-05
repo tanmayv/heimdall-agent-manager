@@ -26,9 +26,15 @@ test_topic_enrichment_sources_are_scoped_and_health_is_sealed :: proc(t: ^testin
 		_, saved, err := iface.project_save(&projects,p)
 		if !testing.expect(t,saved,err.message) do return
 	}
+	_, bound, bind_err := iface.agent_save_instance(&f.base.ag_repo,domain.Agent_Instance{
+		agent_instance_id="inst_foreign_project",owner_user_id=owner,project_id="proj_other",bridge_id=f.base.bridge_id,
+	})
+	if !testing.expect(t,bound,bind_err.message) do return
 	for room in ([]domain.Chat_Conversation{
 		{conversation_id="chat_pilot",owner_user_id=owner,project_id="proj_pilot"},
 		{conversation_id="chat_outside",owner_user_id=owner,project_id="proj_other"},
+		{conversation_id="chat_unbound",owner_user_id=owner},
+		{conversation_id="chat_conflict",owner_user_id=owner,project_id="proj_pilot",agent_instance_id="inst_foreign_project"},
 		{conversation_id="chat_foreign",owner_user_id="other_user",project_id="proj_pilot"},
 	}) {
 		_, saved, err := iface.content_save_conversation(&f.repo,room)
@@ -39,7 +45,11 @@ test_topic_enrichment_sources_are_scoped_and_health_is_sealed :: proc(t: ^testin
 		{message_id="msg_scoped",conversation_id="chat_pilot",owner_user_id=owner,direction="user_to_agent",
 			message_type="text",message_status="complete",body=mq_http_seal("Project rule scoped: fixture only"),created_at=stamp},
 		{message_id="msg_unbound",conversation_id="chat_outside",owner_user_id=owner,direction="user_to_agent",
-			message_type="text",message_status="complete",body=mq_http_seal("Project rule external: do not promote"),created_at=stamp},
+			message_type="text",message_status="complete",body=mq_http_seal("I prefer the convention from a different project"),created_at=stamp},
+		{message_id="msg_unbound_true",conversation_id="chat_unbound",owner_user_id=owner,direction="user_to_agent",
+			message_type="text",message_status="complete",body=mq_http_seal("I prefer permitted generic preferences"),created_at=stamp},
+		{message_id="msg_conflict",conversation_id="chat_conflict",owner_user_id=owner,direction="user_to_agent",
+			message_type="text",message_status="complete",body=mq_http_seal("I prefer an ambiguous convention"),created_at=stamp},
 		{message_id="msg_agent",conversation_id="chat_pilot",owner_user_id=owner,direction="agent_to_user",
 			message_type="text",message_status="complete",body=mq_http_seal("I prefer agent guesses"),created_at=stamp},
 		{message_id="msg_prior_context",conversation_id="chat_pilot",owner_user_id=owner,direction="user_to_agent",
@@ -64,11 +74,16 @@ test_topic_enrichment_sources_are_scoped_and_health_is_sealed :: proc(t: ^testin
 	if !testing.expect(t,response.status==200,response.body) do return
 	page: struct{data: contracts.Topic_Automation_Chat_Page}
 	if !testing.expect(t,json.unmarshal_string(response.body,&page,allocator=context.temp_allocator)==nil) do return
-	if !testing.expect(t,len(page.data.rows)==2,response.body) do return
-	testing.expect_value(t,page.data.rows[0].message_id,"msg_unbound")
-	testing.expect_value(t,page.data.rows[0].project_id,"")
-	testing.expect(t,page.data.rows[1].message_id=="msg_scoped" && page.data.rows[1].project_id=="proj_pilot")
-	testing.expect(t,!strings.contains(response.body,"fixture only") && !strings.contains(response.body,"do not promote"))
+	if !testing.expect(t,len(page.data.rows)==4,response.body) do return
+	testing.expect(t,page.data.rows[0].message_id=="msg_unbound_true" && page.data.rows[0].project_id=="" &&
+		page.data.rows[0].project_binding=="unbound" && page.data.rows[0].body!="")
+	testing.expect(t,page.data.rows[1].message_id=="msg_unbound" && page.data.rows[1].project_id=="proj_other" &&
+		page.data.rows[1].project_binding=="foreign" && page.data.rows[1].body=="")
+	testing.expect(t,page.data.rows[2].message_id=="msg_scoped" && page.data.rows[2].project_id=="proj_pilot" &&
+		page.data.rows[2].project_binding=="pilot")
+	testing.expect(t,page.data.rows[3].message_id=="msg_conflict" && page.data.rows[3].project_binding=="conflict" &&
+		page.data.rows[3].body=="")
+	testing.expect(t,!strings.contains(response.body,"fixture only") && !strings.contains(response.body,"different project"))
 
 	sealed_memory := mq_http_seal("Use a different staged target")
 	for memory in ([]domain.Memory{
@@ -80,7 +95,20 @@ test_topic_enrichment_sources_are_scoped_and_health_is_sealed :: proc(t: ^testin
 		_, saved, err := iface.content_save_memory(&f.repo,memory)
 		if !testing.expect(t,saved,err.message) do return
 	}
+	for i in 0..<35 {
+		id := fmt.tprintf("mem_batch_%02d",i)
+		_, saved, err := iface.content_save_memory(&f.repo,{memory_id=id,owner_user_id=owner,
+			project_ids={"proj_pilot"},status="active",body=sealed_memory})
+		if !testing.expect(t,saved,err.message) do return
+	}
 	req.query="seed_memories=true"
+	first_seeds := router_dispatch(&router,req)
+	seed_page: struct{data: contracts.Topic_Automation_Memories}
+	if !testing.expect(t,first_seeds.status==200 &&
+		json.unmarshal_string(first_seeds.body,&seed_page,allocator=context.temp_allocator)==nil &&
+		len(seed_page.data.rows)==32 && seed_page.data.next_id!="",first_seeds.body) { return }
+	testing.expect(t,!strings.contains(first_seeds.body,"mem_seed"))
+	req.query=fmt.tprintf("seed_memories=true&after_memory=%s",seed_page.data.next_id)
 	memories := router_dispatch(&router,req)
 	if !testing.expect(t,memories.status==200,memories.body) do return
 	testing.expect(t,strings.contains(memories.body,"mem_seed") && strings.contains(memories.body,sealed_memory))

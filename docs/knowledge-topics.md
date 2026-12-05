@@ -119,8 +119,9 @@ or sees the plaintext query, claim, or status.
 
 - Complete owner-authored chat text can supply preferences and explicit project
   rules, decisions, or conventions. Project claims require a durable project
-  binding and conflicting bindings are excluded. Personal preferences go to
-  the global About the user topic. Agent messages and rollover handoffs are
+  binding and conflicting bindings are excluded. Personal preferences from the pilot or
+  genuinely unbound conversations go to the global About the user topic.
+  Other-project and conflicting chat sources are not opened for enrichment. Agent messages and rollover handoffs are
   not sources. The sealed chat page follows the recall conversation source IDs
   and carries authorship separately from project binding.
 - Current chain-completion digests, active unrestricted memories, and the
@@ -133,12 +134,16 @@ or sees the plaintext query, claim, or status.
   authenticates the timestamp. Records expire after 90 days and the recurrence
   window is 30 days. Prior-work, agent recall and message-time recall all use
   the same capture hook, passing trusted scope and the search's vault
-  generation. The log never goes to the Hub.
+  generation. Queries are captured only after the Bridge verifies the pilot
+  binding, and only for that project. Neither the log nor its transient
+  semantic vectors are sent to the Hub.
 - A repeated theme needs evidence from at least three distinct durable tasks or
   conversations. With the local model available, matching uses same-model
   cosine similarity of at least 0.81, with a lexical fallback of 0.64
   normalized word overlap. An existing accessible matching topic suppresses
-  a new one. The scope and the evidence check apply before creation.
+  a new one. Coverage includes readable answer sections, not just topic titles.
+  Keyset pages scan the whole chat and memory source windows, and recurrence
+  checks all eligible, deduplicated observations in the 30-day window.
 - A file source modified since the last verification (or missing) raises
   **Possibly stale**. An updated or removed claim is a review card, never an
   unattended overwrite. The Bridge cannot follow file references outside the

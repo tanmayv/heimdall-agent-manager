@@ -128,11 +128,12 @@ Topic_Automation_Memory :: struct {
 
 Topic_Automation_Memories :: struct {
 	rows: []Topic_Automation_Memory,
+	next_id: string,
 }
 
 Topic_Automation_Digest :: struct {
 	completion_id: i64,
-	chain_id, title, digest: string,
+	chain_id, title, digest, completed_at: string,
 }
 Topic_Automation_Digests :: struct {
 	rows: []Topic_Automation_Digest,
@@ -140,7 +141,7 @@ Topic_Automation_Digests :: struct {
 
 Topic_Automation_Chat_Row :: struct {
 	message_id, conversation_id, owner_user_id, project_id: string,
-	created_at, body, direction: string,
+	created_at, body, direction, project_binding: string,
 }
 Topic_Automation_Chat_Page :: struct {
 	rows: []Topic_Automation_Chat_Row,

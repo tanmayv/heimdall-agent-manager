@@ -36,7 +36,11 @@ topic_automation_handler :: proc(ctx: rawptr, req: Request) -> Response {
 			return respond_success_typed(digests, req.request_id, auth_ctx_server_time(req))
 		}
 		if query_value(req.query,"seed_memories") == "true" {
-			seeds, err := content.topic_automation_memories(h.content, auth, project)
+			after := query_value(req.query,"after_memory")
+			if after != "" && !contracts.memory_usage_id_valid(after) {
+				return respond_error(domain.domain_error(.Validation_Failed,"invalid memory seed cursor"),req.request_id)
+			}
+			seeds, err := content.topic_automation_memories(h.content, auth, project,after)
 			if err.code != .None do return respond_error(err, req.request_id)
 			return respond_success_typed(seeds, req.request_id, auth_ctx_server_time(req))
 		}

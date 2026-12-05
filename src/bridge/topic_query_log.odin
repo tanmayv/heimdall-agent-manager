@@ -136,6 +136,38 @@ topic_query_store_worker :: proc(job: Topic_Query_Write_Job) {
 	_ = topic_query_log_store(job.dir,job.sealed,job.at_ns)
 }
 
+Topic_Query_Pilot :: struct {
+	project: string,
+	generation, admitted_at: i64,
+}
+topic_query_pilot: Topic_Query_Pilot
+topic_query_pilot_mu: sync.Mutex
+
+topic_query_pilot_set :: proc(project: string, generation: i64, now: time.Time) {
+	if !bridge_topic_project_id_valid(project,"proj_") || project == "" do return
+	sync.mutex_lock(&topic_query_pilot_mu)
+	defer sync.mutex_unlock(&topic_query_pilot_mu)
+	heap := runtime.heap_allocator()
+	if topic_query_pilot.project != project {
+		delete(topic_query_pilot.project,heap)
+		topic_query_pilot.project = strings.clone(project,heap)
+	}
+	topic_query_pilot.generation = generation
+	topic_query_pilot.admitted_at = time.to_unix_nanoseconds(now)
+}
+
+topic_query_scoped_seal :: proc(pilot: Topic_Query_Pilot, generation: i64, row: Topic_Query_Observation, kr: ^vault.Vault_Keyring) -> (string,bool) {
+	if pilot.project == "" || pilot.generation != generation || row.at_ns < pilot.admitted_at ||
+	   row.at_ns-pilot.admitted_at > i64(2*time.Hour) { return "",false }
+	switch row.kind {
+	case .Recall,.Prior_Work,.Message_Time:
+		if row.project_id != pilot.project || (row.task_id == "" && row.conversation_id == "") do return "",false
+	case .Topic_Retrieved,.Topic_Cited:
+		if !contracts.topic_id_valid(row.query) do return "",false
+	}
+	return topic_query_log_seal(row,kr)
+}
+
 // K2 calls this with trusted message delivery scope, not IDs from recall params.
 bridge_topic_query_capture :: proc(kind: Topic_Query_Kind, query, task_id, conversation_id, project_id: string,
 	expected_generation: i64 = -1) {
@@ -154,7 +186,10 @@ bridge_topic_query_capture :: proc(kind: Topic_Query_Kind, query, task_id, conve
 	defer vault.keyring_wipe(&kr)
 	if !loaded do return
 	at_ns := time.to_unix_nanoseconds(time.now())
-	sealed, ok := topic_query_log_seal({kind,query,task_id,conversation_id,project_id,at_ns},&kr)
+	if !sync.mutex_try_lock(&topic_query_pilot_mu) do return
+	sealed, ok := topic_query_scoped_seal(topic_query_pilot,state.vault_generation,
+		{kind,query,task_id,conversation_id,project_id,at_ns},&kr)
+	sync.mutex_unlock(&topic_query_pilot_mu)
 	if !ok do return
 	count := sync.atomic_load(&topic_query_writers)
 	if count >= 8 do return

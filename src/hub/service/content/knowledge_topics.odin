@@ -1,6 +1,7 @@
 package content
 
 import "core:strings"
+import "core:slice"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
@@ -188,22 +189,28 @@ topic_automation_health :: proc(s: ^Content_Service, auth: contracts.Auth_Contex
 	return s.content.set_topic_health(s.content.ctx, domain.User_ID(auth.user_id), row.topic_id, revision, sealed)
 }
 
-topic_automation_memories :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project: string) -> (contracts.Topic_Automation_Memories, domain.Domain_Error) {
+topic_automation_memories :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project, after: string) -> (contracts.Topic_Automation_Memories, domain.Domain_Error) {
 	context.allocator = context.temp_allocator
 	if !recall_completion_bridge_auth(auth) do return {}, topic_not_found()
 	owner := domain.User_ID(auth.user_id)
 	rows, err := s.content.list_memories(s.content.ctx, owner)
 	if err.code != .None do return {}, err
 	eligible := make([dynamic]contracts.Topic_Automation_Memory, context.temp_allocator)
+	slice.sort_by(rows,proc(a,b: domain.Memory) -> bool { return a.memory_id < b.memory_id })
+	next_id := ""
 	for m in rows {
+		if m.memory_id <= after do continue
 		if m.owner_user_id != owner || m.status != "active" || m.expires_at != "" ||
 		   (len(m.project_ids) > 0 && (len(m.project_ids) != 1 || string(m.project_ids[0]) != project)) ||
 		   len(m.agent_ids)+len(m.template_ids)+len(m.bridge_ids) != 0 ||
 		   !taskseal.is_sealed(m.body) || (m.title != "" && !taskseal.is_sealed(m.title)) { continue }
+		if len(eligible) == 32 {
+			next_id = eligible[len(eligible)-1].id
+			break
+		}
 		append(&eligible, contracts.Topic_Automation_Memory{m.memory_id,m.title,m.body})
-		if len(eligible) == 32 do break
 	}
-	return {eligible[:]}, {}
+	return {rows=eligible[:],next_id=next_id}, {}
 }
 
 topic_automation_digests :: proc(s: ^Content_Service, auth: contracts.Auth_Context, project: string, after: i64) -> (contracts.Topic_Automation_Digests, domain.Domain_Error) {

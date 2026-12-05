@@ -107,31 +107,87 @@ topic_evidence_less :: proc(a,b: Topic_Evidence) -> bool {
 	return a.text < b.text
 }
 
+Topic_Coverage :: struct {
+	project,text: string,
+	vector: Recall_Query_Vector,
+	words: map[string]bool,
+}
+
+topic_coverage_add :: proc(covers: ^[dynamic]Topic_Coverage, project,text: string, vector: Recall_Query_Vector) {
+	if strings.trim_space(text) == "" || !prompt_recall_plain(text) do return
+	append(covers,Topic_Coverage{project,text,vector,topic_words(text)})
+}
+
+topic_bucket_add :: proc(buckets: ^map[[2]string][dynamic]int, key: [2]string, i: int) {
+	bucket, found := buckets^[key]
+	if !found do bucket = make([dynamic]int,0,4,context.temp_allocator)
+	append(&bucket,i)
+	buckets^[key] = bucket
+}
+
+topic_add_neighbors :: proc(out: ^[dynamic]int, marks: []int, anchor: int, rows: []int) {
+	for i in rows {
+		if i < anchor || marks[i] == anchor+1 do continue
+		marks[i] = anchor+1
+		append(out,i)
+	}
+}
+
 topic_recurrence :: proc(rows: []Topic_Evidence, topics: []contracts.Topic_View, now: time.Time, topic_vectors: []Recall_Query_Vector = nil) -> []Topic_Plan {
 	// Fixed representatives avoid merging unrelated A and C through B.
 	ordered := slice.clone(rows, context.temp_allocator)
 	slice.sort_by(ordered, topic_evidence_less)
 	used := make([]bool, len(ordered), context.temp_allocator)
 	words := make([]map[string]bool,len(ordered),context.temp_allocator)
-	for row,i in ordered do if topic_evidence_valid(row) do words[i] = topic_words(row.text)
-	known_words := make([]map[string]bool,len(topics),context.temp_allocator)
-	for topic,i in topics do if !topic.locked do known_words[i] = topic_words(topic.header.title)
+	inverted := make(map[[2]string][dynamic]int,context.temp_allocator)
+	exact := make(map[[2]string][dynamic]int,context.temp_allocator)
+	models := make(map[[2]string][dynamic]int,context.temp_allocator)
+	exact_keys := make([]string,len(ordered),context.temp_allocator)
+	for row,i in ordered {
+		if !topic_evidence_valid(row) do continue
+		words[i] = topic_words(row.text)
+		canonical := strings.to_lower(strings.trim_space(row.text),context.temp_allocator)
+		exact_keys[i] = canonical
+		topic_bucket_add(&exact,{row.project,canonical},i)
+		for word in words[i] do topic_bucket_add(&inverted,{row.project,word},i)
+		if row.vector.fingerprint != "" && len(row.vector.values)>0 do topic_bucket_add(&models,{row.project,row.vector.fingerprint},i)
+	}
+	neighbors := make([dynamic]int,0,128,context.temp_allocator)
+	marks := make([]int,len(ordered),context.temp_allocator)
+	covers := make([dynamic]Topic_Coverage,context.temp_allocator)
+	for topic,i in topics {
+		if topic.locked || topic.template_id != "" do continue
+		vector := topic_vectors[i] if i < len(topic_vectors) else {}
+		topic_coverage_add(&covers,topic.project_id,topic.header.title,vector)
+		for section in topic.sections {
+			topic_coverage_add(&covers,topic.project_id,section.title,{})
+			for claim in section.claims do topic_coverage_add(&covers,topic.project_id,claim.text,{})
+		}
+	}
 	plans := make([dynamic]Topic_Plan, context.temp_allocator)
 	now_ns := time.to_unix_nanoseconds(now)
 	for e,i in ordered {
 		if used[i] || !topic_evidence_valid(e) || e.project == "" || e.at_ns > now_ns ||
 		   e.at_ns < now_ns-i64(TOPIC_QUERY_WINDOW) || (e.task == "" && e.conversation == "") { continue }
 		covered := false
-		for topic, index in topics {
-			if topic.locked || topic.template_id != "" || (topic.project_id != e.project && topic.project_id != "") do continue
-			if topic_similarity_prepared(e.text,topic.header.title,e.vector,topic_vectors[index] if index < len(topic_vectors) else {},words[i],known_words[index]) != .None { covered = true; break }
+		for cover in covers {
+			if cover.project != "" && cover.project != e.project do continue
+			if topic_similarity_prepared(e.text,cover.text,e.vector,cover.vector,words[i],cover.words) != .None {
+				covered = true
+				break
+			}
 		}
 		if covered do continue
 		contexts := make(map[[2]string]bool, context.temp_allocator)
 		claims := make([dynamic]contracts.Topic_Claim, context.temp_allocator)
-		for j in i..<len(ordered) {
+		clear(&neighbors)
+		topic_add_neighbors(&neighbors,marks,i,exact[{e.project,exact_keys[i]}][:])
+		for word in words[i] do topic_add_neighbors(&neighbors,marks,i,inverted[{e.project,word}][:])
+		if e.vector.fingerprint != "" do topic_add_neighbors(&neighbors,marks,i,models[{e.project,e.vector.fingerprint}][:])
+		slice.sort(neighbors[:])
+		for j in neighbors {
 			other := ordered[j]
-			if used[j] || other.project != e.project || other.at_ns > now_ns || !topic_evidence_valid(other) ||
+			if used[j] || other.at_ns > now_ns ||
 			   topic_similarity_prepared(e.text,other.text,e.vector,other.vector,words[i],words[j]) == .None { continue }
 			origin := [2]string{"task",other.task} if other.task != "" else [2]string{"conversation",other.conversation}
 			if origin[1] == "" || contexts[origin] do continue
@@ -143,9 +199,9 @@ topic_recurrence :: proc(rows: []Topic_Evidence, topics: []contracts.Topic_View,
 		title := recall_completion_clip(strings.trim_space(e.text), 140)
 		key := topic_key_for("recurring-", title)
 		if !contracts.topic_key_valid(key) || key == "recurring" do continue
-		for j in i..<len(ordered) {
+		for j in neighbors {
 			other := ordered[j]
-			if other.project == e.project && topic_similarity_prepared(e.text,other.text,e.vector,other.vector,words[i],words[j]) != .None do used[j] = true
+			if topic_similarity_prepared(e.text,other.text,e.vector,other.vector,words[i],words[j]) != .None do used[j] = true
 		}
 		append(&plans, Topic_Plan{kind=.Create, project=e.project, key=key, title=title,
 			sections=slice.clone([]contracts.Topic_Section{{title="Recurring evidence", claims=claims[:]}}, context.temp_allocator)})
@@ -159,7 +215,7 @@ topic_origin_plan :: proc(topic: contracts.Topic_View, title, text: string, sour
 	incoming.last_updated = observed_at
 	for current in topic.sections {
 		for claim in current.claims {
-			if claim.text == text do return {}
+			if claim.text == text && current.title == title do return {}
 			for ref in claim.sources do if ref == source do return {}
 		}
 	}
@@ -191,7 +247,8 @@ Topic_Chat_Selection :: struct {
 }
 
 topic_chat_statement :: proc(wire: Topic_Chat_Statement, owner, project: string) -> Topic_Chat_Selection {
-	if owner == "" || owner != wire.owner || !wire.owner_authored || wire.message_id == "" ||
+	if (wire.project != "" && (!wire.project_bound || wire.project != project)) ||
+	   owner == "" || owner != wire.owner || !wire.owner_authored || wire.message_id == "" ||
 	   wire.conversation == "" || !prompt_recall_plain(wire.text) { return {} }
 	line := strings.trim_space(wire.text)
 	if len(line) > 640 || strings.contains(line, "\n") || strings.has_suffix(line, "?") do return {}
@@ -255,4 +312,19 @@ topic_claim :: proc(text: string, source: contracts.Topic_Source) -> contracts.T
 topic_section :: proc(title, text: string, source: contracts.Topic_Source) -> contracts.Topic_Section {
 	claim := topic_claim(text, source)
 	return {title=title, claims=slice.clone([]contracts.Topic_Claim{claim}, context.temp_allocator)}
+}
+
+topic_recurrence_unique :: proc(evidence: []Topic_Evidence) -> []Topic_Evidence {
+	dedup := make(map[[4]string]int,context.temp_allocator)
+	unique := make([dynamic]Topic_Evidence,0,len(evidence),context.temp_allocator)
+	for row in evidence {
+		key := [4]string{row.project,row.task,row.conversation,row.text}
+		if i, found := dedup[key]; found {
+			if topic_evidence_less(unique[i],row) do unique[i] = row
+			continue
+		}
+		dedup[key] = len(unique)
+		append(&unique,row)
+	}
+	return unique[:]
 }

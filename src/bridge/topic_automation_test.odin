@@ -1,6 +1,7 @@
 package main
 
 import "core:encoding/json"
+import "core:crypto"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -82,7 +83,7 @@ topic_enrichment_sealed_chat_is_owner_bound_and_routes_apply_rules :: proc(t: ^t
 	body, _ := vault.seal_string("Project rule canary: Wait for the smoke test.",&kr,context.temp_allocator)
 	row := contracts.Topic_Automation_Chat_Row{
 		message_id="msg_1",conversation_id="conv_1",owner_user_id="fixture",project_id="proj_a",
-		created_at="2026-12-01T00:00:00Z",direction="agent_to_user",body=body,
+		created_at="2026-12-01T00:00:00Z",direction="agent_to_user",body=body,project_binding="pilot",
 	}
 	_, agent_accepted := topic_open_chat_source(row,&env)
 	testing.expect(t,!agent_accepted)
@@ -94,8 +95,18 @@ topic_enrichment_sealed_chat_is_owner_bound_and_routes_apply_rules :: proc(t: ^t
 	testing.expect_value(t,create.sections[0].claims[0].sources[0].id,"msg_1")
 	contextless := wire
 	contextless.project_bound=false
+	contextless.project=""
 	testing.expect_value(t,topic_automation_chat_plan(&env,contextless,nil).kind,Topic_Plan_Kind.None)
 	contextless.text="My preference for code review: Summarize the tradeoffs."
+	out_of_scope := contextless
+	out_of_scope.project="proj_other"
+	testing.expect_value(t,topic_automation_chat_plan(&env,out_of_scope,nil).kind,Topic_Plan_Kind.None)
+	foreign_row := row
+	foreign_row.project_id="proj_other"
+	foreign_row.project_binding="foreign"
+	foreign_row.body,_ = vault.seal_string(out_of_scope.text,&kr,context.temp_allocator)
+	_, foreign_opened := topic_open_chat_source(foreign_row,&env)
+	testing.expect(t,!foreign_opened)
 	about := topic_automation_chat_plan(&env,contextless,nil)
 	testing.expect(t,about.kind==.Create && about.project=="" && about.key=="about-the-user")
 
@@ -129,10 +140,10 @@ kt_topic_slug :: proc(kr: ^vault.Vault_Keyring, key: string) -> string {
 @(test)
 topic_enrichment_file_change_and_removal_require_review :: proc(t: ^testing.T) {
 	root, err := os.mkdir_temp("", "ham-topic-source-", context.temp_allocator)
-	if !testing.expect(t,err==nil) do return
+	if !testing.expect(t,err==nil) { return }
 	defer os.remove_all(root)
 	path := strings.concatenate({root,"/README.md"},context.temp_allocator)
-	if !testing.expect(t,os.write_entire_file_from_string(path,"Updated release steps")==nil) do return
+	if !testing.expect(t,os.write_entire_file_from_string(path,"Updated release steps")==nil) { return }
 	seed := topic_automation_seed_doc(root,"proj_a","README.md",nil)
 	if !testing.expect(t,seed.kind==.Create && seed.key=="doc-readme-md" && seed.verified) do return
 	testing.expect(t,len(seed.sections)==1 && seed.sections[0].claims[0].sources[0].id=="README.md")
@@ -147,7 +158,7 @@ topic_enrichment_file_change_and_removal_require_review :: proc(t: ^testing.T) {
 	topic.header.last_verified="2100-01-01T00:00:00Z"
 	fresh, none := topic_automation_file_plan(topic,root)
 	testing.expect(t,!fresh && none.kind==.None)
-	if !testing.expect(t,os.remove(path)==nil) do return
+	if !testing.expect(t,os.remove(path)==nil) { return }
 	missing, removal := topic_automation_file_plan(topic,root)
 	testing.expect(t,missing && removal.kind==.Replace && len(removal.sections)==0)
 	_,_,outside := topic_file_snapshot(root,"../credentials")
@@ -179,4 +190,128 @@ topic_enrichment_draft_uses_only_the_target_project_and_keeps_citations :: proc(
 	state.vault_locked=true
 	_, locked := topic_scoped_draft(&env,"Canary rollout",&state)
 	testing.expect(t,!locked)
+}
+
+@(test)
+topic_enrichment_bound_reader_resolves_checkout_alias_and_rejects_descendants :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows do return
+	dir, err := os.mkdir_temp("", "ham-topic-root-", context.temp_allocator)
+	if !testing.expect(t,err==nil) { return }
+	defer os.remove_all(dir)
+	proj := strings.concatenate({dir,"/canonical"},context.temp_allocator)
+	alias := strings.concatenate({dir,"/checkout"},context.temp_allocator)
+	secret := strings.concatenate({dir,"/outside.md"},context.temp_allocator)
+	if !testing.expect(t,os.make_directory_all(proj)==nil &&
+		os.symlink(proj,alias)==nil && os.write_entire_file_from_string(secret,"Outside content")==nil) { return }
+	if !testing.expect(t,os.make_directory_all(strings.concatenate({proj,"/docs"},context.temp_allocator))==nil) { return }
+	if !testing.expect(t,os.write_entire_file_from_string(strings.concatenate({proj,"/docs/architecture.md"},context.temp_allocator),"Inside content")==nil) { return }
+	if !testing.expect(t,os.symlink(secret,strings.concatenate({proj,"/escape.md"},context.temp_allocator))==nil &&
+		os.symlink(dir,strings.concatenate({proj,"/linkdir"},context.temp_allocator))==nil) { return }
+	text,mtime,kind := topic_file_snapshot(alias,"docs/architecture.md")
+	testing.expect(t,text=="Inside content" && kind==.Present && time.to_unix_nanoseconds(mtime)>0)
+	for relative in ([]string{"escape.md","linkdir/outside.md"}) {
+		out,_,escaped := topic_file_snapshot(alias,relative)
+		testing.expect(t,out=="" && escaped==.Unknown)
+	}
+}
+
+@(test)
+topic_enrichment_keeps_the_newest_chat_correction_after_wiping_source :: proc(t: ^testing.T) {
+	kr := kt_bridge_test_key()
+	defer vault.keyring_wipe(&kr)
+	env := Topic_Automation{owner="fixture",project="proj_a",kr=&kr,now=time.unix(1_800_000_000,0)}
+	existing := contracts.Topic_View{topic_id="ktop_1",project_id="proj_a",revision=4,
+		header={key="project-canary",title="canary"},
+		sections={topic_section("canary","Previous rule",{"chat_message","msg_previous"})}}
+	newest,_ := vault.seal_string("Project rule canary: Wait for ten minutes.",&kr,context.temp_allocator)
+	older,_ := vault.seal_string("Project rule canary: Wait for five minutes.",&kr,context.temp_allocator)
+	seen := make(map[[2]string]bool,context.temp_allocator)
+	rows := [?]contracts.Topic_Automation_Chat_Row{
+		{message_id="msg_newer",conversation_id="conv",owner_user_id="fixture",project_id="proj_a",
+			project_binding="pilot",created_at="2026-12-01T01:00:00Z",direction="user_to_agent",body=newest},
+		{message_id="msg_older",conversation_id="conv",owner_user_id="fixture",project_id="proj_a",
+			project_binding="pilot",created_at="2026-12-01T00:00:00Z",direction="user_to_agent",body=older},
+	}
+	for row,i in rows {
+		wire, opened := topic_open_chat_source(row,&env)
+		if !testing.expect(t,opened) do return
+		plan := topic_automation_chat_plan(&env,wire,{existing},&seen)
+		if i == 0 {
+			if !testing.expect(t,plan.kind==.Replace && plan.sections[0].claims[0].sources[0].id=="msg_newer") do return
+		} else {
+			testing.expect_value(t,plan.kind,Topic_Plan_Kind.None)
+		}
+		crypto.zero_explicit(raw_data(wire.text),len(wire.text))
+	}
+}
+
+@(test)
+topic_enrichment_coverage_reads_answers_and_clusters_after_first_batch :: proc(t: ^testing.T) {
+	now := time.unix(1_800_000_000,0)
+	ns := time.to_unix_nanoseconds(now)
+	rows := make([dynamic]Topic_Evidence,context.temp_allocator)
+	for i in 0..<540 {
+		id := fmt.tprintf("task_irrelevant_%d",i)
+		append(&rows,Topic_Evidence{project="proj_a",task=id,text=fmt.tprintf("Unrelated%s",id),
+			source={"task",id},at_ns=ns})
+	}
+	for id in ([]string{"task_one","task_two","task_three"}) {
+		append(&rows,Topic_Evidence{project="proj_a",task=id,text="How do I rotate the TLS certificate?",
+			source={"task",id},at_ns=ns-1})
+	}
+	unique := topic_recurrence_unique(rows[:])
+	if !testing.expect_value(t,len(unique),543) do return
+	plans := topic_recurrence(unique,nil,now)
+	if !testing.expect(t,len(plans)==1 && len(plans[0].sections[0].claims)==3) do return
+	runbook := contracts.Topic_View{project_id="proj_a",header={title="General operations"},
+		sections={topic_section("Rotate the TLS certificate","Follow the quarterly procedure.",{"task","task_old"})}}
+	testing.expect_value(t,len(topic_recurrence(unique,{runbook},now)),0)
+	runbook.project_id="proj_other"
+	testing.expect_value(t,len(topic_recurrence(unique,{runbook},now)),1)
+}
+
+@(test)
+topic_enrichment_digest_replays_do_not_undo_an_approved_outcome :: proc(t: ^testing.T) {
+	title :: "External rollout"
+	base := topic_automation_digest_plan("proj_a",nil,"chain_a",1,title,"Outcome — completed. Initial result.","2026-12-01T00:00:00Z")
+	if !testing.expect_value(t,base.kind,Topic_Plan_Kind.Create) do return
+	topic := contracts.Topic_View{topic_id="ktop_existing",project_id="proj_a",revision=1,
+		header={key=base.key,title=base.title},sections=base.sections}
+	other := topic_automation_digest_plan("proj_a",{topic},"chain_b",2,title,"Outcome — completed. Different chain.","2026-12-01T00:00:00Z")
+	if !testing.expect_value(t,other.kind,Topic_Plan_Kind.Append) do return
+	testing.expect(t,other.sections[0].title!=topic.sections[0].title)
+	topic.sections = {topic.sections[0],other.sections[0]}
+	newer := topic_automation_digest_plan("proj_a",{topic},"chain_a",3,title,"Outcome — completed. Approved update.","2026-12-02T00:00:00Z")
+	if !testing.expect_value(t,newer.kind,Topic_Plan_Kind.Replace) do return
+	topic.sections = newer.sections
+	topic.revision += 1
+	for _ in 0..<2 {
+		old := topic_automation_digest_plan("proj_a",{topic},"chain_a",1,title,"Outcome — completed. Initial result.","2026-12-01T00:00:00Z")
+		again := topic_automation_digest_plan("proj_a",{topic},"chain_a",3,title,"Outcome — completed. Approved update.","2026-12-02T00:00:00Z")
+		testing.expect(t,old.kind==.None && again.kind==.None)
+	}
+}
+
+@(test)
+topic_enrichment_query_writer_rejects_unresolved_and_unrelated_projects :: proc(t: ^testing.T) {
+	dir, err := os.mkdir_temp("", "ham-topic-scope-", context.temp_allocator)
+	if !testing.expect(t,err==nil) { return }
+	defer os.remove_all(dir)
+	kr := kt_bridge_test_key()
+	defer vault.keyring_wipe(&kr)
+	now := time.to_unix_nanoseconds(time.unix(1_800_000_000,0))
+	scoped := Topic_Query_Pilot{project="proj_pilot",generation=8,admitted_at=now-1}
+	row := Topic_Query_Observation{kind=.Recall,query="Private runbook details",conversation_id="conv_a",at_ns=now,project_id="proj_other"}
+	for spec in ([?]Topic_Query_Pilot{{},scoped,{project="proj_other",generation=7,admitted_at=now-1}}) {
+		token, sealed := topic_query_scoped_seal(spec,8,row,&kr)
+		if sealed do _ = topic_query_log_store(dir,token,row.at_ns)
+		testing.expect(t,!sealed && token=="")
+	}
+	files,_ := os.read_directory_by_path(dir,-1,context.temp_allocator)
+	testing.expect_value(t,len(files),0)
+	row.project_id="proj_pilot"
+	token,okay := topic_query_scoped_seal(scoped,8,row,&kr)
+	if !testing.expect(t,okay && topic_query_log_store(dir,token,row.at_ns)) do return
+	files,_ = os.read_directory_by_path(dir,-1,context.temp_allocator)
+	testing.expect_value(t,len(files),1)
 }
