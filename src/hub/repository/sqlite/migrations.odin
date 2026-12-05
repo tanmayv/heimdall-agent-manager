@@ -914,6 +914,8 @@ MIGRATION_328_TOPIC_ENRICHMENT :: #load("migrations/328_topic_enrichment.sql", s
 MIGRATION_322_RECALL_FILTER_METADATA :: #load("migrations/322_recall_filter_metadata.sql", string)
 MIGRATION_323_RECALL_HISTORY :: #load("migrations/323_recall_history_invalidations.sql", string)
 
+MIGRATION_330_EXTENSION_VERSION_SYNC :: #load("migrations/330_extension_version_sync_0_5_123.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1295,6 +1297,7 @@ migration_order :: [?]string {
 	"327_chain_auto_archive.sql",
 	"328_topic_enrichment.sql",
 	"329_knowledge_topic_archive.sql",
+	"330_extension_version_sync_0_5_123.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1940,6 +1943,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "330_extension_version_sync_0_5_123.sql" do return strings.clone(MIGRATION_330_EXTENSION_VERSION_SYNC)
 	if name == "326_recall_topics_chat.sql" do return strings.clone(MIGRATION_326_RECALL_TOPICS_CHAT)
 	if name == "324_knowledge_topics.sql" do return strings.clone(MIGRATION_324_KNOWLEDGE_TOPICS)
 	if name == "327_chain_auto_archive.sql" do return strings.clone(MIGRATION_327_CHAIN_AUTO_ARCHIVE)
