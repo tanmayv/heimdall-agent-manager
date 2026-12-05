@@ -110,3 +110,28 @@ bt_knowledge_agent_list_preserves_healthy_rows_after_a_locked_header :: proc(t: 
 	testing.expect(t,page.topics[0].topic_id=="ktop_locked" && page.topics[0].locked)
 	testing.expect(t,page.topics[1].header.title=="Healthy topic" && !page.topics[1].locked && page.next_id=="ktop_healthy")
 }
+
+@(test)
+bt_knowledge_archive_sends_one_sealed_request_for_the_batch :: proc(t: ^testing.T) {
+	probe :: proc(req: httpc.Request) -> (httpc.Response,httpc.Error) {
+		if req.method != .POST do return {},.Invalid_Body
+		b, ok := req.body.(httpc.Json_Body)
+		if !ok || strings.contains(string(b.encoded), "Private cleanup reason") do return {},.Invalid_Body
+		input: contracts.Topic_Wire_Write
+		if json.unmarshal(b.encoded,&input,allocator=context.temp_allocator)!=nil do return {},.Invalid_Body
+		w := input.write
+		if w.action != "archive" || len(w.topic_ids) != 2 || w.topic_ids[0] != "ktop_a" || w.topic_ids[1] != "ktop_b" do return {},.Invalid_Body
+		kr := kt_bridge_test_key()
+		defer vault.keyring_wipe(&kr)
+		reason, opened := vault.open(w.sealed_reason, &kr, context.temp_allocator)
+		if opened != .Ok || reason != "Private cleanup reason" do return {},.Invalid_Body
+		return {status=200,body=transmute([]byte)strings.clone(`{"data":{"card_id":"crd_batch","topic_ids":["ktop_a","ktop_b"]}}`)},.None
+	}
+	kr := kt_bridge_test_key()
+	defer vault.keyring_wipe(&kr)
+	result := bridge_topic_rpc_with_key("req_topic", "agent.topic.archive",
+		`{"topic_ids":["ktop_a","ktop_b"],"reason":"Private cleanup reason"}`, {instance_token="fixture"}, probe, &kr)
+	defer delete(result)
+	response: contracts.Topic_Write_Result
+	testing.expect(t, bridge_topic_decode(result,&response) && response.card_id == "crd_batch" && len(response.topic_ids) == 2, result)
+}

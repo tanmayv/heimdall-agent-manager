@@ -7,7 +7,7 @@ export type ClaimSource = { kind: typeof claimSourceKinds[number]; id: string };
 type TopicHealth = { possibly_stale: boolean; retrieved_never_cited: boolean };
 export type TopicClaim = { text: string; sources: ClaimSource[] };
 export type TopicSection = { title: string; claims: TopicClaim[]; last_updated: string };
-type TopicMeta = { topic_id: string; project_id: string; template_id: string; revision: number };
+type TopicMeta = { topic_id: string; project_id: string; template_id: string; revision: number; archived?: boolean };
 type SealedTopic = TopicMeta & { header: string; sealed_key: string; freshness?: string; sealed_health?: string; sections?: string[] };
 export type KnowledgeTopic = TopicMeta & { header: TopicHeader; sections: TopicSection[]; unreadableSections?: number; locked?: boolean; health?: TopicHealth };
 type TopicPage = { topics: SealedTopic[] | null; next_id: string };
@@ -91,14 +91,15 @@ export async function openKnowledgeTopic(raw: SealedTopic, key: VaultKeyring): P
 
 }
 
-export async function listKnowledgeTopics(project: string, key: VaultKeyring, signal?: AbortSignal): Promise<KnowledgeTopic[]> {
+export async function listKnowledgeTopics(project: string, key: VaultKeyring, signal?: AbortSignal, includeArchived = false): Promise<KnowledgeTopic[]> {
   const rows: KnowledgeTopic[] = [];
   let cursor = '';
   do {
     const params = new URLSearchParams({ project_id: project, after_id: cursor });
+    if (includeArchived) params.set('include_archived', 'true');
     const page: TopicPage = await cookieJsonFetch(`/knowledge-topics?${params}`, { signal });
-    rows.push(...await Promise.all((page.topics || []).map((row) => openKnowledgeTopic(row, key).catch(() => ({
-      topic_id: row.topic_id, project_id: row.project_id, template_id: row.template_id, revision: row.revision, locked: true,
+    rows.push(...await Promise.all((page.topics || []).filter((row) => includeArchived || !row.archived).map((row) => openKnowledgeTopic(row, key).catch(() => ({
+      topic_id: row.topic_id, project_id: row.project_id, template_id: row.template_id, revision: row.revision, archived: row.archived, locked: true,
       header: { key: '', title: 'Encrypted topic', pinned: false, last_updated: '', last_verified: '' }, sections: [],
     })))));
     if (page.next_id && page.next_id <= cursor) throw new Error('Invalid knowledge topic cursor.');
@@ -110,6 +111,12 @@ export async function listKnowledgeTopics(project: string, key: VaultKeyring, si
 export async function getKnowledgeTopic(id: string, key: VaultKeyring, signal?: AbortSignal): Promise<KnowledgeTopic> {
   const params = new URLSearchParams({ topic_id: id });
   return openKnowledgeTopic(await cookieJsonFetch(`/knowledge-topics?${params}`, { signal }), key);
+}
+
+export function setKnowledgeTopicArchived(topic: Pick<TopicMeta, 'topic_id' | 'revision'>, archived: boolean) {
+  return cookieMutation('/knowledge-topics', 'POST', { write: {
+    action: archived ? 'archive' : 'unarchive', topic_id: topic.topic_id, expected_revision: topic.revision,
+  } });
 }
 
 export async function writeKnowledgeTopic(input: TopicWrite, key: VaultKeyring) {

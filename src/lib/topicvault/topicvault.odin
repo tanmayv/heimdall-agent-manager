@@ -10,7 +10,7 @@ import contracts "odin_test:contracts"
 import vault "odin_test:lib/vault"
 
 open :: proc(row: contracts.Topic_Sealed, kr: ^vault.Vault_Keyring) -> (contracts.Topic_View, bool) {
-	out := contracts.Topic_View{topic_id=row.topic_id, project_id=row.project_id, template_id=row.template_id, revision=row.revision}
+	out := contracts.Topic_View{topic_id=row.topic_id, project_id=row.project_id, template_id=row.template_id, revision=row.revision, archived=row.archived}
 	header, ok := vault.open(row.header, kr, context.temp_allocator)
 	key, key_result := vault.open(row.sealed_key, kr, context.temp_allocator)
 	if ok != .Ok || key_result != .Ok || !contracts.topic_key_valid(key) ||
@@ -93,4 +93,20 @@ seal_header :: proc(header: contracts.Topic_Header, kr: ^vault.Vault_Keyring) ->
 	value := header
 	value.key = ""
 	return seal(value, kr)
+}
+
+archive_write :: proc(action: string, input: contracts.Topic_Input, kr: ^vault.Vault_Keyring) -> (contracts.Topic_Wire_Write, string) {
+	if !contracts.topic_archive_action(action) || !contracts.topic_archive_ids_valid(input.topic_ids, action == "archive") ||
+	   input.topic_id != "" || input.content != "" || len(input.sections) != 0 || input.clear_sections {
+		return {}, "Invalid knowledge topic archive request"
+	}
+	w := contracts.Topic_Wire_Write{write={action=action, topic_ids=input.topic_ids}}
+	if input.reason != "" {
+		if len(input.reason) > contracts.TOPIC_REASON_LIMIT do return {}, "Knowledge topic archive reason is too long"
+		sealed, ok := vault.seal_string(input.reason, kr, context.temp_allocator)
+		if !ok do return {}, "Could not seal knowledge topic archive reason"
+		if len(sealed) > contracts.TOPIC_REASON_LIMIT do return {}, "Knowledge topic archive reason is too long"
+		w.write.sealed_reason = sealed
+	}
+	return w, ""
 }
