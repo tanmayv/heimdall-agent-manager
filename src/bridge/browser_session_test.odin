@@ -283,6 +283,8 @@ test_browser_hub_receive_routes_and_drains :: proc(t: ^testing.T) {
 	testing.expect(t, browser_hub_receive(after, browser_test_start, browser_test_owner))
 	browser_hub_drain(nil, browser_test_record)
 	testing.expect(t, len(browser_test_sent) == 10 && strings.contains(browser_test_sent[9], `"code":"not_found"`))
+
+	browser_frames_test_hub_pacing(t)
 }
 
 // ---- Real Chromium (opt-in: HEIMDALL_TEST_CHROMIUM=/path/to/chrome) ------
@@ -406,6 +408,14 @@ test_browser_session_real_chromium :: proc(t: ^testing.T) {
 	browser_test_enqueue(s, "reload", "reload", "")
 	ok, code = browser_test_await_result(s, "reload")
 	testing.expectf(t, ok, "reload: %s", code)
+
+	// Screencast: pacing, adaptive quality and detach (browser_frames_test.odin).
+	page_anim := fmt.tprintf("%s/anim.html", root)
+	testing.expect(t, os.write_entire_file(page_anim, transmute([]byte)string(`<!doctype html><title>Anim</title><style>div{width:200px;height:200px;background:#c33;animation:m 1s linear infinite alternate}@keyframes m{to{transform:translateX(800px)}}</style><div></div>`)) == nil)
+	browser_frames_test_real_chromium(t, s, fmt.tprintf("file://%s", page_anim))
+	ok, code = browser_test_await_result(s, "anim")
+	testing.expectf(t, ok, "navigate to the animated page: %s", code)
+
 
 	browser_test_enqueue(s, "close", "close", "")
 	ok, code = browser_test_await_result(s, "close")

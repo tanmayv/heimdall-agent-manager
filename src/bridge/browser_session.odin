@@ -2,6 +2,7 @@ package main
 
 import "base:runtime"
 
+import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -181,6 +182,7 @@ Browser_CDP_Message :: struct {
 	method, sessionId: string,
 	result: struct {
 		targetId, sessionId, errorText: string,
+		data: string, // Page.captureScreenshot (base64).
 		currentIndex: int,
 		entries: []Browser_History_Entry,
 	},
@@ -337,6 +339,7 @@ Browser_Session :: struct {
 	// [bridge].browser_binary; tests point these at a private fixture.
 	profile, binary: string,
 	port: u16,
+	pacer: Browser_Pacer, // Frames, under browser_mu (browser_frames.odin).
 }
 
 browser_mu: sync.Mutex
@@ -367,6 +370,7 @@ browser_session_free :: proc(s: ^Browser_Session) {
 	delete(s.results)
 	delete(s.state.url, runtime.heap_allocator())
 	delete(s.state.title, runtime.heap_allocator())
+	browser_pacer_destroy(&s.pacer)
 	free(s, runtime.heap_allocator())
 }
 
@@ -454,9 +458,17 @@ browser_hub_receive :: proc(raw: string, start: Browser_Session_Start = browser_
 		browser_route_locked(m.session_id, m.command_id, m.action, "")
 	case contracts.Browser_Close:
 		browser_route_locked(m.session_id, m.command_id, "close", "")
+	case contracts.Browser_Attach:
+		if s := browser_find_locked(m.session_id); s != nil && !s.ended {
+			browser_pacer_attach(&s.pacer, m.max_width, m.max_height)
+		}
+	case contracts.Browser_Detach:
+		if s := browser_find_locked(m.session_id); s != nil do browser_pacer_detach(&s.pacer)
+	case contracts.Browser_Frame_Ack:
+		if s := browser_find_locked(m.session_id); s != nil do browser_pacer_ack(&s.pacer, m.frame_seq)
 	case:
-		// Attach/detach, frame acks, control and viewer input belong to the
-		// frame and control work built on this protocol; accept and ignore.
+		// Control and viewer input belong to the control work built on this
+		// protocol; accept and ignore.
 	}
 	return true
 }
@@ -488,6 +500,8 @@ browser_connection :: proc(connected: bool) {
 		if !connected {
 			for r in s.results do browser_result_free(r)
 			clear(&s.results)
+			// No Hub, no viewers: frames stop until the next attach.
+			browser_pacer_detach(&s.pacer)
 		}
 	}
 	if !connected {
@@ -510,9 +524,12 @@ browser_send_message :: proc(conn: ^ws.Connection, message: contracts.Browser_Me
 	return len(encoded) != 0 && ws.send_text(conn, string(encoded))
 }
 
-// Called from the hub loop. Sends queued results, announcements, tab state and
-// session ends; frees sessions whose worker finished and whose end was sent.
-browser_hub_drain :: proc(conn: ^ws.Connection, send: Browser_Send = browser_send_message) {
+// Called from the hub loop. Sends queued results, announcements, tab state,
+// paced frame pieces and session ends; frees sessions whose worker finished
+// and whose end was sent. Returns whether frame pieces are still waiting.
+browser_hub_drain :: proc(conn: ^ws.Connection, send: Browser_Send = browser_send_message,
+	send_binary: Browser_Send_Binary = bridge_hub_send_binary, now: time.Tick = {}) -> (more: bool) {
+	tick := time.tick_now() if now._nsec == 0 else now
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
 	for r in browser_orphan_results {
@@ -535,6 +552,7 @@ browser_hub_drain :: proc(conn: ^ws.Connection, send: Browser_Send = browser_sen
 			if s.state_dirty && !s.announce_pending {
 				s.state_dirty = !send(conn, s.state)
 			}
+			if !s.ended && !s.announce_pending && browser_pacer_send(&s.pacer, s.id, conn, tick, send_binary) do more = true
 		}
 		if s.ended && !s.end_sent {
 			s.end_sent = !s.opened || send(conn, contracts.Browser_Session_Ended{s.id, s.end_reason})
@@ -545,6 +563,7 @@ browser_hub_drain :: proc(conn: ^ws.Connection, send: Browser_Send = browser_sen
 			slot = nil
 		}
 	}
+	return
 }
 
 // ---- Worker --------------------------------------------------------------
@@ -561,6 +580,12 @@ Browser_Worker :: struct {
 	history_at: time.Tick, // Last history request, for the periodic title refresh.
 	close_requested: bool,
 	target_gone: bool, // Chromium confirmed the tab is closed.
+	// Screencast (browser_frames.odin).
+	screencast_generation: int, // Pacer generation the screencast follows.
+	screencasting: bool,
+	frame_width, frame_height: int,
+	still_request: int,
+	motion: Browser_Motion,
 }
 
 BROWSER_TITLE_REFRESH :: 2 * time.Second
@@ -703,6 +728,11 @@ browser_worker_dispatch :: proc(w: ^Browser_Worker, command: Browser_Command) ->
 
 @(private = "file")
 browser_worker_reply :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -> (ended: string) {
+	if message.id == w.still_request {
+		w.still_request = 0
+		browser_worker_still(w, message)
+		return
+	}
 	if message.id == w.history_request {
 		w.history_request = 0
 		if message.error.code == 0 && browser_tab_apply_history(&w.tab, message.result.currentIndex, message.result.entries) {
@@ -729,6 +759,93 @@ browser_worker_reply :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -
 		return
 	}
 	return
+}
+
+// Follows the pacer: starts or stops the screencast on attach/detach, acks
+// Chromium frames the hub loop consumed and captures a still once the page
+// settles. Returns false on transport failure.
+@(private = "file")
+browser_worker_frames :: proc(w: ^Browser_Worker) -> bool {
+	sync.mutex_lock(&browser_mu)
+	p := &w.session.pacer
+	generation, attached := p.generation, p.attached
+	w.frame_width, w.frame_height = p.width, p.height
+	acks := make([]int, len(p.cdp_acks), context.temp_allocator)
+	copy(acks, p.cdp_acks[:])
+	clear(&p.cdp_acks)
+	sync.mutex_unlock(&browser_mu)
+	if generation != w.screencast_generation {
+		w.screencast_generation = generation
+		if w.screencasting {
+			w.screencasting = false
+			if !stream_cdp_command(w.conn, browser_next_id(w), w.cdp_session, "Page.stopScreencast", struct {}{}) do return false
+		}
+		w.motion = {}
+		w.still_request = 0
+		if attached {
+			quality, max_width, max_height := browser_motion_params(w.frame_width, w.frame_height)
+			if !stream_cdp_command(w.conn, browser_next_id(w), w.cdp_session, "Page.startScreencast",
+				struct {format: string, quality, maxWidth, maxHeight, everyNthFrame: int}{"jpeg", quality, max_width, max_height, 1}) {
+				return false
+			}
+			w.screencasting = true
+		}
+	}
+	for cdp in acks {
+		if !browser_worker_cdp_ack(w, cdp) do return false
+	}
+	if w.screencasting && w.still_request == 0 && browser_still_due(w.motion, time.tick_now()) {
+		w.motion.still_taken = true
+		w.still_request = browser_next_id(w)
+		clip := browser_still_clip(w.motion.view, w.frame_width, w.frame_height)
+		if !stream_cdp_command(w.conn, w.still_request, w.cdp_session, "Page.captureScreenshot",
+			struct {format: string, quality: int, clip: Browser_Clip}{"jpeg", BROWSER_STILL_QUALITY, clip}) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+browser_worker_cdp_ack :: proc(w: ^Browser_Worker, cdp: int) -> bool {
+	if cdp <= 0 do return true
+	return stream_cdp_command(w.conn, browser_next_id(w), w.cdp_session, "Page.screencastFrameAck", struct {sessionId: int}{cdp})
+}
+
+@(private = "file")
+browser_worker_offer :: proc(w: ^Browser_Worker, encoded: string, cdp: int) -> (ack_now: int) {
+	data, err := base64.decode(encoded, allocator = runtime.heap_allocator())
+	if err != nil {
+		delete(data, runtime.heap_allocator())
+		return cdp
+	}
+	sync.mutex_lock(&browser_mu)
+	defer sync.mutex_unlock(&browser_mu)
+	// A frame from before the latest attach/detach belongs to an old screencast.
+	if w.session.pacer.generation != w.screencast_generation {
+		delete(data, runtime.heap_allocator())
+		return cdp
+	}
+	return browser_pacer_offer(&w.session.pacer, data, cdp)
+}
+
+// A screencast frame: the page moved. Returns false on transport failure.
+@(private = "file")
+browser_worker_screencast_frame :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -> bool {
+	if message.sessionId != w.cdp_session do return true
+	cdp, _ := message.params["sessionId"].(json.Integer)
+	if !w.screencasting do return browser_worker_cdp_ack(w, int(cdp))
+	browser_motion_frame(&w.motion, browser_frame_view(message.params), time.tick_now())
+	encoded, _ := message.params["data"].(json.String)
+	return browser_worker_cdp_ack(w, browser_worker_offer(w, string(encoded), int(cdp)))
+}
+
+// The full-quality still after the page settled. A newer screencast frame
+// since the capture started supersedes it.
+@(private = "file")
+browser_worker_still :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) {
+	if message.error.code != 0 || message.result.data == "" || !w.screencasting || !w.motion.still_taken do return
+	_ = browser_worker_offer(w, message.result.data, 0)
 }
 
 browser_session_worker :: proc(data: rawptr) {
@@ -797,7 +914,7 @@ browser_session_worker :: proc(data: rawptr) {
 	// Open at the requested URL so history has no leading blank entry.
 	// Chromium sizes only new windows, so each session gets its own window.
 	if !stream_cdp_command(w.conn, id, "", "Target.createTarget",
-		struct {url: string, width, height: int, newWindow: bool}{open_command.url, contracts.BROWSER_MAX_WIDTH, contracts.BROWSER_MAX_HEIGHT, true}) { return }
+		struct {url: string, width, height: int, newWindow: bool}{open_command.url, contracts.BROWSER_DEFAULT_WIDTH, contracts.BROWSER_DEFAULT_HEIGHT, true}) { return }
 	created, created_ok := browser_worker_wait(&w, id, &buf)
 	if !created_ok || !stream_cdp_target_valid(created.result.targetId) do return
 	w.target = browser_clone(created.result.targetId)
@@ -833,6 +950,7 @@ browser_session_worker :: proc(data: rawptr) {
 		if has_command && !browser_worker_dispatch(&w, command) do return
 		// Pages may change their title at any time; refresh it while idle.
 		if time.tick_since(w.history_at) >= BROWSER_TITLE_REFRESH && !browser_request_history(&w) do return
+		if !browser_worker_frames(&w) do return
 		complete, read_ok := stream_cdp_read(w.conn, &buf)
 		if !read_ok do return
 		if !complete {
@@ -846,6 +964,8 @@ browser_session_worker :: proc(data: rawptr) {
 		if parse_err != nil { reason = "source_error"; return }
 		if message.id != 0 {
 			if ended := browser_worker_reply(&w, message); ended != "" { reason = ended; return }
+		} else if message.method == "Page.screencastFrame" {
+			if !browser_worker_screencast_frame(&w, message) do return
 		} else if message.method != "" {
 			effect := browser_tab_apply_event(&w.tab, w.target, w.cdp_session, message)
 			if effect.ended != "" {

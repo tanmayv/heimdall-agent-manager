@@ -121,7 +121,7 @@ accept_piece :: proc(r: ^Route, p: contracts.Stream_Piece, now: u64) {
 		r.seq, r.next_piece, r.count = p.frame_seq, 0, p.piece_count
 	}
 	if r.count == 0 || p.frame_seq != r.seq || p.piece_index != r.next_piece || p.piece_count != r.count ||
-	   len(r.partial) + len(p.data) > contracts.STREAM_MAX_BYTES_PER_SECOND ||
+	   len(r.partial) + len(p.data) > contracts.STREAM_MAX_FRAME_BYTES ||
 	   r.window_bytes + len(p.data) > contracts.STREAM_MAX_BYTES_PER_SECOND {
 		r.count = 0
 		clear(&r.partial)

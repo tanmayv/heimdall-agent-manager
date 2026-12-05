@@ -26,13 +26,25 @@ BROWSER_MAX_INPUT_BYTES :: STREAM_MAX_INPUT_BYTES
 BROWSER_MAX_URL_BYTES :: 2048
 BROWSER_MAX_TITLE_BYTES :: 200
 BROWSER_MAX_SESSIONS_PER_BRIDGE :: 8
-// Frame pacing: the bridge keeps at most this many unacknowledged frames per
-// session in flight and never exceeds the rate and byte budgets.
-BROWSER_MAX_FRAMES_IN_FLIGHT :: 2
+// Frame pacing: frames are paced by viewer acks, not by a byte budget. The
+// bridge keeps at most this many unacknowledged frames per session in flight
+// and sends frames at least BROWSER_MIN_FRAME_INTERVAL_MS apart.
+BROWSER_MAX_FRAMES_IN_FLIGHT :: 1
 BROWSER_MAX_FPS :: 30
-BROWSER_MAX_BYTES_PER_SECOND :: 4_000_000
-BROWSER_MAX_WIDTH :: 1280
-BROWSER_MAX_HEIGHT :: 800
+BROWSER_MIN_FRAME_INTERVAL_MS :: 1000 / BROWSER_MAX_FPS
+// One encoded frame. Larger frames are dropped. The base64 form must fit one
+// CDP message the bridge buffers.
+BROWSER_MAX_FRAME_BYTES :: 1_400_000
+#assert(BROWSER_MAX_FRAME_BYTES / 3 * 4 + 64 * 1024 <= STREAM_MAX_CDP_MESSAGE_BYTES)
+// Tab window size, and the frame size when a viewer reports none.
+BROWSER_DEFAULT_WIDTH :: 1280
+BROWSER_DEFAULT_HEIGHT :: 800
+// Frame size limits a viewer may ask for; larger requests are clamped.
+BROWSER_MIN_FRAME_DIMENSION :: 64
+BROWSER_MAX_WIDTH :: 1920
+BROWSER_MAX_HEIGHT :: 1200
+// Largest max_width/max_height value accepted on the wire (before clamping).
+BROWSER_MAX_ATTACH_DIMENSION :: 16384
 // Frame sequence numbers stay exact in JavaScript numbers.
 BROWSER_MAX_FRAME_SEQ :: i64(1) << 53 - 1
 BROWSER_MIME_JPEG :: STREAM_MIME_JPEG
@@ -65,11 +77,14 @@ Browser_Open :: struct {session_id, command_id, owner, instance, url: string}
 Browser_Navigate :: struct {session_id, command_id, url: string}
 Browser_History :: struct {session_id, command_id, action: string}
 Browser_Close :: struct {session_id, command_id: string}
-// The Hub sends attach when the first viewer connects and detach after the
-// last one leaves. Frames flow only while attached. Attach resets the
-// in-flight window (no frames outstanding). On detach the bridge clears a
-// viewer holder of control (an agent keeps it) and reports control state.
-Browser_Attach :: struct {session_id: string}
+// The Hub sends attach when the first viewer connects (and again when the set
+// of viewers changes) and detach after the last one leaves or every viewer is
+// hidden. Frames flow only while attached. Attach resets the in-flight window
+// (no frames outstanding). max_width/max_height are the largest viewer
+// viewport in device pixels; 0 means the default size and larger values are
+// clamped (browser_frame_size). On detach the bridge clears a viewer holder of
+// control (an agent keeps it) and reports control state.
+Browser_Attach :: struct {session_id: string, max_width, max_height: int}
 Browser_Detach :: struct {session_id: string}
 // Cumulative: acknowledges every frame with frame_seq <= this value. The Hub
 // aggregates its viewers and forwards an ack only when the newest frame_seq
@@ -197,6 +212,17 @@ browser_holder_valid :: proc(h: Browser_Holder, allow_none: bool) -> bool {
 }
 
 @(private = "file")
+browser_attach_dimension_valid :: proc(v: int) -> bool { return v >= 0 && v <= BROWSER_MAX_ATTACH_DIMENSION }
+
+// The frame size limit for a viewer-reported viewport: 0 means the default,
+// anything else is clamped to [BROWSER_MIN_FRAME_DIMENSION, BROWSER_MAX_*].
+browser_frame_size :: proc(max_width, max_height: int) -> (width, height: int) {
+	width = BROWSER_DEFAULT_WIDTH if max_width <= 0 else clamp(max_width, BROWSER_MIN_FRAME_DIMENSION, BROWSER_MAX_WIDTH)
+	height = BROWSER_DEFAULT_HEIGHT if max_height <= 0 else clamp(max_height, BROWSER_MIN_FRAME_DIMENSION, BROWSER_MAX_HEIGHT)
+	return
+}
+
+@(private = "file")
 browser_unit :: proc(v: f64) -> bool { return v >= 0 && v <= 1 } // Also rejects NaN.
 
 browser_message_valid :: proc(message: Browser_Message) -> bool {
@@ -213,7 +239,8 @@ browser_message_valid :: proc(message: Browser_Message) -> bool {
 	case Browser_Close:
 		return browser_session_id_valid(m.session_id) && multi_question_valid_id(m.command_id)
 	case Browser_Attach:
-		return browser_session_id_valid(m.session_id)
+		return browser_session_id_valid(m.session_id) && browser_attach_dimension_valid(m.max_width) &&
+			browser_attach_dimension_valid(m.max_height)
 	case Browser_Detach:
 		return browser_session_id_valid(m.session_id)
 	case Browser_Frame_Ack:
@@ -406,7 +433,11 @@ browser_decode :: proc(raw: string, allocator := context.temp_allocator) -> (Bro
 		message = m
 	case "browser_attach":
 		m: Browser_Attach
-		valid = browser_keys(p, "session_id") && browser_str(p, "session_id", &m.session_id)
+		w, w_ok := p["max_width"].(json.Integer)
+		h, h_ok := p["max_height"].(json.Integer)
+		m.max_width, m.max_height = int(w), int(h)
+		valid = browser_keys(p, "session_id", "max_width", "max_height") && browser_str(p, "session_id", &m.session_id) &&
+			w_ok && h_ok
 		message = m
 	case "browser_detach":
 		m: Browser_Detach
