@@ -18,6 +18,7 @@ Notice_Recorder :: struct {
 	attempts:             int,
 	accept:               bool,
 	service:              ^Service,
+	db:                   ^sqlite.Conn,
 	t:                    ^testing.T,
 }
 notification_record_dispatch :: proc(
@@ -26,7 +27,7 @@ notification_record_dispatch :: proc(
 	target: domain.Event_Notice_Target,
 	count: int,
 	wake: bool,
-) -> bool {
+) -> Notice_Dispatch {
 	r := (^Notice_Recorder)(ctx)
 	testing.expect_value(r.t, owner, "alice")
 	testing.expect_value(r.t, instance, "inst_coord")
@@ -36,10 +37,10 @@ notification_record_dispatch :: proc(
 	testing.expect_value(r.t, err.code, domain.Error_Code.None)
 	subscription_rows_destroy(rows)
 	r.attempts += 1
-	if !r.accept do return false
+	if !r.accept do return .Rejected
 	if wake {r.wakes += 1} else {r.nudges += 1}
 	r.count = count
-	return true
+	return .Sent
 }
 @(test)
 test_event_notifications_burst_idle_freshness_wake_and_redelivery :: proc(t: ^testing.T) {

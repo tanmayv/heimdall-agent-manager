@@ -260,6 +260,15 @@ notice_decision :: proc(row: domain.Event_Subscription, outcome: string, reason:
 		log.debug(line)
 	}
 }
+// Only use the instance lookup to explain a missing target, never to
+// authorize delivery after the subscription was removed.
+notice_log_missing_target :: proc(s: ^Service, row: domain.Event_Subscription) {
+	if s.notice_user_stop != nil && s.notice_user_stop(s.notice_ctx, row.owner_user_id, row.subscriber_instance_id) {
+		notice_decision(row, "stopped_by_user")
+	} else {
+		notice_decision(row, "not_eligible", "missing_target")
+	}
+}
 // notify_detail names a notify_pending NATS failure for its log line. Call it
 // right after the failing call.
 notify_detail :: proc(err: nats.Error, what, consumer: string) -> string {
@@ -337,7 +346,7 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 			continue
 		}
 		if target.instance_id == "" {
-			notice_decision(row, "not_eligible", "missing_target")
+			notice_log_missing_target(s, row)
 			continue
 		}
 		if prior.last_sent._nsec != 0 && now._nsec - prior.last_sent._nsec < i64(30 * time.Second) {
@@ -485,11 +494,14 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 		stopped := process == .Exited
 		if process == .Running || (stopped && worthy) {
 			decision_row := wake_row if stopped else row
-			if s.notice(s.notice_ctx, row.owner_user_id, row.subscriber_instance_id, target, count, stopped) {
+			switch s.notice(s.notice_ctx, row.owner_user_id, row.subscriber_instance_id, target, count, stopped) {
+			case .Sent:
 				notice_decision(decision_row, "sent", "wake" if stopped else "running")
 				save_notification_state(r, key, {last_sent = now})
 				record_notice(s, row.owner_user_id, stopped)
-			} else {
+			case .Stopped_By_User:
+				notice_decision(decision_row, "stopped_by_user")
+			case .Rejected:
 				notice_decision(decision_row, "not_eligible", "dispatch_rejected")
 				save_notification_state(r, key, {last_rejected = now})
 				// A rejected dispatch retries after the existing five-second
@@ -502,8 +514,10 @@ notify_pending :: proc(r: ^Runtime, rows: []domain.Event_Subscription, now: time
 					save_notification_state(r,schedule_key,schedule)
 				}
 			}
-		} else if target.stopped_by != "" {
+		} else if target.stopped_by != "" || process == .Stopped_By_User {
 			notice_decision(row, "stopped_by_user")
+		} else if target.instance_id == "" {
+			notice_log_missing_target(s, row)
 		} else {
 			reason := "no_live_candidate" if count == 0 else "no_wake_candidate" if stopped else "unknown_process"
 			notice_decision(row, "not_eligible", reason)

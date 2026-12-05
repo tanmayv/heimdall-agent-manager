@@ -93,27 +93,26 @@ test_event_inbox_notice_dispatches_to_running_idle_busy_and_unready :: proc(t: ^
 	target := domain.Event_Notice_Target {
 		instance_id = "inst_coord",
 	}
-	testing.expect(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false), eventinbox.Notice_Dispatch.Sent)
 	testing.expect_value(t, f.sent, 1)
 	f.activity = "busy"
-	testing.expect(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false), eventinbox.Notice_Dispatch.Sent)
 	f.runtime = "running_unready"
 	testing.expect_value(t, event_inbox_notice_process(&graph, "alice", target), eventinbox.Notice_Process.Running)
-	testing.expect(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false), eventinbox.Notice_Dispatch.Sent)
 	f.runtime = "unknown"
-	testing.expect(t, !event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false), eventinbox.Notice_Dispatch.Rejected)
 	f.runtime = "running"
 	f.stopped_by = "user"
-	testing.expect(t, !event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false))
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, false), eventinbox.Notice_Dispatch.Stopped_By_User)
+	testing.expect_value(t, event_inbox_notice_process(&graph, "alice", target), eventinbox.Notice_Process.Stopped_By_User)
+	testing.expect(t, event_inbox_notice_user_stop(&graph, "alice", "inst_coord"))
+	testing.expect(t, !event_inbox_notice_user_stop(&graph, "bob", "inst_coord"))
 	f.stopped_by = ""
-	testing.expect(t, !event_inbox_notice(&graph, "bob", "inst_coord", target, 20, false))
+	testing.expect_value(t, event_inbox_notice(&graph, "bob", "inst_coord", target, 20, false), eventinbox.Notice_Dispatch.Rejected)
 	// A target that is not the subscription's own instance is never notified (REQ-EVP-4a).
-	testing.expect(t, !event_inbox_notice(&graph, "alice", "inst_sibling", target, 20, false))
-	testing.expect(
-		t,
-		!event_inbox_notice(&graph, "alice", "inst_coord", target, 20, true),
-		"never restart a live instance",
-	)
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_sibling", target, 20, false), eventinbox.Notice_Dispatch.Rejected)
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, true), eventinbox.Notice_Dispatch.Rejected)
 	testing.expect_value(t, f.sent, 3)
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
@@ -140,7 +139,7 @@ test_event_inbox_wake_guard_preserves_stop_after_snapshot :: proc(t: ^testing.T)
 	target := domain.Event_Notice_Target {
 		instance_id = "inst_coord",
 	}
-	testing.expect(t, !event_inbox_notice(&graph, "alice", "inst_coord", target, 20, true))
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, true), eventinbox.Notice_Dispatch.Stopped_By_User)
 	testing.expect_value(t, f.reads, 2)
 	testing.expect(t, f.guard_locked, "start guard executes under the same mutex as stop")
 	testing.expect_value(t, f.stopped_by, "user")
@@ -151,14 +150,14 @@ test_event_inbox_wake_guard_preserves_stop_after_snapshot :: proc(t: ^testing.T)
 	f.guard_locked = false
 	f.stop_after_snapshot = false
 	f.fail_after_snapshot = true
-	testing.expect(t, !event_inbox_notice(&graph, "alice", "inst_coord", target, 20, true))
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, true), eventinbox.Notice_Dispatch.Rejected)
 	testing.expect_value(t, f.reads, 2)
 	testing.expect(t, f.guard_locked)
 	testing.expect_value(t, f.runtime, "superseded")
 
 	// Inconclusive process observations are rejected before even entering start_instance.
 	f.reads = 0
-	testing.expect(t, !event_inbox_notice(&graph, "alice", "inst_coord", target, 20, true))
+	testing.expect_value(t, event_inbox_notice(&graph, "alice", "inst_coord", target, 20, true), eventinbox.Notice_Dispatch.Rejected)
 	testing.expect_value(t, f.reads, 1)
 	testing.expect_value(t, len(track.allocation_map), 0)
 }

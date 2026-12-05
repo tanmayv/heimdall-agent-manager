@@ -29,14 +29,14 @@ isolation_record :: proc(
 	target: domain.Event_Notice_Target,
 	count: int,
 	wake: bool,
-) -> bool {
+) -> Notice_Dispatch {
 	r := (^Isolation_Recorder)(ctx)
 	testing.expect_value(r.t, owner, "alice")
 	testing.expect_value(r.t, target.instance_id, instance)
 	testing.expect(r.t, !wake)
-	if r.reject do return false
+	if r.reject do return .Rejected
 	append(&r.notices, Isolation_Notice{instance, count})
-	return true
+	return .Sent
 }
 isolation_publish :: proc(t: ^testing.T, conn: ^nats.Connection, chain, id: string) {
 	envelope := inbox_v2(id, "task.review_verdict", "alice", chain, "task_1")

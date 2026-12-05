@@ -11,7 +11,8 @@ import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import nats "odin_test:lib/nats"
 
-Notice_Process :: enum {Unknown, Running, Exited}
+Notice_Process :: enum {Unknown, Running, Exited, Stopped_By_User}
+Notice_Dispatch :: enum {Rejected, Sent, Stopped_By_User}
 
 Service :: struct {
 	factory:     ^iface.Unit_Of_Work_Factory,
@@ -26,8 +27,11 @@ Service :: struct {
 	counters: Counter_Registry,
 	notice_ctx: rawptr,
 	notice_process: proc(ctx: rawptr, owner: string, target: domain.Event_Notice_Target) -> Notice_Process,
-	// Called outside a UoW. True means the existing notice/start path accepted it.
-	notice: proc(ctx: rawptr, owner, instance: string, target: domain.Event_Notice_Target, count: int, wake: bool) -> bool,
+	// Resolves a missing subscription target for diagnostics only. A user
+	// stop deletes the role-default row before a stale scan observes it.
+	notice_user_stop: proc(ctx: rawptr, owner, instance: string) -> bool,
+	// Called outside a UoW. Sent means the notice/start path accepted it.
+	notice: proc(ctx: rawptr, owner, instance: string, target: domain.Event_Notice_Target, count: int, wake: bool) -> Notice_Dispatch,
 	options:     nats.Connect_Options,
 	ids:         ^platform.ID_Generator,
 	ack_wait:    time.Duration,
